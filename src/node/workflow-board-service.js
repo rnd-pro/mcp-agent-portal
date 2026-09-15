@@ -4905,7 +4905,10 @@ export function createWorkflowBoardService(opts = {}) {
       .map((card) => ({
         ...card,
         checks: getChecks(card.id),
-        runs: getRunsForCard(card.id),
+        runs: getRunsForCard(card.id).map(run => ({
+          ...run,
+          ...runtimeTaskExecutionProfile(run, runtimeTasks),
+        })),
         lease: clone(stateGraph.get(`workflowLeases/${card.id}`) ?? null),
         events: listEvents({ boardId: board.id, cardId: card.id, limit: MAX_EVENT_LIMIT }),
       }));
@@ -5461,6 +5464,24 @@ export function createWorkflowBoardService(opts = {}) {
       }
     }
     return seen ? total : null;
+  }
+
+  function runtimeTaskExecutionProfile(run, runtimeTasks) {
+    if (!(runtimeTasks instanceof Map)) return {};
+    let taskIds = uniqueArray(run.taskIds);
+    for (let index = taskIds.length - 1; index >= 0; index -= 1) {
+      let task = runtimeTasks.get(taskIds[index]);
+      if (!task) continue;
+      let profile = {
+        provider: textOrNull(task.provider),
+        model: textOrNull(task.model),
+        runner: textOrNull(task.runner),
+        agentSlug: textOrNull(task.agentSlug ?? task.agent_slug ?? task.agent),
+        resourceGroup: textOrNull(task.resourceGroup ?? task.resource_group),
+      };
+      if (Object.values(profile).some(Boolean)) return profile;
+    }
+    return {};
   }
 
   // The chat a run's worker ran in (its own subagent chat), resolved from the run's first task.

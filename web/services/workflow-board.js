@@ -288,6 +288,11 @@ function normalizeRun(raw = {}) {
       ? Math.floor(Number(run.tokens ?? run.token_total ?? run.totalTokens))
       : null,
     chatId: normalizeText(run.chatId || run.chat_id),
+    provider: normalizeText(run.provider),
+    model: normalizeText(run.model),
+    runner: normalizeText(run.runner),
+    agentSlug: normalizeText(run.agentSlug || run.agent_slug || run.agent),
+    resourceGroup: normalizeText(run.resourceGroup || run.resource_group),
     raw: run,
   };
 }
@@ -371,8 +376,9 @@ function normalizeCard(raw = {}, index = 0, fallbackColumnId = DEFAULT_COLUMN_ID
 }
 
 // A small stable digest of ONLY the fields that change the card's rendered FACE (title, priority,
-// kind, lifecycle, agent, latest-run status/time, latest-event time, dependency count, lease owner,
-// flags). The symbiote-ui kanban reconciler reads this off `card.raw.renderSignature` to decide
+// kind, lifecycle, agent/execution profile, latest-run status/time, latest-event time, dependency
+// count, lease owner, flags, and realization progress). The symbiote-ui kanban reconciler reads
+// this off `card.raw.renderSignature` to decide
 // whether a card actually needs re-rendering, so it stops JSON.stringify-ing the full (heavy) card on
 // every realtime refresh. Runs/events are already truncated to length-1 on the face projection, so
 // the newest is runs[0]/events[0]; fall back to a recency scan for a full-card payload.
@@ -403,12 +409,17 @@ function deriveCardRenderSignature(card) {
     card.kind,
     card.lifecycle || card.status,
     card.assignedAgent || card.owner,
+    run.leaseOwner || '',
+    run.provider || '',
+    run.model || '',
     run.status || '',
     run.updatedAt || run.startedAt || run.completedAt || '',
     event.timestamp || '',
     asArray(card.raw?.dependsOn ?? card.dependsOn).length,
     card.lease?.leaseOwner || '',
     asArray(card.flags).join(','),
+    Number(card.metadata?.realization?.done ?? 0),
+    Number(card.metadata?.realization?.total ?? 0),
   ]);
 }
 

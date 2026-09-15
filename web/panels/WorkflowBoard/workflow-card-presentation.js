@@ -164,7 +164,7 @@ export function auditVerdictChip(card = {}) {
     let rejectTitle = tPortal('workflow.card.auditRejectTitle');
     return {
       label: tPortal('workflow.card.auditRework'),
-      kind: 'error',
+      kind: 'warning',
       title: reason ? `${rejectTitle} · ${reason}` : rejectTitle,
     };
   }

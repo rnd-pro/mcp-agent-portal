@@ -86,10 +86,10 @@ export function formatStatusLabel(value) {
 
 export function agentName(card = null, run = null) {
   return asText(
-    card?.assignedAgent
-    || card?.owner
-    || run?.leaseOwner
-    || card?.lease?.leaseOwner,
+    run?.leaseOwner
+    || card?.lease?.leaseOwner
+    || card?.assignedAgent
+    || card?.owner,
   );
 }
 

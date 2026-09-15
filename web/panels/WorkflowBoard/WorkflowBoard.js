@@ -44,6 +44,7 @@ import {
   workflowBoardRenderScopeKey,
 } from './workflow-board-render-context.js';
 import { decideWorkflowBoardRealtimeRefresh } from './workflow-board-realtime.js';
+import { buildKanbanCardPresentation } from './workflow-kanban-card-adapter.js';
 
 const DEFAULT_SCOPE = 'home';
 const BOARD_VIEWS = new Set(['kanban', 'graph']);
@@ -244,6 +245,7 @@ export class WorkflowBoard extends Symbiote {
   // One stable closure across setBoard calls — a fresh closure per render would read as a changed
   // renderer and force header rebuilds even when nothing changed.
   #renderColumnHeaderBound = (column) => this.#memoizedColumnHeader(column);
+  #renderCardBound = (card) => this.#renderCard(card);
 
   initCallback() {
     this.#localizeChrome();
@@ -257,6 +259,13 @@ export class WorkflowBoard extends Symbiote {
     this.#groupToolbarControls();
     this.ref.boardView.addEventListener('sn-board-card-select', (event) => this.#onBoardCardSelect(event));
     this.ref.boardView.addEventListener('sn-board-card-action', (event) => this.#onBoardCardAction(event));
+    this.ref.boardView.addEventListener('sn-kanban-card-action', (event) => {
+      event.stopPropagation();
+      let target = event.target.closest('[data-sn-board-card-id]');
+      let cardId = target?.dataset?.snBoardCardId || event.detail?.card?.id;
+      let rawCard = this.#cardById(cardId) || event.detail?.card;
+      this.#onBoardCardAction({ detail: { actionId: event.detail?.actionId, card: rawCard } });
+    });
     this.ref.boardView.addEventListener('sn-board-card-drop', (event) => this.#onBoardCardDrop(event));
     this.ref.boardView.addEventListener('click', (event) => this.#onBoardHeaderClick(event));
     this.ref.kanbanViewBtn.onclick = () => this.setView('kanban');
@@ -1142,6 +1151,7 @@ export class WorkflowBoard extends Symbiote {
       })),
     }, {
       renderColumnHeader: this.#renderColumnHeaderBound,
+      renderCard: this.#renderCardBound,
     });
     for (let id of this.#columnHeaderCache.keys()) {
       if (!columns.some(column => column.id === id)) this.#columnHeaderCache.delete(id);
@@ -1153,6 +1163,25 @@ export class WorkflowBoard extends Symbiote {
   // any remainder collapses into one "+N" overflow chip (sn-kanban-board's `data-kind="overflow"`
   // affordance) instead of dumping every available signal onto the card.
   static #FOOTER_CHIP_BUDGET = 4;
+
+  #renderCard(cardFace) {
+    let el = document.createElement('sn-kanban-card');
+    el.dataset.snBoardCardId = cardFace.id;
+    if (cardFace.draggable) el.setAttribute('draggable', 'true');
+    el.setAttribute('aria-label', cardFace.title);
+
+    let { model, view } = buildKanbanCardPresentation(cardFace);
+    model.selected = this.#selectedCardId === cardFace.id;
+
+    // KanbanCard initializes its reactive view state when connected. Applying a detached view
+    // leaves data-size/data-layout at "null", so its M spacing rules never match.
+    queueMicrotask(() => {
+      if (!el.isConnected) return;
+      el.setCard(model);
+      el.setView(view);
+    });
+    return el;
+  }
 
   // Agents declare their own identity (icon + color) in team-memory frontmatter; the chip carries
   // it so a card's executor reads at a glance. Unknown/undeclared agents fall back to the generic
@@ -1171,9 +1200,13 @@ export class WorkflowBoard extends Symbiote {
   #toKanbanCard(card, downstream = new Map()) {
     let nextColumn = getAdjacentColumn(this.#board, card.columnId, 1);
     let runtimeOnly = isRuntimeOnlyCard(card);
-    let agent = agentName(card, latestRun(card));
+    let run = latestRun(card);
+    let agent = agentName(card, run);
     let blockedBy = asArray(card.raw?.dependsOn ?? card.dependsOn).length;
     let unlocks = downstream.get(card.id) ?? 0;
+    let realization = card.metadata?.realization ?? card.raw?.metadata?.realization;
+    let realizationCurrent = Number(realization?.done);
+    let realizationTotal = Number(realization?.total);
 
     let footerCandidates = cardFooterChips(card, {
       blockedBy,
@@ -1202,6 +1235,17 @@ export class WorkflowBoard extends Symbiote {
       ticker: deriveCardTicker(card),
       meta: cardMetaChips(card),
       footer,
+      agent: agent ? WorkflowBoard.#agentChip(agent) : null,
+      realization: Number.isFinite(realizationTotal) && realizationTotal > 0 ? {
+        label: tPortal('workflow.card.realization', {
+          current: Number.isFinite(realizationCurrent) ? realizationCurrent : 0,
+          total: realizationTotal,
+        }),
+        current: Number.isFinite(realizationCurrent) ? realizationCurrent : 0,
+        total: realizationTotal,
+      } : null,
+      provider: run?.provider || run?.raw?.provider || '',
+      model: run?.model || run?.raw?.model || '',
       actions: this.#cardActions(card, nextColumn, runtimeOnly),
       draggable: !runtimeOnly,
       raw: card,

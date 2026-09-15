@@ -188,8 +188,12 @@ pg-workflow-board .wb-board {
   min-width: 0;
   min-height: 0;
   --sn-kanban-padding: 0 0 4px;
-  --sn-kanban-card-hover-border: var(--sn-sys-accent);
   --sn-kanban-header-min-height: 88px;
+  --sn-kanban-card-bg: var(--sn-card-bg, var(--sn-sys-surface-panel));
+  --sn-kanban-card-selected-bg: var(--sn-kanban-card-bg);
+  --sn-kanban-card-fg: var(--sn-sys-on-surface);
+  --sn-kanban-card-border: var(--sn-card-border, var(--sn-sys-outline));
+  --sn-kanban-card-radius: var(--sn-card-radius, var(--sn-radius-md));
 }
 
 pg-workflow-board .wb-view-toggle {

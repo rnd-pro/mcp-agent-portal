@@ -118,4 +118,15 @@ describe('portal panel theme contract', () => {
     );
     assert.match(source, /\.project-remove\[variant="icon"\]/);
   });
+
+  it('keeps marketplace card geometry scoped to its component host', () => {
+    let source = fs.readFileSync(path.join(ROOT, 'web/panels/Marketplace/McpServerCard.js'), 'utf8');
+
+    assert.doesNotMatch(
+      source,
+      /^sn-card\s*\{/m,
+      'McpServerCard must not resize every light-DOM card in the application',
+    );
+    assert.match(source, /mp-server-card\s*>\s*sn-card\s*\{/);
+  });
 });

@@ -208,7 +208,7 @@ registerSection('action-board', {
 });
 
 registerSection('marketplace', {
-  icon: 'storefront', label: tPortal('text.marketplace'), order: 25, scope: 'home',
+  icon: 'storefront', label: tPortal('text.marketplace'), order: 25, scope: 'home', visible: false,
   layout: withChat(() => panel('marketplace', 'board'), false)
 });
 
@@ -218,17 +218,17 @@ registerSection('topology', {
 });
 
 registerSection('tool-explorer', {
-  icon: 'build', label: tPortal('text.toolExplorer'), order: 28, scope: 'home',
+  icon: 'build', label: tPortal('text.toolExplorer'), order: 28, scope: 'home', visible: false,
   layout: withChat(() => panel('tool-explorer', 'primary'), false)
 });
 
 registerSection('orchestration', {
-  icon: 'memory', label: tPortal('text.activeTasks'), order: 29, scope: 'home',
+  icon: 'memory', label: tPortal('text.activeTasks'), order: 29, scope: 'home', visible: false,
   layout: withChat(() => panel('active-tasks', 'board'), false)
 });
 
 registerSection('workflow-board', {
-  icon: 'view_kanban', label: tPortal('text.workflowBoard'), order: 29.05, scope: 'both',
+  icon: 'view_kanban', label: tPortal('text.workflowBoard'), order: 15, scope: 'both',
   layout: withChat(
     () => split('horizontal',
       panel('workflow-board', 'board'),
@@ -242,12 +242,12 @@ registerSection('workflow-board', {
 });
 
 registerSection('workflows', {
-  icon: 'account_tree', label: tPortal('text.workflows'), order: 29.1, scope: 'home',
+  icon: 'account_tree', label: tPortal('text.workflows'), order: 29.1, scope: 'home', visible: false,
   layout: withChat(() => panel('workflow-exp', 'primary'), false)
 });
 
 registerSection('pipelines', {
-  icon: 'schema', label: tPortal('text.pipelines'), order: 29.2, scope: 'home',
+  icon: 'schema', label: tPortal('text.pipelines'), order: 29.2, scope: 'home', visible: false,
   layout: withChat(() => panel('pipeline-mgr', 'primary'), false)
 });
 
@@ -257,7 +257,7 @@ registerSection('resource-groups', {
 });
 
 registerSection('skills', {
-  icon: 'school', label: tPortal('text.skills'), order: 30, scope: 'both',
+  icon: 'school', label: tPortal('text.skills'), order: 30, scope: 'both', visible: false,
   layout: withChat(() => split('horizontal',
     split('vertical',
       panel('agent-portal-tree', 'navigation'),
@@ -271,7 +271,7 @@ registerSection('skills', {
 });
 
 registerSection('peer-review', {
-  icon: 'forum', label: tPortal('text.peerReview'), order: 31, scope: 'home',
+  icon: 'forum', label: tPortal('text.peerReview'), order: 31, scope: 'home', visible: false,
   layout: withChat(() => panel('peer-review', 'primary'), false)
 });
 
@@ -317,7 +317,7 @@ registerSection('analysis', {
 });
 
 registerSection('monitor', {
-  icon: 'monitor_heart', label: tPortal('text.liveMonitor'), order: 70, scope: 'both',
+  icon: 'monitor_heart', label: tPortal('text.liveMonitor'), order: 70, scope: 'both', visible: false,
   layout: withChat(() => panel('monitor', 'primary'), false)
 });
 
@@ -327,7 +327,7 @@ registerSection('runtime', {
 });
 
 registerSection('spatial', {
-  icon: 'view_in_ar', label: tPortal('text.spatial'), order: 77, scope: 'both',
+  icon: 'view_in_ar', label: tPortal('text.spatial'), order: 77, scope: 'both', visible: false,
   layout: withChat(() => panel('spatial-layout', 'primary'), false)
 });
 

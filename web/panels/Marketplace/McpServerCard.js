@@ -7,11 +7,11 @@ mp-server-card {
   display: block;
 }
 
-sn-card {
+mp-server-card > sn-card {
   display: flex;
   flex-direction: column;
-  gap: 12px;
-  height: calc(100% - 12px);
+  gap: var(--sn-space-md);
+  block-size: calc(100% - var(--sn-card-margin-block-end, var(--sn-space-md)));
   box-sizing: border-box;
 }
 

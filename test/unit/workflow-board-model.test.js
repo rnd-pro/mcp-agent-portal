@@ -1274,6 +1274,66 @@ describe('workflow board model and service', () => {
     assert.equal(compact.activity.latestEventAt >= 1000, true);
   });
 
+  it('projects the live task execution profile onto its workflow run', async () => {
+    let created = service.createOrUpdateCard({
+      id: 'card-profile',
+      title: 'Execution profile',
+      projectId: 'agent-portal',
+      columnId: 'in-progress',
+      actor: 'test',
+    });
+    sg.commit([{
+      op: 'set',
+      path: 'workflowRuns/run-profile',
+      value: {
+        id: 'run-profile',
+        boardId: DEFAULT_WORKFLOW_BOARD_ID,
+        cardId: created.card.id,
+        status: 'running',
+        taskIds: ['task-profile'],
+        startedAt: 1000,
+        updatedAt: 1001,
+      },
+    }], 'test');
+    let localService = createWorkflowBoardService({
+      stateGraph: sg,
+      now: () => now++,
+      makeId: (prefix) => `${prefix}-${++idSeq}`,
+      projectRoot: tmpDir,
+      proxyManager: {
+        requestFromChild: async (_server, _method, payload) => {
+          if (payload.name !== 'list_tasks') throw new Error(`unexpected tool ${payload.name}`);
+          return {
+            content: [{
+              type: 'text',
+              text: JSON.stringify({
+                tasks: [{
+                  id: 'task-profile',
+                  status: 'running',
+                  provider: 'codex',
+                  model: 'gpt-5.6-sol',
+                  runner: 'codex-runner',
+                  agentSlug: 'ui-engineer',
+                  resourceGroup: 'frontend',
+                }],
+              }),
+            }],
+          };
+        },
+      },
+      defaultPrincipal: humanPrincipal({ transport: { channel: 'loopback' }, label: 'local-human' }),
+    });
+
+    let projection = await localService.getBoardProjectionWithRuntime({ projectId: 'agent-portal' });
+    let run = projection.cards.find(card => card.id === created.card.id).runs[0];
+
+    assert.equal(run.provider, 'codex');
+    assert.equal(run.model, 'gpt-5.6-sol');
+    assert.equal(run.runner, 'codex-runner');
+    assert.equal(run.agentSlug, 'ui-engineer');
+    assert.equal(run.resourceGroup, 'frontend');
+  });
+
   it('uses orchestrator context system load when task runtime omits capacity data', async () => {
     let calls = [];
     let proxyManager = {

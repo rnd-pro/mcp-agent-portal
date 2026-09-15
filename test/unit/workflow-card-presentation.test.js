@@ -4,6 +4,7 @@ import { resetLocalization } from 'symbiote-ui/locale';
 
 import { configurePortalLocalization } from '../../web/common/localization.js';
 import {
+  auditVerdictChip,
   deriveCardTicker,
   effectiveColumnAutomation,
   statusChipKind,
@@ -25,6 +26,16 @@ describe('workflow card presentation helpers', () => {
     assert.equal(statusChipKind('failed'), 'error');
     assert.equal(statusChipKind('needs_audit'), 'warning');
     assert.equal(statusChipKind('custom-stage'), '');
+  });
+
+  it('renders an audit rework request as attention rather than an error', () => {
+    let chip = auditVerdictChip({
+      flags: ['needs_audit'],
+      metadata: { escalation: { kind: 'rework', detail: 'Adjust the result' } },
+    });
+
+    assert.equal(chip.kind, 'warning');
+    assert.equal(chip.label, 'Rework');
   });
 
   it('summarizes the effective column mode from board mode and column automation', () => {

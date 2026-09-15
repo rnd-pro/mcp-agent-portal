@@ -30,6 +30,44 @@ function assertBehavior(sectionId, node) {
 }
 
 describe('Agent Portal routed layout behavior metadata', () => {
+  it('uses the control-focused home sidebar order and visibility defaults', () => {
+    let sections = getHomeSections();
+
+    assert.deepEqual(
+      sections.map((section) => section.id),
+      [
+        'dashboard',
+        'workflow-board',
+        'action-board',
+        'marketplace',
+        'topology',
+        'tool-explorer',
+        'orchestration',
+        'workflows',
+        'pipelines',
+        'resource-groups',
+        'skills',
+        'peer-review',
+        'monitor',
+        'runtime',
+        'spatial',
+        'settings',
+      ],
+    );
+    assert.deepEqual(
+      sections.filter((section) => section.visible !== false).map((section) => section.id),
+      [
+        'dashboard',
+        'workflow-board',
+        'action-board',
+        'topology',
+        'resource-groups',
+        'runtime',
+        'settings',
+      ],
+    );
+  });
+
   it('attaches responsive behavior metadata to every routed layout node', () => {
     let sections = [...getHomeSections(), ...getProjectSections()];
     assert.ok(sections.length > 0);

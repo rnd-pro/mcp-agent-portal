@@ -71,7 +71,8 @@ pg-workflow-card-inspector .wci-spinner {
 }
 
 pg-workflow-card-inspector .wci-held {
-  margin: 0 12px 10px;
+  margin-block: var(--sn-space-md) var(--sn-space-lg);
+  margin-inline: var(--sn-space-lg);
   padding: 6px 10px;
   border-radius: 6px;
   font-size: 11px;

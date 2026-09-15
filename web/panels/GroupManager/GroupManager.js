@@ -66,6 +66,9 @@ export class GroupManager extends Symbiote {
   _dragAgent = null;
   _pendingDeleteGroup = null;
   _deleteConfirmTimer = null;
+  _agentSectionObserver = null;
+  _agentSectionAlignmentFrame = 0;
+  _agentListBlockSize = 0;
 
   initCallback() {
     this.ref.refreshBtn.onclick = () => this.loadGroups();
@@ -152,11 +155,63 @@ export class GroupManager extends Symbiote {
     });
     this._renderUnassignedAgents(groups);
     this._bindBoard();
+    this._observeAgentSectionLayout();
   }
 
   _renderBoardMessage(message) {
+    this._resetAgentSectionLayout();
     this.ref.board.setAttribute('empty-text', message);
     this.ref.board.setBoard({ columns: [] });
+  }
+
+  _observeAgentSectionLayout() {
+    this._agentSectionObserver?.disconnect();
+    this._agentSectionObserver = null;
+    let lists = Array.from(this.ref.board.querySelectorAll('.gm-agent-list'));
+    if (typeof ResizeObserver === 'function') {
+      this._agentSectionObserver = new ResizeObserver(() => this._queueAgentSectionAlignment());
+      lists.forEach(list => this._agentSectionObserver.observe(list));
+    }
+    this._queueAgentSectionAlignment();
+  }
+
+  _queueAgentSectionAlignment() {
+    if (this._agentSectionAlignmentFrame) return;
+    this._agentSectionAlignmentFrame = requestAnimationFrame(() => {
+      this._agentSectionAlignmentFrame = 0;
+      this._syncAgentSectionAlignment();
+    });
+  }
+
+  _syncAgentSectionAlignment() {
+    let board = this.ref.board;
+    if (!board) return;
+    let lists = Array.from(board.querySelectorAll('.gm-agent-list'));
+    let blockSize = lists.reduce((largest, list) => {
+      let items = Array.from(list.children);
+      if (!items.length) return largest;
+      let firstRect = items[0].getBoundingClientRect();
+      let lastRect = items.at(-1).getBoundingClientRect();
+      return Math.max(largest, Math.ceil(lastRect.bottom - firstRect.top));
+    }, 0);
+    if (blockSize === this._agentListBlockSize) return;
+    this._agentListBlockSize = blockSize;
+    if (blockSize > 0) {
+      board.style.setProperty('--loc-agent-list-block-size', `${blockSize}px`);
+    } else {
+      board.style.removeProperty('--loc-agent-list-block-size');
+    }
+  }
+
+  _resetAgentSectionLayout() {
+    this._agentSectionObserver?.disconnect();
+    this._agentSectionObserver = null;
+    if (this._agentSectionAlignmentFrame) {
+      cancelAnimationFrame(this._agentSectionAlignmentFrame);
+      this._agentSectionAlignmentFrame = 0;
+    }
+    this._agentListBlockSize = 0;
+    this.ref.board?.style.removeProperty('--loc-agent-list-block-size');
   }
 
   _groupAgents(group) {
@@ -844,6 +899,13 @@ export class GroupManager extends Symbiote {
     this.ref.status.textContent = message;
     clearTimeout(this._statusTimer);
     this._statusTimer = setTimeout(() => { this.ref.status.textContent = ''; }, 2500);
+  }
+
+  disconnectedCallback() {
+    this._resetAgentSectionLayout();
+    clearTimeout(this._deleteConfirmTimer);
+    clearTimeout(this._statusTimer);
+    super.disconnectedCallback?.();
   }
 }
 

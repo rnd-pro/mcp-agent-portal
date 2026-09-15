@@ -9,6 +9,41 @@ import {
 } from '../../web/services/workflow-board.js';
 
 describe('workflow board web service', () => {
+  it('preserves the runtime execution profile on normalized runs', () => {
+    let board = normalizeWorkflowBoardPayload({
+      projection: {
+        board: {
+          id: 'agent-workflow-default',
+          columns: [{ id: 'in-progress', title: 'In Progress' }],
+          cards: [{
+            id: 'card-1',
+            title: 'Task',
+            columnId: 'in-progress',
+            metadata: { realization: { done: 2, total: 5 } },
+            runs: [{
+              id: 'run-1',
+              leaseOwner: 'ui-engineer',
+              provider: 'codex',
+              model: 'gpt-5.6-sol',
+              runner: 'codex-runner',
+              agentSlug: 'ui-engineer',
+              resourceGroup: 'frontend',
+            }],
+          }],
+        },
+      },
+    });
+    let run = board.cards[0].runs[0];
+
+    assert.equal(run.provider, 'codex');
+    assert.equal(run.model, 'gpt-5.6-sol');
+    assert.equal(run.runner, 'codex-runner');
+    assert.equal(run.agentSlug, 'ui-engineer');
+    assert.equal(run.resourceGroup, 'frontend');
+    assert.match(board.cards[0].raw.renderSignature, /codex/);
+    assert.match(board.cards[0].raw.renderSignature, /gpt-5\.6-sol/);
+  });
+
   it('preserves parent and child card references in normalized board payloads', () => {
     let board = normalizeWorkflowBoardPayload({
       projection: {

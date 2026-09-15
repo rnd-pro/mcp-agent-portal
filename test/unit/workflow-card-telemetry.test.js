@@ -91,6 +91,13 @@ describe('workflow card telemetry helpers', () => {
   });
 
   it('resolves the agent name by precedence', () => {
+    assert.equal(
+      agentName(
+        { assignedAgent: 'backend-engineer', owner: 'orchestrator' },
+        { leaseOwner: 'ui-engineer' },
+      ),
+      'ui-engineer',
+    );
     assert.equal(agentName({ assignedAgent: 'backend-engineer', owner: 'orchestrator' }), 'backend-engineer');
     assert.equal(agentName({ owner: 'orchestrator' }), 'orchestrator');
     assert.equal(agentName({}, { leaseOwner: 'worker-1' }), 'worker-1');

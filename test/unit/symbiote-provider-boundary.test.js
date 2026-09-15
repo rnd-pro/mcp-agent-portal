@@ -14,6 +14,7 @@ const IMPORT_MAP_FILES = ['web/index.html', 'demo/index.html', 'demo/build.js'];
 const REQUIRED_BROWSER_IMPORTS = ['three'];
 const REQUIRED_TRANSITIVE_IMPORTS = new Map([
   ['symbiote-engine/contracts', 'contracts/index.js'],
+  ['symbiote-engine/render-captions', 'render-captions.js'],
 ]);
 const BROWSER_FORBIDDEN_SPECIFIERS = new Set([
 ]);

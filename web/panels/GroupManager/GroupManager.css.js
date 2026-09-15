@@ -154,7 +154,7 @@ pg-group-manager {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  min-height: 34px;
+  min-block-size: var(--loc-agent-list-block-size, 34px);
   border-radius: 7px;
   transition: background-color 0.12s, outline-color 0.12s;
 }
