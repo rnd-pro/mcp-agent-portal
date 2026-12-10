@@ -13,13 +13,42 @@ import { withFileLock, writeJsonAtomic } from '../ops/file-lock.js';
  * A task source the tracker queue reads and writes back to. `listRows` must return fresh data on every call
  * (no caching), and `updateRow` must be visible to every reader once it resolves: the claim protocol relies on
  * both. A source that can write conditionally implements `compareAndSet`, and claims then need no settle delay.
+ *
+ * `updateRow`'s `guard` names fields the row must still hold (compared trimmed), so a write never lands on a
+ * row that moved or was replaced since it was read; on a mismatch the source throws `RowChangedError` and
+ * writes nothing.
  * @typedef {object} TrackerTaskSource
  * @property {string} id stable identifier of this source (used for the local journal and minted task ids)
  * @property {() => Promise<TrackerRow[]>} listRows
- * @property {(rowKey: string, patch: Record<string, string>) => Promise<void>} updateRow
+ * @property {(rowKey: string, patch: Record<string, string>, guard?: Record<string, string>) => Promise<void>} updateRow
+ * @property {boolean} [fixedFields] every row lists every field the source can store (a sheet's header);
+ *   the queue then refuses to claim when a field it writes is missing
  * @property {(rowKey: string, expected: Record<string, string>, patch: Record<string, string>) => Promise<boolean>} [compareAndSet]
  *   applies `patch` only when every `expected` field still holds that value; resolves whether it did
  */
+
+export class RowChangedError extends Error {
+  /**
+   * @param {string} rowKey
+   * @param {string} field
+   */
+  constructor(rowKey, field) {
+    super(`Tracker row ${rowKey} changed since it was read (${field}); nothing was written.`);
+    this.code = 'row_changed';
+  }
+}
+
+/**
+ * Throws `RowChangedError` unless the row holds every guarded value.
+ * @param {string} rowKey
+ * @param {Record<string, string>} fields
+ * @param {Record<string, string>} [guard]
+ */
+export function assertRowGuard(rowKey, fields, guard = {}) {
+  for (let [name, value] of Object.entries(guard)) {
+    if (String(fields[name] ?? '').trim() !== String(value ?? '').trim()) throw new RowChangedError(rowKey, name);
+  }
+}
 
 /** @type {Map<string, (config: object) => TrackerTaskSource>} */
 const SOURCE_TYPES = new Map();
@@ -97,10 +126,11 @@ export function createJsonFileTaskSource(config) {
         fields: stringFields(record),
       }));
     },
-    async updateRow(rowKey, patch) {
+    async updateRow(rowKey, patch, guard) {
       await withFileLock(lockPath, () => {
         let records = readRecords(filePath);
         let index = recordIndex(records, rowKey);
+        assertRowGuard(rowKey, stringFields(records[index]), guard);
         records[index] = {
           ...records[index],
           ...patch,

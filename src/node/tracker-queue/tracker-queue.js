@@ -3,18 +3,37 @@ import path from 'node:path';
 
 import { tryFileLock } from '../ops/file-lock.js';
 import { createQueueJournal } from './queue-journal.js';
-import { DEFAULT_FIELDS, findTask, formatClaim, newClaimToken, taskFromRow } from './tracker-rows.js';
+import { createClaimWriter, rowGuard } from './tracker-claim.js';
+import {
+  DEFAULT_FIELDS,
+  fillTemplate,
+  findTask,
+  formatClaim,
+  formatTrackerDate,
+  mappedPatch,
+  taskFromRow,
+} from './tracker-rows.js';
 
 /** @typedef {import('./task-sources.js').TrackerTaskSource} TrackerTaskSource */
 /** @typedef {import('./tracker-rows.js').TrackerTask} TrackerTask */
 /** @typedef {import('./tracker-rows.js').TrackerFieldMap} TrackerFieldMap */
 /** @typedef {import('./queue-journal.js').JournalEntry} JournalEntry */
 
+/** @typedef {'running' | 'done' | 'failed' | 'unknown'} TrackerRunState */
+
+/**
+ * A run's state, optionally with what to write back once it finished.
+ * @typedef {object} TrackerRunReport
+ * @property {TrackerRunState} state
+ * @property {string} [output] where the run's output lives (the mapped output field)
+ * @property {string} [notification] result message for people (overrides the configured template)
+ */
+
 /**
  * Runs claimed tasks. `start` must be idempotent per task id: after a crash the queue calls it again.
  * @typedef {object} TrackerDispatcher
  * @property {(task: TrackerTask) => Promise<{ sessionId: string }>} start
- * @property {(sessionId: string) => Promise<'running' | 'done' | 'failed' | 'unknown'>} status
+ * @property {(sessionId: string) => Promise<TrackerRunState | TrackerRunReport>} status
  */
 
 /**
@@ -34,9 +53,13 @@ import { DEFAULT_FIELDS, findTask, formatClaim, newClaimToken, taskFromRow } fro
  * @property {string} stateDir local journal and lock directory
  * @property {Partial<TrackerFieldMap>} [fields]
  * @property {string[]} [skipStatuses] statuses never taken (case-insensitive)
+ * @property {string[]} [eligibleStatuses] when set, only these statuses are taken (case-insensitive)
  * @property {Record<string, string>} [claimedPatch] fields written once a claim is won
  * @property {Record<string, string>} [donePatch]
  * @property {Record<string, string>} [failedPatch]
+ * @property {import('./tracker-rows.js').TrackerDateFormat} [dateFormat] for the startedAt and finishedAt fields
+ * @property {{ done?: string, failed?: string }} [notifications] templates for the notification field;
+ *   placeholders: {taskId} {owner} {sessionId} {reason}
  * @property {number} [concurrency] tasks this installation runs at once
  * @property {number} [leaseTtlMs] claim lifetime; renewed while the task runs
  * @property {number} [settleMs] wait before re-reading a written claim (sources without compareAndSet)
@@ -59,6 +82,21 @@ const DEFAULT_SKIP_STATUSES = [
   'draft',
   'rejected',
 ];
+
+const DEFAULT_NOTIFICATIONS = {
+  done: 'Done by {owner}: {sessionId}',
+  failed: 'Failed: {reason}',
+};
+
+/**
+ * @param {TrackerRunState | TrackerRunReport} value
+ * @returns {TrackerRunReport}
+ */
+function runReport(value) {
+  return typeof value === 'string' ? {
+    state: value,
+  } : value;
+}
 
 function emptyResult(busy = false) {
   return {
@@ -92,6 +130,7 @@ export function createTrackerQueue(options) {
     claimedPatch = {},
     donePatch = {},
     failedPatch = {},
+    dateFormat = 'iso',
     concurrency = 1,
     leaseTtlMs = 60 * 60_000,
     settleMs = 15_000,
@@ -112,6 +151,26 @@ export function createTrackerQueue(options) {
     ...options.fields,
   };
   let skipStatuses = new Set((options.skipStatuses ?? DEFAULT_SKIP_STATUSES).map(status => status.toLowerCase()));
+  let eligibleStatuses = options.eligibleStatuses
+    ? new Set(options.eligibleStatuses.map(status => status.toLowerCase()))
+    : null;
+  let notifications = {
+    ...DEFAULT_NOTIFICATIONS,
+    ...options.notifications,
+  };
+  formatTrackerDate(0, dateFormat);
+  let writtenFields = [...new Set([
+    fields.id,
+    fields.claim,
+    fields.session,
+    fields.startedAt,
+    fields.finishedAt,
+    fields.notification,
+    fields.output,
+    ...Object.keys(claimedPatch),
+    ...Object.keys(donePatch),
+    ...Object.keys(failedPatch),
+  ].filter(Boolean))];
   let owner = `${workerId}@${installationId}`;
   let sourceKey = crypto.createHash('sha256').update(source.id).digest('hex').slice(0, 12);
   let journal = createQueueJournal(path.join(stateDir, `${sourceKey}.json`));
@@ -147,63 +206,43 @@ export function createTrackerQueue(options) {
     return Boolean(task.claim && task.claim.expiresAt > now());
   }
 
-  async function writeClaim(task, observedAt) {
-    let claim = {
-      owner,
-      token: newClaimToken(),
-      expiresAt: now() + leaseTtlMs,
-    };
-    let patch = {
-      [fields.claim]: formatClaim(claim),
-    };
-    if (!task.hasExplicitId) patch[fields.id] = task.taskId;
-    if (source.compareAndSet) {
-      let expected = {
-        [fields.claim]: task.fields[fields.claim] ?? '',
-        [fields.id]: task.fields[fields.id] ?? '',
-      };
-      let won = await source.compareAndSet(task.rowKey, expected, patch);
-      return {
-        outcome: won ? 'won' : 'lost',
-        claim,
-      };
-    }
-    if (now() - observedAt > maxWriteLagMs) {
-      return {
-        outcome: 'slow_read',
-        claim,
-      };
-    }
-    await source.updateRow(task.rowKey, patch);
-    let writeLag = now() - observedAt;
-    await sleep(settleMs);
-    let { tasks } = await readTasks();
-    let fresh = findTask(tasks, task.taskId, task.rowKey);
-    if (fresh?.claim?.token !== claim.token) {
-      return {
-        outcome: 'lost',
-        claim,
-      };
-    }
-    if (writeLag > maxWriteLagMs) {
-      await source.updateRow(fresh.rowKey, {
-        [fields.claim]: '',
-      });
-      return {
-        outcome: 'uncertain',
-        claim,
-      };
-    }
-    return {
-      outcome: 'won',
-      claim,
-    };
+  function takenHere(task) {
+    let status = task.status.toLowerCase();
+    if (skipStatuses.has(status)) return false;
+    return !eligibleStatuses || eligibleStatuses.has(status);
   }
 
-  async function finish(entry, task, state, reason, result) {
+  function writeRow(task, patch) {
+    return source.updateRow(task.rowKey, patch, rowGuard(task, fields));
+  }
+
+  let writeClaim = createClaimWriter({
+    source,
+    fields,
+    owner,
+    leaseTtlMs,
+    settleMs,
+    maxWriteLagMs,
+    now,
+    sleep,
+    readTasks,
+  });
+
+  async function finish(entry, task, state, reason, result, report = {}) {
     if (task && task.claim?.token === entry.token) {
-      await source.updateRow(task.rowKey, {
+      let message = report.notification ?? fillTemplate(notifications[state], {
+        taskId: entry.taskId,
+        owner,
+        sessionId: entry.sessionId ?? '',
+        reason: reason ?? 'run failed',
+      });
+      await writeRow(task, {
         ...(state === 'done' ? donePatch : failedPatch),
+        ...mappedPatch([
+          [fields.finishedAt, formatTrackerDate(now(), dateFormat)],
+          [fields.notification, message],
+          ...(report.output ? [[fields.output, report.output]] : []),
+        ]),
         [fields.claim]: '',
       });
     }
@@ -228,13 +267,16 @@ export function createTrackerQueue(options) {
     }
     let sessionId;
     try {
-      ({ sessionId } = await dispatcher.start(task));
+      ({ sessionId } = await dispatcher.start({
+        ...task,
+        claimedStatus: entry.claimedStatus ?? task.status,
+      }));
     } catch (error) {
       await finish(entry, task, 'failed', `dispatch_failed: ${error.message}`, result);
       return;
     }
     if (task.sessionId !== sessionId) {
-      await source.updateRow(task.rowKey, {
+      await writeRow(task, {
         [fields.session]: sessionId,
       });
     }
@@ -262,7 +304,7 @@ export function createTrackerQueue(options) {
     let renewDue = current?.token !== entry.token || entry.expiresAt - now() < leaseTtlMs / 2;
     if (!renewDue) return;
     let expiresAt = now() + leaseTtlMs;
-    await source.updateRow(task.rowKey, {
+    await writeRow(task, {
       [fields.claim]: formatClaim({
         owner,
         token: entry.token,
@@ -284,13 +326,13 @@ export function createTrackerQueue(options) {
         await dispatch(entry, task, result);
         continue;
       }
-      let status = await dispatcher.status(entry.sessionId ?? '');
-      if (status === 'running') {
+      let report = runReport(await dispatcher.status(entry.sessionId ?? ''));
+      if (report.state === 'running') {
         await renewClaim(entry, task);
         continue;
       }
-      let reason = status === 'unknown' ? 'session_missing' : undefined;
-      await finish(entry, task, status === 'done' ? 'done' : 'failed', reason, result);
+      let reason = report.state === 'unknown' ? 'session_missing' : undefined;
+      await finish(entry, task, report.state === 'done' ? 'done' : 'failed', reason, result, report);
     }
   }
 
@@ -334,7 +376,7 @@ export function createTrackerQueue(options) {
   async function claimNew(tasks, result) {
     let running = journal.active().length;
     for (let task of canonicalTasks(tasks, result)) {
-      if (skipStatuses.has(task.status.toLowerCase())) continue;
+      if (!takenHere(task)) continue;
       let entry = journal.get(task.taskId);
       if (entry) {
         if (entry.state === 'done' || entry.state === 'failed') skip(result, task, `already_${entry.state}`);
@@ -354,9 +396,15 @@ export function createTrackerQueue(options) {
       }
       let { observedAt, tasks: freshTasks } = await readTasks();
       let fresh = findTask(freshTasks, task.taskId, task.rowKey);
-      if (!fresh || !assignedHere(fresh) || skipStatuses.has(fresh.status.toLowerCase())) continue;
+      if (!fresh || !assignedHere(fresh) || !takenHere(fresh)) continue;
       if (claimIsLive(fresh)) {
         skip(result, fresh, 'claimed');
+        continue;
+      }
+      let missing = source.fixedFields ? writtenFields.filter(name => !(name in fresh.fields)) : [];
+      if (missing.length) {
+        skip(result, fresh, 'missing_fields');
+        alert('missing_fields', `The task source has no ${missing.join(', ')} field; nothing is claimed until it does.`);
         continue;
       }
       let { outcome, claim } = await writeClaim(fresh, observedAt);
@@ -373,13 +421,24 @@ export function createTrackerQueue(options) {
         rowKey: fresh.rowKey,
         token: claim.token,
         state: 'claimed',
+        claimedStatus: fresh.status,
         expiresAt: claim.expiresAt,
         updatedAt: now(),
       };
       journal.put(claimed);
-      if (Object.keys(claimedPatch).length) await source.updateRow(fresh.rowKey, claimedPatch);
+      let startPatch = {
+        ...claimedPatch,
+        ...mappedPatch([
+          [fields.startedAt, formatTrackerDate(now(), dateFormat)],
+        ]),
+      };
+      let claimedTask = {
+        ...fresh,
+        claim,
+      };
+      if (Object.keys(startPatch).length) await writeRow(claimedTask, startPatch);
       running += 1;
-      await dispatch(claimed, fresh, result);
+      await dispatch(claimed, claimedTask, result);
     }
   }
 

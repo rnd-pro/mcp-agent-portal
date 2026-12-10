@@ -11,6 +11,7 @@ import { writeJsonAtomic } from '../ops/file-lock.js';
  * @property {string} token claim token on the row
  * @property {'claimed' | 'running' | 'done' | 'failed'} state
  * @property {string} [sessionId]
+ * @property {string} [claimedStatus] the row's status when the claim was won
  * @property {string} [reason]
  * @property {number} expiresAt claim expiry written to the row
  * @property {number} updatedAt

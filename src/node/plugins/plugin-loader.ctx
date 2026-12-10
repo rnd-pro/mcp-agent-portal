@@ -6,8 +6,9 @@ Scans `config.plugins` for enabled plugins, dynamically imports them from
 
 ## Plugin Interface
 ```
-{ init(portalAPI, config), destroy(), onAlert?(alert), singleton? }
+{ init(portalAPI, config), destroy(), onAlert?(alert), singleton?, runsHere?(config) }
 ```
+`runsHere(config)` returning false skips the plugin in this backend before any lease is taken.
 `singleton: true` (watchers: Telegram bot, tracker queue) runs the plugin in only one backend sharing the
 portal config: a lease file in `<config dir>/plugin-leases/`; other backends stand by and take over when the
 holder process is gone.
@@ -19,7 +20,6 @@ holder process is gone.
   - `destroyAll()` — graceful shutdown of all active plugins
   - `dispatchAlert(alert)` — forward system events to plugins with `onAlert()`
   - `takeOverStandby()` — start standby singleton plugins whose holder stopped (also on a 30 s timer)
-- `pluginStateDir(env)` — plugin state directory next to the portal config
 
 ## Portal API (passed to plugins)
 - `adapterPool` — AdapterPool instance for LLM calls

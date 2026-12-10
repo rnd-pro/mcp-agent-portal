@@ -11,6 +11,7 @@ import { createProjectGraphRoutes } from './routes/project-graph-routes.js';
 import { createSettingsRoutes } from './routes/settings-routes.js';
 import { createAudioTranscribeRoutes } from './routes/audio-transcribe-routes.js';
 import { createStateRoutes } from './routes/state-routes.js';
+import { createTrackerQueueRoutes } from './routes/tracker-queue-routes.js';
 import { createWorkflowBoardRoutes } from './routes/workflow-board-routes.js';
 
 /**
@@ -28,6 +29,7 @@ export function createRoutes(ctx) {
     ...createStateRoutes(ctx),
     ...createWorkflowBoardRoutes(ctx),
     ...createAudioTranscribeRoutes(),
+    ...createTrackerQueueRoutes(),
   };
 }
 

@@ -123,6 +123,11 @@ export class PluginLoader {
           continue;
         }
 
+        if (typeof pluginInstance.runsHere === 'function' && !pluginInstance.runsHere(pluginConfig)) {
+          this._report('info', `[PluginLoader] "${pluginName}" is configured for another installation; not started`);
+          continue;
+        }
+
         await this._start(pluginName, pluginInstance, pluginConfig);
       } catch (err) {
         this._report('error', `[PluginLoader] Failed to load plugin "${pluginName}"`, err);

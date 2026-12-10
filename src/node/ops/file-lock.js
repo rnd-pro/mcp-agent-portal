@@ -138,12 +138,14 @@ export function withFileLockSync(lockPath, fn, options = {}) {
  * Write JSON atomically (tmp file + rename).
  * @param {string} filePath
  * @param {unknown} value
+ * @param {{ mode?: number, dirMode?: number }} [options] permissions for a private file and its new directory
  */
-export function writeJsonAtomic(filePath, value) {
+export function writeJsonAtomic(filePath, value, options = {}) {
   fs.mkdirSync(path.dirname(filePath), {
     recursive: true,
+    ...(options.dirMode ? { mode: options.dirMode } : {}),
   });
   let tmpPath = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
-  fs.writeFileSync(tmpPath, JSON.stringify(value, null, 2));
+  fs.writeFileSync(tmpPath, JSON.stringify(value, null, 2), options.mode ? { mode: options.mode } : undefined);
   fs.renameSync(tmpPath, filePath);
 }

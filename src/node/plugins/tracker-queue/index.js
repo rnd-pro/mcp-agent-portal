@@ -4,6 +4,7 @@ import path from 'node:path';
 
 import { createBoardDispatcher } from '../../tracker-queue/board-dispatcher.js';
 import { createTaskSource } from '../../tracker-queue/task-sources.js';
+import '../../tracker-queue/google-sheets-source.js';
 import { createTrackerQueue } from '../../tracker-queue/tracker-queue.js';
 import { getWorkflowBoardService } from '../../workflow-board-service.js';
 import { portalStateDir } from '../../ops/portal-paths.js';
@@ -27,10 +28,20 @@ export function defaultInstallationId(env = process.env) {
 }
 
 /**
+ * With `onlyInstallation` set, only that installation runs the queue (the one holding the task source's
+ * sign-in), and other backends sharing the portal config do not even take the singleton lease.
+ * @param {{ onlyInstallation?: string }} config
+ * @returns {boolean}
+ */
+export function runsHere(config) {
+  return !config.onlyInstallation || config.onlyInstallation === defaultInstallationId();
+}
+
+/**
  * Tracker queue plugin. Config (`plugins["tracker-queue"]` in the portal config):
- * `workerId`, `source` ({ type, ... }), optional `installationId`, `fields`, `skipStatuses`, `claimedPatch`,
- * `donePatch`, `failedPatch`, `concurrency`, `leaseTtlMs`, `settleMs`, `maxWriteLagMs`, `pollIntervalMs`,
- * `boardId`, `columnId`.
+ * `workerId`, `source` ({ type, ... }), optional `installationId`, `onlyInstallation`, `fields`, `skipStatuses`,
+ * `eligibleStatuses`, `claimedPatch`, `donePatch`, `failedPatch`, `dateFormat`, `notifications`, `concurrency`,
+ * `leaseTtlMs`, `settleMs`, `maxWriteLagMs`, `pollIntervalMs`, `boardId`, `columnId`, `autoRun`.
  * @param {{ mcpProxy?: object }} portalAPI
  * @param {object} config
  */
@@ -40,11 +51,14 @@ export async function init(portalAPI, config) {
     return;
   }
   let source = createTaskSource(config.source);
+  let onAlert = alert => portalAPI.mcpProxy?.pluginLoader?.dispatchAlert(alert);
   let dispatcher = createBoardDispatcher({
     service: getWorkflowBoardService(portalAPI.mcpProxy ?? null),
     boardId: config.boardId,
     columnId: config.columnId,
     sourceId: source.id,
+    autoRun: config.autoRun,
+    onAlert,
   });
   let queue = createTrackerQueue({
     ...config,
@@ -52,7 +66,7 @@ export async function init(portalAPI, config) {
     dispatcher,
     installationId: config.installationId || defaultInstallationId(),
     stateDir: path.join(portalStateDir(), 'tracker-queue'),
-    onAlert: alert => portalAPI.mcpProxy?.pluginLoader?.dispatchAlert(alert),
+    onAlert,
   });
 
   let tick = async () => {
@@ -82,6 +96,7 @@ export async function destroy() {
 
 export default {
   singleton,
+  runsHere,
   init,
   destroy,
 };

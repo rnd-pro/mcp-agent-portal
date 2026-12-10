@@ -23,7 +23,11 @@ In the portal config (`~/.agent-portal/agent-portal.json`, or `PORTAL_CONFIG_PAT
         "title": "Task",
         "description": "Details",
         "claim": "Claim",
-        "session": "Session ID"
+        "session": "Session ID",
+        "startedAt": "Started",
+        "finishedAt": "Finished",
+        "notification": "Notification",
+        "output": "Output"
       },
       "claimedPatch": {
         "Status": "In progress"
@@ -37,18 +41,58 @@ In the portal config (`~/.agent-portal/agent-portal.json`, or `PORTAL_CONFIG_PAT
 }
 ```
 
-- `fields` maps each role to the tracker's column name; unset roles use the role name.
-- `skipStatuses` (default `done`, `draft`, `rejected`, case-insensitive) are never taken.
+- `fields` maps each role to the tracker's column name; unset roles use the role name. `startedAt`, `finishedAt`, `notification` and `output` are only written when mapped.
+- `skipStatuses` (default `done`, `draft`, `rejected`, case-insensitive) are never taken; with `eligibleStatuses` set, only those statuses are taken.
 - `claimedPatch`, `donePatch`, `failedPatch` are written when a claim is won and when the run ends.
+- `dateFormat` for the start and finish times: `iso` (default), `date` or `datetime` (local time).
+- `notifications` templates for the notification field: `done` (default `Done by {owner}: {sessionId}`) and `failed` (default `Failed: {reason}`); placeholders `{taskId}`, `{owner}`, `{sessionId}`, `{reason}`. The output field gets the board card that ran the task.
 - `concurrency` (default 1), `pollIntervalMs` (default 60 s), `leaseTtlMs` (default 1 h).
-- `boardId` and `columnId` choose where cards land; the default is the board's intake column, where cards wait for a person. Use a column whose automation runs cards to have tasks start on their own.
+- `boardId` and `columnId` choose where cards land; the default is the board's intake column, where cards wait for a person.
+- `autoRun` runs tasks without intake approval: a task claimed in one of `autoRun.statuses` (for example `["New"]`) lands in the column that orchestrates on enter (or `autoRun.columnId`) with the execution contract auto-orchestration needs, `autoRun.owner` (default `orchestrator`) and `autoRun.acceptanceCriteria` (default: one criterion naming the task). The board's mode and pickup must allow automatic orchestration; when the board holds the card back, an `auto_run_waiting` alert says why.
 - `installationId` defaults to this host plus the installation profile (`AGENT_POOL_PROFILE_DIR`), so the desktop app and a terminal portal with separate profiles are separate installations.
+- `onlyInstallation` runs the queue only in the backend with that installation id (for example the desktop app that holds the Google sign-in); other backends sharing the settings file do not start it. The Google status endpoint and script below print the installation id.
 
 ## Task sources
 
 A source lists rows and updates fields of a row (see `TrackerTaskSource` in `src/node/tracker-queue/task-sources.js`). `listRows` must return fresh data and an `updateRow` must be visible to every reader once it resolves. A source that can write conditionally also implements `compareAndSet`. Register a new type with `registerTaskSourceType(type, factory)`.
 
-Built in: `json-file`, a JSON array of records (or `{ "rows": [...] }`) on a local or shared disk, with lockfile-serialized writes and `compareAndSet`.
+`updateRow` takes a guard, fields the row must still hold, so a write never lands on a row that moved or was replaced; the queue guards each write with the task id (or, before an id-less row is claimed, its empty id and title). A source whose rows list every column it can store (`fixedFields`, a sheet's header) makes the queue refuse to claim while a column it writes is missing.
+
+Built in:
+
+- `json-file`, a JSON array of records (or `{ "rows": [...] }`) on a local or shared disk, with lockfile-serialized writes and `compareAndSet`.
+- `google-sheets`, one tab of a Google spreadsheet, described below.
+
+## Google Sheets
+
+```json
+"source": {
+  "type": "google-sheets",
+  "spreadsheetId": "<spreadsheet id from the sheet URL>",
+  "sheet": "<tab name>",
+  "headerRow": 1,
+  "auth": {
+    "type": "oauth"
+  }
+}
+```
+
+- The header row names the fields, so `fields` maps roles to header names; every later non-empty row is a task and its row key is the sheet row number. Values are read as displayed and written as raw text, never parsed as formulas.
+- Sheets has no conditional write and its values API exposes no revision to compare, so claims use the timed claim-and-verify above, and each write first re-reads the header and the row and writes nothing when the guarded values changed. Rows may be inserted, moved or sorted while the queue runs.
+- Each claim costs about five reads and three writes; the default Sheets quota (60 reads a minute per user) allows a 60 s poll with several new tasks at once.
+- The source id (journal, minted task ids) is the spreadsheet id plus the tab name: renaming the tab mints new ids for id-less rows.
+
+### Google sign-in
+
+The source acts as the Google account that signs in, through the OAuth flow for installed apps: the system browser shows Google's consent screen and returns to a one-time listener on `127.0.0.1`; the code exchange uses PKCE. The scope is `spreadsheets` (`drive.file` only covers files the app created or opened through a picker), plus `openid email` to show which account signed in.
+
+- Credentials live in `google/` of the backend's portal state folder, never in the settings file or the repository: `oauth-client.json` (the Desktop app client JSON downloaded from Google Cloud) and `token.json` (the refresh token, owner-only permissions).
+- Sign in from the backend: `POST /api/tracker-queue/google/authorize` opens the browser; `GET /api/tracker-queue/google/status` shows the account, granted scopes and installation id; `POST /api/tracker-queue/google/sign-out` revokes and deletes the token. These routes answer loopback requests from the portal's own pages only.
+- Or from a terminal: `node scripts/tracker-google-auth.js status|authorize|sign-out`, with `PORTAL_STATE_DIR` set to the backend's state folder (and `AGENT_POOL_PROFILE_DIR` to its profile for the matching installation id).
+- When the refresh token expires or is revoked, the token file is removed and polls fail with `google_auth_required` until someone signs in again. A Google Cloud project whose consent screen is External and in Testing issues refresh tokens that expire after 7 days.
+- `auth.type` selects the credential kind; `oauth` is the only one today. A service account would be another type behind the same interface (see `createGoogleAuth` in `src/node/tracker-queue/google-auth.js`).
+
+To set up the OAuth client: in a Google Cloud project enable the Google Sheets API, configure the OAuth consent screen (Internal for a Workspace organization; otherwise External, with the signing-in account added as a test user), add the `spreadsheets` scope, create an OAuth client ID of type Desktop app (loopback redirects need no registration) and save its JSON as `oauth-client.json` in the folder above. Then share the spreadsheet with the account that signs in, as an editor.
 
 ## Claims
 

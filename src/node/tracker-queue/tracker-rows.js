@@ -10,6 +10,10 @@ import crypto from 'node:crypto';
  * @property {string} description
  * @property {string} claim claim record (owner, token, expiry)
  * @property {string} session session id of the run (written back)
+ * @property {string} startedAt time the claim was won (written back; '' leaves it unmapped)
+ * @property {string} finishedAt time the run finished (written back; '' leaves it unmapped)
+ * @property {string} notification short result message for people (written back; '' leaves it unmapped)
+ * @property {string} output where the run's output lives (written back; '' leaves it unmapped)
  */
 
 /** @type {TrackerFieldMap} */
@@ -21,7 +25,58 @@ export const DEFAULT_FIELDS = {
   description: 'description',
   claim: 'claim',
   session: 'session',
+  startedAt: '',
+  finishedAt: '',
+  notification: '',
+  output: '',
 };
+
+/** @typedef {'iso' | 'date' | 'datetime'} TrackerDateFormat */
+
+function pad(value) {
+  return String(value).padStart(2, '0');
+}
+
+/** @type {Record<TrackerDateFormat, (date: Date) => string>} */
+const DATE_FORMATS = {
+  iso: date => date.toISOString(),
+  date: date => `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`,
+  datetime: date => `${DATE_FORMATS.date(date)} ${pad(date.getHours())}:${pad(date.getMinutes())}`,
+};
+
+/**
+ * @param {number} epochMs
+ * @param {TrackerDateFormat} [format] `date` and `datetime` use the machine's local time zone
+ * @returns {string}
+ */
+export function formatTrackerDate(epochMs, format = 'iso') {
+  let formatter = DATE_FORMATS[format];
+  if (!formatter) throw new Error(`Unknown tracker date format "${format}". Known formats: ${Object.keys(DATE_FORMATS).join(', ')}.`);
+  return formatter(new Date(epochMs));
+}
+
+/**
+ * A patch that sets each mapped field; unmapped fields ('' names) are left out.
+ * @param {Array<[string, string]>} entries [field name, value]
+ * @returns {Record<string, string>}
+ */
+export function mappedPatch(entries) {
+  let patch = {};
+  for (let [name, value] of entries) {
+    if (name) patch[name] = value;
+  }
+  return patch;
+}
+
+/**
+ * Fill `{name}` placeholders of a message template.
+ * @param {string} template
+ * @param {Record<string, string>} values
+ * @returns {string}
+ */
+export function fillTemplate(template, values) {
+  return template.replace(/\{(\w+)\}/g, (match, name) => values[name] ?? '');
+}
 
 /**
  * @typedef {object} TrackerClaim
@@ -96,6 +151,7 @@ export function stableTaskId(sourceId, fields, fieldMap) {
  * @property {string} sessionId
  * @property {boolean} hasExplicitId
  * @property {Record<string, string>} fields
+ * @property {string} [claimedStatus] the row's status when the claim was won (set for the dispatcher)
  */
 
 /**

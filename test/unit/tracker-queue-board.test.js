@@ -123,6 +123,48 @@ describe('tracker queue on the workflow board', () => {
     assert.equal(await dispatcher.status('missing-card'), 'unknown');
   });
 
+  it('sends claimed New tasks straight to the orchestrate column and others to intake', async () => {
+    let alerts = [];
+    let dispatcher = createBoardDispatcher({
+      service,
+      sourceId: 'memory:test',
+      autoRun: {
+        statuses: [
+          'New',
+        ],
+      },
+      onAlert: alert => alerts.push(alert),
+    });
+
+    await dispatcher.start({
+      taskId: 'OPS-10',
+      title: 'Automatic',
+      description: 'Runs without approval.',
+      status: 'In progress',
+      claimedStatus: 'New',
+    });
+    await dispatcher.start({
+      taskId: 'OPS-11',
+      title: 'Needs approval',
+      description: '',
+      status: 'Review',
+    });
+
+    let automatic = service.getCard('tracker-ops-10');
+    let board = service.ensureBoard(automatic.boardId);
+    let column = board.columns.find(item => item.id === automatic.columnId);
+    assert.equal(column.automation.action, 'orchestrate');
+    assert.equal(column.automation.trigger, 'on_enter');
+    assert.equal(automatic.owner, 'orchestrator');
+    assert.deepEqual(automatic.acceptanceCriteria, [
+      'The tracker task "Automatic" is done as described.',
+    ]);
+    let manual = service.getCard('tracker-ops-11');
+    assert.notEqual(manual.columnId, automatic.columnId);
+    assert.equal(manual.owner ?? null, null);
+    for (let alert of alerts) assert.equal(alert.reason, 'auto_run_waiting');
+  });
+
   it('runs as a portal plugin that polls its configured source', async () => {
     let previousStateDir = process.env.PORTAL_STATE_DIR;
     process.env.PORTAL_STATE_DIR = path.join(tmpDir, 'portal');
