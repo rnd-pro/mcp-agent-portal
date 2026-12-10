@@ -19,10 +19,10 @@ Requirements: Xcode Command Line Tools, Rust (`rustup`), Node 20+.
 cd agent-portal
 git submodule update --init packages/agent-pool-mcp packages/project-graph-mcp packages/symbiote-ui packages/symbiote-engine
 npm install
-npm run build
-# symbiote-ui and symbiote-engine are imported by name but not installed by package.json:
+# symbiote-ui and symbiote-engine are imported by name but not installed by package.json; link them before the web build:
 ln -sfn ../packages/symbiote-ui node_modules/symbiote-ui
 ln -sfn ../packages/symbiote-engine node_modules/symbiote-engine
+npm run build
 (cd packages/agent-pool-mcp && npm ci)
 
 cd desktop
