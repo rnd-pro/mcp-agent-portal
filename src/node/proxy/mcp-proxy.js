@@ -16,6 +16,7 @@ import { ChatWsServer } from './chat-ws-server.js';
 import { TaskRouter } from './task-router.js';
 import { MCPMultiplexer } from './mcp-multiplexer.js';
 import { resolveServerLaunch } from './bundled-servers.js';
+import { ServerProcessRegistry, stopOrphanedServers } from './server-process-registry.js';
 
 let pkgJson;
 try {
@@ -28,6 +29,7 @@ try {
 const SERVER_VERSION = `${pkgJson.version}+${Date.now()}`;
 
 const CONFIG_PATH = process.env.PORTAL_CONFIG_PATH || path.join(os.homedir(), '.agent-portal', 'agent-portal.json');
+const SERVER_PROCESSES_DIR = path.join(path.dirname(CONFIG_PATH), 'mcp-servers');
 
 const MAX_CRASHES = 10;
 const DISABLED_MCP_SERVERS = new Set(['context-x']);
@@ -94,6 +96,11 @@ export class MCPProxyManager {
     
     this.chatWsServer = new ChatWsServer(this);
     this.taskRouter = new TaskRouter(this);
+
+    for (let orphan of stopOrphanedServers(SERVER_PROCESSES_DIR)) {
+      console.error(`[mcp-proxy] stopped ${orphan.name} (pid ${orphan.pid}) left by a backend that exited without cleanup`);
+    }
+    this.serverProcesses = new ServerProcessRegistry(SERVER_PROCESSES_DIR);
 
     this.loadConfig();
   }
@@ -420,6 +427,7 @@ export class MCPProxyManager {
     });
     settings.process = child;
     settings.pid = child.pid;
+    this.serverProcesses.add(serverName, child.pid);
 
     // Send synthetic initialize shortly after spawning
     setTimeout(() => {
@@ -478,6 +486,7 @@ export class MCPProxyManager {
     child.on('exit', (code, signal) => {
       settings.process = null;
       settings.pid = null;
+      this.serverProcesses.remove(child.pid);
 
       // P1: Immediately reject all pending requests for this server
       for (let [key, req] of this.pendingRequests) {
