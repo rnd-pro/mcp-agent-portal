@@ -96,9 +96,12 @@ impl Settings {
             .or(file.portal_dir)
             .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."));
         let portal_dir = portal_dir.canonicalize().unwrap_or(portal_dir);
+        // ~/Projects rather than home: the backend's MCP servers index the project root.
+        let home = app.path().home_dir().ok();
         let project_root = env_path("HARNESS_PROJECT_ROOT")
             .or(file.project_root)
-            .or_else(|| app.path().home_dir().ok())
+            .or_else(|| home.as_ref().map(|home| home.join("Projects")).filter(|dir| dir.is_dir()))
+            .or(home)
             .ok_or("no project root")?;
         let isolate = std::env::var("HARNESS_ISOLATE_CLI_HOMES").map(|value| value != "0").ok()
             .or(file.isolate_cli_homes)

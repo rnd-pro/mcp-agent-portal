@@ -36,7 +36,7 @@ npm run build      # src-tauri/target/release/bundle/macos/Agent Portal.app and 
 A development or locally built app runs the Agent Portal checkout it was built from. To use another checkout, a project folder or a fixed port, set them in `~/Library/Application Support/com.rnd-pro.agent-portal/harness.json` or in the environment:
 
 - `portalDir` / `HARNESS_PORTAL_DIR`: the Agent Portal checkout.
-- `projectRoot` / `HARNESS_PROJECT_ROOT`: the folder the backend starts in (default: home).
+- `projectRoot` / `HARNESS_PROJECT_ROOT`: the folder the backend starts in and its MCP servers index (default: `~/Projects`, or home when that folder does not exist).
 - `node` / `HARNESS_NODE`: the Node binary.
 - `port` / `HARNESS_PORT`: a fixed port (default: a free one).
 - `profileDir` / `HARNESS_PROFILE_DIR`: the installation profile (default: the app data folder).
