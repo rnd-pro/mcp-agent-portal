@@ -8,7 +8,7 @@ A Tauri app that runs Agent Portal (with Agent Pool inside it) as a supervised l
 - Restarts the backend with backoff when it exits or stops answering; after 5 crashes in 2 minutes it stops trying and shows the error. Harness > Restart Backend (Cmd+Shift+R) starts it again; Harness > Backend Status (Cmd+Shift+S) shows the state, log file and process.
 - Stops the backend's whole process group on quit. The backend also stops itself when the app is gone, even after a force quit (`PORTAL_PARENT_PID`). MCP servers run in their own process groups; a backend records them in `~/.agent-portal/mcp-servers/`, and the next backend stops the ones a crashed backend left running.
 - Gives this installation its own Claude Code, Codex and Kimi homes (`AGENT_POOL_PROFILE_DIR`), so its sessions, settings and sign-ins never mix with your terminal CLIs or another installation. Credentials are not copied: sign Claude Code in once for the profile with the command the status page shows (`CLAUDE_CONFIG_DIR=... claude`, then `/login`).
-- Runs the `agent-pool` MCP server from this checkout's `packages/agent-pool-mcp` submodule instead of the command in the shared portal config (usually `npx -y agent-pool-mcp`, the npm release), so the app uses the pinned Agent Pool (`AGENT_PORTAL_BUNDLED_SERVERS=1`).
+- Runs the `agent-pool` and `project-graph` MCP servers from this checkout's `packages/` submodules instead of the commands in the shared portal config (usually `npx -y <package>`, the npm release), so the app uses the pinned versions (`AGENT_PORTAL_BUNDLED_SERVERS=1`).
 - Preselects Claude Code as the provider for new chats (`AGENT_PORTAL_DEFAULT_PROVIDER=claude`; the web portal keeps its own order when the variable is unset).
 - Finds Node and the agent CLIs through your login shell PATH, as a terminal would (a macOS app does not inherit it).
 
@@ -25,6 +25,7 @@ ln -sfn ../packages/symbiote-ui node_modules/symbiote-ui
 ln -sfn ../packages/symbiote-engine node_modules/symbiote-engine
 npm run build
 (cd packages/agent-pool-mcp && npm ci)
+(cd packages/project-graph-mcp && npm ci)
 
 cd desktop
 npm install

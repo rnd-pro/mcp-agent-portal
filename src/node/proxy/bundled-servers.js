@@ -7,6 +7,7 @@ let PACKAGES_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '.
 /** MCP servers this checkout ships as submodules, by their config name. */
 let BUNDLED_SERVER_PACKAGES = {
   'agent-pool': 'agent-pool-mcp',
+  'project-graph': 'project-graph-mcp',
 };
 
 /**

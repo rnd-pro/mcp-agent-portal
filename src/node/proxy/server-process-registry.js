@@ -5,6 +5,7 @@ import { isProcessAlive, killProcessTree } from '../ops/process.js';
 
 let FILE_PATTERN = /^backend-(\d+)\.json$/;
 let START_TOLERANCE_MS = 5000;
+let KILL_AFTER_MS = 3000;
 
 /**
  * @typedef {Object} ServerProcessEntry
@@ -68,24 +69,31 @@ export class ServerProcessRegistry {
 }
 
 /**
- * Stops the MCP server process groups recorded by backends that are no longer running.
- * A recorded pid is signalled only while its process start time still matches the record,
- * so a pid the system has since reused is left alone.
+ * Stops the MCP server process groups recorded by backends that are no longer running: SIGTERM, then
+ * SIGKILL for a group still running after killAfterMs (a server busy in synchronous work never runs
+ * its SIGTERM handler). A recorded pid is signalled only while its process start time still matches
+ * the record, so a pid the system has since reused is left alone.
  * @param {string} dir
  * @param {Object} [options]
  * @param {number} [options.ownerPid]
+ * @param {number} [options.killAfterMs]
  * @param {(pid: number) => boolean} [options.isAlive]
  * @param {(pid: number) => number | null} [options.readStartedAt]
- * @param {(pid: number) => boolean} [options.stop]
+ * @param {(pid: number, signal?: NodeJS.Signals) => boolean} [options.stop]
  * @returns {ServerProcessEntry[]} The stopped servers.
  */
 export function stopOrphanedServers(dir, options = {}) {
   let {
     ownerPid = process.pid,
+    killAfterMs = KILL_AFTER_MS,
     isAlive = isProcessAlive,
     readStartedAt = readProcessStartedAt,
     stop = killProcessTree,
   } = options;
+  let isSameProcess = (entry) => {
+    let startedAt = isAlive(entry.pid) ? readStartedAt(entry.pid) : null;
+    return startedAt !== null && Math.abs(startedAt - entry.startedAt) <= START_TOLERANCE_MS;
+  };
   let stopped = [];
   let files = [];
   try {
@@ -98,11 +106,17 @@ export function stopOrphanedServers(dir, options = {}) {
     if (!owner || owner === ownerPid || isAlive(owner)) continue;
     let filePath = path.join(dir, file);
     for (let entry of readEntries(filePath)) {
-      let startedAt = isAlive(entry.pid) ? readStartedAt(entry.pid) : null;
-      if (startedAt === null || Math.abs(startedAt - entry.startedAt) > START_TOLERANCE_MS) continue;
-      if (stop(entry.pid)) stopped.push(entry);
+      if (!isSameProcess(entry) || !stop(entry.pid, 'SIGTERM')) continue;
+      stopped.push(entry);
     }
     fs.rmSync(filePath, { force: true });
+  }
+  if (stopped.length) {
+    setTimeout(() => {
+      for (let entry of stopped) {
+        if (isSameProcess(entry)) stop(entry.pid, 'SIGKILL');
+      }
+    }, killAfterMs).unref();
   }
   return stopped;
 }

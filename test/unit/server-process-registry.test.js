@@ -18,8 +18,8 @@ function makeDir() {
   return dir;
 }
 
-function spawnServer() {
-  let child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
+function spawnServer(script = 'setInterval(() => {}, 1000)') {
+  let child = spawn(process.execPath, ['-e', script], {
     stdio: 'ignore',
     detached: true,
   });
@@ -66,6 +66,18 @@ describe('stopOrphanedServers', () => {
     assert.deepEqual(stopped.map((entry) => entry.name), ['project-graph']);
     assert.ok(await waitForExit(server.pid));
     assert.equal(fs.existsSync(registry.file), false);
+  });
+
+  it('kills a server that ignores SIGTERM', async () => {
+    let dir = makeDir();
+    let server = spawnServer('process.on("SIGTERM", () => {}); setInterval(() => {}, 1000)');
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    new ServerProcessRegistry(dir, await deadPid()).add('project-graph', server.pid);
+
+    stopOrphanedServers(dir, { killAfterMs: 200 });
+
+    assert.ok(isProcessAlive(server.pid));
+    assert.ok(await waitForExit(server.pid));
   });
 
   it('leaves the servers of a running backend alone', async () => {

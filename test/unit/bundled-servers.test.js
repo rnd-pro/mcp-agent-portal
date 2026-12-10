@@ -29,6 +29,19 @@ describe('resolveServerLaunch', () => {
     assert.ok(fs.existsSync(launch.args[0]));
   });
 
+  it('runs project-graph from its submodule entry in the harness', () => {
+    let settings = {
+      command: 'npx',
+      args: [
+        '-y',
+        'project-graph-mcp',
+      ],
+    };
+    let launch = resolveServerLaunch('project-graph', settings, { AGENT_PORTAL_BUNDLED_SERVERS: '1' });
+    assert.equal(launch.bundled, true);
+    assert.match(launch.args[0], /packages[\\/]project-graph-mcp[\\/]src[\\/]network[\\/]server\.js$/);
+  });
+
   it('leaves servers without a submodule unchanged', () => {
     let settings = {
       command: 'npx',
