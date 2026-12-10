@@ -1,0 +1,54 @@
+# Agent Portal desktop harness
+
+A Tauri app that runs Agent Portal (with Agent Pool inside it) as a supervised local backend and shows its web UI.
+
+## What it does
+
+- Starts `node <portal>/index.js --web` on a free local port and opens the UI once `/api/health` answers.
+- Restarts the backend with backoff when it exits or stops answering; after 5 crashes in 2 minutes it stops trying and shows the error. Harness > Restart Backend (Cmd+Shift+R) starts it again; Harness > Backend Status (Cmd+Shift+S) shows the state, log file and process.
+- Stops the backend's whole process group on quit. The backend also stops itself when the app is gone, even after a force quit (`PORTAL_PARENT_PID`).
+- Gives this installation its own Claude Code, Codex and Kimi homes (`AGENT_POOL_PROFILE_DIR`), so its sessions, settings and sign-ins never mix with your terminal CLIs or another installation. Credentials are not copied: sign Claude Code in once for the profile with the command the status page shows (`CLAUDE_CONFIG_DIR=... claude`, then `/login`).
+- Finds Node and the agent CLIs through your login shell PATH, as a terminal would (a macOS app does not inherit it).
+
+## Build and run on macOS
+
+Requirements: Xcode Command Line Tools, Rust (`rustup`), Node 20+.
+
+```bash
+cd agent-portal
+git submodule update --init packages/agent-pool-mcp packages/project-graph-mcp packages/symbiote-ui packages/symbiote-engine
+npm install
+npm run build
+# symbiote-ui and symbiote-engine are imported by name but not installed by package.json:
+ln -sfn ../packages/symbiote-ui node_modules/symbiote-ui
+ln -sfn ../packages/symbiote-engine node_modules/symbiote-engine
+(cd packages/agent-pool-mcp && npm ci)
+
+cd desktop
+npm install
+npm run dev        # development window
+npm run build      # src-tauri/target/release/bundle/macos/Agent Portal.app and a .dmg
+```
+
+A development or locally built app runs the Agent Portal checkout it was built from. To use another checkout, a project folder or a fixed port, set them in `~/Library/Application Support/com.rnd-pro.agent-portal/harness.json` or in the environment:
+
+- `portalDir` / `HARNESS_PORTAL_DIR`: the Agent Portal checkout.
+- `projectRoot` / `HARNESS_PROJECT_ROOT`: the folder the backend starts in (default: home).
+- `node` / `HARNESS_NODE`: the Node binary.
+- `port` / `HARNESS_PORT`: a fixed port (default: a free one).
+- `profileDir` / `HARNESS_PROFILE_DIR`: the installation profile (default: the app data folder).
+- `isolateCliHomes` / `HARNESS_ISOLATE_CLI_HOMES=0`: use your own CLI homes instead.
+
+The backend log is in `~/Library/Logs/com.rnd-pro.agent-portal/portal.log`.
+
+## Smoke test
+
+1. Launch the app: the status page shows `starting`, then the portal UI opens.
+2. Harness > Backend Status shows `ready`, the port and the process id.
+3. `kill -9 <pid>` in a terminal: the status goes to `restarting`, then `ready` with a new process id and Restarts 1.
+4. Quit the app (Cmd+Q): `curl http://127.0.0.1:<port>/api/health` fails and `ps` shows no `index.js --web`.
+5. Sign Claude Code in for the profile, then run a chat with the Claude provider in the portal.
+
+## Tests
+
+`cd src-tauri && cargo test --lib` runs the supervisor tests (start and stop, crash restarts and giving up, a missing program) against a stand-in backend; they need `node` on PATH.
