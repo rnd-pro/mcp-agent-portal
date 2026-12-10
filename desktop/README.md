@@ -10,6 +10,7 @@ A Tauri app that runs Agent Portal (with Agent Pool inside it) as a supervised l
 - Gives this installation its own Claude Code, Codex and Kimi homes (`AGENT_POOL_PROFILE_DIR`), so its sessions, settings and sign-ins never mix with your terminal CLIs or another installation. Credentials are not copied: sign Claude Code in once for the profile with the command the status page shows (`CLAUDE_CONFIG_DIR=... claude`, then `/login`).
 - Runs the `agent-pool` and `project-graph` MCP servers from this checkout's `packages/` submodules instead of the commands in the shared portal config (usually `npx -y <package>`, the npm release), so the app uses the pinned versions (`AGENT_PORTAL_BUNDLED_SERVERS=1`).
 - Preselects Claude Code as the provider for new chats (`AGENT_PORTAL_DEFAULT_PROVIDER=claude`; the web portal keeps its own order when the variable is unset).
+- Adds no watcher or notification system of its own: board notifications appear in the portal UI's notification widget and alerts go through the portal's notification plugins. A plugin that watches something (the Telegram bot, the [tracker queue](../docs/tracker-queue.md)) runs in only one backend when the app and a terminal portal share `~/.agent-portal`; the other takes over when that backend stops.
 - Finds Node and the agent CLIs through your login shell PATH, as a terminal would (a macOS app does not inherit it).
 
 ## Build and run on macOS
