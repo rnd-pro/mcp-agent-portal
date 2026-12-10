@@ -130,6 +130,7 @@ impl Settings {
             ("PORTAL_WEB_ONLY".to_string(), "1".to_string()),
             // The backend stops itself when this app is gone, even after a force quit.
             ("PORTAL_PARENT_PID".to_string(), std::process::id().to_string()),
+            ("AGENT_PORTAL_DEFAULT_PROVIDER".to_string(), "claude".to_string()),
         ];
         if let Some(dir) = &self.profile_dir {
             env.push(("AGENT_POOL_PROFILE_DIR".to_string(), dir.display().to_string()));
