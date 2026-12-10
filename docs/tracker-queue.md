@@ -61,6 +61,6 @@ Built in: `json-file`, a JSON array of records (or `{ "rows": [...] }`) on a loc
 
 - The stable task id is the row's id field, or, for a row without one, an id minted from the source, assignee, title and description; it is written back with the claim.
 - Rows sharing a stable id are one task: only one row is considered (the claimed or finished one, else the first). A re-published copy of a finished task is not run again.
-- The installation keeps a journal of the tasks it claimed in `<portal config dir>/tracker-queue/`; a task it finished stays finished there. To run a task again, give the row a new id.
+- The installation keeps a journal of the tasks it claimed in `tracker-queue/` of its portal state folder (`PORTAL_STATE_DIR`, default `~/.agent-portal`); a task it finished stays finished there. To run a task again, give the row a new id.
 
 Alerts (failed tasks, claim conflicts, withdrawn claims) go through the portal's plugin alerts, so the configured notification plugins deliver them.

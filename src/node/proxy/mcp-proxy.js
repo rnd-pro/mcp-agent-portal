@@ -3,7 +3,6 @@ import { spawn } from 'node:child_process';
 import { WebSocketServer } from 'ws';
 import fs from 'node:fs';
 import path from 'node:path';
-import os from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { AdapterPool } from '../adapters/pool.js';
 import { PluginLoader } from '../plugins/plugin-loader.js';
@@ -16,6 +15,8 @@ import { ChatWsServer } from './chat-ws-server.js';
 import { TaskRouter } from './task-router.js';
 import { MCPMultiplexer } from './mcp-multiplexer.js';
 import { resolveServerLaunch } from './bundled-servers.js';
+import { portalConfigPath, portalStatePath } from '../ops/portal-paths.js';
+import { updateConfig } from '../config-store.js';
 import { ServerProcessRegistry, stopOrphanedServers } from './server-process-registry.js';
 
 let pkgJson;
@@ -28,8 +29,8 @@ try {
 }
 const SERVER_VERSION = `${pkgJson.version}+${Date.now()}`;
 
-const CONFIG_PATH = process.env.PORTAL_CONFIG_PATH || path.join(os.homedir(), '.agent-portal', 'agent-portal.json');
-const SERVER_PROCESSES_DIR = path.join(path.dirname(CONFIG_PATH), 'mcp-servers');
+const CONFIG_PATH = portalConfigPath();
+const SERVER_PROCESSES_DIR = portalStatePath(['mcp-servers']);
 
 const MAX_CRASHES = 10;
 const DISABLED_MCP_SERVERS = new Set(['context-x']);
@@ -223,7 +224,7 @@ export class MCPProxyManager {
 
     // Auto-install core servers if missing
     const CORE_SERVERS = ['project-graph', 'agent-pool'];
-    let configUpdated = false;
+    let installedCore = [];
     for (let coreName of CORE_SERVERS) {
       if (!this.servers.has(coreName)) {
         let def = findInRegistry(coreName);
@@ -238,13 +239,13 @@ export class MCPProxyManager {
             crashes: 0,
             respawnTimer: null,
           });
-          configUpdated = true;
+          installedCore.push(coreName);
         }
       }
     }
     
-    if (configUpdated) {
-      this.#persistConfig();
+    if (installedCore.length) {
+      this.#persistConfig(installedCore);
     }
   }
 
@@ -689,7 +690,7 @@ export class MCPProxyManager {
     };
     this.servers.set(name, settings);
     this.spawnServer(name);
-    this.#persistConfig();
+    this.#persistConfig([name]);
     if (this.onServerChange) this.onServerChange('add', name);
   }
 
@@ -704,7 +705,7 @@ export class MCPProxyManager {
         try { process.kill(-s.process.pid, 'SIGTERM'); } catch (e) {}
       }
       this.servers.delete(name);
-      this.#persistConfig();
+      this.#persistConfig([name]);
       if (this.onServerChange) this.onServerChange('remove', name);
       this.broadcastMonitor({ jsonrpc: '2.0', method: 'event', params: { type: 'config_update', tool: name } });
     }
@@ -718,32 +719,29 @@ export class MCPProxyManager {
     this.multiplexerCallbacks.delete(cb);
   }
 
-  /** Persist current server list to config file. */
-  #persistConfig() {
+  /**
+   * Write the named servers' current definitions (or their removal) to the shared settings file. Only these
+   * entries change, so servers another portal process added or removed meanwhile are kept.
+   * @param {string[]} names
+   */
+  #persistConfig(names) {
     try {
-      let config = {};
-      if (fs.existsSync(CONFIG_PATH)) {
-        config = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8'));
-      }
-      config.mcpServers = {};
-      for (let [name, s] of this.inactiveServers) {
-        if (s.isRemote) continue; // Don't persist remote WS clients
-        config.mcpServers[name] = {
-          command: s.command,
-          args: s.args,
-          ...(s.env ? { env: s.env } : {}),
-        };
-      }
-      for (let [name, s] of this.servers) {
-        if (s.isRemote) continue; // Don't persist remote WS clients
-        config.mcpServers[name] = {
-          command: s.command,
-          args: s.args,
-          ...(s.env ? { env: s.env } : {}),
-        };
-      }
-      fs.mkdirSync(path.dirname(CONFIG_PATH), { recursive: true });
-      fs.writeFileSync(CONFIG_PATH, JSON.stringify(config, null, 2), 'utf8');
+      updateConfig((config) => {
+        config.mcpServers = config.mcpServers || {};
+        for (let name of names) {
+          let s = this.servers.get(name) || this.inactiveServers.get(name);
+          if (!s) {
+            delete config.mcpServers[name];
+            continue;
+          }
+          if (s.isRemote) continue; // Don't persist remote WS clients
+          config.mcpServers[name] = {
+            command: s.command,
+            args: s.args,
+            ...(s.env ? { env: s.env } : {}),
+          };
+        }
+      });
     } catch (err) {
       console.error('[Marketplace] Failed to persist config:', err.message);
     }

@@ -124,8 +124,8 @@ describe('tracker queue on the workflow board', () => {
   });
 
   it('runs as a portal plugin that polls its configured source', async () => {
-    let previousConfigPath = process.env.PORTAL_CONFIG_PATH;
-    process.env.PORTAL_CONFIG_PATH = path.join(tmpDir, 'portal', 'agent-portal.json');
+    let previousStateDir = process.env.PORTAL_STATE_DIR;
+    process.env.PORTAL_STATE_DIR = path.join(tmpDir, 'portal');
     let plugin = await import('../../src/node/plugins/tracker-queue/index.js');
     let filePath = path.join(tmpDir, 'plugin-tasks.json');
     fs.writeFileSync(filePath, JSON.stringify([
@@ -156,8 +156,8 @@ describe('tracker queue on the workflow board', () => {
       assert.ok(fs.existsSync(path.join(tmpDir, 'portal', 'tracker-queue')));
     } finally {
       await plugin.destroy();
-      if (previousConfigPath === undefined) delete process.env.PORTAL_CONFIG_PATH;
-      else process.env.PORTAL_CONFIG_PATH = previousConfigPath;
+      if (previousStateDir === undefined) delete process.env.PORTAL_STATE_DIR;
+      else process.env.PORTAL_STATE_DIR = previousStateDir;
     }
   });
 });

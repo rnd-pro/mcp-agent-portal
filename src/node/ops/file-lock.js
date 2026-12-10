@@ -110,6 +110,31 @@ export async function withFileLock(lockPath, fn, options = {}) {
 }
 
 /**
+ * Synchronous `withFileLock` for short critical sections in synchronous code; waits by blocking the thread.
+ * @template T
+ * @param {string} lockPath
+ * @param {() => T} fn
+ * @param {object} [options]
+ * @param {number} [options.timeoutMs]
+ * @param {number} [options.staleMs]
+ * @returns {T}
+ */
+export function withFileLockSync(lockPath, fn, options = {}) {
+  let deadline = Date.now() + (options.timeoutMs ?? 5_000);
+  let release = tryFileLock(lockPath, options);
+  while (!release) {
+    if (Date.now() >= deadline) throw new Error(`Timed out waiting for lock ${lockPath}`);
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+    release = tryFileLock(lockPath, options);
+  }
+  try {
+    return fn();
+  } finally {
+    release();
+  }
+}
+
+/**
  * Write JSON atomically (tmp file + rename).
  * @param {string} filePath
  * @param {unknown} value

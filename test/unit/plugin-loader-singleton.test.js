@@ -5,7 +5,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import { PluginLoader, pluginStateDir } from '../../src/node/plugins/plugin-loader.js';
+import { PluginLoader } from '../../src/node/plugins/plugin-loader.js';
+import { portalSettingsDir } from '../../src/node/ops/portal-paths.js';
 
 function watcherPlugin() {
   let plugin = {
@@ -65,7 +66,7 @@ describe('plugin loader singleton plugins', () => {
   });
 
   it('takes over a lease left by a backend that died without releasing it', async () => {
-    let lockPath = path.join(pluginStateDir(), 'plugin-leases', 'watcher.lock');
+    let lockPath = path.join(portalSettingsDir(), 'plugin-leases', 'watcher.lock');
     fs.mkdirSync(path.dirname(lockPath), {
       recursive: true,
     });

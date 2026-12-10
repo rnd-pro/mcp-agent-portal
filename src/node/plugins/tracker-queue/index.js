@@ -6,7 +6,7 @@ import { createBoardDispatcher } from '../../tracker-queue/board-dispatcher.js';
 import { createTaskSource } from '../../tracker-queue/task-sources.js';
 import { createTrackerQueue } from '../../tracker-queue/tracker-queue.js';
 import { getWorkflowBoardService } from '../../workflow-board-service.js';
-import { pluginStateDir } from '../plugin-loader.js';
+import { portalStateDir } from '../../ops/portal-paths.js';
 
 /** Only one backend sharing a portal config runs this plugin (see PluginLoader). */
 export const singleton = true;
@@ -22,7 +22,7 @@ let polling = false;
  */
 export function defaultInstallationId(env = process.env) {
   let host = os.hostname().split('.')[0].toLowerCase().replace(/[^a-z0-9-]+/g, '-');
-  let profile = env.AGENT_POOL_PROFILE_DIR || pluginStateDir(env);
+  let profile = env.AGENT_POOL_PROFILE_DIR || portalStateDir(env);
   return `${host}-${crypto.createHash('sha256').update(`${os.hostname()}\n${profile}`).digest('hex').slice(0, 8)}`;
 }
 
@@ -51,7 +51,7 @@ export async function init(portalAPI, config) {
     source,
     dispatcher,
     installationId: config.installationId || defaultInstallationId(),
-    stateDir: path.join(pluginStateDir(), 'tracker-queue'),
+    stateDir: path.join(portalStateDir(), 'tracker-queue'),
     onAlert: alert => portalAPI.mcpProxy?.pluginLoader?.dispatchAlert(alert),
   });
 

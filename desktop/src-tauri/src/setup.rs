@@ -18,6 +18,7 @@ struct FileSettings {
     portal_dir: Option<PathBuf>,
     project_root: Option<PathBuf>,
     profile_dir: Option<PathBuf>,
+    state_dir: Option<PathBuf>,
     port: Option<u16>,
     isolate_cli_homes: Option<bool>,
 }
@@ -29,6 +30,8 @@ pub struct Settings {
     pub portal_dir: PathBuf,
     pub project_root: PathBuf,
     pub profile_dir: Option<PathBuf>,
+    /// Portal state (board, chats, ledger, ...) of this installation; settings stay in ~/.agent-portal.
+    pub state_dir: PathBuf,
     pub port: u16,
     pub log_file: PathBuf,
     pub settings_file: PathBuf,
@@ -111,6 +114,9 @@ impl Settings {
         } else {
             None
         };
+        let state_dir = env_path("HARNESS_STATE_DIR")
+            .or(file.state_dir)
+            .unwrap_or(app.path().app_data_dir()?.join("portal-state"));
         let port = match std::env::var("HARNESS_PORT").ok().and_then(|value| value.parse().ok()).or(file.port) {
             Some(port) => port,
             None => free_port()?,
@@ -119,7 +125,7 @@ impl Settings {
         let claude_sign_in = profile_dir
             .as_ref()
             .map(|dir| format!("CLAUDE_CONFIG_DIR=\"{}\" claude   # then /login", dir.join("claude").display()));
-        Ok(Self { node, portal_dir, project_root, profile_dir, port, log_file, settings_file, path, claude_sign_in })
+        Ok(Self { node, portal_dir, project_root, profile_dir, state_dir, port, log_file, settings_file, path, claude_sign_in })
     }
 
     pub fn harness_config(&self) -> Result<HarnessConfig, Box<dyn std::error::Error>> {
@@ -136,6 +142,10 @@ impl Settings {
             ("AGENT_PORTAL_DEFAULT_PROVIDER".to_string(), "claude".to_string()),
             // Run Agent Pool from this checkout's submodule, not the npm release the shared config names.
             ("AGENT_PORTAL_BUNDLED_SERVERS".to_string(), "1".to_string()),
+            // Own state beside a terminal or IDE portal: they share only the settings file.
+            ("PORTAL_STATE_DIR".to_string(), self.state_dir.display().to_string()),
+            // Stay out of portal.local and the backend port file the IDE clients use.
+            ("PORTAL_LOCAL_GATEWAY".to_string(), "off".to_string()),
         ];
         if let Some(dir) = &self.profile_dir {
             env.push(("AGENT_POOL_PROFILE_DIR".to_string(), dir.display().to_string()));

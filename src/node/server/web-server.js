@@ -420,11 +420,13 @@ export function startWebServer(projectRoot) {
     let port = server.address().port;
     let projectName = path.basename(projectRoot);
     Object.assign(networkAccessStatus, createNetworkAccessStatus(port, networkAccess));
-    let gateway = registerService('portal', port, {
-      projectName,
-      projectPath: projectRoot,
-      host: networkAccessStatus.bindHost,
-    });
+    if (process.env.PORTAL_LOCAL_GATEWAY !== 'off') {
+      registerService('portal', port, {
+        projectName,
+        projectPath: projectRoot,
+        host: networkAccessStatus.bindHost,
+      });
+    }
     // Fire-and-forget: populate OpenCode model cache
     discoverOpenCodeModels().catch(() => {});
   });

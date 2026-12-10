@@ -150,11 +150,14 @@ async function main() {
       proxyManager.startAllServers();
     }
 
+    // A host-run installation with its own state (the desktop app) sets PORTAL_LOCAL_GATEWAY=off: it must not
+    // become the backend that IDE clients and portal.local find, nor remove theirs on exit.
+    let usesLocalGateway = process.env.PORTAL_LOCAL_GATEWAY !== 'off';
     const checkInterval = setInterval(() => {
       const addr = server.address();
       if (addr) {
         clearInterval(checkInterval);
-        writePortFile(projectRoot, addr.port);
+        if (usesLocalGateway) writePortFile(projectRoot, addr.port);
         console.log(`✅ mcp-agent-portal started. Web UI: http://portal.local/`);
       }
     }, 50);
@@ -164,7 +167,7 @@ async function main() {
       if (shuttingDown) return;
       shuttingDown = true;
       console.error('\n🛑 Shutting down...');
-      removePortFile(projectRoot);
+      if (usesLocalGateway) removePortFile(projectRoot);
       proxyManager.stopAll();
       setTimeout(() => process.exit(0), 500);
     }

@@ -1,24 +1,14 @@
 // @ctx plugin-loader.ctx
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { tryFileLock } from '../ops/file-lock.js';
+import { portalSettingsDir } from '../ops/portal-paths.js';
 
 let __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 const STANDBY_RETRY_MS = 30_000;
-
-/**
- * Directory for plugin state: next to the portal config, so every backend sharing a config shares it.
- * @param {NodeJS.ProcessEnv} [env]
- * @returns {string}
- */
-export function pluginStateDir(env = process.env) {
-  let configPath = env.PORTAL_CONFIG_PATH || path.join(os.homedir(), '.agent-portal', 'agent-portal.json');
-  return path.dirname(path.resolve(configPath));
-}
 
 /** Loads and manages portal plugins (Telegram, Slack, GitHub). */
 export class PluginLoader {
@@ -42,13 +32,15 @@ export class PluginLoader {
   /**
    * A plugin that exports `singleton: true` (a watcher: a bot, a poller) runs in only one of the backends
    * sharing this portal config, such as the desktop app and a terminal portal side by side. The holder keeps a
-   * lease file until it stops; a waiting backend takes over when the holder's process is gone.
+   * lease file until it stops; a waiting backend takes over when the holder's process is gone. The lease lives
+   * next to the settings file, not with the state, so backends with separate state dirs (the desktop app) still
+   * share it.
    * @param {string} pluginName
    * @returns {boolean} whether this backend holds the lease
    */
   _acquireLease(pluginName) {
     if (this.leases.has(pluginName)) return true;
-    let release = tryFileLock(path.join(pluginStateDir(), 'plugin-leases', `${pluginName}.lock`), {
+    let release = tryFileLock(path.join(portalSettingsDir(), 'plugin-leases', `${pluginName}.lock`), {
       staleMs: Infinity,
     });
     if (!release) return false;
