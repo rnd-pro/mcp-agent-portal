@@ -15,6 +15,7 @@ import { getSkillsRoot, getTeamMemoryRoot } from '../../../packages/agent-pool-m
 import { ChatWsServer } from './chat-ws-server.js';
 import { TaskRouter } from './task-router.js';
 import { MCPMultiplexer } from './mcp-multiplexer.js';
+import { resolveServerLaunch } from './bundled-servers.js';
 
 let pkgJson;
 try {
@@ -409,7 +410,9 @@ export class MCPProxyManager {
     // descendant that touches getStateGraph() would otherwise claim the token and make the real backend
     // hit `ownership-lost` and exit(0), causing a restart-churn storm that flaps portal.local.
     delete env.PORTAL_BACKEND;
-    let child = spawn(settings.command, settings.args, {
+    let launch = resolveServerLaunch(serverName, settings, env);
+    if (launch.bundled) console.error(`[mcp-proxy] ${serverName}: bundled ${launch.args[0]}`);
+    let child = spawn(launch.command, launch.args, {
       cwd: settings.cwd || this.projectRoot,
       env,
       stdio: ['pipe', 'pipe', 'pipe'],
