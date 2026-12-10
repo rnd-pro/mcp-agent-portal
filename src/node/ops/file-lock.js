@@ -1,0 +1,124 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+const HOST = os.hostname();
+
+function pidIsAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error.code === 'EPERM';
+  }
+}
+
+function lockIsStale(lockPath, staleMs) {
+  let info;
+  try {
+    info = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+  } catch {
+    return false;
+  }
+  if (!info || !Number.isInteger(info.pid)) return true;
+  if (info.host === HOST && !pidIsAlive(info.pid)) return true;
+  return Date.now() - (info.acquiredAt || 0) > staleMs;
+}
+
+// Renaming the stale lock aside first means only one racer breaks it.
+function breakStaleLock(lockPath, staleMs) {
+  if (!lockIsStale(lockPath, staleMs)) return;
+  let asidePath = `${lockPath}.broken.${process.pid}.${crypto.randomBytes(4).toString('hex')}`;
+  try {
+    fs.renameSync(lockPath, asidePath);
+    fs.unlinkSync(asidePath);
+  } catch {
+    // Another process broke or released it first.
+  }
+}
+
+function createLockFile(lockPath) {
+  try {
+    let fd = fs.openSync(lockPath, 'wx');
+    try {
+      fs.writeSync(fd, JSON.stringify({
+        pid: process.pid,
+        host: HOST,
+        acquiredAt: Date.now(),
+      }));
+    } finally {
+      fs.closeSync(fd);
+    }
+    return true;
+  } catch (error) {
+    if (error.code !== 'EEXIST') throw error;
+    return false;
+  }
+}
+
+/**
+ * Take an O_EXCL lockfile without waiting. A lock left by a dead process on this host, or one older
+ * than `staleMs`, is broken first. Local filesystems only.
+ * @param {string} lockPath
+ * @param {object} [options]
+ * @param {number} [options.staleMs]
+ * @returns {(() => void) | null} release function, or null when another live process holds the lock
+ */
+export function tryFileLock(lockPath, options = {}) {
+  let staleMs = options.staleMs ?? 30_000;
+  fs.mkdirSync(path.dirname(lockPath), {
+    recursive: true,
+  });
+  if (!createLockFile(lockPath)) {
+    breakStaleLock(lockPath, staleMs);
+    if (!createLockFile(lockPath)) return null;
+  }
+  return () => {
+    try {
+      fs.unlinkSync(lockPath);
+    } catch {
+      // Already released or broken as stale.
+    }
+  };
+}
+
+/**
+ * Run `fn` while holding the lockfile, waiting up to `timeoutMs` for it.
+ * @template T
+ * @param {string} lockPath
+ * @param {() => T | Promise<T>} fn
+ * @param {object} [options]
+ * @param {number} [options.timeoutMs]
+ * @param {number} [options.staleMs]
+ * @returns {Promise<T>}
+ */
+export async function withFileLock(lockPath, fn, options = {}) {
+  let deadline = Date.now() + (options.timeoutMs ?? 5_000);
+  let release = tryFileLock(lockPath, options);
+  while (!release) {
+    if (Date.now() >= deadline) throw new Error(`Timed out waiting for lock ${lockPath}`);
+    await new Promise(resolve => setTimeout(resolve, 10));
+    release = tryFileLock(lockPath, options);
+  }
+  try {
+    return await fn();
+  } finally {
+    release();
+  }
+}
+
+/**
+ * Write JSON atomically (tmp file + rename).
+ * @param {string} filePath
+ * @param {unknown} value
+ */
+export function writeJsonAtomic(filePath, value) {
+  fs.mkdirSync(path.dirname(filePath), {
+    recursive: true,
+  });
+  let tmpPath = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+  fs.writeFileSync(tmpPath, JSON.stringify(value, null, 2));
+  fs.renameSync(tmpPath, filePath);
+}

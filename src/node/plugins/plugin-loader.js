@@ -1,9 +1,20 @@
 // @ctx plugin-loader.ctx
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 let __dirname = path.dirname(fileURLToPath(import.meta.url));
+
+/**
+ * Directory for plugin state: next to the portal config, so every backend sharing a config shares it.
+ * @param {NodeJS.ProcessEnv} [env]
+ * @returns {string}
+ */
+export function pluginStateDir(env = process.env) {
+  let configPath = env.PORTAL_CONFIG_PATH || path.join(os.homedir(), '.agent-portal', 'agent-portal.json');
+  return path.dirname(path.resolve(configPath));
+}
 
 /** Loads and manages portal plugins (Telegram, Slack, GitHub). */
 export class PluginLoader {
