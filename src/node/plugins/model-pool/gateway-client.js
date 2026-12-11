@@ -96,6 +96,15 @@ export function createGatewayClient({ url, getToken, fetchImpl = globalThis.fetc
       })).json;
     },
 
+    /**
+     * The tenant's virtual models, with pool metadata for pool models.
+     * @returns {Promise<Array<{ id: string, pool?: { tools: boolean|null, contextLength: number|null, maxOutputTokens: number|null } }>>}
+     */
+    async models() {
+      let { json } = await request('/v1/models', { timeoutMs: 30_000 });
+      return Array.isArray(json?.data) ? json.data : [];
+    },
+
     async poolStatus() {
       return (await request('/v1/pool/status', { timeoutMs: 30_000 })).json;
     },

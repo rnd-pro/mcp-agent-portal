@@ -4,6 +4,7 @@ import { registerAdapter, unregisterAdapter } from '../../adapters/registry.js';
 import { settingsDir } from '../../config-store.js';
 import { createGatewayClient } from './gateway-client.js';
 import { createGatewayService } from './gateway-service.js';
+import { buildProviderDescriptor, removeProviderDescriptor, writeProviderDescriptor } from './provider-descriptor.js';
 
 export const ADAPTER_TYPE = 'model-pool';
 const DEFAULTS = {
@@ -13,12 +14,31 @@ const DEFAULTS = {
   timeoutMs: 120_000,
 };
 
-/** @type {{ config: typeof DEFAULTS & { service?: object|null }, client: any, service: any }|null} */
+/** @type {{ config: typeof DEFAULTS & { service?: object|null }, client: any, service: any, dataDir: string }|null} */
 let active = null;
 
 /**
+ * Publish the gateway's virtual models to agent runners, so agentic chats can pick `model-pool/<id>`.
+ * @param {NonNullable<typeof active>} plugin
+ * @returns {Promise<string|null>} error message, null when written
+ */
+async function publishProviderDescriptor(plugin) {
+  try {
+    writeProviderDescriptor(plugin.dataDir, buildProviderDescriptor({
+      url: plugin.client.url,
+      tokenEnv: plugin.config.tokenEnv,
+      models: await plugin.client.models(),
+    }));
+    return null;
+  } catch (error) {
+    return `${error.code || 'error'}: ${error.message}`;
+  }
+}
+
+/**
  * Adapter over the gateway: one prompt in, one chat completion out. It has no tools and no session, so it
- * suits summaries, classification and replies, not agentic work.
+ * suits summaries, classification and replies. Agentic work reaches the same pools through the agent
+ * runner's `model-pool/<virtual model>` models, which the provider descriptor publishes.
  * @param {NonNullable<typeof active>} plugin
  * @returns {import('../../adapters/base.js').AdapterInstance}
  */
@@ -105,6 +125,7 @@ export async function init(portalAPI, config = {}) {
     config: settings,
     client,
     service,
+    dataDir,
   };
   let plugin = active;
   registerAdapter(ADAPTER_TYPE, () => createModelPoolAdapter(plugin));
@@ -112,10 +133,13 @@ export async function init(portalAPI, config = {}) {
   console.error(up
     ? `[model-pool] gateway ${service.status().mode} at ${client.url}`
     : `[model-pool] gateway not available yet: ${service.status().lastError}`);
+  let descriptorError = up ? await publishProviderDescriptor(plugin) : null;
+  if (descriptorError) console.error(`[model-pool] provider descriptor not written: ${descriptorError}`);
 }
 
 export async function destroy() {
   unregisterAdapter(ADAPTER_TYPE);
+  if (active) removeProviderDescriptor(active.dataDir);
   let stopping = active?.service.stop();
   active = null;
   await stopping;
@@ -131,16 +155,19 @@ export async function getStatus() {
       enabled: false,
     };
   }
-  let { config, client, service } = active;
+  let plugin = active;
+  let { config, client, service } = plugin;
   let running = await service.ensureRunning();
   let pool = null;
   let poolError = null;
+  let descriptorError = null;
   if (running) {
     try {
       pool = await client.poolStatus();
     } catch (error) {
       poolError = `${error.code}: ${error.message}`;
     }
+    descriptorError = await publishProviderDescriptor(plugin);
   }
   return {
     enabled: true,
@@ -150,6 +177,7 @@ export async function getStatus() {
     service: service.status(),
     pool,
     poolError,
+    descriptorError,
   };
 }
 

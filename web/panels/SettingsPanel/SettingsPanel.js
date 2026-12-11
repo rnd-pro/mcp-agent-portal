@@ -745,14 +745,19 @@ export class SettingsPanel extends Symbiote {
 
     if (this._activeProvider === 'opencode') {
       title = auth.installed ? `OpenCode ${auth.version || ''}`.trim() : 'OpenCode not installed';
+      let poolModels = auth.modelPool?.models || [];
       if (!auth.installed) {
         status = 'error';
-      } else if (auth.deepseekConfigured) {
+      } else if (auth.deepseekConfigured || poolModels.length) {
         status = 'success';
-        details.push('DeepSeek connected');
+        details.push(auth.deepseekConfigured ? 'DeepSeek connected' : 'DeepSeek not connected');
       } else {
         status = 'warning';
         details.push('DeepSeek not connected');
+      }
+      if (poolModels.length) {
+        let toolModels = poolModels.filter(model => model.toolCall).length;
+        details.push(`Model pool connected: ${poolModels.length} models, ${toolModels} with tool calling`);
       }
       if (auth.environmentProviders?.length) details.push(`Env: ${auth.environmentProviders.join(', ')}`);
       if (auth.credentialProviders?.length) details.push(`Credentials: ${auth.credentialProviders.join(', ')}`);

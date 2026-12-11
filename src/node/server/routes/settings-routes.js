@@ -12,6 +12,7 @@ import { getStateGraph } from '../../state-graph.js';
 import { discoverOpenCodeModels, getCLIModels, getDefaultProviderModels, discoverCodexModels, getCachedCodexModels, getCodexDiscoveryStatus } from '../../adapters/index.js';
 import { json, parseBody } from './http.js';
 import { createClaudeDirectEnv } from '../../../../packages/agent-pool-mcp/src/runner/provider-config.js';
+import { modelPoolModels } from '../../../../packages/agent-pool-mcp/src/runner/model-pool-provider.js';
 
 const PROVIDER_ID_RE = /^[a-z0-9][a-z0-9._-]*$/i;
 const CLAUDE_DIRECT_IGNORED_ENV_KEYS = [
@@ -121,6 +122,12 @@ export function getProviderAuthStatus(options = {}) {
 
   let openCodeVersion = versionReader('opencode');
   let openCodeCredentials = readOpenCodeCredentialProviders(homeDir);
+  let poolModels = modelPoolModels(options.homeDir
+    ? {
+      AGENT_PORTAL_CONFIG_DIR: path.join(homeDir, '.agent-portal'),
+      ...env,
+    }
+    : env);
   let openCodeEnvProviders = [];
   if (env.DEEPSEEK_API_KEY) openCodeEnvProviders.push('deepseek');
   if (env.OPENROUTER_API_KEY) openCodeEnvProviders.push('openrouter');
@@ -158,6 +165,10 @@ export function getProviderAuthStatus(options = {}) {
         environmentProviders: openCodeEnvProviders,
         deepseekConfigured: openCodeCredentials.credentialProviders.includes('deepseek')
           || openCodeEnvProviders.includes('deepseek'),
+        modelPool: {
+          configured: poolModels.length > 0,
+          models: poolModels,
+        },
       },
       claude: {
         installed: Boolean(claudeVersion),

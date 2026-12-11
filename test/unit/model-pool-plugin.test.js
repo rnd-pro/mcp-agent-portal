@@ -15,6 +15,8 @@ const TOKEN = 'plugin-test-token-value';
 let plugin = await import('../../src/node/plugins/model-pool/index.js');
 let { AdapterPool } = await import('../../src/node/adapters/pool.js');
 let { registerAdapter, resolveAdapter } = await import('../../src/node/adapters/registry.js');
+let { getProviderAuthStatus } = await import('../../src/node/server/routes/settings-routes.js');
+let { getDefaultProviderModels, listAdapterTypes } = await import('../../src/node/adapters/index.js');
 
 /** A fake gateway: answers like model-pool-gateway for one tenant token. */
 function startFakeGateway({ token = TOKEN, chatStatus = 200 } = {}) {
@@ -41,6 +43,26 @@ function startFakeGateway({ token = TOKEN, chatStatus = 200 } = {}) {
       if (req.url === '/healthz') return send(200, { ok: true });
       if (req.headers.authorization !== `Bearer ${token}`) return send(401, { error: { code: 'gateway_unauthorized' } });
       if (req.url === '/v1/pool/status') return send(200, { tenant: 'harness', pools: [] });
+      if (req.url === '/v1/models') {
+        return send(200, {
+          object: 'list',
+          data: [
+            {
+              id: 'workspace/free-auto',
+            },
+            {
+              id: 'pool/free',
+              pool: {
+                id: 'free',
+                policy: 'free',
+                tools: true,
+                contextLength: 32000,
+                maxOutputTokens: 4096,
+              },
+            },
+          ],
+        });
+      }
       if (chatStatus !== 200) {
         return send(chatStatus, {
           error: {
@@ -128,6 +150,62 @@ describe('model-pool plugin', () => {
       ]);
     });
 
+    it('publishes the pools to agent runners as model-pool models, without the token', () => {
+      let file = path.join(tmpDir, 'model-pool', 'provider.json');
+      let text = fs.readFileSync(file, 'utf8');
+      assert.ok(!text.includes(TOKEN));
+      assert.deepEqual(JSON.parse(text), {
+        version: 1,
+        baseURL: `${gateway.url}/v1`,
+        tokenEnv: TOKEN_ENV,
+        models: {
+          'workspace/free-auto': {
+            name: 'workspace/free-auto',
+            tool_call: false,
+          },
+          'pool/free': {
+            name: 'pool/free (free)',
+            tool_call: true,
+            limit: {
+              context: 32000,
+              output: 4096,
+            },
+          },
+        },
+      });
+      assert.deepEqual(getDefaultProviderModels().opencode.map((model) => model.id), [
+        'model-pool/workspace/free-auto',
+        'model-pool/pool/free',
+      ]);
+      let composerOptions = listAdapterTypes().metadata.opencode.parameters
+        .find((parameter) => parameter.id === 'model').options;
+      assert.deepEqual(composerOptions.find((option) => option.val === 'model-pool/pool/free'), {
+        val: 'model-pool/pool/free',
+        text: 'pool/free (free)',
+      });
+      let auth = getProviderAuthStatus({
+        env: {
+          PORTAL_CONFIG_PATH: process.env.PORTAL_CONFIG_PATH,
+        },
+        commandVersion: () => null,
+      });
+      assert.deepEqual(auth.providers.opencode.modelPool, {
+        configured: true,
+        models: [
+          {
+            id: 'model-pool/workspace/free-auto',
+            name: 'workspace/free-auto',
+            toolCall: false,
+          },
+          {
+            id: 'model-pool/pool/free',
+            name: 'pool/free (free)',
+            toolCall: true,
+          },
+        ],
+      });
+    });
+
     it('reports status without the token value', async () => {
       let status = await plugin.getStatus();
       assert.equal(status.service.mode, 'attached');
@@ -154,6 +232,7 @@ describe('model-pool plugin', () => {
       await gateway.close();
     }
     assert.throws(() => resolveAdapter('model-pool'), /Unknown adapter type/);
+    assert.equal(fs.existsSync(path.join(tmpDir, 'model-pool', 'provider.json')), false);
   });
 
   it('reports an unreachable gateway when no service is configured', async () => {
