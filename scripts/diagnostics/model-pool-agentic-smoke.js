@@ -8,6 +8,10 @@
  * stopped at the end.
  *
  * Usage: node scripts/diagnostics/model-pool-agentic-smoke.js --gateway <model-pool-gateway-poc>/src/index.js
+ *
+ * Live mode: `--live-url http://127.0.0.1:<port> [--model pool/free]` runs the same task against a gateway
+ * that is already running with real providers. The tenant token comes from MPG_TENANT_HARNESS_TOKEN in the
+ * environment; the gateway holds the provider keys. Pass requires the answer to quote the file.
  * Needs the `opencode` CLI (2.x) on PATH.
  */
 import { spawn } from 'node:child_process';
@@ -20,11 +24,18 @@ import { parseArgs } from 'node:util';
 let { values } = parseArgs({
   options: {
     gateway: { type: 'string' },
+    'live-url': { type: 'string' },
+    model: { type: 'string' },
     timeout: { type: 'string' },
   },
 });
-if (!values.gateway) {
-  console.error('usage: node scripts/diagnostics/model-pool-agentic-smoke.js --gateway <path to gateway src/index.js>');
+let liveUrl = values['live-url'] ?? null;
+if (!values.gateway && !liveUrl) {
+  console.error('usage: node scripts/diagnostics/model-pool-agentic-smoke.js --gateway <gateway src/index.js> | --live-url <gateway root> [--model pool/<id>]');
+  process.exit(2);
+}
+if (liveUrl && !process.env.MPG_TENANT_HARNESS_TOKEN) {
+  console.error('live mode needs MPG_TENANT_HARNESS_TOKEN, the tenant token of the running gateway');
   process.exit(2);
 }
 
@@ -47,7 +58,7 @@ Object.assign(process.env, {
   PORTAL_CONFIG_PATH: path.join(settingsDir, 'agent-portal.json'),
   PORTAL_STATE_DIR: path.join(root, 'state'),
   AGENT_POOL_LEDGER_DIR: path.join(root, 'ledger'),
-  [TOKEN_ENV]: `smoke-${process.pid}-${Date.now()}`,
+  [TOKEN_ENV]: liveUrl ? process.env[TOKEN_ENV] : `smoke-${process.pid}-${Date.now()}`,
   FAKE_PROVIDER_KEY: 'fake-provider-key',
 });
 delete process.env.PORTAL_MCP_URL;
@@ -160,10 +171,14 @@ async function waitHealthy(url) {
   throw new Error('gateway did not become healthy');
 }
 
-let provider = await startFakeProvider();
+let provider = null;
 let gatewayProcess = null;
+let ledger = null;
 let failed = false;
-try {
+
+/** Start the fake provider and a gateway over it; returns the gateway root. */
+async function startLocalGateway() {
+  provider = await startFakeProvider();
   let gatewayConfig = path.join(root, 'gateway.json');
   fs.writeFileSync(gatewayConfig, JSON.stringify({
     version: 3,
@@ -195,7 +210,7 @@ try {
     ],
   }));
   let port = await freePort();
-  let ledger = path.join(root, 'gateway-ledger.jsonl');
+  ledger = path.join(root, 'gateway-ledger.jsonl');
   gatewayProcess = spawn(process.execPath, [
     path.resolve(values.gateway),
     'serve',
@@ -215,9 +230,14 @@ try {
       'inherit',
     ],
   });
-  let gatewayUrl = `http://127.0.0.1:${port}`;
-  await waitHealthy(gatewayUrl);
+  let url = `http://127.0.0.1:${port}`;
+  await waitHealthy(url);
+  return url;
+}
 
+try {
+  let gatewayUrl = liveUrl ?? await startLocalGateway();
+  let model = `model-pool/${values.model ?? (liveUrl ? 'pool/free' : 'pool/agentic')}`;
   let { createGatewayClient } = await import('../../src/node/plugins/model-pool/gateway-client.js');
   let { buildProviderDescriptor, writeProviderDescriptor } = await import('../../src/node/plugins/model-pool/provider-descriptor.js');
   let client = createGatewayClient({
@@ -231,14 +251,17 @@ try {
   }));
 
   let { runOpencodeStreaming } = await import('../../packages/agent-pool-mcp/src/runner/opencode-runner.js');
+  let started = Date.now();
   let result = await runOpencodeStreaming({
     prompt: 'Read note.txt in the current directory with the read tool and tell me the secret word.',
     cwd: workspace,
-    model: 'model-pool/pool/agentic',
+    model,
     timeout: Number(values.timeout ?? 120),
   });
-  let ledgerLines = fs.readFileSync(ledger, 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+  let ledgerLines = ledger ? fs.readFileSync(ledger, 'utf8').trim().split('\n').map((line) => JSON.parse(line)) : [];
   let report = {
+    model,
+    durationMs: Date.now() - started,
     response: result.response,
     exitCode: result.exitCode,
     toolCalls: (result.toolCalls || []).map((call) => call.name),
@@ -248,16 +271,17 @@ try {
     gatewayLedger: ledgerLines.map((line) => `${line.virtualModel} -> ${line.routeProvider}/${line.routeModel}: ${line.status}`),
   };
   console.log(JSON.stringify(report, null, 2));
-  failed = !String(result.response).includes(`TOOL SAW: ${MAGIC}`)
-    || !providerTurns.some((turn) => turn.toolResults > 0);
+  failed = liveUrl
+    ? !String(result.response).includes(MAGIC) || !(result.toolCalls || []).some((call) => call.name === 'read')
+    : !String(result.response).includes(`TOOL SAW: ${MAGIC}`) || !providerTurns.some((turn) => turn.toolResults > 0);
   console.log(failed ? 'FAIL' : 'PASS: the tool loop ran through the pool');
 } catch (error) {
   failed = true;
   console.error(`FAIL: ${error.stack || error.message}`);
 } finally {
   gatewayProcess?.kill('SIGTERM');
-  provider.closeAllConnections();
-  provider.close();
+  provider?.closeAllConnections();
+  provider?.close();
   fs.rmSync(root, {
     recursive: true,
     force: true,
