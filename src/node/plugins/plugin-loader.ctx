@@ -9,6 +9,9 @@ Scans `config.plugins` for enabled plugins, dynamically imports them from
 { init(portalAPI, config), destroy(), onAlert?(alert) }
 ```
 
+Provider plugins (model-pool) register an adapter type with `adapters/registry.js` in `init` and remove it
+in `destroy`; built-in adapter types cannot be replaced.
+
 ## Exports
 - `PluginLoader` class
   - `constructor(config, portalAPI)` — receives full config + portal API object

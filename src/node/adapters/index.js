@@ -1,13 +1,9 @@
-import { createAntigravityAdapter } from './antigravity.js';
-import { createClaudeAdapter } from './claude.js';
-import { createCodexAdapter } from './codex.js';
 import {
   discoverCodexModels,
   getCachedCodexModels,
   getCodexDiscoveryStatus,
 } from './codex-discovery.js';
 export { discoverCodexModels, getCachedCodexModels, getCodexDiscoveryStatus } from './codex-discovery.js';
-import { createKimiAdapter } from './kimi.js';
 import {
   discoverKimiModels,
   getCachedKimiModels,
@@ -21,26 +17,7 @@ import { execFile } from 'node:child_process';
 import { join, resolve } from 'node:path';
 import { loadAgents, getAgentCatalog } from '../agents/agent-parser.js';
 
-let ADAPTERS = {
-  antigravity: createAntigravityAdapter,
-  claude: createClaudeAdapter,
-  codex: createCodexAdapter,
-  kimi: createKimiAdapter,
-};
-
-/**
- * Resolve an adapter factory by name.
- * @param {string} type - 'antigravity' | 'claude'
- * @returns {Function}
- * @throws {Error} if type is unknown
- */
-export function resolveAdapter(type) {
-  let factory = ADAPTERS[type];
-  if (!factory) {
-    throw new Error(`Unknown adapter type "${type}". Valid types: ${Object.keys(ADAPTERS).join(', ')}`);
-  }
-  return factory;
-}
+export { registerAdapter, resolveAdapter, unregisterAdapter } from './registry.js';
 
 const CLAUDE_CODE_MODEL_CATALOG = Object.freeze([
   { id: 'default', name: 'Default', description: 'Claude Code tier default' },
