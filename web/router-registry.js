@@ -208,7 +208,7 @@ registerSection('action-board', {
 });
 
 registerSection('marketplace', {
-  icon: 'storefront', label: tPortal('text.marketplace'), order: 25, scope: 'home',
+  icon: 'storefront', label: tPortal('text.marketplace'), order: 25, scope: 'home', visible: false,
   layout: withChat(() => panel('marketplace', 'board'), false)
 });
 
@@ -289,7 +289,7 @@ registerSection('explorer', {
 });
 
 registerSection('graph', {
-  icon: 'developer_board', label: tPortal('text.graph'), order: 40, scope: 'project',
+  icon: 'developer_board', label: tPortal('text.graph'), order: 40, scope: 'project', visible: false,
   layout: withChat(() => split('horizontal',
     panel('file-tree', 'navigation'),
     split('horizontal',
