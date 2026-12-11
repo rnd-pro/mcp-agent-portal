@@ -72,6 +72,7 @@ IDE Window 3 (~/project-c) ──stdio──┘      │ (detached process)    �
 - **Distributed Mode** — master/client topology via WebSocket for multi-machine tool sharing
 - **Auto-Restart** — crashed child processes respawn with exponential backoff
 - **Workspace Auto-Discovery** — each IDE connection auto-registers its workspace as a project tab in the dashboard
+- **Projects Root** — set the folder that holds your projects in Settings; the tab bar + button opens the system folder picker there and opens the chosen project as a tab
 - **Local Gateway** — `portal.local` DNS-like service discovery for all projects
 
 ## Quick Start

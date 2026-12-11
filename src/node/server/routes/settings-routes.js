@@ -11,6 +11,7 @@ import {
 import { getStateGraph } from '../../state-graph.js';
 import { discoverOpenCodeModels, getCLIModels, getDefaultProviderModels, discoverCodexModels, getCachedCodexModels, getCodexDiscoveryStatus } from '../../adapters/index.js';
 import { json, parseBody } from './http.js';
+import { validateProjectsRoot } from './project-root-routes.js';
 import { createClaudeDirectEnv } from '../../../../packages/agent-pool-mcp/src/runner/provider-config.js';
 import { modelPoolModels } from '../../../../packages/agent-pool-mcp/src/runner/model-pool-provider.js';
 
@@ -227,6 +228,9 @@ export function createSettingsRoutes(ctx = {}) {
     'POST /api/settings': async (req, res) => {
       try {
         let settings = await parseBody(req);
+        if (Object.prototype.hasOwnProperty.call(settings, 'projectsRoot')) {
+          settings.projectsRoot = validateProjectsRoot(settings.projectsRoot);
+        }
         let sg = getStateGraph();
         sg.setSettings(settings, 'http');
         if (Object.prototype.hasOwnProperty.call(settings, 'anthropicGateway')) {

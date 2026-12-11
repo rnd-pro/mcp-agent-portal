@@ -17,6 +17,33 @@ export function isLocalRequest(req) {
     || address === 'localhost';
 }
 
+/**
+ * A write that acts on this machine (a stored credential, a native dialog) must come from this machine and
+ * from the portal's own page: a cross-site page in the same browser could otherwise trigger it. The local
+ * host proxy rewrites Host, so the check relies on the browser's Sec-Fetch-Site, else on a loopback Origin.
+ * @param {import('node:http').IncomingMessage} req
+ * @returns {string|null} refusal reason, null when allowed
+ */
+export function localPageWriteRefusal(req) {
+  if (!isLocalRequest(req)) return 'loopback client required';
+  if (!String(req.headers['content-type'] || '').startsWith('application/json')) return 'JSON body required';
+  let site = req.headers['sec-fetch-site'];
+  if (site) return [
+    'same-origin',
+    'none',
+  ].includes(String(site)) ? null : 'same-origin request required';
+  let origin = req.headers.origin;
+  if (!origin) return null;
+  let hostname = '';
+  try {
+    hostname = new URL(String(origin)).hostname;
+  } catch {
+    // an unparsable origin is refused below
+  }
+  let loopback = hostname === '127.0.0.1' || hostname === '[::1]' || hostname === 'localhost' || hostname.endsWith('.localhost');
+  return loopback ? null : 'same-origin request required';
+}
+
 function parseCookies(header = '') {
   let cookies = new Map();
   for (let part of String(header).split(';')) {
