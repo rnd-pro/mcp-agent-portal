@@ -106,42 +106,46 @@
   </main>
   <script>
     let invoke = window.__TAURI__?.core?.invoke;
-    let stayOnStatus = location.hash === '#status';
     let field = (name) => document.querySelector(`[data-field="${name}"]`);
     let openButton = document.querySelector('[data-action="open"]');
-    let lastState = null;
     let current = null;
 
     function show(status) {
       current = status;
-      for (let key of ['state', 'url', 'pid', 'restarts', 'lastError', 'logFile']) {
+      for (let key of ['state', 'url', 'pid', 'restarts', 'lastError']) {
         field(key).textContent = status[key] ?? '';
       }
-      openButton.disabled = status.state !== 'ready';
-      let becameReady = status.state === 'ready' && lastState !== 'ready';
-      lastState = status.state;
-      if (becameReady && !stayOnStatus) location.replace(status.url);
+      openButton.disabled = status.state !== 'running';
     }
 
     async function poll() {
-      if (!invoke) return;
       try {
-        show(await invoke('harness_status'));
+        show(await invoke('plugin:symbiote-desktop|service_status'));
       } catch (error) {
         field('lastError').textContent = String(error);
       }
       setTimeout(poll, 500);
     }
 
-    openButton.addEventListener('click', () => current && location.replace(current.url));
+    openButton.addEventListener('click', () => current?.url && location.replace(current.url));
     document.querySelector('[data-action="restart"]').addEventListener('click', async () => {
-      stayOnStatus = false;
-      show(await invoke('harness_restart'));
+      field('state').textContent = 'restarting';
+      try {
+        let status = await invoke('plugin:symbiote-desktop|service_restart');
+        show(status);
+        if (status.url) location.replace(status.url);
+      } catch (error) {
+        field('lastError').textContent = String(error);
+      }
     });
-    invoke?.('harness_settings').then((settings) => {
+    invoke?.('portal_settings').then((settings) => {
+      field('logFile').textContent = settings.logFile;
       field('claudeSignIn').textContent = settings.claudeSignIn ?? 'uses your own Claude Code sign-in';
+      poll();
+    }, (error) => {
+      field('state').textContent = 'failed';
+      field('lastError').textContent = String(error);
     });
-    poll();
   </script>
 </body>
 </html>

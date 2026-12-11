@@ -3,12 +3,13 @@
   "private": true,
   "version": "0.1.0",
   "type": "module",
-  "description": "Desktop harness: Agent Portal and Agent Pool as a Tauri app",
+  "description": "Agent Portal and Agent Pool as a Tauri app",
   "scripts": {
     "tauri": "tauri",
     "dev": "tauri dev",
-    "build": "tauri build",
-    "icons": "tauri icon icon.png"
+    "build": "tauri build --config src-tauri/tauri.bundle.conf.json",
+    "icons": "tauri icon icon.png",
+    "stage": "node scripts/stage-portal.mjs"
   },
   "devDependencies": {
     "@tauri-apps/cli": "^2"
