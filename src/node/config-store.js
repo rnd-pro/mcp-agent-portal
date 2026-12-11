@@ -59,14 +59,13 @@ export async function flushChatWrites() {
   await chatFileQueue;
 }
 
-/** @returns {object} */
 /**
  * Directory of the settings file; per-machine plugin data that every backend sharing these settings must see
  * (model pool tenant token and provider descriptor) lives here.
  * @returns {string}
  */
 export function settingsDir() {
-  return path.dirname(CONFIG_PATH);
+  return path.dirname(portalConfigPath());
 }
 
 export function readConfig() {
