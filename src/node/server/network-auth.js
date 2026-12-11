@@ -18,21 +18,32 @@ export function isLocalRequest(req) {
     || address === 'localhost';
 }
 
-let pageWriteGuard = null;
+let pageGuard = null;
 
 /**
- * A write that acts on this machine (a stored credential, a native dialog) must come from this machine and
- * from the portal's own page: a cross-site page in the same browser could otherwise trigger it. The local
- * host proxy rewrites Host, so the check relies on the browser's Sec-Fetch-Site, else on a trusted Origin.
+ * A request that acts for the person at this machine (their Google account, a native dialog, a stored credential)
+ * must come from this machine and from the portal's own page: a cross-site page in the same browser could otherwise
+ * trigger it. The local host proxy rewrites Host, so the check relies on the browser's Sec-Fetch-Site, else on a
+ * trusted Origin.
+ * @param {import('node:http').IncomingMessage} req
+ * @returns {string|null} refusal reason, null when allowed
+ */
+export function localPageRefusal(req) {
+  if (!isLocalRequest(req)) return 'loopback client required';
+  // Created on first use: request-origin.js imports this module.
+  pageGuard ||= createRequestGuard();
+  return pageGuard.crossSiteRefusal(req, { sameOriginOnly: true });
+}
+
+/**
+ * `localPageRefusal` for a write that carries a JSON body.
  * @param {import('node:http').IncomingMessage} req
  * @returns {string|null} refusal reason, null when allowed
  */
 export function localPageWriteRefusal(req) {
   if (!isLocalRequest(req)) return 'loopback client required';
   if (!String(req.headers['content-type'] || '').startsWith('application/json')) return 'JSON body required';
-  // Created on first use: request-origin.js imports this module.
-  pageWriteGuard ||= createRequestGuard();
-  return pageWriteGuard.crossSiteRefusal(req, { sameOriginOnly: true });
+  return localPageRefusal(req);
 }
 
 function parseCookies(header = '') {

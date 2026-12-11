@@ -3,7 +3,6 @@ import { spawn } from 'node:child_process';
 import { WebSocketServer } from 'ws';
 import fs from 'node:fs';
 import path from 'node:path';
-import os from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { AdapterPool } from '../adapters/pool.js';
 import { PluginLoader } from '../plugins/plugin-loader.js';
@@ -15,6 +14,10 @@ import { getSkillsRoot, getTeamMemoryRoot } from '../../../packages/agent-pool-m
 import { ChatWsServer } from './chat-ws-server.js';
 import { TaskRouter } from './task-router.js';
 import { MCPMultiplexer } from './mcp-multiplexer.js';
+import { resolveServerLaunch } from './bundled-servers.js';
+import { portalConfigPath, portalStatePath } from '../ops/portal-paths.js';
+import { updateConfig } from '../config-store.js';
+import { ServerProcessRegistry, stopOrphanedServers } from './server-process-registry.js';
 
 let pkgJson;
 try {
@@ -26,7 +29,8 @@ try {
 }
 const SERVER_VERSION = `${pkgJson.version}+${Date.now()}`;
 
-const CONFIG_PATH = process.env.PORTAL_CONFIG_PATH || path.join(os.homedir(), '.agent-portal', 'agent-portal.json');
+const CONFIG_PATH = portalConfigPath();
+const SERVER_PROCESSES_DIR = portalStatePath(['mcp-servers']);
 
 const MAX_CRASHES = 10;
 const DISABLED_MCP_SERVERS = new Set(['context-x']);
@@ -93,6 +97,11 @@ export class MCPProxyManager {
     
     this.chatWsServer = new ChatWsServer(this);
     this.taskRouter = new TaskRouter(this);
+
+    for (let orphan of stopOrphanedServers(SERVER_PROCESSES_DIR)) {
+      console.error(`[mcp-proxy] stopped ${orphan.name} (pid ${orphan.pid}) left by a backend that exited without cleanup`);
+    }
+    this.serverProcesses = new ServerProcessRegistry(SERVER_PROCESSES_DIR);
 
     this.loadConfig();
   }
@@ -191,7 +200,13 @@ export class MCPProxyManager {
         if (config.adapters) {
           this.adapterPool = new AdapterPool(config.adapters);
         }
-        this.pluginLoader = new PluginLoader(config, {
+        this.pluginLoader = new PluginLoader({
+          ...config,
+          plugins: {
+            'google-workspace': {},
+            ...config.plugins,
+          },
+        }, {
           adapterPool: this.adapterPool,
           mcpProxy: this,
           broadcast: (msg) => this.broadcastMonitor(msg)
@@ -215,7 +230,7 @@ export class MCPProxyManager {
 
     // Auto-install core servers if missing
     const CORE_SERVERS = ['project-graph', 'agent-pool'];
-    let configUpdated = false;
+    let installedCore = [];
     for (let coreName of CORE_SERVERS) {
       if (!this.servers.has(coreName)) {
         let def = findInRegistry(coreName);
@@ -230,13 +245,13 @@ export class MCPProxyManager {
             crashes: 0,
             respawnTimer: null,
           });
-          configUpdated = true;
+          installedCore.push(coreName);
         }
       }
     }
     
-    if (configUpdated) {
-      this.#persistConfig();
+    if (installedCore.length) {
+      this.#persistConfig(installedCore);
     }
   }
 
@@ -409,7 +424,9 @@ export class MCPProxyManager {
     // descendant that touches getStateGraph() would otherwise claim the token and make the real backend
     // hit `ownership-lost` and exit(0), causing a restart-churn storm that flaps portal.local.
     delete env.PORTAL_BACKEND;
-    let child = spawn(settings.command, settings.args, {
+    let launch = resolveServerLaunch(serverName, settings, env);
+    if (launch.bundled) console.error(`[mcp-proxy] ${serverName}: bundled ${launch.args[0]}`);
+    let child = spawn(launch.command, launch.args, {
       cwd: settings.cwd || this.projectRoot,
       env,
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -417,6 +434,7 @@ export class MCPProxyManager {
     });
     settings.process = child;
     settings.pid = child.pid;
+    this.serverProcesses.add(serverName, child.pid);
 
     // Send synthetic initialize shortly after spawning
     setTimeout(() => {
@@ -475,6 +493,7 @@ export class MCPProxyManager {
     child.on('exit', (code, signal) => {
       settings.process = null;
       settings.pid = null;
+      this.serverProcesses.remove(child.pid);
 
       // P1: Immediately reject all pending requests for this server
       for (let [key, req] of this.pendingRequests) {
@@ -546,30 +565,7 @@ export class MCPProxyManager {
         outBuffer = outBuffer.slice(nlIndex + 1);
         if (line.trim()) {
           try {
-            let msg = JSON.parse(line);
-
-            // Intercept internal requests
-            if (msg.id && this.pendingRequests.has(`${serverName}:${msg.id}`)) {
-              let req = this.pendingRequests.get(`${serverName}:${msg.id}`);
-              if (req.watchdog) req.watchdog.stop();
-              this.pendingRequests.delete(`${serverName}:${msg.id}`);
-              req.resolve(msg.result || msg);
-              continue;
-            }
-
-            // Route task notifications to chat WebSocket clients
-            if (msg.method === 'notifications/task/event') {
-              if (this.taskRouter) this.taskRouter.route(msg);
-              // Edge-trigger the workflow reconcile: a task status change / WORKFLOW_RETURN marker wakes
-              // the orchestrator without waiting for the periodic tick (debounced; the tick is the backstop).
-              // Also self-heal a failed boot (AU09): re-attempt the tick start if it never came up.
-              this.ensureWorkflowReconcileTick();
-              this.workflowBoardService?.reconcileTick?.requestTick?.();
-            }
-
-            for (let cb of this.multiplexerCallbacks) {
-              cb(serverName, msg);
-            }
+            this.#routeServerMessage(serverName, JSON.parse(line));
           } catch (e) {
             console.error(`[${serverName}] Failed to broadcast event:`, e.message);
           }
@@ -589,6 +585,87 @@ export class MCPProxyManager {
         if (err?.code !== 'EPIPE') throw err;
       }
     }
+  }
+
+  /**
+   * A message from a server (child stdout or in-process): answers to internal requests resolve them, task
+   * events go to the task router, everything goes to the multiplexers.
+   * @param {string} serverName
+   * @param {object} msg
+   */
+  #routeServerMessage(serverName, msg) {
+    if (msg.id && this.pendingRequests.has(`${serverName}:${msg.id}`)) {
+      let req = this.pendingRequests.get(`${serverName}:${msg.id}`);
+      if (req.watchdog) req.watchdog.stop();
+      this.pendingRequests.delete(`${serverName}:${msg.id}`);
+      req.resolve(msg.result || msg);
+      return;
+    }
+    if (msg.method === 'notifications/task/event') {
+      if (this.taskRouter) this.taskRouter.route(msg);
+      // Edge-trigger the workflow reconcile: a task status change / WORKFLOW_RETURN marker wakes
+      // the orchestrator without waiting for the periodic tick (debounced; the tick is the backstop).
+      // Also self-heal a failed boot (AU09): re-attempt the tick start if it never came up.
+      this.ensureWorkflowReconcileTick();
+      this.workflowBoardService?.reconcileTick?.requestTick?.();
+    }
+    for (let cb of this.multiplexerCallbacks) {
+      cb(serverName, msg);
+    }
+  }
+
+  /**
+   * Register an in-process MCP server for the lifetime of its owner (a plugin): the hub lists and calls its
+   * tools like a child server's, and the health check leaves it alone. Returns the disposer that withdraws it.
+   * @param {string} name
+   * @param {{ request: (method: string, params?: object) => Promise<object> }} server
+   * @returns {() => void}
+   */
+  registerServer(name, server) {
+    if (this.servers.has(name)) throw new Error(`Server "${name}" already exists`);
+    let answer = (data) => {
+      let msg = JSON.parse(data);
+      if (msg.id === undefined || !msg.method) return;
+      Promise.resolve()
+        .then(() => server.request(msg.method, msg.params))
+        .then(result => ({
+          jsonrpc: '2.0',
+          id: msg.id,
+          result,
+        }), error => ({
+          jsonrpc: '2.0',
+          id: msg.id,
+          error: {
+            code: -32603,
+            message: error.message,
+          },
+        }))
+        .then((reply) => {
+          if (this.servers.get(name) === entry) this.#routeServerMessage(name, reply);
+        });
+    };
+    let entry = {
+      command: 'in-process',
+      args: [],
+      color: `hsl(${Math.floor(Math.random() * 360)}, 65%, 55%)`,
+      agents: 0,
+      pid: null,
+      inProcess: true,
+      process: {
+        stdin: {
+          writable: true,
+          write: answer,
+        },
+        kill: () => {},
+      },
+    };
+    this.servers.set(name, entry);
+    if (this.onServerChange) this.onServerChange('add', name);
+    return () => {
+      if (this.servers.get(name) !== entry) return;
+      this.servers.delete(name);
+      if (this.onServerChange) this.onServerChange('remove', name);
+    };
   }
 
   /**
@@ -677,7 +754,7 @@ export class MCPProxyManager {
     };
     this.servers.set(name, settings);
     this.spawnServer(name);
-    this.#persistConfig();
+    this.#persistConfig([name]);
     if (this.onServerChange) this.onServerChange('add', name);
   }
 
@@ -692,7 +769,7 @@ export class MCPProxyManager {
         try { process.kill(-s.process.pid, 'SIGTERM'); } catch (e) {}
       }
       this.servers.delete(name);
-      this.#persistConfig();
+      this.#persistConfig([name]);
       if (this.onServerChange) this.onServerChange('remove', name);
       this.broadcastMonitor({ jsonrpc: '2.0', method: 'event', params: { type: 'config_update', tool: name } });
     }
@@ -706,32 +783,29 @@ export class MCPProxyManager {
     this.multiplexerCallbacks.delete(cb);
   }
 
-  /** Persist current server list to config file. */
-  #persistConfig() {
+  /**
+   * Write the named servers' current definitions (or their removal) to the shared settings file. Only these
+   * entries change, so servers another portal process added or removed meanwhile are kept.
+   * @param {string[]} names
+   */
+  #persistConfig(names) {
     try {
-      let config = {};
-      if (fs.existsSync(CONFIG_PATH)) {
-        config = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8'));
-      }
-      config.mcpServers = {};
-      for (let [name, s] of this.inactiveServers) {
-        if (s.isRemote) continue; // Don't persist remote WS clients
-        config.mcpServers[name] = {
-          command: s.command,
-          args: s.args,
-          ...(s.env ? { env: s.env } : {}),
-        };
-      }
-      for (let [name, s] of this.servers) {
-        if (s.isRemote) continue; // Don't persist remote WS clients
-        config.mcpServers[name] = {
-          command: s.command,
-          args: s.args,
-          ...(s.env ? { env: s.env } : {}),
-        };
-      }
-      fs.mkdirSync(path.dirname(CONFIG_PATH), { recursive: true });
-      fs.writeFileSync(CONFIG_PATH, JSON.stringify(config, null, 2), 'utf8');
+      updateConfig((config) => {
+        config.mcpServers = config.mcpServers || {};
+        for (let name of names) {
+          let s = this.servers.get(name) || this.inactiveServers.get(name);
+          if (!s) {
+            delete config.mcpServers[name];
+            continue;
+          }
+          if (s.isRemote || s.inProcess) continue; // remote WS clients and plugin-registered servers are not settings
+          config.mcpServers[name] = {
+            command: s.command,
+            args: s.args,
+            ...(s.env ? { env: s.env } : {}),
+          };
+        }
+      });
     } catch (err) {
       console.error('[Marketplace] Failed to persist config:', err.message);
     }
@@ -1006,8 +1080,8 @@ export class MCPProxyManager {
     let results = {};
 
     for (let [name, s] of this.servers) {
-      if (s.isRemote || !s.process) {
-        results[name] = { status: s.isRemote ? 'remote' : 'stopped' };
+      if (s.isRemote || s.inProcess || !s.process) {
+        results[name] = { status: s.isRemote ? 'remote' : s.inProcess ? 'in-process' : 'stopped' };
         continue;
       }
 
@@ -1050,6 +1124,8 @@ export class MCPProxyManager {
     for (let [name, s] of this.servers) {
       if (s.isRemote) {
         results[name] = { status: 'remote' };
+      } else if (s.inProcess) {
+        results[name] = { status: 'in-process' };
       } else if (!s.process) {
         results[name] = { status: 'stopped' };
       } else {

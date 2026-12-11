@@ -1,6 +1,13 @@
 #!/usr/bin/env node
 
-let isIDEMode = !process.stdin.isTTY;
+import { claimStdoutForEndpoint, supervisorPid, watchSupervisor } from './src/node/server/desktop-service.js';
+
+// A desktop shell supervising this backend, `--web` or PORTAL_WEB_ONLY=1 run the web backend even without a TTY;
+// otherwise a piped stdin means an IDE MCP client.
+let supervisor = supervisorPid();
+let forceWeb = Boolean(supervisor) || process.argv.includes('--web') || process.env.PORTAL_WEB_ONLY === '1';
+let isIDEMode = !process.stdin.isTTY && !forceWeb;
+let reportEndpoint = supervisor ? claimStdoutForEndpoint() : null;
 
 if (isIDEMode) {
   console.log = function (...args) {
@@ -147,11 +154,15 @@ async function main() {
       proxyManager.startAllServers();
     }
 
+    // A host-run installation with its own state (the desktop app) sets PORTAL_LOCAL_GATEWAY=off: it must not
+    // become the backend that IDE clients and portal.local find, nor remove theirs on exit.
+    let usesLocalGateway = process.env.PORTAL_LOCAL_GATEWAY !== 'off';
     const checkInterval = setInterval(() => {
       const addr = server.address();
       if (addr) {
         clearInterval(checkInterval);
-        writePortFile(projectRoot, addr.port);
+        if (usesLocalGateway) writePortFile(projectRoot, addr.port);
+        reportEndpoint?.(addr.port);
         console.log(`✅ mcp-agent-portal started. Web UI: http://portal.local/`);
       }
     }, 50);
@@ -161,7 +172,7 @@ async function main() {
       if (shuttingDown) return;
       shuttingDown = true;
       console.error('\n🛑 Shutting down...');
-      removePortFile(projectRoot);
+      if (usesLocalGateway) removePortFile(projectRoot);
       proxyManager.stopAll();
       setTimeout(() => process.exit(0), 500);
     }
@@ -169,6 +180,17 @@ async function main() {
     process.on('exit', cleanup);
     process.on('SIGINT', cleanup);
     process.on('SIGTERM', cleanup);
+
+    // The supervising desktop shell is gone (even after a force quit): stop the backend and the agents it runs.
+    if (supervisor) {
+      watchSupervisor({
+        pid: supervisor,
+        onGone: () => {
+          console.error(`[portal] desktop shell ${supervisor} is gone`);
+          cleanup();
+        },
+      });
+    }
   }
 }
 

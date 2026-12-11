@@ -1,0 +1,69 @@
+# Agent Portal desktop app
+
+A Tauri app that runs Agent Portal (with Agent Pool inside it) as a supervised local backend and shows its web UI.
+
+The generic shell is the `symbiote-desktop` plugin from [symbiote-ui](https://github.com/rnd-pro/symbiote-ui) (`docs/desktop.md`): it supervises the backend, finds programs in the login shell PATH or in the runtime the bundle carries, and stops the backend when the app exits. `src-tauri/src/settings.rs` holds what is specific to Agent Portal: where the portal, Node.js, the project root and the profile are, and the backend environment. The backend keeps the plugin's service contract: with `SYMBIOTE_DESKTOP_PARENT_PID` set it runs in web mode, prints `{"url": ...}` as its only stdout line and stops itself when the app is gone (`src/node/server/desktop-service.js`).
+
+Why a supervised Node.js backend: the backend, Agent Pool, Project Graph and the agent CLI adapters are Node.js, and the same backend serves the terminal and IDE portal. Rewriting them in Rust would fork that code, and Node.js cannot be embedded in the Tauri process. The app instead carries its own Node.js and portal copy, so it does not depend on a checkout or a Node.js install.
+
+## What it does
+
+- Starts `node <portal>/index.js --web`; the backend picks a free local port and reports it, and the UI opens once `/api/health` answers.
+- Restarts the backend when it exits or its health check fails 3 times in a row (every 5 s); after 5 restarts in 2 minutes it stops trying and shows the error. Harness > Restart Backend (Cmd+Shift+R) starts it again; Harness > Backend Status (Cmd+Shift+S) shows the state, address, process, log file and Claude sign-in command.
+- Stops the backend's whole process group on quit (SIGTERM, then SIGKILL after 3 s), so the agent CLIs it runs stop too. The backend also stops itself when the app is gone, even after a force quit (`SYMBIOTE_DESKTOP_PARENT_PID`). MCP servers run in their own process groups; a backend records them in its state folder (`mcp-servers/`) and stops them on exit, and the next backend stops the ones a crashed backend left running.
+- Gives this installation its own Claude Code, Codex and Kimi homes (`AGENT_POOL_PROFILE_DIR`), so its sessions, settings and sign-ins never mix with your terminal CLIs or another installation. Credentials are not copied: sign Claude Code in once for the profile with the command the status page shows (`CLAUDE_CONFIG_DIR=... claude`, then `/login`).
+- Keeps its own portal state, so it runs beside a terminal or IDE portal without either one touching the other's board, chats or agents:
+  - App-owned, in `~/Library/Application Support/com.rnd-pro.agent-portal/portal-state` (`PORTAL_STATE_DIR`): the state snapshot and WAL, chats, the workflow board, the `projects/` folder, the Agent Pool slot ledger and task secrets, rate-limit cooldowns, resource group rotation, the MCP server registry, global memory, the tracker queue journal, and the Google Workspace client id, account and request counts (`google-workspace/`; the client secret and refresh token are in the macOS Keychain).
+  - Shared, in `~/.agent-portal`: the settings file `agent-portal.json` (MCP servers, plugins, `teamMemoryRoot`, provider models), `resource-groups.json`, team rules (`context/team/`) and the watcher plugin leases (`plugin-leases/`). There is one copy of the settings: the app reads it live, and every settings write from either portal re-reads the file under a lock and changes only its own entries, so neither portal drops the other's change.
+  - The app stays out of `portal.local` and the backend port file in `~/.local-gateway` (`PORTAL_LOCAL_GATEWAY=off`), so IDE clients keep finding their own backend.
+- Runs the `agent-pool` and `project-graph` MCP servers from this checkout's `packages/` submodules instead of the commands in the shared portal config (usually `npx -y <package>`, the npm release), so the app uses the pinned versions (`AGENT_PORTAL_BUNDLED_SERVERS=1`).
+- Preselects Claude Code as the provider for new chats (`AGENT_PORTAL_DEFAULT_PROVIDER=claude`; the web portal keeps its own order when the variable is unset).
+- Adds no watcher or notification system of its own: board notifications appear in the portal UI's notification widget and alerts go through the portal's notification plugins. A plugin that watches something (the Telegram bot, the [tracker queue](../docs/tracker-queue.md)) runs in only one backend when the app and a terminal portal share the settings file; the other takes over when that backend stops. A tracker queue reading a Google Sheet should run in the app that holds the [Google Workspace](../docs/google-workspace.md) sign-in: set its `onlyInstallation` to the app's installation id.
+- Runs the Node.js and Agent Portal copy in the app bundle (`Contents/Resources/runtime/`). The agent CLIs are found through your login shell PATH, as a terminal would (a macOS app does not inherit it); the bundled Node.js is at the end of that PATH for CLIs that need one.
+
+## Build and run on macOS
+
+Requirements: Xcode Command Line Tools, Rust (`rustup`), Node 20+.
+
+```bash
+cd agent-portal
+git submodule update --init packages/agent-pool-mcp packages/project-graph-mcp packages/symbiote-ui packages/symbiote-engine
+npm install
+# symbiote-ui and symbiote-engine are imported by name but not installed by package.json; link them before the web build:
+ln -sfn ../packages/symbiote-ui node_modules/symbiote-ui
+ln -sfn ../packages/symbiote-engine node_modules/symbiote-engine
+npm run build
+(cd packages/agent-pool-mcp && npm ci)
+(cd packages/project-graph-mcp && npm ci)
+
+cd desktop
+npm install
+npm run dev        # development window, runs this checkout with the login shell's Node.js
+npm run build      # src-tauri/target/release/bundle/macos/Agent Portal.app and a .dmg
+```
+
+`npm run build` first runs `scripts/stage-portal.mjs` (also `npm run stage`): it copies the backend, the web build, the production `node_modules`, the `packages/` it runs and the Node.js binary that runs the script (or `--node <path>`) into `src-tauri/runtime/`, which is git-ignored and bundled as the app's resources (`src-tauri/tauri.bundle.conf.json`). The bundle is for the build machine's architecture and carries that Node.js version. `npm run dev` and `cargo test` do not need the staged runtime.
+
+The app runs the portal it carries, or the checkout it was built from when it carries none. To use another checkout, Node.js, project folder or a fixed port, set them in `~/Library/Application Support/com.rnd-pro.agent-portal/harness.json` or in the environment:
+
+- `portalDir` / `HARNESS_PORTAL_DIR`: an Agent Portal checkout to run instead.
+- `projectRoot` / `HARNESS_PROJECT_ROOT`: the folder the backend starts in and its MCP servers index (default: `~/Projects`, or home when that folder does not exist).
+- `node` / `HARNESS_NODE`: the Node.js binary (default: the bundled one, then the login shell's).
+- `port` / `HARNESS_PORT`: a fixed port (default: a free one the backend picks).
+- `profileDir` / `HARNESS_PROFILE_DIR`: the installation profile (default: the app data folder).
+- `stateDir` / `HARNESS_STATE_DIR`: the portal state folder (default: `portal-state` in the app data folder).
+- `isolateCliHomes` / `HARNESS_ISOLATE_CLI_HOMES=0`: use your own CLI homes instead.
+
+The backend log is in `~/Library/Logs/com.rnd-pro.agent-portal/portal.log`.
+
+## Smoke test
+
+1. Launch the app: the status page shows `starting`, then the portal UI opens.
+2. Harness > Backend Status shows `running`, the address and the process id.
+3. `kill -9 <pid>` in a terminal: the status goes to `restarting`, then `running` with a new process id and Restarts 1, and the portal page reopens at the new address.
+4. Quit the app (Cmd+Q): `curl http://127.0.0.1:<port>/api/health` fails and `ps` shows no `index.js --web`.
+5. Sign Claude Code in for the profile, then start a new chat: the provider is preselected as `claude`; send a message and check the reply.
+
+## Tests
+
+The supervisor is tested in symbiote-ui (`cargo test` in `crates/symbiote-desktop`); the backend side of the contract in `test/unit/desktop-service.test.js`.

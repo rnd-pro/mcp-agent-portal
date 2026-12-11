@@ -4,6 +4,9 @@ import { Telegraf } from 'telegraf';
 let bot;
 let alertChatId;
 
+/** One bot poller per token: only one backend sharing the portal config runs it (see PluginLoader). */
+export const singleton = true;
+
 /**
  * @param {object} portalAPI
  * @param {object} config
@@ -98,4 +101,4 @@ export function onAlert(alert) {
   });
 }
 
-export default { init, destroy, onAlert };
+export default { singleton, init, destroy, onAlert };

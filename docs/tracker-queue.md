@@ -1,0 +1,103 @@
+# Tracker queue
+
+The `tracker-queue` plugin lets an installation take tasks from a shared task tracker. Each installation has a worker id; it picks the tasks assigned to that id, claims each one so that no other installation runs it, runs it as a workflow board card and writes the stable task id, the session id and the result back to the tracker.
+
+## Configuration
+
+In the portal config (`~/.agent-portal/agent-portal.json`, or `PORTAL_CONFIG_PATH`):
+
+```json
+{
+  "plugins": {
+    "tracker-queue": {
+      "enabled": true,
+      "workerId": "my-worker",
+      "source": {
+        "type": "json-file",
+        "path": "/path/to/tasks.json"
+      },
+      "fields": {
+        "id": "Task ID",
+        "assignee": "Agent",
+        "status": "Status",
+        "title": "Task",
+        "description": "Details",
+        "claim": "Claim",
+        "session": "Session ID",
+        "startedAt": "Started",
+        "finishedAt": "Finished",
+        "notification": "Notification",
+        "output": "Output"
+      },
+      "claimedPatch": {
+        "Status": "In progress"
+      },
+      "donePatch": {
+        "Status": "Done"
+      },
+      "columnId": "ready"
+    }
+  }
+}
+```
+
+- `fields` maps each role to the tracker's column name; unset roles use the role name. `startedAt`, `finishedAt`, `notification` and `output` are only written when mapped; `session: ""` leaves the session id unwritten.
+- A tracker without claim or session columns can share them: `claim` with `notification` (the claim shows while the task runs and the result message replaces it) and `session` with `output` (the session id shows until the output replaces it). A note a person left in the shared claim column of a free row is overwritten by the claim.
+- `contextFields` lists row fields appended to the card description as `<name>: <value>` (for example an input context or repository column), so the run sees them.
+- `skipStatuses` (default `done`, `draft`, `rejected`, case-insensitive) are never taken; with `eligibleStatuses` set, only those statuses are taken.
+- `claimedPatch`, `donePatch`, `failedPatch` are written when a claim is won and when the run ends.
+- `dateFormat` for the start and finish times: `iso` (default), `date` or `datetime` (local time).
+- `notifications` templates for the notification field: `done` (default `Done by {owner}: {sessionId}`) and `failed` (default `Failed: {reason}`); placeholders `{taskId}`, `{owner}`, `{sessionId}`, `{reason}`. The output field gets the board card that ran the task.
+- `concurrency` (default 1), `pollIntervalMs` (default 60 s), `leaseTtlMs` (default 1 h).
+- `boardId` and `columnId` choose where cards land; the default is the board's intake column, where cards wait for a person.
+- `autoRun` runs tasks without intake approval: a task claimed in one of `autoRun.statuses` (for example `["New"]`) lands in the column that orchestrates on enter (or `autoRun.columnId`) with the execution contract auto-orchestration needs, `autoRun.owner` (default `orchestrator`) and `autoRun.acceptanceCriteria` (default: one criterion naming the task). The board's mode and pickup must allow automatic orchestration; when the board holds the card back, an `auto_run_waiting` alert says why.
+- `installationId` defaults to this host plus the installation profile (`AGENT_POOL_PROFILE_DIR`), so the desktop app and a terminal portal with separate profiles are separate installations.
+- `onlyInstallation` runs the queue only in the backend with that installation id (for example the desktop app that holds the Google sign-in); other backends sharing the settings file do not start it. The Google status endpoint and script below print the installation id.
+
+## Task sources
+
+A source lists rows and updates fields of a row (see `TrackerTaskSource` in `src/node/tracker-queue/task-sources.js`). `listRows` must return fresh data and an `updateRow` must be visible to every reader once it resolves. A source that can write conditionally also implements `compareAndSet`. Register a new type with `registerTaskSourceType(type, factory)`.
+
+`updateRow` takes a guard, fields the row must still hold, so a write never lands on a row that moved or was replaced; the queue guards each write with the task id (or, before an id-less row is claimed, its empty id and title). A source whose rows list every column it can store (`fixedFields`, a sheet's header) makes the queue refuse to claim while a column it writes is missing.
+
+Built in:
+
+- `json-file`, a JSON array of records (or `{ "rows": [...] }`) on a local or shared disk, with lockfile-serialized writes and `compareAndSet`.
+- `google-sheets`, one tab of a Google spreadsheet, described below.
+
+## Google Sheets
+
+```json
+"source": {
+  "type": "google-sheets",
+  "spreadsheetId": "<spreadsheet id from the sheet URL>",
+  "sheet": "<tab name>",
+  "headerRow": 1,
+  "access": "mcp"
+}
+```
+
+- The header row names the fields, so `fields` maps roles to header names; every later non-empty row is a task and its row key is the sheet row number. Values are read as displayed and written as raw text, never parsed as formulas.
+- Sheets has no conditional write and its values API exposes no revision to compare, so claims use the timed claim-and-verify above, and each write first re-reads the header and the row and writes nothing when the guarded values changed. Rows may be inserted, moved or sorted while the queue runs.
+- `access` chooses how the source reaches the sheet, both through the [Google Workspace](google-workspace.md) sign-in: `mcp`, the official Sheets MCP server (the target), or `rest`, the Sheets REST API (the default until the MCP access is verified on a test sheet, then retired). Writes are literal text either way: `update_spreadsheet` `updateCells` with `stringValue` over MCP (`update_values` would parse input like the Sheets UI), `valueInputOption: RAW` over REST.
+- An idle poll is one read; a claim adds about six reads and three writes. Over MCP every request counts against the daily quota of 5,000 Sheets MCP requests per project (reset at midnight Pacific time; failed calls count): the queue polls at `pollIntervalMs` while the day's budget allows and stretches the interval so its polls leave 30 % of the remaining budget to agents. At 80 % and 100 % of the day's requests the portal raises a `quota_warning` and `quota_exhausted` alert. REST has per-minute limits only (60 reads a minute per user).
+- The source id (journal, minted task ids) is the spreadsheet id plus the tab name: renaming the tab mints new ids for id-less rows.
+
+### Google sign-in
+
+The source uses the installation's [Google Workspace](google-workspace.md) sign-in (Settings > Google Workspace) with the task queue's permission for Sheets, which must be `write`. When the sign-in is lost (expired, revoked, or the client refused by the MCP servers), polls fail with `google_auth_required`: the first failed poll raises one alert through the notification plugins, and the portal page shows a persistent notice with a Re-authorize action. Nothing else changes: running tasks keep running, and what an agent does about a tracker it cannot reach follows its own instructions. Share the spreadsheet with the signed-in account as an editor.
+
+## Claims
+
+- A claim is written into the row's claim field: `<workerId>@<installationId> #<token> until <ISO time>`. A claim past its time is free; a running task renews its claim every half lease.
+- With `compareAndSet` the claim is a single conditional write.
+- Without it the queue uses timed mutual exclusion: it reads the row, writes its claim within `maxWriteLagMs` (default 5 s), waits `settleMs` (default 15 s, must be longer), reads again and owns the task only if the row still holds its token. A claim write that took longer than `maxWriteLagMs` is withdrawn. Safety depends on the source honouring the freshness rule above.
+- A running installation that finds another live claim on its task raises a `claim_conflict` alert instead of overwriting it.
+
+## Deduplication
+
+- The stable task id is the row's id field, or, for a row without one, an id minted from the source, assignee, title and description; it is written back with the claim.
+- Rows sharing a stable id are one task: only one row is considered (the claimed or finished one, else the first). A re-published copy of a finished task is not run again.
+- The installation keeps a journal of the tasks it claimed in `tracker-queue/` of its portal state folder (`PORTAL_STATE_DIR`, default `~/.agent-portal`); a task it finished stays finished there. To run a task again, give the row a new id.
+
+Alerts (failed tasks, claim conflicts, withdrawn claims) go through the portal's plugin alerts, so the configured notification plugins deliver them.

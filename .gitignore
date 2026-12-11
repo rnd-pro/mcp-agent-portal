@@ -21,3 +21,8 @@ dist/
 desktop/src-tauri/target/
 desktop/src-tauri/gen/
 desktop/src-tauri/runtime/
+
+# Google OAuth client files and tokens (kept in the portal state folder, never in the repository)
+oauth-client.json
+client_secret*.json
+token.json

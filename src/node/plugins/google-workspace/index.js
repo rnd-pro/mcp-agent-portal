@@ -1,0 +1,71 @@
+import path from 'node:path';
+
+import { createAgentServer } from '../../google-workspace/agent-servers.js';
+import { PRODUCTS } from '../../google-workspace/permissions.js';
+import { createWorkspaceService } from '../../google-workspace/workspace-service.js';
+import { portalStateDir } from '../../ops/portal-paths.js';
+
+/** Name of the plugin service the task queue and the settings routes use. */
+export const GOOGLE_WORKSPACE_SERVICE = 'googleWorkspace';
+
+export const provides = [
+  GOOGLE_WORKSPACE_SERVICE,
+];
+
+/**
+ * The installation's Google Workspace integration: one user-imported OAuth client, its sign-in, and the official
+ * Workspace MCP servers for the task queue (programmatic calls) and for agents (`google-<product>` servers on the
+ * portal's MCP hub). Config (`plugins["google-workspace"]`, on by default): `permissions`
+ * (`{ queue: { sheets: 'write' }, agents: { docs: 'read' } }`), `endpoint` (`v1self` | `v1`), `dailyLimit`.
+ * @param {{ mcpProxy?: import('../../proxy/mcp-proxy.js').MCPProxyManager }} portalAPI
+ * @param {{ permissions?: object, endpoint?: 'v1' | 'v1self', dailyLimit?: number }} config
+ * @param {ReturnType<typeof import('../plugin-services.js').createPluginScope>} scope
+ */
+export async function init(portalAPI, config, scope) {
+  let stateDir = portalStateDir();
+  let service = createWorkspaceService({
+    dir: path.join(stateDir, 'google-workspace'),
+    permissions: config.permissions,
+    endpoint: config.endpoint,
+    dailyLimit: config.dailyLimit,
+    onAlert: alert => portalAPI.mcpProxy?.pluginLoader?.dispatchAlert(alert),
+  });
+  try {
+    if (service.account.importLegacy(path.join(stateDir, 'google'))) {
+      console.error('[google-workspace] moved the tracker queue\'s Google sign-in into the secret store');
+    }
+  } catch (error) {
+    console.error(`[google-workspace] could not take over the earlier Google sign-in: ${error.message}`);
+  }
+
+  /** @type {Array<() => void>} */
+  let agentServers = [];
+  function withdrawAgentServers() {
+    for (let dispose of agentServers.splice(0)) dispose();
+  }
+  // Re-registering makes the hub list the tools again (after a sign-in or a permission change).
+  function publishAgentServers() {
+    withdrawAgentServers();
+    let proxy = portalAPI.mcpProxy;
+    if (!proxy?.registerServer) return;
+    for (let product of PRODUCTS) {
+      if (service.permissions.agents[product] === 'none') continue;
+      try {
+        agentServers.push(proxy.registerServer(`google-${product}`, createAgentServer(service, product)));
+      } catch (error) {
+        console.error(`[google-workspace] google-${product} is not available to agents: ${error.message}`);
+      }
+    }
+  }
+  scope.effect(withdrawAgentServers);
+  publishAgentServers();
+
+  scope.provide(GOOGLE_WORKSPACE_SERVICE, Object.assign(service, {
+    refreshAgentServers: publishAgentServers,
+  }));
+}
+
+export default {
+  provides,
+  init,
+};

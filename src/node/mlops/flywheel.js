@@ -1,8 +1,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import os from 'node:os';
 
-const FLYWHEEL_PATH = process.env.PORTAL_FLYWHEEL_PATH || path.join(os.homedir(), '.agent-portal', 'flywheel-dataset.jsonl');
+import { portalStatePath } from '../ops/portal-paths.js';
+
+const FLYWHEEL_PATH = process.env.PORTAL_FLYWHEEL_PATH || portalStatePath(['flywheel-dataset.jsonl']);
 
 /**
  * Appends a tool execution record to the MLOps Data Flywheel dataset.

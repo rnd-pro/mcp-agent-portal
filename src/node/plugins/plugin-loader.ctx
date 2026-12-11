@@ -6,8 +6,16 @@ Scans `config.plugins` for enabled plugins, dynamically imports them from
 
 ## Plugin Interface
 ```
-{ init(portalAPI, config), destroy(), onAlert?(alert) }
+{ init(portalAPI, config, scope), destroy(), onAlert?(alert), singleton?, runsHere?(config), provides? }
 ```
+Modelled on DeepSeek Harness (cordis) plugins: a plugin that lists services in `provides` starts before the
+others and calls `scope.provide(name, value)`; consumers read `scope.services.get(name)` (routes use the
+module-level `pluginServices` of `plugin-services.js`). `scope.effect(dispose)` registers lifetime cleanup
+(an in-process MCP server, a provision), run in reverse order after `destroy()`.
+`runsHere(config)` returning false skips the plugin in this backend before any lease is taken.
+`singleton: true` (watchers: Telegram bot, tracker queue) runs the plugin in only one backend sharing the
+portal config: a lease file in `<config dir>/plugin-leases/`; other backends stand by and take over when the
+holder process is gone.
 
 Provider plugins (model-pool) register an adapter type with `adapters/registry.js` in `init` and remove it
 in `destroy`; built-in adapter types cannot be replaced.
@@ -18,11 +26,15 @@ in `destroy`; built-in adapter types cannot be replaced.
   - `initAll()` — discover + init all enabled plugins
   - `destroyAll()` — graceful shutdown of all active plugins
   - `dispatchAlert(alert)` — forward system events to plugins with `onAlert()`
+  - `takeOverStandby()` — start standby singleton plugins whose holder stopped (also on a 30 s timer)
 
 ## Portal API (passed to plugins)
 - `adapterPool` — AdapterPool instance for LLM calls
 - `mcpProxy` — MCPProxyManager for tool access
 - `broadcast(msg)` — WebSocket broadcast to all monitors
+- `services` — the plugin service registry
+
+`config.plugins` gets `google-workspace` (the Google integration, see docs/google-workspace.md) by default.
 
 ## Alert Schema
 ```

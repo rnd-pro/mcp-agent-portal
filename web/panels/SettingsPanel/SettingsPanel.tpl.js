@@ -146,6 +146,8 @@ export default`
   <pm-projects-root></pm-projects-root>
 </sn-card>
 
+<pg-google-workspace-settings></pg-google-workspace-settings>
+
 <sn-card class="pg-library-settings" ref="agentPortalCard">
   <span slot="title">Agent Portal Libraries</span>
   <sn-field variant="compact">

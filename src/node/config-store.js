@@ -14,12 +14,12 @@
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
-import os from 'node:os';
 import crypto from 'node:crypto';
 import { resolveChatCreationAgent } from '../iso/chat-orchestration.js';
+import { withFileLockSync, writeJsonAtomic } from './ops/file-lock.js';
+import { portalConfigPath, portalStatePath } from './ops/portal-paths.js';
 
-let CONFIG_PATH = process.env.PORTAL_CONFIG_PATH || path.join(os.homedir(), '.agent-portal', 'agent-portal.json');
-let CHATS_DIR = process.env.PORTAL_CHATS_DIR || path.join(os.homedir(), '.agent-portal', 'agent-portal-chats');
+let CHATS_DIR = process.env.PORTAL_CHATS_DIR || portalStatePath(['agent-portal-chats']);
 let chatCache = new Map();
 let deletedChats = new Set();
 let chatFileQueue = Promise.resolve();
@@ -59,27 +59,42 @@ export async function flushChatWrites() {
   await chatFileQueue;
 }
 
-/** @returns {object} */
 /**
  * Directory of the settings file; per-machine plugin data that every backend sharing these settings must see
  * (model pool tenant token and provider descriptor) lives here.
  * @returns {string}
  */
 export function settingsDir() {
-  return path.dirname(CONFIG_PATH);
+  return path.dirname(portalConfigPath());
 }
 
 export function readConfig() {
-  if (!fs.existsSync(CONFIG_PATH)) return { mcpServers: {}, projects: [], globalCli: {}, activeProjectIds: [] };
-  try { return JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8')); }
-  catch (e) { throw new Error(`[config-store] Failed to parse config at ${CONFIG_PATH}: ${e.message}`); }
+  let configPath = portalConfigPath();
+  if (!fs.existsSync(configPath)) return { mcpServers: {}, projects: [], globalCli: {}, activeProjectIds: [] };
+  try { return JSON.parse(fs.readFileSync(configPath, 'utf8')); }
+  catch (e) { throw new Error(`[config-store] Failed to parse config at ${configPath}: ${e.message}`); }
 }
 
 /** @param {object} config */
 export function writeConfig(config) {
-  let dir = path.dirname(CONFIG_PATH);
-  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-  fs.writeFileSync(CONFIG_PATH, JSON.stringify(config, null, 2));
+  writeJsonAtomic(portalConfigPath(), config);
+}
+
+/**
+ * Change the settings file: read it fresh, apply `mutate`, write it back, all under a lock next to the file.
+ * Several portal processes (the desktop app and a terminal portal) share it, so a write must never start from a
+ * stale copy or drop another process's change.
+ * @template T
+ * @param {(config: object) => T} mutate
+ * @returns {T}
+ */
+export function updateConfig(mutate) {
+  return withFileLockSync(`${portalConfigPath()}.lock`, () => {
+    let config = readConfig();
+    let result = mutate(config);
+    writeConfig(config);
+    return result;
+  });
 }
 
 // ── Project History ─────────────────────────────────────
@@ -96,30 +111,29 @@ export function getProjectHistory() {
  * @returns {{ id: string }}
  */
 export function addProject(proj) {
-  let config = readConfig();
-  if (!config.projects) config.projects = [];
+  return updateConfig((config) => {
+    if (!config.projects) config.projects = [];
 
-  let existing = config.projects.find(p => p.path === proj.path);
-  if (existing) {
-    existing.name = proj.name || existing.name;
-    existing.lastOpened = Date.now();
-    if (proj.color) existing.color = proj.color;
-    if (proj.cli) existing.cli = { ...existing.cli, ...proj.cli };
-    writeConfig(config);
-    return { id: existing.id };
-  }
+    let existing = config.projects.find(p => p.path === proj.path);
+    if (existing) {
+      existing.name = proj.name || existing.name;
+      existing.lastOpened = Date.now();
+      if (proj.color) existing.color = proj.color;
+      if (proj.cli) existing.cli = { ...existing.cli, ...proj.cli };
+      return { id: existing.id };
+    }
 
-  let id = crypto.randomUUID().slice(0, 8);
-  config.projects.push({
-    id,
-    name: proj.name || path.basename(proj.path),
-    path: proj.path,
-    lastOpened: Date.now(),
-    color: proj.color || null,
-    cli: proj.cli || null,
+    let id = crypto.randomUUID().slice(0, 8);
+    config.projects.push({
+      id,
+      name: proj.name || path.basename(proj.path),
+      path: proj.path,
+      lastOpened: Date.now(),
+      color: proj.color || null,
+      cli: proj.cli || null,
+    });
+    return { id };
   });
-  writeConfig(config);
-  return { id };
 }
 
 /**
@@ -127,12 +141,12 @@ export function addProject(proj) {
  * @param {string} id
  */
 export function removeProject(id) {
-  let config = readConfig();
-  config.projects = (config.projects || []).filter(p => p.id !== id);
-  if (config.activeProjectIds) {
-    config.activeProjectIds = config.activeProjectIds.filter(i => i !== id);
-  }
-  writeConfig(config);
+  return updateConfig((config) => {
+    config.projects = (config.projects || []).filter(p => p.id !== id);
+    if (config.activeProjectIds) {
+      config.activeProjectIds = config.activeProjectIds.filter(i => i !== id);
+    }
+  });
 }
 
 /**
@@ -141,11 +155,11 @@ export function removeProject(id) {
  * @param {object} updates
  */
 export function updateProject(id, updates) {
-  let config = readConfig();
-  let proj = (config.projects || []).find(p => p.id === id);
-  if (!proj) return;
-  Object.assign(proj, updates);
-  writeConfig(config);
+  return updateConfig((config) => {
+    let proj = (config.projects || []).find(p => p.id === id);
+    if (!proj) return;
+    Object.assign(proj, updates);
+  });
 }
 
 // ── Global Settings ─────────────────────────────────────
@@ -156,9 +170,9 @@ export function getGlobalSettings() {
 }
 
 export function setGlobalSettings(settings) {
-  let config = readConfig();
-  config.settings = { ...(config.settings || {}), ...settings };
-  writeConfig(config);
+  return updateConfig((config) => {
+    config.settings = { ...(config.settings || {}), ...settings };
+  });
 }
 
 // ── Anthropic Gateway ───────────────────────────────────
@@ -173,10 +187,10 @@ export function getAnthropicGatewayConfig() {
  * @returns {object}
  */
 export function setAnthropicGatewayConfig(gateway) {
-  let config = readConfig();
-  config.anthropicGateway = gateway || {};
-  writeConfig(config);
-  return config.anthropicGateway;
+  return updateConfig((config) => {
+    config.anthropicGateway = gateway || {};
+    return config.anthropicGateway;
+  });
 }
 
 /**
@@ -185,14 +199,14 @@ export function setAnthropicGatewayConfig(gateway) {
  * @returns {object}
  */
 export function updateAnthropicGatewayConfig(updater) {
-  let config = readConfig();
-  let current = config.anthropicGateway || {};
-  let next = typeof updater === 'function'
-    ? updater({ ...current })
-    : { ...current, ...(updater || {}) };
-  config.anthropicGateway = next || {};
-  writeConfig(config);
-  return config.anthropicGateway;
+  return updateConfig((config) => {
+    let current = config.anthropicGateway || {};
+    let next = typeof updater === 'function'
+      ? updater({ ...current })
+      : { ...current, ...(updater || {}) };
+    config.anthropicGateway = next || {};
+    return config.anthropicGateway;
+  });
 }
 
 // ── Agent Portal Libraries ─────────────────────────────────────
@@ -207,10 +221,10 @@ export function getAgentPortalConfig() {
  * @returns {object}
  */
 export function setAgentPortalConfig(agentPortal) {
-  let config = readConfig();
-  config.agentPortal = agentPortal || {};
-  writeConfig(config);
-  return config.agentPortal;
+  return updateConfig((config) => {
+    config.agentPortal = agentPortal || {};
+    return config.agentPortal;
+  });
 }
 
 /**
@@ -230,11 +244,11 @@ export function getTeamMemoryRoot() {
  * @returns {string|null}
  */
 export function setTeamMemoryRoot(dir) {
-  let config = readConfig();
-  if (!config.agentPortal) config.agentPortal = {};
-  config.agentPortal.teamMemoryRoot = dir ? String(dir) : null;
-  writeConfig(config);
-  return config.agentPortal.teamMemoryRoot;
+  return updateConfig((config) => {
+    if (!config.agentPortal) config.agentPortal = {};
+    config.agentPortal.teamMemoryRoot = dir ? String(dir) : null;
+    return config.agentPortal.teamMemoryRoot;
+  });
 }
 
 /**
@@ -254,11 +268,11 @@ export function getSkillsRoot() {
  * @returns {string|null}
  */
 export function setSkillsRoot(dir) {
-  let config = readConfig();
-  if (!config.agentPortal) config.agentPortal = {};
-  config.agentPortal.skillsRoot = dir ? String(dir) : null;
-  writeConfig(config);
-  return config.agentPortal.skillsRoot;
+  return updateConfig((config) => {
+    if (!config.agentPortal) config.agentPortal = {};
+    config.agentPortal.skillsRoot = dir ? String(dir) : null;
+    return config.agentPortal.skillsRoot;
+  });
 }
 
 // ── Open Tabs ───────────────────────────────────────────
@@ -271,9 +285,9 @@ export function getActiveProjectIds() {
 
 /** @param {string[]} ids */
 export function setActiveProjectIds(ids) {
-  let config = readConfig();
-  config.activeProjectIds = ids;
-  writeConfig(config);
+  return updateConfig((config) => {
+    config.activeProjectIds = ids;
+  });
 }
 
 // ── Global CLI ──────────────────────────────────────────
@@ -286,9 +300,9 @@ export function getGlobalCli() {
 
 /** @param {object} cli */
 export function setGlobalCli(cli) {
-  let config = readConfig();
-  config.globalCli = cli;
-  writeConfig(config);
+  return updateConfig((config) => {
+    config.globalCli = cli;
+  });
 }
 
 // ── Chat Persistence ────────────────────────────────────
@@ -518,8 +532,8 @@ export function getAllProviderModels() {
  * @param {string[]} models
  */
 export function setProviderModels(provider, models) {
-  let config = readConfig();
-  if (!config.providerModels) config.providerModels = {};
-  config.providerModels[provider] = models;
-  writeConfig(config);
+  return updateConfig((config) => {
+    if (!config.providerModels) config.providerModels = {};
+    config.providerModels[provider] = models;
+  });
 }

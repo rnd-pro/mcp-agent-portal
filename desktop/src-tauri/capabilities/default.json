@@ -1,0 +1,12 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "The status page may read and restart the backend service and read the app settings.",
+  "windows": [
+    "main"
+  ],
+  "permissions": [
+    "core:default",
+    "symbiote-desktop:default"
+  ]
+}
