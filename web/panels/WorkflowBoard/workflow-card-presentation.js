@@ -171,11 +171,18 @@ export function auditVerdictChip(card = {}) {
   return null;
 }
 
-// The meta row: quiet identity/telemetry (resource group, project, card kind) plus the one loud
+// The meta row: quiet identity/telemetry (tracker task, resource group, project, card kind) plus the one loud
 // exception — an attention-priority chip. Long-form content stays in the inspector.
 export function cardMetaChips(card = {}) {
   let group = asText(card.resourceGroup ?? card.raw?.resourceGroup);
+  let trackerTaskId = asText((card.metadata ?? card.raw?.metadata)?.tracker?.taskId);
   return [
+    trackerTaskId ? {
+      label: trackerTaskId,
+      icon: 'table_view',
+      kind: '',
+      title: tPortal('workflow.card.trackerTitle', { taskId: trackerTaskId }),
+    } : null,
     group ? {
       label: group,
       icon: GROUP_ICONS[group] ?? GROUP_ICON_FALLBACK,

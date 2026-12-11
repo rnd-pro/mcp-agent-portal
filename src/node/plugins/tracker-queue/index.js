@@ -18,6 +18,12 @@ let polling = false;
 let tickNow = null;
 /** @type {{ since: number, message: string } | null} */
 let authRequired = null;
+/** @type {{ sourceId: string, owner: string, boardId: string | null } | null} */
+let watching = null;
+/** @type {{ at: number, error: string | null } | null} */
+let lastPoll = null;
+/** @type {{ at: number, taskIds: string[] } | null} */
+let lastClaim = null;
 
 /**
  * Whether the running queue lost its task source's sign-in (a poll failed with `google_auth_required`).
@@ -28,6 +34,19 @@ export function queueAuthState() {
   return {
     running,
     authRequired,
+  };
+}
+
+/**
+ * What the workflow board shows about the queue: the auth state, what it watches and the last poll.
+ * @returns {ReturnType<typeof queueAuthState> & { watching: typeof watching, lastPoll: typeof lastPoll, lastClaim: typeof lastClaim }}
+ */
+export function queueStatus() {
+  return {
+    ...queueAuthState(),
+    watching,
+    lastPoll,
+    lastClaim,
   };
 }
 
@@ -128,7 +147,21 @@ export async function init(portalAPI, config, scope) {
       for (let item of result.claimed) {
         console.error(`[tracker-queue] ${queue.owner} took task ${item.taskId} as ${item.sessionId}`);
       }
+      lastPoll = {
+        at: Date.now(),
+        error: null,
+      };
+      if (result.claimed.length) {
+        lastClaim = {
+          at: lastPoll.at,
+          taskIds: result.claimed.map(item => item.taskId),
+        };
+      }
     } catch (error) {
+      lastPoll = {
+        at: Date.now(),
+        error: error.message,
+      };
       noteAuthOutcome(error, onAlert);
       console.error('[tracker-queue] poll failed:', error.message);
     } finally {
@@ -147,6 +180,11 @@ export async function init(portalAPI, config, scope) {
   };
   tickNow = tick;
   running = true;
+  watching = {
+    sourceId: source.id,
+    owner: queue.owner,
+    boardId: config.boardId ?? null,
+  };
   tick().then(schedule);
   console.error(`[tracker-queue] watching ${source.id} as ${queue.owner}`);
 }
@@ -157,6 +195,9 @@ export async function destroy() {
   timer = null;
   tickNow = null;
   authRequired = null;
+  watching = null;
+  lastPoll = null;
+  lastClaim = null;
 }
 
 export default {

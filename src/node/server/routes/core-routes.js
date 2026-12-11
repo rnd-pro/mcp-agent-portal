@@ -6,8 +6,6 @@ import { getStateGraph } from '../../state-graph.js';
 import { getFlywheelStats } from '../../mlops/flywheel.js';
 import { discoverCodexModels, listAdapterTypes, getAgentList, invalidateAgentList } from '../../adapters/index.js';
 import { REGISTRY, getRegistryByCategory } from '../marketplace-registry.js';
-import { getLogPath } from '../../ops/runtime.js';
-import { createXrDiagnosticLogStore } from '../xr-diagnostics-log.js';
 import { json, parseBody } from './http.js';
 
 function normalizeAgentSlug(value) {
@@ -84,11 +82,7 @@ async function updateAgentResourceGroup(agentSlug, resourceGroup) {
  * @returns {Record<string, (req: any, res: any) => void>}
  */
 export function createCoreRoutes(ctx) {
-  let { proxyManager, projectRoot, getNetworkAccessStatus, env = process.env } = ctx;
-  let xrDiagnosticLogStore = createXrDiagnosticLogStore({
-    logFile: getLogPath('xr-diagnostics', ['events.jsonl'], { projectRoot, env }),
-  });
-
+  let { proxyManager, projectRoot, getNetworkAccessStatus } = ctx;
   return {
     'GET /api/instances': (_req, res) => {
       json(res, proxyManager.getInstances());
@@ -154,24 +148,6 @@ export function createCoreRoutes(ctx) {
           body.resourceGroup || body.resource_group,
         );
         json(res, { ok: true, agent });
-      } catch (error) {
-        json(res, { error: error.message }, 400);
-      }
-    },
-
-    'GET /api/xr-diagnostics/logs': (_req, res) => {
-      json(res, { logs: xrDiagnosticLogStore.list() });
-    },
-
-    'GET /api/xr-diagnostics/summary': (_req, res) => {
-      json(res, xrDiagnosticLogStore.summary());
-    },
-
-    'POST /api/xr-diagnostics/log': async (req, res) => {
-      try {
-        let body = await parseBody(req, 256 * 1024);
-        let entry = xrDiagnosticLogStore.push(req, body);
-        json(res, { ok: true, entry });
       } catch (error) {
         json(res, { error: error.message }, 400);
       }

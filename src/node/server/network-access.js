@@ -63,6 +63,5 @@ export function createNetworkAccessStatus(port, config = getNetworkAccessConfig(
     localUrl,
     lanUrls,
     availableLanUrls,
-    secureContextRequiredForXR: true,
   };
 }

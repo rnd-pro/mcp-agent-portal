@@ -10,16 +10,8 @@ let distRoot = path.join(repoRoot, 'dist', 'web');
 
 // app.js is the dashboard entry. It is content-hashed so it can be served with a
 // long-lived immutable Cache-Control; the served index.html is rewritten to point
-// at the hashed name. The XR pages are standalone diagnostic entries whose HTML
-// references fixed filenames, so they keep stable (unhashed) output names.
+// at the hashed name.
 let appEntry = 'app.js';
-let xrEntryPoints = [
-  'xr-diagnostics.js',
-  'xr-visual-audit.js',
-  'xr-panels-baseline.js',
-  'xr-three-panels-baseline.js',
-  'xr-htmltexture-minimal.js',
-];
 
 let sharedBuildOptions = {
   absWorkingDir: webRoot,
@@ -147,7 +139,9 @@ async function writeBuildManifest({ hashedApp }) {
   let manifest = {
     format: 'agent-portal-web-build-v1',
     target: 'chrome120',
-    entryPoints: [appEntry, ...xrEntryPoints],
+    entryPoints: [
+      appEntry,
+    ],
     hashedApp,
     outputs: await collectFiles(distRoot),
     builtAt: new Date().toISOString(),
@@ -169,12 +163,6 @@ let appResult = await esbuild.build({
   metafile: true,
 });
 let hashedApp = resolveEntryOutput(appResult.metafile, appEntry);
-
-await esbuild.build({
-  ...sharedBuildOptions,
-  entryNames: '[dir]/[name]',
-  entryPoints: xrEntryPoints,
-});
 
 await rewriteIndexHtml(hashedApp);
 await injectSsrShell();

@@ -34,7 +34,7 @@ test('web build script bundles browser entrypoints without copying source module
   assert.match(script, /bundle:\s*true/);
   assert.match(script, /target:\s*\['chrome120'\]/);
   assert.match(script, /'app\.js'/);
-  assert.match(script, /entryNames:\s*'\[dir\]\/\[name\]'/);
+  assert.match(script, /entryNames:\s*'\[dir\]\/\[name\]-\[hash\]'/);
   assert.ok(script.includes("entry.name.startsWith('.')"));
   assert.match(script, /entry\.name\.endsWith\('\.js'\)/);
 });

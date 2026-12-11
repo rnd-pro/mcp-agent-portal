@@ -17,9 +17,7 @@ import {
   toolsByServer,
   workflows,
 } from '../../../demo/mock-data.js';
-import { getLogPath } from '../ops/runtime.js';
 import { json, parseBody } from './routes/http.js';
-import { createXrDiagnosticLogStore } from './xr-diagnostics-log.js';
 
 const PUBLIC_ROOTS = ['ARCHITECTURE.md', 'README.md', 'bin', 'cli', 'config', 'demo', 'docs', 'index.js', 'lib', 'package.json', 'packages', 'scripts', 'src', 'test', 'web'];
 const PUBLIC_PACKAGE_ROOTS = [
@@ -277,11 +275,12 @@ function demoNetworkAccess() {
   return {
     lanEnabled: false,
     bindHost: '127.0.0.1',
-    localUrl: 'https://playground.rnd-pro.com/demos/agent-portal-vr/#spatial?project=agent-portal&target=graph&texture=strict',
+    localUrl: 'https://playground.rnd-pro.com/demos/agent-portal-vr/',
     lanUrls: [],
-    availableLanUrls: ['https://playground.rnd-pro.com/demos/agent-portal-vr/#spatial?project=agent-portal&target=graph&texture=strict'],
+    availableLanUrls: [
+      'https://playground.rnd-pro.com/demos/agent-portal-vr/',
+    ],
     requiresApproval: false,
-    secureContextRequired: true,
     demoMode: true,
   };
 }
@@ -1089,7 +1088,7 @@ function demoGraphMetadata() {
           {
             id: 'ui-entry',
             label: 'Provider UI',
-            narrative: 'The browser renders project files, graph, chat, skills, runtime, and XR surfaces from the mock contracts.',
+            narrative: 'The browser renders project files, graph, chat, skills, and runtime surfaces from the mock contracts.',
             clusterId: 'demo-ui',
             focusPath: 'web/app.js',
             nodes: ['web/app.js', 'web/router-registry.js'],
@@ -1127,7 +1126,7 @@ function demoWorkflowList() {
       steps: [
         { id: 'verify', name: 'Verify contracts', description: 'Run unit and provider-boundary tests.', tools: ['test'] },
         { id: 'deploy', name: 'Deploy container', description: 'Build and publish the Agent Portal demo image.', tools: ['deploy'] },
-        { id: 'smoke', name: 'Browser smoke', description: 'Check routes, chat, graph, skills, and XR diagnostics.', tools: ['browser'] },
+        { id: 'smoke', name: 'Browser smoke', description: 'Check routes, chat, graph, and skills.', tools: ['browser'] },
       ],
     },
     {
@@ -1150,14 +1149,6 @@ function demoPipelineList() {
         { name: 'Contract tests', prompt: 'Run demo-mode and provider-boundary tests.', skill: 'testing', timeout: 120 },
         { name: 'Deploy smoke', prompt: 'Verify public health and demo route.', skill: 'deploy', timeout: 120 },
         { name: 'Browser audit', prompt: 'Check visible routes for missing mocks.', skill: 'reviewer', timeout: 180 },
-      ],
-    },
-    {
-      name: 'XR Preview Readiness',
-      on_error: 'continue',
-      steps: [
-        { name: 'XR diagnostics', prompt: 'Open XR diagnostics and collect support data.', skill: 'browser', timeout: 90 },
-        { name: 'Theme check', prompt: 'Verify provider theme inheritance in spatial panels.', skill: 'reviewer', timeout: 120 },
       ],
     },
   ];
@@ -1268,13 +1259,12 @@ function createMcpResponse(projectRoot, publicSources, body = {}) {
   if (toolName === 'list_tasks') {
     return mcpContent(JSON.stringify([
       { id: 'demo-task-audit', status: 'done', agent: 'reviewer', updatedAt: Date.now() - 30_000 },
-      { id: 'demo-task-xr', status: 'running', agent: 'browser', updatedAt: Date.now() - 10_000 },
+      { id: 'demo-task-smoke', status: 'running', agent: 'browser', updatedAt: Date.now() - 10_000 },
     ]));
   }
   if (toolName === 'get_tracked_files') {
     return mcpContent(JSON.stringify([
       { path: 'src/node/server/demo-mode.js', reason: 'Public demo server contract' },
-      { path: 'packages/symbiote-ui/xr.js', reason: 'XR provider API' },
     ]));
   }
   if (toolName === 'untrack_files') {
@@ -1289,10 +1279,6 @@ function createMcpResponse(projectRoot, publicSources, body = {}) {
 export function createServerDemoMode({ projectRoot, env = process.env } = {}) {
   let enabled = isServerDemoMode(env);
   let publicSources = loadPublicProjectSources(env);
-  let xrDiagnosticLogStore = createXrDiagnosticLogStore({
-    demoMode: true,
-    logFile: getLogPath('xr-diagnostics', ['events.jsonl'], { projectRoot, env }),
-  });
   let chats = createDemoChats();
   let chatMap = new Map(chats.map((chat) => [chat.id, chat]));
   let events = generateInitialEvents(18);
@@ -1393,13 +1379,6 @@ export function createServerDemoMode({ projectRoot, env = process.env } = {}) {
       'GET /api/runtime': (_req, res) => json(res, demoRuntimeSummary()),
       'GET /api/runtime/health': (_req, res) => json(res, { ok: true, demoMode: true }),
       'GET /api/server-status': (_req, res) => json(res, demoRuntimeServer()),
-      'GET /api/xr-diagnostics/logs': (_req, res) => json(res, { logs: xrDiagnosticLogStore.list(), demoMode: true }),
-      'GET /api/xr-diagnostics/summary': (_req, res) => json(res, { ...xrDiagnosticLogStore.summary(), demoMode: true }),
-      'POST /api/xr-diagnostics/log': async (req, res) => {
-        let body = await parseBody(req, 256 * 1024);
-        let entry = xrDiagnosticLogStore.push(req, body);
-        json(res, { ok: true, demoMode: true, entry });
-      },
       'GET /api/network-auth/pending': (_req, res) => json(res, { pending: [], demoMode: true }),
       'POST /api/network-auth/approve': async (_req, res) => json(res, { ok: true, demoMode: true }),
       'POST /api/network-auth/reject': async (_req, res) => json(res, { ok: true, demoMode: true }),

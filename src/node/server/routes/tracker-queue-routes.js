@@ -1,9 +1,9 @@
-import { defaultInstallationId, queueAuthState } from '../../plugins/tracker-queue/index.js';
+import { defaultInstallationId, queueStatus } from '../../plugins/tracker-queue/index.js';
 import { isLocalRequest } from '../network-auth.js';
 import { json } from './http.js';
 
 /**
- * The tracker queue's state in this backend; its Google sign-in lives in the Google Workspace settings
+ * The tracker queue's state in this backend, shown on the workflow board; its Google sign-in lives in the Google Workspace settings
  * (`/api/google-workspace/*`).
  * @returns {Record<string, (req: import('node:http').IncomingMessage, res: import('node:http').ServerResponse) => void>}
  */
@@ -18,7 +18,7 @@ export function createTrackerQueueRoutes() {
       }
       json(res, {
         installationId: defaultInstallationId(),
-        queue: queueAuthState(),
+        queue: queueStatus(),
       });
     },
   };

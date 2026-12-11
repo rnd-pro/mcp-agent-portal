@@ -50,7 +50,6 @@ describe('network-access', () => {
     assert.equal(status.localUrl, 'http://127.0.0.1:57580/');
     assert.deepEqual(status.lanUrls, []);
     assert.ok(Array.isArray(status.availableLanUrls));
-    assert.equal(status.secureContextRequiredForXR, true);
     assert.equal(status.networkAuthRequired, true);
   });
 

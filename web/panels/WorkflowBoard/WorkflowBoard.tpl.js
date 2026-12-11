@@ -11,6 +11,7 @@ export default html`
       <sn-badge ref="modeBadge" variant="info">{{modeLabel}}</sn-badge>
       <span ref="scopeLabel">{{scopeLabel}}</span>
       <span class="wb-board-readout" ref="boardReadout"></span>
+      <sn-badge ref="trackerBadge" hidden></sn-badge>
     </div>
     <div class="wb-control-actions">
       <div class="wb-view-toggle" role="group">

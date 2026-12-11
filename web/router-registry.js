@@ -49,7 +49,6 @@ export const panelTypes = {
   'health':       { title: tPortal('text.health'),        icon: 'analytics',     component: 'pg-health-panel' },
   'monitor':      { title: tPortal('text.liveMonitor'),   icon: 'monitor_heart', component: 'pg-ops-panel' },
   'runtime-control': { title: tPortal('text.runtime'),    icon: 'memory',        component: 'pg-runtime-control' },
-  'spatial-layout': { title: tPortal('text.spatial'),     icon: 'view_in_ar',    component: 'pg-spatial-layout' },
   'settings':     { title: tPortal('text.settings'),      icon: 'settings',      component: 'pg-settings-panel' },
   'project-list': { title: tPortal('text.workspaces'),    icon: 'dashboard',     component: 'pg-project-list' },
   'action-board': { title: tPortal('text.actionBoard'),   icon: 'monitor_heart', component: 'pg-action-board' },
@@ -208,7 +207,7 @@ registerSection('action-board', {
 });
 
 registerSection('marketplace', {
-  icon: 'storefront', label: tPortal('text.marketplace'), order: 25, scope: 'home',
+  icon: 'storefront', label: tPortal('text.marketplace'), order: 25, scope: 'home', visible: false,
   layout: withChat(() => panel('marketplace', 'board'), false)
 });
 
@@ -289,7 +288,7 @@ registerSection('explorer', {
 });
 
 registerSection('graph', {
-  icon: 'developer_board', label: tPortal('text.graph'), order: 40, scope: 'project',
+  icon: 'developer_board', label: tPortal('text.graph'), order: 40, scope: 'project', visible: false,
   layout: withChat(() => split('horizontal',
     panel('file-tree', 'navigation'),
     split('horizontal',
@@ -324,11 +323,6 @@ registerSection('monitor', {
 registerSection('runtime', {
   icon: 'memory', label: tPortal('text.runtime'), order: 75, scope: 'both',
   layout: withChat(() => panel('runtime-control', 'primary'), false)
-});
-
-registerSection('spatial', {
-  icon: 'view_in_ar', label: tPortal('text.spatial'), order: 77, scope: 'both',
-  layout: withChat(() => panel('spatial-layout', 'primary'), false)
 });
 
 registerSection('settings', {

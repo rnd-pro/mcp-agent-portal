@@ -64,17 +64,17 @@ describe('network auth', () => {
 
   it('allows configured public diagnostic and asset paths without creating approval requests', () => {
     let auth = createNetworkAuthController({
-      publicPaths: ['/xr-diagnostics.html', '/packages/'],
+      publicPaths: ['/status.html', '/packages/'],
     });
     let diagnosticsRes = makeRes();
     let assetRes = makeRes();
 
     assert.equal(
-      auth.requireNetworkAuthorization(makeReq('GET', '/xr-diagnostics.html'), diagnosticsRes),
+      auth.requireNetworkAuthorization(makeReq('GET', '/status.html'), diagnosticsRes),
       true,
     );
     assert.equal(
-      auth.requireNetworkAuthorization(makeReq('GET', '/packages/symbiote-ui/xr.js'), assetRes),
+      auth.requireNetworkAuthorization(makeReq('GET', '/packages/symbiote-ui/index.js'), assetRes),
       true,
     );
     assert.equal(auth.listPending().length, 0);

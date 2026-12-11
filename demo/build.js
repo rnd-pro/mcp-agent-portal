@@ -187,35 +187,7 @@ copyDir(
   (name) => /\.(css|ttf|woff2?)$/.test(name),
 );
 
-// ── Step 5: Generate three.js shim ──────────────────────────────
-// three.js is used only for XR/spatial features — stub it for the demo
-let threeShim = `// three.js shim — XR features not used in demo
-export default {};
-export class Scene {}
-export class PerspectiveCamera {}
-export class WebGLRenderer {}
-export class Vector3 { constructor() { this.x = 0; this.y = 0; this.z = 0; } set() { return this; } copy() { return this; } }
-export class Quaternion { constructor() { this.x = 0; this.y = 0; this.z = 0; this.w = 1; } }
-export class Color { constructor() {} set() { return this; } }
-export class Group { add() {} remove() {} }
-export class Mesh { constructor() { this.position = new Vector3(); this.rotation = { x: 0, y: 0, z: 0 }; } }
-export class BoxGeometry {}
-export class SphereGeometry {}
-export class MeshBasicMaterial {}
-export class MeshStandardMaterial {}
-export class LineBasicMaterial {}
-export class BufferGeometry {}
-export class Line { constructor() { this.position = new Vector3(); } }
-export class Raycaster { setFromCamera() {} intersectObjects() { return []; } }
-export class Clock { getDelta() { return 0; } getElapsedTime() { return 0; } }
-export class Object3D { add() {} remove() {} }
-export class Matrix4 {}
-export class Euler {}
-`;
-fs.mkdirSync(path.join(DIST, 'packages'), { recursive: true });
-fs.writeFileSync(path.join(DIST, 'packages', 'three-shim.js'), threeShim);
-
-// ── Step 6: Generate import map ─────────────────────────────────
+// ── Step 5: Generate import map ─────────────────────────────────
 console.log('  → Generating import map');
 
 // Auto-discover extensionless bare imports from all source files
@@ -287,9 +259,6 @@ let imports = {
   // symbiote-engine — runtime engine (submodule)
   'symbiote-engine': `${basePath}packages/symbiote-engine/index.js`,
   "symbiote-engine/": `${basePath}packages/symbiote-engine/`,
-
-  // three.js — shimmed (XR not used in demo)
-  "three": `${basePath}packages/three-shim.js`,
 };
 
 let uiDir = path.join(ROOT, 'packages', 'symbiote-ui');
@@ -317,7 +286,7 @@ console.log(`    Auto-resolved ${autoCount} extensionless imports`);
 let importMap = { imports };
 let importMapJson = JSON.stringify(importMap, null, 2);
 
-// ── Step 7: Generate index.html ─────────────────────────────────
+// ── Step 6: Generate index.html ─────────────────────────────────
 console.log('  → Generating index.html');
 
 let iconsCssPath = `${basePath}packages/symbiote-ui/icons/material-symbols.css`;

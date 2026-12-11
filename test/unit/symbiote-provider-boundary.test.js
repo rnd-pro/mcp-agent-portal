@@ -13,7 +13,6 @@ const SCAN_ROOTS = ['web', 'src', 'demo', 'scripts'];
 const SKIP_DIRS = new Set(['.git', 'node_modules', 'tmp', 'dist', 'build', 'coverage']);
 const SOURCE_EXTENSIONS = new Set(['.js', '.mjs', '.html']);
 const IMPORT_MAP_FILES = ['web/index.html', 'demo/index.html'];
-const REQUIRED_BROWSER_IMPORTS = ['three'];
 const REQUIRED_TRANSITIVE_IMPORTS = new Map([
   ['symbiote-engine/contracts', 'contracts/index.js'],
 ]);
@@ -169,11 +168,6 @@ describe('symbiote-ui provider consumer boundary', () => {
         for (let specifier of entries) {
           if (!isPublicSpecifier(specifier, publicExports)) {
             violations.push(`${repoPath} maps non-exported ${specifier}`);
-          }
-        }
-        for (let specifier of REQUIRED_BROWSER_IMPORTS) {
-          if (!source.includes(`"${specifier}":`)) {
-            violations.push(`${repoPath} is missing browser import-map entry for ${specifier}`);
           }
         }
         for (let [specifier, targetSuffix] of REQUIRED_TRANSITIVE_IMPORTS) {

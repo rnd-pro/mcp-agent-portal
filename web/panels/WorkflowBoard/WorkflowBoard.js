@@ -27,6 +27,7 @@ import { fetchAgentCatalog, agentCatalogSnapshot } from '../../services/agent-ca
 import template from './WorkflowBoard.tpl.js';
 import cssLocal from './WorkflowBoard.css.js';
 import { setWorkflowBoardSelection } from './workflow-board-selection.js';
+import { watchTrackerQueue } from './workflow-board-tracker.js';
 import { openChat } from '../../common/open-chat.js';
 import { tPortal } from '../../common/localization.js';
 import { latestRun, agentName, isCardActive } from './workflow-card-telemetry.js';
@@ -218,6 +219,7 @@ export class WorkflowBoard extends Symbiote {
   #applyingAttributes = false;
   #lastLoadKey = '';
   #routeSyncHandler = null;
+  #stopTrackerWatch = null;
   #fallbackRefreshTimer = null;
   #focusSyncHandler = null;
   #visibilitySyncHandler = null;
@@ -273,11 +275,14 @@ export class WorkflowBoard extends Symbiote {
     globalThis.document?.addEventListener?.('visibilitychange', this.#visibilitySyncHandler);
     this.#subscribeRealtime();
     this.#startFallbackRefresh();
+    this.#stopTrackerWatch = watchTrackerQueue(this.ref.trackerBadge);
     this.loadBoard();
   }
 
   disconnectedCallback() {
     super.disconnectedCallback?.();
+    this.#stopTrackerWatch?.();
+    this.#stopTrackerWatch = null;
     this.#abortController?.abort();
     this.#abortController = null;
     this.#statusAbortController?.abort();
