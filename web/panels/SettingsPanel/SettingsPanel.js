@@ -7,6 +7,7 @@ import {
 } from "symbiote-ui/ui";
 import cssLocal from "./SettingsPanel.css.js";
 import template from "./SettingsPanel.tpl.js";
+import "./ProviderKeys.js";
 import {
   getPortalLocaleOptions,
   setPortalLocaleMode,

@@ -37,7 +37,8 @@ In the portal config (`~/.agent-portal/agent-portal.json`, or `PORTAL_CONFIG_PAT
 ## Credentials
 
 - Tenant token: `tokenEnv` from the backend environment, else `<settings dir>/model-pool/tenant-token`. When the plugin starts the gateway and neither exists, it creates that file (random, 0600, directory 0700) and hands the token to the gateway in its environment only. To run the gateway yourself with the same token, export the file's content as `MPG_TENANT_HARNESS_TOKEN` in that shell.
-- Provider keys never pass through the portal. The gateway config names them by reference (`credential.env`, `credential.keychain`), one per provider shared by every pool, and the gateway reads them from its environment (inherited from the backend when the plugin starts it) or from the macOS Keychain.
+- Provider keys are entered in Settings, card "Model Pool Provider Keys", and stored in the macOS Keychain. The gateway config is the provider registry: it names each provider's key by reference (`credential.env`, `credential.keychain`), and one Keychain item can serve several providers and every pool that uses them. The card lists each referenced item with its providers and pools, whether the item exists and whether the gateway loaded it; it never reads or shows a stored value. Saving writes only an item the registry references (through `security -i` on stdin, keeping an existing item's account), then restarts a gateway the plugin started; an attached gateway needs a manual restart. A value in the env variable of the same name takes precedence over the Keychain item, and the card says so.
+- `GET /api/model-pool/credentials` and `POST /api/model-pool/credentials` (`{ keychain, key }`) back the card. Both are loopback only; the write also requires a JSON body and a same-origin page (`Sec-Fetch-Site`, else a loopback `Origin`). Answers never contain a key.
 
 ## Status
 
