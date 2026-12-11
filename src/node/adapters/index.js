@@ -1,13 +1,9 @@
-import { createAntigravityAdapter } from './antigravity.js';
-import { createClaudeAdapter } from './claude.js';
-import { createCodexAdapter } from './codex.js';
 import {
   discoverCodexModels,
   getCachedCodexModels,
   getCodexDiscoveryStatus,
 } from './codex-discovery.js';
 export { discoverCodexModels, getCachedCodexModels, getCodexDiscoveryStatus } from './codex-discovery.js';
-import { createKimiAdapter } from './kimi.js';
 import {
   discoverKimiModels,
   getCachedKimiModels,
@@ -17,30 +13,12 @@ export { discoverKimiModels, getCachedKimiModels, getKimiDiscoveryStatus, clearK
 import { getStateGraph } from '../state-graph.js';
 import { listGroups } from '../../../packages/agent-pool-mcp/src/tools/groups.js';
 import { getSkillsRoot, getTeamMemoryRoot } from '../../../packages/agent-pool-mcp/src/runtime/paths.js';
+import { modelPoolModels } from '../../../packages/agent-pool-mcp/src/runner/model-pool-provider.js';
 import { execFile } from 'node:child_process';
 import { join, resolve } from 'node:path';
 import { loadAgents, getAgentCatalog } from '../agents/agent-parser.js';
 
-let ADAPTERS = {
-  antigravity: createAntigravityAdapter,
-  claude: createClaudeAdapter,
-  codex: createCodexAdapter,
-  kimi: createKimiAdapter,
-};
-
-/**
- * Resolve an adapter factory by name.
- * @param {string} type - 'antigravity' | 'claude'
- * @returns {Function}
- * @throws {Error} if type is unknown
- */
-export function resolveAdapter(type) {
-  let factory = ADAPTERS[type];
-  if (!factory) {
-    throw new Error(`Unknown adapter type "${type}". Valid types: ${Object.keys(ADAPTERS).join(', ')}`);
-  }
-  return factory;
-}
+export { registerAdapter, resolveAdapter, unregisterAdapter } from './registry.js';
 
 const CLAUDE_CODE_MODEL_CATALOG = Object.freeze([
   { id: 'default', name: 'Default', description: 'Claude Code tier default' },
@@ -169,6 +147,11 @@ export function getCLIModels() {
 export function getDefaultProviderModels() {
   return {
     claude: CLAUDE_CODE_MODEL_CATALOG.map(model => ({ ...model })),
+    opencode: modelPoolModels().map(model => ({
+      id: model.id,
+      name: model.name,
+      description: model.toolCall ? 'Model pool, tool calling' : 'Model pool, no tool calling',
+    })),
   };
 }
 
@@ -203,8 +186,11 @@ function getEffectiveModels(provider) {
   } else {
     models = DEFAULT_MODELS[provider] || ['default'];
   }
-  
-  models = [...new Set(models)];
+  let poolModels = provider === 'opencode' ? modelPoolModels() : [];
+  models = [...new Set([
+    ...models,
+    ...poolModels.map(model => model.id),
+  ])];
 
   return models.map(id => {
     let text = id;
@@ -217,6 +203,8 @@ function getEffectiveModels(provider) {
     } else if (provider === 'kimi') {
       let found = getCachedKimiModels().find(m => m.id === id);
       if (found) text = found.displayName || id;
+    } else if (poolModels.some(model => model.id === id)) {
+      text = poolModels.find(model => model.id === id).name;
     } else if (_openRouterMetadata.has(lookupId)) {
       text = _openRouterMetadata.get(lookupId).name || id;
     }

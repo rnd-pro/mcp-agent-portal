@@ -12,7 +12,8 @@ different AI CLI tools (Antigravity, Claude, OpenCode).
 | `claude.js` | `createClaudeAdapter(config)` | CLI spawn `claude -p` |
 | `codex.js` | `createCodexAdapter(config)` | CLI spawn `codex exec --json` |
 | `pool.js` | `AdapterPool` | acquire/release lifecycle |
-| `index.js` | `resolveAdapter(type)` | Factory registry |
+| `registry.js` | `resolveAdapter(type)`, `registerAdapter(type, factory)` | Factory registry; plugins add types (model-pool) |
+| `index.js` | metadata, discovery, re-exports registry | — |
 
 ## AdapterInstance interface (from base.js)
 ```

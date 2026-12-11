@@ -1,5 +1,5 @@
 // @ctx adapters-pool.ctx
-import { resolveAdapter } from './index.js';
+import { resolveAdapter } from './registry.js';
 
 /** Pool of LLM adapters resolved by provider name. */
 export class AdapterPool {

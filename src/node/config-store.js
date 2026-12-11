@@ -60,6 +60,15 @@ export async function flushChatWrites() {
 }
 
 /** @returns {object} */
+/**
+ * Directory of the settings file; per-machine plugin data that every backend sharing these settings must see
+ * (model pool tenant token and provider descriptor) lives here.
+ * @returns {string}
+ */
+export function settingsDir() {
+  return path.dirname(CONFIG_PATH);
+}
+
 export function readConfig() {
   if (!fs.existsSync(CONFIG_PATH)) return { mcpServers: {}, projects: [], globalCli: {}, activeProjectIds: [] };
   try { return JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8')); }
