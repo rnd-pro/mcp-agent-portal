@@ -83,13 +83,6 @@ let MIME_TYPES = {
   '.woff2': 'font/woff2',
 };
 
-export const HTML_IN_CANVAS_ORIGIN_TRIAL_ENV = 'AGENT_PORTAL_HTML_IN_CANVAS_ORIGIN_TRIAL_TOKEN';
-
-export function resolveHtmlInCanvasOriginTrialToken(env = process.env) {
-  let token = String(env[HTML_IN_CANVAS_ORIGIN_TRIAL_ENV] || '').trim();
-  return token || null;
-}
-
 // Text assets that the build precompresses to .br/.gz siblings.
 const PRECOMPRESSED_EXTENSIONS = new Set(['.js', '.css']);
 
@@ -123,8 +116,7 @@ export function negotiatePrecompressedVariant(targetPath, acceptEncoding = '') {
   return null;
 }
 
-export function createStaticFileHeaders(targetPath, options = {}) {
-  let env = options.env || process.env;
+export function createStaticFileHeaders(targetPath) {
   let ext = path.extname(targetPath);
   let mime = MIME_TYPES[ext] || 'application/octet-stream';
   let headers = {
@@ -135,11 +127,6 @@ export function createStaticFileHeaders(targetPath, options = {}) {
   };
   if (PRECOMPRESSED_EXTENSIONS.has(ext)) {
     headers.Vary = 'Accept-Encoding';
-  }
-  let htmlInCanvasToken = resolveHtmlInCanvasOriginTrialToken(env);
-  if (ext === '.html' && htmlInCanvasToken) {
-    headers['Origin-Trial'] = htmlInCanvasToken;
-    headers['X-Agent-Portal-Origin-Trial'] = 'html-in-canvas';
   }
   return headers;
 }
@@ -182,12 +169,6 @@ export function resolveStaticFileTarget(reqPath, options = {}) {
     let restPath = vendorMatch[2] || 'index.js';
     if (vendorName === 'symbiote') {
       return path.join(rootDir, 'node_modules', '@symbiotejs', 'symbiote', restPath);
-    } else if (vendorName === 'iwer') {
-      return path.join(rootDir, 'node_modules', 'iwer', restPath);
-    } else if (vendorName === 'iwer-devui') {
-      return path.join(rootDir, 'node_modules', '@iwer', 'devui', restPath);
-    } else if (vendorName === 'three') {
-      return path.join(rootDir, 'node_modules', 'three', restPath);
     }
     return null;
   }

@@ -265,7 +265,6 @@ function auditSymbioteImportMaps() {
 	    '"symbiote-ui/board":',
 	    '"symbiote-ui/locale":',
 	    '"symbiote-ui/layout":',
-	    '"symbiote-ui/xr":',
 	    '"symbiote-ui/chat/chat-context.js":',
 	    '"symbiote-ui/display/highlight":',
 	    '"symbiote-ui/display/markdown-formatter":',
@@ -274,7 +273,6 @@ function auditSymbioteImportMaps() {
 	    '"symbiote-ui/display/event-feed-adapter":',
 	    '"symbiote-engine":',
 	    '"symbiote-engine/":',
-	    '"three":',
 	  ];
 
   const importMapFiles = ['web/index.html', 'demo/index.html'];

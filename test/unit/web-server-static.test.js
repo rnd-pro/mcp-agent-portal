@@ -4,39 +4,12 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
-  HTML_IN_CANVAS_ORIGIN_TRIAL_ENV,
   createStaticFileHeaders,
   isImmutableAsset,
   negotiatePrecompressedVariant,
   resolveStaticFileTarget,
   resolveWebRoot,
-  resolveHtmlInCanvasOriginTrialToken,
 } from '../../src/node/server/web-server.js';
-
-test('static HTML responses expose HTML-in-Canvas origin trial by header only when configured', () => {
-  let env = { [HTML_IN_CANVAS_ORIGIN_TRIAL_ENV]: ' demo-token ' };
-  let headers = createStaticFileHeaders('/tmp/xr-three-panels-baseline.html', { env });
-
-  assert.equal(resolveHtmlInCanvasOriginTrialToken(env), 'demo-token');
-  assert.equal(headers['Origin-Trial'], 'demo-token');
-  assert.equal(headers['X-Agent-Portal-Origin-Trial'], 'html-in-canvas');
-  assert.equal(JSON.stringify(headers).includes('AGENT_PORTAL_HTML_IN_CANVAS_ORIGIN_TRIAL_TOKEN'), false);
-});
-
-test('static non-HTML responses do not receive origin trial headers', () => {
-  let env = { [HTML_IN_CANVAS_ORIGIN_TRIAL_ENV]: 'demo-token' };
-  let headers = createStaticFileHeaders('/tmp/xr-three-panels-baseline.js', { env });
-
-  assert.equal(headers['Origin-Trial'], undefined);
-  assert.equal(headers['X-Agent-Portal-Origin-Trial'], undefined);
-});
-
-test('static HTML responses omit origin trial headers when token is absent', () => {
-  let headers = createStaticFileHeaders('/tmp/xr-three-panels-baseline.html', { env: {} });
-
-  assert.equal(headers['Origin-Trial'], undefined);
-  assert.equal(headers['X-Agent-Portal-Origin-Trial'], undefined);
-});
 
 test('web server serves source web root in explicit dev mode', () => {
   let root = resolveWebRoot({ env: {}, dev: true });
@@ -92,11 +65,11 @@ test('content-hashed bundles are immutable; other assets stay uncached', () => {
   assert.equal(isImmutableAsset('/dist/web/app.js'), false);
   assert.equal(isImmutableAsset('/dist/web/index.html'), false);
 
-  let hashed = createStaticFileHeaders('/dist/web/app-6R3FU6TT.js', { env: {} });
+  let hashed = createStaticFileHeaders('/dist/web/app-6R3FU6TT.js');
   assert.equal(hashed['Cache-Control'], 'public, max-age=31536000, immutable');
   assert.equal(hashed.Vary, 'Accept-Encoding');
 
-  let html = createStaticFileHeaders('/dist/web/index.html', { env: {} });
+  let html = createStaticFileHeaders('/dist/web/index.html');
   assert.match(html['Cache-Control'], /no-store/);
 });
 
