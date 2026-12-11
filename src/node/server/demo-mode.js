@@ -1318,6 +1318,7 @@ export function createServerDemoMode({ projectRoot, env = process.env } = {}) {
       'POST /api/projects/close': async (_req, res) => json(res, { ok: true, demo: true }),
       'POST /api/projects/remove': async (_req, res) => json(res, { ok: true, demo: true }),
       'POST /api/projects/update': async (_req, res) => json(res, { ok: true, demo: true }),
+      'POST /api/projects/choose-folder': async (_req, res) => json(res, { ok: false, demoMode: true, error: 'unsupported' }, 501),
       'POST /api/stop': async (_req, res) => json(res, { ok: false, demoMode: true, error: 'Server lifecycle actions are disabled in public demo mode.' }, 403),
       'POST /api/restart': async (_req, res) => json(res, { ok: false, demoMode: true, error: 'Server lifecycle actions are disabled in public demo mode.' }, 403),
       'GET /api/chats': (_req, res) => json(res, { chats: chats.map(summarizeChat) }),

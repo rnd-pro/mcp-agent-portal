@@ -141,6 +141,11 @@ export default`
   <sn-button variant="primary" class="stg-save-btn" ref="saveSettingsBtn">Save</sn-button>
 </sn-card>
 
+<sn-card>
+  <span slot="title">Projects</span>
+  <pm-projects-root></pm-projects-root>
+</sn-card>
+
 <sn-card class="pg-library-settings" ref="agentPortalCard">
   <span slot="title">Agent Portal Libraries</span>
   <sn-field variant="compact">

@@ -182,6 +182,31 @@ async function showAddDialog(el) {
   }
 }
 
+/**
+ * Open the system folder picker at the projects root; the chosen folder opens as a project tab. Without a
+ * native picker (another platform, or a browser on another machine) fall back to the history and path prompt.
+ * @param {HTMLElement} el
+ */
+async function chooseProjectFolder(el) {
+  let response = null;
+  try {
+    response = await fetch('/api/projects/choose-folder', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}',
+    });
+  } catch (err) {
+    console.error('[ProjectTabs] folder picker error:', err);
+  }
+  if (response?.status === 409) return;
+  if (!response?.ok) {
+    await showAddDialog(el);
+    return;
+  }
+  let data = await response.json();
+  if (data.path) await openNewProject(data.path, el);
+}
+
 function configureProjectTabs(el) {
   if (!(el instanceof ProjectTabs) || configured.has(el)) return;
   configured.add(el);
@@ -190,7 +215,7 @@ function configureProjectTabs(el) {
     rememberCurrentWorkspaceRoute();
     activateWorkspaceRoute(GLOBAL_WORKSPACE_ID);
   });
-  el.addEventListener('project-tabs-add', () => showAddDialog(el));
+  el.addEventListener('project-tabs-add', () => chooseProjectFolder(el));
   el.addEventListener('project-tabs-select', (event) => {
     let id = event.detail?.id;
     if (!id || id === getProjectIdFromRoute()) return;

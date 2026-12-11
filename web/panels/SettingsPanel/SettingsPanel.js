@@ -8,6 +8,7 @@ import {
 import cssLocal from "./SettingsPanel.css.js";
 import template from "./SettingsPanel.tpl.js";
 import "./ProviderKeys.js";
+import "./ProjectsRoot.js";
 import {
   getPortalLocaleOptions,
   setPortalLocaleMode,

@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import { renderNetworkApprovalPage } from 'symbiote-ui/display/network-approval-page';
 import { json, parseBody } from './routes/http.js';
+import { createRequestGuard } from './request-origin.js';
 
 const COOKIE_NAME = 'ap_lan_session';
 const PENDING_TTL_MS = 5 * 60 * 1000;
@@ -15,6 +16,23 @@ export function isLocalRequest(req) {
     || address === '::1'
     || address === '::ffff:127.0.0.1'
     || address === 'localhost';
+}
+
+let pageWriteGuard = null;
+
+/**
+ * A write that acts on this machine (a stored credential, a native dialog) must come from this machine and
+ * from the portal's own page: a cross-site page in the same browser could otherwise trigger it. The local
+ * host proxy rewrites Host, so the check relies on the browser's Sec-Fetch-Site, else on a trusted Origin.
+ * @param {import('node:http').IncomingMessage} req
+ * @returns {string|null} refusal reason, null when allowed
+ */
+export function localPageWriteRefusal(req) {
+  if (!isLocalRequest(req)) return 'loopback client required';
+  if (!String(req.headers['content-type'] || '').startsWith('application/json')) return 'JSON body required';
+  // Created on first use: request-origin.js imports this module.
+  pageWriteGuard ||= createRequestGuard();
+  return pageWriteGuard.crossSiteRefusal(req, { sameOriginOnly: true });
 }
 
 function parseCookies(header = '') {
