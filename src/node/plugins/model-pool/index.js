@@ -2,6 +2,8 @@ import path from 'node:path';
 
 import { registerAdapter, unregisterAdapter } from '../../adapters/registry.js';
 import { settingsDir } from '../../config-store.js';
+import { createKeychain } from '../../ops/keychain.js';
+import { describeCredentials, storeReferencedKey } from './credentials.js';
 import { createGatewayClient } from './gateway-client.js';
 import { createGatewayService } from './gateway-service.js';
 import { buildProviderDescriptor, removeProviderDescriptor, writeProviderDescriptor } from './provider-descriptor.js';
@@ -14,7 +16,7 @@ const DEFAULTS = {
   timeoutMs: 120_000,
 };
 
-/** @type {{ config: typeof DEFAULTS & { service?: object|null }, client: any, service: any, dataDir: string }|null} */
+/** @type {{ config: typeof DEFAULTS & { service?: object|null }, client: any, service: any, dataDir: string, keychain: ReturnType<typeof createKeychain> }|null} */
 let active = null;
 
 /**
@@ -98,7 +100,7 @@ function createModelPoolAdapter(plugin) {
  * default http://127.0.0.1:4120), `model` (virtual model, default workspace/free-auto), `tokenEnv` (tenant
  * token env name, default MPG_TENANT_HARNESS_TOKEN), `timeoutMs`, and optional `service`
  * ({ entry, config, state?, ledger? }) to start the gateway when none answers at `url`.
- * @param {{ adapterPool?: object }} portalAPI
+ * @param {{ adapterPool?: object, keychain?: ReturnType<typeof createKeychain> }} portalAPI
  * @param {Record<string, any>} config
  */
 export async function init(portalAPI, config = {}) {
@@ -126,6 +128,7 @@ export async function init(portalAPI, config = {}) {
     client,
     service,
     dataDir,
+    keychain: portalAPI.keychain ?? createKeychain(),
   };
   let plugin = active;
   registerAdapter(ADAPTER_TYPE, () => createModelPoolAdapter(plugin));
@@ -178,6 +181,68 @@ export async function getStatus() {
     pool,
     poolError,
     descriptorError,
+  };
+}
+
+/**
+ * Provider credentials of the gateway's registry: references, Keychain presence and the pools they serve.
+ * Never reads or returns a key value.
+ * @returns {Promise<Record<string, any>>}
+ */
+export async function getCredentials() {
+  if (!active) {
+    return {
+      enabled: false,
+    };
+  }
+  let { client, service, keychain } = active;
+  let base = {
+    enabled: true,
+    keychainSupported: keychain.supported,
+    gateway: service.status().mode,
+  };
+  if (!await service.ensureRunning()) {
+    return {
+      ...base,
+      gateway: service.status().mode,
+      error: service.status().lastError,
+      credentials: [],
+    };
+  }
+  let status = await client.poolStatus();
+  return {
+    ...base,
+    gateway: service.status().mode,
+    credentials: describeCredentials({
+      status,
+      keychain,
+    }),
+  };
+}
+
+/**
+ * Store a provider key in the Keychain item the registry references, then restart an owned gateway so it
+ * loads the key. The key is not kept, logged or returned.
+ * @param {{ keychain: string, key: string }} input
+ * @returns {Promise<{ keychain: string, restarted: boolean, restartRequired: boolean }>}
+ */
+export async function storeCredential({ keychain: itemService, key }) {
+  if (!active) throw Object.assign(new Error('the model pool plugin is not enabled'), { code: 'disabled' });
+  let { client, service, keychain } = active;
+  if (!await service.ensureRunning()) {
+    throw Object.assign(new Error(service.status().lastError || 'the model pool gateway is not running'), { code: 'gateway_unavailable' });
+  }
+  storeReferencedKey({
+    status: await client.poolStatus(),
+    keychain,
+    service: itemService,
+    key,
+  });
+  let restarted = await service.restart();
+  return {
+    keychain: itemService,
+    restarted,
+    restartRequired: !restarted,
   };
 }
 

@@ -177,6 +177,17 @@ export function createGatewayService({
       return up;
     },
 
+    /**
+     * Start an owned gateway again so it reads its credentials anew. An attached gateway is left alone.
+     * @returns {Promise<boolean>} whether the portal restarted it
+     */
+    async restart() {
+      if (!child) return false;
+      await this.stop();
+      lastSpawnAt = 0;
+      return this.ensureRunning();
+    },
+
     async stop() {
       let running = child;
       child = null;

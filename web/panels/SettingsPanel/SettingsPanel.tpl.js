@@ -163,6 +163,11 @@ export default`
   <div class="pg-library-note">Public items are installed into the private team library before project use. Secrets and runtime state stay outside .agent-portal.</div>
 </sn-card>
 
+<sn-card>
+  <span slot="title">Model Pool Provider Keys</span>
+  <pm-provider-keys></pm-provider-keys>
+</sn-card>
+
 <sn-card ref="modelsCard">
   <span slot="title">Provider Models</span>
   <div class="pm-provider-tabs" ref="providerTabs"></div>
