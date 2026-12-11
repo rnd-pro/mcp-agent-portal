@@ -33,6 +33,7 @@ const TASK_SECRET_HEADER = 'x-agent-portal-task-secret';
  * @property {Array<{name:string, description:string, inputSchema:object}>} tools - Available tools
  * @property {(name:string, args:object) => Promise<object>} onToolCall - Tool call handler
  * @property {() => Promise<{resources:Array}>} [onResourcesList] - Resources list handler
+ * @property {(req: import('http').IncomingMessage) => Record<string, string>|null} [corsHeaders] - CORS headers for a trusted browser origin, null otherwise
  */
 
 const SERVER_INFO = { name: 'mcp-agent-portal', version: '2.0.0' };
@@ -79,11 +80,14 @@ setInterval(() => {
  */
 export function createMcpHttpHandler(opts) {
   return function mcpHandler(req, res) {
-    // CORS headers
-    res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Accept, Mcp-Session-Id, X-Agent-Portal-Task-Secret');
-    res.setHeader('Access-Control-Expose-Headers', 'Mcp-Session-Id');
+    // CORS only for trusted browser origins: a foreign page must not read tool results.
+    let cors = opts.corsHeaders?.(req) ?? null;
+    if (cors) {
+      for (let [name, value] of Object.entries(cors)) res.setHeader(name, value);
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Accept, Mcp-Session-Id, X-Agent-Portal-Task-Secret');
+      res.setHeader('Access-Control-Expose-Headers', 'Mcp-Session-Id');
+    }
 
     if (req.method === 'OPTIONS') {
       res.writeHead(204);
@@ -141,7 +145,6 @@ function handleGet(req, res) {
     'Content-Type': 'text/event-stream',
     'Cache-Control': 'no-cache',
     'Connection': 'keep-alive',
-    'Access-Control-Allow-Origin': '*',
   });
 
   // Send the endpoint event as required by MCP SSE spec

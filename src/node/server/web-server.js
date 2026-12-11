@@ -32,6 +32,7 @@ import { createAnthropicGatewayHandler } from './anthropic-gateway.js';
 import { createNetworkAccessStatus, getNetworkAccessConfig, resolveRequestedPort } from './network-access.js';
 import { createNetworkAuthController } from './network-auth.js';
 import { createServerDemoMode } from './demo-mode.js';
+import { createRequestGuard } from './request-origin.js';
 
 let __dirname = path.dirname(fileURLToPath(import.meta.url));
 let ROOT_DIR = path.join(__dirname, '..', '..', '..');
@@ -301,6 +302,7 @@ export function startWebServer(projectRoot) {
   let networkAccessStatus = { ...networkAccess, localUrl: null, lanUrls: [] };
   let networkAuth = createNetworkAuthController();
   let serverDemoMode = createServerDemoMode({ projectRoot });
+  let requestGuard = createRequestGuard({ publicHost: serverDemoMode.enabled });
   let proxyManager = new MCPProxyManager(projectRoot);
   proxyManager.initStateSync();
   let routes = createRoutes({
@@ -337,6 +339,7 @@ export function startWebServer(projectRoot) {
       onResourcesList: async () => {
         return _aggregateResources(proxyManager);
       },
+      corsHeaders: (req) => requestGuard.corsHeaders(req),
     });
     return mcpHttpHandler;
   }
@@ -349,16 +352,38 @@ export function startWebServer(projectRoot) {
       return;
     }
 
-    // CORS preflight
+    let hostRefusal = requestGuard.hostRefusal(req);
+    if (hostRefusal) {
+      res.writeHead(403, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: hostRefusal }));
+      return;
+    }
+
+    // CORS preflight: only trusted origins (the portal's own pages, loopback tools, the desktop shell).
     if (req.method === 'OPTIONS') {
+      let cors = requestGuard.corsHeaders(req);
+      if (!cors) {
+        res.writeHead(403);
+        res.end();
+        return;
+      }
       res.writeHead(204, {
-        'Access-Control-Allow-Origin': '*',
-        'Access-Control-Allow-Methods': 'GET, POST, DELETE',
-        'Access-Control-Allow-Headers': 'Content-Type, Accept, Authorization, X-Api-Key, Anthropic-Version, Mcp-Session-Id',
+        ...cors,
+        'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE',
+        'Access-Control-Allow-Headers': 'Content-Type, Accept, Authorization, X-Api-Key, Anthropic-Version, Mcp-Session-Id, X-Agent-Portal-Task-Secret',
         'Access-Control-Expose-Headers': 'Mcp-Session-Id',
       });
       res.end();
       return;
+    }
+
+    if (requestGuard.changesState(req.method)) {
+      let refusal = requestGuard.crossSiteRefusal(req);
+      if (refusal) {
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: refusal }));
+        return;
+      }
     }
 
     if (serverDemoMode.enabled && (url.pathname === '/mcp' || url.pathname === '/mcp/message' || url.pathname.startsWith('/anthropic/'))) {
@@ -402,6 +427,12 @@ export function startWebServer(projectRoot) {
   });
 
   server.on('upgrade', (req, socket, head) => {
+    // Browsers do not apply CORS to WebSockets, so a foreign page could otherwise drive chats and agents.
+    let origin = req.headers.origin;
+    if (requestGuard.hostRefusal(req) || (origin !== undefined && !requestGuard.isTrustedOrigin(String(origin), req.headers.host))) {
+      socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
+      return;
+    }
     if (networkAccess.lanEnabled && networkAccess.networkAuthRequired !== false
       && !networkAuth.hasAuthorizedUpgrade(req)) {
       socket.destroy();
