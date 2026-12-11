@@ -16,3 +16,8 @@ coverage/
 dist/
 .agent-portal
 .symbiote-ui-repo/
+
+# Tauri desktop build output
+desktop/src-tauri/target/
+desktop/src-tauri/gen/
+desktop/src-tauri/runtime/
