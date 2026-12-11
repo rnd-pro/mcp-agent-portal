@@ -4606,7 +4606,7 @@ export function createWorkflowBoardService(opts = {}) {
   }
 
   // Metadata keys the board FACE, its chips, and the ticker read: the audit-escalation state, the
-  // terminal resolution record, the per-root idea-realization rollup, and (truncated to the single
+  // terminal resolution record, the per-root idea-realization rollup, the tracker task a card runs, and (truncated to the single
   // newest entry) the worker-return inbox the ticker scans. Everything else on metadata (join
   // subscriptions, wave bookkeeping, root ids, budget breaker, full return history) belongs to the
   // lazy card-detail fetch, not the list payload.
@@ -4616,6 +4616,7 @@ export function createWorkflowBoardService(opts = {}) {
     if (source.escalation !== undefined) face.escalation = source.escalation;
     if (source.resolution !== undefined) face.resolution = source.resolution;
     if (source.realization !== undefined) face.realization = source.realization;
+    if (source.tracker !== undefined) face.tracker = source.tracker;
     if (Array.isArray(source.returns) && source.returns.length) {
       let newest = source.returns
         .slice()

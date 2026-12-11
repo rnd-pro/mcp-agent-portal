@@ -78,6 +78,7 @@ describe('workflow board face projection (web list slimming)', () => {
             index,
             fixture: 'face-projection',
             rootCardId: id,
+            tracker: { sourceId: 'json-file:/tasks.json', taskId: `T-${index}`, rowKey: String(index + 1) },
             returns: [
               { kind: 'progress', detail: `old return ${index}`, raisedBy: 'agent', raisedAt: 3000 + index },
               { kind: 'progress', detail: `new return ${index}`, raisedBy: 'agent', raisedAt: 5000 + index },
@@ -162,6 +163,7 @@ describe('workflow board face projection (web list slimming)', () => {
       assert.equal(card.metadata.index, undefined, 'non-face metadata pruned');
       assert.equal(card.metadata.fixture, undefined, 'non-face metadata pruned');
       assert.equal(card.metadata.rootCardId, undefined, 'non-face metadata pruned');
+      assert.match(card.metadata.tracker.taskId, /^T-\d+$/, 'the tracker task rides the face for its card chip');
       if (card.metadata.returns) {
         assert.equal(card.metadata.returns.length, 1, 'returns truncated to the newest entry');
         assert.equal(card.metadata.returns[0].detail.startsWith('new return'), true);
