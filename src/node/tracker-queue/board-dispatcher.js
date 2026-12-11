@@ -34,11 +34,12 @@ function orchestrateColumnId(board) {
  * @param {string} [options.columnId] column new cards land in (default: the board's entry column)
  * @param {string} options.sourceId
  * @param {TrackerAutoRun} [options.autoRun]
+ * @param {string[]} [options.contextFields] row fields appended to the card description as `<name>: <value>`
  * @param {(alert: import('./tracker-queue.js').TrackerAlert) => void} [options.onAlert]
  * @returns {import('./tracker-queue.js').TrackerDispatcher}
  */
 export function createBoardDispatcher(options) {
-  let { service, boardId, columnId, sourceId, autoRun, onAlert = () => {} } = options;
+  let { service, boardId, columnId, sourceId, autoRun, contextFields = [], onAlert = () => {} } = options;
   let autoStatuses = new Set((autoRun?.statuses ?? []).map(status => status.toLowerCase()));
   let context = {
     principal: daemonPrincipal({
@@ -72,6 +73,17 @@ export function createBoardDispatcher(options) {
     };
   }
 
+  function cardDescription(task) {
+    let context = contextFields
+      .map(name => [name, String(task.fields[name] ?? '').trim()])
+      .filter(([, value]) => value)
+      .map(([name, value]) => `${name}: ${value}`);
+    return [
+      task.description,
+      ...context,
+    ].filter(Boolean).join('\n\n');
+  }
+
   return {
     async start(task) {
       let cardId = cardIdFor(task.taskId);
@@ -86,7 +98,7 @@ export function createBoardDispatcher(options) {
         ...(boardId ? { boardId } : {}),
         ...target,
         title: task.title,
-        description: task.description,
+        description: cardDescription(task),
         metadata: {
           tracker: {
             sourceId,

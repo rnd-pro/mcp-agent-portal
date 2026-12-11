@@ -52,6 +52,8 @@ describe('tracker queue on the workflow board', () => {
           description: 'Keep a week.',
           assignee: 'worker-1',
           status: 'To do',
+          context: 'Approved by the owner.',
+          repo: '',
         },
       ],
     }));
@@ -61,6 +63,10 @@ describe('tracker queue on the workflow board', () => {
     let dispatcher = createBoardDispatcher({
       service,
       sourceId: source.id,
+      contextFields: [
+        'context',
+        'repo',
+      ],
     });
     let queue = createTrackerQueue({
       source,
@@ -87,6 +93,7 @@ describe('tracker queue on the workflow board', () => {
     ]);
     let card = service.getCard('tracker-ops-7');
     assert.equal(card.title, 'Rotate the logs');
+    assert.equal(card.body, 'Keep a week.\n\ncontext: Approved by the owner.');
     assert.equal(card.metadata.tracker.taskId, 'OPS-7');
     assert.equal(await dispatcher.status('tracker-ops-7'), 'running');
     assert.deepEqual(await dispatcher.start({

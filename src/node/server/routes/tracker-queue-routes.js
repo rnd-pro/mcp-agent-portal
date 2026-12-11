@@ -1,5 +1,5 @@
 import { createGoogleOAuth } from '../../tracker-queue/google-auth.js';
-import { defaultInstallationId } from '../../plugins/tracker-queue/index.js';
+import { defaultInstallationId, queueAuthState, signedIn } from '../../plugins/tracker-queue/index.js';
 import { isLocalRequest } from '../network-auth.js';
 import { json } from './http.js';
 
@@ -30,6 +30,7 @@ function googleStatus() {
     installationId: defaultInstallationId(),
     authorizing: Boolean(pendingAuthorization),
     lastError: lastAuthorizationError,
+    queue: queueAuthState(),
   };
 }
 
@@ -57,7 +58,10 @@ export function createTrackerQueueRoutes() {
         pendingAuthorization = started;
         lastAuthorizationError = null;
         started.completion
-          .then(({ account }) => console.error(`[tracker-queue] Google access granted for ${account ?? 'an account without email'}`))
+          .then(({ account }) => {
+            console.error(`[tracker-queue] Google access granted for ${account ?? 'an account without email'}`);
+            signedIn();
+          })
           .catch((error) => {
             lastAuthorizationError = error.message;
           })

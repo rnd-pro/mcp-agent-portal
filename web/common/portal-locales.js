@@ -1,6 +1,10 @@
 export const PORTAL_LOCALE_MESSAGES = Object.freeze({
   en: {
     'portal.topbar.workspaceNotSelected': 'Workspace not selected',
+    'portal.trackerAuth.required': 'The tracker queue lost its Google sign-in. Its tasks wait until you re-authorize.',
+    'portal.trackerAuth.reauthorize': 'Re-authorize',
+    'portal.trackerAuth.authorizing': 'Finish the Google sign-in in your browser.',
+    'portal.trackerAuth.failed': 'Re-authorization did not start: {error}',
     'portal.chat.placeholder.ready': 'Ask anything, @ to mention, / for workflows',
     'portal.chat.placeholder.missingModel': 'Select a model to start...',
     'portal.chat.placeholder.subagent': 'This sub-agent chat is controlled by the orchestrator.',
@@ -652,6 +656,10 @@ export const PORTAL_LOCALE_MESSAGES = Object.freeze({
   },
   ru: {
     'portal.topbar.workspaceNotSelected': 'Рабочая область не выбрана',
+    'portal.trackerAuth.required': 'Очередь трекера потеряла вход в Google. Её задачи ждут повторной авторизации.',
+    'portal.trackerAuth.reauthorize': 'Авторизовать снова',
+    'portal.trackerAuth.authorizing': 'Завершите вход в Google в браузере.',
+    'portal.trackerAuth.failed': 'Повторная авторизация не началась: {error}',
     'portal.chat.placeholder.ready': 'Спросите что-нибудь, @ для упоминаний, / для workflows',
     'portal.chat.placeholder.missingModel': 'Выберите модель, чтобы начать...',
     'portal.chat.placeholder.subagent': 'Этим чатом субагента управляет оркестратор.',
@@ -1303,6 +1311,10 @@ export const PORTAL_LOCALE_MESSAGES = Object.freeze({
   },
   es: {
     'portal.topbar.workspaceNotSelected': 'Espacio de trabajo no seleccionado',
+    'portal.trackerAuth.required': 'La cola del tracker perdió el acceso a Google. Sus tareas esperan hasta que vuelvas a autorizar.',
+    'portal.trackerAuth.reauthorize': 'Volver a autorizar',
+    'portal.trackerAuth.authorizing': 'Termina el inicio de sesión de Google en el navegador.',
+    'portal.trackerAuth.failed': 'La nueva autorización no se inició: {error}',
     'portal.chat.placeholder.ready': 'Pregunta lo que quieras, @ para mencionar, / para workflows',
     'portal.chat.placeholder.missingModel': 'Selecciona un modelo para empezar...',
     'portal.chat.placeholder.subagent': 'Este chat de subagente está controlado por el orquestador.',

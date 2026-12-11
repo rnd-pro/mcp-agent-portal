@@ -243,6 +243,94 @@ describe('google sheets tracker source', () => {
     assert.ok(!Number.isNaN(Date.parse(row.Finished)));
   });
 
+  it('runs on a sheet without claim and session columns, keeping the claim in the notification column', async () => {
+    let header = [
+      'Agent ID',
+      'Published',
+      'Start',
+      'Finish',
+      'Status',
+      'Description',
+      'Name',
+      'Project',
+      'Repo',
+      'Git commit',
+      'Task ID',
+      'Related',
+      'Notification',
+      'Input Context',
+      'Output Context',
+      'Priority',
+    ];
+    let { google, source } = setup([
+      header,
+      [
+        'worker-1',
+        '2026-12-11',
+        '',
+        '',
+        'new',
+        'Reply with OK.',
+        'No-op check',
+        'portal',
+        '',
+        '',
+        'E2E-1',
+        '',
+        '',
+        'Approved by the owner.',
+        '',
+        'Low',
+      ],
+    ]);
+    let runs = dispatcher();
+    let queue = queueFor(source, {
+      dispatcher: runs,
+      fields: {
+        id: 'Task ID',
+        assignee: 'Agent ID',
+        status: 'Status',
+        title: 'Name',
+        description: 'Description',
+        claim: 'Notification',
+        session: 'Output Context',
+        startedAt: 'Start',
+        finishedAt: 'Finish',
+        notification: 'Notification',
+        output: 'Output Context',
+      },
+      eligibleStatuses: [
+        'New',
+      ],
+      claimedPatch: {
+        Status: 'In progress',
+      },
+      donePatch: {
+        Status: 'Done',
+      },
+    });
+
+    await queue.poll();
+
+    let [row] = google.records();
+    assert.equal(row.Status, 'In progress');
+    assert.match(row.Notification, /^worker-1@inst-a #[0-9a-f]+ until /);
+    assert.equal(row['Output Context'], 'session-E2E-1');
+    assert.equal(row['Input Context'], 'Approved by the owner.');
+
+    runs.report = {
+      state: 'done',
+      output: 'Board default, card tracker-e2e-1 (Done)',
+    };
+    await queue.poll();
+
+    [row] = google.records();
+    assert.equal(row.Status, 'Done');
+    assert.equal(row.Notification, 'Done by worker-1@inst-a: session-E2E-1');
+    assert.equal(row['Output Context'], 'Board default, card tracker-e2e-1 (Done)');
+    assert.equal((await queue.poll()).claimed.length, 0);
+  });
+
   it('writes the failure message to the notification field', async () => {
     let { google, source } = setup([
       HEADER,

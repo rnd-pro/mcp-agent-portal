@@ -41,7 +41,9 @@ In the portal config (`~/.agent-portal/agent-portal.json`, or `PORTAL_CONFIG_PAT
 }
 ```
 
-- `fields` maps each role to the tracker's column name; unset roles use the role name. `startedAt`, `finishedAt`, `notification` and `output` are only written when mapped.
+- `fields` maps each role to the tracker's column name; unset roles use the role name. `startedAt`, `finishedAt`, `notification` and `output` are only written when mapped; `session: ""` leaves the session id unwritten.
+- A tracker without claim or session columns can share them: `claim` with `notification` (the claim shows while the task runs and the result message replaces it) and `session` with `output` (the session id shows until the output replaces it). A note a person left in the shared claim column of a free row is overwritten by the claim.
+- `contextFields` lists row fields appended to the card description as `<name>: <value>` (for example an input context or repository column), so the run sees them.
 - `skipStatuses` (default `done`, `draft`, `rejected`, case-insensitive) are never taken; with `eligibleStatuses` set, only those statuses are taken.
 - `claimedPatch`, `donePatch`, `failedPatch` are written when a claim is won and when the run ends.
 - `dateFormat` for the start and finish times: `iso` (default), `date` or `datetime` (local time).
@@ -89,10 +91,10 @@ The source acts as the Google account that signs in, through the OAuth flow for 
 - Credentials live in `google/` of the backend's portal state folder, never in the settings file or the repository: `oauth-client.json` (the Desktop app client JSON downloaded from Google Cloud) and `token.json` (the refresh token, owner-only permissions).
 - Sign in from the backend: `POST /api/tracker-queue/google/authorize` opens the browser; `GET /api/tracker-queue/google/status` shows the account, granted scopes and installation id; `POST /api/tracker-queue/google/sign-out` revokes and deletes the token. These routes answer loopback requests from the portal's own pages only.
 - Or from a terminal: `node scripts/tracker-google-auth.js status|authorize|sign-out`, with `PORTAL_STATE_DIR` set to the backend's state folder (and `AGENT_POOL_PROFILE_DIR` to its profile for the matching installation id).
-- When the refresh token expires or is revoked, the token file is removed and polls fail with `google_auth_required` until someone signs in again. A Google Cloud project whose consent screen is External and in Testing issues refresh tokens that expire after 7 days.
+- When the refresh token expires or is revoked, the token file is removed and polls fail with `google_auth_required` until someone signs in again. The first failed poll raises one `google_auth_required` alert through the notification plugins, and the portal page shows a persistent notice with a Re-authorize action that starts the browser sign-in; the notice goes away once a sign-in completes and the queue reaches its sheet again. Nothing else changes: running tasks keep running, and what an agent does about a tracker it cannot reach follows its own instructions. A Google Cloud project whose consent screen is External and in Testing issues refresh tokens that expire after 7 days; publish the app (In production) to keep them.
 - `auth.type` selects the credential kind; `oauth` is the only one today. A service account would be another type behind the same interface (see `createGoogleAuth` in `src/node/tracker-queue/google-auth.js`).
 
-To set up the OAuth client: in a Google Cloud project enable the Google Sheets API, configure the OAuth consent screen (Internal for a Workspace organization; otherwise External, with the signing-in account added as a test user), add the `spreadsheets` scope, create an OAuth client ID of type Desktop app (loopback redirects need no registration) and save its JSON as `oauth-client.json` in the folder above. Then share the spreadsheet with the account that signs in, as an editor.
+To set up the OAuth client: in a Google Cloud project enable the Google Sheets API, configure the OAuth consent screen (Internal for a Workspace organization; otherwise External, published to In production so refresh tokens do not expire after 7 days; an unverified app shows Google's warning screen at sign-in), add the `spreadsheets` scope, create an OAuth client ID of type Desktop app (loopback redirects need no registration) and save its JSON as `oauth-client.json` in the folder above (owner-only permissions). Then share the spreadsheet with the account that signs in, as an editor.
 
 ## Claims
 

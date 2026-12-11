@@ -8,8 +8,10 @@ import crypto from 'node:crypto';
  * @property {string} status
  * @property {string} title
  * @property {string} description
- * @property {string} claim claim record (owner, token, expiry)
- * @property {string} session session id of the run (written back)
+ * @property {string} claim claim record (owner, token, expiry); may share a column with notification, whose
+ *   message replaces the claim when the run ends
+ * @property {string} session session id of the run (written back; '' leaves it unmapped); may share a column
+ *   with output
  * @property {string} startedAt time the claim was won (written back; '' leaves it unmapped)
  * @property {string} finishedAt time the run finished (written back; '' leaves it unmapped)
  * @property {string} notification short result message for people (written back; '' leaves it unmapped)

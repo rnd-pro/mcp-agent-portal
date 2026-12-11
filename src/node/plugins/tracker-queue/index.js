@@ -14,6 +14,50 @@ export const singleton = true;
 
 let timer = null;
 let polling = false;
+let tickNow = null;
+/** @type {{ since: number, message: string } | null} */
+let authRequired = null;
+
+/**
+ * Whether the running queue lost its task source's sign-in (a poll failed with `google_auth_required`).
+ * The flag clears with the next poll that reaches the source.
+ * @returns {{ running: boolean, authRequired: { since: number, message: string } | null }}
+ */
+export function queueAuthState() {
+  return {
+    running: Boolean(timer),
+    authRequired,
+  };
+}
+
+/** A new sign-in resolves the loss; the next poll (started now) raises it again if the source still refuses. */
+export function signedIn() {
+  authRequired = null;
+  tickNow?.();
+}
+
+/**
+ * Track sign-in loss from a poll outcome; the first failure of a loss raises one alert.
+ * @param {Error | null} error
+ * @param {(alert: import('../../tracker-queue/tracker-queue.js').TrackerAlert) => void} onAlert
+ * @param {() => number} [now]
+ */
+export function noteAuthOutcome(error, onAlert, now = Date.now) {
+  if (error?.code !== 'google_auth_required') {
+    if (!error) authRequired = null;
+    return;
+  }
+  if (authRequired) return;
+  authRequired = {
+    since: now(),
+    message: error.message,
+  };
+  onAlert({
+    type: 'tracker',
+    reason: 'google_auth_required',
+    message: `The tracker queue cannot reach Google Sheets: ${error.message} Re-authorize in the portal.`,
+  });
+}
 
 /**
  * An installation is this machine plus its profile (the desktop app's AGENT_POOL_PROFILE_DIR), so two apps
@@ -41,7 +85,7 @@ export function runsHere(config) {
  * Tracker queue plugin. Config (`plugins["tracker-queue"]` in the portal config):
  * `workerId`, `source` ({ type, ... }), optional `installationId`, `onlyInstallation`, `fields`, `skipStatuses`,
  * `eligibleStatuses`, `claimedPatch`, `donePatch`, `failedPatch`, `dateFormat`, `notifications`, `concurrency`,
- * `leaseTtlMs`, `settleMs`, `maxWriteLagMs`, `pollIntervalMs`, `boardId`, `columnId`, `autoRun`.
+ * `leaseTtlMs`, `settleMs`, `maxWriteLagMs`, `pollIntervalMs`, `boardId`, `columnId`, `autoRun`, `contextFields`.
  * @param {{ mcpProxy?: object }} portalAPI
  * @param {object} config
  */
@@ -58,6 +102,7 @@ export async function init(portalAPI, config) {
     columnId: config.columnId,
     sourceId: source.id,
     autoRun: config.autoRun,
+    contextFields: config.contextFields,
     onAlert,
   });
   let queue = createTrackerQueue({
@@ -74,15 +119,18 @@ export async function init(portalAPI, config) {
     polling = true;
     try {
       let result = await queue.poll();
+      if (!result.busy) noteAuthOutcome(null, onAlert);
       for (let item of result.claimed) {
         console.error(`[tracker-queue] ${queue.owner} took task ${item.taskId} as ${item.sessionId}`);
       }
     } catch (error) {
+      noteAuthOutcome(error, onAlert);
       console.error('[tracker-queue] poll failed:', error.message);
     } finally {
       polling = false;
     }
   };
+  tickNow = tick;
   timer = setInterval(tick, config.pollIntervalMs ?? 60_000);
   timer.unref?.();
   tick();
@@ -92,6 +140,8 @@ export async function init(portalAPI, config) {
 export async function destroy() {
   if (timer) clearInterval(timer);
   timer = null;
+  tickNow = null;
+  authRequired = null;
 }
 
 export default {

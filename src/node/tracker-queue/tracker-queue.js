@@ -236,14 +236,15 @@ export function createTrackerQueue(options) {
         sessionId: entry.sessionId ?? '',
         reason: reason ?? 'run failed',
       });
+      // The claim is cleared first, so a claim field shared with the notification field ends up holding the message.
       await writeRow(task, {
+        [fields.claim]: '',
         ...(state === 'done' ? donePatch : failedPatch),
         ...mappedPatch([
           [fields.finishedAt, formatTrackerDate(now(), dateFormat)],
           [fields.notification, message],
           ...(report.output ? [[fields.output, report.output]] : []),
         ]),
-        [fields.claim]: '',
       });
     }
     journal.put({
@@ -275,7 +276,7 @@ export function createTrackerQueue(options) {
       await finish(entry, task, 'failed', `dispatch_failed: ${error.message}`, result);
       return;
     }
-    if (task.sessionId !== sessionId) {
+    if (fields.session && task.sessionId !== sessionId) {
       await writeRow(task, {
         [fields.session]: sessionId,
       });
