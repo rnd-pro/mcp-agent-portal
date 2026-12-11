@@ -1,9 +1,13 @@
 #!/usr/bin/env node
 
-// `--web` (or PORTAL_WEB_ONLY=1) runs the web backend even without a TTY, as the
-// desktop harness sidecar does; otherwise a piped stdin means an IDE MCP client.
-let forceWeb = process.argv.includes('--web') || process.env.PORTAL_WEB_ONLY === '1';
+import { claimStdoutForEndpoint, supervisorPid, watchSupervisor } from './src/node/server/desktop-service.js';
+
+// A desktop shell supervising this backend, `--web` or PORTAL_WEB_ONLY=1 run the web backend even without a TTY;
+// otherwise a piped stdin means an IDE MCP client.
+let supervisor = supervisorPid();
+let forceWeb = Boolean(supervisor) || process.argv.includes('--web') || process.env.PORTAL_WEB_ONLY === '1';
 let isIDEMode = !process.stdin.isTTY && !forceWeb;
+let reportEndpoint = supervisor ? claimStdoutForEndpoint() : null;
 
 if (isIDEMode) {
   console.log = function (...args) {
@@ -158,6 +162,7 @@ async function main() {
       if (addr) {
         clearInterval(checkInterval);
         if (usesLocalGateway) writePortFile(projectRoot, addr.port);
+        reportEndpoint?.(addr.port);
         console.log(`✅ mcp-agent-portal started. Web UI: http://portal.local/`);
       }
     }, 50);
@@ -176,18 +181,15 @@ async function main() {
     process.on('SIGINT', cleanup);
     process.on('SIGTERM', cleanup);
 
-    // A host that supervises this backend (the desktop harness) names itself; when it is gone,
-    // even after a force quit, the backend and the agents it runs stop too.
-    let parentPid = Number.parseInt(process.env.PORTAL_PARENT_PID || '', 10);
-    if (parentPid > 0) {
-      setInterval(() => {
-        try {
-          process.kill(parentPid, 0);
-        } catch {
-          console.error(`[portal] host process ${parentPid} is gone`);
+    // The supervising desktop shell is gone (even after a force quit): stop the backend and the agents it runs.
+    if (supervisor) {
+      watchSupervisor({
+        pid: supervisor,
+        onGone: () => {
+          console.error(`[portal] desktop shell ${supervisor} is gone`);
           cleanup();
-        }
-      }, 2000).unref();
+        },
+      });
     }
   }
 }
