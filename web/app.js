@@ -8,6 +8,7 @@ import { getTransactionLayoutRoots } from "./services/project-runtime-package.js
 import { followController } from "./follow-controller.js";
 import "./components/FollowRibbon/FollowRibbon.js";
 import { ensureNotificationWidget, installBoardNotifier } from "./common/board-notifier.js";
+import { installGoogleAuthNotice } from "./common/google-auth-notice.js";
 import { subscribe as s, onEvent as i } from "./state.js";
 import "./panels/FileTree/FileTree.js";
 import "./panels/CodeViewer/CodeViewer.js";
@@ -51,7 +52,7 @@ import { persistLayout, persistUiValue, readUiValue, writeStringCache } from "./
 
 export const state = { skeleton: null, skeletonProjectId: null, activeFile: null, ws: null, monitorEvents: [] };
 export { formatStats } from "symbiote-ui/display/format-utils";
-import { uiAlert } from "symbiote-ui/ui";
+import { uiAlert, ToastRegion } from "symbiote-ui/ui";
 window.alert = (msg) => uiAlert(msg);
 export const baseUrl = new URL(".", import.meta.url).href;
 
@@ -579,6 +580,10 @@ function _initNotifications() {
   let locale = document.documentElement?.lang || "";
   ensureNotificationWidget({ storageKey: "agentPortal.notifications", locale });
   installBoardNotifier();
+  installGoogleAuthNotice({
+    showToast: options => ToastRegion.show(options),
+    t: tPortal,
+  });
 }
 
 if ("loading" === document.readyState) {

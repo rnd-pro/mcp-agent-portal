@@ -1,0 +1,45 @@
+# Google Workspace
+
+The `google-workspace` plugin is the portal's one Google integration. It holds one Google sign-in per installation and reaches Google Sheets, Docs and Drive through Google's official Workspace MCP servers, for two consumers:
+
+- the task queue, which calls the servers programmatically (no model in the loop) to read and claim tracker rows;
+- agents, which see the servers' tools on the portal's MCP hub as `google_<product>_<tool>` (for example `google_sheets_get_values`).
+
+The plugin is on by default; `"google-workspace": { "enabled": false }` in the settings' `plugins` turns it off.
+
+## Set up
+
+1. Create an OAuth client for your own Google account: open [Personal mode](https://console.cloud.google.com/auth/overview/personal?apis=ws,wsmcp,tasksmcp&clientType=desktop&isAgent=true) in Google Cloud, pick or create a project, keep the client type Desktop app and the "Use this client for an AI-powered agent" box ticked, and download the client JSON. Personal mode needs no consent screen setup or app verification. An existing Desktop client works only if it has the AI-powered agent flag; the Workspace MCP servers refuse other clients.
+2. In the portal: Settings > Google Workspace, import the JSON file (or paste the client ID and secret).
+3. Click Sign in with Google and approve the access in the browser.
+
+The client secret and the refresh token go to the macOS Keychain (an owner-only `secrets.json` on other systems, or with `PORTAL_SECRET_STORE=file`); the client ID, account and granted scopes live in `google-workspace/` of the backend's state folder (`PORTAL_STATE_DIR`). Nothing goes into the settings file. Delete the downloaded JSON once it is imported.
+
+From a terminal: `node scripts/google-workspace-auth.js status|import <client.json>|authorize|sign-out`, with `PORTAL_STATE_DIR` set to the backend's state folder.
+
+## Permissions
+
+Each consumer has a level per product: `none`, `read` or `write`. Read allows only the tools the server marks read-only (`readOnlyHint`); write allows all of the server's tools. The sign-in asks for the scopes the highest level per product needs (`spreadsheets`, `documents`, `drive`, or their `.readonly` forms), so raising a level asks for a new sign-in. Defaults: the queue may write Sheets; agents may read Sheets, Docs and Drive.
+
+```json
+"google-workspace": {
+  "permissions": {
+    "queue": { "sheets": "write", "docs": "none", "drive": "none" },
+    "agents": { "sheets": "read", "docs": "read", "drive": "read" }
+  }
+}
+```
+
+`endpoint` picks the server flavour: `v1self` (default) for clients that cannot answer approval prompts, or `v1`, which adds the tools that may ask for approval.
+
+## Quota
+
+The Workspace MCP servers allow 5,000 requests per project per product per day on the Standard tier (reset at midnight Pacific time; failed calls count) besides per-minute limits. The plugin counts this installation's requests per product and consumer (`usage.json`), shows them in Settings, and raises a `quota_warning` alert at 80 % and `quota_exhausted` at 100 %. A poller such as the task queue stretches its interval so that it leaves 30 % of the remaining budget to agents; tool lists are cached, so agents listing tools costs no requests after the first. `dailyLimit` overrides the limit for a project with a higher tier.
+
+## Sign-in loss
+
+When Google refuses the refresh token (expired or revoked) or the MCP servers refuse the access token (typically a client without the AI-powered agent flag), the status reports it, the portal page shows a persistent notice with a Re-authorize action, and the task queue raises one alert. A refused client needs a new client from Personal mode.
+
+## Routes
+
+Loopback requests from the portal's own pages only: `GET /api/google-workspace/status`, `POST /api/google-workspace/client` (`{ json }` or `{ clientId, clientSecret }`), `DELETE /api/google-workspace/client`, `POST /api/google-workspace/authorize`, `POST /api/google-workspace/sign-out`, `PUT /api/google-workspace/permissions` (`{ permissions }`, saved to the settings file).

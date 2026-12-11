@@ -3,6 +3,8 @@ import { createHash } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 
+import { sharedPortalDir } from './portal-paths.js';
+
 const DEFAULT_RUNTIME_DIR = 'runtime';
 const DEFAULT_TMP_NAME = 'mcp-agent-portal';
 
@@ -69,8 +71,9 @@ export function getProjectRoot(projectRoot = process.cwd()) {
   return path.resolve(projectRoot);
 }
 
+// Same precedence as agent-pool's state home (runtime/paths.js), so both resolve one projects folder.
 function getPortalHome(env = process.env) {
-  return path.resolve(env.AGENT_PORTAL_CONFIG_DIR || path.join(os.homedir(), '.agent-portal'));
+  return path.resolve(env.PORTAL_STATE_DIR || env.AGENT_PORTAL_CONFIG_DIR || sharedPortalDir());
 }
 
 function getProjectStateDir(projectRoot = process.cwd(), env = process.env) {

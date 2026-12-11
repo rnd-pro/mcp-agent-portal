@@ -1,9 +1,10 @@
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
-import os from 'node:os';
 
-const MEMORY_PATH = process.env.PORTAL_MEMORY_PATH || path.join(os.homedir(), '.agent-portal', 'global-memory.json');
+import { portalStatePath } from './ops/portal-paths.js';
+
+const MEMORY_PATH = process.env.PORTAL_MEMORY_PATH || portalStatePath(['global-memory.json']);
 let memoryCache = null;
 let writeQueue = Promise.resolve();
 

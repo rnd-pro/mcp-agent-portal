@@ -400,7 +400,7 @@ function buildAdapterMetadata() {
     groupOptions.push({ val: g.name, text: g.name, subtitle });
   }
 
-  return {
+  return preferDefaultProvider({
     pool: {
       name: 'Agent Pool',
       parameters: [
@@ -460,6 +460,27 @@ function buildAdapterMetadata() {
       groups: rgPrefs.groups,
       configUrl: '/#resource-groups',
     },
+  });
+}
+
+/**
+ * The composer preselects the first provider key; an installation can name its own
+ * (the desktop harness sets claude).
+ * @param {Record<string, any>} metadata
+ * @returns {Record<string, any>}
+ */
+function preferDefaultProvider(metadata) {
+  let preferred = process.env.AGENT_PORTAL_DEFAULT_PROVIDER;
+  if (!preferred || preferred === 'pool' || !metadata[preferred]) return metadata;
+  let {
+    pool,
+    [preferred]: first,
+    ...rest
+  } = metadata;
+  return {
+    pool,
+    [preferred]: first,
+    ...rest,
   };
 }
 

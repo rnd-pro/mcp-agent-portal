@@ -1,10 +1,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import os from 'node:os';
 import readline from 'node:readline';
 
-const FLYWHEEL_PATH = process.env.PORTAL_FLYWHEEL_PATH || path.join(os.homedir(), '.agent-portal', 'flywheel-dataset.jsonl');
-const COMPRESSED_PATH = path.join(os.homedir(), '.agent-portal', 'compressed-trajectories.jsonl');
+import { portalStatePath } from '../ops/portal-paths.js';
+
+const FLYWHEEL_PATH = process.env.PORTAL_FLYWHEEL_PATH || portalStatePath(['flywheel-dataset.jsonl']);
+const COMPRESSED_PATH = portalStatePath(['compressed-trajectories.jsonl']);
 
 /**
  * Compresses a sequence of tool calls.

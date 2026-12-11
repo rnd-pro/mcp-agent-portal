@@ -1,0 +1,185 @@
+const PROTOCOL_VERSION = '2025-06-18';
+
+export class WorkspaceMcpError extends Error {
+  /**
+   * @param {string} code `google_auth_required` (token refused), `scope_missing`, `quota_exceeded`,
+   *   `tool_error`, `mcp_error`, `permission_denied`
+   * @param {string} message
+   * @param {{ retryAfterMs?: number, reason?: string }} [extra]
+   */
+  constructor(code, message, extra = {}) {
+    super(message);
+    this.code = code;
+    Object.assign(this, extra);
+  }
+}
+
+function retryAfterMs(response) {
+  let value = response.headers.get('retry-after');
+  if (!value) return undefined;
+  let seconds = Number(value);
+  if (Number.isFinite(seconds)) return seconds * 1000;
+  let date = Date.parse(value);
+  return Number.isFinite(date) ? Math.max(0, date - Date.now()) : undefined;
+}
+
+/**
+ * The JSON-RPC message answering `id` from a Streamable HTTP response: plain JSON, or the matching event of a
+ * `text/event-stream` body.
+ * @param {Response} response
+ * @param {number} id
+ */
+async function readRpcResponse(response, id) {
+  let type = response.headers.get('content-type') ?? '';
+  let text = await response.text();
+  if (!type.includes('text/event-stream')) return JSON.parse(text);
+  for (let event of text.split(/\r?\n\r?\n/)) {
+    let data = event.split(/\r?\n/).filter(line => line.startsWith('data:')).map(line => line.slice(5).trimStart()).join('\n');
+    if (!data) continue;
+    let message = JSON.parse(data);
+    if (message.id === id) return message;
+  }
+  throw new WorkspaceMcpError('mcp_error', 'The MCP server closed the event stream without an answer.');
+}
+
+/**
+ * The structured result of a tool call: `structuredContent`, or the first text content parsed as JSON (as the
+ * Workspace servers return Google API responses), or the text itself.
+ * @param {{ structuredContent?: object, content?: Array<{ type: string, text?: string }> }} result
+ */
+export function toolResultValue(result) {
+  if (result?.structuredContent) return result.structuredContent;
+  let text = result?.content?.find(item => item.type === 'text')?.text;
+  if (text === undefined) return null;
+  try {
+    return JSON.parse(text);
+  } catch {
+    return text;
+  }
+}
+
+/**
+ * A programmatic client for one remote MCP server over Streamable HTTP with an OAuth bearer token (no LLM in
+ * the loop). A refused token is refreshed and retried once; HTTP 429 becomes `quota_exceeded` with the
+ * server's Retry-After; `onRequest` sees every request for metering.
+ * @param {object} options
+ * @param {string} options.url
+ * @param {(options?: { forceRefresh?: boolean }) => Promise<string>} options.getAccessToken
+ * @param {(method: string) => void} [options.onRequest]
+ * @param {typeof fetch} [options.fetch]
+ * @param {string} [options.clientName]
+ */
+export function createMcpClient(options) {
+  let { url, getAccessToken, onRequest = () => {}, clientName = 'agent-portal' } = options;
+  let fetchImpl = options.fetch ?? globalThis.fetch;
+  let nextId = 1;
+  let sessionId = null;
+  let initialized = null;
+
+  async function post(message, expectAnswer) {
+    for (let attempt = 0; ; attempt += 1) {
+      let token = await getAccessToken({
+        forceRefresh: attempt > 0,
+      });
+      onRequest(message.method);
+      let response = await fetchImpl(url, {
+        method: 'POST',
+        headers: {
+          'Authorization': `Bearer ${token}`,
+          'Content-Type': 'application/json',
+          'Accept': 'application/json, text/event-stream',
+          'MCP-Protocol-Version': PROTOCOL_VERSION,
+          ...(sessionId ? { 'Mcp-Session-Id': sessionId } : {}),
+        },
+        body: JSON.stringify(message),
+      });
+      sessionId = response.headers.get('mcp-session-id') ?? sessionId;
+      if (response.status === 401 && attempt === 0) continue;
+      if (response.status === 401) {
+        throw new WorkspaceMcpError('google_auth_required', 'The Google Workspace MCP server refused the sign-in. If you just signed in, the OAuth client is probably not marked "Use this client for an AI-powered agent".', {
+          reason: 'token_refused',
+        });
+      }
+      if (response.status === 403 && /insufficient_scope/.test(response.headers.get('www-authenticate') ?? '')) {
+        throw new WorkspaceMcpError('scope_missing', 'The Google sign-in lacks a scope this request needs; sign in again.');
+      }
+      if (response.status === 429) {
+        throw new WorkspaceMcpError('quota_exceeded', 'The Google Workspace MCP quota is used up for now.', {
+          retryAfterMs: retryAfterMs(response),
+        });
+      }
+      if (!expectAnswer) return null;
+      if (!response.ok) {
+        let body = await response.text().catch(() => '');
+        throw new WorkspaceMcpError(response.status === 403 ? 'permission_denied' : 'mcp_error', `MCP request ${message.method} failed (${response.status}): ${body.slice(0, 300)}`);
+      }
+      let answer = await readRpcResponse(response, message.id);
+      if (answer.error) throw new WorkspaceMcpError('mcp_error', `MCP ${message.method} failed: ${answer.error.message}`);
+      return answer.result;
+    }
+  }
+
+  function request(method, params = {}) {
+    return post({
+      jsonrpc: '2.0',
+      id: nextId++,
+      method,
+      params,
+    }, true);
+  }
+
+  function ensureInitialized() {
+    initialized ??= request('initialize', {
+      protocolVersion: PROTOCOL_VERSION,
+      capabilities: {},
+      clientInfo: {
+        name: clientName,
+        version: '1',
+      },
+    }).then(() => post({
+      jsonrpc: '2.0',
+      method: 'notifications/initialized',
+    }, false)).catch((error) => {
+      initialized = null;
+      throw error;
+    });
+    return initialized;
+  }
+
+  return {
+    url,
+
+    /** @returns {Promise<Array<{ name: string, description?: string, inputSchema?: object, annotations?: object }>>} */
+    async listTools() {
+      await ensureInitialized();
+      return (await request('tools/list')).tools ?? [];
+    },
+
+    /**
+     * The raw MCP result of a tool call.
+     * @param {string} name
+     * @param {object} args
+     */
+    async callToolRaw(name, args) {
+      await ensureInitialized();
+      return request('tools/call', {
+        name,
+        arguments: args,
+      });
+    },
+
+    /**
+     * A tool call's value (see `toolResultValue`); a result flagged `isError` throws `tool_error`.
+     * @param {string} name
+     * @param {object} args
+     */
+    async callTool(name, args) {
+      let result = await this.callToolRaw(name, args);
+      let value = toolResultValue(result);
+      if (result?.isError) {
+        throw new WorkspaceMcpError('tool_error', `${name}: ${typeof value === 'string' ? value : JSON.stringify(value)}`);
+      }
+      return value;
+    },
+  };
+}

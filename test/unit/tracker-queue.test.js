@@ -1,0 +1,429 @@
+import { afterEach, beforeEach, describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+import { createJsonFileTaskSource } from '../../src/node/tracker-queue/task-sources.js';
+import { createTrackerQueue } from '../../src/node/tracker-queue/tracker-queue.js';
+import { formatClaim, parseClaim } from '../../src/node/tracker-queue/tracker-rows.js';
+
+let delay = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+function memorySource(records, timing = {}) {
+  let readDelay = timing.readDelay ?? (() => 0);
+  let writeDelay = timing.writeDelay ?? (() => 0);
+  return {
+    id: 'memory:test',
+    records,
+    async listRows() {
+      await delay(readDelay());
+      return records.map((record, index) => ({
+        rowKey: String(index + 1),
+        fields: {
+          ...record,
+        },
+      }));
+    },
+    async updateRow(rowKey, patch) {
+      await delay(writeDelay());
+      Object.assign(records[Number(rowKey) - 1], patch);
+    },
+  };
+}
+
+function fakeDispatcher(statuses = new Map()) {
+  let starts = [];
+  return {
+    starts,
+    statuses,
+    async start(task) {
+      starts.push(task.taskId);
+      statuses.set(`session-${task.taskId}`, statuses.get(`session-${task.taskId}`) ?? 'running');
+      return {
+        sessionId: `session-${task.taskId}`,
+      };
+    },
+    async status(sessionId) {
+      return statuses.get(sessionId) ?? 'unknown';
+    },
+  };
+}
+
+describe('tracker queue', () => {
+  let tmpDir;
+
+  beforeEach(() => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tracker-queue-'));
+  });
+
+  afterEach(() => {
+    fs.rmSync(tmpDir, {
+      recursive: true,
+      force: true,
+    });
+  });
+
+  function queueFor(source, overrides = {}) {
+    let installationId = overrides.installationId ?? 'inst-a';
+    return createTrackerQueue({
+      source,
+      dispatcher: overrides.dispatcher ?? fakeDispatcher(),
+      workerId: 'worker-1',
+      installationId,
+      stateDir: path.join(tmpDir, `state-${installationId}`),
+      settleMs: 40,
+      maxWriteLagMs: 20,
+      ...overrides,
+    });
+  }
+
+  function writeTaskFile(rows) {
+    let filePath = path.join(tmpDir, 'tasks.json');
+    fs.writeFileSync(filePath, JSON.stringify(rows));
+    return filePath;
+  }
+
+  function readTaskFile(filePath) {
+    return JSON.parse(fs.readFileSync(filePath, 'utf8'));
+  }
+
+  it('claims an assigned task and writes the stable id, claim and session back', async () => {
+    let filePath = writeTaskFile([
+      {
+        title: 'Not mine',
+        assignee: 'someone-else',
+      },
+      {
+        title: 'Build the thing',
+        assignee: 'Worker-1',
+        status: 'To do',
+      },
+      {
+        title: 'Finished',
+        assignee: 'worker-1',
+        status: 'Done',
+      },
+    ]);
+    let dispatcher = fakeDispatcher();
+    let queue = queueFor(createJsonFileTaskSource({
+      path: filePath,
+    }), {
+      dispatcher,
+      claimedPatch: {
+        status: 'In progress',
+      },
+    });
+
+    let result = await queue.poll();
+
+    assert.equal(result.claimed.length, 1);
+    let row = readTaskFile(filePath)[1];
+    assert.match(row.id, /^task-[0-9a-f]{12}$/);
+    assert.equal(row.status, 'In progress');
+    assert.equal(row.session, `session-${row.id}`);
+    assert.equal(parseClaim(row.claim).owner, 'worker-1@inst-a');
+    assert.deepEqual(dispatcher.starts, [
+      row.id,
+    ]);
+    assert.equal(readTaskFile(filePath)[0].claim, undefined);
+  });
+
+  it('lets exactly one installation win a compare-and-set claim race', async () => {
+    let filePath = writeTaskFile([
+      {
+        id: 'T-1',
+        title: 'Contended',
+        assignee: 'worker-1',
+      },
+    ]);
+    let dispatchers = [];
+    let queues = ['a', 'b', 'c', 'd'].map(name => {
+      let dispatcher = fakeDispatcher();
+      dispatchers.push(dispatcher);
+      return queueFor(createJsonFileTaskSource({
+        path: filePath,
+      }), {
+        installationId: `inst-${name}`,
+        dispatcher,
+      });
+    });
+
+    let results = await Promise.all(queues.map(queue => queue.poll()));
+
+    assert.equal(results.flatMap(result => result.claimed).length, 1);
+    assert.equal(dispatchers.flatMap(dispatcher => dispatcher.starts).length, 1);
+  });
+
+  it('lets exactly one installation win a timed claim race on a source without compare-and-set', async () => {
+    for (let round = 0; round < 10; round += 1) {
+      let source = memorySource([
+        {
+          id: `T-${round}`,
+          title: 'Contended',
+          assignee: 'worker-1',
+        },
+      ], {
+        readDelay: () => Math.random() * 6,
+        writeDelay: () => Math.random() * 6,
+      });
+      let queues = ['a', 'b', 'c', 'd', 'e'].map(name => queueFor(source, {
+        installationId: `inst-${round}-${name}`,
+      }));
+
+      let results = await Promise.all(queues.map(queue => queue.poll()));
+
+      let winners = results.flatMap(result => result.claimed);
+      assert.equal(winners.length, 1, `round ${round}`);
+      assert.equal(parseClaim(source.records[0].claim).owner.split('@')[1], queues
+        .find((_, index) => results[index].claimed.length)?.owner.split('@')[1]);
+    }
+  });
+
+  it('withdraws a claim whose write was too slow to trust', async () => {
+    let alerts = [];
+    let source = memorySource([
+      {
+        id: 'T-slow',
+        title: 'Slow write',
+        assignee: 'worker-1',
+      },
+    ], {
+      writeDelay: () => 30,
+    });
+    let dispatcher = fakeDispatcher();
+    let queue = queueFor(source, {
+      dispatcher,
+      onAlert: alert => alerts.push(alert),
+    });
+
+    let result = await queue.poll();
+
+    assert.deepEqual(result.claimed, []);
+    assert.equal(result.skipped[0].reason, 'claim_uncertain');
+    assert.equal(source.records[0].claim, '');
+    assert.equal(dispatcher.starts.length, 0);
+    assert.equal(alerts[0].reason, 'claim_uncertain');
+  });
+
+  it('respects a live foreign claim and takes over an expired one', async () => {
+    let source = memorySource([
+      {
+        id: 'T-live',
+        title: 'Live claim',
+        assignee: 'worker-1',
+        claim: formatClaim({
+          owner: 'worker-1@other',
+          token: 'aa11',
+          expiresAt: Date.now() + 60_000,
+        }),
+      },
+      {
+        id: 'T-stale',
+        title: 'Expired claim',
+        assignee: 'worker-1',
+        claim: formatClaim({
+          owner: 'worker-1@other',
+          token: 'bb22',
+          expiresAt: Date.now() - 1,
+        }),
+      },
+    ]);
+    let queue = queueFor(source, {
+      concurrency: 2,
+    });
+
+    let result = await queue.poll();
+
+    assert.deepEqual(result.claimed.map(item => item.taskId), [
+      'T-stale',
+    ]);
+    assert.deepEqual(result.skipped, [
+      {
+        taskId: 'T-live',
+        rowKey: '1',
+        reason: 'claimed',
+      },
+    ]);
+  });
+
+  it('runs one row per stable id and never re-runs a finished task', async () => {
+    let source = memorySource([
+      {
+        id: 'T-dup',
+        title: 'Published twice',
+        assignee: 'worker-1',
+      },
+      {
+        id: 'T-dup',
+        title: 'Published twice',
+        assignee: 'worker-1',
+      },
+      {
+        title: 'No id',
+        description: 'same text',
+        assignee: 'worker-1',
+      },
+      {
+        title: 'No id',
+        description: 'same text',
+        assignee: 'worker-1',
+      },
+    ]);
+    let dispatcher = fakeDispatcher();
+    let queue = queueFor(source, {
+      dispatcher,
+      concurrency: 5,
+      donePatch: {
+        status: 'Done',
+      },
+    });
+
+    let first = await queue.poll();
+
+    assert.equal(first.claimed.length, 2);
+    assert.equal(dispatcher.starts.length, 2);
+    assert.deepEqual(first.skipped.map(item => [item.rowKey, item.reason, item.duplicateOf]), [
+      ['2', 'duplicate', '1'],
+      ['4', 'duplicate', '3'],
+    ]);
+    assert.equal(source.records[2].id, dispatcher.starts[1]);
+    assert.equal(source.records[3].id, undefined);
+
+    for (let sessionId of dispatcher.statuses.keys()) dispatcher.statuses.set(sessionId, 'done');
+    let second = await queue.poll();
+    assert.equal(second.finished.length, 2);
+    assert.equal(source.records[0].status, 'Done');
+    assert.equal(source.records[0].claim, '');
+
+    // A copy re-published after the original is finished, then the original row removed.
+    source.records.push({
+      id: 'T-dup',
+      title: 'Published twice',
+      assignee: 'worker-1',
+    });
+    let third = await queue.poll();
+    assert.equal(third.claimed.length, 0);
+    assert.ok(third.skipped.some(item => item.rowKey === '5' && item.reason === 'duplicate'));
+
+    source.records.splice(0, 2);
+    let fourth = await queue.poll();
+    assert.equal(fourth.claimed.length, 0);
+    assert.ok(fourth.skipped.some(item => item.taskId === 'T-dup' && item.reason === 'already_done'));
+    assert.equal(dispatcher.starts.length, 2);
+  });
+
+  it('runs no more than its concurrency', async () => {
+    let source = memorySource([
+      {
+        id: 'T-a',
+        title: 'A',
+        assignee: 'worker-1',
+      },
+      {
+        id: 'T-b',
+        title: 'B',
+        assignee: 'worker-1',
+      },
+    ]);
+    let queue = queueFor(source);
+
+    let result = await queue.poll();
+
+    assert.equal(result.claimed.length, 1);
+    assert.equal(result.skipped[0].reason, 'at_capacity');
+  });
+
+  it('dispatches again after a crash between claim and session writeback', async () => {
+    let source = memorySource([
+      {
+        id: 'T-crash',
+        title: 'Crash',
+        assignee: 'worker-1',
+      },
+    ]);
+    let failNextSessionWrite = true;
+    let updateRow = source.updateRow;
+    source.updateRow = async (rowKey, patch) => {
+      if (patch.session && failNextSessionWrite) {
+        failNextSessionWrite = false;
+        throw new Error('network down');
+      }
+      return updateRow(rowKey, patch);
+    };
+    let dispatcher = fakeDispatcher();
+    let queue = queueFor(source, {
+      dispatcher,
+    });
+
+    await assert.rejects(queue.poll(), /network down/);
+    let result = await queue.poll();
+
+    assert.deepEqual(result.claimed.map(item => item.taskId), [
+      'T-crash',
+    ]);
+    assert.deepEqual(dispatcher.starts, [
+      'T-crash',
+      'T-crash',
+    ]);
+    assert.equal(source.records[0].session, 'session-T-crash');
+  });
+
+  it('renews its claim while running and reports a foreign claim on its task', async () => {
+    let clock = Date.now();
+    let alerts = [];
+    let source = memorySource([
+      {
+        id: 'T-renew',
+        title: 'Long task',
+        assignee: 'worker-1',
+      },
+    ]);
+    let queue = queueFor(source, {
+      now: () => clock,
+      leaseTtlMs: 1_000,
+      onAlert: alert => alerts.push(alert),
+    });
+    await queue.poll();
+    let firstClaim = parseClaim(source.records[0].claim);
+
+    clock += 600;
+    await queue.poll();
+    let renewed = parseClaim(source.records[0].claim);
+    assert.equal(renewed.token, firstClaim.token);
+    assert.ok(renewed.expiresAt > firstClaim.expiresAt);
+
+    source.records[0].claim = formatClaim({
+      owner: 'worker-1@intruder',
+      token: 'cc33',
+      expiresAt: clock + 10_000,
+    });
+    await queue.poll();
+    assert.equal(alerts[0].reason, 'claim_conflict');
+    assert.equal(parseClaim(source.records[0].claim).owner, 'worker-1@intruder');
+  });
+
+  it('reports a busy poll while another process of the installation polls', async () => {
+    let source = memorySource([
+      {
+        id: 'T-busy',
+        title: 'Busy',
+        assignee: 'worker-1',
+      },
+    ], {
+      readDelay: () => 5,
+    });
+    let one = queueFor(source);
+    let two = queueFor(source);
+
+    let [first, second] = await Promise.all([
+      one.poll(),
+      two.poll(),
+    ]);
+
+    assert.deepEqual([first.busy, second.busy].sort(), [
+      false,
+      true,
+    ]);
+  });
+});

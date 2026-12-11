@@ -1,6 +1,9 @@
 #!/usr/bin/env node
 
-let isIDEMode = !process.stdin.isTTY;
+// `--web` (or PORTAL_WEB_ONLY=1) runs the web backend even without a TTY, as the
+// desktop harness sidecar does; otherwise a piped stdin means an IDE MCP client.
+let forceWeb = process.argv.includes('--web') || process.env.PORTAL_WEB_ONLY === '1';
+let isIDEMode = !process.stdin.isTTY && !forceWeb;
 
 if (isIDEMode) {
   console.log = function (...args) {
@@ -147,11 +150,14 @@ async function main() {
       proxyManager.startAllServers();
     }
 
+    // A host-run installation with its own state (the desktop app) sets PORTAL_LOCAL_GATEWAY=off: it must not
+    // become the backend that IDE clients and portal.local find, nor remove theirs on exit.
+    let usesLocalGateway = process.env.PORTAL_LOCAL_GATEWAY !== 'off';
     const checkInterval = setInterval(() => {
       const addr = server.address();
       if (addr) {
         clearInterval(checkInterval);
-        writePortFile(projectRoot, addr.port);
+        if (usesLocalGateway) writePortFile(projectRoot, addr.port);
         console.log(`✅ mcp-agent-portal started. Web UI: http://portal.local/`);
       }
     }, 50);
@@ -161,7 +167,7 @@ async function main() {
       if (shuttingDown) return;
       shuttingDown = true;
       console.error('\n🛑 Shutting down...');
-      removePortFile(projectRoot);
+      if (usesLocalGateway) removePortFile(projectRoot);
       proxyManager.stopAll();
       setTimeout(() => process.exit(0), 500);
     }
@@ -169,6 +175,20 @@ async function main() {
     process.on('exit', cleanup);
     process.on('SIGINT', cleanup);
     process.on('SIGTERM', cleanup);
+
+    // A host that supervises this backend (the desktop harness) names itself; when it is gone,
+    // even after a force quit, the backend and the agents it runs stop too.
+    let parentPid = Number.parseInt(process.env.PORTAL_PARENT_PID || '', 10);
+    if (parentPid > 0) {
+      setInterval(() => {
+        try {
+          process.kill(parentPid, 0);
+        } catch {
+          console.error(`[portal] host process ${parentPid} is gone`);
+          cleanup();
+        }
+      }, 2000).unref();
+    }
   }
 }
 
