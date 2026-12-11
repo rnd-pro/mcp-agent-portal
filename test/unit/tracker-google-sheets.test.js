@@ -4,10 +4,12 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import { createGoogleOAuth } from '../../src/node/tracker-queue/google-auth.js';
-import { columnLetter, createGoogleSheetsTaskSource, rangeStart } from '../../src/node/tracker-queue/google-sheets-source.js';
+import { createWorkspaceService } from '../../src/node/google-workspace/workspace-service.js';
+import { createServiceRegistry } from '../../src/node/plugins/plugin-services.js';
+import { columnLetter, rangeStart } from '../../src/node/tracker-queue/google-sheets-source.js';
+import { createTaskSource } from '../../src/node/tracker-queue/task-sources.js';
 import { createTrackerQueue } from '../../src/node/tracker-queue/tracker-queue.js';
-import { createFakeGoogle } from './fixtures/fake-google-sheets.js';
+import { createFakeGoogle, createMemorySecrets, signInFake } from './fixtures/fake-google-sheets.js';
 
 const SPREADSHEET_ID = 'test-spreadsheet';
 const SHEET = 'Agent tasks';
@@ -42,20 +44,14 @@ function taskRow(values) {
   return HEADER.map(name => values[name] ?? '');
 }
 
-describe('google sheets tracker source', () => {
+for (let access of [
+  'rest',
+  'mcp',
+]) describe(`google sheets tracker source over ${access}`, () => {
   let tmpDir;
-  let authDir;
 
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tracker-google-'));
-    authDir = path.join(tmpDir, 'google');
-    fs.mkdirSync(authDir);
-    fs.writeFileSync(path.join(authDir, 'oauth-client.json'), JSON.stringify({
-      installed: {
-        client_id: 'test-client.apps.googleusercontent.com',
-        client_secret: 'test-client-secret',
-      },
-    }));
   });
 
   afterEach(() => {
@@ -65,38 +61,33 @@ describe('google sheets tracker source', () => {
     });
   });
 
-  function signIn(google, overrides = {}) {
-    fs.writeFileSync(path.join(authDir, 'token.json'), JSON.stringify({
-      account: 'tester@example.com',
-      refreshToken: google.grantRefreshToken('tester@example.com'),
-      accessToken: 'stale-access-token',
-      expiresAt: 0,
-      ...overrides,
-    }));
-  }
-
   function setup(grid, options = {}) {
     let google = createFakeGoogle({
       spreadsheetId: SPREADSHEET_ID,
       sheet: SHEET,
       grid,
     });
-    signIn(google);
-    let auth = createGoogleOAuth({
-      dir: authDir,
+    let secrets = createMemorySecrets();
+    let workspace = createWorkspaceService({
+      dir: path.join(tmpDir, 'google-workspace'),
       fetch: google.fetch,
+      secrets,
     });
-    let source = createGoogleSheetsTaskSource({
+    signInFake(workspace.account, secrets, google);
+    let services = createServiceRegistry();
+    services.provide('googleWorkspace', workspace);
+    let source = createTaskSource({
+      type: 'google-sheets',
       spreadsheetId: SPREADSHEET_ID,
       sheet: SHEET,
+      access,
       ...options,
     }, {
-      auth,
-      fetch: google.fetch,
+      services,
     });
     return {
       google,
-      auth,
+      workspace,
       source,
     };
   }
@@ -221,7 +212,8 @@ describe('google sheets tracker source', () => {
     assert.equal(row.Session, `session-${taskId}`);
     assert.match(row.Claim, /^worker-1@inst-a #[0-9a-f]+ until /);
     assert.ok(!Number.isNaN(Date.parse(row.Started)));
-    assert.ok(google.state.writes.every(write => write.valueInputOption === 'RAW'));
+    assert.ok(google.state.writes.length > 0);
+    assert.ok(google.state.writes.every(write => write.access === access && write.literal));
 
     runs.report = {
       state: 'done',
@@ -502,112 +494,5 @@ describe('google sheets tracker source', () => {
     assert.equal(result.skipped[0].reason, 'missing_fields');
     assert.match(alerts[0].message, /Session/);
     assert.equal(google.state.writes.length, 0);
-  });
-
-  it('refreshes an expired access token and retries a rejected one', async () => {
-    let { google, source } = setup([
-      HEADER,
-    ]);
-
-    await source.listRows();
-
-    let token = JSON.parse(fs.readFileSync(path.join(authDir, 'token.json'), 'utf8'));
-    assert.notEqual(token.accessToken, 'stale-access-token');
-    assert.ok(token.expiresAt > Date.now());
-    assert.equal(fs.statSync(path.join(authDir, 'token.json')).mode & 0o777, 0o600);
-    let refreshes = () => google.state.requests.filter(request => request.endsWith('/token')).length;
-    assert.equal(refreshes(), 1);
-
-    await source.listRows();
-    assert.equal(refreshes(), 1);
-
-    google.state.rejectNext401 = 1;
-    await source.listRows();
-    assert.equal(refreshes(), 2);
-  });
-
-  it('asks for a new sign-in when the refresh token expired or was revoked', async () => {
-    let { auth, google, source } = setup([
-      HEADER,
-    ]);
-    signIn(google, {
-      refreshToken: 'revoked-refresh-token',
-    });
-
-    await assert.rejects(source.listRows(), {
-      code: 'google_auth_required',
-    });
-
-    assert.equal(fs.existsSync(path.join(authDir, 'token.json')), false);
-    assert.equal(auth.status().signedIn, false);
-    assert.equal(google.state.requests.some(request => request.includes('sheets.googleapis.com')), false);
-  });
-
-  it('signs in through the loopback redirect with PKCE and records the account', async () => {
-    let google = createFakeGoogle({
-      spreadsheetId: SPREADSHEET_ID,
-      sheet: SHEET,
-      grid: [
-        HEADER,
-      ],
-    });
-    let auth = createGoogleOAuth({
-      dir: authDir,
-      fetch: google.fetch,
-    });
-    let opened = [];
-
-    let { url, completion } = await auth.startAuthorization({
-      openBrowser: link => opened.push(link),
-    });
-    let consent = new URL(url);
-    assert.deepEqual(opened, [
-      url,
-    ]);
-    assert.equal(consent.searchParams.get('code_challenge_method'), 'S256');
-    assert.equal(consent.searchParams.get('access_type'), 'offline');
-    assert.match(consent.searchParams.get('redirect_uri'), /^http:\/\/127\.0\.0\.1:\d+$/);
-    assert.deepEqual(consent.searchParams.get('scope').split(' '), [
-      'https://www.googleapis.com/auth/spreadsheets',
-      'openid',
-      'email',
-    ]);
-    let response = await fetch(google.approve(url, 'tester@example.com'));
-    assert.equal(response.status, 200);
-
-    assert.deepEqual(await completion, {
-      account: 'tester@example.com',
-    });
-    let status = auth.status();
-    assert.equal(status.signedIn, true);
-    assert.equal(status.account, 'tester@example.com');
-    assert.equal(fs.statSync(status.tokenPath).mode & 0o777, 0o600);
-    assert.ok(await auth.getAccessToken());
-  });
-
-  it('rejects a redirect whose state does not match', async () => {
-    let google = createFakeGoogle({
-      spreadsheetId: SPREADSHEET_ID,
-      sheet: SHEET,
-      grid: [
-        HEADER,
-      ],
-    });
-    let auth = createGoogleOAuth({
-      dir: authDir,
-      fetch: google.fetch,
-    });
-    let { url, completion } = await auth.startAuthorization({
-      openBrowser: () => {},
-    });
-    let redirect = new URL(google.approve(url, 'tester@example.com'));
-    redirect.searchParams.set('state', 'forged');
-    let rejected = assert.rejects(completion, /state mismatch/);
-
-    let response = await fetch(redirect);
-
-    assert.equal(response.status, 400);
-    await rejected;
-    assert.equal(auth.status().signedIn, false);
   });
 });

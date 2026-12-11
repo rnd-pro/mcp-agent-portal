@@ -2,8 +2,8 @@ import { afterEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 
 import { destroy, noteAuthOutcome, queueAuthState, signedIn } from '../../src/node/plugins/tracker-queue/index.js';
-import { GoogleAuthRequiredError } from '../../src/node/tracker-queue/google-auth.js';
-import { installTrackerAuthNotice, trackerAuthNoticeState } from '../../web/common/tracker-auth-notice.js';
+import { GoogleAuthRequiredError } from '../../src/node/google-workspace/google-account.js';
+import { installGoogleAuthNotice, googleAuthNoticeState } from '../../web/common/google-auth-notice.js';
 
 function fakeToast() {
   let span = {
@@ -65,20 +65,20 @@ describe('tracker queue Google sign-in loss', () => {
   });
 
   it('maps the status answer to the notice state', () => {
-    assert.equal(trackerAuthNoticeState(null), 'hidden');
-    assert.equal(trackerAuthNoticeState({
+    assert.equal(googleAuthNoticeState(null), 'hidden');
+    assert.equal(googleAuthNoticeState({
       queue: {
         authRequired: null,
       },
     }), 'hidden');
-    assert.equal(trackerAuthNoticeState({
+    assert.equal(googleAuthNoticeState({
       queue: {
         authRequired: {
           since: 1,
         },
       },
     }), 'required');
-    assert.equal(trackerAuthNoticeState({
+    assert.equal(googleAuthNoticeState({
       authorizing: true,
       queue: {
         authRequired: {
@@ -86,6 +86,14 @@ describe('tracker queue Google sign-in loss', () => {
         },
       },
     }), 'authorizing');
+    assert.equal(googleAuthNoticeState({
+      lostReason: 'expired',
+    }), 'required');
+    assert.equal(googleAuthNoticeState({
+      lastError: {
+        reason: 'token_refused',
+      },
+    }), 'required');
   });
 
   it('shows a Re-authorize action that starts the sign-in, and hides once the queue reaches its sheet', async () => {
@@ -99,7 +107,7 @@ describe('tracker queue Google sign-in loss', () => {
     };
     let requests = [];
     let toasts = [];
-    let notice = installTrackerAuthNotice({
+    let notice = installGoogleAuthNotice({
       fetchImpl: async (url, init = {}) => {
         requests.push(`${init.method ?? 'GET'} ${url}`);
         if (init.method === 'POST') {
@@ -124,12 +132,12 @@ describe('tracker queue Google sign-in loss', () => {
     assert.equal(toasts.length, 1);
     let [toast] = toasts;
     assert.equal(toast.options.duration, 0);
-    assert.match(toast.options.content, /trackerAuth\.reauthorize/);
-    assert.equal(toast.span.textContent, 'trackerAuth.required');
+    assert.match(toast.options.content, /googleAuth\.reauthorize/);
+    assert.equal(toast.span.textContent, 'googleAuth.required');
 
     await toast.button.listeners[0]();
-    assert.ok(requests.includes('POST /api/tracker-queue/google/authorize'));
-    assert.equal(toast.span.textContent, 'trackerAuth.authorizing');
+    assert.ok(requests.includes('POST /api/google-workspace/authorize'));
+    assert.equal(toast.span.textContent, 'googleAuth.authorizing');
     assert.equal(toast.button.disabled, true);
 
     status.authorizing = false;
@@ -142,7 +150,7 @@ describe('tracker queue Google sign-in loss', () => {
 
   it('shows why a re-authorization did not start', async () => {
     let toasts = [];
-    let notice = installTrackerAuthNotice({
+    let notice = installGoogleAuthNotice({
       fetchImpl: async (url, init = {}) => (init.method === 'POST'
         ? jsonResponse({
           error: 'No Google OAuth client file.',
@@ -165,14 +173,14 @@ describe('tracker queue Google sign-in loss', () => {
     await notice.check();
     await toasts[0].button.listeners[0]();
 
-    assert.equal(toasts[0].span.textContent, 'trackerAuth.failed: No Google OAuth client file.');
+    assert.equal(toasts[0].span.textContent, 'googleAuth.failed: No Google OAuth client file.');
     assert.equal(toasts[0].button.disabled, false);
     notice.stop();
   });
 
   it('stops polling where the sign-in routes refuse the page', async () => {
     let calls = 0;
-    let notice = installTrackerAuthNotice({
+    let notice = installGoogleAuthNotice({
       fetchImpl: async () => {
         calls += 1;
         return jsonResponse({

@@ -6,6 +6,7 @@
  */
 import { createAgentPortalRoutes } from './routes/agent-portal-routes.js';
 import { createCoreRoutes } from './routes/core-routes.js';
+import { createGoogleWorkspaceRoutes } from './routes/google-workspace-routes.js';
 import { createOperationRoutes } from './routes/operation-routes.js';
 import { createProjectGraphRoutes } from './routes/project-graph-routes.js';
 import { createSettingsRoutes } from './routes/settings-routes.js';
@@ -30,6 +31,7 @@ export function createRoutes(ctx) {
     ...createWorkflowBoardRoutes(ctx),
     ...createAudioTranscribeRoutes(),
     ...createTrackerQueueRoutes(),
+    ...createGoogleWorkspaceRoutes(),
   };
 }
 

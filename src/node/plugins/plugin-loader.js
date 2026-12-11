@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 
 import { tryFileLock } from '../ops/file-lock.js';
 import { portalSettingsDir } from '../ops/portal-paths.js';
+import { createPluginScope, pluginServices } from './plugin-services.js';
 
 let __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -18,8 +19,14 @@ export class PluginLoader {
    */
   constructor(config = {}, portalAPI = {}) {
     this.config = config.plugins || {};
-    this.portalAPI = portalAPI;
+    this.services = portalAPI.services ?? pluginServices;
+    this.portalAPI = {
+      ...portalAPI,
+      services: this.services,
+    };
     this.activePlugins = new Map();
+    /** @type {Map<string, ReturnType<typeof createPluginScope>>} */
+    this.scopes = new Map();
     /** @type {Map<string, { instance: object, config: object }>} singleton plugins another backend runs */
     this.standbyPlugins = new Map();
     /** @type {Map<string, () => void>} */
@@ -63,10 +70,13 @@ export class PluginLoader {
       this._scheduleTakeover();
       return;
     }
+    let scope = createPluginScope(this.services);
     try {
-      await instance.init(this.portalAPI, pluginConfig);
+      await instance.init(this.portalAPI, pluginConfig, scope);
       this.activePlugins.set(pluginName, instance);
+      this.scopes.set(pluginName, scope);
     } catch (err) {
+      await scope.dispose();
       this._releaseLease(pluginName);
       throw err;
     }
@@ -101,33 +111,46 @@ export class PluginLoader {
     console[level](err ? `${message}: ${err.message}` : message);
   }
 
+  /**
+   * Load a bundled plugin module (`src/node/plugins/<name>/index.js`), or null when it is missing or invalid.
+   * @param {string} pluginName
+   */
+  async _load(pluginName) {
+    const pluginPath = path.join(__dirname, pluginName, 'index.js');
+    if (!fs.existsSync(pluginPath)) {
+      this._report('warn', `[PluginLoader] Plugin entry not found for "${pluginName}"`);
+      return null;
+    }
+    const pluginModule = await import(pluginPath);
+    const pluginInstance = pluginModule.default || pluginModule;
+    if (typeof pluginInstance.init !== 'function') {
+      this._report('warn', `[PluginLoader] Plugin "${pluginName}" missing init() export`);
+      return null;
+    }
+    return pluginInstance;
+  }
+
+  /** Start every enabled plugin, those that provide services (`provides`) first. */
   async initAll() {
+    let loaded = [];
     for (const [pluginName, pluginConfig] of Object.entries(this.config)) {
-      if (pluginConfig.enabled === false) {
-        continue;
-      }
-      
+      if (pluginConfig.enabled === false) continue;
       try {
-        // Try to resolve bundled plugin first
-        const pluginPath = path.join(__dirname, pluginName, 'index.js');
-        if (!fs.existsSync(pluginPath)) {
-          this._report('warn', `[PluginLoader] Plugin entry not found for "${pluginName}"`);
-          continue;
-        }
-
-        const pluginModule = await import(pluginPath);
-        const pluginInstance = pluginModule.default || pluginModule;
-        
-        if (typeof pluginInstance.init !== 'function') {
-          this._report('warn', `[PluginLoader] Plugin "${pluginName}" missing init() export`);
-          continue;
-        }
-
+        let pluginInstance = await this._load(pluginName);
+        if (!pluginInstance) continue;
         if (typeof pluginInstance.runsHere === 'function' && !pluginInstance.runsHere(pluginConfig)) {
           this._report('info', `[PluginLoader] "${pluginName}" is configured for another installation; not started`);
           continue;
         }
-
+        loaded.push([pluginName, pluginInstance, pluginConfig]);
+      } catch (err) {
+        this._report('error', `[PluginLoader] Failed to load plugin "${pluginName}"`, err);
+      }
+    }
+    let providesFirst = (entry) => (entry[1].provides?.length ? 0 : 1);
+    loaded.sort((a, b) => providesFirst(a) - providesFirst(b));
+    for (let [pluginName, pluginInstance, pluginConfig] of loaded) {
+      try {
         await this._start(pluginName, pluginInstance, pluginConfig);
       } catch (err) {
         this._report('error', `[PluginLoader] Failed to load plugin "${pluginName}"`, err);
@@ -147,6 +170,8 @@ export class PluginLoader {
       } catch (err) {
         this._report('error', `[PluginLoader] Error destroying plugin "${pluginName}"`, err);
       }
+      await this.scopes.get(pluginName)?.dispose();
+      this.scopes.delete(pluginName);
       this._releaseLease(pluginName);
     }
     this.activePlugins.clear();

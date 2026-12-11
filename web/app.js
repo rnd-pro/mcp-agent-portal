@@ -8,7 +8,7 @@ import { getTransactionLayoutRoots } from "./services/project-runtime-package.js
 import { followController } from "./follow-controller.js";
 import "./components/FollowRibbon/FollowRibbon.js";
 import { ensureNotificationWidget, installBoardNotifier } from "./common/board-notifier.js";
-import { installTrackerAuthNotice } from "./common/tracker-auth-notice.js";
+import { installGoogleAuthNotice } from "./common/google-auth-notice.js";
 import { subscribe as s, onEvent as i } from "./state.js";
 import "./panels/FileTree/FileTree.js";
 import "./panels/CodeViewer/CodeViewer.js";
@@ -580,7 +580,7 @@ function _initNotifications() {
   let locale = document.documentElement?.lang || "";
   ensureNotificationWidget({ storageKey: "agentPortal.notifications", locale });
   installBoardNotifier();
-  installTrackerAuthNotice({
+  installGoogleAuthNotice({
     showToast: options => ToastRegion.show(options),
     t: tPortal,
   });

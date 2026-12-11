@@ -1,0 +1,165 @@
+import { GoogleAuthRequiredError } from '../google-workspace/google-account.js';
+import { WorkspaceMcpError } from '../google-workspace/mcp-client.js';
+
+const SHEETS_API = 'https://sheets.googleapis.com/v4/spreadsheets';
+
+/** @param {string} name */
+export function quoteSheet(name) {
+  return `'${name.replace(/'/g, '\'\'')}'`;
+}
+
+/**
+ * @param {number} index 1-based column number
+ * @returns {string}
+ */
+export function columnLetter(index) {
+  let letters = '';
+  for (let rest = index; rest > 0; rest = Math.floor((rest - 1) / 26)) {
+    letters = String.fromCharCode(65 + ((rest - 1) % 26)) + letters;
+  }
+  return letters;
+}
+
+/**
+ * How the Google Sheets task source reads and writes one spreadsheet. Values are read as displayed; written
+ * values are literal text (never parsed as numbers, dates or formulas).
+ * @typedef {object} SheetsTransport
+ * @property {string} access `mcp` or `rest`
+ * @property {(range: string) => Promise<{ range?: string, values?: string[][] }>} readRange
+ * @property {(sheet: string, cells: Array<{ row: number, column: number, value: string }>) => Promise<void>} writeCells
+ *   1-based row and column numbers
+ * @property {(baseMs: number) => number} [pollDelayMs] how long to wait before the next poll
+ */
+
+/**
+ * The official Google Sheets MCP server, through the Google Workspace plugin's client for the task queue
+ * (metered against the daily MCP quota). Writes use `update_spreadsheet` `updateCells` with `stringValue`
+ * (`update_values` would parse `=1+1` or `0012` like typed input).
+ * @param {object} options
+ * @param {string} options.spreadsheetId
+ * @param {{ callTool: (name: string, args: object) => Promise<any> }} options.client
+ * @param {{ pollDelayMs: (options: { product: string, baseMs: number, callsPerPoll: number }) => number }} [options.usage]
+ * @returns {SheetsTransport}
+ */
+export function createMcpSheetsTransport({ spreadsheetId, client, usage }) {
+  /** @type {Map<string, number>} */
+  let sheetIds = new Map();
+
+  async function sheetId(sheet) {
+    if (!sheetIds.has(sheet)) {
+      let spreadsheet = await client.callTool('get_spreadsheet', {
+        spreadsheetId,
+        fields: [
+          'sheets.properties.sheetId',
+          'sheets.properties.title',
+        ],
+      });
+      for (let { properties } of spreadsheet?.sheets ?? []) sheetIds.set(properties.title, properties.sheetId ?? 0);
+      if (!sheetIds.has(sheet)) throw new Error(`The spreadsheet has no "${sheet}" tab.`);
+    }
+    return sheetIds.get(sheet);
+  }
+
+  return {
+    access: 'mcp',
+    async readRange(range) {
+      return (await client.callTool('get_values', {
+        spreadsheetId,
+        range,
+      })) ?? {};
+    },
+    async writeCells(sheet, cells) {
+      let id = await sheetId(sheet);
+      await client.callTool('update_spreadsheet', {
+        spreadsheetId,
+        requests: cells.map(({ row, column, value }) => ({
+          updateCells: {
+            start: {
+              sheetId: id,
+              rowIndex: row - 1,
+              columnIndex: column - 1,
+            },
+            rows: [
+              {
+                values: [
+                  {
+                    userEnteredValue: {
+                      stringValue: value,
+                    },
+                  },
+                ],
+              },
+            ],
+            fields: 'userEnteredValue',
+          },
+        })),
+      });
+    },
+    pollDelayMs(baseMs) {
+      // An idle poll is one get_values request.
+      return usage ? usage.pollDelayMs({
+        product: 'sheets',
+        baseMs,
+        callsPerPoll: 1,
+      }) : baseMs;
+    },
+  };
+}
+
+/**
+ * The Sheets REST API with the Google Workspace account's token: the queue's access until the MCP access is
+ * verified on a test sheet. Sheets REST has no daily cap (per-minute limits only).
+ * @param {object} options
+ * @param {string} options.spreadsheetId
+ * @param {(options?: { forceRefresh?: boolean }) => Promise<string>} options.getAccessToken
+ * @param {typeof fetch} [options.fetch]
+ * @returns {SheetsTransport}
+ */
+export function createRestSheetsTransport({ spreadsheetId, getAccessToken, fetch: fetchImpl = globalThis.fetch }) {
+  let baseUrl = `${SHEETS_API}/${spreadsheetId}`;
+
+  async function api(method, url, body) {
+    for (let attempt = 0; ; attempt += 1) {
+      let token = await getAccessToken({
+        forceRefresh: attempt > 0,
+      });
+      let response = await fetchImpl(url, {
+        method,
+        headers: {
+          Authorization: `Bearer ${token}`,
+          ...(body ? { 'Content-Type': 'application/json' } : {}),
+        },
+        ...(body ? { body: JSON.stringify(body) } : {}),
+      });
+      if (response.status === 401 && attempt === 0) continue;
+      let data = await response.json().catch(() => ({}));
+      if (response.status === 401) throw new GoogleAuthRequiredError('Google refused the sign-in; sign in again.', 'token_refused');
+      if (response.status === 429) throw new WorkspaceMcpError('quota_exceeded', 'Google Sheets rate limit reached; the queue retries later.');
+      if (!response.ok) {
+        throw new Error(`Google Sheets request failed (${response.status}): ${data.error?.message ?? response.statusText}`);
+      }
+      return data;
+    }
+  }
+
+  return {
+    access: 'rest',
+    async readRange(range) {
+      return api('GET', `${baseUrl}/values/${encodeURIComponent(range)}?valueRenderOption=FORMATTED_VALUE`);
+    },
+    async writeCells(sheet, cells) {
+      let tab = quoteSheet(sheet);
+      await api('POST', `${baseUrl}/values:batchUpdate`, {
+        valueInputOption: 'RAW',
+        data: cells.map(({ row, column, value }) => ({
+          range: `${tab}!${columnLetter(column)}${row}`,
+          values: [
+            [
+              value,
+            ],
+          ],
+        })),
+      });
+    },
+  };
+}

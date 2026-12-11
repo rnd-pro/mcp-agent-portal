@@ -25,6 +25,8 @@ import { withFileLock, writeJsonAtomic } from '../ops/file-lock.js';
  *   the queue then refuses to claim when a field it writes is missing
  * @property {(rowKey: string, expected: Record<string, string>, patch: Record<string, string>) => Promise<boolean>} [compareAndSet]
  *   applies `patch` only when every `expected` field still holds that value; resolves whether it did
+ * @property {(baseMs: number) => number} [pollDelayMs] wait before the next poll, for a source with a request
+ *   budget (the Google Workspace MCP daily quota); `baseMs` otherwise
  */
 
 export class RowChangedError extends Error {
@@ -50,13 +52,18 @@ export function assertRowGuard(rowKey, fields, guard = {}) {
   }
 }
 
-/** @type {Map<string, (config: object) => TrackerTaskSource>} */
+/**
+ * What a source factory may use besides its config: the plugin services (the Google Workspace integration).
+ * @typedef {{ services?: { get: (name: string) => any } }} TaskSourceDeps
+ */
+
+/** @type {Map<string, (config: object, deps?: TaskSourceDeps) => TrackerTaskSource>} */
 const SOURCE_TYPES = new Map();
 
 /**
  * Make a task source type available to `createTaskSource` (`config.source.type`).
  * @param {string} type
- * @param {(config: object) => TrackerTaskSource} factory
+ * @param {(config: object, deps?: TaskSourceDeps) => TrackerTaskSource} factory
  */
 export function registerTaskSourceType(type, factory) {
   SOURCE_TYPES.set(type, factory);
@@ -64,15 +71,16 @@ export function registerTaskSourceType(type, factory) {
 
 /**
  * @param {{ type?: string }} config
+ * @param {TaskSourceDeps} [deps]
  * @returns {TrackerTaskSource}
  */
-export function createTaskSource(config = {}) {
+export function createTaskSource(config = {}, deps = {}) {
   let factory = SOURCE_TYPES.get(config.type ?? '');
   if (!factory) {
     let known = [...SOURCE_TYPES.keys()].join(', ');
     throw new Error(`Unknown tracker task source type "${config.type}". Known types: ${known}.`);
   }
-  return factory(config);
+  return factory(config, deps);
 }
 
 function readRecords(filePath) {

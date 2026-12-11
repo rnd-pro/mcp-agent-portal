@@ -200,7 +200,13 @@ export class MCPProxyManager {
         if (config.adapters) {
           this.adapterPool = new AdapterPool(config.adapters);
         }
-        this.pluginLoader = new PluginLoader(config, {
+        this.pluginLoader = new PluginLoader({
+          ...config,
+          plugins: {
+            'google-workspace': {},
+            ...config.plugins,
+          },
+        }, {
           adapterPool: this.adapterPool,
           mcpProxy: this,
           broadcast: (msg) => this.broadcastMonitor(msg)
@@ -559,30 +565,7 @@ export class MCPProxyManager {
         outBuffer = outBuffer.slice(nlIndex + 1);
         if (line.trim()) {
           try {
-            let msg = JSON.parse(line);
-
-            // Intercept internal requests
-            if (msg.id && this.pendingRequests.has(`${serverName}:${msg.id}`)) {
-              let req = this.pendingRequests.get(`${serverName}:${msg.id}`);
-              if (req.watchdog) req.watchdog.stop();
-              this.pendingRequests.delete(`${serverName}:${msg.id}`);
-              req.resolve(msg.result || msg);
-              continue;
-            }
-
-            // Route task notifications to chat WebSocket clients
-            if (msg.method === 'notifications/task/event') {
-              if (this.taskRouter) this.taskRouter.route(msg);
-              // Edge-trigger the workflow reconcile: a task status change / WORKFLOW_RETURN marker wakes
-              // the orchestrator without waiting for the periodic tick (debounced; the tick is the backstop).
-              // Also self-heal a failed boot (AU09): re-attempt the tick start if it never came up.
-              this.ensureWorkflowReconcileTick();
-              this.workflowBoardService?.reconcileTick?.requestTick?.();
-            }
-
-            for (let cb of this.multiplexerCallbacks) {
-              cb(serverName, msg);
-            }
+            this.#routeServerMessage(serverName, JSON.parse(line));
           } catch (e) {
             console.error(`[${serverName}] Failed to broadcast event:`, e.message);
           }
@@ -602,6 +585,87 @@ export class MCPProxyManager {
         if (err?.code !== 'EPIPE') throw err;
       }
     }
+  }
+
+  /**
+   * A message from a server (child stdout or in-process): answers to internal requests resolve them, task
+   * events go to the task router, everything goes to the multiplexers.
+   * @param {string} serverName
+   * @param {object} msg
+   */
+  #routeServerMessage(serverName, msg) {
+    if (msg.id && this.pendingRequests.has(`${serverName}:${msg.id}`)) {
+      let req = this.pendingRequests.get(`${serverName}:${msg.id}`);
+      if (req.watchdog) req.watchdog.stop();
+      this.pendingRequests.delete(`${serverName}:${msg.id}`);
+      req.resolve(msg.result || msg);
+      return;
+    }
+    if (msg.method === 'notifications/task/event') {
+      if (this.taskRouter) this.taskRouter.route(msg);
+      // Edge-trigger the workflow reconcile: a task status change / WORKFLOW_RETURN marker wakes
+      // the orchestrator without waiting for the periodic tick (debounced; the tick is the backstop).
+      // Also self-heal a failed boot (AU09): re-attempt the tick start if it never came up.
+      this.ensureWorkflowReconcileTick();
+      this.workflowBoardService?.reconcileTick?.requestTick?.();
+    }
+    for (let cb of this.multiplexerCallbacks) {
+      cb(serverName, msg);
+    }
+  }
+
+  /**
+   * Register an in-process MCP server for the lifetime of its owner (a plugin): the hub lists and calls its
+   * tools like a child server's, and the health check leaves it alone. Returns the disposer that withdraws it.
+   * @param {string} name
+   * @param {{ request: (method: string, params?: object) => Promise<object> }} server
+   * @returns {() => void}
+   */
+  registerServer(name, server) {
+    if (this.servers.has(name)) throw new Error(`Server "${name}" already exists`);
+    let answer = (data) => {
+      let msg = JSON.parse(data);
+      if (msg.id === undefined || !msg.method) return;
+      Promise.resolve()
+        .then(() => server.request(msg.method, msg.params))
+        .then(result => ({
+          jsonrpc: '2.0',
+          id: msg.id,
+          result,
+        }), error => ({
+          jsonrpc: '2.0',
+          id: msg.id,
+          error: {
+            code: -32603,
+            message: error.message,
+          },
+        }))
+        .then((reply) => {
+          if (this.servers.get(name) === entry) this.#routeServerMessage(name, reply);
+        });
+    };
+    let entry = {
+      command: 'in-process',
+      args: [],
+      color: `hsl(${Math.floor(Math.random() * 360)}, 65%, 55%)`,
+      agents: 0,
+      pid: null,
+      inProcess: true,
+      process: {
+        stdin: {
+          writable: true,
+          write: answer,
+        },
+        kill: () => {},
+      },
+    };
+    this.servers.set(name, entry);
+    if (this.onServerChange) this.onServerChange('add', name);
+    return () => {
+      if (this.servers.get(name) !== entry) return;
+      this.servers.delete(name);
+      if (this.onServerChange) this.onServerChange('remove', name);
+    };
   }
 
   /**
@@ -734,7 +798,7 @@ export class MCPProxyManager {
             delete config.mcpServers[name];
             continue;
           }
-          if (s.isRemote) continue; // Don't persist remote WS clients
+          if (s.isRemote || s.inProcess) continue; // remote WS clients and plugin-registered servers are not settings
           config.mcpServers[name] = {
             command: s.command,
             args: s.args,
@@ -1016,8 +1080,8 @@ export class MCPProxyManager {
     let results = {};
 
     for (let [name, s] of this.servers) {
-      if (s.isRemote || !s.process) {
-        results[name] = { status: s.isRemote ? 'remote' : 'stopped' };
+      if (s.isRemote || s.inProcess || !s.process) {
+        results[name] = { status: s.isRemote ? 'remote' : s.inProcess ? 'in-process' : 'stopped' };
         continue;
       }
 
@@ -1060,6 +1124,8 @@ export class MCPProxyManager {
     for (let [name, s] of this.servers) {
       if (s.isRemote) {
         results[name] = { status: 'remote' };
+      } else if (s.inProcess) {
+        results[name] = { status: 'in-process' };
       } else if (!s.process) {
         results[name] = { status: 'stopped' };
       } else {

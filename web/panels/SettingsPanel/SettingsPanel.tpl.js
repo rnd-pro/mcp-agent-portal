@@ -141,6 +141,8 @@ export default`
   <sn-button variant="primary" class="stg-save-btn" ref="saveSettingsBtn">Save</sn-button>
 </sn-card>
 
+<pg-google-workspace-settings></pg-google-workspace-settings>
+
 <sn-card class="pg-library-settings" ref="agentPortalCard">
   <span slot="title">Agent Portal Libraries</span>
   <sn-field variant="compact">

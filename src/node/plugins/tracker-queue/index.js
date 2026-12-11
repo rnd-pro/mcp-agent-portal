@@ -13,6 +13,7 @@ import { portalStateDir } from '../../ops/portal-paths.js';
 export const singleton = true;
 
 let timer = null;
+let running = false;
 let polling = false;
 let tickNow = null;
 /** @type {{ since: number, message: string } | null} */
@@ -25,7 +26,7 @@ let authRequired = null;
  */
 export function queueAuthState() {
   return {
-    running: Boolean(timer),
+    running,
     authRequired,
   };
 }
@@ -86,15 +87,19 @@ export function runsHere(config) {
  * `workerId`, `source` ({ type, ... }), optional `installationId`, `onlyInstallation`, `fields`, `skipStatuses`,
  * `eligibleStatuses`, `claimedPatch`, `donePatch`, `failedPatch`, `dateFormat`, `notifications`, `concurrency`,
  * `leaseTtlMs`, `settleMs`, `maxWriteLagMs`, `pollIntervalMs`, `boardId`, `columnId`, `autoRun`, `contextFields`.
- * @param {{ mcpProxy?: object }} portalAPI
+ * A Google Sheets source reaches Google through the google-workspace plugin's service.
+ * @param {{ mcpProxy?: object, services?: { get: (name: string) => any } }} portalAPI
  * @param {object} config
+ * @param {{ services: { get: (name: string) => any } }} [scope]
  */
-export async function init(portalAPI, config) {
+export async function init(portalAPI, config, scope) {
   if (!config.workerId || !config.source) {
     console.error('[tracker-queue] workerId and source are required; the queue is off.');
     return;
   }
-  let source = createTaskSource(config.source);
+  let source = createTaskSource(config.source, {
+    services: scope?.services ?? portalAPI.services,
+  });
   let onAlert = alert => portalAPI.mcpProxy?.pluginLoader?.dispatchAlert(alert);
   let dispatcher = createBoardDispatcher({
     service: getWorkflowBoardService(portalAPI.mcpProxy ?? null),
@@ -130,15 +135,25 @@ export async function init(portalAPI, config) {
       polling = false;
     }
   };
+  let baseMs = config.pollIntervalMs ?? 60_000;
+  // A source with a daily request budget stretches the interval so the queue leaves room for agents.
+  let schedule = () => {
+    if (!running) return;
+    timer = setTimeout(async () => {
+      await tick();
+      schedule();
+    }, source.pollDelayMs?.(baseMs) ?? baseMs);
+    timer.unref?.();
+  };
   tickNow = tick;
-  timer = setInterval(tick, config.pollIntervalMs ?? 60_000);
-  timer.unref?.();
-  tick();
+  running = true;
+  tick().then(schedule);
   console.error(`[tracker-queue] watching ${source.id} as ${queue.owner}`);
 }
 
 export async function destroy() {
-  if (timer) clearInterval(timer);
+  running = false;
+  if (timer) clearTimeout(timer);
   timer = null;
   tickNow = null;
   authRequired = null;

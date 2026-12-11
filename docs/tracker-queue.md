@@ -73,28 +73,19 @@ Built in:
   "spreadsheetId": "<spreadsheet id from the sheet URL>",
   "sheet": "<tab name>",
   "headerRow": 1,
-  "auth": {
-    "type": "oauth"
-  }
+  "access": "mcp"
 }
 ```
 
 - The header row names the fields, so `fields` maps roles to header names; every later non-empty row is a task and its row key is the sheet row number. Values are read as displayed and written as raw text, never parsed as formulas.
 - Sheets has no conditional write and its values API exposes no revision to compare, so claims use the timed claim-and-verify above, and each write first re-reads the header and the row and writes nothing when the guarded values changed. Rows may be inserted, moved or sorted while the queue runs.
-- Each claim costs about five reads and three writes; the default Sheets quota (60 reads a minute per user) allows a 60 s poll with several new tasks at once.
+- `access` chooses how the source reaches the sheet, both through the [Google Workspace](google-workspace.md) sign-in: `mcp`, the official Sheets MCP server (the target), or `rest`, the Sheets REST API (the default until the MCP access is verified on a test sheet, then retired). Writes are literal text either way: `update_spreadsheet` `updateCells` with `stringValue` over MCP (`update_values` would parse input like the Sheets UI), `valueInputOption: RAW` over REST.
+- An idle poll is one read; a claim adds about six reads and three writes. Over MCP every request counts against the daily quota of 5,000 Sheets MCP requests per project (reset at midnight Pacific time; failed calls count): the queue polls at `pollIntervalMs` while the day's budget allows and stretches the interval so its polls leave 30 % of the remaining budget to agents. At 80 % and 100 % of the day's requests the portal raises a `quota_warning` and `quota_exhausted` alert. REST has per-minute limits only (60 reads a minute per user).
 - The source id (journal, minted task ids) is the spreadsheet id plus the tab name: renaming the tab mints new ids for id-less rows.
 
 ### Google sign-in
 
-The source acts as the Google account that signs in, through the OAuth flow for installed apps: the system browser shows Google's consent screen and returns to a one-time listener on `127.0.0.1`; the code exchange uses PKCE. The scope is `spreadsheets` (`drive.file` only covers files the app created or opened through a picker), plus `openid email` to show which account signed in.
-
-- Credentials live in `google/` of the backend's portal state folder, never in the settings file or the repository: `oauth-client.json` (the Desktop app client JSON downloaded from Google Cloud) and `token.json` (the refresh token, owner-only permissions).
-- Sign in from the backend: `POST /api/tracker-queue/google/authorize` opens the browser; `GET /api/tracker-queue/google/status` shows the account, granted scopes and installation id; `POST /api/tracker-queue/google/sign-out` revokes and deletes the token. These routes answer loopback requests from the portal's own pages only.
-- Or from a terminal: `node scripts/tracker-google-auth.js status|authorize|sign-out`, with `PORTAL_STATE_DIR` set to the backend's state folder (and `AGENT_POOL_PROFILE_DIR` to its profile for the matching installation id).
-- When the refresh token expires or is revoked, the token file is removed and polls fail with `google_auth_required` until someone signs in again. The first failed poll raises one `google_auth_required` alert through the notification plugins, and the portal page shows a persistent notice with a Re-authorize action that starts the browser sign-in; the notice goes away once a sign-in completes and the queue reaches its sheet again. Nothing else changes: running tasks keep running, and what an agent does about a tracker it cannot reach follows its own instructions. A Google Cloud project whose consent screen is External and in Testing issues refresh tokens that expire after 7 days; publish the app (In production) to keep them.
-- `auth.type` selects the credential kind; `oauth` is the only one today. A service account would be another type behind the same interface (see `createGoogleAuth` in `src/node/tracker-queue/google-auth.js`).
-
-To set up the OAuth client: in a Google Cloud project enable the Google Sheets API, configure the OAuth consent screen (Internal for a Workspace organization; otherwise External, published to In production so refresh tokens do not expire after 7 days; an unverified app shows Google's warning screen at sign-in), add the `spreadsheets` scope, create an OAuth client ID of type Desktop app (loopback redirects need no registration) and save its JSON as `oauth-client.json` in the folder above (owner-only permissions). Then share the spreadsheet with the account that signs in, as an editor.
+The source uses the installation's [Google Workspace](google-workspace.md) sign-in (Settings > Google Workspace) with the task queue's permission for Sheets, which must be `write`. When the sign-in is lost (expired, revoked, or the client refused by the MCP servers), polls fail with `google_auth_required`: the first failed poll raises one alert through the notification plugins, and the portal page shows a persistent notice with a Re-authorize action. Nothing else changes: running tasks keep running, and what an agent does about a tracker it cannot reach follows its own instructions. Share the spreadsheet with the signed-in account as an editor.
 
 ## Claims
 

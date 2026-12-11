@@ -2,6 +2,40 @@ import crypto from 'node:crypto';
 
 const TOKEN_URI = 'https://oauth2.googleapis.com/token';
 const SHEETS_PREFIX = 'https://sheets.googleapis.com/v4/spreadsheets/';
+const MCP_HOSTS = [
+  'sheetsmcp.googleapis.com',
+  'docsmcp.googleapis.com',
+  'drivemcp.googleapis.com',
+];
+const SHEET_ID = 42;
+
+/** The official Sheets MCP server's tools the fake serves, with their read-only annotations. */
+export const FAKE_SHEETS_TOOLS = [
+  {
+    name: 'get_values',
+    annotations: {
+      readOnlyHint: true,
+    },
+  },
+  {
+    name: 'get_spreadsheet',
+    annotations: {
+      readOnlyHint: true,
+    },
+  },
+  {
+    name: 'update_values',
+    annotations: {
+      readOnlyHint: false,
+    },
+  },
+  {
+    name: 'update_spreadsheet',
+    annotations: {
+      readOnlyHint: false,
+    },
+  },
+];
 
 function respond(status, body) {
   return new Response(JSON.stringify(body), {
@@ -37,8 +71,22 @@ function idToken(email) {
   return `${part({ alg: 'none' })}.${part({ email })}.sig`;
 }
 
+function rpcResponse(message, { sse = false, sessionId } = {}) {
+  let headers = {
+    'Content-Type': sse ? 'text/event-stream' : 'application/json',
+    ...(sessionId ? { 'Mcp-Session-Id': sessionId } : {}),
+  };
+  let body = sse ? `event: message\ndata: ${JSON.stringify(message)}\n\n` : JSON.stringify(message);
+  return new Response(body, {
+    status: 200,
+    headers,
+  });
+}
+
 /**
- * An in-memory Google Sheets values API and OAuth token endpoint, as a `fetch` replacement.
+ * An in-memory Google Sheets spreadsheet behind the Sheets REST values API and the official Sheets MCP server
+ * (Streamable HTTP; Docs and Drive answer with no tools), plus the OAuth token endpoint, as a `fetch`
+ * replacement. `state.writes` records each write as `{ access, literal, cells }`.
  * @param {object} options
  * @param {string} options.spreadsheetId
  * @param {string} options.sheet
@@ -53,7 +101,10 @@ export function createFakeGoogle({ spreadsheetId, sheet, grid }) {
     requests: [],
     writes: [],
     rejectNext401: 0,
-    beforeWrite: null,
+    mcpSse: false,
+    mcpQuotaExceeded: 0,
+    mcpCalls: [],
+    mcpSessions: new Set(),
   };
   let tab = `'${sheet.replace(/'/g, '\'\'')}'`;
 
@@ -81,6 +132,187 @@ export function createFakeGoogle({ spreadsheetId, sheet, grid }) {
       range: `${tab}!A${row}:${columnLetter(width())}${row}`,
       ...(values.length ? { values: [values] } : {}),
     };
+  }
+
+  function readValues(range) {
+    if (range !== tab) return rowRange(range);
+    return {
+      range: `${tab}!A1:${columnLetter(width())}${state.grid.length}`,
+      majorDimension: 'ROWS',
+      values: state.grid.map(trimRow),
+    };
+  }
+
+  function write(access, literal, cells) {
+    for (let { row, column, value } of cells) setCell(row, column, value);
+    state.writes.push({
+      access,
+      literal,
+      cells,
+    });
+  }
+
+  function bearer(init) {
+    return String(init.headers?.Authorization ?? init.headers?.authorization ?? '').replace(/^Bearer /, '');
+  }
+
+  function unauthorized() {
+    if (state.rejectNext401 > 0) {
+      state.rejectNext401 -= 1;
+      return true;
+    }
+    return false;
+  }
+
+  /** @type {Record<string, (args: object) => object>} */
+  let sheetsTools = {
+    get_values: args => readValues(args.range),
+    get_spreadsheet: () => ({
+      spreadsheetId,
+      sheets: [
+        {
+          properties: {
+            sheetId: SHEET_ID,
+            title: sheet,
+          },
+        },
+      ],
+    }),
+    update_spreadsheet(args) {
+      let cells = args.requests.map(({ updateCells }) => {
+        if (updateCells?.start?.sheetId !== SHEET_ID) throw new Error('Invalid sheetId.');
+        let value = updateCells.rows[0].values[0].userEnteredValue;
+        return {
+          row: updateCells.start.rowIndex + 1,
+          column: updateCells.start.columnIndex + 1,
+          value: value.stringValue ?? String(value.numberValue ?? value.formulaValue ?? ''),
+          literal: 'stringValue' in value && updateCells.fields === 'userEnteredValue',
+        };
+      });
+      write('mcp', cells.every(cell => cell.literal), cells.map(({ row, column, value }) => ({
+        row,
+        column,
+        value,
+      })));
+      return {
+        spreadsheetId,
+        replies: cells.map(() => ({})),
+      };
+    },
+    update_values() {
+      throw new Error('update_values parses input like the Sheets UI; the queue must not use it.');
+    },
+  };
+
+  async function mcpServer(url, init) {
+    if (unauthorized() || !state.accessTokens.has(bearer(init))) {
+      return new Response('', {
+        status: 401,
+        headers: {
+          'WWW-Authenticate': 'Bearer resource_metadata="https://example.test/.well-known/oauth-protected-resource"',
+        },
+      });
+    }
+    if (state.mcpQuotaExceeded > 0) {
+      state.mcpQuotaExceeded -= 1;
+      return new Response('{"error":"RESOURCE_EXHAUSTED"}', {
+        status: 429,
+        headers: {
+          'Retry-After': '30',
+        },
+      });
+    }
+    let message = JSON.parse(String(init.body));
+    if (message.id === undefined) return new Response(null, {
+      status: 202,
+    });
+    let isSheets = url.hostname === 'sheetsmcp.googleapis.com';
+    let reply = result => rpcResponse({
+      jsonrpc: '2.0',
+      id: message.id,
+      result,
+    }, {
+      sse: state.mcpSse,
+    });
+    if (message.method === 'initialize') {
+      let sessionId = `session-${crypto.randomBytes(4).toString('hex')}`;
+      state.mcpSessions.add(sessionId);
+      return rpcResponse({
+        jsonrpc: '2.0',
+        id: message.id,
+        result: {
+          protocolVersion: message.params.protocolVersion,
+          capabilities: {
+            tools: {},
+          },
+          serverInfo: {
+            name: url.hostname,
+            version: '1',
+          },
+        },
+      }, {
+        sse: state.mcpSse,
+        sessionId,
+      });
+    }
+    if (message.method === 'tools/list') {
+      return reply({
+        tools: isSheets ? FAKE_SHEETS_TOOLS : [],
+      });
+    }
+    if (message.method === 'tools/call') {
+      let { name, arguments: args } = message.params;
+      state.mcpCalls.push(name);
+      let tool = isSheets ? sheetsTools[name] : null;
+      if (!tool) return reply({
+        isError: true,
+        content: [
+          {
+            type: 'text',
+            text: `Unknown tool ${name}`,
+          },
+        ],
+      });
+      if (args.spreadsheetId !== spreadsheetId) {
+        return reply({
+          isError: true,
+          content: [
+            {
+              type: 'text',
+              text: 'Requested entity was not found.',
+            },
+          ],
+        });
+      }
+      try {
+        return reply({
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify(tool(args)),
+            },
+          ],
+        });
+      } catch (error) {
+        return reply({
+          isError: true,
+          content: [
+            {
+              type: 'text',
+              text: error.message,
+            },
+          ],
+        });
+      }
+    }
+    return rpcResponse({
+      jsonrpc: '2.0',
+      id: message.id,
+      error: {
+        code: -32601,
+        message: `Method ${message.method} not found`,
+      },
+    });
   }
 
   function issueTokens(email) {
@@ -130,16 +362,7 @@ export function createFakeGoogle({ spreadsheetId, sheet, grid }) {
   }
 
   async function sheetsApi(url, init) {
-    let token = String(init.headers?.Authorization ?? '').replace(/^Bearer /, '');
-    if (state.rejectNext401 > 0) {
-      state.rejectNext401 -= 1;
-      return respond(401, {
-        error: {
-          message: 'Request had invalid authentication credentials.',
-        },
-      });
-    }
-    if (!state.accessTokens.has(token)) {
+    if (unauthorized() || !state.accessTokens.has(bearer(init))) {
       return respond(401, {
         error: {
           message: 'Request had invalid authentication credentials.',
@@ -154,33 +377,23 @@ export function createFakeGoogle({ spreadsheetId, sheet, grid }) {
         },
       });
     }
-    if (init.method === 'GET' && rest === 'values:batchGet') {
-      return respond(200, {
-        spreadsheetId,
-        valueRanges: url.searchParams.getAll('ranges').map(rowRange),
-      });
-    }
     if (init.method === 'GET' && rest.startsWith('values/')) {
-      let range = decodeURIComponent(rest.slice('values/'.length));
-      if (range !== tab) throw new Error(`fake sheets: unexpected range ${range}`);
-      let height = state.grid.length;
-      return respond(200, {
-        range: `${tab}!A1:${columnLetter(width())}${height}`,
-        majorDimension: 'ROWS',
-        values: state.grid.map(trimRow),
-      });
+      return respond(200, readValues(decodeURIComponent(rest.slice('values/'.length))));
     }
     if (init.method === 'POST' && rest === 'values:batchUpdate') {
       let body = JSON.parse(init.body);
-      await state.beforeWrite?.(body);
-      for (let item of body.data) {
+      let cells = body.data.map((item) => {
         let match = /^(.*)!([A-Z]+)(\d+)$/.exec(item.range);
         if (!match || match[1] !== tab) throw new Error(`fake sheets: unexpected range ${item.range}`);
-        setCell(Number(match[3]), columnNumber(match[2]), item.values[0][0]);
-      }
-      state.writes.push(body);
+        return {
+          row: Number(match[3]),
+          column: columnNumber(match[2]),
+          value: item.values[0][0],
+        };
+      });
+      write('rest', body.valueInputOption === 'RAW', cells);
       return respond(200, {
-        totalUpdatedCells: body.data.length,
+        totalUpdatedCells: cells.length,
       });
     }
     throw new Error(`fake sheets: unexpected ${init.method} ${url.pathname}`);
@@ -197,7 +410,7 @@ export function createFakeGoogle({ spreadsheetId, sheet, grid }) {
         row[index] ?? '',
       ])));
     },
-    /** Sign a refresh token in for `email` (a token file the queue can use). */
+    /** Sign a refresh token in for `email`. */
     grantRefreshToken(email) {
       let refreshToken = `refresh-${crypto.randomBytes(4).toString('hex')}`;
       state.refreshTokens.set(refreshToken, email);
@@ -224,8 +437,43 @@ export function createFakeGoogle({ spreadsheetId, sheet, grid }) {
       state.requests.push(`${init.method ?? 'GET'} ${url.origin}${url.pathname}`);
       if (url.toString() === TOKEN_URI) return tokenEndpoint(new URLSearchParams(String(init.body)));
       if (url.toString().startsWith(SHEETS_PREFIX)) return sheetsApi(url, init);
+      if (MCP_HOSTS.includes(url.hostname)) return mcpServer(url, init);
       if (url.hostname === 'oauth2.googleapis.com' && url.pathname === '/revoke') return respond(200, {});
       throw new Error(`fake google: unexpected request ${url}`);
     },
   };
+}
+
+/** @returns {import('../../../src/node/ops/secret-store.js').SecretStore & { values: Map<string, string> }} */
+export function createMemorySecrets() {
+  let values = new Map();
+  return {
+    kind: 'file',
+    values,
+    get: key => values.get(key) ?? null,
+    set(key, value) {
+      values.set(key, value);
+    },
+    delete(key) {
+      values.delete(key);
+    },
+  };
+}
+
+export const FAKE_CLIENT = {
+  clientId: '123456789-fakeclient.apps.googleusercontent.com',
+  clientSecret: 'fake-client-secret',
+};
+
+/**
+ * Import the fake client and put a refresh token the fake token endpoint honours in the account's secret store
+ * (a sign-in without the browser round trip).
+ * @param {{ importClient: (input: object) => unknown }} account
+ * @param {ReturnType<typeof createMemorySecrets>} secrets the account's secret store
+ * @param {ReturnType<typeof createFakeGoogle>} google
+ * @param {string} [email]
+ */
+export function signInFake(account, secrets, google, email = 'tester@example.com') {
+  account.importClient(FAKE_CLIENT);
+  secrets.set('google-refresh-token', google.grantRefreshToken(email));
 }

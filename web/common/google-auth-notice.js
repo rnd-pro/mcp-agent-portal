@@ -1,17 +1,27 @@
-const STATUS_URL = '/api/tracker-queue/google/status';
-const AUTHORIZE_URL = '/api/tracker-queue/google/authorize';
+const STATUS_URL = '/api/google-workspace/status';
+const AUTHORIZE_URL = '/api/google-workspace/authorize';
 const POLL_INTERVAL_MS = 60_000;
 
-/** @typedef {'hidden' | 'required' | 'authorizing'} TrackerAuthNoticeState */
+/** @typedef {'hidden' | 'required' | 'authorizing'} GoogleAuthNoticeState */
 
 /**
- * What the notice shows for a Google status answer: nothing while the queue reaches its sheet, the
- * re-authorize action once it lost the sign-in, and a wait message while a browser sign-in is open.
- * @param {{ authorizing?: boolean, queue?: { authRequired?: object | null } } | null} status
- * @returns {TrackerAuthNoticeState}
+ * @typedef {object} GoogleAuthNoticeStatus
+ * @property {boolean} [authorizing] a browser sign-in is open
+ * @property {string | null} [lostReason] the sign-in stopped working (expired, revoked)
+ * @property {{ reason?: string | null } | null} [lastError] Google refused the token or a scope
+ * @property {{ authRequired?: object | null }} [queue] the task queue lost its access
  */
-export function trackerAuthNoticeState(status) {
-  if (!status?.queue?.authRequired) return 'hidden';
+
+/**
+ * What the notice shows for a Google Workspace status answer: nothing while the sign-in works (or was never
+ * set up: the first sign-in happens in Settings), the re-authorize action once it was lost, and a wait message
+ * while a browser sign-in is open.
+ * @param {GoogleAuthNoticeStatus | null} status
+ * @returns {GoogleAuthNoticeState}
+ */
+export function googleAuthNoticeState(status) {
+  let lost = status?.lostReason || status?.lastError || status?.queue?.authRequired;
+  if (!lost) return 'hidden';
   return status.authorizing ? 'authorizing' : 'required';
 }
 
@@ -20,8 +30,8 @@ function escapeHtml(text) {
 }
 
 /**
- * A persistent toast with a "Re-authorize" action, shown while the tracker queue lost its Google sign-in.
- * Polls the backend's Google status; stops quietly when the route is missing or refuses this page (a remote
+ * A persistent toast with a "Re-authorize" action, shown while the Google Workspace sign-in is lost (the task
+ * queue and agents then cannot reach Google). Polls the backend's Google Workspace status; stops quietly when the route is missing or refuses this page (a remote
  * portal client), since only a local page can sign in.
  * @param {object} options
  * @param {(options: object) => HTMLElement} options.showToast shows a symbiote-ui toast (ToastRegion.show)
@@ -30,7 +40,7 @@ function escapeHtml(text) {
  * @param {number} [options.intervalMs]
  * @returns {{ check: () => Promise<void>, stop: () => void }}
  */
-export function installTrackerAuthNotice(options) {
+export function installGoogleAuthNotice(options) {
   let {
     showToast,
     t,
@@ -46,7 +56,7 @@ export function installTrackerAuthNotice(options) {
   }
 
   async function reauthorize() {
-    setMessage(t('trackerAuth.authorizing'), true);
+    setMessage(t('googleAuth.authorizing'), true);
     try {
       let response = await fetchImpl(AUTHORIZE_URL, {
         method: 'POST',
@@ -54,7 +64,7 @@ export function installTrackerAuthNotice(options) {
       let body = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(body.error ?? `HTTP ${response.status}`);
     } catch (error) {
-      setMessage(t('trackerAuth.failed', {
+      setMessage(t('googleAuth.failed', {
         error: error.message,
       }), false);
     }
@@ -70,12 +80,12 @@ export function installTrackerAuthNotice(options) {
       toast = showToast({
         variant: 'warning',
         duration: 0,
-        content: `<span></span> <button type="button">${escapeHtml(t('trackerAuth.reauthorize'))}</button>`,
+        content: `<span></span> <button type="button">${escapeHtml(t('googleAuth.reauthorize'))}</button>`,
       });
       toast.querySelector('button').addEventListener('click', reauthorize);
     }
-    if (state === 'authorizing') setMessage(t('trackerAuth.authorizing'), true);
-    else setMessage(t('trackerAuth.required'), false);
+    if (state === 'authorizing') setMessage(t('googleAuth.authorizing'), true);
+    else setMessage(t('googleAuth.required'), false);
   }
 
   function stop() {
@@ -95,7 +105,7 @@ export function installTrackerAuthNotice(options) {
       return;
     }
     if (!response.ok) return;
-    render(trackerAuthNoticeState(await response.json()));
+    render(googleAuthNoticeState(await response.json()));
   }
 
   timer = setInterval(check, intervalMs);
