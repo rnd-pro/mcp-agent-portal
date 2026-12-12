@@ -52,7 +52,10 @@ function route(handler) {
     try {
       await handler(service, req, res);
     } catch (error) {
-      let status = error instanceof OAuthClientError ? 400 : error.code === 'google_auth_required' ? 409 : 500;
+      let status = error instanceof OAuthClientError ? 400 : [
+        'google_auth_required',
+        'service_account',
+      ].includes(error.code) ? 409 : 500;
       fail(res, error.message, status, {
         code: error.code ?? null,
       });
@@ -61,8 +64,8 @@ function route(handler) {
 }
 
 /**
- * Settings of the Google Workspace integration: the OAuth client the user imports, the sign-in, and the
- * permissions of the task queue and of agents.
+ * Settings of the Google Workspace integration: the OAuth client the user imports, the sign-in (with a service
+ * account, `authorize` reads the key from vault again), and the permissions of the task queue and of agents.
  * @returns {Record<string, (req: import('node:http').IncomingMessage, res: import('node:http').ServerResponse) => void | Promise<void>>}
  */
 export function createGoogleWorkspaceRoutes() {
@@ -90,21 +93,33 @@ export function createGoogleWorkspaceRoutes() {
         let started = await service.account.startAuthorization({
           scopes: service.requiredScopes(),
         });
-        pendingAuthorization = started;
         lastAuthorizationError = null;
-        started.completion
-          .then(({ account }) => {
-            console.error(`[google-workspace] Google access granted for ${account ?? 'an account without email'}`);
-            service.signedIn();
-            service.refreshAgentServers?.();
-            queueSignedIn();
-          })
-          .catch((error) => {
-            lastAuthorizationError = error.message;
-          })
-          .finally(() => {
-            pendingAuthorization = null;
+        pendingAuthorization = {
+          url: started.url,
+          settled: started.completion
+            .then(({ account }) => {
+              console.error(`[google-workspace] Google access granted for ${account ?? 'an account without email'}`);
+              service.signedIn();
+              service.refreshAgentServers?.();
+              queueSignedIn();
+            })
+            .catch((error) => {
+              lastAuthorizationError = error.message;
+            })
+            .finally(() => {
+              pendingAuthorization = null;
+            }),
+        };
+      }
+      if (service.account.method === 'service-account') {
+        // No browser step: answer with the outcome of reading vault and minting a token.
+        await pendingAuthorization?.settled;
+        if (lastAuthorizationError) {
+          return fail(res, lastAuthorizationError, 409, {
+            code: 'reconnect_failed',
           });
+        }
+        return json(res, status(service));
       }
       json(res, {
         url: pendingAuthorization.url,

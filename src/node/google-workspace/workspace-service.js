@@ -2,6 +2,7 @@ import path from 'node:path';
 
 import { createGoogleAccount } from './google-account.js';
 import { createMcpClient, WorkspaceMcpError } from './mcp-client.js';
+import { createServiceAccount } from './service-account.js';
 import { PERSONAL_MODE_SETUP_URL } from './oauth-client-config.js';
 import { CONSUMERS, normalizePermissions, PRODUCTS, requiredScopes, scopesCover, toolAllowed } from './permissions.js';
 import { createUsageMeter } from './usage-meter.js';
@@ -36,15 +37,48 @@ export function agentToolName(product, toolName) {
 }
 
 /**
+ * The installation's Google account for an `auth` setting: the user's OAuth sign-in (default) or a service
+ * account whose key is read from vault.
+ * @param {object} options
+ * @param {{ type?: string, vault?: import('../ops/vault-file.js').VaultFileSource } | undefined} options.auth
+ * @param {string} options.dir
+ * @param {() => string[]} options.scopes
+ * @param {import('../ops/secret-store.js').SecretStore} [options.secrets]
+ * @param {typeof fetch} [options.fetch]
+ * @param {() => number} options.now
+ */
+function createAccount({ auth, dir, scopes, secrets, fetch, now }) {
+  let type = auth?.type ?? 'oauth';
+  if (type === 'oauth') {
+    return createGoogleAccount({
+      dir,
+      secrets,
+      fetch,
+      now,
+    });
+  }
+  if (type !== 'service-account') throw new Error(`Unknown google-workspace auth type "${type}" (oauth or service-account).`);
+  if (!auth.vault?.project || !auth.vault?.path) throw new Error('google-workspace auth "service-account" needs vault.project and vault.path.');
+  return createServiceAccount({
+    vault: auth.vault,
+    scopes,
+    fetch,
+    now,
+  });
+}
+
+/**
  * The Google Workspace integration of one installation: one account, the official Workspace MCP servers, and
  * per-consumer permissions. The task queue and agents both reach Google only through `client(consumer,
  * product)`, which allows the tools the consumer's level permits and meters every request.
  * @param {object} options
  * @param {string} options.dir app-owned folder (`<portal state>/google-workspace`)
  * @param {object} [options.permissions] `{ queue: { sheets: 'write' }, agents: { docs: 'read' } }`
+ * @param {{ type?: string, vault?: import('../ops/vault-file.js').VaultFileSource }} [options.auth] `oauth`
+ *   (default) or `{ type: 'service-account', vault: { project, path, command?, key? } }`
  * @param {'v1' | 'v1self'} [options.endpoint]
  * @param {number} [options.dailyLimit]
- * @param {ReturnType<typeof createGoogleAccount>} [options.account]
+ * @param {ReturnType<typeof createGoogleAccount> | ReturnType<typeof createServiceAccount>} [options.account]
  * @param {import('../ops/secret-store.js').SecretStore} [options.secrets] for the account (default: Keychain)
  * @param {typeof fetch} [options.fetch]
  * @param {(alert: { type: string, reason: string, message: string }) => void} [options.onAlert]
@@ -52,13 +86,15 @@ export function agentToolName(product, toolName) {
  */
 export function createWorkspaceService(options) {
   let { dir, endpoint = 'v1self', onAlert = () => {}, now = Date.now } = options;
-  let account = options.account ?? createGoogleAccount({
+  let permissions = normalizePermissions(options.permissions);
+  let account = options.account ?? createAccount({
+    auth: options.auth,
     dir,
+    scopes: () => requiredScopes(permissions),
     secrets: options.secrets,
     fetch: options.fetch,
     now,
   });
-  let permissions = normalizePermissions(options.permissions);
   let usage = createUsageMeter({
     filePath: path.join(dir, 'usage.json'),
     dailyLimit: options.dailyLimit,
@@ -98,9 +134,15 @@ export function createWorkspaceService(options) {
     throw error;
   }
 
+  // A request that reached Google ends an earlier refusal (a reconnected service account, a restored vault).
+  function noteSuccess(value) {
+    lastError = null;
+    return value;
+  }
+
   async function tools(product, consumer) {
     if (!toolLists.has(product)) {
-      let list = await remote(product, consumer).listTools().catch(noteError);
+      let list = await remote(product, consumer).listTools().then(noteSuccess, noteError);
       toolLists.set(product, list);
     }
     return toolLists.get(product);
@@ -144,7 +186,7 @@ export function createWorkspaceService(options) {
         ...accountStatus,
         permissions,
         missingScopes: missing,
-        needsSignIn: accountStatus.clientConfigured && (!accountStatus.signedIn || missing.length > 0 || lastError?.reason === 'token_refused'),
+        needsSignIn: accountStatus.method === 'oauth' && accountStatus.clientConfigured && (!accountStatus.signedIn || missing.length > 0 || lastError?.reason === 'token_refused'),
         lastError,
         usage: usage.snapshot(),
         setupUrl: PERSONAL_MODE_SETUP_URL,
@@ -178,13 +220,13 @@ export function createWorkspaceService(options) {
           if (!await this.allows(name)) {
             throw new WorkspaceMcpError('permission_denied', `The ${consumer} permission for Google ${product} (${level()}) does not allow ${name}.`);
           }
-          return remote(product, consumer).callToolRaw(name, args).catch(noteError);
+          return remote(product, consumer).callToolRaw(name, args).then(noteSuccess, noteError);
         },
         async callTool(name, args) {
           if (!await this.allows(name)) {
             throw new WorkspaceMcpError('permission_denied', `The ${consumer} permission for Google ${product} (${level()}) does not allow ${name}.`);
           }
-          return remote(product, consumer).callTool(name, args).catch(noteError);
+          return remote(product, consumer).callTool(name, args).then(noteSuccess, noteError);
         },
       };
     },

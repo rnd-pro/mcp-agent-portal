@@ -17,7 +17,7 @@ export default html`
   <div class="usage" ${{'@hidden': '!usageText'}}>{{usageText}}</div>
   <div class="hint" ${{'@hidden': '!hintText'}}>
     <span>{{hintText}}</span>
-    <a target="_blank" rel="noopener" ${{href: 'setupUrl'}}>{{setupLink}}</a>
+    <a target="_blank" rel="noopener" ${{href: 'setupUrl', '@hidden': '!setupUrl'}}>{{setupLink}}</a>
   </div>
 
   <section ${{'@hidden': 'hasClient'}}>
@@ -43,8 +43,8 @@ export default html`
     <div class="client">{{clientText}}</div>
     <div class="actions">
       <sn-button process-inner-html="false" variant="primary" ${{onclick: 'onSignIn', '@disabled': 'authorizing'}}>{{signInLabel}}</sn-button>
-      <sn-button process-inner-html="false" ${{onclick: 'onSignOut', '@hidden': '!signedIn'}}>{{signOut}}</sn-button>
-      <sn-button process-inner-html="false" variant="danger" ${{onclick: 'onRemoveClient'}}>{{removeClient}}</sn-button>
+      <sn-button process-inner-html="false" ${{onclick: 'onSignOut', '@hidden': '!canSignOut'}}>{{signOut}}</sn-button>
+      <sn-button process-inner-html="false" variant="danger" ${{onclick: 'onRemoveClient', '@hidden': 'serviceAccount'}}>{{removeClient}}</sn-button>
     </div>
     <a target="_blank" rel="noopener" ${{href: 'authorizeUrl', '@hidden': '!authorizeUrl'}}>{{openSignIn}}</a>
   </section>

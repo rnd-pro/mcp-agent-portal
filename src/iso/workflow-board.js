@@ -1513,6 +1513,8 @@ export function normalizeWorkflowCardInput(input = {}, opts = {}) {
     owner: textOrNull(input.owner),
     assignedAgent: textOrNull(input.assignedAgent ?? input.assigned_agent ?? input.agent ?? input.agentSlug ?? input.agent_slug),
     resourceGroup: textOrNull(input.resourceGroup ?? input.resource_group),
+    provider: textOrNull(input.provider),
+    model: textOrNull(input.model),
     approvalMode: textOrNull(input.approvalMode ?? input.approval_mode),
     acceptanceCriteria: textArray(input.acceptanceCriteria ?? input.acceptance_criteria),
     context: textArray(input.context),

@@ -11,7 +11,8 @@ const USAGE = `Usage: node scripts/google-workspace-auth.js <status|import <clie
 
 The Google Workspace sign-in of a portal backend (the same as Settings > Google Workspace). The client id,
 account and scopes live in <portal state>/google-workspace; the client secret and the refresh token in the
-secret store (macOS Keychain). Set PORTAL_STATE_DIR to the desktop app's state folder to act for the app.`;
+secret store (macOS Keychain). Set PORTAL_STATE_DIR to the desktop app's state folder to act for the app.
+With a service account (\`auth\` in the settings), authorize reads the key from vault and mints a token.`;
 
 function printStatus(service) {
   console.log(JSON.stringify({
@@ -34,7 +35,7 @@ let commands = {
     let { url, completion } = await service.account.startAuthorization({
       scopes: service.requiredScopes(),
     });
-    console.log(`Opening Google sign-in in the browser. If it does not open, visit:\n${url}`);
+    if (url) console.log(`Opening Google sign-in in the browser. If it does not open, visit:\n${url}`);
     let { account } = await completion;
     console.log(`Google access granted for ${account ?? 'an account without email'}.`);
     printStatus(service);
@@ -51,9 +52,11 @@ if (!command) {
   process.exit(1);
 }
 try {
+  let config = readConfig().plugins?.['google-workspace'] ?? {};
   await command(createWorkspaceService({
     dir: path.join(portalStateDir(), 'google-workspace'),
-    permissions: readConfig().plugins?.['google-workspace']?.permissions,
+    auth: config.auth,
+    permissions: config.permissions,
   }), process.argv[3]);
 } catch (error) {
   console.error(error.message);

@@ -13,18 +13,21 @@ export const provides = [
 ];
 
 /**
- * The installation's Google Workspace integration: one user-imported OAuth client, its sign-in, and the official
- * Workspace MCP servers for the task queue (programmatic calls) and for agents (`google-<product>` servers on the
- * portal's MCP hub). Config (`plugins["google-workspace"]`, on by default): `permissions`
- * (`{ queue: { sheets: 'write' }, agents: { docs: 'read' } }`), `endpoint` (`v1self` | `v1`), `dailyLimit`.
+ * The installation's Google Workspace integration: one Google identity (a user-imported OAuth client and its
+ * sign-in, or a service account whose key is read from vault), and the official Workspace MCP servers for the
+ * task queue (programmatic calls) and for agents (`google-<product>` servers on the portal's MCP hub). Config
+ * (`plugins["google-workspace"]`, on by default): `auth` (`{ type: 'service-account', vault: { project, path,
+ * command?, key? } }`; OAuth without it), `permissions` (`{ queue: { sheets: 'write' }, agents: { docs: 'read' } }`),
+ * `endpoint` (`v1self` | `v1`), `dailyLimit`.
  * @param {{ mcpProxy?: import('../../proxy/mcp-proxy.js').MCPProxyManager }} portalAPI
- * @param {{ permissions?: object, endpoint?: 'v1' | 'v1self', dailyLimit?: number }} config
+ * @param {{ auth?: { type?: string, vault?: import('../../ops/vault-file.js').VaultFileSource }, permissions?: object, endpoint?: 'v1' | 'v1self', dailyLimit?: number }} config
  * @param {ReturnType<typeof import('../plugin-services.js').createPluginScope>} scope
  */
 export async function init(portalAPI, config, scope) {
   let stateDir = portalStateDir();
   let service = createWorkspaceService({
     dir: path.join(stateDir, 'google-workspace'),
+    auth: config.auth,
     permissions: config.permissions,
     endpoint: config.endpoint,
     dailyLimit: config.dailyLimit,
@@ -59,6 +62,20 @@ export async function init(portalAPI, config, scope) {
   }
   scope.effect(withdrawAgentServers);
   publishAgentServers();
+
+  if (service.account.method === 'service-account') {
+    let active = true;
+    scope.effect(() => {
+      active = false;
+    });
+    // No sign-in step: connect now, so agents see the tools without waiting for the first queue poll.
+    service.account.getAccessToken()
+      .then(() => {
+        console.error(`[google-workspace] connected as service account ${service.account.status().account}`);
+        if (active) publishAgentServers();
+      })
+      .catch(error => console.error(`[google-workspace] the service account is not connected: ${error.message}`));
+  }
 
   scope.provide(GOOGLE_WORKSPACE_SERVICE, Object.assign(service, {
     refreshAgentServers: publishAgentServers,

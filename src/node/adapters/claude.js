@@ -59,9 +59,12 @@ export function createClaudeAdapter(config = {}) {
         }
 
         return await new Promise((resolve) => {
+          // The portal configures no MCP servers for these runs; --strict-mcp-config keeps the profile's own
+          // (plugin servers, claude.ai connectors) out of them.
           let args = [
             '-p', finalPrompt,
             '--output-format', 'stream-json',
+            '--strict-mcp-config',
           ];
 
           let effectiveModel = model || config.model;

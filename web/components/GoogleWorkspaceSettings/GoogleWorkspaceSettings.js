@@ -41,24 +41,32 @@ function t(key, params) {
  * @param {any} status
  */
 export function googleWorkspaceView(status) {
+  let serviceAccount = status?.method === 'service-account';
   let hasClient = Boolean(status?.clientConfigured);
   let refused = status?.lastError?.reason === 'token_refused';
   let lost = !status?.signedIn && status?.lostReason;
-  let state = !hasClient ? 'noClient'
+  let oauthState = !hasClient ? 'noClient'
     : status.authorizing ? 'authorizing'
       : refused ? 'refused'
         : lost ? 'lost'
           : !status.signedIn ? 'signedOut'
             : status.missingScopes?.length ? 'scopesMissing'
               : 'signedIn';
+  let serviceAccountState = status?.authorizing ? 'serviceAccountConnecting'
+    : lost ? 'serviceAccountLost'
+      : status?.signedIn ? 'serviceAccount'
+        : 'serviceAccountConnecting';
+  let state = serviceAccount ? serviceAccountState : oauthState;
+  let oauthHint = !hasClient ? 'hint.setup' : refused ? 'hint.agentFlag' : '';
   let sheets = status?.usage?.products?.sheets?.total ?? 0;
   return {
+    serviceAccount,
     hasClient,
     signedIn: Boolean(status?.signedIn),
     authorizing: Boolean(status?.authorizing),
     state,
-    stateTone: state === 'signedIn' ? 'success' : hasClient ? 'warning' : '',
-    hint: !hasClient ? 'hint.setup' : refused ? 'hint.agentFlag' : '',
+    stateTone: state === 'signedIn' || state === 'serviceAccount' ? 'success' : hasClient ? 'warning' : '',
+    hint: serviceAccount ? (lost ? `hint.${status.lostReason}` : '') : oauthHint,
     usage: status?.signedIn ? {
       used: sheets,
       limit: status.usage.dailyLimit,
@@ -68,7 +76,8 @@ export function googleWorkspaceView(status) {
 
 /**
  * Settings card of the Google Workspace integration: import the user's OAuth client (JSON file or pasted id
- * and secret), sign in, and choose what the task queue and agents may do per Google product.
+ * and secret) and sign in, or see and reconnect the service account read from vault; choose what the task queue
+ * and agents may do per Google product.
  */
 export class GoogleWorkspaceSettings extends Symbiote {
   init$ = {
@@ -84,7 +93,8 @@ export class GoogleWorkspaceSettings extends Symbiote {
     clientText: '',
     signInLabel: t('signIn'),
     hasClient: false,
-    signedIn: false,
+    serviceAccount: false,
+    canSignOut: false,
     authorizing: false,
     authorizeUrl: '',
     message: '',
@@ -129,20 +139,23 @@ export class GoogleWorkspaceSettings extends Symbiote {
     let view = googleWorkspaceView(status);
     this.set$({
       hasClient: view.hasClient,
-      signedIn: view.signedIn,
+      serviceAccount: view.serviceAccount,
+      canSignOut: view.signedIn && !view.serviceAccount,
       authorizing: view.authorizing,
       stateText: t(`state.${view.state}`, {
         account: status.account ?? '',
       }),
       stateTone: view.stateTone,
       hintText: view.hint ? t(view.hint) : '',
-      setupUrl: status.setupUrl ?? '',
+      intro: t(view.serviceAccount ? 'introServiceAccount' : 'intro'),
+      setupUrl: view.serviceAccount ? '' : status.setupUrl ?? '',
       usageText: view.usage ? t('usage', view.usage) : '',
-      clientText: view.hasClient ? t('client', {
-        clientId: status.clientId,
-        storage: t(`storage.${status.secretStorage}`),
-      }) : '',
-      signInLabel: t(view.signedIn || status.lostReason ? 'reauthorize' : 'signIn'),
+      clientText: view.serviceAccount ? t('serviceAccountKey', status.vault)
+        : view.hasClient ? t('client', {
+          clientId: status.clientId,
+          storage: t(`storage.${status.secretStorage}`),
+        }) : '',
+      signInLabel: t(view.serviceAccount ? 'reconnect' : view.signedIn || status.lostReason ? 'reauthorize' : 'signIn'),
     });
     if (!view.authorizing) this.$.authorizeUrl = '';
     for (let select of this.querySelectorAll('form select')) {
@@ -196,11 +209,12 @@ export class GoogleWorkspaceSettings extends Symbiote {
   }
 
   async onSignIn() {
+    let serviceAccount = this.$.serviceAccount;
     await this.run(async () => {
       let started = await this.request('POST', '/authorize');
-      this.$.authorizeUrl = started.url;
+      this.$.authorizeUrl = started.url ?? '';
       return this.request('GET', '/status');
-    }, 'browserOpened');
+    }, serviceAccount ? 'reconnecting' : 'browserOpened');
   }
 
   async onSignOut() {

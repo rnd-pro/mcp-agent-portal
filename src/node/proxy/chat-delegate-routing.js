@@ -9,6 +9,7 @@ import {
   resolveChatCreationAgent,
   resolveChatDelegationAgent,
 } from '../../iso/chat-orchestration.js';
+import { teamMemoryAgentPrompt } from '../team-memory/team-memory-agents.js';
 
 export { DEFAULT_CHAT_AGENT, resolveChatCreationAgent };
 const FOCUS_GRAPH_SYMBOL_LIMIT = 8;
@@ -291,6 +292,8 @@ function promptWithChatGoal(prompt, chat, sg, chatId, queueArgs = {}) {
  * @param {object} [options]
  * @param {import('../state-graph.js').StateGraph} [options.stateGraph]
  * @param {string} [options.source]
+ * @param {(slug: string) => Promise<string | null>} [options.teamMemoryAgentPrompt] agent prompt from Team Memory in
+ *   Google Workspace (default: the installation's, null when it is not configured)
  * @returns {Promise<{ args: object, chatId: string|null, parentChatId: string|null, createdChat: object|null }>}
  */
 export async function prepareDelegateTaskCall(proxyManager, toolName, args = {}, options = {}) {
@@ -358,6 +361,11 @@ export async function prepareDelegateTaskCall(proxyManager, toolName, args = {},
 
   next.agent_slug = resolveChatDelegationAgent({ explicitAgent, contextChat });
   delete next.agent;
+  // Team Memory in Google Workspace: the portal resolves the agent and hands Agent Pool the assembled prompt.
+  if (next.agent_slug && !next.system_prompt) {
+    let systemPrompt = await (options.teamMemoryAgentPrompt ?? teamMemoryAgentPrompt)(next.agent_slug);
+    if (systemPrompt) next.system_prompt = systemPrompt;
+  }
 
   let hasRoutingOverride = Boolean(next.provider || next.model || hasResourceGroupOverride);
   if (!next.approval_mode && contextChat?.approval_mode) next.approval_mode = contextChat.approval_mode;

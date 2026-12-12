@@ -172,6 +172,94 @@ describe('tracker queue on the workflow board', () => {
     for (let alert of alerts) assert.equal(alert.reason, 'auto_run_waiting');
   });
 
+  it('runs automatic tasks on the configured provider and model instead of a resource group', async () => {
+    let delegated = [];
+    let routed = createWorkflowBoardService({
+      stateGraph: sg,
+      projectRoot: tmpDir,
+      proxyManager: {
+        projectRoot: tmpDir,
+        async requestFromChild(server, method, params) {
+          delegated.push(params.arguments);
+          return {
+            content: [
+              {
+                type: 'text',
+                text: 'Task started. task_id: 0b6f3c2e-5d1a-4c7e-9f00-1a2b3c4d5e6f',
+              },
+            ],
+          };
+        },
+      },
+    });
+    let dispatcher = createBoardDispatcher({
+      service: routed,
+      sourceId: 'memory:test',
+      autoRun: {
+        statuses: [
+          'New',
+        ],
+        provider: 'claude',
+        model: 'claude-haiku-5-5',
+      },
+    });
+
+    await dispatcher.start({
+      taskId: 'OPS-12',
+      title: 'Routed',
+      description: 'Runs on an explicit model.',
+      status: 'In progress',
+      claimedStatus: 'New',
+    });
+
+    let card = routed.getCard('tracker-ops-12');
+    assert.equal(card.provider, 'claude');
+    assert.equal(card.model, 'claude-haiku-5-5');
+    assert.equal(delegated.length, 1);
+    assert.equal(delegated[0].provider, 'claude');
+    assert.equal(delegated[0].model, 'claude-haiku-5-5');
+    assert.equal(delegated[0].resource_group, undefined);
+    assert.equal(delegated[0].agent_slug, 'orchestrator');
+  });
+
+  it('marks automatic tasks without a code target as result-only cards', async () => {
+    let dispatcher = createBoardDispatcher({
+      service,
+      sourceId: 'memory:test',
+      autoRun: {
+        statuses: [
+          'New',
+        ],
+        codeField: 'Repo',
+      },
+    });
+
+    for (let [taskId, repo] of [
+      [
+        'OPS-13',
+        '',
+      ],
+      [
+        'OPS-14',
+        'rnd-pro/agent-portal',
+      ],
+    ]) {
+      await dispatcher.start({
+        taskId,
+        title: taskId,
+        description: '',
+        status: 'In progress',
+        claimedStatus: 'New',
+        fields: {
+          Repo: repo,
+        },
+      });
+    }
+
+    assert.equal(service.getCard('tracker-ops-13').metadata.deliverable, 'result');
+    assert.equal(service.getCard('tracker-ops-14').metadata.deliverable, 'code');
+  });
+
   it('runs as a portal plugin that polls its configured source', async () => {
     let previousStateDir = process.env.PORTAL_STATE_DIR;
     process.env.PORTAL_STATE_DIR = path.join(tmpDir, 'portal');

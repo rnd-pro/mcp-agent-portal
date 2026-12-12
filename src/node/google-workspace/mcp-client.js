@@ -3,7 +3,7 @@ const PROTOCOL_VERSION = '2025-06-18';
 export class WorkspaceMcpError extends Error {
   /**
    * @param {string} code `google_auth_required` (token refused), `scope_missing`, `quota_exceeded`,
-   *   `tool_error`, `mcp_error`, `permission_denied`
+   *   `tool_error`, `mcp_error`, `permission_denied`, `confirmation_required`
    * @param {string} message
    * @param {{ retryAfterMs?: number, reason?: string }} [extra]
    */
@@ -55,6 +55,33 @@ export function toolResultValue(result) {
     return JSON.parse(text);
   } catch {
     return text;
+  }
+}
+
+/**
+ * The readable part of a refused request's body: the Workspace servers answer an HTTP error (such as an API not
+ * enabled in the token's project) with a JSON-RPC tool result whose text says why.
+ * @param {string} body
+ */
+function errorText(body) {
+  try {
+    let text = JSON.parse(body)?.result?.content?.find(item => item.type === 'text')?.text;
+    return typeof text === 'string' ? text : body;
+  } catch {
+    return body;
+  }
+}
+
+/**
+ * Whether a refused request's body is the Workspace servers' "user confirmation required" error (JSON-RPC
+ * -32021 asking for the form elicitation capability).
+ * @param {string} body
+ */
+function confirmationRequired(body) {
+  try {
+    return JSON.parse(body)?.error?.code === -32021;
+  } catch {
+    return false;
   }
 }
 
@@ -111,7 +138,10 @@ export function createMcpClient(options) {
       if (!expectAnswer) return null;
       if (!response.ok) {
         let body = await response.text().catch(() => '');
-        throw new WorkspaceMcpError(response.status === 403 ? 'permission_denied' : 'mcp_error', `MCP request ${message.method} failed (${response.status}): ${body.slice(0, 300)}`);
+        if (confirmationRequired(body)) {
+          throw new WorkspaceMcpError('confirmation_required', `Google requires a person to confirm ${message.params?.name ?? message.method} (form elicitation), which this programmatic client cannot answer. Under the default policy this applies to files owned by another account.`);
+        }
+        throw new WorkspaceMcpError(response.status === 403 ? 'permission_denied' : 'mcp_error', `MCP request ${message.method} failed (${response.status}): ${errorText(body).slice(0, 300)}`);
       }
       let answer = await readRpcResponse(response, message.id);
       if (answer.error) throw new WorkspaceMcpError('mcp_error', `MCP ${message.method} failed: ${answer.error.message}`);
