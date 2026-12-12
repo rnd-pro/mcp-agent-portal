@@ -15,6 +15,7 @@ import { ChatWsServer } from './chat-ws-server.js';
 import { TaskRouter } from './task-router.js';
 import { MCPMultiplexer } from './mcp-multiplexer.js';
 import { resolveServerLaunch } from './bundled-servers.js';
+import { resolveRequestedPort } from '../server/network-access.js';
 import { portalConfigPath, portalStatePath } from '../ops/portal-paths.js';
 import { updateConfig } from '../config-store.js';
 import { ServerProcessRegistry, stopOrphanedServers } from './server-process-registry.js';
@@ -418,6 +419,10 @@ export class MCPProxyManager {
     let skillsRoot = getSkillsRoot();
     if (teamMemoryRoot && !env.AGENT_PORTAL_MEMORY_ROOT) env.AGENT_PORTAL_MEMORY_ROOT = teamMemoryRoot;
     if (skillsRoot && !env.AGENT_PORTAL_SKILLS_ROOT) env.AGENT_PORTAL_SKILLS_ROOT = skillsRoot;
+    // Agent runs reach this backend's MCP hub, not another portal's port file (a fixed port is known before
+    // the server listens).
+    let port = resolveRequestedPort(env);
+    if (port && !env.PORTAL_MCP_URL) env.PORTAL_MCP_URL = `http://127.0.0.1:${port}/mcp`;
     // PORTAL_BACKEND=1 is the single-writer ownership trigger: ONLY the long-lived backend process may
     // enforce ownership of the shared ~/.agent-portal state (see getStateGraph). It must NOT leak into
     // child MCP servers (e.g. the agent-pool) or their descendants (worker `claude -p` agents) — a
