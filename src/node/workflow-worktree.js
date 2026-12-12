@@ -1,6 +1,8 @@
-import { execFile } from 'node:child_process';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { git } from './git-command.js';
+
+export { isGitRepo } from './git-command.js';
 
 // Per-card git worktree isolation for the autonomous workflow board. Each file-mutating card runs in
 // its own git worktree on a dedicated branch cut from the base ref, so concurrent cards never share an
@@ -33,29 +35,6 @@ async function realpathOrResolve(p) {
   } catch {
     return path.resolve(p);
   }
-}
-
-function git(args, cwd, { timeout = 120_000 } = {}) {
-  return new Promise((resolve) => {
-    execFile('git', args, {
-      cwd, encoding: 'utf-8', maxBuffer: 64 * 1024 * 1024, timeout,
-    }, (error, stdout, stderr) => {
-      resolve({
-        ok: !error,
-        code: error?.code ?? 0,
-        killed: Boolean(error?.killed),
-        stdout: stdout || '',
-        stderr: stderr || '',
-        error: error || null,
-      });
-    });
-  });
-}
-
-export async function isGitRepo(dir) {
-  if (!dir) return false;
-  let probe = await git(['rev-parse', '--is-inside-work-tree'], dir, { timeout: 5000 });
-  return probe.ok && probe.stdout.trim() === 'true';
 }
 
 // The base ref a card branch is cut from: the repo's current branch, or its HEAD sha when detached.

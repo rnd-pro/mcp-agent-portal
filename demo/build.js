@@ -185,6 +185,7 @@ mockSrc = mockSrc.replace(/__SUBREADME:([^_]+)__/g, (_match, relPath) => {
 fs.mkdirSync(path.join(DIST, 'demo'), { recursive: true });
 fs.writeFileSync(path.join(DIST, 'demo', 'mock-data.js'), mockSrc);
 copyFile(path.join(ROOT, 'demo', 'demo-adapter.js'), path.join(DIST, 'demo', 'demo-adapter.js'));
+copyFile(path.join(ROOT, 'demo', 'mock-git-changes.js'), path.join(DIST, 'demo', 'mock-git-changes.js'));
 
 // ── Step 4: Copy static assets ──────────────────────────────────
 console.log('  → Copying static assets');

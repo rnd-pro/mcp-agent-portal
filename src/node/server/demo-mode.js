@@ -17,6 +17,7 @@ import {
   toolsByServer,
   workflows,
 } from '../../../demo/mock-data.js';
+import { demoGitChanges, demoGitDiff } from '../../../demo/mock-git-changes.js';
 import { json, parseBody } from './routes/http.js';
 
 const PUBLIC_ROOTS = ['ARCHITECTURE.md', 'README.md', 'bin', 'cli', 'config', 'demo', 'docs', 'index.js', 'lib', 'package.json', 'packages', 'scripts', 'src', 'test', 'web'];
@@ -1410,6 +1411,15 @@ export function createServerDemoMode({ projectRoot, env = process.env } = {}) {
         let url = new URL(req.url || '/', 'http://localhost');
         let ctx = sourceContext(projectRoot, publicSources, '', url.searchParams.get('project') || '');
         json(res, { files: walkFiles(ctx.root, '', [], 800, ctx.aliases), publicSource: publicSourceMetadata(ctx.source) });
+      },
+      'GET /api/git/changes': (_req, res) => json(res, demoGitChanges()),
+      'GET /api/git/diff': (req, res) => {
+        let url = new URL(req.url || '/', 'http://localhost');
+        let diff = demoGitDiff({
+          path: url.searchParams.get('path'),
+          area: url.searchParams.get('area'),
+        });
+        json(res, diff, diff.error ? 404 : 200);
       },
       'GET /api/project-graph-metadata': (_req, res) => json(res, { ok: true, demoMode: true, metadata: demoGraphMetadata() }),
       'POST /api/project-graph-metadata': async (req, res) => {

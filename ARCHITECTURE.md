@@ -129,6 +129,7 @@ The portal does **not** expose all child tools directly. Instead, it presents a 
 | `create_goal`, `list_goals`, `select_goal`, `complete_goal`, ... | Manage orchestrator goal lifecycle |
 | `get_orchestrator_status` | Orchestrator state, public MCP surface, internal runtime health, and development map |
 | `get_development_map` | Return the safe orchestration map: subagents, tasks, latest tools, usage, liveness, and prompt hints |
+| `list_git_changes`, `get_git_diff` | Read-only uncommitted Git changes of a project: changed files with line counts, and one file's unified diff |
 | `remember` | Save key-value pair to persistent memory |
 | `recall` | Query persistent memory by key substring |
 
@@ -211,6 +212,7 @@ Built-in SPA with extensible section registry (`RouterRegistry` + `LayoutTree` f
 | Skills | `#skills` | `.agent-portal` tree, open library, editor, metadata |
 | Peer Review | `#peer-review` | Agent peer review interface |
 | Explorer | `#explorer` | file-tree, active-context, code-viewer, ctx-panel |
+| Changes | `#changes` | git-changes: uncommitted staged, unstaged and untracked files with a read-only diff view |
 | Graph | `#graph` | file-tree, dependency graph, graph flows |
 | Follow | `#follow` | file-tree, graph, code-viewer, monitor |
 | Analysis | `#analysis` | health-panel (code quality dashboard) |
@@ -452,6 +454,7 @@ mcp-agent-portal/
 │       ├── ActiveTasks/              # Running agent tasks
 │       ├── AgentChat/                # AI chat with adapter selection
 │       ├── ChatList/                 # Chat session list
+│       ├── GitChanges/               # Uncommitted Git changes and diffs
 │       ├── GroupManager/             # Agent group management
 │       ├── Marketplace/              # MCP server marketplace
 │       ├── PeerReview/               # Agent peer review

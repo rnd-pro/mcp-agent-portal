@@ -21,6 +21,7 @@ import {
   pipelines,
   groups,
 } from './mock-data.js';
+import { demoGitChanges, demoGitDiff } from './mock-git-changes.js';
 
 // ── Fetch Interceptor ────────────────────────────────────────────
 
@@ -104,6 +105,18 @@ function mockFetch(input, init) {
 
   if (path === '/api/flywheel/stats') {
     return Promise.resolve(jsonResponse(flywheelStats));
+  }
+
+  if (path === '/api/git/changes') {
+    return Promise.resolve(jsonResponse(demoGitChanges()));
+  }
+
+  if (path === '/api/git/diff') {
+    let diff = demoGitDiff({
+      path: url.searchParams.get('path'),
+      area: url.searchParams.get('area'),
+    });
+    return Promise.resolve(jsonResponse(diff, diff.error ? 404 : 200));
   }
 
   if (path === '/api/mcp-call') {

@@ -33,6 +33,7 @@ export {
 export const panelTypes = {
   'file-tree':    { title: tPortal('text.files'),         icon: 'folder',        component: 'pg-file-tree' },
   'code-viewer':  { title: tPortal('text.code'),          icon: 'code',          component: 'pg-code-viewer' },
+  'git-changes':  { title: tPortal('text.changes'),       icon: 'difference',    component: 'pg-git-changes' },
   'ctx-panel':    { title: tPortal('text.documentation'), icon: 'description',   component: 'pg-ctx-panel' },
   'dep-graph': {
     title: tPortal('text.dependencies'),
@@ -285,6 +286,11 @@ registerSection('explorer', {
       panel('code-viewer', 'primary'),
       panel('ctx-panel', 'secondary'), 0.65
     ), 0.2), false)
+});
+
+registerSection('changes', {
+  icon: 'difference', label: tPortal('text.changes'), order: 35, scope: 'project',
+  layout: withChat(() => panel('git-changes', 'primary'), false)
 });
 
 registerSection('graph', {

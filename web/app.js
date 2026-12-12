@@ -12,6 +12,7 @@ import { installGoogleAuthNotice } from "./common/google-auth-notice.js";
 import { subscribe as s, onEvent as i } from "./state.js";
 import "./panels/FileTree/FileTree.js";
 import "./panels/CodeViewer/CodeViewer.js";
+import "./panels/GitChanges/GitChanges.js";
 import "./panels/CtxPanel/CtxPanel.js";
 import "./panels/dep-graph.js";
 import "./panels/AgentProcessGraph/AgentProcessGraph.js";
