@@ -43,12 +43,13 @@ WorkflowItem.rootStyles = `
 :host,
 we-workflow-item {
   display: block;
-}
-sn-list-item {
-  --sn-list-item-radius: 0;
-  --sn-list-item-padding: 10px 14px;
-  --sn-list-item-label-size: 13px;
-  --sn-list-item-description-size: 11px;
+
+  sn-list-item {
+    --sn-list-item-radius: 0;
+    --sn-list-item-padding: 10px 14px;
+    --sn-list-item-label-size: 13px;
+    --sn-list-item-description-size: 11px;
+  }
 }
 :host([active]) sn-list-item,
 we-workflow-item[active] sn-list-item  {

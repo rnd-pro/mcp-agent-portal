@@ -1,11 +1,12 @@
-import { css } from '@symbiotejs/symbiote';
-export default css`
-:host { display: block; height: 100%; },
-pg-peer-review { display: block; height: 100%; }
-
-sn-list-detail-shell {
+export default `
+pg-peer-review {
+  display: block;
   height: 100%;
-  --sn-list-detail-sidebar-width: minmax(320px, 42%);
+
+  sn-list-detail-shell {
+    height: 100%;
+    --sn-list-detail-sidebar-width: minmax(320px, 42%);
+  }
 }
 
 .pr-card-full {

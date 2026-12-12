@@ -4,19 +4,19 @@ export default css`
 :host,
 pg-agent-list-item {
   display: block;
+
+  sn-list-item {
+    --sn-icon-font: 'Material Symbols Outlined';
+    --sn-list-item-radius: 4px;
+    --sn-list-item-padding: 8px 10px;
+    --sn-list-item-label-size: 12px;
+    --sn-list-item-description-size: 11px;
+    --sn-list-item-meta-size: 10px;
+  }
 }
 
 .agent-list-item-shell {
   display: block;
-}
-
-sn-list-item {
-  --sn-icon-font: 'Material Symbols Outlined';
-  --sn-list-item-radius: 4px;
-  --sn-list-item-padding: 8px 10px;
-  --sn-list-item-label-size: 12px;
-  --sn-list-item-description-size: 11px;
-  --sn-list-item-meta-size: 10px;
 }
 
 :host([active]) sn-list-item,

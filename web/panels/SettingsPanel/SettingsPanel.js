@@ -379,7 +379,10 @@ export class SettingsPanel extends Symbiote {
 
   async _fetchStatus() {
     try {
-      let r = await fetch("/api/server-status").then((res) => res.json());
+      let r = await fetch("/api/server-status").then((res) => {
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        return res.json();
+      });
       this.ref.uptimeVal.textContent = _fmtTime(r.uptime);
       if (r.shutdownAt !== null && r.shutdownAt > 0) {
         this.ref.shutdownTimer.textContent = _fmtTime(r.shutdownAt);
@@ -546,14 +549,14 @@ export class SettingsPanel extends Symbiote {
       n.replaceChildren();
       if (Array.isArray(instances) && instances.length > 0) {
         for (let inst of instances) {
-          let uptimeStr = inst.startedAt ? Math.round((Date.now() - inst.startedAt) / 60000) : "?";
+          let uptime = inst.startedAt ? `${Math.round((Date.now() - inst.startedAt) / 60000)} min` : "—";
           let s = document.createElement("sn-card");
           s.replaceChildren(
             renderMetric(tPortal('text.name'), inst.name || "unknown"),
-            renderMetric(tPortal('text.path'), inst.project || "—"),
+            renderMetric(tPortal('text.path'), inst.project || inst.projectPath || "—"),
             renderMetric("PID", inst.pid),
             renderMetric(tPortal('text.port'), inst.port ?? "—"),
-            renderMetric(tPortal('text.uptime'), `${uptimeStr} min`),
+            renderMetric(tPortal('text.uptime'), uptime),
           );
           n.appendChild(s);
         }

@@ -3,11 +3,11 @@ export default `
 pg-tool-explorer {
   display: block;
   height: 100%;
-}
 
-sn-list-detail-shell {
-  height: 100%;
-  --sn-list-detail-main-padding: 0;
+  sn-list-detail-shell {
+    height: 100%;
+    --sn-list-detail-main-padding: 0;
+  }
 }
 
 .te-detail {

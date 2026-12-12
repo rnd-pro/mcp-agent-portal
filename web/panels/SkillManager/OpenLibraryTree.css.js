@@ -6,7 +6,7 @@ export default `
     height: 100%;
     overflow: hidden;
   }
-  sn-tree-panel {
+  pg-agent-portal-library sn-tree-panel {
     --sn-icon-font: 'Material Symbols Outlined';
     --sn-tree-indent: 16px;
     --sn-tree-panel-row-min-height: 24px;

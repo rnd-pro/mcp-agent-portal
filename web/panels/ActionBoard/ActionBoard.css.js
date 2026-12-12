@@ -4,6 +4,12 @@ pg-action-board {
   display: block;
   height: 100%;
   min-height: 0;
+
+  sn-event-feed {
+    flex: 1 1 auto;
+    min-height: 160px;
+    --sn-empty-state-min-height: 120px;
+  }
 }
 
 .ab-shell {
@@ -146,12 +152,6 @@ pg-action-board {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-
-sn-event-feed {
-  flex: 1 1 auto;
-  min-height: 160px;
-  --sn-empty-state-min-height: 120px;
 }
 
 .ab-next-actions {

@@ -11,12 +11,12 @@ export default `
       <h3 slot="title">Initiate Consultation</h3>
 
       <sn-field>
-        <label>Context</label>
+        <label slot="label">Context</label>
         <textarea id="pr-context" placeholder="Paste relevant code, logs, or context here..."></textarea>
       </sn-field>
 
       <sn-field>
-        <label>Proposal</label>
+        <label slot="label">Proposal</label>
         <textarea id="pr-proposal" placeholder="I propose we build a UI using Symbiote.js because..."></textarea>
       </sn-field>
 

@@ -8,7 +8,7 @@ export default `
     height: 100%;
     overflow: hidden;
   }
-  source-viewer {
+  pg-code-viewer source-viewer {
     height: 100%;
   }
 `;

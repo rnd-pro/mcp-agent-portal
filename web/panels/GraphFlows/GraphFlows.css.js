@@ -37,7 +37,7 @@ pg-graph-flows {
 }
 
 .flows-title .material-symbols-outlined,
-sn-button .material-symbols-outlined {
+pg-graph-flows sn-button .material-symbols-outlined {
   font-size: 16px;
 }
 
