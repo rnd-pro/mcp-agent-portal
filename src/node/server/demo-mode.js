@@ -275,11 +275,9 @@ function demoNetworkAccess() {
   return {
     lanEnabled: false,
     bindHost: '127.0.0.1',
-    localUrl: 'https://playground.rnd-pro.com/demos/agent-portal-vr/',
+    localUrl: null,
     lanUrls: [],
-    availableLanUrls: [
-      'https://playground.rnd-pro.com/demos/agent-portal-vr/',
-    ],
+    availableLanUrls: [],
     requiresApproval: false,
     demoMode: true,
   };
