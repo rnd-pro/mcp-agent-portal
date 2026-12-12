@@ -6,6 +6,7 @@
  */
 import { createAgentPortalRoutes } from './routes/agent-portal-routes.js';
 import { createCoreRoutes } from './routes/core-routes.js';
+import { createGitChangesRoutes } from './routes/git-changes-routes.js';
 import { createGoogleWorkspaceRoutes } from './routes/google-workspace-routes.js';
 import { createOperationRoutes } from './routes/operation-routes.js';
 import { createProjectGraphRoutes } from './routes/project-graph-routes.js';
@@ -34,6 +35,7 @@ export function createRoutes(ctx) {
     ...createAudioTranscribeRoutes(),
     ...createModelPoolRoutes(),
     ...createProjectRootRoutes(ctx),
+    ...createGitChangesRoutes(ctx),
     ...createTrackerQueueRoutes(),
     ...createGoogleWorkspaceRoutes(),
   };

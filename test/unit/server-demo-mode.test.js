@@ -474,6 +474,37 @@ describe('server demo mode', () => {
     assert.ok(marketplace.categories['rnd-pro'].every((item) => item.name && item.command));
   });
 
+  it('serves the Changes section from demo data instead of running Git', () => {
+    let demo = createServerDemoMode({
+      projectRoot: process.cwd(),
+      env: { AGENT_PORTAL_DEMO_MODE: '1' },
+    });
+
+    let listRes = makeRes();
+    demo.routes['GET /api/git/changes'](makeReq('GET', '/api/git/changes?projectId=agent-portal'), listRes);
+    let list = listRes.json();
+    assert.equal(list.demoMode, true);
+    let files = [
+      ...list.staged,
+      ...list.unstaged,
+    ];
+    assert.ok(files.length > 0);
+    for (let file of files) {
+      let diffRes = makeRes();
+      let query = new URLSearchParams({
+        path: file.path,
+        area: file.area,
+      });
+      demo.routes['GET /api/git/diff'](makeReq('GET', `/api/git/diff?${query}`), diffRes);
+      assert.equal(diffRes.status, 200, `${file.area}:${file.path} has a demo diff`);
+      assert.equal(diffRes.json().binary, file.binary);
+    }
+
+    let missingRes = makeRes();
+    demo.routes['GET /api/git/diff'](makeReq('GET', '/api/git/diff?path=nope&area=staged'), missingRes);
+    assert.equal(missingRes.status, 404);
+  });
+
   it('serves runtime control data in public demo mode without local dev-plane state', () => {
     let demo = createServerDemoMode({
       projectRoot: process.cwd(),

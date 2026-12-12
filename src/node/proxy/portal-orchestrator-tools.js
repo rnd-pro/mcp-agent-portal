@@ -11,6 +11,11 @@ import {
   handleWorkflowBoardTool,
   isWorkflowBoardTool,
 } from './workflow-board-tools.js';
+import {
+  GIT_CHANGES_TOOLS,
+  handleGitChangesTool,
+  isGitChangesTool,
+} from './git-changes-tools.js';
 
 const FINAL_AGENT_MESSAGE_TEXT_LIMIT = 4000;
 const INTERNAL_TASK_TOOL_TIMEOUT_MS = 600_000;
@@ -185,6 +190,7 @@ export const ORCHESTRATOR_META_TOOLS = [
     },
   },
   ...WORKFLOW_BOARD_TOOLS,
+  ...GIT_CHANGES_TOOLS,
 ];
 
 const ORCHESTRATOR_TOOL_NAMES = new Set(
@@ -1164,6 +1170,13 @@ export async function handlePortalOrchestratorTool(
   }
 
   let sg = await getStateGraph(options);
+
+  if (isGitChangesTool(toolName)) {
+    return handleGitChangesTool(toolName, args, {
+      stateGraph: sg,
+      projectRoot: proxyManager?.projectRoot || process.cwd(),
+    });
+  }
 
   if (isWorkflowBoardTool(toolName)) {
     let workflowContext = options.context || {};
