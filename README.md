@@ -229,6 +229,8 @@ Then set the **Team Memory Root** to that clone, either in the Agent Portal Sett
 
 Edits, commits, and pushes happen once in that shared clone — there is no per-project pointer to bump. See the team-memory `README.md` for the layout.
 
+When Team Memory lives in Google Docs, set `agentPortal.teamMemory.entryPoint` to the entry point document (its URL or id) instead. Agent Portal then reads agent definitions (`agents/<slug>.md`) and the skills they name from the documents the entry point links by source path, through the [Google Workspace](docs/google-workspace.md) integration's identity (within the agents' Drive permission), and hands the assembled prompt to the delegated agent. An unreadable entry point or a missing agent or skill fails the delegation with the gap named. Resource groups named in those definitions are not used; give a run its provider and model explicitly (for the task queue, `autoRun.provider` and `autoRun.model`).
+
 ## Related Projects
 
 - [project-graph-mcp](https://github.com/rnd-pro/project-graph-mcp) — AST-based codebase analysis for AI agents

@@ -367,6 +367,58 @@ describe('chat delegate routing', () => {
     assert.equal(prepared.args.focus_graph, undefined);
     assert.equal(calls.length, 0);
   });
+
+  it('hands Agent Pool the Team Memory prompt of the delegated agent when Team Memory is in Google Workspace', async () => {
+    let chat = sg.createChat({
+      name: 'Main',
+      agent: 'orchestrator',
+    }, 'test');
+    let resolved = [];
+    let options = {
+      stateGraph: sg,
+      source: 'test',
+      teamMemoryAgentPrompt: async (slug) => {
+        resolved.push(slug);
+        return `Prompt of ${slug}`;
+      },
+    };
+
+    let prepared = await prepareDelegateTaskCall(proxyManager, 'delegate_task', {
+      chat_id: chat.id,
+      prompt: 'Plan the work',
+    }, options);
+    assert.equal(prepared.args.agent_slug, 'orchestrator');
+    assert.equal(prepared.args.system_prompt, 'Prompt of orchestrator');
+
+    let explicit = await prepareDelegateTaskCall(proxyManager, 'delegate_task', {
+      chat_id: chat.id,
+      prompt: 'Plan the work',
+      system_prompt: 'Given by the caller',
+    }, options);
+    assert.equal(explicit.args.system_prompt, 'Given by the caller');
+    assert.deepEqual(resolved, [
+      'orchestrator',
+    ]);
+
+    let local = await prepareDelegateTaskCall(proxyManager, 'delegate_task', {
+      chat_id: chat.id,
+      prompt: 'Plan the work',
+    }, {
+      ...options,
+      teamMemoryAgentPrompt: async () => null,
+    });
+    assert.equal(local.args.system_prompt, undefined);
+
+    await assert.rejects(prepareDelegateTaskCall(proxyManager, 'delegate_task', {
+      chat_id: chat.id,
+      prompt: 'Plan the work',
+    }, {
+      ...options,
+      teamMemoryAgentPrompt: async (slug) => {
+        throw new Error(`Agent '${slug}' could not be resolved from Team Memory in Google Workspace.`);
+      },
+    }), /could not be resolved from Team Memory/);
+  });
 });
 
 describe('parse resource group diagnostics', () => {
