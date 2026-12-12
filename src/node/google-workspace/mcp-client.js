@@ -1,4 +1,8 @@
 const PROTOCOL_VERSION = '2025-06-18';
+// Answering an approval prompt needs the stateless protocol: the prompt comes back as an `input_required`
+// result, and the call is sent again with the answer and the server's `requestState`.
+const APPROVAL_PROTOCOL_VERSION = '2026-07-28';
+const APPROVAL_INPUT = 'approval_choice';
 
 export class WorkspaceMcpError extends Error {
   /**
@@ -86,24 +90,46 @@ function confirmationRequired(body) {
 }
 
 /**
+ * The answers Google offers in the approval prompt of an `input_required` result; null when the result asks
+ * for anything else.
+ * @param {any} result
+ * @returns {string[] | null}
+ */
+export function offeredApprovals(result) {
+  let requests = result?.inputRequests ?? {};
+  let names = Object.keys(requests);
+  if (names.length !== 1 || names[0] !== APPROVAL_INPUT) return null;
+  return requests[APPROVAL_INPUT].params?.requestedSchema?.properties?.[APPROVAL_INPUT]?.enum ?? [];
+}
+
+/**
  * A programmatic client for one remote MCP server over Streamable HTTP with an OAuth bearer token (no LLM in
  * the loop). A refused token is refreshed and retried once; HTTP 429 becomes `quota_exceeded` with the
- * server's Retry-After; `onRequest` sees every request for metering.
+ * server's Retry-After; `onRequest` sees every request for metering. A call Google holds for a person's
+ * confirmation fails with `confirmation_required`, unless `approvalChoice` names a saved answer for that tool:
+ * then the client gives that answer (only if Google offers it) and reports it to `onApproval`.
  * @param {object} options
  * @param {string} options.url
  * @param {(options?: { forceRefresh?: boolean }) => Promise<string>} options.getAccessToken
  * @param {(method: string) => void} [options.onRequest]
+ * @param {(tool: string) => import('./approvals.js').ApprovalChoice | undefined} [options.approvalChoice]
+ * @param {(approval: { tool: string, choice: import('./approvals.js').ApprovalChoice, args: object }) => void} [options.onApproval]
  * @param {typeof fetch} [options.fetch]
  * @param {string} [options.clientName]
  */
 export function createMcpClient(options) {
   let { url, getAccessToken, onRequest = () => {}, clientName = 'agent-portal' } = options;
+  let { approvalChoice = () => undefined, onApproval = () => {} } = options;
   let fetchImpl = options.fetch ?? globalThis.fetch;
   let nextId = 1;
   let sessionId = null;
   let initialized = null;
+  let clientInfo = {
+    name: clientName,
+    version: '1',
+  };
 
-  async function post(message, expectAnswer) {
+  async function post(message, expectAnswer, stateless = false) {
     for (let attempt = 0; ; attempt += 1) {
       let token = await getAccessToken({
         forceRefresh: attempt > 0,
@@ -115,12 +141,18 @@ export function createMcpClient(options) {
           'Authorization': `Bearer ${token}`,
           'Content-Type': 'application/json',
           'Accept': 'application/json, text/event-stream',
-          'MCP-Protocol-Version': PROTOCOL_VERSION,
-          ...(sessionId ? { 'Mcp-Session-Id': sessionId } : {}),
+          ...(stateless ? {
+            'MCP-Protocol-Version': APPROVAL_PROTOCOL_VERSION,
+            'Mcp-Method': message.method,
+            'Mcp-Name': message.params.name,
+          } : {
+            'MCP-Protocol-Version': PROTOCOL_VERSION,
+            ...(sessionId ? { 'Mcp-Session-Id': sessionId } : {}),
+          }),
         },
         body: JSON.stringify(message),
       });
-      sessionId = response.headers.get('mcp-session-id') ?? sessionId;
+      if (!stateless) sessionId = response.headers.get('mcp-session-id') ?? sessionId;
       if (response.status === 401 && attempt === 0) continue;
       if (response.status === 401) {
         throw new WorkspaceMcpError('google_auth_required', 'The Google Workspace MCP server refused the sign-in. If you just signed in, the OAuth client is probably not marked "Use this client for an AI-powered agent".', {
@@ -139,7 +171,7 @@ export function createMcpClient(options) {
       if (!response.ok) {
         let body = await response.text().catch(() => '');
         if (confirmationRequired(body)) {
-          throw new WorkspaceMcpError('confirmation_required', `Google requires a person to confirm ${message.params?.name ?? message.method} (form elicitation), which this programmatic client cannot answer. Under the default policy this applies to files owned by another account.`);
+          throw new WorkspaceMcpError('confirmation_required', `Google requires a person to confirm ${message.params?.name ?? message.method} (form elicitation), which this programmatic client answers only with a saved approval for that tool (the plugin's \`approvals\` setting). Under the default policy this applies to files owned by another account.`);
         }
         throw new WorkspaceMcpError(response.status === 403 ? 'permission_denied' : 'mcp_error', `MCP request ${message.method} failed (${response.status}): ${errorText(body).slice(0, 300)}`);
       }
@@ -149,23 +181,73 @@ export function createMcpClient(options) {
     }
   }
 
-  function request(method, params = {}) {
+  function request(method, params = {}, stateless = false) {
     return post({
       jsonrpc: '2.0',
       id: nextId++,
       method,
       params,
+    }, true, stateless);
+  }
+
+  /**
+   * Repeats a call Google held for confirmation, this time able to answer the prompt, and answers it with
+   * `choice`.
+   * @param {string} name
+   * @param {object} args
+   * @param {import('./approvals.js').ApprovalChoice} choice
+   */
+  async function callWithApproval(name, args, choice) {
+    let params = {
+      name,
+      arguments: args,
+      _meta: {
+        'io.modelcontextprotocol/clientCapabilities': {
+          elicitation: {
+            form: {},
+          },
+        },
+        'io.modelcontextprotocol/protocolVersion': APPROVAL_PROTOCOL_VERSION,
+        'io.modelcontextprotocol/clientInfo': clientInfo,
+      },
+    };
+    let first = await request('tools/call', params, true);
+    if (first?.resultType !== 'input_required') return first;
+    let offered = offeredApprovals(first);
+    if (!offered) {
+      throw new WorkspaceMcpError('confirmation_required', `Google asks for input on ${name} that the saved approval cannot answer.`);
+    }
+    if (!offered.includes(choice)) {
+      throw new WorkspaceMcpError('confirmation_required', `Google does not offer ${choice} for ${name} on this file (offered: ${offered.join(', ')}).`);
+    }
+    let answered = await request('tools/call', {
+      ...params,
+      requestState: first.requestState,
+      inputResponses: {
+        [APPROVAL_INPUT]: {
+          action: 'accept',
+          content: {
+            [APPROVAL_INPUT]: choice,
+          },
+        },
+      },
     }, true);
+    if (answered?.resultType === 'input_required') {
+      throw new WorkspaceMcpError('confirmation_required', `Google did not accept ${choice} for ${name}.`);
+    }
+    onApproval({
+      tool: name,
+      choice,
+      args,
+    });
+    return answered;
   }
 
   function ensureInitialized() {
     initialized ??= request('initialize', {
       protocolVersion: PROTOCOL_VERSION,
       capabilities: {},
-      clientInfo: {
-        name: clientName,
-        version: '1',
-      },
+      clientInfo,
     }).then(() => post({
       jsonrpc: '2.0',
       method: 'notifications/initialized',
@@ -192,10 +274,16 @@ export function createMcpClient(options) {
      */
     async callToolRaw(name, args) {
       await ensureInitialized();
-      return request('tools/call', {
-        name,
-        arguments: args,
-      });
+      try {
+        return await request('tools/call', {
+          name,
+          arguments: args,
+        });
+      } catch (error) {
+        let choice = approvalChoice(name);
+        if (error.code !== 'confirmation_required' || !choice) throw error;
+        return callWithApproval(name, args, choice);
+      }
     },
 
     /**

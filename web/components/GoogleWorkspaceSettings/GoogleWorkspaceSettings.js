@@ -30,6 +30,8 @@ const LABELS = [
   'levelNone',
   'levelRead',
   'levelWrite',
+  'approvalsTitle',
+  'approvalsNote',
 ];
 
 function t(key, params) {
@@ -59,6 +61,13 @@ export function googleWorkspaceView(status) {
   let state = serviceAccount ? serviceAccountState : oauthState;
   let oauthHint = !hasClient ? 'hint.setup' : refused ? 'hint.agentFlag' : '';
   let sheets = status?.usage?.products?.sheets?.total ?? 0;
+  let answered = status?.approvals?.answered ?? [];
+  let approvals = Object.entries(status?.approvals?.settings ?? {}).flatMap(([product, tools]) => Object.entries(tools).map(([tool, choice]) => ({
+    product,
+    tool,
+    choice,
+    files: answered.filter(item => item.product === product && item.tool === tool && item.resource).length,
+  })));
   return {
     serviceAccount,
     hasClient,
@@ -71,6 +80,7 @@ export function googleWorkspaceView(status) {
       used: sheets,
       limit: status.usage.dailyLimit,
     } : null,
+    approvals,
   };
 }
 
@@ -88,6 +98,7 @@ export class GoogleWorkspaceSettings extends Symbiote {
     stateText: '',
     stateTone: '',
     usageText: '',
+    approvalsText: '',
     hintText: '',
     setupUrl: '',
     clientText: '',
@@ -150,6 +161,10 @@ export class GoogleWorkspaceSettings extends Symbiote {
       intro: t(view.serviceAccount ? 'introServiceAccount' : 'intro'),
       setupUrl: view.serviceAccount ? '' : status.setupUrl ?? '',
       usageText: view.usage ? t('usage', view.usage) : '',
+      approvalsText: view.approvals.map(item => t(`approval.${item.choice}`, {
+        ...item,
+        product: t(`${item.product}Label`),
+      })).join('; '),
       clientText: view.serviceAccount ? t('serviceAccountKey', status.vault)
         : view.hasClient ? t('client', {
           clientId: status.clientId,

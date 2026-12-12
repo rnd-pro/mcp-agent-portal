@@ -18,9 +18,10 @@ export const provides = [
  * task queue (programmatic calls) and for agents (`google-<product>` servers on the portal's MCP hub). Config
  * (`plugins["google-workspace"]`, on by default): `auth` (`{ type: 'service-account', vault: { project, path,
  * command?, key? } }`; OAuth without it), `permissions` (`{ queue: { sheets: 'write' }, agents: { docs: 'read' } }`),
- * `endpoint` (`v1self` | `v1`), `dailyLimit`.
+ * `endpoint` (`v1self` | `v1`), `approvals` (`{ sheets: { get_values: 'ALLOW_TOOL_ALWAYS' } }`, service account
+ * only), `dailyLimit`.
  * @param {{ mcpProxy?: import('../../proxy/mcp-proxy.js').MCPProxyManager }} portalAPI
- * @param {{ auth?: { type?: string, vault?: import('../../ops/vault-file.js').VaultFileSource }, permissions?: object, endpoint?: 'v1' | 'v1self', dailyLimit?: number }} config
+ * @param {{ auth?: { type?: string, vault?: import('../../ops/vault-file.js').VaultFileSource }, permissions?: object, endpoint?: 'v1' | 'v1self', approvals?: object, dailyLimit?: number }} config
  * @param {ReturnType<typeof import('../plugin-services.js').createPluginScope>} scope
  */
 export async function init(portalAPI, config, scope) {
@@ -30,6 +31,7 @@ export async function init(portalAPI, config, scope) {
     auth: config.auth,
     permissions: config.permissions,
     endpoint: config.endpoint,
+    approvals: config.approvals,
     dailyLimit: config.dailyLimit,
     onAlert: alert => portalAPI.mcpProxy?.pluginLoader?.dispatchAlert(alert),
   });

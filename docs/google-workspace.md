@@ -2,7 +2,7 @@
 
 The `google-workspace` plugin is the portal's one Google integration. It holds one Google identity per installation (your own OAuth sign-in, or a [service account from vault](#service-account-from-vault)) and reaches Google Sheets, Docs and Drive through Google's official Workspace MCP servers, for two consumers:
 
-- the task queue, which calls the servers programmatically (no model in the loop) to read and claim tracker rows;
+- the task queue, which reads and claims tracker rows programmatically (no model in the loop) with the same identity, over the Sheets REST API by default (see [`access`](tracker-queue.md#google-sheets): the MCP daily quota is left to agents);
 - agents, which see the servers' tools on the portal's MCP hub as `google_<product>_<tool>` (for example `google_sheets_get_values`).
 
 The plugin is on by default; `"google-workspace": { "enabled": false }` in the settings' `plugins` turns it off.
@@ -37,9 +37,25 @@ The plugin runs `vault read <project> <path>` when it starts and takes the key f
 
 Share each spreadsheet, document or folder with the service account's email (`client_email`) at the level the permissions need. The Workspace MCP servers also need their APIs (`sheetsmcp`, `docsmcp`, `drivemcp` `.googleapis.com`) enabled in the service account's own Google Cloud project: until then every MCP call answers HTTP 403 ("Sheets MCP API has not been used in project ... or it is disabled") and agents see no Google tools.
 
-Even with the APIs enabled, Google's default policy asks a person to confirm reading or changing a file owned by another account ("external data access"), and a file shared with a service account is always owned by someone else. The servers then hold the call for a form elicitation (JSON-RPC `-32021`), which the queue's programmatic client cannot answer: the call fails with `confirmation_required`. So with a service account the task queue needs `access: "rest"` (the Sheets API), and agents get the confirmation error on such files.
+Even with the APIs enabled, Google's default policy asks a person to confirm reading or changing a file owned by another account ("external data access"), and a file shared with a service account is always owned by someone else. The servers then hold the call for a form elicitation (JSON-RPC `-32021`), and without a saved answer the call fails with `confirmation_required`.
 
-A saved answer ("always allow") would lift the confirmation, but it is not file-scoped for reads. Observed with a service account: reading tools (`get_values`, `get_spreadsheet`, Drive reads) offer only "always allow for this owner" (every file of that owner the account can open) and "always allow this tool" (every file the account can open); editing tools (`update_spreadsheet`) also offer "always allow for this file". A saved answer belongs to the account (the service account) for one tool: it applies to every later session, token, client name and both endpoints, also to calls that declare no elicitation support, and Google documents no place to review or revoke it. Removing the account from a file's sharing is the only control. So grant a saved read approval only to an account whose sharing is limited to the files it may read without asking.
+Google offers saved answers per tool. Observed with a service account: reading tools (`get_values`, `get_spreadsheet`, Docs and Drive reads) offer "always allow for this owner" (every file of that owner the account can open) and "always allow this tool" (every file the account can open); editing tools (`update_spreadsheet`) also offer "always allow for this file". A saved answer belongs to the account for one tool: it applies to every later session, token, client name and both endpoints, also to calls that declare no elicitation support, and Google documents no place to review or revoke it. Removing the account from a file's sharing is the only control, so the account's sharing is what a tool-wide answer reaches.
+
+With a service account, `approvals` names the answers the portal may give, per product and tool:
+
+```json
+"google-workspace": {
+  "approvals": {
+    "sheets": { "get_values": "ALLOW_TOOL_ALWAYS", "get_spreadsheet": "ALLOW_TOOL_ALWAYS", "update_spreadsheet": "ALLOW_RESOURCE_ALWAYS" },
+    "drive": { "get_file_metadata": "ALLOW_TOOL_ALWAYS" }
+  }
+}
+```
+
+- `ALLOW_TOOL_ALWAYS`: always this tool; `ALLOW_RESOURCE_ALWAYS`: always this tool on the file of the call (offered for editing tools). "Always for this owner" and one-off answers are not accepted.
+- When Google holds a call to a listed tool, the plugin repeats it over the protocol that can answer the prompt (`2026-07-28`, stateless), answers with the listed choice if Google offers it, and records the answer (product, tool, choice, the file for per-file answers, time) in `google-workspace/approvals.json` of the state folder. A tool that is not listed, or a choice Google does not offer, still fails with `confirmation_required`.
+- The permissions still decide which tools a consumer may call; an approval only answers Google's prompt for a call they allow.
+- Settings shows the listed approvals and how many files got a per-file answer. A personal OAuth sign-in ignores `approvals`: its owner answers Google's prompts.
 
 Loss: when vault cannot decrypt the key (`vault_unavailable`), the file is not a service-account key (`key_invalid`) or Google refuses the key (`key_refused`, a deleted or disabled key), the status reports the reason, the portal page shows the notice with a Reconnect action and the task queue raises one alert. The next token request reads vault again, so the queue recovers by itself once vault works; Reconnect does it at once.
 

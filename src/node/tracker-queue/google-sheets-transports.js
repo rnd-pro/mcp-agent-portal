@@ -47,13 +47,15 @@ export function createMcpSheetsTransport({ spreadsheetId, client, usage }) {
 
   async function sheetId(sheet) {
     if (!sheetIds.has(sheet)) {
-      let spreadsheet = await client.callTool('get_spreadsheet', {
+      let answer = await client.callTool('get_spreadsheet', {
         spreadsheetId,
         fields: [
           'sheets.properties.sheetId',
           'sheets.properties.title',
         ],
       });
+      // The server wraps the Sheets API response in `content`.
+      let spreadsheet = answer?.content ?? answer;
       for (let { properties } of spreadsheet?.sheets ?? []) sheetIds.set(properties.title, properties.sheetId ?? 0);
       if (!sheetIds.has(sheet)) throw new Error(`The spreadsheet has no "${sheet}" tab.`);
     }
@@ -107,8 +109,8 @@ export function createMcpSheetsTransport({ spreadsheetId, client, usage }) {
 }
 
 /**
- * The Sheets REST API with the Google Workspace account's token: the queue's access until the MCP access is
- * verified on a test sheet. Sheets REST has no daily cap (per-minute limits only).
+ * The Sheets REST API with the Google Workspace account's token: the queue's default access. Sheets REST has no
+ * daily cap (per-minute limits only), so the queue leaves the MCP servers' daily quota to agents.
  * @param {object} options
  * @param {string} options.spreadsheetId
  * @param {(options?: { forceRefresh?: boolean }) => Promise<string>} options.getAccessToken
