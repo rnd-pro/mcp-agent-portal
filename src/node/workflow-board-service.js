@@ -166,7 +166,8 @@ const FLOOR_CHECK_KEYS = new Set([
 ]);
 // Card rights fields (inv 13): mutating any of these is policy authorship (intent policy.author),
 // gated by AUTHOR. A non-author write is held for approval and the field is dropped from the patch.
-const CARD_RIGHTS_FIELDS = ['approvalMode', 'resourceGroup', 'assignedAgent', 'proposedLane'];
+// `provider` / `model` are an explicit runtime route for the card's runs (used when it has no resource group).
+const CARD_RIGHTS_FIELDS = ['approvalMode', 'resourceGroup', 'provider', 'model', 'assignedAgent', 'proposedLane'];
 // ── Scheduler / admission constants (WS-B1, v5 Decision 1) ──────────────────────────────────────
 // The board-admission lease (D1.5) is short-lived with a heartbeat; it is DISTINCT from the 30-min
 // per-card work lease (DEFAULT_LEASE_TTL_MS). One admitter per board holds it across a drain pass.
@@ -8178,6 +8179,11 @@ export function createWorkflowBoardService(opts = {}) {
         chatId = null;
       }
     }
+    let resourceGroup = textOrNull(args.resource_group ?? card.resourceGroup);
+    let route = resourceGroup ? {} : {
+      provider: textOrNull(args.provider ?? card.provider),
+      model: textOrNull(args.model ?? card.model),
+    };
     if (!chatId) {
       let chat = stateGraph.createChat({
         name: `Workflow: ${card.title}`,
@@ -8186,7 +8192,8 @@ export function createWorkflowBoardService(opts = {}) {
         parentChatId,
         projectId: card.projectId,
         approval_mode: textOrNull(args.approval_mode ?? card.approvalMode),
-        resource_group: textOrNull(args.resource_group ?? card.resourceGroup),
+        resource_group: resourceGroup,
+        ...route,
         goalIntentActive: true,
       }, WORKFLOW_SOURCE);
       chatId = chat.id;
@@ -8235,8 +8242,9 @@ export function createWorkflowBoardService(opts = {}) {
     if (desiredAgent) delegateArgs.verified_slug = desiredAgent;
     let approvalMode = textOrNull(args.approval_mode ?? card.approvalMode);
     if (approvalMode) delegateArgs.approval_mode = approvalMode;
-    let resourceGroup = textOrNull(args.resource_group ?? card.resourceGroup);
     if (resourceGroup) delegateArgs.resource_group = resourceGroup;
+    if (route.provider) delegateArgs.provider = route.provider;
+    if (route.model) delegateArgs.model = route.model;
     let files = workerFileScope(card, args);
     if (files.length) delegateArgs.files = files;
 

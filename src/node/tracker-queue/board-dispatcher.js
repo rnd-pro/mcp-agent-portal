@@ -17,6 +17,8 @@ function cardIdFor(taskId) {
  * @property {string} [columnId] default: the board's column that orchestrates on enter
  * @property {string} [owner] card owner (default 'orchestrator')
  * @property {string[]} [acceptanceCriteria] default: one criterion naming the task title
+ * @property {string} [provider] runtime route of the runs (Agent Pool provider, e.g. `claude`)
+ * @property {string} [model] explicit model id of the runs
  */
 
 function orchestrateColumnId(board) {
@@ -70,6 +72,8 @@ export function createBoardDispatcher(options) {
       acceptanceCriteria: autoRun.acceptanceCriteria ?? [
         `The tracker task "${task.title}" is done as described.`,
       ],
+      ...(autoRun.provider ? { provider: autoRun.provider } : {}),
+      ...(autoRun.model ? { model: autoRun.model } : {}),
     };
   }
 
