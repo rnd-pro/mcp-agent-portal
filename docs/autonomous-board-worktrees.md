@@ -75,7 +75,10 @@ verified result and removes its worktree. A working directory outside Git cannot
 show that, so such a card keeps the publish stage unless it declares
 `metadata.deliverable: "result"` (the tracker queue sets it with
 `autoRun.codeField`). The audit prompt carries the work run's final answer, which
-is what a result-only task is verified on.
+is what a result-only task is verified on; the task itself is quoted there as the
+work under review, so its own reply instructions do not replace the verdict. When
+agent-pool refuses to start an audit (no slot, host under load), the board starts
+it again a minute later, up to 10 times per stay in the column.
 
 ## Merge conflict parks the card
 
