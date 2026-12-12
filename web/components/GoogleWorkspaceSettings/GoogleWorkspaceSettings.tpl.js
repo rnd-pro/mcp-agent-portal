@@ -68,6 +68,12 @@ export default html`
     <p class="note">{{permissionsNote}}</p>
   </form>
 
+  <section ${{'@hidden': '!approvalsText'}}>
+    <h4>{{approvalsTitle}}</h4>
+    <p class="note">{{approvalsText}}</p>
+    <p class="note">{{approvalsNote}}</p>
+  </section>
+
   <div class="message" ${{'@data-status': 'messageTone', '@hidden': '!message'}}>{{message}}</div>
 </sn-card>
 `;

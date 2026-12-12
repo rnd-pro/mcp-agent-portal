@@ -1,5 +1,6 @@
 import path from 'node:path';
 
+import { approvalResource, createApprovalLog, normalizeApprovals } from './approvals.js';
 import { createGoogleAccount } from './google-account.js';
 import { createMcpClient, WorkspaceMcpError } from './mcp-client.js';
 import { createServiceAccount } from './service-account.js';
@@ -77,6 +78,8 @@ function createAccount({ auth, dir, scopes, secrets, fetch, now }) {
  * @param {{ type?: string, vault?: import('../ops/vault-file.js').VaultFileSource }} [options.auth] `oauth`
  *   (default) or `{ type: 'service-account', vault: { project, path, command?, key? } }`
  * @param {'v1' | 'v1self'} [options.endpoint]
+ * @param {object} [options.approvals] saved answers to Google's approval prompts, per product and tool
+ *   (`{ sheets: { get_values: 'ALLOW_TOOL_ALWAYS' } }`); used with a service account only
  * @param {number} [options.dailyLimit]
  * @param {ReturnType<typeof createGoogleAccount> | ReturnType<typeof createServiceAccount>} [options.account]
  * @param {import('../ops/secret-store.js').SecretStore} [options.secrets] for the account (default: Keychain)
@@ -105,6 +108,12 @@ export function createWorkspaceService(options) {
       message: `Google ${product} MCP requests today: ${used} of ${limit}.`,
     }),
   });
+  // A person's own sign-in answers Google's prompts themselves; only the service account gets saved answers.
+  let approvals = account.method === 'service-account' ? normalizeApprovals(options.approvals) : {};
+  let approvalLog = createApprovalLog({
+    filePath: path.join(dir, 'approvals.json'),
+    now,
+  });
   let remotes = new Map();
   let toolLists = new Map();
   let lastError = null;
@@ -117,6 +126,16 @@ export function createWorkspaceService(options) {
         fetch: options.fetch,
         getAccessToken: tokenOptions => account.getAccessToken(tokenOptions),
         onRequest: () => usage.record(product, consumer),
+        approvalChoice: tool => approvals[product]?.[tool],
+        onApproval: ({ tool, choice, args }) => {
+          approvalLog.record({
+            product,
+            tool,
+            choice,
+            resource: choice === 'ALLOW_RESOURCE_ALWAYS' ? approvalResource(args) : null,
+          });
+          console.error(`[google-workspace] answered Google's approval prompt for ${product} ${tool}: ${choice}`);
+        },
       }));
     }
     return remotes.get(key);
@@ -188,6 +207,10 @@ export function createWorkspaceService(options) {
         missingScopes: missing,
         needsSignIn: accountStatus.method === 'oauth' && accountStatus.clientConfigured && (!accountStatus.signedIn || missing.length > 0 || lastError?.reason === 'token_refused'),
         lastError,
+        approvals: {
+          settings: approvals,
+          answered: approvalLog.list(),
+        },
         usage: usage.snapshot(),
         setupUrl: PERSONAL_MODE_SETUP_URL,
       };
