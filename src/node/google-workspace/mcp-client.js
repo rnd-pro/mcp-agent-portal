@@ -3,7 +3,7 @@ const PROTOCOL_VERSION = '2025-06-18';
 export class WorkspaceMcpError extends Error {
   /**
    * @param {string} code `google_auth_required` (token refused), `scope_missing`, `quota_exceeded`,
-   *   `tool_error`, `mcp_error`, `permission_denied`
+   *   `tool_error`, `mcp_error`, `permission_denied`, `confirmation_required`
    * @param {string} message
    * @param {{ retryAfterMs?: number, reason?: string }} [extra]
    */
@@ -73,6 +73,19 @@ function errorText(body) {
 }
 
 /**
+ * Whether a refused request's body is the Workspace servers' "user confirmation required" error (JSON-RPC
+ * -32021 asking for the form elicitation capability).
+ * @param {string} body
+ */
+function confirmationRequired(body) {
+  try {
+    return JSON.parse(body)?.error?.code === -32021;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * A programmatic client for one remote MCP server over Streamable HTTP with an OAuth bearer token (no LLM in
  * the loop). A refused token is refreshed and retried once; HTTP 429 becomes `quota_exceeded` with the
  * server's Retry-After; `onRequest` sees every request for metering.
@@ -125,6 +138,9 @@ export function createMcpClient(options) {
       if (!expectAnswer) return null;
       if (!response.ok) {
         let body = await response.text().catch(() => '');
+        if (confirmationRequired(body)) {
+          throw new WorkspaceMcpError('confirmation_required', `Google requires a person to confirm ${message.params?.name ?? message.method} (form elicitation), which this programmatic client cannot answer. Under the default policy this applies to files owned by another account.`);
+        }
         throw new WorkspaceMcpError(response.status === 403 ? 'permission_denied' : 'mcp_error', `MCP request ${message.method} failed (${response.status}): ${errorText(body).slice(0, 300)}`);
       }
       let answer = await readRpcResponse(response, message.id);

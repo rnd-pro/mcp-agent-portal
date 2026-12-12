@@ -148,6 +148,48 @@ describe('workspace MCP client', () => {
       retryAfterMs: 30_000,
     });
   });
+
+  it('names a call that Google holds for a person\'s confirmation', async () => {
+    let mcp = createMcpClient({
+      url: workspaceServerUrl('sheets'),
+      getAccessToken: async () => 'token',
+      fetch: async (url, init) => {
+        let message = JSON.parse(init.body);
+        if (message.method !== 'tools/call') {
+          return Response.json({
+            jsonrpc: '2.0',
+            id: message.id,
+            result: {},
+          });
+        }
+        return Response.json({
+          jsonrpc: '2.0',
+          id: message.id,
+          error: {
+            code: -32021,
+            data: {
+              requiredCapabilities: {
+                elicitation: {
+                  form: {},
+                },
+              },
+            },
+            message: 'Action could not be completed. This action requires user confirmation, which this client does not support.',
+          },
+        }, {
+          status: 400,
+        });
+      },
+    });
+
+    await assert.rejects(mcp.callTool('get_values', {
+      spreadsheetId: SPREADSHEET_ID,
+      range: '\'Tasks\'',
+    }), {
+      code: 'confirmation_required',
+      message: /confirm get_values/,
+    });
+  });
 });
 
 describe('workspace usage meter', () => {
