@@ -1638,11 +1638,11 @@ describe('workflow runtime reconcile auto-advance + on_enter drive', () => {
     assert.ok(events.some(e => e.toColumnId === 'done'), 'commit-publish → done recorded');
   });
 
-  it('proof-contract: an empty working tree at publish is HELD as needs_audit, never auto-closed', async () => {
+  it('an audited card with an empty working tree closes on its verified result, without commit or publication', async () => {
     service.updateWorkflowBoard(
       { mode: 'autonomous', automation: { publishMode: 'after_audit' } }, { gatedBy: 'board.control' },
     );
-    // A clean repo (no uncommitted diff): the publish probe finds nothing to ship.
+    // A clean repo (no uncommitted diff): a result-only task has nothing to commit or publish.
     let cardId = plantAuditedCard('aud-empty', 'completed', { cwd: makeGitRepo('empty', { dirtyPaths: [] }) });
 
     let result = await service.reconcileWorkflowRuntimeTasks(
@@ -1650,11 +1650,10 @@ describe('workflow runtime reconcile auto-advance + on_enter drive', () => {
     );
 
     let card = service.getCard(cardId);
-    assert.equal(card.columnId, 'commit-publish', 'no diff to ship: the card never auto-closes');
-    assert.equal(card.recoveryFlags.includes('needs_audit'), true, 'held for re-audit, not silently closed');
+    assert.equal(card.columnId, 'done', 'the passed audit closes the card; there is nothing to publish');
     let checks = sg.get(`workflowChecks/${cardId}`)?.checks ?? {};
     assert.equal(checkPassed(checks.cleanDiff), false, 'no clean-diff pass is fabricated without a diff');
-    assert.equal(result.releaseTail.closed.includes(cardId), false, 'the card is not reported closed');
+    assert.equal(result.releaseTail.closed.includes(cardId), true);
   });
 
   it('proof-contract: a hygiene offender in the worktree at publish HOLDS the card, never auto-closes', async () => {

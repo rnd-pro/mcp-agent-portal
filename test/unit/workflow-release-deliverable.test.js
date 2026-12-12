@@ -1,0 +1,362 @@
+import { afterEach, beforeEach, describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+import { DEFAULT_WORKFLOW_BOARD_ID } from '../../src/iso/workflow-board.js';
+import { StateGraph } from '../../src/node/state-graph.js';
+import { createWorkflowBoardService } from '../../src/node/workflow-board-service.js';
+import { humanPrincipal } from '../../src/node/server/principal.js';
+
+// The autonomous release tail after a passed audit: a card without code changes closes on its verified
+// result, a card with code changes keeps the commit/publish stage.
+describe('release tail follows the deliverable', () => {
+  let tmpDir;
+  let sg;
+  let now;
+  let idSeq;
+  let calls;
+  let service;
+
+  function createService({ gate, ahead = 0 }) {
+    calls = [];
+    service = createWorkflowBoardService({
+      stateGraph: sg,
+      now: () => now++,
+      makeId: prefix => `${prefix}-${++idSeq}`,
+      projectRoot: tmpDir,
+      proxyManager: {
+        requestFromChild: async () => ({
+          content: [
+            {
+              type: 'text',
+              text: 'ok',
+            },
+          ],
+        }),
+        chatWsServer: {
+          taskChatMap: new Map(),
+        },
+      },
+      defaultPrincipal: humanPrincipal({
+        transport: {
+          channel: 'loopback',
+        },
+        label: 'local-human',
+      }),
+      worktreeOps: {
+        isGitRepo: async () => true,
+        provisionWorktree: async () => ({
+          ok: false,
+        }),
+        commitWorktree: async ({ worktreePath }) => {
+          calls.push(`commit ${worktreePath}`);
+          return {
+            ok: true,
+            committed: true,
+          };
+        },
+        mergeWorktree: async ({ branch }) => {
+          calls.push(`merge ${branch}`);
+          return {
+            ok: true,
+            merged: true,
+          };
+        },
+        removeWorktree: async ({ worktreePath }) => {
+          calls.push(`remove ${worktreePath}`);
+          return {
+            ok: true,
+          };
+        },
+        reapOrphanWorktrees: async () => [],
+        branchAheadOfBase: async () => ({
+          ok: true,
+          count: ahead,
+        }),
+      },
+      probeReleaseGate: () => gate,
+      probeReleaseTests: async () => {
+        calls.push('tests');
+        return {
+          available: false,
+        };
+      },
+    });
+    service.updateWorkflowBoard({
+      mode: 'autonomous',
+      automation: {
+        publishMode: 'after_audit',
+      },
+    }, {
+      gatedBy: 'board.control',
+    });
+  }
+
+  // A card in quality-audit whose audit an independent reviewer signed (with `releaseFloor`, also the
+  // clean-diff and hygiene floor of the publish stage), with its finished audit run.
+  function plantAuditedCard(id, { worktree = false, deliverable, releaseFloor = false } = {}) {
+    service.createOrUpdateCard({
+      id,
+      title: `Card ${id}`,
+      body: 'Work item.',
+      columnId: 'in-progress',
+      projectId: 'agent-portal',
+      domain: 'backend',
+      owner: 'orchestrator',
+      acceptanceCriteria: [
+        'Done',
+      ],
+      actor: 'test',
+      ...(deliverable ? {
+        metadata: {
+          deliverable,
+        },
+      } : {}),
+    });
+    let reviewer = humanPrincipal({
+      id: 'code-reviewer',
+      label: 'code-reviewer',
+    });
+    service.createOrUpdateCard({
+      cardId: id,
+      checks: {
+        audit: 'passed',
+        ...(releaseFloor ? {
+          cleanDiff: 'passed',
+          hygiene: 'passed',
+        } : {}),
+      },
+    }, reviewer);
+    let card = service.getCard(id);
+    let metadata = {
+      ...card.metadata,
+      ...(worktree ? {
+        worktree: {
+          path: `/wt/${id}`,
+          branch: `agent-portal/${id}`,
+          baseRef: 'main',
+          repoRoot: tmpDir,
+        },
+      } : {}),
+    };
+    sg.commit([
+      {
+        op: 'set',
+        path: `workflowCards/${id}`,
+        value: {
+          ...card,
+          columnId: 'quality-audit',
+          lifecycle: 'idle',
+          metadata,
+        },
+      },
+      {
+        op: 'set',
+        path: `workflowRuns/run-${id}`,
+        value: {
+          schema: 'workflow-run/v1',
+          id: `run-${id}`,
+          boardId: DEFAULT_WORKFLOW_BOARD_ID,
+          cardId: id,
+          status: 'completed',
+          taskIds: [
+            `task-${id}`,
+          ],
+          startedAt: 900,
+          updatedAt: 950,
+          completedAt: 950,
+          leaseOwner: 'code-reviewer',
+        },
+      },
+    ], 'test:plant-audited');
+  }
+
+  function drive() {
+    return service.reconcileWorkflowRuntimeTasks({
+      boardId: DEFAULT_WORKFLOW_BOARD_ID,
+    }, new Map(), {
+      drive: true,
+    });
+  }
+
+  beforeEach(() => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'release-deliverable-'));
+    sg = new StateGraph({
+      snapshotPath: path.join(tmpDir, 'state.json'),
+      walPath: path.join(tmpDir, 'state.wal'),
+      chatsDir: path.join(tmpDir, 'chats'),
+    });
+    now = 1000;
+    idSeq = 0;
+  });
+
+  afterEach(async () => {
+    await sg.flushChatWrites();
+    sg.flush();
+    fs.rmSync(tmpDir, {
+      recursive: true,
+      force: true,
+    });
+  });
+
+  it('closes an audited card without changes, skipping tests, commit and publication', async () => {
+    createService({
+      gate: {
+        available: true,
+        hasDiff: false,
+        hygiene: true,
+      },
+    });
+    plantAuditedCard('no-code', {
+      worktree: true,
+    });
+
+    let result = await drive();
+
+    assert.equal(service.getCard('no-code').columnId, 'done');
+    assert.equal(service.getCard('no-code').metadata.worktree, undefined);
+    assert.deepEqual(calls, [
+      'remove /wt/no-code',
+    ]);
+    assert.ok(result.releaseTail.closed.includes('no-code'));
+  });
+
+  it('keeps commit and publication for commits on the card branch', async () => {
+    createService({
+      gate: {
+        available: true,
+        hasDiff: false,
+        hygiene: true,
+      },
+      ahead: 1,
+    });
+    plantAuditedCard('committed', {
+      worktree: true,
+      releaseFloor: true,
+    });
+
+    await drive();
+
+    assert.equal(service.getCard('committed').columnId, 'done');
+    assert.deepEqual(calls, [
+      'tests',
+      'commit /wt/committed',
+      'merge agent-portal/committed',
+      'remove /wt/committed',
+    ]);
+  });
+
+  it('closes a declared result-only card outside Git and holds an undeclared one at publication', async () => {
+    createService({
+      gate: {
+        available: false,
+        reason: 'not a git work tree',
+      },
+    });
+    plantAuditedCard('result-only', {
+      deliverable: 'result',
+    });
+    plantAuditedCard('undeclared');
+
+    await drive();
+
+    assert.equal(service.getCard('result-only').columnId, 'done');
+    assert.equal(service.getCard('undeclared').columnId, 'commit-publish');
+  });
+
+  it('gives the auditor the result of the work run and keeps the task reply format out of the audit', async () => {
+    let delegated = [];
+    service = createWorkflowBoardService({
+      stateGraph: sg,
+      now: () => now++,
+      makeId: prefix => `${prefix}-${++idSeq}`,
+      projectRoot: tmpDir,
+      proxyManager: {
+        projectRoot: tmpDir,
+        requestFromChild: async (server, method, payload) => {
+          if (server === 'agent-pool' && payload.name === 'delegate_task') delegated.push(payload.arguments.prompt);
+          return {
+            content: [
+              {
+                type: 'text',
+                text: 'Started task 44444444-4444-4444-8444-444444444444',
+              },
+            ],
+          };
+        },
+        chatWsServer: {
+          taskChatMap: new Map(),
+        },
+      },
+      defaultPrincipal: humanPrincipal({
+        transport: {
+          channel: 'loopback',
+        },
+        label: 'local-human',
+      }),
+    });
+    let created = service.createOrUpdateCard({
+      title: 'Answer only',
+      body: 'Reply with exactly: E2E-NOOP-OK',
+      columnId: 'in-progress',
+      projectId: 'agent-portal',
+      domain: 'backend',
+      owner: 'code-reviewer',
+      acceptanceCriteria: [
+        'The reply is E2E-NOOP-OK',
+      ],
+      actor: 'test',
+    });
+    let chat = sg.createChat({
+      name: 'work run',
+    });
+    sg.appendChatMessage(chat.id, {
+      role: 'agent',
+      taskId: 'task-work',
+      text: 'E2E-NOOP-OK\nWORKFLOW_RESULT: completed',
+    });
+    sg.commit([
+      {
+        op: 'set',
+        path: 'tasks/task-work',
+        value: {
+          chatId: chat.id,
+          status: 'done',
+        },
+      },
+      {
+        op: 'set',
+        path: 'workflowRuns/run-work',
+        value: {
+          schema: 'workflow-run/v1',
+          id: 'run-work',
+          boardId: DEFAULT_WORKFLOW_BOARD_ID,
+          cardId: created.card.id,
+          status: 'completed',
+          taskIds: [
+            'task-work',
+          ],
+          startedAt: 500,
+          updatedAt: 600,
+          completedAt: 600,
+          leaseOwner: 'orchestrator',
+        },
+      },
+    ], 'test:work-run');
+
+    await service.requestWorkflowTransition({
+      cardId: created.card.id,
+      fromColumnId: 'in-progress',
+      toColumnId: 'quality-audit',
+      expectedVersion: created.card.version,
+      actor: 'human',
+      reason: 'ready for audit',
+    });
+
+    assert.equal(delegated.length, 1);
+    assert.match(delegated[0], /do not perform it again/);
+    assert.match(delegated[0], /Result under review[^]*<<<\nE2E-NOOP-OK\nWORKFLOW_RESULT: completed\n>>>/);
+  });
+});

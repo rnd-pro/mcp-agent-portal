@@ -222,6 +222,44 @@ describe('tracker queue on the workflow board', () => {
     assert.equal(delegated[0].agent_slug, 'orchestrator');
   });
 
+  it('marks automatic tasks without a code target as result-only cards', async () => {
+    let dispatcher = createBoardDispatcher({
+      service,
+      sourceId: 'memory:test',
+      autoRun: {
+        statuses: [
+          'New',
+        ],
+        codeField: 'Repo',
+      },
+    });
+
+    for (let [taskId, repo] of [
+      [
+        'OPS-13',
+        '',
+      ],
+      [
+        'OPS-14',
+        'rnd-pro/agent-portal',
+      ],
+    ]) {
+      await dispatcher.start({
+        taskId,
+        title: taskId,
+        description: '',
+        status: 'In progress',
+        claimedStatus: 'New',
+        fields: {
+          Repo: repo,
+        },
+      });
+    }
+
+    assert.equal(service.getCard('tracker-ops-13').metadata.deliverable, 'result');
+    assert.equal(service.getCard('tracker-ops-14').metadata.deliverable, 'code');
+  });
+
   it('runs as a portal plugin that polls its configured source', async () => {
     let previousStateDir = process.env.PORTAL_STATE_DIR;
     process.env.PORTAL_STATE_DIR = path.join(tmpDir, 'portal');

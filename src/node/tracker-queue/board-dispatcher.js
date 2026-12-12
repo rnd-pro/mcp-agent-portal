@@ -19,6 +19,8 @@ function cardIdFor(taskId) {
  * @property {string[]} [acceptanceCriteria] default: one criterion naming the task title
  * @property {string} [provider] runtime route of the runs (Agent Pool provider, e.g. `claude`)
  * @property {string} [model] explicit model id of the runs
+ * @property {string} [codeField] row field naming the code target of a task (for example `Repo`): a task with
+ *   it empty is result-only, so the board closes it on its verified result without a commit or publication
  */
 
 function orchestrateColumnId(board) {
@@ -74,6 +76,7 @@ export function createBoardDispatcher(options) {
       ],
       ...(autoRun.provider ? { provider: autoRun.provider } : {}),
       ...(autoRun.model ? { model: autoRun.model } : {}),
+      ...(autoRun.codeField ? { deliverable: String(task.fields?.[autoRun.codeField] ?? '').trim() ? 'code' : 'result' } : {}),
     };
   }
 
@@ -96,7 +99,7 @@ export function createBoardDispatcher(options) {
           sessionId: cardId,
         };
       }
-      let target = placement(task);
+      let { deliverable, ...target } = placement(task);
       let result = await service.createWorkItem({
         id: cardId,
         ...(boardId ? { boardId } : {}),
@@ -109,6 +112,7 @@ export function createBoardDispatcher(options) {
             taskId: task.taskId,
             rowKey: task.rowKey,
           },
+          ...(deliverable ? { deliverable } : {}),
         },
       }, context);
       if (result.ok === false) {

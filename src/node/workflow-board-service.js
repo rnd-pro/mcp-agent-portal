@@ -51,6 +51,7 @@ import {
 import { parseMarkdownFrontmatter } from './agents/frontmatter.js';
 import { prepareDelegateTaskCall } from './proxy/chat-delegate-routing.js';
 import {
+  branchAheadOfBase,
   cardWorktreeRoot,
   commitWorktree,
   isGitRepo,
@@ -76,6 +77,7 @@ const SERVICE_OWNED_CARD_METADATA = ['worktree', 'worktreeError', 'executedByAge
 const DEFAULT_EVENT_LIMIT = 50;
 const MAX_EVENT_LIMIT = 200;
 const COMPACT_CARD_LIMIT = 20;
+const REVIEWED_RESULT_LIMIT = 4000;
 const COMPACT_EVENT_LIMIT = 8;
 const DEFAULT_LEASE_TTL_MS = 30 * 60 * 1000;
 const DEFAULT_RUNTIME_HEARTBEAT_FRESHNESS_MS = 10 * 60 * 1000;
@@ -698,7 +700,7 @@ export function createWorkflowBoardService(opts = {}) {
     worktreeRoot = cardWorktreeRoot(projectRoot),
     // Worktree git ops seam — injectable so service-level tests stub the lifecycle instead of driving
     // real git. Production uses the real module against the project repo.
-    worktreeOps = { isGitRepo, provisionWorktree, commitWorktree, mergeWorktree, removeWorktree, reapOrphanWorktrees },
+    worktreeOps = { isGitRepo, provisionWorktree, commitWorktree, mergeWorktree, removeWorktree, reapOrphanWorktrees, branchAheadOfBase },
     // Specialty map that biases per-card stage-agent selection toward the best-fitting connected
     // agent. Data-driven and overridable so a host can extend the heuristics without forking the scorer.
     stageAgentSpecialties = DEFAULT_STAGE_AGENT_SPECIALTIES,
@@ -5568,6 +5570,25 @@ export function createWorkflowBoardService(opts = {}) {
     };
   }
 
+  // Whether an audited card has code to commit and publish. A result-only task (an answer, a check, a
+  // research note) ends at its verified result: no diff in its working tree and no commits on its own
+  // branch. A working directory outside Git proves nothing, so it counts as code unless the card declares
+  // `metadata.deliverable: 'result'`; an unreadable branch count also counts as code (fail-closed).
+  async function cardNeedsPublish(card) {
+    let probe = runReleaseGate(cardWorkingDir(card));
+    if (!probe.available) return textOrNull(card.metadata?.deliverable) !== 'result';
+    if (probe.hasDiff) return true;
+    let wt = cardWorktree(card);
+    if (!wt) return false;
+    if (!worktreeOps.branchAheadOfBase) return true;
+    let ahead = await worktreeOps.branchAheadOfBase({
+      repoRoot: wt.repoRoot ?? cardBaseRepo(card),
+      branch: wt.branch,
+      baseRef: wt.baseRef,
+    });
+    return !ahead.ok || ahead.count > 0;
+  }
+
   // The reject terminal: a `close` column flavored `closeKind: 'rejected'` — cancelled, rejected, and
   // reaped runtime-debris cards land here. Resolved by action+flavor so the board stays data-driven;
   // falls back to a close column distinct from the success terminal, then null when the board has none.
@@ -6099,9 +6120,12 @@ export function createWorkflowBoardService(opts = {}) {
             // resets its checks and re-verifies); a verified absence of a test setup does not block. A
             // docs/prose-only changeset has nothing the suite could verify, so skip it rather than risk a
             // FALSE hold from the load-sensitive suite (the clean-diff + hygiene floor still gate it).
-            let testProbe = runChangesetTouchesCode(cardWorkingDir(latestCard))
+            // Stages follow the deliverable: a card without code changes has nothing for the suite to
+            // verify and nothing to commit or publish, so its verified result closes it (below).
+            let needsPublish = closeColumnId ? await cardNeedsPublish(latestCard) : true;
+            let testProbe = needsPublish && runChangesetTouchesCode(cardWorkingDir(latestCard))
               ? await runReleaseTests(cardWorkingDir(latestCard))
-              : { available: false, reason: 'changeset touches no code; unit gate not applicable' };
+              : { available: false, reason: needsPublish ? 'changeset touches no code; unit gate not applicable' : 'no code changes; unit gate not applicable' };
             // Expected-red may be ledgered ONLY by an independent auditor (AU21 composes with AU01): a
             // bare daemon self-sign cannot wave a red suite through.
             let expectedRedAllowance = expectedRedReleaseTestAllowance(latestCard, testProbe, {
@@ -6188,6 +6212,24 @@ export function createWorkflowBoardService(opts = {}) {
             }
             if (flags.has('needs_audit')) {
               latestCard = { ...latestCard, recoveryFlags: normalizeRecoveryFlags([...flags].filter(f => f !== 'needs_audit')) };
+            }
+            if (!needsPublish) {
+              let wt = cardWorktree(latestCard);
+              if (wt) {
+                await worktreeOps.removeWorktree({ repoRoot: wt.repoRoot ?? cardBaseRepo(latestCard), worktreePath: wt.path, branch: wt.branch });
+                latestCard = { ...latestCard, metadata: { ...asObject(latestCard.metadata) } };
+                delete latestCard.metadata.worktree;
+              }
+              let close = runtimeAdvanceCardOps(
+                board, latestCard, closeColumnId, principal, runtimeNow,
+                `Autonomous release tail: audit verdict PASS and no code changes to commit or publish, closing ${card.id} to ${closeColumnId}.`,
+                'autonomous_release',
+              );
+              cardOps.push(...close.ops);
+              latestCard = close.card;
+              closed.push(card.id);
+              commitCardOps(card.id, baseVersion, cardOps);
+              continue;
             }
             let advance = runtimeAdvanceCardOps(
               board, latestCard, publishColumnId, principal, runtimeNow,
@@ -6765,7 +6807,7 @@ export function createWorkflowBoardService(opts = {}) {
             let columnAction = textOrNull(
               (board.columns ?? []).find(column => column.id === latestCard.columnId)?.automation?.action,
             );
-            if (nextStatus === 'completed' && columnAction === 'execute') {
+            if (nextStatus === 'completed' && columnAction === 'execute' && textOrNull(latestCard.metadata?.deliverable) !== 'result') {
               let probe = runReleaseGate(cardWorkingDir(latestCard));
               if (probe.available && !probe.hasDiff) flags.add('needs_audit');
             }
@@ -7939,6 +7981,18 @@ export function createWorkflowBoardService(opts = {}) {
     return [...markers];
   }
 
+  // The final answer of the latest run that completed before the card entered its current column: for an
+  // audit, the result under review (a task without code changes leaves no diff to inspect).
+  function resultUnderReview(card) {
+    let enteredAt = Number(card.metadata?.enteredColumnAt);
+    let run = getRunsForCard(card.id)
+      .filter(item => item.status === 'completed' && Number(item.startedAt) < enteredAt)
+      .sort((a, b) => Number(a.completedAt ?? a.updatedAt ?? 0) - Number(b.completedAt ?? b.updatedAt ?? 0))
+      .at(-1);
+    let text = run ? workerFinalAnswerText(run, readStateGraphRuntimeTasks()) : null;
+    return text && text.length > REVIEWED_RESULT_LIMIT ? `${text.slice(0, REVIEWED_RESULT_LIMIT)}\n[truncated]` : text;
+  }
+
   function buildWorkItemPrompt(card, args = {}) {
     let criteria = card.acceptanceCriteria.length
       ? `\n\nAcceptance criteria:\n${card.acceptanceCriteria.map(item => `- ${item}`).join('\n')}`
@@ -7964,12 +8018,20 @@ export function createWorkflowBoardService(opts = {}) {
       : '';
     let preferredAgent = textOrNull(args.agent ?? args.agent_slug ?? card.assignedAgent);
     let isAudit = cardColumnAction(ensureBoard(card.boardId), card) === 'audit' || textOrNull(args.action) === 'audit';
+    let reviewedResult = isAudit ? resultUnderReview(card) : null;
     let auditBlock = isAudit
       ? [
         '',
         '',
         'Quality audit task:',
         '- This card is in the Quality Audit stage. Act as a reviewer, not an implementer.',
+        '- The description above is the task that was performed: do not perform it again, and its instructions on how to reply apply to that work, not to your audit report.',
+        ...(reviewedResult ? [
+          '- Result under review (the final answer of the work run; a task without code changes is verified on this result):',
+          '<<<',
+          reviewedResult,
+          '>>>',
+        ] : []),
         '- Verify the work against every acceptance criterion and run the hygiene/test checks relevant to the changed files.',
         '- Do not call `workflow_board update_item` or the CLI fallback to record your own audit verdict. Audit workers may lack board-write authority, and the autonomous gate reads your proof marker directly.',
         '- ALWAYS end your report with the explicit verdict marker on its own line, because that marker — not the bare run exit, and not a check you may lack rights to write — is what the autonomous gate reads to advance or rework the card: `COMPLETION_PROOF: PASS` when the work meets every acceptance criterion, or `COMPLETION_PROOF: FAIL` (with a one-line reason) when it does not.',
