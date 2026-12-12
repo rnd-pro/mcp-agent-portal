@@ -164,19 +164,23 @@ export function createFakeGoogle({ spreadsheetId, sheet, grid }) {
     return false;
   }
 
+  // Like the real server, get_values answers the values; get_spreadsheet and update_spreadsheet wrap the
+  // Sheets API response in `content`.
   /** @type {Record<string, (args: object) => object>} */
   let sheetsTools = {
     get_values: args => readValues(args.range),
     get_spreadsheet: () => ({
-      spreadsheetId,
-      sheets: [
-        {
-          properties: {
-            sheetId: SHEET_ID,
-            title: sheet,
+      content: {
+        spreadsheetId,
+        sheets: [
+          {
+            properties: {
+              sheetId: SHEET_ID,
+              title: sheet,
+            },
           },
-        },
-      ],
+        ],
+      },
     }),
     update_spreadsheet(args) {
       let cells = args.requests.map(({ updateCells }) => {
@@ -195,8 +199,10 @@ export function createFakeGoogle({ spreadsheetId, sheet, grid }) {
         value,
       })));
       return {
-        spreadsheetId,
-        replies: cells.map(() => ({})),
+        content: {
+          spreadsheetId,
+          replies: cells.map(() => ({})),
+        },
       };
     },
     update_values() {

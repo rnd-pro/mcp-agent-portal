@@ -47,13 +47,15 @@ export function createMcpSheetsTransport({ spreadsheetId, client, usage }) {
 
   async function sheetId(sheet) {
     if (!sheetIds.has(sheet)) {
-      let spreadsheet = await client.callTool('get_spreadsheet', {
+      let answer = await client.callTool('get_spreadsheet', {
         spreadsheetId,
         fields: [
           'sheets.properties.sheetId',
           'sheets.properties.title',
         ],
       });
+      // The server wraps the Sheets API response in `content`.
+      let spreadsheet = answer?.content ?? answer;
       for (let { properties } of spreadsheet?.sheets ?? []) sheetIds.set(properties.title, properties.sheetId ?? 0);
       if (!sheetIds.has(sheet)) throw new Error(`The spreadsheet has no "${sheet}" tab.`);
     }
