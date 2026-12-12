@@ -10,7 +10,7 @@ import { parseOAuthClient } from './oauth-client-config.js';
 import { IDENTITY_SCOPES } from './permissions.js';
 
 const AUTH_URI = 'https://accounts.google.com/o/oauth2/v2/auth';
-const TOKEN_URI = 'https://oauth2.googleapis.com/token';
+export const TOKEN_URI = 'https://oauth2.googleapis.com/token';
 const REVOKE_URI = 'https://oauth2.googleapis.com/revoke';
 const REFRESH_MARGIN_MS = 60_000;
 const CLIENT_SECRET_KEY = 'google-client-secret';
@@ -23,7 +23,8 @@ const PRIVATE_FILE = {
 export class GoogleAuthRequiredError extends Error {
   /**
    * @param {string} message
-   * @param {string} [reason] `no_client`, `signed_out`, `expired`
+   * @param {string} [reason] `no_client`, `signed_out`, `expired`, `token_refused`; with a service account
+   *   `vault_unavailable`, `key_invalid`, `key_refused`
    */
   constructor(message, reason = 'signed_out') {
     super(message);
@@ -34,14 +35,16 @@ export class GoogleAuthRequiredError extends Error {
 
 /**
  * @typedef {object} GoogleAccountStatus
+ * @property {'oauth' | 'service-account'} method how the installation authenticates to Google
  * @property {boolean} clientConfigured
  * @property {'desktop' | 'web' | null} clientType
  * @property {string | null} clientId
  * @property {boolean} signedIn a refresh token is stored
  * @property {string | null} account email the token acts as
  * @property {string[]} scopes granted scopes
- * @property {'keychain' | 'file'} secretStorage
+ * @property {'keychain' | 'file' | 'vault'} secretStorage
  * @property {string | null} lostReason why the last sign-in stopped working (`expired`), until the next sign-in
+ * @property {{ project: string, path: string }} [vault] where a service account's key is kept
  */
 
 /**
@@ -226,12 +229,15 @@ export function createGoogleAccount(options) {
   }
 
   return {
+    method: /** @type {const} */ ('oauth'),
+
     /** @returns {GoogleAccountStatus} */
     status() {
       let client = readJson(clientPath);
       let account = readAccount();
       let signedIn = Boolean(client && secrets.get(REFRESH_TOKEN_KEY));
       return {
+        method: 'oauth',
         clientConfigured: Boolean(client),
         clientType: client?.type ?? null,
         clientId: client?.clientId ?? null,

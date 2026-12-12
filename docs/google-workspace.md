@@ -1,6 +1,6 @@
 # Google Workspace
 
-The `google-workspace` plugin is the portal's one Google integration. It holds one Google sign-in per installation and reaches Google Sheets, Docs and Drive through Google's official Workspace MCP servers, for two consumers:
+The `google-workspace` plugin is the portal's one Google integration. It holds one Google identity per installation (your own OAuth sign-in, or a [service account from vault](#service-account-from-vault)) and reaches Google Sheets, Docs and Drive through Google's official Workspace MCP servers, for two consumers:
 
 - the task queue, which calls the servers programmatically (no model in the loop) to read and claim tracker rows;
 - agents, which see the servers' tools on the portal's MCP hub as `google_<product>_<tool>` (for example `google_sheets_get_values`).
@@ -16,6 +16,28 @@ The plugin is on by default; `"google-workspace": { "enabled": false }` in the s
 The client secret and the refresh token go to the macOS Keychain (an owner-only `secrets.json` on other systems, or with `PORTAL_SECRET_STORE=file`); the client ID, account and granted scopes live in `google-workspace/` of the backend's state folder (`PORTAL_STATE_DIR`). Nothing goes into the settings file. Delete the downloaded JSON once it is imported.
 
 From a terminal: `node scripts/google-workspace-auth.js status|import <client.json>|authorize|sign-out`, with `PORTAL_STATE_DIR` set to the backend's state folder.
+
+## Service account from vault
+
+Instead of a browser sign-in, the installation can act as a Google service account whose key file is kept encrypted in [rnd-pro/vault](https://github.com/rnd-pro/vault):
+
+```json
+"google-workspace": {
+  "auth": {
+    "type": "service-account",
+    "vault": { "project": "<vault project>", "path": "<key file>.json", "command": "vault", "key": "<key location>" }
+  }
+}
+```
+
+- `command`: the vault CLI (default `vault` on PATH; the desktop app does not see a login shell's PATH, so give a full path there). A path ending in `.js` (a checkout's `bin/vault.js`) runs with the portal's Node.js.
+- `key`: passed as `vault read --key`; without it the CLI uses `VAULT_KEY` or its saved key location.
+
+The plugin runs `vault read <project> <path>` when it starts and takes the key file from the pipe. The key stays in memory as a parsed private key for the life of the backend; nothing is written to disk, settings or logs. Access tokens come from Google's JWT bearer grant (RS256) for the scopes the permissions need and are minted again before they expire (one hour) or when the permissions change. Settings shows the service account's email and the vault project and path, and a Reconnect action that reads vault again; there is no client to import, no sign-out and no token to expire or revoke.
+
+Share each spreadsheet, document or folder with the service account's email (`client_email`) at the level the permissions need. The Workspace MCP servers also need their APIs (`sheetsmcp`, `docsmcp`, `drivemcp` `.googleapis.com`) enabled in the service account's own Google Cloud project: until then every MCP call answers HTTP 403 ("Sheets MCP API has not been used in project ... or it is disabled"), agents see no Google tools, and the task queue needs `access: "rest"`, which needs only the Sheets API.
+
+Loss: when vault cannot decrypt the key (`vault_unavailable`), the file is not a service-account key (`key_invalid`) or Google refuses the key (`key_refused`, a deleted or disabled key), the status reports the reason, the portal page shows the notice with a Reconnect action and the task queue raises one alert. The next token request reads vault again, so the queue recovers by itself once vault works; Reconnect does it at once.
 
 ## Permissions
 
@@ -42,4 +64,4 @@ When Google refuses the refresh token (expired or revoked) or the MCP servers re
 
 ## Routes
 
-Loopback requests from the portal's own pages only: `GET /api/google-workspace/status`, `POST /api/google-workspace/client` (`{ json }` or `{ clientId, clientSecret }`), `DELETE /api/google-workspace/client`, `POST /api/google-workspace/authorize`, `POST /api/google-workspace/sign-out`, `PUT /api/google-workspace/permissions` (`{ permissions }`, saved to the settings file).
+Loopback requests from the portal's own pages only: `GET /api/google-workspace/status`, `POST /api/google-workspace/client` (`{ json }` or `{ clientId, clientSecret }`), `DELETE /api/google-workspace/client`, `POST /api/google-workspace/authorize`, `POST /api/google-workspace/sign-out`, `PUT /api/google-workspace/permissions` (`{ permissions }`, saved to the settings file). With a service account, `authorize` reads vault again and answers once a token is minted (or with the reason it failed), and the client and sign-out routes answer 409.

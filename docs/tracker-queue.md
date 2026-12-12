@@ -85,7 +85,7 @@ Built in:
 
 ### Google sign-in
 
-The source uses the installation's [Google Workspace](google-workspace.md) sign-in (Settings > Google Workspace) with the task queue's permission for Sheets, which must be `write`. When the sign-in is lost (expired, revoked, or the client refused by the MCP servers), polls fail with `google_auth_required`: the first failed poll raises one alert through the notification plugins, and the portal page shows a persistent notice with a Re-authorize action. Nothing else changes: running tasks keep running, and what an agent does about a tracker it cannot reach follows its own instructions. Share the spreadsheet with the signed-in account as an editor.
+The source uses the installation's [Google Workspace](google-workspace.md) sign-in (Settings > Google Workspace) with the task queue's permission for Sheets, which must be `write`. When the sign-in is lost (expired, revoked, or the client refused by the MCP servers), polls fail with `google_auth_required`: the first failed poll raises one alert through the notification plugins, and the portal page shows a persistent notice with a Re-authorize action. Nothing else changes: running tasks keep running, and what an agent does about a tracker it cannot reach follows its own instructions. Share the spreadsheet with the signed-in account (or the service account's email) as an editor.
 
 ## Claims
 

@@ -6,7 +6,8 @@ const POLL_INTERVAL_MS = 60_000;
 
 /**
  * @typedef {object} GoogleAuthNoticeStatus
- * @property {boolean} [authorizing] a browser sign-in is open
+ * @property {'oauth' | 'service-account'} [method] a service account reconnects without a browser
+ * @property {boolean} [authorizing] a browser sign-in is open, or a service account is reconnecting
  * @property {string | null} [lostReason] the sign-in stopped working (expired, revoked)
  * @property {{ reason?: string | null } | null} [lastError] Google refused the token or a scope
  * @property {{ authRequired?: object | null }} [queue] the task queue lost its access
@@ -49,6 +50,7 @@ export function installGoogleAuthNotice(options) {
   } = options;
   let toast = null;
   let timer = null;
+  let serviceAccount = false;
 
   function setMessage(text, busy) {
     toast.querySelector('span').textContent = text;
@@ -56,7 +58,7 @@ export function installGoogleAuthNotice(options) {
   }
 
   async function reauthorize() {
-    setMessage(t('googleAuth.authorizing'), true);
+    setMessage(t(serviceAccount ? 'googleAuth.reconnecting' : 'googleAuth.authorizing'), true);
     try {
       let response = await fetchImpl(AUTHORIZE_URL, {
         method: 'POST',
@@ -67,7 +69,10 @@ export function installGoogleAuthNotice(options) {
       setMessage(t('googleAuth.failed', {
         error: error.message,
       }), false);
+      return;
     }
+    // A service account reconnects within the request; show the outcome now instead of at the next poll.
+    if (serviceAccount) await check();
   }
 
   function render(state) {
@@ -80,12 +85,12 @@ export function installGoogleAuthNotice(options) {
       toast = showToast({
         variant: 'warning',
         duration: 0,
-        content: `<span></span> <button type="button">${escapeHtml(t('googleAuth.reauthorize'))}</button>`,
+        content: `<span></span> <button type="button">${escapeHtml(t(serviceAccount ? 'googleAuth.reconnect' : 'googleAuth.reauthorize'))}</button>`,
       });
       toast.querySelector('button').addEventListener('click', reauthorize);
     }
-    if (state === 'authorizing') setMessage(t('googleAuth.authorizing'), true);
-    else setMessage(t('googleAuth.required'), false);
+    if (state === 'authorizing') setMessage(t(serviceAccount ? 'googleAuth.reconnecting' : 'googleAuth.authorizing'), true);
+    else setMessage(t(serviceAccount ? 'googleAuth.serviceAccountRequired' : 'googleAuth.required'), false);
   }
 
   function stop() {
@@ -105,7 +110,9 @@ export function installGoogleAuthNotice(options) {
       return;
     }
     if (!response.ok) return;
-    render(googleAuthNoticeState(await response.json()));
+    let status = await response.json();
+    serviceAccount = status?.method === 'service-account';
+    render(googleAuthNoticeState(status));
   }
 
   timer = setInterval(check, intervalMs);

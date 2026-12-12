@@ -59,6 +59,20 @@ export function toolResultValue(result) {
 }
 
 /**
+ * The readable part of a refused request's body: the Workspace servers answer an HTTP error (such as an API not
+ * enabled in the token's project) with a JSON-RPC tool result whose text says why.
+ * @param {string} body
+ */
+function errorText(body) {
+  try {
+    let text = JSON.parse(body)?.result?.content?.find(item => item.type === 'text')?.text;
+    return typeof text === 'string' ? text : body;
+  } catch {
+    return body;
+  }
+}
+
+/**
  * A programmatic client for one remote MCP server over Streamable HTTP with an OAuth bearer token (no LLM in
  * the loop). A refused token is refreshed and retried once; HTTP 429 becomes `quota_exceeded` with the
  * server's Retry-After; `onRequest` sees every request for metering.
@@ -111,7 +125,7 @@ export function createMcpClient(options) {
       if (!expectAnswer) return null;
       if (!response.ok) {
         let body = await response.text().catch(() => '');
-        throw new WorkspaceMcpError(response.status === 403 ? 'permission_denied' : 'mcp_error', `MCP request ${message.method} failed (${response.status}): ${body.slice(0, 300)}`);
+        throw new WorkspaceMcpError(response.status === 403 ? 'permission_denied' : 'mcp_error', `MCP request ${message.method} failed (${response.status}): ${errorText(body).slice(0, 300)}`);
       }
       let answer = await readRpcResponse(response, message.id);
       if (answer.error) throw new WorkspaceMcpError('mcp_error', `MCP ${message.method} failed: ${answer.error.message}`);
