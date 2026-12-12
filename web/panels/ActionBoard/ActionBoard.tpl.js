@@ -17,10 +17,10 @@ export default`
   <div class="ab-main">
     <section class="ab-workspace" aria-label="Operations activity">
       <div class="ab-stats">
-        <sn-metric variant="stacked"><span slot="label">Tool calls</span><span slot="value" bind="textContent: fwTotal">Loading</span></sn-metric>
-        <sn-metric variant="stacked"><span slot="label">Avg latency</span><span slot="value"><span bind="textContent: fwDuration">Loading</span><span class="ab-stat-unit" ref="durationUnit" hidden>ms</span></span></sn-metric>
-        <sn-metric variant="stacked" status="success"><span slot="label">Generated skills</span><span slot="value" bind="textContent: fwSkills">Loading</span></sn-metric>
-        <sn-metric variant="stacked"><span slot="label">Active events</span><span slot="value" bind="textContent: eventsCount">0</span></sn-metric>
+        <sn-metric process-inner-html="false" variant="stacked"><span slot="label">Tool calls</span><span slot="value" bind="textContent: fwTotal">Loading</span></sn-metric>
+        <sn-metric process-inner-html="false" variant="stacked"><span slot="label">Avg latency</span><span slot="value"><span bind="textContent: fwDuration">Loading</span><span class="ab-stat-unit" ref="durationUnit" hidden>ms</span></span></sn-metric>
+        <sn-metric process-inner-html="false" variant="stacked" status="success"><span slot="label">Generated skills</span><span slot="value" bind="textContent: fwSkills">Loading</span></sn-metric>
+        <sn-metric process-inner-html="false" variant="stacked"><span slot="label">Active events</span><span slot="value" bind="textContent: eventsCount">0</span></sn-metric>
       </div>
 
       <section class="ab-feed-panel">

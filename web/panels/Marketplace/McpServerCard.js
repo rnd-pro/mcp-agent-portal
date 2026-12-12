@@ -127,7 +127,7 @@ export class McpServerCard extends Symbiote {
 }
 
 McpServerCard.template = html`
-<sn-card>
+<sn-card process-inner-html="false">
   <div class="mp-card-header">
     <div class="mp-card-icon" ${{ 'style.background': 'gradient' }}>
       <span class="material-symbols-outlined" ${{ textContent: 'icon' }}></span>

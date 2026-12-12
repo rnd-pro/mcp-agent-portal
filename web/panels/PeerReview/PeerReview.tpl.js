@@ -1,5 +1,5 @@
 export default `
-<sn-list-detail-shell
+<sn-list-detail-shell process-inner-html="false"
   has-detail
   sidebar-title="Peer Review"
   sidebar-icon="forum"

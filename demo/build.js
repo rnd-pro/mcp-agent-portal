@@ -113,6 +113,15 @@ let symbioteCount = copyDir(
 );
 console.log(`    @symbiotejs/symbiote: ${symbioteCount} files`);
 
+// robla — symbiote-ui dependency (npm package; symbiote-ui/ui re-exports robla/lesson)
+let roblaDir = path.join(ROOT, 'node_modules', 'robla');
+let roblaCount = copyDir(
+  path.join(roblaDir, 'src'),
+  path.join(DIST, 'packages', 'robla', 'src'),
+  sourceFilter,
+);
+console.log(`    robla: ${roblaCount} files`);
+
 // ── Step 2: Copy web/ application source ─────────────────────────
 console.log('  → Copying web/ application');
 
@@ -248,6 +257,20 @@ function resolveSpecifier(spec, pkgName, pkgDir) {
   return null;
 }
 
+/**
+ * Resolve a specifier through the package.json `exports` map of an npm package.
+ * @param {string} spec
+ * @param {string} pkgName
+ * @param {string} pkgDir
+ */
+function resolvePackageExport(spec, pkgName, pkgDir) {
+  if (spec !== pkgName && !spec.startsWith(pkgName + '/')) return null;
+  let exportsMap = JSON.parse(fs.readFileSync(path.join(pkgDir, 'package.json'), 'utf-8')).exports || {};
+  let target = exportsMap[spec === pkgName ? '.' : `./${spec.slice(pkgName.length + 1)}`];
+  if (target && typeof target === 'object') target = target.import || target.default;
+  return typeof target === 'string' ? target.replace(/^\.\//, '') : null;
+}
+
 let imports = {
   // @symbiotejs/symbiote — core framework
   '@symbiotejs/symbiote': `${basePath}packages/@symbiotejs/symbiote/core/index.js`,
@@ -268,6 +291,12 @@ let autoCount = 0;
 
 for (let spec of allSpecs) {
   if (imports[spec]) continue; // already defined
+  let roblaPath = resolvePackageExport(spec, 'robla', roblaDir);
+  if (roblaPath) {
+    imports[spec] = `${basePath}packages/robla/${roblaPath}`;
+    autoCount++;
+    continue;
+  }
   let resolved = resolveSpecifier(spec, 'symbiote-ui', uiDir)
     || resolveSpecifier(spec, 'symbiote-engine', engineDir)
     || resolveSpecifier(spec, '@symbiotejs/symbiote', symbioteDir);

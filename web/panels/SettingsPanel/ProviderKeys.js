@@ -95,14 +95,14 @@ ProviderKey.template = html`
     <sn-badge ${{ '@variant': 'storedVariant', textContent: 'storedText' }}></sn-badge>
     <sn-badge ${{ '@variant': 'loadedVariant', textContent: 'loadedText' }}></sn-badge>
   </div>
-  <sn-description-list>
-    <sn-description-item label="Providers"><span ${{ textContent: 'providersText' }}></span></sn-description-item>
-    <sn-description-item label="Pools"><span ${{ textContent: 'poolsText' }}></span></sn-description-item>
-    <sn-description-item label="Env variable"><span ${{ textContent: 'envText' }}></span></sn-description-item>
+  <sn-description-list process-inner-html="false">
+    <sn-description-item process-inner-html="false" label="Providers"><span ${{ textContent: 'providersText' }}></span></sn-description-item>
+    <sn-description-item process-inner-html="false" label="Pools"><span ${{ textContent: 'poolsText' }}></span></sn-description-item>
+    <sn-description-item process-inner-html="false" label="Env variable"><span ${{ textContent: 'envText' }}></span></sn-description-item>
   </sn-description-list>
   <div class="pk-note" ${{ '@hidden': '!envNote', textContent: 'envNote' }}></div>
   <div class="pk-form" ${{ '@hidden': '!canStore' }}>
-    <sn-field variant="compact">
+    <sn-field process-inner-html="false" variant="compact">
       <span slot="label">New key</span>
       <input type="password" autocomplete="off" spellcheck="false" placeholder="Paste the provider API key" ${{ ref: 'keyInput', onkeydown: 'onKeyInput' }}>
     </sn-field>

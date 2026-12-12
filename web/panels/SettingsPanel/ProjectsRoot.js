@@ -103,7 +103,7 @@ export class ProjectsRoot extends Symbiote {
 
 ProjectsRoot.template = html`
   <div class="pr-form">
-    <sn-field variant="compact">
+    <sn-field process-inner-html="false" variant="compact">
       <span slot="label">Projects Root</span>
       <input type="text" spellcheck="false" placeholder="/path/to/projects" ${{ ref: 'rootInput', onkeydown: 'onRootKey' }}>
     </sn-field>

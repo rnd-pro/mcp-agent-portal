@@ -170,6 +170,9 @@ export function resolveStaticFileTarget(reqPath, options = {}) {
     if (vendorName === 'symbiote') {
       return path.join(rootDir, 'node_modules', '@symbiotejs', 'symbiote', restPath);
     }
+    if (vendorName === 'robla') {
+      return path.join(rootDir, 'node_modules', 'robla', restPath);
+    }
     return null;
   }
   if (isoMatch) {

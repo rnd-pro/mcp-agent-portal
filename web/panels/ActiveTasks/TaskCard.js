@@ -24,7 +24,7 @@ export class TaskCard extends Symbiote {
 }
 
 TaskCard.template = html`
-<sn-card>
+<sn-card process-inner-html="false">
   <div class="task-card-head">
     <div class="task-card-id" ${{ textContent: 'shortId', title: 'id' }}></div>
     <sn-badge ${{ textContent: 'status', '@variant': 'badgeVariant' }}></sn-badge>
