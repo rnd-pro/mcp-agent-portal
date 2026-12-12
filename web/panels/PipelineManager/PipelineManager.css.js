@@ -3,10 +3,10 @@ export default `
 pg-pipeline-mgr {
   display: block;
   height: 100%;
-}
 
-sn-list-detail-shell {
-  height: 100%;
+  sn-list-detail-shell {
+    height: 100%;
+  }
 }
 
 .pm-detail {

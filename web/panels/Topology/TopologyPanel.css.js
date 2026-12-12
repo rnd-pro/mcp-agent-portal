@@ -3,6 +3,10 @@ export default /*css*/ `
 topology-panel {
   display: block;
   height: 100%;
+
+  sn-data-table {
+    margin-top: 20px;
+  }
 }
 
 .topo-main {
@@ -36,9 +40,5 @@ topology-panel {
   color: var(--sn-sys-on-surface-dim);
   font-size: 12px;
   line-height: 1.5;
-}
-
-sn-data-table {
-  margin-top: 20px;
 }
 `;

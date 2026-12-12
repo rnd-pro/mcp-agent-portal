@@ -14,7 +14,7 @@ export default `
   }
   .pg-ctx-outline { padding: 0; }
   .pg-ctx-body { padding: 8px; }
-  sn-empty-state {
+  pg-ctx-panel sn-empty-state {
     padding: var(--sn-space-6);
     font-style: italic;
   }

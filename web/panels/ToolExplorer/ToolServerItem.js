@@ -44,13 +44,14 @@ ToolServerItem.rootStyles = `
 :host,
 te-server-item {
   display: block;
-}
-sn-list-item {
-  --sn-icon-font: 'Material Symbols Outlined';
-  --sn-list-item-radius: 0;
-  --sn-list-item-padding: 10px 14px;
-  --sn-list-item-label-size: 13px;
-  --sn-list-item-description-size: 11px;
+
+  sn-list-item {
+    --sn-icon-font: 'Material Symbols Outlined';
+    --sn-list-item-radius: 0;
+    --sn-list-item-padding: 10px 14px;
+    --sn-list-item-label-size: 13px;
+    --sn-list-item-description-size: 11px;
+  }
 }
 :host([active]) sn-list-item,
 te-server-item[active] sn-list-item {

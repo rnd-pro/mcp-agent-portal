@@ -40,12 +40,13 @@ PipelineItem.rootStyles = `
 :host,
 pm-pipeline-item {
   display: block;
-}
-sn-list-item {
-  --sn-icon-font: 'Material Symbols Outlined';
-  --sn-list-item-radius: 0;
-  --sn-list-item-padding: 10px 14px;
-  --sn-list-item-label-size: 13px;
+
+  sn-list-item {
+    --sn-icon-font: 'Material Symbols Outlined';
+    --sn-list-item-radius: 0;
+    --sn-list-item-padding: 10px 14px;
+    --sn-list-item-label-size: 13px;
+  }
 }
 :host([active]) sn-list-item,
 pm-pipeline-item[active] sn-list-item  {
