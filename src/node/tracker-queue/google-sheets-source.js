@@ -12,7 +12,7 @@ const GOOGLE_WORKSPACE_SERVICE = 'googleWorkspace';
  * @property {string} sheet tab name
  * @property {number} [headerRow] row of the column headers (default 1); task rows follow it
  * @property {'mcp' | 'rest'} [access] the official Sheets MCP server (metered daily quota) or the Sheets REST API;
- *   both use the Google Workspace plugin's sign-in. Default `rest` until the MCP access is verified.
+ *   both use the Google Workspace plugin's sign-in. Default `rest`, which keeps the MCP daily quota for agents.
  */
 
 function columnNumber(letters) {

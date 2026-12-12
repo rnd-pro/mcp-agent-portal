@@ -109,8 +109,8 @@ export function createMcpSheetsTransport({ spreadsheetId, client, usage }) {
 }
 
 /**
- * The Sheets REST API with the Google Workspace account's token: the queue's access until the MCP access is
- * verified on a test sheet. Sheets REST has no daily cap (per-minute limits only).
+ * The Sheets REST API with the Google Workspace account's token: the queue's default access. Sheets REST has no
+ * daily cap (per-minute limits only), so the queue leaves the MCP servers' daily quota to agents.
  * @param {object} options
  * @param {string} options.spreadsheetId
  * @param {(options?: { forceRefresh?: boolean }) => Promise<string>} options.getAccessToken

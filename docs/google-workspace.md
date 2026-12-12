@@ -2,7 +2,7 @@
 
 The `google-workspace` plugin is the portal's one Google integration. It holds one Google identity per installation (your own OAuth sign-in, or a [service account from vault](#service-account-from-vault)) and reaches Google Sheets, Docs and Drive through Google's official Workspace MCP servers, for two consumers:
 
-- the task queue, which calls the servers programmatically (no model in the loop) to read and claim tracker rows;
+- the task queue, which reads and claims tracker rows programmatically (no model in the loop) with the same identity, over the Sheets REST API by default (see [`access`](tracker-queue.md#google-sheets): the MCP daily quota is left to agents);
 - agents, which see the servers' tools on the portal's MCP hub as `google_<product>_<tool>` (for example `google_sheets_get_values`).
 
 The plugin is on by default; `"google-workspace": { "enabled": false }` in the settings' `plugins` turns it off.
