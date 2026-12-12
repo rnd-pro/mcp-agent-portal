@@ -13,7 +13,7 @@ export class PipelineStep extends Symbiote {
 }
 
 PipelineStep.template = html`
-<sn-card>
+<sn-card process-inner-html="false">
   <div class="pm-step-title" slot="title">
     <span ${{ textContent: 'name' }}></span>
     <sn-badge variant="warning" ${{ textContent: 'triggerText', hidden: '!triggerText' }}></sn-badge>

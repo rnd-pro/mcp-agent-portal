@@ -11,6 +11,7 @@
     "build": "node scripts/build-web.js",
     "start": "node bin/mcp-agent-portal.js",
     "dev": "node index.js --dev",
+    "postinstall": "node scripts/link-submodule-packages.js",
     "prepack": "npm run build",
     "workflow:perf-harness": "node scripts/diagnostics/workflow-board-performance-harness.js",
     "workflow:browser-smoke": "node scripts/diagnostics/workflow-board-browser-smoke.js",
@@ -18,7 +19,7 @@
     "test:unit": "node --test --test-concurrency 4 --test-timeout 60000 test/unit/*.test.js",
     "test:integration": "node --test --test-timeout 60000 test/integration/*.test.js",
     "test": "npm run test:unit && npm run test:integration",
-    "submodules": "git submodule update --init --recursive"
+    "submodules": "git submodule update --init --recursive && node scripts/link-submodule-packages.js"
   },
   "keywords": [
     "mcp",
@@ -32,7 +33,8 @@
   "license": "MIT",
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.12.0",
-    "@symbiotejs/symbiote": "3.8.0-webmcp.2",
+    "@symbiotejs/symbiote": "3.11.5",
+    "robla": "0.1.0",
     "telegraf": "^4.16.3",
     "ws": "^8.21.0"
   },

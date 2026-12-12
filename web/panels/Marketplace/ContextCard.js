@@ -86,7 +86,7 @@ export class ContextCard extends Symbiote {
 }
 
 ContextCard.template = html`
-<sn-card>
+<sn-card process-inner-html="false">
   <div class="mp-card-header">
     <div class="mp-card-title">
       <span class="mp-card-icon">

@@ -1,7 +1,7 @@
 import { tPortal } from '../../common/localization.js';
 
 export default `
-  <graph-explorer-shell>
+  <graph-explorer-shell process-inner-html="false">
     <div slot="toolbar" class="graph-explorer-toolbar apg-toolbar">
       <sn-button class="graph-explorer-btn" data-action="fit" title="${tPortal('text.fitView')}">
         <span class="material-symbols-outlined">fit_screen</span>

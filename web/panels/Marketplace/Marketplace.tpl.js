@@ -16,14 +16,14 @@ export default html`
 
 <div class="mp-mode-section" ref="serversSection">
   <div class="mp-tabs" ref="tabBar">
-    <sn-button variant="primary" class="mp-tab active" data-tab="installed">Installed (<span ref="serverCountBadge">{{serverCount}}</span>)</sn-button>
+    <sn-button process-inner-html="false" variant="primary" class="mp-tab active" data-tab="installed">Installed (<span ref="serverCountBadge">{{serverCount}}</span>)</sn-button>
     <sn-button class="mp-tab" data-tab="catalog">Catalog</sn-button>
     <sn-button class="mp-tab" data-tab="custom">Custom</sn-button>
   </div>
 
   <div class="mp-search-bar" ref="searchBar">
     <span class="material-symbols-outlined mp-search-icon">search</span>
-    <sn-field class="mp-search-field">
+    <sn-field process-inner-html="false" class="mp-search-field">
       <input type="text" class="mp-search-input" placeholder="Search servers..." ref="searchInput" />
     </sn-field>
   </div>
@@ -42,22 +42,22 @@ export default html`
         <div class="mp-custom-title">Install Custom MCP Server</div>
         <p class="mp-form-desc">Add any MCP server by specifying its command and arguments.</p>
         
-        <sn-field>
+        <sn-field process-inner-html="false">
           <label>Name <span class="mp-required">*</span></label>
           <input type="text" ref="customName" placeholder="my-server" />
         </sn-field>
         
-        <sn-field>
+        <sn-field process-inner-html="false">
           <label>Command <span class="mp-required">*</span></label>
           <input type="text" ref="customCommand" placeholder="npx" />
         </sn-field>
         
-        <sn-field>
+        <sn-field process-inner-html="false">
           <label>Arguments <span class="mp-hint">(comma-separated)</span></label>
           <input type="text" ref="customArgs" placeholder="-y, @scope/mcp-server-name" />
         </sn-field>
 
-        <sn-field>
+        <sn-field process-inner-html="false">
           <label>Environment Variables <span class="mp-hint">(KEY=VALUE, one per line)</span></label>
           <textarea ref="customEnv" rows="3" placeholder="API_KEY=sk-xxx&#10;DEBUG=true"></textarea>
         </sn-field>

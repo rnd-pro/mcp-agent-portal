@@ -10,7 +10,7 @@ export class ToolCard extends Symbiote {
 }
 
 ToolCard.template = html`
-<sn-card>
+<sn-card process-inner-html="false">
   <div class="te-tool-name" ${{ textContent: 'name' }}></div>
   <div class="te-tool-desc" ${{ textContent: 'description' }}></div>
   <div>

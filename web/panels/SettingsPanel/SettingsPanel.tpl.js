@@ -1,5 +1,5 @@
 export default`
-<sn-card>
+<sn-card process-inner-html="false">
   <span slot="title">Actions</span>
   <div class="stg-actions">
     <sn-button ref="refreshBtn"><span class="material-symbols-outlined">refresh</span>Refresh</sn-button>
@@ -10,9 +10,9 @@ export default`
 <div ref="restartStatus" class="stg-status"></div>
 <div ref="providerAuthSummary" class="pm-auth-summary" hidden></div>
 
-<sn-card class="pg-language-settings" ref="languageCard">
+<sn-card process-inner-html="false" class="pg-language-settings" ref="languageCard">
   <span slot="title">Interface Language</span>
-  <sn-field variant="compact">
+  <sn-field process-inner-html="false" variant="compact">
     <span slot="label">Language Mode</span>
     <select ref="localeModeInput"></select>
   </sn-field>
@@ -20,79 +20,79 @@ export default`
   <div class="pg-language-status" ref="languageStatus"></div>
 </sn-card>
 
-<sn-card class="pg-voice-settings" ref="voiceCard">
+<sn-card process-inner-html="false" class="pg-voice-settings" ref="voiceCard">
   <span slot="title">Voice Input</span>
   <div class="pg-voice-group-title">Send recognized text</div>
   <div class="pg-voice-grid">
-    <sn-field variant="compact">
+    <sn-field process-inner-html="false" variant="compact">
       <span slot="label">English Command</span>
       <input type="text" ref="voiceSendCommandEnInput" placeholder="send">
     </sn-field>
-    <sn-field variant="compact">
+    <sn-field process-inner-html="false" variant="compact">
       <span slot="label">Russian Command</span>
       <input type="text" ref="voiceSendCommandRuInput" placeholder="отправить">
     </sn-field>
-    <sn-field variant="compact">
+    <sn-field process-inner-html="false" variant="compact">
       <span slot="label">Spanish Command</span>
       <input type="text" ref="voiceSendCommandEsInput" placeholder="enviar">
     </sn-field>
   </div>
   <div class="pg-voice-group-title">Start voice input</div>
   <div class="pg-voice-grid">
-    <sn-field variant="compact">
+    <sn-field process-inner-html="false" variant="compact">
       <span slot="label">English Start Command</span>
       <input type="text" ref="voiceWakeCommandEnInput" placeholder="Okay Agent">
     </sn-field>
-    <sn-field variant="compact">
+    <sn-field process-inner-html="false" variant="compact">
       <span slot="label">Russian Start Command</span>
       <input type="text" ref="voiceWakeCommandRuInput" placeholder="О'кей Агент">
     </sn-field>
-    <sn-field variant="compact">
+    <sn-field process-inner-html="false" variant="compact">
       <span slot="label">Spanish Start Command</span>
       <input type="text" ref="voiceWakeCommandEsInput" placeholder="Okey Agente">
     </sn-field>
   </div>
   <div class="pg-voice-group-title">Stop voice input</div>
   <div class="pg-voice-grid">
-    <sn-field variant="compact">
+    <sn-field process-inner-html="false" variant="compact">
       <span slot="label">English Command</span>
       <input type="text" ref="voiceCancelCommandEnInput" placeholder="cancel, stop">
     </sn-field>
-    <sn-field variant="compact">
+    <sn-field process-inner-html="false" variant="compact">
       <span slot="label">Russian Command</span>
       <input type="text" ref="voiceCancelCommandRuInput" placeholder="отмена, стоп">
     </sn-field>
-    <sn-field variant="compact">
+    <sn-field process-inner-html="false" variant="compact">
       <span slot="label">Spanish Command</span>
       <input type="text" ref="voiceCancelCommandEsInput" placeholder="cancelar, detener">
     </sn-field>
   </div>
   <div class="pg-voice-group-title">Clear recognized text</div>
   <div class="pg-voice-grid">
-    <sn-field variant="compact">
+    <sn-field process-inner-html="false" variant="compact">
       <span slot="label">English Command</span>
       <input type="text" ref="voiceDeleteCommandEnInput" placeholder="delete, clear">
     </sn-field>
-    <sn-field variant="compact">
+    <sn-field process-inner-html="false" variant="compact">
       <span slot="label">Russian Command</span>
       <input type="text" ref="voiceDeleteCommandRuInput" placeholder="удали, удалить, очистить">
     </sn-field>
-    <sn-field variant="compact">
+    <sn-field process-inner-html="false" variant="compact">
       <span slot="label">Spanish Command</span>
       <input type="text" ref="voiceDeleteCommandEsInput" placeholder="borra, eliminar">
     </sn-field>
   </div>
   <div class="pg-voice-group-title">Turn off listening</div>
   <div class="pg-voice-grid">
-    <sn-field variant="compact">
+    <sn-field process-inner-html="false" variant="compact">
       <span slot="label">English Command</span>
       <input type="text" ref="voiceOffCommandEnInput" placeholder="turn off">
     </sn-field>
-    <sn-field variant="compact">
+    <sn-field process-inner-html="false" variant="compact">
       <span slot="label">Russian Command</span>
       <input type="text" ref="voiceOffCommandRuInput" placeholder="выключи">
     </sn-field>
-    <sn-field variant="compact">
+    <sn-field process-inner-html="false" variant="compact">
       <span slot="label">Spanish Command</span>
       <input type="text" ref="voiceOffCommandEsInput" placeholder="apagar">
     </sn-field>
@@ -101,12 +101,12 @@ export default`
   <div class="pg-voice-note">In Auto language mode, the recording panel uses commands for the detected interface language.</div>
 </sn-card>
 
-<sn-card>
+<sn-card process-inner-html="false">
   <span slot="title">Backend</span>
   <div ref="backendCard"></div>
 </sn-card>
 
-<sn-card class="pg-network-settings" ref="networkCard">
+<sn-card process-inner-html="false" class="pg-network-settings" ref="networkCard">
   <span slot="title">Network Access</span>
   <label class="pg-settings-toggle">
     <input type="checkbox" ref="lanAccessInput">
@@ -117,24 +117,24 @@ export default`
   <div class="pg-network-approvals" ref="networkApprovals"></div>
 </sn-card>
 
-<sn-card variant="flat" class="stg-instance-section">
+<sn-card process-inner-html="false" variant="flat" class="stg-instance-section">
   <span slot="title">Active Instances</span>
   <div ref="instanceList"></div>
 </sn-card>
 
-<sn-card ref="lifecycleCard">
+<sn-card process-inner-html="false" ref="lifecycleCard">
   <span slot="title">Server Lifecycle</span>
-  <sn-metric ref="shutdownMetric"><span slot="label">Auto-shutdown</span><span slot="value" ref="shutdownTimer">—</span></sn-metric>
-  <sn-metric><span slot="label">Uptime</span><span slot="value" ref="uptimeVal">—</span></sn-metric>
+  <sn-metric process-inner-html="false" ref="shutdownMetric"><span slot="label">Auto-shutdown</span><span slot="value" ref="shutdownTimer">—</span></sn-metric>
+  <sn-metric process-inner-html="false"><span slot="label">Uptime</span><span slot="value" ref="uptimeVal">—</span></sn-metric>
 </sn-card>
 
-<sn-card class="stg-integrations" ref="integrationsCard">
+<sn-card process-inner-html="false" class="stg-integrations" ref="integrationsCard">
   <span slot="title">Integrations</span>
-  <sn-field variant="compact">
+  <sn-field process-inner-html="false" variant="compact">
     <span slot="label">Telegram Token</span>
     <input type="password" ref="telegramTokenInput" placeholder="123456:ABC-DEF...">
   </sn-field>
-  <sn-field variant="compact">
+  <sn-field process-inner-html="false" variant="compact">
     <span slot="label">Authorized Chat ID</span>
     <input type="text" ref="telegramChatIdInput" placeholder="-100123456789">
   </sn-field>
@@ -148,22 +148,22 @@ export default`
 
 <pg-google-workspace-settings></pg-google-workspace-settings>
 
-<sn-card class="pg-library-settings" ref="agentPortalCard">
+<sn-card process-inner-html="false" class="pg-library-settings" ref="agentPortalCard">
   <span slot="title">Agent Portal Libraries</span>
-  <sn-field variant="compact">
+  <sn-field process-inner-html="false" variant="compact">
     <span slot="label">Team Memory Root</span>
     <input type="text" ref="teamMemoryRootInput" placeholder="/path/to/team-memory">
   </sn-field>
   <div class="pg-library-note">Absolute path to the shared team-memory directory holding agents, skills, contexts, and workflows. Leave empty when team memory is not configured.</div>
-  <sn-field variant="compact">
+  <sn-field process-inner-html="false" variant="compact">
     <span slot="label">Open Library Path</span>
     <input type="text" ref="openLibraryPathInput" placeholder="/path/to/public-agent-portal-library">
   </sn-field>
-  <sn-field variant="compact">
+  <sn-field process-inner-html="false" variant="compact">
     <span slot="label">Team Library Repository</span>
     <input type="url" ref="teamLibraryRepoInput" placeholder="git@example.com:org/agent-portal-library.git">
   </sn-field>
-  <sn-field variant="compact">
+  <sn-field process-inner-html="false" variant="compact">
     <span slot="label">Team Library Branch</span>
     <input type="text" ref="teamLibraryBranchInput" placeholder="main">
   </sn-field>
@@ -175,7 +175,7 @@ export default`
   <pm-provider-keys></pm-provider-keys>
 </sn-card>
 
-<sn-card ref="modelsCard">
+<sn-card process-inner-html="false" ref="modelsCard">
   <span slot="title">Provider Models</span>
   <div class="pm-provider-tabs" ref="providerTabs"></div>
   <div class="pm-auth-status" ref="providerAuthStatus"></div>
@@ -187,7 +187,7 @@ export default`
   </div>
   
   <div class="pm-directory" ref="directoryEl">
-    <sn-field variant="compact" class="pm-search">
+    <sn-field process-inner-html="false" variant="compact" class="pm-search">
       <span class="material-symbols-outlined stg-search-icon">search</span>
       <input type="text" ref="searchInput" placeholder="Search models by name or ID...">
     </sn-field>
@@ -203,7 +203,7 @@ export default`
   </div>
 </sn-card>
 
-<sn-card class="stg-reset-section" ref="resetCard">
+<sn-card process-inner-html="false" class="stg-reset-section" ref="resetCard">
   <span slot="title">Reset / Clear Data</span>
   <div class="stg-reset-note">Clears all boards, cards, chats, goals, tasks and runtime state so the app looks freshly installed. Your settings are kept.</div>
   <label class="pg-settings-toggle">

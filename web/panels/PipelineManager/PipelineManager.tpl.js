@@ -2,7 +2,7 @@ import { html } from '@symbiotejs/symbiote';
 import { tPortal } from '../../common/localization.js';
 
 export default html`
-<sn-list-detail-shell
+<sn-list-detail-shell process-inner-html="false"
   sidebar-title="${tPortal('text.pipelines')}"
   sidebar-icon="schema"
   detail-title="${tPortal('text.pipeline')}"
@@ -33,6 +33,6 @@ export default html`
       <div class="pm-detail-desc">${tPortal('text.createPipelineDescription')}</div>
     </div>
   </div>
-  <sn-empty-state slot="detail-empty">{{mainEmptyText}}</sn-empty-state>
+  <sn-empty-state process-inner-html="false" slot="detail-empty">{{mainEmptyText}}</sn-empty-state>
 </sn-list-detail-shell>
 `;

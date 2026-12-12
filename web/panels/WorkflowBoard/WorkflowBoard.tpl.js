@@ -8,7 +8,7 @@ export default html`
 
   <section class="wb-controls">
     <div class="wb-control-meta">
-      <sn-badge ref="modeBadge" variant="info">{{modeLabel}}</sn-badge>
+      <sn-badge process-inner-html="false" ref="modeBadge" variant="info">{{modeLabel}}</sn-badge>
       <span ref="scopeLabel">{{scopeLabel}}</span>
       <span class="wb-board-readout" ref="boardReadout"></span>
       <sn-badge ref="trackerBadge" hidden></sn-badge>
@@ -106,7 +106,7 @@ export default html`
           </div>
           <div class="wb-board-history" ref="boardHistory"></div>
           <div class="wb-action-row">
-            <sn-button ref="saveBoardSettingsBtn" variant="primary">
+            <sn-button process-inner-html="false" ref="saveBoardSettingsBtn" variant="primary">
               <span class="material-symbols-outlined">save</span>
               <span ref="saveBoardLabel"></span>
             </sn-button>

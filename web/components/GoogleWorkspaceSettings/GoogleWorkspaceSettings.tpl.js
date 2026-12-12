@@ -10,7 +10,7 @@ function permissionSelect(consumer, product) {
 }
 
 export default html`
-<sn-card>
+<sn-card process-inner-html="false">
   <span slot="title">{{title}}</span>
   <p class="intro">{{intro}}</p>
   <div class="state" ${{'@data-status': 'stateTone'}}>{{stateText}}</div>
@@ -27,24 +27,24 @@ export default html`
       <input type="file" accept=".json,application/json" ${{onchange: 'onClientFile'}}>
     </label>
     <div class="paste">
-      <sn-field variant="compact">
+      <sn-field process-inner-html="false" variant="compact">
         <span slot="label">{{clientIdLabel}}</span>
         <input type="text" autocomplete="off" spellcheck="false" ref="clientIdInput" placeholder="1234-abc.apps.googleusercontent.com">
       </sn-field>
-      <sn-field variant="compact">
+      <sn-field process-inner-html="false" variant="compact">
         <span slot="label">{{clientSecretLabel}}</span>
         <input type="password" autocomplete="off" ref="clientSecretInput">
       </sn-field>
-      <sn-button ${{onclick: 'onClientPaste'}}>{{saveClient}}</sn-button>
+      <sn-button process-inner-html="false" ${{onclick: 'onClientPaste'}}>{{saveClient}}</sn-button>
     </div>
   </section>
 
   <section ${{'@hidden': '!hasClient'}}>
     <div class="client">{{clientText}}</div>
     <div class="actions">
-      <sn-button variant="primary" ${{onclick: 'onSignIn', '@disabled': 'authorizing'}}>{{signInLabel}}</sn-button>
-      <sn-button ${{onclick: 'onSignOut', '@hidden': '!signedIn'}}>{{signOut}}</sn-button>
-      <sn-button variant="danger" ${{onclick: 'onRemoveClient'}}>{{removeClient}}</sn-button>
+      <sn-button process-inner-html="false" variant="primary" ${{onclick: 'onSignIn', '@disabled': 'authorizing'}}>{{signInLabel}}</sn-button>
+      <sn-button process-inner-html="false" ${{onclick: 'onSignOut', '@hidden': '!signedIn'}}>{{signOut}}</sn-button>
+      <sn-button process-inner-html="false" variant="danger" ${{onclick: 'onRemoveClient'}}>{{removeClient}}</sn-button>
     </div>
     <a target="_blank" rel="noopener" ${{href: 'authorizeUrl', '@hidden': '!authorizeUrl'}}>{{openSignIn}}</a>
   </section>
