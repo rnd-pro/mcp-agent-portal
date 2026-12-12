@@ -9,16 +9,25 @@ import { fileURLToPath } from 'node:url';
 
 const scanScript = fileURLToPath(new URL('./fixtures/nested-binding-scan.js', import.meta.url));
 
+let scan = JSON.parse(execFileSync(process.execPath, [scanScript], {
+  encoding: 'utf8',
+  stdio: [
+    'ignore',
+    'pipe',
+    'ignore',
+  ],
+}));
+
 test('portal templates leave no host binding inside a nested custom element that owns it', () => {
-  let { scanned, findings } = JSON.parse(execFileSync(process.execPath, [scanScript], {
-    encoding: 'utf8',
-    stdio: [
-      'ignore',
-      'pipe',
-      'ignore',
-    ],
-  }));
-  assert.ok(scanned.includes('app-shell'), 'app-shell was scanned');
-  assert.ok(scanned.includes('pg-settings-panel'), 'pg-settings-panel was scanned');
-  assert.deepEqual(findings, []);
+  assert.ok(scan.scanned.includes('app-shell'), 'app-shell was scanned');
+  assert.ok(scan.scanned.includes('pg-settings-panel'), 'pg-settings-panel was scanned');
+  assert.deepEqual(scan.findings, []);
+});
+
+// A data-* key without `@` sets a DOM property, not the attribute CSS selects on; a binding value is a state key,
+// never an expression; rootStyles joined with a CSSStyleSheet object turns into "[object CSSStyleSheet]" text.
+test('portal templates bind data attributes and state keys the way Symbiote reads them', () => {
+  assert.ok(scan.scanned.includes('mp-server-card'), 'mp-server-card was scanned');
+  assert.ok(scan.scanned.includes('pg-peer-review'), 'pg-peer-review was scanned');
+  assert.deepEqual(scan.bindingFindings, []);
 });

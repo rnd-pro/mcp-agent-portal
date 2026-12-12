@@ -5,14 +5,14 @@ const css = `
 :host,
 mp-server-card {
   display: block;
-}
 
-sn-card {
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-  height: calc(100% - 12px);
-  box-sizing: border-box;
+  sn-card {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    height: calc(100% - 12px);
+    box-sizing: border-box;
+  }
 }
 
 .mp-card-header {
@@ -141,7 +141,7 @@ McpServerCard.template = html`
   <div class="mp-card-env" ${{ textContent: 'envHint', hidden: '!envHint' }}></div>
   <div class="mp-card-footer">
     <div class="mp-card-status">
-      <span class="mp-status-dot" ${{ 'data-active': 'isInstalled' }}></span>
+      <span class="mp-status-dot" ${{ '@data-active': 'isInstalled' }}></span>
       <span ${{ textContent: 'status' }}></span>
     </div>
     <sn-button class="mp-card-toggle" ${{ '@data-action': 'action', textContent: 'actionLabel', onclick: '^onServerAction' }}></sn-button>
