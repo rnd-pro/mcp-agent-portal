@@ -49,11 +49,12 @@ export async function init(portalAPI, config, scope) {
   }
 
   let metadata = createWorkspaceFileMetadataReader(service);
+  let parentsOf = async id => (await metadata(id, 'parents')).parents ?? [];
   let agentScope = createAgentScope({
     scope: normalizeAgentScope(config.agentScope, {
       trackerIds: trackerSpreadsheetIds(readConfig()),
     }),
-    parentsOf: async id => (await metadata(id, 'parents')).parents ?? [],
+    parentsOf,
     revisionOf: createWorkspaceRevisionReader(service),
   });
   let readBack = async (id) => {
@@ -105,6 +106,7 @@ export async function init(portalAPI, config, scope) {
   scope.provide(GOOGLE_WORKSPACE_SERVICE, Object.assign(service, {
     refreshAgentServers: publishAgentServers,
     agentScope,
+    parentsOf,
     routeAccess: createRouteAccessCheck({
       service,
       scope: agentScope,

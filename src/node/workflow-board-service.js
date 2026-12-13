@@ -635,6 +635,7 @@ const RESULT_DELIVERY_REASONS = {
   approval_required: 'Google holds the write for a person\'s approval',
   revision_unavailable: 'the document revision could not be read',
   write_uncertain: 'the write may or may not have landed; the next delivery reads the document first',
+  document_not_allowed: 'the document is not on the result delivery allow list',
 };
 
 function withResultDelivery(card, record) {
@@ -8902,7 +8903,25 @@ export function createWorkflowBoardService(opts = {}) {
       };
     }
     // The Doc revision the work of this task input revision starts from: its result is written only onto it.
+    // A document outside the allow list refuses the run before it starts, and the card waits for a decision.
     if (resultDocumentOf(card)) {
+      let admission = await resultDelivery.admit(card);
+      if (!admission.ok) {
+        return {
+          ok: false,
+          sideEffects: [{ type: 'delegate_task', status: 'failed', reason: admission.message, runId: run.id }],
+          taskIds: [],
+          chatId: card.entityRefs.chatId,
+          goalId: card.entityRefs.goalId,
+          routing: {
+            refused: true,
+            kind: 'result_document',
+            reason: admission.reason,
+            message: admission.message,
+            stage,
+          },
+        };
+      }
       let documentBaseline = await resultDelivery.baseline(card, workRevisionOf(card));
       if (documentBaseline) {
         persistCardMetadata(card, metadata => {
@@ -9203,6 +9222,11 @@ export function createWorkflowBoardService(opts = {}) {
 
   function routeRefusalDecisionText(board, card, refusal) {
     let stage = refusal.stage ?? cardColumnAction(board, card);
+    if (refusal.kind === 'result_document') {
+      return `The ${stage} run of ${card.id} did not start: ${refusal.message ?? RESULT_DELIVERY_REASONS[refusal.reason]} `
+        + 'Nothing was read from or written to that document. Decide: correct the result document of the task, '
+        + 'add it to the allow list, or reject the card.';
+    }
     let cause = [refusal.kind, refusal.reason].filter(Boolean).join(' ');
     return `Agent Pool refused the ${stage} route of ${card.id} (${cause}): ${refusal.message ?? 'no message'}. `
       + 'Waiting or retrying cannot start it. Decide: change the card provider or model, add a model '
