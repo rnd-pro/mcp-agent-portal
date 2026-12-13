@@ -9,7 +9,11 @@ import { StateGraph } from '../../../src/node/state-graph.js';
 import { createWorkflowBoardService } from '../../../src/node/workflow-board-service.js';
 import { humanPrincipal } from '../../../src/node/server/principal.js';
 
-export function makePool() {
+/**
+ * @param {object} [options]
+ * @param {number} [options.firstTask] number of the last task an earlier process started (a restart)
+ */
+export function makePool({ firstTask = 0 } = {}) {
   let pool = {
     calls: [],
     proxy: {
@@ -25,7 +29,7 @@ export function makePool() {
           };
         }
         pool.calls.push(args);
-        let taskId = `${String(pool.calls.length).padStart(8, '0')}-0000-4000-8000-${String(process.pid).padStart(12, '0')}`;
+        let taskId = `${String(firstTask + pool.calls.length).padStart(8, '0')}-0000-4000-8000-${String(process.pid).padStart(12, '0')}`;
         return {
           content: [{ type: 'text', text: `Started task ${taskId}` }],
           structuredContent: { taskId, routing: { ...args.route } },
@@ -54,8 +58,13 @@ export function createBoardHarness(options = {}) {
   // A restarted process's clock goes on from the time of the state it loads.
   let latest = Math.max(0, ...Object.values(sg.get('workflowTransitions') ?? {}).map(event => event.createdAt ?? 0));
   let clock = { value: Math.max(1_000, latest + 1_000) };
-  let idSeq = 0;
-  let pool = makePool();
+  // A restarted process goes on numbering ids and tasks after the state it loads, as fresh ids would.
+  let runs = Object.values(sg.get('workflowRuns') ?? {});
+  let idSeq = options.load ? Math.max(0, ...Object.keys(sg.get('workflowTransitions') ?? {}).concat(runs.map(run => run.id))
+    .map(id => Number(id.split('-').at(-1)) || 0)) : 0;
+  let pool = makePool({
+    firstTask: Math.max(0, ...runs.flatMap(run => run.taskIds).map(taskId => Number(taskId.split('-')[0]) || 0)),
+  });
   let service = createWorkflowBoardService({
     stateGraph: sg,
     now: options.now ?? (() => clock.value++),
