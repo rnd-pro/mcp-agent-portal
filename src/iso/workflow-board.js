@@ -1069,6 +1069,41 @@ export function normalizeWorkflowUsage(value) {
   return Object.keys(usage).length ? usage : null;
 }
 
+/** Complexity levels the model routing policy reads (Agent Pool src/runner/model-routing.js). */
+export const WORKFLOW_COMPLEXITY_LEVELS = ['low', 'normal', 'high'];
+
+const WORKFLOW_ROUTING_TEXT_FIELDS = ['provider', 'model', 'tier', 'stage', 'role', 'complexity', 'source', 'reason', 'kind'];
+
+/**
+ * The model routing decision recorded on a run: what ran (or was refused) and why. Null when absent.
+ * @param {unknown} value
+ * @returns {object|null}
+ */
+export function normalizeWorkflowRouting(value) {
+  if (!value || typeof value !== 'object') return null;
+  let routing = {};
+  for (let field of WORKFLOW_ROUTING_TEXT_FIELDS) {
+    let text = textOrNull(value[field]);
+    if (text) routing[field] = text;
+  }
+  if (value.refused === true) routing.refused = true;
+  if (value.deterministic === true) routing.deterministic = true;
+  return Object.keys(routing).length ? routing : null;
+}
+
+/**
+ * An owner's authorization for a model above the approved tier: who approved it and why. Null unless
+ * both are present.
+ * @param {unknown} value
+ * @returns {{approvedBy: string, reason: string}|null}
+ */
+export function normalizeModelAuthorization(value) {
+  if (!value || typeof value !== 'object') return null;
+  let approvedBy = textOrNull(value.approvedBy ?? value.approved_by);
+  let reason = textOrNull(value.reason);
+  return approvedBy && reason ? { approvedBy, reason } : null;
+}
+
 function normalizeKnownValue(value, supported, fallback) {
   let text = textOrNull(value);
   if (!text) return fallback;
@@ -1557,6 +1592,8 @@ export function normalizeWorkflowCardInput(input = {}, opts = {}) {
     resourceGroup: textOrNull(input.resourceGroup ?? input.resource_group),
     provider: textOrNull(input.provider),
     model: textOrNull(input.model),
+    complexity: WORKFLOW_COMPLEXITY_LEVELS.includes(textOrNull(input.complexity)) ? textOrNull(input.complexity) : null,
+    modelAuthorization: normalizeModelAuthorization(input.modelAuthorization ?? input.model_authorization),
     approvalMode: textOrNull(input.approvalMode ?? input.approval_mode),
     acceptanceCriteria: textArray(input.acceptanceCriteria ?? input.acceptance_criteria),
     context: textArray(input.context),
@@ -1655,6 +1692,7 @@ export function normalizeWorkflowRunInput(input = {}, opts = {}) {
     completedAt: input.completedAt ?? input.completed_at ?? null,
     tokens: nonNegativeIntOrNull(input.tokens ?? input.token_total ?? input.totalTokens),
     usage: normalizeWorkflowUsage(input.usage),
+    routing: normalizeWorkflowRouting(input.routing),
     chatId: textOrNull(input.chatId ?? input.chat_id),
   };
 }

@@ -211,6 +211,32 @@ describe('chat delegate routing', () => {
     assert.equal(switched.delegationPolicy.routingOverride, true);
   });
 
+  it('keeps the chat session when the caller repeats the chat route, and drops it for another model', async () => {
+    let chat = sg.createChat({
+      name: 'Card',
+      agent: 'orchestrator',
+      provider: 'claude',
+      model: 'claude-sonnet-5-5',
+    }, 'test');
+    sg.updateChatSession(chat.id, 'card-session');
+
+    let same = await prepareDelegateTaskCall(proxyManager, 'delegate_task', {
+      chat_id: chat.id,
+      prompt: 'Next stage on the same route',
+      provider: 'claude',
+      model: 'claude-sonnet-5-5',
+    }, { stateGraph: sg, source: 'test' });
+    assert.equal(same.args.session_id, 'card-session');
+
+    let other = await prepareDelegateTaskCall(proxyManager, 'delegate_task', {
+      chat_id: chat.id,
+      prompt: 'Escalated stage',
+      provider: 'claude',
+      model: 'claude-haiku-5-5',
+    }, { stateGraph: sg, source: 'test' });
+    assert.equal(other.args.session_id, undefined);
+  });
+
   it('treats resource_group none as an explicit group clear', async () => {
     let chat = sg.createChat({
       name: 'Main',

@@ -6,6 +6,7 @@
 /**
  * @typedef {object} AdmissionRefusal
  * @property {string} reason cooldown | concurrency | host_memory | host_cpu | host_processes | group_capacity
+ *   (provider_disabled is terminal and never classified as a refusal to wait on)
  * @property {string} message
  * @property {number|null} until epoch ms when a known window ends (cooldown)
  * @property {number|null} retryAfterMs
@@ -76,6 +77,8 @@ export function classifyAdmissionRefusal(source, now = Date.now()) {
   if (!source) return null;
   if (typeof source === 'string') return refusalFromText(source, now);
   let structured = source.admission;
+  // A terminal refusal (a provider that is not enabled) is a failure: waiting cannot admit it.
+  if (structured?.terminal) return null;
   if (structured?.notStarted && typeof structured.reason === 'string') {
     return {
       reason: structured.reason,

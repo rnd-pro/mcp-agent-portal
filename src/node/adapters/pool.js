@@ -1,9 +1,84 @@
 // @ctx adapters-pool.ctx
 import { resolveAdapter } from './registry.js';
 import { evaluateHostAdmission, waitForHostAdmission } from '../../../packages/agent-pool-mcp/src/runner/host-admission.js';
+import { resolveProvider } from '../../../packages/agent-pool-mcp/src/runner/provider-policy.js';
+import { resolveExecutionRoute } from '../../../packages/agent-pool-mcp/src/runner/execution-route.js';
+import { isValidProvider } from '../../../packages/agent-pool-mcp/src/runner/provider-registry.js';
 
 /** Direct adapter processes per type. */
 const MAX_ADAPTERS_PER_TYPE = 3;
+
+/**
+ * The Agent Pool's provider policy for a direct adapter type: a type that is not an enabled provider
+ * (agentPortal.providers) is refused, never replaced by another type.
+ *
+ * @param {string} type
+ * @returns {object|null} terminal admission refusal, or null when the type may run
+ */
+function providerRefusal(type) {
+  let decision = resolveProvider(type, { source: `the ${type} adapter` });
+  if (decision.ok) return null;
+  return {
+    admitted: false,
+    notStarted: true,
+    reason: decision.reason,
+    message: decision.message,
+    until: null,
+    retryAfterMs: null,
+    terminal: true,
+  };
+}
+
+/**
+ * Provider and exact model of one direct adapter run, from the Agent Pool's routing policy (stage
+ * `chat` unless the caller names one). A plugin adapter type the policy names no models for (a model
+ * gateway) runs its own configured model. Throws on a refused route: nothing runs.
+ *
+ * @param {string} type
+ * @param {object} opts adapter run options
+ * @returns {object} the routing decision
+ */
+function routeAdapterRun(type, opts = {}) {
+  let route = resolveExecutionRoute({
+    provider: type,
+    model: opts.model ?? null,
+    stage: opts.stage ?? 'chat',
+    complexity: opts.complexity ?? null,
+    source: `the ${type} adapter`,
+  });
+  let pluginDefault = !route.ok
+    && route.refusal.reason === 'no_model_for_tier'
+    && !opts.model
+    && !isValidProvider(type);
+  if (pluginDefault) {
+    return {
+      ok: true,
+      provider: type,
+      model: null,
+      routing: {
+        ok: true,
+        deterministic: false,
+        provider: type,
+        model: null,
+        tier: route.refusal.tier ?? null,
+        stage: route.refusal.stage ?? opts.stage ?? 'chat',
+        source: 'adapter-config',
+        reason: `the ${type} adapter runs its configured model`,
+      },
+    };
+  }
+  if (!route.ok) {
+    let error = new Error(route.refusal.message);
+    Object.assign(error, {
+      routing: {
+        refused: true,
+        ...route.refusal,
+      },
+    });
+    throw error;
+  }
+  return route;
+}
 
 /** Pool of LLM adapters resolved by provider name. */
 export class AdapterPool {
@@ -30,6 +105,7 @@ export class AdapterPool {
    * @returns {AdapterInstance|null}
    */
   acquire(type) {
+    if (providerRefusal(type)) return null;
     if (!this.instances.has(type)) {
       if (this.config[type] && this.config[type].enabled === false) {
         return null; // explicitly disabled
@@ -73,10 +149,18 @@ export class AdapterPool {
       instance,
       busySince: 0,
       get busy() { return instance.busy; },
-      async run(opts) {
+      async run(opts = {}) {
+        let route = routeAdapterRun(type, opts);
         this.busySince = Date.now();
         try {
-          return await instance.run(opts);
+          let result = await instance.run({
+            ...opts,
+            model: route.model ?? undefined,
+          });
+          return {
+            ...result,
+            routing: route.routing,
+          };
         } finally {
           this.busySince = 0;
         }
@@ -102,7 +186,8 @@ export class AdapterPool {
    * @param {typeof evaluateHostAdmission} [options.evaluate]
    * @param {number} [options.recheckMs]
    * @returns {Promise<{ adapter: AdapterInstance|null, refusal: object|null }>} refusal: why it is
-   *   still waiting when the wait ended; both null when the type is disabled or unknown
+   *   still waiting when the wait ended, or a `terminal` one when the provider is not enabled; both
+   *   null when the adapter type is disabled in the adapters config or unknown
    */
   async acquireWhenAdmitted(type, {
     maxWaitMs = 10 * 60_000,
@@ -115,6 +200,11 @@ export class AdapterPool {
     let adapter = null;
     let refusal = null;
     let decide = () => {
+      let disabled = providerRefusal(type);
+      if (disabled) {
+        refusal = disabled;
+        return disabled;
+      }
       if (this.config[type]?.enabled === false) return { admitted: true };
       let list = this.instances.get(type) ?? [];
       if (!list.some(item => !item.busy) && list.length >= MAX_ADAPTERS_PER_TYPE) {

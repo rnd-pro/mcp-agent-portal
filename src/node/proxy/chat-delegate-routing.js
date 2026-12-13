@@ -367,7 +367,13 @@ export async function prepareDelegateTaskCall(proxyManager, toolName, args = {},
     if (systemPrompt) next.system_prompt = systemPrompt;
   }
 
-  let hasRoutingOverride = Boolean(next.provider || next.model || hasResourceGroupOverride);
+  // A provider or model equal to the chat's own is the chat's route, not an override: the chat's session
+  // continues (a board stage re-run passes the card's route every time).
+  let hasRoutingOverride = Boolean(
+    (next.provider && next.provider !== contextChat?.provider)
+    || (next.model && next.model !== contextChat?.model)
+    || hasResourceGroupOverride
+  );
   if (!next.approval_mode && contextChat?.approval_mode) next.approval_mode = contextChat.approval_mode;
   if (!hasResourceGroupOverride && !next.resource_group && contextChat?.resource_group) {
     next.resource_group = normalizeResourceGroup(contextChat.resource_group);

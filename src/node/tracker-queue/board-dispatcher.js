@@ -17,8 +17,8 @@ function cardIdFor(taskId) {
  * @property {string} [columnId] default: the board's column that orchestrates on enter
  * @property {string} [owner] card owner (default 'orchestrator')
  * @property {string[]} [acceptanceCriteria] default: one criterion naming the task title
- * @property {string} [provider] runtime route of the runs (Agent Pool provider, e.g. `claude`)
- * @property {string} [model] explicit model id of the runs
+ * @property {'low'|'normal'|'high'} [complexity] complexity of the cards for the model routing policy; each
+ *   stage's model comes from that policy (agentPortal.modelRouting), the provider from agentPortal.providers
  * @property {string} [codeField] row field naming the code target of a task (for example `Repo`): a task with
  *   it empty is result-only, so the board closes it on its verified result without a commit or publication
  */
@@ -44,6 +44,11 @@ function orchestrateColumnId(board) {
  */
 export function createBoardDispatcher(options) {
   let { service, boardId, columnId, sourceId, autoRun, contextFields = [], onAlert = () => {} } = options;
+  if (autoRun?.model || autoRun?.provider) {
+    // One model for every stage was a routing override that also broke session reuse; the board now
+    // routes each stage through the central policies.
+    console.error('[tracker-queue] autoRun.model and autoRun.provider are ignored: stage models come from agentPortal.modelRouting and providers from agentPortal.providers.');
+  }
   let autoStatuses = new Set((autoRun?.statuses ?? []).map(status => status.toLowerCase()));
   let context = {
     principal: daemonPrincipal({
@@ -74,8 +79,7 @@ export function createBoardDispatcher(options) {
       acceptanceCriteria: autoRun.acceptanceCriteria ?? [
         `The tracker task "${task.title}" is done as described.`,
       ],
-      ...(autoRun.provider ? { provider: autoRun.provider } : {}),
-      ...(autoRun.model ? { model: autoRun.model } : {}),
+      ...(autoRun.complexity ? { complexity: autoRun.complexity } : {}),
       ...(autoRun.codeField ? { deliverable: String(task.fields?.[autoRun.codeField] ?? '').trim() ? 'code' : 'result' } : {}),
     };
   }

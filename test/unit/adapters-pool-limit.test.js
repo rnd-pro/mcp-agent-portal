@@ -1,6 +1,19 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 
+// Antigravity is disabled by default (packages/agent-pool-mcp/src/runner/provider-policy.js); these
+// capacity tests enable it, and a probe adapter type for the routing tests below.
+process.env.AGENT_POOL_PROVIDERS = 'claude,antigravity,routing-probe';
+process.env.AGENT_POOL_MODEL_ROUTING = JSON.stringify({
+  models: {
+    'routing-probe': {
+      routine: 'probe-small',
+      planning: 'probe-medium',
+      architecture: 'probe-medium',
+    },
+  },
+});
+
 describe('adapters-pool limit validation', () => {
   it('pool capacity limit logic test', async () => {
      let { AdapterPool } = await import('../../src/node/adapters/pool.js');
@@ -104,5 +117,67 @@ describe('adapters-pool capacity waiting', () => {
     assert.equal(refusal.reason, 'host_memory');
     assert.equal('admitted' in refusal, false);
     pool.destroy();
+  });
+});
+
+describe('adapters-pool provider and model policy', () => {
+  it('refuses a provider that is not enabled at once, as terminal, without waiting or creating an adapter', async () => {
+    let { AdapterPool } = await import('../../src/node/adapters/pool.js');
+    let pool = new AdapterPool({});
+    let evaluated = 0;
+    let { adapter, refusal } = await pool.acquireWhenAdmitted('codex', {
+      evaluate: () => {
+        evaluated += 1;
+        return {
+          admitted: true,
+        };
+      },
+      recheckMs: 60_000,
+    });
+    assert.equal(adapter, null);
+    assert.equal(refusal.reason, 'provider_disabled');
+    assert.equal(refusal.terminal, true);
+    assert.match(refusal.message, /never used as a fallback/);
+    assert.equal(evaluated, 0);
+    assert.equal(pool.acquire('codex'), null);
+    assert.equal(pool.instances.has('codex'), false);
+    pool.destroy();
+  });
+
+  it('runs an adapter on the routing policy model, records the decision, and refuses Opus before running', async () => {
+    let { AdapterPool } = await import('../../src/node/adapters/pool.js');
+    let { registerAdapter, unregisterAdapter } = await import('../../src/node/adapters/registry.js');
+    let runs = [];
+    registerAdapter('routing-probe', () => ({
+      busy: false,
+      async run(opts) {
+        runs.push(opts);
+        return {
+          exitCode: 0,
+          response: 'ok',
+        };
+      },
+    }));
+    let pool = new AdapterPool({});
+    try {
+      let adapter = pool.acquire('routing-probe');
+      let result = await adapter.run({
+        prompt: 'p',
+        model: 'auto',
+      });
+      assert.equal(runs[0].model, 'probe-medium');
+      assert.equal(result.routing.model, 'probe-medium');
+      assert.equal(result.routing.stage, 'chat');
+      assert.equal(result.routing.source, 'policy');
+
+      await assert.rejects(adapter.run({
+        prompt: 'p',
+        model: 'probe-opus',
+      }), error => error.routing?.refused === true && error.routing.reason === 'tier_guard');
+      assert.equal(runs.length, 1, 'a refused route runs nothing');
+    } finally {
+      pool.destroy();
+      unregisterAdapter('routing-probe');
+    }
   });
 });

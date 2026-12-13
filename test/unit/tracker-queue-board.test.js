@@ -172,7 +172,7 @@ describe('tracker queue on the workflow board', () => {
     for (let alert of alerts) assert.equal(alert.reason, 'auto_run_waiting');
   });
 
-  it('runs automatic tasks on the configured provider and model instead of a resource group', async () => {
+  it('routes automatic tasks through the model routing policy instead of one autoRun model, and records the model on the run', async () => {
     let delegated = [];
     let routed = createWorkflowBoardService({
       stateGraph: sg,
@@ -188,6 +188,16 @@ describe('tracker queue on the workflow board', () => {
                 text: 'Task started. task_id: 0b6f3c2e-5d1a-4c7e-9f00-1a2b3c4d5e6f',
               },
             ],
+            structuredContent: {
+              routing: {
+                provider: 'claude',
+                model: 'claude-sonnet-5-5',
+                tier: 'planning',
+                stage: params.arguments.stage,
+                source: 'policy',
+                reason: 'stage orchestrate: planning',
+              },
+            },
           };
         },
       },
@@ -200,26 +210,33 @@ describe('tracker queue on the workflow board', () => {
           'New',
         ],
         provider: 'claude',
-        model: 'claude-haiku-5-5',
+        model: 'claude-opus-5-5',
+        complexity: 'high',
       },
     });
 
     await dispatcher.start({
       taskId: 'OPS-12',
       title: 'Routed',
-      description: 'Runs on an explicit model.',
+      description: 'Runs on the routed model.',
       status: 'In progress',
       claimedStatus: 'New',
     });
 
     let card = routed.getCard('tracker-ops-12');
-    assert.equal(card.provider, 'claude');
-    assert.equal(card.model, 'claude-haiku-5-5');
+    assert.equal(card.provider, null, 'autoRun.provider is ignored');
+    assert.equal(card.model, null, 'autoRun.model is ignored');
+    assert.equal(card.complexity, 'high');
     assert.equal(delegated.length, 1);
-    assert.equal(delegated[0].provider, 'claude');
-    assert.equal(delegated[0].model, 'claude-haiku-5-5');
+    assert.equal(delegated[0].provider, undefined);
+    assert.equal(delegated[0].model, undefined);
+    assert.equal(delegated[0].stage, 'orchestrate');
+    assert.equal(delegated[0].complexity, 'high');
     assert.equal(delegated[0].resource_group, undefined);
     assert.equal(delegated[0].agent_slug, 'orchestrator');
+    let [run] = Object.values(sg.get('workflowRuns') ?? {}).filter(item => item.cardId === card.id);
+    assert.equal(run.routing.model, 'claude-sonnet-5-5');
+    assert.equal(run.routing.reason, 'stage orchestrate: planning');
   });
 
   it('marks automatic tasks without a code target as result-only cards', async () => {

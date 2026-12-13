@@ -135,6 +135,18 @@ export function createOperationRoutes(ctx) {
         } = await proxyManager.adapterPool?.acquireWhenAdmitted(type, {
           isCancelled: () => clientGone,
         }) ?? {};
+        if (refusal?.terminal) {
+          json(res, {
+            error: refusal.message,
+            routing: {
+              refused: true,
+              kind: 'provider',
+              reason: refusal.reason,
+              provider: type,
+            },
+          }, 403);
+          return;
+        }
         if (!adapter) {
           let error = refusal ? refusal.message : `Adapter ${type} is not available.`;
           let admission = refusal ? {
@@ -154,6 +166,13 @@ export function createOperationRoutes(ctx) {
           proxyManager.adapterPool.release(adapter);
         }
       } catch (err) {
+        if (err.routing) {
+          json(res, {
+            error: err.message,
+            routing: err.routing,
+          }, 403);
+          return;
+        }
         json(res, { error: err.message }, 500);
       }
     },

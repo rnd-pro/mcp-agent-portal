@@ -58,6 +58,18 @@ describe('classifying Agent Pool admission refusals', () => {
     assert.equal(cooldown.until, COOLDOWN_UNTIL);
     assert.equal(cooldown.retryAfterMs, 1_000);
     assert.equal(classifyAdmissionRefusal(GROUP_TEXT).reason, 'group_capacity');
+    let disabled = {
+      error: 'Provider "codex" is disabled on this installation. Task not started; it will not start on this provider.',
+      admission: {
+        notStarted: true,
+        terminal: true,
+        reason: 'provider_disabled',
+        message: 'disabled',
+        until: null,
+        retryAfterMs: null,
+      },
+    };
+    assert.equal(classifyAdmissionRefusal(disabled), null, 'a disabled provider fails the run instead of waiting');
     assert.equal(classifyAdmissionRefusal('❌ Agent \'x\' could not be resolved.'), null);
     assert.equal(isHostWideRefusal({ reason: 'host_cpu' }), true);
     assert.equal(isHostWideRefusal({ reason: 'group_capacity' }), false);

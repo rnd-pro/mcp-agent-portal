@@ -176,6 +176,10 @@ Agent Portal runs multiple CLI agents **in parallel** through its internal `agen
 
 Every agent start, on every launch path (Agent Pool `delegate_task`, `consult_peer`, scheduled runs and pipeline steps, and the direct adapters behind `/api/adapter/run`), passes one host admission policy in `packages/agent-pool-mcp/src/runner/host-admission.js`: provider cooldown, concurrency limit, host memory and CPU, and an agent limit derived from the load. A refusal is a wait, not a failure: board cards stay in the durable admission queue with a `capacity` waiting reason, Agent Pool tasks and direct adapter requests wait until admitted, and scheduled work is deferred to a later tick. Completion is an event, not something to poll: `GET /api/workflow-board/card/wait` answers when a card settles, and the tracker queue raises `task_done` and `task_failed` alerts.
 
+### Providers and model routing
+
+One enabled-provider configuration, `agentPortal.providers = { "enabled": [...], "default": "..." }` in `agent-portal.json`, decides which providers may run (built in: Claude Code only). Agent Pool (`packages/agent-pool-mcp/src/runner/provider-policy.js`) refuses a provider that is not enabled on every launch path, including `consult_peer`, schedules, pipeline steps, host admission and the direct adapters (plugin adapter types such as `model-pool` included); a refusal is a failure, not a capacity wait, and a disabled provider is never a fallback. One routing policy (`model-routing.js`, overridden by `agentPortal.modelRouting`) picks the exact model of every run from the stage, the agent role and the complexity, with explicit overrides, escalation with a recorded reason, a tier guard that refuses premium models without an authorization record, and no model for deterministic operations. Board cards pass their stage, `complexity`, rework escalation and `modelAuthorization`; the decision is recorded on the run (`routing`). A card's `provider` and `model` remain explicit, guarded overrides.
+
 ## Three Operating Modes
 
 ```

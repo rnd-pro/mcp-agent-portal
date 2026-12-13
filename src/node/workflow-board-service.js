@@ -66,6 +66,7 @@ import { CAP, daemonPrincipal, derivePrincipal, evaluateIntent, INTENT_CAPABILIT
 import { getStateGraph } from './state-graph.js';
 import { getTeamMemoryRoot } from '../../packages/agent-pool-mcp/src/runtime/paths.js';
 import { classifyAdmissionRefusal, isHostWideRefusal } from './admission-refusal.js';
+import { isDeterministicStage, workItemRoutingArgs } from './workflow-model-routing.js';
 
 const WORKFLOW_SOURCE = 'workflow-board';
 // Card metadata the worktree lifecycle alone writes (provision/commit/merge/cleanup). createOrUpdateCard
@@ -8379,6 +8380,17 @@ export function createWorkflowBoardService(opts = {}) {
     // shared project working tree. Returns null (shared-tree fallback) outside autonomous mode, on a
     // non-git repo, or for a non-mutating stage.
     let board = ensureBoard(card.boardId);
+    let stage = textOrNull(args.action) ?? cardColumnAction(board, card) ?? 'delegate';
+    if (isDeterministicStage(stage)) {
+      return {
+        ok: false,
+        sideEffects: [{ type: 'delegate_task', status: 'skipped', reason: `${stage} is a deterministic operation: no agent run.` }],
+        taskIds: [],
+        chatId: card.entityRefs.chatId,
+        goalId: card.entityRefs.goalId,
+        routing: null,
+      };
+    }
     let worktree = await ensureCardWorktree(card, board);
 
     let desiredAgent = textOrNull(args.agent ?? args.agent_slug ?? card.assignedAgent) ?? 'orchestrator';
@@ -8440,6 +8452,8 @@ export function createWorkflowBoardService(opts = {}) {
         text: prompt,
       });
     }
+    // The model comes from Agent Pool's routing policy (stage, role, complexity, rework escalation); only
+    // a card's own provider/model (an owner's explicit override) is passed as a route.
     let delegateArgs = {
       prompt,
       timeout: args.timeout || 600,
@@ -8447,6 +8461,7 @@ export function createWorkflowBoardService(opts = {}) {
       chat_id: chatId,
       agent_slug: desiredAgent,
       context_mode: args.context_mode === 'off' ? 'off' : 'auto',
+      ...workItemRoutingArgs(card, stage),
     };
     // Admission slot key (D1.1/D1.2). The board-minted admissionId is passed through to agent-pool,
     // which acquires the ledger slot keyed by it (idempotent) and persists its dedup record before
@@ -8514,6 +8529,7 @@ export function createWorkflowBoardService(opts = {}) {
       taskIds: taskId ? [taskId] : [],
       chatId,
       goalId,
+      routing: result?.structuredContent?.routing ?? null,
     };
   }
 
@@ -8718,6 +8734,7 @@ export function createWorkflowBoardService(opts = {}) {
       ...run,
       status: delegated.ok ? 'running' : delegationFailed ? 'failed' : run.status,
       taskIds,
+      routing: delegated.routing ?? run.routing,
     }, { id: run.id, now: ts, updatedAt: now() });
     let nextColumnId = delegated.ok && stageAction === 'orchestrate'
       ? (executionTargetColumnId(board, card.columnId) ?? card.columnId)

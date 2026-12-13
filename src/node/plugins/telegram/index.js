@@ -1,5 +1,6 @@
 // @ctx telegram.ctx
 import { Telegraf } from 'telegraf';
+import { defaultProvider } from '../../../../packages/agent-pool-mcp/src/runner/provider-policy.js';
 
 let bot;
 let alertChatId;
@@ -19,7 +20,9 @@ export async function init(portalAPI, config) {
   
   bot = new Telegraf(config.token);
   alertChatId = config.alertChatId || null;
-  let targetAdapterType = config.adapterType || 'antigravity';
+  // An enabled provider from the central provider policy; the model comes from the routing policy
+  // unless `config.model` overrides it.
+  let targetAdapterType = config.adapterType || defaultProvider();
 
   bot.on('text', async (ctx) => {
     let prompt = ctx.message.text;
@@ -49,7 +52,7 @@ export async function init(portalAPI, config) {
       // Execute via the portal's AdapterPool
       const result = await adapter.run({
         prompt: prompt,
-        model: config.model || 'auto',
+        model: config.model || null,
         cwd: process.cwd(),
         timeout: config.timeout || 300
       });
