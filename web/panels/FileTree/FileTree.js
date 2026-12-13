@@ -34,6 +34,7 @@ export class FileTree extends Symbiote {
   _treeData = null;
   _treeItems = [];
   _treeSyncPending = false;
+  _revealedPath = '';
 
   initCallback() {
     setupTreePanel(this, {
@@ -97,10 +98,12 @@ export class FileTree extends Symbiote {
       tree.selectedId = item.id;
     }
     if (item.kind === 'directory') {
+      this._revealedPath = `${item.path}/`;
       emit('file-selected', { path: `${item.path}/` });
       return;
     }
     state.activeFile = item.path;
+    this._revealedPath = item.path;
     emit('file-selected', { path: item.path });
   }
 
@@ -108,14 +111,17 @@ export class FileTree extends Symbiote {
     showTreePlaceholder(this, text);
   }
 
+  // Only a newly active file is scrolled into view; a tree refresh re-selects the same file and keeps both offsets.
   _highlightFile(path) {
+    let scroll = path !== this._revealedPath;
+    this._revealedPath = path;
     if (path.endsWith('/')) {
       let dir = path.replace(/\/$/, '');
-      highlightTreePath(this, dir, { scroll: true });
+      highlightTreePath(this, dir, { scroll });
       return;
     }
 
-    highlightTreePath(this, path, { scroll: true });
+    highlightTreePath(this, path, { scroll });
   }
 
   _buildResourceEntries(skeleton) {
