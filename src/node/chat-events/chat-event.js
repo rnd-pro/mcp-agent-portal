@@ -87,6 +87,15 @@ export function lastConversationMessage(messages) {
 }
 
 /**
+ * The number of conversation messages (events excluded): what a chat list shows as the chat's size.
+ * @param {object[]} [messages]
+ * @returns {number}
+ */
+export function conversationMessageCount(messages) {
+  return (Array.isArray(messages) ? messages : []).filter(message => message?.role !== 'event').length;
+}
+
+/**
  * The stored form of an event, without its sequence, id and time.
  * @param {ChatEventInput} input
  */

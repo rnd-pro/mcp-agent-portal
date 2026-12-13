@@ -28,7 +28,7 @@ import {
 import { resolveChatCreationAgent } from '../iso/chat-orchestration.js';
 import { isProcessAlive } from './ops/process.js';
 import { portalStateDir } from './ops/portal-paths.js';
-import { lastConversationMessage, storeChatEvent } from './chat-events/chat-event.js';
+import { conversationMessageCount, lastConversationMessage, storeChatEvent } from './chat-events/chat-event.js';
 
 // ── Paths ────────────────────────────────────────────────
 const STATE_DIR = portalStateDir();
@@ -961,7 +961,7 @@ export class StateGraph extends EventEmitter {
               agentIcon: data.agentIcon || null,
               agentColor: data.agentColor || null,
               origin: normalizeChatOrigin(data.origin),
-              messageCount: data.messages?.length || 0,
+              messageCount: conversationMessageCount(data.messages),
               lastMessage: (lastConversationMessage(data.messages)?.text || '').slice(0, 80),
               updatedAt: data.updatedAt || 0,
               createdAt: data.createdAt || 0,
@@ -1010,7 +1010,7 @@ export class StateGraph extends EventEmitter {
       agentIcon: metadataValue(chat.agentIcon, fallback.agentIcon),
       agentColor: metadataValue(chat.agentColor, fallback.agentColor),
       origin: normalizeChatOrigin(chat.origin ?? fallback.origin),
-      messageCount: messages.length || fallback.messageCount || 0,
+      messageCount: messages.length ? conversationMessageCount(messages) : fallback.messageCount || 0,
       lastMessage,
       updatedAt: chat.updatedAt ?? fallback.updatedAt ?? 0,
       createdAt: chat.createdAt ?? fallback.createdAt ?? 0,
