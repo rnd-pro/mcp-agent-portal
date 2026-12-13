@@ -102,6 +102,7 @@ import { createOwnerControls } from './owner-controls/owner-controls.js';
 import { cardUsageShares } from '../iso/workflow-card-facts.js';
 import { auditCloseFailure, auditHolds } from './owner-controls/independent-audit.js';
 import { handoffPromptBlock } from './owner-controls/handoff.js';
+import { projectTabsFor } from './project-tabs.js';
 
 const WORKFLOW_SOURCE = 'workflow-board';
 // Card metadata the worktree lifecycle alone writes (provision/commit/merge/cleanup). createOrUpdateCard
@@ -1209,10 +1210,29 @@ export function createWorkflowBoardService(opts = {}) {
     return changed;
   }
 
+  // A new card belongs to a registry project (project-tabs identity rules): a project name or the card's
+  // repository resolves to the registry id, so one repository has one project and one orchestrator session.
+  // An explicit `projectId: null` keeps a cross-project parent global; a value that does not resolve stays
+  // as given and nothing is guessed.
+  function withRegistryProject(input, fallbackRepo = null) {
+    let given = input.projectId;
+    if (given === null) return input;
+    let identity = projectTabsFor(stateGraph).resolveProjectIdentity({
+      projectId: textOrNull(given),
+      cwd: textOrNull(input.cwd) ?? fallbackRepo,
+    });
+    if (identity.status !== 'resolved' || identity.projectId === given) return input;
+    return {
+      ...input,
+      projectId: identity.projectId,
+    };
+  }
+
   function createOrUpdateCard(input = {}, principal = resolvePrincipal()) {
     let actor = principal.label;
     let id = textOrNull(input.id ?? input.cardId ?? input.card_id) ?? nextId(makeId, 'card');
     let current = stateGraph.get(`workflowCards/${id}`);
+    if (!current) input = withRegistryProject(input);
     let boardId = textOrNull(input.boardId ?? input.board_id ?? current?.boardId)
       ?? DEFAULT_WORKFLOW_BOARD_ID;
     let board = ensureBoard(boardId);
@@ -3356,8 +3376,9 @@ export function createWorkflowBoardService(opts = {}) {
     let owner = (drafts && drafts.get(ownerId)) || stateGraph.get(`workflowCards/${ownerId}`);
     if (!owner) return null;
     let eventId = `routed-${crypto.createHash('sha256').update(`${sourceEvent.eventId ?? ''}:${ownerId}`).digest('hex').slice(0, 24)}`;
+    // `fromCardId` names the card that raised it, so the owner's face can say whose result it is.
     let returnEvent = normalizeWorkflowReturnEvent(
-      { kind: sourceEvent.kind, detail: sourceEvent.detail, payload: sourceEvent.payload },
+      { kind: sourceEvent.kind, detail: sourceEvent.detail, payload: { ...(sourceEvent.payload ?? {}), fromCardId: sourceEvent.correlationId ?? null } },
       { now: ts, correlationId: ownerId, raisedBy: ESCALATION_ACTOR, eventId, routed: true },
     );
     if (!returnEvent) return null;
@@ -7799,25 +7820,12 @@ export function createWorkflowBoardService(opts = {}) {
     return { ok: true, projection };
   }
 
-  // The registered project (`projects/<id>`) whose repository is `repoPath`, or null.
-  function registeredProjectIdForRepo(repoPath) {
-    let target = textOrNull(repoPath) ? path.resolve(repoPath) : null;
-    if (!target) return null;
-    let match = Object.entries(getCollection(stateGraph, 'projects'))
-      .find(([, project]) => textOrNull(project?.path) && path.resolve(project.path) === target);
-    return match?.[0] ?? null;
-  }
-
   async function createWorkItem(args = {}, context = {}) {
     let principal = resolvePrincipal(context);
     // A new work item without a project (a tracker task, an intake without one) belongs to the
-    // registered project of the repository it runs in, so the project view shows it and its project
-    // orchestrator session is that project's.
+    // registered project of the repository it runs in, the board's project root when it names none.
     let cardId = textOrNull(args.id ?? args.cardId ?? args.card_id);
-    if (!textOrNull(args.projectId ?? args.project_id) && !(cardId && stateGraph.get(`workflowCards/${cardId}`))) {
-      let projectId = registeredProjectIdForRepo(textOrNull(args.cwd) ?? projectRoot);
-      if (projectId) args = { ...args, projectId };
-    }
+    if (!(cardId && stateGraph.get(`workflowCards/${cardId}`))) args = withRegistryProject(args, projectRoot);
     let result = createOrUpdateCard(args, principal);
     if (result.ok === false) return result;
     let orchestration = await maybeAutoOrchestrateCard(result.board, result.card, args, { ...context, principal });
