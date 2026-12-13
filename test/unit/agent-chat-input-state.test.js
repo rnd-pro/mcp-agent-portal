@@ -100,8 +100,8 @@ describe('agent chat input state', () => {
     assert.match(source, /clearTimeout\(this\._externalChatUpdateTimer\);/);
     assert.match(source, /this\._refreshExternalChat\(chatId\);/);
     assert.match(source, /async _refreshExternalChat\(chatId\)/);
-    assert.match(source, /let chat = await this\._fetchChatMeta\(chatId\);/);
-    assert.match(source, /let page = await this\._fetchMessagePage\(chatId\);/);
+    assert.match(source, /let chat = await fetchChatMeta\(chatId, \{ signal: ticket\.signal \}\);/);
+    assert.match(source, /let page = await this\._fetchMessagePage\(chatId, \{\}, \{ signal: ticket\.signal \}\);/);
     assert.match(source, /_setLoadedChatParams\(chat\)/);
     assert.match(source, /this\._loadingChatState = true;/);
     assert.match(source, /if \(chatId && !this\._loadingChatState\) \{/);
@@ -110,17 +110,18 @@ describe('agent chat input state', () => {
   it('loads large chats through message windows instead of full transcript pulls', () => {
     let agentChat = fs.readFileSync(path.join(ROOT, 'web/panels/AgentChat/AgentChat.js'), 'utf8');
     let wsClient = fs.readFileSync(path.join(ROOT, 'web/services/chat-ws-client.js'), 'utf8');
+    let chatRequests = fs.readFileSync(path.join(ROOT, 'web/panels/AgentChat/chat-requests.js'), 'utf8');
 
     assert.match(agentChat, /const CHAT_MESSAGE_PAGE_LIMIT = 100;/);
     assert.match(agentChat, /messageWindow: null/);
     assert.match(agentChat, /pullMessages: \(chatId, detail\) => this\._pullVisibleMessageWindow\(chatId, detail\),/);
     assert.match(agentChat, /chat-workspace-load-older/);
-    assert.match(agentChat, /body: JSON\.stringify\(\{ id: chatId, includeMessages: false \}\)/);
-    assert.match(agentChat, /fetch\('\/api\/chats\/messages\/page'/);
+    assert.match(chatRequests, /id: chatId,\s+includeMessages: false,/);
+    assert.match(chatRequests, /postChatJson\('\/api\/chats\/messages\/page'/);
     assert.match(agentChat, /workspace\.replaceMessageWindow\(items, messageWindow\)/);
     assert.match(agentChat, /workspace\.prependMessages\(items, nextWindow\)/);
     assert.match(agentChat, /'messageCount'/);
-    assert.match(agentChat, /let fullChat = await this\._fetchFullChat\(chatId\);/);
+    assert.match(agentChat, /let fullChat = await fetchFullChat\(chatId\);/);
     assert.match(agentChat, /messagesToPersist = this\._applyAgentGeneratedChatTitle\(chatId, \[\.\.\.fullMessages, \.\.\.generatedMessages\]\);/);
     assert.match(wsClient, /pullMessages: \(chatId, \{ final \}\) => Promise<void>/);
     assert.match(wsClient, /if \(this\.opts\.pullMessages\) \{[\s\S]*await this\.opts\.pullMessages\(chatId, detail\);[\s\S]*return;[\s\S]*\}/);
@@ -132,9 +133,9 @@ describe('agent chat input state', () => {
 
     assert.match(wsClient, /let timeout = null;/);
     assert.match(wsClient, /let cleanup = \(\) => \{[\s\S]*clearTimeout\(timeout\);[\s\S]*ws\.removeEventListener\('message', onMessage\);[\s\S]*ws\.removeEventListener\('close', onClose\);/);
-    assert.match(wsClient, /case 'chat\.done': \{[\s\S]*cleanup\(\);[\s\S]*this\.opts\.onBackgroundToggle\(false\);/);
-    assert.match(wsClient, /case 'chat\.error': \{[\s\S]*cleanup\(\);[\s\S]*this\.opts\.onBackgroundToggle\(false\);/);
-    assert.match(wsClient, /timeout = setTimeout\(\(\) => \{[\s\S]*cleanup\(\);[\s\S]*this\.opts\.onBackgroundToggle\(false\);/);
+    assert.match(wsClient, /case 'chat\.done': \{[\s\S]*cleanup\(\);[\s\S]*this\._endView\(chatId\);/);
+    assert.match(wsClient, /case 'chat\.error': \{[\s\S]*cleanup\(\);[\s\S]*this\._endView\(chatId\);/);
+    assert.match(wsClient, /timeout = setTimeout\(\(\) => \{[\s\S]*cleanup\(\);[\s\S]*this\._endView\(chatId\);/);
     assert.match(wsClient, /resume\(chatId, taskId\) \{[\s\S]*ws\.addEventListener\('message', onMessage\);[\s\S]*if \(ws\.readyState === WebSocket\.OPEN\) \{/);
   });
 
@@ -169,8 +170,8 @@ describe('agent chat input state', () => {
     assert.match(agentChat, /result\.provider = null;[\s\S]*result\.model = null;[\s\S]*result\.reasoningEffort = null;[\s\S]*result\.serviceTier = null;/);
     assert.match(wsClient, /let params = \{ \.\.\.chatParams, chatId, prompt \};/);
     assert.match(wsClient, /dashEmit\("chat-live-updated", \{[\s\S]*source: "meta"/);
-    assert.match(wsClient, /case 'chat\.done': \{[\s\S]*this\._pullMessages\(chatId, \{ final: true \}\)\.then\(\(\) => \{[\s\S]*dashEmit\("chats-updated"\);[\s\S]*\}\)\.catch\(\(\) => \{[\s\S]*dashEmit\("chats-updated"\);[\s\S]*\}\)\.finally\(\(\) => \{[\s\S]*if \(this\.opts\.onDone\) this\.opts\.onDone\(msg\.params \|\| \{\}\);[\s\S]*resolve\(''\);/);
-    assert.match(wsClient, /resume\(chatId, taskId\) \{[\s\S]*case 'chat\.done': \{[\s\S]*this\._pullMessages\(chatId, \{ final: true \}\)\.then\(\(\) => \{[\s\S]*dashEmit\("chats-updated"\);[\s\S]*\}\)\.catch\(\(\) => \{[\s\S]*dashEmit\("chats-updated"\);[\s\S]*\}\)\.finally\(\(\) => \{[\s\S]*this\.opts\.onDone\(msg\.params \|\| \{\}\);/);
+    assert.match(wsClient, /case 'chat\.done': \{[\s\S]*this\._pullMessages\(chatId, \{ final: true \}\)\.then\(\(\) => \{[\s\S]*dashEmit\("chats-updated"\);[\s\S]*\}\)\.catch\(\(\) => \{[\s\S]*dashEmit\("chats-updated"\);[\s\S]*\}\)\.finally\(\(\) => \{[\s\S]*this\._notifyView\(chatId, 'onDone', msg\.params \|\| \{\}\);[\s\S]*resolve\(''\);/);
+    assert.match(wsClient, /resume\(chatId, taskId\) \{[\s\S]*case 'chat\.done': \{[\s\S]*this\._pullMessages\(chatId, \{ final: true \}\)\.then\(\(\) => \{[\s\S]*dashEmit\("chats-updated"\);[\s\S]*\}\)\.catch\(\(\) => \{[\s\S]*dashEmit\("chats-updated"\);[\s\S]*\}\)\.finally\(\(\) => \{[\s\S]*this\._notifyView\(chatId, 'onDone', msg\.params \|\| \{\}\);/);
   });
 
   it('wires chat goal intent through composer controls and lifecycle UI', () => {
