@@ -16,6 +16,7 @@ import { enforceRoute } from '../../../packages/agent-pool-mcp/src/runner/execut
 import { claudeRunGuard } from '../../../packages/agent-pool-mcp/src/runner/claude-run-guard.js';
 import { resolveRoute } from './resolve-route.js';
 import { contextBudgetErrors, resolveContextBudget } from './context-budget.js';
+import { delegationLimitTable, delegationPolicyErrors, resolveTechnicalContextPolicy } from './delegation-policy.js';
 
 /**
  * @typedef {object} PolicyDocument
@@ -141,6 +142,7 @@ export function validatePolicyDocument(document) {
     errors.push(`modelRouting.observedModel.onMismatch: must be one of ${OBSERVED_MODEL_ACTIONS.join(', ')}`);
   }
   errors.push(...contextBudgetErrors(modelRouting));
+  errors.push(...delegationPolicyErrors(modelRouting));
   for (let [id, layer] of Object.entries(isObject(modelRouting.projects) ? modelRouting.projects : {})) {
     let label = `modelRouting.projects.${id}`;
     if (!isObject(layer)) {
@@ -273,5 +275,8 @@ export function previewPolicy(context = {}, document = readPolicyDocument()) {
       contextBudget: resolveContextBudget({}, document.modelRouting ?? {}),
     },
     contextBudget: resolveContextBudget({ projectId: context.projectId ?? null }, document.modelRouting ?? {}),
+    // Every bound on delegated work for the previewed project, marked enforced or measured.
+    delegation: delegationLimitTable(context.projectId ?? null, routing),
+    technicalContext: resolveTechnicalContextPolicy(document.modelRouting ?? {}),
   };
 }

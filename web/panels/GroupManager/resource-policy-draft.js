@@ -258,6 +258,19 @@ const LAYER_FIELD_EDITS = {
   },
 };
 
+const DELEGATION_FIELD = /^delegation\.(\w+)$/;
+
+// A delegation limit of the layer (`delegation.<key>`): a number, or empty to inherit. A project layer
+// only lowers the global limits (Agent Pool delegation-limits.js).
+function delegationEdit(field) {
+  let key = DELEGATION_FIELD.exec(field)?.[1];
+  if (!key) return null;
+  return (target, value) => {
+    setOrDelete(child(target, 'delegation'), key, value === '' ? '' : Number(value));
+    pruneEmpty(target, ['delegation']);
+  };
+}
+
 function editDefaultLimit(target, field, value) {
   setOrDelete(child(child(target, 'limits'), 'default'), field, value === '' ? '' : Number(value));
   pruneEmpty(target, ['limits', 'default']);
@@ -274,7 +287,7 @@ function editDefaultLimit(target, field, value) {
  * @param {string|boolean} value
  */
 export function applyLayerEdit(modelRouting, layer, field, value) {
-  let handler = LAYER_FIELD_EDITS[field];
+  let handler = LAYER_FIELD_EDITS[field] ?? delegationEdit(field);
   if (!handler) return;
   handler(layerTarget(modelRouting, layer, true), value, layer);
   let projectId = layerProjectId(layer);
@@ -313,6 +326,9 @@ export function layerFields(modelRouting, effective, layer) {
     onMismatchPlaceholder: effective.observedModel?.onMismatch ?? '',
     contextBudget: own.contextBudget?.tokens === undefined ? '' : String(own.contextBudget.tokens),
     contextBudgetPlaceholder: String(effective.contextBudget?.tokens ?? ''),
+    delegation: {
+      ...(own.delegation ?? {}),
+    },
   };
 }
 
@@ -361,6 +377,37 @@ export function previewTableRows(rows) {
         label: row.allowed ? 'allowed' : row.refusal?.reason ?? 'refused',
         variant: row.allowed ? 'success' : 'error',
       },
+    },
+  }));
+}
+
+/**
+ * Table rows of the delegation limits of the previewed project: value, the layer that set it, and
+ * whether it is enforced, enforced at launch only, or only measured.
+ *
+ * @param {object[]} rows `delegation` rows of the preview
+ * @returns {object[]}
+ */
+export function delegationTableRows(rows) {
+  return rows.map(row => ({
+    id: row.key,
+    key: {
+      text: row.key,
+    },
+    value: {
+      text: row.value === null || row.value === undefined ? '-' : String(row.value),
+    },
+    source: {
+      text: row.source ?? '-',
+    },
+    enforcement: {
+      badge: {
+        label: row.enforcement,
+        variant: row.enforcement === 'enforced' ? 'success' : row.enforcement === 'measured' ? 'neutral' : 'warning',
+      },
+    },
+    at: {
+      text: row.at,
     },
   }));
 }

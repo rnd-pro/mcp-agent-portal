@@ -4,6 +4,7 @@ import {
   applyLayerEdit,
   applyModelEdit,
   applyRowEdit,
+  delegationTableRows,
   layerFields,
   layerOf,
   layerProjectId,
@@ -12,46 +13,12 @@ import {
   roleRows,
   stageRows,
 } from './resource-policy-draft.js';
+import { DELEGATION_COLUMNS, DELEGATION_INPUTS, PREVIEW_COLUMNS } from './policy-columns.js';
 import styles from './ResourcePolicy.css.js';
 
 const ENDPOINT = '/api/settings/resource-policy';
 const PREVIEW_DELAY_MS = 250;
 const COMPLEXITIES = ['normal', 'low', 'high'];
-const PREVIEW_COLUMNS = [
-  {
-    key: 'stage',
-    label: 'Stage',
-  },
-  {
-    key: 'provider',
-    label: 'Provider',
-  },
-  {
-    key: 'model',
-    label: 'Model',
-  },
-  {
-    key: 'tier',
-    label: 'Tier',
-  },
-  {
-    key: 'ceiling',
-    label: 'Ceiling (tier / tools)',
-  },
-  {
-    key: 'limits',
-    label: 'Soft / hard limit',
-  },
-  {
-    key: 'sources',
-    label: 'Set by a layer below global',
-  },
-  {
-    key: 'verdict',
-    label: 'Launch check',
-  },
-];
-
 async function requestJson(url, options) {
   let response = await fetch(url, options);
   let data = await response.json().catch(() => ({}));
@@ -103,6 +70,7 @@ export class ResourcePolicy extends Symbiote {
 
   renderCallback() {
     this.ref.table.setColumns(PREVIEW_COLUMNS);
+    this.ref.delegationTable.setColumns(DELEGATION_COLUMNS);
     this.addEventListener(POLICY_EDIT_EVENT, event => this.onRowEdit(event.detail));
     fillSelect(this.ref.complexity, COMPLEXITIES.slice(1), '', COMPLEXITIES[0]);
   }
@@ -200,6 +168,9 @@ export class ResourcePolicy extends Symbiote {
     this.ref.maxSteps.placeholder = fields.maxStepsPlaceholder;
     this.ref.allowPremium.checked = fields.allowPremium;
     this.ref.consultations.checked = fields.consultations;
+    for (let key of DELEGATION_INPUTS) {
+      this.ref[key].value = fields.delegation[key] ?? '';
+    }
     let claudeAuth = this._effective.auth?.claude;
     this.$.authText = claudeAuth
       ? `Claude Code: ${claudeAuth.mode} login only; paid overage ${claudeAuth.allowOverage ? 'allowed' : 'refused'}. API key or paid-credit runs are stopped and refused.`
@@ -285,6 +256,14 @@ export class ResourcePolicy extends Symbiote {
     this.ref.table.setData({
       rows: previewTableRows(preview.rows ?? []),
     });
+    let delegation = preview.delegation ?? [];
+    this.ref.delegationTable.setData({
+      rows: delegationTableRows(delegation),
+    });
+    for (let key of DELEGATION_INPUTS) {
+      let effective = delegation.find(row => row.key === `delegation.${key}`)?.value;
+      this.ref[key].placeholder = effective === null || effective === undefined ? 'none' : String(effective);
+    }
     let subagents = preview.subagents;
     this.$.subagentText = subagents?.model
       ? `Native sub-agents of a Claude Code run: ${subagents.model} (${subagents.tier}), at most ${subagents.maxConcurrent} at once.`
@@ -385,6 +364,36 @@ ResourcePolicy.template = html`
         </label>
       </div>
       <div class="rp-note" ${{ textContent: 'authText', '@hidden': '!isGlobal' }}></div>
+    </sn-card>
+    <sn-card process-inner-html="false">
+      <span slot="title">Delegation limits</span>
+      <div class="rp-grid">
+        <sn-field process-inner-html="false" variant="compact">
+          <span slot="label">Depth below the root</span>
+          <input type="number" min="1" step="1" data-field="delegation.maxDepth" ${{ ref: 'maxDepth', onchange: 'onLayerField' }}>
+        </sn-field>
+        <sn-field process-inner-html="false" variant="compact">
+          <span slot="label">Children per parent</span>
+          <input type="number" min="1" step="1" data-field="delegation.maxChildren" ${{ ref: 'maxChildren', onchange: 'onLayerField' }}>
+        </sn-field>
+        <sn-field process-inner-html="false" variant="compact">
+          <span slot="label">Runs under one root card</span>
+          <input type="number" min="1" step="1" data-field="delegation.maxRuns" ${{ ref: 'maxRuns', onchange: 'onLayerField' }}>
+        </sn-field>
+        <sn-field process-inner-html="false" variant="compact">
+          <span slot="label">Retries of a failed run</span>
+          <input type="number" min="0" step="1" data-field="delegation.maxRetries" ${{ ref: 'maxRetries', onchange: 'onLayerField' }}>
+        </sn-field>
+        <sn-field process-inner-html="false" variant="compact">
+          <span slot="label">Consultations per run</span>
+          <input type="number" min="1" step="1" data-field="delegation.maxConsultations" ${{ ref: 'maxConsultations', onchange: 'onLayerField' }}>
+        </sn-field>
+        <sn-field process-inner-html="false" variant="compact">
+          <span slot="label">Spend under one root, USD</span>
+          <input type="number" min="0.01" step="0.5" data-field="delegation.maxSpendUsd" ${{ ref: 'maxSpendUsd', onchange: 'onLayerField' }}>
+        </sn-field>
+      </div>
+      <sn-data-table ${{ ref: 'delegationTable' }}></sn-data-table>
     </sn-card>
     <sn-card process-inner-html="false" ${{ '@hidden': '!isGlobal' }}>
       <span slot="title">Providers</span>
