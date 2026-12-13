@@ -13,6 +13,8 @@ import {
   TaskRouter,
 } from '../../src/node/proxy/task-router.js';
 import { ChatWsServer } from '../../src/node/proxy/chat-ws-server.js';
+import { applyRunEvent } from '../../src/node/chat-events/run-events.js';
+import { mergeRunToolMessages } from '../../src/node/chat-events/run-result.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const TASK_ROUTER_PATH = resolve(__dirname, '../../src/node/proxy/task-router.js');
@@ -59,12 +61,19 @@ describe('TaskRouter terminal lifecycle handling', () => {
   });
 
   it('uses nullish fallbacks for falsy task result payload fields', () => {
-    let source = fs.readFileSync(TASK_ROUTER_PATH, 'utf8');
+    let msgs = [];
+    let state = { phase: 'thinking' };
+    applyRunEvent(msgs, 'task-falsy', { type: 'tool_use', id: 'call-1', name: 'Count', parameters: {} }, state);
+    applyRunEvent(msgs, 'task-falsy', { type: 'tool_result', tool_use_id: 'call-1', output: 0, status: 'success' }, state);
+    assert.equal(msgs[0].result, 0);
+    assert.equal(msgs[0].resultUnavailableReason, null);
 
-    assert.match(source, /let result = data\.output \?\? data\.status \?\? '';/);
-    assert.match(source, /result: tRes \? \(tRes\.output \?\? tRes\.status\) : null,/);
-    assert.doesNotMatch(source, /data\.output \|\| data\.status/);
-    assert.doesNotMatch(source, /tRes\.output \|\| tRes\.status/);
+    let merged = mergeRunToolMessages([], 'task-falsy', {
+      toolCalls: [{ id: 'call-2', name: 'Count', args: {} }],
+      toolResults: [{ id: 'call-2', output: 0, status: 'success' }],
+    });
+    assert.equal(merged[0].result, 0);
+    assert.equal(merged[0].resultUnavailableReason, null);
   });
 
   it('preserves tool correlation and timing fields in cached task events', () => {
@@ -213,9 +222,17 @@ describe('TaskRouter terminal lifecycle handling', () => {
       'Provider fallback: opencode/deepseek/deepseek-v4-pro -> codex/default. Reason: exit code 1',
     );
 
-    let source = fs.readFileSync(TASK_ROUTER_PATH, 'utf8');
-    assert.match(source, /case 'provider_fallback':/);
-    assert.match(source, /msgs\.push\(\{ role: 'system', text \}\);/);
+    let msgs = [];
+    applyRunEvent(msgs, 'task-fallback', {
+      type: 'provider_fallback',
+      from: { provider: 'opencode', model: 'deepseek/deepseek-v4-pro' },
+      to: { provider: 'codex', model: 'default' },
+      reason: 'exit code 1',
+    }, { phase: 'thinking' });
+    assert.equal(msgs.length, 1);
+    assert.equal(msgs[0].role, 'system');
+    assert.equal(msgs[0].text, 'Provider fallback: opencode/deepseek/deepseek-v4-pro -> codex/default. Reason: exit code 1');
+    assert.equal(Number.isFinite(msgs[0].ts), true);
   });
 
   it('replaces streaming agent text with the normalized final response', () => {
@@ -228,14 +245,19 @@ describe('TaskRouter terminal lifecycle handling', () => {
   });
 
   it('tags persisted agent, tool, and completion messages with task id', () => {
-    let source = fs.readFileSync(TASK_ROUTER_PATH, 'utf8');
+    let msgs = [];
+    let state = { phase: 'thinking' };
+    applyRunEvent(msgs, 'task-tag', { type: 'message', role: 'assistant', content: 'Working' }, state);
+    applyRunEvent(msgs, 'task-tag', { type: 'message', role: 'assistant', content: 'Working on it' }, state);
+    applyRunEvent(msgs, 'task-tag', { type: 'tool_use', id: 'call-1', name: 'Bash', parameters: { command: 'ls' } }, state);
+    assert.deepEqual(msgs.map(message => [message.role, message.taskId]), [
+      ['agent', 'task-tag'],
+      ['tool', 'task-tag'],
+    ]);
+    assert.equal(msgs[0].text, 'Working on it');
 
-    assert.match(source, /msgs\[lastIdx\] = \{ \.\.\.last, text, taskId \};/);
-    assert.match(source, /msgs\.push\(\{ role: 'agent', text, taskId, streaming: true \}\);/);
-    assert.match(source, /msgs\.push\(\{ role: 'agent', text: body, taskId, streaming: false \}\);/);
-    assert.match(source, /role: 'tool',\n\s+taskId,/);
-    assert.match(source, /resultSummary: summarizeToolResult/);
-    assert.match(source, /resultUnavailableReason: missingToolResultReason/);
+    let source = fs.readFileSync(TASK_ROUTER_PATH, 'utf8');
+    assert.match(source, /msgs\.push\(\{ role: 'agent', text: body, taskId, streaming: false, ts: Date\.now\(\) \}\);/);
     assert.match(source, /role: 'thinking',\n\s+taskId,/);
   });
 

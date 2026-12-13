@@ -4,6 +4,7 @@
  * @module api-routes-projects
  */
 import { getStateGraph } from '../state-graph.js';
+import { mergeClientChatMessages } from '../chat-events/chat-event.js';
 import { projectTabsFor } from '../project-tabs.js';
 import { projectTabSummary } from '../project-tab-summary.js';
 
@@ -513,7 +514,9 @@ export function createProjectRoutes(deps = {}) {
           return !t.startsWith('⏳') && !t.startsWith('✅') && !t.startsWith('⚠️') && t !== 'Processing...';
         });
         let sg = getGraph();
-        sg.replaceChatMessages(chatId, cleaned);
+        let stored = sg.getChat(chatId);
+        // Server-written events and run messages the client's list does not know survive (chat-event.js).
+        if (stored) sg.replaceChatMessages(chatId, mergeClientChatMessages(stored.messages, cleaned));
         broadcastChatUpdate(chatId);
         json(res, { ok: true });
       } catch (err) {
