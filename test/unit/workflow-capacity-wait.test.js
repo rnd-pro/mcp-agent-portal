@@ -293,6 +293,59 @@ describe('workflow board: resource waiting is not failure (F2)', () => {
     assert.equal(entryOf(card.id), null);
   });
 
+  it('stops a card whose route is refused in the decision lane, with no recovery or retry', async () => {
+    let card = readyCard('guarded');
+    enqueue(card);
+    let message = '❌ Model claude-opus-5-5 is tier premium, above the allowed tier. Nothing was started.';
+    pool.answer = {
+      isError: true,
+      content: [{ type: 'text', text: message }],
+      structuredContent: { routing: { refused: true, kind: 'routing', reason: 'tier_guard', message, provider: 'claude', model: 'claude-opus-5-5', tier: 'premium', stage: 'orchestrate' } },
+    };
+    let drain = await service.drainWorkflowQueue(board.id, {});
+    assert.equal(drain.admitted.length, 0);
+    let current = service.getCard(card.id);
+    assert.equal(current.columnId, 'needs-decision');
+    assert.equal(current.lifecycle, 'idle');
+    assert.deepEqual(current.recoveryFlags, [], 'no needs_audit: recovery must not retry a refused route');
+    assert.equal(current.metadata.escalation.kind, 'needs_decision');
+    assert.match(current.metadata.escalation.lastEscalation.detail, /refused the orchestrate route of guarded \(routing tier_guard\)/);
+    assert.equal(current.metadata.routeRefusal.reason, 'tier_guard');
+    let [run] = runsOf(card.id);
+    assert.equal(run.status, 'failed');
+    assert.equal(run.routing.refused, true);
+    assert.equal(run.routing.reason, 'tier_guard');
+    assert.equal(entryOf(card.id), null);
+    assert.equal(service.getWorkflowCardDetail({ cardId: card.id }).card.refusals[0].reason, 'tier_guard');
+
+    pool.answer = null;
+    clock += 10 * 60_000;
+    await service.drainWorkflowQueue(board.id, {});
+    await service.reconcileWorkflowRuntimeTasks({ boardId: board.id }, new Map(), { drive: true });
+    clock += 10 * 60_000;
+    await service.reconcileWorkflowRuntimeTasks({ boardId: board.id }, new Map(), { drive: true });
+    assert.equal(pool.calls.length, 1, 'nothing is delegated again until a human decides');
+    assert.equal(service.getCard(card.id).columnId, 'needs-decision');
+  });
+
+  it('stops an audit whose provider is disabled instead of re-driving it', async () => {
+    let card = readyCard('disabled', { columnId: 'quality-audit', owner: 'qa-engineer' });
+    let message = '❌ Provider "codex" is disabled on this installation. Task not started; it will not start on this provider.';
+    pool.answer = refusalResult(message, { reason: 'provider_disabled', terminal: true, provider: 'codex', until: null, retryAfterMs: null });
+    await service.orchestrateWorkItem({ cardId: card.id, mode: 'manual', force: true });
+    let current = service.getCard(card.id);
+    assert.equal(current.columnId, 'needs-decision');
+    assert.deepEqual(current.recoveryFlags, []);
+    assert.match(current.metadata.escalation.lastEscalation.detail, /refused the audit route of disabled \(provider provider_disabled\)/);
+    assert.deepEqual(runsOf(card.id).map(run => [run.status, run.routing?.reason]), [['failed', 'provider_disabled']]);
+
+    pool.answer = null;
+    service.updateWorkflowBoard({ patch: { mode: 'autonomous' }, actor: 'test', reason: 'test' });
+    clock += 10 * 60_000;
+    await service.reconcileWorkflowRuntimeTasks({ boardId: board.id }, new Map(), { drive: true });
+    assert.equal(pool.calls.length, 1, 'the refused audit is not started again');
+  });
+
   it('answers a completion wait when the card settles, without polling', async () => {
     let card = readyCard('settle');
     let immediate = await service.waitForCardSettlement({ cardId: card.id, timeoutMs: 1_000 });

@@ -105,6 +105,15 @@ conflict detail (branch, base ref, conflicting files) recorded on its metadata.
 The worktree and branch are kept intact so a human can resolve the conflict in
 place. The board never force-merges.
 
+## A refused route parks the card
+
+When Agent Pool refuses a run's route (a provider that is not enabled, the tier
+guard, an unknown model), waiting or retrying cannot start it. The run is recorded
+as failed with the refusal in `run.routing`, and the card parks in the
+**needs-decision** lane with the reason, without the `needs_audit` recovery flag,
+so neither recovery nor the audit re-drive starts it again. A capacity refusal is
+different: it waits in the admission queue.
+
 ## Reaping each drive pass
 
 `reconcileWorktreeCleanup` runs every drive pass (best-effort, idempotent) and

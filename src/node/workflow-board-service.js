@@ -23,6 +23,7 @@ import {
   normalizeWorkflowLeaseInput,
   normalizeWorkflowLifecycle,
   normalizeWorkflowRunInput,
+  normalizeWorkflowRouting,
   normalizeWorkflowUsage,
   normalizeWorkflowAutomation,
   normalizeColumnEntryPoint,
@@ -8540,6 +8541,29 @@ export function createWorkflowBoardService(opts = {}) {
       ?? null;
   }
 
+  // The refused route of a failed delegation: Agent Pool's routing refusal, or a terminal admission
+  // refusal (a provider that is not enabled). Null for any other failure.
+  function refusedRoute(delegated) {
+    if (delegated.routing?.refused) return normalizeWorkflowRouting(delegated.routing);
+    let failure = delegated.sideEffects?.[0];
+    if (!failure?.admission?.terminal) return null;
+    return normalizeWorkflowRouting({
+      refused: true,
+      kind: 'provider',
+      reason: failure.admission.reason ?? 'provider_disabled',
+      message: failure.admission.message ?? failure.error,
+      provider: failure.admission.provider,
+    });
+  }
+
+  function routeRefusalDecisionText(board, card, refusal) {
+    let stage = refusal.stage ?? cardColumnAction(board, card);
+    let cause = [refusal.kind, refusal.reason].filter(Boolean).join(' ');
+    return `Agent Pool refused the ${stage} route of ${card.id} (${cause}): ${refusal.message ?? 'no message'}. `
+      + 'Waiting or retrying cannot start it. Decide: change the card provider or model, add a model '
+      + 'authorization, enable the provider, or reject the card.';
+  }
+
   // Agent Pool refused to start the run (host capacity, concurrency limit, provider cooldown or a full
   // resource group): the card waits, it has not failed. Drop the `requested` run and its lease in one
   // commit, keep the card's chat and goal for the next attempt, and write no failed run, recovery flag
@@ -8735,13 +8759,18 @@ export function createWorkflowBoardService(opts = {}) {
     // run + needs_audit so it does not loop in the queue.
     let refusal = delegationFailed ? classifyAdmissionRefusal(delegated.sideEffects?.[0], now()) : null;
     if (refusal) return waitForAdmission(board, card, run, delegated, refusal, effectiveArgs, principal);
+    // A refused route (a disabled provider, the tier guard, an unknown model) cannot start by waiting or
+    // retrying: the run fails with the refusal on it and the card stops in the decision lane instead of
+    // entering recovery.
+    let routeRefusal = delegationFailed ? refusedRoute(delegated) : null;
+    let parkForRoute = Boolean(routeRefusal && decisionColumnId(board));
     let slotRejected = false;
     let taskIds = uniqueArray([...run.taskIds, ...delegated.taskIds]);
     let nextRun = normalizeWorkflowRunInput({
       ...run,
       status: delegated.ok ? 'running' : delegationFailed ? 'failed' : run.status,
       taskIds,
-      routing: delegated.routing ?? run.routing,
+      routing: routeRefusal ?? delegated.routing ?? run.routing,
       projectOrchestrator: delegated.projectOrchestrator ?? null,
     }, { id: run.id, now: ts, updatedAt: now() });
     let nextColumnId = delegated.ok && stageAction === 'orchestrate'
@@ -8770,7 +8799,7 @@ export function createWorkflowBoardService(opts = {}) {
     let nextCard = normalizeWorkflowCardInput({
       ...card,
       columnId: nextColumnId,
-      recoveryFlags: delegationFailed
+      recoveryFlags: delegationFailed && !parkForRoute
         ? uniqueArray([...normalizeRecoveryFlags(card.recoveryFlags), 'needs_audit'])
         : card.recoveryFlags,
       metadata: {
@@ -8802,6 +8831,23 @@ export function createWorkflowBoardService(opts = {}) {
     ];
     if (delegationFailed) {
       ops.push({ op: 'delete', path: `workflowLeases/${card.id}` });
+    }
+    if (parkForRoute) {
+      let reason = routeRefusalDecisionText(board, card, routeRefusal);
+      let park = parkCardForDecisionOps(board, nextCard, reason, {
+        type: 'decision',
+        resolution: 'needs_decision',
+        detail: reason,
+        routeRefusal,
+      }, principal, now(), {
+        routeRefusal: {
+          ...routeRefusal,
+          runId: run.id,
+          at: now(),
+        },
+      });
+      ops.splice(1, 1, ...park.ops);
+      nextCard = park.card;
     }
     if (nextColumnId !== card.columnId || delegated.sideEffects.length > 0) {
       let eventId = nextId(makeId, 'orchestration');
