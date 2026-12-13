@@ -7284,8 +7284,25 @@ export function createWorkflowBoardService(opts = {}) {
     return { ok: true, projection };
   }
 
+  // The registered project (`projects/<id>`) whose repository is `repoPath`, or null.
+  function registeredProjectIdForRepo(repoPath) {
+    let target = textOrNull(repoPath) ? path.resolve(repoPath) : null;
+    if (!target) return null;
+    let match = Object.entries(getCollection(stateGraph, 'projects'))
+      .find(([, project]) => textOrNull(project?.path) && path.resolve(project.path) === target);
+    return match?.[0] ?? null;
+  }
+
   async function createWorkItem(args = {}, context = {}) {
     let principal = resolvePrincipal(context);
+    // A new work item without a project (a tracker task, an intake without one) belongs to the
+    // registered project of the repository it runs in, so the project view shows it and its project
+    // orchestrator session is that project's.
+    let cardId = textOrNull(args.id ?? args.cardId ?? args.card_id);
+    if (!textOrNull(args.projectId ?? args.project_id) && !(cardId && stateGraph.get(`workflowCards/${cardId}`))) {
+      let projectId = registeredProjectIdForRepo(textOrNull(args.cwd) ?? projectRoot);
+      if (projectId) args = { ...args, projectId };
+    }
     let result = createOrUpdateCard(args, principal);
     if (result.ok === false) return result;
     let orchestration = await maybeAutoOrchestrateCard(result.board, result.card, args, { ...context, principal });

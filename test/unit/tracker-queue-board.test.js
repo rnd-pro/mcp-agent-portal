@@ -289,6 +289,32 @@ describe('tracker queue on the workflow board', () => {
     assert.equal(service.getCard('tracker-ops-14').metadata.deliverable, 'code');
   });
 
+  it('puts tracker cards in the registered project of the board repository, so the project view shows them', async () => {
+    let dispatcher = createBoardDispatcher({
+      service,
+      sourceId: 'memory:test',
+    });
+    let task = taskId => ({
+      taskId,
+      title: taskId,
+      description: '',
+      status: 'In progress',
+      claimedStatus: 'To do',
+      fields: {},
+    });
+    await dispatcher.start(task('OPS-20'));
+    assert.equal(service.getCard('tracker-ops-20').projectId, null, 'no registered project: no project id');
+
+    let { id: projectId } = sg.addProject({
+      path: tmpDir,
+      name: 'repo',
+    });
+    await dispatcher.start(task('OPS-21'));
+    assert.equal(service.getCard('tracker-ops-21').projectId, projectId);
+    let projectCards = service.getBoardProjection({ projectId }).cards.map(card => card.id);
+    assert.deepEqual(projectCards, ['tracker-ops-21']);
+  });
+
   it('runs as a portal plugin that polls its configured source', async () => {
     let previousStateDir = process.env.PORTAL_STATE_DIR;
     process.env.PORTAL_STATE_DIR = path.join(tmpDir, 'portal');
