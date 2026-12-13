@@ -4,6 +4,7 @@ export default `
 }
 
   pg-code-viewer {
+    --sn-code-gutter-bg: var(--sn-sys-surface);
     display: block;
     height: 100%;
     overflow: hidden;
