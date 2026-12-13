@@ -1010,6 +1010,10 @@ export const PORTAL_LOCALE_MESSAGES = Object.freeze({
     'portal.workflow.toolbar.policy': 'Models and limits: the resource policy of this scope',
     'portal.settings.policyNote': 'Board stages run the exact model of each tier in the resource policy; this list is the model catalog for chats and groups.',
     'portal.settings.openPolicy': 'Resource policy',
+    'portal.settings.discovered': 'Discovered models: {list}',
+    'portal.settings.discoveredOpencode': '{count} OpenCode',
+    'portal.settings.discoveredCodex': '{count} Codex',
+    'portal.settings.discoveryNone': 'None of the enabled providers lists its models through its CLI',
   },
   ru: {
     'portal.topbar.workspaceNotSelected': 'Рабочая область не выбрана',
@@ -2022,6 +2026,10 @@ export const PORTAL_LOCALE_MESSAGES = Object.freeze({
     'portal.workflow.toolbar.policy': 'Модели и лимиты: политика ресурсов этой области',
     'portal.settings.policyNote': 'Этапы доски запускают точную модель каждого уровня из политики ресурсов; этот список — каталог моделей для чатов и групп.',
     'portal.settings.openPolicy': 'Политика ресурсов',
+    'portal.settings.discovered': 'Найдено моделей: {list}',
+    'portal.settings.discoveredOpencode': '{count} OpenCode',
+    'portal.settings.discoveredCodex': '{count} Codex',
+    'portal.settings.discoveryNone': 'Ни один из включённых провайдеров не перечисляет свои модели через CLI',
   },
   es: {
     'portal.topbar.workspaceNotSelected': 'Espacio de trabajo no seleccionado',
@@ -3034,5 +3042,9 @@ export const PORTAL_LOCALE_MESSAGES = Object.freeze({
     'portal.workflow.toolbar.policy': 'Modelos y límites: la política de recursos de este ámbito',
     'portal.settings.policyNote': 'Las etapas del tablero ejecutan el modelo exacto de cada nivel de la política de recursos; esta lista es el catálogo de modelos para chats y grupos.',
     'portal.settings.openPolicy': 'Política de recursos',
+    'portal.settings.discovered': 'Modelos encontrados: {list}',
+    'portal.settings.discoveredOpencode': '{count} OpenCode',
+    'portal.settings.discoveredCodex': '{count} Codex',
+    'portal.settings.discoveryNone': 'Ninguno de los proveedores activos lista sus modelos con su CLI',
   },
 });

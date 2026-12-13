@@ -1123,7 +1123,13 @@ export class SettingsPanel extends Symbiote {
         let details = Object.values(r.errors || {}).join(' · ') || `HTTP ${response.status}`;
         throw new Error(details);
       }
-      this._setModelStatus(`Discovered ${r.count} OpenCode and ${r.codexCount || 0} Codex models`, "accent");
+      // Only the offered providers are named: a provider the policy disables was not asked for its models.
+      let offered = this._providers ?? MODEL_PROVIDERS;
+      let found = [
+        offered.includes('opencode') ? tPortal('settings.discoveredOpencode', { count: r.count || 0 }) : '',
+        offered.includes('codex') ? tPortal('settings.discoveredCodex', { count: r.codexCount || 0 }) : '',
+      ].filter(Boolean);
+      this._setModelStatus(found.length ? tPortal('settings.discovered', { list: found.join(', ') }) : tPortal('settings.discoveryNone'), "accent");
     } catch (e) {
       this._setModelStatus(`Sync failed: ${e.message}`, "error");
     } finally {
