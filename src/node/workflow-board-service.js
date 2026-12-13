@@ -53,6 +53,7 @@ import {
 } from '../iso/workflow-board.js';
 import { parseMarkdownFrontmatter } from './agents/frontmatter.js';
 import { prepareDelegateTaskCall } from './proxy/chat-delegate-routing.js';
+import { createWorkspaceDocResultDelivery, resultDocumentOf } from './google-workspace/doc-result-delivery.js';
 import {
   branchAheadOfBase,
   cardCommitMessage,
@@ -602,6 +603,24 @@ function normalizeCardId(args = {}) {
   return cardId;
 }
 
+// Why a result document cannot take a card's result (doc-result-delivery.js conflict reasons).
+const RESULT_CONFLICT_REASONS = {
+  document_changed: 'the document changed since the work started',
+  missing_baseline: 'the document revision the work started from was not recorded',
+  unconfirmed_write: 'an earlier delivery may have written it and was not confirmed',
+  no_result: 'the work run left no result text',
+};
+
+function withResultDelivery(card, record) {
+  return {
+    ...card,
+    metadata: {
+      ...card.metadata,
+      resultDelivery: record,
+    },
+  };
+}
+
 export function createWorkflowBoardService(opts = {}) {
   let {
     stateGraph,
@@ -655,10 +674,25 @@ export function createWorkflowBoardService(opts = {}) {
     // Cross-process turn leases of the project orchestrator sessions, beside the state snapshot. A state
     // graph without a snapshot path (an in-memory harness) keeps only the in-process check.
     orchestratorLeaseDir = stateGraph?.snapshotPath ? path.join(path.dirname(stateGraph.snapshotPath), 'project-orchestrators') : null,
+    // Revision-guarded result delivery to a card's result document (google-workspace/doc-result-delivery.js).
+    docResultDelivery = null,
   } = opts;
   if (!stateGraph) {
     throw new Error('Workflow board service requires a StateGraph instance.');
   }
+  let resultDelivery = docResultDelivery ?? createWorkspaceDocResultDelivery({
+    now,
+    journal: {
+      get: key => stateGraph.get(`docResultDeliveries/${key}`) ?? null,
+      set: (key, entry) => stateGraph.commit([
+        {
+          op: 'set',
+          path: `docResultDeliveries/${key}`,
+          value: entry,
+        },
+      ], WORKFLOW_SOURCE),
+    },
+  });
   let projectOrchestrators = createProjectOrchestrators({
     stateGraph,
     now,
@@ -5906,6 +5940,75 @@ export function createWorkflowBoardService(opts = {}) {
     };
   }
 
+  // The newest completed run that is the card's work rather than its audit: the result its document receives.
+  function resultRunOf(cardRuns, runtimeTasks) {
+    return cardRuns
+      .filter(run => run.status === 'completed' && auditRunVerdict(run, runtimeTasks) === null)
+      .sort((a, b) => Number(a.completedAt ?? a.updatedAt ?? 0) - Number(b.completedAt ?? b.updatedAt ?? 0))
+      .at(-1) ?? null;
+  }
+
+  // Delivers the card's result to its result document before the card closes. `close` with the delivery
+  // record when the card may close (no result document, or the result is written); otherwise the ops that
+  // hold it: a stale result waits for the revision replan, and a changed document or a failed delivery parks
+  // the card for a person's decision. A parked card's baseline is cleared, so its rerun starts from the
+  // document as it is then.
+  async function resultDocumentDelivery(board, card, cardRuns, runtimeTasks, principal, ts) {
+    let document = resultDocumentOf(card);
+    if (!document) {
+      return {
+        close: true,
+        record: null,
+        ops: [],
+      };
+    }
+    let run = resultRunOf(cardRuns, runtimeTasks);
+    let record = await resultDelivery.deliver({
+      card,
+      run: run ?? {
+        id: 'no-result',
+        inputRevision: null,
+      },
+      text: run ? workerFinalAnswerText(run, runtimeTasks) : null,
+      currentInputRevision: () => workRevisionOf(getCard(card.id)),
+    });
+    if (record.status === 'delivered') {
+      return {
+        close: true,
+        record,
+        ops: [],
+      };
+    }
+    if (record.status === 'stale') {
+      return {
+        close: false,
+        record,
+        ops: [],
+      };
+    }
+    let reason = record.status === 'conflict'
+      ? `Result document ${document.documentId} cannot take the result of ${card.id}: ${RESULT_CONFLICT_REASONS[record.reason] ?? record.reason}. Decide whether to rerun the work against the current document or to move the result by hand.`
+      : `Result document ${document.documentId} did not receive the result of ${card.id}: ${record.error ?? record.reason}. Decide whether to retry the delivery or to move the result by hand.`;
+    let parked = parkCardForDecisionOps(board, card, reason, {
+      type: 'doc_result_delivery',
+      status: record.status,
+      documentId: document.documentId,
+      baseRevision: record.baseRevision ?? null,
+      currentRevision: record.currentRevision ?? null,
+    }, principal, ts, {
+      resultDocument: {
+        ...card.metadata.resultDocument,
+        baseRevision: null,
+      },
+      resultDelivery: record,
+    });
+    return {
+      close: false,
+      record,
+      ops: parked?.ops ?? [],
+    };
+  }
+
   // A daemon-signed floor check. Autonomous mode delegates the human/independent sign-off to the
   // daemon; the signature records that delegation explicitly (signedBy:'daemon') for the audit trail.
   function daemonSignedCheck(reason, at) {
@@ -6465,6 +6568,13 @@ export function createWorkflowBoardService(opts = {}) {
               latestCard = { ...latestCard, recoveryFlags: normalizeRecoveryFlags([...flags].filter(f => f !== 'needs_audit')) };
             }
             if (!needsPublish) {
+              let delivery = await resultDocumentDelivery(board, latestCard, cardRuns, runtimeTasks, principal, runtimeNow);
+              if (!delivery.close) {
+                cardOps.push(...delivery.ops);
+                commitCardOps(card.id, baseVersion, cardOps);
+                continue;
+              }
+              if (delivery.record) latestCard = withResultDelivery(latestCard, delivery.record);
               let wt = cardWorktree(latestCard);
               if (wt) {
                 await worktreeOps.removeWorktree({ repoRoot: wt.repoRoot ?? cardBaseRepo(latestCard), worktreePath: wt.path });
@@ -6663,6 +6773,13 @@ export function createWorkflowBoardService(opts = {}) {
           };
           merged.push({ cardId: card.id, branch: wt.branch });
         }
+        let delivery = await resultDocumentDelivery(board, latestCard, cardRuns, runtimeTasks, principal, runtimeNow);
+        if (!delivery.close) {
+          cardOps.push(...delivery.ops);
+          commitCardOps(card.id, baseVersion, cardOps);
+          continue;
+        }
+        if (delivery.record) latestCard = withResultDelivery(latestCard, delivery.record);
         let advance = runtimeAdvanceCardOps(
           board, latestCard, closeColumnId, principal, runtimeNow,
           `Autonomous release tail: published, closing ${card.id} to ${closeColumnId}.`,
@@ -8720,6 +8837,15 @@ export function createWorkflowBoardService(opts = {}) {
         goalId: card.entityRefs.goalId,
         routing: null,
       };
+    }
+    // The Doc revision the work of this task input revision starts from: its result is written only onto it.
+    if (resultDocumentOf(card)) {
+      let documentBaseline = await resultDelivery.baseline(card, workRevisionOf(card));
+      if (documentBaseline) {
+        persistCardMetadata(card, metadata => {
+          metadata.resultDocument = documentBaseline;
+        });
+      }
     }
     let desiredAgent = textOrNull(args.agent ?? args.agent_slug ?? card.assignedAgent) ?? 'orchestrator';
     // The orchestrate column runs the card's owner: the orchestrator role plans and delegates there (a
