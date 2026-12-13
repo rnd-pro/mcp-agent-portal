@@ -7,6 +7,7 @@ import {
 import { normalizeWorkflowUsage } from '../../iso/workflow-board.js';
 import { compactRedacted, redactPayload, redactText } from '../chat-events/redaction.js';
 import { applyRunEvent } from '../chat-events/run-events.js';
+import { waitEndedEvent } from '../chat-events/run-waits.js';
 import { delegationEvent } from '../chat-events/config-events.js';
 import {
   cancelledEvent,
@@ -314,7 +315,7 @@ export class TaskRouter {
       if (isTerminalTaskNotificationType(type)) {
         if (chatId) {
           if (chatWsServer) chatWsServer.taskChatMap.delete(taskId);
-          this._streamState.delete(taskId);
+          this._endStreamState(chatId, taskId);
           if (type === 'cancelled') {
             this._finalizeCancelledTask(chatId, taskId, chatWsServer);
             return;
@@ -337,13 +338,13 @@ export class TaskRouter {
     if (isTerminalTaskNotificationType(type)) {
       if (type === 'cancelled') {
         if (chatId) chatWsServer.taskChatMap.delete(taskId);
-        this._streamState.delete(taskId);
+        this._endStreamState(chatId, taskId);
         this._finalizeCancelledTask(chatId, taskId, chatWsServer);
         return;
       }
 
       // Clean up streaming state
-      this._streamState.delete(taskId);
+      this._endStreamState(chatId, taskId);
 
       let method = type === 'done' ? 'chat.done' : 'chat.error';
       fetchTaskResult(this.mcpProxy, taskId).then(result => {
@@ -378,6 +379,21 @@ export class TaskRouter {
         chatWsServer.broadcastTaskEvent(taskId, 'chat.meta', metaDelta);
       }
     }
+  }
+
+  /**
+   * Forget a task's stream state at its end; a wait still open is closed in the chat.
+   * @param {string|null} chatId
+   * @param {string} taskId
+   */
+  _endStreamState(chatId, taskId) {
+    let state = this._streamState.get(taskId);
+    this._streamState.delete(taskId);
+    if (!state?.wait || !chatId) return;
+    let { event, upsert } = waitEndedEvent(taskId, state, {
+      chatId,
+    });
+    this._getStateGraph().appendChatEvent(chatId, event, { upsert });
   }
 
   /**

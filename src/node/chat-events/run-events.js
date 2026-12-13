@@ -7,6 +7,7 @@ import {
   redactPayload,
   redactText,
 } from './redaction.js';
+import { waitEndedEvent, waitEvent } from './run-waits.js';
 
 /**
  * @typedef {object} StreamState
@@ -274,6 +275,25 @@ function runEventsOf(taskId, data, context) {
         },
       },
     }],
+    rate_limit: () => [{
+      event: {
+        ...base,
+        key: eventKey(taskId, data, `rate_limit:${data.status}:${data.rateLimitType}`),
+        class: 'observed',
+        kind: 'quota',
+        type: 'rate_limit',
+        source: 'claude-code',
+        summary: `Rate limit ${data.status ?? 'reported'}${data.rateLimitType ? ` (${data.rateLimitType})` : ''}`,
+        status: data.status === 'allowed' ? null : data.status === 'rejected' ? 'rejected' : 'warning',
+        details: {
+          limitStatus: data.status ?? null,
+          rateLimitType: data.rateLimitType ?? null,
+          resetsAt: Number.isFinite(data.resetsAt) ? new Date(data.resetsAt * 1000).toISOString() : null,
+          overageStatus: data.overageStatus ?? null,
+          usingOverage: data.usingOverage ?? null,
+        },
+      },
+    }],
     api_retry: () => [{
       upsert: true,
       event: {
@@ -318,8 +338,11 @@ export function applyRunEvent(msgs, taskId, data, state, context = {}) {
   if (data.type === 'message' && data.role === 'system') {
     state.phase = 'thinking';
     state.thinkingStatus = compactRedacted(data.content ?? '');
+    let wait = waitEvent(taskId, data, state, context, ts);
+    if (wait) change.events.push(wait);
     return change;
   }
+  if (state.wait) change.events.push(waitEndedEvent(taskId, state, context));
 
   if (data.type === 'message' && data.role === 'assistant' && parent) {
     // A native sub-agent's text is its report to the main thread: an event, not part of the answer.
@@ -434,6 +457,6 @@ export function applyRunEvent(msgs, taskId, data, state, context = {}) {
     return change;
   }
 
-  change.events = runEventsOf(taskId, data, context);
+  change.events.push(...runEventsOf(taskId, data, context));
   return change;
 }

@@ -19,6 +19,7 @@ import { resolveRequestedPort } from '../server/network-access.js';
 import { portalConfigPath, portalStatePath } from '../ops/portal-paths.js';
 import { updateConfig } from '../config-store.js';
 import { ServerProcessRegistry, stopOrphanedServers } from './server-process-registry.js';
+import { attachBoardChatProjection } from '../chat-events/board-projection.js';
 
 let pkgJson;
 try {
@@ -891,6 +892,16 @@ export class MCPProxyManager {
    */
   initStateSync() {
     let sg = getStateGraph();
+    // Board facts (stage, owner command, decision, revision, intake, waits, pause, checkpoint) in their chats.
+    attachBoardChatProjection(sg, {
+      waitingOf: (cardId) => {
+        try {
+          return this.workflowBoardService?.cardWaiting?.(cardId);
+        } catch {
+          return undefined;
+        }
+      },
+    });
     const { MAX_WS_QUEUE } = /** @type {any} */ (
       /** @type {typeof import('../state-graph.js')} */ ({MAX_WS_QUEUE: 500})
     );
