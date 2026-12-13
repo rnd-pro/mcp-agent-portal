@@ -13,6 +13,7 @@
 
 // The task tracker ids come from the same reader Agent Pool's run guard denies them with.
 export { trackerSpreadsheetIds } from '../../../packages/agent-pool-mcp/src/runner/agent-access.js';
+import { taskScopeOf } from '../../../packages/agent-pool-mcp/src/runner/agent-access.js';
 
 const FILE_ARGUMENTS = [
   'documentId',
@@ -34,6 +35,10 @@ export const EXPECTED_REVISION_ARGUMENT = 'expectedRevision';
  * @property {string|null} [stage]
  * @property {string|null} [projectId]
  * @property {string[]} [taskFiles] Google file and folder ids the route's own task links to
+ * @property {string} [schema] `task-scope/v1` when the route is the task's resolved scope (task-scope.js)
+ * @property {{files: string[], folders: string[]}} [allow] the resolved scope's allow lists
+ * @property {string[]} [write] the resolved scope's write grant
+ * @property {string[]} [deny] the resolved scope's denied files
  */
 
 /**
@@ -118,6 +123,15 @@ export function createAgentScope({ scope, parentsOf, revisionOf }) {
    * @param {AgentRoute|null} route
    */
   function grant(route) {
+    // A task's resolved scope carries its own grant: every route of the task gets the same one.
+    if (route?.verified && route.schema && route.allow) {
+      return {
+        files: new Set(route.allow.files),
+        folders: new Set(route.allow.folders),
+        write: new Set(route.write ?? []),
+        restricted: route.allow.files.length > 0 || route.allow.folders.length > 0,
+      };
+    }
     let role = route?.verified && route.role ? scope.roles[route.role] : null;
     let project = route?.verified && route.projectId ? scope.projects[route.projectId] : null;
     let taskFiles = route?.verified ? idList(route.taskFiles) : [];
@@ -189,7 +203,7 @@ export function createAgentScope({ scope, parentsOf, revisionOf }) {
     async authorize({ product, tool, args, readOnly }, route) {
       if (!scope.enabled) return null;
       let ids = fileIdsOf(args);
-      let denied = ids.find(id => scope.deny.has(id));
+      let denied = ids.find(id => scope.deny.has(id) || route?.deny?.includes(id));
       if (denied) {
         return {
           reason: 'file_denied',
@@ -233,7 +247,7 @@ export function createAgentScope({ scope, parentsOf, revisionOf }) {
       let visible = (item) => {
         let id = typeof item?.id === 'string' ? item.id : null;
         if (!id) return true;
-        if (scope.deny.has(id)) return false;
+        if (scope.deny.has(id) || route?.deny?.includes(id)) return false;
         if (!routeGrant.restricted || routeGrant.files.has(id)) return true;
         let itemParents = [
           ...idList(item.parents),
@@ -296,14 +310,25 @@ export function createAgentScope({ scope, parentsOf, revisionOf }) {
 /**
  * The route of a hub caller from its verified binding: the agent slug the task was started as, the stage
  * and project of the Portal task and workflow run it belongs to, and the Google files its card links to.
- * Without a binding the caller is unverified (least privilege).
- * @param {object} context `{ verifiedSlug, verifiedTaskId }` from the hub session
+ * A binding that carries the task's resolved scope (task-scope.js) returns that scope. Without a binding the
+ * caller is unverified (least privilege).
+ * @param {object} context `{ verifiedSlug, verifiedTaskId, verifiedScope }` from the hub session
  * @param {{ get: (path: string) => any }|null} stateGraph
  * @returns {AgentRoute}
  */
 export function callerRoute(context = {}, stateGraph = null) {
   let role = context?.verifiedSlug ?? null;
   let taskId = context?.verifiedTaskId ?? null;
+  // The scope the task was resolved with at intake, carried by its per-task secret.
+  let resolved = role ? taskScopeOf(context?.verifiedScope) : null;
+  if (resolved) {
+    return {
+      ...resolved,
+      verified: true,
+      taskId,
+      role: resolved.role ?? role,
+    };
+  }
   if (!role) {
     return {
       verified: false,

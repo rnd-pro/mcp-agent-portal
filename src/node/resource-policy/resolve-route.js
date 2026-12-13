@@ -21,6 +21,7 @@ import {
   tierRank,
 } from '../../../packages/agent-pool-mcp/src/runner/model-routing.js';
 import { readProviderSettings } from '../../../packages/agent-pool-mcp/src/runner/provider-policy.js';
+import { readExecutorPolicy, selectExecutor } from './executor-capabilities.js';
 
 /** @typedef {import('../../../packages/agent-pool-mcp/src/runner/model-routing.js').ModelRoutingPolicy} ModelRoutingPolicy */
 /** @typedef {import('../../../packages/agent-pool-mcp/src/runner/execution-route.js').ResolvedRoute} ResolvedRoute */
@@ -103,11 +104,13 @@ function runLimits(routing, project, stage) {
  * @param {object} [policies]
  * @param {ModelRoutingPolicy} [policies.routing]
  * @param {ReturnType<typeof readProviderSettings>} [policies.providerSettings]
+ * @param {ReturnType<typeof readExecutorPolicy>} [policies.executors] provider capabilities and stage requirements
  * @returns {ResolvedRoute & {refused?: boolean, message?: string}}
  */
 export function resolveRoute(request = {}, {
   routing = readModelRouting(),
   providerSettings = readProviderSettings(),
+  executors = readExecutorPolicy(),
 } = {}) {
   let stage = String(request.stage || 'delegate');
   let role = request.role ? String(request.role) : null;
@@ -137,12 +140,21 @@ export function resolveRoute(request = {}, {
   let sources = {};
   let reasons = [];
 
-  let [providerSource, provider] = mostSpecific([
-    ['global', providerSettings.default],
+  // The executor: a task or project provider pin, else the first enabled provider with the capabilities the
+  // stage requires (executor-capabilities.js).
+  let providerPin = mostSpecific([
     ['project', project?.provider],
     ['task', request.provider ? String(request.provider).toLowerCase() : null],
-  ]) ?? ['global', null];
-  sources.provider = providerSource;
+  ]);
+  let executor = selectExecutor({
+    stage,
+    pin: providerPin,
+    providerSettings,
+    routing,
+    executors,
+  });
+  let provider = executor.provider;
+  sources.provider = executor.source;
 
   let [ceilingSource, maxTier] = mostSpecific([
     ['global', routing.maxTier],
@@ -173,10 +185,15 @@ export function resolveRoute(request = {}, {
     },
     limits,
     authorization,
+    executor: {
+      required: executor.required,
+      capabilities: executor.capabilities,
+      skipped: executor.skipped,
+    },
     resolvedBy: /** @type {'portal'} */ ('portal'),
   };
   if (!provider) {
-    return refusedRoute('no_enabled_provider', 'No agent provider is enabled on this installation.', stage);
+    return refusedRoute(executor.refusal.reason, executor.refusal.message, stage);
   }
   if (isModellessProvider(provider)) {
     let model = explicitModel(request.model) || null;

@@ -971,6 +971,12 @@ export const PORTAL_LOCALE_MESSAGES = Object.freeze({
     // Sidebar groups: the tab's own tools and the pinned global tools.
     'portal.sidebar.allProjects': 'All projects',
     'portal.sidebar.global': 'Global',
+    // Paused and suspended runs.
+    'portal.workflow.status.suspending': 'Suspending',
+    'portal.workflow.status.suspended': 'Suspended',
+    'portal.workflow.status.paused': 'Paused',
+    'portal.workflow.waiting.paused': 'Paused, waits for a resume',
+    'portal.inspector.waitClass.owner': 'owner',
   },
   ru: {
     'portal.topbar.workspaceNotSelected': 'Рабочая область не выбрана',
@@ -1944,6 +1950,12 @@ export const PORTAL_LOCALE_MESSAGES = Object.freeze({
     // Sidebar groups: the tab's own tools and the pinned global tools.
     'portal.sidebar.allProjects': 'Все проекты',
     'portal.sidebar.global': 'Общие',
+    // Paused and suspended runs.
+    'portal.workflow.status.suspending': 'Приостанавливается',
+    'portal.workflow.status.suspended': 'Приостановлено',
+    'portal.workflow.status.paused': 'На паузе',
+    'portal.workflow.waiting.paused': 'На паузе, ждёт возобновления',
+    'portal.inspector.waitClass.owner': 'владелец',
   },
   es: {
     'portal.topbar.workspaceNotSelected': 'Espacio de trabajo no seleccionado',
@@ -2917,5 +2929,11 @@ export const PORTAL_LOCALE_MESSAGES = Object.freeze({
     // Sidebar groups: the tab's own tools and the pinned global tools.
     'portal.sidebar.allProjects': 'Todos los proyectos',
     'portal.sidebar.global': 'Global',
+    // Paused and suspended runs.
+    'portal.workflow.status.suspending': 'Suspendiéndose',
+    'portal.workflow.status.suspended': 'Suspendida',
+    'portal.workflow.status.paused': 'En pausa',
+    'portal.workflow.waiting.paused': 'En pausa, espera reanudación',
+    'portal.inspector.waitClass.owner': 'propietario',
   },
 });

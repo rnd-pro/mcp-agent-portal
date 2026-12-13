@@ -196,6 +196,27 @@ describe('project orchestrator sessions', () => {
     assert.equal(service.getCard('task').columnId, 'quality-audit');
   });
 
+  // R6-11 live: a rework turn after a failed audit cleared the escalation and sent the card straight back to audit.
+  it('hands the plan of a rework turn that clears an open escalation to the execute stage, not back to audit', async () => {
+    readyCard('rework', {
+      metadata: {
+        escalation: {
+          kind: 'rework',
+          detail: 'Quality audit reported FAIL for rework; returning to the orchestrator to re-route.',
+          attemptCount: 1,
+        },
+      },
+    });
+    assert.ok(service.getCard('rework').metadata.escalation, 'the rework episode is open');
+    await service.orchestrateWorkItem({ cardId: 'rework', force: true });
+
+    await finish('rework', 'Plan: redo the missing step.\nWORKFLOW_RESULT: completed');
+    let card = service.getCard('rework');
+    assert.equal(card.columnId, 'in-progress');
+    assert.equal(card.metadata.escalation, undefined, 'the planned rework clears the episode');
+    assert.match(card.metadata.plan.text, /redo the missing step/);
+  });
+
   it('skips the planning turn of a low complexity card: no model call, its task is the plan in the execute stage', async () => {
     readyCard('small', { complexity: 'low', acceptanceCriteria: ['The flag is renamed'] });
     let skipped = await service.orchestrateWorkItem({ cardId: 'small', force: true });

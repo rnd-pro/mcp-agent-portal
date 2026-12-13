@@ -14,17 +14,14 @@ import {
   agentName,
   formatDuration,
   formatTokens,
-  relativeTime,
   effectiveStatus,
   isCardActive,
   formatStatusLabel,
 } from './workflow-card-telemetry.js';
 import { statusChipKind } from './workflow-card-presentation.js';
-import {
-  auditNextHintKey,
-  createInspectorHistoryModel,
-  createInspectorRunsModel,
-} from './workflow-card-inspector-model.js';
+import { createInspectorHistoryModel, createInspectorRunsModel } from './workflow-card-inspector-model.js';
+import { renderInspectorAudit } from './workflow-card-inspector-audit.js';
+import { formatColumnId, renderInspectorHistory, renderInspectorRuns } from './workflow-card-inspector-lists.js';
 import { createInspectorDecisionModel } from './workflow-card-inspector-decision.js';
 import {
   createInspectorExecutionModel,
@@ -33,11 +30,6 @@ import {
 import { requestWorkflowCardSelection } from './workflow-board-selection.js';
 import { createInspectorControls } from './workflow-card-inspector-controls.js';
 import { replyToCard, fetchWorkflowCardDetail } from '../../services/workflow-board.js';
-import { checkPassed } from '../../../src/iso/workflow-board.js';
-
-const AUDIT_COLUMN_ID = 'quality-audit';
-// The escalation kinds the auditor uses to bounce a card back to the orchestrator.
-const AUDIT_ESCALATION_KINDS = new Set(['insufficient_permission', 'insufficient_context', 'needs_decision', 'rework']);
 
 // A terminal card's resolution status (cancelled / rejected / discarded) → a short localized badge
 // label; unknown statuses fall back to the prettified token.
@@ -49,40 +41,10 @@ function resolutionLabel(status) {
     : formatColumnId(status);
 }
 
-// Read a check value off the raw projection card. The web normalizer flattens `card.checks` into a
-// display array, but keeps the original object form on `card.raw.checks`, which is what the gate
-// semantics reason about (a bare 'passed'/'failed' string or a `{status, signedBy, reason}` record).
-function rawCheck(card, key) {
-  let checks = card?.raw?.checks;
-  if (!checks || typeof checks !== 'object') return undefined;
-  return checks[key];
-}
-
-// A reject is an explicit failed audit status (string or `{status:'failed'}`). `checkPassed` already
-// covers the pass side (and waivers); anything not pass and not an explicit fail is treated as pending.
-function checkRejected(value) {
-  if (value === false) return true;
-  if (value === null || value === undefined || value === true) return false;
-  if (typeof value === 'object') return checkRejected(value.status);
-  return ['failed', 'fail', 'rejected', 'reject'].includes(String(value).trim().toLowerCase());
-}
-
-function escalationState(card) {
-  let state = card?.metadata?.escalation ?? card?.raw?.metadata?.escalation;
-  return state && typeof state === 'object' ? state : null;
-}
-
 // The card's resolution record, set when it reached a terminal via cancel / reject / debris reap.
 function resolutionState(card) {
   let res = card?.metadata?.resolution ?? card?.raw?.metadata?.resolution;
   return res && typeof res === 'object' ? res : null;
-}
-
-// Does this card's escalation belong to the audit kickback flow (auditor rejected → re-orchestrate)?
-function hasAuditEscalation(card) {
-  let state = escalationState(card);
-  let kind = state?.kind || state?.lastEscalation?.kind;
-  return Boolean(kind && AUDIT_ESCALATION_KINDS.has(String(kind)));
 }
 
 function text(value, fallback = '') {
@@ -103,31 +65,6 @@ function detailFreshness(card) {
 // The inspector shares the board's separated status taxonomy (workflow-card-presentation.js):
 // 'state' execution, 'status' positive outcome, 'error' / 'warning' problems, '' quiet.
 const statusKind = statusChipKind;
-
-function formatColumnId(id) {
-  let t = text(id);
-  if (!t) return '';
-  return t.replace(/[-_]+/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
-}
-
-// Describe a card event for the history list. A transition becomes "From → To"; everything else
-// falls back to its label/type so the row is never just a bare status like "accepted".
-function eventLabel(event = {}) {
-  let to = formatColumnId(event.toColumnId);
-  let from = formatColumnId(event.fromColumnId);
-  if (to && from && to !== from) return `${from} → ${to}`;
-  // Self-loop (e.g. an audit re-orchestrated within quality-audit): "X → X" is noise, so show the
-  // column plus what happened instead.
-  if (to) {
-    let kind = text(event.eventType);
-    return kind ? `${to} · ${kind}` : to;
-  }
-  return text(event.label || event.eventType, '—');
-}
-
-function eventTitle(event = {}) {
-  return [event.status, event.actor, event.note].map((p) => text(p)).filter(Boolean).join(' · ');
-}
 
 const HELD_FLAGS = new Set(['needs_audit', 'blocked', 'needs_resume', 'stale', 'recovering', 'lost']);
 
@@ -267,7 +204,7 @@ export class WorkflowCardInspector extends Symbiote {
     this.#renderResolution(card);
     this.#renderExecution(card, board, sameCard);
     this._controls.show(card);
-    this.#renderAudit(card, board);
+    renderInspectorAudit(this.ref, card, board);
     this.#renderDecision(card, sameCard);
     this.#renderRuns(card, sameCard);
     this.#renderHistory(card, sameCard);
@@ -340,96 +277,6 @@ export class WorkflowCardInspector extends Symbiote {
     this._detailCache?.clear();
     this._detailPending?.clear();
     this._detailFreshness?.clear();
-  }
-
-  // Surface the quality-audit outcome: the verdict (pass / reject / pending), the auditor and any
-  // signed reason, an orchestrator-kickback line when the auditor bounced the card, and a "next" hint
-  // derived from the card's current column and the board mode. Shown whenever the card carries an audit verdict, is parked in the
-  // audit column, or has an audit-related escalation; hidden otherwise.
-  #renderAudit(card, board) {
-    let audit = rawCheck(card, 'audit');
-    let waiver = rawCheck(card, 'auditWaiver');
-    let passed = checkPassed(audit) || checkPassed(waiver);
-    let inAuditColumn = (card.columnId || card.raw?.columnId) === AUDIT_COLUMN_ID;
-    let escalated = hasAuditEscalation(card);
-    // An audit-related escalation means the auditor bounced the card back to the orchestrator — that
-    // reads as a rejection in the badge, matching the card's ✗ rework chip, even when the audit check
-    // object itself is still empty (the proof-contract held it before any pass verdict was signed).
-    let rejected = !passed && (checkRejected(audit) || escalated);
-
-    let relevant = passed || rejected || inAuditColumn || escalated;
-    if (!relevant) {
-      this.ref.auditSection.hidden = true;
-      return;
-    }
-    this.ref.auditSection.hidden = false;
-
-    let badge = this.ref.auditBadge;
-    if (passed) {
-      badge.textContent = tPortal('inspector.auditPassed');
-      badge.dataset.kind = 'status';
-    } else if (rejected) {
-      badge.textContent = tPortal('inspector.auditRejected');
-      badge.dataset.kind = 'error';
-    } else {
-      badge.textContent = tPortal('inspector.auditPending');
-      badge.dataset.kind = 'warning';
-    }
-
-    // Auditor: prefer the recorded signer, fall back to the latest run's agent.
-    let signedBy = audit && typeof audit === 'object' ? text(audit.signedBy) : '';
-    let auditor = signedBy || agentName(card, latestRun(card));
-    if (auditor) {
-      this.ref.auditBy.textContent = tPortal('inspector.auditBy', { agent: auditor });
-      this.ref.auditBy.hidden = false;
-    } else {
-      this.ref.auditBy.hidden = true;
-    }
-
-    let reason = audit && typeof audit === 'object' ? text(audit.reason) : '';
-    if (reason) {
-      this.ref.auditReason.textContent = reason;
-      this.ref.auditReason.hidden = false;
-    } else {
-      this.ref.auditReason.hidden = true;
-    }
-
-    let escalation = escalationState(card);
-    if ((rejected || escalated) && escalation) {
-      let kind = text(escalation.kind || escalation.lastEscalation?.kind, '—');
-      let attempt = Number(escalation.attemptCount);
-      this.ref.auditReturned.textContent = tPortal('inspector.auditReturned', {
-        kind,
-        attempt: Number.isFinite(attempt) && attempt > 0 ? attempt : 1,
-      });
-      this.ref.auditReturned.hidden = false;
-      let detail = text(escalation.detail || escalation.lastEscalation?.detail);
-      let suggestion = text(escalation.lastEscalation?.suggestedResolution);
-      let detailText = [detail, suggestion].filter(Boolean).join(' — ');
-      if (detailText) {
-        this.ref.auditDetail.textContent = detailText;
-        this.ref.auditDetail.hidden = false;
-      } else {
-        this.ref.auditDetail.hidden = true;
-      }
-    } else {
-      this.ref.auditReturned.hidden = true;
-      this.ref.auditDetail.hidden = true;
-    }
-
-    let columnId = card.columnId || card.raw?.columnId;
-    let nextHintKey = auditNextHintKey({
-      passed,
-      rejected,
-      mode: text(board?.mode).toLowerCase(),
-      action: board?.columns?.find(column => column.id === columnId)?.automation?.action,
-    });
-    if (nextHintKey) {
-      this.ref.auditNext.textContent = tPortal(nextHintKey);
-      this.ref.auditNext.hidden = false;
-    } else {
-      this.ref.auditNext.hidden = true;
-    }
   }
 
   // The terminal resolution badge (Rejected / Cancelled / Discarded) for a card that reached a terminal
@@ -536,96 +383,19 @@ export class WorkflowCardInspector extends Symbiote {
     let model = createInspectorRunsModel(card);
     if (sameCard && this._sig?.runs === model.signature) return;
     if (this._sig) this._sig.runs = model.signature;
-
-    let list = this.ref.runsList;
-    list.replaceChildren();
     // Only worth a list when the card went through more than one pass; a single run is already
     // summarized by the metrics row above.
-    if (model.totalCount < 2 || model.runs.length < 2) {
-      this.ref.runsSection.hidden = true;
-      return;
-    }
-    this.ref.runsSection.hidden = false;
-
-    for (let run of model.runs) {
-      let item = document.createElement('li');
-      item.className = 'wci-run-item';
-      let kind = statusKind(run.status);
-      if (kind) item.dataset.kind = kind;
-
-      let dot = document.createElement('span');
-      dot.className = 'wci-run-dot';
-      dot.setAttribute('aria-hidden', 'true');
-
-      let agent = document.createElement('span');
-      agent.className = 'wci-run-agent';
-      agent.textContent = text(run.leaseOwner, tPortal('inspector.unassigned'));
-
-      let meta = document.createElement('span');
-      meta.className = 'wci-run-meta';
-      let tokens = formatTokens(run.tokens);
-      let status = run.routing?.refused ? tPortal('inspector.refused') : text(run.status);
-      meta.textContent = [status, text(run.routing?.model), formatDuration(run), tokens ? tPortal('workflow.card.tokens', { tokens }) : '']
-        .filter(Boolean)
-        .join(' · ');
-
-      item.append(dot, agent, meta);
-
-      let chatId = text(run.chatId) || text(card.entityRefs?.chatId);
-      if (chatId) {
-        let chatBtn = document.createElement('button');
-        chatBtn.type = 'button';
-        chatBtn.className = 'wci-run-chat';
-        chatBtn.textContent = '↗';
-        chatBtn.title = tPortal('inspector.openChat');
-        chatBtn.setAttribute('aria-label', tPortal('inspector.openChat'));
-        chatBtn.addEventListener('click', () => openChat(chatId));
-        item.append(chatBtn);
-      }
-      list.append(item);
-    }
+    let listed = model.totalCount >= 2 && model.runs.length >= 2;
+    this.ref.runsSection.hidden = !listed;
+    renderInspectorRuns(this.ref.runsList, card, listed ? model.runs : [], openChat);
   }
 
   #renderHistory(card, sameCard = false) {
     let model = createInspectorHistoryModel(card);
     if (sameCard && this._sig?.history === model.signature) return;
     if (this._sig) this._sig.history = model.signature;
-
-    let list = this.ref.historyList;
-    list.replaceChildren();
-    if (!model.events.length) {
-      this.ref.historySection.hidden = true;
-      return;
-    }
-    this.ref.historySection.hidden = false;
-
-    for (let event of model.events) {
-      let item = document.createElement('li');
-      item.className = 'wci-history-item';
-      let kind = statusKind(event.status || event.label);
-      if (kind) item.dataset.kind = kind;
-
-      let dot = document.createElement('span');
-      dot.className = 'wci-history-dot';
-      dot.setAttribute('aria-hidden', 'true');
-
-      let label = document.createElement('span');
-      label.className = 'wci-history-label';
-      label.textContent = eventLabel(event);
-      let title = eventTitle(event);
-      if (title) label.title = title;
-
-      let actor = document.createElement('span');
-      actor.className = 'wci-history-actor';
-      actor.textContent = text(event.actor);
-
-      let time = document.createElement('span');
-      time.className = 'wci-history-time';
-      time.textContent = relativeTime(event.timestamp);
-
-      item.append(dot, label, actor, time);
-      list.append(item);
-    }
+    this.ref.historySection.hidden = !model.events.length;
+    renderInspectorHistory(this.ref.historyList, model.events);
   }
 }
 

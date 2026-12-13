@@ -39,7 +39,8 @@ const cache = new Map();
  * @param {object} [opts]
  * @param {object} [opts.store] - TaskSecretStore override (tests).
  * @param {() => number} [opts.now] - Clock override (tests).
- * @returns {{slug: string, taskId: string|null}|null} null when unresolvable.
+ * @returns {{slug: string, taskId: string|null, scope: object|null}|null} null when unresolvable; `scope` is the
+ *   task's resolved access scope when the task was started with one.
  */
 export function resolveVerifiedBinding(taskSecret, opts = {}) {
   if (!taskSecret || typeof taskSecret !== 'string') return null;
@@ -59,6 +60,7 @@ export function resolveVerifiedBinding(taskSecret, opts = {}) {
     binding = entry?.serverAssignedSlug ? {
       slug: entry.serverAssignedSlug,
       taskId: entry.taskId ?? null,
+      scope: entry.scope ?? null,
     } : null;
   } catch {
     // Unreadable store, parse error, or any lookup failure → least privilege.

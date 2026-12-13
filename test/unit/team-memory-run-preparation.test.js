@@ -425,6 +425,59 @@ describe('run preparation from Team Memory', () => {
     assert.equal(run.preparation.cost.driveRequests, run.preparation.cost.revisionChecks + run.preparation.cost.exports);
   });
 
+  // A resumed session is not served its first instructions: the Claude runner launches it with the
+  // system prompt snapshot off (agent-pool-mcp tests/claude-runner.test.js), so the team instructions and
+  // run context it receives must be rebuilt from the documents as they are at the resume.
+  it('gives a resumed session the instructions as revised after its intake', async () => {
+    let fixture = teamMemoryFixture();
+    let chat = sg.createChat({
+      name: 'Main',
+      agent: 'orchestrator',
+    }, 'test');
+    let options = {
+      stateGraph: sg,
+      source: 'test',
+      teamMemory: fixture.memory,
+      workspace: null,
+      config: {
+        agentPortal: {
+          teamMemoryRoot: tmpDir,
+          teamMemory: CONFIG,
+        },
+      },
+    };
+    let proxyManager = {
+      projectRoot: tmpDir,
+      broadcastMonitor() {},
+    };
+    let intake = await prepareDelegateTaskCall(proxyManager, 'delegate_task', {
+      chat_id: chat.id,
+      prompt: 'Plan the work',
+    }, options);
+    assert.match(intake.args.team_instructions, /Run rules: stage explicit paths only\./);
+
+    sg.updateChatSession(chat.id, 'session-1');
+    fixture.documents[IDS.runRules] = 'Run rules: report the commit hash.';
+    fixture.revisions[IDS.runRules] = '2';
+    fs.writeFileSync(path.join(tmpDir, CONFIG.globalRole), 'Global role: ask before widening the scope.');
+    let resumed = await prepareDelegateTaskCall(proxyManager, 'delegate_task', {
+      chat_id: chat.id,
+      prompt: 'Continue',
+    }, options);
+
+    assert.equal(resumed.args.session_id, 'session-1');
+    assert.deepEqual(resumed.preparation.triggers, [
+      'revision',
+      'resume',
+    ]);
+    assert.match(resumed.args.team_instructions, /Run rules: report the commit hash\./);
+    assert.doesNotMatch(resumed.args.team_instructions, /stage explicit paths only/);
+    assert.match(resumed.args.team_instructions, /Global role: ask before widening the scope\./);
+    assert.equal(resumed.preparation.revisions[PATHS.runRules], '2');
+    assert.notEqual(resumed.preparation.revisions[`git:${CONFIG.globalRole}`], intake.preparation.revisions[`git:${CONFIG.globalRole}`]);
+    assert.notEqual(resumed.args.run_context, intake.args.run_context);
+  });
+
   it('names every reapply trigger against the previous preparation', async () => {
     let fixture = teamMemoryFixture();
     let base = {

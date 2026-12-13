@@ -3,7 +3,7 @@ import { resolve, join } from 'node:path';
 import { execSync } from 'node:child_process';
 import { startWebServer } from './web-server.js';
 import { writePortFile, removePortFile, readPortFile } from './backend-lifecycle.js';
-import { ensureGatewayAlive, getGatewayPort } from './local-gateway.js';
+import { ensureGatewayAlive, getGatewayPort, localGatewayDisabled } from './local-gateway.js';
 import { registerLocal } from './mdns.js';
 
 const projectRoot = resolve(process.argv[2] || '.');
@@ -46,7 +46,9 @@ const checkInterval = setInterval(() => {
 // is a no-op when a live gateway already owns the listener and re-hosts it here otherwise, so if the backend
 // that happened to host the gateway dies, the next surviving backend re-hosts it within one heartbeat — and
 // routes stay fresh across backend restarts (portal.local no longer drops with the backend).
-ensureGatewayAlive();
+// With PORTAL_LOCAL_GATEWAY=off the backend neither hosts the gateway nor announces portal.local.
+let usesLocalGateway = !localGatewayDisabled();
+if (usesLocalGateway) ensureGatewayAlive();
 
 // Keep portal.local advertised whenever THIS backend hosts the gateway. The gateway-host setup only
 // advertised the name on the no-projectName registerService path; a backend that TAKES OVER :80 via
@@ -79,7 +81,8 @@ function maintainPortalAdvert() {
     }
   } catch { /* best effort */ }
 }
-maintainPortalAdvert();
-
-const gatewayHeartbeat = setInterval(() => { ensureGatewayAlive(); maintainPortalAdvert(); }, 10000);
-gatewayHeartbeat.unref();
+if (usesLocalGateway) {
+  maintainPortalAdvert();
+  const gatewayHeartbeat = setInterval(() => { ensureGatewayAlive(); maintainPortalAdvert(); }, 10000);
+  gatewayHeartbeat.unref();
+}

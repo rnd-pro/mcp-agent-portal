@@ -53,6 +53,7 @@ import {
 } from '../iso/workflow-board.js';
 import { parseMarkdownFrontmatter } from './agents/frontmatter.js';
 import { prepareDelegateTaskCall } from './proxy/chat-delegate-routing.js';
+import { createWorkspaceDocResultDelivery, resultDocumentOf } from './google-workspace/doc-result-delivery.js';
 import {
   branchAheadOfBase,
   cardCommitMessage,
@@ -196,6 +197,8 @@ const RUNTIME_DONE_STATUSES = new Set(['done', 'finished', 'complete', 'complete
 const RUNTIME_READY_STATUSES = new Set(['queued', 'pending', 'requested', 'created']);
 const RUNTIME_RUNNING_STATUSES = new Set(['running', 'active', 'started', 'streaming']);
 const TERMINAL_RUN_STATUSES = new Set(['completed', 'error', 'failed', 'cancelled', 'stopped']);
+// Statuses of the per-card recovery record (`recovery-<card>`) that the recovery reconcile keeps.
+const RECOVERY_RECORD_STATUSES = new Set(['recovery_detected', 'clear']);
 const KNOWN_WORKFLOW_PROOF_MARKERS = ['COMPLETION_PROOF', 'RELEASE_AUTH_PACKET'];
 const PROOF_MARKER_PATTERN = /\b([A-Z][A-Z0-9_]{2,})\s*:\s*(?:\*|PASS|FAIL)(?=$|[^A-Z0-9_])/g;
 // Floor check keys (inv 33): the concrete `workflowChecks` keys consumed by the audit/hygiene
@@ -602,6 +605,24 @@ function normalizeCardId(args = {}) {
   return cardId;
 }
 
+// Why a result document cannot take a card's result (doc-result-delivery.js conflict reasons).
+const RESULT_CONFLICT_REASONS = {
+  document_changed: 'the document changed since the work started',
+  missing_baseline: 'the document revision the work started from was not recorded',
+  unconfirmed_write: 'an earlier delivery may have written it and was not confirmed',
+  no_result: 'the work run left no result text',
+};
+
+function withResultDelivery(card, record) {
+  return {
+    ...card,
+    metadata: {
+      ...card.metadata,
+      resultDelivery: record,
+    },
+  };
+}
+
 export function createWorkflowBoardService(opts = {}) {
   let {
     stateGraph,
@@ -655,10 +676,25 @@ export function createWorkflowBoardService(opts = {}) {
     // Cross-process turn leases of the project orchestrator sessions, beside the state snapshot. A state
     // graph without a snapshot path (an in-memory harness) keeps only the in-process check.
     orchestratorLeaseDir = stateGraph?.snapshotPath ? path.join(path.dirname(stateGraph.snapshotPath), 'project-orchestrators') : null,
+    // Revision-guarded result delivery to a card's result document (google-workspace/doc-result-delivery.js).
+    docResultDelivery = null,
   } = opts;
   if (!stateGraph) {
     throw new Error('Workflow board service requires a StateGraph instance.');
   }
+  let resultDelivery = docResultDelivery ?? createWorkspaceDocResultDelivery({
+    now,
+    journal: {
+      get: key => stateGraph.get(`docResultDeliveries/${key}`) ?? null,
+      set: (key, entry) => stateGraph.commit([
+        {
+          op: 'set',
+          path: `docResultDeliveries/${key}`,
+          value: entry,
+        },
+      ], WORKFLOW_SOURCE),
+    },
+  });
   let projectOrchestrators = createProjectOrchestrators({
     stateGraph,
     now,
@@ -5906,6 +5942,75 @@ export function createWorkflowBoardService(opts = {}) {
     };
   }
 
+  // The newest completed run that is the card's work rather than its audit: the result its document receives.
+  function resultRunOf(cardRuns, runtimeTasks) {
+    return cardRuns
+      .filter(run => run.status === 'completed' && auditRunVerdict(run, runtimeTasks) === null)
+      .sort((a, b) => Number(a.completedAt ?? a.updatedAt ?? 0) - Number(b.completedAt ?? b.updatedAt ?? 0))
+      .at(-1) ?? null;
+  }
+
+  // Delivers the card's result to its result document before the card closes. `close` with the delivery
+  // record when the card may close (no result document, or the result is written); otherwise the ops that
+  // hold it: a stale result waits for the revision replan, and a changed document or a failed delivery parks
+  // the card for a person's decision. A parked card's baseline is cleared, so its rerun starts from the
+  // document as it is then.
+  async function resultDocumentDelivery(board, card, cardRuns, runtimeTasks, principal, ts) {
+    let document = resultDocumentOf(card);
+    if (!document) {
+      return {
+        close: true,
+        record: null,
+        ops: [],
+      };
+    }
+    let run = resultRunOf(cardRuns, runtimeTasks);
+    let record = await resultDelivery.deliver({
+      card,
+      run: run ?? {
+        id: 'no-result',
+        inputRevision: null,
+      },
+      text: run ? workerFinalAnswerText(run, runtimeTasks) : null,
+      currentInputRevision: () => workRevisionOf(getCard(card.id)),
+    });
+    if (record.status === 'delivered') {
+      return {
+        close: true,
+        record,
+        ops: [],
+      };
+    }
+    if (record.status === 'stale') {
+      return {
+        close: false,
+        record,
+        ops: [],
+      };
+    }
+    let reason = record.status === 'conflict'
+      ? `Result document ${document.documentId} cannot take the result of ${card.id}: ${RESULT_CONFLICT_REASONS[record.reason] ?? record.reason}. Decide whether to rerun the work against the current document or to move the result by hand.`
+      : `Result document ${document.documentId} did not receive the result of ${card.id}: ${record.error ?? record.reason}. Decide whether to retry the delivery or to move the result by hand.`;
+    let parked = parkCardForDecisionOps(board, card, reason, {
+      type: 'doc_result_delivery',
+      status: record.status,
+      documentId: document.documentId,
+      baseRevision: record.baseRevision ?? null,
+      currentRevision: record.currentRevision ?? null,
+    }, principal, ts, {
+      resultDocument: {
+        ...card.metadata.resultDocument,
+        baseRevision: null,
+      },
+      resultDelivery: record,
+    });
+    return {
+      close: false,
+      record,
+      ops: parked?.ops ?? [],
+    };
+  }
+
   // A daemon-signed floor check. Autonomous mode delegates the human/independent sign-off to the
   // daemon; the signature records that delegation explicitly (signedBy:'daemon') for the audit trail.
   function daemonSignedCheck(reason, at) {
@@ -6465,6 +6570,13 @@ export function createWorkflowBoardService(opts = {}) {
               latestCard = { ...latestCard, recoveryFlags: normalizeRecoveryFlags([...flags].filter(f => f !== 'needs_audit')) };
             }
             if (!needsPublish) {
+              let delivery = await resultDocumentDelivery(board, latestCard, cardRuns, runtimeTasks, principal, runtimeNow);
+              if (!delivery.close) {
+                cardOps.push(...delivery.ops);
+                commitCardOps(card.id, baseVersion, cardOps);
+                continue;
+              }
+              if (delivery.record) latestCard = withResultDelivery(latestCard, delivery.record);
               let wt = cardWorktree(latestCard);
               if (wt) {
                 await worktreeOps.removeWorktree({ repoRoot: wt.repoRoot ?? cardBaseRepo(latestCard), worktreePath: wt.path });
@@ -6663,6 +6775,13 @@ export function createWorkflowBoardService(opts = {}) {
           };
           merged.push({ cardId: card.id, branch: wt.branch });
         }
+        let delivery = await resultDocumentDelivery(board, latestCard, cardRuns, runtimeTasks, principal, runtimeNow);
+        if (!delivery.close) {
+          cardOps.push(...delivery.ops);
+          commitCardOps(card.id, baseVersion, cardOps);
+          continue;
+        }
+        if (delivery.record) latestCard = withResultDelivery(latestCard, delivery.record);
         let advance = runtimeAdvanceCardOps(
           board, latestCard, closeColumnId, principal, runtimeNow,
           `Autonomous release tail: published, closing ${card.id} to ${closeColumnId}.`,
@@ -7192,8 +7311,9 @@ export function createWorkflowBoardService(opts = {}) {
         // Project orchestrator hand-off: an orchestrate turn that planned (no decomposition, reject,
         // human question or escalation) has not done the work. The card goes to the execute stage with
         // the plan, and an executor role runs it there; the card is not complete, so no return is minted.
+        // A rework turn that clears an open escalation is such a plan too: it re-executes, not re-audits.
         let handoffColumnId = terminal && nextStatus === 'completed' && !resumableInterruption && !settledByDecomposition && !fencedRevision
-          && !escalationDelta && !runRequestsReject(run, runtimeTasks) && !runRequestsHumanDecision(run, runtimeTasks)
+          && escalationDelta?.status !== 'raised' && !runRequestsReject(run, runtimeTasks) && !runRequestsHumanDecision(run, runtimeTasks)
           ? orchestratorHandoffColumnId(board, run)
           : null;
         if (fencedRevision) {
@@ -8648,9 +8768,12 @@ export function createWorkflowBoardService(opts = {}) {
     // /cancelled, or the card is flagged for resume/recovery — this delegation is a CONTINUATION, not a
     // fresh start. Re-engagement may land in a new chat (no prior transcript), so the agent is told to
     // reconcile partial state from the working tree itself and continue, rather than redo everything.
-    let priorWorkRuns = getRunsForCard(card.id).filter(run => (run.taskIds?.length));
+    // The recovery record lists every task of the card; it is bookkeeping, not an attempt.
+    let priorWorkRuns = getRunsForCard(card.id).filter(run => run.taskIds?.length && !RECOVERY_RECORD_STATUSES.has(run.status));
     let recoveryFlags = new Set(normalizeRecoveryFlags(card.recoveryFlags));
-    let suspendedRun = priorWorkRuns.findLast(run => run.status === 'stopped' && run.suspension?.reachedAt) ?? null;
+    // Only the latest attempt counts: a later rework after a finished resume is not a resume of the pause.
+    let lastWorkRun = priorWorkRuns.at(-1) ?? null;
+    let suspendedRun = lastWorkRun?.status === 'stopped' && lastWorkRun.suspension?.reachedAt ? lastWorkRun : null;
     let isResume = priorWorkRuns.some(run => ['error', 'failed', 'lost', 'stale', 'cancelled'].includes(run.status))
       || Boolean(suspendedRun) || recoveryFlags.has('needs_resume') || recoveryFlags.has('recovering');
     let resumeBlock = isResume
@@ -8658,7 +8781,10 @@ export function createWorkflowBoardService(opts = {}) {
         '',
         '',
         suspendedRun
-          ? '⟳ RESUMING after an owner pause — the previous attempt on this card stopped at a safe checkpoint, before its next tool call. You are CONTINUING that work, not starting over.'
+          ? [
+            '⟳ RESUMING after an owner pause — the previous attempt on this card stopped at a safe checkpoint, before its next tool call. You are CONTINUING that work, not starting over.',
+            '- The owner has resumed this task: the pause is over. The earlier "Suspended at a safe checkpoint ... Stop here" refusal in this session no longer applies; repeat the tool call it refused and carry on.',
+          ].join('\n')
           : '⟳ RESUMING after interruption — a previous attempt on this card ran but was cut off before finishing (e.g. a backend restart or a lost run). You are CONTINUING that work, not starting over.',
         '- First inspect the current state: run read-only `git status` / `git diff` in the working directory and review any partial changes already made for this card; check each acceptance criterion against what is already in place.',
         '- Continue from where the prior attempt stopped. Do NOT redo or duplicate work that is already present, and do not revert valid partial progress.',
@@ -8720,6 +8846,15 @@ export function createWorkflowBoardService(opts = {}) {
         goalId: card.entityRefs.goalId,
         routing: null,
       };
+    }
+    // The Doc revision the work of this task input revision starts from: its result is written only onto it.
+    if (resultDocumentOf(card)) {
+      let documentBaseline = await resultDelivery.baseline(card, workRevisionOf(card));
+      if (documentBaseline) {
+        persistCardMetadata(card, metadata => {
+          metadata.resultDocument = documentBaseline;
+        });
+      }
     }
     let desiredAgent = textOrNull(args.agent ?? args.agent_slug ?? card.assignedAgent) ?? 'orchestrator';
     // The orchestrate column runs the card's owner: the orchestrator role plans and delegates there (a
@@ -8870,6 +9005,7 @@ export function createWorkflowBoardService(opts = {}) {
       work_item: {
         id: card.id,
         title: card.title,
+        body: card.body ?? null,
         acceptance: card.acceptanceCriteria,
         inputRevision: card.metadata?.tracker?.revision ?? null,
       },
@@ -9793,8 +9929,9 @@ export function createWorkflowBoardService(opts = {}) {
         }
       }
     }
-    // A settled run keeps its status: control acts on the card's live runs only.
-    let runs = getRunsForCard(card.id).filter(run => !TERMINAL_RUN_STATUSES.has(run.status));
+    // A settled run keeps its status: control acts on the card's live runs only. A pause leaves the
+    // recovery record alone: a resume would turn it into a running run that holds the card.
+    let runs = getRunsForCard(card.id).filter(run => (action === 'pause' ? RUNNING_RUN_STATUSES.has(run.status) : !TERMINAL_RUN_STATUSES.has(run.status)));
     let runStatus = action === 'pause' ? 'paused' : action === 'stop' ? 'stopped' : 'cancelled';
     let runOps = runs.map(run => ({
       op: 'set',
@@ -11092,6 +11229,7 @@ export function createWorkflowBoardService(opts = {}) {
           work_item: {
             id: card.id,
             title: card.title,
+            body: card.body ?? null,
             acceptance: card.acceptanceCriteria,
             inputRevision: card.metadata?.tracker?.revision ?? null,
           },

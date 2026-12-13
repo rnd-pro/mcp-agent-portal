@@ -61,7 +61,7 @@ export function flagLabel(flag) {
 }
 
 const STATE_STATUSES = new Set([
-  'running', 'queued', 'recovering', 'requested', 'started', 'active', 'streaming', 'admitting',
+  'running', 'queued', 'recovering', 'requested', 'started', 'active', 'streaming', 'admitting', 'suspending',
 ]);
 const ERROR_STATUSES = new Set([
   'error', 'failed', 'fail', 'blocked', 'lost', 'cancelled', 'rejected', 'reject',
@@ -70,7 +70,7 @@ const FAILED_RUN_STATUSES = new Set([
   'error', 'failed', 'fail', 'lost',
 ]);
 const WARNING_STATUSES = new Set([
-  'stale', 'needs_resume', 'needs_audit', 'pendingapproval', 'pending_approval', 'paused',
+  'stale', 'needs_resume', 'needs_audit', 'pendingapproval', 'pending_approval', 'paused', 'suspended',
   'recovery_detected', 'needs_decision', 'needs_human', 'needs_permission', 'needs_context',
 ]);
 const POSITIVE_STATUSES = new Set([

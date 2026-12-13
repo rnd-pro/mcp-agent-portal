@@ -1,3 +1,5 @@
+import { newestCardRun, runPauseState } from './workflow-card-facts.js';
+
 export const WORKFLOW_BOARD_SCHEMA = 'workflow-board/v2';
 export const WORKFLOW_CARD_SCHEMA = 'workflow-card/v2';
 export const WORKFLOW_TRANSITION_SCHEMA = 'workflow-transition/v1';
@@ -187,6 +189,7 @@ export const WORKFLOW_WAITING_REASONS = [
   'capacity',
   'backoff',
   'return',
+  'paused',
   'run_error',
   'audit_hold',
 ];
@@ -243,10 +246,11 @@ const WAIT_REASON_CLASSES = {
   backoff: 'recovery',
   return: 'recovery',
   run_error: 'recovery',
+  paused: 'owner',
 };
 
 /** Wait classes, in the order the owner reads them. */
-export const WORKFLOW_WAIT_CLASSES = ['resource', 'quota', 'dependency', 'context', 'orchestrator', 'approval', 'recovery'];
+export const WORKFLOW_WAIT_CLASSES = ['resource', 'quota', 'dependency', 'context', 'orchestrator', 'approval', 'owner', 'recovery'];
 
 /**
  * @param {{reason: string, cause?: string}} waiting
@@ -339,12 +343,19 @@ function deriveWaitingRecord(card = {}, opts = {}) {
     return waitingRecord('return', pending.raisedAt ?? null, null, 'orchestrator', 'return', wake);
   }
 
-  // 6. Run-error resume — recovery flags mark interrupted/failed work the daemon reconcile re-drives.
+  // 6. A paused run: it waits for a resume, whether it is still running to its safe checkpoint or already
+  //    suspended there. Its pause keeps the card's block flag, which is not a run error.
+  let pausedRun = newestCardRun(card);
+  if (runPauseState(pausedRun)) {
+    return waitingRecord('paused', pausedRun.suspension?.requestedAt ?? pausedRun.updatedAt ?? null, null, 'owner', 'resume', wake);
+  }
+
+  // 7. Run-error resume — recovery flags mark interrupted/failed work the daemon reconcile re-drives.
   if (normalizeRecoveryFlags(card.recoveryFlags).length) {
     return waitingRecord('run_error', null, null, 'daemon', 'reconcile', wake);
   }
 
-  // 7. Acceptance held for an independent audit the owner requested.
+  // 8. Acceptance held for an independent audit the owner requested.
   let audit = objectOrEmpty(metadata.independentAudit);
   if (audit.status && audit.status !== 'approved') {
     return waitingRecord('audit_hold', audit.requestedAt, null, 'reviewer', 'review', wake);
@@ -1929,6 +1940,10 @@ function normalizeRunPreparation(value) {
     },
     teamInstructions: textArray(value.teamInstructions),
     access: value.access && typeof value.access === 'object' ? value.access : null,
+    // The summary of the task's resolved access scope (google-workspace/task-scope.js).
+    scope: value.scope && typeof value.scope === 'object' ? {
+      ...value.scope,
+    } : null,
     refusal: value.refusal && typeof value.refusal === 'object' ? value.refusal : null,
     cost: value.cost && typeof value.cost === 'object' ? {
       ...value.cost,
