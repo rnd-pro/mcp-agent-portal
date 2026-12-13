@@ -2,6 +2,7 @@ import { tPortal } from '../../common/localization.js';
 import { checkPassed } from '../../../src/iso/workflow-board.js';
 import { agentName, latestRun } from './workflow-card-telemetry.js';
 import { auditNextHintKey } from './workflow-card-inspector-model.js';
+import { awaitsDecisionWithoutAudit } from './workflow-card-inspector-decision.js';
 import { FAILED_RUN_STATUSES } from './workflow-card-presentation.js';
 
 // The inspector's quality-audit section: the verdict (pass / reject / pending), the auditor and any signed
@@ -57,6 +58,20 @@ function showText(element, value) {
   element.hidden = !value;
 }
 
+// A card waiting in the decision lane before any audit ran: the section names the decision it waits for.
+function renderAwaitedDecision(ref, card) {
+  let escalation = escalationState(card);
+  ref.auditSection.hidden = false;
+  ref.lblAudit.textContent = tPortal('inspector.decision');
+  ref.auditBadge.textContent = tPortal('inspector.decisionWaiting');
+  ref.auditBadge.dataset.kind = 'warning';
+  ref.auditBy.hidden = true;
+  ref.auditReason.hidden = true;
+  ref.auditReturned.hidden = true;
+  showText(ref.auditDetail, text(escalation?.detail || escalation?.lastEscalation?.detail));
+  showText(ref.auditNext, tPortal('inspector.decisionNext'));
+}
+
 /**
  * Render the audit section into the inspector refs. Shown whenever the card carries an audit verdict, is
  * parked in the audit column, or has an audit-related escalation; hidden otherwise.
@@ -80,6 +95,10 @@ export function renderInspectorAudit(ref, card, board) {
 
   if (!(passed || rejected || runFailed || inAuditColumn || escalated)) {
     ref.auditSection.hidden = true;
+    return;
+  }
+  if (!passed && !checkRejected(audit) && awaitsDecisionWithoutAudit(card)) {
+    renderAwaitedDecision(ref, card);
     return;
   }
   ref.auditSection.hidden = false;
