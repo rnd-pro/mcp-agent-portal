@@ -1055,9 +1055,16 @@ function nonNegativeIntOrNull(value) {
   return Math.floor(n);
 }
 
-// Token usage of a run or runtime task, as Agent Pool reports it: the breakdown of `tokens` (which
-// already includes sub-agents), the sub-agents' share, and the tool calls the run guard refused
-// (Agent Pool claude-run-guard.js). Null when nothing was reported (unknown).
+function nonNegativeNumberOrNull(value) {
+  if (value === null || value === undefined || value === '') return null;
+  let n = Number(value);
+  return Number.isFinite(n) && n >= 0 ? n : null;
+}
+
+// Token usage of a run or runtime task, as Agent Pool reports it: the breakdown of `tokens` (the run's
+// own usage, sub-agents and helper calls included), the sub-agents' and the helper calls' shares of it,
+// the tool calls the run guard refused (Agent Pool claude-run-guard.js), and consultations the run
+// initiated, kept apart from its own tokens. Null when nothing was reported (unknown).
 export const WORKFLOW_USAGE_FIELDS = [
   'input',
   'output',
@@ -1065,8 +1072,31 @@ export const WORKFLOW_USAGE_FIELDS = [
   'cacheWrite',
   'subagents',
   'subagentTokens',
+  'helperTokens',
+  'consultations',
+  'consultTokens',
   'guardRefusals',
 ];
+
+/**
+ * Per-model usage `{ [model]: { tokens, costUsd } }` from Agent Pool's `stats.models` (or an already
+ * normalized map). Null when no model reported anything.
+ * @param {unknown} value
+ * @returns {Record<string, {tokens: number, costUsd: number|null}>|null}
+ */
+function normalizeModelUsage(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  let models = {};
+  for (let [model, usage] of Object.entries(value)) {
+    let tokens = nonNegativeIntOrNull(usage?.tokens ?? usage?.total);
+    if (!textOrNull(model) || tokens === null) continue;
+    models[model] = {
+      tokens,
+      costUsd: nonNegativeNumberOrNull(usage?.costUsd),
+    };
+  }
+  return Object.keys(models).length ? models : null;
+}
 
 export function normalizeWorkflowUsage(value) {
   if (!value || typeof value !== 'object') return null;
@@ -1075,7 +1105,33 @@ export function normalizeWorkflowUsage(value) {
     let count = nonNegativeIntOrNull(value[field]);
     if (count !== null) usage[field] = count;
   }
+  let models = normalizeModelUsage(value.models);
+  if (models) usage.models = models;
   return Object.keys(usage).length ? usage : null;
+}
+
+/**
+ * Add one normalized usage record to a running total (the counted fields and the per-model map; a model
+ * cost turns unknown once one part of it is unknown). Mutates and returns `total`.
+ * @param {object} total
+ * @param {object|null} usage
+ * @returns {object}
+ */
+export function addWorkflowUsage(total, usage) {
+  if (!usage) return total;
+  for (let field of WORKFLOW_USAGE_FIELDS) {
+    let count = nonNegativeIntOrNull(usage[field]);
+    if (count !== null) total[field] = (total[field] ?? 0) + count;
+  }
+  for (let [model, part] of Object.entries(normalizeModelUsage(usage.models) ?? {})) {
+    let current = total.models?.[model];
+    total.models ??= {};
+    total.models[model] = current ? {
+      tokens: current.tokens + part.tokens,
+      costUsd: current.costUsd === null || part.costUsd === null ? null : current.costUsd + part.costUsd,
+    } : part;
+  }
+  return total;
 }
 
 /** Complexity levels the model routing policy reads (Agent Pool src/runner/model-routing.js). */
@@ -1704,6 +1760,8 @@ export function normalizeWorkflowRunInput(input = {}, opts = {}) {
     completedAt: input.completedAt ?? input.completed_at ?? null,
     tokens: nonNegativeIntOrNull(input.tokens ?? input.token_total ?? input.totalTokens),
     usage: normalizeWorkflowUsage(input.usage),
+    // API-equivalent cost in USD the CLI reported for the run; null when it reported none (unknown, not 0).
+    cost: nonNegativeNumberOrNull(input.cost),
     routing: normalizeWorkflowRouting(input.routing),
     chatId: textOrNull(input.chatId ?? input.chat_id),
     // The project orchestrator session this run is a turn of (project-orchestrators.js), else null.

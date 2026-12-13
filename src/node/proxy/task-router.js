@@ -156,8 +156,26 @@ export function runUsage(stats) {
     cacheWrite: tokens.cacheWrite,
     subagents: stats.subagents?.count,
     subagentTokens: stats.subagents?.tokens,
+    helperTokens: stats.helper?.tokens,
+    consultations: stats.consultations?.count,
+    consultTokens: stats.consultations?.tokens,
     guardRefusals: stats.guard?.refused,
+    models: stats.models,
   });
+}
+
+/**
+ * The run's API-equivalent cost in USD from Agent Pool run stats, or null when the runner reported none
+ * (unknown, never 0).
+ *
+ * @param {object|null|undefined} stats
+ * @returns {number|null}
+ */
+export function runCost(stats) {
+  let value = stats?.cost;
+  if (value === null || value === undefined || value === '') return null;
+  let cost = Number(value);
+  return Number.isFinite(cost) && cost >= 0 ? cost : null;
 }
 
 export class TaskRouter {
@@ -654,12 +672,12 @@ export class TaskRouter {
     if (Number.isFinite(Number(runTokens)) && Number(runTokens) >= 0) {
       if (meta.tokens == null) meta.tokens = Math.floor(Number(runTokens));
       let usage = runUsage(parsedResult?.stats);
-      let cost = Number(parsedResult?.stats?.cost);
+      let cost = runCost(parsedResult?.stats);
       try {
         sg.merge(`tasks/${taskId}`, {
           tokens: Math.floor(Number(runTokens)),
           ...(usage ? { usage } : {}),
-          ...(Number.isFinite(cost) ? { cost } : {}),
+          ...(cost !== null ? { cost } : {}),
         });
       } catch { /* best effort */ }
     }

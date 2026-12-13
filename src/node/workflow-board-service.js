@@ -25,6 +25,7 @@ import {
   normalizeWorkflowRunInput,
   normalizeWorkflowRouting,
   normalizeWorkflowUsage,
+  addWorkflowUsage,
   normalizeWorkflowAutomation,
   normalizeColumnEntryPoint,
   normalizeWorkflowSubscription,
@@ -4513,7 +4514,7 @@ export function createWorkflowBoardService(opts = {}) {
       events: latestEvents,
       runtime,
       load: compactCardlessLoadSummary(board, cards, runs, runtime),
-      systemLoad: compactSystemLoad(runtimeState.systemLoad, runtimeState.tasks),
+      systemLoad: compactSystemLoad(runtimeState.systemLoad, runtimeState.tasks, runtimeState.loadError, runs),
       activity: {
         latestEventAt,
         latestWorkflowEventAt,
@@ -4717,11 +4718,34 @@ export function createWorkflowBoardService(opts = {}) {
     };
   }
 
-  function compactSystemLoad(systemLoad = null, runtimeTasks = null) {
+  // Agents at work for the board header: the started runtime tasks (Agent Pool's when it answered, else the
+  // recorded ones; tasks waiting for admission hold no process) together with the board's own running runs
+  // (`boardRuns`, already read by the projection) of live cards, each counted once: a run whose task is
+  // already counted adds nothing.
+  function activeAgentCount(runtimeTasks = null, boardRuns = []) {
     let tasks = runtimeTasks instanceof Map ? [...runtimeTasks.values()] : [];
-    let runningTaskCount = tasks
+    let fromPool = tasks.some(task => task?.runtimeSource === 'agent_pool');
+    let running = new Set(tasks
+      .filter(task => !fromPool || task.runtimeSource === 'agent_pool')
       .filter(task => RUNTIME_RUNNING_STATUSES.has(String(task?.status ?? task?.state ?? '').toLowerCase()))
-      .length;
+      .filter(task => !task.waitingFor)
+      .map(task => task.id));
+    let count = running.size;
+    let classifiers = new Map();
+    for (let run of boardRuns) {
+      if (run?.status !== 'running') continue;
+      let card = stateGraph.get(`workflowCards/${run.cardId}`);
+      let board = card ? stateGraph.get(`workflowBoards/${card.boardId}`) : null;
+      if (!board) continue;
+      if (!classifiers.has(board.id)) classifiers.set(board.id, classifyWorkflowGraph(board));
+      if (classifiers.get(board.id).isTerminal(card.columnId)) continue;
+      if (!uniqueArray(run.taskIds).some(taskId => running.has(taskId))) count += 1;
+    }
+    return count;
+  }
+
+  function compactSystemLoad(systemLoad = null, runtimeTasks = null, loadError = null, boardRuns = []) {
+    let runningTaskCount = activeAgentCount(runtimeTasks, boardRuns);
     if (!systemLoad || typeof systemLoad !== 'object') {
       return {
         available: false,
@@ -4729,6 +4753,7 @@ export function createWorkflowBoardService(opts = {}) {
           state: 'unknown',
           runningTaskCount,
           reason: 'runtime_system_load_unavailable',
+          cause: loadError,
         },
       };
     }
@@ -4767,7 +4792,7 @@ export function createWorkflowBoardService(opts = {}) {
       capacity: {
         state: capacity.state || 'unknown',
         reason: capacity.reason || null,
-        runningTaskCount: finiteNumber(capacity.runningTaskCount) ?? runningTaskCount,
+        runningTaskCount: Math.max(runningTaskCount, finiteNumber(capacity.runningTaskCount) ?? 0),
         recommendedMaxParallelTasks: finiteNumber(capacity.recommendedMaxParallelTasks),
         estimatedAdditionalTaskSlots: finiteNumber(capacity.estimatedAdditionalTaskSlots),
         trackedChildCount: finiteNumber(capacity.trackedChildCount)
@@ -4793,6 +4818,10 @@ export function createWorkflowBoardService(opts = {}) {
       ])),
       runningTaskIds: running.map(task => task.id).filter(Boolean).slice(0, COMPACT_CARD_LIMIT),
     };
+  }
+
+  function projectionRuns(projection) {
+    return (projection?.cards ?? []).flatMap(card => card.runs ?? []);
   }
 
   function compactBoardProjection(projection, runtimeState = {}) {
@@ -4848,7 +4877,7 @@ export function createWorkflowBoardService(opts = {}) {
       events: latestEvents,
       runtime: runtimeState.runtime ?? compactRuntimeSummary(runtimeState.tasks),
       load: compactLoadSummary(projection, runtimeState),
-      systemLoad: compactSystemLoad(runtimeState.systemLoad, runtimeState.tasks),
+      systemLoad: compactSystemLoad(runtimeState.systemLoad, runtimeState.tasks, runtimeState.loadError, projectionRuns(projection)),
       activity: {
         latestEventAt,
         latestWorkflowEventAt: latestTimestamp(latestEvents.map(event => event.createdAt)),
@@ -5067,6 +5096,7 @@ export function createWorkflowBoardService(opts = {}) {
       return compactCardlessBoardProjection(filter, {
         tasks: runtimeState.tasks,
         systemLoad: runtimeState.systemLoad,
+        loadError: runtimeState.loadError,
         runtime: compactRuntimeSummary(runtimeState.tasks),
       });
     }
@@ -5080,6 +5110,7 @@ export function createWorkflowBoardService(opts = {}) {
       return compactBoardProjection(projection, {
         tasks: runtimeState.tasks,
         systemLoad: runtimeState.systemLoad,
+        loadError: runtimeState.loadError,
         runtime: compactRuntimeSummary(runtimeState.tasks),
       });
     }
@@ -5087,7 +5118,7 @@ export function createWorkflowBoardService(opts = {}) {
     // through; only the host load read above is added for the board header.
     return {
       ...projection,
-      systemLoad: compactSystemLoad(runtimeState.systemLoad, runtimeState.tasks),
+      systemLoad: compactSystemLoad(runtimeState.systemLoad, runtimeState.tasks, runtimeState.loadError, projectionRuns(projection)),
     };
   }
 
@@ -5448,8 +5479,23 @@ export function createWorkflowBoardService(opts = {}) {
     for (let taskId of uniqueArray(run.taskIds)) {
       let usage = normalizeWorkflowUsage(runtimeTasks.get(taskId)?.usage);
       if (!usage) continue;
-      total ??= {};
-      for (let [field, count] of Object.entries(usage)) total[field] = (total[field] ?? 0) + count;
+      total = addWorkflowUsage(total ?? {}, usage);
+    }
+    return total;
+  }
+
+  // The run's API-equivalent cost: the sum over its runtime tasks (task.cost, persisted by the task
+  // router when the CLI reported one). Null when any of them reported none, so an unknown cost is never 0.
+  function runtimeTaskCost(run, runtimeTasks) {
+    if (!(runtimeTasks instanceof Map)) return null;
+    let taskIds = uniqueArray(run.taskIds);
+    if (!taskIds.length) return null;
+    let total = 0;
+    for (let taskId of taskIds) {
+      let reported = runtimeTasks.get(taskId)?.cost;
+      let cost = reported === null || reported === undefined || reported === '' ? null : finiteNumber(reported);
+      if (cost === null || cost < 0) return null;
+      total += cost;
     }
     return total;
   }
@@ -6628,13 +6674,15 @@ export function createWorkflowBoardService(opts = {}) {
         if (RUNNING_RUN_STATUSES.has(run.status)) continue;
         let tokens = run.tokens == null ? runtimeTaskTokenTotal(run, runtimeTasks) : null;
         let usage = run.usage == null ? runtimeTaskUsage(run, runtimeTasks) : null;
+        let cost = run.cost == null ? runtimeTaskCost(run, runtimeTasks) : null;
         let chatId = run.chatId ? null : runtimeTaskChatId(run, runtimeTasks);
-        if (tokens == null && usage == null && chatId == null) continue;
+        if (tokens == null && usage == null && cost == null && chatId == null) continue;
         ops.push({ op: 'set', path: `workflowRuns/${run.id}`, value: normalizeWorkflowRunInput(
           {
             ...run,
             tokens: tokens ?? run.tokens ?? null,
             usage: usage ?? run.usage ?? null,
+            cost: cost ?? run.cost ?? null,
             chatId: run.chatId ?? chatId,
           },
           { id: run.id, now: currentNow, updatedAt: run.updatedAt ?? currentNow },
@@ -6763,6 +6811,7 @@ export function createWorkflowBoardService(opts = {}) {
           completedAt: terminal ? completedAt : run.completedAt,
           tokens: runtimeTaskTokenTotal(run, runtimeTasks) ?? run.tokens ?? null,
           usage: runtimeTaskUsage(run, runtimeTasks) ?? run.usage ?? null,
+          cost: runtimeTaskCost(run, runtimeTasks) ?? run.cost ?? null,
           chatId: run.chatId ?? runtimeTaskChatId(run, runtimeTasks),
         }, {
           id: run.id,
@@ -9065,65 +9114,62 @@ export function createWorkflowBoardService(opts = {}) {
     )) ?? null;
   }
 
-  async function resolveRuntimeSystemLoad(context = {}, pm = null, parsed = null) {
-    return extractRuntimeSystemLoad(parsed)
-      ?? extractRuntimeSystemLoad(context)
-      ?? await readPortalSystemLoad(pm);
+  // The host load comes from Agent Pool's list_tasks (the reading its admission uses), else from the
+  // caller's context. Agent Pool has no other status tool to fall back to.
+  function resolveRuntimeSystemLoad(context = {}, parsed = null) {
+    return extractRuntimeSystemLoad(parsed) ?? extractRuntimeSystemLoad(context);
   }
 
-  async function readPortalSystemLoad(pm) {
-    if (!pm?.requestFromChild) return null;
-    for (let name of ['get_portal_status', 'get_development_map']) {
-      try {
-        let result = await pm.requestFromChild('agent-pool', 'tools/call', {
-          name,
-          arguments: {},
-        }, 60_000);
-        let systemLoad = extractRuntimeSystemLoad(parseToolJsonResult(result));
-        if (systemLoad) return systemLoad;
-      } catch {
-        continue;
-      }
-    }
-    return null;
-  }
-
+  // Agent Pool's task list and host load. `loadError` says why the reading is missing: no pool connection,
+  // the pool did not answer, or its answer was not the JSON document list_tasks returns.
   async function readRuntimeState(context = {}) {
     let tasksById = readStateGraphRuntimeTasks();
     let pm = context.proxyManager ?? proxyManager;
-    if (pm?.requestFromChild) {
-      try {
-        let result = await pm.requestFromChild('agent-pool', 'tools/call', {
-          name: 'list_tasks',
-          arguments: {},
-        }, 60_000);
-        let text = result?.content?.[0]?.text || '';
-        let parsed = text ? JSON.parse(text) : {};
-        let tasks = Array.isArray(parsed) ? parsed : (parsed.tasks || []);
-        for (let task of tasks) {
-          let id = task?.id || task?.taskId;
-          if (id) tasksById.set(id, { id, ...task, runtimeSource: 'agent_pool' });
-        }
-        let systemLoad = await resolveRuntimeSystemLoad(context, pm, parsed);
-        return {
-          tasks: tasksById,
-          systemLoad,
-          staleProcesses: parsed && typeof parsed === 'object' && !Array.isArray(parsed)
-            ? parsed.staleProcesses ?? []
-            : [],
-        };
-      } catch {
-        return {
-          tasks: tasksById,
-          systemLoad: await resolveRuntimeSystemLoad(context, pm),
-          staleProcesses: [],
-        };
-      }
+    if (!pm?.requestFromChild) {
+      let systemLoad = resolveRuntimeSystemLoad(context);
+      return {
+        tasks: tasksById,
+        systemLoad,
+        loadError: systemLoad ? null : 'agent_pool_not_connected',
+        staleProcesses: [],
+      };
     }
+    let result;
+    try {
+      result = await pm.requestFromChild('agent-pool', 'tools/call', {
+        name: 'list_tasks',
+        arguments: {},
+      }, 60_000);
+    } catch {
+      let systemLoad = resolveRuntimeSystemLoad(context);
+      return {
+        tasks: tasksById,
+        systemLoad,
+        loadError: systemLoad ? null : 'agent_pool_unreachable',
+        staleProcesses: [],
+      };
+    }
+    let parsed = parseToolJsonResult(result);
+    if (!parsed || typeof parsed !== 'object') {
+      let systemLoad = resolveRuntimeSystemLoad(context);
+      return {
+        tasks: tasksById,
+        systemLoad,
+        loadError: systemLoad ? null : 'agent_pool_answer_unreadable',
+        staleProcesses: [],
+      };
+    }
+    let tasks = Array.isArray(parsed) ? parsed : (parsed.tasks || []);
+    for (let task of tasks) {
+      let id = task?.id || task?.taskId;
+      if (id) tasksById.set(id, { id, ...task, runtimeSource: 'agent_pool' });
+    }
+    let systemLoad = resolveRuntimeSystemLoad(context, parsed);
     return {
       tasks: tasksById,
-      systemLoad: await resolveRuntimeSystemLoad(context, pm),
-      staleProcesses: [],
+      systemLoad,
+      loadError: systemLoad ? null : 'agent_pool_reported_no_load',
+      staleProcesses: Array.isArray(parsed) ? [] : parsed.staleProcesses ?? [],
     };
   }
 

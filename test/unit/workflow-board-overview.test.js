@@ -286,6 +286,8 @@ describe('unified Kanban board data', () => {
       tokens: 38_000,
       runs: 3,
       unknownRuns: 1,
+      cost: null,
+      unknownCostRuns: 3,
       input: 1_000,
       output: 2_000,
       subagents: 2,

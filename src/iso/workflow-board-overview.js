@@ -2,7 +2,7 @@
 // own records: runs, queue entries and the project orchestrator registry. Pure and shared by the
 // server projection and the web board, so the global and the project-filtered view read one shape.
 
-import { WORKFLOW_USAGE_FIELDS } from './workflow-board.js';
+import { addWorkflowUsage } from './workflow-board.js';
 
 /** Card kinds that are internal coordination records, never shown as board cards. */
 const INTERNAL_CARD_KINDS = new Set([
@@ -43,9 +43,11 @@ export function isInternalOperationCard(card = {}) {
 }
 
 /**
- * Token usage of a card over all its runs. `tokens` already includes sub-agents (Agent Pool counts
- * them in the run total); `subagentTokens` is their share. Runs without a reported total are counted
- * in `unknownRuns`, never as 0. Null when no run reported anything.
+ * The card's own usage over all its runs. `tokens` already includes sub-agents and helper calls (Agent
+ * Pool counts them in the run total); `subagentTokens` and `helperTokens` are their shares, and
+ * consultations the runs initiated are a separate share (`consultTokens`), never added to `tokens`.
+ * `cost` sums the API-equivalent cost of the runs that reported one; runs without a reported total or
+ * cost are counted in `unknownRuns` and `unknownCostRuns`, never as 0. Null when no run reported anything.
  * @param {object[]} runs
  * @returns {object|null}
  */
@@ -54,6 +56,8 @@ export function summarizeCardUsage(runs = []) {
     tokens: 0,
     runs: 0,
     unknownRuns: 0,
+    cost: null,
+    unknownCostRuns: 0,
   };
   let reported = false;
   for (let run of asArray(runs)) {
@@ -68,10 +72,14 @@ export function summarizeCardUsage(runs = []) {
       totals.tokens += tokens;
       reported = true;
     }
-    for (let field of WORKFLOW_USAGE_FIELDS) {
-      let count = finiteOrNull(usage[field]);
-      if (count === null) continue;
-      totals[field] = (totals[field] ?? 0) + count;
+    let cost = finiteOrNull(run?.cost);
+    if (cost === null) {
+      totals.unknownCostRuns += 1;
+    } else {
+      totals.cost = (totals.cost ?? 0) + cost;
+    }
+    if (Object.keys(usage).length) {
+      addWorkflowUsage(totals, usage);
       reported = true;
     }
   }

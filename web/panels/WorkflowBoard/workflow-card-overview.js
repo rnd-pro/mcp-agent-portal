@@ -175,8 +175,17 @@ export function usageText(usage) {
       count: usage.subagents,
       tokens: formatTokens(usage.subagentTokens) || '0',
     }) : '',
+    part('workflow.usage.helper', usage.helperTokens),
+    Number(usage.consultations) > 0 ? tPortal('workflow.usage.consultations', {
+      count: usage.consultations,
+      tokens: formatTokens(usage.consultTokens) || '0',
+    }) : '',
+    Number.isFinite(Number(usage.cost)) && usage.cost !== null
+      ? tPortal('workflow.usage.cost', { cost: Number(usage.cost).toFixed(4) })
+      : '',
     Number(usage.guardRefusals) > 0 ? tPortal('workflow.usage.guardRefusals', { count: usage.guardRefusals }) : '',
     Number(usage.unknownRuns) > 0 ? tPortal('workflow.usage.unknownRuns', { count: usage.unknownRuns }) : '',
+    Number(usage.unknownCostRuns) > 0 ? tPortal('workflow.usage.unknownCost', { count: usage.unknownCostRuns }) : '',
   ].filter(Boolean).join(' · ');
 }
 
@@ -236,16 +245,26 @@ export function boardLoadChips(queue = {}, systemLoad = {}) {
       queue?.oldestEnqueuedAt ? tPortal('workflow.load.oldest', { time: formatClock(queue.oldestEnqueuedAt) }) : '',
     ].filter(Boolean).join(' · '),
   }];
+  let capacity = systemLoad?.capacity ?? {};
   if (!systemLoad?.available) {
     chips.push({
       label: tPortal('workflow.load.unknown'),
       icon: 'speed',
       kind: '',
+      title: [
+        tPortal('workflow.load.unknownTitle'),
+        asText(capacity.cause),
+      ].filter(Boolean).join(' · '),
+    });
+    // The board's own running runs are known without Agent Pool's reading.
+    chips.push({
+      label: tPortal('workflow.load.agents', { count: Number(capacity.runningTaskCount) || 0 }),
+      icon: 'smart_toy',
+      kind: '',
       title: tPortal('workflow.load.unknownTitle'),
     });
     return chips;
   }
-  let capacity = systemLoad.capacity ?? {};
   let state = asText(capacity.state);
   let kind = CAPACITY_STATE_KINDS[state] ?? '';
   let cpu = Number(systemLoad.cpu?.loadRatio1m);
