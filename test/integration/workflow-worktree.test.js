@@ -7,6 +7,7 @@ import path from 'node:path';
 
 import {
   branchAheadOfBase,
+  cardCommitMessage,
   cardWorktreeRoot,
   commitWorktree,
   isGitRepo,
@@ -14,6 +15,7 @@ import {
   mergeWorktree,
   provisionWorktree,
   reapOrphanWorktrees,
+  removeWorktree,
   resolveBaseRef,
 } from '../../src/node/workflow-worktree.js';
 
@@ -46,6 +48,9 @@ describe('workflow worktree isolation (real git)', () => {
     writeFile('.gitignore', 'node_modules/\n.agent-portal-worktrees/\n');
     git(['add', '-A']);
     git(['commit', '-qm', 'base']);
+    // The configured identity the board must commit and merge as (the suite runs without a global config).
+    git(['config', 'user.name', 'Repo Owner']);
+    git(['config', 'user.email', 'owner@example.com']);
     worktreeRoot = cardWorktreeRoot(repoRoot);
   });
 
@@ -162,12 +167,53 @@ describe('workflow worktree isolation (real git)', () => {
     assert.equal(fs.readFileSync(path.join(repoRoot, 'a.txt'), 'utf-8'), 'line1-c1\nline2\n');
     assert.equal(fs.readFileSync(path.join(repoRoot, 'b.txt'), 'utf-8'), 'beta-c2\n');
 
-    // The reaper removes worktrees + branches whose card is no longer live.
+    // The reaper removes the worktrees whose card is no longer live and keeps their branches.
     let removed = await reapOrphanWorktrees({ repoRoot, worktreeRoot, liveCardIds: new Set(['card-1']) });
     assert.deepEqual(removed.map(r => r.cardId), ['card-2']);
     let remaining = await listWorktrees(repoRoot);
     assert.ok(remaining.some(wt => wt.branch === 'agent-portal/card-1'));
     assert.ok(!fs.existsSync(c2.path), 'reaped worktree is gone');
+    assert.ok(git(['rev-parse', '--verify', c2.branch]), 'the reaped card branch is kept');
+  });
+
+  it('commits and merges as the configured identity, stages explicit paths, runs hooks and keeps branches', async () => {
+    let c = await provisionWorktree({ repoRoot, worktreeRoot, cardId: 'card-pub' });
+    writeFile('a.txt', 'line1-pub\nline2\n', c.path);
+    fs.rmSync(path.join(c.path, 'b.txt'));
+    fs.mkdirSync(path.join(c.path, 'docs', 'deep'), { recursive: true });
+    writeFile('docs/deep/new.md', '# new\n', c.path);
+
+    let message = cardCommitMessage({ title: 'Fix the README link', cardId: 'card-pub' });
+    assert.equal(message, 'chore: Fix the README link\n\nCard: card-pub\n');
+    assert.equal(cardCommitMessage({ title: 'docs: fix the README link', cardId: 'x' }).split('\n')[0], 'docs: fix the README link');
+    let commit = await commitWorktree({ worktreePath: c.path, message });
+    assert.equal(commit.committed, true);
+    assert.deepEqual([...commit.paths].sort(), ['a.txt', 'b.txt', 'docs/deep/new.md'], 'explicit paths, one per change');
+    assert.equal(git(['log', '-1', '--format=%an <%ae>|%cn <%ce>', c.branch]), 'Repo Owner <owner@example.com>|Repo Owner <owner@example.com>');
+    assert.equal(git(['log', '-1', '--format=%B', c.branch]).trim(), message.trim());
+    assert.equal(git(['status', '--porcelain'], c.path), '', 'every change is committed');
+
+    let mergeMessage = cardCommitMessage({ title: 'Fix the README link', cardId: 'card-pub', merge: { branch: c.branch, baseRef: 'main' } });
+    let merge = await mergeWorktree({ repoRoot, branch: c.branch, baseRef: 'main', message: mergeMessage });
+    assert.equal(merge.merged, true);
+    assert.equal(merge.sha, git(['rev-parse', 'HEAD']));
+    assert.equal(git(['log', '-1', '--format=%an <%ae>|%cn <%ce>|%s']), 'Repo Owner <owner@example.com>|Repo Owner <owner@example.com>|chore: merge agent-portal/card-pub into main');
+
+    await removeWorktree({ repoRoot, worktreePath: c.path, branch: c.branch });
+    await reapOrphanWorktrees({ repoRoot, worktreeRoot, liveCardIds: new Set() });
+    assert.equal(fs.existsSync(c.path), false, 'the worktree is removed');
+    assert.equal(git(['rev-parse', c.branch]), commit.sha, 'the card branch is kept with its commit');
+
+    // Hooks are honoured: a commit-msg hook that refuses the message refuses the board commit too.
+    let hooks = fs.mkdtempSync(path.join(os.tmpdir(), 'wt-hooks-'));
+    fs.writeFileSync(path.join(hooks, 'commit-msg'), '#!/bin/sh\necho "refused by hook" >&2\nexit 1\n', { mode: 0o755 });
+    git(['config', 'core.hooksPath', hooks]);
+    let refusedCard = await provisionWorktree({ repoRoot, worktreeRoot, cardId: 'card-hook' });
+    writeFile('a.txt', 'line1-hook\nline2\n', refusedCard.path);
+    let refused = await commitWorktree({ worktreePath: refusedCard.path, message: 'chore: refused' });
+    assert.equal(refused.ok, false);
+    assert.match(refused.reason, /refused by hook/);
+    fs.rmSync(hooks, { recursive: true, force: true });
   });
 
   it('commitWorktree skips the node_modules symlink and never stages it', async () => {

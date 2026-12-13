@@ -15,8 +15,9 @@ Before a card's first file-mutating run is dispatched, the board provisions
 
 - The branch is `agent-portal/<cardId>`, cut from the repo's current base ref
   (its branch, or HEAD sha when detached).
-- The worktree is checked out under `.git/agent-portal-worktrees/<cardId>` —
-  untracked and outside the source tree.
+- The worktree is checked out under `.agent-portal-worktrees/<cardId>` in the
+  project root (not under `.git/`, which agent harnesses often refuse to write);
+  the project's `.gitignore` should list that folder.
 - The base repo's `node_modules` is symlinked into the worktree so the release
   gate and the worker see the installed dependency tree (the link is gitignored).
 
@@ -59,12 +60,24 @@ any project id with no `path` on its state record.
 When an autonomous card reaches publish, the board commits and merges its work
 back to base, then closes the card:
 
-1. `commitWorktree` stages everything (`git add -A`) and commits it onto the
-   card branch. "Nothing to commit" is a benign no-op.
+1. `commitWorktree` stages the changed paths `git status` reports, by name (no
+   `git add -A`), and commits them onto the card branch. "Nothing to commit" is a
+   benign no-op.
 2. `mergeWorktree` merges the card branch into the base ref in the main repo
    with `--no-ff`.
-3. On a clean merge, the worktree and its branch are removed and the card's
-   worktree pointer is cleared before it closes.
+3. On a clean merge, the worktree is removed and the card's worktree pointer is
+   replaced by `metadata.publication` (branch, base ref, commit, staged paths,
+   merge commit) before it closes. The tracker queue writes the commit and branch
+   to the task's output field.
+
+Commits and merges run as the configured git identity (the board sets none of
+its own), with Conventional Commits messages (`cardCommitMessage`: a conventional
+card title is kept, any other becomes `chore: <title>`; the body names the card;
+no attribution lines), and every installed git hook runs. A refused commit or
+merge (no identity, a hook) parks the card in **needs-decision** with the reason.
+The board never pushes and never deletes a branch: card branches stay as the
+record of each card's work, and publishing beyond the local base branch is left
+to a human or the supervising orchestrator.
 
 A non-isolated card skips straight to close, leaving its uncommitted changes for
 a human exactly as before.
@@ -98,12 +111,12 @@ place. The board never force-merges.
 reclaims worktrees that should no longer exist, from two sources:
 
 - A **terminal** card (done or rejected) still holding a worktree pointer — its
-  work is finished or discarded, so the worktree and branch are removed and the
-  pointer cleared. This covers the reject path and backstops a done card whose
+  work is finished or discarded, so the worktree is removed (the branch is kept)
+  and the pointer cleared. This covers the reject path and backstops a done card whose
   publish-time cleanup did not run.
 - A worktree whose card was **deleted** outright, leaving no metadata to drive
   the case above — swept by the `agent-portal/` branch prefix against the set of
   cards that may still legitimately own a worktree, and only within the managed
-  worktree root.
+  worktree root. Its branch is kept as well.
 
 A still-running terminal card is left alone until its run ends.

@@ -53,6 +53,7 @@ import { parseMarkdownFrontmatter } from './agents/frontmatter.js';
 import { prepareDelegateTaskCall } from './proxy/chat-delegate-routing.js';
 import {
   branchAheadOfBase,
+  cardCommitMessage,
   cardWorktreeRoot,
   commitWorktree,
   isGitRepo,
@@ -782,19 +783,12 @@ export function createWorkflowBoardService(opts = {}) {
     let cards = Object.values(getCollection(stateGraph, 'workflowCards')).filter(c => c.boardId === board.id);
     let isRunning = (id) => getRunsForCard(id).some(run => RUNNING_RUN_STATUSES.has(run.status));
     let removed = [];
-    let rejectColumnId = rejectTerminalColumnId(board);
     for (let card of cards) {
       let wt = cardWorktree(card);
       if (!wt || !classifier.isTerminal(card.columnId) || isRunning(card.id)) continue;
-      // AU14: a card retired to the reject/discard terminal holds committed-but-UNMERGED work on its
-      // branch — force-deleting it (git branch -D) permanently drops commits a human may want to inspect.
-      // Remove the worktree but KEEP the branch for a discarded card; only a merged `done` card's branch
-      // is safe to delete (its commits already landed on base).
-      let isDiscard = Boolean(rejectColumnId) && card.columnId === rejectColumnId;
-      await worktreeOps.removeWorktree({
-        repoRoot: wt.repoRoot ?? cardBaseRepo(card), worktreePath: wt.path, branch: wt.branch,
-        deleteBranch: !isDiscard,
-      });
+      // AU14: only the worktree is removed. The card branch stays (a discarded card's branch holds
+      // unmerged commits a human may want to inspect; a merged card's branch is the record of its work).
+      await worktreeOps.removeWorktree({ repoRoot: wt.repoRoot ?? cardBaseRepo(card), worktreePath: wt.path });
       persistCardMetadata(card, (m) => { delete m.worktree; });
       removed.push({ cardId: card.id, branch: wt.branch });
     }
@@ -6196,7 +6190,7 @@ export function createWorkflowBoardService(opts = {}) {
             if (!needsPublish) {
               let wt = cardWorktree(latestCard);
               if (wt) {
-                await worktreeOps.removeWorktree({ repoRoot: wt.repoRoot ?? cardBaseRepo(latestCard), worktreePath: wt.path, branch: wt.branch });
+                await worktreeOps.removeWorktree({ repoRoot: wt.repoRoot ?? cardBaseRepo(latestCard), worktreePath: wt.path });
                 latestCard = { ...latestCard, metadata: { ...asObject(latestCard.metadata) } };
                 delete latestCard.metadata.worktree;
               }
@@ -6331,13 +6325,26 @@ export function createWorkflowBoardService(opts = {}) {
         }
         if (wt) {
           let repoRoot = wt.repoRoot ?? cardBaseRepo(latestCard);
-          let label = `${latestCard.title} (${latestCard.id})`;
           let commitRes = await worktreeOps.commitWorktree({
-            worktreePath: wt.path, message: `Agent Portal: ${label}`,
+            worktreePath: wt.path,
+            message: cardCommitMessage({
+              title: latestCard.title,
+              cardId: latestCard.id,
+            }),
           });
           let mergeRes = commitRes.ok
             ? await worktreeOps.mergeWorktree({
-              repoRoot, branch: wt.branch, baseRef: wt.baseRef, message: `Agent Portal: merge ${label}`,
+              repoRoot,
+              branch: wt.branch,
+              baseRef: wt.baseRef,
+              message: cardCommitMessage({
+                title: latestCard.title,
+                cardId: latestCard.id,
+                merge: {
+                  branch: wt.branch,
+                  baseRef: wt.baseRef,
+                },
+              }),
             })
             : { ok: false, conflict: false, detail: commitRes.reason };
           if (!mergeRes.ok) {
@@ -6362,12 +6369,20 @@ export function createWorkflowBoardService(opts = {}) {
             commitCardOps(card.id, baseVersion, cardOps);
             continue;
           }
-          // Merged (or already-merged on a crash-retry). Remove the worktree + branch best-effort (the
-          // orphan reaper backstops a failure here) and drop the worktree pointer so the closed card
-          // carries no stale reference.
-          await worktreeOps.removeWorktree({ repoRoot, worktreePath: wt.path, branch: wt.branch });
+          // Merged (or already-merged on a crash-retry). Remove the worktree best-effort (the orphan
+          // reaper backstops a failure here), keep the card branch, and replace the worktree pointer with
+          // the publication record so the closed card names its branch, base and commits.
+          await worktreeOps.removeWorktree({ repoRoot, worktreePath: wt.path });
           latestCard = { ...latestCard, metadata: { ...asObject(latestCard.metadata) } };
           delete latestCard.metadata.worktree;
+          latestCard.metadata.publication = {
+            branch: wt.branch,
+            baseRef: wt.baseRef ?? null,
+            commit: commitRes.committed ? commitRes.sha : null,
+            paths: commitRes.paths ?? [],
+            mergeCommit: mergeRes.merged ? (mergeRes.sha ?? null) : null,
+            at: runtimeNow,
+          };
           merged.push({ cardId: card.id, branch: wt.branch });
         }
         let advance = runtimeAdvanceCardOps(

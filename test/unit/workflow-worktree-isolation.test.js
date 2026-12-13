@@ -23,16 +23,16 @@ function makeWorktreeStub(overrides = {}) {
         baseRef: 'main', baseSha: 'deadbeef', reused: false,
       };
     },
-    commitWorktree: async ({ worktreePath }) => {
-      calls.push({ op: 'commit', worktreePath });
-      return { ok: true, committed: true, sha: 'c0ffee' };
+    commitWorktree: async ({ worktreePath, message }) => {
+      calls.push({ op: 'commit', worktreePath, message });
+      return { ok: true, committed: true, sha: 'c0ffee', paths: ['src/x.js'] };
     },
-    mergeWorktree: async ({ branch }) => {
-      calls.push({ op: 'merge', branch });
-      return { ok: true, merged: true };
+    mergeWorktree: async ({ branch, message }) => {
+      calls.push({ op: 'merge', branch, message });
+      return { ok: true, merged: true, sha: 'mergedsha' };
     },
-    removeWorktree: async ({ worktreePath, branch }) => {
-      calls.push({ op: 'remove', worktreePath, branch });
+    removeWorktree: async (args) => {
+      calls.push({ op: 'remove', ...args });
       return { ok: true };
     },
     reapOrphanWorktrees: async () => { calls.push({ op: 'reap' }); return []; },
@@ -225,6 +225,20 @@ describe('per-card worktree isolation (service wiring)', () => {
     );
     assert.ok(result.releaseTail.merged.some(m => m.cardId === 'pub-ok'), 'the merge is reported');
     assert.ok(result.releaseTail.closed.includes('pub-ok'));
+    assert.equal(calls.some(c => c.op === 'remove' && 'branch' in c), false, 'the card branch is kept');
+    let commitMessage = calls.find(c => c.op === 'commit').message;
+    let mergeMessage = calls.find(c => c.op === 'merge').message;
+    assert.match(commitMessage, /^chore: \S.*\n\nCard: pub-ok\n$/, 'Conventional Commits subject, the card in the body');
+    assert.match(mergeMessage, /^chore: merge agent-portal\/pub-ok into main\n/);
+    assert.doesNotMatch(`${commitMessage}${mergeMessage}`, /Agent Portal|-by:/i, 'no board identity or attribution lines');
+    assert.deepEqual(card.metadata.publication, {
+      branch: 'agent-portal/pub-ok',
+      baseRef: 'main',
+      commit: 'c0ffee',
+      paths: ['src/x.js'],
+      mergeCommit: 'mergedsha',
+      at: card.metadata.publication.at,
+    });
   });
 
   it('parks the card in the decision lane on a merge conflict, keeping the worktree for a human', async () => {
@@ -273,7 +287,8 @@ describe('per-card worktree isolation (service wiring)', () => {
 
     await drive();
 
-    assert.ok(calls.some(c => c.op === 'remove' && c.branch === 'agent-portal/rej-1'), 'the rejected worktree is removed');
+    assert.ok(calls.some(c => c.op === 'remove' && c.worktreePath === '/wt/rej-1'), 'the rejected worktree is removed');
+    assert.equal(calls.some(c => c.op === 'remove' && 'branch' in c), false, 'the card branch is kept');
     assert.equal(service.getCard('rej-1').metadata?.worktree, undefined, 'the worktree pointer is cleared');
   });
 

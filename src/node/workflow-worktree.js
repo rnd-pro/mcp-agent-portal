@@ -7,7 +7,10 @@ export { isGitRepo } from './git-command.js';
 // Per-card git worktree isolation for the autonomous workflow board. Each file-mutating card runs in
 // its own git worktree on a dedicated branch cut from the base ref, so concurrent cards never share an
 // uncommitted working tree. The board commits the worktree to its branch, merges it back into the base,
-// and removes the worktree — all autonomously in autonomous mode. With isolation in force, the
+// and removes the worktree — all autonomously in autonomous mode. Commits and merges run as the
+// configured git identity (never an identity of the board's own), stage explicit paths, and pass every
+// installed git hook. Card branches are never deleted and nothing is ever pushed: publication beyond
+// the local base branch belongs to a human or the orchestrator that supervises the board. With isolation in force, the
 // file-scope blocker only has to reserve files for a RUNNING run; a finished-but-uncommitted card holds
 // its changes in its OWN tree, invisible to peers, so independent cards run fully in parallel and any
 // real overlap surfaces (serialized) at merge time as a conflict the board escalates to a human.
@@ -18,7 +21,8 @@ export { isGitRepo } from './git-command.js';
 // crashing a reconcile pass.
 
 const DEFAULT_BRANCH_PREFIX = 'agent-portal';
-const DEFAULT_COMMITTER = { name: 'Agent Portal', email: 'agent-portal@localhost' };
+const COMMIT_SUBJECT_MAX = 72;
+const CONVENTIONAL_SUBJECT = /^[a-z]+(\([^)]+\))?!?: \S/;
 
 // Reduce a card id (already `card-<hex>` in practice) to a path/branch-safe token. Defensive only.
 function sanitizeToken(value) {
@@ -218,9 +222,47 @@ export async function provisionWorktree({
   return { ok: true, path: await realpathOrResolve(worktreePath), branch, baseRef, baseSha, reused: false };
 }
 
-// Stage and commit everything in the worktree onto its branch. "Nothing to commit" is a benign no-op
-// (the work was already committed). Returns { ok, committed, sha, reason }.
-export async function commitWorktree({ worktreePath, message, committer = DEFAULT_COMMITTER }) {
+// The paths `git status` reports as changed in a worktree (untracked files listed one by one), so
+// the commit stages explicit paths instead of `git add -A`. Ignored and excluded paths (the
+// node_modules link) are not reported. A rename or copy staged by the worker lists both paths.
+async function changedPaths(worktreePath) {
+  let status = await git(['status', '--porcelain=v1', '-z', '--untracked-files=all'], worktreePath, { timeout: 10_000 });
+  if (!status.ok) return { ok: false, paths: [], detail: (status.stderr || '').trim() };
+  let entries = status.stdout.split('\0');
+  let paths = [];
+  for (let index = 0; index < entries.length; index += 1) {
+    let entry = entries[index];
+    if (entry.length < 4) continue;
+    paths.push(entry.slice(3));
+    if ('RC'.includes(entry[0])) {
+      index += 1;
+      if (entries[index]) paths.push(entries[index]);
+    }
+  }
+  return { ok: true, paths: [...new Set(paths)] };
+}
+
+/**
+ * Conventional Commits message for a card's commit or merge. A title that already is a conventional
+ * subject is kept; any other title becomes `chore: <title>`. The body names the card. No attribution.
+ * @param {{ title?: string|null, cardId: string, merge?: { branch: string, baseRef?: string|null } }} input
+ * @returns {string}
+ */
+export function cardCommitMessage({ title, cardId, merge }) {
+  let text = String(title ?? '').replace(/\s+/g, ' ').trim() || `card ${cardId}`;
+  let subject = merge
+    ? `chore: merge ${merge.branch}${merge.baseRef ? ` into ${merge.baseRef}` : ''}`
+    : CONVENTIONAL_SUBJECT.test(text) ? text : `chore: ${text}`;
+  if (subject.length > COMMIT_SUBJECT_MAX) subject = `${subject.slice(0, COMMIT_SUBJECT_MAX - 3).trimEnd()}...`;
+  let body = merge ? `${text}\n\nCard: ${cardId}` : `Card: ${cardId}`;
+  return `${subject}\n\n${body}\n`;
+}
+
+// Stage the worktree's changed paths explicitly and commit them onto its branch as the configured git
+// identity, with every hook. "Nothing to commit" is a benign no-op (the work was already committed).
+// A refused commit (no configured identity, a hook) resolves { ok:false } so the board parks the card.
+// Returns { ok, committed, sha, paths, reason }.
+export async function commitWorktree({ worktreePath, message }) {
   if (!worktreePath) return { ok: false, committed: false, reason: 'no worktree path' };
   // Idempotent on a removed worktree: if a prior pass already committed + merged + removed the tree and
   // then crashed before the card was marked done, the re-entry finds no directory — treat it as "already
@@ -230,34 +272,28 @@ export async function commitWorktree({ worktreePath, message, committer = DEFAUL
   } catch {
     return { ok: true, committed: false, reason: 'worktree already removed' };
   }
-  // Keep the node_modules symlink out of the commit. The directory-only `.gitignore` pattern does not
-  // match a symlink, so ensure the git-exclude lists it, then a PLAIN `git add -A` skips it. (An explicit
-  // `:(exclude)node_modules` pathspec is NOT usable here: once node_modules is excluded, git errors that
-  // the explicitly-named path is ignored — plain `add -A` silently skips ignored paths, which is what we
-  // want.)
+  // The node_modules symlink is not matched by a directory-only `.gitignore` pattern, so it is listed
+  // in the worktree's exclude file and never reported as a change.
   await excludeInWorktree(worktreePath, 'node_modules');
-  let add = await git(['add', '-A'], worktreePath);
-  if (!add.ok) return { ok: false, committed: false, reason: `git add failed: ${(add.stderr || '').trim()}` };
-  let status = await git(['status', '--porcelain'], worktreePath, { timeout: 10_000 });
-  if (status.ok && status.stdout.trim() === '') {
+  let changed = await changedPaths(worktreePath);
+  if (!changed.ok) return { ok: false, committed: false, reason: `git status failed: ${changed.detail}` };
+  if (!changed.paths.length) {
     let head = await git(['rev-parse', 'HEAD'], worktreePath, { timeout: 5000 });
-    return { ok: true, committed: false, sha: head.stdout.trim() || null, reason: 'nothing to commit' };
+    return { ok: true, committed: false, sha: head.stdout.trim() || null, paths: [], reason: 'nothing to commit' };
   }
-  let commit = await git([
-    '-c', `user.name=${committer.name}`,
-    '-c', `user.email=${committer.email}`,
-    'commit', '-m', message || 'Agent Portal: autonomous card commit',
-  ], worktreePath);
+  let add = await git(['add', '--', ...changed.paths], worktreePath);
+  if (!add.ok) return { ok: false, committed: false, reason: `git add failed: ${(add.stderr || '').trim()}` };
+  let commit = await git(['commit', '-m', message || 'chore: card commit'], worktreePath);
   if (!commit.ok) {
     return { ok: false, committed: false, reason: `git commit failed: ${(commit.stderr || commit.stdout || '').trim()}` };
   }
   let head = await git(['rev-parse', 'HEAD'], worktreePath, { timeout: 5000 });
-  return { ok: true, committed: true, sha: head.stdout.trim() || null };
+  return { ok: true, committed: true, sha: head.stdout.trim() || null, paths: changed.paths };
 }
 
 // Count commits on the card branch ahead of the base ref — whether there is anything to merge.
-// A failed count is NOT "nothing to merge": conflating them lets the publish tail delete a branch
-// that still holds unmerged commits. Resolves { ok:true, count } or { ok:false, detail }.
+// A failed count is NOT "nothing to merge": conflating them would let the publish tail close a card
+// whose branch still holds unmerged commits. Resolves { ok:true, count } or { ok:false, detail }.
 export async function branchAheadOfBase({ repoRoot, branch, baseRef }) {
   if (!baseRef) return { ok: false, count: null, detail: 'no base ref to count against' };
   let res = await git(['rev-list', '--count', `${baseRef}..${branch}`], repoRoot, { timeout: 10_000 });
@@ -268,28 +304,28 @@ export async function branchAheadOfBase({ repoRoot, branch, baseRef }) {
 }
 
 // Merge the card branch into the base ref in the main repo. A clean merge resolves
-// { ok:true, merged }. A conflict aborts the merge (restoring the base tree) and resolves
-// { ok:false, conflict:true, detail } so the caller can escalate to a human with the worktree intact.
+// { ok:true, merged, sha } (sha: the merge commit). A conflict aborts the merge (restoring the base
+// tree) and resolves { ok:false, conflict:true, detail } so the caller can escalate to a human with the
+// worktree intact.
 // Any failure to even COUNT what needs merging (renamed/deleted base ref, rev-list timeout) also
 // resolves { ok:false } — never "nothing to merge" — so the caller parks the card with the branch
 // intact instead of publishing a false success and deleting committed work.
-export async function mergeWorktree({ repoRoot, branch, baseRef, message, committer = DEFAULT_COMMITTER }) {
+// The merge commit is made by the configured git identity and passes the merge hooks.
+export async function mergeWorktree({ repoRoot, branch, baseRef, message }) {
   if (!repoRoot || !branch) return { ok: false, conflict: false, detail: 'merge requires repoRoot and branch' };
-  // Crash-retry: a prior pass already merged and deleted the branch, then died before closing the card.
-  // A missing branch is the ONLY case where "nothing to merge" may be inferred from an unanswerable
-  // ahead-count.
+  // Crash-retry, or a branch a human removed after the merge: a missing branch is the ONLY case where
+  // "nothing to merge" may be inferred from an unanswerable ahead-count.
   if (!(await branchExists(repoRoot, branch))) {
     return { ok: true, merged: false, detail: 'card branch no longer exists (already merged and removed)' };
   }
   let ahead = await branchAheadOfBase({ repoRoot, branch, baseRef });
   if (!ahead.ok) return { ok: false, conflict: false, detail: `cannot determine commits ahead of base: ${ahead.detail}` };
   if (ahead.count === 0) return { ok: true, merged: false, detail: 'branch has no commits ahead of base' };
-  let merge = await git([
-    '-c', `user.name=${committer.name}`,
-    '-c', `user.email=${committer.email}`,
-    'merge', '--no-ff', '-m', message || `Agent Portal: merge ${branch}`, branch,
-  ], repoRoot);
-  if (merge.ok) return { ok: true, merged: true };
+  let merge = await git(['merge', '--no-ff', '-m', message || `chore: merge ${branch}`, branch], repoRoot);
+  if (merge.ok) {
+    let head = await git(['rev-parse', 'HEAD'], repoRoot, { timeout: 5000 });
+    return { ok: true, merged: true, sha: head.stdout.trim() || null };
+  }
   // A conflict (or any merge that left MERGE_HEAD behind) must be aborted so the base tree is restored
   // and never left half-merged. Detect an in-progress merge and abort it.
   let inProgress = await git(['rev-parse', '-q', '--verify', 'MERGE_HEAD'], repoRoot, { timeout: 5000 });
@@ -305,22 +341,20 @@ export async function mergeWorktree({ repoRoot, branch, baseRef, message, commit
   return { ok: false, conflict: conflictFiles.length > 0, detail, conflictFiles };
 }
 
-// Remove a card's worktree and (by default) delete its branch. Best-effort and idempotent: a missing
-// worktree or branch is fine. Returns { ok } — a failure is logged by the caller, not thrown.
-export async function removeWorktree({ repoRoot, worktreePath, branch, deleteBranch = true }) {
+// Remove a card's worktree. Its branch is kept: card branches hold the card's commits and are left for
+// a human to review or remove. Best-effort and idempotent: a missing worktree is fine. Returns { ok } —
+// a failure is logged by the caller, not thrown.
+export async function removeWorktree({ repoRoot, worktreePath }) {
   if (worktreePath) {
     await git(['worktree', 'remove', worktreePath, '--force'], repoRoot, { timeout: 30_000 });
     await fs.rm(worktreePath, { recursive: true, force: true }).catch(() => {});
   }
   await git(['worktree', 'prune'], repoRoot, { timeout: 10_000 });
-  if (deleteBranch && branch) {
-    await git(['branch', '-D', branch], repoRoot, { timeout: 10_000 });
-  }
   return { ok: true };
 }
 
-// Remove worktrees/branches under our prefix whose card is no longer live (deleted, or terminal/done
-// with no live run). `liveCardIds` is the set of ids that may still legitimately own a worktree.
+// Remove worktrees under our prefix whose card is no longer live (deleted, or terminal/done with no live
+// run). Their branches are kept. `liveCardIds` is the set of ids that may still legitimately own a worktree.
 export async function reapOrphanWorktrees({
   repoRoot, worktreeRoot, liveCardIds, branchPrefix = DEFAULT_BRANCH_PREFIX,
 }) {
@@ -337,7 +371,7 @@ export async function reapOrphanWorktrees({
     }
     let cardId = wt.branch.slice(prefix.length);
     if (live.has(cardId)) continue;
-    await removeWorktree({ repoRoot, worktreePath: wt.path, branch: wt.branch });
+    await removeWorktree({ repoRoot, worktreePath: wt.path });
     removed.push({ cardId, path: wt.path, branch: wt.branch });
   }
   return removed;

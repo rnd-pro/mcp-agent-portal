@@ -143,9 +143,13 @@ export function createBoardDispatcher(options) {
       if (column?.automation?.action !== 'close') return 'running';
       let failed = column.automation.closeKind === 'rejected';
       let detail = card.metadata?.escalation?.lastEscalation?.detail;
+      let publication = card.metadata?.publication;
+      let published = publication?.commit
+        ? `; commit ${publication.commit.slice(0, 12)} on ${publication.branch}${publication.baseRef ? `, merged into ${publication.baseRef}` : ''}`
+        : '';
       return {
         state: failed ? 'failed' : 'done',
-        output: `Board ${board.id}, card ${card.id} (${column.title ?? column.id})`,
+        output: `Board ${board.id}, card ${card.id} (${column.title ?? column.id})${published}`,
         ...(failed && detail ? { notification: `Failed: ${detail}` } : {}),
       };
     },
