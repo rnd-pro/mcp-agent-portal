@@ -8,6 +8,21 @@ import { journalEventId } from './orchestration-journal.js';
 import { projectTabsFor } from '../project-tabs.js';
 
 const TRACKER_PAUSE_REASON = 'Paused in the tracker.';
+const DOCS_LINK = /\/document\/d\/([A-Za-z0-9_-]{10,})/;
+const DOCUMENT_ID = /^[A-Za-z0-9_-]{20,}$/;
+
+/**
+ * The document id of a Google Docs link or a bare document id; null for anything else.
+ * @param {string|null|undefined} value
+ * @returns {string|null}
+ */
+export function documentIdOf(value) {
+  let text = String(value ?? '').trim();
+  if (!text) return null;
+  let linked = text.match(DOCS_LINK);
+  if (linked) return linked[1];
+  return DOCUMENT_ID.test(text) ? text : null;
+}
 const REASSIGNED_PAUSE_REASON = 'Reassigned in the tracker; it continues only after a fresh claim.';
 
 /**
@@ -25,8 +40,10 @@ const REASSIGNED_PAUSE_REASON = 'Reassigned in the tracker; it continues only af
  * @param {string|null} [options.owner] the tracker worker id of this queue
  * @param {object} options.context the principal context MAIN acts with
  * @param {(task: object) => CardContent} options.cardContent
+ * @param {(task: object) => string|null} [options.resultDocumentOf] the result document a row names: a Google
+ *   Docs link or a document id
  */
-export function createMainIntake({ service, sourceId, owner = null, context, cardContent }) {
+export function createMainIntake({ service, sourceId, owner = null, context, cardContent, resultDocumentOf = () => null }) {
   let orchestration = service.orchestration;
 
   function trackerSource(task, revision) {
@@ -153,6 +170,39 @@ export function createMainIntake({ service, sourceId, owner = null, context, car
     }
   }
 
+  // The card delivers its result to the document its row names (google-workspace/doc-result-delivery.js). A new
+  // document replaces the old one with its baseline; the same document keeps the recorded baseline.
+  function syncResultDocument(card, task) {
+    let documentId = documentIdOf(resultDocumentOf(task));
+    if (!documentId || card.metadata?.resultDocument?.documentId === documentId) return card;
+    let updated = service.updateWorkItem({
+      cardId: card.id,
+      patch: {
+        metadata: {
+          ...card.metadata,
+          resultDocument: {
+            documentId,
+          },
+        },
+      },
+    }, context);
+    return updated.ok === false ? card : updated.card ?? card;
+  }
+
+  function resultDocumentRecords(card, base, task) {
+    let documentId = card.metadata?.resultDocument?.documentId;
+    if (!documentId) return [];
+    return [
+      {
+        type: 'decision',
+        ...base,
+        key: `result:${task.taskId}`,
+        text: `The result of ${task.taskId} is delivered to document ${documentId}`,
+        reason: 'result document of the row',
+      },
+    ];
+  }
+
   function permissionReferences(board) {
     return [
       `board:${board.id}:mode:${board.mode ?? 'manual'}`,
@@ -187,6 +237,7 @@ export function createMainIntake({ service, sourceId, owner = null, context, car
    */
   function ready({ task, card, revision, fingerprint, claimToken = null, related = { taskIds: [], cardIdOf: () => null } }) {
     orchestration.ensureMain();
+    card = syncResultDocument(card, task);
     let board = service.ensureBoard(card.boardId);
     let column = board.columns?.find(item => item.id === card.columnId);
     let source = trackerSource(task, revision);
@@ -233,6 +284,7 @@ export function createMainIntake({ service, sourceId, owner = null, context, car
         text: card.priority ?? 'normal',
         reason: 'priority of the row',
       },
+      ...resultDocumentRecords(card, base, task),
       ...dependencies,
       ...(identity ? projectRecords(identity, base, task, card) : []),
     ]);
@@ -246,6 +298,7 @@ export function createMainIntake({ service, sourceId, owner = null, context, car
   // What MAIN does for each logical event; each returns the acknowledgement written to the row.
   let handlers = {
     async requirement_change(card, task, event) {
+      syncResultDocument(card, task);
       let applied = await service.applyInputRevision({
         cardId: card.id,
         revision: event.revision,

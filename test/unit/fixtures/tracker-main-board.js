@@ -14,6 +14,7 @@ const CARD_FIELDS = {
   priority: 'priority',
   related: 'related',
   project: 'project',
+  resultDocument: 'result',
 };
 
 /**

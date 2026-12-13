@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { createTrackerHarness } from './fixtures/tracker-main-board.js';
+import { documentIdOf } from '../../src/node/orchestration/main-intake.js';
 
 // MAIN's tracker intake on the TEST path: a JSON task file, the board with an Agent Pool stub.
 describe('MAIN tracker intake and input revisions', () => {
@@ -300,6 +301,48 @@ describe('MAIN tracker intake and input revisions', () => {
     let card = harness.service.getCard(cardId);
     assert.match(card.metadata.humanAnswer.answer, /^Tracker owner response on row 1 \(revision 1\): the status was set to "In progress"/);
     assert.equal(harness.records('intake', cardId).filter(record => record.kind === 'owner_response').length, 1);
+  });
+
+  it('names the result document of the row on the card, and a new document when the row names another', async () => {
+    let first = '1FirstResultDocument_abcdefghijkl';
+    let second = '1SecondResultDocument_abcdefghijk';
+    harness = createTrackerHarness({
+      rows: [
+        {
+          id: 'T-11',
+          title: 'Write the summary',
+          description: 'Into the shared document.',
+          result: `https://docs.google.com/document/d/${first}/edit?tab=t.0`,
+        },
+        {
+          id: 'T-12',
+          title: 'Answer on the row only',
+          description: 'No document.',
+        },
+      ],
+    });
+    let { service } = harness;
+    await harness.poll();
+    let document = service.getCard('tracker-t-11').metadata.resultDocument;
+    assert.equal(document.documentId, first);
+    assert.equal(document.inputRevision, 1, 'the first delegation already took the baseline of the document');
+    assert.equal(service.getCard('tracker-t-12').metadata.resultDocument, undefined, 'a row without a document names none');
+    let named = harness.records('decision', 'tracker-t-11').filter(record => record.key === 'result:T-11');
+    assert.equal(named.length, 1);
+    assert.match(named[0].text, new RegExp(first));
+
+    harness.editRow('T-11', { result: second });
+    await harness.settle();
+    document = service.getCard('tracker-t-11').metadata.resultDocument;
+    assert.equal(document.documentId, second);
+    assert.equal(document.inputRevision, 2, 'the replanned revision takes the baseline of the new document');
+  });
+
+  it('reads a document id from a Docs link or a bare id and nothing else', () => {
+    assert.equal(documentIdOf('https://docs.google.com/document/d/1AbcDefGhiJklMnoPqr_stu-vwx/edit'), '1AbcDefGhiJklMnoPqr_stu-vwx');
+    assert.equal(documentIdOf('1AbcDefGhiJklMnoPqr_stu-vwx'), '1AbcDefGhiJklMnoPqr_stu-vwx');
+    assert.equal(documentIdOf('see the doc'), null);
+    assert.equal(documentIdOf(''), null);
   });
 
   it('applies a priority change without fencing the running stage', async () => {

@@ -1,4 +1,4 @@
-import { createMainIntake } from '../orchestration/main-intake.js';
+import { createMainIntake, documentIdOf } from '../orchestration/main-intake.js';
 import { daemonPrincipal } from '../server/principal.js';
 
 /** @typedef {import('./tracker-rows.js').TrackerTask} TrackerTask */
@@ -31,8 +31,9 @@ function cardIdFor(taskId) {
  * @property {string} [related] related task ids, separated by commas or lines; kept as a reference, not as an
  *   ordering dependency
  * @property {string} [acceptance] acceptance criteria, one per line; they replace the default criterion
- * @property {string} [project] the Portal project id the task belongs to (default: the project of the repository it
- *   runs in)
+ * @property {string} [project] the Portal project the task belongs to, by registry id or name (default: the project
+ *   of the repository it runs in)
+ * @property {string} [resultDocument] the Google Doc the result is delivered to, as a link or a document id
  */
 
 const CARD_PRIORITIES = {
@@ -143,6 +144,10 @@ export function createBoardDispatcher(options) {
     };
   }
 
+  function rowResultDocument(task) {
+    return rowValue(task, cardFields.resultDocument) || null;
+  }
+
   function cardDescription(task) {
     let context = contextFields
       .map(name => [name, String(task.fields[name] ?? '').trim()])
@@ -193,6 +198,7 @@ export function createBoardDispatcher(options) {
     owner,
     context,
     cardContent,
+    resultDocumentOf: rowResultDocument,
   });
 
   function takeIntake(task, card) {
@@ -223,6 +229,8 @@ export function createBoardDispatcher(options) {
       let { deliverable, ...target } = placement(task);
       let { related, relatedCardIds, ...fromRow } = rowCardFields(task);
       let revision = task.revision ?? 1;
+      // Named from the first delegation on, so that delegation records the document's baseline revision.
+      let resultDocumentId = documentIdOf(rowResultDocument(task));
       let result = await service.createWorkItem({
         id: cardId,
         ...(boardId ? { boardId } : {}),
@@ -244,6 +252,11 @@ export function createBoardDispatcher(options) {
             } : {}),
           },
           ...(deliverable ? { deliverable } : {}),
+          ...(resultDocumentId ? {
+            resultDocument: {
+              documentId: resultDocumentId,
+            },
+          } : {}),
         },
       }, context);
       if (result.ok === false) {
