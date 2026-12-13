@@ -81,6 +81,8 @@ describe('owner controls', () => {
     assert.equal(action(list, 'resume_branch').reason, 'not_paused');
     assert.equal(action(list, 'cancel_descendants').reason, 'no_open_descendants');
     assert.equal(action(list, 'request_audit').reason, 'nothing_to_audit');
+    harness.readyCard('t1', { metadata: { tracker: { taskId: 'ROW-1', revision: 1 } } });
+    assert.equal(action(controls().list({ cardId: 't1' }, {}), 'amend_scope').reason, 'tracker_owned_scope', 'a tracker row keeps its scope');
     let anonymous = controls().list({ cardId: 'c1' }, { principal: derivePrincipal({ channel: 'unknown' }) });
     assert.ok(anonymous.actions.every(item => item.reason === 'not_permitted'), 'the server gate decides, not the view');
   });
@@ -232,6 +234,17 @@ describe('owner controls', () => {
 
       await pass(third.taskId);
       assert.equal((await closeFailures()).includes('independent_audit'), false, 'the current approval releases the hold');
+
+      // An amended scope makes the approval stale as well.
+      let amendPreview = await controls().preview({ cardId: 'a1', action: 'amend_scope', params: { acceptanceCriteria: ['Done', 'Linked from the index'] } }, {});
+      assert.deepEqual(amendPreview.current.acceptanceCriteria, ['Done']);
+      let amended = await command('a1', 'amend_scope', { acceptanceCriteria: ['Done', 'Linked from the index'] });
+      assert.equal(amended.status, 'scope_amended');
+      assert.deepEqual(harness.service.getCard('a1').acceptanceCriteria, ['Done', 'Linked from the index']);
+      await controls().reconcile({}, {});
+      let fourth = harness.service.getCard('a1').metadata.independentAudit;
+      assert.deepEqual([fourth.status, fourth.attempts], ['running', 4]);
+      assert.ok((await closeFailures()).includes('independent_audit'));
     } finally {
       fs.rmSync(repo, { recursive: true, force: true });
     }
