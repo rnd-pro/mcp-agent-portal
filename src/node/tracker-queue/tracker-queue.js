@@ -142,6 +142,11 @@ export function createTrackerQueue(options) {
   if (!source || !dispatcher || !workerId || !installationId || !stateDir) {
     throw new Error('The tracker queue needs source, dispatcher, workerId, installationId and stateDir.');
   }
+  // The claim cell stores the owner as one token (CLAIM_PATTERN), so an owner with whitespace could
+  // never read back its own claim and would rewrite it on every poll.
+  if (/\s/.test(`${workerId}@${installationId}`)) {
+    throw new Error('The tracker queue workerId and installationId must not contain whitespace.');
+  }
   if (!source.compareAndSet && settleMs <= maxWriteLagMs) {
     throw new Error('The tracker queue settleMs must exceed maxWriteLagMs for a source without compareAndSet.');
   }

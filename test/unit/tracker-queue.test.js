@@ -88,6 +88,16 @@ describe('tracker queue', () => {
     return JSON.parse(fs.readFileSync(filePath, 'utf8'));
   }
 
+  it('refuses a worker id with whitespace, whose claims could never be read back', () => {
+    let source = memorySource([]);
+    assert.throws(() => queueFor(source, {
+      workerId: 'Portal pilot',
+    }), /must not contain whitespace/);
+    assert.ok(queueFor(source, {
+      workerId: 'Portal-pilot',
+    }));
+  });
+
   it('claims an assigned task and writes the stable id, claim and session back', async () => {
     let filePath = writeTaskFile([
       {
