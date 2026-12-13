@@ -186,6 +186,18 @@ describe('workflow worktree isolation (real git)', () => {
     let message = cardCommitMessage({ title: 'Fix the README link', cardId: 'card-pub' });
     assert.equal(message, 'chore: Fix the README link\n\nCard: card-pub\n');
     assert.equal(cardCommitMessage({ title: 'docs: fix the README link', cardId: 'x' }).split('\n')[0], 'docs: fix the README link');
+    assert.equal(
+      cardCommitMessage({
+        title: 'docs: list the runner modules',
+        cardId: 'tracker-runner-doc',
+        merge: {
+          branch: 'agent-portal/tracker-runner-doc',
+          baseRef: 'rnd-pro/a-long-feature-branch-name',
+        },
+      }),
+      'chore: merge agent-portal/tracker-runner-doc\n\ndocs: list the runner modules\n\nBase: rnd-pro/a-long-feature-branch-name\nCard: tracker-runner-doc\n',
+      'a merge subject never cuts a branch name; a long base ref moves to the body',
+    );
     let commit = await commitWorktree({ worktreePath: c.path, message });
     assert.equal(commit.committed, true);
     assert.deepEqual([...commit.paths].sort(), ['a.txt', 'b.txt', 'docs/deep/new.md'], 'explicit paths, one per change');

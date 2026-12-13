@@ -250,11 +250,19 @@ async function changedPaths(worktreePath) {
  */
 export function cardCommitMessage({ title, cardId, merge }) {
   let text = String(title ?? '').replace(/\s+/g, ' ').trim() || `card ${cardId}`;
-  let subject = merge
-    ? `chore: merge ${merge.branch}${merge.baseRef ? ` into ${merge.baseRef}` : ''}`
-    : CONVENTIONAL_SUBJECT.test(text) ? text : `chore: ${text}`;
+  let trailers = [
+    `Card: ${cardId}`,
+  ];
+  let subject = CONVENTIONAL_SUBJECT.test(text) ? text : `chore: ${text}`;
+  if (merge) {
+    subject = `chore: merge ${merge.branch}`;
+    let into = merge.baseRef ? ` into ${merge.baseRef}` : '';
+    // A long base ref moves to the body so the subject never cuts a branch name in half.
+    if ((subject + into).length <= COMMIT_SUBJECT_MAX) subject += into;
+    else if (merge.baseRef) trailers.unshift(`Base: ${merge.baseRef}`);
+  }
   if (subject.length > COMMIT_SUBJECT_MAX) subject = `${subject.slice(0, COMMIT_SUBJECT_MAX - 3).trimEnd()}...`;
-  let body = merge ? `${text}\n\nCard: ${cardId}` : `Card: ${cardId}`;
+  let body = merge ? `${text}\n\n${trailers.join('\n')}` : trailers.join('\n');
   return `${subject}\n\n${body}\n`;
 }
 
