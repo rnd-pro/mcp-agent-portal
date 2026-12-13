@@ -3,9 +3,8 @@
 // its symbols) and after edits (check: deadcode, complexity and similar on the touched files, with each
 // dead code lead checked against its real consumers). The step runs no model. Its record carries the
 // revision it belongs to, the commands it ran and what they found; a record whose revision or scope no
-// longer matches the checkout is stale and is run again. Scanning leaves no Project Graph cache file
-// behind: project-graph-mcp 2.4.3 writes `.project-graph-cache.json` into each scanned directory whatever
-// PROJECT_GRAPH_CACHE_DIR says, so every cache file the step causes is removed.
+// longer matches the checkout is stale and is run again. The Project Graph cache of a step goes to its own
+// temporary directory (PROJECT_GRAPH_CACHE_DIR), never into the checkout.
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
@@ -53,10 +52,6 @@ export const TECHNICAL_CONTEXT_DEFAULTS = Object.freeze({
 
 function sha256(text) {
   return crypto.createHash('sha256').update(text).digest('hex');
-}
-
-async function exists(file) {
-  return fs.access(file).then(() => true, () => false);
 }
 
 /**
@@ -139,19 +134,16 @@ export async function stepScope(checkout, entries, maxDirs) {
 }
 
 /**
- * Run one graph session in its own process and remove the cache files it wrote.
+ * Run one graph session in its own process, with its cache in a temporary directory.
  *
  * @param {string} checkout
  * @param {object} request orient and check parts of the session request
  * @param {object} options
- * @param {string[]} options.dirs every directory the session scans
  * @param {number} options.timeoutSeconds
  * @param {string} [options.packageDir]
- * @returns {Promise<{commands: object[], orient: object[]|null, check: object|null, pid: number|null, cacheFilesRemoved: string[], error: string|null}>}
+ * @returns {Promise<{commands: object[], orient: object[]|null, check: object|null, pid: number|null, error: string|null}>}
  */
-export async function runGraphSession(checkout, request, { dirs, timeoutSeconds, packageDir = BUNDLED_PROJECT_GRAPH }) {
-  let cacheFiles = dirs.map(dir => path.join(checkout, dir, PROJECT_GRAPH_CACHE_FILE));
-  let existedBefore = await Promise.all(cacheFiles.map(exists));
+export async function runGraphSession(checkout, request, { timeoutSeconds, packageDir = BUNDLED_PROJECT_GRAPH }) {
   let workDir = await fs.mkdtemp(path.join(os.tmpdir(), 'portal-project-graph-'));
   let requestPath = path.join(workDir, 'request.json');
   let outputPath = path.join(workDir, 'output.json');
@@ -194,18 +186,11 @@ export async function runGraphSession(checkout, request, { dirs, timeoutSeconds,
         ? `Project Graph session stopped after ${timeoutSeconds} s`
         : `Project Graph session failed (exit ${exit.code}): ${String(exit.stderr).trim().split('\n').at(-1) ?? ''}`;
     }
-    let cacheFilesRemoved = [];
-    for (let [index, file] of cacheFiles.entries()) {
-      if (existedBefore[index] || !await exists(file)) continue;
-      await fs.rm(file, { force: true });
-      cacheFilesRemoved.push(path.relative(checkout, file));
-    }
     return {
       commands: output?.commands ?? [],
       orient: output?.orient ?? null,
       check: output?.check ?? null,
       pid,
-      cacheFilesRemoved,
       error,
     };
   } finally {
@@ -350,7 +335,6 @@ export async function prepareTechnicalContext({
       },
     };
   let session = await runSession(checkout, request, {
-    dirs: scope.dirs,
     timeoutSeconds: policy.timeoutSeconds,
   });
   let record = {
@@ -363,7 +347,6 @@ export async function prepareTechnicalContext({
     staleRevision: previous?.revision && previous.revision.key !== revision.key ? previous.revision.key : null,
     pid: session.pid,
     commands: session.commands,
-    cacheFilesRemoved: session.cacheFilesRemoved,
     error: session.error,
   };
   if (phase === 'check' && session.check) {

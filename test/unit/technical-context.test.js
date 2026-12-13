@@ -118,8 +118,7 @@ describe('technical context step (Project Graph, model-free)', () => {
     let consumers = record.consumers.find(item => item.symbol === 'computeTotal');
     assert.ok(consumers.kinds.test >= 1);
     assert.ok(consumers.consumers.some(line => line.startsWith('src/lib/cart.js')));
-    assert.deepEqual(cacheFiles(root), []);
-    assert.deepEqual(record.cacheFilesRemoved, ['src/lib/.project-graph-cache.json']);
+    assert.deepEqual(cacheFiles(root), [], 'the cache stays in the step\'s temporary directory');
 
     let prompt = formatTechnicalContext(record);
     assert.match(prompt, new RegExp(`at revision ${baseSha.slice(0, 10)} \\(fresh\\)`));

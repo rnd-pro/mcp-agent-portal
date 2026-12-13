@@ -15,10 +15,10 @@ function listed(items, limit = LIST_LIMIT) {
 
 /** The standing instructions of the step, also when it found nothing to scan. */
 const WORKING_RULES = [
-  '- Before changing unfamiliar code, orient with Project Graph (skeleton of the directory, then usages and deps of the symbols you change, expand only the relevant ones). From the shell: `node <portal>/packages/project-graph-mcp/src/network/server.js skeleton <dir>` in the checkout root. Its `usages`, `deps` and `expand` only work in the same process as the skeleton (version 2.4.3), so as separate commands use the findings above or `git grep -n -w <name>`.',
+  '- Before changing unfamiliar code, orient with Project Graph (skeleton of the directory, then usages and deps of the symbols you change, expand only the relevant ones). From the shell, in the checkout root: `node <portal>/packages/project-graph-mcp/src/network/server.js skeleton <dir>`, then `deps <symbol> <dir>` and `expand <symbol> <dir>` with the same directory, and `usages <name>` for the call sites in the whole checkout, tests included.',
   '- After editing, check the touched directories with `deadcode`, `complexity <dir> --min=10` and `similar <dir> --threshold=80`, and fix what your change introduced.',
   '- Verify a suspected issue (unused code, a missing caller) against its real consumers before acting: `git grep -n -w <name>` across the checkout, counting tests, .mjs files and method calls.',
-  '- `skeleton` writes `.project-graph-cache.json` into the scanned directory; it stays out of the card commit, delete it when you are done. Do not run `analyze` (it writes `.context/`).',
+  '- Do not run `analyze` (it writes `.context/`).',
   '- Report the commands you ran and what they found.',
 ];
 
@@ -123,7 +123,6 @@ export function technicalContextSummary(record) {
         symbols: (record.orient ?? []).reduce((sum, dir) => sum + dir.symbols.length, 0),
         consumers: (record.consumers ?? []).length,
       },
-    cacheFilesRemoved: record.cacheFilesRemoved ?? [],
     error: record.error ?? null,
     ms: record.ms ?? null,
   };

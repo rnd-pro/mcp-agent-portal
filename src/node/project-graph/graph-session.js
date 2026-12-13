@@ -1,8 +1,8 @@
 // One Project Graph session for one context step, run as its own process in the card's checkout
 // (`node graph-session.js <request.json>`, cwd = checkout). It calls the bundled project-graph-mcp
-// modules, the same code as its CLI, in one process: project-graph-mcp 2.4.3 resolves `usages`, `deps`
-// and `expand` against the last skeleton of the same process and falls back to `src/components` in a new
-// one, so the CLI cannot run them in separate commands. Nothing here calls a model.
+// modules, the same code as its CLI. `usages`, `deps` and `expand` get the scanned directory explicitly:
+// without a path project-graph-mcp resolves them against the workspace's last skeleton path, which
+// another scan may have replaced. Nothing here calls a model.
 //
 // Request (JSON file): { packageDir, root, outputPath, orient?: { dirs, files, expand, maxSymbols },
 // check?: { dirs, files, complexityMin, similarThreshold } }; dirs and files are relative to root.
@@ -47,7 +47,8 @@ async function orient({ dirs = [], files = [], expand: wanted = [], maxSymbols =
   let result = [];
   let budget = maxSymbols;
   for (let dir of dirs) {
-    let skeleton = await timed(`skeleton ${dir}`, () => tools.getSkeleton(path.join(request.root, dir)));
+    let scanned = path.join(request.root, dir);
+    let skeleton = await timed(`skeleton ${dir}`, () => tools.getSkeleton(scanned));
     if (!skeleton) continue;
     let focus = focusFilesIn(dir, files);
     let symbols = collectFocusSymbols(skeleton, focus, Math.max(0, budget));
@@ -55,14 +56,14 @@ async function orient({ dirs = [], files = [], expand: wanted = [], maxSymbols =
     let dependencies = [];
     let usages = [];
     for (let symbol of symbols) {
-      let found = await timed(`usages ${symbol.name}`, () => tools.usages(symbol.name));
+      let found = await timed(`usages ${symbol.name}`, () => tools.usages(symbol.name, scanned));
       if (Array.isArray(found)) {
         usages.push({
           symbol: symbol.name,
           callers: found.slice(0, 8).map(item => `${prefixed(dir, item.file)}:${item.line}`),
         });
       }
-      let deps = await timed(`deps ${symbol.id}`, () => tools.deps(symbol.id));
+      let deps = await timed(`deps ${symbol.id}`, () => tools.deps(symbol.id, scanned));
       if (deps && !deps.error) {
         dependencies.push({
           symbol: symbol.id,
@@ -77,7 +78,7 @@ async function orient({ dirs = [], files = [], expand: wanted = [], maxSymbols =
     }
     let expanded = [];
     for (let symbol of symbols.filter(item => wantedNames.has(item.name))) {
-      let detail = await timed(`expand ${symbol.id}`, () => tools.expand(symbol.id));
+      let detail = await timed(`expand ${symbol.id}`, () => tools.expand(symbol.id, scanned));
       if (detail && !detail.error) {
         expanded.push({
           symbol: symbol.name,
