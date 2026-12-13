@@ -1,6 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { parseHTML } from 'linkedom';
 import {
   cloneLoadedGroups,
   modelReasoningEfforts,
@@ -167,5 +168,85 @@ describe('GroupManager Codex settings', () => {
       if (previousDemoMode === undefined) delete process.env.AGENT_PORTAL_DEMO_MODE;
       else process.env.AGENT_PORTAL_DEMO_MODE = previousDemoMode;
     }
+  });
+});
+
+class TestCSSStyleSheet {
+  replaceSync(text) {
+    this.cssText = text;
+  }
+}
+
+function installDom() {
+  let { window } = parseHTML('<!doctype html><html><body></body></html>');
+  Object.assign(globalThis, {
+    window,
+    document: window.document,
+    HTMLElement: window.HTMLElement,
+    Element: window.Element,
+    customElements: window.customElements,
+    Node: window.Node,
+    Event: window.Event,
+    CustomEvent: window.CustomEvent,
+    MutationObserver: window.MutationObserver,
+    CSSStyleSheet: TestCSSStyleSheet,
+    CSS: {
+      escape: (value) => String(value),
+    },
+  });
+  window.document.adoptedStyleSheets = [];
+  return window.document;
+}
+
+// linkedom selects expose a read-only value; emulate the browser contract over their options.
+function emulateSelectValue(select) {
+  let options = () => [...select.querySelectorAll('option')];
+  Object.defineProperty(select, 'value', {
+    get: () => (options().find(option => option.selected) || options()[0])?.value ?? '',
+    set: (value) => {
+      for (let option of options()) option.selected = option.value === value;
+    },
+  });
+}
+
+describe('GroupManager add-profile controls', () => {
+  it('update the service tiers from the row provider when the provider or model changes', async () => {
+    let document = installDom();
+    let { GroupManager } = await import('../../web/panels/GroupManager/GroupManager.js');
+    let board = document.createElement('div');
+    board.innerHTML = `
+      <select data-add-provider="alpha"><option value="codex" selected>codex</option></select>
+      <select data-add-model="alpha"><option value="gpt-5.6-luna" selected>gpt-5.6-luna</option></select>
+      <select data-add-reasoning="alpha"></select>
+      <select data-add-service-tier="alpha"></select>
+    `;
+    board.querySelectorAll('select').forEach(emulateSelectValue);
+    let manager = {
+      ref: {
+        board,
+      },
+      _codexModelsMetadata: CODEX_MODELS,
+      _defaultModelsByProvider: {
+        codex: ['default'],
+      },
+      _policyModelsByProvider: {},
+      _modelsByProvider: {},
+      querySelectorAll: (selector) => board.querySelectorAll(selector),
+      _modelsFor: GroupManager.prototype._modelsFor,
+      _syncAddProfileControls: GroupManager.prototype._syncAddProfileControls,
+    };
+    GroupManager.prototype._bindBoard.call(manager);
+
+    let providerEl = board.querySelector('[data-add-provider]');
+    let modelEl = board.querySelector('[data-add-model]');
+    let serviceTierEl = board.querySelector('[data-add-service-tier]');
+    let tierOptions = () => [...serviceTierEl.querySelectorAll('option')].map(option => option.value);
+
+    providerEl.onchange();
+    assert.deepEqual(tierOptions(), modelServiceTiers('codex', modelEl.value || 'default', CODEX_MODELS));
+
+    modelEl.innerHTML = '<option value="gpt-5.6-sol" selected>gpt-5.6-sol</option>';
+    modelEl.onchange();
+    assert.deepEqual(tierOptions(), ['default', 'priority']);
   });
 });
