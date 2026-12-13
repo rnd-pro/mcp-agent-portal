@@ -1,198 +1,321 @@
 import { Symbiote } from '@symbiotejs/symbiote';
-import { parseGitDiffPatch, sharedUiStyles } from 'symbiote-ui/ui';
-import { api, getActiveRouteProjectId } from '../../app.js';
+import { buildHash, parseGitDiffPatch, parseQuery, sharedUiStyles } from 'symbiote-ui/ui';
+import { getActiveRouteProjectId, whenProjectRegistrySettled } from '../../app.js';
+import { state as dashState, events as dashEvents } from '../../dashboard-state.js';
 import { tPortal } from '../../common/localization.js';
+import { projectName } from '../../common/project-name.js';
+import {
+  ChangeSources,
+  GROUP_STATUS,
+  changeKey,
+  changeSelectionParams,
+  readChangeSelection,
+  summarizeGroups,
+} from './change-sources.js';
+import { toGroupView } from './change-group-view.js';
 import template from './GitChanges.tpl.js';
 import css from './GitChanges.css.js';
-import './GitChangeItem.js';
+import './GitChangeGroup.js';
 
-function changeKey(file) {
-  return `${file.area}:${file.path}`;
-}
+const GLOBAL_WORKSPACE_ID = 'global';
+const CHANGES_SECTION = 'changes';
+// A diff that answers within this time replaces the previous one without a loading message in between.
+const DIFF_LOADING_DELAY_MS = 150;
 
-function splitPath(filePath) {
-  let index = filePath.lastIndexOf('/');
+// The address as it is now: a selection replaces it without a hashchange, so the router context can lag behind.
+function readHashRoute() {
+  let [path, query = ''] = location.hash.replace(/^#/, '').split('?');
+  let [panel = '', ...subpath] = path.split('/');
   return {
-    name: index >= 0 ? filePath.slice(index + 1) : filePath,
-    folder: index >= 0 ? filePath.slice(0, index) : '',
+    panel,
+    subpath: subpath.join('/'),
+    query: parseQuery(query),
   };
 }
 
-function countText(value, sign) {
-  return Number.isFinite(value) && value > 0 ? `${sign}${value}` : '';
+/**
+ * Reads one read-only Git route of a project; the server's error text becomes the error message.
+ * @param {string} route
+ * @param {Record<string, string>} params
+ * @param {AbortSignal} [signal]
+ */
+async function requestGit(route, params, signal) {
+  let response = await fetch(`${route}?${new URLSearchParams(params)}`, {
+    signal,
+  });
+  let data = await response.json().catch(() => ({}));
+  if (!response.ok || data.error) throw new Error(data.error || `HTTP ${response.status}`);
+  return data;
 }
 
+// Uncommitted Git changes with a read-only diff. In a project tab it shows that project; on the Global tab it shows
+// every registered project, grouped by project and repository, each loading and failing on its own.
 export class GitChanges extends Symbiote {
   init$ = {
-    stagedFiles: [],
-    unstagedFiles: [],
-    hasFiles: false,
-    hasStaged: false,
-    hasUnstaged: false,
-    summaryText: '',
-    totalAdditionsText: '',
-    totalDeletionsText: '',
-    listNotice: '',
+    groups: [],
+    hasGroups: false,
+    listStatusText: tPortal('text.loadingDots'),
+    listBusy: false,
+    listBusyAttr: 'true',
     hasSelection: false,
     detailTitle: '',
     detailDescription: '',
-    detailEmptyText: tPortal('text.loadingDots'),
+    detailEmptyText: '',
+    detailBusyAttr: 'false',
     diffNotice: '',
     diffEmptyText: '',
     hasDiff: false,
     onRefresh: () => this.loadChanges(),
   };
 
-  /** @type {Map<string, any>} */
+  /** @type {ChangeSources|null} */
+  #sources = null;
+  /** @type {Map<string, { projectId: string, file: any }>} */
   #files = new Map();
-  #selectedKey = '';
-  #listRequestId = 0;
+  /** @type {import('./change-sources.js').ChangeTarget|null} */
+  #selected = null;
   #diffRequestId = 0;
+  #diffController = null;
+  #diffLoadingTimer = null;
+  #isGlobal = false;
+  #workspaceId = GLOBAL_WORKSPACE_ID;
 
-  // Coming back to the window or to this section reloads the list, as editors refresh their change views.
+  // Coming back to the window or to this section reloads the lists, as editors refresh their change views. A route
+  // change can also name another selected change (a deep link, a return to this tab). A route of another tab leaves
+  // this view as it is: the hash changes before the tab's workspace is hidden.
   #onReturn = () => {
-    if (this.isConnected && this.offsetParent) this.loadChanges();
+    if (!this.isConnected || !this.#routeIsOwn()) return;
+    let selected = this.#ownSelection(this.#routeSelection());
+    let key = selected ? changeKey(selected) : '';
+    if (key !== (this.#selected ? changeKey(this.#selected) : '')) {
+      if (this.#files.has(key)) {
+        this.selectChange(key);
+      } else {
+        // The named change is not listed yet: the old one goes away and the new one opens when its list arrives.
+        this.#clearSelection({
+          writeRoute: false,
+        });
+        this.#selected = selected;
+      }
+    }
+    this.loadChanges();
   };
 
+  #onProjectsChanged = () => this.#syncProjects();
+
   initCallback() {
+    let workspaceId = this.closest('pg-workspace')?.getAttribute('project-id') || null;
+    this.#workspaceId = workspaceId || getActiveRouteProjectId() || GLOBAL_WORKSPACE_ID;
+    this.#isGlobal = this.#workspaceId === GLOBAL_WORKSPACE_ID;
+    this.#sources = new ChangeSources({
+      fetchList: (projectId, signal) => requestGit('/api/git/changes', {
+        projectId,
+      }, signal),
+      onUpdate: (projectId) => this.#onGroupUpdate(projectId),
+    });
     this.addEventListener('git-change-select', (event) => this.selectChange(event.detail?.key));
     window.addEventListener('focus', this.#onReturn);
     window.addEventListener('hashchange', this.#onReturn);
-    this.loadChanges();
+    if (this.#isGlobal) {
+      dashEvents.addEventListener('projects-history-updated', this.#onProjectsChanged);
+      whenProjectRegistrySettled().then(() => this.#syncProjects());
+    } else {
+      this.#selected = this.#ownSelection(this.#routeSelection(), this.#workspaceId);
+      this.#sources.setProjects([this.#workspaceId]);
+      this.#render();
+    }
+  }
+
+  /** @returns {boolean} whether the address shows this view: the Changes section of this view's tab */
+  #routeIsOwn() {
+    let route = readHashRoute();
+    return route.panel === CHANGES_SECTION && (route.query.project || GLOBAL_WORKSPACE_ID) === this.#workspaceId;
+  }
+
+  #routeSelection() {
+    return this.#routeIsOwn() ? readChangeSelection(readHashRoute().query) : null;
+  }
+
+  /**
+   * A selection this view can show: in a project tab only a change of that project; on the Global tab a change of a
+   * registered project.
+   * @param {import('./change-sources.js').ChangeTarget|null} selection
+   * @param {string|null} [projectId] the project of a project tab, before its group exists
+   */
+  #ownSelection(selection, projectId = null) {
+    if (!selection) return null;
+    if (this.#isGlobal) {
+      let registered = (dashState.projectHistory || []).some((project) => project.id === selection.projectId);
+      return registered ? selection : null;
+    }
+    let ownProjectId = projectId || this.#sources?.groups[0]?.projectId;
+    return selection.projectId === ownProjectId ? selection : null;
   }
 
   destroyCallback() {
     window.removeEventListener('focus', this.#onReturn);
     window.removeEventListener('hashchange', this.#onReturn);
+    dashEvents.removeEventListener('projects-history-updated', this.#onProjectsChanged);
+    this.#sources?.dispose();
+    this.#cancelDiff();
   }
 
-  get projectId() {
-    let workspaceProjectId = this.closest('pg-workspace')?.getAttribute('project-id');
-    if (workspaceProjectId && workspaceProjectId !== 'global') return workspaceProjectId;
-    return getActiveRouteProjectId();
+  // The Global tab lists every project the Portal has registered: the server answers for these ids only.
+  #syncProjects() {
+    if (!this.#sources) return;
+    this.#selected = this.#ownSelection(this.#selected || this.#routeSelection());
+    this.#sources.setProjects((dashState.projectHistory || []).map((project) => project.id));
+    this.#render();
   }
 
-  #projectParams(extra = {}) {
-    let projectId = this.projectId;
-    return {
-      ...(projectId ? { projectId } : {}),
-      ...extra,
-    };
+  loadChanges() {
+    this.#sources?.refresh();
+    this.#render();
   }
 
-  async loadChanges() {
-    let requestId = ++this.#listRequestId;
-    try {
-      let data = await api('/api/git/changes', this.#projectParams());
-      if (requestId !== this.#listRequestId) return;
-      if (data.error) throw new Error(data.error);
-      this.#showChanges(data);
-    } catch (error) {
-      if (requestId !== this.#listRequestId) return;
-      this.#showChanges(null, tPortal('text.errorWithMessage', { message: error.message }));
-    }
-  }
-
-  #toItem(file) {
-    let { name, folder } = splitPath(file.path);
-    let statusLabel = tPortal(`text.changesStatus.${file.status}`);
-    return {
-      key: changeKey(file),
-      name,
-      folder: file.oldPath ? tPortal('text.changesRenamedFrom', { path: file.oldPath }) : folder,
-      status: file.status,
-      statusLabel,
-      additionsText: countText(file.additions, '+'),
-      deletionsText: countText(file.deletions, '-'),
-      isActive: changeKey(file) === this.#selectedKey,
-    };
-  }
-
-  #showChanges(data, errorText = '') {
-    let staged = data?.staged || [];
-    let unstaged = data?.unstaged || [];
-    this.#files = new Map([
-      ...staged,
-      ...unstaged,
-    ].map((file) => [
-      changeKey(file),
-      file,
-    ]));
-
-    let emptyText = errorText;
-    if (!emptyText && data?.repository === false) emptyText = tPortal('text.changesNotRepository');
-    if (!emptyText && this.#files.size === 0) emptyText = tPortal('text.changesNone');
-
-    this.$.stagedFiles = staged.map((file) => this.#toItem(file));
-    this.$.unstagedFiles = unstaged.map((file) => this.#toItem(file));
-    this.$.hasStaged = staged.length > 0;
-    this.$.hasUnstaged = unstaged.length > 0;
-    this.$.hasFiles = this.#files.size > 0;
-    this.$.detailEmptyText = emptyText || tPortal('text.changesSelectFile');
-    this.$.summaryText = data?.repository
-      ? (data.branch
-        ? tPortal('text.changesSummary', { branch: data.branch, files: data.totals.files })
-        : tPortal('text.changesSummaryDetached', { head: data.head || '', files: data.totals.files }))
-      : '';
-    this.$.totalAdditionsText = countText(data?.totals?.additions, '+');
-    this.$.totalDeletionsText = countText(data?.totals?.deletions, '-');
-    this.$.listNotice = data?.truncated ? tPortal('text.changesListTruncated', { count: this.#files.size }) : '';
-
-    if (this.#selectedKey && this.#files.has(this.#selectedKey)) {
-      this.selectChange(this.#selectedKey);
-    } else {
+  #onGroupUpdate(projectId) {
+    this.#render();
+    let selected = this.#selected;
+    if (!selected || selected.projectId !== projectId) return;
+    let group = this.#sources.group(projectId);
+    if (group.busy) return;
+    if (this.#files.has(changeKey(selected))) {
+      this.selectChange(changeKey(selected), {
+        reload: true,
+      });
+    } else if (group.status !== GROUP_STATUS.failed) {
       this.#clearSelection();
     }
   }
 
-  #clearSelection() {
-    this.#selectedKey = '';
-    this.#diffRequestId++;
+  #render() {
+    let groups = this.#sources.groups;
+    this.#files = new Map();
+    let selectedKey = this.#selected ? changeKey(this.#selected) : '';
+    this.$.groups = groups.map((group) => {
+      let view = toGroupView(group, {
+        showHeading: this.#isGlobal,
+        title: projectName(group.projectId),
+        selectedKey,
+      });
+      for (let [key, file] of view.files) this.#files.set(key, { projectId: group.projectId, file });
+      return view.state;
+    });
+    this.$.hasGroups = groups.length > 0;
+    let summary = summarizeGroups(groups);
+    let busy = groups.some((group) => group.busy);
+    this.$.listBusy = busy;
+    this.$.listBusyAttr = busy ? 'true' : 'false';
+    this.$.listStatusText = this.#isGlobal ? this.#globalStatus(summary, busy) : '';
+    if (!this.$.hasSelection) this.$.detailEmptyText = this.#detailEmptyText(summary);
+  }
+
+  #detailEmptyText(summary) {
+    if (summary.changed) return tPortal('text.changesSelectFile');
+    if (summary.loading || !summary.total) return '';
+    if (!this.#isGlobal) return this.$.groups[0]?.statusText || '';
+    return summary.failed ? '' : tPortal('text.changesNone');
+  }
+
+  #globalStatus(summary, busy) {
+    if (!summary.total) return busy ? tPortal('text.loadingDots') : tPortal('text.changesNoProjects');
+    if (summary.loading) return tPortal('text.changesLoadingProjects', { done: summary.settled, total: summary.total });
+    let text = tPortal('text.changesProjectsSummary', { total: summary.total, changed: summary.changed, files: summary.files });
+    if (summary.failed) text = `${text}. ${tPortal('text.changesProjectsFailed', { count: summary.failed })}`;
+    return busy ? `${text}. ${tPortal('text.changesRefreshing')}` : text;
+  }
+
+  #writeSelectionToRoute() {
+    if (!this.#routeIsOwn()) return;
+    let route = readHashRoute();
+    let params = {
+      ...route.query,
+      ...changeSelectionParams(this.#selected),
+    };
+    // The selection replaces the route without a hashchange, as an Explorer file does; the workspace keeps it.
+    history.replaceState(null, '', `#${buildHash(route.panel, route.subpath, params)}`);
+  }
+
+  /**
+   * @param {{ writeRoute?: boolean }} [options] the route keeps a selection it names when that change is still loading
+   */
+  #clearSelection({ writeRoute = true } = {}) {
+    this.#cancelDiff();
+    this.#selected = null;
     this.$.hasSelection = false;
     this.$.detailTitle = '';
     this.$.detailDescription = '';
+    this.$.hasDiff = false;
+    if (writeRoute) this.#writeSelectionToRoute();
+    this.#render();
   }
 
-  #markActive() {
-    for (let listKey of [
-      'stagedFiles',
-      'unstagedFiles',
-    ]) {
-      this.$[listKey] = this.$[listKey].map((item) => ({
-        ...item,
-        isActive: item.key === this.#selectedKey,
-      }));
+  #cancelDiff() {
+    this.#diffRequestId += 1;
+    this.#diffController?.abort();
+    this.#diffController = null;
+    clearTimeout(this.#diffLoadingTimer);
+    this.$.detailBusyAttr = 'false';
+  }
+
+  /**
+   * @param {string} key
+   * @param {{ reload?: boolean }} [options] a reload keeps a shown diff until the new one arrives
+   */
+  async selectChange(key, options = {}) {
+    let entry = this.#files.get(key);
+    if (!entry) return;
+    let {
+      projectId,
+      file,
+    } = entry;
+    let keepShownDiff = Boolean(options.reload) && this.$.hasDiff;
+    let changed = key !== (this.#selected ? changeKey(this.#selected) : '');
+    this.#selected = {
+      projectId,
+      area: file.area,
+      path: file.path,
+    };
+    if (changed) {
+      this.#writeSelectionToRoute();
+      this.#render();
     }
-  }
-
-  async selectChange(key) {
-    let file = this.#files.get(key);
-    if (!file) return;
-    let changed = key !== this.#selectedKey;
-    this.#selectedKey = key;
-    if (changed) this.#markActive();
 
     this.$.hasSelection = true;
     this.$.detailTitle = file.path;
     let statusLabel = tPortal(`text.changesStatus.${file.status}`);
-    this.$.detailDescription = file.area === 'untracked'
-      ? statusLabel
-      : `${statusLabel}, ${tPortal(`text.changesArea.${file.area}`)}`;
+    let details = file.area === 'untracked' ? statusLabel : `${statusLabel}, ${tPortal(`text.changesArea.${file.area}`)}`;
+    this.$.detailDescription = this.#isGlobal ? `${projectName(projectId)}: ${details}` : details;
 
-    let requestId = ++this.#diffRequestId;
+    this.#cancelDiff();
+    let requestId = this.#diffRequestId;
+    let controller = new AbortController();
+    this.#diffController = controller;
+    this.$.detailBusyAttr = 'true';
+    if (!keepShownDiff) {
+      this.$.hasDiff = false;
+      this.$.diffNotice = '';
+      this.$.diffEmptyText = '';
+      this.#diffLoadingTimer = setTimeout(() => {
+        this.$.diffEmptyText = tPortal('text.changesDiffLoading');
+      }, DIFF_LOADING_DELAY_MS);
+    }
     try {
-      let diff = await api('/api/git/diff', this.#projectParams({
+      let diff = await requestGit('/api/git/diff', {
+        projectId,
         path: file.path,
         area: file.area,
         ...(file.oldPath ? { oldPath: file.oldPath } : {}),
-      }));
+      }, controller.signal);
       if (requestId !== this.#diffRequestId) return;
-      if (diff.error) throw new Error(diff.error);
       this.#showDiff(file, diff);
     } catch (error) {
       if (requestId !== this.#diffRequestId) return;
       this.#showDiffMessage(tPortal('text.errorWithMessage', { message: error.message }));
     }
+    clearTimeout(this.#diffLoadingTimer);
+    this.$.detailBusyAttr = 'false';
+    this.#diffController = null;
   }
 
   #showDiffMessage(text) {

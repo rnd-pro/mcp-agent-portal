@@ -197,6 +197,8 @@ describe('git working changes on a real repository', () => {
   it('lists staged, unstaged and untracked changes relative to the project folder', async () => {
     let result = await listWorkingChanges(projectDir);
     assert.equal(result.repository, true);
+    assert.equal(result.repositoryName, path.basename(fs.realpathSync(repo)));
+    assert.equal(result.repositoryPrefix, 'app');
     assert.equal(result.branch, 'main');
     assert.ok(result.head);
 
@@ -296,6 +298,7 @@ describe('git working changes on a real repository', () => {
       commitAll(clean, 'base');
       let cleanResult = await listWorkingChanges(clean);
       assert.equal(cleanResult.repository, true);
+      assert.equal(cleanResult.repositoryPrefix, '');
       assert.equal(cleanResult.totals.files, 0);
 
       let plainResult = await listWorkingChanges(plain);

@@ -216,6 +216,21 @@ async function listUntracked(projectDir) {
   return splitNul(result.stdout);
 }
 
+// The repository a project folder belongs to: the name of its top folder, and the project folder inside it ('' at
+// the top). Two projects can share a repository; the project id still tells their changes apart.
+async function readRepositoryIdentity(projectDir) {
+  let result = await git([
+    'rev-parse',
+    '--show-toplevel',
+    '--show-prefix',
+  ], projectDir, { timeout: 5000 });
+  let [topLevel = '', prefix = ''] = result.ok ? result.stdout.split('\n') : [];
+  return {
+    repositoryName: topLevel ? path.basename(topLevel) : null,
+    repositoryPrefix: prefix.replace(/\/$/, ''),
+  };
+}
+
 async function readHead(projectDir) {
   let [branch, head] = await Promise.all([
     git([
@@ -265,11 +280,12 @@ export async function listWorkingChanges(projectDir, { maxFiles = MAX_LISTED_FIL
       truncated: false,
     };
   }
-  let [staged, unstaged, untrackedPaths, head] = await Promise.all([
+  let [staged, unstaged, untrackedPaths, head, identity] = await Promise.all([
     readArea(projectDir, true),
     readArea(projectDir, false),
     listUntracked(projectDir),
     readHead(projectDir),
+    readRepositoryIdentity(projectDir),
   ]);
   let budget = Math.max(0, maxFiles - staged.length - unstaged.length);
   let untracked = await Promise.all(untrackedPaths.slice(0, budget).map(async (filePath) => ({
@@ -287,6 +303,7 @@ export async function listWorkingChanges(projectDir, { maxFiles = MAX_LISTED_FIL
   ].slice(0, Math.max(0, maxFiles - stagedShown.length));
   return {
     repository: true,
+    ...identity,
     ...head,
     staged: stagedShown,
     unstaged: unstagedShown,

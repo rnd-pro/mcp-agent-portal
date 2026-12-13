@@ -322,7 +322,7 @@ registerSection('explorer', {
 });
 
 registerSection('changes', {
-  icon: 'difference', label: tPortal('text.changes'), order: 35, scope: 'project',
+  icon: 'difference', label: tPortal('text.changes'), order: 35, scope: 'both',
   layout: withChat(() => panel('git-changes', 'primary'), false)
 });
 

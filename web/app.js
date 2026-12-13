@@ -111,7 +111,7 @@ function settleProjectRegistry() {
   projectRegistryWaiters.splice(0).forEach((resolve) => resolve());
 }
 
-function whenProjectRegistrySettled() {
+export function whenProjectRegistrySettled() {
   if (projectRegistrySettled) return Promise.resolve();
   return new Promise((resolve) => projectRegistryWaiters.push(resolve));
 }

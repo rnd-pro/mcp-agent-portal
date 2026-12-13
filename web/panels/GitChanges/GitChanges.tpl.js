@@ -11,27 +11,18 @@ export default html`
   <sn-button slot="sidebar-actions" variant="icon" title="${tPortal('text.refresh')}" ${{ onclick: 'onRefresh' }}>
     <span class="material-symbols-outlined">refresh</span>
   </sn-button>
-  <div slot="list" class="change-list" ${{ '@hidden': '!hasFiles' }}>
-    <p class="summary">
-      <span ${{ textContent: 'summaryText' }}></span>
-      <span class="additions" ${{ textContent: 'totalAdditionsText' }}></span>
-      <span class="deletions" ${{ textContent: 'totalDeletionsText' }}></span>
+  <div slot="list" class="change-list" ${{ '@aria-busy': 'listBusyAttr' }}>
+    <p class="list-status" role="status" ${{ '@hidden': '!listStatusText' }}>
+      <sn-spinner ${{ '@hidden': '!listBusy' }}></sn-spinner>
+      <span ${{ textContent: 'listStatusText' }}></span>
     </p>
-    <p class="notice" ${{ textContent: 'listNotice', '@hidden': '!listNotice' }}></p>
-    <section ${{ '@hidden': '!hasStaged' }}>
-      <h4>${tPortal('text.changesStaged')}</h4>
-      <div ${{ itemize: 'stagedFiles', 'item-tag': 'pg-git-change-item' }}></div>
-    </section>
-    <section ${{ '@hidden': '!hasUnstaged' }}>
-      <h4>${tPortal('text.changesUnstaged')}</h4>
-      <div ${{ itemize: 'unstagedFiles', 'item-tag': 'pg-git-change-item' }}></div>
-    </section>
+    <div class="groups" ${{ itemize: 'groups', 'item-tag': 'pg-git-change-group' }}></div>
   </div>
-  <div slot="detail" class="change-detail">
+  <div slot="detail" class="change-detail" ${{ '@aria-busy': 'detailBusyAttr' }}>
     <sn-banner process-inner-html="false" variant="warning" ${{ hidden: '!diffNotice' }}>{{diffNotice}}</sn-banner>
     <sn-empty-state process-inner-html="false" ${{ hidden: '!diffEmptyText' }}>{{diffEmptyText}}</sn-empty-state>
     <sn-source-diff readonly ref="diff" ${{ hidden: '!hasDiff' }}></sn-source-diff>
   </div>
-  <sn-empty-state process-inner-html="false" slot="detail-empty">{{detailEmptyText}}</sn-empty-state>
+  <sn-empty-state process-inner-html="false" slot="detail-empty" ${{ hidden: '!detailEmptyText' }}>{{detailEmptyText}}</sn-empty-state>
 </sn-list-detail-shell>
 `;
