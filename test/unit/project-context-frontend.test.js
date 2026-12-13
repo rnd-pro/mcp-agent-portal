@@ -69,7 +69,8 @@ describe('project scoped frontend data loading', () => {
     assert.match(app, /emit\('skeleton-failed', \{ projectId: projectId \|\| null, error \}\);/);
     assert.equal(app.includes('}).catch(() => {}).finally(() => {'), false);
 
-    assert.match(fileTreeTemplate, /<sn-async-state ref="region" state="loading">\s*<sn-tree-panel/);
+    // The tree panel ref must stay the file tree's own: without process-inner-html="false" the region owns it.
+    assert.match(fileTreeTemplate, /<sn-async-state ref="region" process-inner-html="false" state="loading">\s*<sn-tree-panel\s+ref="panel"/);
     assert.match(fileTree, /events\.addEventListener\('skeleton-failed'/);
     assert.match(fileTree, /region\.setAttribute\('state', this\._treeItems\.length \? 'ready' : 'failed'\);/);
     assert.match(fileTree, /addEventListener\('async-state-retry', \(\) => this\._fetchSkeleton\(\)\)/);

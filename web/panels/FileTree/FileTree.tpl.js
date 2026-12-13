@@ -1,5 +1,5 @@
 export default `
-  <sn-async-state ref="region" state="loading">
+  <sn-async-state ref="region" process-inner-html="false" state="loading">
     <sn-tree-panel
       ref="panel"
       horizontal-overflow="scroll"

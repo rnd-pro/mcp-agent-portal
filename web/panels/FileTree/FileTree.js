@@ -125,11 +125,8 @@ export class FileTree extends Symbiote {
       operation: 'skeleton',
     }, ({ signal }) => api('/api/skeleton', { projectId }, { signal }), {
       apply: (skeleton) => {
+        if (getActiveRouteProjectId() !== projectId) return;
         if (!skeletonMatchesProject(skeleton, projectId)) return;
-        if (getActiveRouteProjectId() !== projectId) {
-          this._renderTree(skeleton);
-          return;
-        }
         if (!state.skeleton || state.skeletonProjectId !== projectId) {
           state.skeleton = skeleton;
           state.skeletonProjectId = projectId;
