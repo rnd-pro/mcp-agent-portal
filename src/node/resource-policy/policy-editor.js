@@ -19,6 +19,7 @@ import { resolveRoute } from './resolve-route.js';
 import { contextBudgetErrors, resolveContextBudget } from './context-budget.js';
 import { delegationLimitTable, delegationPolicyErrors, resolveTechnicalContextPolicy } from './delegation-policy.js';
 import { runLimitMap } from './run-limit-map.js';
+import { executorPolicyErrors, resolveExecutorPolicy } from './executor-capabilities.js';
 
 /**
  * @typedef {object} PolicyDocument
@@ -158,6 +159,7 @@ export function validatePolicyDocument(document) {
   }
   errors.push(...contextBudgetErrors(modelRouting));
   errors.push(...delegationPolicyErrors(modelRouting));
+  errors.push(...executorPolicyErrors(modelRouting));
   for (let [id, layer] of Object.entries(isObject(modelRouting.projects) ? modelRouting.projects : {})) {
     let label = `modelRouting.projects.${id}`;
     if (!isObject(layer)) {
@@ -242,6 +244,7 @@ export function savePolicyDocument(update) {
 export function previewPolicy(context = {}, document = readPolicyDocument()) {
   let routing = mergeModelRouting(builtInModelRouting(), document.modelRouting ?? {});
   let providerSettings = providerSettingsOf(document.providers);
+  let executors = resolveExecutorPolicy(document.modelRouting ?? {});
   let stages = Object.keys(routing.stages);
   let rows = stages.map((stage) => {
     let route = resolveRoute({
@@ -254,6 +257,7 @@ export function previewPolicy(context = {}, document = readPolicyDocument()) {
     }, {
       routing,
       providerSettings,
+      executors,
     });
     let verdict = enforceRoute(route, {
       routing,
@@ -270,6 +274,8 @@ export function previewPolicy(context = {}, document = readPolicyDocument()) {
       softSeconds: route.limits?.softSeconds ?? null,
       hardSeconds: route.limits?.hardSeconds ?? null,
       sources: route.sources ?? {},
+      // The capabilities the stage requires and the providers skipped for lacking them.
+      executor: route.executor ?? null,
       reason: route.reason,
       // Runs of a read-only stage lose the editing tools, MCP writes and writing shell commands.
       readOnly: routing.readOnlyStages.includes(stage),
@@ -290,6 +296,7 @@ export function previewPolicy(context = {}, document = readPolicyDocument()) {
     policy: {
       ...routing,
       contextBudget: resolveContextBudget({}, document.modelRouting ?? {}),
+      executors,
     },
     contextBudget: resolveContextBudget({ projectId: context.projectId ?? null }, document.modelRouting ?? {}),
     // Every bound on delegated work for the previewed project, marked enforced or measured.

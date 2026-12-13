@@ -355,7 +355,7 @@ export function previewTableRows(rows) {
       text: row.stage,
     },
     provider: {
-      text: row.provider ?? '-',
+      text: row.executor?.required?.length ? `${row.provider ?? '-'} (needs ${row.executor.required.join(', ')})` : row.provider ?? '-',
     },
     model: {
       text: row.model ?? '-',
