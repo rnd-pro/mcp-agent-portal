@@ -1,6 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { git } from './git-command.js';
+import { PROJECT_GRAPH_CACHE_FILE } from './project-graph/technical-context.js';
 
 export { isGitRepo } from './git-command.js';
 
@@ -70,7 +71,7 @@ async function refreshReusableWorktree({ repoRoot, worktreePath, branch, baseRef
   let head = await git(['rev-parse', 'HEAD'], worktreePath, { timeout: 5000 });
   if (head.ok && head.stdout.trim() === baseSha) return false;
 
-  await excludeInWorktree(worktreePath, 'node_modules');
+  await excludeLocalArtifacts(worktreePath);
   let status = await git(['status', '--porcelain'], worktreePath, { timeout: 10_000 });
   if (!status.ok || status.stdout.trim()) return false;
 
@@ -148,6 +149,13 @@ async function initSubmodules(worktreePath) {
     worktreePath, { timeout: 300_000 },
   );
   return res.ok;
+}
+
+// Local files of a worker that are never part of a card commit: the node_modules link and the cache file
+// project-graph-mcp writes into every directory it scans.
+async function excludeLocalArtifacts(worktreePath) {
+  await excludeInWorktree(worktreePath, 'node_modules');
+  await excludeInWorktree(worktreePath, PROJECT_GRAPH_CACHE_FILE);
 }
 
 // Append an entry to a worktree's local git exclude file (idempotent, best-effort).
@@ -318,8 +326,8 @@ export async function commitWorktree({ worktreePath, message }) {
     return { ok: true, committed: false, reason: 'worktree already removed' };
   }
   // The node_modules symlink is not matched by a directory-only `.gitignore` pattern, so it is listed
-  // in the worktree's exclude file and never reported as a change.
-  await excludeInWorktree(worktreePath, 'node_modules');
+  // in the worktree's exclude file and never reported as a change; so is a Project Graph cache file.
+  await excludeLocalArtifacts(worktreePath);
   let changed = await changedPaths(worktreePath);
   if (!changed.ok) return { ok: false, committed: false, reason: `git status failed: ${changed.detail}` };
   if (!changed.paths.length) {

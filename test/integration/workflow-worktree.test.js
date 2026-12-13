@@ -261,12 +261,13 @@ describe('workflow worktree isolation (real git)', () => {
     fs.rmSync(hooks, { recursive: true, force: true });
   });
 
-  it('commitWorktree skips the node_modules symlink and never stages it', async () => {
+  it('commitWorktree skips the node_modules symlink and Project Graph cache files and never stages them', async () => {
     fs.mkdirSync(path.join(repoRoot, 'node_modules', 'pkg'), { recursive: true });
     fs.writeFileSync(path.join(repoRoot, 'node_modules', 'pkg', 'i.js'), '1');
     let c = await provisionWorktree({ repoRoot, worktreeRoot, cardId: 'card-nm' });
     fs.mkdirSync(path.join(c.path, 'docs'), { recursive: true });
     fs.writeFileSync(path.join(c.path, 'docs', 'note.md'), '# note\n');
+    fs.writeFileSync(path.join(c.path, 'docs', '.project-graph-cache.json'), '{}');
 
     let res = await commitWorktree({ worktreePath: c.path, message: 'docs note' });
     assert.equal(res.ok, true, 'commit succeeds despite the node_modules symlink');
@@ -275,6 +276,7 @@ describe('workflow worktree isolation (real git)', () => {
     let tree = git(['ls-tree', '-r', '--name-only', c.branch]).split('\n');
     assert.ok(tree.includes('docs/note.md'), 'the doc is committed');
     assert.ok(!tree.some(p => p.startsWith('node_modules')), 'node_modules is never committed');
+    assert.ok(!tree.some(p => p.endsWith('.project-graph-cache.json')), 'a Project Graph cache file is never committed');
   });
 
   it('aborts a conflicting merge, restores the base tree, and keeps the worktree for a human', async () => {
