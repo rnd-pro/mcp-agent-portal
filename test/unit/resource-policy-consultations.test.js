@@ -1,7 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { applyConsultationEdit, consultationEntry, consultationScopes } from '../../web/panels/GroupManager/consultation-draft.js';
+import { applyConsultationEdit, consultationEntry, consultationPreviewText, consultationScopes } from '../../web/panels/GroupManager/consultation-draft.js';
 import { previewPolicy, validatePolicyDocument } from '../../src/node/resource-policy/policy-editor.js';
 
 const ALL_MODES = [
@@ -143,5 +143,28 @@ describe('consultation settings in the resource editor draft', () => {
       'role:auditor',
       'role:writer',
     ]);
+  });
+
+  it('reads a full list as "all" in the preview column and names a narrowed one', () => {
+    let t = (key, values) => key === 'policy.consultations.all' ? 'all' : `${values.mode}; ${values.modes}; ${values.resources}`;
+    assert.equal(consultationPreviewText({
+      mode: 'advisory',
+      modes: ALL_MODES,
+      resources: [
+        'teamMemory',
+        'projectFiles',
+        'projectGraph',
+        'git',
+      ],
+    }, t), 'advisory; all; all');
+    assert.equal(consultationPreviewText({
+      mode: 'investigative',
+      modes: [
+        'investigative',
+      ],
+      resources: [
+        'teamMemory',
+      ],
+    }, t), 'investigative; investigative; teamMemory');
   });
 });

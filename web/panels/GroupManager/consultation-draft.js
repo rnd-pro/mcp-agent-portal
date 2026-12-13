@@ -170,9 +170,14 @@ export function consultationScopes(modelRouting, layer, stages, roles) {
 export function consultationPreviewText(consultation, t) {
   if (!consultation) return '-';
   if (consultation.refused) return consultation.refused;
+  // A full list reads "all", so the narrow preview column shows what an entry narrows.
+  let listText = (items, every) => {
+    if (!items?.length) return '-';
+    return every.every(item => items.includes(item)) ? t('policy.consultations.all') : items.join(', ');
+  };
   return t('policy.consultations.previewValue', {
     mode: consultation.mode,
-    modes: consultation.modes?.join(', ') || '-',
-    resources: consultation.resources?.join(', ') || '-',
+    modes: listText(consultation.modes, CONSULTATION_MODES),
+    resources: listText(consultation.resources, CONSULTATION_RESOURCES),
   });
 }
