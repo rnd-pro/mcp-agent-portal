@@ -9,7 +9,6 @@ import { resolveProjectDir } from '../../git-working-changes.js';
 import { resolveProjectScopedToolParams } from '../../project-graph/project-scoped-args.js';
 import { getStateGraph } from '../../state-graph.js';
 import { json, parseBody } from './http.js';
-import { getStateGraph } from '../../state-graph.js';
 import { appendDirectRunEvents } from '../../chat-events/direct-run.js';
 
 let __dirname = path.dirname(fileURLToPath(import.meta.url));
