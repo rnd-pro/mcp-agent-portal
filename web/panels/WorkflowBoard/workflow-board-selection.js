@@ -1,4 +1,6 @@
-// Home and every project tab have their own workspace with a board and an inspector. A selection and a
+import { GLOBAL_WORKSPACE_ID, routeBelongsToWorkspace } from '../../components/ProjectTabs/workspace-routes.js';
+
+// Global and every project tab have their own workspace with a board and an inspector. A selection and a
 // select request stay within the workspace of the panel that made them, so a hidden board that reloads
 // never changes the card shown by the visible inspector.
 const selectionEvents = new EventTarget();
@@ -11,6 +13,22 @@ let selections = new WeakMap();
  */
 export function selectionScope(element) {
   return element?.closest?.('pg-workspace') ?? null;
+}
+
+/**
+ * A board on a tab shows the scope of that tab, also while the tab is hidden: the route of another tab
+ * neither scopes nor selects on it.
+ * @param {Element} element a board panel
+ * @param {string} hash the current route
+ * @returns {{projectId: string, ownsRoute: boolean}|null} null outside a tab
+ */
+export function boardWorkspace(element, hash) {
+  let workspaceId = selectionScope(element)?._projectId;
+  if (!workspaceId) return null;
+  return {
+    projectId: workspaceId === GLOBAL_WORKSPACE_ID ? '' : workspaceId,
+    ownsRoute: routeBelongsToWorkspace(workspaceId, hash),
+  };
 }
 
 export function setWorkflowBoardSelection(selection = null, options = {}) {

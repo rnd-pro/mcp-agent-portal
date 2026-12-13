@@ -26,7 +26,7 @@ import {
 import { fetchAgentCatalog, agentCatalogSnapshot } from '../../services/agent-catalog.js';
 import template from './WorkflowBoard.tpl.js';
 import cssLocal from './WorkflowBoard.css.js';
-import { selectionEvents, selectionScope, setWorkflowBoardSelection } from './workflow-board-selection.js';
+import { boardWorkspace, selectionEvents, selectionScope, setWorkflowBoardSelection } from './workflow-board-selection.js';
 import { boardLoadChips, boardQuotaChip } from './workflow-card-overview.js';
 import { watchTrackerQueue } from './workflow-board-tracker.js';
 import { openChat } from '../../common/open-chat.js';
@@ -241,7 +241,7 @@ export class WorkflowBoard extends Symbiote {
   // One stable closure across setBoard calls — a fresh closure per render would read as a changed
   // renderer and force header rebuilds even when nothing changed.
   #renderColumnHeaderBound = (column) => this.#memoizedColumnHeader(column);
-  // A related card of another project is on Home, where every project's cards are.
+  // A related card of another project is on Global, where every project's cards are.
   #selectRequestHandler = (event) => {
     if ((event.detail?.scope ?? null) !== selectionScope(this)) return;
     let cardId = event.detail?.cardId;
@@ -790,11 +790,12 @@ export class WorkflowBoard extends Symbiote {
   }
 
   #scopeState() {
+    let workspace = boardWorkspace(this, location.hash);
     let route = getRoute?.() || {};
-    let query = parseQuery?.(route.query || '') || {};
+    let query = workspace?.ownsRoute === false ? {} : parseQuery?.(route.query || '') || {};
     let routeProjectId = normalizeText(query.project || query.projectId);
     let activeProjectId = normalizeText(dashState.activeProjectId);
-    let projectId = normalizeText(this.getAttribute('project-id') || routeProjectId || activeProjectId);
+    let projectId = normalizeText(this.getAttribute('project-id') || (workspace ? workspace.projectId : routeProjectId || activeProjectId));
     let scope = normalizeText(this.getAttribute('scope'), projectId ? 'project' : DEFAULT_SCOPE);
     let boardId = normalizeText(this.getAttribute('board-id'));
     let mode = normalizeText(this.getAttribute('mode'));
@@ -827,6 +828,7 @@ export class WorkflowBoard extends Symbiote {
 
   // A link to a card (`card=<id>` in the route) selects it once per route.
   #applyRouteCard() {
+    if (boardWorkspace(this, location.hash)?.ownsRoute === false) return;
     let route = getRoute?.() || {};
     let cardId = normalizeText(parseQuery?.(route.query || '')?.card);
     let key = `${route.panel}?${route.query}`;

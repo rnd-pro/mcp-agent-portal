@@ -2,6 +2,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
+  boardWorkspace,
   getWorkflowBoardSelection,
   requestWorkflowCardSelection,
   selectionEvents,
@@ -9,7 +10,7 @@ import {
   setWorkflowBoardSelection,
 } from '../../web/panels/WorkflowBoard/workflow-board-selection.js';
 
-// Home and each project tab have their own board and inspector. A hidden board that reloads after a
+// Global and each project tab have their own board and inspector. A hidden board that reloads after a
 // live update published its own first card, and the visible inspector switched to that card.
 describe('workflow board selection per workspace', () => {
   let panelIn = workspace => ({
@@ -56,5 +57,30 @@ describe('workflow board selection per workspace', () => {
     assert.equal(requests[0].scope, home);
     assert.equal(requests[1].scope, null);
     assert.equal(selectionScope(null), null);
+  });
+
+  // A parent link of another project opened Global with the scope of the project tab it came from: the
+  // hidden Global board had reloaded with the active project of that moment.
+  it('scopes a board by its tab and applies only the route of that tab', () => {
+    let global = panelIn({
+      _projectId: 'global',
+    });
+    let project = panelIn({
+      _projectId: 'p1',
+    });
+    let globalRoute = '#workflow-board?card=checkout';
+    let projectRoute = '#workflow-board?project=p1&card=api-endpoint';
+    assert.deepEqual([
+      boardWorkspace(global, globalRoute),
+      boardWorkspace(global, projectRoute),
+      boardWorkspace(project, globalRoute),
+      boardWorkspace(project, projectRoute),
+    ].map(scope => `${scope.projectId || 'all'}:${scope.ownsRoute}`), [
+      'all:true',
+      'all:false',
+      'p1:false',
+      'p1:true',
+    ]);
+    assert.equal(boardWorkspace(panelIn(null), projectRoute), null);
   });
 });
