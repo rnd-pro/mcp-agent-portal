@@ -431,9 +431,11 @@ describe('portal shell theme contract', () => {
     let source = fs.readFileSync(path.join(ROOT, 'web/panels/dep-graph-template.js'), 'utf8');
     assert.ok(source.includes('<sn-button'), 'dep graph template must compose the library action control');
     assert.equal(source.includes('<button'), false, 'dep graph template must not own raw button markup');
-    for (let action of ['fit', 'view-mode', 'path-style', 'graph-metadata', 'cluster-legend']) {
+    for (let action of ['fit', 'view-mode', 'path-style', 'cluster-legend']) {
       assert.ok(source.includes(`data-action="${action}"`), `dep graph template must preserve ${action} action`);
     }
+    let menuSource = fs.readFileSync(path.join(ROOT, 'web/panels/dep-graph-menu.js'), 'utf8');
+    assert.ok(menuSource.includes("id: 'graph-data:metadata'"), 'graph metadata stays reachable from the panel menu');
   });
 
   it('uses symbiote field wrappers for reusable form shells', () => {

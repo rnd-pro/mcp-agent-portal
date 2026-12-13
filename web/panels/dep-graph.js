@@ -24,6 +24,8 @@ import {
   computeAutoLayout,
   computeTreeLayout,
   computeInitialGraphPositions,
+  findSingleRootGroup,
+  followLayoutFocus,
   createForceLayoutPayload,
   getFileSelectionNodeId,
   getFlatFocusRestoreKey,
@@ -42,14 +44,12 @@ import {
   resolveGraphNodeClick,
   resolveInitialGraphViewMode as resolveInitialViewMode,
   resolveToolbarAction,
-  selectGraphLabelMode as selectLabelMode,
   setGraphLayerVisible,
   shouldClearFocusOnSelection,
   shouldFitForceLayoutInitialTick,
   shouldRestoreFlatFocus,
   SubgraphRouter,
   PinExpansion,
-  toggleGraphLayerButtonState as toggleLayerButtonState,
   ForceLayout,
   updateHashParam,
 } from 'symbiote-ui/ui';
@@ -60,16 +60,26 @@ import { persistUiValue, readUiValue } from '../common/ui-state.js';
 
 import PCB_CSS from './dep-graph.css.js';
 import DEP_GRAPH_TEMPLATE from './dep-graph-template.js';
+import { getGraphInfoText, getGraphStatLabels } from './dep-graph-text.js';
+import { GraphViewportMemory } from './dep-graph-viewport.js';
+import { createGraphMenuActions, parseGraphMenuAction } from './dep-graph-menu.js';
 
-// Automatic structured fits keep node labels readable (about 9px at the default node font):
-// a graph larger than the panel opens at its top-left and stays pannable. FIT shows everything.
+// Automatic structured fits stop at a zoom where node labels, scaled by label-min-px, still fit
+// their nodes: a graph larger than the panel opens at its top-left and stays pannable. FIT shows everything.
 const READABLE_STRUCTURED_FIT = {
-  minZoom: 0.7,
+  minZoom: 0.5,
   align: 'start',
   refitOnResize: true,
 };
 const FULL_FIT = {
   refitOnResize: true,
+};
+// A focused node is shown with its nearest dependencies.
+const NEIGHBORHOOD_FOCUS = {
+  limit: 6,
+  padding: 48,
+  minZoom: 0.5,
+  maxZoom: 1.2,
 };
 
 export class DepGraph extends Symbiote {
@@ -125,15 +135,33 @@ export class DepGraph extends Symbiote {
 
     this._canvas = this.querySelector('node-canvas');
     this._pgCanvasGraph = this.querySelector('canvas-graph');
+    this._pgCanvasGraph.$ = {
+      infoText: getGraphInfoText(),
+    };
+
+    this._viewportMemory = new GraphViewportMemory(() => this._getGraphViewportStorageKey());
+    this._canvas.addEventListener('manualviewport', () => {
+      this._viewportRestorePending = false;
+      this._viewportMemory.save({
+        zoom: this._canvas.$.zoom,
+        panX: this._canvas.$.panX,
+        panY: this._canvas.$.panY,
+      });
+    });
 
     // Toolbar handlers
     this.querySelector('[data-action="fit"]').addEventListener('click', () => {
       if (this._viewMode === 'flat') {
         this._pgCanvasGraph?.fitView(FULL_FIT);
       } else {
+        this._viewportRestorePending = false;
+        this._viewportMemory.forget();
         this._canvas?.fitView(FULL_FIT);
       }
     });
+    for (const eventName of ['subgraph-enter', 'subgraph-exit']) {
+      this._canvas.addEventListener(eventName, () => requestAnimationFrame(() => this._renderGraphStats()));
+    }
     if (this._routePrefix === 'follow') {
       // Follow shows the selected file in the code panel next to the graph.
       this._canvas?.setInspector(false);
@@ -191,6 +219,7 @@ export class DepGraph extends Symbiote {
       if (this._flatTickCount >= 10) {
         this._initialViewRestored = true;
         this._restoreFlatFocus();
+        this._followFlatLayout();
       }
     });
     // Fallback: also listen for layout-done in case continuous mode is disabled
@@ -201,21 +230,7 @@ export class DepGraph extends Symbiote {
       }
     });
 
-    // Label Mode controls
-    const labelBtns = this.querySelectorAll('.label-mode-btn');
-    labelBtns.forEach(btn => {
-      btn.addEventListener('click', () => {
-        selectLabelMode(labelBtns, btn, this._canvas);
-      });
-    });
-
-    // Phase 3: Layer toggle controls
-    this.querySelectorAll('.graph-explorer-layer-btn').forEach(btn => {
-      btn.addEventListener('click', () => {
-        const layer = btn.getAttribute('data-layer');
-        this._toggleLayer(layer, toggleLayerButtonState(btn));
-      });
-    });
+    this._initGraphMenu();
 
     const urlParams = getGraphUrlParams();
     this._viewMode = this._resolveInitialViewMode(urlParams);
@@ -257,9 +272,6 @@ export class DepGraph extends Symbiote {
       this._setMode(wantFlat ? 'flat' : 'structured');
     });
 
-    this.querySelector('[data-action="graph-metadata"]')?.addEventListener('click', () => {
-      this._openGraphMetadataEditor();
-    });
     this.querySelector('[data-action="cluster-legend"]')?.addEventListener('click', () => {
       this._clusterLegendOpen = !this._clusterLegendOpen;
       this._renderClusterPanel();
@@ -338,6 +350,7 @@ export class DepGraph extends Symbiote {
       if (e.detail.source === 'canvas') return; // Prevent echo from our own clicks
       const file = e.detail.path;
       if (file) {
+        this._viewportRestorePending = false;
         this._updateHashParam('focus', file);
         const nodeId = getFileSelectionNodeId(file);
         if (this._viewMode === 'flat' && this._pgCanvasGraph) {
@@ -528,7 +541,55 @@ export class DepGraph extends Symbiote {
   }
 
   _fitStructured() {
-    this._canvas?.fitView(READABLE_STRUCTURED_FIT);
+    this._fitAutomatically(READABLE_STRUCTURED_FIT);
+  }
+
+  /**
+   * A fit that the person did not ask for: a viewport they chose for this view wins over it.
+   * @param {Object} [options]
+   */
+  _fitAutomatically(options) {
+    if (this._restoreSavedViewport()) return;
+    this._canvas?.fitView(options);
+  }
+
+  _restoreSavedViewport() {
+    let saved = this._viewportMemory?.read();
+    return Boolean(saved && this._canvas?.setViewport?.(saved));
+  }
+
+  /**
+   * Project totals next to the counts of the level the canvas shows.
+   * @param {import('symbiote-ui/ui').NodeEditor|null} [editor]
+   */
+  _renderGraphStats(editor = this._canvas?._editor) {
+    const statsEl = this.querySelector('.pcb-stats');
+    if (!statsEl || !editor || !this._skeleton) return;
+    const connections = editor.getConnections();
+    renderGraphStats(statsEl, buildGraphStatItems({
+      skeletonStats: this._skeleton.s || {},
+      fileCount: this._countSkeletonFiles(this._skeleton),
+      visibleNodeCount: editor.getNodes().length,
+      edgeCount: connections.length,
+      viaCount: connections.filter(c => c._via).length,
+      labels: getGraphStatLabels(),
+    }));
+  }
+
+  /** One remembered viewport per section, project, mode, route path, drill depth and focused path. */
+  _getGraphViewportStorageKey() {
+    const routeState = this._getGraphRouteState();
+    const projectId = routeState.params.get('project') || state.activeProjectId || 'global';
+    const mode = this._viewMode === 'flat' ? 'flat' : 'tree';
+    return [
+      'pg-graph-viewport-v1',
+      this._routePrefix || 'graph',
+      projectId,
+      mode,
+      encodeURIComponent(routeState.path || 'root'),
+      this._router?.depth || 0,
+      encodeURIComponent(routeState.params.get('focus') || ''),
+    ].join('-');
   }
 
   _isEmbeddedGraphMode() {
@@ -616,6 +677,16 @@ export class DepGraph extends Symbiote {
     }
   }
 
+  /** The first full fit of the flat graph follows the force layout while it still spreads the nodes. */
+  _followFlatLayout() {
+    this._stopFlatLayoutFollow?.();
+    this._stopFlatLayoutFollow = null;
+    if (this._getGraphRouteState().params.get('focus')) return;
+    this._stopFlatLayoutFollow = followLayoutFocus(this._pgCanvasGraph, {
+      focus: () => this._pgCanvasGraph.fitView?.(FULL_FIT),
+    });
+  }
+
   /**
    * Show/hide toolbar buttons that only apply in one graph mode.
    * @param {string} mode - 'flat' or 'structured'
@@ -629,6 +700,7 @@ export class DepGraph extends Symbiote {
     this.querySelectorAll('.graph-explorer-flat-only').forEach(el => {
       el.hidden = hideFlatOnly;
     });
+    this._emitGraphMenuActions();
   }
 
   async _loadProjectGraphMetadata() {
@@ -1026,8 +1098,8 @@ export class DepGraph extends Symbiote {
         this._pgCanvasGraph.setLayoutSnapshot?.(this._readGraphLayoutSnapshot());
         this._pgCanvasGraph.setGraphModel(graphModel);
         
-        // Restore path from URL
-        this._pgCanvasGraph.setPath(this._getGraphRoutePath());
+        // Restore path from URL; a graph with a single root opens that root instead of one node.
+        this._pgCanvasGraph.setPath(this._getGraphRoutePath() || findSingleRootGroup(this._pgCanvasGraph.graphDB) || '');
         if (this._pendingClusterId) {
           this._focusSemanticCluster(this._pendingClusterId);
           this._pendingClusterId = null;
@@ -1071,14 +1143,17 @@ export class DepGraph extends Symbiote {
     this._drillableFiles = drillableFiles;
 
     if (this._router) this._router.destroy();
+    this._viewportRestorePending = true;
     this._router = new SubgraphRouter(this._canvas, {
       hashPrefix: this._routePrefix,
       fileMap,
       dirNodeMap,
       symbolMap,
       drillableFiles: this._drillableFiles,
+      focusNeighborhood: NEIGHBORHOOD_FOCUS,
       onNavigate: (_path) => {
-        // Optional hook: focus/pulse upon non-visual navigation
+        // Focus restored from the URL after a build returns to the viewport chosen there.
+        if (this._viewportRestorePending) this._restoreSavedViewport();
       }
     });
 
@@ -1203,7 +1278,7 @@ export class DepGraph extends Symbiote {
             this._restoreFlatFocus();
           }
         } else {
-          this._canvas.fitView();
+          this._fitAutomatically();
         }
       };
 
@@ -1470,7 +1545,7 @@ export class DepGraph extends Symbiote {
                   this._restoreFlatFocus();
                 }
               } else {
-                this._canvas.fitView();
+                this._fitAutomatically();
               }
               requestAnimationFrame(() => {
                 if (this._canvas) {
@@ -1574,17 +1649,7 @@ export class DepGraph extends Symbiote {
       this._buildPinCache(skeleton, fileMap);
     }
 
-    // Update stats
-    const viaCount = editor.getConnections().filter(c => c._via).length;
-    const statsEl = this.querySelector('.pcb-stats');
-    if (statsEl) {
-      renderGraphStats(statsEl, buildGraphStatItems({
-        skeletonStats: skeleton.s || {},
-        fileCount: fileMap.size,
-        edgeCount: editor.getConnections().length,
-        viaCount,
-      }));
-    }
+    this._renderGraphStats(editor);
   }
 
 
@@ -1735,6 +1800,7 @@ export class DepGraph extends Symbiote {
    */
   _addDirectoryFrames(editor, fileMap, dirFiles, positions) {
     addDirectoryFrames({ editor, fileMap, dirFiles, positions, FrameClass: Frame });
+    if (!this._graphMenu.layers.zones) requestAnimationFrame(() => this._toggleLayer('zones', false));
   }
 
   /**
@@ -1743,7 +1809,76 @@ export class DepGraph extends Symbiote {
    * @param {boolean} visible
    */
   _toggleLayer(layer, visible) {
+    if (layer === 'edges') {
+      if (visible) {
+        this._canvas?.setAttribute('edge-filter', 'selection');
+      } else {
+        this._canvas?.removeAttribute('edge-filter');
+      }
+      return;
+    }
     setGraphLayerVisible(this._canvas, layer, visible);
+  }
+
+  /**
+   * Secondary graph controls live in the panel actions menu, merged with the canvas's own
+   * actions (flow motion), which the canvas publishes through the same event.
+   */
+  _initGraphMenu() {
+    this._graphMenu = {
+      labelMode: 'always',
+      layers: {
+        zones: true,
+        vias: !this._canvas.hasAttribute('data-hide-vias'),
+        edges: false,
+      },
+    };
+    this._canvasMenuActions = [];
+    this.addEventListener('panel-menu-actions', (event) => {
+      if (event.target === this) return;
+      event.stopPropagation();
+      if (event.target === this._canvas) this._canvasMenuActions = event.detail?.actions || [];
+      this._emitGraphMenuActions();
+    });
+    this.addEventListener('panel-menu-action', (event) => {
+      let actionId = event.detail?.actionId;
+      if (String(actionId).startsWith('flow:')) {
+        this._canvas?.dispatchEvent(new CustomEvent('panel-menu-action', {
+          detail: event.detail,
+        }));
+        return;
+      }
+      let action = parseGraphMenuAction(actionId);
+      if (!action) return;
+      if (action.kind === 'labels') {
+        this._graphMenu.labelMode = action.value;
+        this._canvas?.setAttribute('data-label-mode', action.value);
+      } else if (action.kind === 'layer') {
+        let visible = !this._graphMenu.layers[action.value];
+        this._graphMenu.layers[action.value] = visible;
+        this._toggleLayer(action.value, visible);
+      } else if (action.kind === 'metadata') {
+        this._openGraphMetadataEditor();
+      }
+      this._emitGraphMenuActions();
+    });
+    this._emitGraphMenuActions();
+  }
+
+  _emitGraphMenuActions() {
+    this.dispatchEvent(new CustomEvent('panel-menu-actions', {
+      bubbles: true,
+      composed: true,
+      detail: {
+        actions: [
+          ...(this._viewMode === 'flat' ? [] : this._canvasMenuActions),
+          ...createGraphMenuActions({
+            mode: this._viewMode === 'flat' ? 'flat' : 'structured',
+            ...this._graphMenu,
+          }),
+        ],
+      },
+    }));
   }
 
   /**

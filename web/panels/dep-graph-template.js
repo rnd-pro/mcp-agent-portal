@@ -8,50 +8,6 @@ export default `
       FIT
     </sn-button>
     <div class="graph-explorer-toolbar-sep"></div>
-    <sn-button
-      class="graph-explorer-btn label-mode-btn graph-explorer-structured-only"
-      data-mode="always"
-      data-active
-      title="${tPortal('text.alwaysShowLabels')}"
-    >
-      <span class="material-symbols-outlined">label</span>
-      LBL:ALW
-    </sn-button>
-    <sn-button
-      class="graph-explorer-btn label-mode-btn graph-explorer-structured-only"
-      data-mode="hover"
-      title="${tPortal('text.hoverLabels')}"
-    >
-      <span class="material-symbols-outlined">ads_click</span>
-      LBL:HOV
-    </sn-button>
-    <sn-button
-      class="graph-explorer-btn label-mode-btn graph-explorer-structured-only"
-      data-mode="focus"
-      title="${tPortal('text.focusLabels')}"
-    >
-      <span class="material-symbols-outlined">center_focus_strong</span>
-      LBL:FOC
-    </sn-button>
-    <div class="graph-explorer-toolbar-sep graph-explorer-structured-only"></div>
-    <sn-button
-      class="graph-explorer-btn graph-explorer-layer-btn graph-explorer-structured-only"
-      data-layer="zones"
-      data-active
-      title="${tPortal('text.toggleDirectoryZones')}"
-    >
-      <span class="material-symbols-outlined">select_all</span>
-      ZONES
-    </sn-button>
-    <sn-button
-      class="graph-explorer-btn graph-explorer-layer-btn graph-explorer-structured-only"
-      data-layer="vias"
-      title="${tPortal('text.toggleViaMarkers')}"
-    >
-      <span class="material-symbols-outlined">adjust</span>
-      VIAS
-    </sn-button>
-    <div class="graph-explorer-toolbar-sep"></div>
     <sn-button class="graph-explorer-btn" data-action="view-mode" title="${tPortal('text.toggleGraphView')}">
       <span class="material-symbols-outlined">account_tree</span>
       FLAT
@@ -59,10 +15,6 @@ export default `
     <sn-button class="graph-explorer-btn graph-explorer-structured-only" data-action="path-style" title="${tPortal('text.toggleGraphLines')}">
       <span class="material-symbols-outlined">route</span>
       PCB
-    </sn-button>
-    <sn-button class="graph-explorer-btn" data-action="graph-metadata" title="${tPortal('text.editGraphMetadata')}">
-      <span class="material-symbols-outlined">edit_note</span>
-      META
     </sn-button>
     <sn-button class="graph-explorer-btn graph-explorer-flat-only" data-action="cluster-legend" title="${tPortal('text.showSemanticColorLegend')}" hidden>
       <span class="material-symbols-outlined">palette</span>
@@ -96,7 +48,7 @@ export default `
     </form>
   </dialog>
   <sn-loading-overlay slot="overlay" ref="loader"></sn-loading-overlay>
-  <node-canvas slot="canvas" connection-engine="canvas"></node-canvas>
+  <node-canvas slot="canvas" connection-engine="canvas" label-min-px="11.5" dependency-focus></node-canvas>
   <canvas-graph slot="canvas"></canvas-graph>
   <div slot="stats" class="graph-explorer-stats pcb-stats"></div>
   </graph-explorer-shell>
