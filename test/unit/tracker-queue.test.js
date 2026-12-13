@@ -313,6 +313,26 @@ describe('tracker queue', () => {
     assert.equal(dispatcher.starts.length, 2);
   });
 
+  it('raises a completion alert when a task is done, so the submitter resumes on it', async () => {
+    let source = memorySource([
+      {
+        id: 'T-done',
+        title: 'Finishes',
+        assignee: 'worker-1',
+      },
+    ]);
+    let dispatcher = fakeDispatcher();
+    let alerts = [];
+    let queue = queueFor(source, {
+      dispatcher,
+      onAlert: alert => alerts.push(alert),
+    });
+    await queue.poll();
+    for (let sessionId of dispatcher.statuses.keys()) dispatcher.statuses.set(sessionId, 'done');
+    await queue.poll();
+    assert.deepEqual(alerts.map(alert => [alert.type, alert.reason, alert.taskId]), [['tracker', 'task_done', 'T-done']]);
+  });
+
   it('runs no more than its concurrency', async () => {
     let source = memorySource([
       {

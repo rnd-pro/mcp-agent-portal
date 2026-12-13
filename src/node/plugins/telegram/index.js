@@ -23,10 +23,16 @@ export async function init(portalAPI, config) {
 
   bot.on('text', async (ctx) => {
     let prompt = ctx.message.text;
-    let adapter = portalAPI.adapterPool?.acquire(targetAdapterType);
-    
+    // Waits for a free adapter and host capacity instead of turning the message away.
+    let {
+      adapter,
+      refusal,
+    } = await portalAPI.adapterPool?.acquireWhenAdmitted(targetAdapterType, {
+      onWait: waiting => ctx.reply(`⏳ ${waiting.message}`).catch(() => {}),
+    }) ?? {};
+
     if (!adapter) {
-      await ctx.reply(`⚠️ The ${targetAdapterType} agent pool is currently at capacity or disabled.`);
+      await ctx.reply(refusal ? `⚠️ ${refusal.message}` : `⚠️ The ${targetAdapterType} agent pool is disabled.`);
       return;
     }
     

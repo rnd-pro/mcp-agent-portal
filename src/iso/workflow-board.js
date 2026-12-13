@@ -178,8 +178,17 @@ export function hasActiveEscalation(card = {}) {
 export const WORKFLOW_WAITING_SCHEMA = 'workflow-waiting/v1';
 // Precedence encodes whose turn it is: a human's answer outranks a machine backoff outranks a queued
 // orchestrator return outranks a run-error resume. `dependency` sits just under `human` (an upstream
-// edge is nobody's turn until it releases).
-export const WORKFLOW_WAITING_REASONS = ['human', 'dependency', 'backoff', 'return', 'run_error'];
+// edge is nobody's turn until it releases). `capacity` is a queued card that Agent Pool did not start
+// yet (host load, agent limit, concurrency limit, provider cooldown or a full resource group); the
+// admission drain starts it when the host admits.
+export const WORKFLOW_WAITING_REASONS = [
+  'human',
+  'dependency',
+  'capacity',
+  'backoff',
+  'return',
+  'run_error',
+];
 
 // A human reply return is minted by replyToCard with a stable `reply-<hash>` eventId — that prefix
 // is the durable wire contract (AU06) the wake carve-outs key on.
@@ -203,15 +212,21 @@ function waitingRecord(reason, since, dueAt, owner, wakeOn, wake) {
   };
 }
 
+const CAPACITY_WAIT_LIFECYCLES = [
+  'queued',
+  'admitting',
+];
+
 /**
  * Fold a card's durable waiting state into one
  * `{schema, reason, since, dueAt, owner, wakeOn, wake}` record, or null when the card is not
  * waiting. Pure and defensive — never throws on a partial card.
  * @param {object} card
- * @param {{ now?: number, inHumanLane?: boolean, isTerminal?: boolean, hasActiveRun?: boolean, maxBlockedAgeMs?: number }} [opts]
+ * @param {{ now?: number, inHumanLane?: boolean, isTerminal?: boolean, hasActiveRun?: boolean, maxBlockedAgeMs?: number, capacityWait?: object|null }} [opts]
  *   inHumanLane: the card rests in the board's await_human column (resolved by the caller, which sees
  *   the board). isTerminal / hasActiveRun: caller-supplied so a settled or actively-running card is
  *   never reported as waiting. maxBlockedAgeMs: the dependency escalation horizon, for `dueAt`.
+ *   capacityWait: the card's queue entry record of an Agent Pool admission refusal.
  */
 export function deriveWorkflowWaiting(card = {}, opts = {}) {
   if (opts.isTerminal === true || opts.hasActiveRun === true) return null;
@@ -249,7 +264,13 @@ export function deriveWorkflowWaiting(card = {}, opts = {}) {
     return waitingRecord('dependency', since, dueAt, 'upstream', 'upstream_release', wake);
   }
 
-  // 3. Machine backoff — a live escalation the daemon re-engages on its retry timer.
+  // 3. Host capacity — queued, and Agent Pool has not admitted it yet; the admission drain retries.
+  let capacityWait = objectOrEmpty(opts.capacityWait);
+  if (capacityWait.reason && CAPACITY_WAIT_LIFECYCLES.includes(normalizeWorkflowLifecycle(card.lifecycle))) {
+    return waitingRecord('capacity', capacityWait.since, capacityWait.retryAt, 'host', 'capacity', wake);
+  }
+
+  // 4. Machine backoff — a live escalation the daemon re-engages on its retry timer.
   if (active) {
     let pendingWindow = Number.isFinite(escalation.nextAttemptAt)
       && (!Number.isFinite(now) || escalation.nextAttemptAt > now);
@@ -263,13 +284,13 @@ export function deriveWorkflowWaiting(card = {}, opts = {}) {
     );
   }
 
-  // 4. A queued, unconsumed wake-driving return waiting to re-engage the orchestrator.
+  // 5. A queued, unconsumed wake-driving return waiting to re-engage the orchestrator.
   let pending = returns.find(event => isWakeDrivingReturn(event));
   if (pending) {
     return waitingRecord('return', pending.raisedAt ?? null, null, 'orchestrator', 'return', wake);
   }
 
-  // 5. Run-error resume — recovery flags mark interrupted/failed work the daemon reconcile re-drives.
+  // 6. Run-error resume — recovery flags mark interrupted/failed work the daemon reconcile re-drives.
   if (normalizeRecoveryFlags(card.recoveryFlags).length) {
     return waitingRecord('run_error', null, null, 'daemon', 'reconcile', wake);
   }

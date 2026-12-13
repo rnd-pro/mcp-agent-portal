@@ -106,6 +106,24 @@ export function createWorkflowBoardRoutes(ctx = {}) {
       }
     },
 
+    // Completion wait: answers when the card settles in a terminal column, or after `timeoutMs`
+    // (default 5 min, max 1 h) with `settled: false` and its waiting reason. A caller that ended its
+    // turn after submitting runs this as a blocking background command and resumes on the answer.
+    'GET /api/workflow-board/card/wait': async (req, res) => {
+      try {
+        let aborted = new AbortController();
+        res.on('close', () => aborted.abort());
+        let result = await resolveService().waitForCardSettlement({
+          cardId: queryValue(req, 'cardId') ?? queryValue(req, 'card'),
+          timeoutMs: queryValue(req, 'timeoutMs'),
+          signal: aborted.signal,
+        });
+        if (!res.writableEnded) json(res, { ok: true, ...result });
+      } catch (error) {
+        routeError(res, error);
+      }
+    },
+
     'GET /api/workflow-board/boards': (req, res) => {
       try {
         let result = resolveService().listWorkflowBoards({

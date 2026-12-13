@@ -126,9 +126,25 @@ export function createOperationRoutes(ctx) {
           json(res, { error: 'Missing type or prompt' }, 400);
           return;
         }
-        let adapter = proxyManager.adapterPool?.acquire(type);
+        // Waits (no model calls) for a free adapter and host capacity, while the client stays connected.
+        let clientGone = false;
+        res.on('close', () => { clientGone = true; });
+        let {
+          adapter,
+          refusal,
+        } = await proxyManager.adapterPool?.acquireWhenAdmitted(type, {
+          isCancelled: () => clientGone,
+        }) ?? {};
         if (!adapter) {
-          json(res, { error: `Adapter ${type} not available or at capacity.` }, 503);
+          let error = refusal ? refusal.message : `Adapter ${type} is not available.`;
+          let admission = refusal ? {
+            notStarted: true,
+            ...refusal,
+          } : null;
+          json(res, {
+            error,
+            admission,
+          }, 503);
           return;
         }
         try {

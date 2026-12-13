@@ -1,0 +1,297 @@
+import { afterEach, beforeEach, describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+import { StateGraph } from '../../src/node/state-graph.js';
+import { createWorkflowBoardService } from '../../src/node/workflow-board-service.js';
+import { humanPrincipal } from '../../src/node/server/principal.js';
+import { classifyAdmissionRefusal, isHostWideRefusal } from '../../src/node/admission-refusal.js';
+
+// Agent Pool refusal texts and structured refusals as packages/agent-pool-mcp returns them.
+const HOST_CPU_TEXT = '⏸️ Host is constrained (cpu: load 1.8 per CPU). Task not started; it can start when the host recovers.';
+const LEGACY_HOST_TEXT = '⏸️ Host is constrained (cpu). Recommended parallel tasks: 7. Task not started.';
+const CONCURRENCY_TEXT = '⚠️ Concurrency limit reached (4/4 active tasks). Wait for existing tasks to complete or cancel them first.';
+const COOLDOWN_UNTIL = 50_000_000;
+const COOLDOWN_TEXT = `⏸️ Provider "claude" cooldown active until ${new Date(COOLDOWN_UNTIL).toISOString()} after a 429/rate-limit response. Task not started.`;
+const GROUP_TEXT = '⚠️ Resource group `impl` is at capacity (1/1 active tasks).';
+
+function refusalResult(text, admission = null) {
+  return {
+    isError: true,
+    content: [{ type: 'text', text }],
+    ...(admission ? { structuredContent: { admission: { notStarted: true, message: text, ...admission } } } : {}),
+  };
+}
+
+// An Agent Pool stub whose admission answer the test switches; every accepted delegate starts a task.
+function makePool() {
+  let pool = {
+    answer: null,
+    calls: [],
+    proxy: {
+      requestFromChild: async (server, _method, payload) => {
+        if (server !== 'agent-pool') return { content: [{ type: 'text', text: JSON.stringify({ ok: true, files: [] }) }] };
+        if (payload?.name !== 'delegate_task') return { content: [{ type: 'text', text: 'ok' }] };
+        pool.calls.push(payload.arguments);
+        let answer = typeof pool.answer === 'function' ? pool.answer(payload.arguments) : pool.answer;
+        if (answer) return answer;
+        let taskId = `${String(pool.calls.length).padStart(8, '0')}-0000-4000-8000-000000000000`;
+        return { content: [{ type: 'text', text: `Started task ${taskId}` }] };
+      },
+      chatWsServer: { taskChatMap: new Map() },
+    },
+  };
+  return pool;
+}
+
+describe('classifying Agent Pool admission refusals', () => {
+  it('reads the structured refusal first and the text of an older pool as a fallback', () => {
+    let structured = classifyAdmissionRefusal({ error: 'x', admission: { notStarted: true, reason: 'host_processes', message: 'limit', until: null, retryAfterMs: null, load: { parallelLimit: 3 } } });
+    assert.equal(structured.reason, 'host_processes');
+    assert.equal(structured.load.parallelLimit, 3);
+    assert.equal(classifyAdmissionRefusal(LEGACY_HOST_TEXT).reason, 'host_cpu');
+    assert.equal(classifyAdmissionRefusal(CONCURRENCY_TEXT).reason, 'concurrency');
+    let cooldown = classifyAdmissionRefusal(COOLDOWN_TEXT, COOLDOWN_UNTIL - 1_000);
+    assert.equal(cooldown.reason, 'cooldown');
+    assert.equal(cooldown.until, COOLDOWN_UNTIL);
+    assert.equal(cooldown.retryAfterMs, 1_000);
+    assert.equal(classifyAdmissionRefusal(GROUP_TEXT).reason, 'group_capacity');
+    assert.equal(classifyAdmissionRefusal('❌ Agent \'x\' could not be resolved.'), null);
+    assert.equal(isHostWideRefusal({ reason: 'host_cpu' }), true);
+    assert.equal(isHostWideRefusal({ reason: 'group_capacity' }), false);
+    assert.equal(isHostWideRefusal({ reason: 'cooldown' }), false);
+  });
+});
+
+describe('workflow board: resource waiting is not failure (F2)', () => {
+  let tmpDir;
+  let sg;
+  let clock;
+  let idSeq;
+  let pool;
+  let service;
+  let board;
+
+  beforeEach(() => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'workflow-capacity-wait-'));
+    sg = new StateGraph({
+      snapshotPath: path.join(tmpDir, 'state.json'),
+      walPath: path.join(tmpDir, 'state.wal'),
+      chatsDir: path.join(tmpDir, 'chats'),
+    });
+    clock = 1_000;
+    idSeq = 0;
+    pool = makePool();
+    service = createWorkflowBoardService({
+      stateGraph: sg,
+      now: () => clock++,
+      makeId: prefix => `${prefix}-${++idSeq}`,
+      projectRoot: tmpDir,
+      proxyManager: pool.proxy,
+      defaultPrincipal: humanPrincipal({ transport: { channel: 'loopback' }, label: 'local-human' }),
+    });
+    board = service.ensureBoard();
+    service.updateWorkflowBoard({ patch: { automation: { globalParallelLimit: 99 } }, actor: 'test', reason: 'test' });
+    service.updateWorkflowColumn({ columnId: 'ready', patch: { automation: { parallelLimit: 99 } }, actor: 'test', reason: 'test' });
+  });
+
+  afterEach(async () => {
+    await sg.flushChatWrites();
+    sg.flush();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  function readyCard(id, overrides = {}) {
+    return service.createOrUpdateCard({
+      id,
+      title: `Card ${id}`,
+      body: 'Work item.',
+      columnId: 'ready',
+      projectId: 'capacity',
+      owner: 'orchestrator',
+      provider: 'claude',
+      model: 'claude-sonnet-5-5',
+      acceptanceCriteria: ['Done'],
+      actor: 'test',
+      ...overrides,
+    }).card;
+  }
+
+  function enqueue(card) {
+    return service.enqueueWorkItem(service.ensureBoard(board.id), service.getCard(card.id), {});
+  }
+
+  function runsOf(cardId) {
+    return Object.values(sg.get('workflowRuns') || {}).filter(run => run.cardId === cardId);
+  }
+
+  function blockedTransitions(cardId) {
+    return Object.values(sg.get('workflowTransitions') || {}).filter(event => event.cardId === cardId && event.status === 'blocked');
+  }
+
+  function entryOf(cardId) {
+    return service.listQueueEntries(board.id).find(entry => entry.cardId === cardId) ?? null;
+  }
+
+  function waitingOf(cardId) {
+    let detail = service.getWorkflowCardDetail({ cardId });
+    return detail.card.waiting ?? null;
+  }
+
+  it('keeps a host-refused card queued with no failed run, flag or blocked transition, and admits it after recovery', async () => {
+    let card = readyCard('host');
+    enqueue(card);
+    pool.answer = refusalResult(HOST_CPU_TEXT, { reason: 'host_cpu', until: null, retryAfterMs: null, load: { loadRatio1m: 1.8 } });
+    for (let pass = 1; pass <= 3; pass += 1) {
+      let drain = await service.drainWorkflowQueue(board.id, {});
+      assert.equal(drain.rolledBack.length, 1);
+      assert.equal(drain.rolledBack[0].refusal.reason, 'host_cpu');
+    }
+    let current = service.getCard(card.id);
+    assert.deepEqual(runsOf(card.id), []);
+    assert.deepEqual(current.recoveryFlags, []);
+    assert.equal(blockedTransitions(card.id).length, 0);
+    assert.equal(current.lifecycle, 'queued');
+    assert.equal(sg.get(`workflowLeases/${card.id}`), undefined);
+    let entry = entryOf(card.id);
+    assert.equal(entry.capacityWait.reason, 'host_cpu');
+    assert.equal(entry.capacityWait.attempts, 3);
+    assert.equal(entry.capacityWait.load.loadRatio1m, 1.8);
+    assert.equal(waitingOf(card.id).reason, 'capacity');
+    // One chat, one goal and one prompt message across the attempts.
+    let chat = sg.getChat(current.entityRefs.chatId);
+    assert.equal(chat.messages.filter(message => message.role === 'user').length, 1);
+
+    pool.answer = null;
+    let drain = await service.drainWorkflowQueue(board.id, {});
+    assert.equal(drain.admitted.length, 1);
+    current = service.getCard(card.id);
+    assert.equal(current.lifecycle, 'running');
+    assert.deepEqual(runsOf(card.id).map(run => run.status), ['running']);
+    assert.deepEqual(current.recoveryFlags, []);
+    assert.equal(entryOf(card.id), null);
+    assert.equal(current.entityRefs.chatId, chat.id);
+  });
+
+  it('keeps a concurrency-limit refusal queued', async () => {
+    let limited = readyCard('limited');
+    enqueue(limited);
+    pool.answer = refusalResult(CONCURRENCY_TEXT);
+    await service.drainWorkflowQueue(board.id, {});
+    assert.equal(service.getCard(limited.id).lifecycle, 'queued');
+    assert.deepEqual(runsOf(limited.id), []);
+    assert.deepEqual(service.getCard(limited.id).recoveryFlags, []);
+    assert.equal(entryOf(limited.id).capacityWait.reason, 'concurrency');
+    pool.answer = null;
+    await service.drainWorkflowQueue(board.id, {});
+    assert.equal(service.getCard(limited.id).lifecycle, 'running');
+  });
+
+  it('keeps a 429 cooldown refusal queued until its window ends', async () => {
+    let cooling = readyCard('cooling');
+    enqueue(cooling);
+    pool.answer = refusalResult(COOLDOWN_TEXT);
+    clock = COOLDOWN_UNTIL - 10_000;
+    await service.drainWorkflowQueue(board.id, {});
+    let entry = entryOf(cooling.id);
+    assert.equal(entry.capacityWait.reason, 'cooldown');
+    assert.equal(entry.notBefore, COOLDOWN_UNTIL);
+    assert.equal(service.getCard(cooling.id).lifecycle, 'queued');
+    assert.deepEqual(runsOf(cooling.id), []);
+    assert.equal(waitingOf(cooling.id).dueAt, COOLDOWN_UNTIL);
+
+    pool.answer = null;
+    let callsBefore = pool.calls.length;
+    let early = await service.drainWorkflowQueue(board.id, {});
+    assert.ok(early.skipped.some(item => item.reason === 'not_before'));
+    assert.equal(pool.calls.length, callsBefore, 'not asked again before the window ends');
+    clock = COOLDOWN_UNTIL + 1;
+    await service.drainWorkflowQueue(board.id, {});
+    assert.equal(service.getCard(cooling.id).lifecycle, 'running');
+  });
+
+  it('stops the pass on a host-wide refusal, keeping priority order and places', async () => {
+    let low = readyCard('low', { priority: 'low' });
+    let high = readyCard('high', { priority: 'high' });
+    enqueue(low);
+    enqueue(high);
+    pool.answer = refusalResult(HOST_CPU_TEXT);
+    let drain = await service.drainWorkflowQueue(board.id, {});
+    assert.equal(pool.calls.length, 1, 'the second card is not asked while the host refuses');
+    assert.equal(pool.calls[0].chat_id, service.getCard(high.id).entityRefs.chatId, 'the high-priority card was asked first');
+    assert.ok(drain.skipped.some(item => item.reason === 'host_capacity'));
+    assert.equal(service.listQueueEntries(board.id).length, 2);
+
+    pool.answer = null;
+    await service.drainWorkflowQueue(board.id, {});
+    assert.equal(service.getCard(high.id).lifecycle, 'running');
+    assert.equal(service.getCard(low.id).lifecycle, 'running');
+  });
+
+  it('deduplicates the queue entry of a waiting card and keeps a dependent behind its upstream', async () => {
+    let up = readyCard('up');
+    let down = readyCard('down');
+    service.linkDependency({ cardId: 'down', dependsOn: ['up'] });
+    let first = enqueue(up);
+    let second = enqueue(up);
+    assert.equal(second.deduped, true);
+    assert.equal(second.entry.admissionId, first.entry.admissionId);
+
+    pool.answer = refusalResult(HOST_CPU_TEXT);
+    await service.drainWorkflowQueue(board.id, {});
+    assert.equal(enqueue(up).deduped, true, 'a waiting card still has its one entry');
+    assert.equal(service.getCard(down.id).lifecycle, 'blocked');
+    assert.equal(service.listQueueEntries(board.id).length, 1);
+
+    pool.answer = null;
+    await service.drainWorkflowQueue(board.id, {});
+    assert.equal(service.getCard(up.id).lifecycle, 'running');
+    assert.equal(service.getCard(down.id).lifecycle, 'blocked', 'the dependent still waits for its upstream to finish');
+  });
+
+  it('enqueues a card whose direct orchestration is refused, so it starts automatically', async () => {
+    let card = readyCard('direct');
+    pool.answer = refusalResult(HOST_CPU_TEXT);
+    let result = await service.orchestrateWorkItem({ cardId: card.id, mode: 'manual' });
+    assert.equal(result.ok, false);
+    assert.equal(result.waiting, true);
+    assert.equal(result.refusal.reason, 'host_cpu');
+    assert.equal(result.queueEntry.capacityWait.reason, 'host_cpu');
+    assert.equal(service.getCard(card.id).lifecycle, 'queued');
+    assert.deepEqual(runsOf(card.id), []);
+    assert.deepEqual(service.getCard(card.id).recoveryFlags, []);
+
+    pool.answer = null;
+    service.updateWorkflowBoard({ patch: { mode: 'autonomous' }, actor: 'test', reason: 'test' });
+    await service.drainWorkflowQueue(board.id, {});
+    assert.equal(service.getCard(card.id).lifecycle, 'running');
+  });
+
+  it('still records a real delegation error as a failed run', async () => {
+    let card = readyCard('broken');
+    enqueue(card);
+    pool.answer = refusalResult('❌ Agent \'ghost\' could not be resolved.');
+    await service.drainWorkflowQueue(board.id, {});
+    assert.deepEqual(runsOf(card.id).map(run => run.status), ['failed']);
+    assert.deepEqual(service.getCard(card.id).recoveryFlags, ['needs_audit']);
+    assert.equal(entryOf(card.id), null);
+  });
+
+  it('answers a completion wait when the card settles, without polling', async () => {
+    let card = readyCard('settle');
+    let immediate = await service.waitForCardSettlement({ cardId: card.id, timeoutMs: 1_000 });
+    assert.equal(immediate.settled, false);
+    assert.equal(immediate.cardId, card.id);
+
+    let waiting = service.waitForCardSettlement({ cardId: card.id, timeoutMs: 60_000 });
+    let doneColumn = service.ensureBoard(board.id).columns.find(column => column.automation?.action === 'close' && column.automation?.closeKind !== 'rejected');
+    let current = service.getCard(card.id);
+    sg.commit([{ op: 'set', path: `workflowCards/${card.id}`, value: { ...current, columnId: doneColumn.id, version: current.version + 1 } }], 'test');
+    let settled = await waiting;
+    assert.equal(settled.settled, true);
+    assert.equal(settled.state, 'done');
+    assert.equal(settled.columnId, doneColumn.id);
+  });
+});

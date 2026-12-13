@@ -258,7 +258,9 @@ export function createTrackerQueue(options) {
       state,
       ...(reason ? { reason } : {}),
     });
+    // Completion event: alert plugins on both outcomes, so whoever submitted the task resumes on it.
     if (state === 'failed') alert('task_failed', `Task ${entry.taskId} failed: ${reason ?? 'run failed'}.`, entry.taskId);
+    else alert('task_done', `Task ${entry.taskId} is done${report.output ? `: ${report.output}` : ''}.`, entry.taskId);
   }
 
   async function dispatch(entry, task, result) {

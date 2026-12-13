@@ -172,6 +172,10 @@ Agent Portal runs multiple CLI agents **in parallel** through its internal `agen
 > [!NOTE]
 > The portal owns the public orchestration path. `agent-pool-mcp` is the primary internal execution server for providers such as Antigravity, Claude Code, Codex, and OpenCode. Claude Code model selection stays on native aliases and current Claude IDs surfaced by Claude Code, while DeepSeek V4 lanes run through OpenCode provider models such as `deepseek/deepseek-v4-pro`. Direct adapters under `src/node/adapters/` are fallback/diagnostic runners and are not a public MCP delegation surface.
 
+### Capacity and completion
+
+Every agent start, on every launch path (Agent Pool `delegate_task`, `consult_peer`, scheduled runs and pipeline steps, and the direct adapters behind `/api/adapter/run`), passes one host admission policy in `packages/agent-pool-mcp/src/runner/host-admission.js`: provider cooldown, concurrency limit, host memory and CPU, and an agent limit derived from the load. A refusal is a wait, not a failure: board cards stay in the durable admission queue with a `capacity` waiting reason, Agent Pool tasks and direct adapter requests wait until admitted, and scheduled work is deferred to a later tick. Completion is an event, not something to poll: `GET /api/workflow-board/card/wait` answers when a card settles, and the tracker queue raises `task_done` and `task_failed` alerts.
+
 ## Three Operating Modes
 
 ```
@@ -349,7 +353,7 @@ Agent Portal manages the RND-PRO MCP ecosystem. The core workspace owns `project
 | `/api/settings/models/refresh` | POST | Force and await independent provider catalog refreshes, returning partial errors when needed |
 | `/api/adapter/status` | GET | Adapter pool status |
 | `/api/adapter/types` | GET | Available adapter types |
-| `/api/adapter/run` | POST | Run a prompt through an adapter |
+| `/api/adapter/run` | POST | Run a prompt through an adapter; waits for a free adapter and host capacity |
 
 ### Projects & Chats
 
@@ -374,6 +378,7 @@ Agent Portal manages the RND-PRO MCP ecosystem. The core workspace owns `project
 | Endpoint | Method | Description |
 |----------|--------|-------------|
 | `/api/state` | GET | Read from StateGraph `?path=projects.list` |
+| `/api/workflow-board/card/wait` | GET | Wait until a card settles `?cardId=&timeoutMs=` (completion event, no polling) |
 | `/api/state/commit` | POST | Write to StateGraph |
 | `/api/lint-file` | POST | Server-side ESLint for a file |
 | `/api/flywheel/stats` | GET | MLOps flywheel statistics |

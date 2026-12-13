@@ -37,3 +37,72 @@ describe('adapters-pool limit validation', () => {
      pool.destroy();
   });
 });
+
+describe('adapters-pool capacity waiting', () => {
+  it('waits for a free adapter and host capacity, waking on release, instead of refusing', async () => {
+    let { AdapterPool } = await import('../../src/node/adapters/pool.js');
+    let pool = new AdapterPool({ antigravity: { enabled: true } });
+    let free = {
+      busy: false,
+      busySince: 0,
+    };
+    let busy = [1, 2, 3].map(() => ({
+      busy: true,
+      busySince: Date.now(),
+    }));
+    pool.instances.set('antigravity', busy);
+    let host = {
+      admitted: false,
+      reason: 'host_cpu',
+      message: 'Host is constrained (cpu). Task not started.',
+    };
+    let reasons = [];
+    let waiting = pool.acquireWhenAdmitted('antigravity', {
+      evaluate: () => host,
+      onWait: refusal => reasons.push(refusal.reason),
+      recheckMs: 60_000,
+    });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(reasons, ['concurrency'], 'all adapters busy');
+
+    pool.instances.set('antigravity', [
+      busy[0],
+      busy[1],
+      free,
+    ]);
+    pool.release(free);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(reasons, ['concurrency', 'host_cpu'], 'a release re-checks at once; the host still refuses');
+
+    host = {
+      admitted: true,
+    };
+    pool.release(free);
+    let { adapter, refusal } = await waiting;
+    assert.equal(adapter, free);
+    assert.equal(refusal, null);
+    pool.destroy();
+  });
+
+  it('ends the wait with the refusal when the caller goes away', async () => {
+    let { AdapterPool } = await import('../../src/node/adapters/pool.js');
+    let pool = new AdapterPool({ antigravity: { enabled: true } });
+    let gone = false;
+    let waiting = pool.acquireWhenAdmitted('antigravity', {
+      evaluate: () => ({
+        admitted: false,
+        reason: 'host_memory',
+        message: 'Host is constrained (memory). Task not started.',
+      }),
+      isCancelled: () => gone,
+      recheckMs: 60_000,
+    });
+    gone = true;
+    pool.release();
+    let { adapter, refusal } = await waiting;
+    assert.equal(adapter, null);
+    assert.equal(refusal.reason, 'host_memory');
+    assert.equal('admitted' in refusal, false);
+    pool.destroy();
+  });
+});

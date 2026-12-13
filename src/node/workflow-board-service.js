@@ -65,6 +65,7 @@ import { changesetTouchesCode, probeReleaseGate, probeReleaseTests } from './wor
 import { CAP, daemonPrincipal, derivePrincipal, evaluateIntent, INTENT_CAPABILITY } from './server/principal.js';
 import { getStateGraph } from './state-graph.js';
 import { getTeamMemoryRoot } from '../../packages/agent-pool-mcp/src/runtime/paths.js';
+import { classifyAdmissionRefusal, isHostWideRefusal } from './admission-refusal.js';
 
 const WORKFLOW_SOURCE = 'workflow-board';
 // Card metadata the worktree lifecycle alone writes (provision/commit/merge/cleanup). createOrUpdateCard
@@ -501,13 +502,12 @@ function extractTaskIdFromDelegateResult(result) {
     ?? null;
 }
 
-// A delegate failure is a CAPACITY rejection (no slot granted; the scheduler re-queues) iff its
-// message is the agent-pool slot-ledger at-capacity / ledger-busy signal. Any other delegation
-// error is a hard failure that surfaces as a failed run rather than looping in the admission queue.
+// A delegate failure is a CAPACITY rejection (nothing started; the scheduler re-queues) iff Agent Pool
+// refused admission: host CPU/memory/agent limit, concurrency limit, provider cooldown or a full
+// resource group (see admission-refusal.js). Any other delegation error is a hard failure that
+// surfaces as a failed run rather than looping in the admission queue.
 function isCapacityRejectionError(message) {
-  let text = textOrNull(message);
-  if (!text) return false;
-  return /at capacity|group_at_capacity|host_at_capacity|host is constrained|ledger_busy|ledger_error/i.test(text);
+  return Boolean(classifyAdmissionRefusal(textOrNull(message)));
 }
 
 // A pre-delegate orchestrate throw that is TRANSIENT — a resource that will free (stage/board capacity,
@@ -2167,7 +2167,9 @@ export function createWorkflowBoardService(opts = {}) {
   // Storage shapes (all durable in StateGraph):
   //   workflowQueueEpoch/{boardId}        → monotonic int; the commitCAS fence epoch for this board
   //   workflowQueueEntries/{admissionId}  → { cardId, boardId, columnId, groupKey, priority,
-  //                                           enqueuedAt, queueEpoch, admissionId, notBefore }
+  //                                           enqueuedAt, queueEpoch, admissionId, notBefore,
+  //                                           capacityWait? { reason, message, since, lastAt,
+  //                                           attempts, retryAt, load } while Agent Pool refuses }
   //   workflowQueueCursor/{boardId}       → { groupKey } persisted round-robin cursor
   //   workflowAdmissionLease/{boardId}    → { owner, leaseEpoch, startedAt, heartbeatAt, ttlMs }
   //   workflowAdmissionResolution/{cardId}→ { cardId, leaseEpoch, admissionId, phase, startedAt }
@@ -2225,7 +2227,8 @@ export function createWorkflowBoardService(opts = {}) {
       priorityLabel: textOrNull(card.priority) ?? 'normal',
       enqueuedAt,
       queueEpoch,
-      notBefore: notBefore ?? null,
+      notBefore: notBefore ?? opts.capacityWait?.retryAt ?? null,
+      ...(opts.capacityWait ? { capacityWait: opts.capacityWait } : {}),
     };
     let queued = normalizeWorkflowCardInput({
       ...card,
@@ -3973,6 +3976,16 @@ export function createWorkflowBoardService(opts = {}) {
         if (outcome.admitted) admitted.push(outcome);
         else if (outcome.rolledBack) rolledBack.push(outcome);
         else skipped.push(outcome);
+        // Agent Pool refused for the whole host (load, agent limit, concurrency limit): the other
+        // entries would be refused alike, so they keep their places and the next tick or task end
+        // retries. A full resource group or a provider cooldown lets the pass continue with others.
+        if (isHostWideRefusal(outcome.refusal)) {
+          skipped.push({
+            reason: 'host_capacity',
+            refusal: outcome.refusal,
+          });
+          break;
+        }
       }
     } finally {
       releaseAdmissionLease(board.id, owner, lease.leaseEpoch);
@@ -4270,6 +4283,23 @@ export function createWorkflowBoardService(opts = {}) {
         createdAt: rolledCard.createdAt,
         updatedAt: now(),
       });
+      // An Agent Pool refusal is recorded on the queue entry (the card shows a `capacity` wait); a
+      // provider cooldown also defers the entry to the end of its window.
+      let refusal = orchestrateResult?.refusal ?? null;
+      let liveEntry = stateGraph.get(`workflowQueueEntries/${entry.admissionId}`) ?? entry;
+      let entryOps = [];
+      if (refusal) {
+        let capacityWait = capacityWaitRecord(liveEntry.capacityWait, refusal);
+        entryOps.push({
+          op: 'set',
+          path: `workflowQueueEntries/${entry.admissionId}`,
+          value: {
+            ...liveEntry,
+            capacityWait,
+            notBefore: capacityWait.retryAt ?? liveEntry.notBefore ?? null,
+          },
+        });
+      }
       let rollbackEpoch = readQueueEpoch(board.id);
       stateGraph.commitCAS(
         `workflowQueueEpoch/${board.id}`,
@@ -4277,6 +4307,7 @@ export function createWorkflowBoardService(opts = {}) {
         [
           { op: 'set', path: `workflowCards/${card.id}`, value: nextCard },
           { op: 'delete', path: `workflowAdmissions/${entry.admissionId}` },
+          ...entryOps,
         ],
         sourceForPrincipal(principal),
         { durable: true },
@@ -4285,6 +4316,7 @@ export function createWorkflowBoardService(opts = {}) {
         admissionId: entry.admissionId,
         cardId: card.id,
         rolledBack: true,
+        refusal,
         reason: orchestrateResult?.error ?? 'slot_not_granted',
       };
     }
@@ -5028,6 +5060,7 @@ export function createWorkflowBoardService(opts = {}) {
       isTerminal: opts.isTerminal ?? classifier.isTerminal(card.columnId),
       hasActiveRun: Boolean(hasActiveRun),
       maxBlockedAgeMs: MAX_BLOCKED_AGE_MS,
+      capacityWait: liveQueueEntryForCard(board.id, card.id)?.capacityWait ?? null,
     });
   }
 
@@ -5105,6 +5138,71 @@ export function createWorkflowBoardService(opts = {}) {
   // truncated away. Built off the same full v2 projection the canonical read produces, then the one
   // card is picked out, so the detail is byte-identical to what a non-face board fetch would ship for
   // that card. Returns null when the card is not on the board.
+  // Completion event for an orchestrator that ended its turn after submitting: the card's settled
+  // state, or null while it still runs or waits. Settled = it rests in a terminal column.
+  function cardSettlement(cardId) {
+    let card = stateGraph.get(`workflowCards/${cardId}`);
+    if (!card) {
+      return {
+        settled: true,
+        state: 'deleted',
+        cardId,
+      };
+    }
+    let board = ensureBoard(card.boardId);
+    if (!classifyWorkflowGraph(board).isTerminal(card.columnId)) return null;
+    let column = board.columns?.find(item => item.id === card.columnId);
+    let rejected = textOrNull(column?.automation?.closeKind) === 'rejected';
+    let run = getRunsForCard(card.id).sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0))[0] ?? null;
+    return {
+      settled: true,
+      state: rejected ? 'rejected' : 'done',
+      cardId: card.id,
+      boardId: card.boardId,
+      columnId: card.columnId,
+      runId: run?.id ?? null,
+      tokens: run?.tokens ?? null,
+      usage: run?.usage ?? null,
+    };
+  }
+
+  // Resolve when the card settles (on the StateGraph commit that moves it), or with `settled: false`
+  // and its current waiting reason after `timeoutMs`. No polling: one commit listener per waiter.
+  function waitForCardSettlement(args = {}) {
+    let cardId = normalizeCardId(args);
+    let timeoutMs = Math.min(Math.max(Number(args.timeoutMs ?? args.timeout_ms) || 300_000, 1_000), 3_600_000);
+    let settled = cardSettlement(cardId);
+    if (settled) return Promise.resolve(settled);
+    return new Promise(resolve => {
+      let finish = (result) => {
+        clearTimeout(timer);
+        stateGraph.off('commit', onCommit);
+        args.signal?.removeEventListener?.('abort', onAbort);
+        resolve(result);
+      };
+      let pending = () => {
+        let card = getCard(cardId);
+        return {
+          settled: false,
+          cardId,
+          columnId: card.columnId,
+          lifecycle: card.lifecycle,
+          waiting: deriveCardWaiting(ensureBoard(card.boardId), card),
+        };
+      };
+      let onCommit = ({ ops } = {}) => {
+        if (!ops?.some(op => op.path === `workflowCards/${cardId}`)) return;
+        let result = cardSettlement(cardId);
+        if (result) finish(result);
+      };
+      let onAbort = () => finish(pending());
+      let timer = setTimeout(() => finish(pending()), timeoutMs);
+      timer.unref?.();
+      stateGraph.on('commit', onCommit);
+      args.signal?.addEventListener?.('abort', onAbort);
+    });
+  }
+
   function getWorkflowCardDetail(filter = {}) {
     let cardId = textOrNull(filter.cardId ?? filter.card_id);
     if (!cardId) throw new Error('Workflow card id is required.');
@@ -8334,7 +8432,14 @@ export function createWorkflowBoardService(opts = {}) {
     }
 
     let prompt = buildWorkItemPrompt(card, args);
-    stateGraph.appendChatMessage(chatId, { role: 'user', text: prompt });
+    // A card that waited for capacity re-sends the same prompt: the chat keeps it once.
+    let lastMessage = stateGraph.getChat(chatId)?.messages?.at(-1);
+    if (!(lastMessage?.role === 'user' && lastMessage.text === prompt)) {
+      stateGraph.appendChatMessage(chatId, {
+        role: 'user',
+        text: prompt,
+      });
+    }
     let delegateArgs = {
       prompt,
       timeout: args.timeout || 600,
@@ -8404,10 +8509,75 @@ export function createWorkflowBoardService(opts = {}) {
         taskId,
         runId: run.id,
         error: result?.isError ? (result?.content?.[0]?.text || 'Delegation failed.') : null,
+        admission: result?.isError ? (result?.structuredContent?.admission ?? null) : null,
       }],
       taskIds: taskId ? [taskId] : [],
       chatId,
       goalId,
+    };
+  }
+
+  // Agent Pool refused to start the run (host capacity, concurrency limit, provider cooldown or a full
+  // resource group): the card waits, it has not failed. Drop the `requested` run and its lease in one
+  // commit, keep the card's chat and goal for the next attempt, and write no failed run, recovery flag
+  // or blocked transition. The admission drain re-queues the card and records the wait on its queue
+  // entry; a direct orchestrate call (no admission_id) enqueues the card so it starts automatically.
+  function waitForAdmission(board, card, run, delegated, refusal, args, principal) {
+    let ts = now();
+    let waitingCard = normalizeWorkflowCardInput({
+      ...card,
+      entityRefs: {
+        ...card.entityRefs,
+        chatId: delegated.chatId ?? card.entityRefs.chatId,
+        goalId: delegated.goalId ?? card.entityRefs.goalId,
+      },
+      version: card.version + 1,
+      updatedAt: ts,
+      updatedBy: principal.label,
+    }, {
+      id: card.id,
+      actor: principal.label,
+      now: ts,
+      version: card.version + 1,
+      createdAt: card.createdAt,
+      updatedAt: ts,
+    });
+    stateGraph.commit([
+      { op: 'delete', path: `workflowRuns/${run.id}` },
+      { op: 'delete', path: `workflowLeases/${card.id}` },
+      { op: 'set', path: `workflowCards/${card.id}`, value: waitingCard },
+    ], sourceForPrincipal(principal));
+    let queued = null;
+    if (!textOrNull(args.admission_id ?? args.admissionId)) {
+      let enqueued = enqueueWorkItem(board, waitingCard, {
+        capacityWait: capacityWaitRecord(null, refusal),
+      });
+      queued = enqueued.ok ? enqueued.entry : null;
+    }
+    return {
+      ok: false,
+      card: queued ? getCard(card.id) : waitingCard,
+      run: null,
+      slotRejected: true,
+      waiting: true,
+      refusal,
+      queueEntry: queued,
+      error: refusal.message,
+      sideEffects: delegated.sideEffects,
+    };
+  }
+
+  // The queue entry's record of a capacity wait: why, since when, how many attempts, when to retry.
+  function capacityWaitRecord(previous, refusal) {
+    let ts = now();
+    return {
+      reason: refusal.reason,
+      message: refusal.message,
+      since: Number(previous?.since) || ts,
+      lastAt: ts,
+      attempts: (Number(previous?.attempts) || 0) + 1,
+      retryAt: refusal.until ?? null,
+      load: refusal.load ?? null,
     };
   }
 
@@ -8536,12 +8706,13 @@ export function createWorkflowBoardService(opts = {}) {
       }
     }
     let delegationFailed = args.delegate !== false && !delegated.ok;
-    // Slot-rejection vs hard failure (D1.1/D1.2): a capacity rejection from agent-pool means NO slot
-    // was granted — the admission scheduler re-queues this card (transient). Any OTHER delegation
-    // failure is a hard error (e.g. unknown resource group) that surfaces as a failed run + needs_audit
-    // so it does not loop in the queue. `slotRejected` lets the drain branch on exactly this.
-    let delegateError = textOrNull(delegated.sideEffects?.[0]?.error);
-    let slotRejected = Boolean(delegationFailed && delegateError && isCapacityRejectionError(delegateError));
+    // Admission refusal vs hard failure (D1.1/D1.2): an Agent Pool admission refusal means nothing
+    // started, so the card waits (waitForAdmission; `slotRejected` lets the drain re-queue it). Any
+    // OTHER delegation failure is a hard error (e.g. unknown resource group) that surfaces as a failed
+    // run + needs_audit so it does not loop in the queue.
+    let refusal = delegationFailed ? classifyAdmissionRefusal(delegated.sideEffects?.[0], now()) : null;
+    if (refusal) return waitForAdmission(board, card, run, delegated, refusal, effectiveArgs, principal);
+    let slotRejected = false;
     let taskIds = uniqueArray([...run.taskIds, ...delegated.taskIds]);
     let nextRun = normalizeWorkflowRunInput({
       ...run,
@@ -9855,6 +10026,7 @@ export function createWorkflowBoardService(opts = {}) {
     getBoardProjection,
     getBoardProjectionWithRuntime,
     getWorkflowCardDetail,
+    waitForCardSettlement,
     requestTransition,
     listEvents,
     getRecoveryState,
