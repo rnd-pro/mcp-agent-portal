@@ -41,10 +41,10 @@ describe('project scoped frontend data loading', () => {
     let ctxPanelSource = readSource('web/panels/CtxPanel/CtxPanel.js');
     let localeSource = readSource('web/common/portal-locales.js');
 
-    assert.match(codeViewerSource, /_loadRequestId = 0;/);
+    assert.match(codeViewerSource, /_fileRequests = createLatest\(\);/);
     assert.match(codeViewerSource, /let projectId = event\.detail\.projectId \|\| getActiveRouteProjectId\(\);\s+if \(!panelShowsProject\(this, projectId\)\) return;\s+this\._loadFile\(event\.detail\.path, projectId\)/);
-    assert.match(codeViewerSource, /api\("\/api\/file", \{ path, projectId \}\)/);
-    assert.match(codeViewerSource, /if \(requestId !== this\._loadRequestId\) return;/);
+    assert.match(codeViewerSource, /api\("\/api\/file", \{ path, projectId \}, \{ signal \}\)/);
+    assert.match(codeViewerSource, /loadInto\(this\.ref\.region, this\._fileRequests, fileScope\(projectId, path\)/);
     assert.match(codeViewerSource, /resolveProjectPath\(path, projectId\)/);
 
     assert.match(ctxPanelSource, /import \{ getSourceLanguage \} from 'symbiote-ui\/ui';/);
@@ -57,11 +57,37 @@ describe('project scoped frontend data loading', () => {
     assert.match(localeSource, /'portal\.text\.markdownShownInViewer'/);
   });
 
+  // Stage 1 S04/S07/S08: a failed skeleton left "Loading files..." forever and a failed file showed "// Error" as code.
+  it('shows a failed skeleton or file load with Retry instead of a stuck or misleading state', () => {
+    let app = readSource('web/app.js');
+    let fileTree = readSource('web/panels/FileTree/FileTree.js');
+    let fileTreeTemplate = readSource('web/panels/FileTree/FileTree.tpl.js');
+    let codeViewer = readSource('web/panels/CodeViewer/CodeViewer.js');
+    let codeViewerTemplate = readSource('web/panels/CodeViewer/CodeViewer.tpl.js');
+    let quickOpen = readSource('web/components/QuickOpen/QuickOpen.js');
+
+    assert.match(app, /emit\('skeleton-failed', \{ projectId: projectId \|\| null, error \}\);/);
+    assert.equal(app.includes('}).catch(() => {}).finally(() => {'), false);
+
+    assert.match(fileTreeTemplate, /<sn-async-state ref="region" state="loading">\s*<sn-tree-panel/);
+    assert.match(fileTree, /events\.addEventListener\('skeleton-failed'/);
+    assert.match(fileTree, /region\.setAttribute\('state', this\._treeItems\.length \? 'ready' : 'failed'\);/);
+    assert.match(fileTree, /addEventListener\('async-state-retry', \(\) => this\._fetchSkeleton\(\)\)/);
+
+    assert.match(codeViewerTemplate, /<sn-async-state ref="region">\s*<source-viewer/);
+    assert.equal(codeViewer.includes('showError('), false);
+    assert.match(codeViewer, /tPortal\('explorer\.fileFailed', \{ path \}\)/);
+    assert.match(codeViewer, /addEventListener\('async-state-retry'/);
+
+    assert.match(quickOpen, /this\.setAttribute\('loading-text', tPortal\('text\.loadingFiles'\)\);/);
+    assert.match(quickOpen, /this\.setFiles\(\[\]\);\n\s+this\.setLoading\(true\);/);
+  });
+
   it('prevents panel self-fetches from accepting stale project skeletons', () => {
     let fileTreeSource = readSource('web/panels/FileTree/FileTree.js');
     let graphSource = readSource('web/panels/dep-graph.js');
 
-    assert.match(fileTreeSource, /api\('\/api\/skeleton', \{ projectId \}\)/);
+    assert.match(fileTreeSource, /api\('\/api\/skeleton', \{ projectId \}, \{ signal \}\)/);
     assert.match(fileTreeSource, /getActiveRouteProjectId\(\) !== projectId/);
     assert.match(fileTreeSource, /state\.skeleton && skeletonMatchesProject\(state\.skeleton, projectId\)/);
     assert.match(fileTreeSource, /if \(!panelShowsProject\(this, projectId\)\) return;/);

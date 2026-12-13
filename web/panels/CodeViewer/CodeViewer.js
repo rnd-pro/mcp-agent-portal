@@ -19,6 +19,8 @@ import {
 } from "symbiote-ui/ui";
 import { panelShowsProject } from '../../common/workspace-scope.js';
 import { frameOrTimeout } from '../../common/frame.js';
+import { createLatest, loadInto } from '../../common/request-scope.js';
+import { tPortal } from '../../common/localization.js';
 import template from "./CodeViewer.tpl.js";
 import css from "./CodeViewer.css.js";
 
@@ -92,8 +94,21 @@ function directoryInfoFromSkeleton(path, skeleton = null) {
   };
 }
 
+/**
+ * @param {string | null} projectId
+ * @param {string} path
+ */
+function fileScope(projectId, path) {
+  return {
+    project: projectId || 'global',
+    tab: 'explorer',
+    panel: 'code-viewer',
+    operation: `file:${path}`,
+  };
+}
+
 export class CodeViewer extends Symbiote {
-  _loadRequestId = 0;
+  _fileRequests = createLatest();
   _teardown = new AbortController();
 
   initCallback() {
@@ -104,6 +119,11 @@ export class CodeViewer extends Symbiote {
         let params = { ...parseQuery(route.query || ''), focus: path };
         window.location.hash = buildHash('graph', '', params);
       }
+    });
+
+    this.ref.region.setAttribute('retry-text', tPortal('text.retry'));
+    this.ref.region.addEventListener('async-state-retry', () => {
+      if (this._lastLoad) this._loadFile(this._lastLoad.path, this._lastLoad.projectId);
     });
 
     let { signal } = this._teardown;
@@ -132,6 +152,15 @@ export class CodeViewer extends Symbiote {
 
   destroyCallback() {
     this._teardown.abort();
+    this._fileRequests.dispose();
+    this._fileRequests = createLatest();
+  }
+
+  // A view without a file request still takes the load slot, so a pending file's late answer cannot replace it.
+  _showWithoutRequest(path, projectId, show) {
+    return loadInto(this.ref.region, this._fileRequests, fileScope(projectId, path), async () => null, {
+      apply: show,
+    });
   }
 
   _getSourceViewer() {
@@ -142,65 +171,67 @@ export class CodeViewer extends Symbiote {
     const viewer = this._getSourceViewer();
     if (!viewer) return;
 
-    const requestId = ++this._loadRequestId;
-    viewer.showEmpty(path);
+    this._lastLoad = { path, projectId };
     const lang = getSourceLanguage(path);
 
     const directoryIndex = directoryIndexFromSkeleton(state.skeleton);
     if (isDirectoryLikePath(path, directoryIndex)) {
-      viewer.showDirectory(path, buildDirectoryInfo(path, directoryInfoFromSkeleton(path, state.skeleton)));
+      this._showWithoutRequest(path, projectId, () => {
+        viewer.showDirectory(path, buildDirectoryInfo(path, directoryInfoFromSkeleton(path, state.skeleton)));
+      });
       return;
     }
 
     if (lang === "image") {
-      viewer.showImage(path);
+      this._showWithoutRequest(path, projectId, () => viewer.showImage(path));
       return;
     }
 
     if (lang === "binary") {
-      viewer.showBinary(path);
+      this._showWithoutRequest(path, projectId, () => viewer.showBinary(path));
       return;
     }
 
-    try {
-      const [file, rawFile] = await Promise.all([
-        api("/api/file", { path, projectId }),
-        api("/api/raw-file", { path, projectId }).catch(() => null),
-      ]);
-      if (requestId !== this._loadRequestId) return;
+    // Another file clears the viewer and shows the placeholder; the same file reloads under its current text.
+    this.ref.region.setAttribute('failed-text', tPortal('explorer.fileFailed', { path }));
+    await loadInto(this.ref.region, this._fileRequests, fileScope(projectId, path), ({ signal }) => Promise.all([
+      api("/api/file", { path, projectId }, { signal }),
+      api("/api/raw-file", { path, projectId }, { signal }).catch(() => null),
+    ]), {
+      clear: () => viewer.showEmpty(path),
+      apply: ([file, rawFile]) => this._showLoadedFile(viewer, path, projectId, lang, file, rawFile),
+    });
+  }
 
-      const code = typeof file.code === "string"
-        ? file.code
-        : typeof file.compressed === "string"
-          ? file.compressed
-          : file.content || JSON.stringify(file, null, 2);
-      const raw = file.raw || rawFile?.content || code;
-      const isReadable = !(file.ctxTok && file.ctxTok > 0);
+  _showLoadedFile(viewer, path, projectId, lang, file, rawFile) {
+    const code = typeof file.code === "string"
+      ? file.code
+      : typeof file.compressed === "string"
+        ? file.compressed
+        : file.content || JSON.stringify(file, null, 2);
+    const raw = file.raw || rawFile?.content || code;
+    const isReadable = !(file.ctxTok && file.ctxTok > 0);
 
-      const document = createSourceDocument(
-        { content: code, raw },
-        {
-          path,
-          language: lang,
-          readable: isReadable,
-          statsText: file.codeTok && file.expanded ? formatStats(file) : "",
-        }
-      );
+    const document = createSourceDocument(
+      { content: code, raw },
+      {
+        path,
+        language: lang,
+        readable: isReadable,
+        statsText: file.codeTok && file.expanded ? formatStats(file) : "",
+      }
+    );
 
-      viewer.showFile({
-        path: document.path,
-        raw: document.raw,
-        lang: document.language,
-        isReadable: document.readable,
-        statsText: document.statsText || "",
-        transform: (context) => this._transformFile({ ...context, projectId }),
-      });
+    viewer.showFile({
+      path: document.path,
+      raw: document.raw,
+      lang: document.language,
+      isReadable: document.readable,
+      statsText: document.statsText || "",
+      transform: (context) => this._transformFile({ ...context, projectId }),
+    });
 
-      this._lintCurrentFile(path, projectId);
-    } catch (error) {
-      if (requestId !== this._loadRequestId) return;
-      viewer.showError(path, error);
-    }
+    this._lintCurrentFile(path, projectId);
   }
 
   async _transformFile({ path, isReadable, projectId = getActiveRouteProjectId() }) {

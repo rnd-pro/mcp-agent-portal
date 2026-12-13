@@ -6,8 +6,11 @@ import {
   getRoute,
   parseQuery,
 } from 'symbiote-ui/ui';
-import { state, events, emit } from '../../app.js';
+import { state, events, emit, getActiveRouteProjectId, skeletonMatchesProject } from '../../app.js';
+import { events as dashEvents } from '../../dashboard-state.js';
+import { tPortal } from '../../common/localization.js';
 
+// Lists the files of the active project only; until its skeleton arrives the list says it is loading.
 export class QuickOpen extends BaseQuickOpen {
   _portalQuickOpenInitialized = false;
 
@@ -16,17 +19,32 @@ export class QuickOpen extends BaseQuickOpen {
 
     if (this._portalQuickOpenInitialized) return;
     this._portalQuickOpenInitialized = true;
+    this.setAttribute('loading-text', tPortal('text.loadingFiles'));
 
     events.addEventListener('skeleton-loaded', (event) => this._collectFiles(event.detail));
+    events.addEventListener('skeleton-failed', (event) => {
+      if ((event.detail.projectId || null) === getActiveRouteProjectId()) this.setLoading(false);
+    });
+    dashEvents.addEventListener('active-project-changed', () => this._syncProject());
     this.addEventListener('quick-open-select', (event) => this._openSelection(event.detail));
 
-    if (state.skeleton) {
+    this._syncProject();
+  }
+
+  _syncProject() {
+    let projectId = getActiveRouteProjectId();
+    if (state.skeleton && (state.skeletonProjectId ?? null) === projectId && skeletonMatchesProject(state.skeleton, projectId)) {
       this._collectFiles(state.skeleton);
+      return;
     }
+    this.setFiles([]);
+    this.setLoading(true);
   }
 
   _collectFiles(skeleton) {
+    if (!skeletonMatchesProject(skeleton, getActiveRouteProjectId())) return;
     this.setFiles(collectQuickOpenFilesFromSkeleton(skeleton));
+    this.setLoading(false);
   }
 
   _openSelection(item) {

@@ -8,6 +8,10 @@ export default `
     display: block;
     height: 100%;
     overflow: hidden;
+
+    sn-async-state {
+      height: 100%;
+    }
   }
   pg-code-viewer source-viewer {
     height: 100%;

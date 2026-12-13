@@ -11,7 +11,7 @@ import { ensureNotificationWidget, installBoardNotifier } from "./common/board-n
 import { installGoogleAuthNotice } from "./common/google-auth-notice.js";
 import { frameOrTimeout } from "./common/frame.js";
 import { mcpCall } from "./common/mcp-call.js";
-import { getJson } from "./common/http.js";
+import { getJson, isAbortError } from "./common/http.js";
 import { subscribe as s, onEvent as i } from "./state.js";
 import "./panels/FileTree/FileTree.js";
 import "./panels/CodeViewer/CodeViewer.js";
@@ -374,7 +374,12 @@ function handleProjectSwitch(projectId) {
     state.skeleton = sk;
     state.skeletonProjectId = projectId || null;
     emit('skeleton-loaded', sk);
-  }).catch(() => {}).finally(() => {
+  }).catch((error) => {
+    if (_currentProjectId !== projectId || isAbortError(error)) return;
+    // A panel mounted later fetches the skeleton itself instead of waiting for this failed request.
+    if (!state.skeleton) state.skeletonProjectId = undefined;
+    emit('skeleton-failed', { projectId: projectId || null, error });
+  }).finally(() => {
     if (_skeletonRequestProjectId === projectId) _skeletonRequestProjectId = undefined;
   });
   
