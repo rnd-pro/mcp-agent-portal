@@ -17,7 +17,6 @@ let __dirname = path.dirname(fileURLToPath(import.meta.url));
  */
 export function createOperationRoutes(ctx) {
   let { proxyManager, projectRoot, getServerAddress } = ctx;
-  let containmentContext = () => portalContainmentContext(ctx);
 
   return {
     'POST /api/stop': (_req, res) => {
@@ -60,7 +59,7 @@ export function createOperationRoutes(ctx) {
     'POST /api/mcp-call': async (req, res) => {
       try {
         let { serverName, method, params } = await parseBody(req);
-        let refusal = await browserMcpCallRefusal({ serverName, method, params }, containmentContext());
+        let refusal = await browserMcpCallRefusal({ serverName, method, params }, portalContainmentContext(ctx));
         if (refusal) {
           console.error(`[mcp-call] refused: ${refusal}`);
           json(res, { error: refusal, refused: true }, 403);
@@ -121,7 +120,7 @@ export function createOperationRoutes(ctx) {
           json(res, { error: 'Missing filePath' }, 400);
           return;
         }
-        let context = containmentContext();
+        let context = portalContainmentContext(ctx);
         let contained = await resolveContainedPath(filePath, {
           roots: knownProjectRoots(context),
           base: projectRoot,
