@@ -1847,6 +1847,19 @@ export function normalizeWorkflowRunInput(input = {}, opts = {}) {
     // The Project Graph technical context step of the run (project-graph/technical-findings.js summary):
     // phase, revision, commands and findings counts, or null when the stage has none.
     technicalContext: input.technicalContext && typeof input.technicalContext === 'object' ? { ...input.technicalContext } : null,
+    // A read-only stage run's checkout check (workflow-read-only-check.js): the pinned working revision,
+    // the revision when it ended and whether it changed; null for other runs.
+    readOnlyCheck: normalizeReadOnlyCheck(input.readOnlyCheck),
+  };
+}
+
+function normalizeReadOnlyCheck(value) {
+  if (!value || typeof value !== 'object' || !textOrNull(value.before)) return null;
+  return {
+    cwd: textOrNull(value.cwd),
+    before: textOrNull(value.before),
+    after: textOrNull(value.after),
+    changed: typeof value.changed === 'boolean' ? value.changed : null,
   };
 }
 

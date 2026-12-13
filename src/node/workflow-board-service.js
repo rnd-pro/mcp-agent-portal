@@ -94,6 +94,7 @@ import { defaultProvider } from '../../packages/agent-pool-mcp/src/runner/provid
 import { enforceRoute } from '../../packages/agent-pool-mcp/src/runner/execution-route.js';
 import { resolveRoute } from './resource-policy/resolve-route.js';
 import { workingRevision } from './project-graph/technical-context.js';
+import { pinReadOnlyCheckout, readOnlyStageRun, settleReadOnlyChecks } from './workflow-read-only-check.js';
 import { createOwnerControls } from './owner-controls/owner-controls.js';
 import { cardUsageShares } from '../iso/workflow-card-facts.js';
 import { auditCloseFailure, auditHolds } from './owner-controls/independent-audit.js';
@@ -6850,6 +6851,12 @@ export function createWorkflowBoardService(opts = {}) {
     // commit lands, the destination column's on_enter automation is driven for these (drive only).
     let advanced = [];
     let handoffs = [];
+    // Read-only stage runs that end in this pass: their checkout is compared with its pin first.
+    let readOnlyRuns = Object.values(getCollection(stateGraph, 'workflowRuns'))
+      .filter(run => run.readOnlyCheck?.before && RUNNING_RUN_STATUSES.has(run.status));
+    let readOnlyResults = readOnlyRuns.length
+      ? await settleReadOnlyChecks(readOnlyRuns, run => TERMINAL_RUN_STATUSES.has(workflowRunStatusFromRuntime(run, runtimeTasks)))
+      : new Map();
 
     for (let card of workCards()) {
       if (card.boardId !== board.id) continue;
@@ -6969,6 +6976,9 @@ export function createWorkflowBoardService(opts = {}) {
         }
 
         if (!nextStatus || nextStatus === run.status) continue;
+        // A read-only stage run that changed its checkout has not completed (P5): it fails, the change recorded.
+        let readOnlyResult = readOnlyResults.get(run.id) ?? null;
+        if (readOnlyResult?.changed && nextStatus === 'completed') nextStatus = 'failed';
         let terminal = TERMINAL_RUN_STATUSES.has(nextStatus);
         let decompositionCloseColumnId = terminal ? decompositionCloseColumnIdForParent(board, latestCard) : null;
         let settledByDecomposition = Boolean(decompositionCloseColumnId);
@@ -7016,6 +7026,10 @@ export function createWorkflowBoardService(opts = {}) {
           usage: runtimeTaskUsage(run, runtimeTasks) ?? run.usage ?? null,
           cost: runtimeTaskCost(run, runtimeTasks) ?? run.cost ?? null,
           chatId: run.chatId ?? runtimeTaskChatId(run, runtimeTasks),
+          readOnlyCheck: readOnlyResult ? {
+            ...run.readOnlyCheck,
+            ...readOnlyResult,
+          } : run.readOnlyCheck,
         }, {
           id: run.id,
           now: currentNow,
@@ -7257,7 +7271,9 @@ export function createWorkflowBoardService(opts = {}) {
             ? `Workflow run ${run.id} settled by completed decomposition after runtime task status ${nextStatus}.`
             : fencedRevision
               ? `Workflow run ${run.id} ended (${nextStatus}) for input revision ${runRevision}; the task is at revision ${cardRevision}, so the result is fenced and the card is replanned.`
-              : `Workflow run ${run.id} reconciled from runtime task status ${nextStatus}.`,
+              : readOnlyResult?.changed
+                ? `Workflow run ${run.id} of a read-only stage changed its checkout (${run.readOnlyCheck.before} -> ${readOnlyResult.after ?? 'unknown'}), so it failed.`
+                : `Workflow run ${run.id} reconciled from runtime task status ${nextStatus}.`,
           status: 'accepted',
           sideEffects: [{
             type: 'runtime_reconcile',
@@ -7266,6 +7282,12 @@ export function createWorkflowBoardService(opts = {}) {
             status: nextStatus,
             ...(settledByDecomposition ? { settledBy: 'decomposition' } : {}),
             ...(fencedRevision ? { fenced: fencedRevision } : {}),
+            ...(readOnlyResult?.changed ? {
+              readOnlyChanged: {
+                before: run.readOnlyCheck.before,
+                after: readOnlyResult.after,
+              },
+            } : {}),
           }],
         }, { id: eventId, now: completedAt ?? currentNow });
         ops.push({ op: 'set', path: `workflowTransitions/${event.id}`, value: event });
@@ -8759,6 +8781,10 @@ export function createWorkflowBoardService(opts = {}) {
       delegateArgs.admission_priority = effectiveAdmissionPriority(card, board);
     }
     if (args.read_only === true) delegateArgs.read_only = true;
+    // A read-only stage's checkout is pinned now and compared when the run ends (workflow-read-only-check.js).
+    let readOnlyCheck = readOnlyStageRun({ stage: routedStage, readOnly: args.read_only === true })
+      ? await pinReadOnlyCheckout(delegateArgs.cwd)
+      : null;
     // D2.1 (parent side): the board declares the server-assigned slug for the spawned task so the
     // portal's connection→{taskId, serverAssignedSlug} principal map can be established when the
     // agent's MCP connection initializes. The per-task SECRET that makes this unforgeable is minted
@@ -8850,6 +8876,7 @@ export function createWorkflowBoardService(opts = {}) {
       preparation: prepared.preparation ?? null,
       technicalContext: prepared.technicalContext ?? null,
       projectOrchestrator: projectSession?.record.key ?? null,
+      readOnlyCheck: taskId ? readOnlyCheck : null,
     };
   }
 
@@ -9209,6 +9236,7 @@ export function createWorkflowBoardService(opts = {}) {
       preparation: delegated.preparation ?? run.preparation,
       technicalContext: technicalContextSummary(delegated.technicalContext) ?? run.technicalContext,
       projectOrchestrator: delegated.projectOrchestrator ?? null,
+      readOnlyCheck: delegated.readOnlyCheck ?? run.readOnlyCheck,
     }, { id: run.id, now: ts, updatedAt: now() });
     let nextColumnId = delegated.ok && stageAction === 'orchestrate'
       ? (executionTargetColumnId(board, card.columnId) ?? card.columnId)
