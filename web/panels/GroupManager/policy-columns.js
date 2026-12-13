@@ -1,10 +1,14 @@
 // Columns of the resource editor's preview tables and the delegation limit inputs of its form.
 import { tPortal } from '../../common/localization.js';
 
+// Stage and Launch check are pinned on the left, so a narrow window scrolls only the detail columns under them and
+// nothing is covered before the table scrolls. Stage has a width because the next pinned column is offset by it.
 export const PREVIEW_COLUMNS = [
   {
     key: 'stage',
     label: 'Stage',
+    pinned: 'left',
+    width: 96,
   },
   {
     key: 'provider',
@@ -34,12 +38,10 @@ export const PREVIEW_COLUMNS = [
     key: 'consultation',
     label: tPortal('policy.consultations.previewColumn'),
   },
-  // Pinned, so the verdict stays in view when a narrow window scrolls the table.
   {
     key: 'verdict',
     label: 'Launch check',
-    pinned: 'right',
-    width: 220,
+    pinned: 'left',
   },
 ];
 

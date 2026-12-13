@@ -84,6 +84,10 @@ pg-resource-policy {
     font-size: 12px;
   }
 
+  sn-data-table {
+    --sn-data-table-header-white-space: normal;
+  }
+
   .rp-note {
     margin-top: var(--sn-space-sm);
     font-size: 12px;
