@@ -292,7 +292,7 @@ function promptWithChatGoal(prompt, chat, sg, chatId, queueArgs = {}) {
  * @param {object} [options]
  * @param {import('../state-graph.js').StateGraph} [options.stateGraph]
  * @param {string} [options.source]
- * @param {(slug: string) => Promise<string | null>} [options.teamMemoryAgentPrompt] agent prompt from Team Memory in
+ * @param {(slug: string, options?: {stageSkills?: string[]}) => Promise<string | null>} [options.teamMemoryAgentPrompt] agent prompt from Team Memory in
  *   Google Workspace (default: the installation's, null when it is not configured)
  * @returns {Promise<{ args: object, chatId: string|null, parentChatId: string|null, createdChat: object|null }>}
  */
@@ -363,7 +363,9 @@ export async function prepareDelegateTaskCall(proxyManager, toolName, args = {},
   delete next.agent;
   // Team Memory in Google Workspace: the portal resolves the agent and hands Agent Pool the assembled prompt.
   if (next.agent_slug && !next.system_prompt) {
-    let systemPrompt = await (options.teamMemoryAgentPrompt ?? teamMemoryAgentPrompt)(next.agent_slug);
+    let systemPrompt = await (options.teamMemoryAgentPrompt ?? teamMemoryAgentPrompt)(next.agent_slug, {
+      stageSkills: Array.isArray(next.stage_skills) ? next.stage_skills : [],
+    });
     if (systemPrompt) next.system_prompt = systemPrompt;
   }
 

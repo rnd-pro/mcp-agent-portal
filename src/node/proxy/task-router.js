@@ -156,6 +156,7 @@ export function runUsage(stats) {
     cacheWrite: tokens.cacheWrite,
     subagents: stats.subagents?.count,
     subagentTokens: stats.subagents?.tokens,
+    guardRefusals: stats.guard?.refused,
   });
 }
 

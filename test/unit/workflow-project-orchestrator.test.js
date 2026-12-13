@@ -1,0 +1,297 @@
+import { afterEach, beforeEach, describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+import { StateGraph } from '../../src/node/state-graph.js';
+import { createWorkflowBoardService } from '../../src/node/workflow-board-service.js';
+import { createProjectOrchestrators, projectOrchestratorKey } from '../../src/node/project-orchestrators.js';
+import { humanPrincipal } from '../../src/node/server/principal.js';
+
+const TIER_MODELS = {
+  orchestrate: 'claude-sonnet-5-5',
+  execute: 'claude-sonnet-5-5',
+  audit: 'claude-sonnet-5-5',
+};
+
+// An Agent Pool stub: every delegate starts a task and answers with the routing decision the real pool
+// records (stage, model, the policy sub-agent model and the orchestrate-only guard).
+function makePool() {
+  let pool = {
+    calls: [],
+    proxy: {
+      requestFromChild: async (server, _method, payload) => {
+        if (server !== 'agent-pool') return { content: [{ type: 'text', text: JSON.stringify({ ok: true, files: [] }) }] };
+        if (payload?.name !== 'delegate_task') return { content: [{ type: 'text', text: 'ok' }] };
+        let args = payload.arguments;
+        pool.calls.push(args);
+        let taskId = `${String(pool.calls.length).padStart(8, '0')}-0000-4000-8000-000000000000`;
+        let escalated = Boolean(args.escalation);
+        return {
+          content: [{ type: 'text', text: `Started task ${taskId}` }],
+          structuredContent: {
+            taskId,
+            routing: {
+              provider: 'claude',
+              model: escalated ? 'claude-sonnet-5-5' : (TIER_MODELS[args.stage] ?? 'claude-haiku-5-5'),
+              tier: escalated ? 'architecture' : 'planning',
+              stage: args.stage,
+              source: escalated ? 'escalation' : 'policy',
+              subagentModel: 'claude-haiku-5-5',
+              orchestrateOnly: args.stage === 'orchestrate',
+            },
+          },
+        };
+      },
+      chatWsServer: { taskChatMap: new Map() },
+    },
+  };
+  return pool;
+}
+
+describe('project orchestrator sessions', () => {
+  let tmpDir;
+  let sg;
+  let clock;
+  let idSeq;
+  let pool;
+  let service;
+  let board;
+
+  beforeEach(() => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'workflow-project-orchestrator-'));
+    sg = new StateGraph({
+      snapshotPath: path.join(tmpDir, 'state.json'),
+      walPath: path.join(tmpDir, 'state.wal'),
+      chatsDir: path.join(tmpDir, 'chats'),
+    });
+    clock = 1_000;
+    idSeq = 0;
+    pool = makePool();
+    service = createWorkflowBoardService({
+      stateGraph: sg,
+      now: () => clock++,
+      makeId: prefix => `${prefix}-${++idSeq}`,
+      projectRoot: tmpDir,
+      proxyManager: pool.proxy,
+      defaultPrincipal: humanPrincipal({ transport: { channel: 'loopback' }, label: 'local-human' }),
+    });
+    board = service.ensureBoard();
+    service.updateWorkflowBoard({ patch: { automation: { globalParallelLimit: 99 } }, actor: 'test', reason: 'test' });
+  });
+
+  afterEach(async () => {
+    await sg.flushChatWrites();
+    sg.flush();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  function readyCard(id, overrides = {}) {
+    return service.createOrUpdateCard({
+      id,
+      title: `Card ${id}`,
+      body: 'Work item.',
+      columnId: 'ready',
+      projectId: 'site',
+      domain: 'backend',
+      owner: 'orchestrator',
+      acceptanceCriteria: ['Done'],
+      actor: 'test',
+      ...overrides,
+    }).card;
+  }
+
+  function runOf(cardId) {
+    return Object.values(sg.get('workflowRuns') || {}).filter(run => run.cardId === cardId).at(-1) ?? null;
+  }
+
+  function registry() {
+    return Object.values(sg.get('projectOrchestrators') || {});
+  }
+
+  async function finish(cardId, text) {
+    let run = runOf(cardId);
+    let runtimeTasks = new Map(run.taskIds.map(taskId => [taskId, {
+      id: taskId,
+      status: 'completed',
+      completedAt: clock,
+      events: [{ text }],
+    }]));
+    await service.reconcileWorkflowRuntimeTasks({ boardId: board.id }, runtimeTasks);
+  }
+
+  it('creates one orchestrator session per project and resumes it for the next card and turn', async () => {
+    readyCard('a');
+    readyCard('b');
+    readyCard('other', { projectId: 'docs' });
+
+    await service.orchestrateWorkItem({ cardId: 'a', force: true });
+    let first = pool.calls.at(-1);
+    assert.equal(first.agent_slug, 'orchestrator');
+    assert.equal(first.stage, 'orchestrate');
+    assert.equal(first.cwd, tmpDir, 'the session always runs in the project root, where Claude Code stores it');
+    assert.equal(first.session_id, undefined, 'the first turn starts the session');
+    let [record] = registry();
+    assert.equal(record.chatId, first.chat_id);
+    assert.equal(record.projectId, 'site');
+    assert.equal(record.turns, 1);
+    assert.equal(runOf('a').projectOrchestrator, record.key);
+    assert.equal(sg.getChat(record.chatId).agent, 'orchestrator');
+
+    // Agent Pool reports the session id of the finished turn on the chat (task-router).
+    sg.updateChatSession(record.chatId, 'session-site');
+    await finish('a', 'Plan: edit src/a.js, run the unit tests.\nWORKFLOW_RESULT: completed');
+
+    await service.orchestrateWorkItem({ cardId: 'b', force: true });
+    let second = pool.calls.at(-1);
+    assert.equal(second.chat_id, record.chatId, 'the second card is a turn of the same session');
+    assert.equal(second.session_id, 'session-site');
+    assert.match(second.prompt, /durable orchestrator of project site/);
+    let updated = service.projectOrchestrators().find(item => item.key === record.key);
+    assert.equal(updated.turns, 2);
+    assert.equal(updated.lastTurn.cardId, 'b');
+    assert.equal(updated.lastTurn.resumedSession, 'session-site');
+    assert.deepEqual(updated.recentCards, ['b', 'a']);
+    assert.equal(sg.getChat(record.chatId).activeGoalId, service.getCard('b').entityRefs.goalId,
+      'the active goal of the shared chat is the card of this turn');
+
+    await service.orchestrateWorkItem({ cardId: 'other', force: true });
+    assert.notEqual(pool.calls.at(-1).chat_id, record.chatId, 'another project has its own session');
+    assert.equal(registry().length, 2);
+  });
+
+  it('runs one turn of a project session at a time: the next card waits, then starts', async () => {
+    readyCard('first');
+    readyCard('second');
+    await service.orchestrateWorkItem({ cardId: 'first', force: true });
+
+    let waiting = await service.orchestrateWorkItem({ cardId: 'second' });
+    assert.equal(waiting.waiting, true);
+    assert.equal(waiting.refusal.reason, 'orchestrator_busy');
+    assert.equal(pool.calls.length, 1, 'no second process while the session runs a turn');
+    assert.equal(runOf('second'), null, 'a wait is not a failed run');
+    let entry = service.listQueueEntries(board.id).find(item => item.cardId === 'second');
+    assert.equal(entry.capacityWait.reason, 'orchestrator_busy');
+
+    await finish('first', 'Plan.\nWORKFLOW_RESULT: completed');
+    let drain = await service.drainWorkflowQueue(board.id, {});
+    assert.ok(drain.admitted.some(item => item.cardId === 'second'));
+    assert.equal(pool.calls.filter(call => call.stage === 'orchestrate').length, 2);
+  });
+
+  it('hands a planned card to the execute stage, where an executor role runs the plan in its own session', async () => {
+    readyCard('task', { files: ['src/node/x.js'] });
+    await service.orchestrateWorkItem({ cardId: 'task', force: true });
+    let orchestratorChatId = pool.calls.at(-1).chat_id;
+
+    await finish('task', 'Plan: change src/node/x.js and add a unit test.\nWORKFLOW_RESULT: completed');
+    let card = service.getCard('task');
+    assert.equal(card.columnId, 'in-progress', 'the plan goes to the execute stage, not to audit');
+    assert.match(card.metadata.plan.text, /change src\/node\/x\.js/);
+    assert.doesNotMatch(card.metadata.plan.text, /WORKFLOW_RESULT/, 'the executor reads the plan without the turn result marker');
+    assert.equal(card.recoveryFlags.includes('needs_audit'), false);
+    assert.equal(card.lifecycle, 'queued', 'the execute run waits for admission like any run');
+
+    await service.drainWorkflowQueue(board.id, {});
+    let execute = pool.calls.at(-1);
+    assert.equal(execute.stage, 'execute');
+    assert.equal(execute.agent_slug, 'backend-engineer', 'an executor role from the execute stage pool');
+    assert.notEqual(execute.chat_id, orchestratorChatId);
+    assert.equal(sg.getChat(execute.chat_id).parentChatId, orchestratorChatId, 'the executor chat hangs under the project orchestrator');
+    assert.match(execute.prompt, /Plan from the project orchestrator/);
+    assert.equal(execute.session_id, undefined);
+    assert.equal(runOf('task').projectOrchestrator, null);
+
+    await finish('task', 'Done: changed src/node/x.js.\nWORKFLOW_RESULT: completed');
+    assert.equal(service.getCard('task').columnId, 'quality-audit');
+  });
+
+  it('keeps the session on a tier change or an escalation and records the turn model', async () => {
+    readyCard('rework', { complexity: 'high' });
+    await service.orchestrateWorkItem({ cardId: 'rework', force: true });
+    let key = registry()[0].key;
+    sg.updateChatSession(registry()[0].chatId, 'session-site');
+    await finish('rework', 'needs more work\nWORKFLOW_RESULT: blocked\nESCALATION_KIND: rework\nESCALATION_DETAIL: retry');
+
+    let card = service.getCard('rework');
+    sg.commit([{
+      op: 'set',
+      path: `workflowCards/rework`,
+      value: {
+        ...card,
+        columnId: 'ready',
+        lifecycle: 'idle',
+        metadata: {
+          ...card.metadata,
+          reworkCycles: 1,
+        },
+      },
+    }], 'test');
+    await service.orchestrateWorkItem({ cardId: 'rework', force: true });
+    let turn = pool.calls.at(-1);
+    assert.equal(turn.complexity, 'high');
+    assert.equal(turn.escalation.steps, 1);
+    assert.equal(turn.session_id, 'session-site', 'an escalated turn resumes the same session on its own model');
+    let record = service.projectOrchestrators().find(item => item.key === key);
+    assert.equal(record.lastTurn.tier, 'architecture');
+    assert.equal(record.lastTurn.resumedSession, 'session-site');
+  });
+
+  it('passes the stage skills of a column to the stage agent', async () => {
+    service.updateWorkflowColumn({ columnId: 'ready', patch: { automation: { skills: ['agent-orchestration'] } }, actor: 'test', reason: 'test' });
+    readyCard('skilled');
+    await service.orchestrateWorkItem({ cardId: 'skilled', force: true });
+    assert.deepEqual(pool.calls.at(-1).stage_skills, ['agent-orchestration']);
+  });
+
+  it('runs a non-orchestrator owner in the orchestrate column as execution, outside the project session', async () => {
+    service.updateWorkflowColumn({ columnId: 'ready', patch: { automation: { agents: ['orchestrator', 'backend-engineer'] } }, actor: 'test', reason: 'test' });
+    readyCard('direct', { assignedAgent: 'backend-engineer' });
+    await service.orchestrateWorkItem({ cardId: 'direct', force: true });
+    let call = pool.calls.at(-1);
+    assert.equal(call.agent_slug, 'backend-engineer');
+    assert.equal(call.stage, 'execute', 'an executor is never routed under the orchestrate-only guard');
+    assert.equal(runOf('direct').projectOrchestrator, null);
+    let [record] = registry();
+    assert.equal(record.turns, 0, 'no orchestrator turn ran');
+    assert.equal(sg.getChat(call.chat_id).parentChatId, record.chatId, 'the executor chat hangs under the project orchestrator, so its role runs');
+  });
+});
+
+describe('project orchestrator registry', () => {
+  let tmpDir;
+  let sg;
+
+  beforeEach(() => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'project-orchestrators-'));
+    sg = new StateGraph({
+      snapshotPath: path.join(tmpDir, 'state.json'),
+      walPath: path.join(tmpDir, 'state.wal'),
+      chatsDir: path.join(tmpDir, 'chats'),
+    });
+  });
+
+  afterEach(async () => {
+    await sg.flushChatWrites();
+    sg.flush();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it('keys a project by id, else by path, and starts a new session only when the provider changes', () => {
+    assert.equal(projectOrchestratorKey({ projectId: 'site', cwd: '/a' }), projectOrchestratorKey({ projectId: 'site', cwd: '/b' }));
+    assert.notEqual(projectOrchestratorKey({ cwd: '/a' }), projectOrchestratorKey({ cwd: '/b' }));
+    let registry = createProjectOrchestrators({ stateGraph: sg, now: () => 5 });
+    let first = registry.ensure({ projectId: 'site', cwd: tmpDir, provider: 'claude' });
+    assert.equal(first.created, true);
+    registry.recordTurn(first.record.key, { cardId: 'c1', runId: 'r1', taskId: 't1', sessionId: null, routing: { provider: 'claude', model: 'claude-haiku-5-5', tier: 'routine' } });
+    let again = registry.ensure({ projectId: 'site', cwd: tmpDir, provider: 'claude' });
+    assert.equal(again.created, false);
+    assert.equal(again.chatId, first.chatId);
+    let moved = registry.ensure({ projectId: 'site', cwd: tmpDir, provider: 'codex' });
+    assert.equal(moved.created, true);
+    assert.notEqual(moved.chatId, first.chatId);
+    assert.deepEqual(moved.record.previousChatIds, [first.chatId]);
+    assert.equal(moved.record.turns, 1, 'the project history counters carry over');
+  });
+});

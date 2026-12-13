@@ -67,6 +67,14 @@ import { getStateGraph } from './state-graph.js';
 import { getTeamMemoryRoot } from '../../packages/agent-pool-mcp/src/runtime/paths.js';
 import { classifyAdmissionRefusal, isHostWideRefusal } from './admission-refusal.js';
 import { isDeterministicStage, workItemRoutingArgs } from './workflow-model-routing.js';
+import {
+  boundedPlanText,
+  createProjectOrchestrators,
+  executionPlanBlock,
+  isOrchestratorAgent,
+  orchestratorTurnBlock,
+} from './project-orchestrators.js';
+import { defaultProvider } from '../../packages/agent-pool-mcp/src/runner/provider-policy.js';
 
 const WORKFLOW_SOURCE = 'workflow-board';
 // Card metadata the worktree lifecycle alone writes (provision/commit/merge/cleanup). createOrUpdateCard
@@ -147,6 +155,8 @@ const EXECUTION_COLUMN_ACTIONS = new Set(WORKFLOW_COLUMN_ACTIONS.filter(workflow
 // verify. `audit` and `publish` are deliberately excluded: the auditor reviewing its own audit run, or a
 // release-manager publishing, is not "producing the work." Recorded per card in metadata.executedByAgents.
 const WORK_PRODUCING_ACTIONS = new Set(['orchestrate', 'execute']);
+// Stages whose orchestrator-role runs are turns of the project orchestrator session.
+const PROJECT_ORCHESTRATOR_STAGES = new Set(['orchestrate', 'scope']);
 // Columns whose action implies a card may hold UNCOMMITTED working-tree changes still pending
 // advance/audit/commit — there a TERMINAL run legitimately reserves file scope so a peer cannot clobber
 // the produced changes. `orchestrate` (pre-execution / `ready`) is intentionally absent: a card sitting
@@ -712,6 +722,11 @@ export function createWorkflowBoardService(opts = {}) {
   if (!stateGraph) {
     throw new Error('Workflow board service requires a StateGraph instance.');
   }
+  let projectOrchestrators = createProjectOrchestrators({
+    stateGraph,
+    now,
+    source: WORKFLOW_SOURCE,
+  });
   // Memoized per-repo "is this a git work tree?" check (isolation requires one). Resolves once per
   // base repo for the life of the service instead of spawning git on every dispatch.
   let gitRepoChecks = new Map();
@@ -6733,6 +6748,7 @@ export function createWorkflowBoardService(opts = {}) {
     // Cards auto-advanced into a new column this pass (e.g. in-progress→quality-audit). After the
     // commit lands, the destination column's on_enter automation is driven for these (drive only).
     let advanced = [];
+    let handoffs = [];
 
     for (let card of Object.values(getCollection(stateGraph, 'workflowCards'))) {
       if (card.boardId !== board.id) continue;
@@ -6944,6 +6960,26 @@ export function createWorkflowBoardService(opts = {}) {
           ? computeTerminalEscalation(board, latestCard, run, nextStatus, runtimeTasks, currentNow)
           : null;
         let nextMetadata = escalationDelta ? escalationDelta.metadata : latestCard.metadata;
+        // Project orchestrator hand-off: an orchestrate turn that planned (no decomposition, reject,
+        // human question or escalation) has not done the work. The card goes to the execute stage with
+        // the plan, and an executor role runs it there; the card is not complete, so no return is minted.
+        let handoffColumnId = terminal && nextStatus === 'completed' && !resumableInterruption && !settledByDecomposition
+          && !escalationDelta && !runRequestsReject(run, runtimeTasks) && !runRequestsHumanDecision(run, runtimeTasks)
+          ? orchestratorHandoffColumnId(board, run)
+          : null;
+        if (handoffColumnId) {
+          nextColumnId = handoffColumnId;
+          nextFlags = nextFlags.filter(flag => flag !== 'needs_audit');
+          nextMetadata = {
+            ...asObject(nextMetadata),
+            plan: {
+              runId: run.id,
+              text: boundedPlanText(workerFinalAnswerText(run, runtimeTasks)),
+              at: completedAt ?? currentNow,
+            },
+          };
+          if (!heldForHuman) handoffs.push(latestCard.id);
+        }
         // Terminal-return mint (S7): a run reaching a final status mints a completed|failed return. A
         // non-terminal status change (e.g. requested→running) carries any intermediate return parsed
         // above. Fold the minted return into the inbox (coalesce drops a late progress after a terminal,
@@ -6952,7 +6988,7 @@ export function createWorkflowBoardService(opts = {}) {
         // card's report to ITS OWN parent (routeReturnToParent) — muting it would sever the upward
         // transport for every mid-tree node and hide a failed branch from the grandparent's join. A
         // bare self-terminal return never wakes the card itself, so this cannot reopen the settled card.
-        let mintedReturn = terminal && !resumableInterruption
+        let mintedReturn = terminal && !resumableInterruption && !handoffColumnId
           ? normalizeWorkflowReturnEvent(
             { kind: nextStatus === 'completed' ? 'completed' : 'failed', detail: escalationDelta?.detail ?? null },
             // A per-run-distinct eventId so routeReturnToParent's derived `routed-<sha(eventId:owner)>` id
@@ -6978,7 +7014,7 @@ export function createWorkflowBoardService(opts = {}) {
         // Orchestrator reject DECISION: a completed run that emitted `WORKFLOW_RESULT: rejected` retires
         // the card to the reject terminal with a resolution status instead of advancing it. The decision
         // is final — clear any escalation episode and the needs_audit flag (nothing left to re-route).
-        let rejectReason = terminal && nextStatus === 'completed' && !settledByDecomposition
+        let rejectReason = terminal && nextStatus === 'completed' && !settledByDecomposition && !handoffColumnId
           ? runRequestsReject(run, runtimeTasks)
           : null;
         if (rejectReason) {
@@ -7009,7 +7045,8 @@ export function createWorkflowBoardService(opts = {}) {
         // A terminated run leaves no live lifecycle; normalize stale `running` back to `idle`
         // (valid per WORKFLOW_CARD_LIFECYCLE_STATES) so bookkeeping reflects the ended run.
         let nextLifecycle = terminal ? 'idle' : latestCard.lifecycle;
-        let needsCardUpdate = nextColumnId !== latestCard.columnId
+        let needsCardUpdate = Boolean(handoffColumnId)
+          || nextColumnId !== latestCard.columnId
           || nextFlags.join('|') !== normalizeRecoveryFlags(latestCard.recoveryFlags).join('|')
           || escalationDelta !== null
           || mintedReturn !== null
@@ -7166,6 +7203,14 @@ export function createWorkflowBoardService(opts = {}) {
     // idempotent — maybeAutoOrchestrateCard's
     // candidate gate (board mode/pickup, audit-already-passed) is the authority, and we skip a card
     // that still has a live run. Read-side projection callers pass drive=false (no agent spawns).
+    // A planned card waits in the execute stage's queue: the admission drain starts its executor when
+    // the host admits it (queue entry dedup makes a repeated pass a no-op).
+    if (committed) {
+      for (let cardId of handoffs) {
+        let card = stateGraph.get(`workflowCards/${cardId}`);
+        if (card) enqueueWorkItem(board, clone(card));
+      }
+    }
     let driven = [];
     if (drive && committed) {
       for (let entry of advanced) {
@@ -8358,6 +8403,8 @@ export function createWorkflowBoardService(opts = {}) {
       escalationBlock,
       returnsBlock,
       realizationBlock,
+      args.projectSession ? orchestratorTurnBlock(args.projectSession) : '',
+      args.stage === 'execute' ? executionPlanBlock(card) : '',
       args.reason ? `\n\nTrigger reason: ${args.reason}` : '',
       outputContract,
     ].join('').trim();
@@ -8391,23 +8438,84 @@ export function createWorkflowBoardService(opts = {}) {
         routing: null,
       };
     }
-    let worktree = await ensureCardWorktree(card, board);
-
     let desiredAgent = textOrNull(args.agent ?? args.agent_slug ?? card.assignedAgent) ?? 'orchestrator';
+    // The orchestrate column runs the card's owner: the orchestrator role plans and delegates there (a
+    // project orchestrator turn), any other owner executes, so its run is routed as execute.
+    let orchestratorTurn = isOrchestratorAgent(desiredAgent) && PROJECT_ORCHESTRATOR_STAGES.has(stage);
+    let routedStage = stage === 'orchestrate' && !orchestratorTurn ? 'execute' : stage;
+    let resourceGroup = textOrNull(args.resource_group ?? card.resourceGroup);
+    let route = resourceGroup ? {} : {
+      provider: textOrNull(args.provider ?? card.provider),
+      model: textOrNull(args.model ?? card.model),
+    };
+    // An orchestrator turn plans in the project's own tree; an isolated worktree is for the stages that change it.
+    let worktree = orchestratorTurn ? null : await ensureCardWorktree(card, board);
+
     let chatId = textOrNull(card.entityRefs.chatId);
     let parentChatId = null;
-    if (chatId) {
+    let projectSession = null;
+    if (orchestratorTurn) {
+      projectSession = projectOrchestrators.ensure({
+        projectId: card.projectId,
+        cwd: cardBaseRepo(card),
+        provider: route.provider ?? defaultProvider(),
+      });
+      // One turn at a time per project session: a resumed session cannot run twice at once. The card
+      // waits (an admission refusal, not a failure) and is admitted again when the running turn ends.
+      let busyRun = runningProjectOrchestratorTurn(projectSession.record.key, run.id);
+      if (busyRun) {
+        let message = `The ${card.projectId ?? 'project'} orchestrator session is running a turn for card ${busyRun.cardId}; this card starts when it ends.`;
+        return {
+          ok: false,
+          sideEffects: [{
+            type: 'delegate_task',
+            status: 'waiting',
+            chatId: card.entityRefs.chatId,
+            goalId: card.entityRefs.goalId,
+            taskId: null,
+            runId: run.id,
+            error: message,
+            admission: {
+              notStarted: true,
+              reason: 'orchestrator_busy',
+              message,
+            },
+          }],
+          taskIds: [],
+          chatId: card.entityRefs.chatId,
+          goalId: card.entityRefs.goalId,
+          routing: null,
+        };
+      }
+      // Claim the session for this run in the same synchronous frame as the check.
+      stateGraph.commit([{
+        op: 'set',
+        path: `workflowRuns/${run.id}`,
+        value: normalizeWorkflowRunInput({
+          ...run,
+          projectOrchestrator: projectSession.record.key,
+        }, {
+          id: run.id,
+          now: now(),
+        }),
+      }], WORKFLOW_SOURCE);
+      chatId = projectSession.chatId;
+    } else if (chatId) {
       let existingChat = stateGraph.getChat(chatId);
       if (existingChat?.agent && desiredAgent && existingChat.agent !== desiredAgent) {
         parentChatId = existingChat.id;
         chatId = null;
       }
     }
-    let resourceGroup = textOrNull(args.resource_group ?? card.resourceGroup);
-    let route = resourceGroup ? {} : {
-      provider: textOrNull(args.provider ?? card.provider),
-      model: textOrNull(args.model ?? card.model),
-    };
+    // A stage role's chat hangs under the project orchestrator: a root chat always runs the orchestrator
+    // role, so without a parent the chosen executor or reviewer role would not run.
+    if (!chatId && !parentChatId && !isOrchestratorAgent(desiredAgent)) {
+      parentChatId = projectOrchestrators.ensure({
+        projectId: card.projectId,
+        cwd: cardBaseRepo(card),
+        provider: route.provider ?? defaultProvider(),
+      }).chatId;
+    }
     if (!chatId) {
       let chat = stateGraph.createChat({
         name: `Workflow: ${card.title}`,
@@ -8441,9 +8549,16 @@ export function createWorkflowBoardService(opts = {}) {
         scenarios: card.acceptanceCriteria,
       }, WORKFLOW_SOURCE);
       goalId = goal.id;
+    } else if (orchestratorTurn) {
+      // The project session serves many cards: this turn's card goal is the active one.
+      stateGraph.selectChatGoal(chatId, goalId, WORKFLOW_SOURCE);
     }
 
-    let prompt = buildWorkItemPrompt(card, args);
+    let prompt = buildWorkItemPrompt(card, {
+      ...args,
+      stage: routedStage,
+      projectSession: projectSession?.record ?? null,
+    });
     // A card that waited for capacity re-sends the same prompt: the chat keeps it once.
     let lastMessage = stateGraph.getChat(chatId)?.messages?.at(-1);
     if (!(lastMessage?.role === 'user' && lastMessage.text === prompt)) {
@@ -8457,12 +8572,14 @@ export function createWorkflowBoardService(opts = {}) {
     let delegateArgs = {
       prompt,
       timeout: args.timeout || 600,
-      cwd: textOrNull(args.cwd) || worktree?.path || cardWorkingDir(card),
+      cwd: projectSession?.record.cwd ?? (textOrNull(args.cwd) || worktree?.path || cardWorkingDir(card)),
       chat_id: chatId,
       agent_slug: desiredAgent,
       context_mode: args.context_mode === 'off' ? 'off' : 'auto',
-      ...workItemRoutingArgs(card, stage),
+      ...workItemRoutingArgs(card, routedStage),
     };
+    let stageSkills = textArray(columnAutomation(board, card.columnId).skills);
+    if (stageSkills.length) delegateArgs.stage_skills = stageSkills;
     // Admission slot key (D1.1/D1.2). The board-minted admissionId is passed through to agent-pool,
     // which acquires the ledger slot keyed by it (idempotent) and persists its dedup record before
     // ack. prepareDelegateTaskCall forwards unknown fields unchanged.
@@ -8513,6 +8630,15 @@ export function createWorkflowBoardService(opts = {}) {
       }, WORKFLOW_SOURCE);
       stateGraph.updateChatTask(chatId, taskId);
       pm.chatWsServer?.taskChatMap?.set?.(taskId, chatId);
+      if (projectSession) {
+        projectOrchestrators.recordTurn(projectSession.record.key, {
+          cardId: card.id,
+          runId: run.id,
+          taskId,
+          sessionId: prepared.args.session_id ?? null,
+          routing: result?.structuredContent?.routing ?? null,
+        });
+      }
     }
     return {
       ok: Boolean(taskId),
@@ -8530,7 +8656,22 @@ export function createWorkflowBoardService(opts = {}) {
       chatId,
       goalId,
       routing: result?.structuredContent?.routing ?? null,
+      projectOrchestrator: projectSession?.record.key ?? null,
     };
+  }
+
+  // The execute column a finished orchestrator turn hands its card to, or null when the run is not a
+  // project orchestrator orchestrate turn or the board has no execute stage.
+  function orchestratorHandoffColumnId(board, run) {
+    if (!run.projectOrchestrator || run.routing?.stage !== 'orchestrate') return null;
+    return columnIdByAction(board, 'execute');
+  }
+
+  // The running turn of a project orchestrator session, other than `exceptRunId`, or null.
+  function runningProjectOrchestratorTurn(key, exceptRunId) {
+    return Object.values(getCollection(stateGraph, 'workflowRuns'))
+      .find(other => other.projectOrchestrator === key && other.id !== exceptRunId && RUNNING_RUN_STATUSES.has(other.status))
+      ?? null;
   }
 
   // Agent Pool refused to start the run (host capacity, concurrency limit, provider cooldown or a full
@@ -8735,6 +8876,7 @@ export function createWorkflowBoardService(opts = {}) {
       status: delegated.ok ? 'running' : delegationFailed ? 'failed' : run.status,
       taskIds,
       routing: delegated.routing ?? run.routing,
+      projectOrchestrator: delegated.projectOrchestrator ?? null,
     }, { id: run.id, now: ts, updatedAt: now() });
     let nextColumnId = delegated.ok && stageAction === 'orchestrate'
       ? (executionTargetColumnId(board, card.columnId) ?? card.columnId)
@@ -10047,6 +10189,8 @@ export function createWorkflowBoardService(opts = {}) {
     requestTransition,
     listEvents,
     getRecoveryState,
+    // Project orchestrator registry (project -> orchestrator chat and session), for the board views.
+    projectOrchestrators: () => projectOrchestrators.list(),
     listWorkflowBoards,
     createWorkflowBoardFromSpec,
     getWorkflowBoard,

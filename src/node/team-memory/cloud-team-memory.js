@@ -200,12 +200,15 @@ export function createCloudTeamMemory(options) {
     entryId,
 
     /**
-     * An agent with its assembled prompt.
+     * An agent with its assembled prompt. Skills of the work stage are added after the role's own skills.
      * @param {string} slug
+     * @param {object} [options]
+     * @param {string[]} [options.stageSkills]
      * @returns {Promise<{ slug: string, description: string, role: string, resourceGroup: string | null, skills: string[], prompt: string }>}
      */
-    async resolveAgent(slug) {
+    async resolveAgent(slug, { stageSkills = [] } = {}) {
       let { body, ...agent } = await agentDefinition(slug);
+      agent.skills = [...new Set([...agent.skills, ...stageSkills])];
       let parts = [];
       for (let name of agent.skills) parts.push(await skillText(name));
       let inline = new Map();

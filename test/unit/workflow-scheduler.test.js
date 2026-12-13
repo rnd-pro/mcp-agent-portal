@@ -121,12 +121,15 @@ describe('workflow admission scheduler (WS-B1)', () => {
     });
   }
 
+  let projectSeq = 0;
   function makeReadyCard(service, overrides = {}) {
     let created = service.createOrUpdateCard({
       title: overrides.title ?? `Card ${++idSeq}`,
       body: 'Schedulable work item.',
       columnId: 'ready',
-      projectId: 'agent-portal',
+      // One project per card: cards of one project share its orchestrator session and run one turn at a
+      // time, which would hide the ledger limits these tests exercise.
+      projectId: overrides.projectId ?? `agent-portal-${++projectSeq}`,
       domain: 'backend',
       owner: 'orchestrator',
       assignedAgent: 'backend-engineer',

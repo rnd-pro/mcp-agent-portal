@@ -1,6 +1,7 @@
 // @ctx claude.ctx
 import { spawn } from 'node:child_process';
 import { createClaudeDirectEnv } from '../../../packages/agent-pool-mcp/src/runner/provider-config.js';
+import { claudeRunControls, claudeRunGuard } from '../../../packages/agent-pool-mcp/src/runner/claude-run-guard.js';
 
 let DEFAULT_TIMEOUT_SEC = 300;
 
@@ -48,7 +49,7 @@ export function createClaudeAdapter(config = {}) {
     type: 'claude',
     get busy() { return busy; },
 
-    async run({ prompt, cwd, model, timeout }) {
+    async run({ prompt, cwd, model, timeout, stage = 'chat' }) {
       busy = true;
       try {
         const { getGlobalTeamRules } = await import('../server/context-injector.js');
@@ -72,6 +73,11 @@ export function createClaudeAdapter(config = {}) {
           if (effectiveModel) {
             args.push('--model', effectiveModel);
           }
+          // Native sub-agents and helper calls follow the same policy as Agent Pool runs.
+          let controls = claudeRunControls(claudeRunGuard({
+            stage,
+          }));
+          args.push(...controls.args);
 
           let timeoutMs = (timeout ?? DEFAULT_TIMEOUT_SEC) * 1000;
 
@@ -81,7 +87,7 @@ export function createClaudeAdapter(config = {}) {
               ...process.env,
               TERM: 'dumb',
               CI: '1',
-              ...(effectiveModel ? { ANTHROPIC_SMALL_FAST_MODEL: effectiveModel } : {}),
+              ...controls.env,
             }),
             stdio: ['pipe', 'pipe', 'pipe'],
             detached: true,

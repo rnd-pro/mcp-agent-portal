@@ -74,6 +74,7 @@ describe('classifying Agent Pool admission refusals', () => {
     assert.equal(isHostWideRefusal({ reason: 'host_cpu' }), true);
     assert.equal(isHostWideRefusal({ reason: 'group_capacity' }), false);
     assert.equal(isHostWideRefusal({ reason: 'cooldown' }), false);
+    assert.equal(isHostWideRefusal({ reason: 'orchestrator_busy' }), false);
   });
 });
 
@@ -225,8 +226,9 @@ describe('workflow board: resource waiting is not failure (F2)', () => {
   });
 
   it('stops the pass on a host-wide refusal, keeping priority order and places', async () => {
-    let low = readyCard('low', { priority: 'low' });
-    let high = readyCard('high', { priority: 'high' });
+    // Two projects: one project's cards share one orchestrator session and run one turn at a time.
+    let low = readyCard('low', { priority: 'low', projectId: 'capacity-low' });
+    let high = readyCard('high', { priority: 'high', projectId: 'capacity-high' });
     enqueue(low);
     enqueue(high);
     pool.answer = refusalResult(HOST_CPU_TEXT);

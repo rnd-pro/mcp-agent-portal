@@ -5,7 +5,8 @@
 
 /**
  * @typedef {object} AdmissionRefusal
- * @property {string} reason cooldown | concurrency | host_memory | host_cpu | host_processes | group_capacity
+ * @property {string} reason cooldown | concurrency | host_memory | host_cpu | host_processes | group_capacity |
+ *   orchestrator_busy (the project orchestrator session is in another turn)
  *   (provider_disabled is terminal and never classified as a refusal to wait on)
  * @property {string} message
  * @property {number|null} until epoch ms when a known window ends (cooldown)
@@ -43,6 +44,7 @@ let textRules = [
 let scopedReasons = [
   'group_capacity',
   'cooldown',
+  'orchestrator_busy',
 ];
 
 /**
@@ -96,7 +98,8 @@ export function classifyAdmissionRefusal(source, now = Date.now()) {
 /**
  * A refusal that applies to every waiting card alike (host load, the host's agent limit, the pool's
  * concurrency limit), so an admission pass stops after it instead of asking again for each card. A
- * full resource group or a provider cooldown only holds back the cards of that group or provider.
+ * full resource group, a provider cooldown or a busy project orchestrator only holds back the cards
+ * of that group, provider or project.
  *
  * @param {AdmissionRefusal|null} refusal
  * @returns {boolean}

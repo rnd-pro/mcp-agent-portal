@@ -1049,7 +1049,8 @@ function nonNegativeIntOrNull(value) {
 }
 
 // Token usage of a run or runtime task, as Agent Pool reports it: the breakdown of `tokens` (which
-// already includes sub-agents) and the sub-agents' share. Null when nothing was reported (unknown).
+// already includes sub-agents), the sub-agents' share, and the tool calls the run guard refused
+// (Agent Pool claude-run-guard.js). Null when nothing was reported (unknown).
 export const WORKFLOW_USAGE_FIELDS = [
   'input',
   'output',
@@ -1057,6 +1058,7 @@ export const WORKFLOW_USAGE_FIELDS = [
   'cacheWrite',
   'subagents',
   'subagentTokens',
+  'guardRefusals',
 ];
 
 export function normalizeWorkflowUsage(value) {
@@ -1072,7 +1074,7 @@ export function normalizeWorkflowUsage(value) {
 /** Complexity levels the model routing policy reads (Agent Pool src/runner/model-routing.js). */
 export const WORKFLOW_COMPLEXITY_LEVELS = ['low', 'normal', 'high'];
 
-const WORKFLOW_ROUTING_TEXT_FIELDS = ['provider', 'model', 'tier', 'stage', 'role', 'complexity', 'source', 'reason', 'kind'];
+const WORKFLOW_ROUTING_TEXT_FIELDS = ['provider', 'model', 'tier', 'stage', 'role', 'complexity', 'source', 'reason', 'kind', 'subagentModel'];
 
 /**
  * The model routing decision recorded on a run: what ran (or was refused) and why. Null when absent.
@@ -1088,6 +1090,7 @@ export function normalizeWorkflowRouting(value) {
   }
   if (value.refused === true) routing.refused = true;
   if (value.deterministic === true) routing.deterministic = true;
+  if (value.orchestrateOnly === true) routing.orchestrateOnly = true;
   return Object.keys(routing).length ? routing : null;
 }
 
@@ -1150,6 +1153,8 @@ export function normalizeWorkflowAutomation(input = {}) {
       : Boolean(automation.autoAdvance ?? automation.auto_advance),
     agent: textOrNull(automation.agent ?? automation.agentSlug ?? automation.agent_slug),
     agents: textArray(automation.agents ?? automation.agentPool ?? automation.agent_pool),
+    // Skills of the stage, by name from the skill catalog, added to the stage agent's role context.
+    skills: textArray(automation.skills),
     approvalMode: textOrNull(automation.approvalMode ?? automation.approval_mode),
     resourceGroup: textOrNull(automation.resourceGroup ?? automation.resource_group),
     parallelLimit: Number.isFinite(Number(automation.parallelLimit ?? automation.parallel_limit))
@@ -1694,6 +1699,8 @@ export function normalizeWorkflowRunInput(input = {}, opts = {}) {
     usage: normalizeWorkflowUsage(input.usage),
     routing: normalizeWorkflowRouting(input.routing),
     chatId: textOrNull(input.chatId ?? input.chat_id),
+    // The project orchestrator session this run is a turn of (project-orchestrators.js), else null.
+    projectOrchestrator: textOrNull(input.projectOrchestrator ?? input.project_orchestrator),
   };
 }
 

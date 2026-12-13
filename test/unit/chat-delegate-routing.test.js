@@ -416,6 +416,20 @@ describe('chat delegate routing', () => {
     assert.equal(prepared.args.agent_slug, 'orchestrator');
     assert.equal(prepared.args.system_prompt, 'Prompt of orchestrator');
 
+    let stageSkills = [];
+    await prepareDelegateTaskCall(proxyManager, 'delegate_task', {
+      chat_id: chat.id,
+      prompt: 'Plan the work',
+      stage_skills: ['agent-orchestration'],
+    }, {
+      ...options,
+      teamMemoryAgentPrompt: async (slug, { stageSkills: skills }) => {
+        stageSkills.push(...skills);
+        return `Prompt of ${slug}`;
+      },
+    });
+    assert.deepEqual(stageSkills, ['agent-orchestration'], 'the stage skills reach the role resolution');
+
     let explicit = await prepareDelegateTaskCall(proxyManager, 'delegate_task', {
       chat_id: chat.id,
       prompt: 'Plan the work',

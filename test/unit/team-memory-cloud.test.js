@@ -96,6 +96,29 @@ describe('Team Memory in Google Workspace', () => {
     assert.ok(reader.calls.slice(1).every(([, mimeType]) => mimeType === 'text/plain'));
   });
 
+  it('adds the skills of a work stage to the role context from the catalog, and names a missing one', async () => {
+    let memory = createCloudTeamMemory({
+      entryPoint: ENTRY_ID,
+      readDocument: fakeReader().read,
+    });
+    let agent = await memory.resolveAgent('orchestrator', {
+      stageSkills: [
+        'testing-discipline',
+      ],
+    });
+    assert.deepEqual(agent.skills, [
+      'testing-discipline',
+    ]);
+    assert.match(agent.prompt, /^---\nname: testing-discipline\n---\nTest what matters\.\n\n---\n\nYou are the orchestrator\./);
+    await assert.rejects(memory.resolveAgent('orchestrator', {
+      stageSkills: [
+        'agent-orchestration',
+      ],
+    }), {
+      code: 'skill_not_found',
+    });
+  });
+
   it('gives an orchestrator the catalog of the other agents and keeps its group as metadata only', async () => {
     let memory = createCloudTeamMemory({
       entryPoint: ENTRY_ID,

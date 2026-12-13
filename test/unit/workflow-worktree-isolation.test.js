@@ -175,16 +175,17 @@ describe('per-card worktree isolation (service wiring)', () => {
     assert.equal(delegateArgs.prompt.includes(baseFile), false, 'prompt does not hand the worker a base-tree edit target');
   });
 
-  it('provisions a worktree for the orchestrate stage too (work runs from the orchestrate column)', async () => {
+  it('provisions no worktree for an orchestrator turn: it plans in the project tree, the execute stage gets the worktree', async () => {
     autonomous();
     createCard('orch-1', 'ready', { files: ['src/y.js'] });
 
     await service.orchestrateWorkItem({ cardId: 'orch-1', force: true });
 
-    assert.ok(calls.some(c => c.op === 'provision' && c.cardId === 'orch-1'),
-      'a card worked from the orchestrate column gets its worktree, so the work runs isolated');
-    assert.equal(service.getCard('orch-1').metadata.worktree.path, '/wt/orch-1');
-    assert.equal(lastDelegateCwd(), '/wt/orch-1');
+    assert.equal(calls.some(c => c.op === 'provision' && c.cardId === 'orch-1'), false,
+      'the orchestrator does not change the tree, so it needs no isolated worktree');
+    assert.equal(service.getCard('orch-1').metadata?.worktree, undefined);
+    assert.equal(lastDelegateCwd(), tmpDir, 'the project session always runs in the project root, where it is stored');
+    assert.equal(lastDelegateArgs().stage, 'orchestrate');
   });
 
   it('does NOT provision a worktree outside autonomous mode (shared-tree fallback)', async () => {

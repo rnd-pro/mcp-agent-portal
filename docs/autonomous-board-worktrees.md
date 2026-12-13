@@ -29,7 +29,10 @@ fully in parallel; any real overlap surfaces — serialized — at merge time.
 
 Isolation applies in autonomous mode on a git repo for mutating stages. A
 non-git repo or non-autonomous board falls back to the shared working tree, and
-a board can opt out via `automation.worktreeIsolation: false`. A provision
+a board can opt out via `automation.worktreeIsolation: false`.
+Project orchestrator turns (orchestrate and scope stages run by the orchestrator
+role) never get a worktree: they resume the project's session in the base repo
+and do not edit files. A provision
 failure degrades transparently — it is recorded on the card and the run falls
 back to the shared tree rather than crashing the reconcile pass.
 
