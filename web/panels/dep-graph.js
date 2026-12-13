@@ -54,7 +54,7 @@ import {
   updateHashParam,
 } from 'symbiote-ui/ui';
 import { findConnectionPath, resolveSymbolFile } from 'symbiote-ui/graph';
-import { api, state, events, emit, getActiveRouteProjectId, resolveProjectPath, skeletonMatchesProject } from '../app.js';
+import { api, state, events, emit, getActiveRouteProjectId, skeletonMatchesProject } from '../app.js';
 import { emit as dashEmit, events as dashEvents, state as dashState } from '../dashboard-state.js';
 import { persistUiValue, readUiValue } from '../common/ui-state.js';
 
@@ -691,8 +691,8 @@ export class DepGraph extends Symbiote {
   }
 
   _getProjectGraphMetadataUrl() {
-    let qs = new URLSearchParams({ projectPath: resolveProjectPath('.') });
-    return `/api/project-graph-metadata?${qs.toString()}`;
+    let projectId = getActiveRouteProjectId();
+    return projectId ? `/api/project-graph-metadata?projectId=${encodeURIComponent(projectId)}` : '/api/project-graph-metadata';
   }
 
   _setMetadataStatus(text, isError = false, isSuccess = false) {
@@ -762,7 +762,10 @@ export class DepGraph extends Symbiote {
       let res = await fetch('/api/project-graph-metadata', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ projectPath: resolveProjectPath('.'), metadata: parsed }),
+        body: JSON.stringify({
+          projectId: getActiveRouteProjectId(),
+          metadata: parsed,
+        }),
       });
       let text = await res.text();
       let data = {};

@@ -1,6 +1,6 @@
 import Symbiote from '@symbiotejs/symbiote';
 import { emit as dashEmit } from '../../dashboard-state.js';
-import { emit as appEmit, resolveProjectPath } from '../../app.js';
+import { emit as appEmit, getActiveRouteProjectId } from '../../app.js';
 import { tPortal } from '../../common/localization.js';
 import { normalizeProjectGraphMetadata } from 'symbiote-ui/graph';
 import template from './GraphFlows.tpl.js';
@@ -59,7 +59,8 @@ export class GraphFlows extends Symbiote {
   async loadStories() {
     try {
       this.ref.storyList.replaceChildren(makeMessage('flows-empty', tPortal('text.loadingFlows')));
-      let url = `/api/project-graph-metadata?projectPath=${encodeURIComponent(resolveProjectPath('.'))}`;
+      let projectId = getActiveRouteProjectId();
+      let url = projectId ? `/api/project-graph-metadata?projectId=${encodeURIComponent(projectId)}` : '/api/project-graph-metadata';
       let res = await fetch(url);
       if (!res.ok) throw new Error(`metadata load failed: ${res.status}`);
       let data = await res.json();
