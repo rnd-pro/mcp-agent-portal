@@ -1,11 +1,11 @@
 import { tPortal } from '../../common/localization.js';
-import { aggregateTreeUsage, cardUsageShares, cardWorkMetrics, executionTree, routingDecisions } from '../../../src/iso/workflow-card-facts.js';
+import { aggregateTreeUsage, cardEvidence, cardUsageShares, cardWorkMetrics, executionTree, routingDecisions } from '../../../src/iso/workflow-card-facts.js';
 import { formatTokens } from './workflow-card-telemetry.js';
 
-// The inspector's measured facts of a card: its execution tree, own and tree usage, subscription usage
+// The inspector's measured facts of a card: its execution tree with its nodes, own and tree usage, subscription usage
 // apart from the API-equivalent cost, time, attempts, rework, first-pass acceptance, owner
 // interventions, role and skills, every routing decision with its reason, the wait class, the
-// independent audit and a handoff. Rows only; the execution section renders them.
+// independent audit, the evidence references and a handoff. Rows only; the execution section renders them.
 
 function plainCard(card) {
   return {
@@ -55,6 +55,27 @@ export function createInspectorFactRows(card = {}, board = null, { now = Date.no
       consultations: tree.consultations,
     }),
   });
+  let nodes = [
+    ...tree.children.map(child => tPortal('inspector.node.child', {
+      indent: '  '.repeat(child.depth - 1),
+      title: child.title,
+      column: child.columnId ?? '-',
+    })),
+    ...tree.runNodes.map(node => tPortal(`inspector.node.${node.kind}`, {
+      id: node.id,
+      type: node.type ?? '-',
+      stage: node.stage ?? '-',
+      description: node.description ?? '-',
+      tokens: formatTokens(node.tokens) || '0',
+    })),
+  ];
+  if (nodes.length) {
+    rows.push({
+      key: 'treeNodes',
+      label: tPortal('inspector.treeNodes'),
+      value: nodes.join('\n'),
+    });
+  }
   let usage = aggregateTreeUsage(plain, cardsById, sharesOf);
   if (usage.total.runs) {
     rows.push({
@@ -145,6 +166,18 @@ export function createInspectorFactRows(card = {}, board = null, { now = Date.no
         artifacts: audit.artifactRevision ?? '-',
       }),
       kind: audit.status === 'approved' ? 'state' : 'warning',
+    });
+  }
+  let evidence = cardEvidence(plain);
+  if (evidence.length) {
+    rows.push({
+      key: 'evidence',
+      label: tPortal('inspector.evidence'),
+      value: evidence.map(item => [
+        tPortal(`inspector.evidenceKind.${item.kind}`),
+        item.ref,
+        item.detail,
+      ].filter(Boolean).join(' · ')).join('\n'),
     });
   }
   let handoff = plain.metadata?.handoff ?? null;

@@ -2,7 +2,10 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 
 import { deriveWorkflowWaiting, WORKFLOW_WAIT_CLASSES } from '../../src/iso/workflow-board.js';
-import { aggregateTreeUsage, cardUsageShares, cardWorkMetrics } from '../../src/iso/workflow-card-facts.js';
+import { aggregateTreeUsage, cardEvidence, cardUsageShares, cardWorkMetrics, executionTree } from '../../src/iso/workflow-card-facts.js';
+import { runUsage } from '../../src/node/proxy/task-router.js';
+import { configurePortalLocalization } from '../../web/common/localization.js';
+import { createInspectorFactRows } from '../../web/panels/WorkflowBoard/workflow-card-inspector-facts.js';
 
 function card(overrides = {}) {
   return {
@@ -144,5 +147,43 @@ describe('card usage facts', () => {
     assert.equal(metrics.reworkCycles, 0);
     assert.equal(metrics.firstPassAccepted, true);
     assert.equal(metrics.interventions, 1);
+  });
+
+  it('lists sub-agents and consultations as nodes of their run and the evidence references (4F.11)', () => {
+    configurePortalLocalization({ locale: 'en' });
+    let usage = runUsage({
+      tokens: { input: 10, output: 20, total: 30 },
+      subagents: { count: 1, tokens: 12 },
+      subagentItems: [{ id: 'agent-1', type: 'Explore', description: 'Find the routes', tokens: 12 }],
+      consultations: { count: 1, tokens: 5, costUsd: 0.01, taskIds: ['consult-1'] },
+    });
+    assert.deepEqual(usage.subagentItems, [{ id: 'agent-1', type: 'Explore', description: 'Find the routes', tokens: 12 }]);
+    assert.deepEqual(usage.consultationTaskIds, ['consult-1']);
+    let card = {
+      id: 'root',
+      childCardIds: [],
+      runs: [
+        run('e1', 'execute', 30, { usage }),
+        run('a1', 'audit', 10, { readOnlyCheck: { cwd: '/tmp/w', before: 'abc', after: 'abc', changed: false } }),
+      ],
+      metadata: {
+        publication: { commit: '0123456789abcdef', branch: 'agent-portal/root', mergeCommit: 'fedcba9876543210', baseRef: 'main' },
+        technicalContext: { orient: { revision: { key: 'abc' }, commands: ['skeleton src', 'usages x'] } },
+        tracker: { taskId: 'T-1', revision: 2, sourceId: 'tasks', rowKey: '1' },
+      },
+    };
+    let tree = executionTree(card);
+    assert.deepEqual(tree.runNodes.map(node => [node.kind, node.runId, node.id]), [['subagent', 'e1', 'agent-1'], ['consultation', 'e1', 'consult-1']]);
+    assert.deepEqual(cardEvidence(card).map(item => [item.kind, item.ref]), [
+      ['commit', '0123456789ab'],
+      ['technicalContext', 'abc'],
+      ['readOnlyCheck', 'abc'],
+      ['tracker', 'T-1@2'],
+    ]);
+    let rows = createInspectorFactRows(card, { cards: [] });
+    assert.match(rows.find(row => row.key === 'treeNodes').value, /sub-agent Explore of the execute run: Find the routes/);
+    assert.match(rows.find(row => row.key === 'treeNodes').value, /consultation consult-1 of the execute run/);
+    assert.match(rows.find(row => row.key === 'evidence').value, /commit · 0123456789ab · agent-portal\/root, merge fedcba987654 into main/);
+    assert.match(rows.find(row => row.key === 'evidence').value, /read-only check · abc · audit a1: unchanged/);
   });
 });

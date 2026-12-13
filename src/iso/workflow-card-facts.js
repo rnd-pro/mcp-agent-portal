@@ -11,6 +11,10 @@ const ORCHESTRATION_STAGES = new Set([
 const REVIEW_STAGES = new Set([
   'audit',
 ]);
+const READ_ONLY_CHECK_STATES = {
+  true: 'changed',
+  false: 'unchanged',
+};
 const RUNNING_STATUSES = new Set([
   'requested',
   'running',
@@ -227,10 +231,10 @@ export function routingDecisions(card) {
 
 /**
  * The execution tree under a card: child cards with their state, and per run the native sub-agents and
- * consultations it started (those stay inside the run).
+ * consultations it started (those stay inside the run) as nodes of that run.
  * @param {object} card
  * @param {Map<string, object>} cardsById
- * @returns {{children: Array<{id: string, title: string, columnId: string|null, depth: number}>, subagents: number, consultations: number}}
+ * @returns {{children: Array<{id: string, title: string, columnId: string|null, depth: number}>, runNodes: Array<{kind: 'subagent'|'consultation', runId: string|null, stage: string|null, id: string, type?: string|null, description?: string|null, tokens?: number|null}>, subagents: number, consultations: number}}
  */
 export function executionTree(card, cardsById = new Map()) {
   let children = [];
@@ -253,11 +257,82 @@ export function executionTree(card, cardsById = new Map()) {
   };
   walk(card.childCardIds, 1);
   let shares = cardUsageShares(card.runs);
-  let subagents = asArray(card.runs).map(rawRun)
-    .reduce((sum, run) => sum + (finiteOrNull(run.usage?.subagents) ?? 0), 0);
+  let runs = asArray(card.runs).map(rawRun);
+  let subagents = runs.reduce((sum, run) => sum + (finiteOrNull(run.usage?.subagents) ?? 0), 0);
+  let runNodes = runs.flatMap(run => [
+    ...asArray(run.usage?.subagentItems).map(item => ({
+      kind: 'subagent',
+      runId: run.id ?? null,
+      stage: runStage(run),
+      id: text(item.id),
+      type: text(item.type) || null,
+      description: text(item.description) || null,
+      tokens: finiteOrNull(item.tokens),
+    })),
+    ...asArray(run.usage?.consultationTaskIds).map(taskId => ({
+      kind: 'consultation',
+      runId: run.id ?? null,
+      stage: runStage(run),
+      id: text(taskId),
+    })),
+  ]);
   return {
     children,
+    runNodes,
     subagents,
     consultations: shares.consultations,
   };
+}
+
+/**
+ * The evidence a card's result rests on, as references to open: the published commit and merge, the
+ * Project Graph records of each phase with their revision, the read-only checkout checks, the
+ * independent audit with its artifact revision, and the tracker delivery.
+ * @param {object} card
+ * @returns {Array<{kind: string, ref: string, detail: string|null}>}
+ */
+export function cardEvidence(card) {
+  let metadata = card.metadata ?? {};
+  let evidence = [];
+  let publication = metadata.publication;
+  if (publication?.commit) {
+    evidence.push({
+      kind: 'commit',
+      ref: text(publication.commit).slice(0, 12),
+      detail: [publication.branch, publication.mergeCommit ? `merge ${text(publication.mergeCommit).slice(0, 12)} into ${publication.baseRef ?? '?'}` : ''].filter(Boolean).join(', ') || null,
+    });
+  }
+  for (let [phase, record] of Object.entries(metadata.technicalContext ?? {})) {
+    if (!record || typeof record !== 'object') continue;
+    evidence.push({
+      kind: 'technicalContext',
+      ref: text(record.revision?.key ?? record.revision?.sha ?? record.revision) || '-',
+      detail: `${phase}: ${asArray(record.commands).length} commands`,
+    });
+  }
+  for (let run of asArray(card.runs).map(rawRun)) {
+    if (!run.readOnlyCheck?.before) continue;
+    evidence.push({
+      kind: 'readOnlyCheck',
+      ref: text(run.readOnlyCheck.after ?? run.readOnlyCheck.before),
+      detail: `${runStage(run) ?? 'run'} ${run.id ?? '-'}: ${READ_ONLY_CHECK_STATES[run.readOnlyCheck.changed] ?? 'pending'}`,
+    });
+  }
+  let audit = metadata.independentAudit;
+  if (audit) {
+    evidence.push({
+      kind: 'audit',
+      ref: text(audit.artifactRevision) || '-',
+      detail: `${audit.status ?? '?'}, scope ${audit.scopeRevision ?? '?'}`,
+    });
+  }
+  let tracker = metadata.tracker;
+  if (tracker?.taskId) {
+    evidence.push({
+      kind: 'tracker',
+      ref: `${tracker.taskId}@${tracker.revision ?? '?'}`,
+      detail: tracker.sourceId ? `${tracker.sourceId} row ${tracker.rowKey ?? '?'}` : null,
+    });
+  }
+  return evidence;
 }

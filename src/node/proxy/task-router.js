@@ -161,6 +161,8 @@ export function runUsage(stats) {
     consultTokens: stats.consultations?.tokens,
     guardRefusals: stats.guard?.refused,
     models: stats.models,
+    subagentItems: stats.subagentItems,
+    consultationTaskIds: stats.consultations?.taskIds,
   });
 }
 

@@ -1155,7 +1155,26 @@ export function normalizeWorkflowUsage(value) {
   }
   let models = normalizeModelUsage(value.models);
   if (models) usage.models = models;
+  let subagentItems = normalizeSubagentItems(value.subagentItems);
+  if (subagentItems) usage.subagentItems = subagentItems;
+  let consultationTaskIds = textArray(value.consultationTaskIds).slice(0, USAGE_NODES_KEPT);
+  if (consultationTaskIds.length) usage.consultationTaskIds = consultationTaskIds;
   return Object.keys(usage).length ? usage : null;
+}
+
+// The execution tree nodes inside a run (Agent Pool stats): its native sub-agents and the consultations
+// it started, at most USAGE_NODES_KEPT of each.
+const USAGE_NODES_KEPT = 20;
+
+function normalizeSubagentItems(value) {
+  if (!Array.isArray(value)) return null;
+  let items = value.filter(item => textOrNull(item?.id)).slice(0, USAGE_NODES_KEPT).map(item => ({
+    id: textOrNull(item.id),
+    type: textOrNull(item.type),
+    description: textOrNull(item.description),
+    tokens: nonNegativeIntOrNull(item.tokens),
+  }));
+  return items.length ? items : null;
 }
 
 /**
