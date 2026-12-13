@@ -15,6 +15,7 @@ import { validateProjectsRoot } from './project-root-routes.js';
 import { createClaudeDirectEnv } from '../../../../packages/agent-pool-mcp/src/runner/provider-config.js';
 import { modelPoolModels } from '../../../../packages/agent-pool-mcp/src/runner/model-pool-provider.js';
 import { readProviderSettings } from '../../../../packages/agent-pool-mcp/src/runner/provider-policy.js';
+import { readModelRouting } from '../../../../packages/agent-pool-mcp/src/runner/model-routing.js';
 
 const PROVIDER_ID_RE = /^[a-z0-9][a-z0-9._-]*$/i;
 const CLAUDE_DIRECT_IGNORED_ENV_KEYS = [
@@ -193,6 +194,19 @@ export function getProviderAuthStatus(options = {}) {
   };
 }
 
+/**
+ * The model ids the routing policy assigns to each provider's tiers, so model pickers offer the models the
+ * board actually routes to instead of a hardcoded list.
+ * @param {{ models?: Record<string, Record<string, string>> }} policy
+ * @returns {Record<string, string[]>}
+ */
+export function policyModelIds(policy) {
+  return Object.fromEntries(Object.entries(policy?.models ?? {}).map(([provider, byTier]) => [
+    provider,
+    [...new Set(Object.values(byTier ?? {}).filter(model => typeof model === 'string' && model))],
+  ]));
+}
+
 export function createSettingsRoutes(ctx = {}) {
   let providerAuthStatusReader = ctx.getProviderAuthStatus || getProviderAuthStatus;
   let claudeAuthLoginStarter = ctx.startClaudeAuthLogin || startClaudeAuthLogin;
@@ -260,6 +274,7 @@ export function createSettingsRoutes(ctx = {}) {
         codexModels,
         codexDiscovery: getCodexDiscoveryStatus(),
         defaultModels: getDefaultProviderModels(),
+        policyModels: policyModelIds(readModelRouting()),
         providerAuth: providerAuthStatusReader(),
         providers: readProviderSettings(),
       });
@@ -330,6 +345,7 @@ export function createSettingsRoutes(ctx = {}) {
         codexDiscovery: getCodexDiscoveryStatus(),
         errors,
         defaultModels: getDefaultProviderModels(),
+        policyModels: policyModelIds(readModelRouting()),
         providerAuth: providerAuthStatusReader(),
         providers: readProviderSettings(),
       });

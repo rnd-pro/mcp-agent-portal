@@ -17,12 +17,6 @@ import {
 const PROVIDERS = ['codex', 'claude', 'opencode', 'antigravity'];
 const DEFAULT_CHAT_AGENT = 'orchestrator';
 const APPROVAL_MODES = ['yolo', 'auto_edit', 'plan'];
-const DEFAULT_MODELS = {
-  codex: ['default'],
-  claude: ['default', 'fable', 'opus', 'sonnet', 'haiku', 'claude-fable-5', 'claude-opus-4-8', 'claude-sonnet-4-6', 'claude-haiku-4-5'],
-  opencode: ['default', 'deepseek/deepseek-v4-pro', 'deepseek/deepseek-v4-flash'],
-  antigravity: ['default', 'Gemini 3.5 Flash (Medium)', 'Gemini 3.5 Flash (High)', 'Gemini 3.1 Pro (Low)', 'Gemini 3.1 Pro (High)'],
-};
 
 function makeElement(tagName, className = '', text = '') {
   let node = document.createElement(tagName);
@@ -63,6 +57,7 @@ export class GroupManager extends Symbiote {
 
   _modelsByProvider = {};
   _defaultModelsByProvider = {};
+  _policyModelsByProvider = {};
   _dragProfile = null;
   _dragAgent = null;
   _pendingDeleteGroup = null;
@@ -95,6 +90,7 @@ export class GroupManager extends Symbiote {
       this._providers = offeredProviders(PROVIDERS, modelsInfo.providers);
       this._modelsByProvider = modelsInfo.userModels || {};
       this._defaultModelsByProvider = modelsInfo.defaultModels || {};
+      this._policyModelsByProvider = modelsInfo.policyModels || {};
       this._codexModelsMetadata = modelsInfo.codexModels || [];
       this._codexDiscovery = modelsInfo.codexDiscovery || null;
       this.$.groups = cloneLoadedGroups(groups);
@@ -115,7 +111,7 @@ export class GroupManager extends Symbiote {
     return providerModelIds({
       provider,
       apiDefaults: this._defaultModelsByProvider[provider] || [],
-      fallbackDefaults: DEFAULT_MODELS[provider] || ['default'],
+      policyModels: this._policyModelsByProvider[provider] || [],
       userModels: this._modelsByProvider[provider] || [],
       codexModels: this._codexModelsMetadata || [],
     });
