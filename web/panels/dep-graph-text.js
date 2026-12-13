@@ -17,3 +17,14 @@ export function getGraphInfoText() {
     lines: tPortal('graph.info.lines'),
   };
 }
+
+const GRAPH_STAT_KEYS = ['files', 'fn', 'cls', 'visible', 'edges', 'vias'];
+
+/** Labels of the graph stats: project totals and what the current view shows. */
+export function getGraphStatLabels() {
+  let labels = {};
+  for (let key of GRAPH_STAT_KEYS) {
+    labels[key] = tPortal(`graph.stats.${key}`);
+  }
+  return labels;
+}

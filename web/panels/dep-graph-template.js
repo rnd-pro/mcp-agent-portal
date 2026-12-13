@@ -51,6 +51,14 @@ export default `
       <span class="material-symbols-outlined">adjust</span>
       VIAS
     </sn-button>
+    <sn-button
+      class="graph-explorer-btn graph-explorer-structured-only"
+      data-action="edge-filter"
+      title="${tPortal('text.showSelectionEdgesOnly')}"
+    >
+      <span class="material-symbols-outlined">share</span>
+      EDGES
+    </sn-button>
     <div class="graph-explorer-toolbar-sep"></div>
     <sn-button class="graph-explorer-btn" data-action="view-mode" title="${tPortal('text.toggleGraphView')}">
       <span class="material-symbols-outlined">account_tree</span>
@@ -96,7 +104,7 @@ export default `
     </form>
   </dialog>
   <sn-loading-overlay slot="overlay" ref="loader"></sn-loading-overlay>
-  <node-canvas slot="canvas" connection-engine="canvas"></node-canvas>
+  <node-canvas slot="canvas" connection-engine="canvas" label-min-px="11.5" dependency-focus></node-canvas>
   <canvas-graph slot="canvas"></canvas-graph>
   <div slot="stats" class="graph-explorer-stats pcb-stats"></div>
   </graph-explorer-shell>
