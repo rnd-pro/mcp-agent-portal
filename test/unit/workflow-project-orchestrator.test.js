@@ -196,6 +196,45 @@ describe('project orchestrator sessions', () => {
     assert.equal(service.getCard('task').columnId, 'quality-audit');
   });
 
+  it('skips the planning turn of a low complexity card: no model call, its task is the plan in the execute stage', async () => {
+    readyCard('small', { complexity: 'low', acceptanceCriteria: ['The flag is renamed'] });
+    let skipped = await service.orchestrateWorkItem({ cardId: 'small', force: true });
+    assert.equal(skipped.planningSkipped, true);
+    assert.equal(skipped.run, null);
+    assert.equal(pool.calls.length, 0, 'no planning call');
+    assert.equal(registry().length, 0, 'no orchestrator session for a card that needs no plan');
+    let card = service.getCard('small');
+    assert.equal(card.columnId, 'in-progress');
+    assert.equal(card.lifecycle, 'queued');
+    assert.equal(card.metadata.plan.source, 'deterministic');
+    assert.match(card.metadata.plan.text, /The flag is renamed/);
+    let transition = Object.values(sg.get('workflowTransitions') || {}).find(event => event.cardId === 'small' && event.toColumnId === 'in-progress');
+    assert.equal(transition.sideEffects[0].type, 'planning_skipped');
+    assert.equal(transition.sideEffects[0].modelCall, false);
+
+    await service.drainWorkflowQueue(board.id, {});
+    assert.equal(pool.calls.length, 1);
+    assert.equal(pool.calls[0].stage, 'execute');
+    assert.match(pool.calls[0].prompt, /The flag is renamed/);
+  });
+
+  it('skips the planning turn of an admitted low complexity card and queues it for the execute stage', async () => {
+    readyCard('queued-small', { complexity: 'low' });
+    readyCard('normal');
+    service.enqueueWorkItem(board, service.getCard('queued-small'));
+    service.enqueueWorkItem(board, service.getCard('normal'));
+    let drain = await service.drainWorkflowQueue(board.id, {});
+    assert.equal(pool.calls.filter(call => call.stage === 'orchestrate').length, 1, 'only the normal card plans');
+    let card = service.getCard('queued-small');
+    assert.equal(card.columnId, 'in-progress');
+    assert.equal(card.metadata.plan.source, 'deterministic');
+    assert.ok(drain.admitted.some(item => item.cardId === 'normal'));
+    let entries = service.listQueueEntries(board.id).filter(item => item.cardId === 'queued-small');
+    assert.equal(entries.length <= 1, true, 'one live queue entry at most');
+    await service.drainWorkflowQueue(board.id, {});
+    assert.ok(pool.calls.some(call => call.stage === 'execute' && call.prompt.includes('Card queued-small')));
+  });
+
   it('keeps the session on a tier change or an escalation and records the turn model', async () => {
     readyCard('rework', { complexity: 'high' });
     await service.orchestrateWorkItem({ cardId: 'rework', force: true });

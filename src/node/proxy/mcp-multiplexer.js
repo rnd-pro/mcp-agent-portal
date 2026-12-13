@@ -30,6 +30,7 @@ import {
   parseTaskStateResult,
 } from './orchestration-development-map.js';
 import { DEFAULT_WORKFLOW_BOARD_ID } from '../../iso/workflow-board.js';
+import { chatDelegationRefusal } from './chat-delegation-limits.js';
 
 const INTERNAL_TASK_STATE_TIMEOUT_MS = 5_000;
 const TOOL_INDEX_REBUILD_TIMEOUT_MS = 10_000;
@@ -836,7 +837,19 @@ export class MCPMultiplexer {
           let parentMeta = sg.get(`chats/${args.parentChatId}`);
           if (parentMeta) projectId = parentMeta.projectId || null;
         }
-        
+        let limitRefusal = chatDelegationRefusal(sg, {
+          parentChatId: args.parentChatId || null,
+          chatId: null,
+          projectId,
+        });
+        if (limitRefusal) {
+          this.sendToIde({
+            jsonrpc: '2.0',
+            id: msg.id,
+            result: jsonTextResult({ ok: false, error: limitRefusal.message, refusal: limitRefusal }, { isError: true }),
+          });
+          return;
+        }
         let resourceGroup = normalizeResourceGroup(args.resource_group);
         let chat = sg.createChat({
           name: args.name,

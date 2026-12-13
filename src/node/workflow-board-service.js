@@ -70,6 +70,8 @@ import { getStateGraph } from './state-graph.js';
 import { getTeamMemoryRoot } from '../../packages/agent-pool-mcp/src/runtime/paths.js';
 import { classifyAdmissionRefusal, isHostWideRefusal } from './admission-refusal.js';
 import { isDeterministicStage, workItemRoutingArgs } from './workflow-model-routing.js';
+import { boardDelegationLimits, deterministicPlan, recordedSpend, rootConvergenceLimits, skipsPlanning } from './workflow-delegation.js';
+import { technicalContextSummary } from './project-graph/technical-findings.js';
 import {
   cardProjectOrchestrator,
   cardRoutingRefusals,
@@ -1793,12 +1795,27 @@ export function createWorkflowBoardService(opts = {}) {
   // against the board's optional automation.rootConvergence override. Returns the boardBudgetAvailable
   // shape so the candidate gate reads the same at every ceiling; a breach names the breached dimensions
   // and the root so the daemon sweep can route that root to a terminal with an attributable reason.
+  // Each limit is the lower of the board's rootConvergence and the resource policy's delegation limits,
+  // and the policy's maxSpendUsd bounds the recorded cost of the root's runs (checked before admission;
+  // a running run is not stopped).
   function perRootConvergenceAvailable(board, card) {
     let index = rootIndex(board.id);
     let root = index.rootKeyOf(card);
     let counts = perRootConvergenceCounts(board, root, index);
-    let override = normalizeWorkflowBoardAutomation(board.automation).rootConvergence;
+    let limits = boardDelegationLimits(card.projectId);
+    let override = rootConvergenceLimits(board.automation?.rootConvergence ?? board.automation?.root_convergence, limits);
     let result = evaluateRootConvergence(counts, override);
+    if (limits.maxSpendUsd !== null) {
+      let spend = recordedSpend(index.runsByRoot.get(root) ?? []);
+      counts.spendUsd = spend.costUsd;
+      if (spend.costUsd >= limits.maxSpendUsd) {
+        result = {
+          ...result,
+          ok: false,
+          breaches: [...result.breaches, { dimension: 'spendUsd', limit: limits.maxSpendUsd, spent: spend.costUsd }],
+        };
+      }
+    }
     if (result.ok) return { ok: true, root, limits: result.limits, counts, breaches: [] };
     return {
       ok: false,
@@ -1813,6 +1830,7 @@ export function createWorkflowBoardService(opts = {}) {
   function formatRootConvergenceBreaches(breaches = []) {
     return breaches
       .map((breach) => {
+        if (breach.dimension === 'spendUsd') return `spend $${breach.spent.toFixed(4)}/$${breach.limit}`;
         let label = breach.dimension === 'runCount' ? 'runs' : breach.dimension;
         return `${label} ${breach.spent}/${breach.limit}`;
       })
@@ -4250,6 +4268,7 @@ export function createWorkflowBoardService(opts = {}) {
     if (!liveLease || liveLease.owner !== lease.owner || Number(liveLease.leaseEpoch) !== lease.leaseEpoch) {
       return { admissionId: entry.admissionId, cardId: card.id, displaced: true, reason: 'admission_lease_displaced' };
     }
+    if (orchestrateResult?.planningSkipped) return settleSkippedPlanning(board, card, entry, principal, orchestrateResult);
 
     // F-SCH-1: a grant is the run being durably running OR an idempotent existing ACTIVE run.
     // orchestrateWorkItem returns `{ ok, idempotent:true, run }` when activeRunForCard finds an
@@ -8733,6 +8752,12 @@ export function createWorkflowBoardService(opts = {}) {
       source: WORKFLOW_SOURCE,
       stateGraph,
       orchestration,
+      // The card's earlier findings are reused while its checkout and scope are unchanged; the check
+      // phase compares the card's worktree with the commit it was cut from.
+      technicalContext: {
+        previous: asObject(card.metadata?.technicalContext),
+        baseRef: textOrNull(worktree?.baseSha ?? cardWorktree(card)?.baseSha),
+      },
     });
     // A run whose mandatory context cannot be resolved or exceeds the budget is refused before Agent Pool
     // is called; the card parks with the reason.
@@ -8795,6 +8820,7 @@ export function createWorkflowBoardService(opts = {}) {
       goalId,
       routing: result?.structuredContent?.routing ?? null,
       preparation: prepared.preparation ?? null,
+      technicalContext: prepared.technicalContext ?? null,
       projectOrchestrator: projectSession?.record.key ?? null,
     };
   }
@@ -8900,6 +8926,107 @@ export function createWorkflowBoardService(opts = {}) {
     };
   }
 
+  // The admitted card skipped its planning turn and moved to the execute stage: no slot was taken, so
+  // the admission entry is dropped and the card waits in the execute stage's queue.
+  function settleSkippedPlanning(board, card, entry, principal, orchestrateResult) {
+    let movedCard = stateGraph.get(`workflowCards/${card.id}`) ?? card;
+    let idleCard = normalizeWorkflowCardInput({
+      ...clone(movedCard),
+      lifecycle: 'idle',
+      version: movedCard.version + 1,
+      updatedAt: now(),
+      updatedBy: principal.label,
+    }, {
+      id: card.id,
+      actor: principal.label,
+      now: now(),
+      version: movedCard.version + 1,
+      createdAt: movedCard.createdAt,
+      updatedAt: now(),
+    });
+    stateGraph.commitCAS(
+      `workflowQueueEpoch/${board.id}`,
+      readQueueEpoch(board.id),
+      [
+        { op: 'set', path: `workflowCards/${card.id}`, value: idleCard },
+        { op: 'delete', path: `workflowQueueEntries/${entry.admissionId}` },
+        { op: 'delete', path: `workflowAdmissions/${entry.admissionId}` },
+      ],
+      sourceForPrincipal(principal),
+      { durable: true },
+    );
+    let enqueued = enqueueWorkItem(board, clone(idleCard));
+    return {
+      admissionId: entry.admissionId,
+      cardId: card.id,
+      planningSkipped: true,
+      requeued: enqueued.ok ? enqueued.entry.admissionId : null,
+      result: orchestrateResult,
+    };
+  }
+
+  // Hand a card that skips planning to the execute stage with its deterministic plan, or null when the
+  // board has no execute stage (the card then runs its planning turn). An admission in progress settles
+  // its own queue entry and re-queues the card (settleSkippedPlanning).
+  function skipPlanningTurn(board, card, principal, { admitting = false } = {}) {
+    let executeColumnId = columnIdByAction(board, 'execute');
+    if (!executeColumnId) return null;
+    let ts = now();
+    let plan = deterministicPlan(card, ts);
+    let planned = normalizeWorkflowCardInput({
+      ...card,
+      columnId: executeColumnId,
+      metadata: {
+        ...asObject(card.metadata),
+        plan,
+      },
+      version: card.version + 1,
+      updatedAt: ts,
+      updatedBy: principal.label,
+    }, {
+      id: card.id,
+      actor: principal.label,
+      now: ts,
+      version: card.version + 1,
+      createdAt: card.createdAt,
+      updatedAt: ts,
+    });
+    let eventId = nextId(makeId, 'transition');
+    let sideEffect = {
+      type: 'planning_skipped',
+      complexity: card.complexity,
+      reason: plan.reason,
+      modelCall: false,
+    };
+    let event = normalizeWorkflowTransitionEvent({
+      id: eventId,
+      eventType: 'transition',
+      boardId: board.id,
+      cardId: card.id,
+      fromColumnId: card.columnId,
+      toColumnId: executeColumnId,
+      actor: principal.label,
+      mode: 'auto',
+      reason: plan.reason,
+      status: 'accepted',
+      cardVersion: card.version,
+      sideEffects: [sideEffect],
+    }, { id: eventId, now: ts });
+    stateGraph.commit([
+      { op: 'set', path: `workflowCards/${card.id}`, value: planned },
+      { op: 'set', path: `workflowTransitions/${event.id}`, value: event },
+    ], sourceForPrincipal(principal));
+    let enqueued = admitting ? null : enqueueWorkItem(board, clone(planned));
+    return {
+      ok: true,
+      card: getCard(card.id),
+      run: null,
+      planningSkipped: true,
+      queueEntry: enqueued?.ok ? enqueued.entry : null,
+      sideEffects: [sideEffect],
+    };
+  }
+
   async function orchestrateWorkItem(args = {}, context = {}) {
     let principal = resolvePrincipal(context);
     let cardId = normalizeCardId(args);
@@ -8984,6 +9111,13 @@ export function createWorkflowBoardService(opts = {}) {
         sideEffects: [],
       };
     }
+    // A card whose complexity the policy routes straight to execution needs no planning turn: its task is
+    // the plan, made without a model, and the card waits in the execute stage's queue.
+    if (stageAction === 'orchestrate' && isOrchestratorAgent(stageAgent) && args.delegate !== false
+      && skipsPlanning(card, boardDelegationLimits(card.projectId))) {
+      let skipped = skipPlanningTurn(board, card, principal, { admitting: Boolean(args.admission_id) });
+      if (skipped) return skipped;
+    }
     let ts = now();
     let runId = textOrNull(effectiveArgs.runId ?? effectiveArgs.run_id) ?? nextId(makeId, 'run');
     let lease = ensureLease(card, effectiveArgs, runId, actor, ts);
@@ -9045,6 +9179,7 @@ export function createWorkflowBoardService(opts = {}) {
       taskIds,
       routing: routeRefusal ?? delegated.routing ?? run.routing,
       preparation: delegated.preparation ?? run.preparation,
+      technicalContext: technicalContextSummary(delegated.technicalContext) ?? run.technicalContext,
       projectOrchestrator: delegated.projectOrchestrator ?? null,
     }, { id: run.id, now: ts, updatedAt: now() });
     let nextColumnId = delegated.ok && stageAction === 'orchestrate'
@@ -9081,6 +9216,12 @@ export function createWorkflowBoardService(opts = {}) {
         executedBy: nextExecutedBy,
         ...(nextExecutedByAgents.length ? { executedByAgents: nextExecutedByAgents } : {}),
         ...(normalizedSubscription ? { subscription: normalizedSubscription } : {}),
+        ...(delegated.technicalContext ? {
+          technicalContext: {
+            ...asObject(card.metadata?.technicalContext),
+            [delegated.technicalContext.phase]: delegated.technicalContext,
+          },
+        } : {}),
       },
       entityRefs: {
         ...card.entityRefs,
@@ -9737,7 +9878,8 @@ export function createWorkflowBoardService(opts = {}) {
     let projectId = textOrNull(args.projectId ?? args.project_id);
     let currentNow = now();
     let maxAttempts = Number(args.maxAttempts ?? args.max_attempts);
-    if (!Number.isFinite(maxAttempts) || maxAttempts < 1) maxAttempts = DEFAULT_ESCALATION_MAX_ATTEMPTS;
+    // The resource policy's delegation.maxRetries, unless the caller passes its own.
+    if (!Number.isFinite(maxAttempts) || maxAttempts < 1) maxAttempts = boardDelegationLimits(projectId).maxRetries ?? DEFAULT_ESCALATION_MAX_ATTEMPTS;
     let reengaged = [];
     // No board-fabricated human escalations survive here (asking a person is the orchestrator's decision);
     // the loop-safety backstop now retires a terminally-stuck card to the reject terminal instead.

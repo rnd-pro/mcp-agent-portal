@@ -1795,6 +1795,9 @@ export function normalizeWorkflowRunInput(input = {}, opts = {}) {
     // How the run's context was prepared (team-memory/run-preparation.js): role, Team Memory revisions,
     // mandatory and selected skills, access check and preparation cost.
     preparation: normalizeRunPreparation(input.preparation),
+    // The Project Graph technical context step of the run (project-graph/technical-findings.js summary):
+    // phase, revision, commands and findings counts, or null when the stage has none.
+    technicalContext: input.technicalContext && typeof input.technicalContext === 'object' ? { ...input.technicalContext } : null,
   };
 }
 

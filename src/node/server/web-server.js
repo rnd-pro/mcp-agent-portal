@@ -35,6 +35,7 @@ import { createServerDemoMode } from './demo-mode.js';
 import { createRequestGuard } from './request-origin.js';
 import { AGENT_ROUTE_META } from '../google-workspace/agent-servers.js';
 import { callerRoute } from '../google-workspace/agent-scope.js';
+import { chatDelegationRefusal } from '../proxy/chat-delegation-limits.js';
 
 let __dirname = path.dirname(fileURLToPath(import.meta.url));
 let ROOT_DIR = path.join(__dirname, '..', '..', '..');
@@ -619,6 +620,12 @@ async function _routePortalToolCall(proxyManager, toolName, args = {}, options =
       let parentMeta = sg.get(`chats/${args.parentChatId}`);
       if (parentMeta) projectId = parentMeta.projectId || null;
     }
+    let limitRefusal = chatDelegationRefusal(sg, {
+      parentChatId: args.parentChatId || null,
+      chatId: null,
+      projectId,
+    });
+    if (limitRefusal) return jsonTextResult({ ok: false, error: limitRefusal.message, refusal: limitRefusal }, { isError: true });
     let resourceGroup = args.resource_group || null;
     let chat = sg.createChat({
       name: args.name,

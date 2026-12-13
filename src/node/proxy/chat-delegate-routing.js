@@ -1,4 +1,3 @@
-import path from 'node:path';
 import {
   formatChatGoalIntentPromptBlock,
   formatChatGoalPromptBlock,
@@ -13,9 +12,10 @@ import { prepareDelegationContext, recordPreparation } from '../team-memory/dele
 import { withTurnTrigger } from '../team-memory/run-preparation.js';
 import { resolveRoute } from '../resource-policy/resolve-route.js';
 import { prepareOrchestratorTurn } from '../orchestration/turn-context.js';
+import { delegationTechnicalContext } from '../project-graph/delegation-step.js';
+import { chatDelegationRefusal } from './chat-delegation-limits.js';
 
 export { DEFAULT_CHAT_AGENT, resolveChatCreationAgent };
-const FOCUS_GRAPH_SYMBOL_LIMIT = 8;
 
 export function isDelegateTool(toolName = '') {
   return toolName === 'delegate_task'
@@ -32,11 +32,6 @@ function normalizeFiles(files) {
 export function normalizeResourceGroup(value) {
   let normalized = String(value ?? '').trim();
   return normalized && normalized !== 'none' ? normalized : null;
-}
-
-function normalizeRelFile(cwd, file) {
-  let rel = path.isAbsolute(file) ? path.relative(cwd, file) : file;
-  return rel.replaceAll(path.sep, '/');
 }
 
 function chatTitleFromPrompt(prompt = '') {
@@ -105,103 +100,6 @@ function resolveGoalQueueMessages(goal, queueArgs = {}) {
   });
 }
 
-function parseToolJson(result) {
-  let text = result?.content?.find?.(item => item?.type === 'text')?.text
-    || result?.content?.[0]?.text
-    || null;
-  if (!text || typeof text !== 'string') return null;
-  try {
-    return JSON.parse(text);
-  } catch {
-    return null;
-  }
-}
-
-async function callProjectGraphTool(proxyManager, name, args = {}) {
-  if (typeof proxyManager?.requestFromChild !== 'function') return null;
-  let result = await proxyManager.requestFromChild('project-graph', 'tools/call', {
-    name,
-    arguments: args,
-  });
-  return parseToolJson(result);
-}
-
-function collectFocusSymbols(skeleton = {}, files = []) {
-  let focusFiles = new Set(files);
-  let symbols = [];
-  let seen = new Set();
-  for (let [id, node] of Object.entries(skeleton.n || {})) {
-    if (!focusFiles.has(node?.f)) continue;
-    seen.add(id);
-    symbols.push({
-      id,
-      name: skeleton.L?.[id] || id,
-      type: 'C',
-      file: node.f,
-      line: node.l || null,
-      methods: node.m || [],
-      properties: node.$ || 0,
-    });
-  }
-  for (let [id, web] of Object.entries(skeleton.W || {})) {
-    if (seen.has(id)) continue;
-    let webFiles = [web.file, web.template, web.style].filter(Boolean);
-    if (!webFiles.some(file => focusFiles.has(file))) continue;
-    let node = skeleton.n?.[id] || {};
-    seen.add(id);
-    symbols.push({
-      id,
-      name: skeleton.L?.[id] || id,
-      type: 'C',
-      file: node.f || web.file || null,
-      line: node.l || null,
-      methods: node.m || [],
-      properties: node.$ || 0,
-      web: true,
-    });
-  }
-  for (let [file, ids] of Object.entries(skeleton.X || {})) {
-    if (!focusFiles.has(file)) continue;
-    for (let id of ids || []) {
-      if (seen.has(id)) continue;
-      seen.add(id);
-      symbols.push({
-        id,
-        name: skeleton.L?.[id] || id,
-        type: 'F',
-        file,
-      });
-    }
-  }
-  return symbols.slice(0, FOCUS_GRAPH_SYMBOL_LIMIT);
-}
-
-function collectFocusWeb(skeleton = {}, files = [], symbols = []) {
-  let focusFiles = new Set(files);
-  let symbolIds = new Set(symbols.map(symbol => symbol.id));
-  let web = [];
-  for (let [id, item] of Object.entries(skeleton.W || {})) {
-    let webFiles = [item.file, item.template, item.style].filter(Boolean);
-    if (!symbolIds.has(id) && !webFiles.some(file => focusFiles.has(file))) continue;
-    web.push({
-      symbol: id,
-      name: skeleton.L?.[id] || id,
-      ...item,
-    });
-  }
-  return web.slice(0, FOCUS_GRAPH_SYMBOL_LIMIT);
-}
-
-function collectFocusImports(skeleton = {}, files = []) {
-  let imports = skeleton.I || {};
-  return files
-    .filter(file => Array.isArray(imports[file]))
-    .map(file => ({
-      file,
-      sources: imports[file].map(item => item?.s || item).filter(Boolean),
-    }));
-}
-
 function inferDelegationPolicy(args = {}, context = {}) {
   let approvalMode = args.approval_mode || null;
   let resourceGroup = normalizeResourceGroup(args.resource_group);
@@ -224,42 +122,6 @@ function inferDelegationPolicy(args = {}, context = {}) {
     resourceGroup,
     routingOverride: Boolean(context.hasRoutingOverride),
     sessionInherited: Boolean(args.session_id && !context.hasRoutingOverride),
-  };
-}
-
-async function buildProjectGraphFocus(proxyManager, cwd, files = []) {
-  if (!files.length || !cwd) return null;
-  let skeleton = await callProjectGraphTool(proxyManager, 'get_skeleton', { path: cwd });
-  if (!skeleton || typeof skeleton !== 'object') return null;
-
-  let relFiles = files.map(file => normalizeRelFile(cwd, file));
-  let symbols = collectFocusSymbols(skeleton, relFiles);
-  let web = collectFocusWeb(skeleton, relFiles, symbols);
-  let dependencies = [];
-  for (let symbol of symbols) {
-    let deps = await callProjectGraphTool(proxyManager, 'navigate', {
-      action: 'deps',
-      symbol: symbol.id,
-      path: cwd,
-    });
-    if (!deps || deps.error) continue;
-    dependencies.push({
-      symbol: symbol.id,
-      imports: deps.imports || [],
-      usedBy: deps.usedBy || [],
-      calls: deps.calls || [],
-      files: deps.files || [],
-      elements: deps.elements || [],
-      web: deps.web || null,
-    });
-  }
-
-  return {
-    files: relFiles,
-    symbols,
-    imports: collectFocusImports(skeleton, relFiles),
-    web,
-    dependencies,
   };
 }
 
@@ -300,6 +162,29 @@ function promptWithChatGoal(prompt, chat, sg, chatId, queueArgs = {}) {
  * @param {object|null} [options.workspace] the google-workspace plugin service (default: the running one)
  * @returns {Promise<{ args: object, chatId: string|null, parentChatId: string|null, createdChat: object|null, preparation: object }>}
  */
+// A delegation the limits refuse: no chat is created and Agent Pool refuses the refused route on launch.
+function refusedDelegation(next, refusal, { explicitChatId, parentChatId }) {
+  next.route = {
+    refused: true,
+    deterministic: false,
+    provider: null,
+    model: null,
+    tier: null,
+    stage: next.stage ?? null,
+    source: 'policy',
+    kind: 'delegation_limit',
+    reason: refusal.reason,
+    message: refusal.message,
+    limit: refusal.limit,
+    value: refusal.value,
+    resolvedBy: 'portal',
+  };
+  delete next.project_id;
+  delete next.chatId;
+  delete next.parentChatId;
+  return { args: next, chatId: explicitChatId, parentChatId, createdChat: null, delegationRefusal: refusal };
+}
+
 export async function prepareDelegateTaskCall(proxyManager, toolName, args = {}, options = {}) {
   let next = { ...(args || {}) };
   if (!isDelegateTool(toolName)) {
@@ -329,6 +214,12 @@ export async function prepareDelegateTaskCall(proxyManager, toolName, args = {},
   let contextChatId = explicitChatId;
   let contextChat = explicitChatId ? sg.getChat(explicitChatId) : null;
   let isChildDelegation = Boolean(parentChatId && !explicitChatId);
+  let limitRefusal = chatDelegationRefusal(sg, {
+    parentChatId,
+    chatId: explicitChatId,
+    projectId: next.project_id ?? (parentChatId ? sg.getChat(parentChatId)?.projectId : null) ?? null,
+  });
+  if (limitRefusal) return refusedDelegation(next, limitRefusal, { explicitChatId, parentChatId });
 
   if (isChildDelegation) {
     let parentChat = sg.getChat(parentChatId) || sg.get(`chats/${parentChatId}`) || null;
@@ -408,18 +299,16 @@ export async function prepareDelegateTaskCall(proxyManager, toolName, args = {},
     next.prompt = promptWithChatGoal(next.prompt, contextChat, sg, contextChatId, queueArgs);
   }
   let files = normalizeFiles(next.files);
-  if (files.length) {
-    next.files = files;
-    if (next.context_mode !== 'off' && !next.focus_graph && !next.focusGraph) {
-      try {
-        let focusGraph = await buildProjectGraphFocus(proxyManager, next.cwd, files);
-        if (focusGraph) next.focus_graph = focusGraph;
-      } catch {
-        delete next.focus_graph;
-      }
-    }
-  } else {
-    delete next.files;
+  if (files.length) next.files = files;
+  else delete next.files;
+  // Project Graph findings for the checkout at its working revision (model-free); a caller's own
+  // focus_graph is kept as it is.
+  let technicalContext = null;
+  if (!next.focus_graph && !next.focusGraph) {
+    let step = await delegationTechnicalContext(next, options.technicalContext);
+    technicalContext = step.record;
+    next.prompt = step.prompt;
+    if (step.focusGraph) next.focus_graph = step.focusGraph;
   }
 
   delete next.chatId;
@@ -485,7 +374,7 @@ export async function prepareDelegateTaskCall(proxyManager, toolName, args = {},
     chatApprovalMode: contextChat?.approval_mode || null,
     hasRoutingOverride,
   });
-  return { args: next, chatId: next.chat_id || contextChatId || null, parentChatId, createdChat, delegationPolicy, turnContext, preparation };
+  return { args: next, chatId: next.chat_id || contextChatId || null, parentChatId, createdChat, delegationPolicy, turnContext, preparation, technicalContext };
 }
 
 const RG_NOT_FOUND_RE = /❌\s+Resource group\s+`([^`]+)`\s+not found\./;

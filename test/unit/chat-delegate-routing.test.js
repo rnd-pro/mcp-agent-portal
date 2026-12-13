@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -262,8 +263,28 @@ describe('chat delegate routing', () => {
     assert.equal(prepared.args.session_id, undefined);
   });
 
-  it('adds compact project graph focus context from files hints', async () => {
+  it('adds Project Graph findings of the checkout at its revision from files hints, without the hub or a model', async () => {
     let projectPath = path.join(tmpDir, 'project');
+    fs.mkdirSync(path.join(projectPath, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(projectPath, 'src/demo.js'), [
+      'export class DemoRoute {',
+      '  handleFocus() {',
+      '    return renderRoute(this);',
+      '  }',
+      '}',
+      '',
+      'export function renderRoute(route) {',
+      '  return String(route);',
+      '}',
+      '',
+    ].join('\n'));
+    let git = (...args) => execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', ...args], {
+      cwd: projectPath,
+      encoding: 'utf8',
+    }).trim();
+    git('init', '-q');
+    git('add', '.');
+    git('commit', '-q', '-m', 'base');
     let project = sg.addProject({ path: projectPath, name: 'Project' });
     let chat = sg.createChat({
       name: 'Main',
@@ -271,67 +292,9 @@ describe('chat delegate routing', () => {
       agent: 'backend-engineer',
     }, 'test');
     let calls = [];
-    proxyManager.requestFromChild = async (server, method, payload) => {
-      calls.push({ server, method, payload });
-      if (payload.name === 'get_skeleton') {
-        return {
-          content: [{
-            type: 'text',
-            text: JSON.stringify({
-              L: {
-                DR: 'DemoRoute',
-                HF: 'handleFocus',
-                OR: 'OtherRoute',
-              },
-              n: {
-                DR: { f: 'src/demo.js', l: 12, m: ['HF'] },
-                OR: { f: 'src/other.js', l: 8, m: [] },
-              },
-              X: {
-                'src/demo.js': ['HF'],
-              },
-              I: {
-                'src/demo.js': [{ s: 'node:path' }, { s: './service.js' }],
-              },
-              W: {
-                DR: {
-                  tag: 'demo-route',
-                  file: 'src/demo.js',
-                  template: 'src/demo.tpl.js',
-                  style: 'src/demo.css.js',
-                  children: ['child-card'],
-                  events: ['click'],
-                  dispatches: ['route-ready'],
-                  subscriptions: ['route/items'],
-                  bindings: ['onclick:onRouteClick'],
-                  tokens: ['--sn-sys-on-surface'],
-                },
-              },
-            }),
-          }],
-        };
-      }
-      if (payload.name === 'navigate' && payload.arguments.action === 'deps') {
-        return {
-          content: [{
-            type: 'text',
-            text: JSON.stringify({
-              symbol: payload.arguments.symbol,
-              imports: ['node:path'],
-              usedBy: ['App'],
-              calls: ['Svc.handle'],
-              files: ['src/demo.tpl.js', 'src/demo.css.js'],
-              elements: ['CC'],
-              web: {
-                tag: 'demo-route',
-                template: 'src/demo.tpl.js',
-                style: 'src/demo.css.js',
-              },
-            }),
-          }],
-        };
-      }
-      throw new Error(`Unexpected project graph call: ${payload.name}`);
+    proxyManager.requestFromChild = async (...args) => {
+      calls.push(args);
+      return {};
     };
 
     let prepared = await prepareDelegateTaskCall(proxyManager, 'delegate_task', {
@@ -340,38 +303,17 @@ describe('chat delegate routing', () => {
       files: [path.join(projectPath, 'src/demo.js')],
     }, { stateGraph: sg, source: 'test' });
 
+    assert.equal(calls.length, 0);
     assert.equal(prepared.args.agent_slug, 'orchestrator');
     assert.deepEqual(prepared.args.files, [path.join(projectPath, 'src/demo.js')]);
     assert.deepEqual(prepared.args.focus_graph.files, ['src/demo.js']);
-    assert.deepEqual(prepared.args.focus_graph.imports, [{
-      file: 'src/demo.js',
-      sources: ['node:path', './service.js'],
-    }]);
-    assert.deepEqual(prepared.args.focus_graph.symbols.map(symbol => symbol.id), ['DR', 'HF']);
-    assert.deepEqual(prepared.args.focus_graph.web, [{
-      symbol: 'DR',
-      name: 'DemoRoute',
-      tag: 'demo-route',
-      file: 'src/demo.js',
-      template: 'src/demo.tpl.js',
-      style: 'src/demo.css.js',
-      children: ['child-card'],
-      events: ['click'],
-      dispatches: ['route-ready'],
-      subscriptions: ['route/items'],
-      bindings: ['onclick:onRouteClick'],
-      tokens: ['--sn-sys-on-surface'],
-    }]);
-    assert.deepEqual(prepared.args.focus_graph.dependencies.map(dep => dep.symbol), ['DR', 'HF']);
-    assert.deepEqual(prepared.args.focus_graph.dependencies[0].files, ['src/demo.tpl.js', 'src/demo.css.js']);
-    assert.deepEqual(prepared.args.focus_graph.dependencies[0].elements, ['CC']);
-    assert.deepEqual(prepared.args.focus_graph.dependencies[0].web, {
-      tag: 'demo-route',
-      template: 'src/demo.tpl.js',
-      style: 'src/demo.css.js',
-    });
-    assert.equal(calls[0].payload.name, 'get_skeleton');
-    assert.equal(calls.filter(call => call.payload.name === 'navigate').length, 2);
+    assert.ok(prepared.args.focus_graph.symbols.some(symbol => symbol.name === 'DemoRoute'));
+    assert.ok(prepared.args.focus_graph.symbols.some(symbol => symbol.name === 'renderRoute'));
+    assert.equal(prepared.technicalContext.revision.sha, git('rev-parse', 'HEAD'));
+    assert.equal(prepared.args.focus_graph.revision, prepared.technicalContext.revision.key);
+    assert.match(prepared.args.prompt, /Technical context \(Project Graph, model-free\) at revision/);
+    assert.match(prepared.args.prompt, /consumers of renderRoute: 1/);
+    assert.equal(fs.existsSync(path.join(projectPath, 'src/.project-graph-cache.json')), false);
   });
 
   it('does not load project graph focus context when context mode is off', async () => {
