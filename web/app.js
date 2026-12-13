@@ -42,7 +42,7 @@ import "./panels/SkillManager/OpenLibraryTree.js";
 import "./panels/SkillManager/SkillManager.js";
 import "./panels/SkillManager/SkillMetadata.js";
 import "./panels/PeerReview/PeerReview.js";
-import "./components/ProjectTabs/ProjectTabs.js";
+import { readWorkspaceRoute } from "./components/ProjectTabs/ProjectTabs.js";
 import "./components/PgWorkspace/PgWorkspace.js";
 import "./components/ThemeEditorPanel/ThemeEditorPanel.js";
 import "./components/NotificationEditorPanel/NotificationEditorPanel.js";
@@ -323,6 +323,8 @@ function refreshActiveWorkspace(projectId) {
  * Handle project switch — update sidebar sections and defaults.
  * Called when ?project= param changes in URL.
  */
+let _selectionRestored = false;
+
 function handleProjectSwitch(projectId) {
   if (projectId === _currentProjectId && state.skeleton && skeletonMatchesProject(state.skeleton, projectId)) {
     activateWorkspace(projectId);
@@ -337,7 +339,8 @@ function handleProjectSwitch(projectId) {
 
   // Update dashboard state (single source of truth for other panels)
   dashState.activeProjectId = projectId;
-  persistUiValue('ui/activeProjectId', projectId || null, 'pg-active-project-id');
+  // The first route runs before the saved selection is read; persisting it then would erase that selection.
+  if (_selectionRestored) persistUiValue('ui/activeProjectId', projectId || null, 'pg-active-project-id');
 
   // Clear route and memory chat state if either points outside the active project.
   if (projectId) {
@@ -481,6 +484,8 @@ async function u() {
     if (transaction) applyRuntimeTransaction(projectId, transaction);
   });
 
+  // The first route mount below opens a default section; the restore decision uses the requested URL.
+  let requestedHash = location.hash;
   // Initial route mount must not depend on frame scheduling in embedded webviews.
   registerGlobalParam('project');
   handleRoute();
@@ -536,13 +541,22 @@ async function u() {
     let savedProjectId = readUiValue('ui/activeProjectId', 'pg-active-project-id', null);
     let route = getRoute();
     let globals = parseQuery(route.query);
-    let initialProjectId = globals.project || uiRes.activeProjectId || savedProjectId || null;
+    let savedSelection = uiRes.activeProjectId || savedProjectId || null;
+    let savedSelectionVisible = (dashState.openProjectIds || []).includes(savedSelection);
+    let initialProjectId = globals.project || (savedSelectionVisible ? savedSelection : null);
+    _selectionRestored = true;
 
-    // If no hash or default, navigate to appropriate default
-    if (!location.hash || location.hash === '#' || location.hash === '#default') {
-      let defaultSection = initialProjectId ? 'explorer' : 'dashboard';
-      let params = initialProjectId ? { project: initialProjectId } : {};
-      navigate(defaultSection, '', params);
+    // Without a requested route, restore the selected tab at its last route, or open the default section.
+    if (!requestedHash || requestedHash === '#' || requestedHash === '#default') {
+      let savedRoute = initialProjectId ? readWorkspaceRoute(initialProjectId, uiRes.workspaces?.[initialProjectId]?.routeHash) : '';
+      if (savedRoute) {
+        history.replaceState(null, '', savedRoute);
+        window.dispatchEvent(new HashChangeEvent('hashchange'));
+      } else {
+        let defaultSection = initialProjectId ? 'explorer' : 'dashboard';
+        let params = initialProjectId ? { project: initialProjectId } : {};
+        navigate(defaultSection, '', params);
+      }
     }
 
     // Listen for hash changes — unified route handler

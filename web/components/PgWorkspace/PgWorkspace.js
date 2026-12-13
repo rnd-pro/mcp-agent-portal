@@ -102,14 +102,14 @@ export class PgWorkspace extends Symbiote {
       // Activating: re-initialize sidebar sections
       this._initSections();
 
-      // Restore saved hash or navigate to default
-      if (!isFirstActivation && this.lastHash && this.lastHash !== '#') {
+      // A requested route of this workspace wins; otherwise restore the saved hash or open the default.
+      if (this._currentHashBelongsToWorkspace()) {
+        this.lastHash = location.hash;
+        this._syncRouterFromHash();
+      } else if (!isFirstActivation && this.lastHash && this.lastHash !== '#') {
         if (location.hash !== this.lastHash) {
           history.replaceState(null, '', this.lastHash);
         }
-        this._syncRouterFromHash();
-      } else if (this._currentHashBelongsToWorkspace()) {
-        this.lastHash = location.hash;
         this._syncRouterFromHash();
       } else {
         let defaultSection = this._projectId === 'global' ? 'dashboard' : 'explorer';

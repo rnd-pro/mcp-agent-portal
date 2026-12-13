@@ -12,6 +12,6 @@ export default /* html */ `
     <cascade-theme-widget></cascade-theme-widget>
   </div>
 </header>
-<project-tabs></project-tabs>
+<project-tabs show-list></project-tabs>
 <div id="main-layout" class="app-workspace" data-workspace-host></div>
 `;

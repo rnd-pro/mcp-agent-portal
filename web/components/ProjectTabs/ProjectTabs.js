@@ -3,9 +3,14 @@ import { state as dashState, events as dashEvents, emit as dashEmit } from '../.
 import { navigate, getRoute, parseQuery } from 'symbiote-ui/ui';
 import { uiPrompt } from 'symbiote-ui/ui';
 import { persistUiValue, readUiValue } from '../../common/ui-state.js';
+import { stateSync } from '../../state-sync.js';
+import { tPortal } from '../../common/localization.js';
+import { tabBadges } from './project-tab-badges.js';
+import './ProjectPicker.js';
 
 let configured = new WeakSet();
 const GLOBAL_WORKSPACE_ID = 'global';
+const SUMMARY_REFRESH_MS = 1000;
 
 function getWorkspaceRouteKey(workspaceId) {
   return `pg-workspace-route-${workspaceId || GLOBAL_WORKSPACE_ID}`;
@@ -57,8 +62,14 @@ function rememberCurrentWorkspaceRoute() {
   persistUiValue(getWorkspaceRoutePath(workspaceId), hash, getWorkspaceRouteKey(workspaceId));
 }
 
-function readWorkspaceRoute(workspaceId) {
-  let route = readUiValue(getWorkspaceRoutePath(workspaceId), getWorkspaceRouteKey(workspaceId), '');
+/**
+ * The route a workspace showed last, if it still belongs to that workspace.
+ * @param {string} workspaceId
+ * @param {string} [knownRoute] the saved route when the synced UI state is not loaded yet
+ * @returns {string}
+ */
+export function readWorkspaceRoute(workspaceId, knownRoute = '') {
+  let route = readUiValue(getWorkspaceRoutePath(workspaceId), getWorkspaceRouteKey(workspaceId), knownRoute);
   route = normalizeRouteHash(typeof route === 'string' ? route : '');
   return route && routeBelongsToWorkspace(workspaceId, route) ? route : '';
 }
@@ -92,28 +103,47 @@ function applyActiveProjectAccent(activeColor) {
   }
 }
 
+function projectById(id) {
+  return (dashState.projectHistory || []).find((p) => p.id === id) || null;
+}
+
 function renderProjectTabs(el) {
   let openIds = dashState.openProjectIds || [];
-  let history = dashState.projectHistory || [];
+  let summary = dashState.projectTabSummary || {};
   let activeId = getProjectIdFromRoute();
-  let activeProject = history.find((p) => p.id === activeId);
-  let activeColor = activeProject?.color || null;
+  let activeColor = projectById(activeId)?.color || null;
   let tabs = [];
 
   for (let id of openIds) {
-    let proj = history.find((p) => p.id === id);
+    let proj = projectById(id);
     if (!proj) continue;
     tabs.push({
       id,
       name: proj.name,
+      title: proj.path ? tPortal('tabs.tooltip', { name: proj.name, path: proj.path }) : proj.name,
       color: proj.color,
       icon: 'folder',
+      closeable: true,
+      pinned: Boolean(proj.tab?.pinned),
+      badges: tabBadges(summary[id]),
     });
   }
 
-  el.setTabs(tabs, activeId);
+  el.setTabs(tabs, activeId, {
+    addTitle: tPortal('tabs.openFolder'),
+    listTitle: tPortal('tabs.list'),
+  });
   applyActiveProjectAccent(activeColor);
   updateFavicon(activeColor);
+}
+
+async function postJson(url, body) {
+  let response = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  return response.json().catch(() => ({}));
 }
 
 async function fetchHistory() {
@@ -128,66 +158,54 @@ async function fetchHistory() {
   }
 }
 
-async function openProject(id, proj, el) {
-  rememberCurrentWorkspaceRoute();
-  let res = await fetch('/api/projects/open', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ name: proj.name, path: proj.path }),
-  });
-  let data = await res.json();
-  if (data.ok) {
-    if (!dashState.openProjectIds.includes(id)) dashState.openProjectIds.push(id);
-    activateWorkspaceRoute(id);
-    renderProjectTabs(el);
-  }
-}
-
-async function openNewProject(projectPath, el) {
-  rememberCurrentWorkspaceRoute();
-  let name = projectPath.split('/').pop() || projectPath;
-  let res = await fetch('/api/projects/open', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ name, path: projectPath }),
-  });
-  let data = await res.json();
-  if (data.ok) {
-    await fetchHistory();
-    if (!dashState.openProjectIds.includes(data.id)) dashState.openProjectIds.push(data.id);
-    activateWorkspaceRoute(data.id);
-    renderProjectTabs(el);
-  }
-}
-
-async function showAddDialog(el) {
-  let history = dashState.projectHistory || [];
-  let openIds = new Set(dashState.openProjectIds || []);
-  let available = history.filter((p) => !openIds.has(p.id));
-
-  if (available.length > 0) {
-    let names = available.map((p, i) => `${i + 1}. ${p.name} (${p.path})`).join('\n');
-    let choice = await uiPrompt(`Open project:\n${names}\n\nOr enter a new path:`);
-    if (!choice) return;
-
-    let idx = parseInt(choice, 10) - 1;
-    if (idx >= 0 && idx < available.length) {
-      await openProject(available[idx].id, available[idx], el);
-    } else {
-      await openNewProject(choice.trim(), el);
-    }
-  } else {
-    let pathStr = await uiPrompt('Enter project path:');
-    if (pathStr) await openNewProject(pathStr.trim(), el);
+async function fetchSummary() {
+  try {
+    let res = await fetch('/api/projects/tabs/summary');
+    if (!res.ok) return;
+    let data = await res.json();
+    dashState.projectTabSummary = data.summary || {};
+    dashEmit('project-tab-summary-updated', dashState.projectTabSummary);
+  } catch (err) {
+    console.error('[ProjectTabs] fetch summary error:', err);
   }
 }
 
 /**
- * Open the system folder picker at the projects root; the chosen folder opens as a project tab. Without a
- * native picker (another platform, or a browser on another machine) fall back to the history and path prompt.
- * @param {HTMLElement} el
+ * Show a registered project's tab (explicit navigation, the project list) and switch to it.
+ * @param {string} id
  */
-async function chooseProjectFolder(el) {
+export async function showProject(id) {
+  if (!id) return;
+  rememberCurrentWorkspaceRoute();
+  if (!(dashState.openProjectIds || []).includes(id)) {
+    let data = await postJson('/api/projects/open', { id });
+    if (!data.ok) return;
+    await fetchHistory();
+  }
+  activateWorkspaceRoute(id);
+}
+
+async function openNewProject(projectPath) {
+  rememberCurrentWorkspaceRoute();
+  let name = projectPath.split('/').pop() || projectPath;
+  let data = await postJson('/api/projects/open', { name, path: projectPath });
+  if (data.ok) {
+    await fetchHistory();
+    activateWorkspaceRoute(data.id);
+  }
+}
+
+async function showAddDialog() {
+  let pathStr = await uiPrompt(tPortal('tabs.enterPath'));
+  if (pathStr) await openNewProject(pathStr.trim());
+}
+
+/**
+ * Open the system folder picker at the projects root; the chosen folder opens as a project tab. Without a
+ * native picker (another platform, or a browser on another machine) fall back to a path prompt; registered
+ * projects are in the project list.
+ */
+async function chooseProjectFolder() {
   let response = null;
   try {
     response = await fetch('/api/projects/choose-folder', {
@@ -200,11 +218,75 @@ async function chooseProjectFolder(el) {
   }
   if (response?.status === 409) return;
   if (!response?.ok) {
-    await showAddDialog(el);
+    await showAddDialog();
     return;
   }
   let data = await response.json();
-  if (data.path) await openNewProject(data.path, el);
+  if (data.path) await openNewProject(data.path);
+}
+
+async function hideProject(id) {
+  await postJson('/api/projects/close', { id });
+  dashState.openProjectIds = (dashState.openProjectIds || []).filter((item) => item !== id);
+  if (getProjectIdFromRoute() === id) activateWorkspaceRoute(GLOBAL_WORKSPACE_ID);
+  dashEmit('projects-history-updated', dashState.projectHistory);
+}
+
+let tabMenu = null;
+
+function showTabMenu(detail) {
+  if (!tabMenu) {
+    tabMenu = document.createElement('context-menu');
+    document.body.append(tabMenu);
+  }
+  tabMenu.show(detail.x, detail.y, [
+    {
+      label: detail.pinned ? tPortal('tabs.unpin') : tPortal('tabs.pin'),
+      icon: 'push_pin',
+      action: () => postJson('/api/projects/tab', { id: detail.id, pinned: !detail.pinned }),
+    },
+    {
+      label: tPortal('tabs.hide'),
+      icon: 'visibility_off',
+      disabled: detail.pinned,
+      action: () => hideProject(detail.id),
+    },
+  ]);
+}
+
+let picker = null;
+
+function showProjectPicker(anchor) {
+  if (!picker) {
+    picker = document.createElement('pg-project-picker');
+    document.body.append(picker);
+    picker.addEventListener('project-picker-select', (event) => showProject(event.detail.id));
+    picker.addEventListener('project-picker-add', () => chooseProjectFolder());
+  }
+  picker.showFor(anchor);
+}
+
+function debounce(fn, ms) {
+  let timer = null;
+  return () => {
+    clearTimeout(timer);
+    timer = setTimeout(fn, ms);
+  };
+}
+
+// The owner looked at a project's board: its settled results are no longer new.
+function markRouteSeen() {
+  let route = getRoute();
+  let projectId = getProjectIdFromRoute();
+  if (route.panel !== 'workflow-board' || !projectId) return;
+  postJson('/api/projects/seen', { id: projectId }).catch(() => {});
+}
+
+// A link or a typed URL to a hidden project shows its tab again.
+function showRouteProject() {
+  let projectId = getProjectIdFromRoute();
+  if (!projectId || (dashState.openProjectIds || []).includes(projectId) || !projectById(projectId)) return;
+  postJson('/api/projects/open', { id: projectId }).then(fetchHistory).catch(() => {});
 }
 
 function configureProjectTabs(el) {
@@ -215,7 +297,8 @@ function configureProjectTabs(el) {
     rememberCurrentWorkspaceRoute();
     activateWorkspaceRoute(GLOBAL_WORKSPACE_ID);
   });
-  el.addEventListener('project-tabs-add', () => chooseProjectFolder(el));
+  el.addEventListener('project-tabs-add', () => chooseProjectFolder());
+  el.addEventListener('project-tabs-list', (event) => showProjectPicker(event.detail?.anchor || el));
   el.addEventListener('project-tabs-select', (event) => {
     let id = event.detail?.id;
     if (!id || id === getProjectIdFromRoute()) return;
@@ -223,26 +306,36 @@ function configureProjectTabs(el) {
     activateWorkspaceRoute(id);
     renderProjectTabs(el);
   });
-  el.addEventListener('project-tabs-close', async (event) => {
-    let id = event.detail?.id;
-    if (!id) return;
-    await fetch('/api/projects/close', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ id }),
-    });
-    dashState.openProjectIds = dashState.openProjectIds.filter((item) => item !== id);
-    if (getProjectIdFromRoute() === id) activateWorkspaceRoute(GLOBAL_WORKSPACE_ID);
-    renderProjectTabs(el);
+  el.addEventListener('project-tabs-close', (event) => {
+    if (event.detail?.id) hideProject(event.detail.id);
   });
+  el.addEventListener('project-tabs-reorder', (event) => {
+    let order = event.detail?.order;
+    if (!Array.isArray(order)) return;
+    dashState.openProjectIds = order;
+    postJson('/api/projects/tabs/order', { ids: order });
+  });
+  el.addEventListener('project-tabs-menu', (event) => showTabMenu(event.detail));
 
   dashEvents.addEventListener('projects-history-updated', () => renderProjectTabs(el));
+  dashEvents.addEventListener('project-tab-summary-updated', () => renderProjectTabs(el));
   dashEvents.addEventListener('active-project-changed', () => renderProjectTabs(el));
   window.addEventListener('hashchange', () => {
     rememberCurrentWorkspaceRoute();
+    showRouteProject();
+    markRouteSeen();
     renderProjectTabs(el);
   });
+
+  // Tab state changes on the server (MAIN opened a tab, another window hid or pinned one) and board activity.
+  let refreshHistory = debounce(fetchHistory, 150);
+  let refreshSummary = debounce(fetchSummary, SUMMARY_REFRESH_MS);
+  stateSync.on('projects', refreshHistory);
+  for (let key of ['workflowCards', 'workflowRuns']) stateSync.on(key, refreshSummary);
+  fetchSummary();
+
   rememberCurrentWorkspaceRoute();
+  markRouteSeen();
   renderProjectTabs(el);
 }
 
@@ -262,3 +355,4 @@ customElements.whenDefined('project-tabs').then(() => {
     }
   }).observe(document.documentElement, { childList: true, subtree: true });
 });
+
