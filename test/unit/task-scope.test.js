@@ -139,6 +139,32 @@ describe('one resolved scope per task', () => {
     assert.notEqual(audit.fingerprint, scope.fingerprint);
   });
 
+  it('carries the work item consultation settings as the task layer of its consultation modes', () => {
+    let plain = resolveTaskScope({
+      config: CONFIG,
+      workItem: WORK_ITEM,
+    });
+    assert.equal(plain.consultation, null);
+    let narrowed = resolveTaskScope({
+      config: CONFIG,
+      workItem: {
+        ...WORK_ITEM,
+        consultation: {
+          mode: 'investigative',
+          resources: [
+            'git',
+            'shell',
+          ],
+        },
+      },
+    });
+    assert.deepEqual(narrowed.consultation, {
+      mode: 'investigative',
+      resources: ['git'],
+    });
+    assert.notEqual(narrowed.fingerprint, plain.fingerprint);
+  });
+
   it('hands the same scope to the preparation access check, the run guard and the delegate arguments', async () => {
     let sg = new StateGraph({
       snapshotPath: path.join(tmpDir, 'state.json'),

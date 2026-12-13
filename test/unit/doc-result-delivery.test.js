@@ -8,24 +8,56 @@ import { DEFAULT_WORKFLOW_BOARD_ID } from '../../src/iso/workflow-board.js';
 import { StateGraph } from '../../src/node/state-graph.js';
 import { createWorkflowBoardService } from '../../src/node/workflow-board-service.js';
 import { humanPrincipal } from '../../src/node/server/principal.js';
-import { createDocResultDelivery } from '../../src/node/google-workspace/doc-result-delivery.js';
+import {
+  createDocResultDelivery,
+  createWorkspaceDocResultDelivery,
+  deliveryMarker,
+  docsRefusal,
+  documentText,
+} from '../../src/node/google-workspace/doc-result-delivery.js';
 
 const DOC = 'doc-result-fixture';
 
-// A Doc stub: a revision that grows with every write, and the writes it took.
+function refusal(reason, message = reason) {
+  let error = new Error(message);
+  error.reason = reason;
+  return error;
+}
+
+// A fake Docs tool: a revision that grows with every write, the body text, the writes it took, and a write
+// refused (as Google does) unless the Doc is at the required revision.
 function createDoc(revision = 1) {
   let doc = {
     revision,
+    text: '\n',
     writes: [],
-    async revisionOf(id) {
+    reads: 0,
+    failWrite: null,
+    loseAnswer: false,
+    async read(id) {
       assert.equal(id, DOC);
-      return String(doc.revision);
+      doc.reads += 1;
+      return {
+        revision: String(doc.revision),
+        text: doc.text,
+      };
     },
-    async write({ documentId, text }) {
+    async write({ documentId, block, requiredRevision }) {
+      if (doc.failWrite) throw doc.failWrite;
+      if (requiredRevision !== String(doc.revision)) throw refusal('revision_mismatch', 'The required revision ID does not match the latest revision.');
       doc.writes.push({
         documentId,
-        text,
+        block,
       });
+      doc.text += block;
+      doc.revision += 1;
+      if (doc.loseAnswer) throw new Error('socket hang up');
+      return {
+        revision: String(doc.revision),
+      };
+    },
+    edit(text) {
+      doc.text += text;
       doc.revision += 1;
     },
   };
@@ -53,11 +85,35 @@ function cardWith(resultDocument, inputRevision = 1) {
   };
 }
 
+function deliveryInput(baseRevision, runId = 'run-1') {
+  return {
+    card: cardWith({
+      documentId: DOC,
+      baseRevision,
+      inputRevision: 1,
+    }),
+    run: {
+      id: runId,
+      inputRevision: 1,
+    },
+    text: 'Result',
+    currentInputRevision: () => 1,
+  };
+}
+
+function deliveryFor(doc, journal = createJournal()) {
+  return createDocResultDelivery({
+    read: doc.read,
+    write: doc.write,
+    journal,
+  });
+}
+
 describe('revision-guarded result delivery', () => {
   it('records the baseline once per task input revision', async () => {
     let doc = createDoc(7);
     let delivery = createDocResultDelivery({
-      revisionOf: doc.revisionOf,
+      read: doc.read,
       write: doc.write,
       journal: createJournal(),
       now: () => 100,
@@ -74,30 +130,15 @@ describe('revision-guarded result delivery', () => {
     assert.equal(amended.inputRevision, 2);
   });
 
-  it('writes onto the baseline revision exactly once', async () => {
+  it('appends onto the baseline revision exactly once and reads the write back', async () => {
     let doc = createDoc(3);
-    let journal = createJournal();
-    let delivery = createDocResultDelivery({
-      revisionOf: doc.revisionOf,
-      write: doc.write,
-      journal,
-    });
-    let input = {
-      card: cardWith({
-        documentId: DOC,
-        baseRevision: '3',
-        inputRevision: 1,
-      }),
-      run: {
-        id: 'run-1',
-        inputRevision: 1,
-      },
-      text: 'Result',
-      currentInputRevision: () => 1,
-    };
+    let delivery = deliveryFor(doc);
+    let input = deliveryInput('3');
     let delivered = await delivery.deliver(input);
     assert.equal(delivered.status, 'delivered');
     assert.equal(delivered.revision, '4');
+    assert.equal(doc.writes.length, 1);
+    assert.equal(doc.writes[0].block, `\n${deliveryMarker('card-1', 'run-1')}\nResult\n`);
     let replay = await delivery.deliver(input);
     assert.equal(replay.status, 'delivered');
     assert.equal(replay.replay, true);
@@ -106,37 +147,29 @@ describe('revision-guarded result delivery', () => {
 
   it('reports a changed document as a conflict without writing', async () => {
     let doc = createDoc(5);
-    let delivery = createDocResultDelivery({
-      revisionOf: doc.revisionOf,
-      write: doc.write,
-      journal: createJournal(),
-    });
-    let result = await delivery.deliver({
-      card: cardWith({
-        documentId: DOC,
-        baseRevision: '3',
-        inputRevision: 1,
-      }),
-      run: {
-        id: 'run-1',
-        inputRevision: 1,
-      },
-      text: 'Result',
-      currentInputRevision: () => 1,
-    });
+    let result = await deliveryFor(doc).deliver(deliveryInput('3'));
     assert.equal(result.status, 'conflict');
     assert.equal(result.reason, 'document_changed');
     assert.equal(result.currentRevision, '5');
     assert.equal(doc.writes.length, 0);
   });
 
+  it('takes Google\'s refusal of a write onto a revision changed after the read as a conflict', async () => {
+    let doc = createDoc(3);
+    let write = doc.write;
+    doc.write = async (input) => {
+      doc.edit('Someone else typed here.\n');
+      return write(input);
+    };
+    let result = await deliveryFor(doc).deliver(deliveryInput('3'));
+    assert.equal(result.status, 'conflict');
+    assert.equal(result.reason, 'document_changed');
+    assert.equal(doc.writes.length, 0);
+  });
+
   it('fences a result of an older task input revision, also when it changes during the check', async () => {
     let doc = createDoc(3);
-    let delivery = createDocResultDelivery({
-      revisionOf: doc.revisionOf,
-      write: doc.write,
-      journal: createJournal(),
-    });
+    let delivery = deliveryFor(doc);
     let card = cardWith({
       documentId: DOC,
       baseRevision: '3',
@@ -161,15 +194,11 @@ describe('revision-guarded result delivery', () => {
     ]);
 
     let cardRevision = 1;
-    let amendingDoc = {
-      ...doc,
-      revisionOf: async (id) => {
-        cardRevision = 2;
-        return doc.revisionOf(id);
-      },
-    };
     let racing = createDocResultDelivery({
-      revisionOf: amendingDoc.revisionOf,
+      read: async (id) => {
+        cardRevision = 2;
+        return doc.read(id);
+      },
       write: doc.write,
       journal: createJournal(),
     });
@@ -186,34 +215,261 @@ describe('revision-guarded result delivery', () => {
     assert.equal(doc.writes.length, 0);
   });
 
-  it('does not repeat an unconfirmed write', async () => {
+  it('does not write twice after a lost answer: the retry finds its marker in the document', async () => {
     let doc = createDoc(3);
     let journal = createJournal();
-    let delivery = createDocResultDelivery({
-      revisionOf: doc.revisionOf,
-      write: doc.write,
-      journal,
-    });
-    journal.set('card-1:run-1', {
-      status: 'writing',
-    });
-    doc.revision = 4;
-    let result = await delivery.deliver({
+    let delivery = deliveryFor(doc, journal);
+    doc.loseAnswer = true;
+    let lost = await delivery.deliver(deliveryInput('3'));
+    assert.equal(lost.status, 'failed');
+    assert.equal(lost.reason, 'write_uncertain');
+    assert.equal(lost.attempted, true);
+    doc.loseAnswer = false;
+    let retry = await delivery.deliver(deliveryInput('3'));
+    assert.equal(retry.status, 'delivered');
+    assert.equal(retry.recovered, true);
+    assert.equal(retry.revision, '4');
+    assert.equal(doc.writes.length, 1);
+  });
+
+  it('retries a write that did not land while the document is still at the baseline', async () => {
+    let doc = createDoc(3);
+    let journal = createJournal();
+    let delivery = deliveryFor(doc, journal);
+    doc.failWrite = new Error('connection reset');
+    let first = await delivery.deliver(deliveryInput('3'));
+    assert.equal(first.reason, 'write_uncertain');
+    doc.failWrite = null;
+    let retry = await delivery.deliver(deliveryInput('3'));
+    assert.equal(retry.status, 'delivered');
+    assert.equal(retry.recovered, undefined);
+    assert.equal(doc.writes.length, 1);
+  });
+
+  it('reports a missing document, a missing permission and a held approval as refusals', async () => {
+    for (let reason of ['document_missing', 'permission_denied', 'approval_required']) {
+      let doc = createDoc(3);
+      doc.failWrite = refusal(reason);
+      let result = await deliveryFor(doc).deliver(deliveryInput('3'));
+      assert.equal(result.status, 'failed', reason);
+      assert.equal(result.reason, reason);
+      assert.equal(result.attempted, undefined);
+    }
+    let missing = createDoc(3);
+    missing.read = async () => {
+      throw refusal('document_missing', 'read_doc: Document not found or unavailable.');
+    };
+    let result = await deliveryFor(missing).deliver(deliveryInput('3'));
+    assert.equal(result.status, 'failed');
+    assert.equal(result.reason, 'document_missing');
+    assert.equal(missing.writes.length, 0);
+  });
+
+  it('names why no baseline was recorded', async () => {
+    let doc = createDoc(3);
+    let result = await deliveryFor(doc).deliver({
+      ...deliveryInput(null),
       card: cardWith({
         documentId: DOC,
-        baseRevision: '3',
+        baseRevision: null,
         inputRevision: 1,
+        baselineError: 'read_doc: Document not found or unavailable.',
       }),
-      run: {
-        id: 'run-1',
-        inputRevision: 1,
-      },
-      text: 'Result',
-      currentInputRevision: () => 1,
     });
     assert.equal(result.status, 'conflict');
-    assert.equal(result.reason, 'unconfirmed_write');
-    assert.equal(doc.writes.length, 0);
+    assert.equal(result.reason, 'missing_baseline');
+    assert.equal(result.error, 'read_doc: Document not found or unavailable.');
+    assert.equal(doc.reads, 0);
+  });
+
+  it('flags a write the read-back does not show', async () => {
+    let doc = createDoc(3);
+    doc.write = async () => ({
+      revision: '4',
+    });
+    let result = await deliveryFor(doc).deliver(deliveryInput('3'));
+    assert.equal(result.status, 'conflict');
+    assert.equal(result.reason, 'readback_mismatch');
+    assert.deepEqual(result.readback, {
+      advanced: false,
+      present: false,
+    });
+  });
+});
+
+describe('Docs adapter for the Workspace integration', () => {
+  function fakeWorkspace(calls, answers) {
+    return {
+      get: name => (name === 'googleWorkspace' ? {
+        client: (consumer, product) => ({
+          callTool: async (tool, args) => {
+            calls.push({
+              consumer,
+              product,
+              tool,
+              args,
+            });
+            return answers[tool](args);
+          },
+        }),
+      } : null),
+    };
+  }
+
+  it('reads with read_doc and appends with one insertText at the end guarded by requiredRevisionId', async () => {
+    let calls = [];
+    let revision = 'rev-a';
+    let body = 'Existing\n';
+    let delivery = createWorkspaceDocResultDelivery({
+      journal: createJournal(),
+      config: {},
+      services: fakeWorkspace(calls, {
+        read_doc: () => ({
+          content: {
+            revisionId: revision,
+            tabs: [
+              {
+                documentTab: {
+                  body: {
+                    content: [
+                      {
+                        paragraph: {
+                          elements: [
+                            {
+                              textRun: {
+                                content: body,
+                              },
+                            },
+                          ],
+                        },
+                      },
+                    ],
+                  },
+                },
+              },
+            ],
+          },
+        }),
+        update_doc: (args) => {
+          body += args.requests[0].insertText.text;
+          revision = 'rev-b';
+          return {
+            content: {
+              writeControl: {
+                requiredRevisionId: 'rev-b',
+              },
+            },
+          };
+        },
+      }),
+    });
+    let result = await delivery.deliver(deliveryInput('rev-a'));
+    assert.equal(result.status, 'delivered');
+    assert.equal(result.revision, 'rev-b');
+    let update = calls.find(call => call.tool === 'update_doc');
+    assert.equal(update.consumer, 'queue');
+    assert.equal(update.product, 'docs');
+    assert.deepEqual(update.args, {
+      documentId: DOC,
+      requests: [
+        {
+          insertText: {
+            text: `\n${deliveryMarker('card-1', 'run-1')}\nResult\n`,
+            endOfSegmentLocation: {},
+          },
+        },
+      ],
+      writeControl: {
+        requiredRevisionId: 'rev-a',
+      },
+    });
+    assert.deepEqual(calls.map(call => call.tool), [
+      'read_doc',
+      'update_doc',
+      'read_doc',
+    ]);
+  });
+
+  it('maps Docs errors to refusals', () => {
+    assert.equal(docsRefusal({
+      code: 'tool_error',
+      message: 'read_doc: Document not found or unavailable.',
+    }), 'document_missing');
+    assert.equal(docsRefusal({
+      code: 'permission_denied',
+      message: 'The queue permission for Google docs (read) does not allow update_doc.',
+    }), 'permission_denied');
+    assert.equal(docsRefusal({
+      code: 'confirmation_required',
+      message: 'Google requires a person to confirm update_doc',
+    }), 'approval_required');
+    assert.equal(docsRefusal({
+      code: 'tool_error',
+      message: 'update_doc: The required revision ID does not match the latest revision.',
+    }), 'revision_mismatch');
+    assert.equal(docsRefusal({
+      code: 'mcp_error',
+      message: 'fetch failed',
+    }), null);
+  });
+
+  it('joins the text runs of every tab', () => {
+    assert.equal(documentText({
+      tabs: [
+        {
+          documentTab: {
+            body: {
+              content: [
+                {
+                  paragraph: {
+                    elements: [
+                      {
+                        textRun: {
+                          content: 'A\n',
+                        },
+                      },
+                    ],
+                  },
+                },
+              ],
+            },
+          },
+        },
+        {
+          documentTab: {
+            body: {
+              content: [
+                {
+                  table: {
+                    tableRows: [
+                      {
+                        tableCells: [
+                          {
+                            content: [
+                              {
+                                paragraph: {
+                                  elements: [
+                                    {
+                                      textRun: {
+                                        content: 'B\n',
+                                      },
+                                    },
+                                  ],
+                                },
+                              },
+                            ],
+                          },
+                        ],
+                      },
+                    ],
+                  },
+                },
+              ],
+            },
+          },
+        },
+      ],
+    }), 'A\nB\n');
   });
 });
 
@@ -267,8 +523,8 @@ describe('release tail delivers the result document', () => {
         available: false,
       }),
       docResultDelivery: createDocResultDelivery({
-        revisionOf: doc.revisionOf,
-        write: doc.write,
+        read: (...args) => doc.read(...args),
+        write: (...args) => doc.write(...args),
         journal: {
           get: key => sg.get(`docResultDeliveries/${key}`) ?? null,
           set: (key, entry) => sg.commit([
@@ -444,11 +700,27 @@ describe('release tail delivers the result document', () => {
     assert.deepEqual(doc.writes, [
       {
         documentId: DOC,
-        text: 'The written result.',
+        block: `\n${deliveryMarker('delivered', 'work-delivered')}\nThe written result.\n`,
       },
     ]);
     assert.equal(card.metadata.resultDelivery.status, 'delivered');
     assert.equal(card.metadata.resultDelivery.revision, '4');
+  });
+
+  it('parks the card with the reason when the identity may not write the document', async () => {
+    createService();
+    plantAuditedCard('refused', '3');
+    doc.failWrite = refusal('permission_denied', 'update_doc: The caller does not have permission');
+
+    await drive('refused');
+
+    let card = service.getCard('refused');
+    assert.notEqual(card.columnId, 'done');
+    assert.equal(card.metadata.escalation.kind, 'needs_decision');
+    assert.match(card.metadata.escalation.lastEscalation.detail, /may not write the document/);
+    assert.equal(card.metadata.resultDelivery.status, 'failed');
+    assert.equal(card.metadata.resultDelivery.reason, 'permission_denied');
+    assert.equal(doc.writes.length, 0);
   });
 
   it('parks the card for a decision when the document changed since the work started', async () => {

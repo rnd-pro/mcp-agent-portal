@@ -2,8 +2,12 @@
 // the consult stage route of the resource policy, and the answer goes back to the run that asked, which
 // owns the decision. Agent Pool `consult_peer` runs it as a child of the initiator's task (its cost is
 // added to that task) and refuses it beyond the delegation limits: a consultation from a consultation,
-// more than maxConsultations per initiator, or past maxSpendUsd of their cost.
+// more than maxConsultations per initiator, or past maxSpendUsd of their cost. The mode (advisory by
+// default, investigative or review) and the resources it reads come from the resource policy layers
+// (modelRouting.consultations), the initiator's task scope and the request; Agent Pool resolves and
+// enforces them (consultation-modes.js, consultation-guard.js).
 import { resolveRoute } from '../resource-policy/resolve-route.js';
+import { CONSULTATION_MODES, CONSULTATION_RESOURCES } from '../../../packages/agent-pool-mcp/src/runner/consultation-modes.js';
 
 const ANSWER_MARGIN_SECONDS = 90;
 // The peer's limits count from its start (Agent Pool excludes a wait for capacity), so the request also
@@ -13,7 +17,7 @@ const CAPACITY_WAIT_SECONDS = 1800;
 export const CONSULTATION_TOOLS = [
   {
     name: 'request_consultation',
-    description: 'Ask a peer for one review of a proposal and get its verdict (AGREE, SUGGEST_CHANGES or DISAGREE) back in this call. The peer runs read-only on the consult route of the resource policy, as a child of your run: its cost is counted on your run, and the delegation limits apply. You keep the decision. Use it when a second opinion changes the decision; do not consult for routine work.',
+    description: 'Ask a peer for one review of a proposal and get its verdict (AGREE, SUGGEST_CHANGES or DISAGREE) back in this call. Modes: advisory (default) answers from your context without tools; investigative reads the granted resources (Team Memory, project files, Project Graph, git) and returns its evidence; review independently checks an artifact against its acceptance criteria. The resource policy sets the default and allowed modes and resources. Every mode is read-only and never acts for you. The peer runs on the consult route as a child of your run: its cost is counted on your run, and the delegation limits apply. You keep the decision and the implementation. Use it when a second opinion changes the decision; do not consult for routine work.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -40,6 +44,27 @@ export const CONSULTATION_TOOLS = [
         timeout: {
           type: 'number',
           description: 'Run time in seconds, at most the consult route\'s hard limit.',
+        },
+        mode: {
+          type: 'string',
+          enum: CONSULTATION_MODES,
+          description: 'advisory, investigative or review; default: the resource policy\'s.',
+        },
+        resources: {
+          type: 'array',
+          items: {
+            type: 'string',
+            enum: CONSULTATION_RESOURCES,
+          },
+          description: 'Resources an investigative or review consultation may read, within the granted ones; default: every granted one.',
+        },
+        acceptance: {
+          type: 'string',
+          description: 'Acceptance criteria of the artifact (review).',
+        },
+        artifacts: {
+          type: 'string',
+          description: 'Artifact paths and revisions to review (review).',
         },
       },
       required: [
@@ -101,6 +126,10 @@ export async function handleConsultationTool(proxyManager, toolName, args = {}, 
       ...(args.previous_rounds ? { previous_rounds: args.previous_rounds } : {}),
       ...(args.cwd ? { cwd: args.cwd } : {}),
       ...(args.timeout ? { timeout: args.timeout } : {}),
+      ...(args.mode ? { mode: args.mode } : {}),
+      ...(Array.isArray(args.resources) ? { resources: args.resources } : {}),
+      ...(args.acceptance ? { acceptance: args.acceptance } : {}),
+      ...(args.artifacts ? { artifacts: args.artifacts } : {}),
       route,
       ...(parentTaskId ? { parent_task_id: parentTaskId } : {}),
       ...(projectId ? { project_id: projectId } : {}),
