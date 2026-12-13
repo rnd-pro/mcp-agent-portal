@@ -22,7 +22,7 @@ export class WorkflowExplorer extends Symbiote {
     onWorkflowSelect: (e) => {
       let workflowName = e.detail?.name
         || e.detail?.item?.name
-        || e.currentTarget?.getRootNode?.().host?.$.name;
+        || e.target?.closest?.('we-workflow-item')?.$.name;
       let workflow = this._workflows.find(w => w.name === workflowName);
       if (!workflow) return;
 
@@ -31,7 +31,8 @@ export class WorkflowExplorer extends Symbiote {
       this.showWorkflowDetails(workflow);
     },
     onStepToggle: async (e) => {
-      let stepEl = e.currentTarget.getRootNode().host;
+      let stepEl = e.currentTarget.closest('we-workflow-step');
+      if (!stepEl) return;
       let isExpanded = stepEl.$.isExpanded;
 
       this.ref.stepsList.querySelectorAll('we-workflow-step').forEach((el) => {

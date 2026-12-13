@@ -6,7 +6,10 @@ export default html`
   sidebar-icon="dns"
   detail-title="Tool Explorer"
   detail-icon="build"
-  ${{ 'detail-description': 'selectedServerName', '@has-detail': 'hasSelectedServer' }}
+  ${{
+    '@detail-description': 'selectedServerName',
+    '@has-detail': 'hasSelectedServer',
+  }}
 >
   <div slot="list" ref="serverList" ${{ itemize: 'servers', 'item-tag': 'te-server-item' }}></div>
   <sn-empty-state process-inner-html="false" slot="list-empty" ${{ hidden: '!serversEmptyText' }}>{{serversEmptyText}}</sn-empty-state>

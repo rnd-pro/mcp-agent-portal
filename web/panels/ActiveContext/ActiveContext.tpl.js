@@ -1,4 +1,6 @@
-export default`
+import { html } from '@symbiotejs/symbiote';
+
+export default html`
 <div class="ctx-shell">
   <div class="ctx-header">
     <div class="ctx-title">Tracked Context</div>

@@ -7,7 +7,10 @@ export default html`
   sidebar-icon="account_tree"
   detail-icon="schema"
   detail-description="${tPortal('text.workflowDiagramSteps')}"
-  ${{ 'detail-title': 'selectedWorkflowName', '@has-detail': 'hasSelectedWorkflow' }}
+  ${{
+    '@detail-title': 'selectedWorkflowName',
+    '@has-detail': 'hasSelectedWorkflow',
+  }}
 >
   <sn-button slot="sidebar-actions" variant="icon" ref="refreshBtn" title="${tPortal('text.refresh')}">
     <span class="material-symbols-outlined">refresh</span>
