@@ -968,9 +968,10 @@ export const PORTAL_LOCALE_MESSAGES = Object.freeze({
     'portal.activeTasks.tracked': 'tracked',
     'portal.activeTasks.events': 'events',
     'portal.activeTasks.finish': 'Finish',
-    // Sidebar groups: the tab's own tools and the pinned global tools.
-    'portal.sidebar.allProjects': 'All projects',
-    'portal.sidebar.global': 'Global',
+    // Workspace navigation: the Global tab and the Global tools group share one name; All projects titles the
+    // Global context in the top bar and the sidebar.
+    'portal.workspace.global': 'Global',
+    'portal.workspace.allProjects': 'All projects',
     // Paused and suspended runs.
     'portal.workflow.status.suspending': 'Suspending',
     'portal.workflow.status.suspended': 'Suspended',
@@ -981,7 +982,7 @@ export const PORTAL_LOCALE_MESSAGES = Object.freeze({
     'portal.inspector.project': 'Project',
     'portal.inspector.projectTitle': 'Registry project {projectId}',
     'portal.inspector.globalProject': 'Global (all projects)',
-    'portal.inspector.globalProjectTitle': 'A cross-project card: it stays on Home and its children work in their own projects',
+    'portal.inspector.globalProjectTitle': 'A cross-project card: it stays on the Global tab and its children work in their own projects',
     'portal.inspector.modelByPolicy': 'chosen by the resource policy at launch',
     'portal.inspector.modelTitle': 'The routed model and its tier. Models per stage, inherited values, launch checks, context and delegation limits are set in the resource policy.',
     'portal.inspector.openPolicy': 'Models and limits',
@@ -1979,9 +1980,10 @@ export const PORTAL_LOCALE_MESSAGES = Object.freeze({
     'portal.activeTasks.tracked': 'отслеживается',
     'portal.activeTasks.events': 'событий',
     'portal.activeTasks.finish': 'Завершить',
-    // Sidebar groups: the tab's own tools and the pinned global tools.
-    'portal.sidebar.allProjects': 'Все проекты',
-    'portal.sidebar.global': 'Общие',
+    // Workspace navigation: the Global tab and the Global tools group share one name; All projects titles the
+    // Global context in the top bar and the sidebar.
+    'portal.workspace.global': 'Общие',
+    'portal.workspace.allProjects': 'Все проекты',
     // Paused and suspended runs.
     'portal.workflow.status.suspending': 'Приостанавливается',
     'portal.workflow.status.suspended': 'Приостановлено',
@@ -1992,7 +1994,7 @@ export const PORTAL_LOCALE_MESSAGES = Object.freeze({
     'portal.inspector.project': 'Проект',
     'portal.inspector.projectTitle': 'Проект реестра {projectId}',
     'portal.inspector.globalProject': 'Общая (все проекты)',
-    'portal.inspector.globalProjectTitle': 'Межпроектная карточка: она остаётся на Главной, а её дочерние карточки работают в своих проектах',
+    'portal.inspector.globalProjectTitle': 'Межпроектная карточка: она остаётся на вкладке «Общие», а её дочерние карточки работают в своих проектах',
     'portal.inspector.modelByPolicy': 'выбирается политикой ресурсов при запуске',
     'portal.inspector.modelTitle': 'Модель маршрута и её уровень. Модели этапов, унаследованные значения, проверки запуска, лимиты контекста и делегирования задаются в политике ресурсов.',
     'portal.inspector.openPolicy': 'Модели и лимиты',
@@ -2990,9 +2992,10 @@ export const PORTAL_LOCALE_MESSAGES = Object.freeze({
     'portal.activeTasks.tracked': 'rastreados',
     'portal.activeTasks.events': 'eventos',
     'portal.activeTasks.finish': 'Finalizar',
-    // Sidebar groups: the tab's own tools and the pinned global tools.
-    'portal.sidebar.allProjects': 'Todos los proyectos',
-    'portal.sidebar.global': 'Global',
+    // Workspace navigation: the Global tab and the Global tools group share one name; All projects titles the
+    // Global context in the top bar and the sidebar.
+    'portal.workspace.global': 'Global',
+    'portal.workspace.allProjects': 'Todos los proyectos',
     // Paused and suspended runs.
     'portal.workflow.status.suspending': 'Suspendiéndose',
     'portal.workflow.status.suspended': 'Suspendida',
@@ -3003,7 +3006,7 @@ export const PORTAL_LOCALE_MESSAGES = Object.freeze({
     'portal.inspector.project': 'Proyecto',
     'portal.inspector.projectTitle': 'Proyecto del registro {projectId}',
     'portal.inspector.globalProject': 'Global (todos los proyectos)',
-    'portal.inspector.globalProjectTitle': 'Una tarjeta entre proyectos: se queda en Inicio y sus hijas trabajan en sus propios proyectos',
+    'portal.inspector.globalProjectTitle': 'Una tarjeta entre proyectos: se queda en la pestaña Global y sus hijas trabajan en sus propios proyectos',
     'portal.inspector.modelByPolicy': 'lo elige la política de recursos al lanzar',
     'portal.inspector.modelTitle': 'El modelo enrutado y su nivel. Los modelos por etapa, los valores heredados, las comprobaciones de lanzamiento y los límites de contexto y delegación se fijan en la política de recursos.',
     'portal.inspector.openPolicy': 'Modelos y límites',

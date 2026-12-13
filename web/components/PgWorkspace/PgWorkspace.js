@@ -22,6 +22,7 @@ import { tPortal } from '../../common/localization.js';
 import { projectName } from '../../common/project-name.js';
 import { events as dashEvents } from '../../dashboard-state.js';
 import { stateSync } from '../../state-sync.js';
+import { parseWorkspaceRoute } from '../ProjectTabs/workspace-routes.js';
 import {
   captureScroll,
   persistGlobalCollapsed,
@@ -33,14 +34,14 @@ import {
 import tpl from './PgWorkspace.tpl.js';
 import css from './PgWorkspace.css.js';
 
-const SCROLL_SAVE_DELAY_MS = 600;
+const SCROLL_SAVE_DELAY_MS = 300;
 
 /**
  * PgWorkspace — isolated workspace container.
  *
  * Each instance owns its own `<layout-sidebar>` + `<panel-layout>`. The sidebar lists the tab's own tools under
- * the project name (Home: all projects) and the global tools in a pinned group; global tools open on Home.
- * The workspace keeps its scroll positions per route across tab switches and restarts.
+ * the project name (Global: all projects) and the global tools in a group after them; global tools open on the
+ * Global tab. The workspace keeps its scroll positions per section across section and tab switches and restarts.
  * Only the **active** workspace reacts to `hashchange`; inactive ones
  * are frozen with `display:none` preserving full DOM state.
  *
@@ -96,13 +97,17 @@ export class PgWorkspace extends Symbiote {
       this._navigateSidebarSection(sectionId);
     });
 
-    this.ref.sidebar.setAttribute('pinned-label', tPortal('sidebar.global'));
+    this.ref.sidebar.setAttribute('pinned-label', tPortal('workspace.global'));
     this.ref.sidebar.addEventListener('sidebar-pinned-toggle', (event) => {
       persistGlobalCollapsed(event.detail?.collapsed);
     });
     dashEvents.addEventListener('projects-history-updated', () => this._syncSidebarHeading());
 
     this.addEventListener('scroll', () => this._scheduleScrollSave(), true);
+    // A selection such as an Explorer file replaces the route without a hashchange.
+    for (let type of ['click', 'keyup']) {
+      this.addEventListener(type, () => setTimeout(() => this._syncLastHash()), true);
+    }
 
     // The server UI state arrives after the first route; it replaces the browser cache once.
     let uiStateLoaded = false;
@@ -117,7 +122,9 @@ export class PgWorkspace extends Symbiote {
     this.sub('active', (val) => {
       if (!val) {
         this._cancelScrollRestore?.();
-        if (this._wasActive) this._saveScroll();
+        // The positions were saved while scrolling; leaving the project can already reset its views (the
+        // project switch clears the active chat first), so a capture now would overwrite them.
+        clearTimeout(this._scrollSaveTimer);
         suspendLayoutSubtree(this, {
           reason: 'workspace-inactive',
           workspaceId: this._projectId,
@@ -176,12 +183,16 @@ export class PgWorkspace extends Symbiote {
       this.ref.sidebar.setActiveSection(panel);
     });
 
-    // Only active workspace listens to hashchange
+    // Only active workspace listens to hashchange. The section shown so far keeps its scroll before its layout goes.
     window.addEventListener('hashchange', () => {
       if (!this.$.active) return;
       if (!this._currentHashBelongsToWorkspace()) return;
+      let previousHash = this.lastHash;
+      let sectionChanged = parseWorkspaceRoute(previousHash).section !== parseWorkspaceRoute(location.hash).section;
+      if (previousHash && sectionChanged) this._saveScroll(previousHash);
       this.lastHash = location.hash;
       this._handleRoute();
+      if (sectionChanged) this._restoreScroll();
     });
   }
 
@@ -208,7 +219,7 @@ export class PgWorkspace extends Symbiote {
       subPanels: this._getSubPanelsForSection(section.id),
     });
     this.ref.sidebar.setSections(tabSections.map(withSubPanels));
-    // Global tools open on Home; only Home shows their open panels.
+    // Global tools open on the Global tab; only there do they list their open panels.
     this.ref.sidebar.setPinnedSections(isHome ? globalSections.map(withSubPanels) : globalSections);
     this.ref.sidebar.setPinnedCollapsed(readGlobalCollapsed());
     this._syncSidebarHeading();
@@ -216,7 +227,7 @@ export class PgWorkspace extends Symbiote {
   }
 
   _syncSidebarHeading() {
-    let heading = this._projectId === 'global' ? tPortal('sidebar.allProjects') : projectName(this._projectId);
+    let heading = this._projectId === 'global' ? tPortal('workspace.allProjects') : projectName(this._projectId);
     this.ref.sidebar.setAttribute('heading', heading);
   }
 
@@ -263,17 +274,25 @@ export class PgWorkspace extends Symbiote {
     return projectId === this._projectId;
   }
 
+  _syncLastHash() {
+    if (this.$.active && this._currentHashBelongsToWorkspace()) this.lastHash = location.hash;
+  }
+
   _scheduleScrollSave() {
     if (!this.$.active) return;
+    this._syncLastHash();
     clearTimeout(this._scrollSaveTimer);
     this._scrollSaveTimer = setTimeout(() => this._saveScroll(), SCROLL_SAVE_DELAY_MS);
   }
 
-  _saveScroll() {
+  /**
+   * @param {string} [shownHash] the route the layout shows, when the location already moved on
+   */
+  _saveScroll(shownHash) {
     clearTimeout(this._scrollSaveTimer);
-    let hash = this._currentHashBelongsToWorkspace() ? location.hash : this.lastHash;
+    let hash = shownHash || (this._currentHashBelongsToWorkspace() ? location.hash : this.lastHash);
     if (!hash) return;
-    persistWorkspaceScroll(this._projectId, {
+    persistWorkspaceScroll(this._projectId, parseWorkspaceRoute(hash).section, {
       hash,
       positions: captureScroll(this.ref.layout),
     });
@@ -281,7 +300,7 @@ export class PgWorkspace extends Symbiote {
 
   // The positions saved for the route the workspace shows again, kept while its content loads.
   _restoreScroll() {
-    let saved = readWorkspaceScroll(this._projectId);
+    let saved = readWorkspaceScroll(this._projectId, parseWorkspaceRoute(location.hash).section);
     if (!saved || saved.hash !== location.hash || !saved.positions.length) return;
     this._cancelScrollRestore?.();
     this._cancelScrollRestore = restoreScroll(this.ref.layout, saved.positions);

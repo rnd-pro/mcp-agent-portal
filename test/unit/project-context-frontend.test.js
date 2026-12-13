@@ -103,8 +103,8 @@ describe('project scoped frontend data loading', () => {
 
     assert.match(projectTabsSource, /function rememberCurrentWorkspaceRoute\(\)/);
     assert.match(projectTabsSource, /function activateWorkspaceRoute\(workspaceId\)/);
-    assert.match(projectTabsSource, /persistUiValue\(getWorkspaceRoutePath\(workspaceId\), hash, getWorkspaceRouteKey\(workspaceId\)\);/);
-    assert.match(projectTabsSource, /readUiValue\(getWorkspaceRoutePath\(workspaceId\), getWorkspaceRouteKey\(workspaceId\), knownRoute\)/);
+    assert.match(projectTabsSource, /rememberWorkspaceRoute\(location\.hash\);/);
+    assert.match(projectTabsSource, /workspaceRouteFor\(workspaceId \|\| GLOBAL_WORKSPACE_ID, location\.hash\)/);
     assert.match(projectTabsSource, /navigate\('explorer', '', \{ project: workspaceId \}\);/);
     assert.match(projectTabsSource, /activateWorkspaceRoute\(id\);/);
     assert.match(projectTabsSource, /activateWorkspaceRoute\(data\.id\);/);
