@@ -124,16 +124,17 @@ describe('Global workspace labels', () => {
 
   it('names the former Home tab Global with the globe icon and titles the context All projects', () => {
     let expected = {
-      en: ['Global', 'All projects'],
-      ru: ['Общие', 'Все проекты'],
-      es: ['Global', 'Todos los proyectos'],
+      en: ['Global', 'Global', 'All projects'],
+      ru: ['Все проекты', 'Общие', 'Все проекты'],
+      es: ['Global', 'Global', 'Todos los proyectos'],
     };
-    for (let [locale, [tab, context]] of Object.entries(expected)) {
+    for (let [locale, [tab, group, context]] of Object.entries(expected)) {
       setPortalLocaleMode(locale, { storage: null, document: null });
       assert.deepEqual(globalTabOptions(), {
         homeLabel: tab,
         homeIcon: GLOBAL_WORKSPACE_ICON,
       });
+      assert.equal(tPortal('workspace.globalGroup'), group);
       assert.equal(tPortal('workspace.allProjects'), context);
     }
     assert.equal(GLOBAL_WORKSPACE_ICON, 'public');

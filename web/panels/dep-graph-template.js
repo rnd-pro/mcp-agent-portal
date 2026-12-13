@@ -13,29 +13,44 @@ export default `
       data-mode="always"
       data-active
       title="${tPortal('text.alwaysShowLabels')}"
-    >LBL:ALW</sn-button>
+    >
+      <span class="material-symbols-outlined">label</span>
+      LBL:ALW
+    </sn-button>
     <sn-button
       class="graph-explorer-btn label-mode-btn graph-explorer-structured-only"
       data-mode="hover"
       title="${tPortal('text.hoverLabels')}"
-    >LBL:HOV</sn-button>
+    >
+      <span class="material-symbols-outlined">ads_click</span>
+      LBL:HOV
+    </sn-button>
     <sn-button
       class="graph-explorer-btn label-mode-btn graph-explorer-structured-only"
       data-mode="focus"
       title="${tPortal('text.focusLabels')}"
-    >LBL:FOC</sn-button>
+    >
+      <span class="material-symbols-outlined">center_focus_strong</span>
+      LBL:FOC
+    </sn-button>
     <div class="graph-explorer-toolbar-sep graph-explorer-structured-only"></div>
     <sn-button
       class="graph-explorer-btn graph-explorer-layer-btn graph-explorer-structured-only"
       data-layer="zones"
       data-active
       title="${tPortal('text.toggleDirectoryZones')}"
-    >ZONES</sn-button>
+    >
+      <span class="material-symbols-outlined">select_all</span>
+      ZONES
+    </sn-button>
     <sn-button
       class="graph-explorer-btn graph-explorer-layer-btn graph-explorer-structured-only"
       data-layer="vias"
       title="${tPortal('text.toggleViaMarkers')}"
-    >VIAS</sn-button>
+    >
+      <span class="material-symbols-outlined">adjust</span>
+      VIAS
+    </sn-button>
     <div class="graph-explorer-toolbar-sep"></div>
     <sn-button class="graph-explorer-btn" data-action="view-mode" title="${tPortal('text.toggleGraphView')}">
       <span class="material-symbols-outlined">account_tree</span>

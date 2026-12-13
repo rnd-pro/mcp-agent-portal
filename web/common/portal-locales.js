@@ -663,6 +663,16 @@ export const PORTAL_LOCALE_MESSAGES = Object.freeze({
     'portal.text.changesStatus.typechange': 'Type changed',
     'portal.text.changesStatus.unmerged': 'Conflict',
     'portal.text.changesStatus.untracked': 'Untracked',
+    // Changes on the Global tab and per repository: loading, refresh and failure states.
+    'portal.text.changesLoading': 'Loading changes...',
+    'portal.text.changesRefreshing': 'Refreshing...',
+    'portal.text.changesDiffLoading': 'Loading the diff...',
+    'portal.text.changesFailed': 'Could not read the changes: {message}',
+    'portal.text.changesRefreshFailed': 'Refresh failed, showing the previous list: {message}',
+    'portal.text.changesLoadingProjects': 'Loading changes: {done} of {total} projects',
+    'portal.text.changesProjectsSummary': '{total} projects, {changed} with changes, {files} changed files',
+    'portal.text.changesProjectsFailed': '{count} could not be read',
+    'portal.text.changesNoProjects': 'No projects yet',
     'portal.text.graph': 'Graph',
     'portal.text.follow': 'Follow',
     'portal.text.analysis': 'Analysis',
@@ -1201,9 +1211,10 @@ export const PORTAL_LOCALE_MESSAGES = Object.freeze({
     'portal.activeTasks.tracked': 'tracked',
     'portal.activeTasks.events': 'events',
     'portal.activeTasks.finish': 'Finish',
-    // Workspace navigation: the Global tab and the Global tools group share one name; All projects titles the
-    // Global context in the top bar and the sidebar.
+    // Workspace navigation: the Global tab, the Global tools group (one name in English, two in Russian) and All
+    // projects, which titles the Global context in the top bar and the sidebar.
     'portal.workspace.global': 'Global',
+    'portal.workspace.globalGroup': 'Global',
     'portal.workspace.allProjects': 'All projects',
     // Paused and suspended runs.
     'portal.workflow.status.suspending': 'Suspending',
@@ -1247,6 +1258,8 @@ export const PORTAL_LOCALE_MESSAGES = Object.freeze({
     'portal.settings.discoveredOpencode': '{count} OpenCode',
     'portal.settings.discoveredCodex': '{count} Codex',
     'portal.settings.discoveryNone': 'None of the enabled providers lists its models through its CLI',
+    // Workflow board filtered by a goal or a chat.
+    'portal.workflow.empty.filtered': 'No cards of this scope match the goal or chat filter.',
   },
   ru: {
     'portal.chatEvent.type.run_init': 'Запуск',
@@ -1912,6 +1925,16 @@ export const PORTAL_LOCALE_MESSAGES = Object.freeze({
     'portal.text.changesStatus.typechange': 'Изменён тип',
     'portal.text.changesStatus.unmerged': 'Конфликт',
     'portal.text.changesStatus.untracked': 'Новый',
+    // Changes on the Global tab and per repository: loading, refresh and failure states.
+    'portal.text.changesLoading': 'Загрузка изменений...',
+    'portal.text.changesRefreshing': 'Обновление...',
+    'portal.text.changesDiffLoading': 'Загрузка изменений файла...',
+    'portal.text.changesFailed': 'Не удалось прочитать изменения: {message}',
+    'portal.text.changesRefreshFailed': 'Обновить не удалось, показан прежний список: {message}',
+    'portal.text.changesLoadingProjects': 'Загрузка изменений: {done} из {total} проектов',
+    'portal.text.changesProjectsSummary': 'Проектов: {total}, с изменениями: {changed}, изменённых файлов: {files}',
+    'portal.text.changesProjectsFailed': 'Не прочитано: {count}',
+    'portal.text.changesNoProjects': 'Проектов пока нет',
     'portal.text.graph': 'Граф',
     'portal.text.follow': 'Follow',
     'portal.text.analysis': 'Аналитика',
@@ -2450,9 +2473,10 @@ export const PORTAL_LOCALE_MESSAGES = Object.freeze({
     'portal.activeTasks.tracked': 'отслеживается',
     'portal.activeTasks.events': 'событий',
     'portal.activeTasks.finish': 'Завершить',
-    // Workspace navigation: the Global tab and the Global tools group share one name; All projects titles the
-    // Global context in the top bar and the sidebar.
-    'portal.workspace.global': 'Общие',
+    // Workspace navigation: the Global tab, the Global tools group (one name in English, two in Russian) and All
+    // projects, which titles the Global context in the top bar and the sidebar.
+    'portal.workspace.global': 'Все проекты',
+    'portal.workspace.globalGroup': 'Общие',
     'portal.workspace.allProjects': 'Все проекты',
     // Paused and suspended runs.
     'portal.workflow.status.suspending': 'Приостанавливается',
@@ -2464,7 +2488,7 @@ export const PORTAL_LOCALE_MESSAGES = Object.freeze({
     'portal.inspector.project': 'Проект',
     'portal.inspector.projectTitle': 'Проект реестра {projectId}',
     'portal.inspector.globalProject': 'Общая (все проекты)',
-    'portal.inspector.globalProjectTitle': 'Межпроектная карточка: она остаётся на вкладке «Общие», а её дочерние карточки работают в своих проектах',
+    'portal.inspector.globalProjectTitle': 'Межпроектная карточка: она остаётся на вкладке «Все проекты», а её дочерние карточки работают в своих проектах',
     'portal.inspector.modelByPolicy': 'выбирается политикой ресурсов при запуске',
     'portal.inspector.modelTitle': 'Модель маршрута и её уровень. Модели этапов, унаследованные значения, проверки запуска, лимиты контекста и делегирования задаются в политике ресурсов.',
     'portal.inspector.openPolicy': 'Модели и лимиты',
@@ -2496,6 +2520,8 @@ export const PORTAL_LOCALE_MESSAGES = Object.freeze({
     'portal.settings.discoveredOpencode': '{count} OpenCode',
     'portal.settings.discoveredCodex': '{count} Codex',
     'portal.settings.discoveryNone': 'Ни один из включённых провайдеров не перечисляет свои модели через CLI',
+    // Workflow board filtered by a goal or a chat.
+    'portal.workflow.empty.filtered': 'Ни одна карточка этой области не подходит под фильтр цели или чата.',
   },
   es: {
     'portal.chatEvent.type.run_init': 'Inicio de ejecución',
@@ -3161,6 +3187,16 @@ export const PORTAL_LOCALE_MESSAGES = Object.freeze({
     'portal.text.changesStatus.typechange': 'Tipo cambiado',
     'portal.text.changesStatus.unmerged': 'Conflicto',
     'portal.text.changesStatus.untracked': 'Sin seguimiento',
+    // Changes on the Global tab and per repository: loading, refresh and failure states.
+    'portal.text.changesLoading': 'Cargando cambios...',
+    'portal.text.changesRefreshing': 'Actualizando...',
+    'portal.text.changesDiffLoading': 'Cargando el diff...',
+    'portal.text.changesFailed': 'No se pudieron leer los cambios: {message}',
+    'portal.text.changesRefreshFailed': 'La actualización falló; se muestra la lista anterior: {message}',
+    'portal.text.changesLoadingProjects': 'Cargando cambios: {done} de {total} proyectos',
+    'portal.text.changesProjectsSummary': '{total} proyectos, {changed} con cambios, {files} archivos cambiados',
+    'portal.text.changesProjectsFailed': '{count} no se pudieron leer',
+    'portal.text.changesNoProjects': 'Aún no hay proyectos',
     'portal.text.graph': 'Grafo',
     'portal.text.follow': 'Seguir',
     'portal.text.analysis': 'Análisis',
@@ -3699,9 +3735,10 @@ export const PORTAL_LOCALE_MESSAGES = Object.freeze({
     'portal.activeTasks.tracked': 'rastreados',
     'portal.activeTasks.events': 'eventos',
     'portal.activeTasks.finish': 'Finalizar',
-    // Workspace navigation: the Global tab and the Global tools group share one name; All projects titles the
-    // Global context in the top bar and the sidebar.
+    // Workspace navigation: the Global tab, the Global tools group (one name in English, two in Russian) and All
+    // projects, which titles the Global context in the top bar and the sidebar.
     'portal.workspace.global': 'Global',
+    'portal.workspace.globalGroup': 'Global',
     'portal.workspace.allProjects': 'Todos los proyectos',
     // Paused and suspended runs.
     'portal.workflow.status.suspending': 'Suspendiéndose',
@@ -3745,5 +3782,7 @@ export const PORTAL_LOCALE_MESSAGES = Object.freeze({
     'portal.settings.discoveredOpencode': '{count} OpenCode',
     'portal.settings.discoveredCodex': '{count} Codex',
     'portal.settings.discoveryNone': 'Ninguno de los proveedores activos lista sus modelos con su CLI',
+    // Workflow board filtered by a goal or a chat.
+    'portal.workflow.empty.filtered': 'Ninguna tarjeta de este ámbito coincide con el filtro de objetivo o chat.',
   },
 });

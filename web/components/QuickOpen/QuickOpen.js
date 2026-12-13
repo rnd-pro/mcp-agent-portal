@@ -34,7 +34,7 @@ export class QuickOpen extends BaseQuickOpen {
     if (!file) return;
 
     state.activeFile = file;
-    emit('file-selected', { path: file });
+    emit('file-selected', { path: file, source: 'quick-open' });
 
     let route = getRoute();
     let params = parseQuery(route.query || '');

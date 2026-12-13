@@ -18,6 +18,8 @@ import template from './FileTree.tpl.js';
 import css from './FileTree.css.js';
 
 const TREE_STORAGE_KEY = 'pg-tree-expanded';
+// File selections made outside the tree that the tree follows; its own selections carry no source.
+const FOLLOWED_SOURCES = new Set(['canvas', 'quick-open']);
 
 export class FileTree extends Symbiote {
   init$ = {
@@ -34,6 +36,7 @@ export class FileTree extends Symbiote {
   _treeData = null;
   _treeItems = [];
   _treeSyncPending = false;
+  _revealedPath = '';
 
   initCallback() {
     setupTreePanel(this, {
@@ -62,7 +65,7 @@ export class FileTree extends Symbiote {
     });
 
     events.addEventListener('file-selected', (event) => {
-      if (event.detail.fromRoute || event.detail.source === 'canvas') {
+      if (event.detail.fromRoute || FOLLOWED_SOURCES.has(event.detail.source)) {
         requestAnimationFrame(() => this._highlightFile(event.detail.path));
       }
     });
@@ -95,12 +98,16 @@ export class FileTree extends Symbiote {
     let tree = this.ref.panel || this.ref.tree;
     if (tree) {
       tree.selectedId = item.id;
+      // A row picked in a sideways-scrolled tree can sit with its name out of view; show its icon and name.
+      requestAnimationFrame(() => tree.scrollSelectedIntoView?.());
     }
     if (item.kind === 'directory') {
+      this._revealedPath = `${item.path}/`;
       emit('file-selected', { path: `${item.path}/` });
       return;
     }
     state.activeFile = item.path;
+    this._revealedPath = item.path;
     emit('file-selected', { path: item.path });
   }
 
@@ -108,14 +115,17 @@ export class FileTree extends Symbiote {
     showTreePlaceholder(this, text);
   }
 
+  // Only a newly active file is scrolled into view; a tree refresh re-selects the same file and keeps both offsets.
   _highlightFile(path) {
+    let scroll = path !== this._revealedPath;
+    this._revealedPath = path;
     if (path.endsWith('/')) {
       let dir = path.replace(/\/$/, '');
-      highlightTreePath(this, dir, { scroll: true });
+      highlightTreePath(this, dir, { scroll });
       return;
     }
 
-    highlightTreePath(this, path, { scroll: true });
+    highlightTreePath(this, path, { scroll });
   }
 
   _buildResourceEntries(skeleton) {

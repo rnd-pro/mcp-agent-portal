@@ -40,7 +40,7 @@ describe('Agent Portal sidebar groups', () => {
   it('keeps the shared views in both scopes: Home for all projects, a project tab for its own', () => {
     let home = ids(getSidebarSections(null).tabSections);
     let project = ids(getSidebarSections('project-a').tabSections);
-    for (let sectionId of ['orchestration', 'workflow-board', 'monitor']) {
+    for (let sectionId of ['orchestration', 'workflow-board', 'changes', 'monitor']) {
       assert.ok(home.includes(sectionId), `Home lists ${sectionId}`);
       assert.ok(project.includes(sectionId), `a project tab lists ${sectionId}`);
       assert.equal(isGlobalSection(sectionId), false);

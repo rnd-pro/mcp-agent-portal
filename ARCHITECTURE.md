@@ -243,26 +243,29 @@ Built-in SPA with extensible section registry (`RouterRegistry` + `LayoutTree` f
 
 | Section | Hash | Panel Components |
 |---------|------|-----------------|
-| Dashboard | `#dashboard` | project-list with global agent-chat |
+| Chats | `#dashboard` | agent-chat with the chat list |
 | Agent Chat | `#agent-chat` | Full-screen agent chat with adapter/model selection |
 | Action Board | `#action-board` | action-board with global agent-chat |
 | Marketplace | `#marketplace` | MCP server management — install, remove, status |
 | Topology | `#topology` | Network visualization of connected nodes |
 | Tool Explorer | `#tool-explorer` | Per-server tool schema browser |
 | Active Tasks | `#orchestration` | Running agent task monitor |
+| Workflow Board | `#workflow-board` | workflow-board with the card inspector |
 | Workflows | `#workflows` | Workflow discovery and execution |
 | Pipelines | `#pipelines` | Multi-step pipeline orchestration |
 | Resource Groups | `#resource-groups` | Agent group management |
 | Skills | `#skills` | `.agent-portal` tree, open library, editor, metadata |
 | Peer Review | `#peer-review` | Agent peer review interface |
 | Explorer | `#explorer` | file-tree, active-context, code-viewer, ctx-panel |
-| Changes | `#changes` | git-changes: uncommitted staged, unstaged and untracked files with a read-only diff view |
+| Changes | `#changes` | git-changes: uncommitted staged, unstaged and untracked files with a read-only diff view; on the Global tab grouped by project and repository |
 | Graph | `#graph` | file-tree, dependency graph, graph flows |
 | Follow | `#follow` | file-tree, graph, code-viewer, monitor |
 | Analysis | `#analysis` | health-panel (code quality dashboard) |
-| Monitor | `#monitor` | Live operations/event monitor |
+| Live Monitor | `#monitor` | Live operations/event monitor |
 | Runtime | `#runtime` | Runtime control and status |
 | Settings | `#settings` | Portal configuration, Telegram token, model management |
+
+Each section declares its scope in `web/router-registry.js`. The sidebar of a tab lists the sections of that tab's scope at the top: project sections in a project tab, the shared sections (Chats, Active Tasks, Workflow Board, Skills, Changes, Live Monitor) on the Global tab, where they cover all registered projects. The global tools (`group: GLOBAL_SECTION_GROUP`) sit in a collapsible group at the bottom of every tab and open on the Global tab. Every tab remembers its own route per section.
 
 Additional panels registered but composed within sections:
 - `ActiveContext` — live context tracking data
