@@ -129,7 +129,7 @@ describe('agent chat input state', () => {
     assert.match(source, /let page = await this\._fetchMessagePage\(chatId, \{\}, \{ signal: ticket\.signal \}\);/);
     assert.match(source, /_setLoadedChatParams\(chat\)/);
     assert.match(source, /this\._loadingChatState = true;/);
-    assert.match(source, /if \(chatId && !this\._loadingChatState\) \{/);
+    assert.match(source, /if \(chatId && persistDefaults && !this\._loadingChatState\) \{/);
   });
 
   it('loads large chats through message windows instead of full transcript pulls', () => {

@@ -158,6 +158,7 @@ export class AgentChat extends Symbiote {
   _workflowGoalSummaryKey = '';
   _workflowGoalSummaryText = '';
   _chatRequests = createChatRequests();
+  _teardown = new AbortController();
   init$ = {
     messages: [],
     messageItems: [],
@@ -274,15 +275,16 @@ export class AgentChat extends Symbiote {
       },
       buildSessionMetaHtml
     });
+    let { signal } = this._teardown;
     dashEvents.addEventListener('active-chat-changed', (e) => {
       this._loadChat(e.detail?.id);
-    });
+    }, { signal });
     dashEvents.addEventListener('chat-updated', (e) => {
       this._handleExternalChatUpdate(e.detail);
-    });
+    }, { signal });
     dashEvents.addEventListener('graph-context-selected', (e) => {
       this._attachContext(e.detail);
-    });
+    }, { signal });
 
     // Self-register with router: react to ?chat= URL param changes
     this.sub('ROUTER/query', () => {
@@ -307,7 +309,7 @@ export class AgentChat extends Symbiote {
     });
     this.sub('adapterMeta', () => this._updateComposerFooter());
     this.sub('chatParams', () => {
-      if (!this._updatingOptions) this._updateComposerFooter();
+      if (!this._updatingOptions) this._updateComposerFooter({ persistDefaults: true });
       this._syncActionMenuFlags();
       this._updateInputState();
     });
@@ -350,7 +352,9 @@ export class AgentChat extends Symbiote {
     super.disconnectedCallback?.();
   }
 
+  // A layout move disconnects and reconnects the panel without a new renderCallback, so teardown waits for destroy.
   destroyCallback() {
+    this._teardown.abort();
     // A destroyed panel can be connected again: it gets a fresh guard and loads its chat anew.
     this._chatRequests.dispose();
     this._chatRequests = createChatRequests();
@@ -1899,7 +1903,14 @@ export class AgentChat extends Symbiote {
     }
   }
 
-  _updateComposerFooter() {
+  /**
+   * Rebuild the composer footer and fill missing parameters with their defaults.
+   * @param {object} [options]
+   * @param {boolean} [options.persistDefaults] Save the filled defaults to the chat. Only a change of the
+   *   chat's parameters asks for it: metadata, messages or a loaded chat arriving is no user change, and
+   *   saving there would record a model settings event nobody made.
+   */
+  _updateComposerFooter({ persistDefaults = false } = {}) {
     let adapter = this.$.chatAdapter || 'pool';
     let meta = this.$.adapterMeta || {};
     let currentParams = this.$.chatParams || {};
@@ -1986,11 +1997,10 @@ export class AgentChat extends Symbiote {
       }
       // Adapter/resource defaults belong to the chat payload; the composer only keeps compact entry points.
       this.$.composerFooterControls = this._buildComposerFooterControls({ settings: true });
-      // Batch-persist defaults only for local user/composer changes.
       if (paramsChanged) {
         this.$.chatParams = { ...currentParams };
         let chatId = this._loadedChatId || dashState.activeChatId;
-        if (chatId && !this._loadingChatState) {
+        if (chatId && persistDefaults && !this._loadingChatState) {
           fetch('/api/chats/update', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
