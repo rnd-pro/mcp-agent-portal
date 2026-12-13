@@ -79,19 +79,20 @@ describe('project-scoped Project Graph calls', () => {
       },
       projectRoot: os.tmpdir(),
     });
-    let call = async (serverName) => {
+    let call = async (serverName, toolName) => {
       let res = makeRes();
       await routes['POST /api/mcp-call'](makeReq('POST', '/api/mcp-call', {
         serverName,
         method: 'tools/call',
-        params: { name: 'get_skeleton', arguments: { path: '.', projectId: id } },
+        params: { name: toolName, arguments: { path: '.', projectId: id } },
       }), res);
       return res;
     };
 
-    assert.equal((await call('project-graph')).status, 200);
+    assert.equal((await call('project-graph', 'get_skeleton')).status, 200);
     assert.equal(calls[0].params.arguments.path, projectDir);
-    assert.equal((await call('agent-pool')).status, 200);
+    // Another server's tool keeps its relative path; the browser allow-list admits list_tasks on agent-pool.
+    assert.equal((await call('agent-pool', 'list_tasks')).status, 200);
     assert.equal(calls[1].params.arguments.path, '.');
     await fs.rm(projectDir, { recursive: true, force: true });
   });
