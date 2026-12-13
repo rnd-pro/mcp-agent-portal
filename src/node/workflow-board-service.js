@@ -92,6 +92,7 @@ import { createOrchestratorLeases } from './orchestration/orchestrator-lease.js'
 import { createOrchestrationState } from './orchestration/orchestration-state.js';
 import { defaultProvider } from '../../packages/agent-pool-mcp/src/runner/provider-policy.js';
 import { enforceRoute } from '../../packages/agent-pool-mcp/src/runner/execution-route.js';
+import { readProviderAvailability } from '../../packages/agent-pool-mcp/src/runner/provider-availability.js';
 import { resolveRoute } from './resource-policy/resolve-route.js';
 import { workingRevision } from './project-graph/technical-context.js';
 import { pinReadOnlyCheckout, readOnlyStageRun, settleReadOnlyChecks } from './workflow-read-only-check.js';
@@ -4694,6 +4695,7 @@ export function createWorkflowBoardService(opts = {}) {
       runtime,
       load: compactCardlessLoadSummary(board, cards, runs, runtime),
       systemLoad: compactSystemLoad(runtimeState.systemLoad, runtimeState.tasks, runtimeState.loadError, runs),
+      quota: providerQuota(),
       activity: {
         latestEventAt,
         latestWorkflowEventAt,
@@ -4923,6 +4925,30 @@ export function createWorkflowBoardService(opts = {}) {
     return count;
   }
 
+  // The subscription quota of the default provider as the CLI last reported it with a run (Agent Pool's
+  // availability record). Measured only: the state of a new window is unknown until its first call.
+  function providerQuota() {
+    let provider = defaultProvider();
+    let record = readProviderAvailability(provider);
+    let rateLimit = record?.rateLimit ?? null;
+    if (!rateLimit) {
+      return {
+        provider,
+        known: false,
+      };
+    }
+    return {
+      provider,
+      known: true,
+      status: rateLimit.status ?? null,
+      utilization: finiteNumber(rateLimit.utilization),
+      window: rateLimit.rateLimitType ?? null,
+      resetsAt: finiteNumber(rateLimit.resetsAt) === null ? null : rateLimit.resetsAt * 1000,
+      overage: rateLimit.isUsingOverage === true,
+      observedAt: finiteNumber(record.observedAt),
+    };
+  }
+
   function compactSystemLoad(systemLoad = null, runtimeTasks = null, loadError = null, boardRuns = []) {
     let runningTaskCount = activeAgentCount(runtimeTasks, boardRuns);
     if (!systemLoad || typeof systemLoad !== 'object') {
@@ -5057,6 +5083,7 @@ export function createWorkflowBoardService(opts = {}) {
       runtime: runtimeState.runtime ?? compactRuntimeSummary(runtimeState.tasks),
       load: compactLoadSummary(projection, runtimeState),
       systemLoad: compactSystemLoad(runtimeState.systemLoad, runtimeState.tasks, runtimeState.loadError, projectionRuns(projection)),
+      quota: providerQuota(),
       activity: {
         latestEventAt,
         latestWorkflowEventAt: latestTimestamp(latestEvents.map(event => event.createdAt)),
@@ -5300,6 +5327,7 @@ export function createWorkflowBoardService(opts = {}) {
     return {
       ...projection,
       systemLoad: compactSystemLoad(runtimeState.systemLoad, runtimeState.tasks, runtimeState.loadError, projectionRuns(projection)),
+      quota: providerQuota(),
     };
   }
 

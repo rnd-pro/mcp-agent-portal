@@ -34,6 +34,10 @@ const CAPACITY_STATE_KINDS = {
   busy: 'warning',
 };
 
+const QUOTA_STATUS_KINDS = {
+  allowed_warning: 'warning',
+};
+
 function asText(value) {
   return String(value ?? '').trim();
 }
@@ -295,4 +299,37 @@ export function boardLoadChips(queue = {}, systemLoad = {}) {
     }),
   });
   return chips;
+}
+
+/**
+ * The board header's quota chip: the subscription quota window as the CLI last reported it with a run.
+ * The CLI reports no quota before the first call of a window, so the chip says when it is unknown.
+ * @param {object|null} quota projection `quota`
+ * @returns {object|null}
+ */
+export function boardQuotaChip(quota = null) {
+  if (!quota) return null;
+  if (!quota.known) {
+    return {
+      label: tPortal('workflow.load.quotaUnknown'),
+      icon: 'data_usage',
+      kind: '',
+      title: tPortal('workflow.load.quotaUnknownTitle'),
+    };
+  }
+  let rejected = quota.status === 'rejected';
+  let utilization = Number(quota.utilization);
+  return {
+    label: rejected && quota.resetsAt
+      ? tPortal('workflow.load.quotaRejected', { time: formatClock(quota.resetsAt) })
+      : tPortal('workflow.load.quota', { utilization: Number.isFinite(utilization) ? Math.round(utilization * 100) : '?' }),
+    icon: 'data_usage',
+    kind: rejected || quota.overage ? 'error' : QUOTA_STATUS_KINDS[quota.status] ?? '',
+    title: tPortal('workflow.load.quotaTitle', {
+      provider: asText(quota.provider) || '?',
+      window: asText(quota.window) || '?',
+      status: asText(quota.status) || '?',
+      time: quota.observedAt ? formatClock(quota.observedAt) : '?',
+    }),
+  };
 }

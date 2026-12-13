@@ -27,7 +27,7 @@ import { fetchAgentCatalog, agentCatalogSnapshot } from '../../services/agent-ca
 import template from './WorkflowBoard.tpl.js';
 import cssLocal from './WorkflowBoard.css.js';
 import { selectionEvents, setWorkflowBoardSelection } from './workflow-board-selection.js';
-import { boardLoadChips } from './workflow-card-overview.js';
+import { boardLoadChips, boardQuotaChip } from './workflow-card-overview.js';
 import { watchTrackerQueue } from './workflow-board-tracker.js';
 import { openChat } from '../../common/open-chat.js';
 import { tPortal } from '../../common/localization.js';
@@ -1102,8 +1102,10 @@ export class WorkflowBoard extends Symbiote {
     this.ref.boardReadout.textContent = readoutText;
     this.ref.boardReadout.title = readoutText;
     this.ref.boardReadout.setAttribute('aria-label', readoutText);
-    this.ref.loadStrip.replaceChildren(...boardLoadChips(this.#board?.queue, this.#board?.systemLoad)
-      .map(chip => makeChip(chip.label, chip.kind, chip)));
+    this.ref.loadStrip.replaceChildren(...[
+      ...boardLoadChips(this.#board?.queue, this.#board?.systemLoad),
+      boardQuotaChip(this.#board?.quota),
+    ].filter(Boolean).map(chip => makeChip(chip.label, chip.kind, chip)));
   }
 
   #renderBoardHistory() {

@@ -10,7 +10,7 @@ import { createWorkflowBoardService } from '../../src/node/workflow-board-servic
 import { humanPrincipal } from '../../src/node/server/principal.js';
 import { createToolRouter } from '../../packages/agent-pool-mcp/src/tools/toolRouter.js';
 import { configurePortalLocalization } from '../../web/common/localization.js';
-import { boardLoadChips } from '../../web/panels/WorkflowBoard/workflow-card-overview.js';
+import { boardLoadChips, boardQuotaChip } from '../../web/panels/WorkflowBoard/workflow-card-overview.js';
 
 const HOST_LOAD = {
   agents: {
@@ -173,5 +173,41 @@ describe('board host load and active agents while runs are active', () => {
     assert.deepEqual(pool.calls, ['list_tasks']);
     let chips = boardLoadChips(projection.queue, projection.systemLoad);
     assert.equal(chips.at(-1).label, 'Agents 2');
+  });
+
+  it('shows the subscription quota as the CLI last reported it, and unknown before any report (4G.8)', async () => {
+    let file = process.env.AGENT_POOL_AVAILABILITY_FILE;
+    fs.rmSync(file, { force: true });
+    let service = serviceWith(stubPool({ tasks: [] }));
+    service.ensureBoard(DEFAULT_WORKFLOW_BOARD_ID);
+    let unknown = await service.getBoardProjectionWithRuntime({});
+    assert.deepEqual(unknown.quota, { provider: 'claude', known: false });
+    assert.equal(boardQuotaChip(unknown.quota).label, 'Quota unknown');
+
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, JSON.stringify({
+      claude: {
+        apiKeySource: 'none',
+        rateLimit: {
+          status: 'rejected',
+          resetsAt: 1_900_000_000,
+          rateLimitType: 'five_hour',
+          isUsingOverage: false,
+          overageStatus: null,
+          utilization: 1,
+        },
+        observedAt: 1_800_000_000_000,
+      },
+    }));
+    try {
+      let reported = await service.getBoardProjectionWithRuntime({});
+      assert.deepEqual([reported.quota.known, reported.quota.status, reported.quota.window, reported.quota.resetsAt], [true, 'rejected', 'five_hour', 1_900_000_000_000]);
+      let chip = boardQuotaChip(reported.quota);
+      assert.match(chip.label, /^Quota used up until /);
+      assert.equal(chip.kind, 'error');
+      assert.match(chip.title, /claude five_hour window, status rejected/);
+    } finally {
+      fs.rmSync(file, { force: true });
+    }
   });
 });
