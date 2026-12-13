@@ -5266,6 +5266,13 @@ export function createWorkflowBoardService(opts = {}) {
     });
   }
 
+  // Why a stored card waits (human decision, dependency, capacity, backoff...), or null when it runs or
+  // rests: the same derived fact the board shows, for callers that report a card's state elsewhere.
+  function cardWaiting(cardId) {
+    let card = getCard(cardId);
+    return deriveCardWaiting(ensureBoard(card.boardId), card);
+  }
+
   function getWorkflowCardDetail(filter = {}) {
     let cardId = textOrNull(filter.cardId ?? filter.card_id);
     if (!cardId) throw new Error('Workflow card id is required.');
@@ -10237,6 +10244,7 @@ export function createWorkflowBoardService(opts = {}) {
     getBoardProjection,
     getBoardProjectionWithRuntime,
     getWorkflowCardDetail,
+    cardWaiting,
     waitForCardSettlement,
     requestTransition,
     listEvents,

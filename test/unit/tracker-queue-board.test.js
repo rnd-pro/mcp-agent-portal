@@ -142,6 +142,168 @@ describe('tracker queue on the workflow board', () => {
     assert.equal(await dispatcher.status('missing-card'), 'unknown');
   });
 
+  it('reports a needs-decision card as Waiting for user and a dependency wait as a note, then running again, without losing the claim', async () => {
+    let filePath = path.join(tmpDir, 'tasks.json');
+    fs.writeFileSync(filePath, JSON.stringify({
+      rows: [
+        {
+          id: 'OPS-8',
+          title: 'Rotate the keys',
+          description: 'Quarterly.',
+          assignee: 'worker-1',
+          status: 'New',
+          notification: '',
+          output: '',
+        },
+      ],
+    }));
+    let source = createJsonFileTaskSource({
+      path: filePath,
+    });
+    let dispatcher = createBoardDispatcher({
+      service,
+      sourceId: source.id,
+    });
+    let alerts = [];
+    let queue = createTrackerQueue({
+      source,
+      dispatcher,
+      workerId: 'worker-1',
+      installationId: 'inst-a',
+      stateDir: path.join(tmpDir, 'queue'),
+      fields: {
+        claim: 'notification',
+        session: 'output',
+        notification: 'notification',
+        output: 'output',
+      },
+      claimedPatch: {
+        status: 'In progress',
+      },
+      waitingPatch: {
+        status: 'Waiting for user',
+      },
+      donePatch: {
+        status: 'Done',
+      },
+      onAlert: alert => alerts.push(alert),
+    });
+    let readRow = () => JSON.parse(fs.readFileSync(filePath, 'utf8')).rows[0];
+    let moveCard = (patch) => {
+      let card = service.getCard('tracker-ops-8');
+      sg.commit([
+        {
+          op: 'set',
+          path: 'workflowCards/tracker-ops-8',
+          value: {
+            ...card,
+            ...patch,
+            metadata: {
+              ...card.metadata,
+              ...patch.metadata,
+            },
+          },
+        },
+      ], 'test');
+    };
+
+    await queue.poll();
+    let claim = readRow().notification;
+    assert.match(claim, /^worker-1@inst-a #[0-9a-f]+ until /);
+
+    moveCard({
+      columnId: 'needs-decision',
+      metadata: {
+        escalation: {
+          kind: 'needs_decision',
+          lastEscalation: {
+            detail: 'Model claude-opus-5-5 is above the approved tier.',
+          },
+        },
+      },
+    });
+    assert.equal((await dispatcher.status('tracker-ops-8')).state, 'waiting');
+    await queue.poll();
+    let row = readRow();
+    assert.equal(row.status, 'Waiting for user');
+    assert.equal(row.notification, `${claim}\nNeeds decision: Model claude-opus-5-5 is above the approved tier.`);
+    assert.ok(alerts.some(alert => alert.reason === 'task_needs_decision'));
+    await queue.poll();
+    assert.equal(readRow().notification, row.notification, 'one write per state change');
+
+    moveCard({
+      columnId: 'in-progress',
+      lifecycle: 'blocked',
+      metadata: {
+        escalation: null,
+      },
+    });
+    await queue.poll();
+    row = readRow();
+    assert.equal(row.status, 'In progress');
+    assert.equal(row.notification, `${claim}\nWaiting: dependency`);
+
+    moveCard({
+      lifecycle: 'running',
+    });
+    await queue.poll();
+    row = readRow();
+    assert.equal(row.status, 'In progress');
+    assert.equal(row.notification, claim);
+
+    moveCard({
+      columnId: 'done',
+    });
+    let finished = await queue.poll();
+    assert.deepEqual(finished.finished.map(item => item.state), ['done']);
+    assert.equal(readRow().status, 'Done');
+  });
+
+  it('maps the row priority, related tasks and acceptance criteria onto the card', async () => {
+    let dispatcher = createBoardDispatcher({
+      service,
+      sourceId: 'memory:test',
+      cardFields: {
+        priority: 'Priority',
+        related: 'Related',
+        acceptance: 'Acceptance',
+      },
+    });
+    await dispatcher.start({
+      taskId: 'OPS-20',
+      title: 'Earlier task',
+      description: '',
+      status: 'New',
+      fields: {},
+    });
+    await dispatcher.start({
+      taskId: 'OPS-21',
+      title: 'Mapped task',
+      description: 'Has row fields.',
+      status: 'New',
+      fields: {
+        Priority: 'Urgent',
+        Related: 'OPS-20, OPS-99',
+        Acceptance: '- The report lists every host\n2. The totals match the source\n',
+      },
+    });
+
+    let card = service.getCard('tracker-ops-21');
+    assert.equal(card.priority, 'critical');
+    assert.deepEqual(card.acceptanceCriteria, [
+      'The report lists every host',
+      'The totals match the source',
+    ]);
+    assert.deepEqual(card.metadata.tracker.related, [
+      'OPS-20',
+      'OPS-99',
+    ]);
+    assert.deepEqual(card.metadata.tracker.relatedCardIds, [
+      'tracker-ops-20',
+    ]);
+    assert.equal(service.getCard('tracker-ops-20').priority ?? null, null, 'an empty field leaves the board default');
+  });
+
   it('sends claimed New tasks straight to the orchestrate column and others to intake', async () => {
     let alerts = [];
     let dispatcher = createBoardDispatcher({

@@ -23,6 +23,34 @@ function cardIdFor(taskId) {
  *   it empty is result-only, so the board closes it on its verified result without a commit or publication
  */
 
+/**
+ * Row fields that map onto card fields. Each names a tracker column; unset ones are not read.
+ * @typedef {object} TrackerCardFields
+ * @property {string} [priority] the task priority: critical (or urgent), high, normal (or medium), low
+ * @property {string} [related] related task ids, separated by commas or lines; kept as a reference, not as an
+ *   ordering dependency
+ * @property {string} [acceptance] acceptance criteria, one per line; they replace the default criterion
+ */
+
+const CARD_PRIORITIES = {
+  critical: 'critical',
+  urgent: 'critical',
+  high: 'high',
+  medium: 'normal',
+  normal: 'normal',
+  low: 'low',
+};
+
+function rowValue(task, field) {
+  return field ? String(task.fields?.[field] ?? '').trim() : '';
+}
+
+function acceptanceLines(value) {
+  return value.split('\n')
+    .map(line => line.trim().replace(/^([-*\u2022]|\d+[.)])\s+/, '').trim())
+    .filter(Boolean);
+}
+
 function orchestrateColumnId(board) {
   return board.columns?.find(column => column.automation?.action === 'orchestrate'
     && column.automation?.trigger === 'on_enter')?.id;
@@ -39,11 +67,21 @@ function orchestrateColumnId(board) {
  * @param {string} options.sourceId
  * @param {TrackerAutoRun} [options.autoRun]
  * @param {string[]} [options.contextFields] row fields appended to the card description as `<name>: <value>`
+ * @param {TrackerCardFields} [options.cardFields] row fields mapped onto card fields
  * @param {(alert: import('./tracker-queue.js').TrackerAlert) => void} [options.onAlert]
  * @returns {import('./tracker-queue.js').TrackerDispatcher}
  */
 export function createBoardDispatcher(options) {
-  let { service, boardId, columnId, sourceId, autoRun, contextFields = [], onAlert = () => {} } = options;
+  let {
+    service,
+    boardId,
+    columnId,
+    sourceId,
+    autoRun,
+    contextFields = [],
+    cardFields = {},
+    onAlert = () => {},
+  } = options;
   if (autoRun?.model || autoRun?.provider) {
     // One model for every stage was a routing override that also broke session reuse; the board now
     // routes each stage through the central policies.
@@ -84,6 +122,19 @@ export function createBoardDispatcher(options) {
     };
   }
 
+  // Priority, acceptance criteria and related tasks from the row, when their fields are mapped and set.
+  function rowCardFields(task) {
+    let priority = CARD_PRIORITIES[rowValue(task, cardFields.priority).toLowerCase()];
+    let acceptanceCriteria = acceptanceLines(rowValue(task, cardFields.acceptance));
+    let related = rowValue(task, cardFields.related).split(/[\s,;]+/).filter(Boolean);
+    return {
+      ...(priority ? { priority } : {}),
+      ...(acceptanceCriteria.length ? { acceptanceCriteria } : {}),
+      related,
+      relatedCardIds: related.map(cardIdFor).filter(id => existingCard(id)),
+    };
+  }
+
   function cardDescription(task) {
     let context = contextFields
       .map(name => [name, String(task.fields[name] ?? '').trim()])
@@ -95,6 +146,28 @@ export function createBoardDispatcher(options) {
     ].filter(Boolean).join('\n\n');
   }
 
+  // A card that is not closed runs, waits for a person's decision (the await_human lane, or a needs_human
+  // episode), or waits for something else (capacity, a dependency, a backoff timer...).
+  function progressReport(card, column) {
+    let waiting = service.cardWaiting(card.id);
+    if (column?.automation?.action === 'await_human' || waiting?.reason === 'human') {
+      let escalation = card.metadata?.escalation;
+      return {
+        state: 'waiting',
+        kind: 'decision',
+        reason: escalation?.lastEscalation?.detail ?? escalation?.detail ?? column?.title ?? column?.id ?? 'decision',
+      };
+    }
+    if (waiting) {
+      return {
+        state: 'waiting',
+        kind: waiting.reason,
+        reason: waiting.cause ? `${waiting.reason} (${waiting.cause})` : waiting.reason,
+      };
+    }
+    return 'running';
+  }
+
   return {
     async start(task) {
       let cardId = cardIdFor(task.taskId);
@@ -104,10 +177,12 @@ export function createBoardDispatcher(options) {
         };
       }
       let { deliverable, ...target } = placement(task);
+      let { related, relatedCardIds, ...fromRow } = rowCardFields(task);
       let result = await service.createWorkItem({
         id: cardId,
         ...(boardId ? { boardId } : {}),
         ...target,
+        ...fromRow,
         title: task.title,
         description: cardDescription(task),
         metadata: {
@@ -115,6 +190,10 @@ export function createBoardDispatcher(options) {
             sourceId,
             taskId: task.taskId,
             rowKey: task.rowKey,
+            ...(related.length ? {
+              related,
+              relatedCardIds,
+            } : {}),
           },
           ...(deliverable ? { deliverable } : {}),
         },
@@ -140,7 +219,7 @@ export function createBoardDispatcher(options) {
       if (!card) return 'unknown';
       let board = service.ensureBoard(card.boardId);
       let column = board.columns?.find(item => item.id === card.columnId);
-      if (column?.automation?.action !== 'close') return 'running';
+      if (column?.automation?.action !== 'close') return progressReport(card, column);
       let failed = column.automation.closeKind === 'rejected';
       let detail = card.metadata?.escalation?.lastEscalation?.detail;
       let publication = card.metadata?.publication;

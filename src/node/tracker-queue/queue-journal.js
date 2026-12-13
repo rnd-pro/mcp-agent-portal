@@ -13,6 +13,8 @@ import { writeJsonAtomic } from '../ops/file-lock.js';
  * @property {string} [sessionId]
  * @property {string} [claimedStatus] the row's status when the claim was won
  * @property {string} [reason]
+ * @property {string} [reported] the run state last written to the row: 'running' or 'waiting:<kind>:<reason>'
+ * @property {string} [note] the waiting note last written to the notification field
  * @property {number} expiresAt claim expiry written to the row
  * @property {number} updatedAt
  */

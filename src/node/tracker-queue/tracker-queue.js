@@ -19,7 +19,7 @@ import {
 /** @typedef {import('./tracker-rows.js').TrackerFieldMap} TrackerFieldMap */
 /** @typedef {import('./queue-journal.js').JournalEntry} JournalEntry */
 
-/** @typedef {'running' | 'done' | 'failed' | 'unknown'} TrackerRunState */
+/** @typedef {'running' | 'waiting' | 'done' | 'failed' | 'unknown'} TrackerRunState */
 
 /**
  * A run's state, optionally with what to write back once it finished.
@@ -27,6 +27,8 @@ import {
  * @property {TrackerRunState} state
  * @property {string} [output] where the run's output lives (the mapped output field)
  * @property {string} [notification] result message for people (overrides the configured template)
+ * @property {string} [kind] why a waiting run waits: 'decision' (a person must decide) or another wait
+ * @property {string} [reason] what a waiting run waits for, shown to people
  */
 
 /**
@@ -57,9 +59,11 @@ import {
  * @property {Record<string, string>} [claimedPatch] fields written once a claim is won
  * @property {Record<string, string>} [donePatch]
  * @property {Record<string, string>} [failedPatch]
+ * @property {Record<string, string>} [waitingPatch] fields written while a run waits for a person's decision;
+ *   claimedPatch is written again once it runs on
  * @property {import('./tracker-rows.js').TrackerDateFormat} [dateFormat] for the startedAt and finishedAt fields
- * @property {{ done?: string, failed?: string }} [notifications] templates for the notification field;
- *   placeholders: {taskId} {owner} {sessionId} {reason}
+ * @property {{ done?: string, failed?: string, waiting?: string, decision?: string }} [notifications] templates
+ *   for the notification field; placeholders: {taskId} {owner} {sessionId} {reason}
  * @property {number} [concurrency] tasks this installation runs at once
  * @property {number} [leaseTtlMs] claim lifetime; renewed while the task runs
  * @property {number} [settleMs] wait before re-reading a written claim (sources without compareAndSet)
@@ -86,6 +90,8 @@ const DEFAULT_SKIP_STATUSES = [
 const DEFAULT_NOTIFICATIONS = {
   done: 'Done by {owner}: {sessionId}',
   failed: 'Failed: {reason}',
+  waiting: 'Waiting: {reason}',
+  decision: 'Needs decision: {reason}',
 };
 
 /**
@@ -130,6 +136,7 @@ export function createTrackerQueue(options) {
     claimedPatch = {},
     donePatch = {},
     failedPatch = {},
+    waitingPatch = {},
     dateFormat = 'iso',
     concurrency = 1,
     leaseTtlMs = 60 * 60_000,
@@ -175,6 +182,7 @@ export function createTrackerQueue(options) {
     ...Object.keys(claimedPatch),
     ...Object.keys(donePatch),
     ...Object.keys(failedPatch),
+    ...Object.keys(waitingPatch),
   ].filter(Boolean))];
   let owner = `${workerId}@${installationId}`;
   let sourceKey = crypto.createHash('sha256').update(source.id).digest('hex').slice(0, 12);
@@ -302,6 +310,50 @@ export function createTrackerQueue(options) {
     });
   }
 
+  // The claim cell value; a claim field shared with the notification field keeps the waiting note below it.
+  function claimCell(entry, expiresAt) {
+    let claim = formatClaim({
+      owner,
+      token: entry.token,
+      expiresAt,
+    });
+    return fields.claim === fields.notification && entry.note ? `${claim}\n${entry.note}` : claim;
+  }
+
+  // Running and waiting runs report their state to the row once per change: a decision wait writes
+  // waitingPatch and alerts, other waits only a note, and running again clears the note.
+  async function reportProgress(entry, task, report) {
+    let waiting = report.state === 'waiting';
+    let reported = waiting ? `waiting:${report.kind ?? ''}:${report.reason ?? ''}` : 'running';
+    if (!task || task.claim?.token !== entry.token || (entry.reported ?? 'running') === reported) return entry;
+    let decision = waiting && report.kind === 'decision';
+    let wasDecision = String(entry.reported ?? '').startsWith('waiting:decision:');
+    let note = waiting ? fillTemplate(notifications[decision ? 'decision' : 'waiting'], {
+      taskId: entry.taskId,
+      owner,
+      sessionId: entry.sessionId ?? '',
+      reason: report.reason ?? report.kind ?? 'waiting',
+    }) : '';
+    let updated = {
+      ...entry,
+      reported,
+      note,
+      updatedAt: now(),
+    };
+    let patch = {
+      ...(decision ? waitingPatch : wasDecision ? claimedPatch : {}),
+      ...(fields.notification === fields.claim ? {
+        [fields.claim]: claimCell(updated, entry.expiresAt),
+      } : mappedPatch([
+        [fields.notification, note],
+      ])),
+    };
+    await writeRow(task, patch);
+    journal.put(updated);
+    if (decision) alert('task_needs_decision', `Task ${entry.taskId} needs a decision: ${report.reason ?? 'see the board'}.`, entry.taskId);
+    return updated;
+  }
+
   async function renewClaim(entry, task) {
     if (!task) return;
     let current = task.claim;
@@ -313,11 +365,7 @@ export function createTrackerQueue(options) {
     if (!renewDue) return;
     let expiresAt = now() + leaseTtlMs;
     await writeRow(task, {
-      [fields.claim]: formatClaim({
-        owner,
-        token: entry.token,
-        expiresAt,
-      }),
+      [fields.claim]: claimCell(entry, expiresAt),
     });
     journal.put({
       ...entry,
@@ -335,8 +383,8 @@ export function createTrackerQueue(options) {
         continue;
       }
       let report = runReport(await dispatcher.status(entry.sessionId ?? ''));
-      if (report.state === 'running') {
-        await renewClaim(entry, task);
+      if (report.state === 'running' || report.state === 'waiting') {
+        await renewClaim(await reportProgress(entry, task, report), task);
         continue;
       }
       let reason = report.state === 'unknown' ? 'session_missing' : undefined;

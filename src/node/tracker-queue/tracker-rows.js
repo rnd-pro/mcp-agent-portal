@@ -8,8 +8,8 @@ import crypto from 'node:crypto';
  * @property {string} status
  * @property {string} title
  * @property {string} description
- * @property {string} claim claim record (owner, token, expiry); may share a column with notification, whose
- *   message replaces the claim when the run ends
+ * @property {string} claim claim record (owner, token, expiry); may share a column with notification: a
+ *   waiting note follows the claim on the next line, and the result message replaces the claim when the run ends
  * @property {string} session session id of the run (written back; '' leaves it unmapped); may share a column
  *   with output
  * @property {string} startedAt time the claim was won (written back; '' leaves it unmapped)
@@ -102,7 +102,8 @@ export function formatClaim(claim) {
  * @returns {TrackerClaim | null} null for an empty or unreadable claim cell
  */
 export function parseClaim(value) {
-  let match = CLAIM_PATTERN.exec(String(value ?? '').trim());
+  // The claim is the cell's first line: a shared notification column carries a waiting note below it.
+  let match = CLAIM_PATTERN.exec(String(value ?? '').trim().split('\n')[0].trim());
   if (!match) return null;
   let expiresAt = Date.parse(match[3]);
   if (!Number.isFinite(expiresAt)) return null;
