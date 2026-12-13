@@ -1,8 +1,9 @@
 // @ctx .context/web/app.ctx
 import "./common/base-path.js";
+import "./common/theme-defaults.js";
 import "./shell/AppShell.js";
 import { tPortal } from "./common/localization.js";
-import { applyTheme as n, DEFAULT_PROVIDER_THEME as o, registerGlobalParam, updateParams, getRoute, parseQuery, buildHash, navigate } from "symbiote-ui/ui";
+import { registerGlobalParam, updateParams, getRoute, parseQuery, buildHash, navigate } from "symbiote-ui/ui";
 import { applyPortalProjectTransaction, getPortalProjectRuntime } from "./services/portal-runtime.js";
 import { getTransactionLayoutRoots } from "./services/project-runtime-package.js";
 import { followController } from "./follow-controller.js";
@@ -513,8 +514,6 @@ function openNotificationEditorPanel(event) {
 }
 
 async function u() {
-  n(document.documentElement, o);
-  document.documentElement.dataset.themeScope = 'default-provider';
   document.addEventListener('cascade-theme-open-full', openThemeEditorPanel);
   document.addEventListener('notification-open-full', openNotificationEditorPanel);
   let runtimeApi = {

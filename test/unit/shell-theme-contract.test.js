@@ -7,20 +7,34 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 let ROOT = path.resolve(fileURLToPath(import.meta.url), '../../..');
 
 describe('portal shell theme contract', () => {
-  it('applies the symbiote-ui default provider theme at the document root', () => {
-    let source = fs.readFileSync(path.join(ROOT, 'web/app.js'), 'utf8');
-    assert.ok(source.includes('DEFAULT_PROVIDER_THEME'), 'web/app.js must import DEFAULT_PROVIDER_THEME from symbiote-ui/ui');
-    assert.ok(source.includes('applyTheme'), 'web/app.js must import applyTheme from symbiote-ui/ui');
+  it('applies the symbiote-ui default provider theme at the document root before the shell renders', () => {
+    let source = fs.readFileSync(path.join(ROOT, 'web/common/theme-defaults.js'), 'utf8');
+    assert.ok(source.includes('DEFAULT_PROVIDER_THEME'), 'theme-defaults.js must import DEFAULT_PROVIDER_THEME');
+    assert.ok(source.includes('applyTheme'), 'theme-defaults.js must import applyTheme');
     assert.match(
       source,
-      /\b[a-zA-Z_$][\w$]*\(document\.documentElement,\s*[a-zA-Z_$][\w$]*\)/,
-      'web/app.js must apply the provider theme to document.documentElement so tokens cascade into every layout',
+      /from ['"]symbiote-ui\/themes\/Theme\.js['"]/,
+      'theme-defaults.js must not wait for symbiote-ui/ui, which registers the theme widget behind a top-level await',
+    );
+    assert.match(
+      source,
+      /\bapplyTheme\(document\.documentElement,\s*DEFAULT_PROVIDER_THEME\)/,
+      'the provider theme must be applied to document.documentElement so tokens cascade into every layout',
     );
     assert.match(
       source,
       /document\.documentElement\.dataset\.themeScope\s*=\s*['"]default-provider['"]/,
-      'web/app.js must publish the default-provider theme scope for visual audits and shell contracts',
+      'the default-provider theme scope must be published for visual audits and shell contracts',
     );
+
+    // The theme widget restores the stored mode while the shell renders; defaults applied after the shell
+    // import repainted a stored light mode dark after every reload.
+    let app = fs.readFileSync(path.join(ROOT, 'web/app.js'), 'utf8');
+    let defaultsImport = app.indexOf('import "./common/theme-defaults.js";');
+    let shellImport = app.indexOf('import "./shell/AppShell.js";');
+    assert.ok(defaultsImport >= 0, 'web/app.js must import the theme defaults');
+    assert.ok(shellImport > defaultsImport, 'web/app.js must import the theme defaults before the shell');
+    assert.doesNotMatch(app, /DEFAULT_PROVIDER_THEME/, 'web/app.js must not apply the provider theme again after the shell rendered');
 
     let theme = fs.readFileSync(path.join(ROOT, 'node_modules/symbiote-ui/themes/default-provider.js'), 'utf8');
     for (let token of [
