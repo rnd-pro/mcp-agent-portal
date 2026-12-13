@@ -200,13 +200,23 @@ function foldIntake(checkpoint, event, record, context) {
   }
 }
 
-// A dependency is `depends_on` (the dependent waits for it) or `related` (a reference). A later record of
-// the same pair with `resolved` closes it; that is how a project learns that work in another project
-// finished.
-function foldDependency(checkpoint, event, record) {
+// A dependency is `depends_on` (the dependent waits for it), `related` (a reference) or `required_by`
+// (the counterpart of a cross-project `depends_on`: work in another project waits for this card). MAIN
+// records a cross-project link once more on the other card as a counterpart, so the other project
+// learns it; MAIN itself keeps only the original. A later record of the same pair completes an endpoint
+// that was not a card yet, and with `resolved` it closes the link; that is how a project learns that
+// work in another project finished.
+const DEPENDENCY_RELATIONS = new Set(['depends_on', 'related', 'required_by']);
+
+function foldDependency(checkpoint, event, record, context) {
+  if (record.counterpart && context.scope === MAIN_SCOPE) return;
   let key = `${record.from.taskId ?? record.from.cardId}->${record.to.taskId ?? record.to.cardId}`;
   let existing = checkpoint.dependencies.find(item => item.key === key);
   if (existing) {
+    if (!existing.to.cardId && record.to.cardId) {
+      existing.to = record.to;
+      existing.crossProject = Boolean(record.crossProject);
+    }
     if (record.resolved && existing.status === 'open') {
       existing.status = 'resolved';
       existing.resolvedBy = `journal:${event.id}`;
@@ -217,8 +227,9 @@ function foldDependency(checkpoint, event, record) {
     key,
     from: record.from,
     to: record.to,
-    relation: record.relation === 'related' ? 'related' : 'depends_on',
+    relation: DEPENDENCY_RELATIONS.has(record.relation) ? record.relation : 'depends_on',
     crossProject: Boolean(record.crossProject),
+    ...(record.counterpart ? { counterpart: true } : {}),
     status: record.resolved ? 'resolved' : 'open',
     source: `journal:${event.id}`,
   });
@@ -326,7 +337,7 @@ export function foldEvent(checkpoint, event, context) {
   for (let record of eventRecords(event, 'decision')) {
     if (context.scope === MAIN_SCOPE || decisionScope(record) === 'project') addDecision(checkpoint, event, record);
   }
-  for (let record of eventRecords(event, 'dependency')) foldDependency(checkpoint, event, record);
+  for (let record of eventRecords(event, 'dependency')) foldDependency(checkpoint, event, record, context);
   for (let record of eventRecords(event, 'delivery')) foldDelivery(checkpoint, event, record);
   foldBoardEvent(checkpoint, event, context);
   checkpoint.applied = {

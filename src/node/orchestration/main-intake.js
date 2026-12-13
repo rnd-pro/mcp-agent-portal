@@ -85,6 +85,28 @@ export function createMainIntake({ service, sourceId, owner = null, context, car
     return records;
   }
 
+  // A Related reference MAIN took before the other task had a card: now that it has one, the link is
+  // completed on the card that holds it, and MAIN tells the other project (orchestration-state.js).
+  function completeEarlierLinks(card, taskId) {
+    orchestration.consolidatePending();
+    let mainCheckpoint = orchestration.checkpoints.get(orchestration.MAIN_SCOPE);
+    for (let dependency of mainCheckpoint?.dependencies ?? []) {
+      if (dependency.status !== 'open' || dependency.counterpart || dependency.to.cardId || dependency.to.taskId !== taskId) continue;
+      let holder = dependency.from.cardId ? cardOrNull(dependency.from.cardId) : null;
+      if (!holder) continue;
+      record(journalEventId('dependency', `${dependency.key}:card:${card.id}`), 'dependency', holder, `${taskId} is card ${card.id} in project ${card.projectId ?? 'none'} now.`, [
+        {
+          type: 'dependency',
+          relation: dependency.relation,
+          from: dependency.from,
+          to: endpoint(card, taskId),
+          crossProject: holder.projectId !== card.projectId,
+          resolved: Boolean(closedKind(card)),
+        },
+      ]);
+    }
+  }
+
   function permissionReferences(board) {
     return [
       `board:${board.id}:mode:${board.mode ?? 'manual'}`,
@@ -165,6 +187,7 @@ export function createMainIntake({ service, sourceId, owner = null, context, car
       },
       ...dependencyRecords(card, task.taskId, related),
     ]);
+    completeEarlierLinks(card, task.taskId);
     return {
       created,
     };

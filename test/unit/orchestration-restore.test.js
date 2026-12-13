@@ -161,6 +161,54 @@ describe('orchestration checkpoints: restore and rebuild', () => {
     assert.equal(service.orchestration.checkpoints.get('main').chains['docs-child'], undefined, 'MAIN keeps root chains only');
   });
 
+  it('completes a tracker Related link when the other task arrives and tells both projects (4E.8)', async () => {
+    harness = createTrackerHarness({ rows: [{ ...ROWS[0], related: 'T-B' }] });
+    await harness.poll();
+    let { service } = harness;
+    let mainLink = () => service.orchestration.checkpoints.get('main').dependencies.find(item => item.key === 'T-A->T-B');
+    assert.deepEqual([mainLink().relation, mainLink().to.cardId, mainLink().status], ['related', null, 'open'], 'T-B has no card yet');
+
+    // T-B reaches the tracker later, in another project.
+    fs.writeFileSync(harness.file, JSON.stringify({
+      rows: [
+        ...harness.readRows(),
+        {
+          assignee: 'w1',
+          status: 'Ready',
+          claim: '',
+          session: '',
+          notification: '',
+          output: '',
+          ...ROWS[1],
+        },
+      ],
+    }));
+    await harness.poll();
+    service.orchestration.consolidatePending();
+    assert.deepEqual([mainLink().to.cardId, mainLink().to.projectId, mainLink().crossProject], ['tracker-t-b', 'docs', true]);
+    let main = service.orchestration.checkpoints.get('main');
+    assert.equal(main.dependencies.some(item => item.counterpart), false, 'MAIN keeps the original link only');
+    let siteKey = projectOrchestratorKey({ projectId: 'site' });
+    let docsKey = projectOrchestratorKey({ projectId: 'docs' });
+    assert.equal(service.orchestration.checkpoints.get(siteKey).dependencies.find(item => item.key === 'T-A->T-B').to.cardId, 'tracker-t-b');
+    let counterpart = service.orchestration.checkpoints.get(docsKey).dependencies.find(item => item.key === 'T-B->T-A');
+    assert.deepEqual([counterpart.relation, counterpart.counterpart, counterpart.status, counterpart.to.projectId], ['related', true, 'open', 'site']);
+    let block = checkpointPromptBlock(service.orchestration.checkpoints.get(docsKey), { allowanceTokens: 10_000, card: id => harness.sg.get(`workflowCards/${id}`) });
+    assert.match(block.text, /Related: T-B relates to T-A in project site/, 'the docs orchestrator learns the link');
+
+    // A repeated pass appends nothing; T-B closes and both projects see the link closed.
+    let journalSize = harness.events().length;
+    service.orchestration.consolidatePending();
+    await harness.poll();
+    assert.equal(harness.events().length, journalSize);
+    harness.moveCard('tracker-t-b', 'done');
+    service.orchestration.consolidatePending();
+    service.orchestration.consolidatePending();
+    assert.equal(mainLink().status, 'resolved');
+    assert.equal(service.orchestration.checkpoints.get(siteKey).dependencies.find(item => item.key === 'T-A->T-B').status, 'resolved');
+    assert.equal(service.orchestration.checkpoints.get(docsKey).dependencies.find(item => item.key === 'T-B->T-A').status, 'resolved');
+  });
+
   it('replays the events a crashed process committed after its last consolidation, once', async () => {
     harness = createTrackerHarness({ rows: [ROWS[0]] });
     await harness.poll();

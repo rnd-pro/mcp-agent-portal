@@ -13,6 +13,20 @@ import { MAIN_SCOPE } from './checkpoint-fold.js';
 import { createProjectOrchestrators } from '../project-orchestrators.js';
 import { estimateTokens, resolveContextBudget } from '../resource-policy/context-budget.js';
 
+const RELATION_TEXT = {
+  depends_on: {
+    label: 'Dependency',
+    verb: 'waits for',
+  },
+  related: {
+    label: 'Related',
+    verb: 'relates to',
+  },
+  required_by: {
+    label: 'Needed by',
+    verb: 'is needed by',
+  },
+};
 const SUMMARY_RULE = 'This checkpoint summarizes the journal. It grants no permission and does not prove that an action happened: check the board, the run and the tracker row before any action with an effect. Originals: workflow_board get_board / list_events, and the chat history.';
 
 /**
@@ -72,7 +86,7 @@ export function checkpointPromptBlock(checkpoint, { allowanceTokens, card }) {
     ...chains.filter(chain => ['open', 'paused'].includes(chain.status)).map(chain => line(`${chain.cardId}${chain.taskId ? ` (task ${chain.taskId}, revision ${card(chain.cardId)?.metadata?.tracker?.revision ?? chain.revision ?? '-'})` : ''}: ${chain.status}, column ${chain.column ?? '?'}${chain.lastResult ? `, last run ${chain.lastResult.runId} ${chain.lastResult.status}` : ''}`)),
     ...checkpoint.blockers.map(blocker => line(`Blocker on ${blocker.cardId}: ${blocker.detail ?? 'needs a decision'} (${blocker.source})`)),
     ...checkpoint.pendingCallbacks.map(callback => line(`Pending callback: run ${callback.runId} of ${callback.cardId} (${callback.source})`)),
-    ...checkpoint.dependencies.filter(item => item.status === 'open').map(item => line(`${item.relation === 'related' ? 'Related' : 'Dependency'}: ${item.from.taskId ?? item.from.cardId} ${item.relation === 'related' ? 'relates to' : 'waits for'} ${item.to.taskId ?? item.to.cardId}${item.crossProject ? ` in project ${item.to.projectId ?? '?'}` : ''} (${item.source})`)),
+    ...checkpoint.dependencies.filter(item => item.status === 'open').map(item => line(`${RELATION_TEXT[item.relation]?.label ?? 'Dependency'}: ${item.from.taskId ?? item.from.cardId} ${RELATION_TEXT[item.relation]?.verb ?? 'waits for'} ${item.to.taskId ?? item.to.cardId}${item.crossProject ? ` in project ${item.to.projectId ?? '?'}` : ''} (${item.source})`)),
     ...checkpoint.commitments.filter(item => item.status === 'open').map(item => line(`Commitment: ${item.text} (${item.source})`)),
     `Permission references (not grants): ${checkpoint.permissions.length ? checkpoint.permissions.join('; ') : 'none recorded'}`,
     `Next safe action: ${checkpoint.nextSafeAction?.text ?? 'check the board'}`,

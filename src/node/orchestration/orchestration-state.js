@@ -124,39 +124,81 @@ export function createOrchestrationState({ stateGraph, sources, now = () => Date
   }
   stateGraph.on?.('commit', onCommit);
 
-  // MAIN sees every root chain close, a project only its own cards. A dependency MAIN resolved is
-  // recorded on the dependent card as well, so the dependent's project checkpoint closes it too.
+  function recordOnCard(id, cardId, reason, dependency) {
+    let card = cardId ? sources.card(cardId) : null;
+    if (!card) return 0;
+    let { created } = record({
+      id: journalEventId('dependency', id),
+      eventType: 'dependency',
+      boardId: card.boardId,
+      cardId: card.id,
+      reason,
+      records: [
+        {
+          type: 'dependency',
+          ...dependency,
+        },
+      ],
+    });
+    return created ? 1 : 0;
+  }
+
+  function counterpartOf(dependency, resolved) {
+    return {
+      from: dependency.to,
+      to: dependency.from,
+      relation: dependency.relation === 'depends_on' ? 'required_by' : 'related',
+      crossProject: true,
+      counterpart: true,
+      resolved,
+    };
+  }
+
+  function label(endpoint) {
+    return endpoint.taskId ?? endpoint.cardId;
+  }
+
+  // MAIN sees every root chain close, a project only its own cards. A link MAIN resolved is recorded on
+  // the card that holds it as well, and on the other card of a cross-project link, so both projects'
+  // checkpoints close it too.
   function recordResolvedDependencies(checkpoint) {
     let appended = 0;
     for (let dependency of checkpoint.dependencies) {
-      if (dependency.status !== 'resolved' || dependency.relation !== 'depends_on') continue;
-      let card = dependency.from.cardId ? sources.card(dependency.from.cardId) : null;
-      if (!card) continue;
-      let { created } = record({
-        id: journalEventId('dependency', `${dependency.key}:resolved`),
-        eventType: 'dependency',
-        boardId: card.boardId,
-        cardId: card.id,
-        reason: `${dependency.to.taskId ?? dependency.to.cardId} is done; ${dependency.from.taskId ?? card.id} no longer waits for it.`,
-        records: [
-          {
-            type: 'dependency',
-            from: dependency.from,
-            to: dependency.to,
-            relation: dependency.relation,
-            crossProject: dependency.crossProject,
-            resolved: true,
-          },
-        ],
+      if (dependency.status !== 'resolved' || dependency.counterpart) continue;
+      appended += recordOnCard(`${dependency.key}:resolved`, dependency.from.cardId, `${label(dependency.to)} is done; ${label(dependency.from)} no longer ${dependency.relation === 'depends_on' ? 'waits for' : 'tracks'} it.`, {
+        from: dependency.from,
+        to: dependency.to,
+        relation: dependency.relation,
+        crossProject: dependency.crossProject,
+        resolved: true,
       });
-      if (created) appended += 1;
+      if (dependency.crossProject) {
+        appended += recordOnCard(`${dependency.key}:counterpart:resolved`, dependency.to.cardId, `${label(dependency.to)} is done; the link from ${label(dependency.from)} is closed.`, counterpartOf(dependency, true));
+      }
     }
     return appended;
   }
 
+  // MAIN coordinates the projects a cross-project link concerns: the other project learns the link
+  // (a tracker Related reference, or work there that waits for its card) through a counterpart record
+  // on its card, once that card exists.
+  function recordCrossProjectLinks(checkpoint) {
+    let appended = 0;
+    for (let dependency of checkpoint.dependencies) {
+      if (dependency.status !== 'open' || dependency.counterpart || !dependency.crossProject || !dependency.to.cardId) continue;
+      let verb = dependency.relation === 'depends_on' ? 'waits for' : 'relates to';
+      appended += recordOnCard(`${dependency.key}:counterpart`, dependency.to.cardId, `${label(dependency.from)} in project ${dependency.from.projectId ?? 'none'} ${verb} ${label(dependency.to)}.`, counterpartOf(dependency, false));
+    }
+    return appended;
+  }
+
+  function coordinate(checkpoint) {
+    return recordResolvedDependencies(checkpoint) + recordCrossProjectLinks(checkpoint);
+  }
+
   function consolidateMain() {
     let result = checkpoints.consolidate(MAIN_SCOPE);
-    if (recordResolvedDependencies(result.checkpoint)) return checkpoints.consolidate(MAIN_SCOPE);
+    if (coordinate(result.checkpoint)) return checkpoints.consolidate(MAIN_SCOPE);
     return result;
   }
 
@@ -197,7 +239,7 @@ export function createOrchestrationState({ stateGraph, sources, now = () => Date
    */
   function restore() {
     let restored = main() ? checkpoints.restore([MAIN_SCOPE]) : [];
-    if (restored.length) recordResolvedDependencies(checkpoints.get(MAIN_SCOPE));
+    if (restored.length) coordinate(checkpoints.get(MAIN_SCOPE));
     dirtyCards.clear();
     dirtyMain = false;
     return [
