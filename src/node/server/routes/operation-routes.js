@@ -5,6 +5,9 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { lintFile } from '../lint-service.js';
 import { findInRegistry } from '../marketplace-registry.js';
+import { resolveProjectDir } from '../../git-working-changes.js';
+import { resolveProjectScopedToolParams } from '../../project-graph/project-scoped-args.js';
+import { getStateGraph } from '../../state-graph.js';
 import { json, parseBody } from './http.js';
 
 let __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -15,6 +18,10 @@ let __dirname = path.dirname(fileURLToPath(import.meta.url));
  */
 export function createOperationRoutes(ctx) {
   let { proxyManager, projectRoot, getServerAddress } = ctx;
+  let projectDirFor = (projectId) => resolveProjectDir(projectId, {
+    stateGraph: ctx.stateGraph || getStateGraph(),
+    projectRoot,
+  });
 
   return {
     'POST /api/stop': (_req, res) => {
@@ -62,7 +69,10 @@ export function createOperationRoutes(ctx) {
           res.end('Missing serverName or method');
           return;
         }
-        let result = await proxyManager.requestFromChild(serverName, method, params || {});
+        let callParams = serverName === 'project-graph' && method === 'tools/call'
+          ? resolveProjectScopedToolParams(params || {}, projectDirFor)
+          : params || {};
+        let result = await proxyManager.requestFromChild(serverName, method, callParams);
         json(res, result);
       } catch (err) {
         json(res, { error: err.message }, 500);

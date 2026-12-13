@@ -201,7 +201,7 @@ test('resolveToolbarAction maps toolbar actions to component effects', () => {
   );
   assert.deepEqual(
     resolveToolbarAction({ action: 'view-code', nodeId: 'node-1', viewMode: 'structured', path: 'src/app.js' }),
-    { type: 'open-file', hash: '#explorer/src/app.js' },
+    { type: 'open-file', file: 'src/app.js', hash: '#explorer/src/app.js' },
   );
   assert.deepEqual(
     resolveToolbarAction({
@@ -210,7 +210,7 @@ test('resolveToolbarAction maps toolbar actions to component effects', () => {
       viewMode: 'structured',
       symbol: { file: 'src/symbol.js' },
     }),
-    { type: 'open-file', hash: '#explorer/src/symbol.js' },
+    { type: 'open-file', file: 'src/symbol.js', hash: '#explorer/src/symbol.js' },
   );
   assert.deepEqual(
     resolveToolbarAction({ action: 'enter', nodeId: 'src/components', viewMode: 'flat' }),
@@ -309,8 +309,10 @@ test('getGraphHashNavigationState detects graph paths and query params', () => {
   });
 });
 
-test('shouldFitForceLayoutInitialTick skips fit when graph hash has params', () => {
+test('shouldFitForceLayoutInitialTick skips fit only when the hash carries graph navigation', () => {
   assert.equal(shouldFitForceLayoutInitialTick('#graph'), true);
   assert.equal(shouldFitForceLayoutInitialTick('#graph?focus=src/app.js'), false);
-  assert.equal(shouldFitForceLayoutInitialTick('#graph?mode=flat'), false);
+  assert.equal(shouldFitForceLayoutInitialTick('#graph?mode=flat'), true);
+  assert.equal(shouldFitForceLayoutInitialTick('#follow?project=p1', 'follow'), true);
+  assert.equal(shouldFitForceLayoutInitialTick('#follow?project=p1&focus=src/app.js', 'follow'), false);
 });

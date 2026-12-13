@@ -101,10 +101,26 @@ export function getActiveRouteProjectId() {
   return routeProjectId || dashState.activeProjectId || null;
 }
 
+// A deep link opens a project before the project list has loaded. Project tool calls wait for that list, so the
+// first graph request already carries the project's root instead of '.'.
+let projectRegistrySettled = false;
+let projectRegistryWaiters = [];
+
+function settleProjectRegistry() {
+  projectRegistrySettled = true;
+  projectRegistryWaiters.splice(0).forEach((resolve) => resolve());
+}
+
+export function whenProjectRegistrySettled() {
+  if (projectRegistrySettled) return Promise.resolve();
+  return new Promise((resolve) => projectRegistryWaiters.push(resolve));
+}
+
 export async function api(endpoint, params = {}) {
   const urlParams = new URLSearchParams(window.location.search);
   const serverName = urlParams.get('server') || "project-graph";
   let requestProjectId = getApiProjectId(params);
+  if (requestProjectId && !getProjectRoot(requestProjectId)) await whenProjectRegistrySettled();
   let projectRoot = resolveProjectPath('.', requestProjectId);
 
   const map = {
@@ -338,9 +354,13 @@ function refreshActiveWorkspace(projectId) {
  * Called when ?project= param changes in URL.
  */
 let _selectionRestored = false;
+/** @type {string|null|undefined} the project whose skeleton request is in flight */
+let _skeletonRequestProjectId = undefined;
 
 function handleProjectSwitch(projectId) {
-  if (projectId === _currentProjectId && state.skeleton && skeletonMatchesProject(state.skeleton, projectId)) {
+  let skeletonLoadedOrPending = (state.skeleton && skeletonMatchesProject(state.skeleton, projectId))
+    || _skeletonRequestProjectId === projectId;
+  if (projectId === _currentProjectId && skeletonLoadedOrPending) {
     activateWorkspace(projectId);
     updateTopbarPath();
     return;
@@ -380,13 +400,16 @@ function handleProjectSwitch(projectId) {
   // This triggers file-tree and dep-graph to re-render with correct data
   state.skeleton = null;
   state.skeletonProjectId = projectId || null;
+  _skeletonRequestProjectId = projectId;
   api('/api/skeleton', { projectId }).then(sk => {
     if (_currentProjectId !== projectId) return;
     if (!skeletonMatchesProject(sk, projectId)) return;
     state.skeleton = sk;
     state.skeletonProjectId = projectId || null;
     emit('skeleton-loaded', sk);
-  }).catch(() => {});
+  }).catch(() => {}).finally(() => {
+    if (_skeletonRequestProjectId === projectId) _skeletonRequestProjectId = undefined;
+  });
   
   updateTopbarPath();
 }
@@ -531,7 +554,10 @@ async function u() {
     });
 
     // Initialize Dashboard data
-    const list = await fetchProjects();
+    const list = await fetchProjects().catch((error) => {
+      settleProjectRegistry();
+      throw error;
+    });
     dashState.projects = list.map(t => ({ prefix: t.prefix, ...t, connected: false, agents: 0 }));
     dashEmit("projects-updated", dashState.projects);
     initDashboardWS(dashState.projects);
@@ -556,6 +582,7 @@ async function u() {
       dashEmit('chats-updated');
       updateTopbarPath();
     } catch {}
+    settleProjectRegistry();
 
     writeStringCache("pg-explorer-layout", null);
     writeStringCache("pg-layout-v2", null);

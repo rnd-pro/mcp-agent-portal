@@ -54,12 +54,24 @@ import {
   updateHashParam,
 } from 'symbiote-ui/ui';
 import { findConnectionPath, resolveSymbolFile } from 'symbiote-ui/graph';
-import { api, state, events, emit, getActiveRouteProjectId, resolveProjectPath, skeletonMatchesProject } from '../app.js';
+import { api, state, events, emit, getActiveRouteProjectId, skeletonMatchesProject } from '../app.js';
 import { emit as dashEmit, events as dashEvents, state as dashState } from '../dashboard-state.js';
 import { persistUiValue, readUiValue } from '../common/ui-state.js';
 
 import PCB_CSS from './dep-graph.css.js';
 import DEP_GRAPH_TEMPLATE from './dep-graph-template.js';
+
+// Automatic structured fits keep node labels readable (about 9px at the default node font):
+// a graph larger than the panel opens at its top-left and stays pannable. FIT shows everything.
+const READABLE_STRUCTURED_FIT = {
+  minZoom: 0.7,
+  align: 'start',
+  refitOnResize: true,
+};
+const FULL_FIT = {
+  refitOnResize: true,
+};
+
 export class DepGraph extends Symbiote {
   init$ = {};
 
@@ -105,6 +117,9 @@ export class DepGraph extends Symbiote {
   }
 
   initCallback() {
+    // The same panel serves the Graph and Follow sections; graph path and focus live under the hosting route.
+    this._routePrefix = this._resolveRoutePrefix();
+
     // Build DOM
     this.replaceChildren(document.createRange().createContextualFragment(DEP_GRAPH_TEMPLATE));
 
@@ -114,18 +129,22 @@ export class DepGraph extends Symbiote {
     // Toolbar handlers
     this.querySelector('[data-action="fit"]').addEventListener('click', () => {
       if (this._viewMode === 'flat') {
-        this._pgCanvasGraph?.resetView();
+        this._pgCanvasGraph?.fitView(FULL_FIT);
       } else {
-        this._canvas?.fitView();
+        this._canvas?.fitView(FULL_FIT);
       }
     });
+    if (this._routePrefix === 'follow') {
+      // Follow shows the selected file in the code panel next to the graph.
+      this._canvas?.setInspector(false);
+    }
     
     this._pgCanvasGraph.addEventListener('path-changed', (e) => {
       if (!this._isEmbeddedGraphMode() && this._viewMode === 'flat' && this._initialViewRestored) {
         const path = e.detail.path;
         if (path.startsWith('cluster:')) return;
-        const { params } = parseGraphHash();
-        history.replaceState(null, '', buildFlatPathHash(path, params));
+        const { params } = parseGraphHash(window.location.hash, this._routePrefix);
+        history.replaceState(null, '', buildFlatPathHash(path, params, this._routePrefix));
       }
     });
     
@@ -380,7 +399,14 @@ export class DepGraph extends Symbiote {
       const path = this._idToPath?.get(nodeId);
       const symbol = this._symbolMap?.get(nodeId);
       const depth = this._router?.depth || 0;
-      const clickAction = resolveGraphNodeClick({ nodeId, path, symbol, depth, hash: window.location.hash });
+      const clickAction = resolveGraphNodeClick({
+        nodeId,
+        path,
+        symbol,
+        depth,
+        hash: window.location.hash,
+        prefix: this._routePrefix,
+      });
       if (!clickAction) return;
 
       for (const [key, value] of clickAction.hashUpdates) {
@@ -416,6 +442,9 @@ export class DepGraph extends Symbiote {
         this._pgCanvasGraph?.flyToNode(toolbarAction.nodeId);
       } else if (toolbarAction?.type === 'explore-node') {
         this._exploreFromNode(toolbarAction.nodeId);
+      } else if (toolbarAction?.type === 'open-file' && this._routePrefix === 'follow') {
+        state.activeFile = toolbarAction.file;
+        emit('file-selected', { path: toolbarAction.file, source: 'canvas' });
       } else if (toolbarAction?.type === 'open-file') {
         window.location.hash = toolbarAction.hash;
       } else if (toolbarAction?.type === 'drill-node') {
@@ -429,7 +458,7 @@ export class DepGraph extends Symbiote {
     this._onHashChange = () => {
       if (this._isEmbeddedGraphMode()) return;
       const hash = window.location.hash;
-      if (!hash.startsWith('#graph')) return;
+      if (!hash.startsWith(`#${this._routePrefix}`)) return;
 
       const routeMode = this._resolveInitialViewMode(getGraphUrlParams());
       if (routeMode !== this._viewMode) {
@@ -438,7 +467,7 @@ export class DepGraph extends Symbiote {
       }
       
       if (this._viewMode === 'flat') {
-        const flatHash = resolveFlatHashChange(hash);
+        const flatHash = resolveFlatHashChange(hash, this._routePrefix);
         if (flatHash && this._pgCanvasGraph) {
           this._pgCanvasGraph.setPath(flatHash.path);
           if (shouldRestoreFlatFocus({
@@ -483,6 +512,25 @@ export class DepGraph extends Symbiote {
     }
   }
 
+  _resolveRoutePrefix() {
+    let section = String(window.location.hash || '').replace(/^#/, '').split(/[/?]/)[0];
+    return section === 'follow' ? 'follow' : 'graph';
+  }
+
+  _hasGraphNavigation() {
+    return getGraphHashNavigationState(window.location.hash, this._routePrefix).shouldRestore;
+  }
+
+  /** The canvas shape, so the structured tree layout wraps top-level folders into columns that fill it. */
+  _structuredTargetAspect() {
+    let rect = this._canvas?.getBoundingClientRect();
+    return rect?.width > 0 && rect?.height > 0 ? rect.width / rect.height : 0;
+  }
+
+  _fitStructured() {
+    this._canvas?.fitView(READABLE_STRUCTURED_FIT);
+  }
+
   _isEmbeddedGraphMode() {
     return this.hasAttribute('embedded') || this.hasAttribute('data-embedded');
   }
@@ -501,7 +549,7 @@ export class DepGraph extends Symbiote {
     if (this._isEmbeddedGraphMode()) {
       return { path: '', params: new URLSearchParams() };
     }
-    return parseGraphHash();
+    return parseGraphHash(window.location.hash, this._routePrefix);
   }
 
   _getGraphRoutePath() {
@@ -564,7 +612,7 @@ export class DepGraph extends Symbiote {
     
     // No focus param — fit the full view
     if (this._pgCanvasGraph) {
-      this._pgCanvasGraph.fitView?.();
+      this._pgCanvasGraph.fitView?.(FULL_FIT);
     }
   }
 
@@ -691,8 +739,8 @@ export class DepGraph extends Symbiote {
   }
 
   _getProjectGraphMetadataUrl() {
-    let qs = new URLSearchParams({ projectPath: resolveProjectPath('.') });
-    return `/api/project-graph-metadata?${qs.toString()}`;
+    let projectId = getActiveRouteProjectId();
+    return projectId ? `/api/project-graph-metadata?projectId=${encodeURIComponent(projectId)}` : '/api/project-graph-metadata';
   }
 
   _setMetadataStatus(text, isError = false, isSuccess = false) {
@@ -762,7 +810,10 @@ export class DepGraph extends Symbiote {
       let res = await fetch('/api/project-graph-metadata', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ projectPath: resolveProjectPath('.'), metadata: parsed }),
+        body: JSON.stringify({
+          projectId: getActiveRouteProjectId(),
+          metadata: parsed,
+        }),
       });
       let text = await res.text();
       let data = {};
@@ -1021,7 +1072,7 @@ export class DepGraph extends Symbiote {
 
     if (this._router) this._router.destroy();
     this._router = new SubgraphRouter(this._canvas, {
-      hashPrefix: 'graph',
+      hashPrefix: this._routePrefix,
       fileMap,
       dirNodeMap,
       symbolMap,
@@ -1045,13 +1096,14 @@ export class DepGraph extends Symbiote {
     this._canvas.setPathStyle(urlParams.get('style') || readUiValue('ui/preferences/graphStyle', 'connection-style', 'pcb'));
 
     // --- Layout strategy depends on mode ---
+    const targetAspect = this._structuredTargetAspect();
     const positions = computeInitialGraphPositions({
       editor,
       isStructured,
       dirFiles,
       dirNodeMap,
       groups,
-      computeTreeLayoutFn: computeTreeLayout,
+      computeTreeLayoutFn: (layoutEditor, layoutOptions) => computeTreeLayout(layoutEditor, { ...layoutOptions, targetAspect }),
     });
 
     this._canvas.setBatchMode(true);
@@ -1107,12 +1159,12 @@ export class DepGraph extends Symbiote {
           this._canvas.style.transition = 'opacity 0.2s ease-in';
           this._canvas.style.opacity = '1';
           // Only fitView on first tick if there's no focus= param to preserve
-          if (shouldFitForceLayoutInitialTick(window.location.hash)) {
-            this._canvas.fitView();
+          if (shouldFitForceLayoutInitialTick(window.location.hash, this._routePrefix)) {
+            this._fitStructured();
           }
           // In continuous mode: restore hash navigation after initial convergence settles
           setTimeout(() => {
-            if (getGraphHashNavigationState(window.location.hash).shouldRestore) {
+            if (this._hasGraphNavigation()) {
               if (this._router) {
                 this._router.restoreFromHash(editor);
               } else if (this._pgCanvasGraph) {
@@ -1144,7 +1196,7 @@ export class DepGraph extends Symbiote {
           this._hideLoader();
         }
         // Restore focus/hash navigation now that all node positions are final
-        if (getGraphHashNavigationState(window.location.hash).shouldRestore) {
+        if (this._hasGraphNavigation()) {
           if (this._router) {
             this._router.restoreFromHash(editor);
           } else if (this._pgCanvasGraph) {
@@ -1233,7 +1285,7 @@ export class DepGraph extends Symbiote {
                 requestAnimationFrame(() => this._router.navigateTo(decodeURIComponent(focusParam)));
               }
             } else if (this._canvas.fitView) {
-              requestAnimationFrame(() => this._canvas.fitView());
+              requestAnimationFrame(() => this._fitStructured());
             }
           });
         });
@@ -1249,7 +1301,7 @@ export class DepGraph extends Symbiote {
         if (level === 0) {
           // Exiting to root — extract parent directory from current URL to use as focus
           const hash = window.location.hash;
-          const pathMatch = hash.match(/#graph\/([^?&]+)/);
+          const pathMatch = hash.match(new RegExp(`^#${this._routePrefix}/([^?&]+)`));
           if (pathMatch) {
             let focusDir = pathMatch[1];
             // Walk up to find known directory
@@ -1352,6 +1404,7 @@ export class DepGraph extends Symbiote {
           nodeWidth: 250, nodeHeight: 100,
           gapX: 40, gapY: 60,
           startX: 60, startY: 60,
+          targetAspect: this._structuredTargetAspect(),
         });
       } else {
         // FLAT mode: force-directed layout with group-aware circular initial positions
@@ -1410,7 +1463,7 @@ export class DepGraph extends Symbiote {
             // Reveal canvas and fit view on convergence
             if (!this._initialViewRestored) {
               this._initialViewRestored = true;
-              if (getGraphHashNavigationState(window.location.hash).shouldRestore) {
+              if (this._hasGraphNavigation()) {
                 if (this._router) {
                   this._router.restoreFromHash(editor);
                 } else if (this._pgCanvasGraph) {
@@ -1460,14 +1513,14 @@ export class DepGraph extends Symbiote {
         this._initialViewRestored = true;
 
         // restoreFromHash handles path, ?focus=, and ?in= params
-        if (getGraphHashNavigationState(window.location.hash).shouldRestore) {
+        if (this._hasGraphNavigation()) {
           if (this._router) {
             this._router.restoreFromHash(editor);
           } else if (this._pgCanvasGraph) {
             this._restoreFlatFocus();
           }
         } else {
-          this._canvas.fitView();
+          this._fitStructured();
         }
 
 
@@ -1499,7 +1552,7 @@ export class DepGraph extends Symbiote {
                  this._router.navigateTo(decodeURIComponent(focusParam));
                }
              } else if (this._canvas.fitView) {
-               this._canvas.fitView();
+               this._fitStructured();
              }
              this._canvas.refreshConnections();
           }
@@ -1606,7 +1659,7 @@ export class DepGraph extends Symbiote {
     this._canvas.refreshConnections();
     // Only fit the full view if no focus= was applied (focus already positions the viewport)
     if (!window.location.hash.includes('focus=')) {
-      this._canvas.fitView();
+      this._fitStructured();
     }
   }
 
@@ -1721,7 +1774,7 @@ export class DepGraph extends Symbiote {
       } else if (action === 'chain' && target.from && target.to) {
         this._highlightCallChain(target.from, target.to);
       } else if (action === 'fit') {
-        this._canvas.fitView();
+        this._fitStructured();
       }
     } else if (type === 'file' && target) {
       this._focusFile(target);
