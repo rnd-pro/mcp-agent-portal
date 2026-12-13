@@ -6,6 +6,9 @@
 import { resolveRoute } from '../resource-policy/resolve-route.js';
 
 const ANSWER_MARGIN_SECONDS = 90;
+// The peer's limits count from its start (Agent Pool excludes a wait for capacity), so the request also
+// allows for that wait. Past it the caller gets no verdict; the peer's result stays on its task.
+const CAPACITY_WAIT_SECONDS = 1800;
 
 export const CONSULTATION_TOOLS = [
   {
@@ -103,5 +106,5 @@ export async function handleConsultationTool(proxyManager, toolName, args = {}, 
       ...(projectId ? { project_id: projectId } : {}),
       wait: true,
     },
-  }, (hardSeconds + ANSWER_MARGIN_SECONDS) * 1000);
+  }, (hardSeconds + ANSWER_MARGIN_SECONDS + CAPACITY_WAIT_SECONDS) * 1000);
 }

@@ -411,3 +411,28 @@ export function delegationTableRows(rows) {
     },
   }));
 }
+
+/**
+ * @param {Array<{path: string, stage: string, softSeconds: number|null, hardSeconds: number|null, source: string, countsFrom: string}>} rows
+ * @param {{paths: Record<string, string>, countsFrom: Record<string, string>}} labels
+ */
+export function runLimitTableRows(rows, labels) {
+  return rows.map(row => ({
+    id: row.path,
+    path: {
+      text: labels.paths[row.path] ?? row.path,
+    },
+    stage: {
+      text: row.stage,
+    },
+    limits: {
+      text: row.softSeconds ? `${row.softSeconds} s / ${row.hardSeconds} s` : '-',
+    },
+    source: {
+      text: row.source,
+    },
+    countsFrom: {
+      text: labels.countsFrom[row.countsFrom] ?? row.countsFrom,
+    },
+  }));
+}

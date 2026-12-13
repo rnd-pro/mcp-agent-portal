@@ -11,9 +11,10 @@ import {
   modelRows,
   previewTableRows,
   roleRows,
+  runLimitTableRows,
   stageRows,
 } from './resource-policy-draft.js';
-import { DELEGATION_COLUMNS, DELEGATION_INPUTS, PREVIEW_COLUMNS } from './policy-columns.js';
+import { COUNTS_FROM_LABELS, DELEGATION_COLUMNS, DELEGATION_INPUTS, LAUNCH_PATH_LABELS, PREVIEW_COLUMNS, RUN_LIMIT_COLUMNS } from './policy-columns.js';
 import styles from './ResourcePolicy.css.js';
 
 const ENDPOINT = '/api/settings/resource-policy';
@@ -71,6 +72,7 @@ export class ResourcePolicy extends Symbiote {
   renderCallback() {
     this.ref.table.setColumns(PREVIEW_COLUMNS);
     this.ref.delegationTable.setColumns(DELEGATION_COLUMNS);
+    this.ref.limitTable.setColumns(RUN_LIMIT_COLUMNS);
     this.addEventListener(POLICY_EDIT_EVENT, event => this.onRowEdit(event.detail));
     fillSelect(this.ref.complexity, COMPLEXITIES.slice(1), '', COMPLEXITIES[0]);
   }
@@ -256,6 +258,12 @@ export class ResourcePolicy extends Symbiote {
     this.ref.table.setData({
       rows: previewTableRows(preview.rows ?? []),
     });
+    this.ref.limitTable.setData({
+      rows: runLimitTableRows(preview.runLimits ?? [], {
+        paths: LAUNCH_PATH_LABELS,
+        countsFrom: COUNTS_FROM_LABELS,
+      }),
+    });
     let delegation = preview.delegation ?? [];
     this.ref.delegationTable.setData({
       rows: delegationTableRows(delegation),
@@ -364,6 +372,11 @@ ResourcePolicy.template = html`
         </label>
       </div>
       <div class="rp-note" ${{ textContent: 'authText', '@hidden': '!isGlobal' }}></div>
+    </sn-card>
+    <sn-card process-inner-html="false">
+      <span slot="title">Run limits by launch path</span>
+      <sn-data-table ${{ ref: 'limitTable' }}></sn-data-table>
+      <div class="rp-note">Edit a stage's limits in the Stages section; the default applies to a stage without its own. A soft limit returns the partial answer after that long without output and the run goes on; the hard limit stops the run.</div>
     </sn-card>
     <sn-card process-inner-html="false">
       <span slot="title">Delegation limits</span>

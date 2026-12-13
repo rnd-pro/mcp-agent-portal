@@ -233,7 +233,7 @@ describe('consultation through the Portal', () => {
     assert.equal(call.payload.arguments.project_id, 'site');
     assert.equal(call.payload.arguments.wait, true);
     assert.equal(call.payload.arguments.route.stage, 'consult');
-    assert.equal(call.timeoutMs, 690_000, 'the answer is awaited within the hard limit and its margin');
+    assert.equal(call.timeoutMs, 2_490_000, 'the answer is awaited within the hard limit, its margin and a wait for capacity, which the limits exclude');
   });
 
   it('refuses a hub caller without a verified run and a refused consult route', async () => {

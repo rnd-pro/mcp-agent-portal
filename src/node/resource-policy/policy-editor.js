@@ -7,6 +7,7 @@ import {
   MODEL_TIERS,
   APPROVAL_MODES,
   OBSERVED_MODEL_ACTIONS,
+  OBSERVED_MODEL_DEVIATIONS,
   builtInModelRouting,
   mergeModelRouting,
 } from '../../../packages/agent-pool-mcp/src/runner/model-routing.js';
@@ -17,6 +18,7 @@ import { claudeRunGuard } from '../../../packages/agent-pool-mcp/src/runner/clau
 import { resolveRoute } from './resolve-route.js';
 import { contextBudgetErrors, resolveContextBudget } from './context-budget.js';
 import { delegationLimitTable, delegationPolicyErrors, resolveTechnicalContextPolicy } from './delegation-policy.js';
+import { runLimitMap } from './run-limit-map.js';
 
 /**
  * @typedef {object} PolicyDocument
@@ -141,6 +143,14 @@ export function validatePolicyDocument(document) {
   if (onMismatch !== undefined && !OBSERVED_MODEL_ACTIONS.includes(onMismatch)) {
     errors.push(`modelRouting.observedModel.onMismatch: must be one of ${OBSERVED_MODEL_ACTIONS.join(', ')}`);
   }
+  let deviations = modelRouting.observedModel?.deviations;
+  if (deviations !== undefined && !OBSERVED_MODEL_DEVIATIONS.includes(deviations)) {
+    errors.push(`modelRouting.observedModel.deviations: must be one of ${OBSERVED_MODEL_DEVIATIONS.join(', ')}`);
+  }
+  let allowedModels = modelRouting.observedModel?.allowedModels;
+  if (allowedModels !== undefined && (!Array.isArray(allowedModels) || allowedModels.some(model => typeof model !== 'string' || !model.trim()))) {
+    errors.push('modelRouting.observedModel.allowedModels: must be a list of model ids');
+  }
   // The read-only stage guard (P5): off unless the owner lists stages.
   let readOnlyStages = modelRouting.readOnlyStages;
   if (readOnlyStages !== undefined && (!Array.isArray(readOnlyStages) || readOnlyStages.some(stage => typeof stage !== 'string' || !stage.trim()))) {
@@ -261,7 +271,7 @@ export function previewPolicy(context = {}, document = readPolicyDocument()) {
       hardSeconds: route.limits?.hardSeconds ?? null,
       sources: route.sources ?? {},
       reason: route.reason,
-      // Runs of a read-only stage lose the editing tools and MCP writes; shell stays allowed.
+      // Runs of a read-only stage lose the editing tools, MCP writes and writing shell commands.
       readOnly: routing.readOnlyStages.includes(stage),
       allowed: verdict.ok,
       refusal: verdict.ok ? null : {
@@ -284,6 +294,8 @@ export function previewPolicy(context = {}, document = readPolicyDocument()) {
     contextBudget: resolveContextBudget({ projectId: context.projectId ?? null }, document.modelRouting ?? {}),
     // Every bound on delegated work for the previewed project, marked enforced or measured.
     delegation: delegationLimitTable(context.projectId ?? null, routing),
+    // The run limits each launch path gets; queue waits are not part of them.
+    runLimits: runLimitMap(rows),
     technicalContext: resolveTechnicalContextPolicy(document.modelRouting ?? {}),
   };
 }
