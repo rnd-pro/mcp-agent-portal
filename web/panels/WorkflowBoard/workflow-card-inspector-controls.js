@@ -1,4 +1,5 @@
 import { tPortal } from '../../common/localization.js';
+import { projectName } from '../../common/project-name.js';
 import { applyCardControl, fetchCardControls, previewCardControl } from '../../services/workflow-card-controls.js';
 
 // The owner controls of the inspector (both board views): every action, with the reason one is not
@@ -115,7 +116,7 @@ export function controlPreviewRows(preview) {
       value: tPortal('controls.dependenciesValue', {
         upstream: dependencies.upstream.map(item => item.title || item.cardId).join(', ') || '-',
         downstream: dependencies.downstream.map(item => item.title || item.cardId).join(', ') || '-',
-        projects: dependencies.affectedProjects.join(', ') || '-',
+        projects: dependencies.affectedProjects.map(projectName).join(', ') || '-',
       }),
     });
   }
