@@ -1,11 +1,14 @@
 // Redaction of run data before the Portal stores or sends it: chat events, tool cards, the task event tail and
-// chat notifications. Local paths, bearer tokens, credential fields and words, key-like strings and e-mail
-// addresses are replaced. The patterns were the task router's tool-result summary rules.
+// chat notifications. Local paths, bearer tokens, credential fields and credential names with a value fused on,
+// key-like strings and e-mail addresses are replaced. The patterns were the task router's tool-result summary rules.
 
 const LOCAL_PATH_RE = /(?:\/Users|\/home|\/root)\/[^\s`'")\]}]+|~\/[^\s`'")\]}]+/g;
 const BEARER_RE = /\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi;
 const SECRET_FIELD_RE = /\b(authorization|cookie|password|secret|session[_ -]?id|token|api[_ -]?key)\b\s*[:=]\s*([^\s,;)}\]]+)/gi;
-const SECRET_WORD_RE = /\b(?:secret|session|token|api[_-]?key)[A-Za-z0-9_-]*\b/gi;
+// A credential name with its value fused on (`session_9f2c1a7b`, `tokenAbC123`, `secret-42ab`): four or more
+// further characters, one of them a digit. Plain words ("session", "tokens", "token budget") stay readable;
+// a value given as `name: value` is caught by SECRET_FIELD_RE.
+const SECRET_WORD_RE = /\b(?:secret|session|token|api[_-]?key)(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9_-]{4,}\b/gi;
 const KEY_PREFIX_RE = /\b(?:sk|pk|rk)-[A-Za-z0-9_-]{16,}|\bgh[pousr]_[A-Za-z0-9]{20,}|\bxox[abprs]-[A-Za-z0-9-]{10,}|\bAKIA[0-9A-Z]{16}\b|\bAIza[0-9A-Za-z_-]{30,}/g;
 const LONG_TOKEN_RE = /[A-Za-z0-9+/_=-]{40,}/g;
 const EMAIL_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;

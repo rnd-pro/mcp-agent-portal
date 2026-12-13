@@ -425,4 +425,19 @@ describe('chat event storage', () => {
     }
     assert.equal(redactText('commit 0123456789abcdef0123456789abcdef01234567'), 'commit 0123456789abcdef0123456789abcdef01234567');
   });
+
+  it('keeps ordinary words that name credentials and hides the values fused to them', () => {
+    let readable = [
+      'Resuming the chat session',
+      'New session: the history exceeded the context budget of 4000 tokens',
+      'Checkpoint restored into the turn (120 tokens)',
+      'Worked: 48210 tokens, 3 sessions, token budget, secret-plan review',
+    ];
+    for (let text of readable) assert.equal(redactText(text), text);
+    for (let fused of ['session_9f2c1a7b3d4e', 'tokenFxAbC123dEf456', 'secret_42abcdef', 'api_key_fixture_12345678']) {
+      assert.equal(redactText(`value ${fused} end`), 'value [redacted] end', fused);
+    }
+    assert.equal(redactText('sessionId: fixture-0000-1111'), 'sessionId: [redacted]');
+    assert.equal(redactText('token=fixture-plain-value'), 'token: [redacted]');
+  });
 });
