@@ -345,6 +345,8 @@ Portal configuration is stored at `~/.agent-portal/agent-portal.json`:
 }
 ```
 
+The Project Graph server runs from the pinned `packages/project-graph-mcp` submodule by default; `"runtime": "npm"` in its `mcpServers` entry runs the configured command (`npx -y project-graph-mcp`, the npm release) instead. `AGENT_PORTAL_BUNDLED_SERVERS=1` (desktop harness, tests) runs every shipped server from its submodule and `=0` runs every configured command. The start-up log and `GET /api/health` name the runtime, its version and the pinned revision.
+
 ## MCP Ecosystem
 
 Agent Portal manages the RND-PRO MCP ecosystem. The core workspace owns `project-graph-mcp`, `agent-pool-mcp`, and `.agent-portal`; optional servers are added through marketplace or local configuration.
