@@ -782,7 +782,7 @@ export function createWorkflowBoardService(opts = {}) {
   async function reconcileWorktreeCleanup(board) {
     if (!worktreeIsolationEnabled(board)) return { removed: [], reaped: [] };
     let classifier = classifyWorkflowGraph(board);
-    let cards = Object.values(getCollection(stateGraph, 'workflowCards')).filter(c => c.boardId === board.id);
+    let cards = boardWorkCards(board.id);
     let isRunning = (id) => getRunsForCard(id).some(run => RUNNING_RUN_STATUSES.has(run.status));
     let removed = [];
     for (let card of cards) {
@@ -1435,8 +1435,15 @@ export function createWorkflowBoardService(opts = {}) {
     return { ...event, card: status === 'accepted' ? nextCard : card };
   }
 
+  // Cards that are work: internal operation cards (join barriers) never occupy a column, count toward WIP,
+  // or get picked up by a drive. Only the dependency engine, the materializer's reuse lookup, the root
+  // index cascade, the migration and the projection's includeInternal view read them (boardCardsFor).
+  function workCards() {
+    return Object.values(getCollection(stateGraph, 'workflowCards')).filter(card => !isInternalOperationCard(card));
+  }
+
   function activeRunCountForColumn(boardId, columnId, excludeCardId = '') {
-    let cards = Object.values(getCollection(stateGraph, 'workflowCards'))
+    let cards = workCards()
       .filter(card => card.boardId === boardId)
       .filter(card => card.columnId === columnId)
       .filter(card => card.id !== excludeCardId);
@@ -1448,7 +1455,7 @@ export function createWorkflowBoardService(opts = {}) {
   }
 
   function activeRunCountForBoard(boardId, projectId = '', excludeCardId = '') {
-    let cards = Object.values(getCollection(stateGraph, 'workflowCards'))
+    let cards = workCards()
       .filter(card => card.boardId === boardId)
       .filter(card => !projectId || card.projectId === projectId)
       .filter(card => card.id !== excludeCardId);
@@ -1487,7 +1494,7 @@ export function createWorkflowBoardService(opts = {}) {
   // run. This is the WIP figure the occupancy cap gates on: a card that finished its run but was not
   // advanced still occupies the column, so it must be counted (the whole point of Axis C).
   function columnOccupancyCount(boardId, columnId) {
-    return Object.values(getCollection(stateGraph, 'workflowCards'))
+    return workCards()
       .filter(card => card.boardId === boardId && card.columnId === columnId)
       .length;
   }
@@ -1663,7 +1670,8 @@ export function createWorkflowBoardService(opts = {}) {
   // unbounded happy-path loop. Shares the single rootIndex pass — one grouped walk per drive, not per root.
   function perRootConvergenceCounts(board, root, index = rootIndex(board.id)) {
     let { byId, descendantsByRoot, runsByRoot } = index;
-    let group = descendantsByRoot.get(root) ?? [];
+    // Join barriers stay in descendantsByRoot for the cascade but are not work: no fanout, no depth.
+    let group = (descendantsByRoot.get(root) ?? []).filter(card => !isInternalOperationCard(card));
     let depthOf = (card) => {
       let current = card;
       let hops = 0;
@@ -1717,7 +1725,7 @@ export function createWorkflowBoardService(opts = {}) {
   // Per-goal spend, keyed by the goal a card's run is attached to (entityRefs.goalId). Computed with
   // the subtree breakdown only at trip time for diagnostics.
   function goalBudgetSpend(boardId) {
-    let cards = Object.values(getCollection(stateGraph, 'workflowCards')).filter(card => card.boardId === boardId);
+    let cards = boardWorkCards(boardId);
     let goalByCard = new Map(cards.map(card => [card.id, textOrNull(card.entityRefs?.goalId)]));
     let byGoal = new Map();
     for (let run of boardRuns(boardId)) {
@@ -1802,7 +1810,7 @@ export function createWorkflowBoardService(opts = {}) {
       && (cardIsIsolated(card) || EXECUTION_COLUMN_ACTIONS.has(cardColumnAction(board, card)));
     if (cardWillIsolate) return [];
     let activeColumnIds = new Set(activeRecoveryColumnIds(board));
-    return Object.values(getCollection(stateGraph, 'workflowCards'))
+    return workCards()
       .filter(candidate => candidate.id !== card.id)
       .filter(candidate => candidate.boardId === board.id)
       .filter(candidate => !card.projectId || candidate.projectId === card.projectId)
@@ -1894,7 +1902,7 @@ export function createWorkflowBoardService(opts = {}) {
   function childCardsForParent(parentId) {
     let id = textOrNull(parentId);
     if (!id) return [];
-    return Object.values(getCollection(stateGraph, 'workflowCards'))
+    return workCards()
       .filter(card => textOrNull(card.parentCardId ?? card.parent_card_id) === id);
   }
 
@@ -1910,7 +1918,7 @@ export function createWorkflowBoardService(opts = {}) {
     let projectId = textOrNull(filter.projectId ?? filter.project_id);
     let goalId = textOrNull(filter.goalId ?? filter.goal_id);
     let chatId = textOrNull(filter.chatId ?? filter.chat_id);
-    for (let card of Object.values(getCollection(stateGraph, 'workflowCards'))) {
+    for (let card of workCards()) {
       if (card.boardId !== board.id) continue;
       // A card the current pass already staged a write for is hot state this function cannot see (it
       // reads committed records) — repairing it would overwrite that staged write in the same commit.
@@ -2240,8 +2248,14 @@ export function createWorkflowBoardService(opts = {}) {
   // upstream's admission priority to the max over its transitive waiters so a chain feeding a
   // high-priority card is not starved (inv 24).
 
+  // Every card of the board, internal join barriers included: the dependency engine releases joins and the
+  // materializer reuses them. Scans of work (occupancy, WIP, admission, drives, liveness) use boardWorkCards.
   function boardCardsFor(boardId) {
     return Object.values(getCollection(stateGraph, 'workflowCards')).filter(card => card.boardId === boardId);
+  }
+
+  function boardWorkCards(boardId) {
+    return workCards().filter(card => card.boardId === boardId);
   }
 
   function cardDependsOn(card) {
@@ -2390,7 +2404,7 @@ export function createWorkflowBoardService(opts = {}) {
   // outside the queue. Bounded by the cycle-safe `seen` guard.
   function effectiveAdmissionPriority(card, board) {
     let boardId = board?.id ?? card.boardId;
-    let cards = boardCardsFor(boardId);
+    let cards = boardWorkCards(boardId);
     // downstream adjacency: upstreamId → [dependent cards that wait on it]
     let waitersOf = new Map();
     for (let dependent of cards) {
@@ -2421,7 +2435,7 @@ export function createWorkflowBoardService(opts = {}) {
   // map — bounded O(cards + edges) total, cycle-safe via the per-walk `seen` guard. Returns a Map
   // cardId → effective ordinal.
   function effectiveAdmissionPrioritiesFor(board) {
-    let cards = boardCardsFor(board.id);
+    let cards = boardWorkCards(board.id);
     let waitersOf = new Map();
     for (let dependent of cards) {
       for (let dep of cardDependsOn(dependent)) {
@@ -2908,7 +2922,7 @@ export function createWorkflowBoardService(opts = {}) {
     let principal = daemonPrincipal();
     let currentNow = now();
     let escalated = [];
-    for (let card of boardCardsFor(board.id)) {
+    for (let card of boardWorkCards(board.id)) {
       if (classifier.isTerminal(card.columnId)) continue;
       // A live run is progress, not staleness; and a card never worked is intake, not a stalled run.
       if (activeRunForCard(card.id)) continue;
@@ -2955,7 +2969,7 @@ export function createWorkflowBoardService(opts = {}) {
     let currentNow = now();
     let frozen = [];
     let waiting = [];
-    for (let card of boardCardsFor(board.id)) {
+    for (let card of boardWorkCards(board.id)) {
       if (classifier.isTerminal(card.columnId)) continue;
       let running = Boolean(activeRunForCard(card.id));
       let record = deriveCardWaiting(board, card, {
@@ -3484,6 +3498,7 @@ export function createWorkflowBoardService(opts = {}) {
     let columns = Array.isArray(board.columns) ? board.columns.slice() : [];
     let index = columns.findIndex(column => column.id === columnId);
     if (index < 0) throw new Error(`Workflow column not found: ${columnId}.`);
+    // Join barriers count here on purpose: deleting the column under a pending join would strand it.
     let occupants = Object.values(getCollection(stateGraph, 'workflowCards'))
       .filter(card => card.boardId === board.id && card.columnId === columnId)
       .map(card => card.id);
@@ -3731,7 +3746,7 @@ export function createWorkflowBoardService(opts = {}) {
   function markAwaitingHumanForColumn(board, columnId, principal, runtimeNow) {
     let ops = [];
     let held = [];
-    for (let card of Object.values(getCollection(stateGraph, 'workflowCards'))) {
+    for (let card of workCards()) {
       if (card.boardId !== board.id || card.columnId !== columnId) continue;
       if (getRunsForCard(card.id).some(run => RUNNING_RUN_STATUSES.has(run.status))) continue;
       let flags = new Set(normalizeRecoveryFlags(card.recoveryFlags));
@@ -5928,7 +5943,7 @@ export function createWorkflowBoardService(opts = {}) {
     }
     let classifier = classifyWorkflowGraph(board);
     let ops = [];
-    for (let card of Object.values(getCollection(stateGraph, 'workflowCards'))) {
+    for (let card of workCards()) {
       if (card.boardId !== board.id || card.columnId !== classifyColumnId) continue;
       if (getRunsForCard(card.id).some(run => RUNNING_RUN_STATUSES.has(run.status))) continue;
       let flags = new Set(normalizeRecoveryFlags(card.recoveryFlags));
@@ -5983,7 +5998,7 @@ export function createWorkflowBoardService(opts = {}) {
     }
     let classifier = classifyWorkflowGraph(board);
     let ops = [];
-    for (let card of Object.values(getCollection(stateGraph, 'workflowCards'))) {
+    for (let card of workCards()) {
       if (card.boardId !== board.id || card.columnId !== scopeColumnId) continue;
       let cardRuns = getRunsForCard(card.id);
       if (cardRuns.some(run => RUNNING_RUN_STATUSES.has(run.status))) continue;
@@ -6060,7 +6075,7 @@ export function createWorkflowBoardService(opts = {}) {
       stateGraph.commit(cardOps, sourceForPrincipal(principal));
       return true;
     };
-    for (let cardRef of Object.values(getCollection(stateGraph, 'workflowCards'))) {
+    for (let cardRef of workCards()) {
       if (cardRef.boardId !== board.id) continue;
       // Re-read fresh: earlier iterations' awaits may have let this card move since the loop snapshot.
       let card = getCard(cardRef.id);
@@ -6462,7 +6477,7 @@ export function createWorkflowBoardService(opts = {}) {
     let ops = [];
     let parked = [];
     let notified = [];
-    for (let card of Object.values(getCollection(stateGraph, 'workflowCards'))) {
+    for (let card of workCards()) {
       if (card.boardId !== board.id || card.columnId === laneId) continue;
       if (classifier.isTerminal(card.columnId)) continue;
       if (getRunsForCard(card.id).some(run => RUNNING_RUN_STATUSES.has(run.status))) continue;
@@ -6660,7 +6675,7 @@ export function createWorkflowBoardService(opts = {}) {
     let advanced = [];
     let handoffs = [];
 
-    for (let card of Object.values(getCollection(stateGraph, 'workflowCards'))) {
+    for (let card of workCards()) {
       if (card.boardId !== board.id) continue;
       if (projectId && card.projectId !== projectId) continue;
       if (goalId && card.entityRefs?.goalId !== goalId) continue;
@@ -7160,7 +7175,7 @@ export function createWorkflowBoardService(opts = {}) {
       let orchestrateColumnId = (board.columns ?? []).find(column => textOrNull(column?.automation?.action) === 'orchestrate')?.id;
       let driveSet = new Set([...backlog.promoted.map(p => p.cardId), ...backlog.scopeNeeded]);
       if (orchestrateColumnId) {
-        for (let card of Object.values(getCollection(stateGraph, 'workflowCards'))) {
+        for (let card of workCards()) {
           if (card.boardId === board.id && card.columnId === orchestrateColumnId) driveSet.add(card.id);
         }
       }
@@ -7212,7 +7227,7 @@ export function createWorkflowBoardService(opts = {}) {
   async function redriveRefusedAudits(board, principal) {
     let auditColumnId = columnIdByAction(board, 'audit');
     if (!auditColumnId) return;
-    for (let card of Object.values(getCollection(stateGraph, 'workflowCards'))) {
+    for (let card of workCards()) {
       if (card.boardId !== board.id || card.columnId !== auditColumnId) continue;
       let runs = getRunsForCard(card.id);
       if (runs.some(run => RUNNING_RUN_STATUSES.has(run.status))) continue;
@@ -7826,7 +7841,7 @@ export function createWorkflowBoardService(opts = {}) {
 
   function activeCardsForBoardControl(board, args = {}) {
     let projectId = textOrNull(args.projectId ?? args.project_id);
-    return Object.values(getCollection(stateGraph, 'workflowCards'))
+    return workCards()
       .filter(card => card.boardId === board.id)
       .filter(card => !projectId || card.projectId === projectId)
       .filter(card => activeRunForCard(card.id));
@@ -7834,7 +7849,7 @@ export function createWorkflowBoardService(opts = {}) {
 
   function pausedCardsForBoardControl(board, args = {}) {
     let projectId = textOrNull(args.projectId ?? args.project_id);
-    return Object.values(getCollection(stateGraph, 'workflowCards'))
+    return workCards()
       .filter(card => card.boardId === board.id)
       .filter(card => !projectId || card.projectId === projectId)
       .filter(card => getRunsForCard(card.id).some(run => run.status === 'paused'));
@@ -8243,7 +8258,7 @@ export function createWorkflowBoardService(opts = {}) {
           { action: textOrNull(column?.automation?.action), closeKind: textOrNull(column?.automation?.closeKind) },
         ]),
       );
-      let boardCards = Object.values(getCollection(stateGraph, 'workflowCards'))
+      let boardCards = workCards()
         .filter(other => other.boardId === card.boardId);
       let rollup = summarizeRealizationByRoot(boardCards, card.metadata?.rootCardId ?? card.id, { terminalActions });
       if (rollup.total > 1) {
@@ -9377,7 +9392,7 @@ export function createWorkflowBoardService(opts = {}) {
     // return). Excluding terminals stops the churn and matches decompositionClosesParent: the parent is
     // done, the children own the rest. A still-ACTIVE owner (quality-audit, etc.) is unaffected.
     let terminalClassifier = classifyWorkflowGraph(board);
-    let candidateIds = Object.values(getCollection(stateGraph, 'workflowCards'))
+    let candidateIds = workCards()
       .filter(card => card.boardId === board.id)
       .filter(card => !projectId || card.projectId === projectId)
       .filter(card => !terminalClassifier.isTerminal(card.columnId))

@@ -1,4 +1,5 @@
 import { isPublicMcpToolServer } from './mcp-tool-visibility.js';
+import { isInternalOperationCard } from '../../iso/workflow-board-overview.js';
 import {
   buildDevelopmentMap,
   compactDevelopmentMap,
@@ -942,7 +943,7 @@ function requiredFinalMarkersForWorkflowTask(sg = null, chatId = null, taskId = 
     candidates.push(cardsById[explicitCardId]);
   }
   for (let card of Object.values(cardsById)) {
-    if (!card || card.id === explicitCardId) continue;
+    if (!card || card.id === explicitCardId || isInternalOperationCard(card)) continue;
     let taskIds = workflowCardTaskIds(card);
     if (taskId && taskIds.includes(String(taskId))) {
       candidates.push(card);

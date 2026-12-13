@@ -157,6 +157,33 @@ describe('workflow board occupancy + stale aging (Axis C)', () => {
       return service.columnOccupancyAvailable(board, service.getCard(card.id), automation);
     }
 
+    it('a join barrier occupies no column and is no fanout of its root', () => {
+      let board = service.ensureBoard();
+      let scopeColumnId = board.columns.find(column => column.automation?.action === 'scope').id;
+      let owner = makeCard({ columnId: 'in-progress' });
+      let memberA = makeCard({ columnId: 'in-progress', parentCardId: owner.id });
+      let memberB = makeCard({ columnId: 'in-progress', parentCardId: owner.id });
+      let join = service.materializeJoinCard(board, {
+        mode: 'join',
+        members: [
+          memberA.id,
+          memberB.id,
+        ],
+      }, owner.id);
+      assert.equal(join.kind, 'join');
+      assert.equal(join.columnId, scopeColumnId);
+      let work = makeCard({ columnId: scopeColumnId });
+
+      let gate = columnAvail(service.ensureBoard(), work, { occupancyLimit: 1 });
+      assert.equal(gate.occupancy, 1, 'only the work card occupies the scope column');
+      assert.equal(gate.ok, true);
+
+      let index = service.rootIndex(board.id);
+      let counts = service.perRootConvergenceCounts(service.ensureBoard(), index.rootKeyOf(owner), index);
+      assert.equal(counts.fanout, 3, 'the owner and its two members; the join is no fanout');
+      assert.ok(index.descendantsByRoot.get(index.rootKeyOf(owner)).some(card => card.id === join.id), 'the cascade still sees the join');
+    });
+
     it('orchestrate refuses to start new work when the column is over its occupancy cap', async () => {
       let board = service.ensureBoard();
       // Configure a WIP cap of 2 on the in-progress column (plumbed through normalizeWorkflowAutomation).
