@@ -212,4 +212,16 @@ describe('project scoped frontend data loading', () => {
     assert.match(source, /await fetchProjects\(\)\.catch\(\(error\) => \{\n      settleProjectRegistry\(\);\n      throw error;/);
     assert.match(source, /dashState\.projectHistory = histRes\.projects \|\| \[\];[\s\S]*\} catch \{\}\n    settleProjectRegistry\(\);/);
   });
+
+  // Panels get the server's error text, cancellation and timeouts from the shared HTTP helpers.
+  it('sends project graph reads through the shared MCP and HTTP helpers', () => {
+    let source = readSource('web/app.js');
+    let api = source.slice(source.indexOf('export async function api('), source.indexOf('export const events'));
+
+    assert.match(api, /^export async function api\(endpoint, params = \{\}, options = \{\}\)/);
+    assert.match(api, /if \(tool\) return mcpCall\(serverName, tool\.name, tool\.args\(params\), options\);/);
+    assert.match(api, /return getJson\(`\$\{endpoint\}\$\{qs \? '\?' \+ qs : ''\}`, options\);/);
+    assert.equal(api.includes('fetch('), false);
+    assert.equal(api.includes('API error'), false);
+  });
 });

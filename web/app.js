@@ -10,6 +10,8 @@ import "./components/FollowRibbon/FollowRibbon.js";
 import { ensureNotificationWidget, installBoardNotifier } from "./common/board-notifier.js";
 import { installGoogleAuthNotice } from "./common/google-auth-notice.js";
 import { frameOrTimeout } from "./common/frame.js";
+import { mcpCall } from "./common/mcp-call.js";
+import { getJson } from "./common/http.js";
 import { subscribe as s, onEvent as i } from "./state.js";
 import "./panels/FileTree/FileTree.js";
 import "./panels/CodeViewer/CodeViewer.js";
@@ -117,7 +119,14 @@ export function whenProjectRegistrySettled() {
   return new Promise((resolve) => projectRegistryWaiters.push(resolve));
 }
 
-export async function api(endpoint, params = {}) {
+/**
+ * Project Graph reads by route name. Failures keep the server's or tool's error text (`RequestError`); an abort through
+ * `options.signal` rejects with `AbortError`.
+ * @param {string} endpoint
+ * @param {Object} [params]
+ * @param {{ signal?: AbortSignal, timeoutMs?: number }} [options]
+ */
+export async function api(endpoint, params = {}, options = {}) {
   const urlParams = new URLSearchParams(window.location.search);
   const serverName = urlParams.get('server') || "project-graph";
   let requestProjectId = getApiProjectId(params);
@@ -140,49 +149,11 @@ export async function api(endpoint, params = {}) {
   };
 
   const tool = map[endpoint];
-  if (tool) {
-    const res = await fetch("/api/mcp-call", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        serverName,
-        method: "tools/call",
-        params: {
-          name: tool.name,
-          arguments: tool.args(params)
-        }
-      })
-    });
-    if (!res.ok) throw new Error(`API error: ${res.status}`);
-    const data = await res.json();
-    
-    // Handle JSON-RPC standard error
-    if (data.error) {
-      throw new Error(data.error.message || "Tool error");
-    }
-    // Handle our custom error flag if present
-    if (data.isError) {
-      let errText = "Tool error";
-      if (data.result?.content?.[0]?.text) errText = data.result.content[0].text;
-      else if (data.content?.[0]?.text) errText = data.content[0].text;
-      else errText = data.error || "Tool error";
-      throw new Error(errText);
-    }
-    
-    // Extract text from standard MCP result.content or fallbacks
-    let resultText = data.result?.content?.[0]?.text || data.content?.[0]?.text || data.text || data.response || JSON.stringify(data.result || data);
-    try {
-      return JSON.parse(resultText);
-    } catch {
-      return resultText;
-    }
-  }
+  if (tool) return mcpCall(serverName, tool.name, tool.args(params), options);
 
   params.server = serverName;
   const qs = new URLSearchParams(params).toString();
-  const res = await fetch(`${endpoint}${qs ? '?' + qs : ''}`);
-  if (!res.ok) throw new Error(`API error: ${res.status}`);
-  return res.json();
+  return getJson(`${endpoint}${qs ? '?' + qs : ''}`, options);
 }
 
 export const events = new EventTarget;
