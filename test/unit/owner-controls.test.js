@@ -1,0 +1,239 @@
+import { after, afterEach, before, beforeEach, describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+import { createBoardHarness } from './fixtures/orchestration-board.js';
+import { derivePrincipal } from '../../src/node/server/principal.js';
+
+function configHash(file) {
+  return fs.existsSync(file) ? crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex') : 'absent';
+}
+
+// Owner controls in the shared inspector (4F.15-4F.38): availability with a reason, preview, the same
+// permission, revision and dedup rules as tracker events, handoff with one successor, model override
+// within ceilings, and an independent audit that a stale approval cannot pass.
+describe('owner controls', () => {
+  let configDir;
+  let configPath;
+  let previousConfigPath;
+  let harness;
+  let stopRequests;
+
+  before(() => {
+    configDir = fs.mkdtempSync(path.join(os.tmpdir(), 'owner-controls-config-'));
+    previousConfigPath = process.env.PORTAL_CONFIG_PATH;
+    configPath = path.join(configDir, 'agent-portal.json');
+    process.env.PORTAL_CONFIG_PATH = configPath;
+  });
+
+  after(() => {
+    if (previousConfigPath === undefined) delete process.env.PORTAL_CONFIG_PATH;
+    else process.env.PORTAL_CONFIG_PATH = previousConfigPath;
+    fs.rmSync(configDir, { recursive: true, force: true });
+  });
+
+  beforeEach(() => {
+    harness = createBoardHarness();
+    stopRequests = [];
+    let requestFromChild = harness.pool.proxy.requestFromChild;
+    harness.pool.proxy.requestFromChild = async (server, method, payload, timeout) => {
+      if (payload?.name === 'finish_task') stopRequests.push(payload.arguments.task_id);
+      return requestFromChild(server, method, payload, timeout);
+    };
+  });
+
+  afterEach(async () => {
+    await harness.close();
+    harness.remove();
+  });
+
+  let controls = () => harness.service.ownerControls;
+  let action = (list, name) => list.actions.find(item => item.action === name);
+  let command = (cardId, name, params = {}, extra = {}) => controls().apply({
+    cardId,
+    action: name,
+    commandId: `${name}-${Math.random()}`,
+    expectedVersion: harness.service.getCard(cardId).version,
+    params,
+    reason: `test ${name}`,
+    ...extra,
+  }, {});
+
+  async function executing(cardId) {
+    harness.readyCard(cardId);
+    await harness.service.orchestrateWorkItem({ cardId, force: true });
+    await harness.finish(cardId, 'Plan: do the work.');
+    await harness.service.orchestrateWorkItem({ cardId, force: true });
+    let run = harness.runOf(cardId);
+    assert.equal(run.routing.stage, 'execute');
+    assert.equal(run.status, 'running');
+    return run;
+  }
+
+  it('lists every action with the reason one is unavailable and refuses an unpermitted caller', () => {
+    harness.readyCard('c1');
+    let list = controls().list({ cardId: 'c1' }, {});
+    assert.equal(action(list, 'change_priority').available, true);
+    assert.equal(action(list, 'resume_branch').reason, 'not_paused');
+    assert.equal(action(list, 'cancel_descendants').reason, 'no_open_descendants');
+    assert.equal(action(list, 'request_audit').reason, 'nothing_to_audit');
+    let anonymous = controls().list({ cardId: 'c1' }, { principal: derivePrincipal({ channel: 'unknown' }) });
+    assert.ok(anonymous.actions.every(item => item.reason === 'not_permitted'), 'the server gate decides, not the view');
+  });
+
+  it('previews a change, rejects a stale or repeated command and logs before and after', async () => {
+    harness.readyCard('c1');
+    let preview = await controls().preview({ cardId: 'c1', action: 'change_priority', params: { priority: 'high' } }, {});
+    assert.deepEqual([preview.available, preview.current, preview.proposed, preview.extraRuns], [true, 'normal', 'high', 0]);
+    assert.deepEqual(preview.dependencies.affectedProjects, ['site']);
+    let version = harness.service.getCard('c1').version;
+    let stale = await controls().apply({ cardId: 'c1', action: 'change_priority', commandId: 'p1', expectedVersion: version - 1, params: { priority: 'high' } }, {});
+    assert.deepEqual([stale.ok, stale.status, stale.current.version], [false, 'stale', version]);
+    let applied = await controls().apply({ cardId: 'c1', action: 'change_priority', commandId: 'p1', expectedVersion: version, params: { priority: 'high' } }, {});
+    assert.equal(applied.status, 'priority_changed');
+    assert.equal(harness.service.getCard('c1').priority, 'high');
+    let record = applied.event.sideEffects[0];
+    assert.deepEqual([record.type, record.actor, record.before.priority, record.after.priority, record.outcome], ['owner_command', 'local-human', 'normal', 'high', 'priority_changed']);
+    let again = await controls().apply({ cardId: 'c1', action: 'change_priority', commandId: 'p1', expectedVersion: harness.service.getCard('c1').version, params: { priority: 'low' } }, {});
+    assert.equal(again.status, 'duplicate', 'a repeated click is applied once');
+    assert.equal(harness.service.getCard('c1').priority, 'high');
+  });
+
+  it('pauses and resumes a branch and cancels selected descendants without undoing a publication', async () => {
+    harness.readyCard('root');
+    harness.readyCard('kid-a', { parentCardId: 'root' });
+    harness.readyCard('kid-b', { parentCardId: 'root', metadata: { publication: { branch: 'agent-portal/kid-b', mergeCommit: 'abc' } } });
+    let paused = await command('root', 'pause_branch');
+    assert.deepEqual(paused.event.sideEffects[0].affected.sort(), ['kid-a', 'kid-b', 'root']);
+    assert.ok(harness.service.getCard('kid-a').blockers.includes('Paused by the owner.'));
+    assert.equal(action(controls().list({ cardId: 'root' }, {}), 'pause_branch').reason, 'nothing_to_pause');
+    await command('root', 'resume_branch');
+    assert.equal(harness.service.getCard('kid-a').blockers.includes('Paused by the owner.'), false);
+
+    let preview = await controls().preview({ cardId: 'root', action: 'cancel_descendants', params: { cardIds: ['kid-b'] } }, {});
+    assert.deepEqual(preview.affected.map(item => [item.cardId, item.keeps]), [['kid-b', 'publication']]);
+    let invalid = await controls().preview({ cardId: 'root', action: 'cancel_descendants', params: { cardIds: ['root'] } }, {});
+    assert.equal(invalid.reason, 'invalid_selection');
+    await command('root', 'cancel_descendants', { cardIds: ['kid-b'] });
+    let board = harness.service.ensureBoard();
+    let kidB = harness.service.getCard('kid-b');
+    assert.equal(board.columns.find(column => column.id === kidB.columnId).automation.closeKind, 'rejected');
+    assert.equal(kidB.metadata.publication.mergeCommit, 'abc', 'the completed publication stays');
+    assert.notEqual(harness.service.getCard('kid-a').columnId, kidB.columnId);
+  });
+
+  it('overrides the model of the next run within the ceilings and rejects a forbidden model', async () => {
+    let before = configHash(configPath);
+    await executing('m1');
+    let forbidden = await controls().preview({ cardId: 'm1', action: 'override_model', params: { provider: 'claude', model: 'claude-opus-5-5' } }, {});
+    assert.equal(forbidden.available, false);
+    assert.equal(forbidden.reason, 'model_refused');
+    assert.match(forbidden.detail, /premium/);
+    let refused = await command('m1', 'override_model', { provider: 'claude', model: 'claude-opus-5-5' });
+    assert.deepEqual([refused.ok, refused.reason], [false, 'model_refused']);
+    let preview = await controls().preview({ cardId: 'm1', action: 'override_model', params: { provider: 'claude', model: 'claude-haiku-5-5' } }, {});
+    assert.deepEqual([preview.available, preview.effect, preview.proposed.model], [true, 'next_run', 'claude-haiku-5-5']);
+    let running = harness.runOf('m1');
+    await command('m1', 'override_model', { provider: 'claude', model: 'claude-haiku-5-5' });
+    assert.equal(harness.service.getCard('m1').model, 'claude-haiku-5-5');
+    assert.equal(harness.runOf('m1').id, running.id, 'the running stage keeps its run and model');
+    assert.equal(configHash(configPath), before, 'a task override never changes the defaults');
+  });
+
+  it('hands a running card to exactly one successor after the previous worker stopped', async () => {
+    let run = await executing('h1');
+    let eligible = action(controls().list({ cardId: 'h1' }, {}), 'handoff').choices;
+    let to = eligible[0];
+    assert.ok(to && !eligible.includes(run.routing.role), 'the running worker is not its own successor');
+    await command('h1', 'override_model', { provider: 'claude', model: 'claude-haiku-5-5' });
+    let pending = await command('h1', 'handoff', { agent: to });
+    assert.equal(pending.status, 'handoff_pending', 'the pool has not confirmed the stop yet');
+    assert.ok(run.taskIds.every(taskId => stopRequests.includes(taskId)));
+    assert.equal(harness.sg.get(`workflowRuns/${run.id}`).status, 'stopped');
+    let conflict = await command('h1', 'change_priority', { priority: 'high' });
+    assert.deepEqual([conflict.status, conflict.reason], ['conflict', 'handoff_pending']);
+    let callsBefore = harness.pool.calls.length;
+    assert.deepEqual((await controls().reconcile({}, {})).handoffs, [], 'still pending while the task runs');
+
+    for (let taskId of run.taskIds) harness.sg.merge(`tasks/${taskId}`, { status: 'cancelled' });
+    assert.deepEqual((await controls().reconcile({}, {})).handoffs, ['h1']);
+    let card = harness.service.getCard('h1');
+    assert.equal(card.assignedAgent, to);
+    assert.deepEqual([card.metadata.handoff.phase, card.metadata.handoff.from], ['complete', run.routing.role]);
+    assert.equal(card.blockers.length, 0);
+    await harness.service.drainWorkflowQueue(card.boardId, {});
+    await controls().reconcile({}, {});
+    await harness.service.drainWorkflowQueue(card.boardId, {});
+    let started = harness.pool.calls.slice(callsBefore);
+    assert.equal(started.length, 1, 'one successor');
+    assert.equal(started[0].agent_slug, to);
+    assert.equal(started[0].model, 'claude-haiku-5-5', 'the override takes effect at the next run');
+    assert.match(started[0].prompt, /Handoff: you take over this card/);
+  });
+
+  it('holds acceptance for an independent audit and never closes on a stale approval', async () => {
+    let repo = fs.mkdtempSync(path.join(os.tmpdir(), 'owner-audit-repo-'));
+    let git = args => execFileSync('git', args, { cwd: repo, encoding: 'utf-8' });
+    git(['init', '-q', '-b', 'main']);
+    fs.writeFileSync(path.join(repo, 'page.md'), 'one\n');
+    git(['add', '-A']);
+    git(['-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-qm', 'base']);
+    try {
+      harness.readyCard('a1', { cwd: repo });
+      await harness.service.orchestrateWorkItem({ cardId: 'a1', force: true });
+      await harness.finish('a1', 'Plan: write the page.');
+      let requested = await command('a1', 'request_audit');
+      assert.equal(requested.status, 'audit_requested');
+      let review = harness.pool.calls.at(-1);
+      assert.deepEqual([review.read_only, review.stage, review.agent_slug], [true, 'audit', 'qa-engineer']);
+      assert.notEqual(review.chat_id, harness.service.getCard('a1').entityRefs.chatId, 'a distinct reviewer session');
+      let audit = harness.service.getCard('a1').metadata.independentAudit;
+      assert.equal(audit.status, 'running');
+      assert.equal(action(controls().list({ cardId: 'a1' }, {}), 'request_audit').reason, 'audit_open');
+
+      let closeFailures = async () => {
+        let result = await harness.service.requestWorkflowTransition({ cardId: 'a1', toColumnId: 'done', reason: 'close' }, {});
+        return (result.gateResult?.failures ?? []).map(item => item.gate);
+      };
+      assert.ok((await closeFailures()).includes('independent_audit'), 'acceptance is held');
+
+      // The artifact changes before the reviewer's PASS arrives: the verdict does not count, a recheck starts.
+      fs.writeFileSync(path.join(repo, 'page.md'), 'two\n');
+      harness.sg.merge(`tasks/${audit.taskId}`, { status: 'completed', events: [{ text: 'All good.\nCOMPLETION_PROOF: PASS' }] });
+      await controls().reconcile({}, {});
+      let recheck = harness.service.getCard('a1').metadata.independentAudit;
+      assert.deepEqual([recheck.status, recheck.attempts, recheck.supersedes], ['running', 2, audit.id]);
+      assert.notEqual(recheck.taskId, audit.taskId);
+      assert.ok((await closeFailures()).includes('independent_audit'), 'a stale approval cannot close the card');
+
+      let pass = async taskId => {
+        harness.sg.merge(`tasks/${taskId}`, { status: 'completed', events: [{ text: 'Page checked.\nCOMPLETION_PROOF: PASS' }] });
+        await controls().reconcile({}, {});
+        return harness.service.getCard('a1');
+      };
+      let approved = await pass(recheck.taskId);
+      assert.equal(approved.metadata.independentAudit.status, 'approved');
+      assert.match(approved.metadata.comments.at(-1).body, /Independent audit for local-human: approved/);
+
+      // A later change of the artifacts makes the approval stale again: a recheck holds the card.
+      fs.writeFileSync(path.join(repo, 'page.md'), 'three\n');
+      await controls().reconcile({}, {});
+      let third = harness.service.getCard('a1').metadata.independentAudit;
+      assert.deepEqual([third.status, third.attempts], ['running', 3]);
+      assert.ok((await closeFailures()).includes('independent_audit'));
+
+      // A caller cannot forge the approval through a card update.
+      harness.service.updateWorkItem({ cardId: 'a1', patch: { metadata: { independentAudit: { status: 'approved' } } } }, {});
+      assert.equal(harness.service.getCard('a1').metadata.independentAudit.status, 'running');
+
+      await pass(third.taskId);
+      assert.equal((await closeFailures()).includes('independent_audit'), false, 'the current approval releases the hold');
+    } finally {
+      fs.rmSync(repo, { recursive: true, force: true });
+    }
+  });
+});

@@ -305,6 +305,44 @@ export function createWorkflowBoardRoutes(ctx = {}) {
       }
     },
 
+    // Owner controls of a card (both board views): the actions with the reason one is unavailable, a
+    // preview, and the command itself. A stale or repeated command answers 409 with the current state.
+    'GET /api/workflow-board/card/controls': (req, res) => {
+      try {
+        let result = resolveService().ownerControls.list({
+          cardId: queryValue(req, 'cardId') ?? queryValue(req, 'card_id'),
+        }, mutationContext(req));
+        json(res, result);
+      } catch (error) {
+        routeError(res, error);
+      }
+    },
+
+    'POST /api/workflow-board/card/controls/preview': async (req, res) => {
+      try {
+        let body = await parseBody(req);
+        let result = await resolveService().ownerControls.preview(body, mutationContext(req));
+        json(res, result);
+      } catch (error) {
+        routeError(res, error);
+      }
+    },
+
+    'POST /api/workflow-board/card/controls/apply': async (req, res) => {
+      try {
+        let body = await parseBody(req);
+        let result = await resolveService().ownerControls.apply(body, mutationContext(req));
+        let conflict = [
+          'stale',
+          'duplicate',
+          'conflict',
+        ].includes(result.status);
+        json(res, result, conflict ? 409 : 200);
+      } catch (error) {
+        routeError(res, error);
+      }
+    },
+
     'POST /api/workflow-board/delete': async (req, res) => {
       try {
         let body = await parseBody(req);
