@@ -1,8 +1,5 @@
 import { tPortal } from '../../common/localization.js';
-import {
-  normalizeChatInputState,
-  CHAT_INPUT_PLACEHOLDER_KEYS,
-} from 'symbiote-ui/chat/input-state.js';
+import { normalizeChatInputState } from 'symbiote-ui/chat/input-state.js';
 
 export function getAgentChatInputState({
   adapter = 'pool',
@@ -36,12 +33,9 @@ export function getAgentChatInputState({
     modelInfo,
   });
 
-  let placeholder;
-  if (placeholderKey === CHAT_INPUT_PLACEHOLDER_KEYS.MODEL_INFO) {
-    placeholder = `${modelInfo}  ·  @ mentions, / workflows`;
-  } else {
-    placeholder = tPortal(placeholderKey);
-  }
+  let placeholder = tPortal(placeholderKey, {
+    model: modelInfo,
+  });
 
   return { disabled, placeholder };
 }

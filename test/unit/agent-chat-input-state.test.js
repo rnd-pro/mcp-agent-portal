@@ -17,6 +17,8 @@ import {
 import {
   buildChatTitleRequestNote,
 } from '../../web/panels/AgentChat/chat-title.js';
+import { configurePortalLocalization } from '../../web/common/localization.js';
+import { PORTAL_LOCALE_MESSAGES } from '../../web/common/portal-locales.js';
 
 const ROOT = path.resolve(new URL('../..', import.meta.url).pathname);
 
@@ -74,6 +76,29 @@ describe('agent chat input state', () => {
 
     assert.equal(state.disabled, false);
     assert.equal(state.placeholder, 'pool / gpt-5.1  ·  @ mentions, / workflows');
+  });
+
+  it('translates the model hint of the composer', () => {
+    // English last: the other tests of this file read English text.
+    for (let locale of ['ru', 'es', 'en']) {
+      configurePortalLocalization({
+        location: {
+          pathname: '/',
+          search: `?locale=${locale}`,
+        },
+        document: {},
+      });
+      let state = getAgentChatInputState({
+        adapter: 'pool',
+        chatParams: {
+          model: 'gpt-5.1',
+        },
+      });
+      let hint = PORTAL_LOCALE_MESSAGES[locale]['portal.chat.placeholder.modelInfo'];
+
+      assert.match(hint, /\{model\}/);
+      assert.equal(state.placeholder, hint.replace('{model}', 'pool / gpt-5.1'));
+    }
   });
 
   it('keeps the model requirement for regular pool chats', () => {
