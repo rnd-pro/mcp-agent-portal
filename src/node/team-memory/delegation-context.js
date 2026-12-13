@@ -1,11 +1,13 @@
 // The Portal side of a delegation's run preparation: gathers the inputs of prepareRunContext from the state
-// graph, the portal config and the google-workspace plugin, applies its result to the delegate_task
+// graph, the portal config and the google-workspace plugin, resolves the task's access scope, applies the
+// result to the delegate_task
 // arguments and keeps the latest record per chat (`runPreparations/<chatId>`), against which the next
 // preparation names its triggers.
 import { claudeRunGuard } from '../../../packages/agent-pool-mcp/src/runner/claude-run-guard.js';
 import { readConfig } from '../config-store.js';
 import { pluginServices } from '../plugins/plugin-services.js';
 import { PRODUCTS } from '../google-workspace/permissions.js';
+import { resolveTaskScope, taskScopeSummary } from '../google-workspace/task-scope.js';
 import { prepareRunContext } from './run-preparation.js';
 import { cloudTeamMemory } from './team-memory-agents.js';
 
@@ -75,7 +77,25 @@ export async function prepareDelegationContext(stateGraph, args, options) {
   let project = options.projectId ? stateGraph.get(`projects/${options.projectId}`) ?? {
     id: options.projectId,
   } : null;
+  let guard = claudeRunGuard({
+    stage: args.stage ?? null,
+    readOnly: args.read_only === true,
+  });
+  // One resolved scope per task: the preparation's access check, Agent Pool's run guard, the hub and a
+  // consultation of the task all use it (task-scope.js).
+  let scope = resolveTaskScope({
+    config,
+    role: args.agent_slug ?? null,
+    stage: args.stage ?? null,
+    projectId: options.projectId ?? null,
+    workItem,
+    readOnly: guard.readOnly,
+  });
   let result = await prepareRunContext({
+    route: {
+      ...scope,
+      verified: true,
+    },
     args,
     project: project ? {
       id: options.projectId,
@@ -87,9 +107,7 @@ export async function prepareDelegationContext(stateGraph, args, options) {
     memory,
     routeAccess: workspace?.routeAccess ?? null,
     googleGrant: googleGrantOf(workspace),
-    orchestrateOnly: claudeRunGuard({
-      stage: args.stage ?? null,
-    }).orchestrateOnly,
+    orchestrateOnly: guard.orchestrateOnly,
     teamMemoryRoot: config.agentPortal?.teamMemoryRoot ?? null,
     config: config.agentPortal?.teamMemory ?? {},
   });
@@ -100,6 +118,7 @@ export async function prepareDelegationContext(stateGraph, args, options) {
     reason: 'mandatory_context_unavailable',
     message: `Team Memory cannot be read: ${unavailable.message} Nothing was started.`,
   } : null);
+  args.access_scope = scope;
   if (!refusal) {
     if (!args.system_prompt && result.agentPrompt) args.system_prompt = result.agentPrompt;
     if (result.teamInstructions) args.team_instructions = result.teamInstructions;
@@ -108,6 +127,7 @@ export async function prepareDelegationContext(stateGraph, args, options) {
   return {
     preparation: {
       ...result.record,
+      scope: taskScopeSummary(scope),
       refusal,
     },
     refusal,

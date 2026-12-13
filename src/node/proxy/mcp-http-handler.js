@@ -379,6 +379,7 @@ async function processMessage(msg, req, opts, sessionId) {
         context: {
           verifiedSlug,
           verifiedTaskId: binding?.taskId || undefined,
+          verifiedScope: binding?.scope || undefined,
         },
       });
       return { jsonrpc: '2.0', id: msg.id, result };

@@ -30,7 +30,8 @@ const ORCHESTRATE_STAGES = new Set([
  * @property {object} args delegate_task arguments after routing (agent_slug, stage, stage_skills, files, cwd,
  *   prompt, route, session_id, model, selected_skills)
  * @property {{ id: string, name?: string|null, path?: string|null }|null} [project]
- * @property {{ id?: string|null, title?: string|null, acceptance?: string[], inputRevision?: number|null }|null} [workItem]
+ * @property {{ id?: string|null, title?: string|null, body?: string|null, acceptance?: string[], inputRevision?: number|null }|null} [workItem]
+ * @property {object|null} [route] the task's resolved access scope (google-workspace/task-scope.js), verified
  * @property {object|null} [previous] the chat's previous preparation record
  * @property {ReturnType<import('./cloud-team-memory.js').createCloudTeamMemory>|null} [memory]
  * @property {((route: object, documents: Array<{path: string, id: string}>) => Promise<object>)|null} [routeAccess]
@@ -148,7 +149,8 @@ export async function prepareRunContext(input) {
   let role = args.agent_slug ?? null;
   let stage = args.stage ?? null;
   let orchestrator = role === 'orchestrator' || ORCHESTRATE_STAGES.has(stage);
-  let route = {
+  // The task's resolved scope (task-scope.js) when the caller has one, else the route of role, stage and project.
+  let route = input.route ?? {
     verified: true,
     role,
     stage,

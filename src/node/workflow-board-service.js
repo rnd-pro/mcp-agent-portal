@@ -8870,6 +8870,7 @@ export function createWorkflowBoardService(opts = {}) {
       work_item: {
         id: card.id,
         title: card.title,
+        body: card.body ?? null,
         acceptance: card.acceptanceCriteria,
         inputRevision: card.metadata?.tracker?.revision ?? null,
       },
@@ -11092,6 +11093,7 @@ export function createWorkflowBoardService(opts = {}) {
           work_item: {
             id: card.id,
             title: card.title,
+            body: card.body ?? null,
             acceptance: card.acceptanceCriteria,
             inputRevision: card.metadata?.tracker?.revision ?? null,
           },

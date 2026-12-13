@@ -1940,6 +1940,10 @@ function normalizeRunPreparation(value) {
     },
     teamInstructions: textArray(value.teamInstructions),
     access: value.access && typeof value.access === 'object' ? value.access : null,
+    // The summary of the task's resolved access scope (google-workspace/task-scope.js).
+    scope: value.scope && typeof value.scope === 'object' ? {
+      ...value.scope,
+    } : null,
     refusal: value.refusal && typeof value.refusal === 'object' ? value.refusal : null,
     cost: value.cost && typeof value.cost === 'object' ? {
       ...value.cost,
