@@ -5,6 +5,7 @@ import template from './GroupManager.tpl.js';
 import { buildHash, getRoute, parseQuery, sharedUiStyles as cssShared } from 'symbiote-ui/ui';
 import 'symbiote-ui/board';
 import cssLocal from './GroupManager.css.js';
+import './ResourcePolicy.js';
 import {
   cloneLoadedGroups,
   modelReasoningEfforts,
@@ -66,7 +67,16 @@ export class GroupManager extends Symbiote {
   initCallback() {
     this.ref.refreshBtn.onclick = () => this.loadGroups();
     this.ref.newBtn.onclick = () => this.showCreateForm();
+    this.ref.policyBtn.onclick = () => this.togglePolicy();
     this.loadGroups();
+  }
+
+  // The resource policy editor replaces the group board while it is open.
+  togglePolicy() {
+    let open = this.ref.policy.hidden;
+    this.ref.policy.hidden = !open;
+    this.toggleAttribute('data-policy-open', open);
+    if (open) this.ref.policy.load();
   }
 
   _mcpCall(toolName, args = {}) {

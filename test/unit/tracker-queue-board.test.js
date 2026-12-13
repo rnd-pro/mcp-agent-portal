@@ -405,7 +405,9 @@ describe('tracker queue on the workflow board', () => {
     assert.equal(delegated[0].provider, undefined);
     assert.equal(delegated[0].model, undefined);
     assert.equal(delegated[0].stage, 'orchestrate');
-    assert.equal(delegated[0].complexity, 'high');
+    assert.equal(delegated[0].route.complexity, 'high', 'the Portal resolves complexity into the route');
+    assert.equal(delegated[0].route.model, 'claude-sonnet-5-5', 'orchestrate planning plus high complexity stops at the architecture ceiling');
+    assert.equal(delegated[0].route.tier, 'architecture');
     assert.equal(delegated[0].resource_group, undefined);
     assert.equal(delegated[0].agent_slug, 'orchestrator');
     let [run] = Object.values(sg.get('workflowRuns') ?? {}).filter(item => item.cardId === card.id);

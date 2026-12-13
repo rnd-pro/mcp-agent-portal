@@ -1,6 +1,6 @@
-// Board side of the model routing policy (packages/agent-pool-mcp/src/runner/model-routing.js). The board
-// does not pick models: it tells Agent Pool what a run is (stage, complexity, rework escalation, an owner's
-// authorization) and Agent Pool's policy picks the exact model, which the board records on the run.
+// Board side of the resource policy. The board does not pick models: it supplies the task layer of a run
+// (stage, complexity, rework escalation, an owner's authorization), the delegation resolves the route
+// (resource-policy/resolve-route.js), Agent Pool enforces it, and the board records it on the run.
 import { isDeterministicOperation } from '../../packages/agent-pool-mcp/src/runner/model-routing.js';
 
 /**

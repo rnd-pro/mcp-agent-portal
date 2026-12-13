@@ -8581,11 +8581,13 @@ export function createWorkflowBoardService(opts = {}) {
         text: prompt,
       });
     }
-    // The model comes from Agent Pool's routing policy (stage, role, complexity, rework escalation); only
-    // a card's own provider/model (an owner's explicit override) is passed as a route.
+    // The route comes from the resource policy (prepareDelegateTaskCall resolves it from the project,
+    // role, stage, complexity and rework escalation); a card's own provider/model is the task layer's
+    // explicit override. The run limits are the route's unless the caller passes a timeout.
     let delegateArgs = {
       prompt,
-      timeout: args.timeout || 600,
+      ...(args.timeout ? { timeout: args.timeout } : {}),
+      project_id: card.projectId ?? null,
       cwd: projectSession?.record.cwd ?? (textOrNull(args.cwd) || worktree?.path || cardWorkingDir(card)),
       chat_id: chatId,
       agent_slug: desiredAgent,

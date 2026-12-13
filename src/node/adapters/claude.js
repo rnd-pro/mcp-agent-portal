@@ -2,6 +2,7 @@
 import { spawn } from 'node:child_process';
 import { createClaudeDirectEnv } from '../../../packages/agent-pool-mcp/src/runner/provider-config.js';
 import { claudeRunControls, claudeRunGuard } from '../../../packages/agent-pool-mcp/src/runner/claude-run-guard.js';
+import { claudeRunObservation, loginViolation, recordProviderObservation } from '../../../packages/agent-pool-mcp/src/runner/provider-availability.js';
 
 let DEFAULT_TIMEOUT_SEC = 300;
 
@@ -96,6 +97,7 @@ export function createClaudeAdapter(config = {}) {
           childProc = spawn('claude', args, spawnOpts);
 
           let events = [];
+          let loginBreach = null;
           let stderrData = '';
           let buffer = '';
           let timeoutHandle;
@@ -133,10 +135,22 @@ export function createClaudeAdapter(config = {}) {
             for (let line of lines) {
               let trimmed = line.trim();
               if (!trimmed) continue;
+              let parsed;
               try {
-                events.push(JSON.parse(trimmed));
+                parsed = JSON.parse(trimmed);
               } catch (e) {
                 // Ignore partial JSON chunks during stream
+                continue;
+              }
+              events.push(parsed);
+              // The same login and quota check as Agent Pool runs: an API key login or paid credits stop the run.
+              if (!loginBreach && (parsed.type === 'rate_limit_event' || (parsed.type === 'system' && parsed.subtype === 'init'))) {
+                let observation = claudeRunObservation([parsed]);
+                recordProviderObservation('claude', observation);
+                loginBreach = loginViolation('claude', observation);
+                if (loginBreach && childProc?.pid) {
+                  try { process.kill(-childProc.pid, 'SIGTERM'); } catch (e) { console.warn('[claude] kill failed:', e.message); }
+                }
               }
             }
           });
@@ -165,9 +179,12 @@ export function createClaudeAdapter(config = {}) {
             resolve({
               response: resultEvent?.result ?? assistantMessages.join(''),
               exitCode: code,
-              errors: errors.map((e) => e.error?.message ?? JSON.stringify(e)).concat(stderrData ? [stderrData] : []),
+              errors: (loginBreach ? [loginBreach.message] : [])
+                .concat(errors.map((e) => e.error?.message ?? JSON.stringify(e)))
+                .concat(stderrData ? [stderrData] : []),
               totalEvents: events.length,
               events: extractContentBlocks(events),
+              observed: claudeRunObservation(events),
             });
           });
 

@@ -4,6 +4,13 @@ pg-group-manager {
   display: block;
 }
 
+pg-group-manager[data-policy-open] {
+  .gm-board,
+  .gm-unassigned {
+    display: none;
+  }
+}
+
 .gm-root {
   height: 100%;
   display: flex;

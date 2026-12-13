@@ -15,7 +15,10 @@ import { validateProjectsRoot } from './project-root-routes.js';
 import { createClaudeDirectEnv } from '../../../../packages/agent-pool-mcp/src/runner/provider-config.js';
 import { modelPoolModels } from '../../../../packages/agent-pool-mcp/src/runner/model-pool-provider.js';
 import { readProviderSettings } from '../../../../packages/agent-pool-mcp/src/runner/provider-policy.js';
-import { readModelRouting } from '../../../../packages/agent-pool-mcp/src/runner/model-routing.js';
+import { APPROVAL_MODES, MODEL_TIERS, OBSERVED_MODEL_ACTIONS, readModelRouting } from '../../../../packages/agent-pool-mcp/src/runner/model-routing.js';
+import { VALID_PROVIDERS } from '../../../../packages/agent-pool-mcp/src/runner/provider-registry.js';
+import { POLICY_LAYERS } from '../../resource-policy/resolve-route.js';
+import { policyRevision, previewPolicy, readPolicyDocument, savePolicyDocument } from '../../resource-policy/policy-editor.js';
 
 const PROVIDER_ID_RE = /^[a-z0-9][a-z0-9._-]*$/i;
 const CLAUDE_DIRECT_IGNORED_ENV_KEYS = [
@@ -278,6 +281,58 @@ export function createSettingsRoutes(ctx = {}) {
         providerAuth: providerAuthStatusReader(),
         providers: readProviderSettings(),
       });
+    },
+
+    // Resource policy (the resource editor): enabled providers and the layered model, ceiling and limit
+    // policy in agent-portal.json, with the effective route of every stage and the layer of each value.
+    'GET /api/settings/resource-policy': (_req, res) => {
+      try {
+        let document = readPolicyDocument();
+        let projects = Object.entries(getStateGraph().get('projects') || {})
+          .filter(([, project]) => project && typeof project === 'object')
+          .map(([id, project]) => ({
+            id,
+            name: project.name || id,
+          }));
+        json(res, {
+          revision: policyRevision(document),
+          document,
+          preview: previewPolicy({}, document),
+          projects,
+          catalog: {
+            providers: [...VALID_PROVIDERS],
+            tiers: MODEL_TIERS,
+            approvalModes: APPROVAL_MODES,
+            observedModelActions: OBSERVED_MODEL_ACTIONS,
+            layers: POLICY_LAYERS,
+          },
+        });
+      } catch (err) {
+        json(res, { error: err.message }, 500);
+      }
+    },
+
+    'POST /api/settings/resource-policy/preview': async (req, res) => {
+      try {
+        let { context = {}, document = null } = await parseBody(req);
+        json(res, previewPolicy(context, document ?? readPolicyDocument()));
+      } catch (err) {
+        json(res, { error: err.message }, 400);
+      }
+    },
+
+    'POST /api/settings/resource-policy': async (req, res) => {
+      try {
+        let body = await parseBody(req);
+        let saved = savePolicyDocument(body);
+        if (!saved.ok) {
+          json(res, { errors: saved.errors, revision: saved.revision ?? null }, saved.status);
+          return;
+        }
+        json(res, { ok: true, revision: saved.revision });
+      } catch (err) {
+        json(res, { error: err.message }, 400);
+      }
     },
 
     'GET /api/settings/provider-auth': (_req, res) => {

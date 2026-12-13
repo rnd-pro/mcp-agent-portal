@@ -176,7 +176,7 @@ describe('resource groups demo contract', () => {
     assert.ok(toolDefinitionsSource.includes('approval_mode'), 'agent-pool group schema must publish group-owned approval mode');
     assert.ok(serverSource.includes('resourceGroupApprovalMode(resourceGroup)'), 'delegate_task must resolve approval mode from resource groups');
     assert.ok(serverSource.includes('resourceGroup?.timeout'), 'delegate_task must resolve timeout from resource groups');
-    assert.ok(serverSource.includes('const hasExplicitRuntimeRoute = Boolean(args.provider || args.model)'), 'explicit provider/model overrides must not inherit agent-owned resource groups');
+    assert.ok(serverSource.includes('const hasExplicitRuntimeRoute = Boolean(args.route || args.provider || args.model)'), 'a resolved route or an explicit provider/model must not inherit agent-owned resource groups');
     assert.ok(serverSource.includes('hasExplicitRuntimeRoute ? null : agentDef?.resourceGroup'), 'agent-owned resource groups must only apply when the runtime route is not explicit');
     assert.match(serverSource, /Resource group \\`\$\{resourceGroupName\}\\` not found/, 'missing resource groups must fail instead of falling back silently');
     assert.match(serverSource, /if \(resourceGroupName && !resourceGroup\) \{[\s\S]*isError: true,[\s\S]*\}/, 'missing resource groups must return an MCP error result');

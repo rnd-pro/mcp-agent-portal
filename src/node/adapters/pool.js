@@ -3,6 +3,10 @@ import { resolveAdapter } from './registry.js';
 import { evaluateHostAdmission, waitForHostAdmission } from '../../../packages/agent-pool-mcp/src/runner/host-admission.js';
 import { resolveProvider } from '../../../packages/agent-pool-mcp/src/runner/provider-policy.js';
 import { resolveExecutionRoute } from '../../../packages/agent-pool-mcp/src/runner/execution-route.js';
+import { observedRouteCheck } from '../../../packages/agent-pool-mcp/src/runner/provider-availability.js';
+import { claudeRunGuard } from '../../../packages/agent-pool-mcp/src/runner/claude-run-guard.js';
+import { readModelRouting } from '../../../packages/agent-pool-mcp/src/runner/model-routing.js';
+import { resolveRoute } from '../resource-policy/resolve-route.js';
 import { isValidProvider } from '../../../packages/agent-pool-mcp/src/runner/provider-registry.js';
 
 /** Direct adapter processes per type. */
@@ -30,24 +34,25 @@ function providerRefusal(type) {
 }
 
 /**
- * Provider and exact model of one direct adapter run, from the Agent Pool's routing policy (stage
- * `chat` unless the caller names one). A plugin adapter type the policy names no models for (a model
- * gateway) runs its own configured model. Throws on a refused route: nothing runs.
+ * Provider and exact model of one direct adapter run: the route from the resource policy (stage `chat`
+ * unless the caller names one), checked by Agent Pool's launch check like every other launch. A plugin
+ * adapter type the policy names no models for (a model gateway) runs its own configured model. Throws
+ * on a refused route: nothing runs.
  *
  * @param {string} type
  * @param {object} opts adapter run options
- * @returns {object} the routing decision
+ * @returns {{ok: true, provider: string, model: string|null, routing: object}}
  */
 function routeAdapterRun(type, opts = {}) {
-  let route = resolveExecutionRoute({
+  let resolved = resolveRoute({
     provider: type,
     model: opts.model ?? null,
     stage: opts.stage ?? 'chat',
     complexity: opts.complexity ?? null,
-    source: `the ${type} adapter`,
+    projectId: opts.projectId ?? null,
   });
-  let pluginDefault = !route.ok
-    && route.refusal.reason === 'no_model_for_tier'
+  let pluginDefault = resolved.refused
+    && resolved.reason === 'no_model_for_tier'
     && !opts.model
     && !isValidProvider(type);
   if (pluginDefault) {
@@ -56,17 +61,21 @@ function routeAdapterRun(type, opts = {}) {
       provider: type,
       model: null,
       routing: {
-        ok: true,
         deterministic: false,
         provider: type,
         model: null,
-        tier: route.refusal.tier ?? null,
-        stage: route.refusal.stage ?? opts.stage ?? 'chat',
+        tier: null,
+        stage: resolved.stage ?? opts.stage ?? 'chat',
         source: 'adapter-config',
         reason: `the ${type} adapter runs its configured model`,
       },
     };
   }
+  let route = resolveExecutionRoute({
+    route: resolved,
+    approvalMode: opts.approvalMode ?? null,
+    source: `the ${type} adapter`,
+  });
   if (!route.ok) {
     let error = new Error(route.refusal.message);
     Object.assign(error, {
@@ -156,10 +165,19 @@ export class AdapterPool {
           let result = await instance.run({
             ...opts,
             model: route.model ?? undefined,
+            timeout: opts.timeout ?? route.routing.limits?.softSeconds,
           });
+          // The models the run reported against its route (claude adapter): recorded, and an error when
+          // the policy fails a mismatch.
+          let routeCheck = observedRouteCheck(route.routing, result?.observed ?? null, claudeRunGuard({ stage: route.routing.stage }).subagents);
+          let failOnMismatch = routeCheck.mismatch && readModelRouting().observedModel.onMismatch === 'fail';
           return {
             ...result,
-            routing: route.routing,
+            ...(failOnMismatch ? { errors: [`Route mismatch: the run used ${routeCheck.unexpected.join(', ')} where the route allows ${route.model}.`, ...(result?.errors ?? [])] } : {}),
+            routing: {
+              ...route.routing,
+              routeCheck,
+            },
           };
         } finally {
           this.busySince = 0;
@@ -217,7 +235,10 @@ export class AdapterPool {
         };
         return refusal;
       }
-      let decision = evaluate({ runningTaskCount: this.busyCount() });
+      let decision = evaluate({
+        runningTaskCount: this.busyCount(),
+        provider: isValidProvider(type) ? type : null,
+      });
       if (!decision.admitted) {
         refusal = decision;
         return decision;

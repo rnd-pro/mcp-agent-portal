@@ -10,6 +10,7 @@ import {
   resolveChatDelegationAgent,
 } from '../../iso/chat-orchestration.js';
 import { teamMemoryAgentPrompt } from '../team-memory/team-memory-agents.js';
+import { resolveRoute } from '../resource-policy/resolve-route.js';
 
 export { DEFAULT_CHAT_AGENT, resolveChatCreationAgent };
 const FOCUS_GRAPH_SYMBOL_LIMIT = 8;
@@ -428,6 +429,24 @@ export async function prepareDelegateTaskCall(proxyManager, toolName, args = {},
   delete next.chatId;
   delete next.parentChatId;
   if (!next.resource_group) delete next.resource_group;
+  // The route of the run from the resource policy (src/node/resource-policy/): global, project, role,
+  // stage and task layers. Agent Pool checks it at launch and never re-resolves it. A resource group
+  // picks its own profiles in Agent Pool, which checks each against the same policy.
+  if (!next.resource_group) {
+    next.route = resolveRoute({
+      stage: next.stage ?? null,
+      role: next.agent_slug ?? null,
+      projectId: next.project_id ?? contextChat?.projectId ?? null,
+      complexity: next.complexity ?? null,
+      provider: next.provider ?? null,
+      model: next.model ?? null,
+      escalation: next.escalation ?? null,
+      authorization: next.model_authorization ?? null,
+    });
+  }
+  delete next.project_id;
+  delete next.complexity;
+  delete next.escalation;
   let delegationPolicy = inferDelegationPolicy(next, {
     explicitApprovalMode,
     chatApprovalMode: contextChat?.approval_mode || null,

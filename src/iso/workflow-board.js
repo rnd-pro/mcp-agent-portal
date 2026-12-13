@@ -1137,7 +1137,8 @@ export function addWorkflowUsage(total, usage) {
 /** Complexity levels the model routing policy reads (Agent Pool src/runner/model-routing.js). */
 export const WORKFLOW_COMPLEXITY_LEVELS = ['low', 'normal', 'high'];
 
-const WORKFLOW_ROUTING_TEXT_FIELDS = ['provider', 'model', 'tier', 'stage', 'role', 'complexity', 'source', 'reason', 'message', 'kind', 'subagentModel'];
+const WORKFLOW_ROUTING_TEXT_FIELDS = ['provider', 'model', 'tier', 'stage', 'role', 'projectId', 'complexity', 'source', 'reason', 'message', 'kind', 'subagentModel', 'resolvedBy'];
+const WORKFLOW_ROUTING_SOURCE_FIELDS = ['provider', 'model', 'tier', 'maxTier', 'approvalMode', 'limits'];
 
 /**
  * The model routing decision recorded on a run: what ran (or was refused) and why. Null when absent.
@@ -1154,6 +1155,28 @@ export function normalizeWorkflowRouting(value) {
   if (value.refused === true) routing.refused = true;
   if (value.deterministic === true) routing.deterministic = true;
   if (value.orchestrateOnly === true) routing.orchestrateOnly = true;
+  // The policy layer of each value (resource policy: global, project, role, stage, task), the ceilings
+  // and the run limits the route was checked against.
+  let sources = Object.fromEntries(WORKFLOW_ROUTING_SOURCE_FIELDS
+    .map(field => [field, textOrNull(value.sources?.[field])])
+    .filter(([, layer]) => layer));
+  if (Object.keys(sources).length) routing.sources = sources;
+  let maxTier = textOrNull(value.ceiling?.maxTier);
+  let approvalMode = textOrNull(value.ceiling?.approvalMode);
+  if (maxTier || approvalMode) {
+    routing.ceiling = {
+      maxTier,
+      approvalMode,
+    };
+  }
+  let softSeconds = positiveIntegerOrUndefined(value.limits?.softSeconds);
+  let hardSeconds = positiveIntegerOrUndefined(value.limits?.hardSeconds);
+  if (softSeconds && hardSeconds) {
+    routing.limits = {
+      softSeconds,
+      hardSeconds,
+    };
+  }
   return Object.keys(routing).length ? routing : null;
 }
 

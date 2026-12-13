@@ -681,6 +681,15 @@ export class TaskRouter {
         });
       } catch { /* best effort */ }
     }
+    // The models the run used compared with its route (Agent Pool's observed-model check).
+    let routeCheck = parsedResult?.stats?.routeCheck;
+    if (routeCheck?.checked) {
+      try {
+        sg.merge(`tasks/${taskId}`, {
+          routeCheck,
+        });
+      } catch { /* best effort */ }
+    }
 
     let elapsedSec = startedAt ? Math.round((Date.now() - startedAt) / 1000) : 0;
     let thinkingIndex = msgs.findLastIndex(m => m.role === 'thinking' && m.taskId === taskId && m.done);

@@ -9,14 +9,8 @@ import { createWorkflowBoardService } from '../../src/node/workflow-board-servic
 import { createProjectOrchestrators, projectOrchestratorKey } from '../../src/node/project-orchestrators.js';
 import { humanPrincipal } from '../../src/node/server/principal.js';
 
-const TIER_MODELS = {
-  orchestrate: 'claude-sonnet-5-5',
-  execute: 'claude-sonnet-5-5',
-  audit: 'claude-sonnet-5-5',
-};
-
-// An Agent Pool stub: every delegate starts a task and answers with the routing decision the real pool
-// records (stage, model, the policy sub-agent model and the orchestrate-only guard).
+// An Agent Pool stub: every delegate starts a task and answers with the route the Portal resolved, as the
+// real pool records it after its launch check (plus the policy sub-agent model and the orchestrate-only guard).
 function makePool() {
   let pool = {
     calls: [],
@@ -27,17 +21,12 @@ function makePool() {
         let args = payload.arguments;
         pool.calls.push(args);
         let taskId = `${String(pool.calls.length).padStart(8, '0')}-0000-4000-8000-000000000000`;
-        let escalated = Boolean(args.escalation);
         return {
           content: [{ type: 'text', text: `Started task ${taskId}` }],
           structuredContent: {
             taskId,
             routing: {
-              provider: 'claude',
-              model: escalated ? 'claude-sonnet-5-5' : (TIER_MODELS[args.stage] ?? 'claude-haiku-5-5'),
-              tier: escalated ? 'architecture' : 'planning',
-              stage: args.stage,
-              source: escalated ? 'escalation' : 'policy',
+              ...args.route,
               subagentModel: 'claude-haiku-5-5',
               orchestrateOnly: args.stage === 'orchestrate',
             },
@@ -230,8 +219,9 @@ describe('project orchestrator sessions', () => {
     }], 'test');
     await service.orchestrateWorkItem({ cardId: 'rework', force: true });
     let turn = pool.calls.at(-1);
-    assert.equal(turn.complexity, 'high');
-    assert.equal(turn.escalation.steps, 1);
+    assert.equal(turn.route.complexity, 'high');
+    assert.equal(turn.route.tier, 'architecture', 'complexity high lifts orchestrate to the ceiling, where the rework escalation stops');
+    assert.equal(turn.complexity, undefined, 'Agent Pool gets the resolved route, not the routing inputs');
     assert.equal(turn.session_id, 'session-site', 'an escalated turn resumes the same session on its own model');
     let record = service.projectOrchestrators().find(item => item.key === key);
     assert.equal(record.lastTurn.tier, 'architecture');
