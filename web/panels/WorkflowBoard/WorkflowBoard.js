@@ -828,6 +828,14 @@ export class WorkflowBoard extends Symbiote {
     this.#selectedCardId = cards[0]?.id || '';
   }
 
+  #activeRunCount() {
+    let count = 0;
+    for (let card of this.#getRenderContext().cardsById.values()) {
+      if (cardHasActiveRun(card)) count += 1;
+    }
+    return count;
+  }
+
   #selectedCard() {
     return this.#cardById(this.#selectedCardId);
   }
@@ -1124,7 +1132,7 @@ export class WorkflowBoard extends Symbiote {
     this.ref.boardReadout.title = readoutText;
     this.ref.boardReadout.setAttribute('aria-label', readoutText);
     this.ref.loadStrip.replaceChildren(...[
-      ...boardLoadChips(this.#board?.queue, this.#board?.systemLoad),
+      ...boardLoadChips(this.#board?.queue, this.#board?.systemLoad, this.#activeRunCount()),
       boardQuotaChip(this.#board?.quota),
     ].filter(Boolean).map(chip => makeChip(chip.label, chip.kind, chip)));
   }

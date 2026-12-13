@@ -110,7 +110,7 @@ export class GroupManager extends Symbiote {
       }
       this.renderBoard();
       if (this._codexDiscovery?.error) {
-        this._flashStatus(`Codex model discovery: ${this._codexDiscovery.error}`);
+        this._flashStatus(`Codex model discovery: ${this._codexDiscovery.error}`, 'error');
       }
     } catch (err) {
       console.error('Failed to load groups:', err);
@@ -425,7 +425,7 @@ export class GroupManager extends Symbiote {
         } catch (err) {
           group[el.dataset.field] = previous;
           this.renderBoard();
-          this._flashStatus(`Failed to save ${group.name}: ${err.message}`);
+          this._flashStatus(`Failed to save ${group.name}: ${err.message}`, 'error');
         }
       };
     });
@@ -672,7 +672,7 @@ export class GroupManager extends Symbiote {
           let supported = Array.isArray(meta.supportedReasoningEfforts) &&
             meta.supportedReasoningEfforts.some(e => e.reasoningEffort === nextProfile.reasoningEffort);
           if (!supported) {
-            this._flashStatus(`Invalid reasoning effort: ${nextProfile.reasoningEffort} is not supported by ${nextProfile.model}`);
+            this._flashStatus(`Invalid reasoning effort: ${nextProfile.reasoningEffort} is not supported by ${nextProfile.model}`, 'error');
             return;
           }
         }
@@ -680,7 +680,7 @@ export class GroupManager extends Symbiote {
           let supported = Array.isArray(meta.serviceTiers) &&
             meta.serviceTiers.some(t => t.id === nextProfile.serviceTier);
           if (!supported) {
-            this._flashStatus(`Invalid service tier: ${nextProfile.serviceTier} is not supported by ${nextProfile.model}`);
+            this._flashStatus(`Invalid service tier: ${nextProfile.serviceTier} is not supported by ${nextProfile.model}`, 'error');
             return;
           }
         }
@@ -695,7 +695,7 @@ export class GroupManager extends Symbiote {
     } catch (err) {
       group.profiles = previousProfiles;
       this.renderBoard();
-      this._flashStatus(`Failed to save ${group.name}: ${err.message}`);
+      this._flashStatus(`Failed to save ${group.name}: ${err.message}`, 'error');
     }
   }
 
@@ -711,7 +711,7 @@ export class GroupManager extends Symbiote {
     } catch (err) {
       group.profiles = previousProfiles;
       this.renderBoard();
-      this._flashStatus(`Failed to save ${group.name}: ${err.message}`);
+      this._flashStatus(`Failed to save ${group.name}: ${err.message}`, 'error');
     }
   }
 
@@ -770,7 +770,7 @@ export class GroupManager extends Symbiote {
     } catch (err) {
       agent.resourceGroup = previous;
       this.renderBoard();
-      this._flashStatus(`Failed to move ${agent.slug}: ${err.message}`);
+      this._flashStatus(`Failed to move ${agent.slug}: ${err.message}`, 'error');
     }
   }
 
@@ -833,7 +833,7 @@ export class GroupManager extends Symbiote {
     } catch (err) {
       this.$.groups = previousGroups;
       this.renderBoard();
-      this._flashStatus(`Failed to delete ${groupName}: ${err.message}`);
+      this._flashStatus(`Failed to delete ${groupName}: ${err.message}`, 'error');
     }
   }
 
@@ -851,9 +851,13 @@ export class GroupManager extends Symbiote {
     }).then(() => this.loadGroups()).catch(err => window.alert(`Failed to create group: ${err.message}`));
   }
 
-  _flashStatus(message) {
+  // An error stays visible until the next status; other statuses fade.
+  _flashStatus(message, kind = '') {
+    let isError = kind === 'error';
     this.ref.status.textContent = message;
+    this.ref.status.toggleAttribute('error', isError);
     clearTimeout(this._statusTimer);
+    if (isError) return;
     this._statusTimer = setTimeout(() => { this.ref.status.textContent = ''; }, 2500);
   }
 }

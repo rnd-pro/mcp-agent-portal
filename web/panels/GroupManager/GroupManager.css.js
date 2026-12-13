@@ -34,6 +34,10 @@ pg-group-manager[data-policy-open] {
   font-size: 12px;
   color: var(--sn-sys-success);
   margin-left: auto;
+
+  &[error] {
+    color: var(--sn-sys-danger);
+  }
 }
 
 .gm-title {

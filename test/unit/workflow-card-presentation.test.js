@@ -4,6 +4,7 @@ import { resetLocalization } from 'symbiote-ui/locale';
 
 import { configurePortalLocalization } from '../../web/common/localization.js';
 import {
+  auditVerdictChip,
   deriveCardTicker,
   effectiveColumnAutomation,
   statusChipKind,
@@ -117,6 +118,39 @@ describe('workflow card presentation helpers', () => {
     }, { now });
     assert.equal(leased.kind, 'state');
     assert.equal(leased.label, 'orchestrator · Working · 15s ago');
+  });
+
+  it('shows a failed run without an audit as a run failure, not an audit rejection', () => {
+    let card = {
+      flags: [
+        'needs_audit',
+      ],
+      metadata: {
+        escalation: {
+          kind: 'needs_decision',
+        },
+      },
+      runs: [
+        {
+          id: 'run-1',
+          status: 'error',
+          startedAt: 1,
+        },
+      ],
+    };
+    assert.equal(auditVerdictChip(card).label, '✗ run failed');
+    let rejected = {
+      ...card,
+      raw: {
+        checks: {
+          audit: {
+            status: 'failed',
+            reason: 'missing tests',
+          },
+        },
+      },
+    };
+    assert.equal(auditVerdictChip(rejected).label, '✗ rework');
   });
 });
 

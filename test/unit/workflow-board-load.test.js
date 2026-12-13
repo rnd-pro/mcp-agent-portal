@@ -213,4 +213,15 @@ describe('board host load and active agents while runs are active', () => {
       fs.rmSync(file, { force: true });
     }
   });
+
+  it('counts the board running runs when the Pool reading is behind', () => {
+    let systemLoad = {
+      available: true,
+      capacity: {
+        runningTaskCount: 0,
+      },
+    };
+    assert.equal(boardLoadChips({}, systemLoad, 2).at(-1).label, 'Agents 2');
+    assert.equal(boardLoadChips({}, { available: false }, 2).at(-1).label, 'Agents 2');
+  });
 });

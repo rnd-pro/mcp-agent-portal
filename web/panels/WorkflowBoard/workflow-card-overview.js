@@ -231,7 +231,8 @@ export function childrenChip(card = {}) {
  * @param {object} systemLoad projection `systemLoad`
  * @returns {object[]}
  */
-export function boardLoadChips(queue = {}, systemLoad = {}) {
+// `activeRuns` is the board's own count of running runs; it covers a Pool reading that is not yet current.
+export function boardLoadChips(queue = {}, systemLoad = {}, activeRuns = 0) {
   let depth = Number(queue?.depth) || 0;
   let waiting = queue?.waiting && typeof queue.waiting === 'object' ? queue.waiting : {};
   let waitingCount = Number(queue?.waitingCount) || 0;
@@ -262,7 +263,7 @@ export function boardLoadChips(queue = {}, systemLoad = {}) {
     });
     // The board's own running runs are known without Agent Pool's reading.
     chips.push({
-      label: tPortal('workflow.load.agents', { count: Number(capacity.runningTaskCount) || 0 }),
+      label: tPortal('workflow.load.agents', { count: Math.max(Number(capacity.runningTaskCount) || 0, activeRuns) }),
       icon: 'smart_toy',
       kind: '',
       title: tPortal('workflow.load.unknownTitle'),
@@ -274,7 +275,7 @@ export function boardLoadChips(queue = {}, systemLoad = {}) {
   let cpu = Number(systemLoad.cpu?.loadRatio1m);
   let memory = Number(systemLoad.memory?.usedRatio);
   let agentLimit = Number(capacity.recommendedMaxParallelTasks);
-  let running = Number(capacity.runningTaskCount ?? systemLoad.agents?.ours) || 0;
+  let running = Math.max(Number(capacity.runningTaskCount ?? systemLoad.agents?.ours) || 0, activeRuns);
   chips.push({
     label: tPortal('workflow.load.host', {
       cpu: Number.isFinite(cpu) ? cpu.toFixed(2) : '?',

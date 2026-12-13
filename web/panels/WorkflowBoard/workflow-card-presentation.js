@@ -66,6 +66,9 @@ const STATE_STATUSES = new Set([
 const ERROR_STATUSES = new Set([
   'error', 'failed', 'fail', 'blocked', 'lost', 'cancelled', 'rejected', 'reject',
 ]);
+const FAILED_RUN_STATUSES = new Set([
+  'error', 'failed', 'fail', 'lost',
+]);
 const WARNING_STATUSES = new Set([
   'stale', 'needs_resume', 'needs_audit', 'pendingapproval', 'pending_approval', 'paused',
   'recovery_detected', 'needs_decision', 'needs_human', 'needs_permission', 'needs_context',
@@ -162,6 +165,17 @@ export function auditVerdictChip(card = {}) {
   }
   let flags = Array.isArray(card.flags) ? card.flags : [];
   let needsAudit = flags.includes('needs_audit');
+  // No audit ran: an escalation after a failed run is the run's failure, not an audit verdict.
+  if (!auditRejected(audit) && needsAudit && cardHasAuditEscalation(card) && FAILED_RUN_STATUSES.has(String(latestRun(card)?.status ?? ''))) {
+    let state = card?.metadata?.escalation;
+    let reason = asText(state?.detail || state?.lastEscalation?.detail) || asText(state?.kind || state?.lastEscalation?.kind);
+    let failTitle = tPortal('workflow.card.runFailedTitle');
+    return {
+      label: tPortal('workflow.card.runFailed'),
+      kind: 'error',
+      title: reason ? `${failTitle} · ${reason}` : failTitle,
+    };
+  }
   if (auditRejected(audit) || (needsAudit && cardHasAuditEscalation(card))) {
     let state = card?.metadata?.escalation;
     let reason = (audit && typeof audit === 'object' ? asText(audit.reason) : '')
