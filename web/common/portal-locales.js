@@ -1014,6 +1014,8 @@ export const PORTAL_LOCALE_MESSAGES = Object.freeze({
     'portal.settings.discoveredOpencode': '{count} OpenCode',
     'portal.settings.discoveredCodex': '{count} Codex',
     'portal.settings.discoveryNone': 'None of the enabled providers lists its models through its CLI',
+    // Workflow board filtered by a goal or a chat.
+    'portal.workflow.empty.filtered': 'No cards of this scope match the goal or chat filter.',
   },
   ru: {
     'portal.topbar.workspaceNotSelected': 'Рабочая область не выбрана',
@@ -2030,6 +2032,8 @@ export const PORTAL_LOCALE_MESSAGES = Object.freeze({
     'portal.settings.discoveredOpencode': '{count} OpenCode',
     'portal.settings.discoveredCodex': '{count} Codex',
     'portal.settings.discoveryNone': 'Ни один из включённых провайдеров не перечисляет свои модели через CLI',
+    // Workflow board filtered by a goal or a chat.
+    'portal.workflow.empty.filtered': 'Ни одна карточка этой области не подходит под фильтр цели или чата.',
   },
   es: {
     'portal.topbar.workspaceNotSelected': 'Espacio de trabajo no seleccionado',
@@ -3046,5 +3050,7 @@ export const PORTAL_LOCALE_MESSAGES = Object.freeze({
     'portal.settings.discoveredOpencode': '{count} OpenCode',
     'portal.settings.discoveredCodex': '{count} Codex',
     'portal.settings.discoveryNone': 'Ninguno de los proveedores activos lista sus modelos con su CLI',
+    // Workflow board filtered by a goal or a chat.
+    'portal.workflow.empty.filtered': 'Ninguna tarjeta de este ámbito coincide con el filtro de objetivo o chat.',
   },
 });

@@ -1180,9 +1180,11 @@ export class WorkflowBoard extends Symbiote {
 
   #renderColumns(context = this.#getRenderContext()) {
     let columns = context.columns;
-    let hasCards = columns.some(column => column.cards.length);
-    this.ref.emptyState.hidden = hasCards;
-    this.ref.emptyState.textContent = hasCards ? '' : tPortal('workflow.empty.cards');
+    // Empty columns carry their own placeholders; the block below them only speaks when a goal or chat filter hides
+    // every card of the scope.
+    let filteredOut = context.cards.length > 0 && context.visibleCards.length === 0;
+    this.ref.emptyState.hidden = !filteredOut;
+    this.ref.emptyState.textContent = filteredOut ? tPortal('workflow.empty.filtered') : '';
     let downstream = context.downstreamDependencyCounts;
     this.ref.boardView.setBoard({
       id: this.#board?.boardId || this.#board?.id || '',
