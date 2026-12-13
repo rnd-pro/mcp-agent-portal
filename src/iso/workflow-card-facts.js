@@ -1,0 +1,263 @@
+// Inspector facts of one card, derived from its own records (runs, events, metadata) and the board's
+// cards: usage of the card and of its whole tree without double counting, time, attempts, rework,
+// first-pass acceptance, owner interventions, routing decisions and the execution tree. Pure and shared
+// by the server and the web inspector; every value is measured, none is enforced.
+
+const ORCHESTRATION_STAGES = new Set([
+  'classify',
+  'scope',
+  'orchestrate',
+]);
+const REVIEW_STAGES = new Set([
+  'audit',
+]);
+const RUNNING_STATUSES = new Set([
+  'requested',
+  'running',
+  'recovering',
+]);
+
+function asArray(value) {
+  return Array.isArray(value) ? value : [];
+}
+
+function finiteOrNull(value) {
+  if (value === null || value === undefined || value === '') return null;
+  let number = Number(value);
+  return Number.isFinite(number) ? number : null;
+}
+
+function text(value) {
+  return String(value ?? '').trim();
+}
+
+function rawRun(run) {
+  return run?.raw && typeof run.raw === 'object' ? { ...run.raw, ...run } : run ?? {};
+}
+
+function runStage(run) {
+  return text(run?.routing?.stage ?? run?.stage) || null;
+}
+
+/**
+ * The share a run's tokens belong to: orchestration (classify, scope, orchestrate turns), review
+ * (audit) or execution (everything else that ran a model).
+ * @param {object} run
+ * @returns {'orchestration'|'review'|'execution'}
+ */
+export function runUsageShare(run) {
+  let stage = runStage(run);
+  if (ORCHESTRATION_STAGES.has(stage)) return 'orchestration';
+  if (REVIEW_STAGES.has(stage)) return 'review';
+  return 'execution';
+}
+
+/**
+ * A card's own usage split by share, with the parts that are inside `tokens` (sub-agents, helper,
+ * cache reads, preparation context) and the parts that are not (consultations), and the subscription
+ * usage apart from the API-equivalent cost.
+ * @param {object[]} runs
+ * @returns {object}
+ */
+export function cardUsageShares(runs = []) {
+  let shares = {
+    tokens: 0,
+    runs: 0,
+    orchestration: 0,
+    execution: 0,
+    review: 0,
+    subagentTokens: 0,
+    helperTokens: 0,
+    cacheRead: 0,
+    preparationTokens: 0,
+    consultTokens: 0,
+    consultations: 0,
+    subscriptionTokens: 0,
+    subscriptionRuns: 0,
+    otherBillingTokens: 0,
+    cost: null,
+    unknownCostRuns: 0,
+  };
+  for (let item of asArray(runs)) {
+    let run = rawRun(item);
+    let tokens = finiteOrNull(run.tokens);
+    let usage = run.usage && typeof run.usage === 'object' ? run.usage : {};
+    if (tokens === null && !Object.keys(usage).length && !run.routing) continue;
+    shares.runs += 1;
+    let total = tokens ?? 0;
+    shares.tokens += total;
+    shares[runUsageShare(run)] += total;
+    shares.subagentTokens += finiteOrNull(usage.subagentTokens) ?? 0;
+    shares.helperTokens += finiteOrNull(usage.helperTokens) ?? 0;
+    shares.cacheRead += finiteOrNull(usage.cacheRead) ?? 0;
+    shares.consultTokens += finiteOrNull(usage.consultTokens) ?? 0;
+    shares.consultations += finiteOrNull(usage.consultations) ?? 0;
+    shares.preparationTokens += finiteOrNull(run.preparation?.cost?.tokens) ?? 0;
+    if (text(run.routing?.billing) === 'subscription') {
+      shares.subscriptionTokens += total;
+      shares.subscriptionRuns += 1;
+    } else {
+      shares.otherBillingTokens += total;
+    }
+    let cost = finiteOrNull(run.cost);
+    if (cost === null) shares.unknownCostRuns += 1;
+    else shares.cost = (shares.cost ?? 0) + cost;
+  }
+  return shares;
+}
+
+const ADDITIVE_FIELDS = [
+  'tokens',
+  'runs',
+  'orchestration',
+  'execution',
+  'review',
+  'subagentTokens',
+  'helperTokens',
+  'cacheRead',
+  'preparationTokens',
+  'consultTokens',
+  'consultations',
+  'subscriptionTokens',
+  'subscriptionRuns',
+  'otherBillingTokens',
+  'unknownCostRuns',
+];
+
+/**
+ * Own usage of the card and the aggregate over its tree: each card is counted once by its own runs,
+ * whatever path reaches it, so a child is never added twice and a consultation (a separate share of the
+ * run that asked) is never added to tokens.
+ * @param {object} card
+ * @param {Map<string, object>} cardsById
+ * @param {(card: object) => object} [sharesOf] a card's own shares (the server's projection carries them)
+ * @returns {{own: object, total: object, cards: number}}
+ */
+export function aggregateTreeUsage(card, cardsById = new Map(), sharesOf = item => cardUsageShares(item.runs)) {
+  let own = sharesOf(card);
+  let total = {
+    ...own,
+  };
+  let seen = new Set([
+    card.id,
+  ]);
+  let queue = [...asArray(card.childCardIds)];
+  while (queue.length) {
+    let id = queue.shift();
+    if (seen.has(id)) continue;
+    seen.add(id);
+    let child = cardsById.get(id);
+    if (!child) continue;
+    let shares = sharesOf(child);
+    for (let field of ADDITIVE_FIELDS) total[field] += shares[field];
+    if (shares.cost !== null) total.cost = (total.cost ?? 0) + shares.cost;
+    queue.push(...asArray(child.childCardIds));
+  }
+  return {
+    own,
+    total,
+    cards: seen.size,
+  };
+}
+
+function eventOwnerCommand(event) {
+  let effects = asArray(event?.sideEffects ?? event?.raw?.sideEffects);
+  return effects.find(effect => effect?.type === 'owner_command') ?? null;
+}
+
+/**
+ * Time, attempts, rework, first-pass acceptance and owner interventions of a card.
+ * @param {object} card
+ * @param {{now?: number, auditPassed?: boolean|null}} [options]
+ * @returns {object}
+ */
+export function cardWorkMetrics(card, { now = Date.now(), auditPassed = null } = {}) {
+  let runs = asArray(card.runs).map(rawRun);
+  let activeMs = 0;
+  for (let run of runs) {
+    let start = finiteOrNull(run.startedAt);
+    if (start === null) continue;
+    let end = finiteOrNull(run.completedAt) ?? (RUNNING_STATUSES.has(text(run.status)) ? now : finiteOrNull(run.updatedAt) ?? start);
+    activeMs += Math.max(0, end - start);
+  }
+  let createdAt = finiteOrNull(card.createdAt);
+  let settled = Boolean(card.metadata?.resolution) || card.terminal === true;
+  let endAt = settled ? finiteOrNull(card.updatedAt) ?? now : now;
+  let elapsedMs = createdAt === null ? null : Math.max(0, endAt - createdAt);
+  let executeRuns = runs.filter(run => runStage(run) === 'execute').length;
+  let auditRuns = runs.filter(run => runStage(run) === 'audit').length;
+  let reworkRuns = Math.max(0, executeRuns - 1);
+  let events = asArray(card.events);
+  let interventions = events.filter(event => eventOwnerCommand(event)
+    || text(event?.actor ?? event?.raw?.actor) === 'human').length;
+  return {
+    activeMs,
+    waitingMs: elapsedMs === null ? null : Math.max(0, elapsedMs - activeMs),
+    attempts: runs.length,
+    executeRuns,
+    auditRuns,
+    reworkRuns,
+    reworkCycles: finiteOrNull(card.metadata?.reworkCycles) ?? 0,
+    firstPassAccepted: auditPassed === null ? null : auditPassed && reworkRuns === 0,
+    interventions,
+  };
+}
+
+/**
+ * The reason of every routing decision on the card, newest first: the run's stage, model, tier, the
+ * layer each value came from and the stated reason, or the refusal.
+ * @param {object} card
+ * @returns {Array<{runId: string|null, stage: string|null, model: string|null, tier: string|null, refused: boolean, reason: string, sources: object}>}
+ */
+export function routingDecisions(card) {
+  return asArray(card.runs).map(rawRun)
+    .filter(run => run.routing)
+    .sort((a, b) => (finiteOrNull(b.startedAt) ?? 0) - (finiteOrNull(a.startedAt) ?? 0))
+    .map(run => ({
+      runId: run.id ?? null,
+      stage: runStage(run),
+      model: text(run.routing.model) || null,
+      tier: text(run.routing.tier) || null,
+      refused: run.routing.refused === true,
+      readOnly: run.routing.readOnly === true,
+      reason: text(run.routing.message ?? run.routing.reason),
+      sources: run.routing.sources && typeof run.routing.sources === 'object' ? run.routing.sources : {},
+    }));
+}
+
+/**
+ * The execution tree under a card: child cards with their state, and per run the native sub-agents and
+ * consultations it started (those stay inside the run).
+ * @param {object} card
+ * @param {Map<string, object>} cardsById
+ * @returns {{children: Array<{id: string, title: string, columnId: string|null, depth: number}>, subagents: number, consultations: number}}
+ */
+export function executionTree(card, cardsById = new Map()) {
+  let children = [];
+  let seen = new Set([
+    card.id,
+  ]);
+  let walk = (ids, depth) => {
+    for (let id of asArray(ids)) {
+      if (seen.has(id)) continue;
+      seen.add(id);
+      let child = cardsById.get(id);
+      children.push({
+        id,
+        title: text(child?.title) || id,
+        columnId: child?.columnId ?? null,
+        depth,
+      });
+      if (child) walk(child.childCardIds, depth + 1);
+    }
+  };
+  walk(card.childCardIds, 1);
+  let shares = cardUsageShares(card.runs);
+  let subagents = asArray(card.runs).map(rawRun)
+    .reduce((sum, run) => sum + (finiteOrNull(run.usage?.subagents) ?? 0), 0);
+  return {
+    children,
+    subagents,
+    consultations: shares.consultations,
+  };
+}

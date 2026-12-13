@@ -188,6 +188,7 @@ export const WORKFLOW_WAITING_REASONS = [
   'backoff',
   'return',
   'run_error',
+  'audit_hold',
 ];
 
 // A human reply return is minted by replyToCard with a stable `reply-<hash>` eventId — that prefix
@@ -229,7 +230,48 @@ const CAPACITY_WAIT_LIFECYCLES = [
  *   never reported as waiting. maxBlockedAgeMs: the dependency escalation horizon, for `dueAt`.
  *   capacityWait: the card's queue entry record of an Agent Pool admission refusal.
  */
+// The wait class of a waiting record: what has to happen for the card to move again. Every class is a
+// wait, never a failure (a refused route is a failure and is listed apart).
+const CAPACITY_CAUSE_CLASSES = {
+  orchestrator_busy: 'orchestrator',
+  cooldown: 'quota',
+  quota: 'quota',
+};
+const WAIT_REASON_CLASSES = {
+  dependency: 'dependency',
+  audit_hold: 'approval',
+  backoff: 'recovery',
+  return: 'recovery',
+  run_error: 'recovery',
+};
+
+/** Wait classes, in the order the owner reads them. */
+export const WORKFLOW_WAIT_CLASSES = ['resource', 'quota', 'dependency', 'context', 'orchestrator', 'approval', 'recovery'];
+
+/**
+ * @param {{reason: string, cause?: string}} waiting
+ * @param {object} card
+ * @returns {string}
+ */
+export function workflowWaitClass(waiting, card = {}) {
+  if (waiting.reason === 'capacity') return CAPACITY_CAUSE_CLASSES[waiting.cause] ?? 'resource';
+  if (waiting.reason === 'human') {
+    // A run refused because its mandatory context does not fit or cannot be resolved parks for a person,
+    // but what it waits for is context, not an approval.
+    return objectOrEmpty(card.metadata).routeRefusal?.kind === 'context' ? 'context' : 'approval';
+  }
+  return WAIT_REASON_CLASSES[waiting.reason] ?? 'recovery';
+}
+
 export function deriveWorkflowWaiting(card = {}, opts = {}) {
+  let waiting = deriveWaitingRecord(card, opts);
+  return waiting ? {
+    ...waiting,
+    waitClass: workflowWaitClass(waiting, card),
+  } : null;
+}
+
+function deriveWaitingRecord(card = {}, opts = {}) {
   if (opts.isTerminal === true || opts.hasActiveRun === true) return null;
   let now = Number(opts.now);
   let metadata = objectOrEmpty(card.metadata);
@@ -300,6 +342,12 @@ export function deriveWorkflowWaiting(card = {}, opts = {}) {
   // 6. Run-error resume — recovery flags mark interrupted/failed work the daemon reconcile re-drives.
   if (normalizeRecoveryFlags(card.recoveryFlags).length) {
     return waitingRecord('run_error', null, null, 'daemon', 'reconcile', wake);
+  }
+
+  // 7. Acceptance held for an independent audit the owner requested.
+  let audit = objectOrEmpty(metadata.independentAudit);
+  if (audit.status && audit.status !== 'approved') {
+    return waitingRecord('audit_hold', audit.requestedAt, null, 'reviewer', 'review', wake);
   }
   return null;
 }
@@ -1137,7 +1185,7 @@ export function addWorkflowUsage(total, usage) {
 /** Complexity levels the model routing policy reads (Agent Pool src/runner/model-routing.js). */
 export const WORKFLOW_COMPLEXITY_LEVELS = ['low', 'normal', 'high'];
 
-const WORKFLOW_ROUTING_TEXT_FIELDS = ['provider', 'model', 'tier', 'stage', 'role', 'projectId', 'complexity', 'source', 'reason', 'message', 'kind', 'subagentModel', 'resolvedBy'];
+const WORKFLOW_ROUTING_TEXT_FIELDS = ['provider', 'model', 'tier', 'stage', 'role', 'projectId', 'complexity', 'source', 'reason', 'message', 'kind', 'subagentModel', 'resolvedBy', 'billing'];
 const WORKFLOW_ROUTING_SOURCE_FIELDS = ['provider', 'model', 'tier', 'maxTier', 'approvalMode', 'limits'];
 
 /**
@@ -1155,6 +1203,7 @@ export function normalizeWorkflowRouting(value) {
   if (value.refused === true) routing.refused = true;
   if (value.deterministic === true) routing.deterministic = true;
   if (value.orchestrateOnly === true) routing.orchestrateOnly = true;
+  if (value.readOnly === true) routing.readOnly = true;
   // The policy layer of each value (resource policy: global, project, role, stage, task), the ceilings
   // and the run limits the route was checked against.
   let sources = Object.fromEntries(WORKFLOW_ROUTING_SOURCE_FIELDS

@@ -91,6 +91,7 @@ import {
 import { createOrchestratorLeases } from './orchestration/orchestrator-lease.js';
 import { createOrchestrationState } from './orchestration/orchestration-state.js';
 import { defaultProvider } from '../../packages/agent-pool-mcp/src/runner/provider-policy.js';
+import { cardUsageShares } from '../iso/workflow-card-facts.js';
 
 const WORKFLOW_SOURCE = 'workflow-board';
 // Card metadata the worktree lifecycle alone writes (provision/commit/merge/cleanup). createOrUpdateCard
@@ -5224,6 +5225,8 @@ export function createWorkflowBoardService(opts = {}) {
       },
       // Kanban facts derived once here so the face projection (newest run only) still carries them.
       usage: summarizeCardUsage(runs),
+      // Own usage by share and billing over all runs, so a view can add up a card tree from faces.
+      usageShares: cardUsageShares(runs),
       routing: latestCardRouting(runs),
       refusals: cardRoutingRefusals(runs),
       orchestrator: cardProjectOrchestrator(card, context.orchestrators),

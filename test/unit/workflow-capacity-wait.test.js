@@ -173,6 +173,11 @@ describe('workflow board: resource waiting is not failure (F2)', () => {
     assert.equal(entry.capacityWait.attempts, 3);
     assert.equal(entry.capacityWait.load.loadRatio1m, 1.8);
     assert.equal(waitingOf(card.id).reason, 'capacity');
+    assert.equal(waitingOf(card.id).waitClass, 'resource');
+    // One capacity queue (Agent Pool's ledger): every retry names the same slot key, project and priority.
+    assert.deepEqual([...new Set(pool.calls.map(call => `${call.admission_id}|${call.admission_project}|${call.admission_priority}`))], [
+      `${entry.admissionId}|capacity|1`,
+    ]);
     // One chat, one goal and one prompt message across the attempts.
     let chat = sg.getChat(current.entityRefs.chatId);
     assert.equal(chat.messages.filter(message => message.role === 'user').length, 1);
