@@ -92,8 +92,12 @@ export function eventInScope(event, context) {
   // MAIN also reads where a child card closes: a dependency on a child card resolves there.
   if (context.scope === MAIN_SCOPE) return Boolean(mainRecords || (card && !card.parentCardId) || closesCard(event, context));
   if (!card || context.projectKeyOf(card) !== context.scope) return false;
-  let onlyMainDecisions = eventRecords(event, 'decision').length
-    && eventRecords(event, 'decision').every(record => decisionScope(record) === MAIN_SCOPE);
+  // An event of MAIN decisions only stays out; an intake that carries MAIN decisions as well is the
+  // project's too (its task, revision and goal), and the fold skips the MAIN decisions in it.
+  let decisions = eventRecords(event, 'decision');
+  let onlyMainDecisions = decisions.length > 0
+    && decisions.length === (event.sideEffects ?? []).length
+    && decisions.every(record => decisionScope(record) === MAIN_SCOPE);
   return !onlyMainDecisions;
 }
 
