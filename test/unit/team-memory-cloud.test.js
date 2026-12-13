@@ -212,6 +212,14 @@ describe('Team Memory documents through the Google Workspace integration', () =>
         },
       },
       async fetch(url, init) {
+        // Revision checks of the cache (Drive metadata) answer one fixed revision.
+        if (url.includes('?fields=')) {
+          return new Response(JSON.stringify({
+            version: '1',
+          }), {
+            status: 200,
+          });
+        }
         requests.push([
           url,
           init.headers.Authorization,

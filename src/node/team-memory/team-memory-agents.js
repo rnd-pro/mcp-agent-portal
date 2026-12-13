@@ -1,8 +1,8 @@
 import { readConfig } from '../config-store.js';
 import { pluginServices } from '../plugins/plugin-services.js';
-import { createCloudTeamMemory, createWorkspaceDocReader, TeamMemoryError } from './cloud-team-memory.js';
+import { createCloudTeamMemory, createWorkspaceDocReader, createWorkspaceRevisionReader, TeamMemoryError } from './cloud-team-memory.js';
 
-/** @type {{ entryPoint: string, workspace: object, memory: ReturnType<typeof createCloudTeamMemory> } | null} */
+/** @type {{ entryPoint: string, workspace: object, metadataCatalog: string|null, memory: ReturnType<typeof createCloudTeamMemory> } | null} */
 let current = null;
 
 /**
@@ -22,13 +22,17 @@ export function cloudTeamMemory(options = {}) {
   if (!workspace) {
     throw new TeamMemoryError('unavailable', 'Team Memory lives in Google Workspace, but the google-workspace plugin is not running.');
   }
-  if (current?.entryPoint !== entryPoint || current.workspace !== workspace) {
+  let metadataCatalog = config.agentPortal?.teamMemory?.metadataCatalog ?? null;
+  if (current?.entryPoint !== entryPoint || current.workspace !== workspace || current.metadataCatalog !== metadataCatalog) {
     current = {
       entryPoint,
       workspace,
+      metadataCatalog,
       memory: createCloudTeamMemory({
         entryPoint,
+        metadataCatalog,
         readDocument: createWorkspaceDocReader(workspace),
+        readRevision: createWorkspaceRevisionReader(workspace),
       }),
     };
   }

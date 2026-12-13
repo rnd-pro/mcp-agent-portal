@@ -1,4 +1,5 @@
 import { parseMarkdownFrontmatter } from '../agents/frontmatter.js';
+import { documentLink, parseMetadataCatalog } from './metadata-catalog.js';
 
 const DRIVE_FILES_API = 'https://www.googleapis.com/drive/v3/files';
 const DOC_URL_RE = /https:\/\/docs\.google\.com\/document\/d\/([\w-]+)/;
@@ -65,18 +66,16 @@ export function parseCatalog(markdown) {
 }
 
 /**
- * Catalog path of a skill named in an agent's frontmatter: `skills/<any>/<name>.md` or
- * `skills/<any>/<name>/SKILL.md`.
+ * Catalog path of a skill named in an agent's frontmatter or selected for a run: `skills/<any>/<name>.md` or
+ * `skills/<any>/<name>/SKILL.md`, else a workflow `workflows/<any>/<name>.md`.
  * @param {Map<string, string>} catalog
  * @param {string} name
  * @returns {string | null}
  */
 export function skillPath(catalog, name) {
-  for (let path of catalog.keys()) {
-    if (!path.startsWith('skills/')) continue;
-    if (path.endsWith(`/${name}.md`) || path.endsWith(`/${name}/SKILL.md`)) return path;
-  }
-  return null;
+  let paths = [...catalog.keys()];
+  let matches = (prefix) => paths.find(path => path.startsWith(prefix) && (path.endsWith(`/${name}.md`) || path.endsWith(`/${name}/SKILL.md`)));
+  return matches('skills/') ?? matches('workflows/') ?? null;
 }
 
 /**
@@ -115,119 +114,244 @@ export function createWorkspaceDocReader(workspace) {
 }
 
 /**
+ * Drive metadata of a file (`fields`, e.g. `version,modifiedTime` or `parents`), read over REST with the
+ * integration's identity: revision checks and folder ancestry cost one small request each.
+ * @param {object} workspace the `googleWorkspace` plugin service
+ * @returns {(id: string, fields: string) => Promise<object>}
+ */
+export function createWorkspaceFileMetadataReader(workspace) {
+  return async (id, fields) => {
+    let url = `${DRIVE_FILES_API}/${encodeURIComponent(id)}?fields=${encodeURIComponent(fields)}&supportsAllDrives=true`;
+    for (let attempt = 0; ; attempt += 1) {
+      let token = await workspace.account.getAccessToken({
+        forceRefresh: attempt > 0,
+      });
+      let response = await workspace.fetch(url, {
+        headers: {
+          Authorization: `Bearer ${token}`,
+        },
+      });
+      if (response.status === 401 && attempt === 0) continue;
+      if (!response.ok) {
+        throw new TeamMemoryError('unavailable', `Google Drive could not read the metadata of ${id} (${response.status}).`);
+      }
+      return response.json();
+    }
+  };
+}
+
+/**
+ * The current revision of a document (Drive `version`, which grows with every change). Validating a cached
+ * document costs one metadata request instead of an export.
+ * @param {object} workspace the `googleWorkspace` plugin service
+ * @returns {(id: string) => Promise<string>}
+ */
+export function createWorkspaceRevisionReader(workspace) {
+  let metadata = createWorkspaceFileMetadataReader(workspace);
+  return async (id) => {
+    let meta = await metadata(id, 'version,modifiedTime');
+    return String(meta.version ?? meta.modifiedTime ?? '');
+  };
+}
+
+/**
  * Team Memory as it lives now: Google Docs are the source of truth, and the entry point document links every
  * document by its source path. Agent definitions (`agents/<slug>.md`) and the skills they name are resolved
  * there and assembled into the agent's prompt like the local agent files were (frontmatter skills first, inline
  * `{{skill:name}}` in place, joined by `---`); an orchestrator also gets the catalog of the other agents.
- * Documents are cached for a few minutes.
+ *
+ * With `readRevision` the document cache is revision-validated: a cached text is reused only while the
+ * document's revision is unchanged, so a document edit applies at the next preparation. Without it documents
+ * are cached for `ttlMs`. `open()` starts a preparation: it checks each revision once and counts the requests.
  * @param {object} options
  * @param {string} options.entryPoint entry point document URL or id
  * @param {(id: string, mimeType: 'text/plain' | 'text/markdown') => Promise<string>} options.readDocument
+ * @param {(id: string) => Promise<string>} [options.readRevision]
+ * @param {string} [options.metadataCatalog] metadata catalog document URL or id (activation rules)
  * @param {() => number} [options.now]
  * @param {number} [options.ttlMs]
  */
 export function createCloudTeamMemory(options) {
-  let { readDocument, now = Date.now, ttlMs = CACHE_TTL_MS } = options;
+  let { readDocument, readRevision = null, now = Date.now, ttlMs = CACHE_TTL_MS } = options;
   let entryId = documentId(options.entryPoint);
   if (!entryId) throw new TeamMemoryError('not_configured', `The Team Memory entry point "${options.entryPoint}" is not a Google Docs URL or id.`);
-  /** @type {Map<string, { at: number, value: Promise<any> }>} */
+  let metadataCatalogId = options.metadataCatalog ? documentId(options.metadataCatalog) : null;
+  /** @type {Map<string, { at: number, revision: string|null, value: Promise<string> }>} */
   let cache = new Map();
 
-  function cached(key, load) {
-    let entry = cache.get(key);
-    if (entry && now() - entry.at < ttlMs) return entry.value;
-    let value = load();
-    cache.set(key, {
-      at: now(),
-      value,
-    });
-    value.catch(() => cache.delete(key));
-    return value;
-  }
+  function open() {
+    /** @type {Map<string, Promise<string|null>>} */
+    let revisions = new Map();
+    let stats = {
+      revisionChecks: 0,
+      exports: 0,
+      cacheHits: 0,
+      bytes: 0,
+    };
+    /** @type {Record<string, { id: string, revision: string|null }>} */
+    let used = {};
 
-  function catalog() {
-    return cached('catalog', async () => parseCatalog(await readDocument(entryId, 'text/markdown')));
-  }
+    function revisionOf(id) {
+      if (!readRevision) return Promise.resolve(null);
+      if (!revisions.has(id)) {
+        stats.revisionChecks += 1;
+        revisions.set(id, readRevision(id));
+      }
+      return revisions.get(id);
+    }
 
-  function documentText(path) {
-    return cached(`doc:${path}`, async () => {
+    async function text(id, mimeType, label) {
+      let key = `${id}:${mimeType}`;
+      let revision = await revisionOf(id);
+      let entry = cache.get(key);
+      let fresh = entry && (readRevision ? entry.revision === revision : now() - entry.at < ttlMs);
+      if (fresh) {
+        stats.cacheHits += 1;
+      } else {
+        stats.exports += 1;
+        let value = readDocument(id, mimeType);
+        entry = {
+          at: now(),
+          revision,
+          value,
+        };
+        cache.set(key, entry);
+        value.catch(() => {
+          if (cache.get(key) === entry) cache.delete(key);
+        });
+      }
+      let body = await entry.value;
+      if (!fresh) stats.bytes += body.length;
+      if (label) {
+        used[label] = {
+          id,
+          revision,
+        };
+      }
+      return body;
+    }
+
+    let catalogValue = null;
+    function catalog() {
+      catalogValue ??= text(entryId, 'text/markdown', 'entry-point').then(parseCatalog);
+      return catalogValue;
+    }
+
+    async function documentByPath(path) {
       let id = (await catalog()).get(path);
       if (!id) throw new TeamMemoryError(path.startsWith('agents/') ? 'agent_not_found' : 'skill_not_found', `Team Memory has no document for ${path}.`);
-      return readDocument(id, 'text/plain');
-    });
-  }
-
-  async function skillText(name) {
-    let path = skillPath(await catalog(), name);
-    if (!path) throw new TeamMemoryError('skill_not_found', `Team Memory has no skill "${name}".`);
-    return (await documentText(path)).trim();
-  }
-
-  async function agentDefinition(slug) {
-    let raw = await documentText(`agents/${slug}.md`);
-    let parsed = parseMarkdownFrontmatter(raw) ?? {
-      meta: {},
-      body: raw.trim(),
-    };
-    let { meta, body } = parsed;
-    return {
-      slug: meta.name || slug,
-      description: meta.description || '',
-      role: meta.role || 'executor',
-      resourceGroup: meta.resource_group || meta.resourceGroup || meta.group || null,
-      skills: Array.isArray(meta.skills) ? meta.skills : [],
-      body,
-    };
-  }
-
-  async function agentSlugs() {
-    return [...(await catalog()).keys()]
-      .map(path => path.match(/^agents\/([^/]+)\.md$/)?.[1])
-      .filter(Boolean);
-  }
-
-  async function agentCatalog(excludeSlug) {
-    let lines = [];
-    for (let slug of (await agentSlugs()).filter(item => item !== excludeSlug)) {
-      let agent = await agentDefinition(slug);
-      let group = agent.resourceGroup ? `, group: ${agent.resourceGroup}` : '';
-      lines.push(`- **${slug}** (${agent.role}${group}): ${agent.description}`);
+      return {
+        path,
+        id,
+        link: documentLink(id),
+        text: await text(id, 'text/plain', path),
+        revision: (await revisionOf(id)),
+      };
     }
-    return lines.length ? `[Available Agents]\n${lines.join('\n')}` : '';
+
+    async function skillDocument(name) {
+      let path = skillPath(await catalog(), name);
+      if (!path) throw new TeamMemoryError('skill_not_found', `Team Memory has no skill "${name}".`);
+      return documentByPath(path);
+    }
+
+    async function agentDefinition(slug) {
+      let raw = (await documentByPath(`agents/${slug}.md`)).text;
+      let parsed = parseMarkdownFrontmatter(raw) ?? {
+        meta: {},
+        body: raw.trim(),
+      };
+      let { meta, body } = parsed;
+      return {
+        slug: meta.name || slug,
+        description: meta.description || '',
+        role: meta.role || 'executor',
+        resourceGroup: meta.resource_group || meta.resourceGroup || meta.group || null,
+        skills: Array.isArray(meta.skills) ? meta.skills : [],
+        body,
+      };
+    }
+
+    async function agentSlugs() {
+      return [...(await catalog()).keys()]
+        .map(path => path.match(/^agents\/([^/]+)\.md$/)?.[1])
+        .filter(Boolean);
+    }
+
+    async function agentCatalog(excludeSlug) {
+      let lines = [];
+      for (let slug of (await agentSlugs()).filter(item => item !== excludeSlug)) {
+        let agent = await agentDefinition(slug);
+        let group = agent.resourceGroup ? `, group: ${agent.resourceGroup}` : '';
+        lines.push(`- **${slug}** (${agent.role}${group}): ${agent.description}`);
+      }
+      return lines.length ? `[Available Agents]\n${lines.join('\n')}` : '';
+    }
+
+    return {
+      catalog,
+      documentByPath,
+      skillDocument,
+
+      /** Entries of the metadata catalog, or null when no metadata catalog is configured. */
+      async metadataCatalog() {
+        if (!metadataCatalogId) return null;
+        return parseMetadataCatalog(await text(metadataCatalogId, 'text/markdown', 'metadata-catalog'));
+      },
+
+      /**
+       * An agent with its assembled prompt. Skills of the work stage are added after the role's own skills.
+       * @param {string} slug
+       * @param {object} [options]
+       * @param {string[]} [options.stageSkills]
+       */
+      async resolveAgent(slug, { stageSkills = [] } = {}) {
+        let { body, ...agent } = await agentDefinition(slug);
+        agent.skills = [...new Set([...agent.skills, ...stageSkills])];
+        let parts = [];
+        for (let name of agent.skills) parts.push((await skillDocument(name)).text.trim());
+        let inline = new Map();
+        for (let [, name] of body.matchAll(/\{\{skill:([\w][\w-]*)\}\}/g)) {
+          if (!inline.has(name)) inline.set(name, (await skillDocument(name)).text.trim());
+        }
+        parts.push(body.replace(/\{\{skill:([\w][\w-]*)\}\}/g, (_, name) => inline.get(name)));
+        let prompt = parts.join('\n\n---\n\n');
+        if (agent.role === 'orchestrator') {
+          let others = await agentCatalog(agent.slug);
+          if (others) prompt += `\n\n${others}`;
+        }
+        return {
+          ...agent,
+          prompt,
+        };
+      },
+
+      listAgents: agentSlugs,
+
+      /** Documents this preparation used, by source path, with their revisions. */
+      used: () => ({
+        ...used,
+      }),
+      stats: () => ({
+        ...stats,
+      }),
+    };
   }
 
   return {
     entryId,
+    open,
 
     /**
-     * An agent with its assembled prompt. Skills of the work stage are added after the role's own skills.
+     * An agent with its assembled prompt (one preparation).
      * @param {string} slug
      * @param {object} [options]
      * @param {string[]} [options.stageSkills]
      * @returns {Promise<{ slug: string, description: string, role: string, resourceGroup: string | null, skills: string[], prompt: string }>}
      */
-    async resolveAgent(slug, { stageSkills = [] } = {}) {
-      let { body, ...agent } = await agentDefinition(slug);
-      agent.skills = [...new Set([...agent.skills, ...stageSkills])];
-      let parts = [];
-      for (let name of agent.skills) parts.push(await skillText(name));
-      let inline = new Map();
-      for (let [, name] of body.matchAll(/\{\{skill:([\w][\w-]*)\}\}/g)) {
-        if (!inline.has(name)) inline.set(name, await skillText(name));
-      }
-      parts.push(body.replace(/\{\{skill:([\w][\w-]*)\}\}/g, (_, name) => inline.get(name)));
-      let prompt = parts.join('\n\n---\n\n');
-      if (agent.role === 'orchestrator') {
-        let others = await agentCatalog(agent.slug);
-        if (others) prompt += `\n\n${others}`;
-      }
-      return {
-        ...agent,
-        prompt,
-      };
-    },
+    resolveAgent: (slug, resolveOptions) => open().resolveAgent(slug, resolveOptions),
 
     /** Slugs of the agents the entry point lists. */
-    listAgents: agentSlugs,
+    listAgents: () => open().listAgents(),
   };
 }
