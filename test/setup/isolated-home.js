@@ -22,11 +22,17 @@ let pathOverrides = [
   'PORTAL_STATE_PATH',
   'PORTAL_WAL_PATH',
   'PORTAL_CHATS_DIR',
+  'PORTAL_LOCAL_GATEWAY_DIR',
 ];
 for (let name of pathOverrides) delete process.env[name];
 process.env.AGENT_POOL_LEDGER_DIR = path.join(portalHome, 'agent-pool-ledger');
 process.env.AGENT_POOL_SESSION_USAGE_DIR = path.join(portalHome, 'claude-session-usage');
 process.env.AGENT_POOL_AVAILABILITY_FILE = path.join(portalHome, 'provider-availability.json');
+// No suite starts the built-in local gateway: no port 80 listener, no portal.local mDNS announcement.
+process.env.PORTAL_LOCAL_GATEWAY = 'off';
+// Core MCP servers run from the checkout's submodules, never from the npm release through npx: a released
+// Project Graph starts its own gateway on port 80 when the temporary HOME has none running.
+process.env.AGENT_PORTAL_BUNDLED_SERVERS = '1';
 
 const { portalConfigPath, portalStateDir, sharedPortalDir } = await import('../../src/node/ops/portal-paths.js');
 const { getPortalStatePath } = await import('../../packages/agent-pool-mcp/src/runtime/paths.js');
