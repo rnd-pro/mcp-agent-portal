@@ -52,6 +52,24 @@ pg-resource-policy {
     margin-bottom: var(--sn-space-sm);
   }
 
+  .rp-choices {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--sn-space-md);
+    margin-bottom: var(--sn-space-sm);
+    font-size: 12px;
+
+    .rp-providers {
+      margin-bottom: 0;
+    }
+  }
+
+  .rp-choices-label {
+    min-width: 120px;
+    color: var(--sn-sys-on-surface-dim);
+  }
+
   .rp-providers {
     display: flex;
     flex-wrap: wrap;

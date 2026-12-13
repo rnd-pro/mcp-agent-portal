@@ -1,5 +1,6 @@
 import { tPortal } from '../../common/localization.js';
 import { checkPassed } from '../../../src/iso/workflow-board.js';
+import { awaitsDecisionWithoutAudit } from './workflow-card-inspector-decision.js';
 import {
   latestRun,
   formatDuration,
@@ -163,6 +164,8 @@ export function auditVerdictChip(card = {}) {
       title: signedBy ? `${passTitle} · ${signedBy}` : passTitle,
     };
   }
+  // A card waiting for a decision before any audit ran has no audit verdict and no run failure to show.
+  if (!auditRejected(audit) && awaitsDecisionWithoutAudit(card)) return null;
   let flags = Array.isArray(card.flags) ? card.flags : [];
   let needsAudit = flags.includes('needs_audit');
   // No audit ran: an escalation after a failed run is the run's failure, not an audit verdict.
@@ -232,8 +235,9 @@ export function cardFooterChips(card = {}, { blockedBy = 0, unlocks = 0, agentCh
   let duration = formatDuration(run);
   let stateChip = liveStatus === 'running' ? null : waitingChip(card);
   let auditChip = auditVerdictChip(card);
+  let awaitsDecision = awaitsDecisionWithoutAudit(card);
   let flagChips = (Array.isArray(card.flags) ? card.flags : [])
-    .filter(flag => !(auditChip && flag === 'needs_audit'))
+    .filter(flag => !((auditChip || awaitsDecision) && flag === 'needs_audit'))
     .slice(0, 2)
     .map(flag => ({ label: flagLabel(flag), kind: flagChipKind(flag) }));
 

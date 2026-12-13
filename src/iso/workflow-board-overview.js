@@ -2,7 +2,7 @@
 // own records: runs, queue entries and the project orchestrator registry. Pure and shared by the
 // server projection and the web board, so the global and the project-filtered view read one shape.
 
-import { addWorkflowUsage } from './workflow-board.js';
+import { addWorkflowUsage, isRecoveryRecord } from './workflow-board.js';
 
 /** Card kinds that are internal coordination records, never shown as board cards. */
 const INTERNAL_CARD_KINDS = new Set([
@@ -47,7 +47,8 @@ export function isInternalOperationCard(card = {}) {
  * Pool counts them in the run total); `subagentTokens` and `helperTokens` are their shares, and
  * consultations the runs initiated are a separate share (`consultTokens`), never added to `tokens`.
  * `cost` sums the API-equivalent cost of the runs that reported one; runs without a reported total or
- * cost are counted in `unknownRuns` and `unknownCostRuns`, never as 0. Null when no run reported anything.
+ * cost are counted in `unknownRuns` and `unknownCostRuns`, never as 0. The recovery record lists the tasks of
+ * the other runs and is left out. Null when no run reported anything.
  * @param {object[]} runs
  * @returns {object|null}
  */
@@ -61,6 +62,7 @@ export function summarizeCardUsage(runs = []) {
   };
   let reported = false;
   for (let run of asArray(runs)) {
+    if (isRecoveryRecord(run)) continue;
     let usage = run?.usage && typeof run.usage === 'object' ? run.usage : {};
     let tokens = finiteOrNull(run?.tokens);
     let agentRun = Boolean(run?.routing) || tokens !== null || Object.keys(usage).length > 0;

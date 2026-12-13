@@ -23,6 +23,8 @@ import {
   normalizeWorkflowLeaseInput,
   normalizeWorkflowLifecycle,
   normalizeWorkflowRunInput,
+  isRecoveryRecord,
+  recoveryRecordId,
   normalizeWorkflowRouting,
   normalizeWorkflowUsage,
   addWorkflowUsage,
@@ -635,6 +637,7 @@ const RESULT_DELIVERY_REASONS = {
   approval_required: 'Google holds the write for a person\'s approval',
   revision_unavailable: 'the document revision could not be read',
   write_uncertain: 'the write may or may not have landed; the next delivery reads the document first',
+  document_not_allowed: 'the document is not on the result delivery allow list',
 };
 
 function withResultDelivery(card, record) {
@@ -1927,7 +1930,7 @@ export function createWorkflowBoardService(opts = {}) {
   function formatRootConvergenceBreaches(breaches = []) {
     return breaches
       .map((breach) => {
-        if (breach.dimension === 'spendUsd') return `spend $${breach.spent.toFixed(4)}/$${breach.limit}`;
+        if (breach.dimension === 'spendUsd') return `API-equivalent estimate $${breach.spent.toFixed(4)} of $${breach.limit}`;
         let label = breach.dimension === 'runCount' ? 'runs' : breach.dimension;
         return `${label} ${breach.spent}/${breach.limit}`;
       })
@@ -7112,6 +7115,8 @@ export function createWorkflowBoardService(opts = {}) {
           }, { id: run.id, now: currentNow, updatedAt: currentNow }) });
           continue;
         }
+        // The recovery record lists the tasks of the card's runs; their usage belongs to those runs.
+        if (isRecoveryRecord(run)) continue;
         let tokens = run.tokens == null ? runtimeTaskTokenTotal(run, runtimeTasks) : null;
         let usage = run.usage == null ? runtimeTaskUsage(run, runtimeTasks) : null;
         let cost = run.cost == null ? runtimeTaskCost(run, runtimeTasks) : null;
@@ -8902,7 +8907,25 @@ export function createWorkflowBoardService(opts = {}) {
       };
     }
     // The Doc revision the work of this task input revision starts from: its result is written only onto it.
+    // A document outside the allow list refuses the run before it starts, and the card waits for a decision.
     if (resultDocumentOf(card)) {
+      let admission = await resultDelivery.admit(card);
+      if (!admission.ok) {
+        return {
+          ok: false,
+          sideEffects: [{ type: 'delegate_task', status: 'failed', reason: admission.message, runId: run.id }],
+          taskIds: [],
+          chatId: card.entityRefs.chatId,
+          goalId: card.entityRefs.goalId,
+          routing: {
+            refused: true,
+            kind: 'result_document',
+            reason: admission.reason,
+            message: admission.message,
+            stage,
+          },
+        };
+      }
       let documentBaseline = await resultDelivery.baseline(card, workRevisionOf(card));
       if (documentBaseline) {
         persistCardMetadata(card, metadata => {
@@ -9203,6 +9226,11 @@ export function createWorkflowBoardService(opts = {}) {
 
   function routeRefusalDecisionText(board, card, refusal) {
     let stage = refusal.stage ?? cardColumnAction(board, card);
+    if (refusal.kind === 'result_document') {
+      return `The ${stage} run of ${card.id} did not start: ${refusal.message ?? RESULT_DELIVERY_REASONS[refusal.reason]} `
+        + 'Nothing was read from or written to that document. Decide: correct the result document of the task, '
+        + 'add it to the allow list, or reject the card.';
+    }
     let cause = [refusal.kind, refusal.reason].filter(Boolean).join(' ');
     return `Agent Pool refused the ${stage} route of ${card.id} (${cause}): ${refusal.message ?? 'no message'}. `
       + 'Waiting or retrying cannot start it. Decide: change the card provider or model, add a model '
@@ -10222,7 +10250,7 @@ export function createWorkflowBoardService(opts = {}) {
         createdAt: current.createdAt,
         updatedAt: currentNow,
       });
-      let runId = `recovery-${slugSegment(current.id)}`;
+      let runId = recoveryRecordId(slugSegment(current.id));
       let run = normalizeWorkflowRunInput({
         id: runId,
         boardId: current.boardId,

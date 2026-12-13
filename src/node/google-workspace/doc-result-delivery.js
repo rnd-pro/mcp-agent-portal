@@ -1,5 +1,6 @@
 import { readConfig } from '../config-store.js';
 import { pluginServices } from '../plugins/plugin-services.js';
+import { withinFolders } from './agent-scope.js';
 
 /**
  * Revision-guarded delivery of a card's result to a Google Doc. A card names its result document in
@@ -12,6 +13,9 @@ import { pluginServices } from '../plugins/plugin-services.js';
  * lost response, a stopped process) reads the Doc first: when the marker is there the earlier write landed and
  * nothing is written again. A Doc changed by someone else is a conflict for a person to decide, and a result
  * produced for an older task input revision is fenced: it is never written.
+ *
+ * Only an allowed document takes a result: one the installation lists, or one under a listed folder. A card
+ * naming any other document is refused before any Google call to that document (`document_not_allowed`).
  */
 
 /**
@@ -94,9 +98,29 @@ function refusalOf(error) {
  * @param {(input: { documentId: string, block: string, requiredRevision: string }) => Promise<{ revision?: string|null }|unknown>} options.write
  *   appends `block` at the end of the body only while the Doc is at `requiredRevision`
  * @param {DeliveryJournal} options.journal exactly-once record per card run
+ * @param {(documentId: string) => Promise<{ ok: boolean, message?: string }>} [options.allows] whether a document may
+ *   take results; every document when omitted (the installation's delivery always passes its allow list)
  * @param {() => number} [options.now]
  */
-export function createDocResultDelivery({ read, write, journal, now = Date.now }) {
+export function createDocResultDelivery({ read, write, journal, allows = async () => ({ ok: true }), now = Date.now }) {
+  /**
+   * Whether the card's result document may take its result. A refusal names the reason and the document.
+   * @param {object} card
+   * @returns {Promise<{ ok: true } | { ok: false, reason: 'document_not_allowed', documentId: string, message: string }>}
+   */
+  async function admit(card) {
+    let document = resultDocumentOf(card);
+    if (!document) return { ok: true };
+    let verdict = await allows(document.documentId);
+    if (verdict.ok) return { ok: true };
+    return {
+      ok: false,
+      reason: 'document_not_allowed',
+      documentId: document.documentId,
+      message: verdict.message ?? `Result document ${document.documentId} is not on the allow list.`,
+    };
+  }
+
   /**
    * The baseline to record before a delegation, or null when the card has no result document or its baseline
    * already belongs to this task input revision. A failed read records no baseline, so the close surfaces it
@@ -113,6 +137,12 @@ export function createDocResultDelivery({ read, write, journal, now = Date.now }
       inputRevision,
       baselinedAt: now(),
     };
+    let admission = await admit(card);
+    if (!admission.ok) {
+      next.baseRevision = null;
+      next.baselineError = admission.message;
+      return next;
+    }
     try {
       next.baseRevision = (await read(document.documentId)).revision;
       delete next.baselineError;
@@ -187,6 +217,14 @@ export function createDocResultDelivery({ read, write, journal, now = Date.now }
       error: error.message,
       ...(recorded?.attempted || recorded?.status === 'writing' ? { attempted: true } : {}),
     });
+    let admission = await admit(card);
+    if (!admission.ok) {
+      return settle({
+        status: 'failed',
+        reason: admission.reason,
+        error: admission.message,
+      });
+    }
     let stale = staleOf();
     if (stale) {
       return settle({
@@ -303,6 +341,7 @@ export function createDocResultDelivery({ read, write, journal, now = Date.now }
   }
 
   return {
+    admit,
     baseline,
     deliver,
   };
@@ -345,6 +384,10 @@ export function docsRefusal(error) {
   return null;
 }
 
+function idList(value) {
+  return Array.isArray(value) ? value.map(item => String(item ?? '').trim()).filter(Boolean) : [];
+}
+
 function withRefusal(error) {
   error.reason = docsRefusal(error) ?? error.reason;
   return error;
@@ -354,7 +397,9 @@ function withRefusal(error) {
  * The installation's delivery through the Google Workspace integration, or null while it is off. It reads the
  * Doc with the Docs `read_doc` tool and appends with `update_doc` (a `documents.batchUpdate` with one insertText
  * at the end of the body and `writeControl.requiredRevisionId`), both through the queue's Docs permission
- * (`permissions.queue.docs`: `write`). Other tool names can be set in
+ * (`permissions.queue.docs`: `write`). `plugins["google-workspace"].resultDelivery.allow` (`{ files, folders }`)
+ * lists the documents and folders that may take results; a folder is matched through the Drive parents of the
+ * document (a metadata read). Without an allow list no document takes a result. Other tool names can be set in
  * `plugins["google-workspace"].resultDelivery` (`{ readTool, updateTool }`).
  * @param {object} options
  * @param {DeliveryJournal} options.journal
@@ -369,9 +414,37 @@ export function createWorkspaceDocResultDelivery({ journal, now, services = plug
     if (!service) throw new Error('Google Workspace is not connected.');
     return service.client('queue', 'docs');
   };
+  let allows = async (documentId) => {
+    let allow = settings().allow ?? {};
+    let files = new Set(idList(allow.files));
+    let folders = new Set(idList(allow.folders));
+    if (files.has(documentId)) return { ok: true };
+    if (!files.size && !folders.size) {
+      return {
+        ok: false,
+        message: 'No result document is allowed: plugins["google-workspace"].resultDelivery.allow lists none.',
+      };
+    }
+    let parentsOf = services.get('googleWorkspace')?.parentsOf;
+    if (folders.size && parentsOf) {
+      try {
+        if (await withinFolders(documentId, folders, parentsOf)) return { ok: true };
+      } catch (error) {
+        return {
+          ok: false,
+          message: `The folders of result document ${documentId} could not be read: ${error.message}`,
+        };
+      }
+    }
+    return {
+      ok: false,
+      message: `Result document ${documentId} is neither listed nor under a listed folder in plugins["google-workspace"].resultDelivery.allow.`,
+    };
+  };
   return createDocResultDelivery({
     journal,
     now,
+    allows,
     read: async (documentId) => {
       let value;
       try {

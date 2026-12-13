@@ -282,6 +282,37 @@ describe('revision-guarded result delivery', () => {
     assert.equal(doc.reads, 0);
   });
 
+  it('refuses a document outside the allow list before any read or write', async () => {
+    let doc = createDoc(3);
+    let checked = [];
+    let delivery = createDocResultDelivery({
+      read: doc.read,
+      write: doc.write,
+      journal: createJournal(),
+      allows: async (documentId) => {
+        checked.push(documentId);
+        return {
+          ok: false,
+          message: `${documentId} is not listed.`,
+        };
+      },
+    });
+    let baseline = await delivery.baseline(cardWith({
+      documentId: DOC,
+    }), 1);
+    assert.equal(baseline.baseRevision, null);
+    assert.equal(baseline.baselineError, `${DOC} is not listed.`);
+    let record = await delivery.deliver(deliveryInput('3'));
+    assert.equal(record.status, 'failed');
+    assert.equal(record.reason, 'document_not_allowed');
+    assert.deepEqual(checked, [
+      DOC,
+      DOC,
+    ]);
+    assert.equal(doc.reads, 0);
+    assert.equal(doc.writes.length, 0);
+  });
+
   it('flags a write the read-back does not show', async () => {
     let doc = createDoc(3);
     doc.write = async () => ({
@@ -298,9 +329,10 @@ describe('revision-guarded result delivery', () => {
 });
 
 describe('Docs adapter for the Workspace integration', () => {
-  function fakeWorkspace(calls, answers) {
+  function fakeWorkspace(calls, answers, extra = {}) {
     return {
       get: name => (name === 'googleWorkspace' ? {
+        ...extra,
         client: (consumer, product) => ({
           callTool: async (tool, args) => {
             calls.push({
@@ -322,7 +354,19 @@ describe('Docs adapter for the Workspace integration', () => {
     let body = 'Existing\n';
     let delivery = createWorkspaceDocResultDelivery({
       journal: createJournal(),
-      config: {},
+      config: {
+        plugins: {
+          'google-workspace': {
+            resultDelivery: {
+              allow: {
+                files: [
+                  DOC,
+                ],
+              },
+            },
+          },
+        },
+      },
       services: fakeWorkspace(calls, {
         read_doc: () => ({
           content: {
@@ -388,6 +432,84 @@ describe('Docs adapter for the Workspace integration', () => {
       'update_doc',
       'read_doc',
     ]);
+  });
+
+  it('takes results only for a listed document or one under a listed folder, without a Docs call for any other', async () => {
+    let calls = [];
+    let parentReads = [];
+    let parents = {
+      'doc-in-folder': [
+        'folder-sub',
+      ],
+      'folder-sub': [
+        'folder-allowed',
+      ],
+      'doc-elsewhere': [
+        'folder-other',
+      ],
+    };
+    let services = fakeWorkspace(calls, {}, {
+      parentsOf: async (id) => {
+        parentReads.push(id);
+        return parents[id] ?? [];
+      },
+    });
+    let delivery = createWorkspaceDocResultDelivery({
+      journal: createJournal(),
+      services,
+      config: {
+        plugins: {
+          'google-workspace': {
+            resultDelivery: {
+              allow: {
+                files: [
+                  'doc-listed',
+                ],
+                folders: [
+                  'folder-allowed',
+                ],
+              },
+            },
+          },
+        },
+      },
+    });
+    let admit = documentId => delivery.admit(cardWith({
+      documentId,
+    }));
+    assert.deepEqual(await admit('doc-listed'), {
+      ok: true,
+    });
+    assert.deepEqual(parentReads, [], 'a listed document needs no Drive read');
+    assert.deepEqual(await admit('doc-in-folder'), {
+      ok: true,
+    });
+    let refused = await admit('doc-elsewhere');
+    assert.equal(refused.ok, false);
+    assert.equal(refused.reason, 'document_not_allowed');
+    assert.match(refused.message, /neither listed nor under a listed folder/);
+
+    let record = await delivery.deliver({
+      ...deliveryInput('3'),
+      card: cardWith({
+        documentId: 'doc-elsewhere',
+        baseRevision: '3',
+        inputRevision: 1,
+      }),
+    });
+    assert.equal(record.reason, 'document_not_allowed');
+
+    let unlisted = createWorkspaceDocResultDelivery({
+      journal: createJournal(),
+      services,
+      config: {},
+    });
+    let none = await unlisted.admit(cardWith({
+      documentId: 'doc-listed',
+    }));
+    assert.equal(none.ok, false);
+    assert.match(none.message, /lists none/);
+    assert.deepEqual(calls, [], 'no Docs tool was called for a refused document');
   });
 
   it('maps Docs errors to refusals', () => {
@@ -482,8 +604,9 @@ describe('release tail delivers the result document', () => {
   let idSeq;
   let doc;
   let service;
+  let delegations;
 
-  function createService() {
+  function createService({ allows } = {}) {
     service = createWorkflowBoardService({
       stateGraph: sg,
       now: () => now++,
@@ -491,6 +614,7 @@ describe('release tail delivers the result document', () => {
       projectRoot: tmpDir,
       proxyManager: {
         requestFromChild: async () => ({
+          delegated: ++delegations,
           content: [
             {
               type: 'text',
@@ -523,6 +647,7 @@ describe('release tail delivers the result document', () => {
         available: false,
       }),
       docResultDelivery: createDocResultDelivery({
+        allows,
         read: (...args) => doc.read(...args),
         write: (...args) => doc.write(...args),
         journal: {
@@ -648,6 +773,7 @@ describe('release tail delivers the result document', () => {
     });
     now = 1000;
     idSeq = 0;
+    delegations = 0;
     doc = createDoc(3);
   });
 
@@ -687,6 +813,50 @@ describe('release tail delivers the result document', () => {
     });
 
     assert.equal(service.getCard('starting').metadata.resultDocument.baseRevision, '3');
+  });
+
+  it('refuses the run of a card whose document is outside the allow list and parks it, without a Google call', async () => {
+    createService({
+      allows: async documentId => ({
+        ok: false,
+        message: `Result document ${documentId} is neither listed nor under a listed folder.`,
+      }),
+    });
+    service.createOrUpdateCard({
+      id: 'unlisted',
+      title: 'Card unlisted',
+      body: 'Work item.',
+      columnId: 'ready',
+      projectId: 'agent-portal',
+      domain: 'backend',
+      owner: 'orchestrator',
+      acceptanceCriteria: [
+        'Done',
+      ],
+      actor: 'test',
+      metadata: {
+        resultDocument: {
+          documentId: DOC,
+        },
+      },
+    });
+
+    await service.orchestrateWorkItem({
+      cardId: 'unlisted',
+      force: true,
+    });
+
+    let card = service.getCard('unlisted');
+    assert.equal(card.metadata.escalation.kind, 'needs_decision');
+    assert.match(card.metadata.escalation.lastEscalation.detail, /did not start: Result document doc-result-fixture is neither listed/);
+    assert.match(card.metadata.escalation.lastEscalation.detail, /Nothing was read from or written to that document/);
+    assert.equal(card.recoveryFlags.includes('needs_audit'), false);
+    assert.equal(delegations, 0, 'no run started');
+    assert.equal(doc.reads, 0);
+    assert.equal(doc.writes.length, 0);
+    let run = Object.values(sg.get('workflowRuns') || {}).find(item => item.cardId === 'unlisted');
+    assert.equal(run.status, 'failed');
+    assert.equal(run.routing.reason, 'document_not_allowed');
   });
 
   it('writes the work result onto the baseline and closes the card', async () => {

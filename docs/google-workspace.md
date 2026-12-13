@@ -96,6 +96,18 @@ Each consumer has a level per product: `none`, `read` or `write`. Read allows on
 
 Every run's preparation records whether the route can read the Team Memory documents it used. The check lists the agents' Docs tools and applies the scope, with no model involved.
 
+### Result documents
+
+A card's result is appended to its result document (ARCHITECTURE.md, Docs result delivery) by the queue consumer, which then needs `docs: "write"`. Only allowed documents take results:
+
+```json
+"resultDelivery": {
+  "allow": { "files": ["<result document id>"], "folders": ["<results folder id>"] }
+}
+```
+
+A document that is neither listed nor under a listed folder is refused before the card's run starts, and the card waits for a decision. Without `allow` no document takes a result. `readTool` and `updateTool` name other Docs tools when needed (defaults `read_doc` and `update_doc`).
+
 `endpoint` picks the server flavour: `v1self` (default) for clients that cannot answer approval prompts, or `v1`, which adds the tools that may ask for approval.
 
 ## Quota

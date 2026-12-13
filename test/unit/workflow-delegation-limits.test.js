@@ -124,7 +124,7 @@ describe('delegation limits of the board', () => {
       let spent = withRouting({ delegation: { maxSpendUsd: 0.5 } }, () => service.perRootConvergenceAvailable(board, card));
       assert.equal(spent.ok, false);
       assert.deepEqual(spent.breaches.map(breach => breach.dimension), ['spendUsd']);
-      assert.match(spent.reason, /spend \$0\.6000\/\$0\.5/);
+      assert.match(spent.reason, /API-equivalent estimate \$0\.6000 of \$0\.5/);
       let runs = withRouting({ delegation: { maxRuns: 2 } }, () => service.perRootConvergenceAvailable(board, card));
       assert.equal(runs.ok, false);
       assert.equal(runs.limits.runCount, 2);
