@@ -11,6 +11,7 @@ import { humanPrincipal } from '../../src/node/server/principal.js';
 import { createToolRouter } from '../../packages/agent-pool-mcp/src/tools/toolRouter.js';
 import { configurePortalLocalization } from '../../web/common/localization.js';
 import { boardLoadChips, boardQuotaChip } from '../../web/panels/WorkflowBoard/workflow-card-overview.js';
+import { normalizeWorkflowBoardPayload } from '../../web/services/workflow-board.js';
 
 const HOST_LOAD = {
   agents: {
@@ -202,6 +203,8 @@ describe('board host load and active agents while runs are active', () => {
     try {
       let reported = await service.getBoardProjectionWithRuntime({});
       assert.deepEqual([reported.quota.known, reported.quota.status, reported.quota.window, reported.quota.resetsAt], [true, 'rejected', 'five_hour', 1_900_000_000_000]);
+      // The web board keeps the quota of the payload it normalizes (the header chip reads it there).
+      assert.deepEqual(normalizeWorkflowBoardPayload(reported, {}).quota, reported.quota);
       let chip = boardQuotaChip(reported.quota);
       assert.match(chip.label, /^Quota used up until /);
       assert.equal(chip.kind, 'error');

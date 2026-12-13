@@ -722,6 +722,7 @@ export function normalizeWorkflowBoardPayload(payload = {}, filters = {}) {
     recovery: asObject(source.recovery || root.recovery),
     queue: asObject(projection.queue || root.queue),
     systemLoad: asObject(projection.systemLoad || root.systemLoad),
+    quota: projection.quota || root.quota || null,
     orchestrators: asArray(projection.orchestrators || root.orchestrators),
     raw: root,
   };

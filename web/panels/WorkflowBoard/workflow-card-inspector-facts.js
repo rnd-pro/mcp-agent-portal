@@ -7,9 +7,13 @@ import { formatTokens } from './workflow-card-telemetry.js';
 // interventions, role and skills, every routing decision with its reason, the wait class, the
 // independent audit, the evidence references and a handoff. Rows only; the execution section renders them.
 
+// The raw card of a hydrated selection is the face card's (its metadata trimmed); the hydrated
+// metadata merges the full detail under the face, so it is the one to read.
 function plainCard(card) {
+  let raw = card.raw ?? card;
   return {
-    ...(card.raw ?? card),
+    ...raw,
+    metadata: card.metadata ?? raw.metadata,
     runs: (Array.isArray(card.runs) ? card.runs : []).map(run => run?.raw ?? run),
     events: (Array.isArray(card.events) ? card.events : []).map(event => event?.raw ?? event),
     childCardIds: Array.isArray(card.childCardIds) ? card.childCardIds : [],

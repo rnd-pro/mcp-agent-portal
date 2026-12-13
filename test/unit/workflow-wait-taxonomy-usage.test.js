@@ -185,5 +185,9 @@ describe('card usage facts', () => {
     assert.match(rows.find(row => row.key === 'treeNodes').value, /consultation consult-1 of the execute run/);
     assert.match(rows.find(row => row.key === 'evidence').value, /commit · 0123456789ab · agent-portal\/root, merge fedcba987654 into main/);
     assert.match(rows.find(row => row.key === 'evidence').value, /read-only check · abc · audit a1: unchanged/);
+    // A selection hydrated in the inspector keeps the face card as `raw` (its metadata trimmed) and the
+    // merged full metadata on the card: the evidence reads the merged one.
+    let hydrated = { ...card, raw: { ...card, metadata: { tracker: card.metadata.tracker } } };
+    assert.match(createInspectorFactRows(hydrated, { cards: [] }).find(row => row.key === 'evidence').value, /commit · 0123456789ab/);
   });
 });
