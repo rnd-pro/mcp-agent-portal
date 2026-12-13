@@ -7,8 +7,8 @@
 //   mandatory parts first and older completed detail as linked one-line summaries while the budget lasts;
 // - when the mandatory material alone does not fit, the turn is refused with the reason, so the board
 //   parks the card instead of running it.
-// Roles and skills are not part of the checkpoint: the delegation's injection hooks (the Team Memory
-// prompt and Agent Pool's role resolver) load the current versions on every turn, resumed or new.
+// Roles and skills are not part of the checkpoint: the run preparation (team-memory/run-preparation.js)
+// loads the current versions on every turn, resumed or new, and its instructions count against the budget.
 import { MAIN_SCOPE } from './checkpoint-fold.js';
 import { createProjectOrchestrators } from '../project-orchestrators.js';
 import { estimateTokens, resolveContextBudget } from '../resource-policy/context-budget.js';
@@ -141,7 +141,7 @@ export function prepareOrchestratorTurn({ stateGraph, orchestration, args, chatI
   let messages = stateGraph.getChat(chatId)?.messages ?? [];
   let current = messages.at(-1)?.role === 'user' && messages.at(-1)?.text === chatPrompt ? messages.length - 1 : messages.length;
   let historyTokens = estimateTokens(messages.slice(target.session.startIndex ?? 0, current).map(message => message.text ?? '').join('\n'));
-  let turnTokens = estimateTokens(args.system_prompt) + estimateTokens(args.prompt);
+  let turnTokens = estimateTokens(args.system_prompt) + estimateTokens(args.team_instructions) + estimateTokens(args.run_context) + estimateTokens(args.prompt);
   let compacted = null;
   if (args.session_id && historyTokens + turnTokens > budget.tokens) {
     compacted = {

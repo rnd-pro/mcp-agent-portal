@@ -8695,7 +8695,16 @@ export function createWorkflowBoardService(opts = {}) {
       agent_slug: desiredAgent,
       context_mode: args.context_mode === 'off' ? 'off' : 'auto',
       ...workItemRoutingArgs(card, routedStage),
+      // The run preparation's task: title, acceptance and input revision of the card as they are now.
+      work_item: {
+        id: card.id,
+        title: card.title,
+        acceptance: card.acceptanceCriteria,
+        inputRevision: card.metadata?.tracker?.revision ?? null,
+      },
     };
+    let selectedSkills = textArray(args.selected_skills ?? args.selectedSkills);
+    if (selectedSkills.length) delegateArgs.selected_skills = selectedSkills;
     let stageSkills = textArray(columnAutomation(board, card.columnId).skills);
     if (stageSkills.length) delegateArgs.stage_skills = stageSkills;
     // Admission slot key (D1.1/D1.2). The board-minted admissionId is passed through to agent-pool,
@@ -8725,8 +8734,9 @@ export function createWorkflowBoardService(opts = {}) {
       stateGraph,
       orchestration,
     });
-    // A turn whose mandatory context exceeds the budget is refused before Agent Pool is called.
-    let contextRefused = prepared.args.route?.refused && prepared.args.route.reason === 'context_budget_exceeded';
+    // A run whose mandatory context cannot be resolved or exceeds the budget is refused before Agent Pool
+    // is called; the card parks with the reason.
+    let contextRefused = prepared.args.route?.refused && prepared.args.route.kind === 'context';
     let result = contextRefused ? {
       isError: true,
       content: [{ type: 'text', text: prepared.args.route.message }],
@@ -8753,6 +8763,7 @@ export function createWorkflowBoardService(opts = {}) {
           cardId: card.id,
           runId: run.id,
         },
+        preparation: prepared.preparation ?? null,
       }, WORKFLOW_SOURCE);
       stateGraph.updateChatTask(chatId, taskId);
       pm.chatWsServer?.taskChatMap?.set?.(taskId, chatId);
@@ -8783,6 +8794,7 @@ export function createWorkflowBoardService(opts = {}) {
       chatId,
       goalId,
       routing: result?.structuredContent?.routing ?? null,
+      preparation: prepared.preparation ?? null,
       projectOrchestrator: projectSession?.record.key ?? null,
     };
   }
@@ -9032,6 +9044,7 @@ export function createWorkflowBoardService(opts = {}) {
       status: delegated.ok ? 'running' : delegationFailed ? 'failed' : run.status,
       taskIds,
       routing: routeRefusal ?? delegated.routing ?? run.routing,
+      preparation: delegated.preparation ?? run.preparation,
       projectOrchestrator: delegated.projectOrchestrator ?? null,
     }, { id: run.id, now: ts, updatedAt: now() });
     let nextColumnId = delegated.ok && stageAction === 'orchestrate'

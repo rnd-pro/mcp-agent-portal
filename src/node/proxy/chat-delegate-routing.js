@@ -9,7 +9,8 @@ import {
   resolveChatCreationAgent,
   resolveChatDelegationAgent,
 } from '../../iso/chat-orchestration.js';
-import { teamMemoryAgentPrompt } from '../team-memory/team-memory-agents.js';
+import { prepareDelegationContext, recordPreparation } from '../team-memory/delegation-context.js';
+import { withTurnTrigger } from '../team-memory/run-preparation.js';
 import { resolveRoute } from '../resource-policy/resolve-route.js';
 import { prepareOrchestratorTurn } from '../orchestration/turn-context.js';
 
@@ -294,9 +295,10 @@ function promptWithChatGoal(prompt, chat, sg, chatId, queueArgs = {}) {
  * @param {object} [options]
  * @param {import('../state-graph.js').StateGraph} [options.stateGraph]
  * @param {string} [options.source]
- * @param {(slug: string, options?: {stageSkills?: string[]}) => Promise<string | null>} [options.teamMemoryAgentPrompt] agent prompt from Team Memory in
- *   Google Workspace (default: the installation's, null when it is not configured)
- * @returns {Promise<{ args: object, chatId: string|null, parentChatId: string|null, createdChat: object|null }>}
+ * @param {object|null} [options.teamMemory] Team Memory in Google Workspace (default: the installation's, null
+ *   when it is not configured)
+ * @param {object|null} [options.workspace] the google-workspace plugin service (default: the running one)
+ * @returns {Promise<{ args: object, chatId: string|null, parentChatId: string|null, createdChat: object|null, preparation: object }>}
  */
 export async function prepareDelegateTaskCall(proxyManager, toolName, args = {}, options = {}) {
   let next = { ...(args || {}) };
@@ -364,13 +366,6 @@ export async function prepareDelegateTaskCall(proxyManager, toolName, args = {},
 
   next.agent_slug = resolveChatDelegationAgent({ explicitAgent, contextChat });
   delete next.agent;
-  // Team Memory in Google Workspace: the portal resolves the agent and hands Agent Pool the assembled prompt.
-  if (next.agent_slug && !next.system_prompt) {
-    let systemPrompt = await (options.teamMemoryAgentPrompt ?? teamMemoryAgentPrompt)(next.agent_slug, {
-      stageSkills: Array.isArray(next.stage_skills) ? next.stage_skills : [],
-    });
-    if (systemPrompt) next.system_prompt = systemPrompt;
-  }
 
   // A provider or model equal to the chat's own is the chat's route, not an override: the chat's session
   // continues (a board stage re-run passes the card's route every time).
@@ -412,15 +407,6 @@ export async function prepareDelegateTaskCall(proxyManager, toolName, args = {},
   if (contextChat) {
     next.prompt = promptWithChatGoal(next.prompt, contextChat, sg, contextChatId, queueArgs);
   }
-  // A MAIN or project orchestrator turn: checkpoint restore, compaction and the context budget.
-  let { turnContext, refusal: contextRefusal } = prepareOrchestratorTurn({
-    stateGraph: sg,
-    orchestration: options.orchestration ?? proxyManager?.workflowBoardService?.orchestration ?? null,
-    args: next,
-    chatId: contextChatId,
-    chatPrompt: requestedPrompt,
-  });
-
   let files = normalizeFiles(next.files);
   if (files.length) {
     next.files = files;
@@ -442,11 +428,12 @@ export async function prepareDelegateTaskCall(proxyManager, toolName, args = {},
   // The route of the run from the resource policy (src/node/resource-policy/): global, project, role,
   // stage and task layers. Agent Pool checks it at launch and never re-resolves it. A resource group
   // picks its own profiles in Agent Pool, which checks each against the same policy.
+  let projectId = next.project_id ?? contextChat?.projectId ?? null;
   if (!next.resource_group) {
     next.route = resolveRoute({
       stage: next.stage ?? null,
       role: next.agent_slug ?? null,
-      projectId: next.project_id ?? contextChat?.projectId ?? null,
+      projectId,
       complexity: next.complexity ?? null,
       provider: next.provider ?? null,
       model: next.model ?? null,
@@ -454,9 +441,27 @@ export async function prepareDelegateTaskCall(proxyManager, toolName, args = {},
       authorization: next.model_authorization ?? null,
     });
   }
-  // Agent Pool refuses a refused route on every launch path, so an orchestrator turn whose mandatory
-  // context does not fit never starts; the board parks its card with the reason.
-  if (contextRefusal) {
+  // Roles, project context, permissions, task and skills from the current policy and Team Memory, at every
+  // intake (src/node/team-memory/run-preparation.js).
+  let { preparation, refusal: preparationRefusal } = await prepareDelegationContext(sg, next, {
+    ...options,
+    contextChatId,
+    contextChat,
+    projectId,
+  });
+  // A MAIN or project orchestrator turn: checkpoint restore, compaction and the context budget.
+  let { turnContext, refusal: contextRefusal } = prepareOrchestratorTurn({
+    stateGraph: sg,
+    orchestration: options.orchestration ?? proxyManager?.workflowBoardService?.orchestration ?? null,
+    args: next,
+    chatId: contextChatId,
+    chatPrompt: requestedPrompt,
+  });
+  preparation = withTurnTrigger(preparation, turnContext);
+  // Agent Pool refuses a refused route on every launch path, so a run whose mandatory context cannot be
+  // resolved or does not fit never starts; the board parks its card with the reason.
+  let refusal = preparationRefusal ?? contextRefusal;
+  if (refusal) {
     next.route = {
       refused: true,
       deterministic: false,
@@ -465,11 +470,13 @@ export async function prepareDelegateTaskCall(proxyManager, toolName, args = {},
       tier: null,
       stage: next.stage ?? null,
       source: 'policy',
-      reason: contextRefusal.reason,
-      message: contextRefusal.message,
+      kind: 'context',
+      reason: refusal.reason,
+      message: refusal.message,
       resolvedBy: 'portal',
     };
   }
+  if (contextChatId) recordPreparation(sg, contextChatId, preparation);
   delete next.project_id;
   delete next.complexity;
   delete next.escalation;
@@ -478,7 +485,7 @@ export async function prepareDelegateTaskCall(proxyManager, toolName, args = {},
     chatApprovalMode: contextChat?.approval_mode || null,
     hasRoutingOverride,
   });
-  return { args: next, chatId: next.chat_id || contextChatId || null, parentChatId, createdChat, delegationPolicy, turnContext };
+  return { args: next, chatId: next.chat_id || contextChatId || null, parentChatId, createdChat, delegationPolicy, turnContext, preparation };
 }
 
 const RG_NOT_FOUND_RE = /❌\s+Resource group\s+`([^`]+)`\s+not found\./;

@@ -208,12 +208,12 @@ describe('a resource editor change applies to the next eligible run without code
 
   it('attaches the resolved route to a chat delegate and refuses a resume the policy no longer allows', async () => {
     let chat = sg.createChat({ name: 'chat', adapter: 'pool', agent: 'orchestrator', projectId: 'shop' }, 'test');
-    let prepared = await prepareDelegateTaskCall(null, 'delegate_task', { prompt: 'p', chat_id: chat.id, cwd: tmpDir, complexity: 'low' }, { stateGraph: sg, teamMemoryAgentPrompt: async () => null });
+    let prepared = await prepareDelegateTaskCall(null, 'delegate_task', { prompt: 'p', chat_id: chat.id, cwd: tmpDir, complexity: 'low' }, { stateGraph: sg, teamMemory: null, workspace: null });
     assert.equal(prepared.args.route.model, HAIKU);
     assert.equal(prepared.args.route.projectId, 'shop');
     assert.equal(prepared.args.complexity, undefined);
     fs.writeFileSync(process.env.PORTAL_CONFIG_PATH, JSON.stringify({ agentPortal: { modelRouting: { toolCeilings: { default: 'plan' } } } }));
-    let resumed = await prepareDelegateTaskCall(null, 'delegate_task', { prompt: 'p', chat_id: chat.id, cwd: tmpDir, session_id: 's-1', approval_mode: 'yolo' }, { stateGraph: sg, teamMemoryAgentPrompt: async () => null });
+    let resumed = await prepareDelegateTaskCall(null, 'delegate_task', { prompt: 'p', chat_id: chat.id, cwd: tmpDir, session_id: 's-1', approval_mode: 'yolo' }, { stateGraph: sg, teamMemory: null, workspace: null });
     let checked = resolveExecutionRoute({ route: resumed.args.route, approvalMode: resumed.args.approval_mode });
     assert.equal(checked.ok, false);
     assert.equal(checked.refusal.reason, 'tool_ceiling');

@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { StateGraph } from '../../src/node/state-graph.js';
+import { createCloudTeamMemory } from '../../src/node/team-memory/cloud-team-memory.js';
 import { extractResourceGroupDiagnostics, parseResourceGroupDiagnostics, prepareDelegateTaskCall } from '../../src/node/proxy/chat-delegate-routing.js';
 
 describe('chat delegate routing', () => {
@@ -399,14 +400,27 @@ describe('chat delegate routing', () => {
       name: 'Main',
       agent: 'orchestrator',
     }, 'test');
-    let resolved = [];
+    let documents = {
+      'entry-point-document-0001': [
+        '[agents/orchestrator.md](https://docs.google.com/document/d/agent-orchestrator-00001/edit)',
+        '[skills/agents/agent-orchestration.md](https://docs.google.com/document/d/skill-orchestration-0001/edit)',
+      ].join('\n'),
+      'agent-orchestrator-00001': '---\nname: orchestrator\nrole: executor\n---\nYou are the orchestrator.',
+      'skill-orchestration-0001': 'Delegate through the Portal.',
+    };
+    let teamMemory = createCloudTeamMemory({
+      entryPoint: 'entry-point-document-0001',
+      readDocument: async (id) => {
+        if (!(id in documents)) throw new Error(`no document ${id}`);
+        return documents[id];
+      },
+      readRevision: async () => '1',
+    });
     let options = {
       stateGraph: sg,
       source: 'test',
-      teamMemoryAgentPrompt: async (slug) => {
-        resolved.push(slug);
-        return `Prompt of ${slug}`;
-      },
+      teamMemory,
+      workspace: null,
     };
 
     let prepared = await prepareDelegateTaskCall(proxyManager, 'delegate_task', {
@@ -414,21 +428,15 @@ describe('chat delegate routing', () => {
       prompt: 'Plan the work',
     }, options);
     assert.equal(prepared.args.agent_slug, 'orchestrator');
-    assert.equal(prepared.args.system_prompt, 'Prompt of orchestrator');
+    assert.equal(prepared.args.system_prompt, 'You are the orchestrator.');
+    assert.match(prepared.args.run_context, /^\[RUN CONTEXT [0-9a-f]{12}\]/);
 
-    let stageSkills = [];
-    await prepareDelegateTaskCall(proxyManager, 'delegate_task', {
+    let staged = await prepareDelegateTaskCall(proxyManager, 'delegate_task', {
       chat_id: chat.id,
       prompt: 'Plan the work',
       stage_skills: ['agent-orchestration'],
-    }, {
-      ...options,
-      teamMemoryAgentPrompt: async (slug, { stageSkills: skills }) => {
-        stageSkills.push(...skills);
-        return `Prompt of ${slug}`;
-      },
-    });
-    assert.deepEqual(stageSkills, ['agent-orchestration'], 'the stage skills reach the role resolution');
+    }, options);
+    assert.match(staged.args.system_prompt, /^Delegate through the Portal\./, 'the stage skills reach the role resolution');
 
     let explicit = await prepareDelegateTaskCall(proxyManager, 'delegate_task', {
       chat_id: chat.id,
@@ -436,28 +444,25 @@ describe('chat delegate routing', () => {
       system_prompt: 'Given by the caller',
     }, options);
     assert.equal(explicit.args.system_prompt, 'Given by the caller');
-    assert.deepEqual(resolved, [
-      'orchestrator',
-    ]);
 
     let local = await prepareDelegateTaskCall(proxyManager, 'delegate_task', {
       chat_id: chat.id,
       prompt: 'Plan the work',
     }, {
       ...options,
-      teamMemoryAgentPrompt: async () => null,
+      teamMemory: null,
     });
     assert.equal(local.args.system_prompt, undefined);
+    assert.equal(local.preparation.source, 'local');
 
-    await assert.rejects(prepareDelegateTaskCall(proxyManager, 'delegate_task', {
-      chat_id: chat.id,
-      prompt: 'Plan the work',
-    }, {
-      ...options,
-      teamMemoryAgentPrompt: async (slug) => {
-        throw new Error(`Agent '${slug}' could not be resolved from Team Memory in Google Workspace.`);
-      },
-    }), /could not be resolved from Team Memory/);
+    let missing = await prepareDelegateTaskCall(proxyManager, 'delegate_task', {
+      parent_chat_id: chat.id,
+      prompt: 'Write it',
+      agent_slug: 'writer',
+    }, options);
+    assert.equal(missing.args.route.refused, true, 'a role Team Memory cannot resolve parks the run instead of failing it');
+    assert.equal(missing.args.route.kind, 'context');
+    assert.match(missing.args.route.message, /Team Memory has no document for agents\/writer\.md/);
   });
 });
 

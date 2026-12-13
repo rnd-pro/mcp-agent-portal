@@ -229,7 +229,14 @@ Then set the **Team Memory Root** to that clone, either in the Agent Portal Sett
 
 Edits, commits, and pushes happen once in that shared clone — there is no per-project pointer to bump. See the team-memory `README.md` for the layout.
 
-When Team Memory lives in Google Docs, set `agentPortal.teamMemory.entryPoint` to the entry point document (its URL or id) instead. Agent Portal then reads agent definitions (`agents/<slug>.md`) and the skills they name from the documents the entry point links by source path, through the [Google Workspace](docs/google-workspace.md) integration's identity (within the agents' Drive permission), and hands the assembled prompt to the delegated agent. An unreadable entry point or a missing agent or skill fails the delegation with the gap named. Resource groups named in those definitions are not used; the provider and model of a run come from Agent Pool's routing policy (see [Providers and model routing](ARCHITECTURE.md#providers-and-model-routing)).
+When Team Memory lives in Google Docs, set `agentPortal.teamMemory.entryPoint` to the entry point document (its URL or id) instead. Agent Portal reads these documents through the [Google Workspace](docs/google-workspace.md) integration's identity, within the agents' Drive permission. At every intake, including a resumed session, a stage or model change, a compacted or recovered orchestrator session and a changed document, it rebuilds the run's context from Team Memory and the current policy, never from the conversation:
+
+- the role prompt with the bodies of its skills;
+- the team instructions, which are the global role (`teamMemory.globalRole`, from the Git checkout), the always-on contexts and `teamMemory.runInstructions`;
+- a run context with the project context and focus, permissions, task, acceptance criteria and mandatory skills;
+- for orchestrators, the descriptions and links of the related optional skills.
+
+The activation rules come from the metadata catalog (`teamMemory.metadataCatalog`). Documents are cached by revision. A run whose mandatory context cannot be resolved is parked with the reason, and the run records its role, revisions, skills and preparation cost. Resource groups named in agent definitions are not used; the provider and model of a run come from Agent Pool's routing policy (see [Providers and model routing](ARCHITECTURE.md#providers-and-model-routing)).
 
 ## Related Projects
 

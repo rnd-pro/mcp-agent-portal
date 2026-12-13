@@ -1792,6 +1792,35 @@ export function normalizeWorkflowRunInput(input = {}, opts = {}) {
     // The task input revision the run was started for (card.metadata.tracker.revision); a result for an
     // older revision is fenced at settle instead of advancing the card.
     inputRevision: nonNegativeIntOrNull(input.inputRevision ?? input.input_revision),
+    // How the run's context was prepared (team-memory/run-preparation.js): role, Team Memory revisions,
+    // mandatory and selected skills, access check and preparation cost.
+    preparation: normalizeRunPreparation(input.preparation),
+  };
+}
+
+function normalizeRunPreparation(value) {
+  if (!value || typeof value !== 'object') return null;
+  return {
+    at: value.at ?? null,
+    contextRevision: textOrNull(value.contextRevision),
+    triggers: textArray(value.triggers),
+    source: textOrNull(value.source),
+    role: textOrNull(value.role),
+    stage: textOrNull(value.stage),
+    revisions: value.revisions && typeof value.revisions === 'object' ? {
+      ...value.revisions,
+    } : {},
+    skills: {
+      mandatory: textArray(value.skills?.mandatory),
+      selected: textArray(value.skills?.selected),
+      optional: textArray(value.skills?.optional),
+    },
+    teamInstructions: textArray(value.teamInstructions),
+    access: value.access && typeof value.access === 'object' ? value.access : null,
+    refusal: value.refusal && typeof value.refusal === 'object' ? value.refusal : null,
+    cost: value.cost && typeof value.cost === 'object' ? {
+      ...value.cost,
+    } : null,
   };
 }
 
