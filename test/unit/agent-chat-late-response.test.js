@@ -40,6 +40,14 @@ function createChatServer({ honorAbort = true } = {}) {
           json: async () => data,
         });
       },
+      fail(status, error) {
+        resolve({
+          ok: false,
+          status,
+          json: async () => ({ error }),
+          text: async () => JSON.stringify({ error }),
+        });
+      },
     };
     if (honorAbort) {
       init.signal?.addEventListener('abort', () => reject(init.signal.reason), { once: true });
@@ -280,5 +288,94 @@ describe('AgentChat late responses (scenario S15)', () => {
     await older;
 
     assert.deepEqual(texts(panel), ['Hello from chat two']);
+  });
+});
+
+/** A panel with a workspace that records the load states the panel gives it. */
+function createPanelWithWorkspace() {
+  let panel = createPanel();
+  let workspace = {
+    loads: [],
+    setLoadState(load) {
+      this.loads.push(load);
+    },
+    get last() {
+      return this.loads.at(-1);
+    },
+  };
+  panel._getWorkspace = () => workspace;
+  return { panel, workspace };
+}
+
+describe('AgentChat chat switch (scenario S17)', () => {
+  it('removes the previous chat messages as soon as another chat is selected', async () => {
+    let server = createChatServer();
+    globalThis.fetch = server.fetch;
+    let { panel, workspace } = createPanelWithWorkspace();
+
+    let loadOne = panel._loadChat('one');
+    (await server.next('meta', 'one')).answer(meta('one'));
+    (await server.next('page', 'one')).answer(page('one', 'Hello from chat one'));
+    await loadOne;
+    assert.deepEqual(texts(panel), ['Hello from chat one']);
+    assert.equal(workspace.last.state, 'ready');
+
+    let loadTwo = panel._loadChat('two');
+    assert.deepEqual(texts(panel), [], 'chat one is gone while chat two loads');
+    assert.equal(workspace.last.state, 'loading');
+    assert.equal(panel._chatLoadPending, true);
+
+    (await server.next('meta', 'two')).answer(meta('two'));
+    (await server.next('page', 'two')).answer(page('two', 'Hello from chat two'));
+    await loadTwo;
+    assert.deepEqual(texts(panel), ['Hello from chat two']);
+    assert.equal(workspace.last.state, 'ready');
+    assert.equal(panel._chatLoadPending, false);
+  });
+
+  it('keeps the open chat messages while the same chat reloads, also when the reload fails', async () => {
+    let server = createChatServer();
+    globalThis.fetch = server.fetch;
+    let { panel, workspace } = createPanelWithWorkspace();
+
+    let load = panel._loadChat('one');
+    (await server.next('meta', 'one')).answer(meta('one'));
+    (await server.next('page', 'one')).answer(page('one', 'Hello from chat one'));
+    await load;
+
+    let reload = panel._loadChat('one');
+    assert.deepEqual(texts(panel), ['Hello from chat one']);
+    assert.equal(workspace.last.state, 'refreshing');
+    (await server.next('meta', 'one')).fail(500, 'Chat store unavailable');
+    await reload;
+
+    assert.deepEqual(texts(panel), ['Hello from chat one']);
+    assert.equal(workspace.last.state, 'ready');
+    assert.equal(workspace.last.errorText, 'Chat store unavailable');
+  });
+
+  it('shows a failed first load with the server text and loads again on retry', async () => {
+    let server = createChatServer();
+    globalThis.fetch = server.fetch;
+    let { panel, workspace } = createPanelWithWorkspace();
+
+    let load = panel._loadChat('one');
+    (await server.next('meta', 'one')).answer(meta('one'));
+    (await server.next('page', 'one')).fail(500, 'Message page unavailable');
+    await load;
+
+    assert.deepEqual(texts(panel), [], 'no error text is shown as a chat message');
+    assert.equal(workspace.last.state, 'failed');
+    assert.equal(workspace.last.errorText, 'Message page unavailable');
+    assert.ok(workspace.last.failedText);
+    assert.ok(workspace.last.retryText);
+
+    panel._retryChatLoad();
+    assert.equal(workspace.last.state, 'loading');
+    (await server.next('meta', 'one')).answer(meta('one'));
+    (await server.next('page', 'one')).answer(page('one', 'Hello from chat one'));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.deepEqual(texts(panel), ['Hello from chat one']);
+    assert.equal(workspace.last.state, 'ready');
   });
 });

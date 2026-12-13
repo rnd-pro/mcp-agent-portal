@@ -349,7 +349,7 @@ export class AgentChat extends Symbiote {
     this._audioRecorder.cancel();
     this._voiceController.destroy();
     this._removeVoicePreview();
-    super.disconnectedCallback?.();
+    super.disconnectedCallback();
   }
 
   // A layout move disconnects and reconnects the panel without a new renderCallback, so teardown waits for destroy.
@@ -359,6 +359,7 @@ export class AgentChat extends Symbiote {
     this._chatRequests.dispose();
     this._chatRequests = createChatRequests();
     this._loadedChatId = null;
+    this._shownChatId = null;
   }
 
   suspendLayout() {
@@ -436,6 +437,7 @@ export class AgentChat extends Symbiote {
     workspace.addEventListener('chat-workspace-footer-intent', (event) => this._handleWorkspaceFooterIntent(event.detail || {}));
     workspace.addEventListener('chat-workspace-context-intent', (event) => this._handleWorkspaceContextIntent(event.detail || {}));
     workspace.addEventListener('chat-workspace-load-older', () => this._loadOlderMessageWindow());
+    workspace.addEventListener('chat-workspace-load-retry', () => this._retryChatLoad());
 
     this._syncComposerComponent();
     this._setupVoiceControls();
@@ -1134,7 +1136,33 @@ export class AgentChat extends Symbiote {
 
   _updateEmptyState() {
     let hasMessages = this.$.messages && this.$.messages.length > 0;
-    this._getWorkspace()?.setEmpty?.(!hasMessages);
+    // A chat that is loading or failed to load keeps the transcript area for its load state.
+    this._getWorkspace()?.setEmpty?.(!hasMessages && !this._chatLoadPending);
+  }
+
+  /**
+   * Load state of the open chat in the workspace region above the transcript.
+   * @param {'idle' | 'loading' | 'refreshing' | 'ready' | 'failed'} state
+   * @param {unknown} [error]
+   */
+  _setChatLoadState(state, error = null) {
+    this._chatLoadPending = state === 'loading' || state === 'failed';
+    // A failure without messages is the `failed` state; with the chat's messages kept it is a notice above them.
+    let failedText = error ? tPortal('chat.loadFailed') : '';
+    this._getWorkspace()?.setLoadState?.({
+      state,
+      failedText,
+      errorText: error ? /** @type {any} */ (error).message || String(error) : '',
+      retryText: error ? tPortal('text.retry') : '',
+      statusText: failedText,
+    });
+    this._updateEmptyState();
+  }
+
+  _retryChatLoad() {
+    let chatId = this._loadedChatId;
+    if (!chatId) return;
+    this._loadChat(chatId);
   }
 
   _setupVoiceControls() {
@@ -2449,6 +2477,8 @@ export class AgentChat extends Symbiote {
         if (data.ok) {
           chatId = data.id;
           this._pendingAgentTitleChatId = chatId;
+          // The new chat is the one on screen: its first load refreshes it and keeps the message being sent.
+          this._shownChatId = chatId;
           dashState.activeChatId = chatId;
           updateParams({ chat: chatId });
           dashEmit('active-chat-changed', { id: chatId });
@@ -2789,6 +2819,14 @@ export class AgentChat extends Symbiote {
   async _loadChat(chatId) {
     this._loadedChatId = chatId;
     let view = this._chatRequests.open(chatId, this._chatProjectScope());
+    // Only a reload of the chat on screen keeps its messages; another chat's messages go before its own load.
+    let refresh = Boolean(chatId) && chatId === this._shownChatId;
+    if (chatId) this._setChatLoadState(refresh ? 'refreshing' : 'loading');
+    if (!refresh) {
+      this._shownChatId = null;
+      this.$.messageWindow = null;
+      this.$.messages = [];
+    }
     clearInterval(this._delegationPoller);
     this._delegationPoller = null;
     // Clean up any active voice recording
@@ -2799,8 +2837,7 @@ export class AgentChat extends Symbiote {
     // The correct state will be restored below if the chat has a pendingTaskId.
     this._setSending(false, { speak: false });
     if (!chatId) {
-      this.$.messageWindow = null;
-      this.$.messages = [];
+      this._setChatLoadState('idle');
       this.$.chatName = tPortal('text.newChat');
       this.$.chatAdapter = 'pool';
       this.$.chatParams = {};
@@ -2820,7 +2857,10 @@ export class AgentChat extends Symbiote {
       this._applyLoadedChatMeta(chat);
       let page = await this._fetchMessagePage(chatId, {}, { signal: view.signal });
       if (!view.isCurrent()) return;
+      this._chatLoadPending = false;
       this._replaceVisibleMessageWindow(page);
+      this._shownChatId = chatId;
+      this._setChatLoadState('ready');
 
       // Resume pending task if exists (e.g. browser was reloaded mid-chat)
       if (chat.pendingTaskId) {
@@ -2833,8 +2873,8 @@ export class AgentChat extends Symbiote {
     } catch (err) {
       if (isAbortError(err) || !view.isCurrent()) return;
       console.error('[AgentChat] Catch error:', err);
-      this.$.messageWindow = null;
-      this.$.messages = [{ role: 'system', text: `Load error: ${err.message}` }];
+      // A failed reload keeps the messages on screen; a chat that never loaded shows the failure with Retry.
+      this._setChatLoadState(refresh ? 'ready' : 'failed', err);
     }
   }
 

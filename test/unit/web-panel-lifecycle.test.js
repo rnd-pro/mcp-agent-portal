@@ -8,11 +8,10 @@ import { panelShowsProject, panelWorkspaceProject } from '../../web/common/works
 
 let ROOT = path.resolve(import.meta.dirname, '..', '..');
 
-// App-lifetime singletons keep their listeners; AgentChat lifecycle belongs to the chat events work.
+// App-lifetime singletons keep their listeners.
 let LIFETIME_EXEMPT = new Set([
   'web/components/ProjectTabs/ProjectPicker.js',
   'web/components/QuickOpen/QuickOpen.js',
-  'web/panels/AgentChat/AgentChat.js',
 ]);
 
 function methodBody(source, name) {

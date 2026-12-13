@@ -346,7 +346,8 @@ describe('agent chat input state', () => {
     assert.equal(styles.includes('chat-composer .composer-body'), false, 'AgentChat must leave composer internals to symbiote-ui');
     assert.match(source, /_getWorkspace\(\)/);
     assert.match(source, /_getWorkspace\(\)\?\.setComposerState\?\.\(\{/);
-    assert.match(source, /_getWorkspace\(\)\?\.setEmpty\?\.\(!hasMessages\)/);
+    assert.match(source, /_getWorkspace\(\)\?\.setEmpty\?\.\(!hasMessages && !this\._chatLoadPending\)/);
+    assert.match(source, /_getWorkspace\(\)\?\.setLoadState\?\.\(\{/);
     assert.match(source, /chat-workspace-input/);
     assert.match(source, /chat-workspace-key/);
     assert.match(source, /chat-workspace-submit/);
