@@ -6597,7 +6597,8 @@ export function createWorkflowBoardService(opts = {}) {
             baseRef: wt.baseRef ?? null,
             commit: commitRes.committed ? commitRes.sha : null,
             paths: commitRes.paths ?? [],
-            mergeCommit: mergeRes.merged ? (mergeRes.sha ?? null) : null,
+            mergeCommit: mergeRes.merged || mergeRes.alreadyMerged ? (mergeRes.sha ?? null) : null,
+            ...(mergeRes.alreadyMerged ? { recoveredMerge: true } : {}),
             at: runtimeNow,
           };
           merged.push({ cardId: card.id, branch: wt.branch });
@@ -8730,7 +8731,14 @@ export function createWorkflowBoardService(opts = {}) {
     // which acquires the ledger slot keyed by it (idempotent) and persists its dedup record before
     // ack. prepareDelegateTaskCall forwards unknown fields unchanged.
     let admissionId = textOrNull(args.admission_id ?? args.admissionId);
-    if (admissionId) delegateArgs.admission_id = admissionId;
+    if (admissionId) {
+      // The pool ledger is the one capacity queue (4A.3): it orders waiters by this priority, then by
+      // the project's running count, so projects share the host fairly.
+      delegateArgs.admission_id = admissionId;
+      delegateArgs.admission_project = card.projectId ?? null;
+      delegateArgs.admission_priority = effectiveAdmissionPriority(card, board);
+    }
+    if (args.read_only === true) delegateArgs.read_only = true;
     // D2.1 (parent side): the board declares the server-assigned slug for the spawned task so the
     // portal's connection→{taskId, serverAssignedSlug} principal map can be established when the
     // agent's MCP connection initializes. The per-task SECRET that makes this unforgeable is minted
@@ -9380,8 +9388,8 @@ export function createWorkflowBoardService(opts = {}) {
 
   /**
    * A changed tracker task input. The card takes the new content and revision. When the change affects
-   * the work, an idle card past planning (or closed) returns to orchestrate, a running card keeps running
-   * and its result is fenced when it settles, and audit sign-offs, the plan and an open question of the
+   * the work, an idle card past planning (or closed) returns to orchestrate, a running stage is stopped
+   * and replanned (fenced when it settles if the stop is not confirmed), and audit sign-offs, the plan and an open question of the
    * older revision no longer count. A change that does not affect the work (a priority) only updates.
    * @param {object} args
    * @param {string} args.cardId
@@ -9408,11 +9416,24 @@ export function createWorkflowBoardService(opts = {}) {
       };
     }
     let board = ensureBoard(card.boardId);
-    let ts = now();
     let running = getRunsForCard(card.id).some(run => RUNNING_RUN_STATUSES.has(run.status));
     let action = textOrNull(board.columns.find(column => column.id === card.columnId)?.automation?.action);
     let orchestrateId = columnIdByAction(board, 'orchestrate');
     let affectsWork = args.affectsWork !== false;
+    // A running stage of the older revision is obsolete: it is stopped now instead of finishing work
+    // that will not be used. When the stop is not confirmed the run keeps going and its result is fenced.
+    let stopped = false;
+    if (running && affectsWork && orchestrateId && REVISION_REPLAN_ACTIONS.has(action) && action !== 'close') {
+      let stop = await controlWorkItem({
+        cardId,
+        action: 'stop',
+        reason: `Task input revision ${revision} made the running stage obsolete.`,
+      }, context);
+      stopped = stop.ok !== false && !stop.sideEffects.some(effect => effect.status === 'failed');
+      card = getCard(cardId);
+      running = getRunsForCard(card.id).some(run => RUNNING_RUN_STATUSES.has(run.status));
+    }
+    let ts = now();
     // A closed card always reopens: its result belongs to the older revision, even when a run still ends.
     let replan = Boolean(affectsWork && orchestrateId
       && (action === 'close' || (!running && REVISION_REPLAN_ACTIONS.has(action))));
@@ -9474,7 +9495,7 @@ export function createWorkflowBoardService(opts = {}) {
         revision,
         previousRevision: tracker.revision ?? null,
         changed: textArray(args.changed),
-        outcome: replan ? 'replan' : running && affectsWork ? 'fence_running' : 'updated',
+        outcome: stopped && replan ? 'stop_replan' : replan ? 'replan' : running && affectsWork ? 'fence_running' : 'updated',
         clearedChecks: staleChecks,
       }],
     }, { id: eventId, now: ts });
@@ -9487,7 +9508,7 @@ export function createWorkflowBoardService(opts = {}) {
     return {
       ok: true,
       outcome: event.sideEffects[0].outcome,
-      card: orchestrationResult?.ok ? orchestrationResult.result.card : nextCard,
+      card: orchestrationResult?.result?.card ?? nextCard,
       orchestration: orchestrationResult,
     };
   }

@@ -184,6 +184,7 @@ export function createMainIntake({ service, sourceId, owner = null, context, car
       if (applied.ok === false) throw new Error(applied.reason ?? applied.error ?? 'revision refused');
       let outcome = {
         replan: 'the card is replanned',
+        stop_replan: 'the running stage of the older revision is stopped and the card is replanned',
         fence_running: 'the running stage finishes and its result for the older revision is not used; the card is then replanned',
         updated: 'the card is updated',
       }[applied.outcome] ?? 'nothing to change';

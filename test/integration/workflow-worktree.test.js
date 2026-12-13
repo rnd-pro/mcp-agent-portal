@@ -244,6 +244,13 @@ describe('workflow worktree isolation (real git)', () => {
     assert.equal(merge.sha, git(['rev-parse', 'HEAD']));
     assert.equal(git(['log', '-1', '--format=%an <%ae>|%cn <%ce>|%s']), 'Repo Owner <owner@example.com>|Repo Owner <owner@example.com>|chore: merge agent-portal/card-pub into main');
 
+    // 4F.10: a retry after a merge whose result was lost reports that merge instead of a silent no-op.
+    let retried = await mergeWorktree({ repoRoot, branch: c.branch, baseRef: 'main', message: mergeMessage });
+    assert.equal(retried.merged, false);
+    assert.equal(retried.alreadyMerged, true);
+    assert.equal(retried.sha, merge.sha, 'the existing merge commit is found again');
+    assert.equal(git(['rev-parse', 'HEAD']), merge.sha, 'nothing is merged twice');
+
     await removeWorktree({ repoRoot, worktreePath: c.path, branch: c.branch });
     await reapOrphanWorktrees({ repoRoot, worktreeRoot, liveCardIds: new Set() });
     assert.equal(fs.existsSync(c.path), false, 'the worktree is removed');

@@ -141,6 +141,11 @@ export function validatePolicyDocument(document) {
   if (onMismatch !== undefined && !OBSERVED_MODEL_ACTIONS.includes(onMismatch)) {
     errors.push(`modelRouting.observedModel.onMismatch: must be one of ${OBSERVED_MODEL_ACTIONS.join(', ')}`);
   }
+  // The read-only stage guard (P5): off unless the owner lists stages.
+  let readOnlyStages = modelRouting.readOnlyStages;
+  if (readOnlyStages !== undefined && (!Array.isArray(readOnlyStages) || readOnlyStages.some(stage => typeof stage !== 'string' || !stage.trim()))) {
+    errors.push('modelRouting.readOnlyStages: must be a list of stage names');
+  }
   errors.push(...contextBudgetErrors(modelRouting));
   errors.push(...delegationPolicyErrors(modelRouting));
   for (let [id, layer] of Object.entries(isObject(modelRouting.projects) ? modelRouting.projects : {})) {
@@ -256,6 +261,8 @@ export function previewPolicy(context = {}, document = readPolicyDocument()) {
       hardSeconds: route.limits?.hardSeconds ?? null,
       sources: route.sources ?? {},
       reason: route.reason,
+      // Runs of a read-only stage lose the editing tools and MCP writes; shell stays allowed.
+      readOnly: routing.readOnlyStages.includes(stage),
       allowed: verdict.ok,
       refusal: verdict.ok ? null : {
         reason: verdict.refusal.reason,

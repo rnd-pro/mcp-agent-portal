@@ -133,6 +133,34 @@ describe('orchestration checkpoints: restore and rebuild', () => {
     assert.equal(restarted.service.orchestration.checkpoints.get(siteKey).dependencies.find(item => item.relation === 'depends_on').status, 'resolved');
   });
 
+  it('resolves a cross-project dependency on a child card when the child closes', async () => {
+    harness = createTrackerHarness({ rows: ROWS });
+    await harness.poll();
+    let { service } = harness;
+    service.createOrUpdateCard({
+      id: 'docs-child',
+      title: 'Document one endpoint',
+      body: 'One endpoint.',
+      columnId: 'ready',
+      projectId: 'docs',
+      parentCardId: 'tracker-t-b',
+      acceptanceCriteria: ['The endpoint is documented'],
+      actor: 'test',
+    });
+    service.linkDependency({ cardId: 'tracker-t-a', dependsOn: [{ cardId: 'docs-child' }] }, {});
+    service.orchestration.consolidatePending();
+    let onChild = checkpoint => checkpoint.dependencies.find(item => item.to.cardId === 'docs-child');
+    assert.equal(onChild(service.orchestration.checkpoints.get('main')).status, 'open');
+
+    harness.moveCard('docs-child', 'done');
+    service.orchestration.consolidatePending();
+    assert.equal(onChild(service.orchestration.checkpoints.get('main')).status, 'resolved', 'MAIN sees the child close');
+    service.orchestration.consolidatePending();
+    let siteKey = projectOrchestratorKey({ projectId: 'site' });
+    assert.equal(onChild(service.orchestration.checkpoints.get(siteKey)).status, 'resolved', 'the dependent project learns it from MAIN');
+    assert.equal(service.orchestration.checkpoints.get('main').chains['docs-child'], undefined, 'MAIN keeps root chains only');
+  });
+
   it('replays the events a crashed process committed after its last consolidation, once', async () => {
     harness = createTrackerHarness({ rows: [ROWS[0]] });
     await harness.poll();

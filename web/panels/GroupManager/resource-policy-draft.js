@@ -364,7 +364,7 @@ export function previewTableRows(rows) {
       text: row.tier ?? '-',
     },
     ceiling: {
-      text: `${row.maxTier ?? '-'} / ${row.approvalMode ?? '-'}`,
+      text: `${row.maxTier ?? '-'} / ${row.approvalMode ?? '-'}${row.readOnly ? ' / read-only' : ''}`,
     },
     limits: {
       text: row.softSeconds ? `${row.softSeconds} s / ${row.hardSeconds} s` : '-',

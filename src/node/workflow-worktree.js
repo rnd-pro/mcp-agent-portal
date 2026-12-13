@@ -356,6 +356,21 @@ export async function branchAheadOfBase({ repoRoot, branch, baseRef }) {
   return { ok: true, count: Number(res.stdout.trim()) || 0 };
 }
 
+// The merge commit on the base ref that brought the branch tip in, or null when there is none (the
+// branch never had commits of its own).
+async function existingMergeCommit({ repoRoot, branch, baseRef }) {
+  let tip = await git(['rev-parse', branch], repoRoot, { timeout: 5000 });
+  if (!tip.ok) return null;
+  let tipSha = tip.stdout.trim();
+  let merges = await git(['log', '--merges', '--format=%H %P', `${tipSha}..${baseRef}`], repoRoot, { timeout: 10_000 });
+  if (!merges.ok) return null;
+  let found = merges.stdout.split('\n')
+    .map(line => line.trim().split(' '))
+    .reverse()
+    .find(([, ...parents]) => parents.slice(1).includes(tipSha));
+  return found?.[0] ?? null;
+}
+
 // Merge the card branch into the base ref in the main repo. A clean merge resolves
 // { ok:true, merged, sha } (sha: the merge commit). A conflict aborts the merge (restoring the base
 // tree) and resolves { ok:false, conflict:true, detail } so the caller can escalate to a human with the
@@ -373,7 +388,14 @@ export async function mergeWorktree({ repoRoot, branch, baseRef, message }) {
   }
   let ahead = await branchAheadOfBase({ repoRoot, branch, baseRef });
   if (!ahead.ok) return { ok: false, conflict: false, detail: `cannot determine commits ahead of base: ${ahead.detail}` };
-  if (ahead.count === 0) return { ok: true, merged: false, detail: 'branch has no commits ahead of base' };
+  if (ahead.count === 0) {
+    // A retry after a merge whose result was not recorded (a crash between the merge and the card
+    // write) finds the branch already in the base: it reports that merge instead of a silent no-op.
+    let existing = await existingMergeCommit({ repoRoot, branch, baseRef });
+    return existing
+      ? { ok: true, merged: false, alreadyMerged: true, sha: existing, detail: 'branch was already merged into base' }
+      : { ok: true, merged: false, detail: 'branch has no commits ahead of base' };
+  }
   let merge = await git(['merge', '--no-ff', '-m', message || `chore: merge ${branch}`, branch], repoRoot);
   if (merge.ok) {
     let head = await git(['rev-parse', 'HEAD'], repoRoot, { timeout: 5000 });

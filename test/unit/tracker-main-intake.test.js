@@ -29,7 +29,7 @@ describe('MAIN tracker intake and input revisions', () => {
     harness.remove();
   });
 
-  it('acknowledges an edit made while a stage runs once, fences the stale result and returns only the current revision', async () => {
+  it('acknowledges an edit made while a stage runs once, stops the obsolete stage and returns only the current revision', async () => {
     harness = createTrackerHarness({
       rows: [
         {
@@ -51,6 +51,14 @@ describe('MAIN tracker intake and input revisions', () => {
     assert.equal(executeRun.routing.stage, 'execute');
     assert.equal(executeRun.inputRevision, 1);
 
+    let stopRequests = [];
+    let requestFromChild = harness.pool.proxy.requestFromChild;
+    harness.pool.proxy.requestFromChild = async (server, method, payload, timeout) => {
+      if (payload?.name === 'finish_task') stopRequests.push(payload.arguments.task_id);
+      return requestFromChild(server, method, payload, timeout);
+    };
+    let callsBefore = harness.pool.calls.length;
+
     // Two quick edits coalesce into one revision with the final text.
     harness.editRow('T-1', { description: 'Two pages.' });
     assert.deepEqual((await harness.poll()).events, []);
@@ -62,7 +70,15 @@ describe('MAIN tracker intake and input revisions', () => {
     assert.equal(card.body, 'Three pages.');
     assert.deepEqual(card.acceptanceCriteria, ['Three pages exist']);
     assert.equal(card.metadata.tracker.revision, 2);
-    assert.match(harness.row('T-1').notification, /^Revision 2 acknowledged by w1: the running stage finishes/);
+    assert.match(harness.row('T-1').notification, /^Revision 2 acknowledged by w1: the running stage of the older revision is stopped/);
+
+    // The obsolete stage of revision 1 is stopped at once and only the replanning turn starts.
+    assert.ok(executeRun.taskIds.every(taskId => stopRequests.includes(taskId)), 'the running task is stopped in Agent Pool');
+    assert.equal(harness.sg.get(`workflowRuns/${executeRun.id}`).status, 'stopped');
+    let replanRun = harness.runOf(cardId);
+    assert.notEqual(replanRun.id, executeRun.id);
+    assert.equal(replanRun.inputRevision, 2);
+    assert.equal(harness.pool.calls.length, callsBefore + 1, 'only the replanning turn starts');
 
     // A duplicate delivery of the same event changes nothing.
     assert.deepEqual((await harness.poll()).events, []);
@@ -85,20 +101,20 @@ describe('MAIN tracker intake and input revisions', () => {
     assert.equal(harness.records('input_revision', cardId).length, 1, 'the revision is applied once');
     assert.equal(harness.records('intake', cardId).filter(record => record.kind === 'requirement_change').length, 1);
 
-    // The stage of revision 1 ends: its result is fenced, the card is replanned, nothing is returned.
-    let callsBefore = harness.pool.calls.length;
-    await harness.finish(cardId, 'Wrote one page.');
+    // A late result of the stopped stage changes nothing: no hand-off, no return, nothing on the row.
+    await service.reconcileWorkflowRuntimeTasks({ boardId: harness.board.id }, new Map(executeRun.taskIds.map(taskId => [taskId, {
+      id: taskId,
+      status: 'completed',
+      completedAt: harness.clock.value,
+      events: [{ text: 'Wrote one page.' }],
+    }])));
     card = service.getCard(cardId);
-    assert.equal(card.columnId, 'ready');
-    assert.deepEqual(harness.records('runtime_reconcile', cardId).at(-1).fenced, { runRevision: 1, cardRevision: 2 });
     assert.equal(card.metadata.plan, undefined, 'no hand-off of the stale result');
     assert.equal((card.metadata.returns ?? []).some(item => item.runId === executeRun.id), false, 'no return minted for the stale result');
     assert.equal((await harness.poll()).finished.length, 0);
     assert.equal(harness.row('T-1').status, 'In progress');
+    assert.equal(harness.runOf(cardId).id, replanRun.id);
 
-    await service.orchestrateWorkItem({ cardId, force: true });
-    assert.equal(harness.pool.calls.length, callsBefore + 1, 'only the replanning turn starts');
-    assert.equal(harness.runOf(cardId).inputRevision, 2);
     await harness.finish(cardId, 'Plan: write three pages.');
     harness.moveCard(cardId, 'done');
     let closed = await harness.poll();

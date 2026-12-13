@@ -258,6 +258,13 @@ describe('resource editor: preview, validation and saving', () => {
     assert.equal(preview.subagents.model, HAIKU);
   });
 
+  it('keeps the read-only stage guard off by default and shows the stages it covers', () => {
+    let off = previewPolicy({}, { providers: null, modelRouting: {} });
+    assert.ok(off.rows.every(row => row.readOnly === false), 'off by default');
+    let on = previewPolicy({}, { providers: null, modelRouting: { readOnlyStages: ['audit'] } });
+    assert.deepEqual(on.rows.filter(row => row.readOnly).map(row => row.stage), ['audit']);
+  });
+
   it('reports invalid entries instead of saving them', () => {
     let errors = validatePolicyDocument({
       providers: {
@@ -283,6 +290,7 @@ describe('resource editor: preview, validation and saving', () => {
         observedModel: {
           onMismatch: 'ignore',
         },
+        readOnlyStages: 'audit',
         projects: {
           shop: {
             maxTier: 'premium',
@@ -290,7 +298,7 @@ describe('resource editor: preview, validation and saving', () => {
         },
       },
     });
-    for (let pattern of [/providers.enabled: unknown provider "gemini-x"/, /providers.default/, /modelRouting.maxTier/, /stages.execute/, /limits.default/, /toolCeilings.stages.audit/, /observedModel/, /projects.shop.maxTier/]) {
+    for (let pattern of [/providers.enabled: unknown provider "gemini-x"/, /providers.default/, /modelRouting.maxTier/, /stages.execute/, /limits.default/, /toolCeilings.stages.audit/, /observedModel/, /readOnlyStages/, /projects.shop.maxTier/]) {
       assert.ok(errors.some(error => pattern.test(error)), `${pattern} in ${errors.join(' | ')}`);
     }
   });

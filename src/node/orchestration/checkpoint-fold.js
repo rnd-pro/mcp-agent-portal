@@ -89,11 +89,26 @@ export function eventInScope(event, context) {
     + eventRecords(event, 'delivery').length
     + eventRecords(event, 'dependency').length
     + eventRecords(event, 'decision').filter(record => decisionScope(record) === MAIN_SCOPE).length;
-  if (context.scope === MAIN_SCOPE) return Boolean(mainRecords || (card && !card.parentCardId));
+  // MAIN also reads where a child card closes: a dependency on a child card resolves there.
+  if (context.scope === MAIN_SCOPE) return Boolean(mainRecords || (card && !card.parentCardId) || closesCard(event, context));
   if (!card || context.projectKeyOf(card) !== context.scope) return false;
   let onlyMainDecisions = eventRecords(event, 'decision').length
     && eventRecords(event, 'decision').every(record => decisionScope(record) === MAIN_SCOPE);
   return !onlyMainDecisions;
+}
+
+function closesCard(event, context) {
+  let kind = event.toColumnId ? context.columnKind(event.boardId, event.toColumnId) : null;
+  return kind === 'done' || kind === 'rejected';
+}
+
+function resolveDependenciesOn(checkpoint, cardId, event) {
+  for (let dependency of checkpoint.dependencies) {
+    if (dependency.to.cardId === cardId && dependency.status === 'open') {
+      dependency.status = 'resolved';
+      dependency.resolvedBy = `journal:${event.id}`;
+    }
+  }
 }
 
 function chainOf(checkpoint, event, context) {
@@ -231,12 +246,7 @@ function clearBlockers(checkpoint, cardId) {
 function closeChain(checkpoint, chain, kind, event) {
   chain.status = kind;
   clearBlockers(checkpoint, chain.cardId);
-  for (let dependency of checkpoint.dependencies) {
-    if (dependency.to.cardId === chain.cardId && dependency.status === 'open') {
-      dependency.status = 'resolved';
-      dependency.resolvedBy = `journal:${event.id}`;
-    }
-  }
+  resolveDependenciesOn(checkpoint, chain.cardId, event);
   if (kind === 'done') {
     checkpoint.artifacts.push({
       cardId: chain.cardId,
@@ -250,7 +260,10 @@ function closeChain(checkpoint, chain, kind, event) {
 
 function foldBoardEvent(checkpoint, event, context) {
   let chain = chainOf(checkpoint, event, context);
-  if (!chain) return;
+  if (!chain) {
+    if (event.cardId && closesCard(event, context)) resolveDependenciesOn(checkpoint, event.cardId, event);
+    return;
+  }
   if (event.toColumnId) chain.column = event.toColumnId;
   for (let effect of eventRecords(event, 'delegate_task')) {
     if (effect.status !== 'started' || !effect.runId) continue;
