@@ -4,10 +4,15 @@
 // - deny: files no agent route may touch, and by default the task tracker spreadsheets of the tracker-queue
 //   plugin (the queue's own consumer keeps its access: intake and reporting stay with the Portal);
 // - allow: when any allow list applies to the route, a file must be listed or lie under a listed folder;
+// - task: a verified route may also open the Google files its own task links to (the card's title, body and
+//   acceptance criteria), so a task reaches its inputs without widening its role or project;
 // - write: products a role may write, narrowed by the project entry; unverified callers never write;
 // - revisionGuard: an authorized write names the revision it was based on (`expectedRevision`), is refused
 //   on a newer revision, and is read back after it ran.
 // The product permission (`permissions.agents`) stays the ceiling: the scope only narrows it.
+
+// The task tracker ids come from the same reader Agent Pool's run guard denies them with.
+export { trackerSpreadsheetIds } from '../../../packages/agent-pool-mcp/src/runner/agent-access.js';
 
 const FILE_ARGUMENTS = [
   'documentId',
@@ -17,6 +22,8 @@ const FILE_ARGUMENTS = [
   'parentId',
 ];
 const MAX_ANCESTRY_DEPTH = 12;
+// Google file and folder links: /d/<id> of Docs, Sheets, Slides and Drive files, /folders/<id>, ?id=<id>.
+const GOOGLE_LINK = /https:\/\/(?:docs|drive|sheets)\.google\.com\/[^\s)"'<>]*?(?:\/d\/|\/folders\/|[?&]id=)([A-Za-z0-9_-]{20,})/g;
 export const EXPECTED_REVISION_ARGUMENT = 'expectedRevision';
 
 /**
@@ -26,7 +33,17 @@ export const EXPECTED_REVISION_ARGUMENT = 'expectedRevision';
  * @property {string|null} [role] agent slug
  * @property {string|null} [stage]
  * @property {string|null} [projectId]
+ * @property {string[]} [taskFiles] Google file and folder ids the route's own task links to
  */
+
+/**
+ * Google file and folder ids linked in a text.
+ * @param {string} text
+ * @returns {string[]}
+ */
+export function googleIdsIn(text) {
+  return [...new Set([...String(text ?? '').matchAll(GOOGLE_LINK)].map(match => match[1]))];
+}
 
 function idList(value) {
   return Array.isArray(value) ? value.map(item => String(item ?? '').trim()).filter(Boolean) : [];
@@ -69,20 +86,6 @@ export function normalizeAgentScope(config = {}, { trackerIds = [] } = {}) {
 }
 
 /**
- * Spreadsheet ids of the task trackers in the portal config (`plugins["tracker-queue"].source`).
- * @param {object} portalConfig
- * @returns {string[]}
- */
-export function trackerSpreadsheetIds(portalConfig = {}) {
-  let plugin = portalConfig?.plugins?.['tracker-queue'];
-  let sources = [
-    plugin?.source,
-    ...(Array.isArray(plugin?.sources) ? plugin.sources : []),
-  ];
-  return sources.map(source => source?.spreadsheetId).filter(id => typeof id === 'string' && id);
-}
-
-/**
  * File ids a tool call names.
  * @param {object} args
  * @returns {string[]}
@@ -117,15 +120,18 @@ export function createAgentScope({ scope, parentsOf, revisionOf }) {
   function grant(route) {
     let role = route?.verified && route.role ? scope.roles[route.role] : null;
     let project = route?.verified && route.projectId ? scope.projects[route.projectId] : null;
+    let taskFiles = route?.verified ? idList(route.taskFiles) : [];
     let files = new Set([
       ...scope.allow.files,
       ...(role?.files ?? []),
       ...(project?.files ?? []),
+      ...taskFiles,
     ]);
     let folders = new Set([
       ...scope.allow.folders,
       ...(role?.folders ?? []),
       ...(project?.folders ?? []),
+      ...taskFiles,
     ]);
     let write = new Set((role?.write ?? []).filter(product => !project || project.write.includes(product)));
     return {
@@ -288,9 +294,9 @@ export function createAgentScope({ scope, parentsOf, revisionOf }) {
 }
 
 /**
- * The route of a hub caller from its verified binding: the agent slug the task was started as, and the
- * stage and project of the Portal task and workflow run it belongs to. Without a binding the caller is
- * unverified (least privilege).
+ * The route of a hub caller from its verified binding: the agent slug the task was started as, the stage
+ * and project of the Portal task and workflow run it belongs to, and the Google files its card links to.
+ * Without a binding the caller is unverified (least privilege).
  * @param {object} context `{ verifiedSlug, verifiedTaskId }` from the hub session
  * @param {{ get: (path: string) => any }|null} stateGraph
  * @returns {AgentRoute}
@@ -305,15 +311,22 @@ export function callerRoute(context = {}, stateGraph = null) {
       role: null,
       stage: null,
       projectId: null,
+      taskFiles: [],
     };
   }
   let task = taskId ? stateGraph?.get?.(`tasks/${taskId}`) ?? null : null;
   let run = task?.workflowRunId ? stateGraph?.get?.(`workflowRuns/${task.workflowRunId}`) ?? null : null;
+  let card = task?.workflowCardId ? stateGraph?.get?.(`workflowCards/${task.workflowCardId}`) ?? null : null;
   return {
     verified: true,
     taskId,
     role,
     stage: run?.routing?.stage ?? task?.preparation?.stage ?? null,
     projectId: task?.projectId ?? null,
+    taskFiles: card ? googleIdsIn([
+      card.title,
+      card.body,
+      ...(Array.isArray(card.acceptanceCriteria) ? card.acceptanceCriteria : []),
+    ].join('\n')) : [],
   };
 }

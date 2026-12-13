@@ -89,6 +89,8 @@ Each consumer has a level per product: `none`, `read` or `write`. Read allows on
 
 - `deny`: files no agent route may read or write. With `trackerSources` (the default), these include the spreadsheets of the `tracker-queue` plugin. The queue consumer keeps its own access, so intake and reporting stay with the Portal.
 - `allow`: once an allow list applies to a route, a file must be listed or sit under a listed folder. Parents are checked through Drive metadata. Listings and searches drop the files a route may not see.
+- Task files: a verified run may also read the Google files its card links to (title, description, acceptance criteria). Another task of the same role may not, and a linked file in `deny`, a tracker included, stays denied. Consultants, native sub-agents and unverified routes read what `allow` lists, Team Memory included.
+- Outside the hub, Agent Pool refuses shell commands that reach Google directly or name a denied file, and starts runs without the profile's Google credentials.
 - `roles` and `projects`: a role may write the products listed in its `write`. A project entry narrows that list.
 - `revisionGuard`: write tools gain an `expectedRevision` argument. A write without it, or based on an older revision, is refused with the current revision. After an authorized write, the file is read back and the result reports the old and new revisions.
 

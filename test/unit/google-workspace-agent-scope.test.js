@@ -389,7 +389,96 @@ describe('per-route scope of the agents\' Google tools (stubbed hub calls)', () 
       role: 'code-reviewer',
       stage: 'audit',
       projectId: 'project-a',
+      taskFiles: [],
     });
     assert.equal(callerRoute({}, stateGraph).verified, false);
+  });
+
+  it('lets a task open the Google files its card links to, and no other task; the tracker stays denied', async () => {
+    let graph = new Map([
+      [
+        'tasks/task-linked',
+        {
+          projectId: 'project-a',
+          workflowCardId: 'card-linked',
+        },
+      ],
+      [
+        'workflowCards/card-linked',
+        {
+          title: 'Summarize the brief',
+          body: `Read https://docs.google.com/document/d/${OTHER_DOC}/edit and update the tracker https://docs.google.com/spreadsheets/d/${TRACKER}/edit`,
+          acceptanceCriteria: [],
+        },
+      ],
+      [
+        'tasks/task-other',
+        {
+          projectId: 'project-a',
+        },
+      ],
+    ]);
+    let stateGraph = {
+      get: key => graph.get(key) ?? null,
+    };
+    let linked = callerRoute({
+      verifiedSlug: 'researcher',
+      verifiedTaskId: 'task-linked',
+    }, stateGraph);
+    assert.deepEqual(linked.taskFiles, [OTHER_DOC, TRACKER]);
+    let service = stubService();
+    let scope = scopeFor(service, SCOPE_CONFIG);
+    let docs = createAgentServer(service, 'docs', {
+      scope,
+    });
+    let sheets = createAgentServer(service, 'sheets', {
+      scope,
+    });
+    let read = await call(docs, 'google_docs_read_doc', {
+      documentId: OTHER_DOC,
+    }, linked);
+    assert.equal(read.content[0].text, 'read_doc ok', 'the task reads the file its card links to');
+    let other = await call(docs, 'google_docs_read_doc', {
+      documentId: OTHER_DOC,
+    }, callerRoute({
+      verifiedSlug: 'researcher',
+      verifiedTaskId: 'task-other',
+    }, stateGraph));
+    assert.equal(other.structuredContent.refused, 'outside_scope', 'another task of the same role does not');
+    let tracker = await call(sheets, 'google_sheets_get_values', {
+      spreadsheetId: TRACKER,
+    }, linked);
+    assert.equal(tracker.structuredContent.refused, 'file_denied', 'a linked tracker stays with the intake and reporting path');
+    let write = await call(docs, 'google_docs_update_doc', {
+      documentId: OTHER_DOC,
+      expectedRevision: '1',
+    }, linked);
+    assert.equal(write.structuredContent.refused, 'write_not_granted', 'a link grants reading, not writing');
+  });
+
+  it('lets consultants and native sub-agents read Team Memory within the default scope and nothing else', async () => {
+    let service = stubService();
+    let scope = scopeFor(service, SCOPE_CONFIG);
+    let docs = createAgentServer(service, 'docs', {
+      scope,
+    });
+    // A consultation runs on the consult stage; a native sub-agent calls through its parent run's session.
+    let consultant = route('peer-reviewer', 'project-a', 'consult');
+    let subagentOfExecutor = route('backend-engineer', 'project-a', 'execute');
+    for (let caller of [consultant, subagentOfExecutor, { verified: false }]) {
+      let core = await call(docs, 'google_docs_read_doc', {
+        documentId: CORE_DOC,
+      }, caller);
+      assert.equal(core.content[0].text, 'read_doc ok');
+      let outside = await call(docs, 'google_docs_read_doc', {
+        documentId: OTHER_DOC,
+      }, caller);
+      assert.equal(outside.structuredContent.refused, 'outside_scope');
+      let write = await call(docs, 'google_docs_update_doc', {
+        documentId: CORE_DOC,
+        expectedRevision: '7',
+      }, caller);
+      assert.equal(write.structuredContent.refused, 'write_not_granted');
+    }
   });
 });
