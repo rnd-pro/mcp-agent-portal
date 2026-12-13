@@ -7309,8 +7309,9 @@ export function createWorkflowBoardService(opts = {}) {
         // Project orchestrator hand-off: an orchestrate turn that planned (no decomposition, reject,
         // human question or escalation) has not done the work. The card goes to the execute stage with
         // the plan, and an executor role runs it there; the card is not complete, so no return is minted.
+        // A rework turn that clears an open escalation is such a plan too: it re-executes, not re-audits.
         let handoffColumnId = terminal && nextStatus === 'completed' && !resumableInterruption && !settledByDecomposition && !fencedRevision
-          && !escalationDelta && !runRequestsReject(run, runtimeTasks) && !runRequestsHumanDecision(run, runtimeTasks)
+          && escalationDelta?.status !== 'raised' && !runRequestsReject(run, runtimeTasks) && !runRequestsHumanDecision(run, runtimeTasks)
           ? orchestratorHandoffColumnId(board, run)
           : null;
         if (fencedRevision) {
