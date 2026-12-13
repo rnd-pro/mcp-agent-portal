@@ -249,7 +249,13 @@ describe('Codex model discovery', () => {
     assert.equal(generation, 2);
   });
 
-  it('returns a shared settings response with visible models and discovery state', async () => {
+  it('returns a shared settings response with visible models and discovery state', async (t) => {
+    let enabledProviders = process.env.AGENT_POOL_PROVIDERS;
+    t.after(() => {
+      if (enabledProviders === undefined) delete process.env.AGENT_POOL_PROVIDERS;
+      else process.env.AGENT_POOL_PROVIDERS = enabledProviders;
+    });
+    process.env.AGENT_POOL_PROVIDERS = 'claude,codex';
     let discovery = await import('../../src/node/adapters/codex-discovery.js');
     discovery.clearCodexDiscoveryCache();
     await discovery.discoverCodexModels();
@@ -271,6 +277,44 @@ describe('Codex model discovery', () => {
     assert.equal(payload.codexDiscovery.status, 'ready');
     assert.ok(payload.userModels);
     assert.ok(payload.defaultModels);
+  });
+
+  it('neither starts nor reports Codex discovery while the policy disables Codex', async (t) => {
+    let enabledProviders = process.env.AGENT_POOL_PROVIDERS;
+    t.after(() => {
+      if (enabledProviders === undefined) delete process.env.AGENT_POOL_PROVIDERS;
+      else process.env.AGENT_POOL_PROVIDERS = enabledProviders;
+    });
+    process.env.AGENT_POOL_PROVIDERS = 'claude';
+    mock.restoreAll();
+    let spawned = 0;
+    mock.method(childProcess, 'spawn', () => {
+      spawned += 1;
+      return mockProcess((request, processHandle) => {
+        if (request.method === 'initialize') emitJson(processHandle, { jsonrpc: '2.0', id: 1, error: { message: 'spawn codex ENOENT' } });
+      });
+    });
+    let discovery = await import('../../src/node/adapters/codex-discovery.js');
+    discovery.clearCodexDiscoveryCache();
+    let { createSettingsRoutes } = await import('../../src/node/server/routes/settings-routes.js');
+    let routes = createSettingsRoutes({
+      getProviderAuthStatus: () => ({ providers: {} }),
+    });
+    let payloads = [];
+    let response = () => ({
+      writeHead() {},
+      end(body) { payloads.push(JSON.parse(body)); },
+    });
+
+    await routes['GET /api/settings/models']({}, response());
+    await routes['POST /api/settings/models/refresh']({}, response());
+
+    assert.equal(spawned, 0, 'no Codex or OpenCode process is started');
+    for (let payload of payloads) {
+      assert.deepEqual(payload.codexDiscovery, { status: 'disabled', error: null });
+      assert.deepEqual(payload.providers.enabled, ['claude']);
+    }
+    assert.deepEqual(payloads[1].errors, {}, 'a disabled provider is no discovery failure');
   });
 
   it('awaits cold Codex discovery before returning adapter metadata', async (t) => {

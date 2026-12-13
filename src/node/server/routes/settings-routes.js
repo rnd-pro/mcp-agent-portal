@@ -14,13 +14,18 @@ import { json, parseBody } from './http.js';
 import { validateProjectsRoot } from './project-root-routes.js';
 import { createClaudeDirectEnv } from '../../../../packages/agent-pool-mcp/src/runner/provider-config.js';
 import { modelPoolModels } from '../../../../packages/agent-pool-mcp/src/runner/model-pool-provider.js';
-import { readProviderSettings } from '../../../../packages/agent-pool-mcp/src/runner/provider-policy.js';
+import { isProviderEnabled, readProviderSettings } from '../../../../packages/agent-pool-mcp/src/runner/provider-policy.js';
 import { APPROVAL_MODES, MODEL_TIERS, OBSERVED_MODEL_ACTIONS, readModelRouting } from '../../../../packages/agent-pool-mcp/src/runner/model-routing.js';
 import { VALID_PROVIDERS } from '../../../../packages/agent-pool-mcp/src/runner/provider-registry.js';
 import { POLICY_LAYERS } from '../../resource-policy/resolve-route.js';
 import { policyRevision, previewPolicy, readPolicyDocument, savePolicyDocument } from '../../resource-policy/policy-editor.js';
 
 const PROVIDER_ID_RE = /^[a-z0-9][a-z0-9._-]*$/i;
+// A provider the policy disables is never discovered: its CLI is not started and no discovery error is shown.
+const DISABLED_DISCOVERY = Object.freeze({
+  status: 'disabled',
+  error: null,
+});
 const CLAUDE_DIRECT_IGNORED_ENV_KEYS = [
   'ANTHROPIC_BASE_URL',
   'ANTHROPIC_AUTH_TOKEN',
@@ -264,9 +269,13 @@ export function createSettingsRoutes(ctx = {}) {
     },
 
     'GET /api/settings/models': async (_req, res) => {
-      try {
-        await discoverCodexModels();
-      } catch {}
+      let providers = readProviderSettings();
+      let codexEnabled = isProviderEnabled('codex', providers);
+      if (codexEnabled) {
+        try {
+          await discoverCodexModels();
+        } catch {}
+      }
       let sg = getStateGraph();
       let userModels = sg.getAllProviderModels();
       let cliModels = getCLIModels();
@@ -275,11 +284,11 @@ export function createSettingsRoutes(ctx = {}) {
         userModels,
         cliModels,
         codexModels,
-        codexDiscovery: getCodexDiscoveryStatus(),
+        codexDiscovery: codexEnabled ? getCodexDiscoveryStatus() : DISABLED_DISCOVERY,
         defaultModels: getDefaultProviderModels(),
         policyModels: policyModelIds(readModelRouting()),
         providerAuth: providerAuthStatusReader(),
-        providers: readProviderSettings(),
+        providers,
       });
     },
 
@@ -380,9 +389,11 @@ export function createSettingsRoutes(ctx = {}) {
     },
 
     'POST /api/settings/models/refresh': async (_req, res) => {
+      let providers = readProviderSettings();
+      let codexEnabled = isProviderEnabled('codex', providers);
       let [openCodeResult, codexResult] = await Promise.allSettled([
-        discoverOpenCodeModels(),
-        discoverCodexModels({ force: true }),
+        isProviderEnabled('opencode', providers) ? discoverOpenCodeModels() : getCLIModels(),
+        codexEnabled ? discoverCodexModels({ force: true }) : getCachedCodexModels(),
       ]);
       let errors = {};
       let openCodeModels = getCLIModels();
@@ -397,12 +408,12 @@ export function createSettingsRoutes(ctx = {}) {
         models: openCodeModels,
         codexCount: codexModels.length,
         codexModels,
-        codexDiscovery: getCodexDiscoveryStatus(),
+        codexDiscovery: codexEnabled ? getCodexDiscoveryStatus() : DISABLED_DISCOVERY,
         errors,
         defaultModels: getDefaultProviderModels(),
         policyModels: policyModelIds(readModelRouting()),
         providerAuth: providerAuthStatusReader(),
-        providers: readProviderSettings(),
+        providers,
       });
     },
   };
