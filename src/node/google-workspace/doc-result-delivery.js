@@ -1,13 +1,17 @@
 import { readConfig } from '../config-store.js';
 import { pluginServices } from '../plugins/plugin-services.js';
-import { createWorkspaceRevisionReader } from '../team-memory/cloud-team-memory.js';
 
 /**
  * Revision-guarded delivery of a card's result to a Google Doc. A card names its result document in
  * `metadata.resultDocument` (`{ documentId }`). The first delegation of each task input revision records the
- * Doc revision the work starts from (`baseRevision`); the close writes the result only while the Doc still has
- * that revision. A Doc changed by someone else is a conflict for a person to decide, and a result produced
- * for an older task input revision is fenced: it is never written.
+ * Doc revision the work starts from (`baseRevision`, the Docs `revisionId`). The close appends the result at the
+ * end of the body with `writeControl.requiredRevisionId` set to that baseline, so Google itself refuses a write
+ * onto a changed Doc, then reads the Doc back and checks that the revision advanced and the result is there.
+ *
+ * Each delivered block starts with a marker line naming the card run. A retry after an uncertain outcome (a
+ * lost response, a stopped process) reads the Doc first: when the marker is there the earlier write landed and
+ * nothing is written again. A Doc changed by someone else is a conflict for a person to decide, and a result
+ * produced for an older task input revision is fenced: it is never written.
  */
 
 /**
@@ -23,6 +27,28 @@ import { createWorkspaceRevisionReader } from '../team-memory/cloud-team-memory.
  * @property {(key: string) => object|null} get
  * @property {(key: string, entry: object) => void} set
  */
+
+/**
+ * A Doc as the delivery reads it: its revision and its body text.
+ * @typedef {object} DocState
+ * @property {string} revision
+ * @property {string} text
+ */
+
+/**
+ * Why a read or write was refused, from the error the Docs adapter throws (`error.reason`): `revision_mismatch`
+ * (Google refused the write because the Doc is no longer at the required revision), `document_missing` (wrong id
+ * or no access), `permission_denied` (the identity or the queue permission may not write), `approval_required`
+ * (Google holds the call for a person's approval). Anything else is an uncertain outcome.
+ * @typedef {'revision_mismatch' | 'document_missing' | 'permission_denied' | 'approval_required'} DocRefusal
+ */
+
+const REFUSALS = new Set([
+  'revision_mismatch',
+  'document_missing',
+  'permission_denied',
+  'approval_required',
+]);
 
 /**
  * @param {object} card
@@ -41,17 +67,40 @@ export function resultDocumentOf(card) {
 }
 
 /**
+ * The marker line that opens the block of one card run in the result document.
+ * @param {string} cardId
+ * @param {string} runId
+ */
+export function deliveryMarker(cardId, runId) {
+  return `[agent-portal result ${cardId} ${runId}]`;
+}
+
+/**
+ * The text appended for one card run: a blank line, the marker line and the result.
+ * @param {string} marker
+ * @param {string} text
+ */
+export function deliveryBlock(marker, text) {
+  return `\n${marker}\n${text.trim()}\n`;
+}
+
+function refusalOf(error) {
+  return REFUSALS.has(error?.reason) ? error.reason : null;
+}
+
+/**
  * @param {object} options
- * @param {(documentId: string) => Promise<string>} options.revisionOf the Doc's current revision
- * @param {(input: { documentId: string, text: string, card: object, run: object }) => Promise<unknown>} options.write
+ * @param {(documentId: string) => Promise<DocState>} options.read the Doc's current revision and text
+ * @param {(input: { documentId: string, block: string, requiredRevision: string }) => Promise<{ revision?: string|null }|unknown>} options.write
+ *   appends `block` at the end of the body only while the Doc is at `requiredRevision`
  * @param {DeliveryJournal} options.journal exactly-once record per card run
  * @param {() => number} [options.now]
  */
-export function createDocResultDelivery({ revisionOf, write, journal, now = Date.now }) {
+export function createDocResultDelivery({ read, write, journal, now = Date.now }) {
   /**
    * The baseline to record before a delegation, or null when the card has no result document or its baseline
-   * already belongs to this task input revision. A failed revision read records no baseline, so the close
-   * surfaces it as a decision instead of writing blind.
+   * already belongs to this task input revision. A failed read records no baseline, so the close surfaces it
+   * as a decision instead of writing blind.
    * @param {object} card
    * @param {number|null} inputRevision
    */
@@ -65,7 +114,7 @@ export function createDocResultDelivery({ revisionOf, write, journal, now = Date
       baselinedAt: now(),
     };
     try {
-      next.baseRevision = await revisionOf(document.documentId);
+      next.baseRevision = (await read(document.documentId)).revision;
       delete next.baselineError;
     } catch (error) {
       next.baseRevision = null;
@@ -76,10 +125,11 @@ export function createDocResultDelivery({ revisionOf, write, journal, now = Date
 
   /**
    * Writes the result when the Doc still has its baseline revision and the result belongs to the card's
-   * current task input revision. Statuses: `none` (no result document), `delivered` (`replay` when an earlier
-   * pass wrote it), `stale` (an older task input revision: never written), `conflict` (the Doc changed, or the
-   * baseline or an earlier write cannot be confirmed), `failed` (the write failed with the Doc unchanged: the
-   * next pass retries).
+   * current task input revision. Statuses: `none` (no result document), `delivered` (`replay` when the journal
+   * already holds it, `recovered` when an earlier pass wrote it without recording it), `stale` (an older task
+   * input revision: never written), `conflict` (the Doc changed, no baseline, no result, or the read-back does
+   * not show the write), `failed` (a refusal or an uncertain write; `attempted` marks a write that may have
+   * landed, which the next pass checks by reading first).
    * @param {object} input
    * @param {object} input.card
    * @param {object} input.run the run whose result is delivered
@@ -97,10 +147,12 @@ export function createDocResultDelivery({ revisionOf, write, journal, now = Date
         replay: true,
       };
     }
+    let marker = deliveryMarker(card.id, run.id);
     let base = {
       documentId: document.documentId,
       runId: run.id,
       baseRevision: document.baseRevision,
+      marker,
     };
     let staleOf = () => {
       let cardRevision = currentInputRevision();
@@ -129,6 +181,12 @@ export function createDocResultDelivery({ revisionOf, write, journal, now = Date
       journal.set(key, result);
       return result;
     };
+    let readFailure = (error) => settle({
+      status: 'failed',
+      reason: refusalOf(error) ?? 'revision_unavailable',
+      error: error.message,
+      ...(recorded?.attempted || recorded?.status === 'writing' ? { attempted: true } : {}),
+    });
     let stale = staleOf();
     if (stale) {
       return settle({
@@ -137,10 +195,12 @@ export function createDocResultDelivery({ revisionOf, write, journal, now = Date
       });
     }
     if (document.baseRevision === null) {
+      let baselineError = card.metadata.resultDocument.baselineError;
       return settle({
         status: 'conflict',
         reason: 'missing_baseline',
         currentRevision: null,
+        ...(baselineError ? { error: String(baselineError) } : {}),
       });
     }
     if (!text) {
@@ -150,26 +210,28 @@ export function createDocResultDelivery({ revisionOf, write, journal, now = Date
         currentRevision: null,
       });
     }
-    let currentRevision;
+    let current;
     try {
-      currentRevision = await revisionOf(document.documentId);
+      current = await read(document.documentId);
     } catch (error) {
+      return readFailure(error);
+    }
+    // An earlier pass wrote this run's block and lost the answer: the marker is in the Doc, so it is delivered.
+    if (current.text.includes(marker)) {
       return settle({
-        status: 'failed',
-        reason: 'revision_unavailable',
-        error: error.message,
+        status: 'delivered',
+        recovered: true,
+        revision: current.revision,
       });
     }
-    if (currentRevision !== document.baseRevision) {
-      // An earlier pass may have written and stopped before recording it: the changed revision cannot be
-      // told apart from someone else's edit, so a person decides.
+    if (current.revision !== document.baseRevision) {
       return settle({
         status: 'conflict',
-        reason: recorded?.status === 'writing' ? 'unconfirmed_write' : 'document_changed',
-        currentRevision,
+        reason: 'document_changed',
+        currentRevision: current.revision,
       });
     }
-    // Awaiting the revision read let the task input change: the result is now stale.
+    // Awaiting the read let the task input change: the result is now stale.
     stale = staleOf();
     if (stale) {
       return settle({
@@ -177,32 +239,66 @@ export function createDocResultDelivery({ revisionOf, write, journal, now = Date
         ...stale,
       });
     }
+    let block = deliveryBlock(marker, text);
     journal.set(key, {
       ...base,
       status: 'writing',
       at: now(),
     });
+    let reply;
     try {
-      await write({
+      reply = await write({
         documentId: document.documentId,
-        text,
-        card,
-        run,
+        block,
+        requiredRevision: document.baseRevision,
       });
     } catch (error) {
+      let refusal = refusalOf(error);
+      if (refusal === 'revision_mismatch') {
+        return settle({
+          status: 'conflict',
+          reason: 'document_changed',
+          currentRevision: null,
+          error: error.message,
+        });
+      }
       return settle({
         status: 'failed',
-        reason: 'write_failed',
+        reason: refusal ?? 'write_uncertain',
         error: error.message,
+        ...(refusal ? {} : { attempted: true }),
       });
     }
-    let revision = null;
+    let after;
     try {
-      revision = await revisionOf(document.documentId);
-    } catch {}
+      after = await read(document.documentId);
+    } catch (error) {
+      return settle({
+        status: 'conflict',
+        reason: 'readback_unavailable',
+        error: error.message,
+        currentRevision: null,
+        attempted: true,
+      });
+    }
+    let advanced = after.revision !== document.baseRevision;
+    let present = after.text.includes(block.trim());
+    if (!advanced || !present) {
+      return settle({
+        status: 'conflict',
+        reason: 'readback_mismatch',
+        currentRevision: after.revision,
+        readback: {
+          advanced,
+          present,
+        },
+        attempted: true,
+      });
+    }
     return settle({
       status: 'delivered',
-      revision,
+      revision: after.revision,
+      ...(reply && typeof reply === 'object' && reply.revision && reply.revision !== after.revision ? { replyRevision: reply.revision } : {}),
     });
   }
 
@@ -213,9 +309,53 @@ export function createDocResultDelivery({ revisionOf, write, journal, now = Date
 }
 
 /**
- * The installation's delivery through the Google Workspace integration, or null while it is off. The write
- * uses the queue's Docs permission (`permissions.queue.docs`) and the Docs MCP tool named in
- * `plugins["google-workspace"].resultDelivery` (`{ tool, documentArg?, textArg? }`).
+ * The text of a Docs `documents.get` body (all tabs), joined from its text runs.
+ * @param {object} document
+ * @returns {string}
+ */
+export function documentText(document) {
+  let parts = [];
+  let walk = (node) => {
+    if (Array.isArray(node)) {
+      for (let item of node) walk(item);
+      return;
+    }
+    if (!node || typeof node !== 'object') return;
+    if (typeof node.textRun?.content === 'string') parts.push(node.textRun.content);
+    for (let [name, value] of Object.entries(node)) {
+      if (name !== 'textRun' && value && typeof value === 'object') walk(value);
+    }
+  };
+  walk(document?.tabs ?? document?.body ?? []);
+  return parts.join('');
+}
+
+/**
+ * The refusal a Docs tool error stands for, or null for an uncertain outcome.
+ * @param {{ code?: string, message?: string }} error
+ * @returns {DocRefusal|null}
+ */
+export function docsRefusal(error) {
+  let message = String(error?.message ?? '');
+  if (error?.code === 'confirmation_required') return 'approval_required';
+  if (error?.code === 'permission_denied' || error?.code === 'scope_missing') return 'permission_denied';
+  if (/required ?revision|revision id|revisionid/i.test(message)) return 'revision_mismatch';
+  if (/not found or unavailable|not found|NOT_FOUND|\b404\b/i.test(message)) return 'document_missing';
+  if (/PERMISSION_DENIED|permission|\b403\b|insufficient/i.test(message)) return 'permission_denied';
+  return null;
+}
+
+function withRefusal(error) {
+  error.reason = docsRefusal(error) ?? error.reason;
+  return error;
+}
+
+/**
+ * The installation's delivery through the Google Workspace integration, or null while it is off. It reads the
+ * Doc with the Docs `read_doc` tool and appends with `update_doc` (a `documents.batchUpdate` with one insertText
+ * at the end of the body and `writeControl.requiredRevisionId`), both through the queue's Docs permission
+ * (`permissions.queue.docs`: `write`). Other tool names can be set in
+ * `plugins["google-workspace"].resultDelivery` (`{ readTool, updateTool }`).
  * @param {object} options
  * @param {DeliveryJournal} options.journal
  * @param {() => number} [options.now]
@@ -223,30 +363,55 @@ export function createDocResultDelivery({ revisionOf, write, journal, now = Date
  * @param {object} [options.config]
  */
 export function createWorkspaceDocResultDelivery({ journal, now, services = pluginServices, config = null }) {
-  let workspace = () => services.get('googleWorkspace') ?? null;
   let settings = () => (config ?? readConfig())?.plugins?.['google-workspace']?.resultDelivery ?? {};
-  let unavailable = () => {
-    throw new Error('Google Workspace is not connected.');
+  let docs = () => {
+    let service = services.get('googleWorkspace') ?? null;
+    if (!service) throw new Error('Google Workspace is not connected.');
+    return service.client('queue', 'docs');
   };
   return createDocResultDelivery({
     journal,
     now,
-    revisionOf: async (documentId) => {
-      let service = workspace() ?? unavailable();
-      return createWorkspaceRevisionReader(service)(documentId);
+    read: async (documentId) => {
+      let value;
+      try {
+        value = await docs().callTool(settings().readTool ?? 'read_doc', {
+          documentId,
+        });
+      } catch (error) {
+        throw withRefusal(error);
+      }
+      let document = value?.content && typeof value.content === 'object' ? value.content : value;
+      if (!document?.revisionId) throw new Error(`Google Docs returned no revision for ${documentId}.`);
+      return {
+        revision: String(document.revisionId),
+        text: documentText(document),
+      };
     },
-    write: async ({ documentId, text }) => {
-      let service = workspace() ?? unavailable();
-      let {
-        tool,
-        documentArg = 'documentId',
-        textArg = 'text',
-      } = settings();
-      if (!tool) throw new Error('No Google Docs tool is configured for result delivery (plugins["google-workspace"].resultDelivery.tool).');
-      return service.client('queue', 'docs').callTool(tool, {
-        [documentArg]: documentId,
-        [textArg]: text,
-      });
+    write: async ({ documentId, block, requiredRevision }) => {
+      let value;
+      try {
+        value = await docs().callTool(settings().updateTool ?? 'update_doc', {
+          documentId,
+          requests: [
+            {
+              insertText: {
+                text: block,
+                endOfSegmentLocation: {},
+              },
+            },
+          ],
+          writeControl: {
+            requiredRevisionId: requiredRevision,
+          },
+        });
+      } catch (error) {
+        throw withRefusal(error);
+      }
+      let reply = value?.content && typeof value.content === 'object' ? value.content : value;
+      return {
+        revision: reply?.writeControl?.requiredRevisionId ?? null,
+      };
     },
   });
 }

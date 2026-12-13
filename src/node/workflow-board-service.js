@@ -605,12 +605,19 @@ function normalizeCardId(args = {}) {
   return cardId;
 }
 
-// Why a result document cannot take a card's result (doc-result-delivery.js conflict reasons).
-const RESULT_CONFLICT_REASONS = {
+// Why a result document cannot take a card's result (doc-result-delivery.js reasons).
+const RESULT_DELIVERY_REASONS = {
   document_changed: 'the document changed since the work started',
   missing_baseline: 'the document revision the work started from was not recorded',
   unconfirmed_write: 'an earlier delivery may have written it and was not confirmed',
   no_result: 'the work run left no result text',
+  readback_mismatch: 'reading the document back after the write did not show the result on a new revision',
+  readback_unavailable: 'the document could not be read back after the write',
+  document_missing: 'the document does not exist or this identity cannot open it',
+  permission_denied: 'this identity or the queue permission may not write the document',
+  approval_required: 'Google holds the write for a person\'s approval',
+  revision_unavailable: 'the document revision could not be read',
+  write_uncertain: 'the write may or may not have landed; the next delivery reads the document first',
 };
 
 function withResultDelivery(card, record) {
@@ -5988,9 +5995,10 @@ export function createWorkflowBoardService(opts = {}) {
         ops: [],
       };
     }
+    let why = RESULT_DELIVERY_REASONS[record.reason] ?? record.reason;
     let reason = record.status === 'conflict'
-      ? `Result document ${document.documentId} cannot take the result of ${card.id}: ${RESULT_CONFLICT_REASONS[record.reason] ?? record.reason}. Decide whether to rerun the work against the current document or to move the result by hand.`
-      : `Result document ${document.documentId} did not receive the result of ${card.id}: ${record.error ?? record.reason}. Decide whether to retry the delivery or to move the result by hand.`;
+      ? `Result document ${document.documentId} cannot take the result of ${card.id}: ${why}${record.error ? ` (${record.error})` : ''}. Decide whether to rerun the work against the current document or to move the result by hand.`
+      : `Result document ${document.documentId} did not receive the result of ${card.id}: ${why}${record.error ? ` (${record.error})` : ''}. Decide whether to retry the delivery or to move the result by hand.`;
     let parked = parkCardForDecisionOps(board, card, reason, {
       type: 'doc_result_delivery',
       status: record.status,
