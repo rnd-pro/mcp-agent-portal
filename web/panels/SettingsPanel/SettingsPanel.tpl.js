@@ -139,6 +139,7 @@ export default`
     <input type="text" ref="telegramChatIdInput" placeholder="-100123456789">
   </sn-field>
   <sn-button variant="primary" class="stg-save-btn" ref="saveSettingsBtn">Save</sn-button>
+  <div ref="saveStatus" class="stg-status stg-save-status" role="status" hidden></div>
 </sn-card>
 
 <sn-card>

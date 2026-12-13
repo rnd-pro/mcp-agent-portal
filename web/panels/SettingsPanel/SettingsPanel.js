@@ -19,8 +19,20 @@ import { getLocalization } from 'symbiote-ui/locale';
 import { offeredProviders } from '../../common/enabled-providers.js';
 import { openResourcePolicy } from '../../common/open-resource-policy.js';
 import { createPanelPolling } from '../../common/panel-polling.js';
+import { getJson, postJson } from '../../common/http.js';
+import { createLatest } from '../../common/request-scope.js';
 
 const MODEL_PROVIDERS = ['opencode', 'antigravity', 'claude', 'codex'];
+
+/** @param {string} operation */
+function settingsScope(operation) {
+  return {
+    project: 'global',
+    tab: 'settings',
+    panel: 'settings',
+    operation,
+  };
+}
 
 function renderMetric(label, value, status = "") {
   let metric = document.createElement("sn-metric");
@@ -76,6 +88,8 @@ export class SettingsPanel extends Symbiote {
   init$ = {};
   _providerAuthRefreshInFlight = null;
   _teardown = new AbortController();
+  // Saves are single-flight: a second press while one is on its way joins it instead of sending again.
+  _saves = createLatest();
   // Status, approvals and provider sign-in refresh while the panel is shown; a hidden or moved panel pauses them.
   _polling = createPanelPolling([
     {
@@ -124,7 +138,7 @@ export class SettingsPanel extends Symbiote {
 
   async fetchSettings() {
     try {
-      let r = await fetch("/api/settings").then(res => res.json());
+      let r = await getJson("/api/settings");
       if (r.telegramToken) {
         this.ref.telegramTokenInput.value = r.telegramToken;
       }
@@ -141,27 +155,34 @@ export class SettingsPanel extends Symbiote {
     }
   }
 
-  async saveSettings() {
-    try {
-      let telegramToken = this.ref.telegramTokenInput.value.trim();
-      let telegramChatId = this.ref.telegramChatIdInput.value.trim();
-      let agentPortal = this._readAgentPortalSettings();
-      let localization = this._readLocalizationSettings();
-      let voiceInput = this._readVoiceInputSettings();
-      await fetch('/api/settings', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ telegramToken, telegramChatId, localization, voiceInput, agentPortal })
-      });
-      this._settings = { ...this._settings, telegramToken, telegramChatId, localization, voiceInput, agentPortal };
+  // "Saved" appears only after the server confirmed the save; a failure shows the server's text.
+  saveSettings() {
+    return this._saves.run(settingsScope('save'), async () => {
       let btn = this.ref.saveSettingsBtn;
-      btn.textContent = tPortal('text.savedRestart');
-      setTimeout(() => {
+      let status = this.ref.saveStatus;
+      btn.loading = true;
+      setStatus(status, '');
+      status.hidden = true;
+      try {
+        let telegramToken = this.ref.telegramTokenInput.value.trim();
+        let telegramChatId = this.ref.telegramChatIdInput.value.trim();
+        let agentPortal = this._readAgentPortalSettings();
+        let localization = this._readLocalizationSettings();
+        let voiceInput = this._readVoiceInputSettings();
+        await postJson('/api/settings', { telegramToken, telegramChatId, localization, voiceInput, agentPortal });
+        this._settings = { ...this._settings, telegramToken, telegramChatId, localization, voiceInput, agentPortal };
+        btn.textContent = tPortal('text.savedRestart');
+        setTimeout(() => {
+          btn.textContent = tPortal('text.save');
+        }, 4000);
+      } catch (e) {
         btn.textContent = tPortal('text.save');
-      }, 4000);
-    } catch (e) {
-      console.error('Failed to save settings:', e);
-    }
+        setStatus(status, tPortal('settings.saveFailed', { message: e.message }), 'error');
+        status.hidden = false;
+      } finally {
+        btn.loading = false;
+      }
+    });
   }
 
   async resetData() {
@@ -190,11 +211,7 @@ export class SettingsPanel extends Symbiote {
   async saveLocalizationSettings() {
     let localization = this._readLocalizationSettings();
     try {
-      await fetch('/api/settings', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ localization }),
-      });
+      await this._saves.run(settingsScope('localization'), () => postJson('/api/settings', { localization }));
       this._settings = { ...this._settings, localization };
       setPortalLocaleMode(localization.mode);
       setStatus(this.ref.languageStatus, tPortal('settings.language.saved'), 'success');
@@ -290,16 +307,12 @@ export class SettingsPanel extends Symbiote {
   async saveNetworkAccessSettings() {
     try {
       let agentPortal = this._readAgentPortalSettings();
-      await fetch('/api/settings', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ agentPortal }),
-      });
+      await this._saves.run(settingsScope('network'), () => postJson('/api/settings', { agentPortal }));
       this._settings = { ...this._settings, agentPortal };
       this._renderNetworkAccess(this._lastNetworkAccess || null);
       setStatus(this.ref.restartStatus, tPortal('text.networkSettingSaved'), "warning");
     } catch (e) {
-      setStatus(this.ref.restartStatus, `Failed to save network setting: ${e.message}`, "error");
+      setStatus(this.ref.restartStatus, tPortal('settings.network.saveFailed', { message: e.message }), "error");
     }
   }
 
