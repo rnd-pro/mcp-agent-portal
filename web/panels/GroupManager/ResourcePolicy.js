@@ -83,6 +83,12 @@ export class ResourcePolicy extends Symbiote {
    */
   async load({ projectId = null } = {}) {
     if (projectId) this._layer = layerOf(projectId);
+    // Unsaved edits stay; a link to a project's layer then only selects that layer.
+    if (this.$.dirty) {
+      if ([...this.ref.layer.options].some(option => option.value === this._layer)) this.ref.layer.value = this._layer;
+      this.onLayerChange();
+      return;
+    }
     this.setStatus('Loading the resource policy...', 'muted');
     try {
       let data = await requestJson(ENDPOINT);
@@ -94,8 +100,10 @@ export class ResourcePolicy extends Symbiote {
       this.fillLayers(data.projects ?? []);
       this.$.dirty = false;
       this.renderLayer();
-      this.showPreview(data.preview);
       this.setStatus('', 'muted');
+      // The loaded preview is the global one; a project layer previews its own scope.
+      if (this._layer === 'global') this.showPreview(data.preview);
+      else await this.preview();
     } catch (error) {
       this.setStatus(`Resource policy unavailable: ${error.message}`, 'error');
     }
