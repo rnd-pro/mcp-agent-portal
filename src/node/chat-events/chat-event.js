@@ -78,6 +78,15 @@ function cleanLinks(links) {
 }
 
 /**
+ * The last conversation message: events carry no text and never stand for the chat's latest turn.
+ * @param {object[]} [messages]
+ * @returns {object|null}
+ */
+export function lastConversationMessage(messages) {
+  return (Array.isArray(messages) ? messages : []).findLast(message => message?.role !== 'event') ?? null;
+}
+
+/**
  * The stored form of an event, without its sequence, id and time.
  * @param {ChatEventInput} input
  */

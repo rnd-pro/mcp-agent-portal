@@ -28,7 +28,7 @@ import {
 import { resolveChatCreationAgent } from '../iso/chat-orchestration.js';
 import { isProcessAlive } from './ops/process.js';
 import { portalStateDir } from './ops/portal-paths.js';
-import { storeChatEvent } from './chat-events/chat-event.js';
+import { lastConversationMessage, storeChatEvent } from './chat-events/chat-event.js';
 
 // ── Paths ────────────────────────────────────────────────
 const STATE_DIR = portalStateDir();
@@ -962,7 +962,7 @@ export class StateGraph extends EventEmitter {
               agentColor: data.agentColor || null,
               origin: normalizeChatOrigin(data.origin),
               messageCount: data.messages?.length || 0,
-              lastMessage: data.messages?.length ? (data.messages[data.messages.length - 1].text || '').slice(0, 80) : '',
+              lastMessage: (lastConversationMessage(data.messages)?.text || '').slice(0, 80),
               updatedAt: data.updatedAt || 0,
               createdAt: data.createdAt || 0,
               pendingTaskId: data.pendingTaskId || null,
@@ -990,8 +990,7 @@ export class StateGraph extends EventEmitter {
 
   _chatMetadata(chat = {}, fallback = {}) {
     let messages = Array.isArray(chat.messages) ? chat.messages : [];
-    // Events carry no text: the chat list previews the last message.
-    let lastText = messages.findLast(message => message?.role !== 'event');
+    let lastText = lastConversationMessage(messages);
     let lastMessage = lastText
       ? String(lastText.text || '').slice(0, 80)
       : fallback.lastMessage || '';

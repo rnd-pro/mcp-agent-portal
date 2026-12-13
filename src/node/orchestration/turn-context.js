@@ -12,6 +12,7 @@
 import { MAIN_SCOPE } from './checkpoint-fold.js';
 import { createProjectOrchestrators } from '../project-orchestrators.js';
 import { estimateTokens, resolveContextBudget } from '../resource-policy/context-budget.js';
+import { lastConversationMessage } from '../chat-events/chat-event.js';
 
 const RELATION_TEXT = {
   depends_on: {
@@ -153,7 +154,8 @@ export function prepareOrchestratorTurn({ stateGraph, orchestration, args, chatI
   let { checkpoint, replayed, rebuilt } = orchestration.checkpoints.consolidate(target.scope);
   let budget = resolveContextBudget({ projectId: target.projectId });
   let messages = stateGraph.getChat(chatId)?.messages ?? [];
-  let current = messages.at(-1)?.role === 'user' && messages.at(-1)?.text === chatPrompt ? messages.length - 1 : messages.length;
+  let prompt = lastConversationMessage(messages);
+  let current = prompt?.role === 'user' && prompt.text === chatPrompt ? messages.lastIndexOf(prompt) : messages.length;
   let historyTokens = estimateTokens(messages.slice(target.session.startIndex ?? 0, current).map(message => message.text ?? '').join('\n'));
   let turnTokens = estimateTokens(args.system_prompt) + estimateTokens(args.team_instructions) + estimateTokens(args.run_context) + estimateTokens(args.prompt);
   let compacted = null;
