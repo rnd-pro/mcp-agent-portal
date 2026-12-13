@@ -38,6 +38,13 @@ import { createRequestGuard } from './request-origin.js';
 import { AGENT_ROUTE_META } from '../google-workspace/agent-servers.js';
 import { callerRoute } from '../google-workspace/agent-scope.js';
 import { chatDelegationRefusal } from '../proxy/chat-delegation-limits.js';
+import {
+  BROWSER_META_TOOLS,
+  browserChildToolRefusal,
+  browserToolBlockedResult,
+  isMcpHttpPath,
+  isToolChannelUpgrade,
+} from './browser-tool-policy.js';
 
 let __dirname = path.dirname(fileURLToPath(import.meta.url));
 let ROOT_DIR = path.join(__dirname, '..', '..', '..');
@@ -234,26 +241,16 @@ function serveStaticFile(reqPath, method, res, options = {}) {
  * @param {MCPProxyManager} proxyManager
  */
 function proxyToBackend(req, res, url, proxyManager) {
+  // Read routes only, and only to a server of this portal that declares its port: a backend's own write
+  // endpoints, and backends that other portal instances started for other checkouts, are not reachable.
+  if (req.method !== 'GET' && req.method !== 'HEAD') {
+    res.writeHead(405, { 'Content-Type': 'application/json', Allow: 'GET, HEAD' });
+    res.end(JSON.stringify({ error: 'Only read requests are forwarded to backend servers' }));
+    return;
+  }
   let serverName = url.searchParams.get('server') || 'project-graph';
   let serverDef = proxyManager.servers.get(serverName);
   let backendPort = serverDef ? serverDef.port : null;
-
-  if (!backendPort && serverName === 'project-graph') {
-    try {
-      let gwRoot = process.env.PORTAL_LOCAL_GATEWAY_DIR
-        || path.join(process.env.HOME || process.env.USERPROFILE || '/tmp', '.local-gateway');
-      let bgDir = path.join(gwRoot, 'backends');
-      if (fs.existsSync(bgDir)) {
-        let files = fs.readdirSync(bgDir).filter((f) => f.endsWith('.json'));
-        for (let f of files) {
-          let b = JSON.parse(fs.readFileSync(path.join(bgDir, f), 'utf8'));
-          if (b.name === 'project-graph-mcp' || b.project.includes('project-graph')) {
-            try { process.kill(b.pid, 0); backendPort = b.port; break; } catch (e) { /* process dead */ }
-          }
-        }
-      }
-    } catch (e) { /* backend discovery failed — will return 404 */ }
-  }
 
   if (backendPort) {
     let options = {
@@ -324,7 +321,7 @@ export function startWebServer(projectRoot) {
         return await _collectAllTools(proxyManager);
       },
       onToolCall: async (name, args, options) => {
-        return _routeToolCall(proxyManager, name, args, options);
+        return _routeToolCall(proxyManager, name, args, { ...options, projectRoot });
       },
       onResourcesList: async () => {
         return _aggregateResources(proxyManager);
@@ -368,22 +365,25 @@ export function startWebServer(projectRoot) {
     }
 
     if (requestGuard.changesState(req.method)) {
-      let refusal = requestGuard.crossSiteRefusal(req);
+      // The MCP endpoint keeps serving loopback tools (an MCP inspector); its browser tool calls are limited to
+      // the browser allow-list. Every other route accepts browser writes from the portal's own page only.
+      let refusal = isMcpHttpPath(url.pathname) ? requestGuard.crossSiteRefusal(req) : requestGuard.ownPageRefusal(req);
       if (refusal) {
+        console.error(`[http] refused ${req.method} ${url.pathname} from ${req.headers.origin ?? 'no origin'}: ${refusal}`);
         res.writeHead(403, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: refusal }));
         return;
       }
     }
 
-    if (serverDemoMode.enabled && (url.pathname === '/mcp' || url.pathname === '/mcp/message' || url.pathname.startsWith('/anthropic/'))) {
+    if (serverDemoMode.enabled && (isMcpHttpPath(url.pathname) || url.pathname.startsWith('/anthropic/'))) {
       res.writeHead(404, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: 'Unavailable in public demo mode' }));
       return;
     }
 
     // MCP Streamable HTTP endpoint
-    if (url.pathname === '/mcp' || url.pathname === '/mcp/message') {
+    if (isMcpHttpPath(url.pathname)) {
       getMcpHandler()(req, res);
       return;
     }
@@ -417,9 +417,12 @@ export function startWebServer(projectRoot) {
   });
 
   server.on('upgrade', (req, socket, head) => {
-    // Browsers do not apply CORS to WebSockets, so a foreign page could otherwise drive chats and agents.
-    let origin = req.headers.origin;
-    if (requestGuard.hostRefusal(req) || (origin !== undefined && !requestGuard.isTrustedOrigin(String(origin), req.headers.host))) {
+    // Browsers do not apply CORS to WebSockets, so another page could otherwise drive chats and agents. The
+    // IDE and remote-server channels carry every tool and are never opened by a browser page.
+    let upgradeRefusal = requestGuard.hostRefusal(req) || requestGuard.ownPageRefusal(req)
+      || (req.headers.origin !== undefined && isToolChannelUpgrade(req.url) ? 'tool channel is not open to browser pages' : null);
+    if (upgradeRefusal) {
+      console.error(`[http] refused WebSocket ${new URL(req.url || '/', 'http://localhost').pathname} from ${req.headers.origin ?? 'no origin'}: ${upgradeRefusal}`);
       socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
       return;
     }
@@ -532,6 +535,7 @@ async function _refreshToolCache(proxyManager) {
  */
 async function _routeToolCall(proxyManager, toolName, args, options = {}) {
   if (META_TOOLS.some(t => t.name === toolName)) {
+    if (options.browserOrigin && !BROWSER_META_TOOLS.has(toolName)) return browserToolBlockedResult(`tool ${toolName} is not available to the browser`);
     return _routePortalToolCall(proxyManager, toolName, args, options);
   }
 
@@ -545,6 +549,10 @@ async function _routeToolCall(proxyManager, toolName, args, options = {}) {
     for (let [serverName, cached] of _toolCache) {
       if (!isPublicMcpToolServer(serverName)) continue;
       if (cached.tools.some(t => t.name === toolName)) {
+        if (options.browserOrigin) {
+          let refusal = await browserChildToolRefusal(serverName, toolName, args, options.projectRoot);
+          if (refusal) return browserToolBlockedResult(refusal);
+        }
         return proxyManager.requestFromChild(serverName, 'tools/call', {
           name: toolName,
           arguments: args,

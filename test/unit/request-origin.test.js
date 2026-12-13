@@ -93,3 +93,69 @@ test('CORS headers name a trusted origin, never a wildcard', () => {
   assert.equal(guard.corsHeaders(request({ origin: 'https://evil.example' })), null);
   assert.equal(guard.corsHeaders(request({})), null);
 });
+
+test('writes from the browser: only the portal page itself, never another page on a local port', () => {
+  let guard = createRequestGuard({
+    env: {
+      [ALLOWED_HOSTS_ENV]: 'portal.example.org',
+    },
+  });
+  let onPort = (headers) => ({
+    ...request(headers),
+    socket: {
+      remoteAddress: '127.0.0.1',
+      localPort: 4100,
+    },
+  });
+  let allowed = {
+    cli: {},
+    ownPage: {
+      origin: 'http://127.0.0.1:4100',
+      'sec-fetch-site': 'same-origin',
+    },
+    ownPageOtherAlias: {
+      origin: 'http://localhost:4100',
+    },
+    localHostProxy: {
+      origin: 'http://agent-portal.localhost',
+      'sec-fetch-site': 'same-origin',
+    },
+    desktopShell: {
+      origin: 'tauri://localhost',
+    },
+    lanPage: {
+      host: '192.168.1.5:4100',
+      origin: 'http://192.168.1.5:4100',
+    },
+    machineName: {
+      origin: `http://${os.hostname().replace(/\.local$/, '')}.local:4100`,
+    },
+    listedHost: {
+      origin: 'https://portal.example.org',
+      'sec-fetch-site': 'cross-site',
+    },
+  };
+  for (let [caller, headers] of Object.entries(allowed)) assert.equal(guard.ownPageRefusal(onPort(headers)), null, caller);
+  let refused = {
+    otherLocalPort: {
+      origin: 'http://localhost:6274',
+      'sec-fetch-site': 'same-site',
+    },
+    otherLoopbackPortWithoutFetchMetadata: {
+      origin: 'http://127.0.0.1:5173',
+    },
+    otherMachineNamePort: {
+      origin: `http://${os.hostname().replace(/\.local$/, '')}.local:5173`,
+    },
+    foreign: {
+      origin: 'https://evil.example',
+    },
+    nullOrigin: {
+      origin: 'null',
+    },
+    crossSiteWithoutOrigin: {
+      'sec-fetch-site': 'cross-site',
+    },
+  };
+  for (let [caller, headers] of Object.entries(refused)) assert.match(String(guard.ownPageRefusal(onPort(headers))), /refused/, caller);
+});

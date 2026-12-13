@@ -61,12 +61,16 @@ function hostnameOfHost(hostHeader) {
  * @param {boolean} [options.publicHost] the portal is served under its own public host (demo mode)
  */
 export function createRequestGuard({ env = process.env, publicHost = false } = {}) {
-  let allowedHosts = new Set(String(env[ALLOWED_HOSTS_ENV] || '').split(',').map(bareHostname).filter(Boolean));
+  let listedHosts = new Set(String(env[ALLOWED_HOSTS_ENV] || '').split(',').map(bareHostname).filter(Boolean));
   let machine = bareHostname(os.hostname()).replace(/\.local$/, '');
-  if (machine) {
-    allowedHosts.add(machine);
-    allowedHosts.add(`${machine}.local`);
-  }
+  let machineHosts = new Set(machine ? [
+    machine,
+    `${machine}.local`,
+  ] : []);
+  let allowedHosts = new Set([
+    ...listedHosts,
+    ...machineHosts,
+  ]);
 
   /** @param {string} hostname */
   function trustedHostname(hostname) {
@@ -122,6 +126,34 @@ export function createRequestGuard({ env = process.env, publicHost = false } = {
       if (origin !== undefined) return isTrustedOrigin(String(origin), req.headers.host) ? null : 'cross-site request refused';
       if (site && !BROWSER_OWN_SITE.has(String(site))) return 'cross-site request refused';
       return null;
+    },
+
+    /**
+     * Server-side authorization of a browser request that changes state or opens a WebSocket: only the
+     * portal's own page may send it. A trusted origin is not enough, because a page that another local
+     * server (an agent's preview, a dev server) serves on a different port shares the loopback host name.
+     * - no `Origin`: a non-browser client (CLI, MCP, agents), unless the browser marks it cross-site;
+     * - `Sec-Fetch-Site: same-origin`: the browser itself attests the portal's own page (also behind the
+     *   local host proxy, which rewrites Host);
+     * - the desktop shell (`tauri:`), a host listed in AGENT_PORTAL_ALLOWED_HOSTS, the portal's own IP;
+     * - a loopback or machine host name only on the port this request arrived at.
+     * @param {import('node:http').IncomingMessage} req
+     * @returns {string|null} refusal reason, null when allowed
+     */
+    ownPageRefusal(req) {
+      let origin = req.headers.origin;
+      let site = req.headers['sec-fetch-site'];
+      if (origin === undefined) {
+        return site && !BROWSER_OWN_SITE.has(String(site)) ? 'cross-site request refused' : null;
+      }
+      if (!isTrustedOrigin(String(origin), req.headers.host)) return 'cross-site request refused';
+      if (site === 'same-origin') return null;
+      let url = new URL(String(origin));
+      let hostname = bareHostname(url.hostname);
+      let sharedHostName = isLoopbackHostname(hostname) || (machineHosts.has(hostname) && !listedHosts.has(hostname));
+      if (url.protocol === 'tauri:' || !sharedHostName) return null;
+      let originPort = url.port || (url.protocol === 'https:' ? '443' : '80');
+      return originPort === String(req.socket?.localPort) ? null : 'request from another local page refused';
     },
 
     /**

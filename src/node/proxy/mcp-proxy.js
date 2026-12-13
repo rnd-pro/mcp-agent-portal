@@ -14,7 +14,7 @@ import { getSkillsRoot, getTeamMemoryRoot } from '../../../packages/agent-pool-m
 import { ChatWsServer } from './chat-ws-server.js';
 import { TaskRouter } from './task-router.js';
 import { MCPMultiplexer } from './mcp-multiplexer.js';
-import { resolveServerLaunch } from './bundled-servers.js';
+import { describeServerRuntime, resolveServerLaunch } from './bundled-servers.js';
 import { resolveRequestedPort } from '../server/network-access.js';
 import { portalConfigPath, portalStatePath } from '../ops/portal-paths.js';
 import { updateConfig } from '../config-store.js';
@@ -431,7 +431,9 @@ export class MCPProxyManager {
     // hit `ownership-lost` and exit(0), causing a restart-churn storm that flaps portal.local.
     delete env.PORTAL_BACKEND;
     let launch = resolveServerLaunch(serverName, settings, env);
-    if (launch.bundled) console.error(`[mcp-proxy] ${serverName}: bundled ${launch.args[0]}`);
+    settings.launchInfo = describeServerRuntime(serverName, launch);
+    let { source, version, revision, command } = settings.launchInfo;
+    console.error(`[mcp-proxy] ${serverName}: ${source} ${source === 'bundled' ? `${version} at ${revision || 'unknown revision'}` : command}`);
     let child = spawn(launch.command, launch.args, {
       cwd: settings.cwd || this.projectRoot,
       env,
@@ -1146,7 +1148,7 @@ export class MCPProxyManager {
         results[name] = { status: 'stopped' };
       } else {
         let fails = this.#healthFailures?.get(name) || 0;
-        results[name] = { status: fails > 0 ? 'degraded' : 'healthy', failures: fails };
+        results[name] = { status: fails > 0 ? 'degraded' : 'healthy', failures: fails, runtime: s.launchInfo || null };
       }
     }
     return results;
