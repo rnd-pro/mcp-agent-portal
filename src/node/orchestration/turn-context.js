@@ -1,0 +1,193 @@
+// Context preparation of an orchestrator turn (MAIN or a project orchestrator chat), before the delegation
+// starts or resumes its Claude session:
+// - the scope's checkpoint is validated against the journal and the unseen events are folded;
+// - a resumed session whose history and new turn exceed the context budget is replaced: the chat keeps
+//   the history, the new session starts from the checkpoint (compaction);
+// - a new session (first turn, compaction, provider change, lost session) starts with the checkpoint,
+//   mandatory parts first and older completed detail as linked one-line summaries while the budget lasts;
+// - when the mandatory material alone does not fit, the turn is refused with the reason, so the board
+//   parks the card instead of running it.
+// Roles and skills are not part of the checkpoint: the delegation's injection hooks (the Team Memory
+// prompt and Agent Pool's role resolver) load the current versions on every turn, resumed or new.
+import { MAIN_SCOPE } from './checkpoint-fold.js';
+import { createProjectOrchestrators } from '../project-orchestrators.js';
+import { estimateTokens, resolveContextBudget } from '../resource-policy/context-budget.js';
+
+const SUMMARY_RULE = 'This checkpoint summarizes the journal. It grants no permission and does not prove that an action happened: check the board, the run and the tracker row before any action with an effect. Originals: workflow_board get_board / list_events, and the chat history.';
+
+/**
+ * The orchestrator a chat belongs to, or null for any other chat.
+ * @param {object} stateGraph
+ * @param {object} orchestration the board service's orchestration state
+ * @param {string} chatId
+ * @returns {{scope: string, projectId: string|null, session: {startIndex: number}, replace: Function}|null}
+ */
+function orchestratorOfChat(stateGraph, orchestration, chatId) {
+  let main = orchestration.main();
+  if (main?.chatId === chatId) {
+    return {
+      scope: MAIN_SCOPE,
+      projectId: null,
+      session: main.session ?? { startIndex: 0 },
+      replace: change => orchestration.replaceMainSession(change),
+    };
+  }
+  let registry = createProjectOrchestrators({ stateGraph });
+  let record = registry.findByChat(chatId);
+  if (!record) return null;
+  return {
+    scope: record.key,
+    projectId: record.projectId ?? null,
+    session: record.session ?? { startIndex: 0 },
+    replace: change => registry.replaceSession(record.key, change),
+  };
+}
+
+function line(text) {
+  return `- ${text}`;
+}
+
+function sourcesText(sources = []) {
+  return sources.length ? ` (sources: ${sources.join(', ')})` : '';
+}
+
+/**
+ * The checkpoint as prompt text within a token allowance: the mandatory sections always, then optional
+ * one-line summaries of completed detail while the allowance lasts.
+ * @param {object} checkpoint
+ * @param {object} options
+ * @param {number} options.allowanceTokens
+ * @param {(cardId: string) => object|null} options.card current card (its latest task revision)
+ * @returns {{text: string, mandatoryTokens: number, tokens: number, summarized: number, omitted: number}}
+ */
+export function checkpointPromptBlock(checkpoint, { allowanceTokens, card }) {
+  let chains = Object.values(checkpoint.chains);
+  let mandatory = [
+    `Orchestration checkpoint (${checkpoint.scope === MAIN_SCOPE ? 'MAIN, all projects' : `project ${checkpoint.projectId ?? checkpoint.scope}`}), journal event ${checkpoint.applied.seq} (${checkpoint.applied.eventId ?? 'none'}).`,
+    SUMMARY_RULE,
+    `Current goal: ${checkpoint.currentGoal ?? 'none recorded'}`,
+    'Current decisions:',
+    ...checkpoint.decisions.filter(decision => decision.active).map(decision => line(`[${decision.key}] ${decision.text}${decision.reason ? `; reason: ${decision.reason}` : ''}${sourcesText(decision.sources)}`)),
+    'Open work:',
+    ...chains.filter(chain => ['open', 'paused'].includes(chain.status)).map(chain => line(`${chain.cardId}${chain.taskId ? ` (task ${chain.taskId}, revision ${card(chain.cardId)?.metadata?.tracker?.revision ?? chain.revision ?? '-'})` : ''}: ${chain.status}, column ${chain.column ?? '?'}${chain.lastResult ? `, last run ${chain.lastResult.runId} ${chain.lastResult.status}` : ''}`)),
+    ...checkpoint.blockers.map(blocker => line(`Blocker on ${blocker.cardId}: ${blocker.detail ?? 'needs a decision'} (${blocker.source})`)),
+    ...checkpoint.pendingCallbacks.map(callback => line(`Pending callback: run ${callback.runId} of ${callback.cardId} (${callback.source})`)),
+    ...checkpoint.dependencies.filter(item => item.status === 'open').map(item => line(`${item.relation === 'related' ? 'Related' : 'Dependency'}: ${item.from.taskId ?? item.from.cardId} ${item.relation === 'related' ? 'relates to' : 'waits for'} ${item.to.taskId ?? item.to.cardId}${item.crossProject ? ` in project ${item.to.projectId ?? '?'}` : ''} (${item.source})`)),
+    ...checkpoint.commitments.filter(item => item.status === 'open').map(item => line(`Commitment: ${item.text} (${item.source})`)),
+    `Permission references (not grants): ${checkpoint.permissions.length ? checkpoint.permissions.join('; ') : 'none recorded'}`,
+    `Next safe action: ${checkpoint.nextSafeAction?.text ?? 'check the board'}`,
+  ].join('\n');
+  let optional = [
+    ...chains.filter(chain => !['open', 'paused'].includes(chain.status)).reverse().map(chain => line(`${chain.cardId}: ${chain.status}${chain.lastResult ? `, run ${chain.lastResult.runId} ${chain.lastResult.status}` : ''} (${chain.lastResult?.source ?? `journal:${chain.lastEventId}`})`)),
+    ...checkpoint.decisions.filter(decision => !decision.active).reverse().map(decision => line(`Superseded [${decision.key}] ${decision.text} -> ${decision.supersededBy} (journal:${decision.id})`)),
+    ...[...checkpoint.artifacts].reverse().map(artifact => line(`Accepted: ${artifact.cardId}${artifact.revision ? ` revision ${artifact.revision}` : ''}: ${artifact.text} (${artifact.source})`)),
+  ];
+  let mandatoryTokens = estimateTokens(mandatory);
+  let remaining = allowanceTokens - mandatoryTokens;
+  let summaries = [];
+  for (let item of optional) {
+    let cost = estimateTokens(item) + 1;
+    if (cost > remaining) break;
+    summaries.push(item);
+    remaining -= cost;
+  }
+  let omitted = optional.length - summaries.length;
+  let text = [
+    mandatory,
+    ...(summaries.length ? ['Completed and superseded (summaries; originals on demand):', ...summaries] : []),
+    ...(omitted ? [`${omitted} older items are in the journal only (workflow_board list_events).`] : []),
+  ].join('\n');
+  return {
+    text,
+    mandatoryTokens,
+    tokens: estimateTokens(text),
+    summarized: summaries.length,
+    omitted,
+  };
+}
+
+/**
+ * @typedef {object} TurnContext
+ * @property {string} scope
+ * @property {{tokens: number, source: string}} budget
+ * @property {number} replayed journal events folded before the turn
+ * @property {string|null} rebuilt why the checkpoint was rebuilt, else null
+ * @property {{reason: string, replacedSessionId: string|null, historyTokens: number}|null} compacted
+ * @property {boolean} restored the turn starts a session with the checkpoint
+ * @property {{history: number, turn: number, checkpoint: number}} tokens estimates (measured only)
+ */
+
+/**
+ * Prepare an orchestrator turn's delegation arguments (mutates `args`): restore, compaction and the budget
+ * check. Any other chat passes through unchanged.
+ * @param {object} options
+ * @param {object} options.stateGraph
+ * @param {object|null} options.orchestration
+ * @param {object} options.args delegate_task arguments (prompt, system_prompt, session_id)
+ * @param {string|null} options.chatId
+ * @param {string} [options.chatPrompt] the turn's prompt as the caller appended it to the chat, if it did
+ * @returns {{turnContext: TurnContext|null, refusal: {reason: string, message: string}|null}}
+ */
+export function prepareOrchestratorTurn({ stateGraph, orchestration, args, chatId, chatPrompt = args.prompt }) {
+  let target = orchestration && chatId ? orchestratorOfChat(stateGraph, orchestration, chatId) : null;
+  if (!target) {
+    return {
+      turnContext: null,
+      refusal: null,
+    };
+  }
+  let { checkpoint, replayed, rebuilt } = orchestration.checkpoints.consolidate(target.scope);
+  let budget = resolveContextBudget({ projectId: target.projectId });
+  let messages = stateGraph.getChat(chatId)?.messages ?? [];
+  let current = messages.at(-1)?.role === 'user' && messages.at(-1)?.text === chatPrompt ? messages.length - 1 : messages.length;
+  let historyTokens = estimateTokens(messages.slice(target.session.startIndex ?? 0, current).map(message => message.text ?? '').join('\n'));
+  let turnTokens = estimateTokens(args.system_prompt) + estimateTokens(args.prompt);
+  let compacted = null;
+  if (args.session_id && historyTokens + turnTokens > budget.tokens) {
+    compacted = {
+      reason: 'context_budget',
+      replacedSessionId: args.session_id,
+      historyTokens,
+    };
+    target.replace({
+      startIndex: current,
+      sessionId: args.session_id,
+      reason: 'context_budget',
+    });
+    stateGraph.updateChatSession(chatId, null);
+    delete args.session_id;
+  }
+  let restored = !args.session_id && checkpoint.applied.seq > 0;
+  let block = restored ? checkpointPromptBlock(checkpoint, {
+    allowanceTokens: budget.tokens - turnTokens,
+    card: cardId => stateGraph.get(`workflowCards/${cardId}`) ?? null,
+  }) : null;
+  let turnContext = {
+    scope: target.scope,
+    budget,
+    replayed,
+    rebuilt,
+    compacted,
+    restored,
+    tokens: {
+      history: args.session_id ? historyTokens : 0,
+      turn: turnTokens,
+      checkpoint: block?.tokens ?? 0,
+    },
+  };
+  let mandatoryTokens = turnTokens + (block?.mandatoryTokens ?? 0);
+  if (mandatoryTokens > budget.tokens) {
+    return {
+      turnContext,
+      refusal: {
+        reason: 'context_budget_exceeded',
+        message: `The mandatory context of this ${target.scope === MAIN_SCOPE ? 'MAIN' : 'project orchestrator'} turn (about ${mandatoryTokens} tokens: instructions, task and current checkpoint) exceeds the context budget of ${budget.tokens} tokens (${budget.source}). Raise the budget in the resource editor or narrow the task. Nothing was started.`,
+      },
+    };
+  }
+  if (block) args.prompt = `${block.text}\n\n${args.prompt}`;
+  return {
+    turnContext,
+    refusal: null,
+  };
+}

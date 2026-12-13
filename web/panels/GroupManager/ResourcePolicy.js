@@ -194,6 +194,8 @@ export class ResourcePolicy extends Symbiote {
     this.ref.softSeconds.placeholder = fields.softPlaceholder;
     this.ref.hardSeconds.value = fields.hardSeconds;
     this.ref.hardSeconds.placeholder = fields.hardPlaceholder;
+    this.ref.contextBudget.value = fields.contextBudget;
+    this.ref.contextBudget.placeholder = fields.contextBudgetPlaceholder;
     this.ref.maxSteps.value = fields.maxSteps;
     this.ref.maxSteps.placeholder = fields.maxStepsPlaceholder;
     this.ref.allowPremium.checked = fields.allowPremium;
@@ -358,6 +360,10 @@ ResourcePolicy.template = html`
         <sn-field process-inner-html="false" variant="compact">
           <span slot="label">Hard limit, seconds</span>
           <input type="number" min="60" step="60" data-field="hardSeconds" ${{ ref: 'hardSeconds', onchange: 'onLayerField' }}>
+        </sn-field>
+        <sn-field process-inner-html="false" variant="compact">
+          <span slot="label">Orchestrator context budget, tokens</span>
+          <input type="number" min="1000" step="1000" data-field="contextBudget" ${{ ref: 'contextBudget', onchange: 'onLayerField' }}>
         </sn-field>
       </div>
       <div class="rp-grid" ${{ '@hidden': '!isGlobal' }}>

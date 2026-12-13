@@ -15,6 +15,7 @@ import { VALID_PROVIDERS } from '../../../packages/agent-pool-mcp/src/runner/pro
 import { enforceRoute } from '../../../packages/agent-pool-mcp/src/runner/execution-route.js';
 import { claudeRunGuard } from '../../../packages/agent-pool-mcp/src/runner/claude-run-guard.js';
 import { resolveRoute } from './resolve-route.js';
+import { contextBudgetErrors, resolveContextBudget } from './context-budget.js';
 
 /**
  * @typedef {object} PolicyDocument
@@ -139,6 +140,7 @@ export function validatePolicyDocument(document) {
   if (onMismatch !== undefined && !OBSERVED_MODEL_ACTIONS.includes(onMismatch)) {
     errors.push(`modelRouting.observedModel.onMismatch: must be one of ${OBSERVED_MODEL_ACTIONS.join(', ')}`);
   }
+  errors.push(...contextBudgetErrors(modelRouting));
   for (let [id, layer] of Object.entries(isObject(modelRouting.projects) ? modelRouting.projects : {})) {
     let label = `modelRouting.projects.${id}`;
     if (!isObject(layer)) {
@@ -265,6 +267,11 @@ export function previewPolicy(context = {}, document = readPolicyDocument()) {
     subagents: guard.subagents,
     stages,
     providers: providerSettings,
-    policy: routing,
+    // The orchestrator context budget is Portal policy: Agent Pool's merged routing does not carry it.
+    policy: {
+      ...routing,
+      contextBudget: resolveContextBudget({}, document.modelRouting ?? {}),
+    },
+    contextBudget: resolveContextBudget({ projectId: context.projectId ?? null }, document.modelRouting ?? {}),
   };
 }

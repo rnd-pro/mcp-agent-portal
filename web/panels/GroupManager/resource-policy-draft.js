@@ -252,6 +252,10 @@ const LAYER_FIELD_EDITS = {
     setOrDelete(child(target, 'observedModel'), 'onMismatch', value);
     pruneEmpty(target, ['observedModel']);
   },
+  contextBudget: (target, value) => {
+    setOrDelete(child(target, 'contextBudget'), 'tokens', value === '' ? '' : Number(value));
+    pruneEmpty(target, ['contextBudget']);
+  },
 };
 
 function editDefaultLimit(target, field, value) {
@@ -262,7 +266,7 @@ function editDefaultLimit(target, field, value) {
 
 /**
  * Write one layer-wide field (ceilings, default limits, escalation, consultations, observed-model
- * action) into the draft.
+ * action, orchestrator context budget) into the draft.
  *
  * @param {object} modelRouting
  * @param {string} layer
@@ -307,6 +311,8 @@ export function layerFields(modelRouting, effective, layer) {
     consultations: effective.consultations?.enabled !== false,
     onMismatch: modelRouting.observedModel?.onMismatch ?? '',
     onMismatchPlaceholder: effective.observedModel?.onMismatch ?? '',
+    contextBudget: own.contextBudget?.tokens === undefined ? '' : String(own.contextBudget.tokens),
+    contextBudgetPlaceholder: String(effective.contextBudget?.tokens ?? ''),
   };
 }
 

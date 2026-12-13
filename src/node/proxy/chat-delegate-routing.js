@@ -11,6 +11,7 @@ import {
 } from '../../iso/chat-orchestration.js';
 import { teamMemoryAgentPrompt } from '../team-memory/team-memory-agents.js';
 import { resolveRoute } from '../resource-policy/resolve-route.js';
+import { prepareOrchestratorTurn } from '../orchestration/turn-context.js';
 
 export { DEFAULT_CHAT_AGENT, resolveChatCreationAgent };
 const FOCUS_GRAPH_SYMBOL_LIMIT = 8;
@@ -303,6 +304,7 @@ export async function prepareDelegateTaskCall(proxyManager, toolName, args = {},
     return { args: next, chatId: next.chat_id || next.chatId || null, parentChatId: next.parent_chat_id || next.parentChatId || null, createdChat: null };
   }
   let queueArgs = extractGoalQueueArgs(next);
+  let requestedPrompt = next.prompt;
 
   let sg = options.stateGraph;
   if (!sg) {
@@ -410,6 +412,14 @@ export async function prepareDelegateTaskCall(proxyManager, toolName, args = {},
   if (contextChat) {
     next.prompt = promptWithChatGoal(next.prompt, contextChat, sg, contextChatId, queueArgs);
   }
+  // A MAIN or project orchestrator turn: checkpoint restore, compaction and the context budget.
+  let { turnContext, refusal: contextRefusal } = prepareOrchestratorTurn({
+    stateGraph: sg,
+    orchestration: options.orchestration ?? proxyManager?.workflowBoardService?.orchestration ?? null,
+    args: next,
+    chatId: contextChatId,
+    chatPrompt: requestedPrompt,
+  });
 
   let files = normalizeFiles(next.files);
   if (files.length) {
@@ -444,6 +454,22 @@ export async function prepareDelegateTaskCall(proxyManager, toolName, args = {},
       authorization: next.model_authorization ?? null,
     });
   }
+  // Agent Pool refuses a refused route on every launch path, so an orchestrator turn whose mandatory
+  // context does not fit never starts; the board parks its card with the reason.
+  if (contextRefusal) {
+    next.route = {
+      refused: true,
+      deterministic: false,
+      provider: null,
+      model: null,
+      tier: null,
+      stage: next.stage ?? null,
+      source: 'policy',
+      reason: contextRefusal.reason,
+      message: contextRefusal.message,
+      resolvedBy: 'portal',
+    };
+  }
   delete next.project_id;
   delete next.complexity;
   delete next.escalation;
@@ -452,7 +478,7 @@ export async function prepareDelegateTaskCall(proxyManager, toolName, args = {},
     chatApprovalMode: contextChat?.approval_mode || null,
     hasRoutingOverride,
   });
-  return { args: next, chatId: next.chat_id || contextChatId || null, parentChatId, createdChat, delegationPolicy };
+  return { args: next, chatId: next.chat_id || contextChatId || null, parentChatId, createdChat, delegationPolicy, turnContext };
 }
 
 const RG_NOT_FOUND_RE = /❌\s+Resource group\s+`([^`]+)`\s+not found\./;
