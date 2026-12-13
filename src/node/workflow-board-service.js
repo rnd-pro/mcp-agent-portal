@@ -23,6 +23,7 @@ import {
   normalizeWorkflowLeaseInput,
   normalizeWorkflowLifecycle,
   normalizeWorkflowRunInput,
+  normalizeWorkflowUsage,
   normalizeWorkflowAutomation,
   normalizeColumnEntryPoint,
   normalizeWorkflowSubscription,
@@ -4586,6 +4587,7 @@ export function createWorkflowBoardService(opts = {}) {
         updatedAt: run.updatedAt ?? null,
         completedAt: run.completedAt ?? null,
         tokens: run.tokens ?? null,
+        usage: run.usage ?? null,
         chatId: run.chatId ?? null,
       }))[0] ?? null;
   }
@@ -5467,6 +5469,20 @@ export function createWorkflowBoardService(opts = {}) {
       }
     }
     return seen ? total : null;
+  }
+
+  // Sum the usage breakdown of the run's runtime tasks (task.usage, persisted by the task router with
+  // task.tokens). Null when no task reports one, so the run keeps any prior value.
+  function runtimeTaskUsage(run, runtimeTasks) {
+    if (!(runtimeTasks instanceof Map)) return null;
+    let total = null;
+    for (let taskId of uniqueArray(run.taskIds)) {
+      let usage = normalizeWorkflowUsage(runtimeTasks.get(taskId)?.usage);
+      if (!usage) continue;
+      total ??= {};
+      for (let [field, count] of Object.entries(usage)) total[field] = (total[field] ?? 0) + count;
+    }
+    return total;
   }
 
   // The chat a run's worker ran in (its own subagent chat), resolved from the run's first task.
@@ -6632,10 +6648,16 @@ export function createWorkflowBoardService(opts = {}) {
       for (let run of allRuns) {
         if (RUNNING_RUN_STATUSES.has(run.status)) continue;
         let tokens = run.tokens == null ? runtimeTaskTokenTotal(run, runtimeTasks) : null;
+        let usage = run.usage == null ? runtimeTaskUsage(run, runtimeTasks) : null;
         let chatId = run.chatId ? null : runtimeTaskChatId(run, runtimeTasks);
-        if (tokens == null && chatId == null) continue;
+        if (tokens == null && usage == null && chatId == null) continue;
         ops.push({ op: 'set', path: `workflowRuns/${run.id}`, value: normalizeWorkflowRunInput(
-          { ...run, tokens: tokens ?? run.tokens ?? null, chatId: run.chatId ?? chatId },
+          {
+            ...run,
+            tokens: tokens ?? run.tokens ?? null,
+            usage: usage ?? run.usage ?? null,
+            chatId: run.chatId ?? chatId,
+          },
           { id: run.id, now: currentNow, updatedAt: run.updatedAt ?? currentNow },
         ) });
       }
@@ -6761,6 +6783,7 @@ export function createWorkflowBoardService(opts = {}) {
           status: nextStatus,
           completedAt: terminal ? completedAt : run.completedAt,
           tokens: runtimeTaskTokenTotal(run, runtimeTasks) ?? run.tokens ?? null,
+          usage: runtimeTaskUsage(run, runtimeTasks) ?? run.usage ?? null,
           chatId: run.chatId ?? runtimeTaskChatId(run, runtimeTasks),
         }, {
           id: run.id,

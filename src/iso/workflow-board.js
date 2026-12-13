@@ -1027,6 +1027,27 @@ function nonNegativeIntOrNull(value) {
   return Math.floor(n);
 }
 
+// Token usage of a run or runtime task, as Agent Pool reports it: the breakdown of `tokens` (which
+// already includes sub-agents) and the sub-agents' share. Null when nothing was reported (unknown).
+export const WORKFLOW_USAGE_FIELDS = [
+  'input',
+  'output',
+  'cacheRead',
+  'cacheWrite',
+  'subagents',
+  'subagentTokens',
+];
+
+export function normalizeWorkflowUsage(value) {
+  if (!value || typeof value !== 'object') return null;
+  let usage = {};
+  for (let field of WORKFLOW_USAGE_FIELDS) {
+    let count = nonNegativeIntOrNull(value[field]);
+    if (count !== null) usage[field] = count;
+  }
+  return Object.keys(usage).length ? usage : null;
+}
+
 function normalizeKnownValue(value, supported, fallback) {
   let text = textOrNull(value);
   if (!text) return fallback;
@@ -1612,6 +1633,7 @@ export function normalizeWorkflowRunInput(input = {}, opts = {}) {
     updatedAt: opts.updatedAt ?? input.updatedAt ?? input.updated_at ?? now,
     completedAt: input.completedAt ?? input.completed_at ?? null,
     tokens: nonNegativeIntOrNull(input.tokens ?? input.token_total ?? input.totalTokens),
+    usage: normalizeWorkflowUsage(input.usage),
     chatId: textOrNull(input.chatId ?? input.chat_id),
   };
 }

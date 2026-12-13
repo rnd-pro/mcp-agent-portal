@@ -4,6 +4,7 @@ import {
   createPortalTransactionKey,
   extractPortalProjectTransactions,
 } from '../project-transactions.js';
+import { normalizeWorkflowUsage } from '../../iso/workflow-board.js';
 
 const TERMINAL_TYPES = new Set(['done', 'error', 'cancelled', 'lost']);
 const TASK_EVENT_CACHE_LIMIT = 200;
@@ -139,6 +140,25 @@ function missingToolResultReason(result) {
 }
 
 /** Routes task notifications from child servers to WebSocket subscribers. */
+/**
+ * The task record's usage breakdown from Agent Pool run stats, or null when the runner reported none.
+ *
+ * @param {object|null|undefined} stats
+ * @returns {object|null}
+ */
+export function runUsage(stats) {
+  let tokens = stats?.tokens;
+  if (!tokens || typeof tokens !== 'object') return null;
+  return normalizeWorkflowUsage({
+    input: tokens.input,
+    output: tokens.output,
+    cacheRead: tokens.cacheRead ?? tokens.cachedInput,
+    cacheWrite: tokens.cacheWrite,
+    subagents: stats.subagents?.count,
+    subagentTokens: stats.subagents?.tokens,
+  });
+}
+
 export class TaskRouter {
   /**
    * @param {object} mcpProxy - Reference to the main proxy manager
@@ -625,13 +645,22 @@ export class TaskRouter {
     // Persist the run-level token total onto the task record so the workflow board can aggregate it
     // onto the card's run (the chat meta is ephemeral). Prefer the structured runner stats the agent
     // pool reports (result.stats.tokens.total / total_tokens); fall back to the parsed summary line.
+    // The breakdown (input, output, cache, sub-agents) and cost ride along when the runner reports them.
     let runTokens = parsedResult?.stats?.tokens?.total
       ?? parsedResult?.stats?.total_tokens
       ?? meta.tokens
       ?? null;
     if (Number.isFinite(Number(runTokens)) && Number(runTokens) >= 0) {
       if (meta.tokens == null) meta.tokens = Math.floor(Number(runTokens));
-      try { sg.merge(`tasks/${taskId}`, { tokens: Math.floor(Number(runTokens)) }); } catch { /* best effort */ }
+      let usage = runUsage(parsedResult?.stats);
+      let cost = Number(parsedResult?.stats?.cost);
+      try {
+        sg.merge(`tasks/${taskId}`, {
+          tokens: Math.floor(Number(runTokens)),
+          ...(usage ? { usage } : {}),
+          ...(Number.isFinite(cost) ? { cost } : {}),
+        });
+      } catch { /* best effort */ }
     }
 
     let elapsedSec = startedAt ? Math.round((Date.now() - startedAt) / 1000) : 0;
