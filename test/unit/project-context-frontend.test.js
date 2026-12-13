@@ -21,7 +21,7 @@ describe('project scoped frontend data loading', () => {
     assert.match(source, /"\/api\/docs": \{ name: "docs", args: p => \(\{ action: "get", path: resolveProjectPath\('\.', getApiProjectId\(p\)\) \|\| '\.', file: p\.file \|\| p\.path, projectId: getApiProjectId\(p\) \}\) \}/);
     assert.match(source, /api\('\/api\/skeleton', \{ projectId \}\)/);
     assert.match(source, /if \(_currentProjectId !== projectId\) return;/);
-    assert.match(source, /projectId === _currentProjectId && state\.skeleton && skeletonMatchesProject\(state\.skeleton, projectId\)/);
+    assert.match(source, /\(state\.skeleton && skeletonMatchesProject\(state\.skeleton, projectId\)\)\n    \|\| _skeletonRequestProjectId === projectId;\n  if \(projectId === _currentProjectId && skeletonLoadedOrPending\)/);
     assert.match(source, /function skeletonMatchesProject\(skeleton, projectId\)/);
     assert.match(source, /function getActiveRouteProjectId\(\)/);
     assert.match(source, /!t \|\| !skeletonMatchesProject\(t, getActiveRouteProjectId\(\)\)/);
@@ -204,5 +204,14 @@ describe('project scoped frontend data loading', () => {
     assert.match(uiStateSource, /readJsonCache as readJsonCacheSource/);
     assert.match(uiStateSource, /export function readJsonCache\(key\)[\s\S]*catch \{[\s\S]*return undefined;/);
     assert.match(uiStateSource, /export function writeStringCache\(key, value\)[\s\S]*catch \{\}/);
+  });
+
+  it('sends the first project tool call only after the project list gave its root', () => {
+    let source = readSource('web/app.js');
+    let api = source.slice(source.indexOf('export async function api('));
+
+    assert.match(api, /if \(requestProjectId && !getProjectRoot\(requestProjectId\)\) await whenProjectRegistrySettled\(\);\n  let projectRoot = resolveProjectPath/);
+    assert.match(source, /await fetchProjects\(\)\.catch\(\(error\) => \{\n      settleProjectRegistry\(\);\n      throw error;/);
+    assert.match(source, /dashState\.projectHistory = histRes\.projects \|\| \[\];[\s\S]*\} catch \{\}\n    settleProjectRegistry\(\);/);
   });
 });
