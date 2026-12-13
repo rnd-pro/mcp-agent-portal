@@ -217,7 +217,7 @@ describe('per-route scope of the agents\' Google tools (stubbed hub calls)', () 
     let unverified = await check({
       verified: false,
     }, documents.slice(0, 1));
-    assert.equal(unverified.documents[0].read, true, 'a native sub-agent without its own secret reads within the default scope');
+    assert.equal(unverified.documents[0].read, true, 'a caller without a task secret reads within the default scope');
     assert.equal(service.calls.length, 0, 'the check lists tools and decides; it reads no document');
 
     let noDocs = createRouteAccessCheck({

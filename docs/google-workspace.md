@@ -74,7 +74,7 @@ Each consumer has a level per product: `none`, `read` or `write`. Read allows on
 
 ### Agent route scope
 
-`agentScope` narrows the agents' permission per calling route. It is off unless `enabled` is `true`. The hub identifies the caller by its per-task secret: the agent slug it was started as, and the stage and project of its task. A caller without a valid secret, such as a native sub-agent, is an unverified route and never writes.
+`agentScope` narrows the agents' permission per calling route. It is off unless `enabled` is `true`. The hub identifies the caller by its per-task secret: the agent slug it was started as, and the stage and project of its task. Native sub-agents share their parent run's hub connection and act as its route. A caller without a valid secret is an unverified route and never writes.
 
 ```json
 "agentScope": {
