@@ -1,6 +1,5 @@
 import { readFileSync } from 'node:fs';
 import { resolve, join } from 'node:path';
-import { execSync } from 'node:child_process';
 import { startWebServer } from './web-server.js';
 import { writePortFile, removePortFile, readPortFile } from './backend-lifecycle.js';
 import { ensureGatewayAlive, getGatewayPort, localGatewayDisabled } from './local-gateway.js';
@@ -57,24 +56,22 @@ if (usesLocalGateway) ensureGatewayAlive();
 // the advert while we own the gateway pid, drop it when we don't, and re-assert if the advertiser was
 // reaped while we still host. Best-effort — advert maintenance must never crash the backend.
 let _portalAdvert = null;
+const gatewayRoot = process.env.PORTAL_LOCAL_GATEWAY_DIR
+  || join(process.env.HOME || process.env.USERPROFILE || '/tmp', '.local-gateway');
 function _gatewayHostPid() {
   try {
-    const gwRoot = process.env.PORTAL_LOCAL_GATEWAY_DIR
-      || join(process.env.HOME || process.env.USERPROFILE || '/tmp', '.local-gateway');
-    return JSON.parse(readFileSync(join(gwRoot, 'gateway.pid'), 'utf8'))?.pid ?? null;
+    return JSON.parse(readFileSync(join(gatewayRoot, 'gateway.pid'), 'utf8'))?.pid ?? null;
   } catch { return null; }
 }
 function _portalAdvertAlive() {
-  // macOS advertises via a detached `dns-sd` child that can be reaped independently; other platforms use
-  // an in-process responder (Node UDP) / avahi child whose handle we hold, so the handle is the signal.
-  if (process.platform !== 'darwin') return Boolean(_portalAdvert);
-  try { return execSync('pgrep -f "dns-sd.*portal\\.local" 2>/dev/null || true', { encoding: 'utf8' }).trim().length > 0; }
-  catch { return Boolean(_portalAdvert); }
+  // macOS advertises via a `dns-sd` child that can be reaped independently; its handle reports whether that
+  // child still runs. Other platforms use an in-process responder (Node UDP) / avahi child, so the handle is the signal.
+  return Boolean(_portalAdvert) && (_portalAdvert.alive?.() ?? true);
 }
 function maintainPortalAdvert() {
   try {
     if (_gatewayHostPid() === process.pid) {
-      if (!_portalAdvert || !_portalAdvertAlive()) _portalAdvert = registerLocal('portal.local', getGatewayPort());
+      if (!_portalAdvert || !_portalAdvertAlive()) _portalAdvert = registerLocal('portal.local', getGatewayPort(), gatewayRoot);
     } else if (_portalAdvert) {
       try { _portalAdvert.cleanup?.(); } catch { /* best effort */ }
       _portalAdvert = null;
