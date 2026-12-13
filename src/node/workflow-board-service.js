@@ -197,6 +197,8 @@ const RUNTIME_DONE_STATUSES = new Set(['done', 'finished', 'complete', 'complete
 const RUNTIME_READY_STATUSES = new Set(['queued', 'pending', 'requested', 'created']);
 const RUNTIME_RUNNING_STATUSES = new Set(['running', 'active', 'started', 'streaming']);
 const TERMINAL_RUN_STATUSES = new Set(['completed', 'error', 'failed', 'cancelled', 'stopped']);
+// Statuses of the per-card recovery record (`recovery-<card>`) that the recovery reconcile keeps.
+const RECOVERY_RECORD_STATUSES = new Set(['recovery_detected', 'clear']);
 const KNOWN_WORKFLOW_PROOF_MARKERS = ['COMPLETION_PROOF', 'RELEASE_AUTH_PACKET'];
 const PROOF_MARKER_PATTERN = /\b([A-Z][A-Z0-9_]{2,})\s*:\s*(?:\*|PASS|FAIL)(?=$|[^A-Z0-9_])/g;
 // Floor check keys (inv 33): the concrete `workflowChecks` keys consumed by the audit/hygiene
@@ -8766,9 +8768,12 @@ export function createWorkflowBoardService(opts = {}) {
     // /cancelled, or the card is flagged for resume/recovery — this delegation is a CONTINUATION, not a
     // fresh start. Re-engagement may land in a new chat (no prior transcript), so the agent is told to
     // reconcile partial state from the working tree itself and continue, rather than redo everything.
-    let priorWorkRuns = getRunsForCard(card.id).filter(run => (run.taskIds?.length));
+    // The recovery record lists every task of the card; it is bookkeeping, not an attempt.
+    let priorWorkRuns = getRunsForCard(card.id).filter(run => run.taskIds?.length && !RECOVERY_RECORD_STATUSES.has(run.status));
     let recoveryFlags = new Set(normalizeRecoveryFlags(card.recoveryFlags));
-    let suspendedRun = priorWorkRuns.findLast(run => run.status === 'stopped' && run.suspension?.reachedAt) ?? null;
+    // Only the latest attempt counts: a later rework after a finished resume is not a resume of the pause.
+    let lastWorkRun = priorWorkRuns.at(-1) ?? null;
+    let suspendedRun = lastWorkRun?.status === 'stopped' && lastWorkRun.suspension?.reachedAt ? lastWorkRun : null;
     let isResume = priorWorkRuns.some(run => ['error', 'failed', 'lost', 'stale', 'cancelled'].includes(run.status))
       || Boolean(suspendedRun) || recoveryFlags.has('needs_resume') || recoveryFlags.has('recovering');
     let resumeBlock = isResume
@@ -8776,7 +8781,10 @@ export function createWorkflowBoardService(opts = {}) {
         '',
         '',
         suspendedRun
-          ? '⟳ RESUMING after an owner pause — the previous attempt on this card stopped at a safe checkpoint, before its next tool call. You are CONTINUING that work, not starting over.'
+          ? [
+            '⟳ RESUMING after an owner pause — the previous attempt on this card stopped at a safe checkpoint, before its next tool call. You are CONTINUING that work, not starting over.',
+            '- The owner has resumed this task: the pause is over. The earlier "Suspended at a safe checkpoint ... Stop here" refusal in this session no longer applies; repeat the tool call it refused and carry on.',
+          ].join('\n')
           : '⟳ RESUMING after interruption — a previous attempt on this card ran but was cut off before finishing (e.g. a backend restart or a lost run). You are CONTINUING that work, not starting over.',
         '- First inspect the current state: run read-only `git status` / `git diff` in the working directory and review any partial changes already made for this card; check each acceptance criterion against what is already in place.',
         '- Continue from where the prior attempt stopped. Do NOT redo or duplicate work that is already present, and do not revert valid partial progress.',
@@ -9921,8 +9929,9 @@ export function createWorkflowBoardService(opts = {}) {
         }
       }
     }
-    // A settled run keeps its status: control acts on the card's live runs only.
-    let runs = getRunsForCard(card.id).filter(run => !TERMINAL_RUN_STATUSES.has(run.status));
+    // A settled run keeps its status: control acts on the card's live runs only. A pause leaves the
+    // recovery record alone: a resume would turn it into a running run that holds the card.
+    let runs = getRunsForCard(card.id).filter(run => (action === 'pause' ? RUNNING_RUN_STATUSES.has(run.status) : !TERMINAL_RUN_STATUSES.has(run.status)));
     let runStatus = action === 'pause' ? 'paused' : action === 'stop' ? 'stopped' : 'cancelled';
     let runOps = runs.map(run => ({
       op: 'set',

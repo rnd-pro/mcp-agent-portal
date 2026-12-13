@@ -204,6 +204,44 @@ describe('workflow run controls', () => {
     assert.equal(resumed.chat_id, chatId);
     assert.equal(resumed.session_id, 'session-p1', 'the same session continues');
     assert.match(resumed.prompt, /RESUMING after an owner pause/);
+    // R6-11 live: a resumed session read its own earlier "Stop here" refusal as still in force.
+    assert.match(resumed.prompt, /the pause is over\. The earlier "Suspended at a safe checkpoint \.\.\. Stop here" refusal in this session no longer applies/);
+  });
+
+  // R6-11 live: the pause also paused the card's recovery record, the resume made it a running run and the
+  // resumed stage never started.
+  it('leaves the recovery record out of a pause, so the resumed stage starts again', async () => {
+    harness = createBoardHarness();
+    recordPoolControls(harness);
+    let run = await executing('p4');
+    await harness.service.reconcileWorkflowRecovery({ boardId: harness.board.id, force: true });
+    let record = harness.sg.get('workflowRuns/recovery-p4');
+    assert.ok(record, 'the recovery reconcile keeps a record of the card');
+    await harness.service.controlWorkItem({ cardId: 'p4', action: 'pause', reason: 'Paused by the owner.' });
+    assert.equal(harness.sg.get('workflowRuns/recovery-p4').status, record.status);
+
+    let suspendedTask = {
+      status: 'completed',
+      events: [
+        {
+          text: 'Suspended at a safe checkpoint.',
+        },
+      ],
+      suspended: {
+        at: harness.clock.value,
+        reason: 'Paused by the owner.',
+        sessionId: 'session-p4',
+      },
+    };
+    await settleTasks(run, suspendedTask);
+    harness.service.resumeWorkItem({ cardId: 'p4', reason: 'Paused by the owner.' });
+    assert.equal(harness.sg.get('workflowRuns/recovery-p4').status, record.status);
+    await settleTasks(run, suspendedTask);
+    let callsBefore = harness.pool.calls.length;
+    await harness.service.drainWorkflowQueue(harness.board.id, {});
+    assert.equal(harness.pool.calls.length, callsBefore + 1, 'the resumed stage starts');
+    assert.equal(harness.pool.calls.at(-1).stage, 'execute');
+    assert.match(harness.pool.calls.at(-1).prompt, /RESUMING after an owner pause/, 'the recovery record is not the last attempt');
   });
 
   it('withdraws a suspension the run has not reached when the owner resumes, and the run goes on', async () => {
