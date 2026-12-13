@@ -1827,7 +1827,7 @@ links:
     assert.match(event.sideEffects[0].error, /transport disconnected/);
   });
 
-  it('cleans stale pause recovery after a resumed run completes successfully', async () => {
+  it('cleans stale pause recovery on resume and leaves no taskless recovering run', async () => {
     let created = service.createOrUpdateCard({
       title: 'Paused then resumed',
       columnId: 'in-progress',
@@ -1853,15 +1853,10 @@ links:
       actor: 'test',
       reason: 'Pause for regression',
     });
-    let recoveringRun = Object.values(sg.get('workflowRuns') || {})
-      .filter(run => run.cardId === created.card.id && run.status === 'recovering')
-      .at(-1);
-
-    sg.commit([{
-      op: 'set',
-      path: `workflowRuns/${recoveringRun.id}`,
-      value: { ...recoveringRun, status: 'completed', completedAt: 5000 },
-    }], 'test');
+    // A resume without a task to continue holds the card with no run: nothing would ever report on it.
+    let recoveringRuns = Object.values(sg.get('workflowRuns') || {})
+      .filter(run => run.cardId === created.card.id && run.status === 'recovering');
+    assert.deepEqual(recoveringRuns, []);
     let reconciled = await service.reconcileWorkflowRecovery({
       projectId: 'agent-portal',
       actor: 'test',
@@ -1871,8 +1866,9 @@ links:
 
     assert.equal(resumed.card.blockers.includes('Pause for regression'), false);
     assert.equal(card.recoveryFlags.includes('blocked'), false);
-    assert.equal(card.recoveryFlags.includes('needs_resume'), false);
     assert.equal(card.recoveryFlags.includes('recovering'), false);
+    // An in-progress card with no work left is picked up again, not held by the pause.
+    assert.deepEqual(card.recoveryFlags, ['needs_resume']);
   });
 
   it('blocks workflow orchestration when active file ownership scopes overlap', async () => {
@@ -2347,6 +2343,7 @@ links:
       reason: 'Pause all active runs',
     });
     assert.equal(service.getCard(created.card.id).recoveryFlags.includes('blocked'), true);
+    let pausedRunStatus = sg.get(`workflowRuns/${run.run.id}`).status;
     let resumed = await service.controlWorkflowBoard({
       action: 'resume',
       actor: 'test',
@@ -2362,15 +2359,16 @@ links:
     assert.equal(run.run.status, 'requested');
     assert.equal(paused.board.mode, 'paused');
     assert.deepEqual(paused.affectedCardIds, [created.card.id]);
-    assert.equal(sg.get(`workflowRuns/${run.run.id}`).status, 'paused');
+    assert.equal(pausedRunStatus, 'paused');
     assert.equal(resumed.board.mode, 'armed');
     assert.deepEqual(resumed.affectedCardIds, [created.card.id]);
-    assert.equal(
+    // The paused run continues as it was; no second, taskless run holds the card.
+    assert.deepEqual(
       service.getBoardProjection().cards
         .find(card => card.id === created.card.id)
         .runs
-        .some(item => item.status === 'recovering'),
-      true,
+        .map(item => [item.id, item.status]),
+      [[run.run.id, 'requested']],
     );
     assert.deepEqual(boardEvents.map(event => event.eventType), ['board_update', 'board_control', 'board_control']);
     assert.equal(service.getBoardProjection().events.some(event => event.eventType === 'board_control'), true);

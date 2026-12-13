@@ -8165,7 +8165,7 @@ export function createWorkflowBoardService(opts = {}) {
         sideEffects.push({
           type: 'card_resume',
           cardId: card.id,
-          runId: result.run.id,
+          runIds: result.resumedRunIds,
         });
       }
     }
@@ -9406,14 +9406,30 @@ export function createWorkflowBoardService(opts = {}) {
     let actor = principal.label;
     let card = getCard(cardId);
     let ts = now();
-    let runId = textOrNull(args.runId ?? args.run_id) ?? nextId(makeId, 'run');
-    let run = normalizeWorkflowRunInput({
-      id: runId,
-      boardId: args.boardId ?? args.board_id ?? card.boardId,
-      cardId,
-      status: 'recovering',
-      taskIds: args.taskId ?? args.task_id ? [args.taskId ?? args.task_id] : [],
-    }, { id: runId, now: ts, updatedAt: ts });
+    // A pause let the running stage go on in Agent Pool: its runs report again, so their result is
+    // reconciled as usual. Only a named task that no paused run holds is tracked as a recovering run;
+    // a run without a task would hold the card with nothing left to report.
+    let pausedRuns = getRunsForCard(card.id).filter(item => item.status === 'paused');
+    let resumedRunOps = pausedRuns.map(item => ({
+      op: 'set',
+      path: `workflowRuns/${item.id}`,
+      value: normalizeWorkflowRunInput({
+        ...item,
+        status: item.taskIds.length ? 'running' : 'requested',
+      }, { id: item.id, now: ts, updatedAt: ts }),
+    }));
+    let taskId = textOrNull(args.taskId ?? args.task_id);
+    let run = null;
+    if (taskId && !pausedRuns.some(item => item.taskIds.includes(taskId))) {
+      let runId = textOrNull(args.runId ?? args.run_id) ?? nextId(makeId, 'run');
+      run = normalizeWorkflowRunInput({
+        id: runId,
+        boardId: args.boardId ?? args.board_id ?? card.boardId,
+        cardId,
+        status: 'recovering',
+        taskIds: [taskId],
+      }, { id: runId, now: ts, updatedAt: ts });
+    }
     let pauseBlockers = new Set([
       'Paused by workflow control.',
       textOrNull(args.reason) ?? '',
@@ -9422,8 +9438,8 @@ export function createWorkflowBoardService(opts = {}) {
       ...card,
       blockers: card.blockers.filter(blocker => !pauseBlockers.has(blocker)),
       recoveryFlags: [...new Set([
-        ...normalizeRecoveryFlags(card.recoveryFlags).filter(flag => flag !== 'blocked' && flag !== 'needs_resume'),
-        'recovering',
+        ...normalizeRecoveryFlags(card.recoveryFlags).filter(flag => flag !== 'blocked' && flag !== 'needs_resume' && flag !== 'recovering'),
+        ...(run ? ['recovering'] : []),
       ])],
       version: card.version + 1,
       updatedAt: ts,
@@ -9437,10 +9453,11 @@ export function createWorkflowBoardService(opts = {}) {
       updatedAt: ts,
     });
     stateGraph.commit([
-      { op: 'set', path: `workflowRuns/${run.id}`, value: run },
+      ...resumedRunOps,
+      ...(run ? [{ op: 'set', path: `workflowRuns/${run.id}`, value: run }] : []),
       { op: 'set', path: `workflowCards/${card.id}`, value: nextCard },
     ], sourceForPrincipal(principal));
-    return { ok: true, card: nextCard, run };
+    return { ok: true, card: nextCard, run, resumedRunIds: pausedRuns.map(item => item.id) };
   }
 
   // The task input revision the card's work must match: the last revision that changed the work (a
@@ -9669,15 +9686,40 @@ export function createWorkflowBoardService(opts = {}) {
     }
     // A settled run keeps its status: control acts on the card's live runs only.
     let runs = getRunsForCard(card.id).filter(run => !TERMINAL_RUN_STATUSES.has(run.status));
+    let runStatus = action === 'pause' ? 'paused' : action === 'stop' ? 'stopped' : 'cancelled';
     let runOps = runs.map(run => ({
       op: 'set',
       path: `workflowRuns/${run.id}`,
       value: normalizeWorkflowRunInput({
         ...run,
-        status: action === 'pause' ? 'paused' : action === 'stop' ? 'stopped' : 'cancelled',
+        status: runStatus,
         completedAt: action === 'pause' ? null : ts,
       }, { id: run.id, now: ts, updatedAt: ts }),
     }));
+    // The journal records the runs control ended, so no checkpoint keeps waiting for their callbacks.
+    let controlEventId = runs.length ? nextId(makeId, 'runtime') : null;
+    let controlEventOps = controlEventId ? [{
+      op: 'set',
+      path: `workflowTransitions/${controlEventId}`,
+      value: normalizeWorkflowTransitionEvent({
+        id: controlEventId,
+        eventType: 'runtime',
+        boardId: card.boardId,
+        cardId: card.id,
+        fromColumnId: card.columnId,
+        toColumnId: card.columnId,
+        actor,
+        reason: `Workflow control ${action}: ${runs.map(run => run.id).join(', ')} ${runStatus}.`,
+        status: 'accepted',
+        sideEffects: runs.map(run => ({
+          type: 'runtime_reconcile',
+          runId: run.id,
+          taskIds: uniqueArray(run.taskIds),
+          status: runStatus,
+          control: action,
+        })),
+      }, { id: controlEventId, now: ts }),
+    }] : [];
     let flags = new Set(normalizeRecoveryFlags(card.recoveryFlags));
     if (action === 'pause') flags.add('blocked');
     if (action === 'stop' || action === 'cancel') flags.add('needs_audit');
@@ -9700,6 +9742,7 @@ export function createWorkflowBoardService(opts = {}) {
     });
     stateGraph.commit([
       ...runOps,
+      ...controlEventOps,
       { op: 'set', path: `workflowCards/${card.id}`, value: nextCard },
       ...(action === 'pause' ? [] : [{ op: 'delete', path: `workflowLeases/${card.id}` }]),
     ], sourceForPrincipal(principal));
