@@ -22,11 +22,13 @@ export function formatColumnId(id) {
 }
 
 // The values an owner command changed: `priority normal → high`.
+// The card version changes with every applied command, so it is not listed as a change.
 function commandChange(command) {
   let before = command.before ?? {};
   let after = command.after ?? {};
   return Object.keys(after)
-    .filter(key => JSON.stringify(before[key] ?? null) !== JSON.stringify(after[key] ?? null) && typeof after[key] !== 'object')
+    .filter(key => key !== 'version' && typeof after[key] !== 'object')
+    .filter(key => JSON.stringify(before[key] ?? null) !== JSON.stringify(after[key] ?? null))
     .map(key => `${key} ${before[key] ?? '-'} → ${after[key] ?? '-'}`)
     .join(', ');
 }
