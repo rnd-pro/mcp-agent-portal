@@ -6,6 +6,7 @@ import { createBoardDispatcher } from '../../tracker-queue/board-dispatcher.js';
 import { createTaskSource } from '../../tracker-queue/task-sources.js';
 import '../../tracker-queue/google-sheets-source.js';
 import { createTrackerQueue } from '../../tracker-queue/tracker-queue.js';
+import { registerAmendment, unregisterAmendment } from '../../tracker-queue/amendments.js';
 import { getWorkflowBoardService } from '../../workflow-board-service.js';
 import { portalStateDir } from '../../ops/portal-paths.js';
 
@@ -182,6 +183,12 @@ export async function init(portalAPI, config, scope) {
     timer.unref?.();
   };
   tickNow = tick;
+  // An owner's scope amendment is written to the row and picked up by the next poll, started now.
+  registerAmendment(source.id, async (args) => {
+    let result = await queue.amendInput(args);
+    if (result.ok) tickNow?.();
+    return result;
+  });
   running = true;
   watching = {
     sourceId: source.id,
@@ -193,6 +200,7 @@ export async function init(portalAPI, config, scope) {
 }
 
 export async function destroy() {
+  if (watching) unregisterAmendment(watching.sourceId);
   running = false;
   if (timer) clearTimeout(timer);
   timer = null;

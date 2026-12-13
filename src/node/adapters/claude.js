@@ -2,7 +2,8 @@
 import { spawn } from 'node:child_process';
 import { createClaudeDirectEnv } from '../../../packages/agent-pool-mcp/src/runner/provider-config.js';
 import { claudeRunControls, claudeRunGuard } from '../../../packages/agent-pool-mcp/src/runner/claude-run-guard.js';
-import { claudeRunObservation, loginViolation, recordProviderObservation } from '../../../packages/agent-pool-mcp/src/runner/provider-availability.js';
+import { claudeRunObservation } from '../../../packages/agent-pool-mcp/src/runner/provider-availability.js';
+import { createModelWatch } from '../../../packages/agent-pool-mcp/src/runner/model-watch.js';
 
 let DEFAULT_TIMEOUT_SEC = 300;
 
@@ -50,7 +51,7 @@ export function createClaudeAdapter(config = {}) {
     type: 'claude',
     get busy() { return busy; },
 
-    async run({ prompt, cwd, model, timeout, stage = 'chat' }) {
+    async run({ prompt, cwd, model, timeout, stage = 'chat', routing = null }) {
       busy = true;
       try {
         const { getGlobalTeamRules } = await import('../server/context-injector.js');
@@ -75,9 +76,10 @@ export function createClaudeAdapter(config = {}) {
             args.push('--model', effectiveModel);
           }
           // Native sub-agents and helper calls follow the same policy as Agent Pool runs.
-          let controls = claudeRunControls(claudeRunGuard({
+          let guard = claudeRunGuard({
             stage,
-          }));
+          });
+          let controls = claudeRunControls(guard);
           args.push(...controls.args);
 
           let timeoutMs = (timeout ?? DEFAULT_TIMEOUT_SEC) * 1000;
@@ -97,7 +99,22 @@ export function createClaudeAdapter(config = {}) {
           childProc = spawn('claude', args, spawnOpts);
 
           let events = [];
-          let loginBreach = null;
+          // The same live check as Agent Pool runs: an API key login, paid credits or an unauthorized model
+          // stop the run at its report (model-watch.js).
+          let violation = null;
+          let watch = createModelWatch({
+            route: routing ?? {
+              model: effectiveModel,
+              provider: 'claude',
+            },
+            subagentModel: guard.subagents?.model ?? null,
+            onStop: (stop) => {
+              violation = stop;
+              if (childProc?.pid) {
+                try { process.kill(-childProc.pid, 'SIGTERM'); } catch (e) { console.warn('[claude] kill failed:', e.message); }
+              }
+            },
+          });
           let stderrData = '';
           let buffer = '';
           let timeoutHandle;
@@ -143,15 +160,7 @@ export function createClaudeAdapter(config = {}) {
                 continue;
               }
               events.push(parsed);
-              // The same login and quota check as Agent Pool runs: an API key login or paid credits stop the run.
-              if (!loginBreach && (parsed.type === 'rate_limit_event' || (parsed.type === 'system' && parsed.subtype === 'init'))) {
-                let observation = claudeRunObservation([parsed]);
-                recordProviderObservation('claude', observation);
-                loginBreach = loginViolation('claude', observation);
-                if (loginBreach && childProc?.pid) {
-                  try { process.kill(-childProc.pid, 'SIGTERM'); } catch (e) { console.warn('[claude] kill failed:', e.message); }
-                }
-              }
+              watch.observe(parsed);
             }
           });
 
@@ -179,12 +188,13 @@ export function createClaudeAdapter(config = {}) {
             resolve({
               response: resultEvent?.result ?? assistantMessages.join(''),
               exitCode: code,
-              errors: (loginBreach ? [loginBreach.message] : [])
+              errors: (violation ? [violation.message] : [])
                 .concat(errors.map((e) => e.error?.message ?? JSON.stringify(e)))
                 .concat(stderrData ? [stderrData] : []),
               totalEvents: events.length,
               events: extractContentBlocks(events),
               observed: claudeRunObservation(events),
+              ...(violation ? { routeViolation: violation } : {}),
             });
           });
 

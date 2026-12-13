@@ -1869,6 +1869,34 @@ export function normalizeWorkflowRunInput(input = {}, opts = {}) {
     // A read-only stage run's checkout check (workflow-read-only-check.js): the pinned working revision,
     // the revision when it ended and whether it changed; null for other runs.
     readOnlyCheck: normalizeReadOnlyCheck(input.readOnlyCheck),
+    // The models the run used against its route (Agent Pool's observed-model check): requested and
+    // actual models, deviations, unauthorized models and the action taken; null before it reports.
+    routeCheck: normalizeRunRouteCheck(input.routeCheck),
+    // An owner pause of the running stage: when the suspension was asked for and when the run reached
+    // its safe checkpoint (the session to resume); null for a run that was never paused while live.
+    suspension: normalizeRunSuspension(input.suspension),
+  };
+}
+
+function normalizeRunRouteCheck(value) {
+  if (!value || typeof value !== 'object' || !(value.checked || textOrNull(value.requested))) return null;
+  return {
+    requested: textOrNull(value.requested ?? value.expected),
+    actual: textArray(value.actual ?? value.models),
+    deviations: textArray(value.deviations),
+    unauthorized: textArray(value.unauthorized),
+    action: textOrNull(value.action),
+  };
+}
+
+function normalizeRunSuspension(value) {
+  if (!value || typeof value !== 'object') return null;
+  return {
+    reason: textOrNull(value.reason),
+    requestedAt: value.requestedAt ?? null,
+    taskIds: textArray(value.taskIds),
+    reachedAt: value.reachedAt ?? null,
+    sessionId: textOrNull(value.sessionId),
   };
 }
 

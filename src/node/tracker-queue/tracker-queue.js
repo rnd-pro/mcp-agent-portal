@@ -7,6 +7,8 @@ import { createClaimWriter } from './tracker-claim.js';
 import { createRowWriter } from './tracker-row-writes.js';
 import { inputSnapshot } from './input-revision.js';
 import { createTaskEvents } from './tracker-task-events.js';
+import { emptyResult, runReport } from './tracker-reports.js';
+import { createAmendment } from './tracker-amendment.js';
 import {
   DEFAULT_FIELDS,
   findTask,
@@ -19,19 +21,8 @@ import {
 /** @typedef {import('./tracker-rows.js').TrackerTask} TrackerTask */
 /** @typedef {import('./tracker-rows.js').TrackerFieldMap} TrackerFieldMap */
 /** @typedef {import('./queue-journal.js').JournalEntry} JournalEntry */
-
-/** @typedef {'running' | 'waiting' | 'done' | 'failed' | 'unknown'} TrackerRunState */
-
-/**
- * A run's state, optionally with what to write back once it finished.
- * @typedef {object} TrackerRunReport
- * @property {TrackerRunState} state
- * @property {number|null} [revision] the input revision the run's result belongs to
- * @property {string} [output] where the run's output lives (the mapped output field)
- * @property {string} [notification] result message for people (overrides the configured template)
- * @property {string} [kind] why a waiting run waits: 'decision' (a person must decide) or another wait
- * @property {string} [reason] what a waiting run waits for, shown to people
- */
+/** @typedef {import('./tracker-reports.js').TrackerRunState} TrackerRunState */
+/** @typedef {import('./tracker-reports.js').TrackerRunReport} TrackerRunReport */
 
 /**
  * Runs claimed tasks. `start` must be idempotent per task id: after a crash the queue calls it again. The
@@ -85,15 +76,6 @@ import {
  * @property {(ms: number) => Promise<void>} [sleep]
  */
 
-/**
- * @typedef {object} PollResult
- * @property {boolean} busy another process of this installation is polling the same source
- * @property {Array<{ taskId: string, rowKey: string, sessionId: string }>} claimed
- * @property {Array<{ taskId: string, state: string, reason?: string }>} finished
- * @property {Array<{ taskId: string, rowKey: string, reason: string, duplicateOf?: string }>} skipped
- * @property {Array<{ taskId: string, kind: string, revision: number }>} events logical events delivered
- */
-
 const DEFAULT_SKIP_STATUSES = [
   'done',
   'draft',
@@ -106,26 +88,6 @@ const DEFAULT_NOTIFICATIONS = {
   waiting: 'Waiting: {reason}',
   decision: 'Needs decision: {reason}',
 };
-
-/**
- * @param {TrackerRunState | TrackerRunReport} value
- * @returns {TrackerRunReport}
- */
-function runReport(value) {
-  return typeof value === 'string' ? {
-    state: value,
-  } : value;
-}
-
-function emptyResult(busy = false) {
-  return {
-    busy,
-    claimed: [],
-    finished: [],
-    skipped: [],
-    events: [],
-  };
-}
 
 /**
  * The tracker queue: picks tasks assigned to this worker from a shared task source, claims each so that no two
@@ -464,16 +426,30 @@ export function createTrackerQueue(options) {
     }
   }
 
+  let lockStaleMs = Math.max(30 * 60_000, settleMs * 10);
+  let amendInput = createAmendment({
+    source,
+    fields,
+    cardFields: options.cardFields,
+    inputFields,
+    journal,
+    lockPath,
+    lockStaleMs,
+    readTasks,
+  });
+
   return {
     owner,
+    // An owner's scope amendment through the task's row (tracker-amendment.js).
+    amendInput,
     /**
      * One pass: reconcile the tasks this installation runs (renew claims, write results back), then claim
      * new tasks up to `concurrency`.
-     * @returns {Promise<PollResult>}
+     * @returns {Promise<import('./tracker-reports.js').PollResult>}
      */
     async poll() {
       let release = tryFileLock(lockPath, {
-        staleMs: Math.max(30 * 60_000, settleMs * 10),
+        staleMs: lockStaleMs,
       });
       if (!release) return emptyResult(true);
       try {

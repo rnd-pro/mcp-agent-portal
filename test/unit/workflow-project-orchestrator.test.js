@@ -218,6 +218,29 @@ describe('project orchestrator sessions', () => {
     assert.match(pool.calls[0].prompt, /The flag is renamed/);
   });
 
+  it('keeps the role, its preparation, the audit stage and the manual publish gate of a card that skips planning', async () => {
+    readyCard('gated', { complexity: 'low', acceptanceCriteria: ['The flag is renamed'] });
+    await service.orchestrateWorkItem({ cardId: 'gated', force: true });
+    await service.drainWorkflowQueue(board.id, {});
+    let execute = pool.calls.at(-1);
+    assert.equal(execute.stage, 'execute');
+    assert.ok(execute.agent_slug && execute.agent_slug !== 'orchestrator', 'an executor role from the execute stage pool');
+    assert.ok(execute.run_context, 'the prepared run context goes with the run, as for a planned card');
+    assert.ok(runOf('gated').preparation, 'the run preparation is recorded: role, Team Memory and mandatory skills');
+    assert.equal(runOf('gated').preparation.role, execute.agent_slug);
+    assert.equal(runOf('gated').preparation.stage, 'execute');
+
+    await finish('gated', 'Renamed the flag.\nWORKFLOW_RESULT: completed');
+    assert.equal(service.getCard('gated').columnId, 'quality-audit', 'the audit stage still runs');
+    await service.orchestrateWorkItem({ cardId: 'gated', force: true });
+    let audit = pool.calls.at(-1);
+    assert.equal(audit.stage, 'audit');
+    assert.notEqual(audit.agent_slug, execute.agent_slug, 'an independent reviewer');
+    await finish('gated', 'Checked.\nWORKFLOW_RESULT: completed');
+    let card = service.getCard('gated');
+    assert.notEqual(card.columnId, 'done', 'the manual publish and close stages still wait for a person');
+  });
+
   it('skips the planning turn of an admitted low complexity card and queues it for the execute stage', async () => {
     readyCard('queued-small', { complexity: 'low' });
     readyCard('normal');

@@ -96,6 +96,7 @@ import { readProviderAvailability } from '../../packages/agent-pool-mcp/src/runn
 import { resolveRoute } from './resource-policy/resolve-route.js';
 import { workingRevision } from './project-graph/technical-context.js';
 import { pinReadOnlyCheckout, readOnlyStageRun, settleReadOnlyChecks } from './workflow-read-only-check.js';
+import { routeStopDetail, runtimeRouteCheck, runtimeRouteStop, runtimeSuspension } from './workflow-run-controls.js';
 import { createOwnerControls } from './owner-controls/owner-controls.js';
 import { cardUsageShares } from '../iso/workflow-card-facts.js';
 import { auditCloseFailure, auditHolds } from './owner-controls/independent-audit.js';
@@ -4014,6 +4015,13 @@ export function createWorkflowBoardService(opts = {}) {
   // ── Drain / admission pass (D1.1-D1.5, inv 1-7, 36, 41-44) ────────────────────────────────────
   // The SOLE owner of queued→admitting→running + lease grant, run under the board-admission lease.
   // INLINE (best-effort after an enqueue) and the scheduler LOOP call the same code path.
+  function heldByPause(cardId) {
+    let card = stateGraph.get(`workflowCards/${cardId}`);
+    if (!card) return false;
+    return normalizeRecoveryFlags(card.recoveryFlags).includes('blocked')
+      || getRunsForCard(cardId).some(run => run.status === 'paused');
+  }
+
   async function drainWorkflowQueue(boardId, opts = {}, context = {}) {
     let board = ensureBoard(boardId);
     // Release tick first (AD-5 admission pseudocode: releaseDependencies() then drain). Blocked cards
@@ -4065,6 +4073,11 @@ export function createWorkflowBoardService(opts = {}) {
         }
         if (entry.notBefore !== null && now() < entry.notBefore) {
           skipped.push({ admissionId: entry.admissionId, reason: 'not_before' });
+          continue;
+        }
+        // A paused card starts no new work: its entry keeps its place until the card is resumed.
+        if (heldByPause(entry.cardId)) {
+          skipped.push({ admissionId: entry.admissionId, cardId: entry.cardId, reason: 'paused' });
           continue;
         }
         processed += 1;
@@ -6879,6 +6892,8 @@ export function createWorkflowBoardService(opts = {}) {
     // commit lands, the destination column's on_enter automation is driven for these (drive only).
     let advanced = [];
     let handoffs = [];
+    // Cards whose paused stage reached its safe checkpoint and was resumed: queued again to continue.
+    let suspendedResumes = [];
     // Read-only stage runs that end in this pass: their checkout is compared with its pin first.
     let readOnlyRuns = Object.values(getCollection(stateGraph, 'workflowRuns'))
       .filter(run => run.readOnlyCheck?.before && RUNNING_RUN_STATUSES.has(run.status));
@@ -6898,6 +6913,19 @@ export function createWorkflowBoardService(opts = {}) {
       // still readable. Idempotent — only runs still missing a token total are touched.
       for (let run of allRuns) {
         if (RUNNING_RUN_STATUSES.has(run.status)) continue;
+        // A paused run records when its task reached the safe checkpoint (shown as suspended).
+        let reached = run.status === 'paused' && run.suspension && !run.suspension.reachedAt ? runtimeSuspension(run, runtimeTasks) : null;
+        if (reached) {
+          ops.push({ op: 'set', path: `workflowRuns/${run.id}`, value: normalizeWorkflowRunInput({
+            ...run,
+            suspension: {
+              ...run.suspension,
+              reachedAt: reached.reachedAt ?? currentNow,
+              sessionId: reached.sessionId,
+            },
+          }, { id: run.id, now: currentNow, updatedAt: currentNow }) });
+          continue;
+        }
         let tokens = run.tokens == null ? runtimeTaskTokenTotal(run, runtimeTasks) : null;
         let usage = run.usage == null ? runtimeTaskUsage(run, runtimeTasks) : null;
         let cost = run.cost == null ? runtimeTaskCost(run, runtimeTasks) : null;
@@ -7004,6 +7032,41 @@ export function createWorkflowBoardService(opts = {}) {
         }
 
         if (!nextStatus || nextStatus === run.status) continue;
+        // A resumed run whose task stopped at its safe checkpoint has not finished its stage: it ends as
+        // stopped (suspended) and the card is queued again; the stage continues the session in its chat.
+        let reachedCheckpoint = TERMINAL_RUN_STATUSES.has(nextStatus) && run.suspension ? runtimeSuspension(run, runtimeTasks) : null;
+        if (reachedCheckpoint) {
+          ops.push({ op: 'set', path: `workflowRuns/${run.id}`, value: normalizeWorkflowRunInput({
+            ...run,
+            status: 'stopped',
+            completedAt: currentNow,
+            tokens: runtimeTaskTokenTotal(run, runtimeTasks) ?? run.tokens ?? null,
+            usage: runtimeTaskUsage(run, runtimeTasks) ?? run.usage ?? null,
+            cost: runtimeTaskCost(run, runtimeTasks) ?? run.cost ?? null,
+            suspension: {
+              ...run.suspension,
+              reachedAt: run.suspension.reachedAt ?? reachedCheckpoint.reachedAt ?? currentNow,
+              sessionId: reachedCheckpoint.sessionId,
+            },
+          }, { id: run.id, now: currentNow, updatedAt: currentNow }) });
+          latestCard = normalizeWorkflowCardInput({
+            ...latestCard,
+            lifecycle: 'idle',
+            version: latestCard.version + 1,
+            updatedAt: currentNow,
+            updatedBy: principal.label,
+          }, {
+            id: latestCard.id,
+            actor: principal.label,
+            now: currentNow,
+            version: latestCard.version + 1,
+            createdAt: latestCard.createdAt,
+            updatedAt: currentNow,
+          });
+          suspendedResumes.push(latestCard.id);
+          cardChanged = true;
+          continue;
+        }
         // A read-only stage run that changed its checkout has not completed (P5): it fails, the change recorded.
         let readOnlyResult = readOnlyResults.get(run.id) ?? null;
         if (readOnlyResult?.changed && nextStatus === 'completed') nextStatus = 'failed';
@@ -7032,7 +7095,10 @@ export function createWorkflowBoardService(opts = {}) {
         // escalation → bounded rework/reject) so the loop surfaces instead of grinding.
         let resumeCount = Number(latestCard.metadata?.resumeCount ?? 0);
         let resumeExhausted = resumeCount >= DEFAULT_AUDIT_REWORK_LIMIT;
-        let resumableInterruption = !settledByDecomposition && !fencedRevision
+        // Agent Pool stopped the run on an unauthorized model: no resume, rework or retry runs it again;
+        // the card waits for a person's decision.
+        let routeStop = terminal && !settledByDecomposition && !fencedRevision ? runtimeRouteStop(run, runtimeTasks) : null;
+        let resumableInterruption = !settledByDecomposition && !fencedRevision && !routeStop
           && nextStatus === 'error'
           && (watchdogLost || runInterruptionResumable(run, runtimeTasks))
           && !resumeExhausted;
@@ -7058,6 +7124,7 @@ export function createWorkflowBoardService(opts = {}) {
             ...run.readOnlyCheck,
             ...readOnlyResult,
           } : run.readOnlyCheck,
+          routeCheck: runtimeRouteCheck(run, runtimeTasks) ?? run.routeCheck,
         }, {
           id: run.id,
           now: currentNow,
@@ -7118,7 +7185,7 @@ export function createWorkflowBoardService(opts = {}) {
         let nextFlags = [...flags].filter(flag => normalizeRecoveryFlags([flag]).length > 0);
         // A resumable interruption is not an escalation episode (no human decision / rework needed) and
         // does not mint a `failed` return — it is simply re-queued for resume.
-        let escalationDelta = terminal && !resumableInterruption && !settledByDecomposition && !fencedRevision
+        let escalationDelta = terminal && !resumableInterruption && !settledByDecomposition && !fencedRevision && !routeStop
           ? computeTerminalEscalation(board, latestCard, run, nextStatus, runtimeTasks, currentNow)
           : null;
         let nextMetadata = escalationDelta ? escalationDelta.metadata : latestCard.metadata;
@@ -7208,10 +7275,20 @@ export function createWorkflowBoardService(opts = {}) {
           );
           nextFlags = nextFlags.filter(flag => flag !== 'needs_audit');
         }
+        // Like a refused route, an unauthorized model parks the card in the decision lane: the escalation
+        // timer re-engages only cards outside it.
+        if (routeStop) {
+          nextColumnId = decisionColumnId(board) ?? latestCard.columnId;
+          nextMetadata = raiseEscalationMetadata(
+            { ...latestCard, metadata: nextMetadata },
+            { kind: 'needs_decision', detail: routeStopDetail(latestCard.id, routeStop), runId: run.id, at: completedAt ?? currentNow },
+          );
+          nextFlags = nextFlags.filter(flag => flag !== 'needs_audit');
+        }
         // A terminated run leaves no live lifecycle; normalize stale `running` back to `idle`
         // (valid per WORKFLOW_CARD_LIFECYCLE_STATES) so bookkeeping reflects the ended run.
         let nextLifecycle = terminal ? 'idle' : latestCard.lifecycle;
-        let needsCardUpdate = Boolean(handoffColumnId)
+        let needsCardUpdate = Boolean(handoffColumnId) || Boolean(routeStop)
           || nextColumnId !== latestCard.columnId
           || nextFlags.join('|') !== normalizeRecoveryFlags(latestCard.recoveryFlags).join('|')
           || escalationDelta !== null
@@ -7229,7 +7306,7 @@ export function createWorkflowBoardService(opts = {}) {
 
         if (needsCardUpdate) {
           // Record an auto-advance so on_enter automation can be driven post-commit (inv: drive).
-          if (nextColumnId !== latestCard.columnId) {
+          if (nextColumnId !== latestCard.columnId && !routeStop) {
             advanced.push({ cardId: latestCard.id, toColumnId: nextColumnId, runStatus: nextStatus });
           }
           latestCard = normalizeWorkflowCardInput({
@@ -7250,6 +7327,7 @@ export function createWorkflowBoardService(opts = {}) {
             updatedAt: completedAt ?? currentNow,
           });
           cardChanged = true;
+          if (routeStop) ops.push(humanEscalationNotificationOp(board, latestCard, latestCard.metadata.escalation, principal, completedAt ?? currentNow));
         }
 
         if (escalationDelta) {
@@ -7387,7 +7465,7 @@ export function createWorkflowBoardService(opts = {}) {
     orchestratorLeases?.releaseSettled();
     orchestration.consolidatePending();
     if (committed) {
-      for (let cardId of handoffs) {
+      for (let cardId of [...handoffs, ...suspendedResumes]) {
         let card = stateGraph.get(`workflowCards/${cardId}`);
         if (card) enqueueWorkItem(board, clone(card));
       }
@@ -8572,13 +8650,16 @@ export function createWorkflowBoardService(opts = {}) {
     // reconcile partial state from the working tree itself and continue, rather than redo everything.
     let priorWorkRuns = getRunsForCard(card.id).filter(run => (run.taskIds?.length));
     let recoveryFlags = new Set(normalizeRecoveryFlags(card.recoveryFlags));
+    let suspendedRun = priorWorkRuns.findLast(run => run.status === 'stopped' && run.suspension?.reachedAt) ?? null;
     let isResume = priorWorkRuns.some(run => ['error', 'failed', 'lost', 'stale', 'cancelled'].includes(run.status))
-      || recoveryFlags.has('needs_resume') || recoveryFlags.has('recovering');
+      || Boolean(suspendedRun) || recoveryFlags.has('needs_resume') || recoveryFlags.has('recovering');
     let resumeBlock = isResume
       ? [
         '',
         '',
-        '⟳ RESUMING after interruption — a previous attempt on this card ran but was cut off before finishing (e.g. a backend restart or a lost run). You are CONTINUING that work, not starting over.',
+        suspendedRun
+          ? '⟳ RESUMING after an owner pause — the previous attempt on this card stopped at a safe checkpoint, before its next tool call. You are CONTINUING that work, not starting over.'
+          : '⟳ RESUMING after interruption — a previous attempt on this card ran but was cut off before finishing (e.g. a backend restart or a lost run). You are CONTINUING that work, not starting over.',
         '- First inspect the current state: run read-only `git status` / `git diff` in the working directory and review any partial changes already made for this card; check each acceptance criterion against what is already in place.',
         '- Continue from where the prior attempt stopped. Do NOT redo or duplicate work that is already present, and do not revert valid partial progress.',
         '- If the partial state is broken or half-applied, reconcile it (finish or cleanly redo only the affected part), then proceed.',
@@ -9406,9 +9487,11 @@ export function createWorkflowBoardService(opts = {}) {
     let actor = principal.label;
     let card = getCard(cardId);
     let ts = now();
-    // A pause let the running stage go on in Agent Pool: its runs report again, so their result is
-    // reconciled as usual. Only a named task that no paused run holds is tracked as a recovering run;
-    // a run without a task would hold the card with nothing left to report.
+    // A paused run reports again: a task that reached its safe checkpoint ends the run as suspended and the
+    // card is queued to continue the session (reconcile); a task that has not reached it goes on, the
+    // suspension withdrawn; a task that finished meanwhile settles as usual. Only a named task that no
+    // paused run holds is tracked as a recovering run; a run without a task would hold the card with
+    // nothing left to report.
     let pausedRuns = getRunsForCard(card.id).filter(item => item.status === 'paused');
     let resumedRunOps = pausedRuns.map(item => ({
       op: 'set',
@@ -9457,6 +9540,14 @@ export function createWorkflowBoardService(opts = {}) {
       ...(run ? [{ op: 'set', path: `workflowRuns/${run.id}`, value: run }] : []),
       { op: 'set', path: `workflowCards/${card.id}`, value: nextCard },
     ], sourceForPrincipal(principal));
+    let pm = context.proxyManager ?? proxyManager;
+    let releaseTaskIds = uniqueArray(pausedRuns.filter(item => item.suspension && !item.suspension.reachedAt).flatMap(item => item.taskIds));
+    for (let releaseTaskId of pm?.requestFromChild ? releaseTaskIds : []) {
+      pm.requestFromChild('agent-pool', 'tools/call', {
+        name: 'suspend_task',
+        arguments: { task_id: releaseTaskId, release: true },
+      }, 60_000).catch(() => {});
+    }
     return { ok: true, card: nextCard, run, resumedRunIds: pausedRuns.map(item => item.id) };
   }
 
@@ -9670,6 +9761,24 @@ export function createWorkflowBoardService(opts = {}) {
     ]);
     let sideEffects = [];
     let pm = context.proxyManager ?? proxyManager;
+    // A pause stops new work at once and asks each live task to suspend at its next safe checkpoint
+    // (Agent Pool `suspend_task`): the running tool call finishes, the next one does not start.
+    let liveRuns = getRunsForCard(card.id).filter(run => RUNNING_RUN_STATUSES.has(run.status));
+    let suspendTaskIds = action === 'pause' ? uniqueArray(liveRuns.flatMap(run => run.taskIds)) : [];
+    if (pm?.requestFromChild) {
+      for (let taskId of suspendTaskIds) {
+        try {
+          let answer = await pm.requestFromChild('agent-pool', 'tools/call', {
+            name: 'suspend_task',
+            arguments: { task_id: taskId, reason: textOrNull(args.reason) ?? 'the owner paused this card' },
+          }, 60_000);
+          let parsed = parseToolJsonResult(answer);
+          sideEffects.push({ type: 'suspend_task', status: parsed?.requested ? 'requested' : 'not_running', taskId });
+        } catch (error) {
+          sideEffects.push({ type: 'suspend_task', status: 'failed', taskId, error: error.message });
+        }
+      }
+    }
     if (pm?.requestFromChild && (action === 'stop' || action === 'cancel')) {
       let toolName = action === 'stop' ? 'finish_task' : 'cancel_task';
       for (let taskId of taskIds) {
@@ -9694,6 +9803,11 @@ export function createWorkflowBoardService(opts = {}) {
         ...run,
         status: runStatus,
         completedAt: action === 'pause' ? null : ts,
+        suspension: action === 'pause' && liveRuns.some(item => item.id === run.id) && run.taskIds.length ? {
+          reason: textOrNull(args.reason),
+          requestedAt: ts,
+          taskIds: run.taskIds,
+        } : run.suspension,
       }, { id: run.id, now: ts, updatedAt: ts }),
     }));
     // The journal records the runs control ended, so no checkpoint keeps waiting for their callbacks.

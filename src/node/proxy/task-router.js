@@ -683,12 +683,20 @@ export class TaskRouter {
         });
       } catch { /* best effort */ }
     }
-    // The models the run used compared with its route (Agent Pool's observed-model check).
-    let routeCheck = parsedResult?.stats?.routeCheck;
-    if (routeCheck?.checked) {
+    // The models the run used compared with its route (Agent Pool's observed-model check; a run stopped
+    // on an unauthorized model has no stats), and a suspension the run reached (an owner pause).
+    let routeCheck = parsedResult?.stats?.routeCheck ?? parsedResult?.routeCheck;
+    let suspended = parsedResult?.suspended ?? null;
+    if (routeCheck?.checked || suspended) {
       try {
         sg.merge(`tasks/${taskId}`, {
-          routeCheck,
+          ...(routeCheck?.checked ? { routeCheck } : {}),
+          ...(suspended ? {
+            suspended: {
+              ...suspended,
+              sessionId: parsedResult.sessionId ?? null,
+            },
+          } : {}),
         });
       } catch { /* best effort */ }
     }

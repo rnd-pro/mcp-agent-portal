@@ -78,7 +78,19 @@ export function controlPreviewRows(preview) {
   if (preview.affected?.length) {
     rows.push({
       label: tPortal('controls.affected'),
-      value: preview.affected.map(item => `${item.title || item.cardId}${item.running ? ` (${tPortal('controls.running')})` : ''}${item.keeps ? ` (${tPortal('controls.keeps')})` : ''}`).join('\n'),
+      value: preview.affected.map(item => `${item.title || item.cardId}${item.running ? ` (${tPortal(item.suspends ? 'controls.suspends' : 'controls.running')})` : ''}${item.keeps ? ` (${tPortal('controls.keeps')})` : ''}`).join('\n'),
+    });
+  }
+  if (preview.source) {
+    rows.push({
+      label: tPortal('controls.sourceRow'),
+      value: tPortal('controls.sourceRowValue', {
+        source: preview.source.sourceId ?? '-',
+        task: preview.source.taskId ?? '-',
+        row: preview.source.rowKey ?? '-',
+        revision: preview.source.revision ?? '-',
+        next: preview.source.nextRevision ?? '-',
+      }),
     });
   }
   if (preview.current !== undefined || preview.proposed !== undefined) {

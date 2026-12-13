@@ -3,9 +3,8 @@ import { resolveAdapter } from './registry.js';
 import { evaluateHostAdmission, waitForHostAdmission } from '../../../packages/agent-pool-mcp/src/runner/host-admission.js';
 import { resolveProvider } from '../../../packages/agent-pool-mcp/src/runner/provider-policy.js';
 import { resolveExecutionRoute } from '../../../packages/agent-pool-mcp/src/runner/execution-route.js';
-import { observedRouteCheck } from '../../../packages/agent-pool-mcp/src/runner/provider-availability.js';
+import { checkAttemptRoute } from '../../../packages/agent-pool-mcp/src/runner/launch-preflight.js';
 import { claudeRunGuard } from '../../../packages/agent-pool-mcp/src/runner/claude-run-guard.js';
-import { readModelRouting } from '../../../packages/agent-pool-mcp/src/runner/model-routing.js';
 import { resolveRoute } from '../resource-policy/resolve-route.js';
 import { isValidProvider } from '../../../packages/agent-pool-mcp/src/runner/provider-registry.js';
 
@@ -166,17 +165,23 @@ export class AdapterPool {
             ...opts,
             model: route.model ?? undefined,
             timeout: opts.timeout ?? route.routing.limits?.softSeconds,
+            routing: route.routing,
           });
-          // The models the run reported against its route (claude adapter): recorded, and an error when
-          // the policy fails a mismatch.
-          let routeCheck = observedRouteCheck(route.routing, result?.observed ?? null, claudeRunGuard({ stage: route.routing.stage }).subagents);
-          let failOnMismatch = routeCheck.mismatch && readModelRouting().observedModel.onMismatch === 'fail';
+          // The models the run reported against its route (claude adapter), judged as on every Agent Pool
+          // launch path: an unauthorized model stopped the run, a deviation takes the policy's action.
+          let checked = {
+            ...result,
+            stats: {
+              observed: result?.observed ?? null,
+            },
+          };
+          checkAttemptRoute(checked, route.routing, claudeRunGuard({ stage: route.routing.stage }));
           return {
             ...result,
-            ...(failOnMismatch ? { errors: [`Route mismatch: the run used ${routeCheck.unexpected.join(', ')} where the route allows ${route.model}.`, ...(result?.errors ?? [])] } : {}),
+            errors: [...new Set(checked.errors ?? result?.errors ?? [])],
             routing: {
               ...route.routing,
-              routeCheck,
+              routeCheck: checked.routeCheck,
             },
           };
         } finally {

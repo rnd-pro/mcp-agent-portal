@@ -15,6 +15,11 @@ const READ_ONLY_CHECK_STATES = {
   true: 'changed',
   false: 'unchanged',
 };
+const ROUTE_CHECK_ACTIONS = {
+  stop: 'stopped, unauthorized',
+  alert: 'allowed deviation, alert',
+  fail: 'allowed deviation, failed',
+};
 const RUNNING_STATUSES = new Set([
   'requested',
   'running',
@@ -286,8 +291,9 @@ export function executionTree(card, cardsById = new Map()) {
 
 /**
  * The evidence a card's result rests on, as references to open: the published commit and merge, the
- * Project Graph records of each phase with their revision, the read-only checkout checks, the
- * independent audit with its artifact revision, and the tracker delivery.
+ * Project Graph records of each phase with their revision, the read-only checkout checks, the models each
+ * run used against its route, an owner pause of a running stage, the independent audit with its artifact
+ * revision, and the tracker delivery.
  * @param {object} card
  * @returns {Array<{kind: string, ref: string, detail: string|null}>}
  */
@@ -317,6 +323,24 @@ export function cardEvidence(card) {
       ref: text(run.readOnlyCheck.after ?? run.readOnlyCheck.before),
       detail: `${runStage(run) ?? 'run'} ${run.id ?? '-'}: ${READ_ONLY_CHECK_STATES[run.readOnlyCheck.changed] ?? 'pending'}`,
     });
+  }
+  for (let run of asArray(card.runs).map(rawRun)) {
+    let check = run.routeCheck;
+    if (check?.requested) {
+      evidence.push({
+        kind: 'routeCheck',
+        ref: `${check.requested} -> ${asArray(check.actual).join(', ') || '-'}`,
+        detail: `${runStage(run) ?? 'run'} ${run.id ?? '-'}: ${ROUTE_CHECK_ACTIONS[check.action] ?? 'as routed'}`,
+      });
+    }
+    let suspension = run.suspension;
+    if (suspension?.requestedAt) {
+      evidence.push({
+        kind: 'suspension',
+        ref: text(run.id) || '-',
+        detail: suspension.reachedAt ? `suspended at a safe checkpoint${suspension.sessionId ? `, session ${suspension.sessionId}` : ''}` : 'suspension requested, the next safe checkpoint not reached yet',
+      });
+    }
   }
   let audit = metadata.independentAudit;
   if (audit) {

@@ -4,6 +4,7 @@
 import { auditOpen } from './independent-audit.js';
 import { createAuditRunner } from './audit-runner.js';
 import { createHandoff, currentWorker } from './handoff.js';
+import { amendmentFor } from '../tracker-queue/amendments.js';
 
 export const OWNER_ACTIONS = Object.freeze([
   'pause_branch',
@@ -80,6 +81,7 @@ export function createOwnerActions({ service, stateGraph, now, deps }) {
   let openDescendants = state => state.descendants.filter(card => open(state, card));
   let eligibleWorkers = state => deps.stageAgents(state.board, state.card)
     .filter(agent => agent !== currentWorker(state));
+  let trackerOf = state => state.card.metadata?.tracker ?? null;
 
   function selectedDescendants(state, params) {
     let candidates = openDescendants(state);
@@ -118,8 +120,11 @@ export function createOwnerActions({ service, stateGraph, now, deps }) {
     },
     amend_scope: (state, params) => {
       if (state.terminal) return { reason: 'terminal' };
-      // A tracker task's scope belongs to its row: amending it here would fork the source of truth.
-      if (state.card.metadata?.tracker) return { reason: 'tracker_owned_scope' };
+      // A tracker task's scope belongs to its row: the amendment is written there, through the queue that
+      // claimed the task, and reaches the card as a new input revision. Without that queue it cannot.
+      if (trackerOf(state) && !amendmentFor(trackerOf(state).sourceId)) {
+        return { reason: 'tracker_row_unreachable', detail: trackerOf(state).sourceId ?? null };
+      }
       if (Object.keys(params).length && !Object.keys(scopePatch(params)).length) return { reason: 'empty_scope' };
       return null;
     },
@@ -218,9 +223,10 @@ export function createOwnerActions({ service, stateGraph, now, deps }) {
   }
 
   let previews = {
+    // New work stops now; a running stage stops at its next safe checkpoint and resumes its session later.
     pause_branch: state => ({
-      affected: pausable(state).map(card => cardRow(card, { running: isRunning(card), current: 'active', proposed: 'paused' })),
-      effect: 'now',
+      affected: pausable(state).map(card => cardRow(card, { running: isRunning(card), suspends: isRunning(card), current: 'active', proposed: 'paused' })),
+      effect: pausable(state).some(isRunning) ? 'suspend_checkpoint' : 'now',
       extraRuns: 0,
     }),
     resume_branch: state => ({
@@ -260,8 +266,16 @@ export function createOwnerActions({ service, stateGraph, now, deps }) {
         acceptanceCriteria: state.card.acceptanceCriteria ?? [],
       },
       proposed: scopePatch(params),
-      // A running stage works on the old scope: it is stopped and runs again.
-      effect: state.running ? 'restart_stage' : 'next_run',
+      // A tracker task: the row changes and its next input revision replans the card; a result of the
+      // current revision is fenced. Otherwise a running stage works on the old scope: it stops and runs again.
+      source: trackerOf(state) ? {
+        sourceId: trackerOf(state).sourceId ?? null,
+        taskId: trackerOf(state).taskId ?? null,
+        rowKey: trackerOf(state).rowKey ?? null,
+        revision: trackerOf(state).revision ?? null,
+        nextRevision: (trackerOf(state).revision ?? 1) + 1,
+      } : null,
+      effect: trackerOf(state) ? 'new_revision' : state.running ? 'restart_stage' : 'next_run',
       extraRuns: state.running ? 1 : 0,
     }),
     override_model: (state, params) => {
@@ -342,6 +356,17 @@ export function createOwnerActions({ service, stateGraph, now, deps }) {
       return { ok: result.ok !== false, outcome: result.ok === false ? 'refused' : 'priority_changed' };
     },
     async amend_scope(state, params, context) {
+      let tracker = trackerOf(state);
+      if (tracker) {
+        let amended = await amendmentFor(tracker.sourceId)({
+          taskId: tracker.taskId,
+          patch: scopePatch(params),
+          expectedFingerprint: tracker.fingerprint ?? null,
+        });
+        if (amended.ok) return { outcome: 'row_amended', detail: `revision ${amended.revision}` };
+        let stale = amended.reason === 'stale_revision' || amended.reason === 'edit_settling';
+        return { ok: false, outcome: stale ? 'stale_revision' : 'refused', detail: amended.reason ?? null };
+      }
       if (state.running) {
         await service.controlWorkItem({ cardId: state.card.id, action: 'stop', reason: 'The owner amended the scope.' }, context);
       }
