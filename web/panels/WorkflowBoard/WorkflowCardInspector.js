@@ -21,6 +21,7 @@ import {
 } from './workflow-card-telemetry.js';
 import { statusChipKind } from './workflow-card-presentation.js';
 import {
+  auditNextHintKey,
   createInspectorHistoryModel,
   createInspectorRunsModel,
 } from './workflow-card-inspector-model.js';
@@ -322,7 +323,7 @@ export class WorkflowCardInspector extends Symbiote {
 
   // Surface the quality-audit outcome: the verdict (pass / reject / pending), the auditor and any
   // signed reason, an orchestrator-kickback line when the auditor bounced the card, and a "next" hint
-  // derived from the board mode. Shown whenever the card carries an audit verdict, is parked in the
+  // derived from the card's current column and the board mode. Shown whenever the card carries an audit verdict, is parked in the
   // audit column, or has an audit-related escalation; hidden otherwise.
   #renderAudit(card, board) {
     let audit = rawCheck(card, 'audit');
@@ -395,9 +396,15 @@ export class WorkflowCardInspector extends Symbiote {
       this.ref.auditDetail.hidden = true;
     }
 
-    let nextHint = this.#auditNextHint({ passed, rejected, mode: text(board?.mode).toLowerCase() });
-    if (nextHint) {
-      this.ref.auditNext.textContent = nextHint;
+    let columnId = card.columnId || card.raw?.columnId;
+    let nextHintKey = auditNextHintKey({
+      passed,
+      rejected,
+      mode: text(board?.mode).toLowerCase(),
+      action: board?.columns?.find(column => column.id === columnId)?.automation?.action,
+    });
+    if (nextHintKey) {
+      this.ref.auditNext.textContent = tPortal(nextHintKey);
       this.ref.auditNext.hidden = false;
     } else {
       this.ref.auditNext.hidden = true;
@@ -490,18 +497,6 @@ export class WorkflowCardInspector extends Symbiote {
       this.#setDecisionStatus(error?.message || String(error), 'error');
       this.#decisionDisabled(false);
     }
-  }
-
-  // The post-audit step, by board mode: a pass waits for an independent publish sign-off in `armed`
-  // but auto-advances toward commit in `autonomous`; a reject is routed back for re-orchestration.
-  #auditNextHint({ passed, rejected, mode }) {
-    if (passed) {
-      return mode === 'autonomous'
-        ? tPortal('inspector.auditNextAutoCommit')
-        : tPortal('inspector.auditNextAwaitPublish');
-    }
-    if (rejected) return tPortal('inspector.auditNextReorchestrate');
-    return '';
   }
 
   #renderExecution(card, board, sameCard = false) {
