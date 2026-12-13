@@ -15,6 +15,7 @@ import { providerSettingsOf } from '../../../packages/agent-pool-mcp/src/runner/
 import { VALID_PROVIDERS } from '../../../packages/agent-pool-mcp/src/runner/provider-registry.js';
 import { enforceRoute } from '../../../packages/agent-pool-mcp/src/runner/execution-route.js';
 import { claudeRunGuard } from '../../../packages/agent-pool-mcp/src/runner/claude-run-guard.js';
+import { consultationPolicyErrors, resolveConsultation } from '../../../packages/agent-pool-mcp/src/runner/consultation-modes.js';
 import { resolveRoute } from './resolve-route.js';
 import { contextBudgetErrors, resolveContextBudget } from './context-budget.js';
 import { delegationLimitTable, delegationPolicyErrors, resolveTechnicalContextPolicy } from './delegation-policy.js';
@@ -85,6 +86,27 @@ function pinErrors(overrides, label) {
     }
   }
   return errors;
+}
+
+/**
+ * @param {ReturnType<typeof mergeModelRouting>} routing
+ * @param {{projectId: string|null, role: string|null, stage: string}} context
+ * @returns {{mode: string, modes: string[], resources: string[], sources: Record<string, string>}|{refused: string, message: string}}
+ */
+function consultationPreview(routing, context) {
+  let grant = resolveConsultation(routing, context);
+  if (!grant.ok) {
+    return {
+      refused: grant.reason,
+      message: grant.message,
+    };
+  }
+  return {
+    mode: grant.mode,
+    modes: grant.allowed.modes,
+    resources: grant.allowed.resources,
+    sources: grant.sources,
+  };
 }
 
 /**
@@ -159,6 +181,7 @@ export function validatePolicyDocument(document) {
   }
   errors.push(...contextBudgetErrors(modelRouting));
   errors.push(...delegationPolicyErrors(modelRouting));
+  errors.push(...consultationPolicyErrors(modelRouting));
   errors.push(...executorPolicyErrors(modelRouting));
   for (let [id, layer] of Object.entries(isObject(modelRouting.projects) ? modelRouting.projects : {})) {
     let label = `modelRouting.projects.${id}`;
@@ -279,6 +302,12 @@ export function previewPolicy(context = {}, document = readPolicyDocument()) {
       reason: route.reason,
       // Runs of a read-only stage lose the editing tools, MCP writes and writing shell commands.
       readOnly: routing.readOnlyStages.includes(stage),
+      // A consultation an initiator of this stage would get: default mode, allowed modes and resources.
+      consultation: consultationPreview(routing, {
+        projectId: context.projectId ?? null,
+        role: context.role ?? null,
+        stage,
+      }),
       allowed: verdict.ok,
       refusal: verdict.ok ? null : {
         reason: verdict.refusal.reason,

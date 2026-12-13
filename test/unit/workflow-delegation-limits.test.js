@@ -254,6 +254,75 @@ describe('consultation through the Portal', () => {
     assert.equal(refused.isError, true);
     assert.equal(calls.length, 0);
   });
+
+  it('forwards the requested mode, resources and review inputs to the peer, which resolves and enforces them', async () => {
+    let calls = [];
+    await handleConsultationTool(poolStub(calls), 'request_consultation', {
+      context: 'c',
+      proposal: 'p',
+      mode: 'review',
+      resources: [
+        'projectFiles',
+        'git',
+      ],
+      acceptance: 'criterion one',
+      artifacts: 'src/a.js at abc123',
+    }, {
+      source: 'mcp-http',
+      context: { verifiedTaskId: 'task-1' },
+      resolve: request => ({ stage: request.stage, limits: { softSeconds: 300, hardSeconds: 600 } }),
+    });
+    let args = calls[0].payload.arguments;
+    assert.equal(args.mode, 'review');
+    assert.deepEqual(args.resources, [
+      'projectFiles',
+      'git',
+    ]);
+    assert.equal(args.acceptance, 'criterion one');
+    assert.equal(args.artifacts, 'src/a.js at abc123');
+  });
+});
+
+describe('consultation modes in the resource editor', () => {
+  it('previews the mode and allowed resources an initiator gets, and validates the fields', () => {
+    let preview = previewPolicy({ projectId: 'site', role: 'auditor' }, {
+      modelRouting: {
+        consultations: {
+          mode: 'investigative',
+          resources: [
+            'projectFiles',
+            'git',
+            'projectGraph',
+          ],
+          roles: { auditor: { mode: 'review' } },
+        },
+        projects: {
+          site: {
+            consultations: {
+              resources: ['git'],
+              stages: { execute: { modes: ['advisory'] } },
+            },
+          },
+        },
+      },
+    });
+    let rows = Object.fromEntries(preview.rows.map(row => [row.stage, row.consultation]));
+    assert.equal(rows.audit.mode, 'review');
+    assert.equal(rows.audit.sources.mode, 'role');
+    assert.deepEqual(rows.audit.resources, ['git']);
+    assert.equal(rows.audit.sources.resources, 'project');
+    assert.equal(rows.execute.mode, 'advisory');
+    assert.deepEqual(rows.execute.modes, ['advisory']);
+    let errors = validatePolicyDocument({
+      modelRouting: {
+        consultations: { mode: 'execute', resources: ['shell'] },
+        projects: { site: { consultations: { stages: { audit: { modes: 'review' } } } } },
+      },
+    });
+    assert.ok(errors.includes('modelRouting.consultations.mode: must be one of advisory, investigative, review'));
+    assert.ok(errors.some(error => error.startsWith('modelRouting.consultations.resources:')));
+    assert.ok(errors.some(error => error.startsWith('modelRouting.projects.site.consultations.stages.audit.modes:')));
+  });
 });
 
 describe('delegation limits in the resource editor', () => {

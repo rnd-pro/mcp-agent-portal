@@ -4,10 +4,12 @@
 // - Agent Pool keeps it on the task, its run guard denies its files in shell and MCP calls, and the per-task
 //   secret carries it to the Portal hub, which checks every Google call of the run and of its native
 //   sub-agents (they share the run's hub connection) against it;
-// - a consultation of the task inherits it read-only (Agent Pool consultationScope).
+// - a consultation of the task inherits it read-only (Agent Pool consultationScope), and the work item's
+//   `consultation` ({mode, modes, resources}) is the task layer of its consultation modes.
 // The deny list of the current setting still applies on top: a later deny only tightens a resolved scope.
 import crypto from 'node:crypto';
 import { TASK_SCOPE_SCHEMA } from '../../../packages/agent-pool-mcp/src/runner/agent-access.js';
+import { consultationLayerOf } from '../../../packages/agent-pool-mcp/src/runner/consultation-modes.js';
 import { googleIdsIn, normalizeAgentScope, trackerSpreadsheetIds } from './agent-scope.js';
 
 export { TASK_SCOPE_SCHEMA };
@@ -39,7 +41,7 @@ export function isTaskScope(route) {
  * @param {string|null} [input.role] agent slug of the route
  * @param {string|null} [input.stage]
  * @param {string|null} [input.projectId]
- * @param {{id?: string, title?: string, body?: string, acceptance?: string[]|string}|null} [input.workItem]
+ * @param {{id?: string, title?: string, body?: string, acceptance?: string[]|string, consultation?: object}|null} [input.workItem]
  * @param {boolean} [input.readOnly] a read-only run never writes
  * @returns {TaskScope}
  */
@@ -83,6 +85,7 @@ export function resolveTaskScope({ config = {}, role = null, stage = null, proje
     readOnly: readOnly === true,
     revisionGuard: setting.revisionGuard,
     parentFingerprint: null,
+    consultation: consultationLayerOf(workItem?.consultation),
   };
   return {
     ...scope,
