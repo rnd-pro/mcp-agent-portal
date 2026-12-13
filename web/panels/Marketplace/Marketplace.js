@@ -7,6 +7,7 @@ import { sharedUiStyles as cssShared } from 'symbiote-ui/ui';
 import './McpServerCard.js';
 import './McpCatalogSection.js';
 import './ContextCard.js';
+import { state as dashState } from '../../dashboard-state.js';
 
 /**
  * MCP Marketplace — curated catalog with categories, hot install/remove,
@@ -124,14 +125,8 @@ class Marketplace extends Symbiote {
   _setupSearch() {
     this.ref.searchInput.oninput = () => {
       let q = this.ref.searchInput.value.toLowerCase();
-      let cards = [
-        ...this.shadowRoot.querySelectorAll('mp-server-card, mp-context-card'),
-        ...[...this.shadowRoot.querySelectorAll('mp-catalog-section')]
-          .flatMap(section => [...(section.shadowRoot?.querySelectorAll('mp-server-card') || [])]),
-      ];
-      for (let card of cards) {
-        let text = (card.shadowRoot?.textContent || card.textContent).toLowerCase();
-        card.hidden = !text.includes(q);
+      for (let card of this.querySelectorAll('mp-server-card, mp-context-card')) {
+        card.hidden = !card.textContent.toLowerCase().includes(q);
       }
     };
   }
@@ -400,13 +395,7 @@ class Marketplace extends Symbiote {
     card.$.isError = false;
     
     try {
-      // If destination is project, we need the active project's path.
-      // The Agent Portal has global selectedProject. Wait, we can fetch it via API or just send empty and let backend fail if missing.
-      // Let's get the active project from the URL or state.
-      let activeProject = document.querySelector('agent-portal-app').$.activeProject;
-      let projectPath = activeProject ? activeProject.path : '';
-      
-      if (destination === 'project' && !projectPath) {
+      if (destination === 'project' && !dashState.activeProjectId) {
         throw new Error(tPortal('text.noActiveProjectInstall'));
       }
       
