@@ -1,5 +1,6 @@
 import { tPortal } from '../../common/localization.js';
 import { agentName, latestRun } from './workflow-card-telemetry.js';
+import { createInspectorFactRows } from './workflow-card-inspector-facts.js';
 import {
   refusalText,
   routingText,
@@ -128,6 +129,7 @@ export function createInspectorExecutionModel(card = {}, board = null) {
       kind: 'error',
     });
   }
+  rows.push(...createInspectorFactRows(card, board));
   return rows;
 }
 

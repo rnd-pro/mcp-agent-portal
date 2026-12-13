@@ -34,6 +34,10 @@ export default html`
       <div class="wci-section-label" ref="lblExecution"></div>
       <dl class="wci-facts" ref="executionFacts"></dl>
     </section>
+    <section class="wci-section" ref="controlsSection">
+      <div class="wci-section-label" ref="lblControls"></div>
+      <div ref="controlsHost"></div>
+    </section>
     <section class="wci-section wci-audit-section" ref="auditSection" hidden>
       <div class="wci-section-label" ref="lblAudit"></div>
       <div class="wci-audit-verdict">

@@ -31,6 +31,7 @@ import {
   renderInspectorExecution,
 } from './workflow-card-inspector-execution.js';
 import { requestWorkflowCardSelection } from './workflow-board-selection.js';
+import { createInspectorControls } from './workflow-card-inspector-controls.js';
 import { replyToCard, fetchWorkflowCardDetail } from '../../services/workflow-board.js';
 import { checkPassed } from '../../../src/iso/workflow-board.js';
 
@@ -142,6 +143,8 @@ export class WorkflowCardInspector extends Symbiote {
     this.ref.lblHistory.textContent = tPortal('inspector.history');
     this.ref.lblBody.textContent = tPortal('inspector.details');
     this.ref.lblExecution.textContent = tPortal('inspector.execution');
+    this.ref.lblControls.textContent = tPortal('controls.title');
+    this._controls = createInspectorControls(this.ref.controlsHost);
     this.ref.empty.textContent = tPortal('inspector.empty');
     this.ref.chatBtn.textContent = tPortal('inspector.openChat');
     this.ref.lblDecision.textContent = tPortal('inspector.decision');
@@ -253,6 +256,7 @@ export class WorkflowCardInspector extends Symbiote {
 
     this.#renderResolution(card);
     this.#renderExecution(card, board, sameCard);
+    this._controls.show(card);
     this.#renderAudit(card, board);
     this.#renderDecision(card, sameCard);
     this.#renderRuns(card, sameCard);

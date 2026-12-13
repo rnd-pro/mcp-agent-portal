@@ -1,0 +1,164 @@
+import { tPortal } from '../../common/localization.js';
+import { aggregateTreeUsage, cardUsageShares, cardWorkMetrics, executionTree, routingDecisions } from '../../../src/iso/workflow-card-facts.js';
+import { formatTokens } from './workflow-card-telemetry.js';
+
+// The inspector's measured facts of a card: its execution tree, own and tree usage, subscription usage
+// apart from the API-equivalent cost, time, attempts, rework, first-pass acceptance, owner
+// interventions, role and skills, every routing decision with its reason, the wait class, the
+// independent audit and a handoff. Rows only; the execution section renders them.
+
+function plainCard(card) {
+  return {
+    ...(card.raw ?? card),
+    runs: (Array.isArray(card.runs) ? card.runs : []).map(run => run?.raw ?? run),
+    events: (Array.isArray(card.events) ? card.events : []).map(event => event?.raw ?? event),
+    childCardIds: Array.isArray(card.childCardIds) ? card.childCardIds : [],
+  };
+}
+
+function formatMs(ms) {
+  if (!Number.isFinite(ms)) return '-';
+  let s = Math.round(ms / 1000);
+  if (s < 60) return `${s}s`;
+  let m = Math.floor(s / 60);
+  if (m < 60) return `${m}m ${s % 60}s`;
+  return `${Math.floor(m / 60)}h ${m % 60}m`;
+}
+
+function firstPassText(value) {
+  if (value === null) return tPortal('inspector.firstPass.unknown');
+  return tPortal(value ? 'inspector.firstPass.yes' : 'inspector.firstPass.no');
+}
+
+/**
+ * @param {object} card normalized (hydrated) card
+ * @param {object|null} board normalized board
+ * @param {{now?: number}} [options]
+ * @returns {{key: string, label: string, value: string, kind?: string}[]}
+ */
+export function createInspectorFactRows(card = {}, board = null, { now = Date.now() } = {}) {
+  let plain = plainCard(card);
+  let cardsById = new Map((Array.isArray(board?.cards) ? board.cards : []).map(item => [
+    item.id,
+    plainCard(item),
+  ]));
+  // A face card carries only its newest run: its own shares come from the server's projection.
+  let sharesOf = item => (item.id === plain.id ? cardUsageShares(item.runs) : item.usageShares ?? cardUsageShares(item.runs));
+  let rows = [];
+  let tree = executionTree(plain, cardsById);
+  rows.push({
+    key: 'tree',
+    label: tPortal('inspector.tree'),
+    value: tPortal('inspector.treeValue', {
+      children: tree.children.length,
+      subagents: tree.subagents,
+      consultations: tree.consultations,
+    }),
+  });
+  let usage = aggregateTreeUsage(plain, cardsById, sharesOf);
+  if (usage.total.runs) {
+    rows.push({
+      key: 'treeUsage',
+      label: tPortal('inspector.treeUsage'),
+      value: tPortal('inspector.treeUsageValue', {
+        own: formatTokens(usage.own.tokens) || '0',
+        total: formatTokens(usage.total.tokens) || '0',
+        cards: usage.cards,
+        preparation: formatTokens(usage.own.preparationTokens) || '0',
+        orchestration: formatTokens(usage.own.orchestration) || '0',
+      }),
+    });
+    rows.push({
+      key: 'billing',
+      label: tPortal('inspector.billing'),
+      value: tPortal('inspector.billingValue', {
+        subscription: formatTokens(usage.total.subscriptionTokens) || '0',
+        api: formatTokens(usage.total.otherBillingTokens) || '0',
+        cost: usage.total.cost === null ? '-' : `$${usage.total.cost.toFixed(2)}`,
+      }),
+    });
+  }
+  let audit = plain.metadata?.independentAudit ?? null;
+  let metrics = cardWorkMetrics(plain, {
+    now,
+    auditPassed: audit ? audit.status === 'approved' : null,
+  });
+  rows.push({
+    key: 'time',
+    label: tPortal('inspector.time'),
+    value: tPortal('inspector.timeValue', {
+      active: formatMs(metrics.activeMs),
+      waiting: formatMs(metrics.waitingMs),
+    }),
+  });
+  rows.push({
+    key: 'attempts',
+    label: tPortal('inspector.attempts'),
+    value: tPortal('inspector.attemptsValue', {
+      attempts: metrics.attempts,
+      rework: metrics.reworkCycles,
+      firstPass: firstPassText(metrics.firstPassAccepted),
+      interventions: metrics.interventions,
+    }),
+  });
+  let preparation = plain.runs.map(run => run.preparation).filter(Boolean).at(-1);
+  if (preparation) {
+    rows.push({
+      key: 'skills',
+      label: tPortal('inspector.skills'),
+      value: tPortal('inspector.skillsValue', {
+        role: preparation.role ?? '-',
+        skills: [...(preparation.skills?.mandatory ?? []), ...(preparation.skills?.selected ?? [])].join(', ') || '-',
+        revision: preparation.contextRevision ?? '-',
+      }),
+    });
+  }
+  let decisions = routingDecisions(plain);
+  if (decisions.length) {
+    rows.push({
+      key: 'routingDecisions',
+      label: tPortal('inspector.routingDecisions'),
+      value: decisions.map(item => [
+        item.stage,
+        item.model,
+        item.tier,
+        item.readOnly ? tPortal('inspector.readOnly') : '',
+        item.reason,
+      ].filter(Boolean).join(' · ')).join('\n'),
+    });
+  }
+  if (card.waiting?.waitClass) {
+    rows.push({
+      key: 'waitClass',
+      label: tPortal('inspector.waitClassLabel'),
+      value: tPortal(`inspector.waitClass.${card.waiting.waitClass}`),
+    });
+  }
+  if (audit) {
+    rows.push({
+      key: 'independentAudit',
+      label: tPortal('inspector.independentAudit'),
+      value: tPortal('inspector.independentAuditValue', {
+        status: tPortal(`inspector.auditStatus.${audit.status}`),
+        reviewer: audit.reviewer ?? '-',
+        attempts: audit.attempts ?? 1,
+        artifacts: audit.artifactRevision ?? '-',
+      }),
+      kind: audit.status === 'approved' ? 'state' : 'warning',
+    });
+  }
+  let handoff = plain.metadata?.handoff ?? null;
+  if (handoff) {
+    rows.push({
+      key: 'handoff',
+      label: tPortal('inspector.handoff'),
+      value: tPortal('inspector.handoffValue', {
+        from: handoff.from ?? '-',
+        to: handoff.to,
+        phase: tPortal(`inspector.handoffPhase.${handoff.phase}`),
+      }),
+      kind: handoff.phase === 'stopping' ? 'warning' : 'state',
+    });
+  }
+  return rows;
+}
