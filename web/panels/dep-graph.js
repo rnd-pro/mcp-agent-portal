@@ -60,6 +60,7 @@ import { persistUiValue, readUiValue } from '../common/ui-state.js';
 
 import PCB_CSS from './dep-graph.css.js';
 import DEP_GRAPH_TEMPLATE from './dep-graph-template.js';
+import { getGraphInfoText } from './dep-graph-text.js';
 
 // Automatic structured fits keep node labels readable (about 9px at the default node font):
 // a graph larger than the panel opens at its top-left and stays pannable. FIT shows everything.
@@ -125,6 +126,9 @@ export class DepGraph extends Symbiote {
 
     this._canvas = this.querySelector('node-canvas');
     this._pgCanvasGraph = this.querySelector('canvas-graph');
+    this._pgCanvasGraph.$ = {
+      infoText: getGraphInfoText(),
+    };
 
     // Toolbar handlers
     this.querySelector('[data-action="fit"]').addEventListener('click', () => {
