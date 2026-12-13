@@ -159,4 +159,24 @@ describe('workflow card telemetry helpers', () => {
     assert.equal(formatStatusLabel(''), '');
     assert.equal(formatStatusLabel(null), '');
   });
+
+  it('shows a paused run as suspending until its safe checkpoint, then suspended, whatever the lease says', () => {
+    let lease = { leaseExpiresAt: new Date(Date.now() + 60_000).toISOString() };
+    let paused = (suspension) => ({
+      lifecycle: 'running',
+      lease,
+      runs: [
+        { status: 'completed', updatedAt: '2020-01-01T00:00:00.000Z' },
+        { status: 'paused', updatedAt: '2020-01-01T00:05:00.000Z', suspension },
+      ],
+    });
+    let suspending = paused({ requestedAt: 1 });
+    assert.equal(effectiveStatus(suspending), 'suspending');
+    assert.equal(isCardActive(suspending), true);
+    let suspended = paused({ requestedAt: 1, reachedAt: 2, sessionId: 'session-1' });
+    assert.equal(effectiveStatus(suspended), 'suspended');
+    assert.equal(isCardActive(suspended), false);
+    assert.equal(effectiveStatus(paused(null)), 'paused');
+    assert.equal(isCardActive(paused(null)), false);
+  });
 });

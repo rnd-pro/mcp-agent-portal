@@ -144,4 +144,20 @@ describe('deriveWorkflowWaiting (F2 unified waiting record)', () => {
       assert.ok(WORKFLOW_WAITING_REASONS.includes(w.reason), `reason ${w.reason} is known`);
     }
   });
+
+  it('reports a paused run as waiting for a resume by the owner, not as a run error', () => {
+    let paused = card({
+      lifecycle: 'running',
+      recoveryFlags: ['blocked'],
+      runs: [
+        { status: 'paused', updatedAt: 5, suspension: { requestedAt: 4, reachedAt: 5 } },
+      ],
+    });
+    let w = deriveWorkflowWaiting(paused, { now: 10 });
+    assert.equal(w.reason, 'paused');
+    assert.equal(w.owner, 'owner');
+    assert.equal(w.waitClass, 'owner');
+    assert.equal(w.since, 4);
+    assert.equal(deriveWorkflowWaiting(card({ recoveryFlags: ['blocked'] }), { now: 10 }).reason, 'run_error');
+  });
 });

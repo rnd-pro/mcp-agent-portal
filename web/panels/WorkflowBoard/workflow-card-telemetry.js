@@ -1,4 +1,5 @@
 import { tPortal } from '../../common/localization.js';
+import { runPauseState } from '../../../src/iso/workflow-card-facts.js';
 
 function asText(value, fallback = '') {
   let out = String(value ?? '').trim();
@@ -51,7 +52,11 @@ function leaseIsLive(card = null) {
 // A card is active when its newest run reports an active status, OR it holds an unexpired lease (a run
 // is in flight regardless of the status token), OR its lifecycle is mid-execution. `queued` is excluded:
 // a queued card is waiting in line, not working, so it gets a status label but no spinner.
+// A paused run that reached its safe checkpoint is not working, whatever its card's lease and lifecycle say;
+// one still running to its checkpoint is.
 export function isCardActive(card = null) {
+  let pause = runPauseState(latestRun(card));
+  if (pause) return pause === 'suspending';
   if (ACTIVE_RUN_STATUSES.has(asText(latestRun(card)?.status).toLowerCase())) return true;
   if (leaseIsLive(card)) return true;
   let lifecycle = cardLifecycle(card);
@@ -64,11 +69,13 @@ export function isCardActive(card = null) {
 // "Completed" run sitting in Ready awaiting rework reads as nonsense). Returns '' when the column says
 // it all, so no chip is drawn.
 export function effectiveStatus(card = null) {
+  let pause = runPauseState(latestRun(card));
+  if (pause) return pause;
   if (isCardActive(card)) return 'running';
   return cardLifecycle(card) === 'queued' ? 'queued' : '';
 }
 
-// Status tokens the UI itself produces (effectiveStatus: running/queued) carry curated translations
+// Status tokens the UI itself produces (effectiveStatus: running/queued/suspending/suspended/paused) carry curated translations
 // under portal.workflow.status.*; any other token falls back to the prettified identifier so raw
 // run-status vocabulary (data) is surfaced verbatim.
 export function formatStatusLabel(value) {

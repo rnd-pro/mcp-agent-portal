@@ -940,6 +940,12 @@ export const PORTAL_LOCALE_MESSAGES = Object.freeze({
     'portal.workflow.load.quotaUnknown': 'Quota unknown',
     'portal.workflow.load.quotaTitle': '{provider} {window} window, status {status}, as the CLI reported it at {time}; a new window is unknown until its first call',
     'portal.workflow.load.quotaUnknownTitle': 'The CLI reports the subscription quota only with a run; no report yet',
+    // Paused and suspended runs.
+    'portal.workflow.status.suspending': 'Suspending',
+    'portal.workflow.status.suspended': 'Suspended',
+    'portal.workflow.status.paused': 'Paused',
+    'portal.workflow.waiting.paused': 'Paused, waits for a resume',
+    'portal.inspector.waitClass.owner': 'owner',
   },
   ru: {
     'portal.topbar.workspaceNotSelected': 'Рабочая область не выбрана',
@@ -1882,6 +1888,12 @@ export const PORTAL_LOCALE_MESSAGES = Object.freeze({
     'portal.workflow.load.quotaUnknown': 'Квота неизвестна',
     'portal.workflow.load.quotaTitle': '{provider}, окно {window}, статус {status}, по отчёту CLI в {time}; новое окно неизвестно до первого вызова',
     'portal.workflow.load.quotaUnknownTitle': 'CLI сообщает квоту подписки только вместе с запуском; отчёта ещё нет',
+    // Paused and suspended runs.
+    'portal.workflow.status.suspending': 'Приостанавливается',
+    'portal.workflow.status.suspended': 'Приостановлено',
+    'portal.workflow.status.paused': 'На паузе',
+    'portal.workflow.waiting.paused': 'На паузе, ждёт возобновления',
+    'portal.inspector.waitClass.owner': 'владелец',
   },
   es: {
     'portal.topbar.workspaceNotSelected': 'Espacio de trabajo no seleccionado',
@@ -2824,5 +2836,11 @@ export const PORTAL_LOCALE_MESSAGES = Object.freeze({
     'portal.workflow.load.quotaUnknown': 'Cuota desconocida',
     'portal.workflow.load.quotaTitle': '{provider}, ventana {window}, estado {status}, según la CLI a las {time}; una ventana nueva es desconocida hasta su primera llamada',
     'portal.workflow.load.quotaUnknownTitle': 'La CLI informa la cuota de la suscripción solo con una ejecución; aún no hay informe',
+    // Paused and suspended runs.
+    'portal.workflow.status.suspending': 'Suspendiéndose',
+    'portal.workflow.status.suspended': 'Suspendida',
+    'portal.workflow.status.paused': 'En pausa',
+    'portal.workflow.waiting.paused': 'En pausa, espera reanudación',
+    'portal.inspector.waitClass.owner': 'propietario',
   },
 });
