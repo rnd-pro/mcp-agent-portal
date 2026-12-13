@@ -16,4 +16,11 @@ export function getWorkflowBoardSelection() {
   return currentSelection;
 }
 
+// The inspector asks the board to select a related card (parent, child, dependency).
+export function requestWorkflowCardSelection(cardId = '') {
+  selectionEvents.dispatchEvent(new CustomEvent('workflow-card-select-request', {
+    detail: { cardId },
+  }));
+}
+
 export { selectionEvents };

@@ -30,6 +30,10 @@ export default html`
       </div>
     </section>
     <div class="wci-held" ref="heldNotice" hidden></div>
+    <section class="wci-section" ref="executionSection" hidden>
+      <div class="wci-section-label" ref="lblExecution"></div>
+      <dl class="wci-facts" ref="executionFacts"></dl>
+    </section>
     <section class="wci-section wci-audit-section" ref="auditSection" hidden>
       <div class="wci-section-label" ref="lblAudit"></div>
       <div class="wci-audit-verdict">

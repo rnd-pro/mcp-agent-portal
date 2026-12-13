@@ -15,6 +15,8 @@ process.env.PORTAL_STATE_DIR = testStateDir;
 process.env.PORTAL_STATE_PATH = path.join(testStateDir, 'agent-portal-state.json');
 process.env.PORTAL_WAL_PATH = path.join(testStateDir, 'agent-portal.wal');
 process.env.PORTAL_CONFIG_PATH = path.join(testStateDir, 'agent-portal.json');
+// The registry lists only enabled providers; enable every built-in one for the metadata checks.
+process.env.AGENT_POOL_PROVIDERS = 'claude,antigravity,codex,kimi,opencode';
 process.env.PORTAL_CHATS_DIR = path.join(testStateDir, 'agent-portal-chats');
 
 after(() => {
@@ -62,6 +64,23 @@ describe('adapters-registry', () => {
     assert.ok(types.includes('pool'), 'should include pool');
     assert.ok(metadata, 'should return metadata');
     assert.equal(types.length, 6, 'should have exactly 6 adapter types in metadata');
+    assert.deepEqual(metadata._providers.enabled, ['claude', 'antigravity', 'codex', 'kimi', 'opencode']);
+  });
+
+  it('does not offer providers the enabled-provider policy disables', async (t) => {
+    let { listAdapterTypes } = await import('../../src/node/adapters/index.js');
+    let previous = process.env.AGENT_POOL_PROVIDERS;
+    t.after(() => {
+      process.env.AGENT_POOL_PROVIDERS = previous;
+    });
+    process.env.AGENT_POOL_PROVIDERS = 'claude';
+
+    let { types, metadata } = listAdapterTypes();
+    assert.deepEqual(types, ['pool', 'claude']);
+    assert.deepEqual(metadata._providers, {
+      enabled: ['claude'],
+      default: 'claude',
+    });
   });
 
   it('exposes DeepSeek models for OpenCode provider selection only', async () => {

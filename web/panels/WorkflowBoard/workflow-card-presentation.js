@@ -3,12 +3,18 @@ import { checkPassed } from '../../../src/iso/workflow-board.js';
 import {
   latestRun,
   formatDuration,
-  formatTokens,
   relativeTime,
   effectiveStatus,
   isCardActive,
   formatStatusLabel,
 } from './workflow-card-telemetry.js';
+import {
+  childrenChip,
+  modelChip,
+  refusalChip,
+  tokensChip,
+  waitingChip,
+} from './workflow-card-overview.js';
 
 // Pure presentation mapping shared by the board cards, the column headers, and the card inspector.
 // One separated status taxonomy (the sn-kanban-board chip contract, final vocabulary):
@@ -171,9 +177,10 @@ export function auditVerdictChip(card = {}) {
   return null;
 }
 
-// The meta row: quiet identity/telemetry (tracker task, resource group, project, card kind) plus the one loud
-// exception — an attention-priority chip. Long-form content stays in the inspector.
-export function cardMetaChips(card = {}) {
+// The meta row: quiet identity/telemetry (tracker task, resource group, project in the all-projects view,
+// routed model, child cards, card kind) plus the one loud exception — an attention-priority chip.
+// Long-form content stays in the inspector.
+export function cardMetaChips(card = {}, { showProject = true } = {}) {
   let group = asText(card.resourceGroup ?? card.raw?.resourceGroup);
   let trackerTaskId = asText((card.metadata ?? card.raw?.metadata)?.tracker?.taskId);
   return [
@@ -189,19 +196,27 @@ export function cardMetaChips(card = {}) {
       kind: '',
       title: tPortal('workflow.card.groupTitle', { group }),
     } : null,
-    card.projectId ? { label: card.projectId, kind: '' } : null,
-    card.kind ? { label: card.kind, kind: '' } : null,
+    showProject && card.projectId ? {
+      label: card.projectId,
+      icon: 'folder',
+      kind: '',
+      title: tPortal('workflow.card.projectTitle', { projectId: card.projectId }),
+    } : null,
+    modelChip(card),
+    childrenChip(card),
+    card.kind && card.kind !== 'work-item' ? { label: card.kind, kind: '' } : null,
     priorityChip(card.priority),
   ].filter(Boolean);
 }
 
-// Priority-ordered footer candidates: execution state first (what's happening now), then lock/unlock,
-// audit verdict, identity, quiet telemetry, then flags. The caller applies its chip budget + overflow.
+// Priority-ordered footer candidates: execution state first (running, or why the card waits), a routing
+// refusal, then lock/unlock, audit verdict, the stage role, quiet telemetry, then flags. The caller
+// applies its chip budget + overflow.
 export function cardFooterChips(card = {}, { blockedBy = 0, unlocks = 0, agentChip = null } = {}) {
   let liveStatus = effectiveStatus(card);
   let run = latestRun(card);
   let duration = formatDuration(run);
-  let tokens = formatTokens(run?.tokens);
+  let stateChip = liveStatus === 'running' ? null : waitingChip(card);
   let auditChip = auditVerdictChip(card);
   let flagChips = (Array.isArray(card.flags) ? card.flags : [])
     .filter(flag => !(auditChip && flag === 'needs_audit'))
@@ -209,13 +224,14 @@ export function cardFooterChips(card = {}, { blockedBy = 0, unlocks = 0, agentCh
     .map(flag => ({ label: flagLabel(flag), kind: flagChipKind(flag) }));
 
   return [
-    liveStatus ? { label: formatStatusLabel(liveStatus), kind: 'state' } : null,
-    blockedBy ? { label: String(blockedBy), icon: 'lock', kind: 'dep-blocked', title: tPortal('workflow.card.blockedByTitle', { count: blockedBy }) } : null,
+    stateChip ?? (liveStatus ? { label: formatStatusLabel(liveStatus), kind: 'state' } : null),
+    refusalChip(card),
+    blockedBy && stateChip?.kind !== 'dep-blocked' ? { label: String(blockedBy), icon: 'lock', kind: 'dep-blocked', title: tPortal('workflow.card.blockedByTitle', { count: blockedBy }) } : null,
     auditChip,
     unlocks ? { label: String(unlocks), icon: 'lock_open', kind: 'dep-unlocks', title: tPortal('workflow.card.unlocksTitle', { count: unlocks }) } : null,
     agentChip,
+    tokensChip(card),
     duration ? { label: duration, icon: 'schedule', kind: '' } : null,
-    tokens ? { label: tPortal('workflow.card.tokens', { tokens }), icon: 'toll', kind: '' } : null,
     ...flagChips,
   ].filter(Boolean);
 }

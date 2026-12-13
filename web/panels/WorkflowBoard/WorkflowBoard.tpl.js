@@ -11,6 +11,7 @@ export default html`
       <sn-badge process-inner-html="false" ref="modeBadge" variant="info">{{modeLabel}}</sn-badge>
       <span ref="scopeLabel">{{scopeLabel}}</span>
       <span class="wb-board-readout" ref="boardReadout"></span>
+      <span class="wb-load" ref="loadStrip" role="status"></span>
       <sn-badge ref="trackerBadge" hidden></sn-badge>
     </div>
     <div class="wb-control-actions">

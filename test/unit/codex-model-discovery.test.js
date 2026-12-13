@@ -273,7 +273,14 @@ describe('Codex model discovery', () => {
     assert.ok(payload.defaultModels);
   });
 
-  it('awaits cold Codex discovery before returning adapter metadata', async () => {
+  it('awaits cold Codex discovery before returning adapter metadata', async (t) => {
+    // Codex is disabled by default; the adapter metadata offers it only when enabled.
+    let enabledProviders = process.env.AGENT_POOL_PROVIDERS;
+    t.after(() => {
+      if (enabledProviders === undefined) delete process.env.AGENT_POOL_PROVIDERS;
+      else process.env.AGENT_POOL_PROVIDERS = enabledProviders;
+    });
+    process.env.AGENT_POOL_PROVIDERS = 'claude,codex';
     mock.restoreAll();
     mock.method(childProcess, 'spawn', () => mockProcess((request, processHandle) => {
       if (request.method === 'initialize') {

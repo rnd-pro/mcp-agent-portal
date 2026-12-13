@@ -224,7 +224,6 @@ seed_column: backlog
       assert.deepEqual(board.projection.cards.map(card => card.id), [
         created.card.id,
         'card-route-child',
-        'runtime-task-route-orphan',
       ]);
       assert.deepEqual(
         board.projection.cards.find(card => card.id === created.card.id).childCardIds,
@@ -234,8 +233,7 @@ seed_column: backlog
         board.projection.cards.some(card => card.id === 'work-item-route-seed'),
         false,
       );
-      assert.equal(board.projection.cards.find(card => card.id === 'runtime-task-route-orphan').events.length, 1);
-      assert.equal(board.projection.cards.some(card => card.id === 'runtime-task-route-chat-only'), false);
+      assert.equal(board.projection.cards.some(card => card.kind === 'runtime-task'), false);
 
       let statusBoardRes = makeRes();
       await routes['GET /api/workflow-board'](

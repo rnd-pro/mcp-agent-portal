@@ -461,7 +461,7 @@ describe('workflow board model and service', () => {
       domain: 'backend',
       actor: 'test',
     });
-    // A standalone runtime task (not linked to any persisted card) synthesizes a runtime card.
+    // A standalone runtime task (not linked to any persisted card) is runtime state, not a board card.
     sg.commit([{
       op: 'set',
       path: 'tasks/task-rt-projection',
@@ -472,11 +472,14 @@ describe('workflow board model and service', () => {
 
     assert.equal(projection.schema, 'workflow-board-projection/v2');
 
-    // Board-level queue + telemetry: frozen shape, dependency-derived counts are real, rest are placeholders.
+    // Board-level queue + telemetry: the admission queue summary of the scope (empty here) and the
+    // dependency-derived counts; admission counters are placeholders.
     assert.deepEqual(projection.queue, {
       depth: 0,
       oldestEnqueuedAt: null,
       perGroupDepth: {},
+      waiting: {},
+      waitingCount: 0,
       blockedOnDependencyCount: 1,
     });
     assert.deepEqual(projection.telemetry, {
@@ -508,18 +511,8 @@ describe('workflow board model and service', () => {
     assert.equal(blockedCard.lifecycle, 'blocked');
     assert.equal(blockedCard.dependsOn[0].cardId, 'card-upstream');
 
-    // Runtime-synthesized cards carry the frozen v2 fields with safe defaults.
-    let runtimeCard = projection.cards.find(card => card.id.startsWith('runtime-'));
-    assert.ok(runtimeCard, 'expected a runtime-synthesized card');
-    assert.equal(runtimeCard.lifecycle, 'idle');
-    assert.deepEqual(runtimeCard.dependsOn, []);
-    assert.deepEqual(runtimeCard.queue, {
-      enqueuedAt: null,
-      queueEpoch: null,
-      admissionId: null,
-      priority: null,
-      position: null,
-    });
+    assert.equal(projection.cards.some(card => card.id.startsWith('runtime-')), false);
+    assert.equal(projection.cards.length, 2);
   });
 
   it('blocks failed gates and optimistic version mismatches before accepting transitions', () => {
@@ -1419,7 +1412,7 @@ links:
     assert.equal(service.getCard(seeded.id).columnId, 'quality-audit');
   });
 
-  it('projects unlinked workflow runtime tasks with history without promoting chat runs', () => {
+  it('keeps runtime tasks off the board: no cards for unlinked workflow tasks or chat runs', () => {
     let linked = service.createOrUpdateCard({
       title: 'Linked runtime card',
       projectId: 'agent-portal',
@@ -1463,22 +1456,14 @@ links:
     }, 'test');
 
     let projection = service.getBoardProjection();
-    let runtimeCard = projection.cards.find(card => card.id === 'runtime-task-orphan');
 
-    assert.ok(runtimeCard);
-    assert.equal(runtimeCard.kind, 'runtime-task');
-    assert.equal(runtimeCard.columnId, 'in-progress');
-    assert.equal(runtimeCard.metadata.runtimeOnly, true);
-    assert.equal(runtimeCard.metadata.workflowCardId, 'missing-work-item');
-    assert.deepEqual(runtimeCard.entityRefs.taskIds, ['task-orphan']);
-    assert.equal(runtimeCard.events.length, 2);
-    assert.equal(projection.cards.some(card => card.id === 'runtime-task-linked'), false);
-    assert.equal(projection.cards.some(card => card.id === 'runtime-chat-only-run'), false);
+    assert.deepEqual(projection.cards.map(card => card.id), [linked.card.id]);
+    assert.equal(projection.cards.some(card => card.kind === 'runtime-task'), false);
     assert.equal(
       projection.cards.find(card => card.id === linked.card.id).events[0].status,
       'accepted',
     );
-    assert.equal(projection.columns.find(column => column.id === 'in-progress').cards.some(card => card.id === runtimeCard.id), true);
+    assert.equal(projection.columns.flatMap(column => column.cards).length, 1);
   });
 
   it('orchestrates eligible work items with leases, chat links, and idempotent runs', async () => {

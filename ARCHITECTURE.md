@@ -186,6 +186,10 @@ Each project has one durable orchestrator chat and Claude session (`src/node/pro
 
 Agent Pool enforces the stage boundary inside Claude Code runs (`packages/agent-pool-mcp/src/runner/claude-run-guard.js`, per-run flags only): orchestrate and scope runs lose the editing tools, and a PreToolUse hook refuses writes and non-read-only shell commands, also inside native sub-agents. Native sub-agents stay available, forced onto the routing policy's `nativeSubagents` model with a concurrency limit and host admission per start, and their usage and guard refusals are recorded on the run. A column's `automation.skills` adds Team Memory skills to the role context of its runs (`stage_skills`).
 
+### Workflow Kanban
+
+One board component (`web/panels/WorkflowBoard/`) and one data source (`GET /api/workflow-board`, the board projection) serve two views in the existing tabs: Home shows all projects, a project tab shows the same projection filtered by project. Facts are derived once per card in `src/iso/workflow-board-overview.js` and shared by the server and the web board: the routed model and stage role of the newest run, tokens over all runs with the sub-agents' share, routing refusals (failures, listed apart from waits), the project orchestrator session, and the admission queue. A card face shows its waiting reason (`capacity` with Agent Pool's cause such as `host_cpu` or `orchestrator_busy`, `dependency`, `human`), a refusal, the role, model, tokens, child cards and a link to its chat; the inspector adds the hierarchy (project orchestrator chat, parent, children), dependencies, queue place and the per-run passes. The board header shows the queue and the host load Agent Pool admission reads, refreshed with the board (no extra polling). Only work items are cards: runtime tasks and decomposition join barriers are internal records, not board cards.
+
 ## Three Operating Modes
 
 ```

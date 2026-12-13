@@ -14,6 +14,7 @@ import { getStateGraph } from '../state-graph.js';
 import { listGroups } from '../../../packages/agent-pool-mcp/src/tools/groups.js';
 import { getSkillsRoot, getTeamMemoryRoot } from '../../../packages/agent-pool-mcp/src/runtime/paths.js';
 import { modelPoolModels } from '../../../packages/agent-pool-mcp/src/runner/model-pool-provider.js';
+import { isProviderEnabled, readProviderSettings } from '../../../packages/agent-pool-mcp/src/runner/provider-policy.js';
 import { execFile } from 'node:child_process';
 import { join, resolve } from 'node:path';
 import { loadAgents, getAgentCatalog } from '../agents/agent-parser.js';
@@ -400,7 +401,7 @@ function buildAdapterMetadata() {
     groupOptions.push({ val: g.name, text: g.name, subtitle });
   }
 
-  return preferDefaultProvider({
+  return enabledProvidersOnly(preferDefaultProvider({
     pool: {
       name: 'Agent Pool',
       parameters: [
@@ -460,7 +461,26 @@ function buildAdapterMetadata() {
       groups: rgPrefs.groups,
       configUrl: '/#resource-groups',
     },
-  });
+  }));
+}
+
+/**
+ * Only enabled providers are offered (provider-policy.js): a disabled one would be refused on send, so
+ * the composer never lists it. `_providers` tells the UI which are enabled and which is the default.
+ * @param {Record<string, any>} metadata
+ * @returns {Record<string, any>}
+ */
+function enabledProvidersOnly(metadata) {
+  let settings = readProviderSettings();
+  let offered = Object.fromEntries(Object.entries(metadata)
+    .filter(([key]) => key === 'pool' || key.startsWith('_') || isProviderEnabled(key, settings)));
+  return {
+    ...offered,
+    _providers: {
+      enabled: settings.enabled,
+      default: settings.default,
+    },
+  };
 }
 
 /**

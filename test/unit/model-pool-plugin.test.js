@@ -8,8 +8,9 @@ import path from 'node:path';
 let tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'model-pool-plugin-'));
 process.env.PORTAL_CONFIG_PATH = path.join(tmpDir, 'agent-portal.json');
 process.env.PORTAL_STATE_DIR = path.join(tmpDir, 'state');
-// Plugin adapter types are providers too: the model-pool adapter runs only when enabled.
-process.env.AGENT_POOL_PROVIDERS = 'claude,model-pool';
+// Plugin adapter types are providers too: the model-pool adapter runs only when enabled. Its models are
+// offered in the composer through the opencode entry, which is listed only when opencode is enabled.
+process.env.AGENT_POOL_PROVIDERS = 'claude,model-pool,opencode';
 
 const TOKEN_ENV = 'MPG_TEST_PLUGIN_TOKEN';
 const TOKEN = 'plugin-test-token-value';

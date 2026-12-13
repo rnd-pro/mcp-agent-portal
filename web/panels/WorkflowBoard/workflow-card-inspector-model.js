@@ -71,6 +71,8 @@ export function createInspectorRunsModel(card = {}, options = {}) {
       normalizeText(run.completedAt),
       run.tokens ?? null,
       normalizeText(run.chatId),
+      normalizeText(run.routing?.model),
+      Boolean(run.routing?.refused),
     ])),
   };
 }

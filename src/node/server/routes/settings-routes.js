@@ -14,6 +14,7 @@ import { json, parseBody } from './http.js';
 import { validateProjectsRoot } from './project-root-routes.js';
 import { createClaudeDirectEnv } from '../../../../packages/agent-pool-mcp/src/runner/provider-config.js';
 import { modelPoolModels } from '../../../../packages/agent-pool-mcp/src/runner/model-pool-provider.js';
+import { readProviderSettings } from '../../../../packages/agent-pool-mcp/src/runner/provider-policy.js';
 
 const PROVIDER_ID_RE = /^[a-z0-9][a-z0-9._-]*$/i;
 const CLAUDE_DIRECT_IGNORED_ENV_KEYS = [
@@ -260,6 +261,7 @@ export function createSettingsRoutes(ctx = {}) {
         codexDiscovery: getCodexDiscoveryStatus(),
         defaultModels: getDefaultProviderModels(),
         providerAuth: providerAuthStatusReader(),
+        providers: readProviderSettings(),
       });
     },
 
@@ -329,6 +331,7 @@ export function createSettingsRoutes(ctx = {}) {
         errors,
         defaultModels: getDefaultProviderModels(),
         providerAuth: providerAuthStatusReader(),
+        providers: readProviderSettings(),
       });
     },
   };

@@ -25,6 +25,11 @@ import {
   createInspectorRunsModel,
 } from './workflow-card-inspector-model.js';
 import { createInspectorDecisionModel } from './workflow-card-inspector-decision.js';
+import {
+  createInspectorExecutionModel,
+  renderInspectorExecution,
+} from './workflow-card-inspector-execution.js';
+import { requestWorkflowCardSelection } from './workflow-board-selection.js';
 import { replyToCard, fetchWorkflowCardDetail } from '../../services/workflow-board.js';
 import { checkPassed } from '../../../src/iso/workflow-board.js';
 
@@ -135,6 +140,7 @@ export class WorkflowCardInspector extends Symbiote {
     this.ref.lblRuns.textContent = tPortal('inspector.runs');
     this.ref.lblHistory.textContent = tPortal('inspector.history');
     this.ref.lblBody.textContent = tPortal('inspector.details');
+    this.ref.lblExecution.textContent = tPortal('inspector.execution');
     this.ref.empty.textContent = tPortal('inspector.empty');
     this.ref.chatBtn.textContent = tPortal('inspector.openChat');
     this.ref.lblDecision.textContent = tPortal('inspector.decision');
@@ -245,6 +251,7 @@ export class WorkflowCardInspector extends Symbiote {
     this.ref.mTokens.textContent = formatTokens(run?.tokens) || '—';
 
     this.#renderResolution(card);
+    this.#renderExecution(card, board, sameCard);
     this.#renderAudit(card, board);
     this.#renderDecision(card, sameCard);
     this.#renderRuns(card, sameCard);
@@ -497,6 +504,18 @@ export class WorkflowCardInspector extends Symbiote {
     return '';
   }
 
+  #renderExecution(card, board, sameCard = false) {
+    let rows = createInspectorExecutionModel(card, board);
+    let signature = JSON.stringify(rows);
+    if (sameCard && this._sig?.execution === signature) return;
+    if (this._sig) this._sig.execution = signature;
+    this.ref.executionSection.hidden = rows.length === 0;
+    renderInspectorExecution(this.ref.executionFacts, rows, {
+      onOpenChat: openChat,
+      onSelectCard: requestWorkflowCardSelection,
+    });
+  }
+
   #renderRuns(card, sameCard = false) {
     let model = createInspectorRunsModel(card);
     if (sameCard && this._sig?.runs === model.signature) return;
@@ -529,7 +548,8 @@ export class WorkflowCardInspector extends Symbiote {
       let meta = document.createElement('span');
       meta.className = 'wci-run-meta';
       let tokens = formatTokens(run.tokens);
-      meta.textContent = [text(run.status), formatDuration(run), tokens ? tPortal('workflow.card.tokens', { tokens }) : '']
+      let status = run.routing?.refused ? tPortal('inspector.refused') : text(run.status);
+      meta.textContent = [status, text(run.routing?.model), formatDuration(run), tokens ? tPortal('workflow.card.tokens', { tokens }) : '']
         .filter(Boolean)
         .join(' · ');
 

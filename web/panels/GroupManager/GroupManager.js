@@ -1,5 +1,6 @@
 import { Symbiote } from '@symbiotejs/symbiote';
 import { mcpCall } from '../../common/mcp-call.js';
+import { offeredProviders } from '../../common/enabled-providers.js';
 import template from './GroupManager.tpl.js';
 import { buildHash, getRoute, parseQuery, sharedUiStyles as cssShared } from 'symbiote-ui/ui';
 import 'symbiote-ui/board';
@@ -91,6 +92,7 @@ export class GroupManager extends Symbiote {
       if (typeof groups === 'string') {
         try { groups = JSON.parse(groups); } catch { groups = []; }
       }
+      this._providers = offeredProviders(PROVIDERS, modelsInfo.providers);
       this._modelsByProvider = modelsInfo.userModels || {};
       this._defaultModelsByProvider = modelsInfo.defaultModels || {};
       this._codexModelsMetadata = modelsInfo.codexModels || [];
@@ -291,22 +293,25 @@ export class GroupManager extends Symbiote {
       ...profiles.map((profile, index) => this._renderProfile(group, profile, index)),
     );
 
+    let providers = this._providers ?? PROVIDERS;
+    let addProvider = providers.includes(provider) ? provider : providers[0] || provider;
+    let addModels = addProvider === provider ? models : this._modelsFor(addProvider);
     let addProfile = makeElement('div', 'gm-add-profile');
-    addProfile.dataset.provider = provider;
+    addProfile.dataset.provider = addProvider;
     let providerSelect = document.createElement('select');
     providerSelect.dataset.addProvider = group.name;
-    providerSelect.replaceChildren(...PROVIDERS.map(p => makeOption(p, p === provider)));
+    providerSelect.replaceChildren(...providers.map(p => makeOption(p, p === addProvider)));
 
     let modelSelect = document.createElement('select');
     modelSelect.dataset.addModel = group.name;
-    modelSelect.replaceChildren(...models.map(m => makeOption(m)));
+    modelSelect.replaceChildren(...addModels.map(m => makeOption(m)));
 
-    let activeModel = models[0] || 'default';
+    let activeModel = addModels[0] || 'default';
 
     let reasoningSelect = document.createElement('select');
     reasoningSelect.dataset.addReasoning = group.name;
     reasoningSelect.title = 'Provider reasoning effort';
-    let reasoningLevels = modelReasoningEfforts(provider, activeModel, this._codexModelsMetadata);
+    let reasoningLevels = modelReasoningEfforts(addProvider, activeModel, this._codexModelsMetadata);
     reasoningSelect.replaceChildren(...reasoningLevels.map(level => makeOption(level)));
     reasoningSelect.hidden = reasoningLevels.length === 0;
     reasoningSelect.disabled = reasoningLevels.length === 0;
@@ -314,7 +319,7 @@ export class GroupManager extends Symbiote {
     let serviceTierSelect = document.createElement('select');
     serviceTierSelect.dataset.addServiceTier = group.name;
     serviceTierSelect.title = 'Service tier';
-    let serviceTiers = modelServiceTiers(provider, activeModel, this._codexModelsMetadata);
+    let serviceTiers = modelServiceTiers(addProvider, activeModel, this._codexModelsMetadata);
     serviceTierSelect.replaceChildren(...serviceTiers.map(tier => makeOption(tier)));
     serviceTierSelect.hidden = serviceTiers.length === 0;
     serviceTierSelect.disabled = serviceTiers.length === 0;
@@ -448,7 +453,7 @@ export class GroupManager extends Symbiote {
 
         if (serviceTierEl) {
           let previousServiceTier = serviceTierEl.value;
-          let serviceTiers = modelServiceTiers(provider, activeModel, this._codexModelsMetadata);
+          let serviceTiers = modelServiceTiers(addProvider, activeModel, this._codexModelsMetadata);
           serviceTierEl.replaceChildren(...serviceTiers.map(tier => makeOption(tier)));
           serviceTierEl.hidden = serviceTiers.length === 0;
           serviceTierEl.disabled = serviceTiers.length === 0;
@@ -586,7 +591,7 @@ export class GroupManager extends Symbiote {
     }
 
     if (serviceTierEl) {
-      let serviceTiers = modelServiceTiers(provider, activeModel, this._codexModelsMetadata);
+      let serviceTiers = modelServiceTiers(addProvider, activeModel, this._codexModelsMetadata);
       serviceTierEl.replaceChildren(...serviceTiers.map(tier => makeOption(tier)));
       serviceTierEl.hidden = serviceTiers.length === 0;
       serviceTierEl.disabled = serviceTiers.length === 0;

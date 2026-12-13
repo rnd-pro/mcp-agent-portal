@@ -220,7 +220,8 @@ const CAPACITY_WAIT_LIFECYCLES = [
 /**
  * Fold a card's durable waiting state into one
  * `{schema, reason, since, dueAt, owner, wakeOn, wake}` record, or null when the card is not
- * waiting. Pure and defensive — never throws on a partial card.
+ * waiting. A capacity wait also carries Agent Pool's refusal `cause` (host_cpu, orchestrator_busy, ...),
+ * its `attempts` and `message`. Pure and defensive — never throws on a partial card.
  * @param {object} card
  * @param {{ now?: number, inHumanLane?: boolean, isTerminal?: boolean, hasActiveRun?: boolean, maxBlockedAgeMs?: number, capacityWait?: object|null }} [opts]
  *   inHumanLane: the card rests in the board's await_human column (resolved by the caller, which sees
@@ -267,7 +268,13 @@ export function deriveWorkflowWaiting(card = {}, opts = {}) {
   // 3. Host capacity — queued, and Agent Pool has not admitted it yet; the admission drain retries.
   let capacityWait = objectOrEmpty(opts.capacityWait);
   if (capacityWait.reason && CAPACITY_WAIT_LIFECYCLES.includes(normalizeWorkflowLifecycle(card.lifecycle))) {
-    return waitingRecord('capacity', capacityWait.since, capacityWait.retryAt, 'host', 'capacity', wake);
+    let owner = capacityWait.reason === 'orchestrator_busy' ? 'orchestrator' : 'host';
+    return {
+      ...waitingRecord('capacity', capacityWait.since, capacityWait.retryAt, owner, 'capacity', wake),
+      cause: capacityWait.reason,
+      attempts: Number.isFinite(Number(capacityWait.attempts)) ? Number(capacityWait.attempts) : null,
+      message: typeof capacityWait.message === 'string' ? capacityWait.message : null,
+    };
   }
 
   // 4. Machine backoff — a live escalation the daemon re-engages on its retry timer.
@@ -1074,7 +1081,7 @@ export function normalizeWorkflowUsage(value) {
 /** Complexity levels the model routing policy reads (Agent Pool src/runner/model-routing.js). */
 export const WORKFLOW_COMPLEXITY_LEVELS = ['low', 'normal', 'high'];
 
-const WORKFLOW_ROUTING_TEXT_FIELDS = ['provider', 'model', 'tier', 'stage', 'role', 'complexity', 'source', 'reason', 'kind', 'subagentModel'];
+const WORKFLOW_ROUTING_TEXT_FIELDS = ['provider', 'model', 'tier', 'stage', 'role', 'complexity', 'source', 'reason', 'message', 'kind', 'subagentModel'];
 
 /**
  * The model routing decision recorded on a run: what ran (or was refused) and why. Null when absent.

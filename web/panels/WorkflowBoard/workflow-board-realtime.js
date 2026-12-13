@@ -104,7 +104,7 @@ function boardCardMissingFromCollection(value, board = {}, scope = {}) {
   let collectionIds = new Set(collectionValues(value).map(item => normalizeText(item?.id)).filter(Boolean));
   for (let card of asArray(board.cards)) {
     let id = normalizeText(card?.id);
-    if (!id || card.metadata?.runtimeOnly || card.raw?.metadata?.runtimeOnly) continue;
+    if (!id) continue;
     if (!scopeAllowsEntity(card, scope)) continue;
     if (!collectionIds.has(id)) return true;
   }

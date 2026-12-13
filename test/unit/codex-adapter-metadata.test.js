@@ -8,6 +8,8 @@ import path from 'node:path';
 
 let stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-adapter-metadata-'));
 process.env.PORTAL_STATE_DIR = stateDir;
+// Codex is disabled by default; these checks need its adapter metadata offered.
+process.env.AGENT_POOL_PROVIDERS = 'claude,codex';
 process.env.PORTAL_STATE_PATH = path.join(stateDir, 'state.json');
 process.env.PORTAL_WAL_PATH = path.join(stateDir, 'state.wal');
 process.env.PORTAL_CONFIG_PATH = path.join(stateDir, 'config.json');

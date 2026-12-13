@@ -26,7 +26,8 @@ import {
 import { fetchAgentCatalog, agentCatalogSnapshot } from '../../services/agent-catalog.js';
 import template from './WorkflowBoard.tpl.js';
 import cssLocal from './WorkflowBoard.css.js';
-import { setWorkflowBoardSelection } from './workflow-board-selection.js';
+import { selectionEvents, setWorkflowBoardSelection } from './workflow-board-selection.js';
+import { boardLoadChips } from './workflow-card-overview.js';
 import { watchTrackerQueue } from './workflow-board-tracker.js';
 import { openChat } from '../../common/open-chat.js';
 import { tPortal } from '../../common/localization.js';
@@ -136,14 +137,6 @@ function makeChip(text, kind = '', options = {}) {
   return chip;
 }
 
-function isRuntimeOnlyCard(card = {}) {
-  return Boolean(
-    card.metadata?.runtimeOnly
-    || card.raw?.metadata?.runtimeOnly
-    || card.kind === 'runtime-task'
-  );
-}
-
 function createButton(label, options = {}) {
   let button = document.createElement('sn-button');
   if (options.variant) button.setAttribute('variant', options.variant);
@@ -246,6 +239,7 @@ export class WorkflowBoard extends Symbiote {
   // One stable closure across setBoard calls — a fresh closure per render would read as a changed
   // renderer and force header rebuilds even when nothing changed.
   #renderColumnHeaderBound = (column) => this.#memoizedColumnHeader(column);
+  #selectRequestHandler = (event) => this.selectCard(event.detail?.cardId);
 
   initCallback() {
     this.#localizeChrome();
@@ -276,6 +270,7 @@ export class WorkflowBoard extends Symbiote {
     this.#subscribeRealtime();
     this.#startFallbackRefresh();
     this.#stopTrackerWatch = watchTrackerQueue(this.ref.trackerBadge);
+    selectionEvents.addEventListener('workflow-card-select-request', this.#selectRequestHandler);
     this.loadBoard();
   }
 
@@ -283,6 +278,7 @@ export class WorkflowBoard extends Symbiote {
     super.disconnectedCallback?.();
     this.#stopTrackerWatch?.();
     this.#stopTrackerWatch = null;
+    selectionEvents.removeEventListener('workflow-card-select-request', this.#selectRequestHandler);
     this.#abortController?.abort();
     this.#abortController = null;
     this.#statusAbortController?.abort();
@@ -487,6 +483,8 @@ export class WorkflowBoard extends Symbiote {
         blocked: Number.isFinite(Number(load.blockedCardCount)) ? Number(load.blockedCardCount) : this.#board.counters?.blocked,
         recovery: columns.reduce((sum, column) => sum + (Number(column.recoveryCount) || 0), 0),
       },
+      queue: load.queue ?? this.#board.queue,
+      systemLoad: projection.systemLoad ?? this.#board.systemLoad,
       raw: {
         ...(this.#board.raw || {}),
         statusProjection: projection,
@@ -837,9 +835,12 @@ export class WorkflowBoard extends Symbiote {
     let context = this.#getRenderContext();
     this.#ensureSelection(context);
     this.$.modeLabel = formatMode(board.mode);
+    let allProjects = !board.projectId && (!board.scope || board.scope === DEFAULT_SCOPE);
     this.$.scopeLabel = board.projectId
       ? tPortal('workflow.scope.project', { projectId: board.projectId })
-      : tPortal('workflow.scope.generic', { scope: formatLabel(board.scope) });
+      : allProjects
+        ? tPortal('workflow.scope.home')
+        : tPortal('workflow.scope.generic', { scope: formatLabel(board.scope) });
     this.ref.modeBadge.setAttribute('variant', BOARD_MODE_VARIANTS[board.mode] || 'info');
     this.#syncBoardAutomationControls();
     this.#renderBoardHistory();
@@ -925,6 +926,7 @@ export class WorkflowBoard extends Symbiote {
     this.$.scopeLabel = tPortal('workflow.scope.none');
     this.ref.boardView.setBoard({ columns: [] });
     this.ref.boardReadout.textContent = '';
+    this.ref.loadStrip.replaceChildren();
     this.#syncBoardAutomationControls();
     this.#renderBoardHistory();
     this.ref.emptyState.hidden = false;
@@ -1100,6 +1102,8 @@ export class WorkflowBoard extends Symbiote {
     this.ref.boardReadout.textContent = readoutText;
     this.ref.boardReadout.title = readoutText;
     this.ref.boardReadout.setAttribute('aria-label', readoutText);
+    this.ref.loadStrip.replaceChildren(...boardLoadChips(this.#board?.queue, this.#board?.systemLoad)
+      .map(chip => makeChip(chip.label, chip.kind, chip)));
   }
 
   #renderBoardHistory() {
@@ -1143,7 +1147,7 @@ export class WorkflowBoard extends Symbiote {
         automation: column.automation,
         boardMode: this.#board?.mode || '',
         headerRevision: this.#columnHeaderRevision,
-        cards: column.cards.map(card => this.#toKanbanCard(card, downstream)),
+        cards: column.cards.map(card => this.#toKanbanCard(card, downstream, !this.#board?.projectId)),
       })),
     }, {
       renderColumnHeader: this.#renderColumnHeaderBound,
@@ -1173,10 +1177,10 @@ export class WorkflowBoard extends Symbiote {
     };
   }
 
-  #toKanbanCard(card, downstream = new Map()) {
+  #toKanbanCard(card, downstream = new Map(), showProject = true) {
     let nextColumn = getAdjacentColumn(this.#board, card.columnId, 1);
-    let runtimeOnly = isRuntimeOnlyCard(card);
-    let agent = agentName(card, latestRun(card));
+    // The stage role of the newest routed run (e.g. qa-engineer in audit), else the card's owner.
+    let agent = normalizeText(card.routing?.role) || agentName(card, latestRun(card));
     let blockedBy = asArray(card.raw?.dependsOn ?? card.dependsOn).length;
     let unlocks = downstream.get(card.id) ?? 0;
 
@@ -1205,24 +1209,23 @@ export class WorkflowBoard extends Symbiote {
       busy: isCardActive(card),
       // The one-line "last agent action / live status" row between title and footer.
       ticker: deriveCardTicker(card),
-      meta: cardMetaChips(card),
+      meta: cardMetaChips(card, { showProject }),
       footer,
-      actions: this.#cardActions(card, nextColumn, runtimeOnly),
-      draggable: !runtimeOnly,
+      actions: this.#cardActions(card, nextColumn),
+      draggable: true,
       raw: card,
     };
   }
 
-  #cardActions(card, nextColumn, runtimeOnly) {
-    if (runtimeOnly) {
-      return card.entityRefs?.chatId ? [{
+  #cardActions(card, nextColumn) {
+    let actions = [];
+    if (card.entityRefs?.chatId) {
+      actions.push({
         id: 'open:chat',
         icon: 'forum',
         title: tPortal('workflow.cardAction.openChat'),
-      }] : [];
+      });
     }
-
-    let actions = [];
     if (nextColumn && LAUNCH_COLUMNS.has(card.columnId)) {
       actions.push({
         id: `transition:${nextColumn.id}`,

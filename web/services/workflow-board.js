@@ -288,6 +288,9 @@ function normalizeRun(raw = {}) {
       ? Math.floor(Number(run.tokens ?? run.token_total ?? run.totalTokens))
       : null,
     chatId: normalizeText(run.chatId || run.chat_id),
+    usage: run.usage && typeof run.usage === 'object' ? run.usage : null,
+    routing: run.routing && typeof run.routing === 'object' ? run.routing : null,
+    projectOrchestrator: normalizeText(run.projectOrchestrator),
     raw: run,
   };
 }
@@ -363,6 +366,12 @@ function normalizeCard(raw = {}, index = 0, fallbackColumnId = DEFAULT_COLUMN_ID
     runs,
     lease: normalizeLease(card.lease || card.workflowLease || card.workflow_lease),
     automation: asObject(card.automation),
+    waiting: card.waiting && typeof card.waiting === 'object' ? card.waiting : null,
+    queue: asObject(card.queue),
+    usage: card.usage && typeof card.usage === 'object' ? card.usage : null,
+    routing: card.routing && typeof card.routing === 'object' ? card.routing : null,
+    refusals: asArray(card.refusals),
+    orchestrator: card.orchestrator && typeof card.orchestrator === 'object' ? card.orchestrator : null,
     metadata: asObject(card.metadata),
     developmentMap: asObject(card.developmentMap || card.development_map),
     allowedTransitions: asArray(card.allowedTransitions || card.allowed_transitions),
@@ -409,6 +418,13 @@ function deriveCardRenderSignature(card) {
     asArray(card.raw?.dependsOn ?? card.dependsOn).length,
     card.lease?.leaseOwner || '',
     asArray(card.flags).join(','),
+    card.waiting?.reason || '',
+    card.waiting?.cause || '',
+    card.routing?.model || '',
+    card.usage?.tokens ?? '',
+    card.refusals.length,
+    card.entityRefs.chatId || '',
+    card.childCardIds.length,
   ]);
 }
 
@@ -704,6 +720,9 @@ export function normalizeWorkflowBoardPayload(payload = {}, filters = {}) {
     events,
     filters: asObject(source.filters || root.filters),
     recovery: asObject(source.recovery || root.recovery),
+    queue: asObject(projection.queue || root.queue),
+    systemLoad: asObject(projection.systemLoad || root.systemLoad),
+    orchestrators: asArray(projection.orchestrators || root.orchestrators),
     raw: root,
   };
 }

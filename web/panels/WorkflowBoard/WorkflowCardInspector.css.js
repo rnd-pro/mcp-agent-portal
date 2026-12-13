@@ -248,6 +248,41 @@ pg-workflow-card-inspector .wci-section-label {
   color: var(--sn-sys-on-surface-dim);
 }
 
+pg-workflow-card-inspector .wci-facts {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 6px 10px;
+  margin: 0;
+  font-size: 11px;
+
+  & dt {
+    color: var(--sn-sys-on-surface-dim);
+  }
+
+  & dd {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px 6px;
+    margin: 0;
+    min-width: 0;
+    overflow-wrap: anywhere;
+    white-space: pre-line;
+  }
+
+  & dd[data-kind="error"] {
+    color: var(--sn-sys-danger);
+  }
+
+  & dd[data-kind="warning"] {
+    color: var(--sn-sys-warning);
+  }
+
+  & .wci-chat-btn {
+    padding: 2px 8px;
+  }
+}
+
 pg-workflow-card-inspector .wci-history-list {
   margin: 0;
   padding: 0;

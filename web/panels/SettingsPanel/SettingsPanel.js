@@ -16,6 +16,9 @@ import {
   tPortal,
 } from '../../common/localization.js';
 import { getLocalization } from 'symbiote-ui/locale';
+import { offeredProviders } from '../../common/enabled-providers.js';
+
+const MODEL_PROVIDERS = ['opencode', 'antigravity', 'claude', 'codex'];
 
 function renderMetric(label, value, status = "") {
   let metric = document.createElement("sn-metric");
@@ -530,6 +533,7 @@ export class SettingsPanel extends Symbiote {
       this._codexModels = modelsInfo.codexModels || [];
       this._codexDiscovery = modelsInfo.codexDiscovery || null;
       this._defaultModels = modelsInfo.defaultModels || {};
+      this._providers = offeredProviders(MODEL_PROVIDERS, modelsInfo.providers);
       this._applyProviderAuth(modelsInfo.providerAuth || { providers: {} }, { render: false, notify: true });
       this._renderProviderTabs();
       if (this._codexDiscovery?.error) {
@@ -621,7 +625,7 @@ export class SettingsPanel extends Symbiote {
   }
 
   _renderProviderTabs() {
-    let providers = ['opencode', 'antigravity', 'claude', 'codex'];
+    let providers = this._providers ?? MODEL_PROVIDERS;
     if (!providers.includes(this._activeProvider)) this._activeProvider = providers[0];
 
     let buttons = providers.map(p => {

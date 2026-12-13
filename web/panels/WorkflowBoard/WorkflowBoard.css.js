@@ -162,6 +162,14 @@ pg-workflow-board .wb-board-readout {
   white-space: nowrap;
 }
 
+pg-workflow-board .wb-load {
+  display: inline-flex;
+  flex: 0 1 auto;
+  flex-wrap: wrap;
+  gap: 4px;
+  min-width: 0;
+}
+
 pg-workflow-board .wb-main {
   display: grid;
   grid-template-columns: minmax(0, 1fr);

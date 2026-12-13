@@ -68,6 +68,14 @@ import { getTeamMemoryRoot } from '../../packages/agent-pool-mcp/src/runtime/pat
 import { classifyAdmissionRefusal, isHostWideRefusal } from './admission-refusal.js';
 import { isDeterministicStage, workItemRoutingArgs } from './workflow-model-routing.js';
 import {
+  cardProjectOrchestrator,
+  cardRoutingRefusals,
+  isInternalOperationCard,
+  latestCardRouting,
+  summarizeAdmissionQueue,
+  summarizeCardUsage,
+} from '../iso/workflow-board-overview.js';
+import {
   boundedPlanText,
   createProjectOrchestrators,
   executionPlanBlock,
@@ -560,111 +568,12 @@ function runtimeTaskHasError(task = {}) {
     || task.errorKind != null;
 }
 
-function runtimeTaskRecoveryFlags(status) {
-  if (status === 'stale' || status === 'lost') return ['needs_resume', 'needs_audit'];
-  if (TASK_ERROR_STATUSES.has(status)) return ['needs_audit'];
-  return [];
-}
-
 function runtimeTaskTimestamp(task = {}) {
   return task.updatedAt ?? task.completedAt ?? task.lastEventAt ?? task.startedAt ?? null;
 }
 
 function runtimeTaskCompletionTimestamp(task = {}) {
   return task.completedAt ?? task.completed_at ?? task.updatedAt ?? task.updated_at ?? task.lastEventAt ?? task.startedAt ?? null;
-}
-
-function runtimeTaskTitle(taskId, task = {}) {
-  let title = textOrNull(task.title ?? task.name ?? task.chatName);
-  if (title) return title;
-  let prompt = textOrNull(task.prompt ?? task.description);
-  if (prompt) return prompt.length > 96 ? `${prompt.slice(0, 93)}...` : prompt;
-  return `Runtime task ${String(taskId).slice(0, 8)}`;
-}
-
-function runtimeTaskSummary(task = {}) {
-  let prompt = textOrNull(task.prompt ?? task.description ?? task.text);
-  if (!prompt) return 'Runtime task without a workflow card.';
-  return prompt.length > 260 ? `${prompt.slice(0, 257)}...` : prompt;
-}
-
-function runtimeTaskEventLabel(event = {}) {
-  return textOrNull(event.label ?? event.title ?? event.type ?? event.name ?? event.role) ?? 'Runtime event';
-}
-
-function runtimeTaskEventNote(event = {}) {
-  let text = textOrNull(event.note ?? event.reason ?? event.message ?? event.summary ?? event.text ?? event.name);
-  if (!text) return '';
-  return text.length > 220 ? `${text.slice(0, 217)}...` : text;
-}
-
-function runtimeTaskEvents(taskId, task = {}) {
-  let events = Array.isArray(task.events) ? task.events : [];
-  return events.slice(-12).map((event, index) => ({
-    id: `${taskId}-runtime-event-${index + 1}`,
-    label: runtimeTaskEventLabel(event),
-    status: textOrNull(event.status ?? event.state ?? event.type) ?? '',
-    actor: textOrNull(event.actor ?? event.agent ?? event.role) ?? '',
-    createdAt: event.ts ?? event.timestamp ?? event.createdAt ?? event.time ?? null,
-    reason: runtimeTaskEventNote(event),
-  }));
-}
-
-function runtimeTaskWorkflowRefs(task = {}) {
-  let workflow = asObject(task.workflow);
-  let metadata = asObject(task.metadata);
-  let metadataWorkflow = asObject(metadata.workflow);
-  let entityRefs = asObject(task.entityRefs ?? task.entity_refs ?? metadata.entityRefs ?? metadata.entity_refs);
-  return {
-    boardId: textOrNull(
-      task.workflowBoardId
-        ?? task.workflow_board_id
-        ?? workflow.boardId
-        ?? workflow.board_id
-        ?? metadataWorkflow.boardId
-        ?? metadataWorkflow.board_id
-        ?? entityRefs.boardId
-        ?? entityRefs.board_id,
-    ),
-    cardId: textOrNull(
-      task.workflowCardId
-        ?? task.workflow_card_id
-        ?? task.workItemId
-        ?? task.work_item_id
-        ?? workflow.cardId
-        ?? workflow.card_id
-        ?? workflow.workItemId
-        ?? workflow.work_item_id
-        ?? metadataWorkflow.cardId
-        ?? metadataWorkflow.card_id
-        ?? metadataWorkflow.workItemId
-        ?? metadataWorkflow.work_item_id
-        ?? entityRefs.cardId
-        ?? entityRefs.card_id
-        ?? entityRefs.workItemId
-        ?? entityRefs.work_item_id,
-    ),
-    runId: textOrNull(
-      task.workflowRunId
-        ?? task.workflow_run_id
-        ?? workflow.runId
-        ?? workflow.run_id
-        ?? metadataWorkflow.runId
-        ?? metadataWorkflow.run_id
-        ?? entityRefs.runId
-        ?? entityRefs.run_id,
-    ),
-  };
-}
-
-function isWorkflowRuntimeTask(task = {}) {
-  let refs = runtimeTaskWorkflowRefs(task);
-  if (refs.boardId || refs.cardId || refs.runId) return true;
-  let kind = String(task.kind ?? task.type ?? task.category ?? '').trim().toLowerCase();
-  if (['workflow-task', 'workflow-runtime-task', 'workflow-run', 'work-item'].includes(kind)) return true;
-  let metadata = asObject(task.metadata);
-  let labels = textArray(task.labels ?? metadata.labels).map(label => label.toLowerCase());
-  return labels.some(label => ['workflow', 'workflow-task', 'workflow-runtime-task', 'work-item'].includes(label));
 }
 
 function normalizeCardId(args = {}) {
@@ -4515,6 +4424,7 @@ export function createWorkflowBoardService(opts = {}) {
   function scopedWorkflowCards(board, scope = {}) {
     return Object.values(getCollection(stateGraph, 'workflowCards'))
       .filter(card => card.boardId === board.id)
+      .filter(card => !isInternalOperationCard(card))
       .filter(card => !scope.projectId || card.projectId === scope.projectId)
       .filter(card => !scope.goalId || card.entityRefs?.goalId === scope.goalId)
       .filter(card => !scope.chatId || card.entityRefs?.chatId === scope.chatId)
@@ -4522,6 +4432,8 @@ export function createWorkflowBoardService(opts = {}) {
   }
 
   function compactCardlessLoadSummary(board, cards, runs, runtime = null) {
+    let cardIds = new Set(cards.map(card => card.id));
+    let queue = summarizeAdmissionQueue(listQueueEntries(board.id).filter(entry => cardIds.has(entry.cardId)));
     let activeColumnIds = new Set(activeRecoveryColumnIds(board));
     let activeCards = cards.filter(card => activeColumnIds.has(card.columnId));
     let activeCardIds = new Set(activeCards.map(card => card.id));
@@ -4539,7 +4451,7 @@ export function createWorkflowBoardService(opts = {}) {
       activeLeaseCount: activeCards.filter(card => Boolean(leases[card.id])).length,
       runningTaskCount: finiteNumber(runtime?.runningTaskCount) ?? 0,
       queue: {
-        depth: 0,
+        ...queue,
         blockedOnDependencyCount: cards
           .filter(card => normalizeWorkflowLifecycle(card.lifecycle) === 'blocked')
           .length,
@@ -4798,6 +4710,9 @@ export function createWorkflowBoardService(opts = {}) {
       // queue/telemetry; the compact view never recomputes them).
       queue: {
         depth: finiteNumber(queue.depth ?? telemetry.queueDepth) ?? 0,
+        waiting: asObject(queue.waiting),
+        waitingCount: finiteNumber(queue.waitingCount) ?? 0,
+        oldestEnqueuedAt: finiteNumber(queue.oldestEnqueuedAt ?? telemetry.oldestEnqueuedAt),
         blockedOnDependencyCount: finiteNumber(
           queue.blockedOnDependencyCount ?? telemetry.blockedOnDependencyCount,
         ) ?? 0,
@@ -4954,9 +4869,13 @@ export function createWorkflowBoardService(opts = {}) {
     ensureWorkflowSchemaMigrated();
     let board = ensureBoard(filter.boardId ?? filter.board_id ?? DEFAULT_WORKFLOW_BOARD_ID);
     let { projectId, goalId, chatId } = projectionScope(filter);
+    // Internal coordination records (decomposition join barriers) are not board cards; only the board's
+    // own recovery and reconcile passes read them through the projection (`includeInternal`).
+    let includeInternal = filter.includeInternal === true;
     let persistedBoardCards = Object.values(getCollection(stateGraph, 'workflowCards'))
       .filter(card => card.boardId === board.id)
       .filter(card => !projectId || card.projectId === projectId)
+      .filter(card => includeInternal || !isInternalOperationCard(card))
       .sort((a, b) => (a.createdAt - b.createdAt) || a.id.localeCompare(b.id))
       .map((card) => ({
         ...card,
@@ -5002,18 +4921,18 @@ export function createWorkflowBoardService(opts = {}) {
       let realization = summarizeRealizationByRoot(cardsByRoot.get(card.id) ?? [card], card.id, { terminalActions });
       return { ...card, metadata: { ...(card.metadata ?? {}), realization } };
     });
-    let linkedTaskIds = new Set(persistedBoardCards.flatMap(card => uniqueArray([
-      ...card.entityRefs.taskIds,
-      ...card.runs.flatMap(run => run.taskIds),
-    ])));
-    let runtimeCards = runtimeTaskProjectionCards(board, projectId, linkedTaskIds, runtimeTasks);
+    let queueEntries = listQueueEntries(board.id);
+    let orchestrators = projectOrchestrators.list()
+      .filter(record => !projectId || record.projectId === projectId);
     let waitingContext = {
       board,
       now: now(),
       classifier: classifyWorkflowGraph(board),
       humanLaneId: decisionColumnId(board),
+      queuePositions: queuePositionsFor(board.id, queueEntries),
+      orchestrators,
     };
-    let cards = [...persistedBoardCards, ...runtimeCards]
+    let cards = persistedBoardCards
       .filter(card => !goalId || card.entityRefs?.goalId === goalId)
       .filter(card => !chatId || card.entityRefs?.chatId === chatId)
       .sort((a, b) => (a.createdAt - b.createdAt) || a.id.localeCompare(b.id))
@@ -5024,6 +4943,8 @@ export function createWorkflowBoardService(opts = {}) {
     }));
 
     let blockedOnDependencyCount = cards.filter(card => card.lifecycle === 'blocked').length;
+    let scopedCardIds = new Set(cards.map(card => card.id));
+    let queue = summarizeAdmissionQueue(queueEntries.filter(entry => scopedCardIds.has(entry.cardId)));
     let includeCards = filter.includeCards ?? filter.include_cards;
     let includeEvents = filter.includeEvents ?? filter.include_events;
     let projection = {
@@ -5037,14 +4958,13 @@ export function createWorkflowBoardService(opts = {}) {
       cards: includeCards === false ? [] : cards,
       counts: Object.fromEntries(columns.map(column => [column.id, column.cards.length])),
       queue: {
-        depth: 0,
-        oldestEnqueuedAt: null,
-        perGroupDepth: {},
+        ...queue,
         blockedOnDependencyCount,
       },
+      orchestrators: orchestrators.map(projectOrchestratorSummary),
       telemetry: {
-        queueDepth: 0,
-        oldestEnqueuedAt: null,
+        queueDepth: queue.depth,
+        oldestEnqueuedAt: queue.oldestEnqueuedAt,
         blockedOnDependencyCount,
         admissions: 0,
         admissionFailures: 0,
@@ -5101,18 +5021,42 @@ export function createWorkflowBoardService(opts = {}) {
       humanLaneId: context.humanLaneId,
       hasActiveRun,
     });
+    let entry = context.board ? liveQueueEntryForCard(context.board.id, card.id) : null;
+    let runs = Array.isArray(card.runs) ? card.runs : [];
     return {
       ...card,
       lifecycle: normalizeWorkflowLifecycle(card.lifecycle),
       dependsOn: normalizeWorkflowDependsOn(card.dependsOn ?? card.depends_on),
       waiting,
       queue: {
-        enqueuedAt: queueSource.enqueuedAt ?? null,
-        queueEpoch: queueSource.queueEpoch ?? null,
-        admissionId: queueSource.admissionId ?? null,
-        priority: queueSource.priority ?? null,
-        position: queueSource.position ?? null,
+        enqueuedAt: entry?.enqueuedAt ?? queueSource.enqueuedAt ?? null,
+        queueEpoch: entry?.queueEpoch ?? queueSource.queueEpoch ?? null,
+        admissionId: entry?.admissionId ?? queueSource.admissionId ?? null,
+        priority: entry?.priorityLabel ?? queueSource.priority ?? null,
+        position: context.queuePositions?.get(card.id) ?? queueSource.position ?? null,
       },
+      // Kanban facts derived once here so the face projection (newest run only) still carries them.
+      usage: summarizeCardUsage(runs),
+      routing: latestCardRouting(runs),
+      refusals: cardRoutingRefusals(runs),
+      orchestrator: cardProjectOrchestrator(card, context.orchestrators),
+    };
+  }
+
+  // 1-based admission order of the board's queued cards (the order the next drain admits them in).
+  function queuePositionsFor(boardId, entries) {
+    if (!entries.length) return new Map();
+    return new Map(admissionOrder(boardId, entries).map((entry, index) => [entry.cardId, index + 1]));
+  }
+
+  function projectOrchestratorSummary(record = {}) {
+    return {
+      key: record.key,
+      projectId: record.projectId ?? null,
+      chatId: record.chatId ?? null,
+      provider: record.provider ?? null,
+      turns: record.turns ?? 0,
+      lastTurn: record.lastTurn ?? null,
     };
   }
 
@@ -5145,8 +5089,11 @@ export function createWorkflowBoardService(opts = {}) {
       });
     }
     // getBoardProjection already applied the face truncation when cardView=face rode the filter
-    // through; nothing to re-wrap here.
-    return projection;
+    // through; only the host load read above is added for the board header.
+    return {
+      ...projection,
+      systemLoad: compactSystemLoad(runtimeState.systemLoad, runtimeState.tasks),
+    };
   }
 
   // The lazy card-detail read backing the inspector: the FULL projected card (full events[], runs[],
@@ -5234,93 +5181,6 @@ export function createWorkflowBoardService(opts = {}) {
     let card = (Array.isArray(projection.cards) ? projection.cards : [])
       .find(item => item.id === cardId) ?? null;
     return { card, boardId: projection.boardId, version: projection.version };
-  }
-
-  function runtimeTaskProjectionCards(board, projectId, linkedTaskIds = new Set(), runtimeTasks = null) {
-    let tasks = runtimeTasks instanceof Map
-      ? Object.fromEntries(runtimeTasks.entries())
-      : getCollection(stateGraph, 'tasks');
-    let chats = getCollection(stateGraph, 'chats');
-    let goals = getCollection(stateGraph, 'goals');
-    return Object.entries(tasks).flatMap(([taskId, task]) => {
-      let id = textOrNull(taskId);
-      if (!id || linkedTaskIds.has(id)) return [];
-      if (!isWorkflowRuntimeTask(task)) return [];
-      let workflowRefs = runtimeTaskWorkflowRefs(task);
-      let chat = task.chatId
-        ? chats[task.chatId]
-        : Object.values(chats).find(item => item?.pendingTaskId === id);
-      let chatProjectId = textOrNull(chat?.projectId ?? task.projectId ?? task.project_id);
-      if (projectId && chatProjectId !== projectId) return [];
-      let goal = Object.values(goals).find(item => item?.chatId === chat?.id && item?.status === 'active')
-        ?? Object.values(goals).find(item => item?.chatId === chat?.id);
-      let status = runtimeTaskStatus(task);
-      let timestamp = runtimeTaskTimestamp(task) ?? now();
-      return [{
-        schema: 'workflow-card/v2',
-        id: `runtime-${slugSegment(id)}`,
-        boardId: board.id,
-        title: runtimeTaskTitle(id, task),
-        body: runtimeTaskSummary(task),
-        columnId: runtimeTaskColumnId(board, status),
-        projectId: chatProjectId,
-        domain: textOrNull(task.domain) ?? 'runtime',
-        kind: 'runtime-task',
-        priority: '',
-        status,
-        owner: textOrNull(task.agent ?? task.slug ?? chat?.agent) ?? '',
-        assignedAgent: textOrNull(task.agent ?? task.slug ?? chat?.agent) ?? '',
-        resourceGroup: textOrNull(task.resourceGroup ?? task.resource_group ?? chat?.resource_group) ?? '',
-        approvalMode: textOrNull(task.approvalMode ?? task.approval_mode ?? chat?.approval_mode) ?? '',
-        acceptanceCriteria: [],
-        context: [],
-        blockers: [],
-        recoveryFlags: runtimeTaskRecoveryFlags(status),
-        labels: ['runtime'],
-        files: [],
-        entityRefs: {
-          goalId: textOrNull(goal?.id),
-          chatId: textOrNull(chat?.id ?? task.chatId ?? task.chat_id),
-          taskIds: [id],
-          ...(workflowRefs.cardId ? { cardId: workflowRefs.cardId } : {}),
-        },
-        checks: {},
-        runs: [{
-          id: workflowRefs.runId ?? `runtime-run-${slugSegment(id)}`,
-          boardId: board.id,
-          cardId: workflowRefs.cardId ?? `runtime-${slugSegment(id)}`,
-          status,
-          taskIds: [id],
-          startedAt: task.startedAt ?? task.started_at ?? null,
-          updatedAt: timestamp,
-          tokens: Number.isFinite(Number(task.tokens ?? task.result?.stats?.total_tokens ?? task.stats?.total_tokens))
-            ? Math.floor(Number(task.tokens ?? task.result?.stats?.total_tokens ?? task.stats?.total_tokens))
-            : null,
-          chatId: textOrNull(task.chatId ?? task.chat_id ?? chat?.id),
-        }],
-        lease: null,
-        events: runtimeTaskEvents(id, task),
-        automation: {},
-        metadata: {
-          runtimeOnly: true,
-          runtimeSource: task.runtimeSource ?? 'state_graph',
-          workflowBoardId: workflowRefs.boardId,
-          workflowCardId: workflowRefs.cardId,
-          workflowRunId: workflowRefs.runId,
-          eventCount: task.eventCount ?? (Array.isArray(task.events) ? task.events.length : 0),
-          pid: task.pid ?? null,
-          // A terminal-failed orphan task is reaped to the reject terminal as runtime debris; stamp the
-          // resolution so the UI explains why it sits in `rejected` rather than as a real result.
-          ...(TASK_ERROR_STATUSES.has(status)
-            ? { resolution: { status: 'discarded', reason: 'Orphaned runtime task (no linked card); reaped as debris.', at: timestamp, by: 'runtime' } }
-            : {}),
-        },
-        createdAt: task.startedAt ?? task.createdAt ?? timestamp,
-        updatedAt: timestamp,
-        updatedBy: 'runtime',
-        version: 1,
-      }];
-    });
   }
 
   function getRunsForCard(cardId) {
@@ -5672,18 +5532,6 @@ export function createWorkflowBoardService(opts = {}) {
   function entryPointColumnId(board) {
     let columns = board.columns ?? [];
     return columns.find(column => column.entryPoint === true)?.id ?? columns[0]?.id ?? null;
-  }
-
-  // Project an UNLINKED runtime task (no workflow card) into the board's stage roles by its status.
-  // Default-board ids remain only as fallbacks for a degenerate board that lacks the archetype.
-  function runtimeTaskColumnId(board, status) {
-    if (RUNTIME_DONE_STATUSES.has(status)) return releaseTailColumns(board).closeColumnId ?? 'done';
-    if (RUNTIME_READY_STATUSES.has(status)) return columnIdByAction(board, 'orchestrate') ?? 'ready';
-    // A terminal-failed / lost ORPHAN runtime task (no linked workflow card) is runtime debris — a dead
-    // task left over from a crashed or externally-killed worker. Project it into the reject terminal
-    // (discarded) so it is visibly resolved instead of piling up forever in the active audit lane.
-    if (TASK_ERROR_STATUSES.has(status)) return rejectTerminalColumnId(board) ?? 'rejected';
-    return columnIdByAction(board, 'execute') ?? 'in-progress';
   }
 
   // Resolve the release-tail columns by automation action (never by hardcoded id) so a board that
@@ -7340,7 +7188,10 @@ export function createWorkflowBoardService(opts = {}) {
   }
 
   function getRecoveryState(filter = {}) {
-    let projection = getBoardProjection(filter);
+    let projection = getBoardProjection({
+      ...filter,
+      includeInternal: true,
+    });
     let currentNow = now();
     let activeColumnIds = activeRecoveryColumnIds(projection.board);
     let activeColumnIdSet = new Set(activeColumnIds);
@@ -9249,7 +9100,10 @@ export function createWorkflowBoardService(opts = {}) {
     let dependencyRelease = ['stopped', 'maintenance'].includes(board.mode)
       ? { ok: true, boardId: board.id, skipped: true, reason: `board_mode_${board.mode}` }
       : releaseDependencies(board.id);
-    let projection = getBoardProjection(args);
+    let projection = getBoardProjection({
+      ...args,
+      includeInternal: true,
+    });
     let runtimeTasks = await readRuntimeTasks(context);
     let currentNow = now();
     let reconciled = [];
