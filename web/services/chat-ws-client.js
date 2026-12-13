@@ -23,6 +23,7 @@ export class ChatWsClient {
     this.opts = opts;
     /*
       opts:
+      isOpenChat: (chatId) => boolean  (view callbacks run only for the chat the panel shows)
       getMessages: () => Array
       setMessages: (Array) => void
       onSessionId: (id) => void
@@ -37,10 +38,31 @@ export class ChatWsClient {
       buildSessionMetaHtml: (text) => string
     */
     this._chatWs = null;
-    /** @type {number|null} Periodic pull timer for messages during streaming */
-    this._pullTimer = null;
+    /** @type {Map<string, ReturnType<typeof setInterval>>} Periodic pull timers per streaming chat */
+    this._pullTimers = new Map();
+    /** @type {Map<string, () => string>} Chats with a live listener, with the task id it follows */
+    this._followedChats = new Map();
     /** @type {number} Last known messageCount from server */
     this._lastMessageCount = 0;
+  }
+
+  /**
+   * View callbacks (status, sending state, messages) belong to the chat the panel shows.
+   * @param {string} chatId
+   * @returns {boolean}
+   */
+  _isOpenChat(chatId) {
+    return this.opts.isOpenChat ? this.opts.isOpenChat(chatId) : true;
+  }
+
+  /**
+   * Calls a view callback only while its chat is open.
+   * @param {string} chatId
+   * @param {string} name Option name, for example 'onMeta'
+   * @param {...any} args
+   */
+  _notifyView(chatId, name, ...args) {
+    if (this._isOpenChat(chatId)) this.opts[name]?.(...args);
   }
 
   _ensureChatWs() {
@@ -80,7 +102,7 @@ export class ChatWsClient {
       });
       if (!res.ok) return;
       let chat = await res.json();
-      if (chat && chat.messages) {
+      if (chat?.messages && this._isOpenChat(chatId)) {
         let messages = this.opts.onPulledChat
           ? await this.opts.onPulledChat(chat, detail)
           : chat.messages;
@@ -106,15 +128,38 @@ export class ChatWsClient {
    * @param {string} chatId
    */
   _startPull(chatId) {
-    this._stopPull();
-    this._pullTimer = setInterval(() => this._pullMessages(chatId), 2000);
+    this._stopPull(chatId);
+    this._pullTimers.set(chatId, setInterval(() => this._pullMessages(chatId), 2000));
   }
 
-  _stopPull() {
-    if (this._pullTimer) {
-      clearInterval(this._pullTimer);
-      this._pullTimer = null;
-    }
+  /**
+   * @param {string} chatId
+   */
+  _stopPull(chatId) {
+    clearInterval(this._pullTimers.get(chatId));
+    this._pullTimers.delete(chatId);
+  }
+
+  /**
+   * Ends the view's streaming state of a chat (background mark and live status).
+   * @param {string} chatId
+   */
+  _endView(chatId) {
+    this._notifyView(chatId, 'onBackgroundToggle', false);
+    this._notifyView(chatId, 'onMeta', null);
+  }
+
+  /**
+   * Marks a chat as followed by a live listener until the returned release runs.
+   * @param {string} chatId
+   * @param {() => string} taskId Task id the listener follows, '' while unknown
+   * @returns {() => void}
+   */
+  _follow(chatId, taskId) {
+    this._followedChats.set(chatId, taskId);
+    return () => {
+      if (this._followedChats.get(chatId) === taskId) this._followedChats.delete(chatId);
+    };
   }
 
   send(chatId, prompt, chatParams, sessionId, options = {}) {
@@ -127,8 +172,10 @@ export class ChatWsClient {
       let openErrorHandler = null;
       let onMessage = null;
       let onClose = null;
+      let release = this._follow(chatId, () => activeTaskId);
       let cleanup = () => {
-        this._stopPull();
+        this._stopPull(chatId);
+        release();
         if (timeout) {
           clearTimeout(timeout);
           timeout = null;
@@ -139,9 +186,7 @@ export class ChatWsClient {
       };
       
       // Show initial thinking indicator via onMeta
-      if (this.opts.onMeta) {
-        this.opts.onMeta({ phase: 'thinking', messageCount: 0, lastToolName: null, thinkingStatus: '' });
-      }
+      this._notifyView(chatId, 'onMeta', { phase: 'thinking', messageCount: 0, lastToolName: null, thinkingStatus: '' });
 
       let sendMsg = () => {
         let params = { ...chatParams, chatId, prompt };
@@ -157,12 +202,11 @@ export class ChatWsClient {
         if (isFinished) return;
         isFinished = true;
         cleanup();
-        
-        this.opts.onBackgroundToggle(false);
-        if (this.opts.onMeta) this.opts.onMeta(null);
+        this._endView(chatId);
 
         // Fetch final state from server
         this._pullMessages(chatId, { final: true }).then(() => {
+          if (!this._isOpenChat(chatId)) return;
           let msgs = [...this.opts.getMessages()];
           msgs.push({ role: 'system', text: `${ICONS.WAIT} Process crashed or connection closed unexpectedly.` });
           this.opts.setMessages(msgs);
@@ -185,7 +229,7 @@ export class ChatWsClient {
             case 'chat.delegated': {
               // Server created the task — start periodic pulling for messages
               activeTaskId = msg.params?.taskId || activeTaskId;
-              this.opts.onTaskStarted?.(msg.params || {});
+              this._notifyView(chatId, 'onTaskStarted', msg.params || {});
               this._startPull(chatId);
               break;
             }
@@ -203,23 +247,19 @@ export class ChatWsClient {
                 lastToolName,
                 source: "meta",
               });
-              if (this.opts.onMeta) {
-                this.opts.onMeta({ phase, messageCount, lastToolName, thinkingStatus });
-              }
+              this._notifyView(chatId, 'onMeta', { phase, messageCount, lastToolName, thinkingStatus });
               break;
             }
 
             case 'chat.projectTransaction': {
-              this.opts.onProjectTransaction?.(msg.params);
+              this._notifyView(chatId, 'onProjectTransaction', msg.params);
               break;
             }
 
             case 'chat.done': {
               isFinished = true;
               cleanup();
-              
-              this.opts.onBackgroundToggle(false);
-              if (this.opts.onMeta) this.opts.onMeta(null);
+              this._endView(chatId);
 
               // Fetch final messages from server — single source of truth
               setTimeout(() => {
@@ -228,7 +268,7 @@ export class ChatWsClient {
                 }).catch(() => {
                   dashEmit("chats-updated");
                 }).finally(() => {
-                  if (this.opts.onDone) this.opts.onDone(msg.params || {});
+                  this._notifyView(chatId, 'onDone', msg.params || {});
                   resolve('');
                 });
               }, 500);
@@ -239,27 +279,25 @@ export class ChatWsClient {
             case 'chat.error': {
               isFinished = true;
               cleanup();
-              
-              this.opts.onBackgroundToggle(false);
-              if (this.opts.onMeta) this.opts.onMeta(null);
+              this._endView(chatId);
 
               // Fetch current state from server
               this._pullMessages(chatId).then(() => {
                 dashEmit("chats-updated");
-                if (this.opts.onDone) this.opts.onDone(msg.params || {});
+                this._notifyView(chatId, 'onDone', msg.params || {});
               }).catch(() => {
-                if (this.opts.onDone) this.opts.onDone(msg.params || {});
+                this._notifyView(chatId, 'onDone', msg.params || {});
               });
 
               let errText = msg.params?.text || msg.params?.error || 'Unknown error';
-              this.opts.onError?.(errText, msg.params || {});
+              this._notifyView(chatId, 'onError', errText, msg.params || {});
               resolve(errText);
               break;
             }
 
           case 'chat.resumed': {
             // Resume confirmed — start pulling
-            this.opts.onTaskStarted?.(msg.params || {});
+            this._notifyView(chatId, 'onTaskStarted', msg.params || {});
             this._startPull(chatId);
               break;
             }
@@ -273,8 +311,7 @@ export class ChatWsClient {
         if (isFinished) return;
         isFinished = true;
         cleanup();
-        this.opts.onBackgroundToggle(false);
-        if (this.opts.onMeta) this.opts.onMeta(null);
+        this._endView(chatId);
         resolve('');
       }, 600_000);
 
@@ -313,17 +350,21 @@ export class ChatWsClient {
   }
 
   resume(chatId, taskId) {
-    if (this.opts.onMeta) {
-      this.opts.onMeta({ phase: 'thinking', messageCount: 0, lastToolName: null, thinkingStatus: 'Reconnecting...' });
-    }
-    this.opts.onBackgroundToggle(true);
+    this._notifyView(chatId, 'onMeta', { phase: 'thinking', messageCount: 0, lastToolName: null, thinkingStatus: 'Reconnecting...' });
+    this._notifyView(chatId, 'onBackgroundToggle', true);
+
+    // A listener of this client already follows the chat (for example A, B, A during a run): no second one.
+    let followedTaskId = this._followedChats.get(chatId)?.();
+    if (followedTaskId !== undefined && (!followedTaskId || followedTaskId === taskId)) return;
 
     let ws = this._ensureChatWs();
     let timeout = null;
     let onMessage = null;
     let onClose = null;
+    let release = this._follow(chatId, () => taskId);
     let cleanup = () => {
-      this._stopPull();
+      this._stopPull(chatId);
+      release();
       if (timeout) {
         clearTimeout(timeout);
         timeout = null;
@@ -338,16 +379,14 @@ export class ChatWsClient {
 
     onClose = () => {
       cleanup();
-      this.opts.onBackgroundToggle(false);
-      if (this.opts.onMeta) this.opts.onMeta(null);
+      this._endView(chatId);
     };
     ws.addEventListener('close', onClose);
 
     timeout = setTimeout(() => {
       cleanup();
-      this.opts.onBackgroundToggle(false);
-      if (this.opts.onMeta) this.opts.onMeta(null);
-      this.opts.onError?.('Task resume timed out.');
+      this._endView(chatId);
+      this._notifyView(chatId, 'onError', 'Task resume timed out.');
     }, 600_000);
 
     onMessage = (e) => {
@@ -360,9 +399,7 @@ export class ChatWsClient {
           case 'chat.resumed': {
             // Resume confirmed — start periodic message pulling
             this._startPull(chatId);
-            if (this.opts.onMeta) {
-              this.opts.onMeta({ phase: 'thinking', messageCount: 0, lastToolName: null, thinkingStatus: 'Reconnected' });
-            }
+            this._notifyView(chatId, 'onMeta', { phase: 'thinking', messageCount: 0, lastToolName: null, thinkingStatus: 'Reconnected' });
             break;
           }
 
@@ -378,21 +415,18 @@ export class ChatWsClient {
               lastToolName,
               source: "meta",
             });
-            if (this.opts.onMeta) {
-              this.opts.onMeta({ phase, messageCount, lastToolName, thinkingStatus });
-            }
+            this._notifyView(chatId, 'onMeta', { phase, messageCount, lastToolName, thinkingStatus });
             break;
           }
 
           case 'chat.projectTransaction': {
-            this.opts.onProjectTransaction?.(msg.params);
+            this._notifyView(chatId, 'onProjectTransaction', msg.params);
             break;
           }
 
           case 'chat.done': {
             cleanup();
-            this.opts.onBackgroundToggle(false);
-            if (this.opts.onMeta) this.opts.onMeta(null);
+            this._endView(chatId);
 
             // Fetch final state from server
             this._pullMessages(chatId, { final: true }).then(() => {
@@ -400,21 +434,20 @@ export class ChatWsClient {
             }).catch(() => {
               dashEmit("chats-updated");
             }).finally(() => {
-              this.opts.onDone(msg.params || {});
+              this._notifyView(chatId, 'onDone', msg.params || {});
             });
             break;
           }
 
           case 'chat.error': {
             cleanup();
-            this.opts.onBackgroundToggle(false);
-            if (this.opts.onMeta) this.opts.onMeta(null);
+            this._endView(chatId);
             
             // Fetch current state from server
             this._pullMessages(chatId);
 
             let errText = msg.params?.text || msg.params?.error || 'Task failed';
-            this.opts.onError(errText);
+            this._notifyView(chatId, 'onError', errText);
             break;
           }
         }
