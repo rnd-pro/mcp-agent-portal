@@ -4,10 +4,10 @@ export const POLICY_EDIT_EVENT = 'policy-edit';
 
 /**
  * Replace the options of a native select: an empty "inherit" option with the given label, then one
- * option per value, and select `current`.
+ * option per value (a value names itself unless it comes with a label), and select `current`.
  *
  * @param {HTMLSelectElement} select
- * @param {string[]} values
+ * @param {Array<string|{value: string, label: string}>} values
  * @param {string} current
  * @param {string} inheritLabel
  */
@@ -17,10 +17,10 @@ export function fillSelect(select, values, current, inheritLabel) {
   inherit.value = '';
   inherit.textContent = inheritLabel;
   select.append(inherit);
-  for (let value of values) {
+  for (let item of values) {
     let option = document.createElement('option');
-    option.value = value;
-    option.textContent = value;
+    option.value = typeof item === 'string' ? item : item.value;
+    option.textContent = typeof item === 'string' ? item : item.label;
     select.append(option);
   }
   select.value = current ?? '';

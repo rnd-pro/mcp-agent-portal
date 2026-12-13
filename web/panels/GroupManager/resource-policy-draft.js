@@ -13,17 +13,17 @@ function isObject(value) {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 }
 
-function child(parent, key) {
+export function child(parent, key) {
   if (!isObject(parent[key])) parent[key] = {};
   return parent[key];
 }
 
-function setOrDelete(target, key, value) {
+export function setOrDelete(target, key, value) {
   if (value === '' || value === null || value === undefined) delete target[key];
   else target[key] = value;
 }
 
-function pruneEmpty(target, path) {
+export function pruneEmpty(target, path) {
   let [head, ...rest] = path;
   if (!isObject(target[head])) return;
   if (rest.length) pruneEmpty(target[head], rest);
@@ -55,7 +55,7 @@ export function layerOf(projectId) {
  * @param {boolean} [create]
  * @returns {object}
  */
-function layerTarget(modelRouting, layer, create = false) {
+export function layerTarget(modelRouting, layer, create = false) {
   let projectId = layerProjectId(layer);
   if (!projectId) return modelRouting;
   if (!create) return modelRouting.projects?.[projectId] ?? {};
@@ -244,10 +244,6 @@ const LAYER_FIELD_EDITS = {
     setOrDelete(child(target, 'escalation'), 'maxSteps', value === '' ? '' : Number(value));
     pruneEmpty(target, ['escalation']);
   },
-  consultations: (target, value) => {
-    setOrDelete(child(target, 'consultations'), 'enabled', value ? '' : false);
-    pruneEmpty(target, ['consultations']);
-  },
   onMismatch: (target, value) => {
     setOrDelete(child(target, 'observedModel'), 'onMismatch', value);
     pruneEmpty(target, ['observedModel']);
@@ -278,8 +274,8 @@ function editDefaultLimit(target, field, value) {
 }
 
 /**
- * Write one layer-wide field (ceilings, default limits, escalation, consultations, observed-model
- * action, orchestrator context budget) into the draft.
+ * Write one layer-wide field (ceilings, default limits, escalation, observed-model action, orchestrator
+ * context budget) into the draft.
  *
  * @param {object} modelRouting
  * @param {string} layer
@@ -321,7 +317,6 @@ export function layerFields(modelRouting, effective, layer) {
     allowPremium: Boolean(effective.allowPremium),
     maxSteps: modelRouting.escalation?.maxSteps === undefined ? '' : String(modelRouting.escalation.maxSteps),
     maxStepsPlaceholder: String(effective.escalation?.maxSteps ?? ''),
-    consultations: effective.consultations?.enabled !== false,
     onMismatch: modelRouting.observedModel?.onMismatch ?? '',
     onMismatchPlaceholder: effective.observedModel?.onMismatch ?? '',
     contextBudget: own.contextBudget?.tokens === undefined ? '' : String(own.contextBudget.tokens),
@@ -346,9 +341,10 @@ function sourceText(sources = {}) {
  * Table rows of the effective-route preview.
  *
  * @param {object[]} rows preview rows from the server
+ * @param {(consultation: object|null|undefined) => string} consultationText
  * @returns {object[]}
  */
-export function previewTableRows(rows) {
+export function previewTableRows(rows, consultationText) {
   return rows.map(row => ({
     id: row.stage,
     stage: {
@@ -371,6 +367,9 @@ export function previewTableRows(rows) {
     },
     sources: {
       text: sourceText(row.sources),
+    },
+    consultation: {
+      text: consultationText(row.consultation),
     },
     verdict: {
       badge: {

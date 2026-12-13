@@ -1,5 +1,8 @@
 import { Symbiote, html } from '@symbiotejs/symbiote';
+import { tPortal } from '../../common/localization.js';
 import { POLICY_EDIT_EVENT, fillSelect } from './PolicyRows.js';
+import { applyConsultationEdit, consultationPreviewText } from './consultation-draft.js';
+import './ConsultationPolicy.js';
 import {
   applyLayerEdit,
   applyModelEdit,
@@ -154,6 +157,7 @@ export class ResourcePolicy extends Symbiote {
       modeOptions: catalog.approvalModes,
     });
     let enabled = new Set(this._draft.providers?.enabled ?? this._providers?.enabled ?? []);
+    let roles = roleRows(modelRouting, this._effective, layer);
     this.set$({
       isGlobal,
       layerNote: isGlobal
@@ -164,7 +168,7 @@ export class ResourcePolicy extends Symbiote {
         enabled: enabled.has(id),
       })),
       stageRows: stageRows(modelRouting, this._effective, layer, this.modelStages()).map(withOptions),
-      roleRows: roleRows(modelRouting, this._effective, layer).map(withOptions),
+      roleRows: roles.map(withOptions),
       modelRows: isGlobal ? modelRows(modelRouting, this._effective, catalog.tiers) : [],
       tierNames: catalog.tiers.map(name => ({
         name,
@@ -185,7 +189,7 @@ export class ResourcePolicy extends Symbiote {
     this.ref.maxSteps.value = fields.maxSteps;
     this.ref.maxSteps.placeholder = fields.maxStepsPlaceholder;
     this.ref.allowPremium.checked = fields.allowPremium;
-    this.ref.consultations.checked = fields.consultations;
+    this.ref.consultations.show(modelRouting, layer, this.modelStages(), roles.map(row => row.key));
     for (let key of DELEGATION_INPUTS) {
       this.ref[key].value = fields.delegation[key] ?? '';
     }
@@ -207,6 +211,7 @@ export class ResourcePolicy extends Symbiote {
 
   onRowEdit(edit) {
     if (edit.group === 'models') applyModelEdit(this._draft.modelRouting, edit.key, edit.field, edit.value);
+    else if (edit.group === 'consultation') applyConsultationEdit(this._draft.modelRouting, this._layer, edit);
     else applyRowEdit(this._draft.modelRouting, this._layer, edit);
     this.markDirty();
   }
@@ -272,7 +277,7 @@ export class ResourcePolicy extends Symbiote {
 
   showPreview(preview) {
     this.ref.table.setData({
-      rows: previewTableRows(preview.rows ?? []),
+      rows: previewTableRows(preview.rows ?? [], consultation => consultationPreviewText(consultation, tPortal)),
     });
     this.ref.limitTable.setData({
       rows: runLimitTableRows(preview.runLimits ?? [], {
@@ -381,10 +386,6 @@ ResourcePolicy.template = html`
           <select data-field="onMismatch" ${{ ref: 'onMismatch', onchange: 'onLayerField' }}></select>
         </sn-field>
         <label class="rp-check">
-          <input type="checkbox" data-field="consultations" ${{ ref: 'consultations', onchange: 'onLayerField' }}>
-          Peer consultations
-        </label>
-        <label class="rp-check">
           <input type="checkbox" data-field="allowPremium" ${{ ref: 'allowPremium', onchange: 'onLayerField' }}>
           Premium tier with an owner authorization
         </label>
@@ -426,6 +427,7 @@ ResourcePolicy.template = html`
       </div>
       <sn-data-table ${{ ref: 'delegationTable' }}></sn-data-table>
     </sn-card>
+    <pg-policy-consultations ${{ ref: 'consultations' }}></pg-policy-consultations>
     <sn-card process-inner-html="false" ${{ '@hidden': '!isGlobal' }}>
       <span slot="title">Providers</span>
       <div class="rp-providers" ${{ itemize: 'providerRows' }}>

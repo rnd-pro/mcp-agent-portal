@@ -1,4 +1,6 @@
 // Columns of the resource editor's preview tables and the delegation limit inputs of its form.
+import { tPortal } from '../../common/localization.js';
+
 export const PREVIEW_COLUMNS = [
   {
     key: 'stage',
@@ -27,6 +29,10 @@ export const PREVIEW_COLUMNS = [
   {
     key: 'sources',
     label: 'Set by a layer below global',
+  },
+  {
+    key: 'consultation',
+    label: tPortal('policy.consultations.previewColumn'),
   },
   // Pinned, so the verdict stays in view when a narrow window scrolls the table.
   {
