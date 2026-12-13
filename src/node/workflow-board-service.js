@@ -389,6 +389,22 @@ function textArray(value) {
   return [...new Set(source.map(textOrNull).filter(Boolean))];
 }
 
+/**
+ * The task a run preparation receives: the card's title, acceptance and input revision as they are now, and its
+ * consultation settings, the task layer of its consultation modes (task-scope.js).
+ * @param {object} card
+ */
+function cardWorkItem(card) {
+  return {
+    id: card.id,
+    title: card.title,
+    body: card.body ?? null,
+    acceptance: card.acceptanceCriteria,
+    inputRevision: card.metadata?.tracker?.revision ?? null,
+    consultation: card.metadata?.consultation ?? null,
+  };
+}
+
 function uniqueArray(items = []) {
   return [...new Set(items.map(textOrNull).filter(Boolean))];
 }
@@ -9039,14 +9055,7 @@ export function createWorkflowBoardService(opts = {}) {
       agent_slug: desiredAgent,
       context_mode: args.context_mode === 'off' ? 'off' : 'auto',
       ...workItemRoutingArgs(card, routedStage),
-      // The run preparation's task: title, acceptance and input revision of the card as they are now.
-      work_item: {
-        id: card.id,
-        title: card.title,
-        body: card.body ?? null,
-        acceptance: card.acceptanceCriteria,
-        inputRevision: card.metadata?.tracker?.revision ?? null,
-      },
+      work_item: cardWorkItem(card),
     };
     let selectedSkills = textArray(args.selected_skills ?? args.selectedSkills);
     if (selectedSkills.length) delegateArgs.selected_skills = selectedSkills;
@@ -11264,13 +11273,7 @@ export function createWorkflowBoardService(opts = {}) {
           read_only: true,
           context_mode: 'auto',
           admission_project: card.projectId ?? null,
-          work_item: {
-            id: card.id,
-            title: card.title,
-            body: card.body ?? null,
-            acceptance: card.acceptanceCriteria,
-            inputRevision: card.metadata?.tracker?.revision ?? null,
-          },
+          work_item: cardWorkItem(card),
         }, { source: WORKFLOW_SOURCE, stateGraph, orchestration });
         let result = await pm.requestFromChild('agent-pool', 'tools/call', {
           name: 'delegate_task',

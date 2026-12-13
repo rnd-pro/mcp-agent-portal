@@ -206,6 +206,51 @@ describe('a resource editor change applies to the next eligible run without code
     assert.match(JSON.stringify(thirdRuns), /tier_guard/, 'a forbidden assignment is refused at launch and recorded on the run');
   });
 
+  it('carries a card\'s consultation setting into the task scope of its run', async () => {
+    service.createOrUpdateCard({
+      id: 'consulting',
+      title: 'Card consulting',
+      body: 'Work item.',
+      columnId: 'ready',
+      projectId: 'shop',
+      domain: 'backend',
+      owner: 'orchestrator',
+      acceptanceCriteria: ['Done'],
+      metadata: {
+        consultation: {
+          mode: 'investigative',
+          modes: [
+            'advisory',
+            'investigative',
+          ],
+          resources: [
+            'projectFiles',
+            'git',
+          ],
+        },
+      },
+      actor: 'test',
+    });
+    await service.orchestrateWorkItem({ cardId: 'consulting', force: true });
+    assert.deepEqual(calls.at(-1).access_scope.consultation, {
+      mode: 'investigative',
+      modes: [
+        'advisory',
+        'investigative',
+      ],
+      resources: [
+        'projectFiles',
+        'git',
+      ],
+    });
+    assert.equal(calls.at(-1).work_item, undefined, 'the work item stays in the preparation');
+    await finish('consulting');
+
+    readyCard('plain');
+    await service.orchestrateWorkItem({ cardId: 'plain', force: true });
+    assert.equal(calls.at(-1).access_scope.consultation, null, 'a card without the setting adds no task layer');
+  });
+
   it('attaches the resolved route to a chat delegate and refuses a resume the policy no longer allows', async () => {
     let chat = sg.createChat({ name: 'chat', adapter: 'pool', agent: 'orchestrator', projectId: 'shop' }, 'test');
     let prepared = await prepareDelegateTaskCall(null, 'delegate_task', { prompt: 'p', chat_id: chat.id, cwd: tmpDir, complexity: 'low' }, { stateGraph: sg, teamMemory: null, workspace: null });
