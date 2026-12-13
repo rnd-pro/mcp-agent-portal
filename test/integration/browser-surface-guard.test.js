@@ -384,7 +384,7 @@ describe('browser surface of the MCP proxy, files and lint', () => {
     assert.notEqual(read.isError, true, toolText(read));
   });
 
-  it('keeps the IDE tool channels away from browser pages and forwards only reads to backends', async () => {
+  it('keeps the IDE tool channels away from browser pages and forwards only reads to its own backends', async () => {
     assert.equal(await openSocket(ownPage(), '/mcp-ws'), 'refused 403');
     assert.equal(await openSocket(ownPage(), '/ws/client'), 'refused 403');
     assert.equal(await openSocket({}, '/mcp-ws'), 'open');
@@ -396,12 +396,37 @@ describe('browser surface of the MCP proxy, files and lint', () => {
       body: {},
     });
     assert.equal(forwardedWrite.status, 405);
+
+    // A Project Graph backend that another portal instance started for another checkout.
+    let foreign = http.createServer((_req, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ marker: 'foreign-backend-marker' }));
+    });
+    await new Promise((resolve) => foreign.listen(0, '127.0.0.1', resolve));
+    let backendsDir = path.join(process.env.PORTAL_LOCAL_GATEWAY_DIR, 'backends');
+    fs.mkdirSync(backendsDir, { recursive: true });
+    fs.writeFileSync(path.join(backendsDir, 'other.json'), JSON.stringify({
+      name: 'project-graph-mcp',
+      project: '/elsewhere/other-checkout/tmp',
+      pid: process.pid,
+      port: foreign.address().port,
+    }));
+    try {
+      let read = await send({ path: '/api/raw-file?path=/etc/hosts' });
+      assert.equal(read.status, 404);
+      assert.ok(!read.text.includes('foreign-backend-marker'));
+    } finally {
+      await new Promise((resolve) => foreign.close(resolve));
+    }
   });
 
   it('shows an untracked link to outside the project as a link, never its target content', async () => {
+    fs.symlinkSync(path.join(outside, 'secret.js'), path.join(projectRoot, 'leak.js'));
     let diff = await send({
-      path: `/api/git/diff?path=link-out&area=untracked`,
+      path: '/api/git/diff?path=leak.js&area=untracked',
     });
+    assert.equal(diff.status, 200, diff.text);
+    assert.match(diff.json.patch, /new file mode 120000/);
     assert.ok(!diff.text.includes('outside-marker'), diff.text);
   });
 });

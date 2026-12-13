@@ -241,7 +241,8 @@ function serveStaticFile(reqPath, method, res, options = {}) {
  * @param {MCPProxyManager} proxyManager
  */
 function proxyToBackend(req, res, url, proxyManager) {
-  // Read routes only: a backend's own write endpoints are not reachable through the portal.
+  // Read routes only, and only to a server of this portal that declares its port: a backend's own write
+  // endpoints, and backends that other portal instances started for other checkouts, are not reachable.
   if (req.method !== 'GET' && req.method !== 'HEAD') {
     res.writeHead(405, { 'Content-Type': 'application/json', Allow: 'GET, HEAD' });
     res.end(JSON.stringify({ error: 'Only read requests are forwarded to backend servers' }));
@@ -250,23 +251,6 @@ function proxyToBackend(req, res, url, proxyManager) {
   let serverName = url.searchParams.get('server') || 'project-graph';
   let serverDef = proxyManager.servers.get(serverName);
   let backendPort = serverDef ? serverDef.port : null;
-
-  if (!backendPort && serverName === 'project-graph') {
-    try {
-      let gwRoot = process.env.PORTAL_LOCAL_GATEWAY_DIR
-        || path.join(process.env.HOME || process.env.USERPROFILE || '/tmp', '.local-gateway');
-      let bgDir = path.join(gwRoot, 'backends');
-      if (fs.existsSync(bgDir)) {
-        let files = fs.readdirSync(bgDir).filter((f) => f.endsWith('.json'));
-        for (let f of files) {
-          let b = JSON.parse(fs.readFileSync(path.join(bgDir, f), 'utf8'));
-          if (b.name === 'project-graph-mcp' || b.project.includes('project-graph')) {
-            try { process.kill(b.pid, 0); backendPort = b.port; break; } catch (e) { /* process dead */ }
-          }
-        }
-      }
-    } catch (e) { /* backend discovery failed — will return 404 */ }
-  }
 
   if (backendPort) {
     let options = {
