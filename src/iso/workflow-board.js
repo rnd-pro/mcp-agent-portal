@@ -1789,6 +1789,9 @@ export function normalizeWorkflowRunInput(input = {}, opts = {}) {
     chatId: textOrNull(input.chatId ?? input.chat_id),
     // The project orchestrator session this run is a turn of (project-orchestrators.js), else null.
     projectOrchestrator: textOrNull(input.projectOrchestrator ?? input.project_orchestrator),
+    // The task input revision the run was started for (card.metadata.tracker.revision); a result for an
+    // older revision is fenced at settle instead of advancing the card.
+    inputRevision: nonNegativeIntOrNull(input.inputRevision ?? input.input_revision),
   };
 }
 

@@ -15,21 +15,31 @@ function pidIsAlive(pid) {
   }
 }
 
-function lockIsStale(lockPath, staleMs) {
-  let info;
+/**
+ * The holder record of a lockfile: pid, host, acquiredAt and the caller's own fields.
+ * @param {string} lockPath
+ * @returns {Record<string, any> | null} null when there is no readable lock
+ */
+export function readLockInfo(lockPath) {
   try {
-    info = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+    return JSON.parse(fs.readFileSync(lockPath, 'utf8'));
   } catch {
-    return false;
+    return null;
   }
-  if (!info || !Number.isInteger(info.pid)) return true;
+}
+
+function lockIsStale(lockPath, staleMs, isStale) {
+  let info = readLockInfo(lockPath);
+  if (!info) return false;
+  if (!Number.isInteger(info.pid)) return true;
   if (info.host === HOST && !pidIsAlive(info.pid)) return true;
+  if (isStale?.(info)) return true;
   return Date.now() - (info.acquiredAt || 0) > staleMs;
 }
 
 // Renaming the stale lock aside first means only one racer breaks it.
-function breakStaleLock(lockPath, staleMs) {
-  if (!lockIsStale(lockPath, staleMs)) return;
+function breakStaleLock(lockPath, staleMs, isStale) {
+  if (!lockIsStale(lockPath, staleMs, isStale)) return;
   let asidePath = `${lockPath}.broken.${process.pid}.${crypto.randomBytes(4).toString('hex')}`;
   try {
     fs.renameSync(lockPath, asidePath);
@@ -39,11 +49,12 @@ function breakStaleLock(lockPath, staleMs) {
   }
 }
 
-function createLockFile(lockPath) {
+function createLockFile(lockPath, info) {
   try {
     let fd = fs.openSync(lockPath, 'wx');
     try {
       fs.writeSync(fd, JSON.stringify({
+        ...info,
         pid: process.pid,
         host: HOST,
         acquiredAt: Date.now(),
@@ -60,10 +71,12 @@ function createLockFile(lockPath) {
 
 /**
  * Take an O_EXCL lockfile without waiting. A lock left by a dead process on this host, or one older
- * than `staleMs`, is broken first. Local filesystems only.
+ * than `staleMs`, or one the caller's `isStale` rejects, is broken first. Local filesystems only.
  * @param {string} lockPath
  * @param {object} [options]
  * @param {number} [options.staleMs]
+ * @param {Record<string, any>} [options.info] extra fields recorded with the holder (see readLockInfo)
+ * @param {(info: Record<string, any>) => boolean} [options.isStale] whether a live holder's lock is stale anyway
  * @returns {(() => void) | null} release function, or null when another live process holds the lock
  */
 export function tryFileLock(lockPath, options = {}) {
@@ -71,9 +84,9 @@ export function tryFileLock(lockPath, options = {}) {
   fs.mkdirSync(path.dirname(lockPath), {
     recursive: true,
   });
-  if (!createLockFile(lockPath)) {
-    breakStaleLock(lockPath, staleMs);
-    if (!createLockFile(lockPath)) return null;
+  if (!createLockFile(lockPath, options.info)) {
+    breakStaleLock(lockPath, staleMs, options.isStale);
+    if (!createLockFile(lockPath, options.info)) return null;
   }
   return () => {
     try {

@@ -113,6 +113,13 @@ export function createProjectOrchestrators({ stateGraph, now = () => Date.now(),
       turns: record?.turns ?? 0,
       lastTurn: record?.lastTurn ?? null,
       recentCards: record?.recentCards ?? [],
+      // The current Claude session begins at this chat message; earlier messages stay in the chat.
+      session: {
+        startIndex: 0,
+        replacedAt: null,
+        reason: null,
+      },
+      previousSessionIds: record?.previousSessionIds ?? [],
       createdAt: record?.createdAt ?? ts,
       updatedAt: ts,
     });
@@ -132,9 +139,10 @@ export function createProjectOrchestrators({ stateGraph, now = () => Date.now(),
    * @param {string|null} turn.taskId
    * @param {string|null} turn.sessionId session the turn resumed, null for the first turn
    * @param {object|null} turn.routing Agent Pool's routing decision of the turn
+   * @param {object|null} [turn.context] the turn's context preparation (orchestration/turn-context.js)
    * @returns {object|null}
    */
-  function recordTurn(key, { cardId, runId, taskId, sessionId, routing }) {
+  function recordTurn(key, { cardId, runId, taskId, sessionId, routing, context = null }) {
     let record = get(key);
     if (!record) return null;
     let provider = routing?.provider ?? null;
@@ -151,6 +159,7 @@ export function createProjectOrchestrators({ stateGraph, now = () => Date.now(),
         provider,
         model: routing?.model ?? null,
         tier: routing?.tier ?? null,
+        context,
         at: ts,
       },
       recentCards: [cardId, ...record.recentCards.filter(id => id !== cardId)].slice(0, RECENT_CARDS),
@@ -163,11 +172,46 @@ export function createProjectOrchestrators({ stateGraph, now = () => Date.now(),
     return Object.values(stateGraph.get(COLLECTION) ?? {});
   }
 
+  /**
+   * @param {string} chatId
+   * @returns {object|null} the project orchestrator record whose chat this is
+   */
+  function findByChat(chatId) {
+    return list().find(record => record.chatId === chatId) ?? null;
+  }
+
+  /**
+   * Start a new Claude session in the project's orchestrator chat (context compaction): the chat keeps
+   * the whole history, the new session begins with the checkpoint instead of the earlier turns.
+   * @param {string} key
+   * @param {object} change
+   * @param {number} change.startIndex first chat message of the new session
+   * @param {string|null} change.sessionId the replaced session
+   * @param {string} change.reason
+   * @returns {object|null}
+   */
+  function replaceSession(key, { startIndex, sessionId, reason }) {
+    let record = get(key);
+    if (!record) return null;
+    return save({
+      ...record,
+      session: {
+        startIndex,
+        replacedAt: now(),
+        reason,
+      },
+      previousSessionIds: [...(record.previousSessionIds ?? []), ...(sessionId ? [sessionId] : [])],
+      updatedAt: now(),
+    });
+  }
+
   return {
     get,
     ensure,
     recordTurn,
     list,
+    findByChat,
+    replaceSession,
   };
 }
 

@@ -1,0 +1,122 @@
+// A workflow board on a temporary state with an Agent Pool stub, for the orchestration tests. The stub
+// starts a task for every delegation and answers with the route the Portal resolved; a route the Portal
+// refused is refused, as Agent Pool's launch check does.
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+import { StateGraph } from '../../../src/node/state-graph.js';
+import { createWorkflowBoardService } from '../../../src/node/workflow-board-service.js';
+import { humanPrincipal } from '../../../src/node/server/principal.js';
+
+export function makePool() {
+  let pool = {
+    calls: [],
+    proxy: {
+      requestFromChild: async (server, _method, payload) => {
+        if (server !== 'agent-pool') return { content: [{ type: 'text', text: JSON.stringify({ ok: true, files: [] }) }] };
+        if (payload?.name !== 'delegate_task') return { content: [{ type: 'text', text: 'ok' }] };
+        let args = payload.arguments;
+        if (args.route?.refused) {
+          return {
+            content: [{ type: 'text', text: args.route.message }],
+            isError: true,
+            structuredContent: { routing: { refused: true, kind: 'routing', reason: args.route.reason, message: args.route.message, stage: args.route.stage } },
+          };
+        }
+        pool.calls.push(args);
+        let taskId = `${String(pool.calls.length).padStart(8, '0')}-0000-4000-8000-${String(process.pid).padStart(12, '0')}`;
+        return {
+          content: [{ type: 'text', text: `Started task ${taskId}` }],
+          structuredContent: { taskId, routing: { ...args.route } },
+        };
+      },
+      chatWsServer: { taskChatMap: new Map() },
+    },
+  };
+  return pool;
+}
+
+/**
+ * @param {object} [options]
+ * @param {string} [options.dir] state directory (a new temporary one by default)
+ * @param {boolean} [options.load] load the state found in `dir`
+ * @param {() => number} [options.now]
+ */
+export function createBoardHarness(options = {}) {
+  let dir = options.dir ?? fs.mkdtempSync(path.join(os.tmpdir(), 'orchestration-board-'));
+  let sg = new StateGraph({
+    snapshotPath: path.join(dir, 'state.json'),
+    walPath: path.join(dir, 'state.wal'),
+    chatsDir: path.join(dir, 'chats'),
+  });
+  if (options.load) sg.load();
+  // A restarted process's clock goes on from the time of the state it loads.
+  let latest = Math.max(0, ...Object.values(sg.get('workflowTransitions') ?? {}).map(event => event.createdAt ?? 0));
+  let clock = { value: Math.max(1_000, latest + 1_000) };
+  let idSeq = 0;
+  let pool = makePool();
+  let service = createWorkflowBoardService({
+    stateGraph: sg,
+    now: options.now ?? (() => clock.value++),
+    makeId: prefix => `${prefix}-${process.pid}-${++idSeq}`,
+    projectRoot: dir,
+    proxyManager: pool.proxy,
+    defaultPrincipal: humanPrincipal({ transport: { channel: 'loopback' }, label: 'local-human' }),
+  });
+  let board = service.ensureBoard();
+  service.updateWorkflowBoard({ patch: { automation: { globalParallelLimit: 99 } }, actor: 'test', reason: 'test' });
+
+  function readyCard(id, overrides = {}) {
+    return service.createOrUpdateCard({
+      id,
+      title: `Card ${id}`,
+      body: 'Work item.',
+      columnId: 'ready',
+      projectId: 'site',
+      domain: 'backend',
+      owner: 'orchestrator',
+      acceptanceCriteria: ['Done'],
+      actor: 'test',
+      ...overrides,
+    }).card;
+  }
+
+  function runOf(cardId) {
+    return Object.values(sg.get('workflowRuns') || {}).filter(run => run.cardId === cardId).at(-1) ?? null;
+  }
+
+  async function finish(cardId, text, status = 'completed') {
+    let run = runOf(cardId);
+    let runtimeTasks = new Map(run.taskIds.map(taskId => [taskId, {
+      id: taskId,
+      status,
+      completedAt: clock.value,
+      events: [{ text }],
+    }]));
+    await service.reconcileWorkflowRuntimeTasks({ boardId: board.id }, runtimeTasks);
+  }
+
+  async function close() {
+    await sg.flushChatWrites();
+    sg.flush();
+  }
+
+  function remove() {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+
+  return {
+    dir,
+    sg,
+    clock,
+    pool,
+    service,
+    board,
+    readyCard,
+    runOf,
+    finish,
+    close,
+    remove,
+  };
+}
