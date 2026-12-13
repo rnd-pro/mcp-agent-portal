@@ -17,6 +17,11 @@ import {
   handleGitChangesTool,
   isGitChangesTool,
 } from './git-changes-tools.js';
+import {
+  CONSULTATION_TOOLS,
+  handleConsultationTool,
+  isConsultationTool,
+} from './consultation-tools.js';
 
 const FINAL_AGENT_MESSAGE_TEXT_LIMIT = 4000;
 const INTERNAL_TASK_TOOL_TIMEOUT_MS = 600_000;
@@ -192,6 +197,7 @@ export const ORCHESTRATOR_META_TOOLS = [
   },
   ...WORKFLOW_BOARD_TOOLS,
   ...GIT_CHANGES_TOOLS,
+  ...CONSULTATION_TOOLS,
 ];
 
 const ORCHESTRATOR_TOOL_NAMES = new Set(
@@ -1168,6 +1174,13 @@ export async function handlePortalOrchestratorTool(
 ) {
   if (!isPortalOrchestratorTool(toolName)) {
     return errorResult(`Unknown Agent Portal orchestrator tool: ${toolName}`);
+  }
+
+  if (isConsultationTool(toolName)) {
+    return handleConsultationTool(proxyManager, toolName, args, {
+      source,
+      context: options.context,
+    });
   }
 
   let sg = await getStateGraph(options);

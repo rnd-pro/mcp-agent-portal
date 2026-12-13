@@ -1,0 +1,107 @@
+// Consultation: a bounded child request an agent run sends through the Portal. The peer answers once, on
+// the consult stage route of the resource policy, and the answer goes back to the run that asked, which
+// owns the decision. Agent Pool `consult_peer` runs it as a child of the initiator's task (its cost is
+// added to that task) and refuses it beyond the delegation limits: a consultation from a consultation,
+// more than maxConsultations per initiator, or past maxSpendUsd of their cost.
+import { resolveRoute } from '../resource-policy/resolve-route.js';
+
+const ANSWER_MARGIN_SECONDS = 90;
+
+export const CONSULTATION_TOOLS = [
+  {
+    name: 'request_consultation',
+    description: 'Ask a peer for one review of a proposal and get its verdict (AGREE, SUGGEST_CHANGES or DISAGREE) back in this call. The peer runs read-only on the consult route of the resource policy, as a child of your run: its cost is counted on your run, and the delegation limits apply. You keep the decision. Use it when a second opinion changes the decision; do not consult for routine work.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        context: {
+          type: 'string',
+          description: 'What the work is, its constraints and requirements.',
+        },
+        proposal: {
+          type: 'string',
+          description: 'The proposal or decision to review.',
+        },
+        previous_rounds: {
+          type: 'string',
+          description: 'Summary of earlier rounds when you revised the proposal.',
+        },
+        projectId: {
+          type: 'string',
+          description: 'Agent Portal project ID, for the project limits and route.',
+        },
+        cwd: {
+          type: 'string',
+          description: 'Checkout the peer may read.',
+        },
+        timeout: {
+          type: 'number',
+          description: 'Run time in seconds, at most the consult route\'s hard limit.',
+        },
+      },
+      required: [
+        'context',
+        'proposal',
+      ],
+    },
+  },
+];
+
+export function isConsultationTool(toolName = '') {
+  return CONSULTATION_TOOLS.some(tool => tool.name === toolName);
+}
+
+function refused(text, structuredContent = {}) {
+  return {
+    content: [{ type: 'text', text }],
+    structuredContent,
+    isError: true,
+  };
+}
+
+/**
+ * @param {object} proxyManager
+ * @param {string} toolName
+ * @param {object} args
+ * @param {object} options
+ * @param {string} options.source `mcp-http` for an agent run through the hub, else the Portal's own session
+ * @param {{verifiedTaskId?: string}} [options.context] the hub session's verified task binding
+ * @param {typeof resolveRoute} [options.resolve]
+ */
+export async function handleConsultationTool(proxyManager, toolName, args = {}, {
+  source,
+  context = {},
+  resolve = resolveRoute,
+} = {}) {
+  if (!isConsultationTool(toolName)) return refused(`Unknown consultation tool: ${toolName}`);
+  if (typeof proxyManager?.requestFromChild !== 'function') return refused('Agent Pool is not available.');
+  // A hub caller is an agent run: without a verified task binding there is no initiator to return the
+  // answer to or count its cost on.
+  let parentTaskId = context.verifiedTaskId ?? null;
+  if (source === 'mcp-http' && !parentTaskId) {
+    return refused('A consultation needs the verified task of the run that asks; this session has none.', {
+      reason: 'no_initiator',
+    });
+  }
+  let projectId = args.projectId ?? args.project_id ?? null;
+  let route = resolve({
+    stage: 'consult',
+    projectId,
+  });
+  if (route.refused) return refused(route.message, { routing: route });
+  let hardSeconds = route.limits?.hardSeconds ?? 0;
+  return proxyManager.requestFromChild('agent-pool', 'tools/call', {
+    name: 'consult_peer',
+    arguments: {
+      context: args.context,
+      proposal: args.proposal,
+      ...(args.previous_rounds ? { previous_rounds: args.previous_rounds } : {}),
+      ...(args.cwd ? { cwd: args.cwd } : {}),
+      ...(args.timeout ? { timeout: args.timeout } : {}),
+      route,
+      ...(parentTaskId ? { parent_task_id: parentTaskId } : {}),
+      ...(projectId ? { project_id: projectId } : {}),
+      wait: true,
+    },
+  }, (hardSeconds + ANSWER_MARGIN_SECONDS) * 1000);
+}
