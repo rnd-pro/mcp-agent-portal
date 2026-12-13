@@ -73,6 +73,9 @@ export function createTrackerHarness({ rows, dir }) {
     donePatch: {
       status: 'Done',
     },
+    waitingPatch: {
+      status: 'Waiting for user',
+    },
     coalesceMs: COALESCE_MS,
     concurrency: 4,
     onAlert: alert => alerts.push(alert),

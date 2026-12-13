@@ -231,9 +231,9 @@ export function createMainIntake({ service, sourceId, owner = null, context, car
       };
     },
     async owner_response(card, task, event) {
-      let answer = event.fingerprint
-        ? `The owner updated the task (${(event.changed ?? []).join(', ')}).`
-        : `The owner set the status to "${event.status}".`;
+      let answer = `Tracker owner response on row ${task.rowKey} (revision ${event.revision}): ${event.fingerprint
+        ? `the task was updated (${(event.changed ?? []).join(', ')}).`
+        : `the status was set to "${event.status}".`}`;
       let reply = service.replyToCard({
         boardId: card.boardId,
         cardId: card.id,

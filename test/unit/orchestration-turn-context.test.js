@@ -7,6 +7,7 @@ import path from 'node:path';
 import { createBoardHarness } from './fixtures/orchestration-board.js';
 import { validatePolicyDocument } from '../../src/node/resource-policy/policy-editor.js';
 import { resolveContextBudget } from '../../src/node/resource-policy/context-budget.js';
+import { prepareOrchestratorTurn } from '../../src/node/orchestration/turn-context.js';
 
 // The context of a project orchestrator turn: the budget from the resource policy, the checkpoint restore
 // of a new session, the replacement of a resumed session that outgrew the budget, and the park when the
@@ -52,6 +53,33 @@ describe('orchestrator turn context and budget', () => {
     assert.deepEqual(resolveContextBudget({}, {}), { tokens: 100_000, source: 'built-in' });
     let errors = validatePolicyDocument({ modelRouting: { contextBudget: { tokens: 10 } } });
     assert.ok(errors.some(error => /contextBudget/.test(error)), JSON.stringify(errors));
+  });
+
+  it('starts a MAIN chat turn from the MAIN checkpoint', () => {
+    writePolicy({});
+    harness = createBoardHarness();
+    let { orchestration } = harness.service;
+    let main = orchestration.ensureMain();
+    harness.readyCard('routed');
+    orchestration.record({
+      id: 'intake-main-test',
+      eventType: 'intake',
+      boardId: harness.board.id,
+      cardId: 'routed',
+      reason: 'MAIN took T-9.',
+      records: [
+        { type: 'intake', kind: 'ready', taskId: 'T-9', sourceId: 'fixture', rowKey: '9', revision: 1, fingerprint: 'f1', title: 'Routed' },
+        { type: 'decision', key: 'route:T-9', text: 'T-9 runs as card routed', reason: 'ready', sources: ['tracker:fixture#row9@rev1'], scope: 'main' },
+      ],
+    });
+    let args = { prompt: 'What is open?' };
+    let { turnContext, refusal } = prepareOrchestratorTurn({ stateGraph: harness.sg, orchestration, args, chatId: main.chatId });
+    assert.equal(refusal, null);
+    assert.equal(turnContext.scope, 'main');
+    assert.equal(turnContext.restored, true);
+    assert.match(args.prompt, /^Orchestration checkpoint \(MAIN, all projects\)/);
+    assert.match(args.prompt, /\[route:T-9\] T-9 runs as card routed; reason: ready \(sources: tracker:fixture#row9@rev1/);
+    assert.match(args.prompt, /What is open\?$/);
   });
 
   it('parks a turn whose mandatory context exceeds the budget, without starting it', async () => {

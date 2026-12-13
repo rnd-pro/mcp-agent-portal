@@ -6746,7 +6746,8 @@ export function createWorkflowBoardService(opts = {}) {
     let raw = cardId ? stateGraph.get(`workflowCards/${cardId}`) : null;
     if (!raw) return { ok: false, error: 'card_not_found' };
     let card = clone(raw);
-    let verdict = gate('card.control', principal, { boardId: board.id, cardId: card.id });
+    // The daemon relays an answer a person gave elsewhere (the tracker owner on the task's row).
+    let verdict = gate(isDaemonPrincipal(principal) ? 'daemon.bookkeeping' : 'card.control', principal, { boardId: board.id, cardId: card.id });
     if (!verdict.ok) return verdict;
     let ts = now();
     let state = card.metadata?.escalation ? normalizeWorkflowEscalationState(card.metadata.escalation) : null;
