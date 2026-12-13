@@ -7,6 +7,7 @@ import {
 import { normalizeWorkflowUsage } from '../../iso/workflow-board.js';
 import { compactRedacted, redactPayload, redactText } from '../chat-events/redaction.js';
 import { applyRunEvent } from '../chat-events/run-events.js';
+import { delegationEvent } from '../chat-events/config-events.js';
 import {
   cancelledEvent,
   closeCancelledMessages,
@@ -485,6 +486,7 @@ export class TaskRouter {
     }
     sg.updateChatTask(chatId, null, { expectedTaskId: taskId });
     sg.updateChat(chatId, { lastTaskStatus: 'cancelled' });
+    if (chat) this._updateDelegationLink(chat, 'cancelled');
     this.mcpProxy.broadcastMonitor?.({ jsonrpc: '2.0', method: 'patch', params: { path: 'chats.updated', value: chatId } });
   }
 
@@ -631,9 +633,28 @@ export class TaskRouter {
       lastTaskStatus = 'error';
     }
     sg.updateChat(chatId, { lastTaskStatus });
+    this._updateDelegationLink(chat, lastTaskStatus);
 
 
     this.mcpProxy.broadcastMonitor({ jsonrpc: '2.0', method: 'patch', params: { path: 'chats.updated', value: chatId } });
+  }
+
+  /**
+   * The parent chat's link to this child chat takes the child's run status.
+   * @param {object} chat
+   * @param {string} status
+   */
+  _updateDelegationLink(chat, status) {
+    if (!chat?.parentChatId) return;
+    let sg = this._getStateGraph();
+    let event = delegationEvent({
+      id: chat.id,
+      name: chat.name,
+      agent: chat.agent ?? null,
+      parentChatId: chat.parentChatId,
+    }, status);
+    let linked = sg.getChat(chat.parentChatId)?.messages?.some(message => message?.role === 'event' && message.key === event.key);
+    if (linked) sg.appendChatEvent(chat.parentChatId, event, { upsert: true });
   }
 
   _persistProjectTransactions(chat, taskId, text, parsedResult) {
