@@ -480,7 +480,7 @@ export class GroupManager extends Symbiote {
 
         if (serviceTierEl) {
           let previousServiceTier = serviceTierEl.value;
-          let serviceTiers = modelServiceTiers(addProvider, activeModel, this._codexModelsMetadata);
+          let serviceTiers = modelServiceTiers(provider, activeModel, this._codexModelsMetadata);
           serviceTierEl.replaceChildren(...serviceTiers.map(tier => makeOption(tier)));
           serviceTierEl.hidden = serviceTiers.length === 0;
           serviceTierEl.disabled = serviceTiers.length === 0;
@@ -618,7 +618,7 @@ export class GroupManager extends Symbiote {
     }
 
     if (serviceTierEl) {
-      let serviceTiers = modelServiceTiers(addProvider, activeModel, this._codexModelsMetadata);
+      let serviceTiers = modelServiceTiers(provider, activeModel, this._codexModelsMetadata);
       serviceTierEl.replaceChildren(...serviceTiers.map(tier => makeOption(tier)));
       serviceTierEl.hidden = serviceTiers.length === 0;
       serviceTierEl.disabled = serviceTiers.length === 0;

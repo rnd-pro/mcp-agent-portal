@@ -60,9 +60,6 @@ export class McpCatalogSection extends Symbiote {
     badgeClass: 'mp-category-badge',
     count: 0,
     catalogItems: [],
-    onServerAction: (e) => {
-      this.getRootNode().host?.$.onServerAction?.(e);
-    },
   };
 }
 

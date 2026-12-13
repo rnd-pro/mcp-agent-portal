@@ -20,7 +20,7 @@ ToolCard.template = html`
 </sn-card>
 `;
 
-ToolCard.rootStyles = `
+let css = `
 :host,
 te-tool-card {
   display: block;
@@ -56,7 +56,7 @@ te-tool-card {
   margin-bottom: 6px;
 }
 `;
-ToolCard.rootStyles = cssShared + ToolCard.rootStyles;
+ToolCard.rootStyles = cssShared + css;
 
 ToolCard.reg('te-tool-card');
 export default ToolCard;

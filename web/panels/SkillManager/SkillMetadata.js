@@ -110,7 +110,11 @@ export class SkillMetadata extends Symbiote {
     this._renderEmpty('Select a markdown file');
 
     events.addEventListener('agent-portal-file-loaded', event => {
-      this._current = event.detail;
+      let detail = event.detail;
+      // The editor echoes every metadata edit back; the fields already show it, and rebuilding them
+      // would drop the focus and the value being typed.
+      if (detail?.path === this._current?.path && detail?.content === this._current?.content) return;
+      this._current = detail;
       this.renderMetadata();
     });
   }
