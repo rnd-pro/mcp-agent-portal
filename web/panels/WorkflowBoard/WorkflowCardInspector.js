@@ -90,6 +90,16 @@ function text(value, fallback = '') {
   return out || fallback;
 }
 
+function detailFreshness(card) {
+  let run = card?.run ?? card?.runs?.[0] ?? null;
+  return [
+    card?.version,
+    run?.id,
+    run?.status,
+    run?.updatedAt,
+  ].join(':');
+}
+
 // The inspector shares the board's separated status taxonomy (workflow-card-presentation.js):
 // 'state' execution, 'status' positive outcome, 'error' / 'warning' problems, '' quiet.
 const statusKind = statusChipKind;
@@ -293,12 +303,18 @@ export class WorkflowCardInspector extends Symbiote {
 
   // Fetch the full card detail once per id (session cache) and re-render on arrival if the card is
   // still selected. A fetch already in flight or a cached detail short-circuits.
+  // A detail is also refetched when the face card moved on since it was fetched: the board version
+  // of the face projection does not advance for a run-only change (a run paused or suspended).
   #ensureCardDetail(card, board) {
     if (!this._detailCache) this._detailCache = new Map();
     if (!this._detailPending) this._detailPending = new Set();
+    if (!this._detailFreshness) this._detailFreshness = new Map();
     let cardId = text(card?.id);
-    if (!cardId || this._detailCache.has(cardId) || this._detailPending.has(cardId)) return;
+    let freshness = detailFreshness(card);
+    let fresh = this._detailCache.has(cardId) && this._detailFreshness.get(cardId) === freshness;
+    if (!cardId || fresh || this._detailPending.has(cardId)) return;
     this._detailPending.add(cardId);
+    this._detailFreshness.set(cardId, freshness);
     fetchWorkflowCardDetail({
       cardId,
       boardId: board?.boardId || board?.id,
@@ -323,6 +339,7 @@ export class WorkflowCardInspector extends Symbiote {
   clearDetailCache() {
     this._detailCache?.clear();
     this._detailPending?.clear();
+    this._detailFreshness?.clear();
   }
 
   // Surface the quality-audit outcome: the verdict (pass / reject / pending), the auditor and any
