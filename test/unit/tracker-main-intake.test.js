@@ -1,0 +1,289 @@
+import { after, afterEach, before, describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+import { createTrackerHarness } from './fixtures/tracker-main-board.js';
+
+// MAIN's tracker intake on the TEST path: a JSON task file, the board with an Agent Pool stub.
+describe('MAIN tracker intake and input revisions', () => {
+  let configDir;
+  let previousConfigPath;
+  let harness;
+
+  before(() => {
+    configDir = fs.mkdtempSync(path.join(os.tmpdir(), 'main-intake-config-'));
+    previousConfigPath = process.env.PORTAL_CONFIG_PATH;
+    process.env.PORTAL_CONFIG_PATH = path.join(configDir, 'agent-portal.json');
+  });
+
+  after(() => {
+    if (previousConfigPath === undefined) delete process.env.PORTAL_CONFIG_PATH;
+    else process.env.PORTAL_CONFIG_PATH = previousConfigPath;
+    fs.rmSync(configDir, { recursive: true, force: true });
+  });
+
+  afterEach(async () => {
+    await harness.close();
+    harness.remove();
+  });
+
+  it('acknowledges an edit made while a stage runs once, fences the stale result and returns only the current revision', async () => {
+    harness = createTrackerHarness({
+      rows: [
+        {
+          id: 'T-1',
+          title: 'Write the page',
+          description: 'One page.',
+          acceptance: 'The page exists',
+        },
+      ],
+    });
+    let { service } = harness;
+    await harness.poll();
+    let cardId = 'tracker-t-1';
+    assert.equal(harness.runOf(cardId).inputRevision, 1);
+    assert.deepEqual(harness.records('intake', cardId).map(record => `${record.kind}@${record.revision}`), ['ready@1']);
+    await harness.finish(cardId, 'Plan: write one page.');
+    await service.orchestrateWorkItem({ cardId, force: true });
+    let executeRun = harness.runOf(cardId);
+    assert.equal(executeRun.routing.stage, 'execute');
+    assert.equal(executeRun.inputRevision, 1);
+
+    // Two quick edits coalesce into one revision with the final text.
+    harness.editRow('T-1', { description: 'Two pages.' });
+    assert.deepEqual((await harness.poll()).events, []);
+    harness.editRow('T-1', { description: 'Three pages.', acceptance: 'Three pages exist' });
+    assert.deepEqual((await harness.poll()).events, [], 'a new edit restarts the coalescing window');
+    let applied = await harness.poll(1_500);
+    assert.deepEqual(applied.events, [{ taskId: 'T-1', kind: 'requirement_change', revision: 2 }]);
+    let card = service.getCard(cardId);
+    assert.equal(card.body, 'Three pages.');
+    assert.deepEqual(card.acceptanceCriteria, ['Three pages exist']);
+    assert.equal(card.metadata.tracker.revision, 2);
+    assert.match(harness.row('T-1').notification, /^Revision 2 acknowledged by w1: the running stage finishes/);
+
+    // A duplicate delivery of the same event changes nothing.
+    assert.deepEqual((await harness.poll()).events, []);
+    let event = {
+      kind: 'requirement_change',
+      key: `T-1:input:2:${card.metadata.tracker.fingerprint}`,
+      revision: 2,
+      fingerprint: card.metadata.tracker.fingerprint,
+      changed: ['acceptance', 'description'],
+    };
+    let task = {
+      taskId: 'T-1',
+      rowKey: '1',
+      title: 'Write the page',
+      status: 'In progress',
+      fields: harness.row('T-1'),
+    };
+    let again = await harness.dispatcher.applyEvent(cardId, task, event);
+    assert.match(again.note, /^Revision 2 acknowledged/);
+    assert.equal(harness.records('input_revision', cardId).length, 1, 'the revision is applied once');
+    assert.equal(harness.records('intake', cardId).filter(record => record.kind === 'requirement_change').length, 1);
+
+    // The stage of revision 1 ends: its result is fenced, the card is replanned, nothing is returned.
+    let callsBefore = harness.pool.calls.length;
+    await harness.finish(cardId, 'Wrote one page.');
+    card = service.getCard(cardId);
+    assert.equal(card.columnId, 'ready');
+    assert.deepEqual(harness.records('runtime_reconcile', cardId).at(-1).fenced, { runRevision: 1, cardRevision: 2 });
+    assert.equal(card.metadata.plan, undefined, 'no hand-off of the stale result');
+    assert.equal((card.metadata.returns ?? []).some(item => item.runId === executeRun.id), false, 'no return minted for the stale result');
+    assert.equal((await harness.poll()).finished.length, 0);
+    assert.equal(harness.row('T-1').status, 'In progress');
+
+    await service.orchestrateWorkItem({ cardId, force: true });
+    assert.equal(harness.pool.calls.length, callsBefore + 1, 'only the replanning turn starts');
+    assert.equal(harness.runOf(cardId).inputRevision, 2);
+    await harness.finish(cardId, 'Plan: write three pages.');
+    harness.moveCard(cardId, 'done');
+    let closed = await harness.poll();
+    assert.deepEqual(closed.finished, [{ taskId: 'T-1', state: 'done' }]);
+    assert.equal(harness.row('T-1').status, 'Done');
+    assert.deepEqual(harness.records('delivery', cardId).map(record => record.revision), [2]);
+    let main = service.orchestration.checkpoints.get('main');
+    assert.equal(main.commitments.find(item => item.key === 'deliver:T-1').status, 'done');
+    assert.deepEqual(main.decisions.filter(item => item.key === 'acceptance:T-1').map(item => [item.text, item.active]), [
+      ['The page exists', false],
+      ['Three pages exist', true],
+    ]);
+  });
+
+  it('keeps a closed result of an older revision off the row and replans the card when the edit settles', async () => {
+    harness = createTrackerHarness({
+      rows: [
+        {
+          id: 'T-2',
+          title: 'Fix the footer',
+          description: 'Align it.',
+        },
+      ],
+    });
+    let { service, sg } = harness;
+    await harness.poll();
+    let cardId = 'tracker-t-2';
+    await harness.finish(cardId, 'Plan: align it.');
+    sg.commit([
+      {
+        op: 'set',
+        path: `workflowChecks/${cardId}`,
+        value: {
+          cardId,
+          checks: {
+            audit: { status: 'passed', signedBy: 'auditor' },
+          },
+        },
+      },
+    ], 'test');
+    // The board closes revision 1 while the owner's edit is still settling.
+    harness.editRow('T-2', { description: 'Align it and add the year.' });
+    harness.moveCard(cardId, 'done');
+    let stale = await harness.poll();
+    assert.deepEqual(stale.finished, []);
+    assert.equal(harness.alerts.at(-1).reason, 'stale_result');
+    assert.equal(harness.row('T-2').status, 'In progress');
+
+    let callsBefore = harness.pool.calls.length;
+    let settled = await harness.poll(1_500);
+    assert.deepEqual(settled.events, [{ taskId: 'T-2', kind: 'requirement_change', revision: 2 }]);
+    let card = service.getCard(cardId);
+    assert.notEqual(card.columnId, 'done', 'the closed card is replanned');
+    assert.equal(harness.records('input_revision', cardId).at(-1).outcome, 'replan');
+    assert.deepEqual(harness.records('input_revision', cardId).at(-1).clearedChecks, ['audit']);
+    assert.equal(sg.get(`workflowChecks/${cardId}`).checks.audit, undefined, 'the audit of revision 1 no longer counts');
+    assert.equal(harness.pool.calls.length, callsBefore + 1, 'the replanning turn starts');
+    assert.equal(harness.runOf(cardId).inputRevision, 2);
+    assert.equal(harness.row('T-2').status, 'In progress');
+  });
+
+  it('reopens a card closed during an edit even while its run still ends, and fences that run', async () => {
+    harness = createTrackerHarness({
+      rows: [
+        {
+          id: 'T-7',
+          title: 'Fix the header',
+          description: 'Align it.',
+        },
+      ],
+    });
+    await harness.poll();
+    let cardId = 'tracker-t-7';
+    harness.editRow('T-7', { description: 'Align it and add the logo.' });
+    harness.moveCard(cardId, 'done');
+    await harness.settle();
+    assert.equal(harness.service.getCard(cardId).columnId, 'ready');
+    assert.equal(harness.row('T-7').status, 'In progress');
+    await harness.finish(cardId, 'Plan: align it.');
+    assert.deepEqual(harness.records('runtime_reconcile', cardId).at(-1).fenced, { runRevision: 1, cardRevision: 2 });
+    assert.equal(harness.service.getCard(cardId).columnId, 'ready');
+    assert.equal((await harness.poll()).finished.length, 0);
+  });
+
+  it('ignores drafts and its own row writes; pause, resume and cancellation map existing statuses', async () => {
+    harness = createTrackerHarness({
+      rows: [
+        {
+          id: 'T-3',
+          title: 'Draft idea',
+          status: 'Draft',
+        },
+        {
+          id: 'T-4',
+          title: 'Rename the job',
+          description: 'Use the new name.',
+        },
+      ],
+    });
+    let { service } = harness;
+    let first = await harness.poll();
+    assert.deepEqual(first.claimed.map(item => item.taskId), ['T-4']);
+    assert.equal(harness.events(event => event.cardId === 'tracker-t-3').length, 0, 'a draft starts nothing');
+    let cardId = 'tracker-t-4';
+    let eventsBefore = harness.events().length;
+    // The queue's own writes (status, session, claim, acknowledgements) are no events.
+    let quiet = await harness.settle();
+    assert.deepEqual(quiet.events, []);
+    assert.equal(harness.events().length, eventsBefore);
+
+    harness.editRow('T-4', { status: 'Draft' });
+    assert.deepEqual((await harness.poll()).events.map(item => item.kind), ['pause']);
+    assert.ok(service.getCard(cardId).blockers.includes('Paused in the tracker.'));
+    assert.match(harness.row('T-4').notification, /^Paused by w1/);
+    assert.deepEqual((await harness.poll()).events, [], 'a pause is applied once');
+
+    harness.editRow('T-4', { status: 'In progress' });
+    assert.deepEqual((await harness.poll()).events.map(item => item.kind), ['resume']);
+    assert.equal(service.getCard(cardId).blockers.includes('Paused in the tracker.'), false);
+
+    harness.editRow('T-4', { status: 'Cancelled' });
+    let cancelled = await harness.poll();
+    assert.deepEqual(cancelled.events.map(item => item.kind), ['cancellation']);
+    let card = service.getCard(cardId);
+    assert.equal(card.columnId, 'rejected');
+    assert.equal(card.metadata.resolution.status, 'cancelled');
+    assert.equal(harness.row('T-4').claim, '');
+    assert.match(harness.row('T-4').notification, /^Cancelled by w1/);
+    harness.editRow('T-4', { status: 'Ready' });
+    let later = await harness.poll();
+    assert.deepEqual(later.claimed, []);
+    assert.deepEqual(later.skipped.filter(item => item.taskId === 'T-4').map(item => item.reason), ['already_cancelled']);
+  });
+
+  it('releases a reassigned task and takes it back only through a fresh claim', async () => {
+    harness = createTrackerHarness({
+      rows: [
+        {
+          id: 'T-5',
+          title: 'Update the index',
+          description: 'Add the new pages.',
+        },
+      ],
+    });
+    let { service } = harness;
+    await harness.poll();
+    let cardId = 'tracker-t-5';
+    let firstClaim = harness.row('T-5').claim;
+    harness.editRow('T-5', { assignee: 'w2' });
+    let released = await harness.poll();
+    assert.deepEqual(released.events.map(item => item.kind), ['reassignment']);
+    assert.equal(harness.row('T-5').claim, '');
+    assert.ok(service.getCard(cardId).blockers.some(blocker => blocker.startsWith('Reassigned in the tracker')));
+
+    harness.editRow('T-5', { assignee: 'w1' });
+    let back = await harness.poll();
+    assert.deepEqual(back.claimed.map(item => item.taskId), ['T-5']);
+    assert.notEqual(harness.row('T-5').claim, firstClaim, 'a new claim');
+    assert.equal(service.getCard(cardId).blockers.some(blocker => blocker.startsWith('Reassigned in the tracker')), false);
+    assert.equal(harness.records('intake', cardId).filter(record => record.kind === 'ready').length, 2, 'MAIN takes it again with the new claim');
+  });
+
+  it('applies a priority change without fencing the running stage', async () => {
+    harness = createTrackerHarness({
+      rows: [
+        {
+          id: 'T-6',
+          title: 'Tune the cache',
+          description: 'Shorter TTL.',
+          priority: 'normal',
+        },
+      ],
+    });
+    let { service } = harness;
+    await harness.poll();
+    let cardId = 'tracker-t-6';
+    harness.editRow('T-6', { priority: 'high' });
+    let changed = await harness.settle();
+    assert.deepEqual(changed.events, [{ taskId: 'T-6', kind: 'priority', revision: 2 }]);
+    let card = service.getCard(cardId);
+    assert.equal(card.priority, 'high');
+    assert.equal(card.metadata.tracker.revision, 2);
+    assert.equal(card.metadata.tracker.workRevision, 1);
+    await harness.finish(cardId, 'Plan: shorten the TTL.');
+    assert.equal(harness.records('runtime_reconcile', cardId).at(-1).fenced, undefined);
+    assert.equal(service.getCard(cardId).columnId, 'in-progress', 'the plan is handed to execution');
+  });
+});

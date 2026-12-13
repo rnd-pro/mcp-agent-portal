@@ -3,12 +3,13 @@ import path from 'node:path';
 
 import { tryFileLock } from '../ops/file-lock.js';
 import { createQueueJournal } from './queue-journal.js';
-import { createClaimWriter, rowGuard } from './tracker-claim.js';
+import { createClaimWriter } from './tracker-claim.js';
+import { createRowWriter } from './tracker-row-writes.js';
+import { inputSnapshot } from './input-revision.js';
+import { createTaskEvents } from './tracker-task-events.js';
 import {
   DEFAULT_FIELDS,
-  fillTemplate,
   findTask,
-  formatClaim,
   formatTrackerDate,
   mappedPatch,
   taskFromRow,
@@ -25,6 +26,7 @@ import {
  * A run's state, optionally with what to write back once it finished.
  * @typedef {object} TrackerRunReport
  * @property {TrackerRunState} state
+ * @property {number|null} [revision] the input revision the run's result belongs to
  * @property {string} [output] where the run's output lives (the mapped output field)
  * @property {string} [notification] result message for people (overrides the configured template)
  * @property {string} [kind] why a waiting run waits: 'decision' (a person must decide) or another wait
@@ -32,10 +34,14 @@ import {
  */
 
 /**
- * Runs claimed tasks. `start` must be idempotent per task id: after a crash the queue calls it again.
+ * Runs claimed tasks. `start` must be idempotent per task id: after a crash the queue calls it again. The
+ * optional `applyEvent` (a logical event of a running task, idempotent per event key) and `delivered` (the
+ * result is on the row) let a dispatcher follow the task; without them it sees only ready tasks and results.
  * @typedef {object} TrackerDispatcher
- * @property {(task: TrackerTask) => Promise<{ sessionId: string }>} start
+ * @property {(task: TrackerTask & {revision?: number, fingerprint?: string}) => Promise<{ sessionId: string }>} start
  * @property {(sessionId: string) => Promise<TrackerRunState | TrackerRunReport>} status
+ * @property {(sessionId: string, task: TrackerTask, event: import('./input-revision.js').TaskEvent) => Promise<{ note?: string }>} [applyEvent]
+ * @property {(delivery: {taskId: string, sessionId: string|null, revision: number|null, state: string, output: string|null}) => Promise<void>|void} [delivered]
  */
 
 /**
@@ -64,6 +70,12 @@ import {
  * @property {import('./tracker-rows.js').TrackerDateFormat} [dateFormat] for the startedAt and finishedAt fields
  * @property {{ done?: string, failed?: string, waiting?: string, decision?: string }} [notifications] templates
  *   for the notification field; placeholders: {taskId} {owner} {sessionId} {reason}
+ * @property {string[]} [contextFields] row fields that are part of the task input (as the dispatcher reads them)
+ * @property {Record<string, string>} [cardFields] row fields mapped onto card fields, also part of the input
+ * @property {string[]} [inputFields] the task input fields; default: title, description, contextFields, cardFields
+ * @property {{ pause?: string[], cancel?: string[] }} [statusEvents] existing statuses that pause or cancel a
+ *   running task (case-insensitive); leaving a pause status resumes it
+ * @property {number} [coalesceMs] how long an input edit must stay unchanged before it becomes a revision
  * @property {number} [concurrency] tasks this installation runs at once
  * @property {number} [leaseTtlMs] claim lifetime; renewed while the task runs
  * @property {number} [settleMs] wait before re-reading a written claim (sources without compareAndSet)
@@ -79,6 +91,7 @@ import {
  * @property {Array<{ taskId: string, rowKey: string, sessionId: string }>} claimed
  * @property {Array<{ taskId: string, state: string, reason?: string }>} finished
  * @property {Array<{ taskId: string, rowKey: string, reason: string, duplicateOf?: string }>} skipped
+ * @property {Array<{ taskId: string, kind: string, revision: number }>} events logical events delivered
  */
 
 const DEFAULT_SKIP_STATUSES = [
@@ -110,6 +123,7 @@ function emptyResult(busy = false) {
     claimed: [],
     finished: [],
     skipped: [],
+    events: [],
   };
 }
 
@@ -138,6 +152,7 @@ export function createTrackerQueue(options) {
     failedPatch = {},
     waitingPatch = {},
     dateFormat = 'iso',
+    coalesceMs = 60_000,
     concurrency = 1,
     leaseTtlMs = 60 * 60_000,
     settleMs = 15_000,
@@ -225,9 +240,37 @@ export function createTrackerQueue(options) {
     return !eligibleStatuses || eligibleStatuses.has(status);
   }
 
-  function writeRow(task, patch) {
-    return source.updateRow(task.rowKey, patch, rowGuard(task, fields));
-  }
+  let { writeRow, withWrittenStatus, finish, reportProgress, renewClaim, acknowledge, release } = createRowWriter({
+    source,
+    fields,
+    owner,
+    journal,
+    patches: {
+      claimed: claimedPatch,
+      done: donePatch,
+      failed: failedPatch,
+      waiting: waitingPatch,
+    },
+    notifications,
+    dateFormat,
+    leaseTtlMs,
+    alert,
+    onDelivered: delivery => dispatcher.delivered?.(delivery),
+    now,
+  });
+  let { inputFields, applyTaskEvents, revisionVerified } = createTaskEvents({
+    dispatcher,
+    fields,
+    writtenFields,
+    options,
+    coalesceMs,
+    owner,
+    journal,
+    assignedHere,
+    acknowledge,
+    release,
+    now,
+  });
 
   let writeClaim = createClaimWriter({
     source,
@@ -241,41 +284,6 @@ export function createTrackerQueue(options) {
     readTasks,
   });
 
-  async function finish(entry, task, state, reason, result, report = {}) {
-    if (task && task.claim?.token === entry.token) {
-      let message = report.notification ?? fillTemplate(notifications[state], {
-        taskId: entry.taskId,
-        owner,
-        sessionId: entry.sessionId ?? '',
-        reason: reason ?? 'run failed',
-      });
-      // The claim is cleared first, so a claim field shared with the notification field ends up holding the message.
-      await writeRow(task, {
-        [fields.claim]: '',
-        ...(state === 'done' ? donePatch : failedPatch),
-        ...mappedPatch([
-          [fields.finishedAt, formatTrackerDate(now(), dateFormat)],
-          [fields.notification, message],
-          ...(report.output ? [[fields.output, report.output]] : []),
-        ]),
-      });
-    }
-    journal.put({
-      ...entry,
-      state,
-      ...(reason ? { reason } : {}),
-      updatedAt: now(),
-    });
-    result.finished.push({
-      taskId: entry.taskId,
-      state,
-      ...(reason ? { reason } : {}),
-    });
-    // Completion event: alert plugins on both outcomes, so whoever submitted the task resumes on it.
-    if (state === 'failed') alert('task_failed', `Task ${entry.taskId} failed: ${reason ?? 'run failed'}.`, entry.taskId);
-    else alert('task_done', `Task ${entry.taskId} is done${report.output ? `: ${report.output}` : ''}.`, entry.taskId);
-  }
-
   async function dispatch(entry, task, result) {
     if (!task) {
       await finish(entry, task, 'failed', 'row_missing', result);
@@ -286,6 +294,8 @@ export function createTrackerQueue(options) {
       ({ sessionId } = await dispatcher.start({
         ...task,
         claimedStatus: entry.claimedStatus ?? task.status,
+        revision: entry.revision ?? 1,
+        fingerprint: entry.fingerprint ?? null,
       }));
     } catch (error) {
       await finish(entry, task, 'failed', `dispatch_failed: ${error.message}`, result);
@@ -310,79 +320,27 @@ export function createTrackerQueue(options) {
     });
   }
 
-  // The claim cell value; a claim field shared with the notification field keeps the waiting note below it.
-  function claimCell(entry, expiresAt) {
-    let claim = formatClaim({
-      owner,
-      token: entry.token,
-      expiresAt,
-    });
-    return fields.claim === fields.notification && entry.note ? `${claim}\n${entry.note}` : claim;
-  }
-
-  // Running and waiting runs report their state to the row once per change: a decision wait writes
-  // waitingPatch and alerts, other waits only a note, and running again clears the note.
-  async function reportProgress(entry, task, report) {
-    let waiting = report.state === 'waiting';
-    let reported = waiting ? `waiting:${report.kind ?? ''}:${report.reason ?? ''}` : 'running';
-    if (!task || task.claim?.token !== entry.token || (entry.reported ?? 'running') === reported) return entry;
-    let decision = waiting && report.kind === 'decision';
-    let wasDecision = String(entry.reported ?? '').startsWith('waiting:decision:');
-    let note = waiting ? fillTemplate(notifications[decision ? 'decision' : 'waiting'], {
-      taskId: entry.taskId,
-      owner,
-      sessionId: entry.sessionId ?? '',
-      reason: report.reason ?? report.kind ?? 'waiting',
-    }) : '';
-    let updated = {
-      ...entry,
-      reported,
-      note,
-      updatedAt: now(),
-    };
-    let patch = {
-      ...(decision ? waitingPatch : wasDecision ? claimedPatch : {}),
-      ...(fields.notification === fields.claim ? {
-        [fields.claim]: claimCell(updated, entry.expiresAt),
-      } : mappedPatch([
-        [fields.notification, note],
-      ])),
-    };
-    await writeRow(task, patch);
-    journal.put(updated);
-    if (decision) alert('task_needs_decision', `Task ${entry.taskId} needs a decision: ${report.reason ?? 'see the board'}.`, entry.taskId);
-    return updated;
-  }
-
-  async function renewClaim(entry, task) {
-    if (!task) return;
-    let current = task.claim;
-    if (current && current.token !== entry.token && current.expiresAt > now()) {
-      alert('claim_conflict', `Task ${entry.taskId} is claimed by ${current.owner} while ${owner} runs it.`, entry.taskId);
-      return;
-    }
-    let renewDue = current?.token !== entry.token || entry.expiresAt - now() < leaseTtlMs / 2;
-    if (!renewDue) return;
-    let expiresAt = now() + leaseTtlMs;
-    await writeRow(task, {
-      [fields.claim]: claimCell(entry, expiresAt),
-    });
-    journal.put({
-      ...entry,
-      rowKey: task.rowKey,
-      expiresAt,
-      updatedAt: now(),
-    });
-  }
-
   async function reconcileActive(tasks, result) {
-    for (let entry of journal.active()) {
-      let task = findTask(tasks, entry.taskId, entry.rowKey);
-      if (entry.state === 'claimed') {
-        await dispatch(entry, task, result);
+    for (let active of journal.active()) {
+      let task = findTask(tasks, active.taskId, active.rowKey);
+      if (active.state === 'claimed') {
+        await dispatch(active, task, result);
+        continue;
+      }
+      let entry = await applyTaskEvents(active, task, result);
+      if (entry.state !== 'running') continue;
+      // A task the owner paused keeps its claim and the pause acknowledgement until it resumes.
+      if (entry.paused) {
+        await renewClaim(entry, task);
         continue;
       }
       let report = runReport(await dispatcher.status(entry.sessionId ?? ''));
+      if (report.state === 'done' && !revisionVerified(entry, task, report)) {
+        alert('stale_result', `Task ${entry.taskId}: the result of revision ${report.revision ?? '?'} is not returned; the row is at revision ${entry.revision ?? 1}${entry.pending ? ' with an edit settling' : ''}.`, entry.taskId);
+        report = {
+          state: 'running',
+        };
+      }
       if (report.state === 'running' || report.state === 'waiting') {
         await renewClaim(await reportProgress(entry, task, report), task);
         continue;
@@ -433,9 +391,10 @@ export function createTrackerQueue(options) {
     let running = journal.active().length;
     for (let task of canonicalTasks(tasks, result)) {
       if (!takenHere(task)) continue;
+      // A task released by a reassignment is claimed afresh when it comes back (a new ownership check).
       let entry = journal.get(task.taskId);
-      if (entry) {
-        if (entry.state === 'done' || entry.state === 'failed') skip(result, task, `already_${entry.state}`);
+      if (entry && entry.state !== 'released') {
+        if (['done', 'failed', 'cancelled'].includes(entry.state)) skip(result, task, `already_${entry.state}`);
         continue;
       }
       if (!task.title) {
@@ -471,23 +430,30 @@ export function createTrackerQueue(options) {
         }
         continue;
       }
-      /** @type {JournalEntry} */
-      let claimed = {
-        taskId: fresh.taskId,
-        rowKey: fresh.rowKey,
-        token: claim.token,
-        state: 'claimed',
-        claimedStatus: fresh.status,
-        expiresAt: claim.expiresAt,
-        updatedAt: now(),
-      };
-      journal.put(claimed);
+      // The claim takes the task at the input revision the row states now.
+      let snapshot = inputSnapshot(fresh.fields, inputFields);
       let startPatch = {
         ...claimedPatch,
         ...mappedPatch([
           [fields.startedAt, formatTrackerDate(now(), dateFormat)],
         ]),
       };
+      /** @type {JournalEntry} */
+      let claimed = withWrittenStatus({
+        ...(entry ? { handled: entry.handled } : {}),
+        taskId: fresh.taskId,
+        rowKey: fresh.rowKey,
+        token: claim.token,
+        state: 'claimed',
+        claimedStatus: fresh.status,
+        lastStatus: fresh.status,
+        revision: (entry?.revision ?? 0) + (entry?.fingerprint === snapshot.fingerprint ? 0 : 1),
+        fingerprint: snapshot.fingerprint,
+        inputValues: snapshot.values,
+        expiresAt: claim.expiresAt,
+        updatedAt: now(),
+      }, startPatch);
+      journal.put(claimed);
       let claimedTask = {
         ...fresh,
         claim,

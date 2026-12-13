@@ -1,0 +1,185 @@
+// Input revisions and logical events of a claimed tracker task. The input is the set of row fields that
+// state the task (title, description, context, priority, acceptance, related, project); its fingerprint
+// never covers a field the queue writes, so the queue's own status and output updates are not changes.
+// Each poll compares the row with what the journal entry last applied:
+// - an input change is acted on once it stayed the same for `coalesceMs` (edits coalesce), and becomes a
+//   new input revision (a requirement change, an owner response while a decision is open, or a priority);
+// - a status change someone else made maps an existing status onto pause, resume, cancellation or an
+//   owner response; the status the queue wrote itself is ignored;
+// - an assignee other than this worker is a reassignment.
+// A missed event is the difference between the row and the entry, so it is recovered on the next poll;
+// every event has a stable key, and a key already handled is not delivered again.
+import crypto from 'node:crypto';
+
+const HANDLED_KEYS_KEPT = 50;
+
+export const DEFAULT_STATUS_EVENTS = {
+  pause: ['draft'],
+  cancel: ['rejected', 'cancelled'],
+};
+
+function hash(value) {
+  return crypto.createHash('sha256').update(value).digest('hex').slice(0, 16);
+}
+
+function normalize(value) {
+  return String(value ?? '').trim().replace(/\s+/g, ' ');
+}
+
+/**
+ * @typedef {object} InputSnapshot
+ * @property {string} fingerprint
+ * @property {Record<string, string>} values hash per input field
+ */
+
+/**
+ * @param {Record<string, string>} rowFields
+ * @param {string[]} inputFields
+ * @returns {InputSnapshot}
+ */
+export function inputSnapshot(rowFields, inputFields) {
+  let values = {};
+  for (let name of [...inputFields].sort()) values[name] = hash(normalize(rowFields[name]));
+  return {
+    fingerprint: hash(JSON.stringify(values)),
+    values,
+  };
+}
+
+/**
+ * @param {Record<string, string>} [before]
+ * @param {Record<string, string>} [after]
+ * @returns {string[]} input fields whose value changed
+ */
+export function changedFields(before = {}, after = {}) {
+  return [...new Set([...Object.keys(before), ...Object.keys(after)])].filter(name => before[name] !== after[name]).sort();
+}
+
+/**
+ * The row fields that form a task's input: the title and description, the context and card fields the
+ * dispatcher reads, never a field the queue writes or the assignee and status.
+ * @param {object} options
+ * @param {import('./tracker-rows.js').TrackerFieldMap} options.fields
+ * @param {string[]} [options.contextFields]
+ * @param {Record<string, string>} [options.cardFields]
+ * @param {string[]} options.writtenFields
+ * @returns {string[]}
+ */
+export function taskInputFields({ fields, contextFields = [], cardFields = {}, writtenFields }) {
+  let excluded = new Set([...writtenFields, fields.assignee, fields.status, fields.id]);
+  return [...new Set([fields.title, fields.description, ...contextFields, ...Object.values(cardFields)])]
+    .filter(name => name && !excluded.has(name));
+}
+
+/**
+ * @typedef {object} TaskEvent
+ * @property {'requirement_change'|'owner_response'|'priority'|'pause'|'resume'|'cancellation'|'reassignment'} kind
+ * @property {string} key stable per logical event
+ * @property {number} revision the input revision after the event
+ * @property {string} [fingerprint]
+ * @property {string[]} [changed] input fields changed by the event
+ * @property {string} [status] the row status that caused it
+ * @property {string} [assignee]
+ */
+
+/**
+ * The logical events of one poll for a claimed task, and the journal entry after them.
+ * @param {object} options
+ * @param {import('./queue-journal.js').JournalEntry} options.entry
+ * @param {import('./tracker-rows.js').TrackerTask} options.task
+ * @param {boolean} options.assignedHere
+ * @param {InputSnapshot} options.snapshot
+ * @param {{pause: string[], cancel: string[]}} options.statusEvents
+ * @param {string|null} options.priorityField
+ * @param {number} options.coalesceMs
+ * @param {number} options.now
+ * @returns {{events: TaskEvent[], entry: import('./queue-journal.js').JournalEntry}}
+ */
+export function detectTaskEvents({ entry, task, assignedHere, snapshot, statusEvents, priorityField, coalesceMs, now }) {
+  let next = {
+    ...entry,
+  };
+  let events = [];
+  let revision = entry.revision ?? 1;
+  let waitingForDecision = String(entry.reported ?? '').startsWith('waiting:decision:');
+  if (!assignedHere) {
+    let assignee = normalize(task.fields?.assignee ?? '');
+    events.push({
+      kind: 'reassignment',
+      key: `${entry.taskId}:reassignment:${revision}`,
+      revision,
+      assignee,
+    });
+    return {
+      events,
+      entry: next,
+    };
+  }
+  let inputChanged = snapshot.fingerprint !== entry.fingerprint;
+  let status = task.status.toLowerCase();
+  let lastStatus = String(entry.lastStatus ?? entry.claimedStatus ?? '').toLowerCase();
+  if (status !== lastStatus) {
+    next.lastStatus = task.status;
+    // Back to the status the queue wrote: no event, except that it ends an owner's pause.
+    let selfWritten = !entry.paused && status === String(entry.writtenStatus ?? '').toLowerCase();
+    let statusEvent = null;
+    if (selfWritten) statusEvent = null;
+    else if (statusEvents.cancel.includes(status)) statusEvent = 'cancellation';
+    else if (statusEvents.pause.includes(status)) statusEvent = entry.paused ? null : 'pause';
+    else if (entry.paused) statusEvent = 'resume';
+    // An owner answering a decision may only change the status, or also edit the input: the edit then
+    // carries the response once it has settled.
+    else if (waitingForDecision && !inputChanged) statusEvent = 'owner_response';
+    if (statusEvent === 'pause') next.paused = true;
+    if (statusEvent === 'resume') next.paused = false;
+    if (statusEvent) {
+      events.push({
+        kind: statusEvent,
+        key: `${entry.taskId}:${statusEvent}:${revision}:${status}`,
+        revision,
+        status: task.status,
+      });
+    }
+  }
+  if (!inputChanged) {
+    delete next.pending;
+  } else if (entry.pending?.fingerprint !== snapshot.fingerprint) {
+    next.pending = {
+      fingerprint: snapshot.fingerprint,
+      firstSeenAt: now,
+    };
+  } else if (now - entry.pending.firstSeenAt >= coalesceMs) {
+    let changed = changedFields(entry.inputValues, snapshot.values);
+    let kind = waitingForDecision ? 'owner_response'
+      : changed.length && changed.every(name => name === priorityField) ? 'priority'
+        : 'requirement_change';
+    next.revision = revision + 1;
+    next.fingerprint = snapshot.fingerprint;
+    next.inputValues = snapshot.values;
+    delete next.pending;
+    events.push({
+      kind,
+      key: `${entry.taskId}:input:${next.revision}:${snapshot.fingerprint}`,
+      revision: next.revision,
+      fingerprint: snapshot.fingerprint,
+      changed,
+    });
+  }
+  return {
+    events,
+    entry: next,
+  };
+}
+
+/**
+ * Remember a delivered event key (bounded), so a retried poll does not deliver it again.
+ * @param {import('./queue-journal.js').JournalEntry} entry
+ * @param {string} key
+ * @returns {import('./queue-journal.js').JournalEntry}
+ */
+export function markHandled(entry, key) {
+  return {
+    ...entry,
+    handled: [...(entry.handled ?? []).filter(item => item !== key), key].slice(-HANDLED_KEYS_KEPT),
+  };
+}

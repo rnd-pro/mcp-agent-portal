@@ -1,3 +1,4 @@
+import { createMainIntake } from '../orchestration/main-intake.js';
 import { daemonPrincipal } from '../server/principal.js';
 
 /** @typedef {import('./tracker-rows.js').TrackerTask} TrackerTask */
@@ -30,6 +31,8 @@ function cardIdFor(taskId) {
  * @property {string} [related] related task ids, separated by commas or lines; kept as a reference, not as an
  *   ordering dependency
  * @property {string} [acceptance] acceptance criteria, one per line; they replace the default criterion
+ * @property {string} [project] the Portal project id the task belongs to (default: the project of the repository it
+ *   runs in)
  */
 
 const CARD_PRIORITIES = {
@@ -59,12 +62,14 @@ function orchestrateColumnId(board) {
 /**
  * Runs tracker tasks as workflow board cards: a claimed task becomes a card with a deterministic id (so a
  * second start is a no-op), the board's automation runs it, and the card's column tells the result. The card
- * id is the session id written back to the tracker row.
+ * id is the session id written back to the tracker row. MAIN (orchestration/main-intake.js) records each
+ * intake and applies the task's logical events (revisions, pause, resume, cancellation, reassignment).
  * @param {object} options
  * @param {ReturnType<typeof import('../workflow-board-service.js').createWorkflowBoardService>} options.service
  * @param {string} [options.boardId]
  * @param {string} [options.columnId] column new cards land in (default: the board's entry column)
  * @param {string} options.sourceId
+ * @param {string} [options.owner] the tracker worker id of the queue
  * @param {TrackerAutoRun} [options.autoRun]
  * @param {string[]} [options.contextFields] row fields appended to the card description as `<name>: <value>`
  * @param {TrackerCardFields} [options.cardFields] row fields mapped onto card fields
@@ -80,6 +85,7 @@ export function createBoardDispatcher(options) {
     autoRun,
     contextFields = [],
     cardFields = {},
+    owner = null,
     onAlert = () => {},
   } = options;
   if (autoRun?.model || autoRun?.provider) {
@@ -122,14 +128,16 @@ export function createBoardDispatcher(options) {
     };
   }
 
-  // Priority, acceptance criteria and related tasks from the row, when their fields are mapped and set.
+  // Priority, acceptance criteria, project and related tasks from the row, when their fields are mapped and set.
   function rowCardFields(task) {
     let priority = CARD_PRIORITIES[rowValue(task, cardFields.priority).toLowerCase()];
     let acceptanceCriteria = acceptanceLines(rowValue(task, cardFields.acceptance));
+    let projectId = rowValue(task, cardFields.project);
     let related = rowValue(task, cardFields.related).split(/[\s,;]+/).filter(Boolean);
     return {
       ...(priority ? { priority } : {}),
       ...(acceptanceCriteria.length ? { acceptanceCriteria } : {}),
+      ...(projectId ? { projectId } : {}),
       related,
       relatedCardIds: related.map(cardIdFor).filter(id => existingCard(id)),
     };
@@ -168,16 +176,53 @@ export function createBoardDispatcher(options) {
     return 'running';
   }
 
+  // The card content a row states, for a new input revision.
+  function cardContent(task) {
+    let { priority, acceptanceCriteria } = rowCardFields(task);
+    return {
+      title: task.title,
+      description: cardDescription(task),
+      ...(priority ? { priority } : {}),
+      ...(acceptanceCriteria ? { acceptanceCriteria } : {}),
+    };
+  }
+
+  let main = createMainIntake({
+    service,
+    sourceId,
+    owner,
+    context,
+    cardContent,
+  });
+
+  function takeIntake(task, card) {
+    main.ready({
+      task,
+      card,
+      revision: task.revision ?? 1,
+      fingerprint: task.fingerprint ?? null,
+      claimToken: task.claim?.token ?? null,
+      related: {
+        taskIds: rowCardFields(task).related,
+        cardIdOf: taskId => (existingCard(cardIdFor(taskId)) ? cardIdFor(taskId) : null),
+      },
+    });
+  }
+
   return {
     async start(task) {
       let cardId = cardIdFor(task.taskId);
-      if (existingCard(cardId)) {
+      let existing = existingCard(cardId);
+      if (existing) {
+        main.resumeReclaimed(existing);
+        takeIntake(task, existing);
         return {
           sessionId: cardId,
         };
       }
       let { deliverable, ...target } = placement(task);
       let { related, relatedCardIds, ...fromRow } = rowCardFields(task);
+      let revision = task.revision ?? 1;
       let result = await service.createWorkItem({
         id: cardId,
         ...(boardId ? { boardId } : {}),
@@ -190,6 +235,9 @@ export function createBoardDispatcher(options) {
             sourceId,
             taskId: task.taskId,
             rowKey: task.rowKey,
+            revision,
+            workRevision: revision,
+            fingerprint: task.fingerprint ?? null,
             ...(related.length ? {
               related,
               relatedCardIds,
@@ -202,6 +250,7 @@ export function createBoardDispatcher(options) {
         let reason = result.failures?.map(failure => failure.reason).join('; ') || result.status || 'rejected';
         throw new Error(`Workflow board refused task ${task.taskId}: ${reason}`);
       }
+      takeIntake(task, existingCard(result.card.id) ?? result.card);
       if (target.owner && result.orchestration?.ok === false) {
         onAlert({
           type: 'tracker',
@@ -213,6 +262,12 @@ export function createBoardDispatcher(options) {
       return {
         sessionId: result.card.id,
       };
+    },
+    applyEvent(sessionId, task, event) {
+      return main.apply(sessionId, task, event);
+    },
+    delivered(delivery) {
+      main.delivered(delivery);
     },
     async status(sessionId) {
       let card = existingCard(sessionId);
@@ -228,6 +283,7 @@ export function createBoardDispatcher(options) {
         : '';
       return {
         state: failed ? 'failed' : 'done',
+        revision: card.metadata?.tracker?.revision ?? null,
         output: `Board ${board.id}, card ${card.id} (${column.title ?? column.id})${published}`,
         ...(failed && detail ? { notification: `Failed: ${detail}` } : {}),
       };

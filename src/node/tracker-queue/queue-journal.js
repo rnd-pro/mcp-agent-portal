@@ -9,9 +9,18 @@ import { writeJsonAtomic } from '../ops/file-lock.js';
  * @property {string} taskId
  * @property {string} rowKey
  * @property {string} token claim token on the row
- * @property {'claimed' | 'running' | 'done' | 'failed'} state
+ * @property {'claimed' | 'running' | 'done' | 'failed' | 'released' | 'cancelled'} state released: reassigned to
+ *   another worker (claimed afresh if it comes back); cancelled: by the owner
  * @property {string} [sessionId]
  * @property {string} [claimedStatus] the row's status when the claim was won
+ * @property {number} [revision] the input revision this worker has applied
+ * @property {string} [fingerprint] fingerprint of that revision's input fields
+ * @property {Record<string, string>} [inputValues] hash per input field of that revision
+ * @property {{ fingerprint: string, firstSeenAt: number }} [pending] an input edit that is still settling
+ * @property {string} [lastStatus] the row status at the last poll
+ * @property {string} [writtenStatus] the status this queue last wrote (never an event)
+ * @property {boolean} [paused] paused by a status event
+ * @property {string[]} [handled] logical event keys already delivered
  * @property {string} [reason]
  * @property {string} [reported] the run state last written to the row: 'running' or 'waiting:<kind>:<reason>'
  * @property {string} [note] the waiting note last written to the notification field

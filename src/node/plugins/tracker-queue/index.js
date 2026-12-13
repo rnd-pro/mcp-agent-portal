@@ -105,7 +105,8 @@ export function runsHere(config) {
  * Tracker queue plugin. Config (`plugins["tracker-queue"]` in the portal config):
  * `workerId`, `source` ({ type, ... }), optional `installationId`, `onlyInstallation`, `fields`, `skipStatuses`,
  * `eligibleStatuses`, `claimedPatch`, `donePatch`, `failedPatch`, `waitingPatch`, `dateFormat`, `notifications`, `concurrency`,
- * `leaseTtlMs`, `settleMs`, `maxWriteLagMs`, `pollIntervalMs`, `boardId`, `columnId`, `autoRun`, `contextFields`, `cardFields`.
+ * `leaseTtlMs`, `settleMs`, `maxWriteLagMs`, `pollIntervalMs`, `boardId`, `columnId`, `autoRun`, `contextFields`, `cardFields`,
+ * `inputFields`, `statusEvents`, `coalesceMs`.
  * A Google Sheets source reaches Google through the google-workspace plugin's service.
  * @param {{ mcpProxy?: object, services?: { get: (name: string) => any } }} portalAPI
  * @param {object} config
@@ -125,6 +126,7 @@ export async function init(portalAPI, config, scope) {
     boardId: config.boardId,
     columnId: config.columnId,
     sourceId: source.id,
+    owner: config.workerId,
     autoRun: config.autoRun,
     contextFields: config.contextFields,
     cardFields: config.cardFields,
