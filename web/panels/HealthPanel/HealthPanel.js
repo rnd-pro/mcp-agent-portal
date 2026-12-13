@@ -9,9 +9,16 @@ export class HealthPanel extends Symbiote {
     loaded: false,
   };
 
+  _teardown = new AbortController();
+
   initCallback() {
-    events.addEventListener('skeleton-loaded', () => this._loadHealth());
-    setTimeout(() => this._loadHealth(), 500);
+    events.addEventListener('skeleton-loaded', () => this._loadHealth(), { signal: this._teardown.signal });
+    this._firstLoadTimer = setTimeout(() => this._loadHealth(), 500);
+  }
+
+  destroyCallback() {
+    this._teardown.abort();
+    clearTimeout(this._firstLoadTimer);
   }
 
   async _loadHealth() {

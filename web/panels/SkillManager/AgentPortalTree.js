@@ -45,14 +45,21 @@ export class AgentPortalTree extends Symbiote {
     },
   };
 
+  _teardown = new AbortController();
+
   initCallback() {
     this._tree = [];
-    events.addEventListener('agent-portal-tree-refresh', () => this.loadTree());
+    let { signal } = this._teardown;
+    events.addEventListener('agent-portal-tree-refresh', () => this.loadTree(), { signal });
     events.addEventListener('file-selected', (event) => {
       if (event.detail.path?.startsWith('.agent-portal/')) {
         requestAnimationFrame(() => this._highlightFile(event.detail.path));
       }
-    });
+    }, { signal });
+  }
+
+  destroyCallback() {
+    this._teardown.abort();
   }
 
   renderCallback() {

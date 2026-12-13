@@ -120,8 +120,8 @@ export class WorkflowCardInspector extends Symbiote {
     this.renderSelection(getWorkflowBoardSelection(selectionScope(this)));
   }
 
-  disconnectedCallback() {
-    super.disconnectedCallback?.();
+  // A layout move disconnects and reconnects the panel without a new initCallback, so teardown waits for destroy.
+  destroyCallback() {
     if (this._selectionHandler) {
       selectionEvents.removeEventListener('workflow-board-selection-change', this._selectionHandler);
       this._selectionHandler = null;

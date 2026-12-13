@@ -4,6 +4,8 @@ import { ChatList as BaseChatList, updateParams } from 'symbiote-ui/ui';
 import { uiConfirm } from 'symbiote-ui/ui';
 
 export class ChatList extends BaseChatList {
+  _teardown = new AbortController();
+
   renderCallback() {
     super.renderCallback();
     if (!this._portalEventsBound) {
@@ -14,12 +16,18 @@ export class ChatList extends BaseChatList {
       this.addEventListener('chat-list-new', () => this._createChat());
       this.addEventListener('chat-list-select', (event) => this._selectChat(event.detail?.item));
       this.addEventListener('chat-list-delete', (event) => this._deleteChat(event.detail?.item));
-      dashEvents.addEventListener('chats-updated', () => this._renderItems());
-      dashEvents.addEventListener('active-chat-changed', () => this._renderItems());
-      dashEvents.addEventListener('active-project-changed', () => this._renderItems());
+      let { signal } = this._teardown;
+      dashEvents.addEventListener('chats-updated', () => this._renderItems(), { signal });
+      dashEvents.addEventListener('active-chat-changed', () => this._renderItems(), { signal });
+      dashEvents.addEventListener('active-project-changed', () => this._renderItems(), { signal });
       this._portalEventsBound = true;
     }
     this._fetchChats();
+  }
+
+  destroyCallback() {
+    super.destroyCallback();
+    this._teardown.abort();
   }
 
   async _fetchChats() {

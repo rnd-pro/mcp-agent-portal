@@ -6,14 +6,19 @@ import "../ProjectItem/ProjectItem.js";
 
 export class ProjectList extends Symbiote {
   init$ = { projects: [], hasProjects: false };
+  _teardown = new AbortController();
 
   initCallback() {
     events.addEventListener("projects-updated", (evt) => {
       this.$.projects = evt.detail;
       this.$.hasProjects = evt.detail.length > 0;
-    });
+    }, { signal: this._teardown.signal });
     this.$.projects = state.projects;
     this.$.hasProjects = state.projects.length > 0;
+  }
+
+  destroyCallback() {
+    this._teardown.abort();
   }
 
   renderCallback() {

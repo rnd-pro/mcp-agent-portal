@@ -50,7 +50,7 @@ export class PeerReview extends Symbiote {
     };
   }
   
-  disconnectedCallback() {
+  destroyCallback() {
     if (this._pollTimer) clearInterval(this._pollTimer);
   }
   

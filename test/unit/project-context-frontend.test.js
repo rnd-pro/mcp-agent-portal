@@ -42,7 +42,7 @@ describe('project scoped frontend data loading', () => {
     let localeSource = readSource('web/common/portal-locales.js');
 
     assert.match(codeViewerSource, /_loadRequestId = 0;/);
-    assert.match(codeViewerSource, /this\._loadFile\(event\.detail\.path, event\.detail\.projectId\)/);
+    assert.match(codeViewerSource, /let projectId = event\.detail\.projectId \|\| getActiveRouteProjectId\(\);\s+if \(!panelShowsProject\(this, projectId\)\) return;\s+this\._loadFile\(event\.detail\.path, projectId\)/);
     assert.match(codeViewerSource, /api\("\/api\/file", \{ path, projectId \}\)/);
     assert.match(codeViewerSource, /if \(requestId !== this\._loadRequestId\) return;/);
     assert.match(codeViewerSource, /resolveProjectPath\(path, projectId\)/);
@@ -63,20 +63,20 @@ describe('project scoped frontend data loading', () => {
 
     assert.match(fileTreeSource, /api\('\/api\/skeleton', \{ projectId \}\)/);
     assert.match(fileTreeSource, /getActiveRouteProjectId\(\) !== projectId/);
-    assert.match(fileTreeSource, /state\.skeleton && skeletonMatchesProject\(state\.skeleton, getActiveRouteProjectId\(\)\)/);
-    assert.match(fileTreeSource, /dashEvents\.addEventListener\('active-project-changed'/);
+    assert.match(fileTreeSource, /state\.skeleton && skeletonMatchesProject\(state\.skeleton, projectId\)/);
+    assert.match(fileTreeSource, /if \(!panelShowsProject\(this, projectId\)\) return;/);
     assert.match(fileTreeSource, /customElements\.whenDefined\('sn-tree-panel'\)/);
     assert.match(fileTreeSource, /customElements\.whenDefined\('sn-tree-view'\)/);
     assert.match(fileTreeSource, /setTreeItems\(this, this\._treeItems, this\.\$\.filterText\)/);
     assert.match(fileTreeSource, /this\.querySelector\('sn-tree-panel'\)/);
     assert.match(fileTreeSource, /panel\.setItems\(this\._treeItems\)/);
-    assert.match(fileTreeSource, /skeletonMatchesProject\(event\.detail, getActiveRouteProjectId\(\)\)/);
+    assert.match(fileTreeSource, /!panelShowsProject\(this, projectId\) \|\| !skeletonMatchesProject\(event\.detail, projectId\)/);
     assert.match(fileTreeSource, /skeletonMatchesProject\(skeleton, projectId\)/);
     assert.match(graphSource, /api\('\/api\/skeleton', \{ projectId \}\)/);
     assert.match(graphSource, /getActiveRouteProjectId\(\) !== projectId/);
     assert.match(graphSource, /!state\.skeleton \|\| !skeletonMatchesProject\(state\.skeleton, getActiveRouteProjectId\(\)\)/);
     assert.match(graphSource, /dashEvents\.addEventListener\('active-project-changed', this\._onActiveProjectChanged\)/);
-    assert.match(graphSource, /skeletonMatchesProject\(e\.detail, getActiveRouteProjectId\(\)\)/);
+    assert.match(graphSource, /!panelShowsProject\(this, projectId\) \|\| !skeletonMatchesProject\(e\.detail, projectId\)/);
     assert.match(graphSource, /skeletonMatchesProject\(skeleton, projectId\)/);
   });
 
@@ -169,7 +169,8 @@ describe('project scoped frontend data loading', () => {
     assert.ok(source.includes('claudeCodeLoginAction'));
     assert.ok(source.includes('/api/settings/provider-auth/claude/login'));
     assert.ok(source.includes('/api/settings/provider-auth'));
-    assert.ok(source.includes('_startProviderAuthPolling'));
+    assert.ok(source.includes('createPanelPolling('));
+    assert.ok(source.includes('run: () => this._refreshProviderAuth({ notify: true })'));
     assert.ok(source.includes('claudeCodeLoginComplete'));
     assert.ok(cssSource.includes('pm-auth-action'));
     assert.match(cssSource, /\.pm-auth-action\s*\{\s*margin-left: auto;\s*\}/);

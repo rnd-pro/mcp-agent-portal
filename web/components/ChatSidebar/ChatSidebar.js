@@ -17,6 +17,8 @@ const STORAGE_WIDTH_PATH = 'ui/preferences/chatNavWidth';
 const STORAGE_WIDTH_KEY = 'pg-chat-sidebar-width';
 
 export class ChatSidebar extends ChatSidebarShell {
+  _teardown = new AbortController();
+
   initCallback() {
     this.$.navWidth = clampChatSidebarWidth(Number(readUiValue(STORAGE_WIDTH_PATH, STORAGE_WIDTH_KEY, DEFAULT_NAV_WIDTH)) || DEFAULT_NAV_WIDTH);
     this.$.navCollapsed = readUiValue(STORAGE_COLLAPSED_PATH, STORAGE_COLLAPSED_KEY, false) === true;
@@ -49,6 +51,7 @@ export class ChatSidebar extends ChatSidebarShell {
       this._renderNavItems();
     }
     this._fetchChats();
+    let { signal } = this._teardown;
     dashEvents.addEventListener('chats-updated', (event) => {
       if (event.detail?.hydrated) {
         this._ensureRouteActiveChat();
@@ -56,12 +59,12 @@ export class ChatSidebar extends ChatSidebarShell {
         return;
       }
       this._fetchChats();
-    });
+    }, { signal });
     dashEvents.addEventListener('active-project-changed', () => {
       this._ensureRouteActiveChat();
       this._renderNavItems();
-    });
-    dashEvents.addEventListener('active-chat-changed', () => this._renderNavItems());
+    }, { signal });
+    dashEvents.addEventListener('active-chat-changed', () => this._renderNavItems(), { signal });
 
     this._unsubUi = stateSync.on('ui', (ui) => {
       let collapsed = ui?.preferences?.chatNavCollapsed;
@@ -83,8 +86,10 @@ export class ChatSidebar extends ChatSidebarShell {
     });
   }
 
-  disconnectedCallback() {
-    super.disconnectedCallback();
+  // A layout move disconnects and reconnects the sidebar without a new initCallback, so teardown waits for destroy.
+  destroyCallback() {
+    super.destroyCallback();
+    this._teardown.abort();
     this._unsubChats?.();
     this._unsubUi?.();
   }

@@ -354,6 +354,8 @@ function refreshActiveWorkspace(projectId) {
  * Called when ?project= param changes in URL.
  */
 let _selectionRestored = false;
+/** @type {Map<string|null, string|null>} the open file of each project that was left */
+let activeFileByProject = new Map();
 /** @type {string|null|undefined} the project whose skeleton request is in flight */
 let _skeletonRequestProjectId = undefined;
 
@@ -367,8 +369,10 @@ function handleProjectSwitch(projectId) {
   }
   let previousProjectId = _currentProjectId;
   _currentProjectId = projectId;
+  // Each project keeps its open file, so its workspace shows the same selection after A -> B -> A.
   if (previousProjectId !== undefined && previousProjectId !== projectId) {
-    state.activeFile = null;
+    activeFileByProject.set(previousProjectId, state.activeFile);
+    state.activeFile = activeFileByProject.get(projectId) ?? null;
   }
 
   // Update dashboard state (single source of truth for other panels)

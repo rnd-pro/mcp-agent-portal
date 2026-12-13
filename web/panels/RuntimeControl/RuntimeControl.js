@@ -1,6 +1,7 @@
 import { Symbiote } from '@symbiotejs/symbiote';
 import { sharedUiStyles as cssShared } from 'symbiote-ui/ui';
 import { tPortal } from '../../common/localization.js';
+import { createPanelPolling } from '../../common/panel-polling.js';
 import cssLocal from './RuntimeControl.css.js';
 import { createDevPlaneRuntimeSummary } from './dev-plane-summary.js';
 import template from './RuntimeControl.tpl.js';
@@ -81,20 +82,35 @@ export class RuntimeControl extends Symbiote {
   init$ = {
     instances: [],
   };
-  _refreshTimer = null;
+  // Refreshes while the panel is shown; a hidden or moved panel pauses.
+  _polling = createPanelPolling([
+    {
+      everyMs: 5000,
+      run: () => this.loadRuntime({ silent: true }),
+    },
+  ]);
 
   initCallback() {
     this.ref.refreshBtn.onclick = () => this.loadRuntime();
     this.loadRuntime();
-    this._refreshTimer = setInterval(() => this.loadRuntime({ silent: true }), 5000);
+  }
+
+  connectedCallback() {
+    super.connectedCallback();
+    this._polling.connect();
   }
 
   disconnectedCallback() {
-    super.disconnectedCallback && super.disconnectedCallback();
-    if (this._refreshTimer) {
-      clearInterval(this._refreshTimer);
-      this._refreshTimer = null;
-    }
+    this._polling.disconnect();
+    super.disconnectedCallback();
+  }
+
+  suspendLayout() {
+    this._polling.suspend();
+  }
+
+  resumeLayout() {
+    this._polling.resume();
   }
 
   async loadRuntime(options = {}) {

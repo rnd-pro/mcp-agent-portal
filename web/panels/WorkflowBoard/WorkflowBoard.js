@@ -291,8 +291,8 @@ export class WorkflowBoard extends Symbiote {
     this.loadBoard();
   }
 
-  disconnectedCallback() {
-    super.disconnectedCallback?.();
+  // A layout move disconnects and reconnects the panel without a new initCallback, so teardown waits for destroy.
+  destroyCallback() {
     this.#stopTrackerWatch?.();
     this.#stopTrackerWatch = null;
     selectionEvents.removeEventListener('workflow-card-select-request', this.#selectRequestHandler);
