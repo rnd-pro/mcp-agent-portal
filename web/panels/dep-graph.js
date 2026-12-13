@@ -57,6 +57,7 @@ import { findConnectionPath, resolveSymbolFile } from 'symbiote-ui/graph';
 import { api, state, events, emit, getActiveRouteProjectId, skeletonMatchesProject } from '../app.js';
 import { emit as dashEmit, events as dashEvents, state as dashState } from '../dashboard-state.js';
 import { persistUiValue, readUiValue } from '../common/ui-state.js';
+import { panelShowsProject } from '../common/workspace-scope.js';
 
 import PCB_CSS from './dep-graph.css.js';
 import DEP_GRAPH_TEMPLATE from './dep-graph-template.js';
@@ -330,7 +331,8 @@ export class DepGraph extends Symbiote {
 
     this._onSkeletonLoaded = (e) => {
       if (this._graphBuilt || this.style.display === 'none' || this.offsetWidth === 0) return;
-      if (!skeletonMatchesProject(e.detail, getActiveRouteProjectId())) return;
+      let projectId = getActiveRouteProjectId();
+      if (!panelShowsProject(this, projectId) || !skeletonMatchesProject(e.detail, projectId)) return;
       requestAnimationFrame(() => this._buildGraph(e.detail));
     };
     
@@ -363,10 +365,12 @@ export class DepGraph extends Symbiote {
 
     // Wait for canvas to initialize, then listen for data
     events.addEventListener('skeleton-loaded', this._onSkeletonLoaded);
+    // A graph of a hidden workspace keeps its own project's graph while another project is active.
     this._onActiveProjectChanged = () => {
+      const projectId = getActiveRouteProjectId();
+      if (!panelShowsProject(this, projectId)) return;
       this._graphBuilt = false;
       this._showLoader();
-      const projectId = getActiveRouteProjectId();
       api('/api/skeleton', { projectId }).then((skeleton) => {
         if (getActiveRouteProjectId() !== projectId) return;
         if (!skeletonMatchesProject(skeleton, projectId)) return;
@@ -511,8 +515,8 @@ export class DepGraph extends Symbiote {
     window.addEventListener('hashchange', this._onHashChange);
   }
 
-  disconnectedCallback() {
-    super.disconnectedCallback?.();
+  // A layout move disconnects and reconnects the panel without a new initCallback, so teardown waits for destroy.
+  destroyCallback() {
     if (this._onSkeletonLoaded) events.removeEventListener('skeleton-loaded', this._onSkeletonLoaded);
     if (this._onActiveProjectChanged) dashEvents.removeEventListener('active-project-changed', this._onActiveProjectChanged);
     if (this._onFollowStateChanged) events.removeEventListener('follow-state-changed', this._onFollowStateChanged);
@@ -523,6 +527,9 @@ export class DepGraph extends Symbiote {
       this._resizeObserver.disconnect();
       this._resizeObserver = null;
     }
+    clearTimeout(this._layoutPassTimer);
+    clearTimeout(this._failsafeTimer);
+    this._forceLayout?.stop();
   }
 
   _resolveRoutePrefix() {

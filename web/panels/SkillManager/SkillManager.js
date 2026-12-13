@@ -70,14 +70,16 @@ export class SkillManager extends Symbiote {
     onToggleEdit: () => this.setEditMode(!this.$.editMode)
   };
 
+  _teardown = new AbortController();
+
   initCallback() {
+    let { signal } = this._teardown;
     events.addEventListener('file-selected', event => {
       let path = event.detail.path || '';
       if (path.startsWith('.agent-portal/')) this.loadFile(path);
       if (path.startsWith('.open-library/')) this.loadFile(path, { source: 'open-library' });
-    });
-    this._onHashChange = () => this._loadRouteFile();
-    window.addEventListener('hashchange', this._onHashChange);
+    }, { signal });
+    window.addEventListener('hashchange', () => this._loadRouteFile(), { signal });
     this.ref.editor.addEventListener('source-editor-input', () => {
       this.setDirty(true);
       this.syncPreview();
@@ -89,9 +91,9 @@ export class SkillManager extends Symbiote {
     this._loadRouteFile();
   }
 
-  disconnectedCallback() {
-    super.disconnectedCallback?.();
-    window.removeEventListener('hashchange', this._onHashChange);
+  // A layout move disconnects and reconnects the panel without a new initCallback, so teardown waits for destroy.
+  destroyCallback() {
+    this._teardown.abort();
   }
 
   _loadRouteFile() {

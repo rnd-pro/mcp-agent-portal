@@ -18,6 +18,7 @@ import {
 import { getLocalization } from 'symbiote-ui/locale';
 import { offeredProviders } from '../../common/enabled-providers.js';
 import { openResourcePolicy } from '../../common/open-resource-policy.js';
+import { createPanelPolling } from '../../common/panel-polling.js';
 
 const MODEL_PROVIDERS = ['opencode', 'antigravity', 'claude', 'codex'];
 
@@ -73,10 +74,23 @@ function _fmtTime(s) {
 
 export class SettingsPanel extends Symbiote {
   init$ = {};
-  _statusInterval = null;
-  _approvalInterval = null;
-  _providerAuthInterval = null;
   _providerAuthRefreshInFlight = null;
+  _teardown = new AbortController();
+  // Status, approvals and provider sign-in refresh while the panel is shown; a hidden or moved panel pauses them.
+  _polling = createPanelPolling([
+    {
+      everyMs: 5000,
+      run: () => this._fetchStatus(),
+    },
+    {
+      everyMs: 3000,
+      run: () => this._fetchNetworkApprovals(),
+    },
+    {
+      everyMs: 5000,
+      run: () => this._refreshProviderAuth({ notify: true }),
+    },
+  ]);
   _onProviderAuthVisibilityChange = () => {
     if (!globalThis.document?.hidden) this._refreshProviderAuth({ notify: true });
   };
@@ -98,8 +112,14 @@ export class SettingsPanel extends Symbiote {
     this._renderLocaleModeOptions();
     this.fetchInfo();
     this.fetchSettings();
-    this._startStatusPolling();
-    this._startProviderAuthPolling();
+    this._fetchStatus();
+    this._fetchNetworkApprovals();
+    globalThis.document?.addEventListener?.('visibilitychange', this._onProviderAuthVisibilityChange, { signal: this._teardown.signal });
+  }
+
+  connectedCallback() {
+    super.connectedCallback();
+    this._polling.connect();
   }
 
   async fetchSettings() {
@@ -307,36 +327,20 @@ export class SettingsPanel extends Symbiote {
   }
 
   disconnectedCallback() {
-    super.disconnectedCallback && super.disconnectedCallback();
-    if (this._statusInterval) {
-      clearInterval(this._statusInterval);
-      this._statusInterval = null;
-    }
-    if (this._approvalInterval) {
-      clearInterval(this._approvalInterval);
-      this._approvalInterval = null;
-    }
-    if (this._providerAuthInterval) {
-      clearInterval(this._providerAuthInterval);
-      this._providerAuthInterval = null;
-    }
-    globalThis.document?.removeEventListener?.('visibilitychange', this._onProviderAuthVisibilityChange);
+    this._polling.disconnect();
+    super.disconnectedCallback();
   }
 
-  _startStatusPolling() {
-    this._fetchStatus();
-    this._fetchNetworkApprovals();
-    this._statusInterval = setInterval(() => this._fetchStatus(), 5000);
-    this._approvalInterval = setInterval(() => this._fetchNetworkApprovals(), 3000);
+  destroyCallback() {
+    this._teardown.abort();
   }
 
-  _startProviderAuthPolling() {
-    if (this._providerAuthInterval) clearInterval(this._providerAuthInterval);
-    this._providerAuthInterval = setInterval(() => {
-      this._refreshProviderAuth({ notify: true });
-    }, 5000);
-    globalThis.document?.removeEventListener?.('visibilitychange', this._onProviderAuthVisibilityChange);
-    globalThis.document?.addEventListener?.('visibilitychange', this._onProviderAuthVisibilityChange);
+  suspendLayout() {
+    this._polling.suspend();
+  }
+
+  resumeLayout() {
+    this._polling.resume();
   }
 
   _applyProviderAuth(providerAuth, { render = true, notify = true } = {}) {

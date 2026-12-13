@@ -17,6 +17,7 @@ import {
   isDirectoryLikePath,
   parseQuery,
 } from "symbiote-ui/ui";
+import { panelShowsProject } from '../../common/workspace-scope.js';
 import template from "./CodeViewer.tpl.js";
 import css from "./CodeViewer.css.js";
 
@@ -92,6 +93,7 @@ function directoryInfoFromSkeleton(path, skeleton = null) {
 
 export class CodeViewer extends Symbiote {
   _loadRequestId = 0;
+  _teardown = new AbortController();
 
   initCallback() {
     this.addEventListener("source-viewer-show-graph", (event) => {
@@ -103,17 +105,32 @@ export class CodeViewer extends Symbiote {
       }
     });
 
-    events.addEventListener("file-selected", (event) => this._loadFile(event.detail.path, event.detail.projectId));
+    let { signal } = this._teardown;
+    // A viewer opens files of its own workspace's project only; other workspaces keep their own file.
+    events.addEventListener("file-selected", (event) => {
+      let projectId = event.detail.projectId || getActiveRouteProjectId();
+      if (!panelShowsProject(this, projectId)) return;
+      this._loadFile(event.detail.path, projectId);
+    }, { signal });
     events.addEventListener("follow-focus-changed", (event) => {
       const detail = event.detail;
       if (detail.type !== "file" || !detail.target) return;
-      this._loadFile(detail.target, getActiveRouteProjectId());
+      let projectId = getActiveRouteProjectId();
+      if (!panelShowsProject(this, projectId)) return;
+      this._loadFile(detail.target, projectId);
       if (detail.meta?.startLine) {
         setTimeout(() => this._getSourceViewer()?.scrollToLine?.(detail.meta.startLine), 200);
       }
-    });
+    }, { signal });
 
-    if (state.activeFile) requestAnimationFrame(() => this._loadFile(state.activeFile, getActiveRouteProjectId()));
+    let projectId = getActiveRouteProjectId();
+    if (state.activeFile && panelShowsProject(this, projectId)) {
+      requestAnimationFrame(() => this._loadFile(state.activeFile, projectId));
+    }
+  }
+
+  destroyCallback() {
+    this._teardown.abort();
   }
 
   _getSourceViewer() {

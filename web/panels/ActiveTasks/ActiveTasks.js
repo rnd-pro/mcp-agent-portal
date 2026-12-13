@@ -47,7 +47,8 @@ export class ActiveTasks extends Symbiote {
     });
   }
 
-  disconnectedCallback() {
+  // A layout move disconnects and reconnects the panel without a new initCallback, so teardown waits for destroy.
+  destroyCallback() {
     if (this._unsub) this._unsub();
     dashEvents.removeEventListener('projects-history-updated', this._onProjectsUpdated);
   }

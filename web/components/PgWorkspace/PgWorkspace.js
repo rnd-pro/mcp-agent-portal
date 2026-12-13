@@ -51,6 +51,8 @@ const SCROLL_SAVE_DELAY_MS = 300;
 export class PgWorkspace extends Symbiote {
   init$ = {
     active: false,
+    // Read by the panels of this workspace as `^workspaceProjectId` (web/common/workspace-scope.js); null is Global.
+    workspaceProjectId: null,
   }
 
   /** Saved hash for this workspace (restored on re-activation) */
@@ -59,10 +61,12 @@ export class PgWorkspace extends Symbiote {
   _projectId = 'global';
   _sectionsInitialized = false;
   _wasActive = false;
+  _teardown = new AbortController();
 
   renderCallback() {
     // Read project-id from attribute
     this._projectId = this.getAttribute('project-id') || 'global';
+    this.$.workspaceProjectId = this._projectId === 'global' ? null : this._projectId;
 
     // Initial CSS
     this.hidden = true;
@@ -101,7 +105,8 @@ export class PgWorkspace extends Symbiote {
     this.ref.sidebar.addEventListener('sidebar-pinned-toggle', (event) => {
       persistGlobalCollapsed(event.detail?.collapsed);
     });
-    dashEvents.addEventListener('projects-history-updated', () => this._syncSidebarHeading());
+    let { signal } = this._teardown;
+    dashEvents.addEventListener('projects-history-updated', () => this._syncSidebarHeading(), { signal });
 
     this.addEventListener('scroll', () => this._scheduleScrollSave(), true);
     // A selection such as an Explorer file replaces the route without a hashchange.
@@ -111,7 +116,7 @@ export class PgWorkspace extends Symbiote {
 
     // The server UI state arrives after the first route; it replaces the browser cache once.
     let uiStateLoaded = false;
-    stateSync.on('ui', () => {
+    this._stopUiStateSync = stateSync.on('ui', () => {
       if (uiStateLoaded) return;
       uiStateLoaded = true;
       this.ref.sidebar.setPinnedCollapsed(readGlobalCollapsed());
@@ -193,7 +198,7 @@ export class PgWorkspace extends Symbiote {
       this.lastHash = location.hash;
       this._handleRoute();
       if (sectionChanged) this._restoreScroll();
-    });
+    }, { signal });
   }
 
   disconnectedCallback() {
@@ -204,6 +209,12 @@ export class PgWorkspace extends Symbiote {
       reason: 'workspace-disconnected',
       workspaceId: this._projectId,
     });
+    super.disconnectedCallback();
+  }
+
+  destroyCallback() {
+    this._teardown.abort();
+    this._stopUiStateSync?.();
   }
 
   /**

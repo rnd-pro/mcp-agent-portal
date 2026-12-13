@@ -265,7 +265,8 @@ export class AgentProcessGraph extends Symbiote {
     this._scheduleRefresh(0);
   }
 
-  disconnectedCallback() {
+  // A layout move disconnects and reconnects the panel without a new initCallback, so teardown waits for destroy.
+  destroyCallback() {
     window.removeEventListener('hashchange', this._onRoute);
     dashEvents.removeEventListener('active-chat-changed', this._onRoute);
     dashEvents.removeEventListener('chat-updated', this._onChatUpdate);

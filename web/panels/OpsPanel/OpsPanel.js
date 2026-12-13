@@ -23,8 +23,8 @@ export class OpsPanel extends Symbiote {
     this._render();
   }
 
-  disconnectedCallback() {
-    super.disconnectedCallback?.();
+  // A layout move disconnects and reconnects the panel without a new initCallback, so teardown waits for destroy.
+  destroyCallback() {
     globalEvents.removeEventListener('tool-event', this._onEvent);
     dashEvents.removeEventListener('global-tool-event', this._onEvent);
   }

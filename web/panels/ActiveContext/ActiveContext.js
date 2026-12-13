@@ -44,6 +44,8 @@ function makeFileRow(file) {
 }
 
 export class ActiveContext extends Symbiote {
+  _teardown = new AbortController();
+
   init$ = {
     files: [],
     onRefresh: () => {
@@ -64,9 +66,15 @@ export class ActiveContext extends Symbiote {
     events.addEventListener('global-tool-event', (e) => {
       let t = e.detail;
       if (t && t.server === 'agent-pool' && (t.tool === 'track_files' || t.tool === 'untrack_files')) {
-        setTimeout(() => this.loadContext(), 500);
+        clearTimeout(this._refreshTimer);
+        this._refreshTimer = setTimeout(() => this.loadContext(), 500);
       }
-    });
+    }, { signal: this._teardown.signal });
+  }
+
+  destroyCallback() {
+    this._teardown.abort();
+    clearTimeout(this._refreshTimer);
   }
 
   async loadContext() {

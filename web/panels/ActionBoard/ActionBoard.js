@@ -40,8 +40,8 @@ export class ActionBoard extends Symbiote {
     this._loadFlywheelStats();
   }
 
-  disconnectedCallback() {
-    super.disconnectedCallback?.();
+  // A layout move disconnects and reconnects the panel without a new initCallback, so teardown waits for destroy.
+  destroyCallback() {
     events.removeEventListener("global-tool-event", this._onGlobalToolEvent);
   }
 

@@ -2,6 +2,7 @@
 import { Symbiote } from '@symbiotejs/symbiote';
 import template from './TopologyPanel.tpl.js';
 import cssLocal from './TopologyPanel.css.js';
+import { createPanelPolling } from '../../common/panel-polling.js';
 import { sharedUiStyles as cssShared } from 'symbiote-ui/ui';
 
 const TOPOLOGY_COLUMNS = [
@@ -22,15 +23,35 @@ export class TopologyPanel extends Symbiote {
     instances: [],
   };
 
-  async initCallback() {
+  // Refreshes while the panel is shown; a hidden or moved panel pauses.
+  _polling = createPanelPolling([
+    {
+      everyMs: 2000,
+      run: () => this.fetchTopology(),
+    },
+  ]);
+
+  initCallback() {
     this.ref.dataTable.setColumns(TOPOLOGY_COLUMNS);
-    this.refreshInterval = setInterval(() => this.fetchTopology(), 2000);
     this.fetchTopology();
   }
 
+  connectedCallback() {
+    super.connectedCallback();
+    this._polling.connect();
+  }
+
   disconnectedCallback() {
+    this._polling.disconnect();
     super.disconnectedCallback();
-    clearInterval(this.refreshInterval);
+  }
+
+  suspendLayout() {
+    this._polling.suspend();
+  }
+
+  resumeLayout() {
+    this._polling.resume();
   }
 
   async fetchTopology() {

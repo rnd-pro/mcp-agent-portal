@@ -3,6 +3,7 @@ import { brotliCompressSync, constants as zlibConstants, gzipSync } from 'node:z
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import * as esbuild from 'esbuild';
+import { copyBundledRuntimeAssets } from './web-runtime-assets.js';
 
 let repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 let webRoot = path.join(repoRoot, 'web');
@@ -163,6 +164,11 @@ let appResult = await esbuild.build({
   metafile: true,
 });
 let hashedApp = resolveEntryOutput(appResult.metafile, appEntry);
+await copyBundledRuntimeAssets({
+  metafile: appResult.metafile,
+  workingDir: webRoot,
+  bundleDir: distRoot,
+});
 
 await rewriteIndexHtml(hashedApp);
 await injectSsrShell();

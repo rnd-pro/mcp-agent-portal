@@ -3,7 +3,7 @@ import Symbiote from '@symbiotejs/symbiote';
 import 'symbiote-ui/ui';
 import { api, state, events, emit, getActiveRouteProjectId, skeletonMatchesProject } from '../../app.js';
 import { tPortal } from '../../common/localization.js';
-import { events as dashEvents, state as dashState } from '../../dashboard-state.js';
+import { panelShowsProject } from '../../common/workspace-scope.js';
 import {
   collapseTree,
   buildResourceTreeFromEntries,
@@ -37,6 +37,7 @@ export class FileTree extends Symbiote {
   _treeItems = [];
   _treeSyncPending = false;
   _revealedPath = '';
+  _teardown = new AbortController();
 
   initCallback() {
     setupTreePanel(this, {
@@ -46,29 +47,38 @@ export class FileTree extends Symbiote {
     });
     this._syncTreeWhenReady();
 
+    let { signal } = this._teardown;
+    // The app loads the skeleton of every project switch; a tree takes only its own workspace's project.
     events.addEventListener('skeleton-loaded', (event) => {
-      if (!skeletonMatchesProject(event.detail, getActiveRouteProjectId())) return;
+      let projectId = getActiveRouteProjectId();
+      if (!panelShowsProject(this, projectId) || !skeletonMatchesProject(event.detail, projectId)) return;
       this._renderTree(event.detail);
-      if (state.activeFile) {
-        requestAnimationFrame(() => this._highlightFile(state.activeFile));
-      }
-    });
-
-    if (state.skeleton && skeletonMatchesProject(state.skeleton, getActiveRouteProjectId())) {
-      this._renderTree(state.skeleton);
-    } else {
-      this._fetchSkeleton();
-    }
-
-    dashEvents.addEventListener('active-project-changed', () => {
-      this._fetchSkeleton();
-    });
+      this._highlightActiveFile();
+    }, { signal });
 
     events.addEventListener('file-selected', (event) => {
+      if (!panelShowsProject(this, event.detail.projectId || getActiveRouteProjectId())) return;
       if (event.detail.fromRoute || FOLLOWED_SOURCES.has(event.detail.source)) {
         requestAnimationFrame(() => this._highlightFile(event.detail.path));
       }
-    });
+    }, { signal });
+
+    let projectId = getActiveRouteProjectId();
+    if (!panelShowsProject(this, projectId)) return;
+    if (state.skeleton && skeletonMatchesProject(state.skeleton, projectId)) {
+      this._renderTree(state.skeleton);
+      this._highlightActiveFile();
+    } else if (state.skeletonProjectId !== projectId) {
+      this._fetchSkeleton();
+    }
+  }
+
+  destroyCallback() {
+    this._teardown.abort();
+  }
+
+  _highlightActiveFile() {
+    if (state.activeFile) requestAnimationFrame(() => this._highlightFile(state.activeFile));
   }
 
   async _fetchSkeleton() {
@@ -81,11 +91,7 @@ export class FileTree extends Symbiote {
         state.skeleton = skeleton;
         state.skeletonProjectId = projectId;
       }
-      this._renderTree(skeleton);
       emit('skeleton-loaded', skeleton);
-      if (state.activeFile) {
-        requestAnimationFrame(() => this._highlightFile(state.activeFile));
-      }
     } catch (err) {}
   }
 

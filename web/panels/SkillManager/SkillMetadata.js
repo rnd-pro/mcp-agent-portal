@@ -106,6 +106,8 @@ function makeRawField(rawValue) {
 }
 
 export class SkillMetadata extends Symbiote {
+  _teardown = new AbortController();
+
   initCallback() {
     this._renderEmpty('Select a markdown file');
 
@@ -116,7 +118,11 @@ export class SkillMetadata extends Symbiote {
       if (detail?.path === this._current?.path && detail?.content === this._current?.content) return;
       this._current = detail;
       this.renderMetadata();
-    });
+    }, { signal: this._teardown.signal });
+  }
+
+  destroyCallback() {
+    this._teardown.abort();
   }
 
   renderMetadata() {

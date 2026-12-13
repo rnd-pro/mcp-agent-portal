@@ -4,6 +4,7 @@ import 'symbiote-ui/ui';
 import { getSourceLanguage } from 'symbiote-ui/ui';
 import { api, events, getActiveRouteProjectId, state } from '../../app.js';
 import { tPortal } from '../../common/localization.js';
+import { panelShowsProject } from '../../common/workspace-scope.js';
 import template from './CtxPanel.tpl.js';
 import css from './CtxPanel.css.js';
 
@@ -31,18 +32,24 @@ function setListItem(item, data) {
 
 export class CtxPanel extends Symbiote {
   _loadRequestId = 0;
+  _teardown = new AbortController();
 
   initCallback() {
     this._renderContentEmpty(tPortal('text.selectFileDocumentation'));
 
     events.addEventListener('file-selected', (event) => {
       this._handleFileSelected(event.detail);
-    });
+    }, { signal: this._teardown.signal });
+  }
+
+  destroyCallback() {
+    this._teardown.abort();
   }
 
   _handleFileSelected(detail = {}) {
     let file = detail.path;
     let projectId = detail.projectId || getActiveRouteProjectId();
+    if (!panelShowsProject(this, projectId)) return;
     if (getSourceLanguage(file) === 'md') {
       this._clearOutline();
       this._loadCtx(file, projectId);
