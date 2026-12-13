@@ -166,11 +166,44 @@ async function excludeInWorktree(worktreePath, entry) {
   }
 }
 
+// The card worktree root stays out of the base repo's `git status` even when the repo does not ignore it:
+// a root inside the repo is listed in the repo's local exclude file (shared by all its worktrees).
+async function excludeWorktreeRoot(repoRoot, worktreeRoot) {
+  let relative = path.relative(await realpathOrResolve(repoRoot), await realpathOrResolve(worktreeRoot));
+  if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) return;
+  await excludeInWorktree(repoRoot, `/${relative.split(path.sep).join('/')}/`);
+}
+
+const OWNER_MARKER = 'agent-portal-owner';
+
+// The worktree's own git admin dir (`<repo>/.git/worktrees/<name>`): never part of any checkout, so an
+// owner marker there cannot be committed or seen by the card's run.
+async function worktreeAdminDir(worktreePath) {
+  let res = await git(['rev-parse', '--absolute-git-dir'], worktreePath, { timeout: 5000 });
+  return res.ok ? res.stdout.trim() || null : null;
+}
+
+async function markWorktreeOwner(worktreePath, owner) {
+  let adminDir = await worktreeAdminDir(worktreePath);
+  if (!adminDir) return;
+  await fs.writeFile(path.join(adminDir, OWNER_MARKER), `${owner}\n`).catch(() => {});
+}
+
+// The installation that provisioned a worktree, or null for a worktree without a marker (one made before
+// markers existed, or by hand).
+export async function readWorktreeOwner(worktreePath) {
+  let adminDir = await worktreeAdminDir(worktreePath);
+  if (!adminDir) return null;
+  let owner = await fs.readFile(path.join(adminDir, OWNER_MARKER), 'utf-8').catch(() => '');
+  return owner.trim() || null;
+}
+
 // Provision (or reuse) a worktree + branch for a card. Idempotent: a second call for the same card
-// returns the existing worktree. Returns { ok, path, branch, baseRef, baseSha, reused } or
+// returns the existing worktree. `owner` marks the worktree as this installation's, so a reaper of another
+// installation sharing the repo leaves it alone. Returns { ok, path, branch, baseRef, baseSha, reused } or
 // { ok:false, error }.
 export async function provisionWorktree({
-  repoRoot, worktreeRoot, cardId, branchPrefix = DEFAULT_BRANCH_PREFIX,
+  repoRoot, worktreeRoot, cardId, branchPrefix = DEFAULT_BRANCH_PREFIX, owner = null,
 }) {
   if (!repoRoot || !worktreeRoot || !cardId) {
     return { ok: false, error: 'provisionWorktree requires repoRoot, worktreeRoot and cardId' };
@@ -195,6 +228,8 @@ export async function provisionWorktree({
       await refreshReusableWorktree({ repoRoot, worktreePath: existing.path, branch, baseRef, baseSha });
       await linkNodeModules(repoRoot, existing.path);
       await initSubmodules(existing.path);
+      await excludeWorktreeRoot(repoRoot, worktreeRoot);
+      if (owner) await markWorktreeOwner(existing.path, owner);
       return { ok: true, path: await realpathOrResolve(existing.path), branch, baseRef, baseSha, reused: true };
     }
     // Registered but the directory is gone — prune the stale admin record before recreating.
@@ -217,6 +252,8 @@ export async function provisionWorktree({
   if (!add.ok) {
     return { ok: false, error: `git worktree add failed: ${(add.stderr || add.stdout || '').trim()}` };
   }
+  await excludeWorktreeRoot(repoRoot, worktreeRoot);
+  if (owner) await markWorktreeOwner(worktreePath, owner);
   await linkNodeModules(repoRoot, worktreePath);
   await initSubmodules(worktreePath);
   return { ok: true, path: await realpathOrResolve(worktreePath), branch, baseRef, baseSha, reused: false };
@@ -363,8 +400,10 @@ export async function removeWorktree({ repoRoot, worktreePath }) {
 
 // Remove worktrees under our prefix whose card is no longer live (deleted, or terminal/done with no live
 // run). Their branches are kept. `liveCardIds` is the set of ids that may still legitimately own a worktree.
+// With `owner`, a worktree marked by another installation is never reaped, and an unmarked one only when
+// `reapUnmarked` is set.
 export async function reapOrphanWorktrees({
-  repoRoot, worktreeRoot, liveCardIds, branchPrefix = DEFAULT_BRANCH_PREFIX,
+  repoRoot, worktreeRoot, liveCardIds, branchPrefix = DEFAULT_BRANCH_PREFIX, owner = null, reapUnmarked = true,
 }) {
   let live = liveCardIds instanceof Set ? liveCardIds : new Set(liveCardIds || []);
   let prefix = `${branchPrefix}/`;
@@ -379,6 +418,10 @@ export async function reapOrphanWorktrees({
     }
     let cardId = wt.branch.slice(prefix.length);
     if (live.has(cardId)) continue;
+    if (owner) {
+      let marked = await readWorktreeOwner(wt.path);
+      if (marked ? marked !== owner : !reapUnmarked) continue;
+    }
     await removeWorktree({ repoRoot, worktreePath: wt.path });
     removed.push({ cardId, path: wt.path, branch: wt.branch });
   }

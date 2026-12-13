@@ -292,6 +292,35 @@ describe('per-card worktree isolation (service wiring)', () => {
     assert.equal(service.getCard('rej-1').metadata?.worktree, undefined, 'the worktree pointer is cleared');
   });
 
+  it('reaps orphans in every repo cards use, counting live cards of every board, own worktrees only', async () => {
+    let reaps = [];
+    stub.reapOrphanWorktrees = async (args) => {
+      reaps.push(args);
+      return [];
+    };
+    autonomous();
+    let projectRepo = path.join(tmpDir, 'proj-z');
+    sg.commit([
+      { op: 'set', path: 'projects/proj-z', value: { name: 'Proj Z', path: projectRepo } },
+    ], 'test:register-project');
+    let other = createCard('other-board-card', 'in-progress');
+    sg.commit([
+      { op: 'set', path: 'workflowCards/other-board-card', value: { ...other, boardId: 'other-board' } },
+    ], 'test:move-to-other-board');
+
+    await drive();
+
+    let projectRootReap = reaps.find(args => args.repoRoot === tmpDir);
+    let projectRepoReap = reaps.find(args => args.repoRoot === projectRepo);
+    assert.ok(projectRootReap, 'the project root is reaped');
+    assert.ok(projectRepoReap, 'the registered project repo is reaped too');
+    assert.equal(projectRepoReap.reapUnmarked, false, 'outside the project root only marked worktrees are reaped');
+    assert.equal(projectRepoReap.owner, projectRootReap.owner);
+    assert.ok(projectRootReap.owner, 'the reaper knows this installation');
+    assert.ok(projectRootReap.liveCardIds.has('other-board-card'), 'a live card of another board keeps its worktree');
+    assert.equal(calls.some(c => c.op === 'remove' && 'branch' in c), false, 'no branch is removed');
+  });
+
   it('lets two same-file cards run in parallel under isolation (no file-scope block)', async () => {
     autonomous();
     // Card A is already running in its own worktree on src/shared.js.

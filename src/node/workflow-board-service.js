@@ -624,6 +624,11 @@ export function createWorkflowBoardService(opts = {}) {
     // invisible to the main working tree's `git status`). Overridable so the unit harness can point it
     // at a throwaway repo.
     worktreeRoot = cardWorktreeRoot(projectRoot),
+    // Marks the worktrees this installation provisions, so the reaper of another installation (another
+    // state file) sharing a repo never removes them. Defaults to a hash of the state file path.
+    worktreeOwner = crypto.createHash('sha256').update(path.resolve(stateGraph?.snapshotPath ?? '')).digest('hex').slice(0, 16),
+    // How often the reaper also sweeps the other repos cards use (registered projects, card base repos).
+    otherRepoReapIntervalMs = 10 * 60_000,
     // Worktree git ops seam — injectable so service-level tests stub the lifecycle instead of driving
     // real git. Production uses the real module against the project repo.
     worktreeOps = { isGitRepo, provisionWorktree, commitWorktree, mergeWorktree, removeWorktree, reapOrphanWorktrees, branchAheadOfBase },
@@ -755,7 +760,12 @@ export function createWorkflowBoardService(opts = {}) {
     if (!existing && !EXECUTION_COLUMN_ACTIONS.has(cardColumnAction(board, card))) return null;
     let repoRoot = cardBaseRepo(card);
     if (!(await repoIsGit(repoRoot))) return null;
-    let prov = await worktreeOps.provisionWorktree({ repoRoot, worktreeRoot: worktreeRootFor(repoRoot), cardId: card.id });
+    let prov = await worktreeOps.provisionWorktree({
+      repoRoot,
+      worktreeRoot: worktreeRootFor(repoRoot),
+      cardId: card.id,
+      owner: worktreeOwner,
+    });
     if (!prov.ok) {
       persistCardMetadata(card, (m) => { m.worktreeError = { reason: prov.error, at: now() }; });
       onReconcileTickError(new Error(`worktree provision failed for ${card.id}: ${prov.error}`), board?.id);
@@ -794,14 +804,63 @@ export function createWorkflowBoardService(opts = {}) {
       persistCardMetadata(card, (m) => { delete m.worktree; });
       removed.push({ cardId: card.id, branch: wt.branch });
     }
-    let liveCardIds = new Set(cards
-      .filter(c => !classifier.isTerminal(c.columnId) || isRunning(c.id))
-      .map(c => c.id));
+    let liveCardIds = liveWorktreeCardIds(isRunning);
     let reaped = [];
     if (await repoIsGit(projectRoot)) {
-      reaped = await worktreeOps.reapOrphanWorktrees({ repoRoot: projectRoot, worktreeRoot, liveCardIds });
+      reaped = await worktreeOps.reapOrphanWorktrees({
+        repoRoot: projectRoot,
+        worktreeRoot,
+        liveCardIds,
+        owner: worktreeOwner,
+      });
+    }
+    if (now() - lastOtherRepoReapAt >= otherRepoReapIntervalMs) {
+      lastOtherRepoReapAt = now();
+      for (let repoRoot of otherWorktreeRepos()) {
+        if (!(await repoIsGit(repoRoot))) continue;
+        // Only worktrees this installation marked: an unmarked one in another repo may be anyone's.
+        reaped.push(...await worktreeOps.reapOrphanWorktrees({
+          repoRoot,
+          worktreeRoot: cardWorktreeRoot(repoRoot),
+          liveCardIds,
+          owner: worktreeOwner,
+          reapUnmarked: false,
+        }));
+      }
     }
     return { removed, reaped };
+  }
+
+  let lastOtherRepoReapAt = -Infinity;
+
+  // Cards on any board that may still own a worktree: not in a terminal column of their own board, or
+  // still running. A card whose board is gone counts as live, so its worktree is never reaped blind.
+  function liveWorktreeCardIds(isRunning) {
+    let boards = getCollection(stateGraph, 'workflowBoards');
+    let classifiers = new Map();
+    let live = new Set();
+    for (let card of workCards()) {
+      let board = boards[card.boardId];
+      if (board && !classifiers.has(board.id)) classifiers.set(board.id, classifyWorkflowGraph(board));
+      if (!board || !classifiers.get(board.id).isTerminal(card.columnId) || isRunning(card.id)) live.add(card.id);
+    }
+    return live;
+  }
+
+  // The repos besides the project root where card worktrees may live: every registered project's repo and
+  // every repo a card worktree was cut from.
+  function otherWorktreeRepos() {
+    let repos = new Set();
+    for (let project of Object.values(getCollection(stateGraph, 'projects'))) {
+      let repo = textOrNull(project?.path);
+      if (repo) repos.add(path.resolve(repo));
+    }
+    for (let card of workCards()) {
+      let repo = textOrNull(cardWorktree(card)?.repoRoot);
+      if (repo) repos.add(path.resolve(repo));
+    }
+    repos.delete(path.resolve(projectRoot));
+    return [...repos];
   }
 
   let embedderPrincipal = isPrincipal(defaultPrincipal) ? defaultPrincipal : null;

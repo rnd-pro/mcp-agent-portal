@@ -16,8 +16,12 @@ Before a card's first file-mutating run is dispatched, the board provisions
 - The branch is `agent-portal/<cardId>`, cut from the repo's current base ref
   (its branch, or HEAD sha when detached).
 - The worktree is checked out under `.agent-portal-worktrees/<cardId>` in the
-  project root (not under `.git/`, which agent harnesses often refuse to write);
-  the project's `.gitignore` should list that folder.
+  card's base repo (not under `.git/`, which agent harnesses often refuse to write).
+  The board lists that folder in the repo's local exclude file, so it never shows
+  as untracked even in a repo whose `.gitignore` does not list it.
+- The worktree's git admin dir gets an owner marker naming the installation (a
+  hash of its state file), so the reaper of another installation sharing the repo
+  leaves it alone.
 - The base repo's `node_modules` is symlinked into the worktree so the release
   gate and the worker see the installed dependency tree (the link is gitignored).
 
@@ -124,8 +128,11 @@ reclaims worktrees that should no longer exist, from two sources:
   and the pointer cleared. This covers the reject path and backstops a done card whose
   publish-time cleanup did not run.
 - A worktree whose card was **deleted** outright, leaving no metadata to drive
-  the case above — swept by the `agent-portal/` branch prefix against the set of
-  cards that may still legitimately own a worktree, and only within the managed
-  worktree root. Its branch is kept as well.
+  the case above — swept by the `agent-portal/` branch prefix against the cards of
+  every board that may still legitimately own a worktree, and only within the managed
+  worktree root. Its branch is kept as well. The project root is swept every pass;
+  the other repos cards use (registered projects, card base repos) every 10 minutes,
+  and there only worktrees carrying this installation's owner marker are removed.
+  A worktree marked by another installation is never removed.
 
 A still-running terminal card is left alone until its run ends.

@@ -14,6 +14,7 @@ import {
   listWorktrees,
   mergeWorktree,
   provisionWorktree,
+  readWorktreeOwner,
   reapOrphanWorktrees,
   removeWorktree,
   resolveBaseRef,
@@ -174,6 +175,38 @@ describe('workflow worktree isolation (real git)', () => {
     assert.ok(remaining.some(wt => wt.branch === 'agent-portal/card-1'));
     assert.ok(!fs.existsSync(c2.path), 'reaped worktree is gone');
     assert.ok(git(['rev-parse', '--verify', c2.branch]), 'the reaped card branch is kept');
+  });
+
+  it('keeps card worktrees out of a repo that does not ignore them, and reaps only its own in a shared repo', async () => {
+    let bareRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'wt-noignore-'));
+    try {
+      git(['init', '-q', '-b', 'main'], bareRepo);
+      writeFile('a.txt', 'alpha\n', bareRepo);
+      git(['add', 'a.txt'], bareRepo);
+      git(['commit', '-qm', 'base'], bareRepo);
+      let root = cardWorktreeRoot(bareRepo);
+      let mine = await provisionWorktree({ repoRoot: bareRepo, worktreeRoot: root, cardId: 'mine', owner: 'install-a' });
+      let theirs = await provisionWorktree({ repoRoot: bareRepo, worktreeRoot: root, cardId: 'theirs', owner: 'install-b' });
+      let unmarked = await provisionWorktree({ repoRoot: bareRepo, worktreeRoot: root, cardId: 'unmarked' });
+      assert.equal(git(['status', '--porcelain'], bareRepo), '', 'the card worktree root is not untracked in the base repo');
+      assert.equal(await readWorktreeOwner(mine.path), 'install-a');
+      assert.equal(await readWorktreeOwner(unmarked.path), null);
+      assert.equal(git(['status', '--porcelain'], mine.path), '', 'the owner marker is not in the checkout');
+
+      let removed = await reapOrphanWorktrees({
+        repoRoot: bareRepo,
+        worktreeRoot: root,
+        liveCardIds: new Set(),
+        owner: 'install-a',
+        reapUnmarked: false,
+      });
+      assert.deepEqual(removed.map(item => item.cardId), ['mine']);
+      assert.ok(fs.existsSync(theirs.path), 'another installation\'s worktree stays');
+      assert.ok(fs.existsSync(unmarked.path), 'an unmarked worktree stays outside the project root');
+      assert.ok(git(['rev-parse', '--verify', mine.branch], bareRepo), 'the reaped card branch is kept');
+    } finally {
+      fs.rmSync(bareRepo, { recursive: true, force: true });
+    }
   });
 
   it('commits and merges as the configured identity, stages explicit paths, runs hooks and keeps branches', async () => {

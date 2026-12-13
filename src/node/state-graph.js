@@ -290,6 +290,7 @@ export class StateGraph extends EventEmitter {
 
   // Current monotonic version.
   get version() { return this._version; }
+  get snapshotPath() { return this._snapshotPath; }
 
   /**
    * Read value at path.
