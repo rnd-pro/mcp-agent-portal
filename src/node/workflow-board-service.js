@@ -5490,20 +5490,19 @@ export function createWorkflowBoardService(opts = {}) {
       compact: false,
       cardView: undefined,
     });
-    let cards = Array.isArray(projection.cards) ? projection.cards : [];
-    let card = cards.find(item => item.id === cardId) ?? null;
-    return { card: card && withRelatedCards(card, cards), boardId: projection.boardId, version: projection.version };
+    let card = (Array.isArray(projection.cards) ? projection.cards : [])
+      .find(item => item.id === cardId) ?? null;
+    return { card: card && withRelatedCards(card), boardId: projection.boardId, version: projection.version };
   }
 
-  // A parent, child or dependency of another project is not on a project board: the detail names it,
-  // so the inspector links it by title, project and column.
-  function withRelatedCards(card, boardCards) {
-    let onBoard = new Set(boardCards.map(item => item.id));
+  // The parent, children and dependencies by title, project and column: a card of another project is not on
+  // a project board, and a board in a hidden tab may hold another scope, so the inspector links them from here.
+  function withRelatedCards(card) {
     let ids = uniqueArray([
       card.parentCardId,
       ...(card.childCardIds ?? []),
       ...(Array.isArray(card.dependsOn) ? card.dependsOn : []).map(dep => (typeof dep === 'string' ? dep : dep?.cardId)),
-    ].filter(id => id && !onBoard.has(id)));
+    ]);
     if (!ids.length) return card;
     let stored = getCollection(stateGraph, 'workflowCards');
     let relatedCards = ids

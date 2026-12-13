@@ -110,15 +110,16 @@ describe('workflow card project identity', () => {
   it('names a parent of another project in the card detail of a project board', () => {
     create({ id: 'checkout', title: 'Checkout across web and API', projectId: null, cwd: repos.web });
     create({ id: 'payment-form', projectId: ids.web, cwd: repos.web, parentCardId: 'checkout' });
+    let parent = {
+      id: 'checkout',
+      title: 'Checkout across web and API',
+      projectId: null,
+      columnId: 'ready',
+    };
     let detail = service.getWorkflowCardDetail({ cardId: 'payment-form', projectId: ids.web });
-    assert.deepEqual(detail.card.relatedCards, [
-      {
-        id: 'checkout',
-        title: 'Checkout across web and API',
-        projectId: null,
-        columnId: 'ready',
-      },
-    ]);
-    assert.equal(service.getWorkflowCardDetail({ cardId: 'payment-form' }).card.relatedCards, undefined, 'Home has the parent on its board');
+    assert.equal(detail.card.projectId, ids.web);
+    assert.deepEqual(detail.card.relatedCards, [parent]);
+    assert.deepEqual(service.getWorkflowCardDetail({ cardId: 'payment-form' }).card.relatedCards, [parent], 'the same names on the Global board');
+    assert.equal(service.getWorkflowCardDetail({ cardId: 'cwd-only' }).card.relatedCards, undefined, 'a card without relations has none');
   });
 });
