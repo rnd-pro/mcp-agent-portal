@@ -968,9 +968,10 @@ export const PORTAL_LOCALE_MESSAGES = Object.freeze({
     'portal.activeTasks.tracked': 'tracked',
     'portal.activeTasks.events': 'events',
     'portal.activeTasks.finish': 'Finish',
-    // Workspace navigation: the Global tab and the Global tools group share one name; All projects titles the
-    // Global context in the top bar and the sidebar.
+    // Workspace navigation: the Global tab, the Global tools group (one name in English, two in Russian) and All
+    // projects, which titles the Global context in the top bar and the sidebar.
     'portal.workspace.global': 'Global',
+    'portal.workspace.globalGroup': 'Global',
     'portal.workspace.allProjects': 'All projects',
     // Paused and suspended runs.
     'portal.workflow.status.suspending': 'Suspending',
@@ -1984,9 +1985,10 @@ export const PORTAL_LOCALE_MESSAGES = Object.freeze({
     'portal.activeTasks.tracked': 'отслеживается',
     'portal.activeTasks.events': 'событий',
     'portal.activeTasks.finish': 'Завершить',
-    // Workspace navigation: the Global tab and the Global tools group share one name; All projects titles the
-    // Global context in the top bar and the sidebar.
-    'portal.workspace.global': 'Общие',
+    // Workspace navigation: the Global tab, the Global tools group (one name in English, two in Russian) and All
+    // projects, which titles the Global context in the top bar and the sidebar.
+    'portal.workspace.global': 'Все проекты',
+    'portal.workspace.globalGroup': 'Общие',
     'portal.workspace.allProjects': 'Все проекты',
     // Paused and suspended runs.
     'portal.workflow.status.suspending': 'Приостанавливается',
@@ -1998,7 +2000,7 @@ export const PORTAL_LOCALE_MESSAGES = Object.freeze({
     'portal.inspector.project': 'Проект',
     'portal.inspector.projectTitle': 'Проект реестра {projectId}',
     'portal.inspector.globalProject': 'Общая (все проекты)',
-    'portal.inspector.globalProjectTitle': 'Межпроектная карточка: она остаётся на вкладке «Общие», а её дочерние карточки работают в своих проектах',
+    'portal.inspector.globalProjectTitle': 'Межпроектная карточка: она остаётся на вкладке «Все проекты», а её дочерние карточки работают в своих проектах',
     'portal.inspector.modelByPolicy': 'выбирается политикой ресурсов при запуске',
     'portal.inspector.modelTitle': 'Модель маршрута и её уровень. Модели этапов, унаследованные значения, проверки запуска, лимиты контекста и делегирования задаются в политике ресурсов.',
     'portal.inspector.openPolicy': 'Модели и лимиты',
@@ -3000,9 +3002,10 @@ export const PORTAL_LOCALE_MESSAGES = Object.freeze({
     'portal.activeTasks.tracked': 'rastreados',
     'portal.activeTasks.events': 'eventos',
     'portal.activeTasks.finish': 'Finalizar',
-    // Workspace navigation: the Global tab and the Global tools group share one name; All projects titles the
-    // Global context in the top bar and the sidebar.
+    // Workspace navigation: the Global tab, the Global tools group (one name in English, two in Russian) and All
+    // projects, which titles the Global context in the top bar and the sidebar.
     'portal.workspace.global': 'Global',
+    'portal.workspace.globalGroup': 'Global',
     'portal.workspace.allProjects': 'Todos los proyectos',
     // Paused and suspended runs.
     'portal.workflow.status.suspending': 'Suspendiéndose',

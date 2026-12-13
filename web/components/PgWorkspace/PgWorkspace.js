@@ -97,7 +97,7 @@ export class PgWorkspace extends Symbiote {
       this._navigateSidebarSection(sectionId);
     });
 
-    this.ref.sidebar.setAttribute('pinned-label', tPortal('workspace.global'));
+    this.ref.sidebar.setAttribute('pinned-label', tPortal('workspace.globalGroup'));
     this.ref.sidebar.addEventListener('sidebar-pinned-toggle', (event) => {
       persistGlobalCollapsed(event.detail?.collapsed);
     });
