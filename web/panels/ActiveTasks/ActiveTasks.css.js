@@ -36,6 +36,25 @@ pg-active-tasks {
   color: var(--sn-sys-accent);
 }
 
+.at-tools {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+
+  select {
+    min-width: 180px;
+    min-height: 28px;
+    padding: 4px 8px;
+    border: 1px solid var(--sn-field-control-border, var(--sn-sys-outline));
+    border-radius: var(--sn-field-control-radius, 6px);
+    background: var(--sn-field-control-bg, var(--sn-sys-surface-panel));
+    color: var(--sn-sys-on-surface);
+    font: inherit;
+    font-size: 12px;
+  }
+}
+
 .at-main {
   flex: 1;
   min-height: 0;

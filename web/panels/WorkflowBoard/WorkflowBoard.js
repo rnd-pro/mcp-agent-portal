@@ -1,7 +1,7 @@
 import { Symbiote } from '@symbiotejs/symbiote';
-import { getRoute, parseQuery, sharedUiStyles as cssShared } from 'symbiote-ui/ui';
+import { getRoute, navigate, parseQuery, sharedUiStyles as cssShared } from 'symbiote-ui/ui';
 import 'symbiote-ui/board';
-import { state as dashState } from '../../dashboard-state.js';
+import { state as dashState, events as dashEvents } from '../../dashboard-state.js';
 import { stateSync } from '../../state-sync.js';
 import {
   fetchWorkflowBoardProjection,
@@ -31,6 +31,7 @@ import { boardLoadChips, boardQuotaChip } from './workflow-card-overview.js';
 import { watchTrackerQueue } from './workflow-board-tracker.js';
 import { openChat } from '../../common/open-chat.js';
 import { tPortal } from '../../common/localization.js';
+import { projectName } from '../../common/project-name.js';
 import { latestRun, agentName, isCardActive } from './workflow-card-telemetry.js';
 import {
   cardFooterChips,
@@ -240,6 +241,13 @@ export class WorkflowBoard extends Symbiote {
   // renderer and force header rebuilds even when nothing changed.
   #renderColumnHeaderBound = (column) => this.#memoizedColumnHeader(column);
   #selectRequestHandler = (event) => this.selectCard(event.detail?.cardId);
+  #routeCardKey = '';
+  // Project names arrive with the project list; card chips and the scope label show them.
+  #projectNamesHandler = () => {
+    if (!this.#board) return;
+    this.#invalidateRenderContext();
+    this.#render();
+  };
 
   initCallback() {
     this.#localizeChrome();
@@ -271,6 +279,7 @@ export class WorkflowBoard extends Symbiote {
     this.#startFallbackRefresh();
     this.#stopTrackerWatch = watchTrackerQueue(this.ref.trackerBadge);
     selectionEvents.addEventListener('workflow-card-select-request', this.#selectRequestHandler);
+    dashEvents.addEventListener('projects-history-updated', this.#projectNamesHandler);
     this.loadBoard();
   }
 
@@ -279,6 +288,7 @@ export class WorkflowBoard extends Symbiote {
     this.#stopTrackerWatch?.();
     this.#stopTrackerWatch = null;
     selectionEvents.removeEventListener('workflow-card-select-request', this.#selectRequestHandler);
+    dashEvents.removeEventListener('projects-history-updated', this.#projectNamesHandler);
     this.#abortController?.abort();
     this.#abortController = null;
     this.#statusAbortController?.abort();
@@ -371,6 +381,7 @@ export class WorkflowBoard extends Symbiote {
       if (loadKey !== this.#lastLoadKey) return null;
       this.#board = board;
       this.#invalidateRenderContext();
+      this.#applyRouteCard();
       this.#ensureSelection();
       this.#clearBanner();
       this.#render();
@@ -801,6 +812,16 @@ export class WorkflowBoard extends Symbiote {
     return this.#renderContext;
   }
 
+  // A link to a card (`card=<id>` in the route) selects it once per route.
+  #applyRouteCard() {
+    let route = getRoute?.() || {};
+    let cardId = normalizeText(parseQuery?.(route.query || '')?.card);
+    let key = `${route.panel}?${route.query}`;
+    if (!cardId || key === this.#routeCardKey || !this.#cardById(cardId)) return;
+    this.#routeCardKey = key;
+    this.#selectedCardId = cardId;
+  }
+
   #ensureSelection(context = this.#getRenderContext()) {
     let cards = context.visibleCards;
     if (context.visibleCardById.has(this.#selectedCardId)) return;
@@ -837,7 +858,7 @@ export class WorkflowBoard extends Symbiote {
     this.$.modeLabel = formatMode(board.mode);
     let allProjects = !board.projectId && (!board.scope || board.scope === DEFAULT_SCOPE);
     this.$.scopeLabel = board.projectId
-      ? tPortal('workflow.scope.project', { projectId: board.projectId })
+      ? tPortal('workflow.scope.project', { projectId: projectName(board.projectId) })
       : allProjects
         ? tPortal('workflow.scope.home')
         : tPortal('workflow.scope.generic', { scope: formatLabel(board.scope) });
@@ -1154,6 +1175,10 @@ export class WorkflowBoard extends Symbiote {
     }, {
       renderColumnHeader: this.#renderColumnHeaderBound,
     });
+    // The board highlights the panel's selection (a card link or the inspector), not only its own clicks.
+    if (this.#selectedCardId && this.ref.boardView.getSelectedCard()?.id !== this.#selectedCardId) {
+      this.ref.boardView.selectCard(this.#selectedCardId);
+    }
     for (let id of this.#columnHeaderCache.keys()) {
       if (!columns.some(column => column.id === id)) this.#columnHeaderCache.delete(id);
     }
@@ -1211,7 +1236,7 @@ export class WorkflowBoard extends Symbiote {
       busy: isCardActive(card),
       // The one-line "last agent action / live status" row between title and footer.
       ticker: deriveCardTicker(card),
-      meta: cardMetaChips(card, { showProject }),
+      meta: cardMetaChips(card, { showProject, projectName }),
       footer,
       actions: this.#cardActions(card, nextColumn),
       draggable: true,
@@ -1254,6 +1279,21 @@ export class WorkflowBoard extends Symbiote {
         { id: 'control:stop', icon: 'stop', title: tPortal('workflow.cardAction.stop') },
         { id: 'control:cancel', icon: 'cancel', title: tPortal('workflow.cardAction.cancel') },
       );
+    }
+    // Cross-project navigation: Home opens a card in its project tab; a project board opens the global parent.
+    if (!this.#board?.projectId && projectName(card.projectId) !== card.projectId) {
+      actions.push({
+        id: 'open:project',
+        icon: 'folder_open',
+        title: tPortal('workflow.cardAction.openInProject', { project: projectName(card.projectId) }),
+      });
+    }
+    if (this.#board?.projectId && card.parentCardId && !this.#cardById(card.parentCardId)) {
+      actions.push({
+        id: 'open:parent',
+        icon: 'account_tree',
+        title: tPortal('workflow.cardAction.openParent'),
+      });
     }
     let activeRun = cardHasActiveRun(card);
     actions.push({
@@ -1366,7 +1406,7 @@ export class WorkflowBoard extends Symbiote {
 
   #onBoardCardSelect(event) {
     let cardId = event.detail?.card?.id;
-    if (cardId) this.selectCard(cardId);
+    if (cardId && cardId !== this.#selectedCardId) this.selectCard(cardId);
   }
 
   #onBoardCardAction(event) {
@@ -1390,6 +1430,16 @@ export class WorkflowBoard extends Symbiote {
     }
     if (actionId === 'delete') {
       this.deleteCard({ cardId });
+      return;
+    }
+    if (actionId === 'open:project') {
+      let card = this.#cardById(cardId);
+      navigate('workflow-board', '', { project: card?.projectId, card: cardId });
+      return;
+    }
+    if (actionId === 'open:parent') {
+      let card = this.#cardById(cardId);
+      navigate('workflow-board', '', { project: null, card: card?.parentCardId });
       return;
     }
     if (actionId === 'open:chat') {

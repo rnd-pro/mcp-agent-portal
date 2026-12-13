@@ -210,6 +210,15 @@ function scheduleCreatedChatRefresh(detail = {}) {
   }, 150);
 }
 
+// The server broadcasts each monitor event on every instance socket; show it once.
+let recentMonitorEvents = new Set();
+function isRepeatedMonitorEvent(raw) {
+  if (recentMonitorEvents.has(raw)) return true;
+  recentMonitorEvents.add(raw);
+  if (recentMonitorEvents.size > 200) recentMonitorEvents.delete(recentMonitorEvents.values().next().value);
+  return false;
+}
+
 function connectDashboardWS(e, t, o, _att = 0) {
   const path = `${String(e.prefix || '').replace(/^\/+/, '')}/ws/monitor`;
   const r = new URL(path, baseUrl);
@@ -220,7 +229,8 @@ function connectDashboardWS(e, t, o, _att = 0) {
     _att = 0;
   };
   n.onmessage = t => {
-    let o; try { o = JSON.parse(t.data) } catch { return }
+    let raw = t.data;
+    let o; try { o = JSON.parse(raw) } catch { return }
     if ("snapshot" === o.method && o.params?.state) {
       const t = o.params.state, r = dashState.projects.find(t => t.prefix === e.prefix);
       return void (r && t.project && (Object.assign(r, { projectName: t.project.name, projectPath: t.project.path, color: t.project.color, agents: t.project.agents, pid: t.project.pid, connected: true }), dashEmit("projects-updated", dashState.projects)))
@@ -241,6 +251,7 @@ function connectDashboardWS(e, t, o, _att = 0) {
       return void (t && "project.agents" === o.params.path && (t.agents = o.params.value, dashEmit("projects-updated", dashState.projects)))
     }
     if ("event" === o.method && o.params) {
+      if (isRepeatedMonitorEvent(raw)) return;
       const t = o.params;
       t._projectPrefix = e.prefix;
       t._projectName = e.name || e.projectName;
@@ -248,6 +259,7 @@ function connectDashboardWS(e, t, o, _att = 0) {
       dashState.events.length > 1e3 && dashState.events.shift();
       return void dashEmit("global-tool-event", t)
     }
+    if (o.type && isRepeatedMonitorEvent(raw)) return;
     o.type && (o._projectPrefix = e.prefix, o._projectName = e.name || e.projectName, dashState.events.push(o), dashState.events.length > 1e3 && dashState.events.shift(), dashEmit("global-tool-event", o))
   };
   n.onerror = () => {};

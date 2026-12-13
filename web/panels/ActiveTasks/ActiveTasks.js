@@ -1,6 +1,9 @@
 import { Symbiote } from '@symbiotejs/symbiote';
 import { stateSync } from '../../state-sync.js';
 import { tPortal } from '../../common/localization.js';
+import { state as dashState, events as dashEvents } from '../../dashboard-state.js';
+import { byId, recordProjectId } from '../../common/project-scope.js';
+import { projectName } from '../../common/project-name.js';
 import template from './ActiveTasks.tpl.js';
 import { sharedUiStyles as cssShared, uiConfirm } from 'symbiote-ui/ui';
 import css from './ActiveTasks.css.js';
@@ -9,6 +12,10 @@ import './TaskCard.js';
 export class ActiveTasks extends Symbiote {
   init$ = {
     tasks: [],
+    titleText: tPortal('activeTasks.title'),
+    refreshText: tPortal('text.refresh'),
+    projectFilterLabel: tPortal('activeTasks.projectFilter'),
+    hideProjectFilter: false,
     onCancelTask: async (e) => {
       await this.cancelTask(e.currentTarget.dataset.taskId);
     },
@@ -18,9 +25,20 @@ export class ActiveTasks extends Symbiote {
   };
 
   _tasksById = {};
+  _projectFilter = '';
 
   initCallback() {
     this.ref.refreshBtn.onclick = () => this._forceRefresh();
+    this.ref.projectFilter.addEventListener('change', () => {
+      this._projectFilter = this.ref.projectFilter.value || '';
+      this.renderGrid();
+    });
+    this._onProjectsUpdated = () => {
+      this._renderProjectOptions();
+      this.renderGrid();
+    };
+    dashEvents.addEventListener('projects-history-updated', this._onProjectsUpdated);
+    this._renderProjectOptions();
 
     // Reactive: subscribe to tasks from StateGraph
     this._unsub = stateSync.on('tasks', (tasks) => {
@@ -31,6 +49,25 @@ export class ActiveTasks extends Symbiote {
 
   disconnectedCallback() {
     if (this._unsub) this._unsub();
+    dashEvents.removeEventListener('projects-history-updated', this._onProjectsUpdated);
+  }
+
+  // A project tab shows its own tasks; Home shows all with an optional project filter.
+  _workspaceProjectId() {
+    let workspaceId = this.closest('pg-workspace')?._projectId;
+    return workspaceId && workspaceId !== 'global' ? workspaceId : '';
+  }
+
+  _renderProjectOptions() {
+    let select = this.ref.projectFilter;
+    let options = [
+      new Option(tPortal('activeTasks.allProjects'), ''),
+      ...(dashState.projectHistory || []).map((project) => new Option(project.name || project.id, project.id)),
+    ];
+    select.replaceChildren(...options);
+    if (!options.some((option) => option.value === this._projectFilter)) this._projectFilter = '';
+    select.value = this._projectFilter;
+    this.$.hideProjectFilter = Boolean(this._workspaceProjectId());
   }
 
   /** Manual refresh — re-fetch from agent-pool AND trigger re-render from graph */
@@ -139,8 +176,16 @@ export class ActiveTasks extends Symbiote {
     this.$.tasks = [];
     this.ref.emptyState.hidden = true;
 
-    let tasks = this._tasksById;
-    let entries = Object.entries(tasks || {});
+    let scopeProjectId = this._workspaceProjectId() || this._projectFilter;
+    let cards = byId(stateSync.get('workflowCards'));
+    let lookups = {
+      projects: dashState.projectHistory || [],
+      chats: byId(dashState.chats),
+      cards,
+    };
+    let entries = Object.entries(this._tasksById || {})
+      .map(([taskId, task]) => [taskId, task, recordProjectId(task, lookups)])
+      .filter(([, , projectId]) => !scopeProjectId || projectId === scopeProjectId);
     if (entries.length === 0) {
       this.ref.emptyState.hidden = false;
       this.ref.emptyState.textContent = tPortal('text.noActiveTasks');
@@ -154,7 +199,7 @@ export class ActiveTasks extends Symbiote {
       return (b.startedAt || 0) - (a.startedAt || 0);
     });
 
-    this.$.tasks = entries.map(([taskId, task]) => {
+    this.$.tasks = entries.map(([taskId, task, projectId]) => {
       let isRunning = task.status === 'running';
       let elapsed = task.startedAt ? Math.floor((Date.now() - task.startedAt) / 1000) : 0;
       let timeStr = elapsed > 60 ? `${Math.floor(elapsed / 60)}m ${elapsed % 60}s` : `${elapsed}s`;
@@ -179,6 +224,15 @@ export class ActiveTasks extends Symbiote {
         fullDescription: task.prompt || '',
         duration: timeStr,
         chatName: task.chatName || '',
+        cardTitle: cards[task.workflowCardId]?.title || '',
+        projectName: projectId ? projectName(projectId) : '',
+        hideCard: !cards[task.workflowCardId]?.title,
+        hideProject: !projectId || Boolean(scopeProjectId),
+        pidLabel: tPortal('activeTasks.pid'),
+        trackedLabel: tPortal('activeTasks.tracked'),
+        eventsLabel: tPortal('activeTasks.events'),
+        cancelText: tPortal('text.cancel'),
+        finishText: tPortal('activeTasks.finish'),
         pid: task.pid || '',
         events: task.eventCount ? String(task.eventCount) : '',
         trackedChildren: task.trackedChildren?.length ? String(task.trackedChildren.length) : '',

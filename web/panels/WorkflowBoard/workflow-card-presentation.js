@@ -180,7 +180,7 @@ export function auditVerdictChip(card = {}) {
 // The meta row: quiet identity/telemetry (tracker task, resource group, project in the all-projects view,
 // routed model, child cards, card kind) plus the one loud exception — an attention-priority chip.
 // Long-form content stays in the inspector.
-export function cardMetaChips(card = {}, { showProject = true } = {}) {
+export function cardMetaChips(card = {}, { showProject = true, projectName = (id) => id } = {}) {
   let group = asText(card.resourceGroup ?? card.raw?.resourceGroup);
   let trackerTaskId = asText((card.metadata ?? card.raw?.metadata)?.tracker?.taskId);
   return [
@@ -197,10 +197,10 @@ export function cardMetaChips(card = {}, { showProject = true } = {}) {
       title: tPortal('workflow.card.groupTitle', { group }),
     } : null,
     showProject && card.projectId ? {
-      label: card.projectId,
+      label: projectName(card.projectId),
       icon: 'folder',
       kind: '',
-      title: tPortal('workflow.card.projectTitle', { projectId: card.projectId }),
+      title: tPortal('workflow.card.projectTitle', { projectId: projectName(card.projectId) }),
     } : null,
     modelChip(card),
     childrenChip(card),
