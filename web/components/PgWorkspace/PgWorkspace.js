@@ -7,17 +7,40 @@ import {
   resumeLayoutSubtree,
   suspendLayoutSubtree,
 } from 'symbiote-ui/ui';
-import { panelTypes, getHomeSections, getProjectSections, hasSection } from '../../router-registry.js';
+import {
+  panelTypes,
+  getHomeSections,
+  getProjectSections,
+  getSidebarSections,
+  hasSection,
+  isGlobalSection,
+} from '../../router-registry.js';
 import { getPortalRuntimeLayout } from '../../services/portal-runtime.js';
 import { layoutMatchesSection } from '../../layout-policy.js';
 import { persistLayout, readLayout } from '../../common/ui-state.js';
+import { tPortal } from '../../common/localization.js';
+import { projectName } from '../../common/project-name.js';
+import { events as dashEvents } from '../../dashboard-state.js';
+import { stateSync } from '../../state-sync.js';
+import {
+  captureScroll,
+  persistGlobalCollapsed,
+  persistWorkspaceScroll,
+  readGlobalCollapsed,
+  readWorkspaceScroll,
+  restoreScroll,
+} from './workspace-view-state.js';
 import tpl from './PgWorkspace.tpl.js';
 import css from './PgWorkspace.css.js';
+
+const SCROLL_SAVE_DELAY_MS = 600;
 
 /**
  * PgWorkspace — isolated workspace container.
  *
- * Each instance owns its own `<layout-sidebar>` + `<panel-layout>`.
+ * Each instance owns its own `<layout-sidebar>` + `<panel-layout>`. The sidebar lists the tab's own tools under
+ * the project name (Home: all projects) and the global tools in a pinned group; global tools open on Home.
+ * The workspace keeps its scroll positions per route across tab switches and restarts.
  * Only the **active** workspace reacts to `hashchange`; inactive ones
  * are frozen with `display:none` preserving full DOM state.
  *
@@ -73,9 +96,28 @@ export class PgWorkspace extends Symbiote {
       this._navigateSidebarSection(sectionId);
     });
 
+    this.ref.sidebar.setAttribute('pinned-label', tPortal('sidebar.global'));
+    this.ref.sidebar.addEventListener('sidebar-pinned-toggle', (event) => {
+      persistGlobalCollapsed(event.detail?.collapsed);
+    });
+    dashEvents.addEventListener('projects-history-updated', () => this._syncSidebarHeading());
+
+    this.addEventListener('scroll', () => this._scheduleScrollSave(), true);
+
+    // The server UI state arrives after the first route; it replaces the browser cache once.
+    let uiStateLoaded = false;
+    stateSync.on('ui', () => {
+      if (uiStateLoaded) return;
+      uiStateLoaded = true;
+      this.ref.sidebar.setPinnedCollapsed(readGlobalCollapsed());
+      if (this.$.active) this._restoreScroll();
+    });
+
     // Active state handler — core freeze/unfreeze logic
     this.sub('active', (val) => {
       if (!val) {
+        this._cancelScrollRestore?.();
+        if (this._wasActive) this._saveScroll();
         suspendLayoutSubtree(this, {
           reason: 'workspace-inactive',
           workspaceId: this._projectId,
@@ -125,6 +167,7 @@ export class PgWorkspace extends Symbiote {
       this.ref.sidebar.setActiveSection(route.panel);
 
       this._handleRoute();
+      this._restoreScroll();
     });
 
     // Listen to global ROUTER/panel and ONLY update sidebar if we are active
@@ -144,6 +187,8 @@ export class PgWorkspace extends Symbiote {
 
   disconnectedCallback() {
     clearTimeout(this._subPanelSyncTimer);
+    clearTimeout(this._scrollSaveTimer);
+    this._cancelScrollRestore?.();
     suspendLayoutSubtree(this, {
       reason: 'workspace-disconnected',
       workspaceId: this._projectId,
@@ -156,15 +201,23 @@ export class PgWorkspace extends Symbiote {
    * which is the mechanism that keeps the highlight in sync after tab switch.
    */
   _initSections() {
-    let baseSections = this._projectId === 'global'
-      ? getHomeSections()
-      : getProjectSections();
-    let sections = baseSections.map((section) => ({
+    let isHome = this._projectId === 'global';
+    let { tabSections, globalSections } = getSidebarSections(isHome ? null : this._projectId);
+    let withSubPanels = (section) => ({
       ...section,
       subPanels: this._getSubPanelsForSection(section.id),
-    }));
-    this.ref.sidebar.setSections(sections);
+    });
+    this.ref.sidebar.setSections(tabSections.map(withSubPanels));
+    // Global tools open on Home; only Home shows their open panels.
+    this.ref.sidebar.setPinnedSections(isHome ? globalSections.map(withSubPanels) : globalSections);
+    this.ref.sidebar.setPinnedCollapsed(readGlobalCollapsed());
+    this._syncSidebarHeading();
     this._sectionsInitialized = true;
+  }
+
+  _syncSidebarHeading() {
+    let heading = this._projectId === 'global' ? tPortal('sidebar.allProjects') : projectName(this._projectId);
+    this.ref.sidebar.setAttribute('heading', heading);
   }
 
   /**
@@ -193,6 +246,8 @@ export class PgWorkspace extends Symbiote {
     if (!sectionId || getRoute().panel === sectionId) return;
     if (this._projectId === 'global') {
       navigate(sectionId);
+    } else if (isGlobalSection(sectionId)) {
+      navigate(sectionId, '', { project: null });
     } else {
       navigate(sectionId, '', { project: this._projectId });
     }
@@ -206,6 +261,30 @@ export class PgWorkspace extends Symbiote {
     if (!sections.some((section) => section.id === route.panel)) return false;
     let projectId = parseQuery(route.query).project || 'global';
     return projectId === this._projectId;
+  }
+
+  _scheduleScrollSave() {
+    if (!this.$.active) return;
+    clearTimeout(this._scrollSaveTimer);
+    this._scrollSaveTimer = setTimeout(() => this._saveScroll(), SCROLL_SAVE_DELAY_MS);
+  }
+
+  _saveScroll() {
+    clearTimeout(this._scrollSaveTimer);
+    let hash = this._currentHashBelongsToWorkspace() ? location.hash : this.lastHash;
+    if (!hash) return;
+    persistWorkspaceScroll(this._projectId, {
+      hash,
+      positions: captureScroll(this.ref.layout),
+    });
+  }
+
+  // The positions saved for the route the workspace shows again, kept while its content loads.
+  _restoreScroll() {
+    let saved = readWorkspaceScroll(this._projectId);
+    if (!saved || saved.hash !== location.hash || !saved.positions.length) return;
+    this._cancelScrollRestore?.();
+    this._cancelScrollRestore = restoreScroll(this.ref.layout, saved.positions);
   }
 
   refreshCurrentLayout() {

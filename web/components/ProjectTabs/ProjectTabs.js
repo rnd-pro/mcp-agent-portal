@@ -6,6 +6,7 @@ import { persistUiValue, readUiValue } from '../../common/ui-state.js';
 import { stateSync } from '../../state-sync.js';
 import { tPortal } from '../../common/localization.js';
 import { tabBadges } from './project-tab-badges.js';
+import { sectionBelongsToWorkspace } from '../../router-registry.js';
 import './ProjectPicker.js';
 
 let configured = new WeakSet();
@@ -50,15 +51,19 @@ function getWorkspaceIdFromHash(hash = location.hash) {
   return projectId || GLOBAL_WORKSPACE_ID;
 }
 
+// The route is of this workspace and shows one of its sections: a global tool always shows on Home.
 function routeBelongsToWorkspace(workspaceId, hash) {
   let routeWorkspaceId = getWorkspaceIdFromHash(hash);
-  return routeWorkspaceId === (workspaceId || GLOBAL_WORKSPACE_ID);
+  if (routeWorkspaceId !== (workspaceId || GLOBAL_WORKSPACE_ID)) return false;
+  let section = hash.replace(/^#/, '').split('?')[0].split('/')[0];
+  return sectionBelongsToWorkspace(section, routeWorkspaceId === GLOBAL_WORKSPACE_ID ? null : routeWorkspaceId);
 }
 
 function rememberCurrentWorkspaceRoute() {
   let hash = normalizeRouteHash(location.hash);
   if (!hash) return;
   let workspaceId = getWorkspaceIdFromHash(hash);
+  if (!routeBelongsToWorkspace(workspaceId, hash)) return;
   persistUiValue(getWorkspaceRoutePath(workspaceId), hash, getWorkspaceRouteKey(workspaceId));
 }
 

@@ -43,6 +43,7 @@ import "./panels/SkillManager/SkillManager.js";
 import "./panels/SkillManager/SkillMetadata.js";
 import "./panels/PeerReview/PeerReview.js";
 import { readWorkspaceRoute } from "./components/ProjectTabs/ProjectTabs.js";
+import { isGlobalSection } from './router-registry.js';
 import "./components/PgWorkspace/PgWorkspace.js";
 import "./components/ThemeEditorPanel/ThemeEditorPanel.js";
 import "./components/NotificationEditorPanel/NotificationEditorPanel.js";
@@ -418,9 +419,16 @@ function handleRoute() {
   let section = route.panel;
   let subPath = route.subpath;
 
-  // Project scope from URL
+  // Project scope from URL; a global tool opens on Home.
   let globals = parseQuery(route.query);
   let projectId = globals.project || null;
+  if (projectId && isGlobalSection(section)) {
+    let homeParams = { ...globals };
+    delete homeParams.project;
+    history.replaceState(null, '', `#${buildHash(section, subPath, homeParams)}`);
+    window.dispatchEvent(new HashChangeEvent('hashchange'));
+    return;
+  }
   handleProjectSwitch(projectId);
 
   // Explorer file routing
