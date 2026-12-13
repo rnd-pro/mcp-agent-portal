@@ -1842,6 +1842,26 @@ export function normalizeWorkflowTransitionEvent(input = {}, opts = {}) {
   };
 }
 
+const RECOVERY_RECORD_PREFIX = 'recovery-';
+
+/**
+ * The id of a card's recovery record: the bookkeeping the recovery reconcile keeps per card. It lists every
+ * task of the card, so it is not a run of its own and carries no usage.
+ * @param {string} cardSlug
+ * @returns {string}
+ */
+export function recoveryRecordId(cardSlug) {
+  return `${RECOVERY_RECORD_PREFIX}${cardSlug}`;
+}
+
+/**
+ * @param {object|null|undefined} run
+ * @returns {boolean}
+ */
+export function isRecoveryRecord(run) {
+  return String(run?.id ?? '').startsWith(RECOVERY_RECORD_PREFIX);
+}
+
 export function normalizeWorkflowRunInput(input = {}, opts = {}) {
   let now = opts.now ?? Date.now();
   let id = textOrNull(opts.id ?? input.id);

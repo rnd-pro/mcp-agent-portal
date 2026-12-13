@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 
 import { deriveWorkflowWaiting, WORKFLOW_WAIT_CLASSES } from '../../src/iso/workflow-board.js';
 import { aggregateTreeUsage, cardEvidence, cardUsageShares, cardWorkMetrics, executionTree } from '../../src/iso/workflow-card-facts.js';
+import { summarizeCardUsage } from '../../src/iso/workflow-board-overview.js';
 import { runUsage } from '../../src/node/proxy/task-router.js';
 import { configurePortalLocalization } from '../../web/common/localization.js';
 import { createInspectorFactRows } from '../../web/panels/WorkflowBoard/workflow-card-inspector-facts.js';
@@ -118,6 +119,27 @@ describe('card usage facts', () => {
     assert.equal(tree.total.otherBillingTokens, 50);
     assert.equal(tree.total.cost, 0.25, 'the API-equivalent estimate only where one was reported');
     assert.equal(tree.total.unknownCostRuns, 3);
+  });
+
+  it('leaves the recovery record out: it lists the tasks of the runs it sits beside', () => {
+    let runs = [
+      run('run-1', 'execute', 300, { cost: 0.01 }),
+      {
+        id: 'recovery-card',
+        status: 'recovery_detected',
+        taskIds: [
+          'task-1',
+        ],
+        tokens: 300,
+        usage: {
+          cacheRead: 200,
+        },
+      },
+    ];
+    let shares = cardUsageShares(runs);
+    assert.deepEqual([shares.tokens, shares.runs, shares.cacheRead, shares.unknownCostRuns, shares.cost], [300, 1, 0, 0, 0.01]);
+    let usage = summarizeCardUsage(runs);
+    assert.deepEqual([usage.tokens, usage.runs, usage.unknownCostRuns], [300, 1, 0]);
   });
 
   it('measures active and waiting time, rework, first-pass acceptance and owner interventions', () => {

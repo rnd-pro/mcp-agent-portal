@@ -23,6 +23,8 @@ import {
   normalizeWorkflowLeaseInput,
   normalizeWorkflowLifecycle,
   normalizeWorkflowRunInput,
+  isRecoveryRecord,
+  recoveryRecordId,
   normalizeWorkflowRouting,
   normalizeWorkflowUsage,
   addWorkflowUsage,
@@ -7113,6 +7115,8 @@ export function createWorkflowBoardService(opts = {}) {
           }, { id: run.id, now: currentNow, updatedAt: currentNow }) });
           continue;
         }
+        // The recovery record lists the tasks of the card's runs; their usage belongs to those runs.
+        if (isRecoveryRecord(run)) continue;
         let tokens = run.tokens == null ? runtimeTaskTokenTotal(run, runtimeTasks) : null;
         let usage = run.usage == null ? runtimeTaskUsage(run, runtimeTasks) : null;
         let cost = run.cost == null ? runtimeTaskCost(run, runtimeTasks) : null;
@@ -10246,7 +10250,7 @@ export function createWorkflowBoardService(opts = {}) {
         createdAt: current.createdAt,
         updatedAt: currentNow,
       });
-      let runId = `recovery-${slugSegment(current.id)}`;
+      let runId = recoveryRecordId(slugSegment(current.id));
       let run = normalizeWorkflowRunInput({
         id: runId,
         boardId: current.boardId,

@@ -23,6 +23,7 @@ import {
   normalizeWorkflowDependsOn,
   normalizeWorkflowEscalation,
   normalizeWorkflowLifecycle,
+  normalizeWorkflowRunInput,
   validateWorkflowTransitionGraph,
 } from '../../src/iso/workflow-board.js';
 import { StateGraph } from '../../src/node/state-graph.js';
@@ -2486,6 +2487,67 @@ links:
     assert.deepEqual(card.recoveryFlags, ['needs_resume']);
     assert.equal(run.status, 'recovery_detected');
     assert.equal(service.getRecoveryState({ projectId: 'agent-portal' }).summary.needsResume, 1);
+  });
+
+  it('gives the usage of a task to its run, not to the recovery record that lists it', async () => {
+    let created = service.createOrUpdateCard({
+      title: 'Card with a recovery record',
+      columnId: 'in-progress',
+      projectId: 'agent-portal',
+      actor: 'test',
+    });
+    let cardId = created.card.id;
+    await service.reconcileWorkflowRecovery({
+      projectId: 'agent-portal',
+      actor: 'recovery-test',
+    });
+    let recordId = `recovery-${cardId}`;
+    sg.commit([
+      {
+        op: 'set',
+        path: 'workflowRuns/run-usage',
+        value: normalizeWorkflowRunInput({
+          id: 'run-usage',
+          boardId: created.card.boardId,
+          cardId,
+          status: 'completed',
+          taskIds: [
+            'task-usage',
+          ],
+        }, {
+          id: 'run-usage',
+          now: 1,
+        }),
+      },
+      {
+        op: 'set',
+        path: `workflowRuns/${recordId}`,
+        value: {
+          ...sg.get(`workflowRuns/${recordId}`),
+          taskIds: [
+            'task-usage',
+          ],
+        },
+      },
+    ], 'test');
+
+    await service.reconcileWorkflowRuntimeTasks({
+      boardId: created.card.boardId,
+    }, new Map([
+      [
+        'task-usage',
+        {
+          id: 'task-usage',
+          status: 'completed',
+          tokens: 1_200,
+          cost: 0.02,
+        },
+      ],
+    ]));
+
+    assert.equal(sg.get('workflowRuns/run-usage').tokens, 1_200);
+    assert.equal(sg.get(`workflowRuns/${recordId}`).tokens ?? null, null, 'the recovery record takes no usage');
+    assert.equal(sg.get(`workflowRuns/${recordId}`).cost ?? null, null);
   });
 
   it('imports and exports markdown work items as durable intent', async () => {

@@ -2,6 +2,7 @@
 // cards: usage of the card and of its whole tree without double counting, time, attempts, rework,
 // first-pass acceptance, owner interventions, routing decisions and the execution tree. Pure and shared
 // by the server and the web inspector; every value is measured, none is enforced.
+import { isRecoveryRecord } from './workflow-board.js';
 
 const ORCHESTRATION_STAGES = new Set([
   'classify',
@@ -64,7 +65,8 @@ export function runUsageShare(run) {
 /**
  * A card's own usage split by share, with the parts that are inside `tokens` (sub-agents, helper,
  * cache reads, preparation context) and the parts that are not (consultations), and the subscription
- * usage apart from the API-equivalent cost.
+ * usage apart from the API-equivalent estimate. The recovery record lists the tasks of the other runs and
+ * is left out.
  * @param {object[]} runs
  * @returns {object}
  */
@@ -89,6 +91,7 @@ export function cardUsageShares(runs = []) {
   };
   for (let item of asArray(runs)) {
     let run = rawRun(item);
+    if (isRecoveryRecord(run)) continue;
     let tokens = finiteOrNull(run.tokens);
     let usage = run.usage && typeof run.usage === 'object' ? run.usage : {};
     if (tokens === null && !Object.keys(usage).length && !run.routing) continue;
