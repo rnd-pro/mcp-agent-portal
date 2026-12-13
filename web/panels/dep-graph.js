@@ -25,6 +25,7 @@ import {
   computeTreeLayout,
   computeInitialGraphPositions,
   findSingleRootGroup,
+  followLayoutFocus,
   createForceLayoutPayload,
   getFileSelectionNodeId,
   getFlatFocusRestoreKey,
@@ -43,14 +44,12 @@ import {
   resolveGraphNodeClick,
   resolveInitialGraphViewMode as resolveInitialViewMode,
   resolveToolbarAction,
-  selectGraphLabelMode as selectLabelMode,
   setGraphLayerVisible,
   shouldClearFocusOnSelection,
   shouldFitForceLayoutInitialTick,
   shouldRestoreFlatFocus,
   SubgraphRouter,
   PinExpansion,
-  toggleGraphLayerButtonState as toggleLayerButtonState,
   ForceLayout,
   updateHashParam,
 } from 'symbiote-ui/ui';
@@ -63,6 +62,7 @@ import PCB_CSS from './dep-graph.css.js';
 import DEP_GRAPH_TEMPLATE from './dep-graph-template.js';
 import { getGraphInfoText, getGraphStatLabels } from './dep-graph-text.js';
 import { GraphViewportMemory } from './dep-graph-viewport.js';
+import { createGraphMenuActions, parseGraphMenuAction } from './dep-graph-menu.js';
 
 // Automatic structured fits stop at a zoom where node labels, scaled by label-min-px, still fit
 // their nodes: a graph larger than the panel opens at its top-left and stays pannable. FIT shows everything.
@@ -159,13 +159,6 @@ export class DepGraph extends Symbiote {
         this._canvas?.fitView(FULL_FIT);
       }
     });
-    this.querySelector('[data-action="edge-filter"]')?.addEventListener('click', (event) => {
-      if (toggleLayerButtonState(event.currentTarget)) {
-        this._canvas?.setAttribute('edge-filter', 'selection');
-      } else {
-        this._canvas?.removeAttribute('edge-filter');
-      }
-    });
     for (const eventName of ['subgraph-enter', 'subgraph-exit']) {
       this._canvas.addEventListener(eventName, () => requestAnimationFrame(() => this._renderGraphStats()));
     }
@@ -226,6 +219,7 @@ export class DepGraph extends Symbiote {
       if (this._flatTickCount >= 10) {
         this._initialViewRestored = true;
         this._restoreFlatFocus();
+        this._followFlatLayout();
       }
     });
     // Fallback: also listen for layout-done in case continuous mode is disabled
@@ -236,21 +230,7 @@ export class DepGraph extends Symbiote {
       }
     });
 
-    // Label Mode controls
-    const labelBtns = this.querySelectorAll('.label-mode-btn');
-    labelBtns.forEach(btn => {
-      btn.addEventListener('click', () => {
-        selectLabelMode(labelBtns, btn, this._canvas);
-      });
-    });
-
-    // Phase 3: Layer toggle controls
-    this.querySelectorAll('.graph-explorer-layer-btn').forEach(btn => {
-      btn.addEventListener('click', () => {
-        const layer = btn.getAttribute('data-layer');
-        this._toggleLayer(layer, toggleLayerButtonState(btn));
-      });
-    });
+    this._initGraphMenu();
 
     const urlParams = getGraphUrlParams();
     this._viewMode = this._resolveInitialViewMode(urlParams);
@@ -292,9 +272,6 @@ export class DepGraph extends Symbiote {
       this._setMode(wantFlat ? 'flat' : 'structured');
     });
 
-    this.querySelector('[data-action="graph-metadata"]')?.addEventListener('click', () => {
-      this._openGraphMetadataEditor();
-    });
     this.querySelector('[data-action="cluster-legend"]')?.addEventListener('click', () => {
       this._clusterLegendOpen = !this._clusterLegendOpen;
       this._renderClusterPanel();
@@ -700,6 +677,16 @@ export class DepGraph extends Symbiote {
     }
   }
 
+  /** The first full fit of the flat graph follows the force layout while it still spreads the nodes. */
+  _followFlatLayout() {
+    this._stopFlatLayoutFollow?.();
+    this._stopFlatLayoutFollow = null;
+    if (this._getGraphRouteState().params.get('focus')) return;
+    this._stopFlatLayoutFollow = followLayoutFocus(this._pgCanvasGraph, {
+      focus: () => this._pgCanvasGraph.fitView?.(FULL_FIT),
+    });
+  }
+
   /**
    * Show/hide toolbar buttons that only apply in one graph mode.
    * @param {string} mode - 'flat' or 'structured'
@@ -713,6 +700,7 @@ export class DepGraph extends Symbiote {
     this.querySelectorAll('.graph-explorer-flat-only').forEach(el => {
       el.hidden = hideFlatOnly;
     });
+    this._emitGraphMenuActions();
   }
 
   async _loadProjectGraphMetadata() {
@@ -1812,6 +1800,7 @@ export class DepGraph extends Symbiote {
    */
   _addDirectoryFrames(editor, fileMap, dirFiles, positions) {
     addDirectoryFrames({ editor, fileMap, dirFiles, positions, FrameClass: Frame });
+    if (!this._graphMenu.layers.zones) requestAnimationFrame(() => this._toggleLayer('zones', false));
   }
 
   /**
@@ -1820,7 +1809,76 @@ export class DepGraph extends Symbiote {
    * @param {boolean} visible
    */
   _toggleLayer(layer, visible) {
+    if (layer === 'edges') {
+      if (visible) {
+        this._canvas?.setAttribute('edge-filter', 'selection');
+      } else {
+        this._canvas?.removeAttribute('edge-filter');
+      }
+      return;
+    }
     setGraphLayerVisible(this._canvas, layer, visible);
+  }
+
+  /**
+   * Secondary graph controls live in the panel actions menu, merged with the canvas's own
+   * actions (flow motion), which the canvas publishes through the same event.
+   */
+  _initGraphMenu() {
+    this._graphMenu = {
+      labelMode: 'always',
+      layers: {
+        zones: true,
+        vias: !this._canvas.hasAttribute('data-hide-vias'),
+        edges: false,
+      },
+    };
+    this._canvasMenuActions = [];
+    this.addEventListener('panel-menu-actions', (event) => {
+      if (event.target === this) return;
+      event.stopPropagation();
+      if (event.target === this._canvas) this._canvasMenuActions = event.detail?.actions || [];
+      this._emitGraphMenuActions();
+    });
+    this.addEventListener('panel-menu-action', (event) => {
+      let actionId = event.detail?.actionId;
+      if (String(actionId).startsWith('flow:')) {
+        this._canvas?.dispatchEvent(new CustomEvent('panel-menu-action', {
+          detail: event.detail,
+        }));
+        return;
+      }
+      let action = parseGraphMenuAction(actionId);
+      if (!action) return;
+      if (action.kind === 'labels') {
+        this._graphMenu.labelMode = action.value;
+        this._canvas?.setAttribute('data-label-mode', action.value);
+      } else if (action.kind === 'layer') {
+        let visible = !this._graphMenu.layers[action.value];
+        this._graphMenu.layers[action.value] = visible;
+        this._toggleLayer(action.value, visible);
+      } else if (action.kind === 'metadata') {
+        this._openGraphMetadataEditor();
+      }
+      this._emitGraphMenuActions();
+    });
+    this._emitGraphMenuActions();
+  }
+
+  _emitGraphMenuActions() {
+    this.dispatchEvent(new CustomEvent('panel-menu-actions', {
+      bubbles: true,
+      composed: true,
+      detail: {
+        actions: [
+          ...(this._viewMode === 'flat' ? [] : this._canvasMenuActions),
+          ...createGraphMenuActions({
+            mode: this._viewMode === 'flat' ? 'flat' : 'structured',
+            ...this._graphMenu,
+          }),
+        ],
+      },
+    }));
   }
 
   /**
