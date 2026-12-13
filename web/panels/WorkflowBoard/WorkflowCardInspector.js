@@ -8,7 +8,9 @@ import css from './WorkflowCardInspector.css.js';
 import factsCss from './WorkflowCardInspector.facts.css.js';
 import {
   getWorkflowBoardSelection,
+  requestWorkflowCardSelection,
   selectionEvents,
+  selectionScope,
 } from './workflow-board-selection.js';
 import {
   latestRun,
@@ -28,7 +30,6 @@ import {
   createInspectorExecutionModel,
   renderInspectorExecution,
 } from './workflow-card-inspector-execution.js';
-import { requestWorkflowCardSelection } from './workflow-board-selection.js';
 import { createInspectorControls } from './workflow-card-inspector-controls.js';
 import { replyToCard, fetchWorkflowCardDetail } from '../../services/workflow-board.js';
 import { openResourcePolicy } from '../../common/open-resource-policy.js';
@@ -112,9 +113,11 @@ export class WorkflowCardInspector extends Symbiote {
     this.ref.chatBtn.addEventListener('click', () => this.#openChat());
     this.ref.decisionSendBtn.addEventListener('click', () => this.#submitReply());
 
-    this._selectionHandler = (event) => this.renderSelection(event.detail);
+    this._selectionHandler = (event) => {
+      if (event.detail.scope === selectionScope(this)) this.renderSelection(event.detail.selection);
+    };
     selectionEvents.addEventListener('workflow-board-selection-change', this._selectionHandler);
-    this.renderSelection(getWorkflowBoardSelection());
+    this.renderSelection(getWorkflowBoardSelection(selectionScope(this)));
   }
 
   disconnectedCallback() {
@@ -387,7 +390,7 @@ export class WorkflowCardInspector extends Symbiote {
     this.ref.executionSection.hidden = rows.length === 0;
     renderInspectorExecution(this.ref.executionFacts, rows, {
       chat: openChat,
-      card: requestWorkflowCardSelection,
+      card: cardId => requestWorkflowCardSelection(cardId, selectionScope(this)),
       policy: openResourcePolicy,
     });
   }

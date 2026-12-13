@@ -26,7 +26,7 @@ import {
 import { fetchAgentCatalog, agentCatalogSnapshot } from '../../services/agent-catalog.js';
 import template from './WorkflowBoard.tpl.js';
 import cssLocal from './WorkflowBoard.css.js';
-import { selectionEvents, setWorkflowBoardSelection } from './workflow-board-selection.js';
+import { selectionEvents, selectionScope, setWorkflowBoardSelection } from './workflow-board-selection.js';
 import { boardLoadChips, boardQuotaChip } from './workflow-card-overview.js';
 import { watchTrackerQueue } from './workflow-board-tracker.js';
 import { openChat } from '../../common/open-chat.js';
@@ -243,6 +243,7 @@ export class WorkflowBoard extends Symbiote {
   #renderColumnHeaderBound = (column) => this.#memoizedColumnHeader(column);
   // A related card of another project is on Home, where every project's cards are.
   #selectRequestHandler = (event) => {
+    if ((event.detail?.scope ?? null) !== selectionScope(this)) return;
     let cardId = event.detail?.cardId;
     if (this.selectCard(cardId) || !this.#board?.projectId) return;
     navigate('workflow-board', '', { project: null, card: cardId });
@@ -1487,6 +1488,7 @@ export class WorkflowBoard extends Symbiote {
       ...eventDetail(this.#board, this.#selectedCard(), { reason }),
     }, {
       preserveEmpty: !['empty-shell', 'delete-result'].includes(reason),
+      scope: selectionScope(this),
     });
   }
 
