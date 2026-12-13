@@ -153,7 +153,11 @@ function renderRows(host, rows) {
  */
 export function createInspectorControls(host) {
   let actions = element('div', 'wci-decision-options');
+  // Actions the card does not allow now, folded with their reasons under the available ones.
+  let unavailable = element('details', 'wci-unavailable');
+  let unavailableSummary = element('summary');
   let reasons = element('dl', 'wci-facts');
+  unavailable.append(unavailableSummary, reasons);
   let form = element('div');
   let previewFacts = element('dl', 'wci-facts');
   let buttons = element('div', 'wci-decision-actions');
@@ -163,7 +167,7 @@ export function createInspectorControls(host) {
   previewBtn.type = 'button';
   applyBtn.type = 'button';
   buttons.append(previewBtn, applyBtn);
-  host.replaceChildren(actions, reasons, form, previewFacts, buttons, status);
+  host.replaceChildren(actions, unavailable, form, previewFacts, buttons, status);
 
   let state = {
     cardId: '',
@@ -240,15 +244,16 @@ export function createInspectorControls(host) {
 
   function renderList(list) {
     state.list = list;
-    actions.replaceChildren(...list.actions.map((item) => {
+    actions.replaceChildren(...list.actions.filter(item => item.available).map((item) => {
       let button = element('button', 'wci-chat-btn', tPortal(`controls.action.${item.action}`));
       button.type = 'button';
-      button.disabled = !item.available;
-      if (!item.available) button.title = reasonText(item.reason, item.detail);
       button.addEventListener('click', () => openForm(item));
       return button;
     }));
-    renderRows(reasons, list.actions.filter(item => !item.available).map(item => ({
+    let blocked = list.actions.filter(item => !item.available);
+    unavailable.hidden = !blocked.length;
+    unavailableSummary.textContent = tPortal('controls.unavailableList', { count: blocked.length });
+    renderRows(reasons, blocked.map(item => ({
       label: tPortal(`controls.action.${item.action}`),
       value: reasonText(item.reason, item.detail),
     })));

@@ -169,9 +169,48 @@ export function aggregateTreeUsage(card, cardsById = new Map(), sharesOf = item 
   };
 }
 
-function eventOwnerCommand(event) {
-  let effects = asArray(event?.sideEffects ?? event?.raw?.sideEffects);
-  return effects.find(effect => effect?.type === 'owner_command') ?? null;
+// Owner command outcomes that changed nothing: a refusal, a stale revision, an audit that did not start.
+const UNAPPLIED_OWNER_OUTCOMES = new Set([
+  'refused',
+  'stale_revision',
+  'audit_not_started',
+]);
+
+function eventEffects(event) {
+  return asArray(event?.sideEffects ?? event?.raw?.sideEffects);
+}
+
+/**
+ * The owner command a card event records, or null.
+ * @param {object} event
+ * @returns {object|null}
+ */
+export function eventOwnerCommand(event) {
+  return eventEffects(event).find(effect => effect?.type === 'owner_command') ?? null;
+}
+
+/**
+ * Owner interventions on a card: owner commands that took effect, and open decisions a person answered (in
+ * the Portal or on the tracker row). Comments and replies that close no decision are not interventions.
+ * @param {object[]} events the card's events with their side effects
+ * @returns {{commands: number, decisions: number, total: number}}
+ */
+export function ownerInterventions(events = []) {
+  let commands = 0;
+  let decisions = 0;
+  for (let event of asArray(events)) {
+    let command = eventOwnerCommand(event);
+    if (command) {
+      if (!UNAPPLIED_OWNER_OUTCOMES.has(text(command.outcome))) commands += 1;
+      continue;
+    }
+    if (eventEffects(event).some(effect => effect?.type === 'return' && effect.source === 'human' && effect.resolved === true)) decisions += 1;
+  }
+  return {
+    commands,
+    decisions,
+    total: commands + decisions,
+  };
 }
 
 /**
@@ -196,9 +235,7 @@ export function cardWorkMetrics(card, { now = Date.now(), auditPassed = null } =
   let executeRuns = runs.filter(run => runStage(run) === 'execute').length;
   let auditRuns = runs.filter(run => runStage(run) === 'audit').length;
   let reworkRuns = Math.max(0, executeRuns - 1);
-  let events = asArray(card.events);
-  let interventions = events.filter(event => eventOwnerCommand(event)
-    || text(event?.actor ?? event?.raw?.actor) === 'human').length;
+  let interventions = ownerInterventions(card.events);
   return {
     activeMs,
     waitingMs: elapsedMs === null ? null : Math.max(0, elapsedMs - activeMs),
@@ -208,7 +245,9 @@ export function cardWorkMetrics(card, { now = Date.now(), auditPassed = null } =
     reworkRuns,
     reworkCycles: finiteOrNull(card.metadata?.reworkCycles) ?? 0,
     firstPassAccepted: auditPassed === null ? null : auditPassed && reworkRuns === 0,
-    interventions,
+    interventions: interventions.total,
+    ownerCommands: interventions.commands,
+    answeredDecisions: interventions.decisions,
   };
 }
 

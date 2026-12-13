@@ -2,6 +2,7 @@ import { tPortal } from '../../common/localization.js';
 import { checkPassed } from '../../../src/iso/workflow-board.js';
 import { agentName, latestRun } from './workflow-card-telemetry.js';
 import { auditNextHintKey } from './workflow-card-inspector-model.js';
+import { FAILED_RUN_STATUSES } from './workflow-card-presentation.js';
 
 // The inspector's quality-audit section: the verdict (pass / reject / pending), the auditor and any signed
 // reason, an orchestrator-kickback line when the auditor bounced the card, and a "next" hint derived from
@@ -46,6 +47,11 @@ function hasAuditEscalation(card) {
   return Boolean(kind && AUDIT_ESCALATION_KINDS.has(String(kind)));
 }
 
+function auditRan(card) {
+  let runs = Array.isArray(card?.runs) ? card.runs : [];
+  return runs.some(run => text(run?.routing?.stage ?? run?.raw?.routing?.stage) === 'audit');
+}
+
 function showText(element, value) {
   element.textContent = value;
   element.hidden = !value;
@@ -67,26 +73,32 @@ export function renderInspectorAudit(ref, card, board) {
   // An audit-related escalation means the auditor bounced the card back to the orchestrator: that reads
   // as a rejection in the badge, matching the card's rework chip, even when the audit check object itself
   // is still empty (the proof-contract held it before any pass verdict was signed).
-  let rejected = !passed && (checkRejected(audit) || escalated);
+  // No audit ran (no verdict, no audit run): an escalation after a failed run is the run's failure.
+  let runFailed = escalated && !passed && !checkRejected(audit) && !auditRan(card)
+    && FAILED_RUN_STATUSES.has(text(latestRun(card)?.status).toLowerCase());
+  let rejected = !passed && !runFailed && (checkRejected(audit) || escalated);
 
-  if (!(passed || rejected || inAuditColumn || escalated)) {
+  if (!(passed || rejected || runFailed || inAuditColumn || escalated)) {
     ref.auditSection.hidden = true;
     return;
   }
   ref.auditSection.hidden = false;
+  ref.lblAudit.textContent = tPortal(runFailed ? 'inspector.runResult' : 'inspector.audit');
 
-  let verdict = passed ? ['inspector.auditPassed', 'status'] : rejected ? ['inspector.auditRejected', 'error'] : ['inspector.auditPending', 'warning'];
+  let verdict = passed ? ['inspector.auditPassed', 'status']
+    : runFailed ? ['inspector.runFailedVerdict', 'error']
+      : rejected ? ['inspector.auditRejected', 'error'] : ['inspector.auditPending', 'warning'];
   ref.auditBadge.textContent = tPortal(verdict[0]);
   ref.auditBadge.dataset.kind = verdict[1];
 
   // Auditor: prefer the recorded signer, fall back to the latest run's agent.
   let signedBy = audit && typeof audit === 'object' ? text(audit.signedBy) : '';
-  let auditor = signedBy || agentName(card, latestRun(card));
+  let auditor = runFailed ? '' : signedBy || agentName(card, latestRun(card));
   showText(ref.auditBy, auditor ? tPortal('inspector.auditBy', { agent: auditor }) : '');
   showText(ref.auditReason, audit && typeof audit === 'object' ? text(audit.reason) : '');
 
   let escalation = escalationState(card);
-  if ((rejected || escalated) && escalation) {
+  if ((rejected || escalated || runFailed) && escalation) {
     let attempt = Number(escalation.attemptCount);
     showText(ref.auditReturned, tPortal('inspector.auditReturned', {
       kind: text(escalation.kind || escalation.lastEscalation?.kind, '—'),
@@ -102,7 +114,7 @@ export function renderInspectorAudit(ref, card, board) {
   }
 
   let columnId = card.columnId || card.raw?.columnId;
-  let nextHintKey = auditNextHintKey({
+  let nextHintKey = runFailed ? 'inspector.runFailedNext' : auditNextHintKey({
     passed,
     rejected,
     mode: text(board?.mode).toLowerCase(),

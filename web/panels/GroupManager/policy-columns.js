@@ -28,9 +28,12 @@ export const PREVIEW_COLUMNS = [
     key: 'sources',
     label: 'Set by a layer below global',
   },
+  // Pinned, so the verdict stays in view when a narrow window scrolls the table.
   {
     key: 'verdict',
     label: 'Launch check',
+    pinned: 'right',
+    width: 220,
   },
 ];
 

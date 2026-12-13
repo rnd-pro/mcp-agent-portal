@@ -249,6 +249,8 @@ function normalizeEvent(raw = {}) {
     toColumnId: normalizeText(event.toColumnId || event.to_column_id || event.to),
     timestamp: normalizeTimestamp(event.timestamp || event.createdAt || event.updatedAt || event.time),
     note: normalizeText(event.note || event.reason || event.message || event.summary),
+    // The recorded event (its side effects: owner commands, answered decisions) for the inspector facts.
+    raw: event,
   };
 }
 

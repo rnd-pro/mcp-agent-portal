@@ -123,8 +123,17 @@ export function createInspectorFactRows(card = {}, board = null, { now = Date.no
       attempts: metrics.attempts,
       rework: metrics.reworkCycles,
       firstPass: firstPassText(metrics.firstPassAccepted),
-      interventions: metrics.interventions,
     }),
+  });
+  rows.push({
+    key: 'interventions',
+    label: tPortal('inspector.interventions'),
+    value: tPortal('inspector.interventionsValue', {
+      total: metrics.interventions,
+      commands: metrics.ownerCommands,
+      decisions: metrics.answeredDecisions,
+    }),
+    title: tPortal('inspector.interventionsTitle'),
   });
   let preparation = plain.runs.map(run => run.preparation).filter(Boolean).at(-1);
   if (preparation) {
@@ -136,7 +145,17 @@ export function createInspectorFactRows(card = {}, board = null, { now = Date.no
         skills: [...(preparation.skills?.mandatory ?? []), ...(preparation.skills?.selected ?? [])].join(', ') || '-',
         revision: preparation.contextRevision ?? '-',
       }),
+      title: tPortal('inspector.skillsTitle'),
     });
+    let revisions = Object.entries(preparation.revisions ?? {});
+    if (revisions.length) {
+      rows.push({
+        key: 'revisions',
+        label: tPortal('inspector.revisions'),
+        value: revisions.map(([source, revision]) => `${source} @ ${revision}`).join('\n'),
+        title: tPortal('inspector.revisionsTitle'),
+      });
+    }
   }
   let decisions = routingDecisions(plain);
   if (decisions.length) {

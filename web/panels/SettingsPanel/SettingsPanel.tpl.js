@@ -177,6 +177,10 @@ export default`
 
 <sn-card process-inner-html="false" ref="modelsCard">
   <span slot="title">Provider Models</span>
+  <div class="pm-actions">
+    <span class="pm-status" ref="policyNote"></span>
+    <sn-button ref="openPolicyBtn"></sn-button>
+  </div>
   <div class="pm-provider-tabs" ref="providerTabs"></div>
   <div class="pm-auth-status" ref="providerAuthStatus"></div>
   <div class="pm-model-list" ref="modelList"></div>

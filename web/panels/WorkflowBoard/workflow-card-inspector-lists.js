@@ -1,6 +1,7 @@
 import { tPortal } from '../../common/localization.js';
 import { formatDuration, formatTokens, relativeTime } from './workflow-card-telemetry.js';
 import { statusChipKind } from './workflow-card-presentation.js';
+import { eventOwnerCommand } from '../../../src/iso/workflow-card-facts.js';
 
 // The inspector's run and history lists, rebuilt from their models (workflow-card-inspector-model.js).
 
@@ -20,9 +21,34 @@ export function formatColumnId(id) {
   return t.replace(/[-_]+/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
 }
 
-// Describe a card event for the history list. A transition becomes "From → To"; everything else
-// falls back to its label/type so the row is never just a bare status like "accepted".
+// The values an owner command changed: `priority normal → high`.
+function commandChange(command) {
+  let before = command.before ?? {};
+  let after = command.after ?? {};
+  return Object.keys(after)
+    .filter(key => JSON.stringify(before[key] ?? null) !== JSON.stringify(after[key] ?? null) && typeof after[key] !== 'object')
+    .map(key => `${key} ${before[key] ?? '-'} → ${after[key] ?? '-'}`)
+    .join(', ');
+}
+
+function answeredDecision(event) {
+  let effects = event.raw?.sideEffects ?? event.sideEffects ?? [];
+  return effects.some(effect => effect?.type === 'return' && effect.source === 'human' && effect.resolved === true);
+}
+
+// Describe a card event for the history list. An owner command names its action and what it changed, an
+// answered decision says so, a transition becomes "From → To"; everything else falls back to its label/type
+// so the row is never just a bare status like "accepted".
 function eventLabel(event = {}) {
+  let command = eventOwnerCommand(event.raw ?? event);
+  if (command) {
+    let change = commandChange(command);
+    return tPortal('inspector.history.ownerCommand', {
+      action: tPortal(`controls.action.${command.action}`),
+      change: change ? `: ${change}` : '',
+    });
+  }
+  if (answeredDecision(event)) return tPortal('inspector.history.decisionAnswered');
   let to = formatColumnId(event.toColumnId);
   let from = formatColumnId(event.fromColumnId);
   if (to && from && to !== from) return `${from} → ${to}`;
@@ -36,7 +62,8 @@ function eventLabel(event = {}) {
 }
 
 function eventTitle(event = {}) {
-  return [event.status, event.actor, event.note].map((p) => text(p)).filter(Boolean).join(' · ');
+  let outcome = eventOwnerCommand(event.raw ?? event)?.outcome;
+  return [outcome ?? event.status, event.actor, event.note].map((p) => text(p)).filter(Boolean).join(' · ');
 }
 
 function listItem(className, kind) {

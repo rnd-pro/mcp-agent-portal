@@ -17,6 +17,7 @@ import {
 } from '../../common/localization.js';
 import { getLocalization } from 'symbiote-ui/locale';
 import { offeredProviders } from '../../common/enabled-providers.js';
+import { openResourcePolicy } from '../../common/open-resource-policy.js';
 
 const MODEL_PROVIDERS = ['opencode', 'antigravity', 'claude', 'codex'];
 
@@ -83,6 +84,10 @@ export class SettingsPanel extends Symbiote {
 
   renderCallback() {
     this._initProviderModels();
+    // Board stages route by the resource policy's tier models; this catalog is not that list.
+    this.ref.policyNote.textContent = tPortal('settings.policyNote');
+    renderIconTextButton(this.ref.openPolicyBtn, 'tune', tPortal('settings.openPolicy'));
+    this.ref.openPolicyBtn.onclick = () => openResourcePolicy();
     this.ref.refreshBtn.onclick = () => this.fetchInfo();
     this.ref.restartBtn.onclick = () => this.restartServer();
     this.ref.stopBtn.onclick = () => this.stopServer();
@@ -536,7 +541,7 @@ export class SettingsPanel extends Symbiote {
       this._providers = offeredProviders(MODEL_PROVIDERS, modelsInfo.providers);
       this._applyProviderAuth(modelsInfo.providerAuth || { providers: {} }, { render: false, notify: true });
       this._renderProviderTabs();
-      if (this._codexDiscovery?.error) {
+      if (this._codexDiscovery?.error && this._providers.includes('codex')) {
         this._setModelStatus(`Codex discovery: ${this._codexDiscovery.error}`, 'error');
       }
       
@@ -1127,9 +1132,12 @@ export class SettingsPanel extends Symbiote {
     }
   }
   
+  // An error stays until the next status; other statuses fade.
   _setModelStatus(msg, kind) {
     setStatus(this.ref.modelStatus, msg, kind);
-    setTimeout(() => { if (this.ref.modelStatus.textContent === msg) this.ref.modelStatus.textContent = ''; }, 3000);
+    clearTimeout(this._modelStatusTimer);
+    if (kind === 'error') return;
+    this._modelStatusTimer = setTimeout(() => { if (this.ref.modelStatus.textContent === msg) this.ref.modelStatus.textContent = ''; }, 3000);
   }
 }
 

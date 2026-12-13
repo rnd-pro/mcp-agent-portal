@@ -30,13 +30,15 @@ export default html`
       </div>
     </section>
     <div class="wci-held" ref="heldNotice" hidden></div>
-    <section class="wci-section" ref="executionSection" hidden>
-      <div class="wci-section-label" ref="lblExecution"></div>
-      <dl class="wci-facts" ref="executionFacts"></dl>
-    </section>
-    <section class="wci-section" ref="controlsSection">
-      <div class="wci-section-label" ref="lblControls"></div>
-      <div ref="controlsHost"></div>
+    <section class="wci-section wci-decision-section" ref="decisionSection" hidden>
+      <div class="wci-section-label" ref="lblDecision"></div>
+      <div class="wci-decision-question" ref="decisionQuestion"></div>
+      <div class="wci-decision-options" ref="decisionOptions"></div>
+      <textarea class="wci-decision-text" ref="decisionText" rows="2"></textarea>
+      <div class="wci-decision-actions">
+        <button type="button" class="wci-decision-btn wci-decision-send" ref="decisionSendBtn"></button>
+      </div>
+      <div class="wci-decision-status" ref="decisionStatus" hidden></div>
     </section>
     <section class="wci-section wci-audit-section" ref="auditSection" hidden>
       <div class="wci-section-label" ref="lblAudit"></div>
@@ -49,15 +51,13 @@ export default html`
       <div class="wci-audit-detail" ref="auditDetail" hidden></div>
       <div class="wci-audit-next" ref="auditNext" hidden></div>
     </section>
-    <section class="wci-section wci-decision-section" ref="decisionSection" hidden>
-      <div class="wci-section-label" ref="lblDecision"></div>
-      <div class="wci-decision-question" ref="decisionQuestion"></div>
-      <div class="wci-decision-options" ref="decisionOptions"></div>
-      <textarea class="wci-decision-text" ref="decisionText" rows="2"></textarea>
-      <div class="wci-decision-actions">
-        <button type="button" class="wci-decision-btn wci-decision-send" ref="decisionSendBtn"></button>
-      </div>
-      <div class="wci-decision-status" ref="decisionStatus" hidden></div>
+    <section class="wci-section" ref="controlsSection">
+      <div class="wci-section-label" ref="lblControls"></div>
+      <div ref="controlsHost"></div>
+    </section>
+    <section class="wci-section" ref="executionSection" hidden>
+      <div class="wci-section-label" ref="lblExecution"></div>
+      <div ref="executionFacts"></div>
     </section>
     <section class="wci-section" ref="runsSection" hidden>
       <div class="wci-section-label" ref="lblRuns"></div>

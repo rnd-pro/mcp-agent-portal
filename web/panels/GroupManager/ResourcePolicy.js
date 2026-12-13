@@ -48,6 +48,7 @@ function postJson(url, body) {
 export class ResourcePolicy extends Symbiote {
   init$ = {
     isGlobal: true,
+    layerNote: '',
     dirty: false,
     statusText: '',
     statusKind: 'muted',
@@ -77,7 +78,11 @@ export class ResourcePolicy extends Symbiote {
     fillSelect(this.ref.complexity, COMPLEXITIES.slice(1), '', COMPLEXITIES[0]);
   }
 
-  async load() {
+  /**
+   * @param {{projectId?: string|null}} [options] open on this project's layer
+   */
+  async load({ projectId = null } = {}) {
+    if (projectId) this._layer = layerOf(projectId);
     this.setStatus('Loading the resource policy...', 'muted');
     try {
       let data = await requestJson(ENDPOINT);
@@ -143,6 +148,9 @@ export class ResourcePolicy extends Symbiote {
     let enabled = new Set(this._draft.providers?.enabled ?? this._providers?.enabled ?? []);
     this.set$({
       isGlobal,
+      layerNote: isGlobal
+        ? 'Global layer: every project inherits these values unless its own layer sets them. An empty field shows the built-in default.'
+        : 'Project layer: an empty field inherits the value shown in it from the global layer; a value set here applies to this project only. The routes table marks the values this layer sets.',
       providerRows: catalog.providers.map(id => ({
         id,
         enabled: enabled.has(id),
@@ -320,9 +328,11 @@ ResourcePolicy.template = html`
     <sn-button variant="primary" ${{ onclick: 'onSave', '@disabled': '!dirty' }}><span class="material-symbols-outlined">save</span>Save</sn-button>
   </div>
   <div class="rp-body">
+    <div class="rp-note" ${{ textContent: 'layerNote' }}></div>
     <sn-card process-inner-html="false">
       <span slot="title">Effective routes</span>
       <sn-data-table ${{ ref: 'table' }}></sn-data-table>
+      <div class="rp-note">Each stage runs the exact model of its tier on its provider. "Set by a layer below global" names the project, role or card that changed a value; anything else comes from the global layer. The launch check is Agent Pool's verdict for the unsaved draft before any run starts: allowed, or the reason it would refuse the launch.</div>
       <div class="rp-note" ${{ textContent: 'subagentText' }}></div>
     </sn-card>
     <sn-card process-inner-html="false">
@@ -333,23 +343,23 @@ ResourcePolicy.template = html`
           <select data-field="provider" ${{ ref: 'projectProvider', onchange: 'onLayerField' }}></select>
         </sn-field>
         <sn-field process-inner-html="false" variant="compact">
-          <span slot="label">Highest tier without authorization</span>
+          <span slot="label" title="A stage routed above this tier is refused before launch, unless the premium tier is authorized below">Highest tier without authorization</span>
           <select data-field="maxTier" ${{ ref: 'maxTier', onchange: 'onLayerField' }}></select>
         </sn-field>
         <sn-field process-inner-html="false" variant="compact">
-          <span slot="label">Tool ceiling</span>
+          <span slot="label" title="The most permissive tool mode a run of this layer may use">Tool ceiling</span>
           <select data-field="approvalMode" ${{ ref: 'approvalMode', onchange: 'onLayerField' }}></select>
         </sn-field>
         <sn-field process-inner-html="false" variant="compact">
-          <span slot="label">Soft limit, seconds</span>
+          <span slot="label" title="After this long without output a run returns its partial answer and goes on; queue waits are not counted">Soft limit, seconds</span>
           <input type="number" min="60" step="60" data-field="softSeconds" ${{ ref: 'softSeconds', onchange: 'onLayerField' }}>
         </sn-field>
         <sn-field process-inner-html="false" variant="compact">
-          <span slot="label">Hard limit, seconds</span>
+          <span slot="label" title="A run is stopped after this long from its process start; queue waits are not counted">Hard limit, seconds</span>
           <input type="number" min="60" step="60" data-field="hardSeconds" ${{ ref: 'hardSeconds', onchange: 'onLayerField' }}>
         </sn-field>
         <sn-field process-inner-html="false" variant="compact">
-          <span slot="label">Orchestrator context budget, tokens</span>
+          <span slot="label" title="How many tokens the assembled context of a MAIN or project orchestrator turn may take before it is compacted">Orchestrator context budget, tokens</span>
           <input type="number" min="1000" step="1000" data-field="contextBudget" ${{ ref: 'contextBudget', onchange: 'onLayerField' }}>
         </sn-field>
       </div>
@@ -382,15 +392,15 @@ ResourcePolicy.template = html`
       <span slot="title">Delegation limits</span>
       <div class="rp-grid">
         <sn-field process-inner-html="false" variant="compact">
-          <span slot="label">Depth below the root</span>
+          <span slot="label" title="How many levels of child cards a root card may delegate">Depth below the root</span>
           <input type="number" min="1" step="1" data-field="delegation.maxDepth" ${{ ref: 'maxDepth', onchange: 'onLayerField' }}>
         </sn-field>
         <sn-field process-inner-html="false" variant="compact">
-          <span slot="label">Children per parent</span>
+          <span slot="label" title="How many child cards one card may create">Children per parent</span>
           <input type="number" min="1" step="1" data-field="delegation.maxChildren" ${{ ref: 'maxChildren', onchange: 'onLayerField' }}>
         </sn-field>
         <sn-field process-inner-html="false" variant="compact">
-          <span slot="label">Runs under one root card</span>
+          <span slot="label" title="All runs of a root card and its tree together">Runs under one root card</span>
           <input type="number" min="1" step="1" data-field="delegation.maxRuns" ${{ ref: 'maxRuns', onchange: 'onLayerField' }}>
         </sn-field>
         <sn-field process-inner-html="false" variant="compact">
@@ -402,7 +412,7 @@ ResourcePolicy.template = html`
           <input type="number" min="1" step="1" data-field="delegation.maxConsultations" ${{ ref: 'maxConsultations', onchange: 'onLayerField' }}>
         </sn-field>
         <sn-field process-inner-html="false" variant="compact">
-          <span slot="label">Spend under one root, USD</span>
+          <span slot="label" title="The spend its runs report for a root card and its tree together">Spend under one root, USD</span>
           <input type="number" min="0.01" step="0.5" data-field="delegation.maxSpendUsd" ${{ ref: 'maxSpendUsd', onchange: 'onLayerField' }}>
         </sn-field>
       </div>

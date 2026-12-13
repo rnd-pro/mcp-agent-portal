@@ -32,6 +32,7 @@ import { watchTrackerQueue } from './workflow-board-tracker.js';
 import { openChat } from '../../common/open-chat.js';
 import { tPortal } from '../../common/localization.js';
 import { projectName } from '../../common/project-name.js';
+import { openResourcePolicy } from '../../common/open-resource-policy.js';
 import { latestRun, agentName, isCardActive } from './workflow-card-telemetry.js';
 import {
   cardFooterChips,
@@ -240,7 +241,12 @@ export class WorkflowBoard extends Symbiote {
   // One stable closure across setBoard calls — a fresh closure per render would read as a changed
   // renderer and force header rebuilds even when nothing changed.
   #renderColumnHeaderBound = (column) => this.#memoizedColumnHeader(column);
-  #selectRequestHandler = (event) => this.selectCard(event.detail?.cardId);
+  // A related card of another project is on Home, where every project's cards are.
+  #selectRequestHandler = (event) => {
+    let cardId = event.detail?.cardId;
+    if (this.selectCard(cardId) || !this.#board?.projectId) return;
+    navigate('workflow-board', '', { project: null, card: cardId });
+  };
   #routeCardKey = '';
   // Project names arrive with the project list; card chips and the scope label show them.
   #projectNamesHandler = () => {
@@ -257,6 +263,7 @@ export class WorkflowBoard extends Symbiote {
     this.ref.stopBoardBtn.onclick = () => this.controlBoard('stop');
     this.ref.importBtn.onclick = () => this.importWorkItems();
     this.ref.reconcileBtn.onclick = () => this.reconcileRecovery();
+    this.ref.policyBtn.onclick = () => openResourcePolicy(this.#board?.projectId);
     this.ref.saveBoardSettingsBtn.onclick = () => this.saveBoardSettings();
     this.#groupToolbarControls();
     this.ref.boardView.addEventListener('sn-board-card-select', (event) => this.#onBoardCardSelect(event));
@@ -358,6 +365,11 @@ export class WorkflowBoard extends Symbiote {
     if (!id || !this.#board?.cards?.some(card => card.id === id)) return null;
     this.#selectedCardId = id;
     this.#render();
+    // The selected card stays in view beside the inspector, its actions included.
+    this.ref.boardView.querySelector(`[data-sn-board-card-id="${CSS.escape(id)}"]`)?.scrollIntoView({
+      block: 'nearest',
+      inline: 'nearest',
+    });
     let card = this.#selectedCard();
     this.#publishSelection('select-card');
     this.#dispatch('workflow-card-selected', eventDetail(this.#board, card));
@@ -983,6 +995,7 @@ export class WorkflowBoard extends Symbiote {
     labelControl(this.ref.stopBoardBtn, 'workflow.toolbar.stop');
     labelControl(this.ref.importBtn, 'workflow.toolbar.import');
     labelControl(this.ref.reconcileBtn, 'workflow.toolbar.reconcile');
+    labelControl(this.ref.policyBtn, 'workflow.toolbar.policy');
     labelControl(this.ref.graphFitBtn, 'workflow.graph.fit');
     labelControl(this.ref.boardSettings.querySelector('summary'), 'workflow.toolbar.settings');
     this.querySelector('.wb-controls')?.setAttribute('aria-label', tPortal('workflow.controls.label'));
@@ -1050,6 +1063,7 @@ export class WorkflowBoard extends Symbiote {
     if (viewToggle) actions.append(viewToggle);
     actions.append(modeGroup, destructiveGroup, maintenanceGroup);
     if (boardSettings) actions.append(boardSettings);
+    actions.append(this.ref.policyBtn);
   }
 
   #syncBoardAutomationControls() {
@@ -1243,7 +1257,7 @@ export class WorkflowBoard extends Symbiote {
       summary: card.summary || '',
       busy: isCardActive(card),
       // The one-line "last agent action / live status" row between title and footer.
-      ticker: deriveCardTicker(card),
+      ticker: deriveCardTicker(card, { cardTitle: id => this.#cardById(id)?.title }),
       meta: cardMetaChips(card, { showProject, projectName }),
       footer,
       actions: this.#cardActions(card, nextColumn),

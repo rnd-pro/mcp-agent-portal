@@ -2,7 +2,7 @@ import { Symbiote } from '@symbiotejs/symbiote';
 import { mcpCall } from '../../common/mcp-call.js';
 import { offeredProviders } from '../../common/enabled-providers.js';
 import template from './GroupManager.tpl.js';
-import { buildHash, getRoute, parseQuery, sharedUiStyles as cssShared } from 'symbiote-ui/ui';
+import { buildHash, getRoute, parseQuery, updateParams, sharedUiStyles as cssShared } from 'symbiote-ui/ui';
 import 'symbiote-ui/board';
 import cssLocal from './GroupManager.css.js';
 import './ResourcePolicy.js';
@@ -69,14 +69,34 @@ export class GroupManager extends Symbiote {
     this.ref.newBtn.onclick = () => this.showCreateForm();
     this.ref.policyBtn.onclick = () => this.togglePolicy();
     this.loadGroups();
+    // `?view=policy&layer=<project>` opens the policy, on a project's layer (the board and inspector links).
+    this.sub('ROUTER/panel', () => this.#syncPolicyRoute());
+    this.sub('ROUTER/query', () => this.#syncPolicyRoute());
   }
 
-  // The resource policy editor replaces the group board while it is open.
+  #syncPolicyRoute() {
+    if (getRoute().panel !== 'resource-groups') return;
+    let query = parseQuery(getRoute().query || '');
+    this.showPolicy(query.view === 'policy', query.layer || null);
+  }
+
   togglePolicy() {
     let open = this.ref.policy.hidden;
+    this.showPolicy(open);
+    updateParams({
+      view: open ? 'policy' : null,
+      layer: null,
+    });
+  }
+
+  // The resource policy editor replaces the group board while it is open; the toggle shows it pressed.
+  showPolicy(open, projectId = null) {
+    let wasOpen = !this.ref.policy.hidden;
     this.ref.policy.hidden = !open;
     this.toggleAttribute('data-policy-open', open);
-    if (open) this.ref.policy.load();
+    this.ref.policyBtn.toggleAttribute('pressed', open);
+    this.ref.policyBtn.setAttribute('aria-pressed', String(open));
+    if (open && (!wasOpen || projectId)) this.ref.policy.load({ projectId });
   }
 
   _mcpCall(toolName, args = {}) {
@@ -109,7 +129,8 @@ export class GroupManager extends Symbiote {
         setTimeout(() => this.loadGroups({ retry: false }), 1000);
       }
       this.renderBoard();
-      if (this._codexDiscovery?.error) {
+      // A provider the policy disables is not offered, so its discovery is no concern here.
+      if (this._codexDiscovery?.error && this._providers.includes('codex')) {
         this._flashStatus(`Codex model discovery: ${this._codexDiscovery.error}`, 'error');
       }
     } catch (err) {

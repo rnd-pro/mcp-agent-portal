@@ -5,6 +5,7 @@ import { tPortal } from '../../common/localization.js';
 import { agentCatalogSnapshot } from '../../services/agent-catalog.js';
 import template from './WorkflowCardInspector.tpl.js';
 import css from './WorkflowCardInspector.css.js';
+import factsCss from './WorkflowCardInspector.facts.css.js';
 import {
   getWorkflowBoardSelection,
   selectionEvents,
@@ -30,6 +31,7 @@ import {
 import { requestWorkflowCardSelection } from './workflow-board-selection.js';
 import { createInspectorControls } from './workflow-card-inspector-controls.js';
 import { replyToCard, fetchWorkflowCardDetail } from '../../services/workflow-board.js';
+import { openResourcePolicy } from '../../common/open-resource-policy.js';
 
 // A terminal card's resolution status (cancelled / rejected / discarded) → a short localized badge
 // label; unknown statuses fall back to the prettified token.
@@ -50,6 +52,13 @@ function resolutionState(card) {
 function text(value, fallback = '') {
   let out = String(value ?? '').trim();
   return out || fallback;
+}
+
+// An idle card has no live status: its lane says where it is (Done, Backlog, Needs Decision).
+function laneTitle(card, board) {
+  let columnId = text(card?.columnId || card?.raw?.columnId);
+  let column = Array.isArray(board?.columns) ? board.columns.find(item => item.id === columnId) : null;
+  return text(column?.title) || formatColumnId(columnId);
 }
 
 function detailFreshness(card) {
@@ -85,6 +94,8 @@ export class WorkflowCardInspector extends Symbiote {
     this.ref.lblStatus.textContent = tPortal('inspector.status');
     this.ref.lblDuration.textContent = tPortal('inspector.duration');
     this.ref.lblTokens.textContent = tPortal('inspector.tokens');
+    this.ref.lblStatus.title = tPortal('inspector.statusTitle');
+    this.ref.lblTokens.title = tPortal('inspector.tokensTitle');
     this.ref.lblAudit.textContent = tPortal('inspector.audit');
     this.ref.lblRuns.textContent = tPortal('inspector.runs');
     this.ref.lblHistory.textContent = tPortal('inspector.history');
@@ -196,8 +207,9 @@ export class WorkflowCardInspector extends Symbiote {
     this._chatId = text(card.entityRefs?.chatId) || null;
     this.ref.chatBtn.hidden = !this._chatId;
 
-    this.ref.mStatus.textContent = formatStatusLabel(status) || '—';
+    this.ref.mStatus.textContent = formatStatusLabel(status) || laneTitle(card, board) || '—';
     this.ref.mStatus.dataset.kind = statusKind(status);
+    this.ref.title.title = text(card.title);
     this.ref.mDuration.textContent = formatDuration(run) || '—';
     this.ref.mTokens.textContent = formatTokens(run?.tokens) || '—';
 
@@ -374,8 +386,9 @@ export class WorkflowCardInspector extends Symbiote {
     if (this._sig) this._sig.execution = signature;
     this.ref.executionSection.hidden = rows.length === 0;
     renderInspectorExecution(this.ref.executionFacts, rows, {
-      onOpenChat: openChat,
-      onSelectCard: requestWorkflowCardSelection,
+      chat: openChat,
+      card: requestWorkflowCardSelection,
+      policy: openResourcePolicy,
     });
   }
 
@@ -400,7 +413,7 @@ export class WorkflowCardInspector extends Symbiote {
 }
 
 WorkflowCardInspector.template = template;
-WorkflowCardInspector.rootStyles = css;
+WorkflowCardInspector.rootStyles = css + factsCss;
 WorkflowCardInspector.reg('pg-workflow-card-inspector');
 
 export default WorkflowCardInspector;

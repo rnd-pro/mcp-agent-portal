@@ -66,7 +66,7 @@ const STATE_STATUSES = new Set([
 const ERROR_STATUSES = new Set([
   'error', 'failed', 'fail', 'blocked', 'lost', 'cancelled', 'rejected', 'reject',
 ]);
-const FAILED_RUN_STATUSES = new Set([
+export const FAILED_RUN_STATUSES = new Set([
   'error', 'failed', 'fail', 'lost',
 ]);
 const WARNING_STATUSES = new Set([
@@ -266,14 +266,25 @@ function tickerTimestamp(value) {
 // client already holds — the most recent of: (a) the latest run status change, (b) the latest card
 // event, (c) the latest worker return note (metadata.returns), (d) a live lease. Returns
 // `{ label, icon, kind, title }` for the sn-kanban-board ticker row, or null when nothing happened.
-export function deriveCardTicker(card = {}, { now = Date.now() } = {}) {
+// A child's failure routed to its parent: the parent's face names the child and warns, it is not failed itself.
+function childFailureTicker(entry, cardTitle) {
+  let childId = asText(entry?.payload?.fromCardId);
+  if (!entry?.routed || !childId || entry.kind !== 'failed') return null;
+  let title = asText(cardTitle(childId)) || childId;
+  return {
+    text: [tPortal('workflow.ticker.childFailed', { title }), asText(entry.detail)].filter(Boolean).join(': '),
+    kind: 'warning',
+  };
+}
+
+export function deriveCardTicker(card = {}, { now = Date.now(), cardTitle = () => '' } = {}) {
   let best = null;
   // Candidates are considered in source order (run, event, return, lease); a strictly newer
   // timestamp wins, so ties keep the earlier — most authoritative — source.
-  let consider = (ts, actor, text, statusToken) => {
+  let consider = (ts, actor, text, statusToken, kind = null) => {
     if (!ts || !asText(text)) return;
     if (best && ts <= best.ts) return;
-    best = { ts, actor: asText(actor), text: asText(text), statusToken: asText(statusToken) };
+    best = { ts, actor: asText(actor), text: asText(text), statusToken: asText(statusToken), kind };
   };
 
   let run = latestRun(card);
@@ -306,11 +317,13 @@ export function deriveCardTicker(card = {}, { now = Date.now() } = {}) {
     if (ts && (!newestReturn || ts > newestReturn.ts)) newestReturn = { ...entry, ts };
   }
   if (newestReturn) {
+    let childFailure = childFailureTicker(newestReturn, cardTitle);
     consider(
       newestReturn.ts,
-      newestReturn.raisedBy,
-      newestReturn.detail || formatStatusLabel(newestReturn.kind),
+      childFailure ? '' : newestReturn.raisedBy,
+      childFailure?.text ?? (newestReturn.detail || formatStatusLabel(newestReturn.kind)),
       newestReturn.kind,
+      childFailure?.kind,
     );
   }
 
@@ -328,7 +341,7 @@ export function deriveCardTicker(card = {}, { now = Date.now() } = {}) {
   if (!best) return null;
   // A failed/recovery source keeps its severity even on an idle card; otherwise a busy card ticks
   // as live state and a settled one stays quiet.
-  let severity = statusChipKind(best.statusToken);
+  let severity = best.kind ?? statusChipKind(best.statusToken);
   let kind = severity === 'error' || severity === 'warning' || severity === 'state'
     ? severity
     : (isCardActive(card) ? 'state' : '');

@@ -9,6 +9,7 @@ import {
   effectiveColumnAutomation,
   statusChipKind,
 } from '../../web/panels/WorkflowBoard/workflow-card-presentation.js';
+import { renderInspectorAudit } from '../../web/panels/WorkflowBoard/workflow-card-inspector-audit.js';
 
 describe('workflow card presentation helpers', () => {
   beforeEach(() => {
@@ -152,7 +153,96 @@ describe('workflow card presentation helpers', () => {
     };
     assert.equal(auditVerdictChip(rejected).label, '✗ rework');
   });
+
+  it('labels the inspector audit section as a run failure when no audit ran', () => {
+    let ref = auditRefs();
+    let card = {
+      metadata: {
+        escalation: {
+          kind: 'needs_decision',
+          attemptCount: 1,
+        },
+      },
+      runs: [
+        {
+          id: 'run-1',
+          status: 'failed',
+          leaseOwner: 'orchestrator',
+          startedAt: 1,
+        },
+      ],
+    };
+    renderInspectorAudit(ref, card, null);
+    assert.equal(ref.lblAudit.textContent, 'Run result');
+    assert.equal(ref.auditBadge.textContent, '✗ Run failed, no audit ran');
+    assert.equal(ref.auditBy.hidden, true);
+
+    renderInspectorAudit(ref, {
+      ...card,
+      runs: [
+        {
+          ...card.runs[0],
+          routing: {
+            stage: 'audit',
+          },
+        },
+      ],
+    }, null);
+    assert.equal(ref.auditBadge.textContent, '✗ Audit rejected');
+  });
+
+  it('surfaces a failed child return on the parent card face', () => {
+    let ticker = deriveCardTicker({
+      runs: [
+        {
+          status: 'running',
+          leaseOwner: 'orchestrator',
+          updatedAt: '2026-07-03T11:59:00.000Z',
+        },
+      ],
+      metadata: {
+        returns: [
+          {
+            kind: 'failed',
+            routed: true,
+            raisedBy: 'qa-engineer',
+            detail: 'tests failed',
+            raisedAt: '2026-07-03T11:59:30.000Z',
+            payload: {
+              fromCardId: 'child-1',
+            },
+          },
+        ],
+      },
+    }, {
+      now: Date.parse('2026-07-03T12:00:00.000Z'),
+      cardTitle: id => (id === 'child-1' ? 'Write tests' : ''),
+    });
+    assert.equal(ticker.kind, 'warning');
+    assert.equal(ticker.label, 'Child "Write tests" failed: tests failed · 30s ago');
+  });
 });
+
+function auditRefs() {
+  let names = [
+    'auditSection',
+    'lblAudit',
+    'auditBadge',
+    'auditBy',
+    'auditReason',
+    'auditReturned',
+    'auditDetail',
+    'auditNext',
+  ];
+  return Object.fromEntries(names.map(name => [
+    name,
+    {
+      textContent: '',
+      hidden: false,
+      dataset: {},
+    },
+  ]));
+}
 
 function pickMode(value) {
   return {

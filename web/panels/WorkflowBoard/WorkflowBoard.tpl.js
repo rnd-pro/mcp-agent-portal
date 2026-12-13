@@ -51,6 +51,9 @@ export default html`
       <sn-button ref="reconcileBtn" variant="icon">
         <span class="material-symbols-outlined">sync_problem</span>
       </sn-button>
+      <sn-button ref="policyBtn" variant="icon">
+        <span class="material-symbols-outlined">model_training</span>
+      </sn-button>
       <details class="wb-board-settings" ref="boardSettings">
         <summary class="wb-board-settings-summary">
           <span class="material-symbols-outlined" aria-hidden="true">tune</span>
