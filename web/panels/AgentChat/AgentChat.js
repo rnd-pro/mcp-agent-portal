@@ -2010,7 +2010,8 @@ export class AgentChat extends Symbiote {
     let chatId = this._loadedChatId || dashState.activeChatId;
     if (!chatId) return CHAT_EVENT_FILTERS[0];
     let { path, cacheKey } = chatEventFilterStore(chatId);
-    let value = readUiValue(path, cacheKey, CHAT_EVENT_FILTERS[0]);
+    // A choice of this session wins over the synced value until the server echoes the commit.
+    let value = this._chatEventFilters?.get(chatId) ?? readUiValue(path, cacheKey, CHAT_EVENT_FILTERS[0]);
     return CHAT_EVENT_FILTERS.includes(value) ? value : CHAT_EVENT_FILTERS[0];
   }
 
@@ -2018,7 +2019,10 @@ export class AgentChat extends Symbiote {
     let chatId = this._loadedChatId || dashState.activeChatId;
     if (!chatId || !CHAT_EVENT_FILTERS.includes(value)) return;
     let { path, cacheKey } = chatEventFilterStore(chatId);
+    (this._chatEventFilters ??= new Map()).set(chatId, value);
     persistUiValue(path, value, cacheKey);
+    this.$.composerFooterControls = (this.$.composerFooterControls || [])
+      .map(control => (control.id === 'eventFilter' ? chatEventFilterControl(value) : control));
     this._renderMessages();
   }
 

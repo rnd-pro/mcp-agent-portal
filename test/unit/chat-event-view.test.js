@@ -177,6 +177,40 @@ describe('chat event view', () => {
     assert.deepEqual(none.map(item => item.role), ['user', 'thinking']);
   });
 
+  it('shows the model a stopped run reported against the requested one', () => {
+    configureLocalization({
+      messages: PORTAL_LOCALE_MESSAGES,
+      locale: 'en',
+    });
+    let described = describeChatEvents([
+      eventMessage({
+        id: 'event-3',
+        type: 'route_violation',
+        source: 'agent-pool',
+        status: 'stopped',
+        details: {
+          reason: 'model_unauthorized',
+          requested: 'fixture-small',
+          actual: ['fixture-large'],
+          stopped: true,
+        },
+      }),
+      {
+        role: 'thinking',
+        done: true,
+        meta: {
+          requestedModel: 'fixture-small',
+          stopped: 'model_unauthorized',
+        },
+      },
+    ]);
+    assert.deepEqual(described[1].meta.chips.map(chip => `${chip.text}|${chip.tone}`), [
+      'model fixture-large|info',
+      'requested fixture-small|warn',
+      'stopped: model_unauthorized|err',
+    ]);
+  });
+
   it('never shows values the stored event does not carry', () => {
     configureLocalization({
       messages: PORTAL_LOCALE_MESSAGES,

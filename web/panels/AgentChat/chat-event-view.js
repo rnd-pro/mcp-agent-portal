@@ -40,6 +40,13 @@ const LINK_KINDS = {
 
 const NOT_REPORTED = 'not reported by the runner';
 
+/** The main thread's model a run reported, for a run summary that has none (a stopped run). */
+const OBSERVED_MODEL = {
+  model_observed: d => (d.thread === 'main' ? d.model : null),
+  model_changed: d => (d.thread === 'main' ? d.model : null),
+  route_violation: d => (Array.isArray(d.actual) && d.actual.length ? d.actual.join(', ') : null),
+};
+
 /**
  * Localized summary parameters of the event types whose stored summary is a sentence; the others keep their
  * stored summary (model names, routes, board text).
@@ -304,9 +311,11 @@ export function describeChatEvents(messages, { chatId = null } = {}) {
   let t = eventTranslator();
   let locale = globalThis.document?.documentElement.lang || 'en';
   let requestedEffort = null;
+  let observedModel = null;
   return messages.map((msg) => {
     if (msg?.role === 'event') {
       if (msg.type === 'route_requested') requestedEffort = msg.details?.requestedEffort ?? null;
+      observedModel = OBSERVED_MODEL[msg.type]?.(msg.details ?? {}) ?? observedModel;
       return {
         ...msg,
         parts: [eventPart(msg, {
@@ -317,8 +326,12 @@ export function describeChatEvents(messages, { chatId = null } = {}) {
       };
     }
     if (msg?.role === 'thinking' && msg.done && msg.meta) {
-      let chips = modelChips(msg.meta, requestedEffort, t);
+      let chips = modelChips({
+        ...msg.meta,
+        model: msg.meta.model ?? observedModel,
+      }, requestedEffort, t);
       requestedEffort = null;
+      observedModel = null;
       return chips.length ? {
         ...msg,
         meta: {
