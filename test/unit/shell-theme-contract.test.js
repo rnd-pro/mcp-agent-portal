@@ -406,7 +406,6 @@ describe('portal shell theme contract', () => {
       'web/panels/Marketplace/McpServerCard.js',
       'web/panels/Marketplace/ContextCard.js',
       'web/panels/PipelineManager/PipelineManager.tpl.js',
-      'web/panels/ProjectItem/ProjectItem.tpl.js',
       'web/panels/RuntimeControl/RuntimeControl.tpl.js',
       'web/panels/SettingsPanel/SettingsPanel.tpl.js',
       'web/panels/WorkflowExplorer/WorkflowExplorer.tpl.js',
@@ -421,10 +420,9 @@ describe('portal shell theme contract', () => {
       );
       assert.equal(source.includes('class="ui-btn'), false, `${relative} must not copy button shell classes`);
       assert.equal(source.includes('ui-btn-icon'), false, `${relative} must not copy icon button shell classes`);
-      if (relative === 'web/panels/ProjectItem/ProjectItem.tpl.js') {
-        assert.equal(source.includes('<button'), false, `${relative} must not own raw button markup`);
-      }
     }
+    let projectItem = fs.readFileSync(path.join(ROOT, 'web/panels/ProjectItem/ProjectItem.tpl.js'), 'utf8');
+    assert.equal(projectItem.includes('<button'), false, 'ProjectItem must not own raw button markup');
   });
 
   it('uses symbiote action buttons inside graph explorer controls', () => {

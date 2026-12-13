@@ -108,7 +108,7 @@ describe('portal panel theme contract', () => {
     }
   });
 
-  it('keeps project item icon button styles scoped to the project item action', () => {
+  it('keeps project item styles away from the page icon buttons', () => {
     let source = fs.readFileSync(path.join(ROOT, 'web/panels/ProjectItem/ProjectItem.css.js'), 'utf8');
 
     assert.equal(
@@ -116,6 +116,6 @@ describe('portal panel theme contract', () => {
       false,
       'ProjectItem must not hide every light-DOM icon button in the page'
     );
-    assert.match(source, /\.project-remove\[variant="icon"\]/);
+    assert.equal(source.includes('.project-remove'), false, 'the instance list has no remove control');
   });
 });

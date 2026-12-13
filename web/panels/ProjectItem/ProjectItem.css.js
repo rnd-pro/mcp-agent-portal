@@ -38,29 +38,6 @@ pg-project-item {
     display: none;
   }
 
-  .project-remove[variant="icon"] {
-    --sn-button-size: 24px;
-    --sn-button-padding: 0;
-    --sn-button-bg: transparent;
-    --sn-button-border: transparent;
-    --sn-button-color: var(--sn-sys-on-surface-dim);
-    margin-left: auto;
-    opacity: 0;
-    transition: opacity 0.2s;
-  }
-
-  .project-remove[variant="icon"] .material-symbols-outlined {
-    font-size: 16px;
-  }
-
-  sn-card:hover .project-remove[variant="icon"] {
-    opacity: 1;
-  }
-
-  .project-remove[variant="icon"]:hover {
-    --sn-button-color: var(--sn-sys-danger);
-  }
-
   .path {
     font-size: 11px;
     font-family: var(--sn-font-mono);
