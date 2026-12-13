@@ -116,7 +116,7 @@ describe('card usage facts', () => {
     assert.equal(tree.total.consultTokens, 40);
     assert.equal(tree.total.subscriptionTokens, 1_700);
     assert.equal(tree.total.otherBillingTokens, 50);
-    assert.equal(tree.total.cost, 0.25, 'the API-equivalent cost only where a cost was reported');
+    assert.equal(tree.total.cost, 0.25, 'the API-equivalent estimate only where one was reported');
     assert.equal(tree.total.unknownCostRuns, 3);
   });
 

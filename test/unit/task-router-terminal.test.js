@@ -10,6 +10,7 @@ import {
   extractFinalAgentResponse,
   formatProviderFallbackMessage,
   isTerminalTaskNotificationType,
+  reportedEstimate,
   TaskRouter,
 } from '../../src/node/proxy/task-router.js';
 import { ChatWsServer } from '../../src/node/proxy/chat-ws-server.js';
@@ -216,6 +217,22 @@ describe('TaskRouter terminal lifecycle handling', () => {
     let source = fs.readFileSync(TASK_ROUTER_PATH, 'utf8');
     assert.match(source, /case 'provider_fallback':/);
     assert.match(source, /msgs\.push\(\{ role: 'system', text \}\);/);
+  });
+
+  it('reads the API-equivalent estimate of a run summary, in its current and its earlier wording', () => {
+    let summary = label => [
+      'Done.',
+      '',
+      '## Stats',
+      '',
+      '- Tokens: 120 total',
+      '- Consultations: 1 (5 tokens, API-equivalent estimate $0.0020)',
+      `- ${label}: $0.0123`,
+      '- Exit code: 0',
+    ].join('\n');
+    assert.equal(reportedEstimate(summary('API-equivalent estimate')), 0.0123);
+    assert.equal(reportedEstimate(summary('Cost')), 0.0123);
+    assert.equal(reportedEstimate('- Tokens: 120 total'), null);
   });
 
   it('replaces streaming agent text with the normalized final response', () => {

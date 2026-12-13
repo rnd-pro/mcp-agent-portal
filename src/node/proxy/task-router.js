@@ -167,8 +167,8 @@ export function runUsage(stats) {
 }
 
 /**
- * The run's API-equivalent cost in USD from Agent Pool run stats, or null when the runner reported none
- * (unknown, never 0).
+ * The run's API-equivalent estimate in USD from Agent Pool run stats, or null when the runner reported none
+ * (unknown, never 0). It is an estimate at API prices, not a charge.
  *
  * @param {object|null|undefined} stats
  * @returns {number|null}
@@ -178,6 +178,18 @@ export function runCost(stats) {
   if (value === null || value === undefined || value === '') return null;
   let cost = Number(value);
   return Number.isFinite(cost) && cost >= 0 ? cost : null;
+}
+
+/**
+ * The API-equivalent estimate in USD that an Agent Pool run summary reports, or null. Agent Pool writes
+ * "- API-equivalent estimate: $X"; summaries of earlier versions wrote "- Cost: $X".
+ *
+ * @param {string} text
+ * @returns {number|null}
+ */
+export function reportedEstimate(text) {
+  let match = String(text ?? '').match(/^- (?:API-equivalent estimate|Cost):\s*\$?([\d.]+)/im);
+  return match ? parseFloat(match[1]) : null;
 }
 
 export class TaskRouter {
@@ -655,8 +667,8 @@ export class TaskRouter {
       if (toolsMatch) meta.tools = parseInt(toolsMatch[1], 10);
       let tokensMatch = text.match(/- Tokens:\s*(\d+)/i);
       if (tokensMatch) meta.tokens = parseInt(tokensMatch[1], 10);
-      let costMatch = text.match(/- Cost:\s*\$?([\d.]+)/i);
-      if (costMatch) meta.cost = parseFloat(costMatch[1]);
+      let estimate = reportedEstimate(text);
+      if (estimate !== null) meta.cost = estimate;
       let errorsMatch = text.match(/## Errors\n+([\s\S]*?)(?=\n+##|$)/i);
       if (errorsMatch) meta.errors = errorsMatch[1].trim();
       let failureBody = extractFinalAgentResponse(text);

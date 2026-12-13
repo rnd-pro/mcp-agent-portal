@@ -1928,7 +1928,7 @@ export function createWorkflowBoardService(opts = {}) {
   function formatRootConvergenceBreaches(breaches = []) {
     return breaches
       .map((breach) => {
-        if (breach.dimension === 'spendUsd') return `spend $${breach.spent.toFixed(4)}/$${breach.limit}`;
+        if (breach.dimension === 'spendUsd') return `API-equivalent estimate $${breach.spent.toFixed(4)} of $${breach.limit}`;
         let label = breach.dimension === 'runCount' ? 'runs' : breach.dimension;
         return `${label} ${breach.spent}/${breach.limit}`;
       })

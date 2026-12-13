@@ -421,7 +421,7 @@ ResourcePolicy.template = html`
           <input type="number" min="1" step="1" data-field="delegation.maxConsultations" ${{ ref: 'maxConsultations', onchange: 'onLayerField' }}>
         </sn-field>
         <sn-field process-inner-html="false" variant="compact">
-          <span slot="label" title="The spend its runs report for a root card and its tree together">Spend under one root, USD</span>
+          <span slot="label" title="The API-equivalent estimate its runs report for a root card and its tree together; an estimate at API prices, not a charge">API-equivalent estimate limit under one root, USD</span>
           <input type="number" min="0.01" step="0.5" data-field="delegation.maxSpendUsd" ${{ ref: 'maxSpendUsd', onchange: 'onLayerField' }}>
         </sn-field>
       </div>
