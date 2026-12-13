@@ -44,6 +44,7 @@ import "./panels/SkillManager/SkillMetadata.js";
 import "./panels/PeerReview/PeerReview.js";
 import { readWorkspaceRoute } from "./components/ProjectTabs/ProjectTabs.js";
 import { isGlobalSection } from './router-registry.js';
+import { GLOBAL_WORKSPACE_ICON } from './components/ProjectTabs/global-workspace.js';
 import "./components/PgWorkspace/PgWorkspace.js";
 import "./components/ThemeEditorPanel/ThemeEditorPanel.js";
 import "./components/NotificationEditorPanel/NotificationEditorPanel.js";
@@ -390,16 +391,19 @@ function handleProjectSwitch(projectId) {
   updateTopbarPath();
 }
 
+// The Global context reads All projects; a project tab shows its path.
 function updateTopbarPath() {
   let pathEl = document.getElementById('active-project-path');
   if (!pathEl) return;
-  
+  let iconEl = document.querySelector('.topbar-project-icon');
+  if (iconEl) iconEl.textContent = dashState.activeProjectId ? 'folder_open' : GLOBAL_WORKSPACE_ICON;
+
   let proj = (dashState.projectHistory || []).find(p => p.id === dashState.activeProjectId);
   if (proj && proj.path) {
     pathEl.textContent = formatProjectPathForTopbar(proj.path);
     pathEl.title = proj.path;
   } else {
-    pathEl.textContent = tPortal('topbar.workspaceNotSelected');
+    pathEl.textContent = dashState.activeProjectId ? tPortal('topbar.workspaceNotSelected') : tPortal('workspace.allProjects');
     pathEl.title = '';
   }
 }

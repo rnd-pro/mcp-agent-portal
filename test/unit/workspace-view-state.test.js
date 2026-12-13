@@ -65,7 +65,7 @@ describe('workspace view state', () => {
     assert.equal(readGlobalCollapsed(), true);
   });
 
-  it('keeps the scroll offsets of a project route and restores them on the same elements', () => {
+  it('keeps the scroll offsets of a project section and restores them on the same elements', () => {
     let before = workspaceTree();
     before.querySelector('.columns').scrollLeft = 300;
     before.querySelectorAll('.list')[1].scrollTop = 240;
@@ -73,11 +73,13 @@ describe('workspace view state', () => {
     assert.deepEqual(positions.map(({ top, left }) => [top, left]), [[0, 300], [240, 0]]);
 
     let hash = '#workflow-board?project=project-a&card=card-7';
-    persistWorkspaceScroll('project-a', { hash, positions });
-    assert.equal(posted[0].body.path, 'ui/workspaces/project-a/scroll');
-    __stateSyncTest.applySnapshot({ v: 3, state: { ui: { workspaces: { 'project-a': { scroll: { hash, positions } } } } } });
-    let saved = readWorkspaceScroll('project-a');
+    persistWorkspaceScroll('project-a', 'workflow-board', { hash, positions });
+    assert.equal(posted[0].body.path, 'ui/workspaces/project-a/scroll/workflow-board');
+    __stateSyncTest.applySnapshot({ v: 3, state: { ui: { workspaces: { 'project-a': { scroll: { 'workflow-board': { hash, positions } } } } } } });
+    let saved = readWorkspaceScroll('project-a', 'workflow-board');
     assert.equal(saved.hash, hash);
+    assert.equal(readWorkspaceScroll('project-a', 'explorer'), null);
+    assert.equal(readWorkspaceScroll('project-b', 'workflow-board'), null);
 
     let after = workspaceTree();
     assert.deepEqual(applyScroll(after, saved.positions), []);

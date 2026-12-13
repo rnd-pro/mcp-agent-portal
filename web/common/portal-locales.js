@@ -968,9 +968,10 @@ export const PORTAL_LOCALE_MESSAGES = Object.freeze({
     'portal.activeTasks.tracked': 'tracked',
     'portal.activeTasks.events': 'events',
     'portal.activeTasks.finish': 'Finish',
-    // Sidebar groups: the tab's own tools and the pinned global tools.
-    'portal.sidebar.allProjects': 'All projects',
-    'portal.sidebar.global': 'Global',
+    // Workspace navigation: the Global tab and the Global tools group share one name; All projects titles the
+    // Global context in the top bar and the sidebar.
+    'portal.workspace.global': 'Global',
+    'portal.workspace.allProjects': 'All projects',
   },
   ru: {
     'portal.topbar.workspaceNotSelected': 'Рабочая область не выбрана',
@@ -1941,9 +1942,10 @@ export const PORTAL_LOCALE_MESSAGES = Object.freeze({
     'portal.activeTasks.tracked': 'отслеживается',
     'portal.activeTasks.events': 'событий',
     'portal.activeTasks.finish': 'Завершить',
-    // Sidebar groups: the tab's own tools and the pinned global tools.
-    'portal.sidebar.allProjects': 'Все проекты',
-    'portal.sidebar.global': 'Общие',
+    // Workspace navigation: the Global tab and the Global tools group share one name; All projects titles the
+    // Global context in the top bar and the sidebar.
+    'portal.workspace.global': 'Общие',
+    'portal.workspace.allProjects': 'Все проекты',
   },
   es: {
     'portal.topbar.workspaceNotSelected': 'Espacio de trabajo no seleccionado',
@@ -2914,8 +2916,9 @@ export const PORTAL_LOCALE_MESSAGES = Object.freeze({
     'portal.activeTasks.tracked': 'rastreados',
     'portal.activeTasks.events': 'eventos',
     'portal.activeTasks.finish': 'Finalizar',
-    // Sidebar groups: the tab's own tools and the pinned global tools.
-    'portal.sidebar.allProjects': 'Todos los proyectos',
-    'portal.sidebar.global': 'Global',
+    // Workspace navigation: the Global tab and the Global tools group share one name; All projects titles the
+    // Global context in the top bar and the sidebar.
+    'portal.workspace.global': 'Global',
+    'portal.workspace.allProjects': 'Todos los proyectos',
   },
 });

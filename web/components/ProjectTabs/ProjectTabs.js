@@ -2,29 +2,17 @@ import { ProjectTabs } from 'symbiote-ui/ui';
 import { state as dashState, events as dashEvents, emit as dashEmit } from '../../dashboard-state.js';
 import { navigate, getRoute, parseQuery } from 'symbiote-ui/ui';
 import { uiPrompt } from 'symbiote-ui/ui';
-import { persistUiValue, readUiValue } from '../../common/ui-state.js';
 import { stateSync } from '../../state-sync.js';
 import { tPortal } from '../../common/localization.js';
 import { tabBadges } from './project-tab-badges.js';
-import { sectionBelongsToWorkspace } from '../../router-registry.js';
+import { GLOBAL_WORKSPACE_ID, rememberWorkspaceRoute, workspaceRouteFor } from './workspace-routes.js';
+import { globalTabOptions } from './global-workspace.js';
 import './ProjectPicker.js';
 
+export { readWorkspaceRoute } from './workspace-routes.js';
+
 let configured = new WeakSet();
-const GLOBAL_WORKSPACE_ID = 'global';
 const SUMMARY_REFRESH_MS = 1000;
-
-function getWorkspaceRouteKey(workspaceId) {
-  return `pg-workspace-route-${workspaceId || GLOBAL_WORKSPACE_ID}`;
-}
-
-function getWorkspaceRoutePath(workspaceId) {
-  return `ui/workspaces/${workspaceId || GLOBAL_WORKSPACE_ID}/routeHash`;
-}
-
-function normalizeRouteHash(hash) {
-  if (!hash || hash === '#' || hash === '#default') return '';
-  return hash.startsWith('#') ? hash : `#${hash}`;
-}
 
 function updateFavicon(activeColor) {
   let link = document.querySelector("link[rel*='icon']") || document.createElement('link');
@@ -45,42 +33,12 @@ function getProjectIdFromRoute() {
   return globals.project || null;
 }
 
-function getWorkspaceIdFromHash(hash = location.hash) {
-  let query = String(hash || '').split('?')[1] || '';
-  let projectId = new URLSearchParams(query).get('project') || null;
-  return projectId || GLOBAL_WORKSPACE_ID;
-}
-
-// The route is of this workspace and shows one of its sections: a global tool always shows on Home.
-function routeBelongsToWorkspace(workspaceId, hash) {
-  let routeWorkspaceId = getWorkspaceIdFromHash(hash);
-  if (routeWorkspaceId !== (workspaceId || GLOBAL_WORKSPACE_ID)) return false;
-  let section = hash.replace(/^#/, '').split('?')[0].split('/')[0];
-  return sectionBelongsToWorkspace(section, routeWorkspaceId === GLOBAL_WORKSPACE_ID ? null : routeWorkspaceId);
-}
-
 function rememberCurrentWorkspaceRoute() {
-  let hash = normalizeRouteHash(location.hash);
-  if (!hash) return;
-  let workspaceId = getWorkspaceIdFromHash(hash);
-  if (!routeBelongsToWorkspace(workspaceId, hash)) return;
-  persistUiValue(getWorkspaceRoutePath(workspaceId), hash, getWorkspaceRouteKey(workspaceId));
-}
-
-/**
- * The route a workspace showed last, if it still belongs to that workspace.
- * @param {string} workspaceId
- * @param {string} [knownRoute] the saved route when the synced UI state is not loaded yet
- * @returns {string}
- */
-export function readWorkspaceRoute(workspaceId, knownRoute = '') {
-  let route = readUiValue(getWorkspaceRoutePath(workspaceId), getWorkspaceRouteKey(workspaceId), knownRoute);
-  route = normalizeRouteHash(typeof route === 'string' ? route : '');
-  return route && routeBelongsToWorkspace(workspaceId, route) ? route : '';
+  rememberWorkspaceRoute(location.hash);
 }
 
 function activateWorkspaceRoute(workspaceId) {
-  let savedRoute = readWorkspaceRoute(workspaceId);
+  let savedRoute = workspaceRouteFor(workspaceId || GLOBAL_WORKSPACE_ID, location.hash);
   if (savedRoute) {
     if (location.hash !== savedRoute) {
       location.hash = savedRoute;
@@ -135,6 +93,7 @@ function renderProjectTabs(el) {
   }
 
   el.setTabs(tabs, activeId, {
+    ...globalTabOptions(),
     addTitle: tPortal('tabs.openFolder'),
     listTitle: tPortal('tabs.list'),
   });

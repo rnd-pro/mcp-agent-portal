@@ -35,29 +35,32 @@ export function persistGlobalCollapsed(collapsed) {
   persistUiValue(GLOBAL_COLLAPSED_PATH, Boolean(collapsed), GLOBAL_COLLAPSED_KEY);
 }
 
-function scrollPath(workspaceId) {
-  return `ui/workspaces/${workspaceId}/scroll`;
+function scrollPath(workspaceId, section) {
+  return `ui/workspaces/${workspaceId}/scroll/${section}`;
 }
 
-function scrollKey(workspaceId) {
-  return `pg-workspace-scroll-${workspaceId}`;
+function scrollKey(workspaceId, section) {
+  return `pg-workspace-scroll-${workspaceId}-${section}`;
 }
 
 /**
+ * The scroll positions a workspace keeps for one of its sections.
  * @param {string} workspaceId
+ * @param {string} section
  * @returns {WorkspaceScroll|null}
  */
-export function readWorkspaceScroll(workspaceId) {
-  let value = readUiValue(scrollPath(workspaceId), scrollKey(workspaceId), null);
+export function readWorkspaceScroll(workspaceId, section) {
+  let value = readUiValue(scrollPath(workspaceId, section), scrollKey(workspaceId, section), null);
   return value && typeof value.hash === 'string' && Array.isArray(value.positions) ? value : null;
 }
 
 /**
  * @param {string} workspaceId
+ * @param {string} section
  * @param {WorkspaceScroll} scroll
  */
-export function persistWorkspaceScroll(workspaceId, scroll) {
-  persistUiValue(scrollPath(workspaceId), scroll, scrollKey(workspaceId));
+export function persistWorkspaceScroll(workspaceId, section, scroll) {
+  persistUiValue(scrollPath(workspaceId, section), scroll, scrollKey(workspaceId, section));
 }
 
 /**
