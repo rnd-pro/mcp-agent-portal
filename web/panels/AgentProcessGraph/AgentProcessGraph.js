@@ -139,11 +139,7 @@ function findChatMessageTarget(messageIndex) {
     || document.querySelector('chat-workspace chat-transcript')
     || document.querySelector('chat-transcript');
   let container = transcript?.getScrollContainer?.() || transcript?.querySelector?.('.chat-messages') || null;
-  let items = container?.querySelectorAll('chat-message-item') || transcript?.querySelectorAll('chat-message-item') || [];
-  let windowState = transcript?.getMessageWindow?.() || {};
-  let startIndex = Number.isFinite(windowState.startIndex) ? windowState.startIndex : 0;
-  let localIndex = messageIndex - startIndex;
-  let item = localIndex >= 0 ? items[localIndex] || null : null;
+  let item = transcript?.findMessageItem?.(messageIndex) || null;
   return { transcript, container, item };
 }
 

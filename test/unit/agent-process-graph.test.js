@@ -402,13 +402,11 @@ describe('agent process graph model', () => {
     assert.match(source, /this\._scheduleRefresh\(detail\.source === 'pull' \? 0 : 35\)/);
     assert.match(source, /function getNodeChatEventTarget\(node = \{\}\)/);
     assert.match(source, /function findChatMessageTarget\(messageIndex\)/);
-    assert.match(source, /getMessageWindow\?\.\(\)/);
-    assert.match(source, /let localIndex = messageIndex - startIndex;/);
+    assert.match(source, /transcript\?\.findMessageItem\?\.\(messageIndex\)/);
     assert.match(source, /getScrollContainer\?\.\(\)/);
     assert.match(source, /function scrollChatMessageTargetIntoView/);
     assert.match(source, /container\.scrollTo\(\{ top: targetTop, behavior: 'smooth' \}\)/);
     assert.match(source, /setRouteChatId\(target\.chatId\)/);
-    assert.match(source, /querySelectorAll\('chat-message-item'\)/);
     assert.match(source, /data-process-sync-active/);
     assert.match(source, /requestAnimationFrame\(\(\) => scrollChatMessageTargetIntoView\(messageTarget\)\)/);
     assert.match(source, /_clearChatSyncHighlight\(\)/);
