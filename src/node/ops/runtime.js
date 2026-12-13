@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 
-import { sharedPortalDir } from './portal-paths.js';
+import { refuseRealHomeUnderTest, sharedPortalDir } from './portal-paths.js';
 
 const DEFAULT_RUNTIME_DIR = 'runtime';
 const DEFAULT_TMP_NAME = 'mcp-agent-portal';
@@ -73,7 +73,7 @@ export function getProjectRoot(projectRoot = process.cwd()) {
 
 // Same precedence as agent-pool's state home (runtime/paths.js), so both resolve one projects folder.
 function getPortalHome(env = process.env) {
-  return path.resolve(env.PORTAL_STATE_DIR || env.AGENT_PORTAL_CONFIG_DIR || sharedPortalDir());
+  return refuseRealHomeUnderTest(path.resolve(env.PORTAL_STATE_DIR || env.AGENT_PORTAL_CONFIG_DIR || sharedPortalDir()), env);
 }
 
 function getProjectStateDir(projectRoot = process.cwd(), env = process.env) {

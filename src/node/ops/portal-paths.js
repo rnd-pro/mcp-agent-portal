@@ -10,7 +10,25 @@ import path from 'node:path';
 
 /** @returns {string} */
 export function sharedPortalDir() {
-  return path.join(os.homedir(), '.agent-portal');
+  return refuseRealHomeUnderTest(path.join(os.homedir(), '.agent-portal'));
+}
+
+/**
+ * Under the Node.js test runner (NODE_TEST_CONTEXT) a settings or state path inside the user's real
+ * ~/.agent-portal is an isolation failure: the test would read or rewrite the live installation. The real
+ * home comes from the account, not from HOME, which the test setup moves (test/setup/isolated-home.js).
+ * @param {string} target
+ * @param {NodeJS.ProcessEnv} [env]
+ * @returns {string}
+ */
+export function refuseRealHomeUnderTest(target, env = process.env) {
+  if (!env.NODE_TEST_CONTEXT) return target;
+  let realHome = path.join(os.userInfo().homedir, '.agent-portal');
+  let relative = path.relative(realHome, target);
+  if (!relative.startsWith('..') && !path.isAbsolute(relative)) {
+    throw new Error(`Test isolation: ${target} is inside the real ${realHome}; run the tests through npm run test:unit or test:integration.`);
+  }
+  return target;
 }
 
 /**
@@ -19,7 +37,7 @@ export function sharedPortalDir() {
  * @returns {string}
  */
 export function portalConfigPath(env = process.env) {
-  return path.resolve(env.PORTAL_CONFIG_PATH || path.join(sharedPortalDir(), 'agent-portal.json'));
+  return refuseRealHomeUnderTest(path.resolve(env.PORTAL_CONFIG_PATH || path.join(sharedPortalDir(), 'agent-portal.json')), env);
 }
 
 /**
@@ -38,7 +56,7 @@ export function portalSettingsDir(env = process.env) {
  * @returns {string}
  */
 export function portalStateDir(env = process.env) {
-  return path.resolve(env.PORTAL_STATE_DIR || sharedPortalDir());
+  return refuseRealHomeUnderTest(path.resolve(env.PORTAL_STATE_DIR || sharedPortalDir()), env);
 }
 
 /**
