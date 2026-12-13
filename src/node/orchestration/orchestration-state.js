@@ -250,6 +250,8 @@ export function createOrchestrationState({ stateGraph, sources, now = () => Date
 
   return {
     MAIN_SCOPE,
+    // The state graph the journal and the project registry live in.
+    stateGraph,
     restore,
     main,
     ensureMain,

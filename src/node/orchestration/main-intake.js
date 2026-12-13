@@ -5,6 +5,7 @@
 // stale result, pause/resume/cancel control the card, a reassignment pauses it until a fresh claim.
 // Every record goes to the journal with a deterministic id, so a retried event is applied once.
 import { journalEventId } from './orchestration-journal.js';
+import { projectTabsFor } from '../project-tabs.js';
 
 const TRACKER_PAUSE_REASON = 'Paused in the tracker.';
 const REASSIGNED_PAUSE_REASON = 'Reassigned in the tracker; it continues only after a fresh claim.';
@@ -107,6 +108,51 @@ export function createMainIntake({ service, sourceId, owner = null, context, car
     }
   }
 
+  // Where a card works, for its project identity.
+  function workOf(card) {
+    return {
+      projectId: card?.projectId ?? null,
+      cwd: card?.cwd ?? null,
+      repoRoot: card?.metadata?.worktree?.repoRoot ?? null,
+    };
+  }
+
+  function projectRecords(identity, base, task, card) {
+    if (identity.status === 'resolved') return [];
+    let candidates = identity.candidates.length ? `; candidates: ${identity.candidates.join(', ')}` : '';
+    return [
+      {
+        type: 'decision',
+        ...base,
+        key: `project:${task.taskId}`,
+        kind: 'project_unresolved',
+        text: `The project of ${task.taskId} (card ${card.id}, project ${card.projectId ?? 'none'}) is unresolved: ${identity.reason}${candidates}. No project tab was opened.`,
+        reason: 'project identity from the registry, the repository and its remote',
+        candidates: identity.candidates,
+      },
+    ];
+  }
+
+  // A distinct assignment (task and claim; a revision is not one) shows the tabs of the projects it
+  // affects in the background: the card's project and the projects of cross-project dependencies.
+  function showAssignedProjects(assignmentKey, card, dependencies) {
+    let tabs = projectTabsFor(orchestration.stateGraph);
+    tabs.noteAssignment({
+      key: assignmentKey,
+      cardId: card.id,
+      ...workOf(card),
+    });
+    for (let dependency of dependencies) {
+      let other = dependency.crossProject && dependency.to.cardId ? cardOrNull(dependency.to.cardId) : null;
+      if (!other) continue;
+      tabs.noteAssignment({
+        key: `${assignmentKey}:${other.id}`,
+        cardId: other.id,
+        ...workOf(other),
+      });
+    }
+  }
+
   function permissionReferences(board) {
     return [
       `board:${board.id}:mode:${board.mode ?? 'manual'}`,
@@ -151,6 +197,8 @@ export function createMainIntake({ service, sourceId, owner = null, context, car
       sources: [source],
       scope: 'main',
     };
+    let identity = orchestration.stateGraph ? projectTabsFor(orchestration.stateGraph).resolveProjectIdentity(workOf(card)) : null;
+    let dependencies = dependencyRecords(card, task.taskId, related);
     let { created } = record(journalEventId('intake', `${sourceId}:${task.taskId}:ready:${revision}:${claimToken ?? ''}`), 'intake', card, `MAIN took ${task.taskId} at revision ${revision}.`, [
       {
         type: 'intake',
@@ -185,8 +233,10 @@ export function createMainIntake({ service, sourceId, owner = null, context, car
         text: card.priority ?? 'normal',
         reason: 'priority of the row',
       },
-      ...dependencyRecords(card, task.taskId, related),
+      ...dependencies,
+      ...(identity ? projectRecords(identity, base, task, card) : []),
     ]);
+    if (created && identity) showAssignedProjects(`${sourceId}:${task.taskId}:${claimToken ?? ''}`, card, dependencies);
     completeEarlierLinks(card, task.taskId);
     return {
       created,

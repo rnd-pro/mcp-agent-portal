@@ -666,17 +666,21 @@ export class MCPMultiplexer {
       // Register IDE workspaces as projects from MCP roots
       let roots = msg.params?.roots || [];
       if (roots.length > 0) {
-        import('../state-graph.js').then(({ getStateGraph }) => {
-          let sg = getStateGraph();
+        Promise.all([
+          import('../state-graph.js'),
+          import('../project-tabs.js'),
+        ]).then(([{ getStateGraph }, { projectTabsFor }]) => {
+          let tabs = projectTabsFor(getStateGraph());
           for (let root of roots) {
             let rootPath = root.uri?.replace(/^file:\/\//, '') || root.uri;
             if (!rootPath) continue;
-            let proj = sg.addProject({ path: rootPath }, 'ide');
-            sg.setProjectOpen(proj.id, true, 'ide');
+            // A reconnecting IDE does not bring back a tab the owner hid.
+            let { id, opened } = tabs.ideConnect(rootPath);
+            if (!opened) continue;
             this.proxyManager.broadcastMonitor({
               jsonrpc: '2.0',
               method: 'patch',
-              params: { path: 'projects.opened', value: proj.id },
+              params: { path: 'projects.opened', value: id },
             });
           }
         }).catch(err => {

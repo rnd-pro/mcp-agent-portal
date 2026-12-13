@@ -4,6 +4,8 @@
  * @module api-routes-projects
  */
 import { getStateGraph } from '../state-graph.js';
+import { projectTabsFor } from '../project-tabs.js';
+import { projectTabSummary } from '../project-tab-summary.js';
 
 /**
  * Parse JSON body from request.
@@ -80,31 +82,69 @@ export function createProjectRoutes(deps = {}) {
       let sg = getGraph();
       json(res, {
         projects: sg.getProjectHistory(),
-        activeIds: sg.getActiveProjectIds(),
+        activeIds: projectTabsFor(sg).openIds(),
       });
     },
 
+    // Per-project counts for the tabs and the project list (running, decision, error, unseen).
+    'GET /api/projects/tabs/summary': (req, res) => {
+      json(res, { summary: projectTabSummary(getGraph()) });
+    },
+
+    // Show a tab: by registry id (the project list, a link) or by path (the folder picker registers it).
     'POST /api/projects/open': async (req, res) => {
       try {
-        let { name, path, color, cli } = await parseBody(req);
-        if (!path) return json(res, { error: 'Missing path' }, 400);
+        let { id, name, path, color, cli } = await parseBody(req);
         let sg = getGraph();
-        let result = sg.addProject({ name, path, color, cli }, 'http');
-
-        // Also mark as open tab
-        sg.setProjectOpen(result.id, true, 'http');
-        json(res, { ok: true, id: result.id });
+        if (!id) {
+          if (!path) return json(res, { error: 'Missing path' }, 400);
+          id = sg.addProject({ name, path, color, cli }, 'http').id;
+        }
+        if (!projectTabsFor(sg).open(id, { by: 'owner', source: 'http' })) return json(res, { error: 'Unknown project' }, 404);
+        json(res, { ok: true, id });
       } catch (err) {
         json(res, { error: err.message }, 400);
       }
     },
 
+    // Hide a tab; the project's runs, chats, sessions and history stay as they are.
     'POST /api/projects/close': async (req, res) => {
       try {
         let { id } = await parseBody(req);
         if (!id) return json(res, { error: 'Missing id' }, 400);
-        let sg = getGraph();
-        sg.setProjectOpen(id, false, 'http');
+        if (!projectTabsFor(getGraph()).hide(id, { by: 'owner', source: 'http' })) return json(res, { error: 'Unknown project' }, 404);
+        json(res, { ok: true });
+      } catch (err) {
+        json(res, { error: err.message }, 400);
+      }
+    },
+
+    'POST /api/projects/tab': async (req, res) => {
+      try {
+        let { id, pinned } = await parseBody(req);
+        if (!id || typeof pinned !== 'boolean') return json(res, { error: 'Missing id or pinned' }, 400);
+        if (!projectTabsFor(getGraph()).setPinned(id, pinned)) return json(res, { error: 'Unknown project' }, 404);
+        json(res, { ok: true });
+      } catch (err) {
+        json(res, { error: err.message }, 400);
+      }
+    },
+
+    'POST /api/projects/tabs/order': async (req, res) => {
+      try {
+        let { ids } = await parseBody(req);
+        if (!Array.isArray(ids)) return json(res, { error: 'Missing ids' }, 400);
+        json(res, { ok: true, ids: projectTabsFor(getGraph()).reorder(ids) });
+      } catch (err) {
+        json(res, { error: err.message }, 400);
+      }
+    },
+
+    'POST /api/projects/seen': async (req, res) => {
+      try {
+        let { id } = await parseBody(req);
+        if (!id) return json(res, { error: 'Missing id' }, 400);
+        if (!projectTabsFor(getGraph()).markSeen(id)) return json(res, { error: 'Unknown project' }, 404);
         json(res, { ok: true });
       } catch (err) {
         json(res, { error: err.message }, 400);

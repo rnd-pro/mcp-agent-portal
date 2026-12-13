@@ -7,6 +7,8 @@ import { registerService } from './local-gateway.js';
 import { MCPProxyManager } from '../proxy/mcp-proxy.js';
 import { createRoutes, dispatch } from './api-routes.js';
 import { createProjectRoutes } from './api-routes-projects.js';
+import { projectTabsFor } from '../project-tabs.js';
+import { getStateGraph as getPortalStateGraph } from '../state-graph.js';
 import { createRuntimeRoutes } from './api-routes-runtime.js';
 import { discoverOpenCodeModels } from '../adapters/index.js';
 import { createMcpHttpHandler } from '../proxy/mcp-http-handler.js';
@@ -292,6 +294,7 @@ export function startWebServer(projectRoot) {
   let requestGuard = createRequestGuard({ publicHost: serverDemoMode.enabled });
   let proxyManager = new MCPProxyManager(projectRoot);
   proxyManager.initStateSync();
+  projectTabsFor(getPortalStateGraph()).watchChildCards();
   let routes = createRoutes({
     proxyManager,
     projectRoot,
