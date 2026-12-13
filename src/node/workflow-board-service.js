@@ -10760,6 +10760,7 @@ export function createWorkflowBoardService(opts = {}) {
     getBoardProjection,
     getBoardProjectionWithRuntime,
     getWorkflowCardDetail,
+    getRunsForCard,
     cardWaiting,
     waitForCardSettlement,
     requestTransition,

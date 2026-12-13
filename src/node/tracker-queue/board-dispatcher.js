@@ -281,10 +281,14 @@ export function createBoardDispatcher(options) {
       let published = publication?.commit
         ? `; commit ${publication.commit.slice(0, 12)} on ${publication.branch}${publication.baseRef ? `, merged into ${publication.baseRef}` : ''}`
         : '';
+      // The answer stays in the Portal chat of the card's last completed execution (P6).
+      let answerChatId = service.getRunsForCard(card.id)
+        .filter(run => run.status === 'completed' && run.routing?.stage === 'execute' && run.chatId)
+        .at(-1)?.chatId ?? card.entityRefs?.chatId ?? null;
       return {
         state: failed ? 'failed' : 'done',
         revision: card.metadata?.tracker?.revision ?? null,
-        output: `Board ${board.id}, card ${card.id} (${column.title ?? column.id})${published}`,
+        output: `Board ${board.id}, card ${card.id} (${column.title ?? column.id})${published}${answerChatId ? `; answer in chat ${answerChatId}` : ''}`,
         ...(failed && detail ? { notification: `Failed: ${detail}` } : {}),
       };
     },
