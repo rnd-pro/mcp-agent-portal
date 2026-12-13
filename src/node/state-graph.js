@@ -28,6 +28,7 @@ import {
 import { resolveChatCreationAgent } from '../iso/chat-orchestration.js';
 import { isProcessAlive } from './ops/process.js';
 import { portalStateDir } from './ops/portal-paths.js';
+import { conversationMessageCount, lastConversationMessage, storeChatEvent } from './chat-events/chat-event.js';
 
 // ── Paths ────────────────────────────────────────────────
 const STATE_DIR = portalStateDir();
@@ -960,8 +961,8 @@ export class StateGraph extends EventEmitter {
               agentIcon: data.agentIcon || null,
               agentColor: data.agentColor || null,
               origin: normalizeChatOrigin(data.origin),
-              messageCount: data.messages?.length || 0,
-              lastMessage: data.messages?.length ? (data.messages[data.messages.length - 1].text || '').slice(0, 80) : '',
+              messageCount: conversationMessageCount(data.messages),
+              lastMessage: (lastConversationMessage(data.messages)?.text || '').slice(0, 80),
               updatedAt: data.updatedAt || 0,
               createdAt: data.createdAt || 0,
               pendingTaskId: data.pendingTaskId || null,
@@ -989,8 +990,9 @@ export class StateGraph extends EventEmitter {
 
   _chatMetadata(chat = {}, fallback = {}) {
     let messages = Array.isArray(chat.messages) ? chat.messages : [];
-    let lastMessage = messages.length
-      ? String(messages[messages.length - 1].text || '').slice(0, 80)
+    let lastText = lastConversationMessage(messages);
+    let lastMessage = lastText
+      ? String(lastText.text || '').slice(0, 80)
       : fallback.lastMessage || '';
     return {
       name: chat.name ?? fallback.name ?? 'Untitled',
@@ -1008,7 +1010,7 @@ export class StateGraph extends EventEmitter {
       agentIcon: metadataValue(chat.agentIcon, fallback.agentIcon),
       agentColor: metadataValue(chat.agentColor, fallback.agentColor),
       origin: normalizeChatOrigin(chat.origin ?? fallback.origin),
-      messageCount: messages.length || fallback.messageCount || 0,
+      messageCount: messages.length ? conversationMessageCount(messages) : fallback.messageCount || 0,
       lastMessage,
       updatedAt: chat.updatedAt ?? fallback.updatedAt ?? 0,
       createdAt: chat.createdAt ?? fallback.createdAt ?? 0,
@@ -1337,6 +1339,29 @@ export class StateGraph extends EventEmitter {
       path: `chats/${chatId}`,
       value: this._chatMetadata(chat, this.get(`chats/${chatId}`) || {}),
     }], 'chat');
+  }
+
+  /**
+   * Append a chat event once per idempotency key, with the chat's next sequence number
+   * (src/node/chat-events/chat-event.js). With `upsert`, a stored event of the same key is updated in place.
+   * @param {string} chatId
+   * @param {import('./chat-events/chat-event.js').ChatEventInput} event
+   * @param {{upsert?: boolean}} [options]
+   * @returns {object|null} the stored event, or null when the chat is unknown or nothing changed
+   */
+  appendChatEvent(chatId, event, options = {}) {
+    let chat = this.getChat(chatId);
+    if (!chat) return null;
+    let stored = storeChatEvent(chat, event, options);
+    if (!stored) return null;
+    chat.updatedAt = Date.now();
+    this._queueChatWrite(chatId, chat);
+    this.commit([{
+      op: 'merge',
+      path: `chats/${chatId}`,
+      value: this._chatMetadata(chat, this.get(`chats/${chatId}`) || {}),
+    }], 'chat-event');
+    return stored.message;
   }
 
   appendChatProjectTransactions(chatId, transactions) {

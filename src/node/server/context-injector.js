@@ -1,19 +1,17 @@
-import fs from 'node:fs';
-import path from 'node:path';
-import os from 'node:os';
+import { teamInstructions } from '../../../packages/agent-pool-mcp/src/runner/team-instructions.js';
 
 /**
- * Reads the global team rules to be injected into internal agent prompts.
- * @returns {string} The global rules, or empty string if none exist.
+ * The local team rules of direct adapters without a system channel (kimi, codex, antigravity), marked as a
+ * local fallback as on the Agent Pool path (team-instructions.js): durable instructions belong in Team
+ * Memory. The Claude adapter passes them through its system channel instead.
+ * @returns {string} The marked rules, or empty string if none exist.
  */
 export function getGlobalTeamRules() {
-  try {
-    const configDir = process.env.PORTAL_CONFIG_DIR || path.join(os.homedir(), '.agent-portal');
-    const teamRulesPath = path.join(configDir, 'context', 'team', 'team-rules.md');
-    
-    if (!fs.existsSync(teamRulesPath)) return '';
-    return fs.readFileSync(teamRulesPath, 'utf-8').trim();
-  } catch {
-    return '';
-  }
+  let { text, source } = teamInstructions(null);
+  if (source !== 'local-fallback') return '';
+  return text
+    .split('\n')
+    .filter(line => line !== '[GLOBAL TEAM CONTEXT AND RULES]' && line !== '[/GLOBAL TEAM CONTEXT AND RULES]')
+    .join('\n')
+    .trim();
 }

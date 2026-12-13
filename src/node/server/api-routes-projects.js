@@ -4,6 +4,8 @@
  * @module api-routes-projects
  */
 import { getStateGraph } from '../state-graph.js';
+import { mergeClientChatMessages } from '../chat-events/chat-event.js';
+import { chatSettingsEvent } from '../chat-events/config-events.js';
 import { projectTabsFor } from '../project-tabs.js';
 import { projectTabSummary } from '../project-tab-summary.js';
 
@@ -513,7 +515,9 @@ export function createProjectRoutes(deps = {}) {
           return !t.startsWith('⏳') && !t.startsWith('✅') && !t.startsWith('⚠️') && t !== 'Processing...';
         });
         let sg = getGraph();
-        sg.replaceChatMessages(chatId, cleaned);
+        let stored = sg.getChat(chatId);
+        // Server-written events and run messages the client's list does not know survive (chat-event.js).
+        if (stored) sg.replaceChatMessages(chatId, mergeClientChatMessages(stored.messages, cleaned));
         broadcastChatUpdate(chatId);
         json(res, { ok: true });
       } catch (err) {
@@ -526,7 +530,10 @@ export function createProjectRoutes(deps = {}) {
         let { id, ...updates } = await parseBody(req);
         if (!id) return json(res, { error: 'Missing id' }, 400);
         let sg = getGraph();
+        let previous = sg.get(`chats/${id}`) || null;
         sg.updateChat(id, updates, 'http');
+        let settingsEvent = previous ? chatSettingsEvent(previous, updates, { chatId: id }) : null;
+        if (settingsEvent) sg.appendChatEvent(id, settingsEvent);
         broadcastChatUpdate(id);
         json(res, { ok: true });
       } catch (err) {

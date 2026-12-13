@@ -16,6 +16,7 @@ import fsp from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { resolveChatCreationAgent } from '../iso/chat-orchestration.js';
+import { lastConversationMessage } from './chat-events/chat-event.js';
 import { withFileLockSync, writeJsonAtomic } from './ops/file-lock.js';
 import { portalConfigPath, portalStatePath } from './ops/portal-paths.js';
 
@@ -331,7 +332,7 @@ export function listChats() {
         adapter: data.adapter || 'pool',
         origin: normalizeChatOrigin(data.origin),
         model: data.model || null,
-        lastMessage: data.messages?.length ? data.messages[data.messages.length - 1].text?.slice(0, 80) : '',
+        lastMessage: lastConversationMessage(data.messages)?.text?.slice(0, 80) ?? '',
         messageCount: data.messages?.length || 0,
         updatedAt: data.updatedAt || 0,
       });
@@ -347,7 +348,7 @@ export function listChats() {
       adapter: data.adapter || 'pool',
       origin: normalizeChatOrigin(data.origin),
       model: data.model || null,
-      lastMessage: data.messages?.length ? data.messages[data.messages.length - 1].text?.slice(0, 80) : '',
+      lastMessage: lastConversationMessage(data.messages)?.text?.slice(0, 80) ?? '',
       messageCount: data.messages?.length || 0,
       updatedAt: data.updatedAt || 0,
     });

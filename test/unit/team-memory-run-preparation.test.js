@@ -423,6 +423,28 @@ describe('run preparation from Team Memory', () => {
     ]);
     assert.equal(typeof run.preparation.cost.tokens, 'number');
     assert.equal(run.preparation.cost.driveRequests, run.preparation.cost.revisionChecks + run.preparation.cost.exports);
+
+    // The chat history shows what was prepared, as configuration, by name and revision only.
+    let events = sg.getChat(chat.id).messages.filter(message => message.role === 'event');
+    assert.deepEqual(events.map(event => event.type), [
+      'run_preparation',
+      'route_requested',
+      'run_preparation',
+      'route_requested',
+      'session_resumed',
+    ]);
+    assert.ok(events.every(event => event.class === 'config'), 'preparation is configuration, never observed');
+    let prepared = events.find(event => event.type === 'run_preparation');
+    assert.equal(prepared.details.role, 'orchestrator');
+    assert.equal(prepared.details.instructionSource, 'team-memory');
+    assert.ok(prepared.details.revisions.some(label => label.startsWith(`${PATHS.orchestrator}@`)));
+    assert.deepEqual(events[2].details.triggers, ['resume']);
+    let stored = JSON.stringify(events);
+    for (let injected of [intake.args.run_context, intake.args.team_instructions, intake.args.system_prompt]) {
+      for (let line of injected.split('\n').filter(text => text.trim().length > 20)) {
+        assert.equal(stored.includes(line.trim()), false, `no injected text: ${line.slice(0, 40)}`);
+      }
+    }
   });
 
   // A resumed session is not served its first instructions: the Claude runner launches it with the

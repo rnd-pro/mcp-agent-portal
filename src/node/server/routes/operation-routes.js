@@ -9,6 +9,7 @@ import { resolveProjectDir } from '../../git-working-changes.js';
 import { resolveProjectScopedToolParams } from '../../project-graph/project-scoped-args.js';
 import { getStateGraph } from '../../state-graph.js';
 import { json, parseBody } from './http.js';
+import { appendDirectRunEvents } from '../../chat-events/direct-run.js';
 
 let __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -131,7 +132,7 @@ export function createOperationRoutes(ctx) {
 
     'POST /api/adapter/run': async (req, res) => {
       try {
-        let { type, prompt, cwd, model, timeout, reasoningEffort, serviceTier } = await parseBody(req, 10 * 1024 * 1024);
+        let { type, prompt, cwd, model, timeout, reasoningEffort, serviceTier, chatId } = await parseBody(req, 10 * 1024 * 1024);
         if (!type || !prompt) {
           json(res, { error: 'Missing type or prompt' }, 400);
           return;
@@ -170,7 +171,19 @@ export function createOperationRoutes(ctx) {
           return;
         }
         try {
-          let result = await adapter.run({ prompt, cwd, model, timeout, reasoningEffort, serviceTier });
+          let startedAt = Date.now();
+          let { runEvents, ...result } = await adapter.run({ prompt, cwd, model, timeout, reasoningEffort, serviceTier }) ?? {};
+          // The run's configuration and observed events go into the chat history when the caller names it.
+          if (chatId) {
+            appendDirectRunEvents(proxyManager.stateGraph ?? getStateGraph(), chatId, {
+              type,
+              runEvents: runEvents ?? [],
+              routing: result.routing ?? null,
+              model: model ?? null,
+              reasoningEffort: reasoningEffort ?? null,
+              startedAt,
+            });
+          }
           json(res, result);
         } finally {
           proxyManager.adapterPool.release(adapter);

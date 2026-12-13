@@ -5,13 +5,22 @@ import {
   extractPortalProjectTransactions,
 } from '../project-transactions.js';
 import { normalizeWorkflowUsage } from '../../iso/workflow-board.js';
+import { compactRedacted, redactPayload, redactText } from '../chat-events/redaction.js';
+import { applyRunEvent } from '../chat-events/run-events.js';
+import { waitEndedEvent } from '../chat-events/run-waits.js';
+import { delegationEvent } from '../chat-events/config-events.js';
+import {
+  cancelledEvent,
+  closeCancelledMessages,
+  markStoppedRun,
+  mergeRunToolMessages,
+} from '../chat-events/run-result.js';
+
+export { formatProviderFallbackMessage } from '../chat-events/run-events.js';
 
 const TERMINAL_TYPES = new Set(['done', 'error', 'cancelled', 'lost']);
 const TASK_EVENT_CACHE_LIMIT = 200;
-const LOCAL_PATH_RE = /\/Users\/[^\s`'")\]}]+/g;
-const BEARER_RE = /\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi;
-const SECRET_FIELD_RE = /\b(authorization|cookie|password|secret|session[_ -]?id|token|api[_ -]?key)\b\s*[:=]\s*([^\s,;)}\]]+)/gi;
-const SECRET_WORD_RE = /\b(?:secret|session|token|api[_-]?key)[A-Za-z0-9_-]*\b/gi;
+const ROUTE_EVENT_TYPES = new Set(['route_refused', 'route_violation']);
 
 export function isTerminalTaskNotificationType(type) {
   return TERMINAL_TYPES.has(type);
@@ -84,19 +93,6 @@ export function extractFinalAgentResponse(text = '') {
   return stripProgressPreface(body);
 }
 
-function formatProviderProfile(profile = {}) {
-  let provider = profile.provider || 'provider';
-  let model = profile.model || 'default';
-  return `${provider}/${model}`;
-}
-
-export function formatProviderFallbackMessage(event = {}) {
-  let from = formatProviderProfile(event.from);
-  let to = formatProviderProfile(event.to);
-  let suffix = event.reason ? ` Reason: ${event.reason}` : '';
-  return `Provider fallback: ${from} -> ${to}.${suffix}`;
-}
-
 function eventTimestamp(event = {}) {
   return event.ts ?? event.timestamp ?? event.time ?? event.createdAt ?? Date.now();
 }
@@ -111,32 +107,6 @@ function scheduleUnrefTimer(callback, delayMs) {
   let timer = setTimeout(callback, delayMs);
   timer.unref?.();
   return timer;
-}
-
-function compactResultSummary(value, limit = 220) {
-  let text = typeof value === 'string' ? value : JSON.stringify(value ?? '');
-  text = String(text || '')
-    .replace(LOCAL_PATH_RE, '[local-path]')
-    .replace(BEARER_RE, 'Bearer [redacted]')
-    .replace(SECRET_FIELD_RE, '$1: [redacted]')
-    .replace(SECRET_WORD_RE, '[redacted]')
-    .replace(/\s+/g, ' ')
-    .trim();
-  return text.length > limit ? `${text.slice(0, limit - 3)}...` : text;
-}
-
-function summarizeToolResult(result) {
-  if (result === undefined || result === null) return null;
-  let value = typeof result === 'object'
-    ? result.output ?? result.result ?? result.status ?? result
-    : result;
-  return compactResultSummary(value);
-}
-
-function missingToolResultReason(result) {
-  if (result === undefined || result === null) return 'not_reported_by_runner';
-  let value = typeof result === 'object' ? result.output ?? result.result ?? result.status : result;
-  return String(value ?? '').trim() ? null : 'empty_result';
 }
 
 /** Routes task notifications from child servers to WebSocket subscribers. */
@@ -217,9 +187,13 @@ export class TaskRouter {
 
     let sg = this._getStateGraph();
     let meta = data?.meta;
+    // Agent Pool numbers a task's events: one seen before (a replay of cached notifications, a reconnect) is
+    // neither cached nor written to the chat again.
+    let replayed = type === 'event' && Number.isFinite(data?.seq)
+      && Number(sg.get(`tasks/${taskId}`)?.lastSeq) >= data.seq;
 
     // Cache ALL events in StateGraph for delta sync and recovery
-    if (type === 'event' && data) {
+    if (type === 'event' && data && !replayed) {
       try {
         // Compact event summary for a bounded task event tail.
         let summary = {
@@ -241,6 +215,7 @@ export class TaskRouter {
         if (data.toolCall?.id && summary.id === undefined) summary.id = data.toolCall.id;
         if (data.tool_call?.id && summary.id === undefined) summary.id = data.tool_call.id;
         if (data.part?.id && summary.id === undefined) summary.id = data.part.id;
+        if (Number.isFinite(data.seq)) summary.seq = data.seq;
         if (data.role) summary.role = data.role;
         let name = data.name
           ?? data.tool_name
@@ -251,7 +226,7 @@ export class TaskRouter {
           ?? data.part?.tool;
         if (name) summary.name = name;
         if (data.content && typeof data.content === 'string') {
-          summary.content = data.content;
+          summary.content = compactRedacted(data.content);
         }
         let args = data.arguments
           ?? data.parameters
@@ -260,9 +235,20 @@ export class TaskRouter {
           ?? data.tool_call?.arguments
           ?? data.part?.parameters
           ?? data.part?.state?.input;
-        if (args) summary.arguments = args;
-        if (data.output) summary.output = data.output;
+        if (args) summary.arguments = redactPayload(args);
+        if (data.output) summary.output = compactRedacted(data.output);
         if (data.status) summary.status = data.status;
+        if (ROUTE_EVENT_TYPES.has(data.type)) {
+          copyDefined(summary, data, [
+            'reason',
+            'requested',
+            'actual',
+            'stopped',
+            'failed',
+            'attempt',
+          ]);
+          if (data.message) summary.message = compactRedacted(data.message);
+        }
         if (data.type === 'provider_fallback') {
           if (data.from) summary.from = data.from;
           if (data.to) summary.to = data.to;
@@ -279,6 +265,7 @@ export class TaskRouter {
           events: [...events, summary].slice(-TASK_EVENT_CACHE_LIMIT),
           eventCount,
           lastEventAt: summary.ts,
+          ...(Number.isFinite(data.seq) ? { lastSeq: data.seq } : {}),
         }, 'task-event');
       } catch (err) {
         // Non-critical: event caching failure shouldn't break routing
@@ -312,7 +299,7 @@ export class TaskRouter {
     // ── Phase 1: Atomically update chat.messages[] on server ──
     let metaDelta = null;
     if (type === 'event' && data && chatId) {
-      metaDelta = this._appendEventToChat(chatId, taskId, data);
+      metaDelta = replayed ? this._metaDelta(chatId, taskId) : this._appendEventToChat(chatId, taskId, data);
     }
 
     let clients = chatWsServer ? chatWsServer.chatSubscriptions.get(taskId) : null;
@@ -328,7 +315,7 @@ export class TaskRouter {
       if (isTerminalTaskNotificationType(type)) {
         if (chatId) {
           if (chatWsServer) chatWsServer.taskChatMap.delete(taskId);
-          this._streamState.delete(taskId);
+          this._endStreamState(chatId, taskId);
           if (type === 'cancelled') {
             this._finalizeCancelledTask(chatId, taskId, chatWsServer);
             return;
@@ -351,13 +338,13 @@ export class TaskRouter {
     if (isTerminalTaskNotificationType(type)) {
       if (type === 'cancelled') {
         if (chatId) chatWsServer.taskChatMap.delete(taskId);
-        this._streamState.delete(taskId);
+        this._endStreamState(chatId, taskId);
         this._finalizeCancelledTask(chatId, taskId, chatWsServer);
         return;
       }
 
       // Clean up streaming state
-      this._streamState.delete(taskId);
+      this._endStreamState(chatId, taskId);
 
       let method = type === 'done' ? 'chat.done' : 'chat.error';
       fetchTaskResult(this.mcpProxy, taskId).then(result => {
@@ -395,9 +382,24 @@ export class TaskRouter {
   }
 
   /**
-   * Atomically append a streaming event to chat.messages[] in StateGraph.
-   * Returns a meta-delta object for WS broadcast (lightweight, no content).
-   * 
+   * Forget a task's stream state at its end; a wait still open is closed in the chat.
+   * @param {string|null} chatId
+   * @param {string} taskId
+   */
+  _endStreamState(chatId, taskId) {
+    let state = this._streamState.get(taskId);
+    this._streamState.delete(taskId);
+    if (!state?.wait || !chatId) return;
+    let { event, upsert } = waitEndedEvent(taskId, state, {
+      chatId,
+    });
+    this._getStateGraph().appendChatEvent(chatId, event, { upsert });
+  }
+
+  /**
+   * Apply a streaming event to the chat on the server (src/node/chat-events/run-events.js) and return a
+   * meta-delta for the WebSocket broadcast (lightweight, no content).
+   *
    * @param {string} chatId
    * @param {string} taskId
    * @param {object} data - Raw event from agent-pool
@@ -410,104 +412,35 @@ export class TaskRouter {
 
     let msgs = chat.messages || [];
     let state = this._streamState.get(taskId) || { phase: 'thinking' };
-    let changed = false;
-
-    switch (data.type) {
-      case 'message': {
-        if (data.role === 'system') {
-          // System status — update thinking indicator status
-          state.phase = 'thinking';
-          state.thinkingStatus = data.content ?? '';
-          // Don't persist transient system messages to chat.messages
-        } else if (data.role === 'assistant') {
-          let text = data.content ?? data.text ?? '';
-          if (!text) break;
-          state.phase = 'responding';
-
-          // Find or create the streaming agent message
-          let lastIdx = msgs.length - 1;
-          let last = lastIdx >= 0 ? msgs[lastIdx] : null;
-          if (last && last.role === 'agent' && last.streaming) {
-            // Replace content from cumulative CLI delivery.
-            msgs[lastIdx] = { ...last, text, taskId };
-          } else {
-            msgs.push({ role: 'agent', text, taskId, streaming: true });
-          }
-          changed = true;
-        }
-        break;
-      }
-
-      case 'tool_use': {
-        let toolName = data.name ?? data.tool_name ?? data.toolCall?.name ?? data.tool_call?.name ?? data.function?.name ?? data.part?.name ?? data.part?.tool ?? 'unknown';
-        let input = data.parameters ?? data.arguments ?? data.toolCall?.arguments ?? data.tool_call?.arguments ?? data.part?.parameters ?? data.part?.state?.input ?? {};
-        
-        state.phase = 'tool';
-        state.lastToolName = toolName;
-
-        msgs.push({
-          role: 'tool',
-          taskId,
-          name: toolName,
-          input,
-          result: null,
-          resultSummary: null,
-          resultUnavailableReason: 'running',
-          streaming: true,
-        });
-        changed = true;
-        break;
-      }
-
-      case 'tool_result': {
-        let result = data.output ?? data.status ?? '';
-        state.phase = 'responding';
-
-        // Find the last streaming tool and close it
-        for (let i = msgs.length - 1; i >= 0; i--) {
-          if (msgs[i].role === 'tool' && msgs[i].streaming) {
-            msgs[i] = {
-              ...msgs[i],
-              result,
-              resultSummary: summarizeToolResult(result),
-              resultUnavailableReason: missingToolResultReason(result),
-              streaming: false,
-            };
-            changed = true;
-            break;
-          }
-        }
-        break;
-      }
-
-      case 'error': {
-        let errText = data.message ?? data.error ?? JSON.stringify(data);
-        msgs.push({ role: 'system', text: `Error: ${errText}` });
-        changed = true;
-        break;
-      }
-
-      case 'provider_fallback': {
-        let text = formatProviderFallbackMessage(data);
-        state.phase = 'thinking';
-        state.thinkingStatus = text;
-        msgs.push({ role: 'system', text });
-        changed = true;
-        break;
-      }
-    }
-
+    let change = applyRunEvent(msgs, taskId, data, state, {
+      agent: chat.agent ?? null,
+      chatId,
+    });
     this._streamState.set(taskId, state);
 
-    if (changed) {
+    if (change.changed) {
       sg.replaceChatMessages(chatId, msgs);
     }
+    for (let { event, upsert } of change.events) {
+      sg.appendChatEvent(chatId, event, { upsert });
+    }
+    return this._metaDelta(chatId, taskId);
+  }
 
+  /**
+   * @param {string} chatId
+   * @param {string} taskId
+   */
+  _metaDelta(chatId, taskId) {
+    let state = this._streamState.get(taskId) || { phase: 'thinking' };
+    let messageCount = this._getStateGraph().get(`chats/${chatId}`)?.messageCount
+      ?? this._getStateGraph().getChat(chatId)?.messages?.length
+      ?? 0;
     return {
       chatId,
       taskId,
       phase: state.phase,
-      messageCount: msgs.length,
+      messageCount,
       lastToolName: state.lastToolName ?? null,
       thinkingStatus: state.thinkingStatus ?? null,
     };
@@ -573,13 +506,15 @@ export class TaskRouter {
     let sg = this._getStateGraph();
     let chat = sg.getChat(chatId);
     if (chat) {
-      let msgs = (chat.messages || []).map((message) => (
-        message.streaming ? { ...message, streaming: false } : message
-      ));
-      sg.replaceChatMessages(chatId, msgs);
+      sg.replaceChatMessages(chatId, closeCancelledMessages(chat.messages || [], taskId));
+      sg.appendChatEvent(chatId, cancelledEvent(taskId, {
+        chatId,
+        agent: chat.agent ?? null,
+      }));
     }
     sg.updateChatTask(chatId, null, { expectedTaskId: taskId });
     sg.updateChat(chatId, { lastTaskStatus: 'cancelled' });
+    if (chat) this._updateDelegationLink(chat, 'cancelled');
     this.mcpProxy.broadcastMonitor?.({ jsonrpc: '2.0', method: 'patch', params: { path: 'chats.updated', value: chatId } });
   }
 
@@ -607,32 +542,7 @@ export class TaskRouter {
       && !(m.role === 'thinking' && !m.done)
     );
 
-    // Remove old streaming tool blocks from UI
-    msgs = msgs.filter(m => !(m.role === 'tool' && m.streaming));
-
-    if (parsedResult?.toolCalls?.length > 0) {
-      let toolMessages = [];
-      for (let i = 0; i < parsedResult.toolCalls.length; i++) {
-        let call = parsedResult.toolCalls[i];
-        let tRes = parsedResult.toolResults?.[i];
-        toolMessages.push({
-          role: 'tool',
-          taskId,
-          name: call.name,
-          input: call.args,
-          result: tRes ? (tRes.output ?? tRes.status) : null,
-          resultSummary: summarizeToolResult(tRes),
-          resultUnavailableReason: missingToolResultReason(tRes),
-          streaming: false,
-        });
-      }
-      let lastStreamingAgentIndex = msgs.findLastIndex(m => m.role === 'agent' && m.streaming);
-      if (lastStreamingAgentIndex >= 0) {
-        msgs.splice(lastStreamingAgentIndex, 0, ...toolMessages);
-      } else {
-        msgs.push(...toolMessages);
-      }
-    }
+    msgs = mergeRunToolMessages(msgs, taskId, parsedResult);
 
     let meta = {};
     if (text) {
@@ -647,7 +557,7 @@ export class TaskRouter {
           streaming: false,
         };
       } else if (!lastAgent || !lastAgent.streaming) {
-        msgs.push({ role: 'agent', text: body, taskId, streaming: false });
+        msgs.push({ role: 'agent', text: body, taskId, streaming: false, ts: Date.now() });
       } else {
         lastAgent.text = body || lastAgent.text;
         lastAgent.taskId = taskId;
@@ -713,6 +623,15 @@ export class TaskRouter {
       } catch { /* best effort */ }
     }
 
+    // The models the run reported (observed), beside the route's model (requested), for the summary chips.
+    let observed = parsedResult?.stats?.observed ?? null;
+    let effectiveModel = observed?.mainModels?.at?.(-1) ?? observed?.initModel ?? null;
+    if (effectiveModel) meta.model = effectiveModel;
+    if (routeCheck?.requested) meta.requestedModel = routeCheck.requested;
+    if (meta.errors) meta.errors = redactText(meta.errors);
+    let stopped = markStoppedRun(msgs, taskId, parsedResult);
+    if (stopped) meta.stopped = parsedResult.routeViolation.reason ?? 'route_violation';
+
     let elapsedSec = startedAt ? Math.round((Date.now() - startedAt) / 1000) : 0;
     let thinkingIndex = msgs.findLastIndex(m => m.role === 'thinking' && m.taskId === taskId && m.done);
     let thinkingMessage = {
@@ -720,7 +639,8 @@ export class TaskRouter {
       taskId,
       elapsed: elapsedSec,
       done: true,
-      meta: Object.keys(meta).length > 0 ? meta : null
+      meta: Object.keys(meta).length > 0 ? meta : null,
+      ts: Date.now(),
     };
     if (thinkingIndex >= 0) {
       msgs[thinkingIndex] = thinkingMessage;
@@ -737,13 +657,32 @@ export class TaskRouter {
     
 
     let lastTaskStatus = 'done';
-    if (meta.exitCode !== undefined && meta.exitCode !== 0) {
+    if (stopped || (meta.exitCode !== undefined && meta.exitCode !== 0)) {
       lastTaskStatus = 'error';
     }
     sg.updateChat(chatId, { lastTaskStatus });
+    this._updateDelegationLink(chat, lastTaskStatus);
 
 
     this.mcpProxy.broadcastMonitor({ jsonrpc: '2.0', method: 'patch', params: { path: 'chats.updated', value: chatId } });
+  }
+
+  /**
+   * The parent chat's link to this child chat takes the child's run status.
+   * @param {object} chat
+   * @param {string} status
+   */
+  _updateDelegationLink(chat, status) {
+    if (!chat?.parentChatId) return;
+    let sg = this._getStateGraph();
+    let event = delegationEvent({
+      id: chat.id,
+      name: chat.name,
+      agent: chat.agent ?? null,
+      parentChatId: chat.parentChatId,
+    }, status);
+    let linked = sg.getChat(chat.parentChatId)?.messages?.some(message => message?.role === 'event' && message.key === event.key);
+    if (linked) sg.appendChatEvent(chat.parentChatId, event, { upsert: true });
   }
 
   _persistProjectTransactions(chat, taskId, text, parsedResult) {

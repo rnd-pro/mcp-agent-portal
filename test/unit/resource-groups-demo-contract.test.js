@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { applyRunEvent } from '../../src/node/chat-events/run-events.js';
 
 let ROOT = path.resolve(fileURLToPath(import.meta.url), '../../..');
 
@@ -159,8 +160,20 @@ describe('resource groups demo contract', () => {
     assert.ok(serverSource.includes("type: 'provider_fallback'"), 'agent-pool must emit a dedicated provider fallback event');
     assert.ok(serverSource.includes('pushTaskEvent(taskId'), 'provider fallback events must be visible to portal subscribers');
     assert.ok(serverSource.includes('routedProfiles.length > 1'), 'fallback must require multiple routed resource group profiles (disabled providers dropped)');
-    assert.ok(routerSource.includes("case 'provider_fallback':"), 'portal task router must render provider fallback events');
-    assert.ok(routerSource.includes("msgs.push({ role: 'system', text });"), 'fallback events must persist in chat messages');
+    assert.ok(routerSource.includes('applyRunEvent('), 'portal task router must apply pool run events to the chat');
+    let fallbackMessages = [];
+    let fallbackChange = applyRunEvent(fallbackMessages, 'task-fallback', {
+      type: 'provider_fallback',
+      from: {
+        provider: 'codex',
+      },
+      to: {
+        provider: 'opencode',
+      },
+      reason: 'rate limited',
+    }, {});
+    assert.equal(fallbackChange.changed, true, 'portal must render provider fallback events');
+    assert.equal(fallbackMessages[0]?.role, 'system', 'fallback events must persist in chat messages');
     assert.ok(serverSource.includes('function handleDeleteGroup'), 'agent-pool must expose a group deletion handler');
     assert.ok(serverSource.includes('deleteGroup(cwd, args.name)'), 'group deletion handler must use the durable group store');
     assert.ok(toolDefinitionsSource.includes("name: 'delete_group'"), 'agent-pool tool definitions must publish delete_group');

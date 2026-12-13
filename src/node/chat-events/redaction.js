@@ -1,0 +1,85 @@
+// Redaction of run data before the Portal stores or sends it: chat events, tool cards, the task event tail and
+// chat notifications. Local paths, bearer tokens, credential fields and credential names with a value fused on,
+// key-like strings and e-mail addresses are replaced. The patterns were the task router's tool-result summary rules.
+
+const LOCAL_PATH_RE = /(?:\/Users|\/home|\/root)\/[^\s`'")\]}]+|~\/[^\s`'")\]}]+/g;
+const BEARER_RE = /\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi;
+const SECRET_FIELD_RE = /\b(authorization|cookie|password|secret|session[_ -]?id|token|api[_ -]?key)\b\s*[:=]\s*([^\s,;)}\]]+)/gi;
+// A credential name with its value fused on (`session_9f2c1a7b`, `tokenAbC123`, `secret-42ab`): four or more
+// further characters, one of them a digit. Plain words ("session", "tokens", "token budget") stay readable;
+// a value given as `name: value` is caught by SECRET_FIELD_RE.
+const SECRET_WORD_RE = /\b(?:secret|session|token|api[_-]?key)(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9_-]{4,}\b/gi;
+const KEY_PREFIX_RE = /\b(?:sk|pk|rk)-[A-Za-z0-9_-]{16,}|\bgh[pousr]_[A-Za-z0-9]{20,}|\bxox[abprs]-[A-Za-z0-9-]{10,}|\bAKIA[0-9A-Z]{16}\b|\bAIza[0-9A-Za-z_-]{30,}/g;
+const LONG_TOKEN_RE = /[A-Za-z0-9+/_=-]{40,}/g;
+const EMAIL_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
+const SECRET_KEY_NAME_RE = /^(?:authorization|cookie|password|secret|session[_ -]?id|token|api[_ -]?key|access[_ -]?token|refresh[_ -]?token|client[_ -]?secret)$/i;
+
+export const EVENT_BODY_LIMIT = 2048;
+export const EVENT_SUMMARY_LIMIT = 220;
+
+/**
+ * A long run of mixed-case letters and digits reads as a key; hex digests and plain words do not.
+ * @param {string} token
+ */
+function keyLike(token) {
+  return /[a-z]/.test(token) && /[A-Z]/.test(token) && /[0-9]/.test(token);
+}
+
+/**
+ * @param {unknown} value
+ * @returns {string}
+ */
+export function redactText(value) {
+  let text = typeof value === 'string' ? value : value == null ? '' : String(value);
+  return text
+    .replace(LOCAL_PATH_RE, '[local-path]')
+    .replace(EMAIL_RE, '[email]')
+    .replace(BEARER_RE, 'Bearer [redacted]')
+    .replace(KEY_PREFIX_RE, '[redacted-key]')
+    .replace(LONG_TOKEN_RE, token => keyLike(token) ? '[redacted-key]' : token)
+    .replace(SECRET_FIELD_RE, '$1: [redacted]')
+    .replace(SECRET_WORD_RE, '[redacted]');
+}
+
+/**
+ * One redacted line, capped.
+ * @param {unknown} value a string, or any value shown as JSON
+ * @param {number} [limit]
+ * @returns {string}
+ */
+export function compactRedacted(value, limit = EVENT_SUMMARY_LIMIT) {
+  let text = typeof value === 'string' ? value : JSON.stringify(value ?? '');
+  text = redactText(String(text || '')).replace(/\s+/g, ' ').trim();
+  return text.length > limit ? `${text.slice(0, limit - 3)}...` : text;
+}
+
+/**
+ * @param {unknown} value
+ * @returns {unknown}
+ */
+function redactDeep(value) {
+  if (typeof value === 'string') return redactText(value);
+  if (Array.isArray(value)) return value.map(redactDeep);
+  if (value && typeof value === 'object') {
+    return Object.fromEntries(Object.entries(value).map(([key, item]) => [
+      key,
+      SECRET_KEY_NAME_RE.test(key) ? '[redacted]' : redactDeep(item),
+    ]));
+  }
+  return value;
+}
+
+/**
+ * A redacted copy of a tool payload, capped: a value whose redacted JSON exceeds the limit becomes a
+ * truncated string of it.
+ * @param {unknown} value
+ * @param {number} [limit]
+ * @returns {unknown}
+ */
+export function redactPayload(value, limit = EVENT_BODY_LIMIT) {
+  if (value === undefined || value === null) return value;
+  let redacted = redactDeep(value);
+  let text = typeof redacted === 'string' ? redacted : JSON.stringify(redacted);
+  if (text.length <= limit) return redacted;
+  return `${text.slice(0, limit - 3)}...`;
+}

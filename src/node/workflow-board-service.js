@@ -105,6 +105,7 @@ import { cardUsageShares } from '../iso/workflow-card-facts.js';
 import { auditCloseFailure, auditHolds } from './owner-controls/independent-audit.js';
 import { handoffPromptBlock } from './owner-controls/handoff.js';
 import { projectTabsFor } from './project-tabs.js';
+import { lastConversationMessage } from './chat-events/chat-event.js';
 
 const WORKFLOW_SOURCE = 'workflow-board';
 // Card metadata the worktree lifecycle alone writes (provision/commit/merge/cleanup). createOrUpdateCard
@@ -9059,7 +9060,7 @@ export function createWorkflowBoardService(opts = {}) {
       projectSession: projectSession?.record ?? null,
     });
     // A card that waited for capacity re-sends the same prompt: the chat keeps it once.
-    let lastMessage = stateGraph.getChat(chatId)?.messages?.at(-1);
+    let lastMessage = lastConversationMessage(stateGraph.getChat(chatId)?.messages);
     if (!(lastMessage?.role === 'user' && lastMessage.text === prompt)) {
       stateGraph.appendChatMessage(chatId, {
         role: 'user',

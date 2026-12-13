@@ -16,6 +16,7 @@ import {
   matchVoiceCommandAtEnd,
   matchVoiceCommandInText,
   mergeServerVoiceSettings,
+  navigate,
   normalizeVoiceCommandSettings,
   normalizeVoiceLanguageMode,
   parseQuery,
@@ -65,6 +66,15 @@ import {
   validateBoundaries,
 } from 'symbiote-ui/chat/message-window.js';
 import { sanitizeVoiceResponseText } from './voice-response-text.js';
+import {
+  CHAT_EVENT_FILTERS,
+  chatEventFilter,
+  chatEventFilterControl,
+  chatEventFilterStore,
+  chatEventGroupTitle,
+  describeChatEvents,
+} from './chat-event-view.js';
+import { persistUiValue, readUiValue } from '../../common/ui-state.js';
 import {
   buildChatTitleRequestNote,
 } from './chat-title.js';
@@ -208,6 +218,7 @@ export class AgentChat extends Symbiote {
       updateParams({ chat: chatId });
       dashEmit('active-chat-changed', { id: chatId });
     });
+    this._getTranscript()?.addEventListener('chat-event-link-open', (event) => this._openChatEventLink(event.detail || {}));
 
     this._wsClient = new ChatWsClient({
       getMessages: () => this.$.messages,
@@ -531,6 +542,10 @@ export class AgentChat extends Symbiote {
 
   _handleWorkspaceFooterIntent(detail = {}) {
     if (detail.sourceEvent === 'chat-composer-footer-control-change') return;
+    if (detail.id === 'eventFilter') {
+      this._setChatEventFilter(detail.value);
+      return;
+    }
     if (detail.id === 'settings') {
       globalThis.location.href = '/#resource-groups';
       return;
@@ -1987,7 +2002,42 @@ export class AgentChat extends Symbiote {
         className: 'composer-settings-btn',
       });
     }
+    controls.push(chatEventFilterControl(this._chatEventFilterValue()));
     return controls;
+  }
+
+  _chatEventFilterValue() {
+    let chatId = this._loadedChatId || dashState.activeChatId;
+    if (!chatId) return CHAT_EVENT_FILTERS[0];
+    let { path, cacheKey } = chatEventFilterStore(chatId);
+    // A choice of this session wins over the synced value until the server echoes the commit.
+    let value = this._chatEventFilters?.get(chatId) ?? readUiValue(path, cacheKey, CHAT_EVENT_FILTERS[0]);
+    return CHAT_EVENT_FILTERS.includes(value) ? value : CHAT_EVENT_FILTERS[0];
+  }
+
+  _setChatEventFilter(value) {
+    let chatId = this._loadedChatId || dashState.activeChatId;
+    if (!chatId || !CHAT_EVENT_FILTERS.includes(value)) return;
+    let { path, cacheKey } = chatEventFilterStore(chatId);
+    (this._chatEventFilters ??= new Map()).set(chatId, value);
+    persistUiValue(path, value, cacheKey);
+    this.$.composerFooterControls = (this.$.composerFooterControls || [])
+      .map(control => (control.id === 'eventFilter' ? chatEventFilterControl(value) : control));
+    this._renderMessages();
+  }
+
+  _openChatEventLink({ kind, id } = {}) {
+    if (!id) return;
+    if (kind === 'card') {
+      navigate('workflow-board', '', {
+        project: dashState.activeProjectId || null,
+        card: id,
+      });
+      return;
+    }
+    dashState.activeChatId = id;
+    updateParams({ chat: id });
+    dashEmit('active-chat-changed', { id });
   }
 
   _buildComposerLeadingControls() {
@@ -2078,7 +2128,7 @@ export class AgentChat extends Symbiote {
     if (!transcript) return;
     let isAtBottom = transcript.isAtBottom?.(10) ?? true;
 
-    let { items, streamingBoards } = this._buildTranscriptItems(this.$.messages || []);
+    let { items, streamingBoards } = this._buildTranscriptItems(this.$.messages || [], this.$.messageWindow?.startIndex);
 
     this.$.messageItems = items;
     let workspace = this._getWorkspace();
@@ -2103,10 +2153,15 @@ export class AgentChat extends Symbiote {
     });
   }
 
-  _buildTranscriptItems(messages = []) {
+  _buildTranscriptItems(messages = [], startIndex = 0) {
     let transcriptMessages = this._toTranscriptMessages(messages);
     let hasActiveStream = this._hasActiveChatTask();
-    return buildChatMessageItems(transcriptMessages, { hasActiveStream });
+    return buildChatMessageItems(transcriptMessages, {
+      hasActiveStream,
+      startIndex: Number.isFinite(startIndex) ? startIndex : 0,
+      eventFilter: chatEventFilter(this._chatEventFilterValue()),
+      eventGroupTitle: chatEventGroupTitle(),
+    });
   }
 
   _setMessagesWithoutRender(messages = []) {
@@ -2222,7 +2277,7 @@ export class AgentChat extends Symbiote {
     this._applyProjectTransactions(messages);
     this._updateEmptyState();
 
-    let { items, streamingBoards } = this._buildTranscriptItems(messages);
+    let { items, streamingBoards } = this._buildTranscriptItems(messages, nextWindow.startIndex);
     this.$.messageItems = [...items, ...(this.$.messageItems || [])];
     let workspace = this._getWorkspace();
     if (workspace?.prependMessages) {
@@ -2271,7 +2326,8 @@ export class AgentChat extends Symbiote {
   }
 
   _toTranscriptMessages(messages) {
-    return messages.map((msg) => {
+    let chatId = this._loadedChatId || dashState.activeChatId;
+    return describeChatEvents(messages, { chatId }).map((msg) => {
       if (msg?.role !== 'board' || !Array.isArray(msg.taskIds)) return msg;
       return {
         ...msg,
@@ -2454,7 +2510,12 @@ export class AgentChat extends Symbiote {
         this._appendVisibleMessages([{ role: 'system', text: tPortal('text.processing') }]);
         this._setBackgroundActive(true);
 
-        let payload = { ...sendParams, type: adapter, prompt: agentPrompt };
+        let payload = {
+          ...sendParams,
+          type: adapter,
+          prompt: agentPrompt,
+          chatId,
+        };
         if (!payload.timeout) payload.timeout = 300;
         let res = await fetch('/api/adapter/run', {
           method: 'POST',
@@ -2513,6 +2574,8 @@ export class AgentChat extends Symbiote {
           body: JSON.stringify({ chatId, messages: messagesToPersist }),
         });
         dashEmit('chats-updated');
+        // The run's events were stored by the server with the run; the saved list keeps them.
+        await this._pullVisibleMessageWindow(chatId);
       }
     } catch (err) {
       this._appendVisibleMessages([{ role: 'system', text: tPortal('text.errorWithMessage', { message: err.message }) }]);
@@ -2818,10 +2881,15 @@ export class AgentChat extends Symbiote {
         if (allDone.size === taskIds.length) {
           clearInterval(this._delegationPoller);
           this._delegationPoller = null;
-          // Mark board message as no longer streaming
-          let msgs = [...this.$.messages];
-          let boardMsg = msgs.find(m => m.role === 'board');
-          if (boardMsg) boardMsg.streaming = false;
+          // The board's cards already show the final states; the stored message stops claiming a stream.
+          let boardKey = taskIds.join(',');
+          this._setMessagesWithoutRender((this.$.messages || []).map((msg) => {
+            if (msg?.role !== 'board' || !msg.streaming || msg.taskIds?.join(',') !== boardKey) return msg;
+            return {
+              ...msg,
+              streaming: false,
+            };
+          }));
         }
       } catch (err) {
         console.warn('[AgentChat] Delegation poll error:', err.message);

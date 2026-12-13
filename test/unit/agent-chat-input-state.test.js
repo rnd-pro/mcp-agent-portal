@@ -154,7 +154,7 @@ describe('agent chat input state', () => {
     assert.match(agentChat, /buildChatTitleRequestNote\(getLocalization\(\)\.locale\)/);
     assert.match(agentChat, /extractChatTitleFromAgentText\(messages\[index\]\.text\)/);
     assert.match(agentChat, /this\._saveAgentGeneratedChatTitle\(chatId, parsed\.title, nextMessages\);/);
-    assert.match(agentChat, /let payload = \{ \.\.\.sendParams, type: adapter, prompt: agentPrompt \};/);
+    assert.match(agentChat, /let payload = \{\s+\.\.\.sendParams,\s+type: adapter,\s+prompt: agentPrompt,\s+chatId,\s+\};/);
     assert.match(agentChat, /this\._wsClient\.send\(chatId, agentPrompt, sendParams, this\._sessionId\)/);
     assert.match(agentChat, /const DEFAULT_POOL_AGENT = 'orchestrator';/);
     assert.match(agentChat, /meta\.pool\.parameters\.filter\(p => p\.id !== 'agent'\)/);

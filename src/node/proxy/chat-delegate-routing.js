@@ -14,6 +14,7 @@ import { resolveRoute } from '../resource-policy/resolve-route.js';
 import { prepareOrchestratorTurn } from '../orchestration/turn-context.js';
 import { delegationTechnicalContext } from '../project-graph/delegation-step.js';
 import { chatDelegationRefusal } from './chat-delegation-limits.js';
+import { appendRunConfigurationEvents } from '../chat-events/config-events.js';
 
 export { DEFAULT_CHAT_AGENT, resolveChatCreationAgent };
 
@@ -365,7 +366,19 @@ export async function prepareDelegateTaskCall(proxyManager, toolName, args = {},
       resolvedBy: 'portal',
     };
   }
+  let previousPreparation = contextChatId ? sg.get(`runPreparations/${contextChatId}`) ?? null : null;
   if (contextChatId) recordPreparation(sg, contextChatId, preparation);
+  appendRunConfigurationEvents(sg, {
+    chatId: contextChatId,
+    args: next,
+    preparation,
+    previousPreparation,
+    turnContext,
+    createdChat,
+    parentChatId,
+    chatSessionId: contextChat?.sessionId ?? null,
+    routingOverride: hasRoutingOverride,
+  });
   delete next.project_id;
   delete next.complexity;
   delete next.escalation;
