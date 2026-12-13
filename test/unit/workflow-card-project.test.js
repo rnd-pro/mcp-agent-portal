@@ -106,4 +106,19 @@ describe('workflow card project identity', () => {
     let result = await service.createWorkItem({ id: 'root-item', title: 'Board root work', columnId: 'backlog' }, { principal });
     assert.equal(result.card.projectId, ids.portal);
   });
+
+  it('names a parent of another project in the card detail of a project board', () => {
+    create({ id: 'checkout', title: 'Checkout across web and API', projectId: null, cwd: repos.web });
+    create({ id: 'payment-form', projectId: ids.web, cwd: repos.web, parentCardId: 'checkout' });
+    let detail = service.getWorkflowCardDetail({ cardId: 'payment-form', projectId: ids.web });
+    assert.deepEqual(detail.card.relatedCards, [
+      {
+        id: 'checkout',
+        title: 'Checkout across web and API',
+        projectId: null,
+        columnId: 'ready',
+      },
+    ]);
+    assert.equal(service.getWorkflowCardDetail({ cardId: 'payment-form' }).card.relatedCards, undefined, 'Home has the parent on its board');
+  });
 });

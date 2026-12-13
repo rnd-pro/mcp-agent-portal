@@ -87,7 +87,11 @@ function dependencyCardId(dep) {
  * @returns {{key: string, label: string, value?: string, kind?: string, links?: object[]}[]}
  */
 export function createInspectorExecutionModel(card = {}, board = null) {
-  let cardsById = new Map((Array.isArray(board?.cards) ? board.cards : []).map(item => [item.id, item]));
+  // Related cards of another project come with the card detail; the board's own cards take precedence.
+  let cardsById = new Map([
+    ...(Array.isArray(card.raw?.relatedCards) ? card.raw.relatedCards : []),
+    ...(Array.isArray(board?.cards) ? board.cards : []),
+  ].map(item => [item.id, item]));
   let rows = [];
   let projectId = asText(card.projectId);
   rows.push({
