@@ -1,0 +1,319 @@
+// Per-route file scope of the agents' Google tools on the Portal hub (P3 option B). Off unless configured:
+// `plugins["google-workspace"].agentScope = { enabled, deny: { files, trackerSources }, allow: { files,
+// folders }, roles: { <slug>: { allow, write } }, projects: { <id>: { allow, write } }, revisionGuard }`.
+// - deny: files no agent route may touch, and by default the task tracker spreadsheets of the tracker-queue
+//   plugin (the queue's own consumer keeps its access: intake and reporting stay with the Portal);
+// - allow: when any allow list applies to the route, a file must be listed or lie under a listed folder;
+// - write: products a role may write, narrowed by the project entry; unverified callers never write;
+// - revisionGuard: an authorized write names the revision it was based on (`expectedRevision`), is refused
+//   on a newer revision, and is read back after it ran.
+// The product permission (`permissions.agents`) stays the ceiling: the scope only narrows it.
+
+const FILE_ARGUMENTS = [
+  'documentId',
+  'spreadsheetId',
+  'fileId',
+  'folderId',
+  'parentId',
+];
+const MAX_ANCESTRY_DEPTH = 12;
+export const EXPECTED_REVISION_ARGUMENT = 'expectedRevision';
+
+/**
+ * @typedef {object} AgentRoute
+ * @property {boolean} verified the caller presented a valid per-task secret
+ * @property {string|null} [taskId]
+ * @property {string|null} [role] agent slug
+ * @property {string|null} [stage]
+ * @property {string|null} [projectId]
+ */
+
+function idList(value) {
+  return Array.isArray(value) ? value.map(item => String(item ?? '').trim()).filter(Boolean) : [];
+}
+
+function grantOf(entry = {}) {
+  return {
+    files: idList(entry.allow?.files),
+    folders: idList(entry.allow?.folders),
+    write: idList(entry.write),
+  };
+}
+
+/**
+ * The scope setting with unknown parts dropped.
+ * @param {any} config
+ * @param {object} [options]
+ * @param {string[]} [options.trackerIds] spreadsheet ids of the configured task trackers
+ */
+export function normalizeAgentScope(config = {}, { trackerIds = [] } = {}) {
+  let deny = new Set(idList(config?.deny?.files));
+  if (config?.deny?.trackerSources !== false) {
+    for (let id of trackerIds) deny.add(id);
+  }
+  let byKey = (map) => Object.fromEntries(Object.entries(map && typeof map === 'object' ? map : {})
+    .map(([key, entry]) => [
+      key,
+      grantOf(entry),
+    ]));
+  return {
+    enabled: config?.enabled === true,
+    deny,
+    allow: grantOf({
+      allow: config?.allow,
+    }),
+    roles: byKey(config?.roles),
+    projects: byKey(config?.projects),
+    revisionGuard: config?.revisionGuard !== false,
+  };
+}
+
+/**
+ * Spreadsheet ids of the task trackers in the portal config (`plugins["tracker-queue"].source`).
+ * @param {object} portalConfig
+ * @returns {string[]}
+ */
+export function trackerSpreadsheetIds(portalConfig = {}) {
+  let plugin = portalConfig?.plugins?.['tracker-queue'];
+  let sources = [
+    plugin?.source,
+    ...(Array.isArray(plugin?.sources) ? plugin.sources : []),
+  ];
+  return sources.map(source => source?.spreadsheetId).filter(id => typeof id === 'string' && id);
+}
+
+/**
+ * File ids a tool call names.
+ * @param {object} args
+ * @returns {string[]}
+ */
+export function fileIdsOf(args = {}) {
+  return FILE_ARGUMENTS.map(name => args?.[name]).filter(id => typeof id === 'string' && id);
+}
+
+/**
+ * The scope check for one installation.
+ * @param {object} options
+ * @param {ReturnType<typeof normalizeAgentScope>} options.scope
+ * @param {(fileId: string) => Promise<string[]>} options.parentsOf parent folder ids of a file
+ * @param {(fileId: string) => Promise<string|null>} options.revisionOf current revision of a file
+ */
+export function createAgentScope({ scope, parentsOf, revisionOf }) {
+  /** @type {Map<string, Promise<string[]>>} */
+  let parentCache = new Map();
+
+  function parents(id) {
+    if (!parentCache.has(id)) {
+      let value = parentsOf(id).catch(() => []);
+      parentCache.set(id, value);
+    }
+    return parentCache.get(id);
+  }
+
+  /**
+   * The allow lists and write grant of a route: the defaults, its role and its project.
+   * @param {AgentRoute|null} route
+   */
+  function grant(route) {
+    let role = route?.verified && route.role ? scope.roles[route.role] : null;
+    let project = route?.verified && route.projectId ? scope.projects[route.projectId] : null;
+    let files = new Set([
+      ...scope.allow.files,
+      ...(role?.files ?? []),
+      ...(project?.files ?? []),
+    ]);
+    let folders = new Set([
+      ...scope.allow.folders,
+      ...(role?.folders ?? []),
+      ...(project?.folders ?? []),
+    ]);
+    let write = new Set((role?.write ?? []).filter(product => !project || project.write.includes(product)));
+    return {
+      files,
+      folders,
+      write,
+      restricted: files.size > 0 || folders.size > 0,
+    };
+  }
+
+  async function withinAllow(id, routeGrant) {
+    if (!routeGrant.restricted || routeGrant.files.has(id) || routeGrant.folders.has(id)) return true;
+    let frontier = [id];
+    let seen = new Set(frontier);
+    for (let depth = 0; depth < MAX_ANCESTRY_DEPTH && frontier.length; depth += 1) {
+      let next = [];
+      for (let item of frontier) {
+        for (let parent of await parents(item)) {
+          if (routeGrant.folders.has(parent)) return true;
+          if (!seen.has(parent)) {
+            seen.add(parent);
+            next.push(parent);
+          }
+        }
+      }
+      frontier = next;
+    }
+    return false;
+  }
+
+  function routeLabel(route) {
+    if (!route?.verified) return 'an unverified agent route';
+    return `route ${[route.role, route.stage, route.projectId ? `project ${route.projectId}` : null].filter(Boolean).join(' / ')}`;
+  }
+
+  return {
+    get enabled() {
+      return scope.enabled;
+    },
+    get revisionGuard() {
+      return scope.revisionGuard;
+    },
+    grant,
+
+    /**
+     * Whether a route may make this call. Null allows it; otherwise the refusal.
+     * @param {object} call
+     * @param {string} call.product
+     * @param {string} call.tool
+     * @param {object} call.args
+     * @param {boolean} call.readOnly
+     * @param {AgentRoute|null} route
+     * @returns {Promise<{ reason: string, message: string } | null>}
+     */
+    async authorize({ product, tool, args, readOnly }, route) {
+      if (!scope.enabled) return null;
+      let ids = fileIdsOf(args);
+      let denied = ids.find(id => scope.deny.has(id));
+      if (denied) {
+        return {
+          reason: 'file_denied',
+          message: `Google ${product} ${tool} on ${denied} is refused for ${routeLabel(route)}: this file is outside every agent route (task trackers are read and written only by the Portal's intake and reporting path).`,
+        };
+      }
+      let routeGrant = grant(route);
+      if (!readOnly && !routeGrant.write.has(product)) {
+        return {
+          reason: 'write_not_granted',
+          message: `Google ${product} ${tool} writes, and ${routeLabel(route)} has no ${product} write grant (agentScope roles and projects).`,
+        };
+      }
+      for (let id of ids) {
+        if (!await withinAllow(id, routeGrant)) {
+          return {
+            reason: 'outside_scope',
+            message: `Google ${product} ${tool} on ${id} is refused for ${routeLabel(route)}: the file is outside its allowed files and folders.`,
+          };
+        }
+      }
+      return null;
+    },
+
+    /**
+     * A list or search result without the files the route may not see. Files are judged by their id and
+     * direct parents as the result reports them, without further requests.
+     * @param {any} value parsed tool result
+     * @param {AgentRoute|null} route
+     * @returns {{ value: any, removed: number }}
+     */
+    filterListing(value, route) {
+      if (!scope.enabled) {
+        return {
+          value,
+          removed: 0,
+        };
+      }
+      let routeGrant = grant(route);
+      let removed = 0;
+      let visible = (item) => {
+        let id = typeof item?.id === 'string' ? item.id : null;
+        if (!id) return true;
+        if (scope.deny.has(id)) return false;
+        if (!routeGrant.restricted || routeGrant.files.has(id)) return true;
+        let itemParents = [
+          ...idList(item.parents),
+          ...idList([item.parentId]),
+        ];
+        return itemParents.some(parent => routeGrant.folders.has(parent));
+      };
+      let walk = (node) => {
+        if (Array.isArray(node)) {
+          let kept = node.filter((item) => {
+            let keep = visible(item);
+            if (!keep) removed += 1;
+            return keep;
+          });
+          return kept.map(walk);
+        }
+        if (node && typeof node === 'object') {
+          return Object.fromEntries(Object.entries(node).map(([key, item]) => [
+            key,
+            walk(item),
+          ]));
+        }
+        return node;
+      };
+      return {
+        value: walk(value),
+        removed,
+      };
+    },
+
+    /**
+     * The revision check before an authorized write. Null lets it run.
+     * @param {string} fileId
+     * @param {string|undefined} expected
+     * @returns {Promise<{ reason: string, message: string, current: string|null } | null>}
+     */
+    async checkRevision(fileId, expected) {
+      let current = await revisionOf(fileId);
+      if (!expected) {
+        return {
+          reason: 'revision_required',
+          current,
+          message: `A write to ${fileId} must name the revision it is based on: read the file, then call again with ${EXPECTED_REVISION_ARGUMENT}: "${current}".`,
+        };
+      }
+      if (String(expected) !== String(current)) {
+        return {
+          reason: 'stale_revision',
+          current,
+          message: `${fileId} changed since revision ${expected} (now ${current}): read it again and base the edit on the current text.`,
+        };
+      }
+      return null;
+    },
+
+    revisionOf,
+  };
+}
+
+/**
+ * The route of a hub caller from its verified binding: the agent slug the task was started as, and the
+ * stage and project of the Portal task and workflow run it belongs to. Without a binding the caller is
+ * unverified (least privilege).
+ * @param {object} context `{ verifiedSlug, verifiedTaskId }` from the hub session
+ * @param {{ get: (path: string) => any }|null} stateGraph
+ * @returns {AgentRoute}
+ */
+export function callerRoute(context = {}, stateGraph = null) {
+  let role = context?.verifiedSlug ?? null;
+  let taskId = context?.verifiedTaskId ?? null;
+  if (!role) {
+    return {
+      verified: false,
+      taskId: null,
+      role: null,
+      stage: null,
+      projectId: null,
+    };
+  }
+  let task = taskId ? stateGraph?.get?.(`tasks/${taskId}`) ?? null : null;
+  let run = task?.workflowRunId ? stateGraph?.get?.(`workflowRuns/${task.workflowRunId}`) ?? null : null;
+  return {
+    verified: true,
+    taskId,
+    role,
+    stage: run?.routing?.stage ?? task?.preparation?.stage ?? null,
+    projectId: task?.projectId ?? null,
+  };
+}

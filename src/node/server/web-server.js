@@ -33,6 +33,8 @@ import { createNetworkAccessStatus, getNetworkAccessConfig, resolveRequestedPort
 import { createNetworkAuthController } from './network-auth.js';
 import { createServerDemoMode } from './demo-mode.js';
 import { createRequestGuard } from './request-origin.js';
+import { AGENT_ROUTE_META } from '../google-workspace/agent-servers.js';
+import { callerRoute } from '../google-workspace/agent-scope.js';
 
 let __dirname = path.dirname(fileURLToPath(import.meta.url));
 let ROOT_DIR = path.join(__dirname, '..', '..', '..');
@@ -533,32 +535,34 @@ async function _routeToolCall(proxyManager, toolName, args, options = {}) {
     return internalMcpToolBlockedResult(toolName);
   }
 
-  // Find which server owns this tool
-  for (let [serverName, cached] of _toolCache) {
-    if (!isPublicMcpToolServer(serverName)) continue;
-    if (cached.tools.some(t => t.name === toolName)) {
-      let result = await proxyManager.requestFromChild(serverName, 'tools/call', {
-        name: toolName,
-        arguments: args,
-      }, 600_000); // 10 min timeout for long-running tools
-      return result;
-    }
-  }
-
-  // Cache miss — refresh and retry
-  await _refreshToolCache(proxyManager);
-  for (let [serverName, cached] of _toolCache) {
-    if (!isPublicMcpToolServer(serverName)) continue;
-    if (cached.tools.some(t => t.name === toolName)) {
-      let result = await proxyManager.requestFromChild(serverName, 'tools/call', {
-        name: toolName,
-        arguments: args,
-      }, 600_000);
-      return result;
+  // Find which server owns this tool; on a cache miss refresh once and look again.
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    if (attempt) await _refreshToolCache(proxyManager);
+    for (let [serverName, cached] of _toolCache) {
+      if (!isPublicMcpToolServer(serverName)) continue;
+      if (cached.tools.some(t => t.name === toolName)) {
+        return proxyManager.requestFromChild(serverName, 'tools/call', {
+          name: toolName,
+          arguments: args,
+          ...await _callerMeta(proxyManager, serverName, options),
+        }, 600_000); // 10 min timeout for long-running tools
+      }
     }
   }
 
   return { content: [{ type: 'text', text: `Unknown tool: ${toolName}` }], isError: true };
+}
+
+// An in-process server of the Portal (the Google tools) learns the calling agent's route from the hub, never
+// from the agent's arguments; child processes and remote servers never see it.
+async function _callerMeta(proxyManager, serverName, options) {
+  if (!proxyManager.servers?.get(serverName)?.inProcess) return {};
+  let { getStateGraph } = await import('../state-graph.js');
+  return {
+    _meta: {
+      [AGENT_ROUTE_META]: callerRoute(options.context, getStateGraph()),
+    },
+  };
 }
 
 async function _routePortalToolCall(proxyManager, toolName, args = {}, options = {}) {

@@ -72,6 +72,28 @@ Each consumer has a level per product: `none`, `read` or `write`. Read allows on
 }
 ```
 
+### Agent route scope
+
+`agentScope` narrows the agents' permission per calling route. It is off unless `enabled` is `true`. The hub identifies the caller by its per-task secret: the agent slug it was started as, and the stage and project of its task. A caller without a valid secret, such as a native sub-agent, is an unverified route and never writes.
+
+```json
+"agentScope": {
+  "enabled": true,
+  "deny": { "files": ["<file id>"], "trackerSources": true },
+  "allow": { "folders": ["<Team Memory folder id>"], "files": [] },
+  "roles": { "<agent slug>": { "write": ["docs"], "allow": { "folders": [] } } },
+  "projects": { "<project id>": { "write": [] } },
+  "revisionGuard": true
+}
+```
+
+- `deny`: files no agent route may read or write. With `trackerSources` (the default), these include the spreadsheets of the `tracker-queue` plugin. The queue consumer keeps its own access, so intake and reporting stay with the Portal.
+- `allow`: once an allow list applies to a route, a file must be listed or sit under a listed folder. Parents are checked through Drive metadata. Listings and searches drop the files a route may not see.
+- `roles` and `projects`: a role may write the products listed in its `write`. A project entry narrows that list.
+- `revisionGuard`: write tools gain an `expectedRevision` argument. A write without it, or based on an older revision, is refused with the current revision. After an authorized write, the file is read back and the result reports the old and new revisions.
+
+Every run's preparation records whether the route can read the Team Memory documents it used. The check lists the agents' Docs tools and applies the scope, with no model involved.
+
 `endpoint` picks the server flavour: `v1self` (default) for clients that cannot answer approval prompts, or `v1`, which adds the tools that may ask for approval.
 
 ## Quota

@@ -1,9 +1,13 @@
 import path from 'node:path';
 
 import { createAgentServer } from '../../google-workspace/agent-servers.js';
+import { createAgentScope, normalizeAgentScope, trackerSpreadsheetIds } from '../../google-workspace/agent-scope.js';
+import { createRouteAccessCheck } from '../../google-workspace/route-access.js';
 import { PRODUCTS } from '../../google-workspace/permissions.js';
 import { createWorkspaceService } from '../../google-workspace/workspace-service.js';
+import { readConfig } from '../../config-store.js';
 import { portalStateDir } from '../../ops/portal-paths.js';
+import { createWorkspaceFileMetadataReader, createWorkspaceRevisionReader } from '../../team-memory/cloud-team-memory.js';
 
 /** Name of the plugin service the task queue and the settings routes use. */
 export const GOOGLE_WORKSPACE_SERVICE = 'googleWorkspace';
@@ -19,9 +23,10 @@ export const provides = [
  * (`plugins["google-workspace"]`, on by default): `auth` (`{ type: 'service-account', vault: { project, path,
  * command?, key? } }`; OAuth without it), `permissions` (`{ queue: { sheets: 'write' }, agents: { docs: 'read' } }`),
  * `endpoint` (`v1self` | `v1`), `approvals` (`{ sheets: { get_values: 'ALLOW_TOOL_ALWAYS' } }`, service account
- * only), `dailyLimit`.
+ * only), `dailyLimit`, `agentScope` (per-route file scope of the agents' tools, off by default:
+ * google-workspace/agent-scope.js).
  * @param {{ mcpProxy?: import('../../proxy/mcp-proxy.js').MCPProxyManager }} portalAPI
- * @param {{ auth?: { type?: string, vault?: import('../../ops/vault-file.js').VaultFileSource }, permissions?: object, endpoint?: 'v1' | 'v1self', approvals?: object, dailyLimit?: number }} config
+ * @param {{ auth?: { type?: string, vault?: import('../../ops/vault-file.js').VaultFileSource }, permissions?: object, endpoint?: 'v1' | 'v1self', approvals?: object, dailyLimit?: number, agentScope?: object }} config
  * @param {ReturnType<typeof import('../plugin-services.js').createPluginScope>} scope
  */
 export async function init(portalAPI, config, scope) {
@@ -43,6 +48,21 @@ export async function init(portalAPI, config, scope) {
     console.error(`[google-workspace] could not take over the earlier Google sign-in: ${error.message}`);
   }
 
+  let metadata = createWorkspaceFileMetadataReader(service);
+  let agentScope = createAgentScope({
+    scope: normalizeAgentScope(config.agentScope, {
+      trackerIds: trackerSpreadsheetIds(readConfig()),
+    }),
+    parentsOf: async id => (await metadata(id, 'parents')).parents ?? [],
+    revisionOf: createWorkspaceRevisionReader(service),
+  });
+  let readBack = async (id) => {
+    let value = await service.client('agents', 'drive').callTool('read_file_content', {
+      fileId: id,
+    });
+    return typeof value === 'string' ? value : JSON.stringify(value);
+  };
+
   /** @type {Array<() => void>} */
   let agentServers = [];
   function withdrawAgentServers() {
@@ -56,7 +76,10 @@ export async function init(portalAPI, config, scope) {
     for (let product of PRODUCTS) {
       if (service.permissions.agents[product] === 'none') continue;
       try {
-        agentServers.push(proxy.registerServer(`google-${product}`, createAgentServer(service, product)));
+        agentServers.push(proxy.registerServer(`google-${product}`, createAgentServer(service, product, {
+          scope: agentScope,
+          readBack,
+        })));
       } catch (error) {
         console.error(`[google-workspace] google-${product} is not available to agents: ${error.message}`);
       }
@@ -81,6 +104,11 @@ export async function init(portalAPI, config, scope) {
 
   scope.provide(GOOGLE_WORKSPACE_SERVICE, Object.assign(service, {
     refreshAgentServers: publishAgentServers,
+    agentScope,
+    routeAccess: createRouteAccessCheck({
+      service,
+      scope: agentScope,
+    }),
   }));
 }
 
