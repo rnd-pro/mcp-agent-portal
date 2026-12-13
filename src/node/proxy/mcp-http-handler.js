@@ -376,6 +376,7 @@ async function processMessage(msg, req, opts, sessionId) {
 
     try {
       let result = await opts.onToolCall(toolName, args, {
+        browserOrigin: req?.headers?.origin !== undefined,
         context: {
           verifiedSlug,
           verifiedTaskId: binding?.taskId || undefined,

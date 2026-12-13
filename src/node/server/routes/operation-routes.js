@@ -3,6 +3,8 @@ import { openSync, unlinkSync } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { browserMcpCallRefusal } from '../browser-tool-policy.js';
+import { knownProjectRoots, portalContainmentContext, resolveContainedPath } from '../project-containment.js';
 import { lintFile } from '../lint-service.js';
 import { findInRegistry } from '../marketplace-registry.js';
 import { json, parseBody } from './http.js';
@@ -15,6 +17,7 @@ let __dirname = path.dirname(fileURLToPath(import.meta.url));
  */
 export function createOperationRoutes(ctx) {
   let { proxyManager, projectRoot, getServerAddress } = ctx;
+  let containmentContext = () => portalContainmentContext(ctx);
 
   return {
     'POST /api/stop': (_req, res) => {
@@ -57,6 +60,12 @@ export function createOperationRoutes(ctx) {
     'POST /api/mcp-call': async (req, res) => {
       try {
         let { serverName, method, params } = await parseBody(req);
+        let refusal = await browserMcpCallRefusal({ serverName, method, params }, containmentContext());
+        if (refusal) {
+          console.error(`[mcp-call] refused: ${refusal}`);
+          json(res, { error: refusal, refused: true }, 403);
+          return;
+        }
         if (!serverName || !method) {
           res.writeHead(400);
           res.end('Missing serverName or method');
@@ -112,7 +121,16 @@ export function createOperationRoutes(ctx) {
           json(res, { error: 'Missing filePath' }, 400);
           return;
         }
-        let results = await lintFile(filePath);
+        let context = containmentContext();
+        let contained = await resolveContainedPath(filePath, {
+          roots: knownProjectRoots(context),
+          base: projectRoot,
+        });
+        if (!contained.ok) {
+          json(res, { error: `filePath: ${contained.reason}`, refused: true }, 403);
+          return;
+        }
+        let results = await lintFile(contained.path, { projectRoot: contained.root });
         json(res, results);
       } catch (err) {
         json(res, { error: err.message }, 500);
