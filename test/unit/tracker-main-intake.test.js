@@ -28,6 +28,9 @@ describe('MAIN tracker intake and input revisions', () => {
   afterEach(async () => {
     await harness.close();
     harness.remove();
+    fs.rmSync(process.env.PORTAL_CONFIG_PATH, {
+      force: true,
+    });
   });
 
   it('acknowledges an edit made while a stage runs once, stops the obsolete stage and returns only the current revision', async () => {
@@ -306,6 +309,21 @@ describe('MAIN tracker intake and input revisions', () => {
   it('names the result document of the row on the card, and a new document when the row names another', async () => {
     let first = '1FirstResultDocument_abcdefghijkl';
     let second = '1SecondResultDocument_abcdefghijk';
+    // Only an allowed document takes a result (doc-result-delivery.js); without the list the card is parked.
+    fs.writeFileSync(process.env.PORTAL_CONFIG_PATH, JSON.stringify({
+      plugins: {
+        'google-workspace': {
+          resultDelivery: {
+            allow: {
+              files: [
+                first,
+                second,
+              ],
+            },
+          },
+        },
+      },
+    }));
     harness = createTrackerHarness({
       rows: [
         {
