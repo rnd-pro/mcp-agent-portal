@@ -4,6 +4,7 @@ import 'symbiote-ui/ui';
 import { api, state, events, emit, getActiveRouteProjectId, skeletonMatchesProject } from '../../app.js';
 import { tPortal } from '../../common/localization.js';
 import { panelShowsProject } from '../../common/workspace-scope.js';
+import { frameOrTimeout } from '../../common/frame.js';
 import {
   collapseTree,
   buildResourceTreeFromEntries,
@@ -59,7 +60,7 @@ export class FileTree extends Symbiote {
     events.addEventListener('file-selected', (event) => {
       if (!panelShowsProject(this, event.detail.projectId || getActiveRouteProjectId())) return;
       if (event.detail.fromRoute || FOLLOWED_SOURCES.has(event.detail.source)) {
-        requestAnimationFrame(() => this._highlightFile(event.detail.path));
+        frameOrTimeout(() => this._highlightFile(event.detail.path));
       }
     }, { signal });
 
@@ -78,7 +79,7 @@ export class FileTree extends Symbiote {
   }
 
   _highlightActiveFile() {
-    if (state.activeFile) requestAnimationFrame(() => this._highlightFile(state.activeFile));
+    if (state.activeFile) frameOrTimeout(() => this._highlightFile(state.activeFile));
   }
 
   async _fetchSkeleton() {
@@ -243,7 +244,7 @@ export class FileTree extends Symbiote {
       customElements.whenDefined('sn-tree-panel'),
       customElements.whenDefined('sn-tree-view'),
     ]).then(() => {
-      requestAnimationFrame(() => {
+      frameOrTimeout(() => {
         this._treeSyncPending = false;
         setupTreePanel(this, {
           storageKey: TREE_STORAGE_KEY,

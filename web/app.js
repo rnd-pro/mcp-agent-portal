@@ -9,6 +9,7 @@ import { followController } from "./follow-controller.js";
 import "./components/FollowRibbon/FollowRibbon.js";
 import { ensureNotificationWidget, installBoardNotifier } from "./common/board-notifier.js";
 import { installGoogleAuthNotice } from "./common/google-auth-notice.js";
+import { frameOrTimeout } from "./common/frame.js";
 import { subscribe as s, onEvent as i } from "./state.js";
 import "./panels/FileTree/FileTree.js";
 import "./panels/CodeViewer/CodeViewer.js";
@@ -293,15 +294,6 @@ function connectDashboardWS(e, t, o, _att = 0) {
 /** @type {string|null|undefined} Current project ID from URL — undefined = never set */
 let _currentProjectId = undefined;
 
-function scheduleFrame(callback) {
-  let raf = globalThis.requestAnimationFrame || globalThis.window?.requestAnimationFrame;
-  if (typeof raf === 'function') {
-    raf(callback);
-    return;
-  }
-  setTimeout(callback, 0);
-}
-
 function getWorkspaceId(projectId) {
   return projectId || 'global';
 }
@@ -465,7 +457,7 @@ function handleRoute() {
   // Explorer file routing
   if (section === 'explorer' && subPath) {
     state.activeFile = subPath;
-    scheduleFrame(() => {
+    frameOrTimeout(() => {
       emit('file-selected', { path: subPath, projectId, fromRoute: true });
     });
   }
@@ -541,7 +533,7 @@ async function u() {
   registerGlobalParam('project');
   handleRoute();
 
-  scheduleFrame(async () => {
+  frameOrTimeout(async () => {
     // Project is global route context; chat is section-scoped and should not leak across menu sections.
     await customElements.whenDefined('pg-workspace');
 

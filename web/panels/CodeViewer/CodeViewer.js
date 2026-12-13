@@ -18,6 +18,7 @@ import {
   parseQuery,
 } from "symbiote-ui/ui";
 import { panelShowsProject } from '../../common/workspace-scope.js';
+import { frameOrTimeout } from '../../common/frame.js';
 import template from "./CodeViewer.tpl.js";
 import css from "./CodeViewer.css.js";
 
@@ -125,7 +126,7 @@ export class CodeViewer extends Symbiote {
 
     let projectId = getActiveRouteProjectId();
     if (state.activeFile && panelShowsProject(this, projectId)) {
-      requestAnimationFrame(() => this._loadFile(state.activeFile, projectId));
+      frameOrTimeout(() => this._loadFile(state.activeFile, projectId));
     }
   }
 

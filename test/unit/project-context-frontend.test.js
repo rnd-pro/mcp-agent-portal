@@ -191,11 +191,8 @@ describe('project scoped frontend data loading', () => {
     let appSource = readSource('web/app.js');
     let uiStateSource = readSource('web/common/ui-state.js');
 
-    assert.match(appSource, /function scheduleFrame\(callback\)/);
-    assert.match(appSource, /globalThis\.requestAnimationFrame \|\| globalThis\.window\?\.requestAnimationFrame/);
-    assert.match(appSource, /setTimeout\(callback, 0\);/);
-    assert.match(appSource, /registerGlobalParam\('project'\);\n  handleRoute\(\);\n\n  scheduleFrame\(async \(\) => \{/);
-    assert.match(appSource, /scheduleFrame\(async \(\) => \{/);
+    assert.match(appSource, /import \{ frameOrTimeout \} from "\.\/common\/frame\.js";/);
+    assert.match(appSource, /registerGlobalParam\('project'\);\n  handleRoute\(\);\n\n  frameOrTimeout\(async \(\) => \{/);
     assert.equal(appSource.includes('requestAnimationFrame(async () => {'), false);
     assert.match(appSource, /import \{ persistLayout, persistUiValue, readUiValue, writeStringCache \} from "\.\/common\/ui-state\.js";/);
     assert.match(appSource, /writeStringCache\("pg-explorer-layout", null\);/);
