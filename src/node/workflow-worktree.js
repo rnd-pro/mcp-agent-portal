@@ -120,8 +120,19 @@ async function linkNodeModules(repoRoot, worktreePath) {
     return false;
   }
   try {
+    let workspaceLinks = await findWorkspaceLinks(repoRoot, source);
     let existing = await fs.lstat(target).catch(() => null);
-    if (!existing) await fs.symlink(source, target, 'dir');
+    if (!workspaceLinks.size) {
+      if (!existing) await fs.symlink(source, target, 'dir');
+    } else {
+      if (existing?.isSymbolicLink()) await fs.unlink(target);
+      await fs.mkdir(target, { recursive: true });
+      for (let entry of await fs.readdir(source)) {
+        let link = path.join(target, entry);
+        if (await fs.lstat(link).catch(() => null)) continue;
+        await fs.symlink(workspaceLinks.get(entry) ?? path.join(source, entry), link);
+      }
+    }
     // The repo's `.gitignore` matches `node_modules/` (a directory) but the worktree's node_modules is a
     // SYMLINK (a file), which that pattern does NOT match — so without help `git add -A` would stage the
     // symlink and `git status` would count it as a change. Exclude it per-worktree so it is invisible to
@@ -133,19 +144,52 @@ async function linkNodeModules(repoRoot, worktreePath) {
   }
 }
 
+// Workspace packages are installed as relative links from node_modules into the repo (for example
+// `symbiote-ui -> ../packages/symbiote-ui`). Reached through a symlinked node_modules they resolve to the
+// BASE checkout, so the card's tools and tests would read the base sources and report their paths outside
+// the card (`../../packages/...`) — which the type gate counts as the project's own errors. Returns the
+// entry name -> relative link target of those links, so the card can repoint them at its own checkout.
+async function findWorkspaceLinks(repoRoot, nodeModulesPath) {
+  let links = new Map();
+  for (let entry of await fs.readdir(nodeModulesPath, { withFileTypes: true })) {
+    if (!entry.isSymbolicLink()) continue;
+    let linkTarget = await fs.readlink(path.join(nodeModulesPath, entry.name));
+    if (path.isAbsolute(linkTarget)) continue;
+    let resolved = path.resolve(nodeModulesPath, linkTarget);
+    let insideRepo = !path.relative(repoRoot, resolved).startsWith('..');
+    let insideModules = !path.relative(nodeModulesPath, resolved).startsWith('..');
+    if (insideRepo && !insideModules) links.set(entry.name, linkTarget);
+  }
+  return links;
+}
+
 // A fresh worktree checks out gitlinks as empty directories: without their submodules a card whose
 // tests import a submodule path fails ERR_MODULE_NOT_FOUND, pushing workers into copy-in workarounds
-// that then leak into the auto-commit. Populate them from the shared object store ($GIT_COMMON_DIR/
-// modules — already cloned for the main checkout, so no network). Best-effort like linkNodeModules:
-// a repo without submodules is a fast no-op, a failure degrades to the old behavior.
-async function initSubmodules(worktreePath) {
+// that then leak into the auto-commit. Each submodule is cloned from the base checkout's own submodule
+// (no network), not from the recorded URL: that URL can be a local path to another checkout whose HEAD
+// is not the pinned revision, so the pinned commit would be missing, `update` would fail and the card
+// would silently keep the clone-time HEAD, a different source than the project worktree runs against.
+// Best-effort like linkNodeModules: a repo without submodules is a fast no-op.
+async function initSubmodules(repoRoot, worktreePath) {
   let hasModules = await fs.access(path.join(worktreePath, '.gitmodules')).then(() => true, () => false);
   if (!hasModules) return false;
-  // A linked worktree gets its own submodule gitdirs, so this clones from the recorded URLs. file://
-  // must be re-allowed for locally-pathed submodules: the same .gitmodules is already trusted and
-  // initialized in the main checkout this worktree was cut from.
+  let listed = await git(
+    ['config', '-f', '.gitmodules', '--get-regexp', '^submodule\\..*\\.path$'],
+    worktreePath, { timeout: 5000 },
+  );
+  let urlOverrides = [];
+  for (let line of listed.ok ? listed.stdout.split('\n') : []) {
+    let match = line.match(/^submodule\.(.+)\.path (.+)$/);
+    if (!match) continue;
+    let baseSubmodule = path.join(repoRoot, match[2]);
+    let isCheckedOut = await fs.access(path.join(baseSubmodule, '.git')).then(() => true, () => false);
+    if (isCheckedOut) urlOverrides.push('-c', `submodule.${match[1]}.url=${baseSubmodule}`);
+  }
   let res = await git(
-    ['-c', 'protocol.file.allow=always', 'submodule', 'update', '--init', '--recursive'],
+    [
+      '-c', 'protocol.file.allow=always', '-c', 'uploadpack.allowAnySHA1InWant=true',
+      ...urlOverrides, 'submodule', 'update', '--init', '--recursive',
+    ],
     worktreePath, { timeout: 300_000 },
   );
   return res.ok;
@@ -235,7 +279,7 @@ export async function provisionWorktree({
       await linkNodeModules(repoRoot, existing.path);
       await refreshReusableWorktree({ repoRoot, worktreePath: existing.path, branch, baseRef, baseSha });
       await linkNodeModules(repoRoot, existing.path);
-      await initSubmodules(existing.path);
+      await initSubmodules(repoRoot, existing.path);
       await excludeWorktreeRoot(repoRoot, worktreeRoot);
       if (owner) await markWorktreeOwner(existing.path, owner);
       return { ok: true, path: await realpathOrResolve(existing.path), branch, baseRef, baseSha, reused: true };
@@ -263,7 +307,7 @@ export async function provisionWorktree({
   await excludeWorktreeRoot(repoRoot, worktreeRoot);
   if (owner) await markWorktreeOwner(worktreePath, owner);
   await linkNodeModules(repoRoot, worktreePath);
-  await initSubmodules(worktreePath);
+  await initSubmodules(repoRoot, worktreePath);
   return { ok: true, path: await realpathOrResolve(worktreePath), branch, baseRef, baseSha, reused: false };
 }
 

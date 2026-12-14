@@ -361,4 +361,46 @@ describe('workflow worktree isolation (real git)', () => {
       fs.rmSync(subRepo, { recursive: true, force: true });
     }
   });
+
+  it('repoints workspace package links of node_modules at the card checkout', async () => {
+    fs.mkdirSync(path.join(repoRoot, 'packages/ws-pkg'), { recursive: true });
+    writeFile('packages/ws-pkg/index.js', 'export default 1;\n');
+    git(['add', '-A']);
+    git(['commit', '-qm', 'add workspace package']);
+    fs.mkdirSync(path.join(repoRoot, 'node_modules/left-pad'), { recursive: true });
+    fs.symlinkSync('../packages/ws-pkg', path.join(repoRoot, 'node_modules/ws-pkg'), 'dir');
+
+    let c = await provisionWorktree({ repoRoot, worktreeRoot, cardId: 'card-ws-link' });
+    assert.equal(c.ok, true);
+    assert.equal(
+      fs.realpathSync(path.join(c.path, 'node_modules/ws-pkg')),
+      fs.realpathSync(path.join(c.path, 'packages/ws-pkg')),
+    );
+    assert.ok(fs.existsSync(path.join(c.path, 'node_modules/left-pad')));
+    assert.equal(git(['status', '--porcelain'], c.path), '');
+  });
+
+  it('checks submodules out at the pinned revision even when the recorded URL lacks it', async () => {
+    let subRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'wt-sub-'));
+    try {
+      git(['init', '-q', '-b', 'main'], subRepo);
+      writeFile('lib.js', 'export default 1;\n', subRepo);
+      git(['add', '-A'], subRepo);
+      git(['commit', '-qm', 'sub base'], subRepo);
+      git(['-c', 'protocol.file.allow=always', 'submodule', 'add', subRepo, 'vendor/sub']);
+      let submodulePath = path.join(repoRoot, 'vendor/sub');
+      writeFile('lib.js', 'export default 2;\n', submodulePath);
+      git(['commit', '-aqm', 'local only'], submodulePath);
+      let pinned = git(['rev-parse', 'HEAD'], submodulePath);
+      git(['add', 'vendor/sub']);
+      git(['commit', '-qm', 'pin submodule at a commit the recorded URL does not have']);
+
+      let c = await provisionWorktree({ repoRoot, worktreeRoot, cardId: 'card-sub-pinned' });
+      assert.equal(c.ok, true);
+      assert.equal(git(['rev-parse', 'HEAD'], path.join(c.path, 'vendor/sub')), pinned);
+      assert.equal(git(['status', '--porcelain'], c.path), '');
+    } finally {
+      fs.rmSync(subRepo, { recursive: true, force: true });
+    }
+  });
 });
