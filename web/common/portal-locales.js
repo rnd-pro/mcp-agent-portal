@@ -675,6 +675,11 @@ export const PORTAL_LOCALE_MESSAGES = Object.freeze({
     'portal.text.changesProjectsSummary': '{total} projects, {changed} with changes, {files} changed files',
     'portal.text.changesProjectsFailed': '{count} could not be read',
     'portal.text.changesNoProjects': 'No projects yet',
+    // Changes: load regions of the lists and the diff.
+    'portal.changes.loadFailed': 'Could not load the changes.',
+    'portal.changes.refreshFailed': 'Could not refresh the changes, showing the last loaded list.',
+    'portal.changes.diffFailed': 'Could not load the diff.',
+    'portal.changes.diffRefreshFailed': 'Could not refresh the diff, showing the last loaded one.',
     // Explorer, chat and settings: failure and retry states.
     'portal.text.retry': 'Retry',
     'portal.explorer.filesFailed': 'Could not load the project files.',
@@ -2013,6 +2018,11 @@ export const PORTAL_LOCALE_MESSAGES = Object.freeze({
     'portal.text.changesProjectsSummary': 'Проектов: {total}, с изменениями: {changed}, изменённых файлов: {files}',
     'portal.text.changesProjectsFailed': 'Не прочитано: {count}',
     'portal.text.changesNoProjects': 'Проектов пока нет',
+    // Changes: load regions of the lists and the diff.
+    'portal.changes.loadFailed': 'Не удалось загрузить изменения.',
+    'portal.changes.refreshFailed': 'Не удалось обновить изменения, показан последний загруженный список.',
+    'portal.changes.diffFailed': 'Не удалось загрузить diff.',
+    'portal.changes.diffRefreshFailed': 'Не удалось обновить diff, показан последний загруженный.',
     // Explorer, chat and settings: failure and retry states.
     'portal.text.retry': 'Повторить',
     'portal.explorer.filesFailed': 'Не удалось загрузить файлы проекта.',
@@ -3351,6 +3361,11 @@ export const PORTAL_LOCALE_MESSAGES = Object.freeze({
     'portal.text.changesProjectsSummary': '{total} proyectos, {changed} con cambios, {files} archivos cambiados',
     'portal.text.changesProjectsFailed': '{count} no se pudieron leer',
     'portal.text.changesNoProjects': 'Aún no hay proyectos',
+    // Changes: load regions of the lists and the diff.
+    'portal.changes.loadFailed': 'No se pudieron cargar los cambios.',
+    'portal.changes.refreshFailed': 'No se pudieron actualizar los cambios; se muestra la última lista cargada.',
+    'portal.changes.diffFailed': 'No se pudo cargar el diff.',
+    'portal.changes.diffRefreshFailed': 'No se pudo actualizar el diff; se muestra el último cargado.',
     // Explorer, chat and settings: failure and retry states.
     'portal.text.retry': 'Reintentar',
     'portal.explorer.filesFailed': 'No se pudieron cargar los archivos del proyecto.',

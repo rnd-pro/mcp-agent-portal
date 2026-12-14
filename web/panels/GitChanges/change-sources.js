@@ -175,6 +175,15 @@ export class ChangeSources {
     for (let group of this.#groups.values()) this.#load(group);
   }
 
+  /**
+   * Reloads one shown project, as its Retry does.
+   * @param {string} projectId
+   */
+  reload(projectId) {
+    let group = this.#groups.get(projectId);
+    if (group) this.#load(group);
+  }
+
   dispose() {
     this.#disposed = true;
     this.#queue = [];

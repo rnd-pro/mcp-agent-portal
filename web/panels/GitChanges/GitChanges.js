@@ -25,8 +25,6 @@ import './ReviewSet.js';
 
 const GLOBAL_WORKSPACE_ID = 'global';
 const CHANGES_SECTION = 'changes';
-// A diff that answers within this time replaces the previous one without a loading message in between.
-const DIFF_LOADING_DELAY_MS = 150;
 
 // The address as it is now: a selection replaces it without a hashchange, so the router context can lag behind.
 function readHashRoute() {
@@ -67,7 +65,10 @@ export class GitChanges extends Symbiote {
     detailTitle: '',
     detailDescription: '',
     detailEmptyText: '',
-    detailBusyAttr: 'false',
+    diffState: 'idle',
+    diffFailedText: '',
+    diffErrorText: '',
+    diffStatusText: '',
     diffNotice: '',
     diffEmptyText: '',
     hasDiff: false,
@@ -82,15 +83,19 @@ export class GitChanges extends Symbiote {
   #selected = null;
   #diffRequestId = 0;
   #diffController = null;
-  #diffLoadingTimer = null;
   #isGlobal = false;
   #workspaceId = GLOBAL_WORKSPACE_ID;
+  #routeWasOwn = false;
 
   // Coming back to the window or to this section reloads the lists, as editors refresh their change views. A route
   // change can also name another selected change (a deep link, a return to this tab). A route of another tab leaves
-  // this view as it is: the hash changes before the tab's workspace is hidden.
-  #onReturn = () => {
-    if (!this.isConnected || !this.#routeIsOwn()) return;
+  // this view as it is: the hash changes before the tab's workspace is hidden. Other parameters of this view's route
+  // (a chat opened beside it) reload nothing.
+  #onReturn = (reload = false) => {
+    let own = this.isConnected && this.#routeIsOwn();
+    let entered = own && !this.#routeWasOwn;
+    this.#routeWasOwn = own;
+    if (!own) return;
     if (this.#syncReviewMode()) return;
     let selected = this.#ownSelection(this.#routeSelection());
     let key = selected ? changeKey(selected) : '';
@@ -103,9 +108,24 @@ export class GitChanges extends Symbiote {
           writeRoute: false,
         });
         this.#selected = selected;
+        reload = true;
       }
     }
-    this.loadChanges();
+    if (reload || entered) this.loadChanges();
+  };
+
+  #onFocus = () => this.#onReturn(true);
+
+  #onHashChange = () => this.#onReturn();
+
+  // A group's Retry reloads that project; the diff's Retry loads the selected diff again.
+  #onRetry = (/** @type {Event} */ event) => {
+    let group = /** @type {any} */ (/** @type {Element} */ (event.target).closest('pg-git-change-group'));
+    if (group) {
+      this.#sources?.reload(group.$.projectId);
+    } else if (this.#selected) {
+      this.selectChange(changeKey(this.#selected));
+    }
   };
 
   #onProjectsChanged = () => this.#syncProjects();
@@ -122,8 +142,10 @@ export class GitChanges extends Symbiote {
     });
     this.ref.diff.setSourceEngine(loadSourceEngine);
     this.addEventListener('git-change-select', (event) => this.selectChange(event.detail?.key));
-    window.addEventListener('focus', this.#onReturn);
-    window.addEventListener('hashchange', this.#onReturn);
+    this.addEventListener('async-state-retry', this.#onRetry);
+    this.#routeWasOwn = this.#routeIsOwn();
+    window.addEventListener('focus', this.#onFocus);
+    window.addEventListener('hashchange', this.#onHashChange);
     if (this.#isGlobal) {
       dashEvents.addEventListener('projects-history-updated', this.#onProjectsChanged);
       whenProjectRegistrySettled().then(() => this.#syncProjects());
@@ -180,8 +202,8 @@ export class GitChanges extends Symbiote {
   }
 
   destroyCallback() {
-    window.removeEventListener('focus', this.#onReturn);
-    window.removeEventListener('hashchange', this.#onReturn);
+    window.removeEventListener('focus', this.#onFocus);
+    window.removeEventListener('hashchange', this.#onHashChange);
     dashEvents.removeEventListener('projects-history-updated', this.#onProjectsChanged);
     this.#sources?.dispose();
     this.#cancelDiff();
@@ -281,8 +303,9 @@ export class GitChanges extends Symbiote {
     this.#diffRequestId += 1;
     this.#diffController?.abort();
     this.#diffController = null;
-    clearTimeout(this.#diffLoadingTimer);
-    this.$.detailBusyAttr = 'false';
+    this.$.diffState = 'idle';
+    this.$.diffErrorText = '';
+    this.$.diffStatusText = '';
   }
 
   /**
@@ -318,14 +341,14 @@ export class GitChanges extends Symbiote {
     let requestId = this.#diffRequestId;
     let controller = new AbortController();
     this.#diffController = controller;
-    this.$.detailBusyAttr = 'true';
-    if (!keepShownDiff) {
+    // Another file's diff goes at once: the region shows its placeholder; a reload keeps the shown diff under progress.
+    if (keepShownDiff) {
+      this.$.diffState = 'refreshing';
+    } else {
       this.$.hasDiff = false;
       this.$.diffNotice = '';
       this.$.diffEmptyText = '';
-      this.#diffLoadingTimer = setTimeout(() => {
-        this.$.diffEmptyText = tPortal('text.changesDiffLoading');
-      }, DIFF_LOADING_DELAY_MS);
+      this.$.diffState = 'loading';
     }
     try {
       let diff = await requestGit('/api/git/diff', {
@@ -336,12 +359,15 @@ export class GitChanges extends Symbiote {
       }, controller.signal);
       if (requestId !== this.#diffRequestId) return;
       this.#showDiff(file, diff, this.#sources.group(projectId)?.data);
+      this.$.diffState = 'ready';
     } catch (error) {
       if (requestId !== this.#diffRequestId) return;
-      this.#showDiffMessage(tPortal('text.errorWithMessage', { message: error.message }));
+      let failedText = tPortal(keepShownDiff ? 'changes.diffRefreshFailed' : 'changes.diffFailed');
+      this.$.diffFailedText = failedText;
+      this.$.diffErrorText = error.message;
+      this.$.diffStatusText = failedText;
+      this.$.diffState = keepShownDiff ? 'ready' : 'failed';
     }
-    clearTimeout(this.#diffLoadingTimer);
-    this.$.detailBusyAttr = 'false';
     this.#diffController = null;
   }
 
