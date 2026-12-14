@@ -28,6 +28,7 @@ import {
 import { resolveChatCreationAgent } from '../iso/chat-orchestration.js';
 import { isProcessAlive } from './ops/process.js';
 import { portalStateDir } from './ops/portal-paths.js';
+import { readStateJson } from '../../packages/agent-pool-mcp/src/isolation/state-file.js';
 import { conversationMessageCount, lastConversationMessage, storeChatEvent } from './chat-events/chat-event.js';
 
 // ── Paths ────────────────────────────────────────────────
@@ -494,18 +495,17 @@ export class StateGraph extends EventEmitter {
 
 
 
-    // 1. Try loading snapshot
-    if (fs.existsSync(this._snapshotPath)) {
-      try {
-        let raw = fs.readFileSync(this._snapshotPath, 'utf8');
-        let data = JSON.parse(raw);
-        this._state = this._deepMerge(defaultState(), data);
-        this._version = data._v || 0;
-        this._snapshotVersion = this._version;
-        snapshotLoaded = true;
-      } catch (err) {
-        console.error('[StateGraph] Snapshot load failed:', err.message);
-      }
+    // 1. Load the snapshot. A damaged one throws (CorruptStateError) and stays as it is: starting from the
+    //    default state would write it over at the next compaction.
+    let snapshot = readStateJson(this._snapshotPath, {
+      empty: () => null,
+      label: 'Portal state snapshot',
+    });
+    if (snapshot) {
+      this._state = this._deepMerge(defaultState(), snapshot);
+      this._version = snapshot._v || 0;
+      this._snapshotVersion = this._version;
+      snapshotLoaded = true;
     }
 
     // 2. Replay WAL entries — version-sorted, so replay is order-independent.

@@ -59,6 +59,17 @@ describe('release gate through an operation lease', () => {
     assert.equal(entry.project, path.basename(dir));
   });
 
+  it('runs the suite in the Isolated mode of its test profile, recorded with the lease', async () => {
+    dir = project(`node -e "console.log('# pass 1'); console.log('home ' + process.env.HOME); console.log('root ' + process.env.TEST_ISOLATION_ROOT)"`);
+    let result = await probeReleaseTests(dir);
+    assert.equal(result.passed, true);
+    assert.equal(result.operation.isolation.required, 'isolated');
+    assert.equal(result.operation.isolation.effective, 'isolated');
+    assert.deepEqual(result.operation.isolation.why, ['profile', 'test']);
+    let entry = readHistory(getSlotLedger().dir).find(item => item.leaseId === result.operation.leaseId);
+    assert.equal(entry.isolation.effective, 'isolated');
+  });
+
   it('fails closed on a red suite and names the failing tests', async () => {
     dir = project(`node -e "console.log('not ok 1 - broken thing'); console.log('# fail 1'); process.exit(1)"`);
     let result = await probeReleaseTests(dir);

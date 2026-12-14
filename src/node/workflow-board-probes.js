@@ -116,16 +116,13 @@ export async function probeReleaseTests(cwd) {
     return { available: false, reason: 'no readable package.json to verify' };
   }
   if (!script) return { available: false, reason: 'no test script to verify' };
-  // Run the gate suite in an ISOLATED state environment. A release gate must never touch the live
-  // ~/.agent-portal snapshot: a test that builds an ownership-guarded StateGraph on the real state path
-  // would claim the single-writer token, make THIS backend see `ownership-lost` and exit — a
-  // self-inflicted restart-churn storm (the gate killing the server that launched it). Strip
-  // PORTAL_BACKEND (no ownership guard in spawned test StateGraphs) and redirect every state + gateway
-  // path to a throwaway temp dir so the run cannot read, write, or contend the production state.
+  // The gate suite runs ISOLATED. A release gate must never touch the live ~/.agent-portal snapshot: a
+  // test that builds an ownership-guarded StateGraph on the real state path would claim the single-writer
+  // token, make THIS backend see `ownership-lost` and exit (the gate killing the server that launched it).
+  // The heavy-test profile requires the Isolated mode, so `op run` gives the suite the shared isolation
+  // guard's private root (HOME, state, ledgers and gateway inside it, PORTAL_BACKEND dropped, no login
+  // Keychain) and refuses to start it when that cannot be guaranteed. This folder only holds the summary.
   let isoDir = await fs.mkdtemp(path.join(os.tmpdir(), 'portal-release-test-'));
-  let env = { ...process.env, PORTAL_STATE_DIR: isoDir, PORTAL_LOCAL_GATEWAY_DIR: isoDir };
-  delete env.PORTAL_BACKEND;
-  delete env.PORTAL_STATE_PATH;
   // The lease lives in this backend's host ledger, not in the suite's isolated state.
   let summaryFile = path.join(isoDir, 'operation-summary.json');
   let wrapperArgs = [
@@ -153,7 +150,7 @@ export async function probeReleaseTests(cwd) {
   return await new Promise((resolve) => {
     let done = (result) => { fs.rm(isoDir, { recursive: true, force: true }).catch(() => {}); resolve(result); };
     execFile(process.execPath, wrapperArgs, {
-      cwd: dir, maxBuffer: 64 * 1024 * 1024, env,
+      cwd: dir, maxBuffer: 64 * 1024 * 1024,
     }, async (err, stdout, stderr) => {
       let operation = await readOperationSummary(summaryFile);
       if (operation?.exitReason === 'spawn_error') return done({ available: false, reason: 'npm unavailable', operation });
@@ -194,6 +191,7 @@ export async function probeReleaseTests(cwd) {
           queueMs: operation.queueMs,
           execMs: operation.execMs,
           cleanupMs: operation.cleanupMs,
+          isolation: operation.isolation ?? null,
         } : null,
       });
     });

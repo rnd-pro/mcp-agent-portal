@@ -28,10 +28,10 @@ describe('operation profiles in the resource editor', () => {
     });
   });
 
-  it('lists the seven built-in profiles before anything is saved', () => {
+  it('lists the eight built-in profiles before anything is saved', () => {
     let data = readHostProfiles();
     assert.deepEqual(data.saved, {});
-    for (let name of ['light-test', 'heavy-test', 'build', 'browser', 'install', 'render', 'dev-server']) {
+    for (let name of ['light-test', 'heavy-test', 'cli-e2e', 'build', 'browser', 'install', 'render', 'dev-server']) {
       assert.ok(data.effective[name], name);
       assert.deepEqual(data.effective[name], {
         ...data.builtIn[name],
@@ -66,6 +66,34 @@ describe('operation profiles in the resource editor', () => {
     let request = resolveVector(readHostResourcesPolicy(), 'build');
     assert.equal(request.vector.cpu, 6);
     assert.equal(request.vector.ramMb, 6144);
+  });
+
+  it('saves an isolation mode; test profiles keep the Isolated minimum and cli-e2e requires Sandbox', () => {
+    let saved = saveHostProfiles({
+      baseRevision: readHostProfiles().revision,
+      profiles: {
+        build: {
+          isolation: 'sandbox',
+        },
+        'light-test': {
+          isolation: 'standard',
+        },
+      },
+    });
+    assert.equal(saved.ok, true);
+    let effective = readHostProfiles().effective;
+    assert.equal(effective.build.isolation, 'sandbox');
+    assert.equal(effective['light-test'].isolation, 'standard');
+    assert.equal(effective['light-test'].test, true, 'the test flag still raises it to Isolated at admission');
+    assert.equal(effective['cli-e2e'].isolation, 'sandbox');
+    let invalid = saveHostProfiles({
+      profiles: {
+        build: {
+          isolation: 'vm',
+        },
+      },
+    });
+    assert.equal(invalid.status, 400);
   });
 
   it('removes the key when every profile is reset', () => {

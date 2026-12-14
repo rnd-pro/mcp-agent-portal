@@ -165,6 +165,26 @@ export class HostResourcesView {
     ];
   }
 
+  // Required and effective isolation mode, and why a refused operation was blocked before launch.
+  _isolationFields(item) {
+    let t = this.t;
+    let isolation = item.isolation;
+    return [
+      {
+        label: t('host.field.isolationRequired'),
+        value: isolation?.required ? t(`host.isolation.${isolation.required}`) : '-',
+      },
+      {
+        label: t('host.field.isolationEffective'),
+        value: isolation ? (isolation.effective ? t(`host.isolation.${isolation.effective}`) : t('host.isolation.none')) : '-',
+      },
+      {
+        label: t('host.field.blockReason'),
+        value: isolation?.blocked ? t(`host.block.${isolation.blocked}`) : '-',
+      },
+    ];
+  }
+
   _queueCard(lease, now) {
     let t = this.t;
     let wait = lease.wait ?? {};
@@ -183,6 +203,7 @@ export class HostResourcesView {
         label: t('host.field.blockedBy'),
         value: joinOrDash(blockers),
       },
+      ...this._isolationFields(lease),
     ], {
       variant: 'waiting',
       note: wait.detail ?? '',
@@ -223,6 +244,7 @@ export class HostResourcesView {
         label: t('host.field.peak'),
         value: usage ? `${formatMb(usage.peakRssMb)} / ${usage.peakCpuPct}%` : '-',
       },
+      ...this._isolationFields(lease),
     ], {
       variant: STATE_VARIANTS[lease.state] ?? '',
     });
@@ -262,8 +284,10 @@ export class HostResourcesView {
         label: t('host.field.ended'),
         value: t('host.ago', { duration: this._formatMs(now - entry.endedAt) }),
       },
+      ...this._isolationFields(entry),
     ], {
       variant: EXIT_VARIANTS[entry.exitReason] ?? 'error',
+      note: entry.isolation?.blocked ? entry.isolation.detail ?? '' : '',
     });
   }
 }

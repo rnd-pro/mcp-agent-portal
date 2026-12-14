@@ -12,7 +12,8 @@ function exclusiveList(text) {
 }
 
 // The operation profiles of the host admission authority (`agentPortal.hostResources.profiles`): the default
-// resource vector of each kind of operation that `agent-pool op run` leases. A saved profile replaces the
+// resource vector and isolation mode (Standard, Isolated, Sandbox) of each kind of operation that
+// `agent-pool op run` leases; a test profile runs at least Isolated. A saved profile replaces the
 // built-in one of the same name; Reset returns it to the built-in values. Saved separately from the model policy.
 export class HostProfiles extends Symbiote {
   init$ = {
@@ -27,7 +28,13 @@ export class HostProfiles extends Symbiote {
     headDisk: tPortal('host.profiles.diskMb'),
     headExclusive: tPortal('host.profiles.exclusive'),
     headLight: tPortal('host.profiles.light'),
+    headIsolation: tPortal('host.profiles.isolation'),
+    headTest: tPortal('host.profiles.test'),
     headSource: tPortal('host.profiles.source'),
+    isolationNote: tPortal('host.profiles.isolationNote'),
+    standardText: tPortal('host.isolation.standard'),
+    isolatedText: tPortal('host.isolation.isolated'),
+    sandboxText: tPortal('host.isolation.sandbox'),
     statusText: '',
     statusKind: 'muted',
     dirty: false,
@@ -71,6 +78,8 @@ export class HostProfiles extends Symbiote {
     this.$.profileRows = names.map((name) => {
       let profile = this.profileOf(name);
       let saved = Boolean(this._draft[name]);
+      let source = tPortal(saved ? 'host.profiles.saved' : 'host.profiles.builtIn');
+      let raisedByTest = profile.test === true && (profile.isolation ?? 'standard') === 'standard';
       return {
         name,
         cpu: String(profile.cpu ?? ''),
@@ -79,7 +88,9 @@ export class HostProfiles extends Symbiote {
         diskMb: String(profile.diskMb ?? ''),
         exclusive: (profile.exclusive ?? []).join(', '),
         light: profile.light === true,
-        source: tPortal(saved ? 'host.profiles.saved' : 'host.profiles.builtIn'),
+        isolation: profile.isolation ?? 'standard',
+        test: profile.test === true,
+        source: raisedByTest ? `${source}, ${tPortal('host.profiles.testMinimum')}` : source,
         notSaved: !saved,
         resetText: tPortal('host.profiles.reset'),
       };
@@ -92,6 +103,8 @@ export class HostProfiles extends Symbiote {
     if (NUMBER_FIELDS.includes(field)) profile[field] = input.value.trim() === '' ? this._builtIn[name]?.[field] ?? 0 : Number(input.value);
     else if (field === 'exclusive') profile.exclusive = exclusiveList(input.value);
     else if (field === 'light') profile.light = input.checked;
+    else if (field === 'isolation') profile.isolation = input.value;
+    else if (field === 'test') profile.test = input.checked;
     this._draft[name] = profile;
     this.markDirty();
   }
@@ -153,6 +166,8 @@ HostProfiles.template = html`
       <span ${{ textContent: 'headDisk' }}></span>
       <span ${{ textContent: 'headExclusive' }}></span>
       <span ${{ textContent: 'headLight' }}></span>
+      <span ${{ textContent: 'headIsolation' }}></span>
+      <span ${{ textContent: 'headTest' }}></span>
       <span ${{ textContent: 'headSource' }}></span>
     </div>
     <div class="rp-rows" ${{ itemize: 'profileRows' }}>
@@ -165,6 +180,12 @@ HostProfiles.template = html`
           <input type="number" min="0" step="256" data-field="diskMb" ${{ value: 'diskMb', '@data-name': 'name', onchange: '^onProfileField' }}>
           <input type="text" spellcheck="false" data-field="exclusive" ${{ value: 'exclusive', '@data-name': 'name', onchange: '^onProfileField' }}>
           <input type="checkbox" data-field="light" ${{ checked: 'light', '@data-name': 'name', onchange: '^onProfileField' }}>
+          <select data-field="isolation" ${{ value: 'isolation', '@data-name': 'name', onchange: '^onProfileField' }}>
+            <option value="standard" ${{ textContent: '^standardText' }}></option>
+            <option value="isolated" ${{ textContent: '^isolatedText' }}></option>
+            <option value="sandbox" ${{ textContent: '^sandboxText' }}></option>
+          </select>
+          <input type="checkbox" data-field="test" ${{ checked: 'test', '@data-name': 'name', onchange: '^onProfileField' }}>
           <span class="hp-source">
             <span ${{ textContent: 'source' }}></span>
             <sn-button variant="text" process-inner-html="false" ${{ '@data-name': 'name', '@disabled': 'notSaved', onclick: '^onProfileReset' }}><span ${{ textContent: 'resetText' }}></span></sn-button>
@@ -173,6 +194,7 @@ HostProfiles.template = html`
       </template>
     </div>
     <div class="rp-note" ${{ textContent: 'note' }}></div>
+    <div class="rp-note" ${{ textContent: 'isolationNote' }}></div>
   </sn-card>
 `;
 
@@ -192,7 +214,7 @@ pg-host-profiles {
 
   .hp-row {
     display: grid;
-    grid-template-columns: 120px repeat(4, minmax(64px, 0.6fr)) minmax(120px, 1.4fr) 56px minmax(140px, 1fr);
+    grid-template-columns: 120px repeat(4, minmax(64px, 0.6fr)) minmax(120px, 1.4fr) 56px minmax(104px, 0.8fr) 48px minmax(140px, 1fr);
     align-items: center;
     gap: var(--sn-space-xs);
   }
