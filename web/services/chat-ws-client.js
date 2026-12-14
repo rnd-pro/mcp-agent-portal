@@ -44,6 +44,22 @@ export class ChatWsClient {
     this._followedChats = new Map();
     /** @type {number} Last known messageCount from server */
     this._lastMessageCount = 0;
+    /** @type {Set<() => void>} Ends a live listener of send or resume without a view update */
+    this._liveListenerReleases = new Set();
+  }
+
+  /**
+   * Releases every live listener, pull timer and the socket without view updates, for a destroyed panel.
+   * Runs go on in the server; the next send or resume opens a new socket.
+   */
+  dispose() {
+    for (let release of [...this._liveListenerReleases]) release();
+    for (let chatId of [...this._pullTimers.keys()]) this._stopPull(chatId);
+    let ws = this._chatWs;
+    this._chatWs = null;
+    if (!ws) return;
+    ws.onclose = null;
+    try { ws.close(); } catch { /* already closed */ }
   }
 
   /**
@@ -173,7 +189,16 @@ export class ChatWsClient {
       let onMessage = null;
       let onClose = null;
       let release = this._follow(chatId, () => activeTaskId);
+      let isFinished = false;
+      let abandon = () => {
+        if (isFinished) return;
+        isFinished = true;
+        cleanup();
+        resolve('');
+      };
+      this._liveListenerReleases.add(abandon);
       let cleanup = () => {
+        this._liveListenerReleases.delete(abandon);
         this._stopPull(chatId);
         release();
         if (timeout) {
@@ -195,8 +220,6 @@ export class ChatWsClient {
         if (options.taskId) params.taskId = options.taskId;
         ws.send(JSON.stringify({ method: options.method || 'chat.send', params }));
       };
-
-      let isFinished = false;
 
       onClose = () => {
         if (isFinished) return;
@@ -363,6 +386,7 @@ export class ChatWsClient {
     let onClose = null;
     let release = this._follow(chatId, () => taskId);
     let cleanup = () => {
+      this._liveListenerReleases.delete(cleanup);
       this._stopPull(chatId);
       release();
       if (timeout) {
@@ -376,6 +400,8 @@ export class ChatWsClient {
     let sendMsg = () => {
       ws.send(JSON.stringify({ method: 'chat.resume', params: { chatId, taskId } }));
     };
+
+    this._liveListenerReleases.add(cleanup);
 
     onClose = () => {
       cleanup();

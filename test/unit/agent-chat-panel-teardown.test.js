@@ -33,10 +33,58 @@ customElements.define('chat-workspace', class extends HTMLElement {
   }
 });
 
+class FakeSocket extends EventTarget {
+  static OPEN = 1;
+  static opened = [];
+  readyState = FakeSocket.OPEN;
+
+  constructor() {
+    super();
+    FakeSocket.opened.push(this);
+  }
+
+  send() {}
+
+  close() {
+    this.readyState = 3;
+    this.dispatchEvent(new Event('close'));
+    this.onclose?.();
+  }
+
+  receive(method, params) {
+    this.dispatchEvent(new MessageEvent('message', {
+      data: JSON.stringify({
+        method,
+        params,
+      }),
+    }));
+  }
+}
+globalThis.WebSocket = FakeSocket;
+
+class FakeSpeechRecognition {
+  static active = new Set();
+
+  start() {
+    FakeSpeechRecognition.active.add(this);
+  }
+
+  abort() {
+    FakeSpeechRecognition.active.delete(this);
+  }
+
+  stop() {
+    FakeSpeechRecognition.active.delete(this);
+  }
+}
+window.SpeechRecognition = FakeSpeechRecognition;
+
 const { AgentChat } = await import('../../web/panels/AgentChat/AgentChat.js');
+const { events: dashEvents } = await import('../../web/dashboard-state.js');
 
 const DESTRUCTION_WAIT_MS = 150;
 const DELEGATION_POLL_MS = 3000;
+const LIVE_PULL_MS = 2000;
 
 let wait = (ms = 0) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -136,6 +184,54 @@ describe('AgentChat panel teardown', () => {
     let after = requests.filter((url) => url === '/api/state/tasks').length;
 
     assert.equal(after - before, 0, 'no status request after destroy');
+  });
+});
+
+describe('AgentChat voice and live updates', () => {
+  it('keeps wake listening across a layout move and stops it when the panel is destroyed', async () => {
+    let panel = mountPanel();
+    await wait(10);
+    await panel._toggleWakeMode();
+    assert.equal(FakeSpeechRecognition.active.size, 1, 'wake recognition runs');
+
+    let host = document.createElement('div');
+    document.body.appendChild(host);
+    host.appendChild(panel);
+    await wait(DESTRUCTION_WAIT_MS);
+    assert.equal(panel._wakeModeEnabled, true, 'wake mode stays on after a layout move');
+    assert.equal(FakeSpeechRecognition.active.size, 1, 'wake recognition still runs after a layout move');
+
+    panel.remove();
+    await wait(DESTRUCTION_WAIT_MS);
+    assert.equal(FakeSpeechRecognition.active.size, 0, 'wake recognition stops on destroy');
+  });
+
+  it('closes the chat socket and stops live pulls when the panel is destroyed', { timeout: 20000 }, async () => {
+    let panel = mountPanel();
+    await wait(10);
+    FakeSocket.opened = [];
+    panel._wsClient.resume('chat-1', 'task-1');
+    let [socket] = FakeSocket.opened;
+    socket.receive('chat.resumed', {
+      chatId: 'chat-1',
+      taskId: 'task-1',
+    });
+
+    panel.remove();
+    await wait(DESTRUCTION_WAIT_MS);
+    let liveUpdates = 0;
+    let countLiveUpdate = () => {
+      liveUpdates++;
+    };
+    dashEvents.addEventListener('chat-live-updated', countLiveUpdate);
+    try {
+      await wait(LIVE_PULL_MS + 500);
+    } finally {
+      dashEvents.removeEventListener('chat-live-updated', countLiveUpdate);
+    }
+
+    assert.equal(liveUpdates, 0, 'no live pull after destroy');
+    assert.equal(socket.readyState, 3, 'chat socket closed on destroy');
   });
 });
 

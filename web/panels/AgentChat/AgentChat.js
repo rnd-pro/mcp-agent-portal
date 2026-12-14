@@ -358,17 +358,18 @@ export class AgentChat extends Symbiote {
 
   disconnectedCallback() {
     this._disposeOverlayStackLayout();
-    this._stopWakeListening({ disableMode: true });
-    this._stopVoiceUiTimer();
-    this._audioRecorder.cancel();
-    this._voiceController.destroy();
-    this._removeVoicePreview();
     super.disconnectedCallback();
   }
 
   // A layout move disconnects and reconnects the panel without a new renderCallback, so teardown waits for destroy.
   destroyCallback() {
     this._teardown.abort();
+    this._stopWakeListening({ disableMode: true });
+    this._stopVoiceUiTimer();
+    this._audioRecorder.cancel();
+    this._voiceController.destroy();
+    this._removeVoicePreview();
+    this._wsClient?.dispose();
     clearInterval(this._delegationPoller);
     this._delegationPoller = null;
     // A destroyed panel can be connected again: it gets a fresh guard and loads its chat anew.
