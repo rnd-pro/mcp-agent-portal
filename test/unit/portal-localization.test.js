@@ -7,6 +7,7 @@ import { resetLocalization } from 'symbiote-ui/locale';
 import {
   configurePortalLocalization,
   getPortalLocaleOptions,
+  installPortalDomLocalization,
   localizePortalTree,
   resolvePortalLocaleMode,
   setPortalLocaleMode,
@@ -145,6 +146,44 @@ describe('portal localization bootstrap', () => {
 
     assert.equal(textNode.nodeValue, 'Голосовой ввод');
     assert.equal(input.placeholder, 'Спросите что-нибудь, @ для упоминаний, / для workflows');
+  });
+
+  it('watches the document for text to translate only when the locale is not English', () => {
+    let observed = [];
+    let OriginalObserver = globalThis.MutationObserver;
+    globalThis.MutationObserver = class {
+      observe(target) {
+        observed.push(target);
+      }
+
+      disconnect() {}
+    };
+    let body = {
+      nodeType: 1,
+      matches: () => false,
+      querySelectorAll: () => [],
+      ownerDocument: {
+        createTreeWalker: () => ({
+          nextNode: () => null,
+        }),
+      },
+    };
+    try {
+      for (let [search, expected] of [
+        ['?locale=en', 0],
+        ['?locale=ru', 1],
+      ]) {
+        observed = [];
+        configurePortalLocalization({
+          location: { pathname: '/', search },
+          document: { documentElement: { dataset: {}, lang: '', dir: '' } },
+        });
+        installPortalDomLocalization({ document: { body } });
+        assert.equal(observed.length, expected, search);
+      }
+    } finally {
+      globalThis.MutationObserver = OriginalObserver;
+    }
   });
 
   it('localizes open shadow roots and provider tree attributes', () => {
