@@ -7,17 +7,18 @@ import path from 'node:path';
 import { createJsonFileTaskSource } from '../../src/node/tracker-queue/task-sources.js';
 import { createTrackerQueue } from '../../src/node/tracker-queue/tracker-queue.js';
 import { formatClaim, parseClaim } from '../../src/node/tracker-queue/tracker-rows.js';
+import { createInstallationClock } from './fixtures/fake-google-sheets.js';
 
-let delay = ms => new Promise(resolve => setTimeout(resolve, ms));
-
+// Read and write delays run in the installation that reads or writes (see withInstallationDelays).
 function memorySource(records, timing = {}) {
-  let readDelay = timing.readDelay ?? (() => 0);
-  let writeDelay = timing.writeDelay ?? (() => 0);
   return {
     id: 'memory:test',
     records,
+    delays: {
+      read: timing.readDelay ?? (() => 0),
+      write: timing.writeDelay ?? (() => 0),
+    },
     async listRows() {
-      await delay(readDelay());
       return records.map((record, index) => ({
         rowKey: String(index + 1),
         fields: {
@@ -26,8 +27,23 @@ function memorySource(records, timing = {}) {
       }));
     },
     async updateRow(rowKey, patch) {
-      await delay(writeDelay());
       Object.assign(records[Number(rowKey) - 1], patch);
+    },
+  };
+}
+
+// The source as one installation sees it: its delays wait on that installation's clock, so they move it.
+function withInstallationDelays(source, sleep) {
+  if (!source.delays) return source;
+  return {
+    ...source,
+    async listRows(...args) {
+      await sleep(source.delays.read());
+      return source.listRows(...args);
+    },
+    async updateRow(...args) {
+      await sleep(source.delays.write());
+      return source.updateRow(...args);
     },
   };
 }
@@ -64,16 +80,20 @@ describe('tracker queue', () => {
     });
   });
 
+  // Each installation's clock moves only while it waits (the waits still take real time), so a loaded host that
+  // stalls the test process between a claim's read and write cannot push the claim past maxWriteLagMs.
   function queueFor(source, overrides = {}) {
     let installationId = overrides.installationId ?? 'inst-a';
+    let clock = createInstallationClock();
     return createTrackerQueue({
-      source,
+      source: withInstallationDelays(source, clock.sleep),
       dispatcher: overrides.dispatcher ?? fakeDispatcher(),
       workerId: 'worker-1',
       installationId,
       stateDir: path.join(tmpDir, `state-${installationId}`),
       settleMs: 40,
       maxWriteLagMs: 20,
+      ...clock,
       ...overrides,
     });
   }

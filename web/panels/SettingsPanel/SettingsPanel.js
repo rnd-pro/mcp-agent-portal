@@ -21,6 +21,7 @@ import { openResourcePolicy } from '../../common/open-resource-policy.js';
 import { createPanelPolling } from '../../common/panel-polling.js';
 import { getJson, postJson } from '../../common/http.js';
 import { createLatest } from '../../common/request-scope.js';
+import { createSettingsLoadState, saveFromControl } from './settings-load.js';
 
 const MODEL_PROVIDERS = ['opencode', 'antigravity', 'claude', 'codex'];
 
@@ -88,7 +89,7 @@ export class SettingsPanel extends Symbiote {
   init$ = {};
   _providerAuthRefreshInFlight = null;
   _teardown = new AbortController();
-  // Saves are single-flight: a second press while one is on its way joins it instead of sending again.
+  // Saves and the backend info load are single-flight: a second press while one is on its way joins it.
   _saves = createLatest();
   // Status, approvals and provider sign-in refresh while the panel is shown; a hidden or moved panel pauses them.
   _polling = createPanelPolling([
@@ -123,6 +124,15 @@ export class SettingsPanel extends Symbiote {
     this.ref.resetDataBtn.onclick = () => this.resetData();
     this.ref.lanAccessInput.onchange = () => this.saveNetworkAccessSettings();
     this.ref.localeModeInput.onchange = () => this.saveLocalizationSettings();
+    this._settingsLoad = createSettingsLoadState({
+      controls: () => this._settingsControls(),
+      cards: () => [this.ref.languageCard, this.ref.voiceCard, this.ref.networkCard, this.ref.integrationsCard, this.ref.agentPortalCard],
+      notice: this.ref.loadNotice,
+      noticeText: this.ref.loadNoticeText,
+      retry: this.ref.loadRetryBtn,
+    });
+    this.ref.loadRetryBtn.textContent = tPortal('text.retry');
+    this.ref.loadRetryBtn.onclick = () => this.fetchSettings();
     this._renderLocaleModeOptions();
     this.fetchInfo();
     this.fetchSettings();
@@ -137,6 +147,7 @@ export class SettingsPanel extends Symbiote {
   }
 
   async fetchSettings() {
+    this._settingsLoad.begin();
     try {
       let r = await getJson("/api/settings");
       if (r.telegramToken) {
@@ -150,9 +161,23 @@ export class SettingsPanel extends Symbiote {
       this._applyVoiceInputSettings(r.voiceInput || {});
       this._applyAgentPortalSettings(r.agentPortal || {});
       if (this._lastNetworkAccess) this._renderNetworkAccess(this._lastNetworkAccess);
+      this._settingsLoad.succeed();
     } catch (e) {
-      console.error('Failed to fetch settings:', e);
+      this._settingsLoad.fail(e);
     }
+  }
+
+  /** Controls whose values come from the stored settings. */
+  _settingsControls() {
+    return [
+      this.ref.localeModeInput,
+      ...this.ref.voiceCard.querySelectorAll('input'),
+      this.ref.lanAccessInput,
+      this.ref.telegramTokenInput,
+      this.ref.telegramChatIdInput,
+      this.ref.saveSettingsBtn,
+      ...this.ref.agentPortalCard.querySelectorAll('input'),
+    ];
   }
 
   // "Saved" appears only after the server confirmed the save; a failure shows the server's text.
@@ -210,8 +235,13 @@ export class SettingsPanel extends Symbiote {
 
   async saveLocalizationSettings() {
     let localization = this._readLocalizationSettings();
+    let storedMode = this._settings.localization?.mode || getLocalization().mode;
     try {
-      await this._saves.run(settingsScope('localization'), () => postJson('/api/settings', { localization }));
+      await saveFromControl(
+        this.ref.localeModeInput,
+        () => this._saves.run(settingsScope('localization'), () => postJson('/api/settings', { localization })),
+        () => { this.ref.localeModeInput.value = storedMode; },
+      );
       this._settings = { ...this._settings, localization };
       setPortalLocaleMode(localization.mode);
       setStatus(this.ref.languageStatus, tPortal('settings.language.saved'), 'success');
@@ -305,9 +335,14 @@ export class SettingsPanel extends Symbiote {
   }
 
   async saveNetworkAccessSettings() {
+    let storedLan = this._settings.agentPortal?.networkAccess?.lanEnabled === true;
     try {
       let agentPortal = this._readAgentPortalSettings();
-      await this._saves.run(settingsScope('network'), () => postJson('/api/settings', { agentPortal }));
+      await saveFromControl(
+        this.ref.lanAccessInput,
+        () => this._saves.run(settingsScope('network'), () => postJson('/api/settings', { agentPortal })),
+        () => { this.ref.lanAccessInput.checked = storedLan; },
+      );
       this._settings = { ...this._settings, agentPortal };
       this._renderNetworkAccess(this._lastNetworkAccess || null);
       setStatus(this.ref.restartStatus, tPortal('text.networkSettingSaved'), "warning");
@@ -346,6 +381,7 @@ export class SettingsPanel extends Symbiote {
 
   destroyCallback() {
     this._teardown.abort();
+    this._settingsLoad?.dispose();
   }
 
   suspendLayout() {
@@ -539,10 +575,19 @@ export class SettingsPanel extends Symbiote {
     }
   }
 
-  async fetchInfo() {
-    let loading = renderEmptyState(tPortal('text.loading'));
-    loading.classList.add("pg-stg-pulse");
-    this.ref.backendCard.replaceChildren(loading);
+  fetchInfo() {
+    return this._saves.run(settingsScope('info'), () => this._loadInfo());
+  }
+
+  // A refresh keeps the shown backend facts until the new ones arrive; only the first load shows Loading.
+  async _loadInfo() {
+    let card = this.ref.backendCard;
+    if (!this._infoShown) {
+      let loading = renderEmptyState(tPortal('text.loading'));
+      loading.classList.add("pg-stg-pulse");
+      card.replaceChildren(loading);
+    }
+    card.setAttribute('aria-busy', 'true');
     try {
       let [info, instances, modelsInfo] = await Promise.all([
         fetch("/api/project-info").then((res) => res.json()),
@@ -569,6 +614,7 @@ export class SettingsPanel extends Symbiote {
         renderMetric("PID", info.pid || "—"),
         renderMetric(tPortal('text.connectedAgents'), info.agents ?? "—"),
       );
+      this._infoShown = true;
       this._renderNetworkAccess(info.networkAccess || null);
 
       let n = this.ref.instanceList;
@@ -591,9 +637,12 @@ export class SettingsPanel extends Symbiote {
       }
     } catch (t) {
       console.error("[SettingsPanel] fetch error:", t);
-      this.ref.backendCard.replaceChildren(
+      this._infoShown = false;
+      card.replaceChildren(
         renderEmptyState(tPortal('text.errorWithMessage', { message: t.message }), "error"),
       );
+    } finally {
+      card.setAttribute('aria-busy', 'false');
     }
   }
 

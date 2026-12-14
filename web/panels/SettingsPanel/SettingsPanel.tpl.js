@@ -11,6 +11,10 @@ export default`
   </div>
 </sn-card>
 <div ref="restartStatus" class="stg-status"></div>
+<sn-banner process-inner-html="false" ref="loadNotice" hidden>
+  <span ref="loadNoticeText"></span>
+  <sn-button size="sm" ref="loadRetryBtn" hidden></sn-button>
+</sn-banner>
 <div ref="providerAuthSummary" class="pm-auth-summary" hidden></div>
 
 <sn-card process-inner-html="false" class="pg-language-settings" ref="languageCard">

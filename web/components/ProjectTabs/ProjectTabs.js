@@ -1,10 +1,15 @@
 import { ProjectTabs } from 'symbiote-ui/ui/layout';
 import { navigate, getRoute, parseQuery } from 'symbiote-ui/layout';
 import { uiPrompt } from 'symbiote-ui/ui/helpers';
+import { ToastRegion } from 'symbiote-ui/ui/display';
 import 'symbiote-ui/ui/menu';
 import { state as dashState, events as dashEvents, emit as dashEmit } from '../../dashboard-state.js';
 import { stateSync } from '../../state-sync.js';
 import { tPortal } from '../../common/localization.js';
+import { postJson as postJsonStrict } from '../../common/http.js';
+import '../../common/async-feedback-locales.js';
+import { createTabOperations } from './tab-operations.js';
+import { markStaleWhileDisconnected } from '../../common/connection-stale.js';
 import { tabBadges } from './project-tab-badges.js';
 import { GLOBAL_WORKSPACE_ID, rememberWorkspaceRoute, workspaceRouteFor } from './workspace-routes.js';
 import { globalTabOptions } from './global-workspace.js';
@@ -14,6 +19,20 @@ export { readWorkspaceRoute } from './workspace-routes.js';
 
 let configured = new WeakSet();
 const SUMMARY_REFRESH_MS = 1000;
+
+// Open, hide, pin and reorder: the tab is busy (disabled, strip aria-busy) until the server answers; a failure
+// restores the previous tabs and shows the server's text.
+let tabOperations = createTabOperations({
+  render: () => {
+    let strip = document.querySelector('project-tabs');
+    if (strip) renderProjectTabs(strip);
+  },
+  notify: (message) => ToastRegion.show({
+    variant: 'error',
+    message,
+    dismissLabel: tPortal('text.close'),
+  }),
+});
 
 function updateFavicon(activeColor) {
   let link = document.querySelector("link[rel*='icon']") || document.createElement('link');
@@ -89,8 +108,14 @@ function renderProjectTabs(el) {
       icon: 'folder',
       closeable: true,
       pinned: Boolean(proj.tab?.pinned),
+      disabled: tabOperations.isBusy(id),
       badges: tabBadges(summary[id]),
     });
+  }
+  if (tabOperations.busy) {
+    el.setAttribute('aria-busy', 'true');
+  } else {
+    el.removeAttribute('aria-busy');
   }
 
   el.setTabs(tabs, activeId, {
@@ -143,8 +168,11 @@ export async function showProject(id) {
   if (!id) return;
   rememberCurrentWorkspaceRoute();
   if (!(dashState.openProjectIds || []).includes(id)) {
-    let data = await postJson('/api/projects/open', { id });
-    if (!data.ok) return;
+    let opened = await tabOperations.run([id], {
+      request: () => postJsonStrict('/api/projects/open', { id }),
+      failureKey: 'tabs.openFailed',
+    });
+    if (!opened) return;
     await fetchHistory();
   }
   activateWorkspaceRoute(id);
@@ -153,11 +181,17 @@ export async function showProject(id) {
 async function openNewProject(projectPath) {
   rememberCurrentWorkspaceRoute();
   let name = projectPath.split('/').pop() || projectPath;
-  let data = await postJson('/api/projects/open', { name, path: projectPath });
-  if (data.ok) {
-    await fetchHistory();
-    activateWorkspaceRoute(data.id);
-  }
+  /** @type {{ id?: string } | null} */
+  let data = null;
+  let opened = await tabOperations.run([`path:${projectPath}`], {
+    request: async () => {
+      data = await postJsonStrict('/api/projects/open', { name, path: projectPath });
+    },
+    failureKey: 'tabs.openFailed',
+  });
+  if (!opened || !data?.id) return;
+  await fetchHistory();
+  activateWorkspaceRoute(data.id);
 }
 
 async function showAddDialog() {
@@ -190,11 +224,50 @@ async function chooseProjectFolder() {
   if (data.path) await openNewProject(data.path);
 }
 
+// The tab stays, busy, until the server hid it; a failure keeps it and shows the error.
 async function hideProject(id) {
-  await postJson('/api/projects/close', { id });
+  let hidden = await tabOperations.run([id], {
+    request: () => postJsonStrict('/api/projects/close', { id }),
+    failureKey: 'tabs.closeFailed',
+  });
+  if (!hidden) return;
   dashState.openProjectIds = (dashState.openProjectIds || []).filter((item) => item !== id);
   if (getProjectIdFromRoute() === id) activateWorkspaceRoute(GLOBAL_WORKSPACE_ID);
   dashEmit('projects-history-updated', dashState.projectHistory);
+}
+
+// The pin shows at once; a failure restores the previous pin.
+function setTabPinned(id, pinned) {
+  return tabOperations.run([id], {
+    apply: () => setProjectPinned(id, pinned),
+    rollback: () => setProjectPinned(id, !pinned),
+    request: () => postJsonStrict('/api/projects/tab', { id, pinned }),
+    failureKey: 'tabs.pinFailed',
+  });
+}
+
+function setProjectPinned(id, pinned) {
+  let project = projectById(id);
+  if (!project) return;
+  project.tab = {
+    ...project.tab,
+    pinned,
+  };
+}
+
+// The new order shows at once; a failure restores the previous order.
+function reorderTabs(order) {
+  let previous = [...(dashState.openProjectIds || [])];
+  return tabOperations.run(order, {
+    apply: () => {
+      dashState.openProjectIds = order;
+    },
+    rollback: () => {
+      dashState.openProjectIds = previous;
+    },
+    request: () => postJsonStrict('/api/projects/tabs/order', { ids: order }),
+    failureKey: 'tabs.reorderFailed',
+  });
 }
 
 let tabMenu = null;
@@ -208,7 +281,7 @@ function showTabMenu(detail) {
     {
       label: detail.pinned ? tPortal('tabs.unpin') : tPortal('tabs.pin'),
       icon: 'push_pin',
-      action: () => postJson('/api/projects/tab', { id: detail.id, pinned: !detail.pinned }),
+      action: () => setTabPinned(detail.id, !detail.pinned),
     },
     {
       label: tPortal('tabs.hide'),
@@ -277,8 +350,7 @@ function configureProjectTabs(el) {
   el.addEventListener('project-tabs-reorder', /** @param {CustomEvent} event */ (event) => {
     let order = event.detail?.order;
     if (!Array.isArray(order)) return;
-    dashState.openProjectIds = order;
-    postJson('/api/projects/tabs/order', { ids: order });
+    reorderTabs(order);
   });
   el.addEventListener('project-tabs-menu', /** @param {CustomEvent} event */ (event) => showTabMenu(event.detail));
 
@@ -298,6 +370,8 @@ function configureProjectTabs(el) {
   stateSync.on('projects', refreshHistory);
   for (let key of ['workflowCards', 'workflowRuns']) stateSync.on(key, refreshSummary);
   fetchSummary();
+  // The badges come from live updates: while they are disconnected the strip says its badges may be out of date.
+  markStaleWhileDisconnected(el, () => tPortal('tabs.stale'));
 
   rememberCurrentWorkspaceRoute();
   markRouteSeen();
