@@ -437,11 +437,12 @@ function handleRoute() {
   }
   handleProjectSwitch(projectId);
 
-  // Explorer file routing
+  // Explorer file routing; `line` opens the file at that line.
   if (section === 'explorer' && subPath) {
     state.activeFile = subPath;
+    let line = Number(globals.line) || null;
     frameOrTimeout(() => {
-      emit('file-selected', { path: subPath, projectId, fromRoute: true });
+      emit('file-selected', { path: subPath, line, projectId, fromRoute: true });
     });
   }
 }
@@ -529,6 +530,8 @@ async function u() {
       let route = getRoute();
       if (filePath && route.panel === "explorer") {
         let currentParams = parseQuery(route.query);
+        delete currentParams.line;
+        if (e.detail.line) currentParams.line = String(e.detail.line);
         history.replaceState(null, "", "#" + buildHash('explorer', filePath, currentParams));
       }
     });

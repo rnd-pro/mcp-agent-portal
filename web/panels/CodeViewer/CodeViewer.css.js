@@ -5,12 +5,14 @@ export default `
 
   pg-code-viewer {
     --sn-code-gutter-bg: var(--sn-sys-surface);
-    display: block;
+    display: flex;
+    flex-direction: column;
     height: 100%;
     overflow: hidden;
 
     sn-async-state {
-      height: 100%;
+      flex: 1;
+      min-block-size: 0;
     }
   }
   pg-code-viewer source-viewer {

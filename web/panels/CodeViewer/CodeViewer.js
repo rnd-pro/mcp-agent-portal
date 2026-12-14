@@ -16,6 +16,10 @@ import { frameOrTimeout } from '../../common/frame.js';
 import { createLatest, loadInto } from '../../common/request-scope.js';
 import { tPortal } from '../../common/localization.js';
 import { loadSourceEngine } from '../../common/source-engine.js';
+import { SOURCE_ENGINE_EVENTS } from 'symbiote-ui/display/source-engine';
+import { CodeNavigator } from './code-navigator.js';
+import { historyKey } from '../../common/code-navigation.js';
+import './CodeNavList.js';
 import template from "./CodeViewer.tpl.js";
 import css from "./CodeViewer.css.js";
 
@@ -107,9 +111,18 @@ function fileScope(projectId, path) {
 export class CodeViewer extends Symbiote {
   _fileRequests = createLatest();
   _teardown = new AbortController();
+  /** @type {{ path: string, projectId: string | null, text: string } | null} the file the viewer shows */
+  _shown = null;
+  _navigator = new CodeNavigator({
+    viewer: () => this._getSourceViewer(),
+    list: () => this.ref.navList,
+    current: () => this._shown,
+    onChange: () => this._emitMenuActions(),
+  });
 
   initCallback() {
     this._getSourceViewer()?.setSourceEngine(loadSourceEngine);
+    this._initNavigation();
     this.addEventListener("source-viewer-show-graph", (event) => {
       const path = event.detail?.path;
       if (path) {
@@ -126,26 +139,84 @@ export class CodeViewer extends Symbiote {
 
     let { signal } = this._teardown;
     // A viewer opens files of its own workspace's project only; other workspaces keep their own file.
-    events.addEventListener("file-selected", (event) => {
+    events.addEventListener("file-selected", /** @param {CustomEvent} event */ (event) => {
       let projectId = event.detail.projectId || getActiveRouteProjectId();
       if (!panelShowsProject(this, projectId)) return;
-      this._loadFile(event.detail.path, projectId);
+      this._openLocation(event.detail.path, projectId, event.detail.line, event.detail.symbol, event.detail.source === 'code-navigation');
     }, { signal });
-    events.addEventListener("follow-focus-changed", (event) => {
+    events.addEventListener("follow-focus-changed", /** @param {CustomEvent} event */ (event) => {
       const detail = event.detail;
       if (detail.type !== "file" || !detail.target) return;
       let projectId = getActiveRouteProjectId();
       if (!panelShowsProject(this, projectId)) return;
-      this._loadFile(detail.target, projectId);
-      if (detail.meta?.startLine) {
-        setTimeout(() => this._getSourceViewer()?.scrollToLine?.(detail.meta.startLine), 200);
-      }
+      this._openLocation(detail.target, projectId, detail.meta?.startLine);
     }, { signal });
 
     let projectId = getActiveRouteProjectId();
     if (state.activeFile && panelShowsProject(this, projectId)) {
       frameOrTimeout(() => this._loadFile(state.activeFile, projectId));
     }
+  }
+
+  _initNavigation() {
+    this.addEventListener(SOURCE_ENGINE_EVENTS.navigate, /** @param {CustomEvent} event */ (event) => this._navigator.handleRequest(event.detail));
+    this.addEventListener("code-nav-select", /** @param {CustomEvent} event */ (event) => this._navigator.open(event.detail));
+    this.addEventListener("panel-menu-action", /** @param {CustomEvent} event */ (event) => {
+      if (this._navigator.runMenuAction(event.detail?.actionId)) this._emitMenuActions();
+    });
+    // Capture phase: the engine's own Alt+Arrow word moves would otherwise take the history keys.
+    this.addEventListener("keydown", /** @param {KeyboardEvent} event */ (event) => {
+      let direction = historyKey(event);
+      if (!direction) return;
+      event.preventDefault();
+      event.stopPropagation();
+      this._navigator[direction]();
+    }, { capture: true });
+    // The layout node takes menu actions once it is set up around the panel, a frame after the panel's own init.
+    frameOrTimeout(() => this._emitMenuActions());
+  }
+
+  _emitMenuActions() {
+    this.dispatchEvent(new CustomEvent("panel-menu-actions", {
+      bubbles: true,
+      composed: true,
+      detail: {
+        actions: this._navigator.menuActions(),
+      },
+    }));
+  }
+
+  /**
+   * Opens a file at a line; a symbol without a line is resolved by name. The file shown already only moves.
+   * @param {string} path
+   * @param {string | null} projectId
+   * @param {number | null} [line]
+   * @param {string} [symbol]
+   * @param {boolean} [focus] a navigation jump keeps the keyboard in the code, for the next F12 or Back key
+   */
+  async _openLocation(path, projectId, line, symbol, focus = false) {
+    let target = Number(line) || null;
+    if (!target && symbol) {
+      target = (await this._navigator.resolveSymbol(symbol).catch(() => null))?.line || null;
+    }
+    if (target && this._shown?.path === path && this._shown.projectId === projectId) {
+      this._revealLine(target, focus);
+      return;
+    }
+    this._loadFile(path, projectId, target, focus);
+  }
+
+  /**
+   * @param {number} line
+   * @param {boolean} [focus]
+   */
+  _revealLine(line, focus = false) {
+    this._navigator.shownLine = line;
+    frameOrTimeout(() => {
+      let viewer = this._getSourceViewer();
+      viewer?.scrollToLine(line);
+      if (focus) viewer?.focusCode();
+    });
   }
 
   destroyCallback() {
@@ -166,11 +237,12 @@ export class CodeViewer extends Symbiote {
     return /** @type {SourceViewer | null} */ (this.querySelector("source-viewer"));
   }
 
-  async _loadFile(path, projectId = getActiveRouteProjectId()) {
+  async _loadFile(path, projectId = getActiveRouteProjectId(), line = null, focus = false) {
     const viewer = this._getSourceViewer();
     if (!viewer) return;
 
     this._lastLoad = { path, projectId };
+    this._shown = null;
     const lang = getSourceLanguage(path);
 
     const directoryIndex = directoryIndexFromSkeleton(state.skeleton);
@@ -198,7 +270,11 @@ export class CodeViewer extends Symbiote {
       api("/api/raw-file", { path, projectId }, { signal }).catch(() => null),
     ]), {
       clear: () => viewer.showEmpty(path),
-      apply: ([file, rawFile]) => this._showLoadedFile(viewer, path, projectId, lang, file, rawFile),
+      apply: ([file, rawFile]) => {
+        this._showLoadedFile(viewer, path, projectId, lang, file, rawFile);
+        if (line) this._revealLine(line, focus);
+        this._emitMenuActions();
+      },
     });
   }
 
@@ -210,6 +286,7 @@ export class CodeViewer extends Symbiote {
         : file.content || JSON.stringify(file, null, 2);
     const raw = file.raw || rawFile?.content || code;
     const isReadable = !(file.ctxTok && file.ctxTok > 0);
+    this._shown = { path, projectId, text: raw };
 
     const document = createSourceDocument(
       { content: code, raw },

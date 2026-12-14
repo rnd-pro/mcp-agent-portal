@@ -50,7 +50,7 @@ import {
   PinExpansion,
   ForceLayout,
 } from 'symbiote-ui/canvas';
-import { getGraphUrlParams, parseGraphHash, updateHashParam } from 'symbiote-ui/layout';
+import { buildHash, getGraphUrlParams, parseGraphHash, updateHashParam } from 'symbiote-ui/layout';
 import 'symbiote-ui/ui/canvas';
 import 'symbiote-ui/ui/control';
 import 'symbiote-ui/ui/display';
@@ -442,7 +442,13 @@ export class DepGraph extends Symbiote {
       for (const [key, value] of clickAction.hashUpdates) {
         this._updateHashParam(key, value);
       }
-      if (clickAction.fileEvent) emit('file-selected', clickAction.fileEvent);
+      // A function or class node opens its file at the declaration, resolved by name in the Code panel.
+      if (clickAction.fileEvent) {
+        emit('file-selected', {
+          ...clickAction.fileEvent,
+          ...(symbol?.name ? { symbol: symbol.name } : {}),
+        });
+      }
 
     });
 
@@ -474,9 +480,14 @@ export class DepGraph extends Symbiote {
         this._exploreFromNode(toolbarAction.nodeId);
       } else if (toolbarAction?.type === 'open-file' && this._routePrefix === 'follow') {
         state.activeFile = toolbarAction.file;
-        emit('file-selected', { path: toolbarAction.file, source: 'canvas' });
+        let symbolName = this._symbolMap?.get(nodeId)?.name;
+        emit('file-selected', {
+          path: toolbarAction.file,
+          source: 'canvas',
+          ...(symbolName ? { symbol: symbolName } : {}),
+        });
       } else if (toolbarAction?.type === 'open-file') {
-        window.location.hash = toolbarAction.hash;
+        this._openInExplorer(toolbarAction.file, this._symbolMap?.get(nodeId)?.name);
       } else if (toolbarAction?.type === 'drill-node') {
         this._pgCanvasGraph?.drill(toolbarAction.nodeId);
       }
@@ -1662,10 +1673,15 @@ export class DepGraph extends Symbiote {
     if (!isStructured) {
       if (!this._pinExpansion) {
         this._pinExpansion = new PinExpansion(this._canvas, {
+          // A pin without a line in the skeleton opens at its declaration, resolved by name.
           onPinClick: (pin, _nodeId) => {
             if (pin.file) {
               state.activeFile = pin.file;
-              emit('file-selected', { path: pin.file, line: pin.line || 1 });
+              emit('file-selected', {
+                path: pin.file,
+                line: pin.line || null,
+                symbol: pin.name,
+              });
             }
           }
         });
@@ -1887,6 +1903,20 @@ export class DepGraph extends Symbiote {
       this._emitGraphMenuActions();
     });
     this._emitGraphMenuActions();
+  }
+
+  /**
+   * Opens a file in the Explorer of this project, at a symbol's declaration when the node is a function or class.
+   * @param {string} file
+   * @param {string} [symbolName]
+   */
+  async _openInExplorer(file, symbolName) {
+    let project = getActiveRouteProjectId();
+    let line = symbolName ? Number((await api('/api/expand', { symbol: symbolName }).catch(() => null))?.line) || null : null;
+    window.location.hash = buildHash('explorer', file, {
+      ...(project ? { project } : {}),
+      ...(line ? { line: String(line) } : {}),
+    });
   }
 
   _emitGraphMenuActions() {

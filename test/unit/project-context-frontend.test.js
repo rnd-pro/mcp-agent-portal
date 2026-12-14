@@ -31,7 +31,7 @@ describe('project scoped frontend data loading', () => {
     assert.match(source, /if \(!sourceProjectId\) return !requiresPublicSource;/);
     assert.match(source, /if \(!skeletonMatchesProject\(sk, projectId\)\) return;/);
     assert.match(source, /routeProjectId \|\| dashState\.activeProjectId \|\| null/);
-    assert.match(source, /emit\('file-selected', \{ path: subPath, projectId, fromRoute: true \}\)/);
+    assert.match(source, /emit\('file-selected', \{ path: subPath, line, projectId, fromRoute: true \}\)/);
     assert.match(source, /new URL\(path, baseUrl\)/);
     assert.ok(source.includes("String(e.prefix || '').replace(/^\\/+/, '')"));
   });
@@ -42,7 +42,7 @@ describe('project scoped frontend data loading', () => {
     let localeSource = readSource('web/common/portal-locales.js');
 
     assert.match(codeViewerSource, /_fileRequests = createLatest\(\);/);
-    assert.match(codeViewerSource, /let projectId = event\.detail\.projectId \|\| getActiveRouteProjectId\(\);\s+if \(!panelShowsProject\(this, projectId\)\) return;\s+this\._loadFile\(event\.detail\.path, projectId\)/);
+    assert.match(codeViewerSource, /let projectId = event\.detail\.projectId \|\| getActiveRouteProjectId\(\);\s+if \(!panelShowsProject\(this, projectId\)\) return;\s+this\._openLocation\(event\.detail\.path, projectId, event\.detail\.line, event\.detail\.symbol,/);
     assert.match(codeViewerSource, /api\("\/api\/file", \{ path, projectId \}, \{ signal \}\)/);
     assert.match(codeViewerSource, /loadInto\(this\.ref\.region, this\._fileRequests, fileScope\(projectId, path\)/);
     assert.match(codeViewerSource, /resolveProjectPath\(path, projectId\)/);

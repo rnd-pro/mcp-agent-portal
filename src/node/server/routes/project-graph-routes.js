@@ -2,6 +2,7 @@ import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { validateProjectGraphMetadata } from 'symbiote-ui/graph';
 import { resolveProjectDir } from '../../git-working-changes.js';
+import { WORKTREE, readRangeChanges, resolveCommit } from '../../review/git-review-range.js';
 import { getStateGraph } from '../../state-graph.js';
 import { json, parseBody } from './http.js';
 
@@ -25,6 +26,28 @@ function resolveProjectGraphMetadataRoot(context, projectId, requestedRoot) {
   return root;
 }
 
+/**
+ * The files a range changes, read with Git in the project's own folder (never the server's working folder):
+ * `base`..`head`, or the working tree against `base` (HEAD by default) when there is no head.
+ * @param {string} projectDir
+ * @param {{ base?: string|null, head?: string|null }} range
+ */
+export async function readProjectChangedFiles(projectDir, { base, head } = {}) {
+  let baseSha = await resolveCommit(projectDir, base || 'HEAD');
+  let headSha = head ? await resolveCommit(projectDir, head) : WORKTREE;
+  let { changes, truncated } = await readRangeChanges(projectDir, baseSha, headSha);
+  return {
+    base: baseSha,
+    head: headSha,
+    truncated,
+    files: changes.map((change) => ({
+      path: change.path,
+      status: change.status,
+      submodule: change.submodule,
+    })),
+  };
+}
+
 async function writeJsonAtomic(filePath, data) {
   let dir = path.dirname(filePath);
   await fs.mkdir(dir, { recursive: true });
@@ -44,6 +67,22 @@ export function createProjectGraphRoutes(ctx) {
   });
 
   return {
+    'GET /api/project-graph/changed-files': async (req, res) => {
+      try {
+        let url = new URL(req.url, 'http://localhost');
+        let projectDir = resolveProjectDir(url.searchParams.get('projectId'), getContext());
+        json(res, {
+          ok: true,
+          ...await readProjectChangedFiles(projectDir, {
+            base: url.searchParams.get('base'),
+            head: url.searchParams.get('head'),
+          }),
+        });
+      } catch (err) {
+        json(res, { error: err.message }, 400);
+      }
+    },
+
     'GET /api/project-graph-metadata': async (req, res) => {
       try {
         let url = new URL(req.url, 'http://localhost');
