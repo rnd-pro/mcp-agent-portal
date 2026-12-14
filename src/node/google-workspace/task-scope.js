@@ -10,6 +10,7 @@
 import crypto from 'node:crypto';
 import { TASK_SCOPE_SCHEMA } from '../../../packages/agent-pool-mcp/src/runner/agent-access.js';
 import { consultationLayerOf } from '../../../packages/agent-pool-mcp/src/runner/consultation-modes.js';
+import { grantSummary } from '../../../packages/agent-pool-mcp/src/capabilities/grant.js';
 import { googleIdsIn, normalizeAgentScope, trackerSpreadsheetIds } from './agent-scope.js';
 
 export { TASK_SCOPE_SCHEMA };
@@ -43,9 +44,11 @@ export function isTaskScope(route) {
  * @param {string|null} [input.projectId]
  * @param {{id?: string, title?: string, body?: string, acceptance?: string[]|string, consultation?: object}|null} [input.workItem]
  * @param {boolean} [input.readOnly] a read-only run never writes
+ * @param {import('../../../packages/agent-pool-mcp/src/capabilities/grant.js').CapabilityGrant|null} [input.capabilities]
+ *   the task's capability grant (resource-policy/capability-grant.js)
  * @returns {TaskScope}
  */
-export function resolveTaskScope({ config = {}, role = null, stage = null, projectId = null, workItem = null, readOnly = false }) {
+export function resolveTaskScope({ config = {}, role = null, stage = null, projectId = null, workItem = null, readOnly = false, capabilities = null }) {
   let setting = normalizeAgentScope(config?.plugins?.['google-workspace']?.agentScope ?? {}, {
     trackerIds: trackerSpreadsheetIds(config),
   });
@@ -86,6 +89,9 @@ export function resolveTaskScope({ config = {}, role = null, stage = null, proje
     revisionGuard: setting.revisionGuard,
     parentFingerprint: null,
     consultation: consultationLayerOf(workItem?.consultation),
+    ...(capabilities ? {
+      capabilities,
+    } : {}),
   };
   return {
     ...scope,
@@ -110,5 +116,8 @@ export function taskScopeSummary(scope) {
     denied: scope.deny.length,
     write: [...scope.write],
     readOnly: scope.readOnly,
+    ...(scope.capabilities ? {
+      capabilities: grantSummary(scope.capabilities),
+    } : {}),
   };
 }
