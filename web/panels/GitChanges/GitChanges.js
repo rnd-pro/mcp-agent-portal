@@ -100,7 +100,11 @@ export class GitChanges extends Symbiote {
     let selected = this.#ownSelection(this.#routeSelection());
     let key = selected ? changeKey(selected) : '';
     if (key !== (this.#selected ? changeKey(this.#selected) : '')) {
-      if (this.#files.has(key)) {
+      if (!selected) {
+        this.#clearSelection({
+          writeRoute: false,
+        });
+      } else if (this.#files.has(key)) {
         this.selectChange(key);
       } else {
         // The named change is not listed yet: the old one goes away and the new one opens when its list arrives.
