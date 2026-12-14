@@ -1,5 +1,9 @@
 import { listRuntimeStatuses } from '../ops/runtime.js';
 import { createDevPlaneStatus } from '../dev-plane/status.js';
+import { OperationLedger } from '../../../packages/agent-pool-mcp/src/operations/operation-ledger.js';
+import { hostResourcesSnapshot } from '../../../packages/agent-pool-mcp/src/operations/snapshot.js';
+
+const HOST_HISTORY_LIMIT = 20;
 
 /** JSON response helper */
 function json(res, data, status = 200) {
@@ -45,11 +49,12 @@ function getHealthStatus(proxyManager) {
 
 /**
  * Build non-destructive runtime API routes.
- * @param {{ proxyManager: any, projectRoot: string, env?: NodeJS.ProcessEnv, config?: object }} ctx
+ * @param {{ proxyManager: any, projectRoot: string, env?: NodeJS.ProcessEnv, config?: object, operations?: OperationLedger }} ctx
  * @returns {Record<string, (req: any, res: any) => void>}
  */
 export function createRuntimeRoutes(ctx) {
   let { proxyManager, projectRoot, env = process.env, config = {} } = ctx;
+  let operations = ctx.operations ?? null;
 
   return {
     'GET /api/runtime': (_req, res) => {
@@ -89,6 +94,25 @@ export function createRuntimeRoutes(ctx) {
         monitors: collectionSize(proxyManager?.monitors),
         runtimeStatusCount: runtimeStatuses.length,
       });
+    },
+
+    // Read-only host resources view: signals, operation queue and leases, history, agent slots.
+    'GET /api/runtime/host': (_req, res) => {
+      try {
+        operations ??= new OperationLedger();
+        json(res, {
+          ok: true,
+          ...hostResourcesSnapshot({
+            operations,
+            historyLimit: HOST_HISTORY_LIMIT,
+          }),
+        });
+      } catch (error) {
+        json(res, {
+          ok: false,
+          error: error.message,
+        }, 500);
+      }
     },
   };
 }
