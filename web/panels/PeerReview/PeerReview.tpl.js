@@ -1,43 +1,44 @@
+import { tPortal } from '../../common/localization.js';
+
+// The panel chrome names the review, so the list pane is titled by its form and the detail pane by the feedback.
 export default `
 <sn-list-detail-shell process-inner-html="false"
   has-detail
-  sidebar-title="Peer Review"
+  sidebar-title="${tPortal('text.initiateConsultation')}"
   sidebar-icon="forum"
-  detail-title="Peer Feedback"
+  detail-title="${tPortal('peerReview.feedback')}"
   detail-icon="psychology"
 >
   <div slot="list" class="pr-input-stack">
     <sn-card>
-      <h3 slot="title">Initiate Consultation</h3>
-
       <sn-field>
-        <label slot="label">Context</label>
-        <textarea id="pr-context" placeholder="Paste relevant code, logs, or context here..."></textarea>
+        <label slot="label" for="pr-context">${tPortal('text.context')}</label>
+        <textarea id="pr-context" placeholder="${tPortal('peerReview.contextPlaceholder')}"></textarea>
       </sn-field>
 
       <sn-field>
-        <label slot="label">Proposal</label>
-        <textarea id="pr-proposal" placeholder="I propose we build a UI using Symbiote.js because..."></textarea>
+        <label slot="label" for="pr-proposal">${tPortal('peerReview.proposal')}</label>
+        <textarea id="pr-proposal" placeholder="${tPortal('peerReview.proposalPlaceholder')}"></textarea>
       </sn-field>
 
-      <sn-button variant="primary" id="consult-btn"><span class="material-symbols-outlined">psychology</span> Request Peer Review</sn-button>
+      <sn-button variant="primary" id="consult-btn"><span class="material-symbols-outlined" aria-hidden="true">psychology</span> ${tPortal('peerReview.request')}</sn-button>
     </sn-card>
 
     <sn-card>
-      <h3 slot="title">Iteration History (Previous Rounds)</h3>
-      <sn-field class="pr-history">
-        <textarea id="pr-history" placeholder="Any previous feedback you want the peer to consider..."></textarea>
+      <sn-section-header slot="title" heading="${tPortal('text.iterationHistory')}"></sn-section-header>
+      <sn-field>
+        <textarea id="pr-history" aria-label="${tPortal('text.iterationHistory')}" placeholder="${tPortal('peerReview.historyPlaceholder')}"></textarea>
       </sn-field>
     </sn-card>
   </div>
 
-  <sn-button slot="detail-actions" variant="icon" ref="refreshBtn" title="Refresh task status"><span class="material-symbols-outlined">refresh</span></sn-button>
+  <sn-button slot="detail-actions" variant="icon" ref="refreshBtn" title="${tPortal('text.refreshTaskStatus')}" aria-label="${tPortal('text.refreshTaskStatus')}"><span class="material-symbols-outlined" aria-hidden="true">refresh</span></sn-button>
 
   <sn-card slot="detail" class="pr-card-full">
     <sn-banner id="pr-status-banner" hidden></sn-banner>
 
     <div id="pr-feedback" class="pr-feedback-body">
-      <sn-empty-state>Submit a proposal to start peer review</sn-empty-state>
+      <sn-empty-state>${tPortal('peerReview.empty')}</sn-empty-state>
     </div>
   </sn-card>
 </sn-list-detail-shell>

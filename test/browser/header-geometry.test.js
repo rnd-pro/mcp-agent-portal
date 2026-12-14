@@ -1,6 +1,6 @@
 /**
- * Browser check of the header levels on an isolated fixture: Changes, Explorer and Workflow Board at 829x718 and
- * 1119x718. Adjacent pane headers end on one line (0.5 px), the Changes list and detail headers keep their geometry
+ * Browser check of the header levels on an isolated fixture: Changes, Explorer, Workflow Board and the tasks and tools
+ * views (Active Tasks, Tool Explorer, Pipelines, Skills, Peer Review, Topology, Runtime) at 829x718 and 1119x718. Adjacent pane headers end on one line (0.5 px), the Changes list and detail headers keep their geometry
  * with and without a selection, no pane header repeats its panel title, and pane headers keep their geometry while
  * the view's data request is held (loading) or answered with 500 (error). Geometry only, no screenshots.
  * Needs a local Chrome (CHROME_PATH) and a built dist/web: npm run test:browser.
@@ -99,6 +99,41 @@ describe('pane header geometry in the browser', { skip: chromePath ? false : 'no
         url: `${fixture.base}/#workflow-board?${project}`,
         requests: ['*/api/workflow-board?*', '*/api/workflow-board'],
       },
+      {
+        name: 'Active Tasks',
+        url: `${fixture.base}/#orchestration?${project}`,
+        requests: ['*/api/projects*'],
+      },
+      {
+        name: 'Tool Explorer',
+        url: `${fixture.base}/#tool-explorer`,
+        requests: ['*/api/instances*'],
+      },
+      {
+        name: 'Pipelines',
+        url: `${fixture.base}/#pipelines`,
+        requests: ['*/api/mcp-call*'],
+      },
+      {
+        name: 'Skills',
+        url: `${fixture.base}/#skills`,
+        requests: ['*/api/agent-portal/tree*', '*/api/agent-portal/open-library/tree*'],
+      },
+      {
+        name: 'Peer Review',
+        url: `${fixture.base}/#peer-review`,
+        requests: ['*/api/mcp-call*'],
+      },
+      {
+        name: 'Topology',
+        url: `${fixture.base}/#topology`,
+        requests: ['*/api/instances*'],
+      },
+      {
+        name: 'Runtime',
+        url: `${fixture.base}/#runtime`,
+        requests: ['*/api/runtime*'],
+      },
     ];
   });
 
@@ -113,7 +148,7 @@ describe('pane header geometry in the browser', { skip: chromePath ? false : 'no
     return page.evaluate(paneHeaderProbe);
   }
 
-  for (let viewName of ['Changes', 'Explorer', 'Workflow Board']) {
+  for (let viewName of ['Changes', 'Explorer', 'Workflow Board', 'Active Tasks', 'Tool Explorer', 'Pipelines', 'Skills', 'Peer Review', 'Topology', 'Runtime']) {
     it(`${viewName}: aligned pane headers, no repeated titles, same geometry while loading and on error`, async () => {
       let view = views.find((item) => item.name === viewName);
       for (let [width, height] of SIZES) {

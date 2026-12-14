@@ -10,13 +10,13 @@ import template from './ActiveTasks.tpl.js';
 import { sharedUiStyles as cssShared, uiConfirm } from 'symbiote-ui/ui/helpers';
 import 'symbiote-ui/ui/control';
 import 'symbiote-ui/ui/display';
+import 'symbiote-ui/ui/layout';
 import css from './ActiveTasks.css.js';
 import './TaskCard.js';
 
 export class ActiveTasks extends Symbiote {
   init$ = {
     tasks: [],
-    titleText: tPortal('activeTasks.title'),
     refreshText: tPortal('text.refresh'),
     projectFilterLabel: tPortal('activeTasks.projectFilter'),
     hideProjectFilter: false,

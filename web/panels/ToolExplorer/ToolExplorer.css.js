@@ -18,10 +18,10 @@ pg-tool-explorer {
 
 .te-tools-grid {
   overflow-y: auto;
-  padding: 16px;
+  padding: var(--sn-space-lg);
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
-  gap: 16px;
+  gap: var(--sn-space-lg);
   align-content: start;
 }
 `;

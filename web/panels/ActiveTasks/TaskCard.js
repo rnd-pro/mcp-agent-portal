@@ -67,7 +67,7 @@ TaskCard.rootStyles = cssShared + `
   display: flex;
   justify-content: space-between;
   align-items: center;
-  margin-bottom: 12px;
+  margin-bottom: var(--sn-step-6);
 }
 
 .task-card-id {
@@ -77,10 +77,10 @@ TaskCard.rootStyles = cssShared + `
 
 .task-card-context {
   display: flex;
-  gap: 12px;
+  gap: var(--sn-step-6);
   flex-wrap: wrap;
-  margin-bottom: 8px;
-  font-size: 12px;
+  margin-bottom: var(--sn-step-4);
+  font-size: var(--sn-text-sm);
   color: var(--sn-sys-on-surface-dim);
 
   > span {
@@ -92,27 +92,27 @@ TaskCard.rootStyles = cssShared + `
 }
 
 .task-card-description {
-  margin-bottom: 12px;
+  margin-bottom: var(--sn-step-6);
   line-height: 1.4;
 }
 
 .task-card-meta {
   display: flex;
-  gap: 16px;
-  font-size: 12px;
+  gap: var(--sn-step-8);
+  font-size: var(--sn-text-sm);
   color: var(--sn-sys-on-surface-dim);
   flex-wrap: wrap;
 }
 
 .task-card-icon {
-  font-size: 12px;
+  font-size: var(--sn-text-sm);
   vertical-align: middle;
-  margin-right: 2px;
+  margin-right: var(--sn-step-1);
 }
 
 .task-card-actions {
   display: flex;
-  gap: 8px;
+  gap: var(--sn-step-4);
   flex-wrap: wrap;
 }
 `;

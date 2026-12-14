@@ -1,8 +1,8 @@
 {
   "totals": {
-    "geometry": 555,
-    "weights": 40,
-    "uppercase": 11
+    "geometry": 506,
+    "weights": 36,
+    "uppercase": 10
   },
   "files": {
     "web/components/FollowRibbon/FollowRibbon.css.js": {
@@ -23,11 +23,6 @@
     "web/panels/ActiveContext/ActiveContext.css.js": {
       "geometry": 8,
       "weights": 0,
-      "uppercase": 0
-    },
-    "web/panels/ActiveTasks/ActiveTasks.css.js": {
-      "geometry": 10,
-      "weights": 1,
       "uppercase": 0
     },
     "web/panels/AgentChat/AgentChat.css.js": {
@@ -75,45 +70,20 @@
       "weights": 4,
       "uppercase": 1
     },
-    "web/panels/PeerReview/PeerReview.css.js": {
-      "geometry": 10,
-      "weights": 0,
-      "uppercase": 0
-    },
-    "web/panels/PipelineManager/PipelineManager.css.js": {
-      "geometry": 5,
-      "weights": 1,
-      "uppercase": 0
-    },
     "web/panels/ProjectItem/ProjectItem.css.js": {
       "geometry": 4,
       "weights": 1,
       "uppercase": 0
     },
     "web/panels/RuntimeControl/RuntimeControl.css.js": {
-      "geometry": 23,
-      "weights": 2,
-      "uppercase": 1
+      "geometry": 13,
+      "weights": 1,
+      "uppercase": 0
     },
     "web/panels/SettingsPanel/SettingsPanel.css.js": {
       "geometry": 68,
       "weights": 5,
       "uppercase": 1
-    },
-    "web/panels/SkillManager/SkillManager.css.js": {
-      "geometry": 6,
-      "weights": 0,
-      "uppercase": 0
-    },
-    "web/panels/ToolExplorer/ToolExplorer.css.js": {
-      "geometry": 2,
-      "weights": 0,
-      "uppercase": 0
-    },
-    "web/panels/Topology/TopologyPanel.css.js": {
-      "geometry": 6,
-      "weights": 1,
-      "uppercase": 0
     },
     "web/panels/WorkflowBoard/WorkflowBoard.css.js": {
       "geometry": 60,
