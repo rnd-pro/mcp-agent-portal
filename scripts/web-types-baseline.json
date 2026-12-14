@@ -1,7 +1,7 @@
 {
   "typescript": "5.9.3",
   "project": "jsconfig.json",
-  "total": 78,
+  "total": 77,
   "files": {
     "src/iso/workflow-board.js": {
       "TS2322": 1,
@@ -66,7 +66,7 @@
     },
     "web/panels/dep-graph.js": {
       "TS2322": 2,
-      "TS2339": 6,
+      "TS2339": 5,
       "TS2345": 2
     },
     "web/router-registry.js": {

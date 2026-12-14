@@ -41,7 +41,6 @@ import {
   resolveFlatHashChange,
   resolveGraphNodeClick,
   resolveInitialGraphViewMode as resolveInitialViewMode,
-  resolveToolbarAction,
   setGraphLayerVisible,
   shouldClearFocusOnSelection,
   shouldFitForceLayoutInitialTick,
@@ -68,6 +67,7 @@ import { getGraphInfoText, getGraphStatLabels } from './dep-graph-text.js';
 import { GraphViewportMemory } from './dep-graph-viewport.js';
 import { createGraphMenuActions, parseGraphMenuAction } from './dep-graph-menu.js';
 import { GraphLoadState } from './dep-graph-load.js';
+import { runToolbarAction } from './dep-graph-toolbar.js';
 
 /**
  * @typedef {HTMLElement & {
@@ -477,32 +477,7 @@ export class DepGraph extends Symbiote {
 
     // Toolbar custom actions (e.g. explore, view-code, enter)
     this.addEventListener('toolbar-action', /** @param {CustomEvent} e */ (e) => {
-      const { action, nodeId } = e.detail;
-      const toolbarAction = resolveToolbarAction({
-        action,
-        nodeId,
-        viewMode: this._viewMode,
-        path: this._idToPath?.get(nodeId),
-        symbol: this._symbolMap?.get(nodeId),
-      });
-
-      if (toolbarAction?.type === 'fly-to-node') {
-        this._pgCanvasGraph?.flyToNode(toolbarAction.nodeId);
-      } else if (toolbarAction?.type === 'explore-node') {
-        this._exploreFromNode(toolbarAction.nodeId);
-      } else if (toolbarAction?.type === 'open-file' && this._routePrefix === 'follow') {
-        state.activeFile = toolbarAction.file;
-        let symbolName = this._symbolMap?.get(nodeId)?.name;
-        emit('file-selected', {
-          path: toolbarAction.file,
-          source: 'canvas',
-          ...(symbolName ? { symbol: symbolName } : {}),
-        });
-      } else if (toolbarAction?.type === 'open-file') {
-        this._openInExplorer(toolbarAction.file, this._symbolMap?.get(nodeId)?.name);
-      } else if (toolbarAction?.type === 'drill-node') {
-        this._pgCanvasGraph?.drill(toolbarAction.nodeId);
-      }
+      runToolbarAction(this, e.detail, { state, emit });
     });
 
     events.addEventListener('file-selected', this._onFileSelected);
