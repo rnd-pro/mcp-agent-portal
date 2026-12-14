@@ -73,7 +73,7 @@ describe('workflow board principal layer', () => {
     let session = derivePrincipal({ channel: 'http-session', human: true });
     assert.equal(session.kind, 'human');
     assert.deepEqual(session.capabilities, [
-      CAP.READ, CAP.WRITE_CARD, CAP.TRANSITION, CAP.ORCHESTRATE, CAP.CONTROL, CAP.DEFINE, CAP.AUTHOR, CAP.AUDIT,
+      CAP.READ, CAP.WRITE_CARD, CAP.TRANSITION, CAP.ORCHESTRATE, CAP.CONTROL, CAP.DEFINE, CAP.AUTHOR, CAP.AUDIT, CAP.RUNTIME_ACTIVATE,
     ]);
 
     let loopback = derivePrincipal({ channel: 'loopback' });
@@ -91,6 +91,7 @@ describe('workflow board principal layer', () => {
     assert.ok(!agent.capabilities.includes(CAP.AUTHOR));
     assert.ok(!agent.capabilities.includes(CAP.AUDIT));
     assert.ok(!agent.capabilities.includes(CAP.DEFINE));
+    assert.ok(!agent.capabilities.includes(CAP.RUNTIME_ACTIVATE), 'an agent never activates a Portal release');
 
     // An unverified MCP client (no per-task secret) gets the local intake floor: read + submit/edit
     // work items, but nothing that drives or authors the board.

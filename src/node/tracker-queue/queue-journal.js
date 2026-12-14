@@ -1,6 +1,5 @@
-import fs from 'node:fs';
-
 import { writeJsonAtomic } from '../ops/file-lock.js';
+import { readStateJson } from '../../../packages/agent-pool-mcp/src/isolation/state-file.js';
 
 /**
  * What this installation knows about a task it claimed. `done` and `failed` entries stay, so a re-published
@@ -9,13 +8,17 @@ import { writeJsonAtomic } from '../ops/file-lock.js';
  * @property {string} taskId
  * @property {string} rowKey
  * @property {string} token claim token on the row
- * @property {'claimed' | 'running' | 'done' | 'failed' | 'released' | 'cancelled'} state released: reassigned to
- *   another worker (claimed afresh if it comes back); cancelled: by the owner
+ * @property {'claiming' | 'claimed' | 'running' | 'done' | 'failed' | 'released' | 'cancelled'} state claiming: the
+ *   claim token is journaled before the claim write, so a restart in the settle window finds its own claim;
+ *   released: reassigned to another worker (claimed afresh if it comes back); cancelled: by the owner
  * @property {string} [sessionId]
  * @property {string} [claimedStatus] the row's status when the claim was won
  * @property {number} [revision] the input revision this worker has applied
  * @property {string} [fingerprint] fingerprint of that revision's input fields
  * @property {Record<string, string>} [inputValues] hash per input field of that revision
+ * @property {number} [fingerprintVersion] how the fingerprint was computed (input-revision.js FINGERPRINT_VERSION)
+ * @property {string[]} [inputFields] the input fields the fingerprint covers
+ * @property {{ entry: JournalEntry | null }} [previous] for a claim intent: the entry it replaces
  * @property {{ fingerprint: string, firstSeenAt: number }} [pending] an input edit that is still settling
  * @property {string} [lastStatus] the row status at the last poll
  * @property {string} [writtenStatus] the status this queue last wrote (never an event)
@@ -38,13 +41,16 @@ export function createQueueJournal(filePath) {
   let entries = {};
 
   return {
-    /** Re-read the file: another process may have held the poll lock since the last read. */
+    /**
+     * Re-read the file: another process may have held the poll lock since the last read. A missing file is an
+     * empty journal; a damaged one throws (CorruptStateError) and is left as it is, so no claim is made over
+     * the record of the tasks this installation runs.
+     */
     reload() {
-      try {
-        entries = JSON.parse(fs.readFileSync(filePath, 'utf8')).tasks ?? {};
-      } catch {
-        entries = {};
-      }
+      entries = readStateJson(filePath, {
+        empty: () => ({ tasks: {} }),
+        label: 'tracker queue journal',
+      }).tasks ?? {};
     },
     /**
      * @param {string} taskId

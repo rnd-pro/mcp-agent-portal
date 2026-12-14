@@ -4,8 +4,13 @@ import { startWebServer } from './web-server.js';
 import { writePortFile, removePortFile, readPortFile } from './backend-lifecycle.js';
 import { ensureGatewayAlive, getGatewayPort, localGatewayDisabled } from './local-gateway.js';
 import { registerLocal } from './mdns.js';
+import { getStateGraph } from '../state-graph.js';
+import { attachRuntimeContinuity, claimRuntimeGeneration, runtimePortFields } from '../runtime-continuity/runtime-continuity.js';
 
 const projectRoot = resolve(process.argv[2] || '.');
+
+// The generation is claimed before the state loads, so a backend of an older generation is fenced at once.
+claimRuntimeGeneration();
 
 // Only remove port file if it belongs to THIS process (prevents restart race)
 function cleanup() {
@@ -24,6 +29,12 @@ process.on('SIGTERM', () => { cleanup(); process.exit(); });
 // Start the web server and MCP Proxy Manager
 const { server, proxyManager, networkAccess } = startWebServer(projectRoot);
 proxyManager.startAllServers();
+attachRuntimeContinuity({
+  stateGraph: getStateGraph(),
+  proxyManager,
+  projectRoot,
+  getPort: () => server.address()?.port ?? null,
+});
 
 // Start Telegram Gateway (will naturally skip if no token)
 import('../gateways/telegram.js').then(m => {
@@ -37,7 +48,7 @@ const checkInterval = setInterval(() => {
   const addr = server.address();
   if (addr) {
     clearInterval(checkInterval);
-    writePortFile(projectRoot, addr.port, networkAccess);
+    writePortFile(projectRoot, addr.port, networkAccess, runtimePortFields());
   }
 }, 50);
 

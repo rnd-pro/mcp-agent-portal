@@ -129,15 +129,23 @@ export function createRowWriter(context) {
     return updated;
   }
 
+  /**
+   * Keep the claim of a running task: renew it at half its lease, or write it back when it was cleared. Another
+   * owner's live claim is a conflict (the lease ran out while this installation was away): nothing is written
+   * and the caller stops its run.
+   * @param {object} entry
+   * @param {object|null} task
+   * @returns {Promise<'renewed'|'current'|'conflict'|'missing'>}
+   */
   async function renewClaim(entry, task) {
-    if (!task) return;
+    if (!task) return 'missing';
     let current = task.claim;
     if (current && current.token !== entry.token && current.expiresAt > now()) {
-      alert('claim_conflict', `Task ${entry.taskId} is claimed by ${current.owner} while ${owner} runs it.`, entry.taskId);
-      return;
+      alert('claim_conflict', `Task ${entry.taskId} is claimed by ${current.owner} while ${owner} runs it; the run here stops.`, entry.taskId);
+      return 'conflict';
     }
     let renewDue = current?.token !== entry.token || entry.expiresAt - now() < leaseTtlMs / 2;
-    if (!renewDue) return;
+    if (!renewDue) return 'current';
     let expiresAt = now() + leaseTtlMs;
     await writeRow(task, {
       [fields.claim]: claimCell(entry, expiresAt),
@@ -148,6 +156,7 @@ export function createRowWriter(context) {
       expiresAt,
       updatedAt: now(),
     });
+    return 'renewed';
   }
 
   /**

@@ -5,6 +5,7 @@
 // reuse the board's control, revision, update and queue paths (owner-control-actions.js).
 import { appendJournalEvent, journalEventId } from '../orchestration/orchestration-journal.js';
 import { OWNER_ACTIONS, createOwnerActions } from './owner-control-actions.js';
+import { RUNTIME_ACTIONS } from './runtime-activation-action.js';
 
 export { OWNER_ACTIONS };
 
@@ -28,6 +29,7 @@ const inFlight = new Set();
  * @property {(input: object) => Promise<{taskId: string|null, chatId: string|null, routing: object|null, error: string|null}>} delegateReview
  * @property {(taskIds: string[], runtimeTasks: Map<string, object>) => string|null} finalAnswerText
  * @property {() => Map<string, object>} runtimeTasks
+ * @property {() => object|null} [runtimeActivation] the runtime activation (default: this backend's)
  */
 
 /**
@@ -75,7 +77,7 @@ export function createOwnerControls({ service, stateGraph, now, deps }) {
   }
 
   function unavailable(state, action, params, context) {
-    if (!OWNER_ACTIONS.includes(action)) {
+    if (!OWNER_ACTIONS.includes(action) && !RUNTIME_ACTIONS.includes(action)) {
       return {
         reason: 'unknown_action',
         detail: null,
@@ -230,6 +232,7 @@ export function createOwnerControls({ service, stateGraph, now, deps }) {
       let applied = await actions.apply(args.action, state, params, {
         ...context,
         commandReason: args.reason ?? null,
+        commandId,
         actor,
       });
       let after = currentSummary(state.card.id);

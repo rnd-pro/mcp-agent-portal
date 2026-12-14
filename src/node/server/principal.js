@@ -22,6 +22,8 @@ export const CAP = {
   AUTHOR: 'board:author',
   AUDIT: 'board:audit',
   DAEMON: 'board:daemon',
+  // Activating a staged Portal release restarts the runtime every agent runs in: a person's decision only.
+  RUNTIME_ACTIVATE: 'runtime:activate',
 };
 
 const HUMAN_CAPABILITIES = [
@@ -33,6 +35,7 @@ const HUMAN_CAPABILITIES = [
   CAP.DEFINE,
   CAP.AUTHOR,
   CAP.AUDIT,
+  CAP.RUNTIME_ACTIVATE,
 ];
 
 const AGENT_CAPABILITIES = [
@@ -191,6 +194,7 @@ export const INTENT_CAPABILITY = {
   'policy.author': CAP.AUTHOR,
   'board.control': CAP.CONTROL,
   'daemon.bookkeeping': CAP.DAEMON,
+  'runtime.activate': CAP.RUNTIME_ACTIVATE,
 };
 
 // Policy-authorship capabilities: absence yields pendingApproval, not a hard block.

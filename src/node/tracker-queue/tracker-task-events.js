@@ -5,6 +5,7 @@ import {
   detectTaskEvents,
   inputSnapshot,
   markHandled,
+  rebaselineInput,
   taskInputFields,
 } from './input-revision.js';
 
@@ -49,8 +50,10 @@ export function createTaskEvents(context) {
    */
   async function applyTaskEvents(entry, task, result) {
     if (!task || !dispatcher.applyEvent) return entry;
+    let snapshot = inputSnapshot(task.fields, inputFields);
+    let baseline = rebaselineInput(entry, snapshot, inputFields);
     let detected = detectTaskEvents({
-      entry,
+      entry: baseline,
       task: {
         ...task,
         fields: {
@@ -59,7 +62,7 @@ export function createTaskEvents(context) {
         },
       },
       assignedHere: assignedHere(task),
-      snapshot: inputSnapshot(task.fields, inputFields),
+      snapshot,
       statusEvents,
       priorityField,
       coalesceMs,

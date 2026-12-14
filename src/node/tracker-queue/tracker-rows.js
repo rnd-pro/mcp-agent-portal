@@ -190,3 +190,23 @@ export function findTask(tasks, taskId, rowKey) {
   return tasks.find(task => task.rowKey === rowKey && task.taskId === taskId)
     ?? tasks.find(task => task.taskId === taskId);
 }
+
+/**
+ * The row fields the queue itself writes: the claim, the run fields and every field a status patch sets. They
+ * are never part of a task's input.
+ * @param {TrackerFieldMap} fields
+ * @param {Array<Record<string, string>>} patches
+ * @returns {string[]}
+ */
+export function writtenFieldNames(fields, patches) {
+  return [...new Set([
+    fields.id,
+    fields.claim,
+    fields.session,
+    fields.startedAt,
+    fields.finishedAt,
+    fields.notification,
+    fields.output,
+    ...patches.flatMap(patch => Object.keys(patch)),
+  ].filter(Boolean))];
+}
