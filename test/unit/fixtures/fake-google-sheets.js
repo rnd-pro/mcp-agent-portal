@@ -483,3 +483,16 @@ export function signInFake(account, secrets, google, email = 'tester@example.com
   account.importClient(FAKE_CLIENT);
   secrets.set('google-refresh-token', google.grantRefreshToken(email));
 }
+
+// A tracker queue clock that moves only while the queue sleeps (the sleep still waits in real time), so a host
+// pausing the test process between a claim's read and write cannot push the claim past maxWriteLagMs.
+export function createInstallationClock() {
+  let clock = Date.now();
+  return {
+    now: () => clock,
+    sleep: ms => new Promise(resolve => setTimeout(() => {
+      clock += ms;
+      resolve();
+    }, ms)),
+  };
+}
