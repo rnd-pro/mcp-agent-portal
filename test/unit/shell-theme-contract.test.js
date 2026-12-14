@@ -7,14 +7,19 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 let ROOT = path.resolve(fileURLToPath(import.meta.url), '../../..');
 
 describe('portal shell theme contract', () => {
-  it('applies the symbiote-ui default provider theme at the document root', () => {
+  it('leaves the document root to the theme widget so a stored theme survives a reload', () => {
     let source = fs.readFileSync(path.join(ROOT, 'web/app.js'), 'utf8');
-    assert.ok(source.includes('DEFAULT_PROVIDER_THEME'), 'web/app.js must import DEFAULT_PROVIDER_THEME from symbiote-ui/ui');
-    assert.ok(source.includes('applyTheme'), 'web/app.js must import applyTheme from symbiote-ui/ui');
-    assert.match(
+    let index = fs.readFileSync(path.join(ROOT, 'web/index.html'), 'utf8');
+    assert.ok(
+      index.includes('<link rel="stylesheet" href="/packages/symbiote-ui/themes/default-provider.css">'),
+      'web/index.html must load the provider tokens from default-provider.css',
+    );
+    assert.equal(source.includes('DEFAULT_PROVIDER_THEME'), false, 'web/app.js must not repaint the provider theme over the widget state');
+    assert.equal(source.includes('applyTheme'), false, 'web/app.js must not repaint the provider theme over the widget state');
+    assert.doesNotMatch(
       source,
       /\b[a-zA-Z_$][\w$]*\(document\.documentElement,\s*[a-zA-Z_$][\w$]*\)/,
-      'web/app.js must apply the provider theme to document.documentElement so tokens cascade into every layout',
+      'web/app.js must not apply a theme to document.documentElement after the widget restored its state',
     );
     assert.match(
       source,
@@ -38,21 +43,33 @@ describe('portal shell theme contract', () => {
     }
   });
 
-  it('mounts the provider cascade theme widget and opens the provider editor panel', () => {
-    let index = fs.readFileSync(path.join(ROOT, 'web/index.html'), 'utf8')
-      + fs.readFileSync(path.join(ROOT, 'web/shell/app-shell.tpl.js'), 'utf8');
+  it('mounts the provider cascade theme widget and opens the provider editor panel', async () => {
+    let shell = fs.readFileSync(path.join(ROOT, 'web/shell/app-shell.tpl.js'), 'utf8');
     let app = fs.readFileSync(path.join(ROOT, 'web/app.js'), 'utf8');
     let router = fs.readFileSync(path.join(ROOT, 'web/router-registry.js'), 'utf8');
     let panelTemplate = fs.readFileSync(path.join(ROOT, 'web/components/ThemeEditorPanel/ThemeEditorPanel.tpl.js'), 'utf8');
 
-    assert.ok(index.includes('<cascade-theme-widget></cascade-theme-widget>'));
-    assert.equal(index.includes('storage-key='), false, 'theme widget should use the library default storage key');
-    assert.equal(index.includes('target-selector='), false, 'theme widget should target documentElement through library defaults');
+    assert.ok(shell.includes('<cascade-theme-widget ${PORTAL_THEME_ATTRIBUTES}></cascade-theme-widget>'));
+    assert.ok(panelTemplate.includes('<cascade-theme-editor ${PORTAL_THEME_ATTRIBUTES}></cascade-theme-editor>'));
+    assert.equal(shell.includes('target-selector='), false, 'theme widget should target documentElement through library defaults');
     assert.ok(app.includes('cascade-theme-open-full'));
     assert.ok(app.includes("openPanel('theme-editor'"));
     assert.ok(router.includes("'theme-editor'"));
     assert.ok(router.includes("component: 'pg-theme-editor-panel'"));
-    assert.ok(panelTemplate.includes('<cascade-theme-editor></cascade-theme-editor>'));
+
+    let defaults = await import(pathToFileURL(path.join(ROOT, 'web/common/theme-defaults.js')).href);
+    let attributes = defaults.PORTAL_THEME_ATTRIBUTES;
+    assert.ok(attributes.includes(`storage-key="${defaults.PORTAL_THEME_STORAGE_KEY}"`));
+    let state = JSON.parse(/default-state="([^"]+)"/.exec(attributes)[1].replaceAll('&quot;', '"'));
+    assert.deepEqual(state, { ...defaults.PORTAL_THEME_DEFAULT_STATE });
+    assert.equal(state.mode, 'dark');
+    assert.ok(state.outline > 0, 'the first-visit theme keeps the borders of the default dark view');
+
+    let build = fs.readFileSync(path.join(ROOT, 'scripts/build-web.js'), 'utf8');
+    assert.ok(
+      build.includes('escapeThemeDefaultState(await SSR.processHtml(SHELL_PLACEHOLDER))'),
+      'the build keeps the default-state JSON quoted in the server-rendered shell',
+    );
   });
 
   it('keeps the provider cascade theme widget trigger on shell theme tokens', () => {

@@ -1,7 +1,7 @@
 {
   "typescript": "5.9.3",
   "project": "jsconfig.json",
-  "total": 79,
+  "total": 78,
   "files": {
     "src/iso/workflow-board.js": {
       "TS2322": 1,
@@ -51,9 +51,6 @@
     },
     "web/panels/WorkflowBoard/workflow-board-render-context.js": {
       "TS2769": 1
-    },
-    "web/panels/WorkflowBoard/workflow-board-selection.js": {
-      "TS2339": 1
     },
     "web/panels/WorkflowBoard/workflow-card-inspector-execution.js": {
       "TS2339": 1

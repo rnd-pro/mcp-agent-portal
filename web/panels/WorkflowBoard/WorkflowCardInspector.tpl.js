@@ -38,7 +38,7 @@ export default html`
       <div class="wci-decision-actions">
         <button type="button" class="wci-decision-btn wci-decision-send" ref="decisionSendBtn"></button>
       </div>
-      <div class="wci-decision-status" ref="decisionStatus" hidden></div>
+      <div class="wci-decision-status" ref="decisionStatus" role="status" hidden></div>
     </section>
     <section class="wci-section wci-audit-section" ref="auditSection" hidden>
       <div class="wci-section-label" ref="lblAudit"></div>
@@ -63,14 +63,16 @@ export default html`
       <div class="wci-section-label" ref="lblReview"></div>
       <pg-card-review ref="review"></pg-card-review>
     </section>
-    <section class="wci-section" ref="runsSection" hidden>
-      <div class="wci-section-label" ref="lblRuns"></div>
-      <ul class="wci-runs-list" ref="runsList"></ul>
-    </section>
-    <section class="wci-section" ref="historySection" hidden>
-      <div class="wci-section-label" ref="lblHistory"></div>
-      <ul class="wci-history-list" ref="historyList"></ul>
-    </section>
+    <sn-async-state ref="detailRegion" process-inner-html="false">
+      <section class="wci-section" ref="runsSection" hidden>
+        <div class="wci-section-label" ref="lblRuns"></div>
+        <ul class="wci-runs-list" ref="runsList"></ul>
+      </section>
+      <section class="wci-section" ref="historySection" hidden>
+        <div class="wci-section-label" ref="lblHistory"></div>
+        <ul class="wci-history-list" ref="historyList"></ul>
+      </section>
+    </sn-async-state>
     <section class="wci-section wci-body-section">
       <div class="wci-section-label" ref="lblBody"></div>
       <code-block class="wci-view" ref="viewer"></code-block>

@@ -68,6 +68,7 @@ pg-workflow-card-inspector .wci-spinner {
   border-top-color: var(--sn-accent, var(--sn-sys-accent));
   border-radius: 50%;
   animation: wci-spin 0.8s linear infinite;
+  animation-play-state: var(--sn-animation-play-state, running);
 }
 
 pg-workflow-card-inspector .wci-held {

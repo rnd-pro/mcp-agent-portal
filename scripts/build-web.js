@@ -4,6 +4,7 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import * as esbuild from 'esbuild';
 import { copyBundledRuntimeAssets } from './web-runtime-assets.js';
+import { PORTAL_THEME_DEFAULT_STATE, PORTAL_THEME_DEFAULT_STATE_ATTRIBUTE } from '../web/common/theme-defaults.js';
 
 let repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 let webRoot = path.join(repoRoot, 'web');
@@ -105,12 +106,23 @@ async function rewriteIndexHtml(hashedAppName) {
 // the client; SSR-ing them would double-render since they do not opt into isoMode.
 const SHELL_PLACEHOLDER = '<app-shell class="app-shell"></app-shell>';
 
+// Symbiote SSR writes attribute values without escaping quotes, so the theme widget's JSON
+// default-state would end at its first quote and the first visit would lose the Portal theme.
+function escapeThemeDefaultState(shellHtml) {
+  if (shellHtml.includes(PORTAL_THEME_DEFAULT_STATE_ATTRIBUTE)) return shellHtml;
+  let unescaped = `default-state="${JSON.stringify(PORTAL_THEME_DEFAULT_STATE)}"`;
+  if (!shellHtml.includes(unescaped)) {
+    throw new Error('Failed to locate the theme widget default-state in the SSR shell');
+  }
+  return shellHtml.replaceAll(unescaped, PORTAL_THEME_DEFAULT_STATE_ATTRIBUTE);
+}
+
 async function injectSsrShell() {
   let { SSR } = await import('@symbiotejs/symbiote/node/SSR.js');
   let shellModuleUrl = pathToFileURL(path.join(webRoot, 'shell', 'AppShell.js')).href;
   await SSR.init();
   await import(shellModuleUrl);
-  let shellHtml = await SSR.processHtml(SHELL_PLACEHOLDER);
+  let shellHtml = escapeThemeDefaultState(await SSR.processHtml(SHELL_PLACEHOLDER));
   SSR.destroy();
 
   let indexPath = path.join(distRoot, 'index.html');
