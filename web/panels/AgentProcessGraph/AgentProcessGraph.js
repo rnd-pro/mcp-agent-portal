@@ -13,6 +13,7 @@ import {
   summarizeAgentProcessGraphModel,
 } from '../../services/agent-process-graph.js';
 import { fetchDevelopmentMap } from '../../services/orchestration-development-map.js';
+import { createHiddenRefresh } from '../../common/hidden-refresh.js';
 import template from './AgentProcessGraph.tpl.js';
 import css from './AgentProcessGraph.css.js';
 
@@ -249,6 +250,17 @@ function collectDescendantMetas(chats = [], rootChatId, limit = 24) {
 export class AgentProcessGraph extends Symbiote {
   init$ = {};
 
+  // Route changes and chat events while the workspace is hidden refresh nothing; one refresh runs when it is shown.
+  _hiddenRefresh = createHiddenRefresh(() => this._scheduleRefresh(0));
+
+  suspendLayout(context) {
+    this._hiddenRefresh.suspend(context);
+  }
+
+  resumeLayout(context) {
+    this._hiddenRefresh.resume(context);
+  }
+
   initCallback() {
     this._canvasGraph = /** @type {import('../../../types/symbiote-ui-elements').CanvasGraph | null} */ (this.querySelector('canvas-graph'));
     this._empty = /** @type {HTMLElement | null} */ (this.querySelector('[data-empty]'));
@@ -330,10 +342,14 @@ export class AgentProcessGraph extends Symbiote {
 
   _scheduleRefresh(delay = 80) {
     clearTimeout(this._refreshTimer);
-    this._refreshTimer = setTimeout(() => this._refresh(), delay);
+    if (this._hiddenRefresh.postpone()) return;
+    this._refreshTimer = setTimeout(() => {
+      if (!this._hiddenRefresh.postpone()) this._refresh();
+    }, delay);
   }
 
   async _refresh() {
+    this._hiddenRefresh.done();
     let chatId = activeRouteChatId();
     if (!chatId) {
       this._renderEmpty(tPortal('text.noChatsNew'));
