@@ -7,7 +7,7 @@ Eliminates path duplication across mcp-proxy, api-routes, etc.
 ## Exports
 - `CONFIG_PATH` — resolved absolute path to config file
 - `readConfig()` → `object` — reads + parses, returns `{}` on missing/error
-- `writeConfig(obj)` — atomic JSON.stringify + writeFileSync
+- `writeConfig(obj)` / `updateConfig(mutate)` — safe writes through `ops/config-file.js`: schema check, isolation guard, lock, private backup, atomic replace, redacted history; an unparsable file is refused, never replaced
 
 ## Consumers
 - `mcp-proxy.js` — loadConfig() reads server list

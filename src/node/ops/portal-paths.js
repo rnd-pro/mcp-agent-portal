@@ -1,6 +1,8 @@
 import os from 'node:os';
 import path from 'node:path';
 
+import { guardPortalPath } from './isolation.js';
+
 /**
  * Where portal settings and portal state live. Settings are one file (`agent-portal.json`) that every portal
  * process on the machine reads; state (snapshot, WAL, chats, board, projects, agent-pool ledger, MCP server
@@ -14,21 +16,16 @@ export function sharedPortalDir() {
 }
 
 /**
- * Under the Node.js test runner (NODE_TEST_CONTEXT) a settings or state path inside the user's real
- * ~/.agent-portal is an isolation failure: the test would read or rewrite the live installation. The real
- * home comes from the account, not from HOME, which the test setup moves (test/setup/isolated-home.js).
+ * In isolation mode (the test runner, a direct `*.test.js` run, an explicit isolation root or marker) a
+ * settings or state path inside a real profile (~/.agent-portal, ~/.local-gateway, provider CLI homes), behind
+ * a symlink into one, or in the account home outside the isolation root is refused before any read or write
+ * (ops/isolation.js, shared guard in packages/agent-pool-mcp/src/isolation). Normal runs resolve unchanged.
  * @param {string} target
  * @param {NodeJS.ProcessEnv} [env]
  * @returns {string}
  */
 export function refuseRealHomeUnderTest(target, env = process.env) {
-  if (!env.NODE_TEST_CONTEXT) return target;
-  let realHome = path.join(os.userInfo().homedir, '.agent-portal');
-  let relative = path.relative(realHome, target);
-  if (!relative.startsWith('..') && !path.isAbsolute(relative)) {
-    throw new Error(`Test isolation: ${target} is inside the real ${realHome}; run the tests through npm run test:unit or test:integration.`);
-  }
-  return target;
+  return guardPortalPath(target, env);
 }
 
 /**

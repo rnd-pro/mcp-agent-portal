@@ -17,7 +17,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { resolveChatCreationAgent } from '../iso/chat-orchestration.js';
 import { lastConversationMessage } from './chat-events/chat-event.js';
-import { withFileLockSync, writeJsonAtomic } from './ops/file-lock.js';
+import { updatePortalConfig, writePortalConfig } from './ops/config-file.js';
 import { portalConfigPath, portalStatePath } from './ops/portal-paths.js';
 
 let CHATS_DIR = process.env.PORTAL_CHATS_DIR || portalStatePath(['agent-portal-chats']);
@@ -78,24 +78,19 @@ export function readConfig() {
 
 /** @param {object} config */
 export function writeConfig(config) {
-  writeJsonAtomic(portalConfigPath(), config);
+  writePortalConfig(config);
 }
 
 /**
  * Change the settings file: read it fresh, apply `mutate`, write it back, all under a lock next to the file.
  * Several portal processes (the desktop app and a terminal portal) share it, so a write must never start from a
- * stale copy or drop another process's change.
+ * stale copy or drop another process's change. A file that does not parse is kept and the change refused.
  * @template T
  * @param {(config: object) => T} mutate
  * @returns {T}
  */
 export function updateConfig(mutate) {
-  return withFileLockSync(`${portalConfigPath()}.lock`, () => {
-    let config = readConfig();
-    let result = mutate(config);
-    writeConfig(config);
-    return result;
-  });
+  return updatePortalConfig(mutate);
 }
 
 // ── Project History ─────────────────────────────────────

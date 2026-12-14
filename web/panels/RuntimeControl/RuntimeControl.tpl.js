@@ -21,5 +21,20 @@ export default html`
 
   <sn-empty-state class="rtc-empty" ref="instanceEmpty" hidden></sn-empty-state>
   <div class="rtc-instance-list" ref="instanceGrid" ${{ itemize: 'instances', 'item-tag': 'rc-instance-item' }}></div>
+
+  <section class="rtc-host">
+    <div class="rtc-section-head">
+      <div class="rtc-section-title" ref="hostTitle"></div>
+      <div class="rtc-updated" ref="hostSampled"></div>
+    </div>
+    <div class="rtc-summary" ref="hostSummary"></div>
+    <div class="rtc-summary-note" ref="hostNotes"></div>
+    <div class="rtc-section-title" ref="queueTitle"></div>
+    <div class="rtc-instance-list" ref="hostQueue"></div>
+    <div class="rtc-section-title" ref="leasesTitle"></div>
+    <div class="rtc-instance-list" ref="hostLeases"></div>
+    <div class="rtc-section-title" ref="historyTitle"></div>
+    <div class="rtc-instance-list" ref="hostHistory"></div>
+  </section>
 </div>
 `;

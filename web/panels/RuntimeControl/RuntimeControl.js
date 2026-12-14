@@ -9,12 +9,9 @@ import { createPanelPolling } from '../../common/panel-polling.js';
 import { createLatest } from '../../common/request-scope.js';
 import cssLocal from './RuntimeControl.css.js';
 import { createDevPlaneRuntimeSummary } from './dev-plane-summary.js';
+import { HostResourcesView } from './host-resources-view.js';
 import template from './RuntimeControl.tpl.js';
 import './InstanceItem.js';
-
-function formatNumber(value) {
-  return Number.isFinite(value) ? String(value) : '-';
-}
 
 function formatDuration(seconds) {
   if (!Number.isFinite(seconds)) return '-';
@@ -27,6 +24,96 @@ function formatDuration(seconds) {
   if (days > 0) return `${days}d ${hours}h`;
   if (hours > 0) return `${hours}h ${minutes}m`;
   return `${minutes}m`;
+}
+
+/**
+ * @param {string} label
+ * @param {string} value
+ * @param {string} [note]
+ * @param {{variant?: string}} [options]
+ * @returns {HTMLElement}
+ */
+function summaryCard(label, value, note = '', options = {}) {
+  let card = document.createElement('sn-card');
+  card.className = 'rtc-summary-card';
+  if (options.variant) card.dataset.variant = options.variant;
+
+  card.append(metricElement(label, value));
+
+  if (note) {
+    let noteEl = document.createElement('div');
+    noteEl.className = 'rtc-summary-note';
+    noteEl.textContent = note;
+    card.append(noteEl);
+  }
+
+  return card;
+}
+
+/**
+ * Card with a title row, a status and a grid of labelled values (the instance row layout).
+ * @param {string} title
+ * @param {string} status
+ * @param {Array<{label: string, value: string}>} fields
+ * @param {{variant?: string, note?: string}} [options]
+ * @returns {HTMLElement}
+ */
+function detailCard(title, status, fields, options = {}) {
+  let card = document.createElement('sn-card');
+  card.className = 'rtc-instance';
+
+  let head = document.createElement('div');
+  head.className = 'rtc-instance-head';
+
+  let titleEl = document.createElement('div');
+  titleEl.className = 'rtc-instance-name';
+  titleEl.textContent = title;
+  titleEl.title = title;
+
+  let statusEl = document.createElement('div');
+  statusEl.className = 'rtc-status';
+  if (options.variant) statusEl.dataset.variant = options.variant;
+  let dot = document.createElement('span');
+  dot.className = 'rtc-status-dot';
+  let statusText = document.createElement('span');
+  statusText.textContent = status;
+  statusEl.append(dot, statusText);
+  head.append(titleEl, statusEl);
+
+  let metrics = document.createElement('div');
+  metrics.className = 'rtc-metrics';
+  metrics.append(...fields.map(field => metricElement(field.label, field.value)));
+  card.append(head, metrics);
+
+  if (options.note) {
+    let noteEl = document.createElement('div');
+    noteEl.className = 'rtc-summary-note';
+    noteEl.textContent = options.note;
+    card.append(noteEl);
+  }
+
+  return card;
+}
+
+function metricElement(label, value) {
+  let metric = document.createElement('sn-metric');
+  metric.setAttribute('variant', 'stacked');
+
+  let labelEl = document.createElement('span');
+  labelEl.slot = 'label';
+  labelEl.textContent = label;
+
+  let valueEl = document.createElement('span');
+  valueEl.slot = 'value';
+  valueEl.textContent = value;
+  valueEl.title = value;
+
+  metric.append(labelEl, valueEl);
+  return metric;
+}
+
+function formatNumber(value) {
+  return Number.isFinite(value) ? String(value) : '-';
 }
 
 function formatStartedAt(startedAt) {
@@ -54,35 +141,6 @@ async function fetchJson(path) {
   return res.json();
 }
 
-function summaryCard(label, value, note = '', options = {}) {
-  let card = document.createElement('sn-card');
-  card.className = 'rtc-summary-card';
-  if (options.variant) card.dataset.variant = options.variant;
-
-  let metric = document.createElement('sn-metric');
-  metric.setAttribute('variant', 'stacked');
-
-  let labelEl = document.createElement('span');
-  labelEl.slot = 'label';
-  labelEl.textContent = label;
-
-  let valueEl = document.createElement('span');
-  valueEl.slot = 'value';
-  valueEl.textContent = value;
-
-  metric.append(labelEl, valueEl);
-  card.append(metric);
-
-  if (note) {
-    let noteEl = document.createElement('div');
-    noteEl.className = 'rtc-summary-note';
-    noteEl.textContent = note;
-    card.append(noteEl);
-  }
-
-  return card;
-}
-
 export class RuntimeControl extends Symbiote {
   init$ = {
     instances: [],
@@ -100,6 +158,22 @@ export class RuntimeControl extends Symbiote {
 
   initCallback() {
     this.ref.refreshBtn.onclick = () => this.loadRuntime();
+    this.ref.hostTitle.textContent = tPortal('host.title');
+    this.ref.queueTitle.textContent = tPortal('host.queue');
+    this.ref.leasesTitle.textContent = tPortal('host.leases');
+    this.ref.historyTitle.textContent = tPortal('host.history');
+    this._hostView = new HostResourcesView({
+      summary: this.ref.hostSummary,
+      notes: this.ref.hostNotes,
+      sampled: this.ref.hostSampled,
+      queue: this.ref.hostQueue,
+      leases: this.ref.hostLeases,
+      history: this.ref.hostHistory,
+    }, tPortal, {
+      summaryCard,
+      detailCard,
+      formatDuration,
+    });
     this.loadRuntime();
   }
 
@@ -137,15 +211,17 @@ export class RuntimeControl extends Symbiote {
       this.ref.refreshBtn.loading = true;
       if (!this._hasRuntime) this._setBanner('loading', tPortal('text.loadingRuntimeStatus'));
     }
-    let runtime = null;
-    let failure = '';
-    try {
-      runtime = await fetchJson('/api/runtime');
-    } catch (error) {
-      failure = error.message;
-    } finally {
-      this.ref.refreshBtn.loading = false;
-    }
+    let [runtimeResult, hostResult] = await Promise.allSettled([
+      fetchJson('/api/runtime'),
+      fetchJson('/api/runtime/host'),
+    ]);
+    this.ref.refreshBtn.loading = false;
+    this._hostView.render(
+      hostResult.status === 'fulfilled' ? hostResult.value : null,
+      hostResult.status === 'rejected' ? hostResult.reason.message : '',
+    );
+    let runtime = runtimeResult.status === 'fulfilled' ? runtimeResult.value : null;
+    let failure = runtimeResult.status === 'rejected' ? runtimeResult.reason.message : '';
     if (failure && this._hasRuntime) {
       this._setBanner('warning', tPortal('runtime.stale', { errors: failure }));
       return;

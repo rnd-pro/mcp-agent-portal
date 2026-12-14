@@ -106,6 +106,53 @@ pg-runtime-control {
     min-height: 140px;
   }
 
+  .rtc-status {
+    &[data-variant='waiting'],
+    &[data-variant='warning'] {
+      color: var(--sn-sys-warning);
+    }
+
+    &[data-variant='error'] {
+      color: var(--sn-sys-error);
+    }
+  }
+
+  .rtc-host {
+    border-top: 1px solid var(--sn-sys-outline);
+    margin-top: var(--sn-step-10);
+    padding-top: var(--sn-step-9);
+
+    & > .rtc-section-head {
+      align-items: center;
+      display: flex;
+      gap: var(--sn-step-6);
+      justify-content: space-between;
+    }
+
+    .rtc-section-title {
+      color: var(--sn-header-section-title-color);
+      font-size: var(--sn-header-section-title-size);
+      font-weight: var(--sn-header-section-title-weight);
+      text-transform: var(--sn-header-section-title-transform);
+    }
+
+    & > .rtc-summary-note {
+      margin: calc(-1 * var(--sn-step-3)) 0 var(--sn-step-9);
+    }
+
+    & > .rtc-section-title {
+      margin: var(--sn-step-9) 0 var(--sn-step-2);
+    }
+
+    & > .rtc-instance-list {
+      margin-top: var(--sn-step-4);
+    }
+
+    .rtc-host-empty {
+      min-height: 56px;
+    }
+  }
+
   @media (max-width: 900px) {
     .rtc-summary,
     .rtc-metrics {

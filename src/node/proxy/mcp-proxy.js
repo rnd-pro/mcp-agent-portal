@@ -206,6 +206,7 @@ export class MCPProxyManager {
           ...config,
           plugins: {
             'google-workspace': {},
+            capabilities: {},
             ...config.plugins,
           },
         }, {

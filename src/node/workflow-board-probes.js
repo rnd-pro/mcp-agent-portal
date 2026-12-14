@@ -6,6 +6,16 @@ import { execFile, execFileSync } from 'node:child_process';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+import { getSlotLedger } from '../../packages/agent-pool-mcp/src/runner/slot-ledger.js';
+import { EXIT_TIMEOUT } from '../../packages/agent-pool-mcp/src/operations/operation-runner.js';
+
+// The release-gate suite runs under an Agent Pool operation lease (`agent-pool op run`): it queues for host
+// capacity with every other project's builds and tests, its execution limit counts from the process start
+// (queue time excluded), and a timeout or exit stops the suite's whole process tree, not npm alone.
+const OPERATION_CLI = fileURLToPath(new URL('../../packages/agent-pool-mcp/src/operations/cli.js', import.meta.url));
+const RELEASE_TEST_TIMEOUT_SECONDS = 300;
 
 // Local trim-or-null: a probe only ever coerces a `cwd` path string, so it needs no object handling.
 function textOrNull(value) {
@@ -106,27 +116,50 @@ export async function probeReleaseTests(cwd) {
     return { available: false, reason: 'no readable package.json to verify' };
   }
   if (!script) return { available: false, reason: 'no test script to verify' };
-  // Run the gate suite in an ISOLATED state environment. A release gate must never touch the live
-  // ~/.agent-portal snapshot: a test that builds an ownership-guarded StateGraph on the real state path
-  // would claim the single-writer token, make THIS backend see `ownership-lost` and exit — a
-  // self-inflicted restart-churn storm (the gate killing the server that launched it). Strip
-  // PORTAL_BACKEND (no ownership guard in spawned test StateGraphs) and redirect every state + gateway
-  // path to a throwaway temp dir so the run cannot read, write, or contend the production state.
+  // The gate suite runs ISOLATED. A release gate must never touch the live ~/.agent-portal snapshot: a
+  // test that builds an ownership-guarded StateGraph on the real state path would claim the single-writer
+  // token, make THIS backend see `ownership-lost` and exit (the gate killing the server that launched it).
+  // The heavy-test profile requires the Isolated mode, so `op run` gives the suite the shared isolation
+  // guard's private root (HOME, state, ledgers and gateway inside it, PORTAL_BACKEND dropped, no login
+  // Keychain) and refuses to start it when that cannot be guaranteed. This folder only holds the summary.
   let isoDir = await fs.mkdtemp(path.join(os.tmpdir(), 'portal-release-test-'));
-  let env = { ...process.env, PORTAL_STATE_DIR: isoDir, PORTAL_LOCAL_GATEWAY_DIR: isoDir };
-  delete env.PORTAL_BACKEND;
-  delete env.PORTAL_STATE_PATH;
+  // The lease lives in this backend's host ledger, not in the suite's isolated state.
+  let summaryFile = path.join(isoDir, 'operation-summary.json');
+  let wrapperArgs = [
+    OPERATION_CLI,
+    'op',
+    'run',
+    '--profile',
+    'heavy-test',
+    '--project',
+    path.basename(dir),
+    '--label',
+    `release gate ${script}`,
+    '--timeout',
+    String(RELEASE_TEST_TIMEOUT_SECONDS),
+    '--ledger-dir',
+    getSlotLedger().dir,
+    '--summary-file',
+    summaryFile,
+    '--',
+    'npm',
+    'run',
+    '--silent',
+    script,
+  ];
   return await new Promise((resolve) => {
     let done = (result) => { fs.rm(isoDir, { recursive: true, force: true }).catch(() => {}); resolve(result); };
-    execFile('npm', ['run', '--silent', script], {
-      cwd: dir, timeout: 300_000, maxBuffer: 64 * 1024 * 1024, env,
-    }, (err, stdout, stderr) => {
-      if (err && err.code === 'ENOENT') return done({ available: false, reason: 'npm unavailable' });
+    execFile(process.execPath, wrapperArgs, {
+      cwd: dir, maxBuffer: 64 * 1024 * 1024,
+    }, async (err, stdout, stderr) => {
+      let operation = await readOperationSummary(summaryFile);
+      if (operation?.exitReason === 'spawn_error') return done({ available: false, reason: 'npm unavailable', operation });
       let out = `${stdout || ''}\n${stderr || ''}`;
       let failMatch = out.match(/^# fail (\d+)/m);
       let passMatch = out.match(/^# pass (\d+)/m);
       let failing = failMatch ? Number(failMatch[1]) : null;
-      let timedOut = Boolean(err && err.killed);
+      let timedOut = operation?.exitReason === 'timeout' || err?.code === EXIT_TIMEOUT;
+      let notStarted = operation ? operation.execMs === null && operation.exitReason !== 'duplicate_finished' : false;
       // Enumerate the failing TAP subtests by name (`not ok <n> - <name>`) so the expected-red gate can
       // verify that ONLY the specifically-declared tests are red — a blanket red-count is not enough to
       // ship, since a real regression must not ride along with an expected failure.
@@ -150,8 +183,30 @@ export async function probeReleaseTests(cwd) {
         reason: passed
           ? `unit tests passed${passMatch ? ` (${passMatch[1]})` : ''}`
           : timedOut ? 'unit tests timed out'
-            : `unit tests failed${failing != null ? ` (${failing} failing)` : ''}`,
+            : notStarted ? `unit tests not started (${operation.exitReason})`
+              : `unit tests failed${failing != null ? ` (${failing} failing)` : ''}`,
+        operation: operation ? {
+          leaseId: operation.leaseId,
+          exitReason: operation.exitReason,
+          queueMs: operation.queueMs,
+          execMs: operation.execMs,
+          cleanupMs: operation.cleanupMs,
+          isolation: operation.isolation ?? null,
+        } : null,
       });
     });
   });
+}
+
+/**
+ * The `op run` result written by the wrapper, or null when it did not get that far.
+ * @param {string} file
+ * @returns {Promise<{leaseId: string|null, exitReason: string, queueMs: number|null, execMs: number|null, cleanupMs: number|null}|null>}
+ */
+async function readOperationSummary(file) {
+  try {
+    return JSON.parse(await fs.readFile(file, 'utf8'));
+  } catch {
+    return null;
+  }
 }

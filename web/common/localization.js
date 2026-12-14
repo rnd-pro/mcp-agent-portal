@@ -12,6 +12,8 @@ import { CHROME_LOCALE_MESSAGES } from './chrome-locales.js';
 import { PANE_HEADER_LOCALE_MESSAGES } from './pane-header-locales.js';
 import { SHELL_STATUS_LOCALE_MESSAGES } from './shell-status-locales.js';
 import { PANEL_LOCALE_MESSAGES } from './panel-locales.js';
+import { HOST_RESOURCES_LOCALE_MESSAGES } from './host-resources-locales.js';
+import { CAPABILITY_LOCALE_MESSAGES } from './capability-locales.js';
 
 export const PORTAL_LOCALE_STORAGE_KEY = 'agentPortal.localeMode';
 
@@ -33,6 +35,8 @@ const PORTAL_MESSAGES = Object.freeze(Object.fromEntries(Object.entries(PORTAL_L
     ...PANE_HEADER_LOCALE_MESSAGES[locale],
     ...SHELL_STATUS_LOCALE_MESSAGES[locale],
     ...PANEL_LOCALE_MESSAGES[locale],
+    ...HOST_RESOURCES_LOCALE_MESSAGES[locale],
+    ...CAPABILITY_LOCALE_MESSAGES[locale],
   },
 ])));
 const SKIP_TEXT_TAGS = new Set(['SCRIPT', 'STYLE', 'CODE', 'PRE', 'TEXTAREA']);
