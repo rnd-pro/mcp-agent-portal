@@ -2,7 +2,7 @@ import { state as dashState, events as dashEvents, emit as dashEmit } from '../.
 import { tPortal } from '../../common/localization.js';
 import { ChatList as BaseChatList } from 'symbiote-ui/ui/chat';
 import { updateParams } from 'symbiote-ui/layout';
-import { uiConfirm } from 'symbiote-ui/ui/helpers';
+import { deleteChatAfterConfirm } from '../../components/ChatSidebar/chat-delete.js';
 
 export class ChatList extends BaseChatList {
   _teardown = new AbortController();
@@ -80,19 +80,7 @@ export class ChatList extends BaseChatList {
   }
 
   async _deleteChat(host) {
-    if (!host?.$.id) return;
-    if (!(await uiConfirm(tPortal('text.deleteNamedChatConfirm', { name: host.$.name })))) return;
-    await fetch('/api/chats/delete', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ id: host.$.id }),
-    });
-    if (dashState.activeChatId === host.$.id) {
-      dashState.activeChatId = null;
-      updateParams({ chat: null });
-      dashEmit('active-chat-changed', { id: null });
-    }
-    this._fetchChats();
+    if (await deleteChatAfterConfirm({ id: host?.$.id, name: host?.$.name })) this._fetchChats();
   }
 
   _getFilteredChats() {
@@ -178,6 +166,6 @@ export class ChatList extends BaseChatList {
   }
 }
 
+// rootStyles is a setter only: the base class styles are inherited, reading them here would pass undefined.
 ChatList.template = BaseChatList.template;
-ChatList.rootStyles = BaseChatList.rootStyles;
 ChatList.reg('pg-chat-list');

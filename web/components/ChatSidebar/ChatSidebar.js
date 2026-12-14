@@ -4,6 +4,7 @@ import { state as dashState, events as dashEvents, emit as dashEmit } from '../.
 import { stateSync } from '../../state-sync.js';
 import { persistUiValue, readUiValue } from '../../common/ui-state.js';
 import { buildChatNavTree } from './chat-tree.js';
+import { deleteChatAfterConfirm } from './chat-delete.js';
 
 const STORAGE_COLLAPSED_PATH = 'ui/preferences/chatNavCollapsed';
 const STORAGE_COLLAPSED_KEY = 'pg-chat-sidebar-collapsed';
@@ -133,18 +134,8 @@ export class ChatSidebar extends ChatSidebarShell {
   }
 
   async _deleteChat(chatId) {
-    if (!chatId) return;
-    await fetch('/api/chats/delete', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ id: chatId }),
-    });
-    if (dashState.activeChatId === chatId) {
-      dashState.activeChatId = null;
-      updateParams({ chat: null });
-      dashEmit('active-chat-changed', { id: null });
-    }
-    this._fetchChats();
+    let chat = (dashState.chats || []).find((item) => item.id === chatId);
+    if (await deleteChatAfterConfirm({ id: chatId, name: chat?.name })) this._fetchChats();
   }
 
   _mergeSyncedChats(chatsObj) {
