@@ -56,6 +56,7 @@ pg-settings-panel {
 
 .stg-spin {
   animation: spin 1s linear infinite;
+  animation-play-state: var(--sn-animation-play-state);
   font-size: 14px;
 }
 
@@ -80,6 +81,7 @@ pg-settings-panel {
 
 .pg-stg-pulse {
   animation: pg-stg-pulse 1.5s ease infinite;
+  animation-play-state: var(--sn-animation-play-state);
 }
 
 @keyframes pg-stg-pulse {
