@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 // Combined preview on a synthetic profile, at pinned revisions: the resource editor (operation profiles with
-// their isolation modes, the workflow capabilities card), Runtime Control (queue, leases and history with the
-// required and effective mode, readable refusals, crashed holders, suppressed duplicates and the budget
-// against measured capacity) and the settings history (numbered versions, sources, consequences, two-step
+// their isolation modes, partial profiles, the workflow capabilities card with role grants, pending requests
+// and invocations), the Resource Groups board (Agent Pool is started with the preview), Runtime Control
+// (queue, leases and history with the required and effective mode, readable refusals, crashed holders,
+// suppressed duplicates and the budget against measured capacity) and the settings history (numbered versions, sources, consequences, two-step
 // restore). The script runs itself as an isolated run (Agent Pool src/isolation): the real profile, the login
 // Keychain and the local gateway are never used, and the shell shows a synthetic environment badge.
 // Operations are harmless sleepers (preview-operations.js). Stop it with Ctrl+C: the sleepers end and the
@@ -18,10 +19,12 @@ import { startIsolatedRun } from '../../packages/agent-pool-mcp/src/isolation/is
 import { HARNESS_CLEAR_VARIABLES, HARNESS_PROFILES, harnessIsolatedEnv } from '../../packages/agent-pool-mcp/src/runtime/harness-isolation.js';
 import { demoPolicy } from './capability-grant-demo-parts.js';
 import { DISPLAY_HOST, IDLE_HOST, seedOperations } from './preview-operations.js';
+import { boardFixtureEnv, partialHostProfiles, seedResourceBoard } from './resource-board-fixture.js';
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const POOL = path.join(REPO, 'packages', 'agent-pool-mcp');
 const DESCRIPTOR = path.join(POOL, 'examples', 'capability-extensions', 'clay-forest', 'descriptor.json');
+const AGENT_POOL_SERVER = 'agent-pool';
 
 let { values } = parseArgs({
   options: {
@@ -79,6 +82,7 @@ let run = await startIsolatedRun({
   clearEnv: [...HARNESS_CLEAR_VARIABLES],
   productEnv: home => ({
     ...harnessIsolatedEnv(home),
+    ...boardFixtureEnv(home),
     AGENT_PORTAL_PORT: String(port),
     AGENT_POOL_INJECTED_SIGNALS: JSON.stringify(DISPLAY_HOST),
   }),
@@ -122,6 +126,7 @@ updatePortalConfig(config => {
       build: {
         isolation: 'isolated',
       },
+      ...partialHostProfiles(),
     },
   };
 });
@@ -134,11 +139,15 @@ updatePortalConfig(config => {
   };
 });
 
-let { server } = startWebServer(path.join(run.home, 'projects'));
+let projectsRoot = path.join(run.home, 'projects');
+let board = await seedResourceBoard(projectsRoot);
+
+let { server, proxyManager } = startWebServer(projectsRoot);
 await new Promise((resolve, reject) => {
   server.once('listening', resolve);
   server.once('error', reject);
 });
+proxyManager.spawnServer(AGENT_POOL_SERVER);
 
 let say = line => process.stdout.write(`${line}\n`);
 let operations = new OperationLedger({
@@ -150,9 +159,10 @@ let { groups } = await seedOperations({
   home: run.home,
   say,
 });
-// The web server and the state graph exit on SIGINT at once, so the sleeper groups this script started are
-// ended on exit, synchronously.
+// The web server and the state graph exit on SIGINT at once, so Agent Pool and the sleeper groups this
+// script started are ended on exit, synchronously.
 process.on('exit', () => {
+  proxyManager.stopAll();
   for (let group of groups.values()) {
     try {
       process.kill(-group, 'SIGTERM');
@@ -164,6 +174,8 @@ say(JSON.stringify({
   url: `http://127.0.0.1:${port}/#runtime`,
   pid: process.pid,
   isolatedRoot: run.root,
+  agentPool: proxyManager.servers.get(AGENT_POOL_SERVER)?.pid ?? null,
+  ...board,
   revisions: pinned.revisions,
   unpinned: pinned.problems,
 }));
