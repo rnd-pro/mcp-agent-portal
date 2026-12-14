@@ -10,7 +10,10 @@ pg-dep-graph {
 
   /* Skeleton failure over the graph area; a failed refresh leaves the graph usable under its notice. */
   sn-async-state.pcb-load-state {
+    position: absolute;
+    inset: 0;
     z-index: var(--sn-loading-overlay-z);
+    pointer-events: none;
 
     > .sn-async-message,
     > .sn-async-notice {
@@ -27,6 +30,7 @@ pg-dep-graph {
       display: grid;
       place-items: center;
       background: var(--sn-loading-overlay-bg);
+      pointer-events: auto;
     }
   }
 }
