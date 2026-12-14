@@ -1,10 +1,14 @@
 import { Symbiote } from '@symbiotejs/symbiote';
 import { mcpCall } from '../../common/mcp-call.js';
+import { isAbortError, requestJson } from '../../common/http.js';
+import { createLatest, loadInto } from '../../common/request-scope.js';
+import { tPortal } from '../../common/localization.js';
 import { offeredProviders } from '../../common/enabled-providers.js';
 import template from './GroupManager.tpl.js';
 import { buildHash, getRoute, parseQuery, updateParams } from 'symbiote-ui/layout';
 import { sharedUiStyles as cssShared } from 'symbiote-ui/ui/helpers';
 import 'symbiote-ui/ui/control';
+import 'symbiote-ui/ui/display';
 import 'symbiote-ui/board';
 import cssLocal from './GroupManager.css.js';
 import './ResourcePolicy.js';
@@ -20,6 +24,12 @@ import {
 const PROVIDERS = ['codex', 'claude', 'opencode', 'antigravity'];
 const DEFAULT_CHAT_AGENT = 'orchestrator';
 const APPROVAL_MODES = ['yolo', 'auto_edit', 'plan'];
+const GROUPS_SCOPE = {
+  project: 'global',
+  tab: 'resource-groups',
+  panel: 'group-manager',
+  operation: 'groups',
+};
 
 function makeElement(tagName, className = '', text = '') {
   let node = document.createElement(tagName);
@@ -65,8 +75,19 @@ export class GroupManager extends Symbiote {
   _dragAgent = null;
   _pendingDeleteGroup = null;
   _deleteConfirmTimer = null;
+  _emptyRetryTimer = null;
+  _groupsLoaded = false;
+  _loads = createLatest();
+  // Saves of one group run in edit order; the revision tells whether a failed save was superseded.
+  _saveQueues = new Map();
+  _editRevisions = new Map();
 
   initCallback() {
+    let region = this.ref.region;
+    region.setAttribute('empty-text', tPortal('groups.empty'));
+    region.setAttribute('partial-text', tPortal('groups.partial'));
+    region.setAttribute('retry-text', tPortal('text.retry'));
+    region.addEventListener('async-state-retry', () => this.loadGroups());
     this.ref.refreshBtn.onclick = () => this.loadGroups();
     this.ref.newBtn.onclick = () => this.showCreateForm();
     this.ref.policyBtn.onclick = () => this.togglePolicy();
@@ -74,6 +95,13 @@ export class GroupManager extends Symbiote {
     // `?view=policy&layer=<project>` opens the policy, on a project's layer (the board and inspector links).
     this.sub('ROUTER/panel', () => this.#syncPolicyRoute());
     this.sub('ROUTER/query', () => this.#syncPolicyRoute());
+  }
+
+  destroyCallback() {
+    this._loads.dispose();
+    clearTimeout(this._emptyRetryTimer);
+    clearTimeout(this._deleteConfirmTimer);
+    clearTimeout(this._statusTimer);
   }
 
   #syncPolicyRoute() {
@@ -101,45 +129,58 @@ export class GroupManager extends Symbiote {
     if (open && (!wasOpen || projectId)) this.ref.policy.load({ projectId });
   }
 
-  _mcpCall(toolName, args = {}) {
-    return mcpCall('agent-pool', toolName, args);
+  _mcpCall(toolName, args = {}, options = {}) {
+    return mcpCall('agent-pool', toolName, args, options);
   }
 
+  // The first load shows a placeholder; a refresh keeps the groups on screen with a progress bar.
   async loadGroups({ retry = true } = {}) {
-    try {
-      this._renderBoardMessage('Loading groups...');
-      this.ref.unassigned.hidden = true;
-      let [groups, modelsInfo, agentsInfo] = await Promise.all([
-        this._mcpCall('list_groups', { json: true }),
-        fetch('/api/settings/models').then(res => res.json()).catch(() => ({ userModels: {} })),
-        fetch(`/api/agents?ts=${Date.now()}`, { cache: 'no-store' })
-          .then(res => res.json())
-          .catch(() => ({ agents: [] })),
-      ]);
-      if (typeof groups === 'string') {
-        try { groups = JSON.parse(groups); } catch { groups = []; }
-      }
-      this._providers = offeredProviders(PROVIDERS, modelsInfo.providers);
-      this._modelsByProvider = modelsInfo.userModels || {};
-      this._defaultModelsByProvider = modelsInfo.defaultModels || {};
-      this._policyModelsByProvider = modelsInfo.policyModels || {};
-      this._codexModelsMetadata = modelsInfo.codexModels || [];
-      this._codexDiscovery = modelsInfo.codexDiscovery || null;
-      this.$.groups = cloneLoadedGroups(groups);
-      this.$.agents = Array.isArray(agentsInfo.agents) ? agentsInfo.agents.map(agent => ({ ...agent })) : [];
-      if (retry && this.$.groups.length === 0) {
-        setTimeout(() => this.loadGroups({ retry: false }), 1000);
-      }
-      this.renderBoard();
-      // A provider the policy disables is not offered, so its discovery is no concern here.
-      if (this._codexDiscovery?.error && this._providers.includes('codex')) {
-        this._flashStatus(`Codex model discovery: ${this._codexDiscovery.error}`, 'error');
-      }
-    } catch (err) {
-      console.error('Failed to load groups:', err);
-      this._renderBoardMessage(`Error: ${err.message}`);
-    }
+    clearTimeout(this._emptyRetryTimer);
+    let partial = false;
+    // Models and agents only enrich the groups: without them the groups still show, marked partial.
+    let optional = (request, fallback) => request.catch((error) => {
+      if (isAbortError(error)) throw error;
+      partial = true;
+      return fallback;
+    });
+    let region = this.ref.region;
+    region.setAttribute('failed-text', tPortal(this._groupsLoaded ? 'groups.refreshFailed' : 'groups.loadFailed'));
+    await loadInto(region, this._loads, GROUPS_SCOPE, ({ signal }) => Promise.all([
+      this._mcpCall('list_groups', { json: true }, { signal }),
+      optional(requestJson('/api/settings/models', { signal }), { userModels: {} }),
+      optional(requestJson(`/api/agents?ts=${Date.now()}`, {
+        signal,
+        cache: 'no-store',
+      }), { agents: [] }),
+    ]), {
+      apply: ([groups, modelsInfo, agentsInfo]) => {
+        if (typeof groups === 'string') {
+          try { groups = JSON.parse(groups); } catch { groups = []; }
+        }
+        this._groupsLoaded = true;
+        this._providers = offeredProviders(PROVIDERS, modelsInfo.providers);
+        this._modelsByProvider = modelsInfo.userModels || {};
+        this._defaultModelsByProvider = modelsInfo.defaultModels || {};
+        this._policyModelsByProvider = modelsInfo.policyModels || {};
+        this._codexModelsMetadata = modelsInfo.codexModels || [];
+        this._codexDiscovery = modelsInfo.codexDiscovery || null;
+        this.$.groups = cloneLoadedGroups(groups);
+        this.$.agents = Array.isArray(agentsInfo.agents) ? agentsInfo.agents.map(agent => ({ ...agent })) : [];
+        // Agent Pool can answer before its groups are read; one more look a second later.
+        if (retry && this.$.groups.length === 0) {
+          this._emptyRetryTimer = setTimeout(() => this.loadGroups({ retry: false }), 1000);
+        }
+        this.renderBoard();
+        // A provider the policy disables is not offered, so its discovery is no concern here.
+        if (this._codexDiscovery?.error && this._providers.includes('codex')) {
+          this._flashStatus(`Codex model discovery: ${this._codexDiscovery.error}`, 'error');
+        }
+      },
+      isEmpty: () => this.$.groups.length === 0,
+      isPartial: () => partial,
+    });
   }
+
   _modelsFor(provider) {
     return providerModelIds({
       provider,
@@ -152,8 +193,14 @@ export class GroupManager extends Symbiote {
 
   renderBoard() {
     let groups = this.$.groups || [];
+    let region = this.ref.region;
+    // An edit that empties or refills the board settles the region; a load in progress settles it itself.
+    if (['ready', 'empty'].includes(region.getAttribute('state'))) {
+      region.setAttribute('state', groups.length ? 'ready' : 'empty');
+    }
     if (groups.length === 0) {
-      this._renderBoardMessage('No groups found');
+      this.ref.board.setBoard({ columns: [] });
+      this.ref.unassigned.hidden = true;
       return;
     }
 
@@ -183,11 +230,6 @@ export class GroupManager extends Symbiote {
     });
     this._renderUnassignedAgents(groups);
     this._bindBoard();
-  }
-
-  _renderBoardMessage(message) {
-    this.ref.board.setAttribute('empty-text', message);
-    this.ref.board.setBoard({ columns: [] });
   }
 
   _groupAgents(group) {
@@ -442,14 +484,9 @@ export class GroupManager extends Symbiote {
         let previous = group[el.dataset.field];
         let value = el.type === 'number' ? (el.value ? Number(el.value) : null) : el.value;
         group[el.dataset.field] = value;
-        this.renderBoard();
-        try {
-          await this._saveGroup(group, `${group.name} saved`);
-        } catch (err) {
+        await this._commitEdit([group], () => {
           group[el.dataset.field] = previous;
-          this.renderBoard();
-          this._flashStatus(`Failed to save ${group.name}: ${err.message}`, 'error');
-        }
+        });
       };
     });
 
@@ -712,14 +749,9 @@ export class GroupManager extends Symbiote {
 
     group.profiles = this._normalProfiles(group);
     group.profiles.push(nextProfile);
-    this.renderBoard();
-    try {
-      await this._saveGroup(group, `${group.name} saved`);
-    } catch (err) {
+    await this._commitEdit([group], () => {
       group.profiles = previousProfiles;
-      this.renderBoard();
-      this._flashStatus(`Failed to save ${group.name}: ${err.message}`, 'error');
-    }
+    });
   }
 
   async _removeProfile(groupName, index) {
@@ -728,14 +760,9 @@ export class GroupManager extends Symbiote {
     let previousProfiles = this._normalProfiles(group).map(profile => ({ ...profile }));
     group.profiles = this._normalProfiles(group);
     group.profiles.splice(index, 1);
-    this.renderBoard();
-    try {
-      await this._saveGroup(group, `${group.name} saved`);
-    } catch (err) {
+    await this._commitEdit([group], () => {
       group.profiles = previousProfiles;
-      this.renderBoard();
-      this._flashStatus(`Failed to save ${group.name}: ${err.message}`, 'error');
-    }
+    });
   }
 
   async _moveProfile(targetGroupName, targetIndex = Number.POSITIVE_INFINITY) {
@@ -746,6 +773,8 @@ export class GroupManager extends Symbiote {
     let sourceProfiles = this._normalProfiles(source);
     let profile = sourceProfiles[this._dragProfile.index];
     if (!profile) return;
+    let previousSource = source.profiles;
+    let previousTarget = target.profiles;
     let targetProfiles = source === target ? sourceProfiles : this._normalProfiles(target);
     let nextIndex = Number.isFinite(targetIndex) ? targetIndex : targetProfiles.length;
     nextIndex = Math.max(0, Math.min(nextIndex, targetProfiles.length));
@@ -764,8 +793,11 @@ export class GroupManager extends Symbiote {
       targetProfiles.splice(nextIndex, 0, { ...profile });
       target.profiles = targetProfiles;
     }
-    this.renderBoard();
-    await Promise.all(source === target ? [this._saveGroup(source)] : [this._saveGroup(source), this._saveGroup(target)]);
+    // A failed save puts the profile back where it was.
+    await this._commitEdit(source === target ? [source] : [source, target], () => {
+      source.profiles = previousSource;
+      target.profiles = previousTarget;
+    });
   }
 
   async _moveAgent(targetGroupName) {
@@ -797,10 +829,49 @@ export class GroupManager extends Symbiote {
     }
   }
 
-  async _saveGroup(group, message = '') {
+  /**
+   * Shows an optimistic edit of groups at once and saves them. A failure rolls the edit back, unless a
+   * later edit of the same group superseded it; the later save then carries both.
+   * @param {object[]} groups
+   * @param {() => void} rollback
+   */
+  async _commitEdit(groups, rollback) {
+    let revisions = groups.map((group) => {
+      let revision = (this._editRevisions.get(group.name) ?? 0) + 1;
+      this._editRevisions.set(group.name, revision);
+      return revision;
+    });
+    let names = groups.map(group => group.name).join(', ');
+    this.renderBoard();
+    try {
+      await Promise.all(groups.map(group => this._saveGroup(group)));
+      this._flashStatus(`${names} saved`);
+    } catch (err) {
+      if (groups.every((group, index) => this._editRevisions.get(group.name) === revisions[index])) {
+        rollback();
+        this.renderBoard();
+      }
+      this._flashStatus(`Failed to save ${names}: ${err.message}`, 'error');
+    }
+  }
+
+  // Saves of one group are sent one after another, each with the group as it was when it was edited.
+  _saveGroup(group) {
+    let payload = this._groupPayload(group);
+    let previous = this._saveQueues.get(group.name) ?? Promise.resolve();
+    let saving = previous
+      .catch(() => {})
+      .then(() => this._mcpCall('create_group', payload));
+    this._saveQueues.set(group.name, saving);
+    return saving.finally(() => {
+      if (this._saveQueues.get(group.name) === saving) this._saveQueues.delete(group.name);
+    });
+  }
+
+  _groupPayload(group) {
     let profiles = this._normalProfiles(group);
     let first = profiles[0] || null;
-    await this._mcpCall('create_group', {
+    return {
       name: group.name,
       provider: first?.provider || group.provider || 'codex',
       model: first?.model || group.model || null,
@@ -814,8 +885,7 @@ export class GroupManager extends Symbiote {
       include_dirs: group.include_dirs || undefined,
       rotation_mode: group.rotation_mode || 'error_fallback',
       model_tier: group.model_tier || undefined,
-    });
-    if (message) this._flashStatus(message);
+    };
   }
 
   _requestDeleteGroup(groupName) {
@@ -860,18 +930,28 @@ export class GroupManager extends Symbiote {
     }
   }
 
-  showCreateForm() {
+  async showCreateForm() {
+    let button = this.ref.newBtn;
+    if (button.loading) return;
     let name = window.prompt('Group name');
     if (!name) return;
-    this._mcpCall('create_group', {
-      name,
-      provider: 'codex',
-      model: 'default',
-      profiles: [{ provider: 'codex', model: 'default' }],
-      rotation_mode: 'error_fallback',
-      approval_mode: 'yolo',
-      timeout: 600,
-    }).then(() => this.loadGroups()).catch(err => window.alert(`Failed to create group: ${err.message}`));
+    button.loading = true;
+    try {
+      await this._mcpCall('create_group', {
+        name,
+        provider: 'codex',
+        model: 'default',
+        profiles: [{ provider: 'codex', model: 'default' }],
+        rotation_mode: 'error_fallback',
+        approval_mode: 'yolo',
+        timeout: 600,
+      });
+      await this.loadGroups();
+    } catch (err) {
+      this._flashStatus(`Failed to create group: ${err.message}`, 'error');
+    } finally {
+      button.loading = false;
+    }
   }
 
   // An error stays visible until the next status; other statuses fade.

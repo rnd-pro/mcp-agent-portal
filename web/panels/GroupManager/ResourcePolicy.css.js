@@ -34,6 +34,13 @@ pg-resource-policy {
     }
   }
 
+  > sn-async-state {
+    display: flex;
+    flex-direction: column;
+    flex: 1;
+    min-height: 0;
+  }
+
   .rp-body {
     flex: 1;
     min-height: 0;

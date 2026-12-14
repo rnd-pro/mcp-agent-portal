@@ -5,8 +5,7 @@ pg-group-manager {
 }
 
 pg-group-manager[data-policy-open] {
-  .gm-board,
-  .gm-unassigned {
+  .gm-root > sn-async-state {
     display: none;
   }
 }
@@ -17,6 +16,13 @@ pg-group-manager[data-policy-open] {
   flex-direction: column;
   background: var(--sn-sys-surface-panel);
   color: var(--sn-sys-on-surface);
+
+  > sn-async-state {
+    display: flex;
+    flex-direction: column;
+    flex: 1;
+    min-height: 0;
+  }
 }
 
 .gm-toolbar {
