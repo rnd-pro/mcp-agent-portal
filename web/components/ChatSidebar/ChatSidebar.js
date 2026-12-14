@@ -5,6 +5,8 @@ import { stateSync } from '../../state-sync.js';
 import { persistUiValue, readUiValue } from '../../common/ui-state.js';
 import { buildChatNavTree } from './chat-tree.js';
 import { deleteChatAfterConfirm } from './chat-delete.js';
+import { tPortal } from '../../common/localization.js';
+import '../../common/chat-control-locales.js';
 
 const STORAGE_COLLAPSED_PATH = 'ui/preferences/chatNavCollapsed';
 const STORAGE_COLLAPSED_KEY = 'pg-chat-sidebar-collapsed';
@@ -20,6 +22,8 @@ export class ChatSidebar extends ChatSidebarShell {
     this.$.navWidth = clampChatSidebarWidth(Number(readUiValue(STORAGE_WIDTH_PATH, STORAGE_WIDTH_KEY, DEFAULT_NAV_WIDTH)) || DEFAULT_NAV_WIDTH);
     this.$.navCollapsed = readUiValue(STORAGE_COLLAPSED_PATH, STORAGE_COLLAPSED_KEY, false) === true;
     this.$.onNewChat = () => this._createChat();
+    this.$.collapseNavLabel = tPortal('chat.collapseList');
+    this.$.expandNavLabel = tPortal('chat.expandList');
 
     super.initCallback();
 

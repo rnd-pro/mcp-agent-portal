@@ -61,6 +61,7 @@ import '../../common/async-feedback-locales.js';
 import { isAbortError, postJson } from '../../common/http.js';
 import { createDelegationPoller } from './delegation-poller.js';
 import { runFailureNotice } from './run-feedback.js';
+import { labelChatControls } from './chat-control-labels.js';
 import { getLocalization } from 'symbiote-ui/locale';
 import {
   MESSAGE_STREAMING_PHASE,
@@ -476,6 +477,10 @@ export class AgentChat extends Symbiote {
     composer.setSendLabels?.({
       send: tPortal('chat.send'),
       stop: tPortal('chat.stop'),
+    });
+    labelChatControls({
+      composer,
+      transcript: workspace.getTranscript?.(),
     });
     this._syncComposerComponent();
     this._setupVoiceControls();
@@ -898,7 +903,10 @@ export class AgentChat extends Symbiote {
       this.ref.goalStatusIcon.textContent = goal?.id ? 'flag' : 'track_changes';
     }
     if (this.ref.goalStatusTitle) {
-      this.ref.goalStatusTitle.textContent = goal?.title || tPortal('chat.goal.awaitingTitle');
+      let title = goal?.title || tPortal('chat.goal.awaitingTitle');
+      this.ref.goalStatusTitle.textContent = title;
+      // The title is cut with an ellipsis in a narrow chat; the full text stays reachable.
+      this.ref.goalStatusTitle.title = title;
     }
     if (this.ref.goalStatusMeta) {
       this.ref.goalStatusMeta.textContent = goal?.id
