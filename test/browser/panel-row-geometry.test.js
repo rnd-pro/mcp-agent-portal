@@ -40,11 +40,17 @@ const opsHeaders = `(() => {
   let ops = document.querySelector('pg-workspace:not([hidden]) pg-ops-panel');
   let height = (element) => element ? element.getBoundingClientRect().height : null;
   let feedHeader = ops?.querySelector('.sn-event-feed-header');
+  let level = document.createElement('div');
+  level.style.blockSize = 'var(--sn-header-pane-min-height)';
+  level.style.flex = 'none';
+  ops?.append(level);
+  let paneLevel = height(level);
+  level.remove();
   return {
     found: Boolean(ops),
     paneHeader: height(ops?.querySelector('sn-section-header[level=pane]')),
     feedHeader: feedHeader && getComputedStyle(feedHeader).display !== 'none' ? height(feedHeader) : 0,
-    paneLevel: parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--sn-header-pane-min-height')),
+    paneLevel,
   };
 })()`;
 
