@@ -6,6 +6,7 @@ import { state as dashState, events as dashEvents } from '../../dashboard-state.
 import { stateSync } from '../../state-sync.js';
 import { toToolEventFeedItems } from '../../common/tool-event-feed-adapter.js';
 import { byId, recordInScope } from '../../common/project-scope.js';
+import { createHiddenRefresh } from '../../common/hidden-refresh.js';
 import template from './OpsPanel.tpl.js';
 import css from './OpsPanel.css.js';
 
@@ -14,6 +15,17 @@ const MAX_EVENTS = 100;
 // Home shows every event; a project tab shows the events of its own project.
 export class OpsPanel extends Symbiote {
   _events = [];
+
+  // Events that arrive while the workspace is hidden are kept and rendered once when it is shown.
+  _hiddenRefresh = createHiddenRefresh(() => this._render());
+
+  suspendLayout(context) {
+    this._hiddenRefresh.suspend(context);
+  }
+
+  resumeLayout(context) {
+    this._hiddenRefresh.resume(context);
+  }
 
   initCallback() {
     this._onEvent = (e) => this._addEvent(e.detail);
@@ -41,10 +53,11 @@ export class OpsPanel extends Symbiote {
     if (this._events.length > MAX_EVENTS) {
       this._events.pop();
     }
-    this._render();
+    if (!this._hiddenRefresh.postpone()) this._render();
   }
 
   _render() {
+    this._hiddenRefresh.done();
     let scopeProjectId = this._scopeProjectId();
     let lookups = {
       projects: dashState.projectHistory || [],

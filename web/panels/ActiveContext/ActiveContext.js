@@ -3,6 +3,7 @@ import { mcpCall } from '../../common/mcp-call.js';
 import template from './ActiveContext.tpl.js';
 import css from './ActiveContext.css.js';
 import { events } from '../../dashboard-state.js';
+import { createHiddenRefresh } from '../../common/hidden-refresh.js';
 import 'symbiote-ui/ui/control';
 import 'symbiote-ui/ui/display';
 import 'symbiote-ui/ui/list';
@@ -50,6 +51,17 @@ function makeFileRow(file) {
 export class ActiveContext extends Symbiote {
   _teardown = new AbortController();
 
+  // Tracked-file changes while the workspace is hidden load nothing; one load runs when it is shown.
+  _hiddenRefresh = createHiddenRefresh(() => this.loadContext());
+
+  suspendLayout(context) {
+    this._hiddenRefresh.suspend(context);
+  }
+
+  resumeLayout(context) {
+    this._hiddenRefresh.resume(context);
+  }
+
   init$ = {
     files: [],
     onRefresh: () => {
@@ -71,7 +83,9 @@ export class ActiveContext extends Symbiote {
       let t = e.detail;
       if (t && t.server === 'agent-pool' && (t.tool === 'track_files' || t.tool === 'untrack_files')) {
         clearTimeout(this._refreshTimer);
-        this._refreshTimer = setTimeout(() => this.loadContext(), 500);
+        this._refreshTimer = setTimeout(() => {
+          if (!this._hiddenRefresh.postpone()) this.loadContext();
+        }, 500);
       }
     }, { signal: this._teardown.signal });
   }
@@ -82,6 +96,7 @@ export class ActiveContext extends Symbiote {
   }
 
   async loadContext() {
+    this._hiddenRefresh.done();
     try {
       this.ref.fileList.replaceChildren(makeEmptyState('Loading...', 'ctx-empty-loading'));
       let res = await mcpCall('agent-pool', 'get_tracked_files', {});

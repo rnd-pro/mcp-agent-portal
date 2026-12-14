@@ -216,8 +216,10 @@ export function localizePortalTree(root = globalThis.document?.body) {
   }
 }
 
+// English text is the source text: nothing to translate, so nothing watches the document. A locale change reloads the page.
 export function installPortalDomLocalization(options = {}) {
   let doc = options.document || globalThis.document;
+  if (getLocalization().locale === 'en') return null;
   if (!doc?.body || !globalThis.MutationObserver) {
     localizePortalTree(doc?.body);
     return null;

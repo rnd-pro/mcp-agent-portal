@@ -6,7 +6,7 @@ import { tPortal } from '../../common/localization.js';
 import { offeredProviders } from '../../common/enabled-providers.js';
 import template from './GroupManager.tpl.js';
 import { buildHash, getRoute, parseQuery, updateParams } from 'symbiote-ui/layout';
-import { sharedUiStyles as cssShared } from 'symbiote-ui/ui/helpers';
+import { sharedUiStyles as cssShared, uiPrompt } from 'symbiote-ui/ui/helpers';
 import 'symbiote-ui/ui/control';
 import 'symbiote-ui/ui/display';
 import 'symbiote-ui/ui/layout';
@@ -936,7 +936,7 @@ export class GroupManager extends Symbiote {
   async showCreateForm() {
     let button = this.ref.newBtn;
     if (button.loading) return;
-    let name = window.prompt('Group name');
+    let name = (await uiPrompt(tPortal('groups.new')))?.trim();
     if (!name) return;
     button.loading = true;
     try {

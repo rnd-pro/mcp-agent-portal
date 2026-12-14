@@ -222,6 +222,28 @@ describe('chat socket callbacks follow the open chat', () => {
     assert.equal(callNames(view).filter((name) => name === 'onDone').length, 1);
   });
 
+  it('dispose ends a pending send without view updates, pulls or a later listener', async (context) => {
+    let { client, view, socket } = createClient();
+    let sent = client.send('one', 'prompt', {}, null);
+    socket.receive('chat.delegated', {
+      chatId: 'one',
+      taskId: 'task-one',
+    });
+    view.calls = [];
+
+    client.dispose();
+    assert.equal(await sent, '');
+    socket.receive('chat.done', {
+      chatId: 'one',
+      taskId: 'task-one',
+    });
+    context.mock.timers.tick(5000);
+
+    assert.deepEqual(view.calls, []);
+    assert.deepEqual(view.pulls, []);
+    assert.equal(client._followedChats.size, 0);
+  });
+
   it('resumes a chat that no listener follows', () => {
     let { client, socket } = createClient();
     client.resume('one', 'task-one');

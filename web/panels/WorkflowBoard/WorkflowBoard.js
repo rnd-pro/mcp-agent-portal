@@ -53,6 +53,7 @@ import {
 } from './workflow-board-render-context.js';
 import { decideWorkflowBoardRealtimeRefresh } from './workflow-board-realtime.js';
 import { createLatest, loadInto, scopeKey } from '../../common/request-scope.js';
+import { createHiddenRefresh } from '../../common/hidden-refresh.js';
 
 const DEFAULT_SCOPE = 'home';
 const BOARD_VIEWS = new Set(['kanban', 'graph']);
@@ -256,6 +257,9 @@ export class WorkflowBoard extends Symbiote {
   #routeSyncHandler = null;
   #stopTrackerWatch = null;
   #fallbackRefreshTimer = null;
+  #hiddenRefresh = createHiddenRefresh(() => {
+    if (this.isConnected) this.loadBoard({ silent: true, reason: 'shown-sync' });
+  });
   #focusSyncHandler = null;
   #visibilitySyncHandler = null;
   #realtimeUnsubscribers = [];
@@ -317,11 +321,15 @@ export class WorkflowBoard extends Symbiote {
     this.#syncViewControls();
     this.ref.region.setAttribute('retry-text', tPortal('text.retry'));
     this.ref.region.addEventListener('async-state-retry', () => this.loadBoard({ reason: 'retry' }));
-    this.#routeSyncHandler = () => this.loadBoard({ reason: 'route-change' });
+    this.#routeSyncHandler = () => {
+      if (!this.#hiddenRefresh.postpone()) this.loadBoard({ reason: 'route-change' });
+    };
     globalThis.addEventListener?.('hashchange', this.#routeSyncHandler);
-    this.#focusSyncHandler = () => this.loadBoard({ silent: true, reason: 'focus-sync' });
+    this.#focusSyncHandler = () => {
+      if (!this.#hiddenRefresh.postpone()) this.loadBoard({ silent: true, reason: 'focus-sync' });
+    };
     this.#visibilitySyncHandler = () => {
-      if (!globalThis.document?.hidden) this.loadBoard({ silent: true, reason: 'visibility-sync' });
+      if (!globalThis.document?.hidden && !this.#hiddenRefresh.postpone()) this.loadBoard({ silent: true, reason: 'visibility-sync' });
     };
     globalThis.addEventListener?.('focus', this.#focusSyncHandler);
     globalThis.document?.addEventListener?.('visibilitychange', this.#visibilitySyncHandler);
@@ -364,6 +372,15 @@ export class WorkflowBoard extends Symbiote {
       globalThis.clearTimeout?.(this.#realtimeRefreshTimer);
       this.#realtimeRefreshTimer = null;
     }
+  }
+
+  // A hidden workspace keeps its board; background refreshes wait until it is shown again.
+  suspendLayout(context) {
+    this.#hiddenRefresh.suspend(context);
+  }
+
+  resumeLayout(context) {
+    this.#hiddenRefresh.resume(context);
   }
 
   attributeChangedCallback(name, oldValue, newValue) {
@@ -427,6 +444,7 @@ export class WorkflowBoard extends Symbiote {
   }
 
   #load(options = {}) {
+    this.#hiddenRefresh.done();
     this.#latestLoad = this.#loadScope(options);
     return this.#latestLoad;
   }
@@ -528,7 +546,7 @@ export class WorkflowBoard extends Symbiote {
       let nextMode = this.#realtimeRefreshMode || 'full';
       this.#realtimeRefreshTimer = null;
       this.#realtimeRefreshMode = '';
-      if (!this.isConnected || globalThis.document?.hidden) return;
+      if (!this.isConnected || globalThis.document?.hidden || this.#hiddenRefresh.postpone()) return;
       if (nextMode === 'status') {
         this.#loadBoardStatus({ reason: 'realtime-status-sync' });
       } else {
@@ -603,7 +621,7 @@ export class WorkflowBoard extends Symbiote {
     // Heartbeat fallback only; realtime ws/state patches drive normal updates.
     if (this.#fallbackRefreshTimer) globalThis.clearInterval?.(this.#fallbackRefreshTimer);
     this.#fallbackRefreshTimer = globalThis.setInterval?.(() => {
-      if (!this.isConnected || globalThis.document?.hidden) return;
+      if (!this.isConnected || globalThis.document?.hidden || this.#hiddenRefresh.postpone()) return;
       this.loadBoard({ silent: true, reason: 'fallback-sync' });
     }, FALLBACK_REFRESH_INTERVAL_MS) || null;
   }

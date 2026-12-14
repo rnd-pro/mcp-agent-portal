@@ -304,20 +304,19 @@ function configureProjectTabs(el) {
   renderProjectTabs(el);
 }
 
-function configureAllProjectTabs(root = document) {
-  root.querySelectorAll('project-tabs').forEach((el) => configureProjectTabs(el));
-}
-
+// The tab strip is part of the app shell, which renders once: wait for it, then stop watching the document.
 customElements.whenDefined('project-tabs').then(() => {
-  configureAllProjectTabs();
-  new MutationObserver((records) => {
-    for (let record of records) {
-      for (let node of record.addedNodes) {
-        if (node.nodeType !== Node.ELEMENT_NODE) continue;
-        if (node.matches?.('project-tabs')) configureProjectTabs(node);
-        configureAllProjectTabs(node);
-      }
-    }
-  }).observe(document.documentElement, { childList: true, subtree: true });
+  let tabs = document.querySelector('project-tabs');
+  if (tabs) {
+    configureProjectTabs(tabs);
+    return;
+  }
+  let observer = new MutationObserver(() => {
+    let found = document.querySelector('project-tabs');
+    if (!found) return;
+    observer.disconnect();
+    configureProjectTabs(found);
+  });
+  observer.observe(document.documentElement, { childList: true, subtree: true });
 });
 
