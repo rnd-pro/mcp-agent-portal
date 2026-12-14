@@ -1,5 +1,6 @@
 import { Symbiote } from '@symbiotejs/symbiote';
 import 'symbiote-ui/display/code-block';
+import 'symbiote-ui/ui/display';
 import { openChat } from '../../common/open-chat.js';
 import { tPortal } from '../../common/localization.js';
 import { agentCatalogSnapshot } from '../../services/agent-catalog.js';
@@ -11,6 +12,7 @@ import {
   requestWorkflowCardSelection,
   selectionEvents,
   selectionScope,
+  workspaceIdOf,
 } from './workflow-board-selection.js';
 import {
   latestRun,
@@ -33,6 +35,7 @@ import {
 import { createInspectorControls } from './workflow-card-inspector-controls.js';
 import { replyToCard, fetchWorkflowCardDetail } from '../../services/workflow-board.js';
 import { openResourcePolicy } from '../../common/open-resource-policy.js';
+import { createLatest, loadInto } from '../../common/request-scope.js';
 import './CardReview.js';
 
 // A terminal card's resolution status (cancelled / rejected / discarded) → a short localized badge
@@ -92,6 +95,15 @@ function heldReason(card = {}) {
 }
 
 export class WorkflowCardInspector extends Symbiote {
+  _detailRequests = createLatest();
+  _detailCache = new Map();
+  // The last detail request of each card and the card freshness it was made for; a failure is kept until
+  // the card moves on or Retry.
+  _detailFreshness = new Map();
+  _detailErrors = new Map();
+  _detailPendingId = '';
+  _replyPending = new Set();
+
   initCallback() {
     this.ref.lblStatus.textContent = tPortal('inspector.status');
     this.ref.lblDuration.textContent = tPortal('inspector.duration');
@@ -112,6 +124,8 @@ export class WorkflowCardInspector extends Symbiote {
     this.ref.decisionSendBtn.textContent = tPortal('inspector.decisionSend');
     this.ref.decisionText.placeholder = tPortal('inspector.decisionPlaceholder');
 
+    this.ref.detailRegion.setAttribute('retry-text', tPortal('text.retry'));
+    this.ref.detailRegion.addEventListener('async-state-retry', () => this.#retryCardDetail());
     this.ref.chatBtn.addEventListener('click', () => this.#openChat());
     this.ref.decisionSendBtn.addEventListener('click', () => this.#submitReply());
 
@@ -128,6 +142,7 @@ export class WorkflowCardInspector extends Symbiote {
       selectionEvents.removeEventListener('workflow-board-selection-change', this._selectionHandler);
       this._selectionHandler = null;
     }
+    this._detailRequests.dispose();
   }
 
   #openChat() {
@@ -152,7 +167,8 @@ export class WorkflowCardInspector extends Symbiote {
       this._detailBoardVersion = boardVersion;
       this.clearDetailCache();
     }
-    let card = this.#hydrate(selection?.card || null);
+    this._faceCard = selection?.card || null;
+    let card = this.#hydrate(this._faceCard);
     if (!card) {
       this._chatId = null;
       this._decisionCard = null;
@@ -175,7 +191,7 @@ export class WorkflowCardInspector extends Symbiote {
     this._renderedCardId = card.id;
     if (!sameCard || !this._sig) this._sig = {};
     // Kick off (or reuse) the lazy full-detail fetch for this card; when it lands it re-renders.
-    this.#ensureCardDetail(card, board);
+    this.#ensureCardDetail(card, board, sameCard);
 
     this.ref.empty.hidden = true;
     this.ref.content.hidden = false;
@@ -256,45 +272,89 @@ export class WorkflowCardInspector extends Symbiote {
     };
   }
 
-  // Fetch the full card detail once per id (session cache) and re-render on arrival if the card is
-  // still selected. A fetch already in flight or a cached detail short-circuits.
+  // Fetch the full card detail once per card freshness (session cache) and re-render on arrival if the
+  // card is still selected. The runs and history region shows the load, a failure with Retry, or the lists.
   // A detail is also refetched when the face card moved on since it was fetched: the board version
   // of the face projection does not advance for a run-only change (a run paused or suspended).
-  #ensureCardDetail(card, board) {
-    if (!this._detailCache) this._detailCache = new Map();
-    if (!this._detailPending) this._detailPending = new Set();
-    if (!this._detailFreshness) this._detailFreshness = new Map();
+  #ensureCardDetail(card, board, sameCard = false) {
     let cardId = text(card?.id);
+    if (!cardId) return;
     let freshness = detailFreshness(card);
-    let fresh = this._detailCache.has(cardId) && this._detailFreshness.get(cardId) === freshness;
-    if (!cardId || fresh || this._detailPending.has(cardId)) return;
-    this._detailPending.add(cardId);
-    this._detailFreshness.set(cardId, freshness);
-    fetchWorkflowCardDetail({
+    let scope = this.#detailScope(cardId, board);
+    if (this._detailFreshness.get(cardId)?.freshness === freshness) {
+      if (sameCard) return;
+      // Another card's pending detail is dropped, so its answer cannot settle this card's region.
+      if (this._detailPendingId && this._detailPendingId !== cardId) {
+        this._detailRequests.begin(scope);
+      }
+      if (this._detailPendingId !== cardId) this.#showSettledDetail(cardId);
+      return;
+    }
+    let attempt = { freshness };
+    this._detailFreshness.set(cardId, attempt);
+    this._detailErrors.delete(cardId);
+    this._detailPendingId = cardId;
+    let region = this.ref.detailRegion;
+    region.setAttribute('failed-text', tPortal(this._detailCache.has(cardId) ? 'inspector.detailRefreshFailed' : 'inspector.detailFailed'));
+    loadInto(region, this._detailRequests, scope, ({ signal }) => fetchWorkflowCardDetail({
       cardId,
       boardId: board?.boardId || board?.id,
       projectId: board?.projectId,
-    })
-      .then((detail) => {
-        this._detailPending.delete(cardId);
-        if (!detail) return;
-        this._detailCache.set(cardId, detail);
-        // Only re-render if this card is still the one on screen; a stale fetch never clobbers a newer
-        // selection.
+    }, { signal }), {
+      apply: (detail) => {
+        this._detailPendingId = '';
+        if (detail) this._detailCache.set(cardId, detail);
+        // Only the card on screen re-renders; a stale fetch never clobbers a newer selection.
         if (this._renderedCardId === cardId) {
           this.renderSelection({ card, board: this._selectedBoard || board });
         }
-      })
-      .catch(() => {
-        this._detailPending.delete(cardId);
-      });
+      },
+    }).then((result) => {
+      if (result.status === 'failed') {
+        this._detailErrors.set(cardId, result.error instanceof Error ? result.error.message : String(result.error));
+      }
+      if (result.status === 'stale' && this._detailFreshness.get(cardId) === attempt) {
+        this._detailFreshness.delete(cardId);
+      }
+      if (result.status !== 'stale' && this._detailPendingId === cardId) this._detailPendingId = '';
+    });
+  }
+
+  #detailScope(cardId, board) {
+    return {
+      project: text(board?.projectId, 'global'),
+      tab: workspaceIdOf(this) || 'standalone',
+      panel: 'card-inspector',
+      operation: `detail:${cardId}`,
+    };
+  }
+
+  // A card shown again gets the region state of its last detail load: the lists, or its failure.
+  #showSettledDetail(cardId) {
+    let region = this.ref.detailRegion;
+    let error = this._detailErrors.get(cardId);
+    region.removeAttribute('status-text');
+    if (error) {
+      region.setAttribute('failed-text', tPortal('inspector.detailFailed'));
+      region.setAttribute('error-text', error);
+    } else {
+      region.removeAttribute('error-text');
+    }
+    region.setAttribute('state', error ? 'failed' : 'ready');
+  }
+
+  #retryCardDetail() {
+    let cardId = text(this._faceCard?.id);
+    if (!cardId) return;
+    this._detailFreshness.delete(cardId);
+    this.#ensureCardDetail(this._faceCard, this._selectedBoard);
   }
 
   // Drop the per-session detail cache — the board reloaded, so cached full cards may be stale.
   clearDetailCache() {
-    this._detailCache?.clear();
-    this._detailPending?.clear();
-    this._detailFreshness?.clear();
+    this._detailCache.clear();
+    this._detailFreshness.clear();
+    this._detailErrors.clear();
   }
 
   // The terminal resolution badge (Rejected / Cancelled / Discarded) for a card that reached a terminal
@@ -346,8 +406,10 @@ export class WorkflowCardInspector extends Symbiote {
       btn.addEventListener('click', () => this.#submitReply({ optionId: id }));
       host.append(btn);
     }
-    this.#setDecisionStatus('', '');
-    this.#decisionDisabled(false);
+    // A reply still on its way keeps this card's answer controls busy, also after another card was shown.
+    let pending = this._replyPending.has(card.id);
+    this.#setDecisionStatus(pending ? tPortal('inspector.decisionSubmitting') : '', pending ? 'warning' : '');
+    this.#decisionDisabled(pending);
   }
 
   #decisionDisabled(disabled) {
@@ -376,13 +438,20 @@ export class WorkflowCardInspector extends Symbiote {
     if (!boardId || !cardId) return;
     let body = text(this.ref.decisionText?.value);
     if (!optionId && !body) return; // nothing to send
+    if (this._replyPending.has(cardId)) return;
+    this._replyPending.add(cardId);
     this.#decisionDisabled(true);
     this.#setDecisionStatus(tPortal('inspector.decisionSubmitting'), 'warning');
     try {
       await replyToCard({ boardId, cardId, optionId, body, actor: 'human' });
+      this._replyPending.delete(cardId);
+      // The answer of a card no longer on screen never writes into the card shown now.
+      if (this._renderedCardId !== cardId) return;
       this.#setDecisionStatus(tPortal('inspector.decisionDone'), 'status');
       if (this.ref.decisionText) this.ref.decisionText.value = '';
     } catch (error) {
+      this._replyPending.delete(cardId);
+      if (this._renderedCardId !== cardId) return;
       this.#setDecisionStatus(error?.message || String(error), 'error');
       this.#decisionDisabled(false);
     }
