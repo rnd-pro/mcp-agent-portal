@@ -106,7 +106,6 @@ function sameChatMessages(next = [], current = []) {
  * AgentChat — portal adapter for chat state, transport, and routing.
  */
 export class AgentChat extends Symbiote {
-  static isoMode = true;
   /** @type {Map<string, string> | null} */
   _chatEventFilters = null;
   /** @type {Set<string> | null} */
@@ -346,6 +345,12 @@ export class AgentChat extends Symbiote {
     this._syncGoalStatusDom();
   }
 
+  // A layout move reconnects the panel without a new renderCallback, so the overlay sync it dropped is bound again.
+  connectedCallback() {
+    super.connectedCallback();
+    if (this._composerBound) this._bindOverlayStackLayout();
+  }
+
   disconnectedCallback() {
     this._disposeOverlayStackLayout();
     this._stopWakeListening({ disableMode: true });
@@ -359,6 +364,8 @@ export class AgentChat extends Symbiote {
   // A layout move disconnects and reconnects the panel without a new renderCallback, so teardown waits for destroy.
   destroyCallback() {
     this._teardown.abort();
+    clearInterval(this._delegationPoller);
+    this._delegationPoller = null;
     // A destroyed panel can be connected again: it gets a fresh guard and loads its chat anew.
     this._chatRequests.dispose();
     this._chatRequests = createChatRequests();
