@@ -21,6 +21,7 @@ import { panelShowsProject } from '../../common/workspace-scope.js';
 import { frameOrTimeout } from '../../common/frame.js';
 import { createLatest, loadInto } from '../../common/request-scope.js';
 import { tPortal } from '../../common/localization.js';
+import { loadSourceEngine } from '../../common/source-engine.js';
 import template from "./CodeViewer.tpl.js";
 import css from "./CodeViewer.css.js";
 
@@ -112,6 +113,7 @@ export class CodeViewer extends Symbiote {
   _teardown = new AbortController();
 
   initCallback() {
+    this._getSourceViewer()?.setSourceEngine(loadSourceEngine);
     this.addEventListener("source-viewer-show-graph", (event) => {
       const path = event.detail?.path;
       if (path) {

@@ -3,6 +3,7 @@ import { buildHash, parseGitDiffPatch, parseQuery, sharedUiStyles } from 'symbio
 import { getActiveRouteProjectId, whenProjectRegistrySettled } from '../../app.js';
 import { state as dashState, events as dashEvents } from '../../dashboard-state.js';
 import { tPortal } from '../../common/localization.js';
+import { loadSourceEngine } from '../../common/source-engine.js';
 import { projectName } from '../../common/project-name.js';
 import {
   ChangeSources,
@@ -12,7 +13,7 @@ import {
   readChangeSelection,
   summarizeGroups,
 } from './change-sources.js';
-import { toGroupView } from './change-group-view.js';
+import { repositoryLabel, toGroupView } from './change-group-view.js';
 import template from './GitChanges.tpl.js';
 import css from './GitChanges.css.js';
 import './GitChangeGroup.js';
@@ -113,6 +114,7 @@ export class GitChanges extends Symbiote {
       }, signal),
       onUpdate: (projectId) => this.#onGroupUpdate(projectId),
     });
+    this.ref.diff.setSourceEngine(loadSourceEngine);
     this.addEventListener('git-change-select', (event) => this.selectChange(event.detail?.key));
     window.addEventListener('focus', this.#onReturn);
     window.addEventListener('hashchange', this.#onReturn);
@@ -308,7 +310,7 @@ export class GitChanges extends Symbiote {
         ...(file.oldPath ? { oldPath: file.oldPath } : {}),
       }, controller.signal);
       if (requestId !== this.#diffRequestId) return;
-      this.#showDiff(file, diff);
+      this.#showDiff(file, diff, this.#sources.group(projectId)?.data);
     } catch (error) {
       if (requestId !== this.#diffRequestId) return;
       this.#showDiffMessage(tPortal('text.errorWithMessage', { message: error.message }));
@@ -324,7 +326,12 @@ export class GitChanges extends Symbiote {
     this.$.diffEmptyText = text;
   }
 
-  #showDiff(file, diff) {
+  /**
+   * @param {any} file
+   * @param {any} diff
+   * @param {any} list the project's change list: repository name and the HEAD the working change is based on
+   */
+  #showDiff(file, diff, list) {
     if (diff.binary) {
       this.#showDiffMessage(tPortal('text.changesBinary'));
       return;
@@ -339,6 +346,9 @@ export class GitChanges extends Symbiote {
       path: file.path,
       originalPath: file.oldPath || file.path,
       modifiedPath: file.path,
+      repository: repositoryLabel(list),
+      revision: list?.head || '',
+      originalRevision: list?.head || '',
     });
     this.$.diffEmptyText = '';
     this.$.diffNotice = diff.truncated

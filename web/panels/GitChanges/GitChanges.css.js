@@ -58,6 +58,13 @@ pg-git-changes {
     .sn-source-diff-body {
       max-height: none;
     }
+
+    .sn-source-diff-engine {
+      .cm-editor,
+      .cm-mergeView {
+        max-block-size: none;
+      }
+    }
   }
 }
 `;
