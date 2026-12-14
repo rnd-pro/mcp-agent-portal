@@ -153,7 +153,7 @@ export class HostResourcesView {
 
   _capacityNotes(capacity, modes) {
     let notes = [];
-    if (modes?.sandbox && !modes.sandbox.available) notes.push(this.t('host.sandboxUnavailable'));
+    if (modes?.sandbox && !modes.sandbox.available) notes.push(this.t('host.sandboxNoBackend'));
     if (capacity.unknown?.length) notes.push(this.t('host.unknownDimensions', { dimensions: capacity.unknown.join(', ') }));
     let held = Object.keys(capacity.exclusiveHeld ?? {});
     if (held.length) notes.push(this.t('host.exclusiveHeld', { keys: held.join(', ') }));
