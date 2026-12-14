@@ -5,6 +5,10 @@
 // the agent at a checkpoint, the one-shot activator hands over to B, B resumes the session and writes the
 // completion once; a row added mid-handover is picked up by B. Then a broken release C is activated and rolled
 // back, and with Portal down an offline rollback starts release A again. Timings and counts go to --out.
+// Alongside: a row added in Paused is never taken until it moves to New; a row paused while its agent runs stays
+// parked across the handover and continues only after it moves to New (runtime-continuity-rehearsal-paused.js).
+// After the handover a generation 1 row write is refused by the fence; a release card is activated only by the
+// owner command bound to its preview, never by a card or row change.
 //
 //   node scripts/diagnostics/runtime-continuity-rehearsal.js --port 49121 --out <dir> [--keep]
 import fs from 'node:fs';
@@ -16,6 +20,7 @@ import { parseArgs } from 'node:util';
 import { startIsolatedRun } from '../../packages/agent-pool-mcp/src/isolation/isolated-run.js';
 import { HARNESS_CLEAR_VARIABLES, HARNESS_PROFILES, harnessIsolatedEnv } from '../../packages/agent-pool-mcp/src/runtime/harness-isolation.js';
 import { buildRelease, request, stubClaudeSource, syntheticCommit, waitFor, watchRows } from './runtime-continuity-rehearsal-parts.js';
+import { claimToken, createPausedProbe } from './runtime-continuity-rehearsal-paused.js';
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const STEPS = 16;
@@ -72,7 +77,9 @@ let mark = (event, detail = {}) => {
 
 const { writePortalConfig } = await import('../../src/node/ops/config-file.js');
 const { portalStateDir } = await import('../../src/node/ops/portal-paths.js');
-const { readGeneration } = await import('../../src/node/runtime-continuity/generation.js');
+const { createGenerationFence, readGeneration } = await import('../../src/node/runtime-continuity/generation.js');
+const { fencedSource } = await import('../../src/node/tracker-queue/tracker-continuity.js');
+const { createJsonFileTaskSource } = await import('../../src/node/tracker-queue/task-sources.js');
 const { listActivations, readActivation } = await import('../../src/node/runtime-continuity/activation-record.js');
 const { healthGate, startRelease, stopProcess } = await import('../../src/node/runtime-continuity/release-launch.js');
 
@@ -120,10 +127,11 @@ writePortalConfig({
       settleMs: 1500,
       maxWriteLagMs: 1000,
       leaseTtlMs: 300_000,
-      concurrency: 2,
+      // Row 1, the row paused while running (which keeps its claim) and the row added mid-handover run at once.
+      concurrency: 3,
       claimedPatch: { status: 'In progress' },
       donePatch: { status: 'Done' },
-      autoRun: { statuses: ['to do'], codeField: 'repo' },
+      autoRun: { statuses: ['to do', 'new'], codeField: 'repo' },
     },
   },
 });
@@ -140,22 +148,63 @@ function addRow(row) {
   current.push(row);
   fs.writeFileSync(tasksFile, JSON.stringify(current, null, 2));
 }
+// The owner changing a row's status in the tracker.
+function setStatus(title, status) {
+  let current = JSON.parse(fs.readFileSync(tasksFile, 'utf8'));
+  current.find(row => row.title === title).status = status;
+  fs.writeFileSync(tasksFile, JSON.stringify(current, null, 2));
+}
 let rowOf = title => JSON.parse(fs.readFileSync(tasksFile, 'utf8')).find(row => row.title === title) ?? null;
 let api = (method, url, body) => request(port, method, url, body);
+let paused = createPausedProbe({ api, rowOf, effectsFile });
+const PAUSED_AT_INTAKE = 'Added in Paused';
+const PAUSED_RUNNING = 'Paused while running';
 
 async function activate(cardId) {
   let preview = await api('POST', '/api/workflow-board/card/controls/preview', { cardId, action: 'activate_runtime', params: {} });
   if (!preview.body?.available) throw new Error(`Activation preview refused: ${JSON.stringify(preview.body)}`);
   let card = (await api('GET', `/api/workflow-board/card?cardId=${encodeURIComponent(cardId)}`)).body?.card;
-  let applied = await api('POST', '/api/workflow-board/card/controls/apply', {
+  let applyBody = {
     cardId,
     action: 'activate_runtime',
     commandId: `rehearsal-${Date.now()}`,
     expectedVersion: card.version,
     params: { candidateSha: preview.body.candidate.commit, snapshotId: preview.body.snapshotId },
-  });
+  };
+  let applied = await api('POST', '/api/workflow-board/card/controls/apply', applyBody);
   if (!applied.body?.ok) throw new Error(`Activation refused: ${JSON.stringify(applied.body)}`);
-  return { preview: preview.body, activationId: applied.body.detail };
+  // The same command again (a repeated click) applies once.
+  let repeated = await api('POST', '/api/workflow-board/card/controls/apply', applyBody).then(answer => answer.body?.status ?? answer.body?.reason ?? null, failure => failure.message);
+  return { preview: preview.body, activationId: applied.body.detail, repeated };
+}
+
+// Owner-only activation: a card carrying a release and edits of that card start nothing, and an apply that is
+// not bound to the preview (another snapshot, an older card revision) is refused and records nothing.
+async function ownerBindingChecks(cardId) {
+  let before = listActivations(stateDir).length;
+  let card = (await api('GET', `/api/workflow-board/card?cardId=${encodeURIComponent(cardId)}`)).body?.card;
+  let edited = (await api('POST', '/api/workflow-board/cards/update', { cardId, expectedVersion: card.version, patch: { title: `${card.title} (edited)` } })).body?.ok ?? false;
+  await new Promise(resolve => setTimeout(resolve, 3000));
+  let afterEdit = listActivations(stateDir).length;
+  let preview = (await api('POST', '/api/workflow-board/card/controls/preview', { cardId, action: 'activate_runtime', params: {} })).body;
+  card = (await api('GET', `/api/workflow-board/card?cardId=${encodeURIComponent(cardId)}`)).body?.card;
+  let attempt = async (params, expectedVersion) => (await api('POST', '/api/workflow-board/card/controls/apply', {
+    cardId,
+    action: 'activate_runtime',
+    commandId: `rehearsal-refused-${Date.now()}`,
+    expectedVersion,
+    params,
+  })).body;
+  let otherSnapshot = await attempt({ candidateSha: preview.candidate.commit, snapshotId: `${preview.snapshotId}-other` }, card.version);
+  let olderRevision = await attempt({ candidateSha: preview.candidate.commit, snapshotId: preview.snapshotId }, card.version - 1);
+  return {
+    activationsBefore: before,
+    cardEdited: edited,
+    afterCardEdit: afterEdit,
+    otherSnapshot: { ok: otherSnapshot?.ok ?? null, status: otherSnapshot?.status ?? null, reason: otherSnapshot?.reason ?? null },
+    olderRevision: { ok: olderRevision?.ok ?? null, status: olderRevision?.status ?? null, reason: olderRevision?.reason ?? null },
+    afterRefusals: listActivations(stateDir).length,
+  };
 }
 
 async function setCandidate(cardId, candidate) {
@@ -173,6 +222,7 @@ let waitPhase = (id, phases, timeoutMs) => waitFor(() => {
   return record && phases.includes(record.phase) ? record : null;
 }, { timeoutMs, what: `activation ${id} to reach ${phases.join(' or ')}` });
 
+let parked = null;
 try {
   // 1. Generation 1 runs release A and takes the first row.
   let first = startRelease({ releaseDir: path.join(releases, 'a'), projectRoot: workspace, port, generation: 1, activationId: null, logFile: path.join(outDir, 'backend-g1.log') });
@@ -183,6 +233,8 @@ try {
   report.health = (await api('GET', '/api/health')).body?.runtime;
 
   addRow({ title: 'Stage the next Portal release', assignee: 'portal-rehearsal', status: 'To do', description: 'Build and stage the release.' });
+  addRow({ title: PAUSED_AT_INTAKE, assignee: 'portal-rehearsal', status: 'Paused', description: 'Waits in Paused until the owner moves it to New.' });
+  addRow({ title: PAUSED_RUNNING, assignee: 'portal-rehearsal', status: 'To do', description: 'Paused by the owner while its agent runs.' });
   mark('row1_added');
   await waitFor(() => fs.existsSync(path.join(releases, 'b', 'release.json')), { timeoutMs: 240_000, what: 'the agent to stage release B' });
   mark('release_b_staged');
@@ -190,10 +242,29 @@ try {
   await setCandidate(cardId, { commit: manifests.b.commit, releaseDir: path.join(releases, 'b') });
   mark('candidate_recorded', { cardId });
 
+  // The owner pauses the second running row: its card is held and its agent stops at the next checkpoint.
+  let pausedCardId = rowOf(PAUSED_RUNNING).session;
+  let atPause = await paused.sample(PAUSED_RUNNING);
+  let pausedSessions = await paused.sessionsOf(pausedCardId);
+  setStatus(PAUSED_RUNNING, 'Paused');
+  let pauseAt = mark('paused_running_row', { cardId: pausedCardId, liveRuns: atPause.liveRuns, sessions: pausedSessions.length });
+  let held = await waitFor(async () => {
+    let seen = await paused.sample(PAUSED_RUNNING);
+    return seen.recoveryFlags.includes('blocked') && !seen.liveRuns ? seen : null;
+  }, { timeoutMs: 10_000, what: 'the paused row to be held' });
+  pausedSessions = await paused.sessionsOf(pausedCardId);
+  let agentStopped = pausedSessions.length ? await waitFor(() => fs.existsSync(agentLog) && fs.readFileSync(agentLog, 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line))
+    .find(entry => entry.event === 'suspended' && pausedSessions.includes(entry.sessionId)), { timeoutMs: 3000, what: 'the paused agent to stop at its checkpoint' }).catch(() => null) : null;
+  mark('paused_row_held', { afterPauseMs: held.at - pauseAt, agentStoppedAtStep: agentStopped?.step ?? null });
+  let parkedBaseline = { claimToken: held.claimToken, sessions: pausedSessions, effects: paused.effectsOf(pausedSessions).length };
+  parked = paused.watchParked(PAUSED_RUNNING, parkedBaseline);
+  report.paused = { cardId: pausedCardId, atPause, held, agentStopped, baseline: parkedBaseline };
+
   // 2. The owner activates B: drain at a checkpoint, snapshot, activator, health gate.
   let applyAt = mark('owner_apply');
-  let { preview, activationId } = await activate(cardId);
+  let { preview, activationId, repeated } = await activate(cardId);
   report.preview = preview;
+  report.repeatedApply = repeated;
   let stopping = await waitPhase(activationId, ['stopping', 'cancelled', 'failed'], 120_000);
   mark('handover_stopping', { phase: stopping.phase });
   addRow({ title: 'Row added mid-handover', assignee: 'portal-rehearsal', status: 'To do', description: 'Picked up by the next generation.' });
@@ -205,6 +276,25 @@ try {
   report.drain = ended.drain;
   report.applyToStoppingMs = stopping.history.find(item => item.phase === 'stopping').at - applyAt;
 
+  // Generation fence: a late row write of generation 1 (its last poll finishing after the handover) is refused.
+  let rowsBefore = fs.readFileSync(tasksFile, 'utf8');
+  let row1Key = String(JSON.parse(rowsBefore).findIndex(row => row.title === 'Stage the next Portal release') + 1);
+  let fencedWrite;
+  try {
+    await fencedSource(createJsonFileTaskSource({ path: tasksFile }), createGenerationFence({ stateDir, generation: 1 })).updateRow(row1Key, { status: 'Done' });
+    fencedWrite = { refused: false };
+  } catch (error) {
+    fencedWrite = { refused: error.code === 'generation_fenced', message: error.message };
+  }
+  let g1Alive = true;
+  try {
+    process.kill(first.pid, 0);
+  } catch {
+    g1Alive = false;
+  }
+  report.fence = { generation: readGeneration(stateDir).generation, g1Alive, write: fencedWrite, rowsUnchanged: fs.readFileSync(tasksFile, 'utf8') === rowsBefore };
+  mark('generation_fence', { refused: fencedWrite.refused, g1Alive });
+
   await waitFor(() => rowOf('Row added mid-handover')?.claim, { timeoutMs: 60_000, what: 'the mid-handover row to be claimed' });
   let row2ClaimAt = rows.firstClaimAt('Row added mid-handover') ?? Date.now();
   report.pickup = { afterRowAddedMs: row2ClaimAt - row2At, afterHandoverMs: row2ClaimAt - committedAt, pollIntervalMs: 1000, settleMs: 1500 };
@@ -213,6 +303,29 @@ try {
   mark('row1_done');
   await waitFor(() => /^done$/i.test(rowOf('Row added mid-handover')?.status ?? ''), { timeoutMs: 400_000, what: 'row 2 to be Done' });
   mark('row2_done');
+
+  // Paused rows: the one added in Paused was never claimed; the paused running one stayed parked across the
+  // handover. Both continue only after the owner moves them to New.
+  report.paused.parked = parked.stop();
+  report.paused.intakeClaimsWhilePaused = rows.changes.filter(change => change.title === PAUSED_AT_INTAKE && change.claim).length;
+  report.paused.beforeNew = await paused.sample(PAUSED_RUNNING, pausedSessions);
+  setStatus(PAUSED_AT_INTAKE, 'New');
+  setStatus(PAUSED_RUNNING, 'New');
+  let toNewAt = mark('paused_rows_to_new', { parkedSamples: report.paused.parked.samples, violations: report.paused.parked.violations.length });
+  await waitFor(() => rowOf(PAUSED_AT_INTAKE)?.claim, { timeoutMs: 60_000, what: 'the row added in Paused to be claimed after New' });
+  mark('paused_at_intake_claimed', { afterNewMs: (rows.firstClaimAt(PAUSED_AT_INTAKE) ?? Date.now()) - toNewAt });
+  await waitFor(() => /^done$/i.test(rowOf(PAUSED_RUNNING)?.status ?? ''), { timeoutMs: 400_000, what: 'the paused running row to be Done' });
+  mark('paused_running_done');
+  await waitFor(() => /^done$/i.test(rowOf(PAUSED_AT_INTAKE)?.status ?? ''), { timeoutMs: 400_000, what: 'the row added in Paused to be Done' });
+  mark('paused_at_intake_done');
+  let resumedSessions = await paused.sessionsOf(pausedCardId);
+  let pausedEffects = paused.effectsOf(resumedSessions);
+  report.paused.resumed = {
+    sessions: resumedSessions,
+    sameSession: resumedSessions.length === 1 && pausedSessions.every(id => resumedSessions.includes(id)),
+    steps: pausedEffects.map(effect => effect.step),
+    claimTokens: [...new Set(rows.changes.filter(change => change.title === PAUSED_RUNNING && change.claim).map(change => claimToken(change.claim)))],
+  };
   await new Promise(resolve => setTimeout(resolve, 3000));
 
   // 3. A broken release C is activated and rolled back to B.
@@ -220,7 +333,10 @@ try {
   fs.writeFileSync(path.join(releases, 'c', 'src', 'node', 'server', 'backend.js'), 'process.exit(3);\n');
   let created = await api('POST', '/api/workflow-board/cards', { id: 'release-c', title: 'Broken release', columnId: 'ideas', metadata: { runtimeCandidate: { commit: manifests.c.commit, releaseDir: path.join(releases, 'c') } } });
   if (!created.body?.ok) throw new Error(`Card for C not created: ${JSON.stringify(created.body)}`);
+  report.ownerOnly = await ownerBindingChecks('release-c');
+  mark('owner_binding_checked', report.ownerOnly);
   let broken = await activate('release-c');
+  report.ownerOnly.repeatedApply = broken.repeated;
   let rolled = await waitPhase(broken.activationId, ['committed', 'rolled_back', 'failed', 'cancelled'], 120_000);
   started.push(rolled.result?.process);
   report.rollback = rolled;
@@ -246,12 +362,18 @@ try {
     events: await api('GET', '/api/workflow-board/events').then(answer => answer.body, failure => failure.message),
   };
 } finally {
+  parked?.stop();
   rows.stop();
   let effects = fs.existsSync(effectsFile) ? fs.readFileSync(effectsFile, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line)) : [];
   let perStep = new Map();
   for (let effect of effects) perStep.set(`${effect.sessionId}:${effect.step}`, (perStep.get(`${effect.sessionId}:${effect.step}`) ?? 0) + 1);
   report.effects = { total: effects.length, duplicates: [...perStep.values()].filter(count => count > 1).length, sessions: [...new Set(effects.map(effect => effect.sessionId))].length };
-  report.doneWrites = { row1: rows.doneWrites('Stage the next Portal release'), row2: rows.doneWrites('Row added mid-handover') };
+  report.doneWrites = {
+    row1: rows.doneWrites('Stage the next Portal release'),
+    row2: rows.doneWrites('Row added mid-handover'),
+    pausedAtIntake: rows.doneWrites(PAUSED_AT_INTAKE),
+    pausedRunning: rows.doneWrites(PAUSED_RUNNING),
+  };
   report.rowChanges = rows.changes;
   report.timeline = timeline;
   report.activations = listActivations(stateDir);
