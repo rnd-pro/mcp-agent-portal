@@ -16,6 +16,7 @@ const KIND_ICONS = {
   route: 'alt_route',
   model: 'memory',
   subagent: 'smart_toy',
+  consultation: 'forum',
   delegation: 'call_split',
   compaction: 'compress',
   resume: 'history',
@@ -39,6 +40,12 @@ const LINK_KINDS = {
 };
 
 const NOT_REPORTED = 'not reported by the runner';
+
+/** Detail keys whose stored values are codes with Portal text (`value.<key>.<code>`). */
+const CODED_DETAILS = new Set([
+  'verdict',
+  'mode',
+]);
 
 /** The main thread's model a run reported, for a run summary that has none (a stopped run). */
 const OBSERVED_MODEL = {
@@ -155,6 +162,19 @@ const SUMMARIES = {
       seq: d.journalSeq ?? '?',
     },
   }),
+  consultation: (d, msg, t) => ({
+    key: d.verdict ? 'consultation' : 'consultation_no_verdict',
+    params: {
+      verdict: t(`value.verdict.${d.verdict}`, {}, d.verdict ?? '-'),
+      mode: t(`value.mode.${d.mode}`, {}, d.mode ?? '-'),
+    },
+  }),
+  team_memory_write: d => ({
+    key: d.confirmed === false ? 'team_memory_write_unconfirmed' : 'team_memory_write',
+    params: {
+      path: d.path ?? '-',
+    },
+  }),
   cancelled: d => (d.actor ? {
     key: 'cancelled_by',
     params: {
@@ -179,12 +199,14 @@ function eventTranslator() {
 }
 
 /**
+ * @param {string} key
  * @param {unknown} value
  * @param {Function} t
  * @returns {string}
  */
-function detailText(value, t) {
+function detailText(key, value, t) {
   if (value === null || value === undefined || value === '') return '';
+  if (CODED_DETAILS.has(key)) return t(`value.${key}.${value}`, {}, String(value));
   if (typeof value === 'boolean') return t(value ? 'value.yes' : 'value.no', {}, String(value));
   if (Array.isArray(value)) return value.filter(item => item !== null && item !== '').join(', ');
   if (value === NOT_REPORTED) return t('value.notReported', {}, value);
@@ -224,7 +246,7 @@ function timeOf(ts, locale) {
  */
 function eventPart(msg, { chatId, t, locale }) {
   let details = msg.details && typeof msg.details === 'object' ? msg.details : {};
-  let summary = SUMMARIES[msg.type]?.(details, msg);
+  let summary = SUMMARIES[msg.type]?.(details, msg, t);
   let rows = [];
   if (msg.agent && !details.agent) rows.push(['agent', msg.agent]);
   if (msg.taskId) rows.push(['task', String(msg.taskId).slice(0, 8)]);
@@ -253,7 +275,7 @@ function eventPart(msg, { chatId, t, locale }) {
       details: rows
         .map(([key, value]) => ({
           label: t(`detail.${key}`, {}, key),
-          value: detailText(value, t),
+          value: detailText(key, value, t),
         }))
         .filter(row => row.value),
       links,

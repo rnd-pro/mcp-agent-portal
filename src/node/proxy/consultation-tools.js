@@ -7,6 +7,7 @@
 // (modelRouting.consultations), the initiator's task scope and the request; Agent Pool resolves and
 // enforces them (consultation-modes.js, consultation-guard.js).
 import { resolveRoute } from '../resource-policy/resolve-route.js';
+import { recordConsultationAnswer } from '../chat-events/consultation-events.js';
 import { CONSULTATION_MODES, CONSULTATION_RESOURCES } from '../../../packages/agent-pool-mcp/src/runner/consultation-modes.js';
 
 const ANSWER_MARGIN_SECONDS = 90;
@@ -93,13 +94,15 @@ function refused(text, structuredContent = {}) {
  * @param {object} args
  * @param {object} options
  * @param {string} options.source `mcp-http` for an agent run through the hub, else the Portal's own session
- * @param {{verifiedTaskId?: string}} [options.context] the hub session's verified task binding
+ * @param {{verifiedTaskId?: string, verifiedSlug?: string}} [options.context] the hub session's verified binding
  * @param {typeof resolveRoute} [options.resolve]
+ * @param {typeof recordConsultationAnswer} [options.record] the answer as an event in the initiator's chat
  */
 export async function handleConsultationTool(proxyManager, toolName, args = {}, {
   source,
   context = {},
   resolve = resolveRoute,
+  record = recordConsultationAnswer,
 } = {}) {
   if (!isConsultationTool(toolName)) return refused(`Unknown consultation tool: ${toolName}`);
   if (typeof proxyManager?.requestFromChild !== 'function') return refused('Agent Pool is not available.');
@@ -118,7 +121,7 @@ export async function handleConsultationTool(proxyManager, toolName, args = {}, 
   });
   if (route.refused) return refused(route.message, { routing: route });
   let hardSeconds = route.limits?.hardSeconds ?? 0;
-  return proxyManager.requestFromChild('agent-pool', 'tools/call', {
+  let answer = await proxyManager.requestFromChild('agent-pool', 'tools/call', {
     name: 'consult_peer',
     arguments: {
       context: args.context,
@@ -136,4 +139,10 @@ export async function handleConsultationTool(proxyManager, toolName, args = {}, 
       wait: true,
     },
   }, (hardSeconds + ANSWER_MARGIN_SECONDS + CAPACITY_WAIT_SECONDS) * 1000);
+  await record(answer, {
+    proxyManager,
+    parentTaskId,
+    agent: context.verifiedSlug ?? null,
+  }).catch(error => console.warn(`[consultation] the answer was not recorded in the chat: ${error.message}`));
+  return answer;
 }

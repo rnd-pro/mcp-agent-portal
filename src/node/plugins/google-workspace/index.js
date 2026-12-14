@@ -1,6 +1,7 @@
 import path from 'node:path';
 
 import { createAgentServer } from '../../google-workspace/agent-servers.js';
+import { observeAgentWrites, teamMemoryWriteRecorder } from '../../chat-events/team-memory-writes.js';
 import { createAgentScope, normalizeAgentScope, trackerSpreadsheetIds } from '../../google-workspace/agent-scope.js';
 import { createRouteAccessCheck } from '../../google-workspace/route-access.js';
 import { PRODUCTS } from '../../google-workspace/permissions.js';
@@ -77,10 +78,10 @@ export async function init(portalAPI, config, scope) {
     for (let product of PRODUCTS) {
       if (service.permissions.agents[product] === 'none') continue;
       try {
-        agentServers.push(proxy.registerServer(`google-${product}`, createAgentServer(service, product, {
+        agentServers.push(proxy.registerServer(`google-${product}`, observeAgentWrites(createAgentServer(service, product, {
           scope: agentScope,
           readBack,
-        })));
+        }), teamMemoryWriteRecorder(proxy))));
       } catch (error) {
         console.error(`[google-workspace] google-${product} is not available to agents: ${error.message}`);
       }
