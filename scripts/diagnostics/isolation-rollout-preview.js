@@ -3,7 +3,7 @@
 // their isolation modes, partial profiles, the workflow capabilities card with role grants, pending requests
 // and invocations), the Resource Groups board (Agent Pool is started with the preview), Runtime Control
 // (queue, leases and history with the required and effective mode, readable refusals, crashed holders,
-// suppressed duplicates and the budget against measured capacity) and the settings history (numbered versions, sources, consequences, two-step
+// suppressed duplicates and the budget against measured capacity, and the runtime version section) and the settings history (numbered versions, sources, consequences, two-step
 // restore). The script runs itself as an isolated run (Agent Pool src/isolation): the real profile, the login
 // Keychain and the local gateway are never used, and the shell shows a synthetic environment badge.
 // Operations are harmless sleepers (preview-operations.js). Stop it with Ctrl+C: the sleepers end and the
@@ -93,6 +93,8 @@ const { OperationLedger } = await import('../../packages/agent-pool-mcp/src/oper
 const { injectedSignals } = await import('../../packages/agent-pool-mcp/src/operations/host-signals.js');
 const { runOperation } = await import('../../packages/agent-pool-mcp/src/operations/operation-runner.js');
 const { startWebServer } = await import('../../src/node/server/web-server.js');
+const { attachRuntimeContinuity, claimRuntimeGeneration } = await import('../../src/node/runtime-continuity/runtime-continuity.js');
+const { getStateGraph } = await import('../../src/node/state-graph.js');
 
 // Three saved versions, so the settings history has two backups with a secret-like value that changes.
 writePortalConfig({
@@ -142,12 +144,20 @@ updatePortalConfig(config => {
 let projectsRoot = path.join(run.home, 'projects');
 let board = await seedResourceBoard(projectsRoot);
 
+// As a backend does: the generation of the synthetic state, then the runtime version section's service.
+claimRuntimeGeneration();
 let { server, proxyManager } = startWebServer(projectsRoot);
 await new Promise((resolve, reject) => {
   server.once('listening', resolve);
   server.once('error', reject);
 });
 proxyManager.spawnServer(AGENT_POOL_SERVER);
+attachRuntimeContinuity({
+  stateGraph: getStateGraph(),
+  proxyManager,
+  projectRoot: projectsRoot,
+  getPort: () => port,
+});
 
 let say = line => process.stdout.write(`${line}\n`);
 let operations = new OperationLedger({
