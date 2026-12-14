@@ -89,9 +89,9 @@ describe('frameOrTimeout', () => {
   it('bounds the frame waits of the Explorer start-up, route file selection and first file load', () => {
     let app = readSource('web/app.js');
     let router = readSource('web/workspace-router.js');
-    let route = router.slice(router.indexOf('function handleRoute()'), router.indexOf('/**', router.indexOf('function handleRoute()')));
+    let route = router.slice(router.indexOf('function handleRoute()'), router.indexOf('export function routeInitialHash('));
     assert.match(route, /frameOrTimeout\(\(\) => \{\n\s+emit\('file-selected'/);
-    assert.match(app, /handleRoute\(\);\n\n  frameOrTimeout\(async \(\) => \{/);
+    assert.match(app, /routeInitialHash\(\);\n\n  frameOrTimeout\(async \(\) => \{/);
     assert.equal(app.includes('requestAnimationFrame'), false);
     assert.equal(router.includes('requestAnimationFrame'), false);
 

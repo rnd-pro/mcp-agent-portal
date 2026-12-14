@@ -1,6 +1,6 @@
 // Shell routing: the URL hash selects the project workspace and its section. Each pg-workspace owns its sidebar and
 // panel layout; this module activates the workspace of the route, switches the project data and keeps the topbar path.
-import { buildHash, getRoute, parseQuery, updateParams } from 'symbiote-ui/layout';
+import { getRoute, parseQuery, setRouteRedirect, updateParams } from 'symbiote-ui/layout';
 import { tPortal } from './common/localization.js';
 import { frameOrTimeout } from './common/frame.js';
 import { isAbortError } from './common/http.js';
@@ -19,6 +19,8 @@ let _selectionRestored = false;
 let activeFileByProject = new Map();
 /** @type {string|null|undefined} the project whose skeleton request is in flight */
 let _skeletonRequestProjectId = undefined;
+/** @type {string|null} the hash the last route pass handled */
+let routedHash = null;
 
 function getWorkspaceId(projectId) {
   return projectId || 'global';
@@ -163,24 +165,30 @@ function formatProjectPathForTopbar(projectPath) {
 }
 
 /**
+ * A global tool opens on Home: its route loses the project. The router applies this before it publishes a route, so
+ * the hashchange listeners (project tabs, workspaces, panels) route only the Home route.
+ * @param {{ panel: string, params: Object<string, string> }} route
+ */
+function routeGlobalToolsHome({ panel, params }) {
+  if (!params.project || !isGlobalSection(panel)) return null;
+  let homeParams = { ...params };
+  delete homeParams.project;
+  return {
+    params: homeParams,
+  };
+}
+
+/**
  * Handle route change — update panel layout.
  * Called on every hashchange.
  */
-export function handleRoute() {
+function handleRoute() {
+  routedHash = location.hash;
   let route = getRoute();
   let section = route.panel;
   let subPath = route.subpath;
-
-  // Project scope from URL; a global tool opens on Home.
   let globals = parseQuery(route.query);
   let projectId = globals.project || null;
-  if (projectId && isGlobalSection(section)) {
-    let homeParams = { ...globals };
-    delete homeParams.project;
-    history.replaceState(null, '', `#${buildHash(section, subPath, homeParams)}`);
-    window.dispatchEvent(new HashChangeEvent('hashchange'));
-    return;
-  }
   handleProjectSwitch(projectId);
 
   // Explorer file routing; `line` opens the file at that line.
@@ -191,4 +199,20 @@ export function handleRoute() {
       emit('file-selected', { path: subPath, line, projectId, fromRoute: true });
     });
   }
+}
+
+/** Routes the requested URL at once; initial route mount must not depend on frame scheduling in embedded webviews. */
+export function routeInitialHash() {
+  setRouteRedirect(routeGlobalToolsHome);
+  handleRoute();
+}
+
+/**
+ * Follows every later hashchange. A route that changed while the project data loaded is routed once more.
+ * @param {() => void} restoreRoute opens the saved or default route when none was requested; its hashchange is routed
+ */
+export function followRoutes(restoreRoute) {
+  window.addEventListener('hashchange', handleRoute);
+  restoreRoute();
+  if (location.hash !== routedHash) handleRoute();
 }

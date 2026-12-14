@@ -16,7 +16,7 @@ import { ensureNotificationWidget, installBoardNotifier } from "./common/board-n
 import { installGoogleAuthNotice } from "./common/google-auth-notice.js";
 import { frameOrTimeout } from "./common/frame.js";
 import { emit, events, getActiveRouteProjectId, settleProjectRegistry, skeletonMatchesProject, state } from "./explorer-context.js";
-import { handleRoute, markSelectionRestored, refreshActiveWorkspace, updateTopbarPath } from "./workspace-router.js";
+import { followRoutes, markSelectionRestored, refreshActiveWorkspace, routeInitialHash, updateTopbarPath } from "./workspace-router.js";
 import "./panels/FileTree/FileTree.js";
 import "./panels/CodeViewer/CodeViewer.js";
 import "./panels/GitChanges/GitChanges.js";
@@ -224,9 +224,8 @@ async function u() {
 
   // The first route mount below opens a default section; the restore decision uses the requested URL.
   let requestedHash = location.hash;
-  // Initial route mount must not depend on frame scheduling in embedded webviews.
   registerGlobalParam('project');
-  handleRoute();
+  routeInitialHash();
 
   frameOrTimeout(async () => {
     // Project is global route context; chat is section-scoped and should not leak across menu sections.
@@ -289,7 +288,8 @@ async function u() {
     markSelectionRestored();
 
     // Without a requested route, restore the selected tab at its last route, or open the default section.
-    if (!requestedHash || requestedHash === '#' || requestedHash === '#default') {
+    followRoutes(() => {
+      if (requestedHash && requestedHash !== '#' && requestedHash !== '#default') return;
       let savedRoute = initialProjectId ? readWorkspaceRoute(initialProjectId, uiRes.workspaces?.[initialProjectId]?.routeHash) : '';
       if (savedRoute) {
         history.replaceState(null, '', savedRoute);
@@ -299,15 +299,7 @@ async function u() {
         let params = initialProjectId ? { project: initialProjectId } : {};
         navigate(defaultSection, '', params);
       }
-    }
-
-    // Listen for hash changes — unified route handler
-    window.addEventListener('hashchange', () => {
-      handleRoute();
     });
-
-    // Initial route — this also calls handleProjectSwitch() to populate sidebar
-    handleRoute();
   });
 
   // A skeleton loaded by a panel for the route project becomes the shared one.

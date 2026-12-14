@@ -229,7 +229,7 @@ describe('project scoped frontend data loading', () => {
     let uiStateSource = readSource('web/common/ui-state.js');
 
     assert.match(appSource, /import \{ frameOrTimeout \} from "\.\/common\/frame\.js";/);
-    assert.match(appSource, /registerGlobalParam\('project'\);\n  handleRoute\(\);\n\n  frameOrTimeout\(async \(\) => \{/);
+    assert.match(appSource, /registerGlobalParam\('project'\);\n  routeInitialHash\(\);\n\n  frameOrTimeout\(async \(\) => \{/);
     assert.equal(appSource.includes('requestAnimationFrame(async () => {'), false);
     assert.match(appSource, /import \{ persistLayout, readUiValue, writeStringCache \} from "\.\/common\/ui-state\.js";/);
     assert.match(appSource, /writeStringCache\("pg-explorer-layout", null\);/);
