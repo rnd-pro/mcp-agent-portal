@@ -111,7 +111,7 @@ describe('resource groups demo contract', () => {
     assert.equal(source.includes('group.agents'), false, 'GroupManager must not read legacy group agent ownership');
     assert.equal(source.includes('data-legacy'), false, 'GroupManager must not render legacy agent cards');
     assert.equal(source.includes('fallback_profiles'), false, 'GroupManager must not persist legacy fallback_profiles');
-    assert.ok(source.includes('default chat'), 'GroupManager must mark the default chat agent');
+    assert.ok(source.includes("tPortal('groupBoard.defaultChat')"), 'GroupManager must mark the default chat agent');
     assert.ok(source.includes('normalizeAgentColor'), 'GroupManager must validate metadata colors before applying them');
     assert.ok(source.includes("iconWrap.style.setProperty('--gm-agent-color', color)"), 'GroupManager must pass agent markdown colors through a scoped CSS custom property');
     assert.ok(source.includes('profile.label || provider'), 'GroupManager must render profile labels when demo data provides them');
