@@ -134,6 +134,11 @@ pg-runtime-control {
   /* The runtime version and the host are separate sections below the instance list. */
   rc-runtime-activation {
     display: block;
+
+    /* The running build and its health are long values: one half of the card each. */
+    .rtc-metrics {
+      grid-template-columns: 1fr 1fr;
+    }
   }
 
   .rtc-host,
