@@ -104,6 +104,7 @@ function metricElement(label, value) {
   labelEl.textContent = label;
 
   let valueEl = document.createElement('span');
+  valueEl.className = 'rtc-value';
   valueEl.slot = 'value';
   valueEl.textContent = value;
   valueEl.title = value;
@@ -158,10 +159,6 @@ export class RuntimeControl extends Symbiote {
 
   initCallback() {
     this.ref.refreshBtn.onclick = () => this.loadRuntime();
-    this.ref.hostTitle.textContent = tPortal('host.title');
-    this.ref.queueTitle.textContent = tPortal('host.queue');
-    this.ref.leasesTitle.textContent = tPortal('host.leases');
-    this.ref.historyTitle.textContent = tPortal('host.history');
     this._hostView = new HostResourcesView({
       summary: this.ref.hostSummary,
       notes: this.ref.hostNotes,

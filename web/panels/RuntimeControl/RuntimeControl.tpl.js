@@ -15,7 +15,7 @@ export default html`
 
   <div class="rtc-summary" ref="summaryGrid"></div>
 
-  <sn-section-header class="rtc-section-head" heading="${tPortal('text.activeInstances')}" process-inner-html="false">
+  <sn-section-header heading="${tPortal('text.activeInstances')}" process-inner-html="false">
     <span slot="actions" class="rtc-updated" ref="updatedAt"></span>
   </sn-section-header>
 
@@ -23,17 +23,16 @@ export default html`
   <div class="rtc-instance-list" ref="instanceGrid" ${{ itemize: 'instances', 'item-tag': 'rc-instance-item' }}></div>
 
   <section class="rtc-host">
-    <div class="rtc-section-head">
-      <div class="rtc-section-title" ref="hostTitle"></div>
-      <div class="rtc-updated" ref="hostSampled"></div>
-    </div>
+    <sn-section-header heading="${tPortal('host.title')}" process-inner-html="false">
+      <span slot="actions" class="rtc-updated" ref="hostSampled"></span>
+    </sn-section-header>
     <div class="rtc-summary" ref="hostSummary"></div>
     <div class="rtc-summary-note" ref="hostNotes"></div>
-    <div class="rtc-section-title" ref="queueTitle"></div>
+    <sn-section-header heading="${tPortal('host.queue')}"></sn-section-header>
     <div class="rtc-instance-list" ref="hostQueue"></div>
-    <div class="rtc-section-title" ref="leasesTitle"></div>
+    <sn-section-header heading="${tPortal('host.leases')}"></sn-section-header>
     <div class="rtc-instance-list" ref="hostLeases"></div>
-    <div class="rtc-section-title" ref="historyTitle"></div>
+    <sn-section-header heading="${tPortal('host.history')}"></sn-section-header>
     <div class="rtc-instance-list" ref="hostHistory"></div>
   </section>
 </div>
