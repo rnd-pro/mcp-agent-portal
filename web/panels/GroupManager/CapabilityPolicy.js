@@ -20,6 +20,8 @@ import {
   routeColumns,
   routeTableRows,
 } from './capability-draft.js';
+import { GRANT_EDIT_EVENT } from './CapabilityGrants.js';
+import { grantContext } from './grant-draft.js';
 import template from './CapabilityPolicy.tpl.js';
 import 'symbiote-ui/ui/control';
 import 'symbiote-ui/ui/display';
@@ -88,7 +90,9 @@ function setOptions(select, options, current) {
 // The workflow capabilities card of the resource editor: the configured resources with their availability, the
 // selection, pin, fallback and ceilings of one capability at one layer (global, project, workflow or step), and the
 // preview of every route for the unsaved draft with the layer each value came from and the reason each candidate
-// was rejected. It edits `agentPortal.capabilities` and saves it on its own, with the revision it loaded.
+// was rejected. Its grants section (CapabilityGrants.js) edits the role grants and shows what each role would be
+// granted at the selected layer, the requests agents proposed and the latest invocations. It edits
+// `agentPortal.capabilities` and saves it on its own, with the revision it loaded.
 export class CapabilityPolicy extends Symbiote {
   init$ = {
     ...Object.fromEntries(TEXT_KEYS.map(key => [`${key}Text`, tPortal(`capabilities.${key}`)])),
@@ -120,6 +124,7 @@ export class CapabilityPolicy extends Symbiote {
   renderCallback() {
     this.ref.resourceTable.setColumns(resourceColumns(tPortal));
     this.ref.routeTable.setColumns(routeColumns(tPortal));
+    this.addEventListener(GRANT_EDIT_EVENT, () => this.markDirty());
   }
 
   destroyCallback() {
@@ -174,6 +179,10 @@ export class CapabilityPolicy extends Symbiote {
         label: name,
       })),
     ], this._capability);
+    this.ref.grants.setDraft({
+      draft: this._draft,
+      capabilities: this._catalog.capabilities.map(({ name }) => name),
+    });
     this.renderEntry();
   }
 
@@ -273,6 +282,7 @@ export class CapabilityPolicy extends Symbiote {
       let data = await postJson(`${ENDPOINT}/preview`, {
         context: {
           projectId: layerProjectId(this._layer),
+          grant: grantContext(this._layer),
         },
         document: this._draft,
       }, { signal: ticket.signal });
@@ -294,6 +304,7 @@ export class CapabilityPolicy extends Symbiote {
       rows: routeTableRows(preview.rows ?? [], tPortal),
       emptyText: tPortal('capabilities.noRoutes'),
     });
+    this.ref.grants.setPreview(preview.grants);
     this.$.errorsText = preview.errors?.length ? tPortal('capabilities.invalid', { errors: preview.errors.join('; ') }) : '';
   }
 

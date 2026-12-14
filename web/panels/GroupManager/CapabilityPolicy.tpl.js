@@ -82,6 +82,7 @@ export default html`
     <sn-section-header ${{ '@heading': 'previewText' }}></sn-section-header>
     <sn-data-table ${{ ref: 'routeTable' }}></sn-data-table>
     <div class="rp-note" data-status="error" ${{ textContent: 'errorsText', '@hidden': '!errorsText' }}></div>
+    <pg-capability-grants ${{ ref: 'grants' }}></pg-capability-grants>
     <div slot="footer" class="cp-actions">
       <span class="rp-status" role="status" ${{ '@data-status': 'statusKind', textContent: 'statusText' }}></span>
       <sn-button process-inner-html="false" ${{ onclick: 'onReload' }}><span class="material-symbols-outlined" aria-hidden="true">refresh</span><span ${{ textContent: 'reloadText' }}></span></sn-button>
