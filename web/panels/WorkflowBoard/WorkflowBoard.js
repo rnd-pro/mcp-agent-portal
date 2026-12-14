@@ -43,6 +43,7 @@ import {
   cardMetaChips,
   deriveCardTicker,
   effectiveColumnAutomation,
+  localizedColumnTitle,
   localizeWorkflowEnum,
 } from './workflow-card-presentation.js';
 import {
@@ -978,7 +979,7 @@ export class WorkflowBoard extends Symbiote {
     ) {
       return this.#renderContext;
     }
-    this.#renderContext = createWorkflowBoardRenderContext(this.#board, scope);
+    this.#renderContext = createWorkflowBoardRenderContext(this.#board, scope, { columnTitle: localizedColumnTitle });
     this.#renderContextBoard = this.#board;
     this.#renderContextScopeKey = scopeKey;
     return this.#renderContext;
@@ -1139,8 +1140,9 @@ export class WorkflowBoard extends Symbiote {
   }
 
   // U10: the panel's static chrome (icon tooltips, group/region aria-labels, select option labels,
-  // empty states) is localized once at init from portal.workflow.* keys. Board DATA — column titles,
-  // card titles/summaries, agent names, resource-group names — is never translated.
+  // empty states) is localized once at init from portal.workflow.* keys. Board DATA — card titles and
+  // summaries, agent names, resource-group names, column titles an owner set — is never translated; the
+  // built-in column titles are (localizedColumnTitle).
   #localizeChrome() {
     let labelControl = (element, key) => {
       if (!element) return;

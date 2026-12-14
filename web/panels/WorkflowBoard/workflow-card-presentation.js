@@ -1,4 +1,5 @@
 import { tPortal } from '../../common/localization.js';
+import { PANEL_LOCALE_MESSAGES } from '../../common/panel-locales.js';
 import { checkPassed } from '../../../src/iso/workflow-board.js';
 import { awaitsDecisionWithoutAudit } from './workflow-card-inspector-decision.js';
 import {
@@ -356,6 +357,14 @@ export function deriveCardTicker(card = {}, { now = Date.now(), cardTitle = () =
     rel ? tPortal('workflow.ticker.ago', { time: rel }) : '',
   ].filter(Boolean).join(' · ');
   return { label, icon: TICKER_ICONS[kind], kind, title: label };
+}
+
+// A built-in column keeps its English default title in the board data, so that title is shown in the interface
+// language; a title the owner set is board data and stays as written.
+export function localizedColumnTitle(column = {}) {
+  let key = `workflow.columnTitle.${column.id}`;
+  let english = PANEL_LOCALE_MESSAGES.en[`portal.${key}`];
+  return english && english === column.title ? tPortal(key) : column.title;
 }
 
 const AUTOMATED_BOARD_MODES = new Set(['autonomous', 'armed']);

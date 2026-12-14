@@ -1,21 +1,22 @@
 import { html } from '@symbiotejs/symbiote';
+import { tPortal } from '../../common/localization.js';
 
 export default html`
   <div class="rp-toolbar">
     <sn-field process-inner-html="false" variant="compact">
-      <span slot="label">Layer</span>
+      <span slot="label">${tPortal('policyView.layer')}</span>
       <select ${{ ref: 'layer', onchange: 'onLayerChange' }}></select>
     </sn-field>
     <sn-field process-inner-html="false" variant="compact">
-      <span slot="label">Preview role</span>
-      <input type="text" spellcheck="false" placeholder="any role" ${{ ref: 'role', onchange: 'schedulePreview' }}>
+      <span slot="label">${tPortal('policyView.previewRole')}</span>
+      <input type="text" spellcheck="false" placeholder="${tPortal('policyView.anyRole')}" ${{ ref: 'role', onchange: 'schedulePreview' }}>
     </sn-field>
     <sn-field process-inner-html="false" variant="compact">
-      <span slot="label">Preview complexity</span>
+      <span slot="label">${tPortal('policyView.previewComplexity')}</span>
       <select ${{ ref: 'complexity', onchange: 'schedulePreview' }}></select>
     </sn-field>
     <span class="rp-status" role="status" ${{ '@data-status': 'statusKind', textContent: 'statusText' }}></span>
-    <sn-button ${{ onclick: 'onReload' }}><span class="material-symbols-outlined">refresh</span>Reload</sn-button>
+    <sn-button ${{ onclick: 'onReload' }}><span class="material-symbols-outlined">refresh</span>${tPortal('policyView.reload')}</sn-button>
     <sn-button variant="primary" ${{ onclick: 'onSave', '@disabled': '!dirty', '@loading': 'saving' }}><span class="material-symbols-outlined">save</span>Save</sn-button>
   </div>
   <sn-async-state process-inner-html="false" state="loading" ${{ ref: 'region' }}>

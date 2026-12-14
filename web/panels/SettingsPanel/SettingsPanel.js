@@ -825,7 +825,7 @@ export class SettingsPanel extends Symbiote {
     let details = [];
 
     if (this._activeProvider === 'opencode') {
-      title = auth.installed ? `OpenCode ${auth.version || ''}`.trim() : 'OpenCode not installed';
+      title = auth.installed ? `OpenCode ${auth.version || ''}`.trim() : tPortal('settingsPanel.notInstalled', { provider: 'OpenCode' });
       let poolModels = auth.modelPool?.models || [];
       if (!auth.installed) {
         status = 'error';
@@ -844,7 +844,7 @@ export class SettingsPanel extends Symbiote {
       if (auth.credentialProviders?.length) details.push(`Credentials: ${auth.credentialProviders.join(', ')}`);
       if (auth.credentialStoreUnreadable) details.push('Credential store unreadable');
     } else if (this._activeProvider === 'claude') {
-      title = auth.installed ? `Claude Code ${auth.version || ''}`.trim() : 'Claude Code not installed';
+      title = auth.installed ? `Claude Code ${auth.version || ''}`.trim() : tPortal('settingsPanel.notInstalled', { provider: 'Claude Code' });
       if (!auth.installed) {
         status = 'error';
       } else if (auth.authenticated) {

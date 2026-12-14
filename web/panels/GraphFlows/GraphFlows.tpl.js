@@ -21,16 +21,16 @@ export default `
     <p ref="beatNarrative"></p>
     <div class="flows-tags" ref="beatTags"></div>
     <footer>
-      <sn-button ref="prevBtn" title="Previous beat">
+      <sn-button ref="prevBtn" title="${tPortal('graphFlows.previousBeat')}">
         <span class="material-symbols-outlined">chevron_left</span>
-        Prev
+        ${tPortal('text.prev')}
       </sn-button>
-      <sn-button variant="primary" ref="attachBtn" title="Attach beat to chat">
+      <sn-button variant="primary" ref="attachBtn" title="${tPortal('graphFlows.attachBeat')}">
         <span class="material-symbols-outlined">add_comment</span>
-        Attach
+        ${tPortal('text.attach')}
       </sn-button>
-      <sn-button ref="nextBtn" title="Next beat">
-        Next
+      <sn-button ref="nextBtn" title="${tPortal('graphFlows.nextBeat')}">
+        ${tPortal('text.next')}
         <span class="material-symbols-outlined">chevron_right</span>
       </sn-button>
     </footer>

@@ -108,6 +108,16 @@ function fileScope(projectId, path) {
   };
 }
 
+// The code engine's own text (fold gutter titles and folded ranges), keyed by its English phrase.
+const ENGINE_PHRASE_KEYS = {
+  'Fold line': 'codeViewer.foldLine',
+  'Unfold line': 'codeViewer.unfoldLine',
+  'Folded lines': 'codeViewer.foldedLines',
+  'Unfolded lines': 'codeViewer.unfoldedLines',
+  'folded code': 'codeViewer.foldedCode',
+  unfold: 'codeViewer.unfold',
+};
+
 export class CodeViewer extends Symbiote {
   _fileRequests = createLatest();
   _teardown = new AbortController();
@@ -121,7 +131,15 @@ export class CodeViewer extends Symbiote {
   });
 
   initCallback() {
-    this._getSourceViewer()?.setSourceEngine(loadSourceEngine);
+    /** @type {SourceViewer & { enginePhrases?: Record<string, string> }} the engine reads its CodeMirror phrases from the host */
+    let viewer = this._getSourceViewer();
+    if (viewer) {
+      viewer.enginePhrases = Object.fromEntries(Object.entries(ENGINE_PHRASE_KEYS).map(([phrase, key]) => [
+        phrase,
+        tPortal(key),
+      ]));
+      viewer.setSourceEngine(loadSourceEngine);
+    }
     this._initNavigation();
     this.addEventListener("source-viewer-show-graph", (event) => {
       const path = event.detail?.path;

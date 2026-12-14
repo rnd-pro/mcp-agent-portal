@@ -168,12 +168,12 @@ export class ResourcePolicy extends Symbiote {
     select.replaceChildren();
     let global = document.createElement('option');
     global.value = 'global';
-    global.textContent = 'Global';
+    global.textContent = tPortal('policyView.global');
     select.append(global);
     for (let id of [...projectIds].sort()) {
       let option = document.createElement('option');
       option.value = layerOf(id);
-      option.textContent = `Project: ${projects.find(project => project.id === id)?.name ?? id}`;
+      option.textContent = tPortal('policyView.project', { name: projects.find(project => project.id === id)?.name ?? id });
       select.append(option);
     }
     if (![...select.options].some(option => option.value === this._layer)) this._layer = 'global';
