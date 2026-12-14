@@ -1,6 +1,7 @@
 import { Symbiote } from '@symbiotejs/symbiote';
 import 'symbiote-ui/ui/control';
 import 'symbiote-ui/ui/surface';
+import 'symbiote-ui/ui/layout';
 
 import { tPortal } from '../../common/localization.js';
 import css from './GoogleWorkspaceSettings.css.js';

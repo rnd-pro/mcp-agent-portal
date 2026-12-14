@@ -1,12 +1,14 @@
+import { tPortal } from '../../common/localization.js';
+
+// The panel chrome names the groups, so the pane header holds the save status and the actions only.
 export default `
 <div class="gm-root">
-  <div class="gm-toolbar">
-    <div class="gm-title"><span class="material-symbols-outlined">groups</span> Resource Groups</div>
+  <sn-section-header level="pane" process-inner-html="false">
     <span class="gm-status" ref="status" role="status"></span>
-    <sn-button title="Models per stage, inherited values, launch checks, context and delegation limits" aria-pressed="false" ref="policyBtn"><span class="material-symbols-outlined">tune</span>Resource policy</sn-button>
-    <sn-button variant="icon" title="New Group" ref="newBtn"><span class="material-symbols-outlined">add</span></sn-button>
-    <sn-button variant="icon" title="Refresh" ref="refreshBtn"><span class="material-symbols-outlined">refresh</span></sn-button>
-  </div>
+    <sn-button slot="actions" title="${tPortal('groups.policyTitle')}" aria-pressed="false" ref="policyBtn"><span class="material-symbols-outlined" aria-hidden="true">tune</span>${tPortal('settings.openPolicy')}</sn-button>
+    <sn-button slot="actions" variant="icon" title="${tPortal('groups.new')}" aria-label="${tPortal('groups.new')}" ref="newBtn"><span class="material-symbols-outlined" aria-hidden="true">add</span></sn-button>
+    <sn-button slot="actions" variant="icon" title="${tPortal('text.refresh')}" aria-label="${tPortal('text.refresh')}" ref="refreshBtn"><span class="material-symbols-outlined" aria-hidden="true">refresh</span></sn-button>
+  </sn-section-header>
   <sn-async-state ref="region" process-inner-html="false" state="loading">
     <div class="gm-unassigned" ref="unassigned" hidden></div>
     <sn-kanban-board class="gm-board" ref="board" label="Resource groups"></sn-kanban-board>

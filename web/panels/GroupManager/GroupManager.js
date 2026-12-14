@@ -9,6 +9,7 @@ import { buildHash, getRoute, parseQuery, updateParams } from 'symbiote-ui/layou
 import { sharedUiStyles as cssShared } from 'symbiote-ui/ui/helpers';
 import 'symbiote-ui/ui/control';
 import 'symbiote-ui/ui/display';
+import 'symbiote-ui/ui/layout';
 import 'symbiote-ui/board';
 import cssLocal from './GroupManager.css.js';
 import './ResourcePolicy.js';
@@ -259,7 +260,8 @@ export class GroupManager extends Symbiote {
       panel.replaceChildren();
       return;
     }
-    let label = makeElement('div', 'gm-section-label', 'Unassigned agents');
+    let label = makeElement('sn-section-header');
+    label.setAttribute('heading', tPortal('groups.unassignedAgents'));
     let list = makeElement('div', 'gm-agent-list gm-agent-list-pool');
     list.dataset.agentDropGroup = 'none';
     list.replaceChildren(...agents.map(agent => this._renderAgent(agent, null)));
@@ -348,7 +350,8 @@ export class GroupManager extends Symbiote {
     config.replaceChildren(rotationLabel, maxLabel, approvalLabel, timeoutLabel);
 
     let agentSection = makeElement('div', 'gm-agent-section');
-    let agentLabel = makeElement('div', 'gm-section-label', 'Agents');
+    let agentLabel = makeElement('sn-section-header');
+    agentLabel.setAttribute('heading', tPortal('text.agents'));
     let agentList = makeElement('div', 'gm-agent-list');
     agentList.dataset.agentDropGroup = group.name;
     agentList.replaceChildren(

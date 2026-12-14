@@ -30,10 +30,8 @@ pg-google-workspace-settings {
     color: var(--sn-sys-accent);
   }
 
-  h4 {
-    margin: 16px 0 8px;
-    font-size: 12px;
-    font-weight: 600;
+  sn-section-header {
+    margin: var(--sn-step-8) 0 var(--sn-step-4);
   }
 
   .file {

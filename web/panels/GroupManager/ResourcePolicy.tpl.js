@@ -108,6 +108,7 @@ export default html`
       </sn-card>
       <pg-policy-consultations ${{ ref: 'consultations' }}></pg-policy-consultations>
       <pg-host-profiles ${{ '@hidden': '!isGlobal' }}></pg-host-profiles>
+      <pg-capability-policy ${{ ref: 'capabilities' }}></pg-capability-policy>
       <sn-card process-inner-html="false" ${{ '@hidden': '!isGlobal' }}>
         <span slot="title">Providers</span>
         <div class="rp-providers" ${{ itemize: 'providerRows' }}>

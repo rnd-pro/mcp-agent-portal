@@ -2,6 +2,7 @@ import { Symbiote } from "@symbiotejs/symbiote";
 import { state, events } from "../../dashboard-state.js";
 import { sharedUiStyles as cssShared } from "symbiote-ui/ui/helpers";
 import "symbiote-ui/ui/display";
+import "symbiote-ui/ui/layout";
 import { toToolEventFeedItems } from "../../common/tool-event-feed-adapter.js";
 import { tPortal } from "../../common/localization.js";
 import template from "./ActionBoard.tpl.js";

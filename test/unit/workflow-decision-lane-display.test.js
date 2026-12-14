@@ -20,6 +20,10 @@ function auditRefs() {
     textContent: '',
     hidden: false,
     dataset: {},
+    attributes: {},
+    setAttribute(name, value) {
+      this.attributes[name] = String(value);
+    },
   });
   return {
     auditSection: element(),
@@ -155,7 +159,7 @@ describe('a card the board parks for a decision', () => {
     assert.equal(footerLabels(card).includes('✗ run failed'), false);
     let ref = auditRefs();
     renderInspectorAudit(ref, card, null);
-    assert.equal(ref.lblAudit.textContent, 'Human decision');
+    assert.equal(ref.lblAudit.attributes.heading, 'Human decision');
     assert.equal(ref.auditBadge.textContent, 'Waiting for your decision');
     assert.match(ref.auditDetail.textContent, /did not start: Result document doc-unlisted/);
     assert.equal(ref.auditReturned.hidden, true);
