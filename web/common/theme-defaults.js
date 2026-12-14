@@ -4,9 +4,13 @@
 // existed do not replace it.
 export const PORTAL_THEME_STORAGE_KEY = 'agentPortal.theme';
 
+// Chroma 54 is the saturation the provider theme showed: its 89% chroma is not a valid value for the
+// registered number property, so the browser used the registered initial value. Outline 38 gives the
+// 0.1 alpha of the provider borders.
 export const PORTAL_THEME_DEFAULT_STATE = Object.freeze({
   themeVariant: 'default',
   mode: 'dark',
+  chroma: 54,
   outline: 38,
 });
 
