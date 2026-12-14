@@ -145,6 +145,39 @@ rc-instance-item {
   min-height: 140px;
 }
 
+.rtc-status {
+  &[data-variant='waiting'],
+  &[data-variant='warning'] {
+    color: var(--sn-sys-warning);
+  }
+
+  &[data-variant='error'] {
+    color: var(--sn-sys-error);
+  }
+}
+
+.rtc-host {
+  border-top: 1px solid var(--sn-sys-outline);
+  margin-top: 24px;
+  padding-top: 18px;
+
+  & > .rtc-summary-note {
+    margin: -6px 0 18px;
+  }
+
+  & > .rtc-section-title {
+    margin-top: 18px;
+  }
+
+  & > .rtc-instance-list {
+    margin-top: 8px;
+  }
+
+  .rtc-host-empty {
+    min-height: 56px;
+  }
+}
+
 @media (max-width: 900px) {
   .rtc-summary,
   .rtc-metrics {

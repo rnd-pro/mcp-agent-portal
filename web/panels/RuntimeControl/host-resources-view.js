@@ -1,0 +1,269 @@
+const STATE_VARIANTS = {
+  waiting: 'waiting',
+  orphaned: 'warning',
+  cleanup: 'waiting',
+};
+
+const EXIT_VARIANTS = {
+  success: '',
+  duplicate_finished: '',
+  cancelled: 'waiting',
+  cancelled_waiting: 'waiting',
+  idle_timeout: 'waiting',
+  orphan_ended: 'warning',
+};
+
+function isKnown(signal) {
+  return Boolean(signal) && signal.missing === null && Number.isFinite(signal.value);
+}
+
+function formatMb(mb) {
+  if (!Number.isFinite(mb)) return '-';
+  if (Math.abs(mb) >= 1024) return `${(mb / 1024).toFixed(1)} GB`;
+  return `${Math.round(mb)} MB`;
+}
+
+function formatCores(value) {
+  return Number.isFinite(value) ? value.toFixed(1) : '-';
+}
+
+function signalText(signal, format) {
+  return isKnown(signal) ? format(signal.value) : '-';
+}
+
+function joinOrDash(values) {
+  return values.length ? values.join(', ') : '-';
+}
+
+/**
+ * Renders the read-only host resources section of Runtime Control.
+ */
+export class HostResourcesView {
+  /**
+   * @param {{summary: HTMLElement, notes: HTMLElement, sampled: HTMLElement, queue: HTMLElement, leases: HTMLElement, history: HTMLElement}} refs
+   * @param {(key: string, params?: Record<string, unknown>) => string} t
+   * @param {{summaryCard: Function, detailCard: Function, formatDuration: (seconds: number) => string}} cards
+   *   the Runtime Control card builders, so both sections share one card shell
+   */
+  constructor(refs, t, cards) {
+    this.refs = refs;
+    this.t = t;
+    this.cards = cards;
+  }
+
+  _formatMs(ms) {
+    if (!Number.isFinite(ms)) return '-';
+    if (ms < 1000) return `${Math.max(0, Math.round(ms))} ms`;
+    if (ms < 60000) return `${(ms / 1000).toFixed(1)}s`;
+    return this.cards.formatDuration(ms / 1000);
+  }
+
+  /**
+   * @param {any} snapshot `GET /api/runtime/host` body, or null when the request failed
+   * @param {string} [error]
+   */
+  render(snapshot, error = '') {
+    if (!snapshot?.ok) {
+      let message = this.t('host.unavailable', { error: snapshot?.error || error || '-' });
+      this.refs.summary.replaceChildren();
+      this.refs.notes.textContent = message;
+      this.refs.sampled.textContent = '';
+      for (let list of [this.refs.queue, this.refs.leases, this.refs.history]) list.replaceChildren();
+      return;
+    }
+    let now = Date.now();
+    this.refs.sampled.textContent = this.t('host.sampled', {
+      time: new Date(snapshot.sampledAt).toLocaleTimeString(),
+      mode: snapshot.policy?.agentAdmission ?? '-',
+    });
+    this.refs.summary.replaceChildren(...this._summaryCards(snapshot));
+    this.refs.notes.textContent = this._capacityNotes(snapshot.capacity);
+    this._renderList(this.refs.queue, snapshot.waiting, lease => this._queueCard(lease, now), 'host.queueEmpty');
+    this._renderList(this.refs.leases, snapshot.leases, lease => this._leaseCard(lease, now), 'host.leasesEmpty');
+    this._renderList(this.refs.history, snapshot.history, entry => this._historyCard(entry, now), 'host.historyEmpty');
+  }
+
+  _missingNote(signal, note) {
+    if (isKnown(signal)) return note;
+    return this.t('host.missing', { reason: signal?.missing ?? '-' });
+  }
+
+  _summaryCards(snapshot) {
+    let { signals, capacity, agents } = snapshot;
+    let t = this.t;
+    let swapRate = signals.swap.swapOutsPerSec;
+    return [
+      this.cards.summaryCard(t('host.cpuLoad'), signalText(signals.cpu.load1m, value => value.toFixed(2)), this._missingNote(signals.cpu.load1m, t('host.cpuLoadNote', {
+        count: signals.cpu.count,
+        ratio: signalText(signals.cpu.loadRatio1m, value => value.toFixed(2)),
+      }))),
+      this.cards.summaryCard(t('host.cpuFree'), formatCores(capacity.free.cpu), t('host.cpuFreeNote', {
+        budget: formatCores(capacity.budget.cpu),
+        external: formatCores(capacity.externalCpu),
+      })),
+      this.cards.summaryCard(t('host.memory'), signalText(signals.memory.availableMb, formatMb), this._missingNote(signals.memory.availableMb, t('host.memoryNote', {
+        total: signalText(signals.memory.totalMb, formatMb),
+        free: formatMb(capacity.free.ramMb),
+      }))),
+      this.cards.summaryCard(t('host.pressure'), signalText(signals.memory.pressureLevel, String), this._missingNote(signals.memory.pressureLevel, t('host.pressureNote'))),
+      this.cards.summaryCard(t('host.swap'), signalText(signals.swap.usedRatio, value => `${Math.round(value * 100)}%`), this._missingNote(signals.swap.usedRatio, t('host.swapNote', {
+        used: signalText(signals.swap.usedMb, formatMb),
+        total: signalText(signals.swap.totalMb, formatMb),
+        rate: signalText(swapRate, value => value.toFixed(1)),
+      }))),
+      this.cards.summaryCard(t('host.compressor'), signalText(signals.memory.compressorMb, formatMb), this._missingNote(signals.memory.compressorMb, '')),
+      this.cards.summaryCard(t('host.gpu'), signalText(signals.gpu.utilizationPct, value => `${Math.round(value)}%`), this._missingNote(signals.gpu.utilizationPct, t('host.gpuNote', {
+        free: Number.isFinite(capacity.free.gpu) ? capacity.free.gpu.toFixed(2) : '-',
+      }))),
+      this.cards.summaryCard(t('host.disk'), signalText(signals.disk.freeMb, formatMb), this._missingNote(signals.disk.freeMb, t('host.diskNote', {
+        total: signalText(signals.disk.totalMb, formatMb),
+      }))),
+      this.cards.summaryCard(t('host.agents'), String(agents?.slots ?? 0), t('host.agentsNote', {
+        waiters: agents?.waiters ?? 0,
+      })),
+    ];
+  }
+
+  _capacityNotes(capacity) {
+    let notes = [];
+    if (capacity.unknown?.length) notes.push(this.t('host.unknownDimensions', { dimensions: capacity.unknown.join(', ') }));
+    let held = Object.keys(capacity.exclusiveHeld ?? {});
+    if (held.length) notes.push(this.t('host.exclusiveHeld', { keys: held.join(', ') }));
+    return notes.join(' ');
+  }
+
+  _renderList(container, items, toCard, emptyKey) {
+    if (!items?.length) {
+      let empty = document.createElement('sn-empty-state');
+      empty.className = 'rtc-host-empty';
+      empty.textContent = this.t(emptyKey);
+      container.replaceChildren(empty);
+      return;
+    }
+    container.replaceChildren(...items.map(toCard));
+  }
+
+  _title(lease) {
+    return lease.label || lease.command || lease.profile || lease.leaseId;
+  }
+
+  _ownerFields(lease) {
+    let t = this.t;
+    return [
+      {
+        label: t('host.field.profile'),
+        value: lease.profile ?? '-',
+      },
+      {
+        label: t('host.field.project'),
+        value: lease.project ?? '-',
+      },
+      {
+        label: t('host.field.task'),
+        value: lease.taskId ?? '-',
+      },
+    ];
+  }
+
+  _queueCard(lease, now) {
+    let t = this.t;
+    let wait = lease.wait ?? {};
+    let blockers = (wait.blockedBy ?? []).map(blocker => blocker.taskId || blocker.project || blocker.leaseId);
+    return this.cards.detailCard(this._title(lease), t(`host.reason.${wait.reason}`), [
+      ...this._ownerFields(lease),
+      {
+        label: t('host.field.position'),
+        value: String(wait.position ?? '-'),
+      },
+      {
+        label: t('host.field.waited'),
+        value: this._formatMs(now - lease.requestedAt),
+      },
+      {
+        label: t('host.field.blockedBy'),
+        value: joinOrDash(blockers),
+      },
+    ], {
+      variant: 'waiting',
+      note: wait.detail ?? '',
+    });
+  }
+
+  _leaseCard(lease, now) {
+    let t = this.t;
+    let processGroup = lease.process ? `${lease.process.rootPid} / ${lease.process.pgid}` : '-';
+    let usage = lease.usage;
+    return this.cards.detailCard(this._title(lease), t(`host.state.${lease.state}`), [
+      ...this._ownerFields(lease),
+      {
+        label: t('host.field.holder'),
+        value: lease.holder?.pid ? String(lease.holder.pid) : '-',
+      },
+      {
+        label: t('host.field.process'),
+        value: processGroup,
+      },
+      {
+        label: t('host.field.descendants'),
+        value: String(lease.process?.descendants ?? 0),
+      },
+      {
+        label: t('host.field.ports'),
+        value: joinOrDash(lease.ports ?? []),
+      },
+      {
+        label: t('host.field.consumers'),
+        value: String(lease.consumers?.length ?? 0),
+      },
+      {
+        label: t('host.field.held'),
+        value: this._formatMs(now - (lease.grantedAt ?? now)),
+      },
+      {
+        label: t('host.field.peak'),
+        value: usage ? `${formatMb(usage.peakRssMb)} / ${usage.peakCpuPct}%` : '-',
+      },
+    ], {
+      variant: STATE_VARIANTS[lease.state] ?? '',
+    });
+  }
+
+  _historyCard(entry, now) {
+    let t = this.t;
+    let usage = entry.usage;
+    let exit = entry.signal ? `${entry.exitReason} (${entry.signal})` : `${entry.exitReason} (${entry.exitCode ?? '-'})`;
+    return this.cards.detailCard(this._title(entry), entry.exitReason, [
+      ...this._ownerFields(entry),
+      {
+        label: t('host.field.queue'),
+        value: this._formatMs(entry.queueMs),
+      },
+      {
+        label: t('host.field.run'),
+        value: this._formatMs(entry.execMs),
+      },
+      {
+        label: t('host.field.cleanup'),
+        value: this._formatMs(entry.cleanupMs),
+      },
+      {
+        label: t('host.field.exit'),
+        value: exit,
+      },
+      {
+        label: t('host.field.peak'),
+        value: usage ? `${formatMb(usage.peakRssMb)} / ${usage.peakCpuPct}%` : '-',
+      },
+      {
+        label: t('host.field.gaps'),
+        value: usage ? String(usage.samplingGaps) : '-',
+      },
+      {
+        label: t('host.field.ended'),
+        value: t('host.ago', { duration: this._formatMs(now - entry.endedAt) }),
+      },
+    ], {
+      variant: EXIT_VARIANTS[entry.exitReason] ?? 'error',
+    });
+  }
+}

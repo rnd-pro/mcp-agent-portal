@@ -5,6 +5,7 @@ import { createLatest, loadInto } from '../../common/request-scope.js';
 import { POLICY_EDIT_EVENT, fillSelect } from './PolicyRows.js';
 import { applyConsultationEdit, consultationPreviewText } from './consultation-draft.js';
 import './ConsultationPolicy.js';
+import './HostProfiles.js';
 import {
   applyLayerEdit,
   applyModelEdit,
