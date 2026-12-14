@@ -58,6 +58,7 @@ import "./components/ThemeEditorPanel/ThemeEditorPanel.js";
 import "./components/NotificationEditorPanel/NotificationEditorPanel.js";
 import { state as dashState, emit as dashEmit } from "./dashboard-state.js";
 import { stateSync } from "./state-sync.js";
+import { instanceList } from "./common/instance-list.js";
 import { persistLayout, persistUiValue, readUiValue, writeStringCache } from "./common/ui-state.js";
 
 export const state = { skeleton: null, skeletonProjectId: null, activeFile: null, ws: null, monitorEvents: [] };
@@ -168,14 +169,6 @@ export function emit(e, t = {}) { events.dispatchEvent(new CustomEvent(e, { deta
 
 // Panel types and sections are defined in router-registry.js
 // They can be extended at runtime by marketplace plugins and MCP servers
-
-async function fetchProjects() {
-  const e = await fetch("/api/instances");
-  if (!e.ok) {
-    throw new Error(`Fetch failed: ${e.status}`);
-  }
-  return e.json();
-}
 
 function initDashboardWS(e) {
   if (!e.length) return;
@@ -537,14 +530,12 @@ async function u() {
       }
     });
 
-    // Initialize Dashboard data
-    const list = await fetchProjects().catch((error) => {
-      settleProjectRegistry();
-      throw error;
+    // The instance list loads beside the boot; pg-live-status shows its failure with Retry.
+    instanceList.start((list) => {
+      dashState.projects = list.map(t => ({ prefix: t.prefix, ...t, connected: false, agents: 0 }));
+      dashEmit("projects-updated", dashState.projects);
+      initDashboardWS(dashState.projects);
     });
-    dashState.projects = list.map(t => ({ prefix: t.prefix, ...t, connected: false, agents: 0 }));
-    dashEmit("projects-updated", dashState.projects);
-    initDashboardWS(dashState.projects);
 
     // Connect StateGraph sync for reactive task/chat/settings updates
     stateSync.connect();

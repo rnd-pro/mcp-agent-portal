@@ -9,7 +9,7 @@ import { createServiceRegistry } from '../../src/node/plugins/plugin-services.js
 import { columnLetter, rangeStart } from '../../src/node/tracker-queue/google-sheets-source.js';
 import { createTaskSource } from '../../src/node/tracker-queue/task-sources.js';
 import { createTrackerQueue } from '../../src/node/tracker-queue/tracker-queue.js';
-import { createFakeGoogle, createMemorySecrets, signInFake } from './fixtures/fake-google-sheets.js';
+import { createFakeGoogle, createInstallationClock, createMemorySecrets, signInFake } from './fixtures/fake-google-sheets.js';
 
 const SPREADSHEET_ID = 'test-spreadsheet';
 const SHEET = 'Agent tasks';
@@ -103,6 +103,7 @@ for (let access of [
       fields: FIELDS,
       settleMs: 60,
       maxWriteLagMs: 30,
+      ...createInstallationClock(),
       ...overrides,
     });
   }
