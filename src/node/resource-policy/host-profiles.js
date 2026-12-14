@@ -8,6 +8,7 @@ import {
   hostResourcesErrors,
   resolveHostResourcesPolicy,
 } from '../../../packages/agent-pool-mcp/src/operations/profiles.js';
+import { sandboxBackend } from '../../../packages/agent-pool-mcp/src/isolation/sandbox/sandbox-backend.js';
 
 function isObject(value) {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
@@ -42,10 +43,11 @@ function inheritedValues(names) {
 }
 
 /**
- * The saved overrides, the effective profiles Agent Pool applies, the built-in defaults and the values the
- * unset fields of each profile inherit (a partial profile shows them apart from explicit values).
+ * The saved overrides, the effective profiles Agent Pool applies, the built-in defaults, the values the
+ * unset fields of each profile inherit (a partial profile shows them apart from explicit values) and whether
+ * this host's OS sandbox backend works (its cached host probe).
  *
- * @returns {{revision: string, saved: Record<string, object>, effective: Record<string, object>, builtIn: Record<string, object>, inherited: Record<string, object>}}
+ * @returns {{revision: string, saved: Record<string, object>, effective: Record<string, object>, builtIn: Record<string, object>, inherited: Record<string, object>, sandbox: object}}
  */
 export function readHostProfiles() {
   let hostResources = readConfig().agentPortal?.hostResources;
@@ -61,6 +63,7 @@ export function readHostProfiles() {
         ...Object.keys(saved),
       ]),
     ]),
+    sandbox: sandboxBackend().probe(),
   };
 }
 
