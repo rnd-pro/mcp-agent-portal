@@ -5860,6 +5860,15 @@ export function createWorkflowBoardService(opts = {}) {
     return null;
   }
 
+  // A run committed before its delegation returned has no task ids yet; the task record names the run.
+  function runWithLinkedRuntimeTasks(run, runtimeTasks) {
+    if (uniqueArray(run.taskIds).length || !(runtimeTasks instanceof Map)) return run;
+    let linked = [...runtimeTasks.values()]
+      .filter(task => (task?.workflowRunId ?? task?.workflow?.runId) === run.id)
+      .map(task => task.id);
+    return linked.length ? { ...run, taskIds: uniqueArray(linked) } : run;
+  }
+
   function runtimeColumnForCard(board, card, runStatus) {
     let action = cardColumnAction(board, card);
     let auditColumnId = columnIdByAction(board, 'audit');
@@ -7147,10 +7156,34 @@ export function createWorkflowBoardService(opts = {}) {
           { id: run.id, now: currentNow, updatedAt: run.updatedAt ?? currentNow },
         ) });
       }
-      let runs = allRuns.filter(run => RUNNING_RUN_STATUSES.has(run.status));
+      let runs = allRuns.filter(run => RUNNING_RUN_STATUSES.has(run.status))
+        .map(run => runWithLinkedRuntimeTasks(run, runtimeTasks));
       if (!runs.length) continue;
       let latestCard = clone(card);
       let cardChanged = false;
+      for (let run of runs) {
+        if (uniqueArray(allRuns.find(item => item.id === run.id)?.taskIds).length) continue;
+        if (!uniqueArray(run.taskIds).length) continue;
+        ops.push({ op: 'set', path: `workflowRuns/${run.id}`, value: normalizeWorkflowRunInput(
+          run,
+          { id: run.id, now: currentNow, updatedAt: run.updatedAt ?? currentNow },
+        ) });
+        latestCard = normalizeWorkflowCardInput({
+          ...latestCard,
+          entityRefs: {
+            ...latestCard.entityRefs,
+            taskIds: uniqueArray([...latestCard.entityRefs.taskIds, ...run.taskIds]),
+          },
+        }, {
+          id: latestCard.id,
+          actor: principal.label,
+          now: currentNow,
+          version: latestCard.version,
+          createdAt: latestCard.createdAt,
+          updatedAt: latestCard.updatedAt,
+        });
+        cardChanged = true;
+      }
 
       for (let run of runs) {
         let nextStatus = workflowRunStatusFromRuntime(run, runtimeTasks);
@@ -9564,10 +9597,23 @@ export function createWorkflowBoardService(opts = {}) {
     let routeRefusal = delegationFailed ? refusedRoute(delegated) : null;
     let parkForRoute = Boolean(routeRefusal && decisionColumnId(board));
     let slotRejected = false;
-    let taskIds = uniqueArray([...run.taskIds, ...delegated.taskIds]);
+    // Reconcile may have linked or finished the run while the delegation was in flight: merge into the
+    // stored run so a newer status and its results are never replaced by this stale snapshot.
+    let storedRun = stateGraph.get(`workflowRuns/${run.id}`);
+    let advancedRun = storedRun && storedRun.status !== run.status ? storedRun : null;
+    let taskIds = uniqueArray([...run.taskIds, ...uniqueArray(storedRun?.taskIds), ...delegated.taskIds]);
     let nextRun = normalizeWorkflowRunInput({
       ...run,
-      status: delegated.ok ? 'running' : delegationFailed ? 'failed' : run.status,
+      ...(advancedRun ? {
+        completedAt: advancedRun.completedAt ?? run.completedAt,
+        tokens: advancedRun.tokens ?? run.tokens,
+        usage: advancedRun.usage ?? run.usage,
+        cost: advancedRun.cost ?? run.cost,
+        chatId: advancedRun.chatId ?? run.chatId,
+      } : {}),
+      status: advancedRun
+        ? advancedRun.status
+        : delegated.ok ? 'running' : delegationFailed ? 'failed' : run.status,
       taskIds,
       routing: routeRefusal ?? delegated.routing ?? run.routing,
       preparation: delegated.preparation ?? run.preparation,
