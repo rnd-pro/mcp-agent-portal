@@ -5,6 +5,7 @@ import { join, resolve, dirname, basename } from 'node:path';
 import { spawn } from 'node:child_process';
 import { createConnection } from 'node:net';
 import { fileURLToPath } from 'node:url';
+import '../ops/isolation.js';
 import { isProcessAlive } from '../ops/process.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));

@@ -41,7 +41,7 @@ export function createOperationRoutes(ctx) {
         let currentPort = currentAddress?.port || null;
         proxyManager.stopAll();
         removePortFile(projectRoot);
-        let gwDir = path.join(homedir(), '.local-gateway');
+        let gwDir = process.env.PORTAL_LOCAL_GATEWAY_DIR || path.join(homedir(), '.local-gateway');
         try { unlinkSync(path.join(gwDir, 'gateway.pid')); } catch {}
         let logFile = path.join(gwDir, 'restart.log');
         let logFd = openSync(logFile, 'a');
