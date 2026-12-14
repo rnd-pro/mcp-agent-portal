@@ -121,7 +121,40 @@ export class HostResourcesView {
       this.cards.summaryCard(t('host.agents'), String(agents?.slots ?? 0), t('host.agentsNote', {
         waiters: agents?.waiters ?? 0,
       })),
+      this._sandboxCard(snapshot.sandbox),
     ];
+  }
+
+  // The OS sandbox backend's host probe: which checks passed, or why Sandbox runs are refused on this host.
+  _sandboxCard(probe) {
+    let t = this.t;
+    if (!probe) return this.cards.summaryCard(t('host.sandbox'), '-', '');
+    let note = probe.ok
+      ? t('host.sandboxNote', {
+        backend: probe.backend,
+        checks: probe.checks.map(check => check.name).join(', '),
+        ms: probe.ms,
+      })
+      : t('host.sandboxReason', {
+        backend: probe.backend,
+        reason: probe.reason,
+      });
+    return this.cards.summaryCard(t('host.sandbox'), t(probe.ok ? 'host.sandboxAvailable' : 'host.sandboxUnavailable'), note);
+  }
+
+  // What the sandbox backend recorded for one operation: backend, network and canary, or its refusal reason.
+  _sandboxText(sandbox) {
+    let t = this.t;
+    if (!sandbox) return '-';
+    if (sandbox.reason) return t('host.sandboxRefused', { reason: sandbox.reason });
+    let checks = sandbox.canary?.checks ?? [];
+    return t('host.sandboxRun', {
+      backend: sandbox.backend,
+      network: sandbox.network === 'local' ? t('host.network.local', { ports: joinOrDash(sandbox.ports ?? []) }) : t('host.network.offline'),
+      passed: checks.filter(check => check.ok).length,
+      total: checks.length,
+      ms: sandbox.canary?.ms ?? '-',
+    });
   }
 
   _capacityNotes(capacity) {
@@ -172,7 +205,7 @@ export class HostResourcesView {
     return [
       {
         label: t('host.field.isolationRequired'),
-        value: isolation?.required ? t(`host.isolation.${isolation.required}`) : '-',
+        value: isolation?.required ? `${t(`host.isolation.${isolation.required}`)}${isolation.why?.length ? ` (${isolation.why.join(', ')})` : ''}` : '-',
       },
       {
         label: t('host.field.isolationEffective'),
@@ -181,6 +214,10 @@ export class HostResourcesView {
       {
         label: t('host.field.blockReason'),
         value: isolation?.blocked ? t(`host.block.${isolation.blocked}`) : '-',
+      },
+      {
+        label: t('host.field.sandbox'),
+        value: this._sandboxText(isolation?.sandbox),
       },
     ];
   }
