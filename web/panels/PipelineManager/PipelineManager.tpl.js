@@ -17,7 +17,7 @@ export default html`
     <sn-empty-state ref="pipelineState">${tPortal('text.loadingDots')}</sn-empty-state>
     <div ref="pipelineList" ${{ itemize: 'pipelines', 'item-tag': 'pm-pipeline-item' }}></div>
   </div>
-  <sn-button slot="detail-actions" variant="primary" ${{ onclick: 'runSelectedPipeline', hidden: '!hasPipelineDetail', '@loading': 'runningPipeline' }}>
+  <sn-button slot="detail-actions" class="pm-run" variant="primary" ${{ onclick: 'runSelectedPipeline', hidden: '!hasPipelineDetail', '@loading': 'runningPipeline' }}>
     <span class="material-symbols-outlined" aria-hidden="true">play_arrow</span>
     ${tPortal('text.runPipeline')}
   </sn-button>
