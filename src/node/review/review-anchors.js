@@ -1,6 +1,7 @@
 // Comment anchors of a review set and their re-anchoring when a repository's head moves: lines outside every changed
 // block move with the blocks before them and stay open; lines a block touches become outdated (the comment keeps its
 // original text and gets a best match, labelled approximate); a file that left the range makes the comment orphaned.
+// Comments on uncommitted changes follow their file's content in the same way, located by their excerpt.
 
 export const COMMENT_STATES = [
   'open',
@@ -138,5 +139,77 @@ export function reanchorComment(comment, next) {
     revision: next.revision,
     startLine: mapped.startLine,
     endLine: mapped.endLine,
+  };
+}
+
+/**
+ * @param {string[]} all
+ * @param {string[]} part
+ * @param {number} start index in `all`
+ * @returns {boolean}
+ */
+function linesAt(all, part, start) {
+  return start >= 0 && start + part.length <= all.length && part.every((line, index) => all[start + index] === line);
+}
+
+/**
+ * The line where the anchored lines appear again unchanged, with the context lines next to them unchanged too, nearest
+ * to the old position; null when they do not. A file of the working tree has no stored blob to diff against, so its
+ * comments are located by their excerpt instead of by changed blocks.
+ * @param {string|null} text
+ * @param {{ before: string[], lines: string[], after: string[] }} excerpt
+ * @param {number} near
+ * @returns {number|null}
+ */
+export function findExcerptLine(text, excerpt, near) {
+  if (typeof text !== 'string' || !excerpt?.lines?.length) return null;
+  let all = text.split('\n');
+  let best = null;
+  for (let index = 0; index < all.length; index++) {
+    let found = linesAt(all, excerpt.lines, index)
+      && linesAt(all, excerpt.before, index - excerpt.before.length)
+      && linesAt(all, excerpt.after, index + excerpt.lines.length);
+    if (!found) continue;
+    let candidate = index + 1;
+    if (best === null || Math.abs(candidate - near) < Math.abs(best - near)) best = candidate;
+  }
+  return best;
+}
+
+/**
+ * The next state of one open comment on a working-tree file whose content moved from `comment.blob` to `next.blob`:
+ * it follows its excerpt, or becomes outdated when the excerpt is gone, or orphaned when the file left the changes.
+ * @param {object} comment
+ * @param {{ present: boolean, blob: string|null, path: string, text: string|null }} next
+ * @returns {object} the updated comment (a copy)
+ */
+export function reanchorWorkingComment(comment, next) {
+  if (comment.state !== 'open' || comment.side !== 'modified') return comment;
+  if (!next.present) {
+    return {
+      ...comment,
+      state: 'orphaned',
+    };
+  }
+  if (next.blob && next.blob === comment.blob) {
+    return {
+      ...comment,
+      path: next.path,
+    };
+  }
+  let line = findExcerptLine(next.text, comment.excerpt, comment.startLine);
+  if (line === null) {
+    return {
+      ...comment,
+      state: 'outdated',
+      suggestedLine: bestMatchLine(next.text, comment.excerpt, comment.startLine),
+    };
+  }
+  return {
+    ...comment,
+    path: next.path,
+    blob: next.blob,
+    startLine: line,
+    endLine: line + comment.endLine - comment.startLine,
   };
 }
