@@ -1,8 +1,8 @@
 // Configuration events: what the Portal prepared and requested for a run, as chat events of class 'config'
 // (never 'observed'): the run preparation (role, skills, Team Memory revisions, source, triggers, scope), the
 // requested route and effort, session resume or replacement, an orchestrator turn's compaction and checkpoint
-// restore, a child chat link, and a user's change of the chat's model settings. Names, short revisions,
-// counts and links only: never instruction text, skill bodies, run context or prompts.
+// restore, a child chat link, and a change of the chat's model settings by its user or an agent's tool call.
+// Names, short revisions, counts and links only: never instruction text, skill bodies, run context or prompts.
 
 const REVISION_LENGTH = 8;
 const SETTINGS_KEYS = [
@@ -237,13 +237,14 @@ export function delegationEvent(child, status = 'started') {
 }
 
 /**
- * A change of the chat's model settings by its user. Returns null when nothing route-related changed.
+ * A change of the chat's model settings by its user, or by an agent through a Portal tool (`actor`). Returns
+ * null when nothing route-related changed.
  * @param {object} previous chat metadata before the change
  * @param {object} updates the accepted updates
- * @param {{chatId: string, at?: number}} context
+ * @param {{chatId: string, at?: number, source?: string, actor?: string|null}} context
  * @returns {import('./chat-event.js').ChatEventInput|null}
  */
-export function chatSettingsEvent(previous, updates, { chatId, at = Date.now() }) {
+export function chatSettingsEvent(previous, updates, { chatId, at = Date.now(), source = 'owner', actor = null }) {
   let changed = SETTINGS_KEYS.filter(key => key in updates
     && !(typeof updates[key] === 'string' && updates[key].includes('{{'))
     && (updates[key] ?? null) !== (previous?.[key] ?? null));
@@ -254,18 +255,40 @@ export function chatSettingsEvent(previous, updates, { chatId, at = Date.now() }
     details[key] = updates[key] ?? null;
   }
   details.sessionResumed = Boolean(previous?.sessionId);
+  if (actor) details.actor = actor;
   return {
     key: `settings:${chatId}:${at}`,
     class: 'config',
     kind: 'model',
     type: 'model_selected',
-    source: 'owner',
+    source,
     summary: changed.map(key => `${key}: ${previous?.[key] ?? 'default'} -> ${updates[key] ?? 'default'}`).join(', '),
     details,
     links: {
       chatId,
     },
   };
+}
+
+/**
+ * Update a chat's metadata and record a change of its model settings in the chat: the owner's change, or an
+ * agent's through a Portal tool when `actor` names it.
+ * @param {object} stateGraph
+ * @param {string} chatId
+ * @param {object} updates
+ * @param {string} commitSource the state graph commit source
+ * @param {string|null} [actor] the agent role whose tool call changes the chat
+ */
+export function updateChatSettings(stateGraph, chatId, updates, commitSource, actor = null) {
+  if (!Object.keys(updates).length) return;
+  let previous = stateGraph.get(`chats/${chatId}`) || null;
+  stateGraph.updateChat(chatId, updates, commitSource);
+  let event = previous ? chatSettingsEvent(previous, updates, {
+    chatId,
+    source: actor ? 'portal' : 'owner',
+    actor,
+  }) : null;
+  if (event) stateGraph.appendChatEvent(chatId, event);
 }
 
 /**

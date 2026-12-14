@@ -7,6 +7,7 @@ import {
   parseTaskStateResult,
 } from './orchestration-development-map.js';
 import { extractFinalAgentResponse } from './task-router.js';
+import { updateChatSettings } from '../chat-events/config-events.js';
 import {
   WORKFLOW_BOARD_TOOLS,
   handleWorkflowBoardTool,
@@ -1249,11 +1250,9 @@ export async function handlePortalOrchestratorTool(
     if (!chatId) return errorResult('Missing chatId.');
     let { chatId: _chatId, chat_id: _chat_id, id: _id, agent_slug, pendingTaskId, pending_task_id, ...updates } = args;
     if (agent_slug && !updates.agent) updates.agent = agent_slug;
-    if (Object.keys(updates).length) sg.updateChat(chatId, updates, source);
-    if (pendingTaskId !== undefined || pending_task_id !== undefined) {
-      let taskId = pendingTaskId ?? pending_task_id;
-      sg.updateChatTask(chatId, taskId ? String(taskId) : null);
-    }
+    updateChatSettings(sg, chatId, updates, source, 'orchestrator');
+    let taskId = pendingTaskId ?? pending_task_id;
+    if (pendingTaskId !== undefined || pending_task_id !== undefined) sg.updateChatTask(chatId, taskId ? String(taskId) : null);
     broadcastChat(proxyManager, chatId);
     return textResult({ ok: true, chat: sg.getChat(chatId) });
   }

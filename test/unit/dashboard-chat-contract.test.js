@@ -55,7 +55,7 @@ describe('dashboard chat route', () => {
     assert.match(routesSource, /let broadcastChatUpdate = \(chatId\) => \{/);
     assert.match(routesSource, /sg\.appendChatMessage\(chatId, \{ role, text \}\);[\s\S]*broadcastChatUpdate\(chatId\);/);
     assert.match(routesSource, /sg\.replaceChatMessages\(chatId, mergeClientChatMessages\(stored\.messages, cleaned\)\);[\s\S]*broadcastChatUpdate\(chatId\);/);
-    assert.match(routesSource, /sg\.updateChat\(id, updates, 'http'\);[\s\S]*broadcastChatUpdate\(id\);/);
+    assert.match(routesSource, /updateChatSettings\(getGraph\(\), id, updates, 'http'\);[\s\S]*broadcastChatUpdate\(id\);/);
     assert.match(serverSource, /let projectRoutes = createProjectRoutes\(\{ proxyManager \}\);/);
   });
 

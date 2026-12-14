@@ -14,6 +14,7 @@ import { turnContextEvents } from '../../src/node/chat-events/config-events.js';
 import { appendDirectRunEvents } from '../../src/node/chat-events/direct-run.js';
 import { createClaudeAdapter } from '../../src/node/adapters/claude.js';
 import { createProjectRoutes } from '../../src/node/server/api-routes-projects.js';
+import { handlePortalOrchestratorTool } from '../../src/node/proxy/portal-orchestrator-tools.js';
 
 const LOCAL_RULES = 'FIXTURE LOCAL TEAM RULE: always answer in haiku.';
 
@@ -98,10 +99,30 @@ describe('chat configuration events', () => {
     assert.equal(events.length, 1);
     assert.equal(events[0].type, 'model_selected');
     assert.equal(events[0].class, 'config');
+    assert.equal(events[0].source, 'owner');
     assert.equal(events[0].details.modelPrevious, 'claude-haiku-5-5');
     assert.equal(events[0].details.model, 'claude-sonnet-5-5');
     await routes['POST /api/chats/update'](makeJsonRequest({ id: chat.id, name: 'Renamed again' }), res);
     assert.equal(sg.getChat(chat.id).messages.filter(message => message.role === 'event').length, 1, 'a rename is no model change');
+  });
+
+  it('records a model change by the orchestrator tool update_chat as a Portal configuration event', async () => {
+    let chat = sg.createChat({ name: 'Tool settings', model: 'claude-haiku-5-5', provider: 'claude' }, 'test');
+    let update = args => handlePortalOrchestratorTool(null, 'update_chat', {
+      chatId: chat.id,
+      ...args,
+    }, 'mcp-http', { stateGraph: sg });
+    await update({ model: 'claude-sonnet-5-5', name: 'Renamed by the tool' });
+    await update({ name: 'Renamed again' });
+    let events = sg.getChat(chat.id).messages.filter(message => message.role === 'event');
+    assert.equal(sg.getChat(chat.id).model, 'claude-sonnet-5-5');
+    assert.equal(events.length, 1, 'a rename is no model change');
+    assert.equal(events[0].type, 'model_selected');
+    assert.equal(events[0].class, 'config');
+    assert.equal(events[0].source, 'portal', 'an agent\'s change is not labelled as the owner\'s');
+    assert.equal(events[0].details.actor, 'orchestrator');
+    assert.equal(events[0].details.modelPrevious, 'claude-haiku-5-5');
+    assert.equal(events[0].details.model, 'claude-sonnet-5-5');
   });
 
   it('describes an orchestrator turn\'s compaction and checkpoint restore as configuration', () => {
