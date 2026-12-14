@@ -34,7 +34,10 @@ test('web build script bundles browser entrypoints without copying source module
   assert.match(script, /bundle:\s*true/);
   assert.match(script, /target:\s*\['chrome120'\]/);
   assert.match(script, /'app\.js'/);
-  assert.match(script, /entryNames:\s*'\[dir\]\/\[name\]-\[hash\]'/);
+  assert.match(script, /splitting:\s*true/);
+  // Lazy chunks must sit next to the entry: runtime assets resolve against `import.meta.url`.
+  assert.match(script, /entryNames:\s*'\[name\]-\[hash\]'/);
+  assert.match(script, /chunkNames:\s*'\[name\]-\[hash\]'/);
   assert.ok(script.includes("entry.name.startsWith('.')"));
   assert.match(script, /entry\.name\.endsWith\('\.js'\)/);
 });

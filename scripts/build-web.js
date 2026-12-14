@@ -24,7 +24,8 @@ let sharedBuildOptions = {
   outdir: distRoot,
   platform: 'browser',
   sourcemap: false,
-  splitting: false,
+  // Splitting keeps dynamically imported modules (the code engine) out of the start-up chunks.
+  splitting: true,
   target: ['chrome120'],
 };
 
@@ -47,6 +48,32 @@ async function copyStaticFiles(sourceDir = webRoot, targetDir = distRoot) {
     await mkdir(path.dirname(targetPath), { recursive: true });
     await writeFile(targetPath, await readFile(sourcePath));
   }
+}
+
+/**
+ * The output files the entry loads before it runs (its static import closure), and the rest, which load on demand.
+ * @param {import('esbuild').Metafile} metafile
+ * @param {string} entryOutput output file name of the entry
+ * @returns {{ initial: string[], lazy: string[] }}
+ */
+function splitInitialOutputs(metafile, entryOutput) {
+  let byName = new Map(Object.entries(metafile.outputs)
+    .filter(([outputPath]) => outputPath.endsWith('.js'))
+    .map(([outputPath, meta]) => [path.basename(outputPath), meta]));
+  let initial = new Set();
+  let pending = [entryOutput];
+  while (pending.length) {
+    let name = pending.pop();
+    if (initial.has(name) || !byName.has(name)) continue;
+    initial.add(name);
+    for (let item of byName.get(name).imports) {
+      if (item.kind === 'import-statement' && !item.external) pending.push(path.basename(item.path));
+    }
+  }
+  return {
+    initial: [...initial].sort(),
+    lazy: [...byName.keys()].filter((name) => !initial.has(name)).sort(),
+  };
 }
 
 function resolveEntryOutput(metafile, entryName) {
@@ -136,7 +163,7 @@ async function collectFiles(dir, base = dir) {
   return files.sort((a, b) => a.path.localeCompare(b.path));
 }
 
-async function writeBuildManifest({ hashedApp }) {
+async function writeBuildManifest({ hashedApp, chunks }) {
   let manifest = {
     format: 'agent-portal-web-build-v1',
     target: 'chrome120',
@@ -144,6 +171,8 @@ async function writeBuildManifest({ hashedApp }) {
       appEntry,
     ],
     hashedApp,
+    initialChunks: chunks.initial,
+    lazyChunks: chunks.lazy,
     outputs: await collectFiles(distRoot),
     builtAt: new Date().toISOString(),
   };
@@ -158,8 +187,9 @@ await copyStaticFiles();
 
 let appResult = await esbuild.build({
   ...sharedBuildOptions,
-  entryNames: '[dir]/[name]-[hash]',
-  chunkNames: '[dir]/[name]-[hash]',
+  // Flat names keep every chunk next to the entry, where `import.meta.url` runtime assets are copied.
+  entryNames: '[name]-[hash]',
+  chunkNames: '[name]-[hash]',
   entryPoints: [appEntry],
   metafile: true,
 });
@@ -173,4 +203,7 @@ await copyBundledRuntimeAssets({
 await rewriteIndexHtml(hashedApp);
 await injectSsrShell();
 await precompressAssets();
-await writeBuildManifest({ hashedApp });
+await writeBuildManifest({
+  hashedApp,
+  chunks: splitInitialOutputs(appResult.metafile, hashedApp),
+});
