@@ -2,7 +2,6 @@
 import "./common/base-path.js";
 import "./shell/AppShell.js";
 import { tPortal } from "./common/localization.js";
-import { applyTheme as n, DEFAULT_PROVIDER_THEME as o } from "symbiote-ui/themes/Theme.js";
 import { registerGlobalParam, updateParams, getRoute, parseQuery, buildHash, navigate } from "symbiote-ui/layout";
 import { uiAlert } from "symbiote-ui/ui/helpers";
 import { ToastRegion } from "symbiote-ui/ui/display";
@@ -493,7 +492,8 @@ function openNotificationEditorPanel(event) {
 }
 
 async function u() {
-  n(document.documentElement, o);
+  // The provider tokens come from default-provider.css; the theme widget paints its stored or
+  // first-visit state over them, so nothing here may repaint the root after it.
   document.documentElement.dataset.themeScope = 'default-provider';
   document.addEventListener('cascade-theme-open-full', openThemeEditorPanel);
   document.addEventListener('notification-open-full', openNotificationEditorPanel);

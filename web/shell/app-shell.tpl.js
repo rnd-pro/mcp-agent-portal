@@ -1,3 +1,5 @@
+import { PORTAL_THEME_ATTRIBUTES } from '../common/theme-defaults.js';
+
 export default /* html */ `
 <header class="app-topbar">
   <div class="topbar-left">
@@ -9,7 +11,7 @@ export default /* html */ `
     <span id="active-project-path">Workspace not selected</span>
   </div>
   <div class="topbar-right">
-    <cascade-theme-widget></cascade-theme-widget>
+    <cascade-theme-widget ${PORTAL_THEME_ATTRIBUTES}></cascade-theme-widget>
   </div>
 </header>
 <project-tabs show-list></project-tabs>
