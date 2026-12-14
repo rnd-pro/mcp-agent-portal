@@ -13,6 +13,9 @@ Before opening a change, run the relevant checks:
 
 ```sh
 npm test
+npm run test:audit
 ```
+
+`npm run test:audit` includes `npm run types`, which type-checks `web/` through `jsconfig.json` (TypeScript runs through npx, it is not a dependency) and compares the errors with `scripts/web-types-baseline.json`. New errors fail the check. After fixing errors, lower the baseline with `npm run types -- --update` and commit it.
 
 Do not commit private coordination files, local gateway state, credentials, local paths, session logs, generated package tarballs, or temporary audits.
