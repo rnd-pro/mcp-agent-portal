@@ -241,7 +241,9 @@ describe('project scoped frontend data loading', () => {
     let api = source.slice(source.indexOf('export async function api('));
 
     assert.match(api, /if \(requestProjectId && !getProjectRoot\(requestProjectId\)\) await whenProjectRegistrySettled\(\);\n  let projectRoot = resolveProjectPath/);
-    assert.match(source, /await fetchProjects\(\)\.catch\(\(error\) => \{\n      settleProjectRegistry\(\);\n      throw error;/);
+    // The instance list loads beside the boot; its failure never stops the registry from settling.
+    assert.equal(source.includes('fetchProjects'), false);
+    assert.match(source, /\n    instanceList\.start\(\(list\) => \{/);
     assert.match(source, /dashState\.projectHistory = histRes\.projects \|\| \[\];[\s\S]*\} catch \{\}\n    settleProjectRegistry\(\);/);
   });
 
