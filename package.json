@@ -19,6 +19,7 @@
     "types": "node scripts/check-web-types.js",
     "test:unit": "node --import ./test/setup/isolated-home.js --test --test-concurrency 4 --test-timeout 60000 test/unit/*.test.js",
     "test:integration": "node --import ./test/setup/isolated-home.js --test --test-timeout 60000 test/integration/*.test.js",
+    "test:browser": "npm run build && node --import ./test/setup/isolated-home.js --test --test-concurrency 1 --test-timeout 300000 test/browser/*.test.js",
     "test": "npm run test:unit && npm run test:integration",
     "submodules": "git submodule update --init --recursive && node scripts/link-submodule-packages.js"
   },
