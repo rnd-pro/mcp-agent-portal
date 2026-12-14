@@ -1,7 +1,7 @@
 {
   "typescript": "5.9.3",
   "project": "jsconfig.json",
-  "total": 77,
+  "total": 75,
   "files": {
     "src/iso/workflow-board.js": {
       "TS2322": 1,
@@ -21,8 +21,7 @@
       "TS2339": 1
     },
     "web/components/ProjectTabs/ProjectTabs.js": {
-      "TS2339": 6,
-      "TS2345": 1
+      "TS2339": 5
     },
     "web/panels/AgentChat/chat-event-view.js": {
       "TS2769": 1
