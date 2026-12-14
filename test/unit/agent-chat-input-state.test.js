@@ -119,7 +119,7 @@ describe('agent chat input state', () => {
     assert.match(source, /baseProps = \[[^\]]*'parentChatId'/);
     assert.match(source, /if \(this\.\$\.isInputDisabled\) return;/);
     assert.match(source, /onPulledChat: \(chat, detail\) => this\._handlePulledChat\(chat, detail\),/);
-    assert.match(source, /dashEvents\.addEventListener\('chat-updated', \(e\) => \{[\s\S]*this\._handleExternalChatUpdate\(e\.detail\);/);
+    assert.match(source, /dashEvents\.addEventListener\('chat-updated', (?:\/\*\*[^*]*\*\/ )?\(e\) => \{[\s\S]*this\._handleExternalChatUpdate\(e\.detail\);/);
     assert.match(source, /_handleExternalChatUpdate\(detail = \{\}\)/);
     assert.match(source, /if \(!chatId \|\| chatId !== activeChatId \|\| this\._isSending\) return;/);
     assert.match(source, /clearTimeout\(this\._externalChatUpdateTimer\);/);

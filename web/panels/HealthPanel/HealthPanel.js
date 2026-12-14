@@ -60,7 +60,7 @@ export class HealthPanel extends Symbiote {
           ]),
         );
 
-        let children = [grid];
+        let children = /** @type {HTMLElement[]} */ ([grid]);
         if (data.note) children.push(this._note(data.note));
         this.ref.content.replaceChildren(...children);
       } catch (err) {

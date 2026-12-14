@@ -107,6 +107,10 @@ function sameChatMessages(next = [], current = []) {
  */
 export class AgentChat extends Symbiote {
   static isoMode = true;
+  /** @type {Map<string, string> | null} */
+  _chatEventFilters = null;
+  /** @type {Set<string> | null} */
+  _appliedProjectTransactions = null;
   _audioRecorder = new VoiceRuntime();
   _voiceController = new VoiceController({
     // Share the process-wide speaking channel so chat mic capture (listening) and
@@ -276,13 +280,13 @@ export class AgentChat extends Symbiote {
       buildSessionMetaHtml
     });
     let { signal } = this._teardown;
-    dashEvents.addEventListener('active-chat-changed', (e) => {
+    dashEvents.addEventListener('active-chat-changed', /** @param {CustomEvent} e */ (e) => {
       this._loadChat(e.detail?.id);
     }, { signal });
-    dashEvents.addEventListener('chat-updated', (e) => {
+    dashEvents.addEventListener('chat-updated', /** @param {CustomEvent} e */ (e) => {
       this._handleExternalChatUpdate(e.detail);
     }, { signal });
-    dashEvents.addEventListener('graph-context-selected', (e) => {
+    dashEvents.addEventListener('graph-context-selected', /** @param {CustomEvent} e */ (e) => {
       this._attachContext(e.detail);
     }, { signal });
 
@@ -986,6 +990,9 @@ export class AgentChat extends Symbiote {
     );
   }
 
+  /**
+   * @param {{ text?: string, delivery?: string, status?: string }} [message]
+   */
   async _recordGoalQueueMessage({ text, delivery = 'after', status = 'queued' } = {}) {
     let goalId = this.$.activeGoal?.id || '';
     if (!goalId || !String(text || '').trim()) return null;
@@ -2080,6 +2087,9 @@ export class AgentChat extends Symbiote {
     this._renderMessages();
   }
 
+  /**
+   * @param {{ kind?: string, id?: string }} [link]
+   */
   _openChatEventLink({ kind, id } = {}) {
     if (!id) return;
     if (kind === 'card') {
@@ -2135,6 +2145,9 @@ export class AgentChat extends Symbiote {
     return first ? (typeof first === 'string' ? first : first.val) : DEFAULT_POOL_AGENT;
   }
 
+  /**
+   * @param {Record<string, any>} [params]
+   */
   _normalizePoolChatParams(params = {}) {
     let next = { ...params };
     if (!this.$.isSubagentChat) {
@@ -2264,6 +2277,11 @@ export class AgentChat extends Symbiote {
     }
   }
 
+  /**
+   * @param {string} chatId
+   * @param {Record<string, any>} [opts]
+   * @param {{ signal?: AbortSignal }} [request]
+   */
   _fetchMessagePage(chatId, opts = {}, { signal } = {}) {
     return fetchMessagePage(chatId, {
       limit: CHAT_MESSAGE_PAGE_LIMIT,

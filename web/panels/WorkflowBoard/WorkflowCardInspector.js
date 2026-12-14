@@ -362,6 +362,9 @@ export class WorkflowCardInspector extends Symbiote {
 
   // Submit the human's answer to the orchestrator: a chosen optionId and/or free-text reply. The reply
   // becomes a routed return in the orchestrator's inbox; the orchestrator owns the routing decision.
+  /**
+   * @param {{ optionId?: string }} [reply]
+   */
   async #submitReply({ optionId } = {}) {
     let card = this._decisionCard;
     let board = this._decisionBoard;

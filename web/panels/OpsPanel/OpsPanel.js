@@ -30,7 +30,8 @@ export class OpsPanel extends Symbiote {
   }
 
   _scopeProjectId() {
-    let workspaceId = this.closest('pg-workspace')?._projectId;
+    let workspace = /** @type {import('../../components/PgWorkspace/PgWorkspace.js').PgWorkspace | null} */ (this.closest('pg-workspace'));
+    let workspaceId = workspace?._projectId;
     return workspaceId && workspaceId !== 'global' ? workspaceId : null;
   }
 

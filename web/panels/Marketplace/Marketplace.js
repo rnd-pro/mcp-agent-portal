@@ -125,7 +125,8 @@ class Marketplace extends Symbiote {
   _setupSearch() {
     this.ref.searchInput.oninput = () => {
       let q = this.ref.searchInput.value.toLowerCase();
-      for (let card of this.querySelectorAll('mp-server-card, mp-context-card')) {
+      let cards = /** @type {NodeListOf<HTMLElement>} */ (this.querySelectorAll('mp-server-card, mp-context-card'));
+      for (let card of cards) {
         card.hidden = !card.textContent.toLowerCase().includes(q);
       }
     };

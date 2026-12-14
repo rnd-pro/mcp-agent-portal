@@ -58,6 +58,9 @@ import { persistLayout, persistUiValue, readUiValue, writeStringCache } from "./
 export const state = { skeleton: null, skeletonProjectId: null, activeFile: null, ws: null, monitorEvents: [] };
 export { formatStats } from "symbiote-ui/display/format-utils";
 import { uiAlert, ToastRegion } from "symbiote-ui/ui";
+
+/** @typedef {import('./components/PgWorkspace/PgWorkspace.js').PgWorkspace} PgWorkspace */
+
 window.alert = (msg) => uiAlert(msg);
 export const baseUrl = new URL(".", import.meta.url).href;
 
@@ -287,7 +290,7 @@ function ensureWorkspace(projectId) {
   let host = document.getElementById('main-layout');
   if (!host) return null;
   let workspaceId = getWorkspaceId(projectId);
-  let workspace = host.querySelector(`pg-workspace[data-workspace-id="${workspaceId}"]`);
+  let workspace = /** @type {HTMLElement | null} */ (host.querySelector(`pg-workspace[data-workspace-id="${workspaceId}"]`));
   if (workspace) return workspace;
   workspace = document.createElement('pg-workspace');
   workspace.dataset.workspaceId = workspaceId;
@@ -308,7 +311,7 @@ function activateWorkspace(projectId) {
 function refreshActiveWorkspace(projectId) {
   let host = document.getElementById('main-layout');
   let workspaceId = getWorkspaceId(projectId);
-  let workspace = host?.querySelector(`pg-workspace[data-workspace-id="${workspaceId}"]`);
+  let workspace = /** @type {PgWorkspace | null} */ (host?.querySelector(`pg-workspace[data-workspace-id="${workspaceId}"]`));
   workspace?.refreshCurrentLayout?.();
 }
 
@@ -458,7 +461,7 @@ function applyRuntimeTransaction(projectId, transaction) {
 }
 
 function getActiveWorkspaceLayout() {
-  let workspace = document.querySelector('pg-workspace:not([hidden])');
+  let workspace = /** @type {PgWorkspace | null} */ (document.querySelector('pg-workspace:not([hidden])'));
   return workspace?.ref?.layout || workspace?.querySelector?.('panel-layout') || null;
 }
 
@@ -496,9 +499,10 @@ async function u() {
   try {
     window.agentPortalProjectRuntime = runtimeApi;
   } catch {}
-  document.documentElement.agentPortalProjectRuntime = runtimeApi;
+  let runtimeHost = /** @type {HTMLElement & { agentPortalProjectRuntime?: PortalProjectRuntimeApi }} */ (document.documentElement);
+  runtimeHost.agentPortalProjectRuntime = runtimeApi;
   document.documentElement.setAttribute('data-project-runtime', 'ready');
-  document.addEventListener('agent-portal-project-transaction', (event) => {
+  document.addEventListener('agent-portal-project-transaction', /** @param {CustomEvent} event */ (event) => {
     let { projectId = null, transaction } = event.detail || {};
     if (transaction) applyRuntimeTransaction(projectId, transaction);
   });
@@ -514,7 +518,7 @@ async function u() {
     await customElements.whenDefined('pg-workspace');
 
     // File selection routing
-    events.addEventListener("file-selected", e => {
+    events.addEventListener("file-selected", /** @param {CustomEvent} e */ e => {
       if (e.detail.fromRoute) return;
       if (e.detail.source === "canvas") return;
       let filePath = e.detail.path;
@@ -593,7 +597,7 @@ async function u() {
 
   // Also keep original Explorer websocket events alive conceptually
   s("project", e => { e && (document.title = `${e.name} — Project Graph`, document.getElementById("project-name").textContent = e.name, document.documentElement.style.setProperty("--project-accent", e.color), g(e.agents)) });
-  events.addEventListener("skeleton-loaded", e => {
+  events.addEventListener("skeleton-loaded", /** @param {CustomEvent} e */ e => {
     const t = e.detail; if (!t || !skeletonMatchesProject(t, getActiveRouteProjectId())) return; state.skeleton = t; const n = new Set; for (const e of Object.values(t.n || {})) e.f && n.add(e.f); for (const e of Object.keys(t.X || {})) n.add(e); for (const [e, o] of Object.entries(t.f || {})) for (const t of o) n.add("./" === e ? t : `${e}${t}`); for (const [e, o] of Object.entries(t.a || {})) for (const t of o) n.add("./" === e ? t : `${e}${t}`); const o = document.getElementById("project-files"); o && (o.textContent = `${n.size} files`)
   });
   s("skeleton", e => { if (!e || !skeletonMatchesProject(e, getActiveRouteProjectId())) return; state.skeleton = e; state.skeletonProjectId = getActiveRouteProjectId(); emit("skeleton-loaded", e) });
@@ -609,7 +613,7 @@ async function u() {
 
 function g(e) { let t = document.getElementById("agent-badge"); if (!t) { const e = document.querySelector(".app-topbar"); if (!e) return; t = document.createElement("span"), t.id = "agent-badge", t.className = "agent-badge", e.appendChild(t) } t.textContent = e > 0 ? `● ${e} agent${1 !== e ? "s" : ""}` : "", t.hidden = !(e > 0) }
 function f() { document.querySelector("pg-quick-open") || document.body.appendChild(document.createElement("pg-quick-open")) }
-function h() { const btn = document.getElementById("follow-btn"); if (!btn) return; let active = false; btn.addEventListener("click", () => { active = !active; if (active) { btn.setAttribute("data-active", ""); btn.classList.add("active"); followController.enable(); location.hash = "follow" } else { btn.removeAttribute("data-active"); btn.classList.remove("active"); const prev = followController.getPreviousHash(); followController.disable(); if (prev && prev !== "#follow") location.hash = prev.replace(/^#/, "") } events.dispatchEvent(new CustomEvent("follow-mode-changed", { detail: { enabled: active } })) }); events.addEventListener("follow-state-changed", e => { const en = e.detail?.enabled; if (en && !active) { active = true; btn.setAttribute("data-active", ""); btn.classList.add("active") } else if (!en && active) { active = false; btn.removeAttribute("data-active"); btn.classList.remove("active") } }); window.addEventListener("hashchange", () => { const sec = (location.hash.replace("#", "").split("?")[0].split("/")[0]) || "explorer"; if (sec === "follow" && !active) { active = true; btn.setAttribute("data-active", ""); btn.classList.add("active"); followController.enable() } else if (sec !== "follow" && active) { active = false; btn.removeAttribute("data-active"); btn.classList.remove("active"); followController.disable() } }) }
+function h() { const btn = document.getElementById("follow-btn"); if (!btn) return; let active = false; btn.addEventListener("click", () => { active = !active; if (active) { btn.setAttribute("data-active", ""); btn.classList.add("active"); followController.enable(); location.hash = "follow" } else { btn.removeAttribute("data-active"); btn.classList.remove("active"); const prev = followController.getPreviousHash(); followController.disable(); if (prev && prev !== "#follow") location.hash = prev.replace(/^#/, "") } events.dispatchEvent(new CustomEvent("follow-mode-changed", { detail: { enabled: active } })) }); events.addEventListener("follow-state-changed", /** @param {CustomEvent} e */ e => { const en = e.detail?.enabled; if (en && !active) { active = true; btn.setAttribute("data-active", ""); btn.classList.add("active") } else if (!en && active) { active = false; btn.removeAttribute("data-active"); btn.classList.remove("active") } }); window.addEventListener("hashchange", () => { const sec = (location.hash.replace("#", "").split("?")[0].split("/")[0]) || "explorer"; if (sec === "follow" && !active) { active = true; btn.setAttribute("data-active", ""); btn.classList.add("active"); followController.enable() } else if (sec !== "follow" && active) { active = false; btn.removeAttribute("data-active"); btn.classList.remove("active"); followController.disable() } }) }
 function _initRibbon() { if (!document.querySelector("follow-ribbon")) document.body.appendChild(document.createElement("follow-ribbon")) }
 function _initNotifications() {
   // Follow the portal's active interface locale (set on <html lang> by the

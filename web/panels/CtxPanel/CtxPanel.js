@@ -37,7 +37,7 @@ export class CtxPanel extends Symbiote {
   initCallback() {
     this._renderContentEmpty(tPortal('text.selectFileDocumentation'));
 
-    events.addEventListener('file-selected', (event) => {
+    events.addEventListener('file-selected', /** @param {CustomEvent} event */ (event) => {
       this._handleFileSelected(event.detail);
     }, { signal: this._teardown.signal });
   }
@@ -121,7 +121,7 @@ export class CtxPanel extends Symbiote {
         return;
       }
 
-      let raw = document.createElement('code-block');
+      let raw = /** @type {import('../../../types/symbiote-ui-elements').CodeBlock} */ (document.createElement('code-block'));
       raw.className = 'pg-ctx-raw';
       this.ref.content.replaceChildren(raw);
       customElements.whenDefined('code-block').then(() => {

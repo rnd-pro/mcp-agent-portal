@@ -135,7 +135,7 @@ export class WorkflowExplorer extends Symbiote {
         md = data?.content || JSON.stringify(data, null, 2);
       }
 
-      let codeBlock = document.createElement('code-block');
+      let codeBlock = /** @type {import('../../../types/symbiote-ui-elements').CodeBlock} */ (document.createElement('code-block'));
       codeBlock.setAttribute('mode-markdown', '');
       containerElement.replaceChildren(codeBlock);
       customElements.whenDefined('code-block').then(() => {

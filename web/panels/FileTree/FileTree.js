@@ -54,20 +54,20 @@ export class FileTree extends Symbiote {
 
     let { signal } = this._teardown;
     // The app loads the skeleton of every project switch; a tree takes only its own workspace's project.
-    events.addEventListener('skeleton-loaded', (event) => {
+    events.addEventListener('skeleton-loaded', /** @param {CustomEvent} event */ (event) => {
       let projectId = getActiveRouteProjectId();
       if (!panelShowsProject(this, projectId) || !skeletonMatchesProject(event.detail, projectId)) return;
       this._renderTree(event.detail);
       this._highlightActiveFile();
     }, { signal });
 
-    events.addEventListener('skeleton-failed', (event) => {
+    events.addEventListener('skeleton-failed', /** @param {CustomEvent} event */ (event) => {
       let projectId = getActiveRouteProjectId();
       if ((event.detail.projectId || null) !== projectId || !panelShowsProject(this, projectId)) return;
       this._showSkeletonFailure(event.detail.error);
     }, { signal });
 
-    events.addEventListener('file-selected', (event) => {
+    events.addEventListener('file-selected', /** @param {CustomEvent} event */ (event) => {
       if (!panelShowsProject(this, event.detail.projectId || getActiveRouteProjectId())) return;
       if (event.detail.fromRoute || FOLLOWED_SOURCES.has(event.detail.source)) {
         frameOrTimeout(() => this._highlightFile(event.detail.path));

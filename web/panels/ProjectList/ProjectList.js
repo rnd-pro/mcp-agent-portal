@@ -9,7 +9,7 @@ export class ProjectList extends Symbiote {
   _teardown = new AbortController();
 
   initCallback() {
-    events.addEventListener("projects-updated", (evt) => {
+    events.addEventListener("projects-updated", /** @param {CustomEvent} evt */ (evt) => {
       this.$.projects = evt.detail;
       this.$.hasProjects = evt.detail.length > 0;
     }, { signal: this._teardown.signal });
