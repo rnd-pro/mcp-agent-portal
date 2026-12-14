@@ -8,6 +8,7 @@ import {
   redactText,
 } from './redaction.js';
 import { waitEndedEvent, waitEvent } from './run-waits.js';
+import { permissionDecisionEvent } from './permission-events.js';
 
 /**
  * @typedef {object} StreamState
@@ -425,6 +426,8 @@ export function applyRunEvent(msgs, taskId, data, state, context = {}) {
       permission: data.permission ?? null,
       ts,
     });
+    let decision = permissionDecisionEvent(taskId, data, msgs[index].name ?? null, context, ts);
+    if (decision) change.events.push(decision);
     change.changed = true;
     return change;
   }

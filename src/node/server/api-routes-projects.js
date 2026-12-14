@@ -5,7 +5,7 @@
  */
 import { getStateGraph } from '../state-graph.js';
 import { mergeClientChatMessages } from '../chat-events/chat-event.js';
-import { chatSettingsEvent } from '../chat-events/config-events.js';
+import { updateChatSettings } from '../chat-events/config-events.js';
 import { projectTabsFor } from '../project-tabs.js';
 import { projectTabSummary } from '../project-tab-summary.js';
 
@@ -529,11 +529,7 @@ export function createProjectRoutes(deps = {}) {
       try {
         let { id, ...updates } = await parseBody(req);
         if (!id) return json(res, { error: 'Missing id' }, 400);
-        let sg = getGraph();
-        let previous = sg.get(`chats/${id}`) || null;
-        sg.updateChat(id, updates, 'http');
-        let settingsEvent = previous ? chatSettingsEvent(previous, updates, { chatId: id }) : null;
-        if (settingsEvent) sg.appendChatEvent(id, settingsEvent);
+        updateChatSettings(getGraph(), id, updates, 'http');
         broadcastChatUpdate(id);
         json(res, { ok: true });
       } catch (err) {

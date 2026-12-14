@@ -237,4 +237,70 @@ describe('chat event view', () => {
     ]);
     assert.equal(described[0].parts[0].text, 'Source team-memory, channel append-system-prompt');
   });
+  it('shows consultation and Team Memory write rows with Portal text in every language', () => {
+    let messages = [
+      eventMessage({
+        id: 'event-20',
+        kind: 'consultation',
+        type: 'consultation',
+        source: 'agent-pool',
+        status: 'done',
+        taskId: 'task-fixture-0001',
+        summary: 'Consultation (review): verdict SUGGEST_CHANGES',
+        details: {
+          consultationTask: 'c0ffee00',
+          verdict: 'SUGGEST_CHANGES',
+          mode: 'review',
+          provider: 'claude',
+          model: 'claude-sonnet-5',
+          tier: null,
+          totalTokens: 1234,
+        },
+      }),
+      eventMessage({
+        id: 'event-21',
+        kind: 'memory',
+        type: 'team_memory_write',
+        source: 'portal',
+        status: 'unconfirmed',
+        summary: 'skills/fixture/notes.md: the write is not confirmed',
+        details: {
+          path: 'skills/fixture/notes.md',
+          tool: 'google_docs_update_doc',
+          previousRevision: '7',
+          revision: null,
+          confirmed: false,
+        },
+      }),
+    ];
+    let expected = {
+      en: ['Consultation', 'Verdict: suggests changes, mode review', 'suggests changes', 'Team Memory updated', 'skills/fixture/notes.md: the write is not confirmed', 'not confirmed'],
+      ru: ['Консультация', 'Вердикт: предложены изменения, режим проверка', 'предложены изменения', 'Командная память обновлена', 'skills/fixture/notes.md: запись не подтверждена', 'не подтверждено'],
+      es: ['Consulta', 'Veredicto: sugiere cambios, modo revisión', 'sugiere cambios', 'Memoria del equipo actualizada', 'skills/fixture/notes.md: la escritura no está confirmada', 'sin confirmar'],
+    };
+    for (let [locale, texts] of Object.entries(expected)) {
+      configureLocalization({
+        messages: PORTAL_LOCALE_MESSAGES,
+        locale,
+      });
+      let [consultation, write] = describeChatEvents(messages).map(message => message.parts[0]);
+      let verdictRow = consultation.meta.details.find(row => row.value === texts[2]);
+      assert.deepEqual([
+        consultation.title,
+        consultation.text,
+        verdictRow?.value,
+        write.title,
+        write.text,
+        write.meta.statusLabel,
+      ], texts, locale);
+      assert.equal(consultation.meta.icon, 'forum');
+      assert.equal(write.meta.icon, 'save');
+      assert.equal(consultation.meta.details.length, 7, 'task and six consultation details; the absent tier is not shown');
+      assert.deepEqual(write.meta.details.map(row => row.value).slice(0, 3), [
+        'skills/fixture/notes.md',
+        'google_docs_update_doc',
+        '7',
+      ]);
+    }
+  });
 });

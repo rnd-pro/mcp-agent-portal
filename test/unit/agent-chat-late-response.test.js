@@ -379,3 +379,91 @@ describe('AgentChat chat switch (scenario S17)', () => {
     assert.equal(workspace.last.state, 'ready');
   });
 });
+
+describe('AgentChat tool events after a chat switch (#50)', () => {
+  /** Chat one's page after a consultation answer was stored in it. */
+  function pageWithEvent(chatId) {
+    return {
+      ...page(chatId, `Hello from chat ${chatId}`, { total: 2 }),
+      end: 2,
+      messages: [
+        {
+          role: 'user',
+          text: `Hello from chat ${chatId}`,
+        },
+        {
+          role: 'event',
+          id: 'event-1',
+          key: 'consultation:fixture',
+          class: 'observed',
+          kind: 'consultation',
+          type: 'consultation',
+          source: 'agent-pool',
+          details: {
+            verdict: 'AGREE',
+          },
+        },
+      ],
+    };
+  }
+
+  let eventTypes = (panel) => panel.$.messages.filter((message) => message.role === 'event').map((message) => message.type);
+  // The panel waits 150 ms before it refreshes a chat after an update notice.
+  let settle = () => new Promise((resolve) => setTimeout(resolve, 200));
+
+  async function openChat(server, panel, chatId) {
+    let load = panel._loadChat(chatId);
+    (await server.next('meta', chatId)).answer(meta(chatId));
+    (await server.next('page', chatId)).answer(page(chatId, `Hello from chat ${chatId}`));
+    await load;
+  }
+
+  it('shows an event stored in the open chat after its update notice', async () => {
+    let server = createChatServer({ honorAbort: false });
+    globalThis.fetch = server.fetch;
+    let panel = createPanel();
+    await openChat(server, panel, 'one');
+
+    panel._handleExternalChatUpdate({ id: 'one' });
+    await settle();
+    (await server.next('meta', 'one')).answer(meta('one'));
+    (await server.next('page', 'one')).answer(pageWithEvent('one'));
+    await settle();
+
+    assert.deepEqual(eventTypes(panel), ['consultation']);
+  });
+
+  it('ignores the update notice of another chat', async () => {
+    let server = createChatServer({ honorAbort: false });
+    globalThis.fetch = server.fetch;
+    let panel = createPanel();
+    await openChat(server, panel, 'two');
+
+    panel._handleExternalChatUpdate({ id: 'one' });
+    await settle();
+
+    assert.equal(server.requests.some((request) => request.chatId === 'one'), false);
+    assert.deepEqual(texts(panel), ['Hello from chat two']);
+    assert.deepEqual(eventTypes(panel), []);
+  });
+
+  it('does not show chat one\'s event when its refresh answers after the switch to chat two', async () => {
+    let server = createChatServer({ honorAbort: false });
+    globalThis.fetch = server.fetch;
+    let panel = createPanel();
+    await openChat(server, panel, 'one');
+
+    panel._handleExternalChatUpdate({ id: 'one' });
+    await settle();
+    (await server.next('meta', 'one')).answer(meta('one'));
+    let latePage = await server.next('page', 'one');
+
+    await openChat(server, panel, 'two');
+    latePage.answer(pageWithEvent('one'));
+    await settle();
+
+    assert.deepEqual(texts(panel), ['Hello from chat two']);
+    assert.deepEqual(eventTypes(panel), []);
+    assert.equal(panel.$.chatName, 'Chat two');
+  });
+});
