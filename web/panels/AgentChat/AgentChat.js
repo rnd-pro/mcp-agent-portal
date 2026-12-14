@@ -57,7 +57,10 @@ import {
 } from '../../services/project-transaction-messages.js';
 import { getAgentChatInputState } from './input-state.js';
 import { tPortal } from '../../common/localization.js';
-import { isAbortError } from '../../common/http.js';
+import '../../common/async-feedback-locales.js';
+import { isAbortError, postJson } from '../../common/http.js';
+import { createDelegationPoller } from './delegation-poller.js';
+import { runFailureNotice } from './run-feedback.js';
 import { getLocalization } from 'symbiote-ui/locale';
 import {
   MESSAGE_STREAMING_PHASE,
@@ -167,6 +170,14 @@ export class AgentChat extends Symbiote {
   _workflowGoalSummaryText = '';
   _chatRequests = createChatRequests();
   _teardown = new AbortController();
+  // Status of the open chat's delegation board; stopped on chat switch and destroy.
+  _delegation = createDelegationPoller({
+    onTasks: (tasks) => this._updateDelegationCards(tasks),
+    onFinished: () => this._finishDelegationBoard(),
+    onBusy: (busy) => this._delegationBoard?.boardEl?.toggleAttribute('aria-busy', busy),
+    onFailure: (error) => this._showChatNotice('chat.taskStatusFailed', error),
+    onRecovered: () => this._setChatLoadState('ready'),
+  });
   init$ = {
     messages: [],
     messageItems: [],
@@ -274,12 +285,18 @@ export class AgentChat extends Symbiote {
         this._updateEmptyState();
         this._dispatchNextQueuedGoalMessage();
       },
-      onError: (_errText, detail = {}) => {
+      // A failed run or a lost connection ends the stop mode at once and shows why above the transcript.
+      onError: (errText, detail = {}) => {
         if (this._isStaleTaskEvent(detail)) return;
         this._activeTaskId = '';
         this._setSending(false, { speak: false });
         this._renderLiveStatus(null);
         this._updateEmptyState();
+        let notice = runFailureNotice(detail.reason, errText);
+        this._showChatNotice(notice.failedKey, new Error(notice.detail), { retry: notice.retry });
+      },
+      onStatus: (status) => {
+        if (status === 'connecting' && this._isSending) this._renderLiveStatus({ phase: 'thinking', thinkingStatus: tPortal('chat.connecting') });
       },
       buildSessionMetaHtml
     });
@@ -370,8 +387,7 @@ export class AgentChat extends Symbiote {
     this._voiceController.destroy();
     this._removeVoicePreview();
     this._wsClient?.dispose();
-    clearInterval(this._delegationPoller);
-    this._delegationPoller = null;
+    this._delegation.stop();
     // A destroyed panel can be connected again: it gets a fresh guard and loads its chat anew.
     this._chatRequests.dispose();
     this._chatRequests = createChatRequests();
@@ -449,6 +465,7 @@ export class AgentChat extends Symbiote {
 
     workspace.addEventListener('chat-workspace-submit', () => this._sendMessage());
     workspace.addEventListener('chat-workspace-send', () => this._handleComposerSend());
+    workspace.addEventListener('chat-workspace-stop', () => this._handleComposerSend());
     workspace.addEventListener('chat-workspace-voice-intent', (event) => this._handleWorkspaceVoiceIntent(event.detail || {}));
     workspace.addEventListener('chat-workspace-leading-intent', (event) => this._handleWorkspaceLeadingIntent(event.detail || {}));
     workspace.addEventListener('chat-workspace-footer-intent', (event) => this._handleWorkspaceFooterIntent(event.detail || {}));
@@ -456,6 +473,10 @@ export class AgentChat extends Symbiote {
     workspace.addEventListener('chat-workspace-load-older', () => this._loadOlderMessageWindow());
     workspace.addEventListener('chat-workspace-load-retry', () => this._retryChatLoad());
 
+    composer.setSendLabels?.({
+      send: tPortal('chat.send'),
+      stop: tPortal('chat.stop'),
+    });
     this._syncComposerComponent();
     this._setupVoiceControls();
     this._bindOverlayStackLayout();
@@ -618,7 +639,11 @@ export class AgentChat extends Symbiote {
         return;
       }
       let chat = dashState.chats?.find(c => c.id === targetChatId);
-      let taskId = chat?.pendingTaskId || this.$.chatParams?.pendingTaskId;
+      let taskId = chat?.pendingTaskId || this.$.chatParams?.pendingTaskId || this._activeTaskId;
+      // One cancel per run: repeated presses wait for the run to end instead of sending again.
+      let stopKey = `${targetChatId}:${taskId || ''}`;
+      if (this._stopRequested === stopKey) return;
+      this._stopRequested = stopKey;
       this._wsClient?.stop(targetChatId, taskId);
       return;
     }
@@ -1165,18 +1190,34 @@ export class AgentChat extends Symbiote {
    * @param {'idle' | 'loading' | 'refreshing' | 'ready' | 'failed'} state
    * @param {unknown} [error]
    */
-  _setChatLoadState(state, error = null) {
+  _setChatLoadState(state, error = null, { failedKey = 'chat.loadFailed', retry = true } = {}) {
     this._chatLoadPending = state === 'loading' || state === 'failed';
     // A failure without messages is the `failed` state; with the chat's messages kept it is a notice above them.
-    let failedText = error ? tPortal('chat.loadFailed') : '';
+    this._chatNoticeShown = Boolean(error);
+    let failedText = error ? tPortal(failedKey) : '';
+    let errorText = error ? /** @type {any} */ (error).message || String(error) : '';
     this._getWorkspace()?.setLoadState?.({
       state,
       failedText,
-      errorText: error ? /** @type {any} */ (error).message || String(error) : '',
-      retryText: error ? tPortal('text.retry') : '',
-      statusText: failedText,
+      errorText,
+      retryText: error && retry ? tPortal('text.retry') : '',
+      statusText: [failedText, errorText].filter(Boolean).join(' '),
     });
     this._updateEmptyState();
+  }
+
+  /**
+   * A notice above the kept transcript: a failed run, a lost connection, a failed chat creation or task status.
+   * Retry reloads the chat. The next send or chat load clears it.
+   * @param {string} failedKey
+   * @param {unknown} error Its message is the notice's detail
+   * @param {{ retry?: boolean }} [options]
+   */
+  _showChatNotice(failedKey, error, { retry = true } = {}) {
+    this._setChatLoadState('ready', error, {
+      failedKey,
+      retry: retry && Boolean(this._loadedChatId),
+    });
   }
 
   _retryChatLoad() {
@@ -1930,6 +1971,7 @@ export class AgentChat extends Symbiote {
 
   _setSending(active, { speak = true } = {}) {
     this._isSending = active;
+    if (!active) this._stopRequested = '';
     this._getComposer()?.setSending?.(active);
     this._renderMessages();
     if (!active && speak) this._speakPendingAgentResponse();
@@ -2485,12 +2527,15 @@ export class AgentChat extends Symbiote {
     let overridePrompt = String(promptOverride || '').trim();
     let prompt = overridePrompt || this.$.inputVal.trim();
     if (!prompt) return;
+    // A second Enter while the new chat is being created would create a second chat.
+    if (this._creatingChat) return;
     let sendParams = this._getChatSendParams();
     let persistedParams = this._getPersistedChatParams(sendParams);
     let requestChatTitle = !chatId;
 
     // Auto-create chat on first message (quick-start flow)
     if (!chatId) {
+      this._creatingChat = true;
       try {
         let adapter = this.$.chatAdapter || 'pool';
         let routeParams = parseQuery(getRoute().query || '');
@@ -2499,12 +2544,7 @@ export class AgentChat extends Symbiote {
         let name = project?.name ? `${project.name} — Chat` : tPortal('text.newChat');
         // Include current chatParams (provider, model, etc.) in the new chat
         let createPayload = { ...persistedParams, adapter, projectId, name };
-        let res = await fetch('/api/chats', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(createPayload),
-        });
-        let data = await res.json();
+        let data = await postJson('/api/chats', createPayload);
         if (data.ok) {
           chatId = data.id;
           this._pendingAgentTitleChatId = chatId;
@@ -2514,10 +2554,14 @@ export class AgentChat extends Symbiote {
           updateParams({ chat: chatId });
           dashEmit('active-chat-changed', { id: chatId });
         } else {
+          this._showChatNotice('chat.createFailed', new Error(data.error || tPortal('chat.runFailedDetail')), { retry: false });
           return;
         }
-      } catch {
+      } catch (err) {
+        this._showChatNotice('chat.createFailed', err, { retry: false });
         return;
+      } finally {
+        this._creatingChat = false;
       }
     }
 
@@ -2558,16 +2602,13 @@ export class AgentChat extends Symbiote {
       this._getComposer()?.setValue?.('');
       this._getComposer()?.resetInputHeight?.();
     }
+    // A notice of the previous run goes with the new message.
+    if (this._chatNoticeShown && this._chatRequests.isOpen(chatId)) this._setChatLoadState('ready');
     this._setSending(true);
 
-    // Persist
-    await fetch('/api/chats/message', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ chatId, role: 'user', text: prompt }),
-    });
-
     try {
+      // Persist: a failure here ends the stop mode below instead of leaving it on.
+      await postJson('/api/chats/message', { chatId, role: 'user', text: prompt });
       let adapter = this.$.chatAdapter || 'pool';
       let reply = '';
       let structuredEvents = null;
@@ -2657,7 +2698,8 @@ export class AgentChat extends Symbiote {
       }
     } catch (err) {
       if (this._chatRequests.isOpen(chatId)) {
-        this._appendVisibleMessages([{ role: 'system', text: tPortal('text.errorWithMessage', { message: err.message }) }]);
+        let notice = runFailureNotice(err?.reason, err?.message);
+        this._showChatNotice(notice.failedKey, new Error(notice.detail), { retry: notice.retry });
       }
     }
     if (this._sendRunId === sendRunId) {
@@ -2858,8 +2900,8 @@ export class AgentChat extends Symbiote {
       this.$.messageWindow = null;
       this.$.messages = [];
     }
-    clearInterval(this._delegationPoller);
-    this._delegationPoller = null;
+    this._delegation.stop();
+    this._delegationBoard = null;
     // Clean up any active voice recording
     this._removeVoicePreview();
     this._audioRecorder.cancel();
@@ -2944,56 +2986,41 @@ export class AgentChat extends Symbiote {
    * @param {HTMLElement} boardEl
    */
   _startDelegationPolling(taskIds, boardEl) {
-    if (this._delegationPoller) clearInterval(this._delegationPoller);
+    let key = taskIds.join(',');
+    this._delegationBoard = { key, taskIds, boardEl };
+    // A render during the run hands over the new board element; the running poll goes on.
+    if (this._delegation.running && this._delegationKey === key) return;
+    this._delegationKey = key;
+    this._delegation.start(taskIds);
+  }
 
-    let allDone = new Set();
+  /** @param {Record<string, object>} tasks */
+  _updateDelegationCards(tasks) {
+    let board = this._delegationBoard;
+    if (!board) return;
+    for (let [taskId, task] of Object.entries(tasks)) {
+      let item = /** @type {any} */ (task);
+      this._getTranscript()?.updateStatusCard?.(taskId, {
+        status: item.status || 'running',
+        startedAt: item.startedAt,
+        updatedAt: item.updatedAt,
+        linkId: item.chatId || '',
+        title: item.chatName || '',
+      }, { board: board.boardEl });
+    }
+  }
 
-    this._delegationPoller = setInterval(async () => {
-      try {
-        let res = await fetch('/api/state/tasks', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ taskIds })
-        });
-        let data = await res.json();
-        if (!data || !data.tasks) return;
-
-        for (let taskId of taskIds) {
-          let task = data.tasks[taskId];
-          if (!task) continue;
-
-          let status = task.status || 'running';
-          let isDone = status === 'done' || status === 'error' || status === 'cancelled' || status === 'lost';
-
-          this._getTranscript()?.updateStatusCard?.(taskId, {
-            status,
-            startedAt: task.startedAt,
-            updatedAt: task.updatedAt,
-            linkId: task.chatId || '',
-            title: task.chatName || '',
-          }, { board: boardEl });
-
-          if (isDone) allDone.add(taskId);
-        }
-
-        // Stop polling when all tasks are done
-        if (allDone.size === taskIds.length) {
-          clearInterval(this._delegationPoller);
-          this._delegationPoller = null;
-          // The board's cards already show the final states; the stored message stops claiming a stream.
-          let boardKey = taskIds.join(',');
-          this._setMessagesWithoutRender((this.$.messages || []).map((msg) => {
-            if (msg?.role !== 'board' || !msg.streaming || msg.taskIds?.join(',') !== boardKey) return msg;
-            return {
-              ...msg,
-              streaming: false,
-            };
-          }));
-        }
-      } catch (err) {
-        console.warn('[AgentChat] Delegation poll error:', err.message);
-      }
-    }, 3000); // Poll every 3s — status-only, lightweight
+  // The board's cards show the final states; the stored message stops claiming a stream.
+  _finishDelegationBoard() {
+    let boardKey = this._delegationBoard?.key;
+    if (!boardKey) return;
+    this._setMessagesWithoutRender((this.$.messages || []).map((msg) => {
+      if (msg?.role !== 'board' || !msg.streaming || msg.taskIds?.join(',') !== boardKey) return msg;
+      return {
+        ...msg,
+        streaming: false,
+      };
+    }));
   }
 }
 

@@ -453,7 +453,7 @@ describe('agent chat input state', () => {
     assert.match(source, /_setSending\(active, \{ speak = true \} = \{\}\)/);
     assert.match(source, /if \(!active && speak\) this\._speakPendingAgentResponse\(\);/);
     assert.match(source, /this\._setSending\(false, \{ speak: false \}\);/);
-    assert.match(source, /onError: \(_errText, detail = \{\}\) => \{[\s\S]*this\._setSending\(false, \{ speak: false \}\);/);
+    assert.match(source, /onError: \(errText, detail = \{\}\) => \{[\s\S]*this\._setSending\(false, \{ speak: false \}\);/);
     assert.doesNotMatch(source, /sub\('messages'[\s\S]{0,240}_speakPendingAgentResponse\(\)/);
     assert.match(source, /_snapshotVoiceResponseBaseline\(\)/);
     assert.match(source, /this\._snapshotVoiceResponseBaseline\(\);\s+this\._appendVisibleMessages\(\[\{ role: 'user', text: prompt \}\], \{ persisted: true \}\);/);
