@@ -165,6 +165,7 @@ export function createInspectorControls(host) {
   let previewBtn = element('button', 'wci-decision-btn', tPortal('controls.preview'));
   let applyBtn = element('button', 'wci-decision-btn wci-decision-send', tPortal('controls.apply'));
   let status = element('div', 'wci-decision-status');
+  status.setAttribute('role', 'status');
   previewBtn.type = 'button';
   applyBtn.type = 'button';
   buttons.append(previewBtn, applyBtn);
@@ -260,49 +261,78 @@ export function createInspectorControls(host) {
     })));
   }
 
+  function clearList() {
+    state.list = null;
+    actions.replaceChildren();
+    unavailable.hidden = true;
+    renderRows(reasons, []);
+  }
+
+  // Answers for a card no longer shown are dropped; the controls show the card selected now.
   async function refresh() {
-    let list = await fetchCardControls(state.cardId);
-    if (list.cardId === state.cardId) renderList(list);
+    let cardId = state.cardId;
+    let list = await fetchCardControls(cardId);
+    if (cardId !== state.cardId || list.cardId !== state.cardId) return false;
+    renderList(list);
+    return true;
+  }
+
+  function busy(button, value) {
+    button.disabled = value;
+    if (value) {
+      button.setAttribute('aria-busy', 'true');
+    } else {
+      button.removeAttribute('aria-busy');
+    }
   }
 
   previewBtn.addEventListener('click', async () => {
+    let { cardId, action } = state;
+    busy(previewBtn, true);
     applyBtn.disabled = true;
     try {
       let preview = await previewCardControl({
-        cardId: state.cardId,
-        action: state.action,
+        cardId,
+        action,
         params: state.readParams(),
       });
+      if (cardId !== state.cardId || action !== state.action) return;
       state.preview = preview;
       renderRows(previewFacts, controlPreviewRows(preview));
       applyBtn.disabled = !preview.available;
       setStatus('');
     } catch (error) {
+      if (cardId !== state.cardId || action !== state.action) return;
       setStatus(error?.message || String(error), 'error');
+    } finally {
+      busy(previewBtn, false);
     }
   });
 
   applyBtn.addEventListener('click', async () => {
-    applyBtn.disabled = true;
+    let cardId = state.cardId;
+    busy(applyBtn, true);
     previewBtn.disabled = true;
     setStatus(tPortal('controls.applying'), 'warning');
     try {
       let result = await applyCardControl({
-        cardId: state.cardId,
+        cardId,
         action: state.action,
         commandId: globalThis.crypto.randomUUID(),
         expectedVersion: state.list?.version,
         params: state.readParams(),
         reason: state.readReason(),
       });
+      if (cardId !== state.cardId) return;
       let message = tPortal(`controls.status.${result.status}`);
       let current = result.current ? tPortal('controls.current', { version: result.current.version, column: result.current.columnId }) : '';
       setStatus([message, result.reason && result.status !== result.reason ? reasonText(result.reason, result.detail) : '', current].filter(Boolean).join(' · '), result.ok ? 'ok' : 'error');
       resetForm();
       await refresh();
     } catch (error) {
-      setStatus(error?.message || String(error), 'error');
+      if (cardId === state.cardId) setStatus(error?.message || String(error), 'error');
     } finally {
+      applyBtn.removeAttribute('aria-busy');
       previewBtn.disabled = false;
     }
   });
@@ -319,10 +349,18 @@ export function createInspectorControls(host) {
     state.cardId = cardId;
     state.version = version;
     if (!sameCard) {
+      // The previous card's actions go at once, so none of them can be pressed for this card.
       resetForm();
-      setStatus('');
+      clearList();
+      setStatus(tPortal('controls.loading'));
     }
-    refresh().catch(error => setStatus(error?.message || String(error), 'error'));
+    refresh()
+      .then((shown) => {
+        if (shown && !sameCard && status.textContent === tPortal('controls.loading')) setStatus('');
+      })
+      .catch((error) => {
+        if (cardId === state.cardId) setStatus(error?.message || String(error), 'error');
+      });
   }
 
   resetForm();

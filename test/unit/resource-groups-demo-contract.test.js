@@ -99,14 +99,15 @@ describe('resource groups demo contract', () => {
     assert.equal(source.includes('confirm('), false, 'GroupManager must not call browser-native confirmation APIs');
     assert.ok(!source.includes('gm-column-save'), 'GroupManager must not render a per-column manual save action');
     assert.ok(source.includes('el.onchange = async'), 'GroupManager config fields must autosave on change');
-    assert.ok(source.includes("await this._saveGroup(group, `${group.name} saved`)"), 'GroupManager autosave edits must persist through create_group');
+    assert.ok(source.includes('await this._commitEdit([group]'), 'GroupManager autosave edits must be saved as an edit of their group');
+    assert.ok(source.includes("this._mcpCall('create_group', payload)"), 'GroupManager autosave edits must persist through create_group');
     assert.ok(source.includes('gm-agent-edit'), 'GroupManager must expose direct agent markdown editing');
     assert.ok(source.includes('_openAgentMarkdown'), 'GroupManager must route agent edit actions to the markdown editor');
     assert.ok(source.includes('buildHash(\'skills\''), 'GroupManager agent edit actions must target the Skills section');
     assert.ok(source.includes('path: `.agent-portal/agents/${agentSlug}.md`'), 'GroupManager must link agents to their markdown source');
     assert.ok(source.includes('/api/agents/resource-group'), 'GroupManager must persist agent group assignments');
     assert.ok(source.includes('/api/agents?ts=${Date.now()}'), 'GroupManager must cache-bust agent routing assignments');
-    assert.ok(source.includes("{ cache: 'no-store' }"), 'GroupManager must not cache agent routing assignments');
+    assert.ok(source.includes("cache: 'no-store'"), 'GroupManager must not cache agent routing assignments');
     assert.equal(source.includes('group.agents'), false, 'GroupManager must not read legacy group agent ownership');
     assert.equal(source.includes('data-legacy'), false, 'GroupManager must not render legacy agent cards');
     assert.equal(source.includes('fallback_profiles'), false, 'GroupManager must not persist legacy fallback_profiles');

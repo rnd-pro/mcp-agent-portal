@@ -30,7 +30,7 @@ import {
 import { fetchAgentCatalog, agentCatalogSnapshot } from '../../services/agent-catalog.js';
 import template from './WorkflowBoard.tpl.js';
 import cssLocal from './WorkflowBoard.css.js';
-import { boardWorkspace, selectionEvents, selectionScope, setWorkflowBoardSelection } from './workflow-board-selection.js';
+import { boardWorkspace, selectionEvents, selectionScope, setWorkflowBoardSelection, workspaceIdOf } from './workflow-board-selection.js';
 import { boardLoadChips, boardQuotaChip } from './workflow-card-overview.js';
 import { watchTrackerQueue } from './workflow-board-tracker.js';
 import { openChat } from '../../common/open-chat.js';
@@ -52,6 +52,7 @@ import {
   workflowBoardRenderScopeKey,
 } from './workflow-board-render-context.js';
 import { decideWorkflowBoardRealtimeRefresh } from './workflow-board-realtime.js';
+import { createLatest, loadInto, scopeKey } from '../../common/request-scope.js';
 
 const DEFAULT_SCOPE = 'home';
 const BOARD_VIEWS = new Set(['kanban', 'graph']);
@@ -65,6 +66,12 @@ const COLUMN_ACTIONS = ['classify', 'scope', 'orchestrate', 'execute', 'audit', 
 const COLUMN_MODES = ['manual', 'gated', 'auto'];
 const COLUMN_APPROVAL_MODES = ['', 'plan', 'auto_edit', 'yolo'];
 const RESUMABLE_BOARD_MODES = new Set(['paused', 'draining', 'stopped', 'maintenance', 'recovery_only']);
+const BOARD_CONTROL_BUTTONS = {
+  pause: 'pauseBoardBtn',
+  resume: 'resumeBoardBtn',
+  drain: 'drainBoardBtn',
+  stop: 'stopBoardBtn',
+};
 const BOARD_MODE_VARIANTS = {
   autonomous: 'success',
   armed: 'warning',
@@ -190,6 +197,31 @@ function cardHasActiveRun(card = {}) {
   return isCardActive(card);
 }
 
+/**
+ * The load scope of a board: its project, its workspace tab and the filters that pick its cards.
+ * @param {{ scope: string, projectId: string, boardId: string, mode: string, goalId: string, chatId: string }} filters
+ * @param {string} [workspaceId]
+ * @returns {import('../../common/request-scope.js').RequestScope}
+ */
+function boardRequestScope(filters, workspaceId = '') {
+  return {
+    project: filters.projectId || 'global',
+    tab: workspaceId || 'standalone',
+    panel: 'workflow-board',
+    operation: `board:${JSON.stringify([
+      filters.scope,
+      filters.boardId,
+      filters.mode,
+      filters.goalId,
+      filters.chatId,
+    ])}`,
+  };
+}
+
+function errorMessage(error) {
+  return error?.message || String(error);
+}
+
 function eventDetail(board, card, extra = {}) {
   return {
     board,
@@ -214,9 +246,13 @@ export class WorkflowBoard extends Symbiote {
   #board = null;
   #selectedCardId = '';
   #activeView = 'kanban';
-  #abortController = null;
+  #loads = createLatest();
+  #latestLoad = null;
+  // The scope key of the board on screen; a status projection or a failed refresh is matched against it.
+  #boardKey = '';
+  // Cards with an action request in flight: busy on the board, their actions disabled.
+  #pendingCardIds = new Set();
   #applyingAttributes = false;
-  #lastLoadKey = '';
   #routeSyncHandler = null;
   #stopTrackerWatch = null;
   #fallbackRefreshTimer = null;
@@ -279,6 +315,8 @@ export class WorkflowBoard extends Symbiote {
     this.ref.graphViewBtn.onclick = () => this.setView('graph');
     this.ref.graphFitBtn.onclick = () => this.#fitGraph();
     this.#syncViewControls();
+    this.ref.region.setAttribute('retry-text', tPortal('text.retry'));
+    this.ref.region.addEventListener('async-state-retry', () => this.loadBoard({ reason: 'retry' }));
     this.#routeSyncHandler = () => this.loadBoard({ reason: 'route-change' });
     globalThis.addEventListener?.('hashchange', this.#routeSyncHandler);
     this.#focusSyncHandler = () => this.loadBoard({ silent: true, reason: 'focus-sync' });
@@ -301,8 +339,7 @@ export class WorkflowBoard extends Symbiote {
     this.#stopTrackerWatch = null;
     selectionEvents.removeEventListener('workflow-card-select-request', this.#selectRequestHandler);
     dashEvents.removeEventListener('projects-history-updated', this.#projectNamesHandler);
-    this.#abortController?.abort();
-    this.#abortController = null;
+    this.#loads.dispose();
     this.#statusAbortController?.abort();
     this.#statusAbortController = null;
     if (this.#routeSyncHandler) {
@@ -347,7 +384,10 @@ export class WorkflowBoard extends Symbiote {
   }
 
   setBoardData(payload = {}) {
-    this.#board = normalizeWorkflowBoardPayload(payload, this.#scopeState());
+    let filters = this.#scopeState();
+    this.#board = normalizeWorkflowBoardPayload(payload, filters);
+    this.#boardKey = scopeKey(boardRequestScope(filters, workspaceIdOf(this)));
+    this.ref.region.setAttribute('state', 'ready');
     this.#invalidateRenderContext();
     this.#ensureSelection();
     this.#render();
@@ -382,46 +422,79 @@ export class WorkflowBoard extends Symbiote {
   }
 
   async loadBoard(options = {}) {
-    let filters = this.#scopeState();
-    let loadKey = JSON.stringify(filters);
-    this.#lastLoadKey = loadKey;
-    this.#abortController?.abort();
-    this.#abortController = new AbortController();
-    if (!options.silent) this.#setBanner('running', tPortal('workflow.banner.loading'));
+    let result = await this.#load(options);
+    return result.status === 'stale' || result.status === 'failed' ? null : result.data;
+  }
 
-    try {
+  #load(options = {}) {
+    this.#latestLoad = this.#loadScope(options);
+    return this.#latestLoad;
+  }
+
+  // A load superseded by a newer one (a realtime refresh right after an action) waits for the newest,
+  // so an action reports what the board shows now.
+  async #settledLoad(options = {}) {
+    let load = this.#load(options);
+    let result = await load;
+    while (result.status === 'stale' && this.#latestLoad !== load) {
+      load = this.#latestLoad;
+      result = await load;
+    }
+    return result;
+  }
+
+  // Another scope clears the board before its first answer, so one project's cards never show under
+  // another; a refresh of the same scope keeps the cards on screen and a failed refresh keeps them too.
+  async #loadScope(options = {}) {
+    let filters = this.#scopeState();
+    let scope = boardRequestScope(filters, workspaceIdOf(this));
+    let key = scopeKey(scope);
+    this.#statusAbortController?.abort();
+    let region = this.ref.region;
+    region.setAttribute('failed-text', tPortal(key === this.#boardKey ? 'workflow.refreshFailed' : 'workflow.error.unavailable'));
+    let result = await loadInto(region, this.#loads, scope, async ({ signal }) => {
       let [board] = await Promise.all([
-        fetchWorkflowBoard(filters, { signal: this.#abortController.signal }),
+        fetchWorkflowBoard(filters, { signal }),
         // Agent identity (declared icon/color) rides along so chips render identity on first paint.
         fetchAgentCatalog().catch(() => null),
       ]);
-      if (loadKey !== this.#lastLoadKey) return null;
-      this.#board = board;
-      this.#invalidateRenderContext();
-      this.#applyRouteCard();
-      this.#ensureSelection();
-      this.#clearBanner();
-      this.#render();
-      this.#publishSelection(options.reason || 'load');
-      this.#dispatch('workflow-board-loaded', {
-        ...eventDetail(this.#board, this.#selectedCard()),
-        reason: options.reason || 'load',
-      });
       return board;
-    } catch (error) {
-      if (error?.name === 'AbortError') return null;
-      this.#setBanner('error', error?.message || String(error));
-      if (!this.#board) {
-        this.#selectedCardId = '';
-        this.#renderError(error);
-      }
+    }, {
+      clear: () => this.#clearForScope(filters),
+      apply: (board) => {
+        this.#board = board;
+        this.#boardKey = key;
+        this.#invalidateRenderContext();
+        this.#applyRouteCard();
+        this.#ensureSelection();
+        this.#render();
+        this.#publishSelection(options.reason || 'load');
+        this.#dispatch('workflow-board-loaded', {
+          ...eventDetail(this.#board, this.#selectedCard()),
+          reason: options.reason || 'load',
+        });
+      },
+      describeError: errorMessage,
+    });
+    if (result.status === 'failed') {
       this.#dispatch('workflow-board-error', {
-        error,
-        message: error?.message || String(error),
+        error: result.error,
+        message: errorMessage(result.error),
         filters,
       });
-      return null;
     }
+    return result;
+  }
+
+  #clearForScope(filters) {
+    this.#board = null;
+    this.#boardKey = '';
+    this.#selectedCardId = '';
+    this.#invalidateRenderContext();
+    this.#renderEmptyShell();
+    this.$.scopeLabel = filters.projectId
+      ? tPortal('workflow.scope.project', { projectId: projectName(filters.projectId) })
+      : tPortal('workflow.scope.home');
   }
 
   #subscribeRealtime() {
@@ -475,12 +548,17 @@ export class WorkflowBoard extends Symbiote {
       includeRuntime: true,
       eventLimit: 1,
     };
+    let boardKey = scopeKey(boardRequestScope(filters, workspaceIdOf(this)));
+    if (boardKey !== this.#boardKey) return this.loadBoard({ silent: true, reason: options.reason || 'status-sync' });
     this.#statusAbortController?.abort();
-    this.#statusAbortController = new AbortController();
+    let controller = new AbortController();
+    this.#statusAbortController = controller;
     try {
       let projection = await fetchWorkflowBoardProjection(filters, {
-        signal: this.#statusAbortController.signal,
+        signal: controller.signal,
       });
+      // A projection of another scope, or one a newer load superseded, never merges into this board.
+      if (controller.signal.aborted || boardKey !== this.#boardKey) return null;
       this.#applyStatusProjection(projection);
       this.#renderStatusReadout();
       this.#dispatch('workflow-board-status-loaded', {
@@ -550,103 +628,110 @@ export class WorkflowBoard extends Symbiote {
     });
     if (event.defaultPrevented) return null;
 
-    this.#setBanner('running', tPortal('workflow.banner.requestingTransition', {
-      column: this.#columnTitle(toColumnId),
-    }));
-    try {
-      let result = await requestWorkflowTransition(detail);
-      this.#dispatch('workflow-board-transition-result', {
-        ...detail,
-        result,
-      });
-      await this.loadBoard({ silent: true, reason: 'transition-result' });
-      this.#setBanner('success', tPortal('workflow.banner.transitionRequested', { title: card.title }));
-      return result;
-    } catch (error) {
-      this.#setBanner('error', error?.message || String(error));
-      this.#dispatch('workflow-board-transition-error', {
-        ...detail,
-        error,
-        message: error?.message || String(error),
-      });
-      return null;
-    }
+    return this.#withBusyCard(card, async () => {
+      this.#setBanner('running', tPortal('workflow.banner.requestingTransition', {
+        column: this.#columnTitle(toColumnId),
+      }));
+      try {
+        let result = await requestWorkflowTransition(detail);
+        this.#dispatch('workflow-board-transition-result', {
+          ...detail,
+          result,
+        });
+        await this.#reportAfterReload('transition-result', tPortal('workflow.banner.transitionRequested', { title: card.title }));
+        return result;
+      } catch (error) {
+        this.#setBanner('error', errorMessage(error));
+        this.#dispatch('workflow-board-transition-error', {
+          ...detail,
+          error,
+          message: errorMessage(error),
+        });
+        return null;
+      }
+    });
   }
 
   async orchestrateCard(options = {}) {
     let card = this.#cardById(options.cardId || this.#selectedCardId);
     if (!this.#board || !card) return null;
-    this.#setBanner('running', tPortal('workflow.banner.requestingOrchestration', { title: card.title }));
-    try {
-      let payload = await orchestrateWorkflowCard({
-        boardId: this.#board.boardId,
-        cardId: card.id,
-        actor: 'human',
-        mode: 'manual',
-        reason: 'Requested from workflow board.',
-        expectedVersion: card.version,
-      });
-      await this.loadBoard({ silent: true, reason: 'orchestrate-result' });
-      this.#setBanner('success', payload?.result?.sideEffects?.length
-        ? tPortal('workflow.banner.orchestrationRequested', { title: card.title })
-        : tPortal('workflow.banner.runRecorded', { title: card.title }));
-      return payload;
-    } catch (error) {
-      this.#setBanner('error', error?.message || String(error));
-      return null;
-    }
+    let boardId = this.#board.boardId;
+    return this.#withBusyCard(card, async () => {
+      this.#setBanner('running', tPortal('workflow.banner.requestingOrchestration', { title: card.title }));
+      try {
+        let payload = await orchestrateWorkflowCard({
+          boardId,
+          cardId: card.id,
+          actor: 'human',
+          mode: 'manual',
+          reason: 'Requested from workflow board.',
+          expectedVersion: card.version,
+        });
+        await this.#reportAfterReload('orchestrate-result', payload?.result?.sideEffects?.length
+          ? tPortal('workflow.banner.orchestrationRequested', { title: card.title })
+          : tPortal('workflow.banner.runRecorded', { title: card.title }));
+        return payload;
+      } catch (error) {
+        this.#setBanner('error', errorMessage(error));
+        return null;
+      }
+    });
   }
 
   async controlCard(action, options = {}) {
     let card = this.#cardById(options.cardId || this.#selectedCardId);
     if (!this.#board || !card || !action) return null;
-    this.#setBanner('running', tPortal('workflow.banner.controlRequested', {
-      action: tEnum(action),
-      title: card.title,
-    }));
-    try {
-      let payload = await controlWorkflowCard({
-        boardId: this.#board.boardId,
-        cardId: card.id,
-        action,
-        actor: 'human',
-        reason: `${formatLabel(action)} from workflow board.`,
-        expectedVersion: card.version,
-      });
-      await this.loadBoard({ silent: true, reason: 'control-result' });
-      this.#setBanner('success', tPortal('workflow.banner.controlApplied', {
+    let boardId = this.#board.boardId;
+    return this.#withBusyCard(card, async () => {
+      this.#setBanner('running', tPortal('workflow.banner.controlRequested', {
         action: tEnum(action),
         title: card.title,
       }));
-      return payload;
-    } catch (error) {
-      this.#setBanner('error', error?.message || String(error));
-      return null;
-    }
+      try {
+        let payload = await controlWorkflowCard({
+          boardId,
+          cardId: card.id,
+          action,
+          actor: 'human',
+          reason: `${formatLabel(action)} from workflow board.`,
+          expectedVersion: card.version,
+        });
+        await this.#reportAfterReload('control-result', tPortal('workflow.banner.controlApplied', {
+          action: tEnum(action),
+          title: card.title,
+        }));
+        return payload;
+      } catch (error) {
+        this.#setBanner('error', errorMessage(error));
+        return null;
+      }
+    });
   }
 
   async deleteCard(options = {}) {
     let card = this.#cardById(options.cardId || this.#selectedCardId);
-    if (!this.#board || !card) return null;
+    if (!this.#board || !card || this.#pendingCardIds.has(card.id)) return null;
     let confirmed = globalThis.confirm?.(tPortal('workflow.confirm.delete', { title: card.title })) ?? true;
     if (!confirmed) return null;
-    this.#setBanner('running', tPortal('workflow.banner.deleting', { title: card.title }));
-    try {
-      let payload = await deleteWorkflowCard({
-        boardId: this.#board.boardId,
-        cardId: card.id,
-        actor: 'human',
-        reason: 'Deleted from workflow board.',
-        expectedVersion: card.version,
-      });
-      if (this.#selectedCardId === card.id) this.#selectedCardId = '';
-      await this.loadBoard({ silent: true, reason: 'delete-result' });
-      this.#setBanner('success', tPortal('workflow.banner.deleted', { title: card.title }));
-      return payload;
-    } catch (error) {
-      this.#setBanner('error', error?.message || String(error));
-      return null;
-    }
+    let boardId = this.#board.boardId;
+    return this.#withBusyCard(card, async () => {
+      this.#setBanner('running', tPortal('workflow.banner.deleting', { title: card.title }));
+      try {
+        let payload = await deleteWorkflowCard({
+          boardId,
+          cardId: card.id,
+          actor: 'human',
+          reason: 'Deleted from workflow board.',
+          expectedVersion: card.version,
+        });
+        if (this.#selectedCardId === card.id) this.#selectedCardId = '';
+        await this.#reportAfterReload('delete-result', tPortal('workflow.banner.deleted', { title: card.title }));
+        return payload;
+      } catch (error) {
+        this.#setBanner('error', errorMessage(error));
+        return null;
+      }
+    });
   }
 
   async saveColumnSettings(columnId = '') {
@@ -668,23 +753,26 @@ export class WorkflowBoard extends Symbiote {
       agents,
       ...(Number.isFinite(parallelValue) && parallelValue > 0 ? { parallelLimit: Math.floor(parallelValue) } : {}),
     };
-    this.#setBanner('running', tPortal('workflow.banner.savingColumn', { column: column.title }));
-    try {
-      let payload = await updateWorkflowColumn({
-        boardId: this.#board.boardId,
-        columnId: column.id,
-        patch: { automation },
-        actor: 'human',
-        reason: 'Updated from workflow board column settings.',
-        expectedVersion: this.#board.version,
-      });
-      await this.loadBoard({ silent: true, reason: 'column-settings-save' });
-      this.#setBanner('success', tPortal('workflow.banner.columnSaved', { column: column.title }));
-      return payload;
-    } catch (error) {
-      this.#setBanner('error', error?.message || String(error));
-      return null;
-    }
+    let board = this.#board;
+    let button = form.closest('details')?.querySelector('[data-column-settings-save]');
+    return this.#withBusyControl(button, async () => {
+      this.#setBanner('running', tPortal('workflow.banner.savingColumn', { column: column.title }));
+      try {
+        let payload = await updateWorkflowColumn({
+          boardId: board.boardId,
+          columnId: column.id,
+          patch: { automation },
+          actor: 'human',
+          reason: 'Updated from workflow board column settings.',
+          expectedVersion: board.version,
+        });
+        await this.#reportAfterReload('column-settings-save', tPortal('workflow.banner.columnSaved', { column: column.title }));
+        return payload;
+      } catch (error) {
+        this.#setBanner('error', errorMessage(error));
+        return null;
+      }
+    });
   }
 
   async saveBoardSettings() {
@@ -701,86 +789,134 @@ export class WorkflowBoard extends Symbiote {
       fallbackAgents: agents,
       ...(Number.isFinite(parallelValue) && parallelValue > 0 ? { globalParallelLimit: Math.floor(parallelValue) } : {}),
     };
-    this.#setBanner('running', tPortal('workflow.banner.savingBoard'));
-    try {
-      let payload = await updateWorkflowBoardAutomation({
-        boardId: this.#board.boardId,
-        mode: this.ref.boardModeSelect.value,
-        patch: { automation },
-        actor: 'human',
-        reason: 'Updated from workflow board automation panel.',
-        expectedVersion: this.#board.version,
-      });
-      this.ref.boardSettings.open = false;
-      await this.loadBoard({ silent: true, reason: 'board-settings-save' });
-      this.#setBanner('success', tPortal('workflow.banner.boardSaved'));
-      return payload;
-    } catch (error) {
-      this.#setBanner('error', error?.message || String(error));
-      return null;
-    }
+    let board = this.#board;
+    let mode = this.ref.boardModeSelect.value;
+    return this.#withBusyControl(this.ref.saveBoardSettingsBtn, async () => {
+      this.#setBanner('running', tPortal('workflow.banner.savingBoard'));
+      try {
+        let payload = await updateWorkflowBoardAutomation({
+          boardId: board.boardId,
+          mode,
+          patch: { automation },
+          actor: 'human',
+          reason: 'Updated from workflow board automation panel.',
+          expectedVersion: board.version,
+        });
+        this.ref.boardSettings.open = false;
+        await this.#reportAfterReload('board-settings-save', tPortal('workflow.banner.boardSaved'));
+        return payload;
+      } catch (error) {
+        this.#setBanner('error', errorMessage(error));
+        return null;
+      }
+    });
   }
 
   async controlBoard(action = '') {
     if (!this.#board || !action) return null;
+    let button = this.ref[BOARD_CONTROL_BUTTONS[action]];
+    if (button?.loading) return null;
     if (action === 'stop') {
       let confirmed = globalThis.confirm?.(tPortal('workflow.confirm.stopBoard')) ?? true;
       if (!confirmed) return null;
     }
     let filters = this.#scopeState();
-    this.#setBanner('running', tPortal('workflow.banner.boardControl', { action: tEnum(action) }));
-    try {
-      let payload = await controlWorkflowBoard({
-        boardId: this.#board.boardId,
-        projectId: filters.projectId,
-        action,
-        actor: 'human',
-        reason: `${formatLabel(action)} from workflow board automation panel.`,
-      });
-      await this.loadBoard({ silent: true, reason: 'board-control' });
-      this.#setBanner('success', tPortal('workflow.banner.boardControlApplied', { action: tEnum(action) }));
-      return payload;
-    } catch (error) {
-      this.#setBanner('error', error?.message || String(error));
-      return null;
-    }
+    let boardId = this.#board.boardId;
+    return this.#withBusyControl(button, async () => {
+      this.#setBanner('running', tPortal('workflow.banner.boardControl', { action: tEnum(action) }));
+      try {
+        let payload = await controlWorkflowBoard({
+          boardId,
+          projectId: filters.projectId,
+          action,
+          actor: 'human',
+          reason: `${formatLabel(action)} from workflow board automation panel.`,
+        });
+        await this.#reportAfterReload('board-control', tPortal('workflow.banner.boardControlApplied', { action: tEnum(action) }));
+        return payload;
+      } catch (error) {
+        this.#setBanner('error', errorMessage(error));
+        return null;
+      }
+    });
   }
 
   async reconcileRecovery() {
     let filters = this.#scopeState();
-    this.#setBanner('running', tPortal('workflow.banner.reconciling'));
-    try {
-      let payload = await reconcileWorkflowRecovery({
-        boardId: filters.boardId || this.#board?.boardId,
-        projectId: filters.projectId,
-        actor: 'human',
-      });
-      await this.loadBoard({ silent: true, reason: 'recovery-reconcile' });
-      let count = payload?.reconciled?.length ?? 0;
-      this.#setBanner('success', tPortal('workflow.banner.reconciled', { count }));
-      return payload;
-    } catch (error) {
-      this.#setBanner('error', error?.message || String(error));
-      return null;
-    }
+    let boardId = filters.boardId || this.#board?.boardId;
+    return this.#withBusyControl(this.ref.reconcileBtn, async () => {
+      this.#setBanner('running', tPortal('workflow.banner.reconciling'));
+      try {
+        let payload = await reconcileWorkflowRecovery({
+          boardId,
+          projectId: filters.projectId,
+          actor: 'human',
+        });
+        let count = payload?.reconciled?.length ?? 0;
+        await this.#reportAfterReload('recovery-reconcile', tPortal('workflow.banner.reconciled', { count }));
+        return payload;
+      } catch (error) {
+        this.#setBanner('error', errorMessage(error));
+        return null;
+      }
+    });
   }
 
   async importWorkItems() {
     let filters = this.#scopeState();
-    this.#setBanner('running', tPortal('workflow.banner.importing'));
+    let boardId = filters.boardId || this.#board?.boardId;
+    return this.#withBusyControl(this.ref.importBtn, async () => {
+      this.#setBanner('running', tPortal('workflow.banner.importing'));
+      try {
+        let payload = await importWorkflowWorkItems({
+          boardId,
+          projectId: filters.projectId,
+          actor: 'human',
+        });
+        let count = payload?.count ?? payload?.imported?.length ?? 0;
+        await this.#reportAfterReload('markdown-import', tPortal('workflow.banner.imported', { count }));
+        return payload;
+      } catch (error) {
+        this.#setBanner('error', errorMessage(error));
+        return null;
+      }
+    });
+  }
+
+  // An action reports success only after the board reloaded; a failed reload is reported instead.
+  async #reportAfterReload(reason, successText) {
+    let result = await this.#settledLoad({ reason });
+    if (result.status === 'failed') {
+      this.#setBanner('error', tPortal('workflow.banner.reloadFailed', {
+        done: successText,
+        message: errorMessage(result.error),
+      }));
+      return;
+    }
+    this.#setBanner('success', successText);
+  }
+
+  // One request per card at a time: the card shows busy and its actions stay disabled until it ends.
+  async #withBusyCard(card, work) {
+    if (this.#pendingCardIds.has(card.id)) return null;
+    this.#pendingCardIds.add(card.id);
+    if (this.#board) this.#render();
     try {
-      let payload = await importWorkflowWorkItems({
-        boardId: filters.boardId || this.#board?.boardId,
-        projectId: filters.projectId,
-        actor: 'human',
-      });
-      await this.loadBoard({ silent: true, reason: 'markdown-import' });
-      let count = payload?.count ?? payload?.imported?.length ?? 0;
-      this.#setBanner('success', tPortal('workflow.banner.imported', { count }));
-      return payload;
-    } catch (error) {
-      this.#setBanner('error', error?.message || String(error));
-      return null;
+      return await work();
+    } finally {
+      this.#pendingCardIds.delete(card.id);
+      if (this.#board) this.#render();
+    }
+  }
+
+  // A board control is busy while its request runs; pressing it again sends nothing.
+  async #withBusyControl(button, work) {
+    if (button?.loading) return null;
+    if (button) button.loading = true;
+    try {
+      return await work();
+    } finally {
+      if (button) button.loading = false;
     }
   }
 
@@ -1105,12 +1241,6 @@ export class WorkflowBoard extends Symbiote {
     this.ref.boardAgentsInput.value = asArray(automation.fallbackAgents).join(', ');
   }
 
-  #renderError(error) {
-    this.#setBanner('error', error?.message || String(error));
-    this.#renderEmptyShell();
-    this.ref.emptyState.textContent = tPortal('workflow.error.unavailable');
-  }
-
   // U12: the readout previously buried the one alarming signal (recovery count) among routine facts
   // in a single ellipsis-truncating string. Surface "N recovery" as its own warning-kind chip ahead
   // of the routine readout text, and give the routine text a title/aria-label carrying the FULL
@@ -1264,13 +1394,13 @@ export class WorkflowBoard extends Symbiote {
       // Backward-compat only: the fixed-geometry card no longer renders a summary line (long texts
       // live in the inspector), but the normalized model still accepts the field.
       summary: card.summary || '',
-      busy: isCardActive(card),
+      busy: isCardActive(card) || this.#pendingCardIds.has(card.id),
       // The one-line "last agent action / live status" row between title and footer.
       ticker: deriveCardTicker(card, { cardTitle: id => this.#cardById(id)?.title }),
       meta: cardMetaChips(card, { showProject, projectName }),
       footer,
       actions: this.#cardActions(card, nextColumn),
-      draggable: true,
+      draggable: !this.#pendingCardIds.has(card.id),
       raw: card,
     };
   }
@@ -1334,7 +1464,11 @@ export class WorkflowBoard extends Symbiote {
       kind: 'danger',
       disabled: activeRun,
     });
-    return actions;
+    if (!this.#pendingCardIds.has(card.id)) return actions;
+    return actions.map(action => (action.id.startsWith('open:') ? action : {
+      ...action,
+      disabled: true,
+    }));
   }
 
   // Memoization wrapper around #renderColumnHeader: an unchanged column config returns the SAME

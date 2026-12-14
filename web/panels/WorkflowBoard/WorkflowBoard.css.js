@@ -170,6 +170,13 @@ pg-workflow-board .wb-load {
   min-width: 0;
 }
 
+pg-workflow-board .wb-shell > sn-async-state {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
 pg-workflow-board .wb-main {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
