@@ -63,7 +63,10 @@ function assertSameGeometry(reference, headers, label) {
   for (let header of headers) {
     let match = reference.find((item) => item.key === header.key);
     if (!match) continue;
-    assert.ok(Math.abs(match.height - header.height) <= TOLERANCE, `${label}: ${header.key} height ${header.height}, populated ${match.height}`);
+    // A strip that wraps its content (the board controls) may grow with its data; it must still start in place.
+    if (header.align) {
+      assert.ok(Math.abs(match.height - header.height) <= TOLERANCE, `${label}: ${header.key} height ${header.height}, populated ${match.height}`);
+    }
     assert.ok(Math.abs(match.top - header.top) <= TOLERANCE, `${label}: ${header.key} top ${header.top}, populated ${match.top}`);
   }
 }

@@ -25,11 +25,27 @@ let delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 async function waitFor(read, timeoutMs, label) {
   let started = Date.now();
   while (Date.now() - started < timeoutMs) {
-    let value = read();
+    let value = await read();
     if (value) return value;
     await delay(100);
   }
   throw new Error(`timed out waiting for ${label}`);
+}
+
+/**
+ * The debugging port once Chrome answers on it: the fixed CHROME_DEBUG_PORT, or the one Chrome wrote to its profile.
+ * @param {string} profile
+ */
+async function readDebugPort(profile) {
+  let portFile = path.join(profile, 'DevToolsActivePort');
+  let port = process.env.CHROME_DEBUG_PORT || (fs.existsSync(portFile) && fs.readFileSync(portFile, 'utf8').split('\n')[0]);
+  if (!port) return null;
+  try {
+    let response = await fetch(`http://127.0.0.1:${port}/json/version`);
+    return response.ok ? port : null;
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -48,25 +64,52 @@ export async function launchChrome(executable) {
     '--use-mock-keychain',
     '--password-store=basic',
     'about:blank',
-  ], { stdio: 'ignore' });
-  let portFile = path.join(profile, 'DevToolsActivePort');
-  let port = await waitFor(() => fs.existsSync(portFile) && fs.readFileSync(portFile, 'utf8').split('\n')[0], 15000, 'Chrome');
-  let targets = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json();
-  let pageTarget = targets.find((target) => target.type === 'page');
-  let page = await connectPage(pageTarget.webSocketDebuggerUrl);
-  return {
-    pid: chrome.pid,
-    page,
-    async close() {
-      page.close();
-      chrome.kill();
-      await new Promise((resolve) => (chrome.exitCode !== null ? resolve() : chrome.once('exit', resolve)));
-      fs.rmSync(profile, {
-        recursive: true,
-        force: true,
-      });
+  ], {
+    stdio: [
+      'ignore',
+      'ignore',
+      'pipe',
+    ],
+    // The test preload moves HOME to a temporary folder; Chrome on macOS does not start its debugging endpoint
+    // without the account home, and it only writes into the temporary profile given above.
+    env: {
+      ...process.env,
+      HOME: os.userInfo().homedir,
     },
+  });
+  let stderr = '';
+  chrome.stderr.on('data', (chunk) => {
+    stderr = `${stderr}${chunk}`.slice(-2000);
+  });
+  let close = async () => {
+    if (chrome.exitCode === null && chrome.signalCode === null) {
+      chrome.kill();
+      await new Promise((resolve) => chrome.once('exit', resolve));
+    }
+    fs.rmSync(profile, {
+      recursive: true,
+      force: true,
+      maxRetries: 5,
+    });
   };
+  try {
+    let port = await waitFor(() => readDebugPort(profile), 30000, 'Chrome');
+    let targets = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json();
+    let pageTarget = targets.find((target) => target.type === 'page');
+    let page = await connectPage(pageTarget.webSocketDebuggerUrl);
+    return {
+      pid: chrome.pid,
+      page,
+      async close() {
+        page.close();
+        await close();
+      },
+    };
+  } catch (error) {
+    let exit = chrome.exitCode ?? chrome.signalCode;
+    await close();
+    throw new Error(`${error.message}${exit === null ? '' : ` (Chrome exited: ${exit})`}\n${stderr}`);
+  }
 }
 
 /**
