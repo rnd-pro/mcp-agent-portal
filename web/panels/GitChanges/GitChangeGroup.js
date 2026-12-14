@@ -5,7 +5,7 @@ import 'symbiote-ui/ui/display';
 import 'symbiote-ui/ui/layout';
 
 // The changes of one project's repository: an optional heading (project and repository, on the Global tab), the
-// branch summary, the group's own loading, empty, failed or partial state, and its staged and unstaged files.
+// branch summary, why it lists nothing, and its staged and unstaged files inside the group's own load region.
 export class GitChangeGroup extends Symbiote {
   init$ = {
     projectId: '',
@@ -15,10 +15,11 @@ export class GitChangeGroup extends Symbiote {
     summaryText: '',
     additionsText: '',
     deletionsText: '',
-    busy: false,
-    busyAttr: 'false',
+    regionState: 'idle',
+    failedText: '',
+    errorText: '',
+    regionStatusText: '',
     statusText: '',
-    statusVariant: 'info',
     noticeText: '',
     stagedFiles: [],
     unstagedFiles: [],
@@ -28,7 +29,7 @@ export class GitChangeGroup extends Symbiote {
 }
 
 GitChangeGroup.template = html`
-<section ${{ '@aria-busy': 'busyAttr', '@aria-label': 'title' }}>
+<section ${{ '@aria-label': 'title' }}>
   <header ${{ '@hidden': '!showHeading' }}>
     <span class="title" ${{ textContent: 'title' }}></span>
     <span class="repository" ${{ textContent: 'repositoryLabel', '@hidden': '!repositoryLabel' }}></span>
@@ -38,19 +39,21 @@ GitChangeGroup.template = html`
     <span class="additions" ${{ textContent: 'additionsText' }}></span>
     <span class="deletions" ${{ textContent: 'deletionsText' }}></span>
   </p>
-  <p role="status" ${{ '@data-variant': 'statusVariant', '@hidden': '!statusText' }}>
-    <sn-spinner ${{ '@hidden': '!busy' }}></sn-spinner>
-    <span ${{ textContent: 'statusText' }}></span>
-  </p>
+  <p class="status" ${{ textContent: 'statusText', '@hidden': '!statusText' }}></p>
   <p class="notice" ${{ textContent: 'noticeText', '@hidden': '!noticeText' }}></p>
-  <div class="area" ${{ '@hidden': '!hasStaged' }}>
-    <sn-section-header heading="${tPortal('text.changesArea.staged')}"></sn-section-header>
-    <div ${{ itemize: 'stagedFiles', 'item-tag': 'pg-git-change-item' }}></div>
-  </div>
-  <div class="area" ${{ '@hidden': '!hasUnstaged' }}>
-    <sn-section-header heading="${tPortal('text.changesArea.unstaged')}"></sn-section-header>
-    <div ${{ itemize: 'unstagedFiles', 'item-tag': 'pg-git-change-item' }}></div>
-  </div>
+  <sn-async-state
+    process-inner-html="false"
+    retry-text="${tPortal('text.retry')}"
+    ${{ '@state': 'regionState', '@failed-text': 'failedText', '@error-text': 'errorText', '@status-text': 'regionStatusText' }}>
+    <div class="area" ${{ '@hidden': '!hasStaged' }}>
+      <sn-section-header heading="${tPortal('text.changesArea.staged')}"></sn-section-header>
+      <div ${{ itemize: 'stagedFiles', 'item-tag': 'pg-git-change-item' }}></div>
+    </div>
+    <div class="area" ${{ '@hidden': '!hasUnstaged' }}>
+      <sn-section-header heading="${tPortal('text.changesArea.unstaged')}"></sn-section-header>
+      <div ${{ itemize: 'unstagedFiles', 'item-tag': 'pg-git-change-item' }}></div>
+    </div>
+  </sn-async-state>
 </section>
 `;
 
@@ -88,7 +91,7 @@ pg-git-change-group {
   }
 
   .summary,
-  p[role="status"],
+  .status,
   .notice {
     display: flex;
     flex-wrap: wrap;
@@ -98,10 +101,6 @@ pg-git-change-group {
     padding: 0 var(--sn-step-6);
     color: var(--sn-sys-on-surface-dim);
     font-size: var(--sn-text-xs);
-  }
-
-  p[role="status"][data-variant="danger"] {
-    color: var(--sn-sys-danger);
   }
 
   .additions {

@@ -274,4 +274,69 @@ describe('Changes loading per repository', () => {
     assert.equal(fetch.calls.length, 3);
     assert.equal(fetch.calls[2].projectId, 'c');
   });
+
+  // Stage 1 S10/S11: the first load showed only text, and a failed refresh offered no Retry.
+  it('gives each group its own load region: placeholder, refresh progress, failed or kept list with Retry', async () => {
+    let fetch = controlledFetch();
+    let sources = new ChangeSources({
+      fetchList: fetch.fetchList,
+      onUpdate: () => {},
+    });
+    sources.setProjects([
+      'alpha',
+      'beta',
+    ]);
+    await settle();
+    let view = (projectId) => toGroupView(sources.group(projectId), {
+      showHeading: true,
+      title: projectId,
+      selectedKey: '',
+    }).state;
+    assert.equal(view('alpha').regionState, 'loading');
+    assert.equal(view('alpha').statusText, '');
+
+    fetch.calls[0].resolve(changeList('alpha-repo', ['kept.js']));
+    fetch.calls[1].reject(new Error('index file corrupt'));
+    await settle();
+    assert.equal(view('alpha').regionState, 'ready');
+    assert.equal(view('beta').regionState, 'failed');
+    assert.equal(view('beta').errorText, 'index file corrupt');
+    assert.equal(view('beta').regionStatusText, view('beta').failedText);
+
+    sources.refresh();
+    await settle();
+    assert.equal(view('alpha').regionState, 'refreshing');
+    assert.equal(view('alpha').stagedFiles.length + view('alpha').unstagedFiles.length, 1);
+    fetch.calls[2].reject(new Error('HTTP 500'));
+    await settle();
+    let alpha = view('alpha');
+    assert.equal(alpha.regionState, 'ready');
+    assert.equal(alpha.errorText, 'HTTP 500');
+    assert.notEqual(alpha.failedText, view('beta').failedText);
+    assert.equal(alpha.unstagedFiles[0].name, 'kept.js');
+  });
+
+  it('reloads only the project whose Retry was pressed', async () => {
+    let fetch = controlledFetch();
+    let sources = new ChangeSources({
+      fetchList: fetch.fetchList,
+      onUpdate: () => {},
+    });
+    sources.setProjects([
+      'alpha',
+      'beta',
+    ]);
+    await settle();
+    fetch.calls[0].resolve(changeList('alpha-repo', ['a.js']));
+    fetch.calls[1].reject(new Error('HTTP 500'));
+    await settle();
+    sources.reload('beta');
+    sources.reload('gone');
+    await settle();
+    assert.deepEqual(fetch.calls.slice(2).map((call) => call.projectId), ['beta']);
+    fetch.calls[2].resolve(changeList('beta-repo', ['b.js']));
+    await settle();
+    assert.equal(sources.group('beta').status, GROUP_STATUS.changed);
+    assert.equal(sources.group('beta').error, '');
+  });
 });

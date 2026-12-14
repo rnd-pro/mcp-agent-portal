@@ -11,7 +11,7 @@ export default `
         <span class="material-symbols-outlined icon-sm">download</span>
         <span class="pg-mode-label">install</span>
       </sn-button>
-      <sn-button bind="onclick: onSave; disabled: !dirty; hidden: !canEdit" title="Save">
+      <sn-button bind="onclick: onSave; disabled: !dirty; @loading: saving; hidden: !canEdit" title="Save">
         <span class="material-symbols-outlined icon-sm">save</span>
         <span class="pg-mode-label">save</span>
       </sn-button>

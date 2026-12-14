@@ -40,6 +40,8 @@ export class PeerReview extends Symbiote {
         let match = resultText.match(/Task ID\*\*: \`([a-f0-9-]+)\`/);
         if (match && match[1]) {
           this.$.taskId = match[1];
+          this.$.status = null;
+          this.querySelector('#pr-feedback').replaceChildren();
           this.startPolling();
         } else {
           alert('Failed to parse Task ID from response');
@@ -61,8 +63,9 @@ export class PeerReview extends Symbiote {
   startPolling() {
     if (this._pollTimer) clearInterval(this._pollTimer);
     this.pollStatus();
+    // Polls until the task settles; a failed poll keeps polling, so a first failure does not stop it for good.
     this._pollTimer = setInterval(() => {
-      if (this.isConnected && this.$.status === 'running') {
+      if (this.isConnected && (this.$.status === null || this.$.status === 'running')) {
         this.pollStatus();
       }
     }, 3000);
@@ -100,12 +103,22 @@ export class PeerReview extends Symbiote {
         this.updateBanner('error', tPortal('text.taskStatus', { status: task.status }));
       }
     } catch (err) {
-      console.error('Poll error', err);
+      this.updateBanner('error', tPortal('peerReview.statusFailed', { message: err.message }), {
+        retry: () => this.pollStatus(),
+      });
     }
   }
-  
-  updateBanner(type, message) {
+
+  /**
+   * @param {string} type
+   * @param {string} message
+   * @param {{ retry?: () => void }} [options] adds a Retry button
+   */
+  updateBanner(type, message, { retry } = {}) {
     let banner = this.querySelector('#pr-status-banner');
+    // The same state again (a poll that fails or runs on) is not announced again.
+    if (!banner.hasAttribute('hidden') && banner.getAttribute('variant') === type && this._bannerMessage === message) return;
+    this._bannerMessage = message;
     banner.removeAttribute('hidden');
     banner.setAttribute('variant', type);
     
@@ -118,42 +131,55 @@ export class PeerReview extends Symbiote {
     iconEl.className = 'material-symbols-outlined';
     iconEl.textContent = icon;
     banner.replaceChildren(iconEl, document.createTextNode(message));
+    if (retry) {
+      let retryButton = document.createElement('sn-button');
+      retryButton.setAttribute('size', 'sm');
+      retryButton.textContent = tPortal('text.retry');
+      retryButton.addEventListener('click', retry);
+      banner.append(retryButton);
+    }
   }
   
-  renderResult(task) {
+  async renderResult(task) {
     if (this._pollTimer) clearInterval(this._pollTimer);
-    
-    mcpCall('agent-pool', 'get_task_result', { task_id: this.$.taskId })
-    .then(resultText => {
-      let text = typeof resultText === 'string' ? resultText : JSON.stringify(resultText, null, 2);
-      
-      // Parse verdict
-      let verdictClass = 'info';
-      if (text.includes('AGREE')) verdictClass = 'success';
-      else if (text.includes('DISAGREE')) verdictClass = 'error';
-      else if (text.includes('SUGGEST_CHANGES')) verdictClass = 'warning';
-      
-      let verdictText = text.match(/Verdict:\s*([A-Z_]+)/i)?.[1] || 'UNKNOWN';
-      
-      let badge = document.createElement('sn-badge');
-      badge.setAttribute('variant', verdictClass);
-      badge.className = 'pr-verdict-badge';
-      badge.textContent = `Verdict: ${verdictText}`;
 
-      let badgeRow = document.createElement('div');
-      badgeRow.className = 'pr-verdict-row';
-      badgeRow.append(badge);
+    let resultText;
+    try {
+      resultText = await mcpCall('agent-pool', 'get_task_result', { task_id: this.$.taskId });
+    } catch (err) {
+      this.updateBanner('error', tPortal('peerReview.resultFailed', { message: err.message }), {
+        retry: () => this.renderResult(task),
+      });
+      return;
+    }
+    let text = typeof resultText === 'string' ? resultText : JSON.stringify(resultText, null, 2);
 
-      let pre = document.createElement('pre');
-      pre.className = 'pr-result-text';
-      pre.textContent = text;
+    // Parse verdict
+    let verdictClass = 'info';
+    if (text.includes('AGREE')) verdictClass = 'success';
+    else if (text.includes('DISAGREE')) verdictClass = 'error';
+    else if (text.includes('SUGGEST_CHANGES')) verdictClass = 'warning';
 
-      let preview = document.createElement('div');
-      preview.className = 'sm-markdown-preview pr-result-preview';
-      preview.append(pre);
+    let verdictText = text.match(/Verdict:\s*([A-Z_]+)/i)?.[1] || 'UNKNOWN';
 
-      this.querySelector('#pr-feedback').replaceChildren(badgeRow, preview);
-    });
+    let badge = document.createElement('sn-badge');
+    badge.setAttribute('variant', verdictClass);
+    badge.className = 'pr-verdict-badge';
+    badge.textContent = `Verdict: ${verdictText}`;
+
+    let badgeRow = document.createElement('div');
+    badgeRow.className = 'pr-verdict-row';
+    badgeRow.append(badge);
+
+    let pre = document.createElement('pre');
+    pre.className = 'pr-result-text';
+    pre.textContent = text;
+
+    let preview = document.createElement('div');
+    preview.className = 'sm-markdown-preview pr-result-preview';
+    preview.append(pre);
+
+    this.querySelector('#pr-feedback').replaceChildren(badgeRow, preview);
   }
 
   _consultButton() {

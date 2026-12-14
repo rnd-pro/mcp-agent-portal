@@ -4,6 +4,8 @@ import { tPortal } from '../../common/localization.js';
 import { state as dashState, events as dashEvents } from '../../dashboard-state.js';
 import { byId, recordProjectId } from '../../common/project-scope.js';
 import { projectName } from '../../common/project-name.js';
+import { mcpCall } from '../../common/mcp-call.js';
+import { createLatest } from '../../common/request-scope.js';
 import template from './ActiveTasks.tpl.js';
 import { sharedUiStyles as cssShared, uiConfirm } from 'symbiote-ui/ui/helpers';
 import 'symbiote-ui/ui/control';
@@ -28,6 +30,9 @@ export class ActiveTasks extends Symbiote {
 
   _tasksById = {};
   _projectFilter = '';
+  _taskActions = createLatest();
+  /** @type {Set<string>} tasks with a cancel or finish call in flight */
+  _busyTaskIds = new Set();
 
   initCallback() {
     this.ref.refreshBtn.onclick = () => this._forceRefresh();
@@ -142,38 +147,42 @@ export class ActiveTasks extends Symbiote {
 
   async cancelTask(taskId) {
     if (!(await uiConfirm(tPortal('text.cancelTaskConfirm', { id: taskId.substring(0, 8) })))) return;
-    try {
-      await fetch('/api/mcp-call', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          serverName: 'agent-pool',
-          method: 'tools/call',
-          params: { name: 'cancel_task', arguments: { task_id: taskId } },
-        }),
-      });
-      await this._forceRefresh();
-    } catch (err) {
-      alert(tPortal('text.cancelTaskFailed', { message: err.message }));
-    }
+    await this._runTaskAction(taskId, 'cancel_task', 'text.cancelTaskFailed');
   }
 
   async finishTask(taskId) {
     if (!(await uiConfirm(tPortal('text.finishTaskConfirm', { id: taskId.substring(0, 8) })))) return;
-    try {
-      await fetch('/api/mcp-call', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          serverName: 'agent-pool',
-          method: 'tools/call',
-          params: { name: 'finish_task', arguments: { task_id: taskId } },
-        }),
-      });
-      await this._forceRefresh();
-    } catch (err) {
-      alert(tPortal('text.finishTaskFailed', { message: err.message }));
-    }
+    await this._runTaskAction(taskId, 'finish_task', 'text.finishTaskFailed');
+  }
+
+  /**
+   * One call per task at a time; the task's buttons stay busy until the pool answers. A failed call (HTTP or a tool
+   * error) is shown and the task stays as the pool reports it.
+   * @param {string} taskId
+   * @param {string} tool
+   * @param {string} failedKey
+   */
+  _runTaskAction(taskId, tool, failedKey) {
+    return this._taskActions.run({
+      project: this._workspaceProjectId() || 'global',
+      tab: 'tasks',
+      panel: 'active-tasks',
+      operation: taskId,
+    }, async () => {
+      this._busyTaskIds.add(taskId);
+      this.renderGrid();
+      try {
+        await mcpCall('agent-pool', tool, {
+          task_id: taskId,
+        });
+        await this._forceRefresh();
+      } catch (err) {
+        alert(tPortal(failedKey, { message: err.message }));
+      } finally {
+        this._busyTaskIds.delete(taskId);
+        this.renderGrid();
+      }
+    });
   }
 
   renderGrid() {
@@ -245,6 +254,7 @@ export class ActiveTasks extends Symbiote {
         hideTracked: !task.trackedChildren?.length,
         hideCancel: !isRunning,
         hideFinish: false,
+        busy: this._busyTaskIds.has(taskId),
       };
     });
   }

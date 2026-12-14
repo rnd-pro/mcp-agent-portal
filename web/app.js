@@ -11,6 +11,7 @@ import { applyPortalProjectTransaction, getPortalProjectRuntime } from "./servic
 import { getTransactionLayoutRoots } from "./services/project-runtime-package.js";
 import { followController } from "./follow-controller.js";
 import "./components/FollowRibbon/FollowRibbon.js";
+import "./components/LiveStatus/LiveStatus.js";
 import { ensureNotificationWidget, installBoardNotifier } from "./common/board-notifier.js";
 import { installGoogleAuthNotice } from "./common/google-auth-notice.js";
 import { frameOrTimeout } from "./common/frame.js";
@@ -607,7 +608,6 @@ async function u() {
   events.addEventListener("skeleton-loaded", /** @param {CustomEvent} e */ e => {
     const t = e.detail; if (!t || !skeletonMatchesProject(t, getActiveRouteProjectId())) return; state.skeleton = t; const n = new Set; for (const e of Object.values(t.n || {})) e.f && n.add(e.f); for (const e of Object.keys(t.X || {})) n.add(e); for (const [e, o] of Object.entries(t.f || {})) for (const t of o) n.add("./" === e ? t : `${e}${t}`); for (const [e, o] of Object.entries(t.a || {})) for (const t of o) n.add("./" === e ? t : `${e}${t}`); const o = document.getElementById("project-files"); o && (o.textContent = `${n.size} files`)
   });
-  s("skeleton", e => { if (!e || !skeletonMatchesProject(e, getActiveRouteProjectId())) return; state.skeleton = e; state.skeletonProjectId = getActiveRouteProjectId(); emit("skeleton-loaded", e) });
   s("connected", e => { const t = document.getElementById("status-indicator"); t && (t.className = e ? "status connected" : "status disconnected") });
   i(e => {
     if ("agent_connect" === e.type || "agent_disconnect" === e.type) return g(e.agents), void emit("agent-event", e);
@@ -622,6 +622,7 @@ function g(e) { let t = document.getElementById("agent-badge"); if (!t) { const 
 function f() { document.querySelector("pg-quick-open") || document.body.appendChild(document.createElement("pg-quick-open")) }
 function h() { const btn = document.getElementById("follow-btn"); if (!btn) return; let active = false; btn.addEventListener("click", () => { active = !active; if (active) { btn.setAttribute("data-active", ""); btn.classList.add("active"); followController.enable(); location.hash = "follow" } else { btn.removeAttribute("data-active"); btn.classList.remove("active"); const prev = followController.getPreviousHash(); followController.disable(); if (prev && prev !== "#follow") location.hash = prev.replace(/^#/, "") } events.dispatchEvent(new CustomEvent("follow-mode-changed", { detail: { enabled: active } })) }); events.addEventListener("follow-state-changed", /** @param {CustomEvent} e */ e => { const en = e.detail?.enabled; if (en && !active) { active = true; btn.setAttribute("data-active", ""); btn.classList.add("active") } else if (!en && active) { active = false; btn.removeAttribute("data-active"); btn.classList.remove("active") } }); window.addEventListener("hashchange", () => { const sec = (location.hash.replace("#", "").split("?")[0].split("/")[0]) || "explorer"; if (sec === "follow" && !active) { active = true; btn.setAttribute("data-active", ""); btn.classList.add("active"); followController.enable() } else if (sec !== "follow" && active) { active = false; btn.removeAttribute("data-active"); btn.classList.remove("active"); followController.disable() } }) }
 function _initRibbon() { if (!document.querySelector("follow-ribbon")) document.body.appendChild(document.createElement("follow-ribbon")) }
+function _initLiveStatus() { if (!document.querySelector("pg-live-status")) document.body.appendChild(document.createElement("pg-live-status")) }
 function _initNotifications() {
   // Follow the portal's active interface locale (set on <html lang> by the
   // localization bootstrap) so board notifications narrate in the UI language.
@@ -635,7 +636,7 @@ function _initNotifications() {
 }
 
 if ("loading" === document.readyState) {
-  document.addEventListener("DOMContentLoaded", () => { u(), f(), followController.init(events, emit), h(), _initRibbon(), _initNotifications() });
+  document.addEventListener("DOMContentLoaded", () => { u(), f(), followController.init(events, emit), h(), _initRibbon(), _initLiveStatus(), _initNotifications() });
 } else {
-  u(), f(), followController.init(events, emit), h(), _initRibbon(), _initNotifications();
+  u(), f(), followController.init(events, emit), h(), _initRibbon(), _initLiveStatus(), _initNotifications();
 }

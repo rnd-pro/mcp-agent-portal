@@ -30,31 +30,29 @@ function summaryText(data) {
 }
 
 const STATUS_TEXT_KEYS = {
-  [GROUP_STATUS.loading]: 'text.changesLoading',
   [GROUP_STATUS.notRepository]: 'text.changesNotRepository',
   [GROUP_STATUS.empty]: 'text.changesNone',
 };
 
 /**
- * The status line of a group: what it waits for, why it failed, or why it lists nothing.
+ * The group's load region: a placeholder on the first load, a progress bar over a shown list while it refreshes, a
+ * failed state with Retry when nothing loaded and a notice with Retry over a kept list after a failed refresh.
  * @param {import('./change-sources.js').ChangeGroup} group
- * @returns {{ text: string, variant: string }}
+ * @returns {{ state: string, failedText: string }}
  */
-function groupStatus(group) {
+function groupRegion(group) {
+  let failedText = tPortal(group.data ? 'changes.refreshFailed' : 'changes.loadFailed');
   if (group.error) {
-    let key = group.status === GROUP_STATUS.failed ? 'text.changesFailed' : 'text.changesRefreshFailed';
     return {
-      text: tPortal(key, {
-        message: group.error,
-      }),
-      variant: 'danger',
+      state: group.data ? 'ready' : 'failed',
+      failedText,
     };
   }
-  let refreshing = group.busy && group.status !== GROUP_STATUS.loading;
-  let key = refreshing ? 'text.changesRefreshing' : STATUS_TEXT_KEYS[group.status];
+  let state = 'ready';
+  if (group.busy) state = group.data ? 'refreshing' : 'loading';
   return {
-    text: key ? tPortal(key) : '',
-    variant: 'info',
+    state,
+    failedText,
   };
 }
 
@@ -88,7 +86,8 @@ export function toGroupView(group, { showHeading, title, selectedKey }) {
   };
   let stagedFiles = (data?.staged || []).map(toItem);
   let unstagedFiles = (data?.unstaged || []).map(toItem);
-  let status = groupStatus(group);
+  let region = groupRegion(group);
+  let statusKey = group.error ? '' : STATUS_TEXT_KEYS[group.status];
   let repository = repositoryLabel(data);
   return {
     files,
@@ -100,10 +99,11 @@ export function toGroupView(group, { showHeading, title, selectedKey }) {
       summaryText: summaryText(data),
       additionsText: countText(data?.totals?.additions, '+'),
       deletionsText: countText(data?.totals?.deletions, '-'),
-      busy: group.busy,
-      busyAttr: group.busy ? 'true' : 'false',
-      statusText: status.text,
-      statusVariant: status.variant,
+      regionState: region.state,
+      failedText: region.failedText,
+      errorText: group.error,
+      regionStatusText: group.error ? region.failedText : '',
+      statusText: statusKey ? tPortal(statusKey) : '',
       noticeText: data?.truncated ? tPortal('text.changesListTruncated', { count: files.size }) : '',
       stagedFiles,
       unstagedFiles,

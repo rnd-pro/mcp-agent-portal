@@ -25,7 +25,6 @@ describe('project scoped frontend data loading', () => {
     assert.match(source, /function skeletonMatchesProject\(skeleton, projectId\)/);
     assert.match(source, /function getActiveRouteProjectId\(\)/);
     assert.match(source, /!t \|\| !skeletonMatchesProject\(t, getActiveRouteProjectId\(\)\)/);
-    assert.match(source, /!e \|\| !skeletonMatchesProject\(e, getActiveRouteProjectId\(\)\)/);
     assert.match(source, /requiresPublicSource = String\(project\?\.path \|\| ''\)\.includes\('\/workspace\/public-projects\/'\)/);
     assert.match(source, /location\.pathname\.includes\('\/demos\/agent-portal-vr\/'\) && Boolean\(projectId\)/);
     assert.match(source, /if \(!sourceProjectId\) return !requiresPublicSource;/);
@@ -67,6 +66,8 @@ describe('project scoped frontend data loading', () => {
     let quickOpen = readSource('web/components/QuickOpen/QuickOpen.js');
 
     assert.match(app, /emit\('skeleton-failed', \{ projectId: projectId \|\| null, error \}\);/);
+    // No monitor push may hand a skeleton to whichever project is active.
+    assert.equal(app.includes('s("skeleton"'), false);
     assert.equal(app.includes('}).catch(() => {}).finally(() => {'), false);
 
     // The tree panel ref must stay the file tree's own: without process-inner-html="false" the region owns it.
@@ -90,7 +91,9 @@ describe('project scoped frontend data loading', () => {
 
     assert.match(fileTreeSource, /api\('\/api\/skeleton', \{ projectId \}, \{ signal \}\)/);
     assert.match(fileTreeSource, /getActiveRouteProjectId\(\) !== projectId/);
-    assert.match(fileTreeSource, /state\.skeleton && skeletonMatchesProject\(state\.skeleton, projectId\)/);
+    // A tree mounted by a switch must not take the previous project's skeleton (beta's tree showed alpha's files).
+    assert.match(fileTreeSource, /queueMicrotask\(\(\) => \{\s+let projectId = getActiveRouteProjectId\(\);/);
+    assert.match(fileTreeSource, /state\.skeletonProjectId === projectId\s+&& skeletonMatchesProject\(state\.skeleton, projectId\)/);
     assert.match(fileTreeSource, /if \(!panelShowsProject\(this, projectId\)\) return;/);
     assert.match(fileTreeSource, /customElements\.whenDefined\('sn-tree-panel'\)/);
     assert.match(fileTreeSource, /customElements\.whenDefined\('sn-tree-view'\)/);

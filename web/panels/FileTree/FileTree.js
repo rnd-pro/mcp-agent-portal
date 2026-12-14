@@ -75,14 +75,21 @@ export class FileTree extends Symbiote {
       }
     }, { signal });
 
-    let projectId = getActiveRouteProjectId();
-    if (!panelShowsProject(this, projectId)) return;
-    if (state.skeleton && skeletonMatchesProject(state.skeleton, projectId)) {
-      this._renderTree(state.skeleton);
-      this._highlightActiveFile();
-    } else if (state.skeletonProjectId !== projectId) {
-      this._fetchSkeleton();
-    }
+    // A workspace mounted by a project switch sees the previous project's skeleton until the app starts the new
+    // request in the same task, so the check waits for it.
+    queueMicrotask(() => {
+      let projectId = getActiveRouteProjectId();
+      if (!panelShowsProject(this, projectId)) return;
+      let loaded = state.skeleton
+        && state.skeletonProjectId === projectId
+        && skeletonMatchesProject(state.skeleton, projectId);
+      if (loaded) {
+        this._renderTree(state.skeleton);
+        this._highlightActiveFile();
+      } else if (state.skeletonProjectId !== projectId) {
+        this._fetchSkeleton();
+      }
+    });
   }
 
   destroyCallback() {

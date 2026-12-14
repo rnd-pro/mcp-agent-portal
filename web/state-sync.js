@@ -12,6 +12,19 @@
 import { createStateSync } from 'symbiote-ui/core';
 
 const _sync = createStateSync();
+/** @type {Set<(status: string) => void>} */
+const _statusListeners = new Set();
+
+/**
+ * Follows the /ws/state connection: idle, connecting, open or closed. The callback gets the current state at once.
+ * @param {(status: string) => void} callback
+ * @returns {() => void} unsubscribe
+ */
+function onStatus(callback) {
+  _statusListeners.add(callback);
+  callback(_sync.status);
+  return () => _statusListeners.delete(callback);
+}
 
 let _initialServerVersion = null;
 
@@ -69,6 +82,9 @@ function connect() {
     onMessage(msg) {
       if (msg.params?.serverVersion) _checkVersion(msg.params.serverVersion);
     },
+    onStatus(status) {
+      for (let callback of _statusListeners) callback(status);
+    },
   });
 }
 
@@ -80,6 +96,7 @@ export const stateSync = {
   on: _sync.on,
   get: _sync.get,
   commit: _sync.commit,
+  onStatus,
   connect,
   disconnect,
 };
