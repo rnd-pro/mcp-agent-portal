@@ -104,7 +104,7 @@ describe('project scoped frontend data loading', () => {
     assert.match(graphLoadSource, /if \(!ticket\.isCurrent\(\) \|\| this\.projectId\(\) !== projectId\) return;/);
     assert.match(graphLoadSource, /if \(!skeletonMatchesProject\(skeleton, projectId\)\) return;/);
     assert.match(graphLoadSource, /state\.skeletonProjectId === projectId\s+&& skeletonMatchesProject\(state\.skeleton, projectId\)/);
-    assert.match(graphSource, /if \(!this\._load\.loadedSkeleton\(projectId\)\) this\._load\.waitForSkeleton\(projectId\);/);
+    assert.match(graphSource, /queueMicrotask\(\(\) => \{\s+let projectId = this\._load\.projectId\(\);\s+if \(!this\._load\.loadedSkeleton\(projectId\)\) this\._load\.waitForSkeleton\(projectId\);/);
     assert.match(graphSource, /dashEvents\.addEventListener\('active-project-changed', this\._onActiveProjectChanged\)/);
     assert.match(graphSource, /!panelShowsProject\(this, projectId\) \|\| !skeletonMatchesProject\(e\.detail, projectId\)/);
   });

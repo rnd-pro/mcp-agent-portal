@@ -289,9 +289,8 @@ export class DepGraph extends Symbiote {
       this._lastFlatFocusRestoreKey = null;
       if (this._failsafeTimer) { clearTimeout(this._failsafeTimer); this._failsafeTimer = null; }
       this._showLoader();
-      if (state.skeleton && skeletonMatchesProject(state.skeleton, getActiveRouteProjectId())) {
-        this._buildGraph(state.skeleton);
-      }
+      let skeleton = this._load.loadedSkeleton(this._load.projectId());
+      if (skeleton) this._buildGraph(skeleton);
     };
 
     viewModeBtn?.addEventListener('click', () => {
@@ -346,10 +345,9 @@ export class DepGraph extends Symbiote {
     const ro = new ResizeObserver((entries) => {
       const rect = entries[0].contentRect;
       if (rect.width > 0 && rect.height > 0) {
-        if (!this._graphBuilt && state.skeleton && skeletonMatchesProject(state.skeleton, getActiveRouteProjectId())) {
-          // Wrap in rAF to prevent loop if ResizeObserver caught mid-render
-          requestAnimationFrame(() => this._buildGraph(state.skeleton));
-        }
+        let skeleton = this._graphBuilt ? null : this._load.loadedSkeleton(this._load.projectId());
+        // Wrap in rAF to prevent loop if ResizeObserver caught mid-render
+        if (skeleton) requestAnimationFrame(() => this._buildGraph(skeleton));
       }
     });
     ro.observe(this);
@@ -416,9 +414,12 @@ export class DepGraph extends Symbiote {
     };
     dashEvents.addEventListener('active-project-changed', this._onActiveProjectChanged);
 
-    // The graph panel may mount before the tree; it loads the skeleton only when no request is pending.
-    let projectId = this._load.projectId();
-    if (!this._load.loadedSkeleton(projectId)) this._load.waitForSkeleton(projectId);
+    // A workspace opened by a project switch mounts this panel before the app starts its skeleton request in the same
+    // task; the panel loads the skeleton itself only when no request is pending after that.
+    queueMicrotask(() => {
+      let projectId = this._load.projectId();
+      if (!this._load.loadedSkeleton(projectId)) this._load.waitForSkeleton(projectId);
+    });
 
     // Autopilot: listen for orchestrator events
     events.addEventListener('follow-focus-changed', this._onFollowFocusChanged);
@@ -897,10 +898,11 @@ export class DepGraph extends Symbiote {
 
   _rebuildWithGraphMetadata() {
     this._renderClusterPanel();
-    if (!state.skeleton || !this._graphBuilt) return;
+    let skeleton = this._load.loadedSkeleton(this._load.projectId());
+    if (!skeleton || !this._graphBuilt) return;
     this._graphBuilt = false;
     this._showLoader();
-    this._buildGraph(state.skeleton);
+    this._buildGraph(skeleton);
   }
 
   async _saveGraphMetadataFromEditor() {

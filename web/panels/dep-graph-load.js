@@ -96,6 +96,8 @@ export class GraphLoadState {
     try {
       let skeleton = await api('/api/skeleton', { projectId }, { signal: ticket.signal });
       if (!ticket.isCurrent() || this.projectId() !== projectId) return;
+      // The skeleton state and event belong to the active project; a hidden workspace's late answer is dropped.
+      if (this.#app.getActiveRouteProjectId() !== projectId) return;
       if (!skeletonMatchesProject(skeleton, projectId)) return;
       state.skeleton = skeleton;
       state.skeletonProjectId = projectId;

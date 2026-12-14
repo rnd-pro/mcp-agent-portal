@@ -164,6 +164,24 @@ describe('graph skeleton load state', () => {
     assert.deepEqual(emitted.map((item) => item.detail.id), ['alpha second']);
   });
 
+  // A graph left in a hidden workspace published its late skeleton as the active project's: the other workspace's
+  // tree and graph then showed it under the other project's tab.
+  it('drops the answer of a hidden workspace after the user switched to another project', async () => {
+    let { app, requests, emitted, load } = createLoad();
+    load.fetch('alpha');
+    app.activeProjectId = 'beta';
+    app.state.skeleton = null;
+    app.state.skeletonProjectId = 'beta';
+    // The panel stays in the alpha workspace.
+    load.projectId = () => 'alpha';
+    requests[0].resolve({ id: 'alpha' });
+    await tick();
+
+    assert.deepEqual(emitted, []);
+    assert.equal(app.state.skeleton, null);
+    assert.equal(app.state.skeletonProjectId, 'beta');
+  });
+
   it('shows refresh progress instead of the overlay when a drawn graph is reloaded', () => {
     let { region, overlay, load } = createLoad({ graphOf: 'alpha' });
     load.fetch('alpha');
