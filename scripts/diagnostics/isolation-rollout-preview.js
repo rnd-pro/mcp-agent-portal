@@ -1,13 +1,16 @@
 #!/usr/bin/env node
-// Interactive preview of the isolation rollout on a synthetic profile: the resource editor (operation profiles
-// with their isolation modes, the workflow capabilities card), Runtime Control (queue, leases and history with
-// the required and effective mode and the block reason) and the settings history (redacted diff, two-step
+// Combined preview on a synthetic profile, at pinned revisions: the resource editor (operation profiles with
+// their isolation modes, partial profiles, the workflow capabilities card with role grants, pending requests
+// and invocations), the Resource Groups board (Agent Pool is started with the preview), Runtime Control
+// (queue, leases and history with the required and effective mode, readable refusals, crashed holders,
+// suppressed duplicates and the budget against measured capacity) and the settings history (numbered versions, sources, consequences, two-step
 // restore). The script runs itself as an isolated run (Agent Pool src/isolation): the real profile, the login
-// Keychain and the local gateway are never used. Operations are harmless sleepers under the host queue; a
-// Sandbox run and a risky run are refused before launch. Stop it with Ctrl+C: the sleepers end and the
-// isolated root is removed.
+// Keychain and the local gateway are never used, and the shell shows a synthetic environment badge.
+// Operations are harmless sleepers (preview-operations.js). Stop it with Ctrl+C: the sleepers end and the
+// isolated root is removed (a crashed holder's command ends by itself within 90 s).
 //
-// Usage: node scripts/diagnostics/isolation-rollout-preview.js --port <port>
+// Usage: node scripts/diagnostics/isolation-rollout-preview.js --port <port> [--allow-unpinned]
+import { execFileSync } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -15,22 +18,61 @@ import { parseArgs } from 'node:util';
 import { startIsolatedRun } from '../../packages/agent-pool-mcp/src/isolation/isolated-run.js';
 import { HARNESS_CLEAR_VARIABLES, HARNESS_PROFILES, harnessIsolatedEnv } from '../../packages/agent-pool-mcp/src/runtime/harness-isolation.js';
 import { demoPolicy } from './capability-grant-demo-parts.js';
+import { DISPLAY_HOST, IDLE_HOST, seedOperations } from './preview-operations.js';
+import { boardFixtureEnv, partialHostProfiles, seedResourceBoard } from './resource-board-fixture.js';
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
-const DESCRIPTOR = path.join(REPO, 'packages', 'agent-pool-mcp', 'examples', 'capability-extensions', 'clay-forest', 'descriptor.json');
-const LONG_MS = 30 * 60_000;
+const POOL = path.join(REPO, 'packages', 'agent-pool-mcp');
+const DESCRIPTOR = path.join(POOL, 'examples', 'capability-extensions', 'clay-forest', 'descriptor.json');
+const AGENT_POOL_SERVER = 'agent-pool';
 
 let { values } = parseArgs({
   options: {
     port: {
       type: 'string',
     },
+    'allow-unpinned': {
+      type: 'boolean',
+    },
   },
 });
 let port = Number(values.port);
 if (!Number.isInteger(port) || port <= 0) {
-  process.stderr.write('usage: isolation-rollout-preview.js --port <port>\n');
+  process.stderr.write('usage: isolation-rollout-preview.js --port <port> [--allow-unpinned]\n');
   process.exit(64);
+}
+
+/**
+ * The revisions this preview runs: the Portal commit, the Agent Pool commit it pins and the one checked out.
+ * Uncommitted changes or a checkout other than the pin make the preview unreproducible: it refuses to start.
+ */
+function pinnedRevisions() {
+  let git = (cwd, ...args) => execFileSync('git', args, {
+    cwd,
+    encoding: 'utf8',
+  }).trim();
+  let revisions = {
+    portal: git(REPO, 'rev-parse', 'HEAD'),
+    poolPinned: git(REPO, 'ls-tree', 'HEAD', 'packages/agent-pool-mcp').split(/\s+/)[2],
+    poolCheckedOut: git(POOL, 'rev-parse', 'HEAD'),
+    portalClean: git(REPO, 'status', '--porcelain', '--untracked-files=no', '--ignore-submodules=all') === '',
+    poolClean: git(POOL, 'status', '--porcelain', '--untracked-files=no') === '',
+  };
+  let problems = [
+    !revisions.portalClean && 'the Portal checkout has uncommitted changes',
+    !revisions.poolClean && 'the Agent Pool checkout has uncommitted changes',
+    revisions.poolPinned !== revisions.poolCheckedOut && `Agent Pool ${revisions.poolCheckedOut.slice(0, 8)} is checked out, the Portal pins ${revisions.poolPinned.slice(0, 8)}`,
+  ].filter(Boolean);
+  return {
+    revisions,
+    problems,
+  };
+}
+
+let pinned = pinnedRevisions();
+if (pinned.problems.length && !values['allow-unpinned']) {
+  process.stderr.write(`Not started: ${pinned.problems.join('; ')}. Commit or check out the pinned revisions (git submodule update), or pass --allow-unpinned.\n`);
+  process.exit(65);
 }
 
 let run = await startIsolatedRun({
@@ -40,7 +82,9 @@ let run = await startIsolatedRun({
   clearEnv: [...HARNESS_CLEAR_VARIABLES],
   productEnv: home => ({
     ...harnessIsolatedEnv(home),
+    ...boardFixtureEnv(home),
     AGENT_PORTAL_PORT: String(port),
+    AGENT_POOL_INJECTED_SIGNALS: JSON.stringify(DISPLAY_HOST),
   }),
 });
 
@@ -82,6 +126,7 @@ updatePortalConfig(config => {
       build: {
         isolation: 'isolated',
       },
+      ...partialHostProfiles(),
     },
   };
 });
@@ -94,104 +139,43 @@ updatePortalConfig(config => {
   };
 });
 
-let { server, proxyManager } = startWebServer(path.join(run.home, 'projects'));
+let projectsRoot = path.join(run.home, 'projects');
+let board = await seedResourceBoard(projectsRoot);
+
+let { server, proxyManager } = startWebServer(projectsRoot);
 await new Promise((resolve, reject) => {
   server.once('listening', resolve);
   server.once('error', reject);
 });
+proxyManager.spawnServer(AGENT_POOL_SERVER);
 
-// Admission sees an idle host, so the queue shows exclusivity and isolation, not the machine's load.
+let say = line => process.stdout.write(`${line}\n`);
 let operations = new OperationLedger({
-  readSignals: () => injectedSignals({
-    cpuCount: 8,
-    load1m: 0,
-    totalMb: 16384,
-    availableMb: 12000,
-    pressureLevel: 1,
-    swapTotalMb: 4096,
-    swapUsedMb: 0,
-    gpuUtilizationPct: 0,
-    diskFreeMb: 100_000,
-  }),
+  readSignals: () => injectedSignals(IDLE_HOST),
 });
-let sleeper = ms => [
-  process.execPath,
-  '-e',
-  `setTimeout(() => {}, ${ms})`,
-];
-// Each sleeper leads its own process group. The web server and the state graph exit on SIGINT at once, so
-// the groups this script started are ended on exit, synchronously.
-let sleeperGroups = new Map();
+let { groups } = await seedOperations({
+  runOperation,
+  operations,
+  home: run.home,
+  say,
+});
+// The web server and the state graph exit on SIGINT at once, so Agent Pool and the sleeper groups this
+// script started are ended on exit, synchronously.
 process.on('exit', () => {
-  for (let group of sleeperGroups.values()) {
+  proxyManager.stopAll();
+  for (let group of groups.values()) {
     try {
       process.kill(-group, 'SIGTERM');
     } catch {}
   }
 });
-/**
- * @param {object} options
- */
-function operation(options) {
-  return runOperation({
-    stdio: 'ignore',
-    operations,
-    onEvent: (event) => {
-      if (event.type === 'started') sleeperGroups.set(event.leaseId, event.pid);
-      if (event.type === 'finished') sleeperGroups.delete(event.leaseId);
-    },
-    ...options,
-  });
-}
 
-await operation({
-  argv: sleeper(200),
-  profile: 'light-test',
-  label: 'unit tests (fixture)',
-  taskId: 'T-preview-done',
-});
-await operation({
-  argv: sleeper(LONG_MS),
-  profile: 'cli-e2e',
-  label: 'real CLI end-to-end (fixture)',
-  taskId: 'T-preview-sandbox',
-});
-await operation({
-  argv: sleeper(LONG_MS),
-  profile: 'heavy-test',
-  isolation: {
-    risky: true,
-  },
-  label: 'migration dry run marked risky (fixture)',
-  taskId: 'T-preview-risky',
-});
-// An ordinary operation outside the test harness: no isolation markers in its environment.
-operation({
-  argv: sleeper(LONG_MS),
-  profile: 'browser',
-  label: 'shared browser capture (fixture)',
-  taskId: 'T-preview-browser',
-  env: {
-    PATH: process.env.PATH,
-    HOME: run.home,
-  },
-});
-operation({
-  argv: sleeper(LONG_MS),
-  profile: 'light-test',
-  label: 'integration tests (fixture)',
-  taskId: 'T-preview-tests',
-});
-await new Promise(resolve => setTimeout(resolve, 1500));
-operation({
-  argv: sleeper(LONG_MS),
-  profile: 'browser',
-  label: 'second browser capture waits (fixture)',
-  taskId: 'T-preview-waits',
-});
-
-process.stdout.write(`${JSON.stringify({
+say(JSON.stringify({
   url: `http://127.0.0.1:${port}/#runtime`,
   pid: process.pid,
   isolatedRoot: run.root,
-})}\n`);
+  agentPool: proxyManager.servers.get(AGENT_POOL_SERVER)?.pid ?? null,
+  ...board,
+  revisions: pinned.revisions,
+  unpinned: pinned.problems,
+}));

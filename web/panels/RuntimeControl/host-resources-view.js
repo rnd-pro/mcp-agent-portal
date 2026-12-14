@@ -11,6 +11,10 @@ const EXIT_VARIANTS = {
   cancelled_waiting: 'waiting',
   idle_timeout: 'waiting',
   orphan_ended: 'warning',
+  holder_lost: 'warning',
+  abandoned_granted: 'warning',
+  abandoned_waiting: 'warning',
+  refused_isolation: 'warning',
 };
 
 function isKnown(signal) {
@@ -33,6 +37,10 @@ function signalText(signal, format) {
 
 function joinOrDash(values) {
   return values.length ? values.join(', ') : '-';
+}
+
+function formatTime(ms) {
+  return Number.isFinite(ms) ? new Date(ms).toLocaleTimeString() : '-';
 }
 
 /**
@@ -72,12 +80,12 @@ export class HostResourcesView {
       return;
     }
     let now = Date.now();
-    this.refs.sampled.textContent = this.t('host.sampled', {
+    this.refs.sampled.textContent = this.t(snapshot.signals?.platform === 'injected' ? 'host.sampledInjected' : 'host.sampled', {
       time: new Date(snapshot.sampledAt).toLocaleTimeString(),
       mode: snapshot.policy?.agentAdmission ?? '-',
     });
     this.refs.summary.replaceChildren(...this._summaryCards(snapshot));
-    this.refs.notes.textContent = this._capacityNotes(snapshot.capacity);
+    this.refs.notes.textContent = this._capacityNotes(snapshot.capacity, snapshot.modes);
     this._renderList(this.refs.queue, snapshot.waiting, lease => this._queueCard(lease, now), 'host.queueEmpty');
     this._renderList(this.refs.leases, snapshot.leases, lease => this._leaseCard(lease, now), 'host.leasesEmpty');
     this._renderList(this.refs.history, snapshot.history, entry => this._historyCard(entry, now), 'host.historyEmpty');
@@ -97,15 +105,22 @@ export class HostResourcesView {
         count: signals.cpu.count,
         ratio: signalText(signals.cpu.loadRatio1m, value => value.toFixed(2)),
       }))),
-      this.cards.summaryCard(t('host.cpuFree'), formatCores(capacity.free.cpu), t('host.cpuFreeNote', {
+      this.cards.summaryCard(t('host.cpuIdle'), this._idleCpu(signals), this._missingNote(signals.cpu.load1m, t('host.cpuIdleNote', {
+        count: signals.cpu.count,
+      }))),
+      this.cards.summaryCard(t('host.cpuBudget'), this._budgetValue(capacity.free.cpu, value => t('host.cores', { value: formatCores(value) })), t('host.cpuBudgetNote', {
         budget: formatCores(capacity.budget.cpu),
         external: formatCores(capacity.externalCpu),
       })),
       this.cards.summaryCard(t('host.memory'), signalText(signals.memory.availableMb, formatMb), this._missingNote(signals.memory.availableMb, t('host.memoryNote', {
         total: signalText(signals.memory.totalMb, formatMb),
-        free: formatMb(capacity.free.ramMb),
       }))),
-      this.cards.summaryCard(t('host.pressure'), signalText(signals.memory.pressureLevel, String), this._missingNote(signals.memory.pressureLevel, t('host.pressureNote'))),
+      this.cards.summaryCard(t('host.memoryBudget'), this._budgetValue(capacity.free.ramMb, formatMb), t('host.memoryBudgetNote', {
+        budget: formatMb(capacity.budget.ramMb),
+      })),
+      this.cards.summaryCard(t('host.pressure'), signalText(signals.memory.pressureLevel, String), this._missingNote(signals.memory.pressureLevel, t('host.pressureNote', {
+        threshold: snapshot.policy?.pressureHighLevel ?? '-',
+      }))),
       this.cards.summaryCard(t('host.swap'), signalText(signals.swap.usedRatio, value => `${Math.round(value * 100)}%`), this._missingNote(signals.swap.usedRatio, t('host.swapNote', {
         used: signalText(signals.swap.usedMb, formatMb),
         total: signalText(signals.swap.totalMb, formatMb),
@@ -124,8 +139,21 @@ export class HostResourcesView {
     ];
   }
 
-  _capacityNotes(capacity) {
+  // Measured idle CPU, approximate: CPUs minus the 1-minute load average.
+  _idleCpu(signals) {
+    if (!isKnown(signals.cpu.load1m) || !Number.isFinite(signals.cpu.count)) return '-';
+    return `≈ ${this.t('host.cores', { value: formatCores(Math.max(0, signals.cpu.count - signals.cpu.load1m.value)) })}`;
+  }
+
+  // What the admission budget has left; below zero it is a deficit, not a lack of idle hardware.
+  _budgetValue(free, format) {
+    if (!Number.isFinite(free)) return '-';
+    return free < 0 ? this.t('host.deficit', { amount: format(-free) }) : format(free);
+  }
+
+  _capacityNotes(capacity, modes) {
     let notes = [];
+    if (modes?.sandbox && !modes.sandbox.available) notes.push(this.t('host.sandboxNoBackend'));
     if (capacity.unknown?.length) notes.push(this.t('host.unknownDimensions', { dimensions: capacity.unknown.join(', ') }));
     let held = Object.keys(capacity.exclusiveHeld ?? {});
     if (held.length) notes.push(this.t('host.exclusiveHeld', { keys: held.join(', ') }));
@@ -165,32 +193,89 @@ export class HostResourcesView {
     ];
   }
 
-  // Required and effective isolation mode, and why a refused operation was blocked before launch.
+  // Required and effective isolation mode, why that mode is required, and the result of the check before
+  // launch: admitted, or refused with a readable reason.
   _isolationFields(item) {
     let t = this.t;
     let isolation = item.isolation;
+    if (!isolation) {
+      return [
+        {
+          label: t('host.field.isolation'),
+          value: t('host.isolation.notRecorded'),
+        },
+      ];
+    }
+    let why = (isolation.why ?? []).map(reason => t(`host.isolationWhy.${reason}`));
     return [
       {
         label: t('host.field.isolationRequired'),
-        value: isolation?.required ? t(`host.isolation.${isolation.required}`) : '-',
+        value: why.length ? `${t(`host.isolation.${isolation.required}`)} (${why.join(', ')})` : t(`host.isolation.${isolation.required}`),
       },
       {
         label: t('host.field.isolationEffective'),
-        value: isolation ? (isolation.effective ? t(`host.isolation.${isolation.effective}`) : t('host.isolation.none')) : '-',
+        value: isolation.effective ? t(`host.isolation.${isolation.effective}`) : t('host.isolation.none'),
       },
       {
-        label: t('host.field.blockReason'),
-        value: isolation?.blocked ? t(`host.block.${isolation.blocked}`) : '-',
+        label: t('host.field.isolationCheck'),
+        value: isolation.blocked ? t('host.isolation.refused', { reason: t(`host.block.${isolation.blocked}`) }) : t('host.isolation.admitted'),
       },
     ];
+  }
+
+  // A readable exit reason; a reason without text of its own shows as recorded.
+  _exitText(reason) {
+    let key = `host.exit.${reason}`;
+    let text = this.t(key);
+    return text && !text.endsWith(key) ? text : reason;
+  }
+
+  _lostFields(lost) {
+    if (!lost) return [];
+    return [
+      {
+        label: this.t('host.field.holderLost'),
+        value: this.t('host.holderLostValue', {
+          reason: lost.reason,
+          time: formatTime(lost.at),
+        }),
+      },
+    ];
+  }
+
+  _duplicateFields(item) {
+    if (!item.duplicates) return [];
+    return [
+      {
+        label: this.t('host.field.duplicates'),
+        value: String(item.duplicates),
+      },
+    ];
+  }
+
+  _peak(usage) {
+    return usage ? `${formatMb(usage.peakRssMb)} / ≈ ${usage.peakCpuPct}%` : '-';
   }
 
   _queueCard(lease, now) {
     let t = this.t;
     let wait = lease.wait ?? {};
-    let blockers = (wait.blockedBy ?? []).map(blocker => blocker.taskId || blocker.project || blocker.leaseId);
-    return this.cards.detailCard(this._title(lease), t(`host.reason.${wait.reason}`), [
+    let holders = (wait.blockedBy ?? []).map(blocker => `${blocker.taskId || blocker.project || '-'} (${blocker.leaseId})`);
+    let reason = wait.reason ? t(`host.reason.${wait.reason}`) : t('host.reason.pending');
+    return this.cards.detailCard(this._title(lease), reason, [
       ...this._ownerFields(lease),
+      {
+        label: t('host.field.waitingFor'),
+        value: wait.dimension ?? '-',
+      },
+      {
+        label: t('host.field.heldBy'),
+        value: holders.length ? holders.join(', ') : t(wait.reason === 'host_memory' || wait.reason === 'host_gpu' ? 'host.heldByHost' : 'host.heldByNone'),
+      },
+      {
+        label: t('host.field.reason'),
+        value: reason,
+      },
       {
         label: t('host.field.position'),
         value: String(wait.position ?? '-'),
@@ -199,11 +284,8 @@ export class HostResourcesView {
         label: t('host.field.waited'),
         value: this._formatMs(now - lease.requestedAt),
       },
-      {
-        label: t('host.field.blockedBy'),
-        value: joinOrDash(blockers),
-      },
       ...this._isolationFields(lease),
+      ...this._duplicateFields(lease),
     ], {
       variant: 'waiting',
       note: wait.detail ?? '',
@@ -242,9 +324,11 @@ export class HostResourcesView {
       },
       {
         label: t('host.field.peak'),
-        value: usage ? `${formatMb(usage.peakRssMb)} / ${usage.peakCpuPct}%` : '-',
+        value: this._peak(usage),
       },
       ...this._isolationFields(lease),
+      ...this._lostFields(lease.holderLost),
+      ...this._duplicateFields(lease),
     ], {
       variant: STATE_VARIANTS[lease.state] ?? '',
     });
@@ -254,7 +338,7 @@ export class HostResourcesView {
     let t = this.t;
     let usage = entry.usage;
     let exit = entry.signal ? `${entry.exitReason} (${entry.signal})` : `${entry.exitReason} (${entry.exitCode ?? '-'})`;
-    return this.cards.detailCard(this._title(entry), entry.exitReason, [
+    return this.cards.detailCard(this._title(entry), this._exitText(entry.exitReason), [
       ...this._ownerFields(entry),
       {
         label: t('host.field.queue'),
@@ -274,7 +358,7 @@ export class HostResourcesView {
       },
       {
         label: t('host.field.peak'),
-        value: usage ? `${formatMb(usage.peakRssMb)} / ${usage.peakCpuPct}%` : '-',
+        value: this._peak(usage),
       },
       {
         label: t('host.field.gaps'),
@@ -282,9 +366,14 @@ export class HostResourcesView {
       },
       {
         label: t('host.field.ended'),
-        value: t('host.ago', { duration: this._formatMs(now - entry.endedAt) }),
+        value: t('host.endedValue', {
+          time: formatTime(entry.endedAt),
+          ago: t('host.ago', { duration: this._formatMs(now - entry.endedAt) }),
+        }),
       },
       ...this._isolationFields(entry),
+      ...this._lostFields(entry.lost),
+      ...this._duplicateFields(entry),
     ], {
       variant: EXIT_VARIANTS[entry.exitReason] ?? 'error',
       note: entry.isolation?.blocked ? entry.isolation.detail ?? '' : '',

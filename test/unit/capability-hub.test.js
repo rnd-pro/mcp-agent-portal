@@ -1,18 +1,21 @@
-// Capability grants end to end inside the Portal (universal resources M3): the intake resolves the grant
-// beside role, skills and context; Agent Pool's secret store binds it; the hub's capability door lists and
-// invokes only what the grant holds and refuses, before dispatch and with a recorded reason, a caller
-// without a grant, an ungranted capability, a claimed grant argument and a resource outside the grant.
-// A delegated chat never receives more than its delegating chat. Mock resources only; host metrics are
-// injected; no CLI, model or network is used.
+// Capability grants end to end inside the Portal: the intake resolves the explicit role grant beside role,
+// skills and context, narrowed by the workflow step; Agent Pool's secret store binds it; the hub's capability
+// door lists what was requested, granted and denied (source, reason, resource, isolation), invokes only what
+// the grant holds and refuses, before dispatch and with a recorded reason, a caller without a grant, an
+// ungranted capability, a claimed grant argument and a resource outside the grant. A delegated chat never
+// receives more than its delegating chat. Requests: an agent proposes, a higher authority or a person decides,
+// never the requesting task. Mock resources only; host metrics are injected; no CLI, model or network is used.
 import { afterEach, beforeEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { Readable } from 'node:stream';
 
 import { callerRoute } from '../../src/node/google-workspace/agent-scope.js';
 import { AGENT_ROUTE_META } from '../../src/node/google-workspace/agent-servers.js';
 import { createCapabilityHubServer } from '../../src/node/resource-policy/capability-hub.js';
+import { createCapabilityRoutes } from '../../src/node/server/routes/capability-routes.js';
 import { resolveVerifiedBinding } from '../../src/node/server/agent-identity-resolver.js';
 import { StateGraph } from '../../src/node/state-graph.js';
 import { prepareDelegationContext, recordPreparation } from '../../src/node/team-memory/delegation-context.js';
@@ -38,6 +41,24 @@ function mockResource(capabilities) {
 
 const CAPABILITIES = {
   costCeiling: 'subscription',
+  roleGrants: {
+    illustrator: {
+      grant: [
+        'image.generate',
+        'vision.analyze',
+      ],
+    },
+    writer: {
+      grant: [
+        'vision.analyze',
+      ],
+    },
+    'art-director': {
+      decide: [
+        'image.generate',
+      ],
+    },
+  },
   resources: {
     'mock-image': mockResource([
       'image.generate',
@@ -151,7 +172,7 @@ describe('capability grants through intake and the hub', () => {
     });
   });
 
-  async function intake({ role = 'illustrator', chat = null, request = { workflowId: 'storyboard', stepId: 'frames' } } = {}) {
+  async function intake({ role = 'illustrator', chat = null, request = { workflowId: 'storyboard', stepId: 'frames' }, taskId = `T-${role}` } = {}) {
     let args = {
       agent_slug: role,
       stage: 'execute',
@@ -168,7 +189,7 @@ describe('capability grants through intake and the hub', () => {
     });
     // What Agent Pool's delegate_task does with the arguments: sanitize the scope and bind it to the secret.
     let { secret } = store.mint({
-      taskId: `T-${role}`,
+      taskId,
       serverAssignedSlug: role,
       scope: taskScopeOf(args.access_scope),
     });
@@ -193,31 +214,43 @@ describe('capability grants through intake and the hub', () => {
     return result.structuredContent;
   }
 
-  it('resolves the grant at intake and lists only granted capabilities through the hub', async () => {
+  it('resolves the role grant at intake, narrowed by the step, and lists requested, granted and denied through the hub', async () => {
     let { args, preparation, route } = await intake();
     assert.equal(args.capability_request, undefined);
-    assert.deepEqual(Object.keys(args.access_scope.capabilities.capabilities).sort(), [
+    assert.deepEqual(Object.keys(args.access_scope.capabilities.capabilities), [
       'image.generate',
-      'vision.analyze',
-    ]);
+    ], 'the step names image.generate, so the role grant narrows to it');
     assert.equal(preparation.scope.capabilities.fingerprint, preparation.capabilityGrant.fingerprint);
     let listed = await call('capability_list', {}, route);
     assert.equal(listed.verified, true);
     assert.equal(listed.taskId, 'T-illustrator');
-    assert.deepEqual(listed.capabilities.map(item => item.name).sort(), [
+    assert.deepEqual(listed.requested, [
       'image.generate',
-      'vision.analyze',
     ]);
-    assert.deepEqual(listed.capabilities.find(item => item.name === 'image.generate').resources, [
+    let [generate] = listed.capabilities;
+    assert.equal(generate.name, 'image.generate');
+    assert.equal(generate.source, 'role');
+    assert.equal(generate.resource, 'mock-image');
+    assert.deepEqual(generate.resources, [
       'mock-image',
     ]);
+    assert.equal(generate.isolation.profile, 'light-test');
+    assert.equal(generate.isolation.effective, generate.isolation.required);
 
     let writer = await intake({ role: 'writer' });
     let writerList = await call('capability_list', {}, writer.route);
-    assert.deepEqual(writerList.capabilities.map(item => item.name), [
-      'vision.analyze',
+    assert.deepEqual(writerList.capabilities, [], 'naming image.generate in the step does not authorize the writer');
+    assert.deepEqual(writerList.denied.map(item => [
+      item.capability,
+      item.code,
+      item.source,
+    ]), [
+      [
+        'image.generate',
+        'not_role_granted',
+        'step',
+      ],
     ]);
-    assert.equal(writerList.denied[0].capability, 'image.generate');
 
     let anonymous = await call('capability_list', {}, callerRoute({}));
     assert.equal(anonymous.verified, false);
@@ -309,6 +342,7 @@ describe('capability grants through intake and the hub', () => {
     let { preparation } = await intake({
       role: 'writer',
       chat: sg.getChat(parent.id),
+      request: {},
     });
     recordPreparation(sg, parent.id, preparation);
     let child = sg.createChat({
@@ -319,6 +353,7 @@ describe('capability grants through intake and the hub', () => {
     let { args } = await intake({
       role: 'illustrator',
       chat: sg.getChat(child.id),
+      request: {},
     });
     let grant = args.access_scope.capabilities;
     assert.deepEqual(Object.keys(grant.capabilities), [
@@ -326,5 +361,94 @@ describe('capability grants through intake and the hub', () => {
     ]);
     assert.equal(grant.parentFingerprint, preparation.capabilityGrant.fingerprint);
     assert.match(grant.denied.find(item => item.capability === 'image.generate').message, /delegating task holds no grant/);
+  });
+
+  it('takes a request from the agent and a decision from a higher authority or a person, never from the requesting task', async () => {
+    let writer = await intake({
+      role: 'writer',
+      request: {},
+    });
+    let director = await intake({
+      role: 'art-director',
+      request: {},
+    });
+    let illustrator = await intake({
+      request: {},
+    });
+    let atStep = await call('capability_request', {
+      capability: 'image.generate',
+      kind: 'approval',
+      reason: 'one plate',
+    }, (await intake({
+      role: 'writer',
+      taskId: 'T-writer-step',
+    })).route);
+    let proposed = await call('capability_request', {
+      capability: 'image.generate',
+      kind: 'approval',
+      reason: 'a storyboard plate for the script',
+    }, writer.route);
+    assert.equal(proposed.ok, true);
+    let id = proposed.request.id;
+    let decide = (route, requestId = id) => call('capability_decide', {
+      request_id: requestId,
+      decision: 'approve',
+    }, route);
+    assert.equal((await decide(writer.route)).code, 'self_approval');
+    assert.equal((await decide(illustrator.route)).code, 'no_decide_authority');
+    assert.equal((await decide(director.route, atStep.request.id)).code, 'outside_limits', 'the step allows only the illustrator');
+
+    let routes = createCapabilityRoutes({
+      ledgerDir: () => operations.dir,
+    });
+    let post = async (body, headers = {}, remoteAddress = '127.0.0.1') => {
+      let req = Object.assign(Readable.from([JSON.stringify(body)]), {
+        url: '/api/capabilities/requests/decide',
+        headers,
+        socket: {
+          remoteAddress,
+        },
+      });
+      let res = {
+        status: 0,
+        body: null,
+        writeHead(status) {
+          this.status = status;
+        },
+        setHeader() {},
+        end(text) {
+          this.body = JSON.parse(text);
+        },
+      };
+      await routes['POST /api/capabilities/requests/decide'](req, res);
+      return res;
+    };
+    assert.equal((await post({
+      id,
+      decision: 'approve',
+      decidedBy: 'Reviewer',
+    }, {}, '192.0.2.10')).status, 403, 'a remote caller without a session may not decide');
+
+    let approved = await decide(director.route);
+    assert.equal(approved.ok, true);
+    assert.equal(approved.request.decision.by.role, 'art-director');
+    let listed = await call('capability_list', {}, writer.route);
+    assert.equal(listed.capabilities.find(item => item.name === 'image.generate').source, `approval:${id}`);
+    let outcome = await call('capability_invoke', {
+      capability: 'image.generate',
+      input: {
+        prompt: 'plate',
+      },
+    }, writer.route);
+    assert.equal(outcome.state, 'succeeded', JSON.stringify(outcome.error));
+
+    let human = await post({
+      id: atStep.request.id,
+      decision: 'reject',
+      decidedBy: 'Reviewer',
+    });
+    assert.equal(human.status, 200);
+    assert.equal(human.body.request.decision.by.name, 'Reviewer');
+    assert.equal(listed.requests[0].refusals.length, 2, 'refused attempts stay in the request');
   });
 });

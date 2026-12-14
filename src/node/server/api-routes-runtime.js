@@ -2,8 +2,12 @@ import { listRuntimeStatuses } from '../ops/runtime.js';
 import { createDevPlaneStatus } from '../dev-plane/status.js';
 import { OperationLedger } from '../../../packages/agent-pool-mcp/src/operations/operation-ledger.js';
 import { hostResourcesSnapshot } from '../../../packages/agent-pool-mcp/src/operations/snapshot.js';
+import { availableModes } from '../../../packages/agent-pool-mcp/src/isolation/isolation-modes.js';
+import { ISOLATION_ENV, isIsolationMode } from '../../../packages/agent-pool-mcp/src/isolation/path-guard.js';
 
 const HOST_HISTORY_LIMIT = 20;
+// The view reconciles the ledger (crashed holders, ended orphans) at most this often.
+const RECONCILE_EVERY_MS = 5000;
 
 /** JSON response helper */
 function json(res, data, status = 200) {
@@ -55,6 +59,7 @@ function getHealthStatus(proxyManager) {
 export function createRuntimeRoutes(ctx) {
   let { proxyManager, projectRoot, env = process.env, config = {} } = ctx;
   let operations = ctx.operations ?? null;
+  let reconciledAt = 0;
 
   return {
     'GET /api/runtime': (_req, res) => {
@@ -96,16 +101,34 @@ export function createRuntimeRoutes(ctx) {
       });
     },
 
-    // Read-only host resources view: signals, operation queue and leases, history, agent slots.
-    'GET /api/runtime/host': (_req, res) => {
+    // Whether this Portal runs as an isolated run on a synthetic profile, and which isolation modes the host
+    // offers. The shell marks a synthetic environment for as long as the page is open.
+    'GET /api/runtime/environment': (_req, res) => {
+      let synthetic = isIsolationMode(process.env, { execArgv: [], argv: [] });
+      json(res, {
+        ok: true,
+        synthetic,
+        runId: synthetic ? process.env[ISOLATION_ENV.runId] ?? null : null,
+        modes: availableModes(),
+      });
+    },
+
+    // Host resources view: signals, operation queue and leases, history, agent slots. Leases of crashed
+    // holders are reconciled first, so a dead holder is not shown as running.
+    'GET /api/runtime/host': async (_req, res) => {
       try {
         operations ??= new OperationLedger();
+        if (Date.now() - reconciledAt >= RECONCILE_EVERY_MS) {
+          reconciledAt = Date.now();
+          await operations.reconcile();
+        }
         json(res, {
           ok: true,
           ...hostResourcesSnapshot({
             operations,
             historyLimit: HOST_HISTORY_LIMIT,
           }),
+          modes: availableModes(),
         });
       } catch (error) {
         json(res, {

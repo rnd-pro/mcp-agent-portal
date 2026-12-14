@@ -1,6 +1,7 @@
 import { Symbiote } from '@symbiotejs/symbiote';
 import shellTemplate from './app-shell.tpl.js';
 import { applyThemeLabels } from '../common/chrome-labels.js';
+import { tPortal } from '../common/localization.js';
 
 export class AppShell extends Symbiote {
   constructor() {
@@ -12,6 +13,20 @@ export class AppShell extends Symbiote {
   // The build renders the shell in English; the localized control text is set in the browser.
   renderCallback() {
     applyThemeLabels(this.querySelector('cascade-theme-widget'));
+    this.markEnvironment();
+  }
+
+  // A Portal started as an isolated run on a synthetic profile says so for as long as the page is open: a
+  // badge in the top bar and a prefix in the window title.
+  async markEnvironment() {
+    let environment = await fetch('/api/runtime/environment').then(response => response.json()).catch(() => null);
+    if (!environment?.synthetic) return;
+    let badge = this.ref.envBadge;
+    badge.textContent = tPortal('host.syntheticBadge');
+    badge.title = tPortal('host.syntheticTitle', { runId: environment.runId ?? '-' });
+    badge.hidden = false;
+    let prefix = `[${tPortal('host.syntheticBadge')}] `;
+    if (!document.title.startsWith(prefix)) document.title = `${prefix}${document.title}`;
   }
 }
 

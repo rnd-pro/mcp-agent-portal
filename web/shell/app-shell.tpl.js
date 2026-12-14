@@ -5,6 +5,7 @@ export default /* html */ `
   <div class="topbar-left">
     <span class="material-symbols-outlined app-title-icon">hub</span>
     <span class="app-title">Agent Portal</span>
+    <span class="app-env-badge" ref="envBadge" hidden></span>
   </div>
   <div class="topbar-center">
     <span class="material-symbols-outlined topbar-project-icon">folder_open</span>

@@ -8,6 +8,7 @@
 // capabilities (runner guarantees, executor-capabilities.js) are a separate vocabulary.
 import crypto from 'node:crypto';
 import { readConfig, updateConfig } from '../config-store.js';
+import { grantIsolationOf, previewGrants } from './capability-grant.js';
 import { ADAPTER_NAMES } from '../../../packages/agent-pool-mcp/src/capabilities/adapters/index.js';
 import { availabilityFrom, checkAvailability } from '../../../packages/agent-pool-mcp/src/capabilities/availability.js';
 import { adapterNamesOf, adaptersFor } from '../../../packages/agent-pool-mcp/src/capabilities/extensions.js';
@@ -143,6 +144,8 @@ function previewRow(route) {
  * @param {Array<{workflowId?: string|null, stepId?: string|null, capability: string}>} [context.targets]
  * @param {object|null} [context.run] run-layer settings to preview
  * @param {{role?: string|null, consultation?: boolean}|null} [context.consumer]
+ * @param {{workflowId?: string|null, stepId?: string|null, role?: string|null, requested?: string[]}|null} [context.grant]
+ *   where to preview role grants (the project is `projectId`)
  * @param {object|null} [document] raw `agentPortal.capabilities` (a draft or the saved one)
  * @param {object} [options]
  * @param {Record<string, object>} [options.availability] precomputed availability per resource id
@@ -170,6 +173,10 @@ export async function previewCapabilities(context = {}, document = readCapabilit
     costCeiling: policy.costCeiling,
     errors: capabilityPolicyErrors(document, { adapters: [...ADAPTER_NAMES] }),
     rows,
+    grants: previewGrants(policy, {
+      ...(isObject(context.grant) ? context.grant : {}),
+      projectId,
+    }, grantIsolationOf(readConfig())),
     resources: Object.values(policy.resources).map(resource => ({
       id: resource.id,
       capabilities: resource.capabilities,

@@ -33,7 +33,7 @@ export function createRoutes(ctx) {
     ...createProjectGraphRoutes(ctx),
     ...createSettingsRoutes(ctx),
     ...createConfigHistoryRoutes(),
-    ...createCapabilityRoutes(),
+    ...createCapabilityRoutes(ctx),
     ...createAgentPortalRoutes(ctx),
     ...createOperationRoutes(ctx),
     ...createStateRoutes(ctx),

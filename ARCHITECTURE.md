@@ -186,7 +186,7 @@ The resource editor (Resource Groups panel, policy view: `web/panels/GroupManage
 
 ### Workflow capabilities
 
-Workflow steps name capabilities (image, speech, vision, custom), kept apart from the executor guarantees of the routing policy. `agentPortal.capabilities` routes them to resources through layers that only narrow. Each task intake resolves a capability grant beside role, skills and context and puts it into the task scope. The per-task secret binds that scope on the server. The hub's `capabilities` door lists and invokes only granted capabilities, and Agent Pool checks the grant before any lease or dispatch. Details, refusal reasons, extensions and a runnable demo: [docs/capabilities.md](docs/capabilities.md).
+Workflow steps name capabilities (image, speech, vision, custom), kept apart from the executor guarantees of the routing policy. `agentPortal.capabilities` routes them to resources through layers that only narrow. Each task intake resolves a capability grant from the explicit role grants (`roleGrants`), narrowed by the workflow and the request under the global and project limits, beside role, skills and context, and puts it into the task scope. The per-task secret binds that scope on the server. The hub's `capabilities` door lists and invokes only granted capabilities, and Agent Pool checks the grant before any lease or dispatch. Agents propose approval or reassignment requests; a person or a role with decide authority decides, never the requesting task. Details, refusal reasons, extensions and a runnable demo: [docs/capabilities.md](docs/capabilities.md).
 
 ### Project orchestrator sessions and stage boundaries
 
@@ -545,6 +545,7 @@ mcp-agent-portal/
 
 3. **Auto-Restart on Crash**: 
    Crashed children are respawned with exponential backoff (1s → 30s max). Crash counter resets after 10s of stable uptime.
+   A child the backend started that is down at a request (a clean exit, a signal, a failed start or too many crashes) starts again at that request, so a caller's retry recovers; one stopped on purpose stays down. A request to a server without a process fails at once with `server_not_running`, naming the server and why.
 
 4. **Error Notifications & Alerting**:
    Crash events trigger `pluginLoader.dispatchAlert()` → Telegram/Slack/GitHub.
