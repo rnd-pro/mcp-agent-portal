@@ -1,5 +1,5 @@
 import { Symbiote } from '@symbiotejs/symbiote';
-import { events } from '../../app.js';
+import { events } from '../../explorer-context.js';
 import { tPortal } from '../../common/localization.js';
 import { isAbortError } from '../../common/http.js';
 import { createLatest } from '../../common/request-scope.js';

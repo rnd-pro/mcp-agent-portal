@@ -1,0 +1,194 @@
+// Shell routing: the URL hash selects the project workspace and its section. Each pg-workspace owns its sidebar and
+// panel layout; this module activates the workspace of the route, switches the project data and keeps the topbar path.
+import { buildHash, getRoute, parseQuery, updateParams } from 'symbiote-ui/layout';
+import { tPortal } from './common/localization.js';
+import { frameOrTimeout } from './common/frame.js';
+import { isAbortError } from './common/http.js';
+import { persistUiValue } from './common/ui-state.js';
+import { isGlobalSection } from './router-registry.js';
+import { GLOBAL_WORKSPACE_ICON } from './components/ProjectTabs/global-workspace.js';
+import { state as dashState, emit as dashEmit } from './dashboard-state.js';
+import { api, emit, skeletonMatchesProject, state } from './explorer-context.js';
+
+/** @typedef {import('./components/PgWorkspace/PgWorkspace.js').PgWorkspace} PgWorkspace */
+
+/** @type {string|null|undefined} Current project ID from URL — undefined = never set */
+let _currentProjectId = undefined;
+let _selectionRestored = false;
+/** @type {Map<string|null, string|null>} the open file of each project that was left */
+let activeFileByProject = new Map();
+/** @type {string|null|undefined} the project whose skeleton request is in flight */
+let _skeletonRequestProjectId = undefined;
+
+function getWorkspaceId(projectId) {
+  return projectId || 'global';
+}
+
+function setWorkspaceActive(workspace, active) {
+  if (!workspace) return;
+  if (workspace.$) {
+    if (workspace.$.active === active) return;
+    workspace.$.active = active;
+    return;
+  }
+  customElements.whenDefined('pg-workspace').then(() => {
+    if (workspace.isConnected && workspace.$ && workspace.$.active !== active) {
+      workspace.$.active = active;
+    }
+  });
+}
+
+function ensureWorkspace(projectId) {
+  let host = document.getElementById('main-layout');
+  if (!host) return null;
+  let workspaceId = getWorkspaceId(projectId);
+  let workspace = /** @type {HTMLElement | null} */ (host.querySelector(`pg-workspace[data-workspace-id="${workspaceId}"]`));
+  if (workspace) return workspace;
+  workspace = document.createElement('pg-workspace');
+  workspace.dataset.workspaceId = workspaceId;
+  workspace.setAttribute('project-id', workspaceId);
+  host.appendChild(workspace);
+  return workspace;
+}
+
+function activateWorkspace(projectId) {
+  let host = document.getElementById('main-layout');
+  if (!host) return;
+  let activeWorkspace = ensureWorkspace(projectId);
+  for (let workspace of host.querySelectorAll('pg-workspace')) {
+    setWorkspaceActive(workspace, workspace === activeWorkspace);
+  }
+}
+
+export function refreshActiveWorkspace(projectId) {
+  let host = document.getElementById('main-layout');
+  let workspaceId = getWorkspaceId(projectId);
+  let workspace = /** @type {PgWorkspace | null} */ (host?.querySelector(`pg-workspace[data-workspace-id="${workspaceId}"]`));
+  workspace?.refreshCurrentLayout?.();
+}
+
+/** The first route runs before the saved selection is read; the project selection persists only after that. */
+export function markSelectionRestored() {
+  _selectionRestored = true;
+}
+
+/**
+ * Handle project switch — update sidebar sections and defaults.
+ * Called when ?project= param changes in URL.
+ */
+function handleProjectSwitch(projectId) {
+  let skeletonLoadedOrPending = (state.skeleton && skeletonMatchesProject(state.skeleton, projectId))
+    || _skeletonRequestProjectId === projectId;
+  if (projectId === _currentProjectId && skeletonLoadedOrPending) {
+    activateWorkspace(projectId);
+    updateTopbarPath();
+    return;
+  }
+  let previousProjectId = _currentProjectId;
+  _currentProjectId = projectId;
+  // Each project keeps its open file, so its workspace shows the same selection after A -> B -> A.
+  if (previousProjectId !== undefined && previousProjectId !== projectId) {
+    activeFileByProject.set(previousProjectId, state.activeFile);
+    state.activeFile = activeFileByProject.get(projectId) ?? null;
+  }
+
+  // Update dashboard state (single source of truth for other panels)
+  dashState.activeProjectId = projectId;
+  if (_selectionRestored) persistUiValue('ui/activeProjectId', projectId || null, 'pg-active-project-id');
+
+  // Clear route and memory chat state if either points outside the active project.
+  if (projectId) {
+    let routeChatId = parseQuery(getRoute().query || '').chat || null;
+    let routeChat = routeChatId ? (dashState.chats || []).find(c => c.id === routeChatId) : null;
+    let activeChat = dashState.activeChatId
+      ? (dashState.chats || []).find(c => c.id === dashState.activeChatId)
+      : null;
+    let routeChatMismatch = routeChatId && (!routeChat || routeChat.projectId !== projectId);
+    let activeChatMismatch = dashState.activeChatId && (!activeChat || activeChat.projectId !== projectId);
+
+    if (routeChatMismatch || activeChatMismatch) {
+      dashState.activeChatId = null;
+      if (routeChatId) updateParams({ chat: null });
+      dashEmit('active-chat-changed', { id: null });
+    }
+  }
+
+  dashEmit('active-project-changed', { id: projectId });
+  activateWorkspace(projectId);
+
+  // Re-fetch skeleton for the new project context
+  // This triggers file-tree and dep-graph to re-render with correct data
+  state.skeleton = null;
+  state.skeletonProjectId = projectId || null;
+  _skeletonRequestProjectId = projectId;
+  api('/api/skeleton', { projectId }).then(sk => {
+    if (_currentProjectId !== projectId) return;
+    if (!skeletonMatchesProject(sk, projectId)) return;
+    state.skeleton = sk;
+    state.skeletonProjectId = projectId || null;
+    emit('skeleton-loaded', sk);
+  }).catch((error) => {
+    if (_currentProjectId !== projectId || isAbortError(error)) return;
+    // A panel mounted later fetches the skeleton itself instead of waiting for this failed request.
+    if (!state.skeleton) state.skeletonProjectId = undefined;
+    emit('skeleton-failed', { projectId: projectId || null, error });
+  }).finally(() => {
+    if (_skeletonRequestProjectId === projectId) _skeletonRequestProjectId = undefined;
+  });
+
+  updateTopbarPath();
+}
+
+// The Global context reads All projects; a project tab shows its path.
+export function updateTopbarPath() {
+  let pathEl = document.getElementById('active-project-path');
+  if (!pathEl) return;
+  let iconEl = document.querySelector('.topbar-project-icon');
+  if (iconEl) iconEl.textContent = dashState.activeProjectId ? 'folder_open' : GLOBAL_WORKSPACE_ICON;
+
+  let proj = (dashState.projectHistory || []).find(p => p.id === dashState.activeProjectId);
+  if (proj && proj.path) {
+    pathEl.textContent = formatProjectPathForTopbar(proj.path);
+    pathEl.title = proj.path;
+  } else {
+    pathEl.textContent = dashState.activeProjectId ? tPortal('topbar.workspaceNotSelected') : tPortal('workspace.allProjects');
+    pathEl.title = '';
+  }
+}
+
+function formatProjectPathForTopbar(projectPath) {
+  let parts = String(projectPath || '').split('/').filter(Boolean);
+  if (parts.length <= 3) return projectPath;
+  return `.../${parts.slice(-3).join('/')}`;
+}
+
+/**
+ * Handle route change — update panel layout.
+ * Called on every hashchange.
+ */
+export function handleRoute() {
+  let route = getRoute();
+  let section = route.panel;
+  let subPath = route.subpath;
+
+  // Project scope from URL; a global tool opens on Home.
+  let globals = parseQuery(route.query);
+  let projectId = globals.project || null;
+  if (projectId && isGlobalSection(section)) {
+    let homeParams = { ...globals };
+    delete homeParams.project;
+    history.replaceState(null, '', `#${buildHash(section, subPath, homeParams)}`);
+    window.dispatchEvent(new HashChangeEvent('hashchange'));
+    return;
+  }
+  handleProjectSwitch(projectId);
+
+  // Explorer file routing; `line` opens the file at that line.
+  if (section === 'explorer' && subPath) {
+    state.activeFile = subPath;
+    let line = Number(globals.line) || null;
+    frameOrTimeout(() => {
+      emit('file-selected', { path: subPath, line, projectId, fromRoute: true });
+    });
+  }
+}

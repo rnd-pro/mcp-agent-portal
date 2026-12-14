@@ -12,7 +12,7 @@ import {
 import { buildResourceTreeFromEntries } from 'symbiote-ui/contracts';
 import 'symbiote-ui/tree/TreePanel';
 import 'symbiote-ui/ui/display';
-import { api, state, events, emit, getActiveRouteProjectId, skeletonMatchesProject } from '../../app.js';
+import { api, state, events, emit, getActiveRouteProjectId, skeletonMatchesProject } from '../../explorer-context.js';
 import { tPortal } from '../../common/localization.js';
 import { panelShowsProject } from '../../common/workspace-scope.js';
 import { frameOrTimeout } from '../../common/frame.js';

@@ -1,6 +1,6 @@
 // @ctx .context/web/panels/health-panel.ctx
 import Symbiote from '@symbiotejs/symbiote';
-import { api, state, events } from '../../app.js';
+import { api, state, events } from '../../explorer-context.js';
 import { tPortal } from '../../common/localization.js';
 import template from './HealthPanel.tpl.js';
 import css from './HealthPanel.css.js';

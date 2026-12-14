@@ -9,7 +9,7 @@ import {
   syncTreeFilter,
 } from 'symbiote-ui/ui/helpers';
 import 'symbiote-ui/tree/TreePanel';
-import { events, emit, state } from '../../app.js';
+import { events, emit, state } from '../../explorer-context.js';
 import { tPortal } from '../../common/localization.js';
 import template from './AgentPortalTree.tpl.js';
 import css from './AgentPortalTree.css.js';

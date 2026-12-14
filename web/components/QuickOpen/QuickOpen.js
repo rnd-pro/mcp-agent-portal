@@ -1,7 +1,7 @@
 // @ctx .context/web/components/quick-open.ctx
 import { QuickOpen as BaseQuickOpen, collectQuickOpenFilesFromSkeleton, searchQuickOpenItems } from 'symbiote-ui/ui/navigation';
 import { buildHash, getRoute, parseQuery } from 'symbiote-ui/layout';
-import { state, events, emit, api, getActiveRouteProjectId, skeletonMatchesProject } from '../../app.js';
+import { state, events, emit, api, getActiveRouteProjectId, skeletonMatchesProject } from '../../explorer-context.js';
 import { events as dashEvents } from '../../dashboard-state.js';
 import { tPortal } from '../../common/localization.js';
 import { skeletonSymbols } from '../../common/code-navigation.js';

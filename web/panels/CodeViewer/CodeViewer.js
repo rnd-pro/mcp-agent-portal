@@ -4,10 +4,10 @@ import {
   api,
   events,
   state,
-  formatStats,
   getActiveRouteProjectId,
   resolveProjectPath,
-} from "../../app.js";
+} from "../../explorer-context.js";
+import { formatStats } from "symbiote-ui/display/format-utils";
 import { buildHash, getRoute, parseQuery } from "symbiote-ui/layout";
 import { buildDirectoryInfo, getSourceLanguage, isDirectoryLikePath } from "symbiote-ui/ui/display";
 import { createSourceDocument } from "symbiote-ui/contracts";

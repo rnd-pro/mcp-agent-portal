@@ -1,6 +1,6 @@
 import Symbiote from '@symbiotejs/symbiote';
 import { emit as dashEmit } from '../../dashboard-state.js';
-import { emit as appEmit, getActiveRouteProjectId } from '../../app.js';
+import { emit as appEmit, getActiveRouteProjectId } from '../../explorer-context.js';
 import { tPortal } from '../../common/localization.js';
 import { loadProjectGraphMetadata } from '../../common/graph-metadata.js';
 import { createLatest, loadInto } from '../../common/request-scope.js';

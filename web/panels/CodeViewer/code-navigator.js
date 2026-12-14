@@ -2,7 +2,7 @@
 // with back and forward over the locations a jump leaves. Results are approximate (Project Graph matches names), and
 // the result list says so. Locations open through the shared `file-selected` event, so the tree and the route follow.
 import { getRoute, parseQuery } from 'symbiote-ui/layout';
-import { api, emit, state, getActiveRouteProjectId, skeletonMatchesProject } from '../../app.js';
+import { api, emit, state, getActiveRouteProjectId, skeletonMatchesProject } from '../../explorer-context.js';
 import { getJson } from '../../common/http.js';
 import { tPortal } from '../../common/localization.js';
 import { changedNodes, createNavigationHistory, fileOutline } from '../../common/code-navigation.js';

@@ -36,9 +36,10 @@ describe('route parameter contract', () => {
       assert.match(source, /updateParams\(\{\s*chat:/, `${relative} must update chat on the active route only`);
     }
 
-    assert.match(app, /let routeChat = routeChatId \? \(dashState\.chats \|\| \[\]\)\.find/);
-    assert.match(app, /let routeChatMismatch = routeChatId && \(!routeChat \|\| routeChat\.projectId !== projectId\);/);
-    assert.match(app, /let activeChatMismatch = dashState\.activeChatId && \(!activeChat \|\| activeChat\.projectId !== projectId\);/);
+    let router = readSource('web/workspace-router.js');
+    assert.match(router, /let routeChat = routeChatId \? \(dashState\.chats \|\| \[\]\)\.find/);
+    assert.match(router, /let routeChatMismatch = routeChatId && \(!routeChat \|\| routeChat\.projectId !== projectId\);/);
+    assert.match(router, /let activeChatMismatch = dashState\.activeChatId && \(!activeChat \|\| activeChat\.projectId !== projectId\);/);
     assert.match(agentChat, /if \(!chatId\) \{[\s\S]*dashState\.activeChatId = null;[\s\S]*active-chat-changed/);
   });
 

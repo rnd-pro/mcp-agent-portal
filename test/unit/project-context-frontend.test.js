@@ -11,7 +11,9 @@ function readSource(file) {
 
 describe('project scoped frontend data loading', () => {
   it('passes active project id through skeleton and file API calls', () => {
-    let source = readSource('web/app.js');
+    let app = readSource('web/app.js');
+    let router = readSource('web/workspace-router.js');
+    let source = readSource('web/explorer-context.js');
 
     assert.match(source, /function getProjectScopedPathArgs\(params = \{\}\)/);
     assert.match(source, /let projectId = getApiProjectId\(params\);/);
@@ -19,20 +21,20 @@ describe('project scoped frontend data loading', () => {
     assert.match(source, /"\/api\/skeleton": \{ name: "get_skeleton", args: p => getProjectScopedPathArgs\(p\) \}/);
     assert.match(source, /"\/api\/file": \{ name: "compact", args: p => \(\{ action: "compact_file", \.\.\.getProjectScopedPathArgs\(p\), beautify: true \}\) \}/);
     assert.match(source, /"\/api\/docs": \{ name: "docs", args: p => \(\{ action: "get", path: resolveProjectPath\('\.', getApiProjectId\(p\)\) \|\| '\.', file: p\.file \|\| p\.path, projectId: getApiProjectId\(p\) \}\) \}/);
-    assert.match(source, /api\('\/api\/skeleton', \{ projectId \}\)/);
-    assert.match(source, /if \(_currentProjectId !== projectId\) return;/);
-    assert.match(source, /\(state\.skeleton && skeletonMatchesProject\(state\.skeleton, projectId\)\)\n    \|\| _skeletonRequestProjectId === projectId;\n  if \(projectId === _currentProjectId && skeletonLoadedOrPending\)/);
+    assert.match(router, /api\('\/api\/skeleton', \{ projectId \}\)/);
+    assert.match(router, /if \(_currentProjectId !== projectId\) return;/);
+    assert.match(router, /\(state\.skeleton && skeletonMatchesProject\(state\.skeleton, projectId\)\)\n    \|\| _skeletonRequestProjectId === projectId;\n  if \(projectId === _currentProjectId && skeletonLoadedOrPending\)/);
     assert.match(source, /function skeletonMatchesProject\(skeleton, projectId\)/);
     assert.match(source, /function getActiveRouteProjectId\(\)/);
-    assert.match(source, /!t \|\| !skeletonMatchesProject\(t, getActiveRouteProjectId\(\)\)/);
+    assert.match(app, /skeleton && skeletonMatchesProject\(skeleton, getActiveRouteProjectId\(\)\)/);
     assert.match(source, /requiresPublicSource = String\(project\?\.path \|\| ''\)\.includes\('\/workspace\/public-projects\/'\)/);
     assert.match(source, /location\.pathname\.includes\('\/demos\/agent-portal-vr\/'\) && Boolean\(projectId\)/);
     assert.match(source, /if \(!sourceProjectId\) return !requiresPublicSource;/);
-    assert.match(source, /if \(!skeletonMatchesProject\(sk, projectId\)\) return;/);
+    assert.match(router, /if \(!skeletonMatchesProject\(sk, projectId\)\) return;/);
     assert.match(source, /routeProjectId \|\| dashState\.activeProjectId \|\| null/);
-    assert.match(source, /emit\('file-selected', \{ path: subPath, line, projectId, fromRoute: true \}\)/);
-    assert.match(source, /new URL\(path, baseUrl\)/);
-    assert.ok(source.includes("String(e.prefix || '').replace(/^\\/+/, '')"));
+    assert.match(router, /emit\('file-selected', \{ path: subPath, line, projectId, fromRoute: true \}\)/);
+    assert.match(app, /new URL\(path, baseUrl\)/);
+    assert.ok(app.includes("String(e.prefix || '').replace(/^\\/+/, '')"));
   });
 
   it('keeps explorer document loads scoped to the route project', () => {
@@ -58,7 +60,7 @@ describe('project scoped frontend data loading', () => {
 
   // Stage 1 S04/S07/S08: a failed skeleton left "Loading files..." forever and a failed file showed "// Error" as code.
   it('shows a failed skeleton or file load with Retry instead of a stuck or misleading state', () => {
-    let app = readSource('web/app.js');
+    let app = readSource('web/workspace-router.js');
     let fileTree = readSource('web/panels/FileTree/FileTree.js');
     let fileTreeTemplate = readSource('web/panels/FileTree/FileTree.tpl.js');
     let codeViewer = readSource('web/panels/CodeViewer/CodeViewer.js');
@@ -113,7 +115,7 @@ describe('project scoped frontend data loading', () => {
   });
 
   it('keeps the final project directory visible in the topbar path', () => {
-    let appSource = readSource('web/app.js');
+    let appSource = readSource('web/workspace-router.js');
     let styleSource = readSource('web/style.css');
 
     assert.match(appSource, /formatProjectPathForTopbar\(proj\.path\)/);
@@ -149,6 +151,7 @@ describe('project scoped frontend data loading', () => {
     let demoIndexSource = readSource('demo/index.html');
     let demoBuildSource = readSource('demo/build.js');
     let appSource = readSource('web/app.js');
+    let routerSource = readSource('web/workspace-router.js');
 
     for (let [name, source] of [
       ['web/index.html', indexSource],
@@ -160,21 +163,23 @@ describe('project scoped frontend data loading', () => {
       assert.equal(source.includes('id="app-layout"'), false, `${name} must not mount a global panel layout`);
     }
     assert.match(appSource, /import "\.\/components\/PgWorkspace\/PgWorkspace\.js";/);
-    assert.match(appSource, /function ensureWorkspace\(projectId\)/);
-    assert.match(appSource, /document\.createElement\('pg-workspace'\)/);
-    assert.match(appSource, /workspace\.setAttribute\('project-id', workspaceId\);/);
-    assert.match(appSource, /host\.querySelectorAll\('pg-workspace'\)/);
-    assert.match(appSource, /if \(workspace\.\$\.active === active\) return;/);
-    assert.match(appSource, /workspace\.isConnected && workspace\.\$ && workspace\.\$\.active !== active/);
-    assert.match(appSource, /workspace\.\$\.active = active;/);
-    assert.match(appSource, /activateWorkspace\(projectId\);/);
+    assert.match(routerSource, /function ensureWorkspace\(projectId\)/);
+    assert.match(routerSource, /document\.createElement\('pg-workspace'\)/);
+    assert.match(routerSource, /workspace\.setAttribute\('project-id', workspaceId\);/);
+    assert.match(routerSource, /host\.querySelectorAll\('pg-workspace'\)/);
+    assert.match(routerSource, /if \(workspace\.\$\.active === active\) return;/);
+    assert.match(routerSource, /workspace\.isConnected && workspace\.\$ && workspace\.\$\.active !== active/);
+    assert.match(routerSource, /workspace\.\$\.active = active;/);
+    assert.match(routerSource, /activateWorkspace\(projectId\);/);
     assert.match(appSource, /refreshActiveWorkspace\(projectId\);/);
-    assert.equal(appSource.includes("document.getElementById('app-layout')"), false);
-    assert.equal(appSource.includes("document.getElementById('app-sidebar')"), false);
-    assert.equal(appSource.includes('Legacy single-layout fallback'), false);
-    assert.equal(appSource.includes('_currentSection'), false);
-    assert.equal(appSource.includes('waitForElementApi'), false);
-    assert.equal(appSource.includes('getSectionsForScope'), false);
+    for (let source of [appSource, routerSource]) {
+      assert.equal(source.includes("document.getElementById('app-layout')"), false);
+      assert.equal(source.includes("document.getElementById('app-sidebar')"), false);
+      assert.equal(source.includes('Legacy single-layout fallback'), false);
+      assert.equal(source.includes('_currentSection'), false);
+      assert.equal(source.includes('waitForElementApi'), false);
+      assert.equal(source.includes('getSectionsForScope'), false);
+    }
   });
 
   it('declares a runtime base path before API calls are patched', () => {
@@ -226,7 +231,7 @@ describe('project scoped frontend data loading', () => {
     assert.match(appSource, /import \{ frameOrTimeout \} from "\.\/common\/frame\.js";/);
     assert.match(appSource, /registerGlobalParam\('project'\);\n  handleRoute\(\);\n\n  frameOrTimeout\(async \(\) => \{/);
     assert.equal(appSource.includes('requestAnimationFrame(async () => {'), false);
-    assert.match(appSource, /import \{ persistLayout, persistUiValue, readUiValue, writeStringCache \} from "\.\/common\/ui-state\.js";/);
+    assert.match(appSource, /import \{ persistLayout, readUiValue, writeStringCache \} from "\.\/common\/ui-state\.js";/);
     assert.match(appSource, /writeStringCache\("pg-explorer-layout", null\);/);
     assert.match(appSource, /writeStringCache\("pg-layout-v2", null\);/);
     assert.match(appSource, /writeStringCache\("pg-layout-v3", null\);/);
@@ -238,7 +243,8 @@ describe('project scoped frontend data loading', () => {
 
   it('sends the first project tool call only after the project list gave its root', () => {
     let source = readSource('web/app.js');
-    let api = source.slice(source.indexOf('export async function api('));
+    let context = readSource('web/explorer-context.js');
+    let api = context.slice(context.indexOf('export async function api('));
 
     assert.match(api, /if \(requestProjectId && !getProjectRoot\(requestProjectId\)\) await whenProjectRegistrySettled\(\);\n  let projectRoot = resolveProjectPath/);
     // The instance list loads beside the boot; its failure never stops the registry from settling.
@@ -249,8 +255,8 @@ describe('project scoped frontend data loading', () => {
 
   // Panels get the server's error text, cancellation and timeouts from the shared HTTP helpers.
   it('sends project graph reads through the shared MCP and HTTP helpers', () => {
-    let source = readSource('web/app.js');
-    let api = source.slice(source.indexOf('export async function api('), source.indexOf('export const events'));
+    let source = readSource('web/explorer-context.js');
+    let api = source.slice(source.indexOf('export async function api('));
 
     assert.match(api, /^export async function api\(endpoint, params = \{\}, options = \{\}\)/);
     assert.match(api, /if \(tool\) return mcpCall\(serverName, tool\.name, tool\.args\(params\), options\);/);

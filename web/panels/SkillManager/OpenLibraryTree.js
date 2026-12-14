@@ -8,7 +8,7 @@ import {
   syncTreeFilter,
 } from 'symbiote-ui/ui/helpers';
 import 'symbiote-ui/tree/TreePanel';
-import { emit } from '../../app.js';
+import { emit } from '../../explorer-context.js';
 import { tPortal } from '../../common/localization.js';
 import template from './OpenLibraryTree.tpl.js';
 import css from './OpenLibraryTree.css.js';

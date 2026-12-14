@@ -54,7 +54,7 @@ import 'symbiote-ui/ui/canvas';
 import 'symbiote-ui/ui/control';
 import 'symbiote-ui/ui/display';
 import { findConnectionPath, resolveSymbolFile } from 'symbiote-ui/graph';
-import { api, state, events, emit, getActiveRouteProjectId, skeletonMatchesProject } from '../app.js';
+import { api, state, events, emit, getActiveRouteProjectId, skeletonMatchesProject } from '../explorer-context.js';
 import { emit as dashEmit, events as dashEvents, state as dashState } from '../dashboard-state.js';
 import { persistUiValue, readUiValue } from '../common/ui-state.js';
 import { panelShowsProject } from '../common/workspace-scope.js';

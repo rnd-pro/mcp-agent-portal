@@ -212,7 +212,7 @@ describe('dashboard chat route', () => {
   });
 
   it('keeps project chat links active on the global dashboard route', () => {
-    let source = readSource('web/app.js');
+    let source = readSource('web/workspace-router.js');
 
     assert.match(
       source,

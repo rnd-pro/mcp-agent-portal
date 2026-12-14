@@ -3,7 +3,7 @@ import Symbiote from '@symbiotejs/symbiote';
 import { getSourceLanguage } from 'symbiote-ui/ui/display';
 import 'symbiote-ui/ui/list';
 import 'symbiote-ui/ui/layout';
-import { api, events, getActiveRouteProjectId, state } from '../../app.js';
+import { api, events, getActiveRouteProjectId, state } from '../../explorer-context.js';
 import { tPortal } from '../../common/localization.js';
 import { panelShowsProject } from '../../common/workspace-scope.js';
 import template from './CtxPanel.tpl.js';

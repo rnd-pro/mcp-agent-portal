@@ -88,10 +88,12 @@ describe('frameOrTimeout', () => {
 
   it('bounds the frame waits of the Explorer start-up, route file selection and first file load', () => {
     let app = readSource('web/app.js');
-    let route = app.slice(app.indexOf('function handleRoute()'), app.indexOf('function applyRuntimeTransaction('));
+    let router = readSource('web/workspace-router.js');
+    let route = router.slice(router.indexOf('function handleRoute()'), router.indexOf('/**', router.indexOf('function handleRoute()')));
     assert.match(route, /frameOrTimeout\(\(\) => \{\n\s+emit\('file-selected'/);
     assert.match(app, /handleRoute\(\);\n\n  frameOrTimeout\(async \(\) => \{/);
     assert.equal(app.includes('requestAnimationFrame'), false);
+    assert.equal(router.includes('requestAnimationFrame'), false);
 
     let viewer = readSource('web/panels/CodeViewer/CodeViewer.js');
     assert.match(viewer, /frameOrTimeout\(\(\) => this\._loadFile\(state\.activeFile, projectId\)\)/);
