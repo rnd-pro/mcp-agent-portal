@@ -1,16 +1,11 @@
 import Symbiote, { html } from '@symbiotejs/symbiote';
-import { configureLocalization } from 'symbiote-ui/locale';
 import 'symbiote-ui/ui/display';
 import 'symbiote-ui/ui/control';
 import { stateSync } from '../../state-sync.js';
 import { instanceList } from '../../common/instance-list.js';
 import { isTimeoutError } from '../../common/http.js';
 import { tPortal } from '../../common/localization.js';
-import { SHELL_STATUS_LOCALE_MESSAGES } from '../../common/shell-status-locales.js';
 import css from './LiveStatus.css.js';
-
-// Adds the shell status keys to the configured catalogs without changing the locale.
-configureLocalization({ messages: SHELL_STATUS_LOCALE_MESSAGES });
 
 // A reconnect inside this time shows nothing.
 const GRACE_MS = 1000;
