@@ -1,4 +1,4 @@
-import { resolveProjectDir } from '../git-working-changes.js';
+import { resolveProjectDir } from '../server/project-containment.js';
 import {
   readRangeChanges,
   readRangeFileDiff,

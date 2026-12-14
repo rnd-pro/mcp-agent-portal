@@ -4,7 +4,7 @@
 // they stay reachable only to agents and local clients. Agent Pool entries are the actions the UI already
 // offers (groups, pipelines, task controls); they change pool state, never project files.
 import path from 'node:path';
-import { knownProjectRoots, portalContainmentContext, resolveContainedPath } from './project-containment.js';
+import { knownProjectRoots, portalContainmentContext, resolveContainedPath, resolveProjectDir } from './project-containment.js';
 
 const ANY_ACTION = '*';
 
@@ -117,18 +117,6 @@ export function browserToolRefusal(serverName, method, params) {
 }
 
 /**
- * @param {any} args
- * @param {{ stateGraph?: any, projectRoot: string }} context
- * @returns {string}
- */
-function projectBase(args, context) {
-  if (!args?.projectId) return context.projectRoot;
-  let project = context.stateGraph?.getProjectHistory?.().find((item) => item.id === args.projectId);
-  if (!project?.path) throw new Error(`Unknown project: ${args.projectId}`);
-  return project.path;
-}
-
-/**
  * Refuses a tool call whose path arguments leave the registered project roots. `file` is relative to `path`.
  * @param {any} params - JSON-RPC params of a `tools/call`
  * @param {{ stateGraph?: any, projectRoot: string }} context
@@ -140,7 +128,7 @@ export async function toolPathRefusal(params, context) {
   let roots = knownProjectRoots(context);
   let base;
   try {
-    base = projectBase(args, context);
+    base = resolveProjectDir(args.projectId, context);
   } catch (error) {
     return error.message;
   }

@@ -3,8 +3,8 @@ import {
   MAX_DIFF_LINES,
   listWorkingChanges,
   readWorkingChangeDiff,
-  resolveProjectDir,
 } from '../git-working-changes.js';
+import { resolveProjectDir } from '../server/project-containment.js';
 
 const PROJECT_ID_PROPERTY = {
   type: 'string',

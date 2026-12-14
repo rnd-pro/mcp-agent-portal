@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import { knownProjectRoots, resolveContainedPath } from '../../src/node/server/project-containment.js';
+import { knownProjectRoots, resolveContainedPath, resolveProjectDir } from '../../src/node/server/project-containment.js';
 import { browserMcpCallRefusal, browserToolRefusal } from '../../src/node/server/browser-tool-policy.js';
 
 let base;
@@ -48,6 +48,45 @@ after(() => {
   fs.rmSync(base, {
     recursive: true,
     force: true,
+  });
+});
+
+describe('project roots', () => {
+  let registry = (projects) => ({
+    projectRoot: '/portal',
+    stateGraph: {
+      getProjectHistory: () => projects,
+    },
+  });
+
+  it('resolves registered projects by id only, to a root the containment check lists', () => {
+    let roots = registry([
+      {
+        id: 'p1',
+        path: '/work/p1/',
+      },
+      {
+        id: 'relative',
+        path: 'work/relative',
+      },
+      {
+        id: 'no-path',
+      },
+    ]);
+    assert.equal(resolveProjectDir('p1', roots), '/work/p1');
+    assert.equal(resolveProjectDir(null, roots), '/portal');
+    assert.deepEqual(knownProjectRoots(roots), [
+      '/portal',
+      '/work/p1',
+    ]);
+    for (let projectId of [
+      'missing',
+      'relative',
+      'no-path',
+    ]) {
+      assert.throws(() => resolveProjectDir(projectId, roots), /Unknown project/, projectId);
+    }
+    assert.throws(() => resolveProjectDir('p1', { projectRoot: '/portal' }), /Unknown project/);
   });
 });
 
