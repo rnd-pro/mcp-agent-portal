@@ -1,0 +1,196 @@
+// Dependency-free browser driver for the browser checks: a local headless Chrome (muted, temporary profile)
+// over the DevTools protocol through the existing `ws` dependency. CHROME_PATH selects the browser binary,
+// CHROME_DEBUG_PORT the debugging port (default: any free port).
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import WebSocket from 'ws';
+
+const CHROME_CANDIDATES = [
+  '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+  '/Applications/Chromium.app/Contents/MacOS/Chromium',
+  '/usr/bin/google-chrome',
+  '/usr/bin/chromium',
+  '/usr/bin/chromium-browser',
+];
+
+/** @returns {string | null} */
+export function findChrome() {
+  return [process.env.CHROME_PATH, ...CHROME_CANDIDATES].find((file) => file && fs.existsSync(file)) ?? null;
+}
+
+let delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+async function waitFor(read, timeoutMs, label) {
+  let started = Date.now();
+  while (Date.now() - started < timeoutMs) {
+    let value = await read();
+    if (value) return value;
+    await delay(100);
+  }
+  throw new Error(`timed out waiting for ${label}`);
+}
+
+/**
+ * The debugging port once Chrome answers on it: the fixed CHROME_DEBUG_PORT, or the one Chrome wrote to its profile.
+ * @param {string} profile
+ */
+async function readDebugPort(profile) {
+  let portFile = path.join(profile, 'DevToolsActivePort');
+  let port = process.env.CHROME_DEBUG_PORT || (fs.existsSync(portFile) && fs.readFileSync(portFile, 'utf8').split('\n')[0]);
+  if (!port) return null;
+  try {
+    let response = await fetch(`http://127.0.0.1:${port}/json/version`);
+    return response.ok ? port : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * @param {string} executable
+ */
+export async function launchChrome(executable) {
+  let profile = fs.mkdtempSync(path.join(os.tmpdir(), 'portal-browser-check-'));
+  let chrome = spawn(executable, [
+    `--remote-debugging-port=${process.env.CHROME_DEBUG_PORT || 0}`,
+    `--user-data-dir=${profile}`,
+    '--headless=new',
+    '--disable-gpu',
+    '--no-first-run',
+    '--no-default-browser-check',
+    '--mute-audio',
+    '--use-mock-keychain',
+    '--password-store=basic',
+    'about:blank',
+  ], {
+    stdio: [
+      'ignore',
+      'ignore',
+      'pipe',
+    ],
+    // The test preload moves HOME to a temporary folder; Chrome on macOS does not start its debugging endpoint
+    // without the account home, and it only writes into the temporary profile given above.
+    env: {
+      ...process.env,
+      HOME: os.userInfo().homedir,
+    },
+  });
+  let stderr = '';
+  chrome.stderr.on('data', (chunk) => {
+    stderr = `${stderr}${chunk}`.slice(-2000);
+  });
+  let close = async () => {
+    if (chrome.exitCode === null && chrome.signalCode === null) {
+      chrome.kill();
+      await new Promise((resolve) => chrome.once('exit', resolve));
+    }
+    fs.rmSync(profile, {
+      recursive: true,
+      force: true,
+      maxRetries: 5,
+    });
+  };
+  try {
+    let port = await waitFor(() => readDebugPort(profile), 30000, 'Chrome');
+    let targets = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json();
+    let pageTarget = targets.find((target) => target.type === 'page');
+    let page = await connectPage(pageTarget.webSocketDebuggerUrl);
+    return {
+      pid: chrome.pid,
+      page,
+      async close() {
+        page.close();
+        await close();
+      },
+    };
+  } catch (error) {
+    let exit = chrome.exitCode ?? chrome.signalCode;
+    await close();
+    throw new Error(`${error.message}${exit === null ? '' : ` (Chrome exited: ${exit})`}\n${stderr}`);
+  }
+}
+
+/**
+ * One page over the DevTools protocol: commands, page evaluation, viewport and request interception.
+ * @param {string} url
+ */
+async function connectPage(url) {
+  let socket = new WebSocket(url);
+  await new Promise((resolve, reject) => {
+    socket.once('open', resolve);
+    socket.once('error', reject);
+  });
+  let nextId = 0;
+  let pending = new Map();
+  let listeners = new Map();
+  socket.on('message', (raw) => {
+    let message = JSON.parse(String(raw));
+    if (message.id && pending.has(message.id)) {
+      let { resolve, reject } = pending.get(message.id);
+      pending.delete(message.id);
+      if (message.error) reject(new Error(message.error.message));
+      else resolve(message.result);
+    } else if (message.method) {
+      listeners.get(message.method)?.(message.params);
+    }
+  });
+  let send = (method, params = {}) => new Promise((resolve, reject) => {
+    nextId += 1;
+    pending.set(nextId, { resolve, reject });
+    socket.send(JSON.stringify({ id: nextId, method, params }));
+  });
+  /** @type {(request: { url: string, method: string }) => 'continue' | 'hold' | 'fail'} */
+  let route = () => 'continue';
+  let held = [];
+  listeners.set('Fetch.requestPaused', ({ requestId, request }) => {
+    let decision = route(request);
+    if (decision === 'hold') held.push(requestId);
+    else if (decision === 'fail') {
+      send('Fetch.fulfillRequest', {
+        requestId,
+        responseCode: 500,
+        responseHeaders: [{ name: 'Content-Type', value: 'application/json' }],
+        body: Buffer.from(JSON.stringify({ error: 'browser check: injected failure' })).toString('base64'),
+      }).catch(() => {});
+    } else {
+      send('Fetch.continueRequest', { requestId }).catch(() => {});
+    }
+  });
+  await send('Page.enable');
+  await send('Runtime.enable');
+  return {
+    send,
+    delay,
+    async evaluate(expression) {
+      let result = await send('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true });
+      if (result.exceptionDetails) throw new Error(result.exceptionDetails.exception?.description || result.exceptionDetails.text);
+      return result.result.value;
+    },
+    async viewport(width, height) {
+      await send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: false });
+    },
+    async open(url, settleMs) {
+      await send('Page.navigate', { url });
+      await delay(settleMs);
+    },
+    /**
+     * Routes matching requests (URL glob patterns) through `decide`; held requests stay pending until reset.
+     * @param {string[]} patterns
+     * @param {(request: { url: string, method: string }) => 'continue' | 'hold' | 'fail'} decide
+     */
+    async intercept(patterns, decide) {
+      route = decide;
+      await send('Fetch.enable', { patterns: patterns.map((urlPattern) => ({ urlPattern })) });
+    },
+    async resetIntercept() {
+      route = () => 'continue';
+      held = [];
+      await send('Fetch.disable');
+    },
+    close() {
+      socket.close();
+    },
+  };
+}

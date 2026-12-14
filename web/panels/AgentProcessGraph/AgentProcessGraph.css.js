@@ -14,17 +14,6 @@ canvas-graph {
   min-width: 0;
 }
 
-.apg-title {
-  min-width: 0;
-  overflow: hidden;
-  white-space: nowrap;
-  text-overflow: ellipsis;
-  color: var(--sn-sys-on-surface-dim);
-  font-family: var(--sn-font-mono);
-  font-size: 10px;
-  text-transform: uppercase;
-}
-
 .apg-layout-picker {
   min-width: 0;
   display: flex;

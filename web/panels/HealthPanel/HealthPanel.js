@@ -1,10 +1,12 @@
 // @ctx .context/web/panels/health-panel.ctx
 import Symbiote from '@symbiotejs/symbiote';
 import { api, state, events } from '../../app.js';
+import { tPortal } from '../../common/localization.js';
 import template from './HealthPanel.tpl.js';
 import css from './HealthPanel.css.js';
 import 'symbiote-ui/ui/display';
 import 'symbiote-ui/ui/surface';
+import 'symbiote-ui/ui/layout';
 
 export class HealthPanel extends Symbiote {
   init$ = {
@@ -44,18 +46,18 @@ export class HealthPanel extends Symbiote {
         grid.className = 'pg-health-grid';
         grid.replaceChildren(
           this._scoreCard(score, scoreClass, grade),
-          this._metricCard('code', 'Code', [
+          this._metricCard('code', tPortal('text.code'), [
             this._metric('Source files', files),
             this._metric('Functions', functions),
             this._metric('Classes', classes),
             this._metric('Exports', exportsCount),
           ]),
-          this._metricCard('bug_report', 'Issues', [
+          this._metricCard('bug_report', tPortal('paneHeader.issues'), [
             this._metric('Complexity', data.complexity || 0, data.complexity > 200),
             this._metric('JSDoc issues', data.jsdocIssues || 0, data.jsdocIssues > 10),
             this._metric('Undocumented', data.undocumented || 0, data.undocumented > 5),
           ]),
-          this._metricCard('speed', 'Cache Performance', [
+          this._metricCard('speed', tPortal('paneHeader.cachePerformance'), [
             this._metric('Cache hits', data.cache?.hits ?? '—'),
             this._metric('Cache misses', data.cache?.misses ?? '—'),
             this._metric('Hit rate', data.cache ? `${Math.round(data.cache.hits / (data.cache.hits + data.cache.misses) * 100)}%` : '—'),
@@ -106,12 +108,9 @@ export class HealthPanel extends Symbiote {
 
   _metricCard(iconName, title, metrics) {
     let card = document.createElement('sn-card');
-    let header = document.createElement('div');
-    header.className = 'pg-health-title';
-    let icon = document.createElement('span');
-    icon.className = 'material-symbols-outlined';
-    icon.textContent = iconName;
-    header.append(icon, document.createTextNode(title));
+    let header = document.createElement('sn-section-header');
+    header.setAttribute('icon', iconName);
+    header.setAttribute('heading', title);
     card.replaceChildren(header, ...metrics);
     return card;
   }

@@ -1,4 +1,5 @@
 import { tPortal } from '../common/localization.js';
+import 'symbiote-ui/ui/layout';
 
 export default `
   <graph-explorer-shell>
@@ -22,14 +23,13 @@ export default `
     </sn-button>
   </div>
   <div slot="legend" class="pcb-clusters" aria-label="${tPortal('text.semanticColorLegend')}" hidden></div>
-  <dialog slot="overlay" class="pcb-metadata-dialog" aria-labelledby="graph-metadata-title">
+  <dialog slot="overlay" class="pcb-metadata-dialog" aria-label="${tPortal('text.graphMetadata')}">
     <form method="dialog">
-      <header>
-        <h3 id="graph-metadata-title">${tPortal('text.graphMetadata')}</h3>
-        <sn-button class="pcb-icon-btn" variant="icon" data-action="close-graph-metadata" title="${tPortal('text.close')}" aria-label="${tPortal('text.close')}">
-          <span class="material-symbols-outlined">close</span>
+      <sn-section-header level="pane" heading="${tPortal('text.graphMetadata')}">
+        <sn-button slot="actions" class="pcb-icon-btn" variant="icon" data-action="close-graph-metadata" title="${tPortal('text.close')}" aria-label="${tPortal('text.close')}">
+          <span class="material-symbols-outlined" aria-hidden="true">close</span>
         </sn-button>
-      </header>
+      </sn-section-header>
       <textarea spellcheck="false" aria-label="${tPortal('text.graphMetadataJson')}" autocomplete="off"></textarea>
       <footer>
         <span class="pcb-metadata-status" role="status" aria-live="polite"></span>

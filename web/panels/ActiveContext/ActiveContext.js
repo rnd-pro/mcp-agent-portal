@@ -6,6 +6,7 @@ import { events } from '../../dashboard-state.js';
 import 'symbiote-ui/ui/control';
 import 'symbiote-ui/ui/display';
 import 'symbiote-ui/ui/list';
+import 'symbiote-ui/ui/layout';
 
 function makeEmptyState(message, variant = '') {
   let node = document.createElement('sn-empty-state');

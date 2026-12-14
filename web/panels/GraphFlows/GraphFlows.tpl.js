@@ -2,15 +2,11 @@ import { tPortal } from '../../common/localization.js';
 
 export default `
 <div class="flows-shell">
-  <header class="flows-header">
-    <div class="flows-title">
-      <span class="material-symbols-outlined">movie</span>
-      Flows
-    </div>
-    <sn-button variant="icon" ref="refreshBtn" title="Reload flows" aria-label="Reload flows">
-      <span class="material-symbols-outlined">refresh</span>
+  <sn-section-header level="pane" process-inner-html="false">
+    <sn-button slot="actions" variant="icon" ref="refreshBtn" title="${tPortal('paneHeader.reloadFlows')}" aria-label="${tPortal('paneHeader.reloadFlows')}">
+      <span class="material-symbols-outlined" aria-hidden="true">refresh</span>
     </sn-button>
-  </header>
+  </sn-section-header>
   <sn-async-state
     class="flows-region"
     ref="region"
