@@ -22,7 +22,10 @@ import { openResourcePolicy } from '../../common/open-resource-policy.js';
 import { createPanelPolling } from '../../common/panel-polling.js';
 import { getJson, postJson } from '../../common/http.js';
 import { createLatest } from '../../common/request-scope.js';
+import { frameOrTimeout } from '../../common/frame.js';
 import { createSettingsLoadState, saveFromControl } from './settings-load.js';
+import { ServerLifecycle, setStatus } from './server-lifecycle.js';
+import { SettingsNav } from './settings-nav.js';
 
 const MODEL_PROVIDERS = ['opencode', 'antigravity', 'claude', 'codex'];
 
@@ -75,17 +78,6 @@ function renderLink(url, label = url) {
   return link;
 }
 
-function setStatus(el, message, kind = "muted") {
-  el.textContent = message;
-  el.dataset.status = kind;
-}
-
-function _fmtTime(s) {
-  if (s <= 0) return "now";
-  let m = Math.floor(s / 60), sec = s % 60;
-  return m > 0 ? `${m}m ${sec}s` : `${sec}s`;
-}
-
 export class SettingsPanel extends Symbiote {
   init$ = {};
   _providerAuthRefreshInFlight = null;
@@ -96,7 +88,7 @@ export class SettingsPanel extends Symbiote {
   _polling = createPanelPolling([
     {
       everyMs: 5000,
-      run: () => this._fetchStatus(),
+      run: () => this._server?.fetchStatus(),
     },
     {
       everyMs: 3000,
@@ -118,9 +110,33 @@ export class SettingsPanel extends Symbiote {
     this.ref.policyNote.textContent = tPortal('settings.policyNote');
     renderIconTextButton(this.ref.openPolicyBtn, 'tune', tPortal('settings.openPolicy'));
     this.ref.openPolicyBtn.onclick = () => openResourcePolicy();
-    this.ref.refreshBtn.onclick = () => this.fetchInfo();
-    this.ref.restartBtn.onclick = () => this.restartServer();
-    this.ref.stopBtn.onclick = () => this.stopServer();
+    this._server = new ServerLifecycle({
+      status: this.ref.restartStatus,
+      uptime: this.ref.uptimeVal,
+      shutdown: this.ref.shutdownTimer,
+      shutdownMetric: this.ref.shutdownMetric,
+      refresh: () => this.fetchInfo(),
+    });
+    this._nav = new SettingsNav({
+      shell: this.ref.shell,
+      nav: this.ref.categoryNav,
+      search: this.ref.settingsSearch,
+      body: this.ref.sections,
+      empty: this.ref.searchEmpty,
+      saveControls: [this.ref.saveSettingsBtn],
+      savedCards: [this.ref.voiceCard, this.ref.integrationsCard, this.ref.agentPortalCard],
+      unsaved: this.ref.unsavedBadge,
+    });
+    this._nav.init();
+    this.addEventListener('panel-menu-action', /** @param {CustomEvent} event */ (event) => this._server.runMenuAction(event.detail?.actionId));
+    // The layout node takes menu actions once it is set up around the panel, a frame after the panel's own init.
+    frameOrTimeout(() => this.dispatchEvent(new CustomEvent('panel-menu-actions', {
+      bubbles: true,
+      composed: true,
+      detail: {
+        actions: this._server.menuActions(),
+      },
+    })));
     this.ref.saveSettingsBtn.onclick = () => this.saveSettings();
     this.ref.resetDataBtn.onclick = () => this.resetData();
     this.ref.lanAccessInput.onchange = () => this.saveNetworkAccessSettings();
@@ -137,7 +153,7 @@ export class SettingsPanel extends Symbiote {
     this._renderLocaleModeOptions();
     this.fetchInfo();
     this.fetchSettings();
-    this._fetchStatus();
+    this._server.fetchStatus();
     this._fetchNetworkApprovals();
     globalThis.document?.addEventListener?.('visibilitychange', this._onProviderAuthVisibilityChange, { signal: this._teardown.signal });
   }
@@ -163,6 +179,7 @@ export class SettingsPanel extends Symbiote {
       this._applyAgentPortalSettings(r.agentPortal || {});
       if (this._lastNetworkAccess) this._renderNetworkAccess(this._lastNetworkAccess);
       this._settingsLoad.succeed();
+      this._nav?.setDirty(false);
     } catch (e) {
       this._settingsLoad.fail(e);
     }
@@ -197,6 +214,7 @@ export class SettingsPanel extends Symbiote {
         let voiceInput = this._readVoiceInputSettings();
         await postJson('/api/settings', { telegramToken, telegramChatId, localization, voiceInput, agentPortal });
         this._settings = { ...this._settings, telegramToken, telegramChatId, localization, voiceInput, agentPortal };
+        this._nav?.setDirty(false);
         btn.textContent = tPortal('text.savedRestart');
         setTimeout(() => {
           btn.textContent = tPortal('text.save');
@@ -439,31 +457,6 @@ export class SettingsPanel extends Symbiote {
     }
   }
 
-  async _fetchStatus() {
-    try {
-      let r = await fetch("/api/server-status").then((res) => {
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        return res.json();
-      });
-      this.ref.uptimeVal.textContent = _fmtTime(r.uptime);
-      if (r.shutdownAt !== null && r.shutdownAt > 0) {
-        this.ref.shutdownTimer.textContent = _fmtTime(r.shutdownAt);
-        this.ref.shutdownMetric.setAttribute("status", "warning");
-      } else {
-        let clients = r.agents + r.monitors;
-        this.ref.shutdownTimer.textContent = tPortal(
-          clients === 1 ? 'text.activeClientCount' : 'text.activeClientsCount',
-          { count: clients },
-        );
-        this.ref.shutdownMetric.setAttribute("status", "success");
-      }
-    } catch {
-      this.ref.shutdownTimer.textContent = "—";
-      this.ref.uptimeVal.textContent = "—";
-      this.ref.shutdownMetric.removeAttribute("status");
-    }
-  }
-
   async _fetchNetworkApprovals() {
     try {
       let r = await fetch('/api/network-auth/pending').then((res) => res.json());
@@ -530,52 +523,6 @@ export class SettingsPanel extends Symbiote {
     await this._fetchNetworkApprovals();
   }
 
-  async stopServer() {
-    if (!(await uiConfirm(tPortal('text.stopServerConfirm')))) return;
-    try {
-      let res = await fetch("/api/stop", { method: "POST" });
-      if (!res.ok) {
-        let body = await res.json().catch(() => ({}));
-        throw new Error(body.error || `HTTP ${res.status}`);
-      }
-      setStatus(this.ref.restartStatus, tPortal('text.serverStopped'), "error");
-    } catch (e) {
-      setStatus(this.ref.restartStatus, tPortal('text.errorWithMessage', { message: e.message }), "error");
-    }
-  }
-
-  async restartServer() {
-    let t = this.ref.restartStatus;
-    setStatus(t, tPortal('text.restartingServer'), "warning");
-    try {
-      let res = await fetch("/api/restart", { method: "POST" });
-      if (!res.ok) {
-        let body = await res.json().catch(() => ({}));
-        throw new Error(body.error || `HTTP ${res.status}`);
-      }
-      setStatus(t, tPortal('text.serverStoppedReconnecting'), "warning");
-      let retries = 0;
-      let timer = setInterval(async () => {
-        retries++;
-        try {
-          if ((await fetch("/api/project-info")).ok) {
-            clearInterval(timer);
-            setStatus(t, tPortal('text.serverRestarted'), "success");
-            this.fetchInfo();
-            setTimeout(() => { setStatus(t, "", "muted"); }, 3000);
-            return;
-          }
-        } catch (e) { /* expected — server is restarting */ }
-        if (retries > 15) {
-          clearInterval(timer);
-          setStatus(t, tPortal('text.serverRestartFailed'), "error");
-        }
-      }, 1000);
-    } catch (e) {
-      setStatus(t, tPortal('text.errorWithMessage', { message: e.message }), "error");
-    }
-  }
-
   fetchInfo() {
     return this._saves.run(settingsScope('info'), () => this._loadInfo());
   }
@@ -605,7 +552,7 @@ export class SettingsPanel extends Symbiote {
       this._applyProviderAuth(modelsInfo.providerAuth || { providers: {} }, { render: false, notify: true });
       this._renderProviderTabs();
       if (this._codexDiscovery?.error && this._providers.includes('codex')) {
-        this._setModelStatus(`Codex discovery: ${this._codexDiscovery.error}`, 'error');
+        this._setModelStatus(tPortal('settingsNav.codexDiscovery', { error: this._codexDiscovery.error }), 'error');
       }
       
       this.ref.backendCard.replaceChildren(
@@ -622,10 +569,10 @@ export class SettingsPanel extends Symbiote {
       n.replaceChildren();
       if (Array.isArray(instances) && instances.length > 0) {
         for (let inst of instances) {
-          let uptime = inst.startedAt ? `${Math.round((Date.now() - inst.startedAt) / 60000)} min` : "—";
+          let uptime = inst.startedAt ? tPortal('settingsNav.minutes', { count: Math.round((Date.now() - inst.startedAt) / 60000) }) : "—";
           let s = document.createElement("sn-card");
           s.replaceChildren(
-            renderMetric(tPortal('text.name'), inst.name || "unknown"),
+            renderMetric(tPortal('text.name'), inst.name || tPortal('settingsNav.unknownName')),
             renderMetric(tPortal('text.path'), inst.project || inst.projectPath || "—"),
             renderMetric("PID", inst.pid),
             renderMetric(tPortal('text.port'), inst.port ?? "—"),

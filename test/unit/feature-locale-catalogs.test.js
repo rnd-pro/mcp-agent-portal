@@ -8,6 +8,7 @@ import { configurePortalLocalization, tPortal } from '../../web/common/localizat
 import { CHROME_LOCALE_MESSAGES } from '../../web/common/chrome-locales.js';
 import { NAVIGATION_LOCALE_MESSAGES } from '../../web/common/navigation-locales.js';
 import { PANE_HEADER_LOCALE_MESSAGES } from '../../web/common/pane-header-locales.js';
+import { RESOURCE_SETTINGS_LOCALE_MESSAGES } from '../../web/common/resource-settings-locales.js';
 import { REVIEW_LOCALE_MESSAGES } from '../../web/common/review-locales.js';
 import { SHELL_STATUS_LOCALE_MESSAGES } from '../../web/common/shell-status-locales.js';
 
@@ -15,6 +16,7 @@ const FEATURE_CATALOGS = {
   chrome: CHROME_LOCALE_MESSAGES,
   navigation: NAVIGATION_LOCALE_MESSAGES,
   paneHeader: PANE_HEADER_LOCALE_MESSAGES,
+  resourceSettings: RESOURCE_SETTINGS_LOCALE_MESSAGES,
   review: REVIEW_LOCALE_MESSAGES,
   shellStatus: SHELL_STATUS_LOCALE_MESSAGES,
 };

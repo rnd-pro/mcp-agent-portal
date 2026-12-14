@@ -3,8 +3,47 @@ export default`
 pg-settings-panel {
   display: block;
   height: 100%;
-  overflow-y: auto;
-  padding: 16px;
+}
+
+pg-settings-panel {
+  .stg-shell {
+    height: 100%;
+    --sn-list-detail-border: transparent;
+    --sn-list-detail-radius: 0;
+  }
+
+  .stg-search {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .stg-detail,
+  .stg-section {
+    display: flex;
+    flex-direction: column;
+    gap: var(--sn-step-6);
+    --sn-card-margin-block-end: 0;
+  }
+
+  .stg-section,
+  .stg-section > *,
+  .stg-detail > * {
+    &[hidden] {
+      display: none;
+    }
+  }
+
+  .stg-shell:not([searching]) .stg-section > sn-section-header {
+    display: none;
+  }
+
+  .stg-detail > .stg-status {
+    margin: 0;
+
+    &:empty {
+      display: none;
+    }
+  }
 }
 
 .stg-actions {
@@ -68,10 +107,6 @@ pg-settings-panel {
 
 .stg-instance-section {
   margin-block-end: 16px;
-}
-
-.stg-save-btn {
-  align-self: flex-start;
 }
 
 .stg-search-icon {
