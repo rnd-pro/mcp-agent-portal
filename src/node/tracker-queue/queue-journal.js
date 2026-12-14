@@ -23,6 +23,7 @@ import { readStateJson } from '../../../packages/agent-pool-mcp/src/isolation/st
  * @property {string} [lastStatus] the row status at the last poll
  * @property {string} [writtenStatus] the status this queue last wrote (never an event)
  * @property {boolean} [paused] paused by a status event
+ * @property {number} [statusEvents] status events (pause, resume, cancellation, owner response) delivered so far
  * @property {string[]} [handled] logical event keys already delivered
  * @property {string} [reason]
  * @property {string} [reported] the run state last written to the row: 'running' or 'waiting:<kind>:<reason>'

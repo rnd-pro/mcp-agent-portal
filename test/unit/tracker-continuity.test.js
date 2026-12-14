@@ -214,6 +214,37 @@ describe('tracker intake continuity', () => {
     assert.deepEqual(dispatcher.events.map(event => event.kind), ['pause']);
   });
 
+  it('pauses and resumes a task again each time the owner moves its row to Paused and back', async () => {
+    let source = memorySource([
+      {
+        title: 'Paused twice',
+        assignee: 'worker-1',
+        status: 'To do',
+      },
+    ]);
+    let dispatcher = fakeDispatcher();
+    dispatcher.statuses.set(`session-${source.records[0].id}`, 'running');
+    let queue = queueFor(source, {
+      dispatcher,
+    });
+    await queue.poll();
+    for (let status of [
+      'Paused',
+      'New',
+      'Paused',
+      'New',
+    ]) {
+      source.records[0].status = status;
+      await queue.poll();
+    }
+    assert.deepEqual(dispatcher.events.map(event => event.kind), [
+      'pause',
+      'resume',
+      'pause',
+      'resume',
+    ]);
+  });
+
   it('stops the run here when another owner holds a live claim after this lease ran out', async () => {
     let source = memorySource([
       {

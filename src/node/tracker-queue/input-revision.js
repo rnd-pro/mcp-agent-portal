@@ -176,9 +176,11 @@ export function detectTaskEvents({ entry, task, assignedHere, snapshot, statusEv
     if (statusEvent === 'pause') next.paused = true;
     if (statusEvent === 'resume') next.paused = false;
     if (statusEvent) {
+      // Counted per task: a second pause (or resume) at the same input revision is a new event, not a repeat.
+      next.statusEvents = (entry.statusEvents ?? 0) + 1;
       events.push({
         kind: statusEvent,
-        key: `${entry.taskId}:${statusEvent}:${revision}:${status}`,
+        key: `${entry.taskId}:${statusEvent}:${revision}:${status}:${next.statusEvents}`,
         revision,
         status: task.status,
       });
