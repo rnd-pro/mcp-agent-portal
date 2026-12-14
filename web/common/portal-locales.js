@@ -680,6 +680,11 @@ export const PORTAL_LOCALE_MESSAGES = Object.freeze({
     'portal.changes.refreshFailed': 'Could not refresh the changes, showing the last loaded list.',
     'portal.changes.diffFailed': 'Could not load the diff.',
     'portal.changes.diffRefreshFailed': 'Could not refresh the diff, showing the last loaded one.',
+    // Tasks and runtime views: failed polls and results.
+    'portal.peerReview.statusFailed': 'Could not read the review status: {message}',
+    'portal.peerReview.resultFailed': 'Could not read the review result: {message}',
+    'portal.runtime.stale': 'Runtime status is not answering ({errors}). Showing the last known state.',
+    'portal.topology.noAnswer': 'No answer',
     // Explorer, chat and settings: failure and retry states.
     'portal.text.retry': 'Retry',
     'portal.explorer.filesFailed': 'Could not load the project files.',
@@ -2023,6 +2028,11 @@ export const PORTAL_LOCALE_MESSAGES = Object.freeze({
     'portal.changes.refreshFailed': 'Не удалось обновить изменения, показан последний загруженный список.',
     'portal.changes.diffFailed': 'Не удалось загрузить diff.',
     'portal.changes.diffRefreshFailed': 'Не удалось обновить diff, показан последний загруженный.',
+    // Tasks and runtime views: failed polls and results.
+    'portal.peerReview.statusFailed': 'Не удалось получить статус ревью: {message}',
+    'portal.peerReview.resultFailed': 'Не удалось получить результат ревью: {message}',
+    'portal.runtime.stale': 'Статус среды выполнения не отвечает ({errors}). Показано последнее известное состояние.',
+    'portal.topology.noAnswer': 'Нет ответа',
     // Explorer, chat and settings: failure and retry states.
     'portal.text.retry': 'Повторить',
     'portal.explorer.filesFailed': 'Не удалось загрузить файлы проекта.',
@@ -3366,6 +3376,11 @@ export const PORTAL_LOCALE_MESSAGES = Object.freeze({
     'portal.changes.refreshFailed': 'No se pudieron actualizar los cambios; se muestra la última lista cargada.',
     'portal.changes.diffFailed': 'No se pudo cargar el diff.',
     'portal.changes.diffRefreshFailed': 'No se pudo actualizar el diff; se muestra el último cargado.',
+    // Tasks and runtime views: failed polls and results.
+    'portal.peerReview.statusFailed': 'No se pudo leer el estado de la revisión: {message}',
+    'portal.peerReview.resultFailed': 'No se pudo leer el resultado de la revisión: {message}',
+    'portal.runtime.stale': 'El estado del entorno no responde ({errors}). Se muestra el último estado conocido.',
+    'portal.topology.noAnswer': 'Sin respuesta',
     // Explorer, chat and settings: failure and retry states.
     'portal.text.retry': 'Reintentar',
     'portal.explorer.filesFailed': 'No se pudieron cargar los archivos del proyecto.',

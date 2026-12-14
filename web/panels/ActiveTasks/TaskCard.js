@@ -32,6 +32,7 @@ export class TaskCard extends Symbiote {
     hideTracked: true,
     hideCancel: true,
     hideFinish: false,
+    busy: false,
   };
 }
 
@@ -55,8 +56,8 @@ TaskCard.template = html`
     </div>
   </div>
   <div slot="footer" class="task-card-actions">
-    <sn-button variant="danger" process-inner-html="false" ${{ hidden: 'hideCancel', '@data-task-id': 'id', onclick: '^onCancelTask' }}><span ${{ textContent: 'cancelText' }}></span></sn-button>
-    <sn-button process-inner-html="false" ${{ hidden: 'hideFinish', '@data-task-id': 'id', onclick: '^onFinishTask' }}><span ${{ textContent: 'finishText' }}></span></sn-button>
+    <sn-button variant="danger" process-inner-html="false" ${{ hidden: 'hideCancel', '@data-task-id': 'id', '@loading': 'busy', onclick: '^onCancelTask' }}><span ${{ textContent: 'cancelText' }}></span></sn-button>
+    <sn-button process-inner-html="false" ${{ hidden: 'hideFinish', '@data-task-id': 'id', '@loading': 'busy', onclick: '^onFinishTask' }}><span ${{ textContent: 'finishText' }}></span></sn-button>
   </div>
 </sn-card>
 `;

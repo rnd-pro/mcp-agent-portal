@@ -5,6 +5,7 @@ import cssLocal from './TopologyPanel.css.js';
 import { createPanelPolling } from '../../common/panel-polling.js';
 import { sharedUiStyles as cssShared } from 'symbiote-ui/ui/helpers';
 import 'symbiote-ui/ui/display';
+import { tPortal } from '../../common/localization.js';
 
 const TOPOLOGY_COLUMNS = [
   { key: 'name', label: 'Node ID' },
@@ -55,19 +56,31 @@ export class TopologyPanel extends Symbiote {
     this._polling.resume();
   }
 
+  _instances = [];
+
+  // A failed poll keeps the last rows and marks every node as not answering instead of "Connected".
   async fetchTopology() {
     try {
       let res = await fetch('/api/instances');
-      if (res.ok) {
-        let instances = await res.json();
-        this.renderTable(instances);
-      }
-    } catch (err) {
-      console.warn('Failed to fetch topology:', err);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      this._instances = await res.json();
+      this.renderTable(this._instances);
+    } catch {
+      this.renderTable(this._instances, {
+        answering: false,
+      });
     }
   }
 
-  renderTable(instances) {
+  /**
+   * @param {any[]} instances
+   * @param {{ answering?: boolean }} [options]
+   */
+  renderTable(instances, { answering = true } = {}) {
+    let status = answering ? null : {
+      label: tPortal('topology.noAnswer'),
+      variant: 'warning',
+    };
     let rows = [this.createTopologyRow({
       name: 'portal-master',
       color: 'var(--sn-sys-accent)',
@@ -76,6 +89,7 @@ export class TopologyPanel extends Symbiote {
       location: 'localhost',
       agentsText: '-',
       statusText: 'Active',
+      status,
     })];
 
     for (let inst of instances) {
@@ -89,13 +103,14 @@ export class TopologyPanel extends Symbiote {
         location,
         agentsText: inst.agents || 0,
         statusText: 'Connected',
+        status,
       }));
     }
 
     this.ref.dataTable.setRows(rows);
   }
 
-  createTopologyRow({ name, color, typeText, typeClass, location, agentsText, statusText }) {
+  createTopologyRow({ name, color, typeText, typeClass, location, agentsText, statusText, status }) {
     return {
       id: name,
       cells: {
@@ -103,7 +118,7 @@ export class TopologyPanel extends Symbiote {
         type: { badge: { label: typeText, variant: typeClass } },
         location: { text: location || 'localhost' },
         agents: { text: String(agentsText), align: 'end' },
-        status: { badge: { label: statusText, variant: 'success' } },
+        status: { badge: status || { label: statusText, variant: 'success' } },
       },
     };
   }

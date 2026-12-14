@@ -5,6 +5,7 @@ import 'symbiote-ui/ui/display';
 import 'symbiote-ui/ui/surface';
 import { tPortal } from '../../common/localization.js';
 import { createPanelPolling } from '../../common/panel-polling.js';
+import { createLatest } from '../../common/request-scope.js';
 import cssLocal from './RuntimeControl.css.js';
 import { createDevPlaneRuntimeSummary } from './dev-plane-summary.js';
 import template from './RuntimeControl.tpl.js';
@@ -93,6 +94,9 @@ export class RuntimeControl extends Symbiote {
     },
   ]);
 
+  _requests = createLatest();
+  _hasRuntime = false;
+
   initCallback() {
     this.ref.refreshBtn.onclick = () => this.loadRuntime();
     this.loadRuntime();
@@ -116,32 +120,45 @@ export class RuntimeControl extends Symbiote {
     this._polling.resume();
   }
 
-  async loadRuntime(options = {}) {
-    if (!options.silent) this._setBanner('loading', tPortal('text.loadingRuntimeStatus'));
+  // One request at a time: a press during a poll joins it. A failed poll keeps the last state and its update time,
+  // under a warning that it is the last known state, instead of replacing it with dashes.
+  loadRuntime(options = {}) {
+    return this._requests.run({
+      project: 'global',
+      tab: 'runtime',
+      panel: 'runtime-control',
+      operation: 'load',
+    }, () => this._loadRuntime(options));
+  }
 
-    let [runtimeResult] = await Promise.allSettled([
-      fetchJson('/api/runtime'),
-    ]);
-
-    let runtime = runtimeResult.status === 'fulfilled' ? runtimeResult.value : null;
-    let hasInstances = Array.isArray(runtime?.instances);
-    let status = runtime?.server || null;
-    let instances = hasInstances
-      ? runtime.instances
-      : [];
-    let errors = [];
-
-    if (runtimeResult.status === 'rejected') errors.push(runtimeResult.reason.message);
-
-    this._renderSummary(status, instances, hasInstances, runtime?.devPlane);
-    this._renderInstances(instances, hasInstances);
-
-    if (errors.length) {
-      this._setBanner('error', tPortal('text.runtimeDataUnavailable', { errors: errors.join('; ') }));
-    } else {
-      this._clearBanner();
+  async _loadRuntime(options) {
+    if (!options.silent) {
+      this.ref.refreshBtn.loading = true;
+      if (!this._hasRuntime) this._setBanner('loading', tPortal('text.loadingRuntimeStatus'));
     }
-
+    let runtime = null;
+    let failure = '';
+    try {
+      runtime = await fetchJson('/api/runtime');
+    } catch (error) {
+      failure = error.message;
+    } finally {
+      this.ref.refreshBtn.loading = false;
+    }
+    if (failure && this._hasRuntime) {
+      this._setBanner('warning', tPortal('runtime.stale', { errors: failure }));
+      return;
+    }
+    let hasInstances = Array.isArray(runtime?.instances);
+    let instances = hasInstances ? runtime.instances : [];
+    this._renderSummary(runtime?.server || null, instances, hasInstances, runtime?.devPlane);
+    this._renderInstances(instances, hasInstances);
+    if (failure) {
+      this._setBanner('error', tPortal('text.runtimeDataUnavailable', { errors: failure }));
+      return;
+    }
+    this._hasRuntime = true;
+    this._clearBanner();
     this.ref.updatedAt.textContent = tPortal('text.updatedAt', { time: new Date().toLocaleTimeString() });
   }
 
@@ -212,6 +229,10 @@ export class RuntimeControl extends Symbiote {
   }
 
   _setBanner(kind, message) {
+    let variant = kind === 'loading' ? 'running' : kind;
+    let banner = this.ref.stateBanner;
+    // The same failure on the next poll is not announced again.
+    if (!banner.hasAttribute('hidden') && banner.getAttribute('variant') === variant && banner.textContent === message) return;
     this.ref.stateBanner.removeAttribute('hidden');
     this.ref.stateBanner.setAttribute('variant', kind === 'loading' ? 'running' : kind);
     this.ref.stateBanner.textContent = message;
