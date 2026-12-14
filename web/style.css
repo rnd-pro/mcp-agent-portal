@@ -66,6 +66,19 @@ html, body {
   letter-spacing: 0.5px;
 }
 
+.app-env-badge {
+  padding: 2px 8px;
+  border-radius: 10px;
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--sn-sys-on-warning-container);
+  background: var(--sn-sys-warning-container);
+
+  &[hidden] {
+    display: none;
+  }
+}
+
 .topbar-center {
   position: absolute;
   left: 50%;

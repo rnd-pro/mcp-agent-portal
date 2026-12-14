@@ -24,9 +24,9 @@ const SIGNALS = injectedSignals({
   diskFreeMb: 100_000,
 });
 
-function getHost(routes) {
+async function getHost(routes) {
   let response = {};
-  routes['GET /api/runtime/host']({}, {
+  await routes['GET /api/runtime/host']({}, {
     writeHead: (status) => {
       response.status = status;
     },
@@ -105,7 +105,7 @@ describe('GET /api/runtime/host', () => {
     let build = await request(702, 'build', 'C');
     await operations.release(build.lease.leaseId, { exitReason: 'success', exitCode: 0 });
 
-    let { status, body } = getHost(createRuntimeRoutes({ proxyManager: null, projectRoot: dir, operations }));
+    let { status, body } = await getHost(createRuntimeRoutes({ proxyManager: null, projectRoot: dir, operations }));
 
     assert.equal(status, 200);
     assert.equal(body.ok, true);
@@ -129,5 +129,28 @@ describe('GET /api/runtime/host', () => {
     assert.equal(body.history.length, 1);
     assert.equal(body.history[0].exitReason, 'success');
     assert.doesNotMatch(JSON.stringify(body), /abc123/);
+  });
+  it('reconciles a crashed holder before showing it: no running lease, a history entry with the reason', async () => {
+    let crashed = await request(710, 'build', 'D');
+    processes.delete(710);
+    clock.now += 1000;
+    let { body } = await getHost(createRuntimeRoutes({ proxyManager: null, projectRoot: dir, operations }));
+    assert.deepEqual(body.leases, []);
+    let entry = body.history.find(item => item.leaseId === crashed.lease.leaseId);
+    assert.equal(entry.exitReason, 'abandoned_granted');
+    assert.equal(entry.lost.reason, 'holder process gone');
+    assert.equal(body.modes.sandbox.available, false);
+  });
+
+  it('marks a Portal running as an isolated run as a synthetic environment', () => {
+    let response = {};
+    createRuntimeRoutes({ proxyManager: null, projectRoot: dir, operations })['GET /api/runtime/environment']({}, {
+      writeHead: () => {},
+      end: (body) => {
+        response = JSON.parse(body);
+      },
+    });
+    assert.equal(response.synthetic, true, 'the test preload makes this process an isolated run');
+    assert.equal(response.modes.isolated.available, true);
   });
 });
