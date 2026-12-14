@@ -184,6 +184,10 @@ Ownership is split in two, with one decision point. The Portal resolves the poli
 
 The resource editor (Resource Groups panel, policy view: `web/panels/GroupManager/ResourcePolicy.js`) edits enabled providers, the exact model of each tier, every layer and the soft and hard run limits per stage (default 600 and 1200 seconds), shows which stage limits each launch path uses (`run-limit-map.js`; limits count from the process start, so a wait for capacity is excluded), and previews the effective route of each stage for a project, role and complexity with the layer of each value and Agent Pool's launch verdict, before saving. It saves through `/api/settings/resource-policy` with the loaded revision, and Agent Pool reads the policy on every launch, so a saved change applies to the next eligible run without a restart.
 
+### Workflow capabilities
+
+Workflow steps name capabilities (image, speech, vision, custom), kept apart from the executor guarantees of the routing policy. `agentPortal.capabilities` routes them to resources through layers that only narrow. Each task intake resolves a capability grant beside role, skills and context and puts it into the task scope. The per-task secret binds that scope on the server. The hub's `capabilities` door lists and invokes only granted capabilities, and Agent Pool checks the grant before any lease or dispatch. Details, refusal reasons, extensions and a runnable demo: [docs/capabilities.md](docs/capabilities.md).
+
 ### Project orchestrator sessions and stage boundaries
 
 Each project has one durable orchestrator chat and Claude session (`src/node/project-orchestrators.js`, keyed by project id or base repo, stored in the `projectOrchestrators` collection). Orchestrate and scope turns of every card of the project resume that session in the base repo, one turn at a time (a busy session is an `orchestrator_busy` admission wait), and each turn is one process that exits: nothing runs between turns. One turn at a time holds across Portal processes sharing the state directory: a turn takes the project's lease file (`project-orchestrators/<key>.lease` next to the state snapshot, `src/node/orchestration/orchestrator-lease.js`) and releases it when its run settles; a lease left by a dead process or a settled run is taken over. The session belongs to the project and provider, not to a model: a tier change or an escalation resumes it on the newly routed model, and a provider change starts a new chat that keeps the previous one in `previousChatIds`. A completed orchestrate turn hands the card to the execute stage with its plan in `metadata.plan`; executor chats are children of the project orchestrator chat, and execute, audit and publish keep card-owned chats and worktrees.
@@ -294,6 +298,7 @@ Host-level product policy remains in `web/` and `src/`: route composition, proje
 | **Telegram** | `src/node/plugins/telegram/` | Chat bot + alert notifications |
 | Slack | `src/node/plugins/slack/` | Block Kit webhook alerts |
 | GitHub | `src/node/plugins/github/` | Crash → GitHub Issue |
+| Capabilities | `src/node/plugins/capabilities/` | Capability door on the MCP hub (granted capabilities only) |
 
 ### Gateway Layer
 

@@ -1,6 +1,6 @@
 // The Portal side of a delegation's run preparation: gathers the inputs of prepareRunContext from the state
-// graph, the portal config and the google-workspace plugin, resolves the task's access scope, applies the
-// result to the delegate_task
+// graph, the portal config and the google-workspace plugin, resolves the task's access scope with its
+// capability grant (resource-policy/capability-grant.js), applies the result to the delegate_task
 // arguments and keeps the latest record per chat (`runPreparations/<chatId>`), against which the next
 // preparation names its triggers.
 import { claudeRunGuard } from '../../../packages/agent-pool-mcp/src/runner/claude-run-guard.js';
@@ -8,6 +8,7 @@ import { readConfig } from '../config-store.js';
 import { pluginServices } from '../plugins/plugin-services.js';
 import { PRODUCTS } from '../google-workspace/permissions.js';
 import { resolveTaskScope, taskScopeSummary } from '../google-workspace/task-scope.js';
+import { delegatingGrant, intakeCapabilityGrant } from '../resource-policy/capability-grant.js';
 import { prepareRunContext } from './run-preparation.js';
 import { cloudTeamMemory } from './team-memory-agents.js';
 
@@ -81,6 +82,14 @@ export async function prepareDelegationContext(stateGraph, args, options) {
     stage: args.stage ?? null,
     readOnly: args.read_only === true,
   });
+  let capabilityGrant = intakeCapabilityGrant({
+    config,
+    role: args.agent_slug ?? null,
+    projectId: options.projectId ?? null,
+    request: args.capability_request ?? null,
+    readOnly: guard.readOnly,
+    parent: delegatingGrant(stateGraph, options.contextChat),
+  });
   // One resolved scope per task: the preparation's access check, Agent Pool's run guard, the hub and a
   // consultation of the task all use it (task-scope.js).
   let scope = resolveTaskScope({
@@ -90,6 +99,7 @@ export async function prepareDelegationContext(stateGraph, args, options) {
     projectId: options.projectId ?? null,
     workItem,
     readOnly: guard.readOnly,
+    capabilities: capabilityGrant,
   });
   let result = await prepareRunContext({
     route: {
@@ -114,6 +124,7 @@ export async function prepareDelegationContext(stateGraph, args, options) {
   delete args.work_item;
   delete args.selected_skills;
   delete args.preparation_trigger;
+  delete args.capability_request;
   let refusal = result.refusal ?? (unavailable ? {
     reason: 'mandatory_context_unavailable',
     message: `Team Memory cannot be read: ${unavailable.message} Nothing was started.`,
@@ -128,6 +139,7 @@ export async function prepareDelegationContext(stateGraph, args, options) {
     preparation: {
       ...result.record,
       scope: taskScopeSummary(scope),
+      capabilityGrant,
       refusal,
     },
     refusal,

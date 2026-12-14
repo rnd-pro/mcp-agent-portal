@@ -10,6 +10,7 @@ import crypto from 'node:crypto';
 import { readConfig, updateConfig } from '../config-store.js';
 import { ADAPTER_NAMES } from '../../../packages/agent-pool-mcp/src/capabilities/adapters/index.js';
 import { availabilityFrom, checkAvailability } from '../../../packages/agent-pool-mcp/src/capabilities/availability.js';
+import { adapterNamesOf, adaptersFor } from '../../../packages/agent-pool-mcp/src/capabilities/extensions.js';
 import {
   BUILT_IN_CONTRACTS,
   CAPABILITY_ERRORS,
@@ -62,7 +63,7 @@ export function capabilityCatalog(document = null) {
     resourceKinds: RESOURCE_KINDS,
     effects: EFFECTS,
     qualityLevels: QUALITY_LEVELS,
-    adapters: ADAPTER_NAMES,
+    adapters: adapterNamesOf(policy),
     layers: CAPABILITY_LAYERS,
     errors: CAPABILITY_ERRORS,
   };
@@ -149,7 +150,9 @@ function previewRow(route) {
  */
 export async function previewCapabilities(context = {}, document = readCapabilityDocument(), { availability = null } = {}) {
   let policy = resolveCapabilityPolicy(document);
-  let states = availability ?? await checkAvailability(policy);
+  let states = availability ?? await checkAvailability(policy, {
+    adapters: await adaptersFor(policy),
+  });
   let check = availabilityFrom(states);
   let projectId = context.projectId ?? null;
   let targets = Array.isArray(context.targets) && context.targets.length ? context.targets : defaultTargets(policy, projectId);
