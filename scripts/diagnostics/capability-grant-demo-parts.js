@@ -6,13 +6,36 @@ export const WORKFLOW = 'clay-forest-scene';
 export const STEP = 'soundscape';
 
 /**
- * The synthetic capability policy: the soundscape extension for sound designers at one workflow step, and a
- * mock image resource for illustrators.
+ * The synthetic capability policy: explicit role grants (the soundscape for sound designers, mock images for
+ * illustrators, the audio lead decides soundscape requests, the foley assistant holds nothing), the
+ * soundscape extension limited to two roles at one workflow step, and a mock image resource limited to
+ * illustrators.
  * @param {string} descriptor absolute path of the extension descriptor
  */
 export function demoPolicy(descriptor) {
   return {
     costCeiling: 'subscription',
+    roleGrants: {
+      'sound-designer': {
+        grant: [
+          SOUNDSCAPE,
+        ],
+      },
+      illustrator: {
+        grant: [
+          'image.generate',
+        ],
+      },
+      'audio-lead': {
+        grant: [],
+        decide: [
+          SOUNDSCAPE,
+        ],
+      },
+      'foley-assistant': {
+        grant: [],
+      },
+    },
     extensions: [
       descriptor,
     ],
@@ -55,6 +78,7 @@ export function demoPolicy(descriptor) {
               resource: 'clay-forest-local',
               roles: [
                 'sound-designer',
+                'foley-assistant',
               ],
             },
           },

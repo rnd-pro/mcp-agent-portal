@@ -35,6 +35,22 @@ const CONFIG_PATH = portalConfigPath();
 const SERVER_PROCESSES_DIR = portalStatePath(['mcp-servers']);
 
 const MAX_CRASHES = 10;
+
+/**
+ * The error of a request to a server that has no process: which server, and why.
+ * @param {string} serverName
+ * @param {object|undefined} settings
+ */
+function serverNotRunning(serverName, settings) {
+  let why = !settings
+    ? 'it is not installed in this Portal'
+    : settings.spawnError ? `it could not start: ${settings.spawnError}`
+      : settings.startedOnce ? 'it stopped and did not start again' : 'this Portal has not started it';
+  return Object.assign(new Error(`Server not running: "${serverName}" (${why}).`), {
+    code: 'server_not_running',
+    server: serverName,
+  });
+}
 const DISABLED_MCP_SERVERS = new Set(['context-x']);
 const MCP_CLIENT_SUMMARY_LIMIT = 12;
 
@@ -363,28 +379,59 @@ export class MCPProxyManager {
     let initId = initMsg.id;
     let targetServers = serverName ? [serverName] : [...this.servers.keys()];
 
+    let answers = [];
     for (let sName of targetServers) {
       let s = this.servers.get(sName);
       if (s && s.process) {
-        // Register a pending request so the initialize response doesn't error
-        this.pendingRequests.set(`${sName}:${initId}`, {
-          resolve: () => {
-            // After initialize response, send initialized notification
-            this.sendToChild(sName, {
-              jsonrpc: '2.0',
-              method: 'notifications/initialized',
-            });
-          },
-          reject: () => {},
-        });
-        this.sendToChild(sName, initMsg);
+        answers.push(new Promise((settle) => {
+          // Register a pending request so the initialize response doesn't error
+          this.pendingRequests.set(`${sName}:${initId}`, {
+            resolve: () => {
+              // After initialize response, send initialized notification
+              this.sendToChild(sName, {
+                jsonrpc: '2.0',
+                method: 'notifications/initialized',
+              });
+              settle(true);
+            },
+            reject: () => settle(false),
+          });
+          this.sendToChild(sName, initMsg);
 
-        // Set up timeout to clean up pending request
-        setTimeout(() => {
-          this.pendingRequests.delete(`${sName}:${initId}`);
-        }, 5000);
+          // Set up timeout to clean up pending request
+          setTimeout(() => {
+            this.pendingRequests.delete(`${sName}:${initId}`);
+            settle(false);
+          }, 5000);
+        }));
       }
     }
+    return Promise.all(answers);
+  }
+
+  /**
+   * Start a server this Portal started before and that is down now (it exited, gave up after repeated
+   * crashes, or waits for its next respawn), and wait for its initialize answer. A server stopped on purpose
+   * (stopServer) stays down. A caller's retry (the Resource Groups board, a chat) brings it back instead of
+   * failing until the Portal restarts. One start at a time per server.
+   * @param {string} serverName
+   * @returns {Promise<void>}
+   */
+  #startAgain(serverName) {
+    let settings = this.servers.get(serverName);
+    if (settings.startingAgain) return settings.startingAgain;
+    if (settings.respawnTimer) clearTimeout(settings.respawnTimer);
+    settings.respawnTimer = null;
+    settings.crashes = 0;
+    console.error(`[mcp-proxy] ${serverName}: down at a request; starting it again`);
+    settings.startingAgain = (async () => {
+      this.#initializedServers?.add(serverName);
+      this.spawnServer(serverName);
+      await this.#sendSyntheticInitialize(serverName);
+    })().finally(() => {
+      settings.startingAgain = null;
+    });
+    return settings.startingAgain;
   }
 
   /**
@@ -441,6 +488,9 @@ export class MCPProxyManager {
       stdio: ['pipe', 'pipe', 'pipe'],
       detached: true,
     });
+    settings.startedOnce = true;
+    settings.stopped = false;
+    settings.spawnError = null;
     settings.process = child;
     settings.pid = child.pid;
     this.serverProcesses.add(serverName, child.pid);
@@ -489,6 +539,14 @@ export class MCPProxyManager {
 
     child.on('error', (err) => {
       console.error(`[${serverName}] Spawn error:`, err);
+      // A child that never started (no pid: a missing command or working directory) emits no exit. Clear it, so
+      // requests fail at once with the cause and a retry starts it again, instead of waiting for a timeout.
+      if (child.pid === undefined && settings.process === child) {
+        settings.process = null;
+        settings.pid = null;
+        settings.spawnError = err.message;
+        this.#rejectPending(serverName, serverNotRunning(serverName, settings));
+      }
     });
 
     // A child that crashes/exits on startup closes its stdin read end, so any in-flight write to it
@@ -505,12 +563,7 @@ export class MCPProxyManager {
       this.serverProcesses.remove(child.pid);
 
       // P1: Immediately reject all pending requests for this server
-      for (let [key, req] of this.pendingRequests) {
-        if (key.startsWith(`${serverName}:`)) {
-          this.pendingRequests.delete(key);
-          req.reject(new Error(`Server "${serverName}" crashed`));
-        }
-      }
+      this.#rejectPending(serverName, new Error(`Server "${serverName}" crashed`));
 
       // Intentional shutdown (SIGTERM from stop/restart) — don't respawn
       if (signal === 'SIGTERM' || code === 0) {
@@ -581,6 +634,19 @@ export class MCPProxyManager {
         }
       }
     });
+  }
+
+  /**
+   * @param {string} serverName
+   * @param {Error} error
+   */
+  #rejectPending(serverName, error) {
+    for (let [key, req] of this.pendingRequests) {
+      if (key.startsWith(`${serverName}:`)) {
+        this.pendingRequests.delete(key);
+        req.reject(error);
+      }
+    }
   }
 
   sendToChild(serverName, msg) {
@@ -686,10 +752,18 @@ export class MCPProxyManager {
    * @returns {Promise<object>}
    */
   requestFromChild(serverName, method, params, timeout = 5000) {
+    let server = this.servers.get(serverName);
+    if (server && !server.process && !server.inProcess && server.startedOnce && !server.stopped) {
+      return this.#startAgain(serverName).then(() => this.#requestRunning(serverName, method, params, timeout));
+    }
+    return this.#requestRunning(serverName, method, params, timeout);
+  }
+
+  #requestRunning(serverName, method, params, timeout) {
     return new Promise((resolve, reject) => {
       let s = this.servers.get(serverName);
       if (!s || !s.process) {
-        return reject(new Error('Server not running'));
+        return reject(serverNotRunning(serverName, s));
       }
       let id = this.nextRequestId++;
       let startTime = Date.now();
@@ -1067,6 +1141,7 @@ export class MCPProxyManager {
     if (s.respawnTimer) clearTimeout(s.respawnTimer);
     s.respawnTimer = null;
     s.crashes = 0;
+    s.stopped = true;
     if (s.process) {
       try { process.kill(-s.process.pid, 'SIGTERM'); } catch (e) {
         try { s.process.kill('SIGTERM'); } catch (e2) {}

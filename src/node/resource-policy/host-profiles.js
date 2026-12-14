@@ -26,9 +26,26 @@ export function hostProfilesRevision(profiles) {
 }
 
 /**
- * The saved overrides, the effective profiles Agent Pool applies and the built-in defaults.
+ * The values each profile's unset fields get from Agent Pool's resolver: a profile saved with no field set
+ * resolves to exactly what it inherits (its built-in of the same name, or the base profile for a new name).
  *
- * @returns {{revision: string, saved: Record<string, object>, effective: Record<string, object>, builtIn: Record<string, object>}}
+ * @param {string[]} names
+ * @returns {Record<string, object>}
+ */
+function inheritedValues(names) {
+  return resolveHostResourcesPolicy({
+    profiles: Object.fromEntries(names.map(name => [
+      name,
+      {},
+    ])),
+  }).profiles;
+}
+
+/**
+ * The saved overrides, the effective profiles Agent Pool applies, the built-in defaults and the values the
+ * unset fields of each profile inherit (a partial profile shows them apart from explicit values).
+ *
+ * @returns {{revision: string, saved: Record<string, object>, effective: Record<string, object>, builtIn: Record<string, object>, inherited: Record<string, object>}}
  */
 export function readHostProfiles() {
   let hostResources = readConfig().agentPortal?.hostResources;
@@ -38,6 +55,12 @@ export function readHostProfiles() {
     saved,
     effective: resolveHostResourcesPolicy(hostResources).profiles,
     builtIn: BUILT_IN_PROFILES,
+    inherited: inheritedValues([
+      ...new Set([
+        ...Object.keys(BUILT_IN_PROFILES),
+        ...Object.keys(saved),
+      ]),
+    ]),
   };
 }
 

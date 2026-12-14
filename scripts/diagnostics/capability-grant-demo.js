@@ -1,6 +1,7 @@
 #!/usr/bin/env node
-// Capability grant demo on a synthetic profile: task intake -> MCP hub -> host queue -> artifact and trace,
-// and denials before dispatch. No model, no paid resource and no network beyond loopback: the granted
+// Capability grant demo on a synthetic profile: task intake under explicit role grants -> MCP hub -> host
+// queue -> artifact and trace, denials before dispatch, and approval and reassignment requests that no task can
+// decide for itself (capability-grant-demo-requests.js). No model, no paid resource and no network beyond loopback: the granted
 // capability is the Clay Forest soundscape extension of Agent Pool (examples/capability-extensions), an
 // offline render from code; nothing is played. The script runs itself as an isolated run (Agent Pool
 // src/isolation), starts the Portal web server with only the capability door on its hub, and plays the
@@ -17,6 +18,7 @@ import { startIsolatedRun } from '../../packages/agent-pool-mcp/src/isolation/is
 import { assertDestination } from '../../packages/agent-pool-mcp/src/isolation/path-guard.js';
 import { HARNESS_PROFILES } from '../../packages/agent-pool-mcp/src/runtime/paths.js';
 import { SOUNDSCAPE, STEP, TEAM_MEMORY, WORKFLOW, demoPolicy, hubAgent } from './capability-grant-demo-parts.js';
+import { requestFlows } from './capability-grant-demo-requests.js';
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const POOL = path.join(REPO, 'packages', 'agent-pool-mcp');
@@ -94,6 +96,7 @@ const { getTaskSecretStore } = await import('../../packages/agent-pool-mcp/src/r
 const { startWebServer } = await import('../../src/node/server/web-server.js');
 const { getStateGraph } = await import('../../src/node/state-graph.js');
 const { prepareDelegationContext, recordPreparation } = await import('../../src/node/team-memory/delegation-context.js');
+const { grantRows } = await import('../../src/node/resource-policy/capability-grant.js');
 
 let checks = [];
 function check(name, ok, detail = null) {
@@ -123,6 +126,7 @@ async function intake(role, taskId) {
       workflowId: WORKFLOW,
       stepId: STEP,
       capabilities: [
+        SOUNDSCAPE,
         'image.generate',
       ],
     },
@@ -157,9 +161,15 @@ async function intake(role, taskId) {
 
 let designer = await intake('sound-designer', 'T-sound-designer');
 let writer = await intake('writer', 'T-writer');
-check('intake grants the soundscape to the sound designer', Boolean(designer.grant?.capabilities[SOUNDSCAPE]));
-check('intake denies image.generate to the sound designer (role ceiling)', designer.grant?.denied.some(item => item.capability === 'image.generate'));
-check('intake denies the soundscape to the writer', !writer.grant?.capabilities[SOUNDSCAPE]);
+let foley = await intake('foley-assistant', 'T-foley');
+let lead = await intake('audio-lead', 'T-audio-lead');
+let deniedOf = (task, capability) => task.grant?.denied.find(item => item.capability === capability) ?? null;
+check('intake grants the soundscape to the sound designer by its role grant', designer.grant?.capabilities[SOUNDSCAPE]?.source === 'role');
+check('intake denies image.generate to the sound designer, though the task names it', Boolean(deniedOf(designer, 'image.generate')), deniedOf(designer, 'image.generate'));
+check('naming the soundscape in the prompt and the request does not grant it to the writer', deniedOf(writer, SOUNDSCAPE)?.code === 'not_role_granted', deniedOf(writer, SOUNDSCAPE));
+check('the foley assistant is within the step limits but holds no role grant', deniedOf(foley, SOUNDSCAPE)?.code === 'not_role_granted');
+check('the audio lead may decide soundscape requests', lead.grant?.decide.includes(SOUNDSCAPE));
+check('each grant shows the selected resource and its isolation', designer.grant?.capabilities[SOUNDSCAPE]?.resource === 'clay-forest-local' && Boolean(designer.grant?.capabilities[SOUNDSCAPE]?.isolation?.required), designer.grant?.capabilities[SOUNDSCAPE]?.isolation);
 
 let { server, proxyManager } = startWebServer(path.join(run.home, 'projects'));
 await new Promise((resolve, reject) => {
@@ -313,11 +323,47 @@ let cuesWithout = cuesOf(withoutGesture);
 check('wing cue only where the scene has a wing gesture', cuesWith.layers.wing.cues === 1 && cuesWithout.layers.wing.cues === 0);
 check('the bed ducks under speech', cuesWith.ducking.measured.reductionDb > 6, cuesWith.ducking.measured);
 
-let history = readHistory(ledgerDir).filter(entry => rendered.some(record => record.attempts.some(attempt => attempt.lease === entry.leaseId)));
+let foleyAgent = hubAgent(port, foley.secret);
+await foleyAgent.connect();
+let leadAgent = hubAgent(port, lead.secret);
+await leadAgent.connect();
+let flows = await requestFlows({
+  port,
+  tasks: {
+    foley: {
+      ...foley,
+      agent: foleyAgent,
+    },
+    lead: {
+      ...lead,
+      agent: leadAgent,
+    },
+    designer: {
+      ...designer,
+      agent: designerAgent,
+    },
+    writer: {
+      ...writer,
+      agent: writerAgent,
+    },
+  },
+  logged,
+  check,
+  scene,
+});
+records = listRecords(recordsDir(ledgerDir), { limit: 50 });
+let approvedRun = records.find(record => record.invocation === flows.foleyInvocation);
+check('the approved run names its approval as the grant source', approvedRun?.grant?.capability?.source?.startsWith('approval:'), approvedRun?.grant?.capability);
+
+let leased = records.filter(record => record.attempts.some(attempt => attempt.lease));
+let history = readHistory(ledgerDir).filter(entry => leased.some(record => record.attempts.some(attempt => attempt.lease === entry.leaseId)));
+check('every lease entry carries its isolation', history.length === 3 && history.every(entry => entry.isolation?.effective), history.map(entry => entry.isolation));
 let trace = {
   intake: [
     designer,
     writer,
+    foley,
+    lead,
   ].map(task => ({
     taskId: task.taskId,
     role: task.role,
@@ -327,10 +373,15 @@ let trace = {
       fingerprint: task.grant?.fingerprint ?? null,
       workflowId: task.grant?.workflowId ?? null,
       stepId: task.grant?.stepId ?? null,
-      capabilities: task.grant?.capabilities ?? {},
-      denied: task.grant?.denied ?? [],
+      requested: task.grant?.requested ?? [],
+      decide: task.grant?.decide ?? [],
+      rows: grantRows(task.grant),
     },
   })),
+  requests: {
+    http: flows.http,
+    final: flows.requests,
+  },
   hub: {
     server: 'capabilities',
     tools,
@@ -343,6 +394,7 @@ let trace = {
     taskId: record.taskId,
     grant: record.grant,
     resource: record.route?.resource ?? null,
+    isolation: record.isolation ?? null,
     error: record.error ? {
       code: record.error.code,
       reason: record.error.details?.reason ?? null,
@@ -366,6 +418,7 @@ let trace = {
     cleanupMs: entry.cleanupMs,
     exitReason: entry.exitReason,
     waitReasons: entry.waitReasons,
+    isolation: entry.isolation ?? null,
   })),
   artifacts: withGesture.artifacts.concat(withoutGesture.artifacts).map(item => ({
     ref: item.ref,
