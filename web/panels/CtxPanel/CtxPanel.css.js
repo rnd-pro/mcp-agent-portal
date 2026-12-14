@@ -61,6 +61,4 @@ export default `
     font-size: 11px;
     color: var(--sn-sys-on-surface-dim);
   }
-  .pg-pulse { animation: pulse 1.5s ease infinite; }
-  @keyframes pulse { 0%,100%{opacity:1} 50%{opacity:0.4} }
 `;
