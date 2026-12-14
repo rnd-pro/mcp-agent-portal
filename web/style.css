@@ -67,10 +67,10 @@ html, body {
 }
 
 .app-env-badge {
-  padding: 2px 8px;
-  border-radius: 10px;
-  font-size: 11px;
-  font-weight: 700;
+  padding: var(--sn-step-1) var(--sn-step-4);
+  border-radius: var(--sn-radius-full);
+  font-size: var(--sn-text-xs);
+  font-weight: var(--sn-header-section-title-weight);
   color: var(--sn-sys-on-warning-container);
   background: var(--sn-sys-warning-container);
 
