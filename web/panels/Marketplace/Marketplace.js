@@ -120,7 +120,8 @@ class Marketplace extends Symbiote {
         this.ref.installedTab.hidden = target !== 'installed';
         this.ref.catalogTab.hidden = target !== 'catalog';
         this.ref.customTab.hidden = target !== 'custom';
-        this.ref.searchBar.hidden = target === 'custom';
+        // Kept in the layout so the toolbar height does not change on the Custom tab.
+        this.ref.searchBar.style.visibility = target === 'custom' ? 'hidden' : '';
       };
     }
   }

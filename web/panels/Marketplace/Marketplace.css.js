@@ -37,9 +37,11 @@ pg-marketplace {
     background: var(--sn-sys-surface);
   }
 
+  /* Compact control without form spacing, so the search field matches the tab row. */
   .mp-search-field {
     flex: 1 1 200px;
     min-width: 0;
+    --sn-field-compact-margin-block-end: 0;
   }
 
   .mp-search-input {

@@ -17,7 +17,7 @@ export default html`
       <sn-button class="mp-tab" data-tab="catalog">${tPortal('text.catalog')}</sn-button>
       <sn-button class="mp-tab" data-tab="custom">${tPortal('text.custom')}</sn-button>
     </div>
-    <sn-field process-inner-html="false" class="mp-search-field" ref="searchBar">
+    <sn-field process-inner-html="false" variant="compact" class="mp-search-field" ref="searchBar">
       <input type="search" class="mp-search-input" placeholder="${tPortal('text.searchServers')}" aria-label="${tPortal('text.searchServers')}" ref="searchInput" />
     </sn-field>
   </div>
