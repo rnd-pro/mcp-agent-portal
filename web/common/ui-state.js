@@ -48,22 +48,57 @@ export function readUiValue(path, cacheKey, fallback) {
 
 export function persistUiValue(path, value, cacheKey) {
   if (cacheKey) writeJsonCache(cacheKey, value);
+  sendUiValue(path, value);
+}
+
+function sendUiValue(path, value, keepalive = false) {
   stateSync.commit([{ op: 'set', path, value }]);
   fetch('/api/ui', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ path, value }),
+    keepalive,
   }).catch(() => {});
 }
+
+// A layout settles in several passes (the stored or default tree, then the responsive auto collapse in the next
+// frames), so the server gets the settled tree once instead of each pass.
+const LAYOUT_SAVE_DELAY_MS = 250;
+
+/** @type {Map<string, { value: any, timer: ReturnType<typeof setTimeout> }>} */
+let pendingLayouts = new Map();
 
 export function layoutPathForKey(storageKey) {
   return `layouts/${encodeURIComponent(storageKey)}`;
 }
 
 export function readLayout(storageKey) {
-  return readUiValue(layoutPathForKey(storageKey), storageKey, undefined);
+  let path = layoutPathForKey(storageKey);
+  if (pendingLayouts.has(path)) return pendingLayouts.get(path).value;
+  return readUiValue(path, storageKey, undefined);
 }
 
 export function persistLayout(storageKey, layoutTree) {
-  persistUiValue(layoutPathForKey(storageKey), layoutTree, storageKey);
+  let path = layoutPathForKey(storageKey);
+  writeJsonCache(storageKey, layoutTree);
+  clearTimeout(pendingLayouts.get(path)?.timer);
+  pendingLayouts.set(path, {
+    value: layoutTree,
+    timer: setTimeout(() => saveLayout(path), LAYOUT_SAVE_DELAY_MS),
+  });
 }
+
+function saveLayout(path, keepalive = false) {
+  let pending = pendingLayouts.get(path);
+  if (!pending) return;
+  clearTimeout(pending.timer);
+  pendingLayouts.delete(path);
+  if (JSON.stringify(pending.value) === JSON.stringify(stateSync.get(path))) return;
+  sendUiValue(path, pending.value, keepalive);
+}
+
+function savePendingLayouts() {
+  for (let path of [...pendingLayouts.keys()]) saveLayout(path, true);
+}
+
+globalThis.addEventListener?.('pagehide', savePendingLayouts);
