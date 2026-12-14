@@ -67,8 +67,10 @@ export class GitChangeItem extends Symbiote {
 }
 
 // No whitespace inside sn-list-item: a text node would fill its default slot and replace the label.
+// The row shows a status icon ligature, a file name and a folder, none of them copy: data-no-localize keeps the page
+// localizer from turning the "edit" ligature into the translation of the catalog text "edit".
 GitChangeItem.template = html`
-<sn-list-item ref="listItem" process-inner-html="false"><span slot="suffix" class="stats"><span class="additions" ${{ textContent: 'additionsText' }}></span><span class="deletions" ${{ textContent: 'deletionsText' }}></span></span></sn-list-item>
+<sn-list-item ref="listItem" process-inner-html="false" data-no-localize><span slot="suffix" class="stats"><span class="additions" ${{ textContent: 'additionsText' }}></span><span class="deletions" ${{ textContent: 'deletionsText' }}></span></span></sn-list-item>
 `;
 
 GitChangeItem.rootStyles = `

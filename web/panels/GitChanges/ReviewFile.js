@@ -59,8 +59,9 @@ export class ReviewFile extends Symbiote {
 }
 
 // No whitespace inside sn-list-item: a text node would fill its default slot and replace the label.
+// Icon ligature, file name and folder are data: data-no-localize as in GitChangeItem.
 ReviewFile.template = html`
-<sn-list-item ref="listItem" process-inner-html="false"><span slot="suffix" class="stats"><span class="additions" ${{ textContent: 'additionsText' }}></span><span class="deletions" ${{ textContent: 'deletionsText' }}></span></span></sn-list-item>
+<sn-list-item ref="listItem" process-inner-html="false" data-no-localize><span slot="suffix" class="stats"><span class="additions" ${{ textContent: 'additionsText' }}></span><span class="deletions" ${{ textContent: 'deletionsText' }}></span></span></sn-list-item>
 <p class="note" ${{ textContent: 'note', '@hidden': '!note', '@data-attention': 'attention' }}></p>
 `;
 
