@@ -24,6 +24,44 @@ export function reviewFileKey(entryId, path) {
 }
 
 /**
+ * The file a review address names (`entry`, `file` and, for a per-commit view, `commit`), or null.
+ * @param {Record<string, string>} query
+ * @returns {{ key: string, commit: string }|null}
+ */
+export function readReviewSelection(query) {
+  if (!query.entry || !query.file) return null;
+  return {
+    key: reviewFileKey(query.entry, query.file),
+    commit: query.commit || '',
+  };
+}
+
+/**
+ * Route parameters of a selected review file; null values remove them.
+ * @param {{ entryId: string, path: string, commit: string }|null} selection
+ * @returns {{ entry: string|null, file: string|null, commit: string|null }}
+ */
+export function reviewSelectionParams(selection) {
+  return {
+    entry: selection?.entryId || null,
+    file: selection?.path || null,
+    commit: selection?.commit || null,
+  };
+}
+
+/**
+ * Whether an address shows this review set: the Changes section naming the set, or its card.
+ * @param {{ panel: string, query: Record<string, string> }} route
+ * @param {{ setId: string, cardId: string }|null} target
+ * @returns {boolean}
+ */
+export function isReviewRoute(route, target) {
+  if (!target || route.panel !== 'changes') return false;
+  if (target.setId) return route.query.review === target.setId;
+  return Boolean(target.cardId) && route.query.card === target.cardId;
+}
+
+/**
  * @param {string} sha
  * @returns {string}
  */

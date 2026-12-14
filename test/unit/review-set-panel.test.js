@@ -17,6 +17,11 @@ Object.assign(globalThis, {
   Event,
   MutationObserver: window.MutationObserver,
   location: new URL('http://127.0.0.1/#changes?project=p1&review=review-1'),
+  history: {
+    replaceState: (_state, _title, url) => {
+      globalThis.location.hash = url;
+    },
+  },
   requestAnimationFrame: (callback) => setTimeout(callback, 0),
   cancelAnimationFrame: (handle) => clearTimeout(handle),
 });
@@ -289,6 +294,34 @@ describe('review view against the engine test double', () => {
     });
     assert.equal(panel.ref.comments.$.composing, false);
     assert.equal(panel.ref.comments.$.comments.length, 1);
+  });
+
+  it('keeps the selected file in the address and opens it again from there', async () => {
+    assert.equal(location.hash, '#changes?project=p1&review=review-1&entry=root&file=src%2Fa.js');
+    let reloaded = document.createElement('pg-review-set');
+    document.body.append(reloaded);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    reloaded.ref.diff.setSourceEngine(createSourceEngineLoader(() => createTestSourceEngine()));
+    await reloaded.open({
+      setId: 'review-1',
+      cardId: '',
+      projectId: 'p1',
+    });
+    assert.equal(reloaded.$.detailTitle, 'src/a.js');
+    assert.equal(reloaded.$.hasDiff, true);
+    reloaded.remove();
+    await panel.open({
+      setId: 'other-set',
+      cardId: '',
+      projectId: 'p1',
+    });
+    assert.match(location.hash, /entry=root&file=src%2Fa\.js/, 'the address of another set is left as it is');
+    await panel.open({
+      setId: 'review-1',
+      cardId: '',
+      projectId: 'p1',
+    });
+    assert.equal(panel.$.detailTitle, 'src/a.js');
   });
 
   it('walks changes through the diff contract and files in list order', async () => {
