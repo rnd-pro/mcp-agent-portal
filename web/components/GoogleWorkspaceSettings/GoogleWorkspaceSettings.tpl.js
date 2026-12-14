@@ -2,7 +2,7 @@ import { html } from '@symbiotejs/symbiote';
 
 function permissionSelect(consumer, product) {
   return html`
-    <select name="${consumer}.${product}" ${{'@disabled': 'busy'}}>
+    <select name="${consumer}.${product}" ${{'@disabled': 'busy', '@aria-label': `${consumer}${product}Name`}}>
       <option value="none">{{levelNone}}</option>
       <option value="read">{{levelRead}}</option>
       <option value="write">{{levelWrite}}</option>

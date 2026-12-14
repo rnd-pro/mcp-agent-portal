@@ -40,6 +40,16 @@ function t(key, params) {
   return tPortal(`googleWorkspace.${key}`, params);
 }
 
+const PERMISSION_CONSUMERS = ['queue', 'agents'];
+const PERMISSION_PRODUCTS = ['sheets', 'docs', 'drive'];
+
+function permissionNames() {
+  return Object.fromEntries(PERMISSION_CONSUMERS.flatMap(consumer => PERMISSION_PRODUCTS.map(product => [
+    `${consumer}${product}Name`,
+    `${t(`${consumer}Label`)}: ${t(`${product}Label`)}`,
+  ])));
+}
+
 /**
  * What the card says about a status answer of `/api/google-workspace/status`.
  * @param {any} status
@@ -97,6 +107,7 @@ export class GoogleWorkspaceSettings extends Symbiote {
       key,
       t(key),
     ])),
+    ...permissionNames(),
     stateText: '',
     stateTone: '',
     usageText: '',

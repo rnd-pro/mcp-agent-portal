@@ -21,7 +21,7 @@ import {
   runLimitTableRows,
   stageRows,
 } from './resource-policy-draft.js';
-import { COUNTS_FROM_LABELS, DELEGATION_COLUMNS, DELEGATION_INPUTS, LAUNCH_PATH_LABELS, PREVIEW_COLUMNS, RUN_LIMIT_COLUMNS } from './policy-columns.js';
+import { countsFromLabels, DELEGATION_COLUMNS, DELEGATION_INPUTS, launchPathLabels, PREVIEW_COLUMNS, RUN_LIMIT_COLUMNS } from './policy-columns.js';
 import template from './ResourcePolicy.tpl.js';
 import styles from './ResourcePolicy.css.js';
 import 'symbiote-ui/ui/control';
@@ -326,12 +326,16 @@ export class ResourcePolicy extends Symbiote {
 
   showPreview(preview) {
     this.ref.table.setData({
-      rows: previewTableRows(preview.rows ?? [], consultation => consultationPreviewText(consultation, tPortal)),
+      rows: previewTableRows(
+        preview.rows ?? [],
+        consultation => consultationPreviewText(consultation, tPortal),
+        tPortal('policyView.sourceAllGlobal'),
+      ),
     });
     this.ref.limitTable.setData({
       rows: runLimitTableRows(preview.runLimits ?? [], {
-        paths: LAUNCH_PATH_LABELS,
-        countsFrom: COUNTS_FROM_LABELS,
+        paths: launchPathLabels(),
+        countsFrom: countsFromLabels(),
       }),
     });
     let delegation = preview.delegation ?? [];

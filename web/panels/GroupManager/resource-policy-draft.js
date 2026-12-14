@@ -330,11 +330,11 @@ export function layerFields(modelRouting, effective, layer) {
 const SOURCE_FIELDS = ['provider', 'model', 'tier', 'maxTier', 'approvalMode', 'limits'];
 
 // The values a more specific layer than global decided, or "global" when none did.
-function sourceText(sources = {}) {
+function sourceText(sources, allGlobalText) {
   let specific = SOURCE_FIELDS
     .filter(field => sources[field] && sources[field] !== 'global')
     .map(field => `${field}: ${sources[field]}`);
-  return specific.length ? specific.join(', ') : 'all global';
+  return specific.length ? specific.join(', ') : allGlobalText;
 }
 
 /**
@@ -342,9 +342,10 @@ function sourceText(sources = {}) {
  *
  * @param {object[]} rows preview rows from the server
  * @param {(consultation: object|null|undefined) => string} consultationText
+ * @param {string} allGlobalText shown when no more specific layer decided a value
  * @returns {object[]}
  */
-export function previewTableRows(rows, consultationText) {
+export function previewTableRows(rows, consultationText, allGlobalText) {
   return rows.map(row => ({
     id: row.stage,
     stage: {
@@ -363,7 +364,7 @@ export function previewTableRows(rows, consultationText) {
       text: row.softSeconds ? `${row.softSeconds} s / ${row.hardSeconds} s` : '-',
     },
     sources: {
-      text: sourceText(row.sources),
+      text: sourceText(row.sources ?? {}, allGlobalText),
     },
     consultation: {
       text: consultationText(row.consultation),

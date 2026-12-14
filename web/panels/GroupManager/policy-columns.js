@@ -87,22 +87,32 @@ export const RUN_LIMIT_COLUMNS = [
   },
 ];
 // The launch paths of the run limit table (run-limit-map.js) and when their limits start counting.
-export const LAUNCH_PATH_LABELS = {
-  board_context: 'Board: context',
-  board_scope: 'Board: scope',
-  project_orchestrator_turn: 'Board: orchestrate (project orchestrator turn)',
-  board_execute: 'Board: execute',
-  board_audit: 'Board: audit',
-  board_publish: 'Board: publish',
-  chat_delegation: 'Chat delegation',
-  direct_chat_adapter: 'Direct chat adapter',
-  peer_consultation: 'Peer consultation',
-  schedule: 'Schedule',
-  pipeline_step: 'Pipeline step',
-};
-export const COUNTS_FROM_LABELS = {
-  process_start: 'process start; queue waits excluded',
-};
+const LAUNCH_PATHS = [
+  'board_context',
+  'board_scope',
+  'project_orchestrator_turn',
+  'board_execute',
+  'board_audit',
+  'board_publish',
+  'chat_delegation',
+  'direct_chat_adapter',
+  'peer_consultation',
+  'schedule',
+  'pipeline_step',
+];
+
+export function launchPathLabels() {
+  return Object.fromEntries(LAUNCH_PATHS.map(path => [
+    path,
+    tPortal(`policyView.launchPath.${path}`),
+  ]));
+}
+
+export function countsFromLabels() {
+  return {
+    process_start: tPortal('policyView.countsFrom.process_start'),
+  };
+}
 // The delegation limit inputs of the form, by their `delegation.<key>` field.
 export const DELEGATION_INPUTS = [
   'maxDepth',
