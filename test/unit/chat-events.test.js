@@ -49,7 +49,7 @@ function poolRun({ secret = 'ok' } = {}) {
     { type: 'tool_use', id: 'toolu_B', name: 'Bash', parameters: { command: 'rm -rf build' } },
     // Results out of order: B (refused by the hook) before A.
     { type: 'tool_result', tool_use_id: 'toolu_B', name: 'Bash', status: 'error', output: 'Refused by the run guard hook.', permission: { decision: 'reject', source: 'hook' } },
-    { type: 'tool_result', tool_use_id: 'toolu_A', name: 'Bash', status: 'success', output: `file-one.txt ${secret}` },
+    { type: 'tool_result', tool_use_id: 'toolu_A', name: 'Bash', status: 'success', output: `file-one.txt ${secret}`, permission: { decision: 'accept', source: 'config' } },
     { type: 'subagent', status: 'started', task_id: 'fx-task-1', tool_use_id: 'toolu_C', subagent_type: 'fixture-reviewer', description: 'Review' },
     { type: 'message', role: 'assistant', content: 'Reviewer: OK.', parent_tool_use_id: 'toolu_C' },
     { type: 'subagent', status: 'completed', task_id: 'fx-task-1', tool_use_id: 'toolu_C', subagent_type: 'fixture-reviewer', usage: { totalTokens: 300, toolUses: 0, durationMs: 500 } },
@@ -139,6 +139,7 @@ describe('chat events', () => {
       'agent',
       'tool',
       'tool',
+      'event:decision_recorded',
       'event:subagent',
       'event:subagent_text',
       'event:compaction',
@@ -155,12 +156,16 @@ describe('chat events', () => {
     assert.deepEqual(toolB.permission, { decision: 'reject', source: 'hook' });
 
     let events = messages.filter(message => message.role === 'event');
-    assert.deepEqual(events.map(event => event.seq), [1, 2, 3, 4, 5, 6, 7]);
+    assert.deepEqual(events.map(event => event.seq), [1, 2, 3, 4, 5, 6, 7, 8]);
     assert.deepEqual(events.map(event => event.id), events.map(event => `event-${event.seq}`));
     assert.equal(new Set(events.map(event => event.key)).size, events.length);
     assert.equal(events[0].class, 'config');
     assert.equal(events[0].details.localFallback, true);
     assert.equal(events[1].class, 'observed');
+    let refusal = events.find(event => event.type === 'decision_recorded');
+    assert.equal(refusal.status, 'rejected', 'the hook refusal is a decision, the mode\'s routine accept is not');
+    assert.deepEqual(refusal.details, { toolUseId: 'toolu_B', actor: 'hook' });
+    assert.equal(events.filter(event => event.type === 'decision_recorded').length, 1);
     let subagent = events.find(event => event.type === 'subagent');
     assert.equal(subagent.status, 'completed', 'the sub-agent row is updated in place');
     assert.equal(subagent.details.totalTokens, 300);
