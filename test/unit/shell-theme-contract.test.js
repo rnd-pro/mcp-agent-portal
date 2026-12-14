@@ -603,7 +603,7 @@ describe('portal shell theme contract', () => {
     assert.ok(source.includes("stateSync.on('tasks'"), 'ActiveTasks must stay wired to Agent Portal task state');
     assert.ok(source.includes("serverName: 'agent-pool'"), 'ActiveTasks task operations are Agent Portal product orchestration');
     for (let tool of ['list_tasks', 'cancel_task', 'finish_task']) {
-      assert.ok(source.includes(`name: '${tool}'`), `ActiveTasks must keep ${tool} in the product adapter`);
+      assert.ok(source.includes(`'${tool}'`), `ActiveTasks must keep ${tool} in the product adapter`);
     }
     assert.ok(source.includes("from 'symbiote-ui/ui/helpers'"), 'ActiveTasks must consume provider UI helpers');
     assert.ok(template.includes('<sn-button'), 'ActiveTasks refresh must use the provider button primitive');

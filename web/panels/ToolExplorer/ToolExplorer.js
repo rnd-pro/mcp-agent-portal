@@ -6,6 +6,9 @@ import 'symbiote-ui/ui/display';
 import 'symbiote-ui/ui/list';
 import './ToolServerItem.js';
 import './ToolCard.js';
+import { tPortal } from '../../common/localization.js';
+import { postJson, isAbortError } from '../../common/http.js';
+import { createLatest } from '../../common/request-scope.js';
 
 class ToolExplorer extends Symbiote {
   init$ = {
@@ -13,7 +16,7 @@ class ToolExplorer extends Symbiote {
     hasSelectedServer: false,
     servers: [],
     tools: [],
-    serversEmptyText: '',
+    serversEmptyText: tPortal('text.loadingDots'),
     mainEmptyText: 'Select a server to view tools',
     toolsEmptyText: '',
     onServerSelect: (e) => {
@@ -24,9 +27,15 @@ class ToolExplorer extends Symbiote {
     },
   };
 
+  _toolRequests = createLatest();
+
   initCallback() {
     this.addEventListener('tool-server-item-select', this.$.onServerSelect);
     this.loadServers();
+  }
+
+  destroyCallback() {
+    this._toolRequests.dispose();
   }
 
   async loadServers() {
@@ -73,18 +82,25 @@ class ToolExplorer extends Symbiote {
     }));
     this.$.tools = [];
     this.$.toolsEmptyText = 'Loading tools...';
-    
+    // The last selected server wins: a slower answer for a server selected before never fills this one's list.
+    let ticket = this._toolRequests.begin({
+      project: 'global',
+      tab: 'tools',
+      panel: 'tool-explorer',
+      operation: 'tools-list',
+    });
+
     try {
-      let res = await fetch('/api/mcp-call', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ serverName: name, method: 'tools/list' })
+      let result = await postJson('/api/mcp-call', {
+        serverName: name,
+        method: 'tools/list',
+      }, {
+        signal: ticket.signal,
       });
-      if (!res.ok) throw new Error('Request failed');
-      let result = await res.json();
-      
+      if (!ticket.isCurrent()) return;
       this._renderTools(result.tools || []);
     } catch (err) {
+      if (!ticket.isCurrent() || isAbortError(err)) return;
       this.$.tools = [];
       this.$.toolsEmptyText = `Failed to load tools: ${err.message}`;
     }

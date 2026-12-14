@@ -1,5 +1,6 @@
 import { Symbiote } from '@symbiotejs/symbiote';
 import { mcpCall } from '../../common/mcp-call.js';
+import { createLatest } from '../../common/request-scope.js';
 import { tPortal } from '../../common/localization.js';
 import template from './PipelineManager.tpl.js';
 import { sharedUiStyles as cssShared } from 'symbiote-ui/ui/helpers';
@@ -22,9 +23,11 @@ export class PipelineManager extends Symbiote {
     hasCreateDetail: false,
     hasSteps: false,
     mainEmptyText: tPortal('text.selectPipelineOrCreate'),
+    runningPipeline: false,
   };
 
   _pipelines = [];
+  _runs = createLatest();
 
   initCallback() {
     this.ref.refreshBtn.onclick = () => this.loadPipelines();
@@ -130,14 +133,26 @@ export class PipelineManager extends Symbiote {
     }
   }
 
-  async runSelectedPipeline() {
-    if (!this.$.selectedPipelineId) return;
-    try {
-      await this._mcpCall('run_pipeline', { pipeline_id: this.$.selectedPipelineId });
-      alert(tPortal('text.pipelineStarted', { name: this.$.selectedPipelineId }));
-    } catch (err) {
-      alert(tPortal('text.pipelineStartFailed', { message: err.message }));
-    }
+  // A second press while the pool starts the run sends nothing: one run per press, the button busy until the answer.
+  runSelectedPipeline() {
+    let pipelineId = this.$.selectedPipelineId;
+    if (!pipelineId) return;
+    return this._runs.run({
+      project: 'global',
+      tab: 'pipelines',
+      panel: 'pipeline-manager',
+      operation: 'run',
+    }, async () => {
+      this.$.runningPipeline = true;
+      try {
+        await this._mcpCall('run_pipeline', { pipeline_id: pipelineId });
+        alert(tPortal('text.pipelineStarted', { name: pipelineId }));
+      } catch (err) {
+        alert(tPortal('text.pipelineStartFailed', { message: err.message }));
+      } finally {
+        this.$.runningPipeline = false;
+      }
+    });
   }
 }
 

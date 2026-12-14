@@ -13,12 +13,9 @@ export default `
   .pg-health-score.warning { color: var(--sn-sys-warning); }
   .pg-health-score.critical { color: var(--sn-sys-danger); }
   .pg-health-score-label { font-size:11px; text-transform:uppercase; letter-spacing:1px; color:var(--sn-sys-on-surface-dim); margin-top:4px; }
-  .pg-health-title {
-    display: flex; align-items: center; gap: 6px;
-    font-size:11px; font-weight:600; text-transform:uppercase; letter-spacing:0.5px;
-    color:var(--sn-sys-on-surface-dim); margin-bottom:8px;
+  pg-health-panel sn-card > sn-section-header {
+    margin-block-end: var(--sn-space-2);
   }
-  .pg-health-title .material-symbols-outlined { font-size: var(--sn-button-icon-font-size); }
   pg-health-panel sn-banner {
     display: flex; align-items: center; gap: 6px;
     margin-top: 12px;

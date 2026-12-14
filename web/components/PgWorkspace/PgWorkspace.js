@@ -20,6 +20,7 @@ import { getPortalRuntimeLayout } from '../../services/portal-runtime.js';
 import { layoutMatchesSection } from '../../layout-policy.js';
 import { persistLayout, readLayout } from '../../common/ui-state.js';
 import { tPortal } from '../../common/localization.js';
+import { applySidebarLabels } from '../../common/chrome-labels.js';
 import { projectName } from '../../common/project-name.js';
 import { events as dashEvents } from '../../dashboard-state.js';
 import { stateSync } from '../../state-sync.js';
@@ -102,7 +103,7 @@ export class PgWorkspace extends Symbiote {
       this._navigateSidebarSection(sectionId);
     });
 
-    this.ref.sidebar.setAttribute('pinned-label', tPortal('workspace.globalGroup'));
+    applySidebarLabels(this.ref.sidebar);
     this.ref.sidebar.addEventListener('sidebar-pinned-toggle', (event) => {
       persistGlobalCollapsed(event.detail?.collapsed);
     });

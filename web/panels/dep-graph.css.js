@@ -103,38 +103,18 @@ pg-dep-graph {
   grid-template-rows: auto minmax(0, 1fr) auto;
 }
 
-.pcb-metadata-dialog header,
 .pcb-metadata-dialog footer {
   min-height: 44px;
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 8px 10px;
-  background: var(--sn-accent-bg-subtle);
-  box-sizing: border-box;
-}
-
-.pcb-metadata-dialog header {
-  justify-content: space-between;
-  border-bottom: 1px solid var(--sn-sys-outline);
-  min-width: 0;
-}
-
-.pcb-metadata-dialog footer {
   justify-content: flex-end;
   flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 10px;
   border-top: 1px solid var(--sn-sys-outline);
+  background: var(--sn-accent-bg-subtle);
+  box-sizing: border-box;
   min-width: 0;
-}
-
-.pcb-metadata-dialog h3 {
-  margin: 0;
-  font-family: var(--sn-font-mono);
-  font-size: 12px;
-  font-weight: 600;
-  overflow: hidden;
-  white-space: nowrap;
-  text-overflow: ellipsis;
 }
 
 .pcb-metadata-dialog textarea {

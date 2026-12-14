@@ -8,21 +8,6 @@ export default `
       height: 100%;
     }
 
-    & .ctx-header {
-      padding: 10px 12px;
-      border-bottom: 1px solid var(--sn-sys-outline);
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-    }
-
-    & .ctx-title {
-      font-size: 11px;
-      font-weight: 600;
-      text-transform: uppercase;
-      color: var(--sn-sys-on-surface-dim);
-    }
-
     & .ctx-file-list {
       flex: 1;
       overflow-y: auto;
