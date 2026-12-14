@@ -107,6 +107,7 @@ export default html`
         <sn-data-table ${{ ref: 'delegationTable' }}></sn-data-table>
       </sn-card>
       <pg-policy-consultations ${{ ref: 'consultations' }}></pg-policy-consultations>
+      <pg-capability-policy ${{ ref: 'capabilities' }}></pg-capability-policy>
       <sn-card process-inner-html="false" ${{ '@hidden': '!isGlobal' }}>
         <span slot="title">Providers</span>
         <div class="rp-providers" ${{ itemize: 'providerRows' }}>

@@ -5,6 +5,7 @@ import { createLatest, loadInto } from '../../common/request-scope.js';
 import { POLICY_EDIT_EVENT, fillSelect } from './PolicyRows.js';
 import { applyConsultationEdit, consultationPreviewText } from './consultation-draft.js';
 import './ConsultationPolicy.js';
+import './CapabilityPolicy.js';
 import {
   applyLayerEdit,
   applyModelEdit,
@@ -122,6 +123,7 @@ export class ResourcePolicy extends Symbiote {
    * @param {{projectId?: string|null}} [options] open on this project's layer
    */
   async load({ projectId = null } = {}) {
+    this.ref.capabilities.load();
     if (projectId) this._layer = layerOf(projectId);
     // Unsaved edits stay; a link to a project's layer then only selects that layer.
     if (this.$.dirty) {

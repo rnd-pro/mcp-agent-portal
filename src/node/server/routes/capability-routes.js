@@ -1,4 +1,4 @@
-// HTTP routes of workflow capability routing (universal resources U2, no UI yet): the policy with its
+// HTTP routes of workflow capability routing (the capabilities card of the resource editor): the policy with its
 // catalog and preview, a draft preview, a validated save with a revision guard, fresh availability checks
 // and the read-only invocation records Agent Pool writes beside its ledger.
 import { getStateGraph } from '../../state-graph.js';
@@ -59,7 +59,7 @@ export function createCapabilityRoutes(ctx = {}) {
       try {
         let saved = saveCapabilityDocument(await parseBody(req));
         if (!saved.ok) {
-          json(res, { errors: saved.errors, revision: saved.revision }, saved.status);
+          json(res, { error: saved.errors.join(' '), errors: saved.errors, revision: saved.revision }, saved.status);
           return;
         }
         json(res, { ok: true, revision: saved.revision });
