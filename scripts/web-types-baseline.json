@@ -1,7 +1,7 @@
 {
   "typescript": "5.9.3",
   "project": "jsconfig.json",
-  "total": 91,
+  "total": 83,
   "files": {
     "src/iso/workflow-board.js": {
       "TS2322": 1,
@@ -34,8 +34,7 @@
       "TS2339": 7
     },
     "web/panels/CodeViewer/CodeViewer.js": {
-      "TS2339": 11,
-      "TS2551": 1
+      "TS2339": 4
     },
     "web/panels/GitChanges/GitChanges.js": {
       "TS2339": 1

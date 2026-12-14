@@ -4,3 +4,4 @@
 export type NodeCanvas = import('symbiote-ui/canvas/node-canvas').NodeCanvas;
 export type CanvasGraph = import('symbiote-ui/canvas/canvas-graph').CanvasGraph;
 export type CodeBlock = import('symbiote-ui/display/code-block').CodeBlock;
+export type SourceViewer = import('symbiote-ui/display/source-viewer').SourceViewer;

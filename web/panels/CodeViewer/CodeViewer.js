@@ -25,6 +25,8 @@ import { loadSourceEngine } from '../../common/source-engine.js';
 import template from "./CodeViewer.tpl.js";
 import css from "./CodeViewer.css.js";
 
+/** @typedef {import('../../../types/symbiote-ui-elements').SourceViewer} SourceViewer */
+
 function normalizeSkeletonDir(dir) {
   return dir === "./" ? "" : String(dir || "").replace(/^\.\//, "").replace(/\/$/, "");
 }
@@ -165,8 +167,9 @@ export class CodeViewer extends Symbiote {
     });
   }
 
+  /** @returns {SourceViewer | null} */
   _getSourceViewer() {
-    return this.querySelector("source-viewer");
+    return /** @type {SourceViewer | null} */ (this.querySelector("source-viewer"));
   }
 
   async _loadFile(path, projectId = getActiveRouteProjectId()) {
