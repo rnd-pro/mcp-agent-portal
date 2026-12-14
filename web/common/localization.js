@@ -6,6 +6,7 @@ import {
   translate,
 } from 'symbiote-ui/locale';
 import { PORTAL_LOCALE_MESSAGES } from './portal-locales.js';
+import { REVIEW_LOCALE_MESSAGES } from './review-locales.js';
 
 export const PORTAL_LOCALE_STORAGE_KEY = 'agentPortal.localeMode';
 
@@ -17,6 +18,13 @@ const TRANSLATABLE_ATTRIBUTES = [
   'filter-placeholder',
   'empty-label',
 ];
+const PORTAL_MESSAGES = Object.freeze(Object.fromEntries(Object.entries(PORTAL_LOCALE_MESSAGES).map(([locale, messages]) => [
+  locale,
+  {
+    ...messages,
+    ...REVIEW_LOCALE_MESSAGES[locale],
+  },
+])));
 const SKIP_TEXT_TAGS = new Set(['SCRIPT', 'STYLE', 'CODE', 'PRE', 'TEXTAREA']);
 const observedLocalizationRoots = new WeakSet();
 
@@ -76,7 +84,7 @@ export function configurePortalLocalization(options = {}) {
   let localization = configureLocalization({
     mode,
     preferences,
-    messages: PORTAL_LOCALE_MESSAGES,
+    messages: PORTAL_MESSAGES,
     explicit: mode !== 'auto',
   });
   let doc = options.document || globalThis.document;

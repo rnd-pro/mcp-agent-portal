@@ -33,6 +33,7 @@ import {
 import { createInspectorControls } from './workflow-card-inspector-controls.js';
 import { replyToCard, fetchWorkflowCardDetail } from '../../services/workflow-board.js';
 import { openResourcePolicy } from '../../common/open-resource-policy.js';
+import './CardReview.js';
 
 // A terminal card's resolution status (cancelled / rejected / discarded) → a short localized badge
 // label; unknown statuses fall back to the prettified token.
@@ -102,6 +103,7 @@ export class WorkflowCardInspector extends Symbiote {
     this.ref.lblHistory.textContent = tPortal('inspector.history');
     this.ref.lblBody.textContent = tPortal('inspector.details');
     this.ref.lblExecution.textContent = tPortal('inspector.execution');
+    this.ref.lblReview.textContent = tPortal('review.card.label');
     this.ref.lblControls.textContent = tPortal('controls.title');
     this._controls = createInspectorControls(this.ref.controlsHost);
     this.ref.empty.textContent = tPortal('inspector.empty');
@@ -218,6 +220,7 @@ export class WorkflowCardInspector extends Symbiote {
 
     this.#renderResolution(card);
     this.#renderExecution(card, board, sameCard);
+    this.ref.reviewSection.hidden = !this.ref.review.setCard(card);
     this._controls.show(card);
     renderInspectorAudit(this.ref, card, board);
     this.#renderDecision(card, sameCard);

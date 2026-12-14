@@ -1,7 +1,7 @@
 import { Symbiote, html } from '@symbiotejs/symbiote';
 import { bindListItemSelect, syncListItem } from 'symbiote-ui/ui';
 
-const STATUS_ICONS = {
+export const STATUS_ICONS = {
   added: 'add',
   copied: 'content_copy',
   deleted: 'remove',
@@ -12,7 +12,7 @@ const STATUS_ICONS = {
   untracked: 'add',
 };
 
-const STATUS_COLORS = {
+export const STATUS_COLORS = {
   added: 'var(--sn-sys-success)',
   copied: 'var(--sn-sys-info)',
   deleted: 'var(--sn-sys-danger)',

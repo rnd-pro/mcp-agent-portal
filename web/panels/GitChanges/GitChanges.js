@@ -17,6 +17,7 @@ import { repositoryLabel, toGroupView } from './change-group-view.js';
 import template from './GitChanges.tpl.js';
 import css from './GitChanges.css.js';
 import './GitChangeGroup.js';
+import './ReviewSet.js';
 
 const GLOBAL_WORKSPACE_ID = 'global';
 const CHANGES_SECTION = 'changes';
@@ -86,6 +87,7 @@ export class GitChanges extends Symbiote {
   // this view as it is: the hash changes before the tab's workspace is hidden.
   #onReturn = () => {
     if (!this.isConnected || !this.#routeIsOwn()) return;
+    if (this.#syncReviewMode()) return;
     let selected = this.#ownSelection(this.#routeSelection());
     let key = selected ? changeKey(selected) : '';
     if (key !== (this.#selected ? changeKey(this.#selected) : '')) {
@@ -126,12 +128,31 @@ export class GitChanges extends Symbiote {
       this.#sources.setProjects([this.#workspaceId]);
       this.#render();
     }
+    this.#syncReviewMode();
   }
 
   /** @returns {boolean} whether the address shows this view: the Changes section of this view's tab */
   #routeIsOwn() {
     let route = readHashRoute();
     return route.panel === CHANGES_SECTION && (route.query.project || GLOBAL_WORKSPACE_ID) === this.#workspaceId;
+  }
+
+  /**
+   * A review address (`review=<set id>` or `card=<card id>`) shows the task's review set in place of the working
+   * changes; any other address of this view shows the working changes again.
+   * @returns {boolean} whether the view is in review mode
+   */
+  #syncReviewMode() {
+    let query = this.#routeIsOwn() ? readHashRoute().query : {};
+    let target = query.review || query.card ? {
+      setId: query.review || '',
+      cardId: query.card || '',
+      projectId: this.#isGlobal ? null : this.#workspaceId,
+    } : null;
+    this.toggleAttribute('review-mode', Boolean(target));
+    this.ref.review.hidden = !target;
+    if (target) this.ref.review.open(target);
+    return Boolean(target);
   }
 
   #routeSelection() {

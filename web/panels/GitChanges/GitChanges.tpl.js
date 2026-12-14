@@ -25,4 +25,5 @@ export default html`
   </div>
   <sn-empty-state process-inner-html="false" slot="detail-empty" ${{ hidden: '!detailEmptyText' }}>{{detailEmptyText}}</sn-empty-state>
 </sn-list-detail-shell>
+<pg-review-set ref="review" hidden></pg-review-set>
 `;

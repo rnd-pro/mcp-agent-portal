@@ -3,6 +3,10 @@ pg-git-changes {
   display: block;
   height: 100%;
 
+  &[review-mode] > sn-list-detail-shell {
+    display: none;
+  }
+
   sn-list-detail-shell {
     height: 100%;
     --sn-list-detail-sidebar-width: minmax(240px, 32%);

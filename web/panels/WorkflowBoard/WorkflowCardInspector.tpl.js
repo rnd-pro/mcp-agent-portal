@@ -59,6 +59,10 @@ export default html`
       <div class="wci-section-label" ref="lblExecution"></div>
       <div ref="executionFacts"></div>
     </section>
+    <section class="wci-section" ref="reviewSection" hidden>
+      <div class="wci-section-label" ref="lblReview"></div>
+      <pg-card-review ref="review"></pg-card-review>
+    </section>
     <section class="wci-section" ref="runsSection" hidden>
       <div class="wci-section-label" ref="lblRuns"></div>
       <ul class="wci-runs-list" ref="runsList"></ul>
