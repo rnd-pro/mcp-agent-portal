@@ -15,7 +15,7 @@ import { panelShowsProject } from '../../common/workspace-scope.js';
 import { frameOrTimeout } from '../../common/frame.js';
 import { createLatest, loadInto } from '../../common/request-scope.js';
 import { tPortal } from '../../common/localization.js';
-import { loadSourceEngine } from '../../common/source-engine.js';
+import { attachSourceEngine } from '../../common/source-engine.js';
 import { SOURCE_ENGINE_EVENTS } from 'symbiote-ui/display/source-engine';
 import { CodeNavigator } from './code-navigator.js';
 import { historyKey } from '../../common/code-navigation.js';
@@ -108,16 +108,6 @@ function fileScope(projectId, path) {
   };
 }
 
-// The code engine's own text (fold gutter titles and folded ranges), keyed by its English phrase.
-const ENGINE_PHRASE_KEYS = {
-  'Fold line': 'codeViewer.foldLine',
-  'Unfold line': 'codeViewer.unfoldLine',
-  'Folded lines': 'codeViewer.foldedLines',
-  'Unfolded lines': 'codeViewer.unfoldedLines',
-  'folded code': 'codeViewer.foldedCode',
-  unfold: 'codeViewer.unfold',
-};
-
 export class CodeViewer extends Symbiote {
   _fileRequests = createLatest();
   _teardown = new AbortController();
@@ -131,14 +121,9 @@ export class CodeViewer extends Symbiote {
   });
 
   initCallback() {
-    /** @type {SourceViewer & { enginePhrases?: Record<string, string> }} the engine reads its CodeMirror phrases from the host */
     let viewer = this._getSourceViewer();
     if (viewer) {
-      viewer.enginePhrases = Object.fromEntries(Object.entries(ENGINE_PHRASE_KEYS).map(([phrase, key]) => [
-        phrase,
-        tPortal(key),
-      ]));
-      viewer.setSourceEngine(loadSourceEngine);
+      attachSourceEngine(viewer);
     }
     this._initNavigation();
     this.addEventListener("source-viewer-show-graph", (event) => {

@@ -4,7 +4,7 @@ import { parseGitDiffPatch } from 'symbiote-ui/ui/display';
 import 'symbiote-ui/ui/control';
 import 'symbiote-ui/ui/list';
 import { tPortal } from '../../common/localization.js';
-import { loadSourceEngine } from '../../common/source-engine.js';
+import { attachSourceEngine } from '../../common/source-engine.js';
 import { reviewClient } from '../../services/review-sets.js';
 import {
   commentAnchorText,
@@ -115,7 +115,7 @@ export class ReviewSet extends Symbiote {
   #diffId = 0;
 
   initCallback() {
-    this.ref.diff.setSourceEngine(loadSourceEngine);
+    attachSourceEngine(this.ref.diff);
     this.ref.diff.setAttribute('engine-comment-label', tPortal('review.comment.add'));
     this.addEventListener('review-file-select', (event) => this.selectFile(/** @type {CustomEvent} */ (event).detail.key));
     this.addEventListener('review-commit-change', (event) => {

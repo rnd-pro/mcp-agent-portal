@@ -7,7 +7,7 @@ import 'symbiote-ui/ui/list';
 import { getActiveRouteProjectId, whenProjectRegistrySettled } from '../../explorer-context.js';
 import { state as dashState, events as dashEvents } from '../../dashboard-state.js';
 import { tPortal } from '../../common/localization.js';
-import { loadSourceEngine } from '../../common/source-engine.js';
+import { attachSourceEngine } from '../../common/source-engine.js';
 import { projectName } from '../../common/project-name.js';
 import {
   ChangeSources,
@@ -144,7 +144,7 @@ export class GitChanges extends Symbiote {
       }, signal),
       onUpdate: (projectId) => this.#onGroupUpdate(projectId),
     });
-    this.ref.diff.setSourceEngine(loadSourceEngine);
+    attachSourceEngine(this.ref.diff);
     this.addEventListener('git-change-select', (event) => this.selectChange(event.detail?.key));
     this.addEventListener('async-state-retry', this.#onRetry);
     this.#routeWasOwn = this.#routeIsOwn();
