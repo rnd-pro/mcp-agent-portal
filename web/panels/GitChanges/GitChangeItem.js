@@ -1,5 +1,6 @@
 import { Symbiote, html } from '@symbiotejs/symbiote';
-import { bindListItemSelect, syncListItem } from 'symbiote-ui/ui';
+import { bindListItemSelect, syncListItem } from 'symbiote-ui/ui/helpers';
+import 'symbiote-ui/ui/list';
 
 export const STATUS_ICONS = {
   added: 'add',

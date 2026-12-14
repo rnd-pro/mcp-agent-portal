@@ -1,6 +1,6 @@
 import { Symbiote, html } from '@symbiotejs/symbiote';
-import 'symbiote-ui/ui';
-import { bindListItemSelect, syncListItem } from 'symbiote-ui/ui';
+import { bindListItemSelect, syncListItem } from 'symbiote-ui/ui/helpers';
+import 'symbiote-ui/ui/list';
 
 export class PipelineItem extends Symbiote {
   init$ = {

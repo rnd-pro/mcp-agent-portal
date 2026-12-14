@@ -6,7 +6,8 @@ import {
   parseQuery,
   resumeLayoutSubtree,
   suspendLayoutSubtree,
-} from 'symbiote-ui/ui';
+} from 'symbiote-ui/layout';
+import 'symbiote-ui/ui/layout';
 import {
   panelTypes,
   getHomeSections,

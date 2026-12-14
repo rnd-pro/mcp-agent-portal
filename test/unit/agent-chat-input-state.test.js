@@ -438,7 +438,7 @@ describe('agent chat input state', () => {
     assert.match(source, /_getWakeCommandCandidates\(\)/);
     assert.match(source, /wakeCommandCandidates\(this\._wakeCommandPhrases \|\| this\._defaultWakeCommandPhrases\(\), this\._voiceCommandLocale\(\)\)/);
     assert.match(source, /matchVoiceCommandInText\(text, this\._getWakeCommandCandidates\(\)\)\.matched/);
-    assert.match(source, /from 'symbiote-ui\/ui';/);
+    assert.match(source, /from 'symbiote-ui\/chat\/voice-runtime\.js';/);
     assert.match(source, /new VoiceRuntime\(\)/);
     assert.match(source, /blobToBase64\(result\.blob\)/);
     assert.equal(source.includes('../../common/voice-input-defaults.js'), false);

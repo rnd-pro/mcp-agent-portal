@@ -1,5 +1,5 @@
 import Symbiote, { html } from '@symbiotejs/symbiote';
-import { renderTabBadges } from 'symbiote-ui/ui';
+import { renderTabBadges } from 'symbiote-ui/ui/layout';
 import { state as dashState, events as dashEvents } from '../../dashboard-state.js';
 import { tPortal } from '../../common/localization.js';
 import { isActiveProject, tabBadges } from './project-tab-badges.js';

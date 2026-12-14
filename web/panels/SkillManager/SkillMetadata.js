@@ -1,5 +1,6 @@
 import { Symbiote } from '@symbiotejs/symbiote';
-import 'symbiote-ui/ui';
+import 'symbiote-ui/ui/control';
+import 'symbiote-ui/ui/display';
 import { events } from '../../app.js';
 
 const FRONTMATTER_KEYS = ['name', 'description', 'category', 'tags', 'applies_to', 'token_cost', 'autoload', 'resource_group'];

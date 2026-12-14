@@ -1,7 +1,4 @@
 import { Symbiote } from '@symbiotejs/symbiote';
-import 'symbiote-ui/ui';
-import { events, emit, state } from '../../app.js';
-import { tPortal } from '../../common/localization.js';
 import {
   collapseTree,
   highlightTreePath,
@@ -10,7 +7,10 @@ import {
   showTree,
   showTreePlaceholder,
   syncTreeFilter,
-} from 'symbiote-ui/ui';
+} from 'symbiote-ui/ui/helpers';
+import 'symbiote-ui/tree/TreePanel';
+import { events, emit, state } from '../../app.js';
+import { tPortal } from '../../common/localization.js';
 import template from './AgentPortalTree.tpl.js';
 import css from './AgentPortalTree.css.js';
 

@@ -1,5 +1,8 @@
 import { Symbiote } from '@symbiotejs/symbiote';
-import { getRoute, parseQuery, sharedUiStyles } from 'symbiote-ui/ui';
+import { getRoute, parseQuery } from 'symbiote-ui/layout';
+import { sharedUiStyles } from 'symbiote-ui/ui/helpers';
+import 'symbiote-ui/ui/canvas';
+import 'symbiote-ui/ui/control';
 import { tPortal } from '../../common/localization.js';
 import { persistLayout, persistUiValue, readLayout, readUiValue } from '../../common/ui-state.js';
 import { state as dashState, events as dashEvents } from '../../dashboard-state.js';

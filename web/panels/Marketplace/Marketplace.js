@@ -1,9 +1,10 @@
 import { Symbiote } from '@symbiotejs/symbiote';
 import template from './Marketplace.tpl.js';
-import { uiConfirm } from 'symbiote-ui/ui';
+import { uiConfirm, sharedUiStyles as cssShared } from 'symbiote-ui/ui/helpers';
+import 'symbiote-ui/ui/control';
+import 'symbiote-ui/ui/display';
 import { tPortal } from '../../common/localization.js';
 import cssLocal from './Marketplace.css.js';
-import { sharedUiStyles as cssShared } from 'symbiote-ui/ui';
 import './McpServerCard.js';
 import './McpCatalogSection.js';
 import './ContextCard.js';

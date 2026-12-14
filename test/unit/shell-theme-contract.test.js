@@ -588,7 +588,7 @@ describe('portal shell theme contract', () => {
     for (let tool of ['list_tasks', 'cancel_task', 'finish_task']) {
       assert.ok(source.includes(`name: '${tool}'`), `ActiveTasks must keep ${tool} in the product adapter`);
     }
-    assert.ok(source.includes("from 'symbiote-ui/ui'"), 'ActiveTasks must consume provider UI helpers');
+    assert.ok(source.includes("from 'symbiote-ui/ui/helpers'"), 'ActiveTasks must consume provider UI helpers');
     assert.ok(template.includes('<sn-button'), 'ActiveTasks refresh must use the provider button primitive');
     assert.ok(template.includes('<sn-empty-state'), 'ActiveTasks empty state must use the provider empty-state primitive');
     assert.ok(card.includes('<sn-card'), 'TaskCard must use the provider card primitive');

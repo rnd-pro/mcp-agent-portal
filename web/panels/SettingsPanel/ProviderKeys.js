@@ -1,4 +1,6 @@
 import { Symbiote, html } from '@symbiotejs/symbiote';
+import 'symbiote-ui/ui/control';
+import 'symbiote-ui/ui/display';
 
 const ENDPOINT = '/api/model-pool/credentials';
 const SAVED_EVENT = 'provider-key-saved';

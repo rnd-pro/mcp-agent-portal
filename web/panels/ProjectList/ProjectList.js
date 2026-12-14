@@ -1,6 +1,7 @@
 import { Symbiote } from "@symbiotejs/symbiote";
 import { state, events } from "../../dashboard-state.js";
-import { sharedUiStyles as cssShared } from "symbiote-ui/ui";
+import { sharedUiStyles as cssShared } from "symbiote-ui/ui/helpers";
+import "symbiote-ui/ui/display";
 import template from "./ProjectList.tpl.js";
 import "../ProjectItem/ProjectItem.js";
 

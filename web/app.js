@@ -2,7 +2,12 @@
 import "./common/base-path.js";
 import "./shell/AppShell.js";
 import { tPortal } from "./common/localization.js";
-import { applyTheme as n, DEFAULT_PROVIDER_THEME as o, registerGlobalParam, updateParams, getRoute, parseQuery, buildHash, navigate } from "symbiote-ui/ui";
+import { applyTheme as n, DEFAULT_PROVIDER_THEME as o } from "symbiote-ui/themes/Theme.js";
+import { registerGlobalParam, updateParams, getRoute, parseQuery, buildHash, navigate } from "symbiote-ui/layout";
+import { uiAlert } from "symbiote-ui/ui/helpers";
+import { ToastRegion } from "symbiote-ui/ui/display";
+import "symbiote-ui/themes/CascadeThemeWidget/CascadeThemeWidget.js";
+import "symbiote-ui/ui/notifications";
 import { applyPortalProjectTransaction, getPortalProjectRuntime } from "./services/portal-runtime.js";
 import { getTransactionLayoutRoots } from "./services/project-runtime-package.js";
 import { followController } from "./follow-controller.js";
@@ -57,7 +62,6 @@ import { persistLayout, persistUiValue, readUiValue, writeStringCache } from "./
 
 export const state = { skeleton: null, skeletonProjectId: null, activeFile: null, ws: null, monitorEvents: [] };
 export { formatStats } from "symbiote-ui/display/format-utils";
-import { uiAlert, ToastRegion } from "symbiote-ui/ui";
 
 /** @typedef {import('./components/PgWorkspace/PgWorkspace.js').PgWorkspace} PgWorkspace */
 

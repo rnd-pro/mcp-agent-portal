@@ -1,5 +1,5 @@
 import { Symbiote } from '@symbiotejs/symbiote';
-import 'symbiote-ui/ui';
+import 'symbiote-ui/themes/CascadeThemeEditor/CascadeThemeEditor.js';
 import tpl from './ThemeEditorPanel.tpl.js';
 import css from './ThemeEditorPanel.css.js';
 

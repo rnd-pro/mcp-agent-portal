@@ -1,5 +1,8 @@
 import { Symbiote, html } from '@symbiotejs/symbiote';
-import { sharedUiStyles as cssShared } from 'symbiote-ui/ui';
+import { sharedUiStyles as cssShared } from 'symbiote-ui/ui/helpers';
+import 'symbiote-ui/ui/control';
+import 'symbiote-ui/ui/display';
+import 'symbiote-ui/ui/surface';
 
 export class TaskCard extends Symbiote {
   init$ = {

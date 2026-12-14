@@ -239,7 +239,7 @@ IDE ──stdio──→ Portal (master)
 
 ## Web Dashboard
 
-Built-in SPA with extensible section registry (`RouterRegistry` + `LayoutTree` from the public `symbiote-ui/ui` provider entrypoint):
+Built-in SPA with extensible section registry (`RouterRegistry` + `LayoutTree` from the public `symbiote-ui/layout` provider entrypoint):
 
 | Section | Hash | Panel Components |
 |---------|------|-----------------|
@@ -278,7 +278,7 @@ New sections are registered via `registerSection()`. MCP servers can inject thei
 
 ### UI Provider Boundary
 
-Agent Portal is a product adapter over `symbiote-ui` and `symbiote-engine` provider contracts. Reusable graph, layout, theme, display, chat, list, tree, and browser UI primitives are consumed through public `symbiote-ui` package exports such as `symbiote-ui/ui`, `symbiote-ui/layout`, `symbiote-ui/graph`, `symbiote-ui/manifest`, `symbiote-ui/tokens/*`, `symbiote-ui/rules/*`, `symbiote-ui/schemas/*`, and `symbiote-ui/custom-elements.json`. Runtime execution contracts are consumed through `symbiote-engine`. Portal code must not deep-import provider implementation paths.
+Agent Portal is a product adapter over `symbiote-ui` and `symbiote-engine` provider contracts. Reusable graph, layout, theme, display, chat, list, tree, and browser UI primitives are consumed through narrow public `symbiote-ui` package exports such as the `symbiote-ui/ui/<group>` component groups, `symbiote-ui/ui/helpers`, `symbiote-ui/layout`, `symbiote-ui/graph`, `symbiote-ui/manifest`, `symbiote-ui/tokens/*`, `symbiote-ui/rules/*`, `symbiote-ui/schemas/*`, and `symbiote-ui/custom-elements.json`. Runtime execution contracts are consumed through `symbiote-engine`. Portal code must not deep-import provider implementation paths, and web modules do not load the `symbiote-ui/ui` umbrella.
 
 Host-level product policy remains in `web/` and `src/`: route composition, project selection, adapter orchestration, API endpoints, persistence, and MCP proxying. Provider metadata is discoverable with `npx symbiote-ui discover`; `symbiote-engine` owns runtime graph execution and handler packs.
 

@@ -8,15 +8,9 @@ import {
   getActiveRouteProjectId,
   resolveProjectPath,
 } from "../../app.js";
-import {
-  buildHash,
-  buildDirectoryInfo,
-  createSourceDocument,
-  getRoute,
-  getSourceLanguage,
-  isDirectoryLikePath,
-  parseQuery,
-} from "symbiote-ui/ui";
+import { buildHash, getRoute, parseQuery } from "symbiote-ui/layout";
+import { buildDirectoryInfo, getSourceLanguage, isDirectoryLikePath } from "symbiote-ui/ui/display";
+import { createSourceDocument } from "symbiote-ui/contracts";
 import { panelShowsProject } from '../../common/workspace-scope.js';
 import { frameOrTimeout } from '../../common/frame.js';
 import { createLatest, loadInto } from '../../common/request-scope.js';

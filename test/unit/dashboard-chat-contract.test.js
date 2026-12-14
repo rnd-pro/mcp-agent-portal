@@ -184,7 +184,7 @@ describe('dashboard chat route', () => {
   it('keeps project group expansion on the existing sidebar toggle path', () => {
     let source = readSource('web/components/ChatSidebar/ChatSidebar.js');
 
-    assert.match(source, /chat-sidebar-toggle', \(event\) => \{/);
+    assert.match(source, /chat-sidebar-toggle', \/\*\* @param \{CustomEvent\} event \*\/ \(event\) => \{/);
     assert.match(source, /_handleGroupToggle\(event\.detail\?\.id, Boolean\(event\.detail\?\.expanded\)\)/);
     assert.match(source, /this\._expandedGroupIds\.add\(id\);/);
     assert.match(source, /this\._activeGroupId = id;/);

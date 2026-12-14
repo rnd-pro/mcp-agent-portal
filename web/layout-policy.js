@@ -1,4 +1,4 @@
-import { LayoutTree } from 'symbiote-ui/ui';
+import { LayoutTree } from 'symbiote-ui/layout';
 import { getLayout } from './router-registry.js';
 
 export const sectionLayoutMigrations = {

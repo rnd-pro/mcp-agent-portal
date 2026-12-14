@@ -1,7 +1,9 @@
 import { Symbiote } from '@symbiotejs/symbiote';
 import { events } from '../../app.js';
 import { tPortal } from '../../common/localization.js';
-import { parseQuery } from 'symbiote-ui/ui';
+import { parseQuery } from 'symbiote-ui/layout';
+import 'symbiote-ui/ui/control';
+import 'symbiote-ui/ui/display';
 import './SkillMetadata.js';
 import template from './SkillManager.tpl.js';
 import styles from './SkillManager.css.js';

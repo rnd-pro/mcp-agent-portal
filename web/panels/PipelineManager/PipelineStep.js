@@ -1,5 +1,6 @@
 import { Symbiote, html } from '@symbiotejs/symbiote';
-import 'symbiote-ui/ui';
+import 'symbiote-ui/ui/display';
+import 'symbiote-ui/ui/surface';
 
 export class PipelineStep extends Symbiote {
   init$ = {

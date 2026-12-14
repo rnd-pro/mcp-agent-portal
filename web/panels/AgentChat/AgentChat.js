@@ -1,34 +1,39 @@
 import { Symbiote } from '@symbiotejs/symbiote';
 import { state as dashState, events as dashEvents, emit as dashEmit } from '../../dashboard-state.js';
+import { blobToBase64, VoiceRuntime } from 'symbiote-ui/chat/voice-runtime.js';
+import { buildChatMessageItems, buildSessionMetaHtml } from 'symbiote-ui/chat/message-model.js';
 import {
-  blobToBase64,
-  buildChatMessageItems,
-  buildSessionMetaHtml,
   defaultSendCommandPhrases,
   defaultVoiceActionCommandPhrases,
   defaultWakeCommandPhrases,
-  escapeHtml,
-  extractChatTitleFromAgentText,
-  getRoute,
-  isTerminalWakeError,
-  layoutOverlayStack,
-  loadVoiceSettings,
   matchVoiceCommandAtEnd,
   matchVoiceCommandInText,
-  mergeServerVoiceSettings,
+  wakeCommandCandidates,
+} from 'symbiote-ui/chat/voice-input-defaults.js';
+import { escapeHtml } from 'symbiote-ui/display/markdown-formatter';
+import { extractChatTitleFromAgentText } from 'symbiote-ui/chat/chat-title.js';
+import {
+  getRoute,
   navigate,
-  normalizeVoiceCommandSettings,
-  normalizeVoiceLanguageMode,
   parseQuery,
-  saveVoiceSettings,
   updateParams,
+} from 'symbiote-ui/layout';
+import {
+  isTerminalWakeError,
   VoiceController,
-  VoiceRuntime,
   voiceStartErrorMessage,
   voiceWakeStartErrorMessage,
-  wakeCommandCandidates,
-} from 'symbiote-ui/ui';
-import { getDefaultVoiceArbitrationChannel } from 'symbiote-ui';
+} from 'symbiote-ui/chat/voice-controller.js';
+import { layoutOverlayStack } from 'symbiote-ui/ui/helpers';
+import {
+  loadVoiceSettings,
+  mergeServerVoiceSettings,
+  normalizeVoiceCommandSettings,
+  normalizeVoiceLanguageMode,
+  saveVoiceSettings,
+} from 'symbiote-ui/chat/voice-settings.js';
+import { getDefaultVoiceArbitrationChannel } from 'symbiote-ui/chat/voice-arbitration.js';
+import 'symbiote-ui/ui/chat';
 import template from './AgentChat.tpl.js';
 import css from './AgentChat.css.js';
 import { ICONS } from '../../common/icons.js';

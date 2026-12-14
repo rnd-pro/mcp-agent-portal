@@ -1,5 +1,7 @@
 import { Symbiote, html } from '@symbiotejs/symbiote';
-import { sharedUiStyles as cssShared } from 'symbiote-ui/ui';
+import { sharedUiStyles as cssShared } from 'symbiote-ui/ui/helpers';
+import 'symbiote-ui/ui/display';
+import 'symbiote-ui/ui/surface';
 import css from './RuntimeControl.css.js';
 
 export class InstanceItem extends Symbiote {

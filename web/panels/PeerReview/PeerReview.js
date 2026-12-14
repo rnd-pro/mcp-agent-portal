@@ -2,7 +2,11 @@ import { Symbiote } from '@symbiotejs/symbiote';
 import { mcpCall } from '../../common/mcp-call.js';
 import { tPortal } from '../../common/localization.js';
 import template from './PeerReview.tpl.js';
-import { sharedUiStyles as css } from 'symbiote-ui/ui';
+import { sharedUiStyles as css } from 'symbiote-ui/ui/helpers';
+import 'symbiote-ui/ui/control';
+import 'symbiote-ui/ui/display';
+import 'symbiote-ui/ui/list';
+import 'symbiote-ui/ui/surface';
 import localCss from './PeerReview.css.js';
 
 export class PeerReview extends Symbiote {

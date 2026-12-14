@@ -1,6 +1,6 @@
 // @ctx .context/web/panels/live-monitor.ctx
 import Symbiote from '@symbiotejs/symbiote';
-import 'symbiote-ui/ui';
+import 'symbiote-ui/ui/display';
 import { events as globalEvents } from '../../app.js';
 import { state as dashState, events as dashEvents } from '../../dashboard-state.js';
 import { stateSync } from '../../state-sync.js';

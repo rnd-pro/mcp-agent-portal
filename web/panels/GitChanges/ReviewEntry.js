@@ -1,6 +1,7 @@
 import { Symbiote, html } from '@symbiotejs/symbiote';
 import { tPortal } from '../../common/localization.js';
 import './ReviewFile.js';
+import 'symbiote-ui/ui/control';
 
 /**
  * @param {HTMLElement} host

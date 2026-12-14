@@ -1,4 +1,4 @@
-import { navigate } from 'symbiote-ui/ui';
+import { navigate } from 'symbiote-ui/layout';
 
 /**
  * Open the resource policy editor (Resource Groups, a Home tool): models per stage, inherited values, launch

@@ -17,8 +17,8 @@ import {
   normalizeProjectGraphMetadata,
   prepareGraphBuild,
 } from 'symbiote-ui/graph';
+import { Frame } from 'symbiote-ui/core';
 import {
-  Frame,
   addGraphDirectoryFrames as addDirectoryFrames,
   buildFlatPathHash,
   computeAutoLayout,
@@ -32,10 +32,8 @@ import {
   getGraphHashNavigationState,
   getDrillableFiles,
   getGraphCacheKey,
-  getGraphUrlParams,
   getOrBuildGraph,
   getNextGraphPathStyle as getNextPathStyle,
-  parseGraphHash,
   renderClusterPanel,
   renderGraphPathStyleButton as renderPathStyleButton,
   renderGraphStats,
@@ -51,8 +49,11 @@ import {
   SubgraphRouter,
   PinExpansion,
   ForceLayout,
-  updateHashParam,
-} from 'symbiote-ui/ui';
+} from 'symbiote-ui/canvas';
+import { getGraphUrlParams, parseGraphHash, updateHashParam } from 'symbiote-ui/layout';
+import 'symbiote-ui/ui/canvas';
+import 'symbiote-ui/ui/control';
+import 'symbiote-ui/ui/display';
 import { findConnectionPath, resolveSymbolFile } from 'symbiote-ui/graph';
 import { api, state, events, emit, getActiveRouteProjectId, skeletonMatchesProject } from '../app.js';
 import { emit as dashEmit, events as dashEvents, state as dashState } from '../dashboard-state.js';
@@ -95,7 +96,7 @@ export class DepGraph extends Symbiote {
   init$ = {};
 
 
-  /** @type {import('symbiote-ui/ui').NodeEditor|null} */
+  /** @type {import('symbiote-ui/core').NodeEditor|null} */
   _editor = null;
   /** @type {boolean} Tracks whether a node was dragged (suppresses click-to-focus) */
   _wasDragged = false;
@@ -579,7 +580,7 @@ export class DepGraph extends Symbiote {
 
   /**
    * Project totals next to the counts of the level the canvas shows.
-   * @param {import('symbiote-ui/ui').NodeEditor|null} [editor]
+   * @param {import('symbiote-ui/core').NodeEditor|null} [editor]
    */
   _renderGraphStats(editor = this._canvas?._editor) {
     const statsEl = this.querySelector('.pcb-stats');
@@ -1679,7 +1680,7 @@ export class DepGraph extends Symbiote {
   /**
    * Post-render reflow: measure actual DOM SubgraphNode sizes and re-position
    * to eliminate overlaps. Uses a simple top-to-bottom column packing approach.
-   * @param {import('symbiote-ui/ui').NodeEditor} editor
+   * @param {import('symbiote-ui/core').NodeEditor} editor
    * @param {Object} _initialPositions
    * @returns {void}
    */
@@ -1755,7 +1756,7 @@ export class DepGraph extends Symbiote {
    * Restore drill-down state from a path (directory or file).
    * Finds the SubgraphNode whose params.path matches and drills in.
    * @param {string} targetPath - e.g. 'src/core/' or 'src/core/parser.js'
-   * @param {import('symbiote-ui/ui').NodeEditor} editor
+   * @param {import('symbiote-ui/core').NodeEditor} editor
    * @returns {boolean}
    */
 
@@ -1816,7 +1817,7 @@ export class DepGraph extends Symbiote {
 
   /**
    * Create directory grouping frames from dirFiles map and node positions
-   * @param {import('symbiote-ui/ui').NodeEditor} editor
+   * @param {import('symbiote-ui/core').NodeEditor} editor
    * @param {Map<string, string>} fileMap
    * @param {Map<string, string[]>} dirFiles
    * @param {Object<string, {x: number, y: number}>} positions

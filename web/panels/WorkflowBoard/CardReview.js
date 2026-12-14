@@ -1,5 +1,6 @@
 import { Symbiote, html } from '@symbiotejs/symbiote';
-import { buildHash } from 'symbiote-ui/ui';
+import { buildHash } from 'symbiote-ui/layout';
+import 'symbiote-ui/ui/control';
 import { tPortal } from '../../common/localization.js';
 import { reviewClient } from '../../services/review-sets.js';
 import { latestPublication, publicationText } from '../GitChanges/review-view-model.js';

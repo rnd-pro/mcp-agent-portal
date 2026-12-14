@@ -1,5 +1,7 @@
 import { Symbiote, html } from '@symbiotejs/symbiote';
 import { tPortal } from '../../common/localization.js';
+import 'symbiote-ui/ui/control';
+import 'symbiote-ui/ui/surface';
 
 const DECISIONS = {
   changes: 'changes_requested',

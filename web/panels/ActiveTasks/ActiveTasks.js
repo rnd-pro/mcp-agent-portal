@@ -5,7 +5,9 @@ import { state as dashState, events as dashEvents } from '../../dashboard-state.
 import { byId, recordProjectId } from '../../common/project-scope.js';
 import { projectName } from '../../common/project-name.js';
 import template from './ActiveTasks.tpl.js';
-import { sharedUiStyles as cssShared, uiConfirm } from 'symbiote-ui/ui';
+import { sharedUiStyles as cssShared, uiConfirm } from 'symbiote-ui/ui/helpers';
+import 'symbiote-ui/ui/control';
+import 'symbiote-ui/ui/display';
 import css from './ActiveTasks.css.js';
 import './TaskCard.js';
 

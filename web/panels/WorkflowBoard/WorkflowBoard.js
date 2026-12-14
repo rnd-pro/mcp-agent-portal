@@ -1,5 +1,9 @@
 import { Symbiote } from '@symbiotejs/symbiote';
-import { getRoute, navigate, parseQuery, sharedUiStyles as cssShared } from 'symbiote-ui/ui';
+import { getRoute, navigate, parseQuery } from 'symbiote-ui/layout';
+import { sharedUiStyles as cssShared } from 'symbiote-ui/ui/helpers';
+import 'symbiote-ui/ui/canvas';
+import 'symbiote-ui/ui/control';
+import 'symbiote-ui/ui/display';
 import 'symbiote-ui/board';
 import { state as dashState, events as dashEvents } from '../../dashboard-state.js';
 import { stateSync } from '../../state-sync.js';
@@ -791,8 +795,8 @@ export class WorkflowBoard extends Symbiote {
 
   #scopeState() {
     let workspace = boardWorkspace(this, location.hash);
-    let route = getRoute?.() || {};
-    let query = workspace?.ownsRoute === false ? {} : parseQuery?.(route.query || '') || {};
+    let route = getRoute();
+    let query = workspace?.ownsRoute === false ? {} : parseQuery(route.query || '');
     let routeProjectId = normalizeText(query.project || query.projectId);
     let activeProjectId = normalizeText(dashState.activeProjectId);
     let projectId = normalizeText(this.getAttribute('project-id') || (workspace ? workspace.projectId : routeProjectId || activeProjectId));
@@ -829,8 +833,8 @@ export class WorkflowBoard extends Symbiote {
   // A link to a card (`card=<id>` in the route) selects it once per route.
   #applyRouteCard() {
     if (boardWorkspace(this, location.hash)?.ownsRoute === false) return;
-    let route = getRoute?.() || {};
-    let cardId = normalizeText(parseQuery?.(route.query || '')?.card);
+    let route = getRoute();
+    let cardId = normalizeText(parseQuery(route.query || '').card);
     let key = `${route.panel}?${route.query}`;
     if (!cardId || key === this.#routeCardKey || !this.#cardById(cardId)) return;
     this.#routeCardKey = key;

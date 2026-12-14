@@ -1,4 +1,5 @@
 import { Symbiote, html } from '@symbiotejs/symbiote';
+import 'symbiote-ui/ui/control';
 
 const SETTINGS_ENDPOINT = '/api/settings';
 const CHOOSE_FOLDER_ENDPOINT = '/api/projects/choose-folder';

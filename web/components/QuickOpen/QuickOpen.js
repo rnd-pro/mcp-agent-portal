@@ -1,11 +1,6 @@
 // @ctx .context/web/components/quick-open.ctx
-import {
-  QuickOpen as BaseQuickOpen,
-  buildHash,
-  collectQuickOpenFilesFromSkeleton,
-  getRoute,
-  parseQuery,
-} from 'symbiote-ui/ui';
+import { QuickOpen as BaseQuickOpen, collectQuickOpenFilesFromSkeleton } from 'symbiote-ui/ui/navigation';
+import { buildHash, getRoute, parseQuery } from 'symbiote-ui/layout';
 import { state, events, emit, getActiveRouteProjectId, skeletonMatchesProject } from '../../app.js';
 import { events as dashEvents } from '../../dashboard-state.js';
 import { tPortal } from '../../common/localization.js';
@@ -26,7 +21,7 @@ export class QuickOpen extends BaseQuickOpen {
       if ((event.detail.projectId || null) === getActiveRouteProjectId()) this.setLoading(false);
     });
     dashEvents.addEventListener('active-project-changed', () => this._syncProject());
-    this.addEventListener('quick-open-select', (event) => this._openSelection(event.detail));
+    this.addEventListener('quick-open-select', /** @param {CustomEvent} event */ (event) => this._openSelection(event.detail));
 
     this._syncProject();
   }

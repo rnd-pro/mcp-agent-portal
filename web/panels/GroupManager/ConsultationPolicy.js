@@ -8,6 +8,8 @@ import {
   consultationScopes,
   parseConsultationScope,
 } from './consultation-draft.js';
+import 'symbiote-ui/ui/control';
+import 'symbiote-ui/ui/surface';
 
 const ENABLED_VALUES = ['on', 'off'];
 const SCOPE_LABEL_KEYS = {

@@ -1,5 +1,8 @@
 import { Symbiote } from '@symbiotejs/symbiote';
-import { buildHash, parseGitDiffPatch } from 'symbiote-ui/ui';
+import { buildHash } from 'symbiote-ui/layout';
+import { parseGitDiffPatch } from 'symbiote-ui/ui/display';
+import 'symbiote-ui/ui/control';
+import 'symbiote-ui/ui/list';
 import { tPortal } from '../../common/localization.js';
 import { loadSourceEngine } from '../../common/source-engine.js';
 import { reviewClient } from '../../services/review-sets.js';

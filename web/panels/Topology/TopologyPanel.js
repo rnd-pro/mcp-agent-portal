@@ -3,7 +3,8 @@ import { Symbiote } from '@symbiotejs/symbiote';
 import template from './TopologyPanel.tpl.js';
 import cssLocal from './TopologyPanel.css.js';
 import { createPanelPolling } from '../../common/panel-polling.js';
-import { sharedUiStyles as cssShared } from 'symbiote-ui/ui';
+import { sharedUiStyles as cssShared } from 'symbiote-ui/ui/helpers';
+import 'symbiote-ui/ui/display';
 
 const TOPOLOGY_COLUMNS = [
   { key: 'name', label: 'Node ID' },

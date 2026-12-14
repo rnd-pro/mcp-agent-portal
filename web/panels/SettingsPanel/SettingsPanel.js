@@ -1,10 +1,10 @@
 import { Symbiote } from "@symbiotejs/symbiote";
-import {
-  formatVoiceCommandList,
-  normalizeVoiceCommandSettings,
-  sharedUiStyles as cssShared,
-  uiConfirm,
-} from "symbiote-ui/ui";
+import { formatVoiceCommandList } from 'symbiote-ui/chat/voice-input-defaults.js';
+import { normalizeVoiceCommandSettings } from 'symbiote-ui/chat/voice-settings.js';
+import { sharedUiStyles as cssShared, uiConfirm } from 'symbiote-ui/ui/helpers';
+import 'symbiote-ui/ui/control';
+import 'symbiote-ui/ui/display';
+import 'symbiote-ui/ui/surface';
 import cssLocal from "./SettingsPanel.css.js";
 import template from "./SettingsPanel.tpl.js";
 import "./ProviderKeys.js";

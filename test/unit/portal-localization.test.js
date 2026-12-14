@@ -208,8 +208,13 @@ describe('portal localization bootstrap', () => {
     let index = fs.readFileSync(path.join(ROOT, 'web/index.html'), 'utf8');
 
     assert.ok(
-      app.indexOf('from "./common/localization.js";') < app.indexOf('from "symbiote-ui/ui"'),
-      'portal localization must run before symbiote-ui/ui auto-detection',
+      app.indexOf('from "./common/localization.js";') < app.indexOf('from "symbiote-ui/'),
+      'portal localization must run before symbiote-ui modules load',
+    );
+    assert.equal(
+      /["']symbiote-ui\/ui["']/.test(app),
+      false,
+      'the symbiote-ui/ui umbrella auto-detects the locale on import; the Portal uses narrow entries',
     );
     assert.ok(index.includes('"symbiote-ui/locale": "/packages/symbiote-ui/locale/index.js"'));
   });

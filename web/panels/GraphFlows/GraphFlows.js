@@ -5,6 +5,9 @@ import { tPortal } from '../../common/localization.js';
 import { normalizeProjectGraphMetadata } from 'symbiote-ui/graph';
 import template from './GraphFlows.tpl.js';
 import css from './GraphFlows.css.js';
+import 'symbiote-ui/ui/control';
+import 'symbiote-ui/ui/display';
+import 'symbiote-ui/ui/list';
 
 function makeMessage(className, message) {
   let node = document.createElement('sn-empty-state');

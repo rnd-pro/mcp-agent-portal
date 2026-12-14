@@ -1,7 +1,7 @@
 // @ctx .context/web/panels/ctx-panel.ctx
 import Symbiote from '@symbiotejs/symbiote';
-import 'symbiote-ui/ui';
-import { getSourceLanguage } from 'symbiote-ui/ui';
+import { getSourceLanguage } from 'symbiote-ui/ui/display';
+import 'symbiote-ui/ui/list';
 import { api, events, getActiveRouteProjectId, state } from '../../app.js';
 import { tPortal } from '../../common/localization.js';
 import { panelShowsProject } from '../../common/workspace-scope.js';

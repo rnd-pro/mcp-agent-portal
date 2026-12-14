@@ -1,7 +1,8 @@
 import { state as dashState, events as dashEvents, emit as dashEmit } from '../../dashboard-state.js';
 import { tPortal } from '../../common/localization.js';
-import { ChatList as BaseChatList, updateParams } from 'symbiote-ui/ui';
-import { uiConfirm } from 'symbiote-ui/ui';
+import { ChatList as BaseChatList } from 'symbiote-ui/ui/chat';
+import { updateParams } from 'symbiote-ui/layout';
+import { uiConfirm } from 'symbiote-ui/ui/helpers';
 
 export class ChatList extends BaseChatList {
   _teardown = new AbortController();
@@ -9,13 +10,13 @@ export class ChatList extends BaseChatList {
   renderCallback() {
     super.renderCallback();
     if (!this._portalEventsBound) {
-      this.addEventListener('chat-list-filter', (event) => {
+      this.addEventListener('chat-list-filter', /** @param {CustomEvent} event */ (event) => {
         this.$.filter = event.detail?.filter || 'all';
         this._renderItems();
       });
       this.addEventListener('chat-list-new', () => this._createChat());
-      this.addEventListener('chat-list-select', (event) => this._selectChat(event.detail?.item));
-      this.addEventListener('chat-list-delete', (event) => this._deleteChat(event.detail?.item));
+      this.addEventListener('chat-list-select', /** @param {CustomEvent} event */ (event) => this._selectChat(event.detail?.item));
+      this.addEventListener('chat-list-delete', /** @param {CustomEvent} event */ (event) => this._deleteChat(event.detail?.item));
       let { signal } = this._teardown;
       dashEvents.addEventListener('chats-updated', () => this._renderItems(), { signal });
       dashEvents.addEventListener('active-chat-changed', () => this._renderItems(), { signal });

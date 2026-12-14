@@ -1,7 +1,4 @@
 import { Symbiote } from '@symbiotejs/symbiote';
-import 'symbiote-ui/ui';
-import { emit } from '../../app.js';
-import { tPortal } from '../../common/localization.js';
 import {
   collapseTree,
   setTreeItems,
@@ -9,7 +6,10 @@ import {
   showTree,
   showTreePlaceholder,
   syncTreeFilter,
-} from 'symbiote-ui/ui';
+} from 'symbiote-ui/ui/helpers';
+import 'symbiote-ui/tree/TreePanel';
+import { emit } from '../../app.js';
+import { tPortal } from '../../common/localization.js';
 import template from './OpenLibraryTree.tpl.js';
 import css from './OpenLibraryTree.css.js';
 

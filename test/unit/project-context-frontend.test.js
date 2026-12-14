@@ -47,7 +47,7 @@ describe('project scoped frontend data loading', () => {
     assert.match(codeViewerSource, /loadInto\(this\.ref\.region, this\._fileRequests, fileScope\(projectId, path\)/);
     assert.match(codeViewerSource, /resolveProjectPath\(path, projectId\)/);
 
-    assert.match(ctxPanelSource, /import \{ getSourceLanguage \} from 'symbiote-ui\/ui';/);
+    assert.match(ctxPanelSource, /import \{ getSourceLanguage \} from 'symbiote-ui\/ui\/display';/);
     assert.match(ctxPanelSource, /_loadRequestId = 0;/);
     assert.match(ctxPanelSource, /let projectId = detail\.projectId \|\| getActiveRouteProjectId\(\);/);
     assert.match(ctxPanelSource, /getSourceLanguage\(file\) === 'md'/);

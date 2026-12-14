@@ -1,5 +1,6 @@
 import { Symbiote, html } from '@symbiotejs/symbiote';
-import { bindListItemSelect, syncListItem } from 'symbiote-ui/ui';
+import { bindListItemSelect, syncListItem } from 'symbiote-ui/ui/helpers';
+import 'symbiote-ui/ui/list';
 import { STATUS_COLORS, STATUS_ICONS } from './GitChangeItem.js';
 
 const VIEWED_ICON = 'check_circle';

@@ -1,7 +1,9 @@
 import { Symbiote } from '@symbiotejs/symbiote';
 import template from './ToolExplorer.tpl.js';
 import cssLocal from './ToolExplorer.css.js';
-import { sharedUiStyles as cssShared } from 'symbiote-ui/ui';
+import { sharedUiStyles as cssShared } from 'symbiote-ui/ui/helpers';
+import 'symbiote-ui/ui/display';
+import 'symbiote-ui/ui/list';
 import './ToolServerItem.js';
 import './ToolCard.js';
 

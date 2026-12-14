@@ -1,11 +1,5 @@
-import {
-  ChatSidebarShell,
-  DEFAULT_NAV_WIDTH,
-  clampChatSidebarWidth,
-  getRoute,
-  parseQuery,
-  updateParams,
-} from 'symbiote-ui/ui';
+import { ChatSidebarShell, DEFAULT_NAV_WIDTH, clampChatSidebarWidth } from 'symbiote-ui/ui/chat';
+import { getRoute, parseQuery, updateParams } from 'symbiote-ui/layout';
 import { state as dashState, events as dashEvents, emit as dashEmit } from '../../dashboard-state.js';
 import { stateSync } from '../../state-sync.js';
 import { persistUiValue, readUiValue } from '../../common/ui-state.js';
@@ -18,6 +12,8 @@ const STORAGE_WIDTH_KEY = 'pg-chat-sidebar-width';
 
 export class ChatSidebar extends ChatSidebarShell {
   _teardown = new AbortController();
+  /** @type {Set<string> | undefined} */
+  _expandedGroupIds;
 
   initCallback() {
     this.$.navWidth = clampChatSidebarWidth(Number(readUiValue(STORAGE_WIDTH_PATH, STORAGE_WIDTH_KEY, DEFAULT_NAV_WIDTH)) || DEFAULT_NAV_WIDTH);
@@ -26,22 +22,22 @@ export class ChatSidebar extends ChatSidebarShell {
 
     super.initCallback();
 
-    this.addEventListener('chat-sidebar-select', (event) => {
+    this.addEventListener('chat-sidebar-select', /** @param {CustomEvent} event */ (event) => {
       this._selectChat(event.detail?.id);
     });
-    this.addEventListener('chat-sidebar-delete', (event) => {
+    this.addEventListener('chat-sidebar-delete', /** @param {CustomEvent} event */ (event) => {
       this._deleteChat(event.detail?.id);
     });
-    this.addEventListener('chat-sidebar-toggle', (event) => {
+    this.addEventListener('chat-sidebar-toggle', /** @param {CustomEvent} event */ (event) => {
       this._handleGroupToggle(event.detail?.id, Boolean(event.detail?.expanded));
     });
-    this.addEventListener('chat-sidebar-collapse-change', (event) => {
+    this.addEventListener('chat-sidebar-collapse-change', /** @param {CustomEvent} event */ (event) => {
       if (!event.detail?.auto) {
         persistUiValue(STORAGE_COLLAPSED_PATH, Boolean(event.detail?.collapsed), STORAGE_COLLAPSED_KEY);
       }
       this._renderNavItems();
     });
-    this.addEventListener('chat-sidebar-width-change', (event) => {
+    this.addEventListener('chat-sidebar-width-change', /** @param {CustomEvent} event */ (event) => {
       if (!this.$.navCollapsed) {
         persistUiValue(STORAGE_WIDTH_PATH, clampChatSidebarWidth(event.detail?.width || DEFAULT_NAV_WIDTH), STORAGE_WIDTH_KEY);
       }

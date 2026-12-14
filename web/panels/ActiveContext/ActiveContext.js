@@ -3,6 +3,9 @@ import { mcpCall } from '../../common/mcp-call.js';
 import template from './ActiveContext.tpl.js';
 import css from './ActiveContext.css.js';
 import { events } from '../../dashboard-state.js';
+import 'symbiote-ui/ui/control';
+import 'symbiote-ui/ui/display';
+import 'symbiote-ui/ui/list';
 
 function makeEmptyState(message, variant = '') {
   let node = document.createElement('sn-empty-state');

@@ -1,5 +1,5 @@
 import { state as dashState, emit as dashEmit } from '../dashboard-state.js';
-import { updateParams } from 'symbiote-ui/ui';
+import { updateParams } from 'symbiote-ui/layout';
 
 // Section that hosts the full agent-chat view (registerSection('dashboard') -> agent-chat panel).
 const CHAT_SECTION = 'dashboard';

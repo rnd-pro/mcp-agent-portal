@@ -1,5 +1,9 @@
 import { Symbiote } from '@symbiotejs/symbiote';
-import { buildHash, parseGitDiffPatch, parseQuery, sharedUiStyles } from 'symbiote-ui/ui';
+import { buildHash, parseQuery } from 'symbiote-ui/layout';
+import { parseGitDiffPatch } from 'symbiote-ui/ui/display';
+import { sharedUiStyles } from 'symbiote-ui/ui/helpers';
+import 'symbiote-ui/ui/control';
+import 'symbiote-ui/ui/list';
 import { getActiveRouteProjectId, whenProjectRegistrySettled } from '../../app.js';
 import { state as dashState, events as dashEvents } from '../../dashboard-state.js';
 import { tPortal } from '../../common/localization.js';

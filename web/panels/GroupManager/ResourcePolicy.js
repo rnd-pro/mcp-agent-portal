@@ -19,6 +19,9 @@ import {
 } from './resource-policy-draft.js';
 import { COUNTS_FROM_LABELS, DELEGATION_COLUMNS, DELEGATION_INPUTS, LAUNCH_PATH_LABELS, PREVIEW_COLUMNS, RUN_LIMIT_COLUMNS } from './policy-columns.js';
 import styles from './ResourcePolicy.css.js';
+import 'symbiote-ui/ui/control';
+import 'symbiote-ui/ui/display';
+import 'symbiote-ui/ui/surface';
 
 const ENDPOINT = '/api/settings/resource-policy';
 const PREVIEW_DELAY_MS = 250;

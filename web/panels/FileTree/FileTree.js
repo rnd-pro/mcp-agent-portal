@@ -1,21 +1,22 @@
 // @ctx .context/web/panels/file-tree.ctx
 import Symbiote from '@symbiotejs/symbiote';
-import 'symbiote-ui/ui';
-import { api, state, events, emit, getActiveRouteProjectId, skeletonMatchesProject } from '../../app.js';
-import { tPortal } from '../../common/localization.js';
-import { panelShowsProject } from '../../common/workspace-scope.js';
-import { frameOrTimeout } from '../../common/frame.js';
-import { createLatest, loadInto } from '../../common/request-scope.js';
 import {
   collapseTree,
-  buildResourceTreeFromEntries,
   highlightTreePath,
   setTreeItems,
   setupTreePanel,
   showTree,
   showTreePlaceholder,
   syncTreeFilter,
-} from 'symbiote-ui/ui';
+} from 'symbiote-ui/ui/helpers';
+import { buildResourceTreeFromEntries } from 'symbiote-ui/contracts';
+import 'symbiote-ui/tree/TreePanel';
+import 'symbiote-ui/ui/display';
+import { api, state, events, emit, getActiveRouteProjectId, skeletonMatchesProject } from '../../app.js';
+import { tPortal } from '../../common/localization.js';
+import { panelShowsProject } from '../../common/workspace-scope.js';
+import { frameOrTimeout } from '../../common/frame.js';
+import { createLatest, loadInto } from '../../common/request-scope.js';
 import template from './FileTree.tpl.js';
 import css from './FileTree.css.js';
 

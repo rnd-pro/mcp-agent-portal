@@ -13,7 +13,7 @@ import {
   getLayout,
   hasSection,
   withGlobalPanel,
-} from 'symbiote-ui/ui';
+} from 'symbiote-ui/layout';
 import { tPortal } from './common/localization.js';
 
 export {

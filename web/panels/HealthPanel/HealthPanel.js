@@ -3,6 +3,8 @@ import Symbiote from '@symbiotejs/symbiote';
 import { api, state, events } from '../../app.js';
 import template from './HealthPanel.tpl.js';
 import css from './HealthPanel.css.js';
+import 'symbiote-ui/ui/display';
+import 'symbiote-ui/ui/surface';
 
 export class HealthPanel extends Symbiote {
   init$ = {

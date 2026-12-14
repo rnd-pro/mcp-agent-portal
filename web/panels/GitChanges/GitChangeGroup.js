@@ -1,6 +1,7 @@
 import { Symbiote, html } from '@symbiotejs/symbiote';
 import { tPortal } from '../../common/localization.js';
 import './GitChangeItem.js';
+import 'symbiote-ui/ui/display';
 
 // The changes of one project's repository: an optional heading (project and repository, on the Global tab), the
 // branch summary, the group's own loading, empty, failed or partial state, and its staged and unstaged files.

@@ -260,7 +260,7 @@ function auditSymbioteImportMaps() {
 	    '"symbiote-ui":',
 	    '"symbiote-ui/core":',
 	    '"symbiote-ui/core/base-path.js":',
-	    '"symbiote-ui/ui":',
+	    '"symbiote-ui/ui/helpers":',
 	    '"symbiote-ui/graph":',
 	    '"symbiote-ui/board":',
 	    '"symbiote-ui/locale":',

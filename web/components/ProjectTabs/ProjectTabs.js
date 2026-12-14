@@ -1,7 +1,8 @@
-import { ProjectTabs } from 'symbiote-ui/ui';
+import { ProjectTabs } from 'symbiote-ui/ui/layout';
+import { navigate, getRoute, parseQuery } from 'symbiote-ui/layout';
+import { uiPrompt } from 'symbiote-ui/ui/helpers';
+import 'symbiote-ui/ui/menu';
 import { state as dashState, events as dashEvents, emit as dashEmit } from '../../dashboard-state.js';
-import { navigate, getRoute, parseQuery } from 'symbiote-ui/ui';
-import { uiPrompt } from 'symbiote-ui/ui';
 import { stateSync } from '../../state-sync.js';
 import { tPortal } from '../../common/localization.js';
 import { tabBadges } from './project-tab-badges.js';
@@ -262,24 +263,24 @@ function configureProjectTabs(el) {
     activateWorkspaceRoute(GLOBAL_WORKSPACE_ID);
   });
   el.addEventListener('project-tabs-add', () => chooseProjectFolder());
-  el.addEventListener('project-tabs-list', (event) => showProjectPicker(event.detail?.anchor || el));
-  el.addEventListener('project-tabs-select', (event) => {
+  el.addEventListener('project-tabs-list', /** @param {CustomEvent} event */ (event) => showProjectPicker(event.detail?.anchor || el));
+  el.addEventListener('project-tabs-select', /** @param {CustomEvent} event */ (event) => {
     let id = event.detail?.id;
     if (!id || id === getProjectIdFromRoute()) return;
     rememberCurrentWorkspaceRoute();
     activateWorkspaceRoute(id);
     renderProjectTabs(el);
   });
-  el.addEventListener('project-tabs-close', (event) => {
+  el.addEventListener('project-tabs-close', /** @param {CustomEvent} event */ (event) => {
     if (event.detail?.id) hideProject(event.detail.id);
   });
-  el.addEventListener('project-tabs-reorder', (event) => {
+  el.addEventListener('project-tabs-reorder', /** @param {CustomEvent} event */ (event) => {
     let order = event.detail?.order;
     if (!Array.isArray(order)) return;
     dashState.openProjectIds = order;
     postJson('/api/projects/tabs/order', { ids: order });
   });
-  el.addEventListener('project-tabs-menu', (event) => showTabMenu(event.detail));
+  el.addEventListener('project-tabs-menu', /** @param {CustomEvent} event */ (event) => showTabMenu(event.detail));
 
   dashEvents.addEventListener('projects-history-updated', () => renderProjectTabs(el));
   dashEvents.addEventListener('project-tab-summary-updated', () => renderProjectTabs(el));
