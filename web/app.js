@@ -608,7 +608,6 @@ async function u() {
   events.addEventListener("skeleton-loaded", /** @param {CustomEvent} e */ e => {
     const t = e.detail; if (!t || !skeletonMatchesProject(t, getActiveRouteProjectId())) return; state.skeleton = t; const n = new Set; for (const e of Object.values(t.n || {})) e.f && n.add(e.f); for (const e of Object.keys(t.X || {})) n.add(e); for (const [e, o] of Object.entries(t.f || {})) for (const t of o) n.add("./" === e ? t : `${e}${t}`); for (const [e, o] of Object.entries(t.a || {})) for (const t of o) n.add("./" === e ? t : `${e}${t}`); const o = document.getElementById("project-files"); o && (o.textContent = `${n.size} files`)
   });
-  s("skeleton", e => { if (!e || !skeletonMatchesProject(e, getActiveRouteProjectId())) return; state.skeleton = e; state.skeletonProjectId = getActiveRouteProjectId(); emit("skeleton-loaded", e) });
   s("connected", e => { const t = document.getElementById("status-indicator"); t && (t.className = e ? "status connected" : "status disconnected") });
   i(e => {
     if ("agent_connect" === e.type || "agent_disconnect" === e.type) return g(e.agents), void emit("agent-event", e);
