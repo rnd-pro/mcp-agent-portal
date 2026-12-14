@@ -11,7 +11,7 @@ export default `
     z-index: 9999;
     pointer-events: none;
     opacity: 0;
-    transition: opacity 0.4s ease, transform 0.4s ease;
+    transition: opacity var(--sn-transition-slow) var(--sn-transition-easing), transform var(--sn-transition-slow) var(--sn-transition-easing);
   }
 
   follow-ribbon[visible] {
@@ -42,7 +42,6 @@ export default `
     font-family: 'Material Symbols Outlined';
     font-size: 16px;
     color: var(--sn-cat-server);
-    animation: fr-pulse 2s ease-in-out infinite;
   }
 
   .fr-text {
@@ -52,11 +51,23 @@ export default `
 
   .fr-dots::after {
     content: '...';
-    animation: fr-dots 1.5s steps(3) infinite;
     display: inline-block;
     width: 16px;
     text-align: left;
     color: var(--sn-sys-on-surface-dim);
+  }
+
+  /* The hidden ribbon runs no animation; the shown one follows the reduced-motion tokens. */
+  follow-ribbon[visible] {
+    .fr-icon {
+      animation: fr-pulse var(--sn-animation-duration-slower) var(--sn-transition-easing) infinite;
+      animation-play-state: var(--sn-animation-play-state);
+    }
+
+    .fr-dots::after {
+      animation: fr-dots var(--sn-animation-duration-slow) steps(3) infinite;
+      animation-play-state: var(--sn-animation-play-state);
+    }
   }
 
   @keyframes fr-pulse {
