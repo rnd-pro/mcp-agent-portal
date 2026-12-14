@@ -1,3 +1,5 @@
+import { tPortal } from '../../common/localization.js';
+
 export default `
 <div class="flows-shell">
   <header class="flows-header">
@@ -9,7 +11,14 @@ export default `
       <span class="material-symbols-outlined">refresh</span>
     </sn-button>
   </header>
-  <div class="flows-list" ref="storyList"></div>
+  <sn-async-state
+    class="flows-region"
+    ref="region"
+    process-inner-html="false"
+    empty-text="${tPortal('text.noGraphStories')}"
+    retry-text="${tPortal('text.retry')}">
+    <div class="flows-list" ref="storyList"></div>
+  </sn-async-state>
   <section class="flows-beat" ref="beatPanel" hidden>
     <div class="flows-beat-kicker" ref="beatKicker"></div>
     <h3 ref="beatTitle"></h3>
