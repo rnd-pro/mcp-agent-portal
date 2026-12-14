@@ -7,6 +7,26 @@ export default `
 pg-dep-graph {
   display: block;
   height: 100%;
+
+  /* Skeleton failure over the graph area; a failed refresh leaves the graph usable under its notice. */
+  sn-async-state.pcb-load-state {
+    > .sn-async-message,
+    > .sn-async-notice {
+      pointer-events: auto;
+    }
+
+    > .sn-async-notice {
+      position: absolute;
+      inset-inline: var(--sn-space-md);
+      inset-block-end: calc(var(--sn-space-xl) * 2);
+    }
+
+    &[data-state="failed"] {
+      display: grid;
+      place-items: center;
+      background: var(--sn-loading-overlay-bg);
+    }
+  }
 }
 
 .pcb-clusters {

@@ -59,12 +59,15 @@ import { api, state, events, emit, getActiveRouteProjectId, skeletonMatchesProje
 import { emit as dashEmit, events as dashEvents, state as dashState } from '../dashboard-state.js';
 import { persistUiValue, readUiValue } from '../common/ui-state.js';
 import { panelShowsProject } from '../common/workspace-scope.js';
+import { tPortal } from '../common/localization.js';
+import { loadProjectGraphMetadata, projectGraphMetadataUrl } from '../common/graph-metadata.js';
 
 import PCB_CSS from './dep-graph.css.js';
 import DEP_GRAPH_TEMPLATE from './dep-graph-template.js';
 import { getGraphInfoText, getGraphStatLabels } from './dep-graph-text.js';
 import { GraphViewportMemory } from './dep-graph-viewport.js';
 import { createGraphMenuActions, parseGraphMenuAction } from './dep-graph-menu.js';
+import { GraphLoadState } from './dep-graph-load.js';
 
 /**
  * @typedef {HTMLElement & {
@@ -146,6 +149,16 @@ export class DepGraph extends Symbiote {
 
     // Build DOM
     this.replaceChildren(document.createRange().createContextualFragment(DEP_GRAPH_TEMPLATE));
+    this._load = new GraphLoadState(this, this.querySelector('.pcb-load-state'), {
+      app: {
+        api,
+        state,
+        emit,
+        getActiveRouteProjectId,
+        skeletonMatchesProject,
+      },
+      hasGraph: (projectId) => this._graphBuilt && this._graphProjectId === projectId,
+    });
 
     this._canvas = /** @type {import('../../types/symbiote-ui-elements').NodeCanvas} */ (this.querySelector('node-canvas'));
     this._pgCanvasGraph = /** @type {import('../../types/symbiote-ui-elements').CanvasGraph} */ (this.querySelector('canvas-graph'));
@@ -343,10 +356,16 @@ export class DepGraph extends Symbiote {
     this._resizeObserver = ro;
 
     this._onSkeletonLoaded = (e) => {
-      if (this._graphBuilt || this.style.display === 'none' || this.offsetWidth === 0) return;
       let projectId = getActiveRouteProjectId();
       if (!panelShowsProject(this, projectId) || !skeletonMatchesProject(e.detail, projectId)) return;
+      this._load.settle();
+      if (this._graphBuilt || this.style.display === 'none' || this.offsetWidth === 0) return;
       requestAnimationFrame(() => this._buildGraph(e.detail));
+    };
+    this._onSkeletonFailed = (e) => {
+      let projectId = e.detail.projectId || null;
+      if (projectId !== this._load.projectId()) return;
+      this._load.fail(projectId, e.detail.error);
     };
     
     this._onFollowStateChanged = (e) => {
@@ -378,36 +397,28 @@ export class DepGraph extends Symbiote {
 
     // Wait for canvas to initialize, then listen for data
     events.addEventListener('skeleton-loaded', this._onSkeletonLoaded);
-    // A graph of a hidden workspace keeps its own project's graph while another project is active.
+    events.addEventListener('skeleton-failed', this._onSkeletonFailed);
+    // A graph of a hidden workspace keeps its own project's graph while another project is active, and a
+    // return to it keeps the drawn graph while the app refreshes the skeleton.
     this._onActiveProjectChanged = () => {
       const projectId = getActiveRouteProjectId();
-      if (!panelShowsProject(this, projectId)) return;
+      if (!panelShowsProject(this, projectId) || this._load.hasGraph(projectId)) return;
       this._graphBuilt = false;
-      this._showLoader();
-      api('/api/skeleton', { projectId }).then((skeleton) => {
-        if (getActiveRouteProjectId() !== projectId) return;
-        if (!skeletonMatchesProject(skeleton, projectId)) return;
-        state.skeleton = skeleton;
-        state.skeletonProjectId = projectId;
-        emit('skeleton-loaded', skeleton);
-      }).catch(() => {});
+      // The app starts its skeleton request right after this event.
+      queueMicrotask(() => {
+        let skeleton = this._load.loadedSkeleton(projectId);
+        if (skeleton) {
+          requestAnimationFrame(() => this._buildGraph(skeleton));
+        } else {
+          this._load.waitForSkeleton(projectId);
+        }
+      });
     };
     dashEvents.addEventListener('active-project-changed', this._onActiveProjectChanged);
 
-    // Initial fetch if we don't have it
-    if (!state.skeleton || !skeletonMatchesProject(state.skeleton, getActiveRouteProjectId())) {
-      // Self-fetch skeleton (graph panel may mount before FileTree)
-      const projectId = getActiveRouteProjectId();
-      api('/api/skeleton', { projectId }).then((skeleton) => {
-        if (getActiveRouteProjectId() !== projectId) return;
-        if (!skeletonMatchesProject(skeleton, projectId)) return;
-        if (skeleton && !this._graphBuilt) {
-          state.skeleton = skeleton;
-          state.skeletonProjectId = projectId;
-          emit('skeleton-loaded', skeleton);
-        }
-      }).catch(() => {});
-    }
+    // The graph panel may mount before the tree; it loads the skeleton only when no request is pending.
+    let projectId = this._load.projectId();
+    if (!this._load.loadedSkeleton(projectId)) this._load.waitForSkeleton(projectId);
 
     // Autopilot: listen for orchestrator events
     events.addEventListener('follow-focus-changed', this._onFollowFocusChanged);
@@ -542,6 +553,8 @@ export class DepGraph extends Symbiote {
   // A layout move disconnects and reconnects the panel without a new initCallback, so teardown waits for destroy.
   destroyCallback() {
     if (this._onSkeletonLoaded) events.removeEventListener('skeleton-loaded', this._onSkeletonLoaded);
+    if (this._onSkeletonFailed) events.removeEventListener('skeleton-failed', this._onSkeletonFailed);
+    this._load?.dispose();
     if (this._onActiveProjectChanged) dashEvents.removeEventListener('active-project-changed', this._onActiveProjectChanged);
     if (this._onFollowStateChanged) events.removeEventListener('follow-state-changed', this._onFollowStateChanged);
     if (this._onFollowFocusChanged) events.removeEventListener('follow-focus-changed', this._onFollowFocusChanged);
@@ -736,10 +749,7 @@ export class DepGraph extends Symbiote {
 
   async _loadProjectGraphMetadata() {
     try {
-      let res = await fetch(this._getProjectGraphMetadataUrl());
-      if (!res.ok) throw new Error(`metadata load failed: ${res.status}`);
-      let data = await res.json();
-      this._projectGraphMetadata = normalizeProjectGraphMetadata(data.metadata || {});
+      this._projectGraphMetadata = await loadProjectGraphMetadata(this._load.projectId());
       this._renderClusterPanel();
       if (state.skeleton && this._graphBuilt && this._projectGraphMetadata.clusters.length > 0) {
         this._rebuildWithGraphMetadata();
@@ -842,8 +852,7 @@ export class DepGraph extends Symbiote {
   }
 
   _getProjectGraphMetadataUrl() {
-    let projectId = getActiveRouteProjectId();
-    return projectId ? `/api/project-graph-metadata?projectId=${encodeURIComponent(projectId)}` : '/api/project-graph-metadata';
+    return projectGraphMetadataUrl(this._load.projectId());
   }
 
   _setMetadataStatus(text, isError = false, isSuccess = false) {
@@ -1075,17 +1084,31 @@ export class DepGraph extends Symbiote {
   }
 
   /**
-   * Build and render a complete dependency graph from skeleton data.
+   * Build and render a complete dependency graph from skeleton data; a failed build shows the failure with Retry
+   * instead of leaving the overlay up.
    * @param {object} skeleton
    * @returns {void}
    */
   _buildGraph(skeleton) {
+    try {
+      this._drawGraph(skeleton);
+    } catch (error) {
+      this._graphBuilt = false;
+      console.error('[dep-graph] build failed:', error);
+      this._load.fail(this._load.projectId(), error, tPortal('graph.buildFailed'));
+    }
+  }
+
+  /** @param {object} skeleton */
+  _drawGraph(skeleton) {
     if (!skeleton || !this._canvas) return;
     // Guard: both ResizeObserver and skeleton-loaded schedule rAF calls
     // that check _graphBuilt BEFORE the rAF. If both fire in the same
     // frame, _buildGraph runs twice → double nodes. Guard here too.
     if (this._graphBuilt) return;
     this._graphBuilt = true;
+    this._graphProjectId = this._load.projectId();
+    this._load.settle();
 
     // ── Tear down previous build state ──
     // Disconnect stale ResizeObserver to prevent old callbacks firing on new nodes
@@ -1111,7 +1134,7 @@ export class DepGraph extends Symbiote {
     this._showLoader();
 
     // Phase 0: Parsing
-    this._setProgress(10, 'Parsing graph…', '');
+    this._setProgress(10, tPortal('graph.phase.parsing'));
 
     const isStructured = this._viewMode === 'structured';
 
@@ -1155,7 +1178,7 @@ export class DepGraph extends Symbiote {
 
     const wasCached = this._graphCache[cacheKey]?.skeleton === skeleton;
     if (!wasCached) {
-      this._setProgress(15, 'Parsing graph…', isStructured ? 'structured mode' : 'flat mode');
+      this._setProgress(15, tPortal('graph.phase.parsing'), tPortal(isStructured ? 'graph.phase.structuredMode' : 'graph.phase.flatMode'));
     }
     const { graph, cached, groups, drillableFiles } = prepareGraphBuild({
       cache: this._graphCache,
@@ -1168,7 +1191,7 @@ export class DepGraph extends Symbiote {
       buildFileGraphFn: buildFileGraph,
     });
     const { editor, fileMap, dirFiles, dirNodeMap, idToPath, symbolMap } = graph;
-    this._setProgress(40, 'Building nodes…', `${editor.getNodes().length} nodes${cached ? ' (cached)' : ''}`);
+    this._setProgress(40, tPortal('graph.phase.building'), tPortal(cached ? 'graph.phase.nodesCached' : 'graph.phase.nodes', { count: editor.getNodes().length }));
 
     this._editor = editor;
     this._fileMap = fileMap;
@@ -1194,10 +1217,10 @@ export class DepGraph extends Symbiote {
 
     // Set editor on canvas
 
-    this._setProgress(55, 'Building nodes…', 'rendering DOM');
+    this._setProgress(55, tPortal('graph.phase.building'), tPortal('graph.phase.drawing'));
     this._canvas.setEditor(editor);
 
-    this._setProgress(70, 'Placing nodes…', '');
+    this._setProgress(70, tPortal('graph.phase.placing'));
 
     // Apply settings
     this._canvas.setReadonly(true);
@@ -1317,7 +1340,7 @@ export class DepGraph extends Symbiote {
         }
       };
 
-      this._setProgress(85, 'Simulating layout…', `${editorNodes.length} nodes · ${editorConns.length} edges`);
+      this._setProgress(85, tPortal('graph.phase.simulating'), tPortal('graph.phase.nodesAndEdges', { nodes: editorNodes.length, edges: editorConns.length }));
       this._forceLayout.start({
         nodes: forcePayload.nodes,
         edges: forcePayload.edges,

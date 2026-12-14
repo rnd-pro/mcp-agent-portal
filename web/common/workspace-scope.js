@@ -28,3 +28,14 @@ export function panelShowsProject(panel, projectId) {
   let own = panelWorkspaceProject(panel);
   return own === undefined || own === (projectId || null);
 }
+
+/**
+ * The project a panel shows: its workspace's project, or the active project outside a workspace.
+ * @param {{ has?: (prop: string) => boolean, $?: Record<string, any> } | null | undefined} panel
+ * @param {string | null | undefined} activeProjectId
+ * @returns {string | null}
+ */
+export function panelProjectId(panel, activeProjectId) {
+  let own = panelWorkspaceProject(panel);
+  return own === undefined ? activeProjectId || null : own;
+}
