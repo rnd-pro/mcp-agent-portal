@@ -1,4 +1,5 @@
 import { configBackups, confirmConfigRollback, previewConfigRollback } from '../../ops/config-file.js';
+import { describeVersions, restoreConsequences } from '../../ops/config-history.js';
 import { json, parseBody } from './http.js';
 
 const ERROR_STATUS = {
@@ -28,7 +29,11 @@ export function createConfigHistoryRoutes() {
   return {
     'GET /api/settings/config-history': (_req, res) => {
       try {
-        json(res, configBackups());
+        let listing = configBackups();
+        json(res, {
+          ...listing,
+          ...describeVersions(listing),
+        });
       } catch (error) {
         fail(res, error);
       }
@@ -37,7 +42,13 @@ export function createConfigHistoryRoutes() {
     'POST /api/settings/config-history/preview': async (req, res) => {
       try {
         let { backupId } = await parseBody(req);
-        json(res, previewConfigRollback(String(backupId ?? '')));
+        let preview = previewConfigRollback(String(backupId ?? ''));
+        let selected = describeVersions(configBackups()).versions.find(version => version.id === preview.backupId) ?? null;
+        json(res, {
+          ...preview,
+          selected,
+          consequences: restoreConsequences(preview.changes),
+        });
       } catch (error) {
         fail(res, error);
       }
