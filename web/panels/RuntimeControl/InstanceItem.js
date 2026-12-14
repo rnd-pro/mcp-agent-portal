@@ -2,6 +2,7 @@ import { Symbiote, html } from '@symbiotejs/symbiote';
 import { sharedUiStyles as cssShared } from 'symbiote-ui/ui/helpers';
 import 'symbiote-ui/ui/display';
 import 'symbiote-ui/ui/surface';
+import { tPortal } from '../../common/localization.js';
 import css from './RuntimeControl.css.js';
 
 export class InstanceItem extends Symbiote {
@@ -26,14 +27,14 @@ InstanceItem.template = html`
     <div class="rtc-status"><span class="rtc-status-dot"></span><span ${{ textContent: 'status' }}></span></div>
   </div>
   <div class="rtc-metrics">
-    <sn-metric process-inner-html="false" variant="stacked"><span slot="label">PID</span><span slot="value" ${{ textContent: 'pid', title: 'pid' }}></span></sn-metric>
-    <sn-metric process-inner-html="false" variant="stacked"><span slot="label">Port</span><span slot="value" ${{ textContent: 'port', title: 'port' }}></span></sn-metric>
-    <sn-metric process-inner-html="false" variant="stacked"><span slot="label">Agents</span><span slot="value" ${{ textContent: 'agents', title: 'agents' }}></span></sn-metric>
-    <sn-metric process-inner-html="false" variant="stacked"><span slot="label">Uptime</span><span slot="value" ${{ textContent: 'uptime', title: 'uptime' }}></span></sn-metric>
-    <sn-metric process-inner-html="false" variant="stacked"><span slot="label">Project</span><span slot="value" ${{ textContent: 'project', title: 'project' }}></span></sn-metric>
-    <sn-metric process-inner-html="false" variant="stacked"><span slot="label">Command</span><span slot="value" ${{ textContent: 'command', title: 'command' }}></span></sn-metric>
-    <sn-metric process-inner-html="false" variant="stacked"><span slot="label">Prefix</span><span slot="value" ${{ textContent: 'prefix', title: 'prefix' }}></span></sn-metric>
-    <sn-metric process-inner-html="false" variant="stacked"><span slot="label">Location</span><span slot="value" ${{ textContent: 'location', title: 'location' }}></span></sn-metric>
+    <sn-metric process-inner-html="false" variant="stacked"><span slot="label">${tPortal('runtime.pid')}</span><span slot="value" ${{ textContent: 'pid', title: 'pid' }}></span></sn-metric>
+    <sn-metric process-inner-html="false" variant="stacked"><span slot="label">${tPortal('text.port')}</span><span slot="value" ${{ textContent: 'port', title: 'port' }}></span></sn-metric>
+    <sn-metric process-inner-html="false" variant="stacked"><span slot="label">${tPortal('text.agents')}</span><span slot="value" ${{ textContent: 'agents', title: 'agents' }}></span></sn-metric>
+    <sn-metric process-inner-html="false" variant="stacked"><span slot="label">${tPortal('text.uptime')}</span><span slot="value" ${{ textContent: 'uptime', title: 'uptime' }}></span></sn-metric>
+    <sn-metric process-inner-html="false" variant="stacked"><span slot="label">${tPortal('text.project')}</span><span slot="value" ${{ textContent: 'project', title: 'project' }}></span></sn-metric>
+    <sn-metric process-inner-html="false" variant="stacked"><span slot="label">${tPortal('runtime.command')}</span><span slot="value" ${{ textContent: 'command', title: 'command' }}></span></sn-metric>
+    <sn-metric process-inner-html="false" variant="stacked"><span slot="label">${tPortal('runtime.prefix')}</span><span slot="value" ${{ textContent: 'prefix', title: 'prefix' }}></span></sn-metric>
+    <sn-metric process-inner-html="false" variant="stacked"><span slot="label">${tPortal('runtime.location')}</span><span slot="value" ${{ textContent: 'location', title: 'location' }}></span></sn-metric>
   </div>
 </sn-card>
 `;

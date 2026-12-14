@@ -1,10 +1,12 @@
 import { html } from '@symbiotejs/symbiote';
+import { tPortal } from '../../common/localization.js';
 
+// The panel chrome names the explorer, so the panes name their content: the servers and the selected server's tools.
 export default html`
 <sn-list-detail-shell process-inner-html="false"
-  sidebar-title="Servers"
+  sidebar-title="${tPortal('text.mcpServers')}"
   sidebar-icon="dns"
-  detail-title="Tool Explorer"
+  detail-title="${tPortal('text.tools')}"
   detail-icon="build"
   ${{
     '@detail-description': 'selectedServerName',

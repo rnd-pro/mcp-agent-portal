@@ -8,6 +8,12 @@ import 'symbiote-ui/ui/display';
 import 'symbiote-ui/ui/surface';
 import 'symbiote-ui/ui/layout';
 
+const GRADE_KEYS = {
+  good: 'health.grade.healthy',
+  warning: 'health.grade.needsWork',
+  critical: 'health.grade.critical',
+};
+
 export class HealthPanel extends Symbiote {
   init$ = {
     loaded: false,
@@ -27,7 +33,7 @@ export class HealthPanel extends Symbiote {
 
   async _loadHealth() {
     if (!this.$.loaded) {
-      this._renderEmpty('Analyzing project health...', 'pg-pulse');
+      this._renderEmpty(tPortal('health.analyzing'), 'pg-pulse');
 
       try {
         const data = await api('/api/analysis-summary');
@@ -35,7 +41,7 @@ export class HealthPanel extends Symbiote {
 
         const score = data.healthScore ?? data.score ?? '?';
         const scoreClass = score >= 80 ? 'good' : score >= 50 ? 'warning' : 'critical';
-        const grade = data.grade || (score >= 80 ? 'healthy' : score >= 50 ? 'needs work' : 'critical');
+        const grade = data.grade || tPortal(GRADE_KEYS[scoreClass]);
         const skeletonStats = state.skeleton?.s || {};
         const files = skeletonStats.files || Object.keys(state.skeleton?.X || {}).length || '—';
         const functions = skeletonStats.functions || 0;
@@ -47,20 +53,20 @@ export class HealthPanel extends Symbiote {
         grid.replaceChildren(
           this._scoreCard(score, scoreClass, grade),
           this._metricCard('code', tPortal('text.code'), [
-            this._metric('Source files', files),
-            this._metric('Functions', functions),
-            this._metric('Classes', classes),
-            this._metric('Exports', exportsCount),
+            this._metric(tPortal('health.sourceFiles'), files),
+            this._metric(tPortal('health.functions'), functions),
+            this._metric(tPortal('health.classes'), classes),
+            this._metric(tPortal('graph.info.exports'), exportsCount),
           ]),
           this._metricCard('bug_report', tPortal('paneHeader.issues'), [
-            this._metric('Complexity', data.complexity || 0, data.complexity > 200),
-            this._metric('JSDoc issues', data.jsdocIssues || 0, data.jsdocIssues > 10),
-            this._metric('Undocumented', data.undocumented || 0, data.undocumented > 5),
+            this._metric(tPortal('health.complexity'), data.complexity || 0, data.complexity > 200),
+            this._metric(tPortal('health.jsdocIssues'), data.jsdocIssues || 0, data.jsdocIssues > 10),
+            this._metric(tPortal('health.undocumented'), data.undocumented || 0, data.undocumented > 5),
           ]),
           this._metricCard('speed', tPortal('paneHeader.cachePerformance'), [
-            this._metric('Cache hits', data.cache?.hits ?? '—'),
-            this._metric('Cache misses', data.cache?.misses ?? '—'),
-            this._metric('Hit rate', data.cache ? `${Math.round(data.cache.hits / (data.cache.hits + data.cache.misses) * 100)}%` : '—'),
+            this._metric(tPortal('health.cacheHits'), data.cache?.hits ?? '—'),
+            this._metric(tPortal('health.cacheMisses'), data.cache?.misses ?? '—'),
+            this._metric(tPortal('health.hitRate'), data.cache ? `${Math.round(data.cache.hits / (data.cache.hits + data.cache.misses) * 100)}%` : '—'),
           ]),
         );
 
@@ -68,7 +74,7 @@ export class HealthPanel extends Symbiote {
         if (data.note) children.push(this._note(data.note));
         this.ref.content.replaceChildren(...children);
       } catch (err) {
-        this._renderEmpty(`Error: ${err.message}`, 'pg-health-error');
+        this._renderEmpty(tPortal('text.errorWithMessage', { message: err.message }), 'pg-health-error');
       }
     }
   }
@@ -101,7 +107,7 @@ export class HealthPanel extends Symbiote {
     scoreEl.textContent = String(score);
     let label = document.createElement('div');
     label.className = 'pg-health-score-label';
-    label.textContent = `Health Score · ${grade}`;
+    label.textContent = tPortal('health.score', { grade });
     card.replaceChildren(scoreEl, label);
     return card;
   }

@@ -299,7 +299,8 @@ describe('portal shell theme contract', () => {
     assert.equal(logic.includes('html:'), false, 'TopologyPanel must not pass rendered HTML into the data table');
     assert.equal(template.includes('<table'), false, 'TopologyPanel must not own raw table markup');
     assert.equal(styles.includes('.node-table'), false, 'TopologyPanel must not keep local table shell styling');
-    for (let token of ['--sn-sys-surface-panel', '--sn-sys-on-surface', '--sn-sys-on-surface-dim', '--sn-sys-accent']) {
+    assert.ok(template.includes('<sn-section-header level="pane"'), 'TopologyPanel must use the library pane header');
+    for (let token of ['--sn-sys-surface-panel', '--sn-sys-on-surface']) {
       assert.ok(styles.includes(token), `TopologyPanel must consume ${token}`);
     }
   });

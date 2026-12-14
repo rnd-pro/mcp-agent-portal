@@ -4,6 +4,7 @@ import template from './ActiveContext.tpl.js';
 import css from './ActiveContext.css.js';
 import { events } from '../../dashboard-state.js';
 import { createHiddenRefresh } from '../../common/hidden-refresh.js';
+import { tPortal } from '../../common/localization.js';
 import 'symbiote-ui/ui/control';
 import 'symbiote-ui/ui/display';
 import 'symbiote-ui/ui/list';
@@ -36,11 +37,13 @@ function makeFileRow(file) {
 
   let button = document.createElement('sn-button');
   button.setAttribute('variant', 'icon');
-  button.setAttribute('title', 'Untrack file');
+  button.setAttribute('title', tPortal('text.untrackFile'));
+  button.setAttribute('aria-label', tPortal('text.untrackFile'));
   button.dataset.untrack = file;
 
   let closeIcon = document.createElement('span');
   closeIcon.className = 'material-symbols-outlined';
+  closeIcon.setAttribute('aria-hidden', 'true');
   closeIcon.textContent = 'close';
 
   button.replaceChildren(closeIcon);
@@ -98,7 +101,7 @@ export class ActiveContext extends Symbiote {
   async loadContext() {
     this._hiddenRefresh.done();
     try {
-      this.ref.fileList.replaceChildren(makeEmptyState('Loading...', 'ctx-empty-loading'));
+      this.ref.fileList.replaceChildren(makeEmptyState(tPortal('text.loadingDots'), 'ctx-empty-loading'));
       let res = await mcpCall('agent-pool', 'get_tracked_files', {});
       
       let data = res;
@@ -109,7 +112,7 @@ export class ActiveContext extends Symbiote {
       
       let files = data.tracked_files || [];
       if (files.length === 0) {
-        this.ref.fileList.replaceChildren(makeEmptyState('No files tracked.', 'ctx-empty-muted'));
+        this.ref.fileList.replaceChildren(makeEmptyState(tPortal('text.noFilesTracked'), 'ctx-empty-muted'));
         return;
       }
       

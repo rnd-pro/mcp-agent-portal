@@ -3,6 +3,7 @@ import { sharedUiStyles as cssShared } from 'symbiote-ui/ui/helpers';
 import 'symbiote-ui/ui/control';
 import 'symbiote-ui/ui/display';
 import 'symbiote-ui/ui/surface';
+import 'symbiote-ui/ui/layout';
 import { tPortal } from '../../common/localization.js';
 import { createPanelPolling } from '../../common/panel-polling.js';
 import { createLatest } from '../../common/request-scope.js';

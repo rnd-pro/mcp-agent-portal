@@ -12,12 +12,12 @@ import { createLatest } from '../../common/request-scope.js';
 
 class ToolExplorer extends Symbiote {
   init$ = {
-    selectedServerName: 'None',
+    selectedServerName: '',
     hasSelectedServer: false,
     servers: [],
     tools: [],
     serversEmptyText: tPortal('text.loadingDots'),
-    mainEmptyText: 'Select a server to view tools',
+    mainEmptyText: tPortal('toolExplorer.selectServer'),
     toolsEmptyText: '',
     onServerSelect: (e) => {
       let serverName = e.detail?.name
@@ -41,14 +41,14 @@ class ToolExplorer extends Symbiote {
   async loadServers() {
     try {
       let res = await fetch('/api/instances');
-      if (!res.ok) throw new Error('Failed to fetch instances');
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
       let servers = await res.json();
       
       let runningServers = servers.filter(s => s.pid);
       
       if (!runningServers.length) {
         this.$.servers = [];
-        this.$.serversEmptyText = 'No running servers';
+        this.$.serversEmptyText = tPortal('toolExplorer.noRunningServers');
         return;
       }
       
@@ -57,7 +57,7 @@ class ToolExplorer extends Symbiote {
     } catch (err) {
       console.error('[ERROR] [tool-explorer] Failed to load servers:', err);
       this.$.servers = [];
-      this.$.serversEmptyText = `Failed to load servers: ${err.message}`;
+      this.$.serversEmptyText = tPortal('toolExplorer.serversFailed', { message: err.message });
     }
   }
 
@@ -67,7 +67,7 @@ class ToolExplorer extends Symbiote {
       let hasToolCount = toolCount !== undefined && toolCount !== null && toolCount !== '';
       return {
         name: server.name,
-        toolCountText: hasToolCount ? `${toolCount} tools` : '',
+        toolCountText: hasToolCount ? tPortal('toolExplorer.toolCount', { count: toolCount }) : '',
         isActive: this.$.selectedServerName === server.name,
       };
     });
@@ -81,7 +81,7 @@ class ToolExplorer extends Symbiote {
       isActive: server.name === name,
     }));
     this.$.tools = [];
-    this.$.toolsEmptyText = 'Loading tools...';
+    this.$.toolsEmptyText = tPortal('text.loadingTools');
     // The last selected server wins: a slower answer for a server selected before never fills this one's list.
     let ticket = this._toolRequests.begin({
       project: 'global',
@@ -102,21 +102,21 @@ class ToolExplorer extends Symbiote {
     } catch (err) {
       if (!ticket.isCurrent() || isAbortError(err)) return;
       this.$.tools = [];
-      this.$.toolsEmptyText = `Failed to load tools: ${err.message}`;
+      this.$.toolsEmptyText = tPortal('toolExplorer.toolsFailed', { message: err.message });
     }
   }
 
   _renderTools(tools) {
     if (!tools.length) {
       this.$.tools = [];
-      this.$.toolsEmptyText = 'No tools found for this server';
+      this.$.toolsEmptyText = tPortal('toolExplorer.noTools');
       return;
     }
     
     this.$.toolsEmptyText = '';
     this.$.tools = tools.map((tool) => ({
       name: tool.name,
-      description: tool.description || 'No description provided.',
+      description: tool.description || tPortal('text.noDescriptionProvided'),
       schemaJson: JSON.stringify(tool.inputSchema || {}, null, 2),
     }));
   }

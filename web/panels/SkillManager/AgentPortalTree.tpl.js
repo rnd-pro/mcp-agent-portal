@@ -1,7 +1,10 @@
+import { tPortal } from '../../common/localization.js';
+
 export default `
   <sn-tree-panel
     ref="panel"
-    filter-placeholder="Filter .agent-portal..."
-    placeholder="Loading .agent-portal..."
-    collapse-title="Collapse All Folders"></sn-tree-panel>
+    aria-label="${tPortal('skillEditor.agentPortalFiles')}"
+    filter-placeholder="${tPortal('text.filterAgentPortal')}"
+    placeholder="${tPortal('text.loadingAgentPortal')}"
+    collapse-title="${tPortal('text.collapseAllFolders')}"></sn-tree-panel>
 `;

@@ -6,6 +6,7 @@ import { createLatest } from '../../common/request-scope.js';
 import { parseQuery } from 'symbiote-ui/layout';
 import 'symbiote-ui/ui/control';
 import 'symbiote-ui/ui/display';
+import 'symbiote-ui/ui/layout';
 import './SkillMetadata.js';
 import template from './SkillManager.tpl.js';
 import styles from './SkillManager.css.js';
@@ -69,7 +70,7 @@ export class SkillManager extends Symbiote {
     canInstall: false,
     editMode: false,
     saving: false,
-    modeLabel: 'edit',
+    modeLabel: tPortal('skillEditor.edit'),
     onSave: () => this.saveCurrentFile(),
     onInstall: () => this.installCurrentOpenFile(),
     onToggleEdit: () => this.setEditMode(!this.$.editMode)
@@ -89,6 +90,7 @@ export class SkillManager extends Symbiote {
       if (path.startsWith('.open-library/')) this.loadFile(path, { source: 'open-library' });
     }, { signal });
     window.addEventListener('hashchange', () => this._loadRouteFile(), { signal });
+    this.ref.editor.$.ariaLabel = tPortal('skillEditor.source');
     this.ref.editor.addEventListener('source-editor-input', () => {
       this._editVersion += 1;
       this.setDirty(true);
@@ -186,7 +188,7 @@ export class SkillManager extends Symbiote {
 
   setEditMode(editMode) {
     this.$.editMode = !!editMode;
-    this.$.modeLabel = this.$.editMode ? tPortal('text.view') : tPortal('text.edit');
+    this.$.modeLabel = tPortal(this.$.editMode ? 'skillEditor.view' : 'skillEditor.edit');
     this.toggleAttribute('mode-edit', this.$.editMode);
     if (this.$.editMode) {
       requestAnimationFrame(() => this.ref.editor.focus());

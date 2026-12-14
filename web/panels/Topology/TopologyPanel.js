@@ -5,15 +5,34 @@ import cssLocal from './TopologyPanel.css.js';
 import { createPanelPolling } from '../../common/panel-polling.js';
 import { sharedUiStyles as cssShared } from 'symbiote-ui/ui/helpers';
 import 'symbiote-ui/ui/display';
+import 'symbiote-ui/ui/layout';
 import { tPortal } from '../../common/localization.js';
 
-const TOPOLOGY_COLUMNS = [
-  { key: 'name', label: 'Node ID' },
-  { key: 'type', label: 'Type' },
-  { key: 'location', label: 'Location' },
-  { key: 'agents', label: 'Agents', align: 'end' },
-  { key: 'status', label: 'Status' },
-];
+function topologyColumns() {
+  return [
+    {
+      key: 'name',
+      label: tPortal('topology.nodeId'),
+    },
+    {
+      key: 'type',
+      label: tPortal('text.type'),
+    },
+    {
+      key: 'location',
+      label: tPortal('topology.location'),
+    },
+    {
+      key: 'agents',
+      label: tPortal('text.agents'),
+      align: 'end',
+    },
+    {
+      key: 'status',
+      label: tPortal('text.status'),
+    },
+  ];
+}
 
 function normalizeMarkerToken(value) {
   let token = String(value ?? '').trim();
@@ -34,7 +53,7 @@ export class TopologyPanel extends Symbiote {
   ]);
 
   initCallback() {
-    this.ref.dataTable.setColumns(TOPOLOGY_COLUMNS);
+    this.ref.dataTable.setColumns(topologyColumns());
     this.fetchTopology();
   }
 
@@ -84,11 +103,11 @@ export class TopologyPanel extends Symbiote {
     let rows = [this.createTopologyRow({
       name: 'portal-master',
       color: 'var(--sn-sys-accent)',
-      typeText: 'Master',
+      typeText: tPortal('topology.master'),
       typeClass: 'info',
       location: 'localhost',
       agentsText: '-',
-      statusText: 'Active',
+      statusText: tPortal('text.active'),
       status,
     })];
 
@@ -98,11 +117,11 @@ export class TopologyPanel extends Symbiote {
       rows.push(this.createTopologyRow({
         name: inst.name,
         color: inst.color,
-        typeText: isRemote ? 'Remote' : 'Local',
+        typeText: tPortal(isRemote ? 'topology.remote' : 'topology.local'),
         typeClass: isRemote ? 'info' : 'success',
         location,
         agentsText: inst.agents || 0,
-        statusText: 'Connected',
+        statusText: tPortal('topology.connected'),
         status,
       }));
     }

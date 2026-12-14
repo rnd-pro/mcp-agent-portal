@@ -5,6 +5,7 @@ import template from './PeerReview.tpl.js';
 import { sharedUiStyles as css } from 'symbiote-ui/ui/helpers';
 import 'symbiote-ui/ui/control';
 import 'symbiote-ui/ui/display';
+import 'symbiote-ui/ui/layout';
 import 'symbiote-ui/ui/list';
 import 'symbiote-ui/ui/surface';
 import localCss from './PeerReview.css.js';
@@ -23,11 +24,11 @@ export class PeerReview extends Symbiote {
       let proposal = this._textValue('#pr-proposal');
       let history = this._textValue('#pr-history');
       
-      if (!proposal) return alert('Proposal is required');
+      if (!proposal) return alert(tPortal('peerReview.proposalRequired'));
       
       let consultBtn = this._consultButton();
       consultBtn.disabled = true;
-      this._setConsultButton(consultBtn, 'sync', 'Initiating...', true);
+      this._setConsultButton(consultBtn, 'sync', tPortal('peerReview.initiating'), true);
       
       try {
         let resultText = await mcpCall('agent-pool', 'consult_peer', {
@@ -44,14 +45,14 @@ export class PeerReview extends Symbiote {
           this.querySelector('#pr-feedback').replaceChildren();
           this.startPolling();
         } else {
-          alert('Failed to parse Task ID from response');
+          alert(tPortal('peerReview.taskIdMissing'));
         }
       } catch (err) {
-        alert('Failed to initiate consultation: ' + err.message);
+        alert(tPortal('peerReview.startFailed', { message: err.message }));
       } finally {
         let consultBtn = this._consultButton();
         consultBtn.disabled = false;
-        this._setConsultButton(consultBtn, 'psychology', 'Request Peer Review');
+        this._setConsultButton(consultBtn, 'psychology', tPortal('peerReview.request'));
       }
     };
   }
@@ -165,7 +166,7 @@ export class PeerReview extends Symbiote {
     let badge = document.createElement('sn-badge');
     badge.setAttribute('variant', verdictClass);
     badge.className = 'pr-verdict-badge';
-    badge.textContent = `Verdict: ${verdictText}`;
+    badge.textContent = tPortal('peerReview.verdict', { verdict: verdictText });
 
     let badgeRow = document.createElement('div');
     badgeRow.className = 'pr-verdict-row';
@@ -196,6 +197,7 @@ export class PeerReview extends Symbiote {
   _setConsultButton(button, icon, label, spinning = false) {
     let iconEl = document.createElement('span');
     iconEl.className = 'material-symbols-outlined';
+    iconEl.setAttribute('aria-hidden', 'true');
     iconEl.textContent = icon;
     iconEl.classList.toggle('pr-spin', spinning);
     button.replaceChildren(iconEl, document.createTextNode(` ${label}`));
