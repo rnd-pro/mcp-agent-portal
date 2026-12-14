@@ -1,8 +1,8 @@
 {
   "totals": {
-    "geometry": 571,
-    "weights": 45,
-    "uppercase": 16
+    "geometry": 555,
+    "weights": 40,
+    "uppercase": 11
   },
   "files": {
     "web/components/FollowRibbon/FollowRibbon.css.js": {
@@ -21,9 +21,9 @@
       "uppercase": 0
     },
     "web/panels/ActiveContext/ActiveContext.css.js": {
-      "geometry": 11,
-      "weights": 1,
-      "uppercase": 1
+      "geometry": 8,
+      "weights": 0,
+      "uppercase": 0
     },
     "web/panels/ActiveTasks/ActiveTasks.css.js": {
       "geometry": 10,
@@ -36,9 +36,9 @@
       "uppercase": 0
     },
     "web/panels/AgentProcessGraph/AgentProcessGraph.css.js": {
-      "geometry": 40,
+      "geometry": 39,
       "weights": 0,
-      "uppercase": 3
+      "uppercase": 2
     },
     "web/panels/CodeViewer/CodeNavList.css.js": {
       "geometry": 0,
@@ -46,14 +46,14 @@
       "uppercase": 0
     },
     "web/panels/CtxPanel/CtxPanel.css.js": {
-      "geometry": 20,
-      "weights": 1,
-      "uppercase": 1
+      "geometry": 14,
+      "weights": 0,
+      "uppercase": 0
     },
     "web/panels/GraphFlows/GraphFlows.css.js": {
-      "geometry": 18,
-      "weights": 2,
-      "uppercase": 1
+      "geometry": 14,
+      "weights": 1,
+      "uppercase": 0
     },
     "web/panels/GroupManager/GroupManager.css.js": {
       "geometry": 50,
@@ -66,9 +66,9 @@
       "uppercase": 0
     },
     "web/panels/HealthPanel/HealthPanel.css.js": {
-      "geometry": 5,
-      "weights": 2,
-      "uppercase": 2
+      "geometry": 4,
+      "weights": 1,
+      "uppercase": 1
     },
     "web/panels/Marketplace/Marketplace.css.js": {
       "geometry": 41,
@@ -131,8 +131,8 @@
       "uppercase": 0
     },
     "web/panels/dep-graph.css.js": {
-      "geometry": 23,
-      "weights": 2,
+      "geometry": 22,
+      "weights": 1,
       "uppercase": 0
     },
     "web/style.css": {

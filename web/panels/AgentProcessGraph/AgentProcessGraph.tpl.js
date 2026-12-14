@@ -20,8 +20,6 @@ export default `
           <option value="spring">${tPortal('text.graphLayoutSpring')}</option>
         </select>
       </label>
-      <div class="graph-explorer-toolbar-sep"></div>
-      <span class="apg-title">${tPortal('text.agentProcessGraph')}</span>
     </div>
     <canvas-graph slot="canvas"></canvas-graph>
     <div slot="overlay" class="apg-empty" data-empty>

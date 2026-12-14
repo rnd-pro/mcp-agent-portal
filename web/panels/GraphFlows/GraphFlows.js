@@ -10,6 +10,7 @@ import css from './GraphFlows.css.js';
 import 'symbiote-ui/ui/control';
 import 'symbiote-ui/ui/display';
 import 'symbiote-ui/ui/list';
+import 'symbiote-ui/ui/layout';
 
 function makeStoryButton(story, index, isActive) {
   let button = document.createElement('sn-list-item');
