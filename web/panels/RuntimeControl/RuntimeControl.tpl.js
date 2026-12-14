@@ -22,6 +22,8 @@ export default html`
   <sn-empty-state class="rtc-empty" ref="instanceEmpty" hidden></sn-empty-state>
   <div class="rtc-instance-list" ref="instanceGrid" ${{ itemize: 'instances', 'item-tag': 'rc-instance-item' }}></div>
 
+  <rc-runtime-activation></rc-runtime-activation>
+
   <section class="rtc-host">
     <sn-section-header heading="${tPortal('host.title')}" process-inner-html="false">
       <span slot="actions" class="rtc-updated" ref="hostSampled"></span>

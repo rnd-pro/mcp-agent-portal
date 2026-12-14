@@ -12,6 +12,7 @@ import { createDevPlaneRuntimeSummary } from './dev-plane-summary.js';
 import { HostResourcesView } from './host-resources-view.js';
 import template from './RuntimeControl.tpl.js';
 import './InstanceItem.js';
+import './RuntimeActivation.js';
 
 function formatDuration(seconds) {
   if (!Number.isFinite(seconds)) return '-';

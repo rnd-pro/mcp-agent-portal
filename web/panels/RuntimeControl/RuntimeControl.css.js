@@ -73,6 +73,10 @@ pg-runtime-control {
     gap: var(--sn-step-5);
     justify-content: space-between;
     margin-bottom: var(--sn-step-4);
+
+    &:only-child {
+      margin-bottom: 0;
+    }
   }
 
   .rtc-instance-name {
@@ -127,7 +131,13 @@ pg-runtime-control {
     }
   }
 
-  .rtc-host {
+  /* The runtime version and the host are separate sections below the instance list. */
+  rc-runtime-activation {
+    display: block;
+  }
+
+  .rtc-host,
+  rc-runtime-activation {
     border-top: 1px solid var(--sn-sys-outline);
     margin-top: var(--sn-step-8);
     padding-top: var(--sn-step-6);
@@ -136,6 +146,7 @@ pg-runtime-control {
       margin: calc(-1 * var(--sn-step-2)) 0 var(--sn-step-6);
     }
 
+    & > .rtc-instance + sn-section-header,
     & > .rtc-instance-list + sn-section-header {
       margin-block-start: var(--sn-step-7);
     }

@@ -59,24 +59,28 @@ export class RuntimeActivation extends Symbiote {
 }
 
 RuntimeActivation.template = html`
-<sn-section-header class="rtc-section-head" heading="${tPortal('runtimeActivation.title')}" process-inner-html="false"></sn-section-header>
+<sn-section-header heading="${tPortal('runtimeActivation.title')}" process-inner-html="false"></sn-section-header>
 <sn-banner variant="error" ${{ textContent: 'errorText', '@hidden': '!errorText' }}></sn-banner>
-<div class="rtc-metrics">
-  <sn-metric process-inner-html="false" variant="stacked"><span slot="label">${tPortal('runtimeActivation.running')}</span><span slot="value" ${{ textContent: 'runningText' }}></span></sn-metric>
-  <sn-metric process-inner-html="false" variant="stacked"><span slot="label">${tPortal('runtimeActivation.health')}</span><span slot="value" ${{ textContent: 'healthText' }}></span></sn-metric>
-</div>
-<div class="rtc-section-title">${tPortal('runtimeActivation.candidates')}</div>
-<div class="rtc-summary-note" ${{ '@hidden': '!noCandidates' }}>${tPortal('runtimeActivation.noCandidates')}</div>
+<sn-card process-inner-html="false" class="rtc-instance">
+  <div class="rtc-metrics">
+    <sn-metric process-inner-html="false" variant="stacked"><span slot="label">${tPortal('runtimeActivation.running')}</span><span slot="value" class="rtc-value" ${{ textContent: 'runningText' }}></span></sn-metric>
+    <sn-metric process-inner-html="false" variant="stacked"><span slot="label">${tPortal('runtimeActivation.health')}</span><span slot="value" class="rtc-value" ${{ textContent: 'healthText' }}></span></sn-metric>
+  </div>
+</sn-card>
+<sn-section-header heading="${tPortal('runtimeActivation.candidates')}"></sn-section-header>
+<sn-empty-state class="rtc-empty" ${{ '@hidden': '!noCandidates' }}>${tPortal('runtimeActivation.noCandidates')}</sn-empty-state>
 <div class="rtc-instance-list" ${{ itemize: 'candidates', 'item-tag': 'rc-runtime-candidate' }}></div>
-<div class="rtc-section-title">${tPortal('runtimeActivation.activations')}</div>
-<div class="rtc-summary-note" ${{ '@hidden': '!noActivations' }}>${tPortal('runtimeActivation.noActivations')}</div>
+<sn-section-header heading="${tPortal('runtimeActivation.activations')}"></sn-section-header>
+<sn-empty-state class="rtc-empty" ${{ '@hidden': '!noActivations' }}>${tPortal('runtimeActivation.noActivations')}</sn-empty-state>
 <div class="rtc-instance-list" ${{ itemize: 'activations' }}>
   <template>
-    <div class="rtc-instance-head">
-      <span class="rtc-instance-name">{{phase}}</span>
-      <span class="rtc-updated">{{commit}}</span>
-      <span class="rtc-updated">{{note}}</span>
-    </div>
+    <sn-card process-inner-html="false" class="rtc-instance">
+      <div class="rtc-instance-head">
+        <span class="rtc-instance-name">{{phase}}</span>
+        <span class="rtc-updated">{{commit}}</span>
+        <span class="rtc-updated">{{note}}</span>
+      </div>
+    </sn-card>
   </template>
 </div>
 `;
