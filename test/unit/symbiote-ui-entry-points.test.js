@@ -79,7 +79,11 @@ test('the web bundle registers every library element the Portal renders', async 
     metafile: true,
     logLevel: 'silent',
   });
-  let bundledTags = new Set(Object.keys(result.metafile.inputs)
+  // Only modules that emit code count: a bundler drops a re-exported module that is not marked as side-effectful.
+  let emittedInputs = new Set(Object.values(result.metafile.outputs).flatMap((output) => Object.entries(output.inputs)
+    .filter(([, input]) => input.bytesInOutput > 0)
+    .map(([input]) => input)));
+  let bundledTags = new Set([...emittedInputs]
     .map((input) => path.resolve(WEB, input))
     .filter((file) => file.startsWith(LIBRARY + path.sep))
     .flatMap((file) => registeredTags(fs.readFileSync(file, 'utf8'))));
@@ -89,7 +93,7 @@ test('the web bundle registers every library element the Portal renders', async 
     let source = fs.readFileSync(file, 'utf8');
     for (let tag of libraryTags) {
       let rendered = source.includes(`<${tag} `) || source.includes(`<${tag}>`)
-        || new RegExp(`createElement\\(\\s*['"]${tag}['"]`).test(source);
+        || source.includes(`'${tag}'`) || source.includes(`"${tag}"`);
       if (rendered && !bundledTags.has(tag)) missing.push(`${path.relative(ROOT, file)}: ${tag}`);
     }
   }
