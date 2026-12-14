@@ -10,4 +10,6 @@ export const PORTAL_THEME_DEFAULT_STATE = Object.freeze({
   outline: 38,
 });
 
-export const PORTAL_THEME_ATTRIBUTES = `storage-key="${PORTAL_THEME_STORAGE_KEY}" default-state='${JSON.stringify(PORTAL_THEME_DEFAULT_STATE)}'`;
+export const PORTAL_THEME_DEFAULT_STATE_ATTRIBUTE = `default-state="${JSON.stringify(PORTAL_THEME_DEFAULT_STATE).replaceAll('"', '&quot;')}"`;
+
+export const PORTAL_THEME_ATTRIBUTES = `storage-key="${PORTAL_THEME_STORAGE_KEY}" ${PORTAL_THEME_DEFAULT_STATE_ATTRIBUTE}`;

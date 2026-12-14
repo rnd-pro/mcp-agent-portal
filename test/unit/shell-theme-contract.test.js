@@ -60,10 +60,16 @@ describe('portal shell theme contract', () => {
     let defaults = await import(pathToFileURL(path.join(ROOT, 'web/common/theme-defaults.js')).href);
     let attributes = defaults.PORTAL_THEME_ATTRIBUTES;
     assert.ok(attributes.includes(`storage-key="${defaults.PORTAL_THEME_STORAGE_KEY}"`));
-    let state = JSON.parse(/default-state='([^']+)'/.exec(attributes)[1]);
+    let state = JSON.parse(/default-state="([^"]+)"/.exec(attributes)[1].replaceAll('&quot;', '"'));
     assert.deepEqual(state, { ...defaults.PORTAL_THEME_DEFAULT_STATE });
     assert.equal(state.mode, 'dark');
     assert.ok(state.outline > 0, 'the first-visit theme keeps the borders of the default dark view');
+
+    let build = fs.readFileSync(path.join(ROOT, 'scripts/build-web.js'), 'utf8');
+    assert.ok(
+      build.includes('escapeThemeDefaultState(await SSR.processHtml(SHELL_PLACEHOLDER))'),
+      'the build keeps the default-state JSON quoted in the server-rendered shell',
+    );
   });
 
   it('keeps the provider cascade theme widget trigger on shell theme tokens', () => {
