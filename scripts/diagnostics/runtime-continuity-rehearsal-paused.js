@@ -78,15 +78,17 @@ export function createPausedProbe({ api, rowOf, effectsFile, agentLog }) {
   }
 
   /**
-   * One observation of a row and its card; effects count the steps of all the card's agent sessions.
+   * One observation of a row and its card; effects count the steps of all the card's agent sessions (a
+   * running task's session is listed once the task records it, so a known session can be passed).
    * @param {string} title
+   * @param {string[]} [knownSessions]
    */
-  async function sample(title) {
+  async function sample(title, knownSessions = []) {
     let row = rowOf(title) ?? {};
     let cardId = row.session || null;
     let card = cardId ? (await api('GET', `/api/workflow-board/card?cardId=${encodeURIComponent(cardId)}`)).body?.card : null;
     let runs = cardId ? await runsOf(cardId) : [];
-    let sessions = cardId ? await sessionsOf(cardId) : [];
+    let sessions = [...new Set([...knownSessions, ...(cardId ? await sessionsOf(cardId) : [])])];
     return {
       at: Date.now(),
       status: row.status ?? '',
@@ -112,7 +114,7 @@ export function createPausedProbe({ api, rowOf, effectsFile, agentLog }) {
    * Samples a paused row until stopped and records every sample that breaks the pause: another status, another
    * claim token, a card no longer held, a live run, new agent effects, or a resume or recovery flag.
    * @param {string} title
-   * @param {{claimToken: string, effects: number}} baseline
+   * @param {{claimToken: string, effects: number, sessions?: string[]}} baseline
    * @param {number} [intervalMs]
    */
   function watchParked(title, baseline, intervalMs = 2000) {
@@ -123,7 +125,7 @@ export function createPausedProbe({ api, rowOf, effectsFile, agentLog }) {
       if (busy) return;
       busy = true;
       try {
-        let seen = await sample(title);
+        let seen = await sample(title, baseline.sessions);
         samples += 1;
         let broken = [];
         if (!/^paused$/i.test(seen.status)) broken.push(`status ${seen.status}`);

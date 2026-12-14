@@ -317,7 +317,7 @@ try {
   let heldMid = await paused.held(PAUSED_RUNNING);
   let stopped = await waitFor(() => paused.agentEvent(session, 'suspended', midPauseAt), { timeoutMs: 5000, what: 'the paused agent to stop at its checkpoint' }).catch(() => null);
   mark('paused_agent_stopped', { atStep: stopped?.step ?? null, afterPauseMs: stopped ? stopped.at - midPauseAt : null });
-  let parkedMid = paused.watchParked(PAUSED_RUNNING, { claimToken: heldMid.claimToken, effects: (await paused.sample(PAUSED_RUNNING)).effects });
+  let parkedMid = paused.watchParked(PAUSED_RUNNING, { claimToken: heldMid.claimToken, sessions: [session], effects: (await paused.sample(PAUSED_RUNNING, [session])).effects });
   await new Promise(resolve => setTimeout(resolve, PARKED_MS));
   report.paused.midExecute = { session, heldAfterMs: heldMid.at - midPauseAt, stopped, parked: parkedMid.stop() };
   setStatus(PAUSED_RUNNING, 'New');
