@@ -983,6 +983,8 @@ export const PORTAL_LOCALE_MESSAGES = Object.freeze({
     'portal.graph.buildFailed': 'Could not draw the project graph.',
     'portal.flows.loadFailed': 'Could not load the graph stories.',
     'portal.flows.refreshFailed': 'Could not refresh the graph stories, showing the last loaded ones.',
+    // Live updates connection.
+    'portal.live.disconnected': 'Live updates are disconnected. Reconnecting... The shown data may be out of date.',
     'portal.graph.menu.labels': 'Labels',
     'portal.graph.menu.labelsAlways': 'Always',
     'portal.graph.menu.labelsHover': 'On hover',
@@ -2319,6 +2321,8 @@ export const PORTAL_LOCALE_MESSAGES = Object.freeze({
     'portal.graph.buildFailed': 'Не удалось построить граф проекта.',
     'portal.flows.loadFailed': 'Не удалось загрузить сценарии графа.',
     'portal.flows.refreshFailed': 'Не удалось обновить сценарии графа, показаны последние загруженные.',
+    // Live updates connection.
+    'portal.live.disconnected': 'Живые обновления отключены. Переподключение... Показанные данные могут быть устаревшими.',
     'portal.graph.menu.labels': 'Подписи',
     'portal.graph.menu.labelsAlways': 'Всегда',
     'portal.graph.menu.labelsHover': 'При наведении',
@@ -3655,6 +3659,8 @@ export const PORTAL_LOCALE_MESSAGES = Object.freeze({
     'portal.graph.buildFailed': 'No se pudo dibujar el grafo del proyecto.',
     'portal.flows.loadFailed': 'No se pudieron cargar las historias del grafo.',
     'portal.flows.refreshFailed': 'No se pudieron actualizar las historias del grafo; se muestran las últimas cargadas.',
+    // Live updates connection.
+    'portal.live.disconnected': 'Las actualizaciones en vivo están desconectadas. Reconectando... Los datos mostrados pueden estar desactualizados.',
     'portal.graph.menu.labels': 'Etiquetas',
     'portal.graph.menu.labelsAlways': 'Siempre',
     'portal.graph.menu.labelsHover': 'Al pasar',
