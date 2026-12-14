@@ -1,8 +1,8 @@
 {
   "totals": {
-    "geometry": 506,
-    "weights": 36,
-    "uppercase": 10
+    "geometry": 448,
+    "weights": 30,
+    "uppercase": 9
   },
   "files": {
     "web/components/FollowRibbon/FollowRibbon.css.js": {
@@ -64,21 +64,6 @@
       "geometry": 4,
       "weights": 1,
       "uppercase": 1
-    },
-    "web/panels/Marketplace/Marketplace.css.js": {
-      "geometry": 41,
-      "weights": 4,
-      "uppercase": 1
-    },
-    "web/panels/ProjectItem/ProjectItem.css.js": {
-      "geometry": 4,
-      "weights": 1,
-      "uppercase": 0
-    },
-    "web/panels/RuntimeControl/RuntimeControl.css.js": {
-      "geometry": 13,
-      "weights": 1,
-      "uppercase": 0
     },
     "web/panels/SettingsPanel/SettingsPanel.css.js": {
       "geometry": 68,
