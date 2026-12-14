@@ -4,9 +4,30 @@ pg-group-manager {
   display: block;
 }
 
-pg-group-manager[data-policy-open] {
-  .gm-root > sn-async-state {
+/* Each policy section shows its part of the policy editor; Capabilities has its own layer and Save. */
+pg-group-manager {
+  &[data-section="routing"] .rp-body > :is(sn-card:has(.rp-role-head, .rp-model-head, .rp-providers), pg-host-profiles, pg-capability-policy),
+  &[data-section="models"] .rp-body > :not(.rp-note, sn-card:has(.rp-model-head, .rp-providers)),
+  &[data-section="roles"] .rp-body > :not(.rp-note, sn-card:has(.rp-role-head)),
+  &[data-section="capabilities"] :is(pg-resource-policy > .rp-toolbar, .rp-body > :not(pg-capability-policy)),
+  &[data-section="operations"] .rp-body > :not(.rp-note, pg-host-profiles) {
     display: none;
+  }
+
+  .gm-sections {
+    flex: 1;
+    min-width: 0;
+
+    [data-unsaved]::after {
+      content: '';
+      display: inline-block;
+      inline-size: var(--sn-step-3);
+      block-size: var(--sn-step-3);
+      margin-inline-start: var(--sn-step-2);
+      vertical-align: middle;
+      border-radius: var(--sn-radius-full);
+      background: var(--sn-sys-warning);
+    }
   }
 }
 
@@ -22,6 +43,10 @@ pg-group-manager[data-policy-open] {
     flex-direction: column;
     flex: 1;
     min-height: 0;
+
+    &[hidden] {
+      display: none;
+    }
   }
 }
 

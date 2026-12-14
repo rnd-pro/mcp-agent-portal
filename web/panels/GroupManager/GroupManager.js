@@ -5,7 +5,7 @@ import { createLatest, loadInto } from '../../common/request-scope.js';
 import { tPortal } from '../../common/localization.js';
 import { offeredProviders } from '../../common/enabled-providers.js';
 import template from './GroupManager.tpl.js';
-import { buildHash, getRoute, parseQuery, updateParams } from 'symbiote-ui/layout';
+import { buildHash, getRoute, parseQuery } from 'symbiote-ui/layout';
 import { sharedUiStyles as cssShared, uiPrompt } from 'symbiote-ui/ui/helpers';
 import 'symbiote-ui/ui/control';
 import 'symbiote-ui/ui/display';
@@ -13,6 +13,9 @@ import 'symbiote-ui/ui/layout';
 import 'symbiote-ui/board';
 import cssLocal from './GroupManager.css.js';
 import './ResourcePolicy.js';
+import './IsolationView.js';
+import './RoutingSimulator.js';
+import { ResourceSections, sectionOf } from './resource-sections.js';
 import {
   cloneLoadedGroups,
   modelReasoningEfforts,
@@ -99,11 +102,25 @@ export class GroupManager extends Symbiote {
     region.addEventListener('async-state-retry', () => this.loadGroups());
     this.ref.refreshBtn.onclick = () => this.loadGroups();
     this.ref.newBtn.onclick = () => this.showCreateForm();
-    this.ref.policyBtn.onclick = () => this.togglePolicy();
+    this._sections = new ResourceSections(this, {
+      switcher: this.ref.sections,
+      scope: this.ref.scope,
+      unsaved: this.ref.unsaved,
+      note: this.ref.sectionNote,
+      policy: this.ref.policy,
+      isolation: this.ref.isolation,
+      simulator: this.ref.simulator,
+      groupViews: [
+        region,
+        this.ref.newBtn,
+        this.ref.refreshBtn,
+      ],
+    });
+    this._sections.init();
     this.loadGroups();
-    // `?view=policy&layer=<project>` opens the policy, on a project's layer (the board and inspector links).
-    this.sub('ROUTER/panel', () => this.#syncPolicyRoute());
-    this.sub('ROUTER/query', () => this.#syncPolicyRoute());
+    // `?view=<section>&layer=<project>` opens a section on a project's layer; `view=policy` (the board and inspector links) opens Routing.
+    this.sub('ROUTER/panel', () => this.#syncSectionRoute());
+    this.sub('ROUTER/query', () => this.#syncSectionRoute());
   }
 
   destroyCallback() {
@@ -113,29 +130,10 @@ export class GroupManager extends Symbiote {
     clearTimeout(this._statusTimer);
   }
 
-  #syncPolicyRoute() {
+  #syncSectionRoute() {
     if (getRoute().panel !== 'resource-groups') return;
     let query = parseQuery(getRoute().query || '');
-    this.showPolicy(query.view === 'policy', query.layer || null);
-  }
-
-  togglePolicy() {
-    let open = this.ref.policy.hidden;
-    this.showPolicy(open);
-    updateParams({
-      view: open ? 'policy' : null,
-      layer: null,
-    });
-  }
-
-  // The resource policy editor replaces the group board while it is open; the toggle shows it pressed.
-  showPolicy(open, projectId = null) {
-    let wasOpen = !this.ref.policy.hidden;
-    this.ref.policy.hidden = !open;
-    this.toggleAttribute('data-policy-open', open);
-    this.ref.policyBtn.toggleAttribute('pressed', open);
-    this.ref.policyBtn.setAttribute('aria-pressed', String(open));
-    if (open && (!wasOpen || projectId)) this.ref.policy.load({ projectId });
+    this._sections.show(sectionOf(query.view), query.layer || null);
   }
 
   _mcpCall(toolName, args = {}, options = {}) {
