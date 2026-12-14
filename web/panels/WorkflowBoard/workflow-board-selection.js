@@ -16,6 +16,14 @@ export function selectionScope(element) {
 }
 
 /**
+ * @param {Element} element a board or inspector panel
+ * @returns {string} the id of its workspace tab, or '' outside one
+ */
+export function workspaceIdOf(element) {
+  return /** @type {{ _projectId?: string } | null} */ (selectionScope(element))?._projectId ?? '';
+}
+
+/**
  * A board on a tab shows the scope of that tab, also while the tab is hidden: the route of another tab
  * neither scopes nor selects on it.
  * @param {Element} element a board panel
@@ -23,7 +31,7 @@ export function selectionScope(element) {
  * @returns {{projectId: string, ownsRoute: boolean}|null} null outside a tab
  */
 export function boardWorkspace(element, hash) {
-  let workspaceId = selectionScope(element)?._projectId;
+  let workspaceId = workspaceIdOf(element);
   if (!workspaceId) return null;
   return {
     projectId: workspaceId === GLOBAL_WORKSPACE_ID ? '' : workspaceId,
