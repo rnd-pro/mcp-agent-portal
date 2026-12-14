@@ -1,5 +1,6 @@
 import { persistUiValue, readUiValue } from '../../common/ui-state.js';
 import { sectionBelongsToWorkspace } from '../../router-registry.js';
+import { stateSync } from '../../state-sync.js';
 
 export const GLOBAL_WORKSPACE_ID = 'global';
 
@@ -101,8 +102,24 @@ export function rememberWorkspaceRoute(hash) {
   if (!route) return;
   let { workspaceId, section } = parseWorkspaceRoute(route);
   if (!routeBelongsToWorkspace(workspaceId, route)) return;
-  persistUiValue(routePath(workspaceId), route, routeKey(workspaceId));
-  persistUiValue(sectionRoutePath(workspaceId, section), route, sectionRouteKey(workspaceId, section));
+  persistRoute(routePath(workspaceId), route, routeKey(workspaceId));
+  persistRoute(sectionRoutePath(workspaceId, section), route, sectionRouteKey(workspaceId, section));
+}
+
+/** @type {Map<string, { route: string, synced: unknown }>} The last route sent per key, with the synced value then */
+const sentRoutes = new Map();
+
+// A switch remembers the route it leaves and the route it enters, and the hash change remembers it again: a route
+// the synced state holds, or that this window sent and the synced state has not changed since, is not sent again.
+function persistRoute(path, route, key) {
+  let synced = stateSync.get(path);
+  let sent = sentRoutes.get(path);
+  if (synced === route || (sent?.route === route && sent.synced === synced)) return;
+  sentRoutes.set(path, {
+    route,
+    synced,
+  });
+  persistUiValue(path, route, key);
 }
 
 /**
