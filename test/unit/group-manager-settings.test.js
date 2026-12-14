@@ -250,3 +250,38 @@ describe('GroupManager add-profile controls', () => {
     assert.deepEqual(tierOptions(), ['default', 'priority']);
   });
 });
+
+describe('GroupManager new group', () => {
+  it('asks for the name in the library prompt, not the native one', async () => {
+    let document = installDom();
+    let nativePrompts = 0;
+    window.prompt = () => {
+      nativePrompts += 1;
+      return null;
+    };
+    let { GroupManager } = await import('../../web/panels/GroupManager/GroupManager.js');
+    let calls = [];
+    let manager = {
+      ref: {
+        newBtn: {
+          loading: false,
+        },
+      },
+      _mcpCall: async (name, args) => {
+        calls.push([name, args.name]);
+      },
+      loadGroups: async () => {},
+      _flashStatus: () => {},
+    };
+    let created = GroupManager.prototype.showCreateForm.call(manager);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(nativePrompts, 0, 'no native prompt');
+    let dialog = document.querySelector('dialog.sn-dialog-prompt');
+    assert.ok(dialog, 'the library prompt is open');
+    dialog.querySelector('input').value = '  reviewers  ';
+    dialog.querySelector('[data-dialog-action="confirm"]').onclick();
+    await created;
+    assert.deepEqual(calls, [['create_group', 'reviewers']]);
+    assert.equal(manager.ref.newBtn.loading, false);
+  });
+});
