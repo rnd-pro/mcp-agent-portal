@@ -1,15 +1,18 @@
 /**
- * Browser check of the header levels on an isolated fixture: Changes, Explorer, Workflow Board and the tasks and tools
- * views (Active Tasks, Tool Explorer, Pipelines, Skills, Peer Review, Topology, Runtime) at 829x718 and 1119x718. Adjacent pane headers end on one line (0.5 px), the Changes list and detail headers keep their geometry
- * with and without a selection, no pane header repeats its panel title, and pane headers keep their geometry while
- * the view's data request is held (loading) or answered with 500 (error). Geometry only, no screenshots.
+ * Browser check of the header levels on an isolated fixture: Changes, Explorer, Workflow Board, the tasks and tools
+ * views (Active Tasks, Tool Explorer, Pipelines, Skills with its metadata pane, Peer Review, Topology, Runtime),
+ * Marketplace and Workflows at 829x718 and 1119x718. Adjacent pane headers end on one line (0.5 px), the Changes list
+ * and detail headers keep their geometry with and without a selection, no pane header repeats its panel title, and
+ * pane headers keep their geometry while the view's data request is held (loading) or answered with 500 (error). In
+ * the views marked everyPanelHeader each shown panel opens with a pane, list-detail or tree header.
+ * Geometry only, no screenshots.
  * Needs a local Chrome (CHROME_PATH) and a built dist/web: npm run test:browser.
  */
 import { after, before, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 
 import { findChrome, launchChrome } from './support/chrome.js';
-import { paneHeaderProbe } from './support/header-probe.js';
+import { paneHeaderProbe, visiblePanelsProbe } from './support/header-probe.js';
 import { startPortalFixture } from './support/portal-fixture.js';
 
 const SIZES = [
@@ -117,6 +120,7 @@ describe('pane header geometry in the browser', { skip: chromePath ? false : 'no
       {
         name: 'Skills',
         url: `${fixture.base}/#skills`,
+        everyPanelHeader: true,
         requests: ['*/api/agent-portal/tree*', '*/api/agent-portal/open-library/tree*'],
       },
       {
@@ -134,6 +138,18 @@ describe('pane header geometry in the browser', { skip: chromePath ? false : 'no
         url: `${fixture.base}/#runtime`,
         requests: ['*/api/runtime*'],
       },
+      {
+        name: 'Marketplace',
+        url: `${fixture.base}/#marketplace`,
+        everyPanelHeader: true,
+        requests: ['*/api/marketplace*'],
+      },
+      {
+        name: 'Workflows',
+        url: `${fixture.base}/#workflows`,
+        everyPanelHeader: true,
+        requests: ['*/api/mcp-call*'],
+      },
     ];
   });
 
@@ -148,7 +164,7 @@ describe('pane header geometry in the browser', { skip: chromePath ? false : 'no
     return page.evaluate(paneHeaderProbe);
   }
 
-  for (let viewName of ['Changes', 'Explorer', 'Workflow Board', 'Active Tasks', 'Tool Explorer', 'Pipelines', 'Skills', 'Peer Review', 'Topology', 'Runtime']) {
+  for (let viewName of ['Changes', 'Explorer', 'Workflow Board', 'Active Tasks', 'Tool Explorer', 'Pipelines', 'Skills', 'Peer Review', 'Topology', 'Runtime', 'Marketplace', 'Workflows']) {
     it(`${viewName}: aligned pane headers, no repeated titles, same geometry while loading and on error`, async () => {
       let view = views.find((item) => item.name === viewName);
       for (let [width, height] of SIZES) {
@@ -158,6 +174,11 @@ describe('pane header geometry in the browser', { skip: chromePath ? false : 'no
         assert.ok(populated.length > 0, `${label}: no pane header found`);
         assertAligned(populated, label);
         assertNoRepeatedTitle(populated, label);
+        if (view.everyPanelHeader) {
+          for (let panel of await page.evaluate(visiblePanelsProbe)) {
+            assert.ok(populated.some((header) => header.panel === panel), `${label}: ${panel} has no pane header`);
+          }
+        }
 
         if (view.select) {
           assert.ok(await page.evaluate(view.select), `${label}: nothing to select`);

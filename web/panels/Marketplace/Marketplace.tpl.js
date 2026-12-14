@@ -1,30 +1,24 @@
 import { html } from '@symbiotejs/symbiote';
+import { tPortal } from '../../common/localization.js';
 
+// The panel chrome names the view, so the pane header holds the mode switch only.
 export default html`
-<div class="mp-header">
-  <div class="mp-title-bar">
-    <div class="mp-title-left">
-      <span class="material-symbols-outlined mp-header-icon">storefront</span>
-      Marketplace
-    </div>
-    <div class="mp-mode-toggle" ref="modeToggle">
-      <sn-button variant="primary" class="active" data-mode="servers">MCP Servers</sn-button>
-      <sn-button data-mode="context">Skills & Rules</sn-button>
-    </div>
-  </div>
-</div>
+<sn-section-header level="pane" process-inner-html="false">
+  <span class="mp-mode-toggle" ref="modeToggle">
+    <sn-button variant="primary" class="active" data-mode="servers">${tPortal('text.mcpServers')}</sn-button>
+    <sn-button data-mode="context">${tPortal('text.skillsRules')}</sn-button>
+  </span>
+</sn-section-header>
 
 <div class="mp-mode-section" ref="serversSection">
-  <div class="mp-tabs" ref="tabBar">
-    <sn-button process-inner-html="false" variant="primary" class="mp-tab active" data-tab="installed">Installed (<span ref="serverCountBadge">{{serverCount}}</span>)</sn-button>
-    <sn-button class="mp-tab" data-tab="catalog">Catalog</sn-button>
-    <sn-button class="mp-tab" data-tab="custom">Custom</sn-button>
-  </div>
-
-  <div class="mp-search-bar" ref="searchBar">
-    <span class="material-symbols-outlined mp-search-icon">search</span>
-    <sn-field process-inner-html="false" class="mp-search-field">
-      <input type="text" class="mp-search-input" placeholder="Search servers..." ref="searchInput" />
+  <div class="mp-toolbar">
+    <div class="mp-tabs" ref="tabBar">
+      <sn-button process-inner-html="false" variant="primary" class="mp-tab active" data-tab="installed"><span>${tPortal('text.installed')} (<span ref="serverCountBadge">{{serverCount}}</span>)</span></sn-button>
+      <sn-button class="mp-tab" data-tab="catalog">${tPortal('text.catalog')}</sn-button>
+      <sn-button class="mp-tab" data-tab="custom">${tPortal('text.custom')}</sn-button>
+    </div>
+    <sn-field process-inner-html="false" class="mp-search-field" ref="searchBar">
+      <input type="search" class="mp-search-input" placeholder="${tPortal('text.searchServers')}" aria-label="${tPortal('text.searchServers')}" ref="searchInput" />
     </sn-field>
   </div>
 
@@ -39,47 +33,42 @@ export default html`
 
     <div class="mp-tab-content" ref="customTab" hidden>
       <div class="mp-custom-form">
-        <div class="mp-custom-title">Install Custom MCP Server</div>
-        <p class="mp-form-desc">Add any MCP server by specifying its command and arguments.</p>
-        
+        <sn-section-header heading="${tPortal('text.installCustomMcpServer')}"></sn-section-header>
+        <p class="mp-form-desc">${tPortal('marketplace.customDescription')}</p>
+
         <sn-field process-inner-html="false">
-          <label>Name <span class="mp-required">*</span></label>
+          <label>${tPortal('text.name')} <span class="mp-required">*</span></label>
           <input type="text" ref="customName" placeholder="my-server" />
         </sn-field>
-        
+
         <sn-field process-inner-html="false">
-          <label>Command <span class="mp-required">*</span></label>
+          <label>${tPortal('runtime.command')} <span class="mp-required">*</span></label>
           <input type="text" ref="customCommand" placeholder="npx" />
         </sn-field>
-        
+
         <sn-field process-inner-html="false">
-          <label>Arguments <span class="mp-hint">(comma-separated)</span></label>
+          <label>${tPortal('marketplace.arguments')} <span class="mp-hint">${tPortal('marketplace.argumentsHint')}</span></label>
           <input type="text" ref="customArgs" placeholder="-y, @scope/mcp-server-name" />
         </sn-field>
 
         <sn-field process-inner-html="false">
-          <label>Environment Variables <span class="mp-hint">(KEY=VALUE, one per line)</span></label>
+          <label>${tPortal('marketplace.environment')} <span class="mp-hint">${tPortal('marketplace.environmentHint')}</span></label>
           <textarea ref="customEnv" rows="3" placeholder="API_KEY=sk-xxx&#10;DEBUG=true"></textarea>
         </sn-field>
-        
+
         <sn-button variant="primary" ref="customInstallBtn">
-          <span class="material-symbols-outlined mp-install-icon">add_circle</span>
-          Install Server
+          <span class="material-symbols-outlined" aria-hidden="true">add_circle</span>
+          ${tPortal('text.installServer')}
         </sn-button>
-        <div class="mp-form-status" ref="customStatus"></div>
+        <div class="mp-form-status" role="status" ref="customStatus"></div>
       </div>
     </div>
   </div>
 </div>
 
-<div class="mp-mode-section mp-context-section" ref="contextSection" hidden>
-  <div class="mp-context-header">
-    <p class="mp-context-desc">
-      Browse and install universal agent skills and workflows from <b>Open Memory</b> (Layer 1).
-      <br/>Installing a skill makes it available to your local project or the entire team.
-    </p>
-  </div>
-  <div class="mp-scrollable mp-context-body">
+<div class="mp-mode-section" ref="contextSection" hidden>
+  <p class="mp-context-intro">${tPortal('marketplace.contextDescription')}</p>
+  <div class="mp-scrollable">
     <div class="mp-grid" ref="contextGrid" ${{ itemize: 'contextItems', 'item-tag': 'mp-context-card' }}></div>
   </div>
 </div>
