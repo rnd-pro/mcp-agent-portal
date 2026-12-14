@@ -9,12 +9,15 @@ import { inputSnapshot } from './input-revision.js';
 import { createTaskEvents } from './tracker-task-events.js';
 import { emptyResult, runReport } from './tracker-reports.js';
 import { createAmendment } from './tracker-amendment.js';
+import { DEFAULT_SKIP_STATUSES, PAUSED_STATUS, adoptClaimIntent, createClaimIntents, fencedSource } from './tracker-continuity.js';
+import { FINGERPRINT_VERSION } from './input-revision.js';
 import {
   DEFAULT_FIELDS,
   findTask,
   formatTrackerDate,
   mappedPatch,
   taskFromRow,
+  writtenFieldNames,
 } from './tracker-rows.js';
 
 /** @typedef {import('./task-sources.js').TrackerTaskSource} TrackerTaskSource */
@@ -72,15 +75,11 @@ import {
  * @property {number} [settleMs] wait before re-reading a written claim (sources without compareAndSet)
  * @property {number} [maxWriteLagMs] longest trusted time from reading a free row to the claim write completing
  * @property {(alert: TrackerAlert) => void} [onAlert]
+ * @property {import('./tracker-continuity.js').RuntimeFence|null} [fence] the runtime generation fence: once a newer
+ *   generation owns the state, this queue polls no more and every row write is refused
  * @property {() => number} [now]
  * @property {(ms: number) => Promise<void>} [sleep]
  */
-
-const DEFAULT_SKIP_STATUSES = [
-  'done',
-  'draft',
-  'rejected',
-];
 
 const DEFAULT_NOTIFICATIONS = {
   done: 'Done by {owner}: {sessionId}',
@@ -104,7 +103,6 @@ const DEFAULT_NOTIFICATIONS = {
  */
 export function createTrackerQueue(options) {
   let {
-    source,
     dispatcher,
     workerId,
     installationId,
@@ -122,7 +120,9 @@ export function createTrackerQueue(options) {
     onAlert = () => {},
     now = () => Date.now(),
     sleep = ms => new Promise(resolve => setTimeout(resolve, ms)),
+    fence = null,
   } = options;
+  let source = options.source ? fencedSource(options.source, fence) : options.source;
   if (!source || !dispatcher || !workerId || !installationId || !stateDir) {
     throw new Error('The tracker queue needs source, dispatcher, workerId, installationId and stateDir.');
   }
@@ -139,7 +139,10 @@ export function createTrackerQueue(options) {
     ...DEFAULT_FIELDS,
     ...options.fields,
   };
-  let skipStatuses = new Set((options.skipStatuses ?? DEFAULT_SKIP_STATUSES).map(status => status.toLowerCase()));
+  let skipStatuses = new Set([
+    ...(options.skipStatuses ?? DEFAULT_SKIP_STATUSES).map(status => status.toLowerCase()),
+    PAUSED_STATUS,
+  ]);
   let eligibleStatuses = options.eligibleStatuses
     ? new Set(options.eligibleStatuses.map(status => status.toLowerCase()))
     : null;
@@ -148,19 +151,12 @@ export function createTrackerQueue(options) {
     ...options.notifications,
   };
   formatTrackerDate(0, dateFormat);
-  let writtenFields = [...new Set([
-    fields.id,
-    fields.claim,
-    fields.session,
-    fields.startedAt,
-    fields.finishedAt,
-    fields.notification,
-    fields.output,
-    ...Object.keys(claimedPatch),
-    ...Object.keys(donePatch),
-    ...Object.keys(failedPatch),
-    ...Object.keys(waitingPatch),
-  ].filter(Boolean))];
+  let writtenFields = writtenFieldNames(fields, [
+    claimedPatch,
+    donePatch,
+    failedPatch,
+    waitingPatch,
+  ]);
   let owner = `${workerId}@${installationId}`;
   let sourceKey = crypto.createHash('sha256').update(source.id).digest('hex').slice(0, 12);
   let journal = createQueueJournal(path.join(stateDir, `${sourceKey}.json`));
@@ -246,6 +242,13 @@ export function createTrackerQueue(options) {
     readTasks,
   });
 
+  let { journalIntent, restoreIntent, yieldToClaimHolder } = createClaimIntents({
+    journal,
+    dispatcher,
+    leaseTtlMs,
+    now,
+  });
+
   async function dispatch(entry, task, result) {
     if (!task) {
       await finish(entry, task, 'failed', 'row_missing', result);
@@ -293,7 +296,7 @@ export function createTrackerQueue(options) {
       if (entry.state !== 'running') continue;
       // A task the owner paused keeps its claim and the pause acknowledgement until it resumes.
       if (entry.paused) {
-        await renewClaim(entry, task);
+        if (await renewClaim(entry, task) === 'conflict') await yieldToClaimHolder(entry, task);
         continue;
       }
       let report = runReport(await dispatcher.status(entry.sessionId ?? ''));
@@ -304,7 +307,8 @@ export function createTrackerQueue(options) {
         };
       }
       if (report.state === 'running' || report.state === 'waiting') {
-        await renewClaim(await reportProgress(entry, task, report), task);
+        let progressed = await reportProgress(entry, task, report);
+        if (await renewClaim(progressed, task) === 'conflict') await yieldToClaimHolder(progressed, task);
         continue;
       }
       let reason = report.state === 'unknown' ? 'session_missing' : undefined;
@@ -355,15 +359,20 @@ export function createTrackerQueue(options) {
       if (!takenHere(task)) continue;
       // A task released by a reassignment is claimed afresh when it comes back (a new ownership check).
       let entry = journal.get(task.taskId);
+      let intent = entry?.state === 'claiming' ? entry : null;
+      if (intent) entry = intent.previous?.entry ?? undefined;
       if (entry && entry.state !== 'released') {
         if (['done', 'failed', 'cancelled'].includes(entry.state)) skip(result, task, `already_${entry.state}`);
         continue;
       }
+      // A claim intent from before a restart: the row may already hold this installation's claim.
+      let adopted = intent ? await adoptClaimIntent({ intent, readTasks, owner, settleMs, now, sleep }) : null;
+      if (intent && !adopted) restoreIntent(intent);
       if (!task.title) {
         skip(result, task, 'no_title');
         continue;
       }
-      if (claimIsLive(task)) {
+      if (claimIsLive(task) && !adopted) {
         skip(result, task, 'claimed');
         continue;
       }
@@ -371,26 +380,34 @@ export function createTrackerQueue(options) {
         skip(result, task, 'at_capacity');
         continue;
       }
-      let { observedAt, tasks: freshTasks } = await readTasks();
-      let fresh = findTask(freshTasks, task.taskId, task.rowKey);
-      if (!fresh || !assignedHere(fresh) || !takenHere(fresh)) continue;
-      if (claimIsLive(fresh)) {
-        skip(result, fresh, 'claimed');
-        continue;
-      }
-      let missing = source.fixedFields ? writtenFields.filter(name => !(name in fresh.fields)) : [];
-      if (missing.length) {
-        skip(result, fresh, 'missing_fields');
-        alert('missing_fields', `The task source has no ${missing.join(', ')} field; nothing is claimed until it does.`);
-        continue;
-      }
-      let { outcome, claim } = await writeClaim(fresh, observedAt);
-      if (outcome !== 'won') {
-        skip(result, fresh, `claim_${outcome}`);
-        if (outcome === 'uncertain') {
-          alert('claim_uncertain', `Claim write for task ${fresh.taskId} was too slow to trust; withdrawn.`, fresh.taskId);
+      let fresh = adopted;
+      let claim = adopted?.claim ?? null;
+      if (!adopted) {
+        let { observedAt, tasks: freshTasks } = await readTasks();
+        fresh = findTask(freshTasks, task.taskId, task.rowKey);
+        if (!fresh || !assignedHere(fresh) || !takenHere(fresh)) continue;
+        if (claimIsLive(fresh)) {
+          skip(result, fresh, 'claimed');
+          continue;
         }
-        continue;
+        let missing = source.fixedFields ? writtenFields.filter(name => !(name in fresh.fields)) : [];
+        if (missing.length) {
+          skip(result, fresh, 'missing_fields');
+          alert('missing_fields', `The task source has no ${missing.join(', ')} field; nothing is claimed until it does.`);
+          continue;
+        }
+        // The claim intent is journaled before the write: a restart in the settle window finds its own claim.
+        let pending = journalIntent(fresh, entry);
+        let written = await writeClaim(fresh, observedAt, pending.token);
+        claim = written.claim;
+        if (written.outcome !== 'won') {
+          restoreIntent(pending);
+          skip(result, fresh, `claim_${written.outcome}`);
+          if (written.outcome === 'uncertain') {
+            alert('claim_uncertain', `Claim write for task ${fresh.taskId} was too slow to trust; withdrawn.`, fresh.taskId);
+          }
+          continue;
+        }
       }
       // The claim takes the task at the input revision the row states now.
       let snapshot = inputSnapshot(fresh.fields, inputFields);
@@ -412,6 +429,8 @@ export function createTrackerQueue(options) {
         revision: (entry?.revision ?? 0) + (entry?.fingerprint === snapshot.fingerprint ? 0 : 1),
         fingerprint: snapshot.fingerprint,
         inputValues: snapshot.values,
+        inputFields: [...inputFields].sort(),
+        fingerprintVersion: FINGERPRINT_VERSION,
         expiresAt: claim.expiresAt,
         updatedAt: now(),
       }, startPatch);
@@ -448,6 +467,7 @@ export function createTrackerQueue(options) {
      * @returns {Promise<import('./tracker-reports.js').PollResult>}
      */
     async poll() {
+      if (fence && !fence.isCurrent()) return emptyResult(true);
       let release = tryFileLock(lockPath, {
         staleMs: lockStaleMs,
       });

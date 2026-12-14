@@ -14,7 +14,7 @@ import crypto from 'node:crypto';
 const HANDLED_KEYS_KEPT = 50;
 
 export const DEFAULT_STATUS_EVENTS = {
-  pause: ['draft'],
+  pause: ['draft', 'paused'],
   cancel: ['rejected', 'cancelled'],
 };
 
@@ -27,10 +27,29 @@ function normalize(value) {
 }
 
 /**
+ * Version of the fingerprint a journal entry records with the input fields it covers. An entry of an older
+ * build (no version, fields only in inputValues) is compared by the fields both builds read.
+ */
+export const FINGERPRINT_VERSION = 2;
+
+/**
  * @typedef {object} InputSnapshot
  * @property {string} fingerprint
  * @property {Record<string, string>} values hash per input field
  */
+
+/**
+ * @param {Record<string, string>} values hash per input field
+ * @returns {InputSnapshot}
+ */
+function snapshotOf(values) {
+  let sorted = {};
+  for (let name of Object.keys(values).sort()) sorted[name] = values[name];
+  return {
+    fingerprint: hash(JSON.stringify(sorted)),
+    values: sorted,
+  };
+}
 
 /**
  * @param {Record<string, string>} rowFields
@@ -39,10 +58,34 @@ function normalize(value) {
  */
 export function inputSnapshot(rowFields, inputFields) {
   let values = {};
-  for (let name of [...inputFields].sort()) values[name] = hash(normalize(rowFields[name]));
+  for (let name of inputFields) values[name] = hash(normalize(rowFields[name]));
+  return snapshotOf(values);
+}
+
+/**
+ * Move an entry whose fingerprint covers another set of input fields (an update added or removed one) to the
+ * current set. A field only the new build reads takes the row's value as its baseline, so the update itself
+ * is never a requirement change; a field both builds read keeps the applied value, so a real edit of it
+ * still is one.
+ * @param {import('./queue-journal.js').JournalEntry} entry
+ * @param {InputSnapshot} snapshot the row's input now
+ * @param {string[]} inputFields
+ * @returns {import('./queue-journal.js').JournalEntry} the same entry when nothing changes
+ */
+export function rebaselineInput(entry, snapshot, inputFields) {
+  if (!entry.inputValues) return entry;
+  let current = [...inputFields].sort();
+  let recorded = entry.inputFields ?? Object.keys(entry.inputValues).sort();
+  if (entry.fingerprintVersion === FINGERPRINT_VERSION && JSON.stringify(recorded) === JSON.stringify(current)) return entry;
+  let values = {};
+  for (let name of current) values[name] = recorded.includes(name) ? entry.inputValues[name] : snapshot.values[name];
+  let baseline = snapshotOf(values);
   return {
-    fingerprint: hash(JSON.stringify(values)),
-    values,
+    ...entry,
+    fingerprint: baseline.fingerprint,
+    inputValues: baseline.values,
+    inputFields: current,
+    fingerprintVersion: FINGERPRINT_VERSION,
   };
 }
 

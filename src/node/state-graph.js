@@ -29,6 +29,7 @@ import { resolveChatCreationAgent } from '../iso/chat-orchestration.js';
 import { isProcessAlive } from './ops/process.js';
 import { portalStateDir } from './ops/portal-paths.js';
 import { readStateJson } from '../../packages/agent-pool-mcp/src/isolation/state-file.js';
+import { createLoadReconciler } from './runtime-continuity/load-reconcile.js';
 import { conversationMessageCount, lastConversationMessage, storeChatEvent } from './chat-events/chat-event.js';
 
 // ── Paths ────────────────────────────────────────────────
@@ -37,6 +38,14 @@ const SNAPSHOT_PATH = process.env.PORTAL_STATE_PATH || path.join(STATE_DIR, 'age
 const WAL_PATH = process.env.PORTAL_WAL_PATH || path.join(STATE_DIR, 'agent-portal.wal');
 const OLD_CONFIG_PATH = process.env.PORTAL_CONFIG_PATH || path.join(STATE_DIR, 'agent-portal.json');
 const CHATS_DIR = process.env.PORTAL_CHATS_DIR || path.join(STATE_DIR, 'agent-portal-chats');
+
+// The backend's load reads the Agent Pool ledger and run controls of this installation's state.
+function defaultLoadReconciler() {
+  return createLoadReconciler({
+    ledgerDir: process.env.AGENT_POOL_LEDGER_DIR || path.join(STATE_DIR, 'agent-pool-ledger'),
+    runControlsDir: path.join(STATE_DIR, 'run-controls'),
+  });
+}
 
 
 // ── Tuning ───────────────────────────────────────────────
@@ -184,6 +193,8 @@ export class StateGraph extends EventEmitter {
    * @param {string} [opts.walPath]
    * @param {string} [opts.chatsDir]
    * @param {number} [opts.chatCacheLimit]
+   * @param {(taskId: string, task: object) => {task: object, outcome: string}} [opts.reconcileRunningTask] decides at
+   *   load what a task left running became (runtime-continuity/load-reconcile.js); without it every such task is lost
    */
   constructor(opts = {}) {
     super();
@@ -191,6 +202,9 @@ export class StateGraph extends EventEmitter {
     this._walPath = opts.walPath || WAL_PATH;
     this._chatsDir = opts.chatsDir || CHATS_DIR;
     this._oldConfigPath = opts.oldConfigPath || OLD_CONFIG_PATH;
+    this._reconcileRunningTask = typeof opts.reconcileRunningTask === 'function' ? opts.reconcileRunningTask : null;
+    /** @type {Array<{taskId: string, outcome: string}>} what load decided for each task left running */
+    this._loadOutcomes = [];
     this._state = defaultState();
     this._version = 0;
 
@@ -292,6 +306,8 @@ export class StateGraph extends EventEmitter {
 
   // Current monotonic version.
   get version() { return this._version; }
+  // What the last load decided for each task the previous lifecycle left running.
+  get loadOutcomes() { return this._loadOutcomes; }
   get snapshotPath() { return this._snapshotPath; }
 
   /**
@@ -560,13 +576,21 @@ export class StateGraph extends EventEmitter {
     // Trim ring buffer
     while (this._ring.length > RING_BUFFER_SIZE) this._ring.shift();
 
-    // 4. Cleanup stale tasks — running tasks from a previous server lifecycle
-    //    Their processes are dead after restart. Mark as 'lost'.
+    // 4. Tasks a previous server lifecycle left running: a finished result, a live agent or a reached safe
+    //    checkpoint keeps the run (load-reconcile.js); the rest are marked 'lost'.
     let tasks = this._state.tasks || {};
     let cleaned = 0;
+    this._loadOutcomes = [];
     for (let [id, task] of Object.entries(tasks)) {
       if (task && task.status === 'running') {
-        tasks[id] = { ...task, status: 'lost', error: 'Server restarted', completedAt: Date.now() };
+        let decided = this._reconcileRunningTask?.(id, task) ?? null;
+        this._loadOutcomes.push({ taskId: id, outcome: decided?.outcome ?? 'lost' });
+        if (decided && decided.outcome !== 'lost') {
+          tasks[id] = decided.task;
+          cleaned++;
+          continue;
+        }
+        tasks[id] = decided?.task ?? { ...task, status: 'lost', error: 'Server restarted', completedAt: Date.now() };
         cleaned++;
 
         // Clear the pending task from its chat
@@ -1814,7 +1838,10 @@ export function getStateGraph() {
     // Only the long-lived backend process (PORTAL_BACKEND=1) enforces single-writer ownership; ephemeral
     // CLI invocations that read state must not claim it.
     let ownershipGuard = process.env.PORTAL_BACKEND === '1';
-    _instance = new StateGraph({ ownershipGuard });
+    _instance = new StateGraph({
+      ownershipGuard,
+      ...(ownershipGuard ? { reconcileRunningTask: defaultLoadReconciler() } : {}),
+    });
     _instance.load();
 
     if (ownershipGuard) {

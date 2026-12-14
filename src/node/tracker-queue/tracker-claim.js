@@ -47,10 +47,15 @@ export function rowGuard(task, fields, claimed = true) {
 export function createClaimWriter(context) {
   let { source, fields, owner, leaseTtlMs, settleMs, maxWriteLagMs, now, sleep, readTasks } = context;
 
-  async function writeClaim(task, observedAt) {
+  /**
+   * @param {TrackerTask} task
+   * @param {number} observedAt
+   * @param {string} [token] the token the queue journaled as its claim intent before this write
+   */
+  async function writeClaim(task, observedAt, token = newClaimToken()) {
     let claim = {
       owner,
-      token: newClaimToken(),
+      token,
       expiresAt: now() + leaseTtlMs,
     };
     let patch = {

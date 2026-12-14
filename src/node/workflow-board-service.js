@@ -106,6 +106,7 @@ import { auditCloseFailure, auditHolds } from './owner-controls/independent-audi
 import { handoffPromptBlock } from './owner-controls/handoff.js';
 import { projectTabsFor } from './project-tabs.js';
 import { lastConversationMessage } from './chat-events/chat-event.js';
+import { admissionHold } from './runtime-continuity/admission-hold.js';
 
 const WORKFLOW_SOURCE = 'workflow-board';
 // Card metadata the worktree lifecycle alone writes (provision/commit/merge/cleanup). createOrUpdateCard
@@ -4139,6 +4140,10 @@ export function createWorkflowBoardService(opts = {}) {
       return { ok: true, drained: false, reason: 'board_budget_exhausted', budget: budgetStatus, admitted, rolledBack, skipped };
     }
 
+    // A runtime drain (runtime-continuity/drain.js) admits nothing: queued entries keep their places.
+    if (admissionHold()) {
+      return { ok: true, drained: false, reason: 'runtime_drain', admitted, rolledBack, skipped };
+    }
     let lease = acquireAdmissionLease(board.id, owner);
     if (!lease.ok) {
       return { ok: true, drained: false, reason: lease.reason, admitted, rolledBack, skipped };
@@ -9425,6 +9430,9 @@ export function createWorkflowBoardService(opts = {}) {
     if (['paused', 'draining', 'stopped', 'maintenance', 'recovery_only'].includes(board.mode)) {
       throw transientAdmissionError(`Workflow board ${board.id} is not accepting orchestration while mode is ${board.mode}.`);
     }
+    if (admissionHold()) {
+      throw transientAdmissionError(`Workflow board ${board.id} is not accepting orchestration during a runtime drain.`);
+    }
     let automation = cardAutomation(board, card);
     let stageAgent = chooseStageAgent(automation, card, args);
     let effectiveArgs = {
@@ -10360,6 +10368,9 @@ export function createWorkflowBoardService(opts = {}) {
     if (!args.force && ['paused', 'draining', 'stopped', 'maintenance', 'recovery_only'].includes(board.mode)) {
       return { ok: true, skipped: true, reason: `board mode is ${board.mode}`, reengaged, escalatedToHuman, terminated };
     }
+    if (admissionHold()) {
+      return { ok: true, skipped: true, reason: 'runtime drain', reengaged, escalatedToHuman, terminated };
+    }
 
     // S9a: a queued actionable return is a driver candidate alongside an active escalation, so a
     // return drives the orchestrator through this SAME re-engagement driver.
@@ -11240,6 +11251,7 @@ export function createWorkflowBoardService(opts = {}) {
     return {
       authorize: (type, context, extra) => gate(type, resolvePrincipal(context), extra),
       principalOf: context => resolvePrincipal(context),
+      runtimeActivation: opts.runtimeActivation ?? null,
       runsOf: cardId => getRunsForCard(cardId),
       cards: () => workCards(),
       isTerminal: (board, columnId) => classifyWorkflowGraph(board).isTerminal(columnId),

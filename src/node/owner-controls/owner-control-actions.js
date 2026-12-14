@@ -5,6 +5,7 @@ import { auditOpen } from './independent-audit.js';
 import { createAuditRunner } from './audit-runner.js';
 import { createHandoff, currentWorker } from './handoff.js';
 import { amendmentFor } from '../tracker-queue/amendments.js';
+import { createRuntimeActivationAction } from './runtime-activation-action.js';
 
 export const OWNER_ACTIONS = Object.freeze([
   'pause_branch',
@@ -58,6 +59,8 @@ function scopePatch(params) {
  * @param {import('./owner-controls.js').OwnerControlDeps} options.deps
  */
 export function createOwnerActions({ service, stateGraph, now, deps }) {
+  // Not a card action of the board views: Runtime Control offers it for the card that staged a release.
+  let activateRuntime = createRuntimeActivationAction(deps.runtimeActivation ? { activation: deps.runtimeActivation } : {});
   let handoff = createHandoff({
     service,
     deps,
@@ -149,6 +152,7 @@ export function createOwnerActions({ service, stateGraph, now, deps }) {
       if (!audits.reviewerFor(state)) return { reason: 'no_distinct_reviewer' };
       return null;
     },
+    activate_runtime: (state, params) => activateRuntime.check(state, params),
   };
 
   function unavailable(action, state, params = {}) {
@@ -320,6 +324,7 @@ export function createOwnerActions({ service, stateGraph, now, deps }) {
       effect: 'hold_acceptance',
       extraRuns: 1,
     }),
+    activate_runtime: state => activateRuntime.preview(state),
   };
 
   async function preview(action, state, params = {}) {
@@ -405,6 +410,9 @@ export function createOwnerActions({ service, stateGraph, now, deps }) {
       }, context);
       return { ok: audit.status !== 'failed', outcome: audit.status === 'failed' ? 'audit_not_started' : 'audit_requested', detail: audit.error ?? null };
     },
+    async activate_runtime(state, params, context) {
+      return activateRuntime.apply(state, params, context);
+    },
   };
 
   async function apply(action, state, params, context) {
@@ -412,7 +420,7 @@ export function createOwnerActions({ service, stateGraph, now, deps }) {
   }
 
   return {
-    intentOf: () => 'card.control',
+    intentOf: action => (action === 'activate_runtime' ? activateRuntime.intent : 'card.control'),
     unavailable,
     options,
     dependencies,
