@@ -156,9 +156,11 @@ function setStatus(title, status) {
 }
 let rowOf = title => JSON.parse(fs.readFileSync(tasksFile, 'utf8')).find(row => row.title === title) ?? null;
 let api = (method, url, body) => request(port, method, url, body);
-let paused = createPausedProbe({ api, rowOf, effectsFile });
+let paused = createPausedProbe({ api, rowOf, effectsFile, agentLog });
 const PAUSED_AT_INTAKE = 'Added in Paused';
 const PAUSED_RUNNING = 'Paused while running';
+// How long a row paused mid-execute is watched: longer than the board's 60 s reconcile tick.
+const PARKED_MS = 75_000;
 
 async function activate(cardId) {
   let preview = await api('POST', '/api/workflow-board/card/controls/preview', { cardId, action: 'activate_runtime', params: {} });
@@ -242,23 +244,15 @@ try {
   await setCandidate(cardId, { commit: manifests.b.commit, releaseDir: path.join(releases, 'b') });
   mark('candidate_recorded', { cardId });
 
-  // The owner pauses the second running row: its card is held and its agent stops at the next checkpoint.
+  // The owner pauses the second row while its card runs: the card is held before the handover.
   let pausedCardId = rowOf(PAUSED_RUNNING).session;
   let atPause = await paused.sample(PAUSED_RUNNING);
-  let pausedSessions = await paused.sessionsOf(pausedCardId);
   setStatus(PAUSED_RUNNING, 'Paused');
-  let pauseAt = mark('paused_running_row', { cardId: pausedCardId, liveRuns: atPause.liveRuns, sessions: pausedSessions.length });
-  let held = await waitFor(async () => {
-    let seen = await paused.sample(PAUSED_RUNNING);
-    return seen.recoveryFlags.includes('blocked') && !seen.liveRuns ? seen : null;
-  }, { timeoutMs: 10_000, what: 'the paused row to be held' });
-  pausedSessions = await paused.sessionsOf(pausedCardId);
-  let agentStopped = pausedSessions.length ? await waitFor(() => fs.existsSync(agentLog) && fs.readFileSync(agentLog, 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line))
-    .find(entry => entry.event === 'suspended' && pausedSessions.includes(entry.sessionId)), { timeoutMs: 3000, what: 'the paused agent to stop at its checkpoint' }).catch(() => null) : null;
-  mark('paused_row_held', { afterPauseMs: held.at - pauseAt, agentStoppedAtStep: agentStopped?.step ?? null });
-  let parkedBaseline = { claimToken: held.claimToken, sessions: pausedSessions, effects: paused.effectsOf(pausedSessions).length };
-  parked = paused.watchParked(PAUSED_RUNNING, parkedBaseline);
-  report.paused = { cardId: pausedCardId, atPause, held, agentStopped, baseline: parkedBaseline };
+  let pauseAt = mark('paused_running_row', { cardId: pausedCardId, liveRuns: atPause.liveRuns });
+  let held = await paused.held(PAUSED_RUNNING);
+  mark('paused_row_held', { afterPauseMs: held.at - pauseAt });
+  parked = paused.watchParked(PAUSED_RUNNING, { claimToken: held.claimToken, effects: held.effects });
+  report.paused = { cardId: pausedCardId, atPause, held };
 
   // 2. The owner activates B: drain at a checkpoint, snapshot, activator, health gate.
   let applyAt = mark('owner_apply');
@@ -304,26 +298,39 @@ try {
   await waitFor(() => /^done$/i.test(rowOf('Row added mid-handover')?.status ?? ''), { timeoutMs: 400_000, what: 'row 2 to be Done' });
   mark('row2_done');
 
-  // Paused rows: the one added in Paused was never claimed; the paused running one stayed parked across the
-  // handover. Both continue only after the owner moves them to New.
-  report.paused.parked = parked.stop();
+  // Paused rows: the one added in Paused was never claimed; the paused one stayed parked across the handover.
+  // Both continue only after the owner moves them to New.
+  report.paused.parkedAcrossHandover = parked.stop();
   report.paused.intakeClaimsWhilePaused = rows.changes.filter(change => change.title === PAUSED_AT_INTAKE && change.claim).length;
-  report.paused.beforeNew = await paused.sample(PAUSED_RUNNING, pausedSessions);
+  report.paused.beforeNew = await paused.sample(PAUSED_RUNNING);
   setStatus(PAUSED_AT_INTAKE, 'New');
   setStatus(PAUSED_RUNNING, 'New');
-  let toNewAt = mark('paused_rows_to_new', { parkedSamples: report.paused.parked.samples, violations: report.paused.parked.violations.length });
+  let toNewAt = mark('paused_rows_to_new', { parkedSamples: report.paused.parkedAcrossHandover.samples, violations: report.paused.parkedAcrossHandover.violations.length });
   await waitFor(() => rowOf(PAUSED_AT_INTAKE)?.claim, { timeoutMs: 60_000, what: 'the row added in Paused to be claimed after New' });
   mark('paused_at_intake_claimed', { afterNewMs: (rows.firstClaimAt(PAUSED_AT_INTAKE) ?? Date.now()) - toNewAt });
+
+  // Paused again while its agent runs the execute stage: the agent stops at its next checkpoint, and the row
+  // stays parked for longer than one board tick until it moves to New.
+  let session = await waitFor(() => paused.executeSession(pausedCardId, 2), { timeoutMs: 240_000, intervalMs: 200, what: 'the paused row to run its execute stage' });
+  setStatus(PAUSED_RUNNING, 'Paused');
+  let midPauseAt = mark('paused_mid_execute', { stepsBefore: paused.effectsOf([session]).length });
+  let heldMid = await paused.held(PAUSED_RUNNING);
+  let stopped = await waitFor(() => paused.agentEvent(session, 'suspended', midPauseAt), { timeoutMs: 5000, what: 'the paused agent to stop at its checkpoint' }).catch(() => null);
+  mark('paused_agent_stopped', { atStep: stopped?.step ?? null, afterPauseMs: stopped ? stopped.at - midPauseAt : null });
+  let parkedMid = paused.watchParked(PAUSED_RUNNING, { claimToken: heldMid.claimToken, effects: (await paused.sample(PAUSED_RUNNING)).effects });
+  await new Promise(resolve => setTimeout(resolve, PARKED_MS));
+  report.paused.midExecute = { session, heldAfterMs: heldMid.at - midPauseAt, stopped, parked: parkedMid.stop() };
+  setStatus(PAUSED_RUNNING, 'New');
+  let resumeAt = mark('paused_row_to_new_again', { parkedSamples: report.paused.midExecute.parked.samples, violations: report.paused.midExecute.parked.violations.length });
   await waitFor(() => /^done$/i.test(rowOf(PAUSED_RUNNING)?.status ?? ''), { timeoutMs: 400_000, what: 'the paused running row to be Done' });
   mark('paused_running_done');
   await waitFor(() => /^done$/i.test(rowOf(PAUSED_AT_INTAKE)?.status ?? ''), { timeoutMs: 400_000, what: 'the row added in Paused to be Done' });
   mark('paused_at_intake_done');
-  let resumedSessions = await paused.sessionsOf(pausedCardId);
-  let pausedEffects = paused.effectsOf(resumedSessions);
+  let resumedStart = paused.agentEvent(session, 'start', resumeAt, true);
   report.paused.resumed = {
-    sessions: resumedSessions,
-    sameSession: resumedSessions.length === 1 && pausedSessions.every(id => resumedSessions.includes(id)),
-    steps: pausedEffects.map(effect => effect.step),
+    resumedSession: Boolean(resumedStart),
+    afterNewMs: resumedStart ? resumedStart.at - resumeAt : null,
+    steps: paused.effectsOf([session]).map(effect => effect.step),
     claimTokens: [...new Set(rows.changes.filter(change => change.title === PAUSED_RUNNING && change.claim).map(change => claimToken(change.claim)))],
   };
   await new Promise(resolve => setTimeout(resolve, 3000));

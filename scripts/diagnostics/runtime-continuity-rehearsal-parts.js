@@ -31,7 +31,7 @@ const model = arg('--model') || 'claude-haiku-5-5';
 const sessionId = arg('--resume') || arg('--session-id') || 'stub-' + process.pid + '-' + Date.now();
 const guard = JSON.parse(process.env.AGENT_POOL_RUN_GUARD || '{}');
 const stage = guard.stage || 'unknown';
-const log = event => fs.appendFileSync(CONFIG.logFile, JSON.stringify({ at: Date.now(), pid: process.pid, stage, sessionId, ...event }) + '\\n');
+const log = event => fs.appendFileSync(CONFIG.logFile, JSON.stringify({ at: Date.now(), pid: process.pid, stage, sessionId, controlFile: guard.controlFile || null, ...event }) + '\\n');
 const emit = event => process.stdout.write(JSON.stringify(event) + '\\n');
 const PASS = 'Plan: do the work in one step.\\nWork complete.\\nWORKFLOW_RESULT: completed\\nCOMPLETION_PROOF: PASS';
 log({ event: 'start', resume: Boolean(arg('--resume')) });

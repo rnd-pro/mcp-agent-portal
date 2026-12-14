@@ -1,8 +1,12 @@
 // The Paused part of the runtime continuity rehearsal (runtime-continuity-rehearsal.js). One row is added in
-// Paused: intake never takes it until it moves to New. Another row is paused while its agent runs: the card is
-// held, the agent stops at its checkpoint, and across the handover the row keeps its claim while nothing claims,
-// resumes or recovers it; it continues on the same session only after it moves back to New.
+// Paused: intake never takes it until it moves to New. Another row is paused while its card runs, before the
+// handover, and again while its agent runs the execute stage: the card is held, the agent stops at its
+// checkpoint, and the row keeps its claim while nothing claims, resumes or recovers it; it continues on the
+// same session only after it moves back to New.
 import fs from 'node:fs';
+import path from 'node:path';
+
+import { waitFor } from './runtime-continuity-rehearsal-parts.js';
 
 const LIVE_RUN_STATUSES = new Set([
   'requested',
@@ -23,8 +27,9 @@ export function claimToken(claim) {
  * @param {(method: string, url: string, body?: object) => Promise<{status: number, body: any}>} context.api
  * @param {(title: string) => any} context.rowOf
  * @param {string} context.effectsFile
+ * @param {string} context.agentLog
  */
-export function createPausedProbe({ api, rowOf, effectsFile }) {
+export function createPausedProbe({ api, rowOf, effectsFile, agentLog }) {
   let state = async path => (await api('GET', `/api/state?path=${encodeURIComponent(path)}`)).body?.value ?? {};
 
   async function runsOf(cardId) {
@@ -45,15 +50,43 @@ export function createPausedProbe({ api, rowOf, effectsFile }) {
   }
 
   /**
-   * One observation of a row and its card.
-   * @param {string} title
-   * @param {string[]} [sessions]
+   * A line of the stub agent's run log for this session, written after `after`.
+   * @param {string} sessionId
+   * @param {string} event
+   * @param {number} after
+   * @param {boolean} [resumed] only a start that resumed the session
    */
-  async function sample(title, sessions = []) {
+  function agentEvent(sessionId, event, after, resumed) {
+    if (!fs.existsSync(agentLog)) return null;
+    return fs.readFileSync(agentLog, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line))
+      .find(entry => entry.sessionId === sessionId && entry.event === event && entry.at > after && (resumed === undefined || entry.resume === resumed)) ?? null;
+  }
+
+  /**
+   * The session of the card's execute stage agent once it has written at least `minEffects` steps, or null. The
+   * agent's run control file is named after its Agent Pool task, which the card's run lists.
+   * @param {string} cardId
+   * @param {number} minEffects
+   */
+  async function executeSession(cardId, minEffects) {
+    let controlFiles = new Set((await runsOf(cardId)).flatMap(run => run.taskIds ?? [])
+      .map(taskId => `${String(taskId).replace(/[^a-zA-Z0-9._-]+/g, '_')}.json`));
+    if (!controlFiles.size || !fs.existsSync(agentLog)) return null;
+    let start = fs.readFileSync(agentLog, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line))
+      .find(entry => entry.event === 'start' && entry.stage === 'execute' && controlFiles.has(path.basename(entry.controlFile ?? '')));
+    return start && effectsOf([start.sessionId]).length >= minEffects ? start.sessionId : null;
+  }
+
+  /**
+   * One observation of a row and its card; effects count the steps of all the card's agent sessions.
+   * @param {string} title
+   */
+  async function sample(title) {
     let row = rowOf(title) ?? {};
     let cardId = row.session || null;
     let card = cardId ? (await api('GET', `/api/workflow-board/card?cardId=${encodeURIComponent(cardId)}`)).body?.card : null;
     let runs = cardId ? await runsOf(cardId) : [];
+    let sessions = cardId ? await sessionsOf(cardId) : [];
     return {
       at: Date.now(),
       status: row.status ?? '',
@@ -67,11 +100,19 @@ export function createPausedProbe({ api, rowOf, effectsFile }) {
     };
   }
 
+  // The owner moved the row to Paused: resolves with the first sample where its card is held with no live run.
+  function held(title) {
+    return waitFor(async () => {
+      let seen = await sample(title);
+      return seen.recoveryFlags.includes('blocked') && !seen.liveRuns ? seen : null;
+    }, { timeoutMs: 10_000, what: `${title} to be held` });
+  }
+
   /**
    * Samples a paused row until stopped and records every sample that breaks the pause: another status, another
    * claim token, a card no longer held, a live run, new agent effects, or a resume or recovery flag.
    * @param {string} title
-   * @param {{claimToken: string, sessions: string[], effects: number}} baseline
+   * @param {{claimToken: string, effects: number}} baseline
    * @param {number} [intervalMs]
    */
   function watchParked(title, baseline, intervalMs = 2000) {
@@ -82,7 +123,7 @@ export function createPausedProbe({ api, rowOf, effectsFile }) {
       if (busy) return;
       busy = true;
       try {
-        let seen = await sample(title, baseline.sessions);
+        let seen = await sample(title);
         samples += 1;
         let broken = [];
         if (!/^paused$/i.test(seen.status)) broken.push(`status ${seen.status}`);
@@ -109,8 +150,11 @@ export function createPausedProbe({ api, rowOf, effectsFile }) {
 
   return {
     sample,
+    held,
     sessionsOf,
     effectsOf,
+    executeSession,
+    agentEvent,
     watchParked,
   };
 }
