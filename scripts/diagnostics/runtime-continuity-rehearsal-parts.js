@@ -1,0 +1,225 @@
+// Parts of the runtime continuity rehearsal (runtime-continuity-rehearsal.js): the stub Claude Code CLI the
+// Portal-launched agent runs as, the release folders, the synthetic tracker file watcher and HTTP calls.
+import crypto from 'node:crypto';
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import http from 'node:http';
+import path from 'node:path';
+
+/**
+ * The stub `claude` (no model is called). It replays a stream-json run. In the execute stage it works in
+ * steps; before each step it makes a tool call through the PreToolUse hook the Agent Pool installed, as Claude
+ * Code does, so a suspension stops it at that checkpoint and a resume (`--resume <session>`) goes on from the
+ * step it stopped before. Each step that ran is one line in the effects log: a step that appears twice is a
+ * duplicate effect. At `buildStep` the agent stages a Portal release (a copy of the running one with its own
+ * commit id). Other stages answer at once with the markers the board reads.
+ * @param {{stateFile: string, effectsFile: string, logFile: string, steps: number, stepMs: number, buildStep: number, build: {from: string, to: string, manifest: object}}} config
+ * @returns {string}
+ */
+export function stubClaudeSource(config) {
+  return `#!/usr/bin/env node
+const fs = require('node:fs');
+const path = require('node:path');
+const cp = require('node:child_process');
+const CONFIG = ${JSON.stringify(config)};
+const argv = process.argv.slice(2);
+const arg = name => {
+  let index = argv.indexOf(name);
+  return index >= 0 ? argv[index + 1] : null;
+};
+const model = arg('--model') || 'claude-haiku-5-5';
+const sessionId = arg('--resume') || arg('--session-id') || 'stub-' + process.pid + '-' + Date.now();
+const guard = JSON.parse(process.env.AGENT_POOL_RUN_GUARD || '{}');
+const stage = guard.stage || 'unknown';
+const log = event => fs.appendFileSync(CONFIG.logFile, JSON.stringify({ at: Date.now(), pid: process.pid, stage, sessionId, ...event }) + '\\n');
+const emit = event => process.stdout.write(JSON.stringify(event) + '\\n');
+const PASS = 'Plan: do the work in one step.\\nWork complete.\\nWORKFLOW_RESULT: completed\\nCOMPLETION_PROOF: PASS';
+log({ event: 'start', resume: Boolean(arg('--resume')) });
+emit({ type: 'system', subtype: 'init', apiKeySource: 'none', model, session_id: sessionId, permissionMode: 'bypassPermissions' });
+function finish(text, extra = {}) {
+  emit({ type: 'assistant', parent_tool_use_id: null, message: { id: 'm', model, content: [{ type: 'text', text }] } });
+  emit({ type: 'result', subtype: 'success', result: text, session_id: sessionId, num_turns: 1, usage: { input_tokens: 1, output_tokens: 1 }, modelUsage: { [model]: { inputTokens: 1, outputTokens: 1, costUSD: 0 } }, total_cost_usd: 0, ...extra });
+  log({ event: 'end', text: text.split('\\n')[0] });
+  setTimeout(() => process.exit(0), 50);
+}
+const settings = arg('--settings');
+const hook = settings ? JSON.parse(settings).hooks?.PreToolUse?.[0]?.hooks?.[0]?.command : null;
+function toolCall(step) {
+  if (!hook) return null;
+  let out = cp.execSync(hook, { input: JSON.stringify({ tool_name: 'Read', tool_input: { file_path: 'step-' + step + '.md' }, session_id: sessionId }) }).toString();
+  return out.trim() ? JSON.parse(out) : null;
+}
+function readState() {
+  try {
+    return JSON.parse(fs.readFileSync(CONFIG.stateFile, 'utf8'));
+  } catch {
+    return {};
+  }
+}
+function saveStep(step) {
+  let state = readState();
+  state[sessionId] = step;
+  fs.writeFileSync(CONFIG.stateFile, JSON.stringify(state));
+}
+// The release appears complete or not at all: it is built beside its place and renamed into it.
+function buildRelease() {
+  let partial = CONFIG.build.to + '.partial';
+  cp.execFileSync('cp', ['-Rc', CONFIG.build.from, partial]);
+  for (let gitFile of cp.execFileSync('find', [partial, '-name', '.git', '-maxdepth', '3']).toString().split('\\n').filter(Boolean)) fs.rmSync(gitFile, { recursive: true, force: true });
+  fs.writeFileSync(path.join(partial, 'release.json'), JSON.stringify(CONFIG.build.manifest));
+  fs.renameSync(partial, CONFIG.build.to);
+  log({ event: 'built', releaseDir: CONFIG.build.to });
+}
+if (stage !== 'execute') {
+  setTimeout(() => finish(PASS), 200);
+} else {
+  let step = readState()[sessionId] ?? 0;
+  let next = () => {
+    if (step >= CONFIG.steps) return finish(PASS);
+    let answer = toolCall(step);
+    if (answer && answer.continue === false) {
+      saveStep(step);
+      log({ event: 'suspended', step });
+      return finish(answer.stopReason || 'suspended');
+    }
+    fs.appendFileSync(CONFIG.effectsFile, JSON.stringify({ at: Date.now(), sessionId, step }) + '\\n');
+    if (step === CONFIG.buildStep && !fs.existsSync(CONFIG.build.to + '.partial') && !fs.existsSync(CONFIG.build.to)) buildRelease();
+    step += 1;
+    saveStep(step);
+    setTimeout(next, CONFIG.stepMs);
+  };
+  setTimeout(next, CONFIG.stepMs);
+}
+`;
+}
+
+/**
+ * A release folder: a clone-on-write copy of a Portal tree without its Git links, with its manifest.
+ * @param {string} from
+ * @param {string} to
+ * @param {object} manifest
+ */
+export function buildRelease(from, to, manifest) {
+  execFileSync('cp', ['-Rc', from, to]);
+  for (let gitFile of execFileSync('find', [to, '-name', '.git', '-maxdepth', '3'], { encoding: 'utf8' }).split('\n').filter(Boolean)) {
+    fs.rmSync(gitFile, {
+      recursive: true,
+      force: true,
+    });
+  }
+  fs.writeFileSync(path.join(to, 'release.json'), JSON.stringify(manifest));
+}
+
+/**
+ * A commit-shaped id for a staged build of the same tree (no Git object is written): the rehearsal's
+ * candidates differ from the running build by this id only, unless the rehearsal breaks one on purpose.
+ * @param {string} head
+ * @param {string} label
+ * @returns {string}
+ */
+export function syntheticCommit(head, label) {
+  return crypto.createHash('sha1').update(`rehearsal-candidate:${label}:${head}`).digest('hex');
+}
+
+/**
+ * Watches the synthetic tracker file and records every status and claim change of each row, with its time.
+ * @param {string} file
+ * @param {number} [intervalMs]
+ */
+export function watchRows(file, intervalMs = 25) {
+  let last = new Map();
+  let changes = [];
+  let timer = setInterval(() => {
+    let rows;
+    try {
+      rows = JSON.parse(fs.readFileSync(file, 'utf8'));
+    } catch {
+      return;
+    }
+    rows.forEach((row, index) => {
+      let key = row.title ?? String(index);
+      let seen = `${row.status ?? ''}|${row.claim ?? ''}|${row.session ?? ''}`;
+      if (last.get(key) === seen) return;
+      last.set(key, seen);
+      changes.push({
+        at: Date.now(),
+        title: key,
+        status: row.status ?? '',
+        claim: row.claim ?? '',
+        session: row.session ?? '',
+      });
+    });
+  }, intervalMs);
+  return {
+    changes,
+    stop: () => clearInterval(timer),
+    /** @param {string} title */
+    doneWrites: title => changes.filter((change, index) => change.title === title && /^done$/i.test(change.status)
+      && !/^done$/i.test(changes.slice(0, index).filter(item => item.title === title).at(-1)?.status ?? '')).length,
+    /** @param {string} title */
+    firstClaimAt: title => changes.find(change => change.title === title && change.claim)?.at ?? null,
+  };
+}
+
+/**
+ * @param {number} port
+ * @param {string} method
+ * @param {string} urlPath
+ * @param {object} [body]
+ * @param {number} [timeoutMs]
+ * @returns {Promise<{status: number, body: any}>}
+ */
+export function request(port, method, urlPath, body, timeoutMs = 10_000) {
+  return new Promise((resolve, reject) => {
+    let payload = body ? JSON.stringify(body) : null;
+    let req = http.request({
+      host: '127.0.0.1',
+      port,
+      method,
+      path: urlPath,
+      timeout: timeoutMs,
+      headers: {
+        Accept: 'application/json',
+        ...(payload ? {
+          'Content-Type': 'application/json',
+          'Content-Length': Buffer.byteLength(payload),
+        } : {}),
+      },
+    }, response => {
+      let chunks = [];
+      response.on('data', chunk => chunks.push(chunk));
+      response.on('end', () => {
+        let text = Buffer.concat(chunks).toString('utf8');
+        let parsed = null;
+        try {
+          parsed = JSON.parse(text);
+        } catch {
+          parsed = text;
+        }
+        resolve({
+          status: response.statusCode ?? 0,
+          body: parsed,
+        });
+      });
+    });
+    req.on('timeout', () => req.destroy(new Error('timeout')));
+    req.on('error', reject);
+    if (payload) req.write(payload);
+    req.end();
+  });
+}
+
+/**
+ * @param {() => any} check
+ * @param {{timeoutMs: number, intervalMs?: number, what: string}} options
+ * @returns {Promise<any>} the first truthy value of check
+ */
+export async function waitFor(check, { timeoutMs, intervalMs = 50, what }) {
+  let deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    let value = await check();
+    if (value) return value;
+    await new Promise(resolve => setTimeout(resolve, intervalMs));
+  }
+  throw new Error(`Timed out waiting for ${what}.`);
+}
