@@ -21,7 +21,7 @@ export default html`
   </div>
 
   <section ${{'@hidden': 'hasClient'}}>
-    <h4>{{importTitle}}</h4>
+    <sn-section-header ${{'@heading': 'importTitle'}}></sn-section-header>
     <label class="file">
       <span>{{importFile}}</span>
       <input type="file" accept=".json,application/json" ${{onchange: 'onClientFile'}}>
@@ -50,7 +50,7 @@ export default html`
   </section>
 
   <form ${{onchange: 'onPermissionsChange'}}>
-    <h4>{{permissionsTitle}}</h4>
+    <sn-section-header ${{'@heading': 'permissionsTitle'}}></sn-section-header>
     <div class="grid">
       <span></span>
       <span>{{queueLabel}}</span>
@@ -69,7 +69,7 @@ export default html`
   </form>
 
   <section ${{'@hidden': '!approvalsText'}}>
-    <h4>{{approvalsTitle}}</h4>
+    <sn-section-header ${{'@heading': 'approvalsTitle'}}></sn-section-header>
     <p class="note">{{approvalsText}}</p>
     <p class="note">{{approvalsNote}}</p>
   </section>

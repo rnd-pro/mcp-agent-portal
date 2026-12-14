@@ -1,3 +1,6 @@
+import 'symbiote-ui/ui/layout';
+import { tPortal } from '../../common/localization.js';
+
 export default`
 <sn-card process-inner-html="false">
   <span slot="title">Actions</span>
@@ -22,7 +25,7 @@ export default`
 
 <sn-card process-inner-html="false" class="pg-voice-settings" ref="voiceCard">
   <span slot="title">Voice Input</span>
-  <div class="pg-voice-group-title">Send recognized text</div>
+  <sn-section-header heading="${tPortal('settings.voice.sendGroup')}"></sn-section-header>
   <div class="pg-voice-grid">
     <sn-field process-inner-html="false" variant="compact">
       <span slot="label">English Command</span>
@@ -37,7 +40,7 @@ export default`
       <input type="text" ref="voiceSendCommandEsInput" placeholder="enviar">
     </sn-field>
   </div>
-  <div class="pg-voice-group-title">Start voice input</div>
+  <sn-section-header heading="${tPortal('settings.voice.wakeGroup')}"></sn-section-header>
   <div class="pg-voice-grid">
     <sn-field process-inner-html="false" variant="compact">
       <span slot="label">English Start Command</span>
@@ -52,7 +55,7 @@ export default`
       <input type="text" ref="voiceWakeCommandEsInput" placeholder="Okey Agente">
     </sn-field>
   </div>
-  <div class="pg-voice-group-title">Stop voice input</div>
+  <sn-section-header heading="${tPortal('settings.voice.cancelGroup')}"></sn-section-header>
   <div class="pg-voice-grid">
     <sn-field process-inner-html="false" variant="compact">
       <span slot="label">English Command</span>
@@ -67,7 +70,7 @@ export default`
       <input type="text" ref="voiceCancelCommandEsInput" placeholder="cancelar, detener">
     </sn-field>
   </div>
-  <div class="pg-voice-group-title">Clear recognized text</div>
+  <sn-section-header heading="${tPortal('settings.voice.deleteGroup')}"></sn-section-header>
   <div class="pg-voice-grid">
     <sn-field process-inner-html="false" variant="compact">
       <span slot="label">English Command</span>
@@ -82,7 +85,7 @@ export default`
       <input type="text" ref="voiceDeleteCommandEsInput" placeholder="borra, eliminar">
     </sn-field>
   </div>
-  <div class="pg-voice-group-title">Turn off listening</div>
+  <sn-section-header heading="${tPortal('settings.voice.offGroup')}"></sn-section-header>
   <div class="pg-voice-grid">
     <sn-field process-inner-html="false" variant="compact">
       <span slot="label">English Command</span>

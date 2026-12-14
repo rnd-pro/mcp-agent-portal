@@ -22,27 +22,6 @@ pg-workflow-card-inspector .wci-shell {
   font-family: var(--sn-font);
 }
 
-pg-workflow-card-inspector .wci-header {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-height: 38px;
-  padding: 8px 12px;
-  border-block-end: 1px solid var(--sn-sys-outline);
-  background: var(--sn-node-header-bg);
-  color: var(--sn-sys-on-surface);
-}
-
-pg-workflow-card-inspector .wci-title {
-  flex: 1 1 auto;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-size: 13px;
-  font-weight: 500;
-}
-
 pg-workflow-card-inspector .wci-badge {
   flex: 0 0 auto;
   padding: 2px 8px;
@@ -241,12 +220,17 @@ pg-workflow-card-inspector .wci-section {
   border-block-end: 1px solid var(--sn-sys-outline);
 }
 
+/* Section headers and the control labels of the inspector forms share the section header level. */
+pg-workflow-card-inspector .wci-section > sn-section-header,
 pg-workflow-card-inspector .wci-section-label {
-  margin-block-end: 8px;
-  font-size: 10px;
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
-  color: var(--sn-sys-on-surface-dim);
+  margin-block-end: var(--sn-step-4);
+}
+
+pg-workflow-card-inspector .wci-section-label {
+  color: var(--sn-header-section-title-color);
+  font-size: var(--sn-header-section-title-size);
+  font-weight: var(--sn-header-section-title-weight);
+  text-transform: var(--sn-header-section-title-transform);
 }
 
 pg-workflow-card-inspector .wci-history-list {

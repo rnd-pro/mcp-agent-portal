@@ -2,6 +2,7 @@ import { Symbiote, html } from '@symbiotejs/symbiote';
 import { tPortal } from '../../common/localization.js';
 import './GitChangeItem.js';
 import 'symbiote-ui/ui/display';
+import 'symbiote-ui/ui/layout';
 
 // The changes of one project's repository: an optional heading (project and repository, on the Global tab), the
 // branch summary, the group's own loading, empty, failed or partial state, and its staged and unstaged files.
@@ -43,11 +44,11 @@ GitChangeGroup.template = html`
   </p>
   <p class="notice" ${{ textContent: 'noticeText', '@hidden': '!noticeText' }}></p>
   <div class="area" ${{ '@hidden': '!hasStaged' }}>
-    <h4>${tPortal('text.changesStaged')}</h4>
+    <sn-section-header heading="${tPortal('text.changesArea.staged')}"></sn-section-header>
     <div ${{ itemize: 'stagedFiles', 'item-tag': 'pg-git-change-item' }}></div>
   </div>
   <div class="area" ${{ '@hidden': '!hasUnstaged' }}>
-    <h4>${tPortal('text.changesUnstaged')}</h4>
+    <sn-section-header heading="${tPortal('text.changesArea.unstaged')}"></sn-section-header>
     <div ${{ itemize: 'unstagedFiles', 'item-tag': 'pg-git-change-item' }}></div>
   </div>
 </section>
@@ -82,13 +83,8 @@ pg-git-change-group {
     }
   }
 
-  h4 {
-    margin: 0;
+  sn-section-header {
     padding: var(--sn-step-2) var(--sn-step-6);
-    color: var(--sn-sys-on-surface-dim);
-    font-size: var(--sn-text-xs);
-    font-weight: 600;
-    text-transform: uppercase;
   }
 
   .summary,

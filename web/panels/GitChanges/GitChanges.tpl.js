@@ -3,13 +3,11 @@ import { tPortal } from '../../common/localization.js';
 
 export default html`
 <sn-list-detail-shell process-inner-html="false"
-  sidebar-title="${tPortal('text.changes')}"
-  sidebar-icon="difference"
   detail-icon="description"
   ${{ '@detail-title': 'detailTitle', '@detail-description': 'detailDescription', '@has-detail': 'hasSelection' }}
 >
-  <sn-button slot="sidebar-actions" variant="icon" title="${tPortal('text.refresh')}" ${{ onclick: 'onRefresh' }}>
-    <span class="material-symbols-outlined">refresh</span>
+  <sn-button slot="sidebar-actions" variant="icon" aria-label="${tPortal('text.refreshChanges')}" title="${tPortal('text.refreshChanges')}" ${{ onclick: 'onRefresh' }}>
+    <span class="material-symbols-outlined" aria-hidden="true">refresh</span>
   </sn-button>
   <div slot="list" class="change-list" ${{ '@aria-busy': 'listBusyAttr' }}>
     <p class="list-status" role="status" ${{ '@hidden': '!listStatusText' }}>

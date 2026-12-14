@@ -107,11 +107,8 @@ pg-settings-panel {
   gap: 10px;
 }
 
-.pg-voice-group-title {
-  margin-top: 2px;
-  font-size: 11px;
-  font-weight: 700;
-  color: var(--sn-sys-on-surface);
+.pg-voice-settings sn-section-header {
+  margin-block-start: var(--sn-step-1);
 }
 
 @media (max-width: 760px) {
@@ -368,10 +365,10 @@ pg-settings-panel {
   padding: 8px 12px;
   background: var(--sn-sys-surface-toolbar);
   border-bottom: 1px solid var(--sn-sys-outline);
-  font-size: 11px;
-  font-weight: 600;
-  text-transform: uppercase;
-  color: var(--sn-sys-on-surface-dim);
+  font-size: var(--sn-header-section-title-size);
+  font-weight: var(--sn-header-section-title-weight);
+  text-transform: var(--sn-header-section-title-transform);
+  color: var(--sn-header-section-title-color);
   align-items: center;
 }
 
