@@ -2123,6 +2123,14 @@ export function createWorkflowBoardService(opts = {}) {
       .filter(card => textOrNull(card.parentCardId ?? card.parent_card_id) === id);
   }
 
+  function descendantCardsOf(rootId) {
+    let id = textOrNull(rootId);
+    if (!id) return [];
+    return workCards().filter(card => card.id !== id
+      && (textOrNull(card.parentCardId ?? card.parent_card_id) === id
+        || textOrNull(card.metadata?.rootCardId) === id));
+  }
+
   function decompositionCloseColumnIdForParent(board, card) {
     if (!normalizeWorkflowBoardAutomation(board.automation).decompositionClosesParent) return null;
     if (childCardsForParent(card.id).length === 0) return null;
@@ -11165,6 +11173,7 @@ export function createWorkflowBoardService(opts = {}) {
   let api = {
     ensureBoard,
     getCard,
+    descendantCardsOf,
     createOrUpdateCard,
     getBoardProjection,
     getBoardProjectionWithRuntime,

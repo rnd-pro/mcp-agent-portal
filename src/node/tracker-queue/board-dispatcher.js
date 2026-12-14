@@ -288,7 +288,14 @@ export function createBoardDispatcher(options) {
       let board = service.ensureBoard(card.boardId);
       let column = board.columns?.find(item => item.id === card.columnId);
       if (column?.automation?.action !== 'close') return progressReport(card, column);
-      let failed = column.automation.closeKind === 'rejected';
+      let closeKinds = new Map(board.columns
+        .filter(item => item.automation?.action === 'close')
+        .map(item => [item.id, item.automation.closeKind]));
+      let descendants = service.descendantCardsOf(card.id);
+      // An open descendant outranks a rejected one: the delegated work is still running.
+      if (descendants.some(child => !closeKinds.has(child.columnId))) return progressReport(card, column);
+      let rejectedChild = descendants.find(child => closeKinds.get(child.columnId) === 'rejected');
+      let failed = column.automation.closeKind === 'rejected' || Boolean(rejectedChild);
       let detail = card.metadata?.escalation?.lastEscalation?.detail;
       let publication = card.metadata?.publication;
       let published = publication?.commit
@@ -302,7 +309,9 @@ export function createBoardDispatcher(options) {
         state: failed ? 'failed' : 'done',
         revision: card.metadata?.tracker?.revision ?? null,
         output: `Board ${board.id}, card ${card.id} (${column.title ?? column.id})${published}${answerChatId ? `; answer in chat ${answerChatId}` : ''}`,
-        ...(failed && detail ? { notification: `Failed: ${detail}` } : {}),
+        ...(failed && (detail || rejectedChild) ? {
+          notification: `Failed: ${detail ?? `delegated card ${rejectedChild.id} was rejected`}`,
+        } : {}),
       };
     },
   };
