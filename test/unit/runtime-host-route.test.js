@@ -12,6 +12,7 @@ import { SlotLedger } from '../../packages/agent-pool-mcp/src/runner/slot-ledger
 import { injectedSignals } from '../../packages/agent-pool-mcp/src/operations/host-signals.js';
 import { OperationLedger } from '../../packages/agent-pool-mcp/src/operations/operation-ledger.js';
 import { resolveHostResourcesPolicy, resolveVector } from '../../packages/agent-pool-mcp/src/operations/profiles.js';
+import { sandboxBackend } from '../../packages/agent-pool-mcp/src/isolation/sandbox/sandbox-backend.js';
 
 const SIGNALS = injectedSignals({
   cpuCount: 14,
@@ -139,7 +140,9 @@ describe('GET /api/runtime/host', () => {
     let entry = body.history.find(item => item.leaseId === crashed.lease.leaseId);
     assert.equal(entry.exitReason, 'abandoned_granted');
     assert.equal(entry.lost.reason, 'holder process gone');
-    assert.equal(body.modes.sandbox.available, false);
+    let probe = sandboxBackend().probe();
+    assert.equal(body.modes.sandbox.available, probe.ok, 'Sandbox follows the host probe of the OS sandbox backend');
+    if (!probe.ok) assert.match(body.modes.sandbox.reason, /refused before launch/);
   });
 
   it('marks a Portal running as an isolated run as a synthetic environment', () => {

@@ -36,8 +36,48 @@ describe('operation profiles in the resource editor', () => {
       assert.deepEqual(data.effective[name], {
         ...data.builtIn[name],
         exclusive: [...data.builtIn[name].exclusive],
+        sandbox: data.effective[name].sandbox,
       });
+      assert.equal(data.effective[name].sandbox.network, 'offline', 'a Sandbox run is offline unless its profile says otherwise');
     }
+    assert.equal(typeof data.sandbox.ok, 'boolean', 'the editor sees whether the host can provide Sandbox');
+  });
+
+  it('saves a Sandbox policy and refuses one that would widen it', () => {
+    let saved = saveHostProfiles({
+      baseRevision: readHostProfiles().revision,
+      profiles: {
+        'cli-e2e': {
+          isolation: 'sandbox',
+          sandbox: {
+            network: 'local',
+            readPaths: ['/fixture/project'],
+            writePaths: ['work'],
+            mcp: 'run-local',
+            secrets: 'explicit',
+            lifetimeMs: 600_000,
+          },
+        },
+      },
+    });
+    assert.equal(saved.ok, true);
+    let policy = readHostProfiles().effective['cli-e2e'].sandbox;
+    assert.equal(policy.network, 'local');
+    assert.deepEqual(policy.writePaths, ['work']);
+    assert.equal(policy.lifetimeMs, 600_000);
+    let invalid = saveHostProfiles({
+      profiles: {
+        'cli-e2e': {
+          sandbox: {
+            network: 'internet',
+            readPaths: ['relative/path'],
+            writePaths: ['../escape'],
+          },
+        },
+      },
+    });
+    assert.equal(invalid.status, 400);
+    assert.equal(invalid.errors.length, 3);
   });
 
   it('saves, reloads and applies a profile to the next operation', () => {

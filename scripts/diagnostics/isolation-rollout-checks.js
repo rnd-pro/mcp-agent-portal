@@ -5,6 +5,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
+import { unavailableBackend } from '../../packages/agent-pool-mcp/src/isolation/sandbox/sandbox-backend.js';
 import { injectedSignals } from '../../packages/agent-pool-mcp/src/operations/host-signals.js';
 import { OperationLedger } from '../../packages/agent-pool-mcp/src/operations/operation-ledger.js';
 import { readHistory } from '../../packages/agent-pool-mcp/src/operations/operation-records.js';
@@ -55,9 +56,12 @@ export function isolationRolloutChecks(work, url, repo) {
       stdio: /** @type {'ignore'} */ ('ignore'),
       operations,
     };
-    let sandbox = await runOperation({ ...base, profile: 'cli-e2e', label: 'real CLI end-to-end' });
+    // A host without an OS sandbox backend: Sandbox runs are refused, never downgraded (the backend itself is
+    // reviewed by macos-sandbox-demo.js).
+    let noBackend = unavailableBackend('platform-unsupported', 'No OS sandbox backend on this host.');
+    let sandbox = await runOperation({ ...base, profile: 'cli-e2e', label: 'real CLI end-to-end', sandboxBackend: noBackend });
     let sandboxStarted = fs.existsSync(marker);
-    let risky = await runOperation({ ...base, profile: 'build', isolation: { risky: true } });
+    let risky = await runOperation({ ...base, profile: 'build', isolation: { risky: true }, sandboxBackend: noBackend });
     let riskyStarted = fs.existsSync(marker);
     let test = await runOperation({ ...base, profile: 'light-test', env: { PATH: process.env.PATH, HOME: plainHome } });
     let seen = JSON.parse(fs.readFileSync(marker, 'utf8'));

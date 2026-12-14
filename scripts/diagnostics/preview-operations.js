@@ -1,11 +1,13 @@
 // Operations of the isolation rollout preview (isolation-rollout-preview.js), all harmless sleepers under the
-// host queue of the preview's isolated ledger: a finished test, refused Sandbox and risky runs, running
-// Standard and Isolated leases, a waiter behind an exclusive key, a retryable operation with a stable key and
-// its suppressed duplicate, a retry without a key, and a holder that crashes while its tree still runs.
+// host queue of the preview's isolated ledger: a finished test, Sandbox and risky runs that this host's OS
+// sandbox probe admits (short, under the sandbox) or refuses before launch, running Standard and Isolated
+// leases, a waiter behind an exclusive key, a retryable operation with a stable key and its suppressed
+// duplicate, a retry without a key, and a holder that crashes while its tree still runs.
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const OPERATION_CLI = fileURLToPath(new URL('../../packages/agent-pool-mcp/src/operations/cli.js', import.meta.url));
+const SHORT_MS = 200;
 const LONG_MS = 30 * 60_000;
 const ORPHAN_MS = 90_000;
 
@@ -66,19 +68,19 @@ export async function seedOperations({ runOperation, operations, home, say }) {
   });
 
   await operation({
-    argv: sleeper(200),
+    argv: sleeper(SHORT_MS),
     profile: 'light-test',
     label: 'unit tests (fixture)',
     taskId: 'T-preview-done',
   });
   await operation({
-    argv: sleeper(LONG_MS),
+    argv: sleeper(SHORT_MS),
     profile: 'cli-e2e',
     label: 'real CLI end-to-end (fixture)',
     taskId: 'T-preview-sandbox',
   });
   await operation({
-    argv: sleeper(LONG_MS),
+    argv: sleeper(SHORT_MS),
     profile: 'heavy-test',
     isolation: {
       risky: true,
