@@ -1,6 +1,7 @@
 import { Symbiote } from '@symbiotejs/symbiote';
 import 'symbiote-ui/display/code-block';
 import 'symbiote-ui/ui/display';
+import 'symbiote-ui/ui/layout';
 import { openChat } from '../../common/open-chat.js';
 import { tPortal } from '../../common/localization.js';
 import { agentCatalogSnapshot } from '../../services/agent-catalog.js';
@@ -110,17 +111,9 @@ export class WorkflowCardInspector extends Symbiote {
     this.ref.lblTokens.textContent = tPortal('inspector.tokens');
     this.ref.lblStatus.title = tPortal('inspector.statusTitle');
     this.ref.lblTokens.title = tPortal('inspector.tokensTitle');
-    this.ref.lblAudit.textContent = tPortal('inspector.audit');
-    this.ref.lblRuns.textContent = tPortal('inspector.runs');
-    this.ref.lblHistory.textContent = tPortal('inspector.history');
-    this.ref.lblBody.textContent = tPortal('inspector.details');
-    this.ref.lblExecution.textContent = tPortal('inspector.execution');
-    this.ref.lblReview.textContent = tPortal('review.card.label');
-    this.ref.lblControls.textContent = tPortal('controls.title');
     this._controls = createInspectorControls(this.ref.controlsHost);
     this.ref.empty.textContent = tPortal('inspector.empty');
     this.ref.chatBtn.textContent = tPortal('inspector.openChat');
-    this.ref.lblDecision.textContent = tPortal('inspector.decision');
     this.ref.decisionSendBtn.textContent = tPortal('inspector.decisionSend');
     this.ref.decisionText.placeholder = tPortal('inspector.decisionPlaceholder');
 
@@ -176,7 +169,7 @@ export class WorkflowCardInspector extends Symbiote {
       this._renderedCardId = '';
       this._selectedBoard = null;
       this._sig = null;
-      this.ref.title.textContent = tPortal('text.cardInspector');
+      this.ref.header.setAttribute('heading', tPortal('text.cardInspector'));
       this.ref.statusBadge.hidden = true;
       this.ref.resolutionBadge.hidden = true;
       this.ref.decisionSection.hidden = true;
@@ -197,7 +190,7 @@ export class WorkflowCardInspector extends Symbiote {
     this.ref.content.hidden = false;
 
     let run = latestRun(card);
-    this.ref.title.textContent = text(card.title, tPortal('text.cardInspector'));
+    this.ref.header.setAttribute('heading', text(card.title, tPortal('text.cardInspector')));
 
     let status = effectiveStatus(card);
     let active = isCardActive(card);
@@ -230,7 +223,6 @@ export class WorkflowCardInspector extends Symbiote {
 
     this.ref.mStatus.textContent = formatStatusLabel(status) || laneTitle(card, board) || '—';
     this.ref.mStatus.dataset.kind = statusKind(status);
-    this.ref.title.title = text(card.title);
     this.ref.mDuration.textContent = formatDuration(run) || '—';
     this.ref.mTokens.textContent = formatTokens(run?.tokens) || '—';
 

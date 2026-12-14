@@ -16,15 +16,19 @@ pg-workflow-board .wb-shell {
   font-family: var(--sn-font);
 }
 
+/* The board's pane header: one row takes the pane header block size and look; the strip wraps on narrow panes,
+   so it keeps a minimum instead of a fixed block size and no block padding. */
 pg-workflow-board .wb-controls {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
-  min-height: 42px;
-  padding: 8px 12px;
-  border-block-end: 1px solid var(--sn-layout-border);
+  gap: var(--sn-header-pane-gap);
+  box-sizing: border-box;
+  min-height: var(--sn-header-pane-min-height);
+  padding: 0 var(--sn-step-5);
+  border-block-end: 1px solid var(--sn-sys-outline);
+  background: var(--sn-header-pane-bg);
   flex-shrink: 0;
 }
 
@@ -516,6 +520,7 @@ pg-workflow-board [hidden] {
   pg-workflow-board .wb-controls {
     align-items: flex-start;
     flex-direction: column;
+    padding-block: var(--sn-step-3);
   }
 
   pg-workflow-board .wb-control-meta {

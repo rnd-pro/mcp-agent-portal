@@ -173,7 +173,7 @@ describe('workflow card presentation helpers', () => {
       ],
     };
     renderInspectorAudit(ref, card, null);
-    assert.equal(ref.lblAudit.textContent, 'Run result');
+    assert.equal(ref.lblAudit.attributes.heading, 'Run result');
     assert.equal(ref.auditBadge.textContent, '✗ Run failed, no audit ran');
     assert.equal(ref.auditBy.hidden, true);
 
@@ -240,6 +240,10 @@ function auditRefs() {
       textContent: '',
       hidden: false,
       dataset: {},
+      attributes: {},
+      setAttribute(attr, value) {
+        this.attributes[attr] = String(value);
+      },
     },
   ]));
 }

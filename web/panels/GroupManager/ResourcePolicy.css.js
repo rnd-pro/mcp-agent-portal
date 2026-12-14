@@ -9,14 +9,15 @@ pg-resource-policy {
     display: none;
   }
 
+  /* A strip of labelled form fields, not a titled header: it keeps its own block size and takes the pane look. */
   .rp-toolbar {
     display: flex;
     flex-wrap: wrap;
     align-items: flex-end;
-    gap: var(--sn-space-sm);
+    gap: var(--sn-header-pane-gap);
     padding: var(--sn-space-sm) var(--sn-space-md);
     border-bottom: 1px solid var(--sn-sys-outline);
-    background: var(--sn-sys-surface);
+    background: var(--sn-header-pane-bg);
   }
 
   .rp-status {
@@ -122,9 +123,10 @@ pg-resource-policy {
 
   .rp-head {
     padding-bottom: var(--sn-space-xs);
-    font-size: 10px;
-    text-transform: uppercase;
-    color: var(--sn-sys-on-surface-dim);
+    color: var(--sn-header-section-title-color);
+    font-size: var(--sn-header-section-title-size);
+    font-weight: var(--sn-header-section-title-weight);
+    text-transform: var(--sn-header-section-title-transform);
   }
 
   .rp-rows {

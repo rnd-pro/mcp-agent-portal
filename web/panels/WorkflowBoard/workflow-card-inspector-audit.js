@@ -62,7 +62,7 @@ function showText(element, value) {
 function renderAwaitedDecision(ref, card) {
   let escalation = escalationState(card);
   ref.auditSection.hidden = false;
-  ref.lblAudit.textContent = tPortal('inspector.decision');
+  ref.lblAudit.setAttribute('heading', tPortal('inspector.decision'));
   ref.auditBadge.textContent = tPortal('inspector.decisionWaiting');
   ref.auditBadge.dataset.kind = 'warning';
   ref.auditBy.hidden = true;
@@ -102,7 +102,7 @@ export function renderInspectorAudit(ref, card, board) {
     return;
   }
   ref.auditSection.hidden = false;
-  ref.lblAudit.textContent = tPortal(runFailed ? 'inspector.runResult' : 'inspector.audit');
+  ref.lblAudit.setAttribute('heading', tPortal(runFailed ? 'inspector.runResult' : 'inspector.audit'));
 
   let verdict = passed ? ['inspector.auditPassed', 'status']
     : runFailed ? ['inspector.runFailedVerdict', 'error']

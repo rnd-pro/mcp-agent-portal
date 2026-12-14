@@ -10,10 +10,6 @@ pg-git-changes {
   sn-list-detail-shell {
     height: 100%;
     --sn-list-detail-sidebar-width: minmax(240px, 32%);
-
-    .sn-list-detail-main {
-      --sn-list-detail-title-transform: none;
-    }
   }
 
   sn-source-diff[hidden],
