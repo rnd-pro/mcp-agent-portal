@@ -242,6 +242,16 @@ describe('portal localization bootstrap', () => {
     assert.deepEqual(Object.keys(PORTAL_LOCALE_MESSAGES.es).sort(), englishKeys);
   });
 
+  it('translates the runtime dev plane label', () => {
+    let english = PORTAL_LOCALE_MESSAGES.en['portal.text.devPlane'];
+    for (let locale of [
+      'ru',
+      'es',
+    ]) {
+      assert.notEqual(PORTAL_LOCALE_MESSAGES[locale]['portal.text.devPlane'], english, locale);
+    }
+  });
+
   it('loads localization before symbiote UI and exposes the locale import map', () => {
     let app = fs.readFileSync(path.join(ROOT, 'web/app.js'), 'utf8');
     let index = fs.readFileSync(path.join(ROOT, 'web/index.html'), 'utf8');
