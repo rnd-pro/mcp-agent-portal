@@ -1,7 +1,7 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { validateProjectGraphMetadata } from 'symbiote-ui/graph';
-import { resolveProjectDir } from '../../git-working-changes.js';
+import { resolveProjectDir } from '../project-containment.js';
 import { WORKTREE, readRangeChanges, resolveCommit } from '../../review/git-review-range.js';
 import { getStateGraph } from '../../state-graph.js';
 import { json, parseBody } from './http.js';

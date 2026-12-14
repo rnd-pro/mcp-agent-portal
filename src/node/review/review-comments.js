@@ -5,9 +5,9 @@ import {
   readRangeChanges,
   readWorkingText,
 } from './git-review-range.js';
-import { anchorExcerpt, reanchorComment } from './review-anchors.js';
+import { anchorExcerpt, reanchorComment, reanchorWorkingComment } from './review-anchors.js';
 import { entryDir } from './review-entries.js';
-import { currentRound, makeReviewId, reviewError } from './review-store.js';
+import { WORKTREE_ENTRY, currentRound, makeReviewId, reviewError } from './review-store.js';
 
 // Anchored comments of a review set: added on one side of a file's diff with the anchored text and its context,
 // resolved only by the owner, and re-anchored when a head moves (section 7 "Re-anchoring").
@@ -73,6 +73,51 @@ export async function reanchorComments({ comments, previous, next, projectDir })
     }));
   }
   return result;
+}
+
+/**
+ * @param {object} comment
+ * @returns {boolean} whether the comment follows the content of an uncommitted file
+ */
+export function followsWorkingTree(comment) {
+  return comment.entryId === WORKTREE_ENTRY && comment.state === 'open' && comment.side === 'modified';
+}
+
+/**
+ * The comments after the uncommitted files of the checkout changed: an open comment on a working-tree file follows its
+ * excerpt when the file's content changed, becomes outdated when its lines changed, or orphaned when the file (or every
+ * uncommitted change) is gone. Commit ranges are left to `reanchorComments`.
+ * @param {object} input
+ * @param {Array<object>} input.comments
+ * @param {object|null} input.entry the working-tree entry as it is now, null for a clean checkout
+ * @param {string} input.projectDir
+ * @returns {Promise<{ comments: Array<object>, changed: boolean }>}
+ */
+export async function reanchorWorktreeComments({ comments, entry, projectDir }) {
+  let { changes } = entry ? await readRangeChanges(projectDir, entry.base, WORKTREE) : { changes: [] };
+  let changed = false;
+  let result = [];
+  for (let comment of comments) {
+    if (!followsWorkingTree(comment)) {
+      result.push(comment);
+      continue;
+    }
+    let change = changes.find((item) => item.path === comment.path || item.oldPath === comment.path);
+    let present = Boolean(change) && change.status !== 'deleted';
+    let blob = change?.newBlob ?? null;
+    let next = reanchorWorkingComment(comment, {
+      present,
+      blob,
+      path: change?.path ?? comment.path,
+      text: present && blob !== comment.blob ? await readWorkingText(projectDir, change.path) : null,
+    });
+    if (JSON.stringify(next) !== JSON.stringify(comment)) changed = true;
+    result.push(next);
+  }
+  return {
+    comments: result,
+    changed,
+  };
 }
 
 /**

@@ -1,10 +1,15 @@
-import { resolveProjectDir } from '../git-working-changes.js';
+import { resolveProjectDir } from '../server/project-containment.js';
 import {
   readRangeChanges,
   readRangeFileDiff,
   resolveCommit,
 } from './git-review-range.js';
-import { createCommentOperations, reanchorComments } from './review-comments.js';
+import {
+  createCommentOperations,
+  followsWorkingTree,
+  reanchorComments,
+  reanchorWorktreeComments,
+} from './review-comments.js';
 import {
   buildEntries,
   commitFileChange,
@@ -168,10 +173,31 @@ export function createReviewService({ stateGraph, projectRoot, board, publisher,
   }
 
   /**
+   * Comments on uncommitted files follow those files as they are now. The working tree changes without any request,
+   * so this runs before every read that shows or sends comments; a set without such comments reads nothing.
+   * @param {string} id
+   */
+  function followWorkingTree(id) {
+    if (!load(id).comments.some(followsWorkingTree)) return Promise.resolve();
+    return store.exclusive(id, async () => {
+      let set = load(id);
+      let projectDir = projectDirOf(set);
+      let result = await reanchorWorktreeComments({
+        comments: set.comments,
+        entry: await readWorktreeEntry(projectDir, ''),
+        projectDir,
+      });
+      if (!result.changed) return;
+      set.comments = result.comments;
+      store.save(set);
+    });
+  }
+
+  /**
    * The full review state of a set: entries with their files, progress, comments and rounds.
    * @param {string} id
    */
-  async function describe(id) {
+  async function describeSet(id) {
     let set = load(id);
     let { projectDir, entries } = await entriesOf(set);
     let since = previousRound(set)?.heads ?? {};
@@ -206,6 +232,7 @@ export function createReviewService({ stateGraph, projectRoot, board, publisher,
    * @param {{ entry: string, path: string, commit?: string|null }} input
    */
   async function readDiff(id, { entry: entryId, path: filePath, commit }) {
+    await followWorkingTree(id);
     let set = load(id);
     let { entry, dir } = await entryOf(set, entryId);
     let base = entry.base;
@@ -316,11 +343,25 @@ export function createReviewService({ stateGraph, projectRoot, board, publisher,
     });
   }
 
+  let rounds = createRoundOperations({
+    stateGraph,
+    store,
+    load,
+    describe: describeSet,
+    cardOf,
+    board,
+    publisher,
+    now,
+  });
+
   return {
     openForCard,
     createManual,
     listSets,
-    describe,
+    describe: async (id) => {
+      await followWorkingTree(id);
+      return describeSet(id);
+    },
     readDiff,
     setCommitIncluded,
     setHead,
@@ -332,16 +373,15 @@ export function createReviewService({ stateGraph, projectRoot, board, publisher,
       changeOf,
       now,
     }),
-    ...createRoundOperations({
-      stateGraph,
-      store,
-      load,
-      describe,
-      cardOf,
-      board,
-      publisher,
-      now,
-    }),
+    ...rounds,
+    previewRound: async (id, input) => {
+      await followWorkingTree(id);
+      return rounds.previewRound(id, input);
+    },
+    submitRound: async (id, input, context) => {
+      await followWorkingTree(id);
+      return rounds.submitRound(id, input, context);
+    },
   };
 }
 

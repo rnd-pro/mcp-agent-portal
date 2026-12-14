@@ -1,5 +1,5 @@
 import { Symbiote } from '@symbiotejs/symbiote';
-import { buildHash } from 'symbiote-ui/layout';
+import { buildHash, parseQuery } from 'symbiote-ui/layout';
 import { parseGitDiffPatch } from 'symbiote-ui/ui/display';
 import 'symbiote-ui/ui/control';
 import 'symbiote-ui/ui/list';
@@ -10,11 +10,14 @@ import {
   commentAnchorText,
   commentRows,
   entryViews,
+  isReviewRoute,
   latestPublication,
   navigationKeys,
   progressOf,
   publicationText,
+  readReviewSelection,
   reviewFileKey,
+  reviewSelectionParams,
   shortSha,
   stepChange,
   stepKey,
@@ -26,6 +29,16 @@ import './ReviewComments.js';
 import './ReviewSubmit.js';
 
 const CHANGES_SECTION = 'changes';
+
+// The address as it is now: a file selection replaces it without a hashchange, so the router context can lag behind.
+function readHashRoute() {
+  let [path, query = ''] = location.hash.replace(/^#/, '').split('?');
+  return {
+    path,
+    panel: path.split('/')[0],
+    query: parseQuery(query),
+  };
+}
 
 /**
  * @typedef {object} ReviewTarget
@@ -82,6 +95,7 @@ export class ReviewSet extends Symbiote {
     onNextChange: () => this.#stepChange(1),
     onViewChoice: (event) => {
       this.#commit = /** @type {HTMLElement} */ (event.currentTarget).getAttribute('data-commit') || '';
+      this.#writeSelectionToRoute();
       this.#loadDiff();
     },
   };
@@ -132,15 +146,20 @@ export class ReviewSet extends Symbiote {
   }
 
   /**
-   * Opens the review set of the address: by its id, or the card's own set (created on first use).
+   * Opens the review set of the address: by its id, or the card's own set (created on first use), and the file the
+   * address names, so a reload or Back returns to it.
    * @param {ReviewTarget} target
    */
   async open(target) {
     let same = this.#target && this.#target.setId === target.setId && this.#target.cardId === target.cardId;
     this.#target = target;
-    if (same && this.#setId) return this.refresh();
+    if (same && this.#setId) {
+      await this.refresh();
+      return this.#selectFromRoute();
+    }
     this.#setId = '';
     this.#listing = null;
+    this.#files = new Map();
     this.#selectedKey = '';
     this.$.loaded = false;
     this.$.hasSelection = false;
@@ -148,6 +167,7 @@ export class ReviewSet extends Symbiote {
     try {
       this.#setId = target.setId || (await reviewClient.openForCard(target.cardId)).id;
       await this.refresh();
+      await this.#selectFromRoute();
     } catch (error) {
       this.#setBusy(false, tPortal('review.openFailed', {
         message: error.message,
@@ -167,9 +187,10 @@ export class ReviewSet extends Symbiote {
       this.#render();
       if (this.#files.has(this.#selectedKey)) {
         this.#showFileState();
-      } else {
+      } else if (this.#selectedKey) {
         this.#selectedKey = '';
         this.$.hasSelection = false;
+        this.#writeSelectionToRoute();
       }
     } catch (error) {
       if (loadId !== this.#loadId) return;
@@ -243,17 +264,44 @@ export class ReviewSet extends Symbiote {
 
   /**
    * @param {string} key
+   * @param {{ commit?: string }} [options] a per-commit view of the file; by default a new file shows its range
    */
-  async selectFile(key) {
+  async selectFile(key, { commit } = {}) {
     if (!this.#files.has(key)) return;
-    if (key !== this.#selectedKey) {
+    let nextCommit = commit ?? (key === this.#selectedKey ? this.#commit : '');
+    if (key !== this.#selectedKey || nextCommit !== this.#commit) {
+      if (key !== this.#selectedKey) this.ref.comments.closeComposer();
       this.#selectedKey = key;
-      this.#commit = '';
-      this.ref.comments.closeComposer();
+      this.#commit = nextCommit;
       this.#render();
     }
+    this.#writeSelectionToRoute();
     this.#showFileState();
     await this.#loadDiff();
+  }
+
+  async #selectFromRoute() {
+    let route = readHashRoute();
+    let selection = isReviewRoute(route, this.#target) ? readReviewSelection(route.query) : null;
+    if (!selection || !this.#files.has(selection.key)) return;
+    if (selection.key === this.#selectedKey && selection.commit === this.#commit) return;
+    await this.selectFile(selection.key, selection);
+  }
+
+  // The selection replaces the address without a hashchange, as a selected working change does.
+  #writeSelectionToRoute() {
+    let route = readHashRoute();
+    if (!isReviewRoute(route, this.#target)) return;
+    let selected = this.#files.get(this.#selectedKey);
+    let params = {
+      ...route.query,
+      ...reviewSelectionParams(selected ? {
+        entryId: selected.entry.id,
+        path: selected.file.path,
+        commit: this.#commit,
+      } : null),
+    };
+    history.replaceState(null, '', `#${buildHash(route.path, '', params)}`);
   }
 
   // The parts of the detail that come from the set itself: title, Viewed, the per-commit choice and the comments.

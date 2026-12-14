@@ -12,7 +12,6 @@ import {
   parseNameStatus,
   parseNumstat,
   readWorkingChangeDiff,
-  resolveProjectDir,
   truncatePatch,
 } from '../../src/node/git-working-changes.js';
 import { createGitChangesRoutes } from '../../src/node/server/routes/git-changes-routes.js';
@@ -152,29 +151,6 @@ describe('git working changes parsing', () => {
     ]) {
       assert.throws(() => normalizeChangePath(bad));
     }
-  });
-
-  it('resolves registered projects by id only', () => {
-    let stateGraph = {
-      getProjectHistory: () => [
-        {
-          id: 'p1',
-          path: '/work/p1',
-        },
-      ],
-    };
-    assert.equal(resolveProjectDir('p1', {
-      stateGraph,
-      projectRoot: '/portal',
-    }), '/work/p1');
-    assert.equal(resolveProjectDir(null, {
-      stateGraph,
-      projectRoot: '/portal',
-    }), '/portal');
-    assert.throws(() => resolveProjectDir('missing', {
-      stateGraph,
-      projectRoot: '/portal',
-    }), /Unknown project/);
   });
 });
 

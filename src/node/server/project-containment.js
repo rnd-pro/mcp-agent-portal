@@ -71,8 +71,22 @@ export function portalContainmentContext(ctx) {
 }
 
 /**
+ * @typedef {object} ProjectRootsContext
+ * @property {{ getProjectHistory?: () => Array<{ id?: string, path?: string }> }} [stateGraph] the project registry
+ * @property {string} projectRoot the Portal's start-up root
+ */
+
+/**
+ * @param {unknown} root
+ * @returns {string|null} the normalised root, or null for a value that is not an absolute path
+ */
+function projectRootOf(root) {
+  return typeof root === 'string' && path.isAbsolute(root) ? path.resolve(root) : null;
+}
+
+/**
  * Registered project roots: the start-up root and every project in the registry.
- * @param {{ stateGraph?: { getProjectHistory?: () => Array<{ path?: string }> }, projectRoot: string }} context
+ * @param {ProjectRootsContext} context
  * @returns {string[]}
  */
 export function knownProjectRoots({ stateGraph, projectRoot }) {
@@ -80,8 +94,24 @@ export function knownProjectRoots({ stateGraph, projectRoot }) {
   let roots = [
     projectRoot,
     ...registered.map((project) => project.path),
-  ].filter((root) => typeof root === 'string' && path.isAbsolute(root));
-  return [...new Set(roots.map((root) => path.resolve(root)))];
+  ].map(projectRootOf).filter(Boolean);
+  return [...new Set(roots)];
+}
+
+/**
+ * The folder of a Portal project: a registered project's root, or the start-up root when no projectId is given.
+ * Clients pass project IDs, never folder paths. A registered project resolves only to a root that
+ * `knownProjectRoots` lists; an entry without an absolute path counts as unknown.
+ * @param {unknown} projectId
+ * @param {ProjectRootsContext} context
+ * @returns {string}
+ */
+export function resolveProjectDir(projectId, { stateGraph, projectRoot }) {
+  if (!projectId) return projectRoot;
+  let project = stateGraph?.getProjectHistory?.().find((item) => item.id === projectId);
+  let root = projectRootOf(project?.path);
+  if (!root) throw new Error(`Unknown project: ${projectId}`);
+  return root;
 }
 
 /**

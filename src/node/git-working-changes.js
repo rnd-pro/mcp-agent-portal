@@ -400,16 +400,5 @@ export async function readWorkingChangeDiff(projectDir, request) {
   };
 }
 
-/**
- * Resolve the folder of a portal project: a registered project's path, or the portal project root when no
- * projectId is given. Clients pass project IDs, never folder paths.
- * @param {unknown} projectId
- * @param {{ stateGraph: { getProjectHistory: () => Array<{ id: string, path?: string }> }, projectRoot: string }} context
- * @returns {string}
- */
-export function resolveProjectDir(projectId, { stateGraph, projectRoot }) {
-  if (!projectId) return projectRoot;
-  let project = stateGraph.getProjectHistory().find((item) => item.id === projectId);
-  if (!project?.path) throw new Error(`Unknown project: ${projectId}`);
-  return project.path;
-}
+// The project lookup lives with the containment rules; re-exported for callers that still import it from here.
+export { resolveProjectDir } from './server/project-containment.js';
