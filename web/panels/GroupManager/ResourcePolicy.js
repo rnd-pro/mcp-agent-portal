@@ -203,9 +203,7 @@ export class ResourcePolicy extends Symbiote {
     let roles = roleRows(modelRouting, this._effective, layer);
     this.set$({
       isGlobal,
-      layerNote: isGlobal
-        ? 'Global layer: every project inherits these values unless its own layer sets them. An empty field shows the built-in default.'
-        : 'Project layer: an empty field inherits the value shown in it from the global layer; a value set here applies to this project only. The routes table marks the values this layer sets.',
+      layerNote: tPortal(isGlobal ? 'policyView.globalNote' : 'policyView.projectNote'),
       providerRows: catalog.providers.map(id => ({
         id,
         enabled: enabled.has(id),
@@ -218,11 +216,12 @@ export class ResourcePolicy extends Symbiote {
       })),
     });
     let fields = layerFields(modelRouting, this._effective, layer);
-    fillSelect(this.ref.maxTier, catalog.tiers.filter(tier => tier !== 'premium'), fields.maxTier, `inherit (${fields.maxTierPlaceholder})`);
-    fillSelect(this.ref.approvalMode, catalog.approvalModes, fields.approvalMode, `inherit (${fields.approvalModePlaceholder})`);
-    fillSelect(this.ref.onMismatch, catalog.observedModelActions, fields.onMismatch, `inherit (${fields.onMismatchPlaceholder})`);
-    fillSelect(this.ref.defaultProvider, [...enabled], this._draft.providers?.default ?? '', `inherit (${this._providers?.default ?? '-'})`);
-    fillSelect(this.ref.projectProvider, [...enabled], fields.provider, 'inherit (global default)');
+    let inherit = value => tPortal('policyView.inherit', { value });
+    fillSelect(this.ref.maxTier, catalog.tiers.filter(tier => tier !== 'premium'), fields.maxTier, inherit(fields.maxTierPlaceholder));
+    fillSelect(this.ref.approvalMode, catalog.approvalModes, fields.approvalMode, inherit(fields.approvalModePlaceholder));
+    fillSelect(this.ref.onMismatch, catalog.observedModelActions, fields.onMismatch, inherit(fields.onMismatchPlaceholder));
+    fillSelect(this.ref.defaultProvider, [...enabled], this._draft.providers?.default ?? '', inherit(this._providers?.default ?? '-'));
+    fillSelect(this.ref.projectProvider, [...enabled], fields.provider, tPortal('policyView.inheritGlobalDefault'));
     this.ref.softSeconds.value = fields.softSeconds;
     this.ref.softSeconds.placeholder = fields.softPlaceholder;
     this.ref.hardSeconds.value = fields.hardSeconds;
@@ -238,7 +237,7 @@ export class ResourcePolicy extends Symbiote {
     }
     let claudeAuth = this._effective.auth?.claude;
     this.$.authText = claudeAuth
-      ? `Claude Code: ${claudeAuth.mode} login only; paid overage ${claudeAuth.allowOverage ? 'allowed' : 'refused'}. API key or paid-credit runs are stopped and refused.`
+      ? tPortal(claudeAuth.allowOverage ? 'policyView.authOverageAllowed' : 'policyView.authOverageRefused', { mode: claudeAuth.mode })
       : '';
   }
 
@@ -249,7 +248,7 @@ export class ResourcePolicy extends Symbiote {
   markDirty() {
     this._editRevision += 1;
     this.$.dirty = true;
-    this.setStatus('Unsaved changes', 'muted');
+    this.setStatus(tPortal('policyView.unsaved'), 'muted');
     this.schedulePreview();
   }
 
@@ -284,7 +283,7 @@ export class ResourcePolicy extends Symbiote {
     else enabled.delete(id);
     providers.enabled = this._catalog.providers.filter(provider => enabled.has(provider));
     if (providers.default && !enabled.has(providers.default)) providers.default = providers.enabled[0] ?? null;
-    fillSelect(this.ref.defaultProvider, providers.enabled, providers.default ?? '', 'inherit');
+    fillSelect(this.ref.defaultProvider, providers.enabled, providers.default ?? '', tPortal('policyView.inherit', { value: '-' }));
     this.markDirty();
   }
 
@@ -317,10 +316,10 @@ export class ResourcePolicy extends Symbiote {
       if (!ticket.isCurrent()) return;
       this._effective = data.policy;
       this.showPreview(data);
-      if (this._previewFailed) this.setStatus(this.$.dirty ? 'Unsaved changes' : '', 'muted');
+      if (this._previewFailed) this.setStatus(this.$.dirty ? tPortal('policyView.unsaved') : '', 'muted');
     } catch (error) {
       if (isAbortError(error) || !ticket.isCurrent()) return;
-      this.setStatus(`Preview failed: ${error.message}`, 'error');
+      this.setStatus(tPortal('policyView.previewFailed', { error: error.message }), 'error');
       this._previewFailed = true;
     }
   }
@@ -341,11 +340,15 @@ export class ResourcePolicy extends Symbiote {
     });
     for (let key of DELEGATION_INPUTS) {
       let effective = delegation.find(row => row.key === `delegation.${key}`)?.value;
-      this.ref[key].placeholder = effective === null || effective === undefined ? 'none' : String(effective);
+      this.ref[key].placeholder = effective === null || effective === undefined ? tPortal('policyView.none') : String(effective);
     }
     let subagents = preview.subagents;
     this.$.subagentText = subagents?.model
-      ? `Native sub-agents of a Claude Code run: ${subagents.model} (${subagents.tier}), at most ${subagents.maxConcurrent} at once.`
+      ? tPortal('policyView.subagents', {
+        model: subagents.model,
+        tier: subagents.tier,
+        count: subagents.maxConcurrent,
+      })
       : '';
   }
 
@@ -355,7 +358,7 @@ export class ResourcePolicy extends Symbiote {
     return this._saves.run(policyScope('save'), async () => {
       let revision = this._editRevision;
       this.$.saving = true;
-      this.setStatus('Saving...', 'muted');
+      this.setStatus(tPortal('policyView.saving'), 'muted');
       try {
         let saved = await postJson(ENDPOINT, {
           providers: this._draft.providers,
@@ -368,11 +371,10 @@ export class ResourcePolicy extends Symbiote {
         if (editedMeanwhile) {
           this.setStatus(tPortal('policy.savedWithLaterEdits'), 'muted');
         } else {
-          this.setStatus('Saved. The next eligible run uses this policy.', 'success');
+          this.setStatus(tPortal('policyView.saved'), 'success');
         }
       } catch (error) {
-        let hint = error.status === 409 ? ' Reload to see the current policy.' : '';
-        this.setStatus(`Not saved: ${error.message}${hint}`, 'error');
+        this.setStatus(tPortal(error.status === 409 ? 'policyView.notSavedConflict' : 'policyView.notSaved', { error: error.message }), 'error');
       } finally {
         this.$.saving = false;
       }

@@ -3,36 +3,33 @@ import { tPortal } from '../../common/localization.js';
 
 // Stage and Launch check are pinned on the left, so a narrow window scrolls only the detail columns under them and
 // nothing is covered before the table scrolls. Stage has a width because the next pinned column is offset by it.
+// The model column carries its tier, so the table stays one column narrower.
 export const PREVIEW_COLUMNS = [
   {
     key: 'stage',
-    label: 'Stage',
+    label: tPortal('policyView.column.stage'),
     pinned: 'left',
     width: 96,
   },
   {
     key: 'provider',
-    label: 'Provider',
+    label: tPortal('policyView.column.provider'),
   },
   {
     key: 'model',
-    label: 'Model',
-  },
-  {
-    key: 'tier',
-    label: 'Tier',
+    label: tPortal('policyView.column.modelTier'),
   },
   {
     key: 'ceiling',
-    label: 'Ceiling (tier / tools)',
+    label: tPortal('policyView.column.ceiling'),
   },
   {
     key: 'limits',
-    label: 'Soft / hard limit',
+    label: tPortal('policyView.column.limits'),
   },
   {
     key: 'sources',
-    label: 'Set by a layer below global',
+    label: tPortal('policyView.column.sources'),
   },
   {
     key: 'consultation',
@@ -40,7 +37,7 @@ export const PREVIEW_COLUMNS = [
   },
   {
     key: 'verdict',
-    label: 'Launch check',
+    label: tPortal('policyView.column.verdict'),
     pinned: 'left',
   },
 ];
@@ -48,45 +45,45 @@ export const PREVIEW_COLUMNS = [
 export const DELEGATION_COLUMNS = [
   {
     key: 'key',
-    label: 'Limit',
+    label: tPortal('policyView.column.limit'),
   },
   {
     key: 'value',
-    label: 'Value',
+    label: tPortal('policyView.column.value'),
   },
   {
     key: 'source',
-    label: 'Set by',
+    label: tPortal('policyView.column.setBy'),
   },
   {
     key: 'enforcement',
-    label: 'Enforcement',
+    label: tPortal('policyView.column.enforcement'),
   },
   {
     key: 'at',
-    label: 'Where',
+    label: tPortal('policyView.column.where'),
   },
 ];
 export const RUN_LIMIT_COLUMNS = [
   {
     key: 'path',
-    label: 'Launch path',
+    label: tPortal('policyView.column.launchPath'),
   },
   {
     key: 'stage',
-    label: 'Stage',
+    label: tPortal('policyView.column.stage'),
   },
   {
     key: 'limits',
-    label: 'Soft / hard limit',
+    label: tPortal('policyView.column.limits'),
   },
   {
     key: 'source',
-    label: 'Set by',
+    label: tPortal('policyView.column.setBy'),
   },
   {
     key: 'countsFrom',
-    label: 'Counts from',
+    label: tPortal('policyView.column.countsFrom'),
   },
 ];
 // The launch paths of the run limit table (run-limit-map.js) and when their limits start counting.

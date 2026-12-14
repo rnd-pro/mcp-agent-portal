@@ -4,13 +4,14 @@ pg-group-manager {
   display: block;
 }
 
-/* Each policy section shows its part of the policy editor; Capabilities has its own layer and Save. */
+/* Each policy section shows the parts of the policy editor that name it in data-section (ResourcePolicy.tpl.js);
+   Capabilities has its own layer and Save. */
 pg-group-manager {
-  &[data-section="routing"] .rp-body > :is(sn-card:has(.rp-role-head, .rp-model-head, .rp-providers), pg-host-profiles, pg-capability-policy),
-  &[data-section="models"] .rp-body > :not(.rp-note, sn-card:has(.rp-model-head, .rp-providers)),
-  &[data-section="roles"] .rp-body > :not(.rp-note, sn-card:has(.rp-role-head)),
-  &[data-section="capabilities"] :is(pg-resource-policy > .rp-toolbar, .rp-body > :not(pg-capability-policy)),
-  &[data-section="operations"] .rp-body > :not(.rp-note, pg-host-profiles) {
+  &[data-section="models"] pg-resource-policy [data-section]:not([data-section~="models"]),
+  &[data-section="routing"] pg-resource-policy [data-section]:not([data-section~="routing"]),
+  &[data-section="roles"] pg-resource-policy [data-section]:not([data-section~="roles"]),
+  &[data-section="capabilities"] pg-resource-policy [data-section]:not([data-section~="capabilities"]),
+  &[data-section="operations"] pg-resource-policy [data-section]:not([data-section~="operations"]) {
     display: none;
   }
 

@@ -23,7 +23,7 @@ pg-resource-policy {
   .rp-status {
     margin-left: auto;
     align-self: center;
-    font-size: 12px;
+    font-size: var(--sn-text-sm);
     color: var(--sn-sys-on-surface-dim);
 
     &[data-status="error"] {
@@ -66,7 +66,7 @@ pg-resource-policy {
     align-items: center;
     gap: var(--sn-space-md);
     margin-bottom: var(--sn-space-sm);
-    font-size: 12px;
+    font-size: var(--sn-text-sm);
 
     .rp-providers {
       margin-bottom: 0;
@@ -89,16 +89,20 @@ pg-resource-policy {
     display: flex;
     align-items: center;
     gap: var(--sn-space-xs);
-    font-size: 12px;
+    font-size: var(--sn-text-sm);
   }
 
+  /* Compact preview tables, also in the capability and host profile editors nested in this one. */
   sn-data-table {
     --sn-data-table-header-white-space: normal;
+    --sn-data-table-cell-padding: var(--sn-step-2) var(--sn-step-4);
+    --sn-data-table-cell-size: var(--sn-text-sm);
+    --sn-data-table-header-size: var(--sn-text-xs);
   }
 
   .rp-note {
     margin-top: var(--sn-space-sm);
-    font-size: 12px;
+    font-size: var(--sn-text-sm);
     color: var(--sn-sys-on-surface-dim);
   }
 
@@ -137,7 +141,7 @@ pg-resource-policy {
 
   .pr-label {
     font-family: var(--sn-font-mono);
-    font-size: 12px;
+    font-size: var(--sn-text-sm);
   }
 
   .pr-models {
@@ -157,10 +161,10 @@ pg-resource-policy {
       background: var(--sn-sys-surface-panel);
       color: var(--sn-sys-on-surface);
       border: 1px solid var(--sn-sys-outline);
-      border-radius: 6px;
+      border-radius: var(--sn-radius-md);
       font: inherit;
-      font-size: 12px;
-      padding: 4px 6px;
+      font-size: var(--sn-text-sm);
+      padding: var(--sn-step-2) var(--sn-step-3);
     }
   }
 

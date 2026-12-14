@@ -1,6 +1,6 @@
 {
   "totals": {
-    "geometry": 447,
+    "geometry": 438,
     "weights": 30,
     "uppercase": 9
   },
@@ -54,11 +54,6 @@
       "geometry": 50,
       "weights": 1,
       "uppercase": 2
-    },
-    "web/panels/GroupManager/ResourcePolicy.css.js": {
-      "geometry": 9,
-      "weights": 0,
-      "uppercase": 0
     },
     "web/panels/HealthPanel/HealthPanel.css.js": {
       "geometry": 4,

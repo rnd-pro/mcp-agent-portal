@@ -354,10 +354,7 @@ export function previewTableRows(rows, consultationText) {
       text: row.executor?.required?.length ? `${row.provider ?? '-'} (needs ${row.executor.required.join(', ')})` : row.provider ?? '-',
     },
     model: {
-      text: row.model ?? '-',
-    },
-    tier: {
-      text: row.tier ?? '-',
+      text: row.tier ? `${row.model ?? '-'} (${row.tier})` : row.model ?? '-',
     },
     ceiling: {
       text: `${row.maxTier ?? '-'} / ${row.approvalMode ?? '-'}${row.readOnly ? ' / read-only' : ''}`,
