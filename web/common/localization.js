@@ -10,6 +10,7 @@ import { REVIEW_LOCALE_MESSAGES } from './review-locales.js';
 import { NAVIGATION_LOCALE_MESSAGES } from './navigation-locales.js';
 import { CHROME_LOCALE_MESSAGES } from './chrome-locales.js';
 import { PANE_HEADER_LOCALE_MESSAGES } from './pane-header-locales.js';
+import { SHELL_STATUS_LOCALE_MESSAGES } from './shell-status-locales.js';
 
 export const PORTAL_LOCALE_STORAGE_KEY = 'agentPortal.localeMode';
 
@@ -29,6 +30,7 @@ const PORTAL_MESSAGES = Object.freeze(Object.fromEntries(Object.entries(PORTAL_L
     ...NAVIGATION_LOCALE_MESSAGES[locale],
     ...CHROME_LOCALE_MESSAGES[locale],
     ...PANE_HEADER_LOCALE_MESSAGES[locale],
+    ...SHELL_STATUS_LOCALE_MESSAGES[locale],
   },
 ])));
 const SKIP_TEXT_TAGS = new Set(['SCRIPT', 'STYLE', 'CODE', 'PRE', 'TEXTAREA']);
