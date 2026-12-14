@@ -10,11 +10,24 @@ pg-settings-panel {
     height: 100%;
     --sn-list-detail-border: transparent;
     --sn-list-detail-radius: 0;
+
+    /* The search takes the list header; the empty sidebar heading would share its width. */
+    .sn-list-detail-sidebar .sn-list-detail-heading {
+      display: none;
+    }
   }
 
   .stg-search {
     flex: 1;
     min-width: 0;
+    display: flex;
+    align-items: center;
+    gap: var(--sn-step-4);
+    --sn-field-margin-block-end: 0;
+
+    input {
+      flex: 1;
+    }
   }
 
   .stg-detail,

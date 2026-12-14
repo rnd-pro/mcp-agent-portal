@@ -163,7 +163,8 @@ export class ResourceSections {
     let global = !this.scopeProject();
     let name = this.policy.ref?.layer?.selectedOptions?.[0]?.textContent || tPortal('policyView.global');
     this.scope.textContent = tPortal('resourceNav.scope', { name });
-    this.scope.hidden = this.section === 'groups' || this.section === 'isolation';
+    // Groups and Isolation do not depend on the layer; Capabilities has its own layer selector.
+    this.scope.hidden = ['groups', 'isolation', 'capabilities'].includes(this.section);
     this.note.textContent = tPortal('resourceNav.globalOnly');
     this.note.hidden = this.section !== 'operations' || global;
   }
