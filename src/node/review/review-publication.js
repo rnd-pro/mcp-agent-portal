@@ -1,6 +1,6 @@
 import { readConfig } from '../config-store.js';
 import { pluginServices } from '../plugins/plugin-services.js';
-import { createDocumentAllowList, createWorkspaceDocsAccess } from '../google-workspace/doc-result-delivery.js';
+import { createDocumentAllowList, createWorkspaceDocsAccess, refusalOf } from '../google-workspace/docs-access.js';
 
 // Publication of a submitted review round to the task's review record, a Google Doc (owner decision D3). It is a
 // record, not a gate: an unavailable publication leaves the round closed and its batch delivered, with a reason and
@@ -11,13 +11,6 @@ export const PUBLICATION_STATUS = {
   published: 'published',
   notPublished: 'not_published',
 };
-
-const REFUSAL_REASONS = new Set([
-  'revision_mismatch',
-  'document_missing',
-  'permission_denied',
-  'approval_required',
-]);
 
 /**
  * @param {string} documentId
@@ -37,7 +30,7 @@ function refused(reason, message, extra = {}) {
 }
 
 function reasonOf(error) {
-  return REFUSAL_REASONS.has(error?.reason) ? error.reason : 'unreachable';
+  return refusalOf(error) ?? 'unreachable';
 }
 
 /**
