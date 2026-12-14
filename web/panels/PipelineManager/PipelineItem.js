@@ -15,6 +15,8 @@ export class PipelineItem extends Symbiote {
   }
 
   #syncListItem() {
+    // The narrow list column cuts long pipeline names; the host title keeps the full name reachable.
+    this.title = this.$.name;
     let listItem = syncListItem(this, {
       label: this.$.name,
       icon: 'schema',

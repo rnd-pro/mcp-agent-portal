@@ -8,6 +8,12 @@ pg-pipeline-mgr {
     height: 100%;
   }
 
+  /* The header height is fixed, so the run label stays on one line and the selected name truncates instead. */
+  & sn-button[slot='detail-actions'] {
+    flex-shrink: 0;
+    white-space: nowrap;
+  }
+
   & .pm-detail {
     min-width: 0;
   }

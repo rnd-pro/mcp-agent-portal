@@ -90,6 +90,7 @@ export class SkillManager extends Symbiote {
       if (path.startsWith('.open-library/')) this.loadFile(path, { source: 'open-library' });
     }, { signal });
     window.addEventListener('hashchange', () => this._loadRouteFile(), { signal });
+    this.ref.editor.$.ariaLabel = tPortal('skillEditor.source');
     this.ref.editor.addEventListener('source-editor-input', () => {
       this._editVersion += 1;
       this.setDirty(true);
