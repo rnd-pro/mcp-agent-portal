@@ -3,6 +3,7 @@ import { sharedUiStyles as cssShared } from 'symbiote-ui/ui/helpers';
 import 'symbiote-ui/ui/control';
 import 'symbiote-ui/ui/display';
 import 'symbiote-ui/ui/surface';
+import { tPortal } from '../../common/localization.js';
 
 const css = `
 :host,
@@ -102,10 +103,10 @@ ContextCard.template = html`
   <div class="mp-card-desc" ${{ textContent: 'description' }}></div>
   <div class="mp-card-actions">
     <sn-button class="mp-context-btn" data-dest="project" ${{ onclick: '^onContextInstall' }}>
-      <span class="material-symbols-outlined">download</span> Project
+      <span class="material-symbols-outlined" aria-hidden="true">download</span> ${tPortal('text.project')}
     </sn-button>
     <sn-button variant="primary" class="mp-context-btn" data-dest="team" ${{ onclick: '^onContextInstall' }}>
-      <span class="material-symbols-outlined">group</span> Team
+      <span class="material-symbols-outlined" aria-hidden="true">group</span> ${tPortal('marketplace.team')}
     </sn-button>
   </div>
   <div class="mp-form-status" ref="status" ${{ textContent: 'status' }}></div>

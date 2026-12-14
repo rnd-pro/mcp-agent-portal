@@ -1,6 +1,6 @@
 // Page expression: the pane headers (level 2) of the visible workspace panels with their geometry, title text
-// and the title of the enclosing panel. `align` marks the library pane headers that must line up with neighbours;
-// the workflow board controls strip wraps on narrow panes and is only compared across load states.
+// and the title and component of the enclosing panel. `align` marks the library pane headers that must line up with
+// neighbours; the workflow board controls strip wraps on narrow panes and is only compared across load states.
 export const PANE_HEADERS = [
   {
     selector: 'sn-section-header[level="pane"]',
@@ -59,9 +59,21 @@ export const paneHeaderProbe = `(() => {
           left: round(rect.left),
           title: kind.title ? text(element.querySelector(kind.title)) : '',
           panelTitle,
+          panel: content.firstElementChild?.localName || '',
         });
       }
     }
   }
   return headers;
+})()`;
+
+// Page expression: the components of the visible workspace panels (the first child of each shown panel content).
+export const visiblePanelsProbe = `(() => {
+  let workspace = document.querySelector('pg-workspace:not([hidden])');
+  return [...(workspace?.querySelectorAll('layout-node[node-type=panel] > .panel-view > .panel-content') || [])]
+    .filter((content) => {
+      let rect = content.getBoundingClientRect();
+      return rect.width > 1 && rect.height > 1 && !content.closest('[hidden]');
+    })
+    .map((content) => content.firstElementChild?.localName || '');
 })()`;

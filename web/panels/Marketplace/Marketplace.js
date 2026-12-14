@@ -3,6 +3,7 @@ import template from './Marketplace.tpl.js';
 import { uiConfirm, sharedUiStyles as cssShared } from 'symbiote-ui/ui/helpers';
 import 'symbiote-ui/ui/control';
 import 'symbiote-ui/ui/display';
+import 'symbiote-ui/ui/layout';
 import { tPortal } from '../../common/localization.js';
 import cssLocal from './Marketplace.css.js';
 import './McpServerCard.js';
@@ -18,12 +19,13 @@ import { state as dashState } from '../../dashboard-state.js';
  *      /api/marketplace/install-custom (POST), /api/marketplace/remove (POST)
  */
 
+// Provider names stay as they are; the other category labels come from the catalog.
 let CATEGORY_META = {
   'rnd-pro':   { label: 'RND-PRO',   icon: 'science', accent: 'var(--sn-provider-rnd-pro-color)' },
   'google':    { label: 'Google',     icon: 'search', accent: 'var(--sn-provider-google-color)' },
-  'official':  { label: 'Official',   icon: 'check_circle', accent: 'var(--sn-provider-official-color)' },
-  '3rd-party': { label: '3rd Party',  icon: 'extension', accent: 'var(--sn-provider-rnd-pro-color)' },
-  'community': { label: 'Community',  icon: 'public', accent: 'var(--sn-provider-community-color)' },
+  'official':  { label: tPortal('marketplace.category.official'), icon: 'check_circle', accent: 'var(--sn-provider-official-color)' },
+  '3rd-party': { label: tPortal('marketplace.category.thirdParty'), icon: 'extension', accent: 'var(--sn-provider-rnd-pro-color)' },
+  'community': { label: tPortal('marketplace.category.community'), icon: 'public', accent: 'var(--sn-provider-community-color)' },
 };
 
 let ICON_MAP = {
@@ -118,7 +120,8 @@ class Marketplace extends Symbiote {
         this.ref.installedTab.hidden = target !== 'installed';
         this.ref.catalogTab.hidden = target !== 'catalog';
         this.ref.customTab.hidden = target !== 'custom';
-        this.ref.searchBar.hidden = target === 'custom';
+        // Kept in the layout so the toolbar height does not change on the Custom tab.
+        this.ref.searchBar.style.visibility = target === 'custom' ? 'hidden' : '';
       };
     }
   }
@@ -405,7 +408,7 @@ class Marketplace extends Symbiote {
       
     } catch (err) {
       console.error(err);
-      card.$.status = `Error: ${err.message}`;
+      card.$.status = tPortal('text.errorWithMessage', { message: err.message });
       card.$.isError = true;
     } finally {
       btn.replaceChildren(...originalNodes);
