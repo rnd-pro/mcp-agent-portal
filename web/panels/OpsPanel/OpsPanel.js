@@ -6,6 +6,7 @@ import { stateSync } from '../../state-sync.js';
 import { toToolEventFeedItems } from '../../common/tool-event-feed-adapter.js';
 import { byId, recordInScope } from '../../common/project-scope.js';
 import { createHiddenRefresh } from '../../common/hidden-refresh.js';
+import { panelWorkspaceProject } from '../../common/workspace-scope.js';
 import template from './OpsPanel.tpl.js';
 import css from './OpsPanel.css.js';
 
@@ -39,9 +40,7 @@ export class OpsPanel extends Symbiote {
   }
 
   _scopeProjectId() {
-    let workspace = /** @type {import('../../components/PgWorkspace/PgWorkspace.js').PgWorkspace | null} */ (this.closest('pg-workspace'));
-    let workspaceId = workspace?._projectId;
-    return workspaceId && workspaceId !== 'global' ? workspaceId : null;
+    return panelWorkspaceProject(this) || null;
   }
 
   _addEvent(event) {
