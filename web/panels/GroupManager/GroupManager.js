@@ -55,6 +55,14 @@ function makeIconButton(className = '') {
   return button;
 }
 
+/**
+ * @param {string} key a catalog key with .one and .other forms
+ * @param {number} count
+ */
+function countText(key, count) {
+  return tPortal(`${key}.${count === 1 ? 'one' : 'other'}`, { count });
+}
+
 function makeOption(value, selected = false) {
   let option = document.createElement('option');
   option.value = value;
@@ -174,7 +182,7 @@ export class GroupManager extends Symbiote {
         this.renderBoard();
         // A provider the policy disables is not offered, so its discovery is no concern here.
         if (this._codexDiscovery?.error && this._providers.includes('codex')) {
-          this._flashStatus(`Codex model discovery: ${this._codexDiscovery.error}`, 'error');
+          this._flashStatus(tPortal('groupBoard.discoveryFailed', { error: this._codexDiscovery.error }), 'error');
         }
       },
       isEmpty: () => this.$.groups.length === 0,
@@ -207,11 +215,11 @@ export class GroupManager extends Symbiote {
 
     this.ref.board.setBoard({
       id: 'resource-groups',
-      title: 'Resource Groups',
+      title: tPortal('groupBoard.label'),
       columns: groups.map(group => ({
         id: group.name,
         title: group.name,
-        description: group.description || group.model_tier || 'resource group',
+        description: group.description || group.model_tier || tPortal('groupBoard.resourceGroup'),
         count: this._profilesFor(group).length,
         groupName: group.name,
       })),
@@ -284,10 +292,10 @@ export class GroupManager extends Symbiote {
     let title = makeElement('h2', '', group.name);
     let description = group.description ? makeElement('p', 'gm-description', group.description) : null;
     let meta = makeElement('div', 'gm-meta');
-    meta.append(makeElement('span', '', group.model_tier || 'resource group'));
-    meta.append(makeElement('span', '', `${profiles.length} model${profiles.length === 1 ? '' : 's'}`));
-    if (agents.length) meta.append(makeElement('span', '', `${agents.length} agent${agents.length === 1 ? '' : 's'}`));
-    if (group.max_agents) meta.append(makeElement('span', '', `${group.max_agents} max`));
+    meta.append(makeElement('span', '', group.model_tier || tPortal('groupBoard.resourceGroup')));
+    meta.append(makeElement('span', '', countText('groupBoard.models', profiles.length)));
+    if (agents.length) meta.append(makeElement('span', '', countText('groupBoard.agents', agents.length)));
+    if (group.max_agents) meta.append(makeElement('span', '', tPortal('groupBoard.maxAgents', { count: group.max_agents })));
     if (group.policy) meta.append(makeElement('span', '', group.policy));
     if (group.approval_mode) meta.append(makeElement('span', '', group.approval_mode));
     if (group.timeout) meta.append(makeElement('span', '', `${group.timeout}s`));
@@ -297,7 +305,7 @@ export class GroupManager extends Symbiote {
     if (deleteArmed) column.dataset.deleteArmed = 'true';
 
     let deleteButton = makeIconButton('gm-column-delete');
-    deleteButton.title = deleteArmed ? `Click again to delete ${group.name}` : `Delete ${group.name}`;
+    deleteButton.title = tPortal(deleteArmed ? 'groupBoard.deleteConfirm' : 'groupBoard.delete', { name: group.name });
     deleteButton.dataset.deleteGroup = group.name;
     if (deleteArmed) deleteButton.dataset.deleteArmed = 'true';
     deleteButton.replaceChildren(makeIcon(deleteArmed ? 'delete_forever' : 'delete'));
@@ -305,7 +313,7 @@ export class GroupManager extends Symbiote {
 
     let config = makeElement('div', 'gm-column-config');
     let rotationLabel = document.createElement('label');
-    let rotationText = makeElement('span', '', 'Rotation');
+    let rotationText = makeElement('span', '', tPortal('text.rotation'));
     let rotationSelect = document.createElement('select');
     rotationSelect.dataset.field = 'rotation_mode';
     rotationSelect.dataset.group = group.name;
@@ -313,23 +321,23 @@ export class GroupManager extends Symbiote {
       makeOption('error_fallback', rotation === 'error_fallback'),
       makeOption('round_robin', rotation === 'round_robin'),
     );
-    rotationSelect.options[0].textContent = 'fallback on error';
-    rotationSelect.options[1].textContent = 'task round robin';
+    rotationSelect.options[0].textContent = tPortal('text.fallbackOnError');
+    rotationSelect.options[1].textContent = tPortal('text.taskRoundRobin');
     rotationLabel.replaceChildren(rotationText, rotationSelect);
 
     let maxLabel = document.createElement('label');
-    let maxText = makeElement('span', '', 'Max');
+    let maxText = makeElement('span', '', tPortal('text.max'));
     let maxInput = document.createElement('input');
     maxInput.dataset.field = 'max_agents';
     maxInput.dataset.group = group.name;
     maxInput.type = 'number';
     maxInput.min = '1';
     maxInput.value = group.max_agents || '';
-    maxInput.placeholder = 'unlimited';
+    maxInput.placeholder = tPortal('groupBoard.unlimited');
     maxLabel.replaceChildren(maxText, maxInput);
 
     let approvalLabel = document.createElement('label');
-    let approvalText = makeElement('span', '', 'Access');
+    let approvalText = makeElement('span', '', tPortal('groupBoard.access'));
     let approvalSelect = document.createElement('select');
     approvalSelect.dataset.field = 'approval_mode';
     approvalSelect.dataset.group = group.name;
@@ -337,14 +345,14 @@ export class GroupManager extends Symbiote {
     approvalLabel.replaceChildren(approvalText, approvalSelect);
 
     let timeoutLabel = document.createElement('label');
-    let timeoutText = makeElement('span', '', 'Timeout');
+    let timeoutText = makeElement('span', '', tPortal('groupBoard.timeout'));
     let timeoutInput = document.createElement('input');
     timeoutInput.dataset.field = 'timeout';
     timeoutInput.dataset.group = group.name;
     timeoutInput.type = 'number';
     timeoutInput.min = '0';
     timeoutInput.value = group.timeout || '';
-    timeoutInput.placeholder = 'default';
+    timeoutInput.placeholder = tPortal('groupBoard.default');
     timeoutLabel.replaceChildren(timeoutText, timeoutInput);
 
     config.replaceChildren(rotationLabel, maxLabel, approvalLabel, timeoutLabel);
@@ -357,7 +365,7 @@ export class GroupManager extends Symbiote {
     agentList.replaceChildren(
       ...(agents.length
         ? agents.map(agent => this._renderAgent(agent, group.name))
-        : [makeElement('div', 'gm-agent-empty', 'Drop agents here')]),
+        : [makeElement('div', 'gm-agent-empty', tPortal('groupBoard.dropAgents'))]),
     );
     agentSection.replaceChildren(agentLabel, agentList);
 
@@ -374,17 +382,19 @@ export class GroupManager extends Symbiote {
     addProfile.dataset.provider = addProvider;
     let providerSelect = document.createElement('select');
     providerSelect.dataset.addProvider = group.name;
+    providerSelect.setAttribute('aria-label', tPortal('groupBoard.provider'));
     providerSelect.replaceChildren(...providers.map(p => makeOption(p, p === addProvider)));
 
     let modelSelect = document.createElement('select');
     modelSelect.dataset.addModel = group.name;
+    modelSelect.setAttribute('aria-label', tPortal('groupBoard.model'));
     modelSelect.replaceChildren(...addModels.map(m => makeOption(m)));
 
     let activeModel = addModels[0] || 'default';
 
     let reasoningSelect = document.createElement('select');
     reasoningSelect.dataset.addReasoning = group.name;
-    reasoningSelect.title = 'Provider reasoning effort';
+    reasoningSelect.title = tPortal('groupBoard.reasoningEffort');
     let reasoningLevels = modelReasoningEfforts(addProvider, activeModel, this._codexModelsMetadata);
     reasoningSelect.replaceChildren(...reasoningLevels.map(level => makeOption(level)));
     reasoningSelect.hidden = reasoningLevels.length === 0;
@@ -392,14 +402,14 @@ export class GroupManager extends Symbiote {
 
     let serviceTierSelect = document.createElement('select');
     serviceTierSelect.dataset.addServiceTier = group.name;
-    serviceTierSelect.title = 'Service tier';
+    serviceTierSelect.title = tPortal('groupBoard.serviceTier');
     let serviceTiers = modelServiceTiers(addProvider, activeModel, this._codexModelsMetadata);
     serviceTierSelect.replaceChildren(...serviceTiers.map(tier => makeOption(tier)));
     serviceTierSelect.hidden = serviceTiers.length === 0;
     serviceTierSelect.disabled = serviceTiers.length === 0;
 
     let addButton = makeIconButton();
-    addButton.title = 'Add profile';
+    addButton.title = tPortal('groupBoard.addProfile');
     addButton.dataset.addProfile = group.name;
     addButton.replaceChildren(makeIcon('add'));
     addProfile.replaceChildren(providerSelect, modelSelect, reasoningSelect, serviceTierSelect, addButton);
@@ -423,14 +433,14 @@ export class GroupManager extends Symbiote {
     let main = makeElement('div', 'gm-agent-main');
     let slug = makeElement('div', 'gm-agent-slug', agent.slug);
     let meta = makeElement('div', 'gm-agent-meta');
-    meta.append(makeElement('span', '', agent.role || 'agent'));
+    meta.append(makeElement('span', '', agent.role || tPortal('groupBoard.agentRole')));
     if (agent.slug === DEFAULT_CHAT_AGENT) {
-      meta.append(makeElement('span', 'gm-agent-default', 'default chat'));
+      meta.append(makeElement('span', 'gm-agent-default', tPortal('groupBoard.defaultChat')));
     }
     main.replaceChildren(slug, meta);
 
     let editButton = makeIconButton('gm-agent-edit');
-    editButton.title = `Edit ${agent.slug} markdown`;
+    editButton.title = tPortal('groupBoard.editAgent', { slug: agent.slug });
     editButton.dataset.agentEdit = agent.slug;
     editButton.draggable = false;
     editButton.replaceChildren(makeIcon('edit_note'));
@@ -471,7 +481,7 @@ export class GroupManager extends Symbiote {
     }
 
     let removeButton = makeIconButton('gm-profile-remove');
-    removeButton.title = 'Remove profile';
+    removeButton.title = tPortal('text.removeProfile');
     removeButton.dataset.removeGroup = group.name;
     removeButton.dataset.removeIndex = String(index);
     removeButton.replaceChildren(makeIcon('close'));
@@ -735,7 +745,7 @@ export class GroupManager extends Symbiote {
           let supported = Array.isArray(meta.supportedReasoningEfforts) &&
             meta.supportedReasoningEfforts.some(e => e.reasoningEffort === nextProfile.reasoningEffort);
           if (!supported) {
-            this._flashStatus(`Invalid reasoning effort: ${nextProfile.reasoningEffort} is not supported by ${nextProfile.model}`, 'error');
+            this._flashStatus(tPortal('groupBoard.invalidReasoning', { value: nextProfile.reasoningEffort, model: nextProfile.model }), 'error');
             return;
           }
         }
@@ -743,7 +753,7 @@ export class GroupManager extends Symbiote {
           let supported = Array.isArray(meta.serviceTiers) &&
             meta.serviceTiers.some(t => t.id === nextProfile.serviceTier);
           if (!supported) {
-            this._flashStatus(`Invalid service tier: ${nextProfile.serviceTier} is not supported by ${nextProfile.model}`, 'error');
+            this._flashStatus(tPortal('groupBoard.invalidServiceTier', { value: nextProfile.serviceTier, model: nextProfile.model }), 'error');
             return;
           }
         }
@@ -823,12 +833,12 @@ export class GroupManager extends Symbiote {
       let data = await response.json().catch(() => ({}));
       if (!response.ok || data.error) throw new Error(data.error || `HTTP ${response.status}`);
       agent.resourceGroup = data.agent?.resourceGroup || null;
-      this._flashStatus(`${agent.slug} saved`);
+      this._flashStatus(tPortal('groupBoard.saved', { name: agent.slug }));
       this.renderBoard();
     } catch (err) {
       agent.resourceGroup = previous;
       this.renderBoard();
-      this._flashStatus(`Failed to move ${agent.slug}: ${err.message}`, 'error');
+      this._flashStatus(tPortal('groupBoard.moveFailed', { agent: agent.slug, message: err.message }), 'error');
     }
   }
 
@@ -848,13 +858,13 @@ export class GroupManager extends Symbiote {
     this.renderBoard();
     try {
       await Promise.all(groups.map(group => this._saveGroup(group)));
-      this._flashStatus(`${names} saved`);
+      this._flashStatus(tPortal('groupBoard.saved', { name: names }));
     } catch (err) {
       if (groups.every((group, index) => this._editRevisions.get(group.name) === revisions[index])) {
         rollback();
         this.renderBoard();
       }
-      this._flashStatus(`Failed to save ${names}: ${err.message}`, 'error');
+      this._flashStatus(tPortal('groupBoard.saveFailed', { names, message: err.message }), 'error');
     }
   }
 
@@ -901,7 +911,7 @@ export class GroupManager extends Symbiote {
     this._pendingDeleteGroup = groupName;
     clearTimeout(this._deleteConfirmTimer);
     this.renderBoard();
-    this._flashStatus(`Click delete again to delete ${groupName}`);
+    this._flashStatus(tPortal('groupBoard.deleteArmed', { name: groupName }));
     this._deleteConfirmTimer = setTimeout(() => {
       if (this._pendingDeleteGroup !== groupName) return;
       this._clearDeleteIntent();
@@ -924,12 +934,12 @@ export class GroupManager extends Symbiote {
     this.renderBoard();
     try {
       await this._mcpCall('delete_group', { name: groupName });
-      this._flashStatus(`${groupName} deleted`);
+      this._flashStatus(tPortal('groupBoard.deleted', { name: groupName }));
       await this.loadGroups({ retry: false });
     } catch (err) {
       this.$.groups = previousGroups;
       this.renderBoard();
-      this._flashStatus(`Failed to delete ${groupName}: ${err.message}`, 'error');
+      this._flashStatus(tPortal('groupBoard.deleteFailed', { name: groupName, message: err.message }), 'error');
     }
   }
 
@@ -951,7 +961,7 @@ export class GroupManager extends Symbiote {
       });
       await this.loadGroups();
     } catch (err) {
-      this._flashStatus(`Failed to create group: ${err.message}`, 'error');
+      this._flashStatus(tPortal('groupBoard.createFailed', { message: err.message }), 'error');
     } finally {
       button.loading = false;
     }

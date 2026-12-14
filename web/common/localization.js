@@ -11,6 +11,7 @@ import { NAVIGATION_LOCALE_MESSAGES } from './navigation-locales.js';
 import { CHROME_LOCALE_MESSAGES } from './chrome-locales.js';
 import { PANE_HEADER_LOCALE_MESSAGES } from './pane-header-locales.js';
 import { SHELL_STATUS_LOCALE_MESSAGES } from './shell-status-locales.js';
+import { PANEL_LOCALE_MESSAGES } from './panel-locales.js';
 
 export const PORTAL_LOCALE_STORAGE_KEY = 'agentPortal.localeMode';
 
@@ -31,6 +32,7 @@ const PORTAL_MESSAGES = Object.freeze(Object.fromEntries(Object.entries(PORTAL_L
     ...CHROME_LOCALE_MESSAGES[locale],
     ...PANE_HEADER_LOCALE_MESSAGES[locale],
     ...SHELL_STATUS_LOCALE_MESSAGES[locale],
+    ...PANEL_LOCALE_MESSAGES[locale],
   },
 ])));
 const SKIP_TEXT_TAGS = new Set(['SCRIPT', 'STYLE', 'CODE', 'PRE', 'TEXTAREA']);
@@ -137,9 +139,10 @@ export function tPortal(key, params = {}) {
   return translate(`portal.${key}`, params);
 }
 
+// Feature catalogs take part too, so library text the Portal cannot pass can be matched by a feature portal.text.* key.
 function getEnglishTextLookup() {
   let lookup = new Map();
-  for (let [key, value] of Object.entries(PORTAL_LOCALE_MESSAGES.en)) {
+  for (let [key, value] of Object.entries(PORTAL_MESSAGES.en)) {
     if (
       !key.startsWith('portal.text.')
       && !key.startsWith('portal.settings.')

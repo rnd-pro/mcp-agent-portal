@@ -1,4 +1,5 @@
 import { Symbiote, html } from '@symbiotejs/symbiote';
+import { tPortal } from '../../common/localization.js';
 
 export const POLICY_EDIT_EVENT = 'policy-edit';
 
@@ -25,6 +26,15 @@ export function fillSelect(select, values, current, inheritLabel) {
   }
   select.value = current ?? '';
 }
+
+// Accessible names of the row controls (ref -> catalog key); the visible column heads are shared by every row.
+const FIELD_NAME_KEYS = {
+  tier: 'policyView.rowTier',
+  modelInput: 'policyView.rowModel',
+  approvalMode: 'policyView.rowCeiling',
+  softInput: 'policyView.rowSoft',
+  hardInput: 'policyView.rowHard',
+};
 
 function emitEdit(element, detail) {
   element.dispatchEvent(new CustomEvent(POLICY_EDIT_EVENT, {
@@ -56,6 +66,11 @@ export class PolicyRow extends Symbiote {
   };
 
   renderCallback() {
+    this.sub('label', (row) => {
+      for (let [ref, key] of Object.entries(FIELD_NAME_KEYS)) {
+        this.ref[ref].setAttribute('aria-label', tPortal(key, { row }));
+      }
+    });
     for (let key of ['tierOptions', 'tier', 'tierPlaceholder']) {
       this.sub(key, () => fillSelect(this.ref.tier, this.$.tierOptions, this.$.tier, `inherit (${this.$.tierPlaceholder || '-'})`));
     }
@@ -81,10 +96,10 @@ export class PolicyRow extends Symbiote {
 PolicyRow.template = html`
   <span class="pr-label" ${{ textContent: 'label' }}></span>
   <select data-field="tier" ${{ ref: 'tier', onchange: 'onFieldChange' }}></select>
-  <input type="text" spellcheck="false" data-field="model" ${{ value: 'model', placeholder: 'modelPlaceholder', onchange: 'onFieldChange' }}>
+  <input type="text" spellcheck="false" data-field="model" ${{ ref: 'modelInput', value: 'model', placeholder: 'modelPlaceholder', onchange: 'onFieldChange' }}>
   <select data-field="approvalMode" ${{ ref: 'approvalMode', onchange: 'onFieldChange', '@hidden': '!showApprovalMode' }}></select>
-  <input type="number" min="60" step="60" data-field="softSeconds" ${{ value: 'softSeconds', placeholder: 'softPlaceholder', onchange: 'onFieldChange', '@hidden': '!showLimits' }}>
-  <input type="number" min="60" step="60" data-field="hardSeconds" ${{ value: 'hardSeconds', placeholder: 'hardPlaceholder', onchange: 'onFieldChange', '@hidden': '!showLimits' }}>
+  <input type="number" min="60" step="60" data-field="softSeconds" ${{ ref: 'softInput', value: 'softSeconds', placeholder: 'softPlaceholder', onchange: 'onFieldChange', '@hidden': '!showLimits' }}>
+  <input type="number" min="60" step="60" data-field="hardSeconds" ${{ ref: 'hardInput', value: 'hardSeconds', placeholder: 'hardPlaceholder', onchange: 'onFieldChange', '@hidden': '!showLimits' }}>
 `;
 
 PolicyRow.reg('pg-policy-row');

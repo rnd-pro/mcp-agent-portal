@@ -70,7 +70,12 @@ export function workflowBoardRenderScopeKey(scope = {}) {
   });
 }
 
-export function createWorkflowBoardRenderContext(board = null, scope = {}) {
+/**
+ * @param {any} board
+ * @param {any} [scope]
+ * @param {{ columnTitle?: (column: any) => string }} [options] columnTitle gives the shown title of a column
+ */
+export function createWorkflowBoardRenderContext(board = null, scope = {}, { columnTitle = column => column.title } = {}) {
   let cards = asArray(board?.cards);
   let cardsById = buildCardIndex(cards);
   let goalId = normalizeText(scope.goalId);
@@ -81,6 +86,7 @@ export function createWorkflowBoardRenderContext(board = null, scope = {}) {
   let visibleCardById = buildCardIndex(visibleCards);
   let columns = asArray(board?.columns).map(column => ({
     ...column,
+    title: columnTitle(column),
     cards: asArray(column.cards).filter(card => visibleCardById.has(normalizeText(card?.id))),
   }));
   let columnById = new Map(columns

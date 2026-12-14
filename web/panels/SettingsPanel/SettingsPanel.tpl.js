@@ -105,7 +105,7 @@ export default`
     </sn-field>
   </div>
   <div class="pg-voice-note">Separate alternative commands with commas.</div>
-  <div class="pg-voice-note">In Auto language mode, the recording panel uses commands for the detected interface language.</div>
+  <div class="pg-voice-note">${tPortal('settingsPanel.languageModeNote')}</div>
 </sn-card>
 
 <sn-card process-inner-html="false">
@@ -150,7 +150,7 @@ export default`
 </sn-card>
 
 <sn-card>
-  <span slot="title">Projects</span>
+  <span slot="title">${tPortal('settingsPanel.projects')}</span>
   <pm-projects-root></pm-projects-root>
 </sn-card>
 
@@ -179,7 +179,7 @@ export default`
 </sn-card>
 
 <sn-card>
-  <span slot="title">Model Pool Provider Keys</span>
+  <span slot="title">${tPortal('settingsPanel.providerKeys')}</span>
   <pm-provider-keys></pm-provider-keys>
 </sn-card>
 

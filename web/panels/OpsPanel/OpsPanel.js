@@ -28,6 +28,7 @@ export class OpsPanel extends Symbiote {
   }
 
   initCallback() {
+    this.ref.eventFeed?.set$({ showHeader: false });
     this._onEvent = (e) => this._addEvent(e.detail);
     dashEvents.addEventListener('global-tool-event', this._onEvent);
     this._events = [...(dashState.events || [])].reverse().slice(0, MAX_EVENTS);
@@ -62,6 +63,7 @@ export class OpsPanel extends Symbiote {
       cards: byId(stateSync.get('workflowCards')),
     };
     let scoped = this._events.filter((event) => recordInScope(event, scopeProjectId, lookups));
+    if (this.ref.eventCount) this.ref.eventCount.textContent = String(scoped.length);
     this.ref.eventFeed?.setEvents(toToolEventFeedItems(scoped), { maxItems: MAX_EVENTS });
   }
 }

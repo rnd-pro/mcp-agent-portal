@@ -11,7 +11,7 @@ export default `
   </sn-section-header>
   <sn-async-state ref="region" process-inner-html="false" state="loading">
     <div class="gm-unassigned" ref="unassigned" hidden></div>
-    <sn-kanban-board class="gm-board" ref="board" label="Resource groups"></sn-kanban-board>
+    <sn-kanban-board class="gm-board" ref="board" label="${tPortal('groupBoard.label')}"></sn-kanban-board>
   </sn-async-state>
   <pg-resource-policy ref="policy" hidden></pg-resource-policy>
 </div>
