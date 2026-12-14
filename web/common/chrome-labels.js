@@ -37,6 +37,11 @@ const THEME_LABEL_KEYS = Object.freeze({
   'product-label': 'chrome.theme.product',
   'tool-label': 'chrome.theme.tool',
   'spacious-label': 'chrome.theme.spacious',
+  'brightness-label': 'chrome.theme.brightness',
+  'contrast-label': 'chrome.theme.contrast',
+  'chroma-label': 'chrome.theme.chroma',
+  'hue-label': 'chrome.theme.hue',
+  'pattern-label': 'chrome.theme.pattern',
 });
 
 /**
