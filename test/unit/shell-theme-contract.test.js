@@ -271,7 +271,6 @@ describe('portal shell theme contract', () => {
       '--sn-list-item-active-bg',
       '--sn-list-item-active-border',
       '--sn-bg-overlay',
-      '--sn-sys-danger',
       '--sn-sys-on-surface',
       '--sn-sys-on-surface-dim',
       '--sn-font',
@@ -281,7 +280,8 @@ describe('portal shell theme contract', () => {
     assert.ok(template.includes('<sn-button'), 'GraphFlows action controls must compose library buttons');
     assert.ok(logic.includes("createElement('sn-list-item')"), 'GraphFlows stories must compose library list items');
     assert.ok(logic.includes("createElement('sn-badge')"), 'GraphFlows tags must compose library badges');
-    assert.ok(logic.includes("createElement('sn-empty-state')"), 'GraphFlows empty/error states must compose library empty states');
+    assert.ok(template.includes('<sn-async-state'), 'GraphFlows loading, empty and failed states must compose the library region');
+    assert.equal(logic.includes("createElement('sn-empty-state')"), false, 'GraphFlows must not build its own empty or error states');
     assert.equal(template.includes('<button'), false, 'GraphFlows template must not own raw button shells');
     assert.equal(logic.includes("createElement('button')"), false, 'GraphFlows logic must not own raw button shells');
     assert.equal(source.includes('.flows-btn'), false, 'GraphFlows CSS must not copy button styling');
