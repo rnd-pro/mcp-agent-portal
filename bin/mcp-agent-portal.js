@@ -15,6 +15,7 @@ import {
 import {
   META_TOOLS as PORTAL_META_TOOLS,
 } from '../src/node/proxy/mcp-multiplexer.js';
+import '../src/node/ops/isolation.js';
 import { isProcessAlive } from '../src/node/ops/process.js';
 
 let __filename = fileURLToPath(import.meta.url);

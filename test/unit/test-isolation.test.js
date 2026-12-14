@@ -19,15 +19,17 @@ describe('test isolation from the real ~/.agent-portal', () => {
     }
   });
 
-  it('refuses a path inside the real home while the test runner is active', () => {
+  it('refuses a path inside the real home in a test process, with or without the runner variables', () => {
     assert.throws(() => portalStateDir({
       ...process.env,
       PORTAL_STATE_DIR: realPortalHome,
-    }), /Test isolation/);
+    }), { code: 'real-profile' });
     assert.throws(() => portalConfigPath({
       ...process.env,
       PORTAL_CONFIG_PATH: path.join(realPortalHome, 'agent-portal.json'),
-    }), /Test isolation/);
-    assert.equal(refuseRealHomeUnderTest(path.join(realPortalHome, 'projects'), {}), path.join(realPortalHome, 'projects'));
+    }), { code: 'real-profile' });
+    // A test file is in isolation mode by its entry point too, so an environment without the runner's
+    // variables does not lift the refusal.
+    assert.throws(() => refuseRealHomeUnderTest(path.join(realPortalHome, 'projects'), {}), { code: 'real-profile' });
   });
 });

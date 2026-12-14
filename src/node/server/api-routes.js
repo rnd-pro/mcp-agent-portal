@@ -12,6 +12,7 @@ import { createGoogleWorkspaceRoutes } from './routes/google-workspace-routes.js
 import { createOperationRoutes } from './routes/operation-routes.js';
 import { createProjectGraphRoutes } from './routes/project-graph-routes.js';
 import { createSettingsRoutes } from './routes/settings-routes.js';
+import { createConfigHistoryRoutes } from './routes/config-history-routes.js';
 import { createAudioTranscribeRoutes } from './routes/audio-transcribe-routes.js';
 import { createModelPoolRoutes } from './routes/model-pool-routes.js';
 import { createProjectRootRoutes } from './routes/project-root-routes.js';
@@ -31,6 +32,7 @@ export function createRoutes(ctx) {
     ...createProjectGraphRoutes(ctx),
     ...createSettingsRoutes(ctx),
     ...createCapabilityRoutes(),
+    ...createConfigHistoryRoutes(),
     ...createAgentPortalRoutes(ctx),
     ...createOperationRoutes(ctx),
     ...createStateRoutes(ctx),

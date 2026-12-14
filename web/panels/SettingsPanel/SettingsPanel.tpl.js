@@ -150,6 +150,11 @@ export default`
   <pm-projects-root></pm-projects-root>
 </sn-card>
 
+<sn-card>
+  <span slot="title">Settings History</span>
+  <pm-config-history></pm-config-history>
+</sn-card>
+
 <pg-google-workspace-settings></pg-google-workspace-settings>
 
 <sn-card process-inner-html="false" class="pg-library-settings" ref="agentPortalCard">
