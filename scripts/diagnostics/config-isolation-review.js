@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-// Configuration protection and test isolation review, on synthetic sentinel homes only. A sentinel home is
+// Configuration protection and test isolation review, on synthetic sentinel homes only (with the rollout checks
+// of isolation-rollout-checks.js: isolation modes, login Keychain denial, damaged state files). A sentinel home is
 // a temporary folder that TEST_ISOLATION_PROTECT makes count as an account home, so every refusal is shown
 // without touching a real profile. The script runs itself as an isolated run and removes what it created.
 //
@@ -15,6 +16,7 @@ import { startIsolatedRun } from '../../packages/agent-pool-mcp/src/isolation/is
 import { ISOLATION_ENV, childEnvProblems, isolatedChildEnv } from '../../packages/agent-pool-mcp/src/isolation/path-guard.js';
 import { TestEnvironmentRegistry } from '../../packages/agent-pool-mcp/src/isolation/test-env-registry.js';
 import { HARNESS_PROFILES } from '../../packages/agent-pool-mcp/src/runtime/paths.js';
+import { isolationRolloutChecks } from './isolation-rollout-checks.js';
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const POOL = path.join(REPO, 'packages', 'agent-pool-mcp');
@@ -359,6 +361,7 @@ async function portability() {
   };
 }
 
+let rollout = isolationRolloutChecks(work, url, REPO);
 let store = await import('../../src/node/config-store.js');
 let configFile = await import('../../src/node/ops/config-file.js');
 let report = {
@@ -373,6 +376,9 @@ for (let [name, step] of [
   ['invalidWriteRecoveryAndRollback', () => invalidWriteRecoveryAndRollback(store, configFile)],
   ['interruption', () => interruption(store)],
   ['portability', portability],
+  ['isolationModes', rollout.isolationModes],
+  ['keychainDenial', () => rollout.keychainDenial(runNode, home => sentinelEnv(home), sentinelHome('keychain').home)],
+  ['corruptState', rollout.corruptState],
 ]) {
   try {
     report.steps[name] = await step();
