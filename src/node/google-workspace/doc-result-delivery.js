@@ -394,35 +394,24 @@ function withRefusal(error) {
 }
 
 /**
- * The installation's delivery through the Google Workspace integration, or null while it is off. It reads the
- * Doc with the Docs `read_doc` tool and appends with `update_doc` (a `documents.batchUpdate` with one insertText
- * at the end of the body and `writeControl.requiredRevisionId`), both through the queue's Docs permission
- * (`permissions.queue.docs`: `write`). `plugins["google-workspace"].resultDelivery.allow` (`{ files, folders }`)
- * lists the documents and folders that may take results; a folder is matched through the Drive parents of the
- * document (a metadata read). Without an allow list no document takes a result. Other tool names can be set in
- * `plugins["google-workspace"].resultDelivery` (`{ readTool, updateTool }`).
+ * Whether a document is on an allow list (`{ files, folders }`): listed itself, or under a listed folder (a Drive
+ * metadata read of its parents). Without an allow list no document passes.
  * @param {object} options
- * @param {DeliveryJournal} options.journal
- * @param {() => number} [options.now]
+ * @param {() => { files?: unknown, folders?: unknown }} options.allowList read on every call
+ * @param {string} options.settingName where the list is configured, for the refusal message
  * @param {{ get: (name: string) => any }} [options.services]
- * @param {object} [options.config]
+ * @returns {(documentId: string) => Promise<{ ok: boolean, message?: string }>}
  */
-export function createWorkspaceDocResultDelivery({ journal, now, services = pluginServices, config = null }) {
-  let settings = () => (config ?? readConfig())?.plugins?.['google-workspace']?.resultDelivery ?? {};
-  let docs = () => {
-    let service = services.get('googleWorkspace') ?? null;
-    if (!service) throw new Error('Google Workspace is not connected.');
-    return service.client('queue', 'docs');
-  };
-  let allows = async (documentId) => {
-    let allow = settings().allow ?? {};
+export function createDocumentAllowList({ allowList, settingName, services = pluginServices }) {
+  return async (documentId) => {
+    let allow = allowList() ?? {};
     let files = new Set(idList(allow.files));
     let folders = new Set(idList(allow.folders));
     if (files.has(documentId)) return { ok: true };
     if (!files.size && !folders.size) {
       return {
         ok: false,
-        message: 'No result document is allowed: plugins["google-workspace"].resultDelivery.allow lists none.',
+        message: `No document is allowed: ${settingName} lists none.`,
       };
     }
     let parentsOf = services.get('googleWorkspace')?.parentsOf;
@@ -432,19 +421,33 @@ export function createWorkspaceDocResultDelivery({ journal, now, services = plug
       } catch (error) {
         return {
           ok: false,
-          message: `The folders of result document ${documentId} could not be read: ${error.message}`,
+          message: `The folders of document ${documentId} could not be read: ${error.message}`,
         };
       }
     }
     return {
       ok: false,
-      message: `Result document ${documentId} is neither listed nor under a listed folder in plugins["google-workspace"].resultDelivery.allow.`,
+      message: `Document ${documentId} is neither listed nor under a listed folder in ${settingName}.`,
     };
   };
-  return createDocResultDelivery({
-    journal,
-    now,
-    allows,
+}
+
+/**
+ * Read and revision-guarded append of a Google Doc through the queue's Docs permission of the Google Workspace
+ * integration: `read_doc` and `update_doc` (one insertText at the end of the body with
+ * `writeControl.requiredRevisionId`), or the tool names the settings give (`{ readTool, updateTool }`).
+ * @param {object} options
+ * @param {() => { readTool?: string, updateTool?: string }} options.settings read on every call
+ * @param {{ get: (name: string) => any }} [options.services]
+ * @returns {{ read: (documentId: string) => Promise<DocState>, write: (input: { documentId: string, block: string, requiredRevision: string }) => Promise<{ revision: string|null }> }}
+ */
+export function createWorkspaceDocsAccess({ settings, services = pluginServices }) {
+  let docs = () => {
+    let service = services.get('googleWorkspace') ?? null;
+    if (!service) throw new Error('Google Workspace is not connected.');
+    return service.client('queue', 'docs');
+  };
+  return {
     read: async (documentId) => {
       let value;
       try {
@@ -486,5 +489,37 @@ export function createWorkspaceDocResultDelivery({ journal, now, services = plug
         revision: reply?.writeControl?.requiredRevisionId ?? null,
       };
     },
+  };
+}
+
+/**
+ * The installation's delivery through the Google Workspace integration, or null while it is off. It reads the
+ * Doc with the Docs `read_doc` tool and appends with `update_doc` (a `documents.batchUpdate` with one insertText
+ * at the end of the body and `writeControl.requiredRevisionId`), both through the queue's Docs permission
+ * (`permissions.queue.docs`: `write`). `plugins["google-workspace"].resultDelivery.allow` (`{ files, folders }`)
+ * lists the documents and folders that may take results; a folder is matched through the Drive parents of the
+ * document (a metadata read). Without an allow list no document takes a result. Other tool names can be set in
+ * `plugins["google-workspace"].resultDelivery` (`{ readTool, updateTool }`).
+ * @param {object} options
+ * @param {DeliveryJournal} options.journal
+ * @param {() => number} [options.now]
+ * @param {{ get: (name: string) => any }} [options.services]
+ * @param {object} [options.config]
+ */
+export function createWorkspaceDocResultDelivery({ journal, now, services = pluginServices, config = null }) {
+  let settings = () => (config ?? readConfig())?.plugins?.['google-workspace']?.resultDelivery ?? {};
+  let allows = createDocumentAllowList({
+    allowList: () => settings().allow,
+    settingName: 'plugins["google-workspace"].resultDelivery.allow',
+    services,
+  });
+  return createDocResultDelivery({
+    journal,
+    now,
+    allows,
+    ...createWorkspaceDocsAccess({
+      settings,
+      services,
+    }),
   });
 }

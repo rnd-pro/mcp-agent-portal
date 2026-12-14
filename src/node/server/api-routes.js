@@ -14,6 +14,7 @@ import { createSettingsRoutes } from './routes/settings-routes.js';
 import { createAudioTranscribeRoutes } from './routes/audio-transcribe-routes.js';
 import { createModelPoolRoutes } from './routes/model-pool-routes.js';
 import { createProjectRootRoutes } from './routes/project-root-routes.js';
+import { createReviewRoutes } from './routes/review-routes.js';
 import { createStateRoutes } from './routes/state-routes.js';
 import { createTrackerQueueRoutes } from './routes/tracker-queue-routes.js';
 import { createWorkflowBoardRoutes } from './routes/workflow-board-routes.js';
@@ -36,6 +37,7 @@ export function createRoutes(ctx) {
     ...createModelPoolRoutes(),
     ...createProjectRootRoutes(ctx),
     ...createGitChangesRoutes(ctx),
+    ...createReviewRoutes(ctx),
     ...createTrackerQueueRoutes(),
     ...createGoogleWorkspaceRoutes(),
   };
