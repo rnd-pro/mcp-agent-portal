@@ -78,6 +78,33 @@ export function portalConfigFile(file = portalConfigPath()) {
 }
 
 /**
+ * Replace the settings file: schema check, guard, backup, atomic replace, history.
+ * @param {object} config
+ */
+export function writePortalConfig(config) {
+  portalConfigFile().write(config, { reason: 'writeConfig' });
+}
+
+/**
+ * Read, mutate and write the settings file in one locked step (a missing file starts from the defaults that
+ * readConfig reports). A file that does not parse is kept and the change refused.
+ * @template T
+ * @param {(config: object) => T} mutate
+ * @returns {T}
+ */
+export function updatePortalConfig(mutate) {
+  return portalConfigFile().update(mutate, {
+    reason: 'updateConfig',
+    fallback: () => ({
+      mcpServers: {},
+      projects: [],
+      globalCli: {},
+      activeProjectIds: [],
+    }),
+  });
+}
+
+/**
  * Backups and the redacted history of the settings file, newest backup first.
  * @returns {{revision: string|null, backups: object[], history: object[]}}
  */

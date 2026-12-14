@@ -17,7 +17,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { resolveChatCreationAgent } from '../iso/chat-orchestration.js';
 import { lastConversationMessage } from './chat-events/chat-event.js';
-import { portalConfigFile } from './ops/config-file.js';
+import { updatePortalConfig, writePortalConfig } from './ops/config-file.js';
 import { portalConfigPath, portalStatePath } from './ops/portal-paths.js';
 
 let CHATS_DIR = process.env.PORTAL_CHATS_DIR || portalStatePath(['agent-portal-chats']);
@@ -76,12 +76,9 @@ export function readConfig() {
   catch (e) { throw new Error(`[config-store] Failed to parse config at ${configPath}: ${e.message}`); }
 }
 
-/**
- * Replace the settings file (ops/config-file.js: schema check, guard, backup, atomic replace, history).
- * @param {object} config
- */
+/** @param {object} config */
 export function writeConfig(config) {
-  portalConfigFile().write(config, { reason: 'writeConfig' });
+  writePortalConfig(config);
 }
 
 /**
@@ -93,15 +90,7 @@ export function writeConfig(config) {
  * @returns {T}
  */
 export function updateConfig(mutate) {
-  return portalConfigFile().update(mutate, {
-    reason: 'updateConfig',
-    fallback: () => ({
-      mcpServers: {},
-      projects: [],
-      globalCli: {},
-      activeProjectIds: [],
-    }),
-  });
+  return updatePortalConfig(mutate);
 }
 
 // ── Project History ─────────────────────────────────────
