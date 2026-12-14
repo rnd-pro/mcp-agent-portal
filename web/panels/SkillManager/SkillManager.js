@@ -74,7 +74,7 @@ export class SkillManager extends Symbiote {
 
   initCallback() {
     let { signal } = this._teardown;
-    events.addEventListener('file-selected', event => {
+    events.addEventListener('file-selected', /** @param {CustomEvent} event */ (event) => {
       let path = event.detail.path || '';
       if (path.startsWith('.agent-portal/')) this.loadFile(path);
       if (path.startsWith('.open-library/')) this.loadFile(path, { source: 'open-library' });

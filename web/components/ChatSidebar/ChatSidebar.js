@@ -52,7 +52,7 @@ export class ChatSidebar extends ChatSidebarShell {
     }
     this._fetchChats();
     let { signal } = this._teardown;
-    dashEvents.addEventListener('chats-updated', (event) => {
+    dashEvents.addEventListener('chats-updated', /** @param {CustomEvent} event */ (event) => {
       if (event.detail?.hydrated) {
         this._ensureRouteActiveChat();
         this._renderNavItems();

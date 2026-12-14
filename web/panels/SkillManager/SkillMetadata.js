@@ -105,13 +105,15 @@ function makeRawField(rawValue) {
   return field;
 }
 
+/** @typedef {HTMLInputElement | HTMLSelectElement} MetaInput */
+
 export class SkillMetadata extends Symbiote {
   _teardown = new AbortController();
 
   initCallback() {
     this._renderEmpty('Select a markdown file');
 
-    events.addEventListener('agent-portal-file-loaded', event => {
+    events.addEventListener('agent-portal-file-loaded', /** @param {CustomEvent} event */ (event) => {
       let detail = event.detail;
       // The editor echoes every metadata edit back; the fields already show it, and rebuilding them
       // would drop the focus and the value being typed.
@@ -159,16 +161,21 @@ export class SkillMetadata extends Symbiote {
   }
 
   _bindInputs() {
-    this.querySelectorAll('[data-meta-key]').forEach(input => {
+    let inputs = /** @type {NodeListOf<MetaInput>} */ (this.querySelectorAll('[data-meta-key]'));
+    inputs.forEach(input => {
       input.oninput = () => this._applyFields();
       input.onchange = () => this._applyFields();
     });
-    let raw = this.querySelector('[data-raw-frontmatter]');
+    let raw = this._rawInput();
     if (raw) raw.oninput = () => this._applyRaw(raw.value);
   }
 
   _editor() {
-    return document.querySelector('pg-skill-manager');
+    return /** @type {import('./SkillManager.js').SkillManager | null} */ (document.querySelector('pg-skill-manager'));
+  }
+
+  _rawInput() {
+    return /** @type {HTMLTextAreaElement | null} */ (this.querySelector('[data-raw-frontmatter]'));
   }
 
   _body() {
@@ -182,10 +189,10 @@ export class SkillMetadata extends Symbiote {
   }
 
   _applyFields() {
-    let rawInput = this.querySelector('[data-raw-frontmatter]');
+    let rawInput = this._rawInput();
     let meta = parseYaml(rawInput?.value || '');
     for (let key of FRONTMATTER_KEYS) {
-      let input = this.querySelector(`[data-meta-key="${key}"]`);
+      let input = /** @type {MetaInput | null} */ (this.querySelector(`[data-meta-key="${key}"]`));
       if (!input) continue;
       if (key === 'tags') meta[key] = input.value.split(',').map(tag => tag.trim()).filter(Boolean);
       else if (key === 'autoload') {

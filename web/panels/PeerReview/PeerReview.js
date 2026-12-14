@@ -14,14 +14,14 @@ export class PeerReview extends Symbiote {
   initCallback() {
     this.ref.refreshBtn.onclick = () => this.pollStatus();
     
-    this.querySelector('#consult-btn').onclick = async () => {
-      let context = this.querySelector('#pr-context').value;
-      let proposal = this.querySelector('#pr-proposal').value;
-      let history = this.querySelector('#pr-history').value;
+    this._consultButton().onclick = async () => {
+      let context = this._textValue('#pr-context');
+      let proposal = this._textValue('#pr-proposal');
+      let history = this._textValue('#pr-history');
       
       if (!proposal) return alert('Proposal is required');
       
-      let consultBtn = this.querySelector('#consult-btn');
+      let consultBtn = this._consultButton();
       consultBtn.disabled = true;
       this._setConsultButton(consultBtn, 'sync', 'Initiating...', true);
       
@@ -43,7 +43,7 @@ export class PeerReview extends Symbiote {
       } catch (err) {
         alert('Failed to initiate consultation: ' + err.message);
       } finally {
-        let consultBtn = this.querySelector('#consult-btn');
+        let consultBtn = this._consultButton();
         consultBtn.disabled = false;
         this._setConsultButton(consultBtn, 'psychology', 'Request Peer Review');
       }
@@ -150,6 +150,17 @@ export class PeerReview extends Symbiote {
 
       this.querySelector('#pr-feedback').replaceChildren(badgeRow, preview);
     });
+  }
+
+  _consultButton() {
+    return /** @type {HTMLElement & { disabled: boolean }} */ (this.querySelector('#consult-btn'));
+  }
+
+  /**
+   * @param {string} selector
+   */
+  _textValue(selector) {
+    return /** @type {HTMLTextAreaElement} */ (this.querySelector(selector)).value;
   }
 
   _setConsultButton(button, icon, label, spinning = false) {

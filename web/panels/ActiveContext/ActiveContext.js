@@ -15,7 +15,7 @@ function makeFileRow(file) {
   let row = document.createElement('div');
   row.className = 'ctx-file-row';
 
-  let item = document.createElement('sn-list-item');
+  let item = /** @type {HTMLElement & { setItem?: (item: object) => void }} */ (document.createElement('sn-list-item'));
   item.className = 'ctx-file-item';
   item.title = file;
   let listItem = {
@@ -63,7 +63,7 @@ export class ActiveContext extends Symbiote {
     });
     
     // Auto-refresh when tools are called
-    events.addEventListener('global-tool-event', (e) => {
+    events.addEventListener('global-tool-event', /** @param {CustomEvent} e */ (e) => {
       let t = e.detail;
       if (t && t.server === 'agent-pool' && (t.tool === 'track_files' || t.tool === 'untrack_files')) {
         clearTimeout(this._refreshTimer);

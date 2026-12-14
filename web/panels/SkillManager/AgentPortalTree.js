@@ -51,7 +51,7 @@ export class AgentPortalTree extends Symbiote {
     this._tree = [];
     let { signal } = this._teardown;
     events.addEventListener('agent-portal-tree-refresh', () => this.loadTree(), { signal });
-    events.addEventListener('file-selected', (event) => {
+    events.addEventListener('file-selected', /** @param {CustomEvent} event */ (event) => {
       if (event.detail.path?.startsWith('.agent-portal/')) {
         requestAnimationFrame(() => this._highlightFile(event.detail.path));
       }

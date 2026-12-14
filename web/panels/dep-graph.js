@@ -65,6 +65,14 @@ import { getGraphInfoText, getGraphStatLabels } from './dep-graph-text.js';
 import { GraphViewportMemory } from './dep-graph-viewport.js';
 import { createGraphMenuActions, parseGraphMenuAction } from './dep-graph-menu.js';
 
+/**
+ * @typedef {HTMLElement & {
+ *   setProgress(pct: number, phase: string, sub?: string): void,
+ *   hide(onComplete?: () => void): void,
+ *   show(): void,
+ * }} LoadingOverlayHost
+ */
+
 // Automatic structured fits stop at a zoom where node labels, scaled by label-min-px, still fit
 // their nodes: a graph larger than the panel opens at its top-left and stays pannable. FIT shows everything.
 const READABLE_STRUCTURED_FIT = {
@@ -93,7 +101,7 @@ export class DepGraph extends Symbiote {
   _wasDragged = false;
   /** @type {Map<string, string>} */
   _fileMap = new Map();
-  /** @type {HTMLElement|null} */
+  /** @type {import('../../types/symbiote-ui-elements').NodeCanvas|null} */
   _canvas = null;
   /** @type {object|null} Skeleton data for resolving pin names */
   _skeleton = null;
@@ -114,17 +122,21 @@ export class DepGraph extends Symbiote {
    * @param {string} [sub] - optional subtitle
    */
   _setProgress(pct, phase, sub = '') {
-    this.querySelector('sn-loading-overlay')?.setProgress(pct, phase, sub);
+    this._loadingOverlay()?.setProgress(pct, phase, sub);
   }
 
   /** Hide the PCB preloader overlay */
   _hideLoader() {
-    this.querySelector('sn-loading-overlay')?.hide(() => this._replayPendingFollowFocus());
+    this._loadingOverlay()?.hide(() => this._replayPendingFollowFocus());
   }
 
   /** Show (or re-show) the PCB preloader overlay */
   _showLoader() {
-    this.querySelector('sn-loading-overlay')?.show();
+    this._loadingOverlay()?.show();
+  }
+
+  _loadingOverlay() {
+    return /** @type {LoadingOverlayHost | null} */ (this.querySelector('sn-loading-overlay'));
   }
 
   initCallback() {
@@ -134,8 +146,8 @@ export class DepGraph extends Symbiote {
     // Build DOM
     this.replaceChildren(document.createRange().createContextualFragment(DEP_GRAPH_TEMPLATE));
 
-    this._canvas = this.querySelector('node-canvas');
-    this._pgCanvasGraph = this.querySelector('canvas-graph');
+    this._canvas = /** @type {import('../../types/symbiote-ui-elements').NodeCanvas} */ (this.querySelector('node-canvas'));
+    this._pgCanvasGraph = /** @type {import('../../types/symbiote-ui-elements').CanvasGraph} */ (this.querySelector('canvas-graph'));
     this._pgCanvasGraph.$ = {
       infoText: getGraphInfoText(),
     };
@@ -168,7 +180,7 @@ export class DepGraph extends Symbiote {
       this._canvas?.setInspector(false);
     }
     
-    this._pgCanvasGraph.addEventListener('path-changed', (e) => {
+    this._pgCanvasGraph.addEventListener('path-changed', /** @param {CustomEvent} e */ (e) => {
       if (!this._isEmbeddedGraphMode() && this._viewMode === 'flat' && this._initialViewRestored) {
         const path = e.detail.path;
         if (path.startsWith('cluster:')) return;
@@ -177,7 +189,7 @@ export class DepGraph extends Symbiote {
       }
     });
     
-    this._pgCanvasGraph.addEventListener('file-selected', (e) => {
+    this._pgCanvasGraph.addEventListener('file-selected', /** @param {CustomEvent} e */ (e) => {
       const path = e.detail.path;
       // Update URL with focus= so it's bookmarkable
       this._updateHashParam('focus', path);
@@ -185,7 +197,7 @@ export class DepGraph extends Symbiote {
       dashEmit('graph-context-selected', { type: 'file', path, source: 'dep-graph' });
     });
 
-    this._pgCanvasGraph.addEventListener('group-selected', (e) => {
+    this._pgCanvasGraph.addEventListener('group-selected', /** @param {CustomEvent} e */ (e) => {
       const path = e.detail.path;
       if (path.startsWith('cluster:')) {
         this._emitClusterContext(path.slice('cluster:'.length));
@@ -206,7 +218,7 @@ export class DepGraph extends Symbiote {
       }
     });
 
-    this._pgCanvasGraph.addEventListener('layout-snapshot', (e) => {
+    this._pgCanvasGraph.addEventListener('layout-snapshot', /** @param {CustomEvent} e */ (e) => {
       if (this._viewMode !== 'flat') return;
       this._persistGraphLayoutSnapshot(e.detail);
     });
@@ -235,7 +247,7 @@ export class DepGraph extends Symbiote {
 
     const urlParams = getGraphUrlParams();
     this._viewMode = this._resolveInitialViewMode(urlParams);
-    const viewModeBtn = this.querySelector('[data-action="view-mode"]');
+    const viewModeBtn = /** @type {HTMLElement | null} */ (this.querySelector('[data-action="view-mode"]'));
     renderViewModeButton(viewModeBtn, this._viewMode);
     if (this._isGraphModeLocked() && viewModeBtn) viewModeBtn.hidden = true;
     this._updateModeVisibility(this._viewMode);
@@ -285,14 +297,14 @@ export class DepGraph extends Symbiote {
         this._closeGraphMetadataEditor();
       });
     });
-    events.addEventListener('graph-story-beat-selected', (e) => {
+    events.addEventListener('graph-story-beat-selected', /** @param {CustomEvent} e */ (e) => {
       this._applyStoryBeat(e.detail);
     });
     this.querySelector('.pcb-metadata-dialog')?.addEventListener('close', () => {
       this._setMetadataSaving(false);
     });
     this.querySelector('.pcb-metadata-dialog')?.addEventListener('cancel', (e) => {
-      if (e.currentTarget?.hasAttribute('data-saving')) e.preventDefault();
+      if (/** @type {Element | null} */ (e.currentTarget)?.hasAttribute('data-saving')) e.preventDefault();
     });
 
     // Connection Path Style toggling
@@ -403,7 +415,7 @@ export class DepGraph extends Symbiote {
     // Update route within graph section
     // On node click → save file path (just focusing)
     this._canvas?.addEventListener('click', (e) => {
-      const nodeEl = e.target.closest('graph-node');
+      const nodeEl = /** @type {Element} */ (e.target).closest('graph-node');
       if (!nodeEl) return;
 
       // Skip click-to-focus if this click came from a drag-end
@@ -434,7 +446,7 @@ export class DepGraph extends Symbiote {
     });
 
     // Deselect: when no nodes selected → clear focus from URL
-    this._canvas?.addEventListener('selection-changed', (e) => {
+    this._canvas?.addEventListener('selection-changed', /** @param {CustomEvent} e */ (e) => {
       if (shouldClearFocusOnSelection({
         selectedNodes: e.detail.nodes,
         initialViewRestored: this._initialViewRestored,
@@ -445,7 +457,7 @@ export class DepGraph extends Symbiote {
     });
 
     // Toolbar custom actions (e.g. explore, view-code, enter)
-    this.addEventListener('toolbar-action', (e) => {
+    this.addEventListener('toolbar-action', /** @param {CustomEvent} e */ (e) => {
       const { action, nodeId } = e.detail;
       const toolbarAction = resolveToolbarAction({
         action,
@@ -700,11 +712,11 @@ export class DepGraph extends Symbiote {
    */
   _updateModeVisibility(mode) {
     const hideStructuredOnly = mode === 'flat';
-    this.querySelectorAll('.graph-explorer-structured-only').forEach(el => {
+    /** @type {NodeListOf<HTMLElement>} */ (this.querySelectorAll('.graph-explorer-structured-only')).forEach(el => {
       el.hidden = hideStructuredOnly;
     });
     const hideFlatOnly = mode !== 'flat';
-    this.querySelectorAll('.graph-explorer-flat-only').forEach(el => {
+    /** @type {NodeListOf<HTMLElement>} */ (this.querySelectorAll('.graph-explorer-flat-only')).forEach(el => {
       el.hidden = hideFlatOnly;
     });
     this._emitGraphMenuActions();
@@ -831,18 +843,22 @@ export class DepGraph extends Symbiote {
   }
 
   _setMetadataSaving(isSaving) {
-    let dialog = this.querySelector('.pcb-metadata-dialog');
+    let dialog = this._metadataDialog();
     if (!dialog) return;
     dialog.toggleAttribute('data-saving', Boolean(isSaving));
-    this.querySelectorAll(
+    /** @type {NodeListOf<HTMLButtonElement>} */ (this.querySelectorAll(
       '[data-action="save-graph-metadata"], [data-action="close-graph-metadata"], .pcb-icon-btn',
-    ).forEach((button) => {
+    )).forEach((button) => {
       button.disabled = Boolean(isSaving);
     });
   }
 
+  _metadataDialog() {
+    return /** @type {HTMLDialogElement | null} */ (this.querySelector('.pcb-metadata-dialog'));
+  }
+
   _openGraphMetadataEditor() {
-    let dialog = this.querySelector('.pcb-metadata-dialog');
+    let dialog = this._metadataDialog();
     let textarea = dialog?.querySelector('textarea');
     if (!dialog || !textarea) return;
     textarea.value = JSON.stringify(this._projectGraphMetadata || normalizeProjectGraphMetadata(), null, 2);
@@ -853,7 +869,7 @@ export class DepGraph extends Symbiote {
   }
 
   _closeGraphMetadataEditor() {
-    let dialog = this.querySelector('.pcb-metadata-dialog');
+    let dialog = this._metadataDialog();
     if (!dialog || dialog.hasAttribute('data-saving')) return;
     dialog.close('cancel');
   }
@@ -867,7 +883,7 @@ export class DepGraph extends Symbiote {
   }
 
   async _saveGraphMetadataFromEditor() {
-    let dialog = this.querySelector('.pcb-metadata-dialog');
+    let dialog = this._metadataDialog();
     let textarea = dialog?.querySelector('textarea');
     if (!dialog || !textarea || dialog.hasAttribute('data-saving')) return;
 
@@ -1423,7 +1439,7 @@ export class DepGraph extends Symbiote {
           let needsRefresh = false;
           for (const entry of entries) {
             if (entry.target.tagName.toLowerCase() === 'graph-node') {
-              const el = entry.target;
+              const el = /** @type {Element & { _cachedW?: number, _cachedH?: number }} */ (entry.target);
               const newW = entry.contentRect.width;
               const newH = entry.contentRect.height;
               
@@ -1474,7 +1490,7 @@ export class DepGraph extends Symbiote {
       
       let correctedPositions;
       if (isStructured && dirFiles) {
-        const dirPaths = {};
+        const dirPaths = /** @type {Record<string, string>} */ ({});
         const rootNodeIds = new Set(editor.getNodes().map(n => n.id));
         for (const [dir, nodeId] of dirNodeMap.entries()) {
           if (rootNodeIds.has(nodeId)) {
@@ -1812,7 +1828,7 @@ export class DepGraph extends Symbiote {
 
   /**
    * Toggle layer visibility
-   * @param {'zones'|'vias'} layer
+   * @param {'zones'|'vias'|'edges'} layer
    * @param {boolean} visible
    */
   _toggleLayer(layer, visible) {
@@ -1841,13 +1857,13 @@ export class DepGraph extends Symbiote {
       },
     };
     this._canvasMenuActions = [];
-    this.addEventListener('panel-menu-actions', (event) => {
+    this.addEventListener('panel-menu-actions', /** @param {CustomEvent} event */ (event) => {
       if (event.target === this) return;
       event.stopPropagation();
       if (event.target === this._canvas) this._canvasMenuActions = event.detail?.actions || [];
       this._emitGraphMenuActions();
     });
-    this.addEventListener('panel-menu-action', (event) => {
+    this.addEventListener('panel-menu-action', /** @param {CustomEvent} event */ (event) => {
       let actionId = event.detail?.actionId;
       if (String(actionId).startsWith('flow:')) {
         this._canvas?.dispatchEvent(new CustomEvent('panel-menu-action', {
@@ -1863,7 +1879,7 @@ export class DepGraph extends Symbiote {
       } else if (action.kind === 'layer') {
         let visible = !this._graphMenu.layers[action.value];
         this._graphMenu.layers[action.value] = visible;
-        this._toggleLayer(action.value, visible);
+        this._toggleLayer(/** @type {'zones'|'vias'|'edges'} */ (action.value), visible);
       } else if (action.kind === 'metadata') {
         this._openGraphMetadataEditor();
       }

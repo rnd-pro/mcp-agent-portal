@@ -21,8 +21,8 @@ export class QuickOpen extends BaseQuickOpen {
     this._portalQuickOpenInitialized = true;
     this.setAttribute('loading-text', tPortal('text.loadingFiles'));
 
-    events.addEventListener('skeleton-loaded', (event) => this._collectFiles(event.detail));
-    events.addEventListener('skeleton-failed', (event) => {
+    events.addEventListener('skeleton-loaded', /** @param {CustomEvent} event */ (event) => this._collectFiles(event.detail));
+    events.addEventListener('skeleton-failed', /** @param {CustomEvent} event */ (event) => {
       if ((event.detail.projectId || null) === getActiveRouteProjectId()) this.setLoading(false);
     });
     dashEvents.addEventListener('active-project-changed', () => this._syncProject());

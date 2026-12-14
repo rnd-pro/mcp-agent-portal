@@ -120,8 +120,7 @@ export class RuntimeControl extends Symbiote {
       fetchJson('/api/runtime'),
     ]);
 
-    let hasRuntime = runtimeResult.status === 'fulfilled';
-    let runtime = hasRuntime ? runtimeResult.value : null;
+    let runtime = runtimeResult.status === 'fulfilled' ? runtimeResult.value : null;
     let hasInstances = Array.isArray(runtime?.instances);
     let status = runtime?.server || null;
     let instances = hasInstances

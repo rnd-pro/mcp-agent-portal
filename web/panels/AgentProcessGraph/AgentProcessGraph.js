@@ -134,15 +134,38 @@ function setRouteChatId(chatId) {
   globalThis.location.hash = `${routeName || 'agent-chat'}?${params.toString()}`;
 }
 
+/**
+ * @typedef {HTMLElement & {
+ *   getScrollContainer?: () => HTMLElement | null,
+ *   findMessageItem?: (messageIndex: number) => HTMLElement | null,
+ *   updateScrollBottomButton?: () => void,
+ * }} ChatTranscriptHost
+ */
+
+/**
+ * @typedef {{
+ *   transcript?: ChatTranscriptHost | null,
+ *   container?: HTMLElement | null,
+ *   item?: HTMLElement | null,
+ * }} ChatMessageTarget
+ */
+
+/**
+ * @param {number} messageIndex
+ * @returns {ChatMessageTarget}
+ */
 function findChatMessageTarget(messageIndex) {
-  let transcript = document.querySelector('pg-agent-chat chat-transcript')
+  let transcript = /** @type {ChatTranscriptHost | null} */ (document.querySelector('pg-agent-chat chat-transcript')
     || document.querySelector('chat-workspace chat-transcript')
-    || document.querySelector('chat-transcript');
+    || document.querySelector('chat-transcript'));
   let container = transcript?.getScrollContainer?.() || transcript?.querySelector?.('.chat-messages') || null;
   let item = transcript?.findMessageItem?.(messageIndex) || null;
   return { transcript, container, item };
 }
 
+/**
+ * @param {ChatMessageTarget} [target]
+ */
 function scrollChatMessageTargetIntoView({ transcript, container, item } = {}) {
   if (!container || !item) {
     item?.scrollIntoView?.({ block: 'center', behavior: 'smooth' });
@@ -224,8 +247,8 @@ export class AgentProcessGraph extends Symbiote {
   init$ = {};
 
   initCallback() {
-    this._canvasGraph = this.querySelector('canvas-graph');
-    this._empty = this.querySelector('[data-empty]');
+    this._canvasGraph = /** @type {import('../../../types/symbiote-ui-elements').CanvasGraph | null} */ (this.querySelector('canvas-graph'));
+    this._empty = /** @type {HTMLElement | null} */ (this.querySelector('[data-empty]'));
     this._stats = this.ref.stats || this.querySelector('.apg-stats');
     this._emptyText = this.ref.emptyText || this.querySelector('[ref="emptyText"]');
     this._developmentMapSummary = this.ref.developmentMapSummary || this.querySelector('[data-development-map-summary]');

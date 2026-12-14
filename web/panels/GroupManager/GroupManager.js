@@ -501,7 +501,7 @@ export class GroupManager extends Symbiote {
       btn.onclick = () => this._requestDeleteGroup(btn.dataset.deleteGroup);
     });
 
-    this.querySelectorAll('[data-agent-edit]').forEach(btn => {
+    /** @type {NodeListOf<HTMLElement>} */ (this.querySelectorAll('[data-agent-edit]')).forEach(btn => {
       btn.onclick = (event) => {
         event.preventDefault();
         event.stopPropagation();
@@ -547,9 +547,9 @@ export class GroupManager extends Symbiote {
       };
     });
 
-    this.querySelectorAll('.gm-agent-card').forEach(card => {
+    /** @type {NodeListOf<HTMLElement>} */ (this.querySelectorAll('.gm-agent-card')).forEach(card => {
       card.ondragstart = (event) => {
-        if (event.target?.closest?.('[data-agent-edit]')) {
+        if (/** @type {Element | null} */ (event.target)?.closest?.('[data-agent-edit]')) {
           event.preventDefault();
           return;
         }
@@ -565,7 +565,7 @@ export class GroupManager extends Symbiote {
       };
     });
 
-    this.querySelectorAll('[data-agent-drop-group]').forEach(list => {
+    /** @type {NodeListOf<HTMLElement>} */ (this.querySelectorAll('[data-agent-drop-group]')).forEach(list => {
       list.ondragover = (event) => {
         if (!this._dragAgent) return;
         event.preventDefault();
