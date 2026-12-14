@@ -99,12 +99,14 @@ describe('project scoped frontend data loading', () => {
     assert.match(fileTreeSource, /panel\.setItems\(this\._treeItems\)/);
     assert.match(fileTreeSource, /!panelShowsProject\(this, projectId\) \|\| !skeletonMatchesProject\(event\.detail, projectId\)/);
     assert.match(fileTreeSource, /skeletonMatchesProject\(skeleton, projectId\)/);
-    assert.match(graphSource, /api\('\/api\/skeleton', \{ projectId \}\)/);
-    assert.match(graphSource, /getActiveRouteProjectId\(\) !== projectId/);
-    assert.match(graphSource, /!state\.skeleton \|\| !skeletonMatchesProject\(state\.skeleton, getActiveRouteProjectId\(\)\)/);
+    let graphLoadSource = readSource('web/panels/dep-graph-load.js');
+    assert.match(graphLoadSource, /api\('\/api\/skeleton', \{ projectId \}, \{ signal: ticket\.signal \}\)/);
+    assert.match(graphLoadSource, /if \(!ticket\.isCurrent\(\) \|\| this\.projectId\(\) !== projectId\) return;/);
+    assert.match(graphLoadSource, /if \(!skeletonMatchesProject\(skeleton, projectId\)\) return;/);
+    assert.match(graphLoadSource, /state\.skeletonProjectId === projectId\s+&& skeletonMatchesProject\(state\.skeleton, projectId\)/);
+    assert.match(graphSource, /queueMicrotask\(\(\) => \{\s+let projectId = this\._load\.projectId\(\);\s+if \(!this\._load\.loadedSkeleton\(projectId\)\) this\._load\.waitForSkeleton\(projectId\);/);
     assert.match(graphSource, /dashEvents\.addEventListener\('active-project-changed', this\._onActiveProjectChanged\)/);
     assert.match(graphSource, /!panelShowsProject\(this, projectId\) \|\| !skeletonMatchesProject\(e\.detail, projectId\)/);
-    assert.match(graphSource, /skeletonMatchesProject\(skeleton, projectId\)/);
   });
 
   it('keeps the final project directory visible in the topbar path', () => {

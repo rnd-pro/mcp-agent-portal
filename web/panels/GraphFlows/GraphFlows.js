@@ -2,19 +2,14 @@ import Symbiote from '@symbiotejs/symbiote';
 import { emit as dashEmit } from '../../dashboard-state.js';
 import { emit as appEmit, getActiveRouteProjectId } from '../../app.js';
 import { tPortal } from '../../common/localization.js';
-import { normalizeProjectGraphMetadata } from 'symbiote-ui/graph';
+import { loadProjectGraphMetadata } from '../../common/graph-metadata.js';
+import { createLatest, loadInto } from '../../common/request-scope.js';
+import { panelProjectId } from '../../common/workspace-scope.js';
 import template from './GraphFlows.tpl.js';
 import css from './GraphFlows.css.js';
 import 'symbiote-ui/ui/control';
 import 'symbiote-ui/ui/display';
 import 'symbiote-ui/ui/list';
-
-function makeMessage(className, message) {
-  let node = document.createElement('sn-empty-state');
-  node.className = className;
-  node.textContent = message;
-  return node;
-}
 
 function makeStoryButton(story, index, isActive) {
   let button = document.createElement('sn-list-item');
@@ -51,45 +46,75 @@ export class GraphFlows extends Symbiote {
     stories: [],
   };
 
+  _requests = createLatest();
+  _metadata = null;
+  _activeStoryIndex = -1;
+  _activeBeatIndex = 0;
+
   initCallback() {
     this.ref.refreshBtn.onclick = () => this.loadStories();
     this.ref.prevBtn.onclick = () => this._moveBeat(-1);
     this.ref.nextBtn.onclick = () => this._moveBeat(1);
     this.ref.attachBtn.onclick = () => this._attachCurrentBeat();
+    this.ref.region.addEventListener('async-state-retry', () => this.loadStories());
     this.loadStories();
   }
 
-  async loadStories() {
-    try {
-      this.ref.storyList.replaceChildren(makeMessage('flows-empty', tPortal('text.loadingFlows')));
-      let projectId = getActiveRouteProjectId();
-      let url = projectId ? `/api/project-graph-metadata?projectId=${encodeURIComponent(projectId)}` : '/api/project-graph-metadata';
-      let res = await fetch(url);
-      if (!res.ok) throw new Error(`metadata load failed: ${res.status}`);
-      let data = await res.json();
-      let metadata = normalizeProjectGraphMetadata(data.metadata || {});
-      this._metadata = metadata;
-      this.$.stories = metadata.stories;
+  destroyCallback() {
+    this._requests.dispose();
+  }
+
+  // One load at a time: a reload pressed while one is pending joins it. A reload keeps the shown stories and the
+  // selected story; a failed reload keeps them under a notice.
+  loadStories() {
+    let projectId = panelProjectId(this, getActiveRouteProjectId());
+    let scope = {
+      project: projectId || 'global',
+      tab: 'graph',
+      panel: 'graph-flows',
+      operation: 'stories',
+    };
+    return this._requests.run(scope, async () => {
+      let region = this.ref.region;
+      let refresh = this.ref.refreshBtn;
+      region.setAttribute('failed-text', tPortal(this._metadata ? 'flows.refreshFailed' : 'flows.loadFailed'));
+      refresh.setAttribute('loading', '');
+      try {
+        await loadInto(region, this._requests, scope, () => loadProjectGraphMetadata(projectId), {
+          clear: () => {
+            this.$.stories = [];
+            this._metadata = null;
+            this.ref.beatPanel.hidden = true;
+          },
+          apply: (metadata) => this._applyMetadata(metadata),
+          isEmpty: (metadata) => metadata.stories.length === 0,
+        });
+      } finally {
+        refresh.removeAttribute('loading');
+      }
+    });
+  }
+
+  _applyMetadata(metadata) {
+    let activeId = this.$.stories?.[this._activeStoryIndex]?.id;
+    let kept = metadata.stories.findIndex((story) => story.id === activeId);
+    this._metadata = metadata;
+    this.$.stories = metadata.stories;
+    if (kept === -1) {
       this._activeStoryIndex = metadata.stories.length > 0 ? 0 : -1;
       this._activeBeatIndex = 0;
-      this._renderStories();
-      this._renderBeat();
-    } catch (err) {
-      this.$.stories = [];
-      this._metadata = normalizeProjectGraphMetadata();
-      this._activeStoryIndex = -1;
-      this._activeBeatIndex = 0;
-      this.ref.storyList.replaceChildren(makeMessage('flows-error', err.message));
-      this.ref.beatPanel.hidden = true;
+    } else {
+      this._activeStoryIndex = kept;
+      this._activeBeatIndex = Math.max(0, Math.min(this._activeBeatIndex, metadata.stories[kept].beats.length - 1));
     }
+    this._renderStories();
+    this._renderBeat();
   }
 
   _renderStories() {
     let stories = this.$.stories || [];
     if (stories.length === 0) {
-      this.ref.storyList.replaceChildren(
-        makeMessage('flows-empty', tPortal('text.noGraphStories')),
-      );
+      this.ref.storyList.replaceChildren();
       this.ref.beatPanel.hidden = true;
       return;
     }

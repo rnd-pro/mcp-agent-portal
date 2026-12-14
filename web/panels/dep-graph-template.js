@@ -48,6 +48,7 @@ export default `
     </form>
   </dialog>
   <sn-loading-overlay slot="overlay" ref="loader"></sn-loading-overlay>
+  <sn-async-state slot="overlay" class="pcb-load-state"></sn-async-state>
   <node-canvas slot="canvas" connection-engine="canvas" label-min-px="11.5" dependency-focus></node-canvas>
   <canvas-graph slot="canvas"></canvas-graph>
   <div slot="stats" class="graph-explorer-stats pcb-stats"></div>

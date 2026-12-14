@@ -41,18 +41,13 @@ pg-graph-flows sn-button .material-symbols-outlined {
   font-size: 16px;
 }
 
-.flows-list {
+.flows-region {
+  min-height: 0;
   overflow: auto;
+}
+
+.flows-list {
   padding: 8px;
-}
-
-.flows-empty,
-.flows-error {
-  min-height: var(--sn-empty-state-min-height);
-}
-
-.flows-error {
-  color: var(--sn-sys-danger);
 }
 
 .flows-story {
