@@ -138,6 +138,11 @@ export class CodeViewer extends Symbiote {
         phrase,
         tPortal(key),
       ]));
+      // The save action stays hidden here, but its label and name are in the page.
+      viewer.set$({
+        saveLabel: tPortal('text.save'),
+        saveTitle: tPortal('codeViewer.saveSource'),
+      });
       viewer.setSourceEngine(loadSourceEngine);
     }
     this._initNavigation();

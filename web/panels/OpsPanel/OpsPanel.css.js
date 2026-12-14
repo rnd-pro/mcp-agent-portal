@@ -12,6 +12,12 @@ pg-ops-panel {
 
   sn-event-feed {
     flex: 1 1 auto;
+    min-height: 0;
+
+    /* The feed's own display rule outranks [hidden]; the pane header above replaces this header. */
+    .sn-event-feed-header[hidden] {
+      display: none;
+    }
   }
 }
 `;
