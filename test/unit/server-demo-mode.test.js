@@ -432,7 +432,7 @@ describe('server demo mode', () => {
     assert.ok(modelsBody.cliModels.length > 0);
     assert.equal(modelsBody.providerAuth.providers.opencode.deepseekConfigured, true);
     assert.ok(modelsBody.defaultModels.claude.some(model => model.id === 'fable'));
-    assert.ok(modelsBody.defaultModels.claude.some(model => model.id === 'claude-fable-5'));
+    assert.ok(modelsBody.defaultModels.claude.some(model => model.id === 'claude-fable-5-2'));
 
     let authRes = makeRes();
     demo.routes['GET /api/settings/provider-auth'](
