@@ -298,8 +298,9 @@ export function createBoardDispatcher(options) {
       let failed = column.automation.closeKind === 'rejected' || Boolean(rejectedChild);
       let detail = card.metadata?.escalation?.lastEscalation?.detail;
       let publication = card.metadata?.publication;
-      let published = publication?.commit
-        ? `; commit ${publication.commit.slice(0, 12)} on ${publication.branch}${publication.baseRef ? `, merged into ${publication.baseRef}` : ''}`
+      let lastCommit = publication?.commits?.at(-1)?.sha ?? null;
+      let published = lastCommit
+        ? `; commit ${lastCommit.slice(0, 12)} on ${publication.branch}${publication.baseRef ? ` (base ${publication.baseRef})` : ''}`
         : '';
       // The answer stays in the Portal chat of the card's last completed execution (P6).
       let answerChatId = service.getRunsForCard(card.id)

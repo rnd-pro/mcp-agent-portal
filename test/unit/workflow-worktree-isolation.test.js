@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -7,7 +8,8 @@ import path from 'node:path';
 import { DEFAULT_WORKFLOW_BOARD_ID } from '../../src/iso/workflow-board.js';
 import { StateGraph } from '../../src/node/state-graph.js';
 import { createWorkflowBoardService } from '../../src/node/workflow-board-service.js';
-import { humanPrincipal } from '../../src/node/server/principal.js';
+import { agentPrincipal, humanPrincipal } from '../../src/node/server/principal.js';
+import { reviewedCommitMessage } from '../../src/node/workflow-commit-gate.js';
 
 // A captured-call stub for the worktree git ops, so these tests exercise the SERVICE's orchestration of
 // the worktree lifecycle (provision on dispatch, commit+merge+cleanup at publish, conflict park, reaper)
@@ -52,7 +54,7 @@ function makeWorktreeStub(overrides = {}) {
       calls.push({ op: 'remove', ...args });
       return { ok: true };
     },
-    reapOrphanWorktrees: async () => { calls.push({ op: 'reap' }); return []; },
+    reapOrphanWorktrees: async ({ liveCardIds }) => { calls.push({ op: 'reap', liveCardIds: [...liveCardIds] }); return []; },
   };
   return { stub: { ...base, ...overrides }, calls };
 }
@@ -233,7 +235,7 @@ describe('per-card worktree isolation (service wiring)', () => {
     assert.equal(lastDelegateCwd(), tmpDir);
   });
 
-  it('stores the /commit review approval, and the publish tail never reviews or mints one', async () => {
+  it('stores the /commit review approval; the release tail never reviews, commits or merges', async () => {
     autonomous();
     plantPublishCard('review-first', { approved: false });
 
@@ -249,68 +251,30 @@ describe('per-card worktree isolation (service wiring)', () => {
 
     calls.length = 0;
     await drive();
-    assert.equal(calls.some(c => c.op === 'review'), false, 'the publish tail does not review or approve');
-    assert.equal(calls.find(c => c.op === 'commit').approval.targetBranch, 'main');
+    assert.equal(calls.some(c => c.op === 'review'), false, 'the release tail does not review or approve');
+    assert.equal(calls.some(c => c.op === 'commit' || c.op === 'merge'), false, 'the release tail never commits or merges');
   });
 
   it('refuses to commit or merge a card whose review stored no approval', async () => {
     autonomous();
     plantPublishCard('no-review', { approved: false });
 
-    await drive();
+    let result = await service.commitCardForCard({ cardId: 'no-review' });
+    assert.equal(result.ok, false);
     assert.equal(calls.some(c => c.op === 'commit'), false, 'nothing is committed without an approval');
     assert.equal(calls.some(c => c.op === 'merge'), false, 'nothing is merged without an approval');
-    assert.notEqual(service.getCard('no-review').columnId, 'done');
+    assert.equal(service.getCard('no-review').columnId, 'commit-publish');
   });
 
-  it('commits + merges the worktree and closes the card at publish, then removes the tree', async () => {
-    autonomous();
-    plantPublishCard('pub-ok');
-
-    let result = await drive();
-
-    let card = service.getCard('pub-ok');
-    assert.equal(card.columnId, 'done', 'a clean merge closes the card to done');
-    assert.equal(card.metadata?.worktree, undefined, 'the worktree pointer is cleared on the closed card');
-    assert.deepEqual(
-      calls.filter(c => ['commit', 'merge', 'remove'].includes(c.op)).map(c => c.op),
-      ['commit', 'merge', 'remove'],
-      'commit → merge → remove ran in order',
-    );
-    assert.ok(result.releaseTail.merged.some(m => m.cardId === 'pub-ok'), 'the merge is reported');
-    assert.ok(result.releaseTail.closed.includes('pub-ok'));
-    assert.equal(calls.some(c => c.op === 'remove' && 'branch' in c), false, 'the card branch is kept');
-    let commitCall = calls.find(c => c.op === 'commit');
-    let mergeMessage = calls.find(c => c.op === 'merge').message;
-    assert.equal(commitCall.approval.targetBranch, 'main', 'the commit gate receives the approval of this pass review');
-    assert.equal(commitCall.baseRef, 'main', 'the gate checks the approval target against the card base');
-    assert.equal(card.metadata.commitApproval.targetBranch, 'main', 'the approval is recorded on the card');
-    assert.ok(card.metadata.commitApproval.reviewedAt, 'the review time is recorded on the card');
-    assert.ok(calls.findIndex(c => c.op === 'preserve') < calls.findIndex(c => c.op === 'merge'), 'evidence is kept before the merge');
-    assert.equal(commitCall.title, 'Card pub-ok', 'the card title is passed to the gate, which keeps it out of the subject');
-    assert.match(mergeMessage, /^chore: merge agent-portal\/pub-ok into main\n/);
-    assert.doesNotMatch(mergeMessage, /Agent Portal|-by:/i, 'no board identity or attribution lines');
-    assert.deepEqual(card.metadata.publication, {
-      branch: 'agent-portal/pub-ok',
-      baseRef: 'main',
-      commit: 'c0ffee',
-      paths: ['src/x.js'],
-      leftOutside: [],
-      evidenceDir: null,
-      checks: commitCall.approval.checks,
-      mergeCommit: 'mergedsha',
-      at: card.metadata.publication.at,
-    });
-  });
-
-  it('parks the card in the decision lane on a merge conflict, keeping the worktree for a human', async () => {
+  // A commit stub whose sha follows the call count, so each commit is distinguishable.
+  function rebuildWithCommitStub() {
     ({ stub, calls } = makeWorktreeStub({
-      mergeWorktree: async ({ branch }) => {
-        calls.push({ op: 'merge', branch });
-        return { ok: false, conflict: true, detail: 'merge conflict in: src/x.js', conflictFiles: ['src/x.js'] };
+      commitWorktree: async ({ worktreePath, approval, title }) => {
+        calls.push({ op: 'commit', worktreePath, approval, title });
+        let sha = `commit${calls.filter(c => c.op === 'commit').length}`;
+        return { ok: true, committed: true, sha, paths: approval.paths, leftOutside: [], checks: approval.checks };
       },
     }));
-    // Rebuild the service with the conflict stub.
     service = createWorkflowBoardService({
       stateGraph: sg, now: () => now++, makeId: (prefix) => `${prefix}-${++idSeq}`,
       projectRoot: tmpDir, proxyManager: makeLedgerProxy(),
@@ -318,18 +282,153 @@ describe('per-card worktree isolation (service wiring)', () => {
       worktreeOps: stub, probeReleaseTests: async () => ({ available: false }),
     });
     autonomous();
-    plantPublishCard('pub-conflict');
+  }
 
-    let result = await drive();
+  // Replace the stored /commit review of a card, as a fresh review of new staged content would.
+  function reviewAgain(id, paths, stagedTree) {
+    let card = service.getCard(id);
+    let approval = { ...card.metadata.commitApproval, stagedTree, paths, reviewedAt: card.metadata.commitApproval.reviewedAt + 1 };
+    sg.commit([{ op: 'set', path: `workflowCards/${id}`, value: {
+      ...card, metadata: { ...card.metadata, commitManifest: paths, commitApproval: approval },
+    } }], 'test:review-again');
+  }
 
-    let card = service.getCard('pub-conflict');
-    assert.equal(card.columnId, 'needs-decision', 'a conflict parks the card in the human-decision lane');
-    assert.equal(card.metadata.escalation.kind, 'needs_decision');
-    assert.ok(card.metadata.worktree, 'the worktree is kept so a human can resolve it');
-    assert.equal(card.metadata.worktree.branch, 'agent-portal/pub-conflict');
-    assert.deepEqual(card.metadata.mergeConflict.files, ['src/x.js']);
-    assert.equal(calls.some(c => c.op === 'remove'), false, 'the worktree is NOT removed on a conflict');
-    assert.ok(result.releaseTail.conflicted.some(c => c.cardId === 'pub-conflict'));
+  it('commits the reviewed manifest on the card branch and keeps the worktree: no merge, no removal', async () => {
+    rebuildWithCommitStub();
+    plantPublishCard('pub-ok');
+
+    let result = await service.commitCardForCard({ cardId: 'pub-ok' });
+
+    let card = service.getCard('pub-ok');
+    assert.equal(result.ok, true);
+    assert.equal(result.commit.sha, 'commit1');
+    assert.deepEqual(card.metadata.publication.commits.map(entry => entry.sha), ['commit1']);
+    assert.equal(card.metadata.publication.commits[0].base, 'main');
+    assert.equal(card.metadata.publication.commits[0].approvalId.length, 16, 'the commit is bound to its approval');
+    assert.deepEqual(card.metadata.publication.commits[0].paths, ['src/x.js']);
+    assert.deepEqual(calls.map(c => c.op), ['commit'], 'only the commit runs: no merge, no preserve, no remove');
+    assert.ok(card.metadata.worktree, 'the worktree survives the commit');
+    assert.equal(card.columnId, 'commit-publish', 'the commit does not move the card');
+  });
+
+  it('takes a second reviewed commit on the same card, bound to its new approval', async () => {
+    rebuildWithCommitStub();
+    plantPublishCard('pub-two');
+    await service.commitCardForCard({ cardId: 'pub-two' });
+    reviewAgain('pub-two', ['src/y.js'], 'tree2');
+
+    let second = await service.commitCardForCard({ cardId: 'pub-two' });
+
+    let commits = service.getCard('pub-two').metadata.publication.commits;
+    assert.equal(second.ok, true);
+    assert.equal(second.idempotent, false);
+    assert.deepEqual(commits.map(entry => entry.sha), ['commit1', 'commit2']);
+    assert.notEqual(commits[0].approvalId, commits[1].approvalId);
+    assert.deepEqual(commits[1].paths, ['src/y.js']);
+    assert.equal(calls.filter(c => c.op === 'commit').length, 2);
+    assert.equal(calls.some(c => c.op === 'merge' || c.op === 'remove'), false);
+  });
+
+  it('a retry of an already committed approval returns the recorded commit without a second commit', async () => {
+    rebuildWithCommitStub();
+    plantPublishCard('pub-retry');
+    await service.commitCardForCard({ cardId: 'pub-retry' });
+
+    let retry = await service.commitCardForCard({ cardId: 'pub-retry' });
+
+    assert.equal(retry.ok, true);
+    assert.equal(retry.idempotent, true);
+    assert.equal(retry.commit.sha, 'commit1');
+    assert.equal(service.getCard('pub-retry').metadata.publication.commits.length, 1, 'no duplicate entry');
+    assert.equal(calls.filter(c => c.op === 'commit').length, 1, 'no second commit');
+  });
+
+  // A real repository: one commit on top of a reviewed base, carrying the given message.
+  function commitOnReviewedBase(id, message) {
+    let wtDir = path.join(tmpDir, `${id}-wt`);
+    fs.mkdirSync(wtDir);
+    let git = (...args) => execFileSync('git', ['-c', 'user.name=test', '-c', 'user.email=test@example.invalid', ...args], { cwd: wtDir, encoding: 'utf8' }).trim();
+    git('init', '-q');
+    fs.writeFileSync(path.join(wtDir, 'a.txt'), 'a\n');
+    git('add', 'a.txt');
+    git('commit', '-q', '-m', 'base');
+    let baseSha = git('rev-parse', 'HEAD');
+    fs.writeFileSync(path.join(wtDir, 'x.js'), 'x\n');
+    git('add', 'x.js');
+    git('commit', '-q', '-m', message);
+    return { wtDir, baseSha, headSha: git('rev-parse', 'HEAD'), stagedTree: git('rev-parse', 'HEAD^{tree}') };
+  }
+
+  // Points a planted card at a real worktree and the reviewed base, staged tree and message of that repository.
+  function pointCardAtRepo(id, wtDir, { baseSha, stagedTree, subject }) {
+    let card = service.getCard(id);
+    sg.commit([{ op: 'set', path: `workflowCards/${id}`, value: {
+      ...card,
+      metadata: {
+        ...card.metadata,
+        worktree: { ...card.metadata.worktree, path: wtDir },
+        commitApproval: { ...card.metadata.commitApproval, baseSha, stagedTree, message: { subject } },
+      },
+    } }], 'test:point-at-repo');
+  }
+
+  it('a commit whose record was lost is recorded on retry: HEAD carries the reviewed tree and message, nothing is committed again', async () => {
+    rebuildWithCommitStub();
+    plantPublishCard('pub-lost');
+    let subject = 'feat(x): add the x module';
+    let repo = commitOnReviewedBase('pub-lost', reviewedCommitMessage({ message: { subject } }, 'pub-lost'));
+    pointCardAtRepo('pub-lost', repo.wtDir, { baseSha: repo.baseSha, stagedTree: repo.stagedTree, subject });
+
+    let result = await service.commitCardForCard({ cardId: 'pub-lost' });
+
+    assert.equal(result.ok, true);
+    assert.equal(result.commit.sha, repo.headSha, 'the reviewed commit at HEAD is recorded');
+    assert.equal(result.commit.subject, subject);
+    assert.deepEqual(service.getCard('pub-lost').metadata.publication.commits.map(entry => entry.sha), [repo.headSha]);
+    assert.equal(calls.some(c => c.op === 'commit'), false, 'nothing is committed again');
+  });
+
+  it('a hand-made commit with the reviewed tree but another message is not adopted as the reviewed commit', async () => {
+    rebuildWithCommitStub();
+    plantPublishCard('pub-manual');
+    let subject = 'feat(x): add the x module';
+    let repo = commitOnReviewedBase('pub-manual', 'chore: a hand-made commit');
+    pointCardAtRepo('pub-manual', repo.wtDir, { baseSha: repo.baseSha, stagedTree: repo.stagedTree, subject });
+
+    let result = await service.commitCardForCard({ cardId: 'pub-manual' });
+
+    assert.notEqual(result.commit?.sha, repo.headSha, 'the hand-made HEAD is not adopted');
+    assert.equal(calls.filter(c => c.op === 'commit').length, 1, 'the reviewed manifest goes through the commit gate');
+  });
+
+  it('the agent that implemented a card may neither commit it nor review its commit; the orchestrator may', async () => {
+    rebuildWithCommitStub();
+    plantPublishCard('pub-exec');
+    let card = service.getCard('pub-exec');
+    sg.commit([{ op: 'set', path: 'workflowCards/pub-exec', value: {
+      ...card,
+      metadata: { ...card.metadata, executedByAgents: ['orchestrator', 'coder-1'], implementedByAgents: ['coder-1'] },
+    } }], 'test:executor');
+    let implementer = agentPrincipal({ slug: 'coder-1' });
+    let orchestrator = agentPrincipal({ slug: 'orchestrator' });
+    let reviewInput = {
+      cardId: 'pub-exec',
+      commitReview: { paths: ['src/x.js'], message: { subject: 'feat(x): add the x module' } },
+    };
+
+    let refusedCommit = await service.commitCardForCard({ cardId: 'pub-exec' }, { principal: implementer });
+    let refusedReview = await service.reviewCardCommitForCard(reviewInput, { principal: implementer });
+
+    assert.equal(refusedCommit.error, 'executor_may_not_commit');
+    assert.equal(refusedReview.error, 'executor_may_not_commit');
+    assert.equal(calls.some(c => c.op === 'commit'), false, 'the implementer commits nothing');
+    assert.equal(service.getCard('pub-exec').metadata.commitApproval.reviewedAt, 900, 'the stored approval is untouched');
+
+    let orchestratorCommit = await service.commitCardForCard({ cardId: 'pub-exec' }, { principal: orchestrator });
+    let orchestratorReview = await service.reviewCardCommitForCard(reviewInput, { principal: orchestrator });
+
+    assert.equal(orchestratorCommit.ok, true);
+    assert.notEqual(orchestratorReview.error, 'executor_may_not_commit');
   });
 
   it('reaps the worktree of a rejected card on the next drive pass', async () => {

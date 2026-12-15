@@ -8,6 +8,7 @@ import { createTaskSource } from '../../tracker-queue/task-sources.js';
 import '../../tracker-queue/google-sheets-source.js';
 import { createTrackerQueue } from '../../tracker-queue/tracker-queue.js';
 import { registerAmendment, unregisterAmendment } from '../../tracker-queue/amendments.js';
+import { registerRedelivery, unregisterRedelivery } from '../../tracker-queue/redeliveries.js';
 import { getWorkflowBoardService } from '../../workflow-board-service.js';
 import { portalSettingsDir, portalStateDir } from '../../ops/portal-paths.js';
 import { withFileLockSync, writeJsonAtomic } from '../../ops/file-lock.js';
@@ -274,6 +275,7 @@ export async function init(portalAPI, config, scope) {
     if (result.ok) tickNow?.();
     return result;
   });
+  registerRedelivery(source.id, args => queue.redeliver(args));
   running = true;
   watching = {
     sourceId: source.id,
@@ -285,7 +287,10 @@ export async function init(portalAPI, config, scope) {
 }
 
 export async function destroy() {
-  if (watching) unregisterAmendment(watching.sourceId);
+  if (watching) {
+    unregisterAmendment(watching.sourceId);
+    unregisterRedelivery(watching.sourceId);
+  }
   running = false;
   if (timer) clearTimeout(timer);
   timer = null;

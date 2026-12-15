@@ -161,7 +161,27 @@ export function createWorkflowBoardRoutes(ctx = {}) {
     'POST /api/workflow-board/cards/commit-review': async (req, res) => {
       try {
         let body = await parseBody(req);
-        let result = await resolveService().reviewCardCommitForCard(body);
+        let result = await resolveService().reviewCardCommitForCard(body, mutationContext(req));
+        json(res, { ...result });
+      } catch (error) {
+        routeError(res, error);
+      }
+    },
+
+    'POST /api/workflow-board/cards/commit': async (req, res) => {
+      try {
+        let body = await parseBody(req);
+        let result = await resolveService().commitCardForCard(body, mutationContext(req));
+        json(res, { ...result });
+      } catch (error) {
+        routeError(res, error);
+      }
+    },
+
+    'POST /api/workflow-board/cards/reconcile-delivered': async (req, res) => {
+      try {
+        let body = await parseBody(req);
+        let result = await resolveService().reconcileDeliveredCard(body, mutationContext(req));
         json(res, { ...result });
       } catch (error) {
         routeError(res, error);

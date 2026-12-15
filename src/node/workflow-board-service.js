@@ -58,12 +58,9 @@ import { prepareDelegateTaskCall } from './proxy/chat-delegate-routing.js';
 import { createWorkspaceDocResultDelivery, resultDocumentOf } from './google-workspace/doc-result-delivery.js';
 import {
   branchAheadOfBase,
-  cardMergeMessage,
   cardWorktreeRoot,
   commitWorktree,
   isGitRepo,
-  mergeWorktree,
-  preserveCardEvidence,
   provisionWorktree,
   reapOrphanWorktrees,
   removeWorktree,
@@ -72,6 +69,7 @@ import {
   verifyStoredCommitApproval,
 } from './workflow-worktree.js';
 import { changesetTouchesCode, probeReleaseGate, probeReleaseTests } from './workflow-board-probes.js';
+import { createCardDelivery } from './workflow-card-delivery.js';
 import { CAP, daemonPrincipal, derivePrincipal, evaluateIntent, INTENT_CAPABILITY } from './server/principal.js';
 import { getStateGraph } from './state-graph.js';
 import { getTeamMemoryRoot } from '../../packages/agent-pool-mcp/src/runtime/paths.js';
@@ -123,7 +121,7 @@ const WORKFLOW_SOURCE = 'workflow-board';
 // touched here; forgeable-escalation-as-gate-evidence is tracked separately.
 // The owner controls' handoff and independent audit records are service-owned as well: an approval a
 // caller could write would close a held card.
-const SERVICE_OWNED_CARD_METADATA = ['worktree', 'worktreeError', 'executedByAgents', 'handoff', 'independentAudit', 'commitApproval'];
+const SERVICE_OWNED_CARD_METADATA = ['worktree', 'worktreeError', 'executedByAgents', 'implementedByAgents', 'handoff', 'independentAudit', 'commitApproval'];
 const DEFAULT_EVENT_LIMIT = 50;
 const MAX_EVENT_LIMIT = 200;
 const COMPACT_CARD_LIMIT = 20;
@@ -713,7 +711,7 @@ export function createWorkflowBoardService(opts = {}) {
     // real git. Production uses the real module against the project repo.
     worktreeOps = {
       isGitRepo, provisionWorktree, reviewCardCommit, runCommitReviewChecks, verifyStoredCommitApproval, commitWorktree,
-      preserveCardEvidence, mergeWorktree, removeWorktree, reapOrphanWorktrees, branchAheadOfBase,
+      removeWorktree, reapOrphanWorktrees, branchAheadOfBase,
     },
     // Specialty map that biases per-card stage-agent selection toward the best-fitting connected
     // agent. Data-driven and overridable so a host can extend the heuristics without forking the scorer.
@@ -927,10 +925,13 @@ export function createWorkflowBoardService(opts = {}) {
     let classifier = classifyWorkflowGraph(board);
     let cards = boardWorkCards(board.id);
     let isRunning = (id) => getRunsForCard(id).some(run => RUNNING_RUN_STATUSES.has(run.status));
+    let { closeColumnId } = releaseTailColumns(board);
     let removed = [];
     for (let card of cards) {
       let wt = cardWorktree(card);
       if (!wt || !classifier.isTerminal(card.columnId) || isRunning(card.id)) continue;
+      // A delivered card keeps its worktree: its uncommitted changes are preserved for an explicit commit.
+      if (card.columnId === closeColumnId) continue;
       // AU14: only the worktree is removed. The card branch stays (a discarded card's branch holds
       // unmerged commits a human may want to inspect; a merged card's branch is the record of its work).
       await worktreeOps.removeWorktree({ repoRoot: wt.repoRoot ?? cardBaseRepo(card), worktreePath: wt.path });
@@ -975,7 +976,9 @@ export function createWorkflowBoardService(opts = {}) {
     for (let card of workCards()) {
       let board = boards[card.boardId];
       if (board && !classifiers.has(board.id)) classifiers.set(board.id, classifyWorkflowGraph(board));
-      if (!board || !classifiers.get(board.id).isTerminal(card.columnId) || isRunning(card.id)) live.add(card.id);
+      // A delivered card keeps its worktree (uncommitted changes, or commits not yet taken): only reject terminals are reaped.
+      let delivered = Boolean(board) && card.columnId === releaseTailColumns(board).closeColumnId && Boolean(cardWorktree(card));
+      if (!board || delivered || !classifiers.get(board.id).isTerminal(card.columnId) || isRunning(card.id)) live.add(card.id);
     }
     return live;
   }
@@ -1617,8 +1620,10 @@ export function createWorkflowBoardService(opts = {}) {
     let nextCard = card;
 
     if (status === 'accepted') {
+      // A stage marker belongs to the column that set it: a move out of that column clears it.
+      let movedFrom = request.toColumnId !== card.columnId ? clearAwaitingHuman(card) : card;
       nextCard = normalizeWorkflowCardInput({
-        ...card,
+        ...movedFrom,
         columnId: request.toColumnId,
         version: card.version + 1,
         updatedAt: ts,
@@ -2277,7 +2282,7 @@ export function createWorkflowBoardService(opts = {}) {
       || wake.hardInterrupt === true
       || args.humanReplyWake === true
       || args.hardInterruptWake === true;
-    if (waiting?.reason === 'human' && !hasWakeCarveOut) {
+    if ((waiting?.reason === 'human' || waiting?.reason === 'hold') && !hasWakeCarveOut) {
       return { ok: false, reason: 'card awaits a human answer; no stage auto-starts', automation };
     }
     if (board.mode !== 'armed' && board.mode !== 'autonomous') {
@@ -5344,11 +5349,13 @@ export function createWorkflowBoardService(opts = {}) {
   function deriveCardWaiting(board, card, opts = {}) {
     let classifier = opts.classifier ?? classifyWorkflowGraph(board);
     let humanLaneId = opts.humanLaneId ?? decisionColumnId(board);
+    let publishColumnId = releaseTailColumns(board).publishColumnId;
     let hasActiveRun = opts.hasActiveRun;
     if (hasActiveRun === undefined) hasActiveRun = Boolean(activeRunForCard(card.id));
     return deriveWorkflowWaiting(card, {
       now: opts.now ?? now(),
       inHumanLane: Boolean(humanLaneId) && card.columnId === humanLaneId,
+      inHoldColumn: Boolean(publishColumnId) && card.columnId === publishColumnId,
       isTerminal: opts.isTerminal ?? classifier.isTerminal(card.columnId),
       hasActiveRun: Boolean(hasActiveRun),
       maxBlockedAgeMs: MAX_BLOCKED_AGE_MS,
@@ -6126,13 +6133,6 @@ export function createWorkflowBoardService(opts = {}) {
     return { status: 'passed', signedBy: 'daemon', reason, at };
   }
 
-  // A check signed off the result of a real probe rather than a bare daemon assertion. `signedBy`
-  // is `daemon-probe` (not `daemon`) and the probe `evidence` rides along so the floor write is
-  // auditable: the pass is backed by observed repository state, not a rubber stamp.
-  function probeSignedCheck(reason, at, evidence) {
-    return { status: 'passed', signedBy: 'daemon-probe', reason, at, evidence };
-  }
-
   // The per-board waiver (if any) that authorizes the daemon to sign a floor check for a card it
   // executed (separated-duty escape, inv 47). Default-off: an absent or approver-less waiver returns
   // null, leaving separated duty fully enforced. A valid waiver carries the human approver who
@@ -6225,8 +6225,8 @@ export function createWorkflowBoardService(opts = {}) {
   // the audit/publish floor gates by hand, so a finished card otherwise sits forever. Autonomous mode
   // delegates that sign-off to the daemon: once a card's audit run has completed cleanly (its latest
   // terminal run is `completed`, with no terminal failure), the daemon signs the audit floor check and
-  // walks the card forward (quality-audit → commit-publish, and — when publishMode is `after_audit` —
-  // commit-publish → done). A card whose latest run terminal-FAILED is left for recovery, never auto
+  // closes the card as delivered (quality-audit → done). It never commits or merges: committing is an
+  // explicit operation (commitCardForCard). A card whose latest run terminal-FAILED is left for recovery, never auto
   // -passed; a card with a live run is never disturbed. Bypasses the transition gates the same way the
   // per-run auto-advance does (daemon bookkeeping reflecting runtime reality), but signs the gates'
   // backing checks so the card's recorded state stays honest and idempotent.
@@ -6474,18 +6474,15 @@ export function createWorkflowBoardService(opts = {}) {
 
   async function driveAutonomousReleaseTail(board, principal, runtimeNow, runtimeTasks) {
     let { auditColumnId, publishColumnId, closeColumnId } = releaseTailColumns(board);
-    let publishMode = normalizeWorkflowBoardAutomation(board.automation).publishMode;
     let advanced = [];
     let closed = [];
-    let merged = [];
-    let conflicted = [];
     let awaitingHuman = [];
     let skippedStale = [];
     let reworked = [];
     // Gate once up-front: if the daemon may not record bookkeeping there is nothing this pass may do —
     // including the worktree commit/merge side effects, which must never outrun their card records.
     if (!gate('daemon.bookkeeping', principal, { boardId: board.id }).ok) {
-      return { advanced, closed, merged, conflicted, awaitingHuman, skippedStale };
+      return { advanced, closed, awaitingHuman, skippedStale };
     }
     // Fenced per-card commit. Every await in this pass (release-test probe, worktree commit/merge)
     // yields the event loop, so a card may have been rewritten since this pass read it (a human reply,
@@ -6519,7 +6516,7 @@ export function createWorkflowBoardService(opts = {}) {
       let latestCard = clone(card);
       let checks = getChecks(card.id);
 
-      // Stage 1 — quality-audit → commit-publish. Proof-contract: completed != approved, AND separated
+      // Audit stage — quality-audit → done. Proof-contract: completed != approved, AND separated
       // duty (inv 47). Advance ONLY when the audit floor is signed by a principal who did NOT execute
       // the card: either it is already signed independently (preferred — a human or qa/code-reviewer
       // via update_item, a signer not in executedBy), or the run reports an explicit PASS and the
@@ -6527,7 +6524,7 @@ export function createWorkflowBoardService(opts = {}) {
       // A daemon that ran the card may not auto-pass its own work on its own authority; absent an
       // independent sign-off or a waiver it is held as needs_audit for a human/re-audit, never shipped.
       // Per-column autonomy gate: a quality-audit column with autoAdvance off parks the card for a human
-      // review/merge instead of auto-advancing it to commit-publish (audit sign-off stays untouched).
+      // review instead of auto-advancing it (audit sign-off stays untouched).
       if (latestCard.columnId === auditColumnId && publishColumnId
         && !columnAutoAdvances(board, auditColumnId)) {
         let marked = markAwaitingHuman(latestCard, board, auditColumnId, runtimeNow);
@@ -6678,39 +6675,46 @@ export function createWorkflowBoardService(opts = {}) {
             if (flags.has('needs_audit')) {
               latestCard = { ...latestCard, recoveryFlags: normalizeRecoveryFlags([...flags].filter(f => f !== 'needs_audit')) };
             }
-            if (!needsPublish) {
-              let delivery = await resultDocumentDelivery(board, latestCard, cardRuns, runtimeTasks, principal, runtimeNow);
-              if (!delivery.close) {
-                cardOps.push(...delivery.ops);
-                commitCardOps(card.id, baseVersion, cardOps);
-                continue;
-              }
-              if (delivery.record) latestCard = withResultDelivery(latestCard, delivery.record);
-              let wt = cardWorktree(latestCard);
-              if (wt) {
-                await worktreeOps.removeWorktree({ repoRoot: wt.repoRoot ?? cardBaseRepo(latestCard), worktreePath: wt.path });
-                latestCard = { ...latestCard, metadata: { ...asObject(latestCard.metadata) } };
-                delete latestCard.metadata.worktree;
-              }
-              let close = runtimeAdvanceCardOps(
-                board, latestCard, closeColumnId, principal, runtimeNow,
-                `Autonomous release tail: audit verdict PASS and no code changes to commit or publish, closing ${card.id} to ${closeColumnId}.`,
+            if (!closeColumnId) {
+              let advance = runtimeAdvanceCardOps(
+                board, latestCard, publishColumnId, principal, runtimeNow,
+                `Autonomous release tail: audit verdict PASS, advancing ${card.id} to ${publishColumnId}.`,
                 'autonomous_release',
               );
-              cardOps.push(...close.ops);
-              latestCard = close.card;
-              closed.push(card.id);
+              cardOps.push(...advance.ops);
+              latestCard = advance.card;
+              advanced.push({ cardId: card.id, toColumnId: publishColumnId });
               commitCardOps(card.id, baseVersion, cardOps);
               continue;
             }
-            let advance = runtimeAdvanceCardOps(
-              board, latestCard, publishColumnId, principal, runtimeNow,
-              `Autonomous release tail: audit verdict PASS, advancing ${card.id} to ${publishColumnId}.`,
+            // Delivered work closes on its audit PASS alone. A card with code keeps its worktree (and any
+            // uncommitted changes) untouched: committing is a separate, explicit operation (commitCardForCard),
+            // which runs the /commit gate (manifest, forbidden paths, hygiene) before anything is committed.
+            let delivery = await resultDocumentDelivery(board, latestCard, cardRuns, runtimeTasks, principal, runtimeNow);
+            if (!delivery.close) {
+              cardOps.push(...delivery.ops);
+              commitCardOps(card.id, baseVersion, cardOps);
+              continue;
+            }
+            if (delivery.record) latestCard = withResultDelivery(latestCard, delivery.record);
+            let wt = cardWorktree(latestCard);
+            if (!needsPublish && wt) {
+              await worktreeOps.removeWorktree({ repoRoot: wt.repoRoot ?? cardBaseRepo(latestCard), worktreePath: wt.path });
+              latestCard = { ...latestCard, metadata: { ...asObject(latestCard.metadata) } };
+              delete latestCard.metadata.worktree;
+            }
+            let close = runtimeAdvanceCardOps(
+              board, latestCard, closeColumnId, principal, runtimeNow,
+              needsPublish
+                ? `Autonomous release tail: audit verdict PASS, closing ${card.id} to ${closeColumnId}; its uncommitted worktree changes are preserved for an explicit commit.`
+                : `Autonomous release tail: audit verdict PASS and no code changes to commit, closing ${card.id} to ${closeColumnId}.`,
               'autonomous_release',
             );
-            cardOps.push(...advance.ops);
-            latestCard = advance.card;
-            advanced.push({ cardId: card.id, toColumnId: publishColumnId });
+            cardOps.push(...close.ops);
+            latestCard = close.card;
+            closed.push(card.id);
+            commitCardOps(card.id, baseVersion, cardOps);
+            continue;
           } else if (!hasActiveEscalation(latestCard)) {
             // The audit did NOT approve the work (FAIL, no verdict, or a daemon self-sign barred by
             // separated duty) AND no escalation episode is open yet — so the problem RETURNS TO THE
@@ -6755,189 +6759,9 @@ export function createWorkflowBoardService(opts = {}) {
         }
       }
 
-      // Stage 2 — commit-publish → done when publishMode delegates the publish to the board AND the
-      // publish column's autoAdvance is on. With autoAdvance off a human owns the merge: the card waits in
-      // commit-publish (marked awaitingHuman) even under publishMode 'after_audit'.
-      if (latestCard.columnId === publishColumnId && closeColumnId && publishMode === 'after_audit'
-        && !flags.has('needs_audit') && !columnAutoAdvances(board, publishColumnId)) {
-        let marked = markAwaitingHuman(latestCard, board, publishColumnId, runtimeNow);
-        if (JSON.stringify(marked.metadata?.awaitingHuman) !== JSON.stringify(latestCard.metadata?.awaitingHuman)) {
-          let held = normalizeWorkflowCardInput({
-            ...marked, version: latestCard.version + 1, updatedAt: runtimeNow, updatedBy: principal.label,
-          }, {
-            id: latestCard.id, actor: principal.label, now: runtimeNow,
-            version: latestCard.version + 1, createdAt: latestCard.createdAt, updatedAt: runtimeNow,
-          });
-          cardOps.push({ op: 'set', path: `workflowCards/${latestCard.id}`, value: held });
-          latestCard = held;
-          awaitingHuman.push(card.id);
-        }
-      } else if (latestCard.columnId === publishColumnId && closeColumnId && publishMode === 'after_audit'
-        && !flags.has('needs_audit')) {
-        let needCleanDiff = !checkPassed(checks.cleanDiff);
-        let needHygiene = !(checkPassed(checks.hygiene) || checkPassed(checks.publicHygiene) || checkPassed(checks.packageHygiene));
-        // The clean-diff/hygiene floor is signed off a REAL probe of the card's working tree, never a
-        // bare daemon signature: there must be a non-empty, junk-free changeset to ship. If the probe
-        // is unavailable (no git repo) or shows an empty diff / hygiene offenders, the card is HELD as
-        // needs_audit rather than auto-closed — fail-closed, so unverifiable work never ships.
-        if (needCleanDiff || needHygiene) {
-          let probe = runReleaseGate(cardWorkingDir(card));
-          if (!probe.available || !probe.hasDiff || !probe.hygiene) {
-            let nextFlags = normalizeRecoveryFlags([...flags, 'needs_audit']);
-            let held = normalizeWorkflowCardInput({
-              ...latestCard, recoveryFlags: nextFlags, version: latestCard.version + 1,
-              updatedAt: runtimeNow, updatedBy: principal.label,
-            }, {
-              id: latestCard.id, actor: principal.label, now: runtimeNow,
-              version: latestCard.version + 1, createdAt: latestCard.createdAt, updatedAt: runtimeNow,
-            });
-            cardOps.push({ op: 'set', path: `workflowCards/${latestCard.id}`, value: held });
-            latestCard = held;
-            commitCardOps(card.id, baseVersion, cardOps);
-            continue;
-          }
-          let evidence = { changedFiles: probe.changedFiles, offenders: probe.offenders };
-          let reason = `autonomous release tail: ${probe.reason}`;
-          checks = {
-            ...checks,
-            ...(needCleanDiff ? { cleanDiff: probeSignedCheck(reason, runtimeNow, evidence) } : {}),
-            ...(needHygiene ? { hygiene: probeSignedCheck(reason, runtimeNow, evidence) } : {}),
-          };
-          cardOps.push(checksSetOp(card.id, checks, runtimeNow, principal));
-        }
-        // Autonomous publish = commit the card's isolated worktree to its branch and merge it back to
-        // base, then close. This is where the autonomous mode "publishes" the work without a human — the
-        // mode owns the merge. A non-isolated card (shared-tree fallback / non-git) skips straight to the
-        // close, leaving its uncommitted changes for a human exactly as before. A merge CONFLICT is the
-        // one case the board cannot self-resolve: the card parks in the decision lane with the conflict
-        // detail and its worktree intact, so a human resolves it instead of the board force-merging.
-        let wt = cardWorktree(latestCard);
-        // AU13: re-read the board mode immediately before the irreversible merge. The release tail
-        // captured `board` (autonomous) at pass start; an operator hitting pause/stop/manual mid-pass
-        // changes the persisted mode, but this in-flight pass held the stale object and would still merge
-        // to base. A fresh read here honours the brake — a card mid-publish stops before the merge (its
-        // committed worktree stays intact for the next autonomous pass or a human).
-        if (wt && ensureBoard(board.id).mode !== 'autonomous') {
-          commitCardOps(card.id, baseVersion, cardOps);
-          continue;
-        }
-        if (wt) {
-          let repoRoot = wt.repoRoot ?? cardBaseRepo(latestCard);
-          // The publish tail commits only the approval a /commit review stored on the card (recordCardCommitReview).
-          // It never mints one here: a missing, stale or drifted approval stops the publish for revalidation.
-          let approval = latestCard.metadata?.commitApproval ?? null;
-          let staleReason = await worktreeOps.verifyStoredCommitApproval({
-            worktreePath: wt.path,
-            approval,
-            manifest: latestCard.metadata?.commitManifest ?? null,
-            audit: latestCard.metadata?.independentAudit ?? null,
-            revision: (await workingRevision(wt.path))?.key ?? null,
-          });
-          let commitRes = staleReason
-            ? { ok: false, committed: false, reason: staleReason }
-            : await worktreeOps.commitWorktree({
-              worktreePath: wt.path,
-              repoRoot,
-              baseRef: wt.baseRef ?? null,
-              approval,
-              cardId: latestCard.id,
-              title: latestCard.title,
-            });
-          // A committed approval keeps its commit SHA, so a crash before the merge retries without a new commit.
-          if (commitRes.committed && approval) {
-            persistCardMetadata(latestCard, metadata => {
-              metadata.commitApproval = { ...metadata.commitApproval, committedSha: commitRes.sha };
-            });
-          }
-          // Private evidence is copied out of the worktree before the merge, so a worktree removed after the
-          // merge cannot take it with it.
-          let evidenceRes = commitRes.ok
-            ? await worktreeOps.preserveCardEvidence({
-              repoRoot,
-              cardId: latestCard.id,
-              worktreePath: wt.path,
-              paths: commitRes.leftOutside ?? [],
-            })
-            : { ok: true };
-          let mergeRes = commitRes.ok && evidenceRes.ok
-            ? await worktreeOps.mergeWorktree({
-              repoRoot,
-              branch: wt.branch,
-              baseRef: wt.baseRef,
-              approvedCommit: commitRes.sha ?? null,
-              message: cardMergeMessage({
-                title: latestCard.title,
-                cardId: latestCard.id,
-                branch: wt.branch,
-                baseRef: wt.baseRef,
-              }),
-            })
-            : {
-              ok: false,
-              conflict: false,
-              detail: commitRes.ok ? `private evidence not preserved: ${evidenceRes.detail}` : commitRes.reason,
-            };
-          if (!mergeRes.ok) {
-            let reason = mergeRes.conflict
-              ? `Autonomous merge of ${card.id} into ${wt.baseRef} hit a conflict (${mergeRes.detail}). Parked for a human to resolve the worktree at ${wt.path} on branch ${wt.branch}.`
-              : `Autonomous publish of ${card.id} could not merge (${mergeRes.detail}). Parked for a human (worktree ${wt.path}, branch ${wt.branch}).`;
-            let park = parkCardForDecisionOps(board, latestCard, reason, {
-              type: 'decision', resolution: 'needs_decision', detail: reason,
-              mergeConflict: { branch: wt.branch, baseRef: wt.baseRef, files: mergeRes.conflictFiles ?? [] },
-            }, principal, runtimeNow, {
-              mergeConflict: { at: runtimeNow, branch: wt.branch, baseRef: wt.baseRef, detail: mergeRes.detail, files: mergeRes.conflictFiles ?? [] },
-            });
-            if (park) {
-              cardOps.push(...park.ops);
-              latestCard = park.card;
-              conflicted.push({ cardId: card.id, branch: wt.branch, files: mergeRes.conflictFiles ?? [] });
-              commitCardOps(card.id, baseVersion, cardOps);
-              continue;
-            }
-            // No decision lane configured — leave the card in publish (fail-closed), keeping any checks
-            // the probe signed above.
-            commitCardOps(card.id, baseVersion, cardOps);
-            continue;
-          }
-          // Merged (or already-merged on a crash-retry). Remove the worktree best-effort (the orphan
-          // reaper backstops a failure here), keep the card branch, and replace the worktree pointer with
-          // the publication record so the closed card names its branch, base and commits.
-          await worktreeOps.removeWorktree({ repoRoot, worktreePath: wt.path });
-          latestCard = { ...latestCard, metadata: { ...asObject(latestCard.metadata) } };
-          delete latestCard.metadata.worktree;
-          latestCard.metadata.publication = {
-            branch: wt.branch,
-            baseRef: wt.baseRef ?? null,
-            commit: commitRes.committed ? commitRes.sha : null,
-            paths: commitRes.paths ?? [],
-            leftOutside: commitRes.leftOutside ?? [],
-            evidenceDir: evidenceRes.dir ?? null,
-            checks: commitRes.checks ?? null,
-            mergeCommit: mergeRes.merged || mergeRes.alreadyMerged ? (mergeRes.sha ?? null) : null,
-            ...(mergeRes.alreadyMerged ? { recoveredMerge: true } : {}),
-            at: runtimeNow,
-          };
-          merged.push({ cardId: card.id, branch: wt.branch });
-        }
-        let delivery = await resultDocumentDelivery(board, latestCard, cardRuns, runtimeTasks, principal, runtimeNow);
-        if (!delivery.close) {
-          cardOps.push(...delivery.ops);
-          commitCardOps(card.id, baseVersion, cardOps);
-          continue;
-        }
-        if (delivery.record) latestCard = withResultDelivery(latestCard, delivery.record);
-        let advance = runtimeAdvanceCardOps(
-          board, latestCard, closeColumnId, principal, runtimeNow,
-          `Autonomous release tail: published, closing ${card.id} to ${closeColumnId}.`,
-          'autonomous_release',
-        );
-        cardOps.push(...advance.ops);
-        latestCard = advance.card;
-        closed.push(card.id);
-      }
       commitCardOps(card.id, baseVersion, cardOps);
     }
-    return { advanced, closed, merged, conflicted, awaitingHuman, skippedStale, reworked };
+    return { advanced, closed, awaitingHuman, skippedStale, reworked };
   }
 
   // Park any card carrying the orchestrator's explicit `needs_human` ask in the human-decision lane (a
@@ -7813,7 +7637,7 @@ export function createWorkflowBoardService(opts = {}) {
       await redriveRefusedAudits(board, principal);
     }
     // Autonomous release tail (drive only, opt-in via board.mode==='autonomous'): walk audited cards
-    // through quality-audit → commit-publish → done so verified work closes without a human. Runs every
+    // through quality-audit → done so verified work closes without a human. Runs every
     // drive pass (not just when this pass committed) so a card parked from an earlier pass — its audit
     // already complete — is still picked up. Requires a real audit verdict (proof-contract).
     let releaseTail = null;
@@ -7990,8 +7814,13 @@ export function createWorkflowBoardService(opts = {}) {
   // The /commit review of a card's worktree: checks the reviewed manifest, message and documentation, then
   // stores the approval the publish tail verifies. The approval binds the audited revision, the base and the
   // staged tree; a failed review clears any earlier approval, so a stale one is never committed.
-  async function reviewCardCommitForCard(args = {}) {
+  async function reviewCardCommitForCard(args = {}, context = {}) {
+    let principal = resolvePrincipal(context);
     let card = getCard(normalizeCardId(args));
+    let verdict = gate('card.control', principal, { boardId: card.boardId, cardId: card.id });
+    if (!verdict.ok) return verdict;
+    let refusal = cardDelivery.executorRefusal(card, principal);
+    if (refusal) return refusal;
     let wt = cardWorktree(card);
     if (!wt) throw new Error(`Workflow card ${card.id} has no isolated worktree to review; run the card in autonomous mode first`);
     let review = asObject(args.commitReview);
@@ -9747,6 +9576,11 @@ export function createWorkflowBoardService(opts = {}) {
     let nextExecutedByAgents = executingAgent
       ? uniqueArray([...textArray(card.metadata?.executedByAgents), executingAgent])
       : textArray(card.metadata?.executedByAgents);
+    // The agents that implemented the card (execute stages only). Separated duty for commit and commit review.
+    let implementingAgent = stageAction === 'execute' ? textOrNull(lease.leaseOwner) : null;
+    let nextImplementedByAgents = implementingAgent
+      ? uniqueArray([...textArray(card.metadata?.implementedByAgents), implementingAgent])
+      : textArray(card.metadata?.implementedByAgents);
     // A delegated card may carry an orchestrator-return subscription (S5). Persist the NORMALIZED
     // record on metadata.subscription beside the entityRefs merge; this only records the subscription
     // (a memberless join normalizes to null and is dropped) — join materialization is an explicit
@@ -9764,6 +9598,7 @@ export function createWorkflowBoardService(opts = {}) {
         ...asObject(card.metadata),
         executedBy: nextExecutedBy,
         ...(nextExecutedByAgents.length ? { executedByAgents: nextExecutedByAgents } : {}),
+        ...(nextImplementedByAgents.length ? { implementedByAgents: nextImplementedByAgents } : {}),
         ...(normalizedSubscription ? { subscription: normalizedSubscription } : {}),
         ...(delegated.technicalContext ? {
           technicalContext: {
@@ -10600,6 +10435,7 @@ export function createWorkflowBoardService(opts = {}) {
       // cannot self-clear, S9c/D4) wakes the card regardless of the park.
       let laneId = decisionColumnId(board);
       let humanParked = waiting?.reason === 'human'
+        || waiting?.reason === 'hold'
         || (laneId && card.columnId === laneId)
         || state.kind === 'needs_human';
       if (humanParked && !humanReplyWake && !hardInterruptWake) continue;
@@ -10683,6 +10519,23 @@ export function createWorkflowBoardService(opts = {}) {
       // still reach a terminal (every card resolves), so the board retires it to the reject terminal as a
       // last-resort discard — a legitimate board terminal, never a fabricated human prompt or park.
       if (state.attemptCount >= maxAttempts * 2 && !humanReplyWake && !hardInterruptWake) {
+        // A card whose latest audit PASSED is delivered work, never a discard: hold it under a named wait.
+        if (checkPassed(getChecks(card.id).audit)) {
+          let reason = `Automatic re-engagement paused for ${card.id}: its audit passed, so the work is delivered and is held for an owner action (close it, or commit it).`;
+          let metadata = { ...card.metadata };
+          delete metadata.escalation;
+          delete metadata.reworkCycles;
+          metadata.awaitingHuman = { stage: card.columnId, action: 'delivered_hold', at: currentNow, detail: reason };
+          let held = normalizeWorkflowCardInput({
+            ...card, metadata, version: card.version + 1, updatedAt: currentNow, updatedBy: principal.label,
+          }, {
+            id: card.id, actor: principal.label, now: currentNow,
+            version: card.version + 1, createdAt: card.createdAt, updatedAt: currentNow,
+          });
+          stateGraph.commit([{ op: 'set', path: `workflowCards/${card.id}`, value: held }], sourceForPrincipal(principal));
+          terminated.push({ cardId: card.id, kind: 'delivered_hold', attempts: state.attemptCount, reason });
+          continue;
+        }
         let rejectColumnId = rejectTerminalColumnId(board);
         if (rejectColumnId) {
           let reason = `Automatic re-engagement exhausted after ${state.attemptCount} attempts without an orchestrator terminal decision; retiring ${card.id} to the reject terminal.`;
@@ -11326,6 +11179,7 @@ export function createWorkflowBoardService(opts = {}) {
 
   let reconcileTick = createReconcileTick({ intervalMs: reconcileTickMs, onError: onReconcileTickError });
 
+  let cardDelivery = createCardDelivery(cardDeliveryDeps());
   let api = {
     ensureBoard,
     getCard,
@@ -11378,6 +11232,8 @@ export function createWorkflowBoardService(opts = {}) {
     defineWorkflowGate,
     releaseDependencies,
     escalateStaleCards,
+    commitCardForCard: cardDelivery.commitCardForCard,
+    reconcileDeliveredCard: cardDelivery.reconcileDeliveredCard,
     auditBoardLiveness,
     resolveRootConvergenceBreaches,
     columnOccupancyAvailable,
@@ -11406,6 +11262,32 @@ export function createWorkflowBoardService(opts = {}) {
     deps: ownerControlDeps(),
   });
   return api;
+
+  // The board internals the card delivery operations use (src/node/workflow-card-delivery.js).
+  function cardDeliveryDeps() {
+    return {
+      gate,
+      resolvePrincipal,
+      getCard,
+      normalizeCardId,
+      cardWorktree,
+      cardBaseRepo,
+      workingRevision,
+      persistCardMetadata,
+      worktreeOps,
+      ensureBoard,
+      releaseTailColumns,
+      rejectTerminalColumnId,
+      getChecks,
+      listEvents,
+      stateGraph,
+      now,
+      newId: prefix => nextId(makeId, prefix),
+      sourceForPrincipal,
+      textOrNull,
+      asObject,
+    };
+  }
 
   // The board internals the owner controls use (src/node/owner-controls/).
   function ownerControlDeps() {

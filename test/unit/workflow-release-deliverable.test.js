@@ -9,8 +9,8 @@ import { StateGraph } from '../../src/node/state-graph.js';
 import { createWorkflowBoardService } from '../../src/node/workflow-board-service.js';
 import { humanPrincipal } from '../../src/node/server/principal.js';
 
-// The autonomous release tail after a passed audit: a card without code changes closes on its verified
-// result, a card with code changes keeps the commit/publish stage.
+// The autonomous release tail after a passed audit: a card closes as delivered on its verified result. The
+// tail never commits or merges; a card with code keeps its worktree for an explicit commit.
 describe('release tail follows the deliverable', () => {
   let tmpDir;
   let sg;
@@ -237,7 +237,7 @@ describe('release tail follows the deliverable', () => {
     assert.ok(result.releaseTail.closed.includes('no-code'));
   });
 
-  it('keeps commit and publication for commits on the card branch', async () => {
+  it('closes a card with commits on its branch without committing, merging or removing its worktree', async () => {
     createService({
       gate: {
         available: true,
@@ -254,15 +254,11 @@ describe('release tail follows the deliverable', () => {
     await drive();
 
     assert.equal(service.getCard('committed').columnId, 'done');
-    assert.deepEqual(calls, [
-      'tests',
-      'commit /wt/committed',
-      'merge agent-portal/committed',
-      'remove /wt/committed',
-    ]);
+    assert.ok(service.getCard('committed').metadata.worktree, 'the worktree is preserved for an explicit commit');
+    assert.equal(calls.some(call => /^(commit|merge|remove) /.test(call)), false, 'the tail performs no Git operation');
   });
 
-  it('closes a declared result-only card outside Git and holds an undeclared one at publication', async () => {
+  it('closes a result-only card outside Git and an undeclared one too, without any commit stage', async () => {
     createService({
       gate: {
         available: false,
@@ -277,7 +273,8 @@ describe('release tail follows the deliverable', () => {
     await drive();
 
     assert.equal(service.getCard('result-only').columnId, 'done');
-    assert.equal(service.getCard('undeclared').columnId, 'commit-publish');
+    assert.equal(service.getCard('undeclared').columnId, 'done');
+    assert.equal(calls.some(call => /^(commit|merge) /.test(call)), false);
   });
 
   it('gives the auditor the result of the work run and keeps the task reply format out of the audit', async () => {

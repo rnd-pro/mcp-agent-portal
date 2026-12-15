@@ -5,6 +5,8 @@ import { tryFileLock } from '../ops/file-lock.js';
 import { createQueueJournal } from './queue-journal.js';
 import { createClaimWriter } from './tracker-claim.js';
 import { createRowWriter } from './tracker-row-writes.js';
+import { createRedeliver } from './redeliver.js';
+import { createTrackerAlert } from './tracker-alert.js';
 import { inputSnapshot } from './input-revision.js';
 import { createTaskEvents } from './tracker-task-events.js';
 import { emptyResult, runReport } from './tracker-reports.js';
@@ -13,6 +15,8 @@ import { DEFAULT_SKIP_STATUSES, PAUSED_STATUS, adoptClaimIntent, createClaimInte
 import { FINGERPRINT_VERSION } from './input-revision.js';
 import {
   DEFAULT_FIELDS,
+  DEFAULT_NOTIFICATIONS,
+  fillTemplate,
   findTask,
   formatTrackerDate,
   mappedPatch,
@@ -80,13 +84,6 @@ import {
  * @property {() => number} [now]
  * @property {(ms: number) => Promise<void>} [sleep]
  */
-
-const DEFAULT_NOTIFICATIONS = {
-  done: 'Done by {owner}: {sessionId}',
-  failed: 'Failed: {reason}',
-  waiting: 'Waiting: {reason}',
-  decision: 'Needs decision: {reason}',
-};
 
 /**
  * The tracker queue: picks tasks assigned to this worker from a shared task source, claims each so that no two
@@ -161,19 +158,7 @@ export function createTrackerQueue(options) {
   let sourceKey = crypto.createHash('sha256').update(source.id).digest('hex').slice(0, 12);
   let journal = createQueueJournal(path.join(stateDir, `${sourceKey}.json`));
   let lockPath = path.join(stateDir, `${sourceKey}.lock`);
-  let alerted = new Set();
-
-  function alert(reason, message, taskId) {
-    let key = `${reason}:${taskId ?? ''}:${message}`;
-    if (alerted.has(key)) return;
-    alerted.add(key);
-    onAlert({
-      type: 'tracker',
-      reason,
-      message,
-      taskId,
-    });
-  }
+  let alert = createTrackerAlert(onAlert);
 
   async function readTasks() {
     let observedAt = now();
@@ -457,10 +442,27 @@ export function createTrackerQueue(options) {
     readTasks,
   });
 
+  let redeliver = createRedeliver({
+    journal,
+    lockPath,
+    lockStaleMs,
+    readTasks,
+    writeRow,
+    donePatch,
+    fields,
+    notifications,
+    dateFormat,
+    now,
+    owner,
+    dispatcher,
+  });
+
   return {
     owner,
     // An owner's scope amendment through the task's row (tracker-amendment.js).
     amendInput,
+    // The board's delivery correction of a finished-as-failed task (see redeliver.js).
+    redeliver,
     /**
      * One pass: reconcile the tasks this installation runs (renew claims, write results back), then claim
      * new tasks up to `concurrency`.
