@@ -349,8 +349,9 @@ function deriveWaitingRecord(card = {}, opts = {}) {
     );
   }
 
-  // A card whose audit PASSED waits for the orchestrator's commit decision (commit_card); this wait does not drive
-  // re-engagement, so the card stays in its audit column instead of returning to ready.
+  // A card whose audit PASSED waits for the orchestrator's commit decision (commit_card) in its audit column. An
+  // unconsumed actionable return during the wait sets wake.actionableReturn, and the re-engagement driver then moves
+  // the card to ready and consumes that return once.
   let commitDecision = objectOrEmpty(metadata.commitDecisionPending);
   if (commitDecision.runId) {
     return waitingRecord('commit_decision', commitDecision.at ?? null, null, 'orchestrator', 'commit_decision', wake);
@@ -1905,6 +1906,8 @@ export function normalizeWorkflowRunInput(input = {}, opts = {}) {
     startedAt: input.startedAt ?? input.started_at ?? now,
     updatedAt: opts.updatedAt ?? input.updatedAt ?? input.updated_at ?? now,
     completedAt: input.completedAt ?? input.completed_at ?? null,
+    // Why the liveness watchdog ended the run: `exited` (worker process gone) or `quiet` (silent past the limit).
+    lostReason: textOrNull(input.lostReason ?? input.lost_reason),
     tokens: nonNegativeIntOrNull(input.tokens ?? input.token_total ?? input.totalTokens),
     usage: normalizeWorkflowUsage(input.usage),
     // API-equivalent cost in USD the CLI reported for the run; null when it reported none (unknown, not 0).

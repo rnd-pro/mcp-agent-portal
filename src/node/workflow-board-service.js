@@ -104,6 +104,17 @@ import { resolveRoute } from './resource-policy/resolve-route.js';
 import { workingContentRevision, workingRevision } from './project-graph/technical-context.js';
 import { pinReadOnlyCheckout, readOnlyStageRun, settleReadOnlyChecks } from './workflow-read-only-check.js';
 import { routeStopDetail, runtimeRouteCheck, runtimeRouteStop, runtimeSuspension } from './workflow-run-controls.js';
+import {
+  RUN_LOST_REASON_EXITED,
+  RUN_LOST_REASON_QUIET,
+  WORKER_ALIVE,
+  WORKER_EXITED,
+  hasLiveWorker,
+  isStaleAuditRefusal,
+  liveWorkerCeilingMs,
+  runWorkerState,
+  taskWorkerState,
+} from './workflow-run-liveness.js';
 import { createOwnerControls } from './owner-controls/owner-controls.js';
 import { cardUsageShares } from '../iso/workflow-card-facts.js';
 import { auditCloseFailure, auditHolds, independentAuditOf } from './owner-controls/independent-audit.js';
@@ -134,6 +145,12 @@ const COMPACT_EVENT_LIMIT = 8;
 const DEFAULT_LEASE_TTL_MS = 30 * 60 * 1000;
 const DEFAULT_RUNTIME_HEARTBEAT_FRESHNESS_MS = 10 * 60 * 1000;
 const DELEGATE_WAIT_MS = 600_000;
+// Runs whose completion wakes an orchestrator that waits for its commit decision: its own commit-decision turn
+// never does, so it cannot wake itself.
+const COMMIT_WAKE_RUN_STAGES = new Set([
+  'execute',
+  'audit',
+]);
 // Liveness watchdog: an active run with no runtime-task activity within this window is treated as a
 // dead/phantom run (worker crashed, was killed externally, or agent-pool lost it) and reconciled to a
 // resumable terminal status. Generous vs. the 10-min freshness window so a slow-but-live worker (which
@@ -589,6 +606,31 @@ function extractTaskIdFromDelegateResult(result) {
 // surfaces as a failed run rather than looping in the admission queue.
 function isCapacityRejectionError(message) {
   return Boolean(classifyAdmissionRefusal(textOrNull(message)));
+}
+
+/**
+ * The card with a metadata or column patch, versioned and stamped by the acting principal.
+ * @param {object} card
+ * @param {object} patch
+ * @param {number} at
+ * @param {{label: string}} principal
+ * @returns {object}
+ */
+function cardWithMetadata(card, patch, at, principal) {
+  return normalizeWorkflowCardInput({
+    ...card,
+    ...patch,
+    version: card.version + 1,
+    updatedAt: at,
+    updatedBy: principal.label,
+  }, {
+    id: card.id,
+    actor: principal.label,
+    now: at,
+    version: card.version + 1,
+    createdAt: card.createdAt,
+    updatedAt: at,
+  });
 }
 
 // A pre-delegate orchestrate throw that is TRANSIENT — a resource that will free (stage/board capacity,
@@ -5802,7 +5844,9 @@ export function createWorkflowBoardService(opts = {}) {
     if (!escalation) return null;
     // A blocked turn while the card waits for the commit decision keeps the hold and asks a human: never a rework
     // that would start an execute run on an audited change.
-    if (metadata.commitDecisionPending && escalation.kind !== 'needs_human') {
+    // A stale-audit refusal keeps its kind: the board re-runs the audit for it and starts no execute run.
+    let staleAuditRefusal = escalation.kind === 'insufficient_permission' && isStaleAuditRefusal(escalation.detail);
+    if (metadata.commitDecisionPending && escalation.kind !== 'needs_human' && !staleAuditRefusal) {
       escalation = normalizeWorkflowEscalation({ ...escalation, kind: 'needs_decision' }, {
         now: currentNow,
         raisedBy: ESCALATION_ACTOR,
@@ -6396,6 +6440,36 @@ export function createWorkflowBoardService(opts = {}) {
       createdAt: card.createdAt,
       updatedAt: at,
     });
+  }
+
+  // A completed execute or audit run on a card waiting for its commit decision wakes the orchestrator once: the return
+  // is keyed by the run, so a repeated pass coalesces into the same return.
+  /**
+   * The card with the commit-wait return of a completed execute or audit run.
+   * @param {object} card
+   * @param {{id: string}} run
+   * @param {number} at
+   * @param {{label: string}} principal
+   * @returns {object}
+   */
+  function wakeForCompletedRun(card, run, at, principal) {
+    let event = normalizeWorkflowReturnEvent({
+      kind: 'discovered',
+      detail: `Run ${run.id} completed on ${card.id} while it waits for the commit decision: `
+        + 'review its result, then commit or record the decision.',
+    }, {
+      now: at,
+      correlationId: card.id,
+      raisedBy: principal.label,
+      eventId: `commit-wait-${run.id}`,
+    });
+    let returns = coalesceReturnEvents(card.metadata?.returns, event);
+    return cardWithMetadata(card, {
+      metadata: {
+        ...card.metadata,
+        returns,
+      },
+    }, at, principal);
   }
 
   function commitDecisionNote(decision) {
@@ -7320,10 +7394,22 @@ export function createWorkflowBoardService(opts = {}) {
         // resume) instead of wedging "running" forever: a phantom-active run otherwise blocks its own
         // re-engagement (self-feed guard), holds its file scope, and cannot be deleted.
         let watchdogLost = false;
+        let watchdogReason = null;
         if (RUNNING_RUN_STATUSES.has(run.status) && (nextStatus === null || nextStatus === 'running')) {
           let lastActivityAt = latestRuntimeTaskTimestamp(run, runtimeTasks);
           let referenceAt = lastActivityAt ?? Number(run.updatedAt ?? run.startedAt ?? 0);
-          if (referenceAt > 0 && (currentNow - referenceAt) > DEFAULT_RUNTIME_STALE_RUN_MS) {
+          let silentMs = currentNow - referenceAt;
+          let workers = runWorkerState(run, runtimeTasks);
+          // A live worker is quiet only past its route's own ceiling; with no recorded hard limit, Agent Pool ends it.
+          let quietLimitMs = workers === WORKER_ALIVE
+            ? liveWorkerCeilingMs(run, DEFAULT_RUNTIME_HEARTBEAT_FRESHNESS_MS)
+            : DEFAULT_RUNTIME_STALE_RUN_MS;
+          if (referenceAt > 0 && workers === WORKER_EXITED && silentMs > DEFAULT_RUNTIME_HEARTBEAT_FRESHNESS_MS) {
+            watchdogReason = RUN_LOST_REASON_EXITED;
+          } else if (referenceAt > 0 && quietLimitMs !== null && silentMs > quietLimitMs) {
+            watchdogReason = RUN_LOST_REASON_QUIET;
+          }
+          if (watchdogReason) {
             nextStatus = 'error';
             watchdogLost = true;
           }
@@ -7456,6 +7542,7 @@ export function createWorkflowBoardService(opts = {}) {
         let nextRun = normalizeWorkflowRunInput({
           ...run,
           status: nextStatus,
+          lostReason: watchdogLost ? watchdogReason : run.lostReason ?? null,
           stopped: stoppedRunOf(run, runtimeTasks),
           completedAt: terminal ? completedAt : run.completedAt,
           tokens: runtimeTaskTokenTotal(run, runtimeTasks) ?? run.tokens ?? null,
@@ -7490,6 +7577,12 @@ export function createWorkflowBoardService(opts = {}) {
         if (heldForHuman) {
           latestCard = markAwaitingHuman(latestCard, board, latestCard.columnId, currentNow);
           nextColumnId = latestCard.columnId;
+        }
+        let commitWait = latestCard.metadata?.commitDecisionPending;
+        if (terminal && nextStatus === 'completed' && commitWait && commitWait.runId !== run.id
+          && COMMIT_WAKE_RUN_STAGES.has(run.roleRouting?.stage)) {
+          latestCard = wakeForCompletedRun(latestCard, run, currentNow, principal);
+          cardChanged = true;
         }
         let flags = new Set(normalizeRecoveryFlags(latestCard.recoveryFlags));
         if (terminal) {
@@ -9166,13 +9259,15 @@ export function createWorkflowBoardService(opts = {}) {
   }
 
   // The delegate call waits for the run's whole turn, so its limit is an inactivity limit: a run whose chat or task
-  // still shows fresh activity is not lost, only one that has gone quiet past the limit is.
+  // still shows fresh activity, or whose worker process still runs, is not lost; only one that has gone quiet past
+  // the limit with no live worker is.
   async function delegateRunStillProgressing(chatId, runId, context) {
     let tasks = await readRuntimeTasks(context);
     let currentNow = now();
     return [...tasks.values()].some(task => {
       let ownTask = (Boolean(chatId) && (task.chatId === chatId || task.chat_id === chatId)) || task.workflowRunId === runId;
       if (!ownTask) return false;
+      if (taskWorkerState(task) === WORKER_ALIVE) return true;
       if (!RUNTIME_RUNNING_STATUSES.has(String(task.status ?? task.state ?? '').toLowerCase())) return false;
       let activityAt = Number(runtimeTaskTimestamp(task));
       return Number.isFinite(activityAt) && currentNow - activityAt <= DEFAULT_RUNTIME_HEARTBEAT_FRESHNESS_MS;
@@ -9780,6 +9875,9 @@ export function createWorkflowBoardService(opts = {}) {
       throw new Error(`Workflow board ${board.id} mode ${board.mode} does not allow automatic orchestration.`);
     }
     let stageAction = cardColumnAction(board, card);
+    if (stageAction === 'execute' && card.metadata?.commitDecision) {
+      throw new Error(`Workflow card ${card.id} has a recorded commit decision; no execute run starts for it.`);
+    }
     if (!activeRecoveryColumnIds(board).includes(card.columnId)) {
       throw new Error(`Workflow card ${card.id} in column ${card.columnId} is not eligible for orchestration.`);
     }
@@ -9827,6 +9925,16 @@ export function createWorkflowBoardService(opts = {}) {
         idempotent: true,
         sideEffects: [],
       };
+    }
+    if (stageAction === 'execute' && !args.force) {
+      let runtimeTasks = await readRuntimeTasks(context);
+      let executeRuns = getRunsForCard(card.id).filter(run => run.roleRouting?.stage === 'execute');
+      if (hasLiveWorker(executeRuns, runtimeTasks)) {
+        throw transientAdmissionError(
+          `Workflow card ${card.id} still has a live executor on its worktree; `
+            + 'the new execute run waits until that worker exits.',
+        );
+      }
     }
     // A card whose complexity the policy routes straight to execution needs no planning turn: its task is
     // the plan, made without a model, and the card waits in the execute stage's queue.
@@ -10693,6 +10801,169 @@ export function createWorkflowBoardService(opts = {}) {
     };
   }
 
+  /**
+   * Whether an escalation state is a stale-audit refusal.
+   * @param {object} state
+   * @returns {boolean}
+   */
+  function isStaleAuditEscalation(state) {
+    return state.kind === 'insufficient_permission' && isStaleAuditRefusal(state.lastEscalation?.detail);
+  }
+
+  /**
+   * The number of audit restarts the board has already made for a card.
+   * @param {{metadata?: object}} card
+   * @returns {number}
+   */
+  function staleAuditRestartsOf(card) {
+    return Number(card.metadata?.staleAuditRestarts ?? 0);
+  }
+
+  // The board's answer to a stale-audit refusal. The passed audit is invalidated and the card goes back to its audit
+  // column, and a new audit run is requested for it. The escalation is cleared only once that run is delivered;
+  // otherwise it stays on the card with an accrued attempt and backoff, so the re-engagement loop retries it until
+  // the restart limit ends the cycle.
+  /**
+   * Invalidates the passed audit of a stale-audit card, requests a new audit run and reports the outcome.
+   * @param {object} board
+   * @param {object} card
+   * @param {object} state
+   * @param {object} context
+   * @param {number} currentNow
+   * @returns {Promise<object>}
+   */
+  async function restartStaleAudit(board, card, state, context, currentNow) {
+    let principal = context.principal;
+    let auditColumnId = columnIdByAction(board, 'audit');
+    let reason = `Re-audit of ${card.id}: the commit was refused because its artifacts changed after the audit; `
+      + 'the board re-runs the audit instead of an execute run.';
+    let restarts = staleAuditRestartsOf(card) + 1;
+    let metadata = {
+      ...card.metadata,
+      staleAuditRestarts: restarts,
+    };
+    delete metadata.commitDecisionPending;
+    delete metadata.commitDecision;
+    let checks = {
+      ...getChecks(card.id),
+      audit: {
+        status: 'stale',
+        reason,
+        at: currentNow,
+      },
+    };
+    let restartedCard = cardWithMetadata(card, {
+      columnId: auditColumnId,
+      lifecycle: 'idle',
+      recoveryFlags: normalizeRecoveryFlags((card.recoveryFlags ?? []).filter(flag => flag !== 'needs_audit')),
+      metadata,
+    }, currentNow, principal);
+    let ops = [
+      {
+        op: 'set',
+        path: `workflowCards/${card.id}`,
+        value: restartedCard,
+      },
+      checksSetOp(card.id, checks, currentNow, principal),
+    ];
+    if (card.columnId !== auditColumnId) {
+      let eventId = nextId(makeId, 'escalation');
+      ops.push({
+        op: 'set',
+        path: `workflowTransitions/${eventId}`,
+        value: normalizeWorkflowTransitionEvent({
+          id: eventId,
+          eventType: 'transition',
+          boardId: board.id,
+          cardId: card.id,
+          fromColumnId: card.columnId,
+          toColumnId: auditColumnId,
+          actor: principal.label,
+          mode: 'auto',
+          reason,
+          status: 'accepted',
+          sideEffects: [
+            {
+              type: 'audit_restart',
+              detail: reason,
+            },
+          ],
+        }, {
+          id: eventId,
+          now: currentNow,
+        }),
+      });
+    }
+    stateGraph.commit(ops, sourceForPrincipal(principal));
+
+    let outcome;
+    try {
+      outcome = await maybeAutoOrchestrateCard(board, getCard(card.id), {
+        boardId: board.id,
+        cardId: card.id,
+        reason,
+      }, context);
+    } catch (error) {
+      outcome = {
+        ok: false,
+        error: error.message,
+      };
+    }
+    let delivered = Boolean(outcome?.ok) && outcome?.status !== 'blocked';
+    let latest = getCard(card.id);
+    if (delivered) {
+      let released = {
+        ...consumeActionableReturns(latest.metadata, currentNow),
+      };
+      delete released.escalation;
+      let value = cardWithMetadata(
+        latest,
+        {
+          metadata: released,
+        },
+        currentNow,
+        principal,
+      );
+      stateGraph.commit([
+        {
+          op: 'set',
+          path: `workflowCards/${card.id}`,
+          value,
+        },
+      ], sourceForPrincipal(principal));
+      return {
+        cardId: card.id,
+        kind: 'audit_restarted',
+        reason,
+      };
+    }
+    let attemptCount = state.attemptCount + 1;
+    let escalation = normalizeWorkflowEscalationState({
+      ...state,
+      attemptCount,
+      nextAttemptAt: currentNow
+        + Math.min(DEFAULT_ESCALATION_BACKOFF_MS * 2 ** (attemptCount - 1), MAX_ESCALATION_BACKOFF_MS),
+    });
+    let value = cardWithMetadata(latest, {
+      metadata: {
+        ...latest.metadata,
+        escalation,
+      },
+    }, currentNow, principal);
+    stateGraph.commit([
+      {
+        op: 'set',
+        path: `workflowCards/${card.id}`,
+        value,
+      },
+    ], sourceForPrincipal(principal));
+    return {
+      cardId: card.id,
+      kind: 'audit_restart_pending',
+      reason: outcome?.error ?? outcome?.reason ?? 'audit not dispatched',
+    };
+  }
+
   // Escalation re-engagement loop. This is the ONLY place the attempt counter advances — it bumps
   // the count and pushes the backoff window in the same durable commit, BEFORE re-engaging the
   // orchestrator, so the cap is always reachable regardless of how the re-engaged run resolves. The
@@ -10801,7 +11072,7 @@ export function createWorkflowBoardService(opts = {}) {
         || waiting?.reason === 'hold'
         || (laneId && card.columnId === laneId)
         || state.kind === 'needs_human'
-        || (state.kind === 'needs_decision' && Boolean(card.metadata?.commitDecisionPending));
+        || (state.kind === 'needs_decision' && Boolean(card.metadata?.commitDecisionPending) && !wake.actionableReturn);
       if (humanParked && !humanReplyWake && !hardInterruptWake) continue;
       // A card with an UNSATISFIED dependency must wait for its release tick, not re-engage — but only
       // AFTER the guards above: a `needs_human` park stays a human's turn (never silently re-blocked),
@@ -10931,6 +11202,12 @@ export function createWorkflowBoardService(opts = {}) {
         }
       }
 
+      // A stale audit is the only blocker of an escalated commit: the board requests a new audit, never an execute run.
+      if (isStaleAuditEscalation(state) && staleAuditRestartsOf(card) < DEFAULT_AUDIT_REWORK_LIMIT) {
+        let restart = await restartStaleAudit(board, card, state, daemonContext, currentNow);
+        if (restart) terminated.push(restart);
+        continue;
+      }
       // Accrue FIRST, durably, before re-engaging — the central loop-safety invariant. An escalation
       // card bumps its attempt counter and pushes the backoff window; a card driven purely by a queued
       // return (no active escalation) accrues no phantom escalation state — `consumedAt` below is its

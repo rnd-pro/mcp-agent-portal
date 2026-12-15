@@ -163,6 +163,15 @@ export function createCardDelivery(deps) {
     let approval = card.metadata?.commitApproval ?? null;
     let approvalId = commitApprovalId(approval);
     let recorded = approvalId ? publicationCommits(card).find(entry => entry.approvalId === approvalId) : null;
+    if (recorded && card.metadata?.commitDecisionPending) {
+      return {
+        ok: false,
+        error: 'decision_required',
+        cardId: card.id,
+        reason: 'the commit is recorded and the card waits for the commit decision: call commit_card again with '
+          + 'decision finish or no_commit as a top-level argument, not inside commitReview',
+      };
+    }
     if (recorded) return { ok: true, idempotent: true, cardId: card.id, commit: recorded };
     let recoveredSha = await headCommitOfApproval(wt, approval, card.id);
     let commit;
