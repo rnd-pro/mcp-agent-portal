@@ -121,7 +121,7 @@ describe('tracker queue on the workflow board', () => {
             publication: {
               branch: 'agent-portal/tracker-ops-7',
               baseRef: 'rnd-pro/ops-7',
-              commit: '0123456789abcdef0123',
+              commits: [{ sha: '0123456789abcdef0123', subject: 'feat: x', paths: ['src/x.js'], base: 'rnd-pro/ops-7', approvalId: 'a1', at: 1 }],
             },
           },
         },
@@ -138,7 +138,7 @@ describe('tracker queue on the workflow board', () => {
     row = JSON.parse(fs.readFileSync(filePath, 'utf8')).rows[0];
     assert.equal(row.status, 'Done');
     assert.equal(row.claim, '');
-    assert.equal(row.output, 'Board agent-workflow-default, card tracker-ops-7 (Done); commit 0123456789ab on agent-portal/tracker-ops-7, merged into rnd-pro/ops-7');
+    assert.equal(row.output, 'Board agent-workflow-default, card tracker-ops-7 (Done); commit 0123456789ab on agent-portal/tracker-ops-7 (base rnd-pro/ops-7)');
     assert.equal(await dispatcher.status('missing-card'), 'unknown');
   });
 

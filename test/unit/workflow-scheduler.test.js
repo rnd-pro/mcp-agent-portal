@@ -1118,8 +1118,8 @@ describe('workflow runtime reconcile auto-advance + on_enter drive', () => {
     return new Map([[`task-${cardId}`, { id: `task-${cardId}`, status: 'completed', completedAt: 1500, events: [{ text }] }]]);
   }
 
-  it('autonomous tail: a PASS verdict signs the audit floor check and advances to commit-publish', async () => {
-    // Pin publishMode 'manual' so the card halts at commit-publish (the L5 default auto-merges to done).
+  it('autonomous tail: a PASS verdict closes the card as delivered', async () => {
+    // Pin publishMode 'manual': a PASS closes the card without forcing a commit-publish transition.
     service.updateWorkflowBoard({ mode: 'autonomous', automation: { publishMode: 'manual' } }, { gatedBy: 'board.control' });
     let cardId = plantAuditedCard('aud-pass');
 
@@ -1128,12 +1128,12 @@ describe('workflow runtime reconcile auto-advance + on_enter drive', () => {
     );
 
     let card = service.getCard(cardId);
-    assert.equal(card.columnId, 'commit-publish', 'a PASS verdict advances the card past quality-audit');
+    assert.equal(card.columnId, 'done', 'a PASS verdict closes the card as delivered');
     let checks = sg.get(`workflowChecks/${cardId}`)?.checks ?? {};
     assert.equal(checkPassed(checks.audit), true, 'the daemon signed the audit floor check on a real verdict');
     assert.equal(checks.audit.signedBy, 'daemon', 'the signature records the daemon as the signer');
-    assert.ok(result.releaseTail.advanced.some(item => item.cardId === cardId && item.toColumnId === 'commit-publish'));
-    assert.equal(result.releaseTail.closed.includes(cardId), false, 'manual publishMode does not auto-close');
+    assert.ok(result.releaseTail.closed.includes(cardId));
+    assert.equal(result.releaseTail.advanced.some(item => item.toColumnId === 'commit-publish'), false, 'no commit-publish transition is forced');
   });
 
   it('autonomous tail: ignores non-audit terminal runs instead of treating them as audit no-verdict', async () => {
@@ -1223,8 +1223,8 @@ describe('workflow runtime reconcile auto-advance + on_enter drive', () => {
     );
 
     let card = service.getCard(cardId);
-    assert.equal(card.columnId, 'commit-publish', 'an independent sign-off advances the card');
-    assert.ok(result.releaseTail.advanced.some(i => i.cardId === cardId && i.toColumnId === 'commit-publish'));
+    assert.equal(card.columnId, 'done', 'an independent sign-off advances the card');
+    assert.ok(result.releaseTail.closed.includes(cardId));
   });
 
   it('autonomous tail: a configured reviewer agent PASS run is an independent sign-off (no human needed)', async () => {
@@ -1238,11 +1238,11 @@ describe('workflow runtime reconcile auto-advance + on_enter drive', () => {
     );
 
     let card = service.getCard(cardId);
-    assert.equal(card.columnId, 'commit-publish', 'an independent reviewer-agent PASS advances the card autonomously');
+    assert.equal(card.columnId, 'done', 'an independent reviewer-agent PASS advances the card autonomously');
     let audit = sg.get(`workflowChecks/${cardId}`)?.checks?.audit;
     assert.equal(checkPassed(audit), true, 'the floor is signed on the reviewer PASS');
     assert.equal(audit.signedBy, 'code-reviewer', 'the sign is attributed to the independent reviewer, not the daemon');
-    assert.ok(result.releaseTail.advanced.some(i => i.cardId === cardId && i.toColumnId === 'commit-publish'));
+    assert.ok(result.releaseTail.closed.includes(cardId));
   });
 
   it('autonomous tail: a PASS run owned by a non-reviewer agent is NOT an independent sign-off (held)', async () => {
@@ -1272,12 +1272,12 @@ describe('workflow runtime reconcile auto-advance + on_enter drive', () => {
     );
 
     let card = service.getCard(cardId);
-    assert.equal(card.columnId, 'commit-publish', 'the waiver authorizes the daemon self-sign+advance');
+    assert.equal(card.columnId, 'done', 'the waiver authorizes the daemon self-sign+advance');
     let audit = sg.get(`workflowChecks/${cardId}`)?.checks?.audit;
     assert.equal(checkPassed(audit), true, 'the audit floor is signed under the waiver');
     assert.equal(audit.signedBy, 'daemon', 'the daemon is recorded as the signer');
     assert.equal(audit.waiver.approver, 'local-human', 'the waiver approver is recorded for attribution');
-    assert.ok(result.releaseTail.advanced.some(i => i.cardId === cardId && i.toColumnId === 'commit-publish'));
+    assert.ok(result.releaseTail.closed.includes(cardId));
   });
 
   it('release gate: a PASS verdict still runs the unit suite — a failing run holds the card, never ships', async () => {
@@ -1298,7 +1298,7 @@ describe('workflow runtime reconcile auto-advance + on_enter drive', () => {
     assert.ok(result.releaseTail.reworked.some(i => i.cardId === cardId), 'the release tail reports the rework');
   });
 
-  it('release gate: a PASS verdict with a green unit suite advances to commit-publish', async () => {
+  it('release gate: a PASS verdict with a green unit suite closes the card as delivered', async () => {
     service.updateWorkflowBoard({ mode: 'autonomous' }, { gatedBy: 'board.control' });
     let cardId = plantAuditedCard('aud-testpass');
     releaseTestVerdict = { available: true, passed: true, passing: 869, reason: 'unit tests passed (869)' };
@@ -1308,8 +1308,8 @@ describe('workflow runtime reconcile auto-advance + on_enter drive', () => {
     );
 
     let card = service.getCard(cardId);
-    assert.equal(card.columnId, 'commit-publish', 'a green suite plus a PASS verdict advances the card');
-    assert.ok(result.releaseTail.advanced.some(i => i.cardId === cardId && i.toColumnId === 'commit-publish'));
+    assert.equal(card.columnId, 'done', 'a green suite plus a PASS verdict advances the card');
+    assert.ok(result.releaseTail.closed.includes(cardId));
   });
 
   // AU21: expected-red is a STRUCTURED, SCOPED contract — a typed `metadata.expectedRedTests` allow-list,
@@ -1344,7 +1344,7 @@ describe('workflow runtime reconcile auto-advance + on_enter drive', () => {
     return cardId;
   }
 
-  it('release gate: a structured expected-red contract advances when EVERY failing test is declared', async () => {
+  it('release gate: a structured expected-red contract closes when EVERY failing test is declared', async () => {
     let cardId = plantExpectedRed('aud-expected-red', {
       declared: ['downstream slice'],
       failingNames: ['downstream slice A regenerates', 'downstream slice B regenerates'],
@@ -1357,13 +1357,13 @@ describe('workflow runtime reconcile auto-advance + on_enter drive', () => {
     );
 
     let advanced = service.getCard(cardId);
-    assert.equal(advanced.columnId, 'commit-publish', 'a fully-declared expected-red set lets audit advance');
+    assert.equal(advanced.columnId, 'done', 'a fully-declared expected-red set lets audit close');
     let audit = sg.get(`workflowChecks/${cardId}`)?.checks?.audit;
     assert.equal(checkPassed(audit), true, 'the audit floor is still signed');
     assert.equal(audit.signedBy, 'qa-engineer');
     assert.equal(audit.releaseTests.expectedRed, true);
     assert.deepEqual(audit.releaseTests.declared, ['downstream slice']);
-    assert.ok(result.releaseTail.advanced.some(i => i.cardId === cardId && i.toColumnId === 'commit-publish'));
+    assert.ok(result.releaseTail.closed.includes(cardId));
   });
 
   it('release gate: an UNDECLARED failing test (a real regression riding along) HOLDS, does not advance', async () => {
@@ -1466,7 +1466,7 @@ describe('workflow runtime reconcile auto-advance + on_enter drive', () => {
       { drive: true },
     );
 
-    assert.equal(service.getCard(cardId).columnId, 'commit-publish', 'an independent reviewer PASS advances the card');
+    assert.equal(service.getCard(cardId).columnId, 'done', 'an independent reviewer PASS advances the card');
   });
 
   it('release gate: a docs-only changeset skips the unit suite (nothing to verify) and advances', async () => {
@@ -1483,9 +1483,9 @@ describe('workflow runtime reconcile auto-advance + on_enter drive', () => {
     );
 
     let card = service.getCard(cardId);
-    assert.equal(card.columnId, 'commit-publish', 'a docs-only change is not gated on the unit suite');
+    assert.equal(card.columnId, 'done', 'a docs-only change is not gated on the unit suite');
     assert.equal(card.recoveryFlags.includes('needs_audit'), false, 'not held for rework');
-    assert.ok(result.releaseTail.advanced.some(i => i.cardId === cardId && i.toColumnId === 'commit-publish'));
+    assert.ok(result.releaseTail.closed.includes(cardId));
   });
 
   it('proof-contract: a completed audit run with NO verdict is held as needs_audit, never auto-passed', async () => {
@@ -1612,33 +1612,26 @@ describe('workflow runtime reconcile auto-advance + on_enter drive', () => {
       `a daemon-executed card with an independently-signed PASS audit must advance out of quality-audit; stuck in ${card.columnId}`);
   });
 
-  it('autonomous tail + publishMode after_audit: walks a verdict-passed card all the way to done', async () => {
+  it('autonomous tail + publishMode after_audit: a verdict-passed card closes as delivered, skipping commit-publish', async () => {
     service.updateWorkflowBoard(
       { mode: 'autonomous', automation: { publishMode: 'after_audit' } }, { gatedBy: 'board.control' },
     );
-    // A real working tree with a non-empty, junk-free diff so the release-tail probe (not a daemon
-    // rubber-stamp) signs the clean-diff/hygiene floor.
-    let cardId = plantAuditedCard('aud-close', 'completed', { cwd: makeGitRepo('close') });
+    let repo = makeGitRepo('close', { dirtyPaths: ['src/feature.js'] });
+    let cardId = plantAuditedCard('aud-close', 'completed', { cwd: repo });
 
     let result = await service.reconcileWorkflowRuntimeTasks(
       { boardId: DEFAULT_WORKFLOW_BOARD_ID }, verdictTasks(cardId, 'WORKFLOW_RESULT: pass'), { drive: true },
     );
 
     let card = service.getCard(cardId);
-    assert.equal(card.columnId, 'done', 'after_audit publishMode closes the card autonomously');
+    assert.equal(card.columnId, 'done', 'a passed audit closes the card as delivered');
     let checks = sg.get(`workflowChecks/${cardId}`)?.checks ?? {};
     assert.equal(checkPassed(checks.audit), true, 'audit floor check signed');
-    assert.equal(checkPassed(checks.cleanDiff), true, 'clean-diff floor check signed');
-    assert.equal(checkPassed(checks.hygiene), true, 'hygiene floor check signed');
-    // The clean-diff/hygiene pass is backed by a real probe, not a bare daemon signature.
-    assert.equal(checks.cleanDiff.signedBy, 'daemon-probe', 'clean-diff signed off a real probe');
-    assert.equal(checks.hygiene.signedBy, 'daemon-probe', 'hygiene signed off a real probe');
-    assert.ok(checks.cleanDiff.evidence.changedFiles >= 1, 'probe evidence records the real changeset');
     assert.ok(result.releaseTail.closed.includes(cardId), 'the card is reported closed');
-    // A runtime transition event captures each leg of the autonomous walk.
+    assert.equal(fs.existsSync(path.join(repo, 'src/feature.js')), true, 'the uncommitted change is left in place');
     let events = service.listEvents({ cardId });
-    assert.ok(events.some(e => e.toColumnId === 'commit-publish'), 'quality-audit → commit-publish recorded');
-    assert.ok(events.some(e => e.toColumnId === 'done'), 'commit-publish → done recorded');
+    assert.equal(events.some(e => e.toColumnId === 'commit-publish'), false, 'no commit-publish transition is recorded');
+    assert.ok(events.some(e => e.toColumnId === 'done'), 'the close is recorded');
   });
 
   it('an audited card with an empty working tree closes on its verified result, without commit or publication', async () => {
@@ -1659,11 +1652,10 @@ describe('workflow runtime reconcile auto-advance + on_enter drive', () => {
     assert.equal(result.releaseTail.closed.includes(cardId), true);
   });
 
-  it('proof-contract: a hygiene offender in the worktree at publish HOLDS the card, never auto-closes', async () => {
+  it('proof-contract: a hygiene offender in the worktree does not block delivery; no hygiene pass is fabricated', async () => {
     service.updateWorkflowBoard(
       { mode: 'autonomous', automation: { publishMode: 'after_audit' } }, { gatedBy: 'board.control' },
     );
-    // A real diff that includes a scratch/secret-bearing path the hygiene probe must reject.
     let cardId = plantAuditedCard('aud-junk', 'completed', {
       cwd: makeGitRepo('junk', { dirtyPaths: ['src/feature.js', '.env.local'] }),
     });
@@ -1673,10 +1665,10 @@ describe('workflow runtime reconcile auto-advance + on_enter drive', () => {
     );
 
     let card = service.getCard(cardId);
-    assert.equal(card.columnId, 'commit-publish', 'a hygiene offender blocks the auto-close');
-    assert.equal(card.recoveryFlags.includes('needs_audit'), true, 'held for re-audit on a hygiene violation');
+    assert.equal(card.columnId, 'done', 'the audited card closes; the commit gate is the one that refuses offenders');
+    assert.equal(card.recoveryFlags.includes('needs_audit'), false);
     assert.equal(checkPassed(sg.get(`workflowChecks/${cardId}`)?.checks?.hygiene), false, 'no hygiene pass fabricated');
-    assert.equal(result.releaseTail.closed.includes(cardId), false);
+    assert.ok(result.releaseTail.closed.includes(cardId));
   });
 
   it('autonomous tail: a failed audit run is NOT auto-passed — it is left in quality-audit for recovery', async () => {
@@ -1823,17 +1815,13 @@ describe('workflow runtime reconcile auto-advance + on_enter drive', () => {
     assert.ok(result.releaseTail.advanced.some(i => i.cardId === cardId) || result.releaseTail.closed.includes(cardId));
   });
 
-  it('per-column autoAdvance gate: a false commit-publish column halts the merge under after_audit (Stage 2)', async () => {
-    service.updateWorkflowColumn(
-      { columnId: 'commit-publish', patch: { automation: { autoAdvance: false } }, actor: 'test', reason: 'gate publish' },
-    );
-    // Plant the card already in commit-publish with its floor signed, so only Stage 2 (the merge) is left.
-    let cardId = plantAuditedCard('pub-gated', 'completed', { cwd: makeGitRepo('pubgated', { dirtyPaths: ['src/p.js'] }) });
+  it('a card resting in commit-publish is held under a named hold wait, never merged, closed or escalated by the tail', async () => {
+    let cardId = plantAuditedCard('pub-held', 'completed', { cwd: makeGitRepo('pubheld', { dirtyPaths: ['src/p.js'] }) });
     sg.commit([
       { op: 'set', path: `workflowCards/${cardId}`, value: { ...service.getCard(cardId), columnId: 'commit-publish' } },
       { op: 'set', path: `workflowChecks/${cardId}`, value: {
         schema: 'workflow-checks/v1', cardId,
-        checks: { audit: 'passed', cleanDiff: 'passed', hygiene: 'passed' }, updatedAt: 1500, updatedBy: 'test',
+        checks: { audit: 'passed' }, updatedAt: 1500, updatedBy: 'test',
       } },
     ], 'test:plant-publish');
 
@@ -1842,9 +1830,9 @@ describe('workflow runtime reconcile auto-advance + on_enter drive', () => {
     );
 
     let card = service.getCard(cardId);
-    assert.equal(card.columnId, 'commit-publish', 'autoAdvance:false keeps the card in commit-publish for a human merge');
-    assert.equal(card.metadata?.awaitingHuman?.stage, 'commit-publish');
-    assert.equal(result.releaseTail.closed.includes(cardId), false, 'the board does not auto-merge it');
+    assert.equal(card.columnId, 'commit-publish', 'the tail does not move a publish-held card');
+    assert.equal(result.releaseTail.closed.includes(cardId), false, 'the tail never merges or closes it');
+    assert.equal(card.metadata.escalation, undefined, 'a named hold is not an escalation');
   });
 
   it('per-column autoAdvance gate: a false ready column does not auto-start on-enter orchestration', async () => {

@@ -18,6 +18,14 @@ import crypto from 'node:crypto';
  * @property {string} output where the run's output lives (written back; '' leaves it unmapped)
  */
 
+/** @type {Record<string, string>} */
+export const DEFAULT_NOTIFICATIONS = {
+  done: 'Done by {owner}: {sessionId}',
+  failed: 'Failed: {reason}',
+  waiting: 'Waiting: {reason}',
+  decision: 'Needs decision: {reason}',
+};
+
 /** @type {TrackerFieldMap} */
 export const DEFAULT_FIELDS = {
   id: 'id',

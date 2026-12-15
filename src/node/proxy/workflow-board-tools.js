@@ -56,6 +56,18 @@ const ACTIONS = {
     required: ['cardId', 'commitReview'],
     mutates: true,
   },
+  commit_card: {
+    method: 'commitCardForCard',
+    description: 'Explicitly commit the reviewed manifest of a card worktree on its own branch, using the /commit approval stored by commit_review. Never runs automatically and never merges; the worktree is kept. A card may take several commits, each under a fresh review; retrying an already committed approval returns the recorded commit.',
+    required: ['cardId'],
+    mutates: true,
+  },
+  reconcile_delivered: {
+    method: 'reconcileDeliveredCard',
+    description: 'Close already-delivered work as done without re-running or re-dispatching anything. Human principals only (agents are refused). Requires the latest audit to have PASSED and the card to sit in the publish column or to have been retired by the escalation backstop. Optional commitShas are verified (present in the repo and reachable from the card target branch) and recorded as the release record, and the tracker source row is corrected to Done once. Idempotent; never commits.',
+    required: ['cardId', 'reason'],
+    mutates: true,
+  },
   reply: {
     method: 'replyToCard',
     description: 'Answer a parked workflow card decision or add a human reply that wakes the orchestrator through the return inbox. `resolve` defaults to true when a live needs_decision/needs_human episode exists.',
@@ -423,6 +435,8 @@ function createRemoteWorkflowBoardService(backend) {
     createWorkItem: args => post('/api/workflow-board/cards', args),
     updateWorkItem: args => post('/api/workflow-board/cards/update', args),
     reviewCardCommitForCard: args => post('/api/workflow-board/cards/commit-review', args),
+    commitCardForCard: args => post('/api/workflow-board/cards/commit', args),
+    reconcileDeliveredCard: args => post('/api/workflow-board/cards/reconcile-delivered', args),
     decomposeWorkItem: args => post('/api/workflow-board/decompose', args, true),
     updateWorkflowBoard: args => post('/api/workflow-board/automation', args, true),
     controlWorkflowBoard: args => post('/api/workflow-board/automation', args, true),
@@ -531,6 +545,7 @@ export const WORKFLOW_BOARD_TOOLS = [
         subscription: { type: 'object', description: 'Optional orchestrator return subscription (e.g. a join over members) for create_item or orchestrate. Persisted on the card so the join materializes on first orchestration, including by auto-pickup. Pass subscription.wave (>=1) to tag the join for a specific re-decomposition wave: each re-decompose mints a FRESH join keyed on the parent\'s current wave, so a later wave\'s completion still wakes the owner exactly once; absent leaves the single-wave path unchanged.' },
         patch: { type: 'object', description: 'Fields to patch for update_item. skillSelections sets the skills the runs of each stage receive: an object keyed by stage column id, each value a list of "name: reason" items from the run context catalog; an empty list clears that stage.' },
         commitReview: { type: 'object', description: 'Reviewed /commit record for commit_review: paths (manifest), message {subject, body}, docsReason.' },
+        commitShas: { type: 'array', items: { type: 'string' }, description: 'Optional commit SHAs for reconcile_delivered; each is verified against the repo and the card target branch and recorded as the release record.' },
         checks: { type: 'object', description: 'Optional gate checks for update_item.' },
         fromColumnId: { type: 'string', description: 'Expected current column for transition.' },
         toColumnId: { type: 'string', description: 'Destination column for transition; validated board-aware by the service (assertBoardColumn / known_column), so custom-board columns are accepted.' },
@@ -782,6 +797,9 @@ function serviceArgsForAction(action, args = {}) {
   }
   if (action === 'commit_review') {
     return cleanUndefined({ ...common, commitReview: args.commitReview });
+  }
+  if (action === 'reconcile_delivered') {
+    return cleanUndefined({ ...common, commitShas: args.commitShas });
   }
   if (action === 'reply') {
     return cleanUndefined({

@@ -185,6 +185,7 @@ export const WORKFLOW_WAITING_SCHEMA = 'workflow-waiting/v1';
 // admission drain starts it when the host admits.
 export const WORKFLOW_WAITING_REASONS = [
   'human',
+  'hold',
   'dependency',
   'capacity',
   'backoff',
@@ -232,6 +233,7 @@ const CAPACITY_WAIT_LIFECYCLES = [
  *   the board). isTerminal / hasActiveRun: caller-supplied so a settled or actively-running card is
  *   never reported as waiting. maxBlockedAgeMs: the dependency escalation horizon, for `dueAt`.
  *   capacityWait: the card's queue entry record of an Agent Pool admission refusal.
+ *   inHoldColumn: the card rests in the board's publish column, a stage that waits for an explicit commit.
  */
 // The wait class of a waiting record: what has to happen for the card to move again. Every class is a
 // wait, never a failure (a refused route is a failure and is listed apart).
@@ -243,6 +245,7 @@ const CAPACITY_CAUSE_CLASSES = {
 const WAIT_REASON_CLASSES = {
   dependency: 'dependency',
   audit_hold: 'approval',
+  hold: 'approval',
   backoff: 'recovery',
   return: 'recovery',
   run_error: 'recovery',
@@ -300,6 +303,13 @@ function deriveWaitingRecord(card = {}, opts = {}) {
   //    person's to resolve). Never auto-clears; waits for a reply.
   if (opts.inHumanLane === true || (hasEpisode && escalation.kind === 'needs_human')) {
     return waitingRecord('human', escalation?.lastAt ?? escalation?.firstAt, null, 'human', 'human_reply', wake);
+  }
+
+  // 1b. An explicit hold — a stage parked the card for an owner action (the awaitingHuman marker of the column the
+  //     card rests in, or the publish column). A marker left in another column is stale and holds nothing.
+  let awaitingHuman = objectOrEmpty(metadata.awaitingHuman);
+  if (opts.inHoldColumn === true || (awaitingHuman.stage && awaitingHuman.stage === card.columnId)) {
+    return waitingRecord('hold', awaitingHuman.at ?? metadata.enteredColumnAt ?? null, null, 'human', 'owner_action', wake);
   }
 
   // 2. Upstream dependency — lifecycle blocked with the durable block clock.
