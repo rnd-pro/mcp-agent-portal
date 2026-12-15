@@ -50,6 +50,20 @@ describe('release tail follows the deliverable', () => {
         provisionWorktree: async () => ({
           ok: false,
         }),
+        runCommitReviewChecks: async () => ({
+          jsdoc: { ok: true, detail: 'stub' },
+          undocumented: { ok: true, detail: 'stub' },
+          documentation: { ok: true, detail: 'stub' },
+        }),
+        reviewCardCommit: async ({ targetBranch, reviewChecks }) => ({
+          ok: true,
+          committable: true,
+          paths: [],
+          leftOutside: [],
+          approval: { targetBranch, baseSha: 'stub', stagedTree: 'stub', paths: [], checks: reviewChecks },
+        }),
+        verifyStoredCommitApproval: async () => null,
+        preserveCardEvidence: async () => ({ ok: true, dir: null, paths: [] }),
         commitWorktree: async ({ worktreePath }) => {
           calls.push(`commit ${worktreePath}`);
           return {

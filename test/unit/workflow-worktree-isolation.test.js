@@ -23,9 +23,26 @@ function makeWorktreeStub(overrides = {}) {
         baseRef: 'main', baseSha: 'deadbeef', reused: false,
       };
     },
-    commitWorktree: async ({ worktreePath, message }) => {
-      calls.push({ op: 'commit', worktreePath, message });
-      return { ok: true, committed: true, sha: 'c0ffee', paths: ['src/x.js'] };
+    runCommitReviewChecks: async () => ({
+      jsdoc: { ok: true, detail: 'stub' },
+      undocumented: { ok: true, detail: 'stub' },
+      documentation: { ok: true, detail: 'stub' },
+    }),
+    reviewCardCommit: async ({ targetBranch, reviewChecks }) => {
+      calls.push({ op: 'review', targetBranch });
+      return {
+        ok: true, committable: true, paths: ['src/x.js'], leftOutside: [],
+        approval: { targetBranch, baseSha: 'deadbeef', stagedTree: 'tree1', paths: ['src/x.js'], checks: reviewChecks },
+      };
+    },
+    verifyStoredCommitApproval: async ({ approval }) => (approval ? null : 'no commit approval is recorded'),
+    commitWorktree: async ({ worktreePath, repoRoot, baseRef, approval, title }) => {
+      calls.push({ op: 'commit', worktreePath, repoRoot, baseRef, approval, title });
+      return { ok: true, committed: true, sha: 'c0ffee', paths: ['src/x.js'], leftOutside: [], checks: approval?.checks ?? null };
+    },
+    preserveCardEvidence: async ({ paths }) => {
+      calls.push({ op: 'preserve', paths });
+      return { ok: true, dir: paths.length ? '/evidence/card' : null, paths };
     },
     mergeWorktree: async ({ branch, message }) => {
       calls.push({ op: 'merge', branch, message });
@@ -127,7 +144,7 @@ describe('per-card worktree isolation (service wiring)', () => {
 
   // Plant a card already in commit-publish with its floor checks signed and an isolated worktree, mirroring
   // a card the release tail is about to publish.
-  function plantPublishCard(id, { worktree = true } = {}) {
+  function plantPublishCard(id, { worktree = true, approved = true } = {}) {
     createCard(id, 'in-progress', { assignedAgent: 'release-manager' });
     // Sign the audit/cleanDiff/hygiene floor as an independent reviewer (AUDIT-capable human principal).
     let reviewer = humanPrincipal({ id: 'code-reviewer', label: 'code-reviewer' });
@@ -138,6 +155,13 @@ describe('per-card worktree isolation (service wiring)', () => {
       metadata.worktree = {
         path: `/wt/${id}`, branch: `agent-portal/${id}`, baseRef: 'main', baseSha: 'deadbeef',
         repoRoot: tmpDir, provisionedAt: 900,
+      };
+    }
+    if (approved) {
+      metadata.commitManifest = ['src/x.js'];
+      metadata.commitApproval = {
+        targetBranch: 'main', baseSha: 'deadbeef', stagedTree: 'tree1', paths: ['src/x.js'], reviewedAt: 900,
+        checks: { jsdoc: { ok: true }, undocumented: { ok: true }, documentation: { ok: true }, stagedStat: { ok: true } },
       };
     }
     sg.commit([
@@ -209,6 +233,36 @@ describe('per-card worktree isolation (service wiring)', () => {
     assert.equal(lastDelegateCwd(), tmpDir);
   });
 
+  it('stores the /commit review approval, and the publish tail never reviews or mints one', async () => {
+    autonomous();
+    plantPublishCard('review-first', { approved: false });
+
+    let reviewed = await service.reviewCardCommitForCard({
+      cardId: 'review-first',
+      commitReview: { paths: ['src/x.js'], message: { subject: 'feat(x): add the x module' } },
+    });
+    assert.equal(reviewed.committable, true);
+    let stored = service.getCard('review-first').metadata;
+    assert.deepEqual(stored.commitManifest, ['src/x.js']);
+    assert.equal(stored.commitApproval.targetBranch, 'main');
+    assert.equal(stored.commitReview.committable, true);
+
+    calls.length = 0;
+    await drive();
+    assert.equal(calls.some(c => c.op === 'review'), false, 'the publish tail does not review or approve');
+    assert.equal(calls.find(c => c.op === 'commit').approval.targetBranch, 'main');
+  });
+
+  it('refuses to commit or merge a card whose review stored no approval', async () => {
+    autonomous();
+    plantPublishCard('no-review', { approved: false });
+
+    await drive();
+    assert.equal(calls.some(c => c.op === 'commit'), false, 'nothing is committed without an approval');
+    assert.equal(calls.some(c => c.op === 'merge'), false, 'nothing is merged without an approval');
+    assert.notEqual(service.getCard('no-review').columnId, 'done');
+  });
+
   it('commits + merges the worktree and closes the card at publish, then removes the tree', async () => {
     autonomous();
     plantPublishCard('pub-ok');
@@ -226,16 +280,24 @@ describe('per-card worktree isolation (service wiring)', () => {
     assert.ok(result.releaseTail.merged.some(m => m.cardId === 'pub-ok'), 'the merge is reported');
     assert.ok(result.releaseTail.closed.includes('pub-ok'));
     assert.equal(calls.some(c => c.op === 'remove' && 'branch' in c), false, 'the card branch is kept');
-    let commitMessage = calls.find(c => c.op === 'commit').message;
+    let commitCall = calls.find(c => c.op === 'commit');
     let mergeMessage = calls.find(c => c.op === 'merge').message;
-    assert.match(commitMessage, /^chore: \S.*\n\nCard: pub-ok\n$/, 'Conventional Commits subject, the card in the body');
+    assert.equal(commitCall.approval.targetBranch, 'main', 'the commit gate receives the approval of this pass review');
+    assert.equal(commitCall.baseRef, 'main', 'the gate checks the approval target against the card base');
+    assert.equal(card.metadata.commitApproval.targetBranch, 'main', 'the approval is recorded on the card');
+    assert.ok(card.metadata.commitApproval.reviewedAt, 'the review time is recorded on the card');
+    assert.ok(calls.findIndex(c => c.op === 'preserve') < calls.findIndex(c => c.op === 'merge'), 'evidence is kept before the merge');
+    assert.equal(commitCall.title, 'Card pub-ok', 'the card title is passed to the gate, which keeps it out of the subject');
     assert.match(mergeMessage, /^chore: merge agent-portal\/pub-ok into main\n/);
-    assert.doesNotMatch(`${commitMessage}${mergeMessage}`, /Agent Portal|-by:/i, 'no board identity or attribution lines');
+    assert.doesNotMatch(mergeMessage, /Agent Portal|-by:/i, 'no board identity or attribution lines');
     assert.deepEqual(card.metadata.publication, {
       branch: 'agent-portal/pub-ok',
       baseRef: 'main',
       commit: 'c0ffee',
       paths: ['src/x.js'],
+      leftOutside: [],
+      evidenceDir: null,
+      checks: commitCall.approval.checks,
       mergeCommit: 'mergedsha',
       at: card.metadata.publication.at,
     });

@@ -58,14 +58,18 @@ import { prepareDelegateTaskCall } from './proxy/chat-delegate-routing.js';
 import { createWorkspaceDocResultDelivery, resultDocumentOf } from './google-workspace/doc-result-delivery.js';
 import {
   branchAheadOfBase,
-  cardCommitMessage,
+  cardMergeMessage,
   cardWorktreeRoot,
   commitWorktree,
   isGitRepo,
   mergeWorktree,
+  preserveCardEvidence,
   provisionWorktree,
   reapOrphanWorktrees,
   removeWorktree,
+  reviewCardCommit,
+  runCommitReviewChecks,
+  verifyStoredCommitApproval,
 } from './workflow-worktree.js';
 import { changesetTouchesCode, probeReleaseGate, probeReleaseTests } from './workflow-board-probes.js';
 import { CAP, daemonPrincipal, derivePrincipal, evaluateIntent, INTENT_CAPABILITY } from './server/principal.js';
@@ -118,7 +122,7 @@ const WORKFLOW_SOURCE = 'workflow-board';
 // touched here; forgeable-escalation-as-gate-evidence is tracked separately.
 // The owner controls' handoff and independent audit records are service-owned as well: an approval a
 // caller could write would close a held card.
-const SERVICE_OWNED_CARD_METADATA = ['worktree', 'worktreeError', 'executedByAgents', 'handoff', 'independentAudit'];
+const SERVICE_OWNED_CARD_METADATA = ['worktree', 'worktreeError', 'executedByAgents', 'handoff', 'independentAudit', 'commitApproval'];
 const DEFAULT_EVENT_LIMIT = 50;
 const MAX_EVENT_LIMIT = 200;
 const COMPACT_CARD_LIMIT = 20;
@@ -698,7 +702,10 @@ export function createWorkflowBoardService(opts = {}) {
     otherRepoReapIntervalMs = 10 * 60_000,
     // Worktree git ops seam — injectable so service-level tests stub the lifecycle instead of driving
     // real git. Production uses the real module against the project repo.
-    worktreeOps = { isGitRepo, provisionWorktree, commitWorktree, mergeWorktree, removeWorktree, reapOrphanWorktrees, branchAheadOfBase },
+    worktreeOps = {
+      isGitRepo, provisionWorktree, reviewCardCommit, runCommitReviewChecks, verifyStoredCommitApproval, commitWorktree,
+      preserveCardEvidence, mergeWorktree, removeWorktree, reapOrphanWorktrees, branchAheadOfBase,
+    },
     // Specialty map that biases per-card stage-agent selection toward the best-fitting connected
     // agent. Data-driven and overridable so a host can extend the heuristics without forking the scorer.
     stageAgentSpecialties = DEFAULT_STAGE_AGENT_SPECIALTIES,
@@ -6807,28 +6814,60 @@ export function createWorkflowBoardService(opts = {}) {
         }
         if (wt) {
           let repoRoot = wt.repoRoot ?? cardBaseRepo(latestCard);
-          let commitRes = await worktreeOps.commitWorktree({
+          // The publish tail commits only the approval a /commit review stored on the card (recordCardCommitReview).
+          // It never mints one here: a missing, stale or drifted approval stops the publish for revalidation.
+          let approval = latestCard.metadata?.commitApproval ?? null;
+          let staleReason = await worktreeOps.verifyStoredCommitApproval({
             worktreePath: wt.path,
-            message: cardCommitMessage({
-              title: latestCard.title,
-              cardId: latestCard.id,
-            }),
+            approval,
+            manifest: latestCard.metadata?.commitManifest ?? null,
+            audit: latestCard.metadata?.independentAudit ?? null,
+            revision: (await workingRevision(wt.path))?.key ?? null,
           });
-          let mergeRes = commitRes.ok
+          let commitRes = staleReason
+            ? { ok: false, committed: false, reason: staleReason }
+            : await worktreeOps.commitWorktree({
+              worktreePath: wt.path,
+              repoRoot,
+              baseRef: wt.baseRef ?? null,
+              approval,
+              cardId: latestCard.id,
+              title: latestCard.title,
+            });
+          // A committed approval keeps its commit SHA, so a crash before the merge retries without a new commit.
+          if (commitRes.committed && approval) {
+            persistCardMetadata(latestCard, metadata => {
+              metadata.commitApproval = { ...metadata.commitApproval, committedSha: commitRes.sha };
+            });
+          }
+          // Private evidence is copied out of the worktree before the merge, so a worktree removed after the
+          // merge cannot take it with it.
+          let evidenceRes = commitRes.ok
+            ? await worktreeOps.preserveCardEvidence({
+              repoRoot,
+              cardId: latestCard.id,
+              worktreePath: wt.path,
+              paths: commitRes.leftOutside ?? [],
+            })
+            : { ok: true };
+          let mergeRes = commitRes.ok && evidenceRes.ok
             ? await worktreeOps.mergeWorktree({
               repoRoot,
               branch: wt.branch,
               baseRef: wt.baseRef,
-              message: cardCommitMessage({
+              approvedCommit: commitRes.sha ?? null,
+              message: cardMergeMessage({
                 title: latestCard.title,
                 cardId: latestCard.id,
-                merge: {
-                  branch: wt.branch,
-                  baseRef: wt.baseRef,
-                },
+                branch: wt.branch,
+                baseRef: wt.baseRef,
               }),
             })
-            : { ok: false, conflict: false, detail: commitRes.reason };
+            : {
+              ok: false,
+              conflict: false,
+              detail: commitRes.ok ? `private evidence not preserved: ${evidenceRes.detail}` : commitRes.reason,
+            };
           if (!mergeRes.ok) {
             let reason = mergeRes.conflict
               ? `Autonomous merge of ${card.id} into ${wt.baseRef} hit a conflict (${mergeRes.detail}). Parked for a human to resolve the worktree at ${wt.path} on branch ${wt.branch}.`
@@ -6862,6 +6901,9 @@ export function createWorkflowBoardService(opts = {}) {
             baseRef: wt.baseRef ?? null,
             commit: commitRes.committed ? commitRes.sha : null,
             paths: commitRes.paths ?? [],
+            leftOutside: commitRes.leftOutside ?? [],
+            evidenceDir: evidenceRes.dir ?? null,
+            checks: commitRes.checks ?? null,
             mergeCommit: mergeRes.merged || mergeRes.alreadyMerged ? (mergeRes.sha ?? null) : null,
             ...(mergeRes.alreadyMerged ? { recoveredMerge: true } : {}),
             at: runtimeNow,
@@ -7934,6 +7976,51 @@ export function createWorkflowBoardService(opts = {}) {
       orchestration,
       sideEffects: orchestration.sideEffects || [],
     };
+  }
+
+  // The /commit review of a card's worktree: checks the reviewed manifest, message and documentation, then
+  // stores the approval the publish tail verifies. The approval binds the audited revision, the base and the
+  // staged tree; a failed review clears any earlier approval, so a stale one is never committed.
+  async function reviewCardCommitForCard(args = {}) {
+    let card = getCard(normalizeCardId(args));
+    let wt = cardWorktree(card);
+    if (!wt) throw new Error(`Workflow card ${card.id} has no isolated worktree to review; run the card in autonomous mode first`);
+    let review = asObject(args.commitReview);
+    let manifest = review.paths ?? null;
+    let docsReason = textOrNull(review.docsReason);
+    let repoRoot = wt.repoRoot ?? cardBaseRepo(card);
+    let reviewChecks = await worktreeOps.runCommitReviewChecks({ worktreePath: wt.path, manifest, docsReason });
+    let result = await worktreeOps.reviewCardCommit({
+      worktreePath: wt.path,
+      repoRoot,
+      targetBranch: wt.baseRef ?? null,
+      manifest,
+      message: review.message ?? null,
+      title: card.title,
+      audit: card.metadata?.independentAudit ?? null,
+      revision: (await workingRevision(wt.path))?.key ?? null,
+      reviewChecks,
+    });
+    let record = {
+      at: now(),
+      ok: result.ok,
+      committable: Boolean(result.committable),
+      reason: result.reason ?? null,
+      paths: result.paths ?? [],
+      leftOutside: result.leftOutside ?? [],
+      checks: reviewChecks,
+    };
+    persistCardMetadata(card, metadata => {
+      metadata.commitReview = record;
+      if (result.approval) {
+        metadata.commitManifest = result.paths;
+        metadata.commitApproval = { ...result.approval, reviewedAt: now() };
+      } else {
+        delete metadata.commitManifest;
+        delete metadata.commitApproval;
+      }
+    });
+    return { ...record, cardId: card.id };
   }
 
   function updateWorkItem(args = {}, context = {}) {
@@ -11239,6 +11326,7 @@ export function createWorkflowBoardService(opts = {}) {
     getWorkflowBoard,
     createWorkItem,
     updateWorkItem,
+    reviewCardCommitForCard,
     decomposeWorkItem,
     updateWorkflowBoard,
     applyAutonomyLevel,

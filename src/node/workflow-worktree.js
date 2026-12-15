@@ -1,9 +1,18 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { git } from './git-command.js';
-import { PROJECT_GRAPH_CACHE_FILE } from './project-graph/technical-context.js';
+import { checkTargetBranch, commitCardManifest } from './workflow-commit-gate.js';
+import { excludeInWorktree, excludeLocalArtifacts } from './workflow-worktree-excludes.js';
 
 export { isGitRepo } from './git-command.js';
+export {
+  cardMergeMessage,
+  commitMessageRefusal,
+  reviewCardCommit,
+  reviewedCommitMessage,
+  verifyStoredCommitApproval,
+} from './workflow-commit-gate.js';
+export { runCommitReviewChecks } from './workflow-commit-review.js';
 
 // Per-card git worktree isolation for the autonomous workflow board. Each file-mutating card runs in
 // its own git worktree on a dedicated branch cut from the base ref, so concurrent cards never share an
@@ -22,8 +31,6 @@ export { isGitRepo } from './git-command.js';
 // crashing a reconcile pass.
 
 const DEFAULT_BRANCH_PREFIX = 'agent-portal';
-const COMMIT_SUBJECT_MAX = 72;
-const CONVENTIONAL_SUBJECT = /^[a-z]+(\([^)]+\))?!?: \S/;
 
 // Reduce a card id (already `card-<hex>` in practice) to a path/branch-safe token. Defensive only.
 function sanitizeToken(value) {
@@ -195,29 +202,6 @@ async function initSubmodules(repoRoot, worktreePath) {
   return res.ok;
 }
 
-// Local files of a worker that are never part of a card commit: the node_modules link and the cache file
-// project-graph-mcp writes into every directory it scans.
-async function excludeLocalArtifacts(worktreePath) {
-  await excludeInWorktree(worktreePath, 'node_modules');
-  await excludeInWorktree(worktreePath, PROJECT_GRAPH_CACHE_FILE);
-}
-
-// Append an entry to a worktree's local git exclude file (idempotent, best-effort).
-async function excludeInWorktree(worktreePath, entry) {
-  let res = await git(['rev-parse', '--git-path', 'info/exclude'], worktreePath, { timeout: 5000 });
-  let rel = res.ok ? res.stdout.trim() : '';
-  if (!rel) return;
-  let excludePath = path.isAbsolute(rel) ? rel : path.join(worktreePath, rel);
-  try {
-    let current = await fs.readFile(excludePath, 'utf-8').catch(() => '');
-    if (current.split('\n').some(line => line.trim() === entry)) return;
-    await fs.mkdir(path.dirname(excludePath), { recursive: true });
-    await fs.appendFile(excludePath, `${current && !current.endsWith('\n') ? '\n' : ''}${entry}\n`);
-  } catch {
-    // best-effort; commitWorktree also excludes node_modules defensively
-  }
-}
-
 // The card worktree root stays out of the base repo's `git status` even when the repo does not ignore it:
 // a root inside the repo is listed in the repo's local exclude file (shared by all its worktrees).
 async function excludeWorktreeRoot(repoRoot, worktreeRoot) {
@@ -311,55 +295,14 @@ export async function provisionWorktree({
   return { ok: true, path: await realpathOrResolve(worktreePath), branch, baseRef, baseSha, reused: false };
 }
 
-// The paths `git status` reports as changed in a worktree (untracked files listed one by one), so
-// the commit stages explicit paths instead of `git add -A`. Ignored and excluded paths (the
-// node_modules link) are not reported. A rename or copy staged by the worker lists both paths.
-async function changedPaths(worktreePath) {
-  let status = await git(['status', '--porcelain=v1', '-z', '--untracked-files=all'], worktreePath, { timeout: 10_000 });
-  if (!status.ok) return { ok: false, paths: [], detail: (status.stderr || '').trim() };
-  let entries = status.stdout.split('\0');
-  let paths = [];
-  for (let index = 0; index < entries.length; index += 1) {
-    let entry = entries[index];
-    if (entry.length < 4) continue;
-    paths.push(entry.slice(3));
-    if ('RC'.includes(entry[0])) {
-      index += 1;
-      if (entries[index]) paths.push(entries[index]);
-    }
-  }
-  return { ok: true, paths: [...new Set(paths)] };
-}
-
+// Stage the reviewed manifest and commit it onto the card branch through the /commit gate. The gate
+// refuses private evidence, a target-branch mismatch, a missing approval or drift (see
+// workflow-commit-gate.js). "Nothing to commit" is a benign no-op, which is also the crash-retry path.
 /**
- * Conventional Commits message for a card's commit or merge. A title that already is a conventional
- * subject is kept; any other title becomes `chore: <title>`. The body names the card. No attribution.
- * @param {{ title?: string|null, cardId: string, merge?: { branch: string, baseRef?: string|null } }} input
- * @returns {string}
+ * @param {{ worktreePath: string, repoRoot: string, baseRef: string, approval?: object|null, cardId: string, title?: string|null }} input
+ * @returns {Promise<{ ok: boolean, committed: boolean, reason?: string, revalidate?: boolean, sha?: string|null, paths?: string[], leftOutside?: string[], checks?: object }>}
  */
-export function cardCommitMessage({ title, cardId, merge }) {
-  let text = String(title ?? '').replace(/\s+/g, ' ').trim() || `card ${cardId}`;
-  let trailers = [
-    `Card: ${cardId}`,
-  ];
-  let subject = CONVENTIONAL_SUBJECT.test(text) ? text : `chore: ${text}`;
-  if (merge) {
-    subject = `chore: merge ${merge.branch}`;
-    let into = merge.baseRef ? ` into ${merge.baseRef}` : '';
-    // A long base ref moves to the body so the subject never cuts a branch name in half.
-    if ((subject + into).length <= COMMIT_SUBJECT_MAX) subject += into;
-    else if (merge.baseRef) trailers.unshift(`Base: ${merge.baseRef}`);
-  }
-  if (subject.length > COMMIT_SUBJECT_MAX) subject = `${subject.slice(0, COMMIT_SUBJECT_MAX - 3).trimEnd()}...`;
-  let body = merge ? `${text}\n\n${trailers.join('\n')}` : trailers.join('\n');
-  return `${subject}\n\n${body}\n`;
-}
-
-// Stage the worktree's changed paths explicitly and commit them onto its branch as the configured git
-// identity, with every hook. "Nothing to commit" is a benign no-op (the work was already committed).
-// A refused commit (no configured identity, a hook) resolves { ok:false } so the board parks the card.
-// Returns { ok, committed, sha, paths, reason }.
-export async function commitWorktree({ worktreePath, message }) {
+export async function commitWorktree({ worktreePath, repoRoot, baseRef, approval = null, cardId, title }) {
   if (!worktreePath) return { ok: false, committed: false, reason: 'no worktree path' };
   // Idempotent on a removed worktree: if a prior pass already committed + merged + removed the tree and
   // then crashed before the card was marked done, the re-entry finds no directory — treat it as "already
@@ -369,23 +312,41 @@ export async function commitWorktree({ worktreePath, message }) {
   } catch {
     return { ok: true, committed: false, reason: 'worktree already removed' };
   }
-  // The node_modules symlink is not matched by a directory-only `.gitignore` pattern, so it is listed
-  // in the worktree's exclude file and never reported as a change; so is a Project Graph cache file.
-  await excludeLocalArtifacts(worktreePath);
-  let changed = await changedPaths(worktreePath);
-  if (!changed.ok) return { ok: false, committed: false, reason: `git status failed: ${changed.detail}` };
-  if (!changed.paths.length) {
-    let head = await git(['rev-parse', 'HEAD'], worktreePath, { timeout: 5000 });
-    return { ok: true, committed: false, sha: head.stdout.trim() || null, paths: [], reason: 'nothing to commit' };
+  return commitCardManifest({ worktreePath, repoRoot, baseRef, approval, cardId, title });
+}
+
+// Copy the private evidence a card left in its worktree (never committed) to the card's evidence area,
+// outside Git, before the worktree is removed. Idempotent: a retry copies the same files again.
+/**
+ * @param {{ repoRoot: string, cardId: string, worktreePath: string, paths?: string[] }} input
+ * @returns {Promise<{ ok: boolean, dir?: string|null, paths?: string[], detail?: string }>}
+ */
+export async function preserveCardEvidence({ repoRoot, cardId, worktreePath, paths }) {
+  let dir = path.join(cardWorktreeRoot(repoRoot), 'evidence', sanitizeToken(cardId));
+  if (!paths?.length) return { ok: true, dir: null, paths: [] };
+  try {
+    for (let rel of paths) {
+      let target = path.join(dir, rel);
+      await fs.mkdir(path.dirname(target), { recursive: true });
+      await fs.copyFile(path.join(worktreePath, rel), target);
+    }
+  } catch (err) {
+    return { ok: false, dir, detail: `copy to ${dir} failed: ${err.message}` };
   }
-  let add = await git(['add', '--', ...changed.paths], worktreePath);
-  if (!add.ok) return { ok: false, committed: false, reason: `git add failed: ${(add.stderr || '').trim()}` };
-  let commit = await git(['commit', '-m', message || 'chore: card commit'], worktreePath);
-  if (!commit.ok) {
-    return { ok: false, committed: false, reason: `git commit failed: ${(commit.stderr || commit.stdout || '').trim()}` };
+  return { ok: true, dir, paths };
+}
+
+// The merge brings in exactly the commit the /commit gate approved: when an approved commit is given, the
+// branch's commits beyond base must be that commit alone. A retry without an approved commit is unchecked.
+async function branchMatchesApprovedCommit({ repoRoot, branch, baseRef, approvedCommit }) {
+  if (!approvedCommit) return { ok: true };
+  let res = await git(['rev-list', `${baseRef}..${branch}`], repoRoot, { timeout: 10_000 });
+  if (!res.ok) return { ok: false, detail: `git rev-list ${baseRef}..${branch} failed: ${(res.stderr || '').trim()}` };
+  let ahead = res.stdout.split('\n').map(line => line.trim()).filter(Boolean);
+  if (ahead.length !== 1 || ahead[0] !== approvedCommit) {
+    return { ok: false, detail: `branch ${branch} has commits beyond the approved commit ${approvedCommit}: ${ahead.join(', ')}` };
   }
-  let head = await git(['rev-parse', 'HEAD'], worktreePath, { timeout: 5000 });
-  return { ok: true, committed: true, sha: head.stdout.trim() || null, paths: changed.paths };
+  return { ok: true };
 }
 
 // Count commits on the card branch ahead of the base ref — whether there is anything to merge.
@@ -423,7 +384,7 @@ async function existingMergeCommit({ repoRoot, branch, baseRef }) {
 // resolves { ok:false } — never "nothing to merge" — so the caller parks the card with the branch
 // intact instead of publishing a false success and deleting committed work.
 // The merge commit is made by the configured git identity and passes the merge hooks.
-export async function mergeWorktree({ repoRoot, branch, baseRef, message }) {
+export async function mergeWorktree({ repoRoot, branch, baseRef, message, approvedCommit = null }) {
   if (!repoRoot || !branch) return { ok: false, conflict: false, detail: 'merge requires repoRoot and branch' };
   // Crash-retry, or a branch a human removed after the merge: a missing branch is the ONLY case where
   // "nothing to merge" may be inferred from an unanswerable ahead-count.
@@ -440,6 +401,10 @@ export async function mergeWorktree({ repoRoot, branch, baseRef, message }) {
       ? { ok: true, merged: false, alreadyMerged: true, sha: existing, detail: 'branch was already merged into base' }
       : { ok: true, merged: false, detail: 'branch has no commits ahead of base' };
   }
+  let target = await checkTargetBranch({ repoRoot, targetBranch: baseRef });
+  if (!target.ok) return { ok: false, conflict: false, detail: target.reason };
+  let tied = await branchMatchesApprovedCommit({ repoRoot, branch, baseRef, approvedCommit });
+  if (!tied.ok) return { ok: false, conflict: false, detail: tied.detail };
   let merge = await git(['merge', '--no-ff', '-m', message || `chore: merge ${branch}`, branch], repoRoot);
   if (merge.ok) {
     let head = await git(['rev-parse', 'HEAD'], repoRoot, { timeout: 5000 });

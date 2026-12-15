@@ -50,6 +50,12 @@ const ACTIONS = {
     required: ['cardId'],
     mutates: true,
   },
+  commit_review: {
+    method: 'reviewCardCommitForCard',
+    description: 'Run the /commit review of a card worktree. commitReview.paths is the reviewed manifest, commitReview.message {subject, body} is written from the diff, and commitReview.docsReason records why no documentation file is needed. Stores the approval the publish tail commits; needs an approved independent audit of the current revision.',
+    required: ['cardId', 'commitReview'],
+    mutates: true,
+  },
   reply: {
     method: 'replyToCard',
     description: 'Answer a parked workflow card decision or add a human reply that wakes the orchestrator through the return inbox. `resolve` defaults to true when a live needs_decision/needs_human episode exists.',
@@ -416,6 +422,7 @@ function createRemoteWorkflowBoardService(backend) {
     getWorkflowBoard: args => get('/api/workflow-board', args),
     createWorkItem: args => post('/api/workflow-board/cards', args),
     updateWorkItem: args => post('/api/workflow-board/cards/update', args),
+    reviewCardCommitForCard: args => post('/api/workflow-board/cards/commit-review', args),
     decomposeWorkItem: args => post('/api/workflow-board/decompose', args, true),
     updateWorkflowBoard: args => post('/api/workflow-board/automation', args, true),
     controlWorkflowBoard: args => post('/api/workflow-board/automation', args, true),
@@ -523,6 +530,7 @@ export const WORKFLOW_BOARD_TOOLS = [
         metadata: { type: 'object', description: 'Optional work-item metadata for create_item.' },
         subscription: { type: 'object', description: 'Optional orchestrator return subscription (e.g. a join over members) for create_item or orchestrate. Persisted on the card so the join materializes on first orchestration, including by auto-pickup. Pass subscription.wave (>=1) to tag the join for a specific re-decomposition wave: each re-decompose mints a FRESH join keyed on the parent\'s current wave, so a later wave\'s completion still wakes the owner exactly once; absent leaves the single-wave path unchanged.' },
         patch: { type: 'object', description: 'Fields to patch for update_item.' },
+        commitReview: { type: 'object', description: 'Reviewed /commit record for commit_review: paths (manifest), message {subject, body}, docsReason.' },
         checks: { type: 'object', description: 'Optional gate checks for update_item.' },
         fromColumnId: { type: 'string', description: 'Expected current column for transition.' },
         toColumnId: { type: 'string', description: 'Destination column for transition; validated board-aware by the service (assertBoardColumn / known_column), so custom-board columns are accepted.' },
@@ -771,6 +779,9 @@ function serviceArgsForAction(action, args = {}) {
       patch: args.patch,
       checks: args.checks,
     });
+  }
+  if (action === 'commit_review') {
+    return cleanUndefined({ ...common, commitReview: args.commitReview });
   }
   if (action === 'reply') {
     return cleanUndefined({
