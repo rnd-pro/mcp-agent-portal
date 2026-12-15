@@ -42,7 +42,7 @@ export function isTaskScope(route) {
  * @param {string|null} [input.role] agent slug of the route
  * @param {string|null} [input.stage]
  * @param {string|null} [input.projectId]
- * @param {{id?: string, title?: string, body?: string, acceptance?: string[]|string, consultation?: object}|null} [input.workItem]
+ * @param {{id?: string, title?: string, body?: string, acceptance?: string[]|string, consultation?: object, commitDecisionPending?: boolean}|null} [input.workItem]
  * @param {boolean} [input.readOnly] a read-only run never writes
  * @param {import('../../../packages/agent-pool-mcp/src/capabilities/grant.js').CapabilityGrant|null} [input.capabilities]
  *   the task's capability grant (resource-policy/capability-grant.js)
@@ -67,6 +67,7 @@ export function resolveTaskScope({ config = {}, role = null, stage = null, proje
     stage,
     projectId,
     workItemId: workItem?.id ? String(workItem.id) : null,
+    commitDecisionCardId: workItem?.id && workItem.commitDecisionPending ? String(workItem.id) : null,
     taskFiles,
     allow: {
       files: unique([

@@ -133,6 +133,7 @@ const AUDIT_START_RETRIES = 10;
 const COMPACT_EVENT_LIMIT = 8;
 const DEFAULT_LEASE_TTL_MS = 30 * 60 * 1000;
 const DEFAULT_RUNTIME_HEARTBEAT_FRESHNESS_MS = 10 * 60 * 1000;
+const DELEGATE_WAIT_MS = 600_000;
 // Liveness watchdog: an active run with no runtime-task activity within this window is treated as a
 // dead/phantom run (worker crashed, was killed externally, or agent-pool lost it) and reconciled to a
 // resumable terminal status. Generous vs. the 10-min freshness window so a slow-but-live worker (which
@@ -422,6 +423,7 @@ function cardWorkItem(card) {
     acceptance: card.acceptanceCriteria,
     inputRevision: card.metadata?.tracker?.revision ?? null,
     consultation: card.metadata?.consultation ?? null,
+    commitDecisionPending: Boolean(card.metadata?.commitDecisionPending),
   };
 }
 
@@ -5798,6 +5800,16 @@ export function createWorkflowBoardService(opts = {}) {
       now: currentNow,
     });
     if (!escalation) return null;
+    // A blocked turn while the card waits for the commit decision keeps the hold and asks a human: never a rework
+    // that would start an execute run on an audited change.
+    if (metadata.commitDecisionPending && escalation.kind !== 'needs_human') {
+      escalation = normalizeWorkflowEscalation({ ...escalation, kind: 'needs_decision' }, {
+        now: currentNow,
+        raisedBy: ESCALATION_ACTOR,
+        runId: run.id,
+        taskId: uniqueArray(run.taskIds)[0] ?? null,
+      });
+    }
     if (existing && existing.lastRunId === run.id) return null; // already recorded this run
 
     let history = [
@@ -9125,6 +9137,20 @@ export function createWorkflowBoardService(opts = {}) {
     });
   }
 
+  // The delegate call waits for the run's whole turn, so its limit is an inactivity limit: a run whose chat or task
+  // still shows fresh activity is not lost, only one that has gone quiet past the limit is.
+  async function delegateRunStillProgressing(chatId, runId, context) {
+    let tasks = await readRuntimeTasks(context);
+    let currentNow = now();
+    return [...tasks.values()].some(task => {
+      let ownTask = (Boolean(chatId) && (task.chatId === chatId || task.chat_id === chatId)) || task.workflowRunId === runId;
+      if (!ownTask) return false;
+      if (!RUNTIME_RUNNING_STATUSES.has(String(task.status ?? task.state ?? '').toLowerCase())) return false;
+      let activityAt = Number(runtimeTaskTimestamp(task));
+      return Number.isFinite(activityAt) && currentNow - activityAt <= DEFAULT_RUNTIME_HEARTBEAT_FRESHNESS_MS;
+    });
+  }
+
   async function delegateWorkItem(card, run, args = {}, context = {}) {
     let pm = context.proxyManager ?? proxyManager;
     if (!pm?.requestFromChild) {
@@ -9408,7 +9434,9 @@ export function createWorkflowBoardService(opts = {}) {
     } : await pm.requestFromChild('agent-pool', 'tools/call', {
       name: 'delegate_task',
       arguments: prepared.args,
-    }, 600_000);
+    }, DELEGATE_WAIT_MS, {
+      keepAlive: () => delegateRunStillProgressing(chatId, run.id, context),
+    });
     let taskId = result?.isError ? null : extractTaskIdFromDelegateResult(result);
     if (projectSession && !taskId) orchestratorLeases?.release(projectSession.record.key, run.id);
     if (taskId) {
@@ -10737,7 +10765,8 @@ export function createWorkflowBoardService(opts = {}) {
       let humanParked = waiting?.reason === 'human'
         || waiting?.reason === 'hold'
         || (laneId && card.columnId === laneId)
-        || state.kind === 'needs_human';
+        || state.kind === 'needs_human'
+        || (state.kind === 'needs_decision' && Boolean(card.metadata?.commitDecisionPending));
       if (humanParked && !humanReplyWake && !hardInterruptWake) continue;
       // A card with an UNSATISFIED dependency must wait for its release tick, not re-engage — but only
       // AFTER the guards above: a `needs_human` park stays a human's turn (never silently re-blocked),
