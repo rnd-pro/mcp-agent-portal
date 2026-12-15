@@ -158,6 +158,16 @@ export function createWorkflowBoardRoutes(ctx = {}) {
       }
     },
 
+    'POST /api/workflow-board/cards/commit-review': async (req, res) => {
+      try {
+        let body = await parseBody(req);
+        let result = await resolveService().reviewCardCommitForCard(body);
+        json(res, { ...result });
+      } catch (error) {
+        routeError(res, error);
+      }
+    },
+
     // Axis C human-agent collaboration surface. Server-derived-principal seam: a loopback or
     // verified-LAN request is the human, attribution is frozen from that principal, and the request body
     // never supplies identity. These are the human's only reachable entry into the comment stream and the

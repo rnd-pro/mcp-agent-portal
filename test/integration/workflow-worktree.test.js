@@ -5,9 +5,11 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
+import { workingRevision } from '../../src/node/project-graph/technical-context.js';
+import { excludeLocalArtifacts } from '../../src/node/workflow-worktree-excludes.js';
 import {
   branchAheadOfBase,
-  cardCommitMessage,
+  cardMergeMessage,
   cardWorktreeRoot,
   commitWorktree,
   isGitRepo,
@@ -18,7 +20,14 @@ import {
   reapOrphanWorktrees,
   removeWorktree,
   resolveBaseRef,
+  reviewCardCommit,
 } from '../../src/node/workflow-worktree.js';
+
+const APPROVED_CHECKS = {
+  jsdoc: { ok: true, detail: 'fixture' },
+  undocumented: { ok: true, detail: 'fixture' },
+  documentation: { ok: true, detail: 'fixture' },
+};
 
 // Real-git integration: provisions actual worktrees in throwaway repos and exercises the full
 // commit → merge → cleanup lifecycle plus the conflict-abort path. Subtests are consolidated and each
@@ -38,6 +47,26 @@ describe('workflow worktree isolation (real git)', () => {
 
   function writeFile(rel, contents, cwd = repoRoot) {
     fs.writeFileSync(path.join(cwd, rel), contents);
+  }
+
+  // The manifest is the card's changed paths, listed explicitly; the audit approves the revision as it is now.
+  async function commitCard(c, title = 'card work', subject = 'feat(worktree): record card work') {
+    await excludeLocalArtifacts(c.path);
+    let listing = execFileSync('git', ['status', '--porcelain=v1', '--untracked-files=all', '-z'], { cwd: c.path, encoding: 'utf-8' });
+    let manifest = listing.split('\0').filter(Boolean).map(record => record.slice(3));
+    let audit = { status: 'approved', artifactRevision: (await workingRevision(c.path))?.key ?? null };
+    let review = await reviewCardCommit({
+      worktreePath: c.path, repoRoot, targetBranch: 'main', manifest, message: { subject, body: '' }, title, audit,
+      revision: audit.artifactRevision, reviewChecks: APPROVED_CHECKS,
+    });
+    return commitWorktree({
+      worktreePath: c.path,
+      repoRoot,
+      baseRef: 'main',
+      approval: review.approval ?? null,
+      cardId: c.branch.split('/').pop(),
+      title,
+    });
   }
 
   beforeEach(() => {
@@ -127,7 +156,7 @@ describe('workflow worktree isolation (real git)', () => {
   it('does not reset a reused branch that already contains card commits', async () => {
     let c = await provisionWorktree({ repoRoot, worktreeRoot, cardId: 'card-ahead' });
     writeFile('a.txt', 'card-change\n', c.path);
-    let commit = await commitWorktree({ worktreePath: c.path, message: 'card work' });
+    let commit = await commitCard(c, 'card work');
     assert.equal(commit.committed, true);
     let cardHead = git(['rev-parse', 'HEAD'], c.path);
 
@@ -147,7 +176,7 @@ describe('workflow worktree isolation (real git)', () => {
     let c2 = await provisionWorktree({ repoRoot, worktreeRoot, cardId: 'card-2' });
 
     // An empty worktree commits nothing and is not ahead of base.
-    let noop = await commitWorktree({ worktreePath: c1.path, message: 'noop' });
+    let noop = await commitCard(c1, 'noop');
     assert.equal(noop.ok, true);
     assert.equal(noop.committed, false);
     assert.deepEqual(await branchAheadOfBase({ repoRoot, branch: c1.branch, baseRef: 'main' }), { ok: true, count: 0 });
@@ -155,10 +184,10 @@ describe('workflow worktree isolation (real git)', () => {
     // Two cards edit DIFFERENT files — fully independent, both merge clean.
     writeFile('a.txt', 'line1-c1\nline2\n', c1.path);
     writeFile('b.txt', 'beta-c2\n', c2.path);
-    let commit1 = await commitWorktree({ worktreePath: c1.path, message: 'card-1 work' });
+    let commit1 = await commitCard(c1, 'card-1 work');
     assert.equal(commit1.committed, true);
     assert.deepEqual(await branchAheadOfBase({ repoRoot, branch: c1.branch, baseRef: 'main' }), { ok: true, count: 1 });
-    await commitWorktree({ worktreePath: c2.path, message: 'card-2 work' });
+    await commitCard(c2, 'card-2 work');
 
     let merge1 = await mergeWorktree({ repoRoot, branch: c1.branch, baseRef: 'main', message: 'merge card-1' });
     assert.equal(merge1.ok, true);
@@ -216,29 +245,28 @@ describe('workflow worktree isolation (real git)', () => {
     fs.mkdirSync(path.join(c.path, 'docs', 'deep'), { recursive: true });
     writeFile('docs/deep/new.md', '# new\n', c.path);
 
-    let message = cardCommitMessage({ title: 'Fix the README link', cardId: 'card-pub' });
-    assert.equal(message, 'chore: Fix the README link\n\nCard: card-pub\n');
-    assert.equal(cardCommitMessage({ title: 'docs: fix the README link', cardId: 'x' }).split('\n')[0], 'docs: fix the README link');
+    let commit = await commitCard(c, 'Fix the README link', 'docs(readme): fix the README link');
+    assert.equal(commit.committed, true);
+    assert.deepEqual([...commit.paths].sort(), ['a.txt', 'b.txt', 'docs/deep/new.md'], 'explicit paths, one per change');
+    assert.equal(git(['log', '-1', '--format=%s', c.branch]), 'docs(readme): fix the README link', 'the reviewed subject is committed');
+    assert.equal(git(['log', '-1', '--format=%an <%ae>|%cn <%ce>', c.branch]), 'Repo Owner <owner@example.com>|Repo Owner <owner@example.com>');
     assert.equal(
-      cardCommitMessage({
+      git(['log', '-1', '--format=%B', c.branch]),
+      'docs(readme): fix the README link\n\nCard: card-pub',
+    );
+    assert.equal(git(['status', '--porcelain'], c.path), '', 'every change is committed');
+
+    assert.equal(
+      cardMergeMessage({
         title: 'docs: list the runner modules',
         cardId: 'tracker-runner-doc',
-        merge: {
-          branch: 'agent-portal/tracker-runner-doc',
-          baseRef: 'rnd-pro/a-long-feature-branch-name',
-        },
+        branch: 'agent-portal/tracker-runner-doc',
+        baseRef: 'rnd-pro/a-long-feature-branch-name',
       }),
       'chore: merge agent-portal/tracker-runner-doc\n\ndocs: list the runner modules\n\nBase: rnd-pro/a-long-feature-branch-name\nCard: tracker-runner-doc\n',
       'a merge subject never cuts a branch name; a long base ref moves to the body',
     );
-    let commit = await commitWorktree({ worktreePath: c.path, message });
-    assert.equal(commit.committed, true);
-    assert.deepEqual([...commit.paths].sort(), ['a.txt', 'b.txt', 'docs/deep/new.md'], 'explicit paths, one per change');
-    assert.equal(git(['log', '-1', '--format=%an <%ae>|%cn <%ce>', c.branch]), 'Repo Owner <owner@example.com>|Repo Owner <owner@example.com>');
-    assert.equal(git(['log', '-1', '--format=%B', c.branch]).trim(), message.trim());
-    assert.equal(git(['status', '--porcelain'], c.path), '', 'every change is committed');
-
-    let mergeMessage = cardCommitMessage({ title: 'Fix the README link', cardId: 'card-pub', merge: { branch: c.branch, baseRef: 'main' } });
+    let mergeMessage = cardMergeMessage({ title: 'Fix the README link', cardId: 'card-pub', branch: c.branch, baseRef: 'main' });
     let merge = await mergeWorktree({ repoRoot, branch: c.branch, baseRef: 'main', message: mergeMessage });
     assert.equal(merge.merged, true);
     assert.equal(merge.sha, git(['rev-parse', 'HEAD']));
@@ -262,7 +290,7 @@ describe('workflow worktree isolation (real git)', () => {
     git(['config', 'core.hooksPath', hooks]);
     let refusedCard = await provisionWorktree({ repoRoot, worktreeRoot, cardId: 'card-hook' });
     writeFile('a.txt', 'line1-hook\nline2\n', refusedCard.path);
-    let refused = await commitWorktree({ worktreePath: refusedCard.path, message: 'chore: refused' });
+    let refused = await commitCard(refusedCard, 'chore: refused');
     assert.equal(refused.ok, false);
     assert.match(refused.reason, /refused by hook/);
     fs.rmSync(hooks, { recursive: true, force: true });
@@ -276,7 +304,7 @@ describe('workflow worktree isolation (real git)', () => {
     fs.writeFileSync(path.join(c.path, 'docs', 'note.md'), '# note\n');
     fs.writeFileSync(path.join(c.path, 'docs', '.project-graph-cache.json'), '{}');
 
-    let res = await commitWorktree({ worktreePath: c.path, message: 'docs note' });
+    let res = await commitCard(c, 'docs note');
     assert.equal(res.ok, true, 'commit succeeds despite the node_modules symlink');
     assert.equal(res.committed, true);
 
@@ -293,8 +321,8 @@ describe('workflow worktree isolation (real git)', () => {
     // Both edit the SAME line of a.txt — the second merge must conflict.
     writeFile('a.txt', 'line1-c1\nline2\n', c1.path);
     writeFile('a.txt', 'line1-c2\nline2\n', c2.path);
-    await commitWorktree({ worktreePath: c1.path, message: 'card-1' });
-    await commitWorktree({ worktreePath: c2.path, message: 'card-2' });
+    await commitCard(c1, 'card-1');
+    await commitCard(c2, 'card-2');
 
     assert.equal((await mergeWorktree({ repoRoot, branch: c1.branch, baseRef: 'main', message: 'merge c1' })).ok, true);
     let merge2 = await mergeWorktree({ repoRoot, branch: c2.branch, baseRef: 'main', message: 'merge c2' });
@@ -312,7 +340,7 @@ describe('workflow worktree isolation (real git)', () => {
   it('never reports "nothing to merge" when the ahead-count itself fails — committed work survives', async () => {
     let c = await provisionWorktree({ repoRoot, worktreeRoot, cardId: 'card-1' });
     writeFile('a.txt', 'line1-c1\nline2\n', c.path);
-    let commit = await commitWorktree({ worktreePath: c.path, message: 'card-1 work' });
+    let commit = await commitCard(c, 'card-1 work');
     assert.equal(commit.committed, true);
 
     // The base ref recorded at provision time no longer resolves (renamed mid-flight). The merge must

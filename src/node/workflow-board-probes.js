@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url';
 
 import { getSlotLedger } from '../../packages/agent-pool-mcp/src/runner/slot-ledger.js';
 import { EXIT_TIMEOUT } from '../../packages/agent-pool-mcp/src/operations/operation-runner.js';
+import { HYGIENE_OFFENDER_PATTERNS } from './workflow-commit-policy.js';
 
 // The release-gate suite runs under an Agent Pool operation lease (`agent-pool op run`): it queues for host
 // capacity with every other project's builds and tests, its execution limit counts from the process start
@@ -23,18 +24,6 @@ function textOrNull(value) {
   let text = String(value).trim();
   return text.length ? text : null;
 }
-
-// Scratch/junk/secret-bearing path patterns that must never reach a published changeset. A release
-// probe that finds any of these in the worktree fails the hygiene floor rather than shipping it.
-const HYGIENE_OFFENDER_PATTERNS = [
-  /(^|\/)\.env(\.|$)/i,
-  /\.(pem|key|p12|pfx)$/i,
-  /(^|\/)id_(rsa|ed25519|ecdsa|dsa)(\.|$)/,
-  /(^|\/)(tmp|scratch|sandbox|\.scratch)(\/|$)/i,
-  /\.(log|tmp|bak|orig|swp|swo)$/i,
-  /(^|\/)[^/]+\.(tar|tar\.gz|tgz|zip)$/i,
-  /(^|\/)\.DS_Store$/,
-];
 
 // Parse one `git status --porcelain` v1 line into its path. The format is two status chars + a
 // space (3-char prefix) then the path; a rename is `orig -> dest`, so the destination is the path
