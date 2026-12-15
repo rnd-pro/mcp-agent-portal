@@ -543,7 +543,7 @@ export const WORKFLOW_BOARD_TOOLS = [
         },
         metadata: { type: 'object', description: 'Optional work-item metadata for create_item.' },
         subscription: { type: 'object', description: 'Optional orchestrator return subscription (e.g. a join over members) for create_item or orchestrate. Persisted on the card so the join materializes on first orchestration, including by auto-pickup. Pass subscription.wave (>=1) to tag the join for a specific re-decomposition wave: each re-decompose mints a FRESH join keyed on the parent\'s current wave, so a later wave\'s completion still wakes the owner exactly once; absent leaves the single-wave path unchanged.' },
-        patch: { type: 'object', description: 'Fields to patch for update_item. skillSelections sets the skills the runs of each stage receive: an object keyed by stage column id, each value a list of "name: reason" items from the run context catalog; an empty list clears that stage.' },
+        patch: { type: 'object', description: 'Fields to patch for update_item. metadata.roleChoice records the orchestrator role choice of the stages: {execute: {agent, reason}, audit: {agent, reason}}, each stage merged on its own; an agent outside the stage is refused. skillSelections sets the skills the runs of each stage receive: an object keyed by stage column id, each value a list of "name: reason" items from the run context catalog; an empty list clears that stage.' },
         commitReview: { type: 'object', description: 'Reviewed /commit record for commit_review: paths (manifest), message {subject, body}, docsReason.' },
         decision: { type: 'string', enum: ['finish', 'no_commit'], description: 'commit_card only, after the audit PASSED and the card waits for the commit decision: finish ends the decision after its commits (at least one), no_commit ends it without a commit and needs a reason. Omit to commit the reviewed manifest.' },
         reason: { type: 'string', description: 'Reason for a commit_card no_commit decision, or an optional note for finish.' },
@@ -676,6 +676,29 @@ function validateActionArgs(action, args = {}) {
         action,
         required: config.required,
         example: ACTION_EXAMPLES[action] || { action, boardId: DEFAULT_WORKFLOW_BOARD_ID },
+      },
+    };
+  }
+
+  if (action === 'update_item' && args.metadata !== undefined) {
+    return {
+      ok: false,
+      message: 'update_item takes card fields under patch. Put the role choice at patch.metadata.roleChoice, not at the top level.',
+      details: {
+        action,
+        required: config.required,
+        example: {
+          action,
+          boardId: DEFAULT_WORKFLOW_BOARD_ID,
+          cardId: 'card-id',
+          patch: {
+            metadata: {
+              roleChoice: {
+                execute: { agent: 'backend-engineer', reason: 'server-side change' },
+              },
+            },
+          },
+        },
       },
     };
   }

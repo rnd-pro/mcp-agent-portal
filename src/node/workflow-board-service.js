@@ -76,7 +76,7 @@ import { getStateGraph } from './state-graph.js';
 import { getTeamMemoryRoot } from '../../packages/agent-pool-mcp/src/runtime/paths.js';
 import { classifyAdmissionRefusal, isHostWideRefusal } from './admission-refusal.js';
 import { isDeterministicStage, workItemRoutingArgs } from './workflow-model-routing.js';
-import { ROLE_REFUSALS, mergeRoleChoice, normalizeRoleChoice, resolveStageRole, reworkContinuity, reworkDeltaBrief } from './workflow-stage-roles.js';
+import { ROLE_REFUSALS, changedCriteriaOf, mergeRoleChoice, normalizeRoleChoice, resolveStageRole, reworkContinuity, reworkDeltaBrief } from './workflow-stage-roles.js';
 import { boardDelegationLimits, deterministicPlan, recordedSpend, rootConvergenceLimits, skipsPlanning } from './workflow-delegation.js';
 import { technicalContextSummary } from './project-graph/technical-findings.js';
 import {
@@ -9083,28 +9083,45 @@ export function createWorkflowBoardService(opts = {}) {
     ].join('').trim();
   }
 
-  function previousExecutorRun(card, runId) {
-    return getRunsForCard(card.id)
-      .filter(item => item.id !== runId && item.roleRouting?.stage === 'execute' && (item.sessionChatId ?? item.chatId))
-      .at(-1) ?? null;
+  // A run the 600 s delegate timeout marked as an error finished its work when it still has a final answer.
+  function executorRunFinished(run, runtimeTasks) {
+    return run.status === 'completed'
+      || (run.status === 'error' && Boolean(textOrNull(workerFinalAnswerText(run, runtimeTasks))));
   }
 
-  function reworkFindingsOf(card) {
-    let last = card.metadata?.escalation?.lastEscalation;
-    return last?.kind === 'rework' ? textOrNull(last.detail) : null;
+  // A rework follows a finished executor run; a cut-off attempt continues through the resume preamble.
+  async function previousExecutorRun(card, runId, context = {}) {
+    let candidates = getRunsForCard(card.id).filter(item => item.id !== runId
+      && item.roleRouting?.stage === 'execute'
+      && (item.sessionChatId ?? item.chatId));
+    let runtimeTasks = candidates.some(item => item.status === 'error') ? await readRuntimeTasks(context) : new Map();
+    return candidates.filter(item => executorRunFinished(item, runtimeTasks)).at(-1) ?? null;
+  }
+
+  // The findings a rework delta carries: the report of the newest audit run that failed, else the recorded
+  // rejection reason. A passing audit report is never a rework finding.
+  function reworkFindingsOf(card, runtimeTasks) {
+    let failed = getRunsForCard(card.id)
+      .filter(run => run.roleRouting?.stage === 'audit')
+      .findLast(run => auditRunVerdict(run, runtimeTasks) === 'fail');
+    if (failed) return textOrNull(workerFinalAnswerText(failed, runtimeTasks));
+    let audit = getChecks(card.id).audit;
+    return audit?.status === 'failed' ? textOrNull(audit.reason) : null;
   }
 
   // Rework resumes the previous executor session only when it is compatible; the record says why not.
+  // An unpinned route resolves through the same policy, so it keeps the model the executor ran with.
   function executorContinuity(previous, { agent, cwd, model }) {
     let previousChat = stateGraph.getChat(previous.sessionChatId ?? previous.chatId) ?? null;
+    let previousModel = previous.routing?.model ?? previousChat?.model ?? null;
     return reworkContinuity({
       previous: {
         agent: previous.roleRouting?.agent ?? previous.leaseOwner ?? null,
-        model: previous.routing?.model ?? previousChat?.model ?? null,
+        model: previousModel,
         cwd: previous.workingDir ?? null,
         sessionId: previousChat?.sessionId ?? null,
       },
-      current: { agent, model: model ?? previousChat?.model ?? null, cwd },
+      current: { agent, model: model ?? previousModel, cwd },
     });
   }
 
@@ -9283,16 +9300,21 @@ export function createWorkflowBoardService(opts = {}) {
       stateGraph.selectChatGoal(chatId, goalId, WORKFLOW_SOURCE);
     }
 
+    // The run keeps its chat from here on, so a delegate that times out still leaves the chat reachable.
+    stateGraph.merge(`workflowRuns/${run.id}`, {
+      sessionChatId: chatId,
+    }, WORKFLOW_SOURCE);
     let cwd = projectSession?.record.cwd ?? (textOrNull(args.cwd) || worktree?.path || cardWorkingDir(card));
-    let previousExecutor = routedStage === 'execute' ? previousExecutorRun(card, run.id) : null;
+    let previousExecutor = routedStage === 'execute' ? await previousExecutorRun(card, run.id, context) : null;
     let continuity = previousExecutor
       ? executorContinuity(previousExecutor, { agent: desiredAgent, cwd, model: route.model ?? null })
       : null;
     let resumed = continuity?.resume === true;
     let prompt = resumed
       ? reworkDeltaBrief({
-        reason: reworkFindingsOf(card),
+        reason: reworkFindingsOf(card, await readRuntimeTasks(context)),
         changedBody: previousExecutor.inputRevision !== workRevisionOf(card) ? card.body : null,
+        changedCriteria: changedCriteriaOf(previousExecutor.acceptanceCriteria, card.acceptanceCriteria),
       })
       : buildWorkItemPrompt(card, {
         ...args,
@@ -9355,6 +9377,8 @@ export function createWorkflowBoardService(opts = {}) {
     if (desiredAgent) delegateArgs.verified_slug = desiredAgent;
     if (previousExecutor) delegateArgs.preparation_trigger = 'rework';
     if (resumed) delegateArgs.session_id = continuity.sessionId;
+    // An incompatible rework starts fresh: the chat's own session must not be inherited by the routing.
+    if (previousExecutor && !resumed) delegateArgs.new_session = true;
     let approvalMode = textOrNull(args.approval_mode ?? card.approvalMode);
     if (approvalMode) delegateArgs.approval_mode = approvalMode;
     if (resourceGroup) delegateArgs.resource_group = resourceGroup;
@@ -9759,6 +9783,7 @@ export function createWorkflowBoardService(opts = {}) {
       leaseOwner: lease.leaseOwner,
       taskIds: effectiveArgs.taskIds ?? effectiveArgs.task_ids,
       inputRevision: workRevisionOf(card),
+      acceptanceCriteria: card.acceptanceCriteria,
       roleRouting: { stage: stageAction, agent: stageRole.agent, source: stageRole.source, reason: stageRole.reason },
     }, { id: runId, now: ts, updatedAt: ts });
     stateGraph.commit([
@@ -9773,19 +9798,20 @@ export function createWorkflowBoardService(opts = {}) {
       try {
         delegated = await delegateWorkItem(card, run, effectiveArgs, context);
       } catch (error) {
+        let runChatId = stateGraph.get(`workflowRuns/${run.id}`)?.sessionChatId ?? card.entityRefs.chatId;
         delegated = {
           ok: false,
           sideEffects: [{
             type: 'delegate_task',
             status: 'failed',
-            chatId: card.entityRefs.chatId,
+            chatId: runChatId,
             goalId: card.entityRefs.goalId,
             taskId: null,
             runId: run.id,
             error: error.message,
           }],
           taskIds: [],
-          chatId: card.entityRefs.chatId,
+          chatId: runChatId,
           goalId: card.entityRefs.goalId,
         };
       }
@@ -9826,7 +9852,7 @@ export function createWorkflowBoardService(opts = {}) {
       technicalContext: technicalContextSummary(delegated.technicalContext) ?? run.technicalContext,
       projectOrchestrator: delegated.projectOrchestrator ?? null,
       readOnlyCheck: delegated.readOnlyCheck ?? run.readOnlyCheck,
-      sessionChatId: delegated.chatId ?? run.sessionChatId ?? null,
+      sessionChatId: delegated.chatId ?? storedRun?.sessionChatId ?? run.sessionChatId ?? null,
       workingDir: delegated.workingDir ?? run.workingDir,
       sessionContinuity: delegated.sessionContinuity ?? run.sessionContinuity,
     }, { id: run.id, now: ts, updatedAt: now() });
@@ -10529,11 +10555,15 @@ export function createWorkflowBoardService(opts = {}) {
         updatedAt: currentNow,
       });
       let runId = recoveryRecordId(slugSegment(current.id));
+      let chatRun = runs.findLast(item => item.sessionChatId || item.chatId) ?? null;
+      let chatId = chatRun?.sessionChatId ?? chatRun?.chatId ?? current.entityRefs.chatId ?? null;
       let run = normalizeWorkflowRunInput({
         id: runId,
         boardId: current.boardId,
         cardId: current.id,
         status: flags.length ? 'recovery_detected' : 'clear',
+        chatId,
+        sessionChatId: chatId,
         taskIds: uniqueArray([...current.entityRefs.taskIds, ...runs.flatMap(item => item.taskIds)]),
       }, { id: runId, now: currentNow, updatedAt: currentNow });
       ops.push(

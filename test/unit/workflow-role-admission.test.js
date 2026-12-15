@@ -5,7 +5,10 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { StateGraph } from '../../src/node/state-graph.js';
+import { normalizeWorkflowRunInput } from '../../src/iso/workflow-board.js';
 import { createWorkflowBoardService } from '../../src/node/workflow-board-service.js';
+import { handleWorkflowBoardTool } from '../../src/node/proxy/workflow-board-tools.js';
+import { orchestratorTurnBlock } from '../../src/node/project-orchestrators.js';
 import { humanPrincipal } from '../../src/node/server/principal.js';
 
 function makeLedgerProxy(delegations = []) {
@@ -162,13 +165,33 @@ describe('stage role admission', () => {
     let firstRunId = first.admitted.find(item => item.cardId === cardId).result.run.id;
     let chatId = service.getCard(cardId).entityRefs.chatId;
     sg.updateChatSession(chatId, 'session-first');
+    let auditChat = sg.createChat({ name: 'audit' }, 'test');
+    sg.appendChatMessage(auditChat.id, {
+      role: 'agent',
+      taskId: 'audit-task',
+      text: 'Audit finding: the empty state is missing.\nCOMPLETION_PROOF: FAIL',
+    });
+    sg.commit([{
+      op: 'set',
+      path: 'workflowRuns/run-audit',
+      value: normalizeWorkflowRunInput({
+        id: 'run-audit',
+        boardId: board.id,
+        cardId,
+        status: 'completed',
+        taskIds: ['audit-task'],
+        chatId: auditChat.id,
+        startedAt: 5000,
+        roleRouting: { stage: 'audit', agent: 'code-reviewer', source: 'fallback', reason: 'test' },
+      }, { id: 'run-audit', now: 5000 }),
+    }], 'test');
     sg.merge(`workflowRuns/${firstRunId}`, { status: 'completed' });
     let returned = service.getCard(cardId);
     sg.merge(`workflowCards/${cardId}`, {
       lifecycle: 'idle',
       metadata: {
         ...returned.metadata,
-        escalation: { lastEscalation: { kind: 'rework', detail: 'Audit finding: the empty state is missing.' } },
+        escalation: { lastEscalation: { kind: 'rework', detail: 'Admission of card reworked.' } },
       },
     });
     assert.equal(delegations[0].session_id, undefined);
@@ -181,5 +204,51 @@ describe('stage role admission', () => {
     assert.deepEqual(sg.get(`runPreparations/${chatId}`).triggers, ['rework']);
     assert.match(rework.prompt, /Audit finding: the empty state is missing\./);
     assert.doesNotMatch(rework.prompt, /Execute stage work item\./);
+  });
+
+  it('an orchestrator update_item with the role choice under patch.metadata is stored and routes the next stage', async () => {
+    let service = makeService();
+    let board = service.ensureBoard();
+    let cardId = makeExecuteCard(service, 'tool-shaped');
+
+    let result = await handleWorkflowBoardTool({}, 'workflow_board', {
+      action: 'update_item',
+      boardId: board.id,
+      cardId,
+      patch: { metadata: { roleChoice: { execute: { agent: 'ui-engineer', reason: 'CSS-only change' } } } },
+    }, 'orchestrator', { workflowService: service });
+
+    assert.equal(JSON.parse(result.content[0].text).ok, true);
+    assert.equal(service.getCard(cardId).metadata.roleChoice.execute.agent, 'ui-engineer');
+    service.enqueueWorkItem(board, service.getCard(cardId), {});
+    let drain = await service.drainWorkflowQueue(board.id, {});
+    let admitted = drain.admitted.find(item => item.cardId === cardId);
+    assert.equal(admitted.agent, 'ui-engineer');
+    assert.equal(admitted.result.run.roleRouting.source, 'orchestrator');
+  });
+
+  it('an update_item that puts the role choice at the top level is refused with the patch path and stores nothing', async () => {
+    let service = makeService();
+    let board = service.ensureBoard();
+    let cardId = makeExecuteCard(service, 'top-level-metadata');
+
+    let result = await handleWorkflowBoardTool({}, 'workflow_board', {
+      action: 'update_item',
+      boardId: board.id,
+      cardId,
+      metadata: { roleChoice: { execute: { agent: 'ui-engineer', reason: 'CSS-only change' } } },
+    }, 'orchestrator', { workflowService: service });
+
+    let payload = JSON.parse(result.content[0].text);
+    assert.equal(payload.ok, false);
+    assert.match(payload.error, /patch\.metadata\.roleChoice/);
+    assert.equal(service.getCard(cardId).metadata.roleChoice, undefined);
+  });
+
+  it('the orchestrator turn tells the orchestrator the role choice shape the board stores', () => {
+    let block = orchestratorTurnBlock({ projectId: 'project-x', cwd: '/tmp/project-x' });
+
+    assert.match(block, /`workflow_board` `update_item` with `patch: \{ metadata: \{ roleChoice: \{ execute: \{ agent, reason \}, audit: \{ agent, reason \} \} \} \}`/);
+    assert.doesNotMatch(block, /update_item` with `metadata:/);
   });
 });

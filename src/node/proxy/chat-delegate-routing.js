@@ -270,7 +270,15 @@ export async function prepareDelegateTaskCall(proxyManager, toolName, args = {},
   if (!hasResourceGroupOverride && !next.resource_group && contextChat?.resource_group) {
     next.resource_group = normalizeResourceGroup(contextChat.resource_group);
   }
-  if (!next.session_id && !next.sessionId && contextChat?.sessionId && !hasRoutingOverride) {
+  let freshSession = next.new_session === true;
+  delete next.new_session;
+  if (
+    !next.session_id
+    && !next.sessionId
+    && contextChat?.sessionId
+    && !hasRoutingOverride
+    && !freshSession
+  ) {
     next.session_id = contextChat.sessionId;
   }
   if (!next.cwd) {
