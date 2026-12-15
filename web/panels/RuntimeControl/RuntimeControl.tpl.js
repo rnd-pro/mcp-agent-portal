@@ -25,6 +25,15 @@ export default html`
   <rc-runtime-activation></rc-runtime-activation>
 
   <section class="rtc-host">
+    <sn-section-header heading="${tPortal('workspaces.title')}" process-inner-html="false">
+      <sn-button slot="actions" ref="workspacesDryRun">${tPortal('workspaces.dryRun')}</sn-button>
+    </sn-section-header>
+    <div class="rtc-summary" ref="workspacesSummary"></div>
+    <div class="rtc-summary-note" ref="workspacesDryRunResult"></div>
+    <div class="rtc-instance-list" ref="workspacesList"></div>
+  </section>
+
+  <section class="rtc-host">
     <sn-section-header heading="${tPortal('host.title')}" process-inner-html="false">
       <span slot="actions" class="rtc-updated" ref="hostSampled"></span>
     </sn-section-header>

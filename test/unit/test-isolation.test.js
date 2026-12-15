@@ -15,7 +15,7 @@ describe('test isolation from the real ~/.agent-portal', () => {
       portalConfigPath(),
       portalStateDir(),
     ]) {
-      assert.ok(!resolved.startsWith(realPortalHome), resolved);
+      assert.ok(!resolved.startsWith(realPortalHome + path.sep) && resolved !== realPortalHome, resolved);
     }
   });
 

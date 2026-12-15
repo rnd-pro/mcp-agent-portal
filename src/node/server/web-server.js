@@ -10,6 +10,8 @@ import { createProjectRoutes } from './api-routes-projects.js';
 import { projectTabsFor } from '../project-tabs.js';
 import { getStateGraph as getPortalStateGraph } from '../state-graph.js';
 import { createRuntimeRoutes } from './api-routes-runtime.js';
+import { createPortalWorkspaceLifecycle, startWorkspaceReconciler } from '../workspace-lifecycle/runtime.js';
+import { normalizeLifecycleSettings } from '../workspace-lifecycle/settings.js';
 import { discoverOpenCodeModels } from '../adapters/index.js';
 import { createMcpHttpHandler } from '../proxy/mcp-http-handler.js';
 import { META_TOOLS, resumeChatTool } from '../proxy/mcp-multiplexer.js';
@@ -440,6 +442,7 @@ export function startWebServer(projectRoot) {
     socket.destroy();
   });
 
+  let stopWorkspaceReconciler = () => {};
   server.listen(requestedPort, networkAccess.bindHost, () => {
     let port = server.address().port;
     let projectName = path.basename(projectRoot);
@@ -451,11 +454,17 @@ export function startWebServer(projectRoot) {
         host: networkAccessStatus.bindHost,
       });
     }
+    stopWorkspaceReconciler = startWorkspaceReconciler(
+      createPortalWorkspaceLifecycle(),
+      () => normalizeLifecycleSettings(getPortalStateGraph().getSettings().workspaceLifecycle),
+      getPortalStateGraph(),
+    );
     // Fire-and-forget: populate OpenCode model cache
     discoverOpenCodeModels().catch(() => {});
   });
 
   function shutdown() {
+    stopWorkspaceReconciler();
     proxyManager.stopAll();
     server.close();
     process.exit(0);
