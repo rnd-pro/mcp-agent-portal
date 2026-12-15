@@ -83,6 +83,20 @@ function createWatchdog(onTimeout, inactivityMs = 30000) {
   return watchdog;
 }
 
+/**
+ * Whether a request still progresses: a failed progress check counts as no progress.
+ * @param {(() => Promise<boolean>|boolean)|undefined} keepAlive
+ * @returns {Promise<boolean>}
+ */
+async function progressing(keepAlive) {
+  if (!keepAlive) return false;
+  try {
+    return Boolean(await keepAlive());
+  } catch {
+    return false;
+  }
+}
+
 /** Manages spawning, lifecycle, and communication with child MCP servers. */
 export class MCPProxyManager {
   /** @type {Set<import('ws').WebSocket>} */
@@ -748,18 +762,21 @@ export class MCPProxyManager {
    * @param {string} serverName
    * @param {string} method
    * @param {object} params
-   * @param {number} [timeout=5000]
+   * @param {number} [timeout=5000] inactivity limit in milliseconds
+   * @param {Object} [options]
+   * @param {() => Promise<boolean>|boolean} [options.keepAlive] asked when the limit passes; a true answer re-arms
+   *   the limit, so a request that still progresses is not timed out
    * @returns {Promise<object>}
    */
-  requestFromChild(serverName, method, params, timeout = 5000) {
+  requestFromChild(serverName, method, params, timeout = 5000, options = {}) {
     let server = this.servers.get(serverName);
     if (server && !server.process && !server.inProcess && server.startedOnce && !server.stopped) {
-      return this.#startAgain(serverName).then(() => this.#requestRunning(serverName, method, params, timeout));
+      return this.#startAgain(serverName).then(() => this.#requestRunning(serverName, method, params, timeout, options));
     }
-    return this.#requestRunning(serverName, method, params, timeout);
+    return this.#requestRunning(serverName, method, params, timeout, options);
   }
 
-  #requestRunning(serverName, method, params, timeout) {
+  #requestRunning(serverName, method, params, timeout, options = {}) {
     return new Promise((resolve, reject) => {
       let s = this.servers.get(serverName);
       if (!s || !s.process) {
@@ -767,10 +784,16 @@ export class MCPProxyManager {
       }
       let id = this.nextRequestId++;
       let startTime = Date.now();
+      let key = `${serverName}:${id}`;
       
-      let wd = createWatchdog(() => {
-        if (this.pendingRequests.has(`${serverName}:${id}`)) {
-          this.pendingRequests.delete(`${serverName}:${id}`);
+      let wd = createWatchdog(async () => {
+        if (!this.pendingRequests.has(key)) return;
+        if (await progressing(options.keepAlive)) {
+          if (this.pendingRequests.has(key)) wd.kick();
+          return;
+        }
+        if (this.pendingRequests.has(key)) {
+          this.pendingRequests.delete(key);
           reject(new Error('Timeout'));
         }
       }, timeout);

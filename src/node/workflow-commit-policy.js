@@ -6,6 +6,8 @@ const PRIVATE_EVIDENCE_PREFIX = '.pilot-evidence/';
 
 export const PRIVATE_EVIDENCE_PATTERNS = [
   /(^|\/)\.pilot-evidence\//,
+  /(^|\/)planning\/evidence(\/|$)/,
+  /(^|\/)\.private(\/|$)/,
   /\.log$/i,
   /(^|\/)screenshots?\//i,
 ];
