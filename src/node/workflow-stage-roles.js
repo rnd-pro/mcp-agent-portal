@@ -1,0 +1,169 @@
+export const ROLE_STAGES = Object.freeze(['execute', 'audit']);
+
+export const ROLE_SOURCES = Object.freeze(['orchestrator', 'assigned', 'specialty', 'fallback']);
+
+export const ROLE_REFUSALS = Object.freeze({
+  notInPool: 'role_not_in_pool',
+  auditorIsExecutor: 'auditor_is_executor',
+  noIndependentAuditor: 'no_independent_auditor',
+  invalidChoice: 'role_choice_invalid',
+});
+
+function textOrNull(value) {
+  let text = typeof value === 'string' ? value.trim() : '';
+  return text || null;
+}
+
+function asObject(value) {
+  return value && typeof value === 'object' && !Array.isArray(value) ? value : {};
+}
+
+/**
+ * @typedef {object} RoleChoiceEntry
+ * @property {string} agent
+ * @property {string} reason
+ */
+
+/**
+ * @typedef {{ execute?: RoleChoiceEntry, audit?: RoleChoiceEntry }} RoleChoice
+ */
+
+/**
+ * Validate the orchestrator's per-stage role choice stored on card.metadata.roleChoice.
+ * @param {unknown} value
+ * @returns {RoleChoice}
+ */
+export function normalizeRoleChoice(value) {
+  let source = asObject(value);
+  let choice = {};
+  for (let stage of ROLE_STAGES) {
+    if (source[stage] === undefined || source[stage] === null) continue;
+    let entry = asObject(source[stage]);
+    let agent = textOrNull(entry.agent);
+    let reason = textOrNull(entry.reason);
+    if (!agent || !reason) {
+      throw new Error(`roleChoice.${stage} needs an "agent" slug and a short "reason". Example: {"${stage}":{"agent":"ui-engineer","reason":"CSS-only change"}}.`);
+    }
+    choice[stage] = { agent, reason };
+  }
+  return choice;
+}
+
+/**
+ * Merge a role choice patch into the choice already on the card; only the stages in the patch change.
+ * @param {unknown} existing
+ * @param {unknown} patch
+ * @returns {RoleChoice}
+ */
+export function mergeRoleChoice(existing, patch) {
+  return { ...normalizeRoleChoice(existing), ...normalizeRoleChoice(patch) };
+}
+
+/**
+ * @typedef {object} StageRoleInput
+ * @property {'execute'|'audit'|null} stage
+ * @property {string[]} pool connected agent slugs of the stage
+ * @property {RoleChoice|null} [roleChoice]
+ * @property {string|null} [explicit] agent named by the caller
+ * @property {string|null} [assigned] card.assignedAgent
+ * @property {string[]} [executors] every agent that produced the card's work
+ * @property {(candidates: string[]) => string|null} specialty specialty score over candidates, null when none scores
+ */
+
+/**
+ * Choose the agent of a stage and name where the choice came from.
+ * Order: explicit argument, orchestrator choice (must be in the pool), assigned agent, specialty score, pool's first agent.
+ * An audit never runs as any of the card's executors. A refusal names its reason instead of falling back.
+ * @param {StageRoleInput} input
+ * @returns {{ agent: string, source: string, reason: string } | { refused: true, reason: string, message: string }}
+ */
+export function resolveStageRole({
+  stage,
+  pool,
+  roleChoice = null,
+  explicit = null,
+  assigned = null,
+  executors = [],
+  specialty,
+}) {
+  let isAudit = stage === 'audit';
+  let independent = isAudit ? pool.filter(slug => !executors.includes(slug)) : pool;
+  let choice = stage && roleChoice ? roleChoice[stage] : null;
+  if (choice) {
+    if (isAudit && executors.includes(choice.agent)) {
+      return refusal(ROLE_REFUSALS.auditorIsExecutor, `The orchestrator chose ${choice.agent} to audit, but it executed this card. Choose a different auditor.`);
+    }
+    if (pool.length && !pool.includes(choice.agent)) {
+      return refusal(ROLE_REFUSALS.notInPool, `The orchestrator chose ${choice.agent} for the ${stage} stage, but it is not connected to that stage. Connected: ${pool.join(', ') || 'none'}.`);
+    }
+    return { agent: choice.agent, source: 'orchestrator', reason: choice.reason };
+  }
+  if (pool.length && isAudit && !independent.length) {
+    return refusal(ROLE_REFUSALS.noIndependentAuditor, `No connected auditor differs from the executors ${executors.join(', ')}. Connect another agent to the audit stage.`);
+  }
+  let explicitSlug = textOrNull(explicit);
+  if (explicitSlug && isAudit && executors.includes(explicitSlug)) {
+    return refusal(ROLE_REFUSALS.auditorIsExecutor, `${explicitSlug} executed this card and cannot audit it.`);
+  }
+  if (explicitSlug && (!pool.length || pool.includes(explicitSlug))) {
+    return { agent: explicitSlug, source: 'assigned', reason: 'explicit agent argument' };
+  }
+  let assignedSlug = textOrNull(assigned);
+  if (assignedSlug && independent.includes(assignedSlug)) {
+    return { agent: assignedSlug, source: 'assigned', reason: 'card assigned agent' };
+  }
+  let scored = specialty(independent);
+  if (scored) return { agent: scored, source: 'specialty', reason: 'specialty score for this card' };
+  if (independent[0]) return { agent: independent[0], source: 'fallback', reason: 'first connected agent of the stage' };
+  return { agent: explicitSlug ?? assignedSlug ?? 'orchestrator', source: 'fallback', reason: 'stage has no connected agents' };
+}
+
+function refusal(reason, message) {
+  return { refused: true, reason, message };
+}
+
+/**
+ * Model family of a model id: the leading segment, so a same-family escalation keeps the session compatible.
+ * @param {string|null|undefined} model
+ * @returns {string|null}
+ */
+export function modelFamily(model) {
+  let text = textOrNull(model);
+  return text ? text.toLowerCase().split(/[-/.:]/)[0] : null;
+}
+
+/**
+ * @typedef {object} ContinuityInput
+ * @property {{ agent: string|null, model: string|null, cwd: string|null, sessionId: string|null }|null} previous
+ * @property {{ agent: string, model: string|null, cwd: string|null }} current
+ */
+
+/**
+ * Whether a rework may resume the previous executor session: same role, same worktree, same model family.
+ * @param {ContinuityInput} input
+ * @returns {{ resume: boolean, sessionId: string|null, reason: string }}
+ */
+export function reworkContinuity({ previous, current }) {
+  if (!previous) return { resume: false, sessionId: null, reason: 'no_previous_executor' };
+  if (!previous.sessionId) return { resume: false, sessionId: null, reason: 'no_previous_session' };
+  if (previous.agent !== current.agent) return { resume: false, sessionId: null, reason: 'different_role' };
+  if (!previous.cwd || previous.cwd !== current.cwd) return { resume: false, sessionId: null, reason: 'different_worktree' };
+  if (modelFamily(previous.model) !== modelFamily(current.model)) return { resume: false, sessionId: null, reason: 'different_model_family' };
+  return { resume: true, sessionId: previous.sessionId, reason: 'compatible' };
+}
+
+/**
+ * The rework brief of a resumed session: the trigger reason (the audit findings or the rejection) and only the
+ * instructions that changed since the confirmed checkpoint. The session already holds the full brief.
+ * @param {{ reason?: string|null, changedBody?: string|null, changedCriteria?: string[] }} delta
+ * @returns {string}
+ */
+export function reworkDeltaBrief({ reason = null, changedBody = null, changedCriteria = [] }) {
+  let lines = [
+    'REWORK of the work above. Your session already holds the full brief; apply only this delta.',
+  ];
+  if (textOrNull(reason)) lines.push('', 'Audit findings and rework reason:', '<<<', reason, '>>>');
+  if (textOrNull(changedBody)) lines.push('', 'Changed instructions:', '<<<', changedBody, '>>>');
+  if (changedCriteria.length) lines.push('', 'Changed acceptance criteria:', ...changedCriteria.map(item => `- ${item}`));
+  return lines.join('\n');
+}

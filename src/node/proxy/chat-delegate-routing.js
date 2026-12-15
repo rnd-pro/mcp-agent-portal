@@ -126,12 +126,12 @@ function inferDelegationPolicy(args = {}, context = {}) {
   };
 }
 
-function promptWithChatGoal(prompt, chat, sg, chatId, queueArgs = {}) {
+function promptWithChatGoal(prompt, chat, sg, chatId, queueArgs = {}, { resumedRework = false } = {}) {
   let body = String(prompt || '');
   let activeGoal = chat?.activeGoalId ? sg.getChatGoal(chat.activeGoalId) : null;
   if (activeGoal) {
     let parts = [];
-    if (!body.includes('[Active Goal]')) parts.push(formatChatGoalPromptBlock(activeGoal));
+    if (!resumedRework && !body.includes('[Active Goal]')) parts.push(formatChatGoalPromptBlock(activeGoal));
     let queueBlock = formatChatGoalQueuePromptBlock(
       activeGoal,
       resolveGoalQueueMessages(activeGoal, queueArgs),
@@ -297,7 +297,9 @@ export async function prepareDelegateTaskCall(proxyManager, toolName, args = {},
   }
 
   if (contextChat) {
-    next.prompt = promptWithChatGoal(next.prompt, contextChat, sg, contextChatId, queueArgs);
+    // A rework that resumes its executor session already holds the goal; its prompt is the delta only.
+    let resumedRework = next.preparation_trigger === 'rework' && Boolean(next.session_id);
+    next.prompt = promptWithChatGoal(next.prompt, contextChat, sg, contextChatId, queueArgs, { resumedRework });
   }
   let files = normalizeFiles(next.files);
   if (files.length) next.files = files;

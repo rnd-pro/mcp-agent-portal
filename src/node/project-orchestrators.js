@@ -243,6 +243,7 @@ export function orchestratorTurnBlock(record) {
     '- Plan and delegate; do not execute. File edits and non-read-only commands are refused in this stage, for native sub-agents too.',
     '- Either decompose into child cards with `workflow_board` action `decompose` (owners, acceptance criteria, file scopes), or answer with a plan that the execute stage carries out: the steps, the files, the checks, and the executor role it needs.',
     '- Keep discovery small: read what the plan needs; native sub-agents run on the routine model under a concurrency limit.',
+    '- Record the role choice of the stages on the card through `workflow_board` `update_item` with `metadata: { roleChoice: { execute: { agent, reason }, audit: { agent, reason } } }`. Each agent is a slug connected to that stage, and each reason is one short sentence. The board routes the stage to that agent; a slug outside the stage is refused with its reason, and the audit agent must differ from the executor.',
   ].join('\n');
 }
 
