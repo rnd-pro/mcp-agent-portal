@@ -1,0 +1,275 @@
+import { afterEach, beforeEach, describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+import { StateGraph } from '../../src/node/state-graph.js';
+import { createWorkflowBoardService } from '../../src/node/workflow-board-service.js';
+import { normalizeWorkflowRunInput } from '../../src/iso/workflow-board.js';
+import { humanPrincipal } from '../../src/node/server/principal.js';
+
+const BOARD_ID = 'agent-workflow-default';
+const ROUTED_MODEL = 'claude-haiku-5-5';
+
+function makeLedgerProxy(delegations = [], { failDelegate = null } = {}) {
+  let taskSeq = 0;
+  return {
+    requestFromChild: async (server, _method, payload) => {
+      if (server === 'project-graph') {
+        return { content: [{ type: 'text', text: JSON.stringify({ ok: true, skeleton: {}, files: [] }) }] };
+      }
+      if (server !== 'agent-pool' || payload?.name === 'release_slot') {
+        return { content: [{ type: 'text', text: 'ok' }] };
+      }
+      if (payload?.name === 'delegate_task') {
+        delegations.push(payload.arguments);
+        if (failDelegate) throw failDelegate;
+      }
+      taskSeq += 1;
+      let taskId = `${String(taskSeq).padStart(8, '0')}-0000-4000-8000-000000000000`;
+      let text = `Started task ${taskId}`;
+      if (payload?.name !== 'delegate_task') return { content: [{ type: 'text', text }] };
+      return { content: [{ type: 'text', text }], structuredContent: { routing: { model: ROUTED_MODEL } } };
+    },
+    chatWsServer: { taskChatMap: new Map() },
+  };
+}
+
+describe('rework continuity, findings and timeout chat', () => {
+  let tmpDir;
+  let sg;
+  let now;
+  let idSeq;
+
+  beforeEach(() => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'workflow-rework-continuity-'));
+    sg = new StateGraph({
+      snapshotPath: path.join(tmpDir, 'state.json'),
+      walPath: path.join(tmpDir, 'state.wal'),
+      chatsDir: path.join(tmpDir, 'chats'),
+    });
+    now = 1000;
+    idSeq = 0;
+  });
+
+  afterEach(async () => {
+    await sg.flushChatWrites();
+    sg.flush();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  function makeService(proxyManager) {
+    let service = createWorkflowBoardService({
+      stateGraph: sg,
+      now: () => now++,
+      makeId: prefix => `${prefix}-${++idSeq}`,
+      projectRoot: tmpDir,
+      proxyManager,
+      defaultPrincipal: humanPrincipal({ transport: { channel: 'loopback' }, label: 'local-human' }),
+    });
+    service.updateWorkflowBoard({
+      patch: { automation: { globalParallelLimit: 999 } },
+      actor: 'test',
+      reason: 'test: ledger is the capacity authority',
+    });
+    service.updateWorkflowColumn({
+      columnId: 'in-progress',
+      patch: { automation: { parallelLimit: 999 } },
+      actor: 'test',
+      reason: 'test: ledger is the capacity authority',
+    });
+    return service;
+  }
+
+  function makeExecuteCard(service, title, extra = {}) {
+    return service.createOrUpdateCard({
+      title,
+      body: 'Execute stage work item.',
+      columnId: 'in-progress',
+      projectId: `project-${title}`,
+      domain: 'backend',
+      owner: 'backend-engineer',
+      assignedAgent: 'backend-engineer',
+      resourceGroup: 'impl',
+      acceptanceCriteria: ['Admitted by the scheduler'],
+      actor: 'test',
+      ...extra,
+    }).card.id;
+  }
+
+  function addAuditRun(cardId, { id, startedAt, report, verdict = 'FAIL' }) {
+    let chat = sg.createChat({ name: `audit ${id}` }, 'test');
+    let taskId = `${id}-task`;
+    sg.appendChatMessage(chat.id, { role: 'agent', taskId, text: `${report}\nCOMPLETION_PROOF: ${verdict}` });
+    let run = normalizeWorkflowRunInput({
+      id,
+      boardId: BOARD_ID,
+      cardId,
+      status: 'completed',
+      taskIds: [taskId],
+      chatId: chat.id,
+      startedAt,
+      roleRouting: { stage: 'audit', agent: 'code-reviewer', source: 'fallback', reason: 'test' },
+    }, { id, now: startedAt });
+    sg.commit([{ op: 'set', path: `workflowRuns/${id}`, value: run }], 'test');
+  }
+
+  async function runFirstExecute(service, cardId) {
+    let board = service.ensureBoard();
+    service.enqueueWorkItem(board, service.getCard(cardId), {});
+    let drain = await service.drainWorkflowQueue(board.id, {});
+    return drain.admitted.find(item => item.cardId === cardId).result.run.id;
+  }
+
+  function sendToRework(service, cardId, firstRunId, lastEscalation, status = 'completed') {
+    sg.merge(`workflowRuns/${firstRunId}`, { status });
+    let card = service.getCard(cardId);
+    sg.merge(`workflowCards/${cardId}`, {
+      lifecycle: 'idle',
+      metadata: { ...card.metadata, escalation: { lastEscalation } },
+    });
+  }
+
+  it('a compatible rework resumes the recorded session and its prompt carries the newest audit report', async () => {
+    let delegations = [];
+    let service = makeService(makeLedgerProxy(delegations));
+    let board = service.ensureBoard();
+    let cardId = makeExecuteCard(service, 'resume-report');
+    let firstRunId = await runFirstExecute(service, cardId);
+    let chatId = service.getCard(cardId).entityRefs.chatId;
+    sg.updateChatSession(chatId, 'session-first');
+    addAuditRun(cardId, { id: 'run-audit-1', startedAt: 5000, report: 'FAIL: the empty state is missing.' });
+    sendToRework(service, cardId, firstRunId, { kind: 'rework', detail: 'Admission of card resume-report.' });
+
+    service.enqueueWorkItem(board, service.getCard(cardId), {});
+    await service.drainWorkflowQueue(board.id, {});
+
+    let rework = delegations[1];
+    assert.equal(rework.session_id, 'session-first');
+    assert.match(rework.prompt, /FAIL: the empty state is missing\./);
+    assert.doesNotMatch(rework.prompt, /Admission of card/);
+    assert.doesNotMatch(rework.prompt, /Execute stage work item\./);
+  });
+
+  it('the rework delta carries the findings of the newest audit run, not an earlier one', async () => {
+    let delegations = [];
+    let service = makeService(makeLedgerProxy(delegations));
+    let board = service.ensureBoard();
+    let cardId = makeExecuteCard(service, 'newest-audit');
+    let firstRunId = await runFirstExecute(service, cardId);
+    sg.updateChatSession(service.getCard(cardId).entityRefs.chatId, 'session-first');
+    addAuditRun(cardId, { id: 'run-audit-1', startedAt: 5000, report: 'FAIL: audit one finding.' });
+    addAuditRun(cardId, { id: 'run-audit-2', startedAt: 6000, report: 'FAIL: audit two finding, the copy is still wrong.' });
+    sendToRework(service, cardId, firstRunId, { kind: 'rework', detail: 'audit one finding' });
+
+    service.enqueueWorkItem(board, service.getCard(cardId), {});
+    await service.drainWorkflowQueue(board.id, {});
+
+    let rework = delegations[1];
+    assert.match(rework.prompt, /audit two finding, the copy is still wrong\./);
+    assert.doesNotMatch(rework.prompt, /audit one finding/);
+  });
+
+  it('a passing audit report is never the rework finding', async () => {
+    let delegations = [];
+    let service = makeService(makeLedgerProxy(delegations));
+    let board = service.ensureBoard();
+    let cardId = makeExecuteCard(service, 'passing-report');
+    let firstRunId = await runFirstExecute(service, cardId);
+    sg.updateChatSession(service.getCard(cardId).entityRefs.chatId, 'session-first');
+    addAuditRun(cardId, { id: 'run-audit-1', startedAt: 5000, report: 'FAIL: audit one finding.' });
+    addAuditRun(cardId, { id: 'run-audit-2', startedAt: 6000, report: 'All criteria are met.', verdict: 'PASS' });
+    sendToRework(service, cardId, firstRunId, { kind: 'rework', detail: 'audit one finding' });
+
+    service.enqueueWorkItem(board, service.getCard(cardId), {});
+    await service.drainWorkflowQueue(board.id, {});
+
+    let rework = delegations[1];
+    assert.match(rework.prompt, /FAIL: audit one finding\./);
+    assert.doesNotMatch(rework.prompt, /All criteria are met\./);
+  });
+
+  it('a rework resumes an executor that the delegate timeout marked as an error after its work finished', async () => {
+    let delegations = [];
+    let service = makeService(makeLedgerProxy(delegations));
+    let board = service.ensureBoard();
+    let cardId = makeExecuteCard(service, 'timed-out-finished');
+    let firstRunId = await runFirstExecute(service, cardId);
+    let first = sg.get(`workflowRuns/${firstRunId}`);
+    sg.updateChatSession(first.sessionChatId, 'session-first');
+    sg.appendChatMessage(first.sessionChatId, { role: 'agent', taskId: first.taskIds[0], text: 'Implemented the empty state.' });
+    addAuditRun(cardId, { id: 'run-audit-1', startedAt: 5000, report: 'FAIL: the empty state is missing.' });
+    sendToRework(service, cardId, firstRunId, { kind: 'rework', detail: 'Audit finding.' }, 'error');
+
+    service.enqueueWorkItem(board, service.getCard(cardId), {});
+    await service.drainWorkflowQueue(board.id, {});
+
+    let rework = delegations[1];
+    assert.equal(rework.session_id, 'session-first');
+    assert.match(rework.prompt, /FAIL: the empty state is missing\./);
+  });
+
+  it('a rework passes the acceptance criteria that changed since the executor run', async () => {
+    let delegations = [];
+    let service = makeService(makeLedgerProxy(delegations));
+    let board = service.ensureBoard();
+    let cardId = makeExecuteCard(service, 'changed-criteria');
+    let firstRunId = await runFirstExecute(service, cardId);
+    sg.updateChatSession(service.getCard(cardId).entityRefs.chatId, 'session-first');
+    addAuditRun(cardId, { id: 'run-audit-1', startedAt: 5000, report: 'FAIL: the empty state is missing.' });
+    sendToRework(service, cardId, firstRunId, { kind: 'rework', detail: 'Audit finding.' });
+    sg.merge(`workflowCards/${cardId}`, { acceptanceCriteria: ['Admitted by the scheduler', 'Empty state is shown'] });
+
+    service.enqueueWorkItem(board, service.getCard(cardId), {});
+    await service.drainWorkflowQueue(board.id, {});
+
+    let rework = delegations[1];
+    assert.match(rework.prompt, /Changed acceptance criteria:\n- Admitted by the scheduler\n- Empty state is shown/);
+  });
+
+  it('an incompatible rework starts a fresh session and records the reason', async () => {
+    let delegations = [];
+    let service = makeService(makeLedgerProxy(delegations));
+    let board = service.ensureBoard();
+    let cardId = makeExecuteCard(service, 'incompatible', { model: 'gpt-5-mini', resourceGroup: null });
+    let firstRunId = await runFirstExecute(service, cardId);
+    sg.updateChatSession(service.getCard(cardId).entityRefs.chatId, 'session-first');
+    addAuditRun(cardId, { id: 'run-audit-1', startedAt: 5000, report: 'FAIL: the empty state is missing.' });
+    sendToRework(service, cardId, firstRunId, { kind: 'rework', detail: 'Audit finding.' });
+
+    service.enqueueWorkItem(board, service.getCard(cardId), {});
+    let drain = await service.drainWorkflowQueue(board.id, {});
+
+    let rework = delegations[1];
+    assert.equal(rework.session_id, undefined);
+    assert.match(rework.prompt, /Execute stage work item\./);
+    let reworkRun = drain.admitted.find(item => item.cardId === cardId).result.run;
+    assert.deepEqual(sg.get(`workflowRuns/${reworkRun.id}`).sessionContinuity, {
+      resume: false,
+      reason: 'different_model_family',
+    });
+  });
+
+  it('a delegate timeout keeps the run chat on the run, the card and the recovery record', async () => {
+    let delegations = [];
+    let timeout = new Error('Request timed out after 600000ms');
+    let service = makeService(makeLedgerProxy(delegations, { failDelegate: timeout }));
+    let board = service.ensureBoard();
+    let cardId = makeExecuteCard(service, 'timeout-chat');
+    service.enqueueWorkItem(board, service.getCard(cardId), {});
+    await service.drainWorkflowQueue(board.id, {});
+    let run = Object.values(sg.get('workflowRuns') || {}).find(item => item.cardId === cardId);
+    let chatId = service.getCard(cardId).entityRefs.chatId;
+
+    assert.ok(chatId, 'the card keeps the chat of the timed-out run');
+    assert.equal(run.status, 'failed');
+    assert.equal(run.sessionChatId, chatId);
+
+    await service.reconcileWorkflowRecovery({ boardId: board.id, force: true });
+    let recovery = Object.values(sg.get('workflowRuns') || {})
+      .find(item => item.cardId === cardId && item.status === 'recovery_detected');
+    assert.ok(recovery, 'the board raises a recovery record for the timed-out card');
+    assert.equal(recovery.chatId, chatId);
+  });
+});

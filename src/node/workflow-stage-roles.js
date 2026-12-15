@@ -153,6 +153,20 @@ export function reworkContinuity({ previous, current }) {
 }
 
 /**
+ * The acceptance criteria a rework must pass when they differ from those its executor run started with.
+ * A run without a recorded snapshot has no baseline, so nothing is reported as changed.
+ * @param {string[]|null|undefined} previous criteria of the executor run
+ * @param {string[]|null|undefined} current criteria of the card now
+ * @returns {string[]}
+ */
+export function changedCriteriaOf(previous, current) {
+  if (!Array.isArray(previous)) return [];
+  let after = Array.isArray(current) ? current : [];
+  let same = previous.length === after.length && previous.every((item, index) => item === after[index]);
+  return same ? [] : after;
+}
+
+/**
  * The rework brief of a resumed session: the trigger reason (the audit findings or the rejection) and only the
  * instructions that changed since the confirmed checkpoint. The session already holds the full brief.
  * @param {{ reason?: string|null, changedBody?: string|null, changedCriteria?: string[] }} delta
