@@ -1,0 +1,240 @@
+import { afterEach, beforeEach, describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+import { DEFAULT_WORKFLOW_BOARD_ID } from '../../src/iso/workflow-board.js';
+import { StateGraph } from '../../src/node/state-graph.js';
+import { createWorkflowBoardService } from '../../src/node/workflow-board-service.js';
+import * as worktreeModule from '../../src/node/workflow-worktree.js';
+import { humanPrincipal } from '../../src/node/server/principal.js';
+
+// A worktree is removed only when it holds no work: a dirty or unmerged worktree is kept, and the card records where
+// its work is. The real git module backs these tests, so a removal that would discard work is observable on disk.
+const GIT_IDENTITY = ['-c', 'user.name=test', '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgsign=false'];
+
+describe('removing a worktree keeps work that is not merged', () => {
+  let tmpDir;
+  let repoRoot;
+  let worktreeRoot;
+
+  function git(cwd, args) {
+    return execFileSync('git', [...GIT_IDENTITY, ...args], { cwd, encoding: 'utf8' }).trim();
+  }
+
+  async function provision(cardId) {
+    let wt = await worktreeModule.provisionWorktree({ repoRoot, worktreeRoot, cardId });
+    assert.equal(wt.ok, true, wt.error);
+    return wt;
+  }
+
+  beforeEach(() => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'worktree-safety-'));
+    repoRoot = path.join(tmpDir, 'repo');
+    worktreeRoot = path.join(tmpDir, 'worktrees');
+    fs.mkdirSync(repoRoot);
+    git(repoRoot, ['init', '-q', '-b', 'main']);
+    git(repoRoot, ['commit', '-q', '--allow-empty', '-m', 'init']);
+  });
+
+  afterEach(() => {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it('keeps a worktree with uncommitted changes and names the work', async () => {
+    let wt = await provision('dirty-card');
+    fs.writeFileSync(path.join(wt.path, 'notes.txt'), 'unsaved work\n');
+
+    let result = await worktreeModule.removeWorktree({ repoRoot, worktreePath: wt.path, branch: wt.branch, baseRef: wt.baseRef });
+
+    assert.equal(result.kept, true);
+    assert.equal(result.removed, false);
+    assert.equal(result.code, 'uncommitted');
+    assert.equal(result.path, wt.path);
+    assert.equal(fs.readFileSync(path.join(wt.path, 'notes.txt'), 'utf8'), 'unsaved work\n', 'the file is intact');
+    assert.match(git(repoRoot, ['branch', '--list', wt.branch]), /agent-portal\/dirty-card/, 'the branch is kept');
+  });
+
+  it('keeps a clean worktree whose branch holds commits the base does not have', async () => {
+    let wt = await provision('unmerged-card');
+    fs.writeFileSync(path.join(wt.path, 'change.txt'), 'committed but not merged\n');
+    git(wt.path, ['add', 'change.txt']);
+    git(wt.path, ['commit', '-q', '-m', 'feat: change']);
+
+    let result = await worktreeModule.removeWorktree({ repoRoot, worktreePath: wt.path, branch: wt.branch, baseRef: wt.baseRef });
+
+    assert.equal(result.kept, true);
+    assert.equal(result.code, 'unmerged');
+    assert.equal(fs.existsSync(wt.path), true, 'the worktree is kept');
+  });
+
+  it('removes a clean worktree whose branch is fully merged into the base', async () => {
+    let wt = await provision('merged-card');
+
+    let result = await worktreeModule.removeWorktree({ repoRoot, worktreePath: wt.path, branch: wt.branch, baseRef: wt.baseRef });
+
+    assert.equal(result.kept, false);
+    assert.equal(result.removed, true);
+    assert.equal(fs.existsSync(wt.path), false, 'the clean worktree is removed');
+    assert.match(git(repoRoot, ['branch', '--list', wt.branch]), /agent-portal\/merged-card/, 'the branch is kept');
+  });
+
+  it('the reaper keeps a dirty orphan worktree and reports it instead of removing it', async () => {
+    let wt = await provision('orphan-card');
+    fs.writeFileSync(path.join(wt.path, 'orphan.txt'), 'work of a deleted card\n');
+    let retained = [];
+
+    let removed = await worktreeModule.reapOrphanWorktrees({
+      repoRoot,
+      worktreeRoot,
+      liveCardIds: new Set(),
+      onRetained: entry => retained.push(entry),
+    });
+
+    assert.deepEqual(removed, []);
+    assert.equal(retained.length, 1);
+    assert.equal(retained[0].cardId, 'orphan-card');
+    assert.equal(retained[0].code, 'uncommitted');
+    assert.equal(fs.readFileSync(path.join(wt.path, 'orphan.txt'), 'utf8'), 'work of a deleted card\n');
+  });
+});
+
+describe('the board keeps the worktree of a terminal card that holds work', () => {
+  let tmpDir;
+  let sg;
+  let service;
+  let repoRoot;
+  let worktreeRoot;
+
+  function git(cwd, args) {
+    return execFileSync('git', [...GIT_IDENTITY, ...args], { cwd, encoding: 'utf8' }).trim();
+  }
+
+  function createService() {
+    service = createWorkflowBoardService({
+      stateGraph: sg,
+      now: () => 1000,
+      makeId: prefix => `${prefix}-test`,
+      projectRoot: repoRoot,
+      proxyManager: {
+        requestFromChild: async () => ({ content: [{ type: 'text', text: 'ok' }] }),
+        chatWsServer: { taskChatMap: new Map() },
+      },
+      defaultPrincipal: humanPrincipal({ transport: { channel: 'loopback' }, label: 'local-human' }),
+      worktreeOps: {
+        isGitRepo: worktreeModule.isGitRepo,
+        provisionWorktree: worktreeModule.provisionWorktree,
+        removeWorktree: worktreeModule.removeWorktree,
+        reapOrphanWorktrees: worktreeModule.reapOrphanWorktrees,
+        branchAheadOfBase: worktreeModule.branchAheadOfBase,
+      },
+    });
+    service.updateWorkflowBoard({ mode: 'autonomous', automation: { publishMode: 'after_audit' } }, { gatedBy: 'board.control' });
+  }
+
+  // A rejected card whose isolated worktree is provisioned for real, with `dirty` deciding whether it holds work.
+  async function plantRejectedCard(id, { dirty }) {
+    service.createOrUpdateCard({
+      id,
+      title: `Card ${id}`,
+      body: 'Work item.',
+      columnId: 'in-progress',
+      projectId: 'agent-portal',
+      domain: 'backend',
+      owner: 'orchestrator',
+      acceptanceCriteria: ['Done'],
+      actor: 'test',
+    });
+    let wt = await worktreeModule.provisionWorktree({ repoRoot, worktreeRoot, cardId: id });
+    assert.equal(wt.ok, true, wt.error);
+    if (dirty) fs.writeFileSync(path.join(wt.path, 'unsaved.txt'), 'the only copy of this work\n');
+    let card = service.getCard(id);
+    sg.commit([
+      {
+        op: 'set',
+        path: `workflowCards/${id}`,
+        value: {
+          ...card,
+          columnId: 'rejected',
+          lifecycle: 'idle',
+          metadata: {
+            ...card.metadata,
+            worktree: { path: wt.path, branch: wt.branch, baseRef: wt.baseRef, baseSha: wt.baseSha, repoRoot },
+          },
+        },
+      },
+      {
+        op: 'set',
+        path: `workflowRuns/run-${id}`,
+        value: {
+          schema: 'workflow-run/v1',
+          id: `run-${id}`,
+          boardId: DEFAULT_WORKFLOW_BOARD_ID,
+          cardId: id,
+          status: 'completed',
+          taskIds: [`task-${id}`],
+          startedAt: 900,
+          updatedAt: 950,
+          completedAt: 950,
+        },
+      },
+    ], 'test:plant-rejected');
+    return wt;
+  }
+
+  function drive() {
+    return service.reconcileWorkflowRuntimeTasks({ boardId: DEFAULT_WORKFLOW_BOARD_ID }, new Map(), { drive: true });
+  }
+
+  beforeEach(() => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'worktree-board-'));
+    repoRoot = path.join(tmpDir, 'repo');
+    worktreeRoot = path.join(tmpDir, 'worktrees');
+    fs.mkdirSync(repoRoot);
+    git(repoRoot, ['init', '-q', '-b', 'main']);
+    git(repoRoot, ['commit', '-q', '--allow-empty', '-m', 'init']);
+    sg = new StateGraph({
+      snapshotPath: path.join(tmpDir, 'state.json'),
+      walPath: path.join(tmpDir, 'state.wal'),
+      chatsDir: path.join(tmpDir, 'chats'),
+    });
+    createService();
+  });
+
+  afterEach(async () => {
+    await sg.flushChatWrites();
+    sg.flush();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it('keeps the dirty worktree of a rejected card, records where the work is, and records it once', async () => {
+    let wt = await plantRejectedCard('rejected-dirty', { dirty: true });
+
+    await drive();
+
+    assert.equal(fs.readFileSync(path.join(wt.path, 'unsaved.txt'), 'utf8'), 'the only copy of this work\n');
+    let metadata = service.getCard('rejected-dirty').metadata;
+    assert.equal(metadata.worktree.path, wt.path, 'the card keeps its worktree pointer');
+    assert.equal(metadata.worktree.retained.code, 'uncommitted');
+    assert.equal(metadata.worktree.retained.path, wt.path);
+    let returns = metadata.returns.filter(event => event.eventId === 'worktree-retained:uncommitted');
+    assert.equal(returns.length, 1);
+    assert.match(returns[0].detail, /The work stays at /);
+
+    await drive();
+
+    assert.equal(service.getCard('rejected-dirty').metadata.returns.filter(event => event.eventId === 'worktree-retained:uncommitted').length, 1,
+      'a repeated pass does not repeat the record');
+  });
+
+  it('removes the clean merged worktree of a rejected card and clears its pointer', async () => {
+    let wt = await plantRejectedCard('rejected-clean', { dirty: false });
+
+    await drive();
+
+    assert.equal(fs.existsSync(wt.path), false, 'the clean worktree is removed');
+    assert.equal(service.getCard('rejected-clean').metadata.worktree, undefined, 'the pointer is cleared');
+  });
+});

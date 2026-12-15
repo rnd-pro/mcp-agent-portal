@@ -123,14 +123,18 @@ different: it waits in the admission queue.
 `reconcileWorktreeCleanup` runs every drive pass (best-effort, idempotent) and
 reclaims worktrees that should no longer exist, from two sources:
 
-- A **terminal** card (done or rejected) still holding a worktree pointer — its
-  work is finished or discarded, so the worktree is removed (the branch is kept)
-  and the pointer cleared. This covers the reject path and backstops a done card whose
+- A **terminal** card (done or rejected) still holding a worktree pointer — the
+  worktree is removed (the branch is kept) and the pointer cleared, but only when it
+  holds no work. A worktree with uncommitted or untracked changes, branch commits
+  not merged into its base, or a state that cannot be read is never force-removed:
+  it is kept and recorded once under `metadata.worktree.retained` with a
+  `discovered` return. This covers the reject path and backstops a done card whose
   publish-time cleanup did not run.
 - A worktree whose card was **deleted** outright, leaving no metadata to drive
   the case above — swept by the `agent-portal/` branch prefix against the cards of
   every board that may still legitimately own a worktree, and only within the managed
-  worktree root. Its branch is kept as well. The project root is swept every pass;
+  worktree root. Its branch is kept as well, and a worktree that holds work is kept
+  and reported once in the log instead of removed. The project root is swept every pass;
   the other repos cards use (registered projects, card base repos) every 10 minutes,
   and there only worktrees carrying this installation's owner marker are removed.
   A worktree marked by another installation is never removed.

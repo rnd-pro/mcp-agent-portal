@@ -60,6 +60,19 @@ function orchestrateColumnId(board) {
     && column.automation?.trigger === 'on_enter')?.id;
 }
 
+function commitOutput(card) {
+  let decision = card.metadata?.commitDecision;
+  if (decision?.decision === 'no_commit') return `; no commit: ${decision.reason}`;
+  let publication = card.metadata?.publication;
+  let shas = decision?.decision === 'committed'
+    ? decision.commits
+    : (publication?.commits ?? []).slice(-1).map(entry => entry.sha);
+  if (!shas.length) return '';
+  let label = shas.length === 1 ? 'commit' : 'commits';
+  let base = publication.baseRef ? ` (base ${publication.baseRef})` : '';
+  return `; ${label} ${shas.map(sha => sha.slice(0, 12)).join(', ')} on ${publication.branch}${base}`;
+}
+
 /**
  * Runs tracker tasks as workflow board cards: a claimed task becomes a card with a deterministic id (so a
  * second start is a no-op), the board's automation runs it, and the card's column tells the result. The card
@@ -297,11 +310,7 @@ export function createBoardDispatcher(options) {
       let rejectedChild = descendants.find(child => closeKinds.get(child.columnId) === 'rejected');
       let failed = column.automation.closeKind === 'rejected' || Boolean(rejectedChild);
       let detail = card.metadata?.escalation?.lastEscalation?.detail;
-      let publication = card.metadata?.publication;
-      let lastCommit = publication?.commits?.at(-1)?.sha ?? null;
-      let published = lastCommit
-        ? `; commit ${lastCommit.slice(0, 12)} on ${publication.branch}${publication.baseRef ? ` (base ${publication.baseRef})` : ''}`
-        : '';
+      let published = commitOutput(card);
       // The answer stays in the Portal chat of the card's last completed execution (P6).
       let answerChatId = service.getRunsForCard(card.id)
         .filter(run => run.status === 'completed' && run.routing?.stage === 'execute' && run.chatId)

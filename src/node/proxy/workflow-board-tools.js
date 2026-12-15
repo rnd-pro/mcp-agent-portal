@@ -58,7 +58,7 @@ const ACTIONS = {
   },
   commit_card: {
     method: 'commitCardForCard',
-    description: 'Explicitly commit the reviewed manifest of a card worktree on its own branch, using the /commit approval stored by commit_review. Never runs automatically and never merges; the worktree is kept. A card may take several commits, each under a fresh review; retrying an already committed approval returns the recorded commit.',
+    description: 'Explicitly commit the reviewed manifest of a card worktree on its own branch, using the /commit approval stored by commit_review. Never runs automatically and never merges; the worktree is kept. A card may take several commits, each under a fresh review; retrying an already committed approval returns the recorded commit. After an audit PASS a card with changes waits for the orchestrator: finish it with decision finish (after its commits) or decision no_commit with a reason; the card then closes.',
     required: ['cardId'],
     mutates: true,
   },
@@ -545,6 +545,8 @@ export const WORKFLOW_BOARD_TOOLS = [
         subscription: { type: 'object', description: 'Optional orchestrator return subscription (e.g. a join over members) for create_item or orchestrate. Persisted on the card so the join materializes on first orchestration, including by auto-pickup. Pass subscription.wave (>=1) to tag the join for a specific re-decomposition wave: each re-decompose mints a FRESH join keyed on the parent\'s current wave, so a later wave\'s completion still wakes the owner exactly once; absent leaves the single-wave path unchanged.' },
         patch: { type: 'object', description: 'Fields to patch for update_item. skillSelections sets the skills the runs of each stage receive: an object keyed by stage column id, each value a list of "name: reason" items from the run context catalog; an empty list clears that stage.' },
         commitReview: { type: 'object', description: 'Reviewed /commit record for commit_review: paths (manifest), message {subject, body}, docsReason.' },
+        decision: { type: 'string', enum: ['finish', 'no_commit'], description: 'commit_card only, after the audit PASSED and the card waits for the commit decision: finish ends the decision after its commits (at least one), no_commit ends it without a commit and needs a reason. Omit to commit the reviewed manifest.' },
+        reason: { type: 'string', description: 'Reason for a commit_card no_commit decision, or an optional note for finish.' },
         commitShas: { type: 'array', items: { type: 'string' }, description: 'Optional commit SHAs for reconcile_delivered; each is verified against the repo and the card target branch and recorded as the release record.' },
         checks: { type: 'object', description: 'Optional gate checks for update_item.' },
         fromColumnId: { type: 'string', description: 'Expected current column for transition.' },
@@ -797,6 +799,9 @@ function serviceArgsForAction(action, args = {}) {
   }
   if (action === 'commit_review') {
     return cleanUndefined({ ...common, commitReview: args.commitReview });
+  }
+  if (action === 'commit_card') {
+    return cleanUndefined({ ...common, decision: args.decision, reason: args.reason });
   }
   if (action === 'reconcile_delivered') {
     return cleanUndefined({ ...common, commitShas: args.commitShas });

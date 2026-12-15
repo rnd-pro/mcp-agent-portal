@@ -1,3 +1,4 @@
+import { checkPassed, textArray } from '../iso/workflow-board.js';
 import { git } from './git-command.js';
 import { isCommitForbiddenPath } from './workflow-commit-policy.js';
 import { excludeLocalArtifacts } from './workflow-worktree-excludes.js';
@@ -133,6 +134,55 @@ export function auditRefusal(audit, revision) {
     return `the artifacts changed after the audit (${audit.artifactRevision ?? 'unknown'} -> ${revision})`;
   }
   return null;
+}
+
+/**
+ * The audit the /commit gate reads for a card: the newest approved independent audit (the owner's request_audit or
+ * the board's own PASS) that covers the given revision. Without an approved one for that revision, the owner's
+ * audit or the board PASS is returned so the gate can say why it refuses.
+ * @param {{ metadata?: object }} card
+ * @param {Record<string, unknown>|null|undefined} checks the card's checks record
+ * @param {string|null} [revision] the card worktree revision the commit would ship
+ * @returns {{ status: string, artifactRevision?: string|null, signedBy?: string, source?: string, at?: number|null }|null}
+ */
+export function commitAuditOf(card, checks, revision = null) {
+  let owner = card?.metadata?.independentAudit ?? null;
+  let board = boardPassOf(card, checks);
+  let approved = [owner, board].filter(audit => audit?.status === 'approved');
+  let forRevision = approved.filter(audit => revision === null || audit.artifactRevision === revision);
+  if (!forRevision.length) return owner ?? board;
+  return forRevision.reduce((newest, audit) => (auditTime(audit) > auditTime(newest) ? audit : newest));
+}
+
+function auditTime(audit) {
+  return Number(audit.completedAt ?? audit.at ?? 0);
+}
+
+/**
+ * The board's own audit PASS counts only when a reviewer other than every implementer signed it and it recorded
+ * the worktree revision it passed; a daemon self-sign never counts.
+ * @param {{ metadata?: object }} card
+ * @param {Record<string, unknown>|null|undefined} checks the card's checks record
+ * @returns {{ status: string, artifactRevision: string|null, signedBy: string, source: string, at: number|null }|null}
+ */
+function boardPassOf(card, checks) {
+  let entry = checks?.audit;
+  if (!checkPassed(entry) || typeof entry !== 'object') return null;
+  let auditor = typeof entry.signedBy === 'string' ? entry.signedBy : null;
+  if (!auditor || auditor === 'daemon') return null;
+  let implementers = [
+    ...textArray(card?.metadata?.executedBy),
+    ...textArray(card?.metadata?.executedByAgents),
+    ...textArray(card?.metadata?.implementedByAgents),
+  ];
+  if (implementers.includes(auditor)) return null;
+  return {
+    status: 'approved',
+    artifactRevision: typeof entry.artifactRevision === 'string' ? entry.artifactRevision : null,
+    signedBy: auditor,
+    source: 'board',
+    at: typeof entry.at === 'number' ? entry.at : null,
+  };
 }
 
 /**
