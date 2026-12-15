@@ -119,10 +119,13 @@ export async function prepareDelegationContext(stateGraph, args, options) {
     googleGrant: googleGrantOf(workspace),
     orchestrateOnly: guard.orchestrateOnly,
     teamMemoryRoot: config.agentPortal?.teamMemoryRoot ?? null,
+    skillsRoot: config.agentPortal?.skillsRoot ?? null,
     config: config.agentPortal?.teamMemory ?? {},
   });
   delete args.work_item;
   delete args.selected_skills;
+  // The Portal delivers the stage skills it resolved; Agent Pool would inject them a second time.
+  if (result.record.skills.resolvedBy !== 'agent-pool') delete args.stage_skills;
   delete args.preparation_trigger;
   delete args.capability_request;
   let refusal = result.refusal ?? (unavailable ? {
@@ -151,6 +154,7 @@ export async function prepareDelegationContext(stateGraph, args, options) {
  * @param {object} stateGraph
  * @param {string} chatId
  * @param {object} preparation
+ * @returns {void}
  */
 export function recordPreparation(stateGraph, chatId, preparation) {
   stateGraph.commit([
