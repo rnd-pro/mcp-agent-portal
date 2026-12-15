@@ -183,6 +183,8 @@ describe('one resolved scope per task', () => {
         }),
         resolveAgent: async () => ({
           prompt: 'You are the backend engineer.',
+          skills: [],
+          linked: [],
         }),
         used: () => ({
           'contexts/global/core.md': {

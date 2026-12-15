@@ -522,7 +522,7 @@ export const WORKFLOW_BOARD_TOOLS = [
         },
         metadata: { type: 'object', description: 'Optional work-item metadata for create_item.' },
         subscription: { type: 'object', description: 'Optional orchestrator return subscription (e.g. a join over members) for create_item or orchestrate. Persisted on the card so the join materializes on first orchestration, including by auto-pickup. Pass subscription.wave (>=1) to tag the join for a specific re-decomposition wave: each re-decompose mints a FRESH join keyed on the parent\'s current wave, so a later wave\'s completion still wakes the owner exactly once; absent leaves the single-wave path unchanged.' },
-        patch: { type: 'object', description: 'Fields to patch for update_item.' },
+        patch: { type: 'object', description: 'Fields to patch for update_item. skillSelections sets the skills the runs of each stage receive: an object keyed by stage column id, each value a list of "name: reason" items from the run context catalog; an empty list clears that stage.' },
         checks: { type: 'object', description: 'Optional gate checks for update_item.' },
         fromColumnId: { type: 'string', description: 'Expected current column for transition.' },
         toColumnId: { type: 'string', description: 'Destination column for transition; validated board-aware by the service (assertBoardColumn / known_column), so custom-board columns are accepted.' },

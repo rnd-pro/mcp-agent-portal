@@ -1957,6 +1957,17 @@ function normalizeRunPreparation(value) {
       mandatory: textArray(value.skills?.mandatory),
       selected: textArray(value.skills?.selected),
       optional: textArray(value.skills?.optional),
+      delivered: textArray(value.skills?.delivered),
+      linked: textArray(value.skills?.linked),
+      resolvedBy: textOrNull(value.skills?.resolvedBy),
+      reasons: Array.isArray(value.skills?.reasons) ? value.skills.reasons
+        .map(item => ({
+          name: textOrNull(item?.name),
+          source: textOrNull(item?.source),
+          reason: textOrNull(item?.reason),
+        }))
+        .filter(item => item.name) : [],
+      emptyReason: textOrNull(value.skills?.emptyReason),
     },
     teamInstructions: textArray(value.teamInstructions),
     access: value.access && typeof value.access === 'object' ? value.access : null,

@@ -292,7 +292,7 @@ describe('run preparation from Team Memory', () => {
     assert.deepEqual(orchestrator.record.skills.mandatory, []);
     assert.deepEqual(orchestrator.record.skills.selected, ['review']);
     assert.deepEqual(orchestrator.record.skills.optional, ['release'], 'selected skills are not offered again');
-    assert.match(orchestrator.runContext, /- release: How a release is cut https:\/\/docs\.google\.com\/document\/d\/skill-release-00000000001\/edit/);
+    assert.match(orchestrator.runContext, /- release \(id release, revision \w+\): How a release is cut\. Activation: anyText publish the package\. Prerequisites: none\. https:\/\/docs\.google\.com\/document\/d\/skill-release-00000000001\/edit/);
     assert.match(orchestrator.runContext, /workspace\/demo\/focus\.md \(read the original\)/, 'bodies over the budget are linked');
     assert.match(orchestrator.agentPrompt, /Review: read the diff\./, 'a selected skill body is loaded');
     assert.match(orchestrator.agentPrompt, /\*\*developer\*\* \(executor\): Implements/);

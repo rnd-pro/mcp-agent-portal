@@ -106,6 +106,7 @@ import { auditCloseFailure, auditHolds } from './owner-controls/independent-audi
 import { handoffPromptBlock } from './owner-controls/handoff.js';
 import { projectTabsFor } from './project-tabs.js';
 import { lastConversationMessage } from './chat-events/chat-event.js';
+import { mergeSkillSelections, normalizeSkillSelections, storedSkillSelections } from './team-memory/skill-assignment.js';
 import { admissionHold } from './runtime-continuity/admission-hold.js';
 
 const WORKFLOW_SOURCE = 'workflow-board';
@@ -391,6 +392,14 @@ function definedOnly(value) {
 function textArray(value) {
   let source = Array.isArray(value) ? value : (value === undefined || value === null ? [] : [value]);
   return [...new Set(source.map(textOrNull).filter(Boolean))];
+}
+
+function checkedSkillSelections(board, value) {
+  let selections = normalizeSkillSelections(value);
+  let stageIds = board.columns.map(column => column.id);
+  let unknown = Object.keys(selections).find(columnId => !stageIds.includes(columnId));
+  if (unknown) throw new Error(`skillSelections names stage "${unknown}", which is not a column of board ${board.id}. Stages: ${stageIds.join(', ')}.`);
+  return selections;
 }
 
 /**
@@ -7960,9 +7969,20 @@ export function createWorkflowBoardService(opts = {}) {
       );
     }
     let { columnId: _ignoredColumn, column_id: _ignoredColumnSnake, ...contentPatch } = patch;
+    let { skillSelections: skillPatch, skill_selections: skillPatchSnake, ...fieldPatch } = contentPatch;
+    let skillValue = skillPatch ?? skillPatchSnake;
+    if (skillValue !== undefined) {
+      fieldPatch.metadata = {
+        ...asObject(fieldPatch.metadata ?? current.metadata),
+        skillSelections: mergeSkillSelections(
+          asObject(current.metadata).skillSelections,
+          checkedSkillSelections(ensureBoard(current.boardId), skillValue),
+        ),
+      };
+    }
     let result = createOrUpdateCard({
       ...current,
-      ...contentPatch,
+      ...fieldPatch,
       id: cardId,
       columnId: current.columnId,
       expectedVersion: args.expectedVersion ?? args.expected_version,
@@ -9127,7 +9147,10 @@ export function createWorkflowBoardService(opts = {}) {
       ...workItemRoutingArgs(card, routedStage),
       work_item: cardWorkItem(card),
     };
-    let selectedSkills = textArray(args.selected_skills ?? args.selectedSkills);
+    let selectedSkills = [...new Set([
+      ...textArray(args.selected_skills ?? args.selectedSkills),
+      ...storedSkillSelections(card.metadata, card.columnId),
+    ])];
     if (selectedSkills.length) delegateArgs.selected_skills = selectedSkills;
     let stageSkills = textArray(columnAutomation(board, card.columnId).skills);
     if (stageSkills.length) delegateArgs.stage_skills = stageSkills;

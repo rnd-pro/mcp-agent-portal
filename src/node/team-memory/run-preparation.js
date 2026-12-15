@@ -4,21 +4,26 @@
 // - team instructions: the global role (Team Memory Git part) and the always-on contexts and run
 //   instructions (Team Memory Docs), which replace the local team-rules file;
 // - the run context: global and stage roles, project context and focus, permissions as data, focus files,
-//   task and acceptance criteria, mandatory skills by activation rules, and for orchestrators the compact
-//   metadata and links of the optional skills;
-// - the stage role prompt with the bodies of its own, the stage's, the selected and the activated skills.
-// Documents come from a revision-validated cache. A mandatory part that cannot be resolved refuses the run
-// (the board parks the card with the reason). The record names the role, revisions, skills, access check
-// and preparation cost.
+//   task and acceptance criteria, the skills assigned to the run (skill-assignment.js), the references of
+//   those skills and for orchestrators the catalog of the optional skills;
+// - the stage role prompt with the bodies of its own and the assigned skills, within a skill budget; project
+//   context has its own budget, so large skills never push it out.
+// Documents come from a revision-validated cache. Skills resolve from Team Memory in Google Workspace, else from
+// the local skills directory; with neither, the Agent Pool resolves them. A mandatory part that cannot be
+// resolved, and a mandatory skill the run does not receive, refuse the run (the board parks the card with the
+// reason). The record names the role, revisions, skills with their sources and delivery, access check and cost.
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
 import { activationMatches } from '../../../packages/agent-pool-mcp/src/tools/memory-layout.js';
 import { estimateTokens } from '../resource-policy/context-budget.js';
-import { documentLink } from './metadata-catalog.js';
+import { skillPath } from './cloud-team-memory.js';
+import { assignSkills, catalogLine, parseSelectedSkills, skillName } from './skill-assignment.js';
+import { localAgentSkills, localReferenceDocuments, localSkillBodies, localSkillCatalog, localSkillIndex, localSkillsRoot, optionalSkills, referenceDocuments, section, takeBudget, undeliveredSkillRefusal, unavailableSkillRefusal } from './skill-delivery.js';
 
 const DEFAULT_MAX_BODY_CHARS = 40_000;
+const DEFAULT_MAX_SKILL_CHARS = 40_000;
 const ORCHESTRATE_STAGES = new Set([
   'orchestrate',
   'scope',
@@ -37,8 +42,9 @@ const ORCHESTRATE_STAGES = new Set([
  * @property {((route: object, documents: Array<{path: string, id: string}>) => Promise<object>)|null} [routeAccess]
  * @property {((route: object) => object)|null} [googleGrant] Google products, writes and tracker scope of a route
  * @property {boolean} [orchestrateOnly]
- * @property {string|null} [teamMemoryRoot] local Team Memory checkout (global role)
- * @property {{ globalRole?: string, runInstructions?: string[], maxBodyChars?: number }} [config]
+ * @property {string|null} [teamMemoryRoot] local Team Memory checkout (global role and local skills)
+ * @property {string|null} [skillsRoot] local skills directory, default `<teamMemoryRoot>/skills`
+ * @property {{ globalRole?: string, runInstructions?: string[], maxBodyChars?: number, maxSkillChars?: number }} [config]
  * @property {() => number} [now]
  */
 
@@ -46,17 +52,8 @@ function shortHash(text) {
   return createHash('sha256').update(String(text)).digest('hex').slice(0, 12);
 }
 
-function skillName(sourcePath) {
-  let match = sourcePath.match(/([^/]+)\/SKILL\.md$/) ?? sourcePath.match(/([^/]+)\.md$/);
-  return match?.[1] ?? sourcePath;
-}
-
 function list(values) {
   return Array.isArray(values) ? values.map(value => String(value ?? '').trim()).filter(Boolean) : [];
-}
-
-function section(title, body) {
-  return `[TEAM MEMORY ${title}]\n${body.trim()}\n[/TEAM MEMORY]`;
 }
 
 /**
@@ -88,6 +85,7 @@ function preparationTriggers({ args, previous }, revisions) {
  * checkpoint (src/node/orchestration/turn-context.js), known only after the run context is measured.
  * @param {object} record
  * @param {{ compacted?: object|null, restored?: boolean }|null} turnContext
+ * @returns {object} the same record, with 'compaction' or 'recovery' in place of 'delegation' when it applies
  */
 export function withTurnTrigger(record, turnContext) {
   let trigger = turnContext?.compacted ? 'compaction' : turnContext?.restored ? 'recovery' : null;
@@ -157,20 +155,46 @@ export async function prepareRunContext(input) {
     projectId: project?.id ?? null,
   };
   let session = memory?.open() ?? null;
+  let localSkills = null;
+  let resolvedBy = session ? 'team-memory' : 'agent-pool';
+  let skillBudget = {
+    left: config.maxSkillChars ?? DEFAULT_MAX_SKILL_CHARS,
+  };
+  let contextBudget = {
+    left: config.maxBodyChars ?? DEFAULT_MAX_BODY_CHARS,
+  };
   let revisions = {};
   let teamParts = [];
   let teamPaths = [];
   let contextParts = [];
   let loaded = [];
   let linked = [];
-  let mandatorySkills = list(args.stage_skills);
-  let selectedSkills = list(args.selected_skills);
   let optional = [];
   let agentPrompt = null;
   let access = null;
   let refusal = null;
+  let received = [];
+  let assign = activated => assignSkills({
+    role,
+    stage,
+    orchestrator,
+    catalogAvailable: resolvedBy !== 'agent-pool',
+    stageSkills: list(args.stage_skills),
+    selected: parseSelectedSkills(args.selected_skills),
+    activated,
+  });
+  let assignment = { mandatory: [], selected: [], emptyReason: null };
+  let catalog = null;
+  let entries = [];
+  let contextPaths = [];
+  let lookup = () => null;
 
   try {
+    if (!session) {
+      localSkills = localSkillIndex(localSkillsRoot(input));
+      if (localSkills) resolvedBy = 'local';
+    }
+    assignment = assign([]);
     let globalRole = readGlobalRole(input.teamMemoryRoot ?? null, config.globalRole);
     if (globalRole) {
       revisions[`git:${globalRole.path}`] = globalRole.revision;
@@ -178,8 +202,8 @@ export async function prepareRunContext(input) {
       teamPaths.push(`git:${globalRole.path}`);
     }
     if (session) {
-      let catalog = await session.catalog();
-      let entries = await session.metadataCatalog() ?? [];
+      catalog = await session.catalog();
+      entries = await session.metadataCatalog() ?? [];
       let signals = {
         files: list(args.files),
         cwd: args.cwd ?? process.cwd(),
@@ -190,66 +214,151 @@ export async function prepareRunContext(input) {
       };
       let active = entries.filter(entry => activationMatches(entry, signals));
       let alwaysOn = active.filter(entry => entry.scope === 'global' && entry.path.startsWith('contexts/')).map(entry => entry.path);
-      let contexts = [
+      contextPaths = [
         ...active.filter(entry => entry.scope !== 'global' && entry.path.startsWith('contexts/')).map(entry => entry.path),
         ...projectDocuments(catalog, project, args.cwd ?? null),
       ];
-      for (let entry of active.filter(item => item.path.startsWith('skills/'))) mandatorySkills.push(skillName(entry.path));
-      mandatorySkills = [...new Set(mandatorySkills)];
+      assignment = assign(active.filter(item => item.path.startsWith('skills/')).map(item => skillName(item.path)));
 
       for (let sourcePath of [...alwaysOn, ...list(config.runInstructions)]) {
         let document = await session.documentByPath(sourcePath);
         teamParts.push(section(`${sourcePath} rev ${document.revision ?? 'unknown'} (${document.link})`, document.text));
         teamPaths.push(sourcePath);
       }
-      let budget = config.maxBodyChars ?? DEFAULT_MAX_BODY_CHARS;
-      for (let sourcePath of [...new Set(contexts)]) {
-        let document = await session.documentByPath(sourcePath);
-        if (document.text.length <= budget) {
-          budget -= document.text.length;
-          contextParts.push(section(`${sourcePath} rev ${document.revision ?? 'unknown'} (${document.link})`, document.text));
-          loaded.push(sourcePath);
-        } else {
-          linked.push(sourcePath);
-        }
+      optional = optionalSkills({
+        active,
+        entries,
+        assignedNames: [
+          ...assignment.mandatory,
+          ...assignment.selected,
+        ].map(choice => choice.name),
+      });
+      if (orchestrator) {
+        for (let item of optional) item.revision = await session.revisionByPath(item.path);
       }
-      let known = new Set([
-        ...mandatorySkills,
-        ...selectedSkills,
-      ]);
-      let byPath = new Map(entries.map(entry => [
-        entry.path,
-        entry,
-      ]));
-      for (let entry of active) {
-        for (let related of [...entry.relatedSkills, ...entry.relatedWorkflows]) {
-          let target = byPath.get(related);
-          if (!target || known.has(skillName(related))) continue;
-          known.add(skillName(related));
-          optional.push({
-            name: skillName(related),
-            path: related,
-            description: target.description,
-            link: documentLink(target.documentId),
-          });
-        }
-      }
+    }
+    lookup = name => (session ? skillPath(catalog, name) : localSkills?.get(name)?.path ?? null);
+    let choices = [
+      ...assignment.mandatory,
+      ...assignment.selected,
+    ];
+    refusal = resolvedBy === 'agent-pool' ? null : unavailableSkillRefusal(assignment, name => Boolean(lookup(name)));
+    if (!refusal && session) {
+      let names = choices.map(choice => choice.name);
+      let agentSkills = [];
+      let bodyLinked = [];
       if (role) {
         let agent = await session.resolveAgent(role, {
-          stageSkills: [
-            ...mandatorySkills,
-            ...selectedSkills,
-          ],
+          stageSkills: names,
+          budget: skillBudget,
         });
         agentPrompt = agent.prompt;
+        agentSkills = agent.skills;
+        bodyLinked = agent.linked;
+      } else {
+        for (let name of names) {
+          let document = await session.documentByPath(lookup(name));
+          if (takeBudget(skillBudget, document.text)) {
+            teamParts.push(section(`${document.path} rev ${document.revision ?? 'unknown'} (${document.link})`, document.text));
+            teamPaths.push(document.path);
+          } else {
+            bodyLinked.push(name);
+          }
+        }
       }
-      for (let [sourcePath, used] of Object.entries(session.used())) revisions[sourcePath] = used.revision;
+      let statusOf = name => (bodyLinked.includes(name) ? 'linked' : 'body');
+      let chosen = new Set(names);
+      let references = await referenceDocuments({
+        session,
+        catalog,
+        entries,
+        choices,
+        lookup,
+        budget: skillBudget,
+      });
+      contextParts.push(...references.parts);
+      loaded.push(...references.loaded);
+      linked.push(...references.linked);
+      received = [
+        ...choices.map(choice => ({
+          name: choice.name,
+          source: choice.source,
+          reason: choice.reason,
+          status: statusOf(choice.name),
+        })),
+        ...agentSkills
+          .filter(name => !chosen.has(name))
+          .map(name => ({
+            name,
+            source: 'agent-definition',
+            reason: `listed in the agent definition of ${role}`,
+            status: statusOf(name),
+          })),
+        ...references.received,
+      ];
+    } else if (!refusal && localSkills) {
+      let local = localSkillBodies({
+        choices,
+        index: localSkills,
+        budget: skillBudget,
+      });
+      let references = localReferenceDocuments({
+        teamMemoryRoot: input.teamMemoryRoot ?? null,
+        index: localSkills,
+        choices,
+        budget: skillBudget,
+      });
+      teamParts.push(...local.parts);
+      teamPaths.push(...local.paths);
+      contextParts.push(...references.parts);
+      loaded.push(...references.loaded);
+      linked.push(...references.linked);
+      if (orchestrator) {
+        optional = localSkillCatalog({
+          index: localSkills,
+          assignedNames: choices.map(choice => choice.name),
+        });
+      }
+      let named = new Set([...choices.map(choice => choice.name), ...references.received.map(item => item.name)]);
+      received = [
+        ...local.received,
+        ...references.received,
+        ...localAgentSkills(input.teamMemoryRoot ?? null, role)
+          .filter(name => !named.has(name))
+          .map(name => ({
+            name,
+            source: 'agent-definition',
+            reason: `listed in the agent definition of ${role}`,
+            status: 'pool',
+          })),
+      ];
+    } else if (!refusal) {
+      received = choices.map(choice => ({
+        name: choice.name,
+        source: choice.source,
+        reason: choice.reason,
+        status: 'pool',
+      }));
+    }
+    refusal ??= undeliveredSkillRefusal(assignment, received);
+    for (let sourcePath of [...new Set(contextPaths)]) {
+      let document = await session.documentByPath(sourcePath);
+      if (takeBudget(contextBudget, document.text)) {
+        contextParts.push(section(`${sourcePath} rev ${document.revision ?? 'unknown'} (${document.link})`, document.text));
+        loaded.push(sourcePath);
+      } else {
+        linked.push(sourcePath);
+      }
+    }
+    if (session) {
+      let used = session.used();
+      for (let [sourcePath, document] of Object.entries(used)) revisions[sourcePath] = document.revision;
       if (routeAccess) {
-        access = await routeAccess(route, Object.entries(session.used())
+        access = await routeAccess(route, Object.entries(used)
           .filter(([sourcePath]) => sourcePath !== 'entry-point' && sourcePath !== 'metadata-catalog')
-          .map(([sourcePath, used]) => ({
+          .map(([sourcePath, document]) => ({
             path: sourcePath,
-            id: used.id,
+            id: document.id,
           })));
       }
     }
@@ -261,6 +370,8 @@ export async function prepareRunContext(input) {
   }
 
   let grant = googleGrant ? googleGrant(route) : null;
+  let delivered = received.filter(item => item.status !== 'linked').map(item => item.name);
+  let skillLinked = received.filter(item => item.status === 'linked').map(item => item.name);
   let lines = [
     `Role: ${role ?? 'default'}${stage ? `, stage ${stage}` : ''}${revisions[`agents/${role}.md`] ? ` (Team Memory agents/${role}.md rev ${revisions[`agents/${role}.md`]})` : ''}.`,
     `Global role: ${config.globalRole ? `${config.globalRole} (in the team instructions)` : 'not configured in the Portal'}.`,
@@ -270,9 +381,9 @@ export async function prepareRunContext(input) {
     list(args.files).length ? `Focus files: ${list(args.files).join(', ')}.` : null,
     workItem?.title ? `Task: ${workItem.title}${workItem.id ? ` (${workItem.id}${workItem.inputRevision ? `, input revision ${workItem.inputRevision}` : ''})` : ''}.` : null,
     list(workItem?.acceptance).length ? `Acceptance criteria:\n${list(workItem.acceptance).map(item => `  - ${item}`).join('\n')}` : null,
-    mandatorySkills.length ? `Mandatory skills (bodies in the role context): ${mandatorySkills.join(', ')}.` : null,
-    selectedSkills.length ? `Selected skills: ${selectedSkills.join(', ')}.` : null,
-    orchestrator && optional.length ? `Optional skills for the next stages (name them in selected_skills of a delegation):\n${optional.map(item => `  - ${item.name}: ${item.description} ${item.link}`).join('\n')}` : null,
+    assignment.mandatory.length ? `Mandatory skills (bodies in the role context): ${assignment.mandatory.map(choice => choice.name).join(', ')}.` : null,
+    assignment.selected.length ? `Selected skills: ${assignment.selected.map(choice => choice.name).join(', ')}.` : null,
+    orchestrator && optional.length ? `Optional skills for the next stages. Choose the ones a stage needs, each with a reason after a colon: store them per stage with workflow_board update_item, patch.skillSelections keyed by the stage column id (runs of that stage receive them), or name them in selected_skills of a delegation:\n${optional.map(item => catalogLine(item)).join('\n')}` : null,
   ].filter(Boolean);
   let body = lines.map(item => `- ${item}`).join('\n');
   let contextRevision = shortHash([body, ...teamParts, ...contextParts, agentPrompt ?? ''].join('\n'));
@@ -302,9 +413,22 @@ export async function prepareRunContext(input) {
     projectId: project?.id ?? null,
     revisions,
     skills: {
-      mandatory: mandatorySkills,
-      selected: selectedSkills,
+      mandatory: assignment.mandatory.map(choice => choice.name),
+      selected: assignment.selected.map(choice => choice.name),
       optional: optional.map(item => item.name),
+      offered: orchestrator ? optional.map(item => ({
+        name: item.name,
+        revision: item.revision,
+      })) : [],
+      resolvedBy,
+      delivered,
+      linked: skillLinked,
+      reasons: received.map(({ name, source, reason }) => ({
+        name,
+        source,
+        reason,
+      })),
+      emptyReason: assignment.emptyReason,
     },
     contexts: {
       loaded,

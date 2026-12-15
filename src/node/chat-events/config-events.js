@@ -51,6 +51,8 @@ export function preparationEvent(preparation, previous, { chatId, agent = null }
   let mandatory = names(skills.mandatory);
   let selected = names(skills.selected);
   let optional = names(skills.optional);
+  let delivered = names(skills.delivered);
+  let reasons = (Array.isArray(skills.reasons) ? skills.reasons : []).map(item => `${item.name} (${item.source}): ${item.reason}`);
   let scope = preparation.scope ?? null;
   return {
     key: `prep:${chatId}:${preparation.at ?? 0}:${preparation.contextRevision ?? ''}`,
@@ -59,7 +61,7 @@ export function preparationEvent(preparation, previous, { chatId, agent = null }
     type: 'run_preparation',
     source: 'portal',
     agent: preparation.role ?? agent,
-    summary: `Role ${preparation.role ?? 'default'}${preparation.stage ? `, stage ${preparation.stage}` : ''}: ${mandatory.length} mandatory, ${selected.length} selected, ${optional.length} optional skills; source ${preparation.source ?? 'none'}`,
+    summary: `Role ${preparation.role ?? 'default'}${preparation.stage ? `, stage ${preparation.stage}` : ''}: ${mandatory.length} mandatory, ${selected.length} selected, ${delivered.length} delivered, ${optional.length} optional skills; source ${preparation.source ?? 'none'}`,
     status: preparation.refusal ? 'refused' : null,
     details: {
       role: preparation.role ?? null,
@@ -69,6 +71,9 @@ export function preparationEvent(preparation, previous, { chatId, agent = null }
       triggers: names(preparation.triggers),
       mandatorySkills: mandatory,
       selectedSkills: selected,
+      deliveredSkills: delivered,
+      skillReasons: reasons,
+      emptySkillReason: skills.emptyReason ?? null,
       optionalSkills: optional.length,
       optionalSkillNames: optional,
       revisions: Object.entries(preparation.revisions ?? {}).map(([sourcePath, revision]) => revisionLabel(sourcePath, revision)),

@@ -1,5 +1,6 @@
 import { parseMarkdownFrontmatter } from '../agents/frontmatter.js';
 import { documentLink, parseMetadataCatalog } from './metadata-catalog.js';
+import { takeBudget } from './skill-delivery.js';
 
 const DRIVE_FILES_API = 'https://www.googleapis.com/drive/v3/files';
 const DOC_URL_RE = /https:\/\/docs\.google\.com\/document\/d\/([\w-]+)/;
@@ -170,6 +171,7 @@ export function createWorkspaceRevisionReader(workspace) {
  * @param {string} [options.metadataCatalog] metadata catalog document URL or id (activation rules)
  * @param {() => number} [options.now]
  * @param {number} [options.ttlMs]
+ * @returns {{ entryId: string, open: Function, resolveAgent: (slug: string, resolveOptions?: { stageSkills?: string[] }) => Promise<object>, listAgents: () => Promise<string[]> }}
  */
 export function createCloudTeamMemory(options) {
   let { readDocument, readRevision = null, now = Date.now, ttlMs = CACHE_TTL_MS } = options;
@@ -300,21 +302,32 @@ export function createCloudTeamMemory(options) {
       },
 
       /**
-       * An agent with its assembled prompt. Skills of the work stage are added after the role's own skills.
+       * An agent with its assembled prompt. Skills of the work stage are added after the role's own skills. A skill
+       * body that does not fit the budget is linked instead, and its name is returned in `linked`.
        * @param {string} slug
        * @param {object} [options]
        * @param {string[]} [options.stageSkills]
+       * @param {import('./skill-delivery.js').BodyBudget} [options.budget]
        */
-      async resolveAgent(slug, { stageSkills = [] } = {}) {
+      async resolveAgent(slug, { stageSkills = [], budget = { left: Infinity } } = {}) {
         let { body, ...agent } = await agentDefinition(slug);
         agent.skills = [...new Set([...agent.skills, ...stageSkills])];
-        let parts = [];
-        for (let name of agent.skills) parts.push((await skillDocument(name)).text.trim());
-        let inline = new Map();
-        for (let [, name] of body.matchAll(/\{\{skill:([\w][\w-]*)\}\}/g)) {
-          if (!inline.has(name)) inline.set(name, (await skillDocument(name)).text.trim());
+        let linked = [];
+        let bodies = new Map();
+        async function skillPart(name) {
+          if (bodies.has(name)) return bodies.get(name);
+          let document = await skillDocument(name);
+          let text = document.text.trim();
+          let fits = takeBudget(budget, text);
+          if (!fits) linked.push(name);
+          let part = fits ? text : `Skill "${name}" is over the body budget; read the original: ${document.link}`;
+          bodies.set(name, part);
+          return part;
         }
-        parts.push(body.replace(/\{\{skill:([\w][\w-]*)\}\}/g, (_, name) => inline.get(name)));
+        let parts = [];
+        for (let name of agent.skills) parts.push(await skillPart(name));
+        for (let [, name] of body.matchAll(/\{\{skill:([\w][\w-]*)\}\}/g)) await skillPart(name);
+        parts.push(body.replace(/\{\{skill:([\w][\w-]*)\}\}/g, (_, name) => bodies.get(name)));
         let prompt = parts.join('\n\n---\n\n');
         if (agent.role === 'orchestrator') {
           let others = await agentCatalog(agent.slug);
@@ -323,7 +336,14 @@ export function createCloudTeamMemory(options) {
         return {
           ...agent,
           prompt,
+          linked,
         };
+      },
+
+      /** Revision of a Team Memory document by its source path, or null when the path is not in Team Memory. */
+      async revisionByPath(sourcePath) {
+        let id = (await catalog()).get(sourcePath);
+        return id ? revisionOf(id) : null;
       },
 
       listAgents: agentSlugs,
