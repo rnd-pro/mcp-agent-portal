@@ -7,16 +7,24 @@ const DOC_URL_RE = /https:\/\/docs\.google\.com\/document\/d\/([\w-]+)/;
 const LINK_RE = /\[([^\]]+)\]\((https:\/\/docs\.google\.com\/document\/d\/[\w-]+[^)]*)\)/g;
 const PATH_RE = /^[\w.@-]+(?:\/[\w.@-]+)*\.md$/;
 const CACHE_TTL_MS = 5 * 60_000;
+const EXPORT_RETRY_BACKOFF_MS = [1000, 3000];
+const EXPORT_REQUEST_TIMEOUT_MS = 60_000;
 
 export class TeamMemoryError extends Error {
   /**
    * @param {string} code `not_configured`, `unavailable`, `agent_not_found`, `skill_not_found`
    * @param {string} message
+   * @param {{ transient?: boolean }} [options] a failure a retry may clear: a Drive 5xx answer or no answer at all
    */
-  constructor(code, message) {
+  constructor(code, message, { transient = false } = {}) {
     super(message);
     this.code = code;
+    this.transient = transient;
   }
+}
+
+function wait(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms));
 }
 
 /**
@@ -83,35 +91,66 @@ export function skillPath(catalog, name) {
  * Reads Google Docs as text through the Google Workspace integration's identity (Drive export over REST with
  * the integration's token), within the agents' Drive permission: Team Memory is context agents work from.
  * @param {object} workspace the `googleWorkspace` plugin service
+ * @param {Object} [options]
+ * @param {(ms: number) => Promise<void>} [options.sleep] waits between retries of a transient export error
+ * @param {number[]} [options.backoffMs] the delay before each retry; its length is the retry count
+ * @param {number} [options.timeoutMs] the limit of one export request, body included; a request past it is transient
  * @returns {(id: string, mimeType: 'text/plain' | 'text/markdown') => Promise<string>}
  */
-export function createWorkspaceDocReader(workspace) {
+export function createWorkspaceDocReader(workspace, {
+  sleep = wait,
+  backoffMs = EXPORT_RETRY_BACKOFF_MS,
+  timeoutMs = EXPORT_REQUEST_TIMEOUT_MS,
+} = {}) {
   return async (id, mimeType) => {
     if (workspace.permissions.agents.drive === 'none') {
       throw new TeamMemoryError('unavailable', 'The agents permission for Google Drive is "none", so Team Memory documents cannot be read.');
     }
     let url = `${DRIVE_FILES_API}/${encodeURIComponent(id)}/export?mimeType=${encodeURIComponent(mimeType)}`;
-    for (let attempt = 0; ; attempt += 1) {
-      let token = await workspace.account.getAccessToken({
-        forceRefresh: attempt > 0,
-      });
-      let response = await workspace.fetch(url, {
+    for (let retry = 0; ; retry += 1) {
+      try {
+        return await exportDocument(workspace, url, id, timeoutMs);
+      } catch (error) {
+        if (!error.transient) throw error;
+        if (retry >= backoffMs.length) {
+          throw new TeamMemoryError('unavailable', `Google Drive export of document ${id} failed with a transient error after ${retry + 1} attempts: ${error.message}`, { transient: true });
+        }
+        await sleep(backoffMs[retry]);
+      }
+    }
+  };
+}
+
+async function exportDocument(workspace, url, id, timeoutMs) {
+  for (let attempt = 0; ; attempt += 1) {
+    let token = await workspace.account.getAccessToken({
+      forceRefresh: attempt > 0,
+    });
+    let response;
+    let text;
+    try {
+      response = await workspace.fetch(url, {
         headers: {
           Authorization: `Bearer ${token}`,
         },
+        signal: AbortSignal.timeout(timeoutMs),
       });
       if (response.status === 401 && attempt === 0) continue;
-      let text = await response.text();
-      if (!response.ok) {
-        let message = text;
-        try {
-          message = JSON.parse(text).error?.message ?? text;
-        } catch {}
-        throw new TeamMemoryError('unavailable', `Google Drive could not export document ${id} (${response.status}): ${String(message).slice(0, 200)}`);
-      }
-      return text.replace(/^﻿/, '');
+      text = await response.text();
+    } catch (error) {
+      throw new TeamMemoryError('unavailable', `Google Drive could not be reached for document ${id}: ${error.message}`, { transient: true });
     }
-  };
+    if (!response.ok) {
+      let message = text;
+      try {
+        message = JSON.parse(text).error?.message ?? text;
+      } catch {}
+      throw new TeamMemoryError('unavailable', `Google Drive could not export document ${id} (${response.status}): ${String(message).slice(0, 200)}`, {
+        transient: response.status >= 500,
+      });
+    }
+    return text.replace(/^﻿/, '');
+  }
 }
 
 /**

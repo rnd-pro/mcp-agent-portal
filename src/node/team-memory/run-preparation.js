@@ -363,9 +363,14 @@ export async function prepareRunContext(input) {
       }
     }
   } catch (error) {
+    let transient = error.transient === true;
     refusal = {
       reason: 'mandatory_context_unavailable',
-      message: `The mandatory context of this ${stage ?? 'delegation'} run could not be resolved: ${error.message} Nothing was started; fix or install the Team Memory document, then retry.`,
+      message: `The mandatory context of this ${stage ?? 'delegation'} run could not be resolved: ${error.message} `
+        + (transient
+          ? 'Nothing was started; Google Drive failed transiently, so retry the card once Drive answers.'
+          : 'Nothing was started; fix or install the Team Memory document, then retry.'),
+      transient,
     };
   }
 

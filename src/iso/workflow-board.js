@@ -1258,6 +1258,7 @@ export function normalizeWorkflowRouting(value) {
   if (value.deterministic === true) routing.deterministic = true;
   if (value.orchestrateOnly === true) routing.orchestrateOnly = true;
   if (value.readOnly === true) routing.readOnly = true;
+  if (/** @type {{ transient?: boolean }} */ (value).transient === true) routing.transient = true;
   // The policy layer of each value (resource policy: global, project, role, stage, task), the ceilings
   // and the run limits the route was checked against.
   let sources = Object.fromEntries(WORKFLOW_ROUTING_SOURCE_FIELDS
@@ -1939,6 +1940,18 @@ export function normalizeWorkflowRunInput(input = {}, opts = {}) {
     // An owner pause of the running stage: when the suspension was asked for and when the run reached
     // its safe checkpoint (the session to resume); null for a run that was never paused while live.
     suspension: normalizeRunSuspension(input.suspension),
+    // The run limit stop Agent Pool recorded on the run's task, kept after the task is purged; null when none.
+    stopped: normalizeRunStop(input.stopped),
+  };
+}
+
+function normalizeRunStop(value) {
+  let stop = /** @type {{ reason?: unknown, limitSeconds?: unknown, elapsedSeconds?: unknown } | null} */ (value);
+  if (!stop || typeof stop !== 'object' || !textOrNull(stop.reason)) return null;
+  return {
+    reason: textOrNull(stop.reason),
+    limitSeconds: Number(stop.limitSeconds) || null,
+    elapsedSeconds: Number(stop.elapsedSeconds) || null,
   };
 }
 

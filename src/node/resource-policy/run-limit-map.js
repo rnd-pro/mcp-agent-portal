@@ -2,7 +2,8 @@
 // limit of that stage and the layer that set them. Both limits count from the agent process start; a wait
 // for capacity before it (the board queue, Agent Pool's admission queue, a consultation waiting to start)
 // is not part of them. The soft limit is an inactivity limit: with no output for that long the caller gets
-// the partial answer and the run goes on; the hard limit stops the run.
+// the partial answer and the run goes on; the hard limit is an inactivity limit too (no output for that long
+// stops the run), and a run that still progresses stops at its ceiling, the hard limit times the multiplier.
 
 // Launch paths and the stage each resolves its route for, in the order the editor lists them.
 export const LAUNCH_PATHS = Object.freeze([

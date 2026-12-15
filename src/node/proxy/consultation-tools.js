@@ -9,6 +9,7 @@
 import { resolveRoute } from '../resource-policy/resolve-route.js';
 import { recordConsultationAnswer } from '../chat-events/consultation-events.js';
 import { CONSULTATION_MODES, CONSULTATION_RESOURCES } from '../../../packages/agent-pool-mcp/src/runner/consultation-modes.js';
+import { runCeilingSeconds } from '../../../packages/agent-pool-mcp/src/runner/config.js';
 
 const ANSWER_MARGIN_SECONDS = 90;
 // The peer's limits count from its start (Agent Pool excludes a wait for capacity), so the request also
@@ -120,7 +121,7 @@ export async function handleConsultationTool(proxyManager, toolName, args = {}, 
     projectId,
   });
   if (route.refused) return refused(route.message, { routing: route });
-  let hardSeconds = route.limits?.hardSeconds ?? 0;
+  let ceilingSeconds = runCeilingSeconds(route.limits?.hardSeconds ?? 0);
   let answer = await proxyManager.requestFromChild('agent-pool', 'tools/call', {
     name: 'consult_peer',
     arguments: {
@@ -138,7 +139,7 @@ export async function handleConsultationTool(proxyManager, toolName, args = {}, 
       ...(projectId ? { project_id: projectId } : {}),
       wait: true,
     },
-  }, (hardSeconds + ANSWER_MARGIN_SECONDS + CAPACITY_WAIT_SECONDS) * 1000);
+  }, (ceilingSeconds + ANSWER_MARGIN_SECONDS + CAPACITY_WAIT_SECONDS) * 1000);
   await record(answer, {
     proxyManager,
     parentTaskId,

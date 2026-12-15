@@ -167,16 +167,30 @@ export function changedCriteriaOf(previous, current) {
 }
 
 /**
- * The rework brief of a resumed session: the trigger reason (the audit findings or the rejection) and only the
- * instructions that changed since the confirmed checkpoint. The session already holds the full brief.
- * @param {{ reason?: string|null, changedBody?: string|null, changedCriteria?: string[] }} delta
+ * The run limit that stopped a run, as the portal states it.
+ * @param {{ reason: string, limitSeconds: number }} stop the stop Agent Pool recorded on the run's task
  * @returns {string}
  */
-export function reworkDeltaBrief({ reason = null, changedBody = null, changedCriteria = [] }) {
+export function runLimitStopText({ reason, limitSeconds }) {
+  return reason === 'ceiling' ? `ceiling ${limitSeconds} s` : `no output for ${limitSeconds} s`;
+}
+
+/**
+ * The rework brief of a resumed session: the trigger reason (the audit findings or the rejection) and only the
+ * instructions that changed since the confirmed checkpoint. The session already holds the full brief. A run
+ * the run limit stopped before it finished carries the stop and what the acceptance criteria still require.
+ * @param {{ reason?: string|null, changedBody?: string|null, changedCriteria?: string[], stopped?: { reason: string, limitSeconds: number }|null, remaining?: string[] }} delta
+ * @returns {string}
+ */
+export function reworkDeltaBrief({ reason = null, changedBody = null, changedCriteria = [], stopped = null, remaining = [] }) {
   let lines = [
     'REWORK of the work above. Your session already holds the full brief; apply only this delta.',
   ];
   if (textOrNull(reason)) lines.push('', 'Audit findings and rework reason:', '<<<', reason, '>>>');
+  if (stopped) {
+    lines.push('', `Stopped: the previous run ended at its run limit (${runLimitStopText(stopped)}) before it finished. Its worktree holds the partial work.`);
+    if (remaining.length) lines.push('Still to do, checked against the worktree:', ...remaining.map(item => `- ${item}`));
+  }
   if (textOrNull(changedBody)) lines.push('', 'Changed instructions:', '<<<', changedBody, '>>>');
   if (changedCriteria.length) lines.push('', 'Changed acceptance criteria:', ...changedCriteria.map(item => `- ${item}`));
   return lines.join('\n');
