@@ -165,7 +165,7 @@ Agent Portal can expose an Anthropic-compatible gateway endpoint at `/anthropic`
 }
 ```
 
-Then set `DEEPSEEK_API_KEY` for clients that use this endpoint directly. Agent Pool's `provider: "claude"` runner keeps Claude Code on native Claude auth and does not inject `ANTHROPIC_BASE_URL` or `ANTHROPIC_AUTH_TOKEN`; its UI catalog exposes Claude Code aliases (`default`, `fable`, `opus`, `sonnet`, `haiku`) plus current pinned Claude IDs such as `claude-fable-5`, `claude-opus-4-8`, `claude-sonnet-4-6`, and `claude-haiku-4-5`. DeepSeek V4 lanes should use `provider: "opencode"` with models such as `deepseek/deepseek-v4-pro`.
+Then set `DEEPSEEK_API_KEY` for clients that use this endpoint directly. Agent Pool's `provider: "claude"` runner keeps Claude Code on native Claude auth and does not inject `ANTHROPIC_BASE_URL` or `ANTHROPIC_AUTH_TOKEN`; its UI catalog exposes Claude Code aliases (`default`, `fable`, `opus`, `sonnet`, `haiku`) plus current pinned Claude IDs such as `claude-fable-5-2`, `claude-opus-5-5`, `claude-sonnet-5-5`, and `claude-haiku-5-5`; models disabled by `agentPortal.modelRouting.disabledModels` are left out. DeepSeek V4 lanes should use `provider: "opencode"` with models such as `deepseek/deepseek-v4-pro`.
 
 ### Public Demo Mode
 

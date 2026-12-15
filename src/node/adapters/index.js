@@ -1,14 +1,6 @@
-import {
-  discoverCodexModels,
-  getCachedCodexModels,
-  getCodexDiscoveryStatus,
-} from './codex-discovery.js';
+import { discoverCodexModels, getCachedCodexModels, getCodexDiscoveryStatus } from './codex-discovery.js';
 export { discoverCodexModels, getCachedCodexModels, getCodexDiscoveryStatus } from './codex-discovery.js';
-import {
-  discoverKimiModels,
-  getCachedKimiModels,
-  getKimiDiscoveryStatus,
-} from './kimi-discovery.js';
+import { discoverKimiModels, getCachedKimiModels, getKimiDiscoveryStatus } from './kimi-discovery.js';
 export { discoverKimiModels, getCachedKimiModels, getKimiDiscoveryStatus, clearKimiDiscoveryCache } from './kimi-discovery.js';
 import { getStateGraph } from '../state-graph.js';
 import { listGroups } from '../../../packages/agent-pool-mcp/src/tools/groups.js';
@@ -18,30 +10,17 @@ import { isProviderEnabled, readProviderSettings } from '../../../packages/agent
 import { execFile } from 'node:child_process';
 import { join, resolve } from 'node:path';
 import { loadAgents, getAgentCatalog } from '../agents/agent-parser.js';
+import { CLAUDE_CODE_MODEL_NAMES, claudeModelCatalog, claudeServedModelIds } from './claude-model-catalog.js';
 
 export { registerAdapter, resolveAdapter, unregisterAdapter } from './registry.js';
-
-const CLAUDE_CODE_MODEL_CATALOG = Object.freeze([
-  { id: 'default', name: 'Default', description: 'Claude Code tier default' },
-  { id: 'fable', name: 'Fable alias', description: 'Claude Code alias for Claude Fable' },
-  { id: 'opus', name: 'Opus alias', description: 'Claude Code alias for Claude Opus' },
-  { id: 'sonnet', name: 'Sonnet alias', description: 'Claude Code alias for Claude Sonnet' },
-  { id: 'haiku', name: 'Haiku alias', description: 'Claude Code alias for Claude Haiku' },
-  { id: 'claude-fable-5', name: 'Claude Fable 5', description: 'Most capable widely released Claude model' },
-  { id: 'claude-opus-4-8', name: 'Claude Opus 4.8', description: 'Opus-tier model for complex reasoning and agentic coding' },
-  { id: 'claude-sonnet-4-6', name: 'Claude Sonnet 4.6', description: 'Balanced model for coding, agents, and enterprise workflows' },
-  { id: 'claude-haiku-4-5', name: 'Claude Haiku 4.5', description: 'Fastest current Claude model' },
-]);
 
 // Default (fallback) models per provider — used only if no CLI / user config
 const DEFAULT_MODELS = {
   antigravity: ['default', 'Gemini 3.5 Flash (Medium)', 'Gemini 3.5 Flash (High)', 'Gemini 3.1 Pro (Low)', 'Gemini 3.1 Pro (High)', 'Claude Sonnet 4.6 (Thinking)', 'Claude Opus 4.6 (Thinking)', 'GPT-OSS 120B (Medium)'],
-  claude: CLAUDE_CODE_MODEL_CATALOG.map(model => model.id),
   codex: ['default'],
   kimi: ['default', 'kimi-code/k3'],
   opencode: ['default', 'deepseek/deepseek-v4-pro', 'deepseek/deepseek-v4-flash'],
 };
-const CLAUDE_CODE_MODEL_NAMES = new Map(CLAUDE_CODE_MODEL_CATALOG.map(model => [model.id, model.name]));
 
 // Cached CLI-discovered models (populated by discoverOpenCodeModels)
 /** @type {any[]} */
@@ -147,7 +126,7 @@ export function getCLIModels() {
 
 export function getDefaultProviderModels() {
   return {
-    claude: CLAUDE_CODE_MODEL_CATALOG.map(model => ({ ...model })),
+    claude: claudeModelCatalog().map(model => ({ ...model })),
     opencode: modelPoolModels().map(model => ({
       id: model.id,
       name: model.name,
@@ -168,10 +147,7 @@ function getEffectiveModels(provider) {
   let models = [];
   
   if (provider === 'claude') {
-    models = [
-      ...DEFAULT_MODELS.claude,
-      ...(userModels.claude || []),
-    ];
+    models = claudeServedModelIds(userModels.claude);
   } else if (provider === 'codex') {
     let discovered = getCachedCodexModels().map(model => model.id);
     models = ['default', ...(userModels.codex || []), ...discovered];

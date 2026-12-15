@@ -106,10 +106,10 @@ describe('adapters-registry', () => {
     let claudeValues = claudeOptions.map(option => option.val);
     let claudeLabels = new Map(claudeOptions.map(option => [option.val, option.text]));
 
-    for (let id of ['default', 'fable', 'opus', 'sonnet', 'haiku', 'claude-fable-5', 'claude-opus-4-8', 'claude-sonnet-4-6', 'claude-haiku-4-5']) {
+    for (let id of ['default', 'fable', 'opus', 'sonnet', 'haiku', 'claude-fable-5-2', 'claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5']) {
       assert.ok(claudeValues.includes(id), `${id} should be selectable for Claude Code`);
     }
-    assert.equal(claudeLabels.get('claude-sonnet-4-6'), 'Claude Sonnet 4.6');
+    assert.equal(claudeLabels.get('claude-sonnet-5-5'), 'Claude Sonnet 5.5');
   });
 
   it('exposes agent resource groups without agent-owned runtime policy', async () => {
