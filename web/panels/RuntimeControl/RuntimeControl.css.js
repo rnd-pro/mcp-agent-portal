@@ -141,6 +141,12 @@ pg-runtime-control {
     }
   }
 
+  .rtc-actions {
+    display: flex;
+    gap: var(--sn-step-3);
+    margin-top: var(--sn-step-4);
+  }
+
   .rtc-host,
   rc-runtime-activation {
     border-top: 1px solid var(--sn-sys-outline);

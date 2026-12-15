@@ -13,6 +13,7 @@ import { PANE_HEADER_LOCALE_MESSAGES } from './pane-header-locales.js';
 import { SHELL_STATUS_LOCALE_MESSAGES } from './shell-status-locales.js';
 import { PANEL_LOCALE_MESSAGES } from './panel-locales.js';
 import { HOST_RESOURCES_LOCALE_MESSAGES } from './host-resources-locales.js';
+import { WORKSPACES_LOCALE_MESSAGES } from './workspaces-locales.js';
 import { CAPABILITY_LOCALE_MESSAGES } from './capability-locales.js';
 import { RESOURCE_SETTINGS_LOCALE_MESSAGES } from './resource-settings-locales.js';
 import { CAPABILITY_GRANT_LOCALE_MESSAGES } from './capability-grant-locales.js';
@@ -39,6 +40,7 @@ const PORTAL_MESSAGES = Object.freeze(Object.fromEntries(Object.entries(PORTAL_L
     ...SHELL_STATUS_LOCALE_MESSAGES[locale],
     ...PANEL_LOCALE_MESSAGES[locale],
     ...HOST_RESOURCES_LOCALE_MESSAGES[locale],
+    ...WORKSPACES_LOCALE_MESSAGES[locale],
     ...CAPABILITY_LOCALE_MESSAGES[locale],
     ...RESOURCE_SETTINGS_LOCALE_MESSAGES[locale],
     ...CAPABILITY_GRANT_LOCALE_MESSAGES[locale],

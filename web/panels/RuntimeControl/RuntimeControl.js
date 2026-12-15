@@ -10,6 +10,7 @@ import { createLatest } from '../../common/request-scope.js';
 import cssLocal from './RuntimeControl.css.js';
 import { createDevPlaneRuntimeSummary } from './dev-plane-summary.js';
 import { HostResourcesView } from './host-resources-view.js';
+import { WorkspacesView } from './workspaces-view.js';
 import template from './RuntimeControl.tpl.js';
 import './InstanceItem.js';
 import './RuntimeActivation.js';
@@ -172,6 +173,15 @@ export class RuntimeControl extends Symbiote {
       detailCard,
       formatDuration,
     });
+    this._workspacesView = new WorkspacesView({
+      summary: this.ref.workspacesSummary,
+      list: this.ref.workspacesList,
+      dryRun: this.ref.workspacesDryRun,
+      dryRunResult: this.ref.workspacesDryRunResult,
+    }, tPortal, {
+      summaryCard,
+      detailCard,
+    }, () => this.loadRuntime({ silent: true }));
     this.loadRuntime();
   }
 
@@ -209,14 +219,19 @@ export class RuntimeControl extends Symbiote {
       this.ref.refreshBtn.loading = true;
       if (!this._hasRuntime) this._setBanner('loading', tPortal('text.loadingRuntimeStatus'));
     }
-    let [runtimeResult, hostResult] = await Promise.allSettled([
+    let [runtimeResult, hostResult, workspacesResult] = await Promise.allSettled([
       fetchJson('/api/runtime'),
       fetchJson('/api/runtime/host'),
+      fetchJson('/api/workspaces'),
     ]);
     this.ref.refreshBtn.loading = false;
     this._hostView.render(
       hostResult.status === 'fulfilled' ? hostResult.value : null,
       hostResult.status === 'rejected' ? hostResult.reason.message : '',
+    );
+    this._workspacesView.render(
+      workspacesResult.status === 'fulfilled' ? workspacesResult.value : null,
+      workspacesResult.status === 'rejected' ? workspacesResult.reason.message : '',
     );
     let runtime = runtimeResult.status === 'fulfilled' ? runtimeResult.value : null;
     let failure = runtimeResult.status === 'rejected' ? runtimeResult.reason.message : '';

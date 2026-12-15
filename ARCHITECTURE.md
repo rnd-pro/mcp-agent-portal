@@ -274,7 +274,7 @@ Each section declares its scope in `web/router-registry.js`. The sidebar of a ta
 Additional panels registered but composed within sections:
 - `ActiveContext` — live context tracking data
 - `GraphFlows` — workflow and media-flow views for graph-backed project data
-- `RuntimeControl` — local runtime controls and health
+- `RuntimeControl` — local runtime controls and health, and the Workspaces view
 - `SkillManager` / `SkillMetadata` — skill editing and metadata views
 - `ChatList` — chat session management
 
@@ -436,6 +436,21 @@ Agent Portal manages the RND-PRO MCP ecosystem. The core workspace owns `project
 | `/api/lint-file` | POST | Server-side ESLint for a file |
 | `/api/flywheel/stats` | GET | MLOps flywheel statistics |
 | `/api/cli/config` | GET/POST | CLI adapter configuration |
+
+### Workspaces
+
+Managed disposable workspaces under `<projectsRoot>/.agent-workspaces/` (`src/node/workspace-lifecycle/`, Runtime Control, Workspaces). Every action re-evaluates protection on the server; writes require a loopback client and a JSON body from the local page.
+
+| Endpoint | Method | Description |
+|----------|--------|-------------|
+| `/api/workspaces` | GET | Registered entries with size, git state, protection decision and usage totals |
+| `/api/workspaces/dry-run` | GET | What a reconcile pass would do, without changing anything |
+| `/api/workspaces/settings` | GET/POST | The `workspaceLifecycle` setting: projects roots, overrides, retention days, disk limit and reconcile interval |
+| `/api/workspaces/pin` | POST | Pin or unpin an entry `{ id, pinned }` |
+| `/api/workspaces/worktrees` | POST | Create and register a git worktree under a configured projects root |
+| `/api/workspaces/quarantine` | POST | Move a safe owned entry to `trash/` with a content digest `{ id }` |
+| `/api/workspaces/restore` | POST | Restore a quarantined entry after verifying its digest `{ id }` |
+| `/api/workspaces/reconcile` | POST | Run the reconcile pass used on task completion, startup and the periodic timer |
 
 ## WebSocket Channels
 

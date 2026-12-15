@@ -9,6 +9,7 @@ import { lintFile } from '../lint-service.js';
 import { findInRegistry } from '../marketplace-registry.js';
 import { resolveProjectDir } from '../../git-working-changes.js';
 import { resolveProjectScopedToolParams } from '../../project-graph/project-scoped-args.js';
+import { readScanSettings } from '../../workspace-lifecycle/settings.js';
 import { getStateGraph } from '../../state-graph.js';
 import { json, parseBody } from './http.js';
 import { appendDirectRunEvents } from '../../chat-events/direct-run.js';
@@ -79,7 +80,7 @@ export function createOperationRoutes(ctx) {
           return;
         }
         let callParams = serverName === 'project-graph' && method === 'tools/call'
-          ? resolveProjectScopedToolParams(params || {}, projectDirFor)
+          ? resolveProjectScopedToolParams(params || {}, projectDirFor, readScanSettings(getStateGraph()))
           : params || {};
         let result = await proxyManager.requestFromChild(serverName, method, callParams);
         json(res, result);

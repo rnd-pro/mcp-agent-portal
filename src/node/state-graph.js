@@ -31,6 +31,8 @@ import { portalStateDir } from './ops/portal-paths.js';
 import { readStateJson } from '../../packages/agent-pool-mcp/src/isolation/state-file.js';
 import { createLoadReconciler } from './runtime-continuity/load-reconcile.js';
 import { conversationMessageCount, lastConversationMessage, storeChatEvent } from './chat-events/chat-event.js';
+import { assertNotManagedPath } from './workspace-lifecycle/exclusion.js';
+import { readScanSettings } from './workspace-lifecycle/settings.js';
 
 // ── Paths ────────────────────────────────────────────────
 const STATE_DIR = portalStateDir();
@@ -1154,6 +1156,7 @@ export class StateGraph extends EventEmitter {
    * @returns {{ id: string }}
    */
   addProject(proj, source = 'system') {
+    assertNotManagedPath(proj.path, readScanSettings(this), 'register as a project');
     // Find existing by path
     let projects = this._state.projects || {};
     for (let [id, p] of Object.entries(projects)) {
