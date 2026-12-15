@@ -237,7 +237,7 @@ describe('release tail follows the deliverable', () => {
     assert.ok(result.releaseTail.closed.includes('no-code'));
   });
 
-  it('closes a card with commits on its branch without committing, merging or removing its worktree', async () => {
+  it('holds a card with changes after its audit PASS for the commit decision, without committing or removing its worktree', async () => {
     createService({
       gate: {
         available: true,
@@ -253,7 +253,8 @@ describe('release tail follows the deliverable', () => {
 
     await drive();
 
-    assert.equal(service.getCard('committed').columnId, 'done');
+    assert.equal(service.getCard('committed').columnId, 'quality-audit', 'the card is not closed before the commit decision');
+    assert.equal(service.getCard('committed').metadata.commitDecisionPending.runId, 'run-committed');
     assert.ok(service.getCard('committed').metadata.worktree, 'the worktree is preserved for an explicit commit');
     assert.equal(calls.some(call => /^(commit|merge|remove) /.test(call)), false, 'the tail performs no Git operation');
   });

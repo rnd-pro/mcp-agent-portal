@@ -193,6 +193,7 @@ export const WORKFLOW_WAITING_REASONS = [
   'paused',
   'run_error',
   'audit_hold',
+  'commit_decision',
 ];
 
 // A human reply return is minted by replyToCard with a stable `reply-<hash>` eventId — that prefix
@@ -249,6 +250,7 @@ const WAIT_REASON_CLASSES = {
   backoff: 'recovery',
   return: 'recovery',
   run_error: 'recovery',
+  commit_decision: 'orchestrator',
   paused: 'owner',
 };
 
@@ -345,6 +347,13 @@ function deriveWaitingRecord(card = {}, opts = {}) {
       'timer',
       wake,
     );
+  }
+
+  // A card whose audit PASSED waits for the orchestrator's commit decision (commit_card); this wait does not drive
+  // re-engagement, so the card stays in its audit column instead of returning to ready.
+  let commitDecision = objectOrEmpty(metadata.commitDecisionPending);
+  if (commitDecision.runId) {
+    return waitingRecord('commit_decision', commitDecision.at ?? null, null, 'orchestrator', 'commit_decision', wake);
   }
 
   // 5. A queued, unconsumed wake-driving return waiting to re-engage the orchestrator.
@@ -917,7 +926,7 @@ const DEFAULT_WORKFLOW_BOARD_AUTOMATION = {
   // per board to keep the parent in place.
   decompositionClosesParent: true,
   // Per-card git worktree isolation (autonomous mode). Each file-mutating card runs in its own worktree
-  // on a dedicated branch; the board commits and merges it back to base autonomously. With isolation on,
+  // on a dedicated branch; after its audit the project orchestrator commits that branch through /commit. With isolation on,
   // the file-scope blocker only reserves files for a RUNNING run, so independent cards run in parallel
   // and real overlaps surface as merge conflicts the board escalates. Opt out per board to fall back to
   // the shared-working-tree model (a finished-but-uncommitted card reserves its files until merge).
@@ -1104,7 +1113,12 @@ function textOrNull(value) {
   return text.length > 0 ? text : null;
 }
 
-function textArray(value) {
+/**
+ * The distinct non-empty texts of a value or a list of values, in order.
+ * @param {unknown} value
+ * @returns {string[]}
+ */
+export function textArray(value) {
   let source = Array.isArray(value) ? value : (value === undefined || value === null ? [] : [value]);
   let items = source
     .map(item => textOrNull(item))

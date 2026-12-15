@@ -102,6 +102,25 @@ export async function changedFiles(checkout, baseRef) {
 }
 
 /**
+ * The content a branch carries since its fork point: every file changed since `baseSha`, committed or not, with
+ * a digest of its current bytes. Unlike workingRevision it does not move when that content is committed, so a
+ * review of the same content stays valid across several commits and changes once the content does.
+ *
+ * @param {string} checkout
+ * @param {string|null} baseSha
+ * @returns {Promise<string|null>} null when the fork point cannot be resolved
+ */
+export async function workingContentRevision(checkout, baseSha) {
+  if (!baseSha) return null;
+  let base = await git(['rev-parse', '--verify', '--quiet', `${baseSha}^{commit}`], checkout, { timeout: 5000 });
+  if (!base.ok) return null;
+  let files = (await changedFiles(checkout, base.stdout.trim())).sort();
+  let digests = await Promise.all(files.map(file => fs.readFile(path.join(checkout, file))
+    .then(body => `${file}:${sha256(body)}`, () => `${file}:deleted`)));
+  return sha256(digests.join('\0')).slice(0, 12);
+}
+
+/**
  * The scope of a step: source files and the directories to scan, relative to the checkout.
  *
  * @param {string} checkout

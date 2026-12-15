@@ -449,7 +449,7 @@ describe('per-card worktree isolation (service wiring)', () => {
     await drive();
 
     assert.ok(calls.some(c => c.op === 'remove' && c.worktreePath === '/wt/rej-1'), 'the rejected worktree is removed');
-    assert.equal(calls.some(c => c.op === 'remove' && 'branch' in c), false, 'the card branch is kept');
+    assert.equal(calls.find(c => c.op === 'remove' && c.worktreePath === '/wt/rej-1').branch, 'agent-portal/rej-1', 'the removal checks the card branch it would leave behind');
     assert.equal(service.getCard('rej-1').metadata?.worktree, undefined, 'the worktree pointer is cleared');
   });
 
@@ -479,7 +479,6 @@ describe('per-card worktree isolation (service wiring)', () => {
     assert.equal(projectRepoReap.owner, projectRootReap.owner);
     assert.ok(projectRootReap.owner, 'the reaper knows this installation');
     assert.ok(projectRootReap.liveCardIds.has('other-board-card'), 'a live card of another board keeps its worktree');
-    assert.equal(calls.some(c => c.op === 'remove' && 'branch' in c), false, 'no branch is removed');
   });
 
   it('lets two same-file cards run in parallel under isolation (no file-scope block)', async () => {

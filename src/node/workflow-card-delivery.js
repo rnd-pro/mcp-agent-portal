@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import { CAP } from './server/principal.js';
 import { git } from './git-command.js';
 import { checkPassed, normalizeRecoveryFlags, normalizeWorkflowCardInput, normalizeWorkflowTransitionEvent } from '../iso/workflow-board.js';
-import { reviewedCommitMessage } from './workflow-commit-gate.js';
+import { commitAuditOf, reviewedCommitMessage } from './workflow-commit-gate.js';
 import { redeliveryFor } from './tracker-queue/redeliveries.js';
 
 /**
@@ -21,7 +21,7 @@ export function createCardDelivery(deps) {
     normalizeCardId,
     cardWorktree,
     cardBaseRepo,
-    workingRevision,
+    cardArtifactRevision,
     persistCardMetadata,
     worktreeOps,
     ensureBoard,
@@ -112,6 +112,40 @@ export function createCardDelivery(deps) {
     return sha;
   }
 
+  // The orchestrator's commit decision for a card held after its audit PASSED. `finish` ends the decision once one or
+  // more commits landed for it; `no_commit` ends it with a reason. The release tail closes the card on its next pass.
+  function recordCommitDecision(card, principal, args) {
+    let pending = card.metadata?.commitDecisionPending ?? null;
+    if (!pending) {
+      return { ok: false, error: 'no_commit_decision_pending', cardId: card.id, reason: 'the card is not waiting for a commit decision' };
+    }
+    let reason = textOrNull(args.reason);
+    let decision;
+    if (args.decision === 'finish') {
+      let commits = publicationCommits(card).filter(entry => Number(entry.at) >= Number(pending.at));
+      if (!commits.length) {
+        return {
+          ok: false,
+          error: 'no_commits_recorded',
+          cardId: card.id,
+          reason: 'no commit landed for this decision; commit through commit_review and commit_card, or record decision no_commit with a reason',
+        };
+      }
+      decision = { decision: 'committed', commits: commits.map(entry => entry.sha) };
+    } else if (args.decision === 'no_commit') {
+      if (!reason) return { ok: false, error: 'reason_required', cardId: card.id, reason: 'a no_commit decision needs a reason' };
+      decision = { decision: 'no_commit', reason };
+    } else {
+      return { ok: false, error: 'invalid_commit_decision', cardId: card.id, reason: 'decision must be finish or no_commit' };
+    }
+    let at = now();
+    persistCardMetadata(card, metadata => {
+      delete metadata.commitDecisionPending;
+      metadata.commitDecision = { ...decision, reason, runId: pending.runId, by: principal.label, at };
+    });
+    return { ok: true, idempotent: false, cardId: card.id, commitDecision: { ...decision, reason, runId: pending.runId, at } };
+  }
+
   // The explicit, guarded commit of a card's worktree. Commits the reviewed manifest on the card's own branch and
   // stops there: no merge into the target branch, and no worktree removal (workspace lifecycle cleanup owns that).
   // A card may take zero or more commits, each under its own stored /commit approval. Gated card.control; the
@@ -123,6 +157,7 @@ export function createCardDelivery(deps) {
     if (!verdict.ok) return verdict;
     let refusal = executorRefusal(card, principal);
     if (refusal) return refusal;
+    if (args.decision !== undefined && args.decision !== null) return recordCommitDecision(card, principal, args);
     let wt = cardWorktree(card);
     if (!wt) return { ok: false, error: 'no_worktree', cardId: card.id };
     let approval = card.metadata?.commitApproval ?? null;
@@ -135,12 +170,13 @@ export function createCardDelivery(deps) {
       commit = await commitEntry({ wt, approval, approvalId, sha: recoveredSha, paths: approval.paths ?? [] });
     } else {
       let repoRoot = wt.repoRoot ?? cardBaseRepo(card);
+      let revision = await cardArtifactRevision(card);
       let staleReason = await worktreeOps.verifyStoredCommitApproval({
         worktreePath: wt.path,
         approval,
         manifest: card.metadata?.commitManifest ?? null,
-        audit: card.metadata?.independentAudit ?? null,
-        revision: (await workingRevision(wt.path))?.key ?? null,
+        audit: commitAuditOf(card, getChecks(card.id), revision),
+        revision,
       });
       if (staleReason) return { ok: false, error: 'approval_stale', cardId: card.id, reason: staleReason };
       let commitRes = await worktreeOps.commitWorktree({

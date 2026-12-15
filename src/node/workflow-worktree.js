@@ -1,7 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { git } from './git-command.js';
-import { checkTargetBranch, commitCardManifest } from './workflow-commit-gate.js';
+import { changedPaths, checkTargetBranch, commitCardManifest } from './workflow-commit-gate.js';
 import { excludeInWorktree, excludeLocalArtifacts } from './workflow-worktree-excludes.js';
 
 export { isGitRepo } from './git-command.js';
@@ -425,24 +425,44 @@ export async function mergeWorktree({ repoRoot, branch, baseRef, message, approv
   return { ok: false, conflict: conflictFiles.length > 0, detail, conflictFiles };
 }
 
-// Remove a card's worktree. Its branch is kept: card branches hold the card's commits and are left for
-// a human to review or remove. Best-effort and idempotent: a missing worktree is fine. Returns { ok } —
-// a failure is logged by the caller, not thrown.
-export async function removeWorktree({ repoRoot, worktreePath }) {
-  if (worktreePath) {
-    await git(['worktree', 'remove', worktreePath, '--force'], repoRoot, { timeout: 30_000 });
-    await fs.rm(worktreePath, { recursive: true, force: true }).catch(() => {});
+// The work a removal would lose (uncommitted changes, commits not on the base), or null when there is none.
+async function heldWorkOf({ repoRoot, worktreePath, branch, baseRef }) {
+  let changes = await changedPaths(worktreePath);
+  if (!changes.ok) return { code: 'unreadable', detail: `its state could not be read: ${changes.detail || 'git status failed'}` };
+  if (changes.entries.length) return { code: 'uncommitted', detail: 'it holds uncommitted or untracked changes' };
+  if (!branch) return { code: 'unreadable', detail: 'its branch is not recorded, so its commits cannot be checked' };
+  let base = baseRef ?? await resolveBaseRef(repoRoot);
+  let ahead = await branchAheadOfBase({ repoRoot, branch, baseRef: base });
+  if (!ahead.ok) return { code: 'unreadable', detail: ahead.detail };
+  if (ahead.count > 0) return { code: 'unmerged', detail: `its branch has commits not merged into ${base}` };
+  return null;
+}
+
+/**
+ * Remove a card's worktree only when it holds no work; otherwise keep it and return where the work is. The branch
+ * is kept in every case. Best-effort and idempotent: a missing worktree is fine.
+ * @param {{ repoRoot: string, worktreePath: string|null, branch?: string|null, baseRef?: string|null }} params
+ * @returns {Promise<{ ok: boolean, removed: boolean, kept: boolean, path: string|null, branch: string|null, code?: string, detail?: string }>}
+ */
+export async function removeWorktree({ repoRoot, worktreePath, branch = null, baseRef = null }) {
+  if (worktreePath && await fs.access(worktreePath).then(() => true, () => false)) {
+    let keep = held => ({ ok: true, removed: false, kept: true, path: worktreePath, branch, ...held });
+    let held = await heldWorkOf({ repoRoot, worktreePath, branch, baseRef });
+    if (held) return keep(held);
+    let removal = await git(['worktree', 'remove', worktreePath], repoRoot, { timeout: 30_000 });
+    if (!removal.ok) return keep({ code: 'unreadable', detail: `git refused to remove it: ${(removal.stderr || removal.stdout || '').trim()}` });
   }
   await git(['worktree', 'prune'], repoRoot, { timeout: 10_000 });
-  return { ok: true };
+  return { ok: true, removed: true, kept: false, path: worktreePath || null, branch };
 }
 
 // Remove worktrees under our prefix whose card is no longer live (deleted, or terminal/done with no live
 // run). Their branches are kept. `liveCardIds` is the set of ids that may still legitimately own a worktree.
 // With `owner`, a worktree marked by another installation is never reaped, and an unmarked one only when
-// `reapUnmarked` is set.
+// `reapUnmarked` is set. A worktree that holds work is kept and reported through `onRetained`.
 export async function reapOrphanWorktrees({
   repoRoot, worktreeRoot, liveCardIds, branchPrefix = DEFAULT_BRANCH_PREFIX, owner = null, reapUnmarked = true,
+  onRetained = null,
 }) {
   let live = liveCardIds instanceof Set ? liveCardIds : new Set(liveCardIds || []);
   let prefix = `${branchPrefix}/`;
@@ -461,7 +481,11 @@ export async function reapOrphanWorktrees({
       let marked = await readWorktreeOwner(wt.path);
       if (marked ? marked !== owner : !reapUnmarked) continue;
     }
-    await removeWorktree({ repoRoot, worktreePath: wt.path });
+    let result = await removeWorktree({ repoRoot, worktreePath: wt.path, branch: wt.branch });
+    if (result.kept) {
+      onRetained?.({ cardId, ...result });
+      continue;
+    }
     removed.push({ cardId, path: wt.path, branch: wt.branch });
   }
   return removed;

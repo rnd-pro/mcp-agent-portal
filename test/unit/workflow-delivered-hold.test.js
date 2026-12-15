@@ -313,7 +313,8 @@ describe('delivered work under a named hold', () => {
 
       await drive(tasks);
 
-      assert.equal(service.getCard(id).columnId, 'done', `${publishMode}: audit PASS closes the card as delivered`);
+      assert.equal(service.getCard(id).columnId, 'quality-audit', `${publishMode}: audit PASS waits for the commit decision`);
+      assert.equal(service.getCard(id).metadata.commitDecisionPending.runId, `run-${id}`);
       assert.deepEqual(git.calls, [], `${publishMode}: the tail neither commits, merges nor removes the worktree`);
       assert.ok(service.getCard(id).metadata.worktree, `${publishMode}: uncommitted worktree is preserved`);
     }
