@@ -1910,6 +1910,13 @@ export function normalizeWorkflowRunInput(input = {}, opts = {}) {
     // A read-only stage run's checkout check (workflow-read-only-check.js): the pinned working revision,
     // the revision when it ended and whether it changed; null for other runs.
     readOnlyCheck: normalizeReadOnlyCheck(input.readOnlyCheck),
+    // The stage agent and its source (orchestrator, assigned, specialty or fallback) with the reason it was chosen.
+    roleRouting: input.roleRouting && typeof input.roleRouting === 'object' ? { ...input.roleRouting } : null,
+    // The chat that carried the run's session at delegation (chatId is backfilled later from the runtime task).
+    sessionChatId: textOrNull(input.sessionChatId ?? input.session_chat_id),
+    // The working directory the run executed in, and whether a rework resumed the previous executor session.
+    workingDir: textOrNull(input.workingDir ?? input.working_dir),
+    sessionContinuity: input.sessionContinuity && typeof input.sessionContinuity === 'object' ? { ...input.sessionContinuity } : null,
     // The models the run used against its route (Agent Pool's observed-model check): requested and
     // actual models, deviations, unauthorized models and the action taken; null before it reports.
     routeCheck: normalizeRunRouteCheck(input.routeCheck),

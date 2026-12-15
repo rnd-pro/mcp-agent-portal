@@ -75,6 +75,7 @@ import { getStateGraph } from './state-graph.js';
 import { getTeamMemoryRoot } from '../../packages/agent-pool-mcp/src/runtime/paths.js';
 import { classifyAdmissionRefusal, isHostWideRefusal } from './admission-refusal.js';
 import { isDeterministicStage, workItemRoutingArgs } from './workflow-model-routing.js';
+import { ROLE_REFUSALS, mergeRoleChoice, normalizeRoleChoice, resolveStageRole, reworkContinuity, reworkDeltaBrief } from './workflow-stage-roles.js';
 import { boardDelegationLimits, deterministicPlan, recordedSpend, rootConvergenceLimits, skipsPlanning } from './workflow-delegation.js';
 import { technicalContextSummary } from './project-graph/technical-findings.js';
 import {
@@ -2102,17 +2103,29 @@ export function createWorkflowBoardService(opts = {}) {
     ]);
   }
 
-  function chooseStageAgent(automation = {}, card = {}, args = {}) {
-    let pool = stageAgentCandidates(automation);
-    let explicit = textOrNull(args.agent ?? args.agent_slug);
-    if (explicit && (!pool.length || pool.includes(explicit))) return explicit;
-    let assigned = textOrNull(card.assignedAgent);
-    if (assigned && (!pool.length || pool.includes(assigned))) return assigned;
-    // No explicit or assigned agent: the stage's connected pool defines the candidate actions and the
-    // orchestrator picks which connected agent fits THIS card by specialty. Only ever returns a slug
-    // already in the pool; when no signal scores, fall back to the pool's first connected agent.
-    let scored = pickStageAgentFromPool(pool, card, cardFileScope(card, args), stageAgentSpecialties);
-    return scored ?? pool[0] ?? explicit ?? assigned ?? 'orchestrator';
+  function stageRoleKind(automation = {}) {
+    let action = textOrNull(automation.action);
+    return action === 'execute' || action === 'audit' ? action : null;
+  }
+
+  // The agent of a stage with its source (orchestrator choice, assigned, specialty or fallback). The
+  // orchestrator's choice is card.metadata.roleChoice; an audit never runs as the card's executor.
+  function chooseStageRole(automation = {}, card = {}, args = {}) {
+    let roleChoice;
+    try {
+      roleChoice = normalizeRoleChoice(card.metadata?.roleChoice);
+    } catch (error) {
+      return { refused: true, reason: ROLE_REFUSALS.invalidChoice, message: error.message };
+    }
+    return resolveStageRole({
+      stage: stageRoleKind(automation),
+      pool: stageAgentCandidates(automation),
+      roleChoice,
+      explicit: args.agent ?? args.agent_slug,
+      assigned: card.assignedAgent,
+      executors: textArray(card.metadata?.executedByAgents),
+      specialty: candidates => pickStageAgentFromPool(candidates, card, cardFileScope(card, args), stageAgentSpecialties),
+    });
   }
 
   function readyCardHasExecutionContract(card = {}) {
@@ -4224,6 +4237,49 @@ export function createWorkflowBoardService(opts = {}) {
     return { ok: true, drained: true, owner, admitted, rolledBack, skipped };
   }
 
+  // A stage role refusal is permanent until the orchestrator changes the card: demote the card to idle with a
+  // rework escalation that names the reason, and drop its entry in the same fenced frame. Never throws into the drain.
+  function refuseAdmissionForRole(board, card, entry, role) {
+    let principal = daemonPrincipal();
+    let ts = now();
+    let detail = `Admission of ${card.id} refused: ${role.message} (${role.reason}). Fix the orchestrator role choice on the card, then re-enqueue it.`;
+    let refused = normalizeWorkflowCardInput({
+      ...clone(card),
+      lifecycle: 'idle',
+      metadata: raiseEscalationMetadata(clone(card), { kind: 'rework', detail, options: [], runId: null, at: ts }),
+      version: card.version + 1,
+      updatedAt: ts,
+      updatedBy: principal.label,
+    }, {
+      id: card.id,
+      actor: principal.label,
+      now: ts,
+      version: card.version + 1,
+      createdAt: card.createdAt,
+      updatedAt: ts,
+    });
+    let fenced = stateGraph.commitCAS(
+      `workflowQueueEpoch/${board.id}`,
+      readQueueEpoch(board.id),
+      [
+        { op: 'set', path: `workflowCards/${card.id}`, value: refused },
+        { op: 'delete', path: `workflowQueueEntries/${entry.admissionId}` },
+      ],
+      sourceForPrincipal(principal),
+      { durable: true },
+    );
+    if (!fenced.ok) {
+      return { admissionId: entry.admissionId, reason: 'admission_cas_conflict', currentEpoch: fenced.currentEpoch };
+    }
+    return {
+      admissionId: entry.admissionId,
+      cardId: card.id,
+      result: { ok: false, error: role.message, sideEffects: [] },
+      failed: true,
+      reason: role.reason,
+    };
+  }
+
   // Admit one queue entry. (1) commitCAS-fenced admission write (D1.3, inv 36): in one durable frame
   // write the admission record carrying admissionId + set lifecycle=admitting. (2) Reserve the slot
   // by delegating with admission_id (D1.1/D1.2): agent-pool acquires the ledger slot keyed by
@@ -4324,6 +4380,9 @@ export function createWorkflowBoardService(opts = {}) {
         return { admissionId: entry.admissionId, cardId: card.id, reason: 'dependencies_unsatisfied' };
       }
     }
+    let automation = cardAutomation(board, card);
+    let role = chooseStageRole(automation, card, opts);
+    if (role.refused) return refuseAdmissionForRole(board, card, entry, role);
     let principal = daemonPrincipal();
     let admittingStartedAt = now();
     let admissionRecord = {
@@ -4374,8 +4433,7 @@ export function createWorkflowBoardService(opts = {}) {
     // grants the per-card WORK lease (durable) and creates the run; the delegate passes admission_id
     // to agent-pool, which acquires the ledger slot keyed by it (idempotent) and persists the dedup
     // record before ack. A capacity rejection surfaces as a delegate isError → run not started.
-    let automation = cardAutomation(board, card);
-    let agent = chooseStageAgent(automation, card, opts);
+    let agent = role.agent;
     let orchestrateResult;
     try {
       orchestrateResult = await orchestrateWorkItem({
@@ -4391,7 +4449,7 @@ export function createWorkflowBoardService(opts = {}) {
         approval_mode: opts.approval_mode ?? automation.approvalMode,
         resource_group: opts.resource_group ?? automation.resourceGroup,
         reason: textOrNull(opts.reason) ?? `Admission of card ${card.id}.`,
-      }, { ...context, principal });
+      }, { ...context, principal, stageRole: role });
     } catch (error) {
       // AU02: classify the thrown pre-delegate error. A TRANSIENT throw (capacity/occupancy/budget/
       // file-conflict/board-not-accepting — tagged admissionTransient) re-queues and admits when the
@@ -4664,7 +4722,7 @@ export function createWorkflowBoardService(opts = {}) {
         capacity: candidate.capacity,
         boardCapacity: candidate.boardCapacity,
         fileConflicts: candidate.fileConflicts,
-        agent: mineHardFail.agent ?? chooseStageAgent(automation, card, args),
+        agent: mineHardFail.agent ?? null,
         result: mineHardFail.result,
         drain,
         sideEffects: mineHardFail.result.sideEffects || [],
@@ -6450,8 +6508,12 @@ export function createWorkflowBoardService(opts = {}) {
       if (board.mode === 'autonomous' && !textOrNull(card.owner)
         && Array.isArray(card.acceptanceCriteria) && card.acceptanceCriteria.length) {
         let executeColumnId = byAction('execute');
-        let owner = chooseStageAgent(executeColumnId ? columnAutomation(board, executeColumnId) : {}, card, {});
-        scopedCard = { ...card, owner: owner ?? 'orchestrator' };
+        let role = chooseStageRole(executeColumnId ? columnAutomation(board, executeColumnId) : {}, card, {});
+        if (role.refused) {
+          scopeNeeded.push(card.id);
+          continue;
+        }
+        scopedCard = { ...card, owner: role.agent };
       }
       if (readyCardHasExecutionContract(scopedCard)) {
         let advance = runtimeAdvanceCardOps(
@@ -7886,6 +7948,13 @@ export function createWorkflowBoardService(opts = {}) {
     }
     let { columnId: _ignoredColumn, column_id: _ignoredColumnSnake, ...contentPatch } = patch;
     let { skillSelections: skillPatch, skill_selections: skillPatchSnake, ...fieldPatch } = contentPatch;
+    if (fieldPatch.metadata?.roleChoice !== undefined) {
+      fieldPatch.metadata = {
+        ...asObject(current.metadata),
+        ...fieldPatch.metadata,
+        roleChoice: mergeRoleChoice(current.metadata?.roleChoice, fieldPatch.metadata.roleChoice),
+      };
+    }
     let skillValue = skillPatch ?? skillPatchSnake;
     if (skillValue !== undefined) {
       fieldPatch.metadata = {
@@ -8861,6 +8930,31 @@ export function createWorkflowBoardService(opts = {}) {
     ].join('').trim();
   }
 
+  function previousExecutorRun(card, runId) {
+    return getRunsForCard(card.id)
+      .filter(item => item.id !== runId && item.roleRouting?.stage === 'execute' && (item.sessionChatId ?? item.chatId))
+      .at(-1) ?? null;
+  }
+
+  function reworkFindingsOf(card) {
+    let last = card.metadata?.escalation?.lastEscalation;
+    return last?.kind === 'rework' ? textOrNull(last.detail) : null;
+  }
+
+  // Rework resumes the previous executor session only when it is compatible; the record says why not.
+  function executorContinuity(previous, { agent, cwd, model }) {
+    let previousChat = stateGraph.getChat(previous.sessionChatId ?? previous.chatId) ?? null;
+    return reworkContinuity({
+      previous: {
+        agent: previous.roleRouting?.agent ?? previous.leaseOwner ?? null,
+        model: previous.routing?.model ?? previousChat?.model ?? null,
+        cwd: previous.workingDir ?? null,
+        sessionId: previousChat?.sessionId ?? null,
+      },
+      current: { agent, model: model ?? previousChat?.model ?? null, cwd },
+    });
+  }
+
   async function delegateWorkItem(card, run, args = {}, context = {}) {
     let pm = context.proxyManager ?? proxyManager;
     if (!pm?.requestFromChild) {
@@ -9036,11 +9130,22 @@ export function createWorkflowBoardService(opts = {}) {
       stateGraph.selectChatGoal(chatId, goalId, WORKFLOW_SOURCE);
     }
 
-    let prompt = buildWorkItemPrompt(card, {
-      ...args,
-      stage: routedStage,
-      projectSession: projectSession?.record ?? null,
-    });
+    let cwd = projectSession?.record.cwd ?? (textOrNull(args.cwd) || worktree?.path || cardWorkingDir(card));
+    let previousExecutor = routedStage === 'execute' ? previousExecutorRun(card, run.id) : null;
+    let continuity = previousExecutor
+      ? executorContinuity(previousExecutor, { agent: desiredAgent, cwd, model: route.model ?? null })
+      : null;
+    let resumed = continuity?.resume === true;
+    let prompt = resumed
+      ? reworkDeltaBrief({
+        reason: reworkFindingsOf(card),
+        changedBody: previousExecutor.inputRevision !== workRevisionOf(card) ? card.body : null,
+      })
+      : buildWorkItemPrompt(card, {
+        ...args,
+        stage: routedStage,
+        projectSession: projectSession?.record ?? null,
+      });
     // A card that waited for capacity re-sends the same prompt: the chat keeps it once.
     let lastMessage = lastConversationMessage(stateGraph.getChat(chatId)?.messages);
     if (!(lastMessage?.role === 'user' && lastMessage.text === prompt)) {
@@ -9056,7 +9161,7 @@ export function createWorkflowBoardService(opts = {}) {
       prompt,
       ...(args.timeout ? { timeout: args.timeout } : {}),
       project_id: card.projectId ?? null,
-      cwd: projectSession?.record.cwd ?? (textOrNull(args.cwd) || worktree?.path || cardWorkingDir(card)),
+      cwd,
       chat_id: chatId,
       agent_slug: desiredAgent,
       context_mode: args.context_mode === 'off' ? 'off' : 'auto',
@@ -9095,6 +9200,8 @@ export function createWorkflowBoardService(opts = {}) {
     // credential, and (b) the MCP initialize handler must resolve that secret to this slug. Until
     // that lands, MCP principals still fall back to the WS-AUTH-P least-privilege default.
     if (desiredAgent) delegateArgs.verified_slug = desiredAgent;
+    if (previousExecutor) delegateArgs.preparation_trigger = 'rework';
+    if (resumed) delegateArgs.session_id = continuity.sessionId;
     let approvalMode = textOrNull(args.approval_mode ?? card.approvalMode);
     if (approvalMode) delegateArgs.approval_mode = approvalMode;
     if (resourceGroup) delegateArgs.resource_group = resourceGroup;
@@ -9178,6 +9285,8 @@ export function createWorkflowBoardService(opts = {}) {
       technicalContext: prepared.technicalContext ?? null,
       projectOrchestrator: projectSession?.record.key ?? null,
       readOnlyCheck: taskId ? readOnlyCheck : null,
+      workingDir: cwd,
+      sessionContinuity: continuity ? { resume: continuity.resume, reason: continuity.reason } : null,
     };
   }
 
@@ -9414,7 +9523,11 @@ export function createWorkflowBoardService(opts = {}) {
       throw transientAdmissionError(`Workflow board ${board.id} is not accepting orchestration during a runtime drain.`);
     }
     let automation = cardAutomation(board, card);
-    let stageAgent = chooseStageAgent(automation, card, args);
+    let stageRole = context.stageRole ?? chooseStageRole(automation, card, args);
+    if (stageRole.refused) {
+      throw new Error(`Workflow card ${card.id} cannot start its ${stageRoleKind(automation) ?? 'stage'}: ${stageRole.message} (${stageRole.reason}).`);
+    }
+    let stageAgent = stageRole.agent;
     let effectiveArgs = {
       ...args,
       agent: stageAgent,
@@ -9493,6 +9606,7 @@ export function createWorkflowBoardService(opts = {}) {
       leaseOwner: lease.leaseOwner,
       taskIds: effectiveArgs.taskIds ?? effectiveArgs.task_ids,
       inputRevision: workRevisionOf(card),
+      roleRouting: { stage: stageAction, agent: stageRole.agent, source: stageRole.source, reason: stageRole.reason },
     }, { id: runId, now: ts, updatedAt: ts });
     stateGraph.commit([
       { op: 'set', path: `workflowRuns/${run.id}`, value: run },
@@ -9559,6 +9673,9 @@ export function createWorkflowBoardService(opts = {}) {
       technicalContext: technicalContextSummary(delegated.technicalContext) ?? run.technicalContext,
       projectOrchestrator: delegated.projectOrchestrator ?? null,
       readOnlyCheck: delegated.readOnlyCheck ?? run.readOnlyCheck,
+      sessionChatId: delegated.chatId ?? run.sessionChatId ?? null,
+      workingDir: delegated.workingDir ?? run.workingDir,
+      sessionContinuity: delegated.sessionContinuity ?? run.sessionContinuity,
     }, { id: run.id, now: ts, updatedAt: now() });
     let nextColumnId = delegated.ok && stageAction === 'orchestrate'
       ? (executionTargetColumnId(board, card.columnId) ?? card.columnId)
@@ -9571,7 +9688,7 @@ export function createWorkflowBoardService(opts = {}) {
     // (orchestrate/execute), so the autonomous release gate can verify the auditor did not also produce
     // the work. `executedBy` above is the daemon PRINCIPAL in autonomous mode (all runs delegated by the
     // daemon), which cannot distinguish agents; leaseOwner is the stage agent slug (effectiveArgs sets it
-    // to chooseStageAgent). Audit/publish stages are excluded so a legitimate reviewer is never recorded.
+    // to chooseStageRole). Audit/publish stages are excluded so a legitimate reviewer is never recorded.
     let executingAgent = WORK_PRODUCING_ACTIONS.has(stageAction) ? textOrNull(lease.leaseOwner) : null;
     let nextExecutedByAgents = executingAgent
       ? uniqueArray([...textArray(card.metadata?.executedByAgents), executingAgent])
