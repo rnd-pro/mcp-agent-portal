@@ -373,6 +373,7 @@ export async function prepareDelegateTaskCall(proxyManager, toolName, args = {},
       kind: 'context',
       reason: refusal.reason,
       message: refusal.message,
+      transient: refusal.transient === true,
       resolvedBy: 'portal',
     };
   }

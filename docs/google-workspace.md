@@ -96,6 +96,8 @@ Each consumer has a level per product: `none`, `read` or `write`. Read allows on
 
 Every run's preparation records whether the route can read the Team Memory documents it used. The check lists the agents' Docs tools and applies the scope, with no model involved.
 
+A Team Memory document export that fails transiently (HTTP 5xx, a refused connection, or no answer within 60 seconds per request) is retried twice, after 1 and 3 seconds. Only then does the run park, and the message names the transient cause. A refused export (for example HTTP 403) is not retried.
+
 ### Result documents
 
 A card's result is appended to its result document (ARCHITECTURE.md, Docs result delivery) by the queue consumer, which then needs `docs: "write"`. Only allowed documents take results:

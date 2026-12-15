@@ -106,7 +106,7 @@ import { pinReadOnlyCheckout, readOnlyStageRun, settleReadOnlyChecks } from './w
 import { routeStopDetail, runtimeRouteCheck, runtimeRouteStop, runtimeSuspension } from './workflow-run-controls.js';
 import { createOwnerControls } from './owner-controls/owner-controls.js';
 import { cardUsageShares } from '../iso/workflow-card-facts.js';
-import { auditCloseFailure, auditHolds } from './owner-controls/independent-audit.js';
+import { auditCloseFailure, auditHolds, independentAuditOf } from './owner-controls/independent-audit.js';
 import { handoffPromptBlock } from './owner-controls/handoff.js';
 import { projectTabsFor } from './project-tabs.js';
 import { lastConversationMessage } from './chat-events/chat-event.js';
@@ -7245,7 +7245,8 @@ export function createWorkflowBoardService(opts = {}) {
         let usage = run.usage == null ? runtimeTaskUsage(run, runtimeTasks) : null;
         let cost = run.cost == null ? runtimeTaskCost(run, runtimeTasks) : null;
         let chatId = run.chatId ? null : runtimeTaskChatId(run, runtimeTasks);
-        if (tokens == null && usage == null && cost == null && chatId == null) continue;
+        let stopped = run.stopped ? null : stoppedRunOf(run, runtimeTasks);
+        if (tokens == null && usage == null && cost == null && chatId == null && stopped == null) continue;
         ops.push({ op: 'set', path: `workflowRuns/${run.id}`, value: normalizeWorkflowRunInput(
           {
             ...run,
@@ -7253,6 +7254,7 @@ export function createWorkflowBoardService(opts = {}) {
             usage: usage ?? run.usage ?? null,
             cost: cost ?? run.cost ?? null,
             chatId: run.chatId ?? chatId,
+            stopped: run.stopped ?? stopped,
           },
           { id: run.id, now: currentNow, updatedAt: run.updatedAt ?? currentNow },
         ) });
@@ -7454,6 +7456,7 @@ export function createWorkflowBoardService(opts = {}) {
         let nextRun = normalizeWorkflowRunInput({
           ...run,
           status: nextStatus,
+          stopped: stoppedRunOf(run, runtimeTasks),
           completedAt: terminal ? completedAt : run.completedAt,
           tokens: runtimeTaskTokenTotal(run, runtimeTasks) ?? run.tokens ?? null,
           usage: runtimeTaskUsage(run, runtimeTasks) ?? run.usage ?? null,
@@ -9095,10 +9098,21 @@ export function createWorkflowBoardService(opts = {}) {
     ].join('').trim();
   }
 
+  // The run limit stop of a run: kept on the run once it settles, else read from its live task, or null.
+  function stoppedRunOf(run, runtimeTasks) {
+    if (run.stopped) return run.stopped;
+    for (let taskId of uniqueArray(run.taskIds)) {
+      let stop = runtimeTasks instanceof Map ? runtimeTasks.get(taskId)?.stopped : null;
+      if (stop) return stop;
+    }
+    return null;
+  }
+
   // A run the 600 s delegate timeout marked as an error finished its work when it still has a final answer.
+  // A stopped executor counts as finished too: its worktree holds the partial work and its session can resume.
   function executorRunFinished(run, runtimeTasks) {
     return run.status === 'completed'
-      || (run.status === 'error' && Boolean(textOrNull(workerFinalAnswerText(run, runtimeTasks))));
+      || (run.status === 'error' && (Boolean(textOrNull(workerFinalAnswerText(run, runtimeTasks))) || Boolean(stoppedRunOf(run, runtimeTasks))));
   }
 
   // A rework follows a finished executor run; a cut-off attempt continues through the resume preamble.
@@ -9110,13 +9124,27 @@ export function createWorkflowBoardService(opts = {}) {
     return candidates.filter(item => executorRunFinished(item, runtimeTasks)).at(-1) ?? null;
   }
 
-  // The findings a rework delta carries: the report of the newest audit run that failed, else the recorded
-  // rejection reason. A passing audit report is never a rework finding.
+  // The findings of the newest audit verdict: a board audit run or the owner's independent review. A FAIL
+  // that a later PASS followed is superseded; an independent review that requested changes is a finding.
   function reworkFindingsOf(card, runtimeTasks) {
-    let failed = getRunsForCard(card.id)
+    let verdicts = getRunsForCard(card.id)
       .filter(run => run.roleRouting?.stage === 'audit')
-      .findLast(run => auditRunVerdict(run, runtimeTasks) === 'fail');
-    if (failed) return textOrNull(workerFinalAnswerText(failed, runtimeTasks));
+      .map(run => ({
+        verdict: auditRunVerdict(run, runtimeTasks),
+        text: workerFinalAnswerText(run, runtimeTasks),
+        at: Number(run.completedAt ?? run.updatedAt ?? run.startedAt) || 0,
+      }))
+      .filter(item => item.verdict === 'fail' || item.verdict === 'pass');
+    let independent = independentAuditOf(card);
+    if (independent?.status === 'approved' || independent?.status === 'changes_requested') {
+      verdicts.push({
+        verdict: independent.status === 'approved' ? 'pass' : 'fail',
+        text: independent.findings ?? null,
+        at: Number(independent.completedAt) || 0,
+      });
+    }
+    let latest = verdicts.sort((a, b) => a.at - b.at).at(-1);
+    if (latest) return latest.verdict === 'fail' ? textOrNull(latest.text) : null;
     let audit = getChecks(card.id).audit;
     return audit?.status === 'failed' ? textOrNull(audit.reason) : null;
   }
@@ -9336,11 +9364,14 @@ export function createWorkflowBoardService(opts = {}) {
       ? executorContinuity(previousExecutor, { agent: desiredAgent, cwd, model: route.model ?? null })
       : null;
     let resumed = continuity?.resume === true;
+    let resumeTasks = resumed ? await readRuntimeTasks(context) : null;
     let prompt = resumed
       ? reworkDeltaBrief({
-        reason: reworkFindingsOf(card, await readRuntimeTasks(context)),
+        reason: reworkFindingsOf(card, resumeTasks),
         changedBody: previousExecutor.inputRevision !== workRevisionOf(card) ? card.body : null,
         changedCriteria: changedCriteriaOf(previousExecutor.acceptanceCriteria, card.acceptanceCriteria),
+        stopped: stoppedRunOf(previousExecutor, resumeTasks),
+        remaining: card.acceptanceCriteria,
       })
       : buildWorkItemPrompt(card, {
         ...args,
@@ -9532,6 +9563,10 @@ export function createWorkflowBoardService(opts = {}) {
         + 'add it to the allow list, or reject the card.';
     }
     let cause = [refusal.kind, refusal.reason].filter(Boolean).join(' ');
+    if (refusal.transient) {
+      return `The ${stage} run of ${card.id} did not start (${cause}): ${refusal.message ?? 'no message'}. `
+        + 'The failure was transient and its retries ran out. Decide: retry the card, or change the card provider or model, or reject the card.';
+    }
     return `Agent Pool refused the ${stage} route of ${card.id} (${cause}): ${refusal.message ?? 'no message'}. `
       + 'Waiting or retrying cannot start it. Decide: change the card provider or model, add a model '
       + 'authorization, enable the provider, or reject the card.';

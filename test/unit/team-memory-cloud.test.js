@@ -294,6 +294,102 @@ describe('Team Memory documents through the Google Workspace integration', () =>
     assert.equal(none.requests.length, 0);
   });
 
+  it('retries a transient Drive failure with bounded backoff, then exports the document', async () => {
+    let workspace = fakeWorkspace({
+      responses: [
+        [500, '{}'],
+        [200, 'Body'],
+      ],
+    });
+    let delays = [];
+    let text = await createWorkspaceDocReader(workspace, { sleep: async ms => { delays.push(ms); } })('doc', 'text/plain');
+    assert.equal(text, 'Body');
+    assert.equal(workspace.requests.length, 2);
+    assert.deepEqual(delays, [1000]);
+  });
+
+  it('names the transient cause once the retries are used up', async () => {
+    let workspace = fakeWorkspace({
+      responses: [
+        [500, '{}'],
+        [500, '{}'],
+        [503, '{}'],
+      ],
+    });
+    let delays = [];
+    await assert.rejects(createWorkspaceDocReader(workspace, { sleep: async ms => { delays.push(ms); } })('doc', 'text/plain'), error => {
+      assert.equal(error.code, 'unavailable');
+      assert.equal(error.transient, true);
+      assert.match(error.message, /transient error after 3 attempts: Google Drive could not export document doc \(503\)/);
+      return true;
+    });
+    assert.equal(workspace.requests.length, 3);
+    assert.deepEqual(delays, [1000, 3000]);
+  });
+
+  it('does not retry a refused export, and retries a Drive that does not answer', async () => {
+    let refused = fakeWorkspace({
+      responses: [
+        [403, JSON.stringify({ error: { message: 'Denied.' } })],
+      ],
+    });
+    await assert.rejects(createWorkspaceDocReader(refused, { sleep: async () => {} })('doc', 'text/plain'), error => {
+      assert.equal(error.transient, false);
+      assert.equal(error.message, 'Google Drive could not export document doc (403): Denied.');
+      return true;
+    });
+    assert.equal(refused.requests.length, 1);
+
+    let unreachable = {
+      permissions: { agents: { drive: 'read' } },
+      account: { getAccessToken: async () => 'token' },
+      fetch: async () => { throw new TypeError('fetch failed'); },
+    };
+    await assert.rejects(createWorkspaceDocReader(unreachable, { sleep: async () => {}, backoffMs: [0] })('doc', 'text/plain'), error => {
+      assert.equal(error.transient, true);
+      assert.equal(error.message, 'Google Drive export of document doc failed with a transient error after 2 attempts: Google Drive could not be reached for document doc: fetch failed');
+      return true;
+    });
+  });
+
+  it('treats an export that never answers, or stalls in its body, as transient once the request timeout passes', async () => {
+    let hangingUntilAborted = (url, init) => new Promise((resolve, reject) => {
+      init.signal.addEventListener('abort', () => reject(init.signal.reason));
+    });
+    let stalledBody = {
+      status: 200,
+      ok: true,
+      text: (signal) => new Promise((resolve, reject) => {
+        signal.addEventListener('abort', () => reject(signal.reason));
+      }),
+    };
+    let calls = [];
+    let never = {
+      permissions: { agents: { drive: 'read' } },
+      account: { getAccessToken: async () => 'token' },
+      fetch: async (url, init) => {
+        calls.push(init.signal);
+        return hangingUntilAborted(url, init);
+      },
+    };
+    await assert.rejects(createWorkspaceDocReader(never, { sleep: async () => {}, backoffMs: [0], timeoutMs: 20 })('doc', 'text/plain'), error => {
+      assert.equal(error.transient, true);
+      assert.equal(calls.length, 2);
+      assert.match(error.message, /after 2 attempts: Google Drive could not be reached for document doc: /);
+      return true;
+    });
+    let stalls = {
+      permissions: { agents: { drive: 'read' } },
+      account: { getAccessToken: async () => 'token' },
+      fetch: async (url, init) => ({ ...stalledBody, text: () => stalledBody.text(init.signal) }),
+    };
+    await assert.rejects(createWorkspaceDocReader(stalls, { sleep: async () => {}, backoffMs: [], timeoutMs: 20 })('doc', 'text/plain'), error => {
+      assert.equal(error.transient, true);
+      assert.match(error.message, /could not be reached for document doc/);
+      return true;
+    });
+  });
+
   it('is off without an entry point and explains a missing Google Workspace plugin', async () => {
     let services = createServiceRegistry();
     assert.equal(cloudTeamMemory({

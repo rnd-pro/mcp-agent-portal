@@ -232,4 +232,14 @@ describe('rework delta brief', () => {
     let brief = reworkDeltaBrief({ reason: 'Audit: fix the test name.', changedBody: null });
     assert.doesNotMatch(brief, /Changed instructions/);
   });
+
+  test('a run the run limit stopped says so and lists the criteria still to meet', () => {
+    let brief = reworkDeltaBrief({
+      stopped: { reason: 'ceiling', limitSeconds: 2400 },
+      remaining: ['Empty state is shown', 'Tests pass'],
+    });
+    assert.match(brief, /Stopped: the previous run ended at its run limit \(ceiling 2400 s\) before it finished\. Its worktree holds the partial work\./);
+    assert.match(brief, /Still to do, checked against the worktree:\n- Empty state is shown\n- Tests pass/);
+    assert.doesNotMatch(reworkDeltaBrief({ changedBody: null }), /Stopped/);
+  });
 });

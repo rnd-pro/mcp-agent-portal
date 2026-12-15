@@ -12,7 +12,7 @@ import { humanPrincipal } from '../../src/node/server/principal.js';
 const BOARD_ID = 'agent-workflow-default';
 const ROUTED_MODEL = 'claude-haiku-5-5';
 
-function makeLedgerProxy(delegations = [], { failDelegate = null } = {}) {
+function makeLedgerProxy(delegations = [], { failDelegate = null, runtimeTasks = null } = {}) {
   let taskSeq = 0;
   return {
     requestFromChild: async (server, _method, payload) => {
@@ -21,6 +21,9 @@ function makeLedgerProxy(delegations = [], { failDelegate = null } = {}) {
       }
       if (server !== 'agent-pool' || payload?.name === 'release_slot') {
         return { content: [{ type: 'text', text: 'ok' }] };
+      }
+      if (payload?.name === 'list_tasks' && runtimeTasks) {
+        return { content: [{ type: 'text', text: JSON.stringify({ tasks: runtimeTasks }) }] };
       }
       if (payload?.name === 'delegate_task') {
         delegations.push(payload.arguments);
@@ -171,7 +174,7 @@ describe('rework continuity, findings and timeout chat', () => {
     assert.doesNotMatch(rework.prompt, /audit one finding/);
   });
 
-  it('a passing audit report is never the rework finding', async () => {
+  it('a passing audit report is never the rework finding, and it supersedes an older FAIL', async () => {
     let delegations = [];
     let service = makeService(makeLedgerProxy(delegations));
     let board = service.ensureBoard();
@@ -180,13 +183,13 @@ describe('rework continuity, findings and timeout chat', () => {
     sg.updateChatSession(service.getCard(cardId).entityRefs.chatId, 'session-first');
     addAuditRun(cardId, { id: 'run-audit-1', startedAt: 5000, report: 'FAIL: audit one finding.' });
     addAuditRun(cardId, { id: 'run-audit-2', startedAt: 6000, report: 'All criteria are met.', verdict: 'PASS' });
-    sendToRework(service, cardId, firstRunId, { kind: 'rework', detail: 'audit one finding' });
+    sendToRework(service, cardId, firstRunId, { kind: 'rework', detail: 'Audit finding.' });
 
     service.enqueueWorkItem(board, service.getCard(cardId), {});
     await service.drainWorkflowQueue(board.id, {});
 
     let rework = delegations[1];
-    assert.match(rework.prompt, /FAIL: audit one finding\./);
+    assert.doesNotMatch(rework.prompt, /FAIL: audit one finding\./);
     assert.doesNotMatch(rework.prompt, /All criteria are met\./);
   });
 
@@ -208,6 +211,138 @@ describe('rework continuity, findings and timeout chat', () => {
     let rework = delegations[1];
     assert.equal(rework.session_id, 'session-first');
     assert.match(rework.prompt, /FAIL: the empty state is missing\./);
+  });
+
+  it('a rework resumes an executor the run limit stopped, and the delta says what remains', async () => {
+    let delegations = [];
+    let runtimeTasks = [];
+    let service = makeService(makeLedgerProxy(delegations, { runtimeTasks }));
+    let board = service.ensureBoard();
+    let cardId = makeExecuteCard(service, 'run-limit-stop', {
+      acceptanceCriteria: ['Empty state is shown', 'Tests pass'],
+    });
+    let firstRunId = await runFirstExecute(service, cardId);
+    let first = sg.get(`workflowRuns/${firstRunId}`);
+    sg.updateChatSession(first.sessionChatId, 'session-stopped');
+    runtimeTasks.push({
+      id: first.taskIds[0],
+      status: 'error',
+      stopped: { reason: 'inactivity', limitSeconds: 1200, elapsedSeconds: 1500 },
+    });
+    sendToRework(service, cardId, firstRunId, { kind: 'rework', detail: 'Run limit.' }, 'error');
+
+    service.enqueueWorkItem(board, service.getCard(cardId), {});
+    let drain = await service.drainWorkflowQueue(board.id, {});
+
+    let rework = delegations[1];
+    assert.equal(rework.session_id, 'session-stopped');
+    assert.match(rework.prompt, /Stopped: the previous run ended at its run limit \(no output for 1200 s\) before it finished\./);
+    assert.match(rework.prompt, /Still to do, checked against the worktree:\n- Empty state is shown\n- Tests pass/);
+    let reworkRun = drain.admitted.find(item => item.cardId === cardId).result.run;
+    assert.deepEqual(sg.get(`workflowRuns/${reworkRun.id}`).sessionContinuity, {
+      resume: true,
+      reason: 'compatible',
+    });
+  });
+
+  it('a rework resumes a stopped executor after its task is purged, because the run keeps the stop', async () => {
+    let delegations = [];
+    let runtimeTasks = [];
+    let service = makeService(makeLedgerProxy(delegations, { runtimeTasks }));
+    let board = service.ensureBoard();
+    let cardId = makeExecuteCard(service, 'purged-stop', { acceptanceCriteria: ['Empty state is shown'] });
+    let firstRunId = await runFirstExecute(service, cardId);
+    let first = sg.get(`workflowRuns/${firstRunId}`);
+    sg.updateChatSession(first.sessionChatId, 'session-stopped');
+    let stoppedTask = {
+      id: first.taskIds[0],
+      status: 'error',
+      stopped: { reason: 'inactivity', limitSeconds: 1200, elapsedSeconds: 1500 },
+    };
+    runtimeTasks.push(stoppedTask);
+    await service.reconcileWorkflowRuntimeTasks({ boardId: board.id }, new Map([[stoppedTask.id, stoppedTask]]));
+    assert.equal(sg.get(`workflowRuns/${firstRunId}`).status, 'error');
+    assert.deepEqual(sg.get(`workflowRuns/${firstRunId}`).stopped, {
+      reason: 'inactivity',
+      limitSeconds: 1200,
+      elapsedSeconds: 1500,
+    });
+    runtimeTasks.length = 0;
+    assert.equal(service.getCard(cardId).columnId, 'quality-audit');
+    sg.merge(`workflowCards/${cardId}`, { columnId: 'in-progress' });
+    addAuditRun(cardId, { id: 'run-audit-1', startedAt: 5000, report: 'FAIL: the empty state is missing.' });
+    sendToRework(service, cardId, firstRunId, { kind: 'rework', detail: 'Audit finding.' }, 'error');
+
+    service.enqueueWorkItem(board, service.getCard(cardId), {});
+    await service.drainWorkflowQueue(board.id, {});
+
+    let rework = delegations[1];
+    assert.equal(rework.session_id, 'session-stopped');
+    assert.match(rework.prompt, /Stopped: the previous run ended at its run limit \(no output for 1200 s\)/);
+  });
+
+  it('a stop first seen after its run is already an error is recorded on the run before the task is purged', async () => {
+    let delegations = [];
+    let runtimeTasks = [];
+    let service = makeService(makeLedgerProxy(delegations, { runtimeTasks }));
+    let board = service.ensureBoard();
+    let cardId = makeExecuteCard(service, 'terminal-stop', { acceptanceCriteria: ['Empty state is shown'] });
+    let firstRunId = await runFirstExecute(service, cardId);
+    let first = sg.get(`workflowRuns/${firstRunId}`);
+    sg.updateChatSession(first.sessionChatId, 'session-stopped');
+    sendToRework(service, cardId, firstRunId, { kind: 'rework', detail: 'Run limit.' }, 'error');
+    let stoppedTask = {
+      id: first.taskIds[0],
+      status: 'error',
+      stopped: { reason: 'inactivity', limitSeconds: 1200, elapsedSeconds: 1500 },
+    };
+    runtimeTasks.push(stoppedTask);
+    await service.reconcileWorkflowRuntimeTasks({ boardId: board.id }, new Map([[stoppedTask.id, stoppedTask]]));
+    assert.deepEqual(sg.get(`workflowRuns/${firstRunId}`).stopped, {
+      reason: 'inactivity',
+      limitSeconds: 1200,
+      elapsedSeconds: 1500,
+    });
+    runtimeTasks.length = 0;
+    sg.merge(`workflowCards/${cardId}`, { columnId: 'in-progress' });
+    addAuditRun(cardId, { id: 'run-audit-1', startedAt: 5000, report: 'FAIL: the empty state is missing.' });
+    sendToRework(service, cardId, firstRunId, { kind: 'rework', detail: 'Audit finding.' }, 'error');
+
+    service.enqueueWorkItem(board, service.getCard(cardId), {});
+    await service.drainWorkflowQueue(board.id, {});
+
+    let rework = delegations[1];
+    assert.equal(rework.session_id, 'session-stopped');
+    assert.match(rework.prompt, /Stopped: the previous run ended at its run limit \(no output for 1200 s\)/);
+  });
+
+  it('an incompatible rework of a stopped executor starts fresh and records the reason', async () => {
+    let delegations = [];
+    let runtimeTasks = [];
+    let service = makeService(makeLedgerProxy(delegations, { runtimeTasks }));
+    let board = service.ensureBoard();
+    let cardId = makeExecuteCard(service, 'stopped-incompatible', { model: 'gpt-5-mini', resourceGroup: null });
+    let firstRunId = await runFirstExecute(service, cardId);
+    let first = sg.get(`workflowRuns/${firstRunId}`);
+    sg.updateChatSession(first.sessionChatId, 'session-stopped');
+    runtimeTasks.push({
+      id: first.taskIds[0],
+      status: 'error',
+      stopped: { reason: 'ceiling', limitSeconds: 2400, elapsedSeconds: 2400 },
+    });
+    sendToRework(service, cardId, firstRunId, { kind: 'rework', detail: 'Run limit.' }, 'error');
+
+    service.enqueueWorkItem(board, service.getCard(cardId), {});
+    let drain = await service.drainWorkflowQueue(board.id, {});
+
+    let rework = delegations[1];
+    assert.equal(rework.session_id, undefined);
+    assert.match(rework.prompt, /Execute stage work item\./);
+    let reworkRun = drain.admitted.find(item => item.cardId === cardId).result.run;
+    assert.deepEqual(sg.get(`workflowRuns/${reworkRun.id}`).sessionContinuity, {
+      resume: false,
+      reason: 'different_model_family',
+    });
   });
 
   it('a rework passes the acceptance criteria that changed since the executor run', async () => {
@@ -271,5 +406,33 @@ describe('rework continuity, findings and timeout chat', () => {
       .find(item => item.cardId === cardId && item.status === 'recovery_detected');
     assert.ok(recovery, 'the board raises a recovery record for the timed-out card');
     assert.equal(recovery.chatId, chatId);
+  });
+
+  it('a rework carries the findings of a newer independent review that requested changes', async () => {
+    let delegations = [];
+    let service = makeService(makeLedgerProxy(delegations));
+    let board = service.ensureBoard();
+    let cardId = makeExecuteCard(service, 'independent-findings');
+    let firstRunId = await runFirstExecute(service, cardId);
+    sg.updateChatSession(service.getCard(cardId).entityRefs.chatId, 'session-first');
+    addAuditRun(cardId, { id: 'run-audit-1', startedAt: 5000, report: 'FAIL: the empty state is missing.' });
+    sg.merge(`workflowCards/${cardId}`, {
+      metadata: {
+        ...service.getCard(cardId).metadata,
+        independentAudit: {
+          status: 'changes_requested',
+          completedAt: 7000,
+          findings: 'Independent review: the error message is not shown.',
+        },
+      },
+    });
+    sendToRework(service, cardId, firstRunId, { kind: 'rework', detail: 'Independent review.' });
+
+    service.enqueueWorkItem(board, service.getCard(cardId), {});
+    await service.drainWorkflowQueue(board.id, {});
+
+    let rework = delegations[1];
+    assert.match(rework.prompt, /Independent review: the error message is not shown\./);
+    assert.doesNotMatch(rework.prompt, /the empty state is missing/);
   });
 });
