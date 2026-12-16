@@ -2486,6 +2486,9 @@ export function createWorkflowBoardService(opts = {}) {
   function enqueueWorkItem(board, card, opts = {}) {
     let existing = liveQueueEntryForCard(board.id, card.id);
     if (existing) return { ok: true, entry: existing, deduped: true };
+    if (cardColumnAction(board, card) === 'execute' && card.metadata?.commitDecision) {
+      return { ok: false, reason: 'commit_decision_recorded' };
+    }
     let principal = daemonPrincipal();
     let gateResult = gate('daemon.bookkeeping', principal, { boardId: board.id, cardId: card.id });
     if (!gateResult.ok) return { ok: false, reason: 'enqueue_gate_blocked', gate: gateResult };
