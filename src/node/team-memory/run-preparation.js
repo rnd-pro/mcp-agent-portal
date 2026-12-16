@@ -6,8 +6,9 @@
 // - the run context: global and stage roles, project context and focus, permissions as data, focus files,
 //   task and acceptance criteria, the skills assigned to the run (skill-assignment.js), the references of
 //   those skills and for orchestrators the catalog of the optional skills;
-// - the stage role prompt with the bodies of its own and the assigned skills, within a skill budget; project
-//   context has its own budget, so large skills never push it out.
+// - the stage role prompt with the bodies of the run's mandatory and selected skills in full, and of the role's
+//   own skills within a skill budget; references and project context have their own budgets, so large skills
+//   never push project context out.
 // Documents come from a revision-validated cache. Skills resolve from Team Memory in Google Workspace, else from
 // the local skills directory; with neither, the Agent Pool resolves them. A mandatory part that cannot be
 // resolved, and a mandatory skill the run does not receive, refuse the run (the board parks the card with the
@@ -23,6 +24,7 @@ import { assignSkills, catalogLine, parseSelectedSkills, skillName } from './ski
 import { localAgentSkills, localReferenceDocuments, localSkillBodies, localSkillCatalog, localSkillIndex, localSkillsRoot, optionalSkills, referenceDocuments, section, takeBudget, undeliveredSkillRefusal, unavailableSkillRefusal } from './skill-delivery.js';
 
 const DEFAULT_MAX_BODY_CHARS = 40_000;
+// Budget of the role's own skills and of skill references; the run's mandatory and selected skills are outside it.
 const DEFAULT_MAX_SKILL_CHARS = 40_000;
 const ORCHESTRATE_STAGES = new Set([
   'orchestrate',
@@ -258,12 +260,8 @@ export async function prepareRunContext(input) {
       } else {
         for (let name of names) {
           let document = await session.documentByPath(lookup(name));
-          if (takeBudget(skillBudget, document.text)) {
-            teamParts.push(section(`${document.path} rev ${document.revision ?? 'unknown'} (${document.link})`, document.text));
-            teamPaths.push(document.path);
-          } else {
-            bodyLinked.push(name);
-          }
+          teamParts.push(section(`${document.path} rev ${document.revision ?? 'unknown'} (${document.link})`, document.text));
+          teamPaths.push(document.path);
         }
       }
       let statusOf = name => (bodyLinked.includes(name) ? 'linked' : 'body');
@@ -300,7 +298,6 @@ export async function prepareRunContext(input) {
       let local = localSkillBodies({
         choices,
         index: localSkills,
-        budget: skillBudget,
       });
       let references = localReferenceDocuments({
         teamMemoryRoot: input.teamMemoryRoot ?? null,

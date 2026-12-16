@@ -342,9 +342,9 @@ export function createCloudTeamMemory(options) {
 
       /**
        * An agent with its assembled prompt. The prompt lists the role's own skills, then the work stage's skills, then
-       * the agent body. The body budget goes to the stage skills first, then to the role's own skills and to skills
-       * referenced from the body. A skill body that does not fit the budget is linked instead, and its name is
-       * returned in `linked`.
+       * the agent body. The stage skills (the run's mandatory and selected skills) are delivered as full bodies outside
+       * the body budget. The budget covers the role's own skills and the skills referenced from the body; a body that
+       * does not fit it is linked instead, and its name is returned in `linked`.
        * @param {string} slug
        * @param {object} [options]
        * @param {string[]} [options.stageSkills]
@@ -355,17 +355,17 @@ export function createCloudTeamMemory(options) {
         agent.skills = [...new Set([...agent.skills, ...stageSkills])];
         let linked = [];
         let bodies = new Map();
-        async function skillPart(name) {
+        async function skillPart(name, { required = false } = {}) {
           if (bodies.has(name)) return bodies.get(name);
           let document = await skillDocument(name);
           let text = document.text.trim();
-          let fits = takeBudget(budget, text);
+          let fits = required || takeBudget(budget, text);
           if (!fits) linked.push(name);
           let part = fits ? text : `Skill "${name}" is over the body budget; read the original: ${document.link}`;
           bodies.set(name, part);
           return part;
         }
-        for (let name of new Set(stageSkills)) await skillPart(name);
+        for (let name of new Set(stageSkills)) await skillPart(name, { required: true });
         let parts = [];
         for (let name of agent.skills) parts.push(await skillPart(name));
         for (let [, name] of body.matchAll(/\{\{skill:([\w][\w-]*)\}\}/g)) await skillPart(name);
