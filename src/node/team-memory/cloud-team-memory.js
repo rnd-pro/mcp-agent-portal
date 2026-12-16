@@ -341,8 +341,10 @@ export function createCloudTeamMemory(options) {
       },
 
       /**
-       * An agent with its assembled prompt. Skills of the work stage are added after the role's own skills. A skill
-       * body that does not fit the budget is linked instead, and its name is returned in `linked`.
+       * An agent with its assembled prompt. The prompt lists the role's own skills, then the work stage's skills, then
+       * the agent body. The body budget goes to the stage skills first, then to the role's own skills and to skills
+       * referenced from the body. A skill body that does not fit the budget is linked instead, and its name is
+       * returned in `linked`.
        * @param {string} slug
        * @param {object} [options]
        * @param {string[]} [options.stageSkills]
@@ -363,6 +365,7 @@ export function createCloudTeamMemory(options) {
           bodies.set(name, part);
           return part;
         }
+        for (let name of new Set(stageSkills)) await skillPart(name);
         let parts = [];
         for (let name of agent.skills) parts.push(await skillPart(name));
         for (let [, name] of body.matchAll(/\{\{skill:([\w][\w-]*)\}\}/g)) await skillPart(name);

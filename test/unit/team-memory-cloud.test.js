@@ -23,6 +23,7 @@ const ENTRY_MARKDOWN = [
   `[Open the metadata catalog](${docUrl('catalog-document-000001')})`,
   `[agents/orchestrator.md](${docUrl('agent-orchestrator-00001')})  `,
   `[agents/qa\\_engineer.md](${docUrl('agent-qa-engineer-000001')})  `,
+  `[agents/reviewer.md](${docUrl('agent-reviewer-000000001')})  `,
   `[agents/writer.md](${docUrl('agent-writer-0000000001')})`,
   `[skills/process/testing-discipline.md](${docUrl('skill-testing-000000001')})`,
   `[skills/ui/css-guide/SKILL.md](${docUrl('skill-css-guide-00000001')})`,
@@ -38,6 +39,7 @@ const DOCUMENTS = {
   'agent-orchestrator-00001': '﻿---\nname: orchestrator\ndescription: Decomposes and delegates\nrole: orchestrator\n\nresource_group: implementation\n\nskills: []\n---\n\nYou are the orchestrator.',
   'agent-qa-engineer-000001': '---\nname: qa_engineer\ndescription: Tests things\nskills: [testing-discipline]\n---\nCheck it. {{skill:css-guide}}',
   'agent-writer-0000000001': '---\nname: writer\ndescription: Writes\nrole: executor\nskills: [missing-skill]\n---\nWrite.',
+  'agent-reviewer-000000001': '---\nname: reviewer\ndescription: Reviews\nrole: executor\nskills: [testing-discipline]\n---\nReview it.',
   'skill-testing-000000001': '---\nname: testing-discipline\n---\nTest what matters.',
   'skill-css-guide-00000001': 'Use nesting.',
 };
@@ -119,6 +121,48 @@ describe('Team Memory in Google Workspace', () => {
     });
   });
 
+  it('gives a work stage skill the body budget before the role skills', async () => {
+    let reader = fakeReader();
+    let roleBudget = DOCUMENTS['skill-testing-000000001'].length;
+    let memory = createCloudTeamMemory({
+      entryPoint: ENTRY_ID,
+      readDocument: reader.read,
+    });
+    let agent = await memory.resolveAgent('reviewer', {
+      stageSkills: [
+        'css-guide',
+      ],
+      budget: {
+        left: roleBudget,
+      },
+    });
+    assert.deepEqual(agent.skills, [
+      'testing-discipline',
+      'css-guide',
+    ]);
+    assert.deepEqual(agent.linked, [
+      'testing-discipline',
+    ]);
+    assert.equal(agent.prompt, `Skill "testing-discipline" is over the body budget; read the original: ${docUrl('skill-testing-000000001')}\n\n---\n\nUse nesting.\n\n---\n\nReview it.`);
+  });
+
+  it('keeps the prompt order and gives both skills bodies when the budget is ample', async () => {
+    let memory = createCloudTeamMemory({
+      entryPoint: ENTRY_ID,
+      readDocument: fakeReader().read,
+    });
+    let agent = await memory.resolveAgent('reviewer', {
+      stageSkills: [
+        'css-guide',
+      ],
+      budget: {
+        left: Infinity,
+      },
+    });
+    assert.deepEqual(agent.linked, []);
+    assert.equal(agent.prompt, '---\nname: testing-discipline\n---\nTest what matters.\n\n---\n\nUse nesting.\n\n---\n\nReview it.');
+  });
+
   it('gives an orchestrator the catalog of the other agents and keeps its group as metadata only', async () => {
     let memory = createCloudTeamMemory({
       entryPoint: ENTRY_ID,
@@ -134,6 +178,7 @@ describe('Team Memory in Google Workspace', () => {
     assert.deepEqual(await memory.listAgents(), [
       'orchestrator',
       'qa_engineer',
+      'reviewer',
       'writer',
     ]);
   });
