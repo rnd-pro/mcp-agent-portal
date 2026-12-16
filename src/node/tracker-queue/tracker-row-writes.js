@@ -112,7 +112,7 @@ export function createRowWriter(context) {
       owner,
       sessionId: entry.sessionId ?? '',
       reason: report.reason ?? report.kind ?? 'waiting',
-    }) : '';
+    }) : (entry.answerText ?? '');
     let statusPatch = decision ? patches.waiting : wasDecision ? patches.claimed : {};
     let updated = withWrittenStatus({
       ...entry,
@@ -177,6 +177,25 @@ export function createRowWriter(context) {
   }
 
   /**
+   * The orchestrator's answer for the owner, written once per answer: the row's notification shows it. A task
+   * this worker no longer claims is left for the next poll.
+   * @param {object} entry
+   * @param {object} task
+   * @param {{ key: string, text: string }|null} answer
+   * @returns {Promise<object>} the entry with the answer recorded
+   */
+  async function reportAnswer(entry, task, answer) {
+    if (!answer || entry.answeredKey === answer.key || task.claim?.token !== entry.token) return entry;
+    let updated = {
+      ...(await acknowledge(entry, task, answer.text)),
+      answeredKey: answer.key,
+      answerText: answer.text,
+    };
+    journal.put(updated);
+    return updated;
+  }
+
+  /**
    * The task left this worker (reassigned) or was cancelled by the owner: clear the claim so the next
    * owner can take the row, leave the owner's status, and keep the entry so its result is fenced.
    * @param {object} entry
@@ -212,6 +231,7 @@ export function createRowWriter(context) {
     reportProgress,
     renewClaim,
     acknowledge,
+    reportAnswer,
     release,
   };
 }

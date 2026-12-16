@@ -1,5 +1,6 @@
 import { createMainIntake, documentIdOf } from '../orchestration/main-intake.js';
 import { daemonPrincipal } from '../server/principal.js';
+import { runReport } from './tracker-reports.js';
 
 /** @typedef {import('./tracker-rows.js').TrackerTask} TrackerTask */
 
@@ -58,6 +59,17 @@ function acceptanceLines(value) {
 function orchestrateColumnId(board) {
   return board.columns?.find(column => column.automation?.action === 'orchestrate'
     && column.automation?.trigger === 'on_enter')?.id;
+}
+
+/**
+ * The owner answer is folded into the finish message: a note written before it would be overwritten in the same poll.
+ * @param {object} card
+ * @param {string|null} failureNotice
+ * @returns {{notification?: string}}
+ */
+function finishNotification(card, failureNotice) {
+  let notes = [failureNotice, card.metadata?.ownerAnswer?.text ?? null].filter(Boolean);
+  return notes.length ? { notification: notes.join(' ') } : {};
 }
 
 function commitOutput(card) {
@@ -194,6 +206,17 @@ export function createBoardDispatcher(options) {
     return 'running';
   }
 
+  /**
+   * The orchestrator's answer for the owner rides on a running or waiting report; the queue writes it to the row.
+   * @param {object} card
+   * @param {string|object} report
+   * @returns {string|object}
+   */
+  function withOwnerAnswer(card, report) {
+    let answer = card.metadata?.ownerAnswer ?? null;
+    return answer ? { ...runReport(report), answer: { key: answer.key, text: answer.text } } : report;
+  }
+
   // The card content a row states, for a new input revision.
   function cardContent(task) {
     let { priority, acceptanceCriteria } = rowCardFields(task);
@@ -300,7 +323,7 @@ export function createBoardDispatcher(options) {
       if (!card) return 'unknown';
       let board = service.ensureBoard(card.boardId);
       let column = board.columns?.find(item => item.id === card.columnId);
-      if (column?.automation?.action !== 'close') return progressReport(card, column);
+      if (column?.automation?.action !== 'close') return withOwnerAnswer(card, progressReport(card, column));
       let closeKinds = new Map(board.columns
         .filter(item => item.automation?.action === 'close')
         .map(item => [item.id, item.automation.closeKind]));
@@ -311,6 +334,9 @@ export function createBoardDispatcher(options) {
       let failed = column.automation.closeKind === 'rejected' || Boolean(rejectedChild);
       let detail = card.metadata?.escalation?.lastEscalation?.detail;
       let published = commitOutput(card);
+      let failureNotice = failed && (detail || rejectedChild)
+        ? `Failed: ${detail ?? `delegated card ${rejectedChild.id} was rejected`}`
+        : null;
       // The answer stays in the Portal chat of the card's last completed execution (P6).
       let answerChatId = service.getRunsForCard(card.id)
         .filter(run => run.status === 'completed' && run.routing?.stage === 'execute' && run.chatId)
@@ -319,9 +345,7 @@ export function createBoardDispatcher(options) {
         state: failed ? 'failed' : 'done',
         revision: card.metadata?.tracker?.revision ?? null,
         output: `Board ${board.id}, card ${card.id} (${column.title ?? column.id})${published}${answerChatId ? `; answer in chat ${answerChatId}` : ''}`,
-        ...(failed && (detail || rejectedChild) ? {
-          notification: `Failed: ${detail ?? `delegated card ${rejectedChild.id} was rejected`}`,
-        } : {}),
+        ...finishNotification(card, failureNotice),
       };
     },
   };

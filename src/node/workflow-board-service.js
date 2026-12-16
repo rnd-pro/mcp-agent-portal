@@ -7298,6 +7298,49 @@ export function createWorkflowBoardService(opts = {}) {
     return { ok: true, cardId: card.id, comment, resolved: resolve, returnEventId: returnEvent.eventId };
   }
 
+  /**
+   * The orchestrator's short answer for the owner of a card's task. It is kept on the card, and the tracker
+   * queue writes it to the row's notification. It changes neither the status nor the claim.
+   * @param {object} args
+   * @param {string} args.cardId
+   * @param {string} args.body
+   * @param {object} [context] the caller's principal (its label and capabilities) for the card.control gate
+   * @returns {{ ok: true, cardId: string, answer: object }|{ ok: false, error: string }|{ ok: false, status: string, failures: object[] }}
+   */
+  function answerOwner(args = {}, context = {}) {
+    let principal = resolvePrincipal(context);
+    let cardId = normalizeCardId(args);
+    let verdict = gate(isDaemonPrincipal(principal) ? 'daemon.bookkeeping' : 'card.control', principal, { cardId });
+    if (!verdict.ok) return verdict;
+    if (!stateGraph.get(`workflowCards/${cardId}`)) return { ok: false, error: 'card_not_found' };
+    let text = textOrNull(args.body);
+    if (!text) return { ok: false, error: 'empty_answer' };
+    let card = getCard(cardId);
+    let ts = now();
+    let answer = {
+      key: nextId(makeId, 'answer'),
+      text,
+      at: ts,
+      by: principal.label,
+    };
+    let nextCard = normalizeWorkflowCardInput({
+      ...card,
+      metadata: { ...asObject(card.metadata), ownerAnswer: answer },
+      version: card.version + 1,
+      updatedAt: ts,
+      updatedBy: principal.label,
+    }, {
+      id: card.id,
+      actor: principal.label,
+      now: ts,
+      version: card.version + 1,
+      createdAt: card.createdAt,
+      updatedAt: ts,
+    });
+    stateGraph.commit([{ op: 'set', path: `workflowCards/${card.id}`, value: nextCard }], sourceForPrincipal(principal));
+    return { ok: true, cardId: card.id, answer };
+  }
+
   async function reconcileWorkflowRuntimeTasks(filter = {}, runtimeTasks = readStateGraphRuntimeTasks(), { drive = false } = {}) {
     // Schedule/projection-driven board self-reconciliation: the board's own automation
     // commits these runtime transitions, so the committing identity is the daemon.
@@ -7560,18 +7603,6 @@ export function createWorkflowBoardService(opts = {}) {
         let terminal = TERMINAL_RUN_STATUSES.has(nextStatus);
         let decompositionCloseColumnId = terminal ? decompositionCloseColumnIdForParent(board, latestCard) : null;
         let settledByDecomposition = Boolean(decompositionCloseColumnId);
-        // Revision fence: the task input changed while this run worked on an older revision. Its result
-        // must not advance, close, escalate or report the card; the card returns to orchestrate to replan
-        // against the current revision.
-        let runRevision = run.inputRevision ?? null;
-        let cardRevision = workRevisionOf(latestCard);
-        let fencedRevision = terminal && !settledByDecomposition && runRevision !== null && cardRevision !== null
-          && runRevision !== cardRevision
-          ? {
-            runRevision,
-            cardRevision,
-          }
-          : null;
         // A run whose task(s) ended lost/stale (heartbeat timeout, or a worker orphaned by a backend
         // restart) is a RESUMABLE interruption surfacing as `error`, not a genuine failure: re-queue it
         // for the orchestrator to resume from prior work rather than push it to audit as failed.
@@ -7584,14 +7615,17 @@ export function createWorkflowBoardService(opts = {}) {
         let resumeExhausted = resumeCount >= DEFAULT_AUDIT_REWORK_LIMIT;
         // Agent Pool stopped the run on an unauthorized model: no resume, rework or retry runs it again;
         // the card waits for a person's decision.
-        let routeStop = terminal && !settledByDecomposition && !fencedRevision ? runtimeRouteStop(run, runtimeTasks) : null;
-        let resumableInterruption = !settledByDecomposition && !fencedRevision && !routeStop
+        let routeStop = terminal && !settledByDecomposition ? runtimeRouteStop(run, runtimeTasks) : null;
+        let resumableInterruption = !settledByDecomposition && !routeStop
           && nextStatus === 'error'
           && (watchdogLost || runInterruptionResumable(run, runtimeTasks))
           && !resumeExhausted;
+        // An input revision the run predates has not been delivered to the orchestrator yet: the run's result
+        // is kept and the orchestrator decides first, at this stage boundary, before any further stage starts.
+        let revisionHold = terminal && !settledByDecomposition && !resumableInterruption && undeliveredRevisionOf(latestCard, run);
         // A terminal-FAILURE upstream (error|failed|cancelled) triggers downstream edge resolution — but a
         // resumable interruption has not failed, so it must NOT fan out failure to its dependents.
-        if (['error', 'failed', 'cancelled'].includes(nextStatus) && !resumableInterruption && !settledByDecomposition && !fencedRevision) {
+        if (['error', 'failed', 'cancelled'].includes(nextStatus) && !resumableInterruption && !settledByDecomposition) {
           failedUpstreamIds.add(card.id);
         }
         let completedAt = terminal ? workflowRunCompletedAt(run, runtimeTasks, currentNow) : null;
@@ -7629,11 +7663,11 @@ export function createWorkflowBoardService(opts = {}) {
         let orchestrateColumnId = columnIdByAction(board, 'orchestrate') ?? 'ready';
         let nextColumnId = settledByDecomposition
           ? decompositionCloseColumnId
-          : resumableInterruption || fencedRevision ? orchestrateColumnId : runtimeColumnForCard(board, latestCard, nextStatus);
+          : resumableInterruption || revisionHold ? orchestrateColumnId : runtimeColumnForCard(board, latestCard, nextStatus);
         // Per-column autonomy gate: when the source column's autoAdvance is off, a cleanly-completed run
         // does NOT auto-advance to audit — the card stays put for a human, marked awaitingHuman so the UI
         // can surface it. A failure/interruption still routes (for recovery), so the gate is happy-path only.
-        let heldForHuman = terminal && nextStatus === 'completed' && !resumableInterruption && !settledByDecomposition && !fencedRevision
+        let heldForHuman = terminal && nextStatus === 'completed' && !resumableInterruption && !settledByDecomposition && !revisionHold
           && nextColumnId !== latestCard.columnId && !columnAutoAdvances(board, latestCard.columnId);
         if (heldForHuman) {
           latestCard = markAwaitingHuman(latestCard, board, latestCard.columnId, currentNow);
@@ -7652,7 +7686,7 @@ export function createWorkflowBoardService(opts = {}) {
             flags.delete('needs_audit');
             flags.delete('needs_resume');
             flags.delete('recovering');
-          } else if (fencedRevision) {
+          } else if (revisionHold) {
             flags.delete('needs_audit');
             flags.delete('needs_resume');
             flags.delete('recovering');
@@ -7681,7 +7715,7 @@ export function createWorkflowBoardService(opts = {}) {
         let nextFlags = [...flags].filter(flag => normalizeRecoveryFlags([flag]).length > 0);
         // A resumable interruption is not an escalation episode (no human decision / rework needed) and
         // does not mint a `failed` return — it is simply re-queued for resume.
-        let escalationDelta = terminal && !resumableInterruption && !settledByDecomposition && !fencedRevision && !routeStop
+        let escalationDelta = terminal && !resumableInterruption && !settledByDecomposition && !routeStop && !revisionHold
           ? computeTerminalEscalation(board, latestCard, run, nextStatus, runtimeTasks, currentNow)
           : null;
         let nextMetadata = escalationDelta ? escalationDelta.metadata : latestCard.metadata;
@@ -7689,17 +7723,13 @@ export function createWorkflowBoardService(opts = {}) {
         // human question or escalation) has not done the work. The card goes to the execute stage with
         // the plan, and an executor role runs it there; the card is not complete, so no return is minted.
         // A rework turn that clears an open escalation is such a plan too: it re-executes, not re-audits.
-        let handoffColumnId = terminal && nextStatus === 'completed' && !resumableInterruption && !settledByDecomposition && !fencedRevision
+        let handoffColumnId = terminal && nextStatus === 'completed' && !resumableInterruption && !settledByDecomposition && !revisionHold
           && escalationDelta?.status !== 'raised' && !runRequestsReject(run, runtimeTasks) && !runRequestsHumanDecision(run, runtimeTasks)
           ? orchestratorHandoffColumnId(board, run)
           : null;
         // A completed turn that reports a blocked result holds its card in place: the escalation names the wait.
         if (terminal && nextStatus === 'completed' && escalationDelta?.status === 'raised') {
           nextColumnId = latestCard.columnId;
-        }
-        if (fencedRevision) {
-          nextMetadata = { ...asObject(nextMetadata) };
-          delete nextMetadata.plan;
         }
         if (handoffColumnId) {
           nextColumnId = handoffColumnId;
@@ -7722,9 +7752,12 @@ export function createWorkflowBoardService(opts = {}) {
         // card's report to ITS OWN parent (routeReturnToParent) — muting it would sever the upward
         // transport for every mid-tree node and hide a failed branch from the grandparent's join. A
         // bare self-terminal return never wakes the card itself, so this cannot reopen the settled card.
-        let mintedReturn = fencedRevision ? null : terminal && !resumableInterruption && !handoffColumnId
+        let staleRevisionDetail = run.inputRevision != null && workRevisionOf(latestCard) !== run.inputRevision
+          ? `This run worked on input revision ${run.inputRevision}; the task is now at revision ${workRevisionOf(latestCard)}. The result stands, needs rework, or is replanned: decide.`
+          : null;
+        let mintedReturn = terminal && !resumableInterruption && !handoffColumnId
           ? normalizeWorkflowReturnEvent(
-            { kind: nextStatus === 'completed' ? 'completed' : 'failed', detail: escalationDelta?.detail ?? null },
+            { kind: nextStatus === 'completed' ? 'completed' : 'failed', detail: [escalationDelta?.detail, staleRevisionDetail].filter(Boolean).join(' ') || null },
             // A per-run-distinct eventId so routeReturnToParent's derived `routed-<sha(eventId:owner)>` id
             // differs across sibling terminal completions under the same parent — otherwise every sibling's
             // routed copy would coalesce onto a single id and only the first ever reaches the orchestrator.
@@ -7748,7 +7781,7 @@ export function createWorkflowBoardService(opts = {}) {
         // Orchestrator reject DECISION: a completed run that emitted `WORKFLOW_RESULT: rejected` retires
         // the card to the reject terminal with a resolution status instead of advancing it. The decision
         // is final — clear any escalation episode and the needs_audit flag (nothing left to re-route).
-        let rejectReason = terminal && nextStatus === 'completed' && !settledByDecomposition && !handoffColumnId && !fencedRevision
+        let rejectReason = terminal && nextStatus === 'completed' && !settledByDecomposition && !handoffColumnId && !revisionHold
           ? runRequestsReject(run, runtimeTasks)
           : null;
         if (rejectReason) {
@@ -7765,7 +7798,7 @@ export function createWorkflowBoardService(opts = {}) {
         // Orchestrator human-decision ASK: a completed run that emitted `WORKFLOW_RESULT: needs_human`
         // raises a `needs_human` escalation (with its question + button options) and stays put — the
         // parking driver relocates it to the decision lane next pass. Mutually exclusive with reject.
-        let humanAsk = !rejectReason && terminal && nextStatus === 'completed' && !settledByDecomposition && !fencedRevision
+        let humanAsk = !rejectReason && terminal && nextStatus === 'completed' && !settledByDecomposition && !revisionHold
           ? runRequestsHumanDecision(run, runtimeTasks)
           : null;
         if (humanAsk) {
@@ -7876,9 +7909,7 @@ export function createWorkflowBoardService(opts = {}) {
           mode: 'auto',
           reason: settledByDecomposition
             ? `Workflow run ${run.id} settled by completed decomposition after runtime task status ${nextStatus}.`
-            : fencedRevision
-              ? `Workflow run ${run.id} ended (${nextStatus}) for input revision ${runRevision}; the task is at revision ${cardRevision}, so the result is fenced and the card is replanned.`
-              : readOnlyResult?.changed
+            : readOnlyResult?.changed
                 ? `Workflow run ${run.id} of a read-only stage changed its checkout (${run.readOnlyCheck.before} -> ${readOnlyResult.after ?? 'unknown'}), so it failed.`
                 : `Workflow run ${run.id} reconciled from runtime task status ${nextStatus}.`,
           status: 'accepted',
@@ -7888,7 +7919,6 @@ export function createWorkflowBoardService(opts = {}) {
             taskIds: uniqueArray(run.taskIds),
             status: nextStatus,
             ...(settledByDecomposition ? { settledBy: 'decomposition' } : {}),
-            ...(fencedRevision ? { fenced: fencedRevision } : {}),
             ...(readOnlyResult?.changed ? {
               readOnlyChanged: {
                 before: run.readOnlyCheck.before,
@@ -9100,7 +9130,9 @@ export function createWorkflowBoardService(opts = {}) {
     // re-engaged orchestrator can act on the actual intermediate evidence, not a summary. Filtered to the
     // wake-driving set (actionable + unconsumed + intermediate-or-routed), matching hasQueuedActionableReturn.
     let queuedReturns = Array.isArray(card.metadata?.returns)
-      ? card.metadata.returns.filter(item => isWakeDrivingReturn(item))
+      ? card.metadata.returns.filter(item => (isRevisionReturn(item)
+        ? args.stage === 'orchestrate' && isRevisionBriefReturn(item)
+        : isWakeDrivingReturn(item)))
       : [];
     let summarizeReturnPayload = (payload) => {
       if (!payload || typeof payload !== 'object') return '';
@@ -10061,6 +10093,7 @@ export function createWorkflowBoardService(opts = {}) {
     // audit record, a pause blocker) is kept rather than written back from the read taken before it. Every
     // path below, the admission refusal included, writes this rebased card.
     card = getCard(card.id);
+    if (delegated.ok && run.roleRouting?.stage === 'orchestrate') consumeDeliveredRevisionWake(card, run.inputRevision);
     let refusal = delegationFailed ? classifyAdmissionRefusal(delegated.sideEffects?.[0], now()) : null;
     if (refusal) return waitForAdmission(board, card, run, delegated, refusal, effectiveArgs, principal);
     // A refused route (a disabled provider, the tier guard, an unknown model) cannot start by waiting or
@@ -10317,6 +10350,38 @@ export function createWorkflowBoardService(opts = {}) {
   // Stages whose work belongs to one task input revision: a new revision sends an idle card there back
   // to orchestrate, so it is replanned against the changed requirements.
   const REVISION_REPLAN_ACTIONS = new Set(['execute', 'audit', 'publish', 'close', 'await_human']);
+  // An input-revision wake and the completion of a run that ended on an older revision: returns that belong to
+  // the orchestrate brief of the turn that consumes them, and to no other stage's prompt.
+  function isRevisionReturn(item) {
+    if (item?.kind === 'discovered') return Number.isInteger(item.payload?.revision);
+    return item?.kind === 'completed' && typeof item.detail === 'string' && item.detail.includes('input revision');
+  }
+
+  function isRevisionBriefReturn(item) {
+    return !item.consumedAt;
+  }
+
+  // The orchestrator run that starts on a revision has received every revision wake up to its own and the stale
+  // completions it was briefed on: those are delivered, so the escalation driver does not wake it again for them.
+  function consumeDeliveredRevisionWake(card, revision) {
+    if (revision == null) return;
+    persistCardMetadata(card, metadata => {
+      metadata.returns = (metadata.returns ?? []).map(item => (isRevisionReturn(item) && !item.consumedAt
+        && (item.kind === 'completed' || item.payload.revision <= revision)
+        ? { ...item, consumedAt: now() }
+        : item));
+    });
+  }
+
+  // The input revision a run predates and that has not reached the orchestrator yet: the wake return of that
+  // revision is still unconsumed. Its run's result is held for the orchestrator's decision.
+  function undeliveredRevisionOf(card, run) {
+    let current = workRevisionOf(card);
+    let predates = run.inputRevision ?? null;
+    if (current === null || predates === null || predates >= current) return false;
+    return (card.metadata?.returns ?? []).some(item => item.kind === 'discovered'
+      && item.payload?.revision === current && !item.consumedAt);
+  }
   // Card content a tracker revision carries (argument -> card field).
   const REVISION_CONTENT_FIELDS = {
     title: 'title',
@@ -10327,9 +10392,10 @@ export function createWorkflowBoardService(opts = {}) {
 
   /**
    * A changed tracker task input. The card takes the new content and revision. When the change affects
-   * the work, an idle card past planning (or closed) returns to orchestrate, a running stage is stopped
-   * and replanned (fenced when it settles if the stop is not confirmed), and audit sign-offs, the plan and an open question of the
-   * older revision no longer count. A change that does not affect the work (a priority) only updates.
+   * the work, an idle card past planning (or closed) returns to orchestrate, and audit sign-offs, the plan and
+   * an open question of the older revision no longer count. A running stage keeps running; the card gets a
+   * wake return with the revision, the changed fields and the new text, and the orchestrator decides. A change
+   * that does not affect the work (a priority) only updates.
    * @param {object} args
    * @param {string} args.cardId
    * @param {number} args.revision
@@ -10359,23 +10425,12 @@ export function createWorkflowBoardService(opts = {}) {
     let action = textOrNull(board.columns.find(column => column.id === card.columnId)?.automation?.action);
     let orchestrateId = columnIdByAction(board, 'orchestrate');
     let affectsWork = args.affectsWork !== false;
-    // A running stage of the older revision is obsolete: it is stopped now instead of finishing work
-    // that will not be used. When the stop is not confirmed the run keeps going and its result is fenced.
-    let stopped = false;
-    if (running && affectsWork && orchestrateId && REVISION_REPLAN_ACTIONS.has(action) && action !== 'close') {
-      let stop = await controlWorkItem({
-        cardId,
-        action: 'stop',
-        reason: `Task input revision ${revision} made the running stage obsolete.`,
-      }, context);
-      stopped = stop.ok !== false && !stop.sideEffects.some(effect => effect.status === 'failed');
-      card = getCard(cardId);
-      running = getRunsForCard(card.id).some(run => RUNNING_RUN_STATUSES.has(run.status));
-    }
     let ts = now();
     // A closed card always reopens: its result belongs to the older revision, even when a run still ends.
     let replan = Boolean(affectsWork && orchestrateId
       && (action === 'close' || (!running && REVISION_REPLAN_ACTIONS.has(action))));
+    // A running stage keeps running: the orchestrator decides what the change does to it.
+    let wake = affectsWork && running;
     let content = Object.fromEntries(Object.entries(REVISION_CONTENT_FIELDS)
       .filter(([argument]) => args[argument] !== undefined && args[argument] !== null)
       .map(([argument, field]) => [
@@ -10391,6 +10446,29 @@ export function createWorkflowBoardService(opts = {}) {
         fingerprint: textOrNull(args.fingerprint) ?? tracker.fingerprint ?? null,
       },
     };
+    if (wake) {
+      metadata.ownerAnswer = {
+        key: `receipt-${revision}`,
+        text: `Input revision ${revision} received; the orchestrator answers when the running stage ends.`,
+        at: ts,
+        by: principal.label,
+      };
+      let changedFields = textArray(args.changed).join(', ') || 'input';
+      let newText = Object.entries(content)
+        .map(([field, value]) => `${field}: ${[value].flat().join('; ')}`)
+        .join(' | ');
+      let wakeReturn = normalizeWorkflowReturnEvent({
+        kind: 'discovered',
+        detail: `Task input revision ${revision} changed ${changedFields} while the stage runs; the stage keeps running. New text: ${newText}. A question asked in the Input Context is answered on the row with answer_owner. Then decide: let the stage finish and fold the change in later, or stop it with control stop and replan.`,
+        payload: { revision, changed: textArray(args.changed), ...content },
+      }, {
+        now: ts,
+        correlationId: card.id,
+        raisedBy: principal.label,
+        eventId: `input-revision-${crypto.createHash('sha256').update(`${card.id}:${revision}`).digest('hex').slice(0, 24)}`,
+      });
+      metadata.returns = coalesceReturnEvents(metadata.returns, wakeReturn);
+    }
     if (replan) {
       for (let key of ['plan', 'escalation', 'awaitingHuman', 'resolution', 'commitDecision', 'commitDecisionPending']) delete metadata[key];
     }
@@ -10434,7 +10512,7 @@ export function createWorkflowBoardService(opts = {}) {
         revision,
         previousRevision: tracker.revision ?? null,
         changed: textArray(args.changed),
-        outcome: stopped && replan ? 'stop_replan' : replan ? 'replan' : running && affectsWork ? 'fence_running' : 'updated',
+        outcome: replan ? 'replan' : wake ? 'kept_running' : 'updated',
         clearedChecks: staleChecks,
       }],
     }, { id: eventId, now: ts });
@@ -11966,6 +12044,7 @@ export function createWorkflowBoardService(opts = {}) {
     addCardComment,
     listCardComments,
     replyToCard,
+    answerOwner,
     parseRunEscalation,
     importWorkflowWorkItems,
     exportWorkflowWorkItem,

@@ -174,13 +174,18 @@ describe('4G acceptance trace (isolated)', () => {
     step('callback, Project Graph', `plan accepted, execute run ${run.id} with orient at ${run.technicalContext.revision} (${run.technicalContext.commands.join('; ')})`);
   });
 
-  it('edit in flight and duplicate delivery: one revision, the obsolete stage stopped, a redelivery ignored', async () => {
+  it('edit in flight and duplicate delivery: one revision, the running stage kept until the orchestrator stops it, a redelivery ignored', async () => {
     let execute = h.runOf('tracker-t-1');
     h.editRow('T-1', { description: 'Monthly and yearly prices.', acceptance: 'Monthly and yearly prices are shown' });
     let applied = await h.settle();
     assert.deepEqual(applied.events.map(event => `${event.kind}@${event.revision}`), ['requirement_change@2']);
-    assert.ok(execute.taskIds.every(taskId => stops.includes(taskId)), 'the stage of revision 1 is stopped in Agent Pool');
-    assert.equal(h.sg.get(`workflowRuns/${execute.id}`).status, 'stopped');
+    assert.equal(h.sg.get(`workflowRuns/${execute.id}`).status, 'running', 'the board keeps the running stage');
+    assert.deepEqual(execute.taskIds.filter(taskId => stops.includes(taskId)), [], 'the board stops no task');
+    await h.finish('tracker-t-1', 'Wrote one page.');
+    assert.equal(h.sg.get(`workflowRuns/${execute.id}`).status, 'completed');
+    assert.equal(open('tracker-t-1').columnId, 'ready', 'the stale result is held and the card waits for the orchestrator');
+    h.service.updateWorkflowBoard({ patch: { automation: { recovery: 'auto', returnWake: 'auto' } }, actor: 'test', reason: 'The orchestrator is woken by returns.' });
+    await h.service.reconcileWorkflowEscalations({ boardId: h.board.id });
     let card = open('tracker-t-1');
     let event = {
       kind: 'requirement_change',
@@ -192,7 +197,7 @@ describe('4G acceptance trace (isolated)', () => {
     await h.dispatcher.applyEvent('tracker-t-1', { taskId: 'T-1', rowKey: '1', title: card.title, status: 'In progress', fields: h.row('T-1') }, event);
     assert.equal(h.records('input_revision', 'tracker-t-1').length, 1, 'the redelivered event is applied once');
     assert.equal((await h.poll()).events.length, 0);
-    step('edit in flight, duplicate delivery', `revision 2 acknowledged ("${h.row('T-1').notification}"), execute ${execute.id} stopped, redelivery applied 0 times`);
+    step('edit in flight, duplicate delivery', `revision 2 acknowledged ("${h.row('T-1').notification}"), execute ${execute.id} kept running, the board stopped no task, its stale result is held for the orchestrator, redelivery applied 0 times`);
   });
 
   it('pause and resume through the tracker status', async () => {
@@ -223,7 +228,6 @@ describe('4G acceptance trace (isolated)', () => {
 
   it('context refresh: the replanning turn starts from the checkpoint with the current revision', async () => {
     let replan = h.runOf('tracker-t-1');
-    assert.equal(replan.routing.stage, 'orchestrate');
     assert.equal(replan.inputRevision, 2);
     let site = h.service.orchestration.checkpoints.get(projectOrchestratorKey({ projectId: 'site' }));
     let block = checkpointPromptBlock(site, { allowanceTokens: 10_000, card: id => h.sg.get(`workflowCards/${id}`) });
@@ -249,7 +253,7 @@ describe('4G acceptance trace (isolated)', () => {
       },
     }));
     quotaWindow.rejected = true;
-    await h.finish('tracker-t-1', 'Plan: monthly and yearly prices in src/prices.js.');
+    await h.finish('tracker-t-1', 'Monthly and yearly prices in src/prices.js.');
     let calls = h.pool.calls.length;
     await h.service.drainWorkflowQueue(h.board.id, {});
     let waiting = h.service.cardWaiting('tracker-t-1');

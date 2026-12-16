@@ -74,6 +74,12 @@ const ACTIONS = {
     required: ['cardId'],
     mutates: true,
   },
+  answer_owner: {
+    method: 'answerOwner',
+    description: 'The orchestrator writes a short answer for the owner of the card task (for example to a question in the Input Context). The tracker row shows it in its notification. Changes neither the card status nor the claim.',
+    required: ['cardId', 'body'],
+    mutates: true,
+  },
   update_board: {
     method: 'updateWorkflowBoard',
     description: 'Patch board-level automation mode and defaults such as pickup, recovery, stop policy, fallback agents, and global parallel limit. Optional automation.rootConvergence ({depth,fanout,runCount}) overrides the per-root re-decomposition convergence cap; UNLIKE the optional cost budget it is always-on (the DEFAULT_ROOT_MAX_* limits apply even unconfigured) and independent of automation.budget, so a runaway re-decompose loop always converges. The cap is enforced at candidate admission: when any dimension is breached the root is routed to a terminal through the existing path — parked in the needs-decision lane (reject-terminal fallback when no decision lane exists) with a reason naming the breached dimension(s) and rootCardId — never silently stalled or looped. Pass autonomyLevel (1..5 or "manual") to instead cascade that level\'s preset to columns (per-stage autoAdvance/mode + board publishMode) via the autonomy slider; routing to applyAutonomyLevel, which still requires DEFINE/CONTROL.',
@@ -489,7 +495,7 @@ export const WORKFLOW_BOARD_TOOLS = [
         cardId: { type: 'string', description: 'Workflow card/work-item ID.' },
         parentCardId: { type: 'string', description: 'Parent workflow card ID for child cards.' },
         title: { type: 'string', description: 'Work-item title for create_item.' },
-        body: { type: 'string', description: 'Optional work-item body for create_item, or reply text for action=reply.' },
+        body: { type: 'string', description: 'Optional work-item body for create_item, reply text for action=reply, or the owner answer for action=answer_owner.' },
         optionId: { type: 'string', description: 'Optional selected decision option for action=reply.' },
         resolve: { type: 'boolean', description: 'For action=reply, clear the live decision/escalation episode. Defaults to true when one is live.' },
         childItems: {
@@ -879,6 +885,9 @@ function serviceArgsForAction(action, args = {}) {
       resolve: args.resolve,
     });
   }
+  if (action === 'answer_owner') {
+    return cleanUndefined({ ...common, body: args.body });
+  }
   if (action === 'decompose') {
     return cleanUndefined({
       ...common,
@@ -1092,7 +1101,7 @@ function nextForAction(action, args = {}, result = {}) {
       call: statusRefreshCall(),
     };
   }
-  if (action === 'orchestrate' || action === 'control' || action === 'control_board' || action === 'update_item' || action === 'reply' || action === 'update_board' || action === 'update_column' || action === 'delete_item' || action === 'link_dependency' || action === 'unlink_dependency') {
+  if (action === 'orchestrate' || action === 'control' || action === 'control_board' || action === 'update_item' || action === 'reply' || action === 'answer_owner' || action === 'update_board' || action === 'update_column' || action === 'delete_item' || action === 'link_dependency' || action === 'unlink_dependency') {
     return {
       recommendedAction: 'get_board',
       reason: 'Refresh board state after runtime or card mutation.',

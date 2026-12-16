@@ -11,6 +11,7 @@
  * @property {string} [notification] result message for people (overrides the configured template)
  * @property {string} [kind] why a waiting run waits: 'decision' (a person must decide) or another wait
  * @property {string} [reason] what a waiting run waits for, shown to people
+ * @property {{ key: string, text: string }} [answer] the orchestrator's answer for the owner, written to the row once
  */
 
 /**

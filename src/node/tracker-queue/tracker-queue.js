@@ -183,7 +183,7 @@ export function createTrackerQueue(options) {
     return !eligibleStatuses || eligibleStatuses.has(status);
   }
 
-  let { writeRow, withWrittenStatus, finish, reportProgress, renewClaim, acknowledge, release } = createRowWriter({
+  let { writeRow, withWrittenStatus, finish, reportProgress, renewClaim, acknowledge, reportAnswer, release } = createRowWriter({
     source,
     fields,
     owner,
@@ -293,11 +293,13 @@ export function createTrackerQueue(options) {
       }
       if (report.state === 'running' || report.state === 'waiting') {
         let progressed = await reportProgress(entry, task, report);
-        if (await renewClaim(progressed, task) === 'conflict') await yieldToClaimHolder(progressed, task);
+        let answered = await reportAnswer(progressed, task, report.answer ?? null);
+        if (await renewClaim(answered, task) === 'conflict') await yieldToClaimHolder(answered, task);
         continue;
       }
       let reason = report.state === 'unknown' ? 'session_missing' : undefined;
-      await finish(entry, task, report.state === 'done' ? 'done' : 'failed', reason, result, report);
+      let answered = await reportAnswer(entry, task, report.answer ?? null);
+      await finish(answered, task, report.state === 'done' ? 'done' : 'failed', reason, result, report);
     }
   }
 
