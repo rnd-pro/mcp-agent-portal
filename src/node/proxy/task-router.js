@@ -22,6 +22,11 @@ export { formatProviderFallbackMessage } from '../chat-events/run-events.js';
 const TERMINAL_TYPES = new Set(['done', 'error', 'cancelled', 'lost']);
 const TASK_EVENT_CACHE_LIMIT = 200;
 const ROUTE_EVENT_TYPES = new Set(['route_refused', 'route_violation']);
+const SESSION_ID_SHAPE = /^[A-Za-z0-9][A-Za-z0-9_-]{7,127}$/;
+
+function validSessionId(value) {
+  return typeof value === 'string' && SESSION_ID_SHAPE.test(value) ? value : null;
+}
 
 export function isTerminalTaskNotificationType(type) {
   return TERMINAL_TYPES.has(type);
@@ -590,23 +595,27 @@ export class TaskRouter {
 
       let modeMatch = text.match(/- Mode:\s*(.+)/i);
       if (modeMatch) meta.mode = modeMatch[1].trim();
-      let sidMatch = text.match(new RegExp('- Session ID:\\s*`([^`]+)`', 'i'));
-      if (sidMatch) {
-        meta.sessionId = sidMatch[1];
-        sg.updateChatSession(chatId, meta.sessionId);
-      }
-      let exitMatch = text.match(/- Exit code:\s*(\d+)/i);
-      if (exitMatch) meta.exitCode = parseInt(exitMatch[1], 10);
-      let toolsMatch = text.match(/## Tools Used \((\d+)\)/i);
-      if (toolsMatch) meta.tools = parseInt(toolsMatch[1], 10);
-      let tokensMatch = text.match(/- Tokens:\s*(\d+)/i);
+      let footerText = parsedResult ? '' : text;
+      let exitMatch = footerText.match(/- Exit code:\s*(\d+)/i);
+      if (Number.isInteger(parsedResult?.exitCode)) meta.exitCode = parsedResult.exitCode;
+      else if (exitMatch) meta.exitCode = parseInt(exitMatch[1], 10);
+      let toolsMatch = footerText.match(/## Tools Used \((\d+)\)/i);
+      if (Array.isArray(parsedResult?.toolCalls)) meta.tools = parsedResult.toolCalls.length;
+      else if (toolsMatch) meta.tools = parseInt(toolsMatch[1], 10);
+      let tokensMatch = footerText.match(/- Tokens:\s*(\d+)/i);
       if (tokensMatch) meta.tokens = parseInt(tokensMatch[1], 10);
-      let estimate = reportedEstimate(text);
+      let estimate = parsedResult ? runCost(parsedResult.stats) : reportedEstimate(text);
       if (estimate !== null) meta.cost = estimate;
       let errorsMatch = text.match(/## Errors\n+([\s\S]*?)(?=\n+##|$)/i);
       if (errorsMatch) meta.errors = errorsMatch[1].trim();
       let failureBody = extractFinalAgentResponse(text);
       if (/^## (?:\[ERR\]|⚠️)?\s*Agent Failed/i.test(failureBody)) meta.errors = failureBody;
+    }
+
+    let sessionId = validSessionId(parsedResult?.sessionId);
+    if (sessionId) {
+      meta.sessionId = sessionId;
+      sg.updateChatSession(chatId, sessionId);
     }
 
     // Persist the run-level token total onto the task record so the workflow board can aggregate it

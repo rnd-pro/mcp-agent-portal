@@ -349,6 +349,40 @@ describe('chat events', () => {
       ['toolu_3', '', 'not_reported_by_runner'],
     ]);
   });
+
+  it('takes the chat session id from the structured result, not quoted prose in the response', () => {
+    let chatId = sg.createChat({ name: 'session' }, 'test').id;
+    sg.updateChatSession(chatId, 'b6f0c3a2-1111-4d2e-9a7b-3c4d5e6f7a8b');
+    let text = [
+      '## Agent Response',
+      'Resume with:',
+      '- Session ID: `some prose`',
+      '',
+      '---',
+      '## Stats',
+      '- Session ID: `9f8e7d6c-2222-4a3b-8c4d-5e6f7a8b9c0d`',
+    ].join('\n');
+    router.persistFinalTaskResult(chatId, 'task-sid', text, Date.now(), {
+      sessionId: '9f8e7d6c-2222-4a3b-8c4d-5e6f7a8b9c0d',
+    });
+    assert.equal(sg.getChat(chatId).sessionId, '9f8e7d6c-2222-4a3b-8c4d-5e6f7a8b9c0d');
+  });
+
+  it('keeps the chat session id when the structured result carries a malformed id', () => {
+    let chatId = sg.createChat({ name: 'malformed' }, 'test').id;
+    sg.updateChatSession(chatId, 'b6f0c3a2-1111-4d2e-9a7b-3c4d5e6f7a8b');
+    router.persistFinalTaskResult(chatId, 'task-bad-sid', '## Agent Response\nDone.', Date.now(), {
+      sessionId: 'some prose',
+    });
+    assert.equal(sg.getChat(chatId).sessionId, 'b6f0c3a2-1111-4d2e-9a7b-3c4d5e6f7a8b');
+  });
+
+  it('does not take a session id from free text when the result has none', () => {
+    let chatId = sg.createChat({ name: 'no-structured' }, 'test').id;
+    sg.updateChatSession(chatId, 'b6f0c3a2-1111-4d2e-9a7b-3c4d5e6f7a8b');
+    router.persistFinalTaskResult(chatId, 'task-no-sid', '## Agent Response\n- Session ID: `quoted-prose-id`', Date.now(), null);
+    assert.equal(sg.getChat(chatId).sessionId, 'b6f0c3a2-1111-4d2e-9a7b-3c4d5e6f7a8b');
+  });
 });
 
 describe('chat event storage', () => {
