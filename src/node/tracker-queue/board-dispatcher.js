@@ -1,7 +1,7 @@
 import { createMainIntake, documentIdOf } from '../orchestration/main-intake.js';
 import { getChat } from '../config-store.js';
 import { daemonPrincipal } from '../server/principal.js';
-import { runReport } from './tracker-reports.js';
+import { childRunState, hasActiveRun, runReport, waitingRollupReport } from './tracker-reports.js';
 import { TASK_NUMBER_COLUMN } from './tracker-rows.js';
 
 const OUTPUT_EXCERPT_LIMIT = 3500;
@@ -273,10 +273,12 @@ export function createBoardDispatcher(options) {
     return column?.title ?? column?.id ?? 'Unknown column';
   }
 
+  function childColumn(child) {
+    return service.ensureBoard(child.boardId).columns?.find(item => item.id === child.columnId);
+  }
+
   function childStage(child) {
-    let board = service.ensureBoard(child.boardId);
-    let column = board.columns?.find(item => item.id === child.columnId);
-    return `${columnTitle(column)}: ${child.title ?? child.id}`;
+    return `${columnTitle(childColumn(child))}: ${child.title ?? child.id}`;
   }
 
   // The report of a card that is not closed, with its progress and stage: the share of closed descendants when
@@ -321,6 +323,11 @@ export function createBoardDispatcher(options) {
       };
     }
     return { state: 'running' };
+  }
+
+  function childRollup(child) {
+    let report = progressReport(child, childColumn(child));
+    return { id: child.id, title: child.title ?? child.id, state: childRunState(report), question: report.reason };
   }
 
   /**
@@ -460,6 +467,9 @@ export function createBoardDispatcher(options) {
         let lane = board.columns.find(item => item.automation?.action === 'await_human');
         let held = closed ? open.find(child => child.columnId === lane?.id && child.metadata?.rootConvergenceBreached) : null;
         let base = held ? progressReport(held, lane) : progressReport(card, column);
+        if (base.state === 'running' && open.length && !hasActiveRun(service.getRunsForCard(card.id))) {
+          base = waitingRollupReport(open.map(childRollup)) ?? base;
+        }
         return withOwnerAnswer(card, runningReport(base, board, column, descendants, closeKinds));
       }
       let rejectedChild = descendants.find(child => closeKinds.get(child.columnId) === 'rejected');

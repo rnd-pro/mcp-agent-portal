@@ -252,3 +252,124 @@ describe('board dispatcher progress snapshot', () => {
     assert.equal(report.stage, 'Waiting: Run cap reached; c2 is held for the owner.');
   });
 });
+
+describe('board dispatcher waiting rollup', () => {
+  let columns = [
+    { id: 'queue', title: 'Queue', automation: { action: 'orchestrate', trigger: 'on_enter' } },
+    { id: 'execute', title: 'Execute', automation: { action: 'execute' } },
+    { id: 'done', title: 'Done', automation: { action: 'close', closeKind: 'done' } },
+    { id: 'decision', title: 'Decision', automation: { action: 'await_human' } },
+  ];
+
+  function rollupDispatcher(card, { descendants = [], waits = {}, runs = [] } = {}) {
+    let board = {
+      id: 'board-1',
+      columns,
+    };
+    let service = {
+      getCard: () => card,
+      ensureBoard: () => board,
+      descendantCardsOf: () => descendants,
+      getRunsForCard: () => runs,
+      cardWaiting: cardId => waits[cardId] ?? null,
+    };
+    return createBoardDispatcher({
+      service,
+      boardId: board.id,
+      columnId: 'queue',
+      sourceId: 'tracker',
+    });
+  }
+
+  let parent = {
+    id: 'tracker-t-1',
+    boardId: 'board-1',
+    columnId: 'execute',
+    title: 'Report',
+    metadata: {},
+    entityRefs: {},
+  };
+  let schema = {
+    id: 'c1',
+    boardId: 'board-1',
+    columnId: 'decision',
+    title: 'Schema',
+    metadata: {
+      escalation: { lastEscalation: { detail: 'Use v2 or v3?' } },
+    },
+  };
+  let docs = {
+    id: 'c2',
+    boardId: 'board-1',
+    columnId: 'execute',
+    title: 'Docs',
+    metadata: {},
+  };
+  let tests = {
+    id: 'c3',
+    boardId: 'board-1',
+    columnId: 'execute',
+    title: 'Tests',
+    metadata: {},
+  };
+  let runError = { reason: 'run_error', detail: 'Run lost; retry?' };
+
+  it('reports the parent as waiting for a person while its open children wait on one', async () => {
+    let report = await rollupDispatcher(parent, {
+      descendants: [schema, docs],
+      waits: { c2: runError },
+    }).status('tracker-t-1');
+    assert.equal(report.state, 'waiting');
+    assert.equal(report.kind, 'decision');
+    assert.equal(report.stage, 'Waiting: Schema: Use v2 or v3?; Docs: Run lost; retry?');
+  });
+
+  it('keeps the parent running while one open child can still run', async () => {
+    let report = await rollupDispatcher(parent, {
+      descendants: [schema, docs, tests],
+      waits: { c2: runError },
+    }).status('tracker-t-1');
+    assert.equal(report.state, 'running');
+  });
+
+  it('returns the parent to running when the waiting child resumes', async () => {
+    let report = await rollupDispatcher(parent, {
+      descendants: [{ ...schema, columnId: 'execute', metadata: {} }],
+    }).status('tracker-t-1');
+    assert.equal(report.state, 'running');
+  });
+
+  it('keeps the parent running while a child waits only on a dependency', async () => {
+    let report = await rollupDispatcher(parent, {
+      descendants: [docs],
+      waits: { c2: { reason: 'dependency' } },
+    }).status('tracker-t-1');
+    assert.equal(report.state, 'running');
+  });
+
+  it('keeps the parent running while its own run is active', async () => {
+    let report = await rollupDispatcher(parent, {
+      descendants: [schema, docs],
+      waits: { c2: runError },
+      runs: [{ status: 'running' }],
+    }).status('tracker-t-1');
+    assert.equal(report.state, 'running');
+  });
+
+  it('reports the same wait for the same board whatever the child order', async () => {
+    let first = await rollupDispatcher(parent, {
+      descendants: [schema, docs],
+      waits: { c2: runError },
+    }).status('tracker-t-1');
+    let reordered = await rollupDispatcher(parent, {
+      descendants: [docs, schema],
+      waits: { c2: runError },
+    }).status('tracker-t-1');
+    assert.deepEqual(reordered, first);
+    let repeated = await rollupDispatcher(parent, {
+      descendants: [schema, docs],
+      waits: { c2: runError },
+    }).status('tracker-t-1');
+    assert.deepEqual(repeated, first);
+  });
+});
