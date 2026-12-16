@@ -24,6 +24,12 @@ const TASK_EVENT_CACHE_LIMIT = 200;
 const ROUTE_EVENT_TYPES = new Set(['route_refused', 'route_violation']);
 const SESSION_ID_SHAPE = /^[A-Za-z0-9][A-Za-z0-9_-]{7,127}$/;
 
+/**
+ * Accepts a session id of 8 to 128 characters: letters, digits, `_` and `-`, starting with a letter or digit.
+ * Used by both the completion path and the session event path before a chat stores the id.
+ * @param {unknown} value
+ * @returns {string | null}
+ */
 function validSessionId(value) {
   return typeof value === 'string' && SESSION_ID_SHAPE.test(value) ? value : null;
 }
@@ -323,7 +329,8 @@ export class TaskRouter {
 
     let chatWsServer = this.mcpProxy.chatWsServer;
     let chatId = chatWsServer?.taskChatMap.get(taskId) ?? data?.meta?.chatId ?? this._findChatForTask(taskId);
-    if (type === 'session' && chatId && data?.sessionId) sg.updateChatSession(chatId, data.sessionId);
+    let sessionId = validSessionId(data?.sessionId);
+    if (type === 'session' && chatId && sessionId) sg.updateChatSession(chatId, sessionId);
 
     // ── Phase 1: Atomically update chat.messages[] on server ──
     let metaDelta = null;
