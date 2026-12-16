@@ -187,6 +187,17 @@ describe('the newest explicit audit verdict decides the audit check', () => {
     assert.equal(service.getCard('both-markers').columnId, 'quality-audit');
   });
 
+  it('reads an audit report that quotes a blocked marker and ends with completed as its PASS', async () => {
+    plantAuditedCard(
+      'audit-shape',
+      'Finding: the report quotes `WORKFLOW_RESULT: blocked` as an example of a bad report.\n\nCOMPLETION_PROOF: PASS\n\nWORKFLOW_RESULT: completed',
+    );
+
+    await drive();
+
+    assert.equal(auditOf('audit-shape')?.status, 'passed');
+  });
+
   it('a newer explicit PASS of the reviewer records the signature on the current revision', async () => {
     let wtPath = plantAuditedCard('new-pass', 'Every criterion is met.\n\nCOMPLETION_PROOF: PASS');
     plantEarlierPass('new-pass', 'earlier-revision');

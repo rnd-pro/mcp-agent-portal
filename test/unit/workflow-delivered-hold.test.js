@@ -309,7 +309,7 @@ describe('delivered work under a named hold', () => {
           },
         },
       ], 'test:plant-tail');
-      let tasks = new Map([[`task-${id}`, { id: `task-${id}`, status: 'completed', completedAt: 1500, events: [{ text: 'Audit complete. COMPLETION_PROOF: PASS' }] }]]);
+      let tasks = new Map([[`task-${id}`, { id: `task-${id}`, status: 'completed', completedAt: 1500, events: [{ text: 'Audit complete.\nCOMPLETION_PROOF: PASS' }] }]]);
 
       await drive(tasks);
 

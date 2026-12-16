@@ -113,8 +113,11 @@ import {
   isStaleAuditRefusal,
   liveWorkerCeilingMs,
   runWorkerState,
+  softTimeoutLiveWait,
+  taskActivityTimestamp,
   taskWorkerState,
 } from './workflow-run-liveness.js';
+import { lastWorkflowResult, proofLineVerdicts } from './workflow-run-markers.js';
 import { createOwnerControls } from './owner-controls/owner-controls.js';
 import { cardUsageShares } from '../iso/workflow-card-facts.js';
 import { auditCloseFailure, auditHolds, independentAuditOf } from './owner-controls/independent-audit.js';
@@ -178,7 +181,6 @@ const MAX_ESCALATION_BACKOFF_MS = 60 * 60 * 1000;
 // otherwise clear `metadata.escalation`; it resets the moment an audit actually passes. Without it a
 // card could cycle audit → orchestrator → audit forever, never reaching the human/reject backstop.
 const DEFAULT_AUDIT_REWORK_LIMIT = 3;
-const ESCALATION_RESULT_PATTERN = /WORKFLOW_RESULT:\s*([a-z_]+)/i;
 const ESCALATION_KIND_PATTERN = /ESCALATION_KIND:\s*([a-z_]+)/i;
 const ESCALATION_DETAIL_PATTERN = /ESCALATION_DETAIL:\s*(.+)/i;
 const ESCALATION_SUGGESTION_PATTERN = /ESCALATION_SUGGESTION:\s*(.+)/i;
@@ -228,7 +230,6 @@ const TERMINAL_RUN_STATUSES = new Set(['completed', 'error', 'failed', 'cancelle
 // Statuses of the per-card recovery record (`recovery-<card>`) that the recovery reconcile keeps.
 const RECOVERY_RECORD_STATUSES = new Set(['recovery_detected', 'clear']);
 const KNOWN_WORKFLOW_PROOF_MARKERS = ['COMPLETION_PROOF', 'RELEASE_AUTH_PACKET'];
-const PROOF_MARKER_VERDICT_PATTERN = /\b(?:COMPLETION_PROOF|RELEASE_AUTH_PACKET)\s*:\s*(PASS|FAIL)\b/gi;
 const PASS_RESULT_VALUES = ['pass', 'passed', 'ok', 'success'];
 const FAIL_RESULT_VALUES = ['fail', 'failed', 'blocked', 'rejected'];
 const PROOF_MARKER_PATTERN = /\b([A-Z][A-Z0-9_]{2,})\s*:\s*(?:\*|PASS|FAIL)(?=$|[^A-Z0-9_])/g;
@@ -670,10 +671,6 @@ function runtimeTaskHasError(task = {}) {
     || task.result?.isError === true
     || task.error != null
     || task.errorKind != null;
-}
-
-function runtimeTaskTimestamp(task = {}) {
-  return task.updatedAt ?? task.completedAt ?? task.lastEventAt ?? task.startedAt ?? null;
 }
 
 function runtimeTaskCompletionTimestamp(task = {}) {
@@ -5762,8 +5759,7 @@ export function createWorkflowBoardService(opts = {}) {
       let chat = stateGraph.getChat(chatId);
       let messages = Array.isArray(chat?.messages) ? chat.messages : [];
       let scoped = messages.filter(msg => msg?.role === 'agent' && taskIds.has(msg.taskId));
-      let agentMsg = scoped[scoped.length - 1]
-        ?? [...messages].reverse().find(msg => msg?.role === 'agent');
+      let agentMsg = scoped[scoped.length - 1];
       let text = textOrNull(agentMsg?.text);
       if (text) return text;
     }
@@ -5793,8 +5789,7 @@ export function createWorkflowBoardService(opts = {}) {
           { now: opts.now, raisedBy: ESCALATION_ACTOR, runId: run.id, taskId: uniqueArray(run.taskIds)[0] ?? null },
         );
       }
-      let resultMatch = text.match(ESCALATION_RESULT_PATTERN);
-      let result = resultMatch ? resultMatch[1].toLowerCase() : null;
+      let result = lastWorkflowResult(text);
       // Only a blocked outcome (explicit, or an inferred terminal block) is an escalation.
       if (result && result !== 'blocked') return null;
       if (!result && !opts.terminalBlocked) return null;
@@ -5830,18 +5825,22 @@ export function createWorkflowBoardService(opts = {}) {
       ? normalizeWorkflowEscalationState(metadata.escalation)
       : null;
 
-    if (nextStatus === 'completed') {
-      if (!existing) return null;
-      delete metadata.escalation;
-      return { metadata, status: 'cleared', kind: existing.kind, detail: existing.detail };
-    }
-
+    // A completed turn raises an escalation only when its final text states a blocked result; otherwise it clears one.
     let escalation = parseRunEscalation(run, runtimeTasks, {
-      terminalBlocked: true,
+      terminalBlocked: nextStatus !== 'completed',
       fromAuditColumn: cardColumnAction(board, card) === 'audit',
       now: currentNow,
     });
-    if (!escalation) return null;
+    if (!escalation) {
+      if (nextStatus !== 'completed' || !existing) return null;
+      delete metadata.escalation;
+      return {
+        metadata,
+        status: 'cleared',
+        kind: existing.kind,
+        detail: existing.detail,
+      };
+    }
     // A blocked turn while the card waits for the commit decision keeps the hold and asks a human: never a rework
     // that would start an execute run on an audited change.
     // A stale-audit refusal keeps its kind: the board re-runs the audit for it and starts no execute run.
@@ -5963,6 +5962,7 @@ export function createWorkflowBoardService(opts = {}) {
     if (statuses.some(status => !status)) return null;
     if (statuses.some(status => status === 'cancelled')) return 'cancelled';
     if (statuses.some(status => TASK_ERROR_STATUSES.has(status))) return 'error';
+    if (softTimeoutLiveWait(run, runtimeTasks)) return 'running';
     if (statuses.every(status => RUNTIME_DONE_STATUSES.has(status))) return 'completed';
     if (statuses.some(status => RUNTIME_RUNNING_STATUSES.has(status))) return 'running';
     if (statuses.some(status => RUNTIME_READY_STATUSES.has(status))) return 'requested';
@@ -5979,7 +5979,7 @@ export function createWorkflowBoardService(opts = {}) {
 
   function latestRuntimeTaskTimestamp(run, runtimeTasks) {
     let stamps = uniqueArray(run.taskIds)
-      .map(taskId => runtimeTaskTimestamp(runtimeTasks instanceof Map ? runtimeTasks.get(taskId) : undefined))
+      .map(taskId => taskActivityTimestamp(runtimeTasks instanceof Map ? runtimeTasks.get(taskId) : undefined))
       .filter(value => value !== null && value !== undefined)
       .map(Number)
       .filter(Number.isFinite);
@@ -6404,11 +6404,8 @@ export function createWorkflowBoardService(opts = {}) {
   function auditRunVerdict(run, runtimeTasks) {
     let text = workerFinalAnswerText(run, runtimeTasks) || '';
     if (!text) return null;
-    let resultMatch = text.match(ESCALATION_RESULT_PATTERN);
-    let result = resultMatch ? resultMatch[1].toLowerCase() : null;
-    let verdicts = new Set(
-      [...text.matchAll(PROOF_MARKER_VERDICT_PATTERN)].map(match => match[1].toLowerCase()),
-    );
+    let result = lastWorkflowResult(text);
+    let verdicts = new Set(proofLineVerdicts(text));
     if (PASS_RESULT_VALUES.includes(result)) verdicts.add('pass');
     if (FAIL_RESULT_VALUES.includes(result)) verdicts.add('fail');
     return verdicts.size === 1 ? [...verdicts][0] : null;
@@ -6536,7 +6533,7 @@ export function createWorkflowBoardService(opts = {}) {
   function runRequestsReject(run, runtimeTasks) {
     let text = workerFinalAnswerText(run, runtimeTasks) || '';
     if (!text) return null;
-    let result = text.match(ESCALATION_RESULT_PATTERN)?.[1]?.toLowerCase() ?? null;
+    let result = lastWorkflowResult(text);
     if (result !== 'rejected') return null;
     return textOrNull(text.match(ESCALATION_DETAIL_PATTERN)?.[1]) ?? 'Rejected by the orchestrator.';
   }
@@ -6548,7 +6545,7 @@ export function createWorkflowBoardService(opts = {}) {
   function runRequestsHumanDecision(run, runtimeTasks) {
     let text = workerFinalAnswerText(run, runtimeTasks) || '';
     if (!text) return null;
-    let result = text.match(ESCALATION_RESULT_PATTERN)?.[1]?.toLowerCase() ?? null;
+    let result = lastWorkflowResult(text);
     if (result !== 'needs_human') return null;
     let detail = textOrNull(text.match(ESCALATION_DETAIL_PATTERN)?.[1]) ?? 'The orchestrator requested a human decision.';
     let optionsRaw = textOrNull(text.match(ESCALATION_OPTIONS_PATTERN)?.[1]);
@@ -7458,7 +7455,24 @@ export function createWorkflowBoardService(opts = {}) {
           continue;
         }
 
-        if (!nextStatus || nextStatus === run.status) continue;
+        if (!nextStatus || nextStatus === run.status) {
+          let liveWait = softTimeoutLiveWait(run, runtimeTasks);
+          if (nextStatus === run.status && JSON.stringify(liveWait) !== JSON.stringify(run.liveWorkerWait ?? null)) {
+            let waitingRun = normalizeWorkflowRunInput({
+              ...run,
+              liveWorkerWait: liveWait,
+            }, {
+              id: run.id,
+              now: currentNow,
+            });
+            ops.push({
+              op: 'set',
+              path: `workflowRuns/${run.id}`,
+              value: waitingRun,
+            });
+          }
+          continue;
+        }
         // A resumed run whose task stopped at its safe checkpoint has not finished its stage: it ends as
         // stopped (suspended) and the card is queued again; the stage continues the session in its chat.
         let reachedCheckpoint = TERMINAL_RUN_STATUSES.has(nextStatus) && run.suspension ? runtimeSuspension(run, runtimeTasks) : null;
@@ -7544,6 +7558,7 @@ export function createWorkflowBoardService(opts = {}) {
           status: nextStatus,
           lostReason: watchdogLost ? watchdogReason : run.lostReason ?? null,
           stopped: stoppedRunOf(run, runtimeTasks),
+          liveWorkerWait: softTimeoutLiveWait(run, runtimeTasks),
           completedAt: terminal ? completedAt : run.completedAt,
           tokens: runtimeTaskTokenTotal(run, runtimeTasks) ?? run.tokens ?? null,
           usage: runtimeTaskUsage(run, runtimeTasks) ?? run.usage ?? null,
@@ -7632,6 +7647,10 @@ export function createWorkflowBoardService(opts = {}) {
           && escalationDelta?.status !== 'raised' && !runRequestsReject(run, runtimeTasks) && !runRequestsHumanDecision(run, runtimeTasks)
           ? orchestratorHandoffColumnId(board, run)
           : null;
+        // A completed turn that reports a blocked result holds its card in place: the escalation names the wait.
+        if (terminal && nextStatus === 'completed' && escalationDelta?.status === 'raised') {
+          nextColumnId = latestCard.columnId;
+        }
         if (fencedRevision) {
           nextMetadata = { ...asObject(nextMetadata) };
           delete nextMetadata.plan;
@@ -9269,7 +9288,7 @@ export function createWorkflowBoardService(opts = {}) {
       if (!ownTask) return false;
       if (taskWorkerState(task) === WORKER_ALIVE) return true;
       if (!RUNTIME_RUNNING_STATUSES.has(String(task.status ?? task.state ?? '').toLowerCase())) return false;
-      let activityAt = Number(runtimeTaskTimestamp(task));
+      let activityAt = Number(taskActivityTimestamp(task));
       return Number.isFinite(activityAt) && currentNow - activityAt <= DEFAULT_RUNTIME_HEARTBEAT_FRESHNESS_MS;
     });
   }
@@ -10668,9 +10687,14 @@ export function createWorkflowBoardService(opts = {}) {
     for (let taskId of taskIds) {
       let task = runtimeTasks.get(taskId);
       let status = textOrNull(task?.status ?? task?.state ?? task?.type);
-      if (!task || TASK_ERROR_STATUSES.has(String(status || '').toLowerCase())) {
-        flags.add('needs_audit');
-      }
+      if (TASK_ERROR_STATUSES.has(String(status || '').toLowerCase())) flags.add('needs_audit');
+    }
+    // Agent Pool purges finished tasks, so only a task of a run still in flight can be lost.
+    let runningTaskIds = uniqueArray(runs
+      .filter(run => RUNNING_RUN_STATUSES.has(run.status))
+      .flatMap(run => run.taskIds));
+    for (let taskId of runningTaskIds) {
+      if (!runtimeTasks.get(taskId)) flags.add('needs_audit');
     }
     if (runs.some(run => run.status === 'recovering')) flags.add('recovering');
     // A real audit pass (or explicit waiver) clears needs_audit — the column action is done.

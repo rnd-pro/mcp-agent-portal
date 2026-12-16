@@ -8,6 +8,8 @@ export const WORKER_UNKNOWN = 'unknown';
 export const RUN_LOST_REASON_EXITED = 'exited';
 export const RUN_LOST_REASON_QUIET = 'quiet';
 
+export const LIVE_WORKER_WAIT_REASON = 'waiting_live_worker';
+
 const STALE_AUDIT_REFUSAL_PATTERN = /artifacts changed after the audit/i;
 
 /**
@@ -24,6 +26,25 @@ export function taskWorkerPids(task = {}) {
     ...children.map(child => child?.pid),
   ];
   return [...new Set(pids.filter(pid => Number.isInteger(pid) && pid > 0))];
+}
+
+/**
+ * Last activity of an agent-pool task: the newest of its update, last event and completion stamps. Agent Pool stops
+ * moving updatedAt while a worker still streams, so lastEventAt keeps the task fresh.
+ * @param {object} [task]
+ * @returns {number|null}
+ */
+export function taskActivityTimestamp(task = {}) {
+  let stamps = [
+    task.updatedAt,
+    task.lastEventAt,
+    task.completedAt,
+  ]
+    .filter(value => value !== null && value !== undefined)
+    .map(Number)
+    .filter(Number.isFinite);
+  if (stamps.length > 0) return Math.max(...stamps);
+  return task.startedAt ?? null;
 }
 
 /**
@@ -64,6 +85,28 @@ export function runWorkerState(run, runtimeTasks, isAlive = isProcessAlive) {
  */
 export function hasLiveWorker(runs, runtimeTasks, isAlive = isProcessAlive) {
   return runs.some(run => runWorkerState(run, runtimeTasks, isAlive) === WORKER_ALIVE);
+}
+
+/**
+ * The named wait of a run whose task hit the delegate soft timeout while its worker process still runs. Agent Pool
+ * settles such a task as done, so the run stays in flight until the late result arrives or the process exits.
+ * @param {{taskIds?: string[]}} run
+ * @param {Map<string, object>|object} runtimeTasks
+ * @param {(pid: number) => boolean} [isAlive]
+ * @returns {{reason: string, pid: number, taskId: string, since: number|null}|null}
+ */
+export function softTimeoutLiveWait(run, runtimeTasks, isAlive = isProcessAlive) {
+  for (let taskId of new Set(run?.taskIds ?? [])) {
+    let task = lookupTask(runtimeTasks, taskId);
+    if (task?.softTimeout !== true || taskWorkerState(task, isAlive) !== WORKER_ALIVE) continue;
+    return {
+      reason: LIVE_WORKER_WAIT_REASON,
+      pid: taskWorkerPids(task).find(pid => isAlive(pid)),
+      taskId,
+      since: task.completedAt ?? null,
+    };
+  }
+  return null;
 }
 
 /**

@@ -1124,7 +1124,7 @@ describe('workflow runtime reconcile auto-advance + on_enter drive', () => {
     let cardId = plantAuditedCard('aud-pass');
 
     let result = await service.reconcileWorkflowRuntimeTasks(
-      { boardId: DEFAULT_WORKFLOW_BOARD_ID }, verdictTasks(cardId, 'Audit complete. COMPLETION_PROOF: PASS'), { drive: true },
+      { boardId: DEFAULT_WORKFLOW_BOARD_ID }, verdictTasks(cardId, 'Audit complete.\nCOMPLETION_PROOF: PASS'), { drive: true },
     );
 
     let card = service.getCard(cardId);
@@ -1200,7 +1200,7 @@ describe('workflow runtime reconcile auto-advance + on_enter drive', () => {
     let cardId = plantAuditedCard('aud-selfsign', 'completed', { executedBy: ['daemon'] });
 
     let result = await service.reconcileWorkflowRuntimeTasks(
-      { boardId: DEFAULT_WORKFLOW_BOARD_ID }, verdictTasks(cardId, 'Audit complete. COMPLETION_PROOF: PASS'), { drive: true },
+      { boardId: DEFAULT_WORKFLOW_BOARD_ID }, verdictTasks(cardId, 'Audit complete.\nCOMPLETION_PROOF: PASS'), { drive: true },
     );
 
     let card = service.getCard(cardId);
@@ -1234,7 +1234,7 @@ describe('workflow runtime reconcile auto-advance + on_enter drive', () => {
     let cardId = plantAuditedCard('aud-reviewer', 'completed', { executedBy: ['daemon'], leaseOwner: 'code-reviewer' });
 
     let result = await service.reconcileWorkflowRuntimeTasks(
-      { boardId: DEFAULT_WORKFLOW_BOARD_ID }, verdictTasks(cardId, 'Audit complete. COMPLETION_PROOF: PASS'), { drive: true },
+      { boardId: DEFAULT_WORKFLOW_BOARD_ID }, verdictTasks(cardId, 'Audit complete.\nCOMPLETION_PROOF: PASS'), { drive: true },
     );
 
     let card = service.getCard(cardId);
@@ -1252,7 +1252,7 @@ describe('workflow runtime reconcile auto-advance + on_enter drive', () => {
     let cardId = plantAuditedCard('aud-nonrev', 'completed', { executedBy: ['daemon'], leaseOwner: 'backend-engineer' });
 
     await service.reconcileWorkflowRuntimeTasks(
-      { boardId: DEFAULT_WORKFLOW_BOARD_ID }, verdictTasks(cardId, 'Audit complete. COMPLETION_PROOF: PASS'), { drive: true },
+      { boardId: DEFAULT_WORKFLOW_BOARD_ID }, verdictTasks(cardId, 'Audit complete.\nCOMPLETION_PROOF: PASS'), { drive: true },
     );
 
     let card = service.getCard(cardId);
@@ -1268,7 +1268,7 @@ describe('workflow runtime reconcile auto-advance + on_enter drive', () => {
     let cardId = plantAuditedCard('aud-waived', 'completed', { executedBy: ['daemon'] });
 
     let result = await service.reconcileWorkflowRuntimeTasks(
-      { boardId: DEFAULT_WORKFLOW_BOARD_ID }, verdictTasks(cardId, 'Audit complete. COMPLETION_PROOF: PASS'), { drive: true },
+      { boardId: DEFAULT_WORKFLOW_BOARD_ID }, verdictTasks(cardId, 'Audit complete.\nCOMPLETION_PROOF: PASS'), { drive: true },
     );
 
     let card = service.getCard(cardId);
@@ -1286,7 +1286,7 @@ describe('workflow runtime reconcile auto-advance + on_enter drive', () => {
     releaseTestVerdict = { available: true, passed: false, failing: 1, reason: 'unit tests failed (1 failing)' };
 
     let result = await service.reconcileWorkflowRuntimeTasks(
-      { boardId: DEFAULT_WORKFLOW_BOARD_ID }, verdictTasks(cardId, 'Audit complete. COMPLETION_PROOF: PASS'), { drive: true },
+      { boardId: DEFAULT_WORKFLOW_BOARD_ID }, verdictTasks(cardId, 'Audit complete.\nCOMPLETION_PROOF: PASS'), { drive: true },
     );
 
     let card = service.getCard(cardId);
@@ -1304,7 +1304,7 @@ describe('workflow runtime reconcile auto-advance + on_enter drive', () => {
     releaseTestVerdict = { available: true, passed: true, passing: 869, reason: 'unit tests passed (869)' };
 
     let result = await service.reconcileWorkflowRuntimeTasks(
-      { boardId: DEFAULT_WORKFLOW_BOARD_ID }, verdictTasks(cardId, 'Audit complete. COMPLETION_PROOF: PASS'), { drive: true },
+      { boardId: DEFAULT_WORKFLOW_BOARD_ID }, verdictTasks(cardId, 'Audit complete.\nCOMPLETION_PROOF: PASS'), { drive: true },
     );
 
     let card = service.getCard(cardId);
@@ -1352,7 +1352,7 @@ describe('workflow runtime reconcile auto-advance + on_enter drive', () => {
 
     let result = await service.reconcileWorkflowRuntimeTasks(
       { boardId: DEFAULT_WORKFLOW_BOARD_ID },
-      verdictTasks(cardId, 'Reviewed; the two downstream-slice reds are the declared expected-red set. COMPLETION_PROOF: PASS'),
+      verdictTasks(cardId, 'Reviewed; the two downstream-slice reds are the declared expected-red set.\nCOMPLETION_PROOF: PASS'),
       { drive: true },
     );
 
@@ -1437,7 +1437,7 @@ describe('workflow runtime reconcile auto-advance + on_enter drive', () => {
 
     await service.reconcileWorkflowRuntimeTasks(
       { boardId: DEFAULT_WORKFLOW_BOARD_ID },
-      verdictTasks(cardId, 'Reviewed, all good. COMPLETION_PROOF: PASS'),
+      verdictTasks(cardId, 'Reviewed, all good.\nCOMPLETION_PROOF: PASS'),
       { drive: true },
     );
 
@@ -1462,7 +1462,7 @@ describe('workflow runtime reconcile auto-advance + on_enter drive', () => {
 
     await service.reconcileWorkflowRuntimeTasks(
       { boardId: DEFAULT_WORKFLOW_BOARD_ID },
-      verdictTasks(cardId, 'Reviewed, all good. COMPLETION_PROOF: PASS'),
+      verdictTasks(cardId, 'Reviewed, all good.\nCOMPLETION_PROOF: PASS'),
       { drive: true },
     );
 
@@ -1479,7 +1479,7 @@ describe('workflow runtime reconcile auto-advance + on_enter drive', () => {
     releaseTestVerdict = { available: true, passed: false, failing: 1, reason: 'unit tests failed (1 failing)' };
 
     let result = await service.reconcileWorkflowRuntimeTasks(
-      { boardId: DEFAULT_WORKFLOW_BOARD_ID }, verdictTasks(cardId, 'Audit complete. COMPLETION_PROOF: PASS'), { drive: true },
+      { boardId: DEFAULT_WORKFLOW_BOARD_ID }, verdictTasks(cardId, 'Audit complete.\nCOMPLETION_PROOF: PASS'), { drive: true },
     );
 
     let card = service.getCard(cardId);
@@ -1778,7 +1778,7 @@ describe('workflow runtime reconcile auto-advance + on_enter drive', () => {
     releaseTestVerdict = { available: true, passed: true };
 
     await service.reconcileWorkflowRuntimeTasks(
-      { boardId: DEFAULT_WORKFLOW_BOARD_ID }, verdictTasks(cardId, 'Audit complete. COMPLETION_PROOF: PASS'), { drive: true },
+      { boardId: DEFAULT_WORKFLOW_BOARD_ID }, verdictTasks(cardId, 'Audit complete.\nCOMPLETION_PROOF: PASS'), { drive: true },
     );
 
     assert.equal(service.getCard(cardId).columnId, 'done', 'L5 auto-advances + auto-merges the card to done');
@@ -1792,7 +1792,7 @@ describe('workflow runtime reconcile auto-advance + on_enter drive', () => {
     releaseTestVerdict = { available: true, passed: true };
 
     let result = await service.reconcileWorkflowRuntimeTasks(
-      { boardId: DEFAULT_WORKFLOW_BOARD_ID }, verdictTasks(cardId, 'Audit complete. COMPLETION_PROOF: PASS'), { drive: true },
+      { boardId: DEFAULT_WORKFLOW_BOARD_ID }, verdictTasks(cardId, 'Audit complete.\nCOMPLETION_PROOF: PASS'), { drive: true },
     );
 
     let card = service.getCard(cardId);
@@ -1808,7 +1808,7 @@ describe('workflow runtime reconcile auto-advance + on_enter drive', () => {
     releaseTestVerdict = { available: true, passed: true };
 
     let result = await service.reconcileWorkflowRuntimeTasks(
-      { boardId: DEFAULT_WORKFLOW_BOARD_ID }, verdictTasks(cardId, 'Audit complete. COMPLETION_PROOF: PASS'), { drive: true },
+      { boardId: DEFAULT_WORKFLOW_BOARD_ID }, verdictTasks(cardId, 'Audit complete.\nCOMPLETION_PROOF: PASS'), { drive: true },
     );
 
     assert.notEqual(service.getCard(cardId).columnId, 'quality-audit', 'autoAdvance:true advances past audit');
