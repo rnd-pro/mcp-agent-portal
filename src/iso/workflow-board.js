@@ -229,16 +229,19 @@ const CAPACITY_WAIT_LIFECYCLES = [
  * waiting. A capacity wait also carries Agent Pool's refusal `cause` (host_cpu, orchestrator_busy, ...),
  * its `attempts` and `message`. Pure and defensive — never throws on a partial card.
  * @param {object} card
- * @param {{ now?: number, inHumanLane?: boolean, isTerminal?: boolean, hasActiveRun?: boolean, maxBlockedAgeMs?: number, capacityWait?: object|null }} [opts]
+ * @param {{ now?: number, inHumanLane?: boolean, isTerminal?: boolean, hasActiveRun?: boolean, maxBlockedAgeMs?: number, capacityWait?: object|null, auditPassed?: boolean, leaseExpired?: boolean }} [opts]
  *   inHumanLane: the card rests in the board's await_human column (resolved by the caller, which sees
  *   the board). isTerminal / hasActiveRun: caller-supplied so a settled or actively-running card is
  *   never reported as waiting. maxBlockedAgeMs: the dependency escalation horizon, for `dueAt`.
- *   capacityWait: the card's queue entry record of an Agent Pool admission refusal.
+ *   capacityWait: the card's queue entry record of an Agent Pool admission refusal. auditPassed: the card's
+ *   audit (or its waiver) passed, so its failed-work flags are not run errors, except an expired lease
+ *   (leaseExpired) and a live recovery.
  *   inHoldColumn: the card rests in the board's publish column, a stage that waits for an explicit commit.
  */
 // The wait class of a waiting record: what has to happen for the card to move again. Every class is a
 // wait, never a failure (a refused route is a failure and is listed apart).
 const CAPACITY_CAUSE_CLASSES = {
+  context_unavailable: 'context',
   orchestrator_busy: 'orchestrator',
   cooldown: 'quota',
   quota: 'quota',
@@ -370,8 +373,16 @@ function deriveWaitingRecord(card = {}, opts = {}) {
     return waitingRecord('paused', pausedRun.suspension?.requestedAt ?? pausedRun.updatedAt ?? null, null, 'owner', 'resume', wake);
   }
 
-  // 7. Run-error resume — recovery flags mark interrupted/failed work the daemon reconcile re-drives.
-  if (normalizeRecoveryFlags(card.recoveryFlags).length) {
+  // 7. Run-error resume — recovery flags mark interrupted/failed work the daemon reconcile re-drives. A passed
+  //    audit leaves no failed work: only a live recovery still counts, and its blockers hold the card for the owner.
+  let recoveryFlags = normalizeRecoveryFlags(card.recoveryFlags);
+  let interrupted = opts.auditPassed === true
+    ? recoveryFlags.includes('recovering') || (opts.leaseExpired === true && recoveryFlags.includes('needs_resume'))
+    : recoveryFlags.length > 0;
+  if (opts.auditPassed === true && !interrupted && card.blockers?.length) {
+    return { ...waitingRecord('hold', null, null, 'owner', 'owner_action', wake), blockers: [...card.blockers] };
+  }
+  if (interrupted) {
     return waitingRecord('run_error', null, null, 'daemon', 'reconcile', wake);
   }
 
@@ -911,6 +922,11 @@ const DEFAULT_WORKFLOW_COLUMNS = [
 export const DEFAULT_ROOT_MAX_DEPTH = 6;     // ancestor-chain length under a root (decompose nesting)
 export const DEFAULT_ROOT_MAX_FANOUT = 64;   // total descendants sharing the root
 export const DEFAULT_ROOT_MAX_RUNS = 128;    // cumulative runs charged across the root subtree
+// Anti-loop safety cap of the orchestrator return channel: how many times the board may return one card
+// to the project orchestrator (audit FAIL rework, a refused route, an unreadable context, a failed result
+// delivery, a blocked dependency) without the card's audit passing. Past it the board raises ONE owner
+// escalation instead of waking the orchestrator again. A board may set automation.orchestratorReturnCap.
+export const DEFAULT_ORCHESTRATOR_RETURN_CAP = 8;
 
 const DEFAULT_WORKFLOW_BOARD_AUTOMATION = {
   pickup: 'auto',
@@ -924,6 +940,7 @@ const DEFAULT_WORKFLOW_BOARD_AUTOMATION = {
   autonomyLevel: 5,
   defaultApprovalMode: 'plan',
   globalParallelLimit: 8,
+  orchestratorReturnCap: DEFAULT_ORCHESTRATOR_RETURN_CAP,
   fallbackAgents: ['orchestrator'],
   // A decomposed parent's own work IS the decomposition: once it spawns children, the idea is
   // processed, so it auto-closes to the terminal column instead of lingering in an active lane. The
@@ -1533,6 +1550,9 @@ export function normalizeWorkflowBoardAutomation(input = {}) {
   let leaseTtlMs = positiveIntegerOrUndefined(
     automation.leaseTtlMs ?? automation.lease_ttl_ms,
   );
+  let orchestratorReturnCap = positiveIntegerOrUndefined(
+    automation.orchestratorReturnCap ?? automation.orchestrator_return_cap,
+  );
   return {
     pickup: normalizeKnownValue(
       automation.pickup ?? automation.pickupMode ?? automation.pickup_mode,
@@ -1566,6 +1586,7 @@ export function normalizeWorkflowBoardAutomation(input = {}) {
     defaultApprovalMode: textOrNull(automation.defaultApprovalMode ?? automation.default_approval_mode)
       ?? DEFAULT_WORKFLOW_BOARD_AUTOMATION.defaultApprovalMode,
     globalParallelLimit: globalParallelLimit ?? DEFAULT_WORKFLOW_BOARD_AUTOMATION.globalParallelLimit,
+    orchestratorReturnCap: orchestratorReturnCap ?? DEFAULT_WORKFLOW_BOARD_AUTOMATION.orchestratorReturnCap,
     fallbackAgents: fallbackAgents.length
       ? fallbackAgents
       : [...DEFAULT_WORKFLOW_BOARD_AUTOMATION.fallbackAgents],

@@ -193,7 +193,7 @@ describe('project orchestrator sessions', () => {
     assert.equal(runOf('task').projectOrchestrator, null);
 
     await finish('task', 'Done: changed src/node/x.js.\nWORKFLOW_RESULT: completed');
-    assert.equal(service.getCard('task').columnId, 'quality-audit');
+    assert.equal(service.getCard('task').columnId, 'in-progress', 'the finished work waits for the orchestrator to move it');
   });
 
   // R6-11 live: a rework turn after a failed audit cleared the escalation and sent the card straight back to audit.
@@ -215,6 +215,136 @@ describe('project orchestrator sessions', () => {
     assert.equal(card.columnId, 'in-progress');
     assert.equal(card.metadata.escalation, undefined, 'the planned rework clears the episode');
     assert.match(card.metadata.plan.text, /redo the missing step/);
+  });
+
+  it('hands a needs_follow_up turn to execute only when the orchestrator asks for it with NEXT_STAGE', async () => {
+    readyCard('asked', { files: ['src/node/x.js'] });
+    readyCard('unasked', { files: ['src/node/y.js'] });
+    await service.orchestrateWorkItem({ cardId: 'asked', force: true });
+    await finish('asked', 'Plan: change src/node/x.js.\nWORKFLOW_RESULT: needs_follow_up\nNEXT_STAGE: execute');
+    assert.equal(service.getCard('asked').columnId, 'in-progress', 'the orchestrator asked for the execute stage');
+
+    await service.orchestrateWorkItem({ cardId: 'unasked', force: true });
+    await finish('unasked', 'Plan: change src/node/y.js, the owner must confirm the scope first.\nWORKFLOW_RESULT: needs_follow_up');
+    let held = service.getCard('unasked');
+    assert.equal(held.columnId, 'in-progress', 'without NEXT_STAGE the card stays where its orchestrate run left it');
+    assert.equal(held.metadata.plan, undefined, 'no plan is handed to an executor');
+    assert.equal(held.recoveryFlags.includes('needs_audit'), false);
+    assert.equal(held.metadata.awaitingHuman.stage, 'in-progress', 'the card names its wait: a hold on its stage');
+    assert.equal(service.cardWaiting(held.id).reason, 'hold');
+
+    await service.drainWorkflowQueue(board.id, {});
+    assert.equal(pool.calls.filter(call => call.stage === 'execute' && call.prompt.includes('Card unasked')).length, 0,
+      'no execute run starts for the held card');
+    assert.equal(service.getCard('unasked').columnId, 'in-progress', 'the drain does not move the held card');
+  });
+
+  it('does not hand a card with a pending commit decision to execute when the orchestrator turn ends without finish', async () => {
+    readyCard('committing');
+    let card = service.getCard('committing');
+    sg.commit([{
+      op: 'set',
+      path: `workflowCards/${card.id}`,
+      value: {
+        ...card,
+        metadata: {
+          ...card.metadata,
+          commitDecisionPending: { runId: 'run-audit', at: 1, owner: 'orchestrator' },
+        },
+      },
+    }], 'test:commit-wait');
+
+    await service.orchestrateWorkItem({ cardId: 'committing', force: true });
+    assert.equal(runOf('committing').routing.stage, 'orchestrate', 'the commit turn is an orchestrate turn');
+    await finish('committing', 'Committed the reviewed diff; the finish decision is not recorded yet.\nWORKFLOW_RESULT: completed');
+
+    assert.equal(service.getCard('committing').columnId, 'in-progress', 'the card stays where its commit decision is pending');
+    assert.equal(service.getCard('committing').metadata.plan, undefined, 'no plan is handed to an executor');
+    let drain = await service.drainWorkflowQueue(board.id, {});
+    assert.equal(drain.admitted.some(item => item.cardId === 'committing'), false, 'the pending commit decision refuses admission');
+    assert.equal(pool.calls.filter(call => call.stage === 'execute').length, 0, 'no extra execute run');
+  });
+
+  it('keeps a card the orchestrator routed back to audit during its turn, with no hand-off to execute', async () => {
+    readyCard('routed', { files: ['src/node/x.js'] });
+    await service.orchestrateWorkItem({ cardId: 'routed', force: true });
+    let card = service.getCard('routed');
+    sg.commit([{
+      op: 'set',
+      path: `workflowCards/${card.id}`,
+      value: { ...card, columnId: 'quality-audit' },
+    }], 'test:route-to-audit');
+
+    await finish('routed', 'Plan: change src/node/x.js.\nWORKFLOW_RESULT: completed');
+    assert.equal(service.getCard('routed').columnId, 'quality-audit', 'the route back to audit is not undone');
+    assert.equal(service.getCard('routed').metadata.plan, undefined, 'no plan is handed to an executor');
+    await service.drainWorkflowQueue(board.id, {});
+    assert.equal(pool.calls.filter(call => call.stage === 'execute').length, 0, 'no execute run starts');
+  });
+
+  function holdCommitAndPassAudit(cardId, { audit = true } = {}) {
+    let card = service.getCard(cardId);
+    sg.commit([{
+      op: 'set',
+      path: `workflowCards/${card.id}`,
+      value: {
+        ...card,
+        metadata: {
+          ...card.metadata,
+          commitDecisionPending: { runId: 'run-audit', at: 1, owner: 'orchestrator' },
+        },
+      },
+    }], 'test:commit-wait');
+    if (audit) {
+      sg.commit([{
+        op: 'set',
+        path: `workflowChecks/${card.id}`,
+        value: {
+          cardId: card.id,
+          checks: {
+            audit: {
+              status: 'passed',
+              at: 1,
+            },
+          },
+        },
+      }], 'test:audit-pass');
+    }
+  }
+
+  it('admits the execute stage a commit-held card asks for with NEXT_STAGE', async () => {
+    readyCard('replan');
+    holdCommitAndPassAudit('replan', { audit: false });
+    await service.orchestrateWorkItem({ cardId: 'replan', force: true });
+    await finish('replan', 'Plan: change src/node/z.js after the owner confirmed the scope.\nWORKFLOW_RESULT: needs_follow_up\nNEXT_STAGE: execute');
+
+    assert.equal(service.getCard('replan').columnId, 'in-progress', 'the orchestrator asked for the execute stage');
+    await service.drainWorkflowQueue(board.id, {});
+    assert.equal(pool.calls.filter(call => call.stage === 'execute' && call.prompt.includes('Card replan')).length, 1,
+      'the execute run starts once the commit hold is lifted by the hand-off');
+  });
+
+  it('marks a passed audit stale when the orchestrator hands the held card to execute', async () => {
+    readyCard('reworked');
+    holdCommitAndPassAudit('reworked');
+    await service.orchestrateWorkItem({ cardId: 'reworked', force: true });
+    await finish('reworked', 'Plan: change src/node/z.js.\nWORKFLOW_RESULT: needs_follow_up\nNEXT_STAGE: execute');
+
+    let checks = sg.get('workflowChecks/reworked').checks;
+    assert.equal(checks.audit.status, 'stale', 'the audit approved the diff before the rework was planned');
+    assert.equal(service.getCard('reworked').metadata.commitDecisionPending, undefined);
+  });
+
+  it('keeps the commit hold and the audit approval when the orchestrator turn does not ask for execute', async () => {
+    readyCard('kept');
+    holdCommitAndPassAudit('kept');
+    await service.orchestrateWorkItem({ cardId: 'kept', force: true });
+    await finish('kept', 'The commit decision is still open.\nWORKFLOW_RESULT: needs_follow_up');
+
+    let card = service.getCard('kept');
+    assert.equal(card.metadata.commitDecisionPending?.runId, 'run-audit', 'the commit hold stays');
+    assert.equal(sg.get('workflowChecks/kept').checks.audit.status, 'passed', 'the audit approval stays');
+    assert.equal(card.metadata.plan, undefined, 'no plan is handed to an executor');
   });
 
   it('skips the planning turn of a low complexity card: no model call, its task is the plan in the execute stage', async () => {
@@ -252,7 +382,8 @@ describe('project orchestrator sessions', () => {
     assert.equal(runOf('gated').preparation.stage, 'execute');
 
     await finish('gated', 'Renamed the flag.\nWORKFLOW_RESULT: completed');
-    assert.equal(service.getCard('gated').columnId, 'quality-audit', 'the audit stage still runs');
+    assert.equal(service.getCard('gated').columnId, 'in-progress', 'the board does not send it to audit by itself');
+    await service.requestWorkflowTransition({ cardId: 'gated', toColumnId: 'quality-audit', reason: 'Ready for review.' });
     await service.orchestrateWorkItem({ cardId: 'gated', force: true });
     let audit = pool.calls.at(-1);
     assert.equal(audit.stage, 'audit');

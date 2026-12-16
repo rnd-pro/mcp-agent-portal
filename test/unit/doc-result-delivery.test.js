@@ -859,11 +859,25 @@ describe('release tail delivers the result document', () => {
     assert.equal(run.routing.reason, 'document_not_allowed');
   });
 
+  // The audit PASS closes nothing by itself: the orchestrator records its decision and the close delivers.
+  async function driveAndDecide(cardId) {
+    await drive(cardId);
+    assert.equal(service.getCard(cardId).columnId, 'quality-audit');
+    assert.equal(doc.writes.length, 0, 'nothing is delivered before the decision');
+    let decided = await service.commitCardForCard({
+      cardId,
+      decision: 'no_commit',
+      reason: 'The result is the document.',
+    });
+    assert.equal(decided.ok, true, decided.reason);
+    await drive(cardId);
+  }
+
   it('writes the work result onto the baseline and closes the card', async () => {
     createService();
     plantAuditedCard('delivered', '3');
 
-    await drive('delivered');
+    await driveAndDecide('delivered');
 
     let card = service.getCard('delivered');
     assert.equal(card.columnId, 'done');
@@ -877,31 +891,32 @@ describe('release tail delivers the result document', () => {
     assert.equal(card.metadata.resultDelivery.revision, '4');
   });
 
-  it('parks the card with the reason when the identity may not write the document', async () => {
+  it('returns the card to the orchestrator with the reason when the identity may not write the document', async () => {
     createService();
     plantAuditedCard('refused', '3');
     doc.failWrite = refusal('permission_denied', 'update_doc: The caller does not have permission');
 
-    await drive('refused');
+    await driveAndDecide('refused');
 
     let card = service.getCard('refused');
-    assert.notEqual(card.columnId, 'done');
-    assert.equal(card.metadata.escalation.kind, 'needs_decision');
+    assert.equal(card.columnId, 'quality-audit', 'the return moves no card');
+    assert.equal(card.metadata.escalation.kind, 'rework');
+    assert.equal(card.metadata.orchestratorReturns.cause, 'result_delivery');
     assert.match(card.metadata.escalation.lastEscalation.detail, /may not write the document/);
     assert.equal(card.metadata.resultDelivery.status, 'failed');
     assert.equal(card.metadata.resultDelivery.reason, 'permission_denied');
     assert.equal(doc.writes.length, 0);
   });
 
-  it('parks the card for a decision when the document changed since the work started', async () => {
+  it('returns the card to the orchestrator when the document changed since the work started', async () => {
     createService();
     plantAuditedCard('changed', '2');
 
-    await drive('changed');
+    await driveAndDecide('changed');
 
     let card = service.getCard('changed');
-    assert.notEqual(card.columnId, 'done');
-    assert.equal(card.metadata.escalation.kind, 'needs_decision');
+    assert.equal(card.columnId, 'quality-audit');
+    assert.equal(card.metadata.escalation.kind, 'rework');
     assert.match(card.metadata.escalation.lastEscalation.detail, /changed since the work started/);
     assert.equal(card.metadata.resultDelivery.status, 'conflict');
     assert.equal(card.metadata.resultDocument.baseRevision, null);

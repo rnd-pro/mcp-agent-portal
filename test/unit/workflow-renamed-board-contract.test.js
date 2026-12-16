@@ -145,7 +145,7 @@ describe('renamed-board composability contract', () => {
     assert.equal(service.getCard(card.id).columnId, 'build', 'delegation hand-off resolves queue→build by archetype');
   });
 
-  it('routes a terminal run to the renamed audit column on reconcile', async () => {
+  it('keeps a terminal run where it rests on a renamed board, then lets it move to the renamed audit column', async () => {
     let card = makeCard('build');
     let runId = 'run-renamed';
     let taskId = 'task-renamed';
@@ -165,7 +165,9 @@ describe('renamed-board composability contract', () => {
     await service.reconcileWorkflowRuntimeTasks({ boardId: BOARD_ID }, runtimeTasks);
 
     let advanced = service.getCard(card.id);
-    assert.equal(advanced.columnId, 'review', 'a completed run advances execute→audit by archetype');
+    assert.equal(advanced.columnId, 'build', 'a completed run moves no card');
+    let moved = service.requestTransition({ boardId: BOARD_ID, cardId: card.id, toColumnId: 'review', reason: 'Ready for review.' });
+    assert.equal(moved.status, 'accepted');
     assert.equal(sg.get(`workflowRuns/${runId}`).status, 'completed');
   });
 

@@ -1,6 +1,7 @@
 import { WebSocketServer } from 'ws';
 import path from 'node:path';
 import { getStateGraph } from '../state-graph.js';
+import { applyTaskSessionToChat } from '../session-id.js';
 import { fetchTaskResult } from './mcp-helpers.js';
 import { normalizeResourceGroup, prepareDelegateTaskCall, resolveChatCreationAgent } from './chat-delegate-routing.js';
 
@@ -163,8 +164,8 @@ export class ChatWsServer {
       let taskId = taskIdMatch?.[1];
 
       if (taskId) {
-        this.subscribe(taskId, ws, chatId);
         getStateGraph().updateChatTask(chatId, taskId);
+        this.subscribe(taskId, ws, chatId);
 
         if (this.mcpProxy.taskRouter) {
           this.mcpProxy.taskRouter.replayCachedNotifications(taskId);
@@ -294,6 +295,7 @@ export class ChatWsServer {
     this.chatSubscriptions.get(taskId).add(ws);
     if (chatId) {
       this.taskChatMap.set(taskId, chatId);
+      applyTaskSessionToChat(getStateGraph(), taskId, chatId);
     }
   }
 

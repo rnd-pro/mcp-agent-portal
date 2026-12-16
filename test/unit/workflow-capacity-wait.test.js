@@ -333,14 +333,16 @@ describe('workflow board: resource waiting is not failure (F2)', () => {
     assert.equal(service.getCard(card.id).columnId, 'needs-decision');
   });
 
-  it('stops an audit whose provider is disabled instead of re-driving it', async () => {
+  it('returns an audit whose provider is disabled to the orchestrator instead of re-driving it', async () => {
     let card = readyCard('disabled', { columnId: 'quality-audit', owner: 'qa-engineer' });
     let message = '❌ Provider "codex" is disabled on this installation. Task not started; it will not start on this provider.';
     pool.answer = refusalResult(message, { reason: 'provider_disabled', terminal: true, provider: 'codex', until: null, retryAfterMs: null });
     await service.orchestrateWorkItem({ cardId: card.id, mode: 'manual', force: true });
     let current = service.getCard(card.id);
-    assert.equal(current.columnId, 'needs-decision');
+    assert.equal(current.columnId, 'quality-audit');
     assert.deepEqual(current.recoveryFlags, []);
+    assert.equal(current.metadata.escalation.kind, 'rework');
+    assert.equal(current.metadata.orchestratorReturns.cause, 'route_refused');
     assert.match(current.metadata.escalation.lastEscalation.detail, /refused the audit route of disabled \(provider provider_disabled\)/);
     assert.deepEqual(runsOf(card.id).map(run => [run.status, run.routing?.reason]), [['failed', 'provider_disabled']]);
 
@@ -348,7 +350,12 @@ describe('workflow board: resource waiting is not failure (F2)', () => {
     service.updateWorkflowBoard({ patch: { mode: 'autonomous' }, actor: 'test', reason: 'test' });
     clock += 10 * 60_000;
     await service.reconcileWorkflowRuntimeTasks({ boardId: board.id }, new Map(), { drive: true });
-    assert.equal(pool.calls.length, 1, 'the refused audit is not started again');
+    await service.reconcileWorkflowEscalations({ boardId: board.id });
+    clock += 10 * 60_000;
+    await service.drainWorkflowQueue(board.id, {});
+    assert.equal(service.getCard(card.id).columnId, 'quality-audit', 'the orchestrator turn runs where the card rests');
+    assert.equal(pool.calls.filter(call => call.stage === 'audit').length, 1, 'the refused audit is not started again');
+    assert.deepEqual(pool.calls.slice(1).map(call => call.stage), ['orchestrate'], 'the orchestrator decides the next route');
   });
 
   it('answers a completion wait when the card settles, without polling', async () => {

@@ -21,20 +21,21 @@ export function columnLetter(index) {
 }
 
 /**
- * How the Google Sheets task source reads and writes one spreadsheet. Values are read as displayed; written
- * values are literal text (never parsed as numbers, dates or formulas).
+ * How the Google Sheets task source reads and writes one spreadsheet. Values are read as displayed. A written
+ * string is literal text (never parsed as a number, date or formula); a written number is a numeric cell.
  * @typedef {object} SheetsTransport
  * @property {string} access `mcp` or `rest`
  * @property {(range: string) => Promise<{ range?: string, values?: string[][] }>} readRange
- * @property {(sheet: string, cells: Array<{ row: number, column: number, value: string }>) => Promise<void>} writeCells
+ * @property {(sheet: string, cells: Array<{ row: number, column: number, value: string|number }>) => Promise<void>} writeCells
  *   1-based row and column numbers
+ * @property {() => Promise<string|undefined>} readTimeZone the spreadsheet's time zone
  * @property {(baseMs: number) => number} [pollDelayMs] how long to wait before the next poll
  */
 
 /**
  * The official Google Sheets MCP server, through the Google Workspace plugin's client for the task queue
- * (metered against the daily MCP quota). Writes use `update_spreadsheet` `updateCells` with `stringValue`
- * (`update_values` would parse `=1+1` or `0012` like typed input).
+ * (metered against the daily MCP quota). Writes use `update_spreadsheet` `updateCells` with `stringValue` or
+ * `numberValue` (`update_values` would parse `=1+1` or `0012` like typed input).
  * @param {object} options
  * @param {string} options.spreadsheetId
  * @param {{ callTool: (name: string, args: object) => Promise<any> }} options.client
@@ -70,6 +71,15 @@ export function createMcpSheetsTransport({ spreadsheetId, client, usage }) {
         range,
       })) ?? {};
     },
+    async readTimeZone() {
+      let answer = await client.callTool('get_spreadsheet', {
+        spreadsheetId,
+        fields: [
+          'properties.timeZone',
+        ],
+      });
+      return (answer?.content ?? answer)?.properties?.timeZone;
+    },
     async writeCells(sheet, cells) {
       let id = await sheetId(sheet);
       await client.callTool('update_spreadsheet', {
@@ -85,7 +95,9 @@ export function createMcpSheetsTransport({ spreadsheetId, client, usage }) {
               {
                 values: [
                   {
-                    userEnteredValue: {
+                    userEnteredValue: typeof value === 'number' ? {
+                      numberValue: value,
+                    } : {
                       stringValue: value,
                     },
                   },
@@ -148,6 +160,10 @@ export function createRestSheetsTransport({ spreadsheetId, getAccessToken, fetch
     access: 'rest',
     async readRange(range) {
       return api('GET', `${baseUrl}/values/${encodeURIComponent(range)}?valueRenderOption=FORMATTED_VALUE`);
+    },
+    async readTimeZone() {
+      let data = await api('GET', `${baseUrl}?fields=properties.timeZone`);
+      return data.properties?.timeZone;
     },
     async writeCells(sheet, cells) {
       let tab = quoteSheet(sheet);

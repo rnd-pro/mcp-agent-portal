@@ -21,8 +21,9 @@ const CARD_FIELDS = {
  * @param {object} options
  * @param {object[]} options.rows
  * @param {string} [options.dir] reuse a state directory (a restart)
+ * @param {string[]} [options.contextFields] row fields appended to the card description
  */
-export function createTrackerHarness({ rows, dir }) {
+export function createTrackerHarness({ rows, dir, contextFields = [] }) {
   let harness = createBoardHarness(dir ? {
     dir,
     load: true,
@@ -51,6 +52,7 @@ export function createTrackerHarness({ rows, dir }) {
     autoRun: {
       statuses: ['ready'],
     },
+    contextFields,
     cardFields: CARD_FIELDS,
   });
   let alerts = [];
@@ -67,6 +69,7 @@ export function createTrackerHarness({ rows, dir }) {
       notification: 'notification',
       output: 'output',
     },
+    contextFields,
     cardFields: CARD_FIELDS,
     claimedPatch: {
       status: 'In progress',

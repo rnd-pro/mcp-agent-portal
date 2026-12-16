@@ -125,6 +125,22 @@ describe('deriveWorkflowWaiting (F2 unified waiting record)', () => {
     assert.equal(w.wakeOn, 'reconcile');
   });
 
+  it('holds an audited card on its blockers instead of reporting a run error', () => {
+    let audited = card({ recoveryFlags: ['blocked', 'needs_resume'], blockers: ['Owner decision pending'] });
+    let w = deriveWorkflowWaiting(audited, { now: 10, auditPassed: true });
+    assert.equal(w.reason, 'hold');
+    assert.equal(w.owner, 'owner');
+    assert.deepEqual(w.blockers, ['Owner decision pending']);
+    assert.equal(deriveWorkflowWaiting(audited, { now: 10 }).reason, 'run_error', 'without a passed audit the flags are still a run error');
+  });
+
+  it('keeps a live recovery or an expired lease a run error even after a passed audit', () => {
+    let recovering = deriveWorkflowWaiting(card({ recoveryFlags: ['recovering'], blockers: ['x'] }), { now: 10, auditPassed: true });
+    assert.equal(recovering.reason, 'run_error');
+    let expired = deriveWorkflowWaiting(card({ recoveryFlags: ['needs_resume'] }), { now: 10, auditPassed: true, leaseExpired: true });
+    assert.equal(expired.reason, 'run_error');
+  });
+
   it('precedence: a person\'s turn outranks a machine backoff on the same card', () => {
     let w = deriveWorkflowWaiting(card({
       metadata: { escalation: { kind: 'needs_human', lastAt: 10, nextAttemptAt: 5000 } },

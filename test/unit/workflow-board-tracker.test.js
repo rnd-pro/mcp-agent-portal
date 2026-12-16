@@ -1,7 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { trackerBadge } from '../../web/panels/WorkflowBoard/workflow-board-tracker.js';
+import { trackerBadge, trackerControlState } from '../../web/panels/WorkflowBoard/workflow-board-tracker.js';
 import { cardMetaChips } from '../../web/panels/WorkflowBoard/workflow-card-presentation.js';
 
 const watching = {
@@ -61,6 +61,73 @@ describe('tracker queue on the workflow board', () => {
     });
     assert.equal(badge.variant, 'warning');
     assert.match(badge.title, /Sign in again/);
+  });
+
+  it('shows an owner pause as a warning and keeps a sign-in or failed poll ahead of it', () => {
+    let since = Date.now();
+    let paused = trackerBadge({
+      running: true,
+      authRequired: null,
+      watching,
+      lastPoll: {
+        at: since,
+        error: null,
+      },
+      ownerPause: {
+        since,
+      },
+    });
+    assert.equal(paused.variant, 'warning');
+    assert.match(paused.label, /paused/i);
+    assert.match(paused.title, /paused since/i);
+
+    let failedWhilePaused = trackerBadge({
+      running: true,
+      authRequired: null,
+      watching,
+      lastPoll: {
+        at: since,
+        error: 'refused',
+      },
+      ownerPause: {
+        since,
+      },
+    });
+    assert.equal(failedWhilePaused.variant, 'error');
+    assert.match(failedWhilePaused.title, /paused since/i);
+
+    let signInWhilePaused = trackerBadge({
+      running: true,
+      authRequired: {
+        message: 'Sign in again',
+      },
+      watching,
+      ownerPause: {
+        since,
+      },
+    });
+    assert.equal(signInWhilePaused.variant, 'warning');
+    assert.match(signInWhilePaused.title, /paused since/i);
+    assert.match(signInWhilePaused.title, /Sign in again/);
+  });
+
+  it('offers resume while paused and pause while running, and no control without a queue', () => {
+    assert.equal(trackerControlState(null), null);
+    assert.equal(trackerControlState({
+      running: false,
+    }), null);
+    assert.equal(trackerControlState({
+      running: true,
+      ownerPause: null,
+    }).endpoint, '/api/tracker-queue/pause');
+    let resume = trackerControlState({
+      running: true,
+      ownerPause: {
+        since: Date.now(),
+      },
+    });
+    assert.equal(resume.endpoint, '/api/tracker-queue/resume');
+    assert.equal(resume.icon, 'play_arrow');
   });
 
   it('marks a card that runs a tracker task with its task id', () => {

@@ -4,6 +4,7 @@ import path from 'node:path';
 import { tryFileLock } from '../ops/file-lock.js';
 import { createQueueJournal } from './queue-journal.js';
 import { createClaimWriter } from './tracker-claim.js';
+import { canonicalTasks } from './canonical-rows.js';
 import { createRowWriter } from './tracker-row-writes.js';
 import { createRedeliver } from './redeliver.js';
 import { createTrackerAlert } from './tracker-alert.js';
@@ -16,10 +17,8 @@ import { FINGERPRINT_VERSION } from './input-revision.js';
 import {
   DEFAULT_FIELDS,
   DEFAULT_NOTIFICATIONS,
-  fillTemplate,
   findTask,
   formatTrackerDate,
-  mappedPatch,
   taskFromRow,
   writtenFieldNames,
 } from './tracker-rows.js';
@@ -65,7 +64,7 @@ import {
  * @property {Record<string, string>} [failedPatch]
  * @property {Record<string, string>} [waitingPatch] fields written while a run waits for a person's decision;
  *   claimedPatch is written again once it runs on
- * @property {import('./tracker-rows.js').TrackerDateFormat} [dateFormat] for the startedAt and finishedAt fields
+ * @property {import('./tracker-rows.js').TrackerDateFormat} [dateFormat] for the startedAt, finishedAt and lastUpdate fields
  * @property {{ done?: string, failed?: string, waiting?: string, decision?: string }} [notifications] templates
  *   for the notification field; placeholders: {taskId} {owner} {sessionId} {reason}
  * @property {string[]} [contextFields] row fields that are part of the task input (as the dispatcher reads them)
@@ -78,6 +77,9 @@ import {
  * @property {number} [leaseTtlMs] claim lifetime; renewed while the task runs
  * @property {number} [settleMs] wait before re-reading a written claim (sources without compareAndSet)
  * @property {number} [maxWriteLagMs] longest trusted time from reading a free row to the claim write completing
+ * @property {() => boolean} [claimsHeld] read before each new claim: while true no ready task is claimed and a claim
+ *   left from before a restart is still adopted; running tasks keep their claims and write their results. A pause
+ *   that arrives during a poll may still let the claim being taken at that moment through.
  * @property {(alert: TrackerAlert) => void} [onAlert]
  * @property {import('./tracker-continuity.js').RuntimeFence|null} [fence] the runtime generation fence: once a newer
  *   generation owns the state, this queue polls no more and every row write is refused
@@ -118,6 +120,7 @@ export function createTrackerQueue(options) {
     now = () => Date.now(),
     sleep = ms => new Promise(resolve => setTimeout(resolve, ms)),
     fence = null,
+    claimsHeld = () => false,
   } = options;
   let source = options.source ? fencedSource(options.source, fence) : options.source;
   if (!source || !dispatcher || !workerId || !installationId || !stateDir) {
@@ -183,7 +186,7 @@ export function createTrackerQueue(options) {
     return !eligibleStatuses || eligibleStatuses.has(status);
   }
 
-  let { writeRow, withWrittenStatus, finish, reportProgress, renewClaim, acknowledge, reportAnswer, release } = createRowWriter({
+  let { writeRow, withWrittenStatus, finish, reportProgress, reportPause, claimedShown, claimStartPatch, renewClaim, acknowledge, reportAnswer, release, snapshotPatch, finishedPatch } = createRowWriter({
     source,
     fields,
     owner,
@@ -281,7 +284,8 @@ export function createTrackerQueue(options) {
       if (entry.state !== 'running') continue;
       // A task the owner paused keeps its claim and the pause acknowledgement until it resumes.
       if (entry.paused) {
-        if (await renewClaim(entry, task) === 'conflict') await yieldToClaimHolder(entry, task);
+        let shown = await reportPause(entry, task);
+        if (await renewClaim(shown, task) === 'conflict') await yieldToClaimHolder(shown, task);
         continue;
       }
       let report = runReport(await dispatcher.status(entry.sessionId ?? ''));
@@ -303,35 +307,6 @@ export function createTrackerQueue(options) {
     }
   }
 
-  // One row per stable task id: the row this installation claimed, else a claimed row, else a finished row
-  // (a re-published copy of a finished task stays a duplicate), else the first.
-  function canonicalTasks(tasks, result) {
-    let groups = new Map();
-    for (let task of tasks.filter(assignedHere)) {
-      if (!groups.has(task.taskId)) groups.set(task.taskId, []);
-      groups.get(task.taskId).push(task);
-    }
-    let canonical = [];
-    for (let [taskId, group] of groups) {
-      let entry = journal.get(taskId);
-      let chosen = group.find(task => task.rowKey === entry?.rowKey)
-        ?? group.find(task => task.claim)
-        ?? group.find(task => skipStatuses.has(task.status.toLowerCase()))
-        ?? group[0];
-      for (let task of group) {
-        if (task === chosen) continue;
-        result.skipped.push({
-          taskId,
-          rowKey: task.rowKey,
-          reason: 'duplicate',
-          duplicateOf: chosen.rowKey,
-        });
-      }
-      canonical.push(chosen);
-    }
-    return canonical;
-  }
-
   function skip(result, task, reason) {
     result.skipped.push({
       taskId: task.taskId,
@@ -342,7 +317,7 @@ export function createTrackerQueue(options) {
 
   async function claimNew(tasks, result) {
     let running = journal.active().length;
-    for (let task of canonicalTasks(tasks, result)) {
+    for (let task of canonicalTasks({ tasks, assignedHere, journal, skipStatuses, result })) {
       if (!takenHere(task)) continue;
       // A task released by a reassignment is claimed afresh when it comes back (a new ownership check).
       let entry = journal.get(task.taskId);
@@ -355,6 +330,10 @@ export function createTrackerQueue(options) {
       // A claim intent from before a restart: the row may already hold this installation's claim.
       let adopted = intent ? await adoptClaimIntent({ intent, readTasks, owner, settleMs, now, sleep }) : null;
       if (intent && !adopted) restoreIntent(intent);
+      if (claimsHeld() && !adopted) {
+        skip(result, task, 'paused');
+        continue;
+      }
       if (!task.title) {
         skip(result, task, 'no_title');
         continue;
@@ -398,12 +377,8 @@ export function createTrackerQueue(options) {
       }
       // The claim takes the task at the input revision the row states now.
       let snapshot = inputSnapshot(fresh.fields, inputFields);
-      let startPatch = {
-        ...claimedPatch,
-        ...mappedPatch([
-          [fields.startedAt, formatTrackerDate(now(), dateFormat)],
-        ]),
-      };
+      let shown = claimedShown();
+      let startPatch = claimStartPatch();
       /** @type {JournalEntry} */
       let claimed = withWrittenStatus({
         ...(entry ? { handled: entry.handled } : {}),
@@ -411,6 +386,7 @@ export function createTrackerQueue(options) {
         rowKey: fresh.rowKey,
         token: claim.token,
         state: 'claimed',
+        shown,
         claimedStatus: fresh.status,
         lastStatus: fresh.status,
         revision: (entry?.revision ?? 0) + (entry?.fingerprint === snapshot.fingerprint ? 0 : 1),
@@ -450,10 +426,11 @@ export function createTrackerQueue(options) {
     lockStaleMs,
     readTasks,
     writeRow,
+    finishedPatch,
+    snapshotPatch,
     donePatch,
     fields,
     notifications,
-    dateFormat,
     now,
     owner,
     dispatcher,

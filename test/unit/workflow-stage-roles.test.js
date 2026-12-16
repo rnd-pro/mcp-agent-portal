@@ -242,4 +242,10 @@ describe('rework delta brief', () => {
     assert.match(brief, /Still to do, checked against the worktree:\n- Empty state is shown\n- Tests pass/);
     assert.doesNotMatch(reworkDeltaBrief({ changedBody: null }), /Stopped/);
   });
+
+  test('a fresh session brief does not claim the session already holds the full brief', () => {
+    let brief = reworkDeltaBrief({ reason: 'Audit: fix the test name.', sessionHoldsBrief: false });
+    assert.doesNotMatch(brief, /already holds the full brief/);
+    assert.match(brief, /Audit: fix the test name\./);
+  });
 });

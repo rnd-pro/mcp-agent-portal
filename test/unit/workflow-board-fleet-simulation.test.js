@@ -8,6 +8,7 @@ import { DEFAULT_WORKFLOW_BOARD_ID } from '../../src/iso/workflow-board.js';
 import { StateGraph } from '../../src/node/state-graph.js';
 import { createWorkflowBoardService } from '../../src/node/workflow-board-service.js';
 import { humanPrincipal } from '../../src/node/server/principal.js';
+import { decideTurn } from './support/sim-orchestrator.js';
 
 // Fleet simulation: extends the single-card chain simulator to MULTIPLE cards driven through the same
 // real reconcile tick — the product's actual use case (autonomous parallel work: many cards, many
@@ -100,15 +101,16 @@ describe('workflow board fleet simulation (multi-card liveness)', () => {
 
     // Map a running pool task to its card via the task record the service stamps, then pull that
     // card's next scripted outcome. Cards not in the script fall through to a passing filler.
-    let applyOutcomes = (scripts) => {
+    let applyOutcomes = async (scripts) => {
       let applied = 0;
       for (let task of tasks.values()) {
         if (task.status !== 'running') continue;
         let stamped = sg.get(`tasks/${task.id}`);
         let cardId = stamped?.workflowCardId ?? stamped?.workflow?.cardId ?? null;
         let queue = cardId && scripts.has(cardId) ? scripts.get(cardId) : null;
-        let key = queue && queue.length ? queue.shift() : 'ok_pass';
-        let outcome = OUTCOMES[key] ?? OUTCOMES.ok_pass;
+        let decision = await decideTurn(service, sg, task.id);
+        let key = !decision && queue && queue.length ? queue.shift() : 'ok_pass';
+        let outcome = decision ? { status: 'completed', text: decision } : OUTCOMES[key] ?? OUTCOMES.ok_pass;
         task.status = outcome.status;
         task.updatedAt = simNow;
         task.completedAt = simNow;
@@ -147,7 +149,7 @@ describe('workflow board fleet simulation (multi-card liveness)', () => {
       for (let i = 0; i < MAX_ITERATIONS; i++) {
         await service.reconcileTick.tickOnce();
         if (onTick) onTick(i);
-        let applied = applyOutcomes(map);
+        let applied = await applyOutcomes(map);
         let hash = boardHash();
         if (hash === lastHash && !applied) {
           let at = nextTimer();

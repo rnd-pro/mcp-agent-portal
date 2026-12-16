@@ -1,5 +1,6 @@
 const RESULT_LINE_PATTERN = /^[ \t]*WORKFLOW_RESULT:[ \t]*([a-z_]+)/gim;
 const PROOF_LINE_PATTERN = /^[ \t]*(?:COMPLETION_PROOF|RELEASE_AUTH_PACKET)[ \t]*:[ \t]*(PASS|FAIL)\b/gim;
+const NEXT_STAGE_LINE_PATTERN = /^[ \t]*NEXT_STAGE[ \t]*:[ \t]*([a-z_]+)\b/gim;
 
 /**
  * The result of a run's final answer: the value of its last WORKFLOW_RESULT line. Only a line that starts with the
@@ -19,4 +20,15 @@ export function lastWorkflowResult(text) {
  */
 export function proofLineVerdicts(text) {
   return [...String(text ?? '').matchAll(PROOF_LINE_PATTERN)].map(match => match[1].toLowerCase());
+}
+
+/**
+ * The stage a final answer asks for with its last NEXT_STAGE line, lower-cased, or null. Only a line that starts
+ * with the marker counts.
+ * @param {string|null|undefined} text
+ * @returns {string|null}
+ */
+export function nextStageRequest(text) {
+  let matches = [...String(text ?? '').matchAll(NEXT_STAGE_LINE_PATTERN)];
+  return matches.length ? matches.at(-1)[1].toLowerCase() : null;
 }

@@ -6,7 +6,7 @@ import path from 'node:path';
 
 import { createTrackerHarness } from './fixtures/tracker-main-board.js';
 import { documentIdOf } from '../../src/node/orchestration/main-intake.js';
-import { isWakeDrivingReturn } from '../../src/iso/workflow-board.js';
+import { isWakeDrivingReturn, normalizeWorkflowReturnEvent } from '../../src/iso/workflow-board.js';
 
 // MAIN's tracker intake on the TEST path: a JSON task file, the board with an Agent Pool stub.
 describe('MAIN tracker intake and input revisions', () => {
@@ -122,7 +122,7 @@ describe('MAIN tracker intake and input revisions', () => {
 
     await harness.finish(cardId, 'Wrote one page.');
     assert.equal(harness.sg.get(`workflowRuns/${executeRun.id}`).status, 'completed');
-    assert.equal(service.getCard(cardId).columnId, 'ready', 'the finished stage hands the card to the orchestrate column');
+    assert.equal(service.getCard(cardId).columnId, 'in-progress', 'the finished stage leaves the card for the orchestrator to move');
     assert.notEqual(service.getCard(cardId).metadata.plan?.runId, executeRun.id, 'the result waits for the orchestrator decision');
     await service.reconcileWorkflowEscalations({ boardId: harness.board.id });
     let woken = harness.runOf(cardId);
@@ -186,9 +186,56 @@ describe('MAIN tracker intake and input revisions', () => {
     assert.equal(harness.sg.get(`workflowRuns/${executeRun.id}`).status, 'completed');
     assert.equal(harness.pool.calls.length, callsBefore + 1, 'the drive boundary starts one orchestrator turn');
     let brief = harness.pool.calls.at(-1).prompt;
+    let stale = service.getCard(cardId).metadata.returns.find(item => item.runId === executeRun.id);
+    assert.deepEqual(stale.payload, { staleRevision: { runInputRevision: 1, currentRevision: 2 } }, 'the stale completion carries its revisions in the payload');
     assert.match(brief, /input revision 1; the task is now at revision 2/, 'the brief names the revision the stage worked on and the current one');
     assert.match(brief, /Task input revision 2 changed/, 'the brief carries the revision wake');
     assert.match(brief, /answer_owner/);
+  });
+
+  function injectRoutedCompletion(cardId, runId, { payload = null } = {}) {
+    let card = harness.service.getCard(cardId);
+    let returnEvent = normalizeWorkflowReturnEvent({
+      kind: 'completed',
+      detail: 'This run worked on input revision 1; the task is now at revision 2. The result stands, needs rework, or is replanned: decide.',
+      payload,
+    }, { correlationId: cardId, eventId: 'routed-completion-1', routed: true, runId, now: harness.clock.value });
+    harness.sg.commit([
+      {
+        op: 'set',
+        path: `workflowCards/${cardId}`,
+        value: {
+          ...card,
+          metadata: { ...card.metadata, returns: [...(card.metadata.returns ?? []), returnEvent] },
+        },
+      },
+    ]);
+  }
+
+  it('does not treat a completed return that only mentions an input revision as a stale-revision return', async () => {
+    harness = newHarnessWithPage();
+    let { service } = harness;
+    let cardId = 'tracker-t-1';
+    await harness.poll();
+    await harness.finish(cardId, 'Plan: write one page.');
+    injectRoutedCompletion(cardId, harness.runOf(cardId).id);
+    await service.orchestrateWorkItem({ cardId, force: true });
+    let executePrompt = harness.pool.calls.at(-1).prompt;
+    assert.equal(harness.runOf(cardId).routing.stage, 'execute');
+    assert.match(executePrompt, /input revision 1; the task is now at revision 2/, 'the unmarked return is an ordinary intermediate return');
+  });
+
+  it('keeps a marked stale-revision return out of the execute prompt', async () => {
+    harness = newHarnessWithPage();
+    let { service } = harness;
+    let cardId = 'tracker-t-1';
+    await harness.poll();
+    await harness.finish(cardId, 'Plan: write one page.');
+    injectRoutedCompletion(cardId, harness.runOf(cardId).id, { payload: { staleRevision: { runInputRevision: 1, currentRevision: 2 } } });
+    await service.orchestrateWorkItem({ cardId, force: true });
+    let executePrompt = harness.pool.calls.at(-1).prompt;
+    assert.equal(harness.runOf(cardId).routing.stage, 'execute');
+    assert.doesNotMatch(executePrompt, /input revision 1; the task is now at revision 2/, 'the stale completion is not in the execute prompt');
   });
 
   it('keeps the revision wake and the stale completion out of every prompt after the orchestrator brief', async () => {
@@ -418,6 +465,45 @@ describe('MAIN tracker intake and input revisions', () => {
     let card = harness.service.getCard(cardId);
     assert.match(card.metadata.humanAnswer.answer, /^Tracker owner response on row 1 \(revision 1\): the status was set to "In progress"/);
     assert.equal(harness.records('intake', cardId).filter(record => record.kind === 'owner_response').length, 1);
+  });
+
+  it('keeps the work revision when an owner answer only adds Input Context, and replans when the description changes', async () => {
+    harness = createTrackerHarness({
+      rows: [
+        {
+          id: 'T-9',
+          title: 'Tidy the index',
+          description: 'Add the new pages.',
+          notes: '',
+        },
+      ],
+      contextFields: ['notes'],
+    });
+    await harness.poll();
+    let cardId = 'tracker-t-9';
+    await harness.finish(cardId, 'Plan: ask the owner which template to use.');
+    harness.moveCard(cardId, 'needs-decision');
+    await harness.poll();
+    let before = harness.service.getCard(cardId);
+    let workRevision = before.metadata.tracker.workRevision ?? before.metadata.tracker.revision;
+
+    harness.editRow('T-9', { notes: 'Use the 2026 template.' });
+    assert.deepEqual((await harness.poll()).events, []);
+    let answered = await harness.poll(1_500);
+    assert.deepEqual(answered.events.map(item => item.kind), ['owner_response']);
+    let card = harness.service.getCard(cardId);
+    assert.equal(card.metadata.tracker.workRevision ?? card.metadata.tracker.revision, workRevision,
+      'the work revision is unchanged, so an audit approval of the unchanged diff stays valid');
+    assert.equal(card.columnId, before.columnId, 'the card is not replanned');
+    assert.match(card.body, /notes: Use the 2026 template\./, 'the context reaches the card');
+    assert.match(card.metadata.humanAnswer.answer, /Tracker owner response on row 1/);
+
+    harness.editRow('T-9', { description: 'Add the new pages and the sitemap.' });
+    await harness.poll();
+    await harness.poll(1_500);
+    let changed = harness.service.getCard(cardId);
+    assert.notEqual(changed.metadata.tracker.workRevision ?? changed.metadata.tracker.revision, workRevision,
+      'a changed description is a work change');
   });
 
   it('names the result document of the row on the card, and a new document when the row names another', async () => {

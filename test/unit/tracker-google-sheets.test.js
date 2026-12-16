@@ -7,6 +7,7 @@ import path from 'node:path';
 import { createWorkspaceService } from '../../src/node/google-workspace/workspace-service.js';
 import { createServiceRegistry } from '../../src/node/plugins/plugin-services.js';
 import { columnLetter, rangeStart } from '../../src/node/tracker-queue/google-sheets-source.js';
+import { sheetCellValue } from '../../src/node/tracker-queue/google-sheets-values.js';
 import { createTaskSource } from '../../src/node/tracker-queue/task-sources.js';
 import { createTrackerQueue } from '../../src/node/tracker-queue/tracker-queue.js';
 import { createFakeGoogle, createInstallationClock, createMemorySecrets, signInFake } from './fixtures/fake-google-sheets.js';
@@ -40,8 +41,51 @@ const FIELDS = {
   output: 'Output',
 };
 
-function taskRow(values) {
-  return HEADER.map(name => values[name] ?? '');
+function taskRow(values, header = HEADER) {
+  return header.map(name => values[name] ?? '');
+}
+
+const FORMATS = {
+  'Started': 'datetime',
+  'Finished': 'datetime',
+  'Start': 'datetime',
+  'Finish': 'datetime',
+  'Progress': 'percent',
+  'Last Update': 'datetime',
+};
+
+const RUN_HEADER = [
+  ...HEADER,
+  'Progress',
+  'Stage',
+  'Last Update',
+];
+const RUN_FIELDS = {
+  ...FIELDS,
+  progress: 'Progress',
+  stage: 'Stage',
+  lastUpdate: 'Last Update',
+};
+// 20:30 UTC is 02:00 of the next day in the sheet's zone.
+const SHEET_TIME_ZONE = 'Asia/Kolkata';
+const CLOCK_START = Date.UTC(2026, 11, 16, 20, 30);
+
+// The date serial of a wall time: days since 1899-12-30.
+function serial(...wall) {
+  return (Date.UTC(...wall) - Date.UTC(1899, 11, 30)) / 86_400_000;
+}
+
+function fixedClock() {
+  let clock = CLOCK_START;
+  return {
+    now: () => clock,
+    sleep: async (ms) => {
+      clock += ms;
+    },
+    advance(ms) {
+      clock += ms;
+    },
+  };
 }
 
 for (let access of [
@@ -61,11 +105,13 @@ for (let access of [
     });
   });
 
-  function setup(grid, options = {}) {
+  function setup(grid, options = {}, spreadsheet = {}) {
     let google = createFakeGoogle({
       spreadsheetId: SPREADSHEET_ID,
       sheet: SHEET,
       grid,
+      formats: FORMATS,
+      ...spreadsheet,
     });
     let secrets = createMemorySecrets();
     let workspace = createWorkspaceService({
@@ -236,6 +282,140 @@ for (let access of [
     assert.ok(!Number.isNaN(Date.parse(row.Finished)));
   });
 
+  function setupRun(cells = {}) {
+    return setup([
+      RUN_HEADER,
+      taskRow({
+        'Task ID': 'T-1',
+        'Agent ID': 'worker-1',
+        'Status': 'New',
+        'Task': 'Measure',
+        ...cells,
+      }, RUN_HEADER),
+    ], {}, {
+      timeZone: SHEET_TIME_ZONE,
+    });
+  }
+
+  function rawCell(google, name) {
+    return google.cell(2, RUN_HEADER.indexOf(name) + 1);
+  }
+
+  it('writes progress as a fraction and times as date serials in the sheet time zone', async () => {
+    let { google, source } = setupRun();
+    let runs = dispatcher({
+      state: 'running',
+      progress: 95,
+      stage: '=1+1',
+    });
+    let clock = fixedClock();
+    let queue = queueFor(source, {
+      dispatcher: runs,
+      fields: RUN_FIELDS,
+      ...clock,
+    });
+
+    await queue.poll();
+
+    assert.equal(rawCell(google, 'Progress'), 0);
+    assert.ok(Math.abs(rawCell(google, 'Started') - serial(2026, 11, 17, 2, 0)) < 1 / 86_400);
+    assert.equal(rawCell(google, 'Last Update'), rawCell(google, 'Started'));
+
+    clock.advance(90 * 60_000);
+    await queue.poll();
+
+    assert.equal(rawCell(google, 'Progress'), 0.95);
+    assert.ok(Math.abs(rawCell(google, 'Last Update') - serial(2026, 11, 17, 3, 30)) < 1 / 86_400);
+    assert.equal(rawCell(google, 'Stage'), '=1+1');
+
+    runs.report = {
+      state: 'done',
+      output: '=HYPERLINK("https://example.test")',
+    };
+    await queue.poll();
+
+    assert.equal(rawCell(google, 'Progress'), 1);
+    assert.equal(typeof rawCell(google, 'Finished'), 'number');
+    assert.equal(rawCell(google, 'Output'), '=HYPERLINK("https://example.test")');
+    assert.ok(google.state.writes.every(write => write.access === access && write.literal));
+    let numeric = new Set(google.state.writes.flatMap(write => write.cells)
+      .filter(cell => typeof cell.value === 'number')
+      .map(cell => RUN_HEADER[cell.column - 1]));
+    assert.deepEqual([...numeric].sort(), [
+      'Finished',
+      'Last Update',
+      'Progress',
+      'Started',
+    ]);
+  });
+
+  it('treats its own native values as no change across polls and restarts', async () => {
+    let { google, source } = setupRun();
+    let events = [];
+    let runs = {
+      ...dispatcher({
+        state: 'running',
+        progress: 40,
+        stage: 'Execute',
+      }),
+      async applyEvent(sessionId, task, event) {
+        events.push(event.kind);
+        return {};
+      },
+    };
+    let options = {
+      dispatcher: runs,
+      fields: RUN_FIELDS,
+      coalesceMs: 0,
+      ...fixedClock(),
+    };
+    let queue = queueFor(source, options);
+    await queue.poll();
+    await queue.poll();
+    let writes = google.state.writes.length;
+
+    let again = await queue.poll();
+    let restarted = await queueFor(source, options).poll();
+
+    assert.equal(rawCell(google, 'Progress'), 0.4);
+    assert.equal(google.state.writes.length, writes);
+    assert.deepEqual([...again.events, ...restarted.events], []);
+    assert.deepEqual(restarted.claimed, []);
+    assert.deepEqual(events, []);
+  });
+
+  it('writes native values when a failed task is redelivered, and a date without a time of day', async () => {
+    let { google, source } = setupRun();
+    let runs = dispatcher({
+      state: 'failed',
+      reason: 'audit',
+    });
+    let queue = queueFor(source, {
+      dispatcher: runs,
+      fields: RUN_FIELDS,
+      dateFormat: 'date',
+      ...fixedClock(),
+    });
+    await queue.poll();
+    await queue.poll();
+
+    let result = await queue.redeliver({
+      taskId: 'T-1',
+      sessionId: 'session-T-1',
+    });
+
+    assert.deepEqual(result, {
+      ok: true,
+      idempotent: false,
+    });
+    assert.equal(rawCell(google, 'Progress'), 1);
+    for (let name of [
+      'Started',
+      'Finished',
+      'Last Update',
+    ]) assert.equal(rawCell(google, name), serial(2026, 11, 17), name);
+  });
+
   it('runs on a sheet without claim and session columns, keeping the claim in the notification column', async () => {
     let header = [
       'Agent ID',
@@ -332,7 +512,11 @@ for (let access of [
         'Agent ID': 'worker-1',
         'Task': 'Break',
       }),
-    ]);
+    ], {}, {
+      formats: {
+        Finished: 'date',
+      },
+    });
     let runs = dispatcher();
     let queue = queueFor(source, {
       dispatcher: runs,
@@ -495,5 +679,25 @@ for (let access of [
     assert.equal(result.skipped[0].reason, 'missing_fields');
     assert.match(alerts[0].message, /Session/);
     assert.equal(google.state.writes.length, 0);
+  });
+});
+
+describe('google sheets cell values', () => {
+  let at = (epochMs, timeZone) => sheetCellValue({
+    type: 'time',
+    epochMs,
+    dateOnly: false,
+  }, timeZone);
+  let noon = (month, day) => Date.UTC(2026, month, day, 12);
+
+  it('follows the zone through daylight saving and reads offset zones', () => {
+    assert.equal(at(noon(0, 15), 'America/New_York'), serial(2026, 0, 15, 7));
+    assert.equal(at(noon(6, 15), 'America/New_York'), serial(2026, 6, 15, 8));
+    assert.equal(at(noon(6, 15), 'GMT-07:00'), serial(2026, 6, 15, 5));
+  });
+
+  it('keeps text as text', () => {
+    assert.equal(sheetCellValue('0012', null), '0012');
+    assert.equal(sheetCellValue(undefined, null), '');
   });
 });

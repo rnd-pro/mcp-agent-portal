@@ -1,3 +1,4 @@
+import { sheetCellValue } from './google-sheets-values.js';
 import { columnLetter, createMcpSheetsTransport, createRestSheetsTransport, quoteSheet } from './google-sheets-transports.js';
 import { assertRowGuard, registerTaskSourceType } from './task-sources.js';
 
@@ -62,8 +63,9 @@ function rowFields(columns, cells, firstColumn) {
 /**
  * A Google Sheets tab as a tracker task source. The header row names the fields (map task roles to header names
  * with the queue's `fields` option); each later non-empty row is a task and its row key is the sheet row number.
- * Values are read as displayed and written as literal text (never parsed as formulas). Sheets has no usable
- * conditional write, so the source has no `compareAndSet` and claims use the queue's timed claim-and-verify;
+ * Values are read as displayed. Progress and time values are written as numbers (a fraction, and a date serial of
+ * the wall time in the spreadsheet's time zone), everything else as literal text (never parsed as formulas).
+ * Sheets has no usable conditional write, so the source has no `compareAndSet` and claims use the queue's timed claim-and-verify;
  * each write first re-reads the header and the row and refuses to write when the guarded values changed.
  * @param {GoogleSheetsSourceConfig} config
  * @param {{ transport: import('./google-sheets-transports.js').SheetsTransport }} deps
@@ -79,6 +81,17 @@ export function createGoogleSheetsTaskSource(config, deps = {}) {
   let { transport } = deps;
   let tab = quoteSheet(sheet);
 
+  /** @type {string|null} read once, on the first write of a time */
+  let timeZone = null;
+
+  async function timeZoneFor(patch) {
+    if (timeZone || !Object.values(patch).some(value => typeof value === 'object' && value?.type === 'time')) return timeZone;
+    let zone = await transport.readTimeZone();
+    if (!zone) throw new Error('The tracker sheet reports no time zone, so no date or time can be written.');
+    timeZone = zone;
+    return timeZone;
+  }
+
   function rowNumber(rowKey) {
     let row = Number(rowKey);
     if (!Number.isInteger(row) || row <= headerRow) throw new Error(`Tracker row ${rowKey} is not a task row.`);
@@ -88,6 +101,7 @@ export function createGoogleSheetsTaskSource(config, deps = {}) {
   return {
     id: `google-sheets:${spreadsheetId}/${sheet}`,
     fixedFields: true,
+    nativeValues: true,
     ...(transport.pollDelayMs ? { pollDelayMs: baseMs => transport.pollDelayMs(baseMs) } : {}),
 
     async listRows() {
@@ -109,6 +123,8 @@ export function createGoogleSheetsTaskSource(config, deps = {}) {
 
     async updateRow(rowKey, patch, guard) {
       let row = rowNumber(rowKey);
+      // Read before the row, so nothing comes between the guard check and the write.
+      let zone = await timeZoneFor(patch);
       let headerRange = await transport.readRange(`${tab}!${headerRow}:${headerRow}`);
       let rowRange = await transport.readRange(`${tab}!${row}:${row}`);
       let headerStart = rangeStart(headerRange?.range).column;
@@ -120,7 +136,7 @@ export function createGoogleSheetsTaskSource(config, deps = {}) {
         return {
           row,
           column,
-          value: String(value ?? ''),
+          value: sheetCellValue(value, zone),
         };
       });
       if (cells.length) await transport.writeCells(sheet, cells);

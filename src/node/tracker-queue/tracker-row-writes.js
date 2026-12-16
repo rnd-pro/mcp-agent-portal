@@ -2,7 +2,33 @@
 // acknowledgements of logical events, the release of a task that left this worker, and the result.
 // Every write records the status it wrote, so the queue never takes its own status update for an event.
 import { rowGuard } from './tracker-claim.js';
-import { fillTemplate, formatClaim, formatTrackerDate, mappedPatch } from './tracker-rows.js';
+import { fillTemplate, formatClaim, mappedPatch, progressCell, timeCell } from './tracker-rows.js';
+
+const CLAIMED_STAGE = 'Claimed';
+const PAUSED_STAGE = 'Paused by owner';
+
+function reportedState(report) {
+  return report.state === 'waiting' ? `waiting:${report.kind ?? ''}:${report.reason ?? ''}` : 'running';
+}
+
+function shownOf(report, previous = {}) {
+  return {
+    progress: report.progress ?? previous.progress,
+    stage: report.stage ?? previous.stage,
+  };
+}
+
+function sameShown(shown, previous = {}) {
+  return shown.progress === previous.progress && shown.stage === previous.stage;
+}
+
+// Only the progress and stage that differ from what the row last showed.
+function progressPatch(source, fields, shown, previous = {}) {
+  return mappedPatch([
+    ...(shown.progress !== undefined && shown.progress !== previous.progress ? [[fields.progress, progressCell(source, shown.progress)]] : []),
+    ...(shown.stage !== undefined && shown.stage !== previous.stage ? [[fields.stage, shown.stage]] : []),
+  ]);
+}
 
 /**
  * @param {object} context
@@ -53,7 +79,31 @@ export function createRowWriter(context) {
     ]);
   }
 
+  function timePatch(field) {
+    return field ? {
+      [field]: timeCell(source, now(), dateFormat),
+    } : {};
+  }
+
+  function lastUpdatePatch() {
+    return timePatch(fields.lastUpdate);
+  }
+
+  function finishedPatch() {
+    return timePatch(fields.finishedAt);
+  }
+
+  function snapshotPatch(shown) {
+    return {
+      ...progressPatch(source, fields, shown),
+      ...lastUpdatePatch(),
+    };
+  }
+
   async function finish(entry, task, state, reason, result, report = {}) {
+    let shown = state === 'done'
+      ? { progress: 100, stage: 'Done' }
+      : { progress: entry.shown?.progress, stage: `Failed: ${reason ?? report.reason ?? 'run failed'}` };
     if (task && task.claim?.token === entry.token) {
       let message = report.notification ?? fillTemplate(notifications[state], {
         taskId: entry.taskId,
@@ -65,11 +115,13 @@ export function createRowWriter(context) {
       await writeRow(task, {
         [fields.claim]: '',
         ...(state === 'done' ? patches.done : patches.failed),
+        ...finishedPatch(),
         ...mappedPatch([
-          [fields.finishedAt, formatTrackerDate(now(), dateFormat)],
           [fields.notification, message],
           ...(report.output ? [[fields.output, report.output]] : []),
         ]),
+        ...progressPatch(source, fields, shown, entry.shown),
+        ...lastUpdatePatch(),
       });
       try {
         await onDelivered({
@@ -87,6 +139,7 @@ export function createRowWriter(context) {
       ...withWrittenStatus(entry, state === 'done' ? patches.done : patches.failed),
       state,
       ...(reason ? { reason } : {}),
+      shown,
       updatedAt: now(),
     });
     result.finished.push({
@@ -101,32 +154,79 @@ export function createRowWriter(context) {
 
   // Running and waiting runs report their state to the row once per change: a decision wait writes
   // waitingPatch and alerts, other waits only a note, and running again clears the note.
+  // A changed state or snapshot (progress, stage) is one write with its note or status; the last update follows it.
   async function reportProgress(entry, task, report) {
     let waiting = report.state === 'waiting';
-    let reported = waiting ? `waiting:${report.kind ?? ''}:${report.reason ?? ''}` : 'running';
-    if (!task || task.claim?.token !== entry.token || (entry.reported ?? 'running') === reported) return entry;
+    let reported = reportedState(report);
+    if (!task || task.claim?.token !== entry.token) return entry;
+    let stateChanged = (entry.reported ?? 'running') !== reported;
+    let shown = shownOf(report, entry.shown);
+    let shownChanged = !sameShown(shown, entry.shown);
+    if (!stateChanged && !shownChanged) return entry;
     let decision = waiting && report.kind === 'decision';
-    let wasDecision = String(entry.reported ?? '').startsWith('waiting:decision:');
-    let note = waiting ? fillTemplate(notifications[decision ? 'decision' : 'waiting'], {
-      taskId: entry.taskId,
-      owner,
-      sessionId: entry.sessionId ?? '',
-      reason: report.reason ?? report.kind ?? 'waiting',
-    }) : (entry.answerText ?? '');
-    let statusPatch = decision ? patches.waiting : wasDecision ? patches.claimed : {};
-    let updated = withWrittenStatus({
+    let patch = {};
+    let updated = {
       ...entry,
-      reported,
-      note,
+      shown,
       updatedAt: now(),
-    }, statusPatch);
-    await writeRow(task, {
-      ...statusPatch,
-      ...notePatch(updated),
-    });
+    };
+    if (stateChanged) {
+      let wasDecision = String(entry.reported ?? '').startsWith('waiting:decision:');
+      let note = waiting ? fillTemplate(notifications[decision ? 'decision' : 'waiting'], {
+        taskId: entry.taskId,
+        owner,
+        sessionId: entry.sessionId ?? '',
+        reason: report.reason ?? report.kind ?? 'waiting',
+      }) : (entry.answerText ?? '');
+      let statusPatch = decision ? patches.waiting : wasDecision ? patches.claimed : {};
+      updated = withWrittenStatus({
+        ...updated,
+        reported,
+        note,
+      }, statusPatch);
+      Object.assign(patch, statusPatch, notePatch(updated));
+    }
+    if (shownChanged) Object.assign(patch, progressPatch(source, fields, shown, entry.shown));
+    if (Object.keys(patch).length) {
+      Object.assign(patch, lastUpdatePatch());
+      await writeRow(task, patch);
+    }
     journal.put(updated);
-    if (decision) alert('task_needs_decision', `Task ${entry.taskId} needs a decision: ${report.reason ?? 'see the board'}.`, entry.taskId);
+    if (decision && stateChanged) alert('task_needs_decision', `Task ${entry.taskId} needs a decision: ${report.reason ?? 'see the board'}.`, entry.taskId);
     return updated;
+  }
+
+  // The stage a run shows while the queue does not ask the dispatcher, such as the owner's pause.
+  async function reportStage(entry, task, shown) {
+    if (!task || task.claim?.token !== entry.token || sameShown(shown, entry.shown)) return entry;
+    let patch = {
+      ...progressPatch(source, fields, shown, entry.shown),
+      ...lastUpdatePatch(),
+    };
+    if (Object.keys(patch).length) await writeRow(task, patch);
+    let updated = {
+      ...entry,
+      shown,
+      updatedAt: now(),
+    };
+    journal.put(updated);
+    return updated;
+  }
+
+  function reportPause(entry, task) {
+    return reportStage(entry, task, { progress: entry.shown?.progress, stage: PAUSED_STAGE });
+  }
+
+  function claimedShown() {
+    return { progress: 0, stage: CLAIMED_STAGE };
+  }
+
+  function claimStartPatch() {
+    return {
+      ...patches.claimed,
+      ...timePatch(fields.startedAt),
+      ...snapshotPatch(claimedShown()),
+    };
   }
 
   /**
@@ -149,6 +249,7 @@ export function createRowWriter(context) {
     let expiresAt = now() + leaseTtlMs;
     await writeRow(task, {
       [fields.claim]: claimCell(entry, expiresAt),
+      ...lastUpdatePatch(),
     });
     journal.put({
       ...entry,
@@ -205,18 +306,25 @@ export function createRowWriter(context) {
    * @returns {Promise<object>}
    */
   async function release(entry, task, state, message) {
+    let shown = {
+      progress: entry.shown?.progress,
+      stage: state === 'cancelled' ? 'Cancelled' : 'Released',
+    };
     if (task.claim?.token === entry.token) {
       await writeRow(task, {
         [fields.claim]: '',
         ...mappedPatch([
           [fields.notification, message],
         ]),
+        ...progressPatch(source, fields, shown, entry.shown),
+        ...lastUpdatePatch(),
       });
     }
     let updated = {
       ...entry,
       state,
       reason: message,
+      shown,
       updatedAt: now(),
     };
     journal.put(updated);
@@ -232,6 +340,11 @@ export function createRowWriter(context) {
     renewClaim,
     acknowledge,
     reportAnswer,
+    reportPause,
+    claimedShown,
+    claimStartPatch,
     release,
+    snapshotPatch,
+    finishedPatch,
   };
 }

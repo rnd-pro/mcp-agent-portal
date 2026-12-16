@@ -372,13 +372,13 @@ describe('skill assignment of a run', () => {
         ],
       }),
       config: {
-        maxSkillChars: 60,
+        maxSkillChars: 30,
       },
     });
     assert.match(execute.agentPrompt, /Review body: read the diff\./);
     assert.deepEqual(execute.record.contexts.linked, [
       'skills/process/release.md',
-    ], 'the reference of review is over the remaining budget, so it is linked');
+    ], 'the reference of review is over the budget, so it is linked; the selected body is outside the budget');
     assert.deepEqual(execute.record.contexts.loaded, []);
   });
 
@@ -406,7 +406,7 @@ describe('skill assignment of a run', () => {
     assert.match(execute.agentPrompt, /Review body: read the diff\./);
   });
 
-  it('links a skill body over the body budget instead of injecting it, and records the link', async () => {
+  it('delivers a selected skill as a body even when it is larger than the whole budget, and links its reference', async () => {
     let execute = await prepareRunContext({
       ...preparationInput({
         agent_slug: 'developer',
@@ -420,14 +420,37 @@ describe('skill assignment of a run', () => {
         maxSkillChars: 10,
       },
     });
-    assert.equal(execute.refusal, null, 'a linked skill is not a missing skill');
-    assert.doesNotMatch(execute.agentPrompt, /Review body/);
-    assert.match(execute.agentPrompt, /Skill "review" is over the body budget; read the original: https:\/\/docs\.google\.com\/document\/d\/doc-skills-process-review-md\/edit/);
-    assert.deepEqual(execute.record.skills.linked, [
+    assert.equal(execute.refusal, null);
+    assert.match(execute.agentPrompt, /Review body: read the diff\./);
+    assert.deepEqual(execute.record.skills.delivered, [
       'review',
+    ]);
+    assert.deepEqual(execute.record.skills.linked, [
       'release',
-    ], 'the body of review and its reference release are linked');
-    assert.deepEqual(execute.record.skills.delivered, []);
+    ], 'the reference release is over the remaining budget, so it is linked');
+  });
+
+  it('delivers a selected skill as a body without a role, even when it is larger than the whole budget', async () => {
+    let execute = await prepareRunContext({
+      ...preparationInput({
+        stage: 'execute',
+        prompt: 'Ship the parser',
+        selected_skills: [
+          'review: checks the diff',
+        ],
+      }),
+      config: {
+        maxSkillChars: 10,
+      },
+    });
+    assert.equal(execute.refusal, null);
+    assert.match(execute.teamInstructions, /Review body: read the diff\./);
+    assert.deepEqual(execute.record.skills.delivered, [
+      'review',
+    ]);
+    assert.deepEqual(execute.record.skills.linked, [
+      'release',
+    ]);
   });
 
   it('gives the orchestrator the catalog with revisions, and records the choices it offered', async () => {
@@ -447,5 +470,58 @@ describe('skill assignment of a run', () => {
       },
     ]);
     assert.match(orchestrator.runContext, /- release \(id release, revision 1\)/);
+  });
+
+  it('delivers a role default skill once when a selected skill refers to it', async () => {
+    let documents = {
+      'doc-entry': [
+        'agents/developer.md',
+        'skills/process/release.md',
+        'skills/process/review.md',
+      ].map(path => `[${path}](${docUrl(`doc-${path.replace(/[^\w]+/g, '-')}`)})`).join('\n'),
+      'doc-catalog': [
+        'skills/process/release.md',
+        docUrl('doc-skills-process-release-md'),
+        '---',
+        'id: release',
+        'scope: provider',
+        'description: How a release is cut',
+        '---',
+        'skills/process/review.md',
+        docUrl('doc-skills-process-review-md'),
+        '---',
+        'id: review',
+        'scope: provider',
+        'description: Review of a diff',
+        'related_skills:',
+        '- skills/process/release.md',
+        '---',
+      ].join('\n'),
+      'doc-agents-developer-md': '---\nname: developer\nrole: executor\ndescription: Implements\nskills: [release]\n---\nYou are the developer.',
+      'doc-skills-process-release-md': 'Release body: bump, test, publish.',
+      'doc-skills-process-review-md': 'Review body: read the diff.',
+    };
+    let memory = createCloudTeamMemory({
+      entryPoint: docUrl('doc-entry'),
+      metadataCatalog: docUrl('doc-catalog'),
+      readDocument: async (id) => {
+        if (!(id in documents)) throw new Error(`no document ${id}`);
+        return documents[id];
+      },
+      readRevision: async () => '1',
+    });
+    let execute = await prepareRunContext(preparationInput({
+      agent_slug: 'developer',
+      stage: 'execute',
+      prompt: 'Ship the parser',
+      selected_skills: [
+        'review: checks the diff',
+      ],
+    }, memory));
+    let count = text => text.split('Release body: bump, test, publish.').length - 1;
+    assert.equal(execute.refusal, null);
+    assert.equal(count(execute.agentPrompt), 1, 'the role default is injected in the agent prompt');
+    assert.equal(count(execute.runContext), 0, 'the selected skill refers to the same body, which the run already has');
+    assert.equal(execute.record.skills.delivered.filter(name => name === 'release').length, 1);
   });
 });

@@ -13,6 +13,9 @@ export default html`
       <span class="wb-board-readout" ref="boardReadout"></span>
       <span class="wb-load" ref="loadStrip" role="status"></span>
       <sn-badge ref="trackerBadge" hidden></sn-badge>
+      <sn-button ref="trackerControl" variant="icon" hidden>
+        <span class="material-symbols-outlined">pause</span>
+      </sn-button>
     </div>
     <div class="wb-control-actions">
       <div class="wb-view-toggle" role="group">

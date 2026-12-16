@@ -81,12 +81,12 @@ export function localSkillIndex(root) {
 }
 
 /**
- * Bodies of the run's skills read from the local skills directory, each within the body budget. A body over the
- * budget is replaced by a pointer to its document.
- * @param {{ choices: Array<{ name: string, source: ReceivedSkill['source'], reason: string|null }>, index: Map<string, LocalSkill>, budget: BodyBudget }} input
+ * Bodies of the run's mandatory and selected skills read from the local skills directory. They are outside the body
+ * budget, so each one is injected in full.
+ * @param {{ choices: Array<{ name: string, source: ReceivedSkill['source'], reason: string|null }>, index: Map<string, LocalSkill> }} input
  * @returns {{ parts: string[], paths: string[], received: ReceivedSkill[] }}
  */
-export function localSkillBodies({ choices, index, budget }) {
+export function localSkillBodies({ choices, index }) {
   let result = {
     parts: [],
     paths: [],
@@ -95,18 +95,13 @@ export function localSkillBodies({ choices, index, budget }) {
   for (let choice of choices) {
     let entry = index.get(choice.name);
     let text = fs.readFileSync(entry.file, 'utf8').trim();
-    let fits = takeBudget(budget, text);
-    if (fits) {
-      result.parts.push(section(`${entry.path} (local)`, text));
-      result.paths.push(entry.path);
-    } else {
-      result.parts.push(`Skill "${choice.name}" is over the body budget; read ${entry.path} in the local Team Memory.`);
-    }
+    result.parts.push(section(`${entry.path} (local)`, text));
+    result.paths.push(entry.path);
     result.received.push({
       name: choice.name,
       source: choice.source,
       reason: choice.reason,
-      status: fits ? 'body' : 'linked',
+      status: 'body',
     });
   }
   return result;
@@ -294,11 +289,14 @@ export function localSkillCatalog({ index, assignedNames }) {
 /**
  * The documents a delivered skill refers to in its metadata (related skills and contexts) that the run does not
  * inject as bodies already. Each one takes the body budget or is linked.
- * @param {{ session: object, catalog: Map<string, string>, entries: object[], choices: Array<{ name: string }>, lookup: (name: string) => string|null, budget: import('./skill-delivery.js').BodyBudget }} input
+ * @param {{ session: object, catalog: Map<string, string>, entries: object[], choices: Array<{ name: string }>, delivered: Set<string>, lookup: (name: string) => string|null, budget: import('./skill-delivery.js').BodyBudget }} input
  * @returns {Promise<{ parts: string[], loaded: string[], linked: string[], received: ReceivedSkill[] }>}
  */
-export async function referenceDocuments({ session, catalog, entries, choices, lookup, budget }) {
-  let chosen = new Set(choices.map(choice => choice.name));
+export async function referenceDocuments({ session, catalog, entries, choices, delivered, lookup, budget }) {
+  let chosen = new Set([
+    ...choices.map(choice => choice.name),
+    ...delivered,
+  ]);
   let result = {
     parts: [],
     loaded: [],

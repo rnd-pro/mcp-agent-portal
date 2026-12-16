@@ -8,9 +8,18 @@ import { StateGraph } from '../../src/node/state-graph.js';
 import { createWorkflowBoardService } from '../../src/node/workflow-board-service.js';
 import { normalizeWorkflowRunInput } from '../../src/iso/workflow-board.js';
 import { humanPrincipal } from '../../src/node/server/principal.js';
+import { TaskRouter } from '../../src/node/proxy/task-router.js';
 
 const BOARD_ID = 'agent-workflow-default';
 const ROUTED_MODEL = 'claude-haiku-5-5';
+
+function makeTaskRouter(stateGraph) {
+  return new TaskRouter({
+    stateGraph,
+    chatWsServer: { taskChatMap: new Map(), chatSubscriptions: new Map() },
+    broadcastMonitor() {},
+  });
+}
 
 function makeLedgerProxy(delegations = [], { failDelegate = null, runtimeTasks = null } = {}) {
   let taskSeq = 0;
@@ -245,6 +254,53 @@ describe('rework continuity, findings and timeout chat', () => {
     });
   });
 
+  it('a follow-up execute resumes the session an interrupted run was launched with', async () => {
+    let delegations = [];
+    let service = makeService(makeLedgerProxy(delegations));
+    let board = service.ensureBoard();
+    let cardId = makeExecuteCard(service, 'interrupted-session');
+    let firstRunId = await runFirstExecute(service, cardId);
+    let first = sg.get(`workflowRuns/${firstRunId}`);
+    let router = makeTaskRouter(sg);
+    router.route({
+      params: {
+        taskId: first.taskIds[0],
+        type: 'session',
+        data: { sessionId: 'session-assigned', meta: { chatId: first.sessionChatId } },
+      },
+    });
+    sendToRework(service, cardId, firstRunId, { kind: 'rework', detail: 'Run interrupted by a restart.' });
+
+    service.enqueueWorkItem(board, service.getCard(cardId), {});
+    let drain = await service.drainWorkflowQueue(board.id, {});
+
+    assert.equal(delegations[1].session_id, 'session-assigned');
+    let followUp = drain.admitted.find(item => item.cardId === cardId).result.run;
+    assert.deepEqual(sg.get(`workflowRuns/${followUp.id}`).sessionContinuity, {
+      resume: true,
+      reason: 'compatible',
+    });
+  });
+
+  it('a follow-up execute starts fresh when the interrupted run was never assigned a session', async () => {
+    let delegations = [];
+    let service = makeService(makeLedgerProxy(delegations));
+    let board = service.ensureBoard();
+    let cardId = makeExecuteCard(service, 'unassigned-session');
+    let firstRunId = await runFirstExecute(service, cardId);
+    sendToRework(service, cardId, firstRunId, { kind: 'rework', detail: 'Run interrupted by a restart.' });
+
+    service.enqueueWorkItem(board, service.getCard(cardId), {});
+    let drain = await service.drainWorkflowQueue(board.id, {});
+
+    assert.equal(delegations[1].session_id, undefined);
+    let followUp = drain.admitted.find(item => item.cardId === cardId).result.run;
+    assert.deepEqual(sg.get(`workflowRuns/${followUp.id}`).sessionContinuity, {
+      resume: false,
+      reason: 'no_previous_session',
+    });
+  });
+
   it('a rework resumes a stopped executor after its task is purged, because the run keeps the stop', async () => {
     let delegations = [];
     let runtimeTasks = [];
@@ -268,7 +324,7 @@ describe('rework continuity, findings and timeout chat', () => {
       elapsedSeconds: 1500,
     });
     runtimeTasks.length = 0;
-    assert.equal(service.getCard(cardId).columnId, 'quality-audit');
+    assert.equal(service.getCard(cardId).columnId, 'in-progress');
     sg.merge(`workflowCards/${cardId}`, { columnId: 'in-progress' });
     addAuditRun(cardId, { id: 'run-audit-1', startedAt: 5000, report: 'FAIL: the empty state is missing.' });
     sendToRework(service, cardId, firstRunId, { kind: 'rework', detail: 'Audit finding.' }, 'error');

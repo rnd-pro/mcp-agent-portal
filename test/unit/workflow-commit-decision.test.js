@@ -12,6 +12,7 @@ import { createWorkflowBoardService } from '../../src/node/workflow-board-servic
 import { createBoardDispatcher } from '../../src/node/tracker-queue/board-dispatcher.js';
 import { workingContentRevision } from '../../src/node/project-graph/technical-context.js';
 import { humanPrincipal } from '../../src/node/server/principal.js';
+import { resolveTaskScope } from '../../src/node/google-workspace/task-scope.js';
 
 // The hand-off after an audit PASS: a card with changes waits for the project orchestrator's commit decision
 // instead of closing, the /commit gate accepts the board's own independent PASS on the revision it passed, and
@@ -207,14 +208,20 @@ describe('audit PASS hands a code card to the orchestrator commit decision', () 
     assert.equal(waiting?.reason, 'commit_decision');
   });
 
-  it('closes a card without changes directly after its audit PASS', async () => {
+  it('asks for a close decision on a card without changes after its audit PASS', async () => {
     createService({ ahead: 0 });
     plantAuditedCard('no-code');
 
     await drive();
 
+    assert.equal(service.getCard('no-code').columnId, 'quality-audit', 'the board does not close it by itself');
+    assert.equal(service.getCard('no-code').metadata.commitDecisionPending.runId, 'run-no-code');
+
+    let decision = await service.commitCardForCard({ cardId: 'no-code', decision: 'no_commit', reason: 'nothing changed' }, {});
+    assert.equal(decision.ok, true, decision.reason);
+    await drive();
+
     assert.equal(service.getCard('no-code').columnId, 'done');
-    assert.equal(service.getCard('no-code').metadata.commitDecisionPending, undefined);
   });
 
   it('closes a held card with the orchestrator no-commit decision and its reason', async () => {
@@ -375,13 +382,14 @@ describe('audit PASS hands a code card to the orchestrator commit decision', () 
     assert.match((await reviewWith('owner-audit')).reason, /the artifacts changed after the audit/);
   });
 
-  it('closes a held card from the orchestrate column it was returned to, once the orchestrator decides', async () => {
+  it('wakes the orchestrator on a held card where it rests and closes it once the orchestrator decides', async () => {
     createService();
     plantAuditedCard('woken');
     await drive();
 
     await service.reconcileWorkflowEscalations({ boardId: DEFAULT_WORKFLOW_BOARD_ID });
-    assert.notEqual(service.getCard('woken').columnId, 'quality-audit', 'the return woke the orchestrator');
+    assert.equal(service.getCard('woken').columnId, 'quality-audit', 'the wake moves no card');
+    assert.ok(service.getCard('woken').metadata.orchestratorTurn, 'the return woke the orchestrator');
     assert.equal(service.getCard('woken').metadata.commitDecisionPending.runId, 'run-woken');
 
     let decision = await service.commitCardForCard({ cardId: 'woken', decision: 'no_commit', reason: 'docs only' }, {});
@@ -406,6 +414,66 @@ describe('audit PASS hands a code card to the orchestrator commit decision', () 
     assert.notEqual(card.columnId, 'done', 'the decision of the older revision does not close the reopened card');
     assert.equal(card.metadata.commitDecision, undefined, 'the older decision is dropped on replan');
     assert.equal(card.metadata.commitDecisionPending, undefined, 'the older commit wait is dropped on replan');
+  });
+
+  it('an input revision keeps the commit hold, so the orchestrator decides the revised card', async () => {
+    createService();
+    plantAuditedCard('held');
+    await drive();
+    await service.reconcileWorkflowEscalations({ boardId: DEFAULT_WORKFLOW_BOARD_ID });
+    let hold = service.getCard('held').metadata.commitDecisionPending;
+    assert.equal(hold.runId, 'run-held');
+    let held = service.getCard('held');
+    sg.commit([{
+      op: 'set',
+      path: 'workflowCards/held',
+      value: {
+        ...held,
+        columnId: 'needs-decision',
+        metadata: { ...held.metadata, plan: { steps: ['previous plan'] } },
+      },
+    }], 'test:held-plan');
+
+    let revision = await service.applyInputRevision({ cardId: 'held', revision: 1, description: 'Changed work item.' }, {});
+    assert.equal(revision.ok, true, revision.reason);
+
+    let card = service.getCard('held');
+    assert.deepEqual(card.metadata.commitDecisionPending, hold, 'the commit hold is unchanged');
+    assert.equal(card.metadata.plan, undefined, 'the plan is replanned');
+    assert.equal(card.columnId, 'ready', 'the orchestrator takes the revised card');
+    assert.equal(resolveTaskScope({
+      role: 'orchestrator',
+      stage: 'orchestrate',
+      workItem: { id: 'held', commitDecisionPending: Boolean(card.metadata.commitDecisionPending) },
+    }).commitDecisionCardId, 'held');
+  });
+
+  it('an input revision of a card without a commit hold replans it as before', async () => {
+    createService();
+    plantAuditedCard('plain');
+    let plain = service.getCard('plain');
+    sg.commit([{
+      op: 'set',
+      path: 'workflowCards/plain',
+      value: {
+        ...plain,
+        columnId: 'needs-decision',
+        metadata: { ...plain.metadata, plan: { steps: ['previous plan'] } },
+      },
+    }], 'test:plain-plan');
+
+    let revision = await service.applyInputRevision({ cardId: 'plain', revision: 1, description: 'Changed work item.' }, {});
+    assert.equal(revision.ok, true, revision.reason);
+
+    let card = service.getCard('plain');
+    assert.equal(card.metadata.plan, undefined, 'the plan is replanned');
+    assert.equal(card.columnId, 'ready', 'the card goes to the orchestrator');
+    assert.equal(card.metadata.commitDecisionPending, undefined);
+    assert.equal(resolveTaskScope({
+      role: 'orchestrator',
+      stage: 'orchestrate',
+      workItem: { id: 'plain', commitDecisionPending: Boolean(card.metadata.commitDecisionPending) },
+    }).commitDecisionCardId, null);
   });
 
   it('reports every commit of a finish decision, or the reason of a no-commit decision, in the tracker output', async () => {

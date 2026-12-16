@@ -30,6 +30,7 @@ import {
   parseTaskStateResult,
 } from './orchestration-development-map.js';
 import { DEFAULT_WORKFLOW_BOARD_ID } from '../../iso/workflow-board.js';
+import { applyTaskSessionToChat } from '../session-id.js';
 import { chatDelegationRefusal } from './chat-delegation-limits.js';
 
 const INTERNAL_TASK_STATE_TIMEOUT_MS = 5_000;
@@ -489,6 +490,7 @@ export async function resumeChatTool(proxyManager, args = {}) {
     if (proxyManager.chatWsServer) {
       proxyManager.chatWsServer.taskChatMap.set(taskId, chatId);
     }
+    applyTaskSessionToChat(sg, taskId, chatId);
   }
 
   let taskState = await readInternalTaskState(proxyManager);

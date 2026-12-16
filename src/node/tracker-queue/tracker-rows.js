@@ -16,6 +16,9 @@ import crypto from 'node:crypto';
  * @property {string} finishedAt time the run finished (written back; '' leaves it unmapped)
  * @property {string} notification short result message for people (written back; '' leaves it unmapped)
  * @property {string} output where the run's output lives (written back; '' leaves it unmapped)
+ * @property {string} progress run progress as a percentage (written back; '' leaves it unmapped)
+ * @property {string} stage the active column and child, or the wait reason (written back; '' leaves it unmapped)
+ * @property {string} lastUpdate time of the last claim, stage, progress or wait change (written back; '' leaves it unmapped)
  */
 
 /** @type {Record<string, string>} */
@@ -39,7 +42,16 @@ export const DEFAULT_FIELDS = {
   finishedAt: '',
   notification: '',
   output: '',
+  progress: '',
+  stage: '',
+  lastUpdate: '',
 };
+
+/**
+ * The immutable task number column the queue never writes; its default card field is `cardFields.taskNumber`.
+ * @type {string}
+ */
+export const TASK_NUMBER_COLUMN = 'Task #';
 
 /** @typedef {'iso' | 'date' | 'datetime'} TrackerDateFormat */
 
@@ -66,9 +78,41 @@ export function formatTrackerDate(epochMs, format = 'iso') {
 }
 
 /**
+ * What a row patch holds: text, or for a source with `nativeValues` a progress or time value it stores natively.
+ * @typedef {string | { type: 'progress', percent: number } | { type: 'time', epochMs: number, dateOnly: boolean }} TrackerCellValue
+ */
+
+/**
+ * @param {{ nativeValues?: boolean }} source
+ * @param {number} percent
+ * @returns {TrackerCellValue}
+ */
+export function progressCell(source, percent) {
+  return source.nativeValues ? {
+    type: 'progress',
+    percent,
+  } : `${percent}%`;
+}
+
+/**
+ * @param {{ nativeValues?: boolean }} source
+ * @param {number} epochMs
+ * @param {TrackerDateFormat} format a native value keeps the time of day unless the format is `date`
+ * @returns {TrackerCellValue}
+ */
+export function timeCell(source, epochMs, format) {
+  return source.nativeValues ? {
+    type: 'time',
+    epochMs,
+    dateOnly: format === 'date',
+  } : formatTrackerDate(epochMs, format);
+}
+
+/**
  * A patch that sets each mapped field; unmapped fields ('' names) are left out.
- * @param {Array<[string, string]>} entries [field name, value]
- * @returns {Record<string, string>}
+ * @template {TrackerCellValue} V
+ * @param {Array<[string, V]>} entries [field name, value]
+ * @returns {Record<string, V>}
  */
 export function mappedPatch(entries) {
   let patch = {};
@@ -215,6 +259,9 @@ export function writtenFieldNames(fields, patches) {
     fields.finishedAt,
     fields.notification,
     fields.output,
+    fields.progress,
+    fields.stage,
+    fields.lastUpdate,
     ...patches.flatMap(patch => Object.keys(patch)),
   ].filter(Boolean))];
 }

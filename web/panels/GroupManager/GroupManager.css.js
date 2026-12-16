@@ -63,56 +63,35 @@ pg-group-manager {
 
 .gm-group-tabs {
   display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 8px 12px 0;
   flex-wrap: wrap;
-  border-bottom: 1px solid var(--sn-sys-outline-variant, rgba(255, 255, 255, 0.08));
-}
-
-.gm-group-tab {
-  display: inline-flex;
   align-items: center;
-  gap: 6px;
-  padding: 6px 12px;
-  border: 1px solid var(--sn-sys-outline-variant, rgba(255, 255, 255, 0.12));
-  border-bottom: none;
-  border-radius: 8px 8px 0 0;
-  background: transparent;
-  color: var(--sn-sys-on-surface-variant, inherit);
-  font: inherit;
-  font-size: 13px;
-  cursor: pointer;
-  opacity: 0.78;
+  gap: var(--sn-step-4);
+  padding: var(--sn-step-4) var(--sn-step-6);
+  border-bottom: 1px solid var(--sn-sys-outline);
 
-  &:hover {
-    opacity: 1;
-    background: var(--sn-sys-surface-container-low, rgba(255, 255, 255, 0.04));
+  &[hidden] {
+    display: none;
   }
 
-  &[data-active="true"] {
-    opacity: 1;
-    font-weight: 600;
-    color: var(--sn-sys-on-surface);
-    background: var(--sn-sys-surface);
-    border-color: var(--sn-sys-primary, rgba(255, 255, 255, 0.28));
+  [data-host-active]::after {
+    content: '';
+    inline-size: var(--sn-step-3);
+    block-size: var(--sn-step-3);
+    margin-inline-start: var(--sn-step-2);
+    border-radius: var(--sn-radius-full);
+    background: var(--sn-sys-success);
   }
-}
 
-.gm-group-tab-dot {
-  inline-size: 7px;
-  block-size: 7px;
-  border-radius: 50%;
-  background: var(--sn-sys-success, #22c55e);
-  flex-shrink: 0;
+  .drag-over {
+    outline: 1px dashed var(--sn-sys-accent);
+  }
 }
 
 .gm-group-tabs-actions {
   margin-inline-start: auto;
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  padding-bottom: 4px;
+  gap: var(--sn-step-3);
 }
 
 .gm-board {
@@ -130,7 +109,7 @@ pg-group-manager {
   --sn-kanban-column-bg: var(--sn-sys-surface);
 }
 
-.gm-unassigned {
+.gm-agents {
   display: grid;
   grid-template-columns: 128px minmax(0, 1fr);
   gap: 10px;
@@ -138,6 +117,10 @@ pg-group-manager {
   padding: 10px 12px;
   border-bottom: 1px solid var(--sn-sys-outline);
   background: var(--sn-sys-surface);
+
+  &[hidden] {
+    display: none;
+  }
 }
 
 .gm-board .sn-kanban-column-header {
@@ -146,7 +129,7 @@ pg-group-manager {
 
 .gm-board .sn-kanban-column-body {
   display: grid;
-  grid-template-rows: auto auto minmax(0, 1fr) auto;
+  grid-template-rows: auto minmax(0, 1fr) auto;
 }
 
 .gm-column-head {
@@ -206,16 +189,6 @@ pg-group-manager {
   gap: 8px;
   padding: 10px 12px;
   border-bottom: 1px solid var(--sn-sys-outline);
-}
-
-.gm-agent-section {
-  padding: 10px;
-  border-bottom: 1px solid var(--sn-sys-outline);
-  background: color-mix(in srgb, var(--sn-sys-surface-raised) 72%, transparent);
-}
-
-.gm-agent-section > sn-section-header {
-  margin-block-end: var(--sn-step-4);
 }
 
 .gm-agent-list {

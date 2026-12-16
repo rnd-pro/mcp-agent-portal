@@ -27,6 +27,7 @@ import { readStateJson } from '../../../packages/agent-pool-mcp/src/isolation/st
  * @property {string[]} [handled] logical event keys already delivered
  * @property {string} [reason]
  * @property {string} [reported] the run state last written to the row: 'running' or 'waiting:<kind>:<reason>'
+ * @property {{ progress?: number, stage?: string }} [shown] the progress and stage last written to the row
  * @property {string} [note] the waiting note last written to the notification field
  * @property {number} expiresAt claim expiry written to the row
  * @property {number} updatedAt

@@ -20,7 +20,10 @@ import { withFileLock, writeJsonAtomic } from '../ops/file-lock.js';
  * @typedef {object} TrackerTaskSource
  * @property {string} id stable identifier of this source (used for the local journal and minted task ids)
  * @property {() => Promise<TrackerRow[]>} listRows
- * @property {(rowKey: string, patch: Record<string, string>, guard?: Record<string, string>) => Promise<void>} updateRow
+ * @property {(rowKey: string, patch: Record<string, import('./tracker-rows.js').TrackerCellValue>,
+ *   guard?: Record<string, string>) => Promise<void>} updateRow
+ * @property {boolean} [nativeValues] `updateRow` takes typed progress and time values and stores them natively;
+ *   any other source gets text
  * @property {boolean} [fixedFields] every row lists every field the source can store (a sheet's header);
  *   the queue then refuses to claim when a field it writes is missing
  * @property {(rowKey: string, expected: Record<string, string>, patch: Record<string, string>) => Promise<boolean>} [compareAndSet]

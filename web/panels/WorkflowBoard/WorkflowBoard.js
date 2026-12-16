@@ -235,6 +235,9 @@ function eventDetail(board, card, extra = {}) {
   };
 }
 
+/**
+ * The workflow board panel: columns, cards and the tracker queue status.
+ */
 export class WorkflowBoard extends Symbiote {
   static get observedAttributes() {
     return ['scope', 'project-id', 'board-id', 'mode'];
@@ -336,7 +339,11 @@ export class WorkflowBoard extends Symbiote {
     globalThis.document?.addEventListener?.('visibilitychange', this.#visibilitySyncHandler);
     this.#subscribeRealtime();
     this.#startFallbackRefresh();
-    this.#stopTrackerWatch = watchTrackerQueue(this.ref.trackerBadge);
+    this.#stopTrackerWatch = watchTrackerQueue({
+      badge: this.ref.trackerBadge,
+      control: this.ref.trackerControl,
+      onError: message => this.#setBanner('error', message),
+    });
     selectionEvents.addEventListener('workflow-card-select-request', this.#selectRequestHandler);
     dashEvents.addEventListener('projects-history-updated', this.#projectNamesHandler);
     this.loadBoard();
