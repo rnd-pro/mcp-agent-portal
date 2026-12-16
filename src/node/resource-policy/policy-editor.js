@@ -11,6 +11,7 @@ import {
   builtInModelRouting,
   mergeModelRouting,
 } from '../../../packages/agent-pool-mcp/src/runner/model-routing.js';
+import { CLAUDE_REASONING_EFFORTS, isReasoningEffort } from '../../../packages/agent-pool-mcp/src/runner/reasoning-effort.js';
 import { providerSettingsOf } from '../../../packages/agent-pool-mcp/src/runner/provider-policy.js';
 import { VALID_PROVIDERS } from '../../../packages/agent-pool-mcp/src/runner/provider-registry.js';
 import { enforceRoute } from '../../../packages/agent-pool-mcp/src/runner/execution-route.js';
@@ -65,6 +66,17 @@ function limitErrors(limit, label) {
     return [`${label}: soft and hard seconds must be whole numbers, soft at least 60 and hard not below soft`];
   }
   return [];
+}
+
+function effortErrors(setting) {
+  if (setting === undefined) return [];
+  if (!isObject(setting)) return ['modelRouting.reasoningEffort: must be an object'];
+  let entries = Object.entries(isObject(setting.stages) ? setting.stages : {})
+    .map(([stage, effort]) => [`stages.${stage}`, effort]);
+  if (setting.default !== undefined) entries.push(['default', setting.default]);
+  return entries
+    .filter(([, effort]) => !isReasoningEffort(effort))
+    .map(([key]) => `modelRouting.reasoningEffort.${key}: must be one of ${CLAUDE_REASONING_EFFORTS.join(', ')}`);
 }
 
 function ceilingErrors(layer, label) {
@@ -158,6 +170,7 @@ export function validatePolicyDocument(document) {
   for (let [stage, limit] of Object.entries(isObject(limits.stages) ? limits.stages : {})) {
     errors.push(...limitErrors(limit, `modelRouting.limits.stages.${stage}`));
   }
+  errors.push(...effortErrors(modelRouting.reasoningEffort));
   let maxSteps = modelRouting.escalation?.maxSteps;
   if (maxSteps !== undefined && (!Number.isInteger(maxSteps) || maxSteps < 0)) {
     errors.push('modelRouting.escalation.maxSteps: must be a whole number, 0 or more');

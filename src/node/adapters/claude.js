@@ -61,7 +61,7 @@ export function createClaudeAdapter(config = {}) {
     type: 'claude',
     get busy() { return busy; },
 
-    async run({ prompt, cwd, model, timeout, stage = 'chat', routing = null }) {
+    async run({ prompt, cwd, model, timeout, reasoningEffort, stage = 'chat', routing = null }) {
       busy = true;
       try {
         // As on the Agent Pool path: team rules go to the system channel, never into the task text, and a
@@ -92,7 +92,10 @@ export function createClaudeAdapter(config = {}) {
           let guard = claudeRunGuard({
             stage,
           });
-          let controls = claudeRunControls(guard);
+          // A requested effort counts only under a standing one, which caps it (modelRouting.reasoningEffort).
+          let controls = claudeRunControls(guard, {
+            effort: guard.effort ? reasoningEffort : null,
+          });
           args.push(...controls.args);
 
           let timeoutMs = (timeout ?? DEFAULT_TIMEOUT_SEC) * 1000;
