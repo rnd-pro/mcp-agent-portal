@@ -10480,7 +10480,8 @@ export function createWorkflowBoardService(opts = {}) {
       metadata.returns = coalesceReturnEvents(metadata.returns, wakeReturn);
     }
     if (replan) {
-      for (let key of ['plan', 'escalation', 'awaitingHuman', 'resolution', 'commitDecision', 'commitDecisionPending']) delete metadata[key];
+      // A commit hold stays: the orchestrator decides it on the revised card, as the commit gate checks the audited manifest.
+      for (let key of ['plan', 'escalation', 'awaitingHuman', 'resolution', 'commitDecision']) delete metadata[key];
     }
     let nextCard = normalizeWorkflowCardInput({
       ...card,
