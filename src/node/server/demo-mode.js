@@ -1298,6 +1298,9 @@ export function createServerDemoMode({ projectRoot, env = process.env } = {}) {
   function routeList() {
     return {
       'GET /api/instances': (_req, res) => json(res, instances),
+      // A public demo never serves the server's console lines.
+      'GET /api/logs': (_req, res) => json(res, { seq: 0, entries: [] }),
+      'POST /api/logs/clear': (_req, res) => json(res, { ok: true, seq: 0 }),
       'GET /api/projects/history': (_req, res) => json(res, demoProjectHistory(publicSources)),
       'POST /api/projects/open': async (_req, res) => json(res, { ok: true, demo: true, projectId: 'agent-portal' }),
       'POST /api/projects/close': async (_req, res) => json(res, { ok: true, demo: true }),
