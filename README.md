@@ -238,6 +238,8 @@ When Team Memory lives in Google Docs, set `agentPortal.teamMemory.entryPoint` t
 
 The activation rules come from the metadata catalog (`teamMemory.metadataCatalog`). Documents are cached by revision. A run whose mandatory context cannot be resolved is parked with the reason, and the run records its role, revisions, skills and preparation cost. Resource groups named in agent definitions are not used; the provider and model of a run come from Agent Pool's routing policy (see [Providers and model routing](ARCHITECTURE.md#providers-and-model-routing)).
 
+When no local Team Memory root is configured, Resource Groups loads agent cards from the cloud metadata catalog. If the catalog lists no agents, Portal reads the agent definitions linked from the entry document. Drag a card to a role column or back to the unassigned list. Each group keeps its own column assignments in the local `resource-groups.json` file. Changing tabs restores that group's assignments. These edits leave Google Docs unchanged.
+
 ## Related Projects
 
 - [project-graph-mcp](https://github.com/rnd-pro/project-graph-mcp) — AST-based codebase analysis for AI agents

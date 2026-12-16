@@ -267,7 +267,7 @@ export class GroupManager extends Symbiote {
       let tab = makeElement('button', '', group.name);
       tab.type = 'button';
       tab.value = group.name;
-      tab.dataset.agentDropGroup = group.name;
+      if (!this._cloudAgents()) tab.dataset.agentDropGroup = group.name;
       if (group.name === this._hostActiveGroup) tab.dataset.hostActive = '';
       return tab;
     }));
@@ -392,21 +392,37 @@ export class GroupManager extends Symbiote {
         return Array.from(rendered.children).slice(1);
       },
     });
-    this._renderGroupAgents(activeGroup);
+    if (this._cloudAgents()) this.ref.groupAgents.hidden = true;
+    else this._renderGroupAgents(activeGroup);
     this._renderUnassignedAgents(groups);
     this._bindBoard();
   }
 
+  _cloudAgents() {
+    return Boolean(this.$.agents?.[0]?.columns);
+  }
+
+  _agentColumn(agent, group) {
+    if (!agent.columns) return null;
+    let column = Object.hasOwn(agent.columns, group.name)
+      ? agent.columns[group.name]
+      : agent.resourceGroup;
+    return column && Object.hasOwn(group.roles, column) ? column : null;
+  }
+
   _groupAgents(group) {
     return (this.$.agents || [])
-      .filter(agent => agent.resourceGroup === group.name)
+      .filter(agent => !agent.columns && agent.resourceGroup === group.name)
       .sort((a, b) => a.slug.localeCompare(b.slug));
   }
 
   _unassignedAgents(groups) {
     let groupNames = new Set(groups.map(group => group.name));
+    let active = this._activeGroup();
     return (this.$.agents || [])
-      .filter(agent => !agent.resourceGroup || !groupNames.has(agent.resourceGroup))
+      .filter(agent => agent.columns
+        ? !this._agentColumn(agent, active)
+        : !agent.resourceGroup || !groupNames.has(agent.resourceGroup))
       .sort((a, b) => a.slug.localeCompare(b.slug));
   }
 
@@ -430,8 +446,8 @@ export class GroupManager extends Symbiote {
   _renderUnassignedAgents(groups) {
     let agents = this._unassignedAgents(groups);
     let panel = this.ref.unassigned;
-    panel.hidden = agents.length === 0;
-    if (!agents.length) {
+    panel.hidden = !agents.length && !this._cloudAgents();
+    if (panel.hidden) {
       panel.replaceChildren();
       return;
     }
@@ -581,6 +597,15 @@ export class GroupManager extends Symbiote {
     addProfile.replaceChildren(providerSelect, modelSelect, reasoningSelect, serviceTierSelect, addButton);
 
     column.replaceChildren(header, config, profileList, addProfile);
+    if (this._cloudAgents()) {
+      let active = this._activeGroup();
+      let agents = this.$.agents.filter(agent => this._agentColumn(agent, active) === group.name);
+      let list = makeElement('div', 'gm-agent-list');
+      list.dataset.agentDropGroup = group.name;
+      list.replaceChildren(...agents.map(agent => this._renderAgent(agent, group.name)));
+      if (!agents.length) list.append(makeElement('div', 'gm-agent-empty', tPortal('groupBoard.dropAgents')));
+      column.append(list);
+    }
     return column;
   }
 
@@ -987,9 +1012,13 @@ export class GroupManager extends Symbiote {
     if (!this._dragAgent) return;
     let target = targetGroupName === 'none' ? null : targetGroupName;
     let agent = (this.$.agents || []).find(item => item.slug === this._dragAgent.slug);
-    if (!agent || (agent.resourceGroup || null) === target) return;
-    let previous = agent.resourceGroup || null;
-    agent.resourceGroup = target;
+    if (!agent) return;
+    let active = this._activeGroup();
+    let previous = agent.columns ? this._agentColumn(agent, active) : agent.resourceGroup || null;
+    if (previous === target) return;
+    let previousColumns = agent.columns;
+    if (agent.columns) agent.columns = { ...agent.columns, [active.name]: target };
+    else agent.resourceGroup = target;
     this.renderBoard();
     try {
       let response = await fetch('/api/agents/resource-group', {
@@ -997,16 +1026,18 @@ export class GroupManager extends Symbiote {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           agent: agent.slug,
-          resourceGroup: target || 'none',
+          resourceGroup: agent.columns ? active.name : target || 'none',
+          column: agent.columns ? target : undefined,
         }),
       });
       let data = await response.json().catch(() => ({}));
       if (!response.ok || data.error) throw new Error(data.error || `HTTP ${response.status}`);
-      agent.resourceGroup = data.agent?.resourceGroup || null;
+      if (!agent.columns) agent.resourceGroup = data.agent?.resourceGroup || null;
       this._flashStatus(tPortal('groupBoard.saved', { name: agent.slug }));
       this.renderBoard();
     } catch (err) {
-      agent.resourceGroup = previous;
+      if (previousColumns) agent.columns = previousColumns;
+      else agent.resourceGroup = previous;
       this.renderBoard();
       this._flashStatus(tPortal('groupBoard.moveFailed', { agent: agent.slug, message: err.message }), 'error');
     }

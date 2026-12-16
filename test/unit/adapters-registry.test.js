@@ -166,4 +166,33 @@ describe('adapters-registry', () => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('preserves independent cloud columns across group edits and rejects unknown groups', async () => {
+    let oldConfigDir = process.env.AGENT_PORTAL_CONFIG_DIR;
+    let tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'adapter-group-agents-'));
+    fs.writeFileSync(path.join(tmpDir, 'resource-groups.json'), JSON.stringify({
+      implementation: { provider: 'codex', __agentAssignments: ['backend-engineer'] },
+      review: { provider: 'claude', __agentAssignments: ['code-reviewer'] },
+    }));
+    try {
+      process.env.AGENT_PORTAL_CONFIG_DIR = tmpDir;
+      let { listGroups, assignCloudAgent, createGroup } = await import('../../packages/agent-pool-mcp/src/tools/groups.js');
+      let cwd = process.cwd();
+      assignCloudAgent(cwd, 'backend-engineer', 'implementation', 'execute');
+      assignCloudAgent(cwd, 'backend-engineer', 'review', 'audit');
+      createGroup(cwd, { name: 'review', provider: 'codex' });
+      assert.throws(() => assignCloudAgent(cwd, 'backend-engineer', 'unknown', 'audit'));
+      let groups = listGroups(cwd);
+      assert.equal(groups[0].__agentColumns['backend-engineer'], 'execute');
+      assert.equal(groups[1].__agentColumns['backend-engineer'], 'audit');
+      assignCloudAgent(cwd, 'backend-engineer', 'review', null);
+      assert.equal(listGroups(cwd)[1].__agentColumns['backend-engineer'], null);
+      assert.deepEqual(groups.map(group => group.name), ['implementation', 'review']);
+      assert.deepEqual(JSON.parse(fs.readFileSync(path.join(tmpDir, 'resource-groups.json'), 'utf8')).implementation.__agentAssignments, ['backend-engineer']);
+    } finally {
+      if (oldConfigDir == null) delete process.env.AGENT_PORTAL_CONFIG_DIR;
+      else process.env.AGENT_PORTAL_CONFIG_DIR = oldConfigDir;
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

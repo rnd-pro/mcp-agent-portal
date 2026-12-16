@@ -67,6 +67,8 @@ function parseBlock(lines) {
       list = entry[LIST_KEYS[key]];
     } else if (key === 'id' || key === 'scope') {
       entry[key] = unquote(value) || null;
+    } else if (['name', 'role', 'color', 'icon', 'resource_group', 'resourceGroup', 'group'].includes(key)) {
+      entry[key] = unquote(value);
     } else if (key === 'description') {
       entry.description = unquote(value);
     }

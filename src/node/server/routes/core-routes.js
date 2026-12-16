@@ -2,9 +2,10 @@ import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { readConfig } from '../../config-store.js';
 import { getTeamMemoryRoot } from '../../../../packages/agent-pool-mcp/src/runtime/paths.js';
+import { assignCloudAgent } from '../../../../packages/agent-pool-mcp/src/tools/groups.js';
 import { getStateGraph } from '../../state-graph.js';
 import { getFlywheelStats } from '../../mlops/flywheel.js';
-import { discoverCodexModels, listAdapterTypes, getAgentList, invalidateAgentList } from '../../adapters/index.js';
+import { discoverCodexModels, listAdapterTypes, getAgentList, getCloudAgentList, invalidateAgentList } from '../../adapters/index.js';
 import { REGISTRY, getRegistryByCategory } from '../marketplace-registry.js';
 import { json, parseBody } from './http.js';
 import { runtimeIdentity } from '../../runtime-continuity/runtime-continuity.js';
@@ -55,9 +56,7 @@ function setFrontmatterScalar(content, key, value) {
   return `${before}---\n${nextLines.join('\n').replace(/\n+$/, '')}\n---\n${body}`;
 }
 
-async function updateAgentResourceGroup(agentSlug, resourceGroup) {
-  let slug = normalizeAgentSlug(agentSlug);
-  let group = normalizeAgentResourceGroup(resourceGroup);
+async function updateAgentResourceGroup(slug, group) {
   let teamMemoryRoot = getTeamMemoryRoot();
   if (!teamMemoryRoot) {
     throw new Error(
@@ -140,17 +139,28 @@ export function createCoreRoutes(ctx) {
       json(res, listAdapterTypes());
     },
 
-    'GET /api/agents': (_req, res) => {
-      json(res, { agents: getAgentList() });
+    'GET /api/agents': async (_req, res) => {
+      try {
+        let agents = getTeamMemoryRoot() ? getAgentList() : await getCloudAgentList();
+        json(res, { agents });
+      } catch (error) {
+        json(res, { error: error.message }, 503);
+      }
     },
 
     'POST /api/agents/resource-group': async (req, res) => {
       try {
         let body = await parseBody(req);
-        let agent = await updateAgentResourceGroup(
-          body.agent || body.agentSlug || body.slug,
-          body.resourceGroup || body.resource_group,
-        );
+        let slug = normalizeAgentSlug(body.agent || body.agentSlug || body.slug);
+        let resourceGroup = normalizeAgentResourceGroup(body.resourceGroup || body.resource_group);
+        let agent;
+        if (getTeamMemoryRoot()) {
+          agent = await updateAgentResourceGroup(slug, resourceGroup);
+        } else {
+          let column = Object.hasOwn(body, 'column') ? normalizeAgentResourceGroup(body.column) : undefined;
+          assignCloudAgent(process.cwd(), slug, resourceGroup, column);
+          agent = { slug, resourceGroup, column };
+        }
         json(res, { ok: true, agent });
       } catch (error) {
         json(res, { error: error.message }, 400);

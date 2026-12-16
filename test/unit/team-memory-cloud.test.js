@@ -61,6 +61,38 @@ function fakeReader() {
 }
 
 describe('Team Memory in Google Workspace', () => {
+  it('returns cloud cards without prompts, using the entry index when the metadata catalog omits agents', async () => {
+    let reader = fakeReader();
+    let memory = createCloudTeamMemory({
+      entryPoint: docUrl(ENTRY_ID),
+      metadataCatalog: docUrl('catalog-document-000001'),
+      readDocument: (id, mime) => id === 'catalog-document-000001' ? Promise.resolve('') : reader.read(id, mime),
+    });
+    let agents = await memory.agentCards();
+    assert.equal(agents.length, 4);
+    let orchestrator = agents.find(agent => agent.slug === 'orchestrator');
+    assert.equal(orchestrator.resourceGroup, 'implementation');
+    assert.equal(orchestrator.description, 'Decomposes and delegates');
+    assert.equal('body' in orchestrator, false);
+  });
+
+  it('uses a configured agent metadata catalog without opening prompt documents', async () => {
+    let memory = createCloudTeamMemory({
+      entryPoint: docUrl(ENTRY_ID),
+      metadataCatalog: docUrl('catalog-document-000001'),
+      readDocument: async id => {
+        assert.equal(id, 'catalog-document-000001');
+        return ['agents/backend-engineer.md', docUrl('agent-backend-000001'), '---',
+          'description: Backend work', 'color: "#2E7D32"', 'resource_group: dev', '---'].join('\n');
+      },
+    });
+    let [agent] = await memory.agentCards();
+    assert.equal(agent.slug, 'backend-engineer');
+    assert.equal(agent.description, 'Backend work');
+    assert.equal(agent.color, '#2E7D32');
+    assert.equal(agent.resourceGroup, 'dev');
+  });
+
   it('reads document ids from URLs and bare ids', () => {
     assert.equal(documentId(docUrl('abc-DEF_123456789012345')), 'abc-DEF_123456789012345');
     assert.equal(documentId('abc-DEF_123456789012345'), 'abc-DEF_123456789012345');
