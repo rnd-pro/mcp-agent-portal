@@ -383,6 +383,33 @@ describe('chat events', () => {
     router.persistFinalTaskResult(chatId, 'task-no-sid', '## Agent Response\n- Session ID: `quoted-prose-id`', Date.now(), null);
     assert.equal(sg.getChat(chatId).sessionId, 'b6f0c3a2-1111-4d2e-9a7b-3c4d5e6f7a8b');
   });
+
+  it('stores a well-formed session id from a session event', () => {
+    let chatId = sg.createChat({ name: 'session-event' }, 'test').id;
+    startRun(chatId, 'task-session-ok', { subscribed: false });
+    router.route({
+      params: {
+        taskId: 'task-session-ok',
+        type: 'session',
+        data: { sessionId: '9f8e7d6c-2222-4a3b-8c4d-5e6f7a8b9c0d' },
+      },
+    });
+    assert.equal(sg.getChat(chatId).sessionId, '9f8e7d6c-2222-4a3b-8c4d-5e6f7a8b9c0d');
+  });
+
+  it('keeps the chat session id when a session event carries a malformed id', () => {
+    let chatId = sg.createChat({ name: 'session-event-bad' }, 'test').id;
+    sg.updateChatSession(chatId, 'b6f0c3a2-1111-4d2e-9a7b-3c4d5e6f7a8b');
+    startRun(chatId, 'task-session-bad', { subscribed: false });
+    router.route({
+      params: {
+        taskId: 'task-session-bad',
+        type: 'session',
+        data: { sessionId: 'some prose' },
+      },
+    });
+    assert.equal(sg.getChat(chatId).sessionId, 'b6f0c3a2-1111-4d2e-9a7b-3c4d5e6f7a8b');
+  });
 });
 
 describe('chat event storage', () => {
