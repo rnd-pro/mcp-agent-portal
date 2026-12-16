@@ -112,6 +112,38 @@ describe('Resource groups edits (I2, I3)', () => {
     assert.match(statuses.at(-1).message, /pool unreachable/);
   });
 
+  it('saves a role column edit as an edit of its group', async () => {
+    let pool = createPool();
+    let group = {
+      name: 'alpha',
+      profiles: [
+        { provider: 'claude', model: 'one' },
+      ],
+    };
+    let role = {
+      name: 'audit',
+      profiles: [
+        { provider: 'codex', model: 'two' },
+      ],
+      _parentGroup: group,
+    };
+    group.roles = {
+      audit: role,
+    };
+    let { manager } = createManager([group], pool.mcpCall);
+    manager._activeGroupName = 'alpha';
+
+    assert.equal(manager._findGroup('audit'), role);
+    assert.equal(manager._findGroup('alpha'), group);
+
+    let saving = manager._commitEdit([manager._findGroup('audit')], () => {});
+    await tick();
+    assert.equal(pool.calls[0].args.name, 'alpha');
+    assert.equal(pool.calls[0].args.roles.audit.model, 'two');
+    pool.calls[0].resolve({});
+    await saving;
+  });
+
   it('saves rapid edits of one group in order and keeps a later edit when an earlier save fails', async () => {
     let pool = createPool();
     let group = {

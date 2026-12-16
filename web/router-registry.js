@@ -105,7 +105,7 @@ export const panelTypes = {
   'peer-review':  { title: tPortal('text.peerReview'),    icon: 'forum',         component: 'pg-peer-review' },
   'workflow-exp': { title: tPortal('text.workflows'),     icon: 'account_tree',  component: 'pg-workflow-explorer' },
   'portal-console': {
-    title: 'Console',
+    title: tPortal('console.title'),
     icon: 'terminal',
     headerClose: true,
     component: 'portal-console-panel',

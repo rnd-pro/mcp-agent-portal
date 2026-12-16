@@ -131,7 +131,7 @@ describe('resource groups demo contract', () => {
     assert.ok(source.includes('timeout: group.timeout'), 'GroupManager must persist group timeout');
     assert.match(cssSource, /--sn-kanban-columns-height: max-content;/, 'Resource Groups board must size its row by the tallest column content');
     assert.match(cssSource, /--sn-kanban-columns-align: stretch;/, 'Resource Groups board must stretch shorter columns to the tallest column');
-    assert.match(cssSource, /\.gm-board \.sn-kanban-column-body\s*\{[\s\S]*grid-template-rows: auto auto minmax\(0, 1fr\) auto;/, 'GroupManager must size product-specific column content inside the shared Kanban column body');
+    assert.match(cssSource, /\.gm-board \.sn-kanban-column-body\s*\{[\s\S]*grid-template-rows: auto minmax\(0, 1fr\) auto;/, 'GroupManager must size product-specific column content inside the shared Kanban column body');
     assert.match(cssSource, /\.gm-profile\s*\{[\s\S]*grid-template-columns: 32px minmax\(0, 1fr\) 28px;/, 'GroupManager profile cards must keep stable icon, content, and action slots inside shared Kanban columns');
     assert.match(cssSource, /\.gm-column-delete\s*\{[\s\S]*margin-left: auto;/, 'Group delete must occupy the former header action slot');
     assert.match(cssSource, /\.gm-column-delete\[data-delete-armed="true"\]\s*\{[\s\S]*var\(--sn-sys-danger\)/, 'Armed group delete must be styled in-app through theme danger tokens');

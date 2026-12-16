@@ -1,6 +1,6 @@
 {
   "totals": {
-    "geometry": 438,
+    "geometry": 437,
     "weights": 30,
     "uppercase": 9
   },
@@ -51,7 +51,7 @@
       "uppercase": 0
     },
     "web/panels/GroupManager/GroupManager.css.js": {
-      "geometry": 50,
+      "geometry": 49,
       "weights": 1,
       "uppercase": 2
     },

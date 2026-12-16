@@ -20,7 +20,8 @@ export default `
   <sn-banner variant="info" ref="sectionNote" hidden></sn-banner>
   <sn-async-state ref="region" process-inner-html="false" state="loading">
     <div class="gm-group-tabs" ref="groupTabs" hidden></div>
-    <div class="gm-unassigned" ref="unassigned" hidden></div>
+    <div class="gm-agents" ref="groupAgents" hidden></div>
+    <div class="gm-agents" ref="unassigned" hidden></div>
     <sn-kanban-board class="gm-board" ref="board" label="${tPortal('groupBoard.label')}"></sn-kanban-board>
   </sn-async-state>
   <pg-resource-policy ref="policy" hidden></pg-resource-policy>

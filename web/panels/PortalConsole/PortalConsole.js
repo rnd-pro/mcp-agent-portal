@@ -1,230 +1,207 @@
 /**
- * Global Console / Logs panel for Agent Portal, modeled after cv's ShowConsolePanel.
- * Opens along the bottom edge from any panel menu and streams backend + browser logs.
+ * Global Console panel: opens along the bottom edge from any panel menu and shows backend and browser log lines.
  *
  * @module panels/PortalConsole
  */
+import { Symbiote } from '@symbiotejs/symbiote';
+import { sharedUiStyles as cssShared } from 'symbiote-ui/ui/helpers';
+import 'symbiote-ui/ui/control';
+import { tPortal } from '../../common/localization.js';
+import { createPanelPolling } from '../../common/panel-polling.js';
+import { browserLog, clearBrowserLog, hookBrowserConsole } from './browser-log.js';
+import cssLocal from './PortalConsole.css.js';
+import template, { CONSOLE_LEVELS } from './PortalConsole.tpl.js';
 
-const LEVELS = ['debug', 'info', 'warn', 'error'];
 const ROW_LIMIT = 500;
 const POLL_MS = 1500;
+const COPIED_MS = 1400;
 
-const STYLE = /* css */ `
-portal-console-panel { display: block; block-size: 100%; min-block-size: 0; }
-portal-console-panel .pc-root {
-  display: grid; grid-template-rows: auto 1fr; block-size: 100%; min-block-size: 0;
-  background: var(--sn-sys-surface-lowest, #0b0b0a);
-  color: var(--sn-sys-on-surface, #e8e6e1);
-  font: 12px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace;
-}
-portal-console-panel .pc-bar {
-  display: flex; flex-wrap: wrap; gap: 6px; align-items: center; padding: 6px 8px;
-  border-block-end: 1px solid var(--sn-sys-outline-variant, #2c2b28);
-  background: var(--sn-sys-surface-low, #141412);
-}
-portal-console-panel .pc-bar select,
-portal-console-panel .pc-bar input,
-portal-console-panel .pc-bar button {
-  font: inherit; color: inherit;
-  background: var(--sn-sys-surface, #1d1c1a);
-  border: 1px solid var(--sn-sys-outline-variant, #3a3935);
-  border-radius: 4px; padding: 2px 6px;
-}
-portal-console-panel .pc-bar input { min-inline-size: 110px; flex: 1 1 110px; }
-portal-console-panel .pc-bar button { cursor: pointer; }
-portal-console-panel .pc-bar button:hover { border-color: var(--sn-sys-primary, #ff5a2e); }
-portal-console-panel .pc-issues { margin-inline-start: auto; color: var(--sn-sys-success, #8fd18f); }
-portal-console-panel .pc-issues[data-state="issues"] { color: var(--sn-sys-danger, #ff7b6b); font-weight: 600; }
-portal-console-panel .pc-count { color: var(--sn-sys-on-surface-variant, #8d8a82); }
-portal-console-panel .pc-rows { overflow: auto; padding: 4px 8px 12px; min-block-size: 0; }
-portal-console-panel .pc-row { white-space: pre-wrap; word-break: break-word; padding: 1px 0; }
-portal-console-panel .pc-t { color: var(--sn-sys-on-surface-variant, #77746c); }
-portal-console-panel .pc-src { color: var(--sn-sys-primary, #8fb7ff); }
-portal-console-panel .pc-row[data-level="debug"] { color: #8d8a82; }
-portal-console-panel .pc-row[data-level="warn"] { color: #ffcf6b; }
-portal-console-panel .pc-row[data-level="error"] { color: #ff7b6b; }
-`;
+/** @typedef {import('./browser-log.js').LogEntry} LogEntry */
 
-function ensureStyle(doc) {
-  if (doc.getElementById('portal-console-style')) return;
-  let style = doc.createElement('style');
-  style.id = 'portal-console-style';
-  style.textContent = STYLE;
-  doc.head.append(style);
+/**
+ * @param {string} className
+ * @param {string} text
+ */
+function span(className, text) {
+  let node = document.createElement('span');
+  node.className = className;
+  node.textContent = text;
+  return node;
 }
 
-const browserBuffer = [];
-let browserSeq = 0;
-let browserHooked = false;
+export class PortalConsole extends Symbiote {
+  /** @type {LogEntry[]} */
+  _entries = [];
+  _lastSeq = 0;
+  _browserRevision = 0;
+  _loading = false;
+  _follow = true;
+  _copyTimer = null;
+  _polling = createPanelPolling([
+    {
+      everyMs: POLL_MS,
+      run: () => this.loadLogs(),
+    },
+  ]);
 
-function hookBrowserConsole() {
-  if (browserHooked || typeof window === 'undefined') return;
-  browserHooked = true;
-  for (let [method, level] of [['warn', 'warn'], ['error', 'error']]) {
-    let orig = console[method];
-    if (typeof orig !== 'function') continue;
-    console[method] = (...args) => {
-      try {
-        let text = args.map(a => (typeof a === 'string' ? a : (a?.message || String(a)))).join(' ').trim();
-        if (text) {
-          browserBuffer.push({ seq: --browserSeq, t: new Date().toISOString(), level, source: 'browser', text });
-          if (browserBuffer.length > 200) browserBuffer.splice(0, browserBuffer.length - 200);
-        }
-      } catch {}
-      return orig.apply(console, args);
+  initCallback() {
+    hookBrowserConsole();
+    this._field('level').value = 'info';
+    for (let name of [
+      'level',
+      'source',
+      'filter',
+    ]) {
+      this._field(name).oninput = () => this.renderRows();
+    }
+    this.ref.copyBtn.onclick = () => this.copyReport();
+    this.ref.clearBtn.onclick = () => this.clearLogs();
+    let rows = this.ref.rows;
+    rows.onscroll = () => {
+      this._follow = rows.scrollHeight - rows.scrollTop - rows.clientHeight < 24;
     };
+    this.renderRows();
+    this.loadLogs();
   }
-}
-
-export class PortalConsolePanel extends HTMLElement {
-  #entries = [];
-  #lastSeq = 0;
-  #sources = new Set();
-  #follow = true;
-  #timer = null;
 
   connectedCallback() {
-    if (this._ready) return;
-    this._ready = true;
-    hookBrowserConsole();
-    ensureStyle(this.ownerDocument);
-    this.innerHTML = /* html */ `
-      <div class="pc-root">
-        <div class="pc-bar">
-          <select data-pc="level" aria-label="Level">
-            ${LEVELS.map(level => `<option value="${level}">${level}</option>`).join('')}
-          </select>
-          <select data-pc="source" aria-label="Source"><option value="">all sources</option></select>
-          <input data-pc="text" type="search" placeholder="filter: text, source" aria-label="Filter">
-          <button type="button" data-pc="copy">Copy report</button>
-          <button type="button" data-pc="clear">Clear</button>
-          <span class="pc-issues" data-pc="issues"></span>
-          <span class="pc-count" data-pc="count"></span>
-        </div>
-        <div class="pc-rows" data-pc="rows" role="log" aria-live="off"></div>
-      </div>`;
-    let q = name => this.querySelector(`[data-pc="${name}"]`);
-    this.$level = q('level');
-    this.$source = q('source');
-    this.$text = q('text');
-    this.$rows = q('rows');
-    this.$count = q('count');
-    this.$issues = q('issues');
-    this.$level.value = 'info';
-
-    for (let control of [this.$level, this.$source, this.$text]) {
-      control.addEventListener('input', () => this.#render());
-    }
-    q('clear').addEventListener('click', async () => {
-      this.#entries = [];
-      browserBuffer.length = 0;
-      this.#render();
-      try { await fetch('/api/logs/clear', { method: 'POST' }); } catch {}
-    });
-    q('copy').addEventListener('click', async (event) => {
-      let button = event.currentTarget;
-      let text = this.#filtered().slice(-ROW_LIMIT)
-        .map(e => `${e.t.slice(11, 23)} [${e.level.toUpperCase()}] [${e.source}] ${e.text}`)
-        .join('\n');
-      try {
-        await navigator.clipboard.writeText(text);
-        button.textContent = 'Copied';
-      } catch {
-        button.textContent = 'Copy failed';
-      }
-      setTimeout(() => { button.textContent = 'Copy report'; }, 1400);
-    });
-    this.$rows.addEventListener('scroll', () => {
-      let rows = this.$rows;
-      this.#follow = rows.scrollHeight - rows.scrollTop - rows.clientHeight < 24;
-    });
-
-    this.#poll();
-    this.#timer = setInterval(() => this.#poll(), POLL_MS);
+    super.connectedCallback();
+    this._polling.connect();
   }
 
   disconnectedCallback() {
-    clearInterval(this.#timer);
-    this.#timer = null;
-    this._ready = false;
+    this._polling.disconnect();
+    super.disconnectedCallback();
   }
 
-  async #poll() {
+  destroyCallback() {
+    clearTimeout(this._copyTimer);
+  }
+
+  suspendLayout() {
+    this._polling.suspend();
+  }
+
+  resumeLayout() {
+    this._polling.resume();
+  }
+
+  /**
+   * @param {string} name
+   * @returns {HTMLInputElement | HTMLSelectElement}
+   */
+  _field(name) {
+    return /** @type {HTMLInputElement | HTMLSelectElement} */ (this.ref[name]);
+  }
+
+  async loadLogs() {
+    // A slow answer must not be requested twice: the same lines would be appended again.
+    if (this._loading) return;
+    this._loading = true;
+    let added = 0;
     try {
-      let resp = await fetch(`/api/logs?since=${this.#lastSeq}`, { cache: 'no-store' });
-      if (resp.ok) {
-        let data = await resp.json();
-        if (typeof data.seq === 'number') this.#lastSeq = data.seq;
-        if (Array.isArray(data.entries) && data.entries.length) {
-          this.#entries.push(...data.entries);
-          if (this.#entries.length > ROW_LIMIT) {
-            this.#entries.splice(0, this.#entries.length - ROW_LIMIT);
-          }
-        }
+      let response = await fetch(`/api/logs?since=${this._lastSeq}`, { cache: 'no-store' });
+      if (response.ok) {
+        let data = await response.json();
+        // A lower sequence means the backend restarted and sent its whole buffer.
+        if (data.seq < this._lastSeq) this._entries = [];
+        this._lastSeq = data.seq ?? this._lastSeq;
+        added = data.entries?.length ?? 0;
+        if (added) this._entries = [...this._entries, ...data.entries].slice(-ROW_LIMIT);
       }
-    } catch {}
-    this.#render();
+    } catch { /* the Portal is restarting; the next poll tries again */ }
+    this._loading = false;
+    // Unchanged rows stay in place, so a text selection survives the poll.
+    if (added || browserLog().revision !== this._browserRevision) this.renderRows();
   }
 
-  #allEntries() {
-    return [...this.#entries, ...browserBuffer].sort((a, b) => (a.t < b.t ? -1 : a.t > b.t ? 1 : 0));
+  /** @returns {LogEntry[]} */
+  _allEntries() {
+    return [
+      ...this._entries,
+      ...browserLog().entries,
+    ].sort((a, b) => a.t.localeCompare(b.t));
   }
 
-  #filtered() {
-    let minLevel = LEVELS.indexOf(this.$level.value);
-    let src = this.$source.value;
-    let query = this.$text.value.trim().toLowerCase();
-    return this.#allEntries().filter((e) => {
-      if (LEVELS.indexOf(e.level) < minLevel) return false;
-      if (src && e.source !== src) return false;
-      if (query && !(`${e.source} ${e.text}`).toLowerCase().includes(query)) return false;
-      return true;
-    });
+  /** @param {LogEntry[]} entries */
+  _filtered(entries) {
+    let minLevel = CONSOLE_LEVELS.indexOf(this._field('level').value);
+    let source = this._field('source').value;
+    let query = this._field('filter').value.trim().toLowerCase();
+    return entries.filter((entry) => {
+      if (CONSOLE_LEVELS.indexOf(entry.level) < minLevel) return false;
+      if (source && entry.source !== source) return false;
+      return !query || `${entry.source} ${entry.text}`.toLowerCase().includes(query);
+    }).slice(-ROW_LIMIT);
   }
 
-  #render() {
-    let all = this.#allEntries();
-    let changedSources = false;
-    for (let e of all) {
-      if (e.source && !this.#sources.has(e.source)) {
-        this.#sources.add(e.source);
-        changedSources = true;
-      }
+  /** @param {LogEntry[]} entries */
+  _syncSources(entries) {
+    let select = /** @type {HTMLSelectElement} */ (this.ref.source);
+    let known = new Set([...select.querySelectorAll('option')].map((option) => option.value));
+    for (let entry of entries) {
+      if (!entry.source || known.has(entry.source)) continue;
+      known.add(entry.source);
+      let option = document.createElement('option');
+      option.value = entry.source;
+      option.textContent = entry.source;
+      select.append(option);
     }
-    if (changedSources) {
-      let current = this.$source.value;
-      let sorted = [...this.#sources].sort();
-      this.$source.innerHTML = `<option value="">all sources</option>${sorted.map(s => `<option value="${s}">${s}</option>`).join('')}`;
-      this.$source.value = current;
-    }
+  }
 
-    let list = this.#filtered().slice(-ROW_LIMIT);
-    let issues = all.filter(e => e.level === 'error' || e.level === 'warn').length;
-    this.$issues.dataset.state = issues ? 'issues' : 'ok';
-    this.$issues.textContent = issues ? `${issues} warn/err` : '0 issues';
-    this.$count.textContent = `${list.length}/${all.length}`;
+  renderRows() {
+    this._browserRevision = browserLog().revision;
+    let all = this._allEntries();
+    this._syncSources(all);
+    let list = this._filtered(all);
+    let issues = all.filter((entry) => entry.level === 'error' || entry.level === 'warn').length;
+    this.ref.issues.dataset.state = issues ? 'issues' : 'ok';
+    this.ref.issues.textContent = tPortal('console.issues', { count: issues });
+    this.ref.count.textContent = `${list.length}/${all.length}`;
 
-    let frag = document.createDocumentFragment();
-    for (let e of list) {
+    this.ref.rows.replaceChildren(...list.map((entry) => {
       let row = document.createElement('div');
       row.className = 'pc-row';
-      row.dataset.level = e.level;
-      let t = document.createElement('span');
-      t.className = 'pc-t';
-      t.textContent = `${e.t.slice(11, 23)} `;
-      let s = document.createElement('span');
-      s.className = 'pc-src';
-      s.textContent = `[${e.source}] `;
-      row.append(t, s, document.createTextNode(e.text));
-      frag.append(row);
+      row.dataset.level = entry.level;
+      row.append(
+        span('pc-time', `${entry.t.slice(11, 23)} `),
+        span('pc-source', `[${entry.source}] `),
+        document.createTextNode(entry.text),
+      );
+      return row;
+    }));
+    if (this._follow) this.ref.rows.scrollTop = this.ref.rows.scrollHeight;
+  }
+
+  async copyReport() {
+    let report = this._filtered(this._allEntries())
+      .map((entry) => `${entry.t.slice(11, 23)} [${entry.level.toUpperCase()}] [${entry.source}] ${entry.text}`)
+      .join('\n');
+    let button = this.ref.copyBtn;
+    try {
+      await navigator.clipboard.writeText(report);
+      button.textContent = tPortal('console.copied');
+    } catch {
+      button.textContent = tPortal('console.copyFailed');
     }
-    this.$rows.replaceChildren(frag);
-    if (this.#follow) this.$rows.scrollTop = this.$rows.scrollHeight;
+    clearTimeout(this._copyTimer);
+    this._copyTimer = setTimeout(() => {
+      button.textContent = tPortal('console.copy');
+    }, COPIED_MS);
+  }
+
+  async clearLogs() {
+    this._entries = [];
+    clearBrowserLog();
+    this.renderRows();
+    try {
+      await fetch('/api/logs/clear', { method: 'POST' });
+    } catch { /* the lines stay on the backend until the next clear */ }
   }
 }
 
-if (!customElements.get('portal-console-panel')) {
-  customElements.define('portal-console-panel', PortalConsolePanel);
-}
+PortalConsole.template = template;
+PortalConsole.rootStyles = cssShared + cssLocal;
+PortalConsole.reg('portal-console-panel');
 
-export default PortalConsolePanel;
+export default PortalConsole;
