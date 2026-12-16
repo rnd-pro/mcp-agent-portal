@@ -3,7 +3,7 @@
  *
  * @module routes/logs-routes
  */
-import { json } from './route-helpers.js';
+import { json } from './http.js';
 
 const MAX_ENTRIES = 500;
 const SOURCE_PREFIX = /^\[([a-zA-Z0-9_.:/-]{1,40})\]\s*/;
