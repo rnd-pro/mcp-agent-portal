@@ -83,16 +83,28 @@ function rpcResponse(message, { sse = false, sessionId } = {}) {
   });
 }
 
+const SERIAL_EPOCH = Date.UTC(1899, 11, 30);
+
+// What a column's number format displays for a numeric cell; an unformatted number shows as it is.
+const DISPLAY = {
+  percent: value => `${Math.round(value * 100)}%`,
+  date: value => new Date(SERIAL_EPOCH + Math.round(value * 86_400_000)).toISOString().slice(0, 10),
+  datetime: value => new Date(SERIAL_EPOCH + Math.round(value * 86_400_000)).toISOString().slice(0, 16).replace('T', ' '),
+};
+
 /**
  * An in-memory Google Sheets spreadsheet behind the Sheets REST values API and the official Sheets MCP server
  * (Streamable HTTP; Docs and Drive answer with no tools), plus the OAuth token endpoint, as a `fetch`
- * replacement. `state.writes` records each write as `{ access, literal, cells }`.
+ * replacement. `state.writes` records each write as `{ access, literal, cells }`. Cells keep the written text or
+ * number; reads answer them as displayed.
  * @param {object} options
  * @param {string} options.spreadsheetId
  * @param {string} options.sheet
- * @param {string[][]} options.grid rows of cell text, row 1 first
+ * @param {Array<Array<string|number>>} options.grid rows of cell values, row 1 first
+ * @param {string} [options.timeZone]
+ * @param {Record<string, 'percent'|'date'|'datetime'>} [options.formats] number format per header name of row 1
  */
-export function createFakeGoogle({ spreadsheetId, sheet, grid }) {
+export function createFakeGoogle({ spreadsheetId, sheet, grid, timeZone = 'Etc/UTC', formats = {} }) {
   let state = {
     grid: grid.map(row => [...row]),
     accessTokens: new Set(),
@@ -119,6 +131,16 @@ export function createFakeGoogle({ spreadsheetId, sheet, grid }) {
     cells[column - 1] = value;
   }
 
+  function displayed(value, index) {
+    if (typeof value !== 'number') return value ?? '';
+    let format = DISPLAY[formats[state.grid[0]?.[index]]];
+    return format ? format(value) : String(value);
+  }
+
+  function displayedRow(row) {
+    return trimRow((row ?? []).map(displayed));
+  }
+
   function width() {
     return Math.max(1, ...state.grid.map(row => row.length));
   }
@@ -127,7 +149,7 @@ export function createFakeGoogle({ spreadsheetId, sheet, grid }) {
     let match = /^(.*)!(\d+):(\d+)$/.exec(range);
     if (!match || match[1] !== tab) throw new Error(`fake sheets: unexpected range ${range}`);
     let row = Number(match[2]);
-    let values = trimRow(state.grid[row - 1] ?? []);
+    let values = displayedRow(state.grid[row - 1]);
     return {
       range: `${tab}!A${row}:${columnLetter(width())}${row}`,
       ...(values.length ? { values: [values] } : {}),
@@ -139,7 +161,7 @@ export function createFakeGoogle({ spreadsheetId, sheet, grid }) {
     return {
       range: `${tab}!A1:${columnLetter(width())}${state.grid.length}`,
       majorDimension: 'ROWS',
-      values: state.grid.map(trimRow),
+      values: state.grid.map(displayedRow),
     };
   }
 
@@ -172,6 +194,9 @@ export function createFakeGoogle({ spreadsheetId, sheet, grid }) {
     get_spreadsheet: () => ({
       content: {
         spreadsheetId,
+        properties: {
+          timeZone,
+        },
         sheets: [
           {
             properties: {
@@ -189,8 +214,8 @@ export function createFakeGoogle({ spreadsheetId, sheet, grid }) {
         return {
           row: updateCells.start.rowIndex + 1,
           column: updateCells.start.columnIndex + 1,
-          value: value.stringValue ?? String(value.numberValue ?? value.formulaValue ?? ''),
-          literal: 'stringValue' in value && updateCells.fields === 'userEnteredValue',
+          value: value.stringValue ?? value.numberValue ?? String(value.formulaValue ?? ''),
+          literal: !('formulaValue' in value) && updateCells.fields === 'userEnteredValue',
         };
       });
       write('mcp', cells.every(cell => cell.literal), cells.map(({ row, column, value }) => ({
@@ -375,6 +400,13 @@ export function createFakeGoogle({ spreadsheetId, sheet, grid }) {
         },
       });
     }
+    if (init.method === 'GET' && url.pathname === `/v4/spreadsheets/${spreadsheetId}`) {
+      return respond(200, {
+        properties: {
+          timeZone,
+        },
+      });
+    }
     let rest = url.pathname.slice(`/v4/spreadsheets/${spreadsheetId}/`.length);
     if (!url.pathname.startsWith(`/v4/spreadsheets/${spreadsheetId}/`)) {
       return respond(404, {
@@ -413,7 +445,7 @@ export function createFakeGoogle({ spreadsheetId, sheet, grid }) {
       let header = state.grid[0];
       return state.grid.slice(1).map(row => Object.fromEntries(header.map((name, index) => [
         name,
-        row[index] ?? '',
+        displayed(row[index], index),
       ])));
     },
     /** Sign a refresh token in for `email`. */

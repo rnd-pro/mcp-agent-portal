@@ -1,7 +1,7 @@
 // The board's delivery correction of a finished-as-failed tracker task: the queue re-writes the row to Done once,
 // through the journal entry it owns. It never claims or runs the task. Dependencies come from the queue that owns
 // the journal, the lock and the row writer (tracker-queue.js).
-import { fillTemplate, findTask, formatTrackerDate, mappedPatch } from './tracker-rows.js';
+import { fillTemplate, findTask, mappedPatch } from './tracker-rows.js';
 import { tryFileLock } from '../ops/file-lock.js';
 
 /**
@@ -11,17 +11,17 @@ import { tryFileLock } from '../ops/file-lock.js';
  * @param {number} deps.lockStaleMs
  * @param {() => Promise<{tasks: object[]}>} deps.readTasks
  * @param {(task: object, patch: object) => Promise<void>} deps.writeRow
+ * @param {() => object} deps.finishedPatch
  * @param {(shown: {progress?: number, stage?: string}) => Record<string, string>} deps.snapshotPatch
  * @param {Record<string, string>} deps.donePatch
  * @param {import('./tracker-rows.js').TrackerFieldMap} deps.fields
  * @param {Record<string, string>} deps.notifications
- * @param {import('./tracker-rows.js').TrackerDateFormat} deps.dateFormat
  * @param {() => number} deps.now
  * @param {string} deps.owner
  * @param {{delivered?: (delivery: object) => Promise<void>|void}} deps.dispatcher
  * @returns {(args: {taskId: string, sessionId: string, output?: string|null}) => Promise<{ok: boolean, idempotent?: boolean, reason?: string}>}
  */
-export function createRedeliver({ journal, lockPath, lockStaleMs, readTasks, writeRow, snapshotPatch, donePatch, fields, notifications, dateFormat, now, owner, dispatcher }) {
+export function createRedeliver({ journal, lockPath, lockStaleMs, readTasks, writeRow, finishedPatch, snapshotPatch, donePatch, fields, notifications, now, owner, dispatcher }) {
   async function redeliver({ taskId, sessionId, output = null }) {
     let release = tryFileLock(lockPath, { staleMs: lockStaleMs });
     if (!release) return { ok: false, reason: 'busy' };
@@ -37,8 +37,8 @@ export function createRedeliver({ journal, lockPath, lockStaleMs, readTasks, wri
       let shown = { progress: 100, stage: 'Done' };
       await writeRow(task, {
         ...donePatch,
+        ...finishedPatch(),
         ...mappedPatch([
-          [fields.finishedAt, formatTrackerDate(now(), dateFormat)],
           [fields.notification, fillTemplate(notifications.done, { taskId, owner, sessionId, reason: output ?? '' })],
           ...(output ? [[fields.output, output]] : []),
         ]),

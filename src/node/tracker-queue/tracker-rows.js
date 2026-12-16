@@ -78,9 +78,41 @@ export function formatTrackerDate(epochMs, format = 'iso') {
 }
 
 /**
+ * What a row patch holds: text, or for a source with `nativeValues` a progress or time value it stores natively.
+ * @typedef {string | { type: 'progress', percent: number } | { type: 'time', epochMs: number, dateOnly: boolean }} TrackerCellValue
+ */
+
+/**
+ * @param {{ nativeValues?: boolean }} source
+ * @param {number} percent
+ * @returns {TrackerCellValue}
+ */
+export function progressCell(source, percent) {
+  return source.nativeValues ? {
+    type: 'progress',
+    percent,
+  } : `${percent}%`;
+}
+
+/**
+ * @param {{ nativeValues?: boolean }} source
+ * @param {number} epochMs
+ * @param {TrackerDateFormat} format a native value keeps the time of day unless the format is `date`
+ * @returns {TrackerCellValue}
+ */
+export function timeCell(source, epochMs, format) {
+  return source.nativeValues ? {
+    type: 'time',
+    epochMs,
+    dateOnly: format === 'date',
+  } : formatTrackerDate(epochMs, format);
+}
+
+/**
  * A patch that sets each mapped field; unmapped fields ('' names) are left out.
- * @param {Array<[string, string]>} entries [field name, value]
- * @returns {Record<string, string>}
+ * @template {TrackerCellValue} V
+ * @param {Array<[string, V]>} entries [field name, value]
+ * @returns {Record<string, V>}
  */
 export function mappedPatch(entries) {
   let patch = {};

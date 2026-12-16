@@ -2,7 +2,7 @@
 // acknowledgements of logical events, the release of a task that left this worker, and the result.
 // Every write records the status it wrote, so the queue never takes its own status update for an event.
 import { rowGuard } from './tracker-claim.js';
-import { fillTemplate, formatClaim, formatTrackerDate, mappedPatch } from './tracker-rows.js';
+import { fillTemplate, formatClaim, mappedPatch, progressCell, timeCell } from './tracker-rows.js';
 
 const CLAIMED_STAGE = 'Claimed';
 const PAUSED_STAGE = 'Paused by owner';
@@ -23,9 +23,9 @@ function sameShown(shown, previous = {}) {
 }
 
 // Only the progress and stage that differ from what the row last showed.
-function progressPatch(fields, shown, previous = {}) {
+function progressPatch(source, fields, shown, previous = {}) {
   return mappedPatch([
-    ...(shown.progress !== undefined && shown.progress !== previous.progress ? [[fields.progress, `${shown.progress}%`]] : []),
+    ...(shown.progress !== undefined && shown.progress !== previous.progress ? [[fields.progress, progressCell(source, shown.progress)]] : []),
     ...(shown.stage !== undefined && shown.stage !== previous.stage ? [[fields.stage, shown.stage]] : []),
   ]);
 }
@@ -79,19 +79,23 @@ export function createRowWriter(context) {
     ]);
   }
 
-  function stamp() {
-    return fields.lastUpdate ? formatTrackerDate(now(), dateFormat) : '';
+  function timePatch(field) {
+    return field ? {
+      [field]: timeCell(source, now(), dateFormat),
+    } : {};
   }
 
   function lastUpdatePatch() {
-    return mappedPatch([
-      [fields.lastUpdate, stamp()],
-    ]);
+    return timePatch(fields.lastUpdate);
+  }
+
+  function finishedPatch() {
+    return timePatch(fields.finishedAt);
   }
 
   function snapshotPatch(shown) {
     return {
-      ...progressPatch(fields, shown),
+      ...progressPatch(source, fields, shown),
       ...lastUpdatePatch(),
     };
   }
@@ -111,12 +115,12 @@ export function createRowWriter(context) {
       await writeRow(task, {
         [fields.claim]: '',
         ...(state === 'done' ? patches.done : patches.failed),
+        ...finishedPatch(),
         ...mappedPatch([
-          [fields.finishedAt, formatTrackerDate(now(), dateFormat)],
           [fields.notification, message],
           ...(report.output ? [[fields.output, report.output]] : []),
         ]),
-        ...progressPatch(fields, shown, entry.shown),
+        ...progressPatch(source, fields, shown, entry.shown),
         ...lastUpdatePatch(),
       });
       try {
@@ -182,7 +186,7 @@ export function createRowWriter(context) {
       }, statusPatch);
       Object.assign(patch, statusPatch, notePatch(updated));
     }
-    if (shownChanged) Object.assign(patch, progressPatch(fields, shown, entry.shown));
+    if (shownChanged) Object.assign(patch, progressPatch(source, fields, shown, entry.shown));
     if (Object.keys(patch).length) {
       Object.assign(patch, lastUpdatePatch());
       await writeRow(task, patch);
@@ -196,7 +200,7 @@ export function createRowWriter(context) {
   async function reportStage(entry, task, shown) {
     if (!task || task.claim?.token !== entry.token || sameShown(shown, entry.shown)) return entry;
     let patch = {
-      ...progressPatch(fields, shown, entry.shown),
+      ...progressPatch(source, fields, shown, entry.shown),
       ...lastUpdatePatch(),
     };
     if (Object.keys(patch).length) await writeRow(task, patch);
@@ -217,12 +221,10 @@ export function createRowWriter(context) {
     return { progress: 0, stage: CLAIMED_STAGE };
   }
 
-  function claimStartPatch(startedAt) {
+  function claimStartPatch() {
     return {
       ...patches.claimed,
-      ...mappedPatch([
-        [fields.startedAt, startedAt],
-      ]),
+      ...timePatch(fields.startedAt),
       ...snapshotPatch(claimedShown()),
     };
   }
@@ -314,7 +316,7 @@ export function createRowWriter(context) {
         ...mappedPatch([
           [fields.notification, message],
         ]),
-        ...progressPatch(fields, shown, entry.shown),
+        ...progressPatch(source, fields, shown, entry.shown),
         ...lastUpdatePatch(),
       });
     }
@@ -343,5 +345,6 @@ export function createRowWriter(context) {
     claimStartPatch,
     release,
     snapshotPatch,
+    finishedPatch,
   };
 }

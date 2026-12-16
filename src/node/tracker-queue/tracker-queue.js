@@ -64,7 +64,7 @@ import {
  * @property {Record<string, string>} [failedPatch]
  * @property {Record<string, string>} [waitingPatch] fields written while a run waits for a person's decision;
  *   claimedPatch is written again once it runs on
- * @property {import('./tracker-rows.js').TrackerDateFormat} [dateFormat] for the startedAt and finishedAt fields
+ * @property {import('./tracker-rows.js').TrackerDateFormat} [dateFormat] for the startedAt, finishedAt and lastUpdate fields
  * @property {{ done?: string, failed?: string, waiting?: string, decision?: string }} [notifications] templates
  *   for the notification field; placeholders: {taskId} {owner} {sessionId} {reason}
  * @property {string[]} [contextFields] row fields that are part of the task input (as the dispatcher reads them)
@@ -186,7 +186,7 @@ export function createTrackerQueue(options) {
     return !eligibleStatuses || eligibleStatuses.has(status);
   }
 
-  let { writeRow, withWrittenStatus, finish, reportProgress, reportPause, claimedShown, claimStartPatch, renewClaim, acknowledge, reportAnswer, release, snapshotPatch } = createRowWriter({
+  let { writeRow, withWrittenStatus, finish, reportProgress, reportPause, claimedShown, claimStartPatch, renewClaim, acknowledge, reportAnswer, release, snapshotPatch, finishedPatch } = createRowWriter({
     source,
     fields,
     owner,
@@ -378,7 +378,7 @@ export function createTrackerQueue(options) {
       // The claim takes the task at the input revision the row states now.
       let snapshot = inputSnapshot(fresh.fields, inputFields);
       let shown = claimedShown();
-      let startPatch = claimStartPatch(formatTrackerDate(now(), dateFormat));
+      let startPatch = claimStartPatch();
       /** @type {JournalEntry} */
       let claimed = withWrittenStatus({
         ...(entry ? { handled: entry.handled } : {}),
@@ -426,11 +426,11 @@ export function createTrackerQueue(options) {
     lockStaleMs,
     readTasks,
     writeRow,
+    finishedPatch,
     snapshotPatch,
     donePatch,
     fields,
     notifications,
-    dateFormat,
     now,
     owner,
     dispatcher,
