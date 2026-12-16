@@ -61,25 +61,35 @@ function orchestrateColumnId(board) {
     && column.automation?.trigger === 'on_enter')?.id;
 }
 
+function commitShas(card) {
+  let decision = card.metadata?.commitDecision;
+  if (decision?.decision === 'committed') return decision.commits;
+  return (card.metadata?.publication?.commits ?? []).slice(-1).map(entry => entry.sha);
+}
+
 /**
- * The owner answer is folded into the finish message: a note written before it would be overwritten in the same poll.
+ * The finish message replaces the row's earlier answer: it names the commit, or the reason for none. The owner
+ * answer and receipts stay on the card and are never folded into it.
  * @param {object} card
  * @param {string|null} failureNotice
  * @returns {{notification?: string}}
  */
 function finishNotification(card, failureNotice) {
-  let notes = [failureNotice, card.metadata?.ownerAnswer?.text ?? null].filter(Boolean);
+  let decision = card.metadata?.commitDecision;
+  let shas = commitShas(card);
+  let commitNote = decision?.decision === 'no_commit'
+    ? `No commit: ${decision.reason}`
+    : shas.length ? `Commit: ${shas.join(', ')}` : null;
+  let notes = [failureNotice, commitNote].filter(Boolean);
   return notes.length ? { notification: notes.join(' ') } : {};
 }
 
 function commitOutput(card) {
   let decision = card.metadata?.commitDecision;
   if (decision?.decision === 'no_commit') return `; no commit: ${decision.reason}`;
-  let publication = card.metadata?.publication;
-  let shas = decision?.decision === 'committed'
-    ? decision.commits
-    : (publication?.commits ?? []).slice(-1).map(entry => entry.sha);
+  let shas = commitShas(card);
   if (!shas.length) return '';
+  let publication = card.metadata.publication;
   let label = shas.length === 1 ? 'commit' : 'commits';
   let base = publication.baseRef ? ` (base ${publication.baseRef})` : '';
   return `; ${label} ${shas.map(sha => sha.slice(0, 12)).join(', ')} on ${publication.branch}${base}`;
