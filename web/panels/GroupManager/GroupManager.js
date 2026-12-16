@@ -1180,8 +1180,14 @@ export class GroupManager extends Symbiote {
   async showCreateForm() {
     let button = this.ref.newBtn;
     if (button.loading) return;
-    let name = (await uiPrompt(tPortal('groups.new')))?.trim();
-    if (!name) return;
+    let typedName = (await uiPrompt(tPortal('groups.new')))?.trim();
+    if (!typedName) return;
+    // Agent Pool accepts only kebab-case names for new groups, so convert what was typed.
+    let name = typedName.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
+    if (!name) {
+      this._flashStatus(tPortal('groupBoard.createFailed', { message: `"${typedName}" has no letters or digits to build a kebab-case name.` }), 'error');
+      return;
+    }
     button.loading = true;
     try {
       let defaultProv = (this._providers && this._providers[0]) || 'codex';
