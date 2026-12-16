@@ -9,6 +9,7 @@ import '../../tracker-queue/google-sheets-source.js';
 import { createTrackerQueue } from '../../tracker-queue/tracker-queue.js';
 import { registerAmendment, unregisterAmendment } from '../../tracker-queue/amendments.js';
 import { registerRedelivery, unregisterRedelivery } from '../../tracker-queue/redeliveries.js';
+import { readOwnerPause, writeOwnerPause } from '../../tracker-queue/owner-pause.js';
 import { getWorkflowBoardService } from '../../workflow-board-service.js';
 import { portalSettingsDir, portalStateDir } from '../../ops/portal-paths.js';
 import { withFileLockSync, writeJsonAtomic } from '../../ops/file-lock.js';
@@ -31,6 +32,10 @@ let lastPoll = null;
 let lastClaim = null;
 /** @type {{ since: number, reason: string } | null} a runtime drain holds intake: no poll, no claim, no row write */
 let intakePaused = null;
+/** @type {{ since: number } | null} the owner's pause: running tasks go on, no ready row is claimed */
+let ownerPause = null;
+/** @type {string | null} */
+let ownerPauseDir = null;
 /** @type {{ reason: string, pinnedStateDir: string } | null} */
 let refused = null;
 
@@ -48,7 +53,7 @@ export function queueAuthState() {
 
 /**
  * What the workflow board shows about the queue: the auth state, what it watches and the last poll.
- * @returns {ReturnType<typeof queueAuthState> & { watching: typeof watching, lastPoll: typeof lastPoll, lastClaim: typeof lastClaim }}
+ * @returns {ReturnType<typeof queueAuthState> & { watching: typeof watching, lastPoll: typeof lastPoll, lastClaim: typeof lastClaim, ownerPause: typeof ownerPause }}
  */
 export function queueStatus() {
   return {
@@ -57,8 +62,41 @@ export function queueStatus() {
     lastPoll,
     lastClaim,
     intakePaused,
+    ownerPause,
     refused,
   };
+}
+
+function requireRunningQueue() {
+  if (!running) throw new Error('No tracker queue runs in this backend, so the owner pause has nothing to hold. Enable the tracker-queue plugin and restart the portal.');
+}
+
+/**
+ * The owner's pause: running tasks keep their claims and write their results, but no ready row is claimed. Saved in
+ * the queue's state directory, so it holds through a restart or handover until resumed.
+ * @returns {{ since: number }}
+ */
+export function pauseOwnerIntake() {
+  requireRunningQueue();
+  if (!ownerPause) {
+    let pause = {
+      since: Date.now(),
+    };
+    writeOwnerPause(ownerPauseDir, pause);
+    ownerPause = pause;
+  }
+  return ownerPause;
+}
+
+/**
+ * Clears the owner's pause and polls at once, so a ready row is claimed without a restart.
+ * @returns {void}
+ */
+export function resumeOwnerIntake() {
+  requireRunningQueue();
+  writeOwnerPause(ownerPauseDir, null);
+  ownerPause = null;
+  tickNow?.();
 }
 
 /**
@@ -204,6 +242,9 @@ export async function init(portalAPI, config, scope) {
     console.error(`[tracker-queue] not started: installation ${installation.installationId} is pinned to ${refused.pinnedStateDir}`);
     return;
   }
+  let queueStateDir = path.join(portalStateDir(), 'tracker-queue');
+  ownerPauseDir = queueStateDir;
+  ownerPause = readOwnerPause(queueStateDir);
   let source = createTaskSource(config.source, {
     services: scope?.services ?? portalAPI.services,
   });
@@ -223,8 +264,9 @@ export async function init(portalAPI, config, scope) {
     source,
     dispatcher,
     installationId: installation.installationId,
-    stateDir: path.join(portalStateDir(), 'tracker-queue'),
+    stateDir: queueStateDir,
     fence: runtimeFence(),
+    claimsHeld: () => ownerPause !== null,
     onAlert,
   });
 
@@ -286,6 +328,10 @@ export async function init(portalAPI, config, scope) {
   console.error(`[tracker-queue] watching ${source.id} as ${queue.owner}`);
 }
 
+/**
+ * Stops the queue and forgets its runtime state; the owner's saved pause stays on disk for the next start.
+ * @returns {Promise<void>}
+ */
 export async function destroy() {
   if (watching) {
     unregisterAmendment(watching.sourceId);
@@ -300,6 +346,8 @@ export async function destroy() {
   lastPoll = null;
   lastClaim = null;
   intakePaused = null;
+  ownerPause = null;
+  ownerPauseDir = null;
   refused = null;
 }
 

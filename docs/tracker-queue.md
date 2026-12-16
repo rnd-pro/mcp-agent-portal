@@ -118,3 +118,14 @@ Alerts (finished tasks as `task_done`, failed tasks as `task_failed`, a card tha
 
 - A card that Agent Pool cannot start yet (host CPU or memory, the host's agent limit, a concurrency limit, a provider 429 cooldown or a full resource group) stays queued with a `capacity` waiting reason; it gets no failed run, no recovery flag, and the tracker row stays in progress. The board starts it at the next admission pass (every reconcile tick, 60 s, and after every task event) once the host admits it; a cooldown waits until its window ends.
 - The submitter does not need to poll: after submitting, it can end its turn and wait for `GET /api/workflow-board/card/wait?cardId=<card>&timeoutMs=<ms>`, which answers when the card settles (`settled: true`, `state: done` or `rejected`, the last run's tokens) or after the timeout (`settled: false` with the current waiting reason, to be asked again). The card id is the task's Output field. The `task_done` alert is the same event for notification plugins.
+
+## Owner pause
+
+The owner can hold new claims at runtime, without a config change or a restart. Tasks already running keep their claims and write their results; no ready row is claimed while the pause holds.
+
+- The workflow board shows the pause next to the tracker badge with a pause or resume control; the badge shows when the pause started. Both are hidden where no queue runs in this backend.
+- `POST /api/tracker-queue/pause` and `POST /api/tracker-queue/resume` do the same from the portal's own page on this machine; they answer with the queue status, and with 409 where no queue runs. No agent tool exposes them.
+- The pause is saved as `owner-pause.json` in the tracker queue's state folder (`tracker-queue/` in `PORTAL_STATE_DIR`), so it holds through a restart until resumed. A file that cannot be read stops the queue from starting, because resuming on a guess could take tasks the owner held back.
+- A resume clears the file. When no poll is running, the queue polls at once and claims a ready row without waiting for the next interval. When a poll is running, the resume applies to the claims that poll has not yet made.
+- A pause that arrives during a poll can let through the claim being taken at that moment; the remaining tasks of that poll are held.
+- Skipped tasks are reported in the poll result with reason `paused` and their rows are not written.
