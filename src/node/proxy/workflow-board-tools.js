@@ -661,6 +661,22 @@ function helpPayload() {
   };
 }
 
+/**
+ * Arguments of a commit_card call the service would drop silently: the decision placed inside commitReview and any
+ * top-level name the tool does not declare.
+ * @param {object} args
+ * @returns {string[]}
+ */
+function commitCardRejectedArguments(args = {}) {
+  let declared = new Set(Object.keys(WORKFLOW_BOARD_TOOLS[0].inputSchema.properties));
+  let rejected = [];
+  if (args.commitReview?.decision !== undefined) rejected.push('commitReview.decision');
+  for (let key of Object.keys(args)) {
+    if (!declared.has(key) && args[key] !== undefined) rejected.push(key);
+  }
+  return rejected;
+}
+
 function validateActionArgs(action, args = {}) {
   let config = ACTIONS[action];
   if (!config) {
@@ -685,6 +701,25 @@ function validateActionArgs(action, args = {}) {
         example: ACTION_EXAMPLES[action] || { action, boardId: DEFAULT_WORKFLOW_BOARD_ID },
       },
     };
+  }
+
+  if (action === 'commit_card') {
+    let rejected = commitCardRejectedArguments(args);
+    if (rejected.length > 0) {
+      return {
+        ok: false,
+        message: `commit_card does not accept ${rejected.join(', ')}. Pass the commit decision as the top-level decision argument (finish or no_commit) and its reason as the top-level reason argument.`,
+        details: {
+          action,
+          rejected,
+          example: {
+            action,
+            cardId: 'card-id',
+            decision: 'finish',
+          },
+        },
+      };
+    }
   }
 
   if (action === 'update_item' && args.metadata !== undefined) {

@@ -1908,6 +1908,12 @@ export function normalizeWorkflowRunInput(input = {}, opts = {}) {
     completedAt: input.completedAt ?? input.completed_at ?? null,
     // Why the liveness watchdog ended the run: `exited` (worker process gone) or `quiet` (silent past the limit).
     lostReason: textOrNull(input.lostReason ?? input.lost_reason),
+    // The named wait of a run whose worker process still runs after the delegate soft timeout (workflow-run-liveness.js).
+    liveWorkerWait: input.liveWorkerWait && typeof input.liveWorkerWait === 'object'
+      ? {
+        ...input.liveWorkerWait,
+      }
+      : null,
     tokens: nonNegativeIntOrNull(input.tokens ?? input.token_total ?? input.totalTokens),
     usage: normalizeWorkflowUsage(input.usage),
     // API-equivalent cost in USD the CLI reported for the run; null when it reported none (unknown, not 0).

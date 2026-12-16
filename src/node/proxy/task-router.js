@@ -1,4 +1,5 @@
 import { getStateGraph } from '../state-graph.js';
+import { isProcessAlive } from '../ops/process.js';
 import { fetchTaskResult } from './mcp-helpers.js';
 import {
   createPortalTransactionKey,
@@ -107,6 +108,30 @@ function scheduleUnrefTimer(callback, delayMs) {
   let timer = setTimeout(callback, delayMs);
   timer.unref?.();
   return timer;
+}
+
+const TASK_RECORD_TTL_MS = 10 * 60 * 1000;
+
+/**
+ * Deletes a finished task's stored record. A soft-timed-out record stays while its worker process lives, since its late
+ * result may still arrive; returns false when it was kept.
+ * @param {{get: Function, del: Function}} sg
+ * @param {string} taskId
+ * @param {(pid: number) => boolean} [isAlive]
+ * @returns {boolean}
+ */
+function purgeFinishedTaskRecord(sg, taskId, isAlive = isProcessAlive) {
+  let task = sg.get(`tasks/${taskId}`);
+  if (!task) return true;
+  if (task.softTimeout === true && isAlive(task.pid)) return false;
+  try { sg.del(`tasks/${taskId}`, 'task-ttl'); } catch (e) { console.warn(`[TaskNotify] TTL cleanup failed for ${taskId}:`, e.message); }
+  return true;
+}
+
+function scheduleTaskRecordPurge(sg, taskId, delayMs) {
+  scheduleUnrefTimer(() => {
+    if (!purgeFinishedTaskRecord(sg, taskId)) scheduleTaskRecordPurge(sg, taskId, delayMs);
+  }, delayMs);
 }
 
 /** Routes task notifications from child servers to WebSocket subscribers. */
@@ -283,9 +308,7 @@ export class TaskRouter {
       if (isTerminalTaskNotificationType(type)) {
         taskUpdate.status = terminalStatusForType(type);
         taskUpdate.completedAt = taskUpdate.completedAt || Date.now();
-        scheduleUnrefTimer(() => {
-          try { sg.del(`tasks/${taskId}`, 'task-ttl'); } catch (e) { console.warn(`[TaskNotify] TTL cleanup failed for ${taskId}:`, e.message); }
-        }, 10 * 60 * 1000);
+        scheduleTaskRecordPurge(sg, taskId, TASK_RECORD_TTL_MS);
       }
       let ops = [{ op: 'merge', path: `tasks/${taskId}`, value: taskUpdate }];
       try { sg.commit(ops, `agent-pool:${type}`); } catch (err) {
