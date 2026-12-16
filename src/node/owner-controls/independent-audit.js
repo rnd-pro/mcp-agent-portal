@@ -1,7 +1,8 @@
 // Independent audit of a card on the owner's request: a distinct reviewer session with read-only tools
 // checks the current acceptance criteria against pinned artifact and scope revisions. Until the review
 // approves the revisions the card has now, the card cannot close; a change of scope or artifacts makes
-// the review stale and a new one starts. The reviewer's findings go back to the initiator as a comment.
+// the review stale: it holds the card until the orchestrator or the owner requests a new one. The
+// reviewer's findings go back to the initiator as a comment.
 import crypto from 'node:crypto';
 
 export const AUDIT_STATUSES = Object.freeze([
@@ -16,7 +17,6 @@ export const AUDIT_STATUSES = Object.freeze([
 const OPEN_STATUSES = new Set([
   'pending',
   'running',
-  'stale',
 ]);
 
 /**
@@ -55,7 +55,7 @@ export function auditHolds(card) {
 
 /**
  * @param {object} card
- * @returns {boolean} an audit is requested, running or waiting for its recheck
+ * @returns {boolean} an audit is requested or running
  */
 export function auditOpen(card) {
   return OPEN_STATUSES.has(independentAuditOf(card)?.status);

@@ -1,7 +1,7 @@
 // The owner actions: availability with a reason code, preview and apply. Each action reuses a board path
 // a tracker event uses too (pause, resume, retire, update, the queue), so there is one behavior for both
 // sources. Reason codes are stable keys; the views translate them.
-import { auditOpen } from './independent-audit.js';
+import { auditOpen, independentAuditOf } from './independent-audit.js';
 import { createAuditRunner } from './audit-runner.js';
 import { createHandoff, currentWorker } from './handoff.js';
 import { amendmentFor } from '../tracker-queue/amendments.js';
@@ -407,6 +407,7 @@ export function createOwnerActions({ service, stateGraph, now, deps }) {
       let audit = await audits.start(state, {
         requestedBy: context.actor,
         reason: context.commandReason,
+        previous: independentAuditOf(state.card),
       }, context);
       return { ok: audit.status !== 'failed', outcome: audit.status === 'failed' ? 'audit_not_started' : 'audit_requested', detail: audit.error ?? null };
     },

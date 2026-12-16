@@ -203,36 +203,52 @@ describe('owner controls', () => {
       };
       assert.ok((await closeFailures()).includes('independent_audit'), 'acceptance is held');
 
-      // The artifact changes before the reviewer's PASS arrives: the verdict does not count, a recheck starts.
+      // The artifact changes before the reviewer's PASS arrives: the verdict does not count, the audit is stale
+      // and the orchestrator is woken with the reason; no review starts by itself.
+      let calls = harness.pool.calls.length;
       fs.writeFileSync(path.join(repo, 'page.md'), 'two\n');
       harness.sg.merge(`tasks/${audit.taskId}`, { status: 'completed', events: [{ text: 'All good.\nCOMPLETION_PROOF: PASS' }] });
       await controls().reconcile({}, {});
-      let recheck = harness.service.getCard('a1').metadata.independentAudit;
-      assert.deepEqual([recheck.status, recheck.attempts, recheck.supersedes], ['running', 2, audit.id]);
-      assert.notEqual(recheck.taskId, audit.taskId);
-      assert.ok((await closeFailures()).includes('independent_audit'), 'a stale approval cannot close the card');
+      let stale = harness.service.getCard('a1').metadata.independentAudit;
+      assert.deepEqual([stale.status, stale.staleBecause, stale.attempts], ['stale', 'artifacts', 1]);
+      assert.equal(stale.artifactRevision, audit.artifactRevision, 'the stale record keeps the reviewed revision');
+      assert.match(harness.service.getCard('a1').metadata.comments.at(-1).body, /is stale: the artifacts changed/);
+      assert.equal(harness.pool.calls.length, calls, 'no review starts by itself');
+      assert.ok((await closeFailures()).includes('independent_audit'), 'a stale audit holds acceptance');
+      await controls().reconcile({}, {});
+      assert.equal(harness.pool.calls.length, calls, 'a stale audit is not woken again on each pass');
 
       let pass = async taskId => {
         harness.sg.merge(`tasks/${taskId}`, { status: 'completed', events: [{ text: 'Page checked.\nCOMPLETION_PROOF: PASS' }] });
         await controls().reconcile({}, {});
         return harness.service.getCard('a1');
       };
+      let requestedAgain = await command('a1', 'request_audit');
+      assert.equal(requestedAgain.status, 'audit_requested');
+      let recheck = harness.service.getCard('a1').metadata.independentAudit;
+      assert.deepEqual([recheck.status, recheck.attempts, recheck.supersedes], ['running', 2, stale.id]);
+      assert.notEqual(recheck.taskId, audit.taskId);
       let approved = await pass(recheck.taskId);
       assert.equal(approved.metadata.independentAudit.status, 'approved');
       assert.match(approved.metadata.comments.at(-1).body, /Independent audit for local-human: approved/);
 
-      // A later change of the artifacts makes the approval stale again: a recheck holds the card.
+      // A later change of the artifacts makes the approval stale again.
+      calls = harness.pool.calls.length;
       fs.writeFileSync(path.join(repo, 'page.md'), 'three\n');
       await controls().reconcile({}, {});
       let third = harness.service.getCard('a1').metadata.independentAudit;
-      assert.deepEqual([third.status, third.attempts], ['running', 3]);
+      assert.deepEqual([third.status, third.staleBecause], ['stale', 'artifacts']);
+      assert.equal(harness.pool.calls.length, calls);
       assert.ok((await closeFailures()).includes('independent_audit'));
 
       // A caller cannot forge the approval through a card update.
       harness.service.updateWorkItem({ cardId: 'a1', patch: { metadata: { independentAudit: { status: 'approved' } } } }, {});
-      assert.equal(harness.service.getCard('a1').metadata.independentAudit.status, 'running');
+      assert.equal(harness.service.getCard('a1').metadata.independentAudit.status, 'stale');
 
-      await pass(third.taskId);
+      await command('a1', 'request_audit');
+      let current = harness.service.getCard('a1').metadata.independentAudit;
+      assert.deepEqual([current.status, current.attempts], ['running', 3]);
+      await pass(current.taskId);
       assert.equal((await closeFailures()).includes('independent_audit'), false, 'the current approval releases the hold');
 
       // An amended scope makes the approval stale as well.
@@ -243,7 +259,7 @@ describe('owner controls', () => {
       assert.deepEqual(harness.service.getCard('a1').acceptanceCriteria, ['Done', 'Linked from the index']);
       await controls().reconcile({}, {});
       let fourth = harness.service.getCard('a1').metadata.independentAudit;
-      assert.deepEqual([fourth.status, fourth.attempts], ['running', 4]);
+      assert.deepEqual([fourth.status, fourth.staleBecause], ['stale', 'scope']);
       assert.ok((await closeFailures()).includes('independent_audit'));
     } finally {
       fs.rmSync(repo, { recursive: true, force: true });

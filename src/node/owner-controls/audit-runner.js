@@ -1,6 +1,8 @@
 // Runs an independent audit: starts the read-only reviewer session through the delegation path (Agent
-// Pool admits it like any other run), reads its verdict when the task ends, returns the findings to the
-// initiator and starts a recheck when the scope or the artifacts changed since the reviewed revisions.
+// Pool admits it like any other run) and reads its verdict when the task ends, returning the findings to
+// the initiator. When the scope or the artifacts change after the reviewed revisions, the audit is recorded
+// as stale with the reason and the orchestrator is woken; no review starts by itself. A new audit is
+// requested by the orchestrator or the owner.
 import { appendJournalEvent, journalEventId } from '../orchestration/orchestration-journal.js';
 import { chooseReviewer, independentAuditOf, reviewVerdict, reviewerPrompt, scopeRevision } from './independent-audit.js';
 
@@ -124,21 +126,57 @@ export function createAuditRunner({ service, stateGraph, deps, now }) {
     return null;
   }
 
-  function returnFindings(card, audit, findings, context) {
-    let verdict = audit.status === 'approved' ? 'approved' : 'changes requested';
+  /**
+   * Post a note of the audit to the card: the orchestrator reads it as its return.
+   * @param {object} card
+   * @param {string} body
+   * @param {object} context
+   */
+  function postAuditComment(card, body, context) {
     service.addCardComment({
       boardId: card.boardId,
       cardId: card.id,
-      body: [
-        `Independent audit for ${audit.requestedBy}: ${verdict} (reviewer ${audit.reviewer}, artifacts ${audit.artifactRevision ?? 'unknown'}, scope ${audit.scopeRevision}).`,
-        '',
-        findings.length > FINDINGS_LIMIT ? `${findings.slice(0, FINDINGS_LIMIT)}...` : findings,
-      ].join('\n'),
+      body,
     }, context);
   }
 
+  function returnFindings(card, audit, findings, context) {
+    let verdict = audit.status === 'approved' ? 'approved' : 'changes requested';
+    postAuditComment(card, [
+      `Independent audit for ${audit.requestedBy}: ${verdict} (reviewer ${audit.reviewer}, artifacts ${audit.artifactRevision ?? 'unknown'}, scope ${audit.scopeRevision}).`,
+      '',
+      findings.length > FINDINGS_LIMIT ? `${findings.slice(0, FINDINGS_LIMIT)}...` : findings,
+    ].join('\n'), context);
+  }
+
   /**
-   * Move an audit forward: read the reviewer's verdict, or recheck after a change.
+   * Record the audit as stale, journal it and wake the orchestrator with the reason. Starts no review.
+   * @param {object} card
+   * @param {object} audit the audit as reviewed
+   * @param {'scope'|'artifacts'} changed what changed after the reviewed revisions
+   * @param {object} fields fields the stale record keeps, such as a verdict that does not count
+   * @param {object} context
+   * @returns {object} the stale record
+   */
+  function markStale(card, audit, changed, fields, context) {
+    let stale = {
+      ...audit,
+      ...fields,
+      status: 'stale',
+      staleBecause: changed,
+    };
+    deps.writeCard(card.id, {
+      metadata: {
+        independentAudit: stale,
+      },
+    }, context);
+    journal(card, stale, `stale_${changed}`);
+    postAuditComment(card, `Independent audit for ${audit.requestedBy} is stale: the ${changed} changed after the reviewed revision (artifacts ${audit.artifactRevision ?? 'unknown'}, scope ${audit.scopeRevision}). No review was started; the orchestrator or the owner decides whether to request a new audit.`, context);
+    return stale;
+  }
+
+  /**
+   * Move an audit forward: read the reviewer's verdict, or mark it stale after a change.
    * @param {object} state
    * @param {Map<string, object>} runtimeTasks
    * @param {object} context
@@ -148,21 +186,9 @@ export function createAuditRunner({ service, stateGraph, deps, now }) {
     let card = service.getCard(state.card.id);
     let audit = independentAuditOf(card);
     if (!audit || state.terminal) return null;
-    let recheck = previous => start(state, {
-      requestedBy: previous.requestedBy,
-      previous,
-    }, context);
-    if (audit.status === 'stale') return recheck(audit);
     if (audit.status === 'approved' || audit.status === 'changes_requested') {
       let changed = await changedSince(card, audit);
-      if (!changed) return null;
-      let stale = {
-        ...audit,
-        status: 'stale',
-        staleBecause: changed,
-      };
-      journal(card, stale, `stale_${changed}`);
-      return recheck(stale);
+      return changed ? markStale(card, audit, changed, {}, context) : null;
     }
     if (audit.status !== 'running') return null;
     let task = runtimeTasks.get(audit.taskId);
@@ -173,16 +199,7 @@ export function createAuditRunner({ service, stateGraph, deps, now }) {
     // The reviewer had read-only tools: a change of the artifacts during the review means the reviewed
     // revision is gone (another writer, or a broken guard). Either way the verdict does not count.
     let changed = await changedSince(card, audit);
-    if (changed) {
-      let stale = {
-        ...audit,
-        status: 'stale',
-        staleBecause: changed,
-        findings: findings.slice(0, FINDINGS_LIMIT),
-      };
-      journal(card, stale, `stale_${changed}`);
-      return recheck(stale);
-    }
+    if (changed) return markStale(card, audit, changed, { findings: findings.slice(0, FINDINGS_LIMIT) }, context);
     let verdict = reviewVerdict(findings);
     let settled = {
       ...audit,

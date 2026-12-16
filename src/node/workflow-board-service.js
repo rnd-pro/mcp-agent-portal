@@ -126,6 +126,7 @@ import { projectTabsFor } from './project-tabs.js';
 import { lastConversationMessage } from './chat-events/chat-event.js';
 import { mergeSkillSelections, normalizeSkillSelections, storedSkillSelections } from './team-memory/skill-assignment.js';
 import { admissionHold } from './runtime-continuity/admission-hold.js';
+import { queueEntryDropOps } from './workflow-queue-drop.js';
 
 const WORKFLOW_SOURCE = 'workflow-board';
 // Card metadata the worktree lifecycle alone writes (provision/commit/merge/cleanup). createOrUpdateCard
@@ -1745,6 +1746,7 @@ export function createWorkflowBoardService(opts = {}) {
 
     if (status === 'accepted') {
       ops.push({ op: 'set', path: `workflowCards/${card.id}`, value: nextCard });
+      if (classifyWorkflowGraph(board).isTerminal(nextCard.columnId)) ops.push(...queueEntryDropOps(stateGraph, card.id));
     }
 
     stateGraph.commit(ops, sourceForPrincipal(principal));
@@ -3077,6 +3079,7 @@ export function createWorkflowBoardService(opts = {}) {
     stateGraph.commit([
       { op: 'set', path: `workflowCards/${card.id}`, value: cancelled },
       { op: 'set', path: `workflowTransitions/${event.id}`, value: event },
+      ...(classifier.isTerminal(cancelled.columnId) ? queueEntryDropOps(stateGraph, card.id) : []),
     ], sourceForPrincipal(principal));
     return cancelled;
   }
@@ -4330,6 +4333,46 @@ export function createWorkflowBoardService(opts = {}) {
     return { ok: true, drained: true, owner, admitted, rolledBack, skipped };
   }
 
+  /**
+   * Drop the queued admission of a card closed before the pass reached it and journal the discard.
+   * @param {object} board
+   * @param {object} card
+   * @param {object} entry the queue entry being discarded
+   * @returns {{admissionId: string, cardId?: string, reason: string, currentEpoch?: number}}
+   */
+  function discardClosedCardAdmission(board, card, entry) {
+    let principal = daemonPrincipal();
+    let ts = now();
+    let eventId = nextId(makeId, 'runtime');
+    let event = normalizeWorkflowTransitionEvent({
+      id: eventId,
+      eventType: 'runtime',
+      boardId: board.id,
+      cardId: card.id,
+      fromColumnId: card.columnId,
+      toColumnId: card.columnId,
+      actor: principal.label,
+      mode: 'auto',
+      reason: `Queued admission ${entry.admissionId} discarded: the card is already closed.`,
+      status: 'accepted',
+      sideEffects: [{ type: 'admission_discarded', admissionId: entry.admissionId }],
+    }, { id: eventId, now: ts });
+    let fenced = stateGraph.commitCAS(
+      `workflowQueueEpoch/${board.id}`,
+      readQueueEpoch(board.id),
+      [
+        { op: 'set', path: `workflowTransitions/${event.id}`, value: event },
+        { op: 'delete', path: `workflowQueueEntries/${entry.admissionId}` },
+      ],
+      sourceForPrincipal(principal),
+      { durable: true },
+    );
+    if (!fenced.ok) {
+      return { admissionId: entry.admissionId, reason: 'admission_cas_conflict', currentEpoch: fenced.currentEpoch };
+    }
+    return { admissionId: entry.admissionId, cardId: card.id, reason: 'card_closed' };
+  }
+
   // A stage role refusal is permanent until the orchestrator changes the card: demote the card to idle with a
   // rework escalation that names the reason, and drop its entry in the same fenced frame. Never throws into the drain.
   function refuseAdmissionForRole(board, card, entry, role) {
@@ -4389,6 +4432,7 @@ export function createWorkflowBoardService(opts = {}) {
         sourceForPrincipal(daemonPrincipal()), { durable: true });
       return { admissionId: entry.admissionId, reason: 'card_missing' };
     }
+    if (classifyWorkflowGraph(board).isTerminal(card.columnId)) return discardClosedCardAdmission(board, card, entry);
     card = clone(card);
     // Defensive admission-time cycle guard (inv 23): refuse to admit a card whose dependency closure
     // is cyclic. The link path already rejects cycles, but a malformed import or a concurrent edit
@@ -6377,11 +6421,13 @@ export function createWorkflowBoardService(opts = {}) {
       status: 'accepted',
       sideEffects: [{ type: sideEffectType, fromColumnId: card.columnId, toColumnId }],
     }, { id: eventId, now: at });
+    let closes = classifyWorkflowGraph(board).isTerminal(toColumnId);
     return {
       card: nextCard,
       ops: [
         { op: 'set', path: `workflowCards/${card.id}`, value: nextCard },
         { op: 'set', path: `workflowTransitions/${eventId}`, value: event },
+        ...(closes ? queueEntryDropOps(stateGraph, card.id) : []),
       ],
     };
   }
@@ -10011,6 +10057,10 @@ export function createWorkflowBoardService(opts = {}) {
     // started, so the card waits (waitForAdmission; `slotRejected` lets the drain re-queue it). Any
     // OTHER delegation failure is a hard error (e.g. unknown resource group) that surfaces as a failed
     // run + needs_audit so it does not loop in the queue.
+    // The delegation was in flight: rebase on the stored card so a field another writer saved meanwhile (an
+    // audit record, a pause blocker) is kept rather than written back from the read taken before it. Every
+    // path below, the admission refusal included, writes this rebased card.
+    card = getCard(card.id);
     let refusal = delegationFailed ? classifyAdmissionRefusal(delegated.sideEffects?.[0], now()) : null;
     if (refusal) return waitForAdmission(board, card, run, delegated, refusal, effectiveArgs, principal);
     // A refused route (a disabled provider, the tier guard, an unknown model) cannot start by waiting or
@@ -10498,6 +10548,9 @@ export function createWorkflowBoardService(opts = {}) {
         }
       }
     }
+    // The suspend and stop calls above await Agent Pool: rebase on the stored card so a field another writer
+    // saved meanwhile (an audit record, a blocker) is kept rather than written back from the earlier read.
+    card = getCard(card.id);
     // A settled run keeps its status: control acts on the card's live runs only. A pause leaves the
     // recovery record alone: a resume would turn it into a running run that holds the card.
     let runs = getRunsForCard(card.id).filter(run => (action === 'pause' ? RUNNING_RUN_STATUSES.has(run.status) : !TERMINAL_RUN_STATUSES.has(run.status)));
