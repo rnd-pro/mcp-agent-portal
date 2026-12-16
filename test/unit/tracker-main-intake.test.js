@@ -6,7 +6,7 @@ import path from 'node:path';
 
 import { createTrackerHarness } from './fixtures/tracker-main-board.js';
 import { documentIdOf } from '../../src/node/orchestration/main-intake.js';
-import { isWakeDrivingReturn } from '../../src/iso/workflow-board.js';
+import { isWakeDrivingReturn, normalizeWorkflowReturnEvent } from '../../src/iso/workflow-board.js';
 
 // MAIN's tracker intake on the TEST path: a JSON task file, the board with an Agent Pool stub.
 describe('MAIN tracker intake and input revisions', () => {
@@ -186,9 +186,56 @@ describe('MAIN tracker intake and input revisions', () => {
     assert.equal(harness.sg.get(`workflowRuns/${executeRun.id}`).status, 'completed');
     assert.equal(harness.pool.calls.length, callsBefore + 1, 'the drive boundary starts one orchestrator turn');
     let brief = harness.pool.calls.at(-1).prompt;
+    let stale = service.getCard(cardId).metadata.returns.find(item => item.runId === executeRun.id);
+    assert.deepEqual(stale.payload, { staleRevision: { runInputRevision: 1, currentRevision: 2 } }, 'the stale completion carries its revisions in the payload');
     assert.match(brief, /input revision 1; the task is now at revision 2/, 'the brief names the revision the stage worked on and the current one');
     assert.match(brief, /Task input revision 2 changed/, 'the brief carries the revision wake');
     assert.match(brief, /answer_owner/);
+  });
+
+  function injectRoutedCompletion(cardId, runId, { payload = null } = {}) {
+    let card = harness.service.getCard(cardId);
+    let returnEvent = normalizeWorkflowReturnEvent({
+      kind: 'completed',
+      detail: 'This run worked on input revision 1; the task is now at revision 2. The result stands, needs rework, or is replanned: decide.',
+      payload,
+    }, { correlationId: cardId, eventId: 'routed-completion-1', routed: true, runId, now: harness.clock.value });
+    harness.sg.commit([
+      {
+        op: 'set',
+        path: `workflowCards/${cardId}`,
+        value: {
+          ...card,
+          metadata: { ...card.metadata, returns: [...(card.metadata.returns ?? []), returnEvent] },
+        },
+      },
+    ]);
+  }
+
+  it('does not treat a completed return that only mentions an input revision as a stale-revision return', async () => {
+    harness = newHarnessWithPage();
+    let { service } = harness;
+    let cardId = 'tracker-t-1';
+    await harness.poll();
+    await harness.finish(cardId, 'Plan: write one page.');
+    injectRoutedCompletion(cardId, harness.runOf(cardId).id);
+    await service.orchestrateWorkItem({ cardId, force: true });
+    let executePrompt = harness.pool.calls.at(-1).prompt;
+    assert.equal(harness.runOf(cardId).routing.stage, 'execute');
+    assert.match(executePrompt, /input revision 1; the task is now at revision 2/, 'the unmarked return is an ordinary intermediate return');
+  });
+
+  it('keeps a marked stale-revision return out of the execute prompt', async () => {
+    harness = newHarnessWithPage();
+    let { service } = harness;
+    let cardId = 'tracker-t-1';
+    await harness.poll();
+    await harness.finish(cardId, 'Plan: write one page.');
+    injectRoutedCompletion(cardId, harness.runOf(cardId).id, { payload: { staleRevision: { runInputRevision: 1, currentRevision: 2 } } });
+    await service.orchestrateWorkItem({ cardId, force: true });
+    let executePrompt = harness.pool.calls.at(-1).prompt;
+    assert.equal(harness.runOf(cardId).routing.stage, 'execute');
+    assert.doesNotMatch(executePrompt, /input revision 1; the task is now at revision 2/, 'the stale completion is not in the execute prompt');
   });
 
   it('keeps the revision wake and the stale completion out of every prompt after the orchestrator brief', async () => {
