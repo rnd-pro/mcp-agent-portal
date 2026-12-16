@@ -4,6 +4,7 @@ import { git } from './git-command.js';
 import { checkPassed, normalizeRecoveryFlags, normalizeWorkflowCardInput, normalizeWorkflowTransitionEvent } from '../iso/workflow-board.js';
 import { commitAuditOf, reviewedCommitMessage } from './workflow-commit-gate.js';
 import { redeliveryFor } from './tracker-queue/redeliveries.js';
+import { queueEntryDropOps } from './workflow-queue-drop.js';
 
 /**
  * The explicit delivery operations of the workflow board: the guarded commit of a card's reviewed
@@ -328,6 +329,7 @@ export function createCardDelivery(deps) {
     stateGraph.commit([
       { op: 'set', path: `workflowCards/${card.id}`, value: next },
       { op: 'set', path: `workflowTransitions/${event.id}`, value: event },
+      ...queueEntryDropOps(stateGraph, card.id),
     ], sourceForPrincipal(principal));
     let trackerDelivery = await redeliverTrackerResult(next, releaseRecord);
     return {
