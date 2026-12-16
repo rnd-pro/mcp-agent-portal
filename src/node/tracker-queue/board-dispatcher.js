@@ -124,6 +124,8 @@ function singleCardProgress(board, column) {
 }
 
 const STAGE_LIMIT = 120;
+// Waits that end with the orchestrator's next turn: the card rests in its column until it decides.
+const ORCHESTRATOR_WAITS = new Set(['return', 'commit_decision']);
 
 function oneLine(text) {
   let line = String(text ?? '').split('\n')[0].trim();
@@ -286,10 +288,12 @@ export function createBoardDispatcher(options) {
       ? Math.min(99, Math.floor((closed * 100) / descendants.length))
       : singleCardProgress(board, column);
     let stage = openChild ? childStage(openChild) : columnTitle(column);
+    if (ORCHESTRATOR_WAITS.has(report.kind)) stage = `${columnTitle(column)}: waiting for the orchestrator`;
+    else if (report.state === 'waiting') stage = `Waiting: ${report.reason}`;
     return {
       ...report,
       progress,
-      stage: oneLine(report.state === 'waiting' ? `Waiting: ${report.reason}` : stage),
+      stage: oneLine(stage),
     };
   }
 

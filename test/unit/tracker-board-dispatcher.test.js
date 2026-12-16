@@ -210,6 +210,18 @@ describe('board dispatcher progress snapshot', () => {
     assert.equal(report.stage, 'Waiting: capacity');
   });
 
+  it('names the column a card rests in while it waits for the orchestrator', async () => {
+    for (let [reason, columnId, title, progress] of [
+      ['return', 'execute', 'Execute', 40],
+      ['commit_decision', 'audit', 'Audit', 75],
+    ]) {
+      let report = await snapshotDispatcher(cardIn(columnId), { waiting: { reason } }).status('tracker-t-1');
+      assert.equal(report.state, 'waiting');
+      assert.equal(report.progress, progress);
+      assert.equal(report.stage, `${title}: waiting for the orchestrator`);
+    }
+  });
+
   it('gives a card held in the decision lane a wait stage and no new percentage', async () => {
     let card = {
       ...cardIn('decision'),
