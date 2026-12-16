@@ -10,6 +10,7 @@ import { isProviderEnabled, readProviderSettings } from '../../../packages/agent
 import { execFile } from 'node:child_process';
 import { join, resolve } from 'node:path';
 import { loadAgents, getAgentCatalog } from '../agents/agent-parser.js';
+import { cloudTeamMemory } from '../team-memory/team-memory-agents.js';
 import { CLAUDE_CODE_MODEL_NAMES, claudeModelCatalog, claudeServedModelIds } from './claude-model-catalog.js';
 
 export { registerAdapter, resolveAdapter, unregisterAdapter } from './registry.js';
@@ -298,6 +299,27 @@ export function getAgentList() {
   _agentCacheTime = Date.now();
   _agentCacheKey = cacheKey;
   return _agentCache;
+}
+
+/**
+ * Cloud Team Memory agent metadata for GroupManager. Resource-group assignments are local overrides.
+ * @returns {Promise<Array<object>>}
+ */
+export async function getCloudAgentList() {
+  let memory = cloudTeamMemory();
+  if (!memory) return [];
+  let agents = await memory.agentCards();
+  let groups = listGroups(process.cwd());
+  return agents.map(agent => {
+    let assigned = groups.find(group => group.__agentAssignments?.includes(agent.slug));
+    let columns = {};
+    for (let group of groups) {
+      if (Object.hasOwn(group.__agentColumns ?? {}, agent.slug)) {
+        columns[group.name] = group.__agentColumns[agent.slug];
+      }
+    }
+    return { ...agent, resourceGroup: assigned?.name ?? agent.resourceGroup, columns };
+  });
 }
 
 export function invalidateAgentList() {

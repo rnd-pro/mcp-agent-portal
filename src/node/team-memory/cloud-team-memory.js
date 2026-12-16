@@ -403,6 +403,31 @@ export function createCloudTeamMemory(options) {
   return {
     entryId,
     open,
+    /** The metadata catalog may index only skills. Read agent headers from the entry index in that case. */
+    async agentCards() {
+      let session = open();
+      let entries = await session.metadataCatalog();
+      let agents = entries?.filter(entry => /^agents\/[a-z0-9][a-z0-9_-]*\.md$/i.test(entry.path)) ?? [];
+      if (!agents.length) {
+        agents = await Promise.all((await session.listAgents()).map(async slug => {
+          let path = `agents/${slug}.md`;
+          let { text } = await session.documentByPath(path);
+          return { ...parseMarkdownFrontmatter(text)?.meta, path };
+        }));
+      }
+      return agents.map(meta => {
+        let slug = meta.path.slice('agents/'.length, -'.md'.length);
+        return {
+          slug,
+          name: meta.name || slug,
+          description: meta.description || '',
+          role: meta.role || 'executor',
+          color: meta.color || '#666',
+          icon: meta.icon || 'smart_toy',
+          resourceGroup: meta.resource_group || meta.resourceGroup || meta.group || null,
+        };
+      });
+    },
 
     /**
      * An agent with its assembled prompt (one preparation).
