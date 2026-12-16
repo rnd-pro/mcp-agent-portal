@@ -375,10 +375,14 @@ function deriveWaitingRecord(card = {}, opts = {}) {
     return waitingRecord('run_error', null, null, 'daemon', 'reconcile', wake);
   }
 
-  // 8. Acceptance held for an independent audit the owner requested.
+  // 8. Acceptance held for an independent audit the owner requested. A review still under way is the
+  //    reviewer's turn; a finished audit that did not approve waits for the orchestrator to request a new one.
   let audit = objectOrEmpty(metadata.independentAudit);
   if (audit.status && audit.status !== 'approved') {
-    return waitingRecord('audit_hold', audit.requestedAt, null, 'reviewer', 'review', wake);
+    let reviewerTurn = audit.status === 'pending' || audit.status === 'running';
+    let owner = reviewerTurn ? 'reviewer' : 'orchestrator';
+    let wakeOn = reviewerTurn ? 'review' : 'return';
+    return waitingRecord('audit_hold', audit.requestedAt, null, owner, wakeOn, wake);
   }
   return null;
 }
