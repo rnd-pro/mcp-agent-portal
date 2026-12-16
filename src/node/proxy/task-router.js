@@ -318,6 +318,7 @@ export class TaskRouter {
 
     let chatWsServer = this.mcpProxy.chatWsServer;
     let chatId = chatWsServer?.taskChatMap.get(taskId) ?? data?.meta?.chatId ?? this._findChatForTask(taskId);
+    if (type === 'session' && chatId && data?.sessionId) sg.updateChatSession(chatId, data.sessionId);
 
     // ── Phase 1: Atomically update chat.messages[] on server ──
     let metaDelta = null;
