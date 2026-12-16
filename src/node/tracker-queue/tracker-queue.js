@@ -19,7 +19,6 @@ import {
   DEFAULT_NOTIFICATIONS,
   findTask,
   formatTrackerDate,
-  mappedPatch,
   taskFromRow,
   writtenFieldNames,
 } from './tracker-rows.js';
@@ -187,7 +186,7 @@ export function createTrackerQueue(options) {
     return !eligibleStatuses || eligibleStatuses.has(status);
   }
 
-  let { writeRow, withWrittenStatus, finish, reportProgress, renewClaim, acknowledge, reportAnswer, release } = createRowWriter({
+  let { writeRow, withWrittenStatus, finish, reportProgress, reportPause, claimedShown, claimStartPatch, renewClaim, acknowledge, reportAnswer, release, snapshotPatch } = createRowWriter({
     source,
     fields,
     owner,
@@ -285,7 +284,8 @@ export function createTrackerQueue(options) {
       if (entry.state !== 'running') continue;
       // A task the owner paused keeps its claim and the pause acknowledgement until it resumes.
       if (entry.paused) {
-        if (await renewClaim(entry, task) === 'conflict') await yieldToClaimHolder(entry, task);
+        let shown = await reportPause(entry, task);
+        if (await renewClaim(shown, task) === 'conflict') await yieldToClaimHolder(shown, task);
         continue;
       }
       let report = runReport(await dispatcher.status(entry.sessionId ?? ''));
@@ -377,12 +377,8 @@ export function createTrackerQueue(options) {
       }
       // The claim takes the task at the input revision the row states now.
       let snapshot = inputSnapshot(fresh.fields, inputFields);
-      let startPatch = {
-        ...claimedPatch,
-        ...mappedPatch([
-          [fields.startedAt, formatTrackerDate(now(), dateFormat)],
-        ]),
-      };
+      let shown = claimedShown();
+      let startPatch = claimStartPatch(formatTrackerDate(now(), dateFormat));
       /** @type {JournalEntry} */
       let claimed = withWrittenStatus({
         ...(entry ? { handled: entry.handled } : {}),
@@ -390,6 +386,7 @@ export function createTrackerQueue(options) {
         rowKey: fresh.rowKey,
         token: claim.token,
         state: 'claimed',
+        shown,
         claimedStatus: fresh.status,
         lastStatus: fresh.status,
         revision: (entry?.revision ?? 0) + (entry?.fingerprint === snapshot.fingerprint ? 0 : 1),
@@ -429,6 +426,7 @@ export function createTrackerQueue(options) {
     lockStaleMs,
     readTasks,
     writeRow,
+    snapshotPatch,
     donePatch,
     fields,
     notifications,

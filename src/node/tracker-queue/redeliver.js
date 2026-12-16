@@ -11,6 +11,7 @@ import { tryFileLock } from '../ops/file-lock.js';
  * @param {number} deps.lockStaleMs
  * @param {() => Promise<{tasks: object[]}>} deps.readTasks
  * @param {(task: object, patch: object) => Promise<void>} deps.writeRow
+ * @param {(shown: {progress?: number, stage?: string}) => Record<string, string>} deps.snapshotPatch
  * @param {Record<string, string>} deps.donePatch
  * @param {import('./tracker-rows.js').TrackerFieldMap} deps.fields
  * @param {Record<string, string>} deps.notifications
@@ -20,7 +21,7 @@ import { tryFileLock } from '../ops/file-lock.js';
  * @param {{delivered?: (delivery: object) => Promise<void>|void}} deps.dispatcher
  * @returns {(args: {taskId: string, sessionId: string, output?: string|null}) => Promise<{ok: boolean, idempotent?: boolean, reason?: string}>}
  */
-export function createRedeliver({ journal, lockPath, lockStaleMs, readTasks, writeRow, donePatch, fields, notifications, dateFormat, now, owner, dispatcher }) {
+export function createRedeliver({ journal, lockPath, lockStaleMs, readTasks, writeRow, snapshotPatch, donePatch, fields, notifications, dateFormat, now, owner, dispatcher }) {
   async function redeliver({ taskId, sessionId, output = null }) {
     let release = tryFileLock(lockPath, { staleMs: lockStaleMs });
     if (!release) return { ok: false, reason: 'busy' };
@@ -33,6 +34,7 @@ export function createRedeliver({ journal, lockPath, lockStaleMs, readTasks, wri
       let { tasks } = await readTasks();
       let task = findTask(tasks, taskId, entry.rowKey);
       if (!task) return { ok: false, reason: 'row_missing' };
+      let shown = { progress: 100, stage: 'Done' };
       await writeRow(task, {
         ...donePatch,
         ...mappedPatch([
@@ -40,8 +42,9 @@ export function createRedeliver({ journal, lockPath, lockStaleMs, readTasks, wri
           [fields.notification, fillTemplate(notifications.done, { taskId, owner, sessionId, reason: output ?? '' })],
           ...(output ? [[fields.output, output]] : []),
         ]),
+        ...snapshotPatch(shown),
       });
-      let next = { ...entry, state: 'done', redelivered: true, updatedAt: now() };
+      let next = { ...entry, state: 'done', redelivered: true, shown, updatedAt: now() };
       delete next.reason;
       journal.put(next);
       await dispatcher.delivered?.({ taskId, sessionId, revision: entry.revision ?? null, state: 'done', output });

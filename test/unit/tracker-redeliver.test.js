@@ -33,7 +33,7 @@ describe('tracker queue re-delivery of a finished-as-failed task', () => {
     };
   }
 
-  function queue() {
+  function queue(options = {}) {
     return createTrackerQueue({
       source,
       dispatcher: {
@@ -54,7 +54,8 @@ describe('tracker queue re-delivery of a finished-as-failed task', () => {
       maxWriteLagMs: 20,
       donePatch: { status: 'Done' },
       failedPatch: { status: 'Failed' },
-      fields: { output: 'output', notification: 'notification' },
+      fields: { output: 'output', notification: 'notification', progress: 'progress', stage: 'stage', lastUpdate: 'lastUpdate' },
+      ...options,
     });
   }
 
@@ -96,6 +97,26 @@ describe('tracker queue re-delivery of a finished-as-failed task', () => {
     assert.equal(delivered.length, 1, 'the delivery is recorded once');
     assert.equal(delivered[0].state, 'done');
     assert.equal(delivered[0].sessionId, 'card-1');
+  });
+
+  it('shows 100% Done and a fresh last update on the row and in the journal', async () => {
+    records[0] = {
+      ...records[0],
+      progress: '40%',
+      stage: 'Failed: run failed',
+      lastUpdate: '2000-01-01 00:00',
+    };
+    writeJournal(failedEntry({ shown: { progress: 40, stage: 'Failed: run failed' } }));
+    let tracker = queue({ dateFormat: 'datetime' });
+
+    await tracker.redeliver({ taskId: 'T-1', sessionId: 'card-1', output: 'done' });
+
+    assert.equal(records[0].progress, '100%');
+    assert.equal(records[0].stage, 'Done');
+    assert.match(records[0].lastUpdate, /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/);
+    assert.notEqual(records[0].lastUpdate, '2000-01-01 00:00');
+    let journaled = JSON.parse(fs.readFileSync(journalPath, 'utf8')).tasks['T-1'];
+    assert.deepEqual(journaled.shown, { progress: 100, stage: 'Done' });
   });
 
   it('refuses to re-deliver an entry that is not finished as failed, and writes nothing', async () => {

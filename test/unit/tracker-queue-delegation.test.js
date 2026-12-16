@@ -122,7 +122,7 @@ describe('tracker queue status of a delegating card', () => {
       ],
     ]);
 
-    assert.equal(await dispatcher.status(rootId), 'running');
+    assert.equal((await dispatcher.status(rootId)).state, 'running');
   });
 
   it('writes no finish to the row while a child is open', async () => {

@@ -9,8 +9,10 @@
  * @property {number|null} [revision] the input revision the run's result belongs to
  * @property {string} [output] where the run's output lives (the mapped output field)
  * @property {string} [notification] result message for people (overrides the configured template)
+ * @property {number} [progress] run progress in percent, shown on the row
+ * @property {string} [stage] one line for people: the active column and child, or the wait reason
  * @property {string} [kind] why a waiting run waits: 'decision' (a person must decide) or another wait
- * @property {string} [reason] what a waiting run waits for, shown to people
+ * @property {string} [reason] what a waiting run waits for, or why a failed run failed; shown to people
  * @property {{ key: string, text: string }} [answer] the orchestrator's answer for the owner, written to the row once
  */
 

@@ -98,7 +98,7 @@ describe('tracker queue on the workflow board', () => {
     assert.equal(card.title, 'Rotate the logs');
     assert.equal(card.body, 'Keep a week.\n\ncontext: Approved by the owner.');
     assert.equal(card.metadata.tracker.taskId, 'OPS-7');
-    assert.equal(await dispatcher.status('tracker-ops-7'), 'running');
+    assert.equal((await dispatcher.status('tracker-ops-7')).state, 'running');
     assert.deepEqual(await dispatcher.start({
       taskId: 'OPS-7',
       title: 'Rotate the logs',

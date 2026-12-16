@@ -16,6 +16,9 @@ import crypto from 'node:crypto';
  * @property {string} finishedAt time the run finished (written back; '' leaves it unmapped)
  * @property {string} notification short result message for people (written back; '' leaves it unmapped)
  * @property {string} output where the run's output lives (written back; '' leaves it unmapped)
+ * @property {string} progress run progress as a percentage (written back; '' leaves it unmapped)
+ * @property {string} stage the active column and child, or the wait reason (written back; '' leaves it unmapped)
+ * @property {string} lastUpdate time of the last claim, stage, progress or wait change (written back; '' leaves it unmapped)
  */
 
 /** @type {Record<string, string>} */
@@ -39,6 +42,9 @@ export const DEFAULT_FIELDS = {
   finishedAt: '',
   notification: '',
   output: '',
+  progress: '',
+  stage: '',
+  lastUpdate: '',
 };
 
 /**
@@ -221,6 +227,9 @@ export function writtenFieldNames(fields, patches) {
     fields.finishedAt,
     fields.notification,
     fields.output,
+    fields.progress,
+    fields.stage,
+    fields.lastUpdate,
     ...patches.flatMap(patch => Object.keys(patch)),
   ].filter(Boolean))];
 }
