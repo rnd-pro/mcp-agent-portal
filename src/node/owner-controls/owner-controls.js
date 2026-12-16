@@ -256,7 +256,7 @@ export function createOwnerControls({ service, stateGraph, now, deps }) {
 
   /**
    * Advance the controls that wait for the runtime: a handoff waiting for the previous worker to stop and
-   * an audit waiting for its reviewer or for a recheck. Deterministic, no model call.
+   * an audit waiting for its reviewer or for a new audit request. Deterministic, no model call.
    * @param {{boardId?: string}} [args]
    * @param {object} [context]
    * @returns {Promise<{handoffs: string[], audits: string[]}>}

@@ -160,4 +160,25 @@ describe('deriveWorkflowWaiting (F2 unified waiting record)', () => {
     assert.equal(w.since, 4);
     assert.equal(deriveWorkflowWaiting(card({ recoveryFlags: ['blocked'] }), { now: 10 }).reason, 'run_error');
   });
+
+  it('keeps a pending or running independent audit with the reviewer', () => {
+    for (let status of ['pending', 'running']) {
+      let w = deriveWorkflowWaiting(card({ metadata: { independentAudit: { status, requestedAt: 3 } } }), { now: 10 });
+      assert.equal(w.reason, 'audit_hold', `${status} audit holds the card`);
+      assert.equal(w.owner, 'reviewer', `${status} audit waits for its reviewer`);
+      assert.equal(w.wakeOn, 'review');
+      assert.equal(w.since, 3);
+    }
+  });
+
+  it('hands a stale, changes-requested or failed independent audit to the orchestrator, not the reviewer', () => {
+    for (let status of ['stale', 'changes_requested', 'failed']) {
+      let w = deriveWorkflowWaiting(card({ metadata: { independentAudit: { status, requestedAt: 3 } } }), { now: 10 });
+      assert.equal(w.reason, 'audit_hold', `${status} audit still holds the card`);
+      assert.equal(w.owner, 'orchestrator', `${status} audit waits for the orchestrator to request a new audit`);
+      assert.equal(w.wakeOn, 'return');
+      assert.equal(w.waitClass, 'approval');
+    }
+    assert.equal(deriveWorkflowWaiting(card({ metadata: { independentAudit: { status: 'approved', requestedAt: 3 } } }), { now: 10 }), null, 'an approved audit does not hold');
+  });
 });
