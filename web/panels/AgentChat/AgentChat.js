@@ -256,17 +256,7 @@ export class AgentChat extends Symbiote {
         if (sameChatMessages(msgs, this.$.messages)) return;
         this.$.messages = msgs;
       },
-      onSessionId: (id) => {
-        this._sessionId = id;
-        let targetChatId = this._loadedChatId || dashState.activeChatId;
-        if (targetChatId) {
-          fetch('/api/chats/session', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ chatId: targetChatId, sessionId: id }),
-          }).catch(() => {});
-        }
-      },
+      onSessionId: (id) => this._adoptSessionId(id),
       onBackgroundToggle: (isActive) => this._setBackgroundActive(isActive),
       onMetaHtml: (html) => { this.$.sessionMetaHtml = html; },
       onMeta: (meta) => this._renderLiveStatus(meta),
@@ -1226,6 +1216,26 @@ export class AgentChat extends Symbiote {
       failedKey,
       retry: retry && Boolean(this._loadedChatId),
     });
+  }
+
+  /**
+   * The session id becomes the chat's session only once the server has stored it; a refusal or a lost
+   * request keeps the previous session and shows the server's reason above the transcript.
+   * @param {string} sessionId
+   */
+  async _adoptSessionId(sessionId) {
+    let targetChatId = this._loadedChatId || dashState.activeChatId;
+    if (targetChatId) {
+      let isShownChat = () => (this._loadedChatId || dashState.activeChatId) === targetChatId;
+      try {
+        await postJson('/api/chats/session', { chatId: targetChatId, sessionId });
+      } catch (error) {
+        if (isShownChat()) this._showChatNotice('chat.sessionSaveFailed', error, { retry: false });
+        return;
+      }
+      if (!isShownChat()) return;
+    }
+    this._sessionId = sessionId;
   }
 
   _retryChatLoad() {
