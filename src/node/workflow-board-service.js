@@ -4306,8 +4306,11 @@ export function createWorkflowBoardService(opts = {}) {
   function heldByPause(cardId) {
     let card = stateGraph.get(`workflowCards/${cardId}`);
     if (!card) return false;
-    return normalizeRecoveryFlags(card.recoveryFlags).includes('blocked')
-      || getRunsForCard(cardId).some(run => run.status === 'paused');
+    return normalizeRecoveryFlags(card.recoveryFlags).includes('blocked') || hasPausedRun(cardId);
+  }
+
+  function hasPausedRun(cardId) {
+    return getRunsForCard(cardId).some(run => run.status === 'paused');
   }
 
   async function drainWorkflowQueue(boardId, opts = {}, context = {}) {
@@ -9424,6 +9427,9 @@ export function createWorkflowBoardService(opts = {}) {
     let escalationState = card.metadata?.escalation
       ? normalizeWorkflowEscalationState(card.metadata.escalation)
       : null;
+    let escalationOptions = (escalationState?.lastEscalation?.options ?? [])
+      .map(option => textOrNull(option?.label))
+      .filter(Boolean);
     let escalationBlock = escalationState && hasActiveEscalation(card)
       ? [
         '',
@@ -9434,6 +9440,7 @@ export function createWorkflowBoardService(opts = {}) {
         textOrNull(escalationState.lastEscalation?.suggestedResolution)
           ? `- Suggested resolution: ${escalationState.lastEscalation.suggestedResolution}`
           : '',
+        escalationOptions.length ? `- Options: ${escalationOptions.join(' | ')}` : '',
         textOrNull(escalationState.lastEscalation?.proposedLane)
           ? `- Proposed lane (advisory only): ${escalationState.lastEscalation.proposedLane}`
           : '',
@@ -11315,6 +11322,42 @@ export function createWorkflowBoardService(opts = {}) {
     return lines.length ? `Queued returns (${lines.length}):\n${lines.join('\n')}` : '';
   }
 
+  // A live wake: a person's reply or a blocked child's question reaches the running task's main agent at its
+  // next tool call (Agent Pool `wake_task`) instead of waiting for the run to end. The returns are consumed only
+  // once Agent Pool reports the message delivered; a repeated call with the same wake id reports that state.
+  async function deliverLiveWake(card, { reason, pm }) {
+    let pending = (card.metadata?.returns ?? []).filter(item => isWakeDrivingReturn(item) && !item.consumedAt);
+    let taskIds = uniqueArray(getRunsForCard(card.id)
+      .filter(run => RUNNING_RUN_STATUSES.has(run.status))
+      .flatMap(run => run.taskIds));
+    if (!pending.length || !taskIds.length || !pm?.requestFromChild) return null;
+    let wakeId = `wake:${card.id}:${pending.map(item => item.eventId).join('+')}`;
+    let message = [reason, summarizeQueuedReturns(card)].filter(Boolean).join('\n');
+    let delivered = false;
+    for (let taskId of taskIds) {
+      try {
+        let answer = await pm.requestFromChild('agent-pool', 'tools/call', {
+          name: 'wake_task',
+          arguments: { task_id: taskId, wake_id: wakeId, message },
+        }, 60_000);
+        if (parseToolJsonResult(answer)?.delivered === true) {
+          delivered = true;
+          break;
+        }
+      } catch (error) {
+        return { cardId: card.id, kind: 'live_wake_failed', taskId, error: error.message };
+      }
+    }
+    if (!delivered) return null;
+    let deliveredIds = new Set(pending.map(item => item.eventId));
+    persistCardMetadata(card, metadata => {
+      metadata.returns = (metadata.returns ?? []).map(item => (
+        deliveredIds.has(item.eventId) && !item.consumedAt ? { ...item, consumedAt: now() } : item
+      ));
+    });
+    return { cardId: card.id, kind: 'live_wake_delivered', eventIds: [...deliveredIds] };
+  }
+
   // Stamp `consumedAt` on every wake-DRIVING return so it wakes the orchestrator ONCE, not every tick
   // (S9b) — `consumedAt` then precisely means "this return drove a delivery". A bare self-completion
   // terminal return is not wake-driving (it never re-engages its own card), so it is left untouched as a
@@ -11570,6 +11613,7 @@ export function createWorkflowBoardService(opts = {}) {
       // whole decision + commit.
       let card = getCard(cardId);
       if (!card || card.boardId !== board.id) continue;
+      if (hasPausedRun(card.id)) continue;
       let waiting = deriveCardWaiting(board, card, {
         now: currentNow,
         classifier: terminalClassifier,
@@ -11655,7 +11699,16 @@ export function createWorkflowBoardService(opts = {}) {
       }
       // Self-feed guard: never re-engage while a run is still active for this card. The backoff
       // window plus this guard mean each round drives exactly one orchestration.
-      if (activeRunForCard(card.id) && !args.force) continue;
+      if (activeRunForCard(card.id) && !args.force) {
+        if (humanReplyWake || hardInterruptWake) {
+          let liveWake = await deliverLiveWake(card, {
+            reason: humanReplyWake ? 'A person replied on this card.' : 'A blocked child asks for a decision on this card.',
+            pm: context.proxyManager ?? proxyManager,
+          });
+          if (liveWake) terminated.push(liveWake);
+        }
+        continue;
+      }
 
       // Loop-safety backstop. The board does NOT fabricate a human question below the hard ceiling: an
       // escalated card keeps RETURNING TO THE ORCHESTRATOR through the normal re-engage path below, so the
