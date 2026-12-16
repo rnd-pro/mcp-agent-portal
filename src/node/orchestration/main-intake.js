@@ -38,12 +38,21 @@ const REASSIGNED_PAUSE_REASON = 'Reassigned in the tracker; it continues only af
  * @param {object} options.service the workflow board service
  * @param {string} options.sourceId
  * @param {string|null} [options.owner] the tracker worker id of this queue
+ * @param {string[]} [options.contextFields] row fields that only add context to the card description
  * @param {object} options.context the principal context MAIN acts with
  * @param {(task: object) => CardContent} options.cardContent
  * @param {(task: object) => string|null} [options.resultDocumentOf] the result document a row names: a Google
  *   Docs link or a document id
  */
-export function createMainIntake({ service, sourceId, owner = null, context, cardContent, resultDocumentOf = () => null }) {
+export function createMainIntake({
+  service,
+  sourceId,
+  owner = null,
+  context,
+  cardContent,
+  contextFields = [],
+  resultDocumentOf = () => null,
+}) {
   let orchestration = service.orchestration;
 
   function trackerSource(task, revision) {
@@ -297,13 +306,14 @@ export function createMainIntake({ service, sourceId, owner = null, context, car
 
   // What MAIN does for each logical event; each returns the acknowledgement written to the row.
   let handlers = {
-    async requirement_change(card, task, event) {
+    async requirement_change(card, task, event, affectsWork = true) {
       syncResultDocument(card, task);
       let applied = await service.applyInputRevision({
         cardId: card.id,
         revision: event.revision,
         fingerprint: event.fingerprint,
         changed: event.changed,
+        affectsWork,
         ...cardContent(task),
         reason: `Task input revision ${event.revision} (${(event.changed ?? []).join(', ') || 'input'} changed).`,
       }, context);
@@ -366,7 +376,8 @@ export function createMainIntake({ service, sourceId, owner = null, context, car
         body: answer,
       }, context);
       if (reply.ok === false) throw new Error(reply.reason ?? reply.error ?? 'reply refused');
-      if (event.fingerprint) await handlers.requirement_change(card, task, event);
+      let onlyContext = Boolean(event.changed?.length) && event.changed.every(name => contextFields.includes(name));
+      if (event.fingerprint) await handlers.requirement_change(card, task, event, !onlyContext);
       return {
         note: `Response acknowledged by ${owner ?? 'MAIN'}.`,
         records: [

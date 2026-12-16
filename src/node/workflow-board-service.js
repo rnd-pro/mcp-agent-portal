@@ -126,7 +126,7 @@ import {
   taskActivityTimestamp,
   taskWorkerState,
 } from './workflow-run-liveness.js';
-import { lastWorkflowResult, proofLineVerdicts } from './workflow-run-markers.js';
+import { lastWorkflowResult, nextStageRequest, proofLineVerdicts } from './workflow-run-markers.js';
 import { createOwnerControls } from './owner-controls/owner-controls.js';
 import { cardUsageShares } from '../iso/workflow-card-facts.js';
 import { auditCloseFailure, auditHolds, independentAuditOf } from './owner-controls/independent-audit.js';
@@ -1323,6 +1323,16 @@ export function createWorkflowBoardService(opts = {}) {
     return clone(record?.checks ?? {});
   }
 
+  function auditPassedFor(cardId) {
+    let checks = getChecks(cardId);
+    return checkPassed(checks.audit) || checkPassed(checks.auditWaiver);
+  }
+
+  function leaseExpiredAt(cardId, at) {
+    let leaseExpiresAt = Number(stateGraph.get(`workflowLeases/${cardId}`)?.leaseExpiresAt);
+    return Number.isFinite(leaseExpiresAt) && leaseExpiresAt > 0 && leaseExpiresAt < at;
+  }
+
   function getCard(cardId) {
     let id = textOrNull(cardId);
     if (!id) throw new Error('Workflow card id is required.');
@@ -2494,6 +2504,9 @@ export function createWorkflowBoardService(opts = {}) {
   function enqueueWorkItem(board, card, opts = {}) {
     let existing = liveQueueEntryForCard(board.id, card.id);
     if (existing) return { ok: true, entry: existing, deduped: true };
+    if (cardColumnAction(board, card) === 'execute' && card.metadata?.commitDecisionPending) {
+      return { ok: false, reason: 'commit_decision_pending' };
+    }
     if (cardColumnAction(board, card) === 'execute' && card.metadata?.commitDecision) {
       return { ok: false, reason: 'commit_decision_recorded' };
     }
@@ -5624,6 +5637,8 @@ export function createWorkflowBoardService(opts = {}) {
       hasActiveRun: Boolean(hasActiveRun),
       maxBlockedAgeMs: MAX_BLOCKED_AGE_MS,
       capacityWait: liveQueueEntryForCard(board.id, card.id)?.capacityWait ?? null,
+      auditPassed: auditPassedFor(card.id),
+      leaseExpired: leaseExpiredAt(card.id, opts.now ?? now()),
     });
   }
 
@@ -6664,6 +6679,10 @@ export function createWorkflowBoardService(opts = {}) {
       path: `workflowChecks/${cardId}`,
       value: normalizeWorkflowChecksInput({ checks }, { cardId, now: at, updatedAt: at, actor: principal.label }),
     };
+  }
+
+  function withStaleAudit(checks, reason, at) {
+    return { ...checks, audit: { status: 'stale', reason, at } };
   }
 
   // A daemon runtime advance: set the card's column + record the runtime transition event, mirroring
@@ -8007,11 +8026,25 @@ export function createWorkflowBoardService(opts = {}) {
         // A rework turn that clears an open escalation is such a plan too: it re-executes, not re-audits.
         let handoffColumnId = terminal && nextStatus === 'completed' && !resumableInterruption && !settledByDecomposition && !revisionHold
           && escalationDelta?.status !== 'raised' && !runRequestsReject(run, runtimeTasks) && !runRequestsHumanDecision(run, runtimeTasks)
-          ? orchestratorHandoffColumnId(board, run)
+          && orchestratorTurnHandsOff(run, latestCard, runtimeTasks)
+          ? orchestratorHandoffColumnId(board, run, latestCard)
           : null;
+        // An orchestrate turn that is not handed off holds its card in place: a needs_follow_up turn that does not
+        // ask for execute is an owner hold on that stage, and a turn on a card awaiting its commit decision waits there.
+        let orchestrateTurnKept = terminal && nextStatus === 'completed' && !resumableInterruption && !settledByDecomposition
+          && !revisionHold && !handoffColumnId && Boolean(orchestratorHandoffColumnId(board, run, latestCard));
+        let followUpHeld = orchestrateTurnKept
+          && lastWorkflowResult(workerFinalAnswerText(run, runtimeTasks)) === 'needs_follow_up';
+        let commitWaitHeld = orchestrateTurnKept
+          && Boolean(latestCard.metadata?.commitDecisionPending || latestCard.metadata?.commitDecision);
         // A completed turn that reports a blocked result holds its card in place: the escalation names the wait.
         if (terminal && nextStatus === 'completed' && escalationDelta?.status === 'raised') {
           nextColumnId = latestCard.columnId;
+        }
+        if (followUpHeld || commitWaitHeld) nextColumnId = latestCard.columnId;
+        if (followUpHeld) {
+          let heldCard = { ...latestCard, metadata: asObject(nextMetadata) };
+          nextMetadata = markAwaitingHuman(heldCard, board, nextColumnId, completedAt ?? currentNow).metadata;
         }
         if (handoffColumnId) {
           nextColumnId = handoffColumnId;
@@ -8024,6 +8057,17 @@ export function createWorkflowBoardService(opts = {}) {
               at: completedAt ?? currentNow,
             },
           };
+          delete nextMetadata.awaitingHuman;
+          delete nextMetadata.commitDecisionPending;
+          delete nextMetadata.commitDecision;
+          let handedOffChecks = getChecks(latestCard.id);
+          if (checkPassed(handedOffChecks.audit)) {
+            ops.push(checksSetOp(latestCard.id, withStaleAudit(
+              handedOffChecks,
+              'The orchestrator planned rework of the approved diff: the audit approval no longer covers this card.',
+              completedAt ?? currentNow,
+            ), currentNow, principal));
+          }
           if (!heldForHuman) handoffs.push(latestCard.id);
         }
         // Terminal-return mint (S7): a run reaching a final status mints a completed|failed return. A
@@ -8137,7 +8181,7 @@ export function createWorkflowBoardService(opts = {}) {
         // A terminated run leaves no live lifecycle; normalize stale `running` back to `idle`
         // (valid per WORKFLOW_CARD_LIFECYCLE_STATES) so bookkeeping reflects the ended run.
         let nextLifecycle = terminal ? 'idle' : latestCard.lifecycle;
-        let needsCardUpdate = Boolean(handoffColumnId) || Boolean(routeStop)
+        let needsCardUpdate = Boolean(handoffColumnId) || Boolean(routeStop) || followUpHeld
           || nextColumnId !== latestCard.columnId
           || nextFlags.join('|') !== normalizeRecoveryFlags(latestCard.recoveryFlags).join('|')
           || escalationDelta !== null
@@ -10063,10 +10107,27 @@ export function createWorkflowBoardService(opts = {}) {
   }
 
   // The execute column a finished orchestrator turn hands its card to, or null when the run is not a
-  // project orchestrator orchestrate turn or the board has no execute stage.
-  function orchestratorHandoffColumnId(board, run) {
+  // project orchestrator orchestrate turn, the card was routed out of the orchestrate and execute stages
+  // during the turn (e.g. back to audit), or the board has no execute stage. A running orchestrate turn
+  // already keeps its card in the execute column, so that column is where the run left it.
+  function orchestratorHandoffColumnId(board, run, card) {
     if (!run.projectOrchestrator || run.routing?.stage !== 'orchestrate') return null;
+    if (!['orchestrate', 'execute'].includes(cardColumnAction(board, card))) return null;
     return columnIdByAction(board, 'execute');
+  }
+
+  // The orchestrator asks for the execute stage with a line-start `NEXT_STAGE: execute`.
+  function runRequestsExecute(run, runtimeTasks) {
+    return nextStageRequest(workerFinalAnswerText(run, runtimeTasks)) === 'execute';
+  }
+
+  // Whether a completed orchestrate turn hands its card to execute. An explicit request always does. A
+  // needs_follow_up turn that does not ask for execute holds the card, and so does a turn on a card whose
+  // commit decision is pending or recorded: the commit is the orchestrator's decision, not a new execute run.
+  function orchestratorTurnHandsOff(run, card, runtimeTasks) {
+    if (runRequestsExecute(run, runtimeTasks)) return true;
+    if (lastWorkflowResult(workerFinalAnswerText(run, runtimeTasks)) === 'needs_follow_up') return false;
+    return !(card.metadata?.commitDecisionPending || card.metadata?.commitDecision);
   }
 
   // The running turn of a project orchestrator session, other than `exceptRunId`, or null.
@@ -11187,9 +11248,12 @@ export function createWorkflowBoardService(opts = {}) {
     ]);
 
     if (card.blockers.length > 0) flags.add('blocked');
-    if (lease?.leaseExpiresAt && Number(lease.leaseExpiresAt) < currentNow) flags.add('needs_resume');
+    let leaseExpired = Boolean(lease?.leaseExpiresAt) && Number(lease.leaseExpiresAt) < currentNow;
+    if (leaseExpired) flags.add('needs_resume');
+    let auditPassed = auditPassedFor(card.id);
     if (
       PENDING_CHANGE_COLUMN_ACTIONS.has(cardColumnAction(board, card))
+      && !auditPassed
       && !runs.some(run => RUNNING_RUN_STATUSES.has(run.status))
       && taskIds.length === 0
     ) {
@@ -11212,8 +11276,10 @@ export function createWorkflowBoardService(opts = {}) {
     }
     if (runs.some(run => run.status === 'recovering')) flags.add('recovering');
     // A real audit pass (or explicit waiver) clears needs_audit — the column action is done.
-    let checks = getChecks(card.id);
-    if (checkPassed(checks.audit) || checkPassed(checks.auditWaiver)) flags.delete('needs_audit');
+    if (auditPassed) {
+      flags.delete('needs_audit');
+      if (!leaseExpired) flags.delete('needs_resume');
+    }
     return [...flags].filter(flag => normalizeRecoveryFlags([flag]).length > 0);
   }
 
@@ -11418,14 +11484,7 @@ export function createWorkflowBoardService(opts = {}) {
     };
     delete metadata.commitDecisionPending;
     delete metadata.commitDecision;
-    let checks = {
-      ...getChecks(card.id),
-      audit: {
-        status: 'stale',
-        reason,
-        at: currentNow,
-      },
-    };
+    let checks = withStaleAudit(getChecks(card.id), reason, currentNow);
     let restartedCard = cardWithMetadata(card, {
       columnId: auditColumnId,
       lifecycle: 'idle',

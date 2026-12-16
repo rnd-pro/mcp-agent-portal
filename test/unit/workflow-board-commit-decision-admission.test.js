@@ -55,7 +55,7 @@ describe('workflow board admission after a recorded commit decision', () => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  function makeExecuteCard({ decided }) {
+  function makeExecuteCard({ decided, pending = false }) {
     let card = service.createOrUpdateCard({
       title: `Card ${++idSeq}`,
       body: 'Work that already has a commit decision.',
@@ -68,8 +68,11 @@ describe('workflow board admission after a recorded commit decision', () => {
       acceptanceCriteria: ['No second execute run'],
       actor: 'test',
     }).card;
-    if (!decided) return card.id;
+    if (!decided && !pending) return card.id;
     let decidedCard = service.getCard(card.id);
+    let metadata = pending
+      ? { commitDecisionPending: { runId: 'run-pending', at: 1, owner: 'orchestrator' } }
+      : { commitDecision: { decision: 'no_commit', reason: 'already decided', runId: 'run-decided', by: 'orchestrator', at: 1 } };
     sg.commit([{
       op: 'set',
       path: `workflowCards/${card.id}`,
@@ -77,7 +80,7 @@ describe('workflow board admission after a recorded commit decision', () => {
         ...decidedCard,
         metadata: {
           ...decidedCard.metadata,
-          commitDecision: { decision: 'no_commit', reason: 'already decided', runId: 'run-decided', by: 'orchestrator', at: 1 },
+          ...metadata,
         },
       },
     }], 'test:decided-card');
@@ -93,6 +96,20 @@ describe('workflow board admission after a recorded commit decision', () => {
 
     let card = service.getCard(cardId);
     assert.notEqual(card.lifecycle, 'running', 'no execute run starts for a decided card');
+    assert.equal(card.metadata.escalation, undefined, 'a refused re-admission is not a rework escalation');
+    assert.equal(Object.values(sg.get('workflowRuns') || {}).filter(run => run.cardId === cardId).length, 0);
+  });
+
+  it('does not admit a card that waits for its commit decision and raises no rework escalation', async () => {
+    let cardId = makeExecuteCard({ pending: true });
+    let board = service.ensureBoard();
+
+    let refused = service.enqueueWorkItem(board, service.getCard(cardId), {});
+    assert.equal(refused.reason, 'commit_decision_pending');
+    await service.drainWorkflowQueue(board.id, {});
+
+    let card = service.getCard(cardId);
+    assert.notEqual(card.lifecycle, 'running', 'no execute run starts while the commit decision is pending');
     assert.equal(card.metadata.escalation, undefined, 'a refused re-admission is not a rework escalation');
     assert.equal(Object.values(sg.get('workflowRuns') || {}).filter(run => run.cardId === cardId).length, 0);
   });

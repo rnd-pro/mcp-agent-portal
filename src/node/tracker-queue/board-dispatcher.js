@@ -294,6 +294,7 @@ export function createBoardDispatcher(options) {
     owner,
     context,
     cardContent,
+    contextFields,
     resultDocumentOf: rowResultDocument,
   });
 

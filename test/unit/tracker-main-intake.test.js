@@ -467,6 +467,45 @@ describe('MAIN tracker intake and input revisions', () => {
     assert.equal(harness.records('intake', cardId).filter(record => record.kind === 'owner_response').length, 1);
   });
 
+  it('keeps the work revision when an owner answer only adds Input Context, and replans when the description changes', async () => {
+    harness = createTrackerHarness({
+      rows: [
+        {
+          id: 'T-9',
+          title: 'Tidy the index',
+          description: 'Add the new pages.',
+          notes: '',
+        },
+      ],
+      contextFields: ['notes'],
+    });
+    await harness.poll();
+    let cardId = 'tracker-t-9';
+    await harness.finish(cardId, 'Plan: ask the owner which template to use.');
+    harness.moveCard(cardId, 'needs-decision');
+    await harness.poll();
+    let before = harness.service.getCard(cardId);
+    let workRevision = before.metadata.tracker.workRevision ?? before.metadata.tracker.revision;
+
+    harness.editRow('T-9', { notes: 'Use the 2026 template.' });
+    assert.deepEqual((await harness.poll()).events, []);
+    let answered = await harness.poll(1_500);
+    assert.deepEqual(answered.events.map(item => item.kind), ['owner_response']);
+    let card = harness.service.getCard(cardId);
+    assert.equal(card.metadata.tracker.workRevision ?? card.metadata.tracker.revision, workRevision,
+      'the work revision is unchanged, so an audit approval of the unchanged diff stays valid');
+    assert.equal(card.columnId, before.columnId, 'the card is not replanned');
+    assert.match(card.body, /notes: Use the 2026 template\./, 'the context reaches the card');
+    assert.match(card.metadata.humanAnswer.answer, /Tracker owner response on row 1/);
+
+    harness.editRow('T-9', { description: 'Add the new pages and the sitemap.' });
+    await harness.poll();
+    await harness.poll(1_500);
+    let changed = harness.service.getCard(cardId);
+    assert.notEqual(changed.metadata.tracker.workRevision ?? changed.metadata.tracker.revision, workRevision,
+      'a changed description is a work change');
+  });
+
   it('names the result document of the row on the card, and a new document when the row names another', async () => {
     let first = '1FirstResultDocument_abcdefghijkl';
     let second = '1SecondResultDocument_abcdefghijk';

@@ -2876,6 +2876,30 @@ links:
     assert.equal(forced.gateResult.failures.some(f => f.gate === 'active_run_blocks_move'), false);
   });
 
+  it('holds a card whose audit passed on its blockers, with no run error', async () => {
+    let created = service.createOrUpdateCard({
+      title: 'Audited and blocked', columnId: 'quality-audit', projectId: 'agent-portal', owner: 'tooling-engineer', actor: 'test',
+    });
+    let cardId = created.card.id;
+    sg.commit([
+      { op: 'set', path: `workflowChecks/${cardId}`, value: { cardId, checks: { audit: { status: 'pass' } } } },
+      {
+        op: 'set',
+        path: `workflowCards/${cardId}`,
+        value: {
+          ...service.getCard(cardId),
+          blockers: ['Owner decision pending'],
+          recoveryFlags: ['needs_resume'],
+        },
+      },
+    ], 'test');
+    await service.reconcileWorkflowRecovery({ boardId: DEFAULT_WORKFLOW_BOARD_ID });
+    let projected = service.getBoardProjection({ boardId: DEFAULT_WORKFLOW_BOARD_ID }).cards.find(card => card.id === cardId);
+    assert.equal(projected.waiting.reason, 'hold');
+    assert.deepEqual(projected.waiting.blockers, ['Owner decision pending']);
+    assert.equal(service.getCard(cardId).recoveryFlags.includes('needs_resume'), false);
+  });
+
   it('runs the quality-audit on_enter audit action through the gate', async () => {
     let auditTaskId = '33333333-3333-4333-8333-333333333333';
     let calls = [];
