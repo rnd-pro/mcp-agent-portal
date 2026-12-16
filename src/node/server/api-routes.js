@@ -23,6 +23,7 @@ import { createTrackerQueueRoutes } from './routes/tracker-queue-routes.js';
 import { createWorkflowBoardRoutes } from './routes/workflow-board-routes.js';
 import { createRuntimeContinuityRoutes } from './routes/runtime-continuity-routes.js';
 import { createWorkspaceLifecycleRoutes } from './routes/workspace-lifecycle-routes.js';
+import { createLogsRoutes } from './routes/logs-routes.js';
 
 /**
  * Build the Portal root route map. Accepts context once at init time.
@@ -50,6 +51,7 @@ export function createRoutes(ctx) {
     ...createHostResourcesRoutes(),
     ...createRuntimeContinuityRoutes(),
     ...createWorkspaceLifecycleRoutes(),
+    ...createLogsRoutes(),
   };
 }
 

@@ -27,6 +27,7 @@ import {
 
 const PROVIDERS = ['codex', 'claude', 'opencode', 'antigravity'];
 const DEFAULT_CHAT_AGENT = 'orchestrator';
+const DEFAULT_ROLE_COLUMNS = ['main', 'orchestrate', 'execute', 'audit', 'consult'];
 const APPROVAL_MODES = ['yolo', 'auto_edit', 'plan'];
 const GROUPS_SCOPE = {
   project: 'global',
@@ -86,6 +87,9 @@ export class GroupManager extends Symbiote {
   _dragProfile = null;
   _dragAgent = null;
   _pendingDeleteGroup = null;
+  _activeGroupName = null;
+  _hostActiveGroup = null;
+  _hostSettings = null;
   _deleteConfirmTimer = null;
   _emptyRetryTimer = null;
   _groupsLoaded = false;
@@ -159,12 +163,15 @@ export class GroupManager extends Symbiote {
         signal,
         cache: 'no-store',
       }), { agents: [] }),
+      optional(requestJson('/api/settings', { signal }), {}),
     ]), {
-      apply: ([groups, modelsInfo, agentsInfo]) => {
+      apply: ([groups, modelsInfo, agentsInfo, settingsInfo]) => {
         if (typeof groups === 'string') {
           try { groups = JSON.parse(groups); } catch { groups = []; }
         }
         this._groupsLoaded = true;
+        this._hostSettings = settingsInfo || {};
+        this._hostActiveGroup = settingsInfo?.agentPortal?.activeResourceGroup || null;
         this._providers = offeredProviders(PROVIDERS, modelsInfo.providers);
         this._modelsByProvider = modelsInfo.userModels || {};
         this._defaultModelsByProvider = modelsInfo.defaultModels || {};
@@ -198,6 +205,156 @@ export class GroupManager extends Symbiote {
     });
   }
 
+  _activeGroup() {
+    let groups = this.$.groups || [];
+    if (!groups.length) {
+      this._activeGroupName = null;
+      return null;
+    }
+    let found = groups.find(item => item.name === this._activeGroupName);
+    if (found) return found;
+    this._activeGroupName = groups[0].name;
+    return groups[0];
+  }
+
+  _ensureGroupRoles(group) {
+    if (!group) return {};
+    if (!group.roles || typeof group.roles !== 'object' || Array.isArray(group.roles)) {
+      group.roles = {};
+    }
+    let baseProfiles = this._profilesFor(group).map(p => ({ ...p }));
+    for (let roleKey of DEFAULT_ROLE_COLUMNS) {
+      if (!group.roles[roleKey]) {
+        group.roles[roleKey] = {
+          provider: group.provider || baseProfiles[0]?.provider || 'codex',
+          model: group.model || baseProfiles[0]?.model || null,
+          profiles: baseProfiles.map(p => ({ ...p })),
+          rotation_mode: group.rotation_mode || 'error_fallback',
+          approval_mode: roleKey === 'audit' || roleKey === 'consult' ? 'plan' : (group.approval_mode || 'auto_edit'),
+          max_agents: group.max_agents ?? null,
+          timeout: group.timeout ?? null,
+        };
+      }
+    }
+    return group.roles;
+  }
+
+  _roleColumnsFor(group) {
+    let roles = this._ensureGroupRoles(group);
+    let orderedKeys = [
+      ...DEFAULT_ROLE_COLUMNS.filter(key => key in roles),
+      ...Object.keys(roles).filter(key => !DEFAULT_ROLE_COLUMNS.includes(key)),
+    ];
+    return orderedKeys.map((roleKey) => {
+      let entry = roles[roleKey];
+      entry.name = roleKey;
+      entry._isRoleColumn = true;
+      entry._parentGroup = group;
+      return entry;
+    });
+  }
+
+  _renderGroupTabs(groups, activeGroup) {
+    let bar = this.ref.groupTabs;
+    if (!bar) return;
+    bar.hidden = !groups.length;
+    if (!groups.length) {
+      bar.replaceChildren();
+      return;
+    }
+    let nodes = groups.map((group) => {
+      let tab = makeElement('button', 'gm-group-tab');
+      tab.type = 'button';
+      tab.dataset.active = String(group.name === activeGroup?.name);
+      if (group.name === this._hostActiveGroup) {
+        tab.append(makeElement('span', 'gm-group-tab-dot'));
+      }
+      tab.append(document.createTextNode(group.name));
+      tab.onclick = () => {
+        if (this._activeGroupName === group.name) return;
+        this._activeGroupName = group.name;
+        this._clearDeleteIntent(false);
+        this.renderBoard();
+      };
+      return tab;
+    });
+
+    let actions = makeElement('div', 'gm-group-tabs-actions');
+    if (activeGroup) {
+      let isHostActive = activeGroup.name === this._hostActiveGroup;
+      let activeControl;
+      if (isHostActive) {
+        activeControl = makeElement('sn-badge', '', 'Active');
+        activeControl.setAttribute('variant', 'success');
+      } else {
+        activeControl = makeElement('sn-button', '', 'Set active');
+        activeControl.setAttribute('size', 'sm');
+        activeControl.setAttribute('variant', 'ghost');
+        activeControl.onclick = () => this._setHostActiveGroup(activeGroup.name);
+      }
+
+      let addRoleBtn = makeElement('sn-button', '', '+ Role');
+      addRoleBtn.setAttribute('size', 'sm');
+      addRoleBtn.setAttribute('variant', 'ghost');
+      addRoleBtn.onclick = () => this._addRoleColumn(activeGroup);
+
+      let deleteArmed = this._pendingDeleteGroup === `group:${activeGroup.name}`;
+      let delBtn = makeIconButton('gm-column-delete');
+      delBtn.title = tPortal(deleteArmed ? 'groupBoard.deleteConfirm' : 'groupBoard.delete', { name: activeGroup.name });
+      if (deleteArmed) delBtn.dataset.deleteArmed = 'true';
+      delBtn.replaceChildren(makeIcon(deleteArmed ? 'delete_forever' : 'delete'));
+      delBtn.onclick = () => this._requestDeleteGroup(`group:${activeGroup.name}`);
+
+      actions.replaceChildren(activeControl, addRoleBtn, delBtn);
+    }
+    bar.replaceChildren(...nodes, actions);
+  }
+
+  async _setHostActiveGroup(groupName) {
+    let previous = this._hostActiveGroup;
+    this._hostActiveGroup = groupName;
+    this.renderBoard();
+    try {
+      let agentPortal = {
+        ...(this._hostSettings?.agentPortal || {}),
+        activeResourceGroup: groupName,
+      };
+      let response = await fetch('/api/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ agentPortal }),
+      });
+      let data = await response.json().catch(() => ({}));
+      if (!response.ok || data.error) throw new Error(data.error || `HTTP ${response.status}`);
+      this._hostSettings = { ...(this._hostSettings || {}), agentPortal };
+      this._flashStatus(`Active group: ${groupName}`);
+    } catch (err) {
+      this._hostActiveGroup = previous;
+      this.renderBoard();
+      this._flashStatus(err.message, 'error');
+    }
+  }
+
+  async _addRoleColumn(group) {
+    let raw = (await uiPrompt('New role column (e.g. research, release)'))?.trim().toLowerCase();
+    if (!raw) return;
+    let roles = this._ensureGroupRoles(group);
+    if (roles[raw]) return;
+    let baseProfiles = this._profilesFor(group).map(p => ({ ...p }));
+    roles[raw] = {
+      provider: group.provider || baseProfiles[0]?.provider || 'codex',
+      model: group.model || baseProfiles[0]?.model || null,
+      profiles: baseProfiles,
+      rotation_mode: group.rotation_mode || 'error_fallback',
+      approval_mode: group.approval_mode || 'auto_edit',
+      max_agents: group.max_agents ?? null,
+      timeout: group.timeout ?? null,
+    };
+    await this._commitEdit([group], () => {
+      delete roles[raw];
+    });
+  }
+
   renderBoard() {
     let groups = this.$.groups || [];
     let region = this.ref.region;
@@ -206,32 +363,37 @@ export class GroupManager extends Symbiote {
       region.setAttribute('state', groups.length ? 'ready' : 'empty');
     }
     if (groups.length === 0) {
+      this._renderGroupTabs([], null);
       this.ref.board.setBoard({ columns: [] });
       this.ref.unassigned.hidden = true;
       return;
     }
 
+    let activeGroup = this._activeGroup();
+    this._renderGroupTabs(groups, activeGroup);
+    let roleColumns = this._roleColumnsFor(activeGroup);
+
     this.ref.board.setBoard({
-      id: 'resource-groups',
-      title: tPortal('groupBoard.label'),
-      columns: groups.map(group => ({
-        id: group.name,
-        title: group.name,
-        description: group.description || group.model_tier || tPortal('groupBoard.resourceGroup'),
-        count: this._profilesFor(group).length,
-        groupName: group.name,
+      id: `resource-group-${activeGroup.name}`,
+      title: activeGroup.name,
+      columns: roleColumns.map(roleCol => ({
+        id: `${activeGroup.name}:${roleCol.name}`,
+        title: roleCol.name,
+        description: roleCol.model_tier || `${activeGroup.name} · ${roleCol.name}`,
+        count: this._profilesFor(roleCol).length,
+        groupName: roleCol.name,
       })),
     }, {
       renderColumnHeader: (column) => {
-        let group = this._findGroup(column.raw.groupName);
-        if (!group) return null;
-        let rendered = this._renderColumn(group);
+        let roleCol = this._findGroup(column.raw.groupName);
+        if (!roleCol) return null;
+        let rendered = this._renderColumn(roleCol);
         return rendered.querySelector('.gm-column-head');
       },
       renderColumnBody: (column) => {
-        let group = this._findGroup(column.raw.groupName);
-        if (!group) return null;
-        let rendered = this._renderColumn(group);
+        let roleCol = this._findGroup(column.raw.groupName);
+        if (!roleCol) return null;
+        let rendered = this._renderColumn(roleCol);
         return Array.from(rendered.children).slice(1);
       },
     });
@@ -643,6 +805,14 @@ export class GroupManager extends Symbiote {
   }
 
   _findGroup(name) {
+    let activeGroup = this._activeGroup();
+    if (activeGroup?.roles && name in activeGroup.roles) {
+      let entry = activeGroup.roles[name];
+      entry.name = name;
+      entry._isRoleColumn = true;
+      entry._parentGroup = activeGroup;
+      return entry;
+    }
     return (this.$.groups || []).find(group => group.name === name);
   }
 
@@ -847,18 +1017,19 @@ export class GroupManager extends Symbiote {
    * @param {() => void} rollback
    */
   async _commitEdit(groups, rollback) {
-    let revisions = groups.map((group) => {
+    let topGroups = [...new Set(groups.map(item => item?._parentGroup || item).filter(Boolean))];
+    let revisions = topGroups.map((group) => {
       let revision = (this._editRevisions.get(group.name) ?? 0) + 1;
       this._editRevisions.set(group.name, revision);
       return revision;
     });
-    let names = groups.map(group => group.name).join(', ');
+    let names = topGroups.map(group => group.name).join(', ');
     this.renderBoard();
     try {
-      await Promise.all(groups.map(group => this._saveGroup(group)));
+      await Promise.all(topGroups.map(group => this._saveGroup(group)));
       this._flashStatus(tPortal('groupBoard.saved', { name: names }));
     } catch (err) {
-      if (groups.every((group, index) => this._editRevisions.get(group.name) === revisions[index])) {
+      if (topGroups.every((group, index) => this._editRevisions.get(group.name) === revisions[index])) {
         rollback();
         this.renderBoard();
       }
@@ -882,11 +1053,30 @@ export class GroupManager extends Symbiote {
   _groupPayload(group) {
     let profiles = this._normalProfiles(group);
     let first = profiles[0] || null;
+    let roles = undefined;
+    if (group.roles && typeof group.roles === 'object') {
+      roles = {};
+      for (let [roleKey, entry] of Object.entries(group.roles)) {
+        if (!entry || typeof entry !== 'object') continue;
+        let roleProfiles = this._normalProfiles(entry);
+        let roleFirst = roleProfiles[0] || null;
+        roles[roleKey] = {
+          provider: roleFirst?.provider || entry.provider || first?.provider || group.provider || 'codex',
+          model: roleFirst?.model || entry.model || first?.model || group.model || null,
+          profiles: roleProfiles,
+          approval_mode: entry.approval_mode || undefined,
+          max_agents: entry.max_agents || undefined,
+          timeout: entry.timeout ?? undefined,
+          rotation_mode: entry.rotation_mode || 'error_fallback',
+        };
+      }
+    }
     return {
       name: group.name,
       provider: first?.provider || group.provider || 'codex',
       model: first?.model || group.model || null,
       profiles,
+      roles,
       runner: group.runner || undefined,
       skill: group.skill || undefined,
       policy: group.policy || undefined,
@@ -924,6 +1114,39 @@ export class GroupManager extends Symbiote {
   }
 
   async _deleteGroup(groupName) {
+    if (groupName?.startsWith('group:')) {
+      let realName = groupName.slice('group:'.length);
+      let topGroup = (this.$.groups || []).find(item => item.name === realName);
+      if (!topGroup) return;
+      this._clearDeleteIntent(false);
+      let previousGroups = this.$.groups || [];
+      this.$.groups = previousGroups.filter(item => item.name !== realName);
+      if (this._activeGroupName === realName) this._activeGroupName = this.$.groups[0]?.name || null;
+      this.renderBoard();
+      try {
+        await this._mcpCall('delete_group', { name: realName });
+        this._flashStatus(tPortal('groupBoard.deleted', { name: realName }));
+        await this.loadGroups({ retry: false });
+      } catch (err) {
+        this.$.groups = previousGroups;
+        this._activeGroupName = realName;
+        this.renderBoard();
+        this._flashStatus(tPortal('groupBoard.deleteFailed', { name: realName, message: err.message }), 'error');
+      }
+      return;
+    }
+    let activeGroup = this._activeGroup();
+    if (activeGroup?.roles && groupName in activeGroup.roles) {
+      let keys = Object.keys(activeGroup.roles);
+      if (keys.length <= 1) return;
+      let previous = activeGroup.roles[groupName];
+      this._clearDeleteIntent(false);
+      delete activeGroup.roles[groupName];
+      await this._commitEdit([activeGroup], () => {
+        activeGroup.roles[groupName] = previous;
+      });
+      return;
+    }
     let group = this._findGroup(groupName);
     if (!group) return;
     this._clearDeleteIntent(false);
@@ -948,15 +1171,28 @@ export class GroupManager extends Symbiote {
     if (!name) return;
     button.loading = true;
     try {
+      let defaultProv = (this._providers && this._providers[0]) || 'codex';
+      let defaultMod = (typeof this._modelsFor === 'function' ? this._modelsFor(defaultProv)?.[0] : null) || 'default';
+      let baseProfile = { provider: defaultProv, model: defaultMod };
+      let roles = Object.fromEntries(DEFAULT_ROLE_COLUMNS.map(roleKey => [roleKey, {
+        provider: defaultProv,
+        model: defaultMod,
+        profiles: [{ ...baseProfile }],
+        rotation_mode: 'error_fallback',
+        approval_mode: roleKey === 'audit' || roleKey === 'consult' ? 'plan' : 'auto_edit',
+        timeout: 600,
+      }]));
       await this._mcpCall('create_group', {
         name,
-        provider: 'codex',
-        model: 'default',
-        profiles: [{ provider: 'codex', model: 'default' }],
+        provider: defaultProv,
+        model: defaultMod,
+        profiles: [baseProfile],
+        roles,
         rotation_mode: 'error_fallback',
-        approval_mode: 'yolo',
+        approval_mode: 'auto_edit',
         timeout: 600,
       });
+      this._activeGroupName = name;
       await this.loadGroups();
     } catch (err) {
       this._flashStatus(tPortal('groupBoard.createFailed', { message: err.message }), 'error');

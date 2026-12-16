@@ -44,6 +44,7 @@ import "./panels/WorkflowBoard/WorkflowBoard.js";
 import "./panels/WorkflowBoard/WorkflowCardInspector.js";
 import "./panels/WorkflowExplorer/WorkflowExplorer.js";
 import "./panels/GroupManager/GroupManager.js";
+import "./panels/PortalConsole/PortalConsole.js";
 import "./panels/SkillManager/AgentPortalTree.js";
 import "./panels/SkillManager/OpenLibraryTree.js";
 import "./panels/SkillManager/SkillManager.js";
