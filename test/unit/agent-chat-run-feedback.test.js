@@ -225,6 +225,62 @@ describe('AgentChat run feedback', () => {
   });
 });
 
+describe('AgentChat session id adoption', () => {
+  let sessionPosts = () => requests.filter((request) => request.url === '/api/chats/session').length;
+
+  it('adopts a session id the server accepts', async () => {
+    handlers['/api/chats/session'] = () => respond(200, { ok: true });
+    let panel = await mountPanel();
+    panel._loadedChatId = 'chat-1';
+    panel._sessionId = 'old-session-0001';
+    await panel._wsClient.opts.onSessionId('new-session-0001');
+    assert.equal(panel._sessionId, 'new-session-0001');
+    assert.equal(sessionPosts(), 1);
+  });
+
+  it('keeps the previous session and shows the reason when the server refuses the id', async () => {
+    handlers['/api/chats/session'] = () => respond(400, { error: 'malformed session id' });
+    let panel = await mountPanel();
+    panel._loadedChatId = 'chat-1';
+    panel._sessionId = 'old-session-0001';
+    await panel._wsClient.opts.onSessionId('bad id');
+    assert.equal(panel._sessionId, 'old-session-0001');
+    let load = lastLoadState(panel);
+    assert.equal(load.failedText, tPortal('chat.sessionSaveFailed'));
+    assert.equal(load.errorText, 'malformed session id');
+  });
+
+  it('keeps the previous session and shows the reason when the request fails on the network', async () => {
+    handlers['/api/chats/session'] = () => {
+      throw new TypeError('fetch failed');
+    };
+    let panel = await mountPanel();
+    panel._loadedChatId = 'chat-1';
+    panel._sessionId = 'old-session-0001';
+    await panel._wsClient.opts.onSessionId('new-session-0001');
+    assert.equal(panel._sessionId, 'old-session-0001');
+    let load = lastLoadState(panel);
+    assert.equal(load.failedText, tPortal('chat.sessionSaveFailed'));
+    assert.equal(load.errorText, 'fetch failed');
+  });
+
+  it('does not adopt a session id saved for a chat the panel has left', async () => {
+    let release;
+    handlers['/api/chats/session'] = () => new Promise((resolve) => {
+      release = () => resolve(respond(200, { ok: true }));
+    });
+    let panel = await mountPanel();
+    panel._loadedChatId = 'chat-1';
+    panel._sessionId = 'old-session-0001';
+    let adoption = panel._wsClient.opts.onSessionId('new-session-0001');
+    await wait(10);
+    panel._loadedChatId = 'chat-2';
+    release();
+    await adoption;
+    assert.equal(panel._sessionId, 'old-session-0001');
+  });
+});
+
 describe('chat socket connection state', () => {
   it('reports connecting, open and closed', () => {
     let statuses = [];
