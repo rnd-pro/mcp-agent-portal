@@ -125,7 +125,7 @@ export function documentationCheck(files, docsReason = null) {
 }
 
 /**
- * The review checks the release tail passes to reviewCardCommit, computed over the reviewed manifest only.
+ * The checks commit_review computes over the reviewed manifest and passes to reviewCardCommit, which stores the approval commit_card verifies.
  * @param {{ worktreePath: string, manifest: string[], docsReason?: string|null }} input
  * @returns {Promise<Record<string, { ok: boolean, detail: string }>>}
  */

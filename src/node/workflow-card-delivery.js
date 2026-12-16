@@ -12,7 +12,7 @@ import { queueEntryDropOps } from './workflow-queue-drop.js';
  * (see cardDeliveryDeps in workflow-board-service.js), so this module never imports the service.
  *
  * @param {Record<string, any>} deps
- * @returns {{ commitCardForCard: (args?: object, context?: object) => Promise<object>, reconcileDeliveredCard: (args?: object, context?: object) => Promise<object> }}
+ * @returns {{ commitCardForCard: (args?: object, context?: object) => Promise<object>, reconcileDeliveredCard: (args?: object, context?: object) => Promise<object>, executorRefusal: (card: object, principal: object) => object|null }}
  */
 export function createCardDelivery(deps) {
   let {
