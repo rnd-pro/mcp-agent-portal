@@ -73,13 +73,18 @@ describe('skill delivery from a local skills directory', () => {
     ]);
   });
 
-  it('links a local skill body over the body budget and records the link', async () => {
+  it('delivers a local stage or selected skill as a body even over the budget, and links the references the budget does not take', async () => {
     let root = localTeamMemory({
-      'skills/process/release.md': 'Release body that does not fit the budget.',
+      'skills/process/release.md': 'Release body that is larger than the whole budget.',
+      'skills/process/review.md': '---\nname: review\nrelated_contexts: [contexts/global/core.md]\n---\nReview body: read the diff.',
+      'contexts/global/core.md': 'Core: verify before reporting.',
     });
     let execute = await prepareRunContext(localInput({
       stage_skills: [
         'release',
+      ],
+      selected_skills: [
+        'review: checks the diff',
       ],
     }, {
       teamMemoryRoot: root,
@@ -88,12 +93,16 @@ describe('skill delivery from a local skills directory', () => {
       },
     }));
     assert.equal(execute.refusal, null);
-    assert.deepEqual(execute.record.skills.linked, [
+    assert.deepEqual(execute.record.skills.delivered, [
       'release',
+      'review',
     ]);
-    assert.deepEqual(execute.record.skills.delivered, []);
-    assert.match(execute.teamInstructions, /over the body budget; read skills\/process\/release\.md/);
-    assert.doesNotMatch(execute.teamInstructions, /Release body that does not fit/);
+    assert.deepEqual(execute.record.skills.linked, []);
+    assert.match(execute.teamInstructions, /Release body that is larger than the whole budget\./);
+    assert.deepEqual(execute.record.contexts.linked, [
+      'contexts/global/core.md',
+    ], 'a reference is budgeted and is linked once the budget is used up');
+    assert.doesNotMatch(execute.runContext, /Core: verify before reporting\./);
   });
 
   it('refuses a local run whose mandatory skill is missing from the local skills root, and names it', async () => {

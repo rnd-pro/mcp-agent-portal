@@ -121,19 +121,17 @@ describe('Team Memory in Google Workspace', () => {
     });
   });
 
-  it('gives a work stage skill the body budget before the role skills', async () => {
-    let reader = fakeReader();
-    let roleBudget = DOCUMENTS['skill-testing-000000001'].length;
+  it('delivers a work stage skill as a body even when it is larger than the whole budget, and links a role skill that does not fit', async () => {
     let memory = createCloudTeamMemory({
       entryPoint: ENTRY_ID,
-      readDocument: reader.read,
+      readDocument: fakeReader().read,
     });
     let agent = await memory.resolveAgent('reviewer', {
       stageSkills: [
         'css-guide',
       ],
       budget: {
-        left: roleBudget,
+        left: 5,
       },
     });
     assert.deepEqual(agent.skills, [
@@ -142,7 +140,7 @@ describe('Team Memory in Google Workspace', () => {
     ]);
     assert.deepEqual(agent.linked, [
       'testing-discipline',
-    ]);
+    ], 'the stage skill is outside the budget, the role default is not');
     assert.equal(agent.prompt, `Skill "testing-discipline" is over the body budget; read the original: ${docUrl('skill-testing-000000001')}\n\n---\n\nUse nesting.\n\n---\n\nReview it.`);
   });
 
