@@ -7752,12 +7752,19 @@ export function createWorkflowBoardService(opts = {}) {
         // card's report to ITS OWN parent (routeReturnToParent) — muting it would sever the upward
         // transport for every mid-tree node and hide a failed branch from the grandparent's join. A
         // bare self-terminal return never wakes the card itself, so this cannot reopen the settled card.
-        let staleRevisionDetail = run.inputRevision != null && workRevisionOf(latestCard) !== run.inputRevision
-          ? `This run worked on input revision ${run.inputRevision}; the task is now at revision ${workRevisionOf(latestCard)}. The result stands, needs rework, or is replanned: decide.`
+        let staleRevision = run.inputRevision != null && workRevisionOf(latestCard) !== run.inputRevision
+          ? { runInputRevision: run.inputRevision, currentRevision: workRevisionOf(latestCard) }
+          : null;
+        let staleRevisionDetail = staleRevision
+          ? `This run worked on input revision ${staleRevision.runInputRevision}; the task is now at revision ${staleRevision.currentRevision}. The result stands, needs rework, or is replanned: decide.`
           : null;
         let mintedReturn = terminal && !resumableInterruption && !handoffColumnId
           ? normalizeWorkflowReturnEvent(
-            { kind: nextStatus === 'completed' ? 'completed' : 'failed', detail: [escalationDelta?.detail, staleRevisionDetail].filter(Boolean).join(' ') || null },
+            {
+              kind: nextStatus === 'completed' ? 'completed' : 'failed',
+              detail: [escalationDelta?.detail, staleRevisionDetail].filter(Boolean).join(' ') || null,
+              payload: staleRevision ? { staleRevision } : null,
+            },
             // A per-run-distinct eventId so routeReturnToParent's derived `routed-<sha(eventId:owner)>` id
             // differs across sibling terminal completions under the same parent — otherwise every sibling's
             // routed copy would coalesce onto a single id and only the first ever reaches the orchestrator.
@@ -10354,7 +10361,10 @@ export function createWorkflowBoardService(opts = {}) {
   // the orchestrate brief of the turn that consumes them, and to no other stage's prompt.
   function isRevisionReturn(item) {
     if (item?.kind === 'discovered') return Number.isInteger(item.payload?.revision);
-    return item?.kind === 'completed' && typeof item.detail === 'string' && item.detail.includes('input revision');
+    let marker = item?.payload?.staleRevision;
+    return item?.kind === 'completed'
+      && Number.isInteger(marker?.runInputRevision)
+      && Number.isInteger(marker?.currentRevision);
   }
 
   function isRevisionBriefReturn(item) {
