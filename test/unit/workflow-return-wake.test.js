@@ -297,7 +297,7 @@ describe('workflow escalation driver — return wake (S9–S10)', () => {
     assert.ok(service.getCard(owner.id).metadata.returns[0].consumedAt, 'the routed return is consumed once');
   });
 
-  it('a dormant orchestrator resting in quality-audit is re-engaged out of it (governed rework)', async () => {
+  it('a dormant orchestrator resting in quality-audit is re-engaged where it rests', async () => {
     let ledger = makeLedgerProxy({ groupLimits: { impl: 5 } });
     let service = makeService(ledger.proxy);
     relaxBoardPreChecks(service);
@@ -305,8 +305,7 @@ describe('workflow escalation driver — return wake (S9–S10)', () => {
     let board = service.ensureBoard();
 
     // A finished orchestrator rests in quality-audit (idle) carrying a routed join return to deliver, but
-    // NO escalation and NO failed audit — the rework-to-ready edge would block without the daemon's
-    // re-engagement authorization. The driver must still move it out of quality-audit to re-orchestrate.
+    // NO escalation and NO failed audit. The driver runs an orchestrator turn on it without moving it.
     let owner = makeReadyCard(service, { title: 'dormant-owner', resourceGroup: 'impl' });
     let base = sg.get(`workflowCards/${owner.id}`);
     sg.commit([{ op: 'set', path: `workflowCards/${owner.id}`, value: {
@@ -316,7 +315,9 @@ describe('workflow escalation driver — return wake (S9–S10)', () => {
 
     let r = await service.reconcileWorkflowEscalations({ boardId: board.id }, { proxyManager: ledger.proxy });
     assert.equal(r.reengaged.length, 1, 'the dormant orchestrator is re-engaged');
-    assert.notEqual(service.getCard(owner.id).columnId, 'quality-audit', 'the governed rework moved it out of quality-audit to re-orchestrate');
+    assert.equal(service.getCard(owner.id).columnId, 'quality-audit', 'the board moves no card');
+    let turn = Object.values(sg.get('workflowRuns')).find(run => run.cardId === owner.id && run.status === 'running');
+    assert.equal(turn?.roleRouting?.stage, 'orchestrate', 'the orchestrator turn runs on it');
   });
 
   it('a human/agent transition cannot self-authorize the rework edge (daemon-only flag)', () => {

@@ -2120,7 +2120,7 @@ links:
     assert.doesNotMatch(calls[0].arguments.prompt, /`WORKFLOW_RESULT:PASS`/);
   });
 
-  it('reconciles completed workflow runtime tasks into audit-ready board state', async () => {
+  it('reconciles completed workflow runtime tasks into a released card that stays put', async () => {
     let taskId = '44444444-4444-4444-8444-444444444444';
     let proxyManager = {
       projectRoot: tmpDir,
@@ -2170,7 +2170,7 @@ links:
     let card = projection.cards.find(item => item.id === created.card.id);
     let run = card.runs.find(item => item.id === started.run.id);
 
-    assert.equal(card.columnId, 'quality-audit');
+    assert.equal(card.columnId, 'in-progress', 'the board moves no card on a finished run');
     assert.equal(run.status, 'completed');
     assert.equal(run.completedAt, 9000);
     assert.equal(card.lease, null);
@@ -2232,7 +2232,7 @@ links:
     let card = projection.cards.find(item => item.id === created.card.id);
     let run = card.runs.find(item => item.id === started.run.id);
 
-    assert.equal(card.columnId, 'quality-audit');
+    assert.equal(card.columnId, 'in-progress');
     assert.equal(card.recoveryFlags.includes('needs_audit'), true);
     assert.equal(run.status, 'error');
     assert.equal(run.chatId, chatId);
@@ -3118,7 +3118,7 @@ links:
     assert.equal(service.getCard(card.id).metadata.escalation.attemptCount, 0, 'no accrual under manual recovery');
   });
 
-  it('re-engages through the gate, advancing the attempt counter and routing the card to ready', async () => {
+  it('re-engages through the gate, advancing the attempt counter with an orchestrator turn where the card rests', async () => {
     service.updateWorkflowBoard({ boardId: DEFAULT_WORKFLOW_BOARD_ID, automation: { recovery: 'auto' } });
     let { card } = service.createOrUpdateCard({
       title: 'Auto re-engage', columnId: 'in-progress', projectId: 'agent-portal', domain: 'backend',
@@ -3134,7 +3134,8 @@ links:
     assert.equal(result.reengaged[0].attempt, 1);
     assert.equal(after.metadata.escalation.attemptCount, 1, 'accrual happens in the re-engage step');
     assert.ok(after.metadata.escalation.nextAttemptAt > now - 1, 'backoff window set');
-    assert.equal(after.columnId, 'ready', 'card routed back to the orchestrate column');
+    assert.equal(after.columnId, 'in-progress', 'the board moves no card');
+    assert.ok(after.metadata.orchestratorTurn, 'an orchestrator turn is due on it');
   });
 
   it('past the attempt cap keeps returning to the orchestrator; only a hard ceiling ends in one owner escalation (never a guard reject)', async () => {

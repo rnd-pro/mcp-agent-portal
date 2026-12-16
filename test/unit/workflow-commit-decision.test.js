@@ -208,14 +208,20 @@ describe('audit PASS hands a code card to the orchestrator commit decision', () 
     assert.equal(waiting?.reason, 'commit_decision');
   });
 
-  it('closes a card without changes directly after its audit PASS', async () => {
+  it('asks for a close decision on a card without changes after its audit PASS', async () => {
     createService({ ahead: 0 });
     plantAuditedCard('no-code');
 
     await drive();
 
+    assert.equal(service.getCard('no-code').columnId, 'quality-audit', 'the board does not close it by itself');
+    assert.equal(service.getCard('no-code').metadata.commitDecisionPending.runId, 'run-no-code');
+
+    let decision = await service.commitCardForCard({ cardId: 'no-code', decision: 'no_commit', reason: 'nothing changed' }, {});
+    assert.equal(decision.ok, true, decision.reason);
+    await drive();
+
     assert.equal(service.getCard('no-code').columnId, 'done');
-    assert.equal(service.getCard('no-code').metadata.commitDecisionPending, undefined);
   });
 
   it('closes a held card with the orchestrator no-commit decision and its reason', async () => {
@@ -376,13 +382,14 @@ describe('audit PASS hands a code card to the orchestrator commit decision', () 
     assert.match((await reviewWith('owner-audit')).reason, /the artifacts changed after the audit/);
   });
 
-  it('closes a held card from the orchestrate column it was returned to, once the orchestrator decides', async () => {
+  it('wakes the orchestrator on a held card where it rests and closes it once the orchestrator decides', async () => {
     createService();
     plantAuditedCard('woken');
     await drive();
 
     await service.reconcileWorkflowEscalations({ boardId: DEFAULT_WORKFLOW_BOARD_ID });
-    assert.notEqual(service.getCard('woken').columnId, 'quality-audit', 'the return woke the orchestrator');
+    assert.equal(service.getCard('woken').columnId, 'quality-audit', 'the wake moves no card');
+    assert.ok(service.getCard('woken').metadata.orchestratorTurn, 'the return woke the orchestrator');
     assert.equal(service.getCard('woken').metadata.commitDecisionPending.runId, 'run-woken');
 
     let decision = await service.commitCardForCard({ cardId: 'woken', decision: 'no_commit', reason: 'docs only' }, {});

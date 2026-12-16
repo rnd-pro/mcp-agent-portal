@@ -58,6 +58,11 @@ describe('read-only stage worktree check', () => {
     await harness.finish(cardId, 'Plan: write the page.');
     await harness.service.orchestrateWorkItem({ cardId, force: true });
     await harness.finish(cardId, 'Wrote the page.');
+    await harness.service.requestWorkflowTransition({
+      cardId,
+      toColumnId: 'quality-audit',
+      reason: 'Ready for review.',
+    });
     await harness.service.orchestrateWorkItem({ cardId, force: true });
     let run = harness.runOf(cardId);
     assert.equal(run.routing.stage, 'audit');

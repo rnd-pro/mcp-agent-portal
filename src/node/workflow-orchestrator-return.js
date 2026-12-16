@@ -1,6 +1,8 @@
-// The orchestrator return channel. A worker, an auditor, a child card or a board guard never parks a card for a
-// person: every step outcome it cannot settle (an audit FAIL, a refused route, an unreadable mandatory context, a
-// failed result delivery, a blocked dependency) returns the card to its project orchestrator, which alone decides
+// The orchestrator return channel. The board moves no card on an outcome: the card stays in its column and only
+// the orchestrator (or a person) moves it. A card outside the orchestrate column carries metadata.orchestratorTurn
+// while the orchestrator's turn on it is due or running. A worker, an auditor, a child card or a board guard never
+// parks a card for a person: every step outcome it cannot settle (an audit FAIL, a refused route, an unreadable
+// mandatory context, a failed result delivery, a blocked dependency) returns the card to its project orchestrator, which alone decides
 // the next action. The anti-loop cap bounds the channel: past it the board raises one owner escalation instead of
 // waking the orchestrator again. Only the orchestrator's own `WORKFLOW_RESULT: needs_human` asks a person earlier.
 import { normalizeWorkflowBoardAutomation } from '../iso/workflow-board.js';
@@ -49,6 +51,47 @@ export function orchestratorReturnDetail(detail, count, cap) {
   return `${detail} Returned to the orchestrator (${count} of ${cap} returns before an owner escalation): `
     + 'decide the next action (rework with corrections, another route or skill, consult a stronger model on a '
     + 'technical stall, the next stage, or reject); ask the owner only for a genuine owner decision.';
+}
+
+/**
+ * The card metadata with an orchestrator turn due in place; outcomes of an earlier, not yet started turn stay.
+ * @param {object} metadata
+ * @param {string|null} outcome
+ * @param {number} at
+ * @returns {object}
+ */
+export function withOrchestratorTurn(metadata, outcome, at) {
+  let prior = metadata?.orchestratorTurn;
+  return {
+    ...metadata,
+    orchestratorTurn: {
+      at: prior?.at ?? at,
+      outcome: [...new Set([prior?.outcome, outcome].filter(Boolean))].join('\n') || null,
+    },
+  };
+}
+
+/**
+ * Prompt block of an orchestrator turn on a card that rests outside the orchestrate column.
+ * @param {object} card
+ * @param {{columnId: string, auditColumnId: string|null}} position
+ * @returns {string}
+ */
+export function orchestratorPositionBlock(card, { columnId, auditColumnId }) {
+  let outcome = card.metadata?.orchestratorTurn?.outcome;
+  return [
+    '',
+    '',
+    `Card position: the card stays in column "${columnId}". The board moves no card on an outcome; you decide and move it.`,
+    `Board calls take cardId "${card.id}" and boardId "${card.boardId}".`,
+    '- start or redo execution: end with a line `NEXT_STAGE: execute`;',
+    auditColumnId && columnId !== auditColumnId
+      ? `- send it to the audit: \`workflow_board\` action \`transition\` with \`toColumnId: "${auditColumnId}"\` and a reason;`
+      : '',
+    '- close a card whose audit passed: `workflow_board` action `commit_card` with decision finish or no_commit;',
+    '- discard it: `WORKFLOW_RESULT: rejected`.',
+    outcome ? `Outcome to decide on:\n${outcome}` : '',
+  ].filter(Boolean).join('\n');
 }
 
 /**

@@ -215,6 +215,17 @@ describe('release tail follows the deliverable', () => {
     });
   });
 
+  // The audit PASS closes nothing by itself: the orchestrator records its decision and the tail closes.
+  async function decideNoCommit(cardId) {
+    assert.equal(service.getCard(cardId).columnId, 'quality-audit');
+    let decided = await service.commitCardForCard({
+      cardId,
+      decision: 'no_commit',
+      reason: 'Nothing to commit for this card.',
+    });
+    assert.equal(decided.ok, true, decided.reason);
+  }
+
   it('closes an audited card without changes, skipping tests, commit and publication', async () => {
     createService({
       gate: {
@@ -227,6 +238,8 @@ describe('release tail follows the deliverable', () => {
       worktree: true,
     });
 
+    await drive();
+    await decideNoCommit('no-code');
     let result = await drive();
 
     assert.equal(service.getCard('no-code').columnId, 'done');
@@ -271,6 +284,9 @@ describe('release tail follows the deliverable', () => {
     });
     plantAuditedCard('undeclared');
 
+    await drive();
+    await decideNoCommit('result-only');
+    await decideNoCommit('undeclared');
     await drive();
 
     assert.equal(service.getCard('result-only').columnId, 'done');

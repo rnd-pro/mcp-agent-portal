@@ -223,7 +223,8 @@ describe('workflow run ownership re-audit and wakes', () => {
       await fx.service.reconcileWorkflowEscalations({ boardId: DEFAULT_WORKFLOW_BOARD_ID });
 
       let card = fx.service.getCard('parked');
-      assert.equal(card.columnId, 'ready', 'the commit-decision return re-engaged the orchestrator');
+      assert.equal(card.columnId, 'quality-audit', 'the wake moves no card');
+      assert.ok(card.metadata.orchestratorTurn, 'the commit-decision return re-engaged the orchestrator');
       assert.equal(card.metadata.escalation.attemptCount, 1, 'the wake was accrued as one re-engagement');
     });
   });
