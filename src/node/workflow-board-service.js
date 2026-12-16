@@ -3405,11 +3405,10 @@ export function createWorkflowBoardService(opts = {}) {
   // a reason naming the breached dimensions + rootCardId; when the board defines no decision lane it is
   // retired to the reject terminal so it can never silently stall. Idempotent: a root already terminal,
   // or already carrying the convergence resolution marker, is skipped, so a re-tick never re-parks it.
-  // The cap is MONOTONIC and PERMANENT for the root, so the breaching wave's just-created children are
-  // un-admittable forever (admission refuses them, and they carry no run/escalation/return that any
-  // backstop would catch). The sweep therefore cascade-cancels every non-terminal descendant of the
-  // breached root that is not actively running — running members settle on their own, never-admitted
-  // members are retired to the reject terminal — so no descendant is stranded non-terminal.
+  // The breaching wave's children are un-admittable while the cap holds (admission refuses them, and they
+  // carry no run/escalation/return that any backstop would catch). The sweep therefore resolves every
+  // non-terminal descendant of the breached root that is not actively running: running members settle on
+  // their own, started work is held for the owner, never-run members are retired to the reject terminal.
   function resolveRootConvergenceBreaches(boardId) {
     let board = ensureBoard(boardId);
     let classifier = classifyWorkflowGraph(board);
@@ -3428,12 +3427,12 @@ export function createWorkflowBoardService(opts = {}) {
       // cases it needs no re-routing. The breaching SUBTREE is still cascaded below regardless: the cap is
       // a property of the subtree, not of the root card's column, so a closed root must not skip the cascade.
       let rootHandled = classifier.isTerminal(rootCard.columnId) || Boolean(rootCard.metadata?.rootConvergenceBreached);
+      let breachMarker = {
+        rootConvergenceBreached: {
+          root: verdict.root, at: ts, breaches: verdict.breaches, counts: verdict.counts, limits: verdict.limits,
+        },
+      };
       if (!rootHandled) {
-        let breachMarker = {
-          rootConvergenceBreached: {
-            root: verdict.root, at: ts, breaches: verdict.breaches, counts: verdict.counts, limits: verdict.limits,
-          },
-        };
         // The convergence cap is an infrastructure anti-loop cap: it ends in the owner escalation.
         let park = decisionColumnId(board) ? ownerEscalationOps(
           board, clone(rootCard), reason,
@@ -3474,31 +3473,58 @@ export function createWorkflowBoardService(opts = {}) {
           }
         }
       }
-      // Always cascade the breaching subtree's un-admittable descendants to a terminal — idempotent
-      // (already-terminal / still-running members are skipped), so this no-ops once a wave is retired and
-      // also catches a LATER wave's fresh children that the one-shot root marker would otherwise miss.
-      cascadeBreachedRootDescendants(board, index, root, classifier, principal, reason);
+      // Always cascade to the breaching subtree's descendants — idempotent (terminal, still-running and
+      // already-held members are skipped), so this no-ops once a wave is resolved and also catches a LATER
+      // wave's fresh children that the one-shot root marker would otherwise miss.
+      cascadeBreachedRootDescendants(board, index, root, classifier, principal, reason, breachMarker);
     }
     return { ok: true, boardId: board.id, resolved };
   }
 
-  // Cascade the convergence breach to the breached root's descendants. The cap is monotonic per root, so
-  // a refused wave's just-created children (parentCardId lineage, no dependsOn edge to the root) can never
-  // be admitted and are caught by no other backstop (escalateStaleCards skips never-run cards; the
-  // re-engagement driver needs an escalation or queued return; cancelDependentCard cascades only along
-  // dependsOn, not parentCardId). This retires every non-terminal, non-running descendant of the root to
-  // the reject terminal so none is stranded — the root itself was already resolved by the caller, and a
-  // descendant with a live run is left to settle on its own.
-  function cascadeBreachedRootDescendants(board, index, root, classifier, principal, reason) {
+  // Cascade the convergence breach to the breached root's descendants. A refused wave's just-created children
+  // (parentCardId lineage, no dependsOn edge to the root) can never be admitted and are caught by no other
+  // backstop (escalateStaleCards skips never-run cards; the re-engagement driver needs an escalation or queued
+  // return; cancelDependentCard cascades only along dependsOn, not parentCardId). Every non-terminal,
+  // non-running descendant is resolved here: one with a run or an isolated worktree is held in the decision
+  // lane, the rest are retired to the reject terminal. A board without a decision lane retires them all.
+  function cascadeBreachedRootDescendants(board, index, root, classifier, principal, reason, breachMarker) {
     let group = index.descendantsByRoot.get(root) ?? [];
+    let laneId = decisionColumnId(board);
     for (let member of group) {
       if (member.id === root) continue;
       let live = stateGraph.get(`workflowCards/${member.id}`);
       if (!live) continue;
       if (classifier.isTerminal(live.columnId)) continue;
       if (activeRunForCard(live.id)) continue;
+      if (laneId && (getRunsForCard(live.id).length || cardIsIsolated(live))) {
+        holdBreachedCard(board, live, principal, reason, breachMarker);
+        continue;
+      }
       cancelDependentCard(board, live, principal, reason);
     }
+  }
+
+  // Holds a breached root's started descendant for the owner. A card still in the lane, or moved out of it
+  // under unchanged limits, is left alone, so a re-tick never re-parks it. The dependency block is dropped:
+  // the release tick would otherwise apply a retired upstream's `cancel_self` to the held work.
+  function holdBreachedCard(board, card, principal, reason, breachMarker) {
+    let held = card.metadata?.rootConvergenceBreached;
+    let { limits, breaches } = breachMarker.rootConvergenceBreached;
+    if (held && (card.columnId === decisionColumnId(board) || JSON.stringify(held.limits) === JSON.stringify(limits))) return;
+    let metadata = { ...asObject(card.metadata) };
+    delete metadata.dependencyBlock;
+    let lastDetail = textOrNull(metadata.escalation?.lastEscalation?.detail);
+    let detail = [
+      reason,
+      `${card.id} has started work, so it is held for the owner instead of being cancelled.`,
+      lastDetail ? `Last escalation: ${lastDetail}` : null,
+    ].filter(Boolean).join(' ');
+    let park = ownerEscalationOps(
+      board, { ...clone(card), metadata }, detail,
+      { type: 'decision', resolution: 'needs_decision', detail, rootConvergence: breaches },
+      principal, breachMarker.rootConvergenceBreached.at, { cause: 'root_convergence' }, breachMarker,
+    );
+    stateGraph.commit([...park.ops, ...queueEntryDropOps(stateGraph, card.id)], sourceForPrincipal(principal));
   }
 
   // Materialize a `join` subscription as a synthetic dependent card (S5). The join `dependsOn` every

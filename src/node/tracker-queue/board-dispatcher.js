@@ -362,8 +362,14 @@ export function createBoardDispatcher(options) {
         .filter(item => item.automation?.action === 'close')
         .map(item => [item.id, item.automation.closeKind]));
       let descendants = service.descendantCardsOf(card.id);
-      // An open descendant outranks a rejected one: the delegated work is still running.
-      if (descendants.some(child => !closeKinds.has(child.columnId))) return progressReport(card, column);
+      // An open descendant outranks a rejected one: the delegated work is still running. One held by the
+      // run cap waits for the owner, so its escalation is what the closed card reports.
+      let open = descendants.filter(child => !closeKinds.has(child.columnId));
+      if (open.length) {
+        let lane = board.columns.find(item => item.automation?.action === 'await_human');
+        let held = open.find(child => child.columnId === lane?.id && child.metadata?.rootConvergenceBreached);
+        return held ? progressReport(held, lane) : progressReport(card, column);
+      }
       let rejectedChild = descendants.find(child => closeKinds.get(child.columnId) === 'rejected');
       let failed = column.automation.closeKind === 'rejected' || Boolean(rejectedChild);
       let detail = card.metadata?.escalation?.lastEscalation?.detail;
