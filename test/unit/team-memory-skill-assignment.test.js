@@ -471,4 +471,57 @@ describe('skill assignment of a run', () => {
     ]);
     assert.match(orchestrator.runContext, /- release \(id release, revision 1\)/);
   });
+
+  it('delivers a role default skill once when a selected skill refers to it', async () => {
+    let documents = {
+      'doc-entry': [
+        'agents/developer.md',
+        'skills/process/release.md',
+        'skills/process/review.md',
+      ].map(path => `[${path}](${docUrl(`doc-${path.replace(/[^\w]+/g, '-')}`)})`).join('\n'),
+      'doc-catalog': [
+        'skills/process/release.md',
+        docUrl('doc-skills-process-release-md'),
+        '---',
+        'id: release',
+        'scope: provider',
+        'description: How a release is cut',
+        '---',
+        'skills/process/review.md',
+        docUrl('doc-skills-process-review-md'),
+        '---',
+        'id: review',
+        'scope: provider',
+        'description: Review of a diff',
+        'related_skills:',
+        '- skills/process/release.md',
+        '---',
+      ].join('\n'),
+      'doc-agents-developer-md': '---\nname: developer\nrole: executor\ndescription: Implements\nskills: [release]\n---\nYou are the developer.',
+      'doc-skills-process-release-md': 'Release body: bump, test, publish.',
+      'doc-skills-process-review-md': 'Review body: read the diff.',
+    };
+    let memory = createCloudTeamMemory({
+      entryPoint: docUrl('doc-entry'),
+      metadataCatalog: docUrl('doc-catalog'),
+      readDocument: async (id) => {
+        if (!(id in documents)) throw new Error(`no document ${id}`);
+        return documents[id];
+      },
+      readRevision: async () => '1',
+    });
+    let execute = await prepareRunContext(preparationInput({
+      agent_slug: 'developer',
+      stage: 'execute',
+      prompt: 'Ship the parser',
+      selected_skills: [
+        'review: checks the diff',
+      ],
+    }, memory));
+    let count = text => text.split('Release body: bump, test, publish.').length - 1;
+    assert.equal(execute.refusal, null);
+    assert.equal(count(execute.agentPrompt), 1, 'the role default is injected in the agent prompt');
+    assert.equal(count(execute.runContext), 0, 'the selected skill refers to the same body, which the run already has');
+    assert.equal(execute.record.skills.delivered.filter(name => name === 'release').length, 1);
+  });
 });

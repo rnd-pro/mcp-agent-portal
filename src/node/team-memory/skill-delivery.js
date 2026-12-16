@@ -289,11 +289,14 @@ export function localSkillCatalog({ index, assignedNames }) {
 /**
  * The documents a delivered skill refers to in its metadata (related skills and contexts) that the run does not
  * inject as bodies already. Each one takes the body budget or is linked.
- * @param {{ session: object, catalog: Map<string, string>, entries: object[], choices: Array<{ name: string }>, lookup: (name: string) => string|null, budget: import('./skill-delivery.js').BodyBudget }} input
+ * @param {{ session: object, catalog: Map<string, string>, entries: object[], choices: Array<{ name: string }>, delivered: Set<string>, lookup: (name: string) => string|null, budget: import('./skill-delivery.js').BodyBudget }} input
  * @returns {Promise<{ parts: string[], loaded: string[], linked: string[], received: ReceivedSkill[] }>}
  */
-export async function referenceDocuments({ session, catalog, entries, choices, lookup, budget }) {
-  let chosen = new Set(choices.map(choice => choice.name));
+export async function referenceDocuments({ session, catalog, entries, choices, delivered, lookup, budget }) {
+  let chosen = new Set([
+    ...choices.map(choice => choice.name),
+    ...delivered,
+  ]);
   let result = {
     parts: [],
     loaded: [],

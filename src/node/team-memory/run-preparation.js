@@ -271,6 +271,7 @@ export async function prepareRunContext(input) {
         catalog,
         entries,
         choices,
+        delivered: new Set(agentSkills.filter(name => !bodyLinked.includes(name))),
         lookup,
         budget: skillBudget,
       });
