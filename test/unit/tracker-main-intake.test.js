@@ -6,6 +6,7 @@ import path from 'node:path';
 
 import { createTrackerHarness } from './fixtures/tracker-main-board.js';
 import { documentIdOf } from '../../src/node/orchestration/main-intake.js';
+import { isWakeDrivingReturn } from '../../src/iso/workflow-board.js';
 
 // MAIN's tracker intake on the TEST path: a JSON task file, the board with an Agent Pool stub.
 describe('MAIN tracker intake and input revisions', () => {
@@ -33,8 +34,18 @@ describe('MAIN tracker intake and input revisions', () => {
     });
   });
 
-  it('acknowledges an edit made while a stage runs once, stops the obsolete stage and returns only the current revision', async () => {
-    harness = createTrackerHarness({
+  async function startExecuteStage(service, cardId) {
+    await harness.poll();
+    await harness.finish(cardId, 'Plan: write one page.');
+    await service.orchestrateWorkItem({ cardId, force: true });
+    let executeRun = harness.runOf(cardId);
+    assert.equal(executeRun.routing.stage, 'execute');
+    assert.equal(executeRun.inputRevision, 1);
+    return executeRun;
+  }
+
+  function newHarnessWithPage() {
+    return createTrackerHarness({
       rows: [
         {
           id: 'T-1',
@@ -44,16 +55,13 @@ describe('MAIN tracker intake and input revisions', () => {
         },
       ],
     });
+  }
+
+  it('keeps a running stage running when an edit changes the task, and wakes the orchestrator with the revision', async () => {
+    harness = newHarnessWithPage();
     let { service } = harness;
-    await harness.poll();
     let cardId = 'tracker-t-1';
-    assert.equal(harness.runOf(cardId).inputRevision, 1);
-    assert.deepEqual(harness.records('intake', cardId).map(record => `${record.kind}@${record.revision}`), ['ready@1']);
-    await harness.finish(cardId, 'Plan: write one page.');
-    await service.orchestrateWorkItem({ cardId, force: true });
-    let executeRun = harness.runOf(cardId);
-    assert.equal(executeRun.routing.stage, 'execute');
-    assert.equal(executeRun.inputRevision, 1);
+    let executeRun = await startExecuteStage(service, cardId);
 
     let stopRequests = [];
     let requestFromChild = harness.pool.proxy.requestFromChild;
@@ -74,63 +82,167 @@ describe('MAIN tracker intake and input revisions', () => {
     assert.equal(card.body, 'Three pages.');
     assert.deepEqual(card.acceptanceCriteria, ['Three pages exist']);
     assert.equal(card.metadata.tracker.revision, 2);
-    assert.match(harness.row('T-1').notification, /^Revision 2 acknowledged by w1: the running stage of the older revision is stopped/);
+    assert.equal(harness.row('T-1').notification, 'Input revision 2 received; the orchestrator answers when the running stage ends.', 'the row gets a receipt while the stage runs');
 
-    // The obsolete stage of revision 1 is stopped at once and only the replanning turn starts.
-    assert.ok(executeRun.taskIds.every(taskId => stopRequests.includes(taskId)), 'the running task is stopped in Agent Pool');
-    assert.equal(harness.sg.get(`workflowRuns/${executeRun.id}`).status, 'stopped');
-    let replanRun = harness.runOf(cardId);
-    assert.notEqual(replanRun.id, executeRun.id);
-    assert.equal(replanRun.inputRevision, 2);
-    assert.equal(harness.pool.calls.length, callsBefore + 1, 'only the replanning turn starts');
+    assert.equal(harness.runOf(cardId).id, executeRun.id, 'the stage of revision 1 is still the running stage');
+    assert.equal(harness.sg.get(`workflowRuns/${executeRun.id}`).status, 'running');
+    assert.deepEqual(stopRequests, [], 'no task is stopped in Agent Pool');
+    assert.equal(harness.pool.calls.length, callsBefore, 'no replanning turn starts');
 
-    // A duplicate delivery of the same event changes nothing.
-    assert.deepEqual((await harness.poll()).events, []);
-    let event = {
-      kind: 'requirement_change',
-      key: `T-1:input:2:${card.metadata.tracker.fingerprint}`,
-      revision: 2,
-      fingerprint: card.metadata.tracker.fingerprint,
-      changed: ['acceptance', 'description'],
-    };
-    let task = {
+    let wake = card.metadata.returns.find(item => item.eventId?.startsWith('input-revision-'));
+    assert.equal(wake.kind, 'discovered');
+    assert.equal(isWakeDrivingReturn(wake), true, 'the orchestrator is woken by the return');
+    assert.equal(wake.payload.revision, 2);
+    assert.equal(wake.payload.body, 'Three pages.');
+    assert.deepEqual(wake.payload.acceptanceCriteria, ['Three pages exist']);
+    assert.match(wake.detail, /^Task input revision 2 changed /);
+    assert.match(wake.detail, /answered on the row with answer_owner/);
+
+    assert.equal(harness.records('input_revision', cardId).at(-1).outcome, 'kept_running');
+    let duplicate = await harness.dispatcher.applyEvent(cardId, {
       taskId: 'T-1',
       rowKey: '1',
       title: 'Write the page',
       status: 'In progress',
       fields: harness.row('T-1'),
-    };
-    let again = await harness.dispatcher.applyEvent(cardId, task, event);
-    assert.match(again.note, /^Revision 2 acknowledged/);
+    }, {
+      kind: 'requirement_change',
+      key: `T-1:input:2:${card.metadata.tracker.fingerprint}`,
+      revision: 2,
+      fingerprint: card.metadata.tracker.fingerprint,
+      changed: ['acceptance', 'description'],
+    });
+    assert.match(duplicate.note, /^Revision 2 acknowledged/);
     assert.equal(harness.records('input_revision', cardId).length, 1, 'the revision is applied once');
-    assert.equal(harness.records('intake', cardId).filter(record => record.kind === 'requirement_change').length, 1);
+    let main = service.orchestration.checkpoints.get('main');
+    assert.deepEqual(main.decisions.filter(item => item.key === 'acceptance:T-1').map(item => [item.text, item.active]), [
+      ['The page exists', false],
+      ['Three pages exist', true],
+    ]);
 
-    // A late result of the stopped stage changes nothing: no hand-off, no return, nothing on the row.
-    await service.reconcileWorkflowRuntimeTasks({ boardId: harness.board.id }, new Map(executeRun.taskIds.map(taskId => [taskId, {
+    await harness.finish(cardId, 'Wrote one page.');
+    assert.equal(harness.sg.get(`workflowRuns/${executeRun.id}`).status, 'completed');
+    assert.equal(service.getCard(cardId).columnId, 'ready', 'the finished stage hands the card to the orchestrate column');
+    assert.notEqual(service.getCard(cardId).metadata.plan?.runId, executeRun.id, 'the result waits for the orchestrator decision');
+    await service.reconcileWorkflowEscalations({ boardId: harness.board.id });
+    let woken = harness.runOf(cardId);
+    assert.notEqual(woken.id, executeRun.id, 'the orchestrator starts at the stage boundary');
+    assert.equal(woken.routing.stage, 'orchestrate');
+    assert.equal(woken.inputRevision, 2);
+    let delivered = service.getCard(cardId).metadata.returns.find(item => item.kind === 'discovered');
+    assert.ok(delivered.consumedAt, 'the orchestrator run delivers the revision once; the wake is not repeated');
+  });
+
+  it('stops a running stage on the orchestrator decision and replans the card from the current revision', async () => {
+    harness = newHarnessWithPage();
+    let { service } = harness;
+    let cardId = 'tracker-t-1';
+    let executeRun = await startExecuteStage(service, cardId);
+
+    harness.editRow('T-1', { description: 'Two pages.' });
+    await harness.settle();
+    let liveRun = harness.runOf(cardId);
+    assert.equal(harness.sg.get(`workflowRuns/${liveRun.id}`).status, 'running');
+
+    let stop = await service.controlWorkItem({ cardId, action: 'stop', reason: 'The orchestrator replans on revision 2.' }, {});
+    assert.equal(stop.ok !== false, true, stop.reason);
+    assert.equal(harness.sg.get(`workflowRuns/${liveRun.id}`).status, 'stopped');
+
+    await service.reconcileWorkflowRuntimeTasks({ boardId: harness.board.id }, new Map(liveRun.taskIds.map(taskId => [taskId, {
       id: taskId,
       status: 'completed',
       completedAt: harness.clock.value,
       events: [{ text: 'Wrote one page.' }],
     }])));
-    card = service.getCard(cardId);
-    assert.equal(card.metadata.plan, undefined, 'no hand-off of the stale result');
-    assert.equal((card.metadata.returns ?? []).some(item => item.runId === executeRun.id), false, 'no return minted for the stale result');
-    assert.equal((await harness.poll()).finished.length, 0);
-    assert.equal(harness.row('T-1').status, 'In progress');
-    assert.equal(harness.runOf(cardId).id, replanRun.id);
+    let stale = service.getCard(cardId);
+    assert.notEqual(stale.metadata.plan?.runId, liveRun.id, 'no hand-off of the stale result');
 
-    await harness.finish(cardId, 'Plan: write three pages.');
-    harness.moveCard(cardId, 'done');
-    let closed = await harness.poll();
-    assert.deepEqual(closed.finished, [{ taskId: 'T-1', state: 'done' }]);
-    assert.equal(harness.row('T-1').status, 'Done');
-    assert.deepEqual(harness.records('delivery', cardId).map(record => record.revision), [2]);
-    let main = service.orchestration.checkpoints.get('main');
-    assert.equal(main.commitments.find(item => item.key === 'deliver:T-1').status, 'done');
-    assert.deepEqual(main.decisions.filter(item => item.key === 'acceptance:T-1').map(item => [item.text, item.active]), [
-      ['The page exists', false],
-      ['Three pages exist', true],
-    ]);
+    service.updateWorkflowBoard({ patch: { automation: { recovery: 'auto', returnWake: 'auto' } }, actor: 'test', reason: 'The orchestrator is woken by returns.' });
+    await service.reconcileWorkflowEscalations({ boardId: harness.board.id });
+    let replanRun = harness.runOf(cardId);
+    assert.notEqual(replanRun.id, liveRun.id);
+    assert.equal(replanRun.routing.stage, 'orchestrate');
+    assert.equal(replanRun.inputRevision, 2);
+  });
+
+  it('hands the orchestrator a brief naming both revisions when the drive boundary starts it', async () => {
+    harness = newHarnessWithPage();
+    let { service } = harness;
+    let cardId = 'tracker-t-1';
+    let executeRun = await startExecuteStage(service, cardId);
+    harness.editRow('T-1', { description: 'Two pages.', acceptance: 'Two pages exist' });
+    await harness.settle();
+    assert.equal(harness.runOf(cardId).id, executeRun.id, 'the stage of revision 1 keeps running');
+
+    service.updateWorkflowBoard({ patch: { automation: { recovery: 'auto', returnWake: 'auto' } }, actor: 'test', reason: 'The orchestrator is woken by returns.' });
+    let callsBefore = harness.pool.calls.length;
+    await service.reconcileWorkflowRuntimeTasks({ boardId: harness.board.id }, new Map(executeRun.taskIds.map(taskId => [taskId, {
+      id: taskId,
+      status: 'completed',
+      completedAt: harness.clock.value,
+      events: [{ text: 'Wrote one page.' }],
+    }])), { drive: true });
+
+    assert.equal(harness.sg.get(`workflowRuns/${executeRun.id}`).status, 'completed');
+    assert.equal(harness.pool.calls.length, callsBefore + 1, 'the drive boundary starts one orchestrator turn');
+    let brief = harness.pool.calls.at(-1).prompt;
+    assert.match(brief, /input revision 1; the task is now at revision 2/, 'the brief names the revision the stage worked on and the current one');
+    assert.match(brief, /Task input revision 2 changed/, 'the brief carries the revision wake');
+    assert.match(brief, /answer_owner/);
+  });
+
+  it('keeps the revision wake and the stale completion out of every prompt after the orchestrator brief', async () => {
+    harness = newHarnessWithPage();
+    let { service } = harness;
+    let cardId = 'tracker-t-1';
+    let executeRun = await startExecuteStage(service, cardId);
+    harness.editRow('T-1', { description: 'Two pages.', acceptance: 'Two pages exist' });
+    await harness.settle();
+
+    service.updateWorkflowBoard({ patch: { automation: { recovery: 'auto', returnWake: 'auto' } }, actor: 'test', reason: 'The orchestrator is woken by returns.' });
+    await service.reconcileWorkflowRuntimeTasks({ boardId: harness.board.id }, new Map(executeRun.taskIds.map(taskId => [taskId, {
+      id: taskId,
+      status: 'completed',
+      completedAt: harness.clock.value,
+      events: [{ text: 'Wrote one page.' }],
+    }])), { drive: true });
+    let orchestrateBrief = harness.pool.calls.at(-1).prompt;
+    assert.match(orchestrateBrief, /input revision 1; the task is now at revision 2/);
+
+    await harness.finish(cardId, 'Plan: write two pages.');
+    let callsBefore = harness.pool.calls.length;
+    await service.orchestrateWorkItem({ cardId, force: true });
+    assert.equal(harness.pool.calls.length, callsBefore + 1, 'the decided plan starts the next stage');
+    let executePrompt = harness.pool.calls.at(-1).prompt;
+    assert.equal(harness.runOf(cardId).routing.stage, 'execute');
+    assert.doesNotMatch(executePrompt, /Intermediate child returns/, 'the execute prompt carries no return block');
+    assert.doesNotMatch(executePrompt, /input revision 1; the task is now at revision 2/, 'the stale completion is not repeated');
+    assert.doesNotMatch(executePrompt, /Task input revision 2 changed/, 'the revision wake is not repeated');
+  });
+
+  it('writes the orchestrator answer to the row notification without changing the status or the claim', async () => {
+    harness = newHarnessWithPage();
+    let { service } = harness;
+    let cardId = 'tracker-t-1';
+    await startExecuteStage(service, cardId);
+
+    harness.editRow('T-1', { description: 'One page. Should it be in English?' });
+    await harness.settle();
+    let before = service.getCard(cardId);
+    let claimBefore = harness.row('T-1').claim;
+    assert.ok(claimBefore, 'the row is claimed by this worker');
+
+    let answer = service.answerOwner({ cardId, body: 'Yes, in English.' }, {});
+    assert.equal(answer.ok, true, answer.error ?? answer.reason);
+    await harness.poll();
+
+    let row = harness.row('T-1');
+    assert.equal(row.notification, 'Yes, in English.');
+    assert.equal(row.status, 'In progress');
+    assert.equal(row.claim, claimBefore);
+    let after = service.getCard(cardId);
+    assert.equal(after.columnId, before.columnId);
+    assert.equal(after.metadata.ownerAnswer.text, 'Yes, in English.');
   });
 
   it('keeps a closed result of an older revision off the row and replans the card when the edit settles', async () => {
@@ -180,7 +292,7 @@ describe('MAIN tracker intake and input revisions', () => {
     assert.equal(harness.row('T-2').status, 'In progress');
   });
 
-  it('reopens a card closed during an edit even while its run still ends, and fences that run', async () => {
+  it('reopens a card closed during an edit even while its run still ends, and tells the orchestrator which revision it worked on', async () => {
     harness = createTrackerHarness({
       rows: [
         {
@@ -198,8 +310,10 @@ describe('MAIN tracker intake and input revisions', () => {
     assert.equal(harness.service.getCard(cardId).columnId, 'ready');
     assert.equal(harness.row('T-7').status, 'In progress');
     await harness.finish(cardId, 'Plan: align it.');
-    assert.deepEqual(harness.records('runtime_reconcile', cardId).at(-1).fenced, { runRevision: 1, cardRevision: 2 });
-    assert.equal(harness.service.getCard(cardId).columnId, 'ready');
+    assert.equal(harness.records('runtime_reconcile', cardId).at(-1).fenced, undefined, 'the board does not fence the run');
+    assert.equal(harness.runOf(cardId).status, 'completed');
+    assert.ok(harness.service.getCard(cardId).metadata.returns.some(item => item.kind === 'discovered' && item.payload?.revision === 2), 'the orchestrator is woken with revision 2');
+    assert.equal(harness.service.getCard(cardId).columnId, 'ready', 'the orchestrator decides on the result first');
     assert.equal((await harness.poll()).finished.length, 0);
   });
 
@@ -353,7 +467,11 @@ describe('MAIN tracker intake and input revisions', () => {
     await harness.settle();
     document = service.getCard('tracker-t-11').metadata.resultDocument;
     assert.equal(document.documentId, second);
-    assert.equal(document.inputRevision, 2, 'the replanned revision takes the baseline of the new document');
+    assert.equal(harness.runOf('tracker-t-11').inputRevision, 1, 'the running stage keeps its revision until the orchestrator decides');
+    await harness.finish('tracker-t-11', 'Wrote the summary.');
+    let fenced = service.getCard('tracker-t-11');
+    assert.notEqual(harness.row('T-11').status, 'Done', 'the result of the older revision does not close the row');
+    assert.equal(fenced.metadata.returns.find(item => item.kind === 'discovered').consumedAt, undefined, 'the orchestrator wake stays queued');
   });
 
   it('reads a document id from a Docs link or a bare id and nothing else', () => {

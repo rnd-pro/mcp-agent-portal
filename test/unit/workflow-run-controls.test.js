@@ -265,7 +265,7 @@ describe('workflow run controls', () => {
     assert.equal(harness.service.getCard('p2').columnId, 'quality-audit');
   });
 
-  it('amends the scope of a tracker task through its row, fences the running stage and refuses a stale revision', async () => {
+  it('amends the scope of a tracker task through its row, holds the stale result for the orchestrator and refuses a stale revision', async () => {
     harness = createTrackerHarness({
       rows: [
         {
@@ -311,7 +311,8 @@ describe('workflow run controls', () => {
       let card = service.getCard(cardId);
       assert.equal(card.body, 'Two pages.');
       assert.equal(card.metadata.tracker.revision, 2);
-      assert.ok(executeRun.taskIds.every(taskId => poolCalls.some(call => call.name === 'finish_task' && call.arguments.task_id === taskId)), 'the stage of the old scope is stopped');
+      assert.equal(harness.sg.get(`workflowRuns/${executeRun.id}`).status, 'running', 'the running stage of the old scope is kept for the orchestrator');
+      assert.deepEqual(executeRun.taskIds.filter(taskId => poolCalls.some(call => call.name === 'finish_task' && call.arguments.task_id === taskId)), [], 'the board stops no task');
 
       // A late result of the old revision changes nothing.
       await service.reconcileWorkflowRuntimeTasks({ boardId: harness.board.id }, new Map(executeRun.taskIds.map(taskId => [taskId, {
@@ -320,7 +321,11 @@ describe('workflow run controls', () => {
         completedAt: harness.clock.value,
         events: [{ text: 'Wrote one page.\nWORKFLOW_RESULT: completed' }],
       }])));
-      assert.equal(service.getCard(cardId).metadata.plan, undefined, 'the stale result is fenced');
+      let held = service.getCard(cardId);
+      assert.notEqual(held.metadata.plan?.runId, executeRun.id, 'no hand-off of the stale result');
+      assert.equal(held.columnId, service.ensureBoard(held.boardId).columns.find(column => column.automation?.action === 'orchestrate').id, 'the orchestrator decides on the stale result');
+      let ended = held.metadata.returns.find(item => item.runId === executeRun.id);
+      assert.match(ended.detail, /input revision 1; the task is now at revision 2/, 'the return names both revisions');
 
       // A person edits the row after the preview: the amendment based on the older input is refused.
       harness.editRow('T-1', { acceptance: 'Two pages exist' });

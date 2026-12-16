@@ -103,6 +103,16 @@ The source uses the installation's [Google Workspace](google-workspace.md) sign-
 
 Alerts (finished tasks as `task_done`, failed tasks as `task_failed`, a card that needs a decision as `task_needs_decision`, claim conflicts, withdrawn claims) go through the portal's plugin alerts, so the configured notification plugins deliver them.
 
+## Input revisions
+
+- An edit of a task's input (title, description, acceptance or priority) is a new input revision: the card records it, and the row's notification gets a receipt for it.
+- A running stage keeps running; the board does not stop it and does not wake an agent that is running. The orchestrator is woken at the stage boundary: when the stage ends, the card goes to the orchestrate column with the undelivered revision, and the orchestrator starts before any further stage runs.
+- A run that ends while a revision is undelivered keeps its result and its plan. Its completion return names the run, the input revision it worked on and the current revision, so the orchestrator decides whether the result stands, needs rework, or is replanned. The board does not decide this.
+- In a close column the owner answer is folded into the finish message. When the card failed, the failure notice comes first and the answer follows in that same message. An answer given after the row finished does not reach it.
+- The orchestrator decides, when woken: answer the owner, let the work go on and fold the change in later, or stop a running stage with the `control` action (`stop`) of `workflow_board` and replan.
+- A question asked in the Input Context is answered with the `answer_owner` action of `workflow_board`. Its body replaces the receipt in the row's notification and stays there until a newer waiting note or the result replaces it; the status and the claim do not change.
+- A priority-only change updates the card and wakes nothing.
+
 ## Waiting for capacity and for completion
 
 - A card that Agent Pool cannot start yet (host CPU or memory, the host's agent limit, a concurrency limit, a provider 429 cooldown or a full resource group) stays queued with a `capacity` waiting reason; it gets no failed run, no recovery flag, and the tracker row stays in progress. The board starts it at the next admission pass (every reconcile tick, 60 s, and after every task event) once the host admits it; a cooldown waits until its window ends.
