@@ -1,0 +1,354 @@
+import { afterEach, beforeEach, describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+import { DEFAULT_WORKFLOW_BOARD_ID } from '../../src/iso/workflow-board.js';
+import { StateGraph } from '../../src/node/state-graph.js';
+import { createWorkflowBoardService } from '../../src/node/workflow-board-service.js';
+import { humanPrincipal } from '../../src/node/server/principal.js';
+import { CONTEXT_RETRY_LIMIT } from '../../src/node/workflow-orchestrator-return.js';
+
+// Every step outcome a worker, an auditor, a child card or a guard cannot settle returns to the project
+// orchestrator; only the orchestrator's own needs_human ask or the anti-loop cap reaches the owner.
+// Each case below reproduces a hold the pilot board produced.
+
+function routeRefusal(reason, message, { kind = 'context', transient = false } = {}) {
+  return {
+    isError: true,
+    content: [{ type: 'text', text: message }],
+    structuredContent: {
+      routing: {
+        refused: true,
+        kind,
+        reason,
+        message,
+        stage: 'execute',
+        ...(transient ? { transient: true } : {}),
+      },
+    },
+  };
+}
+
+function makePool() {
+  let pool = {
+    answer: null,
+    calls: [],
+    proxy: {
+      requestFromChild: async (server, _method, payload) => {
+        if (server !== 'agent-pool') return { content: [{ type: 'text', text: JSON.stringify({ ok: true, files: [] }) }] };
+        if (payload?.name !== 'delegate_task') return { content: [{ type: 'text', text: 'ok' }] };
+        pool.calls.push(payload.arguments);
+        let answer = typeof pool.answer === 'function' ? pool.answer(payload.arguments) : pool.answer;
+        if (answer) return answer;
+        let taskId = `${String(pool.calls.length).padStart(8, '0')}-0000-4000-8000-000000000000`;
+        return { content: [{ type: 'text', text: `Started task ${taskId}` }] };
+      },
+      chatWsServer: { taskChatMap: new Map() },
+    },
+  };
+  return pool;
+}
+
+describe('workflow board: every step outcome returns to the project orchestrator', () => {
+  let tmpDir;
+  let sg;
+  let clock;
+  let idSeq;
+  let pool;
+  let service;
+  let board;
+
+  beforeEach(() => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'workflow-orchestrator-return-'));
+    sg = new StateGraph({
+      snapshotPath: path.join(tmpDir, 'state.json'),
+      walPath: path.join(tmpDir, 'state.wal'),
+      chatsDir: path.join(tmpDir, 'chats'),
+    });
+    clock = 1_000;
+    idSeq = 0;
+    pool = makePool();
+    service = createWorkflowBoardService({
+      stateGraph: sg,
+      now: () => clock++,
+      makeId: prefix => `${prefix}-${++idSeq}`,
+      projectRoot: tmpDir,
+      proxyManager: pool.proxy,
+      defaultPrincipal: humanPrincipal({ transport: { channel: 'loopback' }, label: 'local-human' }),
+      probeReleaseTests: async () => ({ available: false }),
+    });
+    board = service.ensureBoard();
+    service.updateWorkflowBoard({ patch: { automation: { globalParallelLimit: 99, recovery: 'auto' } }, actor: 'test', reason: 'test' });
+    for (let columnId of ['ready', 'in-progress']) {
+      service.updateWorkflowColumn({ columnId, patch: { automation: { parallelLimit: 99 } }, actor: 'test', reason: 'test' });
+    }
+  });
+
+  afterEach(async () => {
+    await sg.flushChatWrites();
+    sg.flush();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  function card(id, overrides = {}) {
+    return service.createOrUpdateCard({
+      id,
+      title: `Card ${id}`,
+      body: 'Work item.',
+      columnId: 'in-progress',
+      projectId: 'pilot',
+      owner: 'orchestrator',
+      provider: 'claude',
+      model: 'claude-sonnet-5-5',
+      acceptanceCriteria: ['Done'],
+      actor: 'test',
+      ...overrides,
+    }).card;
+  }
+
+  function seed(id, patch) {
+    let current = service.getCard(id);
+    sg.commit([{
+      op: 'set',
+      path: `workflowCards/${id}`,
+      value: {
+        ...current,
+        ...patch,
+        metadata: {
+          ...current.metadata,
+          ...patch.metadata,
+        },
+        version: current.version + 1,
+      },
+    }], 'test:seed');
+    return service.getCard(id);
+  }
+
+  function ownerNotifications(id) {
+    return Object.values(sg.get('workflowTransitions') ?? {})
+      .filter(event => event.cardId === id && event.sideEffects?.some(effect => effect.channel === 'human_escalated'));
+  }
+
+  function runsOf(id) {
+    return Object.values(sg.get('workflowRuns') ?? {}).filter(run => run.cardId === id);
+  }
+
+  it('(a) a route Agent Pool refused for selected_skill_missing returns to the orchestrator, bounded by the cap', async () => {
+    service.updateWorkflowBoard({ patch: { automation: { orchestratorReturnCap: 2 } }, actor: 'test', reason: 'test' });
+    card('skill');
+    pool.answer = routeRefusal('selected_skill_missing', 'The orchestrator selected skill "missing-skill", which is not in Team Memory.');
+    await service.orchestrateWorkItem({ cardId: 'skill', mode: 'manual', force: true });
+
+    let returned = service.getCard('skill');
+    assert.equal(returned.columnId, 'ready', 'the card is back with the orchestrator, not in the decision lane');
+    assert.equal(returned.metadata.escalation.kind, 'rework');
+    assert.match(returned.metadata.escalation.lastEscalation.detail, /selected_skill_missing/);
+    assert.match(returned.metadata.escalation.lastEscalation.detail, /1 of 2 returns/);
+    assert.equal(ownerNotifications('skill').length, 0, 'the owner is not asked');
+
+    pool.answer = null;
+    let woke = await service.reconcileWorkflowEscalations({ boardId: board.id });
+    assert.ok(woke.reengaged.some(item => item.cardId === 'skill' && item.ok), 'the orchestrator is woken to decide');
+    clock += 60 * 60 * 1000;
+    await service.drainWorkflowQueue(board.id, {});
+    assert.equal(pool.calls.at(-1).stage, 'orchestrate', 'the orchestrator turn runs');
+
+    // The same refusal keeps coming back: past the cap the board asks the owner once and stops waking.
+    for (let refusal = 2; refusal <= 3; refusal += 1) {
+      seed('skill', { columnId: 'in-progress', lifecycle: 'idle', metadata: { escalation: undefined } });
+      for (let run of runsOf('skill')) sg.commit([{ op: 'set', path: `workflowRuns/${run.id}`, value: { ...run, status: 'completed' } }], 'test');
+      sg.commit([{ op: 'delete', path: 'workflowLeases/skill' }], 'test');
+      pool.answer = routeRefusal('selected_skill_missing', 'Still not in Team Memory.');
+      await service.orchestrateWorkItem({ cardId: 'skill', mode: 'manual', force: true });
+    }
+    let escalated = service.getCard('skill');
+    assert.equal(escalated.columnId, 'needs-decision');
+    assert.equal(escalated.metadata.ownerEscalation.cause, 'route_refused');
+    assert.equal(ownerNotifications('skill').length, 1, 'one consolidated owner escalation');
+    let callsBefore = pool.calls.length;
+    let after = await service.reconcileWorkflowEscalations({ boardId: board.id });
+    assert.equal(after.reengaged.length, 0, 'the orchestrator is not woken again');
+    assert.equal(pool.calls.length, callsBefore);
+  });
+
+  it('(b) a transient Drive failure of the mandatory context is retried; a lasting one returns to the orchestrator', async () => {
+    card('drive');
+    service.enqueueWorkItem(service.ensureBoard(board.id), service.getCard('drive'), {});
+    pool.answer = routeRefusal('mandatory_context_unavailable', 'Google Drive export failed with HTTP 500.', { transient: true });
+    for (let attempt = 1; attempt <= CONTEXT_RETRY_LIMIT; attempt += 1) {
+      clock += 60 * 60 * 1000;
+      let drain = await service.drainWorkflowQueue(board.id, {});
+      assert.equal(drain.rolledBack.length, 1, `attempt ${attempt} waits in the queue`);
+      assert.equal(drain.rolledBack[0].refusal.reason, 'context_unavailable');
+    }
+    let waiting = service.getCard('drive');
+    assert.equal(waiting.columnId, 'in-progress');
+    assert.equal(waiting.lifecycle, 'queued');
+    assert.deepEqual(runsOf('drive'), [], 'a retried context failure is not a failed run');
+    assert.equal(service.getWorkflowCardDetail({ cardId: 'drive' }).card.waiting.waitClass, 'context');
+
+    clock += 60 * 60 * 1000;
+    await service.drainWorkflowQueue(board.id, {});
+    let returned = service.getCard('drive');
+    assert.equal(returned.columnId, 'ready', 'the retries ran out: the orchestrator decides');
+    assert.equal(returned.metadata.orchestratorReturns.cause, 'route_refused');
+    assert.match(returned.metadata.escalation.lastEscalation.detail, /mandatory_context_unavailable/);
+
+    card('drive-lasting');
+    pool.answer = routeRefusal('mandatory_context_unavailable', 'The Team Memory document does not exist.');
+    await service.orchestrateWorkItem({ cardId: 'drive-lasting', mode: 'manual', force: true });
+    assert.equal(service.getCard('drive-lasting').columnId, 'ready', 'a lasting context failure returns at once');
+  });
+
+  it('(c) audit FAIL keeps returning past the former rework limit of 3 and ends at the cap in one owner escalation', async () => {
+    service.updateWorkflowBoard({ mode: 'autonomous' }, { gatedBy: 'board.control' });
+    function plantFailedAudit(id, reworkCycles) {
+      card(id);
+      seed(id, { columnId: 'quality-audit', lifecycle: 'idle', metadata: { reworkCycles } });
+      sg.commit([{ op: 'set', path: `workflowRuns/run-${id}`, value: {
+        schema: 'workflow-run/v1', id: `run-${id}`, boardId: DEFAULT_WORKFLOW_BOARD_ID, cardId: id,
+        status: 'completed', taskIds: [`task-${id}`], startedAt: 900, updatedAt: 1500, completedAt: 1500,
+      } }], 'test');
+      return new Map([[`task-${id}`, { id: `task-${id}`, status: 'completed', completedAt: 1500, events: [{ text: 'Criterion 2 unmet.\nCOMPLETION_PROOF: FAIL' }] }]]);
+    }
+
+    await service.reconcileWorkflowRuntimeTasks({ boardId: board.id }, plantFailedAudit('fail-4', 3), { drive: true });
+    let fourth = service.getCard('fail-4');
+    assert.equal(fourth.metadata.escalation.kind, 'rework');
+    assert.doesNotMatch(fourth.metadata.escalation.lastEscalation.detail, /used up|exhausted/i);
+    assert.notEqual(fourth.columnId, 'needs-decision');
+
+    await service.reconcileWorkflowRuntimeTasks({ boardId: board.id }, plantFailedAudit('fail-cap', 8), { drive: true });
+    let capped = service.getCard('fail-cap');
+    assert.equal(capped.columnId, 'needs-decision', 'past the cap of 8 the owner decides');
+    assert.equal(capped.metadata.ownerEscalation.cause, 'audit_rework');
+    assert.equal(ownerNotifications('fail-cap').length, 1);
+    let woke = await service.reconcileWorkflowEscalations({ boardId: board.id });
+    assert.equal(woke.reengaged.some(item => item.cardId === 'fail-cap'), false, 'no endless orchestrator wake');
+  });
+
+  it('(d) a blocked commit-decision turn (a failed commit check) returns to the orchestrator instead of waiting for a person', async () => {
+    card('commit');
+    seed('commit', {
+      columnId: 'quality-audit',
+      lifecycle: 'idle',
+      metadata: {
+        commitDecisionPending: { runId: 'run-audit', at: 900, owner: 'orchestrator' },
+        escalation: {
+          schema: 'workflow-escalation-state/v1',
+          kind: 'needs_decision',
+          detail: 'commit_card refused: the commit check found a forbidden path',
+          attemptCount: 0,
+          nextAttemptAt: 0,
+          lastEscalation: { kind: 'needs_decision', detail: 'commit_card refused: the commit check found a forbidden path' },
+        },
+      },
+    });
+    let woke = await service.reconcileWorkflowEscalations({ boardId: board.id });
+    assert.ok(woke.reengaged.some(item => item.cardId === 'commit'), 'the orchestrator is woken to decide the commit failure');
+    assert.equal(service.getCard('commit').columnId, 'ready', 'the card is back in the orchestrate stage');
+    assert.equal(service.getCard('commit').metadata.commitDecisionPending.runId, 'run-audit', 'the commit wait is kept');
+    assert.equal(ownerNotifications('commit').length, 0);
+  });
+
+  it('(e) a child slice blocked on a failed sibling returns to the orchestrator, whose turn runs despite the open edge', async () => {
+    card('parent', { columnId: 'done' });
+    card('slice-a', { parentCardId: 'parent' });
+    sg.commit([{ op: 'set', path: 'workflowRuns/run-slice-a', value: {
+      schema: 'workflow-run/v1', id: 'run-slice-a', boardId: DEFAULT_WORKFLOW_BOARD_ID, cardId: 'slice-a',
+      status: 'failed', taskIds: ['task-slice-a'], startedAt: 900, updatedAt: 950, completedAt: 950,
+    } }], 'test');
+    card('slice-b', { columnId: 'ready', parentCardId: 'parent', dependsOn: ['slice-a'] });
+    assert.equal(service.getCard('slice-b').lifecycle, 'blocked');
+
+    service.releaseDependencies(board.id);
+    let returned = service.getCard('slice-b');
+    assert.notEqual(returned.lifecycle, 'blocked');
+    assert.equal(returned.metadata.orchestratorReturns.cause, 'dependency_blocked');
+    assert.ok(returned.metadata.dependencyDecision);
+    assert.equal(ownerNotifications('slice-b').length, 0);
+
+    let woke = await service.reconcileWorkflowEscalations({ boardId: board.id });
+    assert.ok(woke.reengaged.some(item => item.cardId === 'slice-b' && item.ok), 'the orchestrator is woken for the slice');
+    clock += 60 * 60 * 1000;
+    let drain = await service.drainWorkflowQueue(board.id, {});
+    assert.ok(drain.admitted.some(item => item.cardId === 'slice-b'), 'its orchestrator turn is admitted despite the open edge');
+    assert.equal(pool.calls.at(-1).stage, 'orchestrate');
+  });
+
+  it('a worker needs_human block returns to the orchestrator; the orchestrator\'s own ask still reaches the owner', async () => {
+    service.updateWorkflowBoard({ mode: 'autonomous' }, { gatedBy: 'board.control' });
+    let tasks = new Map();
+    for (let [id, stage, columnId] of [['worker-ask', 'execute', 'in-progress'], ['orchestrator-ask', 'orchestrate', 'ready']]) {
+      card(id, { columnId });
+      seed(id, { lifecycle: 'running' });
+      let chat = sg.createChat({ name: id });
+      let text = stage === 'execute'
+        ? 'Stuck.\nESCALATION_KIND: needs_human\nESCALATION_DETAIL: Which API version?\nWORKFLOW_RESULT: blocked'
+        : 'Owner choice needed.\nESCALATION_DETAIL: Ship to which market first?\nWORKFLOW_RESULT: needs_human';
+      sg.appendChatMessage(chat.id, { role: 'agent', taskId: `task-${id}`, text });
+      sg.commit([{ op: 'set', path: `workflowRuns/run-${id}`, value: {
+        schema: 'workflow-run/v1', id: `run-${id}`, boardId: DEFAULT_WORKFLOW_BOARD_ID, cardId: id,
+        status: 'running', taskIds: [`task-${id}`], chatId: chat.id, startedAt: 900, updatedAt: 950,
+        roleRouting: { stage },
+      } }], 'test');
+      tasks.set(`task-${id}`, { id: `task-${id}`, status: stage === 'execute' ? 'failed' : 'completed', completedAt: 1500 });
+    }
+    await service.reconcileWorkflowRuntimeTasks({ boardId: board.id }, tasks, { drive: true });
+
+    let worker = service.getCard('worker-ask');
+    assert.notEqual(worker.columnId, 'needs-decision', 'a worker never parks its card');
+    assert.notEqual(worker.metadata.escalation.kind, 'needs_human');
+    let orchestrator = service.getCard('orchestrator-ask');
+    assert.equal(orchestrator.columnId, 'needs-decision', 'the orchestrator\'s explicit ask parks for the owner');
+    assert.equal(orchestrator.metadata.escalation.kind, 'needs_human');
+  });
+
+  it('after a restart, cards the board held in the decision lane return to the orchestrator; owner-owned parks stay', async () => {
+    let lane = 'needs-decision';
+    function park(id, { mode = 'auto', metadata = {} } = {}) {
+      card(id, { columnId: 'ready' });
+      seed(id, {
+        columnId: lane,
+        lifecycle: 'idle',
+        metadata: {
+          escalation: {
+            schema: 'workflow-escalation-state/v1',
+            kind: metadata.escalationKind ?? 'needs_decision',
+            detail: `held ${id}`,
+            attemptCount: 0,
+            nextAttemptAt: 0,
+            lastRunId: metadata.lastRunId ?? null,
+            lastEscalation: { kind: metadata.escalationKind ?? 'needs_decision', detail: `held ${id}` },
+          },
+          ...(metadata.ownerEscalation ? { ownerEscalation: metadata.ownerEscalation } : {}),
+        },
+      });
+      sg.commit([{ op: 'set', path: `workflowTransitions/park-${id}`, value: {
+        id: `park-${id}`, eventType: 'transition', boardId: DEFAULT_WORKFLOW_BOARD_ID, cardId: id,
+        fromColumnId: 'in-progress', toColumnId: lane, actor: mode === 'auto' ? 'workflow-daemon' : 'local-human',
+        mode, reason: `Agent Pool refused the execute route of ${id} (context selected_skill_missing)`, status: 'accepted',
+        createdAt: clock++,
+      } }], 'test');
+    }
+    sg.commit([{ op: 'set', path: 'workflowRuns/run-ask', value: {
+      schema: 'workflow-run/v1', id: 'run-ask', boardId: DEFAULT_WORKFLOW_BOARD_ID, cardId: 'asked',
+      status: 'completed', taskIds: [], startedAt: 900, updatedAt: 950, roleRouting: { stage: 'orchestrate' },
+    } }], 'test');
+    park('held');
+    park('moved-by-person', { mode: 'manual' });
+    park('owner-escalated', { metadata: { ownerEscalation: { cause: 'return_cap' } } });
+    park('asked', { metadata: { escalationKind: 'needs_human', lastRunId: 'run-ask' } });
+
+    let pass = await service.reconcileWorkflowEscalations({ boardId: board.id });
+    let held = service.getCard('held');
+    assert.equal(held.columnId, 'ready', 'a board-made hold goes back to the orchestrator');
+    assert.equal(held.metadata.orchestratorReturns.cause, 'board_hold');
+    assert.ok(pass.reengaged.some(item => item.cardId === 'held' && item.ok), 'and the orchestrator is woken in the same pass');
+    for (let id of ['moved-by-person', 'owner-escalated', 'asked']) {
+      assert.equal(service.getCard(id).columnId, lane, `${id} stays with the owner`);
+    }
+  });
+});

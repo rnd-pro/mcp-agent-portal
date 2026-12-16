@@ -877,7 +877,7 @@ describe('release tail delivers the result document', () => {
     assert.equal(card.metadata.resultDelivery.revision, '4');
   });
 
-  it('parks the card with the reason when the identity may not write the document', async () => {
+  it('returns the card to the orchestrator with the reason when the identity may not write the document', async () => {
     createService();
     plantAuditedCard('refused', '3');
     doc.failWrite = refusal('permission_denied', 'update_doc: The caller does not have permission');
@@ -885,23 +885,24 @@ describe('release tail delivers the result document', () => {
     await drive('refused');
 
     let card = service.getCard('refused');
-    assert.notEqual(card.columnId, 'done');
-    assert.equal(card.metadata.escalation.kind, 'needs_decision');
+    assert.equal(card.columnId, 'ready');
+    assert.equal(card.metadata.escalation.kind, 'rework');
+    assert.equal(card.metadata.orchestratorReturns.cause, 'result_delivery');
     assert.match(card.metadata.escalation.lastEscalation.detail, /may not write the document/);
     assert.equal(card.metadata.resultDelivery.status, 'failed');
     assert.equal(card.metadata.resultDelivery.reason, 'permission_denied');
     assert.equal(doc.writes.length, 0);
   });
 
-  it('parks the card for a decision when the document changed since the work started', async () => {
+  it('returns the card to the orchestrator when the document changed since the work started', async () => {
     createService();
     plantAuditedCard('changed', '2');
 
     await drive('changed');
 
     let card = service.getCard('changed');
-    assert.notEqual(card.columnId, 'done');
-    assert.equal(card.metadata.escalation.kind, 'needs_decision');
+    assert.equal(card.columnId, 'ready');
+    assert.equal(card.metadata.escalation.kind, 'rework');
     assert.match(card.metadata.escalation.lastEscalation.detail, /changed since the work started/);
     assert.equal(card.metadata.resultDelivery.status, 'conflict');
     assert.equal(card.metadata.resultDocument.baseRevision, null);

@@ -6,7 +6,8 @@
 /**
  * @typedef {object} AdmissionRefusal
  * @property {string} reason cooldown | concurrency | host_memory | host_cpu | host_processes | group_capacity |
- *   orchestrator_busy (the project orchestrator session is in another turn)
+ *   orchestrator_busy (the project orchestrator session is in another turn) |
+ *   context_unavailable (the mandatory context failed transiently, e.g. a Google Drive 5xx; the card retries)
  *   (provider_disabled is terminal and never classified as a refusal to wait on)
  * @property {string} message
  * @property {number|null} until epoch ms when a known window ends (cooldown)
@@ -42,6 +43,7 @@ let textRules = [
 ];
 
 let scopedReasons = [
+  'context_unavailable',
   'group_capacity',
   'cooldown',
   'orchestrator_busy',

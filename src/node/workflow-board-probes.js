@@ -77,22 +77,20 @@ export function probeReleaseGate(cwd) {
 // Documentation/prose paths whose change cannot affect the unit suite.
 const DOC_PATH_PATTERN = /\.(md|markdown|mdx|txt|rst|adoc)$/i;
 
-// Does a card's changeset include anything the unit suite could verify? The unit-test release gate is
-// only meaningful for code; a docs/prose-only change (e.g. a new `docs/*.md`) has nothing for the suite
-// to catch, so running the full, load-sensitive suite would only risk a FALSE hold under the live
-// board's CPU contention. Conservative/fail-safe: an unreadable or non-doc changeset keeps the gate. The
-// clean-diff + hygiene floor still gate every change regardless.
+// Does a card's changeset include anything the unit suite could verify? The release test run is only
+// meaningful for code; a docs/prose-only change (e.g. a new `docs/*.md`) has nothing for the suite to
+// catch, so running the full, load-sensitive suite would only cost host capacity. An unreadable or
+// non-doc changeset runs the suite.
 export function changesetTouchesCode(cwd) {
   let probe = probeReleaseGate(cwd);
   if (!probe.available || !probe.changedPaths.length) return true;
   return !probe.changedPaths.every(p => DOC_PATH_PATTERN.test(p) || p.startsWith('docs/'));
 }
 
-// Real test verification for the release gate (proof-contract: ship only what passes). The audit run's
-// self-reported PASS marker is NOT trusted on its own — the project's unit suite is actually run against
-// the (still uncommitted) work before it advances to the commit stage. Fail-closed: a failing or
-// timed-out run blocks the advance. A project with no unit-test script is "nothing to verify"
-// (available:false), so it is not blocked. Async + non-blocking (execFile, never execFileSync) so the
+// Release test evidence. The audit run's self-reported PASS marker is not the only signal: the project's
+// unit suite runs against the (still uncommitted) work, and its result is recorded for the orchestrator's
+// commit decision. Tests inform and advise; they never block a transition. A project with no unit-test
+// script is "nothing to verify" (available:false). Async + non-blocking (execFile, never execFileSync) so the
 // reconcile awaits the child without freezing the event loop or the ownership heartbeat.
 export async function probeReleaseTests(cwd) {
   let dir = textOrNull(cwd);
@@ -157,7 +155,7 @@ export async function probeReleaseTests(cwd) {
         let m = line.match(/^\s*not ok \d+\s*-\s*(.+?)\s*$/);
         if (m) failingNames.push(m[1]);
       }
-      // Fail-closed: a non-zero exit (incl. timeout) OR a parsed failing-count > 0 fails the gate.
+      // A non-zero exit (incl. timeout) OR a parsed failing-count > 0 is a failed run.
       let passed = !err && (failing === null || failing === 0);
       done({
         available: true,

@@ -12,24 +12,18 @@ export function isDeterministicStage(stage) {
 }
 
 /**
- * The routing arguments of a stage run, for Agent Pool `delegate_task`. A card that came back for rework
- * escalates one tier with the rework as its recorded reason (the policy stops step escalation at maxTier).
+ * The routing arguments of a stage run, for Agent Pool `delegate_task`. A rework run keeps the tier its
+ * stage and complexity select: the project orchestrator decides when a stronger model is consulted, so the
+ * board never raises a worker tier on its own.
  *
  * @param {object} card workflow card
  * @param {string} stage the column action of the run (orchestrate, execute, audit, publish, scope)
- * @returns {{stage: string, complexity?: string, escalation?: {steps: number, reason: string}, model_authorization?: {approvedBy: string, reason: string}}}
+ * @returns {{stage: string, complexity?: string, model_authorization?: {approvedBy: string, reason: string}}}
  */
 export function workItemRoutingArgs(card, stage) {
-  let reworkCycles = Number(card?.metadata?.reworkCycles ?? 0);
   return {
     stage,
     ...(card?.complexity ? { complexity: card.complexity } : {}),
-    ...(reworkCycles > 0 ? {
-      escalation: {
-        steps: 1,
-        reason: `rework cycle ${reworkCycles} after a failed audit or release gate`,
-      },
-    } : {}),
     ...(card?.modelAuthorization ? { model_authorization: card.modelAuthorization } : {}),
   };
 }

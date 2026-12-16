@@ -380,11 +380,11 @@ describe('workflow admission scheduler (WS-B1)', () => {
     assert.notEqual(after.columnId, 'ideas', 'the card flowed out of the intake column instead of freezing');
   });
 
-  it('rework backstop: past the hard ceiling the board parks an exhausted rework card in the decision lane', async () => {
+  it('rework backstop: past the orchestrator return cap the board raises one owner escalation', async () => {
     let ledger = makeLedgerProxy({ groupLimits: { impl: 5 } });
     let service = makeService(ledger.proxy);
     relaxBoardPreChecks(service);
-    service.updateWorkflowBoard({ patch: { automation: { recovery: 'auto' } }, actor: 'test', reason: 'enable recovery' });
+    service.updateWorkflowBoard({ patch: { automation: { recovery: 'auto', orchestratorReturnCap: 4 } }, actor: 'test', reason: 'enable recovery' });
     let board = service.ensureBoard();
 
     let card = makeReadyCard(service, { title: 'rework-exhausted', resourceGroup: 'impl' });
@@ -394,9 +394,9 @@ describe('workflow admission scheduler (WS-B1)', () => {
       attemptCount: 0, nextAttemptAt: null,
       lastEscalation: { kind: 'rework', detail: 'needs rework' },
     };
-    // reworkCycles past the hard ceiling (> DEFAULT_AUDIT_REWORK_LIMIT + 1): the orchestrator has had
-    // its rework chances and the loop must not hang — the board parks it for a human, the documented
-    // extreme. needs_audit is cleared and the card leaves the pending-change column (frees file scope).
+    // reworkCycles past the configured cap: the orchestrator has had its returns and the loop must not hang.
+    // The board raises one owner escalation; needs_audit is cleared and the card leaves the pending-change
+    // column (frees file scope).
     sg.commit([{ op: 'set', path: `workflowCards/${card.id}`, value: {
       ...base, columnId: 'ready', recoveryFlags: ['needs_audit'],
       metadata: { ...base.metadata, escalation, reworkCycles: 5 },
@@ -406,10 +406,12 @@ describe('workflow admission scheduler (WS-B1)', () => {
     assert.equal(result.ok, true);
 
     let parked = service.getCard(card.id);
-    assert.equal(parked.columnId, 'needs-decision', 'an exhausted rework card is parked in the decision lane');
-    assert.equal(parked.metadata.escalation.kind, 'needs_decision', 'parked as a needs_decision a human can act on');
-    assert.ok((result.terminated || []).some(t => t.cardId === card.id && t.kind === 'needs_decision'), 'reported as parked');
+    assert.equal(parked.columnId, 'needs-decision', 'the owner escalation waits in the decision lane');
+    assert.equal(parked.metadata.ownerEscalation.cause, 'return_cap');
+    assert.ok((result.terminated || []).some(t => t.cardId === card.id && t.kind === 'owner_escalation'), 'reported as the owner escalation');
     assert.equal((parked.recoveryFlags || []).includes('needs_audit'), false, 'needs_audit cleared on park');
+    assert.ok(Object.values(sg.get('workflowTransitions')).some(event => event.cardId === card.id
+      && event.sideEffects?.some(effect => effect.channel === 'human_escalated')), 'the owner is notified once');
   });
 
   // F-SCH-1 regression: an idempotent existing ACTIVE run (orchestrateWorkItem returns
@@ -1168,7 +1170,6 @@ describe('workflow runtime reconcile auto-advance + on_enter drive', () => {
     assert.equal(card.metadata?.escalation, undefined, 'the release tail must not invent a no-verdict audit escalation');
     assert.equal(card.recoveryFlags.includes('needs_audit'), false, 'no false audit flag is added from a non-audit run');
     assert.equal(result.releaseTail.advanced.some(item => item.cardId === cardId), false, 'non-audit evidence does not advance');
-    assert.equal(result.releaseTail.reworked.some(item => item.cardId === cardId), false, 'non-audit evidence does not rework');
   });
 
   it('autonomous scope: a backlog card with acceptance but no owner gets an owner and self-advances', async () => {
@@ -1280,22 +1281,24 @@ describe('workflow runtime reconcile auto-advance + on_enter drive', () => {
     assert.ok(result.releaseTail.closed.includes(cardId));
   });
 
-  it('release gate: a PASS verdict still runs the unit suite — a failing run holds the card, never ships', async () => {
+  it('release tests advise: a PASS verdict with a failing unit suite still advances and records the failure', async () => {
     service.updateWorkflowBoard({ mode: 'autonomous' }, { gatedBy: 'board.control' });
     let cardId = plantAuditedCard('aud-testfail');
-    releaseTestVerdict = { available: true, passed: false, failing: 1, reason: 'unit tests failed (1 failing)' };
+    releaseTestVerdict = { available: true, passed: false, failing: 1, failingNames: ['flaky suite'], reason: 'unit tests failed (1 failing)' };
 
     let result = await service.reconcileWorkflowRuntimeTasks(
       { boardId: DEFAULT_WORKFLOW_BOARD_ID }, verdictTasks(cardId, 'Audit complete.\nCOMPLETION_PROOF: PASS'), { drive: true },
     );
 
     let card = service.getCard(cardId);
-    assert.equal(card.columnId, 'quality-audit', 'failing unit tests hold the card despite a self-reported PASS');
-    assert.equal(card.recoveryFlags.includes('needs_audit'), true, 'it is held for rework');
-    assert.equal(card.metadata.escalation?.kind, 'rework', 'the failing release gate is actionable, not a silent hold');
-    assert.match(card.metadata.escalation.lastEscalation.detail, /Release test gate failed/, 'the rework reason names the release gate');
-    assert.equal(result.releaseTail.advanced.some(i => i.cardId === cardId), false, 'broken work never advances to commit');
-    assert.ok(result.releaseTail.reworked.some(i => i.cardId === cardId), 'the release tail reports the rework');
+    assert.equal(card.columnId, 'done', 'failing unit tests never block the transition');
+    assert.equal(card.metadata.escalation, undefined, 'no rework is raised by the test result');
+    let audit = sg.get(`workflowChecks/${cardId}`)?.checks?.audit;
+    assert.equal(checkPassed(audit), true);
+    assert.equal(audit.releaseTests.advisory, true, 'the failure is recorded as advice');
+    assert.match(audit.releaseTests.reason, /unit tests failed/);
+    assert.equal(card.metadata.releaseTests.failing, 1, 'the card carries the advice for the commit decision');
+    assert.ok(result.releaseTail.closed.includes(cardId));
   });
 
   it('release gate: a PASS verdict with a green unit suite closes the card as delivered', async () => {
@@ -1366,7 +1369,7 @@ describe('workflow runtime reconcile auto-advance + on_enter drive', () => {
     assert.ok(result.releaseTail.closed.includes(cardId));
   });
 
-  it('release gate: an UNDECLARED failing test (a real regression riding along) HOLDS, does not advance', async () => {
+  it('release tests advise: an UNDECLARED failing test is not ledgered as expected-red but never holds the card', async () => {
     let cardId = plantExpectedRed('aud-unexpected-red', {
       declared: ['downstream slice'],
       failingNames: ['downstream slice A regenerates', 'auth login flow'], // second is a real regression
@@ -1378,12 +1381,13 @@ describe('workflow runtime reconcile auto-advance + on_enter drive', () => {
       { drive: true },
     );
 
-    let held = service.getCard(cardId);
-    assert.equal(held.columnId, 'quality-audit', 'a red outside the declared set is not waved through');
-    assert.equal(held.recoveryFlags.includes('needs_audit'), true);
+    let advanced = service.getCard(cardId);
+    assert.notEqual(advanced.columnId, 'quality-audit', 'a test result never blocks the transition');
+    let audit = sg.get(`workflowChecks/${cardId}`)?.checks?.audit;
+    assert.equal(audit.releaseTests.advisory, true, 'a red outside the declared set is recorded as advice, not as expected-red');
   });
 
-  it('release gate: an un-enumerable red (timeout) is never accepted as expected-red', async () => {
+  it('release tests advise: an un-enumerable red (timeout) is never accepted as expected-red', async () => {
     let cardId = plantExpectedRed('aud-timeout-red', {
       declared: ['downstream slice'],
       failingNames: [],
@@ -1396,7 +1400,9 @@ describe('workflow runtime reconcile auto-advance + on_enter drive', () => {
       { drive: true },
     );
 
-    assert.equal(service.getCard(cardId).columnId, 'quality-audit', 'a timed-out suite is un-scopeable and holds');
+    assert.notEqual(service.getCard(cardId).columnId, 'quality-audit', 'a timed-out suite never blocks the transition');
+    let audit = sg.get(`workflowChecks/${cardId}`)?.checks?.audit;
+    assert.equal(audit.releaseTests.advisory, true, 'a timed-out suite is un-scopeable: advice, not expected-red');
   });
 
   it('release gate: a daemon self-sign cannot ledger expected-red (only an independent auditor may)', async () => {
@@ -1532,7 +1538,7 @@ describe('workflow runtime reconcile auto-advance + on_enter drive', () => {
     assert.equal(card.metadata.escalation?.kind, 'rework', 'a pre-flagged needs_audit card still gets a rework escalation raised');
   });
 
-  it('return-loop backstop: past the rework limit a verdict-less audit still returns to the orchestrator (the board never fabricates a human ask)', async () => {
+  it('return-loop: below the return cap a verdict-less audit returns to the orchestrator with its count (no business rework limit)', async () => {
     service.updateWorkflowBoard({ mode: 'autonomous' }, { gatedBy: 'board.control' });
     let cardId = plantAuditedCard('aud-backstop');
     let seeded = service.getCard(cardId);
@@ -1544,7 +1550,9 @@ describe('workflow runtime reconcile auto-advance + on_enter drive', () => {
     assert.equal(card.metadata.escalation.kind, 'rework', 'past the limit it still returns to the orchestrator as rework — asking a human is the orchestrator\'s decision, not the board\'s');
     assert.notEqual(card.columnId, 'needs-decision', 'the board never parks it for a human itself');
     assert.deepEqual(card.metadata.escalation.lastEscalation.options, [], 'no board-fabricated retry/reject options');
-    assert.match(card.metadata.escalation.lastEscalation.detail, /exhausted/i, 'the detail directs the orchestrator to terminate (reject or ask a human)');
+    assert.doesNotMatch(card.metadata.escalation.lastEscalation.detail, /exhausted|used up/i, 'no hardcoded rework limit');
+    assert.match(card.metadata.escalation.lastEscalation.detail, /4 of 8 returns before an owner escalation/, 'the detail names the count against the cap');
+    assert.equal(card.metadata.reworkCycles, 4);
   });
 
   it('reject decision: a run that ends WORKFLOW_RESULT: rejected retires the card to the reject terminal', async () => {

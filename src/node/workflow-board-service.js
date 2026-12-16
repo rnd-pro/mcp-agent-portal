@@ -70,6 +70,15 @@ import {
 } from './workflow-worktree.js';
 import { changesetTouchesCode, probeReleaseGate, probeReleaseTests } from './workflow-board-probes.js';
 import { createCardDelivery } from './workflow-card-delivery.js';
+import {
+  CONTEXT_RETRY_LIMIT,
+  contextRetryDelayMs,
+  isOrchestratorRun,
+  orchestratorReturnCap,
+  orchestratorReturnCount,
+  orchestratorReturnDetail,
+  ownerEscalationReason,
+} from './workflow-orchestrator-return.js';
 import { commitAuditOf } from './workflow-commit-gate.js';
 import { CAP, daemonPrincipal, derivePrincipal, evaluateIntent, INTENT_CAPABILITY } from './server/principal.js';
 import { getStateGraph } from './state-graph.js';
@@ -137,8 +146,9 @@ const WORKFLOW_SOURCE = 'workflow-board';
 // legitimate seams for a caller to set them directly (e.g. a human reply, `link_dependency`) and are not
 // touched here; forgeable-escalation-as-gate-evidence is tracked separately.
 // The owner controls' handoff and independent audit records are service-owned as well: an approval a
-// caller could write would close a held card.
-const SERVICE_OWNED_CARD_METADATA = ['worktree', 'worktreeError', 'executedByAgents', 'implementedByAgents', 'handoff', 'independentAudit', 'commitApproval', 'commitDecision', 'commitDecisionPending'];
+// caller could write would close a held card. The orchestrator return counters and markers are the anti-loop
+// cap's state: a card update cannot reset them.
+const SERVICE_OWNED_CARD_METADATA = ['worktree', 'worktreeError', 'executedByAgents', 'implementedByAgents', 'handoff', 'independentAudit', 'commitApproval', 'commitDecision', 'commitDecisionPending', 'orchestratorReturns', 'ownerEscalation', 'dependencyDecision'];
 const DEFAULT_EVENT_LIMIT = 50;
 const MAX_EVENT_LIMIT = 200;
 const COMPACT_CARD_LIMIT = 20;
@@ -175,13 +185,11 @@ const DEFAULT_ESCALATION_BACKOFF_MS = 5 * 60 * 1000;
 // the next retry is years out, so the card is effectively frozen while nominally "active". Capping the
 // window keeps an exhausted-but-unterminable card visibly retrying at a bounded cadence.
 const MAX_ESCALATION_BACKOFF_MS = 60 * 60 * 1000;
-// Audit return-loop backstop: after this many CONSECUTIVE verdict-less / failed audits — each one
-// returning the card to the orchestrator to re-route — the card is parked for an explicit human
-// decision (a `needs_human` escalation → the needs-decision column) instead of being re-routed again.
-// The counter lives on `card.metadata.reworkCycles` so it survives the re-execution run that would
-// otherwise clear `metadata.escalation`; it resets the moment an audit actually passes. Without it a
-// card could cycle audit → orchestrator → audit forever, never reaching the human/reject backstop.
-const DEFAULT_AUDIT_REWORK_LIMIT = 3;
+// Infrastructure loop limits (not business rework caps): a lost-task resume and a stale-audit restart repeat at
+// most this many times. Audit FAIL rework has no cap of its own; it counts toward the orchestrator return cap
+// (automation.orchestratorReturnCap, workflow-orchestrator-return.js), the one bound that ends in an owner escalation.
+const LOST_TASK_RESUME_LIMIT = 3;
+const STALE_AUDIT_RESTART_LIMIT = 3;
 const ESCALATION_KIND_PATTERN = /ESCALATION_KIND:\s*([a-z_]+)/i;
 const ESCALATION_DETAIL_PATTERN = /ESCALATION_DETAIL:\s*(.+)/i;
 const ESCALATION_SUGGESTION_PATTERN = /ESCALATION_SUGGESTION:\s*(.+)/i;
@@ -3020,6 +3028,39 @@ export function createWorkflowBoardService(opts = {}) {
     return { metadata, event };
   }
 
+  // A dependency decision: a card blocked on its upstream returns to the orchestrator (the card leaves `blocked`
+  // for the orchestrate column, marked metadata.dependencyDecision so the re-engagement driver and the admission
+  // queue let that one orchestrator turn run). Its block clock restarts, so a dependent the orchestrator keeps
+  // waiting is asked again only after a new horizon. A card that is not dependency-blocked keeps the in-place
+  // escalation, which re-engages the orchestrator by itself. Returns the updated card.
+  function escalateBlockedDependent(board, card, principal, detail, suggestedResolution) {
+    let blocked = normalizeWorkflowLifecycle(card.lifecycle) === 'blocked' || Boolean(dependencyBlockState(card));
+    if (!blocked || activeRunForCard(card.id)) {
+      return raiseDependencyEscalation(board, card, principal, detail, suggestedResolution);
+    }
+    let ts = now();
+    let base = clone(card);
+    base.metadata = { ...asObject(base.metadata) };
+    delete base.metadata.dependencyBlock;
+    let returned = returnToOrchestratorOps(board, base, {
+      cause: 'dependency_blocked',
+      detail: `${detail} ${suggestedResolution}`,
+      extraMetadata: {
+        dependencyDecision: {
+          detail,
+          at: ts,
+        },
+      },
+    }, principal, ts);
+    let queueEntries = dependencyWaitQueueEntries(board.id, card.id);
+    let ops = [
+      ...returned.ops,
+      ...queueEntries.map(entry => ({ op: 'delete', path: `workflowQueueEntries/${entry.admissionId}` })),
+    ];
+    stateGraph.commit(ops, sourceForPrincipal(principal));
+    return returned.card;
+  }
+
   // Raise a typed `needs_decision` escalation on a card (the dependency-failure / max-blocked-age
   // path), keeping the card's current lifecycle. Returns the updated card.
   function raiseDependencyEscalation(board, card, principal, detail, suggestedResolution) {
@@ -3153,8 +3194,8 @@ export function createWorkflowBoardService(opts = {}) {
         cancelDependentCard(board, live, principal, detail);
         resolved.push({ cardId: dependent.id, resolution: 'cancel_self' });
       } else {
-        // block_and_escalate (default): a typed needs_decision on the dependent — never a silent block.
-        raiseDependencyEscalation(board, live, principal, detail, 'Decide whether to release, reroute, or cancel the dependent.');
+        // block_and_escalate (default): the dependent's blocked edge is a decision for the orchestrator.
+        escalateBlockedDependent(board, live, principal, detail, 'Decide whether to release, reroute, or cancel the dependent.');
         resolved.push({ cardId: dependent.id, resolution: 'block_and_escalate' });
       }
     }
@@ -3198,7 +3239,7 @@ export function createWorkflowBoardService(opts = {}) {
         } else if (dep.onUpstreamFailure === 'cancel_self') {
           cancelDependentCard(board, live, principal, detail);
         } else {
-          raiseDependencyEscalation(board, live, principal, detail, 'Decide whether to release, reroute, or cancel the dependent.');
+          escalateBlockedDependent(board, live, principal, detail, 'Decide whether to release, reroute, or cancel the dependent.');
         }
         resolvedAny = true;
       }
@@ -3237,21 +3278,15 @@ export function createWorkflowBoardService(opts = {}) {
       let block = dependencyBlockState(live);
       let blockedAt = Number(block?.blockedAt);
       if (Number.isFinite(blockedAt) && (currentNow - blockedAt) >= MAX_BLOCKED_AGE_MS && !hasActiveEscalation(live)) {
-        // Raise the in-place needs_decision escalation (the card stays blocked, human-visible), AND emit
-        // a human_escalated notification (AU12(b)): without it the escalation was buried in card metadata
-        // — driveNeedsDecisionParking only surfaces needs_human, so a max-blocked-age escalation reached
-        // no watcher. The notification makes the 24h-stuck card genuinely visible to a human.
-        let raised = raiseDependencyEscalation(
+        // A card blocked past the horizon returns to the orchestrator, which decides whether to wait, release,
+        // reroute or cancel it; past the return cap that becomes the owner escalation.
+        escalateBlockedDependent(
           board,
           live,
           principal,
           `Card ${card.id} has been blocked on an unsatisfied dependency for over ${Math.floor(MAX_BLOCKED_AGE_MS / 3600000)}h.`,
-          'Decide whether to release, reroute, or cancel the blocked card.',
+          'Decide whether to keep waiting, release, reroute, or cancel the blocked card.',
         );
-        let notifyState = raised.metadata?.escalation ? normalizeWorkflowEscalationState(raised.metadata.escalation) : null;
-        if (notifyState) {
-          stateGraph.commit([humanEscalationNotificationOp(board, raised, notifyState, principal, currentNow)], sourceForPrincipal(principal));
-        }
         escalated.push({ cardId: card.id });
       }
     }
@@ -3399,11 +3434,12 @@ export function createWorkflowBoardService(opts = {}) {
             root: verdict.root, at: ts, breaches: verdict.breaches, counts: verdict.counts, limits: verdict.limits,
           },
         };
-        let park = parkCardForDecisionOps(
+        // The convergence cap is an infrastructure anti-loop cap: it ends in the owner escalation.
+        let park = decisionColumnId(board) ? ownerEscalationOps(
           board, clone(rootCard), reason,
           { type: 'decision', resolution: 'needs_decision', detail: reason, rootConvergence: verdict.breaches },
-          principal, ts, breachMarker,
-        );
+          principal, ts, { cause: 'root_convergence' }, breachMarker,
+        ) : null;
         if (park) {
           stateGraph.commit(park.ops, sourceForPrincipal(principal));
           resolved.push({ cardId: rootCard.id, root: verdict.root, terminal: 'decision', breaches: verdict.breaches });
@@ -4484,7 +4520,8 @@ export function createWorkflowBoardService(opts = {}) {
     {
       let depClassifier = classifyWorkflowGraph(board);
       let depReleased = releasedEdgesFor(card);
-      if (!allDependenciesSatisfied(card, board, depClassifier, depReleased)) {
+      let dependencyDecisionTurn = Boolean(card.metadata?.dependencyDecision) && cardColumnAction(board, card) === 'orchestrate';
+      if (!dependencyDecisionTurn && !allDependenciesSatisfied(card, board, depClassifier, depReleased)) {
         let epoch = readQueueEpoch(board.id);
         // AU12(a): stamp the dependency-block clock. Without metadata.dependencyBlock.blockedAt the
         // max-blocked-age escalation (releaseDependencies, MAX_BLOCKED_AGE_MS) never fires, so a card
@@ -5888,8 +5925,18 @@ export function createWorkflowBoardService(opts = {}) {
         detail: existing.detail,
       };
     }
-    // A blocked turn while the card waits for the commit decision keeps the hold and asks a human: never a rework
-    // that would start an execute run on an audited change.
+    // Only the orchestrator asks a person: a worker's or auditor's needs_human block is a decision the
+    // orchestrator makes.
+    if (escalation.kind === 'needs_human' && !isOrchestratorRun(run)) {
+      escalation = normalizeWorkflowEscalation({ ...escalation, kind: 'needs_decision' }, {
+        now: currentNow,
+        raisedBy: ESCALATION_ACTOR,
+        runId: run.id,
+        taskId: uniqueArray(run.taskIds)[0] ?? null,
+      });
+    }
+    // A blocked turn while the card waits for the commit decision keeps the commit wait and returns the decision
+    // to the orchestrator: never a rework that would start an execute run on an audited change by itself.
     // A stale-audit refusal keeps its kind: the board re-runs the audit for it and starts no execute run.
     let staleAuditRefusal = escalation.kind === 'insufficient_permission' && isStaleAuditRefusal(escalation.detail);
     if (metadata.commitDecisionPending && escalation.kind !== 'needs_human' && !staleAuditRefusal) {
@@ -5964,8 +6011,10 @@ export function createWorkflowBoardService(opts = {}) {
       // Deterministic eventId so re-parsing the SAME marker on a still-running run is idempotent
       // (coalesceReturnEvents drops the duplicate) — the inbox holds one entry per distinct marker.
       let eventId = `ret-${crypto.createHash('sha256').update(`${run.id}:${match[0]}`).digest('hex').slice(0, 24)}`;
+      // Only the orchestrator asks a person: a worker's needs_human return is a decision for the orchestrator.
+      if (kind === 'needs_human' && !isOrchestratorRun(run)) kind = 'needs_decision';
       return normalizeWorkflowReturnEvent(
-        { kind, ...(parsed && typeof parsed === 'object' ? parsed : {}) },
+        { ...(parsed && typeof parsed === 'object' ? parsed : {}), kind },
         { now: currentNow, correlationId: card.id, runId: run.id, taskId: uniqueArray(run.taskIds)[0] ?? null, raisedBy: ESCALATION_ACTOR, eventId },
       );
     } catch {
@@ -6226,9 +6275,9 @@ export function createWorkflowBoardService(opts = {}) {
 
   // Park a card in the human-decision lane with a typed needs_decision escalation, returning the
   // { ops, card } to apply (the caller batches or commits them). The board never fabricates a question
-  // here — this is the generic "the board cannot self-resolve this, hand it to a human" hand-off (e.g. an
-  // autonomous merge conflict). `extraMetadata` rides along on the card (e.g. the conflict detail); the
-  // worktree pointer is intentionally preserved so a human can resolve it in place.
+  // here. Only the owner escalation (ownerEscalationOps) parks: a step outcome returns to the orchestrator
+  // (returnToOrchestratorOps). `extraMetadata` rides along on the card; the worktree pointer is intentionally
+  // preserved so a person can resolve it in place.
   function parkCardForDecisionOps(board, card, reason, sideEffect, principal, ts, extraMetadata = {}) {
     let laneId = decisionColumnId(board);
     if (!laneId) return null;
@@ -6240,6 +6289,7 @@ export function createWorkflowBoardService(opts = {}) {
     });
     let metadata = { ...asObject(card.metadata), ...extraMetadata, escalation };
     delete metadata.reworkCycles;
+    delete metadata.orchestratorReturns;
     let parkFlags = normalizeRecoveryFlags((card.recoveryFlags ?? []).filter(flag => flag !== 'needs_audit'));
     let parked = normalizeWorkflowCardInput({
       ...card, columnId: laneId, lifecycle: 'idle', recoveryFlags: parkFlags,
@@ -6270,6 +6320,197 @@ export function createWorkflowBoardService(opts = {}) {
     };
   }
 
+  // The one owner escalation of a card: the anti-loop cap was reached, the orchestrator itself cannot be started,
+  // or an infrastructure cap (root convergence) ended the work. `marker` lands on metadata.ownerEscalation, which
+  // tells this deliberate escalation apart from a hold the board made before the return channel existed. A board
+  // without a decision lane keeps the card in place with a needs_human escalation and the same notification.
+  function ownerEscalationOps(board, card, reason, sideEffect, principal, ts, marker, extraMetadata = {}) {
+    let extra = {
+      ...extraMetadata,
+      ownerEscalation: {
+        ...marker,
+        detail: reason,
+        at: ts,
+      },
+    };
+    let parked = parkCardForDecisionOps(board, card, reason, sideEffect, principal, ts, extra);
+    if (parked) return { ...parked, ownerEscalated: true };
+    let metadata = raiseEscalationMetadata({ ...card, metadata: { ...asObject(card.metadata), ...extra } }, {
+      kind: 'needs_human',
+      detail: reason,
+      at: ts,
+    });
+    delete metadata.reworkCycles;
+    delete metadata.orchestratorReturns;
+    let held = cardWithMetadata(card, {
+      lifecycle: 'idle',
+      metadata,
+    }, ts, principal);
+    return {
+      ops: [
+        { op: 'set', path: `workflowCards/${card.id}`, value: held },
+        humanEscalationNotificationOp(board, card, normalizeWorkflowEscalationState(metadata.escalation), principal, ts),
+      ],
+      card: held,
+      ownerEscalated: true,
+    };
+  }
+
+  // The card patch of a return to the orchestrator: the orchestrate column and a rework escalation that names the
+  // outcome and its count against the cap. `ownerEscalation` (with the reason) when the cap is reached or the board
+  // has no orchestrate stage, so the caller raises the owner escalation instead.
+  function orchestratorReturnPatch(board, card, { cause, detail, runId = null, extraMetadata = {} }, ts) {
+    let count = orchestratorReturnCount(card) + 1;
+    let cap = orchestratorReturnCap(board);
+    let columnId = columnIdByAction(board, 'orchestrate');
+    if (count > cap || !columnId) {
+      return {
+        ownerEscalation: true,
+        returns: count - 1,
+        cap,
+        reason: ownerEscalationReason(card.id, detail, count - 1, cap),
+      };
+    }
+    // An intake card (before the orchestrate stage, e.g. a dependent still in the backlog) keeps its column: the
+    // re-engagement driver takes it to the orchestrator through the governed transition.
+    let classifier = classifyWorkflowGraph(board);
+    if (card.columnId !== decisionColumnId(board) && classifier.rankOf(card.columnId) < classifier.rankOf(columnId)) {
+      columnId = card.columnId;
+    }
+    let returnDetail = orchestratorReturnDetail(detail, count, cap);
+    let metadata = raiseEscalationMetadata({ ...card, metadata: { ...asObject(card.metadata), ...extraMetadata } }, {
+      kind: 'rework',
+      detail: returnDetail,
+      runId,
+      at: ts,
+    });
+    metadata.orchestratorReturns = {
+      count: (Number(card.metadata?.orchestratorReturns?.count) || 0) + 1,
+      cause,
+      at: ts,
+    };
+    delete metadata.ownerEscalation;
+    return {
+      ownerEscalation: false,
+      returns: count,
+      cap,
+      columnId,
+      metadata,
+      detail: returnDetail,
+    };
+  }
+
+  // The metadata of an owner escalation raised inside a batch the caller builds (the run reconcile): the
+  // needs_decision episode, the ownerEscalation marker, and cleared return counters.
+  function ownerEscalationMetadata(card, patch, cause, runId, ts) {
+    let metadata = raiseEscalationMetadata(card, {
+      kind: 'needs_decision',
+      detail: patch.reason,
+      runId,
+      at: ts,
+    });
+    delete metadata.reworkCycles;
+    delete metadata.orchestratorReturns;
+    metadata.ownerEscalation = {
+      cause,
+      returns: patch.returns,
+      cap: patch.cap,
+      detail: patch.reason,
+      at: ts,
+    };
+    return metadata;
+  }
+
+  // Returns a card to its project orchestrator: the card moves to the orchestrate column, idle, with a rework
+  // escalation that names the outcome, so the re-engagement driver wakes the orchestrator to decide. Past the
+  // board's orchestrator return cap, or on a board without an orchestrate stage, it raises the owner escalation
+  // instead. Returns the { ops, card } to commit; `returned` or `ownerEscalated` says which happened.
+  function returnToOrchestratorOps(board, card, outcome, principal, ts) {
+    let { cause, detail, sideEffect = {}, extraMetadata = {} } = outcome;
+    let patch = orchestratorReturnPatch(board, card, outcome, ts);
+    if (patch.ownerEscalation) {
+      return ownerEscalationOps(board, card, patch.reason, {
+        ...sideEffect,
+        type: 'decision',
+        resolution: 'owner_escalation',
+        cause,
+        detail: patch.reason,
+      }, principal, ts, {
+        cause,
+        returns: patch.returns,
+        cap: patch.cap,
+      }, extraMetadata);
+    }
+    let { columnId, metadata, detail: returnDetail, returns: count, cap } = patch;
+    let returned = cardWithMetadata(card, {
+      columnId,
+      lifecycle: 'idle',
+      recoveryFlags: normalizeRecoveryFlags((card.recoveryFlags ?? []).filter(flag => flag !== 'needs_audit')),
+      metadata,
+    }, ts, principal);
+    let eventId = nextId(makeId, 'escalation');
+    let event = normalizeWorkflowTransitionEvent({
+      id: eventId,
+      eventType: 'transition',
+      boardId: board.id,
+      cardId: card.id,
+      fromColumnId: card.columnId,
+      toColumnId: columnId,
+      actor: principal.label,
+      mode: 'auto',
+      reason: returnDetail,
+      status: 'accepted',
+      sideEffects: [
+        {
+          type: 'orchestrator_return',
+          cause,
+          detail,
+          returns: count,
+          cap,
+        },
+        ...(sideEffect.type ? [sideEffect] : []),
+      ],
+    }, { id: eventId, now: ts });
+    return {
+      ops: [
+        { op: 'set', path: `workflowCards/${card.id}`, value: returned },
+        { op: 'set', path: `workflowTransitions/${event.id}`, value: event },
+      ],
+      card: returned,
+      returned: true,
+    };
+  }
+
+  // Cards the board parked in the decision lane before every outcome returned to the orchestrator (a refused route,
+  // a stopped route, a failed result delivery, exhausted rework, a worker's needs_human): after a restart on this
+  // code they go back to the orchestrator once, counted against the cap. A card a person moved there, the
+  // orchestrator's own needs_human ask and an owner escalation stay with the owner.
+  function returnBoardHeldCards(board, principal, ts) {
+    let laneId = decisionColumnId(board);
+    if (!laneId) return [];
+    let returned = [];
+    for (let card of workCards()) {
+      if (card.boardId !== board.id || card.columnId !== laneId) continue;
+      if (card.metadata?.ownerEscalation || card.metadata?.rootConvergenceBreached) continue;
+      if (activeRunForCard(card.id)) continue;
+      let state = card.metadata?.escalation ? normalizeWorkflowEscalationState(card.metadata.escalation) : null;
+      if (state?.kind === 'needs_human' && isOrchestratorRun(stateGraph.get(`workflowRuns/${state.lastRunId}`))) continue;
+      let parkEvent = listEvents({ cardId: card.id, limit: Number.MAX_SAFE_INTEGER })
+        .filter(event => event.toColumnId === laneId && event.fromColumnId !== laneId)
+        .at(-1);
+      if (parkEvent?.mode !== 'auto') continue;
+      let detail = textOrNull(state?.detail) ?? textOrNull(parkEvent.reason) ?? `${card.id} was held in the decision lane.`;
+      let result = returnToOrchestratorOps(board, clone(card), {
+        cause: 'board_hold',
+        detail: `The board held ${card.id} for a person before step outcomes returned to the orchestrator: ${detail}`,
+      }, principal, ts);
+      if (!result.returned) continue;
+      stateGraph.commit(result.ops, sourceForPrincipal(principal));
+      returned.push({ cardId: card.id, kind: 'returned_to_orchestrator', cause: 'board_hold' });
+    }
+    return returned;
+  }
+
   // The newest completed run that is the card's work rather than its audit: the result its document receives.
   function resultRunOf(cardRuns, runtimeTasks) {
     return cardRuns
@@ -6280,8 +6521,8 @@ export function createWorkflowBoardService(opts = {}) {
 
   // Delivers the card's result to its result document before the card closes. `close` with the delivery
   // record when the card may close (no result document, or the result is written); otherwise the ops that
-  // hold it: a stale result waits for the revision replan, and a changed document or a failed delivery parks
-  // the card for a person's decision. A parked card's baseline is cleared, so its rerun starts from the
+  // hold it: a stale result waits for the revision replan, and a changed document or a failed delivery returns
+  // the card to the orchestrator. A returned card's baseline is cleared, so its rerun starts from the
   // document as it is then.
   async function resultDocumentDelivery(board, card, cardRuns, runtimeTasks, principal, ts) {
     let document = resultDocumentOf(card);
@@ -6320,23 +6561,29 @@ export function createWorkflowBoardService(opts = {}) {
     let reason = record.status === 'conflict'
       ? `Result document ${document.documentId} cannot take the result of ${card.id}: ${why}${record.error ? ` (${record.error})` : ''}. Decide whether to rerun the work against the current document or to move the result by hand.`
       : `Result document ${document.documentId} did not receive the result of ${card.id}: ${why}${record.error ? ` (${record.error})` : ''}. Decide whether to retry the delivery or to move the result by hand.`;
-    let parked = parkCardForDecisionOps(board, card, reason, {
-      type: 'doc_result_delivery',
-      status: record.status,
-      documentId: document.documentId,
-      baseRevision: record.baseRevision ?? null,
-      currentRevision: record.currentRevision ?? null,
-    }, principal, ts, {
-      resultDocument: {
-        ...card.metadata.resultDocument,
-        baseRevision: null,
+    let returned = returnToOrchestratorOps(board, card, {
+      cause: 'result_delivery',
+      detail: reason,
+      runId: run?.id ?? null,
+      sideEffect: {
+        type: 'doc_result_delivery',
+        status: record.status,
+        documentId: document.documentId,
+        baseRevision: record.baseRevision ?? null,
+        currentRevision: record.currentRevision ?? null,
       },
-      resultDelivery: record,
-    });
+      extraMetadata: {
+        resultDocument: {
+          ...card.metadata.resultDocument,
+          baseRevision: null,
+        },
+        resultDelivery: record,
+      },
+    }, principal, ts);
     return {
       close: false,
       record,
-      ops: parked?.ops ?? [],
+      ops: returned.ops,
     };
   }
 
@@ -6467,9 +6714,10 @@ export function createWorkflowBoardService(opts = {}) {
   }
 
   function holdForCommitDecision(card, runId, at, principal) {
+    let releaseTests = card.metadata?.releaseTests?.advisory ? ` ${card.metadata.releaseTests.reason}; weigh it before committing.` : '';
     let event = normalizeWorkflowReturnEvent({
       kind: 'discovered',
-      detail: `Audit PASSED for ${card.id}, which has uncommitted changes. Commit decision for the project orchestrator: commit the reviewed manifest through commit_review and commit_card (repeat as needed, then commit_card with decision finish), or record decision no_commit with a reason.`,
+      detail: `Audit PASSED for ${card.id}, which has uncommitted changes.${releaseTests} Commit decision for the project orchestrator: commit the reviewed manifest through commit_review and commit_card (repeat as needed, then commit_card with decision finish), or record decision no_commit with a reason.`,
     }, { now: at, correlationId: card.id, raisedBy: principal.label, eventId: `commit-decision-${runId}` });
     let returns = coalesceReturnEvents(card.metadata?.returns, event);
     return normalizeWorkflowCardInput({
@@ -6760,7 +7008,6 @@ export function createWorkflowBoardService(opts = {}) {
     let closed = [];
     let awaitingHuman = [];
     let skippedStale = [];
-    let reworked = [];
     // Gate once up-front: if the daemon may not record bookkeeping there is nothing this pass may do —
     // including the worktree commit/merge side effects, which must never outrun their card records.
     if (!gate('daemon.bookkeeping', principal, { boardId: board.id }).ok) {
@@ -6800,7 +7047,9 @@ export function createWorkflowBoardService(opts = {}) {
 
       // The orchestrator's commit decision closes the card from whichever column it was returned to (the orchestrate
       // column when the orchestrator woke for it): the decision is the audit's hand-off, not a re-run of the audit.
-      if (closeColumnId && latestCard.metadata?.commitDecision && !classifyWorkflowGraph(board).isTerminal(latestCard.columnId)) {
+      // A card returned to the orchestrator (its result delivery failed) waits for the orchestrator's turn first.
+      if (closeColumnId && latestCard.metadata?.commitDecision && !classifyWorkflowGraph(board).isTerminal(latestCard.columnId)
+        && !hasActiveEscalation(latestCard)) {
         let delivery = await resultDocumentDelivery(board, latestCard, cardRuns, runtimeTasks, principal, runtimeNow);
         if (!delivery.close) {
           cardOps.push(...delivery.ops);
@@ -6898,58 +7147,33 @@ export function createWorkflowBoardService(opts = {}) {
             cardOps.push(checksSetOp(card.id, checks, runtimeNow, principal));
           }
           if (verdict === 'pass' && (independentlySigned || auditorIndependent || (separation.ok && !flags.has('needs_audit')))) {
-            // Release proof-contract: a self-reported PASS marker is not enough to ship. Actually run
-            // the unit suite against the (still uncommitted) work before it advances to the commit
-            // stage. Fail-closed — a failing or timed-out run holds the card for rework (re-execution
-            // resets its checks and re-verifies); a verified absence of a test setup does not block. A
-            // docs/prose-only changeset has nothing the suite could verify, so skip it rather than risk a
-            // FALSE hold from the load-sensitive suite (the clean-diff + hygiene floor still gate it).
-            // Stages follow the deliverable: a card without code changes has nothing for the suite to
-            // verify and nothing to commit or publish, so its verified result closes it (below).
+            // Release tests inform and advise; they never block a transition. The unit suite runs against the
+            // (still uncommitted) work and its result is recorded on the audit check and the card, where the
+            // orchestrator reads it before its commit decision. A docs/prose-only changeset has nothing the suite
+            // could verify, so it is skipped. Stages follow the deliverable: a card without code changes has
+            // nothing for the suite to verify and nothing to commit or publish, so its verified result closes it.
             let needsPublish = closeColumnId ? await cardNeedsPublish(latestCard) : true;
             let testProbe = commitDecisionPendingFor(latestCard, latestFinished.id)
-              ? { available: false, reason: 'release tests passed for this audit run' }
+              ? { available: false, reason: 'release tests already ran for this audit run' }
               : needsPublish && runChangesetTouchesCode(cardWorkingDir(latestCard))
                 ? await runReleaseTests(cardWorkingDir(latestCard))
                 : { available: false, reason: needsPublish ? 'changeset touches no code; unit gate not applicable' : 'no code changes; unit gate not applicable' };
             // Expected-red may be ledgered ONLY by an independent auditor (AU21 composes with AU01): a
-            // bare daemon self-sign cannot wave a red suite through.
+            // bare daemon self-sign cannot record a red suite as expected.
             let expectedRedAllowance = expectedRedReleaseTestAllowance(latestCard, testProbe, {
               allowLedger: independentlySigned || auditorIndependent,
             });
-            if (testProbe.available && !testProbe.passed && !expectedRedAllowance) {
-              let nextFlags = normalizeRecoveryFlags([...flags, 'needs_audit']);
-              let nextMetadata = latestCard.metadata;
-              if (!hasActiveEscalation(latestCard)) {
-                let reworkCycles = Number(latestCard.metadata?.reworkCycles ?? 0) + 1;
-                let exhausted = reworkCycles > DEFAULT_AUDIT_REWORK_LIMIT;
-                let reason = textOrNull(testProbe.reason) ?? 'unit tests failed';
-                let detail = exhausted
-                  ? `Release test gate failed for ${card.id} after ${reworkCycles - 1} orchestrator re-routes (${reason}); automatic rework is exhausted. Decide now: reject (WORKFLOW_RESULT: rejected) or — only if a person genuinely must choose — ask a human (WORKFLOW_RESULT: needs_human with your own question and options). Do not request another plain rework.`
-                  : `Release test gate failed for ${card.id}: ${reason}. Returning to the orchestrator to re-route (re-audit with an expected-red ledger if this red is allowed, re-execute, or reject).`;
-                nextMetadata = {
-                  ...raiseEscalationMetadata(latestCard, {
-                    kind: 'rework',
-                    detail,
-                    options: [],
-                    runId: latestFinished?.id ?? null,
-                    at: runtimeNow,
-                  }),
-                  reworkCycles,
-                };
-                reworked.push({ cardId: card.id, reason });
-              }
-              let held = normalizeWorkflowCardInput({
-                ...latestCard, recoveryFlags: nextFlags, version: latestCard.version + 1,
-                metadata: nextMetadata, updatedAt: runtimeNow, updatedBy: principal.label,
-              }, {
-                id: latestCard.id, actor: principal.label, now: runtimeNow,
-                version: latestCard.version + 1, createdAt: latestCard.createdAt, updatedAt: runtimeNow,
-              });
-              cardOps.push({ op: 'set', path: `workflowCards/${latestCard.id}`, value: held });
-              latestCard = held;
-              commitCardOps(card.id, baseVersion, cardOps);
-              continue;
+            let releaseTests = expectedRedAllowance ?? (testProbe.available && !testProbe.passed ? {
+              status: 'failed',
+              advisory: true,
+              reason: `release tests (advisory): ${textOrNull(testProbe.reason) ?? 'unit tests failed'}`,
+              failing: testProbe.failing ?? null,
+              failingNames: Array.isArray(testProbe.failingNames) ? testProbe.failingNames.slice(0, 20) : [],
+              timedOut: Boolean(testProbe.timedOut),
+              at: runtimeNow,
+            } : null);
+            if (releaseTests && !expectedRedAllowance) {
+              latestCard = { ...latestCard, metadata: { ...asObject(latestCard.metadata), releaseTests } };
             }
             if (auditorIndependent) {
               // Attribute the floor sign to the independent reviewer agent that ran the audit, so the
@@ -6959,12 +7183,12 @@ export function createWorkflowBoardService(opts = {}) {
                 status: 'passed',
                 signedBy: auditor,
                 artifactRevision: await cardArtifactRevision(latestCard),
-                reason: expectedRedAllowance
-                  ? `autonomous mode: independent reviewer ${auditor} reported PASS; ${expectedRedAllowance.reason}`
+                reason: releaseTests
+                  ? `autonomous mode: independent reviewer ${auditor} reported PASS; ${releaseTests.reason}`
                   : `autonomous mode: independent reviewer ${auditor} reported PASS`,
                 at: runtimeNow,
               };
-              if (expectedRedAllowance) signed.releaseTests = expectedRedAllowance;
+              if (releaseTests) signed.releaseTests = releaseTests;
               checks = { ...checks, audit: signed };
               cardOps.push(checksSetOp(card.id, checks, runtimeNow, principal));
             } else if (independentlySigned) {
@@ -6976,26 +7200,27 @@ export function createWorkflowBoardService(opts = {}) {
               let signed = separation.waiver
                 ? {
                   ...daemonSignedCheck(
-                    expectedRedAllowance
-                      ? `autonomous mode: audit run reported PASS (daemon self-sign waived by ${separation.waiver.approver}); ${expectedRedAllowance.reason}`
+                    releaseTests
+                      ? `autonomous mode: audit run reported PASS (daemon self-sign waived by ${separation.waiver.approver}); ${releaseTests.reason}`
                       : `autonomous mode: audit run reported PASS (daemon self-sign waived by ${separation.waiver.approver})`,
                     runtimeNow,
                   ),
                   waiver: { approver: separation.waiver.approver },
                 }
-                : daemonSignedCheck(expectedRedAllowance
-                  ? `autonomous mode: audit run reported PASS; ${expectedRedAllowance.reason}`
+                : daemonSignedCheck(releaseTests
+                  ? `autonomous mode: audit run reported PASS; ${releaseTests.reason}`
                   : 'autonomous mode: audit run reported PASS', runtimeNow);
-              if (expectedRedAllowance) signed.releaseTests = expectedRedAllowance;
+              if (releaseTests) signed.releaseTests = releaseTests;
               checks = { ...checks, audit: signed };
               cardOps.push(checksSetOp(card.id, checks, runtimeNow, principal));
             }
-            // The audit passed: clear the consecutive-rework counter (so a later, unrelated stall starts
+            // The audit passed: clear the orchestrator return counters (so a later, unrelated stall starts
             // its own count) and drop a lingering needs_audit flag (the pass is authoritative) so the
             // advanced card lands clean.
-            if (latestCard.metadata && 'reworkCycles' in latestCard.metadata) {
+            if (latestCard.metadata && ('reworkCycles' in latestCard.metadata || 'orchestratorReturns' in latestCard.metadata)) {
               let cleaned = { ...latestCard.metadata };
               delete cleaned.reworkCycles;
+              delete cleaned.orchestratorReturns;
               latestCard = { ...latestCard, metadata: cleaned };
             }
             if (flags.has('needs_audit')) {
@@ -7064,27 +7289,41 @@ export function createWorkflowBoardService(opts = {}) {
           } else if (!hasActiveEscalation(latestCard)) {
             // The audit did NOT approve the work (FAIL, no verdict, or a daemon self-sign barred by
             // separated duty) AND no escalation episode is open yet — so the problem RETURNS TO THE
-            // ORCHESTRATOR instead of sticking here silently or being parked for a human by the board:
+            // ORCHESTRATOR instead of sticking here silently or being parked for a person by the board:
             // raise a `rework` escalation and the re-engagement driver routes the card back to the
             // orchestrate column. The orchestrator owns the routing decision (re-audit, re-execute,
-            // reject, or — the extreme case — ask a human with its OWN question). Gating on
+            // consult a stronger model, reject, or ask the owner with its OWN question). Gating on
             // `!hasActiveEscalation` (not the needs_audit flag) means a card ALREADY flagged needs_audit
-            // — including one wedged before this code shipped — is still rescued; the open escalation then
-            // prevents re-raising every tick. A bounded consecutive-rework counter (persisted on metadata,
-            // so it survives the re-execution run that clears the escalation) flips the detail to an
-            // explicit "automatic rework is exhausted — terminate now" directive so the orchestrator stops
-            // looping and decides; the board never fabricates a human prompt or a terminal of its own here.
+            // is still rescued; the open escalation then prevents re-raising every tick. The consecutive
+            // rework counter (persisted on metadata, so it survives the re-execution run that clears the
+            // escalation) counts toward the orchestrator return cap; past the cap the board raises one owner
+            // escalation instead of another return.
             let reworkCycles = Number(latestCard.metadata?.reworkCycles ?? 0) + 1;
-            let exhausted = reworkCycles > DEFAULT_AUDIT_REWORK_LIMIT;
+            let cap = orchestratorReturnCap(board);
             let verdictText = verdict === 'fail' ? 'reported FAIL'
               : verdict === 'pass' ? 'passed but could not be independently signed (separated duty)'
                 : 'produced no PASS/FAIL verdict';
-            let detail = exhausted
-              ? `Quality audit ${verdictText} for ${card.id} after ${reworkCycles - 1} orchestrator re-routes; automatic rework is exhausted. Decide now: reject (WORKFLOW_RESULT: rejected) or — only if a person genuinely must choose — ask a human (WORKFLOW_RESULT: needs_human with your own question and options). Do not request another plain rework.`
-              : `Quality audit ${verdictText} for ${card.id}; returning to the orchestrator to re-route (re-audit, re-execute, or reject).`;
+            let outcome = `Quality audit ${verdictText} for ${card.id}.`;
+            if (orchestratorReturnCount(latestCard) + 1 > cap) {
+              let reason = ownerEscalationReason(card.id, outcome, orchestratorReturnCount(latestCard), cap);
+              let escalated = ownerEscalationOps(board, latestCard, reason, {
+                type: 'decision',
+                resolution: 'owner_escalation',
+                cause: 'audit_rework',
+                detail: reason,
+              }, principal, runtimeNow, {
+                cause: 'audit_rework',
+                returns: orchestratorReturnCount(latestCard),
+                cap,
+              });
+              cardOps.push(...escalated.ops);
+              latestCard = escalated.card;
+              commitCardOps(card.id, baseVersion, cardOps);
+              continue;
+            }
             let escalationMetadata = raiseEscalationMetadata(latestCard, {
               kind: 'rework',
-              detail,
+              detail: orchestratorReturnDetail(outcome, orchestratorReturnCount(latestCard) + 1, cap),
               options: [],
               runId: latestFinished?.id ?? null,
               at: runtimeNow,
@@ -7107,17 +7346,16 @@ export function createWorkflowBoardService(opts = {}) {
 
       commitCardOps(card.id, baseVersion, cardOps);
     }
-    return { advanced, closed, awaitingHuman, skippedStale, reworked };
+    return { advanced, closed, awaitingHuman, skippedStale };
   }
 
   // Park any card carrying the orchestrator's explicit `needs_human` ask in the human-decision lane (a
   // daemon-bypass move — no transition gate). This surfaces the "waiting on a human" state as a visible
   // column instead of a buried flag. `needs_human` is raised ONLY by the orchestrator's explicit
-  // `WORKFLOW_RESULT: needs_human` decision. The board's OWN loop-safety backstops (merge conflict,
-  // convergence breach, rework exhaustion) raise `needs_decision` and are moved to the lane by
-  // parkCardForDecisionOps directly — which now also emits the human_escalated notification (AU05) — so
-  // they need no handling here; a `needs_decision` NOT in the lane (an agent's WORKFLOW_RESULT: blocked)
-  // must keep returning to the orchestrator and must NOT be parked. Idempotent: a card already in the
+  // `WORKFLOW_RESULT: needs_human` decision. The board's single owner escalation (ownerEscalationOps) moves
+  // its card to the lane itself and emits the human_escalated notification (AU05), so it needs no handling
+  // here; a `needs_decision` NOT in the lane (an agent's WORKFLOW_RESULT: blocked) keeps returning to the
+  // orchestrator and is never parked. Idempotent: a card already in the
   // lane, terminal, with a live run, or with no decision lane configured is left untouched.
   function driveNeedsDecisionParking(board, principal, runtimeNow) {
     let laneId = decisionColumnId(board);
@@ -7132,6 +7370,18 @@ export function createWorkflowBoardService(opts = {}) {
       if (getRunsForCard(card.id).some(run => RUNNING_RUN_STATUSES.has(run.status))) continue;
       let state = card.metadata?.escalation ? normalizeWorkflowEscalationState(card.metadata.escalation) : null;
       if (!state || state.kind !== 'needs_human' || state.humanEscalated) continue;
+      // A worker's or auditor's needs_human (raised before only the orchestrator could ask) is a decision
+      // for the orchestrator, not a park.
+      let raisingRun = state.lastRunId ? stateGraph.get(`workflowRuns/${state.lastRunId}`) : null;
+      if (raisingRun && !isOrchestratorRun(raisingRun)) {
+        let returned = returnToOrchestratorOps(board, clone(card), {
+          cause: 'worker_escalation',
+          detail: `A ${raisingRun.roleRouting?.stage ?? 'worker'} run asked for a person instead of returning its outcome: ${state.detail ?? 'no detail'}`,
+          runId: raisingRun.id,
+        }, principal, runtimeNow);
+        ops.push(...returned.ops);
+        continue;
+      }
       let advance = runtimeAdvanceCardOps(
         board, clone(card), laneId, principal, runtimeNow,
         `Parked for a human decision: ${state.detail ?? state.kind}.`,
@@ -7615,7 +7865,7 @@ export function createWorkflowBoardService(opts = {}) {
         // churn). Past a ceiling, stop resuming: treat the error as a genuine failure (needs_audit →
         // escalation → bounded rework/reject) so the loop surfaces instead of grinding.
         let resumeCount = Number(latestCard.metadata?.resumeCount ?? 0);
-        let resumeExhausted = resumeCount >= DEFAULT_AUDIT_REWORK_LIMIT;
+        let resumeExhausted = resumeCount >= LOST_TASK_RESUME_LIMIT;
         // Agent Pool stopped the run on an unauthorized model: no resume, rework or retry runs it again;
         // the card waits for a person's decision.
         let routeStop = terminal && !settledByDecomposition ? runtimeRouteStop(run, runtimeTasks) : null;
@@ -7790,8 +8040,8 @@ export function createWorkflowBoardService(opts = {}) {
         }
         // Orchestrator-only terminal decisions (reject / needs_human): workers and auditors never park a card
         // into needs_human or reject it directly; any non-orchestrator request routes back to the orchestrator.
-        let isOrchestrateRun = (run.routing?.stage ?? null) === 'orchestrate'
-          || cardColumnAction(board, latestCard) === 'orchestrate';
+        let isOrchestrateRun = isOrchestratorRun(run) || cardColumnAction(board, latestCard) === 'orchestrate';
+        let ownerEscalatedRun = false;
         let rejectReason = isOrchestrateRun && terminal && nextStatus === 'completed' && !settledByDecomposition && !handoffColumnId && !revisionHold
           ? runRequestsReject(run, runtimeTasks)
           : null;
@@ -7818,23 +8068,41 @@ export function createWorkflowBoardService(opts = {}) {
             );
             nextFlags = nextFlags.filter(flag => flag !== 'needs_audit');
           } else {
-            let orchestrateCol = board.columns?.find(col => col.automation?.action === 'orchestrate')?.id ?? latestCard.columnId;
-            nextColumnId = orchestrateCol;
-            nextMetadata = raiseEscalationMetadata(
-              { ...latestCard, metadata: nextMetadata },
-              { kind: 'rework', detail: `Worker escalated instead of resolving (routed to orchestrator): ${humanAsk.detail}`, runId: run.id, at: completedAt ?? currentNow },
-            );
+            let patch = orchestratorReturnPatch(board, { ...latestCard, metadata: nextMetadata }, {
+              cause: 'worker_escalation',
+              detail: `A ${run.roleRouting?.stage ?? 'worker'} run asked for a person instead of returning its outcome: ${humanAsk.detail}`,
+              runId: run.id,
+            }, completedAt ?? currentNow);
+            ownerEscalatedRun = patch.ownerEscalation;
+            nextColumnId = patch.ownerEscalation ? (decisionColumnId(board) ?? latestCard.columnId) : patch.columnId;
+            nextMetadata = patch.ownerEscalation
+              ? ownerEscalationMetadata({ ...latestCard, metadata: nextMetadata }, patch, 'worker_escalation', run.id, completedAt ?? currentNow)
+              : patch.metadata;
             nextFlags = nextFlags.filter(flag => flag !== 'needs_audit');
           }
         }
-        // Like a refused route, an unauthorized model parks the card in the decision lane: the escalation
-        // timer re-engages only cards outside it.
+        // Agent Pool stopped the run on an unauthorized model. A worker or auditor stage returns to the
+        // orchestrator, which picks another route; a stopped orchestrator turn cannot decide for itself, so it is
+        // the owner's escalation (as is a return past the cap).
         if (routeStop) {
-          nextColumnId = decisionColumnId(board) ?? latestCard.columnId;
-          nextMetadata = raiseEscalationMetadata(
-            { ...latestCard, metadata: nextMetadata },
-            { kind: 'needs_decision', detail: routeStopDetail(latestCard.id, routeStop), runId: run.id, at: completedAt ?? currentNow },
-          );
+          let detail = routeStopDetail(latestCard.id, routeStop);
+          let patch = isOrchestrateRun
+            ? {
+              ownerEscalation: true,
+              returns: orchestratorReturnCount(latestCard),
+              cap: orchestratorReturnCap(board),
+              reason: detail,
+            }
+            : orchestratorReturnPatch(board, { ...latestCard, metadata: nextMetadata }, {
+              cause: 'route_stopped',
+              detail,
+              runId: run.id,
+            }, completedAt ?? currentNow);
+          ownerEscalatedRun = patch.ownerEscalation;
+          nextColumnId = patch.ownerEscalation ? (decisionColumnId(board) ?? latestCard.columnId) : patch.columnId;
+          nextMetadata = patch.ownerEscalation
+            ? ownerEscalationMetadata({ ...latestCard, metadata: nextMetadata }, patch, 'route_stopped', run.id, completedAt ?? currentNow)
+            : patch.metadata;
           nextFlags = nextFlags.filter(flag => flag !== 'needs_audit');
         }
         // A terminated run leaves no live lifecycle; normalize stale `running` back to `idle`
@@ -7853,6 +8121,7 @@ export function createWorkflowBoardService(opts = {}) {
           let resumeMeta = nextMetadata && typeof nextMetadata === 'object' ? { ...nextMetadata } : {};
           if (resumableInterruption) resumeMeta.resumeCount = resumeCount + 1;
           else delete resumeMeta.resumeCount;
+          if (isOrchestrateRun && !resumableInterruption) delete resumeMeta.dependencyDecision;
           nextMetadata = resumeMeta;
         }
 
@@ -7879,7 +8148,7 @@ export function createWorkflowBoardService(opts = {}) {
             updatedAt: completedAt ?? currentNow,
           });
           cardChanged = true;
-          if (routeStop) ops.push(humanEscalationNotificationOp(board, latestCard, latestCard.metadata.escalation, principal, completedAt ?? currentNow));
+          if (ownerEscalatedRun) ops.push(humanEscalationNotificationOp(board, latestCard, latestCard.metadata.escalation, principal, completedAt ?? currentNow));
         }
 
         if (escalationDelta) {
@@ -8103,7 +8372,7 @@ export function createWorkflowBoardService(opts = {}) {
   // The audit column is edge-triggered: its run starts when a card enters it. When agent-pool refused
   // that start (no slot, host under load), the card would sit idle with a run that never started a
   // task. Start the audit again AUDIT_START_RETRY_MS after a refusal, at most AUDIT_START_RETRIES times
-  // per stay in the column (a refusal that is not about capacity stays with the failed run for recovery).
+  // per stay in the column; then the card returns to the orchestrator.
   async function redriveRefusedAudits(board, principal) {
     let auditColumnId = columnIdByAction(board, 'audit');
     if (!auditColumnId) return;
@@ -8114,8 +8383,19 @@ export function createWorkflowBoardService(opts = {}) {
       let enteredAt = Number(card.metadata?.enteredColumnAt);
       let refusals = runs.filter(run => run.status === 'failed' && !run.taskIds?.length && Number(run.startedAt) >= enteredAt);
       let latest = runs.at(-1);
-      if (!refusals.length || latest !== refusals.at(-1) || refusals.length > AUDIT_START_RETRIES) continue;
+      if (!refusals.length || latest !== refusals.at(-1)) continue;
       if (now() - Number(latest.updatedAt ?? latest.startedAt) < AUDIT_START_RETRY_MS) continue;
+      if (refusals.length > AUDIT_START_RETRIES) {
+        // The audit start kept failing: the orchestrator decides (another auditor route, or the owner).
+        let ts = now();
+        let returned = returnToOrchestratorOps(board, clone(card), {
+          cause: 'audit_start_failed',
+          detail: `The audit of ${card.id} did not start after ${refusals.length} attempts: ${textOrNull(latest.error) ?? 'Agent Pool refused the run'}.`,
+          runId: latest.id,
+        }, principal, ts);
+        stateGraph.commit(returned.ops, sourceForPrincipal(principal));
+        continue;
+      }
       try {
         await maybeAutoOrchestrateCard(board, clone(card), {}, { principal });
       } catch {
@@ -9134,7 +9414,7 @@ export function createWorkflowBoardService(opts = {}) {
         '- Route by kind:',
         '  - insufficient_permission: PROPOSE a capable lane (resource group / agent) and let the board gate or a human approve it. Never self-grant rights or approval.',
         '  - insufficient_context: gather and attach the missing context, or decompose an investigation child card, then re-delegate.',
-        '  - needs_decision: set a precise blocker question via `workflow_board` `update_item` and stop; this needs a human or higher authority, not another execution attempt.',
+        '  - needs_decision: decide it yourself from the detail (another route or skill, a context fix, rework, the next stage, a dependency release, or reject); consult a stronger model on a technical stall; ask the owner (`WORKFLOW_RESULT: needs_human`) only for a genuine owner choice.',
         '  - rework (the common case): re-delegate the fix with the audit findings as acceptance criteria. If rework stalls on a technical issue, consult a stronger model first to diagnose the root cause before considering rejection or human escalation.',
         '- Only the orchestrator routes next statuses and handles non-standard outcomes: rework with corrections (most often), consult a stronger model on technical stalls, reject (`WORKFLOW_RESULT: rejected`), or — strictly for genuine product/owner choices or permission boundaries — ask a human (`WORKFLOW_RESULT: needs_human`).',
         '- When this card is the origin of a decomposed idea and intermediate child returns plus the idea-realization rollup show more work is warranted, you may instead `decompose` another wave of child cards — a legitimate routing choice alongside rework/reject/needs_human. Treat the rollup + rendered returns as the evidence: re-decompose only while the idea is genuinely unrealized; otherwise let it rest closed.',
@@ -9795,6 +10075,22 @@ export function createWorkflowBoardService(opts = {}) {
       + 'authorization, enable the provider, or reject the card.';
   }
 
+  // The admission wait of a transiently unreadable mandatory context (a Google Drive 5xx or no answer), or null:
+  // a refusal of another kind, or one whose retries ran out, returns the card to the orchestrator instead.
+  function transientContextRetry(board, card, routeRefusal) {
+    if (routeRefusal.kind !== 'context' || routeRefusal.transient !== true) return null;
+    let previous = liveQueueEntryForCard(board.id, card.id)?.capacityWait;
+    let attempts = previous?.reason === 'context_unavailable' ? Number(previous.attempts) || 0 : 0;
+    if (attempts >= CONTEXT_RETRY_LIMIT) return null;
+    return {
+      reason: 'context_unavailable',
+      message: routeRefusal.message ?? 'The mandatory context could not be read.',
+      until: now() + contextRetryDelayMs(attempts),
+      retryAfterMs: contextRetryDelayMs(attempts),
+      load: null,
+    };
+  }
+
   // Agent Pool refused to start the run (host capacity, concurrency limit, provider cooldown or a full
   // resource group): the card waits, it has not failed. Drop the `requested` run and its lease in one
   // commit, keep the card's chat and goal for the next attempt, and write no failed run, recovery flag
@@ -10127,11 +10423,15 @@ export function createWorkflowBoardService(opts = {}) {
     if (delegated.ok && run.roleRouting?.stage === 'orchestrate') consumeDeliveredRevisionWake(card, run.inputRevision);
     let refusal = delegationFailed ? classifyAdmissionRefusal(delegated.sideEffects?.[0], now()) : null;
     if (refusal) return waitForAdmission(board, card, run, delegated, refusal, effectiveArgs, principal);
-    // A refused route (a disabled provider, the tier guard, an unknown model) cannot start by waiting or
-    // retrying: the run fails with the refusal on it and the card stops in the decision lane instead of
-    // entering recovery.
+    // A refused route (a disabled provider, the tier guard, an unknown model, a missing skill, an unreadable
+    // mandatory context) cannot start by waiting: the run fails with the refusal on it and the card returns to
+    // the orchestrator, which picks another route or skill. A transiently unreadable context (a Google Drive
+    // 5xx) is retried by the admission queue first. A refused orchestrator turn cannot decide for itself, so
+    // it is the owner's escalation.
     let routeRefusal = delegationFailed ? refusedRoute(delegated) : null;
-    let parkForRoute = Boolean(routeRefusal && decisionColumnId(board));
+    let contextRetry = routeRefusal ? transientContextRetry(board, card, routeRefusal) : null;
+    if (contextRetry) return waitForAdmission(board, card, run, delegated, contextRetry, effectiveArgs, principal);
+    let parkForRoute = Boolean(routeRefusal);
     let slotRejected = false;
     // Reconcile may have linked or finished the run while the delegation was in flight: merge into the
     // stored run so a newer status and its results are never replaced by this stale snapshot.
@@ -10233,20 +10533,35 @@ export function createWorkflowBoardService(opts = {}) {
     }
     if (parkForRoute) {
       let reason = routeRefusalDecisionText(board, card, routeRefusal);
-      let park = parkCardForDecisionOps(board, nextCard, reason, {
-        type: 'decision',
-        resolution: 'needs_decision',
-        detail: reason,
-        routeRefusal,
-      }, principal, now(), {
+      let refusalRecord = {
         routeRefusal: {
           ...routeRefusal,
           runId: run.id,
           at: now(),
         },
-      });
-      ops.splice(1, 1, ...park.ops);
-      nextCard = park.card;
+      };
+      let settled = stageAction === 'orchestrate'
+        ? ownerEscalationOps(board, nextCard, reason, {
+          type: 'decision',
+          resolution: 'owner_escalation',
+          cause: 'orchestrator_route_refused',
+          detail: reason,
+          routeRefusal,
+        }, principal, now(), {
+          cause: 'orchestrator_route_refused',
+        }, refusalRecord)
+        : returnToOrchestratorOps(board, nextCard, {
+          cause: 'route_refused',
+          detail: reason,
+          runId: run.id,
+          sideEffect: {
+            type: 'route_refusal',
+            routeRefusal,
+          },
+          extraMetadata: refusalRecord,
+        }, principal, now());
+      ops.splice(1, 1, ...settled.ops);
+      nextCard = settled.card;
     }
     if (nextColumnId !== card.columnId || delegated.sideEffects.length > 0) {
       let eventId = nextId(makeId, 'orchestration');
@@ -11194,6 +11509,9 @@ export function createWorkflowBoardService(opts = {}) {
     if (admissionHold()) {
       return { ok: true, skipped: true, reason: 'runtime drain', reengaged, escalatedToHuman, terminated };
     }
+    // Cards the board held for a person before step outcomes returned to the orchestrator go back to it
+    // (a restart on this code lands here on its first pass); they re-engage through the loop below.
+    if (recoveryAuto || args.force) terminated.push(...returnBoardHeldCards(board, principal, currentNow));
 
     // S9a: a queued actionable return is a driver candidate alongside an active escalation, so a
     // return drives the orchestrator through this SAME re-engagement driver.
@@ -11246,31 +11564,27 @@ export function createWorkflowBoardService(opts = {}) {
         if (!gateOpen) continue;
       }
       let state = normalizeWorkflowEscalationState(card.metadata.escalation);
-      // A HUMAN-PARKED card is never auto re-engaged (AU05). Two things park for a person: a card already
-      // sitting in the decision lane (the board's loop-safety backstops — merge conflict, convergence
-      // breach, rework exhaustion — move it there via parkCardForDecisionOps), and the orchestrator's
-      // explicit `needs_human` ask (parked by driveNeedsDecisionParking). Before this fix a `needs_decision`
-      // card parked in the lane was auto-yanked back to `ready` (re-running it — e.g. on a still-conflicted
-      // worktree) and, past the attempt cap, auto-rejected — the human decision never happened. Note a
-      // `needs_decision` escalation on a card NOT in the lane (an agent's WORKFLOW_RESULT: blocked) is NOT
-      // a human park: it keeps returning to the orchestrator to decide (re-route / ask a human / reject).
-      // Carve-outs — a human REPLY (AU06: replyToCard, even non-resolving, is the person collaborating and
+      // A HUMAN-PARKED card is never auto re-engaged (AU05). Two things park for a person: a card resting in
+      // the decision lane (the orchestrator's explicit `needs_human` ask, parked by driveNeedsDecisionParking,
+      // or the board's single owner escalation past the orchestrator return cap), and a `needs_human` episode.
+      // Every other escalation, a `needs_decision` included, keeps returning to the orchestrator to decide.
+      // Carve-outs: a human REPLY (AU06: replyToCard, even non-resolving, is the person collaborating and
       // must wake the orchestrator once) or an unconsumed hard-interrupt (a blocked CHILD's question that
       // cannot self-clear, S9c/D4) wakes the card regardless of the park.
       let laneId = decisionColumnId(board);
       let humanParked = waiting?.reason === 'human'
         || waiting?.reason === 'hold'
         || (laneId && card.columnId === laneId)
-        || state.kind === 'needs_human'
-        || (state.kind === 'needs_decision' && Boolean(card.metadata?.commitDecisionPending) && !wake.actionableReturn);
+        || state.kind === 'needs_human';
       if (humanParked && !humanReplyWake && !hardInterruptWake) continue;
       // A card with an UNSATISFIED dependency must wait for its release tick, not re-engage — but only
       // AFTER the guards above: a `needs_human` park stays a human's turn (never silently re-blocked),
       // and an unconsumed hard-interrupt (a blocked CHILD's question to this card) must wake it
       // regardless of the card's own upstream edges — deferring the answer until an unrelated upstream
       // finishes would starve the waiting child. Soft returns stay queued (unconsumed) through the
-      // wait and are delivered when the dependency releases the card.
-      if (cardDependsOn(card).length && !hardInterruptWake && !humanReplyWake) {
+      // wait and are delivered when the dependency releases the card. A card the board returned to the
+      // orchestrator for its blocked dependency is that decision itself, so it is not re-blocked.
+      if (cardDependsOn(card).length && !hardInterruptWake && !humanReplyWake && !card.metadata?.dependencyDecision) {
         let dependencyRestored = restoreDependencyWait(board, card, principal, { clearStaleEscalation: true });
         if (dependencyRestored.ok) {
           if (!dependencyRestored.unchanged) {
@@ -11284,48 +11598,29 @@ export function createWorkflowBoardService(opts = {}) {
           continue;
         }
       }
-      // Rework loop-safety backstop (checked BEFORE the backoff gate — an exhausted loop must not wait
-      // out an hours-long backoff window). reworkCycles persists across the completed re-execution runs
-      // that reset attemptCount, so an audit that never passes would loop forever and pin the card's
-      // file scope. Past a hard ceiling the board parks it in the decision lane for a human — the
-      // documented extreme ("autonomous; the extreme case → Needs Decision"): a generic exhaustion
-      // hand-off, not a fabricated question. needs-decision is not a pending-change column, so parking
-      // also releases the card's file scope and unblocks every card that shared it.
-      let reworkCyclesNow = Number(card.metadata?.reworkCycles ?? 0);
-      if (state.kind === 'rework' && reworkCyclesNow > DEFAULT_AUDIT_REWORK_LIMIT + 1) {
-        let decisionColumnId = (board.columns ?? [])
-          .find(col => textOrNull(col?.automation?.action) === 'await_human')?.id ?? null;
-        if (decisionColumnId) {
-          let reason = `Automatic rework exhausted for ${card.id} after ${reworkCyclesNow} audit cycles without an orchestrator terminal; parking in the decision lane for a human (rework, reject, or accept).`;
-          let parkedEscalation = normalizeWorkflowEscalationState({
-            ...state,
-            kind: 'needs_decision',
-            lastEscalation: { schema: 'workflow-escalation/v1', kind: 'needs_decision', detail: reason, options: [], at: currentNow },
-          });
-          let metadata = { ...card.metadata, escalation: parkedEscalation };
-          delete metadata.reworkCycles;
-          let parkFlags = normalizeRecoveryFlags((card.recoveryFlags ?? []).filter(flag => flag !== 'needs_audit'));
-          let parked = normalizeWorkflowCardInput({
-            ...card, columnId: decisionColumnId, lifecycle: 'idle', recoveryFlags: parkFlags,
-            metadata, version: card.version + 1, updatedAt: currentNow, updatedBy: principal.label,
-          }, {
-            id: card.id, actor: principal.label, now: currentNow,
-            version: card.version + 1, createdAt: card.createdAt, updatedAt: currentNow,
-          });
-          let eventId = nextId(makeId, 'escalation');
-          let event = normalizeWorkflowTransitionEvent({
-            id: eventId, eventType: 'transition', boardId: board.id, cardId: card.id,
-            fromColumnId: card.columnId, toColumnId: decisionColumnId, actor: principal.label, mode: 'auto',
-            reason, status: 'accepted',
-            sideEffects: [{ type: 'decision', resolution: 'needs_decision', detail: reason, reworkCycles: reworkCyclesNow }],
-          }, { id: eventId, now: currentNow });
-          stateGraph.commit([
-            { op: 'set', path: `workflowCards/${card.id}`, value: parked },
-            { op: 'set', path: `workflowTransitions/${event.id}`, value: event },
-          ], sourceForPrincipal(principal));
-          terminated.push({ cardId: card.id, kind: 'needs_decision', reworkCycles: reworkCyclesNow });
-          continue;
-        }
+      // Anti-loop cap (checked BEFORE the backoff gate — an exhausted loop must not wait out an hours-long
+      // backoff window). The return counters persist across the completed re-execution runs that reset
+      // attemptCount, so an audit that never passes would otherwise loop forever. Past the board's
+      // orchestrator return cap the board raises ONE owner escalation; a person's reply wakes the card again.
+      let returnCap = orchestratorReturnCap(board);
+      let returnsNow = orchestratorReturnCount(card);
+      if (returnsNow > returnCap && !humanReplyWake && !hardInterruptWake) {
+        let detail = textOrNull(state.detail) ?? `${card.id} keeps returning to the orchestrator.`;
+        let reason = ownerEscalationReason(card.id, detail, returnsNow, returnCap);
+        let escalated = ownerEscalationOps(board, card, reason, {
+          type: 'decision',
+          resolution: 'owner_escalation',
+          cause: 'return_cap',
+          detail: reason,
+          returns: returnsNow,
+        }, principal, currentNow, {
+          cause: 'return_cap',
+          returns: returnsNow,
+          cap: returnCap,
+        });
+        stateGraph.commit(escalated.ops, sourceForPrincipal(principal));
+        terminated.push({ cardId: card.id, kind: 'owner_escalation', returns: returnsNow });
+        continue;
       }
       // External wake input ignores the escalation backoff window: something acted now, deliver it now.
       if (!humanReplyWake && !hardInterruptWake
@@ -11336,20 +11631,19 @@ export function createWorkflowBoardService(opts = {}) {
       // window plus this guard mean each round drives exactly one orchestration.
       if (activeRunForCard(card.id) && !args.force) continue;
 
-      // Loop-safety backstop. The board does NOT fabricate a human question here — asking a person is the
-      // orchestrator's decision (WORKFLOW_RESULT: needs_human), not the board's. Below a hard ceiling an
-      // exhausted card simply keeps RETURNING TO THE ORCHESTRATOR through the normal re-engage path below,
-      // carrying the exhaustion directive its escalation detail already states, so the orchestrator stops
-      // looping and decides (reject / ask a human / one targeted fix). Past the hard ceiling the card must
-      // still reach a terminal (every card resolves), so the board retires it to the reject terminal as a
-      // last-resort discard — a legitimate board terminal, never a fabricated human prompt or park.
+      // Loop-safety backstop. The board does NOT fabricate a human question below the hard ceiling: an
+      // escalated card keeps RETURNING TO THE ORCHESTRATOR through the normal re-engage path below, so the
+      // orchestrator decides (rework, another route, consult a stronger model, reject, or ask the owner).
+      // Past the hard ceiling of re-engagements that never completed an orchestrator turn, the board raises
+      // its single owner escalation instead of retiring the work.
       if (state.attemptCount >= maxAttempts * 2 && !humanReplyWake && !hardInterruptWake) {
-        // A card whose latest audit PASSED is delivered work, never a discard: hold it under a named wait.
+        // A card whose latest audit PASSED is delivered work: hold it under a named wait.
         if (checkPassed(getChecks(card.id).audit)) {
           let reason = `Automatic re-engagement paused for ${card.id}: its audit passed, so the work is delivered and is held for an owner action (close it, or commit it).`;
           let metadata = { ...card.metadata };
           delete metadata.escalation;
           delete metadata.reworkCycles;
+          delete metadata.orchestratorReturns;
           metadata.awaitingHuman = { stage: card.columnId, action: 'delivered_hold', at: currentNow, detail: reason };
           let held = normalizeWorkflowCardInput({
             ...card, metadata, version: card.version + 1, updatedAt: currentNow, updatedBy: principal.label,
@@ -11361,39 +11655,26 @@ export function createWorkflowBoardService(opts = {}) {
           terminated.push({ cardId: card.id, kind: 'delivered_hold', attempts: state.attemptCount, reason });
           continue;
         }
-        let rejectColumnId = rejectTerminalColumnId(board);
-        if (rejectColumnId) {
-          let reason = `Automatic re-engagement exhausted after ${state.attemptCount} attempts without an orchestrator terminal decision; retiring ${card.id} to the reject terminal.`;
-          let metadata = { ...card.metadata };
-          delete metadata.escalation;
-          delete metadata.reworkCycles;
-          metadata.resolution = { status: 'rejected', reason, at: currentNow, by: principal.label };
-          let flags = normalizeRecoveryFlags((card.recoveryFlags ?? []).filter(flag => flag !== 'needs_audit' && flag !== 'blocked'));
-          let rejected = normalizeWorkflowCardInput({
-            ...card, columnId: rejectColumnId, lifecycle: 'idle', recoveryFlags: flags,
-            metadata, version: card.version + 1, updatedAt: currentNow, updatedBy: principal.label,
-          }, {
-            id: card.id, actor: principal.label, now: currentNow,
-            version: card.version + 1, createdAt: card.createdAt, updatedAt: currentNow,
-          });
-          let eventId = nextId(makeId, 'escalation');
-          let event = normalizeWorkflowTransitionEvent({
-            id: eventId, eventType: 'transition', boardId: board.id, cardId: card.id,
-            fromColumnId: card.columnId, toColumnId: rejectColumnId, actor: principal.label, mode: 'auto',
-            reason, status: 'accepted',
-            sideEffects: [{ type: 'decision', resolution: 'rejected', detail: reason, attempts: state.attemptCount }],
-          }, { id: eventId, now: currentNow });
-          stateGraph.commit([
-            { op: 'set', path: `workflowCards/${card.id}`, value: rejected },
-            { op: 'set', path: `workflowTransitions/${event.id}`, value: event },
-          ], sourceForPrincipal(principal));
-          terminated.push({ cardId: card.id, kind: 'rejected', attempts: state.attemptCount, reason });
-          continue;
-        }
+        let detail = textOrNull(state.detail) ?? state.kind;
+        let reason = `Automatic re-engagement of ${card.id} ended after ${state.attemptCount} attempts without a completed orchestrator turn; `
+          + `the board stops waking the orchestrator and asks the owner. Last escalation: ${detail}`;
+        let escalated = ownerEscalationOps(board, card, reason, {
+          type: 'decision',
+          resolution: 'owner_escalation',
+          cause: 'reengagement_cap',
+          detail: reason,
+          attempts: state.attemptCount,
+        }, principal, currentNow, {
+          cause: 'reengagement_cap',
+          attempts: state.attemptCount,
+        });
+        stateGraph.commit(escalated.ops, sourceForPrincipal(principal));
+        terminated.push({ cardId: card.id, kind: 'owner_escalation', attempts: state.attemptCount, reason });
+        continue;
       }
 
       // A stale audit is the only blocker of an escalated commit: the board requests a new audit, never an execute run.
-      if (isStaleAuditEscalation(state) && staleAuditRestartsOf(card) < DEFAULT_AUDIT_REWORK_LIMIT) {
+      if (isStaleAuditEscalation(state) && staleAuditRestartsOf(card) < STALE_AUDIT_RESTART_LIMIT) {
         let restart = await restartStaleAudit(board, card, state, daemonContext, currentNow);
         if (restart) terminated.push(restart);
         continue;

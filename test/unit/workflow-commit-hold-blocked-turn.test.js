@@ -10,7 +10,7 @@ import { createWorkflowBoardService } from '../../src/node/workflow-board-servic
 import { humanPrincipal } from '../../src/node/server/principal.js';
 
 // A card whose audit PASSED holds for the orchestrator's commit decision. A blocked orchestrator turn on that hold
-// keeps the hold and is recorded as needs_decision for a human; it never returns the card to an execute run.
+// keeps the hold and is recorded as needs_decision for the project orchestrator; it never returns the card to an execute run.
 describe('a blocked orchestrator turn on a commit-decision hold', () => {
   let tmpDir;
   let sg;

@@ -3113,7 +3113,7 @@ links:
     assert.equal(after.columnId, 'ready', 'card routed back to the orchestrate column');
   });
 
-  it('past the attempt cap keeps returning to the orchestrator; only a hard ceiling retires it to the reject terminal (never a board-fabricated human park)', async () => {
+  it('past the attempt cap keeps returning to the orchestrator; only a hard ceiling ends in one owner escalation (never a guard reject)', async () => {
     service.updateWorkflowBoard({ boardId: DEFAULT_WORKFLOW_BOARD_ID, automation: { recovery: 'auto' } });
     let { card } = service.createOrUpdateCard({
       title: 'Unresolvable escalation', columnId: 'in-progress', projectId: 'agent-portal', domain: 'backend',
@@ -3140,8 +3140,8 @@ links:
     assert.deepEqual(counts, [1, 2, 3, 4, 5], 'attempt counter is monotonic, one bump per round — no cap-conversion at the old limit');
 
     // Force the hard ceiling (maxAttempts * 2 = 6 for the default) — the orchestrator demonstrably never
-    // issued a terminal decision, so the board retires the stuck card to the reject terminal as a
-    // last-resort discard (every card must reach a terminal). This is a board terminal, NOT a fake human ask.
+    // completed a turn, so the board stops waking it and raises its single owner escalation. Work is never
+    // retired by a guard, and a person decides from here.
     let stuck = service.getCard(card.id);
     sg.commit([{ op: 'set', path: `workflowCards/${card.id}`, value: {
       ...stuck, metadata: { ...stuck.metadata, escalation: { ...stuck.metadata.escalation, attemptCount: 6, nextAttemptAt: 0 } },
@@ -3150,13 +3150,14 @@ links:
     let capped = await service.reconcileWorkflowEscalations({ boardId: DEFAULT_WORKFLOW_BOARD_ID });
     let final = service.getCard(card.id);
 
-    assert.equal(capped.terminated.length, 1, 'at the hard ceiling the board retires the stuck card to a terminal');
-    assert.equal(capped.escalatedToHuman.length, 0, 'still no board-fabricated human handoff');
-    assert.equal(capped.reengaged.length, 0, 'no further re-engagement after the terminal');
-    assert.equal(final.columnId, 'rejected', 'the card reaches the reject terminal (every card resolves)');
-    assert.equal(final.metadata.resolution.status, 'rejected');
-    assert.equal(final.metadata.escalation, undefined, 'the escalation episode is cleared on the terminal');
-    assert.equal(final.recoveryFlags.includes('blocked'), false, 'no silent blocked-in-place flag');
+    assert.equal(capped.terminated.length, 1, 'at the hard ceiling the board ends the loop');
+    assert.equal(capped.terminated[0].kind, 'owner_escalation');
+    assert.equal(capped.reengaged.length, 0, 'no further re-engagement after the owner escalation');
+    assert.equal(final.columnId, 'needs-decision', 'the card waits for the owner');
+    assert.equal(final.metadata.ownerEscalation.cause, 'reengagement_cap');
+    assert.equal(final.metadata.resolution, undefined, 'the work is not retired');
+    let again = await service.reconcileWorkflowEscalations({ boardId: DEFAULT_WORKFLOW_BOARD_ID });
+    assert.equal(again.reengaged.length + again.terminated.length, 0, 'the owner escalation is not re-raised or re-woken');
   });
 
   // S5 (WS-B3): the service derives the closed column set, destructive moves, the active/recovery

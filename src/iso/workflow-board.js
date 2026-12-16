@@ -239,6 +239,7 @@ const CAPACITY_WAIT_LIFECYCLES = [
 // The wait class of a waiting record: what has to happen for the card to move again. Every class is a
 // wait, never a failure (a refused route is a failure and is listed apart).
 const CAPACITY_CAUSE_CLASSES = {
+  context_unavailable: 'context',
   orchestrator_busy: 'orchestrator',
   cooldown: 'quota',
   quota: 'quota',
@@ -911,6 +912,11 @@ const DEFAULT_WORKFLOW_COLUMNS = [
 export const DEFAULT_ROOT_MAX_DEPTH = 6;     // ancestor-chain length under a root (decompose nesting)
 export const DEFAULT_ROOT_MAX_FANOUT = 64;   // total descendants sharing the root
 export const DEFAULT_ROOT_MAX_RUNS = 128;    // cumulative runs charged across the root subtree
+// Anti-loop safety cap of the orchestrator return channel: how many times the board may return one card
+// to the project orchestrator (audit FAIL rework, a refused route, an unreadable context, a failed result
+// delivery, a blocked dependency) without the card's audit passing. Past it the board raises ONE owner
+// escalation instead of waking the orchestrator again. A board may set automation.orchestratorReturnCap.
+export const DEFAULT_ORCHESTRATOR_RETURN_CAP = 8;
 
 const DEFAULT_WORKFLOW_BOARD_AUTOMATION = {
   pickup: 'auto',
@@ -924,6 +930,7 @@ const DEFAULT_WORKFLOW_BOARD_AUTOMATION = {
   autonomyLevel: 5,
   defaultApprovalMode: 'plan',
   globalParallelLimit: 8,
+  orchestratorReturnCap: DEFAULT_ORCHESTRATOR_RETURN_CAP,
   fallbackAgents: ['orchestrator'],
   // A decomposed parent's own work IS the decomposition: once it spawns children, the idea is
   // processed, so it auto-closes to the terminal column instead of lingering in an active lane. The
@@ -1533,6 +1540,9 @@ export function normalizeWorkflowBoardAutomation(input = {}) {
   let leaseTtlMs = positiveIntegerOrUndefined(
     automation.leaseTtlMs ?? automation.lease_ttl_ms,
   );
+  let orchestratorReturnCap = positiveIntegerOrUndefined(
+    automation.orchestratorReturnCap ?? automation.orchestrator_return_cap,
+  );
   return {
     pickup: normalizeKnownValue(
       automation.pickup ?? automation.pickupMode ?? automation.pickup_mode,
@@ -1566,6 +1576,7 @@ export function normalizeWorkflowBoardAutomation(input = {}) {
     defaultApprovalMode: textOrNull(automation.defaultApprovalMode ?? automation.default_approval_mode)
       ?? DEFAULT_WORKFLOW_BOARD_AUTOMATION.defaultApprovalMode,
     globalParallelLimit: globalParallelLimit ?? DEFAULT_WORKFLOW_BOARD_AUTOMATION.globalParallelLimit,
+    orchestratorReturnCap: orchestratorReturnCap ?? DEFAULT_WORKFLOW_BOARD_AUTOMATION.orchestratorReturnCap,
     fallbackAgents: fallbackAgents.length
       ? fallbackAgents
       : [...DEFAULT_WORKFLOW_BOARD_AUTOMATION.fallbackAgents],

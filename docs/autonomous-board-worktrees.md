@@ -109,14 +109,28 @@ conflict detail (branch, base ref, conflicting files) recorded on its metadata.
 The worktree and branch are kept intact so a human can resolve the conflict in
 place. The board never force-merges.
 
-## A refused route parks the card
+## Step outcomes return to the orchestrator
 
-When Agent Pool refuses a run's route (a provider that is not enabled, the tier
-guard, an unknown model), waiting or retrying cannot start it. The run is recorded
-as failed with the refusal in `run.routing`, and the card parks in the
-**needs-decision** lane with the reason, without the `needs_audit` recovery flag,
-so neither recovery nor the audit re-drive starts it again. A capacity refusal is
-different: it waits in the admission queue.
+No worker, auditor, child card or board guard moves a card into the
+**needs-decision** lane. A refused route (a provider that is not enabled, the tier
+guard, an unknown model, a missing skill, an unreadable mandatory context), a run
+stopped on an unauthorized model, an audit FAIL, a failed result delivery, a
+worker's needs_human block and a dependent blocked on its upstream all return the
+card to the project orchestrator with the outcome as a rework escalation. The
+orchestrator decides the next action: rework, another route or skill, a stronger
+model consultation, the next stage, a commit, reject, or an owner question
+(`WORKFLOW_RESULT: needs_human`). A capacity refusal waits in the admission queue,
+and so does a mandatory context that Google Drive fails to serve transiently, a few
+times with a growing delay, before it returns to the orchestrator.
+
+The board's anti-loop cap, `automation.orchestratorReturnCap` (default 8), counts
+these returns until the card's audit passes. Past it, and when a refused or stopped
+orchestrator turn cannot decide for itself, the board raises one owner escalation
+(the card parks with `metadata.ownerEscalation` and one `human_escalated`
+notification) and stops waking the orchestrator. Release tests run before the
+commit decision and are recorded on the audit check and the card as advice; they
+never hold a card. Cards that an earlier version held in the lane return to the
+orchestrator on the next escalation pass; a card a person moved there stays.
 
 ## Reaping each drive pass
 

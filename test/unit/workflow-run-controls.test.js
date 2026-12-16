@@ -85,7 +85,7 @@ describe('workflow run controls', () => {
     }])));
   }
 
-  it('parks a card whose run Agent Pool stopped on an unauthorized model, without a retry, and records requested and actual', async () => {
+  it('returns a card whose run Agent Pool stopped on an unauthorized model to the orchestrator, without a retry, and records requested and actual', async () => {
     harness = createBoardHarness();
     let run = await executing('u1');
     let callsBefore = harness.pool.calls.length;
@@ -105,10 +105,11 @@ describe('workflow run controls', () => {
     let settled = harness.sg.get(`workflowRuns/${run.id}`);
     assert.equal(settled.status, 'error');
     assert.deepEqual([settled.routeCheck.requested, settled.routeCheck.actual, settled.routeCheck.action], [SONNET, [OPUS], 'stop']);
-    assert.equal(card.metadata.escalation.kind, 'needs_decision');
-    assert.equal(card.columnId, 'needs-decision', 'parked in the decision lane, where the escalation timer does not re-engage it');
-    assert.ok(Object.values(harness.sg.get('workflowTransitions')).some(event => event.cardId === 'u1'
-      && event.sideEffects?.some(effect => effect.channel === 'human_escalated')), 'the owner is notified');
+    assert.equal(card.metadata.escalation.kind, 'rework');
+    assert.equal(card.columnId, 'ready', 'returned to the orchestrator, which picks another route');
+    assert.equal(card.metadata.orchestratorReturns.cause, 'route_stopped');
+    assert.equal(Object.values(harness.sg.get('workflowTransitions')).some(event => event.cardId === 'u1'
+      && event.sideEffects?.some(effect => effect.channel === 'human_escalated')), false, 'the owner is not asked below the cap');
     assert.match(card.metadata.escalation.lastEscalation.detail, /claude-opus-5-5 where its route requested claude-sonnet-5-5/);
     assert.equal(card.recoveryFlags.includes('needs_resume'), false, 'not resumed like an interruption');
     assert.equal(card.recoveryFlags.includes('needs_audit'), false, 'not audited as finished work');

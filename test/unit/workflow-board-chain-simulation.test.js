@@ -280,14 +280,16 @@ describe('workflow board chain simulation (liveness to quiescence)', () => {
     assert.equal(verdict.closeKind, 'success');
   });
 
-  it('exhaustion chain: repeated audit failures end at a human or a terminal, never frozen', async () => {
+  it('exhaustion chain: repeated audit failures end at one owner escalation, never frozen or shipped', async () => {
     let result = await runChain([
       'exec_ok', 'audit_fail', 'exec_ok', 'audit_fail',
       'exec_ok', 'audit_fail', 'exec_ok', 'audit_fail',
       'exec_ok', 'audit_fail',
-    ]);
+    ], { filler: 'audit_fail' });
     let verdict = assertLive(result, 'exhaustion');
     assert.notEqual(verdict.closeKind, 'success', 'a never-passing card must not ship');
+    assert.equal(verdict.state, 'parked', 'past the orchestrator return cap the owner decides');
+    assert.ok(verdict.card.metadata.ownerEscalation, 'the park is the board owner escalation');
   });
 
   it('lost-run chain: a resumable interruption re-orchestrates and still ships', async () => {

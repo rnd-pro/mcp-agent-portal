@@ -15,14 +15,15 @@ describe('board model routing arguments', () => {
     });
   });
 
-  it('escalates a rework run one tier with the rework as the recorded reason', () => {
+  it('keeps the tier of a rework run: the orchestrator decides when a stronger model is consulted', () => {
     let args = workItemRoutingArgs({
       metadata: {
         reworkCycles: 2,
       },
     }, 'execute');
-    assert.equal(args.escalation.steps, 1);
-    assert.match(args.escalation.reason, /rework cycle 2/);
+    assert.deepEqual(args, {
+      stage: 'execute',
+    });
   });
 
   it('forwards an owner authorization record for the tier guard', () => {
