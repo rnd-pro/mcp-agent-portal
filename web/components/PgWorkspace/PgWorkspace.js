@@ -79,6 +79,17 @@ export class PgWorkspace extends Symbiote {
     for (const [e, t] of Object.entries(panelTypes)) {
       this.ref.layout.registerPanelType(e, t);
     }
+    // Choosing Console in any panel menu opens it along the bottom edge instead of replacing the panel (same as cv).
+    this.ref.layout.addEventListener('panel-type-select', (event) => {
+      if (event.detail?.type !== 'portal-console') return;
+      event.stopImmediatePropagation();
+      this.ref.layout.openPanel('portal-console', {
+        direction: 'vertical',
+        reuseExisting: true,
+        source: 'panel-menu',
+        uiInvoked: true,
+      });
+    }, true);
 
     // Disable automatic ROUTER/panel subscription in sidebar
     this.ref.sidebar.routerSync = false;

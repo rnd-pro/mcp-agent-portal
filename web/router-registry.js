@@ -104,6 +104,13 @@ export const panelTypes = {
   'skill-meta':   { title: tPortal('text.metadata'),      icon: 'tune',          component: 'pg-skill-metadata' },
   'peer-review':  { title: tPortal('text.peerReview'),    icon: 'forum',         component: 'pg-peer-review' },
   'workflow-exp': { title: tPortal('text.workflows'),     icon: 'account_tree',  component: 'pg-workflow-explorer' },
+  'portal-console': {
+    title: 'Console',
+    icon: 'terminal',
+    headerClose: true,
+    component: 'portal-console-panel',
+    behavior: { importance: 40, minBlockSize: 160, collapse: 'manual', mobileDock: 'end', swipeControl: 'rail' },
+  },
 };
 
 /**
