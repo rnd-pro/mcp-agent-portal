@@ -41,6 +41,12 @@ export const DEFAULT_FIELDS = {
   output: '',
 };
 
+/**
+ * The immutable task number column the queue never writes; its default card field is `cardFields.taskNumber`.
+ * @type {string}
+ */
+export const TASK_NUMBER_COLUMN = 'Task #';
+
 /** @typedef {'iso' | 'date' | 'datetime'} TrackerDateFormat */
 
 function pad(value) {

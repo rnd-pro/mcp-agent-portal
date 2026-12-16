@@ -200,10 +200,12 @@ export function auditVerdictChip(card = {}) {
 // Long-form content stays in the inspector.
 export function cardMetaChips(card = {}, { showProject = true, projectName = (id) => id } = {}) {
   let group = asText(card.resourceGroup ?? card.raw?.resourceGroup);
-  let trackerTaskId = asText((card.metadata ?? card.raw?.metadata)?.tracker?.taskId);
+  let tracker = (card.metadata ?? card.raw?.metadata)?.tracker;
+  let trackerTaskId = asText(tracker?.taskId);
+  let trackerNumber = asText(tracker?.taskNumber);
   return [
     trackerTaskId ? {
-      label: trackerTaskId,
+      label: trackerNumber ? `#${trackerNumber} ${trackerTaskId}` : trackerTaskId,
       icon: 'table_view',
       kind: '',
       title: tPortal('workflow.card.trackerTitle', { taskId: trackerTaskId }),

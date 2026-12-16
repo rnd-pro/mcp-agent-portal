@@ -2,6 +2,7 @@ import { createMainIntake, documentIdOf } from '../orchestration/main-intake.js'
 import { getChat } from '../config-store.js';
 import { daemonPrincipal } from '../server/principal.js';
 import { runReport } from './tracker-reports.js';
+import { TASK_NUMBER_COLUMN } from './tracker-rows.js';
 
 const OUTPUT_EXCERPT_LIMIT = 3500;
 
@@ -56,6 +57,8 @@ function cardIdFor(taskId) {
  * @property {string} [project] the Portal project the task belongs to, by registry id or name (default: the project
  *   of the repository it runs in)
  * @property {string} [resultDocument] the Google Doc the result is delivered to, as a link or a document id
+ * @property {string} [taskNumber] the task number column (default: `Task #`); setting it makes the number part of
+ *   the task input
  */
 
 const CARD_PRIORITIES = {
@@ -204,6 +207,29 @@ export function createBoardDispatcher(options) {
     return rowValue(task, cardFields.resultDocument) || null;
   }
 
+  function rowTaskNumber(task) {
+    return rowValue(task, cardFields.taskNumber ?? TASK_NUMBER_COLUMN);
+  }
+
+  // A stored number survives an empty cell: only a non-empty number is written, and only when it changes.
+  function syncTaskNumber(card, task) {
+    let taskNumber = rowTaskNumber(task);
+    if (!taskNumber || card.metadata?.tracker?.taskNumber === taskNumber) return card;
+    let updated = service.updateWorkItem({
+      cardId: card.id,
+      patch: {
+        metadata: {
+          ...card.metadata,
+          tracker: {
+            ...card.metadata?.tracker,
+            taskNumber,
+          },
+        },
+      },
+    }, context);
+    return updated.ok === false ? card : updated.card ?? card;
+  }
+
   function cardDescription(task) {
     let context = contextFields
       .map(name => [name, String(task.fields[name] ?? '').trim()])
@@ -290,8 +316,9 @@ export function createBoardDispatcher(options) {
       let cardId = cardIdFor(task.taskId);
       let existing = existingCard(cardId);
       if (existing) {
-        main.resumeReclaimed(existing);
-        takeIntake(task, existing);
+        let current = syncTaskNumber(existing, task);
+        main.resumeReclaimed(current);
+        takeIntake(task, current);
         return {
           sessionId: cardId,
         };
@@ -301,6 +328,7 @@ export function createBoardDispatcher(options) {
       let revision = task.revision ?? 1;
       // Named from the first delegation on, so that delegation records the document's baseline revision.
       let resultDocumentId = documentIdOf(rowResultDocument(task));
+      let taskNumber = rowTaskNumber(task);
       let result = await service.createWorkItem({
         id: cardId,
         ...(boardId ? { boardId } : {}),
@@ -316,6 +344,9 @@ export function createBoardDispatcher(options) {
             revision,
             workRevision: revision,
             fingerprint: task.fingerprint ?? null,
+            ...(taskNumber ? {
+              taskNumber,
+            } : {}),
             ...(related.length ? {
               related,
               relatedCardIds,
@@ -347,6 +378,8 @@ export function createBoardDispatcher(options) {
       };
     },
     applyEvent(sessionId, task, event) {
+      let card = existingCard(sessionId);
+      if (card) syncTaskNumber(card, task);
       return main.apply(sessionId, task, event);
     },
     delivered(delivery) {
