@@ -183,7 +183,7 @@ describe('resource groups demo contract', () => {
     assert.ok(serverSource.includes('PROVIDER_REASONING_EFFORTS'), 'agent-pool must normalize reasoning effort by provider');
     assert.ok(serverSource.includes("provider === 'opencode' && effectiveModel"), 'agent-pool model validation must not reject Codex model IDs through the OpenCode catalog');
     assert.ok(codexRunnerSource.includes('model_reasoning_effort'), 'Codex runner must map reasoningEffort to Codex CLI config');
-    assert.ok(claudeRunnerSource.includes('--effort'), 'Claude runner must map reasoningEffort to Claude Code --effort');
+    assert.ok(claudeRunnerSource.includes('effort: requestedEffort'), 'Claude runner must hand reasoningEffort to the run controls, which pass Claude Code --effort');
     assert.ok(schedulerSource.includes('--effort'), 'Claude scheduler runs must map reasoningEffort to Claude Code --effort');
     assert.ok(toolDefinitionsSource.includes('reasoningEffort'), 'agent-pool tool definitions must publish provider reasoning effort metadata');
     assert.equal(toolDefinitionsSource.includes('fallback_profiles'), false, 'agent-pool group schema must not publish legacy fallback_profiles');
