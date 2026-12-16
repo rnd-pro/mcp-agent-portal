@@ -7788,10 +7788,11 @@ export function createWorkflowBoardService(opts = {}) {
             routeReturnToParent(latestCard.parentCardId, mintedReturn, currentNow, principal, ownerReturnDrafts);
           }
         }
-        // Orchestrator reject DECISION: a completed run that emitted `WORKFLOW_RESULT: rejected` retires
-        // the card to the reject terminal with a resolution status instead of advancing it. The decision
-        // is final — clear any escalation episode and the needs_audit flag (nothing left to re-route).
-        let rejectReason = terminal && nextStatus === 'completed' && !settledByDecomposition && !handoffColumnId && !revisionHold
+        // Orchestrator-only terminal decisions (reject / needs_human): workers and auditors never park a card
+        // into needs_human or reject it directly; any non-orchestrator request routes back to the orchestrator.
+        let isOrchestrateRun = (run.routing?.stage ?? null) === 'orchestrate'
+          || cardColumnAction(board, latestCard) === 'orchestrate';
+        let rejectReason = isOrchestrateRun && terminal && nextStatus === 'completed' && !settledByDecomposition && !handoffColumnId && !revisionHold
           ? runRequestsReject(run, runtimeTasks)
           : null;
         if (rejectReason) {
@@ -7805,19 +7806,26 @@ export function createWorkflowBoardService(opts = {}) {
             nextFlags = nextFlags.filter(flag => flag !== 'needs_audit');
           }
         }
-        // Orchestrator human-decision ASK: a completed run that emitted `WORKFLOW_RESULT: needs_human`
-        // raises a `needs_human` escalation (with its question + button options) and stays put — the
-        // parking driver relocates it to the decision lane next pass. Mutually exclusive with reject.
         let humanAsk = !rejectReason && terminal && nextStatus === 'completed' && !settledByDecomposition && !revisionHold
           ? runRequestsHumanDecision(run, runtimeTasks)
           : null;
         if (humanAsk) {
-          nextColumnId = latestCard.columnId;
-          nextMetadata = raiseEscalationMetadata(
-            { ...latestCard, metadata: nextMetadata },
-            { kind: 'needs_human', detail: humanAsk.detail, options: humanAsk.options, runId: run.id, at: completedAt ?? currentNow },
-          );
-          nextFlags = nextFlags.filter(flag => flag !== 'needs_audit');
+          if (isOrchestrateRun) {
+            nextColumnId = latestCard.columnId;
+            nextMetadata = raiseEscalationMetadata(
+              { ...latestCard, metadata: nextMetadata },
+              { kind: 'needs_human', detail: humanAsk.detail, options: humanAsk.options, runId: run.id, at: completedAt ?? currentNow },
+            );
+            nextFlags = nextFlags.filter(flag => flag !== 'needs_audit');
+          } else {
+            let orchestrateCol = board.columns?.find(col => col.automation?.action === 'orchestrate')?.id ?? latestCard.columnId;
+            nextColumnId = orchestrateCol;
+            nextMetadata = raiseEscalationMetadata(
+              { ...latestCard, metadata: nextMetadata },
+              { kind: 'rework', detail: `Worker escalated instead of resolving (routed to orchestrator): ${humanAsk.detail}`, runId: run.id, at: completedAt ?? currentNow },
+            );
+            nextFlags = nextFlags.filter(flag => flag !== 'needs_audit');
+          }
         }
         // Like a refused route, an unauthorized model parks the card in the decision lane: the escalation
         // timer re-engages only cards outside it.
@@ -9127,8 +9135,8 @@ export function createWorkflowBoardService(opts = {}) {
         '  - insufficient_permission: PROPOSE a capable lane (resource group / agent) and let the board gate or a human approve it. Never self-grant rights or approval.',
         '  - insufficient_context: gather and attach the missing context, or decompose an investigation child card, then re-delegate.',
         '  - needs_decision: set a precise blocker question via `workflow_board` `update_item` and stop; this needs a human or higher authority, not another execution attempt.',
-        '  - rework (the common case): re-delegate the fix with the audit findings as acceptance criteria. But if the Detail above says automatic rework is exhausted, do NOT re-route again — decide a terminal: reject the card or, only in the extreme case, ask a human.',
-        '- You own the routing decision when a card returns: rework with corrections (most often), reject (`WORKFLOW_RESULT: rejected`), or — the rare extreme — ask a human (`WORKFLOW_RESULT: needs_human`). The board never decides this for you.',
+        '  - rework (the common case): re-delegate the fix with the audit findings as acceptance criteria. If rework stalls on a technical issue, consult a stronger model first to diagnose the root cause before considering rejection or human escalation.',
+        '- Only the orchestrator routes next statuses and handles non-standard outcomes: rework with corrections (most often), consult a stronger model on technical stalls, reject (`WORKFLOW_RESULT: rejected`), or — strictly for genuine product/owner choices or permission boundaries — ask a human (`WORKFLOW_RESULT: needs_human`).',
         '- When this card is the origin of a decomposed idea and intermediate child returns plus the idea-realization rollup show more work is warranted, you may instead `decompose` another wave of child cards — a legitimate routing choice alongside rework/reject/needs_human. Treat the rollup + rendered returns as the evidence: re-decompose only while the idea is genuinely unrealized; otherwise let it rest closed.',
         '- Permission and approval policy stay board/human-owned; this channel only proposes.',
       ].filter(Boolean).join('\n')
@@ -9209,21 +9217,28 @@ export function createWorkflowBoardService(opts = {}) {
         '- Place required proof marker lines after the report body and before any `WORKFLOW_RESULT:` line.',
       ].join('\n')
       : '';
+    let isOrchestrate = !isAudit && (
+      args.stage === 'orchestrate'
+      || cardColumnAction(ensureBoard(card.boardId), card) === 'orchestrate'
+    );
     let outputContract = [
       '',
       '',
       'Board-first orchestration requirements:',
       '- Treat the workflow card and workflow run as the task source of truth; the chat is only the execution channel.',
-      '- For broad work with independent scopes, use `workflow_board` action `decompose` to create child cards with owners and acceptance criteria before doing or delegating the child work.',
+      ...(isOrchestrate ? [
+        '- For broad work with independent scopes, use `workflow_board` action `decompose` to create child cards with owners and acceptance criteria before doing or delegating the child work.',
+        '- Move ready child cards through the workflow board so their runs, chats, task ids, checks, and transitions remain visible in board state and development maps.',
+        '- Aggregate child-card results only after verifying their evidence against current files and runtime state.',
+      ] : [
+        '- Never ask the human directly and never advance or park board statuses yourself; return all outcomes and blockers to the orchestrator.',
+      ]),
       '- Do not ask the user to approve workflow tool calls from inside a workflow item; approval policy is owned by the host runner and blocked tools must be handled as runtime evidence.',
       ...(isAudit ? [
         '- For this audit task, do not retry blocked `workflow_board` calls through the CLI fallback; report the audit verdict with the required proof marker instead.',
       ] : [
-        `- If a Codex MCP call to \`workflow_board\` returns \`user cancelled MCP tool call\` or \`empty_result\`, immediately retry the same public workflow_board call through the CLI fallback: \`${workflowBoardCliFallback(projectRoot)}\`. Replace \`<json-args>\` with the exact JSON arguments for the workflow_board action.`,
-        '- If `workflow_board` is unavailable, permission-blocked, approval-blocked, or the agent cannot call it directly, use the same CLI fallback before reporting that the workflow is blocked.',
+        `- If a \`workflow_board\` MCP call returns \`user cancelled MCP tool call\`, \`empty_result\`, or is unavailable, permission-blocked, approval-blocked, immediately retry the same public action through the CLI fallback: \`${workflowBoardCliFallback(projectRoot)}\`. Replace \`<json-args>\` with the exact JSON arguments for the workflow_board action.`,
       ]),
-      '- Move ready child cards through the workflow board so their runs, chats, task ids, checks, and transitions remain visible in board state and development maps.',
-      '- Aggregate child-card results only after verifying their evidence against current files and runtime state.',
       '',
       'Final response contract:',
       '- Start with the workflow outcome: completed, blocked, or needs_follow_up.',
@@ -9233,12 +9248,18 @@ export function createWorkflowBoardService(opts = {}) {
       '- Do not end with an introduction to a report; include the report itself.',
       proofMarkerContract,
       '- End with `WORKFLOW_RESULT: completed`, `WORKFLOW_RESULT: blocked`, or `WORKFLOW_RESULT: needs_follow_up`.',
-      '- Orchestrator terminal DECISIONS — use only when routing a card you own, on a clean finish:',
-      '  - `decompose` (action via `workflow_board`) — when you own a decomposed idea and the rendered intermediate returns + idea-realization rollup show it is not yet realized, mint another wave of child cards instead of closing. This is a legitimate re-engagement choice alongside rework/reject/needs_human; re-decompose only while the idea is genuinely unrealized.',
-      '  - `WORKFLOW_RESULT: rejected` — the card is not worth completing; it retires to the reject terminal. Put the reason on an `ESCALATION_DETAIL:` line.',
-      '  - `WORKFLOW_RESULT: needs_human` — the extreme case: you genuinely cannot decide and must ask a human. Put the question on `ESCALATION_DETAIL:`, optional button choices on `ESCALATION_OPTIONS: choice a | choice b | choice c`. Write the question and every option label in the user\'s language (match the locale the user communicates in) — a person reads them. The card parks in the decision lane until a human answers, then the answer returns to you.',
+      ...(isOrchestrate ? [
+        '- Orchestrator-only terminal DECISIONS (never available to workers or auditors):',
+        '  - `decompose` (action via `workflow_board`) — when you own a decomposed idea and the rendered intermediate returns + idea-realization rollup show it is not yet realized, mint another wave of child cards instead of closing.',
+        '  - `WORKFLOW_RESULT: rejected` — the card is not worth completing; it retires to the reject terminal. Put the reason on an `ESCALATION_DETAIL:` line.',
+        '  - `WORKFLOW_RESULT: needs_human` — last resort ONLY after strong-model consultation cannot unblock a genuine product/owner decision or permission boundary (never for routine technical bugs, test failures, or missing skills). Put the question on `ESCALATION_DETAIL:`, optional button choices on `ESCALATION_OPTIONS: choice a | choice b | choice c` in the user\'s language.',
+      ] : []),
       '- If you end with `WORKFLOW_RESULT: blocked`, emit a typed escalation on the lines just above it so the orchestrator can route it:',
-      '  - `ESCALATION_KIND:` one of insufficient_permission, insufficient_context, needs_decision, needs_human, rework',
+      ...(isOrchestrate ? [
+        '  - `ESCALATION_KIND:` one of insufficient_permission, insufficient_context, needs_decision, rework',
+      ] : [
+        '  - `ESCALATION_KIND:` one of insufficient_permission, insufficient_context, rework (never `needs_human` — always return to the orchestrator)',
+      ]),
       '  - `ESCALATION_DETAIL:` one line — exactly what is missing and why you cannot self-resolve it',
       '  - `ESCALATION_SUGGESTION:` optional — the capability, context, or decision that would unblock it',
       '  - Never self-grant rights or approval; permission and approval stay board/human-owned.',

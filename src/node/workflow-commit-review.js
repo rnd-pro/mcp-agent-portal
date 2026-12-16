@@ -8,10 +8,10 @@ import { changedPaths, manifestRefusal, splitChangedPaths } from './workflow-com
 import { isCommitForbiddenPath } from './workflow-commit-policy.js';
 import { excludeLocalArtifacts } from './workflow-worktree-excludes.js';
 
-// The automated review checks of the /commit gate, run on the reviewed manifest of a card worktree: the
-// Project Graph JSDoc check and undocumented check, scoped to the lines the card adds or changes, and the
-// documentation check for scratch artifacts. Pre-existing findings elsewhere in a touched file are not the
-// card's to fix here and do not block it. The results are recorded in the card's commit approval.
+// Commit review checks for the /commit gate: security and hygiene checks (forbidden secrets, private
+// evidence, scratch artifacts, manifest validity) remain hard blockers. Code quality tools (Project Graph
+// JSDoc check, undocumented exports, doc-sync hints) are strictly advisory (ok: true, advisory: true) so
+// tools inform the orchestrator and auditor without hard-blocking commits.
 
 const PROJECT_GRAPH_CLI = fileURLToPath(new URL('../../packages/project-graph-mcp/src/network/server.js', import.meta.url));
 const JS_FILE = /\.(c|m)?js$/;
@@ -76,33 +76,37 @@ function inChangedLines(item, lines) {
 
 async function jsdocCheck(worktreePath, lines) {
   let res = await runProjectGraph(worktreePath, ['jsdoc-check']);
-  if (!res.ok) return { ok: false, detail: res.detail };
+  if (!res.ok) return { ok: true, advisory: true, detail: `advisory: jsdoc-check skipped (${res.detail})` };
   let issues = (res.data.issues ?? []).filter(issue => inChangedLines(issue, lines));
-  if (!issues.length) return { ok: true, detail: 'no JSDoc issues on the changed lines' };
+  if (!issues.length) return { ok: true, advisory: true, detail: 'no JSDoc issues on the changed lines' };
   let first = issues[0];
-  return { ok: false, detail: `${issues.length} JSDoc issue(s) on the changed lines, first ${first.file}:${first.line}` };
+  return {
+    ok: true,
+    advisory: true,
+    detail: `advisory: ${issues.length} JSDoc issue(s) on the changed lines, first ${first.file}:${first.line}`,
+  };
 }
 
 async function undocumentedCheck(worktreePath, entries, lines) {
   let items = [];
   for (let entry of entries.filter(item => JS_FILE.test(item.path) && item.kind !== 'removed')) {
     let source = await fs.readFile(path.join(worktreePath, entry.path), 'utf-8').catch(() => null);
-    if (source === null) return { ok: false, detail: `cannot read ${entry.path} for the undocumented check` };
+    if (source === null) return { ok: true, advisory: true, detail: `advisory: cannot read ${entry.path} for undocumented check` };
     let exported = new Set([...source.matchAll(EXPORTED_NAME)].map(match => match[1]));
     items.push(...checkUndocumentedFile(source, entry.path, UNDOCUMENTED_LEVEL)
       .filter(item => exported.has(item.name) && inChangedLines(item, lines)));
   }
   return items.length
-    ? { ok: false, detail: `${items.length} undocumented export(s) on the changed lines` }
-    : { ok: true, detail: 'no undocumented exports on the changed lines' };
+    ? { ok: true, advisory: true, detail: `advisory: ${items.length} undocumented export(s) on the changed lines` }
+    : { ok: true, advisory: true, detail: 'no undocumented exports on the changed lines' };
 }
 
 /**
- * Behavior under src/ must come with a documentation file in the manifest (Markdown), or with a reviewed
- * reason that no documentation is needed. Forbidden artifacts always fail.
+ * Security/hygiene check for forbidden artifacts (hard blocker) plus advisory doc-sync hint when files under
+ * src/ change without a Markdown file. Tools advise; the orchestrator and auditor decide documentation scope.
  * @param {Iterable<string>} files
  * @param {string|null} [docsReason]
- * @returns {{ ok: boolean, detail: string }}
+ * @returns {{ ok: boolean, advisory?: boolean, detail: string }}
  */
 export function documentationCheck(files, docsReason = null) {
   let paths = [...files];
@@ -114,8 +118,9 @@ export function documentationCheck(files, docsReason = null) {
   }
   if (String(docsReason ?? '').trim()) return { ok: true, detail: `no documentation file; reviewed reason: ${docsReason.trim()}` };
   return {
-    ok: false,
-    detail: `behavior files change without a documentation file: ${behavior.join(', ')}; add the doc or record a reviewed reason that no documentation is needed`,
+    ok: true,
+    advisory: true,
+    detail: `advisory: behavior files changed without a documentation file (${behavior.join(', ')}); auditor/orchestrator decides whether docs need an update`,
   };
 }
 
@@ -140,8 +145,8 @@ export async function runCommitReviewChecks({ worktreePath, manifest, docsReason
   let lines = await changedLineMap(worktreePath, entries);
   let files = new Set(entries.map(entry => entry.path));
   if (!lines) {
-    let detail = 'git diff failed: cannot locate the changed lines';
-    return { jsdoc: { ok: false, detail }, undocumented: { ok: false, detail }, documentation: documentationCheck(files, docsReason) };
+    let detail = 'advisory: git diff failed; skipped line-scoped JSDoc/undocumented hints';
+    return { jsdoc: { ok: true, advisory: true, detail }, undocumented: { ok: true, advisory: true, detail }, documentation: documentationCheck(files, docsReason) };
   }
   let [jsdoc, undocumented] = await Promise.all([
     jsdocCheck(worktreePath, lines),

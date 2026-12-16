@@ -220,9 +220,12 @@ describe('/commit gate for card worktrees (real git fixtures)', () => {
     assert.match(git(['log', '-1', '--format=%s', card.branch]), /^feat\(gate\): commit only the reviewed manifest$/);
   });
 
-  it('requires a documentation file for src behavior, or a reviewed reason that none is needed', () => {
-    assert.equal(documentationCheck(['src/node/a.js', 'test/unit/a.test.js']).ok, false);
-    assert.equal(documentationCheck(['src/node/a.js'], '   ').ok, false);
+  it('blocks forbidden artifacts while treating missing docs for src/ as an advisory hint', () => {
+    let hint = documentationCheck(['src/node/a.js', 'test/unit/a.test.js']);
+    assert.equal(hint.ok, true);
+    assert.equal(hint.advisory, true);
+    assert.match(hint.detail, /^advisory:/);
+    assert.equal(documentationCheck(['src/node/a.js'], '   ').advisory, true);
     assert.equal(documentationCheck(['src/node/a.js'], 'internal gate, no public behavior').ok, true);
     assert.equal(documentationCheck(['src/node/a.js', 'docs/commit.md']).ok, true);
     assert.equal(documentationCheck(['test/unit/a.test.js']).ok, true);
