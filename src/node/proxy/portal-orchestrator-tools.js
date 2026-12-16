@@ -7,6 +7,7 @@ import {
   parseTaskStateResult,
 } from './orchestration-development-map.js';
 import { extractFinalAgentResponse } from './task-router.js';
+import { INVALID_SESSION_ID_MESSAGE, validSessionId } from '../session-id.js';
 import { updateChatSettings } from '../chat-events/config-events.js';
 import {
   WORKFLOW_BOARD_TOOLS,
@@ -1276,6 +1277,7 @@ export async function handlePortalOrchestratorTool(
     let chatId = getChatId(args);
     let sessionId = args.sessionId || args.session_id;
     if (!chatId || !sessionId) return errorResult('Missing chatId or sessionId.');
+    if (!validSessionId(sessionId)) return errorResult(INVALID_SESSION_ID_MESSAGE);
     sg.updateChatSession(chatId, sessionId);
     broadcastChat(proxyManager, chatId);
     return textResult({ ok: true, chatId, hasSession: true });

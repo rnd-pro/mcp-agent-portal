@@ -4,6 +4,7 @@
  * @module api-routes-projects
  */
 import { getStateGraph } from '../state-graph.js';
+import { INVALID_SESSION_ID_MESSAGE, validSessionId } from '../session-id.js';
 import { mergeClientChatMessages } from '../chat-events/chat-event.js';
 import { updateChatSettings } from '../chat-events/config-events.js';
 import { projectTabsFor } from '../project-tabs.js';
@@ -553,6 +554,7 @@ export function createProjectRoutes(deps = {}) {
       try {
         let { chatId, sessionId } = await parseBody(req);
         if (!chatId || !sessionId) return json(res, { error: 'Missing chatId or sessionId' }, 400);
+        if (!validSessionId(sessionId)) return json(res, { error: INVALID_SESSION_ID_MESSAGE }, 400);
         let sg = getGraph();
         sg.updateChatSession(chatId, sessionId);
         json(res, { ok: true });

@@ -1,4 +1,5 @@
 import { getStateGraph } from '../state-graph.js';
+import { validSessionId } from '../session-id.js';
 import { isProcessAlive } from '../ops/process.js';
 import { fetchTaskResult } from './mcp-helpers.js';
 import {
@@ -22,17 +23,6 @@ export { formatProviderFallbackMessage } from '../chat-events/run-events.js';
 const TERMINAL_TYPES = new Set(['done', 'error', 'cancelled', 'lost']);
 const TASK_EVENT_CACHE_LIMIT = 200;
 const ROUTE_EVENT_TYPES = new Set(['route_refused', 'route_violation']);
-const SESSION_ID_SHAPE = /^[A-Za-z0-9][A-Za-z0-9_-]{7,127}$/;
-
-/**
- * Accepts a session id of 8 to 128 characters: letters, digits, `_` and `-`, starting with a letter or digit.
- * Used by both the completion path and the session event path before a chat stores the id.
- * @param {unknown} value
- * @returns {string | null}
- */
-function validSessionId(value) {
-  return typeof value === 'string' && SESSION_ID_SHAPE.test(value) ? value : null;
-}
 
 export function isTerminalTaskNotificationType(type) {
   return TERMINAL_TYPES.has(type);
