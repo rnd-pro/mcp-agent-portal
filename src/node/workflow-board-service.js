@@ -9945,19 +9945,24 @@ export function createWorkflowBoardService(opts = {}) {
       : null;
     let resumed = continuity?.resume === true;
     let resumeTasks = resumed ? await readRuntimeTasks(context) : null;
-    let prompt = resumed
-      ? reworkDeltaBrief({
+    let workItemArgs = { ...args, stage: routedStage, projectSession: projectSession?.record ?? null };
+    let reworkInput = resumed
+      ? {
         reason: reworkFindingsOf(card, resumeTasks),
         changedBody: previousExecutor.inputRevision !== workRevisionOf(card) ? card.body : null,
         changedCriteria: changedCriteriaOf(previousExecutor.acceptanceCriteria, card.acceptanceCriteria),
         stopped: stoppedRunOf(previousExecutor, resumeTasks),
         remaining: card.acceptanceCriteria,
-      })
-      : buildWorkItemPrompt(card, {
-        ...args,
-        stage: routedStage,
-        projectSession: projectSession?.record ?? null,
-      });
+      }
+      : null;
+    let prompt = reworkInput ? reworkDeltaBrief(reworkInput) : buildWorkItemPrompt(card, workItemArgs);
+    // A fresh session (the resumed one has no transcript) starts from the full brief, not from the delta.
+    let fallbackPrompt = reworkInput
+      ? [
+        buildWorkItemPrompt(card, workItemArgs),
+        reworkDeltaBrief({ ...reworkInput, sessionHoldsBrief: false }),
+      ].join('\n\n')
+      : null;
     // A card that waited for capacity re-sends the same prompt: the chat keeps it once.
     let lastMessage = lastConversationMessage(stateGraph.getChat(chatId)?.messages);
     if (!(lastMessage?.role === 'user' && lastMessage.text === prompt)) {
@@ -9979,6 +9984,7 @@ export function createWorkflowBoardService(opts = {}) {
       context_mode: args.context_mode === 'off' ? 'off' : 'auto',
       ...workItemRoutingArgs(card, routedStage),
       work_item: cardWorkItem(card),
+      ...(fallbackPrompt ? { fallback_prompt: fallbackPrompt } : {}),
     };
     let selectedSkills = [...new Set([
       ...textArray(args.selected_skills ?? args.selectedSkills),

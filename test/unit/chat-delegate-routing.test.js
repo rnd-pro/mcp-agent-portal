@@ -199,6 +199,8 @@ describe('chat delegate routing', () => {
       prompt: 'Continue same route',
     }, { stateGraph: sg, source: 'test' });
     assert.equal(inherited.args.session_id, 'claude-session');
+    assert.match(inherited.args.fallback_prompt, /earlier messages of this chat are not available/);
+    assert.ok(inherited.args.fallback_prompt.endsWith(inherited.args.prompt));
 
     let switched = await prepareDelegateTaskCall(proxyManager, 'delegate_task', {
       chat_id: chat.id,
@@ -206,6 +208,7 @@ describe('chat delegate routing', () => {
       resource_group: 'orchestration-readonly',
     }, { stateGraph: sg, source: 'test' });
     assert.equal(switched.args.session_id, undefined);
+    assert.equal(switched.args.fallback_prompt, undefined);
     assert.equal(switched.args.resource_group, 'orchestration-readonly');
     assert.equal(switched.delegationPolicy.accessMode, null);
     assert.equal(switched.delegationPolicy.accessModeSource, 'agent_pool_resource_group');

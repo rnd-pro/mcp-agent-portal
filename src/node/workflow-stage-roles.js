@@ -177,14 +177,17 @@ export function runLimitStopText({ reason, limitSeconds }) {
 
 /**
  * The rework brief of a resumed session: the trigger reason (the audit findings or the rejection) and only the
- * instructions that changed since the confirmed checkpoint. The session already holds the full brief. A run
- * the run limit stopped before it finished carries the stop and what the acceptance criteria still require.
- * @param {{ reason?: string|null, changedBody?: string|null, changedCriteria?: string[], stopped?: { reason: string, limitSeconds: number }|null, remaining?: string[] }} delta
+ * instructions that changed since the confirmed checkpoint. A session that holds the full brief is told so; a
+ * fresh session is not, because the brief is sent with the delta. A run the run limit stopped before it finished
+ * carries the stop and what the acceptance criteria still require.
+ * @param {{ reason?: string|null, changedBody?: string|null, changedCriteria?: string[], stopped?: { reason: string, limitSeconds: number }|null, remaining?: string[], sessionHoldsBrief?: boolean }} delta
  * @returns {string}
  */
-export function reworkDeltaBrief({ reason = null, changedBody = null, changedCriteria = [], stopped = null, remaining = [] }) {
+export function reworkDeltaBrief({ reason = null, changedBody = null, changedCriteria = [], stopped = null, remaining = [], sessionHoldsBrief = true }) {
   let lines = [
-    'REWORK of the work above. Your session already holds the full brief; apply only this delta.',
+    sessionHoldsBrief
+      ? 'REWORK of the work above. Your session already holds the full brief; apply only this delta.'
+      : 'REWORK of the work above. Apply the audit findings and the changes below.',
   ];
   if (textOrNull(reason)) lines.push('', 'Audit findings and rework reason:', '<<<', reason, '>>>');
   if (stopped) {

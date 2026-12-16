@@ -188,11 +188,14 @@ export class TaskRouter {
       }
     }
 
-    if ((meta || isTerminalTaskNotificationType(type)) && type !== 'event') {
+    let sessionId = validSessionId(data?.sessionId);
+    let sessionReport = type === 'session' && sessionId;
+    if ((meta || isTerminalTaskNotificationType(type) || sessionReport) && type !== 'event') {
       let taskUpdate = {
         ...(meta || {}),
         type,
         updatedAt: Date.now(),
+        ...(sessionReport ? { sessionId } : {}),
       };
 
       if (isTerminalTaskNotificationType(type)) {
@@ -208,8 +211,7 @@ export class TaskRouter {
 
     let chatWsServer = this.mcpProxy.chatWsServer;
     let chatId = chatWsServer?.taskChatMap.get(taskId) ?? data?.meta?.chatId ?? findChatForTask(this, taskId);
-    let sessionId = validSessionId(data?.sessionId);
-    if (type === 'session' && chatId && sessionId) sg.updateChatSession(chatId, sessionId);
+    if (sessionReport && chatId) sg.updateChatSession(chatId, sessionId);
 
     // ── Phase 1: Atomically update chat.messages[] on server ──
     let metaDelta = null;

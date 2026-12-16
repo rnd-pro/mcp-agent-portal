@@ -10,3 +10,23 @@ export const INVALID_SESSION_ID_MESSAGE = 'Invalid sessionId: expected 8 to 128 
 export function validSessionId(value) {
   return typeof value === 'string' && SESSION_ID_SHAPE.test(value) ? value : null;
 }
+
+/**
+ * @typedef {object} TaskSessionStateGraph
+ * @property {(path: string) => any} get
+ * @property {(chatId: string) => { pendingTaskId?: string|null }|null|undefined} getChat
+ * @property {(chatId: string, sessionId: string) => unknown} updateChatSession
+ */
+
+/**
+ * Gives a chat the session of its pending task. A session reported before the chat was linked to the task
+ * is kept on the task record, so the link applies it. An older task never overwrites the chat's session.
+ * @param {TaskSessionStateGraph} stateGraph
+ * @param {string} taskId
+ * @param {string} chatId
+ */
+export function applyTaskSessionToChat(stateGraph, taskId, chatId) {
+  if (stateGraph.getChat(chatId)?.pendingTaskId !== taskId) return;
+  let sessionId = validSessionId(stateGraph.get(`tasks/${taskId}`)?.sessionId);
+  if (sessionId) stateGraph.updateChatSession(chatId, sessionId);
+}
