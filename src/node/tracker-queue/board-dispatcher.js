@@ -1,6 +1,27 @@
 import { createMainIntake, documentIdOf } from '../orchestration/main-intake.js';
+import { getChat } from '../config-store.js';
 import { daemonPrincipal } from '../server/principal.js';
 import { runReport } from './tracker-reports.js';
+
+const OUTPUT_EXCERPT_LIMIT = 3500;
+
+function answerExcerpt(chatId) {
+  if (!chatId) return '';
+  try {
+    let chat = getChat(chatId);
+    let messages = Array.isArray(chat?.messages) ? chat.messages : [];
+    let last = messages.filter(m => m?.role === 'agent' || m?.role === 'assistant').at(-1);
+    let raw = String(last?.text ?? last?.content ?? '').trim();
+    if (!raw) return '';
+    let cleaned = raw.replace(/\n*WORKFLOW_RESULT:\s*\S+[\s\S]*$/i, '').trim();
+    if (!cleaned) return '';
+    return cleaned.length > OUTPUT_EXCERPT_LIMIT
+      ? `${cleaned.slice(0, OUTPUT_EXCERPT_LIMIT - 1).trimEnd()}…`
+      : cleaned;
+  } catch {
+    return '';
+  }
+}
 
 /** @typedef {import('./tracker-rows.js').TrackerTask} TrackerTask */
 
@@ -188,12 +209,15 @@ export function createBoardDispatcher(options) {
   // episode), or waits for something else (capacity, a dependency, a backoff timer...).
   function progressReport(card, column) {
     let waiting = service.cardWaiting(card.id);
-    if (column?.automation?.action === 'await_human' || waiting?.reason === 'human') {
+    if (column?.automation?.action === 'await_human' || waiting?.reason === 'human' || waiting?.reason === 'run_error') {
       let escalation = card.metadata?.escalation;
+      let runErrorReason = waiting?.reason === 'run_error'
+        ? (waiting.detail ?? waiting.message ?? 'run_error')
+        : null;
       return {
         state: 'waiting',
         kind: 'decision',
-        reason: escalation?.lastEscalation?.detail ?? escalation?.detail ?? column?.title ?? column?.id ?? 'decision',
+        reason: runErrorReason ?? escalation?.lastEscalation?.detail ?? escalation?.detail ?? column?.title ?? column?.id ?? 'decision',
       };
     }
     if (waiting) {
@@ -341,10 +365,12 @@ export function createBoardDispatcher(options) {
       let answerChatId = service.getRunsForCard(card.id)
         .filter(run => run.status === 'completed' && run.routing?.stage === 'execute' && run.chatId)
         .at(-1)?.chatId ?? card.entityRefs?.chatId ?? null;
+      let excerpt = answerExcerpt(answerChatId);
+      let header = `Board ${board.id}, card ${card.id} (${column.title ?? column.id})${published}${answerChatId ? `; answer in chat ${answerChatId}` : ''}`;
       return {
         state: failed ? 'failed' : 'done',
         revision: card.metadata?.tracker?.revision ?? null,
-        output: `Board ${board.id}, card ${card.id} (${column.title ?? column.id})${published}${answerChatId ? `; answer in chat ${answerChatId}` : ''}`,
+        output: excerpt ? `${header}\n\n${excerpt}` : header,
         ...finishNotification(card, failureNotice),
       };
     },

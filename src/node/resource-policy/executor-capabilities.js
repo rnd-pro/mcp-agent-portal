@@ -28,8 +28,8 @@ export const EXECUTOR_CAPABILITIES = Object.freeze([
 const BUILT_IN_CAPABILITIES = {
   claude: [...EXECUTOR_CAPABILITIES],
   codex: ['code-edit', 'shell', 'mcp-hub', 'session-resume'],
-  antigravity: ['code-edit', 'shell'],
-  opencode: ['code-edit', 'shell', 'session-resume'],
+  antigravity: ['code-edit', 'shell', 'session-resume'],
+  opencode: ['code-edit', 'shell', 'mcp-hub', 'session-resume', 'run-guard', 'read-only-guard'],
   kimi: ['code-edit', 'shell'],
 };
 
