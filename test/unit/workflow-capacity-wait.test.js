@@ -339,7 +339,7 @@ describe('workflow board: resource waiting is not failure (F2)', () => {
     pool.answer = refusalResult(message, { reason: 'provider_disabled', terminal: true, provider: 'codex', until: null, retryAfterMs: null });
     await service.orchestrateWorkItem({ cardId: card.id, mode: 'manual', force: true });
     let current = service.getCard(card.id);
-    assert.equal(current.columnId, 'ready');
+    assert.equal(current.columnId, 'quality-audit');
     assert.deepEqual(current.recoveryFlags, []);
     assert.equal(current.metadata.escalation.kind, 'rework');
     assert.equal(current.metadata.orchestratorReturns.cause, 'route_refused');
@@ -350,6 +350,10 @@ describe('workflow board: resource waiting is not failure (F2)', () => {
     service.updateWorkflowBoard({ patch: { mode: 'autonomous' }, actor: 'test', reason: 'test' });
     clock += 10 * 60_000;
     await service.reconcileWorkflowRuntimeTasks({ boardId: board.id }, new Map(), { drive: true });
+    await service.reconcileWorkflowEscalations({ boardId: board.id });
+    clock += 10 * 60_000;
+    await service.drainWorkflowQueue(board.id, {});
+    assert.equal(service.getCard(card.id).columnId, 'quality-audit', 'the orchestrator turn runs where the card rests');
     assert.equal(pool.calls.filter(call => call.stage === 'audit').length, 1, 'the refused audit is not started again');
     assert.deepEqual(pool.calls.slice(1).map(call => call.stage), ['orchestrate'], 'the orchestrator decides the next route');
   });

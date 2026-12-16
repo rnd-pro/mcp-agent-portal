@@ -1,0 +1,161 @@
+import { afterEach, beforeEach, describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+
+import { agentPrincipal } from '../../src/node/server/principal.js';
+import { createBoardHarness } from './fixtures/orchestration-board.js';
+
+// The board moves no card on an outcome: a worker, an auditor or a guard delivers it to the project
+// orchestrator, which alone moves the card.
+describe('workflow board: no automatic card move', () => {
+  let harness;
+
+  beforeEach(() => {
+    harness = createBoardHarness();
+  });
+
+  afterEach(async () => {
+    await harness.close();
+    harness.remove();
+  });
+
+  let card = () => harness.service.getCard('task');
+  let stages = () => harness.pool.calls.map(call => call.route.stage);
+
+  async function wake() {
+    await harness.service.reconcileWorkflowEscalations({ boardId: harness.board.id });
+    harness.clock.value += 60 * 60 * 1000;
+    await harness.service.drainWorkflowQueue(harness.board.id, {});
+  }
+
+  // The orchestrator's plan hands the card to execute; the executor finishes.
+  async function executed(report = 'Done.\nWORKFLOW_RESULT: completed') {
+    harness.readyCard('task');
+    await harness.service.orchestrateWorkItem({ cardId: 'task', force: true });
+    await harness.finish('task', 'Plan: do the work.\nWORKFLOW_RESULT: completed');
+    await harness.service.drainWorkflowQueue(harness.board.id, {});
+    await harness.finish('task', report);
+  }
+
+  // The audit verdict as the reconcile tick reads it.
+  async function judged(text) {
+    let runtimeTasks = new Map(harness.runOf('task').taskIds.map(taskId => [taskId, {
+      id: taskId,
+      status: 'completed',
+      completedAt: harness.clock.value,
+      events: [
+        {
+          text,
+        },
+      ],
+    }]));
+    await harness.service.reconcileWorkflowRuntimeTasks({ boardId: harness.board.id }, runtimeTasks, { drive: true });
+  }
+
+  function transitionByTurn(toColumnId) {
+    let run = harness.runOf('task');
+    return harness.service.requestWorkflowTransition({
+      cardId: 'task',
+      toColumnId,
+      reason: 'The orchestrator decides.',
+    }, {
+      principal: agentPrincipal({ slug: run.leaseOwner }),
+    });
+  }
+
+  it('keeps a finished execution in place and wakes the orchestrator there, without running it again', async () => {
+    await executed();
+    assert.equal(card().columnId, 'in-progress');
+    await harness.service.drainWorkflowQueue(harness.board.id, {});
+    assert.deepEqual(stages(), ['orchestrate', 'execute'], 'the finished stage is not admitted again');
+
+    await wake();
+
+    assert.equal(card().columnId, 'in-progress');
+    assert.deepEqual(stages(), ['orchestrate', 'execute', 'orchestrate']);
+    assert.match(harness.pool.calls.at(-1).prompt, /the card stays in column "in-progress"/);
+    assert.match(harness.pool.calls.at(-1).prompt, /toColumnId: "quality-audit"/);
+  });
+
+  it('starts the audit only after the orchestrator moved the card, and leaves the verdict where it is', async () => {
+    await executed();
+    await wake();
+
+    let moved = await transitionByTurn('quality-audit');
+    assert.equal(moved.status, 'accepted');
+    await harness.finish('task', 'Sent to the audit.\nWORKFLOW_RESULT: completed');
+    await harness.service.drainWorkflowQueue(harness.board.id, {});
+    assert.equal(stages().at(-1), 'audit');
+
+    await judged('A criterion is unmet.\nCOMPLETION_PROOF: FAIL');
+    assert.equal(card().columnId, 'quality-audit');
+    await wake();
+    assert.equal(card().columnId, 'quality-audit');
+    assert.equal(stages().at(-1), 'orchestrate');
+
+  });
+
+  it('lets the orchestrator turn move its own card back out of execution, and no other agent', async () => {
+    await executed('Blocked.\nESCALATION_KIND: rework\nWORKFLOW_RESULT: blocked');
+    assert.equal(card().columnId, 'in-progress');
+    await wake();
+
+    let other = await harness.service.requestWorkflowTransition({
+      cardId: 'task',
+      toColumnId: 'ready',
+      reason: 'Not the lease owner.',
+    }, {
+      principal: agentPrincipal({ slug: 'backend-engineer' }),
+    });
+    assert.notEqual(other.status, 'accepted');
+    assert.equal(card().columnId, 'in-progress');
+    assert.equal((await transitionByTurn('ready')).status, 'accepted');
+    assert.equal(card().columnId, 'ready');
+  });
+
+  it('returns a turn that decided nothing, up to the return cap, then asks the owner once', async () => {
+    harness.service.updateWorkflowBoard({
+      patch: {
+        automation: {
+          orchestratorReturnCap: 2,
+        },
+      },
+      actor: 'test',
+      reason: 'test',
+    });
+    await executed();
+    for (let turn = 0; turn < 3; turn += 1) {
+      await wake();
+      await harness.finish('task', 'Looked at it.\nWORKFLOW_RESULT: completed');
+    }
+
+    assert.equal(card().columnId, 'needs-decision');
+    assert.equal(card().metadata.ownerEscalation.cause, 'no_decision');
+    let calls = harness.pool.calls.length;
+    await wake();
+    assert.equal(harness.pool.calls.length, calls, 'nothing loops past the cap');
+    assert.equal(stages().filter(stage => stage === 'execute').length, 1, 'the finished execution never ran again');
+  });
+
+  it('wakes the orchestrator again after a failed turn, a bounded number of times', async () => {
+    await executed();
+    await wake();
+    await harness.finish('task', 'The model call failed.', 'error');
+    assert.equal(card().columnId, 'in-progress');
+    await wake();
+    assert.deepEqual(stages(), ['orchestrate', 'execute', 'orchestrate', 'orchestrate']);
+    for (let turn = 0; turn < 10; turn += 1) {
+      await harness.finish('task', 'The model call failed.', 'error');
+      await wake();
+    }
+    assert.equal(card().columnId, 'needs-decision', 'the re-engagement cap hands it to the owner');
+    assert.equal(stages().filter(stage => stage === 'execute').length, 1);
+    assert.ok(harness.pool.calls.length < 12, 'the wakes stop');
+  });
+
+  it('shows a card resting for the orchestrator as waiting', async () => {
+    await executed();
+    let waiting = harness.service.cardWaiting('task');
+    assert.equal(waiting?.owner, 'orchestrator');
+    assert.equal(card().columnId, 'in-progress');
+  });
+});

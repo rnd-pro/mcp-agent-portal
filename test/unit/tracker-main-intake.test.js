@@ -122,7 +122,7 @@ describe('MAIN tracker intake and input revisions', () => {
 
     await harness.finish(cardId, 'Wrote one page.');
     assert.equal(harness.sg.get(`workflowRuns/${executeRun.id}`).status, 'completed');
-    assert.equal(service.getCard(cardId).columnId, 'ready', 'the finished stage hands the card to the orchestrate column');
+    assert.equal(service.getCard(cardId).columnId, 'in-progress', 'the finished stage leaves the card for the orchestrator to move');
     assert.notEqual(service.getCard(cardId).metadata.plan?.runId, executeRun.id, 'the result waits for the orchestrator decision');
     await service.reconcileWorkflowEscalations({ boardId: harness.board.id });
     let woken = harness.runOf(cardId);

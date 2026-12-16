@@ -7,6 +7,7 @@ import path from 'node:path';
 import { StateGraph } from '../../src/node/state-graph.js';
 import { createWorkflowBoardService } from '../../src/node/workflow-board-service.js';
 import { humanPrincipal } from '../../src/node/server/principal.js';
+import { decideTurn } from './support/sim-orchestrator.js';
 
 // Board chain simulation: drive the REAL reconcile tick (the exact production cycle) over the
 // default autonomous board with a virtual clock and a simulated agent-pool, enumerating worker
@@ -20,7 +21,7 @@ import { humanPrincipal } from '../../src/node/server/principal.js';
 // This is the executable form of the occupancy guarantee `escalateStaleCards` promises; a chain
 // that quiesces "frozen" is a real stall bug, the class the AU01–AU21 audit hunted by hand.
 
-const MAX_ITERATIONS = 60;
+const MAX_ITERATIONS = 120;
 const MAX_IDLE_JUMPS = 6;
 const HOUR_MS = 60 * 60 * 1000;
 
@@ -155,8 +156,9 @@ describe('workflow board chain simulation (liveness to quiescence)', () => {
     let lastHash = null;
     let idleJumps = 0;
 
-    let applyOutcome = (task) => {
-      let outcome = OUTCOMES[queue.shift() ?? filler];
+    let applyOutcome = async (task) => {
+      let decision = await decideTurn(service, sg, task.id);
+      let outcome = decision ? { status: 'completed', text: decision } : OUTCOMES[queue.shift() ?? filler];
       task.status = outcome.status;
       task.updatedAt = simNow;
       task.completedAt = simNow;
@@ -169,7 +171,7 @@ describe('workflow board chain simulation (liveness to quiescence)', () => {
         completedAt: simNow,
         events: outcome.text ? [{ text: outcome.text }] : [],
       }, 'sim');
-      outcomesApplied.push(outcome);
+      if (!decision) outcomesApplied.push(outcome);
     };
 
     let stateHash = () => {
@@ -196,7 +198,7 @@ describe('workflow board chain simulation (liveness to quiescence)', () => {
       await service.reconcileTick.tickOnce();
       let applied = false;
       for (let task of pool.tasks.values()) {
-        if (task.status === 'running') { applyOutcome(task); applied = true; }
+        if (task.status === 'running') { await applyOutcome(task); applied = true; }
       }
       if (!applied && repliesLeft > 0) {
         let live = service.getCard(card.id);

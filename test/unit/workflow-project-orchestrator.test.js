@@ -193,7 +193,7 @@ describe('project orchestrator sessions', () => {
     assert.equal(runOf('task').projectOrchestrator, null);
 
     await finish('task', 'Done: changed src/node/x.js.\nWORKFLOW_RESULT: completed');
-    assert.equal(service.getCard('task').columnId, 'quality-audit');
+    assert.equal(service.getCard('task').columnId, 'in-progress', 'the finished work waits for the orchestrator to move it');
   });
 
   // R6-11 live: a rework turn after a failed audit cleared the escalation and sent the card straight back to audit.
@@ -382,7 +382,8 @@ describe('project orchestrator sessions', () => {
     assert.equal(runOf('gated').preparation.stage, 'execute');
 
     await finish('gated', 'Renamed the flag.\nWORKFLOW_RESULT: completed');
-    assert.equal(service.getCard('gated').columnId, 'quality-audit', 'the audit stage still runs');
+    assert.equal(service.getCard('gated').columnId, 'in-progress', 'the board does not send it to audit by itself');
+    await service.requestWorkflowTransition({ cardId: 'gated', toColumnId: 'quality-audit', reason: 'Ready for review.' });
     await service.orchestrateWorkItem({ cardId: 'gated', force: true });
     let audit = pool.calls.at(-1);
     assert.equal(audit.stage, 'audit');

@@ -859,11 +859,25 @@ describe('release tail delivers the result document', () => {
     assert.equal(run.routing.reason, 'document_not_allowed');
   });
 
+  // The audit PASS closes nothing by itself: the orchestrator records its decision and the close delivers.
+  async function driveAndDecide(cardId) {
+    await drive(cardId);
+    assert.equal(service.getCard(cardId).columnId, 'quality-audit');
+    assert.equal(doc.writes.length, 0, 'nothing is delivered before the decision');
+    let decided = await service.commitCardForCard({
+      cardId,
+      decision: 'no_commit',
+      reason: 'The result is the document.',
+    });
+    assert.equal(decided.ok, true, decided.reason);
+    await drive(cardId);
+  }
+
   it('writes the work result onto the baseline and closes the card', async () => {
     createService();
     plantAuditedCard('delivered', '3');
 
-    await drive('delivered');
+    await driveAndDecide('delivered');
 
     let card = service.getCard('delivered');
     assert.equal(card.columnId, 'done');
@@ -882,10 +896,10 @@ describe('release tail delivers the result document', () => {
     plantAuditedCard('refused', '3');
     doc.failWrite = refusal('permission_denied', 'update_doc: The caller does not have permission');
 
-    await drive('refused');
+    await driveAndDecide('refused');
 
     let card = service.getCard('refused');
-    assert.equal(card.columnId, 'ready');
+    assert.equal(card.columnId, 'quality-audit', 'the return moves no card');
     assert.equal(card.metadata.escalation.kind, 'rework');
     assert.equal(card.metadata.orchestratorReturns.cause, 'result_delivery');
     assert.match(card.metadata.escalation.lastEscalation.detail, /may not write the document/);
@@ -898,10 +912,10 @@ describe('release tail delivers the result document', () => {
     createService();
     plantAuditedCard('changed', '2');
 
-    await drive('changed');
+    await driveAndDecide('changed');
 
     let card = service.getCard('changed');
-    assert.equal(card.columnId, 'ready');
+    assert.equal(card.columnId, 'quality-audit');
     assert.equal(card.metadata.escalation.kind, 'rework');
     assert.match(card.metadata.escalation.lastEscalation.detail, /changed since the work started/);
     assert.equal(card.metadata.resultDelivery.status, 'conflict');

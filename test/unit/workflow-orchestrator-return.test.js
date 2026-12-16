@@ -142,7 +142,7 @@ describe('workflow board: every step outcome returns to the project orchestrator
     await service.orchestrateWorkItem({ cardId: 'skill', mode: 'manual', force: true });
 
     let returned = service.getCard('skill');
-    assert.equal(returned.columnId, 'ready', 'the card is back with the orchestrator, not in the decision lane');
+    assert.equal(returned.columnId, 'in-progress', 'the card is back with the orchestrator and stays put, not in the decision lane');
     assert.equal(returned.metadata.escalation.kind, 'rework');
     assert.match(returned.metadata.escalation.lastEscalation.detail, /selected_skill_missing/);
     assert.match(returned.metadata.escalation.lastEscalation.detail, /1 of 2 returns/);
@@ -157,7 +157,7 @@ describe('workflow board: every step outcome returns to the project orchestrator
 
     // The same refusal keeps coming back: past the cap the board asks the owner once and stops waking.
     for (let refusal = 2; refusal <= 3; refusal += 1) {
-      seed('skill', { columnId: 'in-progress', lifecycle: 'idle', metadata: { escalation: undefined } });
+      seed('skill', { columnId: 'in-progress', lifecycle: 'idle', metadata: { escalation: undefined, orchestratorTurn: undefined } });
       for (let run of runsOf('skill')) sg.commit([{ op: 'set', path: `workflowRuns/${run.id}`, value: { ...run, status: 'completed' } }], 'test');
       sg.commit([{ op: 'delete', path: 'workflowLeases/skill' }], 'test');
       pool.answer = routeRefusal('selected_skill_missing', 'Still not in Team Memory.');
@@ -192,14 +192,15 @@ describe('workflow board: every step outcome returns to the project orchestrator
     clock += 60 * 60 * 1000;
     await service.drainWorkflowQueue(board.id, {});
     let returned = service.getCard('drive');
-    assert.equal(returned.columnId, 'ready', 'the retries ran out: the orchestrator decides');
+    assert.equal(returned.columnId, 'in-progress', 'the retries ran out: the orchestrator decides where the card goes');
     assert.equal(returned.metadata.orchestratorReturns.cause, 'route_refused');
     assert.match(returned.metadata.escalation.lastEscalation.detail, /mandatory_context_unavailable/);
 
     card('drive-lasting');
     pool.answer = routeRefusal('mandatory_context_unavailable', 'The Team Memory document does not exist.');
     await service.orchestrateWorkItem({ cardId: 'drive-lasting', mode: 'manual', force: true });
-    assert.equal(service.getCard('drive-lasting').columnId, 'ready', 'a lasting context failure returns at once');
+    assert.equal(service.getCard('drive-lasting').metadata.orchestratorReturns.cause, 'route_refused', 'a lasting context failure returns at once');
+    assert.equal(service.getCard('drive-lasting').columnId, 'in-progress');
   });
 
   it('(c) audit FAIL keeps returning past the former rework limit of 3 and ends at the cap in one owner escalation', async () => {
@@ -248,7 +249,8 @@ describe('workflow board: every step outcome returns to the project orchestrator
     });
     let woke = await service.reconcileWorkflowEscalations({ boardId: board.id });
     assert.ok(woke.reengaged.some(item => item.cardId === 'commit'), 'the orchestrator is woken to decide the commit failure');
-    assert.equal(service.getCard('commit').columnId, 'ready', 'the card is back in the orchestrate stage');
+    assert.equal(service.getCard('commit').columnId, 'quality-audit', 'the wake moves no card');
+    assert.ok(service.getCard('commit').metadata.orchestratorTurn, 'an orchestrator turn is due on it');
     assert.equal(service.getCard('commit').metadata.commitDecisionPending.runId, 'run-audit', 'the commit wait is kept');
     assert.equal(ownerNotifications('commit').length, 0);
   });

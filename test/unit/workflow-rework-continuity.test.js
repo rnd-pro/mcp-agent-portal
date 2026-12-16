@@ -324,7 +324,7 @@ describe('rework continuity, findings and timeout chat', () => {
       elapsedSeconds: 1500,
     });
     runtimeTasks.length = 0;
-    assert.equal(service.getCard(cardId).columnId, 'quality-audit');
+    assert.equal(service.getCard(cardId).columnId, 'in-progress');
     sg.merge(`workflowCards/${cardId}`, { columnId: 'in-progress' });
     addAuditRun(cardId, { id: 'run-audit-1', startedAt: 5000, report: 'FAIL: the empty state is missing.' });
     sendToRework(service, cardId, firstRunId, { kind: 'rework', detail: 'Audit finding.' }, 'error');

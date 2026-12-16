@@ -10,6 +10,7 @@ import { evaluateHostAdmission } from '../../packages/agent-pool-mcp/src/runner/
 import { claudeRunGuard, decideToolUse } from '../../packages/agent-pool-mcp/src/runner/claude-run-guard.js';
 import { checkpointPromptBlock } from '../../src/node/orchestration/turn-context.js';
 import { projectOrchestratorKey } from '../../src/node/project-orchestrators.js';
+import { agentPrincipal } from '../../src/node/server/principal.js';
 
 const ROWS = [
   {
@@ -183,7 +184,8 @@ describe('4G acceptance trace (isolated)', () => {
     assert.deepEqual(execute.taskIds.filter(taskId => stops.includes(taskId)), [], 'the board stops no task');
     await h.finish('tracker-t-1', 'Wrote one page.');
     assert.equal(h.sg.get(`workflowRuns/${execute.id}`).status, 'completed');
-    assert.equal(open('tracker-t-1').columnId, 'ready', 'the stale result is held and the card waits for the orchestrator');
+    assert.equal(open('tracker-t-1').columnId, 'in-progress', 'the stale result is held and the card stays put for the orchestrator');
+    assert.ok(open('tracker-t-1').metadata.orchestratorTurn, 'an orchestrator turn is due');
     h.service.updateWorkflowBoard({ patch: { automation: { recovery: 'auto', returnWake: 'auto' } }, actor: 'test', reason: 'The orchestrator is woken by returns.' });
     await h.service.reconcileWorkflowEscalations({ boardId: h.board.id });
     let card = open('tracker-t-1');
@@ -253,7 +255,7 @@ describe('4G acceptance trace (isolated)', () => {
       },
     }));
     quotaWindow.rejected = true;
-    await h.finish('tracker-t-1', 'Monthly and yearly prices in src/prices.js.');
+    await h.finish('tracker-t-1', 'Monthly and yearly prices in src/prices.js.\nNEXT_STAGE: execute');
     let calls = h.pool.calls.length;
     await h.service.drainWorkflowQueue(h.board.id, {});
     let waiting = h.service.cardWaiting('tracker-t-1');
@@ -312,6 +314,19 @@ describe('4G acceptance trace (isolated)', () => {
     let checkout = open('tracker-t-1').metadata.worktree?.path ?? repo;
     fs.writeFileSync(path.join(checkout, 'src', 'prices.js'), 'export function monthlyPrice(plan) {\n  return plan.monthly;\n}\n\nexport function yearlyPrice(plan) {\n  return plan.monthly * 12;\n}\n');
     await h.finish('tracker-t-1', 'Monthly and yearly prices are shown.');
+    // The card stays in execution: the project orchestrator is woken and moves it to audit itself.
+    assert.equal(open('tracker-t-1').columnId, 'in-progress');
+    await h.service.reconcileWorkflowEscalations({ boardId: h.board.id });
+    let turn = h.runOf('tracker-t-1');
+    assert.equal(turn.routing.stage, 'orchestrate');
+    await h.service.requestWorkflowTransition({
+      cardId: 'tracker-t-1',
+      toColumnId: 'quality-audit',
+      reason: 'The work is ready for review.',
+    }, {
+      principal: agentPrincipal({ slug: turn.leaseOwner }),
+    });
+    await h.finish('tracker-t-1', 'Moved to audit.');
     // The stage driver call for the card's next column action (the harness board has manual pickup).
     await h.service.orchestrateWorkItem({ cardId: 'tracker-t-1' });
     let audit = h.runOf('tracker-t-1');
