@@ -1083,7 +1083,7 @@ export class GroupManager extends Symbiote {
       .catch(() => {})
       .then(() => this._mcpCall('create_group', payload))
       .then(result => {
-        if (payload.roles?.subagent) this._groupsWithMissingSubagent.delete(group);
+        if (payload.roles && Object.hasOwn(payload.roles, 'subagent')) this._groupsWithMissingSubagent.delete(group);
         return result;
       });
     this._saveQueues.set(group.name, saving);
