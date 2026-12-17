@@ -167,6 +167,18 @@ describe('release tests outside the reconcile tick', () => {
     assert.deepEqual(service.auditBoardLiveness(DEFAULT_WORKFLOW_BOARD_ID).frozen, []);
   });
 
+  it('shows the wait through every service instance over the same board state', async () => {
+    plantAuditedCard('waits');
+    await tick();
+
+    let httpService = createWorkflowBoardService({
+      stateGraph: sg,
+      projectRoot: tmpDir,
+      readReleaseTestLease: () => lease,
+    });
+    assert.equal(httpService.cardWaiting('waits').cause, 'host_memory');
+  });
+
   it('starts one test per card and revision and takes its result on a later tick', async () => {
     plantAuditedCard('waits');
     await tick();

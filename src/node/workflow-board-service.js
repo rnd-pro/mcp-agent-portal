@@ -890,6 +890,7 @@ export function createWorkflowBoardService(opts = {}) {
   }
 
   let releaseTests = createReleaseTests({
+    stateGraph,
     run: runReleaseTests,
     readLease: readTestLease,
     now,

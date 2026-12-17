@@ -1,6 +1,8 @@
 // Release tests outside the reconcile tick. A test waits for a host lease without a limit, so the release
 // tail starts it here, goes on with the other cards and takes the result on a later pass. A card has one
-// entry, bound to the revision it tests; a restart of the portal drops the entries and the tail starts over.
+// entry, bound to the revision it tests. The entries belong to the board state, not to one board service: the
+// HTTP routes read the board through their own service instances. A restart of the portal drops the entries
+// and the tail starts over.
 
 const SETTLE_GRACE_MS = 50;
 
@@ -15,16 +17,28 @@ const SETTLE_GRACE_MS = 50;
  * @property {Promise<void>} settled
  */
 
+/** @type {WeakMap<object, Map<string, ReleaseTestEntry>>} */
+let entriesByState = new WeakMap();
+
+function entriesOf(stateGraph) {
+  let entries = entriesByState.get(stateGraph);
+  if (!entries) {
+    entries = new Map();
+    entriesByState.set(stateGraph, entries);
+  }
+  return entries;
+}
+
 /**
  * @param {object} options
+ * @param {object} options.stateGraph the board state the tests belong to
  * @param {(cwd: string, options: {signal: AbortSignal, onStart: (pid: number) => void}) => Promise<object>} options.run
  * @param {(pid: number) => object|null} options.readLease the host lease held by a process
  * @param {() => number} options.now
  * @param {() => void} options.onResult a result arrived after the pass that asked for it
  */
-export function createReleaseTests({ run, readLease, now, onResult }) {
-  /** @type {Map<string, ReleaseTestEntry>} */
-  let entries = new Map();
+export function createReleaseTests({ stateGraph, run, readLease, now, onResult }) {
+  let entries = entriesOf(stateGraph);
 
   function leaseOf(entry) {
     return entry.pid && !entry.result ? readLease(entry.pid) : null;
