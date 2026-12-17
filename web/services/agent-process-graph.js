@@ -460,6 +460,7 @@ export function buildAgentProcessGraphModel({ chat = null, chats = [], childChat
       model: rootChat.model || null,
       requestedEffort: rootRun.effort.requested,
       effectiveEffort: rootRun.effort.effective,
+      effortMismatch: rootRun.effort.mismatch,
     },
     metadata: { description: rootRun.description },
   }));

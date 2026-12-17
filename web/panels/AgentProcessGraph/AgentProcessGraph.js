@@ -419,6 +419,15 @@ export class AgentProcessGraph extends Symbiote {
         this._stat('tool time', formatDurationMs(developmentMap.toolUsageMs) || '0ms'),
       );
     }
+    // The canvas draws no node description, so the model and effort of the open chat are written here.
+    let root = model.nodes.find(node => node.id === model.metadata.rootNodeId);
+    if (root?.metadata?.description) {
+      let run = document.createElement('span');
+      run.className = 'graph-explorer-stat apg-run';
+      run.textContent = root.metadata.description;
+      run.toggleAttribute('data-mismatch', root.params.effortMismatch === true);
+      stats.unshift(run);
+    }
     this._stats.replaceChildren(...stats);
   }
 

@@ -220,5 +220,14 @@ canvas-graph {
 
 .apg-stats {
   min-width: 0;
+  flex-wrap: wrap;
+}
+
+.apg-run {
+  flex: 1 0 100%;
+}
+
+.apg-run[data-mismatch] {
+  color: var(--sn-sys-warning);
 }
 `;
