@@ -152,6 +152,20 @@ describe('workflow runtime reconcile — token aggregation', () => {
     assert.deepEqual(sg.get(`workflowRuns/${runId}`).effortCheck, { requested: 'high', effective: 'low', mismatch: true });
   });
 
+  it('keeps the stored effort check when Agent Pool lists the same task without one', async () => {
+    let runId = plantRunningCard('listed', ['task-l']);
+    let effortCheck = { requested: 'high', effective: 'high', mismatch: false };
+    sg.merge('tasks/task-l', { status: 'done', completedAt: 1400, effortCheck });
+    let proxyManager = {
+      requestFromChild: async () => ({ content: [{ type: 'text', text: JSON.stringify({ tasks: [{ id: 'task-l', status: 'done', completedAt: 1400 }] }) }] }),
+    };
+
+    await service.getBoardProjectionWithRuntime({ boardId: DEFAULT_WORKFLOW_BOARD_ID, reconcileRuntime: true }, { proxyManager });
+
+    assert.equal(sg.get(`workflowRuns/${runId}`).status, 'completed');
+    assert.deepEqual(sg.get(`workflowRuns/${runId}`).effortCheck, effortCheck);
+  });
+
   it('backfills run.chatId from the run task so each pass links to its own chat', async () => {
     let created = service.createOrUpdateCard({
       id: 'chatlink', title: 'Chat link', body: 'x', columnId: 'quality-audit', projectId: 'agent-portal',

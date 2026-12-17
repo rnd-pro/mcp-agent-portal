@@ -11393,7 +11393,15 @@ export function createWorkflowBoardService(opts = {}) {
     let tasks = Array.isArray(parsed) ? parsed : (parsed.tasks || []);
     for (let task of tasks) {
       let id = task?.id || task?.taskId;
-      if (id) tasksById.set(id, { id, ...task, runtimeSource: 'agent_pool' });
+      if (!id) continue;
+      // Agent Pool's list has no effort check: the one the task router stored with the result is kept.
+      let effortCheck = tasksById.get(id)?.effortCheck;
+      tasksById.set(id, {
+        id,
+        ...(effortCheck ? { effortCheck } : {}),
+        ...task,
+        runtimeSource: 'agent_pool',
+      });
     }
     let systemLoad = resolveRuntimeSystemLoad(context, parsed);
     return {
