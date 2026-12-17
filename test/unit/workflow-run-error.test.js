@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { quotaExhaustion, runErrorText } from '../../src/node/workflow-run-error.js';
+import { quotaExhaustion, runErrorText, threadBusy } from '../../src/node/workflow-run-error.js';
 
 test('runErrorText takes the first task error and shortens it', () => {
   let tasks = new Map([['a', { status: 'error' }], ['b', { error: `  limit\n${'x'.repeat(600)} ` }]]);
@@ -18,4 +18,10 @@ test('quotaExhaustion reads the provider reset time and ignores other errors', (
   assert.equal(nextDay.retryAt, new Date(2026, 11, 18, 9, 5).getTime() + 60000);
   assert.equal(quotaExhaustion('rate limit', now).retryAt, now + 30 * 60000);
   assert.equal(quotaExhaustion('thread-store conflict', now), null);
+});
+
+test('threadBusy asks for a short wait only when the thread is held by another writer', () => {
+  let now = 1_000_000;
+  assert.equal(threadBusy('thread-store conflict: thread 01a already has an active writer', now).retryAt, now + 30000);
+  assert.equal(threadBusy('usage limit', now), null);
 });

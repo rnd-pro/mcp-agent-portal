@@ -3,6 +3,8 @@ const QUOTA_PATTERN = /usage limit|rate limit|quota (?:exceeded|exhausted)|out o
 const RETRY_CLOCK_PATTERN = /try again at (\d{1,2}):(\d{2})\s*(AM|PM)/i;
 const QUOTA_DEFAULT_WAIT_MS = 30 * 60 * 1000;
 const QUOTA_RETRY_MARGIN_MS = 60 * 1000;
+const THREAD_BUSY_PATTERN = /already has an active writer/i;
+const THREAD_BUSY_WAIT_MS = 30 * 1000;
 
 function taskErrorText(task) {
   let error = task?.error ?? task?.result?.error ?? null;
@@ -45,4 +47,15 @@ export function quotaExhaustion(text, now) {
   retry.setHours(hours, Number(clock[2]), 0, 0);
   if (retry.getTime() <= now) retry.setDate(retry.getDate() + 1);
   return { retryAt: retry.getTime() + QUOTA_RETRY_MARGIN_MS };
+}
+
+/**
+ * Whether the run's session thread was still held by the writer of the run before it (a new turn started in the same
+ * second the previous one ended), and from when a new run may take it. The holder lets go within moments, so the wait is short.
+ * @param {string|null|undefined} text
+ * @param {number} now epoch milliseconds
+ * @returns {{ retryAt: number }|null}
+ */
+export function threadBusy(text, now) {
+  return THREAD_BUSY_PATTERN.test(String(text ?? '')) ? { retryAt: now + THREAD_BUSY_WAIT_MS } : null;
 }

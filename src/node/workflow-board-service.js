@@ -129,7 +129,7 @@ import {
   taskWorkerState,
 } from './workflow-run-liveness.js';
 import { lastWorkflowResult, nextStageRequest, proofLineVerdicts } from './workflow-run-markers.js';
-import { quotaExhaustion, runErrorText } from './workflow-run-error.js';
+import { quotaExhaustion, runErrorText, threadBusy } from './workflow-run-error.js';
 import { groupTolerances } from './resource-policy/group-tolerances.js';
 import { createOwnerControls } from './owner-controls/owner-controls.js';
 import { cardUsageShares } from '../iso/workflow-card-facts.js';
@@ -6060,6 +6060,7 @@ export function createWorkflowBoardService(opts = {}) {
     let earlierFailures = existing?.history?.length ?? 0;
     let environmentFailure = Boolean(errorText) && earlierFailures < (tolerances.environmentFailureLimit ?? INFRASTRUCTURE_FAILURE_LIMIT);
     let waitUntil = quota?.retryAt
+      ?? (environmentFailure ? threadBusy(errorText, currentNow)?.retryAt : null)
       ?? (environmentFailure
         ? currentNow + Math.min((tolerances.backoffMs ?? DEFAULT_ESCALATION_BACKOFF_MS) * 2 ** earlierFailures, tolerances.maxBackoffMs ?? MAX_ESCALATION_BACKOFF_MS)
         : null);
