@@ -358,6 +358,7 @@ function loadResourceGroupPreferences() {
         policy: config.policy || null,
         max_agents: config.max_agents || null,
         timeout: config.timeout || null,
+        tolerances: config.tolerances || null,
       });
       // Preferred models by provider
       if (config.model && !seen.has(`${provider}:${config.model}`)) {

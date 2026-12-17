@@ -303,6 +303,21 @@ pg-group-manager {
   text-align: center;
 }
 
+.gm-tolerances {
+  grid-column: 1 / -1;
+}
+
+.gm-tolerances summary {
+  cursor: pointer;
+  color: var(--sn-sys-on-surface-dim);
+  font-size: 11px;
+}
+
+.gm-tolerances label {
+  display: block;
+  margin-top: 6px;
+}
+
 .gm-column-config label,
 .gm-add-profile {
   min-width: 0;

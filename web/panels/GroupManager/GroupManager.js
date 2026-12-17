@@ -29,6 +29,13 @@ const PROVIDERS = ['codex', 'claude', 'opencode', 'antigravity'];
 const DEFAULT_CHAT_AGENT = 'orchestrator';
 const DEFAULT_ROLE_COLUMNS = ['main', 'orchestrate', 'execute', 'audit', 'consult', 'subagent'];
 const APPROVAL_MODES = ['yolo', 'auto_edit', 'plan'];
+// The tolerances a group role may set (value of the key, in the unit shown): attempts and waits of the work run on its models.
+const TOLERANCE_FIELDS = [
+  ['maxAttempts', 'attempts'], ['environmentFailureLimit', 'attempts'], ['orchestratorReturnCap', 'attempts'],
+  ['backoffMs', 'ms'], ['maxBackoffMs', 'ms'],
+  ['auditStartRetries', 'attempts'], ['auditStartRetryMs', 'ms'], ['lostTaskResumeLimit', 'attempts'],
+  ['runStaleMs', 'ms'], ['heartbeatFreshnessMs', 'ms'], ['columnStaleAgeMs', 'ms'],
+];
 const GROUPS_SCOPE = {
   project: 'global',
   tab: 'resource-groups',
@@ -553,6 +560,25 @@ export class GroupManager extends Symbiote {
 
     config.replaceChildren(rotationLabel, maxLabel, approvalLabel, timeoutLabel);
 
+    let tolerances = makeElement('details', 'gm-tolerances');
+    let tolerancesTitle = document.createElement('summary');
+    tolerancesTitle.textContent = tPortal('groupBoard.tolerances');
+    tolerances.replaceChildren(tolerancesTitle, ...TOLERANCE_FIELDS.map(([key, unit]) => {
+      let label = document.createElement('label');
+      let text = makeElement('span', '', tPortal(`groupBoard.tolerance.${key}`));
+      let input = document.createElement('input');
+      input.type = 'number';
+      input.min = '1';
+      input.dataset.tolerance = key;
+      input.dataset.group = group.name;
+      input.value = group.tolerances?.[key] ?? '';
+      input.placeholder = tPortal('groupBoard.default');
+      input.title = unit === 'ms' ? tPortal('groupBoard.toleranceMs') : tPortal('groupBoard.toleranceCount');
+      label.replaceChildren(text, input);
+      return label;
+    }));
+    config.append(tolerances);
+
     let profileList = makeElement('div', 'gm-profile-list');
     profileList.dataset.dropGroup = group.name;
     profileList.replaceChildren(
@@ -692,6 +718,22 @@ export class GroupManager extends Symbiote {
         group[el.dataset.field] = value;
         await this._commitEdit([group], () => {
           group[el.dataset.field] = previous;
+        });
+      };
+    });
+
+    this.ref.board.querySelectorAll('[data-tolerance]').forEach(el => {
+      el.onchange = async () => {
+        let group = this._findGroup(el.dataset.group);
+        if (!group) return;
+        let previous = group.tolerances;
+        let next = { ...previous };
+        let value = Number(el.value);
+        if (el.value && Number.isInteger(value) && value >= 1) next[el.dataset.tolerance] = value;
+        else delete next[el.dataset.tolerance];
+        group.tolerances = Object.keys(next).length ? next : null;
+        await this._commitEdit([group], () => {
+          group.tolerances = previous;
         });
       };
     });
@@ -1111,6 +1153,7 @@ export class GroupManager extends Symbiote {
           timeout: entry.timeout ?? undefined,
           allowed_tools: entry.allowed_tools ?? entry.allowedTools ?? undefined,
           rotation_mode: entry.rotation_mode || 'error_fallback',
+          tolerances: entry.tolerances ?? undefined,
         };
       }
     }
@@ -1131,6 +1174,7 @@ export class GroupManager extends Symbiote {
       allowed_tools: group.allowed_tools ?? group.allowedTools ?? undefined,
       opencode_catalog_override: group.opencode_catalog_override ?? undefined,
       rotation_mode: group.rotation_mode || 'error_fallback',
+      tolerances: group.tolerances ?? undefined,
       model_tier: group.model_tier || undefined,
     };
   }
