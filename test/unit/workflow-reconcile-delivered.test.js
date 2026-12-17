@@ -74,7 +74,6 @@ describe('reconcile_delivered closes delivered work idempotently', () => {
         reapOrphanWorktrees: async () => [],
         branchAheadOfBase: async () => ({ ok: true, count: 0 }),
       },
-      probeReleaseTests: async () => ({ available: false }),
     });
     service.updateWorkflowBoard({ mode: 'autonomous', automation: { publishMode: 'manual' } }, { gatedBy: 'board.control' });
   }

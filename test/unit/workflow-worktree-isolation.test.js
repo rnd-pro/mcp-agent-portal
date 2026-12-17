@@ -102,7 +102,6 @@ describe('per-card worktree isolation (service wiring)', () => {
       proxyManager: makeLedgerProxy(),
       defaultPrincipal: humanPrincipal({ transport: { channel: 'loopback' }, label: 'local-human' }),
       worktreeOps: stub,
-      probeReleaseTests: async () => ({ available: false }),
     });
   });
 
@@ -325,7 +324,7 @@ describe('per-card worktree isolation (service wiring)', () => {
       stateGraph: sg, now: () => now++, makeId: (prefix) => `${prefix}-${++idSeq}`,
       projectRoot: tmpDir, proxyManager: makeLedgerProxy(),
       defaultPrincipal: humanPrincipal({ transport: { channel: 'loopback' }, label: 'local-human' }),
-      worktreeOps: stub, probeReleaseTests: async () => ({ available: false }),
+      worktreeOps: stub,
     });
     autonomous();
   }

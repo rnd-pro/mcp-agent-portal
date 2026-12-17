@@ -91,12 +91,6 @@ describe('release tail follows the deliverable', () => {
         }),
       },
       probeReleaseGate: () => gate,
-      probeReleaseTests: async () => {
-        calls.push('tests');
-        return {
-          available: false,
-        };
-      },
     });
     service.updateWorkflowBoard({
       mode: 'autonomous',

@@ -87,9 +87,7 @@ describe('workflow board fleet simulation (multi-card liveness)', () => {
         removeWorktree: async () => ({ ok: true }),
         reapOrphanWorktrees: async () => [],
       },
-      probeReleaseTests: async () => ({ available: false }),
       probeReleaseGate: SIM_RELEASE_GATE,
-      changesetTouchesCode: () => false,
       defaultPrincipal: humanPrincipal({ transport: { channel: 'loopback' }, label: 'sim-human' }),
     });
     cleanups.push(async () => {

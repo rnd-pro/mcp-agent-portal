@@ -66,9 +66,6 @@ export function openTestBoard(dataDir, { onDelegate = () => {} } = {}) {
       hasDiff: false,
       hygiene: true,
     }),
-    probeReleaseTests: async () => ({
-      available: false,
-    }),
   });
   service.updateWorkflowBoard({
     mode: 'autonomous',

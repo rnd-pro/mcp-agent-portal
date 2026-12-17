@@ -68,8 +68,7 @@ import {
   runCommitReviewChecks,
   verifyStoredCommitApproval,
 } from './workflow-worktree.js';
-import { changesetTouchesCode, probeReleaseGate, probeReleaseTests, readReleaseTestLease } from './workflow-board-probes.js';
-import { createReleaseTests } from './workflow-release-tests.js';
+import { probeReleaseGate } from './workflow-board-probes.js';
 import { createCardDelivery } from './workflow-card-delivery.js';
 import {
   CONTEXT_RETRY_LIMIT,
@@ -741,15 +740,9 @@ export function createWorkflowBoardService(opts = {}) {
       console.warn(`[workflow-board] ${frozen.length} frozen card(s) on board ${boardId ?? '?'}:`,
         frozen.map(item => `${item.cardId}@${item.columnId}`).join(', '));
     },
-    // Release-gate test verification (proof-contract). Injectable so the unit harness can stub it
-    // instead of spawning a real `npm` subprocess; defaults to the module-level probe.
-    probeReleaseTests: runReleaseTests = probeReleaseTests,
-    readReleaseTestLease: readTestLease = readReleaseTestLease,
-    // Working-tree clean-diff/hygiene probe + changeset classifier. Both shell out to real `git` in the
-    // card's cwd; injectable (mirroring probeReleaseTests) so a harness can drive the release tail
-    // without provisioning a real repo — the module-level probes stay the production default.
+    // Working-tree clean-diff/hygiene probe. It shells out to real `git` in the card's cwd; injectable so a
+    // harness can drive the release tail without provisioning a real repo.
     probeReleaseGate: runReleaseGate = probeReleaseGate,
-    changesetTouchesCode: runChangesetTouchesCode = changesetTouchesCode,
     // Trusted-embedder seam. `defaultPrincipal` is the committing identity for direct,
     // in-process callers (and the unit-test harness) that do not flow through the HTTP/MCP
     // seams. PRODUCTION wiring (web-server routes, MCP tool handler) never sets it, so the
@@ -887,32 +880,6 @@ export function createWorkflowBoardService(opts = {}) {
 
   function cardArtifactRevision(card) {
     return workingContentRevision(cardWorkingDir(card), cardWorktree(card)?.baseSha ?? null);
-  }
-
-  let releaseTests = createReleaseTests({
-    stateGraph,
-    run: runReleaseTests,
-    readLease: readTestLease,
-    now,
-    onResult: () => {
-      if (reconcileTick.active) reconcileTick.requestTick();
-    },
-  });
-
-  // The result of the card's release tests, or null while they are queued or running. Work outside a card
-  // worktree has no content revision, so its audit run names the revision.
-  async function releaseTestResult(card, auditRunId) {
-    let readRevision = async () => await cardArtifactRevision(card) ?? `run:${auditRunId}`;
-    return releaseTests.resultFor(card.id, {
-      cwd: cardWorkingDir(card),
-      revision: await readRevision(),
-      readRevision,
-    });
-  }
-
-  function restsInAudit(cardId) {
-    let card = stateGraph.get(`workflowCards/${cardId}`);
-    return Boolean(card) && card.columnId === releaseTailColumns(ensureBoard(card.boardId)).auditColumnId;
   }
 
   // MAIN and the project orchestrator checkpoints, folded from this board's journal.
@@ -5721,7 +5688,6 @@ export function createWorkflowBoardService(opts = {}) {
       hasActiveRun: Boolean(hasActiveRun),
       maxBlockedAgeMs: MAX_BLOCKED_AGE_MS,
       capacityWait: liveQueueEntryForCard(board.id, card.id)?.capacityWait ?? null,
-      releaseTest: releaseTests.waitOf(card.id),
       auditPassed: auditPassedFor(card.id),
       leaseExpired: leaseExpiredAt(card.id, opts.now ?? now()),
     });
@@ -6840,12 +6806,11 @@ export function createWorkflowBoardService(opts = {}) {
   }
 
   function holdForCommitDecision(card, runId, at, principal, { changes = true } = {}) {
-    let releaseTests = card.metadata?.releaseTests?.advisory ? ` ${card.metadata.releaseTests.reason}; weigh it before committing.` : '';
     let event = normalizeWorkflowReturnEvent({
       kind: 'discovered',
       detail: changes
-        ? `Audit PASSED for ${card.id}, which has uncommitted changes.${releaseTests} Commit decision for the project orchestrator: commit the reviewed manifest through commit_review and commit_card (repeat as needed, then commit_card with decision finish), or record decision no_commit with a reason.`
-        : `Audit PASSED for ${card.id}, which has no changes to commit on a card branch.${releaseTests} Close decision for the project orchestrator: record it with commit_card decision no_commit and a reason; the card then closes.`,
+        ? `Audit PASSED for ${card.id}, which has uncommitted changes. Commit decision for the project orchestrator: commit the reviewed manifest through commit_review and commit_card (repeat as needed, then commit_card with decision finish), or record decision no_commit with a reason.`
+        : `Audit PASSED for ${card.id}, which has no changes to commit on a card branch. Close decision for the project orchestrator: record it with commit_card decision no_commit and a reason; the card then closes.`,
     }, { now: at, correlationId: card.id, raisedBy: principal.label, eventId: `commit-decision-${runId}` });
     let returns = coalesceReturnEvents(card.metadata?.returns, event);
     return normalizeWorkflowCardInput({
@@ -6946,39 +6911,6 @@ export function createWorkflowBoardService(opts = {}) {
       && Number.isFinite(enteredAt)
       && Number.isFinite(startedAt)
       && startedAt < enteredAt);
-  }
-
-  // Structured expected-red release-gate allowance (AU21). A card that legitimately expects specific
-  // tests to be red (a TDD red-phase card, or one whose change breaks a downstream slice repaired in a
-  // sibling card) may advance past a FAILING release suite — but ONLY under a typed, scoped contract, not
-  // free-text. The prior prose-matching bypass was agent-controllable on both sides (the card body and
-  // the audit worker's own report), scoped nothing, and let timeouts through. Hardened rules:
-  //   1. The allow-list is a STRUCTURED card field `metadata.expectedRedTests` (string[] of TAP test-name
-  //      substrings) — a deliberate, machine-checkable declaration, not magic words in prose.
-  //   2. The red set must be ENUMERABLE (no timeout / unparseable exit): an un-scopeable red never ships.
-  //   3. EVERY failing test must match a declared entry — a real regression cannot ride along with an
-  //      expected failure.
-  //   4. Only an INDEPENDENT auditor may ledger it (`allowLedger`): a bare daemon self-sign cannot invoke
-  //      expected-red, so it composes with the separated-duty audit gate (AU01) rather than bypassing it.
-  function expectedRedReleaseTestAllowance(card, testProbe, { allowLedger = false } = {}) {
-    if (!allowLedger) return null;
-    if (!testProbe?.available || testProbe.passed) return null;
-    if (!testProbe.enumerable || !Array.isArray(testProbe.failingNames)) return null;
-    let declared = textArray(card?.metadata?.expectedRedTests)
-      .map(entry => String(entry).trim().toLowerCase())
-      .filter(Boolean);
-    if (!declared.length) return null;
-    let failingNames = testProbe.failingNames.map(name => String(name).toLowerCase());
-    if (!failingNames.length) return null;
-    let unexpected = failingNames.filter(name => !declared.some(pattern => name.includes(pattern)));
-    if (unexpected.length) return null;
-    return {
-      expectedRed: true,
-      reason: `release gate accepted a scoped expected-red result (${failingNames.length} declared-red test(s))`,
-      declared,
-      failing: testProbe.failing ?? null,
-      passing: testProbe.passing ?? null,
-    };
   }
 
   // A worker — typically the orchestrator — may decide a card is not worth completing and emit
@@ -7221,7 +7153,6 @@ export function createWorkflowBoardService(opts = {}) {
       stateGraph.commit(cardOps, sourceForPrincipal(principal));
       return true;
     };
-    releaseTests.prune(restsInAudit);
     for (let cardRef of workCards()) {
       if (cardRef.boardId !== board.id) continue;
       // Re-read fresh: earlier iterations' awaits may have let this card move since the loop snapshot.
@@ -7341,35 +7272,9 @@ export function createWorkflowBoardService(opts = {}) {
             cardOps.push(checksSetOp(card.id, checks, runtimeNow, principal));
           }
           if (verdict === 'pass' && (independentlySigned || auditorIndependent || (separation.ok && !flags.has('needs_audit')))) {
-            // Release tests inform and advise; they never block a transition. The unit suite runs against the
-            // (still uncommitted) work and its result is recorded on the audit check and the card, where the
-            // orchestrator reads it before its commit decision. A docs/prose-only changeset has nothing the suite
-            // could verify, so it is skipped. Stages follow the deliverable: a card without code changes has
-            // nothing for the suite to verify and nothing to commit or publish, so its verified result closes it.
+            // The auditor runs the tests its verdict needs; the board adds no check of its own. Stages follow the
+            // deliverable: a card without code changes has nothing to commit, so its decision is a close.
             let needsPublish = closeColumnId ? await cardNeedsPublish(latestCard) : true;
-            let testProbe = commitDecisionPendingFor(latestCard, latestFinished.id)
-              ? { available: false, reason: 'release tests already ran for this audit run' }
-              : needsPublish && runChangesetTouchesCode(cardWorkingDir(latestCard))
-                ? await releaseTestResult(latestCard, latestFinished.id)
-                : { available: false, reason: needsPublish ? 'changeset touches no code; unit gate not applicable' : 'no code changes; unit gate not applicable' };
-            if (!testProbe) continue;
-            // Expected-red may be ledgered ONLY by an independent auditor (AU21 composes with AU01): a
-            // bare daemon self-sign cannot record a red suite as expected.
-            let expectedRedAllowance = expectedRedReleaseTestAllowance(latestCard, testProbe, {
-              allowLedger: independentlySigned || auditorIndependent,
-            });
-            let testEvidence = expectedRedAllowance ?? (testProbe.available && !testProbe.passed ? {
-              status: testProbe.notRun ? 'not_run' : 'failed',
-              advisory: true,
-              reason: `release tests (advisory): ${textOrNull(testProbe.reason) ?? 'unit tests failed'}`,
-              failing: testProbe.failing ?? null,
-              failingNames: Array.isArray(testProbe.failingNames) ? testProbe.failingNames.slice(0, 20) : [],
-              timedOut: Boolean(testProbe.timedOut),
-              at: runtimeNow,
-            } : null);
-            if (testEvidence && !expectedRedAllowance) {
-              latestCard = { ...latestCard, metadata: { ...asObject(latestCard.metadata), releaseTests: testEvidence } };
-            }
             if (auditorIndependent) {
               // Attribute the floor sign to the independent reviewer agent that ran the audit, so the
               // pass stays auditable and auditSignedIndependently honours it on later passes. The revision
@@ -7378,12 +7283,9 @@ export function createWorkflowBoardService(opts = {}) {
                 status: 'passed',
                 signedBy: auditor,
                 artifactRevision: await cardArtifactRevision(latestCard),
-                reason: testEvidence
-                  ? `autonomous mode: independent reviewer ${auditor} reported PASS; ${testEvidence.reason}`
-                  : `autonomous mode: independent reviewer ${auditor} reported PASS`,
+                reason: `autonomous mode: independent reviewer ${auditor} reported PASS`,
                 at: runtimeNow,
               };
-              if (testEvidence) signed.releaseTests = testEvidence;
               checks = { ...checks, audit: signed };
               cardOps.push(checksSetOp(card.id, checks, runtimeNow, principal));
             } else if (independentlySigned) {
@@ -7395,17 +7297,12 @@ export function createWorkflowBoardService(opts = {}) {
               let signed = separation.waiver
                 ? {
                   ...daemonSignedCheck(
-                    testEvidence
-                      ? `autonomous mode: audit run reported PASS (daemon self-sign waived by ${separation.waiver.approver}); ${testEvidence.reason}`
-                      : `autonomous mode: audit run reported PASS (daemon self-sign waived by ${separation.waiver.approver})`,
+                    `autonomous mode: audit run reported PASS (daemon self-sign waived by ${separation.waiver.approver})`,
                     runtimeNow,
                   ),
                   waiver: { approver: separation.waiver.approver },
                 }
-                : daemonSignedCheck(testEvidence
-                  ? `autonomous mode: audit run reported PASS; ${testEvidence.reason}`
-                  : 'autonomous mode: audit run reported PASS', runtimeNow);
-              if (testEvidence) signed.releaseTests = testEvidence;
+                : daemonSignedCheck('autonomous mode: audit run reported PASS', runtimeNow);
               checks = { ...checks, audit: signed };
               cardOps.push(checksSetOp(card.id, checks, runtimeNow, principal));
             }
@@ -9659,9 +9556,10 @@ export function createWorkflowBoardService(opts = {}) {
           '>>>',
         ] : []),
         '- Verify the work against every acceptance criterion and run the hygiene/test checks relevant to the changed files.',
+        '- Tests are part of your verdict: no later step runs them. Run the ones the change needs, or cite a fresh result on this exact revision, and name each command with its result. A failure the change causes is a FAIL. Name a needed test you could not run and why, so the orchestrator can decide on it.',
         '- Do not call `workflow_board update_item` or the CLI fallback to record your own audit verdict. Audit workers may lack board-write authority, and the autonomous gate reads your proof marker directly.',
         '- ALWAYS end your report with the explicit verdict marker on its own line, because that marker — not the bare run exit, and not a check you may lack rights to write — is what the autonomous gate reads to advance or rework the card: `COMPLETION_PROOF: PASS` when the work meets every acceptance criterion, or `COMPLETION_PROOF: FAIL` (with a one-line reason) when it does not.',
-        '- Do not advance the card yourself; the gate moves it once an independent reviewer reports PASS.',
+        '- Do not advance the card yourself: your verdict goes to the project orchestrator, which decides the next step.',
       ].join('\n')
       : '';
     let escalationState = card.metadata?.escalation
@@ -12668,7 +12566,6 @@ export function createWorkflowBoardService(opts = {}) {
       stop() {
         if (timer) { clearInterval(timer); timer = null; }
         if (triggerTimer) { clearTimeout(triggerTimer); triggerTimer = null; }
-        releaseTests.stop();
       },
       get active() { return timer !== null; },
     };

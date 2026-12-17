@@ -125,9 +125,7 @@ describe('workflow board chain simulation (liveness to quiescence)', () => {
         removeWorktree: async () => ({ ok: true }),
         reapOrphanWorktrees: async () => [],
       },
-      probeReleaseTests: async () => ({ available: false }),
       probeReleaseGate: SIM_RELEASE_GATE,
-      changesetTouchesCode: () => false,
       defaultPrincipal: humanPrincipal({ transport: { channel: 'loopback' }, label: 'sim-human' }),
     });
     cleanups.push(async () => {

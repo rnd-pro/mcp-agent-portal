@@ -127,9 +127,9 @@ The board's anti-loop cap, `automation.orchestratorReturnCap` (default 8), count
 these returns until the card's audit passes. Past it, and when a refused or stopped
 orchestrator turn cannot decide for itself, the board raises one owner escalation
 (the card parks with `metadata.ownerEscalation` and one `human_escalated`
-notification) and stops waking the orchestrator. Release tests run before the
-commit decision and are recorded on the audit check and the card as advice; they
-never hold a card. Cards that an earlier version held in the lane return to the
+notification) and stops waking the orchestrator. The board runs no tests:
+the auditor runs the ones the change needs, and its PASS or FAIL goes straight to
+the orchestrator, which decides the next step. Cards that an earlier version held in the lane return to the
 orchestrator on the next escalation pass; a card a person moved there stays.
 
 ## Reaping each drive pass

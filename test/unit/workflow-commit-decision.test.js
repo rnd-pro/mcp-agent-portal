@@ -82,7 +82,6 @@ describe('audit PASS hands a code card to the orchestrator commit decision', () 
         branchAheadOfBase: async () => ({ ok: true, count: ahead }),
       },
       probeReleaseGate: () => ({ available: true, hasDiff: false, hygiene: true }),
-      probeReleaseTests: async () => ({ available: false }),
     });
     service.updateWorkflowBoard({ mode: 'autonomous', automation: { publishMode: 'after_audit' } }, { gatedBy: 'board.control' });
   }

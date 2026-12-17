@@ -61,7 +61,6 @@ describe('the newest explicit audit verdict decides the audit check', () => {
         branchAheadOfBase: async () => ({ ok: true, count: 1 }),
       },
       probeReleaseGate: () => ({ available: true, hasDiff: false, hygiene: true }),
-      probeReleaseTests: async () => ({ available: false }),
     });
     service.updateWorkflowBoard({ mode: 'autonomous', automation: { publishMode: 'after_audit' } }, { gatedBy: 'board.control' });
   }

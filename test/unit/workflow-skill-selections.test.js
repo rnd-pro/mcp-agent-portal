@@ -42,7 +42,6 @@ describe('orchestrator skill choices stored per stage on the card', () => {
         chatWsServer: { taskChatMap: new Map() },
       },
       defaultPrincipal: humanPrincipal({ transport: { channel: 'loopback' }, label: 'local-human' }),
-      probeReleaseTests: async () => ({ available: false }),
     });
   });
 

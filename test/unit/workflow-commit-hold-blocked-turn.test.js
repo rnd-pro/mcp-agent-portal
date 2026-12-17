@@ -42,7 +42,6 @@ describe('a blocked orchestrator turn on a commit-decision hold', () => {
         reapOrphanWorktrees: async () => [],
       },
       probeReleaseGate: () => ({ available: true, hasDiff: false, hygiene: true }),
-      probeReleaseTests: async () => ({ available: false }),
     });
     service.updateWorkflowBoard({ mode: 'autonomous' }, { gatedBy: 'board.control' });
   }

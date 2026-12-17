@@ -175,9 +175,6 @@ export function createRunOwnershipFixture(options = {}) {
           hasDiff: false,
           hygiene: true,
         }),
-        probeReleaseTests: async () => ({
-          available: false,
-        }),
       });
       fx.service.updateWorkflowBoard({
         mode: 'autonomous',

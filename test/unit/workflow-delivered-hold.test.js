@@ -58,7 +58,6 @@ describe('delivered work under a named hold', () => {
         branchAheadOfBase: async () => ({ ok: true, count: 1 }),
       },
       probeReleaseGate: () => probeGate,
-      probeReleaseTests: async () => ({ available: false }),
     });
     service.updateWorkflowBoard({ mode: 'autonomous', automation: { publishMode } }, { gatedBy: 'board.control' });
   }

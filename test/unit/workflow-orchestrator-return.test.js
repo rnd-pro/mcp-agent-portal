@@ -77,7 +77,6 @@ describe('workflow board: every step outcome returns to the project orchestrator
       projectRoot: tmpDir,
       proxyManager: pool.proxy,
       defaultPrincipal: humanPrincipal({ transport: { channel: 'loopback' }, label: 'local-human' }),
-      probeReleaseTests: async () => ({ available: false }),
     });
     board = service.ensureBoard();
     service.updateWorkflowBoard({ patch: { automation: { globalParallelLimit: 99, recovery: 'auto' } }, actor: 'test', reason: 'test' });

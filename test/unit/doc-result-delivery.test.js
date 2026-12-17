@@ -643,9 +643,6 @@ describe('release tail delivers the result document', () => {
         available: false,
         reason: 'not a git work tree',
       }),
-      probeReleaseTests: async () => ({
-        available: false,
-      }),
       docResultDelivery: createDocResultDelivery({
         allows,
         read: (...args) => doc.read(...args),

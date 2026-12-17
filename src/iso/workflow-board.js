@@ -182,14 +182,12 @@ export const WORKFLOW_WAITING_SCHEMA = 'workflow-waiting/v1';
 // orchestrator return outranks a run-error resume. `dependency` sits just under `human` (an upstream
 // edge is nobody's turn until it releases). `capacity` is a queued card that Agent Pool did not start
 // yet (host load, agent limit, concurrency limit, provider cooldown or a full resource group); the
-// admission drain starts it when the host admits. It is also an audited card whose release tests are
-// queued for a host lease; `release_tests` is the same card once its suite runs.
+// admission drain starts it when the host admits.
 export const WORKFLOW_WAITING_REASONS = [
   'human',
   'hold',
   'dependency',
   'capacity',
-  'release_tests',
   'backoff',
   'return',
   'paused',
@@ -231,12 +229,11 @@ const CAPACITY_WAIT_LIFECYCLES = [
  * waiting. A capacity wait also carries Agent Pool's refusal `cause` (host_cpu, orchestrator_busy, ...),
  * its `attempts` and `message`. Pure and defensive — never throws on a partial card.
  * @param {object} card
- * @param {{ now?: number, inHumanLane?: boolean, isTerminal?: boolean, hasActiveRun?: boolean, maxBlockedAgeMs?: number, capacityWait?: object|null, releaseTest?: {state: string, since: number, cause: string|null, message: string|null}|null, auditPassed?: boolean, leaseExpired?: boolean }} [opts]
+ * @param {{ now?: number, inHumanLane?: boolean, isTerminal?: boolean, hasActiveRun?: boolean, maxBlockedAgeMs?: number, capacityWait?: object|null, auditPassed?: boolean, leaseExpired?: boolean }} [opts]
  *   inHumanLane: the card rests in the board's await_human column (resolved by the caller, which sees
  *   the board). isTerminal / hasActiveRun: caller-supplied so a settled or actively-running card is
  *   never reported as waiting. maxBlockedAgeMs: the dependency escalation horizon, for `dueAt`.
- *   capacityWait: the card's queue entry record of an Agent Pool admission refusal. releaseTest: the card's
- *   outstanding release test, queued for a host lease or running. auditPassed: the card's
+ *   capacityWait: the card's queue entry record of an Agent Pool admission refusal. auditPassed: the card's
  *   audit (or its waiver) passed, so its failed-work flags are not run errors, except an expired lease
  *   (leaseExpired) and a live recovery.
  *   inHoldColumn: the card rests in the board's publish column, a stage that waits for an explicit commit.
@@ -257,7 +254,6 @@ const WAIT_REASON_CLASSES = {
   return: 'recovery',
   run_error: 'recovery',
   commit_decision: 'orchestrator',
-  release_tests: 'resource',
   paused: 'owner',
 };
 
@@ -340,20 +336,6 @@ function deriveWaitingRecord(card = {}, opts = {}) {
       attempts: Number.isFinite(Number(capacityWait.attempts)) ? Number(capacityWait.attempts) : null,
       message: typeof capacityWait.message === 'string' ? capacityWait.message : null,
     };
-  }
-
-  // 3b. Release tests of audited work, queued for a host lease or running.
-  let releaseTest = objectOrEmpty(opts.releaseTest);
-  if (releaseTest.state === 'waiting') {
-    return {
-      ...waitingRecord('capacity', releaseTest.since, null, 'host', 'capacity', wake),
-      cause: releaseTest.cause,
-      attempts: null,
-      message: releaseTest.message,
-    };
-  }
-  if (releaseTest.state) {
-    return waitingRecord('release_tests', releaseTest.since, null, 'host', 'release_tests', wake);
   }
 
   // 4. Machine backoff — a live escalation the daemon re-engages on its retry timer.
