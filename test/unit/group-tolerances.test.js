@@ -16,3 +16,10 @@ test('no active group or an unreadable one leaves the defaults', () => {
   assert.deepEqual(groupTolerances('orchestrate', { activeGroup: null }), {});
   assert.deepEqual(groupTolerances('orchestrate', { activeGroup: 'x', readGroup: () => { throw new Error('boom'); } }), {});
 });
+
+test('every tolerance key the board reads is known to the group schema', async () => {
+  let { normalizeTolerances } = await import('../../packages/agent-pool-mcp/src/tools/groups.js');
+  let all = ['maxAttempts', 'environmentFailureLimit', 'backoffMs', 'maxBackoffMs', 'orchestratorReturnCap',
+    'auditStartRetries', 'auditStartRetryMs', 'lostTaskResumeLimit', 'runStaleMs', 'heartbeatFreshnessMs', 'columnStaleAgeMs'];
+  assert.deepEqual(Object.keys(normalizeTolerances(Object.fromEntries(all.map(key => [key, 2])))), all);
+});

@@ -191,6 +191,11 @@ const DEFAULT_ESCALATION_BACKOFF_MS = 5 * 60 * 1000;
 const MAX_ESCALATION_BACKOFF_MS = 60 * 60 * 1000;
 const INFRASTRUCTURE_FAILURE_LIMIT = 12;
 
+// The tolerances of the active group for the work of a run: its role's for an orchestrator turn, else the group's own.
+function runTolerances(run) {
+  return groupTolerances(isOrchestratorRun(run) ? 'orchestrate' : null);
+}
+
 // The returns an orchestrator gets before the owner is asked: the active group's tolerance, else the board's setting.
 function returnCapFor(board) {
   return groupTolerances('orchestrate').orchestratorReturnCap ?? orchestratorReturnCap(board);
@@ -3341,7 +3346,7 @@ export function createWorkflowBoardService(opts = {}) {
   function resolveColumnStaleAgeMs(automation = {}) {
     let override = Number(automation.staleAgeMs ?? automation.stale_age_ms);
     if (Number.isFinite(override)) return Math.max(0, override);
-    return DEFAULT_COLUMN_STALE_AGE_MS;
+    return groupTolerances(null).columnStaleAgeMs ?? DEFAULT_COLUMN_STALE_AGE_MS;
   }
 
   // Stale/aging escalation (Axis C). A card that ran and stopped but was never advanced occupies its
@@ -7720,7 +7725,7 @@ export function createWorkflowBoardService(opts = {}) {
           if (lease && (!lease.runId || lease.runId === run.id)) {
             let lastActivityAt = latestRuntimeTaskTimestamp(run, runtimeTasks);
             let fresh = lastActivityAt !== null
-              && (currentNow - lastActivityAt) <= DEFAULT_RUNTIME_HEARTBEAT_FRESHNESS_MS;
+              && (currentNow - lastActivityAt) <= (runTolerances(run).heartbeatFreshnessMs ?? DEFAULT_RUNTIME_HEARTBEAT_FRESHNESS_MS);
             let refreshed = currentNow + DEFAULT_LEASE_TTL_MS;
             if (fresh && refreshed > Number(lease.leaseExpiresAt ?? 0)) {
               let nextLease = normalizeWorkflowLeaseInput(
@@ -7747,9 +7752,9 @@ export function createWorkflowBoardService(opts = {}) {
           let workers = runWorkerState(run, runtimeTasks);
           // A live worker is quiet only past its route's own ceiling; with no recorded hard limit, Agent Pool ends it.
           let quietLimitMs = workers === WORKER_ALIVE
-            ? liveWorkerCeilingMs(run, DEFAULT_RUNTIME_HEARTBEAT_FRESHNESS_MS)
-            : DEFAULT_RUNTIME_STALE_RUN_MS;
-          if (referenceAt > 0 && workers === WORKER_EXITED && silentMs > DEFAULT_RUNTIME_HEARTBEAT_FRESHNESS_MS) {
+            ? liveWorkerCeilingMs(run, runTolerances(run).heartbeatFreshnessMs ?? DEFAULT_RUNTIME_HEARTBEAT_FRESHNESS_MS)
+            : (runTolerances(run).runStaleMs ?? DEFAULT_RUNTIME_STALE_RUN_MS);
+          if (referenceAt > 0 && workers === WORKER_EXITED && silentMs > (runTolerances(run).heartbeatFreshnessMs ?? DEFAULT_RUNTIME_HEARTBEAT_FRESHNESS_MS)) {
             watchdogReason = RUN_LOST_REASON_EXITED;
           } else if (referenceAt > 0 && quietLimitMs !== null && silentMs > quietLimitMs) {
             watchdogReason = RUN_LOST_REASON_QUIET;
@@ -7871,7 +7876,7 @@ export function createWorkflowBoardService(opts = {}) {
         // churn). Past a ceiling, stop resuming: treat the error as a genuine failure (needs_audit →
         // escalation → bounded rework/reject) so the loop surfaces instead of grinding.
         let resumeCount = Number(latestCard.metadata?.resumeCount ?? 0);
-        let resumeExhausted = resumeCount >= LOST_TASK_RESUME_LIMIT;
+        let resumeExhausted = resumeCount >= (runTolerances(run).lostTaskResumeLimit ?? LOST_TASK_RESUME_LIMIT);
         // Agent Pool stopped the run on an unauthorized model: no resume, rework or retry runs it again;
         // the card waits for a person's decision.
         let routeStop = terminal && !settledByDecomposition ? runtimeRouteStop(run, runtimeTasks) : null;
@@ -8504,10 +8509,11 @@ export function createWorkflowBoardService(opts = {}) {
       let refusals = runs.filter(run => run.status === 'failed' && !run.taskIds?.length && Number(run.startedAt) >= enteredAt);
       let latest = runs.at(-1);
       if (!refusals.length || latest !== refusals.at(-1)) continue;
-      if (now() - Number(latest.updatedAt ?? latest.startedAt) < AUDIT_START_RETRY_MS) continue;
+      let auditTolerances = groupTolerances('audit');
+      if (now() - Number(latest.updatedAt ?? latest.startedAt) < (auditTolerances.auditStartRetryMs ?? AUDIT_START_RETRY_MS)) continue;
       // The refusals were already delivered to the orchestrator; the card waits here for its decision.
       if (Number(card.metadata?.orchestratorReturns?.at) >= Number(latest.updatedAt ?? latest.startedAt)) continue;
-      if (refusals.length > AUDIT_START_RETRIES) {
+      if (refusals.length > (auditTolerances.auditStartRetries ?? AUDIT_START_RETRIES)) {
         // The audit start kept failing: the orchestrator decides (another auditor route, or the owner).
         let ts = now();
         let returned = returnToOrchestratorOps(board, clone(card), {
@@ -9808,7 +9814,7 @@ export function createWorkflowBoardService(opts = {}) {
       if (taskWorkerState(task) === WORKER_ALIVE) return true;
       if (!RUNTIME_RUNNING_STATUSES.has(String(task.status ?? task.state ?? '').toLowerCase())) return false;
       let activityAt = Number(taskActivityTimestamp(task));
-      return Number.isFinite(activityAt) && currentNow - activityAt <= DEFAULT_RUNTIME_HEARTBEAT_FRESHNESS_MS;
+      return Number.isFinite(activityAt) && currentNow - activityAt <= (groupTolerances(null).heartbeatFreshnessMs ?? DEFAULT_RUNTIME_HEARTBEAT_FRESHNESS_MS);
     });
   }
 
