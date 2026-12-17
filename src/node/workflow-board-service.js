@@ -6987,7 +6987,7 @@ export function createWorkflowBoardService(opts = {}) {
           metadata: withOrchestratorTurn(
             asObject(card.metadata),
             cardColumnAction(board, card) === 'classify'
-              ? `A new idea in "${columnId}". Plan it and split it into child cards (\`decompose\`); a single-step idea needs only acceptance criteria (\`update_item\`) and its next stage. Hold it or reject it if it is not worth doing now.`
+              ? `A new idea in "${columnId}". Plan it and put its development into "${columnIdByAction(board, 'scope') ?? columnIdByAction(board, 'orchestrate')}" as child cards (\`decompose\` with that \`childColumnId\`); a single-step idea needs only acceptance criteria (\`update_item\`) and its next stage. Hold it or reject it if it is not worth doing now.`
               : `The card is new in "${columnId}". Give it acceptance criteria if it has none (\`update_item\`), then name its next stage, hold it, or reject it.`,
             runtimeNow,
           ),

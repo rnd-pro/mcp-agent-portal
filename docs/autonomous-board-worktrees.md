@@ -16,7 +16,8 @@ The project orchestrator decides every step; the board carries the decision out.
   plan, and `NEXT_STAGE: audit` starts a new audit. A turn that names no stage
   moves nothing, and the outcome returns to the orchestrator.
 - A card in an intake column (Ideas, Backlog) stays there and wakes the
-  orchestrator once: it splits an idea into child cards or names the next stage.
+  orchestrator once: it puts the plan of an idea into Backlog as child cards,
+  or names the next stage.
   Tracker tasks skip these columns and start in the orchestrate column.
 - A commit refused because the files changed after the audit marks that audit
   stale and returns the card to the orchestrator.
@@ -105,8 +106,8 @@ a human exactly as before.
 
 Stages follow the deliverable. When the audit of a card passes and the card has no
 code changes (no diff in its working tree and no commits on its branch), there is
-nothing to test, commit or publish: the board closes it from quality-audit on its
-verified result and removes its worktree. A working directory outside Git cannot
+nothing to commit or publish: the orchestrator records a `no_commit` decision, and
+the board then closes the card and removes its worktree. A working directory outside Git cannot
 show that, so such a card keeps the publish stage unless it declares
 `metadata.deliverable: "result"` (the tracker queue sets it with
 `autoRun.codeField`). The audit prompt carries the work run's final answer, which

@@ -1613,7 +1613,7 @@ describe('workflow runtime reconcile auto-advance + on_enter drive', () => {
 
     let card = service.getCard('idea-1');
     assert.equal(card.columnId, 'ideas');
-    assert.match(card.metadata.orchestratorTurn.outcome, /decompose/);
+    assert.match(card.metadata.orchestratorTurn.outcome, /into "backlog" as child cards \(`decompose`/);
   });
 
   it('inbox promotion is autonomous-only: armed mode keeps the classify column a human inbox', async () => {
