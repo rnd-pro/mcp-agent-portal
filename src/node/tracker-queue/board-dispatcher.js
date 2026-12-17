@@ -476,7 +476,18 @@ export function createBoardDispatcher(options) {
       main.delivered(delivery);
     },
     async status(sessionId) {
-      let card = existingCard(sessionId);
+      let card;
+      try {
+        card = service.getCard(sessionId);
+      } catch (error) {
+        if (error?.message === `Workflow card not found: ${sessionId}`) return 'unknown';
+        onAlert({
+          type: 'tracker',
+          reason: 'status_unavailable',
+          message: `Could not observe workflow card ${sessionId}: ${error?.message ?? String(error)}. Retrying on the next poll.`,
+        });
+        return 'running';
+      }
       if (!card) return 'unknown';
       let board = service.ensureBoard(card.boardId);
       let column = board.columns?.find(item => item.id === card.columnId);

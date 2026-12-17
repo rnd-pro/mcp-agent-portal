@@ -10,6 +10,7 @@ import { createWorkflowBoardService } from '../../src/node/workflow-board-servic
 import { createBoardDispatcher } from '../../src/node/tracker-queue/board-dispatcher.js';
 import { createJsonFileTaskSource } from '../../src/node/tracker-queue/task-sources.js';
 import { createTrackerQueue } from '../../src/node/tracker-queue/tracker-queue.js';
+import { parseClaim } from '../../src/node/tracker-queue/tracker-rows.js';
 
 describe('tracker queue on the workflow board', () => {
   let tmpDir;
@@ -40,6 +41,69 @@ describe('tracker queue on the workflow board', () => {
       recursive: true,
       force: true,
     });
+  });
+
+  it('keeps the claim and session through a transient card observation failure', async () => {
+    let filePath = path.join(tmpDir, 'tasks.json');
+    fs.writeFileSync(filePath, JSON.stringify({
+      rows: [
+        { id: 'OPS-72', title: 'First task', assignee: 'worker-1', status: 'To do' },
+        { id: 'OPS-73', title: 'Second task', assignee: 'worker-1', status: 'To do' },
+      ],
+    }));
+    let failRead = false;
+    let creations = 0;
+    let successfulReads = 0;
+    let observedService = {
+      ...service,
+      getCard(id) {
+        if (failRead && id === 'tracker-ops-72') {
+          failRead = false;
+          throw new Error('Temporary state read failure');
+        }
+        let card = service.getCard(id);
+        if (id === 'tracker-ops-72') successfulReads++;
+        return card;
+      },
+      async createWorkItem(...args) {
+        creations++;
+        return service.createWorkItem(...args);
+      },
+    };
+    let source = createJsonFileTaskSource({ path: filePath });
+    let dispatcher = createBoardDispatcher({ service: observedService, sourceId: source.id });
+    let queue = createTrackerQueue({
+      source,
+      dispatcher,
+      workerId: 'worker-1',
+      installationId: 'inst-a',
+      stateDir: path.join(tmpDir, 'queue'),
+      claimedPatch: { status: 'In progress' },
+      donePatch: { status: 'Done' },
+    });
+    let readRow = () => JSON.parse(fs.readFileSync(filePath, 'utf8')).rows[0];
+
+    let first = await queue.poll();
+    assert.equal(first.claimed[0].sessionId, 'tracker-ops-72');
+    let claim = parseClaim(readRow().claim);
+    assert.ok(claim);
+
+    failRead = true;
+    let interrupted = await queue.poll();
+    assert.equal(failRead, false);
+    assert.deepEqual(interrupted.finished, []);
+    assert.deepEqual(interrupted.claimed, []);
+    assert.equal(readRow().session, 'tracker-ops-72');
+    assert.equal(parseClaim(readRow().claim)?.token, claim.token);
+
+    let readsBeforeRecovery = successfulReads;
+    let recovered = await queue.poll();
+    assert.ok(successfulReads > readsBeforeRecovery);
+    assert.deepEqual(recovered.finished, []);
+    assert.deepEqual(recovered.claimed, []);
+    assert.equal(readRow().session, 'tracker-ops-72');
+    assert.equal(parseClaim(readRow().claim)?.token, claim.token);
+    assert.equal(creations, 1);
   });
 
   it('imports a claimed task as one card, writes its id back and closes the row when the card is done', async () => {
