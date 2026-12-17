@@ -27,9 +27,7 @@ function makeWorktreeStub(overrides = {}) {
       };
     },
     runCommitReviewChecks: async () => ({
-      jsdoc: { ok: true, detail: 'stub' },
-      undocumented: { ok: true, detail: 'stub' },
-      documentation: { ok: true, detail: 'stub' },
+      artifacts: { ok: true, detail: 'stub' },
     }),
     reviewCardCommit: async ({ targetBranch, reviewChecks }) => {
       calls.push({ op: 'review', targetBranch });
@@ -163,7 +161,7 @@ describe('per-card worktree isolation (service wiring)', () => {
       metadata.commitManifest = ['src/x.js'];
       metadata.commitApproval = {
         targetBranch: 'main', baseSha: 'deadbeef', stagedTree: 'tree1', paths: ['src/x.js'], reviewedAt: 900,
-        checks: { jsdoc: { ok: true }, undocumented: { ok: true }, documentation: { ok: true }, stagedStat: { ok: true } },
+        checks: { artifacts: { ok: true }, stagedStat: { ok: true } },
       };
     }
     sg.commit([

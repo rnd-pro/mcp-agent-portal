@@ -205,15 +205,15 @@ describe('reconcile_delivered closes delivered work idempotently', () => {
     assert.equal(card.metadata.escalation, undefined);
   });
 
-  it('closes a delivered card the backstop held in a column other than publish', async () => {
-    let id = plantCard('held-elsewhere', { column: 'in-progress' });
+  it('closes a delivered card that waits for the owner in the decision column', async () => {
+    let id = plantCard('held-elsewhere', { column: 'needs-decision' });
     let card = service.getCard(id);
     sg.commit([{
       op: 'set',
       path: `workflowCards/${id}`,
       value: {
         ...card,
-        metadata: { ...card.metadata, awaitingHuman: { stage: 'in-progress', action: 'delivered_hold', at: 900 } },
+        metadata: { ...card.metadata, awaitingHuman: { stage: 'needs-decision', at: 900 } },
       },
     }], 'test:delivered-hold-elsewhere');
 

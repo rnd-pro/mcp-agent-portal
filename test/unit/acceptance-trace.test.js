@@ -160,11 +160,11 @@ describe('4G acceptance trace (isolated)', () => {
 
   it('callback and Project Graph: the plan hands over and execution starts with the technical context', async () => {
     h.service.updateWorkItem({ cardId: 'tracker-t-1', patch: { cwd: repo, files: ['src/prices.js'] } }, {});
-    await h.finish('tracker-t-1', 'Plan: show monthly prices from src/prices.js.');
+    await h.finish('tracker-t-1', 'Plan: show monthly prices from src/prices.js.\nNEXT_STAGE: execute');
     // The released session admits the waiting card of the same project.
     await h.service.drainWorkflowQueue(h.board.id, {});
     assert.equal(h.runOf('tracker-t-2')?.routing.stage, 'orchestrate', 'T-2 starts once the session is free');
-    await h.finish('tracker-t-2', 'Plan: align the footer.');
+    await h.finish('tracker-t-2', 'Plan: align the footer.\nNEXT_STAGE: execute');
     // The accepted plan is already queued for execution: the drain started it, nobody forces a stage.
     let run = h.runOf('tracker-t-1');
     assert.equal(run.routing.stage, 'execute');

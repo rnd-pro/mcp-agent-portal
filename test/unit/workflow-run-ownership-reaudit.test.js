@@ -15,7 +15,7 @@ describe('workflow run ownership re-audit and wakes', () => {
   describe('stale audit escalation', () => {
     const STALE_DETAIL = 'commit_review refused: the artifacts changed after the audit (rev-1 -> rev-2)';
 
-    it('starts the audit of a held card instead of re-executing it', async () => {
+    it('marks the audit stale and leaves the next step to the orchestrator', async () => {
       let wtPath = path.join(fx.tmpDir, 'worktrees', 'stale-card');
       fx.plantAuditedCard('stale-card', wtPath);
       await fx.drive();
@@ -46,55 +46,11 @@ describe('workflow run ownership re-audit and wakes', () => {
       await fx.service.reconcileWorkflowEscalations({ boardId: DEFAULT_WORKFLOW_BOARD_ID });
 
       let card = fx.service.getCard('stale-card');
+      let runs = Object.values(fx.sg.get('workflowRuns') ?? {}).filter(run => run.cardId === 'stale-card');
       assert.equal(card.columnId, 'quality-audit');
-      assert.equal(card.metadata.escalation, undefined);
-      assert.equal(card.metadata.staleAuditRestarts, 1);
-      assert.notEqual(
-        fx.sg.get('workflowChecks/stale-card').checks.audit.status,
-        'passed',
-        'the passed audit is invalidated',
-      );
-      let runs = Object.values(fx.sg.get('workflowRuns') ?? {})
-        .filter(run => run.cardId === 'stale-card' && run.id !== 'run-stale-card');
-      assert.equal(runs.filter(run => run.roleRouting?.stage === 'audit').length, 1, 'a new audit run was requested');
-      assert.equal(runs.filter(run => run.roleRouting?.stage === 'execute').length, 0, 'no execute run was dispatched');
-    });
-
-    it('stops restarting the audit after its restart limit and leaves the escalation to the orchestrator', async () => {
-      let wtPath = path.join(fx.tmpDir, 'worktrees', 'capped-card');
-      fx.plantAuditedCard('capped-card', wtPath);
-      await fx.drive();
-      fx.sg.commit([
-        {
-          op: 'set',
-          path: 'workflowCards/capped-card',
-          value: {
-            ...fx.service.getCard('capped-card'),
-            columnId: 'in-progress',
-            metadata: {
-              ...fx.service.getCard('capped-card').metadata,
-              staleAuditRestarts: 3,
-              escalation: normalizeWorkflowEscalationState({
-                kind: 'insufficient_permission',
-                attemptCount: 0,
-                lastEscalation: {
-                  kind: 'insufficient_permission',
-                  detail: STALE_DETAIL,
-                  at: fx.now,
-                },
-                firstAt: fx.now,
-                lastAt: fx.now,
-              }),
-            },
-          },
-        },
-      ], 'test:plant-capped');
-
-      await fx.service.reconcileWorkflowEscalations({ boardId: DEFAULT_WORKFLOW_BOARD_ID });
-
-      let card = fx.service.getCard('capped-card');
-      assert.equal(card.metadata.staleAuditRestarts, 3);
-      assert.equal(card.metadata.escalation.attemptCount, 1, 'the escalation is re-engaged, not restarted');
+      assert.equal(fx.sg.get('workflowChecks/stale-card').checks.audit.status, 'stale');
+      assert.equal(card.metadata.escalation.attemptCount, 1, 'the orchestrator is woken with the refusal');
+      assert.deepEqual(runs.filter(run => ['execute', 'audit'].includes(run.roleRouting?.stage)), [], 'the board starts no stage');
     });
 
     it('keeps the kind of a stale-audit refusal reported by a blocked run on a held card', async () => {
@@ -137,9 +93,9 @@ describe('workflow run ownership re-audit and wakes', () => {
       assert.equal(escalation?.kind, 'insufficient_permission');
       await fx.service.reconcileWorkflowEscalations({ boardId: DEFAULT_WORKFLOW_BOARD_ID });
       assert.equal(fx.service.getCard('blocked-card').columnId, 'quality-audit');
-      assert.equal(fx.service.getCard('blocked-card').metadata.escalation, undefined);
+      assert.equal(fx.sg.get('workflowChecks/blocked-card').checks.audit.status, 'stale');
       let runs = Object.values(fx.sg.get('workflowRuns') ?? {}).filter(run => run.cardId === 'blocked-card');
-      assert.equal(runs.filter(run => run.roleRouting?.stage === 'audit').length, 1, 'the audit was requested');
+      assert.equal(runs.filter(run => run.roleRouting?.stage === 'audit').length, 0, 'the board requests no audit');
     });
   });
 

@@ -51,9 +51,7 @@ describe('release tail follows the deliverable', () => {
           ok: false,
         }),
         runCommitReviewChecks: async () => ({
-          jsdoc: { ok: true, detail: 'stub' },
-          undocumented: { ok: true, detail: 'stub' },
-          documentation: { ok: true, detail: 'stub' },
+          artifacts: { ok: true, detail: 'stub' },
         }),
         reviewCardCommit: async ({ targetBranch, reviewChecks }) => ({
           ok: true,

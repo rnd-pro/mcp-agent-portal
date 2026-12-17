@@ -24,9 +24,7 @@ import {
 } from '../../src/node/workflow-worktree.js';
 
 const APPROVED_CHECKS = {
-  jsdoc: { ok: true, detail: 'fixture' },
-  undocumented: { ok: true, detail: 'fixture' },
-  documentation: { ok: true, detail: 'fixture' },
+  artifacts: { ok: true, detail: 'fixture' },
 };
 
 // Real-git integration: provisions actual worktrees in throwaway repos and exercises the full

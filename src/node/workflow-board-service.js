@@ -191,7 +191,6 @@ const MAX_ESCALATION_BACKOFF_MS = 60 * 60 * 1000;
 // most this many times. Audit FAIL rework has no cap of its own; it counts toward the orchestrator return cap
 // (automation.orchestratorReturnCap, workflow-orchestrator-return.js), the one bound that ends in an owner escalation.
 const LOST_TASK_RESUME_LIMIT = 3;
-const STALE_AUDIT_RESTART_LIMIT = 3;
 const ESCALATION_KIND_PATTERN = /ESCALATION_KIND:\s*([a-z_]+)/i;
 const ESCALATION_DETAIL_PATTERN = /ESCALATION_DETAIL:\s*(.+)/i;
 const ESCALATION_SUGGESTION_PATTERN = /ESCALATION_SUGGESTION:\s*(.+)/i;
@@ -2403,25 +2402,13 @@ export function createWorkflowBoardService(opts = {}) {
     if (automation.autoAdvance === false) {
       return { ok: false, reason: 'column autoAdvance is off; awaiting a human', automation };
     }
-    // Autonomous mode also auto-fires the `scope` action so the backlog self-starts (the orchestrator
-    // scopes a raw card); armed/other modes keep scope manual — only on-enter orchestrate/audit auto-run.
-    let autoActions = board.mode === 'autonomous'
-      ? ['orchestrate', 'audit', 'scope']
-      : ['orchestrate', 'audit'];
-    let triggerEligible = automation.trigger === 'on_enter'
-      || (board.mode === 'autonomous' && automation.action === 'scope');
-    if (!triggerEligible || !autoActions.includes(automation.action)) {
-      return { ok: false, reason: 'column is not configured for on-enter orchestration or autonomous scope', automation };
+    if (automation.trigger !== 'on_enter' || !['orchestrate', 'audit'].includes(automation.action)) {
+      return { ok: false, reason: 'column is not configured for on-enter orchestration', automation };
     }
     // Idempotency: do not re-run the audit action on a card that already has a passing audit
     // (re-entry, reconcile, or duplicate transition must not loop the auditor).
     if (automation.action === 'audit' && checkPassed(getChecks(card.id).audit)) {
       return { ok: false, reason: 'audit already passed for this card', automation };
-    }
-    // A `scope` is for raw cards: one that already carries an execution contract (owner + acceptance)
-    // is promoted to the orchestrate column by the autonomous backlog driver, never re-scoped.
-    if (automation.action === 'scope' && readyCardHasExecutionContract(card)) {
-      return { ok: false, reason: 'card already has an execution contract; promote instead of scope', automation };
     }
     let waiting = deriveCardWaiting(board, card, { now: now() });
     if (
@@ -6944,13 +6931,6 @@ export function createWorkflowBoardService(opts = {}) {
     return { detail, options };
   }
 
-  // Autonomous inbox self-start (opt-in: board.mode==='autonomous'). The very front of the pipeline: a
-  // raw idea dropped in the classify column (Ideas/Inbox) is auto-promoted into the scope column
-  // (Backlog), where driveAutonomousBacklog then triages it — the orchestrator scopes it into a contract
-  // or rejects junk — and drives it onward. With this the board runs idea → done with NO human step at
-  // all; in armed/manual mode the classify column stays a human triage inbox. Same guards as the backlog
-  // driver: a card with a live run, a recovery flag, a blocker, or unsatisfied dependencies is held.
-  // Columns resolved by automation.action, never by hardcoded id.
   // AU20: return the card with stale execution recovery flags (needs_resume/recovering/blocked) removed,
   // pushing a durable clean op when anything changed. Used by the intake drivers so a card that landed in
   // an intake column carrying execution residue is not frozen. `blockers[]` (an intentional hold) and the
@@ -6975,125 +6955,52 @@ export function createWorkflowBoardService(opts = {}) {
     return cleaned;
   }
 
-  function driveAutonomousInbox(board, principal, runtimeNow) {
-    let columns = board.columns ?? [];
-    let byAction = (action) => columns.find(column => textOrNull(column?.automation?.action) === action)?.id ?? null;
-    let classifyColumnId = byAction('classify');
-    let scopeColumnId = byAction('scope');
-    let promoted = [];
+  // Intake of an autonomous board: a card resting in the classify or scope column is put to its project orchestrator
+  // once per stay there, with a turn due where it rests. The board neither moves the card nor gives it an owner: the
+  // orchestrator scopes it, names the next stage, holds it or rejects it. A card waits for its dependencies first.
+  // A column whose autoAdvance is off belongs to a person.
+  function wakeIntakeCards(board, principal, runtimeNow) {
+    let woken = [];
     let blockedByDependency = [];
     let awaitingHuman = [];
-    if (!classifyColumnId || !scopeColumnId) return { promoted, blockedByDependency, awaitingHuman };
-    // Per-column autonomy gate: when the classify column's autoAdvance is off a human owns the hand-off.
-    if (!columnAutoAdvances(board, classifyColumnId)) {
-      let held = markAwaitingHumanForColumn(board, classifyColumnId, principal, runtimeNow);
-      return { promoted, blockedByDependency, awaitingHuman: held };
-    }
     let classifier = classifyWorkflowGraph(board);
     let ops = [];
-    for (let card of workCards()) {
-      if (card.boardId !== board.id || card.columnId !== classifyColumnId) continue;
-      if (getRunsForCard(card.id).some(run => RUNNING_RUN_STATUSES.has(run.status))) continue;
-      let flags = new Set(normalizeRecoveryFlags(card.recoveryFlags));
-      // AU20: strip stale EXECUTION recovery flags (needs_resume/recovering/blocked) from an intake card.
-      // They are meaningless here — there is no run to resume and nothing is executing — but they froze
-      // the card: this driver skipped flagged cards, reconcileWorkflowRecovery recomputes only execution
-      // columns, and the stale sweep exempts zero-run cards. A card that landed here with residue (a
-      // reroute-back, or an import) would sit forever. Clear the residue so it flows this pass.
-      card = clearStaleIntakeRecoveryFlags(card, flags, principal, ops);
-      flags = new Set(normalizeRecoveryFlags(card.recoveryFlags));
-      if (card.blockers?.length) continue;
-      if (!allDependenciesSatisfied(card, board, classifier, releasedEdgesFor(card))) {
-        blockedByDependency.push(card.id);
+    for (let columnId of [columnIdByAction(board, 'classify'), columnIdByAction(board, 'scope')].filter(Boolean)) {
+      if (!columnAutoAdvances(board, columnId)) {
+        awaitingHuman.push(...markAwaitingHumanForColumn(board, columnId, principal, runtimeNow));
         continue;
       }
-      let advance = runtimeAdvanceCardOps(
-        board, clone(card), scopeColumnId, principal, runtimeNow,
-        `Autonomous inbox: idea ${card.id} promoted to ${scopeColumnId} for scoping.`,
-        'autonomous_promote',
-      );
-      ops.push(...advance.ops);
-      promoted.push({ cardId: card.id, toColumnId: scopeColumnId });
-    }
-    if (ops.length) {
-      let result = gate('daemon.bookkeeping', principal, { boardId: board.id });
-      if (result.ok) stateGraph.commit(ops, sourceForPrincipal(principal));
-    }
-    return { promoted, blockedByDependency, awaitingHuman: [] };
-  }
-
-  // Autonomous backlog self-start (opt-in: board.mode==='autonomous'). The orchestrate column already
-  // auto-fires on entry; this is the missing step before it. A backlog card (the `scope`-action column)
-  // that already carries an execution contract (owner + acceptance) is promoted to the orchestrate
-  // column — its on_enter orchestration then fires. A raw card with no contract and no prior run is
-  // surfaced for the orchestrator to `scope` once (the caller drives it); a card that was already scoped
-  // but still lacks a contract is left for a human rather than re-scoped in a loop. Columns resolved by
-  // automation.action, never by hardcoded id. armed/manual keep the human scope step.
-  function driveAutonomousBacklog(board, principal, runtimeNow) {
-    let columns = board.columns ?? [];
-    let byAction = (action) => columns.find(column => textOrNull(column?.automation?.action) === action)?.id ?? null;
-    let scopeColumnId = byAction('scope');
-    let orchestrateColumnId = byAction('orchestrate');
-    let promoted = [];
-    let scopeNeeded = [];
-    let blockedByDependency = [];
-    let awaitingHuman = [];
-    if (!scopeColumnId || !orchestrateColumnId) return { promoted, scopeNeeded, blockedByDependency, awaitingHuman };
-    // Per-column autonomy gate: a scope column with autoAdvance off parks its cards for a human promote.
-    if (!columnAutoAdvances(board, scopeColumnId)) {
-      let held = markAwaitingHumanForColumn(board, scopeColumnId, principal, runtimeNow);
-      return { promoted, scopeNeeded, blockedByDependency, awaitingHuman: held };
-    }
-    let classifier = classifyWorkflowGraph(board);
-    let ops = [];
-    for (let card of workCards()) {
-      if (card.boardId !== board.id || card.columnId !== scopeColumnId) continue;
-      let cardRuns = getRunsForCard(card.id);
-      if (cardRuns.some(run => RUNNING_RUN_STATUSES.has(run.status))) continue;
-      let flags = new Set(normalizeRecoveryFlags(card.recoveryFlags));
-      // AU20: strip stale execution recovery residue so a card that landed in the scope column with
-      // needs_resume/recovering/blocked flags is not frozen (see clearStaleIntakeRecoveryFlags).
-      card = clearStaleIntakeRecoveryFlags(card, flags, principal, ops);
-      flags = new Set(normalizeRecoveryFlags(card.recoveryFlags));
-      if (card.blockers?.length) continue;
-      // Dependency ordering: hold a card until its dependsOn upstreams are satisfied, so a dependent
-      // never jumps ahead of its prerequisites (the deps gate admission only once `blocked`, which the
-      // direct promote would otherwise bypass). It promotes on a later tick once the upstream is done.
-      if (!allDependenciesSatisfied(card, board, classifier, releasedEdgesFor(card))) {
-        blockedByDependency.push(card.id);
-        continue;
-      }
-      // Autonomous self-scope: the scope stage assigns no owner on its own, so a card that arrived with
-      // acceptance criteria but no owner would otherwise stall here forever. Give it the execute-stage
-      // routed agent (by domain/files) as owner so it satisfies the execution contract and self-advances.
-      let scopedCard = card;
-      if (board.mode === 'autonomous' && !textOrNull(card.owner)
-        && Array.isArray(card.acceptanceCriteria) && card.acceptanceCriteria.length) {
-        let executeColumnId = byAction('execute');
-        let role = chooseStageRole(executeColumnId ? columnAutomation(board, executeColumnId) : {}, card, {});
-        if (role.refused) {
-          scopeNeeded.push(card.id);
+      for (let card of workCards()) {
+        if (card.boardId !== board.id || card.columnId !== columnId) continue;
+        if (card.metadata?.orchestratorTurn || card.metadata?.awaitingHuman || hasActiveEscalation(card)) continue;
+        let enteredAt = Number(card.metadata?.enteredColumnAt) || 0;
+        let runs = getRunsForCard(card.id);
+        if (runs.some(run => RUNNING_RUN_STATUSES.has(run.status)
+          || (isOrchestratorRun(run) && Number(run.startedAt) >= enteredAt))) continue;
+        card = clearStaleIntakeRecoveryFlags(card, new Set(normalizeRecoveryFlags(card.recoveryFlags)), principal, ops);
+        if (card.blockers?.length) continue;
+        if (!allDependenciesSatisfied(card, board, classifier, releasedEdgesFor(card))) {
+          blockedByDependency.push(card.id);
           continue;
         }
-        scopedCard = { ...card, owner: role.agent };
-      }
-      if (readyCardHasExecutionContract(scopedCard)) {
-        let advance = runtimeAdvanceCardOps(
-          board, clone(scopedCard), orchestrateColumnId, principal, runtimeNow,
-          `Autonomous backlog: scoped card ${card.id} promoted to ${orchestrateColumnId}.`,
-          'autonomous_promote',
-        );
-        ops.push(...advance.ops);
-        promoted.push({ cardId: card.id, toColumnId: orchestrateColumnId });
-      } else if (!cardRuns.some(run => TERMINAL_RUN_STATUSES.has(run.status))) {
-        scopeNeeded.push(card.id);
+        let value = cardWithMetadata(card, {
+          metadata: withOrchestratorTurn(
+            asObject(card.metadata),
+            cardColumnAction(board, card) === 'classify'
+              ? `A new idea in "${columnId}". Plan it and split it into child cards (\`decompose\`); a single-step idea needs only acceptance criteria (\`update_item\`) and its next stage. Hold it or reject it if it is not worth doing now.`
+              : `The card is new in "${columnId}". Give it acceptance criteria if it has none (\`update_item\`), then name its next stage, hold it, or reject it.`,
+            runtimeNow,
+          ),
+        }, runtimeNow, principal);
+        ops.push({ op: 'set', path: `workflowCards/${card.id}`, value });
+        woken.push(card.id);
       }
     }
     if (ops.length) {
       let result = gate('daemon.bookkeeping', principal, { boardId: board.id });
       if (result.ok) stateGraph.commit(ops, sourceForPrincipal(principal));
     }
-    return { promoted, scopeNeeded, blockedByDependency, awaitingHuman };
+    return { woken, blockedByDependency, awaitingHuman };
   }
 
   // Whether an orchestrator turn completed after the run: its outcome was delivered and decided on.
@@ -8048,19 +7955,20 @@ export function createWorkflowBoardService(opts = {}) {
           ? computeTerminalEscalation(board, latestCard, run, nextStatus, runtimeTasks, currentNow)
           : null;
         let nextMetadata = escalationDelta ? escalationDelta.metadata : latestCard.metadata;
-        // Project orchestrator hand-off: an orchestrate turn that planned (no decomposition, reject,
-        // human question or escalation) has not done the work. The card goes to the execute stage with
-        // the plan, and an executor role runs it there; the card is not complete, so no return is minted.
-        // A rework turn that clears an open escalation is such a plan too: it re-executes, not re-audits.
+        // Project orchestrator hand-off: a turn that asks for the execute stage (`NEXT_STAGE: execute`) sends the
+        // card there with the plan, and an executor role runs it; the card is not complete, so no return is minted.
+        // A turn that names no stage moves nothing: its outcome goes back to the orchestrator.
         let handoffColumnId = terminal && nextStatus === 'completed' && !resumableInterruption && !settledByDecomposition && !revisionHold
           && escalationDelta?.status !== 'raised' && !runRequestsReject(run, runtimeTasks) && !runRequestsHumanDecision(run, runtimeTasks)
-          && orchestratorTurnHandsOff(board, run, latestCard, runtimeTasks)
+          && runRequestsExecute(run, runtimeTasks)
           ? orchestratorHandoffColumnId(board, run, latestCard)
           : null;
+        let auditRequested = terminal && nextStatus === 'completed' && !resumableInterruption && !settledByDecomposition
+          && !revisionHold && escalationDelta?.status !== 'raised' && runRequestsAudit(board, run, latestCard, runtimeTasks);
         // An orchestrate turn that is not handed off holds its card in place: a needs_follow_up turn that does not
         // ask for execute is an owner hold on that stage, and a turn on a card awaiting its commit decision waits there.
         let orchestrateTurnKept = terminal && nextStatus === 'completed' && !resumableInterruption && !settledByDecomposition
-          && !revisionHold && !handoffColumnId && Boolean(orchestratorHandoffColumnId(board, run, latestCard));
+          && !revisionHold && !handoffColumnId && !auditRequested && Boolean(orchestratorHandoffColumnId(board, run, latestCard));
         let followUpHeld = orchestrateTurnKept
           && lastWorkflowResult(workerFinalAnswerText(run, runtimeTasks)) === 'needs_follow_up';
         let commitWaitHeld = orchestrateTurnKept
@@ -8098,6 +8006,19 @@ export function createWorkflowBoardService(opts = {}) {
           }
           if (!heldForHuman) handoffs.push(latestCard.id);
         }
+        if (auditRequested) {
+          nextColumnId = columnIdByAction(board, 'audit');
+          nextMetadata = { ...asObject(nextMetadata), auditRequestedAt: completedAt ?? currentNow };
+          delete nextMetadata.awaitingHuman;
+          delete nextMetadata.commitDecisionPending;
+          delete nextMetadata.commitDecision;
+          ops.push(checksSetOp(latestCard.id, withStaleAudit(
+            getChecks(latestCard.id),
+            'The orchestrator asked for a new audit.',
+            completedAt ?? currentNow,
+          ), currentNow, principal));
+          if (nextColumnId === latestCard.columnId) turns.push(latestCard.id);
+        }
         // Terminal-return mint (S7): a run reaching a final status mints a completed|failed return. A
         // non-terminal status change (e.g. requested→running) carries any intermediate return parsed
         // above. Fold the minted return into the inbox (coalesce drops a late progress after a terminal,
@@ -8113,7 +8034,7 @@ export function createWorkflowBoardService(opts = {}) {
           ? `This run worked on input revision ${staleRevision.runInputRevision}; the task is now at revision ${staleRevision.currentRevision}. The result stands, needs rework, or is replanned: decide.`
           : null;
         // A completed in-place turn is not the card's result: the stage run reported it already.
-        let mintedReturn = terminal && !resumableInterruption && !handoffColumnId
+        let mintedReturn = terminal && !resumableInterruption && !handoffColumnId && !auditRequested
           && !(inPlaceRun && nextStatus === 'completed' && !runRequestsReject(run, runtimeTasks))
           ? normalizeWorkflowReturnEvent(
             {
@@ -8218,7 +8139,7 @@ export function createWorkflowBoardService(opts = {}) {
           ? !inPlaceRun && cardColumnAction(board, latestCard) === 'execute' && !followUpHeld && !commitWaitHeld && !rejectReason
           : ['orchestrate', 'execute', 'audit'].includes(finishedStage)
             && !(finishedStage === 'audit' && board.mode === 'autonomous');
-        if (terminal && finishedWork && cardStays && !handoffColumnId && !resumableInterruption && !revisionHold
+        if (terminal && finishedWork && cardStays && !handoffColumnId && !auditRequested && !resumableInterruption && !revisionHold
           && !settledByDecomposition && !heldForHuman && !commitWake && !routeStop && !humanAsk && mintedReturn) {
           nextMetadata = {
             ...nextMetadata,
@@ -8248,7 +8169,7 @@ export function createWorkflowBoardService(opts = {}) {
         }
         // An in-place turn that ends without moving the card and without a decision is returned once more, so
         // the card never rests unattended; the return cap bounds it.
-        if (inPlaceRun && terminal && nextStatus === 'completed' && cardStays && !handoffColumnId && !rejectReason
+        if (inPlaceRun && terminal && nextStatus === 'completed' && cardStays && !handoffColumnId && !auditRequested && !rejectReason
           && !humanAsk && !routeStop && !revisionHold && !followUpHeld && !commitWaitHeld
           && escalationDelta?.status !== 'raised'
           && turnLeftUndecided(board, { ...latestCard, metadata: nextMetadata })) {
@@ -8475,23 +8396,17 @@ export function createWorkflowBoardService(opts = {}) {
         driven.push({ cardId: card.id, toColumnId: entry.toColumnId, ok: Boolean(outcome?.ok), skipped: outcome?.skipped ?? null });
       }
     }
-    // Autonomous backlog self-start (drive only, opt-in via board.mode==='autonomous'): promote scoped
-    // backlog cards into the orchestrate column (then fire its on_enter orchestration), and drive a
-    // one-shot `scope` for raw, never-run cards. This is the missing front of the pipeline — with it the
-    // board runs idea(human) → done without a human from backlog onward.
-    let backlog = null;
+    // Autonomous intake (drive only): new cards get an orchestrator turn where they rest.
+    let intake = null;
     if (drive && board.mode === 'autonomous') {
-      // Front of the pipeline: promote raw ideas → backlog first, so a freshly-promoted idea is scoped
-      // by driveAutonomousBacklog in this same pass (it re-reads cards from the graph).
-      driveAutonomousInbox(board, principal, now());
-      backlog = driveAutonomousBacklog(board, principal, now());
+      intake = wakeIntakeCards(board, principal, now());
       // Level-triggered orchestration: drive freshly promoted/scoped cards AND any card parked idle in
       // the orchestrate column. The edge-triggered drive (the `advanced` loop) only fires on the tick a
       // card changes column and is gated on a running-run commit, so a card promoted on an earlier pass
       // — or before a restart — would otherwise sit in ready forever. maybeAutoOrchestrateCard is the
       // authority (candidate gate, capacity, file-scope) and dedups, so re-driving is a safe no-op.
       let orchestrateColumnId = (board.columns ?? []).find(column => textOrNull(column?.automation?.action) === 'orchestrate')?.id;
-      let driveSet = new Set([...backlog.promoted.map(p => p.cardId), ...backlog.scopeNeeded]);
+      let driveSet = new Set();
       if (orchestrateColumnId) {
         for (let card of workCards()) {
           if (card.boardId !== board.id) continue;
@@ -8506,7 +8421,7 @@ export function createWorkflowBoardService(opts = {}) {
         try {
           await maybeAutoOrchestrateCard(board, clone(card), {}, { principal });
         } catch {
-          // best-effort — a failed backlog drive must not abort the reconcile pass.
+          // best-effort — a failed intake drive must not abort the reconcile pass.
         }
       }
       await redriveRefusedAudits(board, principal);
@@ -8536,7 +8451,7 @@ export function createWorkflowBoardService(opts = {}) {
       if (upstream) propagated.push(...propagateUpstreamResolution(clone(upstream), board, 'terminal_failure'));
     }
     return drive
-      ? { ok: true, updated: ops.length, propagated, advanced, driven, releaseTail, backlog }
+      ? { ok: true, updated: ops.length, propagated, advanced, driven, releaseTail, intake }
       : { ok: true, updated: ops.length, propagated, advanced };
   }
 
@@ -8551,6 +8466,16 @@ export function createWorkflowBoardService(opts = {}) {
       if (card.boardId !== board.id || card.columnId !== auditColumnId || inPlaceTurnDue(board, card)) continue;
       let runs = getRunsForCard(card.id);
       if (runs.some(run => RUNNING_RUN_STATUSES.has(run.status))) continue;
+      let requestedAt = Number(card.metadata?.auditRequestedAt) || 0;
+      if (requestedAt && !hasActiveEscalation(card)
+        && !runs.some(run => !isOrchestratorRun(run) && Number(run.startedAt) >= requestedAt)) {
+        try {
+          await maybeAutoOrchestrateCard(board, clone(card), {}, { principal });
+        } catch {
+          // best-effort — the next pass starts the requested audit.
+        }
+        continue;
+      }
       let enteredAt = Number(card.metadata?.enteredColumnAt);
       let refusals = runs.filter(run => run.status === 'failed' && !run.taskIds?.length && Number(run.startedAt) >= enteredAt);
       let latest = runs.at(-1);
@@ -8699,7 +8624,7 @@ export function createWorkflowBoardService(opts = {}) {
     };
   }
 
-  // The /commit review of a card's worktree: checks the reviewed manifest, message and documentation, then
+  // The /commit review of a card's worktree: checks the reviewed manifest and message, then
   // stores the approval the publish tail verifies. The approval binds the audited revision, the base and the
   // staged tree; a failed review clears any earlier approval, so a stale one is never committed.
   async function reviewCardCommitForCard(args = {}, context = {}) {
@@ -8713,9 +8638,8 @@ export function createWorkflowBoardService(opts = {}) {
     if (!wt) throw new Error(`Workflow card ${card.id} has no isolated worktree to review; run the card in autonomous mode first`);
     let review = asObject(args.commitReview);
     let manifest = review.paths ?? null;
-    let docsReason = textOrNull(review.docsReason);
     let repoRoot = wt.repoRoot ?? cardBaseRepo(card);
-    let reviewChecks = await worktreeOps.runCommitReviewChecks({ worktreePath: wt.path, manifest, docsReason });
+    let reviewChecks = await worktreeOps.runCommitReviewChecks({ worktreePath: wt.path, manifest });
     let revision = await cardArtifactRevision(card);
     let result = await worktreeOps.reviewCardCommit({
       worktreePath: wt.path,
@@ -9561,7 +9485,7 @@ export function createWorkflowBoardService(opts = {}) {
           '>>>',
         ] : []),
         '- Verify the work against every acceptance criterion and run the hygiene/test checks relevant to the changed files.',
-        '- Tests are part of your verdict: no later step runs them. Run the ones the change needs, or cite a fresh result on this exact revision, and name each command with its result. A failure the change causes is a FAIL. Name a needed test you could not run and why, so the orchestrator can decide on it.',
+        '- Tests are part of your verdict: no later step runs them. Run the ones the change needs, or cite a fresh result on this exact revision, and name each command with its result. A failure the change causes is a FAIL. Judge missing documentation and JSDoc yourself as well: no tool checks them after you. Name a needed test you could not run and why, so the orchestrator can decide on it.',
         '- Do not call `workflow_board update_item` or the CLI fallback to record your own audit verdict. Audit workers may lack board-write authority, and the autonomous gate reads your proof marker directly.',
         '- ALWAYS end your report with the explicit verdict marker on its own line, because that marker — not the bare run exit, and not a check you may lack rights to write — is what the autonomous gate reads to advance or rework the card: `COMPLETION_PROOF: PASS` when the work meets every acceptance criterion, or `COMPLETION_PROOF: FAIL` (with a one-line reason) when it does not.',
         '- Do not advance the card yourself: your verdict goes to the project orchestrator, which decides the next step.',
@@ -10235,17 +10159,14 @@ export function createWorkflowBoardService(opts = {}) {
     return nextStageRequest(workerFinalAnswerText(run, runtimeTasks)) === 'execute';
   }
 
-  // Whether a completed orchestrate turn hands its card to execute. An explicit request always does. A
-  // needs_follow_up turn that does not ask for execute holds the card, and so does a turn on a card whose
-  // commit decision is pending or recorded: the commit is the orchestrator's decision, not a new execute run.
-  // A turn on a card resting in place whose executor already ran never re-runs it without the request.
-  function orchestratorTurnHandsOff(board, run, card, runtimeTasks) {
-    if (runRequestsExecute(run, runtimeTasks)) return true;
-    if (card.metadata?.orchestratorTurn
-      && (!['orchestrate', 'execute'].includes(cardColumnAction(board, card))
-        || getRunsForCard(card.id).some(item => item.roleRouting?.stage === 'execute' && item.taskIds?.length))) return false;
-    if (lastWorkflowResult(workerFinalAnswerText(run, runtimeTasks)) === 'needs_follow_up') return false;
-    return !(card.metadata?.commitDecisionPending || card.metadata?.commitDecision);
+  // The orchestrator asks for a new audit with a line-start `NEXT_STAGE: audit`. A card whose audit the same turn
+  // already started through a board call needs no second one.
+  function runRequestsAudit(board, run, card, runtimeTasks) {
+    return isOrchestratorRun(run)
+      && nextStageRequest(workerFinalAnswerText(run, runtimeTasks)) === 'audit'
+      && Boolean(columnIdByAction(board, 'audit'))
+      && !liveQueueEntryForCard(board.id, card.id)
+      && !getRunsForCard(card.id).some(item => item.id !== run.id && RUNNING_RUN_STATUSES.has(item.status));
   }
 
   // The running turn of a project orchestrator session, other than `exceptRunId`, or null.
@@ -11577,153 +11498,6 @@ export function createWorkflowBoardService(opts = {}) {
     return state.kind === 'insufficient_permission' && isStaleAuditRefusal(state.lastEscalation?.detail);
   }
 
-  /**
-   * The number of audit restarts the board has already made for a card.
-   * @param {{metadata?: object}} card
-   * @returns {number}
-   */
-  function staleAuditRestartsOf(card) {
-    return Number(card.metadata?.staleAuditRestarts ?? 0);
-  }
-
-  // The board's answer to a stale-audit refusal. The passed audit is invalidated and the card goes back to its audit
-  // column, and a new audit run is requested for it. The escalation is cleared only once that run is delivered;
-  // otherwise it stays on the card with an accrued attempt and backoff, so the re-engagement loop retries it until
-  // the restart limit ends the cycle.
-  /**
-   * Invalidates the passed audit of a stale-audit card, requests a new audit run and reports the outcome.
-   * @param {object} board
-   * @param {object} card
-   * @param {object} state
-   * @param {object} context
-   * @param {number} currentNow
-   * @returns {Promise<object>}
-   */
-  async function restartStaleAudit(board, card, state, context, currentNow) {
-    let principal = context.principal;
-    let auditColumnId = columnIdByAction(board, 'audit');
-    let reason = `Re-audit of ${card.id}: the commit was refused because its artifacts changed after the audit; `
-      + 'the board re-runs the audit instead of an execute run.';
-    let restarts = staleAuditRestartsOf(card) + 1;
-    let metadata = {
-      ...card.metadata,
-      staleAuditRestarts: restarts,
-    };
-    delete metadata.commitDecisionPending;
-    delete metadata.commitDecision;
-    let checks = withStaleAudit(getChecks(card.id), reason, currentNow);
-    let restartedCard = cardWithMetadata(card, {
-      columnId: auditColumnId,
-      lifecycle: 'idle',
-      recoveryFlags: normalizeRecoveryFlags((card.recoveryFlags ?? []).filter(flag => flag !== 'needs_audit')),
-      metadata,
-    }, currentNow, principal);
-    let ops = [
-      {
-        op: 'set',
-        path: `workflowCards/${card.id}`,
-        value: restartedCard,
-      },
-      checksSetOp(card.id, checks, currentNow, principal),
-    ];
-    if (card.columnId !== auditColumnId) {
-      let eventId = nextId(makeId, 'escalation');
-      ops.push({
-        op: 'set',
-        path: `workflowTransitions/${eventId}`,
-        value: normalizeWorkflowTransitionEvent({
-          id: eventId,
-          eventType: 'transition',
-          boardId: board.id,
-          cardId: card.id,
-          fromColumnId: card.columnId,
-          toColumnId: auditColumnId,
-          actor: principal.label,
-          mode: 'auto',
-          reason,
-          status: 'accepted',
-          sideEffects: [
-            {
-              type: 'audit_restart',
-              detail: reason,
-            },
-          ],
-        }, {
-          id: eventId,
-          now: currentNow,
-        }),
-      });
-    }
-    stateGraph.commit(ops, sourceForPrincipal(principal));
-
-    let outcome;
-    try {
-      outcome = await maybeAutoOrchestrateCard(board, getCard(card.id), {
-        boardId: board.id,
-        cardId: card.id,
-        reason,
-      }, context);
-    } catch (error) {
-      outcome = {
-        ok: false,
-        error: error.message,
-      };
-    }
-    let delivered = Boolean(outcome?.ok) && outcome?.status !== 'blocked';
-    let latest = getCard(card.id);
-    if (delivered) {
-      let released = {
-        ...consumeActionableReturns(latest.metadata, currentNow),
-      };
-      delete released.escalation;
-      let value = cardWithMetadata(
-        latest,
-        {
-          metadata: released,
-        },
-        currentNow,
-        principal,
-      );
-      stateGraph.commit([
-        {
-          op: 'set',
-          path: `workflowCards/${card.id}`,
-          value,
-        },
-      ], sourceForPrincipal(principal));
-      return {
-        cardId: card.id,
-        kind: 'audit_restarted',
-        reason,
-      };
-    }
-    let attemptCount = state.attemptCount + 1;
-    let escalation = normalizeWorkflowEscalationState({
-      ...state,
-      attemptCount,
-      nextAttemptAt: currentNow
-        + Math.min(DEFAULT_ESCALATION_BACKOFF_MS * 2 ** (attemptCount - 1), MAX_ESCALATION_BACKOFF_MS),
-    });
-    let value = cardWithMetadata(latest, {
-      metadata: {
-        ...latest.metadata,
-        escalation,
-      },
-    }, currentNow, principal);
-    stateGraph.commit([
-      {
-        op: 'set',
-        path: `workflowCards/${card.id}`,
-        value,
-      },
-    ], sourceForPrincipal(principal));
-    return {
-      cardId: card.id,
-      kind: 'audit_restart_pending',
-      reason: outcome?.error ?? outcome?.reason ?? 'audit not dispatched',
-    };
-  }
-
   // Escalation re-engagement loop. This is the ONLY place the attempt counter advances — it bumps
   // the count and pushes the backoff window in the same durable commit, BEFORE re-engaging the
   // orchestrator, so the cap is always reachable regardless of how the re-engaged run resolves. The
@@ -11902,24 +11676,6 @@ export function createWorkflowBoardService(opts = {}) {
       // Past the hard ceiling of re-engagements that never completed an orchestrator turn, the board raises
       // its single owner escalation instead of retiring the work.
       if (state.attemptCount >= maxAttempts * 2 && !humanReplyWake && !hardInterruptWake) {
-        // A card whose latest audit PASSED is delivered work: hold it under a named wait.
-        if (checkPassed(getChecks(card.id).audit)) {
-          let reason = `Automatic re-engagement paused for ${card.id}: its audit passed, so the work is delivered and is held for an owner action (close it, or commit it).`;
-          let metadata = { ...card.metadata };
-          delete metadata.escalation;
-          delete metadata.reworkCycles;
-          delete metadata.orchestratorReturns;
-          metadata.awaitingHuman = { stage: card.columnId, action: 'delivered_hold', at: currentNow, detail: reason };
-          let held = normalizeWorkflowCardInput({
-            ...card, metadata, version: card.version + 1, updatedAt: currentNow, updatedBy: principal.label,
-          }, {
-            id: card.id, actor: principal.label, now: currentNow,
-            version: card.version + 1, createdAt: card.createdAt, updatedAt: currentNow,
-          });
-          stateGraph.commit([{ op: 'set', path: `workflowCards/${card.id}`, value: held }], sourceForPrincipal(principal));
-          terminated.push({ cardId: card.id, kind: 'delivered_hold', attempts: state.attemptCount, reason });
-          continue;
-        }
         let detail = textOrNull(state.detail) ?? state.kind;
         let reason = `Automatic re-engagement of ${card.id} ended after ${state.attemptCount} attempts without a completed orchestrator turn; `
           + `the board stops waking the orchestrator and asks the owner. Last escalation: ${detail}`;
@@ -11938,21 +11694,14 @@ export function createWorkflowBoardService(opts = {}) {
         continue;
       }
 
-      // A stale audit is the only blocker of an escalated commit: the board requests a new audit, never an execute run.
-      // A card outside the audit column is not moved there: its audit is marked stale and the orchestrator decides.
-      let staleAudit = isStaleAuditEscalation(state);
-      if (staleAudit && card.columnId !== columnIdByAction(board, 'audit') && checkPassed(getChecks(card.id).audit)) {
+      // A commit refused because the artifacts changed after the audit: the PASS no longer covers the card. The board
+      // only marks it stale; the orchestrator decides on a new audit, rework or another step.
+      if (isStaleAuditEscalation(state) && checkPassed(getChecks(card.id).audit)) {
         stateGraph.commit([checksSetOp(card.id, withStaleAudit(
           getChecks(card.id),
           'A commit was refused because the artifacts changed after the audit.',
           currentNow,
         ), currentNow, principal)], sourceForPrincipal(principal));
-      }
-      if (staleAudit && card.columnId === columnIdByAction(board, 'audit')
-        && staleAuditRestartsOf(card) < STALE_AUDIT_RESTART_LIMIT) {
-        let restart = await restartStaleAudit(board, card, state, daemonContext, currentNow);
-        if (restart) terminated.push(restart);
-        continue;
       }
       let orchestrateStageId = columnIdByAction(board, 'orchestrate') ?? 'ready';
       // A person's reply takes a card out of the decision lane; every other wake leaves it where it rests.
@@ -12678,6 +12427,7 @@ export function createWorkflowBoardService(opts = {}) {
       ensureBoard,
       releaseTailColumns,
       rejectTerminalColumnId,
+      decisionColumnId,
       getChecks,
       listEvents,
       stateGraph,

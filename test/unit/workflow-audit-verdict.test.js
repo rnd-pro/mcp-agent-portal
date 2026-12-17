@@ -47,9 +47,7 @@ describe('the newest explicit audit verdict decides the audit check', () => {
         isGitRepo: async () => true,
         provisionWorktree: async () => ({ ok: false }),
         runCommitReviewChecks: async () => ({
-          jsdoc: { ok: true, detail: 'stub' },
-          undocumented: { ok: true, detail: 'stub' },
-          documentation: { ok: true, detail: 'stub' },
+          artifacts: { ok: true, detail: 'stub' },
         }),
         reviewCardCommit: async () => ({ ok: false, revalidate: true, reason: 'not under test' }),
         verifyStoredCommitApproval: async () => null,

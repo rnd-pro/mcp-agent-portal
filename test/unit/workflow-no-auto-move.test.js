@@ -31,7 +31,7 @@ describe('workflow board: no automatic card move', () => {
   async function executed(report = 'Done.\nWORKFLOW_RESULT: completed') {
     harness.readyCard('task');
     await harness.service.orchestrateWorkItem({ cardId: 'task', force: true });
-    await harness.finish('task', 'Plan: do the work.\nWORKFLOW_RESULT: completed');
+    await harness.finish('task', 'Plan: do the work.\nWORKFLOW_RESULT: completed\nNEXT_STAGE: execute');
     await harness.service.drainWorkflowQueue(harness.board.id, {});
     await harness.finish('task', report);
   }
@@ -73,7 +73,7 @@ describe('workflow board: no automatic card move', () => {
     assert.equal(card().columnId, 'in-progress');
     assert.deepEqual(stages(), ['orchestrate', 'execute', 'orchestrate']);
     assert.match(harness.pool.calls.at(-1).prompt, /the card stays in column "in-progress"/);
-    assert.match(harness.pool.calls.at(-1).prompt, /toColumnId: "quality-audit"/);
+    assert.match(harness.pool.calls.at(-1).prompt, /NEXT_STAGE: audit/);
   });
 
   it('starts the audit only after the orchestrator moved the card, and leaves the verdict where it is', async () => {
@@ -92,6 +92,19 @@ describe('workflow board: no automatic card move', () => {
     assert.equal(card().columnId, 'quality-audit');
     assert.equal(stages().at(-1), 'orchestrate');
 
+  });
+
+  it('starts a new audit when the orchestrator names it, from execution and from the audit column itself', async () => {
+    await executed();
+    for (let round = 1; round <= 2; round += 1) {
+      await wake();
+      await judged('Audit it.\nWORKFLOW_RESULT: completed\nNEXT_STAGE: audit');
+      await harness.service.drainWorkflowQueue(harness.board.id, {});
+      assert.equal(card().columnId, 'quality-audit');
+      assert.equal(stages().at(-1), 'audit');
+      assert.equal(stages().filter(stage => stage === 'audit').length, round);
+      await judged('A criterion is unmet.\nCOMPLETION_PROOF: FAIL');
+    }
   });
 
   it('lets the orchestrator turn move its own card back out of execution, and no other agent', async () => {

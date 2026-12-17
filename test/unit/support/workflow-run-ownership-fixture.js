@@ -111,15 +111,7 @@ export function createRunOwnershipFixture(options = {}) {
           isGitRepo: async () => true,
           provisionWorktree: async () => ({ ok: false }),
           runCommitReviewChecks: async () => ({
-            jsdoc: {
-              ok: true,
-              detail: 'stub',
-            },
-            undocumented: {
-              ok: true,
-              detail: 'stub',
-            },
-            documentation: {
+            artifacts: {
               ok: true,
               detail: 'stub',
             },

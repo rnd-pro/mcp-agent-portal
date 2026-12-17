@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { cardMergeMessage, commitMessageRefusal, verifyStoredCommitApproval } from '../../src/node/workflow-commit-gate.js';
-import { documentationCheck } from '../../src/node/workflow-commit-review.js';
+import { artifactsCheck } from '../../src/node/workflow-commit-review.js';
 import { isPrivateEvidencePath } from '../../src/node/workflow-commit-policy.js';
 import {
   commitWorktree,
@@ -19,9 +19,7 @@ import {
 } from '../../src/node/workflow-worktree.js';
 
 const REVIEW_CHECKS = {
-  jsdoc: { ok: true, detail: 'fixture' },
-  undocumented: { ok: true, detail: 'fixture' },
-  documentation: { ok: true, detail: 'fixture' },
+  artifacts: { ok: true, detail: 'fixture' },
 };
 
 const APPROVED_AUDIT = { status: 'approved', artifactRevision: 'rev-1' };
@@ -199,10 +197,10 @@ describe('/commit gate for card worktrees (real git fixtures)', () => {
     assert.match(unexpected.reason, /unexpected staged files: .pilot-evidence\/stray.log/);
     git(['reset', '-q', '--', '.pilot-evidence/stray.log'], card.path);
 
-    let reviewed = await review({ jsdoc: { ok: true } });
+    let reviewed = await review({ other: { ok: true } });
     let missing = await commit(reviewed.approval);
     assert.equal(missing.ok, false);
-    assert.match(missing.reason, /required \/commit checks missing: undocumented, documentation/);
+    assert.match(missing.reason, /required \/commit checks missing: artifacts/);
     assert.equal(git(['rev-parse', card.branch]), git(['rev-parse', 'main']));
   });
 
@@ -234,16 +232,9 @@ describe('/commit gate for card worktrees (real git fixtures)', () => {
     assert.match(git(['log', '-1', '--format=%s', card.branch]), /^feat\(gate\): commit only the reviewed manifest$/);
   });
 
-  it('blocks forbidden artifacts while treating missing docs for src/ as an advisory hint', () => {
-    let hint = documentationCheck(['src/node/a.js', 'test/unit/a.test.js']);
-    assert.equal(hint.ok, true);
-    assert.equal(hint.advisory, true);
-    assert.match(hint.detail, /^advisory:/);
-    assert.equal(documentationCheck(['src/node/a.js'], '   ').advisory, true);
-    assert.equal(documentationCheck(['src/node/a.js'], 'internal gate, no public behavior').ok, true);
-    assert.equal(documentationCheck(['src/node/a.js', 'docs/commit.md']).ok, true);
-    assert.equal(documentationCheck(['test/unit/a.test.js']).ok, true);
-    assert.equal(documentationCheck(['src/node/a.js', '.pilot-evidence/x.png'], 'reason').ok, false);
+  it('blocks forbidden artifacts and leaves documentation to the auditor', () => {
+    assert.equal(artifactsCheck(['src/node/a.js']).ok, true);
+    assert.equal(artifactsCheck(['src/node/a.js', '.pilot-evidence/x.png']).ok, false);
   });
 
   it('verifies the stored approval without minting one, and refuses drift until revalidated', async () => {

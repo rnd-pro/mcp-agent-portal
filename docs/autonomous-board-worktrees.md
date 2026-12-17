@@ -8,6 +8,21 @@ branch. The board owns the full lifecycle: provision → commit → merge → re
 Implemented in `src/node/workflow-worktree.js`; wired into the board by
 `src/node/workflow-board-service.js`.
 
+## Who decides the next stage
+
+The project orchestrator decides every step; the board carries the decision out.
+
+- A turn that ends with `NEXT_STAGE: execute` sends the card to execution with its
+  plan, and `NEXT_STAGE: audit` starts a new audit. A turn that names no stage
+  moves nothing, and the outcome returns to the orchestrator.
+- A card in an intake column (Ideas, Backlog) stays there and wakes the
+  orchestrator once: it splits an idea into child cards or names the next stage.
+  Tracker tasks skip these columns and start in the orchestrate column.
+- A commit refused because the files changed after the audit marks that audit
+  stale and returns the card to the orchestrator.
+- The `/commit` gate checks only the manifest, message and forbidden files. The
+  auditor judges tests, documentation and JSDoc.
+
 ## One worktree + branch per card
 
 Before a card's first file-mutating run is dispatched, the board provisions

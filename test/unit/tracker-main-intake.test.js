@@ -36,7 +36,7 @@ describe('MAIN tracker intake and input revisions', () => {
 
   async function startExecuteStage(service, cardId) {
     await harness.poll();
-    await harness.finish(cardId, 'Plan: write one page.');
+    await harness.finish(cardId, 'Plan: write one page.\nNEXT_STAGE: execute');
     await service.orchestrateWorkItem({ cardId, force: true });
     let executeRun = harness.runOf(cardId);
     assert.equal(executeRun.routing.stage, 'execute');
@@ -217,7 +217,7 @@ describe('MAIN tracker intake and input revisions', () => {
     let { service } = harness;
     let cardId = 'tracker-t-1';
     await harness.poll();
-    await harness.finish(cardId, 'Plan: write one page.');
+    await harness.finish(cardId, 'Plan: write one page.\nNEXT_STAGE: execute');
     injectRoutedCompletion(cardId, harness.runOf(cardId).id);
     await service.orchestrateWorkItem({ cardId, force: true });
     let executePrompt = harness.pool.calls.at(-1).prompt;
@@ -230,7 +230,7 @@ describe('MAIN tracker intake and input revisions', () => {
     let { service } = harness;
     let cardId = 'tracker-t-1';
     await harness.poll();
-    await harness.finish(cardId, 'Plan: write one page.');
+    await harness.finish(cardId, 'Plan: write one page.\nNEXT_STAGE: execute');
     injectRoutedCompletion(cardId, harness.runOf(cardId).id, { payload: { staleRevision: { runInputRevision: 1, currentRevision: 2 } } });
     await service.orchestrateWorkItem({ cardId, force: true });
     let executePrompt = harness.pool.calls.at(-1).prompt;
@@ -256,7 +256,7 @@ describe('MAIN tracker intake and input revisions', () => {
     let orchestrateBrief = harness.pool.calls.at(-1).prompt;
     assert.match(orchestrateBrief, /input revision 1; the task is now at revision 2/);
 
-    await harness.finish(cardId, 'Plan: write two pages.');
+    await harness.finish(cardId, 'Plan: write two pages.\nNEXT_STAGE: execute');
     let callsBefore = harness.pool.calls.length;
     await service.orchestrateWorkItem({ cardId, force: true });
     assert.equal(harness.pool.calls.length, callsBefore + 1, 'the decided plan starts the next stage');
@@ -305,7 +305,7 @@ describe('MAIN tracker intake and input revisions', () => {
     let { service, sg } = harness;
     await harness.poll();
     let cardId = 'tracker-t-2';
-    await harness.finish(cardId, 'Plan: align it.');
+    await harness.finish(cardId, 'Plan: align it.\nNEXT_STAGE: execute');
     sg.commit([
       {
         op: 'set',
@@ -356,7 +356,7 @@ describe('MAIN tracker intake and input revisions', () => {
     await harness.settle();
     assert.equal(harness.service.getCard(cardId).columnId, 'ready');
     assert.equal(harness.row('T-7').status, 'In progress');
-    await harness.finish(cardId, 'Plan: align it.');
+    await harness.finish(cardId, 'Plan: align it.\nNEXT_STAGE: execute');
     assert.equal(harness.records('runtime_reconcile', cardId).at(-1).fenced, undefined, 'the board does not fence the run');
     assert.equal(harness.runOf(cardId).status, 'completed');
     assert.ok(harness.service.getCard(cardId).metadata.returns.some(item => item.kind === 'discovered' && item.payload?.revision === 2), 'the orchestrator is woken with revision 2');
@@ -588,7 +588,7 @@ describe('MAIN tracker intake and input revisions', () => {
     assert.equal(card.priority, 'high');
     assert.equal(card.metadata.tracker.revision, 2);
     assert.equal(card.metadata.tracker.workRevision, 1);
-    await harness.finish(cardId, 'Plan: shorten the TTL.');
+    await harness.finish(cardId, 'Plan: shorten the TTL.\nNEXT_STAGE: execute');
     assert.equal(harness.records('runtime_reconcile', cardId).at(-1).fenced, undefined);
     assert.equal(service.getCard(cardId).columnId, 'in-progress', 'the plan is handed to execution');
   });

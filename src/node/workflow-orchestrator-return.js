@@ -84,10 +84,8 @@ export function orchestratorPositionBlock(card, { columnId, auditColumnId }) {
     '',
     `Card position: the card stays in column "${columnId}". The board moves no card on an outcome; you decide and move it.`,
     `Board calls take cardId "${card.id}" and boardId "${card.boardId}".`,
-    '- start or redo execution: end with a line `NEXT_STAGE: execute`;',
-    auditColumnId && columnId !== auditColumnId
-      ? `- send it to the audit: \`workflow_board\` action \`transition\` with \`toColumnId: "${auditColumnId}"\` and a reason;`
-      : '',
+    '- start or redo execution: answer with the full plan and end with a line `NEXT_STAGE: execute`;',
+    auditColumnId ? '- send it to the audit, or audit it again: end with a line `NEXT_STAGE: audit`;' : '',
     '- close a card whose audit passed: `workflow_board` action `commit_card` with decision finish or no_commit;',
     '- discard it: `WORKFLOW_RESULT: rejected`.',
     outcome ? `Outcome to decide on:\n${outcome}` : '',

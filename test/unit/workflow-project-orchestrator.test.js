@@ -194,7 +194,7 @@ describe('project orchestrator sessions', () => {
     await service.orchestrateWorkItem({ cardId: 'task', force: true });
     let orchestratorChatId = pool.calls.at(-1).chat_id;
 
-    await finish('task', 'Plan: change src/node/x.js and add a unit test.\nWORKFLOW_RESULT: completed');
+    await finish('task', 'Plan: change src/node/x.js and add a unit test.\nWORKFLOW_RESULT: completed\nNEXT_STAGE: execute');
     let card = service.getCard('task');
     assert.equal(card.columnId, 'in-progress', 'the plan goes to the execute stage, not to audit');
     assert.match(card.metadata.plan.text, /change src\/node\/x\.js/);
@@ -230,11 +230,21 @@ describe('project orchestrator sessions', () => {
     assert.ok(service.getCard('rework').metadata.escalation, 'the rework episode is open');
     await service.orchestrateWorkItem({ cardId: 'rework', force: true });
 
-    await finish('rework', 'Plan: redo the missing step.\nWORKFLOW_RESULT: completed');
+    await finish('rework', 'Plan: redo the missing step.\nWORKFLOW_RESULT: completed\nNEXT_STAGE: execute');
     let card = service.getCard('rework');
     assert.equal(card.columnId, 'in-progress');
     assert.equal(card.metadata.escalation, undefined, 'the planned rework clears the episode');
     assert.match(card.metadata.plan.text, /redo the missing step/);
+  });
+
+  it('returns a finished plan that names no stage to the orchestrator and starts no executor', async () => {
+    readyCard('unnamed');
+    await service.orchestrateWorkItem({ cardId: 'unnamed', force: true });
+    await finish('unnamed', 'Plan: change src/node/x.js.\nWORKFLOW_RESULT: completed');
+    await service.drainWorkflowQueue(board.id, {});
+
+    assert.equal(pool.calls.filter(call => call.stage === 'execute').length, 0);
+    assert.equal(service.cardWaiting('unnamed').owner, 'orchestrator');
   });
 
   it('hands a needs_follow_up turn to execute only when the orchestrator asks for it with NEXT_STAGE', async () => {

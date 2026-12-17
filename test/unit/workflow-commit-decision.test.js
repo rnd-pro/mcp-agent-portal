@@ -62,9 +62,7 @@ describe('audit PASS hands a code card to the orchestrator commit decision', () 
         isGitRepo: async () => true,
         provisionWorktree: async () => ({ ok: false }),
         runCommitReviewChecks: async () => ({
-          jsdoc: { ok: true, detail: 'stub' },
-          undocumented: { ok: true, detail: 'stub' },
-          documentation: { ok: true, detail: 'stub' },
+          artifacts: { ok: true, detail: 'stub' },
         }),
         reviewCardCommit: async args => {
           reviewCalls.push(args);

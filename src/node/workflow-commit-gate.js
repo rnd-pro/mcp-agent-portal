@@ -11,7 +11,7 @@ import { excludeLocalArtifacts } from './workflow-worktree-excludes.js';
 // and a staged tree, base or file set that drifted from the approval. A refused commit leaves the index as
 // it found it.
 
-export const REQUIRED_COMMIT_CHECKS = ['stagedStat', 'jsdoc', 'undocumented', 'documentation'];
+export const REQUIRED_COMMIT_CHECKS = ['stagedStat', 'artifacts'];
 
 const COMMIT_SUBJECT_MAX = 72;
 

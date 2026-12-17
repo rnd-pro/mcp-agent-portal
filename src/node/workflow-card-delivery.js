@@ -28,6 +28,7 @@ export function createCardDelivery(deps) {
     ensureBoard,
     releaseTailColumns,
     rejectTerminalColumnId,
+    decisionColumnId,
     getChecks,
     listEvents,
     stateGraph,
@@ -243,15 +244,15 @@ export function createCardDelivery(deps) {
       return { ok: false, error: 'audit_not_passed', cardId: card.id, reason: 'only work whose latest audit PASSED can be closed as delivered' };
     }
     let fromPublish = Boolean(publishColumnId) && card.columnId === publishColumnId;
-    let backstopHeld = card.metadata?.awaitingHuman?.action === 'delivered_hold';
+    let ownerDecides = card.columnId === decisionColumnId(board);
     let backstopRetired = Boolean(rejectColumnId) && card.columnId === rejectColumnId && isBackstopRetirement(card);
-    if (!fromPublish && !backstopHeld && !backstopRetired) {
+    if (!fromPublish && !ownerDecides && !backstopRetired) {
       return {
         ok: false,
         error: 'not_reconcilable',
         cardId: card.id,
         columnId: card.columnId,
-        reason: 'only delivered work held in the publish column or by the escalation backstop, or retired by it after its audit PASSED, can be closed as delivered',
+        reason: 'only delivered work held in the publish or decision column, or retired by the escalation backstop after its audit PASSED, can be closed as delivered',
       };
     }
     let target = cardWorktree(card);

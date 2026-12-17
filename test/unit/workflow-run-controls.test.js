@@ -69,7 +69,7 @@ describe('workflow run controls', () => {
   async function executing(cardId) {
     harness.readyCard(cardId);
     await harness.service.orchestrateWorkItem({ cardId, force: true });
-    await harness.finish(cardId, 'Plan: do the work.');
+    await harness.finish(cardId, 'Plan: do the work.\nNEXT_STAGE: execute');
     // The planned card waits in the execute stage's queue; the admission drain starts it.
     await harness.service.drainWorkflowQueue(harness.board.id, {});
     let run = harness.runOf(cardId);
@@ -281,7 +281,7 @@ describe('workflow run controls', () => {
     let { service } = harness;
     let cardId = 'tracker-t-1';
     await harness.poll();
-    await harness.finish(cardId, 'Plan: write one page.');
+    await harness.finish(cardId, 'Plan: write one page.\nNEXT_STAGE: execute');
     await service.orchestrateWorkItem({ cardId, force: true });
     let executeRun = harness.runOf(cardId);
     assert.equal(executeRun.inputRevision, 1);

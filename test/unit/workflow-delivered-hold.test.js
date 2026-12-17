@@ -211,7 +211,7 @@ describe('delivered work under a named hold', () => {
     assert.equal(service.getCard(id).metadata.escalation, undefined, 'the stale sweep skips a named hold');
   });
 
-  it('the escalation backstop holds a PASS card instead of retiring it to the reject terminal', async () => {
+  it('the escalation backstop asks the owner about a PASS card and never rejects it', async () => {
     createService({ publishMode: 'manual' });
     let id = plantHeldCard('backstop-pass', {
       column: 'in-progress',
@@ -227,10 +227,9 @@ describe('delivered work under a named hold', () => {
     });
     await service.reconcileWorkflowEscalations({ boardId: DEFAULT_WORKFLOW_BOARD_ID }, {});
     let card = service.getCard(id);
-    assert.equal(card.columnId, 'in-progress', 'the backstop does not move a PASS card');
+    assert.equal(card.columnId, 'needs-decision');
     assert.equal(card.metadata.resolution, undefined, 'a delivered card is not rejected');
-    assert.equal(card.metadata.awaitingHuman?.action, 'delivered_hold', 'the hold is named');
-    assert.equal(holdReason(id), 'hold');
+    assert.equal(card.metadata.ownerEscalation.cause, 'reengagement_cap');
   });
 
   it('a delivered card keeps its worktree: the orphan reaper counts it live, and a rejected card is not', async () => {

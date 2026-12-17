@@ -2975,7 +2975,7 @@ links:
 
   it('reconcileTick.tickOnce is a no-op on an idle board', async () => {
     let created = service.createOrUpdateCard({
-      title: 'Just an idea', columnId: 'ideas', projectId: 'agent-portal', owner: 'tooling-engineer', actor: 'test',
+      title: 'Closed work', columnId: 'done', projectId: 'agent-portal', owner: 'tooling-engineer', actor: 'test',
     });
     let result = await service.reconcileTick.tickOnce();
     assert.equal(result.ok, true);

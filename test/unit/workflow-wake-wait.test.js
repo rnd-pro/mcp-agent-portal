@@ -9,7 +9,7 @@ describe('workflow wakes and waits', () => {
   async function executing(harness, cardId) {
     harness.readyCard(cardId);
     await harness.service.orchestrateWorkItem({ cardId, force: true });
-    await harness.finish(cardId, 'Plan: do the work.');
+    await harness.finish(cardId, 'Plan: do the work.\nNEXT_STAGE: execute');
     await harness.service.drainWorkflowQueue(harness.board.id, {});
     return harness.runOf(cardId);
   }

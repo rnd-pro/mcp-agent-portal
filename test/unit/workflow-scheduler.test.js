@@ -362,7 +362,7 @@ describe('workflow admission scheduler (WS-B1)', () => {
     service.updateWorkflowBoard({ mode: 'autonomous', automation: { publishMode: 'manual' } }, { gatedBy: 'board.control' });
     let board = service.ensureBoard();
     // A card in the classify column (ideas) carrying execution residue (needs_resume) — meaningless in an
-    // intake column. Before the fix the inbox driver skipped it, recovery ignored it (non-execution
+    // intake column. Before the fix the intake driver skipped it, recovery ignored it (non-execution
     // column), and the stale sweep exempted it (zero runs): frozen forever.
     let created = service.createOrUpdateCard({
       id: 'intake-residue', title: 'Rerouted idea', body: 'An idea that came back with residue flags.',
@@ -377,7 +377,7 @@ describe('workflow admission scheduler (WS-B1)', () => {
     let after = service.getCard('intake-residue');
     assert.equal(after.recoveryFlags.includes('needs_resume'), false, 'stale needs_resume is cleared');
     assert.equal(after.recoveryFlags.includes('recovering'), false, 'stale recovering is cleared');
-    assert.notEqual(after.columnId, 'ideas', 'the card flowed out of the intake column instead of freezing');
+    assert.equal(service.getRunsForCard('intake-residue').length, 1, 'the orchestrator is woken on the card instead of freezing it');
   });
 
   it('rework backstop: past the orchestrator return cap the board raises one owner escalation', async () => {
@@ -1184,29 +1184,6 @@ describe('workflow runtime reconcile auto-advance + on_enter drive', () => {
     assert.equal(result.releaseTail.advanced.some(item => item.cardId === cardId), false, 'non-audit evidence does not advance');
   });
 
-  it('autonomous scope: a backlog card with acceptance but no owner gets an owner and self-advances', async () => {
-    service.updateWorkflowBoard({ mode: 'autonomous' }, { gatedBy: 'board.control' });
-    let created = service.createOrUpdateCard({
-      title: 'Self-scope me',
-      body: 'Arrived without an owner.',
-      columnId: 'backlog',
-      projectId: 'agent-portal',
-      domain: 'ui',
-      acceptanceCriteria: ['It runs'],
-      files: ['symbiote-ui/widget.js'],
-      actor: 'test',
-    });
-    assert.equal(created.card.owner ?? null, null, 'no owner at intake');
-
-    await service.reconcileWorkflowRuntimeTasks(
-      { boardId: DEFAULT_WORKFLOW_BOARD_ID }, new Map(), { drive: true },
-    );
-
-    let card = service.getCard(created.card.id);
-    assert.notEqual(card.columnId, 'backlog', 'the autonomous scope stage advanced the card out of backlog');
-    assert.ok(card.owner, 'the autonomous scope stage assigned an owner so the execution contract is met');
-  });
-
   it('separated-duty: the daemon may NOT self-sign+advance a card it executed without a waiver', async () => {
     service.updateWorkflowBoard({ mode: 'autonomous' }, { gatedBy: 'board.control' });
     // The daemon both ran AND reconciles this card (autonomous mode): 'daemon' is in executedBy.
@@ -1594,7 +1571,7 @@ describe('workflow runtime reconcile auto-advance + on_enter drive', () => {
     let card = service.getCard(cardId);
     assert.equal(card.columnId, 'quality-audit', 'armed mode keeps the independent human/agent sign-off');
     assert.equal(result.releaseTail, null, 'no release tail runs outside autonomous mode');
-    assert.equal(result.backlog, null, 'no backlog self-start runs outside autonomous mode');
+    assert.equal(result.intake, null, 'no intake wake runs outside autonomous mode');
   });
 
   // Plant a card parked in backlog with or without an execution contract, without firing creation-time
@@ -1611,47 +1588,32 @@ describe('workflow runtime reconcile auto-advance + on_enter drive', () => {
     return id;
   }
 
-  it('autonomous backlog: a scoped card auto-promotes to the orchestrate column (then orchestration fires)', async () => {
+  it('autonomous intake: wakes the orchestrator once on a backlog card, with or without a contract, and moves nothing', async () => {
     service.updateWorkflowBoard({ mode: 'autonomous' }, { gatedBy: 'board.control' });
-    let cardId = plantBacklogCard('bl-scoped', { contract: true });
+    let ids = [plantBacklogCard('bl-scoped', { contract: true }), plantBacklogCard('bl-raw', { contract: false })];
+    let drive = () => service.reconcileWorkflowRuntimeTasks({ boardId: DEFAULT_WORKFLOW_BOARD_ID }, new Map(), { drive: true });
 
-    let result = await service.reconcileWorkflowRuntimeTasks(
-      { boardId: DEFAULT_WORKFLOW_BOARD_ID }, new Map(), { drive: true },
-    );
+    let first = await drive();
+    let second = await drive();
 
-    assert.ok(result.backlog.promoted.some(p => p.cardId === cardId && p.toColumnId === 'ready'),
-      'a scoped backlog card is promoted to the orchestrate column');
-    assert.notEqual(service.getCard(cardId).columnId, 'backlog', 'the card has left the backlog');
+    assert.deepEqual(first.intake.woken.toSorted(), ids.toSorted());
+    assert.deepEqual(second.intake.woken, [], 'one wake per stay in the column');
+    for (let id of ids) assert.equal(service.getCard(id).columnId, 'backlog', 'the board moves no intake card');
+    assert.equal(service.getCard('bl-raw').owner ?? null, null, 'the board names no owner');
   });
 
-  it('autonomous backlog: a raw card with no contract is surfaced for one-shot scope, not promoted', async () => {
-    service.updateWorkflowBoard({ mode: 'autonomous' }, { gatedBy: 'board.control' });
-    let cardId = plantBacklogCard('bl-raw', { contract: false });
-
-    let result = await service.reconcileWorkflowRuntimeTasks(
-      { boardId: DEFAULT_WORKFLOW_BOARD_ID }, new Map(), { drive: true },
-    );
-
-    assert.ok(result.backlog.scopeNeeded.includes(cardId), 'a raw backlog card is surfaced for scope');
-    assert.equal(result.backlog.promoted.some(p => p.cardId === cardId), false, 'a card with no contract is not promoted');
-  });
-
-  it('autonomous inbox: a raw idea is auto-promoted from the classify column into backlog for scoping', async () => {
+  it('autonomous intake: an idea stays in its column and the orchestrator is asked to split it', async () => {
     service.updateWorkflowBoard({ mode: 'autonomous' }, { gatedBy: 'board.control' });
     service.createOrUpdateCard({
       id: 'idea-1', title: 'Raw idea', body: 'Something to maybe do.', columnId: 'ideas',
       projectId: 'agent-portal', actor: 'test',
     });
-    assert.equal(service.getCard('idea-1').columnId, 'ideas', 'the idea starts in the inbox');
 
-    await service.reconcileWorkflowRuntimeTasks(
-      { boardId: DEFAULT_WORKFLOW_BOARD_ID }, new Map(), { drive: true },
-    );
+    await service.reconcileWorkflowRuntimeTasks({ boardId: DEFAULT_WORKFLOW_BOARD_ID }, new Map(), { drive: true });
 
-    // The inbox driver promotes ideas → backlog; the backlog driver then keeps it in backlog for the
-    // one-shot scope (a raw idea has no execution contract yet). The board now runs idea → done with no
-    // human step at all.
-    assert.equal(service.getCard('idea-1').columnId, 'backlog', 'the idea is auto-promoted to backlog for scoping');
+    let card = service.getCard('idea-1');
+    assert.equal(card.columnId, 'ideas');
+    assert.match(card.metadata.orchestratorTurn.outcome, /decompose/);
   });
 
   it('inbox promotion is autonomous-only: armed mode keeps the classify column a human inbox', async () => {
