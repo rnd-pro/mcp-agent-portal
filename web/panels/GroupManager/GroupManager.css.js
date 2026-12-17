@@ -310,12 +310,12 @@ pg-group-manager {
 .gm-tolerances summary {
   cursor: pointer;
   color: var(--sn-sys-on-surface-dim);
-  font-size: 11px;
+  font-size: var(--sn-text-sm);
 }
 
 .gm-tolerances label {
   display: block;
-  margin-top: 6px;
+  margin-top: var(--sn-space-sm);
 }
 
 .gm-column-config label,
