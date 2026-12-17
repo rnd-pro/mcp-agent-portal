@@ -389,6 +389,30 @@ describe('audit PASS hands a code card to the orchestrator commit decision', () 
     assert.equal(await decideThenEscalate('later-failed', { runStatus: 'error', kind: 'needs_decision' }), 'done');
   });
 
+  it('does not report a decided card as stalled, however long it rested in its column', async () => {
+    createService({ ahead: 0 });
+    plantAuditedCard('rested');
+    await drive();
+    let card = service.getCard('rested');
+    sg.commit([{
+      op: 'set',
+      path: 'workflowCards/rested',
+      value: { ...card, metadata: {
+        ...card.metadata,
+        enteredColumnAt: 1,
+        // The orchestrator turn that made the decision took the PASS return.
+        returns: (card.metadata.returns ?? []).map(entry => ({ ...entry, consumedAt: now })),
+      } },
+    }], 'test:rested');
+    now += 10 * 60 * 60_000;
+    await service.commitCardForCard({ cardId: 'rested', decision: 'no_commit', reason: 'a report' }, {});
+    assert.equal(service.getCard('rested').columnId, 'quality-audit');
+
+    assert.deepEqual(service.escalateStaleCards(DEFAULT_WORKFLOW_BOARD_ID).escalated, []);
+    await drive();
+    assert.equal(service.getCard('rested').columnId, 'done');
+  });
+
   it('keeps a decided card open for a question raised after the decision', async () => {
     assert.notEqual(await decideThenEscalate('later-asked', { runStatus: 'completed', kind: 'needs_decision' }), 'done');
     assert.notEqual(await decideThenEscalate('later-human', { runStatus: 'error', kind: 'needs_human' }), 'done');

@@ -3354,9 +3354,9 @@ export function createWorkflowBoardService(opts = {}) {
   // reason for the stop: dependency waits, escalation backoff, queued returns, and recovery flags all
   // own their own drivers/clocks. For each non-terminal card that has been worked (>=1 run), is not
   // currently running, and has no derived waiting reason, escalate to a typed `needs_decision` once its
-  // time-in-column exceeds the budget. Idempotent: the raised escalation becomes a waiting reason, so a
-  // re-tick skips the card (no escalation spam). Runs in the reconcile loop and at the top of the drain
-  // pass, mirroring releaseDependencies.
+  // rest in the column, counted from its last run, exceeds the budget. Idempotent: the raised escalation
+  // becomes a waiting reason, so a re-tick skips the card (no escalation spam). Runs in the reconcile loop
+  // and at the top of the drain pass, mirroring releaseDependencies.
   function escalateStaleCards(boardId) {
     let board = ensureBoard(boardId);
     let classifier = classifyWorkflowGraph(board);
@@ -3367,7 +3367,10 @@ export function createWorkflowBoardService(opts = {}) {
       if (classifier.isTerminal(card.columnId)) continue;
       // A live run is progress, not staleness; and a card never worked is intake, not a stalled run.
       if (activeRunForCard(card.id)) continue;
-      if (!getRunsForCard(card.id).length) continue;
+      let runs = getRunsForCard(card.id);
+      if (!runs.length) continue;
+      // The release tail closes a decided card on its next pass.
+      if (card.metadata?.commitDecision) continue;
       let waiting = deriveCardWaiting(board, card, {
         now: currentNow,
         classifier,
@@ -3379,7 +3382,8 @@ export function createWorkflowBoardService(opts = {}) {
       if (!(budget > 0)) continue;
       let enteredAt = Number(card.metadata?.enteredColumnAt);
       if (!Number.isFinite(enteredAt)) continue;
-      let age = currentNow - enteredAt;
+      let lastRunEndedAt = Math.max(...runs.map(run => Number(run.completedAt ?? run.updatedAt) || 0));
+      let age = currentNow - Math.max(enteredAt, lastRunEndedAt);
       if (age < budget) continue;
       let hours = budget / 3600000;
       let label = hours >= 1 ? `${Math.floor(hours)}h` : `${Math.max(1, Math.round(budget / 60000))}m`;
@@ -3387,7 +3391,7 @@ export function createWorkflowBoardService(opts = {}) {
         board,
         card,
         principal,
-        `Card ${card.id} has occupied column "${card.columnId}" for over ${label} after its run ended without being advanced.`,
+        `Card ${card.id} has rested in column "${card.columnId}" for over ${label} since its last run ended, without being advanced.`,
         'Advance, re-run, or cancel the stalled card.',
       );
       escalated.push({ cardId: card.id, columnId: card.columnId, ageMs: age });
@@ -7114,7 +7118,8 @@ export function createWorkflowBoardService(opts = {}) {
 
   // Whether an escalation keeps a card with a recorded commit decision open: a question to a person, a result
   // document that did not receive the result, or a question raised after the decision. An escalation the decision
-  // already answered does not, nor does a later run that merely failed: the decided card needs no further run.
+  // already answered does not, nor does a later run that merely failed, nor a board alarm: the decided card needs
+  // no further run.
   function escalationHoldsDecidedCard(card, cardRuns) {
     if (!hasActiveEscalation(card)) return false;
     let { resultDelivery: delivery, commitDecision } = asObject(card.metadata);
@@ -7123,7 +7128,7 @@ export function createWorkflowBoardService(opts = {}) {
     if (delivery && delivery.status !== 'delivered') return true;
     if (Number(escalation.lastAt) <= Number(commitDecision.at)) return false;
     let raisedBy = cardRuns.find(run => run.id === escalation.lastEscalation?.runId);
-    return !(raisedBy && TERMINAL_RUN_STATUSES.has(raisedBy.status) && raisedBy.status !== 'completed');
+    return raisedBy?.status === 'completed';
   }
 
   async function driveAutonomousReleaseTail(board, principal, runtimeNow, runtimeTasks) {
