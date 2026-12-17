@@ -217,7 +217,7 @@ export function runsHere(config) {
  * `workerId`, `source` ({ type, ... }), optional `installationId`, `onlyInstallation`, `fields`, `skipStatuses`,
  * `eligibleStatuses`, `claimedPatch`, `donePatch`, `failedPatch`, `waitingPatch`, `dateFormat`, `notifications`, `concurrency`,
  * `leaseTtlMs`, `settleMs`, `maxWriteLagMs`, `pollIntervalMs`, `boardId`, `columnId`, `autoRun`, `contextFields`, `cardFields`,
- * `inputFields`, `statusEvents`, `coalesceMs`.
+ * `allowedProjectRoots`, `inputFields`, `statusEvents`, `coalesceMs`.
  * A Google Sheets source reaches Google through the google-workspace plugin's service.
  * @param {{ mcpProxy?: object, services?: { get: (name: string) => any } }} portalAPI
  * @param {object} config
@@ -257,6 +257,7 @@ export async function init(portalAPI, config, scope) {
     autoRun: config.autoRun,
     contextFields: config.contextFields,
     cardFields: config.cardFields,
+    allowedProjectRoots: config.allowedProjectRoots,
     onAlert,
   });
   let queue = createTrackerQueue({

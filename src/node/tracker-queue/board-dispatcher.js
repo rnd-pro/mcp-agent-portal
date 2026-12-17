@@ -1,3 +1,6 @@
+import fs from 'node:fs';
+import path from 'node:path';
+
 import { createMainIntake, documentIdOf } from '../orchestration/main-intake.js';
 import { getChat } from '../config-store.js';
 import { daemonPrincipal } from '../server/principal.js';
@@ -56,6 +59,7 @@ function cardIdFor(taskId) {
  * @property {string} [acceptance] acceptance criteria, one per line; they replace the default criterion
  * @property {string} [project] the Portal project the task belongs to, by registry id or name (default: the project
  *   of the repository it runs in)
+ * @property {string} [projectRoot] the exact approved local repository path for the card
  * @property {string} [resultDocument] the Google Doc the result is delivered to, as a link or a document id
  * @property {string} [taskNumber] the task number column (default: `Task #`); setting it makes the number part of
  *   the task input
@@ -161,6 +165,7 @@ function commitOutput(card) {
  * @param {TrackerAutoRun} [options.autoRun]
  * @param {string[]} [options.contextFields] row fields appended to the card description as `<name>: <value>`
  * @param {TrackerCardFields} [options.cardFields] row fields mapped onto card fields
+ * @param {string[]} [options.allowedProjectRoots] administrator-approved existing project directories
  * @param {(alert: import('./tracker-queue.js').TrackerAlert) => void} [options.onAlert]
  * @returns {import('./tracker-queue.js').TrackerDispatcher}
  */
@@ -229,6 +234,24 @@ export function createBoardDispatcher(options) {
       related,
       relatedCardIds: related.map(cardIdFor).filter(id => existingCard(id)),
     };
+  }
+
+  function approvedProjectRoot(task) {
+    let root = rowValue(task, cardFields.projectRoot);
+    if (!root) return null;
+    if (path.isAbsolute(root)) {
+      let resolved = path.resolve(root);
+      let approved = (options.allowedProjectRoots ?? []).some(candidate =>
+        typeof candidate === 'string' && path.isAbsolute(candidate) && path.resolve(candidate) === resolved);
+      if (approved) {
+        try {
+          if (fs.statSync(resolved).isDirectory()) return fs.realpathSync(resolved);
+        } catch {
+          // An unavailable approved directory is not safe to use.
+        }
+      }
+    }
+    throw new Error(`Unapproved or unavailable project root for task ${task.taskId}: ${root}`);
   }
 
   function rowResultDocument(task) {
@@ -390,6 +413,7 @@ export function createBoardDispatcher(options) {
       }
       let { deliverable, ...target } = placement(task);
       let { related, relatedCardIds, ...fromRow } = rowCardFields(task);
+      let cwd = approvedProjectRoot(task);
       let revision = task.revision ?? 1;
       // Named from the first delegation on, so that delegation records the document's baseline revision.
       let resultDocumentId = documentIdOf(rowResultDocument(task));
@@ -399,6 +423,7 @@ export function createBoardDispatcher(options) {
         ...(boardId ? { boardId } : {}),
         ...target,
         ...fromRow,
+        ...(cwd ? { cwd } : {}),
         title: task.title,
         description: cardDescription(task),
         metadata: {

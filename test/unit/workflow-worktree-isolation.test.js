@@ -10,6 +10,7 @@ import { StateGraph } from '../../src/node/state-graph.js';
 import { createWorkflowBoardService } from '../../src/node/workflow-board-service.js';
 import { agentPrincipal, humanPrincipal } from '../../src/node/server/principal.js';
 import { reviewedCommitMessage } from '../../src/node/workflow-commit-gate.js';
+import { __testing as worktreeTesting } from '../../src/node/workflow-worktree.js';
 
 // A captured-call stub for the worktree git ops, so these tests exercise the SERVICE's orchestration of
 // the worktree lifecycle (provision on dispatch, commit+merge+cleanup at publish, conflict park, reaper)
@@ -199,6 +200,51 @@ describe('per-card worktree isolation (service wiring)', () => {
     assert.deepEqual(delegateArgs.files, ['/wt/exec-1/src/x.js'], 'file hints point at the worktree copy');
     assert.equal(delegateArgs.prompt.includes(`- /wt/exec-1/src/x.js`), true, 'prompt ownership scope points at the worktree copy');
     assert.equal(delegateArgs.prompt.includes(baseFile), false, 'prompt does not hand the worker a base-tree edit target');
+  });
+
+  it('uses stable neutral branches for provider-bearing tracker IDs and preserves neutral names', () => {
+    let branch = worktreeTesting.branchFor('agent-portal', 'tracker-codex-task-9');
+    assert.match(branch, /^agent-portal\/card-[a-f0-9]{20}$/);
+    assert.equal(worktreeTesting.branchFor('agent-portal', 'tracker-codex-task-9'), branch);
+    assert.notEqual(worktreeTesting.branchFor('agent-portal', 'tracker-codex-task-10'), branch);
+    assert.equal(worktreeTesting.branchFor('agent-portal', 'tracker-task-9'), 'agent-portal/tracker-task-9');
+    assert.equal(worktreeTesting.branchFor('agent-portal', 'exec-1'), 'agent-portal/exec-1');
+  });
+
+  it('blocks dispatch when required Git worktree provisioning fails and records the reason', async () => {
+    autonomous();
+    stub.provisionWorktree = async () => ({ ok: false, error: 'git worktree add failed: hook rejected branch' });
+    createCard('exec-fail', 'in-progress', { files: ['src/x.js'] });
+
+    let result = await service.orchestrateWorkItem({ cardId: 'exec-fail', force: true });
+
+    assert.equal(lastDelegateArgs(), null, 'no worker runs in the shared checkout');
+    assert.match(service.getCard('exec-fail').metadata.worktreeError.reason, /hook rejected branch/);
+    assert.equal(result.run.status, 'failed');
+    assert.match(JSON.stringify(result), /required Git worktree|hook rejected branch/);
+  });
+
+  it('allows pure read-only dispatch without provisioning a worktree', async () => {
+    autonomous();
+    createCard('read-only', 'in-progress', { files: ['src/x.js'] });
+    await service.orchestrateWorkItem({ cardId: 'read-only', read_only: true, force: true });
+    assert.equal(calls.some(c => c.op === 'provision'), false);
+    assert.equal(lastDelegateCwd(), tmpDir);
+  });
+
+  it('allows non-Git dispatch and routes isolated execution ahead of a cwd override', async () => {
+    autonomous();
+    stub.isGitRepo = async () => false;
+    createCard('non-git', 'in-progress', { files: ['src/x.js'] });
+    await service.orchestrateWorkItem({ cardId: 'non-git', force: true });
+    assert.equal(lastDelegateCwd(), tmpDir);
+    assert.equal(calls.some(c => c.op === 'provision'), false);
+
+    // Repo detection is memoized, so use a different base directory for the Git card.
+    stub.isGitRepo = async () => true;
+    createCard('git-cwd', 'in-progress', { cwd: path.join(tmpDir, 'git'), files: ['src/x.js'] });
+    await service.orchestrateWorkItem({ cardId: 'git-cwd', cwd: tmpDir, force: true });
+    assert.equal(lastDelegateCwd(), '/wt/git-cwd');
   });
 
   it('provisions no worktree for an orchestrator turn: it plans in the project tree, the execute stage gets the worktree', async () => {

@@ -304,6 +304,34 @@ describe('tracker queue on the workflow board', () => {
     assert.equal(service.getCard('tracker-ops-20').priority ?? null, null, 'an empty field leaves the board default');
   });
 
+  it('uses only an approved existing project root for the card working directory', async () => {
+    let root = path.join(tmpDir, 'registered');
+    let other = path.join(tmpDir, 'other');
+    fs.mkdirSync(root);
+    fs.mkdirSync(other);
+    let dispatcher = createBoardDispatcher({
+      service,
+      sourceId: 'memory:test',
+      cardFields: { projectRoot: 'Repo' },
+      allowedProjectRoots: [root, path.join(tmpDir, 'missing')],
+    });
+    let task = {
+      taskId: 'OPS-root',
+      title: 'Project task',
+      description: '',
+      status: 'New',
+      fields: { Repo: path.join(root, '.') },
+    };
+    await dispatcher.start(task);
+    assert.equal(service.getCard('tracker-ops-root').cwd, fs.realpathSync(root));
+    for (let repo of [other, 'registered', path.join(tmpDir, 'missing'), path.join(root, 'child')]) {
+      await assert.rejects(dispatcher.start({ ...task, taskId: 'OPS-rejected', fields: { Repo: repo } }),
+        /Unapproved or unavailable project root/);
+    }
+    await dispatcher.start({ ...task, taskId: 'OPS-blank', fields: { Repo: ' ' } });
+    assert.equal(service.getCard('tracker-ops-blank').cwd ?? null, null);
+  });
+
   it('sends claimed New tasks straight to the orchestrate column and others to intake', async () => {
     let alerts = [];
     let dispatcher = createBoardDispatcher({

@@ -1,11 +1,12 @@
 import { afterEach, beforeEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import { commitMessageRefusal, verifyStoredCommitApproval } from '../../src/node/workflow-commit-gate.js';
+import { cardMergeMessage, commitMessageRefusal, verifyStoredCommitApproval } from '../../src/node/workflow-commit-gate.js';
 import { documentationCheck } from '../../src/node/workflow-commit-review.js';
 import { isPrivateEvidencePath } from '../../src/node/workflow-commit-policy.js';
 import {
@@ -25,6 +26,19 @@ const REVIEW_CHECKS = {
 
 const APPROVED_AUDIT = { status: 'approved', artifactRevision: 'rev-1' };
 const MESSAGE = { subject: 'feat(gate): commit only the reviewed manifest', body: 'Stages the listed paths only.' };
+
+it('uses neutral commit messages for provider-bearing card metadata', () => {
+  let cardId = 'tracker-local-codex-cloud-agents-004';
+  let alias = `card-${createHash('sha256').update(cardId).digest('hex').slice(0, 20)}`;
+  assert.match(commitMessageRefusal({ subject: 'fix: remove CoDeX label' }), /neutral/);
+  assert.match(commitMessageRefusal({ subject: 'fix: update labels', body: 'Remove CODEX label' }), /neutral/);
+  assert.equal(reviewedCommitMessage({ message: MESSAGE }, cardId), `${MESSAGE.subject}\n\n${MESSAGE.body}\n\nCard: ${alias}\n`);
+  let merge = cardMergeMessage({ title: 'Fix Codex labels', cardId, branch: `agent-portal/${cardId}`, baseRef: 'codex/legacy' });
+  assert.doesNotMatch(merge, /codex/i);
+  assert.match(merge, new RegExp(`Card: ${alias}`));
+  assert.match(merge, new RegExp(`agent-portal/${alias}`));
+  assert.equal(cardMergeMessage({ title: 'Fix labels', cardId: alias, branch: `agent-portal/${alias}`, baseRef: 'main' }).includes(`Card: ${alias}`), true);
+});
 
 describe('/commit gate for card worktrees (real git fixtures)', () => {
   let repoRoot;

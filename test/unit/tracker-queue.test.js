@@ -384,6 +384,57 @@ describe('tracker queue', () => {
     assert.equal(result.skipped[0].reason, 'at_capacity');
   });
 
+  it('admits work when a reconciled run waits, while counting new and resumed runs', async () => {
+    let source = memorySource([
+      { id: 'T-a', title: 'A', assignee: 'worker-1' },
+      { id: 'T-b', title: 'B', assignee: 'worker-1' },
+      { id: 'T-c', title: 'C', assignee: 'worker-1' },
+    ]);
+    let dispatcher = fakeDispatcher();
+    let queue = queueFor(source, { dispatcher });
+    await queue.poll();
+    dispatcher.statuses.set('session-T-a', { state: 'waiting', kind: 'backoff' });
+    let second = await queue.poll();
+    assert.deepEqual(second.claimed.map(item => item.taskId), ['T-b']);
+    assert.equal(second.skipped.find(item => item.taskId === 'T-c').reason, 'at_capacity');
+    dispatcher.statuses.set('session-T-a', 'running');
+    let third = await queue.poll();
+    assert.equal(third.claimed.length, 0);
+    assert.deepEqual(dispatcher.starts, ['T-a', 'T-b']);
+  });
+
+  it('reserves capacity for an unknown report during reconciliation', async () => {
+    let source = memorySource([
+      { id: 'T-a', title: 'A', assignee: 'worker-1' },
+      { id: 'T-b', title: 'B', assignee: 'worker-1' },
+    ]);
+    let dispatcher = fakeDispatcher();
+    let queue = queueFor(source, { dispatcher });
+    await queue.poll();
+    dispatcher.statuses.set('session-T-a', 'unknown');
+    let result = await queue.poll();
+    assert.deepEqual(result.finished.map(item => [item.taskId, item.state, item.reason]), [
+      ['T-a', 'failed', 'session_missing'],
+    ]);
+    assert.equal(result.claimed.length, 0);
+    assert.equal(result.skipped.find(item => item.taskId === 'T-b').reason, 'at_capacity');
+    assert.deepEqual((await queue.poll()).claimed.map(item => item.taskId), ['T-b']);
+  });
+
+  it('admits work while a locally paused task retains its claim', async () => {
+    let source = memorySource([
+      { id: 'T-a', title: 'A', assignee: 'worker-1', status: 'To do' },
+      { id: 'T-b', title: 'B', assignee: 'worker-1', status: 'To do' },
+    ]);
+    let dispatcher = fakeDispatcher();
+    dispatcher.applyEvent = async () => ({});
+    let queue = queueFor(source, { dispatcher });
+    await queue.poll();
+    source.records[0].status = 'Paused';
+    let result = await queue.poll();
+    assert.deepEqual(result.claimed.map(item => item.taskId), ['T-b']);
+  });
+
   it('dispatches again after a crash between claim and session writeback', async () => {
     let source = memorySource([
       {

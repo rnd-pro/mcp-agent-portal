@@ -952,15 +952,14 @@ export function createWorkflowBoardService(opts = {}) {
 
   // Provision (or reuse) a worktree for a card about to run a file-mutating stage. Returns the worktree
   // record, or null when isolation does not apply (non-autonomous, non-git, or a non-mutating stage).
-  // A provision failure degrades transparently: it is RECORDED on the card (metadata.worktreeError) and
-  // the card falls back to the shared tree — never silently, and never blocking the run.
+  // A provision failure is recorded on the card and prevents dispatch into the shared tree.
   // Where a card's worktrees live for a given base repo: the injectable service root for the project
   // repo (so the unit harness can redirect it), else that repo's own .git-local root.
   function worktreeRootFor(repoRoot) {
     return repoRoot === projectRoot ? worktreeRoot : cardWorktreeRoot(repoRoot);
   }
 
-  async function ensureCardWorktree(card, board) {
+  async function ensureCardWorktree(card, board, stage) {
     if (!worktreeIsolationEnabled(board)) return null;
     let existing = cardWorktree(card);
     // Provision for ANY execution-class stage (orchestrate/execute/audit/publish), not just the
@@ -968,7 +967,8 @@ export function createWorkflowBoardService(opts = {}) {
     // in the `orchestrate` column (it moves the card to in-progress as a side effect), so gating on
     // pending-change only would run the actual file edits in the shared tree and leave the worktree
     // empty. A pure-routing orchestrator that only decomposes gets an unused worktree the reaper cleans.
-    if (!existing && !EXECUTION_COLUMN_ACTIONS.has(cardColumnAction(board, card))) return null;
+    if (!existing && !EXECUTION_COLUMN_ACTIONS.has(stage)
+      && !EXECUTION_COLUMN_ACTIONS.has(cardColumnAction(board, card))) return null;
     let repoRoot = cardBaseRepo(card);
     if (!(await repoIsGit(repoRoot))) return null;
     let prov = await worktreeOps.provisionWorktree({
@@ -976,11 +976,12 @@ export function createWorkflowBoardService(opts = {}) {
       worktreeRoot: worktreeRootFor(repoRoot),
       cardId: card.id,
       owner: worktreeOwner,
+      existingBranch: existing?.branch ?? null,
     });
     if (!prov.ok) {
       persistCardMetadata(card, (m) => { m.worktreeError = { reason: prov.error, at: now() }; });
       onReconcileTickError(new Error(`worktree provision failed for ${card.id}: ${prov.error}`), board?.id);
-      return null;
+      throw new Error(`Cannot start workflow card ${card.id} without its required Git worktree: ${prov.error}. Check Git hooks and worktree permissions, then retry.`);
     }
     let record = {
       path: prov.path,
@@ -9966,8 +9967,10 @@ export function createWorkflowBoardService(opts = {}) {
       provider: textOrNull(args.provider ?? card.provider),
       model: textOrNull(args.model ?? card.model),
     };
-    // An orchestrator turn plans in the project's own tree; an isolated worktree is for the stages that change it.
-    let worktree = orchestratorTurn ? null : await ensureCardWorktree(card, board);
+    // Pure read-only runs can use the project checkout when there is no card worktree yet.
+    let readOnly = readOnlyStageRun({ stage: routedStage, readOnly: args.read_only === true });
+    let worktree = orchestratorTurn || (readOnly && !cardWorktree(card))
+      ? null : await ensureCardWorktree(card, board, routedStage);
 
     let chatId = textOrNull(card.entityRefs.chatId);
     let parentChatId = null;
@@ -10080,7 +10083,7 @@ export function createWorkflowBoardService(opts = {}) {
     stateGraph.merge(`workflowRuns/${run.id}`, {
       sessionChatId: chatId,
     }, WORKFLOW_SOURCE);
-    let cwd = projectSession?.record.cwd ?? (textOrNull(args.cwd) || worktree?.path || cardWorkingDir(card));
+    let cwd = projectSession?.record.cwd ?? (worktree?.path || textOrNull(args.cwd) || cardWorkingDir(card));
     let previousExecutor = routedStage === 'execute' ? await previousExecutorRun(card, run.id, context) : null;
     let continuity = previousExecutor
       ? executorContinuity(previousExecutor, { agent: desiredAgent, cwd, model: route.model ?? null })

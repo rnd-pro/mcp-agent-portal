@@ -1,5 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { createHash } from 'node:crypto';
 import { git } from './git-command.js';
 import { changedPaths, checkTargetBranch, commitCardManifest } from './workflow-commit-gate.js';
 import { excludeInWorktree, excludeLocalArtifacts } from './workflow-worktree-excludes.js';
@@ -63,7 +64,13 @@ function worktreePathFor(worktreeRoot, cardId) {
 }
 
 function branchFor(branchPrefix, cardId) {
-  return `${branchPrefix}/${sanitizeToken(cardId)}`;
+  let token = sanitizeToken(cardId);
+  // Tracker IDs can contain provider names rejected by Git hooks. Keep the full ID in the
+  // worktree path and derive a stable, neutral branch suffix for those IDs.
+  if (/^tracker-/i.test(token) && /codex|claude|gemini|antigravity|deepseek|opencode|openai|anthropic/i.test(token)) {
+    token = `card-${createHash('sha256').update(String(cardId)).digest('hex').slice(0, 20)}`;
+  }
+  return `${branchPrefix}/${token}`;
 }
 
 async function branchExists(repoRoot, branch) {
@@ -239,13 +246,21 @@ export async function readWorktreeOwner(worktreePath) {
 // installation sharing the repo leaves it alone. Returns { ok, path, branch, baseRef, baseSha, reused } or
 // { ok:false, error }.
 export async function provisionWorktree({
-  repoRoot, worktreeRoot, cardId, branchPrefix = DEFAULT_BRANCH_PREFIX, owner = null,
+  repoRoot, worktreeRoot, cardId, branchPrefix = DEFAULT_BRANCH_PREFIX, owner = null, existingBranch = null,
 }) {
   if (!repoRoot || !worktreeRoot || !cardId) {
     return { ok: false, error: 'provisionWorktree requires repoRoot, worktreeRoot and cardId' };
   }
   let worktreePath = worktreePathFor(worktreeRoot, cardId);
-  let branch = branchFor(branchPrefix, cardId);
+  let neutralBranch = branchFor(branchPrefix, cardId);
+  let legacyBranch = `${branchPrefix}/${sanitizeToken(cardId)}`;
+  if (existingBranch != null && existingBranch !== neutralBranch && existingBranch !== legacyBranch) {
+    return { ok: false, error: 'existing branch does not match the card branch' };
+  }
+  let branch = existingBranch ?? neutralBranch;
+  if (branch !== neutralBranch && !(await branchExists(repoRoot, branch))) {
+    return { ok: false, error: 'legacy card branch does not exist' };
+  }
 
   // Reuse an already-registered worktree (by branch — unique per card — or by realpath) so a re-run /
   // restart attaches to the card's existing tree instead of failing on a duplicate add.
@@ -256,6 +271,13 @@ export async function provisionWorktree({
     if (wt.branch === branch || (await realpathOrResolve(wt.path)) === wantPath) { existing = wt; break; }
   }
   if (existing) {
+    // A worktree created before neutral suffixes were introduced keeps its original branch.
+    if (existingBranch == null && existing.branch === legacyBranch) {
+      branch = existing.branch;
+    }
+    if (existing.branch !== branch) {
+      return { ok: false, error: `worktree ${existing.path} is on ${existing.branch ?? 'a detached HEAD'}, expected ${branch}` };
+    }
     let onDisk = await fs.stat(existing.path).catch(() => null);
     if (onDisk?.isDirectory()) {
       let baseRef = await resolveBaseRef(repoRoot);
@@ -282,7 +304,11 @@ export async function provisionWorktree({
     return { ok: false, error: `cannot create worktree root: ${err.message}` };
   }
 
-  let add = (await branchExists(repoRoot, branch))
+  let hasBranch = await branchExists(repoRoot, branch);
+  if (branch !== neutralBranch && !hasBranch) {
+    return { ok: false, error: 'legacy card branch does not exist' };
+  }
+  let add = hasBranch
     ? await git(['worktree', 'add', worktreePath, branch], repoRoot)
     : await git(['worktree', 'add', '-b', branch, worktreePath, baseRef], repoRoot);
   if (!add.ok) {
@@ -405,7 +431,7 @@ export async function mergeWorktree({ repoRoot, branch, baseRef, message, approv
   if (!target.ok) return { ok: false, conflict: false, detail: target.reason };
   let tied = await branchMatchesApprovedCommit({ repoRoot, branch, baseRef, approvedCommit });
   if (!tied.ok) return { ok: false, conflict: false, detail: tied.detail };
-  let merge = await git(['merge', '--no-ff', '-m', message || `chore: merge ${branch}`, branch], repoRoot);
+  let merge = await git(['merge', '--no-ff', '-m', message || 'chore: merge card worktree', branch], repoRoot);
   if (merge.ok) {
     let head = await git(['rev-parse', 'HEAD'], repoRoot, { timeout: 5000 });
     return { ok: true, merged: true, sha: head.stdout.trim() || null };
@@ -475,7 +501,9 @@ export async function reapOrphanWorktrees({
       let real = await realpathOrResolve(wt.path);
       if (real !== managedRoot && !real.startsWith(managedRoot + path.sep)) continue;
     }
-    let cardId = wt.branch.slice(prefix.length);
+    let suffix = wt.branch.slice(prefix.length);
+    let pathId = path.basename(wt.path);
+    let cardId = branchFor(branchPrefix, pathId) === wt.branch ? pathId : suffix;
     if (live.has(cardId)) continue;
     if (owner) {
       let marked = await readWorktreeOwner(wt.path);

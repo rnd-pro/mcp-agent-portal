@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { checkPassed, textArray } from '../iso/workflow-board.js';
 import { git } from './git-command.js';
 import { isCommitForbiddenPath } from './workflow-commit-policy.js';
@@ -202,6 +203,15 @@ function sameFileSet(left, right) {
 
 const CONVENTIONAL_SUBJECT = /^[a-z]+(\([^)]+\))?!?: \S/;
 const FILE_COUNT_SUBJECT = /: (update|add|remove) \d+ files?$/;
+const PROHIBITED_MESSAGE_WORD = /codex/i;
+
+function cardAlias(cardId) {
+  let token = String(cardId ?? '').trim().replace(/[^A-Za-z0-9._-]+/g, '_').replace(/^[-.]+/, '') || 'card';
+  if (PROHIBITED_MESSAGE_WORD.test(token) || (/^tracker-/i.test(token) && /claude|gemini|antigravity|deepseek|opencode|openai|anthropic/i.test(token))) {
+    return `card-${createHash('sha256').update(String(cardId)).digest('hex').slice(0, 20)}`;
+  }
+  return String(cardId);
+}
 
 /**
  * A reviewed subject must describe the change: Conventional Commits, within the length limit, not a bare
@@ -212,6 +222,9 @@ const FILE_COUNT_SUBJECT = /: (update|add|remove) \d+ files?$/;
  */
 export function commitMessageRefusal(message, title = null) {
   let subject = typeof message?.subject === 'string' ? message.subject.trim() : '';
+  if (PROHIBITED_MESSAGE_WORD.test(subject) || PROHIBITED_MESSAGE_WORD.test(String(message?.body ?? ''))) {
+    return 'commit message contains a prohibited provider name; describe the change using neutral terms';
+  }
   if (!subject) return 'no reviewed commit message; write a descriptive Conventional Commits subject from the diff';
   if (!CONVENTIONAL_SUBJECT.test(subject)) return `commit subject is not Conventional Commits: ${subject}`;
   if (subject.length > COMMIT_SUBJECT_MAX) return `commit subject is longer than ${COMMIT_SUBJECT_MAX} characters: ${subject}`;
@@ -231,7 +244,7 @@ export function commitMessageRefusal(message, title = null) {
 export function reviewedCommitMessage(approval, cardId) {
   let subject = approval.message.subject.trim();
   let body = String(approval.message.body ?? '').trim();
-  return `${subject}\n\n${body ? `${body}\n\n` : ''}Card: ${cardId}\n`;
+  return `${subject}\n\n${body ? `${body}\n\n` : ''}Card: ${cardAlias(cardId)}\n`;
 }
 
 /**
@@ -239,13 +252,17 @@ export function reviewedCommitMessage(approval, cardId) {
  * @returns {string}
  */
 export function cardMergeMessage({ title, cardId, branch, baseRef }) {
-  let subject = `chore: merge ${branch}`;
-  let trailers = [`Card: ${cardId}`];
-  let into = baseRef ? ` into ${baseRef}` : '';
+  let safeBranch = PROHIBITED_MESSAGE_WORD.test(String(branch)) ? `agent-portal/${cardAlias(cardId)}` : branch;
+  let safeBase = PROHIBITED_MESSAGE_WORD.test(String(baseRef))
+    ? `ref-${createHash('sha256').update(String(baseRef)).digest('hex').slice(0, 20)}` : baseRef;
+  let subject = `chore: merge ${safeBranch}`;
+  let trailers = [`Card: ${cardAlias(cardId)}`];
+  let into = safeBase ? ` into ${safeBase}` : '';
   // A long base ref moves to the body so the subject never cuts a branch name in half.
   if ((subject + into).length <= COMMIT_SUBJECT_MAX) subject += into;
-  else if (baseRef) trailers.unshift(`Base: ${baseRef}`);
-  let summary = String(title ?? '').replace(/\s+/g, ' ').trim() || `card ${cardId}`;
+  else if (safeBase) trailers.unshift(`Base: ${safeBase}`);
+  let summary = String(title ?? '').replace(/\s+/g, ' ').trim();
+  if (!summary || PROHIBITED_MESSAGE_WORD.test(summary)) summary = `card ${cardAlias(cardId)}`;
   return `${subject}\n\n${summary}\n\n${trailers.join('\n')}\n`;
 }
 

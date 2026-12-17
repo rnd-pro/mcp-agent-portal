@@ -274,6 +274,8 @@ export function createTrackerQueue(options) {
   }
 
   async function reconcileActive(tasks, result) {
+    let notOccupying = new Set();
+    let reserved = 0;
     for (let active of journal.active()) {
       let task = findTask(tasks, active.taskId, active.rowKey);
       if (active.state === 'claimed') {
@@ -286,6 +288,7 @@ export function createTrackerQueue(options) {
       if (entry.paused) {
         let shown = await reportPause(entry, task);
         if (await renewClaim(shown, task) === 'conflict') await yieldToClaimHolder(shown, task);
+        else notOccupying.add(entry.taskId);
         continue;
       }
       let report = runReport(await dispatcher.status(entry.sessionId ?? ''));
@@ -299,12 +302,15 @@ export function createTrackerQueue(options) {
         let progressed = await reportProgress(entry, task, report);
         let answered = await reportAnswer(progressed, task, report.answer ?? null);
         if (await renewClaim(answered, task) === 'conflict') await yieldToClaimHolder(answered, task);
+        else if (report.state === 'waiting') notOccupying.add(entry.taskId);
         continue;
       }
       let reason = report.state === 'unknown' ? 'session_missing' : undefined;
+      if (reason) reserved++;
       let answered = await reportAnswer(entry, task, report.answer ?? null);
       await finish(answered, task, report.state === 'done' ? 'done' : 'failed', reason, result, report);
     }
+    return { notOccupying, reserved };
   }
 
   function skip(result, task, reason) {
@@ -315,8 +321,8 @@ export function createTrackerQueue(options) {
     });
   }
 
-  async function claimNew(tasks, result) {
-    let running = journal.active().length;
+  async function claimNew(tasks, result, { notOccupying, reserved }) {
+    let running = journal.active().filter(entry => !notOccupying.has(entry.taskId)).length + reserved;
     for (let task of canonicalTasks({ tasks, assignedHere, journal, skipStatuses, result })) {
       if (!takenHere(task)) continue;
       // A task released by a reassignment is claimed afresh when it comes back (a new ownership check).
@@ -457,8 +463,8 @@ export function createTrackerQueue(options) {
         journal.reload();
         let result = emptyResult();
         let { tasks } = await readTasks();
-        await reconcileActive(tasks, result);
-        await claimNew(tasks, result);
+        let capacity = await reconcileActive(tasks, result);
+        await claimNew(tasks, result, capacity);
         return result;
       } finally {
         release();
