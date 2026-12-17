@@ -129,6 +129,7 @@ import {
   taskWorkerState,
 } from './workflow-run-liveness.js';
 import { lastWorkflowResult, nextStageRequest, proofLineVerdicts } from './workflow-run-markers.js';
+import { quotaExhaustion, runErrorText } from './workflow-run-error.js';
 import { createOwnerControls } from './owner-controls/owner-controls.js';
 import { cardUsageShares } from '../iso/workflow-card-facts.js';
 import { auditCloseFailure, auditHolds, independentAuditOf } from './owner-controls/independent-audit.js';
@@ -5996,9 +5997,11 @@ export function createWorkflowBoardService(opts = {}) {
       : null;
 
     // A completed turn raises an escalation only when its final text states a blocked result; otherwise it clears one.
+    let errorText = nextStatus === 'completed' ? null : runErrorText(run, runtimeTasks);
     let escalation = parseRunEscalation(run, runtimeTasks, {
       terminalBlocked: nextStatus !== 'completed',
       fromAuditColumn: cardColumnAction(board, card) === 'audit' && !isOrchestratorRun(run),
+      fallbackDetail: errorText,
       now: currentNow,
     });
     if (!escalation) {
@@ -6035,16 +6038,20 @@ export function createWorkflowBoardService(opts = {}) {
     }
     if (existing && existing.lastRunId === run.id) return null; // already recorded this run
 
+    // A spent provider allowance is not a failed attempt of the card: the next re-engagement waits for the provider's
+    // reset time, so the attempts are not used up while no run can succeed.
+    let quota = quotaExhaustion(errorText, currentNow);
     let history = [
       ...(existing?.history ?? []),
       { kind: escalation.kind, detail: escalation.detail, runId: run.id, at: currentNow },
     ];
     let nextState = normalizeWorkflowEscalationState({
       lastEscalation: escalation,
-      attemptCount: existing?.attemptCount ?? 0, // re-engagement owns accrual; never bump here
+      // re-engagement owns accrual; never bump here (a quota refusal gives back the attempt that was just spent)
+      attemptCount: Math.max(0, (existing?.attemptCount ?? 0) - (quota ? 1 : 0)),
       firstAt: existing?.firstAt ?? currentNow,
       lastAt: currentNow,
-      nextAttemptAt: existing?.nextAttemptAt ?? currentNow, // first episode is re-engageable now
+      nextAttemptAt: quota?.retryAt ?? existing?.nextAttemptAt ?? currentNow, // first episode is re-engageable now
       humanEscalated: existing?.humanEscalated ?? false,
       lastRunId: run.id,
       history,

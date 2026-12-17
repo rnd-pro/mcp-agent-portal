@@ -1,0 +1,48 @@
+const MAX_DETAIL_LENGTH = 400;
+const QUOTA_PATTERN = /usage limit|rate limit|quota (?:exceeded|exhausted)|out of credits/i;
+const RETRY_CLOCK_PATTERN = /try again at (\d{1,2}):(\d{2})\s*(AM|PM)/i;
+const QUOTA_DEFAULT_WAIT_MS = 30 * 60 * 1000;
+const QUOTA_RETRY_MARGIN_MS = 60 * 1000;
+
+function taskErrorText(task) {
+  let error = task?.error ?? task?.result?.error ?? null;
+  let text = typeof error === 'string' ? error : error?.message;
+  let trimmed = typeof text === 'string' ? text.replace(/\s+/g, ' ').trim() : '';
+  return trimmed || null;
+}
+
+/**
+ * The error text of a failed run, taken from its runtime tasks (the first task that carries one), cut to a
+ * length that fits an escalation detail.
+ * @param {{ taskIds?: string[] }} run
+ * @param {Map<string, object>|null|undefined} runtimeTasks
+ * @returns {string|null}
+ */
+export function runErrorText(run, runtimeTasks) {
+  if (!(runtimeTasks instanceof Map)) return null;
+  for (let taskId of run?.taskIds ?? []) {
+    let text = taskErrorText(runtimeTasks.get(taskId));
+    if (text) return text.slice(0, MAX_DETAIL_LENGTH);
+  }
+  return null;
+}
+
+/**
+ * Whether a provider refused a run because its usage allowance is spent, and from when a new run may succeed.
+ * The retry time comes from the provider's own "try again at H:MM AM/PM" (local clock); without one the card waits a
+ * fixed interval.
+ * @param {string|null|undefined} text
+ * @param {number} now epoch milliseconds
+ * @returns {{ retryAt: number }|null}
+ */
+export function quotaExhaustion(text, now) {
+  let source = String(text ?? '');
+  if (!QUOTA_PATTERN.test(source)) return null;
+  let clock = source.match(RETRY_CLOCK_PATTERN);
+  if (!clock) return { retryAt: now + QUOTA_DEFAULT_WAIT_MS };
+  let hours = Number(clock[1]) % 12 + (clock[3].toUpperCase() === 'PM' ? 12 : 0);
+  let retry = new Date(now);
+  retry.setHours(hours, Number(clock[2]), 0, 0);
+  if (retry.getTime() <= now) retry.setDate(retry.getDate() + 1);
+  return { retryAt: retry.getTime() + QUOTA_RETRY_MARGIN_MS };
+}
