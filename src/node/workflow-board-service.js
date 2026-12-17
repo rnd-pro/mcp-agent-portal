@@ -130,6 +130,7 @@ import {
 } from './workflow-run-liveness.js';
 import { lastWorkflowResult, nextStageRequest, proofLineVerdicts } from './workflow-run-markers.js';
 import { quotaExhaustion, runErrorText } from './workflow-run-error.js';
+import { groupTolerances } from './resource-policy/group-tolerances.js';
 import { createOwnerControls } from './owner-controls/owner-controls.js';
 import { cardUsageShares } from '../iso/workflow-card-facts.js';
 import { auditCloseFailure, auditHolds, independentAuditOf } from './owner-controls/independent-audit.js';
@@ -189,6 +190,11 @@ const DEFAULT_ESCALATION_BACKOFF_MS = 5 * 60 * 1000;
 // window keeps an exhausted-but-unterminable card visibly retrying at a bounded cadence.
 const MAX_ESCALATION_BACKOFF_MS = 60 * 60 * 1000;
 const INFRASTRUCTURE_FAILURE_LIMIT = 12;
+
+// The returns an orchestrator gets before the owner is asked: the active group's tolerance, else the board's setting.
+function returnCapFor(board) {
+  return groupTolerances('orchestrate').orchestratorReturnCap ?? orchestratorReturnCap(board);
+}
 // Infrastructure loop limits (not business rework caps): a lost-task resume and a stale-audit restart repeat at
 // most this many times. Audit FAIL rework has no cap of its own; it counts toward the orchestrator return cap
 // (automation.orchestratorReturnCap, workflow-orchestrator-return.js), the one bound that ends in an owner escalation.
@@ -6045,11 +6051,12 @@ export function createWorkflowBoardService(opts = {}) {
     // doubles with every earlier failure) and is bounded by INFRASTRUCTURE_FAILURE_LIMIT earlier failures, after which
     // the attempts count again.
     let quota = quotaExhaustion(errorText, currentNow);
+    let tolerances = groupTolerances(isOrchestratorRun(run) ? 'orchestrate' : cardColumnAction(board, card));
     let earlierFailures = existing?.history?.length ?? 0;
-    let environmentFailure = Boolean(errorText) && earlierFailures < INFRASTRUCTURE_FAILURE_LIMIT;
+    let environmentFailure = Boolean(errorText) && earlierFailures < (tolerances.environmentFailureLimit ?? INFRASTRUCTURE_FAILURE_LIMIT);
     let waitUntil = quota?.retryAt
       ?? (environmentFailure
-        ? currentNow + Math.min(DEFAULT_ESCALATION_BACKOFF_MS * 2 ** earlierFailures, MAX_ESCALATION_BACKOFF_MS)
+        ? currentNow + Math.min((tolerances.backoffMs ?? DEFAULT_ESCALATION_BACKOFF_MS) * 2 ** earlierFailures, tolerances.maxBackoffMs ?? MAX_ESCALATION_BACKOFF_MS)
         : null);
     let history = [
       ...(existing?.history ?? []),
@@ -6456,7 +6463,7 @@ export function createWorkflowBoardService(opts = {}) {
   // has no orchestrate stage, so the caller raises the owner escalation instead.
   function orchestratorReturnPatch(board, card, { cause, detail, runId = null, extraMetadata = {}, releaseFromLane = false }, ts) {
     let count = orchestratorReturnCount(card) + 1;
-    let cap = orchestratorReturnCap(board);
+    let cap = returnCapFor(board);
     let orchestrateColumnId = columnIdByAction(board, 'orchestrate');
     if (count > cap || !orchestrateColumnId) {
       return {
@@ -7294,7 +7301,7 @@ export function createWorkflowBoardService(opts = {}) {
             // escalation) counts toward the orchestrator return cap; past the cap the board raises one owner
             // escalation instead of another return.
             let reworkCycles = Number(latestCard.metadata?.reworkCycles ?? 0) + 1;
-            let cap = orchestratorReturnCap(board);
+            let cap = returnCapFor(board);
             let verdictText = verdict === 'fail' ? 'reported FAIL'
               : verdict === 'pass' ? 'passed but could not be independently signed (separated duty)'
                 : 'produced no PASS/FAIL verdict';
@@ -8131,7 +8138,7 @@ export function createWorkflowBoardService(opts = {}) {
             ? {
               ownerEscalation: true,
               returns: orchestratorReturnCount(latestCard),
-              cap: orchestratorReturnCap(board),
+              cap: returnCapFor(board),
               reason: detail,
             }
             : orchestratorReturnPatch(board, { ...latestCard, metadata: nextMetadata }, {
@@ -11538,7 +11545,7 @@ export function createWorkflowBoardService(opts = {}) {
     let currentNow = now();
     let maxAttempts = Number(args.maxAttempts ?? args.max_attempts);
     // The resource policy's delegation.maxRetries, unless the caller passes its own.
-    if (!Number.isFinite(maxAttempts) || maxAttempts < 1) maxAttempts = boardDelegationLimits(projectId).maxRetries ?? DEFAULT_ESCALATION_MAX_ATTEMPTS;
+    if (!Number.isFinite(maxAttempts) || maxAttempts < 1) maxAttempts = groupTolerances('orchestrate').maxAttempts ?? boardDelegationLimits(projectId).maxRetries ?? DEFAULT_ESCALATION_MAX_ATTEMPTS;
     let reengaged = [];
     // No board-fabricated human escalations survive here (asking a person is the orchestrator's decision);
     // the loop-safety backstop now retires a terminally-stuck card to the reject terminal instead.
@@ -11649,7 +11656,7 @@ export function createWorkflowBoardService(opts = {}) {
       // backoff window). The return counters persist across the completed re-execution runs that reset
       // attemptCount, so an audit that never passes would otherwise loop forever. Past the board's
       // orchestrator return cap the board raises ONE owner escalation; a person's reply wakes the card again.
-      let returnCap = orchestratorReturnCap(board);
+      let returnCap = returnCapFor(board);
       let returnsNow = orchestratorReturnCount(card);
       if (returnsNow > returnCap && !humanReplyWake && !hardInterruptWake) {
         let detail = textOrNull(state.detail) ?? `${card.id} keeps returning to the orchestrator.`;
@@ -11735,7 +11742,7 @@ export function createWorkflowBoardService(opts = {}) {
       let escalated = hasActiveEscalation(card) && !humanReplyWake && !hardInterruptWake;
       let attemptCount = escalated ? state.attemptCount + 1 : 0;
       let nextAttemptAt = escalated
-        ? currentNow + Math.min(DEFAULT_ESCALATION_BACKOFF_MS * 2 ** (attemptCount - 1), MAX_ESCALATION_BACKOFF_MS)
+        ? currentNow + Math.min((groupTolerances('orchestrate').backoffMs ?? DEFAULT_ESCALATION_BACKOFF_MS) * 2 ** (attemptCount - 1), groupTolerances('orchestrate').maxBackoffMs ?? MAX_ESCALATION_BACKOFF_MS)
         : null;
       let accrued = escalated
         ? normalizeWorkflowEscalationState({ ...state, attemptCount, nextAttemptAt })
