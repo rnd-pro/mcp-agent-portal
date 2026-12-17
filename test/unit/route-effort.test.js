@@ -89,6 +89,15 @@ describe('a delegation without a resource group', () => {
     assert.equal(args.route.reasoningEffortSource, 'group team');
   });
 
+  it('lets the group decide when the chat holds the unset effort value', async () => {
+    let chat = sg.createChat({ name: 'orchestrator', adapter: 'pool', agent: 'orchestrator' }, 'test');
+    sg.set(`chats/${chat.id}`, { ...sg.getChat(chat.id), reasoningEffort: 'default' }, 'test');
+    let { args } = await prepare({ chatId: chat.id, reasoningEffort: 'default' });
+    assert.equal(args.reasoningEffort, undefined);
+    assert.equal(args.route.reasoningEffort, 'medium');
+    assert.equal(args.route.reasoningEffortSource, 'group team');
+  });
+
   it('leaves the route alone when the task names its own effort', async () => {
     let { args } = await prepare({ reasoningEffort: 'low' });
     assert.equal(args.reasoningEffort, 'low');

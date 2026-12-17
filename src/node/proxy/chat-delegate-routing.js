@@ -297,7 +297,11 @@ export async function prepareDelegateTaskCall(proxyManager, toolName, args = {},
   } else {
     if (!next.provider && contextChat?.provider) next.provider = contextChat.provider;
     if (!next.model && contextChat?.model) next.model = contextChat.model;
-    if (next.reasoningEffort == null && next.reasoning_effort == null && contextChat?.reasoningEffort != null) {
+    // `default` is the unset value of a chat's effort setting: it names no effort, so it leaves the group's binding to decide.
+    if (next.reasoningEffort === 'default') delete next.reasoningEffort;
+    if (next.reasoning_effort === 'default') delete next.reasoning_effort;
+    if (next.reasoningEffort == null && next.reasoning_effort == null
+      && contextChat?.reasoningEffort != null && contextChat.reasoningEffort !== 'default') {
       next.reasoningEffort = contextChat.reasoningEffort;
     }
     if (next.serviceTier == null && next.service_tier == null && contextChat?.serviceTier != null) {
