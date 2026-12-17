@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { execFileSync as run } from 'node:child_process';
 
 import { StateGraph } from '../../src/node/state-graph.js';
 import { createWorkflowBoardService } from '../../src/node/workflow-board-service.js';
@@ -148,6 +149,25 @@ describe('project orchestrator sessions', () => {
     await service.orchestrateWorkItem({ cardId: 'other', force: true });
     assert.notEqual(pool.calls.at(-1).chat_id, record.chatId, 'another project has its own session');
     assert.equal(registry().length, 2);
+  });
+
+  it('files the orchestrator chat under the registered project when the card has no project id', () => {
+    let repo = path.join(tmpDir, 'repo');
+    let checkout = path.join(tmpDir, 'checkout');
+    fs.mkdirSync(repo);
+    run('git', ['init', '-q'], { cwd: repo });
+    run('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '--allow-empty', '-m', 'init'], { cwd: repo });
+    run('git', ['worktree', 'add', '-q', checkout], { cwd: repo });
+    sg.commit([{ op: 'set', path: 'projects/p1', value: { name: 'repo', path: repo } }], 'test');
+    let orchestrators = createProjectOrchestrators({ stateGraph: sg, now: () => clock });
+
+    let own = orchestrators.ensure({ cwd: repo });
+    let linked = orchestrators.ensure({ cwd: checkout });
+    let stranger = orchestrators.ensure({ cwd: tmpDir });
+
+    assert.equal(sg.getChat(own.chatId).projectId, 'p1');
+    assert.equal(linked.chatId, own.chatId);
+    assert.equal(sg.getChat(stranger.chatId).projectId ?? null, null);
   });
 
   it('runs one turn of a project session at a time: the next card waits, then starts', async () => {
