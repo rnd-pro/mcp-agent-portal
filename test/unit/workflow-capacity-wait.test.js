@@ -153,6 +153,49 @@ describe('workflow board: resource waiting is not failure (F2)', () => {
     return detail.card.waiting ?? null;
   }
 
+  it('drops a queued stage admission when a manual transition moves the card', () => {
+    let card = readyCard('queued-audit', { columnId: 'quality-audit' });
+    let updated = service.updateWorkItem({
+      cardId: card.id,
+      expectedVersion: card.version,
+      checks: {
+        audit: { status: 'pass', evidence: 'Audit approved.' },
+        cleanDiff: { status: 'pass', evidence: 'Diff reviewed.' },
+        hygiene: { status: 'pass', evidence: 'Hygiene reviewed.' },
+      },
+    });
+    enqueue(updated.card);
+    let queued = service.getCard(card.id);
+    let audited = service.requestTransition({
+      cardId: card.id, fromColumnId: 'quality-audit', toColumnId: 'commit-publish',
+      expectedVersion: queued.version, reason: 'Audit approved.',
+    });
+    assert.equal(audited.status, 'accepted');
+    assert.equal(service.getCard(card.id).columnId, 'commit-publish');
+    assert.equal(service.getCard(card.id).lifecycle, 'idle');
+    assert.equal(entryOf(card.id), null);
+
+    let done = service.requestTransition({
+      cardId: card.id, fromColumnId: 'commit-publish', toColumnId: 'done',
+      expectedVersion: audited.card.version, reason: 'Closeout approved.',
+    });
+    assert.equal(done.status, 'accepted');
+    assert.equal(service.getCard(card.id).columnId, 'done');
+    assert.equal(service.getCard(card.id).version, done.card.version);
+    assert.equal(entryOf(card.id), null);
+
+    let execution = readyCard('queued-execution', { columnId: 'in-progress' });
+    enqueue(execution);
+    let review = service.requestTransition({
+      cardId: execution.id, fromColumnId: 'in-progress', toColumnId: 'quality-audit',
+      expectedVersion: service.getCard(execution.id).version, reason: 'Ready for audit.',
+    });
+    assert.equal(review.status, 'accepted');
+    assert.equal(service.getCard(execution.id).columnId, 'quality-audit');
+    assert.equal(service.getCard(execution.id).lifecycle, 'idle');
+    assert.equal(entryOf(execution.id), null);
+  });
+
   it('keeps a host-refused card queued with no failed run, flag or blocked transition, and admits it after recovery', async () => {
     let card = readyCard('host');
     enqueue(card);

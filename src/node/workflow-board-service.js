@@ -1758,6 +1758,8 @@ export function createWorkflowBoardService(opts = {}) {
     let ts = now();
     let eventId = textOrNull(input.id ?? input.eventId ?? input.event_id) ?? nextId(makeId, 'transition');
     let nextCard = card;
+    let leavingQueuedStage = status === 'accepted' && request.toColumnId !== card.columnId
+      && normalizeWorkflowLifecycle(card.lifecycle) === 'queued' && !activeRunForCard(card.id);
 
     if (status === 'accepted') {
       // A stage marker belongs to the column that set it: a move out of that column clears it.
@@ -1765,6 +1767,7 @@ export function createWorkflowBoardService(opts = {}) {
       nextCard = normalizeWorkflowCardInput({
         ...movedFrom,
         columnId: request.toColumnId,
+        lifecycle: leavingQueuedStage ? 'idle' : movedFrom.lifecycle,
         version: card.version + 1,
         updatedAt: ts,
         updatedBy: actor,
@@ -1791,10 +1794,18 @@ export function createWorkflowBoardService(opts = {}) {
 
     if (status === 'accepted') {
       ops.push({ op: 'set', path: `workflowCards/${card.id}`, value: nextCard });
-      if (classifyWorkflowGraph(board).isTerminal(nextCard.columnId)) ops.push(...queueEntryDropOps(stateGraph, card.id));
+      if (leavingQueuedStage || classifyWorkflowGraph(board).isTerminal(nextCard.columnId)) {
+        ops.push(...queueEntryDropOps(stateGraph, card.id));
+      }
     }
 
-    stateGraph.commit(ops, sourceForPrincipal(principal));
+    if (ops.some(op => op.op === 'delete' && op.path.startsWith('workflowQueueEntries/'))) {
+      let epoch = readQueueEpoch(board.id);
+      let committed = stateGraph.commitCAS(`workflowQueueEpoch/${board.id}`, epoch, ops, sourceForPrincipal(principal));
+      if (!committed.ok) throw new Error(`Workflow queue changed while transitioning card ${card.id}.`);
+    } else {
+      stateGraph.commit(ops, sourceForPrincipal(principal));
+    }
     return { ...event, card: status === 'accepted' ? nextCard : card };
   }
 
