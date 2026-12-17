@@ -187,6 +187,13 @@ function refusedDelegation(next, refusal, { explicitChatId, parentChatId }) {
   return { args: next, chatId: explicitChatId, parentChatId, createdChat: null, delegationRefusal: refusal };
 }
 
+function workItemKeyOf(workItem) {
+  if (!workItem) return null;
+  if (typeof workItem === 'string') return workItem;
+  let key = workItem.id ?? workItem.key ?? workItem.cardId ?? null;
+  return key ? String(key) : null;
+}
+
 export async function prepareDelegateTaskCall(proxyManager, toolName, args = {}, options = {}) {
   let next = { ...(args || {}) };
   if (!isDelegateTool(toolName)) {
@@ -230,7 +237,16 @@ export async function prepareDelegateTaskCall(proxyManager, toolName, args = {},
     let childResourceGroup = next.resource_group
       || (inheritedForDefaultAgent && !hasResourceGroupOverride ? normalizeResourceGroup(parentChat?.resource_group) : null);
     let childApprovalMode = next.approval_mode || (inheritedForDefaultAgent ? parentChat?.approval_mode : null) || null;
-    let child = sg.createChat({
+    // One logical chat per participant and task: a follow-up of the same task (rework, re-review) resumes the
+    // chat of that parent, agent and work item; a new task gets a fresh chat.
+    let workItemKey = workItemKeyOf(next.work_item);
+    let existingChild = workItemKey && next.new_session !== true
+      ? sg.listChats().find(chat => chat.parentChatId === parentChatId
+        && chat.agent === childAgent
+        && chat.workItemKey === workItemKey)
+      : null;
+    let child = existingChild || sg.createChat({
+      workItemKey,
       name: chatTitleFromPrompt(next.prompt),
       adapter: 'pool',
       agent: childAgent,

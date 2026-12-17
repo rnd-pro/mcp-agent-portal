@@ -12,6 +12,8 @@ import {
   safePromptHintPreview,
   summarizeAgentProcessGraphModel,
 } from '../../services/agent-process-graph.js';
+import { nodeDetailLines } from '../../services/graph-node-details.js';
+import { filterChatsAsOf, filterChatsByWindow, historySpan, normalizeGraphWindow, LEVEL_DEFAULT_WINDOW } from '../../services/graph-time-window.js';
 import { fetchDevelopmentMap } from '../../services/orchestration-development-map.js';
 import { createHiddenRefresh } from '../../common/hidden-refresh.js';
 import template from './AgentProcessGraph.tpl.js';
@@ -276,6 +278,20 @@ export class AgentProcessGraph extends Symbiote {
 
     this.querySelector('[data-action="fit"]')?.addEventListener('click', () => this._fit());
     this.querySelector('[data-action="refresh"]')?.addEventListener('click', () => this._scheduleRefresh(0));
+    let timeWindowSelect = this.querySelector('[data-field="time-window"]');
+    if (timeWindowSelect) {
+      timeWindowSelect.value = normalizeGraphWindow(this._timeWindow ?? LEVEL_DEFAULT_WINDOW.task);
+      timeWindowSelect.addEventListener('change', () => {
+        this._timeWindow = normalizeGraphWindow(timeWindowSelect.value);
+        this._scheduleRefresh(0);
+      });
+    }
+    this._bindReplayControls();
+    this.querySelector('[data-action="follow"]')?.addEventListener('click', event => {
+      this._follow = !this._follow;
+      event.currentTarget.setAttribute('aria-pressed', String(this._follow));
+      if (this._follow) this._scheduleRefresh(0);
+    });
     this._layoutAlgorithm = normalizeLayoutAlgorithm(
       readUiValue(LAYOUT_ALGORITHM_PATH, LAYOUT_ALGORITHM_KEY, DEFAULT_LAYOUT_ALGORITHM),
     );
@@ -313,6 +329,7 @@ export class AgentProcessGraph extends Symbiote {
     this._layoutAlgorithmSelect?.removeEventListener('change', this._onLayoutAlgorithmChange);
     this._resizeObserver?.disconnect();
     clearTimeout(this._refreshTimer);
+    clearInterval(this._replayTimer);
     clearTimeout(this._fitFallbackTimer);
     if (this._canvasGraph && this._layoutTickHandler) {
       this._canvasGraph.removeEventListener('layout-tick', this._layoutTickHandler);
@@ -379,6 +396,16 @@ export class AgentProcessGraph extends Symbiote {
         taskId: chat.pendingTaskId || '',
       }).catch(() => null);
 
+      let timeWindow = normalizeGraphWindow(this._timeWindow ?? LEVEL_DEFAULT_WINDOW.task);
+      let windowOptions = { window: timeWindow, now: Date.now(), rootId: chat.id };
+      if (this._replayAt != null) {
+        this._replaySpan = historySpan([...chats, ...childChats]);
+        chats = filterChatsAsOf(chats, this._replayAt, chat.id);
+        childChats = filterChatsAsOf(childChats, this._replayAt, chat.id);
+      } else {
+        chats = filterChatsByWindow(chats, windowOptions);
+        childChats = filterChatsByWindow(childChats, windowOptions);
+      }
       let graphModel = buildAgentProcessGraphModel({ chat, chats, childChats, agents, developmentMap });
       let canvasModel = buildAgentProcessCanvasGraphModel({ chat, chats, childChats, agents, developmentMap });
       let savedSnapshot = normalizeLayoutSnapshot(readLayout(processGraphLayoutKey(chat.id)));
@@ -391,7 +418,9 @@ export class AgentProcessGraph extends Symbiote {
       this._lastCanvasModel = canvasModel;
       this._applyLayoutAlgorithm({ restart: false });
       this._canvasGraph?.setLayoutSnapshot?.(layoutSnapshot || null);
+      this._attachNodeDetails(graphModel, canvasModel);
       this._canvasGraph?.setGraphModel(canvasModel);
+      this._followNode(graphModel, chat);
       this._renderStats(graphModel);
       this._renderDevelopmentMapSummary(developmentMap);
       this._setEmpty(false);
@@ -672,6 +701,74 @@ export class AgentProcessGraph extends Symbiote {
       this._applyLayoutAlgorithm({ restart: true });
       this._fitAfterLayout({ restoreLayout: false });
     }
+  }
+
+  // Hover details: the lines the canvas info panel shows for a node.
+  _attachNodeDetails(graphModel, canvasModel) {
+    let byId = new Map((graphModel.nodes || []).map(node => [node.id, node]));
+    for (let node of canvasModel.nodes || []) {
+      let lines = nodeDetailLines(byId.get(node.id));
+      if (lines.length) node.exports = lines;
+    }
+    try {
+      this._canvasGraph.$.infoText = { ...(this._canvasGraph.$.infoText || {}), exports: 'Details' };
+    } catch {
+      // The canvas shows the node label and id without the details.
+    }
+  }
+
+  // Follow mode: the camera stays on the active chat's node, or on the running ones, without re-laying out.
+  _followNode(graphModel, chat) {
+    if (!this._follow || !this._canvasGraph?.focusNodes) return;
+    let nodes = graphModel.nodes || [];
+    let target = nodes.find(node => getNodeChatEventTarget(node)?.chatId === chat.id)
+      ?? nodes.find(node => node.state?.status === 'running');
+    if (target) this._canvasGraph.focusNodes([target.id], { animate: true });
+  }
+
+  _bindReplayControls() {
+    let button = this.querySelector('[data-action="replay"]');
+    let slider = this.querySelector('[data-field="replay-position"]');
+    let speed = this.querySelector('[data-field="replay-speed"]');
+    if (!button || !slider || !speed) return;
+    let stop = () => {
+      clearInterval(this._replayTimer);
+      this._replayTimer = null;
+    };
+    let seek = () => {
+      let span = this._replaySpan || historySpan([]);
+      this._replayAt = span.from + (span.to - span.from) * (Number(slider.value) / 1000);
+      this._scheduleRefresh(0);
+    };
+    slider.addEventListener('input', seek);
+    button.addEventListener('click', () => {
+      if (this._replayAt == null) {
+        slider.hidden = false;
+        speed.hidden = false;
+        slider.value = '0';
+        this._replayAt = (this._replaySpan || historySpan([])).from;
+        this._replayTimer = setInterval(() => {
+          let next = Math.min(1000, Number(slider.value) + Number(speed.value) * 2);
+          slider.value = String(next);
+          if (next >= 1000) {
+            stop();
+            this._replayAt = null;
+            slider.hidden = true;
+            speed.hidden = true;
+            this._scheduleRefresh(0);
+            return;
+          }
+          seek();
+        }, 400);
+        this._scheduleRefresh(0);
+      } else {
+        stop();
+        this._replayAt = null;
+        slider.hidden = true;
+        speed.hidden = true;
+        this._scheduleRefresh(0);
+      }
+    });
   }
 
   _handleGraphNodeSelected(detail = {}) {

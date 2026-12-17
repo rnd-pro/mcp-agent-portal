@@ -108,6 +108,8 @@ import {
 } from './project-orchestrators.js';
 import { createOrchestratorLeases } from './orchestration/orchestrator-lease.js';
 import { createOrchestrationState } from './orchestration/orchestration-state.js';
+import { createChatLifecycle } from './orchestration/chat-lifecycle.js';
+import { createOrchestratorInboxes } from './orchestration/orchestrator-inbox.js';
 import { defaultProvider } from '../../packages/agent-pool-mcp/src/runner/provider-policy.js';
 import { enforceRoute } from '../../packages/agent-pool-mcp/src/runner/execution-route.js';
 import { readProviderAvailability } from '../../packages/agent-pool-mcp/src/runner/provider-availability.js';
@@ -811,6 +813,17 @@ export function createWorkflowBoardService(opts = {}) {
     dir: orchestratorLeaseDir,
     isRunActive: runId => RUNNING_RUN_STATUSES.has(stateGraph.get(`workflowRuns/${runId}`)?.status),
   }) : null;
+  // Events for a busy or waiting project orchestrator queue here once and are consumed by its single turn.
+  let orchestratorInboxes = createOrchestratorInboxes({
+    stateGraph,
+    now,
+    source: WORKFLOW_SOURCE,
+  });
+  let chatLifecycle = createChatLifecycle({
+    stateGraph,
+    now,
+    source: WORKFLOW_SOURCE,
+  });
   // Memoized per-repo "is this a git work tree?" check (isolation requires one). Resolves once per
   // base repo for the life of the service instead of spawning git on every dispatch.
   let gitRepoChecks = new Map();
@@ -920,6 +933,7 @@ export function createWorkflowBoardService(opts = {}) {
       projectScopes: () => projectOrchestrators.list().map(record => record.key),
     },
   });
+  orchestration.inboxes = orchestratorInboxes;
   orchestration.restore();
 
   function filePathForCardWorktree(file, card = {}) {
@@ -8384,8 +8398,14 @@ export function createWorkflowBoardService(opts = {}) {
     // the host admits it (queue entry dedup makes a repeated pass a no-op).
     // A settled orchestrator turn frees its project's session for the other Portal processes before
     // this pass drives the next turn; its stage results and hand-offs go into the checkpoints.
-    orchestratorLeases?.releaseSettled();
+    for (let key of orchestratorLeases?.releaseSettled() ?? []) orchestratorInboxes.endTurn(key);
     orchestration.consolidatePending();
+    // Final closure archives a task's subagent chats; a reopened task restores them.
+    for (let card of Object.values(stateGraph.get('workflowCards') ?? {})) {
+      if (card.boardId !== board.id) continue;
+      let column = (board.columns ?? []).find(item => item.id === card.columnId);
+      chatLifecycle.syncCard(card, textOrNull(column?.automation?.action) === 'close');
+    }
     if (committed) {
       for (let cardId of [...handoffs, ...suspendedResumes]) {
         let card = stateGraph.get(`workflowCards/${cardId}`);
@@ -9897,6 +9917,12 @@ export function createWorkflowBoardService(opts = {}) {
       // Another backend on these projects holds the session's turn lease (a turn it runs right now).
       let lease = busyRun ? null : orchestratorLeases?.claim(projectSession.record.key, run.id);
       if (busyRun || lease?.ok === false) {
+        orchestratorInboxes.enqueue(projectSession.record.key, {
+          id: `card-ready:${card.id}:${stage}:${run.id}`,
+          type: 'card-ready',
+          taskId: card.id,
+          payload: { stage, cardId: card.id },
+        });
         let message = busyRun
           ? `The ${card.projectId ?? 'project'} orchestrator session is running a turn for card ${busyRun.cardId}; this card starts when it ends.`
           : `The ${card.projectId ?? 'project'} orchestrator session is running a turn in another Portal process (pid ${lease.holder?.pid ?? 'unknown'}, run ${lease.holder?.runId ?? 'unknown'}); this card starts when it ends.`;
@@ -9923,6 +9949,7 @@ export function createWorkflowBoardService(opts = {}) {
         };
       }
       // Claim the session for this run in the same synchronous frame as the check.
+      orchestratorInboxes.startTurn(projectSession.record.key);
       stateGraph.commit([{
         op: 'set',
         path: `workflowRuns/${run.id}`,
@@ -9940,6 +9967,9 @@ export function createWorkflowBoardService(opts = {}) {
       if (existingChat?.agent && desiredAgent && existingChat.agent !== desiredAgent) {
         parentChatId = existingChat.id;
         chatId = null;
+        // One chat per role and card: a rework or re-review of the same card resumes the role's chat.
+        chatId = stateGraph.listChats().find(chat => chat.parentChatId === parentChatId
+          && chat.agent === desiredAgent && chat.workItemKey === card.id)?.id ?? null;
       }
     }
     // A stage role's chat hangs under the project orchestrator: a root chat always runs the orchestrator
@@ -9957,6 +9987,7 @@ export function createWorkflowBoardService(opts = {}) {
         adapter: 'pool',
         agent: desiredAgent,
         parentChatId,
+        workItemKey: card.id,
         projectId: card.projectId,
         approval_mode: textOrNull(args.approval_mode ?? card.approvalMode),
         resource_group: resourceGroup,

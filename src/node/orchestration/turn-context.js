@@ -201,7 +201,13 @@ export function prepareOrchestratorTurn({ stateGraph, orchestration, args, chatI
       },
     };
   }
-  if (block) args.prompt = `${block.text}\n\n${args.prompt}`;
+  // Operational memory: the checkpoint and the events that woke this turn; everything older is read on demand.
+  let events = orchestration.inboxes?.pending(target.scope) ?? [];
+  let eventsText = events.length
+    ? `New events for this turn:\n${events.map(event => line(`${event.type}${event.taskId ? ` (${event.taskId})` : ''}: ${event.id}`)).join('\n')}\n\n`
+    : '';
+  if (block) args.prompt = `${block.text}\n\n${eventsText}${args.prompt}`;
+  else if (eventsText) args.prompt = `${eventsText}${args.prompt}`;
   return {
     turnContext,
     refusal: null,

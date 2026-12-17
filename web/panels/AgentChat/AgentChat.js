@@ -1,5 +1,6 @@
 import { Symbiote } from '@symbiotejs/symbiote';
 import { state as dashState, events as dashEvents, emit as dashEmit } from '../../dashboard-state.js';
+import { orchestratorViewControl, orchestratorViewPredicate } from './orchestrator-views.js';
 import { blobToBase64, VoiceRuntime } from 'symbiote-ui/chat/voice-runtime.js';
 import { buildChatMessageItems, buildSessionMetaHtml } from 'symbiote-ui/chat/message-model.js';
 import {
@@ -599,6 +600,10 @@ export class AgentChat extends Symbiote {
     if (detail.sourceEvent === 'chat-composer-footer-control-change') return;
     if (detail.id === 'eventFilter') {
       this._setChatEventFilter(detail.value);
+      return;
+    }
+    if (detail.id === 'orchestratorView') {
+      this._setOrchestratorView(detail.value);
       return;
     }
     if (detail.id === 'settings') {
@@ -2137,7 +2142,49 @@ export class AgentChat extends Symbiote {
       });
     }
     controls.push(chatEventFilterControl(this._chatEventFilterValue()));
+    if (this._isOrchestratorChat()) controls.push(orchestratorViewControl(this._orchestratorView(), this._orchestratorTasks()));
     return controls;
+  }
+
+  _isOrchestratorChat() {
+    let chat = (dashState.chats || []).find(item => item.id === (this._loadedChatId || dashState.activeChatId));
+    return Boolean(chat && !chat.parentChatId && chat.agent === 'orchestrator' && chat.projectId);
+  }
+
+  // The tasks of this orchestrator: one per card its participants work on.
+  _orchestratorTasks() {
+    let chatId = this._loadedChatId || dashState.activeChatId;
+    let tasks = new Map();
+    for (let chat of dashState.chats || []) {
+      if (chat.parentChatId !== chatId || !chat.workItemKey || chat.archivedAt) continue;
+      if (!tasks.has(chat.workItemKey)) tasks.set(chat.workItemKey, { id: chat.workItemKey, title: String(chat.name || chat.workItemKey).replace(/^Workflow:\s*/, '') });
+    }
+    return [...tasks.values()];
+  }
+
+  _orchestratorView() {
+    let chatId = this._loadedChatId || dashState.activeChatId;
+    return this._orchestratorViews?.get(chatId) ?? 'active';
+  }
+
+  _setOrchestratorView(value) {
+    let chatId = this._loadedChatId || dashState.activeChatId;
+    if (!chatId) return;
+    (this._orchestratorViews ??= new Map()).set(chatId, value);
+    this.$.composerFooterControls = (this.$.composerFooterControls || [])
+      .map(control => (control.id === 'orchestratorView' ? orchestratorViewControl(value, this._orchestratorTasks()) : control));
+    this._renderMessages();
+  }
+
+  _orchestratorViewFilter() {
+    if (!this._isOrchestratorChat()) return () => true;
+    let value = this._orchestratorView();
+    let taskId = value.startsWith('task:') ? value.slice(5) : null;
+    return orchestratorViewPredicate({
+      view: taskId ? 'task' : value,
+      taskId,
+      activeTaskIds: this._orchestratorTasks().map(task => task.id),
+    });
   }
 
   _chatEventFilterValue() {
@@ -2294,12 +2341,13 @@ export class AgentChat extends Symbiote {
   }
 
   _buildTranscriptItems(messages = [], startIndex = 0) {
+    let viewFilter = this._orchestratorViewFilter();
     let transcriptMessages = this._toTranscriptMessages(messages);
     let hasActiveStream = this._hasActiveChatTask();
     return buildChatMessageItems(transcriptMessages, {
       hasActiveStream,
       startIndex: Number.isFinite(startIndex) ? startIndex : 0,
-      eventFilter: chatEventFilter(this._chatEventFilterValue()),
+      eventFilter: (eventFilter => message => eventFilter(message) && viewFilter(message))(chatEventFilter(this._chatEventFilterValue())),
       eventGroupTitle: chatEventGroupTitle(),
     });
   }

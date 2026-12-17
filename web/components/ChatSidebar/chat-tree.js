@@ -5,6 +5,12 @@ function getCleanName(name) {
 }
 
 function getStatusMeta(chat) {
+  if (chat.agentState === 'needs_decision') {
+    return { statusKind: 'decision', statusIcon: 'help', statusTitle: chat.agentStateReason || 'Needs decision' };
+  }
+  if (chat.agentState === 'waiting') {
+    return { statusKind: 'waiting', statusIcon: 'schedule', statusTitle: chat.agentStateReason || 'Waiting' };
+  }
   if (chat.pendingTaskId) {
     return { statusKind: 'running', statusIcon: 'hourglass_empty', statusTitle: tPortal('text.runningTask') };
   }
@@ -54,6 +60,26 @@ function toChatTreeItem(chat, children, activeChatId, defaultIcon) {
   };
 }
 
+const RECENT_WINDOW_MS = 24 * 60 * 60_000;
+
+// Archived chats leave the live tree: within 24 hours of archiving they are listed under Recent, later
+// under Archive. Archiving hides a chat; its history stays available.
+function archiveGroup(id, name, icon, chats, activeChatId) {
+  return {
+    id: `archive-group:${id}`,
+    cleanName: name,
+    name,
+    icon,
+    agentColor: '',
+    adapter: '',
+    metaLabel: String(chats.length),
+    isGroup: true,
+    isExpanded: chats.some((chat) => chat.id === activeChatId),
+    isActive: false,
+    subChats: chats.map((chat) => toChatTreeItem(chat, [], activeChatId, 'subdirectory_arrow_right')),
+  };
+}
+
 export function buildChatNavTree({
   chats = [],
   projectId = null,
@@ -61,10 +87,13 @@ export function buildChatNavTree({
   activeChatId = null,
   activeGroupId = null,
   expandedGroupIds = new Set(),
+  now = Date.now(),
 } = {}) {
+  let archivedChats = chats.filter((chat) => chat.archivedAt);
+  let liveChats = chats.filter((chat) => !chat.archivedAt);
   let scopedChats = projectId
-    ? chats.filter((chat) => chat.projectId === projectId)
-    : [...chats];
+    ? liveChats.filter((chat) => chat.projectId === projectId)
+    : [...liveChats];
   let chatIds = new Set(scopedChats.map((chat) => chat.id));
   let childMap = new Map();
   let rootChats = [];
@@ -79,9 +108,40 @@ export function buildChatNavTree({
   }
 
   let buildItem = (chat, defaultIcon = 'chat') => {
-    let children = (childMap.get(chat.id) || []).map((child) => (
+    let built = (childMap.get(chat.id) || []).map((child) => (
       buildItem(child, 'subdirectory_arrow_right')
     ));
+    // The participants of one task (executor, consultant, auditor) sit together under the task.
+    let children = [];
+    let tasks = new Map();
+    for (let child of built) {
+      if (!child.workItemKey) {
+        children.push(child);
+        continue;
+      }
+      if (!tasks.has(child.workItemKey)) {
+        let title = getCleanName(child.name).replace(/^Workflow:\s*/, '') || child.workItemKey;
+        let group = {
+          id: `task-group:${chat.id}:${child.workItemKey}`,
+          cleanName: title,
+          name: title,
+          icon: 'task_alt',
+          agentColor: '',
+          adapter: '',
+          metaLabel: `#${String(child.workItemKey).slice(0, 8)}`,
+          isGroup: true,
+          isActive: false,
+          isExpanded: false,
+          subChats: [],
+        };
+        tasks.set(child.workItemKey, group);
+        children.push(group);
+      }
+      tasks.get(child.workItemKey).subChats.push(child);
+    }
+    for (let group of tasks.values()) {
+      group.isExpanded = group.subChats.some((child) => hasActiveOrPending(child, activeChatId));
+    }
     return toChatTreeItem(chat, children, activeChatId, defaultIcon);
   };
 
@@ -118,5 +178,10 @@ export function buildChatNavTree({
     });
   }
 
+  let scopedArchived = projectId ? archivedChats.filter((chat) => chat.projectId === projectId) : archivedChats;
+  let recent = scopedArchived.filter((chat) => now - chat.archivedAt < RECENT_WINDOW_MS);
+  let older = scopedArchived.filter((chat) => now - chat.archivedAt >= RECENT_WINDOW_MS);
+  if (recent.length) processedChats.push(archiveGroup('recent', tPortal('text.recent'), 'history', recent, activeChatId));
+  if (older.length) processedChats.push(archiveGroup('archive', tPortal('text.archive'), 'inventory_2', older, activeChatId));
   return processedChats;
 }

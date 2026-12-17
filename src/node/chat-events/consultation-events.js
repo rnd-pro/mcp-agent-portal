@@ -50,11 +50,11 @@ export function consultationEvent(answer, { chatId, agent = null, ts = Date.now(
  * @param {object} [options.stateGraph]
  * @returns {Promise<object|null>} the stored event
  */
-export async function recordConsultationAnswer(answer, { proxyManager, parentTaskId, agent = null, stateGraph = null }) {
+export async function recordConsultationAnswer(answer, { proxyManager, parentTaskId, agent = null, stateGraph = null, chatId: targetChatId = null }) {
   let result = answer?.structuredContent;
   if (!parentTaskId || !result?.taskId || result.parentTaskId !== parentTaskId) return null;
   let sg = await stateGraphOf(stateGraph ?? proxyManager?.stateGraph);
-  let chatId = chatOfTask(proxyManager, sg, parentTaskId);
+  let chatId = targetChatId ?? chatOfTask(proxyManager, sg, parentTaskId);
   if (!chatId) return null;
   let event = consultationEvent(answer, {
     chatId,

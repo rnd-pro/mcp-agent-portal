@@ -12,6 +12,31 @@ export default `
         LIVE
       </sn-button>
       <div class="graph-explorer-toolbar-sep"></div>
+      <label class="apg-layout-picker" title="History window">
+        <span>History</span>
+        <select ref="timeWindow" data-field="time-window" aria-label="History window">
+          <option value="live">Live</option>
+          <option value="5m">5 min</option>
+          <option value="30m">30 min</option>
+          <option value="1h">1 hour</option>
+          <option value="all">Whole task</option>
+        </select>
+      </label>
+      <sn-button class="graph-explorer-btn" data-action="follow" title="Follow the selected task or agent" aria-pressed="false">
+        <span class="material-symbols-outlined">my_location</span>
+        FOLLOW
+      </sn-button>
+      <sn-button class="graph-explorer-btn" data-action="replay" title="Replay the history">
+        <span class="material-symbols-outlined">play_arrow</span>
+        REPLAY
+      </sn-button>
+      <input type="range" min="0" max="1000" value="1000" data-field="replay-position" aria-label="Replay position" hidden>
+      <select data-field="replay-speed" aria-label="Replay speed" hidden>
+        <option value="1">1×</option>
+        <option value="4">4×</option>
+        <option value="16">16×</option>
+      </select>
+      <div class="graph-explorer-toolbar-sep"></div>
       <label class="apg-layout-picker" title="${tPortal('text.graphLayoutAlgorithm')}">
         <span>${tPortal('text.layout')}</span>
         <select ref="layoutAlgorithm" data-field="layout-algorithm" aria-label="${tPortal('text.graphLayoutAlgorithm')}">

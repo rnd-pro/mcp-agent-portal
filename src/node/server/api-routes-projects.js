@@ -7,6 +7,8 @@ import { getStateGraph } from '../state-graph.js';
 import { INVALID_SESSION_ID_MESSAGE, validSessionId } from '../session-id.js';
 import { mergeClientChatMessages } from '../chat-events/chat-event.js';
 import { updateChatSettings } from '../chat-events/config-events.js';
+import { createProjectOrchestrators } from '../project-orchestrators.js';
+import { agentState } from '../orchestration/chat-lifecycle.js';
 import { projectTabsFor } from '../project-tabs.js';
 import { projectTabSummary } from '../project-tab-summary.js';
 
@@ -207,7 +209,23 @@ export function createProjectRoutes(deps = {}) {
     // ── Chats ─────────────────────────────────────────────
     'GET /api/chats': (req, res) => {
       let sg = getGraph();
-      json(res, { chats: sg.listChats() });
+      // A project orchestrator chat carries its state: waiting names the reason and the object.
+      let inboxes = proxyManager?.workflowBoardService?.orchestration?.inboxes ?? null;
+      let registry = inboxes ? createProjectOrchestrators({ stateGraph: sg }) : null;
+      json(res, {
+        chats: sg.listChats().map(chat => {
+          let record = registry?.findByChat(chat.id);
+          if (!record) return chat;
+          let inbox = inboxes.state(record.key);
+          if (inbox.status !== 'waiting') return chat;
+          let state = agentState({ waiting: { reason: inbox.reason, waitingFor: inbox.waitingFor } });
+          return {
+            ...chat,
+            agentState: state.state,
+            agentStateReason: [state.reason, ...(state.waitingFor ?? [])].filter(Boolean).join(': '),
+          };
+        }),
+      });
     },
 
     'GET /api/goals': (req, res) => {

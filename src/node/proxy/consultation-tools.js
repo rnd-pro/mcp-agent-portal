@@ -8,8 +8,34 @@
 // enforces them (consultation-modes.js, consultation-guard.js).
 import { resolveRoute } from '../resource-policy/resolve-route.js';
 import { recordConsultationAnswer } from '../chat-events/consultation-events.js';
+import { chatOfTask, stateGraphOf } from '../chat-events/task-chat.js';
 import { CONSULTATION_MODES, CONSULTATION_RESOURCES } from '../../../packages/agent-pool-mcp/src/runner/consultation-modes.js';
 import { runCeilingSeconds } from '../../../packages/agent-pool-mcp/src/runner/config.js';
+
+// One consultant chat per initiating task: repeated consultations of the same task continue it, a new task
+// gets a fresh one. Its journal keeps the full exchange; the initiator's chat only gets the answer event.
+async function consultantChatFor(proxyManager, parentTaskId, projectId) {
+  if (!parentTaskId) return null;
+  try {
+    let sg = await stateGraphOf(proxyManager?.stateGraph);
+    let parentChatId = chatOfTask(proxyManager, sg, parentTaskId);
+    if (!parentChatId) return null;
+    let workItemKey = `consult:${parentTaskId}`;
+    let existing = sg.listChats().find(chat => chat.parentChatId === parentChatId && chat.workItemKey === workItemKey);
+    if (existing) return { sg, chatId: existing.id, sessionId: sg.getChat(existing.id)?.sessionId ?? null };
+    let created = sg.createChat({
+      name: 'Consultant',
+      agent: 'consultant',
+      parentChatId,
+      workItemKey,
+      projectId: projectId ?? sg.getChat(parentChatId)?.projectId ?? null,
+    }, 'consultation');
+    return { sg, chatId: created.id, sessionId: null };
+  } catch (error) {
+    console.warn(`[consultation] no consultant chat: ${error.message}`);
+    return null;
+  }
+}
 
 const ANSWER_MARGIN_SECONDS = 90;
 // The peer's limits count from its start (Agent Pool excludes a wait for capacity), so the request also
@@ -121,6 +147,7 @@ export async function handleConsultationTool(proxyManager, toolName, args = {}, 
     projectId,
   });
   if (route.refused) return refused(route.message, { routing: route });
+  let consultant = await consultantChatFor(proxyManager, parentTaskId, projectId);
   let ceilingSeconds = runCeilingSeconds(route.limits?.hardSeconds ?? 0);
   let answer = await proxyManager.requestFromChild('agent-pool', 'tools/call', {
     name: 'consult_peer',
@@ -135,6 +162,7 @@ export async function handleConsultationTool(proxyManager, toolName, args = {}, 
       ...(args.acceptance ? { acceptance: args.acceptance } : {}),
       ...(args.artifacts ? { artifacts: args.artifacts } : {}),
       route,
+      ...(consultant?.sessionId ? { session_id: consultant.sessionId } : {}),
       ...(parentTaskId ? { parent_task_id: parentTaskId } : {}),
       ...(projectId ? { project_id: projectId } : {}),
       wait: true,
@@ -145,5 +173,11 @@ export async function handleConsultationTool(proxyManager, toolName, args = {}, 
     parentTaskId,
     agent: context.verifiedSlug ?? null,
   }).catch(error => console.warn(`[consultation] the answer was not recorded in the chat: ${error.message}`));
+  if (consultant) {
+    let returned = answer?.structuredContent?.sessionId ?? null;
+    if (returned && returned !== consultant.sessionId) consultant.sg.updateChatSession?.(consultant.chatId, returned);
+    await record(answer, { proxyManager, parentTaskId, agent: 'consultant', chatId: consultant.chatId })
+      .catch(error => console.warn(`[consultation] the answer was not recorded in the consultant chat: ${error.message}`));
+  }
   return answer;
 }
