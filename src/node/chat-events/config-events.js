@@ -101,7 +101,7 @@ export function preparationEvent(preparation, previous, { chatId, agent = null }
  */
 export function routeRequestEvent(args, { chatId, agent = null, at = Date.now() }) {
   let route = args.route ?? null;
-  let effort = args.reasoningEffort ?? args.reasoning_effort ?? null;
+  let effort = args.reasoningEffort ?? args.reasoning_effort ?? route?.reasoningEffort ?? null;
   let requested = route?.refused
     ? `refused (${route.reason ?? 'policy'})`
     : args.resource_group

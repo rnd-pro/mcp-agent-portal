@@ -292,6 +292,7 @@ function normalizeRun(raw = {}) {
     chatId: normalizeText(run.chatId || run.chat_id),
     usage: run.usage && typeof run.usage === 'object' ? run.usage : null,
     routing: run.routing && typeof run.routing === 'object' ? run.routing : null,
+    effortCheck: run.effortCheck && typeof run.effortCheck === 'object' ? run.effortCheck : null,
     projectOrchestrator: normalizeText(run.projectOrchestrator),
     raw: run,
   };

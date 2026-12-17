@@ -1,4 +1,5 @@
 import { graphModelToCanvasGraphModel } from 'symbiote-ui/graph';
+import { effortParts } from '../common/effort-text.js';
 
 const NODE_COLORS = {
   goal: '#7E57C2',
@@ -110,6 +111,27 @@ function formatDurationMs(value) {
   let minutes = Math.floor(seconds / 60);
   let rest = Math.round(seconds % 60);
   return rest ? `${minutes}m ${rest}s` : `${minutes}m`;
+}
+
+/**
+ * The model and reasoning effort of a chat's newest finished turn, for its agent node. Before a turn ends
+ * only what the chat requests is known.
+ * @param {object} chat
+ * @returns {{effort: {requested: string|null, effective: string|null, mismatch: boolean}, description: string}}
+ */
+function chatRunSummary(chat) {
+  let meta = asArray(chat.messages).findLast(msg => msg?.role === 'thinking' && msg.done && (msg.meta?.model || msg.meta?.requestedEffort || msg.meta?.effectiveEffort))?.meta ?? {};
+  let requested = meta.requestedEffort || chat.reasoningEffort || null;
+  let effective = meta.effectiveEffort || null;
+  let effort = {
+    requested,
+    effective,
+    mismatch: Boolean(requested && effective && requested !== effective),
+  };
+  return {
+    effort,
+    description: [meta.model || chat.model, ...effortParts(effort)].filter(Boolean).join(' · '),
+  };
 }
 
 function formatProfile(profile = {}) {
@@ -406,6 +428,7 @@ export function buildAgentProcessGraphModel({ chat = null, chats = [], childChat
   let rootChatId = normalizeId(rootChat.id, 'active');
   let rootAgentId = agentNodeId(rootChatId, getChatAgentLabel(rootChat, 'orchestrator'));
   let rootAgentIcon = resolveAgentIcon(rootChat, agentIndex, 'hub');
+  let rootRun = chatRunSummary(rootChat);
   let mapChats = developmentMapChats(rootChat, map);
   let mapNodeByChatId = new Map(asArray(map?.subagentMap?.nodes).map(node => [node.chatId, node]));
 
@@ -435,8 +458,10 @@ export function buildAgentProcessGraphModel({ chat = null, chats = [], childChat
       resource_group: rootChat.resource_group || null,
       provider: rootChat.provider || null,
       model: rootChat.model || null,
-      reasoningEffort: rootChat.reasoningEffort || null,
+      requestedEffort: rootRun.effort.requested,
+      effectiveEffort: rootRun.effort.effective,
     },
+    metadata: { description: rootRun.description },
   }));
 
   if (rootChat.activeGoal || rootChat.activeGoalId) {
@@ -527,6 +552,7 @@ export function buildAgentProcessGraphModel({ chat = null, chats = [], childChat
           source: 'developmentMap',
         } : {}),
       },
+      metadata: { description: chatRunSummary(child).description },
     }));
     addEdge(makeEdge({
       from: parallelNodeId || rootAgentId,

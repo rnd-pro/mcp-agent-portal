@@ -138,6 +138,20 @@ describe('workflow runtime reconcile — token aggregation', () => {
     assert.equal(sg.get('workflowRuns/run-late').tokens, 5000);
   });
 
+  it('backfills the effort check onto a run that ended before its task reported it', async () => {
+    // The task is marked done first and its effort is merged after, so a reconcile can land between the two.
+    let runId = plantRunningCard('effort', ['task-e']);
+    let task = { id: 'task-e', status: 'completed', updatedAt: 1400, completedAt: 1400, tokens: 1 };
+    let reconcile = value => service.reconcileWorkflowRuntimeTasks({ boardId: DEFAULT_WORKFLOW_BOARD_ID }, new Map([['task-e', value]]));
+    await reconcile(task);
+    assert.equal(sg.get(`workflowRuns/${runId}`).status, 'completed');
+    assert.equal(sg.get(`workflowRuns/${runId}`).effortCheck, null);
+
+    await reconcile({ ...task, effortCheck: { requested: 'high', effective: 'low' } });
+
+    assert.deepEqual(sg.get(`workflowRuns/${runId}`).effortCheck, { requested: 'high', effective: 'low', mismatch: true });
+  });
+
   it('backfills run.chatId from the run task so each pass links to its own chat', async () => {
     let created = service.createOrUpdateCard({
       id: 'chatlink', title: 'Chat link', body: 'x', columnId: 'quality-audit', projectId: 'agent-portal',

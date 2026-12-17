@@ -364,7 +364,7 @@ export function describeChatEvents(messages, { chatId = null } = {}) {
       let chips = modelChips({
         ...msg.meta,
         model: msg.meta.model ?? observedModel,
-      }, requestedEffort, t);
+      }, msg.meta.requestedEffort ?? requestedEffort, t);
       requestedEffort = null;
       observedModel = null;
       return chips.length ? {

@@ -1,6 +1,8 @@
 import { tPortal } from '../../common/localization.js';
 import { formatDuration, formatTokens, relativeTime } from './workflow-card-telemetry.js';
 import { statusChipKind } from './workflow-card-presentation.js';
+import { runReasoningEffort } from '../../../src/iso/workflow-board-overview.js';
+import { effortLabel, effortParts } from '../../common/effort-text.js';
 import { eventOwnerCommand } from '../../../src/iso/workflow-card-facts.js';
 
 // The inspector's run and history lists, rebuilt from their models (workflow-card-inspector-model.js).
@@ -101,10 +103,12 @@ export function renderInspectorRuns(list, card, runs, onOpenChat) {
     let item = listItem('wci-run-item', statusChipKind(run.status));
     let tokens = formatTokens(run.tokens);
     let status = run.routing?.refused ? tPortal('inspector.refused') : text(run.status);
-    let meta = [status, text(run.routing?.model), formatDuration(run), tokens ? tPortal('workflow.card.tokens', { tokens }) : '']
+    let effort = runReasoningEffort(run);
+    let meta = [status, text(run.routing?.model), effortLabel(effort), formatDuration(run), tokens ? tPortal('workflow.card.tokens', { tokens }) : '']
       .filter(Boolean)
       .join(' · ');
     item.append(dot('wci-run-dot'), span('wci-run-agent', text(run.leaseOwner, tPortal('inspector.unassigned'))), span('wci-run-meta', meta));
+    item.title = effortParts(effort).join(' · ');
 
     let chatId = text(run.chatId) || text(card.entityRefs?.chatId);
     if (chatId) {

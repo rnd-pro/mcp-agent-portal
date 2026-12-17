@@ -11,7 +11,10 @@ import { previewPolicy } from '../../src/node/resource-policy/policy-editor.js';
 import { PORTAL_LOCALE_MESSAGES } from '../../web/common/portal-locales.js';
 import { RESOURCE_SETTINGS_LOCALE_MESSAGES } from '../../web/common/resource-settings-locales.js';
 import { configurePortalLocalization } from '../../web/common/localization.js';
-import { effortParts, modelChip, routingText } from '../../web/panels/WorkflowBoard/workflow-card-overview.js';
+import { effortParts } from '../../web/common/effort-text.js';
+import { modelChip, routingText } from '../../web/panels/WorkflowBoard/workflow-card-overview.js';
+import { buildAgentProcessGraphModel } from '../../web/services/agent-process-graph.js';
+import { describeChatEvents } from '../../web/panels/AgentChat/chat-event-view.js';
 import { stageSimulation } from '../../web/panels/GroupManager/routing-simulation.js';
 
 const ROUTE = {
@@ -74,12 +77,14 @@ describe('reasoning effort on the run route', () => {
       'effort differs from the request',
     ]);
     assert.match(routingText(routing), /effort high \(requested\).*effective effort low/);
-    assert.equal(modelChip({ routing }).label, 'model-a · low');
+    assert.equal(modelChip({ routing }).label, 'model-a · high → low');
+    assert.equal(modelChip({ routing }).kind, 'warning');
   });
 
   it('says "not reported" instead of repeating the requested effort', () => {
     let routing = latestCardRouting([{ id: 'run-1', routing: ROUTE, startedAt: 1 }]);
     let parts = effortParts(routing.effort);
+    assert.equal(modelChip({ routing }).label, 'model-a · effort high (requested)');
     assert.ok(parts.includes('effective effort not reported'));
     assert.ok(!parts.some(part => part.startsWith('effective effort high')));
   });
@@ -90,6 +95,16 @@ describe('reasoning effort on the run route', () => {
     assert.equal(execute.reasoningEffort, 'high');
     let simulation = stageSimulation({ allowed: true, model: 'm', provider: 'p', reasoningEffort: 'high' }, null, (key, params = {}) => `${key} ${JSON.stringify(params)}`);
     assert.match(simulation.fields[0].text, /simulator.effortCeiling \{"effort":"high"\}/);
+  });
+
+  it('shows the effort of the finished turn on the process graph and the chat model line', () => {
+    let turn = effort => ({ role: 'thinking', done: true, meta: { model: 'model-a', ...effort } });
+    let graph = (chat) => buildAgentProcessGraphModel({ chat: { id: 'c', agent: 'orchestrator', ...chat } }).nodes[0].metadata.description;
+    let differs = [turn({ requestedEffort: 'high', effectiveEffort: 'low' })];
+    assert.equal(graph({ messages: differs }), 'model-a · effort high (requested) · effective effort low · effort differs from the request');
+    assert.equal(graph({ messages: [turn({ requestedEffort: 'high' })] }), 'model-a · effort high (requested) · effective effort not reported');
+    let chips = describeChatEvents(differs)[0].meta.chips;
+    assert.deepEqual(chips.slice(-2).map(chip => [chip.text, chip.tone ?? null]), [['effort high (requested)', null], ['effort low (effective)', 'warn']]);
   });
 
   it('has every effort string in all supported languages', () => {

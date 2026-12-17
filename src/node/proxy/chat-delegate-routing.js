@@ -11,6 +11,7 @@ import {
 import { prepareDelegationContext, recordPreparation } from '../team-memory/delegation-context.js';
 import { withTurnTrigger } from '../team-memory/run-preparation.js';
 import { resolveRoute } from '../resource-policy/resolve-route.js';
+import { routeReasoningEffort } from '../resource-policy/route-effort.js';
 import { prepareOrchestratorTurn } from '../orchestration/turn-context.js';
 import { delegationTechnicalContext } from '../project-graph/delegation-step.js';
 import { chatDelegationRefusal } from './chat-delegation-limits.js';
@@ -344,6 +345,8 @@ export async function prepareDelegateTaskCall(proxyManager, toolName, args = {},
       escalation: next.escalation ?? null,
       authorization: next.model_authorization ?? null,
     });
+    // An effort the caller or the chat names wins over the active group's role binding.
+    if (next.reasoningEffort == null && next.reasoning_effort == null) Object.assign(next.route, routeReasoningEffort(next.route));
   }
   // Roles, project context, permissions, task and skills from the current policy and Team Memory, at every
   // intake (src/node/team-memory/run-preparation.js).

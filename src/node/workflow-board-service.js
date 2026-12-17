@@ -7785,7 +7785,8 @@ export function createWorkflowBoardService(opts = {}) {
         let cost = run.cost == null ? runtimeTaskCost(run, runtimeTasks) : null;
         let chatId = run.chatId ? null : runtimeTaskChatId(run, runtimeTasks);
         let stopped = run.stopped ? null : stoppedRunOf(run, runtimeTasks);
-        if (tokens == null && usage == null && cost == null && chatId == null && stopped == null) continue;
+        let effortCheck = run.effortCheck == null ? runtimeEffortCheck(run, runtimeTasks) : null;
+        if (tokens == null && usage == null && cost == null && chatId == null && stopped == null && effortCheck == null) continue;
         ops.push({ op: 'set', path: `workflowRuns/${run.id}`, value: normalizeWorkflowRunInput(
           {
             ...run,
@@ -7794,6 +7795,7 @@ export function createWorkflowBoardService(opts = {}) {
             cost: cost ?? run.cost ?? null,
             chatId: run.chatId ?? chatId,
             stopped: run.stopped ?? stopped,
+            effortCheck: run.effortCheck ?? effortCheck,
           },
           { id: run.id, now: currentNow, updatedAt: run.updatedAt ?? currentNow },
         ) });

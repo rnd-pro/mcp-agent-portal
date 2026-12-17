@@ -1,4 +1,5 @@
 import { tPortal } from '../../common/localization.js';
+import { effortLabel, effortParts } from '../../common/effort-text.js';
 import { formatTokens, latestRun } from './workflow-card-telemetry.js';
 
 // Card face and board header chips for the execution facts the projection derives once per card
@@ -135,24 +136,6 @@ export function refusalChip(card = {}) {
 }
 
 /**
- * The requested and the effective reasoning effort of a run, labelled apart. The effective value is the one
- * the runner reported; where it reported none the text says so and never repeats the requested value.
- * @param {{requested?: string|null, effective?: string|null, source?: string|null, mismatch?: boolean}|null|undefined} effort
- * @returns {string[]}
- */
-export function effortParts(effort) {
-  let requested = asText(effort?.requested);
-  let effective = asText(effort?.effective);
-  if (!requested && !effective) return [];
-  return [
-    requested ? tPortal('workflow.route.effort', { effort: requested }) : '',
-    requested && asText(effort?.source) ? tPortal('workflow.route.effortSource', { source: effort.source }) : '',
-    effective ? tPortal('workflow.route.effortEffective', { effort: effective }) : tPortal('workflow.route.effortNotReported'),
-    effort?.mismatch ? tPortal('workflow.route.effortDiffers') : '',
-  ].filter(Boolean);
-}
-
-/**
  * @param {object|null} routing projected `card.routing` (the newest run that ran)
  * @returns {string} provider, model, tier, source and reason, for a title or an inspector row
  */
@@ -171,11 +154,11 @@ export function routingText(routing) {
 export function modelChip(card = {}) {
   let model = asText(card.routing?.model);
   if (!model) return null;
-  let effort = asText(card.routing?.effort?.effective) || asText(card.routing?.effort?.requested);
+  let effort = card.routing.effort;
   return {
-    label: effort ? `${model} · ${effort}` : model,
+    label: [model, effortLabel(effort)].filter(Boolean).join(' · '),
     icon: 'psychology',
-    kind: '',
+    kind: effort?.mismatch ? 'warning' : '',
     title: routingText(card.routing),
   };
 }

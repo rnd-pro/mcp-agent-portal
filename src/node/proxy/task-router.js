@@ -465,6 +465,7 @@ export class TaskRouter {
     if (effectiveModel) meta.model = effectiveModel;
     if (routeCheck?.requested) meta.requestedModel = routeCheck.requested;
     if (effortCheck?.effective) meta.effectiveEffort = effortCheck.effective;
+    if (effortCheck?.requested) meta.requestedEffort = effortCheck.requested;
     if (meta.errors) meta.errors = redactText(meta.errors);
     let stopped = markStoppedRun(msgs, taskId, parsedResult);
     if (stopped) meta.stopped = parsedResult.routeViolation.reason ?? 'route_violation';
