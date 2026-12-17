@@ -7180,6 +7180,20 @@ export function createWorkflowBoardService(opts = {}) {
     return { ...card, metadata };
   }
 
+  // Whether an escalation keeps a card with a recorded commit decision open: a question to a person, a result
+  // document that did not receive the result, or a question raised after the decision. An escalation the decision
+  // already answered does not, nor does a later run that merely failed: the decided card needs no further run.
+  function escalationHoldsDecidedCard(card, cardRuns) {
+    if (!hasActiveEscalation(card)) return false;
+    let { resultDelivery: delivery, commitDecision } = asObject(card.metadata);
+    let escalation = normalizeWorkflowEscalationState(card.metadata.escalation);
+    if (escalation.kind === 'needs_human') return true;
+    if (delivery && delivery.status !== 'delivered') return true;
+    if (Number(escalation.lastAt) <= Number(commitDecision.at)) return false;
+    let raisedBy = cardRuns.find(run => run.id === escalation.lastEscalation?.runId);
+    return !(raisedBy && TERMINAL_RUN_STATUSES.has(raisedBy.status) && raisedBy.status !== 'completed');
+  }
+
   async function driveAutonomousReleaseTail(board, principal, runtimeNow, runtimeTasks) {
     let { auditColumnId, publishColumnId, closeColumnId } = releaseTailColumns(board);
     let advanced = [];
@@ -7226,9 +7240,9 @@ export function createWorkflowBoardService(opts = {}) {
 
       // The orchestrator's commit decision closes the card from whichever column it was returned to (the orchestrate
       // column when the orchestrator woke for it): the decision is the audit's hand-off, not a re-run of the audit.
-      // A card returned to the orchestrator (its result delivery failed) waits for the orchestrator's turn first.
+      // escalationHoldsDecidedCard names the escalations that still hold it.
       if (closeColumnId && latestCard.metadata?.commitDecision && !classifyWorkflowGraph(board).isTerminal(latestCard.columnId)
-        && !hasActiveEscalation(latestCard)) {
+        && !escalationHoldsDecidedCard(latestCard, cardRuns)) {
         let delivery = await resultDocumentDelivery(board, latestCard, cardRuns, runtimeTasks, principal, runtimeNow);
         if (!delivery.close) {
           cardOps.push(...delivery.ops);
@@ -7345,7 +7359,7 @@ export function createWorkflowBoardService(opts = {}) {
               allowLedger: independentlySigned || auditorIndependent,
             });
             let testEvidence = expectedRedAllowance ?? (testProbe.available && !testProbe.passed ? {
-              status: 'failed',
+              status: testProbe.notRun ? 'not_run' : 'failed',
               advisory: true,
               reason: `release tests (advisory): ${textOrNull(testProbe.reason) ?? 'unit tests failed'}`,
               failing: testProbe.failing ?? null,

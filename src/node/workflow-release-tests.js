@@ -1,10 +1,12 @@
-// Release tests outside the reconcile tick. A test waits for a host lease without a limit, so the release
-// tail starts it here, goes on with the other cards and takes the result on a later pass. A card has one
+// Release tests outside the reconcile tick. A test may wait long for a host lease, so the release tail
+// starts it here, goes on with the other cards and takes the result on a later pass. The tests only advise the
+// commit decision, so a test still queued after QUEUE_LIMIT_MS is given up and the card goes on without it. A card has one
 // entry, bound to the revision it tests. The entries belong to the board state, not to one board service: the
 // HTTP routes read the board through their own service instances. A restart of the portal drops the entries
 // and the tail starts over.
 
 const SETTLE_GRACE_MS = 50;
+const QUEUE_LIMIT_MS = 15 * 60_000;
 
 /**
  * @typedef {object} ReleaseTestEntry
@@ -74,13 +76,26 @@ export function createReleaseTests({ stateGraph, run, readLease, now, onResult }
         result ??= { available: true, passed: false, reason: `unit tests could not run: ${err.message}` };
       }
       if (controller.signal.aborted) {
-        if (entries.get(cardId) === entry) entries.delete(cardId);
+        if (entries.get(cardId) === entry && !entry.result) entries.delete(cardId);
       } else {
         entry.result = result;
       }
     };
     entry.settled = execute();
     return entry;
+  }
+
+  function giveUpOverdue(entry) {
+    if (entry.result || now() - entry.startedAt < QUEUE_LIMIT_MS) return;
+    let lease = leaseOf(entry);
+    if (lease?.state !== 'waiting') return;
+    entry.result = {
+      available: true,
+      passed: false,
+      notRun: true,
+      reason: `unit tests not run: no host resources for ${QUEUE_LIMIT_MS / 60_000} minutes (${lease.wait?.detail ?? 'queued'})`,
+    };
+    entry.controller.abort();
   }
 
   // The grace limits the suite only: reading the revision of an ended suite is short, so it is awaited.
@@ -118,6 +133,7 @@ export function createReleaseTests({ stateGraph, run, readLease, now, onResult }
         await settledWithinGrace(entry);
         if (!entry.result) entry.settled.then(onResult);
       }
+      giveUpOverdue(entry);
       if (entry.result) entry.taken = true;
       return entry.result;
     },

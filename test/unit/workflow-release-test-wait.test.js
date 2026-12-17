@@ -217,6 +217,20 @@ describe('release tests outside the reconcile tick', () => {
     assert.equal(pendingDecision('waits'), null);
   });
 
+  it('gives up a test that stays queued past the limit and records that it did not run', async () => {
+    plantAuditedCard('waits');
+    await tick();
+    now += 15 * 60_000;
+    await tick();
+    await tick();
+
+    assert.equal(startsOf('waits').length, 1);
+    assert.equal(startsOf('waits')[0].signal.aborted, true);
+    assert.equal(pendingDecision('waits'), 'run-waits');
+    assert.equal(service.getCard('waits').metadata.releaseTests.status, 'not_run');
+    assert.match(service.getCard('waits').metadata.releaseTests.reason, /memory pressure level 2/);
+  });
+
   it('cancels the test of a card that left the audit column, and every test on stop', async () => {
     plantAuditedCard('waits');
     plantAuditedCard('waits-too');

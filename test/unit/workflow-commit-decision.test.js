@@ -339,6 +339,62 @@ describe('audit PASS hands a code card to the orchestrator commit decision', () 
     assert.deepEqual(card.metadata.commitDecision.commits, ['abcdef1234567']);
   });
 
+  // A decided card, moved to the publish column, with a later run that raised an escalation.
+  async function decideThenEscalate(id, { runStatus, kind }) {
+    createService({ ahead: 0 });
+    plantAuditedCard(id);
+    await drive();
+    await service.commitCardForCard({ cardId: id, decision: 'no_commit', reason: 'a report' }, {});
+    let card = service.getCard(id);
+    let at = card.metadata.commitDecision.at + 1;
+    let runId = `run-${id}-later`;
+    sg.commit([
+      {
+        op: 'set',
+        path: `workflowCards/${id}`,
+        value: {
+          ...card,
+          columnId: 'commit-publish',
+          metadata: {
+            ...card.metadata,
+            escalation: {
+              schema: 'workflow-escalation-state/v1',
+              kind,
+              lastEscalation: { schema: 'workflow-escalation/v1', kind, runId, raisedAt: at },
+              attemptCount: 1,
+              firstAt: at,
+              lastAt: at,
+            },
+          },
+        },
+      },
+      {
+        op: 'set',
+        path: `workflowRuns/${runId}`,
+        value: {
+          ...sg.get(`workflowRuns/run-${id}`),
+          id: runId,
+          status: runStatus,
+          startedAt: at,
+          completedAt: at,
+          updatedAt: at,
+        },
+      },
+    ], 'test:later-run');
+    now += 10;
+    await drive();
+    return service.getCard(id).columnId;
+  }
+
+  it('closes a decided card whose later run failed', async () => {
+    assert.equal(await decideThenEscalate('later-failed', { runStatus: 'error', kind: 'needs_decision' }), 'done');
+  });
+
+  it('keeps a decided card open for a question raised after the decision', async () => {
+    assert.notEqual(await decideThenEscalate('later-asked', { runStatus: 'completed', kind: 'needs_decision' }), 'done');
+    assert.notEqual(await decideThenEscalate('later-human', { runStatus: 'error', kind: 'needs_human' }), 'done');
+  });
+
   it('keeps one audit valid for several commits of the same reviewed content, and refuses a later change', async () => {
     createService();
     let wtPath = plantAuditedCard('split');
