@@ -17,6 +17,7 @@ import {
 } from '../src/node/proxy/mcp-multiplexer.js';
 import '../src/node/ops/isolation.js';
 import { isProcessAlive } from '../src/node/ops/process.js';
+import { callCliMcpEndpoint, resolveCliMcpEndpoint } from '../src/node/ops/cli-mcp-endpoint.js';
 
 let __filename = fileURLToPath(import.meta.url);
 let __dirname = dirname(__filename);
@@ -82,7 +83,7 @@ function listBackendEntries() {
   try {
     if (!existsSync(BACKENDS_DIR)) return [];
     return readdirSync(BACKENDS_DIR)
-      .filter(file => file.startsWith('portal-') && file.endsWith('.json'))
+      .filter(file => file === 'portal.json' || (file.startsWith('portal-') && file.endsWith('.json')))
       .map(file => {
         let entry = readJsonFile(resolve(BACKENDS_DIR, file));
         return entry ? { ...entry, file, path: resolve(BACKENDS_DIR, file), alive: isAlive(entry.pid) } : null;
@@ -606,6 +607,29 @@ const META_TOOLS = new Set(PORTAL_META_TOOLS.map(tool => tool.name));
 
 // Emulates an MCP Client connecting to the Multiplexer
 async function mcpCall(toolName, argsObj = {}, options = {}) {
+  // An explicit project remains bound to its registry entry. Agent children use the
+  // owning backend's endpoint and task identity when no project was specified.
+  let taskSecret = process.env.AGENT_PORTAL_TASK_SECRET;
+  let endpoint = resolveCliMcpEndpoint(process.env.PORTAL_MCP_URL);
+  if (options.projectRef && endpoint) {
+    let backend = findWorkspaceBackend(options.projectRef, { fallbackLatest: false });
+    if (!backend || String(backend.port) !== endpoint.port) {
+      throw new Error('The requested project does not match the agent Portal endpoint');
+    }
+  }
+  if (taskSecret && !endpoint) {
+    throw new Error('PORTAL_MCP_URL is required for an authenticated agent call');
+  }
+  if (endpoint) {
+    if (!META_TOOLS.has(toolName)) {
+      argsObj = { name: toolName, arguments: argsObj };
+      toolName = 'call_tool';
+    }
+    return callCliMcpEndpoint(endpoint, toolName, argsObj, {
+      version: pkg.version,
+      taskSecret,
+    });
+  }
   let port;
   if (options.projectRef) {
     let backend = findWorkspaceBackend(options.projectRef, {

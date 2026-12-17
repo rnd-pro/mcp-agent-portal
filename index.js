@@ -151,7 +151,16 @@ async function main() {
       const { startWSClient } = await import('./src/node/discovery/ws-client.js');
       startWSClient(connectUrl, proxyManager);
     } else {
-      proxyManager.startAllServers();
+      // Child agents must connect to this installation even when Desktop uses a dynamic port
+      // and has disabled the shared gateway registry.
+      let startChildServers = () => {
+        let address = server.address();
+        if (!address || typeof address === 'string') throw new Error('Portal listener has no TCP address');
+        proxyManager.portalMcpUrl = `http://127.0.0.1:${address.port}/mcp`;
+        proxyManager.startAllServers();
+      };
+      if (server.listening) startChildServers();
+      else server.once('listening', startChildServers);
     }
 
     // A host-run installation with its own state (the desktop app) sets PORTAL_LOCAL_GATEWAY=off: it must not

@@ -485,7 +485,8 @@ export class MCPProxyManager {
     // Agent runs reach this backend's MCP hub, not another portal's port file (a fixed port is known before
     // the server listens).
     let port = resolveRequestedPort(env);
-    if (port && !env.PORTAL_MCP_URL) env.PORTAL_MCP_URL = `http://127.0.0.1:${port}/mcp`;
+    if (this.portalMcpUrl) env.PORTAL_MCP_URL = this.portalMcpUrl;
+    else if (port && !env.PORTAL_MCP_URL) env.PORTAL_MCP_URL = `http://127.0.0.1:${port}/mcp`;
     // PORTAL_BACKEND=1 is the single-writer ownership trigger: ONLY the long-lived backend process may
     // enforce ownership of the shared ~/.agent-portal state (see getStateGraph). It must NOT leak into
     // child MCP servers (e.g. the agent-pool) or their descendants (worker `claude -p` agents) — a
