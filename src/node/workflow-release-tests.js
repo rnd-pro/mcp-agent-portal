@@ -1,0 +1,138 @@
+// Release tests outside the reconcile tick. A test waits for a host lease without a limit, so the release
+// tail starts it here, goes on with the other cards and takes the result on a later pass. A card has one
+// entry, bound to the revision it tests; a restart of the portal drops the entries and the tail starts over.
+
+const SETTLE_GRACE_MS = 50;
+
+/**
+ * @typedef {object} ReleaseTestEntry
+ * @property {Set<string>} revisions the revision the test started on and the one its suite left behind
+ * @property {number} startedAt
+ * @property {number|null} pid the process that holds the host lease
+ * @property {AbortController} controller
+ * @property {object|null} result
+ * @property {boolean} taken the tail has read the result
+ * @property {Promise<void>} settled
+ */
+
+/**
+ * @param {object} options
+ * @param {(cwd: string, options: {signal: AbortSignal, onStart: (pid: number) => void}) => Promise<object>} options.run
+ * @param {(pid: number) => object|null} options.readLease the host lease held by a process
+ * @param {() => number} options.now
+ * @param {() => void} options.onResult a result arrived after the pass that asked for it
+ */
+export function createReleaseTests({ run, readLease, now, onResult }) {
+  /** @type {Map<string, ReleaseTestEntry>} */
+  let entries = new Map();
+
+  function leaseOf(entry) {
+    return entry.pid && !entry.result ? readLease(entry.pid) : null;
+  }
+
+  function start(cardId, { cwd, revision, readRevision }) {
+    let controller = new AbortController();
+    /** @type {ReleaseTestEntry} */
+    let entry = {
+      revisions: new Set([revision]),
+      startedAt: now(),
+      pid: null,
+      controller,
+      result: null,
+      taken: false,
+      settled: Promise.resolve(),
+    };
+    entries.set(cardId, entry);
+    let execute = async () => {
+      let result;
+      try {
+        result = await run(cwd, {
+          signal: controller.signal,
+          onStart: (pid) => { entry.pid = pid; },
+        });
+        // A suite may write into its checkout; without this its own files would ask for another run forever.
+        if (!controller.signal.aborted) entry.revisions.add(await readRevision());
+      } catch (err) {
+        result ??= { available: true, passed: false, reason: `unit tests could not run: ${err.message}` };
+      }
+      if (controller.signal.aborted) {
+        if (entries.get(cardId) === entry) entries.delete(cardId);
+      } else {
+        entry.result = result;
+      }
+    };
+    entry.settled = execute();
+    return entry;
+  }
+
+  function settledWithinGrace(entry) {
+    let timer;
+    let grace = new Promise((resolve) => { timer = setTimeout(resolve, SETTLE_GRACE_MS); });
+    return Promise.race([entry.settled, grace]).finally(() => clearTimeout(timer));
+  }
+
+  return {
+    /**
+     * The result of the card's test for this revision, or null while it is queued or running.
+     * @param {string} cardId
+     * @param {{cwd: string, revision: string, readRevision: () => Promise<string>}} work
+     * @returns {Promise<object|null>}
+     */
+    async resultFor(cardId, work) {
+      let entry = entries.get(cardId);
+      if (entry && !entry.revisions.has(work.revision)) {
+        if (entry.result) {
+          entries.delete(cardId);
+        } else {
+          // Only a queued test is replaced; a running suite may itself have changed the checkout.
+          if (leaseOf(entry)?.state !== 'waiting') return null;
+          entry.controller.abort();
+          await settledWithinGrace(entry);
+          if (entries.has(cardId)) return null;
+        }
+        entry = undefined;
+      }
+      if (!entry) {
+        entry = start(cardId, work);
+        await settledWithinGrace(entry);
+        if (!entry.result) entry.settled.then(onResult);
+      }
+      if (entry.result) entry.taken = true;
+      return entry.result;
+    },
+
+    /**
+     * What the card's test waits for, for the card's waiting record; null when no result is outstanding.
+     * @param {string} cardId
+     * @returns {{state: 'waiting'|'running', since: number, cause: string|null, message: string|null}|null}
+     */
+    waitOf(cardId) {
+      let entry = entries.get(cardId);
+      if (!entry || entry.taken) return null;
+      let lease = leaseOf(entry);
+      if (lease?.state !== 'waiting') {
+        return { state: 'running', since: lease?.startedAt ?? entry.startedAt, cause: null, message: null };
+      }
+      return {
+        state: 'waiting',
+        since: lease.requestedAt,
+        cause: lease.wait?.reason ?? null,
+        message: `release tests: ${lease.wait?.detail ?? 'queued for host resources'}`,
+      };
+    },
+
+    /** @param {(cardId: string) => boolean} needsTest */
+    prune(needsTest) {
+      for (let [cardId, entry] of entries) {
+        if (needsTest(cardId)) continue;
+        entry.controller.abort();
+        if (entry.result) entries.delete(cardId);
+      }
+    },
+
+    stop() {
+      for (let entry of entries.values()) entry.controller.abort();
+      entries.clear();
+    },
+  };
+}

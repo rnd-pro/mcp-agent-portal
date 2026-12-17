@@ -68,7 +68,8 @@ import {
   runCommitReviewChecks,
   verifyStoredCommitApproval,
 } from './workflow-worktree.js';
-import { changesetTouchesCode, probeReleaseGate, probeReleaseTests } from './workflow-board-probes.js';
+import { changesetTouchesCode, probeReleaseGate, probeReleaseTests, readReleaseTestLease } from './workflow-board-probes.js';
+import { createReleaseTests } from './workflow-release-tests.js';
 import { createCardDelivery } from './workflow-card-delivery.js';
 import {
   CONTEXT_RETRY_LIMIT,
@@ -743,6 +744,7 @@ export function createWorkflowBoardService(opts = {}) {
     // Release-gate test verification (proof-contract). Injectable so the unit harness can stub it
     // instead of spawning a real `npm` subprocess; defaults to the module-level probe.
     probeReleaseTests: runReleaseTests = probeReleaseTests,
+    readReleaseTestLease: readTestLease = readReleaseTestLease,
     // Working-tree clean-diff/hygiene probe + changeset classifier. Both shell out to real `git` in the
     // card's cwd; injectable (mirroring probeReleaseTests) so a harness can drive the release tail
     // without provisioning a real repo — the module-level probes stay the production default.
@@ -885,6 +887,31 @@ export function createWorkflowBoardService(opts = {}) {
 
   function cardArtifactRevision(card) {
     return workingContentRevision(cardWorkingDir(card), cardWorktree(card)?.baseSha ?? null);
+  }
+
+  let releaseTests = createReleaseTests({
+    run: runReleaseTests,
+    readLease: readTestLease,
+    now,
+    onResult: () => {
+      if (reconcileTick.active) reconcileTick.requestTick();
+    },
+  });
+
+  // The result of the card's release tests, or null while they are queued or running. Work outside a card
+  // worktree has no content revision, so its audit run names the revision.
+  async function releaseTestResult(card, auditRunId) {
+    let readRevision = async () => await cardArtifactRevision(card) ?? `run:${auditRunId}`;
+    return releaseTests.resultFor(card.id, {
+      cwd: cardWorkingDir(card),
+      revision: await readRevision(),
+      readRevision,
+    });
+  }
+
+  function restsInAudit(cardId) {
+    let card = stateGraph.get(`workflowCards/${cardId}`);
+    return Boolean(card) && card.columnId === releaseTailColumns(ensureBoard(card.boardId)).auditColumnId;
   }
 
   // MAIN and the project orchestrator checkpoints, folded from this board's journal.
@@ -5693,6 +5720,7 @@ export function createWorkflowBoardService(opts = {}) {
       hasActiveRun: Boolean(hasActiveRun),
       maxBlockedAgeMs: MAX_BLOCKED_AGE_MS,
       capacityWait: liveQueueEntryForCard(board.id, card.id)?.capacityWait ?? null,
+      releaseTest: releaseTests.waitOf(card.id),
       auditPassed: auditPassedFor(card.id),
       leaseExpired: leaseExpiredAt(card.id, opts.now ?? now()),
     });
@@ -7178,6 +7206,7 @@ export function createWorkflowBoardService(opts = {}) {
       stateGraph.commit(cardOps, sourceForPrincipal(principal));
       return true;
     };
+    releaseTests.prune(restsInAudit);
     for (let cardRef of workCards()) {
       if (cardRef.boardId !== board.id) continue;
       // Re-read fresh: earlier iterations' awaits may have let this card move since the loop snapshot.
@@ -7306,14 +7335,15 @@ export function createWorkflowBoardService(opts = {}) {
             let testProbe = commitDecisionPendingFor(latestCard, latestFinished.id)
               ? { available: false, reason: 'release tests already ran for this audit run' }
               : needsPublish && runChangesetTouchesCode(cardWorkingDir(latestCard))
-                ? await runReleaseTests(cardWorkingDir(latestCard))
+                ? await releaseTestResult(latestCard, latestFinished.id)
                 : { available: false, reason: needsPublish ? 'changeset touches no code; unit gate not applicable' : 'no code changes; unit gate not applicable' };
+            if (!testProbe) continue;
             // Expected-red may be ledgered ONLY by an independent auditor (AU21 composes with AU01): a
             // bare daemon self-sign cannot record a red suite as expected.
             let expectedRedAllowance = expectedRedReleaseTestAllowance(latestCard, testProbe, {
               allowLedger: independentlySigned || auditorIndependent,
             });
-            let releaseTests = expectedRedAllowance ?? (testProbe.available && !testProbe.passed ? {
+            let testEvidence = expectedRedAllowance ?? (testProbe.available && !testProbe.passed ? {
               status: 'failed',
               advisory: true,
               reason: `release tests (advisory): ${textOrNull(testProbe.reason) ?? 'unit tests failed'}`,
@@ -7322,8 +7352,8 @@ export function createWorkflowBoardService(opts = {}) {
               timedOut: Boolean(testProbe.timedOut),
               at: runtimeNow,
             } : null);
-            if (releaseTests && !expectedRedAllowance) {
-              latestCard = { ...latestCard, metadata: { ...asObject(latestCard.metadata), releaseTests } };
+            if (testEvidence && !expectedRedAllowance) {
+              latestCard = { ...latestCard, metadata: { ...asObject(latestCard.metadata), releaseTests: testEvidence } };
             }
             if (auditorIndependent) {
               // Attribute the floor sign to the independent reviewer agent that ran the audit, so the
@@ -7333,12 +7363,12 @@ export function createWorkflowBoardService(opts = {}) {
                 status: 'passed',
                 signedBy: auditor,
                 artifactRevision: await cardArtifactRevision(latestCard),
-                reason: releaseTests
-                  ? `autonomous mode: independent reviewer ${auditor} reported PASS; ${releaseTests.reason}`
+                reason: testEvidence
+                  ? `autonomous mode: independent reviewer ${auditor} reported PASS; ${testEvidence.reason}`
                   : `autonomous mode: independent reviewer ${auditor} reported PASS`,
                 at: runtimeNow,
               };
-              if (releaseTests) signed.releaseTests = releaseTests;
+              if (testEvidence) signed.releaseTests = testEvidence;
               checks = { ...checks, audit: signed };
               cardOps.push(checksSetOp(card.id, checks, runtimeNow, principal));
             } else if (independentlySigned) {
@@ -7350,17 +7380,17 @@ export function createWorkflowBoardService(opts = {}) {
               let signed = separation.waiver
                 ? {
                   ...daemonSignedCheck(
-                    releaseTests
-                      ? `autonomous mode: audit run reported PASS (daemon self-sign waived by ${separation.waiver.approver}); ${releaseTests.reason}`
+                    testEvidence
+                      ? `autonomous mode: audit run reported PASS (daemon self-sign waived by ${separation.waiver.approver}); ${testEvidence.reason}`
                       : `autonomous mode: audit run reported PASS (daemon self-sign waived by ${separation.waiver.approver})`,
                     runtimeNow,
                   ),
                   waiver: { approver: separation.waiver.approver },
                 }
-                : daemonSignedCheck(releaseTests
-                  ? `autonomous mode: audit run reported PASS; ${releaseTests.reason}`
+                : daemonSignedCheck(testEvidence
+                  ? `autonomous mode: audit run reported PASS; ${testEvidence.reason}`
                   : 'autonomous mode: audit run reported PASS', runtimeNow);
-              if (releaseTests) signed.releaseTests = releaseTests;
+              if (testEvidence) signed.releaseTests = testEvidence;
               checks = { ...checks, audit: signed };
               cardOps.push(checksSetOp(card.id, checks, runtimeNow, principal));
             }
@@ -12623,6 +12653,7 @@ export function createWorkflowBoardService(opts = {}) {
       stop() {
         if (timer) { clearInterval(timer); timer = null; }
         if (triggerTimer) { clearTimeout(triggerTimer); triggerTimer = null; }
+        releaseTests.stop();
       },
       get active() { return timer !== null; },
     };

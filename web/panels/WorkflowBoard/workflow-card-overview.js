@@ -9,6 +9,7 @@ import { formatTokens, latestRun } from './workflow-card-telemetry.js';
 
 const WAITING_KINDS = {
   capacity: 'state',
+  release_tests: 'state',
   dependency: 'dep-blocked',
   human: 'warning',
   backoff: 'warning',
@@ -18,6 +19,7 @@ const WAITING_KINDS = {
 
 const WAITING_ICONS = {
   capacity: 'hourglass_top',
+  release_tests: 'science',
   dependency: 'lock',
   human: 'person',
   backoff: 'schedule',

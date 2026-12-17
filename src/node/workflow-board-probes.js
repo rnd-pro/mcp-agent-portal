@@ -9,6 +9,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { getSlotLedger } from '../../packages/agent-pool-mcp/src/runner/slot-ledger.js';
+import { OperationLedger } from '../../packages/agent-pool-mcp/src/operations/operation-ledger.js';
 import { EXIT_TIMEOUT } from '../../packages/agent-pool-mcp/src/operations/operation-runner.js';
 import { isCommitForbiddenPath } from './workflow-commit-policy.js';
 
@@ -90,9 +91,15 @@ export function changesetTouchesCode(cwd) {
 // Release test evidence. The audit run's self-reported PASS marker is not the only signal: the project's
 // unit suite runs against the (still uncommitted) work, and its result is recorded for the orchestrator's
 // commit decision. Tests inform and advise; they never block a transition. A project with no unit-test
-// script is "nothing to verify" (available:false). Async + non-blocking (execFile, never execFileSync) so the
-// reconcile awaits the child without freezing the event loop or the ownership heartbeat.
-export async function probeReleaseTests(cwd) {
+// script is "nothing to verify" (available:false). The lease wait has no limit, so a caller on the reconcile
+// path never awaits this directly (workflow-release-tests.js).
+/**
+ * @param {string} cwd
+ * @param {{signal?: AbortSignal, onStart?: (pid: number) => void}} [options] `signal` cancels the queued or
+ *   running suite; `onStart` gets the process that holds the host lease
+ * @returns {Promise<object>}
+ */
+export async function probeReleaseTests(cwd, { signal, onStart } = {}) {
   let dir = textOrNull(cwd);
   if (!dir) return { available: false, reason: 'no working directory to verify' };
   let script;
@@ -136,8 +143,8 @@ export async function probeReleaseTests(cwd) {
   ];
   return await new Promise((resolve) => {
     let done = (result) => { fs.rm(isoDir, { recursive: true, force: true }).catch(() => {}); resolve(result); };
-    execFile(process.execPath, wrapperArgs, {
-      cwd: dir, maxBuffer: 64 * 1024 * 1024,
+    let child = execFile(process.execPath, wrapperArgs, {
+      cwd: dir, maxBuffer: 64 * 1024 * 1024, signal,
     }, async (err, stdout, stderr) => {
       let operation = await readOperationSummary(summaryFile);
       if (operation?.exitReason === 'spawn_error') return done({ available: false, reason: 'npm unavailable', operation });
@@ -182,7 +189,18 @@ export async function probeReleaseTests(cwd) {
         } : null,
       });
     });
+    if (child.pid) onStart?.(child.pid);
   });
+}
+
+/**
+ * The host lease (queued or running) a release test process holds, or null before it asked for one.
+ * @param {number} pid
+ * @returns {object|null}
+ */
+export function readReleaseTestLease(pid) {
+  let { operations } = new OperationLedger().read();
+  return Object.values(operations).find(lease => lease.holder?.pid === pid) ?? null;
 }
 
 /**
