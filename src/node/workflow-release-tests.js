@@ -14,6 +14,7 @@ const SETTLE_GRACE_MS = 50;
  * @property {AbortController} controller
  * @property {object|null} result
  * @property {boolean} taken the tail has read the result
+ * @property {Promise<void>} suiteEnded the suite is over; its revision may still be read
  * @property {Promise<void>} settled
  */
 
@@ -54,16 +55,19 @@ export function createReleaseTests({ stateGraph, run, readLease, now, onResult }
       controller,
       result: null,
       taken: false,
+      suiteEnded: Promise.resolve(),
       settled: Promise.resolve(),
     };
     entries.set(cardId, entry);
+    let suite = (async () => run(cwd, {
+      signal: controller.signal,
+      onStart: (pid) => { entry.pid = pid; },
+    }))();
+    entry.suiteEnded = suite.then(() => {}, () => {});
     let execute = async () => {
       let result;
       try {
-        result = await run(cwd, {
-          signal: controller.signal,
-          onStart: (pid) => { entry.pid = pid; },
-        });
+        result = await suite;
         // A suite may write into its checkout; without this its own files would ask for another run forever.
         if (!controller.signal.aborted) entry.revisions.add(await readRevision());
       } catch (err) {
@@ -79,10 +83,13 @@ export function createReleaseTests({ stateGraph, run, readLease, now, onResult }
     return entry;
   }
 
-  function settledWithinGrace(entry) {
+  // The grace limits the suite only: reading the revision of an ended suite is short, so it is awaited.
+  async function settledWithinGrace(entry) {
     let timer;
-    let grace = new Promise((resolve) => { timer = setTimeout(resolve, SETTLE_GRACE_MS); });
-    return Promise.race([entry.settled, grace]).finally(() => clearTimeout(timer));
+    let grace = new Promise((resolve) => { timer = setTimeout(resolve, SETTLE_GRACE_MS, false); });
+    let ended = await Promise.race([entry.suiteEnded.then(() => true), grace]);
+    clearTimeout(timer);
+    if (ended) await entry.settled;
   }
 
   return {
