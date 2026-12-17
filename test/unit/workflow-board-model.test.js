@@ -3011,12 +3011,13 @@ links:
   // ── Unified escalation channel ──
   // Seed a card with a still-running workflow run whose linked runtime task has gone terminal,
   // carrying the worker's final answer (with an optional typed escalation) on the run's chat.
-  function seedTerminalRun({ card, runId, taskId, text, taskStatus = 'error' }) {
+  function seedTerminalRun({ card, runId, taskId, text, taskStatus = 'error', taskError = null }) {
     let chat = sg.createChat({ name: `wf-${runId}`, adapter: 'pool', agent: 'backend-engineer' }, 'test');
-    sg.appendChatMessage(chat.id, { role: 'agent', text, taskId });
+    if (text) sg.appendChatMessage(chat.id, { role: 'agent', text, taskId });
     let ts = now;
     sg.set(`tasks/${taskId}`, {
       status: taskStatus, chatId: chat.id, startedAt: ts, updatedAt: ts, completedAt: ts, events: [],
+      ...(taskError ? { error: taskError } : {}),
     }, 'test');
     sg.commit([{
       op: 'set',
@@ -3028,6 +3029,45 @@ links:
     }], 'test');
     return chat.id;
   }
+
+  it('keeps the error text of a failed run and gives the attempt back while the environment fails', () => {
+    let { card } = service.createOrUpdateCard({
+      title: 'Run ended on a provider error',
+      columnId: 'in-progress',
+      projectId: 'agent-portal',
+      domain: 'backend',
+      owner: 'backend-engineer',
+      acceptanceCriteria: ['Edit src/iso'],
+      actor: 'test',
+    });
+    seedTerminalRun({
+      card,
+      runId: 'run-env-1',
+      taskId: 'task-env-1',
+      text: null,
+      taskError: 'Sandbox rejected the command',
+    });
+    sg.commit([{
+      op: 'set',
+      path: `workflowCards/${card.id}`,
+      value: {
+        ...sg.get(`workflowCards/${card.id}`),
+        metadata: { ...sg.get(`workflowCards/${card.id}`).metadata, escalation: {
+          schema: 'workflow-escalation-state/v1',
+          lastEscalation: { kind: 'needs_decision', detail: null },
+          attemptCount: 3, firstAt: now - 1000, lastAt: now - 1000, nextAttemptAt: 0, humanEscalated: false,
+          lastRunId: 'run-earlier', history: [{ kind: 'needs_decision', detail: null, runId: 'run-earlier', at: now - 1000 }],
+        } },
+      },
+    }], 'test');
+
+    service.reconcileWorkflowRuntimeTasks({ boardId: DEFAULT_WORKFLOW_BOARD_ID });
+    let stored = service.getCard(card.id).metadata.escalation;
+
+    assert.equal(stored.detail, 'Sandbox rejected the command');
+    assert.equal(stored.attemptCount, 2, 'the attempt the failed run spent is given back');
+    assert.ok(stored.nextAttemptAt > now, 'the retry waits');
+  });
 
   it('stores a typed escalation from a terminal blocked run and emits an escalation event', () => {
     let { card } = service.createOrUpdateCard({

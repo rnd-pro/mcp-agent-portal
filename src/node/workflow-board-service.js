@@ -188,6 +188,7 @@ const DEFAULT_ESCALATION_BACKOFF_MS = 5 * 60 * 1000;
 // the next retry is years out, so the card is effectively frozen while nominally "active". Capping the
 // window keeps an exhausted-but-unterminable card visibly retrying at a bounded cadence.
 const MAX_ESCALATION_BACKOFF_MS = 60 * 60 * 1000;
+const INFRASTRUCTURE_FAILURE_LIMIT = 12;
 // Infrastructure loop limits (not business rework caps): a lost-task resume and a stale-audit restart repeat at
 // most this many times. Audit FAIL rework has no cap of its own; it counts toward the orchestrator return cap
 // (automation.orchestratorReturnCap, workflow-orchestrator-return.js), the one bound that ends in an owner escalation.
@@ -6038,20 +6039,29 @@ export function createWorkflowBoardService(opts = {}) {
     }
     if (existing && existing.lastRunId === run.id) return null; // already recorded this run
 
-    // A spent provider allowance is not a failed attempt of the card: the next re-engagement waits for the provider's
-    // reset time, so the attempts are not used up while no run can succeed.
+    // A run that ended on an error of its environment (the provider's spent allowance, a refused sandbox call, a
+    // thread another process holds) is not a failed attempt of the card: it gives the attempt back, so the cap counts
+    // only turns that ran. Such a retry waits (the provider's reset time for a spent allowance, else a backoff that
+    // doubles with every earlier failure) and is bounded by INFRASTRUCTURE_FAILURE_LIMIT earlier failures, after which
+    // the attempts count again.
     let quota = quotaExhaustion(errorText, currentNow);
+    let earlierFailures = existing?.history?.length ?? 0;
+    let environmentFailure = Boolean(errorText) && earlierFailures < INFRASTRUCTURE_FAILURE_LIMIT;
+    let waitUntil = quota?.retryAt
+      ?? (environmentFailure
+        ? currentNow + Math.min(DEFAULT_ESCALATION_BACKOFF_MS * 2 ** earlierFailures, MAX_ESCALATION_BACKOFF_MS)
+        : null);
     let history = [
       ...(existing?.history ?? []),
       { kind: escalation.kind, detail: escalation.detail, runId: run.id, at: currentNow },
     ];
     let nextState = normalizeWorkflowEscalationState({
       lastEscalation: escalation,
-      // re-engagement owns accrual; never bump here (a quota refusal gives back the attempt that was just spent)
-      attemptCount: Math.max(0, (existing?.attemptCount ?? 0) - (quota ? 1 : 0)),
+      // re-engagement owns accrual; never bump here (an environment failure gives back the attempt just spent)
+      attemptCount: Math.max(0, (existing?.attemptCount ?? 0) - (environmentFailure ? 1 : 0)),
       firstAt: existing?.firstAt ?? currentNow,
       lastAt: currentNow,
-      nextAttemptAt: quota?.retryAt ?? existing?.nextAttemptAt ?? currentNow, // first episode is re-engageable now
+      nextAttemptAt: waitUntil ?? existing?.nextAttemptAt ?? currentNow, // first episode is re-engageable now
       humanEscalated: existing?.humanEscalated ?? false,
       lastRunId: run.id,
       history,
