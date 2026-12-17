@@ -435,6 +435,7 @@ export function buildAgentProcessGraphModel({ chat = null, chats = [], childChat
       resource_group: rootChat.resource_group || null,
       provider: rootChat.provider || null,
       model: rootChat.model || null,
+      reasoningEffort: rootChat.reasoningEffort || null,
     },
   }));
 

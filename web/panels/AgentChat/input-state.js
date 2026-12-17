@@ -18,11 +18,15 @@ export function getAgentChatInputState({
     if (group) {
       let shortModel = group.model ? group.model.split('/').pop() : '';
       modelInfo = shortModel ? `${group.provider} / ${shortModel}` : group.provider;
+      let groupEffort = group.reasoningEffort ?? group.profiles?.[0]?.reasoningEffort;
+      if (modelInfo && groupEffort) modelInfo += ` (${groupEffort})`;
     }
   } else if (chatParams?.model) {
     let shortModel = chatParams.model.split('/').pop();
     let provider = chatParams?.provider || adapter;
     modelInfo = `${provider} / ${shortModel}`;
+    let chatEffort = /** @type {{reasoningEffort?: string}} */ (chatParams).reasoningEffort;
+    if (chatEffort) modelInfo += ` (${chatEffort})`;
   }
 
   let { disabled, placeholderKey } = normalizeChatInputState({

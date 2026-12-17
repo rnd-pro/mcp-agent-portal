@@ -307,10 +307,23 @@ function modelChips(meta, requestedEffort, t) {
       tone: differs ? 'warn' : 'ok',
     });
   }
-  if (requestedEffort) {
-    chips.push({
-      text: t('chip.effort', { effort: requestedEffort }, requestedEffort),
-      title: t('chip.effortTitle', {}, ''),
+  let effective = meta.effectiveEffort ?? null;
+  if (requestedEffort || effective) {
+    if (requestedEffort) {
+      chips.push({
+        text: t('chip.effort', { effort: requestedEffort }, requestedEffort),
+        title: '',
+      });
+    }
+    // The effective effort is the one the runner reported; a runner that reports none says so.
+    let differs = Boolean(requestedEffort && effective && requestedEffort !== effective);
+    chips.push(effective ? {
+      text: t('chip.effortEffective', { effort: effective }, effective),
+      title: differs ? t('chip.effortDiffers', {}, '') : '',
+      tone: differs ? 'warn' : 'ok',
+    } : {
+      text: t('chip.effortNotReported', {}, 'effective effort not reported'),
+      title: t('chip.effortNotReportedTitle', {}, ''),
     });
   }
   if (meta.stopped) {

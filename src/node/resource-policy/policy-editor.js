@@ -305,6 +305,8 @@ export function previewPolicy(context = {}, document = readPolicyDocument()) {
       provider: route.provider,
       model: route.model,
       tier: route.tier,
+      // The standing reasoning effort of the stage: the ceiling of any effort a resource group requests.
+      reasoningEffort: routing.reasoningEffort?.stages?.[stage] ?? routing.reasoningEffort?.default ?? null,
       maxTier: route.ceiling?.maxTier ?? null,
       approvalMode: route.ceiling?.approvalMode ?? null,
       softSeconds: route.limits?.softSeconds ?? null,

@@ -116,10 +116,10 @@ export function stageSimulation(row, host, t) {
     fields: [
       {
         key: 'resource',
-        text: row.model ? t('simulator.modelOn', {
+        text: row.model ? [t('simulator.modelOn', {
           model: row.model,
           provider: row.provider,
-        }) : t('simulator.none'),
+        }), row.reasoningEffort ? t('simulator.effortCeiling', { effort: row.reasoningEffort }) : ''].filter(Boolean).join(', ') : t('simulator.none'),
         variant: row.model ? 'neutral' : 'error',
       },
       {

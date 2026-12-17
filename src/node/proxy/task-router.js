@@ -439,6 +439,12 @@ export class TaskRouter {
     // on an unauthorized model has no stats), and a suspension the run reached (an owner pause).
     let routeCheck = parsedResult?.stats?.routeCheck ?? parsedResult?.routeCheck;
     let suspended = parsedResult?.suspended ?? null;
+    let effortCheck = parsedResult?.effortCheck ?? parsedResult?.stats?.effortCheck ?? null;
+    if (effortCheck?.requested || effortCheck?.effective) {
+      try {
+        sg.merge(`tasks/${taskId}`, { effortCheck });
+      } catch { /* best effort */ }
+    }
     if (routeCheck?.checked || suspended) {
       try {
         sg.merge(`tasks/${taskId}`, {
@@ -458,6 +464,7 @@ export class TaskRouter {
     let effectiveModel = observed?.mainModels?.at?.(-1) ?? observed?.initModel ?? null;
     if (effectiveModel) meta.model = effectiveModel;
     if (routeCheck?.requested) meta.requestedModel = routeCheck.requested;
+    if (effortCheck?.effective) meta.effectiveEffort = effortCheck.effective;
     if (meta.errors) meta.errors = redactText(meta.errors);
     let stopped = markStoppedRun(msgs, taskId, parsedResult);
     if (stopped) meta.stopped = parsedResult.routeViolation.reason ?? 'route_violation';

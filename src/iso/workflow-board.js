@@ -1261,7 +1261,7 @@ export function addWorkflowUsage(total, usage) {
 /** Complexity levels the model routing policy reads (Agent Pool src/runner/model-routing.js). */
 export const WORKFLOW_COMPLEXITY_LEVELS = ['low', 'normal', 'high'];
 
-const WORKFLOW_ROUTING_TEXT_FIELDS = ['provider', 'model', 'tier', 'stage', 'role', 'projectId', 'complexity', 'source', 'reason', 'message', 'kind', 'subagentModel', 'resolvedBy', 'billing'];
+const WORKFLOW_ROUTING_TEXT_FIELDS = ['provider', 'model', 'tier', 'stage', 'role', 'projectId', 'complexity', 'source', 'reason', 'message', 'kind', 'subagentModel', 'resolvedBy', 'billing', 'reasoningEffort', 'requestedReasoningEffort', 'reasoningEffortSource'];
 const WORKFLOW_ROUTING_SOURCE_FIELDS = ['provider', 'model', 'tier', 'maxTier', 'approvalMode', 'limits'];
 
 /**
@@ -1971,6 +1971,9 @@ export function normalizeWorkflowRunInput(input = {}, opts = {}) {
     // The models the run used against its route (Agent Pool's observed-model check): requested and
     // actual models, deviations, unauthorized models and the action taken; null before it reports.
     routeCheck: normalizeRunRouteCheck(input.routeCheck),
+    // The reasoning effort the run asked for against the one its runner reported; the effective value is
+    // null where the runner cannot report it (never the requested value).
+    effortCheck: normalizeRunEffortCheck(input.effortCheck),
     // An owner pause of the running stage: when the suspension was asked for and when the run reached
     // its safe checkpoint (the session to resume); null for a run that was never paused while live.
     suspension: normalizeRunSuspension(input.suspension),
@@ -1997,6 +2000,18 @@ function normalizeRunRouteCheck(value) {
     deviations: textArray(value.deviations),
     unauthorized: textArray(value.unauthorized),
     action: textOrNull(value.action),
+  };
+}
+
+function normalizeRunEffortCheck(value) {
+  if (!value || typeof value !== 'object') return null;
+  let requested = textOrNull(value.requested);
+  let effective = textOrNull(value.effective);
+  if (!requested && !effective) return null;
+  return {
+    requested,
+    effective,
+    mismatch: Boolean(requested && effective && requested !== effective),
   };
 }
 

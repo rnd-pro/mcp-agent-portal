@@ -161,6 +161,7 @@ describe('chat event view', () => {
       'модель sonnet|info',
       'запрошено opus|warn',
       'усилие high (запрошено)|',
+      'фактическое усилие не сообщено|',
     ]);
 
     let { items } = buildChatMessageItems(described, {

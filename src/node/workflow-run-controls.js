@@ -21,6 +21,16 @@ export function runtimeRouteCheck(run, runtimeTasks) {
 }
 
 /**
+ * The effort check of the run's latest task that reported one, or null.
+ * @param {object} run
+ * @param {Map<string, object>} runtimeTasks
+ * @returns {object|null}
+ */
+export function runtimeEffortCheck(run, runtimeTasks) {
+  return runTasks(run, runtimeTasks).map(item => item.task.effortCheck).filter(check => check?.requested || check?.effective).at(-1) ?? null;
+}
+
+/**
  * The route check that stopped the run on an unauthorized model, or null.
  * @param {object} run
  * @param {Map<string, object>} runtimeTasks

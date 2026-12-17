@@ -114,7 +114,7 @@ import { readProviderAvailability } from '../../packages/agent-pool-mcp/src/runn
 import { resolveRoute } from './resource-policy/resolve-route.js';
 import { workingContentRevision, workingRevision } from './project-graph/technical-context.js';
 import { pinReadOnlyCheckout, readOnlyStageRun, settleReadOnlyChecks } from './workflow-read-only-check.js';
-import { routeStopDetail, runtimeRouteCheck, runtimeRouteStop, runtimeSuspension } from './workflow-run-controls.js';
+import { routeStopDetail, runtimeEffortCheck, runtimeRouteCheck, runtimeRouteStop, runtimeSuspension } from './workflow-run-controls.js';
 import {
   RUN_LOST_REASON_EXITED,
   RUN_LOST_REASON_QUIET,
@@ -8028,6 +8028,7 @@ export function createWorkflowBoardService(opts = {}) {
             ...readOnlyResult,
           } : run.readOnlyCheck,
           routeCheck: runtimeRouteCheck(run, runtimeTasks) ?? run.routeCheck,
+          effortCheck: runtimeEffortCheck(run, runtimeTasks) ?? run.effortCheck,
         }, {
           id: run.id,
           now: currentNow,

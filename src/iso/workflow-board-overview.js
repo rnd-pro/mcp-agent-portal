@@ -89,6 +89,25 @@ export function summarizeCardUsage(runs = []) {
 }
 
 /**
+ * The reasoning effort of a run: the requested value (the route's, from the group role binding or the task) and
+ * the effective value its runner reported, which is null where the runner cannot report it. A mismatch is
+ * only claimed when both are known.
+ * @param {object|null|undefined} run
+ * @returns {{requested: string|null, effective: string|null, source: string|null, mismatch: boolean}}
+ */
+export function runReasoningEffort(run) {
+  let routing = run?.routing ?? {};
+  let requested = textOrNull(routing.requestedReasoningEffort) ?? textOrNull(routing.reasoningEffort) ?? textOrNull(run?.effortCheck?.requested);
+  let effective = textOrNull(run?.effortCheck?.effective);
+  return {
+    requested,
+    effective,
+    source: textOrNull(routing.reasoningEffortSource),
+    mismatch: Boolean(requested && effective && requested !== effective),
+  };
+}
+
+/**
  * The routing decision of the card's newest run that was routed to a model (provider, model, tier,
  * source, reason, the stage role, the forced sub-agent model), or null. Refused routes are refusals,
  * not the card's route.
@@ -100,6 +119,7 @@ export function latestCardRouting(runs = []) {
   if (!run) return null;
   return {
     ...run.routing,
+    effort: runReasoningEffort(run),
     runId: run.id ?? null,
     role: textOrNull(run.routing.role) ?? textOrNull(run.leaseOwner),
     at: runRecency(run) || null,
