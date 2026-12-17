@@ -125,6 +125,19 @@ describe('workflow board: no automatic card move', () => {
     assert.equal(card().columnId, 'ready');
   });
 
+  it('retains the named wait without generating a fresh run', async () => {
+    await executed();
+    await wake();
+    let key = harness.runOf('task').projectOrchestrator;
+    await harness.finish('task', 'WAIT_FOR: child-1 | Awaiting audit evidence\nWORKFLOW_RESULT: completed');
+    await wake();
+    assert.deepEqual(stages(), ['orchestrate', 'execute', 'orchestrate']);
+    let inbox = harness.service.orchestration.inboxes.state(key);
+    assert.equal(inbox.reason, 'Awaiting audit evidence');
+    assert.deepEqual(inbox.waitingFor, ['child-1']);
+    assert.ok(!card().metadata.awaitingHuman);
+  });
+
   it('delivers the return once and allows a concrete correction', async () => {
     await executed();
     await wake();

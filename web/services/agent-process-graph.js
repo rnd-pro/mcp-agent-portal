@@ -894,7 +894,7 @@ export function buildAgentProcessGraphModel({ chat = null, chats = [], childChat
 }
 
 export function buildAgentProcessCanvasGraphModel(input = {}) {
-  return graphModelToCanvasGraphModel(buildAgentProcessGraphModel(input), { view: 'canvas' });
+  return graphModelToCanvasGraphModel(input.version === 'graph-model-v1' ? input : buildAgentProcessGraphModel(input), { view: 'canvas' });
 }
 
 export function summarizeAgentProcessGraphModel(model = {}) {
@@ -910,5 +910,80 @@ export function summarizeAgentProcessGraphModel(model = {}) {
     edges: edges.length,
     counts,
     metadata: asObject(model.metadata),
+  };
+}
+
+/**
+ * @param {object} history
+ * @param {object} frame
+ * @param {{level: string, live: boolean, from: number}} options
+ * @returns {object}
+ */
+export function buildHistoryGraph(history, frame, { level, live, from }) {
+  let nodes = new Map();
+  let edges = [];
+  let details = ['task', 'archive'].includes(level);
+  let toolCount = 0;
+  let node = (id, label, type, status, params = {}) => {
+    let color = ['error', 'failed', 'blocked'].includes(status) ? NODE_COLORS.error
+      : status === 'running' ? NODE_COLORS.agent : NODE_COLORS[type] ?? NODE_COLORS.task;
+    nodes.set(id, makeNode({ id, label: compactLabel(label, id), type, kind: 'agent.process.' + type,
+      color, state: { status }, params }));
+  };
+  let link = (source, target, label) => {
+    if (nodes.has(source) && nodes.has(target)) edges.push(makeEdge({ from: source, to: target, kind: 'agent.process.' + label, label }));
+  };
+  let groups = new Map();
+  for (let run of frame.runs) {
+    if (!groups.has(run.cardId)) groups.set(run.cardId, []);
+    groups.get(run.cardId).push(run);
+  }
+  let operation = (event, parent) => {
+    let id = 'event:' + event.chatId + ':' + event.messageIndex;
+    if (event.type === 'tool') toolCount++;
+    node(id, event.name, event.type === 'tool' ? 'tool' : 'hint', event.status, event);
+    link(parent, id, event.type);
+  };
+  for (let card of history.cards) {
+    if (card.createdAt > frame.at) continue;
+    let project = 'project:' + (card.projectId ?? 'global');
+    let records = (groups.get(card.id) ?? []).sort((a, b) => a.start - b.start);
+    let current = records.at(-1);
+    let held = live && (card.blocked || card.needsOwner || card.waiting);
+    if (!details && !nodes.has(project)) node(project, card.projectId ?? 'Global', 'goal', 'idle');
+    if (live && level === 'project' && card.closed) continue;
+    if (!details && !current && !held && (card.updatedAt < from || !live)) continue;
+    let status = current?.status ?? 'unknown';
+    if (held) status = card.blocked ? 'blocked' : card.needsOwner ? 'needs_decision' : 'waiting';
+    node(card.id, card.title, 'goal', status, {
+      cardId: card.id, chatId: current?.chatId, waitingReason: held ? card.waiting?.reason : null,
+      waitingMs: held && card.waiting ? frame.at - card.waiting.since : null,
+    });
+    if (!details) link(project, card.id, 'task');
+    let visible = details ? records : [...new Map(records.map(run => [run.role ?? run.stage, run])).values()];
+    for (let run of visible) {
+      let tools = run.events.filter(event => event.type === 'tool');
+      let label = [run.role ?? run.stage, run.status].filter(Boolean).join(' · ');
+      let params = {
+        chatId: run.chatId, cardId: card.id, runId: run.id, role: run.role, messageIndex: run.messageIndex,
+        model: run.model, reasoningEffort: run.effort, toolCount: tools.length,
+        totalElapsedMs: Math.max(0, (run.end ?? frame.at) - run.start), latestTool: tools.at(-1)?.name,
+        tokens: run.usage ? { ...run.usage, cached: run.usage.cacheRead } : null,
+      };
+      node(run.id, label, 'agent', run.status, params);
+      link(card.id, run.id, run.stage ?? 'run');
+      if (details) for (let event of run.events) operation(event, run.id);
+    }
+    if (details) for (let event of frame.events) operation(event, card.id);
+  }
+  for (let card of history.cards) {
+    if (card.parentCardId) link(card.parentCardId, card.id, 'child');
+    if (live) for (let dependency of card.dependsOn) link(dependency, card.id, 'dependency');
+  }
+  return {
+    version: 'graph-model-v1', nodes: [...nodes.values()], edges,
+    metadata: { kind: 'agent-process-graph', rootNodeId: nodes.keys().next().value,
+      toolCount, childChatCount: new Set(frame.runs.map(run => run.chatId).filter(Boolean)).size },
+    views: { canvas: { kind: 'canvas-graph', roots: [...nodes.keys()] } },
   };
 }

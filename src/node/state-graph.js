@@ -1024,6 +1024,11 @@ export class StateGraph extends EventEmitter {
       name: chat.name ?? fallback.name ?? 'Untitled',
       projectId: metadataValue(chat.projectId, fallback.projectId),
       parentChatId: metadataValue(chat.parentChatId, fallback.parentChatId),
+      workItemKey: chat.workItemKey ?? fallback.workItemKey ?? null,
+      archivedAt: fallback.archivedAt ?? null,
+      archiveReason: fallback.archiveReason ?? null,
+      consultationScope: fallback.consultationScope ?? null,
+      consultationGrant: fallback.consultationGrant ?? null,
       adapter: metadataValue(chat.adapter, fallback.adapter, 'pool'),
       agent: chat.agent || chat.agent_slug || fallback.agent || null,
       provider: metadataValue(chat.provider, fallback.provider),
@@ -1310,6 +1315,7 @@ export class StateGraph extends EventEmitter {
       }
     }
     let messages = Array.isArray(chat.messages) ? chat.messages : [];
+    if (opts.select) messages = opts.select(messages);
     let total = messages.length;
     let rawLimit = Number(opts.limit);
     let limit = Number.isFinite(rawLimit) && rawLimit > 0

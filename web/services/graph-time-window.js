@@ -68,19 +68,44 @@ export function fadeOpacity(chat, window, now = Date.now()) {
 }
 
 /**
- * Replay: the chats as they stood at a past moment. A chat created later is not there yet; one whose last
- * activity is later than the moment is shown as it was then (running), without its later result.
  * @param {object[]} chats
- * @param {number} at timestamp
- * @param {string|null} [rootId]
+ * @param {number} at
  * @returns {object[]}
  */
-export function filterChatsAsOf(chats, at, rootId = null) {
-  return (chats || [])
-    .filter(chat => chat.id === rootId || (chat.createdAt || 0) <= at)
-    .map(chat => (chat.updatedAt || 0) > at && chat.id !== rootId
-      ? { ...chat, lastTaskStatus: 'running', pendingTaskId: chat.pendingTaskId || 'replay' }
-      : chat);
+export function filterChatsAsOf(chats, at) {
+  return chats.filter(chat => chat.createdAt <= at).map(chat => {
+    let messages = (chat.messages ?? []).filter(message => message.ts <= at).map(message =>
+      message.resultTs > at ? { role: message.role, name: message.name, ts: message.ts, status: 'running' } : message);
+    let finished = chat.updatedAt <= at;
+    return {
+      id: chat.id, parentChatId: chat.parentChatId, agent: chat.agent, createdAt: chat.createdAt,
+      messages, lastTaskStatus: finished ? chat.lastTaskStatus : 'unknown',
+      updatedAt: messages.at(-1)?.ts ?? chat.createdAt,
+    };
+  });
+}
+
+/**
+ * @param {object} history
+ * @param {{at?: number, from?: number, live?: boolean}} options
+ * @returns {object}
+ */
+export function processFrame(history, { at = history.at, from = 0, live = false } = {}) {
+  let eventsAt = events => events.filter(event => event.ts <= at && (event.end ?? event.ts) >= from)
+    .map(event => event.end > at ? { ...event, status: 'running', end: null } : event);
+  let runs = [];
+  for (let row of history.runs) {
+    if (row.start > at) continue;
+    let ended = row.end && row.end <= at;
+    if (ended && row.end < from && !(live && ['error', 'failed'].includes(row.status))) continue;
+    let status = ended || (!row.end && (live || row.recordedAt <= at)) ? row.status : row.end ? 'running' : 'unknown';
+    let events = eventsAt(row.events);
+    runs.push({
+      ...row, events, status, end: ended ? row.end : null,
+      usage: ended ? row.usage : null, messageIndex: events[0]?.messageIndex ?? (ended ? row.messageIndex : null),
+    });
+  }
+  return { runs, events: eventsAt(history.events), at };
 }
 
 /** Start and end of the history of a set of chats, for the replay slider. */

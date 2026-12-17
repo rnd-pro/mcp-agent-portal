@@ -12,29 +12,32 @@ import { chatOfTask, stateGraphOf } from '../chat-events/task-chat.js';
 import { CONSULTATION_MODES, CONSULTATION_RESOURCES } from '../../../packages/agent-pool-mcp/src/runner/consultation-modes.js';
 import { runCeilingSeconds } from '../../../packages/agent-pool-mcp/src/runner/config.js';
 
-// One consultant chat per initiating task: repeated consultations of the same task continue it, a new task
-// gets a fresh one. Its journal keeps the full exchange; the initiator's chat only gets the answer event.
-async function consultantChatFor(proxyManager, parentTaskId, projectId) {
+import { taskHistory } from '../orchestration/task-history.js';
+
+const activeConsultations = new Set();
+
+async function consultantChatFor(proxyManager, parentTaskId, projectId, route, args) {
   if (!parentTaskId) return null;
-  try {
-    let sg = await stateGraphOf(proxyManager?.stateGraph);
-    let parentChatId = chatOfTask(proxyManager, sg, parentTaskId);
-    if (!parentChatId) return null;
-    let workItemKey = `consult:${parentTaskId}`;
-    let existing = sg.listChats().find(chat => chat.parentChatId === parentChatId && chat.workItemKey === workItemKey);
-    if (existing) return { sg, chatId: existing.id, sessionId: sg.getChat(existing.id)?.sessionId ?? null };
-    let created = sg.createChat({
-      name: 'Consultant',
-      agent: 'consultant',
-      parentChatId,
-      workItemKey,
-      projectId: projectId ?? sg.getChat(parentChatId)?.projectId ?? null,
-    }, 'consultation');
-    return { sg, chatId: created.id, sessionId: null };
-  } catch (error) {
-    console.warn(`[consultation] no consultant chat: ${error.message}`);
-    return null;
-  }
+  let sg = await stateGraphOf(proxyManager?.stateGraph ?? proxyManager?.workflowBoardService?.orchestration?.stateGraph);
+  let run = typeof sg.get === 'function' ? taskHistory(sg).byTask.get(parentTaskId) : null;
+  let parentChatId = chatOfTask(proxyManager, sg, parentTaskId) ?? run?.sessionChatId ?? run?.chatId;
+  if (!parentChatId) return null;
+  let parent = sg.getChat(parentChatId);
+  let workItemKey = run?.cardId ?? parent?.workItemKey ?? parentTaskId;
+  let scope = JSON.stringify([parent?.projectId ?? projectId, route.provider, route.model, args.mode ?? 'advisory',
+    [...(Array.isArray(args.resources) ? args.resources : [])].sort(), args.cwd ?? run?.workingDir]);
+  let existing = sg.listChats().find(chat => chat.agent === 'consultant' && chat.workItemKey === workItemKey
+    && chat.consultationScope === scope && !chat.archivedAt);
+  if (existing) return { sg, chatId: existing.id, sessionId: sg.getChat(existing.id)?.sessionId ?? null, grant: existing.consultationGrant };
+  let created = sg.createChat({
+    name: 'Consultant',
+    agent: 'consultant',
+    parentChatId,
+    workItemKey,
+    projectId: projectId ?? parent?.projectId ?? null,
+  }, 'consultation');
+  sg.merge(`chats/${created.id}`, { consultationScope: scope }, 'consultation');
+  return { sg, chatId: created.id, sessionId: null };
 }
 
 const ANSWER_MARGIN_SECONDS = 90;
@@ -147,37 +150,53 @@ export async function handleConsultationTool(proxyManager, toolName, args = {}, 
     projectId,
   });
   if (route.refused) return refused(route.message, { routing: route });
-  let consultant = await consultantChatFor(proxyManager, parentTaskId, projectId);
-  let ceilingSeconds = runCeilingSeconds(route.limits?.hardSeconds ?? 0);
-  let answer = await proxyManager.requestFromChild('agent-pool', 'tools/call', {
-    name: 'consult_peer',
-    arguments: {
-      context: args.context,
-      proposal: args.proposal,
-      ...(args.previous_rounds ? { previous_rounds: args.previous_rounds } : {}),
-      ...(args.cwd ? { cwd: args.cwd } : {}),
-      ...(args.timeout ? { timeout: args.timeout } : {}),
-      ...(args.mode ? { mode: args.mode } : {}),
-      ...(Array.isArray(args.resources) ? { resources: args.resources } : {}),
-      ...(args.acceptance ? { acceptance: args.acceptance } : {}),
-      ...(args.artifacts ? { artifacts: args.artifacts } : {}),
-      route,
-      ...(consultant?.sessionId ? { session_id: consultant.sessionId } : {}),
-      ...(parentTaskId ? { parent_task_id: parentTaskId } : {}),
-      ...(projectId ? { project_id: projectId } : {}),
-      wait: true,
-    },
-  }, (ceilingSeconds + ANSWER_MARGIN_SECONDS + CAPACITY_WAIT_SECONDS) * 1000);
-  await record(answer, {
-    proxyManager,
-    parentTaskId,
-    agent: context.verifiedSlug ?? null,
-  }).catch(error => console.warn(`[consultation] the answer was not recorded in the chat: ${error.message}`));
-  if (consultant) {
-    let returned = answer?.structuredContent?.sessionId ?? null;
-    if (returned && returned !== consultant.sessionId) consultant.sg.updateChatSession?.(consultant.chatId, returned);
-    await record(answer, { proxyManager, parentTaskId, agent: 'consultant', chatId: consultant.chatId })
-      .catch(error => console.warn(`[consultation] the answer was not recorded in the consultant chat: ${error.message}`));
+  let consultant = await consultantChatFor(proxyManager, parentTaskId, projectId, route, args);
+  if (consultant && activeConsultations.has(consultant.chatId)) return refused('Consultant is already reviewing this task.');
+  if (consultant) activeConsultations.add(consultant.chatId);
+  try {
+    let ceilingSeconds = runCeilingSeconds(route.limits?.hardSeconds ?? 0);
+    let answer = await proxyManager.requestFromChild('agent-pool', 'tools/call', {
+      name: 'consult_peer',
+      arguments: {
+        context: args.context,
+        proposal: args.proposal,
+        ...(args.previous_rounds ? { previous_rounds: args.previous_rounds } : {}),
+        ...(args.cwd ? { cwd: args.cwd } : {}),
+        ...(args.timeout ? { timeout: args.timeout } : {}),
+        ...(args.mode ? { mode: args.mode } : {}),
+        ...(Array.isArray(args.resources) ? { resources: args.resources } : {}),
+        ...(args.acceptance ? { acceptance: args.acceptance } : {}),
+        ...(args.artifacts ? { artifacts: args.artifacts } : {}),
+        route,
+        ...(consultant?.sessionId ? { session_id: consultant.sessionId, consultation_grant: consultant.grant } : {}),
+        ...(parentTaskId ? { parent_task_id: parentTaskId } : {}),
+        ...(projectId ? { project_id: projectId } : {}),
+        wait: true,
+      },
+    }, (ceilingSeconds + ANSWER_MARGIN_SECONDS + CAPACITY_WAIT_SECONDS) * 1000);
+    await record(answer, {
+      proxyManager,
+      parentTaskId,
+      agent: context.verifiedSlug ?? null,
+    }).catch(error => console.warn(`[consultation] the answer was not recorded in the chat: ${error.message}`));
+    if (consultant && answer?.structuredContent?.parentTaskId === parentTaskId && !answer.structuredContent.refused) {
+      let result = answer?.structuredContent;
+      let returned = result?.sessionId ?? null;
+      if (returned && result.consultationGrant) consultant.sg.merge('chats/' + consultant.chatId, { consultationGrant: result.consultationGrant }, 'consultation');
+      let known = consultant.sg.getChat(consultant.chatId)?.messages?.some(message =>
+        message.role === 'agent' && message.taskId === result.taskId);
+      if (result.taskId && !known && result.status === 'done') {
+        consultant.sg.appendChatMessage(consultant.chatId, { role: 'user', text: args.proposal, taskId: result.taskId });
+        consultant.sg.appendChatMessage(consultant.chatId, { role: 'agent', text: result.response, taskId: result.taskId });
+      }
+      if (returned && returned !== consultant.sessionId) consultant.sg.updateChatSession?.(consultant.chatId, returned);
+      await record(answer, { proxyManager, parentTaskId, agent: 'consultant', chatId: consultant.chatId })
+        .catch(error => console.warn(`[consultation] the answer was not recorded in the consultant chat: ${error.message}`));
+    }
+    if (answer?.structuredContent?.consultationGrant) delete answer.structuredContent.consultationGrant;
+    if (answer?.structuredContent?.sessionId) delete answer.structuredContent.sessionId;
+    return answer;
+  } finally {
+    if (consultant) activeConsultations.delete(consultant.chatId);
   }
-  return answer;
 }

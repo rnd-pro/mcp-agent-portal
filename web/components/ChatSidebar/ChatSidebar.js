@@ -3,7 +3,7 @@ import { getRoute, parseQuery, updateParams } from 'symbiote-ui/layout';
 import { state as dashState, events as dashEvents, emit as dashEmit } from '../../dashboard-state.js';
 import { stateSync } from '../../state-sync.js';
 import { persistUiValue, readUiValue } from '../../common/ui-state.js';
-import { buildChatNavTree } from './chat-tree.js';
+import { buildChatNavTree, mergeSyncedChats } from './chat-tree.js';
 import { deleteChatAfterConfirm } from './chat-delete.js';
 import { tPortal } from '../../common/localization.js';
 import '../../common/chat-control-locales.js';
@@ -79,9 +79,13 @@ export class ChatSidebar extends ChatSidebarShell {
       }
     });
 
+    this._unsubInbox = stateSync.on('orchestratorInboxes', () => {
+      clearTimeout(this._inboxRefresh);
+      this._inboxRefresh = setTimeout(() => this._fetchChats(), 120);
+    });
     this._unsubChats = stateSync.on('chats', (chatsObj) => {
       if (!chatsObj) return;
-      dashState.chats = this._mergeSyncedChats(chatsObj);
+      dashState.chats = mergeSyncedChats(dashState.chats, chatsObj);
       this._ensureRouteActiveChat();
       this._renderNavItems();
     });
@@ -91,6 +95,8 @@ export class ChatSidebar extends ChatSidebarShell {
   destroyCallback() {
     super.destroyCallback();
     this._teardown.abort();
+    clearTimeout(this._inboxRefresh);
+    this._unsubInbox?.();
     this._unsubChats?.();
     this._unsubUi?.();
   }
@@ -129,7 +135,8 @@ export class ChatSidebar extends ChatSidebarShell {
     try {
       let res = await fetch('/api/chats');
       let data = await res.json();
-      dashState.chats = data.chats || [];
+      let rows = data.chats ?? [];
+      dashState.chats = mergeSyncedChats(dashState.chats, Object.fromEntries(rows.map(row => [row.id, row])));
       this._ensureRouteActiveChat();
       this._renderNavItems();
     } catch (err) {
@@ -140,18 +147,6 @@ export class ChatSidebar extends ChatSidebarShell {
   async _deleteChat(chatId) {
     let chat = (dashState.chats || []).find((item) => item.id === chatId);
     if (await deleteChatAfterConfirm({ id: chatId, name: chat?.name })) this._fetchChats();
-  }
-
-  _mergeSyncedChats(chatsObj) {
-    let incoming = new Map(Object.entries(chatsObj).map(([id, chat]) => [id, { id, ...chat }]));
-    let existing = [];
-    for (let chat of dashState.chats || []) {
-      if (!incoming.has(chat.id)) continue;
-      existing.push(incoming.get(chat.id));
-      incoming.delete(chat.id);
-    }
-    let added = [...incoming.values()].sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
-    return [...existing, ...added];
   }
 
   _ensureRouteActiveChat() {
@@ -183,7 +178,7 @@ export class ChatSidebar extends ChatSidebarShell {
   }
 
   _handleGroupToggle(id, expanded) {
-    if (!id?.startsWith('project-group:')) return;
+    if (!/^(project|task|archive)-group:/.test(id)) return;
     this._expandedGroupIds ??= new Set();
     if (expanded) {
       this._expandedGroupIds.add(id);

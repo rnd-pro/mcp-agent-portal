@@ -2142,8 +2142,19 @@ export class AgentChat extends Symbiote {
       });
     }
     controls.push(chatEventFilterControl(this._chatEventFilterValue()));
-    if (this._isOrchestratorChat()) controls.push(orchestratorViewControl(this._orchestratorView(), this._orchestratorTasks()));
+    if (this._isOrchestratorChat() || this._isMainChat()) controls.push(this._viewControl(this._orchestratorView()));
     return controls;
+  }
+
+  _isMainChat() {
+    let id = this._loadedChatId || dashState.activeChatId;
+    return Boolean(dashState.chats?.find(chat => chat.id === id)?.isMain);
+  }
+
+  _viewControl(value) {
+    let control = orchestratorViewControl(value, this._orchestratorTasks());
+    if (this._isMainChat()) control.options = [{ value: 'main', label: 'Decisions and handoffs' }, { value: 'chronology', label: 'Full history' }];
+    return control;
   }
 
   _isOrchestratorChat() {
@@ -2154,6 +2165,8 @@ export class AgentChat extends Symbiote {
   // The tasks of this orchestrator: one per card its participants work on.
   _orchestratorTasks() {
     let chatId = this._loadedChatId || dashState.activeChatId;
+    let indexed = (dashState.chats || []).find(item => item.id === chatId)?.workflowTasks;
+    if (indexed?.length) return indexed;
     let tasks = new Map();
     for (let chat of dashState.chats || []) {
       if (chat.parentChatId !== chatId || !chat.workItemKey || chat.archivedAt) continue;
@@ -2164,7 +2177,7 @@ export class AgentChat extends Symbiote {
 
   _orchestratorView() {
     let chatId = this._loadedChatId || dashState.activeChatId;
-    return this._orchestratorViews?.get(chatId) ?? 'active';
+    return this._orchestratorViews?.get(chatId) ?? (this._isMainChat() ? 'main' : 'active');
   }
 
   _setOrchestratorView(value) {
@@ -2172,8 +2185,32 @@ export class AgentChat extends Symbiote {
     if (!chatId) return;
     (this._orchestratorViews ??= new Map()).set(chatId, value);
     this.$.composerFooterControls = (this.$.composerFooterControls || [])
-      .map(control => (control.id === 'orchestratorView' ? orchestratorViewControl(value, this._orchestratorTasks()) : control));
-    this._renderMessages();
+      .map(control => (control.id === 'orchestratorView' ? this._viewControl(value) : control));
+    this._renderStageHistory();
+    this._chatRequests.windowReplaced();
+    this._pullVisibleMessageWindow(chatId).catch(error => console.error('[AgentChat] view load failed', error));
+  }
+
+  _renderStageHistory() {
+    let container = this.ref.stageHistory;
+    if (!container) return;
+    let view = this._orchestratorView();
+    let task = view.startsWith('task:') && this._orchestratorTasks().find(item => item.id === view.slice(5));
+    let stages = task?.stages ?? [];
+    container.hidden = !stages.length;
+    let selected = new Set([...container.querySelectorAll('details[open]')].map(item => item.dataset.run));
+    container.replaceChildren(...stages.map((run, index) => {
+      let detail = document.createElement('details');
+      detail.dataset.run = run.runId;
+      detail.open = selected.has(run.runId) || index === stages.length - 1;
+      let summary = document.createElement('summary');
+      summary.textContent = [index + 1, run.stage, run.status].filter(Boolean).join(' · ');
+      let link = document.createElement('a');
+      link.textContent = run.role || run.chatId;
+      link.href = '#agent-chat?' + new URLSearchParams({ chat: run.chatId, project: dashState.activeProjectId || '' });
+      detail.append(summary, link);
+      return detail;
+    }));
   }
 
   _orchestratorViewFilter() {
@@ -2183,7 +2220,7 @@ export class AgentChat extends Symbiote {
     return orchestratorViewPredicate({
       view: taskId ? 'task' : value,
       taskId,
-      activeTaskIds: this._orchestratorTasks().map(task => task.id),
+      activeTaskIds: this._orchestratorTasks().filter(task => !task.archived).map(task => task.id),
     });
   }
 
@@ -2405,6 +2442,7 @@ export class AgentChat extends Symbiote {
    */
   _fetchMessagePage(chatId, opts = {}, { signal } = {}) {
     return fetchMessagePage(chatId, {
+      ...(this._isOrchestratorChat() || this._isMainChat() ? { selection: this._orchestratorView() } : {}),
       limit: CHAT_MESSAGE_PAGE_LIMIT,
       ...opts,
     }, { signal });
@@ -2957,6 +2995,7 @@ export class AgentChat extends Symbiote {
 
   async _loadChat(chatId) {
     this._loadedChatId = chatId;
+    this._renderStageHistory();
     let view = this._chatRequests.open(chatId, this._chatProjectScope());
     // Only a reload of the chat on screen keeps its messages; another chat's messages go before its own load.
     let refresh = Boolean(chatId) && chatId === this._shownChatId;

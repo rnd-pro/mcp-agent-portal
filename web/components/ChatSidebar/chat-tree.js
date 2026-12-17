@@ -5,6 +5,7 @@ function getCleanName(name) {
 }
 
 function getStatusMeta(chat) {
+  if (chat.agentState === 'paused') return { statusKind: 'paused', statusIcon: 'pause', statusTitle: 'Paused' };
   if (chat.agentState === 'needs_decision') {
     return { statusKind: 'decision', statusIcon: 'help', statusTitle: chat.agentStateReason || 'Needs decision' };
   }
@@ -64,7 +65,7 @@ const RECENT_WINDOW_MS = 24 * 60 * 60_000;
 
 // Archived chats leave the live tree: within 24 hours of archiving they are listed under Recent, later
 // under Archive. Archiving hides a chat; its history stays available.
-function archiveGroup(id, name, icon, chats, activeChatId) {
+function archiveGroup(id, name, icon, chats, activeChatId, expandedGroupIds) {
   return {
     id: `archive-group:${id}`,
     cleanName: name,
@@ -74,7 +75,7 @@ function archiveGroup(id, name, icon, chats, activeChatId) {
     adapter: '',
     metaLabel: String(chats.length),
     isGroup: true,
-    isExpanded: chats.some((chat) => chat.id === activeChatId),
+    isExpanded: expandedGroupIds.has(`archive-group:${id}`) || chats.some((chat) => chat.id === activeChatId),
     isActive: false,
     subChats: chats.map((chat) => toChatTreeItem(chat, [], activeChatId, 'subdirectory_arrow_right')),
   };
@@ -90,7 +91,8 @@ export function buildChatNavTree({
   now = Date.now(),
 } = {}) {
   let archivedChats = chats.filter((chat) => chat.archivedAt);
-  let liveChats = chats.filter((chat) => !chat.archivedAt);
+  let main = chats.find(chat => chat.isMain && !chat.archivedAt);
+  let liveChats = chats.filter((chat) => !chat.archivedAt && !chat.isMain);
   let scopedChats = projectId
     ? liveChats.filter((chat) => chat.projectId === projectId)
     : [...liveChats];
@@ -99,6 +101,7 @@ export function buildChatNavTree({
   let rootChats = [];
 
   for (let chat of scopedChats) {
+    if (chat.workItemKey && chat.parentChatId && !chatIds.has(chat.parentChatId)) continue;
     if (chat.parentChatId && chatIds.has(chat.parentChatId)) {
       if (!childMap.has(chat.parentChatId)) childMap.set(chat.parentChatId, []);
       childMap.get(chat.parentChatId).push(chat);
@@ -115,12 +118,12 @@ export function buildChatNavTree({
     let children = [];
     let tasks = new Map();
     for (let child of built) {
-      if (!child.workItemKey) {
+      if (!child.workItemKey || child.workItemKey === chat.workItemKey) {
         children.push(child);
         continue;
       }
       if (!tasks.has(child.workItemKey)) {
-        let title = getCleanName(child.name).replace(/^Workflow:\s*/, '') || child.workItemKey;
+        let title = child.taskTitle || getCleanName(child.name).replace(/^Workflow:\s*/, '') || child.workItemKey;
         let group = {
           id: `task-group:${chat.id}:${child.workItemKey}`,
           cleanName: title,
@@ -140,7 +143,7 @@ export function buildChatNavTree({
       tasks.get(child.workItemKey).subChats.push(child);
     }
     for (let group of tasks.values()) {
-      group.isExpanded = group.subChats.some((child) => hasActiveOrPending(child, activeChatId));
+      group.isExpanded = expandedGroupIds.has(group.id) || group.subChats.some((child) => hasActiveOrPending(child, activeChatId));
     }
     return toChatTreeItem(chat, children, activeChatId, defaultIcon);
   };
@@ -178,10 +181,28 @@ export function buildChatNavTree({
     });
   }
 
+  if (main) processedChats.unshift(toChatTreeItem(main, [], activeChatId, 'hub'));
   let scopedArchived = projectId ? archivedChats.filter((chat) => chat.projectId === projectId) : archivedChats;
   let recent = scopedArchived.filter((chat) => now - chat.archivedAt < RECENT_WINDOW_MS);
   let older = scopedArchived.filter((chat) => now - chat.archivedAt >= RECENT_WINDOW_MS);
-  if (recent.length) processedChats.push(archiveGroup('recent', tPortal('text.recent'), 'history', recent, activeChatId));
-  if (older.length) processedChats.push(archiveGroup('archive', tPortal('text.archive'), 'inventory_2', older, activeChatId));
+  if (recent.length) processedChats.push(archiveGroup('recent', tPortal('text.recent'), 'history', recent, activeChatId, expandedGroupIds));
+  if (older.length) processedChats.push(archiveGroup('archive', tPortal('text.archive'), 'inventory_2', older, activeChatId, expandedGroupIds));
   return processedChats;
+}
+
+/**
+ * @param {object[]} current
+ * @param {Record<string, object>} updates
+ * @returns {object[]}
+ */
+export function mergeSyncedChats(current, updates) {
+  let incoming = new Map(Object.entries(updates).map(([id, chat]) => [id, { id, ...chat }]));
+  let existing = [];
+  for (let chat of current ?? []) {
+    if (!incoming.has(chat.id)) continue;
+    existing.push({ ...chat, ...incoming.get(chat.id) });
+    incoming.delete(chat.id);
+  }
+  let added = [...incoming.values()].sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+  return [...existing, ...added];
 }

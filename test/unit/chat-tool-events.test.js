@@ -158,9 +158,11 @@ describe('chat events of Portal tools', () => {
     let stored = JSON.stringify(sg.getChat(chatA.id).messages);
     assert.ok(!stored.includes('FIXTURE PEER RESPONSE') && !stored.includes('FIXTURE EVIDENCE TEXT'), 'the peer response stays in the tool card');
     assert.deepEqual(eventsOf(sg, chatB.id), [], 'the project the agent named does not get the event');
-    assert.deepEqual(broadcasts, [chatA.id]);
+    let consultant = sg.listChats().find(chat => chat.agent === 'consultant' && chat.parentChatId === chatA.id);
+    assert.deepEqual(broadcasts, [chatA.id, consultant.id]);
 
     await consult(answer);
+    assert.equal(sg.getChat(consultant.id).messages.filter(message => message.role === 'agent').length, 1);
     assert.equal(eventsOf(sg, chatA.id).length, 1, 'the same consultation is stored once');
   });
 

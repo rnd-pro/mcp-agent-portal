@@ -23,6 +23,7 @@ const INBOX_PATH = 'orchestratorInboxes';
  * @property {string|null} cursor id of the last consumed event
  * @property {{since: number, reason: string, waitingFor: string[]}|null} waiting
  * @property {object|null} checkpoint
+ * @property {string|null} [runId]
  * @property {string[]} turnIds events present when the running turn started
  * @property {number} wakes single scheduled wakes requested while a turn ends
  */
@@ -63,12 +64,17 @@ export function createOrchestratorInboxes({ stateGraph, now = () => Date.now(), 
    */
   function enqueue(key, event) {
     let record = read(key);
+    // Admission retries create new run ids for the same pending board signal.
+    if (event.type === 'card-ready' && event.taskId && record.events.some(item =>
+      item.type === event.type && item.taskId === event.taskId && item.payload?.stage === event.payload?.stage
+      && !record.turnIds.includes(item.id))) return { queued: false, wake: false };
     if (record.seen.includes(event.id)) return { queued: false, wake: false };
     let wake = Boolean(record.waiting) && record.wakes === 0;
     write({
       ...record,
       events: [...record.events, { at: now(), ...event }],
       seen: [...record.seen, event.id].slice(-SEEN_LIMIT),
+      waiting: null,
       wakes: wake ? record.wakes + 1 : record.wakes,
     });
     return { queued: true, wake };
@@ -87,11 +93,14 @@ export function createOrchestratorInboxes({ stateGraph, now = () => Date.now(), 
   /**
    * A turn starts: the waiting state ends and the wake request is spent.
    * @param {string} key
+   * @param {string|null} [runId]
+   * @param {string|null} [cardId] Only acknowledge readiness for the admitted card.
    */
-  function startTurn(key) {
+  function startTurn(key, runId = null, cardId = null) {
     let record = read(key);
-    write({ ...record, waiting: null, wakes: 0, turnIds: record.events.map(event => event.id) });
-    return record.events;
+    let events = record.events.filter(event => !cardId || event.type !== 'card-ready' || event.taskId === cardId);
+    write({ ...record, runId, waiting: null, wakes: 0, turnIds: events.map(event => event.id) });
+    return events;
   }
 
   /**
@@ -133,7 +142,9 @@ export function createOrchestratorInboxes({ stateGraph, now = () => Date.now(), 
       events: [],
       cursor: last?.id ?? record.cursor,
       checkpoint: checkpoint ?? record.checkpoint,
-      waiting: { since: now(), reason, waitingFor },
+      turnIds: [],
+      runId: null,
+      waiting: reason ? { since: now(), reason, waitingFor } : null,
       wakes: 0,
     });
     return { waiting: true };
@@ -154,8 +165,12 @@ export function createOrchestratorInboxes({ stateGraph, now = () => Date.now(), 
       reason,
       waitingFor,
     });
-    if (!result.waiting) settle(key, record.turnIds);
-    write({ ...read(key), turnIds: [] });
+    if (!result.waiting) {
+      let consumed = new Set(record.turnIds);
+      let last = record.events.filter(event => consumed.has(event.id)).at(-1);
+      write({ ...record, cursor: last?.id ?? record.cursor, events: result.unread,
+        checkpoint: checkpoint ?? record.checkpoint, waiting: null, turnIds: [], runId: null, wakes: 1 });
+    }
     return result;
   }
 
@@ -165,13 +180,19 @@ export function createOrchestratorInboxes({ stateGraph, now = () => Date.now(), 
    */
   function state(key) {
     let record = read(key);
+    if (record.runId) return { status: 'working', queued: record.events.length };
     if (record.waiting) return { status: 'waiting', ...record.waiting, queued: record.events.length };
     return { status: record.events.length ? 'queued' : 'idle', queued: record.events.length };
   }
 
   return {
     enqueue,
+    abandon(key, runId) {
+      let record = read(key);
+      if (record.runId === runId) write({ ...record, runId: null, turnIds: [] });
+    },
     pending,
+    read,
     startTurn,
     settle,
     endTurn,

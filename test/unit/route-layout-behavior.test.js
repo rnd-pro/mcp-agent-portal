@@ -61,10 +61,12 @@ describe('Agent Portal routed layout behavior metadata', () => {
 
   it('keeps the dashboard route as one chat panel without a second global chat', () => {
     let root = getLayout('dashboard');
-    assert.equal(root.type, 'panel');
-    assert.equal(root.panelType, 'agent-chat');
-    assert.equal(root.behavior.collapse, 'manual');
-    assert.equal(root.behavior.responsiveMode, 'stack');
+    assert.equal(root.type, 'split');
+    assert.equal(root.first.panelType, 'agent-chat');
+    assert.equal(root.first.behavior.collapse, 'manual');
+    assert.equal(root.first.behavior.responsiveMode, 'stack');
+    assert.equal(root.second.panelType, 'agent-process-graph');
+    assert.equal(root.second.collapsed, true);
     assert.equal(walkLayout(root).filter((node) => node.panelType === 'agent-chat').length, 1);
   });
 

@@ -48,7 +48,8 @@ export function agentState({ running = false, needsOwner = false, paused = false
  * @param {string} [options.source]
  */
 export function createChatLifecycle({ stateGraph, now = () => Date.now(), source = 'chat-lifecycle' }) {
-  function chatsOfCard(card) {
+  function chatsOfCard(card, index) {
+    if (index) return index.get(card.id) ?? [];
     return stateGraph.listChats().filter(chat => chat.workItemKey === card.id
       || (chat.parentChatId && chat.id === card.entityRefs?.chatId));
   }
@@ -64,10 +65,10 @@ export function createChatLifecycle({ stateGraph, now = () => Date.now(), source
    * @param {boolean} closed final closure (a done or rejected terminal column)
    * @returns {{archived: string[], restored: string[]}}
    */
-  function syncCard(card, closed) {
+  function syncCard(card, closed, index = null) {
     let archived = [];
     let restored = [];
-    for (let chat of chatsOfCard(card)) {
+    for (let chat of chatsOfCard(card, index)) {
       if (!chat.parentChatId) continue;
       if (closed && !chat.archivedAt) {
         mark(chat, { archivedAt: now(), archiveReason: 'task_closed' });
@@ -88,6 +89,9 @@ export function createChatLifecycle({ stateGraph, now = () => Date.now(), source
   function setProjectArchived(chatId, archived) {
     let chat = stateGraph.getChat(chatId);
     if (!chat) return false;
+    let metadata = stateGraph.get(`chats/${chatId}`);
+    if (metadata?.archivedAt && metadata.archiveReason !== 'project_archived') return false;
+    if (Boolean(metadata?.archivedAt) === archived) return false;
     mark(chat, archived
       ? { archivedAt: now(), archiveReason: 'project_archived' }
       : { archivedAt: null, archiveReason: null });

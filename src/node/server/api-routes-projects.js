@@ -8,7 +8,9 @@ import { INVALID_SESSION_ID_MESSAGE, validSessionId } from '../session-id.js';
 import { mergeClientChatMessages } from '../chat-events/chat-event.js';
 import { updateChatSettings } from '../chat-events/config-events.js';
 import { createProjectOrchestrators } from '../project-orchestrators.js';
-import { agentState } from '../orchestration/chat-lifecycle.js';
+import { processHistory } from '../orchestration/process-history.js';
+import { taskHistory } from '../orchestration/task-history.js';
+import { agentState, createChatLifecycle } from '../orchestration/chat-lifecycle.js';
 import { projectTabsFor } from '../project-tabs.js';
 import { projectTabSummary } from '../project-tab-summary.js';
 
@@ -174,6 +176,13 @@ export function createProjectRoutes(deps = {}) {
         if (!id) return json(res, { error: 'Missing id' }, 400);
         let sg = getGraph();
         sg.updateProject(id, updates, 'http');
+        if ('archived' in updates || 'archivedAt' in updates) {
+          let archived = Boolean(updates.archived ?? updates.archivedAt);
+          let lifecycle = createChatLifecycle({ stateGraph: sg });
+          for (let project of createProjectOrchestrators({ stateGraph: sg }).list()) {
+            if (project.projectId === id) lifecycle.setProjectArchived(project.chatId, archived);
+          }
+        }
         json(res, { ok: true });
       } catch (err) {
         json(res, { error: err.message }, 400);
@@ -207,17 +216,39 @@ export function createProjectRoutes(deps = {}) {
     },
 
     // ── Chats ─────────────────────────────────────────────
+    'GET /api/chats/process-history': (req, res) => {
+      let params = new URL(req.url, 'http://localhost').searchParams;
+      json(res, processHistory(getGraph(), { projectId: params.get('projectId'), cardId: params.get('cardId') }));
+    },
+
     'GET /api/chats': (req, res) => {
       let sg = getGraph();
       // A project orchestrator chat carries its state: waiting names the reason and the object.
       let inboxes = proxyManager?.workflowBoardService?.orchestration?.inboxes ?? null;
-      let registry = inboxes ? createProjectOrchestrators({ stateGraph: sg }) : null;
+      let registry = createProjectOrchestrators({ stateGraph: sg });
+      let history = taskHistory(sg);
+      let mainId = sg.get('orchestrationMain')?.chatId;
       json(res, {
         chats: sg.listChats().map(chat => {
-          let record = registry?.findByChat(chat.id);
-          if (!record) return chat;
+          if (chat.id === mainId) return { ...chat, isMain: true };
+          let record = registry.findByChat(chat.id);
+          if (!record) {
+            if (!chat.parentChatId) return chat;
+            let workItemKey = history.cardOf(chat);
+            if (!workItemKey) return chat;
+            let card = sg.get(`workflowCards/${workItemKey}`);
+            let state = agentState({
+              running: Boolean(chat.pendingTaskId),
+              paused: Boolean(card?.blockers?.length || card?.lifecycle === 'paused'),
+              needsOwner: Boolean(card?.metadata?.awaitingHuman),
+              done: Boolean(chat.archivedAt || chat.lastTaskStatus === 'done'),
+            });
+            return { ...chat, workItemKey, taskTitle: card?.title, agentState: state.state };
+          }
+          chat = { ...chat, workflowTasks: history.tasks(chat.id) };
+          if (!inboxes || chat.pendingTaskId) return chat;
           let inbox = inboxes.state(record.key);
-          if (inbox.status !== 'waiting') return chat;
+          if (inbox.status !== 'waiting') return { ...chat, agentState: inbox.status };
           let state = agentState({ waiting: { reason: inbox.reason, waitingFor: inbox.waitingFor } });
           return {
             ...chat,
@@ -488,7 +519,7 @@ export function createProjectRoutes(deps = {}) {
 
     'POST /api/chats/messages/page': async (req, res) => {
       try {
-        let { chatId, id, offset, before, limit } = await parseBody(req);
+        let { chatId, id, offset, before, limit, selection } = await parseBody(req);
         let targetChatId = chatId || id;
         if (!targetChatId) return json(res, { error: 'Missing chatId' }, 400);
         let parsedOffset = parseOptionalInteger(offset, 'offset');
@@ -498,7 +529,12 @@ export function createProjectRoutes(deps = {}) {
         let parsedLimit = parseOptionalInteger(limit, 'limit', { min: 1 });
         if (parsedLimit.error) return json(res, { error: parsedLimit.error }, 400);
         let sg = getGraph();
+        let main = selection === 'main' && sg.get('orchestrationMain')?.chatId === targetChatId;
+        let scoped = typeof selection === 'string' && createProjectOrchestrators({ stateGraph: sg }).findByChat(targetChatId);
         let page = sg.getChatMessagePage(targetChatId, {
+          ...(main ? { select: messages => messages.filter(message => !['system', 'tool', 'thinking'].includes(message.role)
+            && (message.role !== 'event' || ['intake', 'stage_transition', 'needs_decision', 'card_wait', 'consultation', 'handoff', 'dependency'].includes(message.type))) } : {}),
+          ...(scoped ? { select: messages => taskHistory(sg).select(targetChatId, messages, selection) } : {}),
           offset: parsedOffset.value,
           before: parsedBefore.value,
           limit: parsedLimit.value,

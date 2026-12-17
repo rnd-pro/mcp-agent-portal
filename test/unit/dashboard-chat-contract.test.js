@@ -2,7 +2,7 @@ import { strict as assert } from 'node:assert';
 import fs from 'node:fs';
 import path from 'node:path';
 import { describe, it } from 'node:test';
-import { buildChatNavTree } from '../../web/components/ChatSidebar/chat-tree.js';
+import { buildChatNavTree, mergeSyncedChats } from '../../web/components/ChatSidebar/chat-tree.js';
 
 const ROOT = path.resolve(new URL('../..', import.meta.url).pathname);
 
@@ -239,13 +239,12 @@ describe('dashboard chat route', () => {
   });
 
   it('keeps existing sidebar order stable when synced chat metadata changes', () => {
-    let source = readSource('web/components/ChatSidebar/ChatSidebar.js');
-
-    assert.match(source, /_mergeSyncedChats\(chatsObj\)/);
-    assert.match(source, /for \(let chat of dashState\.chats \|\| \[\]\)/);
-    assert.match(source, /existing\.push\(incoming\.get\(chat\.id\)\)/);
-    assert.match(source, /let added = \[\.\.\.incoming\.values\(\)\]\.sort/);
-    assert.match(source, /return \[\.\.\.existing, \.\.\.added\];/);
+    let rows = mergeSyncedChats([{ id: 'a', workflowTasks: [{ id: 'task' }] }, { id: 'b' }, { id: 'gone' }], {
+      b: { updatedAt: 100 }, a: { updatedAt: 1 }, c: { updatedAt: 10 }, d: { updatedAt: 30 },
+    });
+    assert.deepEqual(rows.map(row => row.id), ['a', 'b', 'd', 'c']);
+    assert.equal(rows[0].workflowTasks[0].id, 'task');
+    assert.equal(rows[1].updatedAt, 100);
   });
 
   it('restores a project chat selection when the project chat route has no chat query', () => {

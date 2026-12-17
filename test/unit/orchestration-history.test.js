@@ -1,0 +1,88 @@
+import assert from 'node:assert/strict';
+import { it } from 'node:test';
+
+import { getStateGraph } from '../../src/node/state-graph.js';
+import { createChatLifecycle, chatVisibility } from '../../src/node/orchestration/chat-lifecycle.js';
+import { createOrchestratorInboxes } from '../../src/node/orchestration/orchestrator-inbox.js';
+import { taskHistory } from '../../src/node/orchestration/task-history.js';
+import { handleConsultationTool } from '../../src/node/proxy/consultation-tools.js';
+import { processFrame } from '../../web/services/graph-time-window.js';
+
+it('coalesces admission retries and preserves the next card across a shared session turn', () => {
+  let inbox = createOrchestratorInboxes({ stateGraph: getStateGraph() });
+  let ready = (id, taskId) => inbox.enqueue('shared', { id, taskId, type: 'card-ready', payload: { stage: 'plan' } });
+  ready('one', 'a');
+  ready('two', 'b');
+  assert.equal(ready('retry', 'b').queued, false);
+  assert.deepEqual(inbox.startTurn('shared', 'first', 'a').map(event => event.id), ['one']);
+  assert.equal(inbox.endTurn('shared').waiting, false);
+  assert.deepEqual(inbox.startTurn('shared', 'second', 'b').map(event => event.id), ['two']);
+  assert.equal(inbox.endTurn('shared').waiting, true);
+});
+
+it('keeps an unread result across a wait race and never queues its duplicate', () => {
+  let stateGraph = getStateGraph();
+  let inbox = createOrchestratorInboxes({ stateGraph });
+  inbox.enqueue('race', { id: 'first', type: 'intake' });
+  inbox.startTurn('race', 'turn1');
+  inbox.enqueue('race', { id: 'late', type: 'result' });
+  assert.equal(inbox.endTurn('race', { reason: 'review' }).waiting, false);
+  let restored = createOrchestratorInboxes({ stateGraph });
+  assert.deepEqual(restored.startTurn('race', 'turn2').map(event => event.id), ['late']);
+  restored.endTurn('race', { reason: 'audit', waitingFor: ['card2'], checkpoint: { seq: 4 } });
+  assert.deepEqual(restored.state('race').waitingFor, ['card2']);
+  assert.equal(restored.read('race').cursor, 'late');
+  assert.equal(restored.read('race').checkpoint.seq, 4);
+  assert.equal(restored.enqueue('race', { id: 'late', type: 'result' }).wake, false);
+  assert.equal(restored.enqueue('race', { id: 'next', type: 'result' }).wake, true);
+});
+
+it('resumes the consultant across runs of one card, separates cards and archives only its participants', async () => {
+  let sg = getStateGraph();
+  let parent = sg.createChat({ agent: 'orchestrator' });
+  let calls = [];
+  let manager = {
+    stateGraph: sg,
+    requestFromChild: async (pool, method, request) => {
+      calls.push(request.arguments.session_id);
+      return { structuredContent: {
+        taskId: 'consult-' + calls.length, parentTaskId: request.arguments.parent_task_id,
+        status: 'done', mode: 'advisory', response: 'Reviewed', sessionId: 'thread-' + calls.length, consultationGrant: 'grant',
+      } };
+    },
+  };
+  for (let [task, id] of [['a', 'one'], ['b', 'one'], ['c', 'two']]) {
+    sg.set('workflowRuns/' + task, { id: task, cardId: id, taskIds: [task], sessionChatId: parent.id });
+    await handleConsultationTool(manager, 'request_consultation', { context: 'task', proposal: 'proposal' }, {
+      source: 'mcp-http', context: { verifiedTaskId: task }, resolve: () => ({ provider: 'mock', model: 'test' }),
+    });
+  }
+  assert.deepEqual(calls, [undefined, 'thread-1', undefined]);
+  let chats = sg.listChats().filter(chat => chat.parentChatId === parent.id);
+  assert.equal(chats.length, 2);
+  let first = chats.find(chat => chat.workItemKey === 'one');
+  assert.equal(sg.getChat(first.id).messages.filter(message => message.role === 'agent').length, 2);
+  let lifecycle = createChatLifecycle({ stateGraph: sg, now: () => 100 });
+  let index = taskHistory(sg).participants();
+  assert.deepEqual(lifecycle.syncCard({ id: 'one' }, true, index).archived, [first.id]);
+  let archived = sg.get('chats/' + first.id);
+  assert.equal(chatVisibility(archived, 101), 'recent');
+  assert.equal(chatVisibility(archived, 86400100), 'archived');
+  assert.deepEqual(lifecycle.syncCard({ id: 'one' }, false).restored, [first.id]);
+  assert.equal(sg.getChat(first.id).sessionId, 'thread-2');
+});
+
+it('limits replay to observed events and withholds future results', () => {
+  let history = { at: 40, events: [], runs: [
+    { start: 10, end: 20, status: 'completed', usage: { input: 77 }, events: [
+      { ts: 12, end: 19, status: 'done' }, { ts: 16 },
+    ] },
+    { start: 30, events: [] },
+  ] };
+  let frame = processFrame(history, { at: 15 });
+  assert.equal(frame.runs.length, 1);
+  assert.equal(frame.runs[0].usage, null);
+  assert.equal(frame.runs[0].status, 'running');
+  assert.deepEqual(frame.runs[0].events, [{ ts: 12, end: null, status: 'running' }]);
+  assert.equal(processFrame(history, { at: 21 }).runs[0].usage.input, 77);
+});

@@ -239,7 +239,12 @@ function withChat(layoutFn, isExpanded = false, options = {}) {
 
 registerSection('dashboard', {
   icon: 'forum', label: tPortal('text.chats'), order: 10, scope: 'home',
-  layout: () => panel('agent-chat', 'chat')
+  layout: () => split('horizontal',
+    panel('agent-chat', 'chat'),
+    panel('agent-process-graph', 'agentProcessGraph', { collapsed: true }),
+    0.72,
+    'chatDock'
+  )
 });
 
 registerSection('action-board', {

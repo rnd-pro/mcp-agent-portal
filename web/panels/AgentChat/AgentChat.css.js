@@ -19,6 +19,35 @@ pg-agent-chat {
   font-size: 13px;
 }
 
+.task-chat-view {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-width: 0;
+}
+
+.task-stage-history:not([hidden]) {
+  display: flex;
+  align-items: start;
+  gap: 12px;
+  padding: 8px 12px;
+  overflow: auto;
+  max-height: 25%;
+  border-bottom: 1px solid var(--sn-sys-outline-variant);
+}
+
+.task-stage-history details {
+  white-space: nowrap;
+}
+
+.task-stage-history summary {
+  cursor: pointer;
+}
+
+.task-stage-history a {
+  color: var(--sn-sys-primary);
+}
+
 .chat-workspace-view {
   flex: 1 1 auto;
   min-width: 0;
