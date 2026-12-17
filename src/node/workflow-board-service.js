@@ -7993,13 +7993,16 @@ export function createWorkflowBoardService(opts = {}) {
           && runRequestsExecute(run, runtimeTasks)
           ? orchestratorHandoffColumnId(board, run, latestCard)
           : null;
+        let executionKey = handoffColumnId ? executionHandoffKey(latestCard, workerFinalAnswerText(run, runtimeTasks)) : null;
+        let repeatedPlan = Boolean(inPlaceRun && executionKey && executionKey === latestCard.metadata?.plan?.executionKey);
+        if (repeatedPlan) handoffColumnId = null;
         let auditRequested = terminal && nextStatus === 'completed' && !resumableInterruption && !settledByDecomposition
           && !revisionHold && escalationDelta?.status !== 'raised' && runRequestsAudit(board, run, latestCard, runtimeTasks);
         // An orchestrate turn that is not handed off holds its card in place: a needs_follow_up turn that does not
         // ask for execute is an owner hold on that stage, and a turn on a card awaiting its commit decision waits there.
         let orchestrateTurnKept = terminal && nextStatus === 'completed' && !resumableInterruption && !settledByDecomposition
           && !revisionHold && !handoffColumnId && !auditRequested && Boolean(orchestratorHandoffColumnId(board, run, latestCard));
-        let followUpHeld = orchestrateTurnKept
+        let followUpHeld = repeatedPlan || orchestrateTurnKept
           && lastWorkflowResult(workerFinalAnswerText(run, runtimeTasks)) === 'needs_follow_up';
         let commitWaitHeld = orchestrateTurnKept
           && Boolean(latestCard.metadata?.commitDecisionPending || latestCard.metadata?.commitDecision);
@@ -8019,6 +8022,7 @@ export function createWorkflowBoardService(opts = {}) {
             ...asObject(nextMetadata),
             plan: {
               runId: run.id,
+              executionKey,
               text: boundedPlanText(workerFinalAnswerText(run, runtimeTasks)),
               at: completedAt ?? currentNow,
             },
@@ -8197,22 +8201,11 @@ export function createWorkflowBoardService(opts = {}) {
           }
           turns.push(latestCard.id);
         }
-        // An in-place turn that ends without moving the card and without a decision is returned once more, so
-        // the card never rests unattended; the return cap bounds it.
         if (inPlaceRun && terminal && nextStatus === 'completed' && cardStays && !handoffColumnId && !auditRequested && !rejectReason
-          && !humanAsk && !routeStop && !revisionHold && !followUpHeld && !commitWaitHeld
+          && !humanAsk && !routeStop && !revisionHold && !resumableInterruption && !followUpHeld && !commitWaitHeld
           && escalationDelta?.status !== 'raised'
           && turnLeftUndecided(board, { ...latestCard, metadata: nextMetadata })) {
-          let patch = orchestratorReturnPatch(board, { ...latestCard, metadata: nextMetadata }, {
-            cause: 'no_decision',
-            detail: `The orchestrator turn ${run.id} on ${latestCard.id} ended without a decision; the card stays in "${latestCard.columnId}".`,
-            runId: run.id,
-          }, completedAt ?? currentNow);
-          ownerEscalatedRun = patch.ownerEscalation;
-          nextColumnId = patch.ownerEscalation ? (decisionColumnId(board) ?? latestCard.columnId) : patch.columnId;
-          nextMetadata = patch.ownerEscalation
-            ? ownerEscalationMetadata({ ...latestCard, metadata: nextMetadata }, patch, 'no_decision', run.id, completedAt ?? currentNow)
-            : patch.metadata;
+          nextMetadata = markAwaitingHuman({ ...latestCard, metadata: nextMetadata }, board, latestCard.columnId, completedAt ?? currentNow).metadata;
         }
         // A terminated run leaves no live lifecycle; normalize stale `running` back to `idle`
         // (valid per WORKFLOW_CARD_LIFECYCLE_STATES) so bookkeeping reflects the ended run. A card already
@@ -10185,6 +10178,15 @@ export function createWorkflowBoardService(opts = {}) {
     return columnIdByAction(board, 'execute');
   }
 
+  function executionHandoffKey(card, answer) {
+    let material = JSON.stringify([
+      answer.trim(), card.metadata?.tracker?.revision, card.metadata?.roleChoice?.execute?.agent,
+      card.assignedAgent, card.resourceGroup, card.provider, card.model, card.approvalMode,
+      card.body, card.acceptanceCriteria, card.metadata?.humanAnswer,
+    ]);
+    return crypto.createHash('sha256').update(material).digest('hex');
+  }
+
   // The orchestrator asks for the execute stage with a line-start `NEXT_STAGE: execute`.
   function runRequestsExecute(run, runtimeTasks) {
     return nextStageRequest(workerFinalAnswerText(run, runtimeTasks)) === 'execute';
@@ -11800,7 +11802,7 @@ export function createWorkflowBoardService(opts = {}) {
       let reengageArgs = {
         boardId: board.id,
         cardId: card.id,
-        reason: returnSummary ? `${reengageReason}\n${returnSummary}` : reengageReason,
+        reason: !inPlace && returnSummary ? `${reengageReason}\n${returnSummary}` : reengageReason,
         escalation: accrued,
         delegate: args.delegate,
         notBefore: nextAttemptAt,

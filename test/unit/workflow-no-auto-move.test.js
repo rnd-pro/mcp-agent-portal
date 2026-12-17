@@ -125,29 +125,30 @@ describe('workflow board: no automatic card move', () => {
     assert.equal(card().columnId, 'ready');
   });
 
-  it('returns a turn that decided nothing, up to the return cap, then asks the owner once', async () => {
-    harness.service.updateWorkflowBoard({
-      patch: {
-        automation: {
-          orchestratorReturnCap: 2,
-        },
-      },
-      actor: 'test',
-      reason: 'test',
-    });
+  it('delivers the return once and allows a concrete correction', async () => {
     await executed();
-    for (let turn = 0; turn < 3; turn += 1) {
-      await wake();
-      await harness.finish('task', 'Looked at it.\nWORKFLOW_RESULT: completed');
-    }
-
-    assert.equal(card().columnId, 'needs-decision');
-    assert.equal(card().metadata.ownerEscalation.cause, 'no_decision');
-    let calls = harness.pool.calls.length;
     await wake();
-    assert.equal(harness.pool.calls.length, calls, 'nothing loops past the cap');
-    assert.equal(stages().filter(stage => stage === 'execute').length, 1, 'the finished execution never ran again');
+    assert.equal(harness.pool.calls.at(-1).prompt.match(/Queued returns \(1\)/g)?.length, 1);
+    await harness.finish('task', 'Fix the uncovered race.\nWORKFLOW_RESULT: needs_follow_up\nNEXT_STAGE: execute');
+    await harness.service.drainWorkflowQueue(harness.board.id, {});
+    assert.deepEqual(stages(), ['orchestrate', 'execute', 'orchestrate', 'execute']);
   });
+
+  for (let [scenario, answer] of [
+    ['no decision', 'Looked at it.\nWORKFLOW_RESULT: completed'],
+    ['duplicate plan', 'Plan: do the work.\nWORKFLOW_RESULT: completed\nNEXT_STAGE: execute'],
+  ]) {
+    it(`${scenario} waits for new input instead of waking itself`, async () => {
+      await executed();
+      await wake();
+      await harness.finish('task', answer);
+      await wake();
+      await harness.service.drainWorkflowQueue(harness.board.id, {});
+      assert.equal(card().columnId, 'in-progress');
+      assert.equal(card().metadata.awaitingHuman?.stage, 'in-progress');
+      assert.deepEqual(stages(), ['orchestrate', 'execute', 'orchestrate']);
+    });
+  }
 
   it('wakes the orchestrator again after a failed turn, a bounded number of times', async () => {
     await executed();
