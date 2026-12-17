@@ -27,7 +27,7 @@ import {
 
 const PROVIDERS = ['codex', 'claude', 'opencode', 'antigravity'];
 const DEFAULT_CHAT_AGENT = 'orchestrator';
-const DEFAULT_ROLE_COLUMNS = ['main', 'orchestrate', 'execute', 'audit', 'consult'];
+const DEFAULT_ROLE_COLUMNS = ['main', 'orchestrate', 'execute', 'audit', 'consult', 'subagent'];
 const APPROVAL_MODES = ['yolo', 'auto_edit', 'plan'];
 const GROUPS_SCOPE = {
   project: 'global',
@@ -96,6 +96,7 @@ export class GroupManager extends Symbiote {
   // Saves of one group run in edit order; the revision tells whether a failed save was superseded.
   _saveQueues = new Map();
   _editRevisions = new Map();
+  _groupsWithMissingSubagent = new WeakSet();
 
   initCallback() {
     let region = this.ref.region;
@@ -220,6 +221,7 @@ export class GroupManager extends Symbiote {
     if (!group.roles || typeof group.roles !== 'object' || Array.isArray(group.roles)) {
       group.roles = {};
     }
+    if (!group.roles.subagent) this._groupsWithMissingSubagent.add(group);
     let baseProfiles = this._profilesFor(group).map(p => ({ ...p }));
     for (let roleKey of DEFAULT_ROLE_COLUMNS) {
       if (!group.roles[roleKey]) {
@@ -1021,6 +1023,9 @@ export class GroupManager extends Symbiote {
     else agent.resourceGroup = target;
     this.renderBoard();
     try {
+      if (agent.columns && target === 'subagent' && this._groupsWithMissingSubagent.has(active)) {
+        await this._saveGroup(active);
+      }
       let response = await fetch('/api/agents/resource-group', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -1076,7 +1081,11 @@ export class GroupManager extends Symbiote {
     let previous = this._saveQueues.get(group.name) ?? Promise.resolve();
     let saving = previous
       .catch(() => {})
-      .then(() => this._mcpCall('create_group', payload));
+      .then(() => this._mcpCall('create_group', payload))
+      .then(result => {
+        if (payload.roles && Object.hasOwn(payload.roles, 'subagent')) this._groupsWithMissingSubagent.delete(group);
+        return result;
+      });
     this._saveQueues.set(group.name, saving);
     return saving.finally(() => {
       if (this._saveQueues.get(group.name) === saving) this._saveQueues.delete(group.name);
@@ -1100,6 +1109,7 @@ export class GroupManager extends Symbiote {
           approval_mode: entry.approval_mode || undefined,
           max_agents: entry.max_agents || undefined,
           timeout: entry.timeout ?? undefined,
+          allowed_tools: entry.allowed_tools ?? entry.allowedTools ?? undefined,
           rotation_mode: entry.rotation_mode || 'error_fallback',
         };
       }
@@ -1110,6 +1120,7 @@ export class GroupManager extends Symbiote {
       model: first?.model || group.model || null,
       profiles,
       roles,
+      reasoningEffort: group.reasoningEffort || undefined,
       runner: group.runner || undefined,
       skill: group.skill || undefined,
       policy: group.policy || undefined,
@@ -1117,6 +1128,8 @@ export class GroupManager extends Symbiote {
       max_agents: group.max_agents || undefined,
       timeout: group.timeout ?? undefined,
       include_dirs: group.include_dirs || undefined,
+      allowed_tools: group.allowed_tools ?? group.allowedTools ?? undefined,
+      opencode_catalog_override: group.opencode_catalog_override ?? undefined,
       rotation_mode: group.rotation_mode || 'error_fallback',
       model_tier: group.model_tier || undefined,
     };
@@ -1151,7 +1164,8 @@ export class GroupManager extends Symbiote {
     this._clearDeleteIntent(false);
     if (!target.startsWith('group:')) {
       let activeGroup = this._activeGroup();
-      if (!activeGroup?.roles || !Object.hasOwn(activeGroup.roles, target)) return;
+      if (DEFAULT_ROLE_COLUMNS.includes(target) || !activeGroup?.roles
+        || !Object.hasOwn(activeGroup.roles, target)) return;
       let previous = activeGroup.roles[target];
       delete activeGroup.roles[target];
       await this._commitEdit([activeGroup], () => {
