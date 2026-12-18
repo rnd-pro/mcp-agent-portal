@@ -344,7 +344,14 @@ export class AgentProcessGraph extends Symbiote {
     this._onLayoutAlgorithmChange = () => this._handleLayoutAlgorithmChange();
     this._layoutAlgorithmSelect?.addEventListener('change', this._onLayoutAlgorithmChange);
 
-    this._onRoute = () => this._scheduleRefresh(0);
+    this._onRoute = event => {
+      // A sidebar selection can reopen the same project chat after the MAIN view.
+      if (event.type === 'active-chat-changed' && event.detail?.id && !event.detail.fromRoute) {
+        this._scopeChatId = null;
+        this._refreshTicket = null;
+      }
+      this._scheduleRefresh(0);
+    };
     this._onChatUpdate = (event) => this._handleChatUpdate(event.detail || {});
     this._onChatsUpdate = () => this._scheduleRefresh(120);
     this._onChatLiveUpdate = (event) => this._handleChatLiveUpdate(event.detail || {});
