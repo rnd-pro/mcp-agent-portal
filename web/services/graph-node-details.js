@@ -27,6 +27,7 @@ export function nodeDetailLines(node) {
   if (model || params.resource_group) lines.push(`Model: ${model || params.resource_group}`);
   if (node?.state?.status) lines.push(`State: ${node.state.status}`);
   if (params.waitingReason) lines.push(`Waiting: ${params.waitingReason}`);
+  if (params.waitingReason) lines.push('Waiting: ' + params.waitingReason);
   let operation = params.currentOperation ?? params.latestTool;
   if (operation) lines.push(`Operation: ${operation}`);
   let worked = duration(params.totalElapsedMs);

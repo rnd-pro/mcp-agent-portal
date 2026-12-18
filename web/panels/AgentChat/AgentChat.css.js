@@ -36,6 +36,10 @@ pg-agent-chat {
   border-bottom: 1px solid var(--sn-sys-outline-variant);
 }
 
+.task-stage-history strong {
+  flex: 0 0 auto;
+  max-width: 24ch;
+}
 .task-stage-history details {
   white-space: nowrap;
 }

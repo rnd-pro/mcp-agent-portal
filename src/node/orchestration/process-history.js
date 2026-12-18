@@ -1,4 +1,4 @@
-import { taskHistory } from './task-history.js';
+import { taskHistory, taskPresentation } from './task-history.js';
 
 /**
  * @param {object} graph
@@ -18,7 +18,7 @@ export function processHistory(graph, { projectId, cardId } = {}) {
       id: run.id, cardId: run.cardId, chatId: run.sessionChatId ?? run.chatId,
       stage: run.roleRouting?.stage ?? run.routing?.stage, role: run.roleRouting?.agent ?? run.routing?.role,
       start: run.startedAt, end: run.completedAt ?? (['clear', 'recovery_detected'].includes(run.status) ? run.startedAt : null),
-      status: run.status, recordedAt: run.updatedAt,
+      status: run.status, inputRevision: run.inputRevision, recordedAt: run.updatedAt,
       model: run.routing?.model, effort: run.effortCheck?.effective ?? run.routing?.reasoningEffort,
       usage: run.usage, events: [],
     };
@@ -51,7 +51,7 @@ export function processHistory(graph, { projectId, cardId } = {}) {
   return {
     runs, events, at: Date.now(),
     cards: cards.map(card => ({
-      id: card.id, title: card.title, projectId: card.projectId, parentCardId: card.parentCardId,
+      id: card.id, ...taskPresentation(card), projectId: card.projectId, parentCardId: card.parentCardId,
       waiting: waiting.get(card.id), closed: history.closed(card), createdAt: card.createdAt, updatedAt: card.updatedAt,
       blocked: Boolean(card.blockers?.length), needsOwner: Boolean(card.metadata?.awaitingHuman),
       dependsOn: card.dependsOn ?? [],

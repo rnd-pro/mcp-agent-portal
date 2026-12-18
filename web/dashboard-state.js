@@ -1,5 +1,6 @@
 // @ctx .context/web/dashboard-state.ctx
 export const state = {
+  orchestratorViews: new Map(),
   projects: [],           // running instances (from /api/instances)
   events: [],             // tool events
   projectHistory: [],     // all known projects (from config)

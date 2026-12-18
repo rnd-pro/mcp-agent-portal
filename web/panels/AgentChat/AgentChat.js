@@ -299,6 +299,16 @@ export class AgentChat extends Symbiote {
     dashEvents.addEventListener('chat-updated', /** @param {CustomEvent} e */ (e) => {
       this._handleExternalChatUpdate(e.detail);
     }, { signal });
+    dashEvents.addEventListener('graph-task-selected', e => {
+      let { chatId, cardId } = e.detail;
+      if (chatId !== this._loadedChatId || !this._isOrchestratorChat()) return;
+      if (this._orchestratorTasks().some(task => task.id === cardId)) this._setOrchestratorView('task:' + cardId);
+    }, { signal });
+    dashEvents.addEventListener('chats-updated', () => {
+      if (!this._isOrchestratorChat()) return;
+      this._syncGoalStatusDom();
+      this._renderStageHistory();
+    }, { signal });
     dashEvents.addEventListener('graph-context-selected', /** @param {CustomEvent} e */ (e) => {
       this._attachContext(e.detail);
     }, { signal });
@@ -888,17 +898,21 @@ export class AgentChat extends Symbiote {
     if (!statusEl) return;
     let goal = this.$.activeGoal || null;
     let intentActive = this._isGoalIntentActive();
-    let shouldShow = Boolean(goal?.id) || intentActive;
+    let tasks = this._isOrchestratorChat() ? this._orchestratorTasks() : [];
+    let task = tasks.find(item => goal?.id && item.goalId === goal.id);
+    let view = this._orchestratorView();
+    let mismatch = tasks.length && view.startsWith('task:') && task?.id !== view.slice(5);
+    let shouldShow = !mismatch && (Boolean(goal?.id) || intentActive);
     statusEl.hidden = !shouldShow;
     if (!shouldShow) return;
 
-    let status = goal?.status || 'intent';
+    let status = task?.paused ? 'paused' : goal?.status || 'intent';
     statusEl.dataset.status = status;
     if (this.ref.goalStatusIcon) {
       this.ref.goalStatusIcon.textContent = goal?.id ? 'flag' : 'track_changes';
     }
     if (this.ref.goalStatusTitle) {
-      let title = goal?.title || tPortal('chat.goal.awaitingTitle');
+      let title = task?.title || goal?.title || tPortal('chat.goal.awaitingTitle');
       this.ref.goalStatusTitle.textContent = title;
       // The title is cut with an ellipsis in a narrow chat; the full text stays reachable.
       this.ref.goalStatusTitle.title = title;
@@ -915,7 +929,7 @@ export class AgentChat extends Symbiote {
     let queueMode = this._goalQueueMode();
     if (this.ref.goalCancelButton) this.ref.goalCancelButton.hidden = Boolean(goal?.id);
     if (this.ref.goalPauseButton) this.ref.goalPauseButton.hidden = !goal?.id || !isActive;
-    if (this.ref.goalResumeButton) this.ref.goalResumeButton.hidden = !goal?.id || !isPaused;
+    if (this.ref.goalResumeButton) this.ref.goalResumeButton.hidden = !goal?.id || !isPaused || Boolean(task?.paused);
     if (this.ref.goalStopButton) this.ref.goalStopButton.hidden = !goal?.id;
     if (this.ref.goalDeleteButton) this.ref.goalDeleteButton.hidden = !goal?.id;
     if (this.ref.goalQueuePanel) this.ref.goalQueuePanel.hidden = !goal?.id;
@@ -931,7 +945,8 @@ export class AgentChat extends Symbiote {
       this.ref.goalQueueAfterButton.setAttribute('aria-pressed', queueMode === 'after' ? 'true' : 'false');
     }
     if (this.ref.goalQueueClearButton) this.ref.goalQueueClearButton.hidden = queue.length === 0;
-    this._syncGoalWorkflowDom(goal);
+    if (task?.paused && this.ref.goalWorkflowMeta) this.ref.goalWorkflowMeta.hidden = true;
+    else this._syncGoalWorkflowDom(goal);
     this._queueOverlayStackSync();
   }
 
@@ -994,7 +1009,7 @@ export class AgentChat extends Symbiote {
         summary,
         this._goalWorkflowSummaryLabels(),
       );
-      if (this.$.activeGoal?.id === filters.goalId) this._syncGoalWorkflowDom(this.$.activeGoal);
+      if (this.$.activeGoal?.id === filters.goalId) this._syncGoalStatusDom();
     } catch (err) {
       console.warn('[AgentChat] workflow summary lookup failed:', err.message);
     }
@@ -2177,13 +2192,15 @@ export class AgentChat extends Symbiote {
 
   _orchestratorView() {
     let chatId = this._loadedChatId || dashState.activeChatId;
-    return this._orchestratorViews?.get(chatId) ?? (this._isMainChat() ? 'main' : 'active');
+    return dashState.orchestratorViews.get(chatId) ?? (this._isMainChat() ? 'main' : 'active');
   }
 
   _setOrchestratorView(value) {
     let chatId = this._loadedChatId || dashState.activeChatId;
     if (!chatId) return;
-    (this._orchestratorViews ??= new Map()).set(chatId, value);
+    dashState.orchestratorViews.set(chatId, value);
+    dashEmit('orchestrator-view-changed', { chatId, value });
+    this._syncGoalStatusDom();
     this.$.composerFooterControls = (this.$.composerFooterControls || [])
       .map(control => (control.id === 'orchestratorView' ? this._viewControl(value) : control));
     this._renderStageHistory();
@@ -2199,7 +2216,9 @@ export class AgentChat extends Symbiote {
     let stages = task?.stages ?? [];
     container.hidden = !stages.length;
     let selected = new Set([...container.querySelectorAll('details[open]')].map(item => item.dataset.run));
-    container.replaceChildren(...stages.map((run, index) => {
+    let heading = document.createElement('strong');
+    heading.textContent = task ? task.title + (task.paused ? ' · ' + this._goalStatusLabel('paused') : '') : '';
+    container.replaceChildren(heading, ...stages.map((run, index) => {
       let detail = document.createElement('details');
       detail.dataset.run = run.runId;
       detail.open = selected.has(run.runId) || index === stages.length - 1;

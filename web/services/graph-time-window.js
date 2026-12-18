@@ -94,15 +94,24 @@ export function processFrame(history, { at = history.at, from = 0, live = false 
   let eventsAt = events => events.filter(event => event.ts <= at && (event.end ?? event.ts) >= from)
     .map(event => event.end > at ? { ...event, status: 'running', end: null } : event);
   let runs = [];
+  let resolved = new Map();
+  for (let row of history.runs) {
+    if (!row.end || row.end > at || !['completed', 'done'].includes(row.status)) continue;
+    let key = JSON.stringify([row.cardId, row.stage, row.role]);
+    resolved.set(key, Math.max(row.end, resolved.get(key) ?? 0));
+  }
   for (let row of history.runs) {
     if (row.start > at) continue;
     let ended = row.end && row.end <= at;
-    if (ended && row.end < from && !(live && ['error', 'failed'].includes(row.status))) continue;
-    let status = ended || (!row.end && (live || row.recordedAt <= at)) ? row.status : row.end ? 'running' : 'unknown';
+    let recorded = !row.end && (live || row.recordedAt <= at);
+    let key = JSON.stringify([row.cardId, row.stage, row.role]);
+    let unresolved = live && ['error', 'failed'].includes(row.status) && !(resolved.get(key) > row.end);
+    if (ended && row.end < from && !unresolved) continue;
+    let status = ended || recorded ? row.status : row.end ? 'running' : 'unknown';
     let events = eventsAt(row.events);
     runs.push({
       ...row, events, status, end: ended ? row.end : null,
-      usage: ended ? row.usage : null, messageIndex: events[0]?.messageIndex ?? (ended ? row.messageIndex : null),
+      usage: ended || recorded ? row.usage : null, messageIndex: events[0]?.messageIndex ?? (ended ? row.messageIndex : null),
     });
   }
   return { runs, events: eventsAt(history.events), at };

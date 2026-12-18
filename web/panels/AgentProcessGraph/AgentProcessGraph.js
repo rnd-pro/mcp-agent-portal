@@ -1,3 +1,4 @@
+import { renderProcessSteps } from './process-steps.js';
 import { Symbiote } from '@symbiotejs/symbiote';
 import { getRoute, parseQuery } from 'symbiote-ui/layout';
 import { sharedUiStyles } from 'symbiote-ui/ui/helpers';
@@ -5,7 +6,7 @@ import 'symbiote-ui/ui/canvas';
 import 'symbiote-ui/ui/control';
 import { tPortal } from '../../common/localization.js';
 import { persistLayout, persistUiValue, readLayout, readUiValue } from '../../common/ui-state.js';
-import { state as dashState, events as dashEvents } from '../../dashboard-state.js';
+import { state as dashState, events as dashEvents, emit as dashEmit } from '../../dashboard-state.js';
 import {
   buildAgentProcessCanvasGraphModel,
   buildAgentProcessGraphModel,
@@ -279,17 +280,46 @@ export class AgentProcessGraph extends Symbiote {
 
     this.querySelector('[data-action="fit"]')?.addEventListener('click', () => this._fit());
     this.querySelector('[data-action="refresh"]')?.addEventListener('click', () => this._scheduleRefresh(0));
+    this._steps = this.querySelector('.apg-steps');
+    let toolbar = this.querySelector('.apg-toolbar');
+    this._toolbarObserver = new ResizeObserver(() => {
+      this._steps.style.setProperty('--steps-top', (toolbar.offsetTop + toolbar.offsetHeight + 5) + 'px');
+    });
+    this._toolbarObserver.observe(toolbar);
+    this._mode = this.querySelector('[data-field="presentation"]');
+    this._mode.addEventListener('change', () => this._scheduleRefresh(0));
     this._levelPicker = this.querySelector('[data-field="level"]');
     this._cardPicker = this.querySelector('[data-field="card"]');
     this._from = this.querySelector('[data-field="from"]');
     this._to = this.querySelector('[data-field="to"]');
     if (location.hash.startsWith('#dashboard')) this._levelPicker.value = 'dashboard';
     this._levelPicker.addEventListener('change', () => {
+      this._resetReplay?.();
       this._timeWindow = null;
       this._from.hidden = this._to.hidden = true;
       this._scheduleRefresh(0);
     });
-    for (let input of [this._cardPicker, this._from, this._to]) input.addEventListener('change', () => this._scheduleRefresh(0));
+    this._onTaskView = ({ detail }) => {
+      if (detail.chatId !== activeRouteChatId()) return;
+      this._levelPicker.value = 'auto';
+      this._targetCard = null;
+      this._timeWindow = null;
+      this._refreshTicket = null;
+      this._resetReplay?.();
+      this._scheduleRefresh(0);
+    };
+    dashEvents.addEventListener('orchestrator-view-changed', this._onTaskView);
+    this._cardPicker.addEventListener('change', () => {
+      let chatId = activeRouteChatId();
+      let cardId = this._cardPicker.value;
+      this._resetReplay?.();
+      this._refreshTicket = null;
+      this._targetCard = cardId;
+      if (this._levelPicker.value === 'auto') this._levelPicker.value = 'task';
+      if (this._levelPicker.value === 'task') dashEmit('graph-task-selected', { chatId, cardId });
+      this._scheduleRefresh(0);
+    });
+    for (let input of [this._from, this._to]) input.addEventListener('change', () => this._scheduleRefresh(0));
     let timeWindowSelect = this.querySelector('[data-field="time-window"]');
     if (timeWindowSelect) {
       timeWindowSelect.value = normalizeGraphWindow(this._timeWindow ?? LEVEL_DEFAULT_WINDOW.task);
@@ -334,12 +364,14 @@ export class AgentProcessGraph extends Symbiote {
 
   // A layout move disconnects and reconnects the panel without a new initCallback, so teardown waits for destroy.
   destroyCallback() {
+    dashEvents.removeEventListener('orchestrator-view-changed', this._onTaskView);
     window.removeEventListener('hashchange', this._onRoute);
     dashEvents.removeEventListener('active-chat-changed', this._onRoute);
     dashEvents.removeEventListener('chat-updated', this._onChatUpdate);
     dashEvents.removeEventListener('chats-updated', this._onChatsUpdate);
     dashEvents.removeEventListener('chat-live-updated', this._onChatLiveUpdate);
     this._layoutAlgorithmSelect?.removeEventListener('change', this._onLayoutAlgorithmChange);
+    this._toolbarObserver?.disconnect();
     this._resizeObserver?.disconnect();
     clearTimeout(this._refreshTimer);
     clearInterval(this._replayTimer);
@@ -386,6 +418,8 @@ export class AgentProcessGraph extends Symbiote {
     clearTimeout(this._expiryTimer);
     let selected = this._levelPicker.value;
     let meta = dashState.chats?.find(item => item.id === chatId);
+    let view = dashState.orchestratorViews.get(chatId);
+    if (view?.startsWith('task:')) meta = { ...meta, workItemKey: view.slice(5) };
     let level = selected === 'auto' ? (meta?.workItemKey ? 'task' : meta?.workflowTasks?.length ? 'project' : null) : selected;
     if (level) {
       try {
@@ -395,6 +429,9 @@ export class AgentProcessGraph extends Symbiote {
       }
       return;
     }
+    this._steps.hidden = true;
+    this._canvasGraph.hidden = false;
+    this._mode.hidden = true;
     this._cardPicker.hidden = true;
     if (!chatId) {
       this._renderEmpty(tPortal('text.noChatsNew'));
@@ -466,7 +503,8 @@ export class AgentProcessGraph extends Symbiote {
     let detail = level === 'task' || level === 'archive';
     let projectId = level === 'project' ? meta?.projectId ?? dashState.activeProjectId : null;
     if (level === 'project' && !projectId) return this._renderEmpty('Select a project');
-    let selected = this._levelPicker.value === 'auto' ? meta?.workItemKey : this._targetCard || this._cardPicker.value;
+    let selected = this._targetCard || (level === 'task' && meta?.workItemKey) || this._cardPicker.value;
+    if (detail && level === 'task' && meta?.workflowTasks?.length) projectId = meta.projectId;
     let key = [level, projectId, selected].join(':');
     let history = this._replayAt != null && this._historyKey === key ? this._history : null;
     if (!history) {
@@ -478,8 +516,13 @@ export class AgentProcessGraph extends Symbiote {
       history = overview;
       if (detail) {
         let cards = overview.cards.filter(card => level !== 'archive' || card.closed);
+        if (level === 'task' && meta?.workflowTasks?.length) {
+          let ids = new Set(meta.workflowTasks.map(task => task.id));
+          cards = cards.filter(card => ids.has(card.id));
+        }
         this._cardPicker.replaceChildren(...cards.map(card => new Option(card.title || card.id, card.id)));
         if (!cards.length) return this._renderEmpty('No tasks');
+        if (level === 'task' && meta?.workItemKey && !cards.some(card => card.id === selected)) return this._renderEmpty('Task unavailable');
         if (cards.some(card => card.id === selected)) this._cardPicker.value = selected;
         this._targetCard = null;
         history = await fetchJson('/api/chats/process-history?cardId=' + encodeURIComponent(this._cardPicker.value));
@@ -500,6 +543,10 @@ export class AgentProcessGraph extends Symbiote {
     let frame = processFrame(history, { at, from, live });
     let model = buildHistoryGraph(history, frame, { level, live, from });
     if (!model.nodes.length) return this._renderEmpty('No recorded activity');
+    this._mode.hidden = !detail;
+    this._steps.hidden = !detail || this._mode.value !== 'steps';
+    this._canvasGraph.hidden = !this._steps.hidden;
+    if (!this._steps.hidden) renderProcessSteps(this._steps, history.cards[0], frame, live);
     let canvas = buildAgentProcessCanvasGraphModel(model);
     let changed = this._layoutKey !== processGraphLayoutKey(key);
     this._layoutKey = processGraphLayoutKey(key);
@@ -511,11 +558,33 @@ export class AgentProcessGraph extends Symbiote {
     if (changed) this._canvasGraph?.setLayoutSnapshot?.(normalizeLayoutSnapshot(readLayout(this._layoutKey)));
     this._attachNodeDetails(model, canvas);
     this._canvasGraph?.setGraphModel(canvas);
-    this._followNode(model, meta ?? {});
+    if (this._steps.hidden && !changed && this._previousFrame?.at <= frame.at) {
+      let before = new Map(this._previousFrame.runs.map(run => [run.id, run]));
+      let visible = new Set(model.nodes.map(node => node.id));
+      let incoming = new Map(model.edges.filter(edge => edge.label !== 'retry')
+        .map(edge => [edge.target.nodeId, edge.source.nodeId]));
+      for (let run of frame.runs) {
+        if (!visible.has(run.id)) continue;
+        let last = before.get(run.id);
+        if (!last && run.start > this._previousFrame.at) this._canvasGraph.queueTransitionMarkers?.(run.cardId, [run.id]);
+        else if (last && !last.end && run.end) this._canvasGraph.queueTransitionMarkers?.(run.id, [run.cardId]);
+        else if (last && run.events.some(event => event.type === 'tool' && event.ts > this._previousFrame.at)) {
+          this._canvasGraph.queueTransitionMarkers?.(incoming.get(run.id) ?? run.cardId, [run.id], { transitionMs: 400 });
+          this._canvasGraph.pulseNode?.(run.id, 800);
+        }
+      }
+    }
+    this._previousFrame = frame;
+    if (!this._steps.hidden && this._follow) {
+      let rows = this._steps.querySelectorAll('li');
+      let focus = this._steps.querySelector('li[data-status="running"]') ?? rows[frame.runs.length - 1];
+      if (focus) this._steps.scrollTop = focus.offsetTop - this._steps.clientHeight / 2;
+    } else this._followNode(model, meta ?? {});
     this._renderStats(model);
     this._renderDevelopmentMapSummary(null);
     this._setEmpty(false);
-    if (changed && !this._follow) this._fitAfterLayout();
+    if (!this._canvasGraph.hidden && !this._follow && (changed || this._wasSteps)) this._fitAfterLayout();
+    this._wasSteps = !this._steps.hidden;
     if (live && Number.isFinite(GRAPH_WINDOWS[windowName])) {
       let next = frame.runs.reduce((time, run) => run.end > from ? Math.min(time, run.end - from) : time, Infinity);
       if (Number.isFinite(next)) this._expiryTimer = setTimeout(() => this._scheduleRefresh(0), next + 50);
@@ -526,6 +595,10 @@ export class AgentProcessGraph extends Symbiote {
     let summary = summarizeAgentProcessGraphModel(model);
     let developmentMap = summary.metadata.developmentMap || null;
     if (!this._stats) return;
+    if (!this._steps.hidden && summary.metadata.stageCount != null) {
+      this._stats.replaceChildren(this._stat('stages', summary.metadata.stageCount), this._stat('tools', summary.metadata.toolCount));
+      return;
+    }
     let stats = [
       this._stat('nodes', summary.nodes),
       this._stat('edges', summary.edges),
@@ -686,6 +759,7 @@ export class AgentProcessGraph extends Symbiote {
   }
 
   _setEmpty(isEmpty) {
+    if (isEmpty) this._steps.hidden = true;
     if (this._empty) this._empty.hidden = !isEmpty;
   }
 
@@ -829,6 +903,11 @@ export class AgentProcessGraph extends Symbiote {
       clearInterval(this._replayTimer);
       this._replayTimer = null;
     };
+    this._resetReplay = () => {
+      stop();
+      this._replayAt = null;
+      slider.hidden = speed.hidden = true;
+    };
     let seek = () => {
       let span = this._replaySpan || historySpan([]);
       this._replayAt = span.from + (span.to - span.from) * (Number(slider.value) / 1000);
@@ -874,6 +953,7 @@ export class AgentProcessGraph extends Symbiote {
     if (!target && node?.params?.cardId) {
       this._levelPicker.value = 'task';
       this._targetCard = node.params.cardId;
+      dashEmit('graph-task-selected', { chatId: activeRouteChatId(), cardId: this._targetCard });
       this._timeWindow = null;
       this._scheduleRefresh(0);
       return;

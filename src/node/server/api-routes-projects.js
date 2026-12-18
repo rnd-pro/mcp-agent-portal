@@ -9,7 +9,7 @@ import { mergeClientChatMessages } from '../chat-events/chat-event.js';
 import { updateChatSettings } from '../chat-events/config-events.js';
 import { createProjectOrchestrators } from '../project-orchestrators.js';
 import { processHistory } from '../orchestration/process-history.js';
-import { taskHistory } from '../orchestration/task-history.js';
+import { taskHistory, taskPresentation } from '../orchestration/task-history.js';
 import { agentState, createChatLifecycle } from '../orchestration/chat-lifecycle.js';
 import { projectTabsFor } from '../project-tabs.js';
 import { projectTabSummary } from '../project-tab-summary.js';
@@ -243,7 +243,7 @@ export function createProjectRoutes(deps = {}) {
               needsOwner: Boolean(card?.metadata?.awaitingHuman),
               done: Boolean(chat.archivedAt || chat.lastTaskStatus === 'done'),
             });
-            return { ...chat, workItemKey, taskTitle: card?.title, agentState: state.state };
+            return { ...chat, workItemKey, taskTitle: card && taskPresentation(card).title, agentState: state.state };
           }
           chat = { ...chat, workflowTasks: history.tasks(chat.id) };
           if (!inboxes || chat.pendingTaskId) return chat;

@@ -1,6 +1,22 @@
 import { orchestratorViewMessages } from '../../iso/orchestrator-views.js';
 
 /**
+ * @param {object} card
+ * @returns {object}
+ */
+export function taskPresentation(card) {
+  let tracker = card.metadata?.tracker;
+  let number = tracker?.taskNumber || tracker?.rowKey;
+  let prefix = /^\d+$/.test(String(number)) ? '#' + number + ' ' : '';
+  let title = card.title || card.id;
+  return {
+    title: prefix && !title.startsWith(prefix) ? prefix + title : title,
+    goalId: card.entityRefs?.goalId,
+    paused: Boolean(card.blockers?.some(reason => /^Owner pause\b/i.test(String(reason)))),
+  };
+}
+
+/**
  * @param {object} graph
  * @returns {object}
  */
@@ -30,7 +46,7 @@ export function taskHistory(graph) {
   let closed = card => boards[card.boardId]?.columns?.find(column => column.id === card.columnId)?.automation?.action === 'close';
   let tasks = chatId => [...new Set((byChat.get(chatId) ?? []).map(run => run.cardId))]
     .map(id => cards[id]).filter(Boolean)
-    .map(card => ({ id: card.id, title: card.title, archived: closed(card), stages: (stages.get(card.id) ?? []).sort((a, b) => a.startedAt - b.startedAt) }));
+    .map(card => ({ id: card.id, ...taskPresentation(card), archived: closed(card), stages: (stages.get(card.id) ?? []).sort((a, b) => a.startedAt - b.startedAt) }));
   let annotate = message => {
     let ids = new Set([...(message.cardIds ?? []), message.cardId, message.links?.cardId].filter(Boolean));
     for (let id of [...(message.taskIds ?? []), message.taskId, message.links?.taskId]) {

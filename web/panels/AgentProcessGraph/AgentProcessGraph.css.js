@@ -10,8 +10,81 @@ canvas-graph {
   height: 100%;
 }
 
+graph-explorer-shell .graph-explorer-toolbar.apg-toolbar {
+  flex-wrap: nowrap;
+  justify-content: flex-start;
+  align-items: center;
+  scrollbar-width: thin;
+}
+graph-explorer-shell .apg-toolbar:has([data-field="presentation"]:not([hidden])) {
+  flex-wrap: wrap;
+  max-height: 94px;
+  overflow: auto;
+}
+graph-explorer-shell:has(.apg-steps:not([hidden])) .apg-toolbar :is([data-action="fit"], .apg-layout-picker:last-child) { display: none; }
+.apg-toolbar > * { flex-shrink: 0; }
+.apg-toolbar > .graph-explorer-btn { min-width: 26px; }
+.apg-toolbar > .apg-layout-picker { min-width: 92px; }
+.apg-toolbar > .apg-layout-picker span { display: none; }
+.apg-toolbar > .apg-layout-picker select { width: 100%; }
 .apg-toolbar {
   min-width: 0;
+  overflow-x: auto;
+}
+.apg-toolbar > select {
+  min-width: 88px;
+  max-width: 140px;
+}
+graph-explorer-shell .apg-steps:not([hidden]) {
+  position: absolute;
+  display: block;
+  z-index: 2;
+  inset: var(--steps-top, 82px) 0 38px;
+  overflow: auto;
+  pointer-events: auto;
+  padding: 0 14px 14px;
+  font: 13px/1.5 var(--sn-font);
+  background: var(--sn-sys-surface);
+  overflow-wrap: anywhere;
+}
+.apg-steps header {
+  position: sticky;
+  top: 0;
+  padding: 10px 0;
+  background: var(--sn-sys-surface);
+  font-weight: 600;
+  z-index: 1;
+}
+.apg-steps strong { display: block; color: #db9b3a; }
+.apg-steps ol { margin: 8px 0 0 8px; padding: 0; list-style: none; }
+.apg-steps li {
+  position: relative;
+  padding: 0 0 12px 18px;
+  border-left: 2px solid var(--sn-sys-outline-variant, #6668);
+  --dot: #8c98ad;
+}
+.apg-steps li::before {
+  content: '';
+  position: absolute;
+  left: -6px;
+  top: 5px;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--dot);
+}
+.apg-steps li:is([data-status="error"],[data-status="failed"]) { --dot: #e46b61; }
+.apg-steps li[data-status="completed"] { --dot: #39b381; }
+.apg-steps li[data-status="running"] { --dot: #599bff; }
+.apg-steps li:is([data-status="paused"],[data-status="recovery_detected"]) { --dot: #db9b3a; }
+.apg-steps li[data-status="running"]::before { box-shadow: 0 0 0 4px #599bff40; }
+.apg-steps b { margin-left: 8px; font-size: 11px; color: var(--dot); }
+.apg-steps summary { cursor: pointer; }
+.apg-steps details > div { padding: 6px; background: var(--sn-sys-surface-raised); }
+.apg-steps small {
+  display: block;
+  color: var(--sn-sys-on-surface-dim);
+  font-size: 11px;
 }
 
 .apg-layout-picker {

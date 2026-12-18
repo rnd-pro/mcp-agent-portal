@@ -20,6 +20,10 @@ export default `
         <option value="task">Task</option>
         <option value="archive">Archive</option>
       </select>
+      <select data-field="presentation" aria-label="Presentation" hidden>
+        <option value="steps">Stages</option>
+        <option value="map">Map</option>
+      </select>
       <select data-field="card" aria-label="Task" hidden></select>
       <input data-field="from" type="datetime-local" aria-label="From" hidden>
       <input data-field="to" type="datetime-local" aria-label="Until" hidden>
@@ -59,6 +63,7 @@ export default `
       </label>
     </div>
     <canvas-graph slot="canvas"></canvas-graph>
+    <section slot="overlay" class="apg-steps" hidden></section>
     <div slot="overlay" class="apg-empty" data-empty>
       <span class="material-symbols-outlined">account_tree</span>
       <span ref="emptyText"></span>

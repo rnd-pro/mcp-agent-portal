@@ -4,7 +4,7 @@ import { it } from 'node:test';
 import { getStateGraph } from '../../src/node/state-graph.js';
 import { createChatLifecycle, chatVisibility } from '../../src/node/orchestration/chat-lifecycle.js';
 import { createOrchestratorInboxes } from '../../src/node/orchestration/orchestrator-inbox.js';
-import { taskHistory } from '../../src/node/orchestration/task-history.js';
+import { taskHistory, taskPresentation } from '../../src/node/orchestration/task-history.js';
 import { handleConsultationTool } from '../../src/node/proxy/consultation-tools.js';
 import { processFrame } from '../../web/services/graph-time-window.js';
 
@@ -85,4 +85,22 @@ it('limits replay to observed events and withholds future results', () => {
   assert.equal(frame.runs[0].status, 'running');
   assert.deepEqual(frame.runs[0].events, [{ ts: 12, end: null, status: 'running' }]);
   assert.equal(processFrame(history, { at: 21 }).runs[0].usage.input, 77);
+});
+
+it('uses the tracker number or legacy row and preserves an owner hold independently of the goal', () => {
+  let card = { title: 'Work', blockers: ['Owner pause: review'], metadata: { tracker: { rowKey: '9' } } };
+  assert.equal(taskPresentation(card).title, '#9 Work');
+  assert.equal(taskPresentation(card).paused, true);
+  card.metadata.tracker.taskNumber = 13;
+  assert.equal(taskPresentation(card).title, '#13 Work');
+  card.blockers = ['Dependency'];
+  assert.equal(taskPresentation(card).paused, false);
+});
+
+it('shows recorded usage for a paused run without a completion timestamp only after it was recorded', () => {
+  let run = { start: 5, end: null, recordedAt: 15, status: 'paused', usage: { input: 77 }, events: [] };
+  let history = { at: 25, events: [], runs: [run] };
+  assert.equal(processFrame(history, { at: 10 }).runs[0].usage, null);
+  assert.equal(processFrame(history, { at: 15 }).runs[0].usage.input, 77);
+  assert.equal(processFrame(history, { live: true }).runs[0].status, 'paused');
 });
