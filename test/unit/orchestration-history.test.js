@@ -6,6 +6,7 @@ import { createChatLifecycle, chatVisibility } from '../../src/node/orchestratio
 import { createOrchestratorInboxes } from '../../src/node/orchestration/orchestrator-inbox.js';
 import { taskHistory, taskPresentation } from '../../src/node/orchestration/task-history.js';
 import { handleConsultationTool } from '../../src/node/proxy/consultation-tools.js';
+import { processHistory } from '../../src/node/orchestration/process-history.js';
 import { processFrame } from '../../web/services/graph-time-window.js';
 
 it('coalesces admission retries and preserves the next card across a shared session turn', () => {
@@ -103,4 +104,22 @@ it('shows recorded usage for a paused run without a completion timestamp only af
   assert.equal(processFrame(history, { at: 10 }).runs[0].usage, null);
   assert.equal(processFrame(history, { at: 15 }).runs[0].usage.input, 77);
   assert.equal(processFrame(history, { live: true }).runs[0].status, 'paused');
+});
+
+it('infers a missing project only from unambiguous orchestrator history without changing the card', () => {
+  let card = { id: 'legacy' };
+  let state = {
+    workflowCards: { legacy: card },
+    projectOrchestrators: { a: { chatId: 'first', projectId: 'one' }, b: { chatId: 'other', projectId: 'two' } },
+    workflowRuns: [{ cardId: card.id, sessionChatId: 'first', startedAt: 1 }],
+  };
+  let graph = { get: key => state[key] };
+  let scoped = () => processHistory(graph, { projectId: 'one' });
+  assert.equal(scoped().cards[0].projectId, 'one');
+  assert.equal(scoped().runs.length, 1);
+  assert.equal(card.projectId, undefined);
+  state.workflowRuns.push({ cardId: card.id, sessionChatId: 'other', startedAt: 2 });
+  assert.equal(scoped().cards.length, 0);
+  card.projectId = 'one';
+  assert.equal(scoped().cards.length, 1);
 });

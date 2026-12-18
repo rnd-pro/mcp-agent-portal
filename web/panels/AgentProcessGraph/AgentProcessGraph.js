@@ -292,7 +292,7 @@ export class AgentProcessGraph extends Symbiote {
     this._cardPicker = this.querySelector('[data-field="card"]');
     this._from = this.querySelector('[data-field="from"]');
     this._to = this.querySelector('[data-field="to"]');
-    if (location.hash.startsWith('#dashboard')) this._levelPicker.value = 'dashboard';
+    if (!activeRouteChatId() && location.hash.startsWith('#dashboard')) this._levelPicker.value = 'dashboard';
     this._levelPicker.addEventListener('change', () => {
       this._resetReplay?.();
       this._timeWindow = null;
@@ -302,6 +302,7 @@ export class AgentProcessGraph extends Symbiote {
     this._onTaskView = ({ detail }) => {
       if (detail.chatId !== activeRouteChatId()) return;
       this._levelPicker.value = 'auto';
+      this._from.hidden = this._to.hidden = true;
       this._targetCard = null;
       this._timeWindow = null;
       this._refreshTicket = null;
@@ -416,9 +417,23 @@ export class AgentProcessGraph extends Symbiote {
     let chatId = activeRouteChatId();
     let ticket = this._refreshTicket = Symbol();
     clearTimeout(this._expiryTimer);
+    if (this._scopeChatId !== chatId) {
+      this._scopeChatId = chatId;
+      if (chatId) {
+        this._levelPicker.value = 'auto';
+        this._targetCard = null;
+        this._timeWindow = null;
+        this._from.hidden = this._to.hidden = true;
+        this._resetReplay?.();
+      }
+    }
     let selected = this._levelPicker.value;
     let meta = dashState.chats?.find(item => item.id === chatId);
     let view = dashState.orchestratorViews.get(chatId);
+    if (!view && selected === 'auto' && meta?.activeGoalId) {
+      let task = meta.workflowTasks?.find(item => item.goalId === meta.activeGoalId);
+      if (task) view = 'task:' + task.id;
+    }
     if (view?.startsWith('task:')) meta = { ...meta, workItemKey: view.slice(5) };
     let level = selected === 'auto' ? (meta?.workItemKey ? 'task' : meta?.workflowTasks?.length ? 'project' : null) : selected;
     if (level) {
@@ -505,7 +520,7 @@ export class AgentProcessGraph extends Symbiote {
     if (level === 'project' && !projectId) return this._renderEmpty('Select a project');
     let selected = this._targetCard || (level === 'task' && meta?.workItemKey) || this._cardPicker.value;
     if (detail && level === 'task' && meta?.workflowTasks?.length) projectId = meta.projectId;
-    let key = [level, projectId, selected].join(':');
+    let key = [level, projectId, detail ? selected : null].join(':');
     let history = this._replayAt != null && this._historyKey === key ? this._history : null;
     if (!history) {
       let params = new URLSearchParams();
@@ -550,6 +565,10 @@ export class AgentProcessGraph extends Symbiote {
     let canvas = buildAgentProcessCanvasGraphModel(model);
     let changed = this._layoutKey !== processGraphLayoutKey(key);
     this._layoutKey = processGraphLayoutKey(key);
+    if (!changed && (level === 'global' || level === 'dashboard') && this._previousFrame?.at <= frame.at) {
+      let ids = new Set(model.nodes.map(node => node.id));
+      if (this._lastModel?.nodes.some(node => !ids.has(node.id))) this._fadePreviousFrame();
+    }
     this._lastModel = model;
     this._lastCanvasModel = canvas;
     this._childChatIds = new Set(history.runs.map(run => run.chatId));
@@ -589,6 +608,23 @@ export class AgentProcessGraph extends Symbiote {
       let next = frame.runs.reduce((time, run) => run.end > from ? Math.min(time, run.end - from) : time, Infinity);
       if (Number.isFinite(next)) this._expiryTimer = setTimeout(() => this._scheduleRefresh(0), next + 50);
     }
+  }
+
+  // Preserve the outgoing pixels only. Removed nodes are no longer interactive.
+  _fadePreviousFrame() {
+    let canvas = this._canvasGraph.querySelector('canvas');
+    if (!canvas?.width || !canvas.height || matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+    let layer = document.createElement('canvas');
+    layer.width = canvas.width;
+    layer.height = canvas.height;
+    layer.style.pointerEvents = 'none';
+    layer.setAttribute('aria-hidden', 'true');
+    let context = layer.getContext('2d');
+    if (!context) return;
+    context.drawImage(canvas, 0, 0);
+    canvas.after(layer);
+    let fade = layer.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 360, easing: 'ease-out' });
+    fade.onfinish = fade.oncancel = () => layer.remove();
   }
 
   _renderStats(model) {

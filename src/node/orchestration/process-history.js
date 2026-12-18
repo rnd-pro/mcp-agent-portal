@@ -7,7 +7,14 @@ import { taskHistory, taskPresentation } from './task-history.js';
  */
 export function processHistory(graph, { projectId, cardId } = {}) {
   let history = taskHistory(graph);
+  let projects = new Map(Object.values(graph.get('projectOrchestrators') ?? {})
+    .filter(record => record.projectId).map(record => [record.chatId, record.projectId]));
   let cards = Object.values(graph.get('workflowCards') ?? {})
+    .map(card => {
+      if (card.projectId) return card;
+      let linked = new Set(Array.from(history.byCard.get(card.id) ?? [], id => projects.get(id)).filter(Boolean));
+      return linked.size === 1 ? { ...card, projectId: linked.values().next().value } : card;
+    })
     .filter(card => (!projectId || projectId === card.projectId) && (!cardId || card.id === cardId));
   let allowed = new Set(cards.map(card => card.id));
   let runs = [];
