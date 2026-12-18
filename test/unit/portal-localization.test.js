@@ -186,6 +186,63 @@ describe('portal localization bootstrap', () => {
     }
   });
 
+  it('localizes only a subtree added to the document, not the whole body again', async () => {
+    configurePortalLocalization({
+      location: { pathname: '/', search: '?locale=ru' },
+      document: { documentElement: { dataset: {}, lang: '', dir: '' } },
+    });
+
+    let callbacks = [];
+    let OriginalObserver = globalThis.MutationObserver;
+    globalThis.MutationObserver = class {
+      constructor(callback) {
+        callbacks.push(callback);
+      }
+
+      observe() {}
+
+      disconnect() {}
+    };
+    let textNode = { nodeType: 3, nodeValue: 'Voice Input', parentElement: null };
+    let talkedRoots = [];
+    let ownerDocument = {
+      createTreeWalker(root) {
+        talkedRoots.push(root);
+        let done = false;
+        return {
+          nextNode() {
+            if (done) return null;
+            done = true;
+            return root === added ? textNode : null;
+          },
+        };
+      },
+    };
+    let added = {
+      nodeType: 1,
+      matches: () => false,
+      getAttribute: () => null,
+      querySelectorAll: () => [],
+      ownerDocument,
+    };
+    let body = {
+      nodeType: 1,
+      matches: () => false,
+      querySelectorAll: () => [],
+      ownerDocument,
+    };
+    try {
+      installPortalDomLocalization({ document: { body } });
+      talkedRoots = [];
+      callbacks[0]([{ type: 'childList', addedNodes: [added] }]);
+      await Promise.resolve();
+      assert.deepEqual(talkedRoots, [added]);
+      assert.equal(textNode.nodeValue, 'Голосовой ввод');
+    } finally {
+      globalThis.MutationObserver = OriginalObserver;
+    }
+  });
+
   it('localizes open shadow roots and provider tree attributes', () => {
     configurePortalLocalization({
       location: { pathname: '/demos/agent-portal-vr/', search: '?locale=es' },

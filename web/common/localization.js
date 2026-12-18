@@ -152,7 +152,9 @@ export function tPortal(key, params = {}) {
 }
 
 // Feature catalogs take part too, so library text the Portal cannot pass can be matched by a feature portal.text.* key.
+let englishTextLookup = null;
 function getEnglishTextLookup() {
+  if (englishTextLookup) return englishTextLookup;
   let lookup = new Map();
   for (let [key, value] of Object.entries(PORTAL_MESSAGES.en)) {
     if (
@@ -165,7 +167,8 @@ function getEnglishTextLookup() {
     lookup.set(value, key);
   }
   lookup.set(PORTAL_LOCALE_MESSAGES.en['portal.chat.placeholder.ready'], 'portal.chat.placeholder.ready');
-  return lookup;
+  englishTextLookup = lookup;
+  return englishTextLookup;
 }
 
 function translateExactText(value) {
@@ -202,16 +205,21 @@ function localizeTextNodes(root) {
   }
 }
 
+function localizeNodeAttributes(node, attributeName = '') {
+  if (!node?.getAttribute || node.matches?.('[data-no-localize], .no-localize')) return;
+  if (attributeName && !TRANSLATABLE_ATTRIBUTES.includes(attributeName)) return;
+  for (let attr of attributeName ? [attributeName] : TRANSLATABLE_ATTRIBUTES) {
+    let value = node.getAttribute(attr);
+    if (!value) continue;
+    let translated = translateExactText(value);
+    if (translated !== value) node.setAttribute(attr, translated);
+  }
+}
+
 function localizeAttributes(root) {
   let nodes = root.querySelectorAll ? [root, ...root.querySelectorAll('*')] : [root];
   for (let node of nodes) {
-    if (!node.getAttribute || node.matches?.('[data-no-localize], .no-localize')) continue;
-    for (let attr of TRANSLATABLE_ATTRIBUTES) {
-      let value = node.getAttribute(attr);
-      if (!value) continue;
-      let translated = translateExactText(value);
-      if (translated !== value) node.setAttribute(attr, translated);
-    }
+    localizeNodeAttributes(node);
   }
 }
 
@@ -242,17 +250,10 @@ export function installPortalDomLocalization(options = {}) {
     return null;
   }
 
-  let observer = new MutationObserver(() => {
-    if (pending) return;
-    pending = true;
-    queueMicrotask(() => {
-      pending = false;
-      observeLocalizationRoots(doc.body);
-      localizePortalTree(doc.body);
-    });
-  });
+  let pending = false;
+  let pendingRecords = [];
 
-  function observeLocalizationRoots(root) {
+  let observeLocalizationRoots = (root) => {
     if (!root || observedLocalizationRoots.has(root)) return;
     observedLocalizationRoots.add(root);
     observer.observe(root, {
@@ -264,9 +265,40 @@ export function installPortalDomLocalization(options = {}) {
     for (let shadowRoot of getShadowRoots(root)) {
       observeLocalizationRoots(shadowRoot);
     }
-  }
+  };
 
-  let pending = false;
+  let localizeAddedNodes = (record) => {
+    for (let node of record.addedNodes) {
+      if (node.nodeType === 3) {
+        if (!shouldSkipTextNode(node)) node.nodeValue = translateExactText(node.nodeValue);
+        continue;
+      }
+      if (node.nodeType !== 1) continue;
+      localizeTextNodes(node);
+      localizeAttributes(node);
+      for (let shadowRoot of getShadowRoots(node)) localizePortalTree(shadowRoot);
+      for (let shadowRoot of getShadowRoots(node)) observeLocalizationRoots(shadowRoot);
+    }
+  };
+
+  let observer = new MutationObserver((records) => {
+    pendingRecords.push(...records);
+    if (pending) return;
+    pending = true;
+    queueMicrotask(() => {
+      pending = false;
+      let batch = pendingRecords;
+      pendingRecords = [];
+      for (let record of batch) {
+        if (record.type === 'attributes') {
+          localizeNodeAttributes(record.target, record.attributeName);
+        } else if (record.type === 'childList') {
+          localizeAddedNodes(record);
+        }
+      }
+    });
+  });
+
   observeLocalizationRoots(doc.body);
   localizePortalTree(doc.body);
   return observer;
