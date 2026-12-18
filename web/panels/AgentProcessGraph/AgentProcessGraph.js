@@ -22,7 +22,6 @@ import template from './AgentProcessGraph.tpl.js';
 import css from './AgentProcessGraph.css.js';
 
 const DEFAULT_LAYOUT_ALGORITHM = 'organic';
-const PROCESS_GRAPH_MESSAGE_LIMIT = 160;
 const LAYOUT_ALGORITHMS = new Set(['organic', 'oil-cloud', 'spring']);
 const LAYOUT_ALGORITHM_PATH = 'ui/preferences/agentProcessGraph/layoutAlgorithm';
 const LAYOUT_ALGORITHM_KEY = 'agent-process-graph:layout-algorithm';
@@ -197,40 +196,8 @@ async function fetchJson(url, options = {}) {
   return res.json();
 }
 
-async function fetchChat(chatId) {
-  if (!chatId) return null;
-  let [chat, page] = await Promise.all([
-    fetchJson('/api/chats/get', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ id: chatId, includeMessages: false }),
-    }),
-    fetchJson('/api/chats/messages/page', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ chatId, limit: PROCESS_GRAPH_MESSAGE_LIMIT }),
-    }),
-  ]);
-  if (chat?.error || page?.error) return null;
-  return {
-    ...chat,
-    messages: Array.isArray(page.messages) ? page.messages : [],
-    messageCount: page.total,
-    messageWindow: {
-      startIndex: page.start,
-      count: Math.max(0, page.end - page.start),
-      totalItems: page.total,
-      hasOlder: Boolean(page.hasBefore),
-      hasNewer: Boolean(page.hasAfter),
-      start: page.start,
-      end: page.end,
-    },
-  };
-}
-
-async function fetchAgents() {
-  let result = await fetchJson(`/api/agents?ts=${Date.now()}`).catch(() => ({ agents: [] }));
-  return Array.isArray(result.agents) ? result.agents : [];
+function unpackEvent([ts, type, messageIndex, name, status, end, chatId]) {
+  return { ts, type, messageIndex, name, status, end, chatId };
 }
 
 function collectDescendantMetas(chats = [], rootChatId, limit = 24) {
@@ -363,6 +330,8 @@ export class AgentProcessGraph extends Symbiote {
     dashEvents.addEventListener('chat-live-updated', this._onChatLiveUpdate);
 
     this._resizeObserver = new ResizeObserver(() => {
+      if (this.clientWidth && !this._visibleWidth) this._scheduleRefresh(0);
+      this._visibleWidth = this.clientWidth;
       if (!this._hasRestoredLayout) this._fit({ soft: true });
     });
     this._resizeObserver.observe(this);
@@ -403,6 +372,7 @@ export class AgentProcessGraph extends Symbiote {
   }
 
   _handleChatLiveUpdate(detail = {}) {
+    if (detail.source === 'meta') return;
     let eventChatId = detail.id || detail.chatId || null;
     let chatId = activeRouteChatId();
     if (!chatId || !eventChatId) return;
@@ -413,7 +383,7 @@ export class AgentProcessGraph extends Symbiote {
 
   _scheduleRefresh(delay = 80) {
     clearTimeout(this._refreshTimer);
-    if (this._hiddenRefresh.postpone()) return;
+    if (this._hiddenRefresh.postpone() || !this.clientWidth) return;
     this._refreshTimer = setTimeout(() => {
       if (!this._hiddenRefresh.postpone()) this._refresh();
     }, delay);
@@ -435,14 +405,14 @@ export class AgentProcessGraph extends Symbiote {
       }
     }
     let selected = this._levelPicker.value;
-    let meta = dashState.chats?.find(item => item.id === chatId);
+    let meta = dashState.chats?.find(item => item.id === chatId || item.previousChatIds?.includes(chatId));
     let view = dashState.orchestratorViews.get(chatId);
     if (!view && selected === 'auto' && meta?.activeGoalId) {
       let task = meta.workflowTasks?.find(item => item.goalId === meta.activeGoalId);
       if (task) view = 'task:' + task.id;
     }
     if (view?.startsWith('task:')) meta = { ...meta, workItemKey: view.slice(5) };
-    let level = selected === 'auto' ? (meta?.workItemKey ? 'task' : meta?.workflowTasks?.length ? 'project' : null) : selected;
+    let level = selected === 'auto' ? (meta?.workItemKey ? 'task' : meta?.workflowTasks && meta.projectId ? 'project' : meta?.isMain ? 'global' : null) : selected;
     if (level) {
       try {
         await this._showHistory(level, meta, ticket);
@@ -461,23 +431,14 @@ export class AgentProcessGraph extends Symbiote {
     }
 
     try {
-      let [chat, chatListResult, agents] = await Promise.all([
-        fetchChat(chatId),
-        fetchJson('/api/chats').catch(() => ({ chats: dashState.chats || [] })),
-        fetchAgents(),
-      ]);
-      if (!chat) {
-        this._renderEmpty(tPortal('text.selectChat'));
-        return;
-      }
+      let chats = dashState.chats || [];
+      let chat = meta;
+      if (!chat) return this._renderEmpty(tPortal('text.selectChat'));
       let chatChanged = this._currentChatId !== chat.id;
       this._currentChatId = chat.id;
-
-      let chats = chatListResult.chats || dashState.chats || [];
-      let childMetas = collectDescendantMetas(chats, chat.id);
-      this._childChatIds = new Set(childMetas.map(child => child.id));
-      let childChats = (await Promise.all(childMetas.map(child => fetchChat(child.id).catch(() => child))))
-        .filter(Boolean);
+      let childChats = collectDescendantMetas(chats, chat.id);
+      this._childChatIds = new Set(childChats.map(child => child.id));
+      let agents = [];
       let developmentMap = await fetchDevelopmentMap({
         chatId: chat.id,
         taskId: chat.pendingTaskId || '',
@@ -498,7 +459,7 @@ export class AgentProcessGraph extends Symbiote {
         childChats = filterChatsByWindow(childChats, windowOptions);
       }
       let graphModel = buildAgentProcessGraphModel({ chat, chats, childChats, agents, developmentMap });
-      let canvasModel = buildAgentProcessCanvasGraphModel({ chat, chats, childChats, agents, developmentMap });
+      let canvasModel = buildAgentProcessCanvasGraphModel(graphModel);
       let savedSnapshot = normalizeLayoutSnapshot(readLayout(processGraphLayoutKey(chat.id)));
       let layoutSnapshot = isLayoutSnapshotUsable(savedSnapshot, canvasModel) ? savedSnapshot : null;
       this._layoutKey = processGraphLayoutKey(chat.id);
@@ -532,7 +493,9 @@ export class AgentProcessGraph extends Symbiote {
     if (!history) {
       let params = new URLSearchParams();
       if (projectId) params.set('projectId', projectId);
-      let overview = await fetchJson('/api/chats/process-history?' + params);
+      let overview = level === 'task' && meta?.workflowTasks?.length
+        ? { cards: meta.workflowTasks }
+        : await fetchJson('/api/chats/process-history?' + params);
       if (ticket !== this._refreshTicket) return;
       this._cardPicker.hidden = !detail;
       history = overview;
@@ -547,7 +510,9 @@ export class AgentProcessGraph extends Symbiote {
         if (level === 'task' && meta?.workItemKey && !cards.some(card => card.id === selected)) return this._renderEmpty('Task unavailable');
         if (cards.some(card => card.id === selected)) this._cardPicker.value = selected;
         this._targetCard = null;
-        history = await fetchJson('/api/chats/process-history?cardId=' + encodeURIComponent(this._cardPicker.value));
+        history = await fetchJson('/api/chats/process-history?compact=1&cardId=' + encodeURIComponent(this._cardPicker.value));
+        history.events = history.events.map(unpackEvent);
+        for (let run of history.runs) run.events = run.events.map(unpackEvent);
         if (ticket !== this._refreshTicket) return;
       }
       this._historyKey = key;

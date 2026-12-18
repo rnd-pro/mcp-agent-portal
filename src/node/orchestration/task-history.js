@@ -44,7 +44,9 @@ export function taskHistory(graph) {
     byCard.get(run.cardId).add(chatId);
   }
   let closed = card => boards[card.boardId]?.columns?.find(column => column.id === card.columnId)?.automation?.action === 'close';
-  let tasks = chatId => [...new Set((byChat.get(chatId) ?? []).map(run => run.cardId))]
+  let records = Object.values(graph.get('projectOrchestrators') ?? {});
+  let tasks = chatId => [...new Set([...(records.find(row => row.chatId === chatId)?.previousChatIds ?? []), chatId]
+    .flatMap(id => byChat.get(id) ?? []).map(run => run.cardId))]
     .map(id => cards[id]).filter(Boolean)
     .map(card => ({ id: card.id, ...taskPresentation(card), archived: closed(card), stages: (stages.get(card.id) ?? []).sort((a, b) => a.startedAt - b.startedAt) }));
   let annotate = message => {

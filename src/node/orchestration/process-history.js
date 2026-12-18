@@ -8,7 +8,8 @@ import { taskHistory, taskPresentation } from './task-history.js';
 export function processHistory(graph, { projectId, cardId } = {}) {
   let history = taskHistory(graph);
   let projects = new Map(Object.values(graph.get('projectOrchestrators') ?? {})
-    .filter(record => record.projectId).map(record => [record.chatId, record.projectId]));
+    .filter(record => record.projectId).flatMap(record =>
+      [record.chatId, ...(record.previousChatIds ?? [])].map(id => [id, record.projectId])));
   let cards = Object.values(graph.get('workflowCards') ?? {})
     .map(card => {
       if (card.projectId) return card;
@@ -37,7 +38,8 @@ export function processHistory(graph, { projectId, cardId } = {}) {
     let chats = new Set(history.byCard.get(cardId));
     for (let chat of history.participants().get(cardId) ?? []) chats.add(chat.id);
     for (let chatId of chats) {
-      let messages = graph.getChat(chatId)?.messages ?? [];
+      let chat = graph.readChatSnapshot ? graph.readChatSnapshot(chatId) : graph.getChat(chatId);
+      let messages = chat?.messages ?? [];
       for (let [index, message] of messages.entries()) {
         let run = byId.get(history.byTask.get(message.taskId)?.id);
         let type = message.role === 'tool' ? 'tool' : message.type;

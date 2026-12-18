@@ -7,6 +7,7 @@ import { createOrchestratorInboxes } from '../../src/node/orchestration/orchestr
 import { taskHistory, taskPresentation } from '../../src/node/orchestration/task-history.js';
 import { handleConsultationTool } from '../../src/node/proxy/consultation-tools.js';
 import { processHistory } from '../../src/node/orchestration/process-history.js';
+import { chatWindow } from '../../src/node/orchestration/chat-window.js';
 import { processFrame } from '../../web/services/graph-time-window.js';
 
 it('coalesces admission retries and preserves the next card across a shared session turn', () => {
@@ -104,6 +105,26 @@ it('shows recorded usage for a paused run without a completion timestamp only af
   assert.equal(processFrame(history, { at: 10 }).runs[0].usage, null);
   assert.equal(processFrame(history, { at: 15 }).runs[0].usage.input, 77);
   assert.equal(processFrame(history, { live: true }).runs[0].status, 'paused');
+});
+
+it('pages across sessions and returns only changed rows and explicitly opened tool payloads', () => {
+  let chats = {
+    old: { messages: [{ role: 'user', text: 'previous', cardId: 'a' }] },
+    current: { messages: [{ role: 'tool', name: 'read', input: 'file', result: 'only on request', cardId: 'a' }] },
+  };
+  let graph = { get: () => null, readChatSnapshot: id => chats[id] };
+  let page = opts => chatWindow(graph, 'current', { previousChatIds: ['old'] }, { selection: 'task:a', limit: 1, ...opts });
+  let first = page();
+  assert.equal(first.total, 2);
+  assert.equal(page({ before: first.start }).changes[0][1].text, 'previous');
+  assert.ok(!JSON.stringify(first).includes('only on request'));
+  let tool = first.changes[0][1].toolRef;
+  assert.equal(page({ tool }).tool.result, 'only on request');
+  assert.deepEqual(page({ revision: first.revision }), { unchanged: true });
+  assert.deepEqual(page({ known: first.keys }).changes, []);
+  chats.current.messages[0].result = 'updated';
+  assert.equal(page({ known: first.keys }).changes.length, 1);
+  assert.equal(page({ tool }), null);
 });
 
 it('infers a missing project only from unambiguous orchestrator history without changing the card', () => {

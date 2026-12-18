@@ -52,6 +52,7 @@ export class ChatWsClient {
     this._followedChats = new Map();
     /** @type {number} Last known messageCount from server */
     this._lastMessageCount = 0;
+    this._chatCounts = new Map();
     /** @type {Set<() => void>} Ends a live listener of send or resume without a view update */
     this._liveListenerReleases = new Set();
   }
@@ -132,7 +133,8 @@ export class ChatWsClient {
   async _pullMessages(chatId, detail = {}) {
     try {
       if (this.opts.pullMessages) {
-        await this.opts.pullMessages(chatId, detail);
+        let changed = await this.opts.pullMessages(chatId, detail);
+        if (changed === false) return;
         dashEmit("chat-live-updated", {
           id: chatId,
           chatId,
@@ -171,13 +173,14 @@ export class ChatWsClient {
   /** @param {string} chatId Pulls its messages periodically while it streams */
   _startPull(chatId) {
     this._stopPull(chatId);
-    this._pullTimers.set(chatId, setInterval(() => this._pullMessages(chatId), 2000));
+    this._pullTimers.set(chatId, setInterval(() => this._pullMessages(chatId), 30000));
   }
 
   /** @param {string} chatId */
   _stopPull(chatId) {
     clearInterval(this._pullTimers.get(chatId));
     this._pullTimers.delete(chatId);
+    this._chatCounts.delete(chatId);
   }
 
   /**
@@ -188,6 +191,10 @@ export class ChatWsClient {
    */
   _applyMeta(chatId, params, taskId) {
     let { phase, messageCount, lastToolName, thinkingStatus } = params;
+    if (this._chatCounts.get(chatId) !== messageCount && this._pullTimers.has(chatId) && this._isOpenChat(chatId)) {
+      this._pullMessages(chatId);
+    }
+    this._chatCounts.set(chatId, messageCount);
     this._lastMessageCount = messageCount;
     dashEmit("chat-live-updated", {
       id: chatId,

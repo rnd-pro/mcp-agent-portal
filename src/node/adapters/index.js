@@ -2,6 +2,7 @@ import { discoverCodexModels, getCachedCodexModels, getCodexDiscoveryStatus } fr
 export { discoverCodexModels, getCachedCodexModels, getCodexDiscoveryStatus } from './codex-discovery.js';
 import { discoverKimiModels, getCachedKimiModels, getKimiDiscoveryStatus } from './kimi-discovery.js';
 export { discoverKimiModels, getCachedKimiModels, getKimiDiscoveryStatus, clearKimiDiscoveryCache } from './kimi-discovery.js';
+import { getAgentPortalConfig } from '../config-store.js';
 import { getStateGraph } from '../state-graph.js';
 import { listGroups } from '../../../packages/agent-pool-mcp/src/tools/groups.js';
 import { getSkillsRoot, getTeamMemoryRoot } from '../../../packages/agent-pool-mcp/src/runtime/paths.js';
@@ -455,6 +456,7 @@ function buildAdapterMetadata() {
       ]
     },
     _resourceGroupDefaults: {
+      activeGroup: getAgentPortalConfig().activeResourceGroup ?? null,
       defaultModel: rgPrefs.defaultModel,
       byProvider: rgPrefs.byProvider,
       groups: rgPrefs.groups,
@@ -489,7 +491,7 @@ function enabledProvidersOnly(metadata) {
  * @returns {Record<string, any>}
  */
 function preferDefaultProvider(metadata) {
-  let preferred = process.env.AGENT_PORTAL_DEFAULT_PROVIDER;
+  let preferred = metadata._providers?.default ?? process.env.AGENT_PORTAL_DEFAULT_PROVIDER;
   if (!preferred || preferred === 'pool' || !metadata[preferred]) return metadata;
   let {
     pool,

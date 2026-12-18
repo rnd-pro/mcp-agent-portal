@@ -1285,19 +1285,25 @@ export class StateGraph extends EventEmitter {
 
   // Get full chat data (with messages) from file.
   getChat(chatId) {
+    let chat = this.readChatSnapshot(chatId);
+    return chat ? this._cloneChat(chat) : null;
+  }
+
+  // Read-only server projections. Never pass the cached object to a writer.
+  readChatSnapshot(chatId) {
     if (this._deletedChats.has(chatId)) return null;
     if (this._chatCache.has(chatId)) {
       let chat = this._chatCache.get(chatId);
       this._chatCache.delete(chatId);
       this._chatCache.set(chatId, chat);
-      return this._cloneChat(chat);
+      return chat;
     }
     let file = path.join(this._chatsDir, `${chatId}.json`);
     if (!fs.existsSync(file)) return null;
     try {
       let chat = JSON.parse(fs.readFileSync(file, 'utf8'));
       this._rememberChat(chatId, chat);
-      return this._cloneChat(chat);
+      return this._chatCache.get(chatId) ?? chat;
     }
     catch { return null; }
   }

@@ -189,6 +189,8 @@ describe('chat socket callbacks follow the open chat', () => {
     view.pulls = [];
 
     context.mock.timers.tick(2000);
+    assert.deepEqual(view.pulls, []);
+    context.mock.timers.tick(28000);
 
     assert.deepEqual(view.pulls, [
       {

@@ -121,11 +121,11 @@ describe('agent chat input state', () => {
     assert.match(source, /onPulledChat: \(chat, detail\) => this\._handlePulledChat\(chat, detail\),/);
     assert.match(source, /dashEvents\.addEventListener\('chat-updated', (?:\/\*\*[^*]*\*\/ )?\(e\) => \{[\s\S]*this\._handleExternalChatUpdate\(e\.detail\);/);
     assert.match(source, /_handleExternalChatUpdate\(detail = \{\}\)/);
-    assert.match(source, /if \(!chatId \|\| chatId !== activeChatId \|\| this\._isSending\) return;/);
+    assert.match(source, /if \(!chatId \|\| chatId !== activeChatId\) return;/);
     assert.match(source, /clearTimeout\(this\._externalChatUpdateTimer\);/);
     assert.match(source, /this\._refreshExternalChat\(chatId\);/);
     assert.match(source, /async _refreshExternalChat\(chatId\)/);
-    assert.match(source, /let chat = await fetchChatMeta\(chatId, \{ signal: ticket\.signal \}\);/);
+    assert.match(source, /if \(page\.meta\) this\._applyLoadedChatMeta\(page\.meta\);/);
     assert.match(source, /let page = await this\._fetchMessagePage\(chatId, \{\}, \{ signal: ticket\.signal \}\);/);
     assert.match(source, /_setLoadedChatParams\(chat\)/);
     assert.match(source, /this\._loadingChatState = true;/);
@@ -137,7 +137,7 @@ describe('agent chat input state', () => {
     let wsClient = fs.readFileSync(path.join(ROOT, 'web/services/chat-ws-client.js'), 'utf8');
     let chatRequests = fs.readFileSync(path.join(ROOT, 'web/panels/AgentChat/chat-requests.js'), 'utf8');
 
-    assert.match(agentChat, /const CHAT_MESSAGE_PAGE_LIMIT = 100;/);
+    assert.match(agentChat, /const CHAT_MESSAGE_PAGE_LIMIT = 40;/);
     assert.match(agentChat, /messageWindow: null/);
     assert.match(agentChat, /pullMessages: \(chatId, detail\) => this\._pullVisibleMessageWindow\(chatId, detail\),/);
     assert.match(agentChat, /chat-workspace-load-older/);

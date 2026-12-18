@@ -5,7 +5,7 @@
 // Session ownership: the session belongs to the project orchestrator, not to a card or a model. The model
 // is a per-turn routing decision (stage, complexity, rework escalation), so a tier change or an escalation
 // resumes the same session on the turn's model; only a provider change (a session cannot move between
-// providers) starts a new chat and session, keeping the old chat id in `previousChatIds`.
+// providers) starts a new session within the same chat.
 // The session is used by one turn at a time; a second card of the project waits for the running turn.
 import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
@@ -119,7 +119,7 @@ export function createProjectOrchestrators({ stateGraph, now = () => Date.now(),
 
   /**
    * The project's orchestrator record and chat, created on first use and reused afterwards. A turn on
-   * another provider than the session's starts a new chat (and so a new session).
+   * another provider starts a fresh session without splitting the project history.
    * @param {object} project
    * @param {string|null} [project.projectId]
    * @param {string} project.cwd
@@ -134,8 +134,18 @@ export function createProjectOrchestrators({ stateGraph, now = () => Date.now(),
     });
     let record = get(key);
     let sameProvider = !record?.provider || !provider || record.provider === provider;
-    let chatUsable = record?.chatId && stateGraph.getChat(record.chatId) && sameProvider;
-    if (chatUsable) {
+    let chat = record?.chatId && stateGraph.getChat(record.chatId);
+    if (chat) {
+      if (!sameProvider && !chat.pendingTaskId) {
+        stateGraph.updateChatSession(chat.id, null);
+        stateGraph.updateChat(chat.id, { provider: null, model: null, reasoningEffort: null, serviceTier: null }, source);
+        record = replaceSession(key, {
+          startIndex: chat.messages?.length ?? 0,
+          sessionId: chat.sessionId,
+          reason: 'provider_changed',
+        });
+        record = save({ ...record, provider });
+      }
       return {
         record,
         chatId: record.chatId,

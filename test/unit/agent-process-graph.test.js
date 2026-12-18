@@ -379,11 +379,11 @@ describe('agent process graph model', () => {
     assert.match(source, /const LAYOUT_ALGORITHM_PATH = 'ui\/preferences\/agentProcessGraph\/layoutAlgorithm';/);
     assert.match(source, /function normalizeLayoutAlgorithm\(value\)/);
     assert.match(source, /import \{ fetchDevelopmentMap \} from '\.\.\/\.\.\/services\/orchestration-development-map\.js';/);
-    assert.match(source, /async function fetchAgents\(\)/);
-    assert.match(source, /fetchJson\(`\/api\/agents\?ts=\$\{Date\.now\(\)\}`\)/);
+    assert.doesNotMatch(source, /\/api\/chats\/(get|messages\/page)|\/api\/agents/);
+    assert.match(source, /\/api\/chats\/process-history/);
     assert.match(source, /fetchDevelopmentMap\(\{\n\s+chatId: chat\.id,/);
     assert.match(source, /buildAgentProcessGraphModel\(\{ chat, chats, childChats, agents, developmentMap \}\)/);
-    assert.match(source, /buildAgentProcessCanvasGraphModel\(\{ chat, chats, childChats, agents, developmentMap \}\)/);
+    assert.match(source, /buildAgentProcessCanvasGraphModel\(graphModel\)/);
     assert.match(source, /_renderDevelopmentMapSummary\(developmentMap\)/);
     assert.match(source, /developmentMapSubagents\(map\)/);
     assert.match(source, /apg-map-summary-subagents/);
@@ -411,10 +411,8 @@ describe('agent process graph model', () => {
     assert.match(source, /requestAnimationFrame\(\(\) => scrollChatMessageTargetIntoView\(messageTarget\)\)/);
     assert.match(source, /_clearChatSyncHighlight\(\)/);
     assert.match(source, /setLayoutSnapshot\?\.\(layoutSnapshot \|\| null\)/);
-    assert.match(source, /const PROCESS_GRAPH_MESSAGE_LIMIT = 160;/);
-    assert.match(source, /body: JSON\.stringify\(\{ id: chatId, includeMessages: false \}\)/);
-    assert.match(source, /fetchJson\('\/api\/chats\/messages\/page'/);
-    assert.match(source, /messageWindow: \{/);
+    assert.match(source, /meta\?\.workflowTasks/);
+    assert.match(source, /history\.events\.map\(unpackEvent\)/);
     assert.match(source, /setForceLayoutOptions\?\.\(\{\n\s+layoutAlgorithm: this\._layoutAlgorithm \|\| DEFAULT_LAYOUT_ALGORITHM,\n\s+\}, \{ restart \}\)/);
     assert.match(source, /persistUiValue\(LAYOUT_ALGORITHM_PATH, nextAlgorithm, LAYOUT_ALGORITHM_KEY\)/);
     assert.match(source, /resetLayoutState\?\.\(\)/);

@@ -522,10 +522,14 @@ describe('project orchestrator registry', () => {
     let again = registry.ensure({ projectId: 'site', cwd: tmpDir, provider: 'claude' });
     assert.equal(again.created, false);
     assert.equal(again.chatId, first.chatId);
+    sg.updateChatSession(first.chatId, 'old-session');
+    sg.appendChatMessage(first.chatId, { role: 'user', text: 'Keep this decision' });
     let moved = registry.ensure({ projectId: 'site', cwd: tmpDir, provider: 'codex' });
-    assert.equal(moved.created, true);
-    assert.notEqual(moved.chatId, first.chatId);
-    assert.deepEqual(moved.record.previousChatIds, [first.chatId]);
+    assert.equal(moved.created, false);
+    assert.equal(moved.chatId, first.chatId);
+    assert.equal(sg.getChat(first.chatId).sessionId, null);
+    assert.equal(moved.record.session.startIndex, 1);
+    assert.deepEqual(moved.record.previousSessionIds, ['old-session']);
     assert.equal(moved.record.turns, 1, 'the project history counters carry over');
   });
 });
