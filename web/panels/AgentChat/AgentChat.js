@@ -969,11 +969,10 @@ export class AgentChat extends Symbiote {
     }
     let filters = this._goalWorkflowFilters(goal);
     let summaryKey = JSON.stringify(filters);
-    if (this._workflowGoalSummaryKey === summaryKey && this._workflowGoalSummaryText) {
-      meta.hidden = false;
-      meta.textContent = tPortal('chat.goal.workflowSummary', {
-        summary: this._workflowGoalSummaryText,
-      });
+    if (this._workflowGoalSummaryKey === summaryKey) {
+      let summary = this._workflowGoalSummaryText;
+      meta.hidden = !summary;
+      meta.textContent = summary ? tPortal('chat.goal.workflowSummary', { summary }) : '';
       return;
     }
     meta.hidden = true;
@@ -1002,13 +1001,12 @@ export class AgentChat extends Symbiote {
   async _loadGoalWorkflowSummary(goal = null) {
     let filters = this._goalWorkflowFilters(goal);
     let summaryKey = JSON.stringify(filters);
-    if (!filters.goalId || (this._workflowGoalSummaryKey === summaryKey && this._workflowGoalSummaryText)) {
-      return;
-    }
+    if (!filters.goalId || this._workflowGoalSummaryKey === summaryKey) return;
     this._workflowGoalSummaryKey = summaryKey;
     this._workflowGoalSummaryText = '';
     try {
       let summary = await fetchGoalWorkflowSummary(filters);
+      if (this._workflowGoalSummaryKey !== summaryKey) return;
       this._workflowGoalSummaryText = formatGoalWorkflowSummary(
         summary,
         this._goalWorkflowSummaryLabels(),
