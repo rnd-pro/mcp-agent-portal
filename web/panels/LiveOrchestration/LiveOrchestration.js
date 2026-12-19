@@ -3,6 +3,7 @@ import { getRoute, navigate, parseQuery } from 'symbiote-ui/layout';
 import { sharedUiStyles } from 'symbiote-ui/ui/helpers';
 import 'symbiote-ui/ui/canvas';
 import 'symbiote-ui/ui/control';
+import { isInternalOperationCard } from '../../../src/iso/workflow-board-overview.js';
 import { panelWorkspaceProject } from '../../common/workspace-scope.js';
 import { tPortal } from '../../common/localization.js';
 import { stateSync } from '../../state-sync.js';
@@ -10,7 +11,7 @@ import { state as dashState, events } from '../../dashboard-state.js';
 import { buildAgentProcessCanvasGraphModel, formatDurationMs } from '../../services/agent-process-graph.js';
 import { LIVE_KEYS, liveOrchestration } from '../../services/live-orchestration.js';
 import { updateProcessGraph } from '../../services/process-graph-updates.js';
-import { subscribeHost } from '../../services/monitoring-sources.js';
+import { refreshHost, subscribeHost } from '../../services/monitoring-sources.js';
 import { graphText } from './locales.js';
 import template from './LiveOrchestration.tpl.js';
 import css from './LiveOrchestration.css.js';
@@ -76,12 +77,16 @@ export class LiveOrchestration extends Symbiote {
     },
     onCollapse: () => {
       this.$.collapsed = String(this.$.collapsed !== 'true');
+      if (this.#selectedId?.startsWith('lease:')) this.#selectedId = null;
       this.#fit = true;
       this.#schedule();
     },
     onFollow: () => {
       this.$.following = String(this.$.following !== 'true');
-      if (this.$.following === 'true') this.#schedule();
+      if (this.$.following === 'true') {
+        this.#pendingTarget = false;
+        this.#schedule();
+      }
     },
     onSelect: () => this.#choose(this.ref.node.value, true),
     onFit: () => this.#fitView(),
@@ -112,6 +117,7 @@ export class LiveOrchestration extends Symbiote {
   #frame = 0;
   #status = '';
   #host = { data: null, error: null };
+  #renderedHost = null;
 
   /** @returns {void} */
   initCallback() {
@@ -140,6 +146,7 @@ export class LiveOrchestration extends Symbiote {
   }
 
   #stop() {
+    this.#renderedHost = null;
     for (let unsubscribe of this.#subscriptions.splice(0)) unsubscribe();
     events.removeEventListener('global-tool-event', this.#schedule);
     window.removeEventListener('hashchange', this.#onRoute);
@@ -196,38 +203,48 @@ export class LiveOrchestration extends Symbiote {
       try {
         this.#refresh();
       } catch (error) {
+        this.#renderedHost = null;
+        this.$.hideProcess = true;
         this.$.notice = graphText('error');
         console.error('[live-orchestration] cannot update graph', error);
       }
     });
   };
 
-  #refresh() {
+  #projection(host) {
     let state = Object.fromEntries(LIVE_KEYS.map(name => [name, stateSync.get(name)]));
     let workspace = panelWorkspaceProject(this);
     let projects = Object.entries(state.projects || {}).map(([id, project]) => [id, project.name || id]);
-    let filterId = this.ref.project.value;
-    let projectId = workspace || (state.projects?.[filterId] ? filterId : '');
-    this.ref.project.hidden = Boolean(workspace);
-    if (!workspace) {
-      options(this.ref.project, [['', tPortal('activeTasks.allProjects')], ...projects], projectId);
-    }
+    let projectId = workspace || this.ref.project.value;
     let model = liveOrchestration(state, {
       label: graphText, projectId, activeOnly: this.ref.mode.value === 'active',
       collapsed: this.$.collapsed === 'true', target: this.#target,
-      host: this.#host.data, monitor: dashState.events,
+      host, monitor: dashState.events,
     });
+    return { model, projects, projectId, workspace };
+  }
+
+  #refresh() {
+    let { model, projects, projectId, workspace } = this.#projection(this.#host.data);
+    this.ref.project.hidden = Boolean(workspace);
+    if (!workspace) {
+      if (projectId && !projects.some(([id]) => id === projectId)) projects.push([projectId, projectId]);
+      options(this.ref.project, [['', tPortal('activeTasks.allProjects')], ...projects], projectId);
+    }
     let next = buildAgentProcessCanvasGraphModel(model);
     updateProcessGraph(this.ref.canvas, this.#canvasModel, next);
     this.#canvasModel = next;
     this.#nodes = model.nodes;
+    this.#renderedHost = this.#host.data;
     let latest = this.#nodes.reduce((current, node) =>
       !current || (node.params.updatedAt || 0) > (current.params.updatedAt || 0) ? node : current, null);
     let target = this.#pendingTarget && targetNode(this.#nodes, this.#target);
     if (target) this.#pendingTarget = false;
     let following = this.$.following === 'true';
     let previous = this.#nodes.find(node => node.id === this.#selectedId);
-    let selected = target || (following && latest) || previous || latest;
+    let fallback = this.#selectedId?.startsWith('lease:') ? null : latest;
+    let selected = this.#pendingTarget
+      ? null : target || (following && latest) || previous || fallback;
     options(this.ref.node, this.#nodes.map(node => [node.id, nodeLabel(node)]), selected?.id || '');
     if (target || (following && selected?.id !== this.#selectedId)) this.#focus = selected?.id;
     this.#inspect(selected);
@@ -239,13 +256,23 @@ export class LiveOrchestration extends Symbiote {
     this.#onLayout();
   }
 
+  #processLease() {
+    if (this.#status !== 'open' || this.#host.error || !this.#renderedHost
+      || this.#renderedHost !== this.#host.data) return '';
+    return this.#selection.leaseId;
+  }
+
   #inspect(node) {
-    this.#selectedId = node?.id;
+    if (node) this.#selectedId = node.id;
     this.#selection = node?.params || {};
-    let { chatId, cardId, taskId, pid, leaseId } = this.#selection;
+    let { chatId, cardId, taskId } = this.#selection;
+    let card = cardId && stateSync.get('workflowCards')?.[cardId];
     this.set$({
       details: node ? description(node) : '',
-      hideChat: !chatId, hideCard: !cardId, hideTask: !taskId, hideProcess: !pid && !leaseId,
+      hideChat: !chatId,
+      hideCard: !card || isInternalOperationCard(card),
+      hideTask: !taskId,
+      hideProcess: !this.#processLease(),
     });
   }
 
@@ -287,18 +314,36 @@ export class LiveOrchestration extends Symbiote {
 
   async #fullscreen() {
     try {
-      if (document.fullscreenElement) await document.exitFullscreen();
-      else if (document.fullscreenEnabled) await this.requestFullscreen();
-      else navigate('live-orchestration', '', { project: null });
+      if (document.fullscreenElement) return await document.exitFullscreen();
+      if (document.fullscreenEnabled) return await this.requestFullscreen();
     } catch (error) {
       console.warn('[live-orchestration] fullscreen unavailable', error);
-      navigate('live-orchestration', '', { project: null });
     }
+    let target = this.#selectedId?.startsWith('lease:')
+      ? { lease: this.#processLease() } : { task: this.#selection.taskId };
+    navigate('live-orchestration', '', { project: null, ...target });
   }
 
   async #open(panel, query) {
+    let project = this.#selection.projectId || null;
     if (document.fullscreenElement === this) await this.#fullscreen();
-    navigate(panel, '', { project: this.#selection.projectId || null, ...query });
+    if (panel === 'runtime') {
+      let id = this.#selectedId;
+      if (!query.lease || query.lease !== this.#processLease()) return;
+      // A lease can end between updates. Recheck only on explicit navigation.
+      let sample = await refreshHost();
+      if (!this.#subscriptions.length || this.#status !== 'open' || this.#host.error
+        || this.#selectedId !== id || this.#selection.leaseId !== query.lease) return;
+      let current = !sample.error && this.#projection(sample.data).model.nodes.find(node => node.id === id);
+      if (!current || current.params.leaseId !== query.lease || current.params.projectId !== this.#selection.projectId
+        || current.params.taskId !== this.#selection.taskId) {
+        this.#renderedHost = null;
+        this.$.hideProcess = true;
+        this.$.notice = graphText(sample.error ? 'hostError' : 'noTarget');
+        return;
+      }
+    }
+    navigate(panel, '', { project, ...query });
   }
 }
 

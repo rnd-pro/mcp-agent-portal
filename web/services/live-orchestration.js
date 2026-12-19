@@ -1,5 +1,6 @@
 import { byId, recordProjectId } from '../common/project-scope.js';
 import { hasMainReturn } from '../common/main-return.js';
+import { approvalPending } from '../common/workflow-approval.js';
 import { processNode, processEdge, PROCESS_COLORS } from './agent-process-graph.js';
 
 export const LIVE_KEYS = [
@@ -12,6 +13,10 @@ const ACTIVE = new Set([
 ]);
 const RECENT_TASKS = 6;
 const TOOLS_PER_TASK = 3;
+const OPERATION_STATES = new Set(['waiting', 'granted', 'running', 'cleanup', 'orphaned']);
+const TOOL_FINISHED = new Set([
+  'completed', 'success', 'done', 'failed', 'error', 'cancelled', 'lost',
+]);
 const STYLES = {
   main: ['goal', 'hub'],
   project: ['file', 'folder'],
@@ -74,29 +79,35 @@ function toolKind(name) {
 }
 
 // Calls can be present in both the task log and the monitor. Only explicit identifiers join records.
-function currentTools(tasks, monitor) {
+function currentTools(tasks, monitor, shown) {
   let bySession = uniqueIndex(Object.entries(tasks).map(([id, task]) => [task.sessionId, id]));
   let byChat = uniqueIndex(Object.entries(tasks).map(([id, task]) => [task.chatId, id]));
   let calls = new Map();
   let record = (taskId, event) => {
     let name = key(event.tool || event.name);
     if (!taskId || !name || !['tool_call', 'tool_use', 'tool_result'].includes(event.type)) return;
-    let callId = event.callId || event.call_id || event.toolCallId;
+    let callId = event.tool_id || event.tool_use_id || event.callId
+      || event.call_id || event.toolCallId || event.id;
     let token = key(callId) || Number(event.seq) || Number(event.ts);
     if (!token) return;
     let id = `tool:${taskId}:${name}:${token}`;
     let result = event.success === false ? 'error' : 'completed';
     let status = key(event.status) || (event.type === 'tool_result' ? result : '');
     let previous = calls.get(id);
-    if (previous && ['completed', 'done', 'failed', 'error', 'cancelled', 'lost'].includes(previous.status)) return;
+    if (previous && TOOL_FINISHED.has(previous.status)) return;
     calls.set(id, { id, taskId, name, status, updatedAt: event.ts || 0 });
   };
-  for (let [taskId, task] of Object.entries(tasks)) {
-    for (let event of list(task.events).slice(-48)) record(taskId, event);
+  for (let taskId of shown.keys()) {
+    for (let event of list(tasks[taskId].events).slice(-48)) record(taskId, event);
   }
   for (let event of list(monitor).slice(-100)) {
     let taskId = event.taskId || event.task_id || bySession.get(event.sessionId) || byChat.get(event.chatId);
-    if (tasks[taskId]) record(taskId, event);
+    let refs = shown.get(taskId);
+    if (!refs || (event.projectId && event.projectId !== refs.projectId)) continue;
+    if (event.chatId && event.chatId !== refs.chatId) continue;
+    let session = tasks[taskId].sessionId;
+    if (session && event.sessionId && event.sessionId !== session) continue;
+    record(taskId, event);
   }
   return [...calls.values()].sort((a, b) => b.updatedAt - a.updatedAt);
 }
@@ -131,18 +142,31 @@ function graphBuilder(label) {
   return { add, link, finish };
 }
 
-function approvalPending(card, column) {
-  return card.metadata?.awaitingHuman || card.lifecycle === 'awaiting_human'
-    || card.metadata?.escalation?.status === 'open' || column?.automation?.action === 'await_human';
+function compatibleProject(owner, project) {
+  return !owner || !project || owner === project;
+}
+
+function currentOperations(host, taskRefs, projects) {
+  let leases = new Map();
+  for (let item of [...list(host?.waiting), ...list(host?.leases)]) {
+    let id = key(item?.leaseId);
+    if (id) leases.set(id, leases.has(id) ? null : item);
+  }
+  return [...leases.values()].filter(item => {
+    if (!item || (item.state && !OPERATION_STATES.has(item.state))) return false;
+    let owner = taskRefs.get(item.taskId)?.projectId;
+    let project = item.projectId || (Object.hasOwn(projects, item.project) && item.project);
+    return compatibleProject(owner, project);
+  });
 }
 
 function addOperations(graph, operations, shown, options) {
   let { scope, collapsed, target, label } = options;
   for (let item of operations) {
-    let leaseId = item.leaseId || item.id;
+    let { leaseId } = item;
     let refs = shown.get(item.taskId);
     let own = refs?.projectId || item.projectId || item.project;
-    if (!leaseId || !scope(own) || (collapsed && target.lease !== leaseId)) continue;
+    if (!scope(own) || (collapsed && target.lease !== leaseId)) continue;
     let node = `lease:${leaseId}`;
     let start = item.grantedAt || item.requestedAt;
     graph.add(node, 'operation', key(item.profile) || label('operation'), {
@@ -179,6 +203,12 @@ export function liveOrchestration(state, options = {}) {
   let orchestrators = byId(state.projectOrchestrators);
   let main = state.orchestrationMain;
   let scope = id => !projectId || id === projectId;
+  let chatFor = (id, owner) => {
+    if (owner && id === main?.chatId) return;
+    if (compatibleProject(owner, chats[id]?.projectId)) return id;
+  };
+  let runOwner = run => cards[run.cardId]?.projectId || run.routing?.projectId
+    || chats[run.sessionChatId || run.chatId]?.projectId;
   let lookups = { cards, chats, projects: Object.entries(projects).map(([id, data]) => ({ ...data, id })) };
   let runByTask = uniqueIndex(Object.entries(runs).flatMap(([id, run]) =>
     list(run.taskIds).map(task => [task, id])));
@@ -188,8 +218,7 @@ export function liveOrchestration(state, options = {}) {
   let selectedRuns = new Set();
   let selectedCards = new Set();
   let waiting = new Map();
-  let operations = [...list(host?.waiting), ...list(host?.leases)];
-  let leasedTasks = new Set(operations.map(item => item.taskId));
+  let approvals = new Set();
   let columnOf = card => list(state.workflowBoards?.[card.boardId]?.columns)
     .find(column => column.id === card.columnId);
 
@@ -206,12 +235,13 @@ export function liveOrchestration(state, options = {}) {
   for (let [id, owner] of Object.entries(orchestrators)) {
     let own = recordProjectId(owner, lookups);
     if (!scope(own)) continue;
+    let chatId = chatFor(owner.chatId, own);
     let node = `orchestrator:${id}`;
     add(node, 'orchestrator', owner.agent || label('orchestrator'), {
-      projectId: own, chatId: owner.chatId, role: key(owner.agent), workspace: owner.cwd,
-      model: key(chats[owner.chatId]?.model),
+      projectId: own, chatId, role: key(owner.agent), workspace: owner.cwd,
+      model: key(chats[chatId]?.model),
     });
-    if (owner.chatId) chatOwners.set(owner.chatId, node);
+    if (chatId) chatOwners.set(chatId, node);
     if (own) link(`project:${own}`, node, 'orchestrator');
   }
   for (let inbox of Object.values(byId(state.orchestratorInboxes))) {
@@ -221,9 +251,11 @@ export function liveOrchestration(state, options = {}) {
   }
   for (let [id, card] of Object.entries(cards)) {
     let column = columnOf(card);
-    let openMain = card.metadata?.mainRequest && column?.automation?.action !== 'close'
-      && card.lifecycle !== 'completed';
-    if (approvalPending(card, column) || waiting.has(id) || ACTIVE.has(card.lifecycle) || openMain) {
+    if (column?.automation?.action === 'close' || card.lifecycle === 'completed') continue;
+    if (approvalPending(card, column)) approvals.add(id);
+    if (card.lifecycle === 'blocked') waiting.set(id, label('dependency'));
+    if (approvals.has(id) || waiting.has(id) || ACTIVE.has(card.lifecycle)
+      || card.lifecycle === 'admitting' || card.metadata?.mainRequest) {
       selectedCards.add(id);
     }
   }
@@ -231,32 +263,48 @@ export function liveOrchestration(state, options = {}) {
     if (ACTIVE.has(run.status)) selectedRuns.add(id);
   }
 
+  let taskRefs = new Map();
+  for (let [id, task] of Object.entries(tasks)) {
+    let runId = task.workflowRunId || task.workflow?.runId || runByTask.get(id);
+    let run = runs[runId];
+    let cardId = task.workflowCardId || task.workflow?.cardId || run?.cardId || cardByTask.get(id);
+    let own = recordProjectId(task, lookups) || cards[cardId]?.projectId || (run && runOwner(run));
+    if (!compatibleProject(own, cards[cardId]?.projectId)) cardId = undefined;
+    if (run && (!compatibleProject(own, runOwner(run)) || (run.cardId && run.cardId !== cardId))) {
+      runId = undefined;
+    }
+    let chatId = chatFor(task.chatId, own);
+    taskRefs.set(id, { taskId: id, chatId, projectId: own, cardId, runId });
+  }
+  let operations = currentOperations(host, taskRefs, projects);
+  let leasedTasks = uniqueIndex(operations.map(item => [item.taskId, item.leaseId]));
   let ordered = Object.entries(tasks).sort(([, a], [, b]) => activity(b) - activity(a));
   let recent = 0;
   let shown = new Map();
   for (let [id, task] of ordered) {
-    let runId = task.workflowRunId || task.workflow?.runId || runByTask.get(id);
-    let run = runs[runId];
-    let cardId = task.workflowCardId || task.workflow?.cardId || run?.cardId || cardByTask.get(id);
-    let own = recordProjectId(task, lookups) || cards[cardId]?.projectId || run?.routing?.projectId;
+    let refs = taskRefs.get(id);
+    let { projectId: own, runId, cardId } = refs;
     if (!scope(own)) continue;
-    let chat = chats[task.chatId];
+    let run = runs[runId];
+    let chat = chats[refs.chatId];
     let metadata = roleFields(task, chat, run);
     let focused = target.task === id || (target.agent && metadata.role === target.agent);
     let current = focused || ACTIVE.has(task.status) || leasedTasks.has(id);
     if (!current && (activeOnly || recent++ >= RECENT_TASKS)) continue;
     if (cardId) selectedCards.add(cardId);
     if (runId) selectedRuns.add(runId);
-    let refs = { taskId: id, chatId: task.chatId, projectId: own, cardId, runId };
     shown.set(id, refs);
     let node = `task:${id}`;
     let consultation = task.kind === 'consultation' || chat?.consultationScope;
     let relationship = consultation ? 'consultation' : 'delegation';
+    let leaseId = leasedTasks.get(id);
+    if (leaseId) metadata.leaseId = leaseId;
     add(node, 'agent', metadata.role || label('agent'), { ...metadata, ...refs });
-    if (task.parentId) link(`task:${task.parentId}`, node, relationship);
+    let parent = task.parentId || task.parentTaskId;
+    if (parent) link(`task:${parent}`, node, relationship);
     let owner = chatOwners.get(chat?.parentChatId);
     if (owner) link(owner, node, relationship);
-    if (chatOwners.has(task.chatId)) link(chatOwners.get(task.chatId), node, 'session');
+    if (chatOwners.has(refs.chatId)) link(chatOwners.get(refs.chatId), node, 'session');
     if (run) link(`run:${runId}`, node, 'task');
     else if (cardId) link(`card:${cardId}`, node, 'task');
     else if (own) link(`project:${own}`, node, 'task');
@@ -265,9 +313,9 @@ export function liveOrchestration(state, options = {}) {
   for (let runId of selectedRuns) {
     let run = runs[runId];
     if (!run) continue;
-    let chatId = run.sessionChatId || run.chatId;
-    let own = cards[run.cardId]?.projectId || run.routing?.projectId || chats[chatId]?.projectId;
+    let own = runOwner(run);
     if (!scope(own)) continue;
+    let chatId = chatFor(run.sessionChatId || run.chatId, own);
     let stage = key(run.roleRouting?.stage || run.routing?.stage);
     let node = `run:${runId}`;
     add(node, 'run', stage || label('run'), {
@@ -287,13 +335,15 @@ export function liveOrchestration(state, options = {}) {
     let node = `card:${cardId}`;
     let meta = card.metadata;
     let column = columnOf(card);
-    let approval = approvalPending(card, column);
+    let approval = approvals.has(cardId);
     let closed = column?.automation?.action === 'close' || card.lifecycle === 'completed';
-    let refs = { cardId, projectId: card.projectId, chatId: card.entityRefs?.chatId };
+    let chatId = chatFor(card.entityRefs?.chatId, card.projectId);
+    let refs = { cardId, projectId: card.projectId, chatId };
+    let wait = approval ? label('approval') : waiting.get(cardId);
     add(node, 'card', card.title || cardId, {
       ...refs, stage: key(card.columnId), status: closed ? 'closed' : key(card.lifecycle),
       workspace: meta?.worktree?.path || card.cwd, resources: key(card.resourceGroup),
-      updatedAt: card.updatedAt, wait: approval ? label('approval') : waiting.get(cardId),
+      updatedAt: card.updatedAt, wait: closed ? '' : wait,
     });
     if (card.projectId) link(`project:${card.projectId}`, node, 'card');
     if (card.parentCardId) {
@@ -305,7 +355,7 @@ export function liveOrchestration(state, options = {}) {
     }
     if (approval) {
       add(`approval:${cardId}`, 'approval', label('approval'), {
-        ...refs, status: key(meta?.awaitingHuman?.stage || card.columnId),
+        ...refs, status: key(card.columnId || meta?.awaitingHuman?.stage),
       });
       link(node, `approval:${cardId}`, 'approval');
     }
@@ -323,7 +373,7 @@ export function liveOrchestration(state, options = {}) {
   }
   if (!collapsed) {
     let count = new Map();
-    for (let tool of currentTools(tasks, monitor)) {
+    for (let tool of currentTools(tasks, monitor, shown)) {
       let refs = shown.get(tool.taskId);
       if (!refs || count.get(tool.taskId) >= TOOLS_PER_TASK) continue;
       count.set(tool.taskId, (count.get(tool.taskId) || 0) + 1);

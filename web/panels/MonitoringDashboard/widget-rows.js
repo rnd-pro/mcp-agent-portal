@@ -1,4 +1,6 @@
 import { tPortal } from '../../common/localization.js';
+import { approvalPending } from '../../common/workflow-approval.js';
+import { isInternalOperationCard } from '../../../src/iso/workflow-board-overview.js';
 import { subscriptionRows } from './subscription-rows.js';
 import { latestRun } from '../WorkflowBoard/workflow-card-telemetry.js';
 import { formatBytes } from '../RuntimeControl/workspaces-view.js';
@@ -69,11 +71,14 @@ function issueRows(state) {
     runs.get(run.cardId).push(run);
   }
   for (let card of Object.values(state.workflowCards || {})) {
+    if (isInternalOperationCard(card) || card.lifecycle === 'completed') continue;
     if (columnOf(card, state.workflowBoards)?.automation?.action === 'close') continue;
     let status = card.recoveryFlags?.find(flag => ISSUE.has(flag));
     if (!status && ISSUE.has(card.lifecycle)) status = card.lifecycle;
     if (!status) status = latestRun({ runs: runs.get(card.id) })?.status;
-    if (ISSUE.has(status)) rows.push({ label: card.title || card.id, value: statusLabel(status), href: cardLink(card) });
+    if (ISSUE.has(status)) {
+      rows.push({ label: card.title || card.id, value: statusLabel(status), href: cardLink(card) });
+    }
   }
   return rows;
 }
@@ -107,23 +112,25 @@ function agentRows({ tasks, chats }, host) {
   return rows;
 }
 
-/** @param {{workflowCards?: Record<string, any>, workflowBoards?: Record<string, any>, projects?: Record<string, any>}} state */
-function boardRows({ workflowCards, workflowBoards, projects }, approvals) {
+function boardRows(state, approvals) {
+  let { workflowCards, workflowBoards, projects } = state;
   let rows = [];
   let totals = new Map();
   for (let card of Object.values(workflowCards || {})) {
     let column = columnOf(card, workflowBoards);
-    let action = column?.automation?.action;
     if (approvals) {
-      if (action === 'await_human' || card.lifecycle === 'awaiting_human' || card.metadata?.escalation?.status === 'open') {
-        rows.push({ label: card.title || card.id, value: column?.title || tPortal('monitor.approvals'), href: cardLink(card) });
-      }
+      if (!approvalPending(card, column)) continue;
+      rows.push({
+        label: card.title || card.id,
+        value: column?.title || tPortal('monitor.approvals'),
+        href: cardLink(card),
+      });
       continue;
     }
-    if (!card.projectId) continue;
+    if (!card.projectId || isInternalOperationCard(card)) continue;
     let counts = totals.get(card.projectId) || { done: 0, total: 0 };
     counts.total++;
-    if (action === 'close' || card.lifecycle === 'completed') counts.done++;
+    if (column?.automation?.action === 'close' || card.lifecycle === 'completed') counts.done++;
     totals.set(card.projectId, counts);
   }
   for (let [id, counts] of totals) {

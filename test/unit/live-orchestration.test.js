@@ -59,6 +59,9 @@ test('concurrent runs keep distinct operations and private payloads stay out aft
   let sync = createStateSync();
   let project = () => liveOrchestration(Object.fromEntries(LIVE_KEYS.map(key => [key, sync.get(key)])), {
     monitor: [
+      { type: 'tool_use', name: 'read', id: 'request', taskId: 'second', seq: 40 },
+      { type: 'tool_call', tool: 'mismatch', taskId: 'first', sessionId: 'unique', seq: 41 },
+      { type: 'tool_call', tool: 'foreign', taskId: 'first', projectId: 'other', seq: 42 },
       { type: 'tool_call', tool: 'mcp__read', callId: 'a', sessionId: 'unique', args: 'private-text' },
       { type: 'tool_result', tool: 'mcp__read', callId: 'a', sessionId: 'unique', output: 'private-text' },
       { type: 'tool_call', tool: 'mcp__read', callId: 'a', sessionId: 'unique' },
@@ -73,12 +76,22 @@ test('concurrent runs keep distinct operations and private payloads stay out aft
     },
   });
   let state = snapshot();
+  state.tasks.second.parentTaskId = 'first';
+  state.tasks.second.events = [
+    { type: 'tool_use', id: 'request', name: 'read', seq: 1, parameters: 'private-text' },
+    { type: 'tool_result', tool_use_id: 'request', name: 'read', status: 'success', seq: 2 },
+  ];
   sync.ingest({ method: 'snapshot', params: { state, v: 12 } });
   let before = project();
   assert.ok(hasEdge(before, 'run:left', 'task', 'task:first'));
   assert.ok(hasEdge(before, 'run:right', 'task', 'task:second'));
   assert.equal(hasEdge(before, 'run:right', 'task', 'task:first'), false);
   assert.ok(hasEdge(before, 'task:second', 'consultation', 'task:expert'));
+  assert.ok(hasEdge(before, 'task:first', 'delegation', 'task:second'));
+  let tools = before.nodes.filter(node => node.kind === 'tool');
+  assert.deepEqual(tools.map(node => [node.id, node.state.status]), [
+    ['tool:second:read:request', 'success'],
+  ]);
   assert.ok(hasEdge(before, 'task:second', 'operation', 'lease:cpu'));
   assert.ok(hasEdge(before, 'lease:cpu', 'dependency', 'lease:queued'));
   assert.equal(before.nodes.find(node => node.id === 'lease:queued').params.wait, 'host_memory');
@@ -105,6 +118,35 @@ test('concurrent runs keep distinct operations and private payloads stay out aft
   let canvas = buildAgentProcessCanvasGraphModel(after);
   assert.equal(new Set(canvas.nodes.map(node => node.id)).size, before.nodes.length);
   assert.equal(new Set(after.edges.map(edge => edge.id)).size, after.edges.length);
+});
+
+test('process links require a unique current lease and consistent project ownership', () => {
+  let state = snapshot();
+  state.tasks.first.pid = 42;
+  let current = { leaseId: 'build', taskId: 'first', state: 'running' };
+  let other = { leaseId: 'read', taskId: 'second', process: { rootPid: 42 } };
+  let project = (leases, options = {}) => liveOrchestration(state, {
+    host: { leases, history: [current] }, projectId: 'portal', ...options,
+  });
+  let first = graph => graph.nodes.find(node => node.id === 'task:first').params;
+  let active = project([current, other]);
+  assert.equal(first(active).leaseId, 'build');
+  assert.ok(hasEdge(active, 'task:first', 'operation', 'lease:build'));
+  assert.equal(first(project([current], { collapsed: true })).leaseId, 'build');
+  assert.equal(first(project([current, { ...current, leaseId: 'another' }])).leaseId, undefined);
+  let reconnected = project([other, { id: 'build', taskId: 'first' }]);
+  assert.equal(first(reconnected).pid, 42);
+  assert.equal(first(reconnected).leaseId, undefined);
+  let visible = reconnected.nodes.filter(node => node.kind === 'operation');
+  assert.deepEqual(visible.map(node => node.id), ['lease:read']);
+  let rejected = project([
+    current, { ...current, taskId: 'second' },
+    { leaseId: 'ended', state: 'expired', taskId: 'first' },
+    { leaseId: 'foreign', taskId: 'outsider', project: 'portal' },
+    { leaseId: 'conflict', taskId: 'first', projectId: 'other' },
+  ]);
+  assert.equal(first(rejected).leaseId, undefined);
+  assert.doesNotMatch(JSON.stringify(rejected), /lease:|outsider/);
 });
 
 test('a process subscription excludes cross-project children and closes when its chat disappears', () => {
@@ -167,6 +209,15 @@ test('task settlement survives late updates and reconnect without re-opening fin
 
 test('project scope excludes MAIN while delegation and approvals stay in the global graph', () => {
   let state = snapshot();
+  state.workflowCards.barrier = {
+    projectId: 'portal', lifecycle: 'blocked', dependsOn: ['work'],
+  };
+  state.workflowCards.foreignCard = { projectId: 'other' };
+  state.chats.foreignChat = { projectId: 'other' };
+  state.workflowRuns.foreignRun = { cardId: 'foreignCard', routing: { model: 'outside' } };
+  state.tasks.local = {
+    projectId: 'portal', chatId: 'foreignChat', workflowRunId: 'foreignRun', status: 'running',
+  };
   let global = liveOrchestration(state);
   assert.ok(hasEdge(global, 'main', 'triage', 'card:inbox'));
   assert.ok(hasEdge(global, 'card:inbox', 'handoff', 'main'));
@@ -175,7 +226,10 @@ test('project scope excludes MAIN while delegation and approvals stay in the glo
   assert.ok(hasEdge(global, 'card:inbox', 'delegation', 'card:work'));
   assert.ok(hasEdge(global, 'card:prereq', 'dependency', 'card:work'));
   let scoped = liveOrchestration(state, { projectId: 'portal', collapsed: true });
-  assert.doesNotMatch(JSON.stringify(scoped), /main-chat|inbox|outsider|private-text|mcp__team_memory/);
+  assert.doesNotMatch(JSON.stringify(scoped), /main-chat|inbox|outside|foreign|private-text|mcp__team/);
+  assert.ok(hasEdge(scoped, 'project:portal', 'task', 'task:local'));
+  assert.ok(hasEdge(scoped, 'card:work', 'dependency', 'card:barrier'));
+  assert.equal(scoped.nodes.find(node => node.id === 'card:barrier').params.wait, 'dependency');
   assert.ok(hasEdge(scoped, 'orchestrator:portalOwner', 'orchestrator', 'run:left'));
   let ids = new Set(scoped.nodes.map(node => node.id));
   for (let edge of scoped.edges) {

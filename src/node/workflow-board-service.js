@@ -8669,10 +8669,12 @@ export function createWorkflowBoardService(opts = {}) {
       let choice = fieldPatch.metadata.modelChoice;
       if (!choice || Object.keys(choice).some(key => key !== 'execute')) throw new Error('Only the execute model can be chosen.');
       let group = fieldPatch.resourceGroup ?? current.resourceGroup ?? activeGroup();
+      let board = ensureBoard(current.boardId);
+      let target = executionTargetColumnId(board, stageColumnId(board, current));
       fieldPatch.metadata = {
         ...asObject(current.metadata),
         ...fieldPatch.metadata,
-        modelChoice: { execute: checkedModelChoice(choice.execute, group) },
+        modelChoice: { execute: checkedModelChoice(choice.execute, group, target) },
       };
     }
     let skillValue = skillPatch ?? skillPatchSnake;
@@ -9698,7 +9700,8 @@ export function createWorkflowBoardService(opts = {}) {
       realizationBlock,
       args.projectSession?.key === MAIN_SCOPE
         ? 'MAIN triage and owner handoff. Requested project: ' + JSON.stringify(card.metadata.requestedProject)
-        : args.projectSession ? orchestratorTurnBlock(args.projectSession, executionOptions(args.resourceGroup)) : '',
+        : args.projectSession ? orchestratorTurnBlock(args.projectSession,
+          executionOptions(args.resourceGroup, 'execute', args.executionTarget)) : '',
       ...stageInstructions(ensureBoard(card.boardId), card),
       isOrchestrate && inPlaceTurnDue(ensureBoard(card.boardId), card)
         ? orchestratorPositionBlock(card, {
@@ -9863,7 +9866,8 @@ export function createWorkflowBoardService(opts = {}) {
     let explicitRoute = args.provider || args.model || card.provider || card.model;
     let resourceGroup = textOrNull(card.resourceGroup ?? args.resource_group)
       ?? (choice || !explicitRoute ? activeGroup() : null);
-    let modelChoice = choice ? checkedModelChoice(choice, resourceGroup) : null;
+    let groupColumn = isMainCard(card) ? 'main' : stageColumnId(board, card);
+    let modelChoice = choice ? checkedModelChoice(choice, resourceGroup, groupColumn) : null;
     let route = resourceGroup ? {} : {
       provider: textOrNull(args.provider ?? card.provider),
       model: textOrNull(args.model ?? card.model),
@@ -10013,7 +10017,10 @@ export function createWorkflowBoardService(opts = {}) {
     let resumed = continuity?.resume === true;
     let rework = resumed || (research && Boolean(previousExecutor));
     let resumeTasks = rework ? await readRuntimeTasks(context) : null;
-    let workItemArgs = { ...args, stage: routedStage, resourceGroup, projectSession: projectSession?.record ?? null };
+    let workItemArgs = {
+      ...args, stage: routedStage, resourceGroup, projectSession: projectSession?.record ?? null,
+      executionTarget: projectSession ? executionTargetColumnId(board, stageColumnId(board, card)) : null,
+    };
     let reworkInput = rework
       ? {
         research,
@@ -10095,7 +10102,7 @@ export function createWorkflowBoardService(opts = {}) {
     if (approvalMode) delegateArgs.approval_mode = approvalMode;
     if (resourceGroup) {
       delegateArgs.resource_group = resourceGroup;
-      delegateArgs.resource_group_role = isMainCard(card) ? 'main' : stageColumnId(board, card);
+      delegateArgs.resource_group_role = groupColumn;
       if (modelChoice) delegateArgs.resource_group_choice = modelChoice;
     }
     if (route.provider) delegateArgs.provider = route.provider;

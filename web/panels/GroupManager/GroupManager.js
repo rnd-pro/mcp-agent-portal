@@ -83,6 +83,24 @@ function makeOption(value, selected = false) {
   return option;
 }
 
+function emptyRole(group, name) {
+  return {
+    profiles: [],
+    rotation_mode: group.rotation_mode || 'error_fallback',
+    approval_mode: ['audit', 'consult'].includes(name) ? 'plan' : group.approval_mode || 'auto_edit',
+    max_agents: group.max_agents ?? null,
+    timeout: group.timeout ?? null,
+  };
+}
+
+function setProfiles(role, profiles) {
+  let { profiles: previous, provider, model } = role;
+  role.profiles = profiles;
+  role.provider = profiles[0]?.provider;
+  role.model = profiles[0]?.model;
+  return () => Object.assign(role, { profiles: previous, provider, model });
+}
+
 export class GroupManager extends Symbiote {
   init$ = {
     groups: [],
@@ -101,10 +119,10 @@ export class GroupManager extends Symbiote {
   _deleteConfirmTimer = null;
   _groupsLoaded = false;
   _loads = createLatest();
-  // Saves of one group run in edit order; the revision tells whether a failed save was superseded.
-  _saveQueues = new Map();
-  _editRevisions = new Map();
-  _groupsWithMissingSubagent = new WeakSet();
+  #saveQueues = new Map();
+  #pendingEdits = new WeakMap();
+  #agentMoves = new Map();
+  #groupsWithMissingSubagent = new WeakSet();
 
   initCallback() {
     let region = this.ref.region;
@@ -229,20 +247,9 @@ export class GroupManager extends Symbiote {
     if (!group.roles || typeof group.roles !== 'object' || Array.isArray(group.roles)) {
       group.roles = {};
     }
-    if (!group.roles.subagent) this._groupsWithMissingSubagent.add(group);
-    let baseProfiles = this._profilesFor(group).map(p => ({ ...p }));
+    if (!group.roles.subagent) this.#groupsWithMissingSubagent.add(group);
     for (let roleKey of DEFAULT_ROLE_COLUMNS) {
-      if (!group.roles[roleKey]) {
-        group.roles[roleKey] = {
-          provider: group.provider || baseProfiles[0]?.provider || 'codex',
-          model: group.model || baseProfiles[0]?.model || null,
-          profiles: baseProfiles.map(p => ({ ...p })),
-          rotation_mode: group.rotation_mode || 'error_fallback',
-          approval_mode: roleKey === 'audit' || roleKey === 'consult' ? 'plan' : (group.approval_mode || 'auto_edit'),
-          max_agents: group.max_agents ?? null,
-          timeout: group.timeout ?? null,
-        };
-      }
+      group.roles[roleKey] ??= emptyRole(group, roleKey);
     }
     return group.roles;
   }
@@ -346,7 +353,7 @@ export class GroupManager extends Symbiote {
     this._hostActiveGroup = groupName;
     this.renderBoard();
     try {
-      await this._saveQueues.get(groupName);
+      await this.#saveQueues.get(groupName);
       await postJson('/api/settings/groups', { action: 'activate', name: groupName });
       this._flashStatus(tPortal('groupBoard.activeSet', { name: groupName }));
     } catch (err) {
@@ -361,17 +368,8 @@ export class GroupManager extends Symbiote {
     if (!raw) return;
     let roles = this._ensureGroupRoles(group);
     if (Object.hasOwn(roles, raw)) return;
-    let baseProfiles = this._profilesFor(group).map(p => ({ ...p }));
-    roles[raw] = {
-      provider: group.provider || baseProfiles[0]?.provider || 'codex',
-      model: group.model || baseProfiles[0]?.model || null,
-      profiles: baseProfiles,
-      rotation_mode: group.rotation_mode || 'error_fallback',
-      approval_mode: group.approval_mode || 'auto_edit',
-      max_agents: group.max_agents ?? null,
-      timeout: group.timeout ?? null,
-    };
-    await this._commitEdit([group], () => {
+    roles[raw] = emptyRole(group, raw);
+    await this._commitEdit(group, () => {
       delete roles[raw];
     });
   }
@@ -454,9 +452,9 @@ export class GroupManager extends Symbiote {
   }
 
   _profilesFor(group) {
-    return group.profiles?.length
-      ? group.profiles
-      : [{ provider: group.provider || 'codex', model: group.model || 'default', inherited: true }];
+    if (group.profiles?.length) return group.profiles;
+    if (!group.provider || !group.model) return [];
+    return [{ provider: group.provider, model: group.model, inherited: true }];
   }
 
   // Agents belong to a group, not to one of its role columns, so they stand above the board.
@@ -501,8 +499,6 @@ export class GroupManager extends Symbiote {
   _renderColumn(group) {
     let profiles = this._profilesFor(group);
     let rotation = group.rotation_mode || 'error_fallback';
-    let provider = group.provider || 'codex';
-    let models = this._modelsFor(provider);
 
     let column = makeElement('section', 'gm-column');
     column.dataset.group = group.name;
@@ -602,10 +598,14 @@ export class GroupManager extends Symbiote {
     profileList.replaceChildren(
       ...profiles.map((profile, index) => this._renderProfile(group, profile, index)),
     );
+    if (!profiles.length) {
+      profileList.append(makeElement('div', 'gm-agent-empty', tPortal('hostControl.missing')));
+    }
 
     let providers = this._providers ?? PROVIDERS;
-    let addProvider = providers.includes(provider) ? provider : providers[0] || provider;
-    let addModels = addProvider === provider ? models : this._modelsFor(addProvider);
+    let provider = profiles[0]?.provider ?? group.provider;
+    let addProvider = providers.includes(provider) ? provider : providers[0] || '';
+    let addModels = addProvider ? this._modelsFor(addProvider) : [];
     let addProfile = makeElement('div', 'gm-add-profile');
     addProfile.dataset.provider = addProvider;
     let providerSelect = document.createElement('select');
@@ -734,7 +734,7 @@ export class GroupManager extends Symbiote {
         let previous = group[el.dataset.field];
         let value = el.type === 'number' ? (el.value ? Number(el.value) : null) : el.value;
         group[el.dataset.field] = value;
-        await this._commitEdit([group], () => {
+        await this._commitEdit(group, () => {
           group[el.dataset.field] = previous;
         });
       };
@@ -750,7 +750,7 @@ export class GroupManager extends Symbiote {
         if (el.value && Number.isInteger(value) && value >= 1) next[el.dataset.tolerance] = value;
         else delete next[el.dataset.tolerance];
         group.tolerances = Object.keys(next).length ? next : null;
-        await this._commitEdit([group], () => {
+        await this._commitEdit(group, () => {
           group.tolerances = previous;
         });
       };
@@ -821,7 +821,11 @@ export class GroupManager extends Symbiote {
           event.preventDefault();
           return;
         }
-        this._dragProfile = { groupName: card.dataset.group, index: Number(card.dataset.index) };
+        this._dragProfile = {
+          group: this._activeGroup(),
+          role: card.dataset.group,
+          index: Number(card.dataset.index),
+        };
         event.dataTransfer.effectAllowed = 'move';
       };
       card.ondragend = () => {
@@ -977,9 +981,12 @@ export class GroupManager extends Symbiote {
     let modelEl = this.ref.board.querySelector(`[data-add-model="${CSS.escape(groupName)}"]`);
     let reasoningEl = this.ref.board.querySelector(`[data-add-reasoning="${CSS.escape(groupName)}"]`);
     let serviceTierEl = this.ref.board.querySelector(`[data-add-service-tier="${CSS.escape(groupName)}"]`);
-    let previousProfiles = this._normalProfiles(group).map(profile => ({ ...profile }));
-    let provider = providerEl?.value || group.provider || 'codex';
-    let nextProfile = { provider, model: modelEl?.value || 'default' };
+    let provider = providerEl?.value;
+    if (!provider || !modelEl?.value) {
+      this._flashStatus(tPortal('hostControl.missing'), 'error');
+      return;
+    }
+    let nextProfile = { provider, model: modelEl.value };
 
     if (reasoningEl && !reasoningEl.disabled && !reasoningEl.hidden) {
       let val = reasoningEl.value;
@@ -1017,56 +1024,41 @@ export class GroupManager extends Symbiote {
       }
     }
 
-    group.profiles = this._normalProfiles(group);
-    group.profiles.push(nextProfile);
-    await this._commitEdit([group], () => {
-      group.profiles = previousProfiles;
-    });
+    let profiles = [...this._normalProfiles(group), nextProfile];
+    await this._commitEdit(group, setProfiles(group, profiles));
   }
 
   async _removeProfile(groupName, index) {
     let group = this._findGroup(groupName);
     if (!group) return;
-    let previousProfiles = this._normalProfiles(group).map(profile => ({ ...profile }));
-    group.profiles = this._normalProfiles(group);
-    group.profiles.splice(index, 1);
-    await this._commitEdit([group], () => {
-      group.profiles = previousProfiles;
-    });
+    let profiles = this._normalProfiles(group);
+    if (!profiles[index]) return;
+    profiles.splice(index, 1);
+    await this._commitEdit(group, setProfiles(group, profiles));
   }
 
-  async _moveProfile(targetGroupName, targetIndex = Number.POSITIVE_INFINITY) {
+  async _moveProfile(targetRole, targetIndex = Number.POSITIVE_INFINITY) {
     if (!this._dragProfile) return;
-    let source = this._findGroup(this._dragProfile.groupName);
-    let target = this._findGroup(targetGroupName);
-    if (!source || !target) return;
+    let { group, role, index } = this._dragProfile;
+    if (!group || group !== this._activeGroup()) return;
+    if (!Object.hasOwn(group.roles, role) || !Object.hasOwn(group.roles, targetRole)) return;
+    let source = group.roles[role];
+    let target = group.roles[targetRole];
     let sourceProfiles = this._normalProfiles(source);
-    let profile = sourceProfiles[this._dragProfile.index];
+    let profile = sourceProfiles[index];
     if (!profile) return;
-    let previousSource = source.profiles;
-    let previousTarget = target.profiles;
     let targetProfiles = source === target ? sourceProfiles : this._normalProfiles(target);
     let nextIndex = Number.isFinite(targetIndex) ? targetIndex : targetProfiles.length;
     nextIndex = Math.max(0, Math.min(nextIndex, targetProfiles.length));
-    sourceProfiles.splice(this._dragProfile.index, 1);
-    if (source === target) {
-      if (nextIndex > this._dragProfile.index) nextIndex -= 1;
-      if (nextIndex === this._dragProfile.index) {
-        source.profiles = sourceProfiles;
-        source.profiles.splice(this._dragProfile.index, 0, profile);
-        return;
-      }
-      sourceProfiles.splice(nextIndex, 0, profile);
-      source.profiles = sourceProfiles;
-    } else {
-      source.profiles = sourceProfiles;
-      targetProfiles.splice(nextIndex, 0, { ...profile });
-      target.profiles = targetProfiles;
-    }
-    // A failed save puts the profile back where it was.
-    await this._commitEdit(source === target ? [source] : [source, target], () => {
-      source.profiles = previousSource;
-      target.profiles = previousTarget;
+    if (source === target && nextIndex > index) nextIndex -= 1;
+    if (source === target && nextIndex === index) return;
+    sourceProfiles.splice(index, 1);
+    targetProfiles.splice(nextIndex, 0, profile);
+    let undoSource = setProfiles(source, sourceProfiles);
+    let undoTarget = source === target ? null : setProfiles(target, targetProfiles);
+    await this._commitEdit(group, () => {
+      undoSource();
+      undoTarget?.();
     });
   }
 
@@ -1078,77 +1070,93 @@ export class GroupManager extends Symbiote {
     let active = this._activeGroup();
     let previous = agent.columns ? this._agentColumn(agent, active) : agent.resourceGroup || null;
     if (previous === target) return;
-    let previousColumns = agent.columns;
-    if (agent.columns) agent.columns = { ...agent.columns, [active.name]: target };
+    let group = agent.columns ? active.name : null;
+    let queue = this.#agentMoves.get(agent.slug) ?? {
+      tail: Promise.resolve(),
+      confirmed: agent.columns ?? previous,
+    };
+    if (group) agent.columns = { ...agent.columns, [group]: target };
     else agent.resourceGroup = target;
     this.renderBoard();
-    try {
-      if (agent.columns && target === 'subagent' && this._groupsWithMissingSubagent.has(active)) {
-        await this._saveGroup(active);
+    let move = async () => {
+      if (group && target) {
+        await this.#saveQueues.get(group);
+        if (target === 'subagent' && this.#groupsWithMissingSubagent.has(active)) {
+          await this._saveGroup(active);
+        }
       }
-      let response = await fetch('/api/agents/resource-group', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          agent: agent.slug,
-          resourceGroup: agent.columns ? active.name : target || 'none',
-          column: agent.columns ? target : undefined,
-        }),
+      let data = await postJson('/api/agents/resource-group', {
+        agent: agent.slug,
+        resourceGroup: group || target || 'none',
+        column: group ? target : undefined,
       });
-      let data = await response.json().catch(() => ({}));
-      if (!response.ok || data.error) throw new Error(data.error || `HTTP ${response.status}`);
-      if (!agent.columns) agent.resourceGroup = data.agent?.resourceGroup || null;
+      if (data.error) throw new Error(data.error);
+      queue.confirmed = group
+        ? { ...queue.confirmed, [group]: target }
+        : data.agent.resourceGroup;
+    };
+    let saving = queue.tail.then(move, move);
+    queue.tail = saving;
+    this.#agentMoves.set(agent.slug, queue);
+    try {
+      await saving;
       this._flashStatus(tPortal('groupBoard.saved', { name: agent.slug }));
-      this.renderBoard();
     } catch (err) {
-      if (previousColumns) agent.columns = previousColumns;
-      else agent.resourceGroup = previous;
-      this.renderBoard();
-      this._flashStatus(tPortal('groupBoard.moveFailed', { agent: agent.slug, message: err.message }), 'error');
+      this._flashStatus(tPortal('groupBoard.moveFailed', {
+        agent: agent.slug,
+        message: err.message,
+      }), 'error');
+    } finally {
+      if (queue.tail === saving) {
+        this.#agentMoves.delete(agent.slug);
+        if (group) agent.columns = queue.confirmed;
+        else agent.resourceGroup = queue.confirmed;
+        this.renderBoard();
+      }
     }
   }
 
   /**
-   * Shows an optimistic edit of groups at once and saves them. A failure rolls the edit back, unless a
-   * later edit of the same group superseded it; the later save then carries both.
-   * @param {object[]} groups
+   * @param {{ name: string, _parentGroup?: { name: string } }} entry
    * @param {() => void} rollback
    */
-  async _commitEdit(groups, rollback) {
-    let topGroups = [...new Set(groups.map(item => item?._parentGroup || item).filter(Boolean))];
-    let revisions = topGroups.map((group) => {
-      let revision = (this._editRevisions.get(group.name) ?? 0) + 1;
-      this._editRevisions.set(group.name, revision);
-      return revision;
-    });
-    let names = topGroups.map(group => group.name).join(', ');
+  async _commitEdit(entry, rollback) {
+    let group = entry._parentGroup || entry;
+    let pending = this.#pendingEdits.get(group) ?? [];
+    this.#pendingEdits.set(group, pending);
+    pending.push(rollback);
     this.renderBoard();
     try {
-      await Promise.all(topGroups.map(group => this._saveGroup(group)));
-      this._flashStatus(tPortal('groupBoard.saved', { name: names }));
+      await this._saveGroup(group);
+      pending.splice(0, pending.indexOf(rollback) + 1);
+      this._flashStatus(tPortal('groupBoard.saved', { name: group.name }));
     } catch (err) {
-      if (topGroups.every((group, index) => this._editRevisions.get(group.name) === revisions[index])) {
-        rollback();
+      if (pending.at(-1) === rollback) {
+        this.#pendingEdits.delete(group);
+        for (let undo of pending.reverse()) undo();
         this.renderBoard();
       }
-      this._flashStatus(tPortal('groupBoard.saveFailed', { names, message: err.message }), 'error');
+      this._flashStatus(tPortal('groupBoard.saveFailed', {
+        names: group.name,
+        message: err.message,
+      }), 'error');
     }
   }
 
-  // Saves of one group are sent one after another, each with the group as it was when it was edited.
   _saveGroup(group) {
     let payload = this._groupPayload(group);
-    let previous = this._saveQueues.get(group.name) ?? Promise.resolve();
-    let saving = previous
-      .catch(() => {})
-      .then(() => this._mcpCall('create_group', payload))
-      .then(result => {
-        if (payload.roles && Object.hasOwn(payload.roles, 'subagent')) this._groupsWithMissingSubagent.delete(group);
-        return result;
-      });
-    this._saveQueues.set(group.name, saving);
+    let previous = this.#saveQueues.get(group.name) ?? Promise.resolve();
+    let save = async () => {
+      let result = await this._mcpCall('create_group', payload);
+      if (payload.roles && Object.hasOwn(payload.roles, 'subagent')) {
+        this.#groupsWithMissingSubagent.delete(group);
+      }
+      return result;
+    };
+    let saving = previous.then(save, save);
+    this.#saveQueues.set(group.name, saving);
     return saving.finally(() => {
-      if (this._saveQueues.get(group.name) === saving) this._saveQueues.delete(group.name);
+      if (this.#saveQueues.get(group.name) === saving) this.#saveQueues.delete(group.name);
     });
   }
 
@@ -1163,8 +1171,8 @@ export class GroupManager extends Symbiote {
         let roleProfiles = this._normalProfiles(entry);
         let roleFirst = roleProfiles[0] || null;
         roles[roleKey] = {
-          provider: roleFirst?.provider || entry.provider || first?.provider || group.provider || 'codex',
-          model: roleFirst?.model || entry.model || first?.model || group.model || null,
+          provider: roleFirst?.provider || entry.provider || undefined,
+          model: roleFirst?.model || entry.model || undefined,
           profiles: roleProfiles,
           reasoningEffort: entry.reasoningEffort ?? undefined,
           approval_mode: entry.approval_mode || undefined,
@@ -1178,8 +1186,8 @@ export class GroupManager extends Symbiote {
     }
     return {
       name: group.name,
-      provider: first?.provider || group.provider || 'codex',
-      model: first?.model || group.model || null,
+      provider: first?.provider || group.provider || undefined,
+      model: first?.model || group.model || undefined,
       profiles,
       roles,
       reasoningEffort: group.reasoningEffort || undefined,
@@ -1231,7 +1239,7 @@ export class GroupManager extends Symbiote {
         || !Object.hasOwn(activeGroup.roles, target)) return;
       let previous = activeGroup.roles[target];
       delete activeGroup.roles[target];
-      await this._commitEdit([activeGroup], () => {
+      await this._commitEdit(activeGroup, () => {
         activeGroup.roles[target] = previous;
       });
       return;
@@ -1278,7 +1286,7 @@ export class GroupManager extends Symbiote {
     button.loading = true;
     try {
       if (action !== 'create') {
-        await this._saveQueues.get(source);
+        await this.#saveQueues.get(source);
         await postJson('/api/settings/groups', { action, name: source, target: name });
         this._activeGroupName = name;
         await this.loadGroups();

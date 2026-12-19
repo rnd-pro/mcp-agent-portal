@@ -96,6 +96,13 @@ export class HostResourcesView {
     return this.t('host.missing', { reason: signal?.missing ?? '-' });
   }
 
+  _pressureCard(signal, threshold) {
+    let level = signal?.unit === 'level';
+    let value = signalText(signal, reading => level ? String(reading) : [reading, signal.unit].join(' ').trim());
+    let note = level ? this.t('host.pressureNote', { threshold: threshold ?? '-' }) : this.t('host.pressureTime');
+    return this.cards.summaryCard(this.t('host.pressure'), value, this._missingNote(signal, note));
+  }
+
   _summaryCards(snapshot) {
     let { capacity, agents } = snapshot;
     let signals = { ...snapshot.signals };
@@ -120,9 +127,7 @@ export class HostResourcesView {
       this.cards.summaryCard(t('host.memoryBudget'), this._budgetValue(capacity.free.ramMb, formatMb), t('host.memoryBudgetNote', {
         budget: formatMb(capacity.budget.ramMb),
       })),
-      this.cards.summaryCard(t('host.pressure'), signalText(signals.memory.pressureLevel, String), this._missingNote(signals.memory.pressureLevel, t('host.pressureNote', {
-        threshold: snapshot.policy?.pressureHighLevel ?? '-',
-      }))),
+      this._pressureCard(signals.memory.pressureLevel, snapshot.policy?.pressureHighLevel),
       this.cards.summaryCard(t('host.swap'), signalText(signals.swap.usedRatio, value => `${Math.round(value * 100)}%`), this._missingNote(signals.swap.usedRatio, t('host.swapNote', {
         used: signalText(signals.swap.usedMb, formatMb),
         total: signalText(signals.swap.totalMb, formatMb),

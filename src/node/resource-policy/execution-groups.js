@@ -1,4 +1,5 @@
 import {
+  boundRoleProfiles,
   BUILTIN_GROUP_IDS,
   DEFAULT_GROUP_ROLES,
   getGroup,
@@ -7,7 +8,6 @@ import {
   listGroups,
   resolveGroupRole,
 } from '../../../packages/agent-pool-mcp/src/tools/groups.js';
-import { explicitModel } from '../../../packages/agent-pool-mcp/src/runner/model-routing.js';
 import { readPortalConfig } from '../../../packages/agent-pool-mcp/src/runtime/paths.js';
 
 /** @returns {string|null} */
@@ -15,19 +15,10 @@ export function activeGroup() {
   return readPortalConfig()?.agentPortal?.activeResourceGroup || null;
 }
 
-function configured(profile) {
-  return typeof profile?.provider === 'string' && profile.provider.trim() !== ''
-    && typeof profile.model === 'string' && Boolean(explicitModel(profile.model));
-}
-
 function bound(group) {
   let roles = group?.roles ?? {};
-  if (!DEFAULT_GROUP_ROLES.every(role => Object.hasOwn(roles, role))) return false;
-  return Object.values(roles).every(entry => {
-    return entry?.profiles?.length
-      ? entry.profiles.every(configured)
-      : configured(entry);
-  });
+  return DEFAULT_GROUP_ROLES.every(role => Object.hasOwn(roles, role))
+    && Object.values(roles).every(role => boundRoleProfiles(role).length);
 }
 
 /**
@@ -66,10 +57,10 @@ export function trackerGroup(value) {
  */
 export function executionOptions(name, role = 'execute', column = null) {
   let catalog = name && getGroup(process.cwd(), name);
-  let group = resolveGroupRole(catalog, groupRoleKey(catalog, column, role));
-  if (!group) return [];
-  let profiles = group.profiles?.length ? group.profiles : [group];
-  return profiles.filter(configured).map(profile => ({
+  let key = groupRoleKey(catalog, column, role);
+  let profiles = boundRoleProfiles(catalog?.roles?.[key]);
+  let group = resolveGroupRole(catalog, key);
+  return profiles.map(profile => ({
     provider: profile.provider,
     model: profile.model,
     reasoningEffort: groupProfileEffort(profile, group),
@@ -80,13 +71,13 @@ export function executionOptions(name, role = 'execute', column = null) {
 /**
  * @param {Record<string, any>} choice
  * @param {string} name
- * @param {string} [role]
+ * @param {string|null} [column]
  * @returns {{provider: string, model: string, reasoningEffort?: string, reason: string}}
  */
-export function checkedModelChoice(choice, name, role = 'execute') {
+export function checkedModelChoice(choice, name, column = null) {
   let reason = typeof choice?.reason === 'string' && choice.reason.trim();
   if (!reason) throw new Error('The execute model choice needs a reason.');
-  let match = executionOptions(name, role).find(option =>
+  let match = executionOptions(name, 'execute', column).find(option =>
     option.provider === choice.provider && option.model === choice.model
       && (choice.reasoningEffort === undefined || choice.reasoningEffort === option.reasoningEffort));
   if (!match) throw new Error('The execute model and effort must belong to the effective resource group.');

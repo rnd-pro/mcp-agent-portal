@@ -19,9 +19,8 @@ export const WIDGET_ROUTES = {
  * @returns {{order: string[], ratios: Record<string, number[]>}}
  */
 export function dashboardLayout(saved = null) {
-  let order = Array.isArray(saved?.order)
-    ? [...new Set(saved.order.filter(key => Object.hasOwn(WIDGET_ROUTES, key)))]
-    : [];
+  let known = key => typeof key === 'string' && Object.hasOwn(WIDGET_ROUTES, key);
+  let order = Array.isArray(saved?.order) ? [...new Set(saved.order.filter(known))] : [];
   if (!order.length) return { order: Object.keys(WIDGET_ROUTES).slice(0, 9), ratios: {} };
   return { order, ratios: saved.ratios || {} };
 }

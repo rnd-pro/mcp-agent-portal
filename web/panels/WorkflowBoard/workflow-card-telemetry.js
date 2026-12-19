@@ -1,35 +1,13 @@
 import { tPortal } from '../../common/localization.js';
-import { runPauseState } from '../../../src/iso/workflow-card-facts.js';
+import { newestCardRun, runPauseState } from '../../../src/iso/workflow-card-facts.js';
 
 function asText(value, fallback = '') {
   let out = String(value ?? '').trim();
   return out || fallback;
 }
 
-function runRecency(run) {
-  return Date.parse(run?.updatedAt || run?.startedAt || '') || 0;
-}
-
-export function latestRun(card = null) {
-  let pool = Array.isArray(card?.runs) ? card.runs : [];
-  // `card.run` is the projection's singular run, which the normalizer fills from runs[0] (array order,
-  // not recency) when the projection omits it. Fold it into the pool and pick the newest by timestamp
-  // so a stale first run never shadows the actual latest (e.g. an old `paused` hiding a live `running`).
-  let latest = null;
-  let latestRecency = -Infinity;
-  for (let run of pool) {
-    let recency = runRecency(run);
-    if (!latest || recency > latestRecency) {
-      latest = run;
-      latestRecency = recency;
-    }
-  }
-  if (card?.run && (card.run.id || card.run.status)) {
-    let recency = runRecency(card.run);
-    if (!latest || recency > latestRecency) latest = card.run;
-  }
-  return latest;
-}
+/** @type {(card?: Record<string, any> | null) => Record<string, any> | null} */
+export const latestRun = newestCardRun;
 
 function cardLifecycle(card = null) {
   return asText(card?.lifecycle || card?.raw?.lifecycle).toLowerCase();

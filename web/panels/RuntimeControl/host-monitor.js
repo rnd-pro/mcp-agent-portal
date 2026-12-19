@@ -92,6 +92,13 @@ export function renderProcessTree(target, host, instances) {
   let opened = new Set(Array.from(/** @type {NodeListOf<HTMLDetailsElement>} */ (target.querySelectorAll('details[open]')), item => item.dataset.id));
   let table = element('table');
   table.className = 'rtc-tree';
+  table.addEventListener('focusin', event => {
+    let link = event.target;
+    if (link.localName !== 'a') return;
+    let status = link.closest('tr').cells[1];
+    let covered = status.getBoundingClientRect().right - link.parentElement.getBoundingClientRect().left;
+    if (covered > 0) target.scrollLeft -= Math.ceil(covered);
+  });
   let head = table.createTHead().insertRow();
   for (let key of ['monitor.operation', 'text.status', 'monitor.task', 'inspector.agent', 'PID', 'monitor.children', 'text.project']) {
     let th = element('th', key === 'PID' ? key : tPortal(key));

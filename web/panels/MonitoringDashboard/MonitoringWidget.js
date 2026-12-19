@@ -3,7 +3,12 @@ import { getJson, isAbortError, requestSignal } from '../../common/http.js';
 import { tPortal } from '../../common/localization.js';
 import { createPanelPolling } from '../../common/panel-polling.js';
 import { stateSync } from '../../state-sync.js';
-import { createQuotaReset, readSubscription, subscribeHost } from '../../services/monitoring-sources.js';
+import {
+  createQuotaReset,
+  readSubscription,
+  subscribeHost,
+  subscriptionWindows,
+} from '../../services/monitoring-sources.js';
 import { portalCycle } from '../../services/portal-client.js';
 import { renderTrends, renderProcessTree } from '../RuntimeControl/host-monitor.js';
 import { STATE_KEYS, widgetRows } from './widget-rows.js';
@@ -194,11 +199,14 @@ class MonitoringWidget extends Symbiote {
     let error = this._failure || (HOST_WIDGETS.has(key) && this._host?.error);
     let paths = STATE_KEYS[key] || [];
     let state = Object.fromEntries(paths.map(path => [path, stateSync.get(path)]));
-    let pending = (LOADERS[key] && !this._data) || (HOST_WIDGETS.has(key) && !host) || (paths.length && !state[paths[0]]);
+    let pending = (LOADERS[key] && !this._data) || (HOST_WIDGETS.has(key) && !host)
+      || (paths.length && !state[paths[0]]);
     message.toggleAttribute('data-issue', Boolean(error));
-    let text = error
-      ? tPortal(pending ? 'text.errorWithMessage' : 'monitor.stale', { message: error, error })
-      : pending ? tPortal('text.loading') : '';
+    let text = pending ? tPortal('text.loading') : '';
+    if (error) {
+      let stale = key === 'subscription' ? subscriptionWindows(this._data?.quota).length > 0 : !pending;
+      text = tPortal(stale ? 'monitor.stale' : 'text.errorWithMessage', { message: error, error });
+    }
     let rows = widgetRows(key, state, host, this._data);
     if (!rows.length && !text && STATE_KEYS[key]) text = tPortal('monitor.empty');
     if (message.textContent !== text) message.textContent = text;

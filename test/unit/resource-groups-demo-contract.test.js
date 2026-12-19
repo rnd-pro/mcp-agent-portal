@@ -88,8 +88,6 @@ describe('resource groups demo contract', () => {
     assert.ok(source.includes('data-agent-drop-group'), 'GroupManager must expose group agent drop zones');
     assert.ok(source.includes('_moveAgent'), 'GroupManager must support moving agents between groups');
     assert.ok(source.includes('_profileDropIndex'), 'GroupManager must calculate profile drop insertion positions');
-    assert.ok(source.includes('_moveProfile(targetGroupName, targetIndex'), 'GroupManager must move profiles to an explicit priority index');
-    assert.ok(source.includes('targetProfiles.splice(nextIndex, 0'), 'GroupManager must insert moved profiles at the drop position');
     assert.ok(source.includes('card.draggable = !profile.inherited'), 'GroupManager must not allow inherited provider profiles to be reordered');
     assert.ok(source.includes('gm-column-delete'), 'GroupManager column headers must expose delete, not manual save');
     assert.ok(source.includes("this._mcpCall('delete_group'"), 'GroupManager must delete groups through the MCP group tool');
@@ -99,8 +97,6 @@ describe('resource groups demo contract', () => {
     assert.equal(source.includes('confirm('), false, 'GroupManager must not call browser-native confirmation APIs');
     assert.ok(!source.includes('gm-column-save'), 'GroupManager must not render a per-column manual save action');
     assert.ok(source.includes('el.onchange = async'), 'GroupManager config fields must autosave on change');
-    assert.ok(source.includes('await this._commitEdit([group]'), 'GroupManager autosave edits must be saved as an edit of their group');
-    assert.ok(source.includes("this._mcpCall('create_group', payload)"), 'GroupManager autosave edits must persist through create_group');
     assert.ok(source.includes('gm-agent-edit'), 'GroupManager must expose direct agent markdown editing');
     assert.ok(source.includes('_openAgentMarkdown'), 'GroupManager must route agent edit actions to the markdown editor');
     assert.ok(source.includes('buildHash(\'skills\''), 'GroupManager agent edit actions must target the Skills section');

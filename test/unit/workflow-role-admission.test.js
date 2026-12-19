@@ -139,10 +139,15 @@ describe('stage role admission', () => {
     let service = makeService(requests);
     let cardId = makeExecuteCard(service, 'model-choice', { execute: { agent: 'ui-engineer', reason: 'Layout' } });
     let profile = { provider: 'codex', model: 'fixture', reasoningEffort: 'low' };
-    createGroup(tmpDir, { name: 'impl', roles: { execute: { profiles: [profile] } } });
+    let base = { ...profile, model: 'other' };
+    createGroup(tmpDir, {
+      name: 'impl',
+      roles: { execute: base, 'in-progress': { profiles: [profile] } },
+    });
     let choose = execute => service.updateWorkItem({ cardId, patch: { metadata: { modelChoice: { execute } } } }, {});
     let choice = { ...profile, reason: 'Small layout change' };
     assert.throws(() => choose(profile), /reason/);
+    assert.throws(() => choose({ ...base, reason: 'Wrong column' }), /group/);
     assert.throws(() => choose({ ...choice, reasoningEffort: 'high' }), /group/);
     assert.throws(() => choose({ ...choice, model: 'outside' }), /group/);
     choose(choice);
@@ -151,6 +156,7 @@ describe('stage role admission', () => {
     let board = service.ensureBoard();
     service.enqueueWorkItem(board, card, {});
     await service.drainWorkflowQueue(board.id, {});
+    assert.equal(requests[0].resource_group_role, 'in-progress');
     assert.deepEqual(requests[0].resource_group_choice, choice);
   });
 

@@ -45,41 +45,68 @@ function createPool() {
   };
 }
 
-/** The group editing logic without rendering: groups, the pool call and the status line are stand-ins. */
 function createManager(groups, mcpCall) {
   let statuses = [];
-  let manager = {
-    $: {
-      groups,
-    },
-    _saveQueues: new Map(),
-    _editRevisions: new Map(),
-    _dragProfile: null,
-    renderBoard() {},
-    _flashStatus: (message, kind = '') => statuses.push({
-      message,
-      kind,
-    }),
-    _mcpCall: mcpCall,
-  };
-  for (let name of [
-    '_moveProfile',
-    '_commitEdit',
-    '_saveGroup',
-    '_groupPayload',
-    '_normalProfiles',
-    '_findGroup',
-  ]) {
-    manager[name] = GroupManager.prototype[name];
-  }
-  return {
-    manager,
-    statuses,
-  };
+  let manager = new GroupManager();
+  Object.defineProperty(manager, '$', { value: { groups } });
+  manager.renderBoard = () => {};
+  manager._flashStatus = (message, kind = '') => statuses.push({ message, kind });
+  manager._mcpCall = mcpCall;
+  return { manager, statuses };
 }
 
-describe('Resource groups edits (I2, I3)', () => {
-  it('returns a dragged profile to its group and shows the error when the save fails', async () => {
+describe('Resource group edits', () => {
+  it('queues rapid moves behind a role save and keeps the confirmed binding', async () => {
+    let pool = createPool();
+    let group = { name: 'team', roles: { execute: {}, audit: {} } };
+    let { manager } = createManager([group], pool.mcpCall);
+    let agent = { slug: 'worker', columns: { team: 'execute', other: 'custom' } };
+    manager.$.agents = [agent];
+    manager._dragAgent = agent;
+    manager._roleColumnsFor(group);
+    globalThis.fetch = (url, init) => pool.mcpCall(url, JSON.parse(init.body));
+
+    let first = manager._moveAgent('subagent');
+    let second = manager._moveAgent('audit');
+    await tick();
+    assert.deepEqual(pool.calls.map(call => call.tool), ['create_group']);
+    pool.calls[0].resolve({});
+    await tick();
+    assert.deepEqual(pool.calls.slice(1).map(call => call.args.column), ['subagent']);
+    pool.calls[1].reject(new Error('busy'));
+    await tick();
+    assert.equal(pool.calls[2].args.column, 'audit');
+    assert.equal(agent.columns.team, 'audit');
+    pool.calls[2].resolve({ ok: true, json: async () => ({ ok: true }) });
+    await Promise.all([first, second]);
+    assert.deepEqual(agent.columns, { team: 'audit', other: 'custom' });
+  });
+
+  it('restores both role columns if consecutive saves of their group fail', async () => {
+    let pool = createPool();
+    let group = {
+      name: 'team',
+      roles: { execute: { max_agents: 1 }, audit: { max_agents: 2 } },
+    };
+    let { manager } = createManager([group], pool.mcpCall);
+    manager._roleColumnsFor(group);
+    let { execute, audit } = group.roles;
+    execute.max_agents = 4;
+    let first = manager._commitEdit(execute, () => { execute.max_agents = 1; });
+    audit.max_agents = 3;
+    let second = manager._commitEdit(audit, () => { audit.max_agents = 2; });
+    await tick();
+    pool.calls[0].reject(new Error('offline'));
+    await tick();
+    assert.equal(pool.calls[1].args.roles.execute.max_agents, 4);
+    assert.equal(pool.calls[1].args.roles.audit.max_agents, 3);
+    pool.calls[1].reject(new Error('offline'));
+    await Promise.all([first, second]);
+    assert.equal(execute.max_agents, 1);
+    assert.equal(audit.max_agents, 2);
+  });
+
+  it('saves both role columns together and rolls back a rejected profile move', async () => {
     let pool = createPool();
     let alpha = {
       name: 'alpha',
@@ -94,16 +121,20 @@ describe('Resource groups edits (I2, I3)', () => {
         { provider: 'codex', model: 'three' },
       ],
     };
-    let { manager, statuses } = createManager([alpha, beta], pool.mcpCall);
-    manager._dragProfile = {
-      groupName: 'alpha',
-      index: 0,
-    };
+    let group = { name: 'team', roles: { alpha, beta } };
+    let { manager, statuses } = createManager([group], pool.mcpCall);
+    manager._roleColumnsFor(group);
+    manager._dragProfile = { group, role: 'alpha', index: 0 };
 
     let moving = manager._moveProfile('beta', 0);
     await tick();
-    assert.deepEqual(beta.profiles.map(profile => profile.model), ['one', 'three'], 'the move shows at once');
-    for (let call of pool.calls) call.reject(new Error('pool unreachable'));
+    assert.deepEqual(beta.profiles.map(profile => profile.model), ['one', 'three']);
+    assert.equal(pool.calls.length, 1);
+    let { args } = pool.calls[0];
+    assert.equal(args.name, 'team');
+    assert.deepEqual(args.roles.alpha.profiles.map(profile => profile.model), ['two']);
+    assert.deepEqual(args.roles.beta.profiles.map(profile => profile.model), ['one', 'three']);
+    pool.calls[0].reject(new Error('pool unreachable'));
     await moving;
 
     assert.deepEqual(alpha.profiles.map(profile => profile.model), ['one', 'two']);
@@ -136,7 +167,7 @@ describe('Resource groups edits (I2, I3)', () => {
     assert.equal(manager._findGroup('audit'), role);
     assert.equal(manager._findGroup('alpha'), group);
 
-    let saving = manager._commitEdit([manager._findGroup('audit')], () => {});
+    let saving = manager._commitEdit(manager._findGroup('audit'), () => {});
     await tick();
     assert.equal(pool.calls[0].args.name, 'alpha');
     assert.equal(pool.calls[0].args.roles.audit.model, 'two');
@@ -156,11 +187,11 @@ describe('Resource groups edits (I2, I3)', () => {
     let { manager, statuses } = createManager([group], pool.mcpCall);
 
     group.max_agents = 2;
-    let first = manager._commitEdit([group], () => {
+    let first = manager._commitEdit(group, () => {
       group.max_agents = 1;
     });
     group.max_agents = 3;
-    let second = manager._commitEdit([group], () => {
+    let second = manager._commitEdit(group, () => {
       group.max_agents = 2;
     });
     await tick();

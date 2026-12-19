@@ -16,6 +16,7 @@ export default /*css*/ `
   max-block-size: 45vh;
   --rtc-name-width: 142px;
   --rtc-status-width: 96px;
+  scroll-padding-inline-start: calc(var(--rtc-name-width) + var(--rtc-status-width));
   font-size: var(--sn-text-sm);
 }
 
