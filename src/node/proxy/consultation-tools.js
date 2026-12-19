@@ -10,6 +10,7 @@ import { resolveRoute } from '../resource-policy/resolve-route.js';
 import { recordConsultationAnswer } from '../chat-events/consultation-events.js';
 import { chatOfTask, stateGraphOf } from '../chat-events/task-chat.js';
 import { CONSULTATION_MODES, CONSULTATION_RESOURCES } from '../../../packages/agent-pool-mcp/src/runner/consultation-modes.js';
+import { consultationTarget } from '../../../packages/agent-pool-mcp/src/tools/consult-route.js';
 import { runCeilingSeconds } from '../../../packages/agent-pool-mcp/src/runner/config.js';
 
 import { taskHistory } from '../orchestration/task-history.js';
@@ -145,11 +146,14 @@ export async function handleConsultationTool(proxyManager, toolName, args = {}, 
     });
   }
   let projectId = args.projectId ?? args.project_id ?? null;
+  let target = consultationTarget();
   let route = resolve({
     stage: 'consult',
     projectId,
+    ...(target ? { provider: target.provider, model: target.model } : {}),
   });
   if (route.refused) return refused(route.message, { routing: route });
+  if (target) route = { ...route, ...target.binding };
   let consultant = await consultantChatFor(proxyManager, parentTaskId, projectId, route, args);
   if (consultant && activeConsultations.has(consultant.chatId)) return refused('Consultant is already reviewing this task.');
   if (consultant) activeConsultations.add(consultant.chatId);

@@ -731,6 +731,20 @@ export function normalizeWorkflowBoardPayload(payload = {}, filters = {}) {
   };
 }
 
+// Only the public board filters can reach a workspace subscription. Commands and read-time
+// reconciliation flags have no meaning on the live stream.
+/**
+ * @param {Record<string, any>} filters
+ * @returns {Record<string, any>}
+ */
+export function workspaceBoardParams(filters) {
+  let params = { view: 'workspace', board: true };
+  for (let key of ['boardId', 'projectId', 'goalId', 'chatId', 'mode', 'scope']) {
+    if (filters[key]) params[key] = filters[key];
+  }
+  return params;
+}
+
 export async function fetchWorkflowBoard(filters = {}, options = {}) {
   // The web board list only paints each card's face (latest run/event + chip inputs). Request the
   // compact face projection so the list payload drops full events/runs/body/context per card and the

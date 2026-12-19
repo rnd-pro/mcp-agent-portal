@@ -1,4 +1,5 @@
 // @ctx web-server.ctx
+import { portalCycleEnabled } from '../ops/isolation.js';
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -35,6 +36,11 @@ import {
 import { createAnthropicGatewayHandler } from './anthropic-gateway.js';
 import { createNetworkAccessStatus, getNetworkAccessConfig, resolveRequestedPort } from './network-access.js';
 import { createNetworkAuthController } from './network-auth.js';
+import { createPortalMux } from '../proxy/portal-mux.js';
+import { workspaceView } from '../workspace-view.js';
+import { hostFeed } from '../host-feed.js';
+import { processFeed } from '../process-feed.js';
+import { createChatRunRoute } from './routes/chat-run.js';
 import { createServerDemoMode } from './demo-mode.js';
 import { createRequestGuard } from './request-origin.js';
 import { AGENT_ROUTE_META } from '../google-workspace/agent-servers.js';
@@ -221,6 +227,12 @@ function serveStaticFile(reqPath, method, res, options = {}) {
   }
 
   let headers = createStaticFileHeaders(targetPath);
+  if (options.cycle && targetPath === path.join(options.webRoot, 'index.html')) {
+    let html = fs.readFileSync(targetPath, 'utf8').replace(/<head(\s[^>]*)?>/i, '$&<meta name="portal-cycle" content="1">');
+    res.writeHead(200, { ...headers, 'Cache-Control': 'no-store' });
+    res.end(method === 'HEAD' ? undefined : html);
+    return;
+  }
   let variant = negotiatePrecompressedVariant(targetPath, options.acceptEncoding);
   if (variant) {
     headers['Content-Encoding'] = variant.encoding;
@@ -302,7 +314,18 @@ export function startWebServer(projectRoot) {
     getServerAddress: () => server.address(),
   });
   routes = { ...routes, ...networkAuth.routes() };
-  let projectRoutes = createProjectRoutes({ proxyManager });
+  let cycle = portalCycleEnabled() && !serverDemoMode.enabled;
+  let { identityFor } = networkAuth;
+  let mux = cycle && createPortalMux({
+    graph: getPortalStateGraph(),
+    proxy: proxyManager,
+    identityFor,
+    sources: { workspace: workspaceView, host: hostFeed, process: processFeed },
+  });
+  if (cycle) {
+    routes['POST /api/chats/run'] = createChatRunRoute(proxyManager, identityFor);
+  }
+  let projectRoutes = createProjectRoutes({ proxyManager, identityFor });
   let runtimeRoutes = createRuntimeRoutes({ proxyManager, projectRoot });
   let allRoutes = { ...routes, ...projectRoutes, ...runtimeRoutes };
   if (serverDemoMode.enabled) {
@@ -397,6 +420,18 @@ export function startWebServer(projectRoot) {
       return;
     }
 
+    if (['/api/chats/run', '/api/chats/command'].includes(url.pathname)
+      && (!cycle || !identityFor(req))) {
+      res.writeHead(403);
+      res.end();
+      return;
+    }
+    if (cycle && ['/api/state', '/api/state/commit'].includes(url.pathname)) {
+      res.writeHead(403);
+      res.end();
+      return;
+    }
+
     // Route map dispatch — one-liner routing (CIT pattern)
     if (dispatch(allRoutes, req, res)) return;
 
@@ -415,6 +450,7 @@ export function startWebServer(projectRoot) {
     serveStaticFile(url.pathname, req.method, res, {
       webRoot,
       acceptEncoding: req.headers['accept-encoding'],
+      cycle: cycle && Boolean(identityFor(req)),
     });
   });
 
@@ -433,7 +469,18 @@ export function startWebServer(projectRoot) {
       socket.destroy();
       return;
     }
-    if (serverDemoMode.handleUpgrade(req, socket, head)) {
+    let pathname = new URL(req.url, 'http://localhost').pathname;
+    if (pathname === '/portal/mux') {
+      if (mux) mux.upgrade(req, socket, head);
+      else socket.destroy();
+      return;
+    }
+    if (cycle && /^\/+ws\/+(state|chat)(\/|$)/.test(pathname)) {
+      socket.destroy();
+      return;
+    }
+    if (serverDemoMode.enabled) {
+      if (!serverDemoMode.handleUpgrade(req, socket, head)) socket.destroy();
       return;
     }
     if (proxyManager.handleUpgrade(req, socket, head)) {
@@ -463,8 +510,11 @@ export function startWebServer(projectRoot) {
     discoverOpenCodeModels().catch(() => {});
   });
 
+  if (mux) server.on('close', () => mux.close());
+
   function shutdown() {
     stopWorkspaceReconciler();
+    if (mux) mux.close();
     proxyManager.stopAll();
     server.close();
     process.exit(0);

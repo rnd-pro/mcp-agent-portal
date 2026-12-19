@@ -23,3 +23,12 @@ export function guardPortalPath(target, env = process.env) {
     env,
   });
 }
+
+/**
+ * The journal and the browser protocol switch together, only in an isolated profile.
+ * @returns {boolean}
+ */
+export function portalCycleEnabled() {
+  return process.env.PORTAL_UI_CYCLE === '1' && isIsolationMode()
+    && !['true', '1'].includes(process.env.AGENT_PORTAL_DEMO_MODE);
+}

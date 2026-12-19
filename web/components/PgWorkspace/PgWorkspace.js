@@ -382,7 +382,8 @@ export class PgWorkspace extends Symbiote {
     if (!this.$.active) return;
     let section = getRoute().panel;
     if (!hasSection(section)) return;
-    let panelNodes = Array.from(this.ref.layout.querySelectorAll('layout-node[node-type="panel"]'));
+    let panelNodes = Array.from(this.ref.layout.querySelectorAll('layout-node[node-type="panel"]'))
+      .filter(panel => panel.closest('panel-layout') === this.ref.layout);
     let panels = panelNodes.map((panel, index) => {
       let nodeData = panel.$.nodeData || {};
       let panelType = nodeData.panelType || 'panel';

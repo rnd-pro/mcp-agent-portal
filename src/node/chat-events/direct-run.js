@@ -1,11 +1,28 @@
 // The chat events of a direct adapter run (POST /api/adapter/run with a chatId): the requested route, then the
 // run's events in the Agent Pool contract (instruction source with the local-fallback mark, init report,
-// models, route violation, sub-agents, compaction, retries). Messages and tool cards stay with the client,
-// which saves them through PUT /api/chats/messages; the merge keeps these events.
+// models, route violation, sub-agents, compaction, retries). Journal sessions also settle the direct
+// result here. A browser never supplies the contents of a tool card or an assistant turn.
 import crypto from 'node:crypto';
 
 import { routeRequestEvent } from './config-events.js';
 import { applyRunEvent } from './run-events.js';
+import { redactPayload } from './redaction.js';
+
+/**
+ * @param {object} result trusted adapter result
+ * @returns {Record<string, any>[]}
+ */
+export function directMessages(result) {
+  let blocks = Array.isArray(result.events) ? result.events : [];
+  let tools = blocks.filter(block => block.type === 'tool_use').map(block => ({
+    role: 'tool', name: block.name, input: redactPayload(block.input), result: redactPayload(block.result),
+    ...(block.id ? { toolUseId: block.id } : {}),
+  }));
+  let text = blocks.filter(block => block.type === 'text').map(block => block.text).join('\n')
+    || result.response || result.error;
+  if (text) tools.push({ role: 'agent', text });
+  return tools;
+}
 
 /**
  * @param {object} stateGraph
@@ -17,6 +34,7 @@ import { applyRunEvent } from './run-events.js';
  * @param {string|null} [run.model] the requested model
  * @param {string|null} [run.reasoningEffort] the requested effort
  * @param {number} [run.startedAt]
+ * @param {string} [run.runId] idempotent direct-run identity
  * @returns {number} events stored
  */
 export function appendDirectRunEvents(stateGraph, chatId, {
@@ -25,11 +43,11 @@ export function appendDirectRunEvents(stateGraph, chatId, {
   routing = null,
   model = null,
   reasoningEffort = null,
+  runId = crypto.randomUUID(),
   startedAt = Date.now(),
 }) {
   let chat = chatId ? stateGraph.getChat(chatId) : null;
   if (!chat) return 0;
-  let runId = crypto.randomUUID();
   let agent = chat.agent ?? null;
   let local = event => ({
     ...event,

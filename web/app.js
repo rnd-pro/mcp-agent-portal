@@ -34,6 +34,8 @@ import "./panels/ProjectList/ProjectList.js";
 import "./panels/ActionBoard/ActionBoard.js";
 import "./panels/SettingsPanel/SettingsPanel.js";
 import "./panels/RuntimeControl/RuntimeControl.js";
+import './panels/LiveOrchestration/LiveOrchestration.js';
+import './panels/MonitoringDashboard/MonitoringDashboard.js';
 import "./panels/AgentChat/AgentChat.js";
 import "./panels/Marketplace/Marketplace.js";
 import "./panels/Topology/TopologyPanel.js";
@@ -55,7 +57,8 @@ import "./components/PgWorkspace/PgWorkspace.js";
 import "./components/ThemeEditorPanel/ThemeEditorPanel.js";
 import "./components/NotificationEditorPanel/NotificationEditorPanel.js";
 import { state as dashState, emit as dashEmit } from "./dashboard-state.js";
-import { stateSync } from "./state-sync.js";
+import { stateSync } from './state-sync.js';
+import { followMonitor, portalCycle } from './services/portal-client.js';
 import { instanceList } from "./common/instance-list.js";
 import { persistLayout, readUiValue, writeStringCache } from "./common/ui-state.js";
 
@@ -67,7 +70,16 @@ const baseUrl = new URL(".", import.meta.url).href;
 // Panel types and sections are defined in router-registry.js
 // They can be extended at runtime by marketplace plugins and MCP servers
 
+let stopMonitor;
 function initDashboardWS(e) {
+  if (portalCycle) {
+    stopMonitor ??= followMonitor(message => {
+      let prefix = message.params?.state?.project?.name ?? message.params?.prefix ?? message.prefix;
+      let instance = dashState.projects.find(item => item.prefix === prefix) ?? { prefix };
+      receiveMonitor(instance, message, JSON.stringify(message));
+    });
+    return;
+  }
   if (!e.length) return;
   const t = "https:" === location.protocol ? "wss://" : "ws://", o = location.host;
   for (const r of e) connectDashboardWS(r, t, o)
@@ -118,43 +130,60 @@ function connectDashboardWS(e, t, o, _att = 0) {
   n.onmessage = t => {
     let raw = t.data;
     let o; try { o = JSON.parse(raw) } catch { return }
-    if ("snapshot" === o.method && o.params?.state) {
-      const t = o.params.state, r = dashState.projects.find(t => t.prefix === e.prefix);
-      return void (r && t.project && (Object.assign(r, { projectName: t.project.name, projectPath: t.project.path, color: t.project.color, agents: t.project.agents, pid: t.project.pid, connected: true }), dashEmit("projects-updated", dashState.projects)))
-    }
-    if ("patch" === o.method && o.params) {
-      if (o.params.path === "chats.created" || o.params.path === "chats.updated") {
-        const chatId = chatPatchId(o.params.value);
-        if (o.params.path === "chats.created") {
-          scheduleCreatedChatRefresh({ id: chatId, path: o.params.path });
-        } else if (chatId) {
-          dashEmit("chat-updated", { id: chatId, source: "monitor" });
-        }
-      }
-      if (o.params.path === "projects.opened") {
-        fetch('/api/projects/history').then(r => r.json()).then(d => { dashState.projectHistory = d.projects || []; dashState.openProjectIds = d.activeIds || []; dashEmit("projects-history-updated"); });
-      }
-      const t = dashState.projects.find(t => t.prefix === e.prefix);
-      return void (t && "project.agents" === o.params.path && (t.agents = o.params.value, dashEmit("projects-updated", dashState.projects)))
-    }
-    if ("event" === o.method && o.params) {
-      if (isRepeatedMonitorEvent(raw)) return;
-      const t = o.params;
-      t._projectPrefix = e.prefix;
-      t._projectName = e.name || e.projectName;
-      dashState.events.push(t);
-      dashState.events.length > 1e3 && dashState.events.shift();
-      return void dashEmit("global-tool-event", t)
-    }
-    if (o.type && isRepeatedMonitorEvent(raw)) return;
-    o.type && (o._projectPrefix = e.prefix, o._projectName = e.name || e.projectName, dashState.events.push(o), dashState.events.length > 1e3 && dashState.events.shift(), dashEmit("global-tool-event", o))
+    receiveMonitor(e, o, raw);
   };
   n.onerror = () => {};
-  n.onclose = r => {
+  n.onclose = () => {
     const n = dashState.projects.find(t => t.prefix === e.prefix);
-    n && (n.connected = false, dashEmit("projects-updated", dashState.projects));
+    n && (n.connected = false, dashEmit('projects-updated', dashState.projects));
     setTimeout(() => connectDashboardWS(e, t, o, _att + 1), Math.min(500 * Math.pow(2, _att), 3e4));
+  };
+}
+
+function receiveMonitor(instance, message, raw) {
+  let project = dashState.projects.find(item => item.prefix === instance.prefix);
+  let params = message.params;
+  if (message.method === 'snapshot' && params?.state) {
+    let entry = params.state.project;
+    if (project && entry) {
+      Object.assign(project, {
+        projectName: entry.name,
+        projectPath: entry.path ?? project.projectPath,
+        color: entry.color,
+        agents: entry.agents,
+        pid: entry.pid,
+        connected: true,
+      });
+      dashEmit('projects-updated', dashState.projects);
+    }
+    return;
   }
+  if (message.method === 'patch' && params) {
+    let chatId = chatPatchId(params.value);
+    if (params.path === 'chats.created') {
+      if (portalCycle) dashEmit('chat-created', { id: chatId, source: 'monitor' });
+      else scheduleCreatedChatRefresh({ id: chatId, path: params.path });
+    } else if (params.path === 'chats.updated' && chatId) {
+      dashEmit('chat-updated', { id: chatId, source: 'monitor' });
+    } else if (params.path === 'projects.opened') {
+      fetch('/api/projects/history').then(response => response.json()).then(data => {
+        dashState.projectHistory = data.projects || [];
+        dashState.openProjectIds = data.activeIds || [];
+        dashEmit('projects-history-updated');
+      }).catch(error => console.error('[Portal] Project history refresh failed', error));
+    } else if (project && params.path === 'project.agents') {
+      project.agents = params.value;
+      dashEmit('projects-updated', dashState.projects);
+    }
+    return;
+  }
+  let event = message.method === 'event' ? params : message.type && message;
+  if (!event || (!portalCycle && isRepeatedMonitorEvent(raw))) return;
+  event._projectPrefix = instance.prefix;
+  event._projectName = instance.name || instance.projectName;
+  dashState.events.push(event);
+  if (dashState.events.length > 1000) dashState.events.shift();
+  dashEmit('global-tool-event', event);
 }
 
 function applyRuntimeTransaction(projectId, transaction) {
@@ -254,6 +283,12 @@ async function u() {
     });
 
     // Connect StateGraph sync for reactive task/chat/settings updates
+    if (portalCycle) {
+      stateSync.on('chats', chats => {
+        dashState.chats = Object.values(chats ?? {}).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+        dashEmit('chats-updated', { hydrated: true });
+      });
+    }
     stateSync.connect();
 
     let uiRes = {};
@@ -261,13 +296,13 @@ async function u() {
       const [histRes, cliRes, chatRes, uiStateRes] = await Promise.all([
         fetch('/api/projects/history').then(r => r.json()),
         fetch('/api/cli/config').then(r => r.json()),
-        fetch('/api/chats').then(r => r.json()),
+        portalCycle ? null : fetch('/api/chats').then(r => r.json()),
         fetch('/api/ui').then(r => r.json()).catch(() => ({})),
       ]);
       dashState.projectHistory = histRes.projects || [];
       dashState.openProjectIds = histRes.activeIds || [];
       dashState.globalCli = cliRes.global || {};
-      dashState.chats = chatRes.chats || [];
+      if (chatRes) dashState.chats = chatRes.chats || [];
       uiRes = uiStateRes || {};
       dashEmit('projects-history-updated', dashState.projectHistory);
       dashEmit('chats-updated');
@@ -284,6 +319,14 @@ async function u() {
     let route = getRoute();
     let globals = parseQuery(route.query);
     let savedSelection = uiRes.activeProjectId || savedProjectId || null;
+    if (portalCycle) {
+      try {
+        let local = sessionStorage.getItem('pg-active-project-id');
+        if (local !== null) savedSelection = local || null;
+      } catch {
+        // With storage disabled the requested hash still selects this window.
+      }
+    }
     let savedSelectionVisible = (dashState.openProjectIds || []).includes(savedSelection);
     let initialProjectId = globals.project || (savedSelectionVisible ? savedSelection : null);
     markSelectionRestored();
@@ -291,6 +334,10 @@ async function u() {
     // Without a requested route, restore the selected tab at its last route, or open the default section.
     followRoutes(() => {
       if (requestedHash && requestedHash !== '#' && requestedHash !== '#default') return;
+      if (uiRes.preferences?.monitoringLanding === true) {
+        navigate('monitoring-dashboard', '', {});
+        return;
+      }
       let savedRoute = initialProjectId ? readWorkspaceRoute(initialProjectId, uiRes.workspaces?.[initialProjectId]?.routeHash) : '';
       if (savedRoute) {
         history.replaceState(null, '', savedRoute);

@@ -81,6 +81,7 @@ function meta(chatId) {
 
 function page(chatId, text, { start = 0, total = 1 } = {}) {
   return {
+    meta: meta(chatId),
     messages: [
       {
         role: 'user',
@@ -152,11 +153,9 @@ describe('AgentChat late responses (scenario S15)', () => {
       let panel = createPanel();
 
       let loadOne = panel._loadChat('one');
-      (await server.next('meta', 'one')).answer(meta('one'));
       let latePage = await server.next('page', 'one');
 
       let loadTwo = panel._loadChat('two');
-      (await server.next('meta', 'two')).answer(meta('two'));
       (await server.next('page', 'two')).answer(page('two', 'Hello from chat two'));
       await loadTwo;
 
@@ -175,9 +174,12 @@ describe('AgentChat late responses (scenario S15)', () => {
     let panel = createPanel();
 
     let loadOne = panel._loadChat('one');
+    // Older servers omit the metadata from the page. Only that case needs a second request.
+    let withoutMeta = page('one', 'Old chat');
+    delete withoutMeta.meta;
+    (await server.next('page', 'one')).answer(withoutMeta);
     let lateMeta = await server.next('meta', 'one');
     let loadTwo = panel._loadChat('two');
-    (await server.next('meta', 'two')).answer(meta('two'));
     (await server.next('page', 'two')).answer(page('two', 'Hello from chat two'));
     await loadTwo;
 
@@ -185,15 +187,11 @@ describe('AgentChat late responses (scenario S15)', () => {
       ...meta('one'),
       pendingTaskId: 'task-one',
     });
-    // Without the guard the late load would go on to ask for a page that is never answered here.
-    await Promise.race([
-      loadOne,
-      new Promise((resolve) => setTimeout(resolve, 50)),
-    ]);
+    await loadOne;
 
     assert.equal(panel.$.chatName, 'Chat two');
     assert.deepEqual(texts(panel), ['Hello from chat two']);
-    assert.equal(server.requests.some((request) => request.kind === 'page' && request.chatId === 'one'), false);
+    assert.equal(server.requests.filter(request => request.kind === 'page' && request.chatId === 'one').length, 1);
   });
 
   it('shows the second visit after A, B, A when the first visit answers last', async () => {
@@ -202,12 +200,10 @@ describe('AgentChat late responses (scenario S15)', () => {
     let panel = createPanel();
 
     let firstVisit = panel._loadChat('one');
-    (await server.next('meta', 'one')).answer(meta('one'));
     let firstPage = await server.next('page', 'one');
 
     panel._loadChat('two');
     let secondVisit = panel._loadChat('one');
-    (await server.next('meta', 'one')).answer(meta('one'));
     (await server.next('page', 'one')).answer(page('one', 'Newest state of chat one'));
     await secondVisit;
 
@@ -223,15 +219,12 @@ describe('AgentChat late responses (scenario S15)', () => {
     let panel = createPanel();
 
     let loadOne = panel._loadChat('one');
-    let failing = await server.next('meta', 'one');
+    let failing = await server.next('page', 'one');
     let loadTwo = panel._loadChat('two');
-    (await server.next('meta', 'two')).answer(meta('two'));
     (await server.next('page', 'two')).answer(page('two', 'Hello from chat two'));
     await loadTwo;
 
-    failing.answer({
-      error: 'chat one failed',
-    });
+    failing.fail(500, 'chat one failed');
     await loadOne;
 
     assert.deepEqual(texts(panel), ['Hello from chat two']);
@@ -243,16 +236,13 @@ describe('AgentChat late responses (scenario S15)', () => {
     let panel = createPanel();
 
     let loadOne = panel._loadChat('one');
-    (await server.next('meta', 'one')).answer(meta('one'));
     (await server.next('page', 'one')).answer(page('one', 'Hello from chat one'));
     await loadOne;
 
     let pull = panel._pullVisibleMessageWindow('one');
-    (await server.next('meta', 'one')).answer(meta('one'));
     let latePull = await server.next('page', 'one');
 
     let loadTwo = panel._loadChat('two');
-    (await server.next('meta', 'two')).answer(meta('two'));
     (await server.next('page', 'two')).answer(page('two', 'Hello from chat two'));
     await loadTwo;
 
@@ -269,7 +259,6 @@ describe('AgentChat late responses (scenario S15)', () => {
     let panel = createPanel();
 
     let loadOne = panel._loadChat('one');
-    (await server.next('meta', 'one')).answer(meta('one'));
     (await server.next('page', 'one')).answer(page('one', 'Latest of chat one', {
       start: 1,
       total: 2,
@@ -280,7 +269,6 @@ describe('AgentChat late responses (scenario S15)', () => {
     let lateOlder = await server.next('older', 'one');
 
     let loadTwo = panel._loadChat('two');
-    (await server.next('meta', 'two')).answer(meta('two'));
     (await server.next('page', 'two')).answer(page('two', 'Hello from chat two'));
     await loadTwo;
 
@@ -314,7 +302,6 @@ describe('AgentChat chat switch (scenario S17)', () => {
     let { panel, workspace } = createPanelWithWorkspace();
 
     let loadOne = panel._loadChat('one');
-    (await server.next('meta', 'one')).answer(meta('one'));
     (await server.next('page', 'one')).answer(page('one', 'Hello from chat one'));
     await loadOne;
     assert.deepEqual(texts(panel), ['Hello from chat one']);
@@ -325,7 +312,6 @@ describe('AgentChat chat switch (scenario S17)', () => {
     assert.equal(workspace.last.state, 'loading');
     assert.equal(panel._chatLoadPending, true);
 
-    (await server.next('meta', 'two')).answer(meta('two'));
     (await server.next('page', 'two')).answer(page('two', 'Hello from chat two'));
     await loadTwo;
     assert.deepEqual(texts(panel), ['Hello from chat two']);
@@ -339,14 +325,13 @@ describe('AgentChat chat switch (scenario S17)', () => {
     let { panel, workspace } = createPanelWithWorkspace();
 
     let load = panel._loadChat('one');
-    (await server.next('meta', 'one')).answer(meta('one'));
     (await server.next('page', 'one')).answer(page('one', 'Hello from chat one'));
     await load;
 
     let reload = panel._loadChat('one');
     assert.deepEqual(texts(panel), ['Hello from chat one']);
     assert.equal(workspace.last.state, 'refreshing');
-    (await server.next('meta', 'one')).fail(500, 'Chat store unavailable');
+    (await server.next('page', 'one')).fail(500, 'Chat store unavailable');
     await reload;
 
     assert.deepEqual(texts(panel), ['Hello from chat one']);
@@ -360,7 +345,6 @@ describe('AgentChat chat switch (scenario S17)', () => {
     let { panel, workspace } = createPanelWithWorkspace();
 
     let load = panel._loadChat('one');
-    (await server.next('meta', 'one')).answer(meta('one'));
     (await server.next('page', 'one')).fail(500, 'Message page unavailable');
     await load;
 
@@ -372,7 +356,6 @@ describe('AgentChat chat switch (scenario S17)', () => {
 
     panel._retryChatLoad();
     assert.equal(workspace.last.state, 'loading');
-    (await server.next('meta', 'one')).answer(meta('one'));
     (await server.next('page', 'one')).answer(page('one', 'Hello from chat one'));
     await new Promise((resolve) => setTimeout(resolve, 0));
     assert.deepEqual(texts(panel), ['Hello from chat one']);
@@ -413,7 +396,6 @@ describe('AgentChat tool events after a chat switch (#50)', () => {
 
   async function openChat(server, panel, chatId) {
     let load = panel._loadChat(chatId);
-    (await server.next('meta', chatId)).answer(meta(chatId));
     (await server.next('page', chatId)).answer(page(chatId, `Hello from chat ${chatId}`));
     await load;
   }
@@ -426,7 +408,6 @@ describe('AgentChat tool events after a chat switch (#50)', () => {
 
     panel._handleExternalChatUpdate({ id: 'one' });
     await settle();
-    (await server.next('meta', 'one')).answer(meta('one'));
     (await server.next('page', 'one')).answer(pageWithEvent('one'));
     await settle();
 
@@ -455,7 +436,6 @@ describe('AgentChat tool events after a chat switch (#50)', () => {
 
     panel._handleExternalChatUpdate({ id: 'one' });
     await settle();
-    (await server.next('meta', 'one')).answer(meta('one'));
     let latePage = await server.next('page', 'one');
 
     await openChat(server, panel, 'two');

@@ -30,6 +30,9 @@ export class OpsPanel extends Symbiote {
   initCallback() {
     this.ref.eventFeed?.set$({ showHeader: false });
     this._onEvent = (e) => this._addEvent(e.detail);
+    this._cards = stateSync.on('workflowCards', () => {
+      if (!this._hiddenRefresh.postpone()) this._render();
+    });
     dashEvents.addEventListener('global-tool-event', this._onEvent);
     this._events = [...(dashState.events || [])].reverse().slice(0, MAX_EVENTS);
     this._render();
@@ -37,6 +40,7 @@ export class OpsPanel extends Symbiote {
 
   // A layout move disconnects and reconnects the panel without a new initCallback, so teardown waits for destroy.
   destroyCallback() {
+    this._cards?.();
     dashEvents.removeEventListener('global-tool-event', this._onEvent);
   }
 

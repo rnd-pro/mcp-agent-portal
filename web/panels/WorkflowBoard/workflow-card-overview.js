@@ -313,7 +313,7 @@ export function boardLoadChips(queue = {}, systemLoad = {}, activeRuns = 0) {
  */
 export function boardQuotaChip(quota = null) {
   if (!quota) return null;
-  if (!quota.known) {
+  if (!quota.known || (quota.status !== 'rejected' && !Number.isFinite(quota.utilization))) {
     return {
       label: tPortal('workflow.load.quotaUnknown'),
       icon: 'data_usage',

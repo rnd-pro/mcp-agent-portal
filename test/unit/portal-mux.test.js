@@ -1,0 +1,241 @@
+import assert from 'node:assert/strict';
+import { EventEmitter, once } from 'node:events';
+import { createServer } from 'node:http';
+import { test } from 'node:test';
+import { WebSocket } from 'ws';
+import { applyViewOperations } from '../../src/iso/portal-view.js';
+import { createViewPublisher } from '../../src/node/proxy/portal-views.js';
+import { createPortalMux } from '../../src/node/proxy/portal-mux.js';
+import { browserOps, browserPath, browserSnapshot } from '../../src/node/proxy/browser-state.js';
+import { createChatRunRoute } from '../../src/node/server/routes/chat-run.js';
+import { createViewSource } from '../../web/services/portal-client.js';
+import { createPortalTransport } from '../../web/services/portal-transport.js';
+
+function counts(unseen) {
+  return { counts: { A: { unseen, running: 0, decision: 0, error: 0 } } };
+}
+
+async function listen(t, handler) {
+  let server = createServer(handler);
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => {
+    server.closeAllConnections();
+    server.close();
+  });
+  return { server, url: 'http://127.0.0.1:' + server.address().port };
+}
+
+test('one authorized socket resumes scoped readers and clears the mirror on revocation', { timeout: 7000 }, async t => {
+  let { server, url } = await listen(t);
+  let identity = 'window';
+  let publish;
+  let subscribers = 0;
+  let graph = new EventEmitter();
+  let mux = createPortalMux({
+    identityFor: () => identity, graph, proxy: {},
+    sources: {
+      workspace(source) {
+        subscribers++;
+        publish = source.publish;
+        publish(counts(1));
+        return () => subscribers--;
+      },
+    },
+  });
+  server.on('upgrade', mux.upgrade);
+  t.after(() => mux.close());
+  let sockets = [];
+  let frames = [];
+  let transport = createPortalTransport({
+    retry: () => 10,
+    socket() {
+      let ws = new WebSocket(url.replace('http:', 'ws:'));
+      ws.on('message', raw => frames.push(JSON.parse(raw)));
+      sockets.push(ws);
+      return ws;
+    },
+  });
+  let source = createViewSource(transport, { view: 'workspace' });
+  let changes = new EventEmitter();
+  let stop = source.subscribe((data, meta) => changes.emit(data ? 'data' : 'empty', data, meta),
+    error => changes.emit('failure', error));
+  t.after(stop);
+  let [initial, position] = await once(changes, 'data');
+  assert.deepEqual(initial, counts(1));
+  let duplicate = source.subscribe(() => {});
+  duplicate();
+  let denied = new Promise(resolve => {
+    let cancel = transport.subscribe('state', { view: 'workspace', path: 'tasks' }, {
+      error: error => {
+        cancel();
+        resolve(error.message);
+      },
+    });
+  });
+  assert.equal(await denied, 'View unavailable');
+  assert.equal(sockets.length, 1);
+  publish(counts(1));
+  let lost = once(changes, 'empty');
+  sockets[0].terminate();
+  await lost;
+  assert.equal(source.getSnapshot(), null);
+  publish(counts(2));
+  let [updated, revision] = await once(changes, 'data');
+  assert.deepEqual(updated, counts(2));
+  assert.equal(revision.epoch, position.epoch);
+  assert.equal(revision.cursor, position.cursor + 1);
+  assert.equal(frames.filter(frame => frame.payload?.kind === 'snapshot').length, 1);
+  assert.equal(subscribers, 1);
+
+  let failure = once(changes, 'failure');
+  identity = null;
+  publish(counts(3));
+  let [error] = await failure;
+  assert.match(error.message, /Access expired/);
+  assert.equal(source.getSnapshot(), null);
+  assert.ok(!JSON.stringify(frames).includes('"unseen":3'));
+  identity = 'another-window';
+  let fresh = createViewSource(transport, { view: 'workspace' });
+  let visit = once(changes, 'fresh');
+  t.after(fresh.subscribe(data => { if (data) changes.emit('fresh'); }));
+  await visit;
+  assert.equal(source.getSnapshot(), null);
+  mux.close();
+  assert.equal(subscribers, 0);
+});
+
+test('an invalid batch never publishes its valid prefix or lets a retired stream update the next visit', () => {
+  let old = counts(1);
+  let ops = [{ type: 'counts', projectId: 'A', value: counts(2).counts.A }, { type: 'unknown' }];
+  assert.throws(() => applyViewOperations('workspace', old, ops));
+  assert.deepEqual(old, counts(1));
+
+  let board = { ...old, board: { columns: [{ id: 'todo', cards: [] }] } };
+  for (let orphan of [{ type: 'card', value: { id: 'lost' } }, { type: 'column', metadata: { id: 'lost' }, ids: [] }]) {
+    assert.throws(() => applyViewOperations('workspace', board, [ops[0], orphan]), /Orphan/);
+  }
+  assert.deepEqual(board.counts, old.counts);
+
+  let messages = [];
+  let socket = { readyState: 1, send: text => messages.push(JSON.parse(text)), close() {} };
+  let carrier = createPortalTransport({ socket: () => socket });
+  let send = message => socket.onmessage({ data: JSON.stringify(message) });
+  let source = createViewSource(carrier, { view: 'workspace' });
+  let stop = source.subscribe(() => {});
+  send({ type: 'ready', serverEpoch: 'server', connectionId: 'connection' });
+  let first = messages[0].streamId;
+  let snapshot = { kind: 'snapshot', epoch: 'e', cursor: 1, data: old };
+  send({ type: 'item', streamId: first, payload: snapshot });
+  let delta = { kind: 'delta', epoch: 'e', base: 1, next: 2, tx: 'tx', ops };
+  send({ type: 'item', streamId: first, payload: delta });
+  assert.equal(source.getSnapshot(), null);
+  let replacement = messages.at(-1);
+  assert.notEqual(replacement.streamId, first);
+  assert.equal(replacement.resume, undefined);
+  send({ type: 'item', streamId: first, payload: snapshot });
+  assert.equal(source.getSnapshot(), null);
+  send({ type: 'item', streamId: replacement.streamId, payload: { ...snapshot, data: counts(3) } });
+  assert.deepEqual(source.getSnapshot(), counts(3));
+  send({ type: 'item', streamId: replacement.streamId, payload: { ...snapshot, cursor: 0 } });
+  assert.equal(source.getSnapshot(), null);
+  assert.notEqual(messages.at(-1).streamId, replacement.streamId);
+  stop();
+});
+
+test('rejoining before the first asynchronous projection keeps one source and one disposer', () => {
+  let sources = 0;
+  let publisher = createViewPublisher({
+    sources: { workspace() {
+      sources++;
+      return () => sources--;
+    } },
+  });
+  let open = () => publisher.open('window', { view: 'workspace' }, null, assert.fail, assert.fail);
+  open()();
+  let stop = open();
+  assert.equal(sources, 1);
+  stop(true);
+  assert.equal(sources, 0);
+});
+
+test('old, future, foreign and cancelled cursors cannot replay a private projection', () => {
+  let publish;
+  let publisher = createViewPublisher({
+    graph: {}, proxy: {},
+    sources: {
+      workspace(source) {
+        publish = source.publish;
+        publish(counts(0));
+      },
+    },
+  });
+  let frames = [];
+  let open = (identity, resume) => publisher.open(identity, { view: 'workspace' }, resume,
+    payload => frames.push(payload), assert.fail);
+  let stop = open('first');
+  let initial = frames.shift();
+  for (let n = 1; n <= 100; n++) publish(counts(n));
+  let last = frames.at(-1);
+  frames = [];
+  stop();
+  let position = { epoch: initial.epoch, cursor: last.next };
+  open('first', initial)();
+  assert.deepEqual(frames.shift().data, counts(100));
+  open('first', { ...position, cursor: last.next + 1 })();
+  assert.equal(frames.shift().kind, 'snapshot');
+  open('second', position)(true);
+  assert.deepEqual(frames.shift().data, counts(0));
+  open('first', position)(true);
+  assert.equal(frames.shift().kind, 'caughtUp');
+  open('first', position)(true);
+  assert.notEqual(frames.shift().epoch, position.epoch);
+  publisher.close();
+});
+
+test('run receipts survive a lost response and refuse an ambiguous retry, conflict or foreign lookup', async t => {
+  let receipts = {};
+  let principal = 'local';
+  let calls = 0;
+  let graph = {
+    get: key => key === 'chats' ? { A: {} } : receipts,
+    getChat: () => ({}),
+    reservePoolRun(chatId, id, identity) {
+      assert.deepEqual([chatId, id, identity], ['A', 'prompt', 'local']);
+    },
+    commit(ops, source, options) {
+      assert.ok(options.durable);
+      for (let op of ops) receipts[op.path.split('/')[1]] = op.value;
+    },
+  };
+  let proxy = { chatWsServer: { async runCommand() {
+    calls++;
+    assert.equal(Object.keys(receipts).length, calls);
+    return { ok: true, taskId: 'run' };
+  } } };
+  let routes = () => createChatRunRoute(proxy, () => principal, graph);
+  let route = routes();
+  let { url } = await listen(t, (req, res) => route(req, res));
+  let command = { action: 'send', params: { chatId: 'A', prompt: 'fixture', clientRequestId: 'prompt' }, requestId: Date.now() + '-abcdefgh' };
+  let post = (extra = {}) => fetch(url, { method: 'POST', body: JSON.stringify({ ...command, ...extra }) });
+  assert.equal((await post({ lookup: true })).status, 409);
+  assert.equal(calls, 0);
+  let response = await Promise.all([post(), post()]);
+  assert.deepEqual(response.map(item => item.status), [200, 200]);
+  route = routes();
+  assert.deepEqual(await (await post({ lookup: true })).json(), { ok: true, taskId: 'run' });
+  assert.equal((await post({ params: { chatId: 'A', prompt: 'different' } })).status, 409);
+  principal = 'other';
+  assert.equal((await post({ lookup: true })).status, 409);
+  principal = 'local';
+  delete Object.values(receipts)[0].result;
+  assert.equal((await post()).status, 409);
+  assert.equal(calls, 1);
+
+  let state = { chatRunReceipts: receipts, projectSeenReceipts: { private: true }, projects: {} };
+  assert.deepEqual(browserSnapshot({ getSnapshot: () => ({ state: structuredClone(state) }) }).state, { projects: {} });
+  assert.equal(browserPath('projectSeenReceipts/x'), false);
+  assert.equal(browserPath('ui/__proto__/key'), false);
+  assert.deepEqual(browserOps(12, [{ op: 'set', path: 'chatRunReceipts/x', value: 'private' }]),
+    [{ op: 'set', path: '_v', value: 12 }]);
+});

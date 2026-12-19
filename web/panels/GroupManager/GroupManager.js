@@ -1,4 +1,5 @@
 import { Symbiote } from '@symbiotejs/symbiote';
+import { stateSync } from '../../state-sync.js';
 import { mcpCall } from '../../common/mcp-call.js';
 import { isAbortError, postJson, requestJson } from '../../common/http.js';
 import { createLatest, loadInto } from '../../common/request-scope.js';
@@ -6,7 +7,7 @@ import { tPortal } from '../../common/localization.js';
 import { offeredProviders } from '../../common/enabled-providers.js';
 import template from './GroupManager.tpl.js';
 import { buildHash, getRoute, parseQuery } from 'symbiote-ui/layout';
-import { sharedUiStyles as cssShared, uiPrompt } from 'symbiote-ui/ui/helpers';
+import { sharedUiStyles as cssShared, uiConfirm, uiPrompt } from 'symbiote-ui/ui/helpers';
 import 'symbiote-ui/ui/control';
 import 'symbiote-ui/ui/display';
 import 'symbiote-ui/ui/layout';
@@ -96,8 +97,8 @@ export class GroupManager extends Symbiote {
   _pendingDeleteGroup = null;
   _activeGroupName = null;
   _hostActiveGroup = null;
+  _presets = [];
   _deleteConfirmTimer = null;
-  _emptyRetryTimer = null;
   _groupsLoaded = false;
   _loads = createLatest();
   // Saves of one group run in edit order; the revision tells whether a failed save was superseded.
@@ -128,6 +129,12 @@ export class GroupManager extends Symbiote {
       ],
     });
     this._sections.init();
+    this._stopHostGroup = stateSync.on('settings', settings => {
+      let active = settings?.agentPortal?.activeResourceGroup;
+      if (!active || active === this._hostActiveGroup) return;
+      this._hostActiveGroup = active;
+      if (this._groupsLoaded) this.renderBoard();
+    });
     this.loadGroups();
     // `?view=<section>&layer=<project>` opens a section on a project's layer; `view=policy` (the board and inspector links) opens Routing.
     this.sub('ROUTER/panel', () => this.#syncSectionRoute());
@@ -135,8 +142,8 @@ export class GroupManager extends Symbiote {
   }
 
   destroyCallback() {
+    this._stopHostGroup?.();
     this._loads.dispose();
-    clearTimeout(this._emptyRetryTimer);
     clearTimeout(this._deleteConfirmTimer);
     clearTimeout(this._statusTimer);
   }
@@ -152,8 +159,8 @@ export class GroupManager extends Symbiote {
   }
 
   // The first load shows a placeholder; a refresh keeps the groups on screen with a progress bar.
-  async loadGroups({ retry = true } = {}) {
-    clearTimeout(this._emptyRetryTimer);
+  /** @returns {Promise<void>} */
+  async loadGroups() {
     let partial = false;
     // Models and agents only enrich the groups: without them the groups still show, marked partial.
     let optional = (request, fallback) => request.catch((error) => {
@@ -164,39 +171,33 @@ export class GroupManager extends Symbiote {
     let region = this.ref.region;
     region.setAttribute('failed-text', tPortal(this._groupsLoaded ? 'groups.refreshFailed' : 'groups.loadFailed'));
     await loadInto(region, this._loads, GROUPS_SCOPE, ({ signal }) => Promise.all([
-      this._mcpCall('list_groups', { json: true }, { signal }),
+      requestJson('/api/settings/groups?bindings=1', { signal, cache: 'no-store' }),
       optional(requestJson('/api/settings/models', { signal }), { userModels: {} }),
       optional(requestJson(`/api/agents?ts=${Date.now()}`, {
         signal,
         cache: 'no-store',
       }), { agents: [] }),
-      optional(requestJson('/api/settings', { signal }), {}),
     ]), {
-      apply: ([groups, modelsInfo, agentsInfo, settingsInfo]) => {
-        if (typeof groups === 'string') {
-          try { groups = JSON.parse(groups); } catch { groups = []; }
-        }
+      apply: ([settingsInfo, modelsInfo, agentsInfo]) => {
         this._groupsLoaded = true;
-        this._hostActiveGroup = settingsInfo?.agentPortal?.activeResourceGroup || null;
+        this._presets = settingsInfo.presets || [];
+        this._hostActiveGroup = settingsInfo.active || null;
+        this._activeGroupName ??= this._hostActiveGroup;
         this._providers = offeredProviders(PROVIDERS, modelsInfo.providers);
         this._modelsByProvider = modelsInfo.userModels || {};
         this._defaultModelsByProvider = modelsInfo.defaultModels || {};
         this._policyModelsByProvider = modelsInfo.policyModels || {};
         this._codexModelsMetadata = modelsInfo.codexModels || [];
         this._codexDiscovery = modelsInfo.codexDiscovery || null;
-        this.$.groups = cloneLoadedGroups(groups);
+        this.$.groups = cloneLoadedGroups(settingsInfo.groups);
         this.$.agents = Array.isArray(agentsInfo.agents) ? agentsInfo.agents.map(agent => ({ ...agent })) : [];
-        // Agent Pool can answer before its groups are read; one more look a second later.
-        if (retry && this.$.groups.length === 0) {
-          this._emptyRetryTimer = setTimeout(() => this.loadGroups({ retry: false }), 1000);
-        }
         this.renderBoard();
         // A provider the policy disables is not offered, so its discovery is no concern here.
         if (this._codexDiscovery?.error && this._providers.includes('codex')) {
           this._flashStatus(tPortal('groupBoard.discoveryFailed', { error: this._codexDiscovery.error }), 'error');
         }
       },
-      isEmpty: () => this.$.groups.length === 0,
+      isEmpty: () => !this._presets.length && this.$.groups.length === 0,
       isPartial: () => partial,
     });
   }
@@ -264,15 +265,20 @@ export class GroupManager extends Symbiote {
   _renderGroupTabs(groups, activeGroup) {
     let bar = this.ref.groupTabs;
     if (!bar) return;
-    bar.hidden = !activeGroup;
-    if (!activeGroup) {
-      bar.replaceChildren();
-      return;
-    }
+    bar.hidden = !activeGroup && !this._presets.length;
     // Each tab also takes a dropped agent, which moves it into that group.
     let tabs = makeElement('sn-segmented-control');
-    tabs.setAttribute('value', activeGroup.name);
-    tabs.replaceChildren(...groups.map((group) => {
+    if (activeGroup) tabs.setAttribute('value', activeGroup.name);
+    let names = new Set([...this._presets, ...groups.map(group => group.name)]);
+    tabs.replaceChildren(...[...names].map(name => {
+      let group = groups.find(group => group.name === name);
+      if (!group) {
+        let setup = makeElement('button', '', name + ' +');
+        setup.type = 'button';
+        setup.value = name;
+        setup.title = tPortal('hostControl.setup', { name });
+        return setup;
+      }
       let tab = makeElement('button', '', group.name);
       tab.type = 'button';
       tab.value = group.name;
@@ -282,12 +288,21 @@ export class GroupManager extends Symbiote {
     }));
     tabs.addEventListener('sn-segmented-change', (event) => {
       let name = /** @type {CustomEvent} */ (event).detail.value;
+      if (!groups.some(group => group.name === name)) {
+        tabs.setAttribute('value', this._activeGroupName ?? '');
+        this.showCreateForm(name);
+        return;
+      }
       if (this._activeGroupName === name) return;
       this._activeGroupName = name;
       this._clearDeleteIntent(false);
       this.renderBoard();
     });
 
+    if (!activeGroup) {
+      bar.replaceChildren(tabs);
+      return;
+    }
     let actions = makeElement('div', 'gm-group-tabs-actions');
     let activeControl;
     if (activeGroup.name === this._hostActiveGroup) {
@@ -312,7 +327,17 @@ export class GroupManager extends Symbiote {
     deleteButton.replaceChildren(makeIcon(deleteArmed ? 'delete_forever' : 'delete'));
     deleteButton.onclick = () => this._requestDeleteGroup(`group:${activeGroup.name}`);
 
-    actions.replaceChildren(activeControl, addRoleButton, deleteButton);
+    let copyButton = action => {
+      let control = makeElement('sn-button', '', tPortal('hostControl.' + action));
+      control.setAttribute('size', 'sm');
+      control.setAttribute('variant', 'ghost');
+      control.onclick = () => this.showCreateForm('', action);
+      return control;
+    };
+    actions.replaceChildren(activeControl, addRoleButton, copyButton('clone'));
+    if (!this._presets.includes(activeGroup.name) && activeGroup.name !== this._hostActiveGroup) {
+      actions.append(copyButton('rename'), deleteButton);
+    }
     bar.replaceChildren(tabs, actions);
   }
 
@@ -321,15 +346,8 @@ export class GroupManager extends Symbiote {
     this._hostActiveGroup = groupName;
     this.renderBoard();
     try {
-      // The save replaces the whole `agentPortal` block, so it starts from the stored one, never from a copy
-      // taken when the panel loaded.
-      let settings = await requestJson('/api/settings', { cache: 'no-store' });
-      await postJson('/api/settings', {
-        agentPortal: {
-          ...settings.agentPortal,
-          activeResourceGroup: groupName,
-        },
-      });
+      await this._saveQueues.get(groupName);
+      await postJson('/api/settings/groups', { action: 'activate', name: groupName });
       this._flashStatus(tPortal('groupBoard.activeSet', { name: groupName }));
     } catch (err) {
       this._hostActiveGroup = previous;
@@ -363,7 +381,7 @@ export class GroupManager extends Symbiote {
     let region = this.ref.region;
     // An edit that empties or refills the board settles the region; a load in progress settles it itself.
     if (['ready', 'empty'].includes(region.getAttribute('state'))) {
-      region.setAttribute('state', groups.length ? 'ready' : 'empty');
+      region.setAttribute('state', groups.length || this._presets.length ? 'ready' : 'empty');
     }
     if (groups.length === 0) {
       this._renderGroupTabs([], null);
@@ -1148,6 +1166,7 @@ export class GroupManager extends Symbiote {
           provider: roleFirst?.provider || entry.provider || first?.provider || group.provider || 'codex',
           model: roleFirst?.model || entry.model || first?.model || group.model || null,
           profiles: roleProfiles,
+          reasoningEffort: entry.reasoningEffort ?? undefined,
           approval_mode: entry.approval_mode || undefined,
           max_agents: entry.max_agents || undefined,
           timeout: entry.timeout ?? undefined,
@@ -1226,7 +1245,7 @@ export class GroupManager extends Symbiote {
     try {
       await this._mcpCall('delete_group', { name: groupName });
       this._flashStatus(tPortal('groupBoard.deleted', { name: groupName }));
-      await this.loadGroups({ retry: false });
+      await this.loadGroups();
     } catch (err) {
       this.$.groups = previousGroups;
       this._activeGroupName = previousActive;
@@ -1235,10 +1254,16 @@ export class GroupManager extends Symbiote {
     }
   }
 
-  async showCreateForm() {
+  /**
+   * @param {string} [preset]
+   * @param {string} [action]
+   * @returns {Promise<void>}
+   */
+  async showCreateForm(preset = '', action = 'create') {
     let button = this.ref.newBtn;
     if (button.loading) return;
-    let typedName = (await uiPrompt(tPortal('groups.new')))?.trim();
+    let source = this._activeGroupName;
+    let typedName = preset || (await uiPrompt(tPortal(action === 'create' ? 'groups.new' : 'hostControl.' + action)))?.trim();
     if (!typedName) return;
     // Agent Pool accepts only kebab-case names for new groups, so convert what was typed.
     let name = typedName.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
@@ -1246,10 +1271,26 @@ export class GroupManager extends Symbiote {
       this._flashStatus(tPortal('groupBoard.createFailed', { message: `"${typedName}" has no letters or digits to build a kebab-case name.` }), 'error');
       return;
     }
+    if (this.$.groups.some(group => group.name === name)) {
+      this._flashStatus(tPortal('hostControl.exists'), 'error');
+      return;
+    }
     button.loading = true;
     try {
-      let defaultProv = (this._providers && this._providers[0]) || 'codex';
-      let defaultMod = (typeof this._modelsFor === 'function' ? this._modelsFor(defaultProv)?.[0] : null) || 'default';
+      if (action !== 'create') {
+        await this._saveQueues.get(source);
+        await postJson('/api/settings/groups', { action, name: source, target: name });
+        this._activeGroupName = name;
+        await this.loadGroups();
+        return;
+      }
+      let selected = this._providers?.map(provider => ({
+        provider,
+        model: this._modelsFor(provider).find(model => model?.trim() && !/^(auto|default)$/i.test(model.trim())),
+      })).find(item => item.model);
+      if (!selected) throw new Error(tPortal('hostControl.missing'));
+      let { provider: defaultProv, model: defaultMod } = selected;
+      if (!await uiConfirm(tPortal('hostControl.confirm', { name, provider: defaultProv, model: defaultMod }))) return;
       let baseProfile = { provider: defaultProv, model: defaultMod };
       let roles = Object.fromEntries(DEFAULT_ROLE_COLUMNS.map(roleKey => [roleKey, {
         provider: defaultProv,

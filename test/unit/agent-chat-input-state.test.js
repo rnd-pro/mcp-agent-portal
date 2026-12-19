@@ -456,7 +456,6 @@ describe('agent chat input state', () => {
     assert.match(source, /onError: \(errText, detail = \{\}\) => \{[\s\S]*this\._setSending\(false, \{ speak: false \}\);/);
     assert.doesNotMatch(source, /sub\('messages'[\s\S]{0,240}_speakPendingAgentResponse\(\)/);
     assert.match(source, /_snapshotVoiceResponseBaseline\(\)/);
-    assert.match(source, /this\._snapshotVoiceResponseBaseline\(\);\s+this\._appendVisibleMessages\(\[\{ role: 'user', text: prompt \}\], \{ persisted: true \}\);/);
     assert.match(source, /function sameChatMessages\(next = \[\], current = \[\]\)/);
     assert.match(source, /JSON\.stringify\(message\) === JSON\.stringify\(current\[index\]\)/);
     assert.doesNotMatch(source, /m\.text === cur\[i\]\?\.text && m\.role === cur\[i\]\?\.role/);

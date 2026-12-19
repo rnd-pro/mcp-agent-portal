@@ -31,6 +31,25 @@ function createWsClient() {
   };
 }
 
+/** @param {import('node:test').TestContext} t */
+function createRouter(t) {
+  let tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'task-router-terminal-'));
+  let sg = new StateGraph({
+    snapshotPath: path.join(tmpDir, 'state.json'),
+    walPath: path.join(tmpDir, 'state.wal'),
+    chatsDir: path.join(tmpDir, 'chats'),
+  });
+  t.after(async () => {
+    await sg.flushChatWrites();
+    sg.flush();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+  return {
+    sg,
+    router: new TaskRouter({ stateGraph: sg, broadcastMonitor() {} }),
+  };
+}
+
 describe('TaskRouter terminal lifecycle handling', () => {
   it('treats cancelled as a terminal task notification', () => {
     assert.equal(isTerminalTaskNotificationType('done'), true);
@@ -38,18 +57,6 @@ describe('TaskRouter terminal lifecycle handling', () => {
     assert.equal(isTerminalTaskNotificationType('cancelled'), true);
     assert.equal(isTerminalTaskNotificationType('lost'), true);
     assert.equal(isTerminalTaskNotificationType('event'), false);
-  });
-
-  it('normalizes terminal task notifications into terminal StateGraph status', () => {
-    let source = fs.readFileSync(TASK_ROUTER_PATH, 'utf8');
-
-    assert.match(source, /function terminalStatusForType\(type\)/);
-    assert.match(source, /if \(type === 'done'\) return 'done';/);
-    assert.match(source, /if \(type === 'error'\) return 'error';/);
-    assert.match(source, /if \(type === 'cancelled'\) return 'cancelled';/);
-    assert.match(source, /if \(type === 'lost'\) return 'lost';/);
-    assert.match(source, /taskUpdate\.status = terminalStatusForType\(type\);/);
-    assert.match(source, /taskUpdate\.completedAt = taskUpdate\.completedAt \|\| Date\.now\(\);/);
   });
 
   it('finalizes cancelled tasks without fetching a final result report', () => {
@@ -77,27 +84,44 @@ describe('TaskRouter terminal lifecycle handling', () => {
     assert.equal(merged[0].resultUnavailableReason, null);
   });
 
-  it('preserves tool correlation and timing fields in cached task events', () => {
-    let source = fs.readFileSync(TASK_ROUTER_PATH, 'utf8');
-
-    assert.match(source, /function eventTimestamp\(event = \{\}\)/);
-    assert.match(source, /ts: eventTimestamp\(data\),/);
-    for (let field of [
-      'tool_id',
-      'tool_use_id',
-      'call_id',
-      'durationMs',
-      'elapsedMs',
-      'duration_ms',
-      'elapsed_ms',
-      'startedAt',
-      'completedAt',
-    ]) {
-      assert.match(source, new RegExp(`'${field}'`));
+  it('preserves tool correlation and timing fields in cached task events', (t) => {
+    let { router, sg } = createRouter(t);
+    let taskId = 'task-timing';
+    let common = {
+      type: 'tool_result',
+      tool_id: 'tool',
+      tool_use_id: 'use',
+      call_id: 'call',
+      durationMs: 0,
+      elapsedMs: 20,
+      duration_ms: 10,
+      elapsed_ms: 30,
+      startedAt: 100,
+      completedAt: 110,
+    };
+    let variants = [
+      { ts: 0, id: 'explicit', toolCall: { id: 'ignored' } },
+      { timestamp: 111, toolCall: { id: 'camel' } },
+      { time: 112, tool_call: { id: 'snake' } },
+      { createdAt: 113, part: { id: 'part' } },
+    ];
+    for (let variant of variants) {
+      router.route({
+        params: {
+          taskId,
+          type: 'event',
+          data: { ...common, ...variant },
+        },
+      });
     }
-    assert.match(source, /if \(data\.toolCall\?\.id && summary\.id === undefined\) summary\.id = data\.toolCall\.id;/);
-    assert.match(source, /if \(data\.tool_call\?\.id && summary\.id === undefined\) summary\.id = data\.tool_call\.id;/);
-    assert.match(source, /if \(data\.part\?\.id && summary\.id === undefined\) summary\.id = data\.part\.id;/);
+    let task = sg.get(`tasks/${taskId}`);
+    assert.deepEqual(task.events, [
+      { ...common, ts: 0, id: 'explicit' },
+      { ...common, ts: 111, id: 'camel' },
+      { ...common, ts: 112, id: 'snake' },
+      { ...common, ts: 113, id: 'part' },
+    ]);
+    assert.equal(task.lastEventAt, 113);
   });
 
   it('extracts the final agent response without terminal report sections', () => {
@@ -252,13 +276,15 @@ describe('TaskRouter terminal lifecycle handling', () => {
     assert.equal(reportedEstimate('- Tokens: 120 total'), null);
   });
 
-  it('replaces streaming agent text with the normalized final response', () => {
-    let source = fs.readFileSync(TASK_ROUTER_PATH, 'utf8');
-
-    assert.match(source, /let body = extractFinalAgentResponse\(text\);/);
-    assert.match(source, /lastAgent\.text = body \|\| lastAgent\.text;/);
-    assert.match(source, /lastAgent\.taskId = taskId;/);
-    assert.match(source, /lastAgent\.streaming = false;/);
+  it('replaces streaming agent text with the normalized final response', test => {
+    let { sg, router } = createRouter(test);
+    let chatId = sg.createChat({}).id;
+    sg.appendChatMessage(chatId, { role: 'agent', text: 'Draft', taskId: 'task', streaming: true });
+    router.persistFinalTaskResult(chatId, 'task', '## Agent Response\n\nFinished\n\n## Stats\n- Exit code: 0');
+    let answers = sg.getChat(chatId).messages.filter(message => message.role === 'agent');
+    assert.deepEqual(answers.map(({ text, taskId, streaming }) => [text, taskId, streaming]), [
+      ['Finished', 'task', false],
+    ]);
   });
 
   it('tags persisted agent, tool, and completion messages with task id', () => {
@@ -286,10 +312,10 @@ describe('TaskRouter terminal lifecycle handling', () => {
     );
 
     assert.ok(terminalBranch.indexOf('this._persistFinalTaskResult') > -1);
-    assert.ok(terminalBranch.indexOf("broadcastTaskEvent(taskId, method") > -1);
+    assert.ok(terminalBranch.indexOf('broadcastTaskEvent(taskId, method') > -1);
     assert.ok(
       terminalBranch.indexOf('this._persistFinalTaskResult')
-        < terminalBranch.indexOf("broadcastTaskEvent(taskId, method"),
+        < terminalBranch.indexOf('broadcastTaskEvent(taskId, method'),
       'project transactions must be persisted and broadcast before chat.done/chat.error closes the client listener',
     );
   });
@@ -326,49 +352,16 @@ describe('TaskRouter terminal lifecycle handling', () => {
     }]);
   });
 
-  it('classifies lost as a terminal notification and normalizes status even without meta', () => {
-    let source = fs.readFileSync(TASK_ROUTER_PATH, 'utf8');
-
-    assert.match(source, /'lost'/);
-    assert.match(source, /const TERMINAL_TYPES = new Set\(\['done', 'error', 'cancelled', 'lost'\]\);/);
-    assert.match(source, /if \(type === 'lost'\) return 'lost';/);
-    assert.match(source, /if \(isTerminalTaskNotificationType\(type\)\) \{/);
-    assert.match(source, /taskUpdate\.completedAt = taskUpdate\.completedAt \|\| Date\.now\(\);/);
-  });
-
-  it('sets terminal StateGraph status from notification type when meta is absent', () => {
-    let tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'task-router-terminal-'));
-    let sg = new StateGraph({
-      snapshotPath: path.join(tmpDir, 'state.json'),
-      walPath: path.join(tmpDir, 'state.wal'),
-      chatsDir: path.join(tmpDir, 'chats'),
-    });
-    let router = new TaskRouter({
-      stateGraph: sg,
-      chatWsServer: {
-        taskChatMap: new Map(),
-        chatSubscriptions: new Map(),
-      },
-    });
-
-    try {
-      sg.set('tasks/task-lost-no-meta', { status: 'running', events: [] }, 'test');
-
-      router.route({
-        params: {
-          taskId: 'task-lost-no-meta',
-          type: 'lost',
-          data: {},
-        },
-      });
-
-      let task = sg.get('tasks/task-lost-no-meta');
-      assert.equal(task.status, 'lost');
-      assert.equal(task.type, 'lost');
-      assert.equal(Number.isFinite(task.completedAt), true);
-    } finally {
-      sg.flush();
-      fs.rmSync(tmpDir, { recursive: true, force: true });
+  it('sets terminal StateGraph status from notification type when meta is absent', (t) => {
+    let { router, sg } = createRouter(t);
+    for (let type of ['done', 'error', 'cancelled', 'lost']) {
+      let taskId = `task-${type}`;
+      sg.set(`tasks/${taskId}`, { status: 'running', events: [] }, 'test');
+      router.route({ params: { taskId, type, data: {} } });
+      let task = sg.get(`tasks/${taskId}`);
+      assert.equal(task.status, type);
+      assert.equal(task.type, type);
+      assert.ok(Number.isFinite(task.completedAt));
     }
   });
 });

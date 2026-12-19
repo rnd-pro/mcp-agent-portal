@@ -25,6 +25,7 @@ import { readStateJson } from '../../../packages/agent-pool-mcp/src/isolation/st
  * @property {boolean} [paused] paused by a status event
  * @property {number} [statusEvents] status events (pause, resume, cancellation, owner response) delivered so far
  * @property {string[]} [handled] logical event keys already delivered
+ * @property {string} [waitingForGroup] the status written on release for an unresolved group
  * @property {string} [reason]
  * @property {string} [reported] the run state last written to the row: 'running' or 'waiting:<kind>:<reason>'
  * @property {{ progress?: number, stage?: string }} [shown] the progress and stage last written to the row

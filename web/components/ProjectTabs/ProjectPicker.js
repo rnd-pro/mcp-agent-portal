@@ -77,9 +77,18 @@ class ProjectPicker extends Symbiote {
       event.stopPropagation();
       this.#pick(event.detail.id);
     });
-    for (let name of ['projects-history-updated', 'project-tab-summary-updated']) {
-      dashEvents.addEventListener(name, () => this.#refresh());
-    }
+    dashEvents.addEventListener('projects-history-updated', this.#updateVisible);
+    dashEvents.addEventListener('project-tab-summary-updated', this.#updateVisible);
+  }
+
+  #updateVisible = () => {
+    if (this.matches(':popover-open')) this.#refresh();
+  };
+
+  /** @returns {void} */
+  destroyCallback() {
+    dashEvents.removeEventListener('projects-history-updated', this.#updateVisible);
+    dashEvents.removeEventListener('project-tab-summary-updated', this.#updateVisible);
   }
 
   #pick(id) {
@@ -91,6 +100,7 @@ class ProjectPicker extends Symbiote {
     let query = this.$.query.trim().toLowerCase();
     let open = new Set(dashState.openProjectIds || []);
     let summary = dashState.projectTabSummary || {};
+    let previous = new Map(this.$.items.map(item => [item.id, item]));
     let items = (dashState.projectHistory || [])
       .filter((project) => !query || `${project.name} ${project.path}`.toLowerCase().includes(query))
       .filter((project) => !this.$.activeOnly || isActiveProject(summary[project.id]))
@@ -100,7 +110,10 @@ class ProjectPicker extends Symbiote {
         path: project.path || '',
         color: project.color || '',
         stateLabel: open.has(project.id) ? '' : tPortal('projectPicker.hidden'),
-        badges: tabBadges(summary[project.id]),
+        counts: summary[project.id],
+        badges: previous.has(project.id) && previous.get(project.id).counts === summary[project.id]
+          ? previous.get(project.id).badges
+          : tabBadges(summary[project.id]),
       }));
     this.$.items = items;
     this.$.hasItems = items.length > 0;

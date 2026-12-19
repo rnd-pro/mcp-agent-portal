@@ -1,13 +1,18 @@
 import fs from 'node:fs';
 import os from 'node:os';
+import { isDeepStrictEqual } from 'node:util';
 import path from 'node:path';
+import { validKey } from '../../../iso/portal-view.js';
 import { execFileSync, spawn } from 'node:child_process';
 import {
   getAgentPortalConfig,
   getAnthropicGatewayConfig,
   setAgentPortalConfig,
   setAnthropicGatewayConfig,
+  updateConfig,
 } from '../../config-store.js';
+import { copyGroup, BUILTIN_GROUP_IDS } from '../../../../packages/agent-pool-mcp/src/tools/groups.js';
+import { hostGroups, trackerGroup } from '../../resource-policy/execution-groups.js';
 import { getStateGraph } from '../../state-graph.js';
 import { discoverOpenCodeModels, getCLIModels, getDefaultProviderModels, discoverCodexModels, getCachedCodexModels, getCodexDiscoveryStatus } from '../../adapters/index.js';
 import { json, parseBody } from './http.js';
@@ -220,6 +225,39 @@ export function createSettingsRoutes(ctx = {}) {
   let claudeAuthLoginStarter = ctx.startClaudeAuthLogin || startClaudeAuthLogin;
 
   return {
+    'GET /api/settings/groups': (req, res) => {
+      try {
+        let bindings = new URL(req.url, 'http://localhost').searchParams.get('bindings') === '1';
+        json(res, hostGroups(bindings));
+      } catch (error) {
+        json(res, { error: error.message }, 500);
+      }
+    },
+    'POST /api/settings/groups': async (req, res) => {
+      try {
+        let { action, name, target } = await parseBody(req);
+        let config = getAgentPortalConfig();
+        if (!name || typeof name !== 'string') throw new Error('A group name is required.');
+        if (action === 'activate') {
+          let activeResourceGroup = trackerGroup(name);
+          updateConfig(current => {
+            current.agentPortal = { ...current.agentPortal, activeResourceGroup };
+          });
+          getStateGraph().set('settings/agentPortal/activeResourceGroup', activeResourceGroup, 'http');
+        } else if (action === 'clone' || action === 'rename') {
+          if (action !== 'clone' && (config.activeResourceGroup === name || BUILTIN_GROUP_IDS.includes(name))) {
+            throw new Error('Built-in and active groups must be kept. Switch the host group first.');
+          }
+          copyGroup(process.cwd(), name, target, action === 'rename');
+        } else {
+          throw new Error('Unknown group action.');
+        }
+        json(res, hostGroups());
+      } catch (error) {
+        json(res, { error: error.message }, 400);
+      }
+    },
+
     'GET /api/settings': (_req, res) => {
       let sg = getStateGraph();
       json(res, {
@@ -237,11 +275,11 @@ export function createSettingsRoutes(ctx = {}) {
     'POST /api/ui': async (req, res) => {
       try {
         let { path, value } = await parseBody(req);
-        if (!path || (!path.startsWith('ui/') && !path.startsWith('layouts/'))) {
+        if (typeof path !== 'string' || !path.split('/').every(validKey) || (!path.startsWith('ui/') && !path.startsWith('layouts/'))) {
           throw new Error('Invalid UI state path');
         }
         let sg = getStateGraph();
-        sg.set(path, value, 'http');
+        if (!isDeepStrictEqual(sg.get(path), value)) sg.set(path, value, 'http');
         json(res, { ok: true });
       } catch (err) {
         json(res, { error: err.message }, 400);

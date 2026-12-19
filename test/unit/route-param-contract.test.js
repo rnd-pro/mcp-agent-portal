@@ -38,7 +38,7 @@ describe('route parameter contract', () => {
 
     let router = readSource('web/workspace-router.js');
     assert.match(router, /let routeChat = routeChatId \? \(dashState\.chats \|\| \[\]\)\.find/);
-    assert.match(router, /let routeChatMismatch = routeChatId && \(!routeChat \|\| routeChat\.projectId !== projectId\);/);
+    assert.match(router, /let routeChatMismatch = routeChatId && \(routeChat \? routeChat\.projectId !== projectId : !portalCycle\);/);
     assert.match(router, /let activeChatMismatch = dashState\.activeChatId && \(!activeChat \|\| activeChat\.projectId !== projectId\);/);
     assert.match(agentChat, /if \(!chatId\) \{[\s\S]*dashState\.activeChatId = null;[\s\S]*active-chat-changed/);
   });

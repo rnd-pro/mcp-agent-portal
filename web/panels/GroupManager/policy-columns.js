@@ -46,6 +46,8 @@ export const DELEGATION_COLUMNS = [
   {
     key: 'key',
     label: tPortal('policyView.column.limit'),
+    pinned: 'left',
+    width: 120,
   },
   {
     key: 'value',
@@ -58,6 +60,8 @@ export const DELEGATION_COLUMNS = [
   {
     key: 'enforcement',
     label: tPortal('policyView.column.enforcement'),
+    pinned: 'left',
+    width: 120,
   },
   {
     key: 'at',
@@ -68,10 +72,14 @@ export const RUN_LIMIT_COLUMNS = [
   {
     key: 'path',
     label: tPortal('policyView.column.launchPath'),
+    pinned: 'left',
+    width: 144,
   },
   {
     key: 'stage',
     label: tPortal('policyView.column.stage'),
+    pinned: 'left',
+    width: 96,
   },
   {
     key: 'limits',

@@ -6,6 +6,8 @@ import 'symbiote-ui/ui/surface';
 import './runtime-activation-locales.js';
 import { tPortal } from '../../common/localization.js';
 import { fetchRuntimeContinuity } from '../../services/runtime-continuity.js';
+import { portalCycle } from '../../services/portal-client.js';
+import { stateSync } from '../../state-sync.js';
 import { runtimeActivationView } from './runtime-activation-view.js';
 import css from './RuntimeControl.css.js';
 import './RuntimeCandidate.js';
@@ -28,7 +30,20 @@ export class RuntimeActivation extends Symbiote {
 
   renderCallback() {
     this.addEventListener('runtime-activation-changed', () => this.load());
-    this.load();
+    if (!portalCycle) return this.load();
+    // A health read can contact the pool. Do it once on show or restart, never as a host sampler.
+    let pending = true;
+    let refresh = () => {
+      if (!pending || !this.offsetWidth || !this.offsetHeight) return;
+      pending = false;
+      this.load();
+    };
+    this._visibility = new ResizeObserver(refresh);
+    this._visibility.observe(this);
+    this._offStatus = stateSync.onStatus(status => {
+      if (status === 'closed') pending = true;
+      if (status === 'open') refresh();
+    });
   }
 
   async load() {
@@ -50,10 +65,12 @@ export class RuntimeActivation extends Symbiote {
         error: error.message,
       });
     }
-    if (!view || view.inProgress) this._follow = setTimeout(() => this.load(), FOLLOW_MS);
+    if (!portalCycle && (!view || view.inProgress)) this._follow = setTimeout(() => this.load(), FOLLOW_MS);
   }
 
   destroyCallback() {
+    this._visibility?.disconnect();
+    this._offStatus?.();
     clearTimeout(this._follow);
   }
 }

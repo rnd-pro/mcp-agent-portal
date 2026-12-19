@@ -134,6 +134,7 @@ import {
 } from './workflow-run-liveness.js';
 import { lastWorkflowResult, nextStageRequest, proofLineVerdicts } from './workflow-run-markers.js';
 import { quotaExhaustion, runErrorText, threadBusy } from './workflow-run-error.js';
+import { activeGroup, checkedModelChoice, executionOptions } from './resource-policy/execution-groups.js';
 import { groupTolerances } from './resource-policy/group-tolerances.js';
 import { createOwnerControls } from './owner-controls/owner-controls.js';
 import { cardUsageShares } from '../iso/workflow-card-facts.js';
@@ -374,6 +375,37 @@ function resolveLimit(value) {
 function finiteNumber(value) {
   let number = Number(value);
   return Number.isFinite(number) ? number : null;
+}
+
+// The subscription quota of the default provider as the CLI last reported it with a run (Agent Pool's
+// availability record). Measured only: the state of a new window is unknown until its first call.
+/** @returns {{provider: string, known: boolean, windows?: Record<string, any>[]}} */
+export function providerQuota() {
+  let provider = defaultProvider();
+  let record = readProviderAvailability(provider);
+  let rateLimit = record?.rateLimit ?? null;
+  if (!rateLimit) {
+    return {
+      provider,
+      known: false,
+    };
+  }
+  return {
+    provider,
+    known: true,
+    status: rateLimit.status ?? null,
+    utilization: Number.isFinite(rateLimit.utilization) ? rateLimit.utilization : null,
+    windows: (rateLimit.windows ?? []).map(item => ({
+      window: item.window,
+      resetsAt: item.resetsAt * 1000,
+      utilization: item.utilization,
+      units: item.units ?? null,
+    })),
+    window: rateLimit.rateLimitType ?? null,
+    resetsAt: finiteNumber(rateLimit.resetsAt) === null ? null : rateLimit.resetsAt * 1000,
+    overage: rateLimit.isUsingOverage === true,
+    observedAt: finiteNumber(record.observedAt),
+  };
 }
 
 function latestTimestamp(values = []) {
@@ -793,6 +825,11 @@ export function createWorkflowBoardService(opts = {}) {
   if (!stateGraph) {
     throw new Error('Workflow board service requires a StateGraph instance.');
   }
+  let projectOrchestrators = createProjectOrchestrators({ stateGraph, now, source: WORKFLOW_SOURCE });
+  let initialBoard;
+  // Read subscriptions share the projection helpers only. They never restore checkpoints, attach
+  // orchestration listeners or acquire a writer when a window opens a board.
+  if (opts.projectionOnly) return { getWorkspaceBoard };
   let resultDelivery = docResultDelivery ?? createWorkspaceDocResultDelivery({
     now,
     journal: {
@@ -805,11 +842,6 @@ export function createWorkflowBoardService(opts = {}) {
         },
       ], WORKFLOW_SOURCE),
     },
-  });
-  let projectOrchestrators = createProjectOrchestrators({
-    stateGraph,
-    now,
-    source: WORKFLOW_SOURCE,
   });
   let orchestratorLeases = orchestratorLeaseDir ? createOrchestratorLeases({
     dir: orchestratorLeaseDir,
@@ -2638,13 +2670,13 @@ export function createWorkflowBoardService(opts = {}) {
   // Deterministic, restart-stable admission order (inv 6): group round-robin off the persisted
   // cursor → priority desc → enqueuedAt asc → cardId asc. The cursor names the LAST group admitted;
   // groups after it (wrapping) sort first, so the next pass starts a different group — round-robin.
-  function admissionOrder(boardId, entries) {
+  function admissionOrder(boardId, entries, board = ensureBoard(boardId)) {
     let cursorGroup = textOrNull(stateGraph.get(`workflowQueueCursor/${boardId}`)?.groupKey);
     // inv 24 (live): recompute priority inheritance at order time so an upstream that gained a
     // high-priority dependent AFTER it was enqueued is no longer starved behind its frozen-low
     // entry.priority. Compute the transitive-max for every card once and override the comparison with
     // the live ordinal (falling back to the frozen value if a card is somehow absent from the board).
-    let { effective: livePriority } = effectiveAdmissionPrioritiesFor(ensureBoard(boardId));
+    let { effective: livePriority } = effectiveAdmissionPrioritiesFor(board);
     let groups = [...new Set(entries.map(entry => entry.groupKey))].sort(compareCodeUnits);
     let rank = new Map();
     if (groups.length) {
@@ -5079,6 +5111,14 @@ export function createWorkflowBoardService(opts = {}) {
     };
   }
 
+  function compareEvents(a, b) {
+    return (a.createdAt - b.createdAt) || a.id.localeCompare(b.id);
+  }
+
+  function compareRuns(a, b) {
+    return (a.startedAt - b.startedAt) || a.id.localeCompare(b.id);
+  }
+
   function listEvents(filter = {}) {
     let boardId = textOrNull(filter.boardId ?? filter.board_id);
     let cardId = textOrNull(filter.cardId ?? filter.card_id);
@@ -5088,7 +5128,7 @@ export function createWorkflowBoardService(opts = {}) {
       .filter(event => !boardId || event.boardId === boardId)
       .filter(event => !cardId || event.cardId === cardId)
       .filter(event => !eventTypes.size || eventTypes.has(event.eventType ?? 'transition'))
-      .sort((a, b) => (a.createdAt - b.createdAt) || a.id.localeCompare(b.id))
+      .sort(compareEvents)
       .slice(-limit);
   }
 
@@ -5451,30 +5491,6 @@ export function createWorkflowBoardService(opts = {}) {
     return count;
   }
 
-  // The subscription quota of the default provider as the CLI last reported it with a run (Agent Pool's
-  // availability record). Measured only: the state of a new window is unknown until its first call.
-  function providerQuota() {
-    let provider = defaultProvider();
-    let record = readProviderAvailability(provider);
-    let rateLimit = record?.rateLimit ?? null;
-    if (!rateLimit) {
-      return {
-        provider,
-        known: false,
-      };
-    }
-    return {
-      provider,
-      known: true,
-      status: rateLimit.status ?? null,
-      utilization: finiteNumber(rateLimit.utilization),
-      window: rateLimit.rateLimitType ?? null,
-      resetsAt: finiteNumber(rateLimit.resetsAt) === null ? null : rateLimit.resetsAt * 1000,
-      overage: rateLimit.isUsingOverage === true,
-      observedAt: finiteNumber(record.observedAt),
-    };
-  }
-
   function compactSystemLoad(systemLoad = null, runtimeTasks = null, loadError = null, boardRuns = []) {
     let runningTaskCount = activeAgentCount(runtimeTasks, boardRuns);
     if (!systemLoad || typeof systemLoad !== 'object') {
@@ -5624,22 +5640,66 @@ export function createWorkflowBoardService(opts = {}) {
     }
     ensureWorkflowSchemaMigrated();
     let board = ensureBoard(filter.boardId ?? filter.board_id ?? DEFAULT_WORKFLOW_BOARD_ID);
+    return projectBoard(board, filter, runtimeTasks);
+  }
+
+  // A subscription must never trigger schema/policy migration, seeding, admission or runtime reconciliation.
+  function getWorkspaceBoard(filter = {}, systemLoad = null) {
+    let id = filter.boardId || DEFAULT_WORKFLOW_BOARD_ID;
+    let board = stateGraph.get(`workflowBoards/${id}`);
+    if (!board) {
+      if (id !== DEFAULT_WORKFLOW_BOARD_ID) throw new Error('Workflow board not found.');
+      initialBoard ??= createDefaultWorkflowBoard({ id, now: now() });
+      board = initialBoard;
+    }
+    let projection = projectBoard(board, {
+      ...projectionScope(filter), cardView: 'face', includeEvents: false,
+    });
+    let runs = projection.columns.flatMap(column => column.cards.flatMap(card => card.runs));
+    return {
+      ...projection,
+      version: board.version,
+      systemLoad: compactSystemLoad(systemLoad, null, null, runs),
+      quota: providerQuota(),
+    };
+  }
+
+  // These collections are cloned on read. Index them once per projection, before filtering by chat
+  // and goal, so a root's realization still includes siblings outside the displayed conversation.
+  function indexProjection(boardId, cards) {
+    let byCard = new Map(cards.map(card => [card.id, { runs: [], events: [], entry: null }]));
+    for (let run of Object.values(getCollection(stateGraph, 'workflowRuns'))) {
+      byCard.get(run.cardId)?.runs.push(run);
+    }
+    let events = Object.values(getCollection(stateGraph, 'workflowTransitions'))
+      .filter(event => event.boardId === boardId);
+    for (let event of events) byCard.get(event.cardId)?.events.push(event);
+    let queueEntries = listQueueEntries(boardId);
+    for (let entry of queueEntries) {
+      let history = byCard.get(entry.cardId);
+      if (history) history.entry ??= entry;
+    }
+    return { byCard, events, queueEntries };
+  }
+
+  function projectBoard(board, filter, runtimeTasks = null) {
     let { projectId, goalId, chatId } = projectionScope(filter);
     // Internal coordination records (decomposition join barriers) are not board cards; only the board's
     // own recovery and reconcile passes read them through the projection (`includeInternal`).
     let includeInternal = filter.includeInternal === true;
-    let persistedBoardCards = Object.values(getCollection(stateGraph, 'workflowCards'))
+    let storedCards = Object.values(getCollection(stateGraph, 'workflowCards'))
       .filter(card => card.boardId === board.id)
       .filter(card => !projectId || card.projectId === projectId)
       .filter(card => includeInternal || !isInternalOperationCard(card))
-      .sort((a, b) => (a.createdAt - b.createdAt) || a.id.localeCompare(b.id))
-      .map((card) => ({
-        ...card,
-        checks: getChecks(card.id),
-        runs: getRunsForCard(card.id),
-        lease: clone(stateGraph.get(`workflowLeases/${card.id}`) ?? null),
-        events: listEvents({ boardId: board.id, cardId: card.id, limit: MAX_EVENT_LIMIT }),
-      }));
+      .sort((a, b) => (a.createdAt - b.createdAt) || a.id.localeCompare(b.id));
+    let { byCard, events, queueEntries } = indexProjection(board.id, storedCards);
+    let persistedBoardCards = storedCards.map(card => ({
+      ...card,
+      checks: getChecks(card.id),
+      runs: byCard.get(card.id).runs.sort(compareRuns),
+      lease: clone(stateGraph.get(`workflowLeases/${card.id}`) ?? null),
+      events: byCard.get(card.id).events.sort(compareEvents).slice(-MAX_EVENT_LIMIT),
+    }));
     let childIdsByParent = new Map();
     for (let card of persistedBoardCards) {
       let parentCardId = textOrNull(card.parentCardId ?? card.parent_card_id);
@@ -5677,7 +5737,6 @@ export function createWorkflowBoardService(opts = {}) {
       let realization = summarizeRealizationByRoot(cardsByRoot.get(card.id) ?? [card], card.id, { terminalActions });
       return { ...card, metadata: { ...(card.metadata ?? {}), realization } };
     });
-    let queueEntries = listQueueEntries(board.id);
     let orchestrators = projectOrchestrators.list()
       .filter(record => !projectId || record.projectId === projectId);
     let waitingContext = {
@@ -5685,14 +5744,13 @@ export function createWorkflowBoardService(opts = {}) {
       now: now(),
       classifier: classifyWorkflowGraph(board),
       humanLaneId: decisionColumnId(board),
-      queuePositions: queuePositionsFor(board.id, queueEntries),
+      queuePositions: queuePositionsFor(board, queueEntries),
       orchestrators,
     };
     let cards = persistedBoardCards
       .filter(card => !goalId || card.entityRefs?.goalId === goalId)
       .filter(card => !chatId || card.entityRefs?.chatId === chatId)
-      .sort((a, b) => (a.createdAt - b.createdAt) || a.id.localeCompare(b.id))
-      .map(card => projectCardV2(card, waitingContext));
+      .map(card => projectCardV2(card, waitingContext, byCard.get(card.id).entry));
     let columns = board.columns.map((column) => ({
       ...column,
       cards: cards.filter(card => card.columnId === column.id),
@@ -5703,6 +5761,7 @@ export function createWorkflowBoardService(opts = {}) {
     let queue = summarizeAdmissionQueue(queueEntries.filter(entry => scopedCardIds.has(entry.cardId)));
     let includeCards = filter.includeCards ?? filter.include_cards;
     let includeEvents = filter.includeEvents ?? filter.include_events;
+    let limit = resolveLimit(filter.eventLimit ?? filter.event_limit ?? 20);
     let projection = {
       schema: 'workflow-board-projection/v2',
       board,
@@ -5726,9 +5785,7 @@ export function createWorkflowBoardService(opts = {}) {
         admissionFailures: 0,
         drains: 0,
       },
-      events: includeEvents === false
-        ? []
-        : listEvents({ boardId: board.id, limit: filter.eventLimit ?? filter.event_limit ?? 20 }),
+      events: includeEvents === false ? [] : clone(events.sort(compareEvents).slice(-limit)),
       version: stateGraph.version,
     };
     if (wantsCompactProjection(filter)) {
@@ -5747,6 +5804,7 @@ export function createWorkflowBoardService(opts = {}) {
     let publishColumnId = releaseTailColumns(board).publishColumnId;
     let hasActiveRun = opts.hasActiveRun;
     if (hasActiveRun === undefined) hasActiveRun = Boolean(activeRunForCard(card.id));
+    let entry = opts.queueEntry === undefined ? liveQueueEntryForCard(board.id, card.id) : opts.queueEntry;
     return deriveWorkflowWaiting(card, {
       now: opts.now ?? now(),
       inHumanLane: Boolean(humanLaneId) && card.columnId === humanLaneId,
@@ -5754,7 +5812,7 @@ export function createWorkflowBoardService(opts = {}) {
       isTerminal: opts.isTerminal ?? classifier.isTerminal(card.columnId),
       hasActiveRun: Boolean(hasActiveRun),
       maxBlockedAgeMs: MAX_BLOCKED_AGE_MS,
-      capacityWait: liveQueueEntryForCard(board.id, card.id)?.capacityWait ?? null,
+      capacityWait: entry?.capacityWait ?? null,
       auditPassed: auditPassedFor(card.id),
       leaseExpired: leaseExpiredAt(card.id, opts.now ?? now()),
     });
@@ -5768,7 +5826,7 @@ export function createWorkflowBoardService(opts = {}) {
     return waitingDrivesReengagement(deriveCardWaiting(board, card, opts));
   }
 
-  function projectCardV2(card, context = {}) {
+  function projectCardV2(card, context, entry) {
     let queueSource = card.queue ?? {};
     let hasActiveRun = Array.isArray(card.runs)
       && card.runs.some(run => RUNNING_RUN_STATUSES.has(String(run?.status ?? '').toLowerCase()));
@@ -5779,9 +5837,9 @@ export function createWorkflowBoardService(opts = {}) {
       now: context.now,
       classifier: context.classifier,
       humanLaneId: context.humanLaneId,
+      queueEntry: entry,
       hasActiveRun,
     });
-    let entry = context.board ? liveQueueEntryForCard(context.board.id, card.id) : null;
     let runs = Array.isArray(card.runs) ? card.runs : [];
     return {
       ...card,
@@ -5806,9 +5864,9 @@ export function createWorkflowBoardService(opts = {}) {
   }
 
   // 1-based admission order of the board's queued cards (the order the next drain admits them in).
-  function queuePositionsFor(boardId, entries) {
+  function queuePositionsFor(board, entries) {
     if (!entries.length) return new Map();
-    return new Map(admissionOrder(boardId, entries).map((entry, index) => [entry.cardId, index + 1]));
+    return new Map(admissionOrder(board.id, entries, board).map((entry, index) => [entry.cardId, index + 1]));
   }
 
   function projectOrchestratorSummary(record = {}) {
@@ -5980,7 +6038,7 @@ export function createWorkflowBoardService(opts = {}) {
   function getRunsForCard(cardId) {
     return Object.values(getCollection(stateGraph, 'workflowRuns'))
       .filter(run => run.cardId === cardId)
-      .sort((a, b) => (a.startedAt - b.startedAt) || a.id.localeCompare(b.id));
+      .sort(compareRuns);
   }
 
   function runtimeStatusForTaskId(runtimeTasks, taskId) {
@@ -8837,6 +8895,16 @@ export function createWorkflowBoardService(opts = {}) {
         roleChoice: mergeRoleChoice(current.metadata?.roleChoice, fieldPatch.metadata.roleChoice),
       };
     }
+    if (fieldPatch.metadata?.modelChoice !== undefined) {
+      let choice = fieldPatch.metadata.modelChoice;
+      if (!choice || Object.keys(choice).some(key => key !== 'execute')) throw new Error('Only the execute model can be chosen.');
+      let group = fieldPatch.resourceGroup ?? current.resourceGroup ?? activeGroup();
+      fieldPatch.metadata = {
+        ...asObject(current.metadata),
+        ...fieldPatch.metadata,
+        modelChoice: { execute: checkedModelChoice(choice.execute, group) },
+      };
+    }
     let skillValue = skillPatch ?? skillPatchSnake;
     if (skillValue !== undefined) {
       fieldPatch.metadata = {
@@ -9860,7 +9928,7 @@ export function createWorkflowBoardService(opts = {}) {
       realizationBlock,
       args.projectSession?.key === MAIN_SCOPE
         ? 'MAIN triage and owner handoff. Requested project: ' + JSON.stringify(card.metadata.requestedProject)
-        : args.projectSession ? orchestratorTurnBlock(args.projectSession) : '',
+        : args.projectSession ? orchestratorTurnBlock(args.projectSession, executionOptions(args.resourceGroup)) : '',
       ...stageInstructions(ensureBoard(card.boardId), card),
       isOrchestrate && inPlaceTurnDue(ensureBoard(card.boardId), card)
         ? orchestratorPositionBlock(card, {
@@ -10021,7 +10089,11 @@ export function createWorkflowBoardService(opts = {}) {
     // project orchestrator turn), any other owner executes, so its run is routed as execute.
     let orchestratorTurn = isOrchestratorAgent(desiredAgent) && PROJECT_ORCHESTRATOR_STAGES.has(stage);
     let routedStage = stage === 'orchestrate' && !orchestratorTurn ? 'execute' : stage;
-    let resourceGroup = textOrNull(args.resource_group ?? card.resourceGroup);
+    let choice = routedStage === 'execute' ? card.metadata?.modelChoice?.execute : null;
+    let explicitRoute = args.provider || args.model || card.provider || card.model;
+    let resourceGroup = textOrNull(card.resourceGroup ?? args.resource_group)
+      ?? (choice || !explicitRoute ? activeGroup() : null);
+    let modelChoice = choice ? checkedModelChoice(choice, resourceGroup) : null;
     let route = resourceGroup ? {} : {
       provider: textOrNull(args.provider ?? card.provider),
       model: textOrNull(args.model ?? card.model),
@@ -10162,11 +10234,11 @@ export function createWorkflowBoardService(opts = {}) {
     let cwd = projectSession?.record.cwd ?? (worktree?.path || textOrNull(args.cwd) || cardWorkingDir(card));
     let previousExecutor = routedStage === 'execute' ? await previousExecutorRun(card, run.id, context) : null;
     let continuity = previousExecutor
-      ? executorContinuity(previousExecutor, { agent: desiredAgent, cwd, model: route.model ?? null })
+      ? executorContinuity(previousExecutor, { agent: desiredAgent, cwd, model: modelChoice?.model ?? route.model ?? null })
       : null;
     let resumed = continuity?.resume === true;
     let resumeTasks = resumed ? await readRuntimeTasks(context) : null;
-    let workItemArgs = { ...args, stage: routedStage, projectSession: projectSession?.record ?? null };
+    let workItemArgs = { ...args, stage: routedStage, resourceGroup, projectSession: projectSession?.record ?? null };
     let reworkInput = resumed
       ? {
         reason: reworkFindingsOf(card, resumeTasks),
@@ -10245,7 +10317,11 @@ export function createWorkflowBoardService(opts = {}) {
     if (routedStage === 'audit' || (previousExecutor && !resumed)) delegateArgs.new_session = true;
     let approvalMode = textOrNull(args.approval_mode ?? card.approvalMode);
     if (approvalMode) delegateArgs.approval_mode = approvalMode;
-    if (resourceGroup) delegateArgs.resource_group = resourceGroup;
+    if (resourceGroup) {
+      delegateArgs.resource_group = resourceGroup;
+      delegateArgs.resource_group_role = isMainCard(card) ? 'main' : stageColumnId(board, card);
+      if (modelChoice) delegateArgs.resource_group_choice = modelChoice;
+    }
     if (route.provider) delegateArgs.provider = route.provider;
     if (route.model) delegateArgs.model = route.model;
     let files = workerFileScope(card, args);
@@ -12540,6 +12616,7 @@ export function createWorkflowBoardService(opts = {}) {
     descendantCardsOf,
     createOrUpdateCard,
     getBoardProjection,
+    getWorkspaceBoard,
     getBoardProjectionWithRuntime,
     getWorkflowCardDetail,
     getRunsForCard,

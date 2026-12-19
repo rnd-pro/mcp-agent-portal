@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import path from 'node:path';
 
 import { tryFileLock } from '../ops/file-lock.js';
+import { hostAgentBudget } from '../../../packages/agent-pool-mcp/src/runner/host-admission.js';
 import { createQueueJournal } from './queue-journal.js';
 import { createClaimWriter } from './tracker-claim.js';
 import { canonicalTasks } from './canonical-rows.js';
@@ -73,7 +74,8 @@ import {
  * @property {{ pause?: string[], cancel?: string[] }} [statusEvents] existing statuses that pause or cancel a
  *   running task (case-insensitive); leaving a pause status resumes it
  * @property {number} [coalesceMs] how long an input edit must stay unchanged before it becomes a revision
- * @property {number} [concurrency] tasks this installation runs at once
+ * @property {number} [concurrency] optional ceiling for installations sharing a worker id
+ * @property {() => {limit: number, available: number}} [readBudget] current host admission capacity
  * @property {number} [leaseTtlMs] claim lifetime; renewed while the task runs
  * @property {number} [settleMs] wait before re-reading a written claim (sources without compareAndSet)
  * @property {number} [maxWriteLagMs] longest trusted time from reading a free row to the claim write completing
@@ -112,7 +114,8 @@ export function createTrackerQueue(options) {
     waitingPatch = {},
     dateFormat = 'iso',
     coalesceMs = 60_000,
-    concurrency = 1,
+    concurrency = Infinity,
+    readBudget = hostAgentBudget,
     leaseTtlMs = 60 * 60_000,
     settleMs = 15_000,
     maxWriteLagMs = 5_000,
@@ -125,6 +128,9 @@ export function createTrackerQueue(options) {
   let source = options.source ? fencedSource(options.source, fence) : options.source;
   if (!source || !dispatcher || !workerId || !installationId || !stateDir) {
     throw new Error('The tracker queue needs source, dispatcher, workerId, installationId and stateDir.');
+  }
+  if (options.concurrency !== undefined && (!Number.isInteger(concurrency) || concurrency < 0)) {
+    throw new Error('The tracker queue concurrency ceiling must be a non-negative integer.');
   }
   // The claim cell stores the owner as one token (CLAIM_PATTERN), so an owner with whitespace could
   // never read back its own claim and would rewrite it on every poll.
@@ -251,6 +257,11 @@ export function createTrackerQueue(options) {
         fingerprint: entry.fingerprint ?? null,
       }));
     } catch (error) {
+      if (error.code === 'TRACKER_GROUP_REQUIRED') {
+        await release(entry, task, 'released', error.message, true);
+        skip(result, task, 'group_unavailable');
+        return;
+      }
       await finish(entry, task, 'failed', `dispatch_failed: ${error.message}`, result);
       return;
     }
@@ -323,10 +334,12 @@ export function createTrackerQueue(options) {
 
   async function claimNew(tasks, result, { notOccupying, reserved }) {
     let running = journal.active().filter(entry => !notOccupying.has(entry.taskId)).length + reserved;
+    let limit = concurrency;
     for (let task of canonicalTasks({ tasks, assignedHere, journal, skipStatuses, result })) {
       if (!takenHere(task)) continue;
       // A task released by a reassignment is claimed afresh when it comes back (a new ownership check).
       let entry = journal.get(task.taskId);
+      if (entry?.state === 'released' && entry.waitingForGroup && task.status === entry.waitingForGroup) continue;
       let intent = entry?.state === 'claiming' ? entry : null;
       if (intent) entry = intent.previous?.entry ?? undefined;
       if (entry && entry.state !== 'released') {
@@ -348,13 +361,19 @@ export function createTrackerQueue(options) {
         skip(result, task, 'claimed');
         continue;
       }
-      if (running >= concurrency) {
-        skip(result, task, 'at_capacity');
-        continue;
-      }
       let fresh = adopted;
       let claim = adopted?.claim ?? null;
       if (!adopted) {
+        // A newly dispatched row may not have reserved an agent slot yet. Bound this poll by the
+        // initial headroom and tighten it before each claim if the host got busier or the budget fell.
+        if (running < limit) {
+          let budget = readBudget();
+          limit = Math.min(limit, budget.limit, running + budget.available);
+        }
+        if (running >= limit) {
+          skip(result, task, 'at_capacity');
+          continue;
+        }
         let { observedAt, tasks: freshTasks } = await readTasks();
         fresh = findTask(freshTasks, task.taskId, task.rowKey);
         if (!fresh || !assignedHere(fresh) || !takenHere(fresh)) continue;
@@ -409,8 +428,8 @@ export function createTrackerQueue(options) {
         claim,
       };
       if (Object.keys(startPatch).length) await writeRow(claimedTask, startPatch);
-      running += 1;
       await dispatch(claimed, claimedTask, result);
+      if (journal.get(fresh.taskId)?.state === 'running') running += 1;
     }
   }
 
@@ -450,7 +469,7 @@ export function createTrackerQueue(options) {
     redeliver,
     /**
      * One pass: reconcile the tasks this installation runs (renew claims, write results back), then claim
-     * new tasks up to `concurrency`.
+     * new tasks up to the available host budget and optional concurrency ceiling.
      * @returns {Promise<import('./tracker-reports.js').PollResult>}
      */
     async poll() {

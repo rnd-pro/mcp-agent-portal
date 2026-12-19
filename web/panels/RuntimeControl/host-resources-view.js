@@ -97,16 +97,18 @@ export class HostResourcesView {
   }
 
   _summaryCards(snapshot) {
-    let { signals, capacity, agents } = snapshot;
+    let { capacity, agents } = snapshot;
+    let signals = { ...snapshot.signals };
+    for (let name of ['cpu', 'memory', 'swap', 'gpu', 'disk']) signals[name] ??= {};
     let t = this.t;
     let swapRate = signals.swap.swapOutsPerSec;
     return [
       this.cards.summaryCard(t('host.cpuLoad'), signalText(signals.cpu.load1m, value => value.toFixed(2)), this._missingNote(signals.cpu.load1m, t('host.cpuLoadNote', {
-        count: signals.cpu.count,
+        count: signals.cpu.count ?? '-',
         ratio: signalText(signals.cpu.loadRatio1m, value => value.toFixed(2)),
       }))),
       this.cards.summaryCard(t('host.cpuIdle'), this._idleCpu(signals), this._missingNote(signals.cpu.load1m, t('host.cpuIdleNote', {
-        count: signals.cpu.count,
+        count: signals.cpu.count ?? '-',
       }))),
       this.cards.summaryCard(t('host.cpuBudget'), this._budgetValue(capacity.free.cpu, value => t('host.cores', { value: formatCores(value) })), t('host.cpuBudgetNote', {
         budget: formatCores(capacity.budget.cpu),
@@ -133,8 +135,8 @@ export class HostResourcesView {
       this.cards.summaryCard(t('host.disk'), signalText(signals.disk.freeMb, formatMb), this._missingNote(signals.disk.freeMb, t('host.diskNote', {
         total: signalText(signals.disk.totalMb, formatMb),
       }))),
-      this.cards.summaryCard(t('host.agents'), String(agents?.slots ?? 0), t('host.agentsNote', {
-        waiters: agents?.waiters ?? 0,
+      this.cards.summaryCard(t('host.agents'), String(agents?.slots ?? '-'), t('host.agentsNote', {
+        waiters: agents?.waiters ?? '-',
       })),
       this._sandboxCard(snapshot.sandbox),
     ];

@@ -59,7 +59,7 @@ describe('network auth', () => {
     assert.match(res.body, /sn-network-approval-canvas/);
     assert.match(res.body, /--sn-cell-bg/);
     assert.doesNotMatch(res.body, /ap-auth-/);
-  assert.equal(auth.listPending().length, 1);
+    assert.equal(auth.listPending().length, 1);
   });
 
   it('allows configured public diagnostic and asset paths without creating approval requests', () => {
@@ -106,7 +106,12 @@ describe('network auth', () => {
     assert.match(waitRes.headers['Set-Cookie'], /ap_lan_session=/);
 
     let cookie = waitRes.headers['Set-Cookie'].split(';')[0];
-    assert.equal(auth.isAuthorized(makeReq('GET', '/', { cookie })), true);
+    let client = makeReq('GET', '/', { cookie });
+    assert.equal(auth.identityFor(client), pending.id);
+    assert.equal(auth.approve(pending.id).id, pending.id);
+    assert.equal(auth.reject(pending.id).id, pending.id);
+    assert.equal(auth.hasAuthorizedUpgrade(client), false);
+    assert.equal(auth.identityFor(client), null);
   });
 
   it('does not allow LAN browsers to approve other LAN browsers', async () => {

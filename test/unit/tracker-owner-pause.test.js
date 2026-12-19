@@ -9,6 +9,7 @@ import { StateGraph } from '../../src/node/state-graph.js';
 import { createWorkflowBoardService } from '../../src/node/workflow-board-service.js';
 import { createJsonFileTaskSource } from '../../src/node/tracker-queue/task-sources.js';
 import { createTrackerQueue } from '../../src/node/tracker-queue/tracker-queue.js';
+import { trackerBudget } from './fixtures/tracker-host.js';
 import * as plugin from '../../src/node/plugins/tracker-queue/index.js';
 import { createTrackerQueueRoutes } from '../../src/node/server/routes/tracker-queue-routes.js';
 
@@ -84,6 +85,8 @@ describe('tracker queue owner pause', () => {
 
   function queueFor(filePath, held, statuses = new Map()) {
     return createTrackerQueue({
+      readBudget: trackerBudget,
+      concurrency: 1,
       source: createJsonFileTaskSource({
         path: filePath,
       }),
@@ -241,6 +244,7 @@ describe('tracker queue owner pause on the plugin and its routes', () => {
       },
     }, {
       workerId: 'worker-2',
+      readBudget: trackerBudget,
       source: {
         type: 'json-file',
         path: filePath,

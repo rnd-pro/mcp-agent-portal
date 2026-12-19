@@ -432,10 +432,12 @@ export function buildAgentProcessGraphModel({ chat = null, chats = [], childChat
   let mapChats = developmentMapChats(rootChat, map);
   let mapNodeByChatId = new Map(asArray(map?.subagentMap?.nodes).map(node => [node.chatId, node]));
 
-  const addNode = (node) => addUnique(nodes, node, seenNodes, node.id);
-  const addEdge = (edge) => addUnique(edges, edge, seenEdges, edge.id);
-  const agentIdForChat = (chatId, fallback = 'agent') => {
+  let addNode = node => addUnique(nodes, node, seenNodes, node.id);
+  let addEdge = edge => addUnique(edges, edge, seenEdges, edge.id);
+  let knownAgents = new Map([[rootChat.id, rootAgentId]]);
+  let agentIdForChat = (chatId, fallback = 'agent') => {
     if (!chatId) return rootAgentId;
+    if (knownAgents.has(chatId)) return knownAgents.get(chatId);
     let mapNode = mapNodeByChatId.get(chatId);
     if (mapNode) return agentNodeId(chatId, developmentMapAgentLabel(mapNode, fallback));
     let knownChat = [rootChat, ...asArray(chats), ...asArray(childChats), ...mapChats]
@@ -518,6 +520,7 @@ export function buildAgentProcessGraphModel({ chat = null, chats = [], childChat
   for (let child of childList) {
     let childAgent = getChatAgentLabel(child, 'agent');
     let childNodeId = agentNodeId(child.id, childAgent);
+    knownAgents.set(child.id, childNodeId);
     let childAgentIcon = resolveAgentIcon(child, agentIndex, 'smart_toy');
     let developmentNode = child.developmentMapNode || null;
     addNode(makeNode({
@@ -562,7 +565,7 @@ export function buildAgentProcessGraphModel({ chat = null, chats = [], childChat
       label: parallelNodeId ? 'parallel delegate' : 'delegate',
     }));
     if (mergeNodeId) {
-      addEdge(makeEdge({ from: childNodeId, to: mergeNodeId, kind: 'agent.process.parallelResult', label: child.lastTaskStatus || 'result' }));
+      addEdge(makeEdge({ from: childNodeId, to: mergeNodeId, kind: 'agent.process.parallelResult', label: 'result' }));
     }
   }
 
@@ -570,6 +573,7 @@ export function buildAgentProcessGraphModel({ chat = null, chats = [], childChat
     for (let node of asArray(map.subagentMap?.nodes)) {
       if (!node?.chatId || node.chatId === rootChat.id) continue;
       let nodeId = agentIdForChat(node.chatId, 'agent');
+      knownAgents.set(node.chatId, nodeId);
       addNode(makeNode({
         id: nodeId,
         kind: 'agent.process.childAgent',
@@ -757,18 +761,25 @@ export function buildAgentProcessGraphModel({ chat = null, chats = [], childChat
         },
         metadata: { description: [elapsed, toolUsage ? `${toolUsage} tools` : ''].filter(Boolean).join(' / ') },
       }));
-      addEdge(makeEdge({
-        from: agentIdForChat(task.chatId, 'orchestrator'),
+      let owner = knownAgents.get(task.chatId) || (task.id === map.primaryTaskId && rootAgentId);
+      if (owner) addEdge(makeEdge({
+        from: owner,
         to: taskNodeId,
         kind: 'agent.process.task',
-        label: task.status || 'task',
+        label: 'task',
       }));
+    }
+
+    for (let edge of asArray(map.taskMap?.edges)) {
+      let from = taskNodeIds.get(edge.from);
+      let to = taskNodeIds.get(edge.to);
+      if (from && to && from !== to) addEdge(makeEdge({ from, to, kind: 'agent.process.taskDelegate', label: 'delegate' }));
     }
 
     for (let [index, tool] of asArray(map.latestTools).slice(0, DEVELOPMENT_TOOL_LIMIT).entries()) {
       if (!tool?.name) continue;
       let toolNodeId = `latest-tool:${normalizeId(tool.taskId || tool.chatId || 'development')}:${index}:${normalizeId(tool.name, 'tool')}`;
-      let ownerNodeId = taskNodeIds.get(tool.taskId) || agentIdForChat(tool.chatId, 'orchestrator');
+      let ownerNodeId = taskNodeIds.get(tool.taskId) || knownAgents.get(tool.chatId);
       addNode(makeNode({
         id: toolNodeId,
         kind: 'agent.process.latestTool',
@@ -794,11 +805,11 @@ export function buildAgentProcessGraphModel({ chat = null, chats = [], childChat
         },
         metadata: { description: toolTimingSummary(tool) },
       }));
-      addEdge(makeEdge({
+      if (ownerNodeId) addEdge(makeEdge({
         from: ownerNodeId,
         to: toolNodeId,
         kind: 'agent.process.latestTool',
-        label: toolTimingSummary(tool) || 'tool',
+        label: 'tool',
       }));
     }
 
@@ -883,7 +894,7 @@ export function buildAgentProcessGraphModel({ chat = null, chats = [], childChat
       } : null,
     },
     nodes,
-    edges,
+    edges: edges.filter(edge => seenNodes.has(edge.source.nodeId) && seenNodes.has(edge.target.nodeId)),
     views: {
       canvas: {
         kind: 'canvas-graph',
@@ -892,6 +903,8 @@ export function buildAgentProcessGraphModel({ chat = null, chats = [], childChat
     },
   };
 }
+
+export { makeNode as processNode, makeEdge as processEdge, NODE_COLORS as PROCESS_COLORS, formatDurationMs };
 
 export function buildAgentProcessCanvasGraphModel(input = {}) {
   return graphModelToCanvasGraphModel(input.version === 'graph-model-v1' ? input : buildAgentProcessGraphModel(input), { view: 'canvas' });

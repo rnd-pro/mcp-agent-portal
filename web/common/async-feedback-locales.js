@@ -5,6 +5,7 @@ import { configureLocalization } from 'symbiote-ui/locale';
 export const ASYNC_FEEDBACK_LOCALE_MESSAGES = Object.freeze({
   en: {
     'portal.tabs.openFailed': 'Could not open the project tab: {error}',
+    'portal.tabs.seenFailed': 'Could not mark the project as seen. {error}',
     'portal.tabs.closeFailed': 'Could not hide the project tab: {error}',
     'portal.tabs.pinFailed': 'Could not change the tab pin: {error}',
     'portal.tabs.reorderFailed': 'Could not save the tab order: {error}',
@@ -28,6 +29,7 @@ export const ASYNC_FEEDBACK_LOCALE_MESSAGES = Object.freeze({
   },
   ru: {
     'portal.tabs.openFailed': 'Не удалось открыть вкладку проекта: {error}',
+    'portal.tabs.seenFailed': 'Не удалось отметить результаты проекта как просмотренные. {error}',
     'portal.tabs.closeFailed': 'Не удалось скрыть вкладку проекта: {error}',
     'portal.tabs.pinFailed': 'Не удалось изменить закрепление вкладки: {error}',
     'portal.tabs.reorderFailed': 'Не удалось сохранить порядок вкладок: {error}',
@@ -50,6 +52,7 @@ export const ASYNC_FEEDBACK_LOCALE_MESSAGES = Object.freeze({
     'portal.settings.loading': 'Загрузка настроек...',
   },
   es: {
+    'portal.tabs.seenFailed': 'No se pudo marcar el proyecto como visto. {error}',
     'portal.tabs.openFailed': 'No se pudo abrir la pestaña del proyecto: {error}',
     'portal.tabs.closeFailed': 'No se pudo ocultar la pestaña del proyecto: {error}',
     'portal.tabs.pinFailed': 'No se pudo cambiar el anclaje de la pestaña: {error}',

@@ -2,6 +2,7 @@ import { discoverCodexModels, getCachedCodexModels, getCodexDiscoveryStatus } fr
 export { discoverCodexModels, getCachedCodexModels, getCodexDiscoveryStatus } from './codex-discovery.js';
 import { discoverKimiModels, getCachedKimiModels, getKimiDiscoveryStatus } from './kimi-discovery.js';
 export { discoverKimiModels, getCachedKimiModels, getKimiDiscoveryStatus, clearKimiDiscoveryCache } from './kimi-discovery.js';
+import { isIsolationMode } from '../../../packages/agent-pool-mcp/src/isolation/path-guard.js';
 import { getAgentPortalConfig } from '../config-store.js';
 import { getStateGraph } from '../state-graph.js';
 import { listGroups } from '../../../packages/agent-pool-mcp/src/tools/groups.js';
@@ -66,6 +67,7 @@ async function fetchOpenRouterMetadata() {
  * @returns {Promise<Array<{id: string, name: string, context?: number, pricePrompt?: string, priceCompletion?: string, isFree?: boolean}>>}
  */
 export async function discoverOpenCodeModels() {
+  if (isIsolationMode()) return [];
   await fetchOpenRouterMetadata();
   return new Promise((resolve) => {
     execFile('opencode', ['models'], { timeout: 10000 }, (err, stdout) => {

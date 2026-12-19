@@ -1,12 +1,13 @@
-// The real Portal web server (built dist/web) on the test's isolated home, with one fixture project that has
+// The real Portal web server (built dist/web) on the test's isolated home, with fixture projects that have
 // staged and unstaged Git changes and a few workflow cards. Project Graph and Agent Pool calls are answered
 // in-process from the fixture files, so no MCP child process starts.
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
-const ROOT = path.resolve(import.meta.dirname, '../../..');
+let ROOT = fileURLToPath(new URL('../../..', import.meta.url));
 const GIT_ENV = {
   ...process.env,
   GIT_CONFIG_GLOBAL: '/dev/null',
@@ -20,19 +21,20 @@ let git = (cwd, ...args) => execFileSync('git', args, { cwd, env: GIT_ENV });
 
 /**
  * @param {string} repos
+ * @param {string} name
  */
-function createRepository(repos) {
-  let dir = path.join(repos, 'storefront-web');
+function createRepository(repos, name) {
+  let dir = path.join(repos, name);
   fs.mkdirSync(path.join(dir, 'src/shared'), { recursive: true });
-  fs.writeFileSync(path.join(dir, 'src/index.js'), 'export let name = \'storefront-web\';\n');
+  fs.writeFileSync(path.join(dir, 'src/index.js'), `export let name = '${name}';\n`);
   fs.writeFileSync(path.join(dir, 'src/shared/config.js'), 'export let port = 3000;\n');
-  fs.writeFileSync(path.join(dir, 'README.md'), '# storefront-web\n');
+  fs.writeFileSync(path.join(dir, 'README.md'), `# ${name}\n`);
   git(dir, 'init', '-q', '-b', 'main');
   git(dir, 'add', '.');
   git(dir, 'commit', '-q', '-m', 'init');
   fs.writeFileSync(path.join(dir, 'src/shared/config.js'), 'export let port = 4100;\nexport let owner = \'web-team\';\n');
   fs.writeFileSync(path.join(dir, 'src/new-file.js'), 'export {};\n');
-  fs.writeFileSync(path.join(dir, 'README.md'), '# storefront-web\n\nFixture.\n');
+  fs.writeFileSync(path.join(dir, 'README.md'), `# ${name}\n\nFixture.\n`);
   git(dir, 'add', 'README.md');
   return dir;
 }
@@ -65,7 +67,12 @@ function projectGraphAnswer(repos, payload) {
   return text({ ok: true, files: [] });
 }
 
-export async function startPortalFixture() {
+/**
+ * Start a local Portal in the test preload's isolated home.
+ * @param {{ twoProjects?: boolean }} [options] Move the third card to a second open project for tab comparisons.
+ * @returns {Promise<{base: string, server: import('node:http').Server, projectId: string, secondProjectId?: string, stop: () => Promise<void>}>}
+ */
+export async function startPortalFixture({ twoProjects = false } = {}) {
   let home = os.homedir();
   if (!fs.existsSync(path.join(ROOT, 'dist/web/index.html'))) {
     throw new Error('dist/web is missing: run npm run build first');
@@ -83,18 +90,25 @@ export async function startPortalFixture() {
   };
   if (!server.listening) await new Promise((resolve) => server.once('listening', resolve));
   let base = `http://127.0.0.1:${server.address().port}`;
-  let post = async (route, body) => (await fetch(`${base}${route}`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'Sec-Fetch-Site': 'same-origin' },
-    body: JSON.stringify(body),
-  })).json();
-
-  let dir = createRepository(repos);
-  let project = await post('/api/projects/open', { name: 'storefront-web', path: dir });
+  let openProject = async name => {
+    let dir = createRepository(repos, name);
+    let response = await fetch(`${base}/api/projects/open`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Sec-Fetch-Site': 'same-origin' },
+      body: JSON.stringify({ name, path: dir }),
+    });
+    if (!response.ok) throw new Error(`Could not open fixture project ${name} (HTTP ${response.status})`);
+    let { id } = await response.json();
+    if (!id) throw new Error(`Missing fixture project ID for ${name}`);
+    return { id, dir };
+  };
+  let project = await openProject('storefront-web');
+  let second = twoProjects ? await openProject('storefront-api') : null;
   let service = getWorkflowBoardService(proxyManager);
   service.ensureBoard();
   let principal = humanPrincipal({ transport: { channel: 'loopback' }, label: 'local-human' });
   for (let index = 1; index <= 3; index += 1) {
+    let target = second && index === 3 ? second : project;
     service.createOrUpdateCard({
       id: `fixture-card-${index}`,
       title: `Fixture card ${index}`,
@@ -103,13 +117,15 @@ export async function startPortalFixture() {
       domain: 'frontend',
       owner: 'orchestrator',
       acceptanceCriteria: ['Fixture acceptance'],
-      projectId: project.id,
-      cwd: dir,
+      projectId: target.id,
+      cwd: target.dir,
     }, principal);
   }
   return {
     base,
+    server,
     projectId: project.id,
+    secondProjectId: second?.id,
     async stop() {
       proxyManager.stopAll?.();
       let closed = new Promise((resolve) => server.close(resolve));

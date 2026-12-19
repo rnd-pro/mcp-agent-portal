@@ -10,6 +10,7 @@ import {
 } from '../../iso/chat-orchestration.js';
 import { prepareDelegationContext, recordPreparation } from '../team-memory/delegation-context.js';
 import { withTurnTrigger } from '../team-memory/run-preparation.js';
+import { activeGroup, executionOptions } from '../resource-policy/execution-groups.js';
 import { resolveRoute } from '../resource-policy/resolve-route.js';
 import { routeReasoningEffort } from '../resource-policy/route-effort.js';
 import { prepareOrchestratorTurn } from '../orchestration/turn-context.js';
@@ -287,6 +288,10 @@ export async function prepareDelegateTaskCall(proxyManager, toolName, args = {},
   if (!hasResourceGroupOverride && !next.resource_group && contextChat?.resource_group) {
     next.resource_group = normalizeResourceGroup(contextChat.resource_group);
   }
+  if (!hasResourceGroupOverride && !next.resource_group && !next.provider && !next.model
+    && !contextChat?.provider && !contextChat?.model) {
+    next.resource_group = activeGroup();
+  }
   let freshSession = next.new_session === true;
   delete next.new_session;
   if (
@@ -354,7 +359,29 @@ export async function prepareDelegateTaskCall(proxyManager, toolName, args = {},
   // stage and task layers. Agent Pool checks it at launch and never re-resolves it. A resource group
   // picks its own profiles in Agent Pool, which checks each against the same policy.
   let projectId = next.project_id ?? contextChat?.projectId ?? null;
-  if (!next.resource_group) {
+  if (next.resource_group) {
+    let role = next.stage || (contextChat?.parentChatId ? 'subagent' : 'orchestrate');
+    if (next.stage === 'delegate') role = 'subagent';
+    let mainChatId = sg.get('orchestrationMain')?.chatId;
+    next.resource_group_role ??= mainChatId && contextChatId === mainChatId ? 'main' : role;
+    let profiles = executionOptions(next.resource_group, role, next.resource_group_role);
+    if (profiles.length) {
+      // Apply project ceilings to every attempt, including a fallback after an earlier provider fails.
+      next.resource_group_routes = profiles.map(({ provider, model }) => ({
+        provider,
+        model,
+        route: resolveRoute({
+          stage: next.stage ?? null,
+          role: next.agent_slug,
+          projectId,
+          provider,
+          model,
+          complexity: next.complexity,
+          authorization: next.model_authorization ?? null,
+        }),
+      }));
+    }
+  } else {
     next.route = resolveRoute({
       stage: next.stage ?? null,
       role: next.agent_slug ?? null,

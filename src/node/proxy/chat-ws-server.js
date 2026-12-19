@@ -16,6 +16,7 @@ export class ChatWsServer {
     this.chatSubscriptions = new Map();
     /** @type {Map<string, string>} taskId → chatId */
     this.taskChatMap = new Map();
+    this.runReaders = new Map();
   }
 
   handleUpgrade(req, socket, head) {
@@ -50,6 +51,48 @@ export class ChatWsServer {
     });
   }
 
+  // The command response and the live read are independent. A lost browser
+  // connection must neither cancel the task nor start another one.
+  /**
+   * @param {'send'|'cancel'|'restart'} action
+   * @param {Record<string, any>} params
+   * @returns {Promise<Record<string, any>>}
+   */
+  async runCommand(action, params) {
+    let { chatId, taskId } = params;
+    if (action !== 'send') {
+      let answer = await this.mcpProxy.requestFromChild('agent-pool', 'tools/call', {
+        name: 'cancel_task',
+        arguments: { task_id: taskId },
+      });
+      if (answer.isError) return { ok: false, error: 'Cancellation failed' };
+      if (action === 'cancel') return { ok: true, taskId };
+    }
+    return this._handleChatSend(null, { ...params, chatId });
+  }
+
+  /**
+   * @param {string} chatId
+   * @param {Function} deliver
+   * @returns {() => void}
+   */
+  followRun(chatId, deliver) {
+    let graph = getStateGraph();
+    if (typeof chatId !== 'string' || !Object.hasOwn(graph.get('chats') ?? {}, chatId)) {
+      throw new Error('Chat unavailable');
+    }
+    let chat = graph.getChat(chatId);
+    let readers = this.runReaders.get(chatId) ?? new Set();
+    this.runReaders.set(chatId, readers);
+    readers.add(deliver);
+    let taskId = chat.pendingTaskId;
+    deliver({ method: 'chat.control', params: { chatId, taskId, control: graph.sessionControl(chatId) } });
+    return () => {
+      readers.delete(deliver);
+      if (!readers.size) this.runReaders.delete(chatId);
+    };
+  }
+
   async _handleChatSend(ws, params) {
     let { chatId, prompt, sessionId, timeout, model, provider, approval_mode, resource_group, context_mode } = params;
     let reasoningEffort = params.reasoningEffort ?? params.reasoning_effort;
@@ -62,6 +105,7 @@ export class ChatWsServer {
     resource_group = normalizeResourceGroup(resource_group);
 
     let sg = getStateGraph();
+    if (!ws && !sg.getChat(chatId)) throw new Error('Chat unavailable');
     if (!chatId || !sg.getChat(chatId)) {
       let cwd = params.cwd || this.mcpProxy.projectRoot;
       let proj = sg.addProject({ path: cwd, name: path.basename(cwd) });
@@ -82,7 +126,7 @@ export class ChatWsServer {
       sg.appendChatMessage(chatId, { role: 'user', content: prompt });
     }
 
-    let resolvedCwd = params.cwd;
+    let resolvedCwd = ws ? params.cwd : null;
     if (!resolvedCwd) {
       let chat = sg.getChat(chatId);
       if (chat?.projectId) {
@@ -153,6 +197,7 @@ export class ChatWsServer {
       let delegateText = result.content?.[0]?.text || '';
       
       if (result.isError) {
+        if (!ws) return { ok: false, error: 'Delegation refused' };
         console.error('[Chat] delegate_task returned an error state:', delegateText);
         if (ws.readyState === 1) {
           ws.send(JSON.stringify({ method: 'chat.error', params: { chatId, error: delegateText } }));
@@ -160,11 +205,15 @@ export class ChatWsServer {
         return;
       }
 
-      let taskIdMatch = delegateText.match(/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/);
-      let taskId = taskIdMatch?.[1];
+      let taskIdMatch = ws && delegateText.match(/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/);
+      let taskId = result.structuredContent?.taskId ?? (ws ? taskIdMatch?.[1] : null);
+      if (!ws && !taskId) throw new Error('Task identity unconfirmed. Check the current run.');
 
+      // A fast task can finish while delegate_task is still resolving.
+      let settled = !ws && sg.sessionSettled(chatId, taskId);
+      if (settled) return { ok: true, chatId, taskId, settled };
       if (taskId) {
-        getStateGraph().updateChatTask(chatId, taskId);
+        sg.updateChatTask(chatId, taskId);
         this.subscribe(taskId, ws, chatId);
 
         if (this.mcpProxy.taskRouter) {
@@ -172,11 +221,13 @@ export class ChatWsServer {
         }
       }
       
+      if (!ws) return { ok: true, chatId, taskId };
       ws.send(JSON.stringify({
         method: 'chat.delegated',
         params: { chatId, taskId, text: delegateText },
       }));
     } catch (err) {
+      if (!ws) throw err;
       console.error('[Chat] Error in delegate_task:', err);
       if (ws.readyState === 1) {
         ws.send(JSON.stringify({ method: 'chat.error', params: { chatId, error: err.message || 'Server error' } }));
@@ -289,10 +340,10 @@ export class ChatWsServer {
   }
 
   subscribe(taskId, ws, chatId) {
-    if (!this.chatSubscriptions.has(taskId)) {
-      this.chatSubscriptions.set(taskId, new Set());
+    if (ws) {
+      if (!this.chatSubscriptions.has(taskId)) this.chatSubscriptions.set(taskId, new Set());
+      this.chatSubscriptions.get(taskId).add(ws);
     }
-    this.chatSubscriptions.get(taskId).add(ws);
     if (chatId) {
       this.taskChatMap.set(taskId, chatId);
       applyTaskSessionToChat(getStateGraph(), taskId, chatId);
@@ -304,6 +355,10 @@ export class ChatWsServer {
   }
 
   broadcastTaskEvent(taskId, method, params = {}) {
+    let target = params?.chatId ?? this.taskChatMap.get(taskId);
+    for (let reader of this.runReaders.get(target) ?? []) {
+      reader({ method, params: { ...params, chatId: target, taskId } });
+    }
     let clients = this.chatSubscriptions.get(taskId);
     if (clients) {
       let eventParams = params && typeof params === 'object' ? params : {};

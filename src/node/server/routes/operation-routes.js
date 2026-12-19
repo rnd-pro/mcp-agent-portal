@@ -1,3 +1,4 @@
+import { portalCycleEnabled } from '../../ops/isolation.js';
 import { spawn } from 'node:child_process';
 import { openSync, unlinkSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -12,7 +13,8 @@ import { resolveProjectScopedToolParams } from '../../project-graph/project-scop
 import { readScanSettings } from '../../workspace-lifecycle/settings.js';
 import { getStateGraph } from '../../state-graph.js';
 import { json, parseBody } from './http.js';
-import { appendDirectRunEvents } from '../../chat-events/direct-run.js';
+import { appendDirectRunEvents, directMessages } from '../../chat-events/direct-run.js';
+import { publicHistory } from '../../chat-events/public-history.js';
 
 let __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -149,11 +151,18 @@ export function createOperationRoutes(ctx) {
     },
 
     'POST /api/adapter/run': async (req, res) => {
+      let identityFor = () => ctx.networkAuth ? ctx.networkAuth.identityFor(req) : 'local';
+      let principal;
       try {
-        let { type, prompt, cwd, model, timeout, reasoningEffort, serviceTier, chatId } = await parseBody(req, 10 * 1024 * 1024);
+        let { type, prompt, cwd, model, timeout, reasoningEffort, serviceTier, chatId, clientRequestId } = await parseBody(req, 10 * 1024 * 1024);
         if (!type || !prompt) {
           json(res, { error: 'Missing type or prompt' }, 400);
           return;
+        }
+        let journal = chatId && portalCycleEnabled();
+        if (journal) {
+          principal = identityFor();
+          if (!principal) return json(res, { error: 'Access expired' }, 403);
         }
         // Waits (no model calls) for a free adapter and host capacity, while the client stays connected.
         let clientGone = false;
@@ -190,23 +199,36 @@ export function createOperationRoutes(ctx) {
         }
         try {
           let startedAt = Date.now();
+          let graph = chatId && (proxyManager.stateGraph ?? getStateGraph());
+          if (journal && identityFor() !== principal) return json(res, { error: 'Access expired' }, 403);
+          if (journal && !graph.reserveDirectRun(chatId, clientRequestId, principal)) {
+            return json(res, { recorded: true, control: graph.sessionControl(chatId) });
+          }
           let { runEvents, ...result } = await adapter.run({ prompt, cwd, model, timeout, reasoningEffort, serviceTier }) ?? {};
           // The run's configuration and observed events go into the chat history when the caller names it.
           if (chatId) {
-            appendDirectRunEvents(proxyManager.stateGraph ?? getStateGraph(), chatId, {
+            appendDirectRunEvents(graph, chatId, {
               type,
+              ...(journal ? { runId: clientRequestId } : {}),
               runEvents: runEvents ?? [],
               routing: result.routing ?? null,
               model: model ?? null,
               reasoningEffort: reasoningEffort ?? null,
               startedAt,
             });
+            if (journal) {
+              graph.settleDirectRun(chatId, clientRequestId, directMessages(result), result.error ? 'error' : 'done');
+              if (identityFor() !== principal) return json(res, { error: 'Access expired' }, 403);
+              return json(res, { ...publicHistory(result), control: graph.sessionControl(chatId) });
+            }
           }
           json(res, result);
         } finally {
           proxyManager.adapterPool.release(adapter);
         }
       } catch (err) {
+        if (principal && identityFor() !== principal) return json(res, { error: 'Access expired' }, 403);
+        if (principal && [403, 409].includes(err.status)) return json(res, { error: err.message }, err.status);
         if (err.routing) {
           json(res, {
             error: err.message,

@@ -75,6 +75,16 @@ describe('board and run events in chats', () => {
     ], 'test');
   }
 
+  it('delivers the board transition before its reentrant chat projection', () => {
+    let chatId = sg.createChat({ name: 'card' }, 'test').id;
+    card('card-a', chatId);
+    let start = sg.version;
+    let changes = [];
+    sg.on('commit', event => changes.push([event.v, event.ops[0].path.split('/')[0]]));
+    journal({ id: 'tr', eventType: 'transition', cardId: 'card-a', fromColumnId: 'plan', toColumnId: 'execute' });
+    assert.deepEqual(changes, [[start + 1, 'workflowTransitions'], [start + 2, 'chats']]);
+  });
+
   it('copies the short list of journal types into the card chat once, and nothing into another project chat', () => {
     let chatA = sg.createChat({ name: 'card A', projectId: 'fixture-project-a' }, 'test').id;
     let chatB = sg.createChat({ name: 'card B', projectId: 'fixture-project-b' }, 'test').id;

@@ -38,15 +38,16 @@ export function projectTabSummary(stateGraph) {
   let runsByCard = new Map();
   for (let run of Object.values(stateGraph.get('workflowRuns') ?? {})) {
     if (!run?.cardId) continue;
-    let list = runsByCard.get(run.cardId) ?? [];
-    list.push(run);
-    runsByCard.set(run.cardId, list);
+    let activity = runsByCard.get(run.cardId) ?? { running: false, latest: null };
+    if (RUNNING_RUN_STATUSES.has(run.status)) activity.running = true;
+    if (!activity.latest || runTime(run) >= runTime(activity.latest)) activity.latest = run;
+    runsByCard.set(run.cardId, activity);
   }
 
   let summary = {};
   for (let card of Object.values(stateGraph.get('workflowCards') ?? {})) {
     if (!card || isInternalOperationCard(card)) continue;
-    let projectId = card.projectId && projects[card.projectId] ? card.projectId : null;
+    let projectId = card.projectId && Object.hasOwn(projects, card.projectId) ? card.projectId : null;
     let key = projectId ?? HOME_SUMMARY_KEY;
     let counts = summary[key] ??= {
       running: 0,
@@ -55,9 +56,8 @@ export function projectTabSummary(stateGraph) {
       unseen: 0,
     };
     let action = boards[card.boardId]?.columns?.find(column => column.id === card.columnId)?.automation?.action ?? null;
-    let runs = (runsByCard.get(card.id) ?? []).sort((a, b) => runTime(a) - runTime(b));
-    let latest = runs.at(-1);
-    if (runs.some(run => RUNNING_RUN_STATUSES.has(run.status))) counts.running += 1;
+    let { running, latest } = runsByCard.get(card.id) ?? {};
+    if (running) counts.running += 1;
     if (action === 'await_human') counts.decision += 1;
     if (action !== 'close' && latest && FAILED_RUN_STATUSES.has(latest.status)) counts.error += 1;
     let seenSince = projectId ? (projects[projectId].tab?.seenAt ?? projects[projectId].tab?.openedAt ?? null) : null;

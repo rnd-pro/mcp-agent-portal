@@ -7,6 +7,7 @@ import {
   BUILT_IN_PROFILES,
   hostResourcesErrors,
   resolveHostResourcesPolicy,
+  validHostBudget,
 } from '../../../packages/agent-pool-mcp/src/operations/profiles.js';
 import { sandboxBackend } from '../../../packages/agent-pool-mcp/src/isolation/sandbox/sandbox-backend.js';
 
@@ -16,6 +17,24 @@ function isObject(value) {
 
 function savedProfilesOf(hostResources) {
   return isObject(hostResources?.profiles) ? hostResources.profiles : {};
+}
+
+/**
+ * Save the manual host limit independently of the editor's profile revision.
+ * @param {unknown} percent
+ * @returns {{ok: true, percent: number}}
+ */
+export function saveHostBudget(percent) {
+  if (!validHostBudget(percent)) throw new Error('Host budget must be a whole number from 0 to 100.');
+  return updateConfig((config) => {
+    config.agentPortal ??= {};
+    config.agentPortal.hostResources ??= {};
+    config.agentPortal.hostResources.budgetPercent = percent;
+    return {
+      ok: true,
+      percent,
+    };
+  });
 }
 
 /**

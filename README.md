@@ -67,6 +67,8 @@ IDE Window 3 (~/project-c) ──stdio──┘      │ (detached process)    �
 - **MCP Gateway** — unified Agent Portal tools plus selected public child tools from one MCP entry
 - **Development Map** — orchestration responses include a bounded subagent map, task timings, latest tool usage with exact or estimated timing, runtime usage, task-state errors, and prompt hints
 - **Web Dashboard** — extensible project and home sections for Agent Chat, Skills, Graph, Runtime, Settings, Marketplace, Topology, and workflow operations
+- **Host controls** — select a configured resource group and independently adjust admission from 0 to 100%. Zero holds new work. Quiet (1–10%) allows at most one agent and one independent operation within capacity. Running work drains when the limit drops.
+- **Monitoring** — arrange and resize widgets, choose the dashboard as the landing view, and follow linked activity in the live orchestration graph. Subscription usage and reset times reflect reported provider windows. Missing measurements remain unknown.
 - **Internal Agent Runtime** — Agent Portal runs heterogeneous CLI adapters (Antigravity, Claude, Codex, OpenCode) behind portal-owned chat orchestration
 - **Plugin System** — external integrations (Telegram, Slack, GitHub) with alert dispatch
 - **Distributed Mode** — master/client topology via WebSocket for multi-machine tool sharing
@@ -207,6 +209,20 @@ npm start
 ```
 
 `npm run build` creates the production browser bundle in `dist/web`. Normal MCP/server starts use that bundle when it is present and fall back to `web/` when it is not. Use `npm run dev` for source-module development against `web/`, or set `AGENT_PORTAL_WEB_ROOT` to serve an explicit UI directory in container builds.
+
+#### Isolated browser and history checks
+
+In an isolated test or review profile, `PORTAL_UI_CYCLE=1` switches live dashboard reads to one authenticated `/portal/mux` WebSocket per window. Board changes and project counts arrive together. Commands use HTTP with request IDs. Older chat pages and tool details load on demand. The public demo does not open this socket.
+
+After building, run `node --import ./test/setup/isolated-home.js --test test/unit/portal-mux.test.js test/unit/session-journal.test.js test/unit/workspace-view.test.js`. Isolated profiles skip startup model discovery through OpenCode and OpenRouter. Rejecting an approved LAN request revokes its session. Open a new page after obtaining a fresh approval.
+
+Run `npm run browser:comparison` and `npm --prefix desktop run preflight` to check the local build without launching a client. Both print the same hashed entry for a matching build. The JavaScript target is Chrome 120. Verify WebKit behavior on the actual client.
+
+For an isolated Safari comparison, use `npm run browser:comparison -- --browser=safari --mode=fallback` and open the printed loopback URL in a private window. Keep the page visible and save the JSON report. Repeat with `--mode=mux` at the same viewport. Each invocation starts a temporary server with two synthetic projects, warms both boards, measures 30 tab switches and observes 60 seconds of idle time. HTTP transfer sizes and incoming WebSocket payload bytes use different accounting. The server stops on completion or timeout. Safari remote automation is optional.
+
+For Tauri, follow the [desktop isolation and WKWebView instructions](desktop/README.md#disposable-environment). The comparison page measures rendering. Check the supervised backend and its data paths separately.
+
+New journal segments and a rollback copy of each chat stay in the isolated profile. For an offline parity check with the writer stopped, run `node scripts/rebuild-session-journals.js <isolated-chat-directory>` inside the same isolated environment. To switch back, stop the server, unset the flag, restart this build against the same profile and reload the windows. Pending journal writes are recovered before the earlier read path resumes. Check pending commands by request ID before starting more work.
 
 Initialize the product submodules:
 

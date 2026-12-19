@@ -15,6 +15,7 @@
     "prepack": "npm run build",
     "workflow:perf-harness": "node scripts/diagnostics/workflow-board-performance-harness.js",
     "workflow:browser-smoke": "node scripts/diagnostics/workflow-board-browser-smoke.js",
+    "browser:comparison": "node scripts/diagnostics/portal-browser.js",
     "test:audit": "node scripts/test-hygiene-audit.js && npm run types",
     "types": "node scripts/check-web-types.js",
     "test:unit": "node --import ./test/setup/isolated-home.js --test --test-concurrency 4 --test-timeout 60000 test/unit/*.test.js",

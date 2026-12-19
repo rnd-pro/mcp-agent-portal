@@ -2,6 +2,7 @@ import { ChatSidebarShell, DEFAULT_NAV_WIDTH, clampChatSidebarWidth } from 'symb
 import { getRoute, parseQuery, updateParams } from 'symbiote-ui/layout';
 import { state as dashState, events as dashEvents, emit as dashEmit } from '../../dashboard-state.js';
 import { panelShowsProject } from '../../common/workspace-scope.js';
+import { portalCycle } from '../../services/portal-client.js';
 import { stateSync } from '../../state-sync.js';
 import { persistUiValue, readUiValue } from '../../common/ui-state.js';
 import { buildChatNavTree, mergeSyncedChats } from './chat-tree.js';
@@ -38,13 +39,16 @@ export class ChatSidebar extends ChatSidebarShell {
       this._handleGroupToggle(event.detail?.id, Boolean(event.detail?.expanded));
     });
     this.addEventListener('chat-sidebar-collapse-change', /** @param {CustomEvent} event */ (event) => {
-      if (!event.detail?.auto) {
+      if (!event.detail?.auto && !this.hasAttribute('resizing') && !this._syncingNav) {
         persistUiValue(STORAGE_COLLAPSED_PATH, Boolean(event.detail?.collapsed), STORAGE_COLLAPSED_KEY);
       }
       this._renderNavItems();
     });
-    this.addEventListener('chat-sidebar-width-change', /** @param {CustomEvent} event */ (event) => {
-      if (!this.$.navCollapsed) {
+    this.addEventListener('chat-sidebar-resize-end', /** @param {CustomEvent} event */ (event) => {
+      if (event.detail?.collapseChanged) {
+        persistUiValue(STORAGE_COLLAPSED_PATH, Boolean(event.detail.collapsed), STORAGE_COLLAPSED_KEY);
+      }
+      if (event.detail?.widthChanged && !this.$.navCollapsed) {
         persistUiValue(STORAGE_WIDTH_PATH, clampChatSidebarWidth(event.detail?.width || DEFAULT_NAV_WIDTH), STORAGE_WIDTH_KEY);
       }
     });
@@ -69,9 +73,15 @@ export class ChatSidebar extends ChatSidebarShell {
     dashEvents.addEventListener('active-chat-changed', () => this._renderNavItems(), { signal });
 
     this._unsubUi = stateSync.on('ui', (ui) => {
+      if (this.hasAttribute('resizing')) return;
       let collapsed = ui?.preferences?.chatNavCollapsed;
       if (collapsed !== undefined && collapsed !== this.$.navCollapsed) {
-        this.setCollapsed(Boolean(collapsed));
+        this._syncingNav = true;
+        try {
+          this.setCollapsed(Boolean(collapsed));
+        } finally {
+          this._syncingNav = false;
+        }
       }
       let width = ui?.preferences?.chatNavWidth;
       if (width !== undefined) {
@@ -80,6 +90,8 @@ export class ChatSidebar extends ChatSidebarShell {
       }
     });
 
+    // PortalClient already projects inbox, aliases and chat metadata in a single list.
+    if (portalCycle) return;
     this._unsubInbox = stateSync.on('orchestratorInboxes', () => {
       clearTimeout(this._inboxRefresh);
       this._inboxRefresh = setTimeout(() => this._fetchChats(), 120);
@@ -133,6 +145,11 @@ export class ChatSidebar extends ChatSidebarShell {
   }
 
   async _fetchChats() {
+    if (portalCycle) {
+      this._ensureRouteActiveChat();
+      this._renderNavItems();
+      return;
+    }
     try {
       let res = await fetch('/api/chats');
       let data = await res.json();

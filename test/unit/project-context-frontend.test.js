@@ -21,8 +21,8 @@ describe('project scoped frontend data loading', () => {
     assert.match(source, /"\/api\/skeleton": \{ name: "get_skeleton", args: p => getProjectScopedPathArgs\(p\) \}/);
     assert.match(source, /"\/api\/file": \{ name: "compact", args: p => \(\{ action: "compact_file", \.\.\.getProjectScopedPathArgs\(p\), beautify: true \}\) \}/);
     assert.match(source, /"\/api\/docs": \{ name: "docs", args: p => \(\{ action: "get", path: resolveProjectPath\('\.', getApiProjectId\(p\)\) \|\| '\.', file: p\.file \|\| p\.path, projectId: getApiProjectId\(p\) \}\) \}/);
-    assert.match(router, /api\('\/api\/skeleton', \{ projectId \}\)/);
-    assert.match(router, /if \(_currentProjectId !== projectId\) return;/);
+    assert.match(router, /api\('\/api\/skeleton', \{ projectId \}, \{ signal: controller\.signal \}\)/);
+    assert.match(router, /if \(skeletonController !== controller \|\| _currentProjectId !== projectId\) return;/);
     assert.match(router, /\(state\.skeleton && skeletonMatchesProject\(state\.skeleton, projectId\)\)\n    \|\| _skeletonRequestProjectId === projectId;\n  if \(projectId === _currentProjectId && skeletonLoadedOrPending\)/);
     assert.match(source, /function skeletonMatchesProject\(skeleton, projectId\)/);
     assert.match(source, /function getActiveRouteProjectId\(\)/);

@@ -5,11 +5,13 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { DEFAULT_WORKFLOW_BOARD_ID } from '../../src/iso/workflow-board.js';
+import { createGroup, DEFAULT_GROUP_ROLES } from '../../packages/agent-pool-mcp/src/tools/groups.js';
 import { StateGraph } from '../../src/node/state-graph.js';
 import { createWorkflowBoardService } from '../../src/node/workflow-board-service.js';
 import { createBoardDispatcher } from '../../src/node/tracker-queue/board-dispatcher.js';
 import { createJsonFileTaskSource } from '../../src/node/tracker-queue/task-sources.js';
 import { createTrackerQueue } from '../../src/node/tracker-queue/tracker-queue.js';
+import { trackerBudget } from './fixtures/tracker-host.js';
 import { parseClaim } from '../../src/node/tracker-queue/tracker-rows.js';
 
 describe('tracker queue on the workflow board', () => {
@@ -73,6 +75,8 @@ describe('tracker queue on the workflow board', () => {
     let source = createJsonFileTaskSource({ path: filePath });
     let dispatcher = createBoardDispatcher({ service: observedService, sourceId: source.id });
     let queue = createTrackerQueue({
+      readBudget: trackerBudget,
+      concurrency: 1,
       source,
       dispatcher,
       workerId: 'worker-1',
@@ -133,6 +137,7 @@ describe('tracker queue on the workflow board', () => {
       ],
     });
     let queue = createTrackerQueue({
+      readBudget: trackerBudget,
       source,
       dispatcher,
       workerId: 'worker-1',
@@ -230,6 +235,7 @@ describe('tracker queue on the workflow board', () => {
     });
     let alerts = [];
     let queue = createTrackerQueue({
+      readBudget: trackerBudget,
       source,
       dispatcher,
       workerId: 'worker-1',
@@ -321,6 +327,22 @@ describe('tracker queue on the workflow board', () => {
     let finished = await queue.poll();
     assert.deepEqual(finished.finished.map(item => item.state), ['done']);
     assert.equal(readRow().status, 'Done');
+  });
+
+  it('requires a configured resource group before creating a tracker card', async () => {
+    let dispatcher = createBoardDispatcher({ service, sourceId: 'memory:test', cardFields: { resourceGroup: 'Pool' } });
+    let start = Pool => dispatcher.start({ taskId: 'T1', title: 'Explicit group', description: '', status: 'New', fields: { Pool } });
+    await assert.rejects(start('unknown'), { code: 'TRACKER_GROUP_REQUIRED' });
+    await assert.rejects(start('Bad Name'), { code: 'TRACKER_GROUP_REQUIRED' });
+    let profile = { provider: 'codex', model: 'fixture' };
+    createGroup(tmpDir, { name: 'test-group', ...profile });
+    await assert.rejects(start('test-group'), { code: 'TRACKER_GROUP_REQUIRED' });
+    let roles = Object.fromEntries(DEFAULT_GROUP_ROLES.map(role => [role, profile]));
+    createGroup(tmpDir, { name: 'test-group', roles: { ...roles, consult: { ...profile, model: 'auto' } } });
+    await assert.rejects(start('test-group'), { code: 'TRACKER_GROUP_REQUIRED' });
+    createGroup(tmpDir, { name: 'test-group', roles });
+    let { sessionId } = await start('test-group');
+    assert.equal(service.getCard(sessionId).resourceGroup, 'test-group');
   });
 
   it('maps the row priority, related tasks and acceptance criteria onto the card', async () => {

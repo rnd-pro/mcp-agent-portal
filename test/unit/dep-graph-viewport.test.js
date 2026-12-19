@@ -45,7 +45,7 @@ function applyServerViewports(graphViewports) {
 }
 
 describe('GraphViewportMemory', () => {
-  it('keeps the last manual viewport per view key until it is forgotten', () => {
+  it('keeps the last manual viewport per view key until it is forgotten', async () => {
     let key = 'pg-graph-viewport-v1-project-a-tree-root';
     let memory = new GraphViewportMemory(() => key);
     memory.save({
@@ -76,6 +76,7 @@ describe('GraphViewportMemory', () => {
 
     key = 'pg-graph-viewport-v1-project-a-tree-root';
     memory.forget();
+    await new Promise(resolve => setImmediate(resolve));
     assert.deepEqual(posted[1].body, {
       path: `ui/graphViewports/${key}`,
       value: null,

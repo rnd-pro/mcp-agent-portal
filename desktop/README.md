@@ -56,6 +56,34 @@ The app runs the portal it carries, or the checkout it was built from when it ca
 
 The backend log is in `~/Library/Logs/com.rnd-pro.agent-portal/portal.log`.
 
+## Check a development build without launching it
+
+From the checkout root, run `npm run build` and then `npm --prefix desktop run preflight`. The latter reads the desktop entries, local CLI packages, tool paths and web manifest. It checks that the HTML references the hashed entry, the manifest lists all chunks and the files have the recorded sizes. Compare the printed entry with the build served to the browser. Rebuild after source changes. Only a run in WebKit can confirm compatibility.
+
+For a separate offline compiler check, use `cargo check --manifest-path desktop/src-tauri/Cargo.toml --locked --offline` with a populated Cargo cache. If the linker rejects an architecture in the default SDK, export `SDKROOT` pointing to a compatible installed SDK. With the standalone Command Line Tools, `export SDKROOT="$(xcode-select -p)/SDKs/MacOSX.sdk"` can select a different SDK from `xcrun --show-sdk-path`.
+
+### Disposable environment
+
+Use a fresh macOS account or VM with no sign-ins, plugins, credentials or existing app data. Changing `HOME` isolates shared Portal settings, but native `harness.json`, logs and WKWebView storage can still use the account profile. Verify them separately. Keep only loopback networking available during the session because the supervised backend can query provider catalogs on startup. Skip the sign-in smoke test below.
+
+From that account's checkout, the following example checks only the backend environment and build. Use a fresh directory per run and remove it after the session. Set `PORTAL_UI_CYCLE=0` for fallback or `1` for mux and the journal.
+
+```bash
+run=$(mktemp -d) || exit 1
+mkdir "$run/home" "$run/project" "$run/state" "$run/profile"
+env -i PATH="$PATH" SDKROOT="${SDKROOT:-$(xcrun --show-sdk-path)}" \
+  CARGO_HOME="$HOME/.cargo" RUSTUP_HOME="$HOME/.rustup" CARGO_NET_OFFLINE=true \
+  TEST_ISOLATION_ROOT="$run" HOME="$run/home" HARNESS_PROJECT_ROOT="$run/project" \
+  HARNESS_STATE_DIR="$run/state" HARNESS_PROFILE_DIR="$run/profile" \
+  HARNESS_NODE="$(node -p 'process.execPath')" HARNESS_PORTAL_DIR="$PWD" \
+  HARNESS_ISOLATE_CLI_HOMES=1 PORTAL_SECRET_STORE=file PORTAL_UI_CYCLE=0 \
+  npm --prefix desktop run preflight -- --isolated
+```
+
+After checking native isolation, replace the final line of the `env` command with `npm --prefix desktop run dev`. Check the supervised backend through **Harness > Backend Status**.
+
+To compare WKWebView rendering, run `npm run browser:comparison -- --browser=tauri --mode=fallback` from the checkout in another terminal. In the development window's Web Inspector use the printed `location.assign` command with its temporary loopback URL. Keep the window visible until it displays the result. Repeat with `--mode=mux`. This comparison loads a separate local fixture and does not exercise the desktop supervisor.
+
 ## Smoke test
 
 1. Launch the app: the status page shows `starting`, then the portal UI opens.

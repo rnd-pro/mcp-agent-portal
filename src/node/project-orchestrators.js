@@ -246,7 +246,7 @@ export function boundedPlanText(text) {
  * @param {object} record project orchestrator record
  * @returns {string}
  */
-export function orchestratorTurnBlock(record) {
+export function orchestratorTurnBlock(record, routes = []) {
   return [
     '',
     '',
@@ -256,6 +256,10 @@ export function orchestratorTurnBlock(record) {
     '- Either decompose into child cards with `workflow_board` action `decompose` (owners, acceptance criteria, file scopes), or answer with a plan that the execute stage carries out: the steps, the files, the checks, and the executor role it needs.',
     '- Keep discovery small: read what the plan needs; native sub-agents run on the routine model under a concurrency limit.',
     '- You name the next stage; the board moves nothing on its own. End the full plan with a line `NEXT_STAGE: execute` to start its execution: the executor reads that same answer. End with `NEXT_STAGE: audit` to request a new audit. Without such a line the card stays where it is, and `WORKFLOW_RESULT: needs_follow_up` holds it.',
+    ...(routes.length ? [
+      '- For a justified execute model change, use workflow_board update_item on this card with patch.metadata.modelChoice.execute = {provider, model, reasoningEffort, reason}. Pick one exact route below and give a short reason. Leave unchanged when the default is sufficient.',
+      JSON.stringify(routes),
+    ] : []),
     '- Record the role choice of the stages on the card through `workflow_board` `update_item` with `patch: { metadata: { roleChoice: { execute: { agent, reason }, audit: { agent, reason } } } }`. Each agent is a slug connected to that stage, and each reason is one short sentence. The board routes the stage to that agent; a slug outside the stage is refused with its reason, and the audit agent must differ from the executor.',
   ].join('\n');
 }

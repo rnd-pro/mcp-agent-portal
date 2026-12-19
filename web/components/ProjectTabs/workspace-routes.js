@@ -1,6 +1,5 @@
 import { persistUiValue, readUiValue } from '../../common/ui-state.js';
 import { sectionBelongsToWorkspace } from '../../router-registry.js';
-import { stateSync } from '../../state-sync.js';
 
 export const GLOBAL_WORKSPACE_ID = 'global';
 
@@ -67,7 +66,14 @@ export function routeBelongsToWorkspace(workspaceId, hash) {
  * @returns {string}
  */
 function readRoute(workspaceId, path, key, knownRoute = '') {
-  let route = readUiValue(path, key, knownRoute);
+  // Tabs have independent navigation. The shared last route seeds a newly opened window.
+  let route;
+  try {
+    route = globalThis.sessionStorage?.getItem(key);
+  } catch {
+    // Storage may be disabled. Keep the in-memory route for this window.
+  }
+  route ??= sentRoutes.get(path)?.route ?? readUiValue(path, key, knownRoute);
   route = normalizeRouteHash(typeof route === 'string' ? route : '');
   return route && routeBelongsToWorkspace(workspaceId, route) ? route : '';
 }
@@ -106,19 +112,19 @@ export function rememberWorkspaceRoute(hash) {
   persistRoute(sectionRoutePath(workspaceId, section), route, sectionRouteKey(workspaceId, section));
 }
 
-/** @type {Map<string, { route: string, synced: unknown }>} The last route sent per key, with the synced value then */
+/** @type {Map<string, { route: string }>} */
 const sentRoutes = new Map();
 
-// A switch remembers the route it leaves and the route it enters, and the hash change remembers it again: a route
-// the synced state holds, or that this window sent and the synced state has not changed since, is not sent again.
+// Section switches and hash changes can each report the same navigation.
 function persistRoute(path, route, key) {
-  let synced = stateSync.get(path);
   let sent = sentRoutes.get(path);
-  if (synced === route || (sent?.route === route && sent.synced === synced)) return;
-  sentRoutes.set(path, {
-    route,
-    synced,
-  });
+  if (sent?.route === route) return;
+  try {
+    globalThis.sessionStorage?.setItem(key, route);
+  } catch {
+    // sentRoutes remains the window-local cache.
+  }
+  sentRoutes.set(path, { route });
   persistUiValue(path, route, key);
 }
 

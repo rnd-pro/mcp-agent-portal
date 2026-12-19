@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
+import { createGroup } from '../../packages/agent-pool-mcp/src/tools/groups.js';
 import { StateGraph } from '../../src/node/state-graph.js';
 import { normalizeWorkflowRunInput } from '../../src/iso/workflow-board.js';
 import { createWorkflowBoardService } from '../../src/node/workflow-board-service.js';
@@ -131,6 +132,26 @@ describe('stage role admission', () => {
     assert.equal(admitted.agent, 'ui-engineer');
     assert.equal(admitted.result.run.roleRouting.source, 'orchestrator');
     assert.equal(admitted.result.run.roleRouting.agent, 'ui-engineer');
+  });
+
+  it('allows only a reasoned execute choice within the card group and delivers it to the pool', async () => {
+    let requests = [];
+    let service = makeService(requests);
+    let cardId = makeExecuteCard(service, 'model-choice', { execute: { agent: 'ui-engineer', reason: 'Layout' } });
+    let profile = { provider: 'codex', model: 'fixture', reasoningEffort: 'low' };
+    createGroup(tmpDir, { name: 'impl', roles: { execute: { profiles: [profile] } } });
+    let choose = execute => service.updateWorkItem({ cardId, patch: { metadata: { modelChoice: { execute } } } }, {});
+    let choice = { ...profile, reason: 'Small layout change' };
+    assert.throws(() => choose(profile), /reason/);
+    assert.throws(() => choose({ ...choice, reasoningEffort: 'high' }), /group/);
+    assert.throws(() => choose({ ...choice, model: 'outside' }), /group/);
+    choose(choice);
+    let card = service.getCard(cardId);
+    assert.equal(card.metadata.roleChoice.execute.agent, 'ui-engineer');
+    let board = service.ensureBoard();
+    service.enqueueWorkItem(board, card, {});
+    await service.drainWorkflowQueue(board.id, {});
+    assert.deepEqual(requests[0].resource_group_choice, choice);
   });
 
   it('a role choice patch keeps the card escalation, skill selections and subscription', () => {

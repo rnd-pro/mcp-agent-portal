@@ -1,4 +1,6 @@
 // @ctx mcp-proxy.ctx
+import { browserOps, browserPath, browserSnapshot } from './browser-state.js';
+import { randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { WebSocketServer } from 'ws';
 import fs from 'node:fs';
@@ -101,6 +103,15 @@ async function progressing(keepAlive) {
 export class MCPProxyManager {
   /** @type {Set<import('ws').WebSocket>} */
   #stateClients = new Set();
+  #stateEpoch = randomUUID();
+
+  #statePatch(v, ops) {
+    return {
+      jsonrpc: '2.0',
+      method: 'patch',
+      params: { v, base: v - 1, epoch: this.#stateEpoch, ops: browserOps(v, ops), serverVersion: SERVER_VERSION },
+    };
+  }
   #initializedServers = new Set();
   #healthInterval = null;
   #healthFailures = new Map();
@@ -937,36 +948,17 @@ export class MCPProxyManager {
 
       let sg = getStateGraph();
       let url = new URL(req.url, 'http://localhost');
-      let sinceParam = url.searchParams.get('since');
-      let sinceVersion = sinceParam ? parseInt(sinceParam, 10) : 0;
-
-      // Delta sync: send only missed patches if possible
-      if (sinceVersion > 0) {
-        let patches = sg.getPatches(sinceVersion);
-        if (patches) {
-          // Delta sync — send individual patches
-          for (let p of patches) {
-            ws.send(JSON.stringify({
-              jsonrpc: '2.0', method: 'patch',
-              params: { v: p.v, ops: p.ops, serverVersion: SERVER_VERSION },
-            }));
-          }
-        } else {
-          // Too old — full snapshot
-          let snap = sg.getSnapshot();
-          snap.serverVersion = SERVER_VERSION;
-          ws.send(JSON.stringify({
-            jsonrpc: '2.0', method: 'snapshot',
-            params: snap,
-          }));
-        }
+      let since = Number(url.searchParams.get('since'));
+      let samePublisher = url.searchParams.get('epoch') === this.#stateEpoch;
+      let patches = samePublisher && Number.isSafeInteger(since) && since > 0 && since <= sg.version
+        ? sg.getPatches(since) : null;
+      if (patches) {
+        for (let { v, ops } of patches) ws.send(JSON.stringify(this.#statePatch(v, ops)));
       } else {
-        // First connect — full snapshot
-        let snap = sg.getSnapshot();
-        snap.serverVersion = SERVER_VERSION;
         ws.send(JSON.stringify({
-          jsonrpc: '2.0', method: 'snapshot',
-          params: snap,
+          jsonrpc: '2.0',
+          method: 'snapshot',
+          params: { ...browserSnapshot(sg), epoch: this.#stateEpoch, serverVersion: SERVER_VERSION },
         }));
       }
 
@@ -978,6 +970,7 @@ export class MCPProxyManager {
         try {
           let msg = JSON.parse(raw.toString());
           if (msg.method === 'commit' && Array.isArray(msg.params?.ops)) {
+            if (!msg.params.ops.every(op => browserPath(op?.path))) return;
             sg.commit(msg.params.ops, msg.params?.source || 'browser');
           }
         } catch (err) {
@@ -1008,11 +1001,7 @@ export class MCPProxyManager {
     );
 
     sg.on('commit', ({ v, ops }) => {
-      let msg = JSON.stringify({
-        jsonrpc: '2.0',
-        method: 'patch',
-        params: { v, ops, serverVersion: SERVER_VERSION },
-      });
+      let msg = JSON.stringify(this.#statePatch(v, ops));
       for (let client of this.#stateClients) {
         try {
           if (client.readyState !== 1) {

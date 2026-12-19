@@ -10,6 +10,7 @@ import { createWorkflowBoardService } from '../../src/node/workflow-board-servic
 import { createBoardDispatcher } from '../../src/node/tracker-queue/board-dispatcher.js';
 import { createJsonFileTaskSource } from '../../src/node/tracker-queue/task-sources.js';
 import { createTrackerQueue } from '../../src/node/tracker-queue/tracker-queue.js';
+import { trackerBudget } from './fixtures/tracker-host.js';
 
 describe('tracker queue status of a delegating card', () => {
   let tmpDir;
@@ -55,6 +56,7 @@ describe('tracker queue status of a delegating card', () => {
       sourceId: source.id,
     });
     queue = createTrackerQueue({
+      readBudget: trackerBudget,
       source,
       dispatcher,
       workerId: 'worker-1',

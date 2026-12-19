@@ -233,7 +233,7 @@ describe('4G acceptance trace (isolated)', () => {
     assert.equal(replan.inputRevision, 2);
     let site = h.service.orchestration.checkpoints.get(projectOrchestratorKey({ projectId: 'site' }));
     let block = checkpointPromptBlock(site, { allowanceTokens: 10_000, card: id => h.sg.get(`workflowCards/${id}`) });
-    assert.match(block.text, /tracker-t-1 \(task T-1, revision 2\)/);
+    assert.match(block.text, /tracker-t-1 \[project site\] \(task T-1, revision 2\)/);
     assert.ok(replan.preparation, 'the run context was prepared again for this run');
     step('context refresh', `replan turn ${replan.id} at input revision 2; preparation ${replan.preparation.contextRevision ?? '-'} (triggers ${replan.preparation.triggers.join(', ') || '-'})`);
   });

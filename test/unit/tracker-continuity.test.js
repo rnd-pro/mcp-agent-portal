@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { createTrackerQueue } from '../../src/node/tracker-queue/tracker-queue.js';
+import { trackerBudget } from './fixtures/tracker-host.js';
 import { formatClaim, parseClaim } from '../../src/node/tracker-queue/tracker-rows.js';
 import { claimGeneration, createGenerationFence } from '../../src/node/runtime-continuity/generation.js';
 import { pinnedInstallation } from '../../src/node/plugins/tracker-queue/index.js';
@@ -90,6 +91,7 @@ describe('tracker intake continuity', () => {
   function queueFor(source, overrides = {}) {
     let installationId = overrides.installationId ?? 'inst-a';
     return createTrackerQueue({
+      readBudget: trackerBudget,
       source,
       dispatcher: overrides.dispatcher ?? fakeDispatcher(),
       workerId: 'worker-1',

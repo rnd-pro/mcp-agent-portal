@@ -305,16 +305,18 @@ export function createRowWriter(context) {
    * @param {string} message
    * @returns {Promise<object>}
    */
-  async function release(entry, task, state, message) {
+  async function release(entry, task, state, message, needsGroup = false) {
+    let waitingForGroup = needsGroup ? patches.waiting[fields.status] || 'Waiting for user' : null;
     let shown = {
       progress: entry.shown?.progress,
-      stage: state === 'cancelled' ? 'Cancelled' : 'Released',
+      stage: waitingForGroup ? message : state === 'cancelled' ? 'Cancelled' : 'Released',
     };
     if (task.claim?.token === entry.token) {
       await writeRow(task, {
         [fields.claim]: '',
+        ...(waitingForGroup ? { ...patches.waiting, [fields.status]: waitingForGroup } : {}),
         ...mappedPatch([
-          [fields.notification, message],
+          [fields.notification || (waitingForGroup ? fields.claim : ''), message],
         ]),
         ...progressPatch(source, fields, shown, entry.shown),
         ...lastUpdatePatch(),
@@ -323,6 +325,7 @@ export function createRowWriter(context) {
     let updated = {
       ...entry,
       state,
+      ...(waitingForGroup ? { waitingForGroup } : {}),
       reason: message,
       shown,
       updatedAt: now(),

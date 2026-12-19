@@ -262,6 +262,9 @@ describe('GroupManager new group', () => {
     let { GroupManager } = await import('../../web/panels/GroupManager/GroupManager.js');
     let calls = [];
     let manager = {
+      $: { groups: [] },
+      _providers: ['codex'],
+      _modelsFor: () => ['default', 'auto', 'fixture-model'],
       ref: {
         newBtn: {
           loading: false,
@@ -280,6 +283,11 @@ describe('GroupManager new group', () => {
     assert.ok(dialog, 'the library prompt is open');
     dialog.querySelector('input').value = '  reviewers  ';
     dialog.querySelector('[data-dialog-action="confirm"]').onclick();
+    await new Promise(resolve => setImmediate(resolve));
+    let consent = document.querySelector('dialog.sn-dialog-confirm');
+    assert.match(consent.textContent, /fixture-model/);
+    assert.equal(calls.length, 0);
+    consent.querySelector('[data-dialog-action="confirm"]').onclick();
     await created;
     assert.equal(calls[0][0], 'create_group');
     assert.equal(calls[0][1].name, 'reviewers');

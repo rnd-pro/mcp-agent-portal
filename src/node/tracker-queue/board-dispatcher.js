@@ -3,30 +3,11 @@ import path from 'node:path';
 
 import { createMainIntake, documentIdOf } from '../orchestration/main-intake.js';
 import { projectTabsFor } from '../project-tabs.js';
-import { getChat } from '../config-store.js';
+import { answerExcerpt, commitOutput, failureDetailOf, finishNotification, oneLine, ORCHESTRATOR_WAITS, singleCardProgress } from './board-report.js';
+import { trackerGroup } from '../resource-policy/execution-groups.js';
 import { daemonPrincipal } from '../server/principal.js';
 import { childRunState, hasActiveRun, runReport, waitingRollupReport } from './tracker-reports.js';
 import { TASK_NUMBER_COLUMN } from './tracker-rows.js';
-
-const OUTPUT_EXCERPT_LIMIT = 3500;
-
-function answerExcerpt(chatId) {
-  if (!chatId) return '';
-  try {
-    let chat = getChat(chatId);
-    let messages = Array.isArray(chat?.messages) ? chat.messages : [];
-    let last = messages.filter(m => m?.role === 'agent' || m?.role === 'assistant').at(-1);
-    let raw = String(last?.text ?? last?.content ?? '').trim();
-    if (!raw) return '';
-    let cleaned = raw.replace(/\n*WORKFLOW_RESULT:\s*\S+[\s\S]*$/i, '').trim();
-    if (!cleaned) return '';
-    return cleaned.length > OUTPUT_EXCERPT_LIMIT
-      ? `${cleaned.slice(0, OUTPUT_EXCERPT_LIMIT - 1).trimEnd()}…`
-      : cleaned;
-  } catch {
-    return '';
-  }
-}
 
 /** @typedef {import('./tracker-rows.js').TrackerTask} TrackerTask */
 
@@ -61,6 +42,7 @@ function cardIdFor(taskId) {
  * @property {string} [project] the Portal project the task belongs to, by registry id or name (default: the project
  *   of the repository it runs in)
  * @property {string} [repository] the Git remote of an approved registered checkout
+ * @property {string} [resourceGroup] host-local group name
  * @property {string} [projectRoot] the exact approved local repository path for the card
  * @property {string} [resultDocument] the Google Doc the result is delivered to, as a link or a document id
  * @property {string} [taskNumber] the task number column (default: `Task #`); setting it makes the number part of
@@ -89,68 +71,6 @@ function acceptanceLines(value) {
 function orchestrateColumnId(board) {
   return board.columns?.find(column => column.automation?.action === 'orchestrate'
     && column.automation?.trigger === 'on_enter')?.id;
-}
-
-function commitShas(card) {
-  let decision = card.metadata?.commitDecision;
-  if (decision?.decision === 'committed') return decision.commits;
-  return (card.metadata?.publication?.commits ?? []).slice(-1).map(entry => entry.sha);
-}
-
-/**
- * The finish message replaces the row's earlier answer: it names the commit, or the reason for none. The owner
- * answer and receipts stay on the card and are never folded into it.
- * @param {object} card
- * @param {string|null} failureNotice
- * @returns {{notification?: string}}
- */
-function finishNotification(card, failureNotice) {
-  let decision = card.metadata?.commitDecision;
-  let shas = commitShas(card);
-  let commitNote = decision?.decision === 'no_commit'
-    ? `No commit: ${decision.reason}`
-    : shas.length ? `Commit: ${shas.join(', ')}` : null;
-  let notes = [failureNotice, commitNote].filter(Boolean);
-  return notes.length ? { notification: notes.join(' ') } : {};
-}
-
-// A single card's progress by the stage it reached: 0 before execute, 40 in execute, 75 from audit on. The decision
-// lane sits after those stages but says nothing about them, so a card held there keeps the percentage it showed.
-function singleCardProgress(board, column) {
-  if (column?.automation?.action === 'await_human') return undefined;
-  let columns = board.columns ?? [];
-  let position = columns.indexOf(column);
-  let reached = action => {
-    let at = columns.findIndex(item => item.automation?.action === action);
-    return at !== -1 && position >= at;
-  };
-  if (reached('audit')) return 75;
-  if (reached('execute')) return 40;
-  return 0;
-}
-
-const STAGE_LIMIT = 120;
-// Waits that end with the orchestrator's next turn: the card rests in its column until it decides.
-const ORCHESTRATOR_WAITS = new Set(['return', 'commit_decision']);
-
-function oneLine(text) {
-  let line = String(text ?? '').split('\n')[0].trim();
-  return line.length > STAGE_LIMIT ? `${line.slice(0, STAGE_LIMIT - 1).trimEnd()}…` : line;
-}
-
-function failureDetailOf(card, rejectedChild) {
-  return card.metadata?.escalation?.lastEscalation?.detail || (rejectedChild ? `delegated card ${rejectedChild.id} was rejected` : '');
-}
-
-function commitOutput(card) {
-  let decision = card.metadata?.commitDecision;
-  if (decision?.decision === 'no_commit') return `; no commit: ${decision.reason}`;
-  let shas = commitShas(card);
-  if (!shas.length) return '';
-  let publication = card.metadata.publication;
-  let label = shas.length === 1 ? 'commit' : 'commits';
-  let base = publication.baseRef ? ` (base ${publication.baseRef})` : '';
-  return `; ${label} ${shas.map(sha => sha.slice(0, 12)).join(', ')} on ${publication.branch}${base}`;
 }
 
 /**
@@ -225,11 +145,13 @@ export function createBoardDispatcher(options) {
 
   // Priority, acceptance criteria, project and related tasks from the row, when their fields are mapped and set.
   function rowCardFields(task) {
+    let resourceGroup = cardFields.resourceGroup ? trackerGroup(rowValue(task, cardFields.resourceGroup)) : null;
     let priority = CARD_PRIORITIES[rowValue(task, cardFields.priority).toLowerCase()];
     let acceptanceCriteria = acceptanceLines(rowValue(task, cardFields.acceptance));
     let projectId = rowValue(task, cardFields.project);
     let related = rowValue(task, cardFields.related).split(/[\s,;]+/).filter(Boolean);
     return {
+      ...(resourceGroup ? { resourceGroup } : {}),
       ...(priority ? { priority } : {}),
       ...(acceptanceCriteria.length ? { acceptanceCriteria } : {}),
       ...(projectId ? { projectId } : {}),
@@ -389,10 +311,11 @@ export function createBoardDispatcher(options) {
 
   // The card content a row states, for a new input revision.
   function cardContent(task) {
-    let { priority, acceptanceCriteria } = rowCardFields(task);
+    let { priority, acceptanceCriteria, resourceGroup } = rowCardFields(task);
     return {
       title: task.title,
       description: cardDescription(task),
+      ...(resourceGroup ? { resourceGroup } : {}),
       ...(priority ? { priority } : {}),
       ...(acceptanceCriteria ? { acceptanceCriteria } : {}),
     };
@@ -425,9 +348,15 @@ export function createBoardDispatcher(options) {
   return {
     async start(task) {
       let cardId = cardIdFor(task.taskId);
+      let { related, relatedCardIds, ...fromRow } = rowCardFields(task);
       let existing = existingCard(cardId);
       if (existing) {
         let current = syncTaskNumber(existing, task);
+        if (fromRow.resourceGroup && fromRow.resourceGroup !== current.resourceGroup) {
+          let updated = service.updateWorkItem({ cardId, patch: { resourceGroup: fromRow.resourceGroup } }, context);
+          if (updated.ok === false) throw new Error('The card rejected its resource group.');
+          current = updated.card;
+        }
         main.resumeReclaimed(current);
         takeIntake(task, current);
         return {
@@ -435,7 +364,6 @@ export function createBoardDispatcher(options) {
         };
       }
       let { deliverable, ...target } = placement(task);
-      let { related, relatedCardIds, ...fromRow } = rowCardFields(task);
       let project = assignment(task, fromRow.projectId);
       let revision = task.revision ?? 1;
       // Named from the first delegation on, so that delegation records the document's baseline revision.

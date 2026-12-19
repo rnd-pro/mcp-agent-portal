@@ -40,6 +40,10 @@ const OUTCOMES = {
   exec_ok: { status: 'completed', text: 'Work complete.\nWORKFLOW_RESULT: completed', writeFile: true },
   exec_fail: { status: 'failed', text: 'Build exploded halfway through.' },
   exec_lost: { status: 'lost', text: null },
+  resume_and_request_audit: {
+    status: 'completed',
+    text: 'Resumed and finished the work.\nWORKFLOW_RESULT: completed\nNEXT_STAGE: audit',
+  },
   exec_block_human: {
     status: 'failed',
     text: 'WORKFLOW_RESULT: blocked\nESCALATION_KIND: needs_human\nESCALATION_DETAIL: Which API version should this target?',
@@ -293,8 +297,15 @@ describe('workflow board chain simulation (liveness to quiescence)', () => {
   });
 
   it('lost-run chain: a resumable interruption re-orchestrates and still ships', async () => {
-    let result = await runChain(['exec_lost', 'exec_ok', 'audit_pass']);
+    // The resumed turn is the orchestrator's decision. A bare completion would wait for the owner.
+    let result = await runChain(['exec_lost', 'resume_and_request_audit', 'audit_pass']);
     let verdict = assertLive(result, 'lost-run');
+    let runs = Object.values(result.sg.get('workflowRuns')).filter(run => run.roleRouting?.stage);
+    assert.deepEqual(runs.slice(0, 3).map(run => [run.roleRouting.stage, run.status]), [
+      ['orchestrate', 'error'],
+      ['orchestrate', 'completed'],
+      ['audit', 'completed'],
+    ]);
     assert.equal(verdict.state, 'terminal');
     assert.equal(verdict.closeKind, 'success');
   });

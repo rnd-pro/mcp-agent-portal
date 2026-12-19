@@ -5,12 +5,14 @@ import { ToastRegion } from 'symbiote-ui/ui/display';
 import 'symbiote-ui/ui/menu';
 import { state as dashState, events as dashEvents, emit as dashEmit } from '../../dashboard-state.js';
 import { stateSync } from '../../state-sync.js';
+import { followWorkspace, portalCycle } from '../../services/portal-client.js';
 import { tPortal } from '../../common/localization.js';
 import { postJson as postJsonStrict } from '../../common/http.js';
 import '../../common/async-feedback-locales.js';
 import { createTabOperations } from './tab-operations.js';
 import { markStaleWhileDisconnected } from '../../common/connection-stale.js';
 import { tabBadges } from './project-tab-badges.js';
+import { markProjectSeen } from './project-seen.js';
 import { GLOBAL_WORKSPACE_ID, rememberWorkspaceRoute, workspaceRouteFor } from './workspace-routes.js';
 import { globalTabOptions } from './global-workspace.js';
 import './ProjectPicker.js';
@@ -312,12 +314,53 @@ function debounce(fn, ms) {
   };
 }
 
-// The owner looked at a project's board: its settled results are no longer new.
+// One command per visit. A card link or a transport reconnect is still the same visit.
+let seenProject = null;
 function markRouteSeen() {
   let route = getRoute();
-  let projectId = getProjectIdFromRoute();
-  if (route.panel !== 'workflow-board' || !projectId) return;
-  postJson('/api/projects/seen', { id: projectId }).catch(() => {});
+  let id = route.panel === 'workflow-board' ? getProjectIdFromRoute() : null;
+  if (id === seenProject) return;
+  seenProject = id;
+  if (!id) return;
+  markProjectSeen(id).catch(error => {
+    ToastRegion.show({
+      variant: 'error',
+      message: tPortal('tabs.seenFailed', { error: error.message }),
+      dismissLabel: tPortal('text.close'),
+    });
+  });
+}
+
+function followCounts(el) {
+  let show = counts => {
+    let current = dashState.projectTabSummary || {};
+    let changed = new Set([...Object.keys(current), ...Object.keys(counts)]);
+    for (let id of changed) {
+      if (JSON.stringify(current[id]) === JSON.stringify(counts[id])) changed.delete(id);
+    }
+    if (!changed.size) return;
+    dashState.projectTabSummary = counts;
+    for (let item of el.getTabsElements()) {
+      let id = item.$?.id;
+      if (changed.has(id)) item.set$({ badges: tabBadges(counts[id]) });
+    }
+    // Public listeners see both the committed badges and the matching board after the frame is applied.
+    queueMicrotask(() => {
+      if (dashState.projectTabSummary === counts) dashEmit('project-tab-summary-updated', counts);
+    });
+  };
+  followWorkspace({ view: 'workspace' }, snapshot => {
+    if (snapshot && el.hasAttribute('stale')) {
+      el.removeAttribute('stale');
+      el.removeAttribute('title');
+      el.removeAttribute('aria-description');
+    }
+    show(snapshot?.counts || {});
+  }, error => {
+    show({});
+    el.setAttribute('stale', '');
+    el.setAttribute('aria-description', error.message);
+  });
 }
 
 // A link or a typed URL to a hidden project shows its tab again.
@@ -355,7 +398,7 @@ function configureProjectTabs(el) {
   el.addEventListener('project-tabs-menu', /** @param {CustomEvent} event */ (event) => showTabMenu(event.detail));
 
   dashEvents.addEventListener('projects-history-updated', () => renderProjectTabs(el));
-  dashEvents.addEventListener('project-tab-summary-updated', () => renderProjectTabs(el));
+  if (!portalCycle) dashEvents.addEventListener('project-tab-summary-updated', () => renderProjectTabs(el));
   dashEvents.addEventListener('active-project-changed', () => renderProjectTabs(el));
   window.addEventListener('hashchange', () => {
     rememberCurrentWorkspaceRoute();
@@ -366,10 +409,18 @@ function configureProjectTabs(el) {
 
   // Tab state changes on the server (MAIN opened a tab, another window hid or pinned one) and board activity.
   let refreshHistory = debounce(fetchHistory, 150);
-  let refreshSummary = debounce(fetchSummary, SUMMARY_REFRESH_MS);
-  stateSync.on('projects', refreshHistory);
-  for (let key of ['workflowCards', 'workflowRuns']) stateSync.on(key, refreshSummary);
-  fetchSummary();
+  stateSync.on('projects', (projects, key, ops) => {
+    if (ops?.length && ops.every(op => op.path.endsWith('/tab/seenAt'))) return;
+    refreshHistory();
+  });
+  if (portalCycle) followCounts(el);
+  else {
+    let refreshSummary = debounce(fetchSummary, SUMMARY_REFRESH_MS);
+    for (let key of ['workflowCards', 'workflowRuns', 'workflowBoards', 'projects']) {
+      stateSync.on(key, refreshSummary);
+    }
+    fetchSummary();
+  }
   // The badges come from live updates: while they are disconnected the strip says its badges may be out of date.
   markStaleWhileDisconnected(el, () => tPortal('tabs.stale'));
 
