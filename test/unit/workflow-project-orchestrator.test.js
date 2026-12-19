@@ -192,6 +192,10 @@ describe('project orchestrator sessions', () => {
   it('hands a planned card to the execute stage, where an executor role runs the plan in its own session', async () => {
     readyCard('task', { files: ['src/node/x.js'] });
     await service.orchestrateWorkItem({ cardId: 'task', force: true });
+    let planningPrompt = pool.calls.at(-1).prompt;
+    assert.match(planningPrompt, /WORKFLOW_RESULT:.*before the final line/);
+    assert.match(planningPrompt, /last standalone line must be `NEXT_STAGE: execute`/);
+    assert.match(planningPrompt, /or `NEXT_STAGE: audit`/);
     let orchestratorChatId = pool.calls.at(-1).chat_id;
 
     await finish('task', 'Plan: change src/node/x.js and add a unit test.\nWORKFLOW_RESULT: completed\nNEXT_STAGE: execute');
@@ -383,6 +387,7 @@ describe('project orchestrator sessions', () => {
       ['example', 'Example:\n~~~\nNEXT_STAGE: execute\n~~~'],
       ['open-fence', 'Example:\n~~~\nNEXT_STAGE: audit'],
       ['qualified', 'NEXT_STAGE: execute only after approval'],
+      ['non-final', 'NEXT_STAGE: execute\nWORKFLOW_RESULT: completed'],
     ]) {
       readyCard(id);
       await service.orchestrateWorkItem({ cardId: id, force: true });

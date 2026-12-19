@@ -4363,7 +4363,9 @@ export function createWorkflowBoardService(opts = {}) {
       let entries = admissionOrder(board.id, listQueueEntries(board.id));
       let processed = 0;
       let lastHeartbeat = now();
-      for (let entry of entries) {
+      for (let queuedEntry of entries) {
+        let entry = stateGraph.get(`workflowQueueEntries/${queuedEntry.admissionId}`);
+        if (!entry) continue;
         if (processed >= budget) break;
         // Re-read board mode per card (AD-16): a mode flip mid-pass must take effect immediately.
         let liveBoard = ensureBoard(board.id);
@@ -7435,9 +7437,16 @@ export function createWorkflowBoardService(opts = {}) {
     let liveDecision = Boolean(state && !state.humanEscalated && (state.kind === 'needs_decision' || state.kind === 'needs_human'));
     let resolve = args.resolve === undefined ? liveDecision : Boolean(args.resolve);
 
+    let replyId = textOrNull(args.replyId ?? args.reply_id);
+    let replyHash = replyId
+      ? crypto.createHash('sha256').update(JSON.stringify([card.id, replyId])).digest('hex')
+      : null;
+    let commentId = replyId
+      ? `reply-comment-${replyHash}`
+      : nextId(makeId, 'comment');
     let comment = normalizeWorkflowComment(
       { ...args, cardId: card.id, kind: 'reply' },
-      { now: ts, id: nextId(makeId, 'comment'), author: principal.label, authorRole: principal.kind },
+      { now: ts, id: commentId, author: principal.label, authorRole: principal.kind },
     );
     if (!comment) return { ok: false, error: 'empty_reply' };
 
@@ -7448,13 +7457,26 @@ export function createWorkflowBoardService(opts = {}) {
     let returnDetail = [comment.optionId ? `Human chose: ${comment.optionId}` : null, comment.body]
       .filter(Boolean).join(' — ') || 'Human reply.';
     let eventId = `reply-${crypto.createHash('sha256').update(`${card.id}:${comment.id}`).digest('hex').slice(0, 24)}`;
+    if (replyId) {
+      let previous = Object.values(getCollection(stateGraph, 'workflowTransitions')).find(event =>
+        event.cardId === card.id && event.sideEffects?.some(effect =>
+          effect.type === 'comment' && effect.commentId === commentId));
+      if (previous) {
+        let resolved = previous.sideEffects.some(effect =>
+          effect.type === 'return' && effect.resolved);
+        return { ok: true, cardId: card.id, resolved, returnEventId: eventId, deduped: true };
+      }
+    }
     let returnEvent = normalizeWorkflowReturnEvent(
       { kind: resolve ? 'completed' : 'discovered', detail: returnDetail, payload: { optionId: comment.optionId, answer: comment.body, commentId: comment.id } },
       { now: ts, correlationId: card.id, raisedBy: principal.label, eventId, routed: true },
     );
     let metadata = card.metadata && typeof card.metadata === 'object' ? { ...card.metadata } : {};
     metadata.returns = coalesceReturnEvents(metadata.returns, returnEvent);
-    metadata.humanAnswer = { optionId: comment.optionId, answer: comment.body, at: ts, by: principal.label };
+    metadata.humanAnswer = {
+      optionId: comment.optionId, answer: comment.body, at: ts, by: principal.label,
+      commentId: comment.id,
+    };
     releaseOrchestratorBlock(metadata);
     // The person closes the decision: clear the live escalation episode (the routed return remains in the
     // inbox as the durable answer + wakes the orchestrator). The auto-rework budget resets with it.
@@ -7465,7 +7487,29 @@ export function createWorkflowBoardService(opts = {}) {
     let built = buildCommentOps(board, card, comment, principal, ts, metadata, [
       { type: 'return', status: 'queued', kind: returnEvent.kind, source: 'human', resolved: resolve },
     ]);
-    stateGraph.commit(built.ops, sourceForPrincipal(principal));
+    let entry = liveQueueEntryForCard(board.id, card.id);
+    let wakeDelay = entry && card.lifecycle === 'queued' && !entry.capacityWait
+      && state?.nextAttemptAt != null && entry.notBefore === state.nextAttemptAt
+      && !activeRunForCard(card.id)
+      && !stateGraph.get(`workflowAdmissions/${entry.admissionId}`)
+      && !stateGraph.get(`workflowLeases/${card.id}`)
+      && !stateGraph.get(`workflowAdmissionResolution/${card.id}`);
+    if (wakeDelay) {
+      // Fence the reply and delay change together. An admission in progress owns its own entry.
+      let epoch = readQueueEpoch(board.id);
+      let updated = stateGraph.commitCAS(`workflowQueueEpoch/${board.id}`, epoch, [
+        ...built.ops,
+        {
+          op: 'set',
+          path: `workflowQueueEntries/${entry.admissionId}`,
+          value: { ...entry, notBefore: null },
+        },
+      ], sourceForPrincipal(principal), { durable: true });
+      if (!updated.ok) return { ok: false, error: 'queue_contended' };
+    } else {
+      stateGraph.commit(built.ops, sourceForPrincipal(principal));
+    }
+    if (reconcileTick.active) reconcileTick.requestTick();
     return { ok: true, cardId: card.id, comment, resolved: resolve, returnEventId: returnEvent.eventId };
   }
 
@@ -9638,7 +9682,14 @@ export function createWorkflowBoardService(opts = {}) {
       '- Separate product findings from Agent Portal workflow/runtime issues.',
       '- Do not end with an introduction to a report; include the report itself.',
       proofMarkerContract,
-      '- End with `WORKFLOW_RESULT: completed`, `WORKFLOW_RESULT: blocked`, or `WORKFLOW_RESULT: needs_follow_up`.',
+      isOrchestrate
+        ? '- Put `WORKFLOW_RESULT:` after the report and before the final line on a handoff.'
+        : '- End with `WORKFLOW_RESULT: completed`, `WORKFLOW_RESULT: blocked`, '
+          + 'or `WORKFLOW_RESULT: needs_follow_up`.',
+      ...(isOrchestrate ? [
+        '- On a handoff, the last standalone line must be `NEXT_STAGE: execute`',
+        '  or `NEXT_STAGE: audit`. Omit the directive when holding or waiting.',
+      ] : []),
       ...(isOrchestrate ? [
         '- Continue useful independent work after delegating. When only waiting remains, name outstanding task IDs and the reason on a line WAIT_FOR: task-id, other-id | reason before WORKFLOW_RESULT: completed. Do not poll, repeat the work or name another stage while waiting.',
         '- Orchestrator-only terminal DECISIONS (never available to workers or auditors):',

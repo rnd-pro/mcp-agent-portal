@@ -4,6 +4,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 
 import { DEFAULT_WORKFLOW_BOARD_ID, checkPassed } from '../../src/iso/workflow-board.js';
 import { StateGraph } from '../../src/node/state-graph.js';
@@ -353,6 +354,121 @@ describe('workflow admission scheduler (WS-B1)', () => {
     assert.equal(drain.admitted.length, 0, 'card with future notBefore is not admitted (backoff honored)');
     assert.equal(service.getCard(card.id).lifecycle, 'queued');
     assert.ok(drain.skipped.some(s => s.admissionId === entry.admissionId && s.reason === 'not_before'));
+  });
+
+  async function queueEscalation(service) {
+    relaxBoardPreChecks(service);
+    service.updateWorkflowBoard({
+      patch: { automation: { recovery: 'auto' } }, actor: 'test', reason: 'Enable recovery.',
+    });
+    let board = service.ensureBoard();
+    let card = makeReadyCard(service);
+    let base = service.getCard(card.id);
+    sg.commit([{
+      op: 'set',
+      path: `workflowCards/${card.id}`,
+      value: {
+        ...base,
+        metadata: {
+          ...base.metadata,
+          escalation: { kind: 'needs_decision', detail: 'Choose a route.', attemptCount: 0 },
+        },
+      },
+    }], 'test:escalation');
+    await service.reconcileWorkflowEscalations({ boardId: board.id });
+    return { board, card };
+  }
+
+  it('wakes only the escalation delay after a reply and still honors a board hold', async () => {
+    let ledger = makeLedgerProxy();
+    let service = makeService(ledger.proxy);
+    let { board, card } = await queueEscalation(service);
+    let entry = service.listQueueEntries(board.id).find(item => item.cardId === card.id);
+    assert.ok(entry.notBefore > now);
+    service.updateWorkflowBoard({ patch: { mode: 'paused' }, actor: 'test', reason: 'Hold.' });
+    let answer = { cardId: card.id, body: 'Use route A.', resolve: true, replyId: 'answer-1' };
+    let commitCAS = sg.commitCAS.bind(sg);
+    sg.commitCAS = () => ({ ok: false, conflict: true });
+    try {
+      assert.equal(service.replyToCard(answer).error, 'queue_contended');
+      assert.equal(service.getCard(card.id).metadata.humanAnswer, undefined);
+    } finally {
+      sg.commitCAS = commitCAS;
+    }
+    let reply = service.replyToCard(answer);
+    let repeated = service.replyToCard(answer);
+    assert.equal(repeated.returnEventId, reply.returnEventId);
+    assert.equal(repeated.deduped, true);
+    let live = service.listQueueEntries(board.id).find(item => item.cardId === card.id);
+    assert.equal(live.admissionId, entry.admissionId);
+    assert.equal(live.notBefore, null);
+    await sg.flushChatWrites();
+    sg.flush();
+    sg = new StateGraph({
+      snapshotPath: path.join(tmpDir, 'state.json'),
+      walPath: path.join(tmpDir, 'state.wal'),
+      chatsDir: path.join(tmpDir, 'chats'),
+    });
+    sg.load();
+    service = makeService(ledger.proxy);
+    assert.equal(service.replyToCard(answer).deduped, true);
+    let held = await service.drainWorkflowQueue(board.id, {});
+    assert.ok(held.skipped.some(item => item.reason === 'board_mode_paused'));
+    service.updateWorkflowBoard({
+      patch: { mode: 'autonomous' }, actor: 'test', reason: 'Resume.',
+    });
+    await service.controlWorkItem({ cardId: card.id, action: 'pause', reason: 'Owner hold.' });
+    let paused = await service.drainWorkflowQueue(board.id, {});
+    assert.ok(paused.skipped.some(item => item.reason === 'paused'));
+    await service.resumeWorkItem({ cardId: card.id, reason: 'Owner hold.' });
+    let resumed = await service.drainWorkflowQueue(board.id, {});
+    assert.equal(service.getCard(card.id).lifecycle, 'running', JSON.stringify(resumed));
+    let calls = ledger.calls.length;
+    assert.equal(service.replyToCard(answer).deduped, true);
+    let later = service.replyToCard({ ...answer, replyId: 'answer-2', resolve: false });
+    assert.notEqual(later.returnEventId, reply.returnEventId);
+    let distinct = service.replyToCard({ cardId: card.id, body: 'Use route A.', resolve: false });
+    assert.notEqual(distinct.returnEventId, later.returnEventId);
+    await service.drainWorkflowQueue(board.id, {});
+    assert.equal(ledger.calls.length, calls);
+  });
+
+  it('automatically drains a reply-woken escalation through the scheduler', async () => {
+    let ledger = makeLedgerProxy();
+    let service = makeService(ledger.proxy);
+    let { board, card } = await queueEscalation(service);
+    let entry = service.listQueueEntries(board.id).find(item => item.cardId === card.id);
+    assert.ok(entry.notBefore > now);
+    service.reconcileTick.start();
+    try {
+      let result = service.replyToCard({ cardId: card.id, body: 'Use route A.', resolve: true });
+      assert.equal(result.ok, true);
+      let deadline = Date.now() + 5000;
+      while (service.getCard(card.id).lifecycle !== 'running' && Date.now() < deadline) {
+        await delay(25);
+      }
+      assert.equal(service.getCard(card.id).lifecycle, 'running',
+        JSON.stringify(service.getCard(card.id)));
+      assert.equal(ledger.slotCount(), 1);
+    } finally {
+      service.reconcileTick.stop();
+    }
+  });
+
+  it('preserves a provider retry deadline on reply', async () => {
+    let ledger = makeLedgerProxy();
+    let service = makeService(ledger.proxy);
+    let board = service.ensureBoard();
+    let card = makeReadyCard(service);
+    let deadline = now + 100_000;
+    let queued = service.enqueueWorkItem(board, service.getCard(card.id), { notBefore: deadline });
+    let reply = service.replyToCard({ cardId: card.id, body: 'Extra context.', resolve: false });
+    assert.equal(reply.ok, true);
+    let entry = service.listQueueEntries(board.id).find(item => item.cardId === card.id);
+    assert.equal(entry.admissionId, queued.entry.admissionId);
+    assert.equal(entry.notBefore, deadline);
+    let drain = await service.drainWorkflowQueue(board.id, {});
+    assert.ok(drain.skipped.some(item => item.reason === 'not_before'));
   });
 
   it('AU20: an intake card carrying stale execution recovery flags is cleaned and flows, not frozen', async () => {

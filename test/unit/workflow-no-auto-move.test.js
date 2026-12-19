@@ -74,6 +74,10 @@ describe('workflow board: no automatic card move', () => {
     assert.deepEqual(stages(), ['orchestrate', 'execute', 'orchestrate']);
     assert.match(harness.pool.calls.at(-1).prompt, /the card stays in column "in-progress"/);
     assert.match(harness.pool.calls.at(-1).prompt, /NEXT_STAGE: audit/);
+    let prompt = harness.pool.calls.at(-1).prompt;
+    assert.match(prompt, /WORKFLOW_RESULT:.*before the final line/);
+    assert.match(prompt, /last standalone line must be `NEXT_STAGE: execute`/);
+    assert.match(prompt, /or `NEXT_STAGE: audit`/);
   });
 
   it('starts the audit only after the orchestrator moved the card, and leaves the verdict where it is', async () => {

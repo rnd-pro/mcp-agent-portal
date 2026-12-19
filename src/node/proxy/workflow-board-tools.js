@@ -503,6 +503,7 @@ export const WORKFLOW_BOARD_TOOLS = [
         title: { type: 'string', description: 'Work-item title for create_item.' },
         body: { type: 'string', description: 'Optional work-item body for create_item, reply text for action=reply, or the owner answer for action=answer_owner.' },
         optionId: { type: 'string', description: 'Optional selected decision option for action=reply.' },
+        replyId: { type: 'string', description: 'Stable delivery ID for retrying the same reply.' },
         resolve: { type: 'boolean', description: 'For action=reply, clear the live decision/escalation episode. Defaults to true when one is live.' },
         childItems: {
           type: 'array',

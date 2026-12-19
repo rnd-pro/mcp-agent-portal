@@ -262,6 +262,8 @@ describe('workflow board: resource waiting is not failure (F2)', () => {
     assert.equal(service.getCard(cooling.id).lifecycle, 'queued');
     assert.deepEqual(runsOf(cooling.id), []);
     assert.equal(waitingOf(cooling.id).dueAt, COOLDOWN_UNTIL);
+    service.replyToCard({ cardId: cooling.id, body: 'Additional context.', resolve: false });
+    assert.equal(entryOf(cooling.id).notBefore, COOLDOWN_UNTIL);
 
     pool.answer = null;
     let callsBefore = pool.calls.length;

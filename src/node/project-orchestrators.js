@@ -255,7 +255,10 @@ export function orchestratorTurnBlock(record, routes = []) {
     '- Plan and delegate; do not execute. File edits and non-read-only commands are refused in this stage, for native sub-agents too.',
     '- Either decompose into child cards with `workflow_board` action `decompose` (owners, acceptance criteria, file scopes), or answer with a plan that the execute stage carries out: the steps, the files, the checks, and the executor role it needs.',
     '- Keep discovery small: read what the plan needs; native sub-agents run on the routine model under a concurrency limit.',
-    '- You name the next stage; the board moves nothing on its own. End the full plan with a line `NEXT_STAGE: execute` to start its execution: the executor reads that same answer. End with `NEXT_STAGE: audit` to request a new audit. Without such a line the card stays where it is, and `WORKFLOW_RESULT: needs_follow_up` holds it.',
+    '- You name the next stage; the board moves nothing on its own. The executor reads your plan.',
+    '- Request execution with `NEXT_STAGE: execute` or a new audit with `NEXT_STAGE: audit`.',
+    '- Without a stage directive the card stays where it is. '
+      + 'Use `WORKFLOW_RESULT: needs_follow_up` to hold it.',
     ...(routes.length ? [
       '- For a justified execute model change, use workflow_board update_item on this card with patch.metadata.modelChoice.execute = {provider, model, reasoningEffort, reason}. Pick one exact route below and give a short reason. Leave unchanged when the default is sufficient.',
       JSON.stringify(routes),
