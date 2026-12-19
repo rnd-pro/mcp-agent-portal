@@ -97,6 +97,74 @@ describe('project-scoped Project Graph calls', () => {
     await fs.rm(projectDir, { recursive: true, force: true });
   });
 
+  it('rechecks tree scope and identity before a conditional reply, including after the child returns', async t => {
+    let { createOperationRoutes } = await import('../../src/node/server/routes/operation-routes.js');
+    let original = process.env.PORTAL_UI_CYCLE;
+    let base = await fs.mkdtemp(path.join(os.tmpdir(), 'portal-tree-scope-'));
+    t.after(async () => {
+      if (original === undefined) delete process.env.PORTAL_UI_CYCLE;
+      else process.env.PORTAL_UI_CYCLE = original;
+      await fs.rm(base, { recursive: true, force: true });
+    });
+    process.env.PORTAL_UI_CYCLE = '1';
+    let a = path.join(base, 'a');
+    let b = path.join(base, 'b');
+    await fs.mkdir(a);
+    await fs.mkdir(b);
+    let session = 'first';
+    let registry = [{ id: 'a', path: a }, { id: 'b', path: b }];
+    let stateGraph = { getProjectHistory: () => registry, getSettings: () => ({}) };
+    let tree = { s: { files: 1 }, L: { A: 'App' } };
+    let calls = 0;
+    let onRead = () => {};
+    let routes = createOperationRoutes({
+      projectRoot: base,
+      stateGraph,
+      networkAuth: { identityFor: () => session },
+      proxyManager: {
+        async requestFromChild() {
+          calls++;
+          onRead();
+          return { content: [{ text: JSON.stringify(tree) }] };
+        },
+      },
+    });
+    let request = async (treeRevision = '', root = a) => {
+      let res = makeRes();
+      await routes['POST /api/mcp-call'](makeReq('POST', '/api/mcp-call', {
+        serverName: 'project-graph',
+        method: 'tools/call',
+        params: { name: 'get_skeleton', arguments: { path: root, projectId: 'a' } },
+        treeRevision,
+      }), res);
+      return res;
+    };
+
+    let { treeRevision } = (await request()).json();
+    assert.ok(treeRevision);
+    assert.deepEqual((await request(treeRevision)).json(), { treeRevision, unchanged: true });
+    assert.equal(calls, 2);
+    assert.equal((await request(treeRevision, b)).status, 403);
+    assert.equal(calls, 2);
+    tree.L.A = 'Updated';
+    let changed = (await request(treeRevision)).json();
+    assert.notEqual(changed.treeRevision, treeRevision);
+    assert.deepEqual(JSON.parse(changed.content[0].text), tree);
+    session = 'second';
+    let second = (await request(changed.treeRevision)).json();
+    assert.ok(second.content);
+    assert.notEqual(second.treeRevision, changed.treeRevision);
+    onRead = () => { registry[0].path = b; };
+    assert.equal((await request(second.treeRevision)).status, 403);
+    registry[0].path = a;
+    onRead = () => { session = null; };
+    let refused = await request(second.treeRevision);
+    assert.equal(refused.status, 403);
+    assert.equal(refused.json().content, undefined);
+    assert.equal((await request(second.treeRevision)).status, 403);
+    assert.equal(calls, 6);
+  });
+
   it('project graph metadata serves the registered project named by projectId and refuses other folders', async () => {
     let { createRoutes } = await import('../../src/node/server/api-routes.js');
     let portalRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'portal-graph-root-'));

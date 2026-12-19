@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { describe, it } from 'node:test';
 import { applyProjectAccent } from '../../web/common/project-accent.js';
+import { createProjectTreeReader } from '../../web/services/project-tree.js';
 
 const ROOT = path.resolve(new URL('../..', import.meta.url).pathname);
 
@@ -11,6 +12,46 @@ function readSource(file) {
 }
 
 describe('project scoped frontend data loading', () => {
+  it('discards late tree replies and never reuses a denied or closed project', async t => {
+    let roots = new Map([['a', '/a'], ['b', '/b']]);
+    let cleared = [];
+    let reader = createProjectTreeReader(id => roots.get(id), id => cleared.push(id));
+    let requests = [];
+    let answer = version => Response.json({
+      treeRevision: version,
+      content: [{ text: JSON.stringify({ s: { files: 1 }, L: { A: version } }) }],
+    });
+    let pending = Promise.withResolvers();
+    let next = () => pending.promise;
+    t.mock.method(globalThis, 'fetch', async (_url, options) => {
+      requests.push(JSON.parse(options.body).treeRevision);
+      return next();
+    });
+    let first = reader.read('a', '/a');
+    next = () => answer('b');
+    await reader.read('b', '/b');
+    next = () => answer('new');
+    let [tree, duplicate] = await Promise.all([reader.read('a', '/a'), reader.read('a', '/a')]);
+    assert.equal(tree, duplicate);
+    pending.resolve(answer('late'));
+    await assert.rejects(first, { name: 'AbortError' });
+    next = () => Response.json({ treeRevision: 'new', unchanged: true });
+    assert.equal(await reader.read('a', '/a'), tree);
+    assert.deepEqual(requests, ['', '', '', 'new']);
+    next = () => Response.json({ error: 'Access expired' }, { status: 403 });
+    await assert.rejects(reader.read('a', '/a'), { status: 403 });
+    assert.deepEqual(cleared, [undefined]);
+    next = () => answer('b');
+    await reader.read('b', '/b');
+    assert.equal(requests.at(-1), '');
+    roots.delete('b');
+    reader.reconcile();
+    assert.equal(cleared.at(-1), 'b');
+    roots.set('b', '/elsewhere');
+    await reader.read('b', '/elsewhere');
+    assert.equal(requests.at(-1), '');
+  });
+
   it('passes active project id through skeleton and file API calls', () => {
     let app = readSource('web/app.js');
     let router = readSource('web/workspace-router.js');
@@ -19,15 +60,14 @@ describe('project scoped frontend data loading', () => {
     assert.match(source, /function getProjectScopedPathArgs\(params = \{\}\)/);
     assert.match(source, /let projectId = getApiProjectId\(params\);/);
     assert.match(source, /path: resolveProjectPath\(params\.path, projectId\)/);
-    assert.match(source, /"\/api\/skeleton": \{ name: "get_skeleton", args: p => getProjectScopedPathArgs\(p\) \}/);
-    assert.match(source, /"\/api\/file": \{ name: "compact", args: p => \(\{ action: "compact_file", \.\.\.getProjectScopedPathArgs\(p\), beautify: true \}\) \}/);
-    assert.match(source, /"\/api\/docs": \{ name: "docs", args: p => \(\{ action: "get", path: resolveProjectPath\('\.', getApiProjectId\(p\)\) \|\| '\.', file: p\.file \|\| p\.path, projectId: getApiProjectId\(p\) \}\) \}/);
+    assert.match(source, /'\/api\/skeleton': \{ name: 'get_skeleton', args: p => getProjectScopedPathArgs\(p\) \}/);
+    assert.match(source, /'\/api\/file': \{ name: 'compact', args: p => \(\{ action: 'compact_file', \.\.\.getProjectScopedPathArgs\(p\), beautify: true \}\) \}/);
+    assert.match(source, /'\/api\/docs': \{ name: 'docs', args: p => \(\{ action: 'get', path: resolveProjectPath\('\.', getApiProjectId\(p\)\) \|\| '\.', file: p\.file \|\| p\.path, projectId: getApiProjectId\(p\) \}\) \}/);
     assert.match(router, /api\('\/api\/skeleton', \{ projectId \}, \{ signal: controller\.signal \}\)/);
     assert.match(router, /if \(skeletonController !== controller \|\| _currentProjectId !== projectId\) return;/);
-    assert.match(router, /\(state\.skeleton && skeletonMatchesProject\(state\.skeleton, projectId\)\)\n    \|\| _skeletonRequestProjectId === projectId;\n  if \(projectId === _currentProjectId && skeletonLoadedOrPending\)/);
+    assert.match(router, /state\.skeletonProjectId === projectId && skeletonMatchesProject\(state\.skeleton, projectId\)/);
     assert.match(source, /function skeletonMatchesProject\(skeleton, projectId\)/);
     assert.match(source, /function getActiveRouteProjectId\(\)/);
-    assert.match(app, /skeleton && skeletonMatchesProject\(skeleton, getActiveRouteProjectId\(\)\)/);
     assert.match(source, /requiresPublicSource = String\(project\?\.path \|\| ''\)\.includes\('\/workspace\/public-projects\/'\)/);
     assert.match(source, /location\.pathname\.includes\('\/demos\/agent-portal-vr\/'\) && Boolean\(projectId\)/);
     assert.match(source, /if \(!sourceProjectId\) return !requiresPublicSource;/);
@@ -45,7 +85,7 @@ describe('project scoped frontend data loading', () => {
 
     assert.match(codeViewerSource, /_fileRequests = createLatest\(\);/);
     assert.match(codeViewerSource, /let projectId = event\.detail\.projectId \|\| getActiveRouteProjectId\(\);\s+if \(!panelShowsProject\(this, projectId\)\) return;\s+this\._openLocation\(event\.detail\.path, projectId, event\.detail\.line, event\.detail\.symbol,/);
-    assert.match(codeViewerSource, /api\("\/api\/file", \{ path, projectId \}, \{ signal \}\)/);
+    assert.match(codeViewerSource, /api\('\/api\/file', \{ path, projectId \}, \{ signal \}\)/);
     assert.match(codeViewerSource, /loadInto\(this\.ref\.region, this\._fileRequests, fileScope\(projectId, path\)/);
     assert.match(codeViewerSource, /resolveProjectPath\(path, projectId\)/);
 

@@ -113,6 +113,7 @@ export class CodeViewer extends Symbiote {
   _teardown = new AbortController();
   /** @type {{ path: string, projectId: string | null, text: string } | null} the file the viewer shows */
   _shown = null;
+  _directory = null;
   _navigator = new CodeNavigator({
     viewer: () => this._getSourceViewer(),
     list: () => this.ref.navList,
@@ -126,8 +127,8 @@ export class CodeViewer extends Symbiote {
       attachSourceEngine(viewer);
     }
     this._initNavigation();
-    this.addEventListener("source-viewer-show-graph", (event) => {
-      const path = event.detail?.path;
+    this.addEventListener('source-viewer-show-graph', (event) => {
+      let path = event.detail?.path;
       if (path) {
         let route = getRoute();
         let params = { ...parseQuery(route.query || ''), focus: path };
@@ -141,15 +142,31 @@ export class CodeViewer extends Symbiote {
     });
 
     let { signal } = this._teardown;
+    let clearTree = /** @param {CustomEvent} event */ (event) => {
+      let { projectId } = event.detail;
+      if (projectId !== undefined && !panelShowsProject(this, projectId)) return;
+      this.ref.navList?.close();
+      if (!this._directory) return;
+      this._fileRequests.dispose();
+      this._fileRequests = createLatest();
+      viewer?.showEmpty(tPortal('text.loadingFiles'));
+    };
+    events.addEventListener('skeleton-pending', clearTree, { signal });
+    events.addEventListener('skeleton-cleared', clearTree, { signal });
+    events.addEventListener('skeleton-loaded', () => {
+      if (this._directory && this._directory.projectId === state.skeletonProjectId) {
+        this._loadFile(this._directory.path, this._directory.projectId);
+      }
+    }, { signal });
     // A viewer opens files of its own workspace's project only; other workspaces keep their own file.
-    events.addEventListener("file-selected", /** @param {CustomEvent} event */ (event) => {
+    events.addEventListener('file-selected', /** @param {CustomEvent} event */ (event) => {
       let projectId = event.detail.projectId || getActiveRouteProjectId();
       if (!panelShowsProject(this, projectId)) return;
       this._openLocation(event.detail.path, projectId, event.detail.line, event.detail.symbol, event.detail.source === 'code-navigation');
     }, { signal });
-    events.addEventListener("follow-focus-changed", /** @param {CustomEvent} event */ (event) => {
-      const detail = event.detail;
-      if (detail.type !== "file" || !detail.target) return;
+    events.addEventListener('follow-focus-changed', /** @param {CustomEvent} event */ (event) => {
+      let detail = event.detail;
+      if (detail.type !== 'file' || !detail.target) return;
       let projectId = getActiveRouteProjectId();
       if (!panelShowsProject(this, projectId)) return;
       this._openLocation(detail.target, projectId, detail.meta?.startLine);
@@ -241,27 +258,29 @@ export class CodeViewer extends Symbiote {
   }
 
   async _loadFile(path, projectId = getActiveRouteProjectId(), line = null, focus = false) {
-    const viewer = this._getSourceViewer();
+    let viewer = this._getSourceViewer();
     if (!viewer) return;
 
     this._lastLoad = { path, projectId };
     this._shown = null;
-    const lang = getSourceLanguage(path);
+    let lang = getSourceLanguage(path);
 
-    const directoryIndex = directoryIndexFromSkeleton(state.skeleton);
+    this._directory = null;
+    let directoryIndex = directoryIndexFromSkeleton(state.skeleton);
     if (isDirectoryLikePath(path, directoryIndex)) {
+      this._directory = { path, projectId };
       this._showWithoutRequest(path, projectId, () => {
         viewer.showDirectory(path, buildDirectoryInfo(path, directoryInfoFromSkeleton(path, state.skeleton)));
       });
       return;
     }
 
-    if (lang === "image") {
+    if (lang === 'image') {
       this._showWithoutRequest(path, projectId, () => viewer.showImage(path));
       return;
     }
 
-    if (lang === "binary") {
+    if (lang === 'binary') {
       this._showWithoutRequest(path, projectId, () => viewer.showBinary(path));
       return;
     }
@@ -269,8 +288,8 @@ export class CodeViewer extends Symbiote {
     // Another file clears the viewer and shows the placeholder; the same file reloads under its current text.
     this.ref.region.setAttribute('failed-text', tPortal('explorer.fileFailed', { path }));
     await loadInto(this.ref.region, this._fileRequests, fileScope(projectId, path), ({ signal }) => Promise.all([
-      api("/api/file", { path, projectId }, { signal }),
-      api("/api/raw-file", { path, projectId }, { signal }).catch(() => null),
+      api('/api/file', { path, projectId }, { signal }),
+      api('/api/raw-file', { path, projectId }, { signal }).catch(() => null),
     ]), {
       clear: () => viewer.showEmpty(path),
       apply: ([file, rawFile]) => {

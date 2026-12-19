@@ -216,6 +216,8 @@ In an isolated test or review profile, adapter imports and reads of `/api/adapte
 
 In an isolated test or review profile, `PORTAL_UI_CYCLE=1` switches live dashboard reads to one authenticated `/portal/mux` WebSocket per window. Board changes and project counts arrive together. Commands use HTTP with request IDs. Older chat pages and tool details load on demand. The public demo does not open this socket.
 
+With that switch enabled, each window can keep the file trees of up to four open projects in memory. A return still requests the tree through Project Graph over HTTP. Portal checks access and compares the complete result with the window’s revision. An exact match needs only a confirmation. Quick Open, the file list and the graph wait for validation before showing retained data. Closing a project, losing access or changing its root clears its copy. With the switch off, the browser requests complete trees.
+
 After a lost response the chat checks the original request ID. A direct adapter lookup reads the recorded outcome without launching the adapter, even when it has gone offline. If the outcome is unknown, check the chat before sending again. After switching off the journal, reload open windows before issuing new commands.
 
 Unsent text and attachments stay in memory for each chat in its current panel. Reloading or closing the panel clears them. Scroll positions belong to the window. A reload can fetch older pages to restore the visible message. Layouts are shared and a new window waits for saved settings before writing its initial layout. Expired quota readings appear as unknown until the next report.

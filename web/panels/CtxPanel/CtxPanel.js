@@ -65,6 +65,19 @@ export class CtxPanel extends Symbiote {
     }, { signal: this._teardown.signal });
     this._renderContentEmpty(tPortal('text.selectFileDocumentation'));
 
+    let { signal } = this._teardown;
+    let clearOutline = /** @param {CustomEvent} event */ (event) => {
+      let { projectId } = event.detail;
+      if (projectId === undefined || panelShowsProject(this, projectId)) this._clearOutline();
+    };
+    events.addEventListener('skeleton-pending', clearOutline, { signal });
+    events.addEventListener('skeleton-cleared', clearOutline, { signal });
+    events.addEventListener('skeleton-loaded', () => {
+      if (this._shownDoc && this._shownDoc.projectId === state.skeletonProjectId && getSourceLanguage(this._shownDoc.file) !== 'md') {
+        this._loadOutline(this._shownDoc.file);
+      }
+    }, { signal });
+
     events.addEventListener('file-selected', /** @param {CustomEvent} event */ (event) => {
       this._handleFileSelected(event.detail);
     }, { signal: this._teardown.signal });

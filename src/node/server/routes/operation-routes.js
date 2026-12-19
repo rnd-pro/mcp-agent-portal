@@ -10,6 +10,7 @@ import { lintFile } from '../lint-service.js';
 import { findInRegistry } from '../marketplace-registry.js';
 import { resolveProjectDir } from '../../git-working-changes.js';
 import { resolveProjectScopedToolParams } from '../../project-graph/project-scoped-args.js';
+import { readProjectTree } from '../../project-graph/conditional-tree.js';
 import { readScanSettings } from '../../workspace-lifecycle/settings.js';
 import { getStateGraph } from '../../state-graph.js';
 import { json, parseBody } from './http.js';
@@ -74,8 +75,9 @@ export function createOperationRoutes(ctx) {
 
     'POST /api/mcp-call': async (req, res) => {
       try {
-        let { serverName, method, params } = await parseBody(req);
-        let refusal = await browserMcpCallRefusal({ serverName, method, params }, portalContainmentContext(ctx));
+        let { serverName, method, params, treeRevision } = await parseBody(req);
+        let context = portalContainmentContext(ctx);
+        let refusal = await browserMcpCallRefusal({ serverName, method, params }, context);
         if (refusal) {
           console.error(`[mcp-call] refused: ${refusal}`);
           json(res, { error: refusal, refused: true }, 403);
@@ -86,8 +88,18 @@ export function createOperationRoutes(ctx) {
           res.end('Missing serverName or method');
           return;
         }
-        let callParams = serverName === 'project-graph' && method === 'tools/call'
-          ? resolveProjectScopedToolParams(params || {}, projectDirFor, readScanSettings(getStateGraph()))
+        let projectTool = serverName === 'project-graph' && method === 'tools/call';
+        if (projectTool && params?.name === 'get_skeleton' && typeof treeRevision === 'string' && portalCycleEnabled()) {
+          let result = await readProjectTree(context, () => ctx.networkAuth?.identityFor(req) ?? null,
+            params.arguments, treeRevision, root => proxyManager.requestFromChild(serverName, method, {
+              name: params.name,
+              arguments: { ...params.arguments, path: root },
+            }));
+          if (!result) return json(res, { error: 'Project access changed', refused: true }, 403);
+          return json(res, result);
+        }
+        let callParams = projectTool
+          ? resolveProjectScopedToolParams(params || {}, projectDirFor, readScanSettings(context.stateGraph))
           : params || {};
         let result = await proxyManager.requestFromChild(serverName, method, callParams);
         json(res, result);

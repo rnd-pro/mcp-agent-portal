@@ -2,7 +2,9 @@
 // entry, so no panel module depends on app.js.
 import { mcpCall } from './common/mcp-call.js';
 import { getJson } from './common/http.js';
-import { state as dashState } from './dashboard-state.js';
+import { state as dashState, events as dashEvents } from './dashboard-state.js';
+import { portalCycle } from './services/portal-client.js';
+import { createProjectTreeReader } from './services/project-tree.js';
 
 export const state = {
   skeleton: null,
@@ -25,6 +27,36 @@ function getProjectRoot(projectId = dashState.activeProjectId) {
     ? (dashState.projectHistory || []).find(p => p.id === projectId)
     : null;
   return proj?.path || null;
+}
+
+let trees = createProjectTreeReader(
+  id => dashState.openProjectIds.includes(id) ? getProjectRoot(id) : null,
+  projectId => {
+    if (projectId === undefined || state.skeletonProjectId === projectId) {
+      state.skeleton = null;
+      state.skeletonProjectId = undefined;
+    }
+    emit('skeleton-cleared', { projectId });
+  },
+);
+
+if (portalCycle) dashEvents.addEventListener('projects-history-updated', trees.reconcile);
+
+/**
+ * Keep the previous tab's data private until the current window receives its own reply.
+ * @param {string | null} projectId
+ * @returns {void}
+ */
+export function beginProjectTree(projectId) {
+  trees.cancel();
+  state.skeleton = null;
+  state.skeletonProjectId = projectId;
+  if (portalCycle) emit('skeleton-pending', { projectId });
+}
+
+/** @returns {void} */
+export function clearProjectTrees() {
+  trees.forget();
 }
 
 function getApiProjectId(params = {}) {
@@ -86,31 +118,35 @@ export function whenProjectRegistrySettled() {
  * @param {{ signal?: AbortSignal, timeoutMs?: number }} [options]
  */
 export async function api(endpoint, params = {}, options = {}) {
-  const urlParams = new URLSearchParams(window.location.search);
-  const serverName = urlParams.get('server') || "project-graph";
+  let urlParams = new URLSearchParams(window.location.search);
+  let serverName = urlParams.get('server') || 'project-graph';
   let requestProjectId = getApiProjectId(params);
   if (requestProjectId && !getProjectRoot(requestProjectId)) await whenProjectRegistrySettled();
   let projectRoot = resolveProjectPath('.', requestProjectId);
+  if (portalCycle && endpoint === '/api/skeleton' && serverName === 'project-graph' && requestProjectId && !params.path) {
+    if (requestProjectId !== getActiveRouteProjectId()) throw new DOMException('Project changed', 'AbortError');
+    return trees.read(requestProjectId, projectRoot, options.signal);
+  }
 
-  const map = {
-    "/api/skeleton": { name: "get_skeleton", args: p => getProjectScopedPathArgs(p) },
-    "/api/file": { name: "compact", args: p => ({ action: "compact_file", ...getProjectScopedPathArgs(p), beautify: true }) },
-    "/api/compact-file": { name: "compact", args: p => ({ action: "compact_file", ...getProjectScopedPathArgs(p), beautify: false }) },
-    "/api/expand-file": { name: "compact", args: p => ({ action: "expand_file", ...getProjectScopedPathArgs(p), beautify: true }) },
-    "/api/raw-file": { name: "compact", args: p => ({ action: "compact_file", ...getProjectScopedPathArgs(p), beautify: false }) },
-    "/api/analysis": { name: "analyze", args: p => ({ action: "full_analysis", ...getProjectScopedPathArgs(p) }) },
-    "/api/analysis-summary": { name: "analyze", args: p => ({ action: "analysis_summary", ...getProjectScopedPathArgs(p) }) },
-    "/api/deps": { name: "navigate", args: p => ({ action: "deps", symbol: p.symbol, path: projectRoot }) },
-    "/api/usages": { name: "navigate", args: p => ({ action: "usages", symbol: p.symbol, path: projectRoot }) },
-    "/api/expand": { name: "navigate", args: p => ({ action: "expand", symbol: p.symbol, path: projectRoot }) },
-    "/api/chain": { name: "navigate", args: p => ({ action: "call_chain", from: p.from, to: p.to, path: projectRoot }) },
-    "/api/docs": { name: "docs", args: p => ({ action: "get", path: resolveProjectPath('.', getApiProjectId(p)) || '.', file: p.file || p.path, projectId: getApiProjectId(p) }) }
+  let map = {
+    '/api/skeleton': { name: 'get_skeleton', args: p => getProjectScopedPathArgs(p) },
+    '/api/file': { name: 'compact', args: p => ({ action: 'compact_file', ...getProjectScopedPathArgs(p), beautify: true }) },
+    '/api/compact-file': { name: 'compact', args: p => ({ action: 'compact_file', ...getProjectScopedPathArgs(p), beautify: false }) },
+    '/api/expand-file': { name: 'compact', args: p => ({ action: 'expand_file', ...getProjectScopedPathArgs(p), beautify: true }) },
+    '/api/raw-file': { name: 'compact', args: p => ({ action: 'compact_file', ...getProjectScopedPathArgs(p), beautify: false }) },
+    '/api/analysis': { name: 'analyze', args: p => ({ action: 'full_analysis', ...getProjectScopedPathArgs(p) }) },
+    '/api/analysis-summary': { name: 'analyze', args: p => ({ action: 'analysis_summary', ...getProjectScopedPathArgs(p) }) },
+    '/api/deps': { name: 'navigate', args: p => ({ action: 'deps', symbol: p.symbol, path: projectRoot }) },
+    '/api/usages': { name: 'navigate', args: p => ({ action: 'usages', symbol: p.symbol, path: projectRoot }) },
+    '/api/expand': { name: 'navigate', args: p => ({ action: 'expand', symbol: p.symbol, path: projectRoot }) },
+    '/api/chain': { name: 'navigate', args: p => ({ action: 'call_chain', from: p.from, to: p.to, path: projectRoot }) },
+    '/api/docs': { name: 'docs', args: p => ({ action: 'get', path: resolveProjectPath('.', getApiProjectId(p)) || '.', file: p.file || p.path, projectId: getApiProjectId(p) }) }
   };
 
-  const tool = map[endpoint];
+  let tool = map[endpoint];
   if (tool) return mcpCall(serverName, tool.name, tool.args(params), options);
 
   params.server = serverName;
-  const qs = new URLSearchParams(params).toString();
+  let qs = new URLSearchParams(params).toString();
   return getJson(`${endpoint}${qs ? '?' + qs : ''}`, options);
 }

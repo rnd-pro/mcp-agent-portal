@@ -5,11 +5,12 @@ import { tPortal } from './common/localization.js';
 import { frameOrTimeout } from './common/frame.js';
 import { isAbortError } from './common/http.js';
 import { portalCycle } from './services/portal-client.js';
+import { stateSync } from './state-sync.js';
 import { persistUiValue } from './common/ui-state.js';
 import { isGlobalSection } from './router-registry.js';
 import { GLOBAL_WORKSPACE_ICON } from './components/ProjectTabs/global-workspace.js';
 import { state as dashState, emit as dashEmit } from './dashboard-state.js';
-import { api, emit, skeletonMatchesProject, state } from './explorer-context.js';
+import { api, beginProjectTree, clearProjectTrees, emit, skeletonMatchesProject, state } from './explorer-context.js';
 
 /** @typedef {import('./components/PgWorkspace/PgWorkspace.js').PgWorkspace} PgWorkspace */
 
@@ -81,7 +82,7 @@ export function markSelectionRestored() {
  * Called when ?project= param changes in URL.
  */
 function handleProjectSwitch(projectId) {
-  let skeletonLoadedOrPending = (state.skeleton && skeletonMatchesProject(state.skeleton, projectId))
+  let skeletonLoadedOrPending = (state.skeleton && state.skeletonProjectId === projectId && skeletonMatchesProject(state.skeleton, projectId))
     || _skeletonRequestProjectId === projectId;
   if (projectId === _currentProjectId && skeletonLoadedOrPending) {
     activateWorkspace(projectId);
@@ -125,15 +126,16 @@ function handleProjectSwitch(projectId) {
     }
   }
 
+  loadProjectTree(projectId);
   dashEmit('active-project-changed', { id: projectId });
   activateWorkspace(projectId);
+  updateTopbarPath();
+}
 
-  // Re-fetch skeleton for the new project context
-  // This triggers file-tree and dep-graph to re-render with correct data
-  state.skeleton = null;
-  state.skeletonProjectId = projectId || null;
-  _skeletonRequestProjectId = projectId;
+function loadProjectTree(projectId) {
   skeletonController?.abort();
+  beginProjectTree(projectId);
+  _skeletonRequestProjectId = projectId;
   let controller = new AbortController();
   skeletonController = controller;
   api('/api/skeleton', { projectId }, { signal: controller.signal }).then(sk => {
@@ -153,8 +155,6 @@ function handleProjectSwitch(projectId) {
       _skeletonRequestProjectId = undefined;
     }
   });
-
-  updateTopbarPath();
 }
 
 // The Global context reads All projects; a project tab shows its path.
@@ -228,6 +228,19 @@ export function routeInitialHash() {
  * @param {() => void} restoreRoute opens the saved or default route when none was requested; its hashchange is routed
  */
 export function followRoutes(restoreRoute) {
+  if (portalCycle) {
+    let disconnected = false;
+    stateSync.onStatus(status => {
+      if (status === 'closed') {
+        disconnected = true;
+        skeletonController?.abort();
+        clearProjectTrees();
+      } else if (status === 'open' && disconnected) {
+        disconnected = false;
+        if (_currentProjectId !== undefined) loadProjectTree(_currentProjectId);
+      }
+    });
+  }
   window.addEventListener('hashchange', handleRoute);
   restoreRoute();
   if (location.hash !== routedHash) handleRoute();

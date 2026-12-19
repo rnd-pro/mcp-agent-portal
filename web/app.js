@@ -15,7 +15,7 @@ import "./components/LiveStatus/LiveStatus.js";
 import { ensureNotificationWidget, installBoardNotifier } from "./common/board-notifier.js";
 import { installGoogleAuthNotice } from "./common/google-auth-notice.js";
 import { frameOrTimeout } from "./common/frame.js";
-import { emit, events, getActiveRouteProjectId, settleProjectRegistry, skeletonMatchesProject, state } from "./explorer-context.js";
+import { emit, events, settleProjectRegistry } from './explorer-context.js';
 import { followRoutes, markSelectionRestored, refreshActiveWorkspace, routeInitialHash, updateTopbarPath } from "./workspace-router.js";
 import "./panels/FileTree/FileTree.js";
 import "./panels/CodeViewer/CodeViewer.js";
@@ -348,12 +348,6 @@ async function u() {
         navigate(defaultSection, '', params);
       }
     });
-  });
-
-  // A skeleton loaded by a panel for the route project becomes the shared one.
-  events.addEventListener("skeleton-loaded", /** @param {CustomEvent} event */ (event) => {
-    let skeleton = event.detail;
-    if (skeleton && skeletonMatchesProject(skeleton, getActiveRouteProjectId())) state.skeleton = skeleton;
   });
 }
 
