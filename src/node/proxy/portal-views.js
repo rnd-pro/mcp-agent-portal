@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { validView, viewOperations } from '../../iso/portal-view.js';
 
@@ -14,6 +14,8 @@ const RETAIN_MS = 15000;
  */
 export function createViewPublisher({ graph, proxy, sources }) {
   let views = new Map();
+  // A validator is useful across explicit cancel/open, never across publisher lifetimes.
+  let signingKey = randomBytes(32);
 
   function open(identity, params, resume, deliver, error) {
     if (!Object.hasOwn(sources, params.view)) throw new Error('Unknown view');
@@ -34,6 +36,7 @@ export function createViewPublisher({ graph, proxy, sources }) {
       let bytes = 0;
       let data;
       let cursor = 0;
+      let validator;
 
       function drop() {
         if (views.get(scope) !== view) return;
@@ -49,7 +52,12 @@ export function createViewPublisher({ graph, proxy, sources }) {
       }
 
       function baseline() {
-        return { kind: 'snapshot', epoch, cursor, data };
+        let frame = { kind: 'snapshot', epoch, cursor, data };
+        if (params.view === 'workspace' && params.board) {
+          validator ??= createHmac('sha256', signingKey).update(scope).update(JSON.stringify(data)).digest('base64url');
+          return { ...frame, validator };
+        }
+        return frame;
       }
 
       function publish(value) {
@@ -62,6 +70,7 @@ export function createViewPublisher({ graph, proxy, sources }) {
           if (ops && !ops.length) return;
           let base = cursor;
           data = next;
+          validator = undefined;
           cursor += 1;
           let payload = ops ? { kind: 'delta', epoch, base, next: cursor, tx: randomUUID(), ops } : baseline();
           if (ops) {
@@ -109,7 +118,19 @@ export function createViewPublisher({ graph, proxy, sources }) {
       view = { readers, attach, drop };
       views.set(scope, view);
     }
-    return view.attach({ deliver, error }, resume);
+    // Always (re)build the authorized view. A disconnected reader uses replay instead.
+    let candidate = resume?.validator;
+    if (!candidate || resume.epoch !== undefined || resume.cursor !== undefined) {
+      return view.attach({ deliver, error }, resume);
+    }
+    return view.attach({
+      error,
+      deliver(frame) {
+        let match = frame.kind === 'snapshot' && candidate && frame.validator === candidate;
+        candidate = null;
+        deliver(match ? { kind: 'confirmed', epoch: frame.epoch, cursor: frame.cursor, validator: frame.validator } : frame);
+      },
+    });
   }
 
   return {

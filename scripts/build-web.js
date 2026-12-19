@@ -199,6 +199,18 @@ await copyStaticFiles();
 
 let appResult = await esbuild.build({
   ...sharedBuildOptions,
+  // A comparison build labels the router's request without changing the production bundle or HTTP payload.
+  plugins: process.argv.includes('--comparison') ? [{
+    name: 'comparison-initiator',
+    setup(build) {
+      build.onLoad({ filter: /\/workspace-router\.js$/ }, async ({ path }) => {
+        let source = await readFile(path, 'utf8');
+        let call = `api('/api/skeleton', { projectId }, { signal: controller.signal })`;
+        if (source.split(call).length !== 2) throw new Error('Cannot identify the project switch request');
+        return { contents: source.replace(call, 'window.__portalMarkSkeleton?.(controller.signal);\n  ' + call) };
+      });
+    },
+  }] : [],
   // Flat names keep every chunk next to the entry, where `import.meta.url` runtime assets are copied.
   entryNames: '[name]-[hash]',
   chunkNames: '[name]-[hash]',

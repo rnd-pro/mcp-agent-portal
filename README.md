@@ -214,11 +214,15 @@ npm start
 
 In an isolated test or review profile, `PORTAL_UI_CYCLE=1` switches live dashboard reads to one authenticated `/portal/mux` WebSocket per window. Board changes and project counts arrive together. Commands use HTTP with request IDs. Older chat pages and tool details load on demand. The public demo does not open this socket.
 
+Leaving a board cancels its subscription. For up to 15 seconds the window can hold four detached board snapshots of up to 512 KiB each in memory. On return the server checks access and compares the current board and counts for that exact view. Only a match lets the client use its copy. A changed view receives a new snapshot. A disconnected live subscription still uses cursor replay.
+
 After building, run `node --import ./test/setup/isolated-home.js --test test/unit/portal-mux.test.js test/unit/session-journal.test.js test/unit/workspace-view.test.js`. Isolated profiles skip startup model discovery through OpenCode and OpenRouter. Rejecting an approved LAN request revokes its session. Open a new page after obtaining a fresh approval.
 
 Run `npm run browser:comparison` and `npm --prefix desktop run preflight` to check the local build without launching a client. Both print the same hashed entry for a matching build. The JavaScript target is Chrome 120. Verify WebKit behavior on the actual client.
 
 For an isolated Safari comparison, use `npm run browser:comparison -- --browser=safari --mode=fallback` and open the printed loopback URL in a private window. Keep the page visible and save the JSON report. Repeat with `--mode=mux` at the same viewport. Each invocation starts a temporary server with two synthetic projects, warms both boards, measures 30 tab switches and observes 60 seconds of idle time. After the idle interval, mux closes its socket once and checks for a fresh board publication, the original card and a single replacement connection. Compare the reported CSS viewport and display scale across runs. Discard runs with visibility changes or resizing during measurement. HTTP transfer sizes and incoming WebSocket payload bytes use different accounting. The server stops on completion or timeout. Safari remote automation is optional.
+
+Use `npm run build -- --comparison` before the comparison to identify project switches that request an explorer skeleton. A regular build leaves the caller unidentified. Each report groups incoming messages by view and kind in `ws` as pairs of message count and payload bytes. The `wsReceivedFrames` field counts browser message events. The report also records MCP calls, subscription changes and inserted board nodes. After idle, the fixture changes a hidden card once and then in a burst, checking the final title and publication count on each return. Run `npm run build` to restore the ordinary bundle.
 
 For Tauri, follow the [desktop isolation and WKWebView instructions](desktop/README.md#compare-rendering-in-a-disposable-tauri-window). The comparison page measures rendering. Check the supervised backend and its data paths separately.
 

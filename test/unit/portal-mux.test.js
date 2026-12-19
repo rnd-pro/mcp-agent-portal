@@ -143,6 +143,85 @@ test('an invalid batch never publishes its valid prefix or lets a retired stream
   stop();
 });
 
+test('a detached board only returns after verification of this identity, filter and current projection', t => {
+  let active = 0;
+  let state = { ...counts(1), board: { columns: [{ id: 'todo', cards: [{ id: 'card' }] }] } };
+  let sources = {
+    workspace({ publish }) {
+      active++;
+      publish(state);
+      return () => active--;
+    },
+  };
+  let publisher = createViewPublisher({ graph: {}, proxy: {}, sources });
+  t.after(() => publisher.close());
+  let params = { view: 'workspace', board: true, projectId: 'A' };
+  let read = (identity, filter, resume) => {
+    let result;
+    let stop = publisher.open(identity, filter, resume, payload => { result = payload; }, assert.fail);
+    assert.equal(active, 1);
+    stop(true);
+    assert.equal(active, 0);
+    return result;
+  };
+  let first = read('window', params);
+  let resume = { validator: first.validator };
+  let second = read('window', params, resume);
+  assert.equal(second.kind, 'confirmed');
+  assert.equal(second.validator, first.validator);
+  assert.notEqual(second.epoch, first.epoch);
+  assert.equal(Object.hasOwn(second, 'data'), false);
+  assert.equal(read('other', params, resume).kind, 'snapshot');
+  assert.equal(read('window', { ...params, projectId: 'B' }, resume).kind, 'snapshot');
+  assert.equal(read('window', params, { ...resume, epoch: first.epoch, cursor: first.cursor }).kind, 'snapshot');
+  state.counts = counts(2).counts;
+  let changed = read('window', params, resume);
+  assert.equal(changed.kind, 'snapshot');
+  assert.deepEqual(changed.data, state);
+  publisher.close();
+  publisher = createViewPublisher({ graph: {}, proxy: {}, sources });
+  assert.equal(read('window', params, { validator: changed.validator }).kind, 'snapshot');
+});
+
+test('unconfirmed, expired and invalidated board copies cannot reach a returning reader', t => {
+  let cache = new Map();
+  t.after(() => { for (let item of cache.values()) clearTimeout(item.timer); });
+  let reader;
+  let transport = { subscribe(channel, params, options) { reader = options; return () => {}; } };
+  let filter = { view: 'workspace', board: true, projectId: 'A' };
+  let snapshot = { kind: 'snapshot', epoch: 'old', cursor: 2, validator: 'token',
+    data: { ...counts(1), board: { columns: [] } } };
+  let confirmed = { kind: 'confirmed', epoch: 'new', cursor: 1, validator: 'token' };
+  let visible = [];
+  let visit = () => createViewSource(transport, filter, cache).subscribe(view => visible.push(view));
+  let stop = visit();
+  reader.receive(snapshot);
+  visible.pop().counts.A.unseen = 42;
+  stop();
+  stop = visit();
+  assert.deepEqual(reader.cursor(), { validator: 'token' });
+  assert.deepEqual(visible, []);
+  reader.receive(confirmed);
+  assert.equal(visible.pop().counts.A.unseen, 1);
+  assert.deepEqual(reader.cursor(), { epoch: 'new', cursor: 1 });
+  stop();
+  stop = visit();
+  assert.equal(reader.receive({ ...confirmed, validator: 'different' }), 'gap');
+  assert.deepEqual(visible, []);
+  reader.invalidate(true);
+  assert.equal(reader.cursor(), undefined);
+  assert.equal(reader.receive(confirmed), 'gap');
+  assert.deepEqual(visible, [null]);
+  reader.receive({ ...snapshot, data: { ...counts(1), board: { columns: [] } } });
+  stop();
+  cache.values().next().value.expires = 0;
+  stop = visit();
+  assert.equal(reader.cursor(), undefined);
+  assert.equal(reader.receive(confirmed), 'gap');
+  stop();
+  assert.equal(cache.size, 0);
+});
+
 test('rejoining before the first asynchronous projection keeps one source and one disposer', () => {
   let sources = 0;
   let publisher = createViewPublisher({

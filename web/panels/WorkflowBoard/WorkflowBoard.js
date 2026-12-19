@@ -261,6 +261,7 @@ export class WorkflowBoard extends Symbiote {
   #workspaceFeed = null;
   // The scope key of the board on screen; a status projection or a failed refresh is matched against it.
   #boardKey = '';
+  #boardValidator = null;
   // Cards with an action request in flight: busy on the board, their actions disabled.
   #pendingCardIds = new Set();
   #applyingAttributes = false;
@@ -443,6 +444,7 @@ export class WorkflowBoard extends Symbiote {
   setBoardData(payload = {}) {
     let filters = this.#scopeState();
     this.#board = normalizeWorkflowBoardPayload(payload, filters);
+    this.#boardValidator = null;
     this.#boardKey = scopeKey(boardRequestScope(filters, workspaceIdOf(this)));
     this.ref.region.setAttribute('state', 'ready');
     this.#invalidateRenderContext();
@@ -556,6 +558,8 @@ export class WorkflowBoard extends Symbiote {
     let feed = this.#workspaceFeed;
     if (!feed) return;
     this.#workspaceFeed = null;
+    // Keep a suspended view private without starting the loading indicator's minimum display timer.
+    this.ref.region.hidden = true;
     feed.resolve({ status: 'stale' });
     feed.stop?.();
   }
@@ -575,6 +579,7 @@ export class WorkflowBoard extends Symbiote {
       this.#routeCardKey = '';
       this.#clearForScope(filters);
       region.setAttribute('state', 'loading');
+      region.hidden = false;
     };
     if (key !== this.#boardKey) reset();
     let onError = error => {
@@ -582,6 +587,7 @@ export class WorkflowBoard extends Symbiote {
       let message = errorMessage(error);
       region.setAttribute('state', 'failed');
       region.setAttribute('error-text', message);
+      region.hidden = false;
       this.#dispatch('workflow-board-error', { error, message, filters });
       feed.resolve({ status: 'failed', error });
     };
@@ -590,11 +596,18 @@ export class WorkflowBoard extends Symbiote {
       if (!snapshot) return reset();
       if (!meta.initial && meta.ops.every(op => op.type === 'counts')) return;
       if (!snapshot.board) return onError(new Error(tPortal('workflow.error.unavailable')));
-      let board = normalizeWorkflowBoardPayload({ projection: snapshot.board }, filters);
-      this.#showBoard(board, key, meta.initial ? 'load' : 'workspace');
+      // Only the exact confirmed projection may keep its rendered board and inspector.
+      if (meta.confirmed && meta.validator && meta.validator === this.#boardValidator && this.#boardKey === key) {
+        this.#syncRouteCard();
+      } else {
+        let board = normalizeWorkflowBoardPayload({ projection: snapshot.board }, filters);
+        this.#boardValidator = meta.validator ?? null;
+        this.#showBoard(board, key, meta.initial ? 'load' : 'workspace');
+      }
       region.setAttribute('state', 'ready');
+      region.hidden = false;
       region.removeAttribute('error-text');
-      feed.resolve({ status: 'ready', data: board });
+      feed.resolve({ status: 'ready', data: this.#board });
     };
     let cached = agentCatalogSnapshot();
     fetchAgentCatalog().then(catalog => {
@@ -606,6 +619,7 @@ export class WorkflowBoard extends Symbiote {
 
   #clearForScope(filters) {
     this.#board = null;
+    this.#boardValidator = null;
     this.#boardKey = '';
     this.#selectedCardId = '';
     this.#invalidateRenderContext();
@@ -700,6 +714,7 @@ export class WorkflowBoard extends Symbiote {
   }
 
   #applyStatusProjection(projection = {}) {
+    this.#boardValidator = null;
     let load = projection.load || {};
     let activity = projection.activity || {};
     let columns = asArray(projection.columns);

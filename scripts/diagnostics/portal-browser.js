@@ -5,6 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { comparePortal } from '../../test/browser/support/portal-comparison.js';
+import { createTrafficProbe } from '../../test/browser/support/portal-traffic.js';
 import { verifyPortalWebBuild } from './portal-web-build.js';
 
 let web = fileURLToPath(new URL('../../dist/web', import.meta.url));
@@ -54,7 +55,7 @@ function installProbe(root, build, fixture) {
   if (!projectId || !secondProjectId || projectId === secondProjectId) throw new Error('Expected two open projects');
   let config = JSON.stringify({ build: build.hashedApp, browser, mode, projects: [projectId, secondProjectId] });
   let policy = `default-src 'self' 'unsafe-inline' data: blob:; connect-src 'self' ${base.replace('http:', 'ws:')}`;
-  let probe = `<meta http-equiv="Content-Security-Policy" content="${policy}"><script>(${comparePortal})(${config})</script>`;
+  let probe = `<meta http-equiv="Content-Security-Policy" content="${policy}"><script>(${comparePortal})(${config}, (${createTrafficProbe})())</script>`;
   let index = path.join(root, 'index.html');
   let html = fs.readFileSync(index, 'utf8').replace(/<link[^>]+https:\/\/fonts\.googleapis\.com[^>]*>/g, '');
   if (!html.includes('<head>')) throw new Error('Cannot instrument the Portal document');

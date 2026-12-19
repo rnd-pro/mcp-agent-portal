@@ -1,9 +1,10 @@
 /**
  * Embedded before the Portal bundle in the temporary test document. Keep this function self-contained.
  * @param {{ mode: string, browser: string, build: string, projects: string[] }} options
+ * @param {ReturnType<typeof import('./portal-traffic.js').createTrafficProbe>} probe
  * @returns {Promise<void>} Navigates to the local report once measurements finish.
  */
-export async function comparePortal({ browser, mode, build, projects }) {
+export async function comparePortal({ browser, mode, build, projects }, probe) {
   let sockets = [];
   let errors = 0;
   let boardLoads = 0;
@@ -19,12 +20,25 @@ export async function comparePortal({ browser, mode, build, projects }) {
     constructor(...args) {
       super(...args);
       sockets.push(this);
+      probe.attach(this);
       this.addEventListener('message', event => {
         frames++;
         bytes += typeof event.data === 'string' ? encoder.encode(event.data).length : event.data.size ?? event.data.byteLength;
       });
     }
   };
+  let dom = { cards: 0, columns: 0 };
+  let changes = new MutationObserver(records => {
+    for (let record of records) {
+      for (let node of record.addedNodes) {
+        if (!(node instanceof Element)) continue;
+        let count = selector => Number(node.matches(selector)) + node.querySelectorAll(selector).length;
+        dom.cards += count('article[data-sn-board-card-id]');
+        dom.columns += count('.sn-kanban-column');
+      }
+    }
+  });
+  changes.observe(document, { childList: true, subtree: true });
   let traffic = () => {
     let entries = performance.getEntriesByType('resource');
     let api = {};
@@ -34,7 +48,12 @@ export async function comparePortal({ browser, mode, build, projects }) {
     }
     let httpBytes = entries.every(entry => Number.isFinite(entry.transferSize))
       ? entries.reduce((sum, entry) => sum + entry.transferSize, 0) : null;
-    let result = { requests: entries.length, api, httpBytes, wsReceivedBytes: bytes, wsReceivedFrames: frames, boardLoads };
+    let detail = probe.take();
+    let messages = Object.values(detail.ws);
+    if (messages.reduce((n, item) => n + item[0], 0) !== frames
+      || messages.reduce((n, item) => n + item[1], 0) !== bytes) throw new Error('WebSocket totals do not reconcile');
+    let result = { requests: entries.length, api, httpBytes, wsReceivedBytes: bytes, wsReceivedFrames: frames, boardLoads, dom, ...detail };
+    dom = { cards: 0, columns: 0 };
     boardLoads = 0;
     frames = bytes = 0;
     performance.clearResourceTimings();
@@ -47,7 +66,7 @@ export async function comparePortal({ browser, mode, build, projects }) {
     let id = index === 0 ? 'fixture-card-1' : 'fixture-card-3';
     return document.querySelector('[data-sn-board-card-id="' + id + '"]')?.getClientRects().length;
   };
-  let show = async (index, navigate) => {
+  let show = async (index, navigate, expectedTitle) => {
     let id = projects[index];
     let route = '#workflow-board?project=' + id;
     let start = performance.now();
@@ -58,7 +77,14 @@ export async function comparePortal({ browser, mode, build, projects }) {
       if (performance.now() - start > 10000) throw new Error('Board or active tab did not appear');
       await frame();
     }
+    let checkTitle = () => {
+      if (!expectedTitle || mode !== 'mux') return;
+      let card = document.querySelector('article[data-sn-board-card-id="fixture-card-1"]');
+      if (!card?.textContent.includes(expectedTitle)) throw new Error('Stale card visible after return');
+    };
+    checkTitle();
     await frame();
+    checkTitle();
     if (!visibleCard(index) || visibleCard(1 - index)) throw new Error('Unexpected board after navigation');
     let end = performance.now();
     await wait(150);
@@ -108,6 +134,30 @@ export async function comparePortal({ browser, mode, build, projects }) {
     for (let i = 0; i < 30; i++) samples.push(await show(1 - i % 2, 'click'));
     let sorted = [...samples].sort((a, b) => a - b);
     result.switches = { samples, medianMs: (sorted[14] + sorted[15]) / 2, p95Ms: sorted[28], worstMs: sorted[29], ...traffic() };
+    let calls = Object.values(result.switches.mcp).reduce((n, count) => n + count, 0);
+    if (calls !== (result.switches.api['/api/mcp-call'] ?? 0)) throw new Error('MCP request count mismatch');
+  };
+  let hiddenEdits = async count => {
+    await show(1, 'click');
+    let unsubscribe = traffic();
+    let title;
+    for (let i = 1; i <= count; i++) {
+      title = `Hidden change ${count}.${i}`;
+      let response = await fetch('/api/workflow-board/cards/update', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ cardId: 'fixture-card-1', patch: { title } }),
+      });
+      if (!response.ok || !(await response.json()).ok) throw new Error('Fixture edit failed: ' + response.status);
+    }
+    await wait(200);
+    if (visibleCard(0) || !visibleCard(1)) throw new Error('Hidden board became visible');
+    let hidden = traffic();
+    let returnMs = await show(0, 'click', title);
+    let card = document.querySelector('article[data-sn-board-card-id="fixture-card-1"]');
+    if (!card?.textContent.includes(title)) throw new Error('Missing latest hidden edit');
+    if (boardLoads !== 1) throw new Error('Expected one publication after hidden changes');
+    return { unsubscribe, hidden, returnMs, return: traffic() };
   };
   let assertMux = index => {
     if (sockets.length !== index + 1 || sockets[index].readyState !== WebSocket.OPEN
@@ -151,6 +201,8 @@ export async function comparePortal({ browser, mode, build, projects }) {
     checkWindow();
     await wait(60000);
     result.idle = { seconds: 60, ...traffic() };
+    result.edit = await hiddenEdits(1);
+    result.burst = await hiddenEdits(3);
     await checkTransport(enabled);
     checkWindow();
     if (result.switches.p95Ms >= 300) throw new Error('p95 outside the target');
@@ -159,6 +211,7 @@ export async function comparePortal({ browser, mode, build, projects }) {
     result.failure = error.message;
   }
   result.errors = errors;
+  changes.disconnect();
   // Keep the report in the browser fragment. Only the pass/fail bit goes to the server.
   location.replace('/comparison.html?ok=' + Number(result.ok) + '#' + encodeURIComponent(JSON.stringify(result)));
 }

@@ -5,6 +5,34 @@ import { createPortalTransport } from './portal-transport.js';
 
 export const portalCycle = globalThis.document?.querySelector?.('meta[name="portal-cycle"]')?.getAttribute?.('content') === '1';
 let transport = createPortalTransport();
+const RETURN_LIMIT = 4;
+const RETURN_BYTES = 512 * 1024;
+const RETURN_MS = 15_000;
+const COUNTS_HANDOFF_MS = 16;
+let encoder = new TextEncoder();
+
+// Retain only a private copy of an exact wire snapshot. No live reader or reconnect cursor survives cancel.
+let boardSnapshots = new Map();
+transport.onStatus(status => {
+  if (status === 'open') return;
+  for (let item of boardSnapshots.values()) clearTimeout(item.timer);
+  boardSnapshots.clear();
+});
+
+function takeSnapshot(cache, key) {
+  let entry = cache.get(key);
+  if (!entry) return null;
+  clearTimeout(entry.timer);
+  cache.delete(key);
+  return entry.expires > performance.now() ? entry : null;
+}
+
+function saveSnapshot(cache, key, copy) {
+  takeSnapshot(cache, key);
+  if (cache.size >= RETURN_LIMIT) takeSnapshot(cache, cache.keys().next().value);
+  let timer = setTimeout(() => cache.delete(key), RETURN_MS);
+  cache.set(key, { ...copy, expires: performance.now() + RETURN_MS, timer });
+}
 
 function invoke(fn, ...args) {
   try {
@@ -18,20 +46,24 @@ function invoke(fn, ...args) {
  * A private replay baseline is never exposed after invalidation without a fresh authorization.
  * @param {ReturnType<typeof createPortalTransport>} carrier
  * @param {Record<string, any>} params
+ * @param {Map<string, any>} [cache] Detached snapshots of boards in this window
  * @returns {{subscribe: Function, getSnapshot: () => Record<string, any>|null}}
  */
-export function createViewSource(carrier, params) {
+export function createViewSource(carrier, params, cache) {
   let store = createStateSync();
   let readers = new Set();
   let stop;
   let current = null;
   let hidden = false;
   let initial = true;
+  let key = cache && params.view === 'workspace' && params.board ? JSON.stringify(params) : null;
+  let candidate;
+  let copy;
   let revision = () => store.epoch ? { epoch: store.epoch, cursor: store.version } : undefined;
 
-  function publish(ops) {
+  function publish(ops, confirmed = false) {
     current = store.get('view');
-    let meta = { ...revision(), initial, ops };
+    let meta = { ...revision(), initial, ops, validator: copy?.validator, confirmed };
     initial = false;
     for (let reader of [...readers]) invoke(reader.notify, current, meta);
   }
@@ -40,6 +72,8 @@ export function createViewSource(carrier, params) {
     initial = true;
     hidden = true;
     current = null;
+    candidate = null;
+    copy = null;
     if (clear) store = createStateSync();
     for (let reader of [...readers]) invoke(reader.notify, null, { initial, ops: [], clear });
   }
@@ -47,13 +81,25 @@ export function createViewSource(carrier, params) {
   function receive(payload) {
     let { kind, epoch, cursor, base, next, ops, data } = payload;
     if (!validKey(epoch)) return 'gap';
-    if (kind === 'snapshot') {
+    if (kind === 'snapshot' || kind === 'confirmed') {
+      if (kind === 'confirmed') {
+        if (!candidate || candidate.expires <= performance.now() || candidate.validator !== payload.validator) return 'gap';
+        data = JSON.parse(candidate.text);
+      }
       if (!Number.isSafeInteger(cursor) || cursor < 0 || !validView(params.view, data)) return 'gap';
       if (epoch === store.epoch && cursor < store.version) return 'gap';
+      copy = null;
+      if (key && validKey(payload.validator)) {
+        let text = kind === 'confirmed' ? candidate.text : JSON.stringify(data);
+        if (text.length <= RETURN_BYTES && encoder.encode(text).length <= RETURN_BYTES) {
+          copy = { validator: payload.validator, text };
+        }
+      }
+      candidate = null;
       store.ingest({ method: 'snapshot', params: { epoch, v: cursor, state: { view: data } } });
       initial = true;
       hidden = false;
-      publish([]);
+      publish([], kind === 'confirmed');
       return;
     }
     if (epoch !== store.epoch) return 'gap';
@@ -69,6 +115,7 @@ export function createViewSource(carrier, params) {
       || !Number.isSafeInteger(base) || next !== base + 1) return 'gap';
     if (next <= store.version) return;
     if (base !== store.version) return 'gap';
+    copy = null;
     let value = applyViewOperations(params.view, store.get('view'), ops);
     let result = store.ingest({ method: 'patch', params: {
       epoch, base, v: next, ops: [{ op: 'set', path: 'view', value }],
@@ -83,8 +130,10 @@ export function createViewSource(carrier, params) {
       let reader = { notify, onError };
       readers.add(reader);
       if (!stop) {
+        candidate = key && takeSnapshot(cache, key);
         stop = carrier.subscribe('state', params, {
-          receive, invalidate, cursor: revision,
+          receive, invalidate,
+          cursor: () => candidate ? { validator: candidate.validator } : revision(),
           error: error => {
             for (let listener of readers) invoke(listener.onError, error);
           },
@@ -94,6 +143,7 @@ export function createViewSource(carrier, params) {
       }
       return () => {
         if (!readers.delete(reader) || readers.size) return;
+        if (key && copy && current) saveSnapshot(cache, key, copy);
         stop?.();
         stop = null;
         invalidate(true);
@@ -118,8 +168,10 @@ let counts = createViewSource(transport, { view: 'workspace' });
 let boards = new Map();
 let tabs = new Set();
 let tabSource = counts;
+let countsTimer;
 
 function bindTabs() {
+  clearTimeout(countsTimer);
   let next = [...boards.values()].at(-1)?.source ?? counts;
   if (next === tabSource) return;
   tabSource = next;
@@ -137,7 +189,7 @@ function bindTabs() {
  */
 export function followWorkspace(params, notify, onError) {
   if (!params.board) {
-    let reader = { notify, error: onError, stop: tabSource.subscribe(notify, onError) };
+    let reader = { notify, error: onError, stop: tabSource?.subscribe(notify, onError) ?? (() => {}) };
     tabs.add(reader);
     return () => {
       tabs.delete(reader);
@@ -147,7 +199,7 @@ export function followWorkspace(params, notify, onError) {
   let key = JSON.stringify(params);
   let entry = boards.get(key);
   if (!entry) {
-    entry = { source: createViewSource(transport, params), count: 0 };
+    entry = { source: createViewSource(transport, params, boardSnapshots), count: 0 };
     boards.set(key, entry);
   }
   entry.count++;
@@ -160,7 +212,12 @@ export function followWorkspace(params, notify, onError) {
     stop();
     if (--entry.count === 0) {
       boards.delete(key);
-      bindTabs();
+      // Release the old board now. A resumed workspace can take over the badges in the next task.
+      if (tabSource === entry.source) {
+        for (let reader of tabs) reader.stop();
+        tabSource = null;
+        countsTimer = setTimeout(bindTabs, COUNTS_HANDOFF_MS);
+      }
     }
   };
 }
