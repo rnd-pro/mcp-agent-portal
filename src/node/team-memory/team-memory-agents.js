@@ -45,6 +45,8 @@ export function cloudTeamMemory(options = {}) {
  * that names the gap.
  * @param {string} slug
  * @param {object} [options] see `cloudTeamMemory`
+ * @param {object} [options.config] portal config
+ * @param {{ get: (name: string) => any }} [options.services]
  * @param {string[]} [options.stageSkills] skills of the work stage, added after the role's own skills
  * @returns {Promise<string | null>}
  */
@@ -57,6 +59,9 @@ export async function teamMemoryAgentPrompt(slug, { stageSkills = [], ...options
     })).prompt;
   } catch (error) {
     let reason = error instanceof TeamMemoryError ? error.message : `Google Workspace refused the request: ${error.message}`;
-    throw new TeamMemoryError(error.code ?? 'unavailable', `Agent '${slug}' could not be resolved from Team Memory in Google Workspace. ${reason}`);
+    let message = `Agent '${slug}' could not be resolved from Team Memory in Google Workspace. ${reason}`;
+    throw new TeamMemoryError(error.code ?? 'unavailable', message, {
+      transient: error.transient === true,
+    });
   }
 }

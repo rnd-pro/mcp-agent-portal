@@ -172,6 +172,24 @@ describe('workflow board: every step outcome returns to the project orchestrator
     assert.equal(pool.calls.length, callsBefore);
   });
 
+  it('admits one run after a transient metadata refusal and waits out the context retry window', async () => {
+    card('metadata');
+    service.enqueueWorkItem(service.ensureBoard(board.id), service.getCard('metadata'), {});
+    pool.answer = routeRefusal('mandatory_context_unavailable', 'Drive metadata failed (503).', { transient: true });
+    let attempt = await service.drainWorkflowQueue(board.id, {});
+    assert.equal(attempt.rolledBack[0].refusal.reason, 'context_unavailable');
+    pool.answer = null;
+    await service.drainWorkflowQueue(board.id, {});
+    assert.equal(pool.calls.length, 1);
+    assert.deepEqual(runsOf('metadata'), []);
+    clock += 30_000;
+    await service.drainWorkflowQueue(board.id, {});
+    await service.drainWorkflowQueue(board.id, {});
+    assert.equal(pool.calls.length, 2);
+    assert.equal(runsOf('metadata').length, 1);
+    assert.equal(runsOf('metadata')[0].taskIds.length, 1);
+  });
+
   it('(b) a transient Drive failure of the mandatory context is retried; a lasting one returns to the orchestrator', async () => {
     card('drive');
     service.enqueueWorkItem(service.ensureBoard(board.id), service.getCard('drive'), {});
@@ -194,12 +212,16 @@ describe('workflow board: every step outcome returns to the project orchestrator
     assert.equal(returned.columnId, 'in-progress', 'the retries ran out: the orchestrator decides where the card goes');
     assert.equal(returned.metadata.orchestratorReturns.cause, 'route_refused');
     assert.match(returned.metadata.escalation.lastEscalation.detail, /mandatory_context_unavailable/);
+    assert.match(returned.metadata.escalation.detail, /Context retries exhausted/);
+    assert.doesNotMatch(returned.metadata.escalation.detail, /change the card provider|retrying cannot/);
 
     card('drive-lasting');
     pool.answer = routeRefusal('mandatory_context_unavailable', 'The Team Memory document does not exist.');
     await service.orchestrateWorkItem({ cardId: 'drive-lasting', mode: 'manual', force: true });
     assert.equal(service.getCard('drive-lasting').metadata.orchestratorReturns.cause, 'route_refused', 'a lasting context failure returns at once');
     assert.equal(service.getCard('drive-lasting').columnId, 'in-progress');
+    assert.match(service.getCard('drive-lasting').metadata.escalation.detail, /required document/);
+    assert.doesNotMatch(service.getCard('drive-lasting').metadata.escalation.detail, /retrying cannot|card provider/);
   });
 
   it('(c) audit FAIL keeps returning past the former rework limit of 3 and ends at the cap in one owner escalation', async () => {
@@ -219,6 +241,13 @@ describe('workflow board: every step outcome returns to the project orchestrator
     assert.equal(fourth.metadata.escalation.kind, 'rework');
     assert.doesNotMatch(fourth.metadata.escalation.lastEscalation.detail, /used up|exhausted/i);
     assert.notEqual(fourth.columnId, 'needs-decision');
+    let wake = await service.reconcileWorkflowEscalations({ boardId: board.id });
+    assert.equal(wake.reengaged[0]?.cardId, fourth.id);
+    assert.equal(pool.calls.length, 1, 'the fresh audit feedback is delivered before the retry timer');
+    assert.equal(pool.calls[0].stage, 'orchestrate');
+    assert.ok(service.getCard(fourth.id).metadata.escalation.nextAttemptAt > clock);
+    let repeat = await service.reconcileWorkflowEscalations({ boardId: board.id });
+    assert.equal(repeat.reengaged.length, 0, 'the same audit cannot trigger another immediate wake');
 
     await service.reconcileWorkflowRuntimeTasks({ boardId: board.id }, plantFailedAudit('fail-cap', 8), { drive: true });
     let capped = service.getCard('fail-cap');

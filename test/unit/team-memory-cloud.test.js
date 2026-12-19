@@ -4,11 +4,13 @@ import assert from 'node:assert/strict';
 import {
   createCloudTeamMemory,
   createWorkspaceDocReader,
+  createWorkspaceRevisionReader,
   documentId,
   parseCatalog,
   skillPath,
   TeamMemoryError,
 } from '../../src/node/team-memory/cloud-team-memory.js';
+import { prepareRunContext } from '../../src/node/team-memory/run-preparation.js';
 import { cloudTeamMemory, teamMemoryAgentPrompt } from '../../src/node/team-memory/team-memory-agents.js';
 import { createServiceRegistry } from '../../src/node/plugins/plugin-services.js';
 
@@ -269,7 +271,7 @@ describe('Team Memory in Google Workspace', () => {
 });
 
 describe('Team Memory documents through the Google Workspace integration', () => {
-  function fakeWorkspace({ responses, drive = 'read' }) {
+  function fakeWorkspace({ responses, drive = 'read', metadata = null }) {
     let requests = [];
     let tokenRequests = [];
     return {
@@ -287,13 +289,9 @@ describe('Team Memory documents through the Google Workspace integration', () =>
         },
       },
       async fetch(url, init) {
-        // Revision checks of the cache (Drive metadata) answer one fixed revision.
         if (url.includes('?fields=')) {
-          return new Response(JSON.stringify({
-            version: '1',
-          }), {
-            status: 200,
-          });
+          let [status, body] = metadata ? metadata.shift() : [200, { version: '1' }];
+          return new Response(JSON.stringify(body), { status });
         }
         requests.push([
           url,
@@ -306,6 +304,103 @@ describe('Team Memory documents through the Google Workspace integration', () =>
       },
     };
   }
+
+  it('recovers one metadata GET and refuses a transient failure even on a warm cache', async () => {
+    let unchanged = [200, { version: '1' }];
+    let metadata = [
+      unchanged, [500], unchanged,
+      unchanged, [500], [503],
+      unchanged, [200, { version: '2' }],
+    ];
+    let workspace = fakeWorkspace({
+      metadata,
+      responses: [[200, ENTRY_MARKDOWN], [200, 'Initial context'], [200, 'Revised context']],
+    });
+    let waits = [];
+    let memory = createCloudTeamMemory({
+      entryPoint: ENTRY_ID,
+      readDocument: createWorkspaceDocReader(workspace),
+      readRevision: createWorkspaceRevisionReader(workspace, {
+        sleep: async ms => { waits.push(ms); },
+      }),
+    });
+    let prepare = () => prepareRunContext({
+      args: { stage: 'execute' },
+      project: { id: 'demo', name: 'demo' },
+      memory,
+    });
+    let first = await prepare();
+    assert.equal(first.refusal, null);
+    assert.match(first.runContext, /Initial context/);
+    assert.deepEqual(waits, [1000]);
+    let failed = await prepare();
+    assert.equal(failed.refusal.reason, 'mandatory_context_unavailable');
+    assert.equal(failed.refusal.transient, true);
+    assert.match(failed.refusal.message, /after 2 attempts: .*metadata.*503/);
+    assert.equal(failed.runContext, null);
+    assert.deepEqual(waits, [1000, 1000]);
+    assert.equal(workspace.requests.length, 2);
+    let revised = await prepare();
+    assert.match(revised.runContext, /Revised context/);
+    assert.equal(workspace.requests.length, 3);
+    assert.equal(metadata.length, 0);
+    let tokensBeforeRevocation = workspace.tokenRequests.length;
+    workspace.permissions.agents.drive = 'none';
+    let revoked = await prepare();
+    assert.equal(revoked.refusal.transient, false);
+    assert.equal(revoked.runContext, null);
+    assert.equal(workspace.tokenRequests.length, tokensBeforeRevocation);
+  });
+
+  it('never retries quota, missing files, permission refusals or missing revisions', async () => {
+    /** @type {[number, RegExp][]} */
+    let cases = [[403, /403/], [404, /404/], [429, /quota/], [200, /revision/]];
+    for (let [status, reason] of cases) {
+      let workspace = fakeWorkspace({ responses: [], metadata: [[status, {}]] });
+      let result = await prepareRunContext({
+        args: { stage: 'execute' },
+        memory: createCloudTeamMemory({
+          entryPoint: ENTRY_ID,
+          readDocument: createWorkspaceDocReader(workspace),
+          readRevision: createWorkspaceRevisionReader(workspace, {
+            sleep: async () => assert.fail('unexpected retry'),
+          }),
+        }),
+      });
+      assert.equal(result.runContext, null);
+      assert.equal(result.refusal.transient, false);
+      assert.match(result.refusal.message, reason);
+      if (status === 429) assert.match(result.refusal.message, /Wait for Drive quota/);
+      assert.equal(workspace.tokenRequests.length, 1);
+      assert.equal(workspace.requests.length, 0);
+    }
+  });
+
+  it('refreshes a rejected credential only once across all metadata attempts', async () => {
+    let workspace = fakeWorkspace({ responses: [], metadata: [[401], [500], [401]] });
+    let read = createWorkspaceRevisionReader(workspace, { sleep: async () => {} });
+    await assert.rejects(read('doc'), { transient: false, message: /401/ });
+    assert.deepEqual(workspace.tokenRequests.map(request => request.forceRefresh), [false, true, false]);
+  });
+
+  it('bounds metadata transport and body stalls and exhausts exactly one network retry', async () => {
+    let attempts = 0;
+    let fetch = async (url, { signal }) => {
+      attempts++;
+      if (attempts === 1) throw new TypeError('fetch failed');
+      return {
+        ok: true,
+        status: 200,
+        json: () => new Promise((resolve, reject) => {
+          signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+        }),
+      };
+    };
+    let workspace = { ...fakeWorkspace({ responses: [] }), fetch };
+    let read = createWorkspaceRevisionReader(workspace, { timeoutMs: 20, sleep: async () => {} });
+    await assert.rejects(read('doc'), { transient: true, message: /after 2 attempts: .*timeout/i });
+    assert.equal(attempts, 2);
+  });
 
   it('exports a document as text with the integration token and retries once after a refused token', async () => {
     let workspace = fakeWorkspace({
@@ -393,6 +488,7 @@ describe('Team Memory documents through the Google Workspace integration', () =>
     });
     let delays = [];
     await assert.rejects(createWorkspaceDocReader(workspace, { sleep: async ms => { delays.push(ms); } })('doc', 'text/plain'), error => {
+      assert.ok(error instanceof TeamMemoryError);
       assert.equal(error.code, 'unavailable');
       assert.equal(error.transient, true);
       assert.match(error.message, /transient error after 3 attempts: Google Drive could not export document doc \(503\)/);
@@ -409,6 +505,7 @@ describe('Team Memory documents through the Google Workspace integration', () =>
       ],
     });
     await assert.rejects(createWorkspaceDocReader(refused, { sleep: async () => {} })('doc', 'text/plain'), error => {
+      assert.ok(error instanceof TeamMemoryError);
       assert.equal(error.transient, false);
       assert.equal(error.message, 'Google Drive could not export document doc (403): Denied.');
       return true;
@@ -421,6 +518,7 @@ describe('Team Memory documents through the Google Workspace integration', () =>
       fetch: async () => { throw new TypeError('fetch failed'); },
     };
     await assert.rejects(createWorkspaceDocReader(unreachable, { sleep: async () => {}, backoffMs: [0] })('doc', 'text/plain'), error => {
+      assert.ok(error instanceof TeamMemoryError);
       assert.equal(error.transient, true);
       assert.equal(error.message, 'Google Drive export of document doc failed with a transient error after 2 attempts: Google Drive could not be reached for document doc: fetch failed');
       return true;
@@ -448,6 +546,7 @@ describe('Team Memory documents through the Google Workspace integration', () =>
       },
     };
     await assert.rejects(createWorkspaceDocReader(never, { sleep: async () => {}, backoffMs: [0], timeoutMs: 20 })('doc', 'text/plain'), error => {
+      assert.ok(error instanceof TeamMemoryError);
       assert.equal(error.transient, true);
       assert.equal(calls.length, 2);
       assert.match(error.message, /after 2 attempts: Google Drive could not be reached for document doc: /);
@@ -459,6 +558,7 @@ describe('Team Memory documents through the Google Workspace integration', () =>
       fetch: async (url, init) => ({ ...stalledBody, text: () => stalledBody.text(init.signal) }),
     };
     await assert.rejects(createWorkspaceDocReader(stalls, { sleep: async () => {}, backoffMs: [], timeoutMs: 20 })('doc', 'text/plain'), error => {
+      assert.ok(error instanceof TeamMemoryError);
       assert.equal(error.transient, true);
       assert.match(error.message, /could not be reached for document doc/);
       return true;
