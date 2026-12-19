@@ -78,7 +78,7 @@ async function branchExists(repoRoot, branch) {
   return ref.ok;
 }
 
-async function refreshReusableWorktree({ repoRoot, worktreePath, branch, baseRef, baseSha }) {
+async function refreshReusableWorktree({ worktreePath, branch, baseRef, baseSha }) {
   if (!baseRef || !baseSha) return false;
   let currentBranch = await git(['rev-parse', '--abbrev-ref', 'HEAD'], worktreePath, { timeout: 5000 });
   if (!currentBranch.ok || currentBranch.stdout.trim() !== branch) return false;
@@ -299,7 +299,7 @@ export async function provisionWorktree({
       let baseRef = await resolveBaseRef(repoRoot);
       let baseSha = (await git(['rev-parse', 'HEAD'], repoRoot, { timeout: 5000 })).stdout.trim() || null;
       await linkNodeModules(repoRoot, existing.path);
-      await refreshReusableWorktree({ repoRoot, worktreePath: existing.path, branch, baseRef, baseSha });
+      await refreshReusableWorktree({ worktreePath: existing.path, branch, baseRef, baseSha });
       await linkNodeModules(repoRoot, existing.path);
       await initSubmodules(repoRoot, existing.path);
       await excludeWorktreeRoot(repoRoot, worktreeRoot);

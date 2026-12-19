@@ -41,10 +41,10 @@ describe('dashboard chat route', () => {
 
     assert.match(source, /function chatPatchId\(value\)/);
     assert.match(source, /function scheduleCreatedChatRefresh\(detail = \{\}\)/);
-    assert.match(source, /dashEmit\("chats-updated", \{ \.\.\.emitDetail, hydrated: true \}\);/);
-    assert.match(source, /dashEmit\("chat-created", \{ id: emitDetail\.id, source: "monitor" \}\);/);
+    assert.match(source, /dashEmit\(['"]chats-updated['"], \{ \.\.\.emitDetail, hydrated: true \}\);/);
+    assert.match(source, /dashEmit\(['"]chat-created['"], \{ id: emitDetail\.id, source: ['"]monitor['"] \}\);/);
     assert.match(source, /scheduleCreatedChatRefresh\(\{ id: chatId, path: params\.path \}\);/);
-    assert.match(source, /dashEmit\('chat-updated', \{ id: chatId, source: 'monitor' \}\);/);
+    assert.match(source, /dashEmit\(['"]chat-updated['"], \{ id: chatId, source: ['"]monitor['"] \}\);/);
     assert.doesNotMatch(source, /scheduleChatRefresh/);
     assert.match(
       readSource('web/components/ChatSidebar/ChatSidebar.js'),

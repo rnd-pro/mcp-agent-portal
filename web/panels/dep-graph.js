@@ -1525,30 +1525,30 @@ export class DepGraph extends Symbiote {
     // so things don't overlap vertically in a messy stack.
     if (!this._nodeObserver) {
       this._nodeObserver = new ResizeObserver((entries) => {
-          if (!this._canvas) return;
-          let needsRefresh = false;
-          for (const entry of entries) {
-            if (entry.target.tagName.toLowerCase() === 'graph-node') {
-              const el = /** @type {Element & { _cachedW?: number, _cachedH?: number }} */ (entry.target);
-              const newW = entry.contentRect.width;
-              const newH = entry.contentRect.height;
-              
-              // Ignore culling-induced resizes (when contentVisibility: hidden makes dimensions 0)
-              if (newW === 0 || newH === 0) continue;
-              
-              // Ignore if the dimensions are practically identical to cached (allow up to 3px jitter for transform/zoom text rendering rounding)
-              if (el._cachedW && Math.abs(el._cachedW - newW) <= 3 && Math.abs(el._cachedH - newH) <= 3) {
-                continue;
-              }
-              
-              // Real resize detected! Update cache and flag refresh
-              el._cachedW = newW;
-              el._cachedH = newH;
-              needsRefresh = true;
-            }
-          }
+        if (!this._canvas) return;
+        let needsRefresh = false;
+        for (const entry of entries) {
+          if (entry.target.tagName.toLowerCase() === 'graph-node') {
+            const el = /** @type {Element & { _cachedW?: number, _cachedH?: number }} */ (entry.target);
+            const newW = entry.contentRect.width;
+            const newH = entry.contentRect.height;
 
-          if (needsRefresh) {
+            // Ignore culling-induced resizes (when contentVisibility: hidden makes dimensions 0)
+            if (newW === 0 || newH === 0) continue;
+
+            // Ignore if the dimensions are practically identical to cached (allow up to 3px jitter for transform/zoom text rendering rounding)
+            if (el._cachedW && Math.abs(el._cachedW - newW) <= 3 && Math.abs(el._cachedH - newH) <= 3) {
+              continue;
+            }
+
+            // Real resize detected! Update cache and flag refresh
+            el._cachedW = newW;
+            el._cachedH = newH;
+            needsRefresh = true;
+          }
+        }
+
+        if (needsRefresh) {
           // Immediately secure connections
           if (this._refreshRaf) cancelAnimationFrame(this._refreshRaf);
           this._refreshRaf = requestAnimationFrame(() => this._canvas.refreshConnections());
@@ -1728,23 +1728,23 @@ export class DepGraph extends Symbiote {
     // Failsafe: if the node dimensions were completely cached/synchronous and 
     // ResizeObserver didn't have anything new to report, we trigger it once manually.
     if (!this._failsafeTimer) {
-       this._failsafeTimer = setTimeout(() => {
-          if (!this._initialViewRestored && this._runRelayoutPass) {
-             this._runRelayoutPass(isStructured, dirFiles, dirNodeMap, editor, groups);
-          } else {
-             // Handle late layout updates for drilled views
-             if (window.location.hash.includes('focus=')) {
-               const params = getGraphUrlParams();
-               const focusParam = params.get('focus');
-               if (focusParam && this._router) {
-                 this._router.navigateTo(decodeURIComponent(focusParam));
-               }
-             } else if (this._canvas.fitView) {
-               this._fitStructured();
-             }
-             this._canvas.refreshConnections();
+      this._failsafeTimer = setTimeout(() => {
+        if (!this._initialViewRestored && this._runRelayoutPass) {
+          this._runRelayoutPass(isStructured, dirFiles, dirNodeMap, editor, groups);
+        } else {
+          // Handle late layout updates for drilled views
+          if (window.location.hash.includes('focus=')) {
+            const params = getGraphUrlParams();
+            const focusParam = params.get('focus');
+            if (focusParam && this._router) {
+              this._router.navigateTo(decodeURIComponent(focusParam));
+            }
+          } else if (this._canvas.fitView) {
+            this._fitStructured();
           }
-       }, 300);
+          this._canvas.refreshConnections();
+        }
+      }, 300);
     }
     this._pinExpansion?.clearPins();
     if (!isStructured) {

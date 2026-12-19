@@ -225,8 +225,8 @@ describe('portal shell theme contract', () => {
     assert.ok(opsTemplate.includes('<sn-event-feed'), 'OpsPanel must compose the provider event feed');
     assert.ok(actionLogic.includes('toToolEventFeedItems'), 'ActionBoard must adapt portal events into provider event feed data');
     assert.ok(actionLogic.includes('cssShared + cssLocal'), 'ActionBoard must include local layout CSS with shared provider styles');
-    assert.equal(actionCss.includes("import { css }"), false, 'ActionBoard local CSS must stay string-based so shared + local rootStyles injects correctly');
-    assert.ok(actionLogic.includes("emptyText: EMPTY_ACTIVITY_TEXT"), 'ActionBoard must set a useful provider event feed empty state');
+    assert.equal(actionCss.includes('import { css }'), false, 'ActionBoard local CSS must stay string-based so shared + local rootStyles injects correctly');
+    assert.ok(actionLogic.includes('emptyText: EMPTY_ACTIVITY_TEXT'), 'ActionBoard must set a useful provider event feed empty state');
     assert.equal(actionLogic.includes('eventFeed.hidden'), false, 'ActionBoard must keep the provider event feed visible so its empty state has real layout height');
     assert.equal(actionTemplate.includes('pg-event-item'), false, 'ActionBoard must not render local event item widgets');
     for (let token of [
@@ -652,11 +652,11 @@ describe('portal shell theme contract', () => {
         'rgba(0, 0, 0',
         'rgba(255,255,255',
         'hsl(30, 80%, 60%)',
-        "var(--sn-font,",
-        "var(--sn-font-mono,",
-        "var(--sn-sys-surface-raised,",
-        "var(--sn-sys-outline,",
-        "var(--sn-sys-warning,",
+        'var(--sn-font,',
+        'var(--sn-font-mono,',
+        'var(--sn-sys-surface-raised,',
+        'var(--sn-sys-outline,',
+        'var(--sn-sys-warning,',
         'font-family: monospace',
       ]) {
         assert.equal(source.includes(literal), false, `${relative} must not copy provider styling with ${literal}`);
@@ -680,7 +680,7 @@ describe('portal shell theme contract', () => {
     assert.ok(template.includes('ref="stopBoardBtn"'), 'WorkflowBoard must expose board-level stop automation control');
     assert.ok(template.includes('ref="boardSettings"'), 'WorkflowBoard must expose compact board automation settings');
     assert.ok(template.includes('ref="boardHistory"'), 'WorkflowBoard board automation settings must expose recent board event history');
-    assert.ok(source.includes("stateSync.on(") && source.includes("REALTIME_STATE_KEYS"), 'WorkflowBoard must subscribe to ws/state realtime patches, not poll on a short interval');
+    assert.ok(source.includes('stateSync.on(') && source.includes('REALTIME_STATE_KEYS'), 'WorkflowBoard must subscribe to ws/state realtime patches, not poll on a short interval');
     assert.equal(source.includes('AUTO_REFRESH_INTERVAL_MS'), false, 'WorkflowBoard must not keep the old 15s auto-refresh poll once realtime is wired');
     assert.ok(source.includes('importWorkflowWorkItems'), 'WorkflowBoard must call the shared workflow service import action');
     assert.ok(source.includes('updateWorkflowColumn'), 'WorkflowBoard must persist column settings through the shared workflow service');
@@ -816,16 +816,16 @@ describe('portal shell theme contract', () => {
         'hsl(250, 35%, 50%)',
         'hsl(38, 55%, 42%)',
         'hsl(4, 55%, 48%)',
-        "var(--sn-font,",
-        "var(--sn-font-mono,",
-        "var(--sn-sys-on-surface,",
-        "var(--sn-sys-on-surface-dim,",
-        "var(--sn-sys-success,",
-        "var(--sn-sys-warning,",
-        "var(--sn-sys-danger,",
-        "var(--sn-bg-overlay,",
-        "var(--sn-cat-server,",
-        "var(--sn-cat-data,",
+        'var(--sn-font,',
+        'var(--sn-font-mono,',
+        'var(--sn-sys-on-surface,',
+        'var(--sn-sys-on-surface-dim,',
+        'var(--sn-sys-success,',
+        'var(--sn-sys-warning,',
+        'var(--sn-sys-danger,',
+        'var(--sn-bg-overlay,',
+        'var(--sn-cat-server,',
+        'var(--sn-cat-data,',
         'Georgia',
         "'JetBrains Mono'",
         "'Fira Code'",
@@ -899,7 +899,7 @@ describe('portal shell theme contract', () => {
     let settingsTemplate = fs.readFileSync(path.join(ROOT, 'web/panels/SettingsPanel/SettingsPanel.tpl.js'), 'utf8');
     let settingsSource = fs.readFileSync(path.join(ROOT, 'web/panels/SettingsPanel/SettingsPanel.js'), 'utf8');
     assert.ok(settingsTemplate.includes('<sn-metric'), 'SettingsPanel template metrics must compose library metrics');
-    assert.ok(settingsSource.includes('createElement("sn-metric")'), 'SettingsPanel runtime metrics must compose library metrics');
+    assert.match(settingsSource, /createElement\(['"]sn-metric['"]\)/, 'SettingsPanel runtime metrics must compose library metrics');
     assert.equal(settingsTemplate.includes('pg-stg-metric'), false, 'SettingsPanel template must not copy metric shell classes');
     assert.equal(settingsSource.includes('pg-stg-metric'), false, 'SettingsPanel runtime metrics must not copy metric shell classes');
 

@@ -215,7 +215,7 @@ describe('project scoped frontend data loading', () => {
       assert.equal(source.includes('id="app-sidebar"'), false, `${name} must not mount a global sidebar`);
       assert.equal(source.includes('id="app-layout"'), false, `${name} must not mount a global panel layout`);
     }
-    assert.match(appSource, /import "\.\/components\/PgWorkspace\/PgWorkspace\.js";/);
+    assert.match(appSource, /import ['"]\.\/components\/PgWorkspace\/PgWorkspace\.js['"];/);
     assert.match(routerSource, /function ensureWorkspace\(projectId\)/);
     assert.match(routerSource, /document\.createElement\('pg-workspace'\)/);
     assert.match(routerSource, /workspace\.setAttribute\('project-id', workspaceId\);/);
@@ -242,7 +242,7 @@ describe('project scoped frontend data loading', () => {
     assert.match(indexSource, /<base href="\$\{basePath \|\| '\/'\}">/);
     assert.ok(indexSource.indexOf('<base href=') < indexSource.indexOf('<script type="importmap">'));
     assert.match(indexSource, /src="app\.js\?v=workspace-router-theme-widget-agent-groups-overlay-tool-card-agent-process-v14"/);
-    assert.ok(appSource.includes('import "./common/base-path.js";'));
+    assert.match(appSource, /import ['"]\.\/common\/base-path\.js['"];/);
   });
 
   it('keeps Settings focused on current provider auth and model configuration', () => {
@@ -281,13 +281,13 @@ describe('project scoped frontend data loading', () => {
     let appSource = readSource('web/app.js');
     let uiStateSource = readSource('web/common/ui-state.js');
 
-    assert.match(appSource, /import \{ frameOrTimeout \} from "\.\/common\/frame\.js";/);
+    assert.match(appSource, /import \{ frameOrTimeout \} from ['"]\.\/common\/frame\.js['"];/);
     assert.match(appSource, /registerGlobalParam\('project'\);\n  routeInitialHash\(\);\n\n  frameOrTimeout\(async \(\) => \{/);
     assert.equal(appSource.includes('requestAnimationFrame(async () => {'), false);
-    assert.match(appSource, /import \{ persistLayout, readUiValue, writeStringCache \} from "\.\/common\/ui-state\.js";/);
-    assert.match(appSource, /writeStringCache\("pg-explorer-layout", null\);/);
-    assert.match(appSource, /writeStringCache\("pg-layout-v2", null\);/);
-    assert.match(appSource, /writeStringCache\("pg-layout-v3", null\);/);
+    assert.match(appSource, /import \{ persistLayout, readUiValue, writeStringCache \} from ['"]\.\/common\/ui-state\.js['"];/);
+    assert.match(appSource, /writeStringCache\(['"]pg-explorer-layout['"], null\);/);
+    assert.match(appSource, /writeStringCache\(['"]pg-layout-v2['"], null\);/);
+    assert.match(appSource, /writeStringCache\(['"]pg-layout-v3['"], null\);/);
     assert.equal(appSource.includes('localStorage.removeItem'), false);
     assert.match(uiStateSource, /readJsonCache as readJsonCacheSource/);
     assert.match(uiStateSource, /export function readJsonCache\(key\)[\s\S]*catch \{[\s\S]*return undefined;/);

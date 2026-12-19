@@ -313,10 +313,10 @@ describe('portal localization bootstrap', () => {
     let app = fs.readFileSync(path.join(ROOT, 'web/app.js'), 'utf8');
     let index = fs.readFileSync(path.join(ROOT, 'web/index.html'), 'utf8');
 
-    assert.ok(
-      app.indexOf('from "./common/localization.js";') < app.indexOf('from "symbiote-ui/'),
-      'portal localization must run before symbiote-ui modules load',
-    );
+    let imports = [...app.matchAll(/^import\s+(?:[^;'"`]+?\s+from\s+)?['"]([^'"]+)['"]/gm)].map(match => match[1]);
+    let locale = imports.indexOf('./common/localization.js');
+    let ui = imports.findIndex(name => name.startsWith('symbiote-ui/'));
+    assert.ok(locale >= 0 && locale < ui, 'portal localization must run before symbiote-ui modules load');
     assert.equal(
       /["']symbiote-ui\/ui["']/.test(app),
       false,

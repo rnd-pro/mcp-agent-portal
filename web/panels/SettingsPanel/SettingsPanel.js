@@ -1,16 +1,16 @@
-import { Symbiote } from "@symbiotejs/symbiote";
+import { Symbiote } from '@symbiotejs/symbiote';
 import { formatVoiceCommandList } from 'symbiote-ui/chat/voice-input-defaults.js';
 import { normalizeVoiceCommandSettings } from 'symbiote-ui/chat/voice-settings.js';
 import { sharedUiStyles as cssShared, uiConfirm } from 'symbiote-ui/ui/helpers';
 import 'symbiote-ui/ui/control';
 import 'symbiote-ui/ui/display';
 import 'symbiote-ui/ui/surface';
-import cssLocal from "./SettingsPanel.css.js";
-import template from "./SettingsPanel.tpl.js";
-import "./ProviderKeys.js";
-import "./ProjectsRoot.js";
-import "./ConfigHistory.js";
-import "../../components/GoogleWorkspaceSettings/GoogleWorkspaceSettings.js";
+import cssLocal from './SettingsPanel.css.js';
+import template from './SettingsPanel.tpl.js';
+import './ProviderKeys.js';
+import './ProjectsRoot.js';
+import './ConfigHistory.js';
+import '../../components/GoogleWorkspaceSettings/GoogleWorkspaceSettings.js';
 import {
   getPortalLocaleOptions,
   setPortalLocaleMode,
@@ -39,41 +39,41 @@ function settingsScope(operation) {
   };
 }
 
-function renderMetric(label, value, status = "") {
-  let metric = document.createElement("sn-metric");
-  if (status) metric.setAttribute("status", status);
+function renderMetric(label, value, status = '') {
+  let metric = document.createElement('sn-metric');
+  if (status) metric.setAttribute('status', status);
 
-  let labelEl = document.createElement("span");
-  labelEl.slot = "label";
+  let labelEl = document.createElement('span');
+  labelEl.slot = 'label';
   labelEl.textContent = String(label);
 
-  let valueEl = document.createElement("span");
-  valueEl.slot = "value";
-  valueEl.textContent = String(value ?? "—");
+  let valueEl = document.createElement('span');
+  valueEl.slot = 'value';
+  valueEl.textContent = String(value ?? '—');
 
   metric.append(labelEl, valueEl);
   return metric;
 }
 
-function renderEmptyState(message, variant = "") {
-  let state = document.createElement("sn-empty-state");
+function renderEmptyState(message, variant = '') {
+  let state = document.createElement('sn-empty-state');
   state.textContent = message;
   if (variant) state.classList.add(`stg-empty-${variant}`);
   return state;
 }
 
 function renderIconTextButton(button, icon, label, spinning = false) {
-  let iconEl = document.createElement("span");
+  let iconEl = document.createElement('span');
   iconEl.className = `material-symbols-outlined${spinning ? ' stg-spin' : ''}`;
   iconEl.textContent = icon;
   button.replaceChildren(iconEl, document.createTextNode(` ${label}`));
 }
 
 function renderLink(url, label = url) {
-  let link = document.createElement("a");
+  let link = document.createElement('a');
   link.href = url;
-  link.target = "_blank";
-  link.rel = "noreferrer";
+  link.target = '_blank';
+  link.rel = 'noreferrer';
   link.textContent = label;
   return link;
 }
@@ -166,7 +166,7 @@ export class SettingsPanel extends Symbiote {
   async fetchSettings() {
     this._settingsLoad.begin();
     try {
-      let r = await getJson("/api/settings");
+      let r = await getJson('/api/settings');
       if (r.telegramToken) {
         this.ref.telegramTokenInput.value = r.telegramToken;
       }
@@ -364,9 +364,9 @@ export class SettingsPanel extends Symbiote {
       );
       this._settings = { ...this._settings, agentPortal };
       this._renderNetworkAccess(this._lastNetworkAccess || null);
-      setStatus(this.ref.restartStatus, tPortal('text.networkSettingSaved'), "warning");
+      setStatus(this.ref.restartStatus, tPortal('text.networkSettingSaved'), 'warning');
     } catch (e) {
-      setStatus(this.ref.restartStatus, tPortal('settings.network.saveFailed', { message: e.message }), "error");
+      setStatus(this.ref.restartStatus, tPortal('settings.network.saveFailed', { message: e.message }), 'error');
     }
   }
 
@@ -532,15 +532,15 @@ export class SettingsPanel extends Symbiote {
     let card = this.ref.backendCard;
     if (!this._infoShown) {
       let loading = renderEmptyState(tPortal('text.loading'));
-      loading.classList.add("pg-stg-pulse");
+      loading.classList.add('pg-stg-pulse');
       card.replaceChildren(loading);
     }
     card.setAttribute('aria-busy', 'true');
     try {
       let [info, instances, modelsInfo] = await Promise.all([
-        fetch("/api/project-info").then((res) => res.json()),
-        fetch("/api/instances").then((res) => res.json()),
-        fetch("/api/settings/models").then((res) => res.json()).catch(() => ({ userModels: {}, cliModels: [] })),
+        fetch('/api/project-info').then((res) => res.json()),
+        fetch('/api/instances').then((res) => res.json()),
+        fetch('/api/settings/models').then((res) => res.json()).catch(() => ({ userModels: {}, cliModels: [] })),
       ]);
       
       this._userModels = modelsInfo.userModels || {};
@@ -556,11 +556,11 @@ export class SettingsPanel extends Symbiote {
       }
       
       this.ref.backendCard.replaceChildren(
-        renderMetric(tPortal('text.status'), tPortal('text.running'), "success"),
-        renderMetric(tPortal('text.project'), info.name || "—"),
-        renderMetric(tPortal('text.path'), info.path || "—"),
-        renderMetric("PID", info.pid || "—"),
-        renderMetric(tPortal('text.connectedAgents'), info.agents ?? "—"),
+        renderMetric(tPortal('text.status'), tPortal('text.running'), 'success'),
+        renderMetric(tPortal('text.project'), info.name || '—'),
+        renderMetric(tPortal('text.path'), info.path || '—'),
+        renderMetric('PID', info.pid || '—'),
+        renderMetric(tPortal('text.connectedAgents'), info.agents ?? '—'),
       );
       this._infoShown = true;
       this._renderNetworkAccess(info.networkAccess || null);
@@ -569,13 +569,13 @@ export class SettingsPanel extends Symbiote {
       n.replaceChildren();
       if (Array.isArray(instances) && instances.length > 0) {
         for (let inst of instances) {
-          let uptime = inst.startedAt ? tPortal('settingsNav.minutes', { count: Math.round((Date.now() - inst.startedAt) / 60000) }) : "—";
-          let s = document.createElement("sn-card");
+          let uptime = inst.startedAt ? tPortal('settingsNav.minutes', { count: Math.round((Date.now() - inst.startedAt) / 60000) }) : '—';
+          let s = document.createElement('sn-card');
           s.replaceChildren(
             renderMetric(tPortal('text.name'), inst.name || tPortal('settingsNav.unknownName')),
-            renderMetric(tPortal('text.path'), inst.project || inst.projectPath || "—"),
-            renderMetric("PID", inst.pid),
-            renderMetric(tPortal('text.port'), inst.port ?? "—"),
+            renderMetric(tPortal('text.path'), inst.project || inst.projectPath || '—'),
+            renderMetric('PID', inst.pid),
+            renderMetric(tPortal('text.port'), inst.port ?? '—'),
             renderMetric(tPortal('text.uptime'), uptime),
           );
           n.appendChild(s);
@@ -584,10 +584,10 @@ export class SettingsPanel extends Symbiote {
         n.replaceChildren(renderEmptyState(tPortal('text.noActiveInstances')));
       }
     } catch (t) {
-      console.error("[SettingsPanel] fetch error:", t);
+      console.error('[SettingsPanel] fetch error:', t);
       this._infoShown = false;
       card.replaceChildren(
-        renderEmptyState(tPortal('text.errorWithMessage', { message: t.message }), "error"),
+        renderEmptyState(tPortal('text.errorWithMessage', { message: t.message }), 'error'),
       );
     } finally {
       card.setAttribute('aria-busy', 'false');
@@ -597,7 +597,7 @@ export class SettingsPanel extends Symbiote {
   _renderNetworkAccess(networkAccess) {
     this._lastNetworkAccess = networkAccess;
     if (!networkAccess) {
-      setStatus(this.ref.networkStatus, tPortal('text.networkUnavailable'), "warning");
+      setStatus(this.ref.networkStatus, tPortal('text.networkUnavailable'), 'warning');
       this.ref.networkLinks.replaceChildren();
       return;
     }
@@ -609,9 +609,9 @@ export class SettingsPanel extends Symbiote {
       pending
         ? tPortal('text.networkPendingRestart', { target: requested ? 'LAN' : tPortal('text.loopbackOnly') })
         : active
-          ? tPortal('text.networkLanEnabled', { host: networkAccess.bindHost || "—" })
-          : tPortal('text.networkLanDisabled', { host: networkAccess.bindHost || "127.0.0.1" }),
-      pending ? "warning" : active ? "success" : "muted",
+          ? tPortal('text.networkLanEnabled', { host: networkAccess.bindHost || '—' })
+          : tPortal('text.networkLanDisabled', { host: networkAccess.bindHost || '127.0.0.1' }),
+      pending ? 'warning' : active ? 'success' : 'muted',
     );
 
     let links = [];
@@ -1107,22 +1107,22 @@ export class SettingsPanel extends Symbiote {
   }
 
   async _saveProviderModels() {
-    this._setModelStatus(tPortal('text.saving'), "muted");
+    this._setModelStatus(tPortal('text.saving'), 'muted');
     try {
       await fetch('/api/settings/models', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ provider: this._activeProvider, models: this._userModels[this._activeProvider] || [] })
       });
-      this._setModelStatus(tPortal('text.saveSuccessful'), "success");
+      this._setModelStatus(tPortal('text.saveSuccessful'), 'success');
     } catch (e) {
-      this._setModelStatus(`Error: ${e.message}`, "error");
+      this._setModelStatus(`Error: ${e.message}`, 'error');
     }
   }
 
   async _syncFromCli() {
     let btn = this.ref.syncCliBtn;
-    renderIconTextButton(btn, "sync", tPortal('text.discovering'), true);
+    renderIconTextButton(btn, 'sync', tPortal('text.discovering'), true);
     btn.disabled = true;
     try {
       let response = await fetch('/api/settings/models/refresh', { method: 'POST' });
@@ -1145,11 +1145,11 @@ export class SettingsPanel extends Symbiote {
         offered.includes('opencode') ? tPortal('settings.discoveredOpencode', { count: r.count || 0 }) : '',
         offered.includes('codex') ? tPortal('settings.discoveredCodex', { count: r.codexCount || 0 }) : '',
       ].filter(Boolean);
-      this._setModelStatus(found.length ? tPortal('settings.discovered', { list: found.join(', ') }) : tPortal('settings.discoveryNone'), "accent");
+      this._setModelStatus(found.length ? tPortal('settings.discovered', { list: found.join(', ') }) : tPortal('settings.discoveryNone'), 'accent');
     } catch (e) {
-      this._setModelStatus(`Sync failed: ${e.message}`, "error");
+      this._setModelStatus(`Sync failed: ${e.message}`, 'error');
     } finally {
-      renderIconTextButton(btn, "sync", tPortal('text.discoverUpdate'));
+      renderIconTextButton(btn, 'sync', tPortal('text.discoverUpdate'));
       btn.disabled = false;
     }
   }
@@ -1165,4 +1165,4 @@ export class SettingsPanel extends Symbiote {
 
 SettingsPanel.template = template;
 SettingsPanel.rootStyles = cssShared + cssLocal;
-SettingsPanel.reg("pg-settings-panel");
+SettingsPanel.reg('pg-settings-panel');
