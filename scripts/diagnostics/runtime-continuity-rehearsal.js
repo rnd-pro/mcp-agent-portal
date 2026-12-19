@@ -13,7 +13,7 @@
 //   node scripts/diagnostics/runtime-continuity-rehearsal.js --port 49121 --out <dir> [--keep]
 import fs from 'node:fs';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 
@@ -52,7 +52,6 @@ let run = await startIsolatedRun({
   productEnv: home => ({
     ...harnessIsolatedEnv(home),
     AGENT_PORTAL_PORT: String(port),
-    AGENT_POOL_ADMISSION: 'off',
   }),
 });
 let root = run.root;
@@ -92,10 +91,18 @@ let manifests = {
   c: { commit: syntheticCommit(head, 'c'), version, stateSchema: 1 },
 };
 for (let dir of [binDir, workspace, releases, path.join(home, '.config', 'agent-pool')]) fs.mkdirSync(dir, { recursive: true });
+// TMPDIR may be inside a checkout. The synthetic workspace must not create worktrees in its parent.
+process.env.GIT_CEILING_DIRECTORIES = root;
+let discovery = spawnSync('git', ['rev-parse', '--show-toplevel'], { cwd: workspace });
+if (discovery.error) throw discovery.error;
+if (discovery.status !== 128) throw new Error('Expected a rehearsal workspace outside Git.');
 // The workspace lives in the isolation root under the system temp folder, which the Agent Pool refuses as a
 // cwd by default; this rehearsal-only pool config (in the isolated home) allows it.
 fs.writeFileSync(path.join(home, '.config', 'agent-pool', 'config.json'), JSON.stringify({ safety: { badCwdList: ['/'] } }));
+// The extensionless stub uses require even when TMPDIR is inside a package with type=module.
+fs.writeFileSync(path.join(binDir, 'package.json'), JSON.stringify({ type: 'commonjs' }));
 fs.writeFileSync(path.join(binDir, 'claude'), stubClaudeSource({
+  port,
   stateFile: path.join(root, 'agent-steps.json'),
   effectsFile,
   logFile: agentLog,
@@ -224,9 +231,33 @@ let waitPhase = (id, phases, timeoutMs) => waitFor(() => {
   return record && phases.includes(record.phase) ? record : null;
 }, { timeoutMs, what: `activation ${id} to reach ${phases.join(' or ')}` });
 
+// Only the rehearsal owner takes the closure decision. The CLI stub never posts owner commands.
+async function waitForDone(title) {
+  let pendingRun;
+  await waitFor(async () => {
+    let row = rowOf(title);
+    if (/^done$/i.test(row?.status ?? '')) return true;
+    if (!row?.session) return false;
+    let card = (await api('GET', `/api/workflow-board/card?cardId=${encodeURIComponent(row.session)}`)).body?.card;
+    let runId = card?.metadata?.commitDecisionPending?.runId;
+    if (!runId || card.runs?.some(run => ['running', 'requested', 'recovering'].includes(run.status))) return false;
+    if (pendingRun && runId !== pendingRun) throw new Error(`Audit changed before closure of ${title}.`);
+    pendingRun = runId;
+    let decision = await api('POST', '/api/workflow-board/cards/commit', {
+      cardId: card.id,
+      decision: 'no_commit',
+      reason: 'Synthetic rehearsal with no Git changes.',
+    });
+    if (decision.body?.error === 'card_changed') return false;
+    if (!decision.body?.ok) throw new Error(`Failed to close ${title}: ${decision.body?.error}`);
+    mark('owner_no_commit', { title });
+    return false;
+  }, { intervalMs: 500, timeoutMs: 400_000, what: `${title} to be Done` });
+}
+
 let parked = null;
 try {
-  // 1. Generation 1 runs release A and takes the first row.
+  // 1. Generation 1 runs release A and parks a live task before taking the release task.
   let first = startRelease({ releaseDir: path.join(releases, 'a'), projectRoot: workspace, port, generation: 1, activationId: null, logFile: path.join(outDir, 'backend-g1.log') });
   started.push(first.identity);
   let gate = await healthGate({ port, expect: { generation: 1, commit: manifests.a.commit }, timeoutMs: 60_000 });
@@ -234,25 +265,28 @@ try {
   if (!gate.ok) throw new Error(`Generation 1 is not healthy: ${gate.reason}`);
   report.health = (await api('GET', '/api/health')).body?.runtime;
 
-  addRow({ title: 'Stage the next Portal release', assignee: 'portal-rehearsal', status: 'To do', description: 'Build and stage the release.' });
+  // Confirm a real run before pausing it. A single available host slot must suffice to stage B.
   addRow({ title: PAUSED_AT_INTAKE, assignee: 'portal-rehearsal', status: 'Paused', description: 'Waits in Paused until the owner moves it to New.' });
   addRow({ title: PAUSED_RUNNING, assignee: 'portal-rehearsal', status: 'To do', description: 'Paused by the owner while its agent runs.' });
-  mark('row1_added');
-  await waitFor(() => fs.existsSync(path.join(releases, 'b', 'release.json')), { timeoutMs: 240_000, what: 'the agent to stage release B' });
-  mark('release_b_staged');
-  let cardId = rowOf('Stage the next Portal release').session;
-  await setCandidate(cardId, { commit: manifests.b.commit, releaseDir: path.join(releases, 'b') });
-  mark('candidate_recorded', { cardId });
-
-  // The owner pauses the second row while its card runs: the card is held before the handover.
-  let pausedCardId = rowOf(PAUSED_RUNNING).session;
-  let atPause = await paused.sample(PAUSED_RUNNING);
+  let atPause = await waitFor(async () => {
+    let seen = await paused.sample(PAUSED_RUNNING);
+    return seen.liveRuns ? seen : null;
+  }, { timeoutMs: 240_000, intervalMs: 150, what: 'the first live run before pausing' });
+  let pausedCardId = atPause.cardId;
   setStatus(PAUSED_RUNNING, 'Paused');
   let pauseAt = mark('paused_running_row', { cardId: pausedCardId, liveRuns: atPause.liveRuns });
   let held = await paused.held(PAUSED_RUNNING);
   mark('paused_row_held', { afterPauseMs: held.at - pauseAt });
   parked = paused.watchParked(PAUSED_RUNNING, { claimToken: held.claimToken, effects: held.effects });
   report.paused = { cardId: pausedCardId, atPause, held };
+
+  addRow({ title: 'Stage the next Portal release', assignee: 'portal-rehearsal', status: 'To do', description: 'Build and stage the release.' });
+  mark('row1_added');
+  await waitFor(() => fs.existsSync(path.join(releases, 'b', 'release.json')), { timeoutMs: 240_000, what: 'the agent to stage release B' });
+  mark('release_b_staged');
+  let cardId = rowOf('Stage the next Portal release').session;
+  await setCandidate(cardId, { commit: manifests.b.commit, releaseDir: path.join(releases, 'b') });
+  mark('candidate_recorded', { cardId });
 
   // 2. The owner activates B: drain at a checkpoint, snapshot, activator, health gate.
   let applyAt = mark('owner_apply');
@@ -289,13 +323,13 @@ try {
   report.fence = { generation: readGeneration(stateDir).generation, g1Alive, write: fencedWrite, rowsUnchanged: fs.readFileSync(tasksFile, 'utf8') === rowsBefore };
   mark('generation_fence', { refused: fencedWrite.refused, g1Alive });
 
-  await waitFor(() => rowOf('Row added mid-handover')?.claim, { timeoutMs: 60_000, what: 'the mid-handover row to be claimed' });
-  let row2ClaimAt = rows.firstClaimAt('Row added mid-handover') ?? Date.now();
+  // On a one-slot host the first card must release its slot. The watcher timestamps intake independently.
+  await waitForDone('Stage the next Portal release');
+  mark('row1_done');
+  let row2ClaimAt = await waitFor(() => rows.firstClaimAt('Row added mid-handover'), { timeoutMs: 60_000, what: 'the mid-handover row to be claimed' });
   report.pickup = { afterRowAddedMs: row2ClaimAt - row2At, afterHandoverMs: row2ClaimAt - committedAt, pollIntervalMs: 1000, settleMs: 1500 };
   mark('row2_claimed', report.pickup);
-  await waitFor(() => /^done$/i.test(rowOf('Stage the next Portal release')?.status ?? ''), { timeoutMs: 400_000, what: 'row 1 to be Done' });
-  mark('row1_done');
-  await waitFor(() => /^done$/i.test(rowOf('Row added mid-handover')?.status ?? ''), { timeoutMs: 400_000, what: 'row 2 to be Done' });
+  await waitForDone('Row added mid-handover');
   mark('row2_done');
 
   // Paused rows: the one added in Paused was never claimed; the paused one stayed parked across the handover.
@@ -306,8 +340,6 @@ try {
   setStatus(PAUSED_AT_INTAKE, 'New');
   setStatus(PAUSED_RUNNING, 'New');
   let toNewAt = mark('paused_rows_to_new', { parkedSamples: report.paused.parkedAcrossHandover.samples, violations: report.paused.parkedAcrossHandover.violations.length });
-  await waitFor(() => rowOf(PAUSED_AT_INTAKE)?.claim, { timeoutMs: 60_000, what: 'the row added in Paused to be claimed after New' });
-  mark('paused_at_intake_claimed', { afterNewMs: (rows.firstClaimAt(PAUSED_AT_INTAKE) ?? Date.now()) - toNewAt });
 
   // Paused again while its agent runs the execute stage: the agent stops at its next checkpoint, and the row
   // stays parked for longer than one board tick until it moves to New.
@@ -317,15 +349,18 @@ try {
   let heldMid = await paused.held(PAUSED_RUNNING);
   let stopped = await waitFor(() => paused.agentEvent(session, 'suspended', midPauseAt), { timeoutMs: 5000, what: 'the paused agent to stop at its checkpoint' }).catch(() => null);
   mark('paused_agent_stopped', { atStep: stopped?.step ?? null, afterPauseMs: stopped ? stopped.at - midPauseAt : null });
-  let parkedMid = paused.watchParked(PAUSED_RUNNING, { claimToken: heldMid.claimToken, sessions: [session], effects: (await paused.sample(PAUSED_RUNNING, [session])).effects });
-  await new Promise(resolve => setTimeout(resolve, PARKED_MS));
-  report.paused.midExecute = { session, heldAfterMs: heldMid.at - midPauseAt, stopped, parked: parkedMid.stop() };
+  parked = paused.watchParked(PAUSED_RUNNING, { claimToken: heldMid.claimToken, sessions: [session], effects: (await paused.sample(PAUSED_RUNNING, [session])).effects });
+  let parkedAt = Date.now();
+  let claimAt = await waitFor(() => rows.firstClaimAt(PAUSED_AT_INTAKE), { timeoutMs: 60_000, what: 'the row added in Paused to be claimed after New' });
+  mark('paused_at_intake_claimed', { afterNewMs: claimAt - toNewAt });
+  await waitForDone(PAUSED_AT_INTAKE);
+  mark('paused_at_intake_done');
+  await new Promise(resolve => setTimeout(resolve, Math.max(0, parkedAt + PARKED_MS - Date.now())));
+  report.paused.midExecute = { session, heldAfterMs: heldMid.at - midPauseAt, stopped, parked: parked.stop() };
   setStatus(PAUSED_RUNNING, 'New');
   let resumeAt = mark('paused_row_to_new_again', { parkedSamples: report.paused.midExecute.parked.samples, violations: report.paused.midExecute.parked.violations.length });
-  await waitFor(() => /^done$/i.test(rowOf(PAUSED_RUNNING)?.status ?? ''), { timeoutMs: 400_000, what: 'the paused running row to be Done' });
+  await waitForDone(PAUSED_RUNNING);
   mark('paused_running_done');
-  await waitFor(() => /^done$/i.test(rowOf(PAUSED_AT_INTAKE)?.status ?? ''), { timeoutMs: 400_000, what: 'the row added in Paused to be Done' });
-  mark('paused_at_intake_done');
   let resumedStart = paused.agentEvent(session, 'start', resumeAt, true);
   report.paused.resumed = {
     resumedSession: Boolean(resumedStart),
@@ -361,6 +396,7 @@ try {
   mark('offline_rollback_ended', { phase: offline?.phase, rollbackMs: offline?.result?.rollbackMs });
   report.finalIdentity = (await api('GET', '/api/runtime/continuity')).body?.identity;
 } catch (error) {
+  process.exitCode = 1;
   report.error = error.stack ?? String(error);
   mark('error', { message: error.message });
   let cardIds = JSON.parse(fs.readFileSync(tasksFile, 'utf8')).map(row => row.session).filter(Boolean);

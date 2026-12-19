@@ -110,6 +110,7 @@ export function createBoardHarness(options = {}) {
 
   async function close() {
     await sg.flushChatWrites();
+    while (sg._walFlushing) await new Promise(resolve => setImmediate(resolve));
     sg.flush();
   }
 
