@@ -4,6 +4,7 @@ import { isDeepStrictEqual } from 'node:util';
 import path from 'node:path';
 import { validKey } from '../../../iso/portal-view.js';
 import { execFileSync, spawn } from 'node:child_process';
+import { isIsolationMode } from '../../../../packages/agent-pool-mcp/src/isolation/path-guard.js';
 import {
   getAgentPortalConfig,
   getAnthropicGatewayConfig,
@@ -14,7 +15,15 @@ import {
 import { copyGroup, BUILTIN_GROUP_IDS } from '../../../../packages/agent-pool-mcp/src/tools/groups.js';
 import { hostGroups, trackerGroup } from '../../resource-policy/execution-groups.js';
 import { getStateGraph } from '../../state-graph.js';
-import { discoverOpenCodeModels, getCLIModels, getDefaultProviderModels, discoverCodexModels, getCachedCodexModels, getCodexDiscoveryStatus } from '../../adapters/index.js';
+import {
+  discoverCodexModels,
+  discoverOpenCodeModels,
+  getCachedCodexModels,
+  getCLIModels,
+  getCodexDiscoveryStatus,
+  getDefaultProviderModels,
+  prepareCodexMetadata,
+} from '../../adapters/index.js';
 import { json, parseBody } from './http.js';
 import { validateProjectsRoot } from './project-root-routes.js';
 import { createClaudeDirectEnv } from '../../../../packages/agent-pool-mcp/src/runner/provider-config.js';
@@ -220,8 +229,15 @@ export function policyModelIds(policy) {
   ]));
 }
 
+// Keep local auth hints in model responses without invoking version or login checks in isolation.
+function readModelAuthStatus() {
+  if (isIsolationMode()) return getProviderAuthStatus({ commandVersion: () => null });
+  return getProviderAuthStatus();
+}
+
 export function createSettingsRoutes(ctx = {}) {
   let providerAuthStatusReader = ctx.getProviderAuthStatus || getProviderAuthStatus;
+  let modelAuthStatusReader = ctx.getProviderAuthStatus || readModelAuthStatus;
   let claudeAuthLoginStarter = ctx.startClaudeAuthLogin || startClaudeAuthLogin;
 
   return {
@@ -309,11 +325,7 @@ export function createSettingsRoutes(ctx = {}) {
     'GET /api/settings/models': async (_req, res) => {
       let providers = readProviderSettings();
       let codexEnabled = isProviderEnabled('codex', providers);
-      if (codexEnabled) {
-        try {
-          await discoverCodexModels();
-        } catch {}
-      }
+      await prepareCodexMetadata(providers);
       let sg = getStateGraph();
       let userModels = sg.getAllProviderModels();
       let cliModels = getCLIModels();
@@ -325,7 +337,7 @@ export function createSettingsRoutes(ctx = {}) {
         codexDiscovery: codexEnabled ? getCodexDiscoveryStatus() : DISABLED_DISCOVERY,
         defaultModels: getDefaultProviderModels(),
         policyModels: policyModelIds(readModelRouting()),
-        providerAuth: providerAuthStatusReader(),
+        providerAuth: modelAuthStatusReader(),
         providers,
       });
     },
@@ -450,7 +462,7 @@ export function createSettingsRoutes(ctx = {}) {
         errors,
         defaultModels: getDefaultProviderModels(),
         policyModels: policyModelIds(readModelRouting()),
-        providerAuth: providerAuthStatusReader(),
+        providerAuth: modelAuthStatusReader(),
         providers,
       });
     },

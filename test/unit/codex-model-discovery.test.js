@@ -1,67 +1,28 @@
 import { afterEach, beforeEach, describe, it, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import childProcess from 'node:child_process';
-import EventEmitter from 'node:events';
+import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
+import os from 'node:os';
+import path from 'node:path';
+import { emitJson, installCatalogSpawn, mockProcess, modelFixture } from '../setup/codex-model-catalog.js';
 
-function modelFixture(id, overrides = {}) {
-  return {
-    id,
-    model: id,
-    displayName: id.toUpperCase(),
-    description: `${id} description`,
-    hidden: false,
-    isDefault: false,
-    supportedReasoningEfforts: [
-      { reasoningEffort: 'low', description: 'Low reasoning' },
-      { reasoningEffort: 'high', description: 'High reasoning' },
-    ],
-    defaultReasoningEffort: 'low',
-    serviceTiers: [{ id: 'priority', name: 'Fast', description: 'Priority lane' }],
-    defaultServiceTier: null,
-    inputModalities: ['text', 'image'],
-    supportsPersonality: false,
-    ...overrides,
-  };
+function setProviders(t, providers) {
+  let previous = process.env.AGENT_POOL_PROVIDERS;
+  t.after(() => {
+    if (previous === undefined) delete process.env.AGENT_POOL_PROVIDERS;
+    else process.env.AGENT_POOL_PROVIDERS = previous;
+  });
+  process.env.AGENT_POOL_PROVIDERS = providers;
 }
 
-function mockProcess(onWrite = () => {}) {
-  let processHandle = new EventEmitter();
-  processHandle.stdin = new EventEmitter();
-  processHandle.stdin.write = mock.fn(chunk => onWrite(JSON.parse(chunk.toString()), processHandle));
-  processHandle.stdin.end = mock.fn();
-  processHandle.stdout = new EventEmitter();
-  processHandle.stderr = new EventEmitter();
-  processHandle.kill = mock.fn();
-  return processHandle;
-}
-
-function emitJson(processHandle, value) {
-  process.nextTick(() => processHandle.stdout.emit('data', `${JSON.stringify(value)}\n`));
-}
-
-function installCatalogSpawn({ generation = 1, writes = [] } = {}) {
-  return mock.method(childProcess, 'spawn', () => mockProcess((request, processHandle) => {
-    writes.push(request);
-    if (request.method === 'initialize') {
-      emitJson(processHandle, { id: request.id, result: { userAgent: 'Codex' } });
-      emitJson(processHandle, { method: 'remoteControl/status/changed', params: { status: 'disconnected' } });
-      return;
-    }
-    if (request.method !== 'model/list') return;
-    let firstPage = !request.params.cursor;
-    emitJson(processHandle, {
-      id: request.id,
-      result: {
-        data: firstPage
-          ? [modelFixture(`gpt-sol-${generation}`, { isDefault: true })]
-          : [
-              modelFixture(`gpt-luna-${generation}`, { serviceTiers: [] }),
-              modelFixture('codex-auto-review', { hidden: true, serviceTiers: [] }),
-            ],
-        nextCursor: firstPage ? 'page-2' : null,
-      },
-    });
-  }));
+async function readResponse(route) {
+  let result;
+  await route({}, {
+    writeHead(status) { assert.equal(status, 200); },
+    end(body) { result = JSON.parse(body); },
+  });
+  return result;
 }
 
 describe('Codex model discovery', () => {
@@ -249,115 +210,126 @@ describe('Codex model discovery', () => {
     assert.equal(generation, 2);
   });
 
-  it('returns a shared settings response with visible models and discovery state', async (t) => {
-    let enabledProviders = process.env.AGENT_POOL_PROVIDERS;
-    t.after(() => {
-      if (enabledProviders === undefined) delete process.env.AGENT_POOL_PROVIDERS;
-      else process.env.AGENT_POOL_PROVIDERS = enabledProviders;
-    });
-    process.env.AGENT_POOL_PROVIDERS = 'claude,codex';
+  it('keeps isolated imports and reads passive, including auth hints, until an explicit refresh', async t => {
+    setProviders(t, 'claude,codex,antigravity,kimi,opencode');
     let discovery = await import('../../src/node/adapters/codex-discovery.js');
     discovery.clearCodexDiscoveryCache();
-    await discovery.discoverCodexModels();
-    let { createSettingsRoutes } = await import('../../src/node/server/routes/settings-routes.js');
-    let routes = createSettingsRoutes({
-      getProviderAuthStatus: () => ({ providers: {} }),
-    });
-    let status;
-    let payload;
-    let response = {
-      writeHead(code) { status = code; },
-      end(body) { payload = JSON.parse(body); },
+    let unexpected = [];
+    let refuse = command => {
+      unexpected.push(command);
+      throw new Error('Unexpected provider call');
     };
+    mock.method(childProcess, 'execFile', refuse);
+    mock.method(childProcess, 'execFileSync', refuse);
+    mock.method(globalThis, 'fetch', refuse);
+    // The adapters and auth readers use both named and default child_process imports.
+    syncBuiltinESMExports();
+    t.after(() => {
+      mock.restoreAll();
+      syncBuiltinESMExports();
+    });
+    let { createCoreRoutes } = await import('../../src/node/server/routes/core-routes.js');
+    let { createSettingsRoutes } = await import('../../src/node/server/routes/settings-routes.js');
+    let types = createCoreRoutes({})['GET /api/adapter/types'];
+    let settings = createSettingsRoutes();
+    let read = settings['GET /api/settings/models'];
+    let cold = await readResponse(types);
+    let initial = await readResponse(read);
 
-    await routes['GET /api/settings/models']({}, response);
+    assert.equal(childProcess.spawn.mock.callCount(), 0);
+    assert.deepEqual(unexpected, []);
+    assert.deepEqual(initial.codexModels, []);
+    assert.deepEqual(initial.codexDiscovery, { status: 'stale', error: null, timestamp: 0 });
+    assert.deepEqual(cold.metadata.codex.discovery, initial.codexDiscovery);
+    assert.equal(initial.providerAuth.providers.claude.loggedIn, null);
+    assert.equal(initial.providerAuth.providers.opencode.version, null);
+    assert.ok(initial.userModels);
+    assert.ok(initial.defaultModels);
 
-    assert.equal(status, 200);
-    assert.equal(payload.codexModels.some(model => model.hidden), false);
-    assert.equal(payload.codexDiscovery.status, 'ready');
-    assert.ok(payload.userModels);
-    assert.ok(payload.defaultModels);
+    let refreshed = await readResponse(settings['POST /api/settings/models/refresh']);
+    assert.equal(refreshed.ok, true);
+    assert.equal(refreshed.codexDiscovery.status, 'ready');
+    assert.deepEqual(refreshed.codexModels.map(model => model.id), ['gpt-sol-1', 'gpt-luna-1']);
+    let warm = await readResponse(types);
+    let cached = await readResponse(read);
+    assert.deepEqual(warm.metadata.codex.models, refreshed.codexModels);
+    assert.deepEqual(cached.codexModels, refreshed.codexModels);
+    assert.deepEqual(cached.codexDiscovery, refreshed.codexDiscovery);
+
+    t.mock.timers.enable({ apis: ['Date'], now: refreshed.codexDiscovery.timestamp });
+    t.mock.timers.tick(31000);
+    let expired = await readResponse(read);
+    assert.equal(expired.codexDiscovery.status, 'stale');
+    assert.deepEqual(expired.codexModels, refreshed.codexModels);
+    assert.deepEqual((await readResponse(types)).metadata.codex.discovery, expired.codexDiscovery);
+    assert.deepEqual(childProcess.spawn.mock.calls.map(call => call.arguments[0]), ['codex']);
+    assert.deepEqual(unexpected, []);
   });
 
-  it('neither starts nor reports Codex discovery while the policy disables Codex', async (t) => {
-    let enabledProviders = process.env.AGENT_POOL_PROVIDERS;
-    t.after(() => {
-      if (enabledProviders === undefined) delete process.env.AGENT_POOL_PROVIDERS;
-      else process.env.AGENT_POOL_PROVIDERS = enabledProviders;
-    });
-    process.env.AGENT_POOL_PROVIDERS = 'claude';
-    mock.restoreAll();
-    let spawned = 0;
-    mock.method(childProcess, 'spawn', () => {
-      spawned += 1;
-      return mockProcess((request, processHandle) => {
-        if (request.method === 'initialize') emitJson(processHandle, { jsonrpc: '2.0', id: 1, error: { message: 'spawn codex ENOENT' } });
-      });
-    });
-    let discovery = await import('../../src/node/adapters/codex-discovery.js');
-    discovery.clearCodexDiscoveryCache();
+  it('neither starts nor reports Codex discovery while the policy disables Codex', async t => {
+    setProviders(t, 'claude');
+    let { createCoreRoutes } = await import('../../src/node/server/routes/core-routes.js');
     let { createSettingsRoutes } = await import('../../src/node/server/routes/settings-routes.js');
     let routes = createSettingsRoutes({
       getProviderAuthStatus: () => ({ providers: {} }),
     });
-    let payloads = [];
-    let response = () => ({
-      writeHead() {},
-      end(body) { payloads.push(JSON.parse(body)); },
-    });
+    let types = await readResponse(createCoreRoutes({})['GET /api/adapter/types']);
+    let models = await readResponse(routes['GET /api/settings/models']);
+    let refresh = await readResponse(routes['POST /api/settings/models/refresh']);
 
-    await routes['GET /api/settings/models']({}, response());
-    await routes['POST /api/settings/models/refresh']({}, response());
-
-    assert.equal(spawned, 0, 'no Codex or OpenCode process is started');
-    for (let payload of payloads) {
+    assert.equal(childProcess.spawn.mock.callCount(), 0);
+    assert.equal(types.metadata.codex, undefined);
+    for (let payload of [models, refresh]) {
       assert.deepEqual(payload.codexDiscovery, { status: 'disabled', error: null });
       assert.deepEqual(payload.providers.enabled, ['claude']);
+      assert.deepEqual(payload.providerAuth, { providers: {} });
     }
-    assert.deepEqual(payloads[1].errors, {}, 'a disabled provider is no discovery failure');
+    assert.deepEqual(refresh.errors, {}, 'a disabled provider is no discovery failure');
   });
 
-  it('awaits cold Codex discovery before returning adapter metadata', async (t) => {
-    // Codex is disabled by default; the adapter metadata offers it only when enabled.
-    let enabledProviders = process.env.AGENT_POOL_PROVIDERS;
-    t.after(() => {
-      if (enabledProviders === undefined) delete process.env.AGENT_POOL_PROVIDERS;
-      else process.env.AGENT_POOL_PROVIDERS = enabledProviders;
+  it('awaits cold Codex discovery and reuses the cache in the ordinary profile', t => {
+    // A separate process exercises the ordinary profile without changing the test runner's guards.
+    let home = fs.mkdtempSync(path.join(os.tmpdir(), 'portal-models-'));
+    t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+    let bin = path.join(home, 'bin');
+    fs.mkdirSync(bin);
+    let script = `
+      import { installCatalogSpawn } from './test/setup/codex-model-catalog.js';
+      globalThis.fetch = () => { throw new Error('Unexpected network call'); };
+      let spawn = installCatalogSpawn();
+      let { createCoreRoutes } = await import('./src/node/server/routes/core-routes.js');
+      let route = createCoreRoutes({})['GET /api/adapter/types'];
+      let reads = [];
+      let response = {
+        writeHead() {},
+        end(body) {
+          let launches = spawn.mock.calls.map(call => call.arguments[0]);
+          reads.push({ launches, codex: JSON.parse(body).metadata.codex });
+        },
+      };
+      await route({}, response);
+      process.env.AGENT_POOL_PROVIDERS = 'claude,codex';
+      await route({}, response);
+      await route({}, response);
+      process.stdout.write(JSON.stringify(reads));
+    `;
+    let result = childProcess.execFileSync(process.execPath, ['--input-type=module', '-e', script], {
+      cwd: path.resolve(import.meta.dirname, '../..'),
+      env: { HOME: home, USERPROFILE: home, PATH: bin, AGENT_POOL_PROVIDERS: 'claude' },
+      encoding: 'utf8',
+      timeout: 15000,
     });
-    process.env.AGENT_POOL_PROVIDERS = 'claude,codex';
-    mock.restoreAll();
-    mock.method(childProcess, 'spawn', () => mockProcess((request, processHandle) => {
-      if (request.method === 'initialize') {
-        setTimeout(() => processHandle.stdout.emit('data', `${JSON.stringify({ id: 1, result: {} })}\n`), 10);
-      }
-      if (request.method === 'model/list') {
-        setTimeout(() => processHandle.stdout.emit('data', `${JSON.stringify({
-          id: request.id,
-          result: { data: [modelFixture('cold-model', { isDefault: true })] },
-        })}\n`), 10);
-      }
-    }));
-    let discovery = await import('../../src/node/adapters/codex-discovery.js');
-    discovery.clearCodexDiscoveryCache();
-    let { createCoreRoutes } = await import('../../src/node/server/routes/core-routes.js');
-    let routes = createCoreRoutes({
-      projectRoot: process.cwd(),
-      proxyManager: { servers: new Map(), monitors: new Map(), getHealthStatus: () => ({}) },
-    });
-    let payload;
-    let response = {
-      writeHead() {},
-      end(body) { payload = JSON.parse(body); },
-    };
-
-    await routes['GET /api/adapter/types']({}, response);
-
-    let models = payload.metadata.codex.parameters.find(parameter => parameter.id === 'model').options;
-    assert.ok(models.some(option => option.val === 'cold-model'));
+    let [disabled, cold, warm] = JSON.parse(result);
+    assert.deepEqual(disabled, { launches: [] });
+    assert.deepEqual(cold.launches, ['codex']);
+    assert.equal(cold.codex.discovery.status, 'ready');
+    let models = cold.codex.parameters.find(parameter => parameter.id === 'model').options;
+    assert.ok(models.some(option => option.val === 'gpt-sol-1'));
     assert.deepEqual(
-      payload.metadata.codex.parameters.find(parameter => parameter.id === 'reasoningEffort').optionsByModel.default,
+      cold.codex.parameters.find(parameter => parameter.id === 'reasoningEffort').optionsByModel.default,
       ['default', 'low', 'high'],
     );
+    assert.deepEqual(warm, cold);
   });
 });
 

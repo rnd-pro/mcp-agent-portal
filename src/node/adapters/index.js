@@ -514,9 +514,22 @@ export function listAdapterTypes() {
   return { types, metadata };
 }
 
-// Pre-warm the cache on module load so that getEffectiveModels has metadata available 
-// immediately for the initial /api/adapter/types request when a chat opens.
-discoverOpenCodeModels().catch(() => {});
-discoverAntigravityModels().catch(() => {});
-discoverCodexModels().catch(() => {});
-discoverKimiModels().catch(() => {});
+/**
+ * Serve passive reads from the current cache in isolation. A normal cold read waits for discovery,
+ * which records its own errors for the metadata response. Explicit refresh has a separate route.
+ * @param {ReturnType<typeof readProviderSettings>} [providers]
+ * @returns {Promise<void>}
+ */
+export async function prepareCodexMetadata(providers) {
+  if (isIsolationMode() || !isProviderEnabled('codex', providers)) return;
+  await discoverCodexModels().catch(() => {});
+}
+
+// An import must not launch provider CLIs or contact model catalogs in an isolated run.
+if (!isIsolationMode()) {
+  let providers = readProviderSettings();
+  if (isProviderEnabled('opencode', providers)) discoverOpenCodeModels().catch(() => {});
+  if (isProviderEnabled('antigravity', providers)) discoverAntigravityModels().catch(() => {});
+  prepareCodexMetadata(providers);
+  if (isProviderEnabled('kimi', providers)) discoverKimiModels().catch(() => {});
+}

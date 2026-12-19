@@ -212,6 +212,8 @@ npm start
 
 #### Isolated browser and history checks
 
+In an isolated test or review profile, adapter imports and reads of `/api/adapter/types` or `/api/settings/models` use the local model catalog without starting provider CLIs. Model responses skip version and login probes. A missing version there does not establish that a CLI is absent. An explicit model refresh can still start an enabled provider.
+
 In an isolated test or review profile, `PORTAL_UI_CYCLE=1` switches live dashboard reads to one authenticated `/portal/mux` WebSocket per window. Board changes and project counts arrive together. Commands use HTTP with request IDs. Older chat pages and tool details load on demand. The public demo does not open this socket.
 
 After a lost response the chat checks the original request ID. A direct adapter lookup reads the recorded outcome without launching the adapter, even when it has gone offline. If the outcome is unknown, check the chat before sending again. After switching off the journal, reload open windows before issuing new commands.
