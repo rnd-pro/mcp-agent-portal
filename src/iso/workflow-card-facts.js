@@ -26,6 +26,14 @@ const RUNNING_STATUSES = new Set([
   'running',
   'recovering',
 ]);
+const COMPLETED_RUN_STATUSES = new Set([
+  'completed',
+  'error',
+  'failed',
+  'cancelled',
+  'stopped',
+  'lost',
+]);
 
 function asArray(value) {
   return Array.isArray(value) ? value : [];
@@ -220,6 +228,39 @@ export function ownerInterventions(events = []) {
   };
 }
 
+function runTimestamp(value) {
+  if (typeof value === 'number') return Number.isSafeInteger(value) && value >= 0 ? value : null;
+  if (typeof value !== 'string') return null;
+  let timestamp = Date.parse(value);
+  if (!Number.isFinite(timestamp) || timestamp < 0) return null;
+  let iso = new Date(timestamp).toISOString();
+  return value === iso || value === iso.replace('.000Z', 'Z') ? timestamp : null;
+}
+
+function hasCompletedRun(run) {
+  let status = text(run.status);
+  if (RUNNING_STATUSES.has(status)) return false;
+  return run.completedAt != null || COMPLETED_RUN_STATUSES.has(status);
+}
+
+function completedStageTime(runs, stage) {
+  let seen = new Set();
+  let total = null;
+  for (let run of runs) {
+    if (runStage(run) !== stage) continue;
+    if (!hasCompletedRun(run)) continue;
+    let id = text(run.id);
+    if (!id) return null;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    let start = runTimestamp(run.startedAt);
+    let end = runTimestamp(run.completedAt);
+    if (start === null || end === null || end < start) return null;
+    total = (total ?? 0) + (end - start);
+  }
+  return total;
+}
+
 /**
  * Time, attempts, rework, first-pass acceptance and owner interventions of a card.
  * @param {object} card
@@ -245,6 +286,8 @@ export function cardWorkMetrics(card, { now = Date.now(), auditPassed = null } =
   let interventions = ownerInterventions(card.events);
   return {
     activeMs,
+    executeMs: completedStageTime(runs, 'execute'),
+    auditMs: completedStageTime(runs, 'audit'),
     waitingMs: elapsedMs === null ? null : Math.max(0, elapsedMs - activeMs),
     attempts: runs.length,
     executeRuns,

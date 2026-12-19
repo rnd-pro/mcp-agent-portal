@@ -118,6 +118,14 @@ export function createInspectorFactRows(card = {}, board = null, { now = Date.no
     }),
   });
   rows.push({
+    key: 'stageTime',
+    label: tPortal('inspector.stageTime'),
+    value: tPortal('inspector.stageTimeValue', {
+      execute: formatMs(metrics.executeMs),
+      audit: formatMs(metrics.auditMs),
+    }),
+  });
+  rows.push({
     key: 'attempts',
     label: tPortal('inspector.attempts'),
     value: tPortal('inspector.attemptsValue', {
