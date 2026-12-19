@@ -1261,7 +1261,11 @@ export function addWorkflowUsage(total, usage) {
 /** Complexity levels the model routing policy reads (Agent Pool src/runner/model-routing.js). */
 export const WORKFLOW_COMPLEXITY_LEVELS = ['low', 'normal', 'high'];
 
-const WORKFLOW_ROUTING_TEXT_FIELDS = ['provider', 'model', 'tier', 'stage', 'role', 'projectId', 'complexity', 'source', 'reason', 'message', 'kind', 'subagentModel', 'resolvedBy', 'billing', 'reasoningEffort', 'requestedReasoningEffort', 'reasoningEffortSource'];
+const WORKFLOW_ROUTING_TEXT_FIELDS = [
+  'provider', 'model', 'tier', 'stage', 'role', 'projectId', 'complexity', 'source', 'reason',
+  'message', 'kind', 'subagentModel', 'resolvedBy', 'billing', 'billingPolicy', 'reasoningEffort',
+  'requestedReasoningEffort', 'reasoningEffortSource',
+];
 const WORKFLOW_ROUTING_SOURCE_FIELDS = ['provider', 'model', 'tier', 'maxTier', 'approvalMode', 'limits'];
 
 /**

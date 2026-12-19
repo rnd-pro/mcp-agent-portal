@@ -99,6 +99,7 @@ export function createInspectorFactRows(card = {}, board = null, { now = Date.no
       value: tPortal('inspector.billingValue', {
         subscription: formatTokens(usage.total.subscriptionTokens) || '0',
         api: formatTokens(usage.total.otherBillingTokens) || '0',
+        unknown: formatTokens(usage.total.unknownBillingTokens) || '0',
         cost: usage.total.cost === null ? '-' : `$${usage.total.cost.toFixed(2)}`,
       }),
     });

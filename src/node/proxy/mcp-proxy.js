@@ -14,7 +14,7 @@ import { logTrajectory } from '../mlops/flywheel.js';
 import { findInRegistry } from '../server/marketplace-registry.js';
 import { getSkillsRoot, getTeamMemoryRoot } from '../../../packages/agent-pool-mcp/src/runtime/paths.js';
 import { ChatWsServer } from './chat-ws-server.js';
-import { TaskRouter } from './task-router.js';
+import { isTerminalTaskNotificationType, TaskRouter } from './task-router.js';
 import { MCPMultiplexer } from './mcp-multiplexer.js';
 import { describeServerRuntime, resolveServerLaunch } from './bundled-servers.js';
 import { resolveRequestedPort } from '../server/network-access.js';
@@ -550,7 +550,10 @@ export class MCPProxyManager {
         if (line.startsWith('__TASK_NOTIFY__')) {
           try {
             let msg = JSON.parse(line.slice('__TASK_NOTIFY__'.length));
-            if (this.taskRouter) this.taskRouter.route(msg);
+            // Agent Pool settles on stderr. Its payload must stay off the MCP multiplexers.
+            if (msg.method === 'notifications/task/event') {
+              this.#routeTaskEvent(msg, isTerminalTaskNotificationType(msg.params?.type));
+            }
           } catch (err) {
             console.error(`[${serverName}] Failed to parse __TASK_NOTIFY__:`, err.message);
           }
@@ -688,6 +691,13 @@ export class MCPProxyManager {
     }
   }
 
+  #routeTaskEvent(msg, wake) {
+    this.taskRouter?.route(msg);
+    if (!wake || !msg.params?.taskId) return;
+    this.ensureWorkflowReconcileTick();
+    this.workflowBoardService?.reconcileTick?.requestTick?.();
+  }
+
   /**
    * A message from a server (child stdout or in-process): answers to internal requests resolve them, task
    * events go to the task router, everything goes to the multiplexers.
@@ -702,14 +712,7 @@ export class MCPProxyManager {
       req.resolve(msg.result || msg);
       return;
     }
-    if (msg.method === 'notifications/task/event') {
-      if (this.taskRouter) this.taskRouter.route(msg);
-      // Edge-trigger the workflow reconcile: a task status change / WORKFLOW_RETURN marker wakes
-      // the orchestrator without waiting for the periodic tick (debounced; the tick is the backstop).
-      // Also self-heal a failed boot (AU09): re-attempt the tick start if it never came up.
-      this.ensureWorkflowReconcileTick();
-      this.workflowBoardService?.reconcileTick?.requestTick?.();
-    }
+    if (msg.method === 'notifications/task/event') this.#routeTaskEvent(msg, true);
     for (let cb of this.multiplexerCallbacks) {
       cb(serverName, msg);
     }

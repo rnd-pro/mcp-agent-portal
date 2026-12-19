@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { setImmediate as nextTurn } from 'node:timers/promises';
 
 import { normalizeWorkflowRunInput } from '../../src/iso/workflow-board.js';
 import { StateGraph } from '../../src/node/state-graph.js';
@@ -593,6 +594,84 @@ describe('run preparation from Team Memory', () => {
     assert.equal(changed.record.cost.exports, 1);
     assert.equal(changed.record.revisions[PATHS.developer], '2');
     assert.notEqual(changed.record.contextRevision, unchangedRevision.record.contextRevision);
+  });
+
+  it('bounds concurrent preparations and keeps catalog order despite slower first reads', async () => {
+    let { documents, revisions } = teamMemoryFixture();
+    let pending = 0;
+    let peak = 0;
+    let optional = new Set();
+    let overlap = false;
+    let read = async (id, value) => {
+      peak = Math.max(peak, ++pending);
+      if (id === IDS.release || id === IDS.review) optional.add(id);
+      if (optional.size === 2) overlap = true;
+      await nextTurn();
+      if (id === IDS.release || id === IDS.projectContext) await nextTurn();
+      pending--;
+      optional.delete(id);
+      return value;
+    };
+    let memory = createCloudTeamMemory({
+      entryPoint: IDS.entry,
+      metadataCatalog: IDS.catalog,
+      readDocument: id => read(id, documents[id]),
+      readRevision: id => read(id, revisions[id]),
+    });
+    let prepare = () => prepareRunContext({
+      args: { agent_slug: 'orchestrator' },
+      project: { id: 'demo', name: 'demo' },
+      memory,
+    });
+    let first = await prepare();
+    assert.equal(first.refusal, null);
+    assert.equal(overlap, true, 'independent optional revisions overlap within one preparation');
+    assert.deepEqual(first.record.skills.optional, ['release', 'review']);
+    let paths = Object.keys(first.record.revisions);
+    assert.deepEqual(paths.slice(-2), [PATHS.projectContext, PATHS.projectFocus]);
+    assert.doesNotMatch(first.runContext, /Release: bump|Review: read the diff/);
+
+    revisions[IDS.release] = '2';
+    let resumed = await Promise.all(Array.from({ length: 6 }, prepare));
+    assert.equal(peak, 4, 'all preparations of this installation share the limit');
+    assert.equal(pending, 0);
+    for (let result of resumed) {
+      assert.equal(result.refusal, null);
+      assert.equal(result.record.cost.exports, 0);
+      assert.equal(result.record.cost.revisionChecks, first.record.cost.revisionChecks);
+      assert.deepEqual(result.record.skills.offered, [
+        { name: 'release', revision: '2' },
+        { name: 'review', revision: '1' },
+      ]);
+      assert.deepEqual(result.runContext, resumed[0].runContext);
+      assert.notEqual(result.record.contextRevision, first.record.contextRevision);
+    }
+  });
+
+  it('settles a failed group, reports the first catalog failure and starts no later reads', async () => {
+    let { documents } = teamMemoryFixture();
+    let reads = [];
+    let memory = createCloudTeamMemory({
+      entryPoint: IDS.entry,
+      metadataCatalog: IDS.catalog,
+      readDocument: async id => documents[id],
+      readRevision: async id => {
+        reads.push(id);
+        if (id === IDS.release) {
+          await nextTurn();
+          throw new Error('release permission revoked');
+        }
+        if (id === IDS.review) throw new Error('review permission revoked');
+        return '1';
+      },
+    });
+    let result = await prepareRunContext({ args: { agent_slug: 'orchestrator' }, memory });
+    assert.equal(result.refusal.reason, 'mandatory_context_unavailable');
+    assert.match(result.refusal.message, /release permission revoked/);
+    assert.equal(result.runContext, null);
+    assert.equal(result.teamInstructions, null);
+    assert.ok(!reads.includes(IDS.orchestrator));
+    assert.equal(result.record.cost.revisionChecks, reads.length);
   });
 
   it('keeps the latest preparation of a chat and applies nothing over a caller system prompt', async () => {

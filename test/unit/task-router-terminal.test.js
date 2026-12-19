@@ -16,6 +16,10 @@ import {
 import { ChatWsServer } from '../../src/node/proxy/chat-ws-server.js';
 import { applyRunEvent } from '../../src/node/chat-events/run-events.js';
 import { mergeRunToolMessages } from '../../src/node/chat-events/run-result.js';
+import {
+  codexSnapshot,
+  normalizeCodexEvent,
+} from '../../packages/agent-pool-mcp/src/runner/codex-stream-events.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const TASK_ROUTER_PATH = resolve(__dirname, '../../src/node/proxy/task-router.js');
@@ -122,6 +126,45 @@ describe('TaskRouter terminal lifecycle handling', () => {
       { ...common, ts: 113, id: 'part' },
     ]);
     assert.equal(task.lastEventAt, 113);
+  });
+
+  it('reconciles streamed, replayed and final tools by task and call including repeated commands', () => {
+    let first = { type: 'command_execution', id: 'item_1', command: 'pwd', aggregated_output: 'one' };
+    let repeat = { ...first, id: 'item_2', aggregated_output: 'two', exit_code: 1 };
+    let mcp = { type: 'mcp_tool_call', id: 'item_3', tool: 'read', arguments: {}, output: 'three' };
+    let items = [first, repeat, first, mcp, { type: 'file_change', id: 'item_4', changes: [] }];
+    let events = items.map(item => ({ type: 'item.completed', item }));
+    let msgs = [];
+    let state = { phase: 'thinking' };
+    applyRunEvent(msgs, 'other', { type: 'tool_use', id: first.id, name: 'other' }, state);
+    applyRunEvent(msgs, 'legacy', { type: 'tool_use', name: 'legacy' }, state);
+    for (let [index, event] of events.entries()) {
+      for (let data of normalizeCodexEvent(event, index)) {
+        if (data.type === 'tool_result' && data.tool_use_id === mcp.id) continue;
+        applyRunEvent(msgs, 'current', data, state);
+      }
+    }
+    let result = codexSnapshot(events, Date.now(), null);
+    let closed = mergeRunToolMessages(msgs, 'current', result);
+    assert.deepEqual(closed.slice(0, 2), msgs.slice(0, 2));
+    assert.deepEqual(closed.slice(2).map(m => [m.key, m.name, m.result, m.status]), [
+      ['current|tool:item_1', 'shell', 'one', 'success'],
+      ['current|tool:item_2', 'shell', 'two', 'error'],
+      ['current|tool:item_3', 'read', 'three', 'success'],
+      ['current|tool:item_4', 'file_change', '', 'success'],
+    ]);
+    let reopened = JSON.parse(JSON.stringify(closed));
+    assert.deepEqual(mergeRunToolMessages(reopened, 'current', result), closed);
+  });
+
+  it('keeps a recovered warning outside the tool history and the answer', () => {
+    let msgs = [];
+    let warning = { type: 'runner_warning', seq: 12, content: 'A request was denied.' };
+    let { events } = applyRunEvent(msgs, 'current', warning, { phase: 'responding' });
+    assert.equal(msgs.length, 0);
+    assert.equal(events[0].event.status, 'warning');
+    assert.equal(events[0].event.summary, warning.content);
+    assert.equal(events[0].event.key, 'current|pool:12');
   });
 
   it('extracts the final agent response without terminal report sections', () => {

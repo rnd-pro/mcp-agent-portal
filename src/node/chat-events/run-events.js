@@ -70,6 +70,7 @@ export function missingToolResultReason(result) {
  * A tool card of a call.
  * @param {string} taskId
  * @param {{id?: string|null, name: string, input: unknown, parentToolUseId?: string|null, ts?: number}} call
+ * @returns {object} tool message scoped to this task and invocation
  */
 export function toolCallMessage(taskId, call) {
   let input = call.input ?? {};
@@ -97,13 +98,14 @@ export function toolCallMessage(taskId, call) {
  * A tool card closed with its result.
  * @param {object} message
  * @param {{output: unknown, status?: string, permission?: object|null, ts?: number}} result
+ * @returns {object} settled message with its original identity
  */
 export function withToolResult(message, result) {
   let output = result.output ?? '';
   let reason = missingToolResultReason(output);
   return {
     ...message,
-    result: redactPayload(typeof output === 'string' ? output : output),
+    result: redactPayload(output),
     resultSummary: summarizeToolResult(output),
     resultUnavailableReason: reason,
     status: result.status === 'error' ? 'error' : 'success',
@@ -202,6 +204,18 @@ function runEventsOf(taskId, data, context) {
           matchesRequested: data.requested ? data.model === data.requested : null,
           reason: 'not reported by the runner',
         },
+      },
+    }],
+    runner_warning: () => [{
+      event: {
+        ...base,
+        key: eventKey(taskId, data, 'runner_warning'),
+        class: 'observed',
+        kind: 'run',
+        type: 'runner_warning',
+        source: 'agent-pool',
+        summary: compactRedacted(data.content),
+        status: 'warning',
       },
     }],
     route_violation: () => [{

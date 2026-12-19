@@ -18,6 +18,13 @@ process.stdin.on('data', (chunk) => {
     let message = JSON.parse(buffer.slice(0, index));
     buffer = buffer.slice(index + 1);
     if (message.id === undefined) continue;
+    if (message.params?.name === 'settle') {
+      for (let type of ['event', 'done']) {
+        let params = { taskId: 'fixture-task', type };
+        let msg = { method: 'notifications/task/event', params };
+        process.stderr.write('__TASK_NOTIFY__' + JSON.stringify(msg) + '\\n');
+      }
+    }
     let result = message.method === 'initialize'
       ? { protocolVersion: '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'fixture', version: '1' } }
       : { content: [{ type: 'text', text: String(process.pid) }] };
@@ -52,6 +59,32 @@ function exited(settings) {
     }, 20);
   });
 }
+
+test('private settlement wakes the board once after routing without forwarding task payloads', async t => {
+  let script = path.join(tmpDir, 'settle-server.js');
+  fs.writeFileSync(script, FIXTURE);
+  let { MCPProxyManager } = await import('../../src/node/proxy/mcp-proxy.js');
+  let proxy = new MCPProxyManager(tmpDir);
+  t.after(() => proxy.stopAll());
+  let trace = [];
+  let wake = Promise.withResolvers();
+  proxy.taskRouter.route = msg => trace.push(msg.params.type);
+  proxy.workflowBoardService = {
+    reconcileTick: {
+      active: true,
+      requestTick: () => { trace.push('wake'); wake.resolve(); },
+      stop: () => {},
+    },
+  };
+  proxy.multiplexerCallbacks.add((server, msg) => {
+    if (msg.method === 'notifications/task/event') trace.push('leaked');
+  });
+  proxy.servers.set('settle', { command: process.execPath, args: [script], agents: 0, crashes: 0 });
+  proxy.spawnServer('settle');
+  await proxy.requestFromChild('settle', 'tools/call', { name: 'settle' });
+  await wake.promise;
+  assert.deepEqual(trace, ['event', 'done', 'wake']);
+});
 
 test('a stopped child server starts again at the next request; one stopped on purpose stays down', async () => {
   let script = path.join(tmpDir, 'fixture-server.js');

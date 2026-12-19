@@ -86,6 +86,7 @@ export function cardUsageShares(runs = []) {
     subscriptionTokens: 0,
     subscriptionRuns: 0,
     otherBillingTokens: 0,
+    unknownBillingTokens: 0,
     cost: null,
     unknownCostRuns: 0,
   };
@@ -108,8 +109,10 @@ export function cardUsageShares(runs = []) {
     if (text(run.routing?.billing) === 'subscription') {
       shares.subscriptionTokens += total;
       shares.subscriptionRuns += 1;
-    } else {
+    } else if (run.routing?.billing === 'api') {
       shares.otherBillingTokens += total;
+    } else {
+      shares.unknownBillingTokens += total;
     }
     let cost = finiteOrNull(run.cost);
     if (cost === null) shares.unknownCostRuns += 1;
@@ -133,6 +136,7 @@ const ADDITIVE_FIELDS = [
   'subscriptionTokens',
   'subscriptionRuns',
   'otherBillingTokens',
+  'unknownBillingTokens',
   'unknownCostRuns',
 ];
 

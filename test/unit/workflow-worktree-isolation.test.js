@@ -229,6 +229,26 @@ describe('per-card worktree isolation (service wiring)', () => {
     assert.equal(lastDelegateCwd(), tmpDir);
   });
 
+  it('pins the project checkout for a plan-mode audit without creating a card branch', async () => {
+    autonomous();
+    let { wtDir, headSha } = commitOnReviewedBase('research', 'Research input');
+    sg.commit([{
+      op: 'set', path: 'projects/research', value: { name: 'Research', path: wtDir },
+    }], 'test:register-project');
+    createCard('research', 'quality-audit', {
+      assignedAgent: 'code-reviewer',
+      approvalMode: 'plan',
+      projectId: 'research',
+    });
+
+    let { run } = await service.orchestrateWorkItem({ cardId: 'research', force: true });
+
+    assert.equal(calls.some(call => call.op === 'provision'), false);
+    assert.equal(lastDelegateArgs().read_only, true);
+    assert.equal(lastDelegateCwd(), wtDir);
+    assert.equal(run.readOnlyCheck.before, headSha);
+  });
+
   it('allows non-Git dispatch and routes isolated execution ahead of a cwd override', async () => {
     autonomous();
     stub.isGitRepo = async () => false;
@@ -518,6 +538,7 @@ describe('per-card worktree isolation (service wiring)', () => {
     let projectRepoReap = reaps.find(args => args.repoRoot === projectRepo);
     assert.ok(projectRootReap, 'the project root is reaped');
     assert.ok(projectRepoReap, 'the registered project repo is reaped too');
+    assert.equal(projectRootReap.reapUnmarked, false);
     assert.equal(projectRepoReap.reapUnmarked, false, 'outside the project root only marked worktrees are reaped');
     assert.equal(projectRepoReap.owner, projectRootReap.owner);
     assert.ok(projectRootReap.owner, 'the reaper knows this installation');

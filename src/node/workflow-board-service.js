@@ -118,7 +118,10 @@ import { readProviderAvailability } from '../../packages/agent-pool-mcp/src/runn
 import { resolveRoute } from './resource-policy/resolve-route.js';
 import { workingContentRevision, workingRevision } from './project-graph/technical-context.js';
 import { pinReadOnlyCheckout, readOnlyStageRun, settleReadOnlyChecks } from './workflow-read-only-check.js';
-import { routeStopDetail, runtimeEffortCheck, runtimeRouteCheck, runtimeRouteStop, runtimeSuspension } from './workflow-run-controls.js';
+import {
+  routeStopDetail, runtimeBillingRoute, runtimeEffortCheck, runtimeRouteCheck,
+  runtimeRouteStop, runtimeSuspension,
+} from './workflow-run-controls.js';
 import {
   RUN_LOST_REASON_EXITED,
   RUN_LOST_REASON_QUIET,
@@ -931,10 +934,9 @@ export function createWorkflowBoardService(opts = {}) {
       ?? projectRoot;
   }
 
-  // The working directory a card's runs / release-gate probes execute in: its worktree when isolated,
-  // else its explicit cwd, else the project root. Single source of truth for "where does this card run".
+  // A read-only run without a worktree still belongs to the card's registered project.
   function cardWorkingDir(card) {
-    return textOrNull(card?.metadata?.worktree?.path) || textOrNull(card?.cwd) || projectRoot;
+    return textOrNull(card?.metadata?.worktree?.path) || cardBaseRepo(card);
   }
 
   function cardArtifactRevision(card) {
@@ -1050,12 +1052,17 @@ export function createWorkflowBoardService(opts = {}) {
     return record;
   }
 
-  // Reclaim worktrees that should no longer exist. Two sources: (1) a TERMINAL card (reject/done) still
-  // holding a worktree pointer — its work is finished or discarded, so remove the tree + branch and clear
-  // the pointer (this is the reject path, and the safety net for a done card whose merge cleanup did not
-  // run); (2) a worktree on the project repo whose card was DELETED outright, leaving no metadata to drive
-  // (1) — swept by branch prefix against the set of cards that may still legitimately own one. Best-effort
-  // and idempotent; runs each drive pass. A still-RUNNING terminal card is left alone until its run ends.
+  function removeCardWorktree(card, wt) {
+    return worktreeOps.removeWorktree({
+      repoRoot: wt.repoRoot ?? cardBaseRepo(card),
+      worktreePath: wt.path,
+      branch: wt.branch,
+      baseRef: wt.baseRef,
+      owner: worktreeOwner,
+    });
+  }
+
+  // Reclaim this installation's rejected and orphaned checkouts. Keep branches and active runs.
   async function reconcileWorktreeCleanup(board) {
     if (!worktreeIsolationEnabled(board)) return { removed: [], reaped: [] };
     let classifier = classifyWorkflowGraph(board);
@@ -1071,9 +1078,7 @@ export function createWorkflowBoardService(opts = {}) {
       if (card.columnId === closeColumnId) continue;
       // AU14: only the worktree is removed. The card branch stays (a discarded card's branch holds
       // unmerged commits a human may want to inspect; a merged card's branch is the record of its work).
-      let result = await worktreeOps.removeWorktree({
-        repoRoot: wt.repoRoot ?? cardBaseRepo(card), worktreePath: wt.path, branch: wt.branch, baseRef: wt.baseRef,
-      });
+      let result = await removeCardWorktree(card, wt);
       if (result?.kept) {
         retained.push({ cardId: card.id, ...result });
         if (!retentionRecorded(card, result)) {
@@ -1092,6 +1097,7 @@ export function createWorkflowBoardService(opts = {}) {
         worktreeRoot,
         liveCardIds,
         owner: worktreeOwner,
+        reapUnmarked: false,
         onRetained: entry => reportRetainedOrphanWorktree(entry),
       });
     }
@@ -1118,7 +1124,7 @@ export function createWorkflowBoardService(opts = {}) {
   function retainedWorktreeMetadata(cardId, metadata, result, at) {
     let event = normalizeWorkflowReturnEvent({
       kind: 'discovered',
-      detail: `Worktree kept, not removed: ${result.detail}. The work stays at ${result.path} on branch ${result.branch}; commit or merge it before the worktree is removed.`,
+      detail: `Worktree kept: ${result.detail}. The work stays at ${result.path} on branch ${result.branch}.`,
     }, { now: at, correlationId: cardId, raisedBy: 'board', eventId: `worktree-retained:${result.code}` });
     let returns = coalesceReturnEvents(metadata.returns, event);
     return {
@@ -7174,9 +7180,7 @@ export function createWorkflowBoardService(opts = {}) {
   async function releaseUnchangedWorktree(card, at) {
     let wt = cardWorktree(card);
     if (!wt || await cardNeedsPublish(card)) return card;
-    let result = await worktreeOps.removeWorktree({
-      repoRoot: wt.repoRoot ?? cardBaseRepo(card), worktreePath: wt.path, branch: wt.branch, baseRef: wt.baseRef,
-    });
+    let result = await removeCardWorktree(card, wt);
     let metadata = { ...asObject(card.metadata) };
     if (result?.kept) return { ...card, metadata: retainedWorktreeMetadata(card.id, metadata, result, at) };
     delete metadata.worktree;
@@ -7801,7 +7805,8 @@ export function createWorkflowBoardService(opts = {}) {
         let chatId = run.chatId ? null : runtimeTaskChatId(run, runtimeTasks);
         let stopped = run.stopped ? null : stoppedRunOf(run, runtimeTasks);
         let effortCheck = run.effortCheck == null ? runtimeEffortCheck(run, runtimeTasks) : null;
-        if (tokens == null && usage == null && cost == null && chatId == null && stopped == null && effortCheck == null) continue;
+        let routing = runtimeBillingRoute(run, runtimeTasks);
+        if ([tokens, usage, cost, chatId, stopped, effortCheck, routing].every(item => item == null)) continue;
         ops.push({ op: 'set', path: `workflowRuns/${run.id}`, value: normalizeWorkflowRunInput(
           {
             ...run,
@@ -7811,6 +7816,7 @@ export function createWorkflowBoardService(opts = {}) {
             chatId: run.chatId ?? chatId,
             stopped: run.stopped ?? stopped,
             effortCheck: run.effortCheck ?? effortCheck,
+            routing: routing ?? run.routing,
           },
           { id: run.id, now: currentNow, updatedAt: run.updatedAt ?? currentNow },
         ) });
@@ -8045,6 +8051,7 @@ export function createWorkflowBoardService(opts = {}) {
             ...readOnlyResult,
           } : run.readOnlyCheck,
           routeCheck: runtimeRouteCheck(run, runtimeTasks) ?? run.routeCheck,
+          routing: runtimeBillingRoute(run, runtimeTasks) ?? run.routing,
           effortCheck: runtimeEffortCheck(run, runtimeTasks) ?? run.effortCheck,
         }, {
           id: run.id,
@@ -10098,8 +10105,11 @@ export function createWorkflowBoardService(opts = {}) {
       provider: textOrNull(args.provider ?? card.provider),
       model: textOrNull(args.model ?? card.model),
     };
-    // Pure read-only runs can use the project checkout when there is no card worktree yet.
-    let readOnly = readOnlyStageRun({ stage: routedStage, readOnly: args.read_only === true });
+    // A plan-mode audit of research needs no writable checkout. Apply the same read-only
+    // guard and revision pin as an explicit read-only request. Review existing edits in place.
+    let approvalMode = textOrNull(args.approval_mode ?? card.approvalMode);
+    let requestedReadOnly = args.read_only === true || (routedStage === 'audit' && approvalMode === 'plan');
+    let readOnly = readOnlyStageRun({ stage: routedStage, readOnly: requestedReadOnly });
     let worktree = orchestratorTurn || (readOnly && !cardWorktree(card))
       ? null : await ensureCardWorktree(card, board, routedStage);
 
@@ -10196,7 +10206,7 @@ export function createWorkflowBoardService(opts = {}) {
         parentChatId,
         workItemKey: card.id,
         projectId: card.projectId,
-        approval_mode: textOrNull(args.approval_mode ?? card.approvalMode),
+        approval_mode: approvalMode,
         resource_group: resourceGroup,
         ...route,
         goalIntentActive: true,
@@ -10297,11 +10307,9 @@ export function createWorkflowBoardService(opts = {}) {
       delegateArgs.admission_project = card.projectId ?? null;
       delegateArgs.admission_priority = effectiveAdmissionPriority(card, board);
     }
-    if (args.read_only === true) delegateArgs.read_only = true;
+    if (requestedReadOnly) delegateArgs.read_only = true;
     // A read-only stage's checkout is pinned now and compared when the run ends (workflow-read-only-check.js).
-    let readOnlyCheck = readOnlyStageRun({ stage: routedStage, readOnly: args.read_only === true })
-      ? await pinReadOnlyCheckout(delegateArgs.cwd)
-      : null;
+    let readOnlyCheck = readOnly ? await pinReadOnlyCheckout(delegateArgs.cwd) : null;
     // D2.1 (parent side): the board declares the server-assigned slug for the spawned task so the
     // portal's connection→{taskId, serverAssignedSlug} principal map can be established when the
     // agent's MCP connection initializes. The per-task SECRET that makes this unforgeable is minted
@@ -10315,7 +10323,6 @@ export function createWorkflowBoardService(opts = {}) {
     if (resumed) delegateArgs.session_id = continuity.sessionId;
     // An incompatible rework starts fresh: the chat's own session must not be inherited by the routing.
     if (routedStage === 'audit' || (previousExecutor && !resumed)) delegateArgs.new_session = true;
-    let approvalMode = textOrNull(args.approval_mode ?? card.approvalMode);
     if (approvalMode) delegateArgs.approval_mode = approvalMode;
     if (resourceGroup) {
       delegateArgs.resource_group = resourceGroup;

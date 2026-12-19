@@ -1,4 +1,5 @@
 import { parseMarkdownFrontmatter } from '../agents/frontmatter.js';
+import { createReadLimiter, readInOrder } from './document-reads.js';
 import { documentLink, parseMetadataCatalog } from './metadata-catalog.js';
 import { takeBudget } from './skill-delivery.js';
 
@@ -210,13 +211,16 @@ export function createWorkspaceRevisionReader(workspace) {
  * @param {string} [options.metadataCatalog] metadata catalog document URL or id (activation rules)
  * @param {() => number} [options.now]
  * @param {number} [options.ttlMs]
- * @returns {{ entryId: string, open: Function, resolveAgent: (slug: string, resolveOptions?: { stageSkills?: string[] }) => Promise<object>, listAgents: () => Promise<string[]> }}
+ * @returns {{ entryId: string, open: Function,
+ *   resolveAgent: (slug: string, resolveOptions?: { stageSkills?: string[] }) => Promise<object>,
+ *   listAgents: () => Promise<string[]>, agentCards: () => Promise<object[]> }}
  */
 export function createCloudTeamMemory(options) {
   let { readDocument, readRevision = null, now = Date.now, ttlMs = CACHE_TTL_MS } = options;
   let entryId = documentId(options.entryPoint);
   if (!entryId) throw new TeamMemoryError('not_configured', `The Team Memory entry point "${options.entryPoint}" is not a Google Docs URL or id.`);
   let metadataCatalogId = options.metadataCatalog ? documentId(options.metadataCatalog) : null;
+  let scheduleRead = createReadLimiter();
   /** @type {Map<string, { at: number, revision: string|null, value: Promise<string> }>} */
   let cache = new Map();
 
@@ -229,19 +233,31 @@ export function createCloudTeamMemory(options) {
       cacheHits: 0,
       bytes: 0,
     };
-    /** @type {Record<string, { id: string, revision: string|null }>} */
-    let used = {};
+    /** @type {Map<string, { id: string, revision: string|null }|null>} */
+    let used = new Map();
 
+    /**
+     * @param {string} id
+     * @returns {Promise<string|null>}
+     */
     function revisionOf(id) {
       if (!readRevision) return Promise.resolve(null);
       if (!revisions.has(id)) {
         stats.revisionChecks += 1;
-        revisions.set(id, readRevision(id));
+        revisions.set(id, scheduleRead(() => readRevision(id)));
       }
       return revisions.get(id);
     }
 
+    /**
+     * @param {string} id
+     * @param {'text/plain'|'text/markdown'} mimeType
+     * @param {string} label
+     * @returns {Promise<string>}
+     */
     async function text(id, mimeType, label) {
+      // Reserve the access record in request order, regardless of completion order.
+      if (label && !used.has(label)) used.set(label, null);
       let key = `${id}:${mimeType}`;
       let revision = await revisionOf(id);
       let entry = cache.get(key);
@@ -250,7 +266,7 @@ export function createCloudTeamMemory(options) {
         stats.cacheHits += 1;
       } else {
         stats.exports += 1;
-        let value = readDocument(id, mimeType);
+        let value = scheduleRead(() => readDocument(id, mimeType));
         entry = {
           at: now(),
           revision,
@@ -263,12 +279,7 @@ export function createCloudTeamMemory(options) {
       }
       let body = await entry.value;
       if (!fresh) stats.bytes += body.length;
-      if (label) {
-        used[label] = {
-          id,
-          revision,
-        };
-      }
+      if (label) used.set(label, { id, revision });
       return body;
     }
 
@@ -319,13 +330,17 @@ export function createCloudTeamMemory(options) {
         .filter(Boolean);
     }
 
+    /**
+     * @param {string} excludeSlug
+     * @returns {Promise<string>}
+     */
     async function agentCatalog(excludeSlug) {
-      let lines = [];
-      for (let slug of (await agentSlugs()).filter(item => item !== excludeSlug)) {
-        let agent = await agentDefinition(slug);
+      let peers = (await agentSlugs()).filter(slug => slug !== excludeSlug);
+      let agents = await readInOrder(peers, agentDefinition);
+      let lines = agents.map((agent, index) => {
         let group = agent.resourceGroup ? `, group: ${agent.resourceGroup}` : '';
-        lines.push(`- **${slug}** (${agent.role}${group}): ${agent.description}`);
-      }
+        return `- **${peers[index]}** (${agent.role}${group}): ${agent.description}`;
+      });
       return lines.length ? `[Available Agents]\n${lines.join('\n')}` : '';
     }
 
@@ -391,9 +406,7 @@ export function createCloudTeamMemory(options) {
       listAgents: agentSlugs,
 
       /** Documents this preparation used, by source path, with their revisions. */
-      used: () => ({
-        ...used,
-      }),
+      used: () => Object.fromEntries([...used].filter(([, document]) => document)),
       stats: () => ({
         ...stats,
       }),
@@ -403,17 +416,20 @@ export function createCloudTeamMemory(options) {
   return {
     entryId,
     open,
-    /** The metadata catalog may index only skills. Read agent headers from the entry index in that case. */
+    /**
+     * Read agent headers from the index if the metadata catalog only covers skills.
+     * @returns {Promise<object[]>}
+     */
     async agentCards() {
       let session = open();
       let entries = await session.metadataCatalog();
       let agents = entries?.filter(entry => /^agents\/[a-z0-9][a-z0-9_-]*\.md$/i.test(entry.path)) ?? [];
       if (!agents.length) {
-        agents = await Promise.all((await session.listAgents()).map(async slug => {
+        agents = await readInOrder(await session.listAgents(), async slug => {
           let path = `agents/${slug}.md`;
           let { text } = await session.documentByPath(path);
           return { ...parseMarkdownFrontmatter(text)?.meta, path };
-        }));
+        });
       }
       return agents.map(meta => {
         let slug = meta.path.slice('agents/'.length, -'.md'.length);

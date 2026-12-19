@@ -21,7 +21,8 @@ export function mergeRunToolMessages(messages, taskId, parsedResult) {
   let now = Date.now();
 
   let msgs = messages
-    .filter(message => !(message.role === 'tool' && message.streaming && !message.toolUseId))
+    .filter(message => !(message.taskId === taskId && message.role === 'tool'
+      && message.streaming && !message.toolUseId))
     .map((message) => {
       if (message.role !== 'tool' || message.taskId !== taskId || !message.streaming) return message;
       let index = calls.findIndex(call => call.id === message.toolUseId);
