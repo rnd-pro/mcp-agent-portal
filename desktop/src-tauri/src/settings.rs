@@ -10,6 +10,9 @@ use symbiote_desktop::supervisor::{HealthWatch, ServiceConfig, ServiceOptions};
 use symbiote_desktop::{runtime, settings, shell_env, PARENT_PID_ENV};
 use tauri::Manager;
 
+#[cfg(test)]
+mod tests;
+
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct FileSettings {
@@ -142,6 +145,8 @@ impl Settings {
             ),
             // Run Agent Pool from the portal's packages, not the npm release the shared config names.
             ("AGENT_PORTAL_BUNDLED_SERVERS".to_string(), "1".to_string()),
+            // The supervised backend claims the state snapshot on each start, including restarts.
+            ("PORTAL_BACKEND".to_string(), "1".to_string()),
             // Own state beside a terminal or IDE portal: they share only the settings file.
             (
                 "PORTAL_STATE_DIR".to_string(),
