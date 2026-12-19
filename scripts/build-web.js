@@ -3,7 +3,7 @@ import { brotliCompressSync, constants as zlibConstants, gzipSync } from 'node:z
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import * as esbuild from 'esbuild';
-import { copyBundledRuntimeAssets } from './web-runtime-assets.js';
+import { WEB_RUNTIME_ALIASES, copyBundledRuntimeAssets } from './web-runtime-assets.js';
 import { PORTAL_THEME_DEFAULT_STATE, PORTAL_THEME_DEFAULT_STATE_ATTRIBUTE } from '../web/common/theme-defaults.js';
 
 let repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -17,6 +17,7 @@ let appEntry = 'app.js';
 
 let sharedBuildOptions = {
   absWorkingDir: webRoot,
+  alias: WEB_RUNTIME_ALIASES,
   bundle: true,
   format: 'esm',
   legalComments: 'none',

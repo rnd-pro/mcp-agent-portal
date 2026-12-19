@@ -1,6 +1,11 @@
 import { copyFile } from 'node:fs/promises';
 import path from 'node:path';
 
+// esbuild resolves aliases from absWorkingDir. The app and linked UI packages need one element registry.
+export const WEB_RUNTIME_ALIASES = {
+  '@symbiotejs/symbiote': '@symbiotejs/symbiote',
+};
+
 /**
  * Files that a bundled module loads at runtime through `new URL('./file', import.meta.url)`.
  * After bundling, `import.meta.url` is the bundle URL, so each file is served next to the bundle.
