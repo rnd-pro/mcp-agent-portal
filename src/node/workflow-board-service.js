@@ -10105,10 +10105,11 @@ export function createWorkflowBoardService(opts = {}) {
       provider: textOrNull(args.provider ?? card.provider),
       model: textOrNull(args.model ?? card.model),
     };
-    // A plan-mode audit of research needs no writable checkout. Apply the same read-only
-    // guard and revision pin as an explicit read-only request. Review existing edits in place.
+    // A later automatic dispatch does not inherit the original request's read_only flag.
+    // Keep plan-mode research read-only even when the orchestrator delegates it first.
     let approvalMode = textOrNull(args.approval_mode ?? card.approvalMode);
-    let requestedReadOnly = args.read_only === true || (routedStage === 'audit' && approvalMode === 'plan');
+    let research = routedStage === 'execute' && card.kind === 'research';
+    let requestedReadOnly = args.read_only === true || (approvalMode === 'plan' && (routedStage === 'audit' || research));
     let readOnly = readOnlyStageRun({ stage: routedStage, readOnly: requestedReadOnly });
     let worktree = orchestratorTurn || (readOnly && !cardWorktree(card))
       ? null : await ensureCardWorktree(card, board, routedStage);

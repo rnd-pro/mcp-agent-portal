@@ -229,25 +229,32 @@ describe('per-card worktree isolation (service wiring)', () => {
     assert.equal(lastDelegateCwd(), tmpDir);
   });
 
-  it('pins the project checkout for a plan-mode audit without creating a card branch', async () => {
-    autonomous();
-    let { wtDir, headSha } = commitOnReviewedBase('research', 'Research input');
-    sg.commit([{
-      op: 'set', path: 'projects/research', value: { name: 'Research', path: wtDir },
-    }], 'test:register-project');
-    createCard('research', 'quality-audit', {
-      assignedAgent: 'code-reviewer',
-      approvalMode: 'plan',
-      projectId: 'research',
+  for (let [column, agent, stage] of [
+    ['in-progress', 'backend-engineer', 'execute'],
+    ['quality-audit', 'code-reviewer', 'audit'],
+  ]) {
+    it(`pins plan-mode research on ${stage} without creating a card branch`, async () => {
+      autonomous();
+      let { wtDir, headSha } = commitOnReviewedBase('research', 'Research input');
+      sg.commit([{
+        op: 'set', path: 'projects/research', value: { name: 'Research', path: wtDir },
+      }], 'test:register-project');
+      createCard('research', column, {
+        kind: 'research',
+        assignedAgent: agent,
+        approvalMode: 'plan',
+        projectId: 'research',
+      });
+
+      let { run } = await service.orchestrateWorkItem({ cardId: 'research', force: true });
+
+      assert.equal(calls.some(call => call.op === 'provision'), false);
+      assert.equal(lastDelegateArgs().stage, stage);
+      assert.equal(lastDelegateArgs().read_only, true);
+      assert.equal(lastDelegateCwd(), wtDir);
+      assert.equal(run.readOnlyCheck.before, headSha);
     });
-
-    let { run } = await service.orchestrateWorkItem({ cardId: 'research', force: true });
-
-    assert.equal(calls.some(call => call.op === 'provision'), false);
-    assert.equal(lastDelegateArgs().read_only, true);
-    assert.equal(lastDelegateCwd(), wtDir);
-    assert.equal(run.readOnlyCheck.before, headSha);
-  });
+  }
 
   it('allows non-Git dispatch and routes isolated execution ahead of a cwd override', async () => {
     autonomous();
