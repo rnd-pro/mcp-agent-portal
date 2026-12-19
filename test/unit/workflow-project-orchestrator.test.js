@@ -257,16 +257,17 @@ describe('project orchestrator sessions', () => {
     await service.orchestrateWorkItem({ cardId: 'unasked', force: true });
     await finish('unasked', 'Plan: change src/node/y.js, the owner must confirm the scope first.\nWORKFLOW_RESULT: needs_follow_up');
     let held = service.getCard('unasked');
-    assert.equal(held.columnId, 'in-progress', 'without NEXT_STAGE the card stays where its orchestrate run left it');
+    assert.equal(held.columnId, 'ready', 'without NEXT_STAGE the card stays where its orchestrate run left it');
     assert.equal(held.metadata.plan, undefined, 'no plan is handed to an executor');
     assert.equal(held.recoveryFlags.includes('needs_audit'), false);
-    assert.equal(held.metadata.awaitingHuman.stage, 'in-progress', 'the card names its wait: a hold on its stage');
-    assert.equal(service.cardWaiting(held.id).reason, 'hold');
+    assert.equal(held.metadata.awaitingHuman, undefined);
+    assert.equal(service.cardWaiting(held.id).reason, 'guard');
+    assert.equal(service.cardWaiting(held.id).owner, 'orchestrator');
 
     await service.drainWorkflowQueue(board.id, {});
     assert.equal(pool.calls.filter(call => call.stage === 'execute' && call.prompt.includes('Card unasked')).length, 0,
       'no execute run starts for the held card');
-    assert.equal(service.getCard('unasked').columnId, 'in-progress', 'the drain does not move the held card');
+    assert.equal(service.getCard('unasked').columnId, 'ready', 'the drain does not move the held card');
   });
 
   it('does not hand a card with a pending commit decision to execute when the orchestrator turn ends without finish', async () => {
@@ -288,7 +289,7 @@ describe('project orchestrator sessions', () => {
     assert.equal(runOf('committing').routing.stage, 'orchestrate', 'the commit turn is an orchestrate turn');
     await finish('committing', 'Committed the reviewed diff; the finish decision is not recorded yet.\nWORKFLOW_RESULT: completed');
 
-    assert.equal(service.getCard('committing').columnId, 'in-progress', 'the card stays where its commit decision is pending');
+    assert.equal(service.getCard('committing').columnId, 'ready', 'the card stays where its commit decision is pending');
     assert.equal(service.getCard('committing').metadata.plan, undefined, 'no plan is handed to an executor');
     let drain = await service.drainWorkflowQueue(board.id, {});
     assert.equal(drain.admitted.some(item => item.cardId === 'committing'), false, 'the pending commit decision refuses admission');
@@ -377,31 +378,35 @@ describe('project orchestrator sessions', () => {
     assert.equal(card.metadata.plan, undefined, 'no plan is handed to an executor');
   });
 
-  it('skips the planning turn of a low complexity card: no model call, its task is the plan in the execute stage', async () => {
-    readyCard('small', { complexity: 'low', acceptanceCriteria: ['The flag is renamed'] });
-    let skipped = await service.orchestrateWorkItem({ cardId: 'small', force: true });
-    assert.equal(skipped.planningSkipped, true);
-    assert.equal(skipped.run, null);
-    assert.equal(pool.calls.length, 0, 'no planning call');
-    assert.equal(registry().length, 0, 'no orchestrator session for a card that needs no plan');
-    let card = service.getCard('small');
-    assert.equal(card.columnId, 'in-progress');
-    assert.equal(card.lifecycle, 'queued');
-    assert.equal(card.metadata.plan.source, 'deterministic');
-    assert.match(card.metadata.plan.text, /The flag is renamed/);
-    let transition = Object.values(sg.get('workflowTransitions') || {}).find(event => event.cardId === 'small' && event.toColumnId === 'in-progress');
-    assert.equal(transition.sideEffects[0].type, 'planning_skipped');
-    assert.equal(transition.sideEffects[0].modelCall, false);
-
-    await service.drainWorkflowQueue(board.id, {});
-    assert.equal(pool.calls.length, 1);
-    assert.equal(pool.calls[0].stage, 'execute');
-    assert.match(pool.calls[0].prompt, /The flag is renamed/);
+  it('keeps a quoted example or qualified suggestion from dispatching work', async () => {
+    for (let [id, answer] of [
+      ['example', 'Example:\n~~~\nNEXT_STAGE: execute\n~~~'],
+      ['open-fence', 'Example:\n~~~\nNEXT_STAGE: audit'],
+      ['qualified', 'NEXT_STAGE: execute only after approval'],
+    ]) {
+      readyCard(id);
+      await service.orchestrateWorkItem({ cardId: id, force: true });
+      await finish(id, answer);
+      assert.equal(service.getCard(id).columnId, 'ready');
+      assert.equal(service.cardWaiting(id).reason, 'guard');
+    }
   });
 
-  it('keeps the role, its preparation, the audit stage and the manual publish gate of a card that skips planning', async () => {
+  it('requires a stage decision even on a low complexity card', async () => {
+    readyCard('small', { complexity: 'low', acceptanceCriteria: ['The flag is renamed'] });
+    await service.orchestrateWorkItem({ cardId: 'small', force: true });
+    assert.equal(pool.calls[0].stage, 'orchestrate');
+    assert.equal(service.getCard('small').columnId, 'ready');
+    await finish('small', 'No next stage.\nWORKFLOW_RESULT: completed');
+    await service.drainWorkflowQueue(board.id, {});
+    assert.equal(service.getCard('small').columnId, 'ready');
+    assert.equal(pool.calls.length, 1);
+  });
+
+  it('keeps the role, its preparation, the audit stage and the manual publish gate of a low complexity card', async () => {
     readyCard('gated', { complexity: 'low', acceptanceCriteria: ['The flag is renamed'] });
     await service.orchestrateWorkItem({ cardId: 'gated', force: true });
+    await finish('gated', 'Rename the flag.\nNEXT_STAGE: execute');
     await service.drainWorkflowQueue(board.id, {});
     let execute = pool.calls.at(-1);
     assert.equal(execute.stage, 'execute');
@@ -423,21 +428,16 @@ describe('project orchestrator sessions', () => {
     assert.notEqual(card.columnId, 'done', 'the manual publish and close stages still wait for a person');
   });
 
-  it('skips the planning turn of an admitted low complexity card and queues it for the execute stage', async () => {
+  it('keeps a queued small task in place until the orchestrator names execute', async () => {
     readyCard('queued-small', { complexity: 'low' });
-    readyCard('normal');
     service.enqueueWorkItem(board, service.getCard('queued-small'));
-    service.enqueueWorkItem(board, service.getCard('normal'));
-    let drain = await service.drainWorkflowQueue(board.id, {});
-    assert.equal(pool.calls.filter(call => call.stage === 'orchestrate').length, 1, 'only the normal card plans');
-    let card = service.getCard('queued-small');
-    assert.equal(card.columnId, 'in-progress');
-    assert.equal(card.metadata.plan.source, 'deterministic');
-    assert.ok(drain.admitted.some(item => item.cardId === 'normal'));
-    let entries = service.listQueueEntries(board.id).filter(item => item.cardId === 'queued-small');
-    assert.equal(entries.length <= 1, true, 'one live queue entry at most');
     await service.drainWorkflowQueue(board.id, {});
-    assert.ok(pool.calls.some(call => call.stage === 'execute' && call.prompt.includes('Card queued-small')));
+    assert.deepEqual(pool.calls.map(call => call.stage), ['orchestrate']);
+    assert.equal(service.getCard('queued-small').columnId, 'ready');
+    await finish('queued-small', 'Implement.\nNEXT_STAGE: execute');
+    await service.drainWorkflowQueue(board.id, {});
+    assert.deepEqual(pool.calls.map(call => call.stage), ['orchestrate', 'execute']);
+    assert.equal(service.getCard('queued-small').columnId, 'in-progress');
   });
 
   it('keeps the session on a tier change or an escalation and records the turn model', async () => {

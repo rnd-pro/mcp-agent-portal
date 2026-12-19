@@ -16,6 +16,7 @@ import crypto from 'node:crypto';
  * @property {string} finishedAt time the run finished (written back; '' leaves it unmapped)
  * @property {string} notification short result message for people (written back; '' leaves it unmapped)
  * @property {string} output where the run's output lives (written back; '' leaves it unmapped)
+ * @property {string} [commitId] recorded commit ids, empty disables the column
  * @property {string} progress run progress as a percentage (written back; '' leaves it unmapped)
  * @property {string} stage the active column and child, or the wait reason (written back; '' leaves it unmapped)
  * @property {string} lastUpdate time of the last claim, stage, progress or wait change (written back; '' leaves it unmapped)
@@ -52,6 +53,20 @@ export const DEFAULT_FIELDS = {
  * @type {string}
  */
 export const TASK_NUMBER_COLUMN = 'Task #';
+export const COMMIT_ID_COLUMN = 'Git commit ID';
+
+/**
+ * @param {TrackerTask} task
+ * @param {TrackerFieldMap} fields
+ * @param {string} [commitId]
+ * @returns {Record<string, string>}
+ */
+export function commitIdPatch(task, fields, commitId) {
+  if (commitId === undefined || fields.commitId === '') return {};
+  let column = fields.commitId ?? COMMIT_ID_COLUMN;
+  if (fields.commitId === undefined && !Object.hasOwn(task.fields, column)) return {};
+  return { [column]: commitId };
+}
 
 /** @typedef {'iso' | 'date' | 'datetime'} TrackerDateFormat */
 
@@ -259,6 +274,7 @@ export function writtenFieldNames(fields, patches) {
     fields.finishedAt,
     fields.notification,
     fields.output,
+    fields.commitId,
     fields.progress,
     fields.stage,
     fields.lastUpdate,

@@ -241,7 +241,7 @@ describe('workflow runtime reconcile — live-child → parent routed-return tra
   // AND routed-to by its child in the SAME pass. The own-update and the routed return target the same
   // card path; without the per-pass merge the later op clobbers the earlier — either the column advance
   // or the child's routed return is lost. Both must survive in the single final write for that card.
-  it('a node reconciled AND routed-to in one pass keeps its own advance and the child routed return', async () => {
+  it('a node reconciled AND routed-to in one pass keeps its stage and the child routed return', async () => {
     plantParent('mid');
     // `mid` is itself a child of an orchestrator grandparent and runs to completion this pass.
     let gp = plantParent('gp');
@@ -261,7 +261,8 @@ describe('workflow runtime reconcile — live-child → parent routed-return tra
     await service.reconcileWorkflowRuntimeTasks({ boardId: DEFAULT_WORKFLOW_BOARD_ID }, runtimeTasks);
 
     let mid = service.getCard('mid');
-    assert.notEqual(mid.columnId, 'in-progress', 'mid\'s own terminal advance is preserved');
+    assert.equal(mid.columnId, 'in-progress', 'the completed run leaves its stage intact');
+    assert.equal(mid.lifecycle, 'idle');
     let midReturns = mid.metadata?.returns ?? [];
     // mid carries its OWN completed return (correlationId=mid, not routed) AND the routed leaf finding.
     assert.ok(midReturns.some(r => r.kind === 'completed' && r.correlationId === 'mid'), 'mid keeps its own completed return');

@@ -168,6 +168,27 @@ describe('tracker row writer: progress, stage and last update', () => {
     assert.equal(row.stage, 'Done');
   });
 
+  it('delivers only recorded commit ids alongside the final answer in the same write', async () => {
+    let ids = ['a'.repeat(40), 'b'.repeat(40)].join(', ');
+    for (let [mapping, header, commitId, expected] of [
+      [undefined, 'Git commit ID', ids, ids],
+      ['Revision', 'Revision', ids, ids],
+      [undefined, 'Git commit ID', '', ''],
+      [undefined, 'Git commit ID', undefined, undefined],
+      ['', 'Git commit ID', ids, undefined],
+      [undefined, 'Other', ids, undefined],
+    ]) {
+      let { writes, writer, task, entry } = createSnapshotFixture({ ...MAPPED, commitId: mapping });
+      task.fields[header] = 'prior';
+      let report = { notification: 'Final decision', output: 'Answer', commitId };
+      await writer.finish(entry, task, 'done', undefined, RESULT, report);
+      assert.equal(writes.length, 1);
+      assert.equal(writes[0][header], expected);
+      assert.equal(writes[0].notification, 'Final decision');
+      assert.equal(writes[0].progress, '100%');
+    }
+  });
+
   it('keeps a failed task at its last percentage and says it failed', async () => {
     let { row, writer, task, entry } = createSnapshotFixture();
     await writer.finish(entry, task, 'failed', 'session_missing', RESULT);

@@ -380,7 +380,7 @@ describe('workflow admission scheduler (WS-B1)', () => {
     assert.equal(service.getRunsForCard('intake-residue').length, 1, 'the orchestrator is woken on the card instead of freezing it');
   });
 
-  it('rework backstop: past the orchestrator return cap the board raises one owner escalation', async () => {
+  it('rework backstop: past the orchestrator return cap the board stops retries', async () => {
     let ledger = makeLedgerProxy({ groupLimits: { impl: 5 } });
     let service = makeService(ledger.proxy);
     relaxBoardPreChecks(service);
@@ -395,8 +395,6 @@ describe('workflow admission scheduler (WS-B1)', () => {
       lastEscalation: { kind: 'rework', detail: 'needs rework' },
     };
     // reworkCycles past the configured cap: the orchestrator has had its returns and the loop must not hang.
-    // The board raises one owner escalation; needs_audit is cleared and the card leaves the pending-change
-    // column (frees file scope).
     sg.commit([{ op: 'set', path: `workflowCards/${card.id}`, value: {
       ...base, columnId: 'ready', recoveryFlags: ['needs_audit'],
       metadata: { ...base.metadata, escalation, reworkCycles: 5 },
@@ -406,12 +404,12 @@ describe('workflow admission scheduler (WS-B1)', () => {
     assert.equal(result.ok, true);
 
     let parked = service.getCard(card.id);
-    assert.equal(parked.columnId, 'needs-decision', 'the owner escalation waits in the decision lane');
-    assert.equal(parked.metadata.ownerEscalation.cause, 'return_cap');
-    assert.ok((result.terminated || []).some(t => t.cardId === card.id && t.kind === 'owner_escalation'), 'reported as the owner escalation');
-    assert.equal((parked.recoveryFlags || []).includes('needs_audit'), false, 'needs_audit cleared on park');
-    assert.ok(Object.values(sg.get('workflowTransitions')).some(event => event.cardId === card.id
-      && event.sideEffects?.some(effect => effect.channel === 'human_escalated')), 'the owner is notified once');
+    assert.equal(parked.columnId, 'ready');
+    assert.equal(parked.metadata.orchestratorBlock.cause, 'return_cap');
+    assert.ok(result.terminated.some(t => t.cardId === card.id && t.kind === 'orchestrator_block'));
+    assert.ok(parked.recoveryFlags.includes('needs_audit'), 'the pending audit is preserved');
+    assert.ok(!Object.values(sg.get('workflowTransitions')).some(event => event.cardId === card.id
+      && event.sideEffects?.some(effect => effect.channel === 'human_escalated')));
   });
 
   // F-SCH-1 regression: an idempotent existing ACTIVE run (orchestrateWorkItem returns
@@ -1413,7 +1411,7 @@ describe('workflow runtime reconcile auto-advance + on_enter drive', () => {
     assert.notEqual(card.columnId, 'needs-decision', 'the board never parks it for a human itself');
     assert.deepEqual(card.metadata.escalation.lastEscalation.options, [], 'no board-fabricated retry/reject options');
     assert.doesNotMatch(card.metadata.escalation.lastEscalation.detail, /exhausted|used up/i, 'no hardcoded rework limit');
-    assert.match(card.metadata.escalation.lastEscalation.detail, /4 of 8 returns before an owner escalation/, 'the detail names the count against the cap');
+    assert.match(card.metadata.escalation.lastEscalation.detail, /4 of 8 returns before automatic retries stop/, 'the detail names the count against the cap');
     assert.equal(card.metadata.reworkCycles, 4);
   });
 

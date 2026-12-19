@@ -751,7 +751,7 @@ describe('workflow board model and service', () => {
 
     assert.equal(result.drivenChildren.length, 1);
     assert.equal(result.drivenChildren[0].ok, true);
-    assert.equal(child.columnId, 'in-progress');
+    assert.equal(child.columnId, 'ready');
     assert.equal(child.lifecycle, 'running');
     assert.deepEqual(child.entityRefs.taskIds, [taskId]);
     assert.equal(runs.length, 1);
@@ -863,7 +863,7 @@ describe('workflow board model and service', () => {
     assert.equal(after.metadata.escalation, undefined);
   });
 
-  it('repairs a stale (escalation-free) decomposed parent in needs-decision back to done', async () => {
+  it('preserves a reopened decision on a previously decomposed parent', async () => {
     let parent = service.createOrUpdateCard({
       title: 'Parked parent',
       projectId: 'agent-portal',
@@ -892,10 +892,9 @@ describe('workflow board model and service', () => {
     service.reconcileWorkflowRuntimeTasks({ boardId: DEFAULT_WORKFLOW_BOARD_ID });
 
     let after = service.getCard(parent.card.id);
-    assert.equal(after.columnId, 'done');
+    assert.equal(after.columnId, 'needs-decision');
     assert.equal(after.lifecycle, 'idle');
-    assert.deepEqual(after.recoveryFlags, []);
-    assert.equal(after.metadata.reworkCycles, undefined);
+    assert.equal(after.metadata.reworkCycles, 1);
   });
 
   it('leaves a decomposed parent with a LIVE needs_human escalation parked for the person', async () => {
@@ -977,7 +976,7 @@ describe('workflow board model and service', () => {
     assert.equal(after.metadata.resolution?.status, 'rejected');
   });
 
-  it('closes a stale ready decomposed parent instead of auto-starting it', async () => {
+  it('leaves a reopened parent in place without starting another run', async () => {
     let calls = 0;
     service = createWorkflowBoardService({
       stateGraph: sg,
@@ -1023,7 +1022,7 @@ describe('workflow board model and service', () => {
     await service.reconcileWorkflowRuntimeTasks({ boardId: DEFAULT_WORKFLOW_BOARD_ID }, undefined, { drive: true });
 
     assert.equal(calls, 0);
-    assert.equal(service.getCard(parent.card.id).columnId, 'done');
+    assert.equal(service.getCard(parent.card.id).columnId, 'ready');
   });
 
   it('stamps the origin-idea rootCardId transitively through grandchildren', async () => {
@@ -1515,7 +1514,7 @@ links:
     });
 
     assert.equal(first.ok, true);
-    assert.equal(first.card.columnId, 'in-progress');
+    assert.equal(first.card.columnId, 'ready');
     assert.equal(first.run.status, 'running');
     assert.deepEqual(first.run.taskIds, [taskId]);
     assert.equal(first.lease.leaseOwner, 'orchestrator');
@@ -1598,7 +1597,7 @@ links:
     });
 
     assert.equal(moved.status, 'accepted');
-    assert.equal(moved.card.columnId, 'in-progress');
+    assert.equal(moved.card.columnId, 'ready');
     assert.equal(moved.orchestration.ok, true);
     assert.equal(moved.orchestration.agent, 'orchestrator');
     assert.equal(moved.orchestration.result.run.status, 'running');
@@ -2154,7 +2153,7 @@ links:
       actor: 'orchestrator',
     });
 
-    assert.equal(started.card.columnId, 'in-progress');
+    assert.equal(started.card.columnId, 'ready');
     assert.ok(sg.get(`workflowLeases/${created.card.id}`));
 
     sg.merge(`tasks/${taskId}`, {
@@ -2170,7 +2169,7 @@ links:
     let card = projection.cards.find(item => item.id === created.card.id);
     let run = card.runs.find(item => item.id === started.run.id);
 
-    assert.equal(card.columnId, 'in-progress', 'the board moves no card on a finished run');
+    assert.equal(card.columnId, 'ready', 'the board moves no card on a finished run');
     assert.equal(run.status, 'completed');
     assert.equal(run.completedAt, 9000);
     assert.equal(card.lease, null);
@@ -2232,7 +2231,7 @@ links:
     let card = projection.cards.find(item => item.id === created.card.id);
     let run = card.runs.find(item => item.id === started.run.id);
 
-    assert.equal(card.columnId, 'in-progress');
+    assert.equal(card.columnId, 'ready');
     assert.equal(card.recoveryFlags.includes('needs_audit'), true);
     assert.equal(run.status, 'error');
     assert.equal(run.chatId, chatId);
@@ -3178,7 +3177,7 @@ links:
     assert.ok(after.metadata.orchestratorTurn, 'an orchestrator turn is due on it');
   });
 
-  it('past the attempt cap keeps returning to the orchestrator; only a hard ceiling ends in one owner escalation (never a guard reject)', async () => {
+  it('stops retries at the hard ceiling without requesting an owner decision or rejecting work', async () => {
     service.updateWorkflowBoard({ boardId: DEFAULT_WORKFLOW_BOARD_ID, automation: { recovery: 'auto' } });
     let { card } = service.createOrUpdateCard({
       title: 'Unresolvable escalation', columnId: 'in-progress', projectId: 'agent-portal', domain: 'backend',
@@ -3204,9 +3203,7 @@ links:
     }
     assert.deepEqual(counts, [1, 2, 3, 4, 5], 'attempt counter is monotonic, one bump per round — no cap-conversion at the old limit');
 
-    // Force the hard ceiling (maxAttempts * 2 = 6 for the default) — the orchestrator demonstrably never
-    // completed a turn, so the board stops waking it and raises its single owner escalation. Work is never
-    // retired by a guard, and a person decides from here.
+    // The hard ceiling bounds re-engagement even if no turn completes.
     let stuck = service.getCard(card.id);
     sg.commit([{ op: 'set', path: `workflowCards/${card.id}`, value: {
       ...stuck, metadata: { ...stuck.metadata, escalation: { ...stuck.metadata.escalation, attemptCount: 6, nextAttemptAt: 0 } },
@@ -3216,13 +3213,13 @@ links:
     let final = service.getCard(card.id);
 
     assert.equal(capped.terminated.length, 1, 'at the hard ceiling the board ends the loop');
-    assert.equal(capped.terminated[0].kind, 'owner_escalation');
-    assert.equal(capped.reengaged.length, 0, 'no further re-engagement after the owner escalation');
-    assert.equal(final.columnId, 'needs-decision', 'the card waits for the owner');
-    assert.equal(final.metadata.ownerEscalation.cause, 'reengagement_cap');
+    assert.equal(capped.terminated[0].kind, 'orchestrator_block');
+    assert.equal(capped.reengaged.length, 0, 'no further re-engagement after the guard');
+    assert.equal(final.columnId, stuck.columnId, 'the card keeps its stage');
+    assert.equal(final.metadata.orchestratorBlock.cause, 'reengagement_cap');
     assert.equal(final.metadata.resolution, undefined, 'the work is not retired');
     let again = await service.reconcileWorkflowEscalations({ boardId: DEFAULT_WORKFLOW_BOARD_ID });
-    assert.equal(again.reengaged.length + again.terminated.length, 0, 'the owner escalation is not re-raised or re-woken');
+    assert.equal(again.reengaged.length + again.terminated.length, 0, 'the guard is not re-raised or re-woken');
   });
 
   // S5 (WS-B3): the service derives the closed column set, destructive moves, the active/recovery

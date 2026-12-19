@@ -11,7 +11,7 @@ import { StateGraph } from '../../src/node/state-graph.js';
 import { createWorkflowBoardService } from '../../src/node/workflow-board-service.js';
 import { createBoardDispatcher } from '../../src/node/tracker-queue/board-dispatcher.js';
 import { workingContentRevision } from '../../src/node/project-graph/technical-context.js';
-import { humanPrincipal } from '../../src/node/server/principal.js';
+import { agentPrincipal, humanPrincipal } from '../../src/node/server/principal.js';
 import { resolveTaskScope } from '../../src/node/google-workspace/task-scope.js';
 
 // The hand-off after an audit PASS: a card with changes waits for the project orchestrator's commit decision
@@ -203,6 +203,68 @@ describe('audit PASS hands a code card to the orchestrator commit decision', () 
     let waiting = deriveWorkflowWaiting(card, { now });
     assert.equal(waiting?.owner, 'orchestrator');
     assert.equal(waiting?.reason, 'commit_decision');
+  });
+
+  it('completes an audited task once without a Git request and rejects a worker decision', async () => {
+    createService({ ahead: 0 });
+    plantAuditedCard('explicit');
+    plantBoardPass('explicit', await contentRevisionOf('explicit'));
+    await drive();
+    let args = { cardId: 'explicit', reason: 'Read-only result delivered' };
+    let worker = { principal: agentPrincipal({ slug: 'worker' }) };
+    assert.equal((await service.completeCard(args, worker)).ok, false);
+    let decision = await service.completeCard(args);
+    assert.equal(decision.ok, true, decision.reason);
+    assert.equal(decision.commitDecision.decision, 'no_commit');
+    await drive();
+    let card = service.getCard('explicit');
+    assert.equal(card.columnId, 'done');
+    assert.equal((await service.completeCard(args)).idempotent, true);
+    assert.equal(service.getCard('explicit').version, card.version);
+  });
+
+  it('rejects a stale PASS, untrusted commit evidence and another agent making a decision', async () => {
+    createService();
+    let dir = plantAuditedCard('drift');
+    plantBoardPass('drift', await contentRevisionOf('drift'));
+    await drive();
+    let card = service.getCard('drift');
+    let args = { cardId: card.id, reason: 'Reviewed' };
+    let other = { principal: agentPrincipal({ slug: 'another-worker' }) };
+    let publication = { commits: [{ sha: 'fake', at: now + 1 }] };
+    service.createOrUpdateCard({ id: card.id, metadata: { publication } }, other.principal);
+    assert.equal(service.getCard(card.id).metadata.publication, undefined);
+    assert.equal((await service.commitCardForCard({ ...args, decision: 'no_commit' }, other)).error, 'orchestrator_required');
+    fs.writeFileSync(path.join(dir, 'late.txt'), 'new input');
+    assert.equal((await service.completeCard(args)).error, 'audit_required');
+    let legacy = await service.commitCardForCard({ ...args, decision: 'no_commit' });
+    assert.equal(legacy.error, 'audit_required');
+    assert.equal(service.getCard(card.id).metadata.commitDecision, undefined);
+  });
+
+  it('closes once from the approved commit list without launching another executor', async () => {
+    createService();
+    for (let count of [1, 2]) {
+      let id = 'recorded-' + count;
+      plantAuditedCard(id);
+      plantBoardPass(id, await contentRevisionOf(id));
+      await drive();
+      let card = service.getCard(id);
+      let runCount = service.getRunsForCard(id).length;
+      let commits = Array.from({ length: count }, (_, i) => ({
+        sha: String(i + 1).repeat(40), at: now++, approvalId: 'approval-' + i,
+      }));
+      let metadata = { ...card.metadata, publication: { commits } };
+      sg.commit([{ op: 'set', path: 'workflowCards/' + id, value: { ...card, metadata } }], 'test:approved');
+      let args = { cardId: id, reason: 'Verified' };
+      let context = { principal: agentPrincipal({ slug: 'orchestrator' }) };
+      let result = await service.completeCard(args, context);
+      assert.deepEqual(result.commitDecision?.commits, commits.map(entry => entry.sha));
+      await drive();
+      assert.equal(service.getCard(id).columnId, 'done');
+      assert.equal((await service.completeCard(args, context)).idempotent, true);
+      assert.equal(service.getRunsForCard(id).length, runCount);
+    }
   });
 
   it('asks for a close decision on a card without changes after its audit PASS', async () => {

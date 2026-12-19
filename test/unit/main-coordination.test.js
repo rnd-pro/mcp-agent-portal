@@ -64,7 +64,7 @@ it('routes a global turn to two registered project sessions and restores their o
 });
 
 it('uses the selected execution edge and preserves its gates when adding a parallel stage', async () => {
-  let { service, board, close, remove } = createBoardHarness();
+  let { service, board, finish, close, remove } = createBoardHarness();
   try {
     let configured = service.defineWorkflowColumn({
       columnId: 'execute-api', parallelTo: 'in-progress', expectedVersion: service.ensureBoard().version,
@@ -78,7 +78,9 @@ it('uses the selected execution edge and preserves its gates when adding a paral
     let result = await service.createWorkItem({
       title: 'Plan API', columnId: 'ready', projectId: 'api', owner: 'orchestrator', acceptanceCriteria: ['API works'],
     });
-    assert.equal(result.card.columnId, 'execute-api');
+    assert.equal(result.card.columnId, 'ready');
+    await finish(result.card.id, 'Plan API.\nWORKFLOW_RESULT: completed\nNEXT_STAGE: execute');
+    assert.equal(service.getCard(result.card.id).columnId, 'execute-api');
   } finally {
     await close();
     remove();

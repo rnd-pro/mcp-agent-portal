@@ -154,7 +154,7 @@ describe('workflow board: every step outcome returns to the project orchestrator
     await service.drainWorkflowQueue(board.id, {});
     assert.equal(pool.calls.at(-1).stage, 'orchestrate', 'the orchestrator turn runs');
 
-    // The same refusal keeps coming back: past the cap the board asks the owner once and stops waking.
+    // The same refusal keeps coming back: past the cap the board stops retrying.
     for (let refusal = 2; refusal <= 3; refusal += 1) {
       seed('skill', { columnId: 'in-progress', lifecycle: 'idle', metadata: { escalation: undefined, orchestratorTurn: undefined } });
       for (let run of runsOf('skill')) sg.commit([{ op: 'set', path: `workflowRuns/${run.id}`, value: { ...run, status: 'completed' } }], 'test');
@@ -163,13 +163,21 @@ describe('workflow board: every step outcome returns to the project orchestrator
       await service.orchestrateWorkItem({ cardId: 'skill', mode: 'manual', force: true });
     }
     let escalated = service.getCard('skill');
-    assert.equal(escalated.columnId, 'needs-decision');
-    assert.equal(escalated.metadata.ownerEscalation.cause, 'route_refused');
-    assert.equal(ownerNotifications('skill').length, 1, 'one consolidated owner escalation');
+    assert.equal(escalated.columnId, 'in-progress');
+    assert.equal(escalated.metadata.orchestratorBlock.cause, 'route_refused');
+    assert.equal(ownerNotifications('skill').length, 0);
     let callsBefore = pool.calls.length;
     let after = await service.reconcileWorkflowEscalations({ boardId: board.id });
     assert.equal(after.reengaged.length, 0, 'the orchestrator is not woken again');
     assert.equal(pool.calls.length, callsBefore);
+    let guards = service.getCard('skill').metadata.returns.filter(event => event.eventId.startsWith('guard-'));
+    assert.equal(guards.length, 1);
+    assert.equal(guards[0].routed, true);
+    service.replyToCard({ cardId: 'skill', body: 'The requested skill is now available.' }, { principal: humanPrincipal('test') });
+    assert.equal(service.getCard('skill').metadata.orchestratorBlock, undefined);
+    assert.equal(service.getCard('skill').metadata.orchestratorReturns, undefined);
+    let resumed = await service.reconcileWorkflowEscalations({ boardId: board.id });
+    assert.equal(resumed.reengaged.filter(entry => entry.cardId === 'skill').length, 1);
   });
 
   it('admits one run after a transient metadata refusal and waits out the context retry window', async () => {
@@ -224,7 +232,7 @@ describe('workflow board: every step outcome returns to the project orchestrator
     assert.doesNotMatch(service.getCard('drive-lasting').metadata.escalation.detail, /retrying cannot|card provider/);
   });
 
-  it('(c) audit FAIL keeps returning past the former rework limit of 3 and ends at the cap in one owner escalation', async () => {
+  it('(c) audit FAIL keeps returning past the former rework limit of 3 and stops retries at the cap without moving the card', async () => {
     service.updateWorkflowBoard({ mode: 'autonomous' }, { gatedBy: 'board.control' });
     function plantFailedAudit(id, reworkCycles) {
       card(id);
@@ -251,9 +259,10 @@ describe('workflow board: every step outcome returns to the project orchestrator
 
     await service.reconcileWorkflowRuntimeTasks({ boardId: board.id }, plantFailedAudit('fail-cap', 8), { drive: true });
     let capped = service.getCard('fail-cap');
-    assert.equal(capped.columnId, 'needs-decision', 'past the cap of 8 the owner decides');
-    assert.equal(capped.metadata.ownerEscalation.cause, 'audit_rework');
-    assert.equal(ownerNotifications('fail-cap').length, 1);
+    assert.equal(capped.columnId, 'quality-audit');
+    assert.equal(capped.metadata.orchestratorBlock.cause, 'audit_rework');
+    assert.equal(ownerNotifications('fail-cap').length, 0);
+    assert.equal(service.cardWaiting('fail-cap').owner, 'orchestrator');
     let woke = await service.reconcileWorkflowEscalations({ boardId: board.id });
     assert.equal(woke.reengaged.some(item => item.cardId === 'fail-cap'), false, 'no endless orchestrator wake');
   });

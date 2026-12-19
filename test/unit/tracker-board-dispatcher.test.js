@@ -1,6 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 
+import { deriveWorkflowWaiting } from '../../src/iso/workflow-board.js';
 import { createBoardDispatcher } from '../../src/node/tracker-queue/board-dispatcher.js';
 
 // A close column reports its result once: the finish message names the commit (or the reason for none) and
@@ -75,6 +76,7 @@ describe('board dispatcher close column', () => {
       ...committedMetadata(sha),
     }));
     let report = await dispatcher.status('tracker-t-1');
+    assert.equal(report.commitId, sha);
     assert.equal(report.notification, `Commit: ${sha}`);
     let repeated = await dispatcher.status('tracker-t-1');
     assert.equal(repeated.notification, report.notification);
@@ -92,6 +94,7 @@ describe('board dispatcher close column', () => {
       },
     }));
     let report = await dispatcher.status('tracker-t-1');
+    assert.equal(report.commitId, '');
     assert.equal(report.notification, 'No commit: Docs only.');
   });
 
@@ -261,16 +264,16 @@ describe('board dispatcher waiting rollup', () => {
     { id: 'decision', title: 'Decision', automation: { action: 'await_human' } },
   ];
 
-  function rollupDispatcher(card, { descendants = [], waits = {}, runs = [] } = {}) {
+  function rollupDispatcher(card, { descendants = [], waits = {}, runs = [], boards = {} } = {}) {
     let board = {
       id: 'board-1',
       columns,
     };
     let service = {
       getCard: () => card,
-      ensureBoard: () => board,
+      ensureBoard: id => boards[id] ?? board,
       descendantCardsOf: () => descendants,
-      getRunsForCard: () => runs,
+      getRunsForCard: id => runs.filter(run => (run.cardId ?? card.id) === id),
       cardWaiting: cardId => waits[cardId] ?? null,
     };
     return createBoardDispatcher({
@@ -330,6 +333,57 @@ describe('board dispatcher waiting rollup', () => {
       waits: { c2: runError },
     }).status('tracker-t-1');
     assert.equal(report.state, 'running');
+    assert.equal(report.stage, 'Execute: Tests');
+  });
+
+  it('propagates a nested question through an idle split but preserves a live split run', async () => {
+    let child = { ...schema, parentCardId: docs.id };
+    let descendants = [docs, child, { ...tests, columnId: 'done' }];
+    let report = await rollupDispatcher(parent, { descendants }).status(parent.id);
+    assert.equal(report.kind, 'decision');
+    assert.equal(report.reason, 'Schema: Use v2 or v3?');
+    assert.equal(report.progress, 33);
+
+    let runs = [{ cardId: docs.id, status: 'recovering' }];
+    let resumed = await rollupDispatcher(parent, { descendants, runs }).status(parent.id);
+    assert.equal(resumed.state, 'running');
+    assert.equal(resumed.stage, 'Execute: Docs');
+  });
+
+  it('keeps a daemon recovery off the owner queue while a sibling needs a decision', async () => {
+    let interrupted = { ...docs, recoveryFlags: ['needs_resume'] };
+    let waits = { [docs.id]: deriveWorkflowWaiting(interrupted) };
+    let descendants = [schema, interrupted];
+    let report = await rollupDispatcher(parent, { descendants, waits }).status(parent.id);
+    assert.equal(report.state, 'running');
+    assert.equal(report.stage, 'Execute: Docs');
+    let recovered = await rollupDispatcher(parent, {
+      descendants,
+      waits: { [docs.id]: { reason: 'paused' } },
+    }).status(parent.id);
+    assert.equal(recovered.reason, 'Schema: Use v2 or v3?');
+  });
+
+  it('uses the delegated board to count completions and detect rejection', async () => {
+    let boards = {
+      other: {
+        columns: [
+          { id: 'done', title: 'Checking', automation: { action: 'execute' } },
+          { id: 'discard', automation: { action: 'close', closeKind: 'rejected' } },
+        ],
+      },
+    };
+    let root = { ...parent, columnId: 'done' };
+    let child = { ...docs, boardId: 'other', columnId: 'done' };
+    let descendants = [child, { ...tests, columnId: 'done' }];
+    let report = await rollupDispatcher(root, { descendants, boards }).status(root.id);
+    assert.equal(report.state, 'running');
+    assert.equal(report.progress, 50);
+    assert.equal(report.stage, 'Checking: Docs');
+    child.columnId = 'discard';
+    let closed = await rollupDispatcher(root, { descendants, boards }).status(root.id);
+    assert.equal(closed.state, 'failed');
+    assert.match(closed.reason, /c2/);
   });
 
   it('returns the parent to running when the waiting child resumes', async () => {
@@ -354,6 +408,32 @@ describe('board dispatcher waiting rollup', () => {
       runs: [{ status: 'running' }],
     }).status('tracker-t-1');
     assert.equal(report.state, 'running');
+  });
+
+  it('shows an orchestrator guard without parking the row for the owner', async () => {
+    let message = 'Run limit reached. Review pending work.';
+    let waits = { c2: { reason: 'guard', owner: 'orchestrator', message } };
+    let root = { ...parent, columnId: 'done' };
+    let guarded = await rollupDispatcher(root, { descendants: [docs], waits }).status(root.id);
+    assert.equal(guarded.state, 'waiting');
+    assert.equal(guarded.kind, 'guard');
+    assert.equal(guarded.reason, message);
+    assert.equal(guarded.stage, `Waiting: ${message}`);
+
+    let rootWaits = { ...waits, [parent.id]: waits.c2 };
+    let question = await rollupDispatcher(parent, {
+      descendants: [docs, schema],
+      waits: rootWaits,
+    }).status(parent.id);
+    assert.equal(question.kind, 'decision');
+    assert.equal(question.reason, 'Schema: Use v2 or v3?');
+    let active = await rollupDispatcher(parent, {
+      descendants: [docs, schema, tests],
+      waits: rootWaits,
+      runs: [{ cardId: tests.id, status: 'running' }],
+    }).status(parent.id);
+    assert.equal(active.state, 'running');
+    assert.equal(active.stage, 'Execute: Tests');
   });
 
   it('reports the same wait for the same board whatever the child order', async () => {

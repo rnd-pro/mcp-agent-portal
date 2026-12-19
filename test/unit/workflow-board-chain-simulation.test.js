@@ -159,7 +159,7 @@ describe('workflow board chain simulation (liveness to quiescence)', () => {
     let idleJumps = 0;
 
     let applyOutcome = async (task) => {
-      let decision = await decideTurn(service, sg, task.id);
+      let decision = await decideTurn(service, sg, task.id, queue[0]);
       let outcome = decision ? { status: 'completed', text: decision } : OUTCOMES[queue.shift() ?? filler];
       task.status = outcome.status;
       task.updatedAt = simNow;
@@ -242,6 +242,9 @@ describe('workflow board chain simulation (liveness to quiescence)', () => {
     if (card.columnId === decisionColumnId && card.metadata?.escalation) {
       return { state: 'parked', card };
     }
+    if (card.waiting?.reason === 'guard' && card.waiting.owner === 'orchestrator') {
+      return { state: 'guarded', card };
+    }
     return { state: 'frozen', card };
   }
 
@@ -284,7 +287,7 @@ describe('workflow board chain simulation (liveness to quiescence)', () => {
     assert.equal(verdict.closeKind, 'success');
   });
 
-  it('exhaustion chain: repeated audit failures end at one owner escalation, never frozen or shipped', async () => {
+  it('exhaustion chain: repeated audit failures stop at the return limit, never frozen or shipped', async () => {
     let result = await runChain([
       'exec_ok', 'audit_fail', 'exec_ok', 'audit_fail',
       'exec_ok', 'audit_fail', 'exec_ok', 'audit_fail',
@@ -292,8 +295,9 @@ describe('workflow board chain simulation (liveness to quiescence)', () => {
     ], { filler: 'audit_fail' });
     let verdict = assertLive(result, 'exhaustion');
     assert.notEqual(verdict.closeKind, 'success', 'a never-passing card must not ship');
-    assert.equal(verdict.state, 'parked', 'past the orchestrator return cap the owner decides');
-    assert.ok(verdict.card.metadata.ownerEscalation, 'the park is the board owner escalation');
+    assert.equal(verdict.state, 'guarded');
+    assert.equal(verdict.card.metadata.orchestratorBlock.cause, 'audit_rework');
+    assert.equal(verdict.card.columnId, 'quality-audit');
   });
 
   it('lost-run chain: a resumable interruption re-orchestrates and still ships', async () => {

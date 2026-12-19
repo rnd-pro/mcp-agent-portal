@@ -812,7 +812,7 @@ describe('release tail delivers the result document', () => {
     assert.equal(service.getCard('starting').metadata.resultDocument.baseRevision, '3');
   });
 
-  it('refuses the run of a card whose document is outside the allow list and parks it, without a Google call', async () => {
+  it('refuses the run of a card whose document is outside the allow list and keeps its stage without a Google call', async () => {
     createService({
       allows: async documentId => ({
         ok: false,
@@ -844,9 +844,10 @@ describe('release tail delivers the result document', () => {
     });
 
     let card = service.getCard('unlisted');
-    assert.equal(card.metadata.escalation.kind, 'needs_decision');
-    assert.match(card.metadata.escalation.lastEscalation.detail, /did not start: Result document doc-result-fixture is neither listed/);
-    assert.match(card.metadata.escalation.lastEscalation.detail, /Nothing was read from or written to that document/);
+    assert.equal(card.columnId, 'ready');
+    assert.equal(card.metadata.orchestratorBlock.cause, 'orchestrator_route_refused');
+    assert.match(card.metadata.orchestratorBlock.detail, /did not start: Result document doc-result-fixture is neither listed/);
+    assert.match(card.metadata.orchestratorBlock.detail, /Nothing was read from or written to that document/);
     assert.equal(card.recoveryFlags.includes('needs_audit'), false);
     assert.equal(delegations, 0, 'no run started');
     assert.equal(doc.reads, 0);

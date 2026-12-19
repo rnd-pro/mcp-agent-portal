@@ -8,7 +8,7 @@ import { StateGraph } from '../../src/node/state-graph.js';
 import { createWorkflowBoardService } from '../../src/node/workflow-board-service.js';
 import { humanPrincipal } from '../../src/node/server/principal.js';
 import { normalizeWorkflowRunInput } from '../../src/iso/workflow-board.js';
-import { deterministicPlan, recordedSpend, rootConvergenceLimits, skipsPlanning } from '../../src/node/workflow-delegation.js';
+import { recordedSpend, rootConvergenceLimits, skipsPlanning } from '../../src/node/workflow-delegation.js';
 import { chatDelegationRefusal } from '../../src/node/proxy/chat-delegation-limits.js';
 import { prepareDelegateTaskCall } from '../../src/node/proxy/chat-delegate-routing.js';
 import { handleConsultationTool } from '../../src/node/proxy/consultation-tools.js';
@@ -60,14 +60,10 @@ describe('delegation limits of the board', () => {
     });
   });
 
-  it('skips planning only for the complexity levels of the policy and plans from the task', () => {
+  it('allows using the task as a plan only for configured complexity levels', () => {
     assert.equal(skipsPlanning({ complexity: 'low' }, POLICY_LIMITS), true);
     assert.equal(skipsPlanning({ complexity: 'normal' }, POLICY_LIMITS), false);
     assert.equal(skipsPlanning({ complexity: null }, POLICY_LIMITS), false);
-    let plan = deterministicPlan({ title: 'Rename', body: 'Rename the flag.', complexity: 'low', acceptanceCriteria: ['Tests pass'] }, 5);
-    assert.equal(plan.source, 'deterministic');
-    assert.equal(plan.runId, null);
-    assert.equal(plan.text, 'Rename\nRename the flag.\nAcceptance criteria:\n- Tests pass');
   });
 
   describe('on a board', () => {

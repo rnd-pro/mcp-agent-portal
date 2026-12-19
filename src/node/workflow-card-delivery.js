@@ -2,7 +2,8 @@ import crypto from 'node:crypto';
 import { CAP } from './server/principal.js';
 import { git } from './git-command.js';
 import { checkPassed, normalizeRecoveryFlags, normalizeWorkflowCardInput, normalizeWorkflowTransitionEvent } from '../iso/workflow-board.js';
-import { commitAuditOf, reviewedCommitMessage } from './workflow-commit-gate.js';
+import { isOrchestratorAgent } from './project-orchestrators.js';
+import { auditRefusal, commitAuditOf, reviewedCommitMessage } from './workflow-commit-gate.js';
 import { redeliveryFor } from './tracker-queue/redeliveries.js';
 import { queueEntryDropOps } from './workflow-queue-drop.js';
 
@@ -12,7 +13,7 @@ import { queueEntryDropOps } from './workflow-queue-drop.js';
  * (see cardDeliveryDeps in workflow-board-service.js), so this module never imports the service.
  *
  * @param {Record<string, any>} deps
- * @returns {{ commitCardForCard: (args?: object, context?: object) => Promise<object>, reconcileDeliveredCard: (args?: object, context?: object) => Promise<object>, executorRefusal: (card: object, principal: object) => object|null }}
+ * @returns {{ completeCard: (args?: object, context?: object) => Promise<object>, commitCardForCard: (args?: object, context?: object) => Promise<object>, reconcileDeliveredCard: (args?: object, context?: object) => Promise<object>, executorRefusal: (card: object, principal: object) => object|null }}
  */
 export function createCardDelivery(deps) {
   let {
@@ -63,7 +64,11 @@ export function createCardDelivery(deps) {
   // Orchestrators and people do both. Returns the refusal, or null when the principal may proceed.
   function executorRefusal(card, principal) {
     let implementers = Array.isArray(card.metadata?.implementedByAgents) ? card.metadata.implementedByAgents : [];
-    if (principal?.kind !== 'agent' || !implementers.includes(principal.id)) return null;
+    if (principal.kind === 'human') return null;
+    if (!implementers.includes(principal.id)) {
+      if (principal.kind === 'agent' && isOrchestratorAgent(principal.id)) return null;
+      return { ok: false, error: 'orchestrator_required', cardId: card.id };
+    }
     return {
       ok: false,
       error: 'executor_may_not_commit',
@@ -73,7 +78,7 @@ export function createCardDelivery(deps) {
   }
 
   // The commit entry of a card's publication: the commit, its subject, paths and the approval it was made under.
-  async function commitEntry({ wt, approval, approvalId, sha, paths }) {
+  async function commitEntry({ wt, approvalId, sha, paths }) {
     let subject = await git(['log', '-1', '--format=%s', sha], wt.path);
     return {
       sha,
@@ -148,6 +153,48 @@ export function createCardDelivery(deps) {
     return { ok: true, idempotent: false, cardId: card.id, commitDecision: { ...decision, reason, runId: pending.runId, at } };
   }
 
+  async function staleDecision(card) {
+    let revision = await cardArtifactRevision(card);
+    if (getCard(card.id).version !== card.version) return { ok: false, error: 'card_changed', cardId: card.id };
+    let checks = getChecks(card.id);
+    let audit = commitAuditOf(card, checks, revision);
+    let reason = auditRefusal(audit, revision);
+    if (reason || !checkPassed(checks.audit)) {
+      return { ok: false, error: 'audit_required', cardId: card.id, reason };
+    }
+    return null;
+  }
+
+  async function completeCard(args = {}, context = {}) {
+    let principal = resolvePrincipal(context);
+    let card = getCard(normalizeCardId(args));
+    let verdict = gate('card.control', principal, { boardId: card.boardId, cardId: card.id });
+    if (!verdict.ok) return verdict;
+    let refusal = executorRefusal(card, principal);
+    if (refusal) return refusal;
+    let prior = card.metadata?.commitDecision;
+    let reason = textOrNull(args.reason);
+    if (!reason) return { ok: false, error: 'reason_required', cardId: card.id };
+    if (prior) {
+      if (prior.reason !== reason) return { ok: false, error: 'already_decided', cardId: card.id };
+      return { ok: true, cardId: card.id, idempotent: true, commitDecision: prior };
+    }
+    let pending = card.metadata?.commitDecisionPending;
+    if (!pending || !checkPassed(getChecks(card.id).audit)) {
+      return { ok: false, error: 'audit_required', cardId: card.id };
+    }
+    if (card.metadata?.orchestratorBlock) return { ok: false, error: 'card_blocked', cardId: card.id };
+    if (!cardWorktree(card) && commitAuditOf(card, getChecks(card.id))?.status !== 'approved') {
+      return { ok: false, error: 'audit_required', cardId: card.id };
+    }
+    if (cardWorktree(card)) {
+      let denied = await staleDecision(card);
+      if (denied) return denied;
+    }
+    let committed = publicationCommits(card).some(entry => Number(entry.at) >= Number(pending.at));
+    return recordCommitDecision(card, principal, { decision: committed ? 'finish' : 'no_commit', reason });
+  }
+
   // The explicit, guarded commit of a card's worktree. Commits the reviewed manifest on the card's own branch and
   // stops there: no merge into the target branch, and no worktree removal (workspace lifecycle cleanup owns that).
   // A card may take zero or more commits, each under its own stored /commit approval. Gated card.control; the
@@ -159,7 +206,15 @@ export function createCardDelivery(deps) {
     if (!verdict.ok) return verdict;
     let refusal = executorRefusal(card, principal);
     if (refusal) return refusal;
-    if (args.decision !== undefined && args.decision !== null) return recordCommitDecision(card, principal, args);
+    if (args.decision !== undefined && args.decision !== null) {
+      let audit = getChecks(card.id).audit;
+      if (!checkPassed(audit)) return { ok: false, error: 'audit_required', cardId: card.id };
+      if (audit.artifactRevision && cardWorktree(card)) {
+        let denied = await staleDecision(card);
+        if (denied) return denied;
+      }
+      return recordCommitDecision(card, principal, args);
+    }
     let wt = cardWorktree(card);
     if (!wt) return { ok: false, error: 'no_worktree', cardId: card.id };
     let approval = card.metadata?.commitApproval ?? null;
@@ -178,7 +233,7 @@ export function createCardDelivery(deps) {
     let recoveredSha = await headCommitOfApproval(wt, approval, card.id);
     let commit;
     if (recoveredSha) {
-      commit = await commitEntry({ wt, approval, approvalId, sha: recoveredSha, paths: approval.paths ?? [] });
+      commit = await commitEntry({ wt, approvalId, sha: recoveredSha, paths: approval.paths ?? [] });
     } else {
       let repoRoot = wt.repoRoot ?? cardBaseRepo(card);
       let revision = await cardArtifactRevision(card);
@@ -201,7 +256,7 @@ export function createCardDelivery(deps) {
       if (!commitRes.ok || !commitRes.committed) {
         return { ok: false, error: 'commit_refused', cardId: card.id, reason: commitRes.reason ?? 'the commit did not run' };
       }
-      commit = await commitEntry({ wt, approval, approvalId, sha: commitRes.sha, paths: commitRes.paths ?? [] });
+      commit = await commitEntry({ wt, approvalId, sha: commitRes.sha, paths: commitRes.paths ?? [] });
     }
     recordCommit(card, { wt, approvalId, commit });
     return { ok: true, idempotent: false, cardId: card.id, commit };
@@ -359,7 +414,12 @@ export function createCardDelivery(deps) {
       + (releaseRecord.targetBranch && commits.length ? ` on ${releaseRecord.targetBranch}` : '');
     let outcome;
     try {
-      outcome = await redeliver({ taskId: tracker.taskId, sessionId: card.id, output });
+      outcome = await redeliver({
+        taskId: tracker.taskId,
+        sessionId: card.id,
+        output,
+        ...(commits.length ? { commitId: commits.join(', ') } : {}),
+      });
     } catch (error) {
       return { state: 'pending', reason: error.message };
     }
@@ -370,5 +430,5 @@ export function createCardDelivery(deps) {
     return { state: 'delivered', idempotent: outcome.idempotent === true };
   }
 
-  return { commitCardForCard, reconcileDeliveredCard, executorRefusal };
+  return { completeCard, commitCardForCard, reconcileDeliveredCard, executorRefusal };
 }

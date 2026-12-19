@@ -1,0 +1,124 @@
+import { RUNNING_RUN_STATUSES } from '../workflow-run-liveness.js';
+import { oneLine, ORCHESTRATOR_WAITS, singleCardProgress } from './board-report.js';
+import { childRunState, waitingRollupReport } from './tracker-reports.js';
+
+function columnTitle(column) {
+  return column?.title ?? column?.id ?? 'Unknown column';
+}
+
+function cardStatus(service, card, column) {
+  let active = service.getRunsForCard(card.id).some(run => RUNNING_RUN_STATUSES.has(run.status));
+  /** @type {import('./tracker-reports.js').TrackerRunReport} */
+  let report = { state: 'running' };
+  if (active) return { active, report };
+  let waiting = service.cardWaiting(card.id, { hasActiveRun: active });
+  let needsDecision = waiting?.reason === 'run_error' && waiting.owner !== 'daemon';
+  if (column?.automation?.action === 'await_human' || waiting?.reason === 'human' || needsDecision) {
+    let escalation = card.metadata?.escalation;
+    let question = needsDecision ? waiting.detail ?? waiting.message : null;
+    report = {
+      state: 'waiting',
+      kind: 'decision',
+      reason: question ?? escalation?.lastEscalation?.detail ?? escalation?.detail ?? columnTitle(column),
+    };
+  } else if (waiting) {
+    let cause = waiting.cause ? `${waiting.reason} (${waiting.cause})` : waiting.reason;
+    report = {
+      state: 'waiting',
+      kind: waiting.reason,
+      reason: waiting.reason === 'guard' ? waiting.message ?? cause : cause,
+    };
+  }
+  return { active, report };
+}
+
+function openAncestors(descendants, open) {
+  let parents = new Map(descendants.map(card => [card.id, card.parentCardId]));
+  let ancestors = new Set();
+  for (let { card } of open) {
+    let id = card.parentCardId;
+    while (id && !ancestors.has(id)) {
+      ancestors.add(id);
+      id = parents.get(id);
+    }
+  }
+  return ancestors;
+}
+
+function stagePriority(active, queued, passive, state) {
+  if (active) return 0;
+  if (passive) return 4;
+  if (state !== 'able') return 3;
+  return queued ? 1 : 2;
+}
+
+function childStatus(service, { card, column }, ancestors) {
+  let { active, report } = cardStatus(service, card, column);
+  let queued = card.lifecycle === 'queued' || card.lifecycle === 'admitting';
+  let passive = ancestors.has(card.id) && !active && !queued && report.state === 'running';
+  let state = passive ? 'blocked' : childRunState(report);
+  return {
+    id: card.id,
+    title: card.title ?? card.id,
+    active,
+    state,
+    priority: stagePriority(active, queued, passive, state),
+    column,
+    question: report.reason,
+    guard: report.kind === 'guard' ? report : undefined,
+    held: column?.automation?.action === 'await_human' && card.metadata?.rootConvergenceBreached,
+  };
+}
+
+function stageOf(report, column, child) {
+  if (ORCHESTRATOR_WAITS.has(report.kind)) return `${columnTitle(column)}: waiting for the orchestrator`;
+  if (report.state === 'waiting') return `Waiting: ${report.reason}`;
+  return child ? `${columnTitle(child.column)}: ${child.title}` : columnTitle(column);
+}
+
+function descendantStatus(service, card, board) {
+  let descendants = service.descendantCardsOf(card.id);
+  let boards = new Map([[board.id, board]]);
+  let open = [];
+  let rejectedChild;
+  for (let child of descendants) {
+    if (!boards.has(child.boardId)) boards.set(child.boardId, service.ensureBoard(child.boardId));
+    let lane = boards.get(child.boardId).columns.find(item => item.id === child.columnId);
+    if (lane?.automation?.action !== 'close') open.push({ card: child, column: lane });
+    else if (lane.automation.closeKind === 'rejected') rejectedChild ??= child;
+  }
+  let ancestors = openAncestors(descendants, open);
+  let children = open.map(item => childStatus(service, item, ancestors))
+    .sort((a, b) => a.priority - b.priority || a.id.localeCompare(b.id));
+  return { total: descendants.length, children, rejectedChild };
+}
+
+function parentReport({ active, report }, children, closed) {
+  if (active || (report.state === 'waiting' && report.kind !== 'guard')) return report;
+  let rollup = waitingRollupReport(children);
+  if (!rollup) {
+    if (report.kind === 'guard' && children.some(child => child.active)) return { state: 'running' };
+    return report;
+  }
+  let held = closed && children.find(child => child.held);
+  return held ? { ...rollup, reason: held.question } : rollup;
+}
+
+/**
+ * @param {ReturnType<typeof import('../workflow-board-service.js').createWorkflowBoardService>} service
+ * @param {object} card
+ * @param {object} board
+ * @param {object} column
+ * @returns {{report?: import('./tracker-reports.js').TrackerRunReport, rejectedChild?: object}}
+ */
+export function boardProgress(service, card, board, column) {
+  let { total, children, rejectedChild } = descendantStatus(service, card, board);
+  let closed = column?.automation?.action === 'close';
+  if (closed && !children.length) return { rejectedChild };
+  let report = parentReport(cardStatus(service, card, column), children, closed);
+  let progress = total
+    ? Math.min(99, Math.floor((total - children.length) * 100 / total))
+    : singleCardProgress(board, column);
+  let stage = oneLine(stageOf(report, column, children[0]));
+  return { report: { ...report, progress, stage } };
+}

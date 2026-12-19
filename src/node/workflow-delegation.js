@@ -1,6 +1,6 @@
 // Delegation adapted to complexity, and the delegation limits of the resource policy on the board
 // (`modelRouting.delegation`, Agent Pool delegation-limits.js). A card whose complexity is one of
-// `skipPlanning` needs no planning turn: its task is the plan and it goes straight to the execute stage.
+// `skipPlanning` can use its task as the plan. Only the orchestrator requests execution.
 // The per-root convergence cap is the lower of the policy's limits and a board's own rootConvergence (the
 // board normalizer always fills it, with the same defaults), and the policy's spend limit bounds the
 // recorded cost under one root card.
@@ -16,7 +16,7 @@ export function boardDelegationLimits(projectId) {
 
 /**
  * Whether an orchestrate turn of this card would only restate the task: its complexity is one the
- * policy routes straight to execution.
+ * policy allows using the task as the plan. The orchestrator still chooses the stage.
  *
  * @param {object} card
  * @param {{skipPlanning: string[]}} limits
@@ -25,28 +25,6 @@ export function boardDelegationLimits(projectId) {
 export function skipsPlanning(card, limits) {
   let complexity = String(card?.complexity ?? '').trim();
   return Boolean(complexity) && limits.skipPlanning.includes(complexity);
-}
-
-/**
- * The plan of a card that skips planning: its own task and acceptance criteria, made without a model.
- *
- * @param {object} card
- * @param {number} at
- * @returns {{source: 'deterministic', reason: string, text: string, at: number, runId: null}}
- */
-export function deterministicPlan(card, at) {
-  let criteria = (card.acceptanceCriteria ?? []).map(item => `- ${item}`);
-  return {
-    source: 'deterministic',
-    runId: null,
-    reason: `complexity ${card.complexity} skips the planning turn (modelRouting.delegation.skipPlanning)`,
-    text: [
-      card.title,
-      card.body ?? '',
-      ...(criteria.length ? ['Acceptance criteria:', ...criteria] : []),
-    ].filter(Boolean).join('\n'),
-    at,
-  };
 }
 
 function lowerLimit(boardValue, policyValue) {

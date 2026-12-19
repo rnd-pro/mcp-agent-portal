@@ -24,6 +24,26 @@ describe('commit_card decision argument', () => {
     });
   }
 
+  it('completes a card only with a reason and rejects implicit Git or approval fields', async () => {
+    let calls = [];
+    let invoke = args => handleWorkflowBoardTool({}, 'workflow_board', {
+      action: 'complete_card', cardId: 'card-1', ...args,
+    }, 'test-source', {
+      workflowService: {
+        completeCard: async input => {
+          calls.push(input);
+          return { ok: true };
+        },
+      },
+    });
+    assert.equal((await invoke({})).isError, true);
+    assert.equal((await invoke({ reason: 'Ready', commitReview: {} })).isError, true);
+    await invoke({ reason: 'Reviewed' });
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].reason, 'Reviewed');
+    assert.equal(calls[0].cardId, 'card-1');
+  });
+
   function payloadOf(result) {
     return JSON.parse(result.content[0].text);
   }

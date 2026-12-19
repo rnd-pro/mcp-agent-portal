@@ -9,10 +9,15 @@ import { agentPrincipal } from '../../../src/node/server/principal.js';
  * @param {string} taskId
  * @returns {Promise<string|null>} the final text of the deciding turn, or null when the task is stage work
  */
-export async function decideTurn(service, sg, taskId) {
+export async function decideTurn(service, sg, taskId, nextOutcome = 'exec_ok') {
   let run = Object.values(sg.get('workflowRuns') ?? {}).find(item => item.taskIds?.includes(taskId));
   if (run?.roleRouting?.stage !== 'orchestrate') return null;
   let card = service.getCard(run.cardId);
+  // Interrupted and blocked turns are scripted directly. Other plans request their executor.
+  if (card.columnId === 'ready' && !card.recoveryFlags.includes('needs_resume')
+    && !['exec_block_human', 'exec_block_decision', 'exec_lost'].includes(nextOutcome)) {
+    return 'Implement the task.\nWORKFLOW_RESULT: completed\nNEXT_STAGE: execute';
+  }
   // A turn re-picking an interrupted run does the work itself.
   if (!card.metadata?.orchestratorTurn || card.recoveryFlags.includes('needs_resume')) return null;
   if (card.metadata.commitDecisionPending) {

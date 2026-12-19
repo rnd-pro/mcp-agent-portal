@@ -1,6 +1,6 @@
 const RESULT_LINE_PATTERN = /^[ \t]*WORKFLOW_RESULT:[ \t]*([a-z_]+)/gim;
 const PROOF_LINE_PATTERN = /^[ \t]*(?:COMPLETION_PROOF|RELEASE_AUTH_PACKET)[ \t]*:[ \t]*(PASS|FAIL)\b/gim;
-const NEXT_STAGE_LINE_PATTERN = /^[ \t]*NEXT_STAGE[ \t]*:[ \t]*([a-z_]+)\b/gim;
+const NEXT_STAGE_LINE_PATTERN = /^NEXT_STAGE[ \t]*:[ \t]*(execute|audit)$/i;
 
 /**
  * The result of a run's final answer: the value of its last WORKFLOW_RESULT line. Only a line that starts with the
@@ -23,12 +23,20 @@ export function proofLineVerdicts(text) {
 }
 
 /**
- * The stage a final answer asks for with its last NEXT_STAGE line, lower-cased, or null. Only a line that starts
- * with the marker counts.
+ * Only an explicit final directive authorizes the stage. Examples in a plan or a fenced block do not.
  * @param {string|null|undefined} text
  * @returns {string|null}
  */
 export function nextStageRequest(text) {
-  let matches = [...String(text ?? '').matchAll(NEXT_STAGE_LINE_PATTERN)];
-  return matches.length ? matches.at(-1)[1].toLowerCase() : null;
+  let lines = String(text ?? '').trimEnd().split(/\r?\n/);
+  let match = NEXT_STAGE_LINE_PATTERN.exec(lines.pop().trimStart());
+  if (!match) return null;
+  let fence = null;
+  for (let line of lines) {
+    let marker = line.trimStart().match(/^(`{3,}|~{3,})/)?.[1];
+    if (!marker) continue;
+    if (!fence) fence = marker;
+    else if (line.trim() === marker && marker.startsWith(fence)) fence = null;
+  }
+  return fence ? null : match[1].toLowerCase();
 }

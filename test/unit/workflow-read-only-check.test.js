@@ -55,7 +55,7 @@ describe('read-only stage worktree check', () => {
   async function auditing(cardId) {
     harness.readyCard(cardId, { cwd: repo });
     await harness.service.orchestrateWorkItem({ cardId, force: true });
-    await harness.finish(cardId, 'Plan: write the page.');
+    await harness.finish(cardId, 'Plan: write the page.\nWORKFLOW_RESULT: completed\nNEXT_STAGE: execute');
     await harness.service.orchestrateWorkItem({ cardId, force: true });
     await harness.finish(cardId, 'Wrote the page.');
     await harness.service.requestWorkflowTransition({

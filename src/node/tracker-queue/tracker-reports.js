@@ -9,6 +9,7 @@
  * @property {number|null} [revision] the input revision the run's result belongs to
  * @property {string} [output] where the run's output lives (the mapped output field)
  * @property {string} [notification] result message for people (overrides the configured template)
+ * @property {string} [commitId]
  * @property {number} [progress] run progress in percent, shown on the row
  * @property {string} [stage] one line for people: the active column and child, or the wait reason
  * @property {string} [kind] why a waiting run waits: 'decision' (a person must decide) or another wait
@@ -35,6 +36,10 @@ export function runReport(value) {
   } : value;
 }
 
+/**
+ * @param {boolean} [busy]
+ * @returns {PollResult}
+ */
 export function emptyResult(busy = false) {
   return {
     busy,
@@ -45,22 +50,12 @@ export function emptyResult(busy = false) {
   };
 }
 
-const ACTIVE_RUN_STATUSES = new Set(['requested', 'running', 'recovering']);
-const CANNOT_RUN_WAITS = new Set(['dependency', 'paused', 'hold']);
+const CANNOT_RUN_WAITS = new Set(['dependency', 'paused', 'hold', 'guard']);
 const ROLLUP_ENTRY_LIMIT = 160;
 const ROLLUP_LIMIT = 400;
 
 /**
- * @param {Array<{ status: string }>} runs
- * @returns {boolean}
- */
-export function hasActiveRun(runs) {
-  return runs.some(run => ACTIVE_RUN_STATUSES.has(run.status));
-}
-
-/**
- * A child waits on a person (decision), cannot run until something else changes (blocked), or can run (able).
- * @param {TrackerRunReport} report the child's own report
+ * @param {TrackerRunReport} report
  * @returns {'person' | 'blocked' | 'able'}
  */
 export function childRunState(report) {
@@ -74,9 +69,7 @@ function firstLineClipped(text, limit) {
 }
 
 /**
- * The parent's decision wait while no open child can run and at least one waits on a person. The reason lists
- * those children by card id, each as `title: question`, and says how many were left out.
- * @param {Array<{ id: string, title: string, state: 'person' | 'blocked' | 'able', question: string }>} children
+ * @param {Array<{id: string, title: string, state: string, question?: string, guard?: TrackerRunReport}>} children
  * @returns {TrackerRunReport | null}
  */
 export function waitingRollupReport(children) {
@@ -84,12 +77,15 @@ export function waitingRollupReport(children) {
   let waiting = children
     .filter(child => child.state === 'person')
     .sort((a, b) => a.id.localeCompare(b.id));
-  if (!waiting.length) return null;
+  if (!waiting.length) return children.find(child => child.guard)?.guard ?? null;
   let entries = [];
   let length = 0;
   for (let child of waiting) {
-    let entry = `${child.title}: ${firstLineClipped(child.question, ROLLUP_ENTRY_LIMIT)}`;
-    if (entries.length && length + entry.length > ROLLUP_LIMIT) break;
+    let title = firstLineClipped(child.title, ROLLUP_ENTRY_LIMIT);
+    let entry = `${title}: ${firstLineClipped(child.question, ROLLUP_ENTRY_LIMIT)}`;
+    let remaining = waiting.length - entries.length - 1;
+    let suffix = remaining ? `; ${remaining} more` : '';
+    if (length + entry.length + suffix.length > ROLLUP_LIMIT) break;
     entries.push(entry);
     length += entry.length + 2;
   }

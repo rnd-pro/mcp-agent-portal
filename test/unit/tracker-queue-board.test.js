@@ -612,6 +612,7 @@ describe('tracker queue on the workflow board', () => {
         },
       }, {
         workerId: 'worker-2',
+        readBudget: trackerBudget,
         source: {
           type: 'json-file',
           path: filePath,

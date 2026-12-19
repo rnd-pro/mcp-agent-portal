@@ -3,7 +3,7 @@
 // while the orchestrator's turn on it is due or running. A worker, an auditor, a child card or a board guard never
 // parks a card for a person: every step outcome it cannot settle (an audit FAIL, a refused route, an unreadable
 // mandatory context, a failed result delivery, a blocked dependency) returns the card to its project orchestrator, which alone decides
-// the next action. The anti-loop cap bounds the channel: past it the board raises one owner escalation instead of
+// the next action. The anti-loop cap bounds the channel: past it a durable guard stops
 // waking the orchestrator again. Only the orchestrator's own `WORKFLOW_RESULT: needs_human` asks a person earlier.
 import { normalizeWorkflowBoardAutomation } from '../iso/workflow-board.js';
 
@@ -15,7 +15,7 @@ const CONTEXT_RETRY_MAX_MS = 15 * 60 * 1000;
 
 /**
  * @param {object} board
- * @returns {number} returns to the orchestrator one card may take before its owner escalation
+ * @returns {number} returns to the orchestrator one card may take before automatic retries stop
  */
 export function orchestratorReturnCap(board) {
   return normalizeWorkflowBoardAutomation(board?.automation).orchestratorReturnCap;
@@ -48,7 +48,7 @@ export function isOrchestratorRun(run) {
  * @returns {string}
  */
 export function orchestratorReturnDetail(detail, count, cap) {
-  return `${detail} Returned to the orchestrator (${count} of ${cap} returns before an owner escalation): `
+  return `${detail} Returned to the orchestrator (${count} of ${cap} returns before automatic retries stop): `
     + 'decide the next action (rework with corrections, another route or skill, consult a stronger model on a '
     + 'technical stall, the next stage, or reject); ask the owner only for a genuine owner decision.';
 }
@@ -87,23 +87,23 @@ export function orchestratorPositionBlock(card, { columnId, auditColumnId }) {
     '- start or redo execution: answer with the full plan and end with a line `NEXT_STAGE: execute`;',
     '- Before repeating execution, identify new evidence and the concrete correction or changed route. Do not repeat a stalled plan. If the same blocker persists, consult or report the blocker and wait without naming a stage.',
     auditColumnId ? '- send it to the audit, or audit it again: end with a line `NEXT_STAGE: audit`;' : '',
-    '- close a card whose audit passed: `workflow_board` action `commit_card` with decision finish or no_commit;',
+    '- after a passing audit, finish with `complete_card` and a reason. Git is a separate guarded action;',
     '- discard it: `WORKFLOW_RESULT: rejected`.',
     outcome ? `Outcome to decide on:\n${outcome}` : '',
   ].filter(Boolean).join('\n');
 }
 
 /**
- * The single owner escalation the cap raises.
+ * The reason recorded on a guarded return.
  * @param {string} cardId
  * @param {string} detail the outcome that would have returned the card once more
  * @param {number} returns
  * @param {number} cap
  * @returns {string}
  */
-export function ownerEscalationReason(cardId, detail, returns, cap) {
+export function orchestratorBlockReason(cardId, detail, returns, cap) {
   return `${cardId} returned to the orchestrator ${returns} times without a passing audit (cap ${cap}); `
-    + `the board stops waking the orchestrator and asks the owner. Last outcome: ${detail}`;
+    + `automatic retries stopped until new input. Last outcome: ${detail}`;
 }
 
 /**

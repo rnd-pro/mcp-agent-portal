@@ -288,7 +288,9 @@ describe('4G acceptance trace (isolated)', () => {
     let refusal = h.runOf('tracker-t-4')?.routing ?? open('tracker-t-4').routing;
     assert.equal(refusal?.refused, true);
     await h.poll();
-    assert.equal(h.row('T-4').status, 'Waiting for user', 'the decision reaches the row through the existing status');
+    assert.equal(open('tracker-t-4').columnId, 'ready');
+    assert.equal(h.service.cardWaiting('tracker-t-4').reason, 'guard');
+    assert.equal(h.row('T-4').status, 'In progress', 'a denied route is not a human question');
     step('denied routes', `Edit refused in the read-only audit (shell allowed); premium override refused (${forbidden.reason}); project ops on codex refused (${refusal.reason}), T-4 row "${h.row('T-4').status}"`);
   });
 

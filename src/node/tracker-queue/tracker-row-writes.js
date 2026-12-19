@@ -2,7 +2,7 @@
 // acknowledgements of logical events, the release of a task that left this worker, and the result.
 // Every write records the status it wrote, so the queue never takes its own status update for an event.
 import { rowGuard } from './tracker-claim.js';
-import { fillTemplate, formatClaim, mappedPatch, progressCell, timeCell } from './tracker-rows.js';
+import { commitIdPatch, fillTemplate, formatClaim, mappedPatch, progressCell, timeCell } from './tracker-rows.js';
 
 const CLAIMED_STAGE = 'Claimed';
 const PAUSED_STAGE = 'Paused by owner';
@@ -34,6 +34,7 @@ function progressPatch(source, fields, shown, previous = {}) {
  * @param {object} context
  * @param {import('./task-sources.js').TrackerTaskSource} context.source
  * @param {import('./tracker-rows.js').TrackerFieldMap} context.fields
+ * @param {string[]} [context.guardFields]
  * @param {string} context.owner
  * @param {ReturnType<typeof import('./queue-journal.js').createQueueJournal>} context.journal
  * @param {{ claimed: Record<string, string>, done: Record<string, string>, failed: Record<string, string>, waiting: Record<string, string> }} context.patches
@@ -43,12 +44,28 @@ function progressPatch(source, fields, shown, previous = {}) {
  * @param {(reason: string, message: string, taskId?: string) => void} context.alert
  * @param {(delivery: {taskId: string, sessionId: string|null, revision: number|null, state: string, output: string|null}) => Promise<void>|void} context.onDelivered
  * @param {() => number} context.now
+ * @returns {{
+ *   writeRow: (task: object, patch: object) => Promise<void>,
+ *   withWrittenStatus: (entry: object, patch: object) => object, claimCell: (entry: object, expiresAt: number) => string,
+ *   finish: (entry: object, task: object|null, state: string, reason: string|undefined, result: object, report?: object) => Promise<void>,
+ *   reportProgress: (entry: object, task: object, report: object) => Promise<object>,
+ *   renewClaim: (entry: object, task: object|null) => Promise<'renewed'|'current'|'conflict'|'missing'>,
+ *   acknowledge: (entry: object, task: object, note: string) => Promise<object>,
+ *   reportAnswer: (entry: object, task: object, answer: object|null) => Promise<object>,
+ *   reportPause: (entry: object, task: object) => Promise<object>, claimedShown: () => object,
+ *   claimStartPatch: () => object, release: (entry: object, task: object, state: string, message: string, needsGroup?: boolean) => Promise<object>,
+ *   snapshotPatch: (shown: object) => object, finishedPatch: () => object
+ * }}
  */
 export function createRowWriter(context) {
   let { source, fields, owner, journal, patches, notifications, dateFormat, leaseTtlMs, alert, onDelivered, now } = context;
 
-  function writeRow(task, patch) {
-    return source.updateRow(task.rowKey, patch, rowGuard(task, fields));
+  async function writeRow(task, patch) {
+    let guard = rowGuard(task, fields, context.guardFields);
+    await source.updateRow(task.rowKey, patch, guard);
+    for (let name of Object.keys(guard)) {
+      if (typeof patch[name] === 'string') task.fields[name] = patch[name];
+    }
   }
 
   // The entry after a write: the status it wrote is the queue's own, never an event.
@@ -116,6 +133,7 @@ export function createRowWriter(context) {
         [fields.claim]: '',
         ...(state === 'done' ? patches.done : patches.failed),
         ...finishedPatch(),
+        ...commitIdPatch(task, fields, report.commitId),
         ...mappedPatch([
           [fields.notification, message],
           ...(report.output ? [[fields.output, report.output]] : []),

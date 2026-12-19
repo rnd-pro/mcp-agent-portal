@@ -35,7 +35,7 @@ function commitShas(card) {
  * answer and receipts stay on the card and are never folded into it.
  * @param {object} card
  * @param {string|null} failureNotice
- * @returns {{notification?: string}}
+ * @returns {{notification?: string, commitId?: string}}
  */
 export function finishNotification(card, failureNotice) {
   let decision = card.metadata?.commitDecision;
@@ -44,7 +44,12 @@ export function finishNotification(card, failureNotice) {
     ? `No commit: ${decision.reason}`
     : shas.length ? `Commit: ${shas.join(', ')}` : null;
   let notes = [failureNotice, commitNote].filter(Boolean);
-  return notes.length ? { notification: notes.join(' ') } : {};
+  return {
+    ...(notes.length ? { notification: notes.join(' ') } : {}),
+    ...(decision?.decision === 'no_commit'
+      ? { commitId: '' }
+      : shas.length ? { commitId: shas.join(', ') } : {}),
+  };
 }
 
 // A single card's progress by the stage it reached: 0 before execute, 40 in execute, 75 from audit on. The decision

@@ -1,31 +1,42 @@
-import { findTask, formatClaim, newClaimToken } from './tracker-rows.js';
+import { COMMIT_ID_COLUMN, TASK_NUMBER_COLUMN, formatClaim, newClaimToken } from './tracker-rows.js';
 
 /** @typedef {import('./tracker-rows.js').TrackerTask} TrackerTask */
 /** @typedef {import('./tracker-rows.js').TrackerFieldMap} TrackerFieldMap */
 
 /**
- * What the row must still hold for a write to land: its id once it has one (a won claim wrote it), otherwise
- * its empty id and unchanged title.
  * @param {TrackerTask} task
  * @param {TrackerFieldMap} fields
- * @param {boolean} [claimed] whether this installation's claim (and so the row's id) is on the row
+ * @param {string[]} [guardFields]
  * @returns {Record<string, string>}
  */
-export function rowGuard(task, fields, claimed = true) {
-  if (task.hasExplicitId) {
-    return {
-      [fields.id]: task.fields[fields.id] ?? '',
-    };
-  }
-  if (claimed) {
-    return {
-      [fields.id]: task.taskId,
-    };
-  }
-  return {
-    [fields.id]: '',
-    [fields.title]: task.fields[fields.title] ?? '',
-  };
+export function rowGuard(task, fields, guardFields = []) {
+  let names = [
+    fields.id, fields.claim, fields.assignee, fields.status, fields.title, fields.description,
+    fields.session, fields.notification, fields.output, ...guardFields,
+  ];
+  let commitField = fields.commitId ?? COMMIT_ID_COLUMN;
+  if (commitField && Object.hasOwn(task.fields, commitField)) names.push(commitField);
+  return Object.fromEntries(names.filter(Boolean).map(name => [name, task.fields[name] ?? '']));
+}
+
+/**
+ * @param {import('./tracker-queue.js').TrackerQueueOptions} options
+ * @returns {string[]}
+ */
+export function ownerFields({ inputFields = [], cardFields = {}, contextFields = [] }) {
+  return [...new Set([
+    ...inputFields, ...contextFields, ...Object.values(cardFields),
+    cardFields.taskNumber ?? TASK_NUMBER_COLUMN, cardFields.resourceGroup ?? 'Resource Group',
+  ])];
+}
+
+/**
+ * @param {TrackerTask[]} tasks
+ * @param {{taskId: string, token: string}} entry
+ * @returns {TrackerTask|undefined}
+ */
+export function claimedRow(tasks, entry) {
+  return tasks.find(task => task.taskId === entry.taskId && task.claim?.token === entry.token);
 }
 
 /**
@@ -36,6 +47,7 @@ export function rowGuard(task, fields, claimed = true) {
  * @param {object} context
  * @param {import('./task-sources.js').TrackerTaskSource} context.source
  * @param {TrackerFieldMap} context.fields
+ * @param {string[]} context.guardFields
  * @param {string} context.owner
  * @param {number} context.leaseTtlMs
  * @param {number} context.settleMs
@@ -43,9 +55,12 @@ export function rowGuard(task, fields, claimed = true) {
  * @param {() => number} context.now
  * @param {(ms: number) => Promise<void>} context.sleep
  * @param {() => Promise<{ observedAt: number, tasks: TrackerTask[] }>} context.readTasks
+ * @returns {(task: TrackerTask, observedAt: number, token?: string) =>
+ *   Promise<{ outcome: string, task?: TrackerTask|null }>}
  */
 export function createClaimWriter(context) {
-  let { source, fields, owner, leaseTtlMs, settleMs, maxWriteLagMs, now, sleep, readTasks } = context;
+  let { source, fields, guardFields, owner, leaseTtlMs, settleMs, maxWriteLagMs } = context;
+  let { now, sleep, readTasks } = context;
 
   /**
    * @param {TrackerTask} task
@@ -62,55 +77,33 @@ export function createClaimWriter(context) {
       [fields.claim]: formatClaim(claim),
     };
     if (!task.hasExplicitId) patch[fields.id] = task.taskId;
+    let expected = rowGuard(task, fields, guardFields);
     if (source.compareAndSet) {
-      let expected = {
-        [fields.claim]: task.fields[fields.claim] ?? '',
-        [fields.id]: task.fields[fields.id] ?? '',
-      };
       let won = await source.compareAndSet(task.rowKey, expected, patch);
       return {
         outcome: won ? 'won' : 'lost',
-        claim,
+        task: won ? { ...task, claim, hasExplicitId: true, fields: { ...task.fields, ...patch } } : null,
       };
     }
-    if (now() - observedAt > maxWriteLagMs) {
-      return {
-        outcome: 'slow_read',
-        claim,
-      };
-    }
+    if (now() - observedAt > maxWriteLagMs) return { outcome: 'slow_read' };
     try {
-      await source.updateRow(task.rowKey, patch, rowGuard(task, fields, false));
+      await source.updateRow(task.rowKey, patch, expected);
     } catch (error) {
       if (error.code !== 'row_changed') throw error;
-      return {
-        outcome: 'lost',
-        claim,
-      };
+      return { outcome: 'lost' };
     }
     let writeLag = now() - observedAt;
     await sleep(settleMs);
     let { tasks } = await readTasks();
-    let fresh = findTask(tasks, task.taskId, task.rowKey);
-    if (fresh?.claim?.token !== claim.token) {
-      return {
-        outcome: 'lost',
-        claim,
-      };
-    }
+    let fresh = claimedRow(tasks, { taskId: task.taskId, token });
+    if (fresh?.claim?.owner !== owner) return { outcome: 'lost' };
     if (writeLag > maxWriteLagMs) {
       await source.updateRow(fresh.rowKey, {
         [fields.claim]: '',
-      }, rowGuard(fresh, fields));
-      return {
-        outcome: 'uncertain',
-        claim,
-      };
+      }, rowGuard(fresh, fields, guardFields));
+      return { outcome: 'uncertain' };
     }
-    return {
-      outcome: 'won',
-      claim,
-    };
+    return { outcome: 'won', task: fresh };
   }
 
   return writeClaim;

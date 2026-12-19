@@ -158,7 +158,8 @@ describe('workflow board: no automatic card move', () => {
       await wake();
       await harness.service.drainWorkflowQueue(harness.board.id, {});
       assert.equal(card().columnId, 'in-progress');
-      assert.equal(card().metadata.awaitingHuman?.stage, 'in-progress');
+      assert.equal(card().metadata.awaitingHuman, undefined);
+      assert.equal(card().metadata.orchestratorBlock.cause, scenario === 'no decision' ? 'undecided' : 'duplicate_plan');
       assert.deepEqual(stages(), ['orchestrate', 'execute', 'orchestrate']);
     });
   }
@@ -174,7 +175,8 @@ describe('workflow board: no automatic card move', () => {
       await harness.finish('task', 'The model call failed.', 'error');
       await wake();
     }
-    assert.equal(card().columnId, 'needs-decision', 'the re-engagement cap hands it to the owner');
+    assert.equal(card().columnId, 'in-progress');
+    assert.equal(harness.service.cardWaiting('task').reason, 'guard');
     assert.equal(stages().filter(stage => stage === 'execute').length, 1);
     assert.ok(harness.pool.calls.length < 12, 'the wakes stop');
   });

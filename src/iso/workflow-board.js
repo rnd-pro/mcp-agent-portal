@@ -310,6 +310,14 @@ function deriveWaitingRecord(card = {}, opts = {}) {
     return waitingRecord('human', escalation?.lastAt ?? escalation?.firstAt, null, 'human', 'human_reply', wake);
   }
 
+  let guard = metadata.orchestratorBlock;
+  if (guard) {
+    return {
+      ...waitingRecord('guard', guard.at, null, 'orchestrator', 'resume', wake),
+      message: guard.detail,
+    };
+  }
+
   // 1b. An explicit hold — a stage parked the card for an owner action (the awaitingHuman marker of the column the
   //     card rests in, or the publish column). A marker left in another column is stale and holds nothing.
   let awaitingHuman = objectOrEmpty(metadata.awaitingHuman);
@@ -1483,7 +1491,7 @@ function normalizeWorkflowRootConvergence(input) {
 // once spend reaches it (>=), mirroring evaluateWorkflowBoardBudget exactly. The limits come from a
 // normalized rootConvergence record (always present via the DEFAULT constants), so — unlike the budget
 // — there is no uncapped branch: an unauthored board still bounds every root. Returns the breached
-// dimensions so the caller can refuse admission and route the root to a terminal with an attributable reason.
+// dimensions so the caller can refuse admission and preserve the wave with an attributable wait.
 export function evaluateRootConvergence({ depth, fanout, runCount } = {}, override) {
   let limits = normalizeWorkflowRootConvergence(override);
   let spend = { depth, fanout, runCount };
