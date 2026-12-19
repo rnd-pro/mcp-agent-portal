@@ -13,6 +13,9 @@ import { readStateJson } from '../../../packages/agent-pool-mcp/src/isolation/st
  *   released: reassigned to another worker (claimed afresh if it comes back); cancelled: by the owner
  * @property {string} [sessionId]
  * @property {string} [claimedStatus] the row's status when the claim was won
+ * @property {string} [startGuard] fingerprint of the claimed row before writing the start status
+ * @property {{state: 'done'|'failed', before: string, receipt: string, outputField?: string}} [delivery]
+ *   evidence for recovering a terminal write without copying the result into the journal
  * @property {number} [revision] the input revision this worker has applied
  * @property {string} [fingerprint] fingerprint of that revision's input fields
  * @property {Record<string, string>} [inputValues] hash per input field of that revision
@@ -38,8 +41,9 @@ import { readStateJson } from '../../../packages/agent-pool-mcp/src/isolation/st
  * The installation's local record of claimed tasks for one source, kept in a JSON file. Only the holder of the
  * queue's poll lock reads and writes it; call `reload` after taking the lock.
  * @param {string} filePath
+ * @param {import('./tracker-continuity.js').RuntimeFence|null} [fence]
  */
-export function createQueueJournal(filePath) {
+export function createQueueJournal(filePath, fence = null) {
   /** @type {Record<string, JournalEntry>} */
   let entries = {};
 
@@ -70,6 +74,7 @@ export function createQueueJournal(filePath) {
      * @param {JournalEntry} entry
      */
     put(entry) {
+      fence?.assertCurrent('update the tracker journal');
       entries[entry.taskId] = entry;
       writeJsonAtomic(filePath, {
         tasks: entries,
@@ -80,6 +85,7 @@ export function createQueueJournal(filePath) {
      * @param {string} taskId
      */
     forget(taskId) {
+      fence?.assertCurrent('remove a tracker journal entry');
       delete entries[taskId];
       writeJsonAtomic(filePath, {
         tasks: entries,

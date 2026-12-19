@@ -13,7 +13,15 @@ import { FINGERPRINT_VERSION, inputSnapshot } from './input-revision.js';
 import { createTaskEvents } from './tracker-task-events.js';
 import { emptyResult, runReport } from './tracker-reports.js';
 import { createAmendment } from './tracker-amendment.js';
-import { DEFAULT_SKIP_STATUSES, PAUSED_STATUS, adoptClaimIntent, createClaimIntents, fencedSource } from './tracker-continuity.js';
+import {
+  DEFAULT_SKIP_STATUSES,
+  PAUSED_STATUS,
+  adoptClaimIntent,
+  createClaimIntents,
+  fencedDispatcher,
+  fencedSource,
+  rowReceipt,
+} from './tracker-continuity.js';
 import {
   DEFAULT_FIELDS,
   DEFAULT_NOTIFICATIONS,
@@ -106,7 +114,6 @@ import {
  */
 export function createTrackerQueue(options) {
   let {
-    dispatcher,
     workerId,
     installationId,
     stateDir,
@@ -128,7 +135,7 @@ export function createTrackerQueue(options) {
     claimsHeld = () => false,
   } = options;
   let source = options.source ? fencedSource(options.source, fence) : options.source;
-  if (!source || !dispatcher || !workerId || !installationId || !stateDir) {
+  if (!source || !options.dispatcher || !workerId || !installationId || !stateDir) {
     throw new Error('The tracker queue needs source, dispatcher, workerId, installationId and stateDir.');
   }
   if (options.concurrency !== undefined && (!Number.isInteger(concurrency) || concurrency < 0)) {
@@ -168,9 +175,13 @@ export function createTrackerQueue(options) {
   let guardFields = ownerFields(options);
   let owner = `${workerId}@${installationId}`;
   let sourceKey = crypto.createHash('sha256').update(source.id).digest('hex').slice(0, 12);
-  let journal = createQueueJournal(path.join(stateDir, `${sourceKey}.json`));
+  let dispatcher = fencedDispatcher(options.dispatcher, fence);
+  let journal = createQueueJournal(path.join(stateDir, `${sourceKey}.json`), fence);
   let lockPath = path.join(stateDir, `${sourceKey}.lock`);
-  let alert = createTrackerAlert(onAlert);
+  let alert = createTrackerAlert(event => {
+    fence?.assertCurrent('send a tracker alert');
+    onAlert(event);
+  });
 
   async function readTasks() {
     let observedAt = now();
@@ -197,7 +208,7 @@ export function createTrackerQueue(options) {
 
   let {
     writeRow, withWrittenStatus, finish, reportProgress, reportPause, claimedShown, claimStartPatch,
-    renewClaim, acknowledge, reportAnswer, release, snapshotPatch, finishedPatch,
+    renewClaim, acknowledge, reportAnswer, release, snapshotPatch, finishedPatch, recoverDelivery,
   } = createRowWriter({
     source, fields, guardFields, owner, journal, notifications, dateFormat, leaseTtlMs, alert, now,
     patches: {
@@ -222,10 +233,6 @@ export function createTrackerQueue(options) {
   });
 
   async function dispatch(entry, task, result) {
-    if (!task) {
-      await finish(entry, task, 'failed', 'row_missing', result);
-      return;
-    }
     let sessionId;
     try {
       ({ sessionId } = await dispatcher.start({
@@ -235,6 +242,7 @@ export function createTrackerQueue(options) {
         fingerprint: entry.fingerprint ?? null,
       }));
     } catch (error) {
+      if (error.code === 'generation_fenced') throw error;
       if (error.code === 'TRACKER_GROUP_REQUIRED') {
         await release(entry, task, 'released', error.message, true);
         skip(result, task, 'group_unavailable');
@@ -250,6 +258,7 @@ export function createTrackerQueue(options) {
       sessionId,
       updatedAt: now(),
     };
+    delete running.startGuard;
     if (fields.session && task.sessionId !== sessionId) {
       try {
         await writeRow(task, { [fields.session]: sessionId });
@@ -268,18 +277,42 @@ export function createTrackerQueue(options) {
     let notOccupying = new Set();
     let reserved = 0;
     async function reconcile(active, task) {
+      if (active.delivery) {
+        let unique = tasks.filter(item => item.taskId === active.taskId).length === 1;
+        let recovery = unique && task && assignedHere(task)
+          ? await recoverDelivery(active, task, result) : 'hold';
+        if (recovery === 'done') return;
+        if (recovery === 'hold') {
+          notOccupying.add(active.taskId);
+          if (task) skip(result, task, 'delivery_unconfirmed');
+          let message = `Check task ${active.taskId} before retrying its unconfirmed result.`;
+          alert('delivery_unconfirmed', message, active.taskId);
+          return;
+        }
+        active = journal.get(active.taskId);
+      }
       if (task?.claim && (task.claim.token !== active.token || task.claim.owner !== owner)) {
         alert('claim_conflict', `Task ${active.taskId} has a different claim.`, active.taskId);
         await yieldToClaimHolder(active, task);
         return;
       }
       if (active.state === 'claimed') {
-        let changed = task && active.fingerprint
+        if (!task) {
+          alert('row_missing', `Restore the row for task ${active.taskId} before dispatch.`, active.taskId);
+          notOccupying.add(active.taskId);
+          return;
+        }
+        let changed = active.fingerprint
           && inputSnapshot(task.fields, inputFields).fingerprint !== active.fingerprint;
-        if (task && (!task.claim || !assignedHere(task) || task.status !== active.lastStatus || changed)) {
+        let retryStart = task.status !== active.lastStatus && takenHere(task)
+          && task.status === active.claimedStatus && active.startGuard
+          && active.startGuard === rowReceipt(task, fields, guardFields);
+        if (!task.claim || !assignedHere(task) || changed
+            || (task.status !== active.lastStatus && !retryStart)) {
           await release(active, task, 'released', 'Task changed before dispatch');
           return;
         }
+        if (retryStart) await writeRow(task, claimStartPatch());
         await dispatch(active, task, result);
         return;
       }
@@ -425,6 +458,7 @@ export function createTrackerQueue(options) {
         state: 'claimed',
         shown,
         claimedStatus: fresh.status,
+        startGuard: rowReceipt(fresh, fields, guardFields),
         lastStatus: fresh.status,
         revision: (entry?.revision ?? 0) + (entry?.fingerprint === snapshot.fingerprint ? 0 : 1),
         fingerprint: snapshot.fingerprint,

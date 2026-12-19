@@ -26,7 +26,7 @@ const TASK = {
 };
 const FOREIGN_CLAIM = 'other@host #abc until 2099-12-31T12:00:00.000Z';
 
-function board(t) {
+function board(t, { refuseResult = 0 } = {}) {
   let stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tracker-ownership-'));
   t.after(() => fs.rmSync(stateDir, { recursive: true, force: true }));
   let config = { spreadsheetId: 'board', sheet: 'Sheet1' };
@@ -38,11 +38,19 @@ function board(t) {
   let transport = createRestSheetsTransport({
     spreadsheetId: config.spreadsheetId,
     getAccessToken: async () => 'fixture',
-    fetch: google.fetch,
+    fetch: async (url, init) => {
+      if (refuseResult && init.method === 'POST' && init.body.includes('Ready for Review')) {
+        return new Response('{}', { status: refuseResult });
+      }
+      return google.fetch(url, init);
+    },
   });
   let source = createGoogleSheetsTaskSource(config, { transport });
   let starts = [];
   let controls = {
+    allowResult() {
+      refuseResult = 0;
+    },
     settle() {},
     report: () => ({ state: 'done', output: 'Complete' }),
   };
@@ -79,6 +87,24 @@ function board(t) {
     grid[1][grid[0].indexOf(field)] = value;
   };
   return { queue, starts, controls, grid, writes, edit, row: () => google.records()[0] };
+}
+
+for (let [status, code] of [[401, 'google_auth_required'], [429, 'quota_exceeded']]) {
+  test(`retries a rejected result after HTTP ${status} without dispatching again`, async t => {
+    let { queue, starts, controls, row, writes } = board(t, { refuseResult: status });
+    await queue.poll();
+    let before = writes.length;
+    await assert.rejects(queue.poll(), { code });
+    assert.equal(writes.length, before);
+    assert.equal(row()['Current status'], 'In progress');
+    controls.allowResult();
+    await queue.poll();
+    await queue.poll();
+    assert.equal(starts.length, 1);
+    assert.equal(writes.length, before + 1);
+    assert.equal(row()['Current status'], 'Ready for Review');
+    assert.equal(row()['Output Context'], 'Complete');
+  });
 }
 
 test('checks eligibility again after the timed claim before writing progress or starting', async t => {

@@ -1,7 +1,9 @@
 // What keeps tracker intake single across restarts and handovers: the generation fence on every row write,
 // the claim intent journaled before the claim write (a restart inside the settle window finds its own claim
 // instead of waiting out the lease), and the statuses that never start work.
-import { claimedRow } from './tracker-claim.js';
+import crypto from 'node:crypto';
+
+import { claimedRow, rowGuard } from './tracker-claim.js';
 import { newClaimToken } from './tracker-rows.js';
 
 /** A row in this status is never taken and pauses the task it holds; configuration cannot make it eligible. */
@@ -43,6 +45,50 @@ export function fencedSource(source, fence) {
       },
     } : {}),
   };
+}
+
+/**
+ * @param {import('./tracker-queue.js').TrackerDispatcher} dispatcher
+ * @param {RuntimeFence|null} fence
+ * @returns {import('./tracker-queue.js').TrackerDispatcher}
+ */
+export function fencedDispatcher(dispatcher, fence) {
+  if (!fence) return dispatcher;
+  return {
+    start(task) {
+      fence.assertCurrent('start a tracker task');
+      return dispatcher.start(task);
+    },
+    status: sessionId => dispatcher.status(sessionId),
+    ...(dispatcher.applyEvent ? {
+      applyEvent(sessionId, task, event) {
+        fence.assertCurrent('apply a tracker event');
+        return dispatcher.applyEvent(sessionId, task, event);
+      },
+    } : {}),
+    ...(dispatcher.delivered ? {
+      delivered(delivery) {
+        fence.assertCurrent('record tracker delivery');
+        return dispatcher.delivered(delivery);
+      },
+    } : {}),
+  };
+}
+
+/**
+ * A sheet may display dates and progress in different formats. Compare the ownership and content
+ * fields exactly, including whitespace inside a result.
+ * @param {import('./tracker-rows.js').TrackerTask} task
+ * @param {import('./tracker-rows.js').TrackerFieldMap} fields
+ * @param {string[]} guardFields
+ * @param {object} [patch]
+ * @returns {string}
+ */
+export function rowReceipt(task, fields, guardFields, patch = {}) {
+  let projected = { ...task, fields: { ...task.fields, ...patch } };
+  let values = rowGuard(projected, fields, guardFields);
+  let entries = Object.keys(values).sort().map(name => [name, values[name]]);
+  return crypto.createHash('sha256').update(JSON.stringify(entries)).digest('hex');
 }
 
 /**
