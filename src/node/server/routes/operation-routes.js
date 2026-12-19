@@ -19,7 +19,12 @@ import { publicHistory } from '../../chat-events/public-history.js';
 let __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 /**
- * @param {{ proxyManager: any, projectRoot: string }} ctx
+ * @param {object} ctx
+ * @param {any} ctx.proxyManager
+ * @param {string} ctx.projectRoot
+ * @param {{identityFor: (req: any) => string|null}} [ctx.networkAuth]
+ * @param {ReturnType<typeof getStateGraph>} [ctx.stateGraph]
+ * @param {() => string|{port: number}|null} [ctx.getServerAddress]
  * @returns {Record<string, (req: any, res: any) => void | Promise<void>>}
  */
 export function createOperationRoutes(ctx) {
@@ -154,15 +159,21 @@ export function createOperationRoutes(ctx) {
       let identityFor = () => ctx.networkAuth ? ctx.networkAuth.identityFor(req) : 'local';
       let principal;
       try {
-        let { type, prompt, cwd, model, timeout, reasoningEffort, serviceTier, chatId, clientRequestId } = await parseBody(req, 10 * 1024 * 1024);
-        if (!type || !prompt) {
-          json(res, { error: 'Missing type or prompt' }, 400);
-          return;
-        }
+        let {
+          type, prompt, cwd, model, timeout, reasoningEffort, serviceTier, chatId, clientRequestId, lookup,
+        } = await parseBody(req, 10 * 1024 * 1024);
         let journal = chatId && portalCycleEnabled();
+        if (!journal && (lookup || clientRequestId !== undefined)) {
+          return json(res, { error: 'Journal command unavailable. Refresh the chat.' }, 409);
+        }
+        if (!lookup && (!type || !prompt)) return json(res, { error: 'Missing type or prompt' }, 400);
+        let graph = chatId && (proxyManager.stateGraph ?? getStateGraph());
         if (journal) {
           principal = identityFor();
           if (!principal) return json(res, { error: 'Access expired' }, 403);
+          let receipt = graph.directRunReceipt(chatId, clientRequestId, principal);
+          if (receipt) return json(res, receipt);
+          if (lookup) return json(res, { error: 'Run unconfirmed. Check the chat before retrying.' }, 409);
         }
         // Waits (no model calls) for a free adapter and host capacity, while the client stays connected.
         let clientGone = false;
@@ -199,10 +210,9 @@ export function createOperationRoutes(ctx) {
         }
         try {
           let startedAt = Date.now();
-          let graph = chatId && (proxyManager.stateGraph ?? getStateGraph());
           if (journal && identityFor() !== principal) return json(res, { error: 'Access expired' }, 403);
           if (journal && !graph.reserveDirectRun(chatId, clientRequestId, principal)) {
-            return json(res, { recorded: true, control: graph.sessionControl(chatId) });
+            return json(res, graph.directRunReceipt(chatId, clientRequestId, principal));
           }
           let { runEvents, ...result } = await adapter.run({ prompt, cwd, model, timeout, reasoningEffort, serviceTier }) ?? {};
           // The run's configuration and observed events go into the chat history when the caller names it.

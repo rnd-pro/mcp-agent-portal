@@ -39,6 +39,7 @@ export async function deleteChatAfterConfirm({ id, name }) {
   } finally {
     deletingIds.delete(id);
   }
+  dashEmit('chat-deleted', { id });
   if (dashState.activeChatId === id) {
     dashState.activeChatId = null;
     updateParams({ chat: null });

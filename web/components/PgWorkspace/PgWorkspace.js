@@ -18,7 +18,7 @@ import {
 } from '../../router-registry.js';
 import { getPortalRuntimeLayout } from '../../services/portal-runtime.js';
 import { layoutMatchesSection } from '../../layout-policy.js';
-import { persistLayout, readLayout } from '../../common/ui-state.js';
+import { layoutPathForKey, persistLayout, readLayout } from '../../common/ui-state.js';
 import { tPortal } from '../../common/localization.js';
 import { applySidebarLabels } from '../../common/chrome-labels.js';
 import { projectName } from '../../common/project-name.js';
@@ -93,8 +93,10 @@ export class PgWorkspace extends Symbiote {
     // Disable automatic ROUTER/panel subscription in sidebar
     this.ref.sidebar.routerSync = false;
 
+    // The first tree is provisional. A cold window must not save it over another window's layout.
+    let uiStateLoaded = false;
     this.ref.layout.sub?.('layoutTree', (tree) => {
-      if (this._layoutStorageKey && tree) persistLayout(this._layoutStorageKey, tree);
+      if (uiStateLoaded && this._layoutStorageKey && tree) persistLayout(this._layoutStorageKey, tree);
       if (this.$.active) this._scheduleSubPanelSync();
     });
 
@@ -127,10 +129,19 @@ export class PgWorkspace extends Symbiote {
     }
 
     // The server UI state arrives after the first route; it replaces the browser cache once.
-    let uiStateLoaded = false;
-    this._stopUiStateSync = stateSync.on('ui', () => {
-      if (uiStateLoaded) return;
+    this._stopUiStateSync = stateSync.on('ui', ui => {
+      if (!ui || uiStateLoaded) return;
       uiStateLoaded = true;
+      let key = this._layoutStorageKey;
+      let current = this.ref.layout.$.layoutTree;
+      if (key && current) {
+        let saved = stateSync.get(layoutPathForKey(key));
+        if (layoutMatchesSection(this.lastSection, saved)) {
+          if (JSON.stringify(saved) !== JSON.stringify(current)) this.ref.layout.setLayout(structuredClone(saved));
+        } else {
+          persistLayout(key, current);
+        }
+      }
       this.ref.sidebar.setPinnedCollapsed(readGlobalCollapsed());
       if (this.$.active) this._restoreScroll();
     });
@@ -346,8 +357,8 @@ export class PgWorkspace extends Symbiote {
       if (!layoutMatchesSection(section, saved)) saved = null;
       if (saved) {
         try {
-          this.ref.layout.setLayout(saved);
-        } catch (err) {
+          this.ref.layout.setLayout(structuredClone(saved));
+        } catch {
           this._fallbackLayout(section);
         }
       } else {

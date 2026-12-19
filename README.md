@@ -214,6 +214,10 @@ npm start
 
 In an isolated test or review profile, `PORTAL_UI_CYCLE=1` switches live dashboard reads to one authenticated `/portal/mux` WebSocket per window. Board changes and project counts arrive together. Commands use HTTP with request IDs. Older chat pages and tool details load on demand. The public demo does not open this socket.
 
+After a lost response the chat checks the original request ID. A direct adapter lookup reads the recorded outcome without launching the adapter, even when it has gone offline. If the outcome is unknown, check the chat before sending again. After switching off the journal, reload open windows before issuing new commands.
+
+Unsent text and attachments stay in memory for each chat in its current panel. Reloading or closing the panel clears them. Scroll positions belong to the window. A reload can fetch older pages to restore the visible message. Layouts are shared and a new window waits for saved settings before writing its initial layout. Expired quota readings appear as unknown until the next report.
+
 Leaving a board cancels its subscription. For up to 15 seconds the window can hold four detached board snapshots of up to 512 KiB each in memory. On return the server checks access and compares the current board and counts for that exact view. Only a match lets the client use its copy. A changed view receives a new snapshot. A disconnected live subscription still uses cursor replay.
 
 After building, run `node --import ./test/setup/isolated-home.js --test test/unit/portal-mux.test.js test/unit/session-journal.test.js test/unit/workspace-view.test.js`. Isolated profiles skip startup model discovery through OpenCode and OpenRouter. Rejecting an approved LAN request revokes its session. Open a new page after obtaining a fresh approval.

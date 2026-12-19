@@ -196,6 +196,35 @@ describe('scoped history commands', () => {
     assert.equal(starts, 1);
   });
 
+  it('recovers a direct receipt offline only for its owner and never launches a stale request in fallback', async test => {
+    let { start } = profile(test);
+    let graph = start();
+    let chatId = graph.createChat({ adapter: 'demo' }).id;
+    let edit = command(graph, chatId);
+    let principal = 'first';
+    graph.chatCommand(edit, principal);
+    let proxyManager = { stateGraph: graph };
+    let routes = createOperationRoutes({ proxyManager, networkAuth: { identityFor: () => principal } });
+    let run = routes['POST /api/adapter/run'];
+    let lookup = { chatId, clientRequestId: edit.requestId, lookup: true };
+    let submit = { chatId, clientRequestId: edit.requestId, type: 'demo', prompt: edit.text };
+    assert.equal((await request(run, lookup)).status, 409);
+    graph.reserveDirectRun(chatId, edit.requestId, principal);
+    assert.equal((await request(run, lookup)).status, 409);
+    graph.settleDirectRun(chatId, edit.requestId, [], 'error');
+    proxyManager.stateGraph = start();
+    let result = await request(run, lookup);
+    assert.equal(result.status, 200);
+    assert.equal(result.data.recorded, true);
+    assert.equal(result.data.status, 'error');
+    assert.deepEqual(await request(run, submit), result);
+    principal = 'other';
+    assert.equal((await request(run, lookup)).status, 403);
+    proxyManager.stateGraph = start(false);
+    assert.equal((await request(run, lookup)).status, 409);
+    assert.equal((await request(run, submit)).status, 409);
+  });
+
   it('records a direct answer server-side, recovers without another adapter call and extracts its title', async test => {
     let graph = profile(test).start();
     let chatId = graph.createChat({ adapter: 'demo' }).id;

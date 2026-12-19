@@ -24,12 +24,12 @@ function reading(signal) {
 // Each window owns its reset. Host-wide deltas are supplied by the provider observation path;
 // repeated samples, concurrent tasks and overlapping windows are never summed by the UI.
 /**
- * @param {Record<string, any>} quota
+ * @param {Record<string, any>|null} quota
  * @param {number} [now]
  * @returns {Record<string, any>[]}
  */
 export function subscriptionWindows(quota, now = Date.now()) {
-  if (!quota?.provider) return [];
+  if (!quota?.provider || quota.known === false) return [];
   let split = Array.isArray(quota.windows) && quota.windows.length > 0;
   let windows = split ? [...quota.windows] : quota.known ? [quota] : [];
   if (split && quota.status === 'rejected'
@@ -50,6 +50,36 @@ export function subscriptionWindows(quota, now = Date.now()) {
     });
   }
   return [...reports.values()];
+}
+
+/**
+ * Redraw at the next reset even when the stream is quiet or disconnected.
+ * Each render supplies the current reading. Clear it on disposal.
+ * @param {() => void} render
+ * @returns {(quota?: Record<string, any>|null) => void}
+ */
+export function createQuotaReset(render) {
+  let timer;
+  let deadline;
+  return (quota = null) => {
+    let now = Date.now();
+    let next = Infinity;
+    if (quota?.known) {
+      if (quota.resetsAt > now) next = quota.resetsAt;
+      for (let item of quota.windows ?? []) {
+        if (item.resetsAt > now) next = Math.min(next, item.resetsAt);
+      }
+    }
+    if (next === deadline) return;
+    clearTimeout(timer);
+    deadline = next;
+    if (!Number.isFinite(next)) return;
+    // A longer timeout would overflow into an immediate callback in browsers.
+    timer = setTimeout(() => {
+      deadline = null;
+      render();
+    }, Math.min(next - now, 2_147_483_647));
+  };
 }
 
 /**
@@ -177,8 +207,10 @@ export async function refreshHost() {
  * @returns {() => void}
  */
 export function subscribeHost(listener) {
-  listeners.add(listener);
-  notify(listener);
+  // Each subscription has its own lifetime, even when two consumers share a callback.
+  let reader = sample => listener(sample);
+  listeners.add(reader);
+  notify(reader);
   if (portalCycle) {
     if (listeners.size === 1) startStream();
   } else {
@@ -186,7 +218,7 @@ export function subscribeHost(listener) {
     readHost();
   }
   return () => {
-    if (!listeners.delete(listener) || listeners.size) return;
+    if (!listeners.delete(reader) || listeners.size) return;
     if (!portalCycle) return polling.disconnect();
     generation++;
     stopStream?.();

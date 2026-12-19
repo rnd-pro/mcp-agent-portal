@@ -9,6 +9,7 @@ import { state as dashState, events as dashEvents } from '../../dashboard-state.
 import { hasMainReturn } from '../../common/main-return.js';
 import { stateSync } from '../../state-sync.js';
 import { followWorkspace, portalCycle } from '../../services/portal-client.js';
+import { createQuotaReset } from '../../services/monitoring-sources.js';
 import {
   workspaceBoardParams,
   fetchWorkflowBoardProjection,
@@ -259,6 +260,7 @@ export class WorkflowBoard extends Symbiote {
   #loads = createLatest();
   #latestLoad = null;
   #workspaceFeed = null;
+  #resetQuota = createQuotaReset(() => this.#renderLoadStrip());
   // The scope key of the board on screen; a status projection or a failed refresh is matched against it.
   #boardKey = '';
   #boardValidator = null;
@@ -382,6 +384,7 @@ export class WorkflowBoard extends Symbiote {
 
   // A layout move disconnects and reconnects the panel without a new initCallback, so teardown waits for destroy.
   destroyCallback() {
+    this.#resetQuota();
     this.#stopWorkspace();
     this.#stopTrackerWatch?.();
     this.#stopTrackerWatch = null;
@@ -729,6 +732,7 @@ export class WorkflowBoard extends Symbiote {
       },
       queue: load.queue ?? this.#board.queue,
       systemLoad: projection.systemLoad ?? this.#board.systemLoad,
+      quota: Object.hasOwn(projection, 'quota') ? projection.quota : this.#board.quota,
       raw: {
         ...(this.#board.raw || {}),
         statusProjection: projection,
@@ -1281,6 +1285,7 @@ export class WorkflowBoard extends Symbiote {
   }
 
   #renderEmptyShell() {
+    this.#resetQuota();
     this.#graphRenderCache = null;
     this.$.modeLabel = formatMode('passive');
     this.$.scopeLabel = tPortal('workflow.scope.none');
@@ -1459,6 +1464,11 @@ export class WorkflowBoard extends Symbiote {
     this.ref.boardReadout.textContent = readoutText;
     this.ref.boardReadout.title = readoutText;
     this.ref.boardReadout.setAttribute('aria-label', readoutText);
+    this.#renderLoadStrip();
+  }
+
+  #renderLoadStrip() {
+    this.#resetQuota(this.#board?.quota);
     this.ref.loadStrip.replaceChildren(...[
       ...boardLoadChips(this.#board?.queue, this.#board?.systemLoad, this.#activeRunCount()),
       boardQuotaChip(this.#board?.quota),

@@ -318,6 +318,8 @@ export function followChat(chatId, notify, onError, { selection = undefined, lim
       if (!validKey(sessionId) || !Array.isArray(events) || !Number.isSafeInteger(control?.lastJournalSeq)
         || control.sessionId !== sessionId || !['baseline', 'events'].includes(kind)) return 'gap';
       let last = control.lastJournalSeq;
+      // Reconnect can also deliver an empty catch-up with a fresh page. Keep that checkpoint.
+      if (kind === 'events' && events.length && position?.sessionId === sessionId && last <= position.cursor) return;
       let from = kind === 'baseline' ? last - events.length : position?.cursor;
       if (kind !== 'baseline' && position?.sessionId !== sessionId) return 'gap';
       if (from < 0 || events.some((event, i) => event.seq !== from + i + 1) || from + events.length !== last) return 'gap';
@@ -333,6 +335,22 @@ export function followChat(chatId, notify, onError, { selection = undefined, lim
  */
 export function chatCommand(request) {
   return postJson('/api/chats/command', request);
+}
+
+/**
+ * @param {Record<string, any>} payload
+ * @returns {Promise<Record<string, any>>}
+ */
+export async function runDirect(payload) {
+  let url = '/api/adapter/run';
+  try {
+    return await postJson(url, payload);
+  } catch (error) {
+    if (error.status) throw error;
+    // The journal owns the answer. Never submit the prompt again after losing the response.
+    let { chatId, clientRequestId } = payload;
+    return postJson(url, { chatId, clientRequestId, lookup: true }, { timeoutMs: 10000 });
+  }
 }
 
 /**

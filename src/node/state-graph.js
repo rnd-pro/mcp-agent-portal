@@ -1460,21 +1460,37 @@ export class StateGraph extends EventEmitter {
     this._queueChatWrite(chatId, this.getChat(chatId), { kind: 'turn/reserved', requestId: 'pool:' + requestId });
   }
 
-  // Persist the reservation before the adapter is invoked. An interrupted request stays uncertain
-  // until the result arrives. Retrying the HTTP request cannot spend another provider call.
   /**
+   * A settled turn remains readable by its owner even when the adapter is offline.
+   * @param {string} chatId
+   * @param {string} requestId
+   * @param {string} identity
+   * @returns {{recorded: boolean, status: string, control: Record<string, any>}|null}
+   */
+  directRunReceipt(chatId, requestId, identity) {
+    let state = this._promptState(chatId, requestId, identity);
+    let runId = 'direct:' + requestId;
+    let status = state.outcomes.get(runId);
+    if (status) return { recorded: true, status, control: sessionControl(state, this) };
+    if (state.receipts.has(runId) || state.chat.pendingTaskId) {
+      throw Object.assign(new Error('Run unconfirmed. Check the chat before retrying.'), { status: 409 });
+    }
+    if (this.get('chats/' + chatId)?.archivedAt) {
+      throw Object.assign(new Error('Archived chat.'), { status: 409 });
+    }
+    return null;
+  }
+
+  /**
+   * Recheck after admission and reserve before invoking the adapter.
    * @param {string} chatId
    * @param {string} requestId
    * @param {string} [identity]
    * @returns {boolean}
    */
   reserveDirectRun(chatId, requestId, identity = 'local') {
-    let state = this._promptState(chatId, requestId, identity);
+    if (this.directRunReceipt(chatId, requestId, identity)) return false;
     let runId = 'direct:' + requestId;
-    if (state.outcomes.has(runId)) return false;
-    if (state.receipts.has(runId)) throw new Error('Direct run already reserved. Check the chat before retrying.');
-    if (state.chat.pendingTaskId) throw new Error('A run is already pending.');
-    if (this.get('chats/' + chatId)?.archivedAt) throw new Error('Archived chat.');
     let chat = this.getChat(chatId);
     chat.pendingTaskId = runId;
     this._queueChatWrite(chatId, chat, { kind: 'turn/start', requestId: runId });

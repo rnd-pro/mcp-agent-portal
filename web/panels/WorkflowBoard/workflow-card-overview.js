@@ -309,11 +309,13 @@ export function boardLoadChips(queue = {}, systemLoad = {}, activeRuns = 0) {
  * The board header's quota chip: the subscription quota window as the CLI last reported it with a run.
  * The CLI reports no quota before the first call of a window, so the chip says when it is unknown.
  * @param {object|null} quota projection `quota`
+ * @param {number} [now] Current time in milliseconds
  * @returns {object|null}
  */
-export function boardQuotaChip(quota = null) {
+export function boardQuotaChip(quota = null, now = Date.now()) {
   if (!quota) return null;
-  if (!quota.known || (quota.status !== 'rejected' && !Number.isFinite(quota.utilization))) {
+  if (!quota.known || !Number.isFinite(quota.resetsAt) || quota.resetsAt <= now
+    || (quota.status !== 'rejected' && !Number.isFinite(quota.utilization))) {
     return {
       label: tPortal('workflow.load.quotaUnknown'),
       icon: 'data_usage',

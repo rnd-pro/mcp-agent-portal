@@ -277,6 +277,40 @@ describe('AgentChat late responses (scenario S15)', () => {
 
     assert.deepEqual(texts(panel), ['Hello from chat two']);
   });
+
+  it('joins an earlier page to a moving tail only within the same journal', async () => {
+    let server = createChatServer();
+    globalThis.fetch = server.fetch;
+    let panel = createPanel();
+    let row = (start, total, sessionId = 'portal') => ({
+      ...page('one', 'Row ' + start, { start, total }),
+      hasAfter: start + 1 < total,
+      control: { sessionId, lastJournalSeq: total },
+    });
+    let load = panel._loadChat('one');
+    (await server.next('page', 'one')).answer(row(2, 3));
+    await load;
+
+    let older = panel._loadOlderMessageWindow();
+    let pending = await server.next('older', 'one');
+    assert.equal(pending.body.before, 2);
+    let update = panel._pullVisibleMessageWindow('one');
+    (await server.next('page', 'one')).answer(row(3, 4));
+    await update;
+    pending.answer(row(1, 3));
+    await older;
+
+    assert.deepEqual(texts(panel), ['Row 1', 'Row 2', 'Row 3']);
+    assert.deepEqual(panel.$.messageWindow, {
+      startIndex: 1, start: 1, end: 4, count: 3, totalItems: 4, hasOlder: true, hasNewer: false,
+    });
+    let next = panel._loadOlderMessageWindow();
+    let stale = await server.next('older', 'one');
+    assert.equal(stale.body.before, 1);
+    stale.answer(row(0, 4, 'replaced'));
+    await next;
+    assert.deepEqual(texts(panel), ['Row 1', 'Row 2', 'Row 3']);
+  });
 });
 
 /** A panel with a workspace that records the load states the panel gives it. */

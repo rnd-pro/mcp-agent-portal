@@ -3,7 +3,7 @@ import { getJson, isAbortError, requestSignal } from '../../common/http.js';
 import { tPortal } from '../../common/localization.js';
 import { createPanelPolling } from '../../common/panel-polling.js';
 import { stateSync } from '../../state-sync.js';
-import { readSubscription, subscribeHost } from '../../services/monitoring-sources.js';
+import { createQuotaReset, readSubscription, subscribeHost } from '../../services/monitoring-sources.js';
 import { portalCycle } from '../../services/portal-client.js';
 import { renderTrends, renderProcessTree } from '../RuntimeControl/host-monitor.js';
 import { STATE_KEYS, widgetRows } from './widget-rows.js';
@@ -56,6 +56,7 @@ class MonitoringWidget extends Symbiote {
   _visible = false;
   _suspended = false;
   _active = false;
+  _resetQuota = createQuotaReset(() => this._render());
 
   set widgetId(key) {
     if (this._key === key) return;
@@ -158,6 +159,7 @@ class MonitoringWidget extends Symbiote {
 
   _stop() {
     this._active = false;
+    this._resetQuota();
     this._request?.abort();
     this._request = null;
     for (let unsubscribe of this._unsubs.splice(0)) unsubscribe();
@@ -186,6 +188,7 @@ class MonitoringWidget extends Symbiote {
 
   _render() {
     let key = this._key;
+    if (key === 'subscription') this._resetQuota(this._data?.quota);
     let { content, message } = this.ref;
     let host = this._host?.data;
     let error = this._failure || (HOST_WIDGETS.has(key) && this._host?.error);

@@ -1,8 +1,8 @@
-import { getJson, postJson } from '../common/http.js';
+import { getJson, postJson, requestSignal } from '../common/http.js';
 import { tPortal } from '../common/localization.js';
 import { stateSync } from '../state-sync.js';
 import { portalCycle } from '../services/portal-client.js';
-import { refreshHost, subscribeHost, readSubscription } from '../services/monitoring-sources.js';
+import { createQuotaReset, refreshHost, subscribeHost, readSubscription } from '../services/monitoring-sources.js';
 import { quotaRows } from '../panels/MonitoringDashboard/subscription-rows.js';
 
 function loadText(value) {
@@ -24,6 +24,9 @@ export function bindHostControls(panel) {
   let stop;
   let sample;
   let subscription;
+  let resetQuota = createQuotaReset(showQuota);
+  let quotaRequest;
+  let disposed = false;
   let preview = false;
   let saving = false;
   let loadId = 0;
@@ -51,7 +54,7 @@ export function bindHostControls(panel) {
       select.disabled = !catalog.groups.some(group => group.ready);
       groupStatus.textContent = '';
     } catch (error) {
-      groupStatus.textContent = error.message;
+      if (id === loadId) groupStatus.textContent = error.message;
     }
   }
 
@@ -70,6 +73,7 @@ export function bindHostControls(panel) {
   };
 
   function render(state) {
+    if (disposed || !panel.open) return;
     sample = state;
     if (portalCycle) {
       subscription = state.quota;
@@ -121,18 +125,28 @@ export function bindHostControls(panel) {
   };
 
   function showQuota() {
-    quota.textContent = quotaRows(subscription).map(row => row.label + ' · ' + row.value).join(' / ');
+    resetQuota(subscription);
+    let text = quotaRows(subscription).map(row => row.label + ' · ' + row.value).join(' / ');
+    if (quota.textContent !== text) quota.textContent = text;
   }
 
   async function readQuota() {
+    quotaRequest?.abort();
+    let controller = new AbortController();
+    quotaRequest = controller;
+    resetQuota();
     subscription = null;
     quota.title = '';
     quota.textContent = tPortal('workflow.load.quotaUnknown');
     try {
-      subscription = await readSubscription();
+      let value = await readSubscription({ signal: requestSignal({ signal: controller.signal, timeoutMs: 10000 }) });
+      if (controller.signal.aborted) return;
+      subscription = value;
       if (subscription) showQuota();
     } catch (error) {
-      quota.title = error.message;
+      if (!controller.signal.aborted) quota.title = error.message;
+    } finally {
+      if (quotaRequest === controller) quotaRequest = null;
     }
   }
 
@@ -141,8 +155,15 @@ export function bindHostControls(panel) {
     readGroups();
     if (!portalCycle) readQuota();
   }
-  panel.ontoggle = () => {
+  function stopReading() {
+    loadId++;
     stop?.();
+    stop = null;
+    quotaRequest?.abort();
+    resetQuota();
+  }
+  panel.ontoggle = () => {
+    stopReading();
     if (panel.open) {
       stop = subscribeHost(render);
       refresh();
@@ -166,7 +187,14 @@ export function bindHostControls(panel) {
     if (panel.open && settings?.agentPortal?.activeResourceGroup !== active) readGroups();
   });
   return () => {
-    stop?.();
+    disposed = true;
+    stopReading();
+    panel.ontoggle = null;
+    panel.onkeydown = null;
+    panel.querySelector('a').onclick = null;
+    slider.oninput = null;
+    slider.onchange = null;
+    select.onchange = null;
     offStatus();
     offSettings();
     document.removeEventListener('pointerdown', close);
