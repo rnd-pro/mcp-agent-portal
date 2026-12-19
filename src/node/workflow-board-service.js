@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { MAIN_SCOPE } from './orchestration/checkpoint-fold.js';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import {
@@ -1419,11 +1420,11 @@ export function createWorkflowBoardService(opts = {}) {
   // An explicit `projectId: null` keeps a cross-project parent global; a value that does not resolve stays
   // as given and nothing is guessed.
   function withRegistryProject(input, fallbackRepo = null) {
-    let given = input.projectId;
+    let given = input.projectId === undefined ? input.project_id : input.projectId;
     if (given === null) return input;
     let identity = projectTabsFor(stateGraph).resolveProjectIdentity({
       projectId: textOrNull(given),
-      cwd: textOrNull(input.cwd) ?? fallbackRepo,
+      cwd: textOrNull(input.cwd ?? input.workingDirectory ?? input.working_directory) ?? (given ? null : fallbackRepo),
     });
     if (identity.status !== 'resolved' || identity.projectId === given) return input;
     return {
@@ -1436,10 +1437,13 @@ export function createWorkflowBoardService(opts = {}) {
     let actor = principal.label;
     let id = textOrNull(input.id ?? input.cardId ?? input.card_id) ?? nextId(makeId, 'card');
     let current = stateGraph.get(`workflowCards/${id}`);
-    if (!current) input = withRegistryProject(input);
     let boardId = textOrNull(input.boardId ?? input.board_id ?? current?.boardId)
       ?? DEFAULT_WORKFLOW_BOARD_ID;
     let board = ensureBoard(boardId);
+    let intake = board.columns.find(column => column.id === (input.columnId ?? input.column_id ?? entryPointColumnId(board)));
+    let mainRequest = current ? isMainCard(current) : !input.parentCardId && !input.parent_card_id
+      && intake?.automation?.coordinator === MAIN_SCOPE && intake.automation.action === 'orchestrate';
+    if (!current && !mainRequest) input = withRegistryProject(input);
     let expectedVersion = input.expectedVersion ?? input.expected_version;
     if (current && expectedVersion !== undefined && expectedVersion !== null) {
       let version = Number(expectedVersion);
@@ -1500,6 +1504,19 @@ export function createWorkflowBoardService(opts = {}) {
       } else if (!daemonWrite) {
         delete merged.metadata[field];
       }
+    }
+    // Only board policy selects the global session. Never trust a caller's metadata.
+    delete merged.metadata.mainRequest;
+    delete merged.metadata.requestedProject;
+    if (mainRequest) {
+      merged.metadata.mainRequest = true;
+      merged.metadata.requestedProject = current ? current.metadata.requestedProject : input.projectId ?? input.project_id ?? null;
+      merged.projectId = null;
+      merged.cwd = null;
+      delete merged.project_id;
+      delete merged.workingDirectory;
+      delete merged.working_directory;
+      delete merged.metadata.cwd;
     }
     // Orchestrator return subscription (S5): persist it on the card at create/update so the JOIN
     // materializes whenever the card is first orchestrated — including by the auto-pickup daemon —
@@ -2306,8 +2323,8 @@ export function createWorkflowBoardService(opts = {}) {
   }
 
   function readyOrchestrationGate(board, card, actor = 'workflow-board') {
-    let stageId = columnIdByAction(board, 'orchestrate');
-    if (!stageId || card.columnId !== stageId) return { ok: true, checks: [], failures: [] };
+    let stageId = card.columnId;
+    if (cardColumnAction(board, card) !== 'orchestrate') return { ok: true, checks: [], failures: [] };
     let toColumnId = executionTargetColumnId(board, stageId);
     if (!toColumnId) return { ok: true, checks: [], failures: [] };
     return evaluateRequest(board, card, getChecks(card.id), {
@@ -2339,7 +2356,7 @@ export function createWorkflowBoardService(opts = {}) {
   }
 
   function decompositionCloseColumnIdForParent(board, card) {
-    if (!normalizeWorkflowBoardAutomation(board.automation).decompositionClosesParent) return null;
+    if (isMainCard(card) || !normalizeWorkflowBoardAutomation(board.automation).decompositionClosesParent) return null;
     if (childCardsForParent(card.id).length === 0) return null;
     return releaseTailColumns(board).closeColumnId;
   }
@@ -3637,7 +3654,7 @@ export function createWorkflowBoardService(opts = {}) {
     let created = createOrUpdateCard({
       id: joinId,
       boardId: ensuredBoard.id,
-      columnId: columnIdByAction(ensuredBoard, 'scope') ?? entryPointColumnId(ensuredBoard) ?? 'backlog',
+      columnId: columnIdByAction(ensuredBoard, 'scope') ?? entryPointColumnId(ensuredBoard),
       kind: 'join',
       title: `Join: ${ownerCardId ?? joinId}`,
       priority: priorityLabel(liftedOrdinal),
@@ -3910,7 +3927,17 @@ export function createWorkflowBoardService(opts = {}) {
 
   // A define mutation: validate the proposed next board, reject on the first validator error without
   // committing, else commit the board and return the durable clone. The gate has already passed.
+  function validateColumnRouting(board) {
+    for (let column of board.columns) {
+      let policy = column.automation;
+      if (!policy?.executionTarget && !policy?.coordinator) continue;
+      if (policy.action !== 'orchestrate') throw new Error('Only orchestration columns can configure coordination and execution routing.');
+      if (policy.executionTarget) executionTargetColumnId(board, column.id);
+    }
+  }
+
   function commitDefinedBoard(nextBoard, principal, extra = {}) {
+    validateColumnRouting(nextBoard);
     let validation = validateWorkflowTransitionGraph(nextBoard);
     if (!validation.ok) {
       let first = validation.errors[0];
@@ -3954,6 +3981,22 @@ export function createWorkflowBoardService(opts = {}) {
     let index = columns.findIndex(column => column.id === columnId);
     let title = textOrNull(args.title);
     let automationPatch = asObject(args.automation);
+    let transitions = board.transitions;
+    // A parallel stage inherits the exact incoming and outgoing gates. The
+    // complete graph is validated and committed in one revision.
+    if (args.parallelTo) {
+      if (args.expectedVersion !== board.version) throw new Error('Board changed. Reload before adding a stage.');
+      let source = columns.find(column => column.id === args.parallelTo);
+      if (!source || index >= 0 || !/^[a-z0-9][a-z0-9_-]*$/.test(columnId)) throw new Error('Choose a unique stage ID.');
+      if (source.automation?.action !== 'execute') throw new Error('Parallel routes require an execution stage.');
+      automationPatch = source.automation;
+      transitions = [...transitions, ...transitions.filter(edge => edge.from === source.id || edge.to === source.id)
+        .map(edge => ({
+          ...edge,
+          from: edge.from === source.id ? columnId : edge.from,
+          to: edge.to === source.id ? columnId : edge.to,
+        }))];
+    }
     let entryPointInput = args.entryPoint ?? args.entry_point;
     if (index >= 0) {
       let current = columns[index];
@@ -3989,6 +4032,7 @@ export function createWorkflowBoardService(opts = {}) {
     let nextBoard = {
       ...board,
       columns,
+      transitions,
       version: bumpBoardVersion(board),
       updatedAt: ts,
       metadata: { ...asObject(board.metadata), columnSettingsUpdatedAt: ts },
@@ -5235,6 +5279,10 @@ export function createWorkflowBoardService(opts = {}) {
   function faceCardMetadata(metadata = {}) {
     let source = asObject(metadata);
     let face = {};
+    if (source.mainRequest) {
+      face.mainRequest = true;
+      face.projectReturned = source.returns?.some(event => event.routed && event.terminal) ?? false;
+    }
     if (source.escalation !== undefined) face.escalation = source.escalation;
     if (source.resolution !== undefined) face.resolution = source.resolution;
     if (source.realization !== undefined) face.realization = source.realization;
@@ -6288,7 +6336,7 @@ export function createWorkflowBoardService(opts = {}) {
   // The one move a run status makes by itself: an orchestrator turn taken up from the orchestrate column shows
   // its card in execute. A finished run moves no card.
   function runtimeColumnForCard(board, card, runStatus) {
-    if (runStatus === 'running' && cardColumnAction(board, card) === 'orchestrate') {
+    if (!isMainCard(card) && runStatus === 'running' && cardColumnAction(board, card) === 'orchestrate') {
       return executionTargetColumnId(board, card.columnId) ?? card.columnId;
     }
     return card.columnId;
@@ -6316,6 +6364,15 @@ export function createWorkflowBoardService(opts = {}) {
   // execute-archetype column, else the first execute column (a board may omit the edge and rely on
   // daemon-bypass moves). Null when the board defines no execute stage.
   function executionTargetColumnId(board, fromColumnId) {
+    let source = board.columns.find(column => column.id === fromColumnId);
+    if (source?.automation?.action === 'execute') return source.id;
+    let target = source?.automation?.executionTarget;
+    if (target) {
+      let valid = board.columns.some(column => column.id === target && column.automation?.action === 'execute')
+        && board.transitions.some(edge => edge.from === fromColumnId && edge.to === target);
+      if (!valid) throw new Error('Execution target requires a declared transition to an execute column.');
+      return target;
+    }
     let executeIds = new Set((board.columns ?? [])
       .filter(column => textOrNull(column?.automation?.action) === 'execute')
       .map(column => column.id));
@@ -8327,8 +8384,8 @@ export function createWorkflowBoardService(opts = {}) {
           reason: settledByDecomposition
             ? `Workflow run ${run.id} settled by completed decomposition after runtime task status ${nextStatus}.`
             : readOnlyResult?.changed
-                ? `Workflow run ${run.id} of a read-only stage changed its checkout (${run.readOnlyCheck.before} -> ${readOnlyResult.after ?? 'unknown'}), so it failed.`
-                : `Workflow run ${run.id} reconciled from runtime task status ${nextStatus}.`,
+              ? `Workflow run ${run.id} of a read-only stage changed its checkout (${run.readOnlyCheck.before} -> ${readOnlyResult.after ?? 'unknown'}), so it failed.`
+              : `Workflow run ${run.id} reconciled from runtime task status ${nextStatus}.`,
           status: 'accepted',
           sideEffects: [{
             type: 'runtime_reconcile',
@@ -8837,8 +8894,9 @@ export function createWorkflowBoardService(opts = {}) {
     }
     let actor = principal.label;
     let board = ensureBoard(parent.boardId);
+    let mainParent = isMainCard(parent);
     let childColumnId = textOrNull(args.childColumnId ?? args.child_column_id ?? args.columnId ?? args.column_id)
-      ?? columnIdByAction(board, 'scope') ?? entryPointColumnId(board) ?? 'backlog';
+      ?? columnIdByAction(board, 'scope') ?? entryPointColumnId(board);
     let ts = now();
     let rootCardId = parent.metadata?.rootCardId ?? parent.id;
     // Re-armable per-wave join (S6): each decompose strictly increments the parent's monotonic
@@ -8858,15 +8916,36 @@ export function createWorkflowBoardService(opts = {}) {
       // land in a column the board actually has. The iso normalizer is board-agnostic, so this is the
       // chokepoint that rejects a genuinely-unknown column.
       assertBoardColumn(board, columnId);
+      let cwd = textOrNull(item.cwd ?? item.workingDirectory ?? item.working_directory);
+      if (mainParent && !textOrNull(item.projectId ?? item.project_id)) {
+        throw new Error('Resolve the child project before dispatch: missing projectId');
+      }
+      let projectId = textOrNull(item.projectId ?? item.project_id);
+      let registry = projectTabsFor(stateGraph);
+      let identity = registry.resolveProjectIdentity({ projectId, cwd: mainParent ? null : cwd });
+      if (identity.candidates.length || (mainParent && !identity.projectId)) {
+        throw new Error('Resolve the child project before dispatch: ' + identity.reason);
+      }
+      projectId = identity.projectId ?? projectId ?? parent.projectId;
+      if (mainParent) {
+        // A model may select a registered project, never supply a checkout path.
+        cwd = resolveRepoForProject(projectId);
+        if (!cwd) throw new Error('MAIN requires a registered project directory.');
+      }
+      let metadata = { ...asObject(item.metadata), rootCardId, waveSeq: currentWaveSeq };
+      delete metadata.mainRequest;
+      if (mainParent) {
+        for (let field of SERVICE_OWNED_CARD_METADATA) delete metadata[field];
+      }
       return normalizeWorkflowCardInput({
         ...item,
         id,
         boardId: parent.boardId,
         columnId,
         parentCardId: parent.id,
-        projectId: textOrNull(item.projectId ?? item.project_id) ?? parent.projectId,
+        projectId,
         domain: textOrNull(item.domain) ?? parent.domain,
-        cwd: textOrNull(item.cwd ?? item.workingDirectory ?? item.working_directory) ?? parent.cwd,
+        cwd: cwd ?? (projectId === parent.projectId ? parent.cwd : resolveRepoForProject(projectId)),
         kind: textOrNull(item.kind) ?? 'task',
         priority: textOrNull(item.priority) ?? parent.priority,
         owner: textOrNull(item.owner) ?? parent.owner,
@@ -8878,7 +8957,7 @@ export function createWorkflowBoardService(opts = {}) {
         context: [...textArray(parent.context), ...childContext],
         // Transitive origin-idea pointer: a top-level idea's children stamp parent.id; a grandchild
         // inherits the parent child's already-stamped rootCardId, so every descendant points at the origin.
-        metadata: { ...asObject(item.metadata), rootCardId, waveSeq: currentWaveSeq },
+        metadata,
         routingHints: [...textArray(parent.routingHints), ...childRoutingHints],
       }, {
         id,
@@ -8894,8 +8973,8 @@ export function createWorkflowBoardService(opts = {}) {
     // leaves the active lanes instead of lingering. Opt-out via board automation; only when children
     // were actually created and a terminal column exists and the parent is not already there.
     let boardAutomation = normalizeWorkflowBoardAutomation(board.automation);
-    let closeColumnId = (board.columns ?? []).find(column => textOrNull(column?.automation?.action) === 'close')?.id ?? null;
-    let parentCloses = boardAutomation.decompositionClosesParent
+    let closeColumnId = releaseTailColumns(board).closeColumnId;
+    let parentCloses = !mainParent && boardAutomation.decompositionClosesParent
       && children.length > 0
       && Boolean(closeColumnId)
       && parent.columnId !== closeColumnId;
@@ -9069,6 +9148,10 @@ export function createWorkflowBoardService(opts = {}) {
       };
     });
     if (!matched) throw new Error(`Workflow column not found: ${columnId}`);
+    if (automationPatch.action && !isKnownWorkflowAction(automationPatch.action)) {
+      throw new Error('Unknown column action: ' + automationPatch.action);
+    }
+    validateColumnRouting({ ...board, columns });
     let nextBoard = {
       ...board,
       columns,
@@ -9520,6 +9603,14 @@ export function createWorkflowBoardService(opts = {}) {
     return text && text.length > REVIEWED_RESULT_LIMIT ? `${text.slice(0, REVIEWED_RESULT_LIMIT)}\n[truncated]` : text;
   }
 
+  function stageInstructions(board, card) {
+    let policy = columnAutomation(board, stageColumnId(board, card));
+    return [
+      policy.consultation && 'Consultation policy: ' + policy.consultation,
+      policy.escalation && 'Escalation policy: ' + policy.escalation,
+    ].filter(Boolean);
+  }
+
   function buildWorkItemPrompt(card, args = {}) {
     let criteria = card.acceptanceCriteria.length
       ? `\n\nAcceptance criteria:\n${card.acceptanceCriteria.map(item => `- ${item}`).join('\n')}`
@@ -9767,7 +9858,10 @@ export function createWorkflowBoardService(opts = {}) {
       escalationBlock,
       returnsBlock,
       realizationBlock,
-      args.projectSession ? orchestratorTurnBlock(args.projectSession) : '',
+      args.projectSession?.key === MAIN_SCOPE
+        ? 'MAIN triage and owner handoff. Requested project: ' + JSON.stringify(card.metadata.requestedProject)
+        : args.projectSession ? orchestratorTurnBlock(args.projectSession) : '',
+      ...stageInstructions(ensureBoard(card.boardId), card),
       isOrchestrate && inPlaceTurnDue(ensureBoard(card.boardId), card)
         ? orchestratorPositionBlock(card, {
           columnId: card.columnId,
@@ -9863,6 +9957,10 @@ export function createWorkflowBoardService(opts = {}) {
     });
   }
 
+  function isMainCard(card) {
+    return !card.parentCardId && !card.projectId && card.metadata?.mainRequest === true;
+  }
+
   async function delegateWorkItem(card, run, args = {}, context = {}) {
     let pm = context.proxyManager ?? proxyManager;
     if (!pm?.requestFromChild) {
@@ -9937,7 +10035,10 @@ export function createWorkflowBoardService(opts = {}) {
     let parentChatId = null;
     let projectSession = null;
     if (orchestratorTurn) {
-      projectSession = projectOrchestrators.ensure({
+      projectSession = isMainCard(card) ? {
+        chatId: orchestration.ensureMain().chatId,
+        record: { key: MAIN_SCOPE, cwd: projectRoot },
+      } : projectOrchestrators.ensure({
         projectId: card.projectId,
         cwd: cardBaseRepo(card),
         provider: route.provider ?? defaultProvider(),
@@ -10199,7 +10300,7 @@ export function createWorkflowBoardService(opts = {}) {
       }, WORKFLOW_SOURCE);
       stateGraph.updateChatTask(chatId, taskId);
       pm.chatWsServer?.taskChatMap?.set?.(taskId, chatId);
-      if (projectSession) {
+      if (projectSession && projectSession.record.key !== MAIN_SCOPE) {
         projectOrchestrators.recordTurn(projectSession.record.key, {
           cardId: card.id,
           runId: run.id,
@@ -10241,9 +10342,9 @@ export function createWorkflowBoardService(opts = {}) {
   // already keeps its card in the execute column, so that column is where the run left it. A turn on a card
   // resting in place may send it to execute from the column it rests in.
   function orchestratorHandoffColumnId(board, run, card) {
-    if (!run.projectOrchestrator || run.routing?.stage !== 'orchestrate') return null;
+    if (run.projectOrchestrator === MAIN_SCOPE || !run.projectOrchestrator || run.routing?.stage !== 'orchestrate') return null;
     if (!card.metadata?.orchestratorTurn && !['orchestrate', 'execute'].includes(cardColumnAction(board, card))) return null;
-    return columnIdByAction(board, 'execute');
+    return executionTargetColumnId(board, stageColumnId(board, card));
   }
 
   function executionHandoffKey(card, answer) {
@@ -10432,7 +10533,7 @@ export function createWorkflowBoardService(opts = {}) {
   // board has no execute stage (the card then runs its planning turn). An admission in progress settles
   // its own queue entry and re-queues the card (settleSkippedPlanning).
   function skipPlanningTurn(board, card, principal, { admitting = false } = {}) {
-    let executeColumnId = columnIdByAction(board, 'execute');
+    let executeColumnId = executionTargetColumnId(board, card.columnId);
     if (!executeColumnId) return null;
     let ts = now();
     let plan = deterministicPlan(card, ts);
@@ -10534,6 +10635,9 @@ export function createWorkflowBoardService(opts = {}) {
       throw new Error(`Workflow board ${board.id} mode ${board.mode} does not allow automatic orchestration.`);
     }
     let stageAction = cardStageAction(board, card);
+    if (isMainCard(card) && (stageAction !== 'orchestrate' || !isOrchestratorAgent(stageAgent))) {
+      throw new Error('MAIN requests can only run a coordination turn. Delegate execution to project cards.');
+    }
     if (stageAction === 'execute' && card.metadata?.commitDecision) {
       throw new Error(`Workflow card ${card.id} has a recorded commit decision; no execute run starts for it.`);
     }
@@ -10598,7 +10702,7 @@ export function createWorkflowBoardService(opts = {}) {
     // A card whose complexity the policy routes straight to execution needs no planning turn: its task is
     // the plan, made without a model, and the card waits in the execute stage's queue.
     if (stageAction === 'orchestrate' && !inPlace && isOrchestratorAgent(stageAgent) && args.delegate !== false
-      && skipsPlanning(card, boardDelegationLimits(card.projectId))) {
+      && !isMainCard(card) && skipsPlanning(card, boardDelegationLimits(card.projectId))) {
       let skipped = skipPlanningTurn(board, card, principal, { admitting: Boolean(args.admission_id) });
       if (skipped) return skipped;
     }
@@ -10695,7 +10799,7 @@ export function createWorkflowBoardService(opts = {}) {
       workingDir: delegated.workingDir ?? run.workingDir,
       sessionContinuity: delegated.sessionContinuity ?? run.sessionContinuity,
     }, { id: run.id, now: ts, updatedAt: now() });
-    let nextColumnId = delegated.ok && stageAction === 'orchestrate' && !inPlace
+    let nextColumnId = delegated.ok && stageAction === 'orchestrate' && !inPlace && !isMainCard(card)
       ? (executionTargetColumnId(board, card.columnId) ?? card.columnId)
       : card.columnId;
     // Execution attribution (inv 47): the principal that drove this run is recorded durably on
@@ -11804,7 +11908,8 @@ export function createWorkflowBoardService(opts = {}) {
           currentNow,
         ), currentNow, principal)], sourceForPrincipal(principal));
       }
-      let orchestrateStageId = columnIdByAction(board, 'orchestrate') ?? 'ready';
+      let orchestrateStageId = columnIdByAction(board, 'orchestrate');
+      if (!orchestrateStageId) continue;
       // A person's reply takes a card out of the decision lane; every other wake leaves it where it rests.
       let repliedInLane = humanReplyWake && Boolean(laneId) && card.columnId === laneId;
       let inPlace = card.columnId !== orchestrateStageId && !repliedInLane;

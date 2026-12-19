@@ -137,7 +137,7 @@ export function createMainIntake({
   // Where a card works, for its project identity.
   function workOf(card) {
     return {
-      projectId: card?.projectId ?? null,
+      projectId: card?.metadata?.requestedProject ?? card?.projectId ?? null,
       cwd: card?.cwd ?? null,
       repoRoot: card?.metadata?.worktree?.repoRoot ?? null,
     };
@@ -275,7 +275,7 @@ export function createMainIntake({
         type: 'decision',
         ...base,
         key: `route:${task.taskId}`,
-        text: `${task.taskId} runs as card ${card.id} on board ${board.id}, column ${column?.title ?? card.columnId}, project ${card.projectId ?? 'none'}`,
+        text: `${task.taskId} runs as card ${card.id} on board ${board.id}, column ${column?.title ?? card.columnId}, project ${card.metadata?.mainRequest ? 'MAIN triage' : card.projectId ?? 'none'}`,
         reason: `the row status "${status}" is ready${claimToken ? ` and claim ${claimToken} won` : ''}`,
         permissions: permissionReferences(board),
       },

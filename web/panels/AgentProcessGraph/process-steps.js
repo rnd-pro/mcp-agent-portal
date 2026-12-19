@@ -20,7 +20,7 @@ function clock(ts) {
 export function renderProcessSteps(root, card, frame, live) {
   let same = root.dataset.card === card.id;
   let scroll = same ? root.scrollTop : 0;
-  let open = new Set([...root.querySelectorAll('details[open]')].map(row => row.dataset.id));
+  let open = new Set([...root.querySelectorAll('details[open]')].map(row => row.getAttribute('data-id')));
   let runs = [...frame.runs].sort((a, b) => a.start - b.start);
   let list = document.createElement('ol');
   let header = element('header', card.title);

@@ -1,3 +1,4 @@
+import { panelProjectId, panelShowsProject } from '../../common/workspace-scope.js';
 import { Symbiote } from '@symbiotejs/symbiote';
 import { state as dashState, events as dashEvents, emit as dashEmit } from '../../dashboard-state.js';
 import { orchestratorViewControl, orchestratorViewPredicate } from './orchestrator-views.js';
@@ -295,15 +296,17 @@ export class AgentChat extends Symbiote {
     let { signal } = this._teardown;
     this.addEventListener('toggle', event => {
       let card = event.target;
-      if (card.open && card.matches?.('details.tool-card')) this._openTool(card);
+      if (card instanceof HTMLDetailsElement && card.open && card.matches('details.tool-card')) this._openTool(card);
     }, { signal, capture: true });
     dashEvents.addEventListener('active-chat-changed', /** @param {CustomEvent} e */ (e) => {
+      if (!panelShowsProject(this, parseQuery(getRoute().query || '').project)) return;
+      if (e.detail?.fromRoute && this._loadedChatId === e.detail.id) return;
       this._loadChat(e.detail?.id);
     }, { signal });
     dashEvents.addEventListener('chat-updated', /** @param {CustomEvent} e */ (e) => {
       this._handleExternalChatUpdate(e.detail);
     }, { signal });
-    dashEvents.addEventListener('graph-task-selected', e => {
+    dashEvents.addEventListener('graph-task-selected', /** @param {CustomEvent} e */ (e) => {
       let { chatId, cardId } = e.detail;
       if (chatId !== this._loadedChatId || !this._isOrchestratorChat()) return;
       if (this._orchestratorTasks().some(task => task.id === cardId)) this._setOrchestratorView('task:' + cardId);
@@ -2362,6 +2365,9 @@ export class AgentChat extends Symbiote {
   _syncChatFromRouter() {
     let route = getRoute();
     let globals = parseQuery(route.query || '');
+    // Router state is shared. A hidden panel retains its transcript and draft
+    // until a route in its own workspace selects a different chat.
+    if (!panelShowsProject(this, globals.project)) return;
     let chatId = globals.chat || null;
     if (!chatId) {
       if (dashState.activeChatId) {
@@ -2518,7 +2524,7 @@ export class AgentChat extends Symbiote {
   }
 
   _chatProjectScope() {
-    return dashState.activeProjectId || parseQuery(getRoute().query || '').project || 'global';
+    return panelProjectId(this, dashState.activeProjectId || parseQuery(getRoute().query || '').project) || 'global';
   }
 
   _applyLoadedChatMeta(chat = {}) {

@@ -21,6 +21,8 @@ import {
   requestWorkflowTransition,
   updateWorkflowBoardAutomation,
   updateWorkflowColumn,
+  openMainSession,
+  addParallelStage,
 } from '../../services/workflow-board.js';
 import {
   buildWorkflowBoardCanvasGraphModel,
@@ -64,7 +66,7 @@ const REALTIME_STATE_KEYS = ['workflowBoards', 'workflowCards', 'workflowRuns', 
 const LAUNCH_COLUMNS = new Set(['ideas', 'backlog']);
 const ACTIVE_CONTROL_COLUMNS = new Set(['ready', 'in-progress', 'quality-audit', 'commit-publish']);
 const COLUMN_TRIGGERS = ['manual', 'on_enter', 'lease_required'];
-const COLUMN_ACTIONS = ['classify', 'scope', 'orchestrate', 'execute', 'audit', 'publish', 'close'];
+const COLUMN_ACTIONS = ['', 'await_human', 'classify', 'scope', 'orchestrate', 'execute', 'audit', 'publish', 'close'];
 const COLUMN_MODES = ['manual', 'gated', 'auto'];
 const COLUMN_APPROVAL_MODES = ['', 'plan', 'auto_edit', 'yolo'];
 const RESUMABLE_BOARD_MODES = new Set(['paused', 'draining', 'stopped', 'maintenance', 'recovery_only']);
@@ -312,6 +314,15 @@ export class WorkflowBoard extends Symbiote {
     this.ref.stopBoardBtn.onclick = () => this.controlBoard('stop');
     this.ref.importBtn.onclick = () => this.importWorkItems();
     this.ref.reconcileBtn.onclick = () => this.reconcileRecovery();
+    this.ref.mainSession.append(document.createTextNode(tPortal('workflow.main')));
+    this.ref.mainSession.onclick = () => this.#withBusyControl(this.ref.mainSession, async () => {
+      try {
+        let { chatId } = await openMainSession();
+        openChat(chatId);
+      } catch (error) {
+        this.#setBanner('error', errorMessage(error));
+      }
+    });
     this.ref.policyBtn.onclick = () => openResourcePolicy(this.#board?.projectId);
     this.ref.saveBoardSettingsBtn.onclick = () => this.saveBoardSettings();
     this.#groupToolbarControls();
@@ -774,10 +785,18 @@ export class WorkflowBoard extends Symbiote {
     let automation = {
       trigger: valueFor('trigger'),
       action: valueFor('action'),
+      ...(form.querySelector('[data-column-field="coordinator"]') ? {
+        coordinator: valueFor('action') === 'orchestrate' ? valueFor('coordinator') : '',
+      } : {}),
+      executionTarget: valueFor('action') === 'orchestrate' ? valueFor('executionTarget') : '',
+      consultation: valueFor('consultation'),
+      escalation: valueFor('escalation'),
+      resourceGroup: valueFor('resourceGroup'),
+      autoAdvance: valueFor('advance') === 'auto',
       mode: valueFor('mode'),
       approvalMode: valueFor('approvalMode'),
       agents,
-      ...(Number.isFinite(parallelValue) && parallelValue > 0 ? { parallelLimit: Math.floor(parallelValue) } : {}),
+      parallelLimit: Number.isFinite(parallelValue) && parallelValue > 0 ? Math.floor(parallelValue) : undefined,
     };
     let board = this.#board;
     let button = form.closest('details')?.querySelector('[data-column-settings-save]');
@@ -792,6 +811,7 @@ export class WorkflowBoard extends Symbiote {
           reason: 'Updated from workflow board column settings.',
           expectedVersion: board.version,
         });
+        if (payload.result?.ok === false) throw new Error(payload.result.failures?.[0]?.reason || payload.result.status);
         await this.#reportAfterReload('column-settings-save', tPortal('workflow.banner.columnSaved', { column: column.title }));
         return payload;
       } catch (error) {
@@ -1046,6 +1066,23 @@ export class WorkflowBoard extends Symbiote {
     this.#ensureSelection(context);
     this.$.modeLabel = formatMode(board.mode);
     let allProjects = !board.projectId && (!board.scope || board.scope === DEFAULT_SCOPE);
+    this.ref.mainSession.hidden = !allProjects;
+    this.ref.mainSession.title = tPortal('workflow.main');
+    this.ref.mainReturns.setAttribute('aria-label', tPortal('workflow.handoff'));
+    this.ref.mainReturns.hidden = !allProjects;
+    if (allProjects) {
+      let returned = context.visibleCards.filter(card => card.raw?.metadata?.mainRequest
+        && (card.raw.metadata.projectReturned ?? card.raw.metadata.returns?.some(event => event.routed && event.terminal))
+        && this.#columnById(card.columnId)?.automation?.action !== 'close');
+      let picker = this.ref.mainReturns;
+      picker.replaceChildren(new Option(tPortal('workflow.handoff') + ' (' + returned.length + ')', ''));
+      for (let card of returned) picker.append(new Option(card.title, card.id));
+      picker.disabled = returned.length === 0;
+      picker.onchange = () => {
+        if (picker.value) this.selectCard(picker.value);
+        picker.value = '';
+      };
+    }
     this.$.scopeLabel = board.projectId
       ? tPortal('workflow.scope.project', { projectId: projectName(board.projectId) })
       : allProjects
@@ -1358,6 +1395,8 @@ export class WorkflowBoard extends Symbiote {
         automation: column.automation,
         boardMode: this.#board?.mode || '',
         headerRevision: this.#columnHeaderRevision,
+        boardVersion: this.#board.version,
+        projectId: this.#board.projectId,
         cards: column.cards.map(card => this.#toKanbanCard(card, downstream, !this.#board?.projectId)),
       })),
     }, {
@@ -1509,6 +1548,8 @@ export class WorkflowBoard extends Symbiote {
       description: column.description || '',
       count: column.count ?? null,
       boardMode: this.#board?.mode || '',
+      boardVersion: this.#board?.version,
+      projectId: this.#board?.projectId,
       automation,
     });
     let cached = this.#columnHeaderCache.get(column.id);
@@ -1555,7 +1596,7 @@ export class WorkflowBoard extends Symbiote {
   }
 
   #renderColumnSettingsControl(column) {
-    let automation = column.automation || {};
+    let automation = column.raw?.automation || column.automation || {};
     let details = makeElement('details', 'wb-column-settings');
     details.dataset.columnSettingsPanel = column.id;
     let summary = makeElement('summary', 'wb-column-settings-summary');
@@ -1573,12 +1614,48 @@ export class WorkflowBoard extends Symbiote {
       createField(tPortal('workflow.column.agentPool'), createTextInput(asArray(automation.agents).join(', '), { columnField: 'agents' }, { placeholder: 'orchestrator, reviewer' })),
       createField(tPortal('workflow.column.parallelLimit'), createTextInput(automation.parallelLimit || '', { columnField: 'parallelLimit' }, { type: 'number', min: 1 })),
     );
+    if (automation.action === 'orchestrate' && !this.#board?.projectId) {
+      form.append(createField(tPortal('workflow.column.coordinator'), createSelect(automation.coordinator || 'project', ['project', 'main'], { columnField: 'coordinator' })));
+    }
+    let target = createSelect('', [''], { columnField: 'executionTarget' });
+    for (let edge of this.#board.transitions.filter(edge => edge.from === column.id)) {
+      let destination = this.#columnById(edge.to);
+      if (destination?.automation?.action === 'execute') target.append(new Option(destination.title, destination.id));
+    }
+    target.value = automation.executionTarget || '';
+    form.append(
+      ...(automation.action === 'orchestrate' ? [createField(tPortal('workflow.column.executionTarget'), target)] : []),
+      createField(tPortal('workflow.column.advance'), createSelect(automation.autoAdvance === false ? 'manual' : 'auto', ['auto', 'manual'], { columnField: 'advance' })),
+    );
+    for (let field of ['resourceGroup', 'consultation', 'escalation']) {
+      form.append(createField(tPortal('workflow.column.' + field), createTextInput(automation[field], { columnField: field })));
+    }
     let actionRow = makeElement('div', 'wb-action-row');
     actionRow.append(createButton(tPortal('workflow.column.save'), {
       variant: 'primary',
       icon: 'save',
       dataset: { columnSettingsSave: column.id },
     }));
+    if (automation.action === 'execute') {
+      let stage = createTextInput('', { columnField: 'parallelStage' }, { placeholder: 'execute-api' });
+      let add = createButton(tPortal('workflow.column.addRoute'), { icon: 'add' });
+      add.onclick = () => this.#withBusyControl(add, async () => {
+        try {
+          let { result } = await addParallelStage({
+            boardId: this.#board.boardId,
+            columnId: stage.value.trim(),
+            parallelTo: column.id,
+            after: column.id,
+            expectedVersion: this.#board.version,
+          });
+          if (!result.ok) throw new Error(result.failures[0].reason);
+          await this.loadBoard({ reason: 'parallel-stage' });
+        } catch (error) {
+          this.#setBanner('error', errorMessage(error));
+        }
+      });
+      form.append(createField(tPortal('workflow.column.routeId'), stage), add);
+    }
     details.append(summary, form, actionRow);
     return details;
   }

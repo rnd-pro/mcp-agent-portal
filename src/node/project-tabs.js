@@ -202,6 +202,18 @@ export function createProjectTabs({
     return unresolved(fs.existsSync(repo) ? 'unregistered_repository' : 'no_match');
   }
 
+  // Tracker data names a remote, never a directory to discover or clone.
+  // Inspect only registered checkouts approved by the local administrator.
+  function projectForRemote(url, allowedRoots) {
+    let remote = normalizeGitRemote(url);
+    if (!remote) return null;
+    let roots = new Set(allowedRoots.filter(root => typeof root === 'string' && path.isAbsolute(root))
+      .map(root => path.resolve(root)));
+    let matches = projects().filter(item => item.path && roots.has(path.resolve(item.path))
+      && fs.existsSync(item.path) && remoteOf(item.path) === remote);
+    return matches.length === 1 ? matches[0] : null;
+  }
+
   function nextOrder() {
     let orders = projects().map(item => Number(item.tab?.order)).filter(Number.isFinite);
     return orders.length ? Math.max(...orders) + 1 : 0;
@@ -442,6 +454,7 @@ export function createProjectTabs({
 
   return {
     resolveProjectIdentity,
+    projectForRemote,
     noteAssignment,
     watchChildCards,
     ideConnect,

@@ -1351,6 +1351,10 @@ export function normalizeWorkflowAutomation(input = {}) {
   let automation = objectOrEmpty(input);
   let normalized = {
     trigger: textOrNull(automation.trigger),
+    coordinator: automation.coordinator === 'main' ? 'main' : undefined,
+    executionTarget: textOrNull(automation.executionTarget),
+    consultation: textOrNull(automation.consultation),
+    escalation: textOrNull(automation.escalation),
     action: textOrNull(automation.action),
     // Terminal flavor for an `action: 'close'` column. `success` (or absent) is the happy-path Done
     // terminal; `rejected` is the discard terminal (cancelled / rejected / runtime-debris). Lets the

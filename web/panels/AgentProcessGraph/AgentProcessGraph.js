@@ -247,18 +247,18 @@ export class AgentProcessGraph extends Symbiote {
 
     this.querySelector('[data-action="fit"]')?.addEventListener('click', () => this._fit());
     this.querySelector('[data-action="refresh"]')?.addEventListener('click', () => this._scheduleRefresh(0));
-    this._steps = this.querySelector('.apg-steps');
-    let toolbar = this.querySelector('.apg-toolbar');
+    this._steps = /** @type {HTMLElement} */ (this.querySelector('.apg-steps'));
+    let toolbar = /** @type {HTMLElement} */ (this.querySelector('.apg-toolbar'));
     this._toolbarObserver = new ResizeObserver(() => {
       this._steps.style.setProperty('--steps-top', (toolbar.offsetTop + toolbar.offsetHeight + 5) + 'px');
     });
     this._toolbarObserver.observe(toolbar);
-    this._mode = this.querySelector('[data-field="presentation"]');
+    this._mode = /** @type {HTMLSelectElement} */ (this.querySelector('[data-field="presentation"]'));
     this._mode.addEventListener('change', () => this._scheduleRefresh(0));
-    this._levelPicker = this.querySelector('[data-field="level"]');
-    this._cardPicker = this.querySelector('[data-field="card"]');
-    this._from = this.querySelector('[data-field="from"]');
-    this._to = this.querySelector('[data-field="to"]');
+    this._levelPicker = /** @type {HTMLSelectElement} */ (this.querySelector('[data-field="level"]'));
+    this._cardPicker = /** @type {HTMLSelectElement} */ (this.querySelector('[data-field="card"]'));
+    this._from = /** @type {HTMLInputElement} */ (this.querySelector('[data-field="from"]'));
+    this._to = /** @type {HTMLInputElement} */ (this.querySelector('[data-field="to"]'));
     if (!activeRouteChatId() && location.hash.startsWith('#dashboard')) this._levelPicker.value = 'dashboard';
     this._levelPicker.addEventListener('change', () => {
       this._resetReplay?.();
@@ -266,7 +266,8 @@ export class AgentProcessGraph extends Symbiote {
       this._from.hidden = this._to.hidden = true;
       this._scheduleRefresh(0);
     });
-    this._onTaskView = ({ detail }) => {
+    this._onTaskView = /** @param {CustomEvent} event */ (event) => {
+      let { detail } = event;
       if (detail.chatId !== activeRouteChatId()) return;
       this._levelPicker.value = 'auto';
       this._from.hidden = this._to.hidden = true;
@@ -288,7 +289,7 @@ export class AgentProcessGraph extends Symbiote {
       this._scheduleRefresh(0);
     });
     for (let input of [this._from, this._to]) input.addEventListener('change', () => this._scheduleRefresh(0));
-    let timeWindowSelect = this.querySelector('[data-field="time-window"]');
+    let timeWindowSelect = /** @type {HTMLSelectElement} */ (this.querySelector('[data-field="time-window"]'));
     if (timeWindowSelect) {
       timeWindowSelect.value = normalizeGraphWindow(this._timeWindow ?? LEVEL_DEFAULT_WINDOW.task);
       timeWindowSelect.addEventListener('change', () => {
@@ -300,7 +301,7 @@ export class AgentProcessGraph extends Symbiote {
     this._bindReplayControls();
     this.querySelector('[data-action="follow"]')?.addEventListener('click', event => {
       this._follow = !this._follow;
-      event.currentTarget.setAttribute('aria-pressed', String(this._follow));
+      if (event.currentTarget instanceof Element) event.currentTarget.setAttribute('aria-pressed', String(this._follow));
       if (this._follow) this._scheduleRefresh(0);
     });
     this._layoutAlgorithm = normalizeLayoutAlgorithm(
@@ -452,8 +453,8 @@ export class AgentProcessGraph extends Symbiote {
         chat = filterChatsAsOf([chat], this._replayAt)[0];
         if (!chat) return this._renderEmpty('No events at this time');
         developmentMap = null;
-        chats = filterChatsAsOf(chats, this._replayAt, chat.id);
-        childChats = filterChatsAsOf(childChats, this._replayAt, chat.id);
+        chats = filterChatsAsOf(chats, this._replayAt);
+        childChats = filterChatsAsOf(childChats, this._replayAt);
       } else {
         chats = filterChatsByWindow(chats, windowOptions);
         childChats = filterChatsByWindow(childChats, windowOptions);
@@ -519,7 +520,7 @@ export class AgentProcessGraph extends Symbiote {
       this._history = history;
     }
     let windowName = this._timeWindow ?? LEVEL_DEFAULT_WINDOW[level];
-    this.querySelector('[data-field="time-window"]').value = windowName;
+    /** @type {HTMLSelectElement} */ (this.querySelector('[data-field="time-window"]')).value = windowName;
     let custom = windowName === 'custom';
     let live = this._replayAt == null && !custom;
     let end = custom && this._to.value ? Date.parse(this._to.value) : history.at;
@@ -569,7 +570,7 @@ export class AgentProcessGraph extends Symbiote {
     if (!this._steps.hidden && this._follow) {
       let rows = this._steps.querySelectorAll('li');
       let focus = this._steps.querySelector('li[data-status="running"]') ?? rows[frame.runs.length - 1];
-      if (focus) this._steps.scrollTop = focus.offsetTop - this._steps.clientHeight / 2;
+      if (focus instanceof HTMLElement) this._steps.scrollTop = focus.offsetTop - this._steps.clientHeight / 2;
     } else this._followNode(model, meta ?? {});
     this._renderStats(model);
     this._renderDevelopmentMapSummary(null);
@@ -903,9 +904,9 @@ export class AgentProcessGraph extends Symbiote {
   }
 
   _bindReplayControls() {
-    let button = this.querySelector('[data-action="replay"]');
-    let slider = this.querySelector('[data-field="replay-position"]');
-    let speed = this.querySelector('[data-field="replay-speed"]');
+    let button = /** @type {HTMLElement} */ (this.querySelector('[data-action="replay"]'));
+    let slider = /** @type {HTMLInputElement} */ (this.querySelector('[data-field="replay-position"]'));
+    let speed = /** @type {HTMLSelectElement} */ (this.querySelector('[data-field="replay-speed"]'));
     if (!button || !slider || !speed) return;
     let stop = () => {
       clearInterval(this._replayTimer);

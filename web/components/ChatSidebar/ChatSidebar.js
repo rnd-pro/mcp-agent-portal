@@ -1,6 +1,7 @@
 import { ChatSidebarShell, DEFAULT_NAV_WIDTH, clampChatSidebarWidth } from 'symbiote-ui/ui/chat';
 import { getRoute, parseQuery, updateParams } from 'symbiote-ui/layout';
 import { state as dashState, events as dashEvents, emit as dashEmit } from '../../dashboard-state.js';
+import { panelShowsProject } from '../../common/workspace-scope.js';
 import { stateSync } from '../../state-sync.js';
 import { persistUiValue, readUiValue } from '../../common/ui-state.js';
 import { buildChatNavTree, mergeSyncedChats } from './chat-tree.js';
@@ -149,7 +150,15 @@ export class ChatSidebar extends ChatSidebarShell {
     if (await deleteChatAfterConfirm({ id: chatId, name: chat?.name })) this._fetchChats();
   }
 
+  // A hidden workspace has zero width. Treating that as a narrow window discards
+  // every row and forces WebKit to measure the whole tree again on activation.
+  _syncCollapseForAvailableWidth() {
+    if (this.closest('pg-workspace[hidden]')) return;
+    super._syncCollapseForAvailableWidth();
+  }
+
   _ensureRouteActiveChat() {
+    if (!panelShowsProject(this, dashState.activeProjectId)) return;
     let route = getRoute();
     let params = parseQuery(route.query || '');
     if (route.panel !== 'agent-chat') return;
@@ -198,7 +207,10 @@ export class ChatSidebar extends ChatSidebarShell {
     dashEmit('active-chat-changed', { id: chatId });
   }
 
+  _navSignature = '';
+
   _renderNavItems() {
+    if (!panelShowsProject(this, dashState.activeProjectId)) return;
     this._ensureRouteActiveChat();
     this.setGroupDividers(!dashState.activeProjectId);
     // The collapsed sidebar has zero width — none of the chat items render. Building the (recursive,
@@ -206,17 +218,27 @@ export class ChatSidebar extends ChatSidebarShell {
     // entirely while collapsed; the collapse-change listener rebuilds the full tree on expand and the
     // active-chat highlight comes back with it.
     if (this.$.navCollapsed) {
+      this._navSignature = '';
       this.setChats([]);
       return;
     }
-    this.setChats(buildChatNavTree({
+    let items = buildChatNavTree({
       chats: dashState.chats || [],
       projectId: dashState.activeProjectId,
       projectHistory: dashState.projectHistory || [],
       activeChatId: dashState.activeChatId,
       activeGroupId: this._activeGroupId || null,
       expandedGroupIds: this._expandedGroupIds || new Set(),
-    }));
+    });
+    // Compare only the row presentation. Chat messages and runtime metadata
+    // can change independently and are never serialized here.
+    let signature = JSON.stringify(items, [
+      'id', 'name', 'cleanName', 'icon', 'agentColor', 'adapter', 'metaLabel', 'isGroup',
+      'isActive', 'isExpanded', 'statusKind', 'statusIcon', 'statusTitle', 'subChats',
+    ]);
+    if (signature === this._navSignature) return;
+    this.setChats(items);
+    this._navSignature = signature;
   }
 }
 

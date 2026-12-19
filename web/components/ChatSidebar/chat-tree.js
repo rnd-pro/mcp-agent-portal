@@ -181,7 +181,7 @@ export function buildChatNavTree({
     });
   }
 
-  if (main) processedChats.unshift(toChatTreeItem(main, [], activeChatId, 'hub'));
+  if (main && !projectId) processedChats.unshift(toChatTreeItem(main, [], activeChatId, 'hub'));
   let scopedArchived = projectId ? archivedChats.filter((chat) => chat.projectId === projectId) : archivedChats;
   let recent = scopedArchived.filter((chat) => now - chat.archivedAt < RECENT_WINDOW_MS);
   let older = scopedArchived.filter((chat) => now - chat.archivedAt >= RECENT_WINDOW_MS);

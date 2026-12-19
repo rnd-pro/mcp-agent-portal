@@ -881,6 +881,14 @@ export function deleteWorkflowCard(input = {}, options = {}) {
   return postWorkflowAction(WORKFLOW_DELETE_ENDPOINT, input, options);
 }
 
+export function addParallelStage(input) {
+  return postWorkflowAction('/api/workflow-board/columns/define', input);
+}
+
+export function openMainSession() {
+  return postWorkflowAction('/api/workflow-board/main');
+}
+
 export function updateWorkflowColumn(input = {}, options = {}) {
   return postWorkflowAction(WORKFLOW_COLUMN_UPDATE_ENDPOINT, input, options);
 }

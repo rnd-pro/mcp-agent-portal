@@ -138,6 +138,16 @@ export function createWorkflowBoardRoutes(ctx = {}) {
       }
     },
 
+    'POST /api/workflow-board/main': (req, res) => {
+      if (principalForRequest(req).kind !== 'human') return json(res, { error: 'Owner session required.' }, 403);
+      try {
+        let main = resolveService().orchestration.ensureMain();
+        json(res, { ok: true, chatId: main.chatId });
+      } catch (error) {
+        routeError(res, error);
+      }
+    },
+
     'POST /api/workflow-board/cards': async (req, res) => {
       try {
         let body = await parseBody(req);

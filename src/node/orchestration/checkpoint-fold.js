@@ -72,6 +72,10 @@ export function digestStep(previous, eventId) {
   return crypto.createHash('sha256').update(`${previous}\n${eventId}`).digest('hex').slice(0, 32);
 }
 
+function visibleToMain(card, context) {
+  return card && (!card.parentCardId || context.card(card.parentCardId)?.metadata?.mainRequest);
+}
+
 function decisionScope(record) {
   return record.scope === 'project' ? 'project' : MAIN_SCOPE;
 }
@@ -89,8 +93,9 @@ export function eventInScope(event, context) {
     + eventRecords(event, 'delivery').length
     + eventRecords(event, 'dependency').length
     + eventRecords(event, 'decision').filter(record => decisionScope(record) === MAIN_SCOPE).length;
-  // MAIN also reads where a child card closes: a dependency on a child card resolves there.
-  if (context.scope === MAIN_SCOPE) return Boolean(mainRecords || (card && !card.parentCardId) || closesCard(event, context));
+  // MAIN receives the direct project assignments it commissioned. Their internal
+  // worker runs stay in the project; dependency closures still reach MAIN.
+  if (context.scope === MAIN_SCOPE) return Boolean(mainRecords || visibleToMain(card, context) || closesCard(event, context));
   if (!card || context.projectKeyOf(card) !== context.scope) return false;
   // An event of MAIN decisions only stays out; an intake that carries MAIN decisions as well is the
   // project's too (its task, revision and goal), and the fold skips the MAIN decisions in it.
@@ -119,7 +124,7 @@ function chainOf(checkpoint, event, context) {
   let cardId = event.cardId;
   if (!cardId) return null;
   let card = context.card(cardId);
-  if (context.scope === MAIN_SCOPE && card?.parentCardId) return null;
+  if (context.scope === MAIN_SCOPE && card && !visibleToMain(card, context)) return null;
   checkpoint.chains[cardId] ??= {
     cardId,
     boardId: event.boardId,

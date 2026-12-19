@@ -8,46 +8,13 @@
 // providers) starts a new session within the same chat.
 // The session is used by one turn at a time; a second card of the project waits for the running turn.
 import crypto from 'node:crypto';
-import { execFileSync } from 'node:child_process';
-import fs from 'node:fs';
+import { projectTabsFor } from './project-tabs.js';
 import path from 'node:path';
 
 export const PROJECT_ORCHESTRATOR_SCHEMA = 'project-orchestrator/v1';
 export const ORCHESTRATOR_AGENT = 'orchestrator';
 const COLLECTION = 'projectOrchestrators';
 const RECENT_CARDS = 20;
-
-/**
- * The main repository root of a checkout: the checkout itself, or for a linked git worktree the repository
- * it belongs to. Null when the path is not inside a git repository.
- * @param {string} cwd
- * @returns {string|null}
- */
-function repositoryRoot(cwd) {
-  try {
-    let common = execFileSync('git', ['rev-parse', '--path-format=absolute', '--git-common-dir'], {
-      cwd,
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'ignore'],
-    }).trim();
-    return path.basename(common) === '.git' ? path.dirname(common) : null;
-  } catch {
-    return null;
-  }
-}
-
-/**
- * A path in its real form, so a symlinked and a resolved spelling of one directory compare equal.
- * @param {string} target
- * @returns {string}
- */
-function realPath(target) {
-  try {
-    return fs.realpathSync(target);
-  } catch {
-    return path.resolve(target);
-  }
-}
 
 /**
  * Whether a stage agent is the orchestrator role (Team Memory `agents/orchestrator.md`), whose runs are
@@ -93,20 +60,6 @@ export function createProjectOrchestrators({ stateGraph, now = () => Date.now(),
     return record;
   }
 
-  // A card without a project id (a tracker row only names a repository) belongs to the registered project
-  // whose root is that repository, or the repository a linked worktree was made from.
-  function projectIdForPath(cwd) {
-    let projects = stateGraph.get('projects');
-    if (!projects || typeof projects !== 'object') return null;
-    let roots = new Set([realPath(cwd)]);
-    let repository = repositoryRoot(cwd);
-    if (repository) roots.add(realPath(repository));
-    for (let [id, project] of Object.entries(projects)) {
-      if (project?.path && roots.has(realPath(project.path))) return id;
-    }
-    return null;
-  }
-
   function createChat({ projectId, cwd }) {
     return stateGraph.createChat({
       name: `Project orchestrator: ${(projectId && stateGraph.get(`projects/${projectId}`)?.name) || projectId || path.basename(cwd)}`,
@@ -127,7 +80,7 @@ export function createProjectOrchestrators({ stateGraph, now = () => Date.now(),
    * @returns {{record: object, chatId: string, created: boolean}}
    */
   function ensure({ projectId = null, cwd, provider = null }) {
-    projectId ??= projectIdForPath(cwd);
+    projectId ??= projectTabsFor(stateGraph).resolveProjectIdentity({ cwd }).projectId;
     let key = projectOrchestratorKey({
       projectId,
       cwd,

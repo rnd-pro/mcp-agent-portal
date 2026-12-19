@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 import { createMainIntake, documentIdOf } from '../orchestration/main-intake.js';
+import { projectTabsFor } from '../project-tabs.js';
 import { getChat } from '../config-store.js';
 import { daemonPrincipal } from '../server/principal.js';
 import { childRunState, hasActiveRun, runReport, waitingRollupReport } from './tracker-reports.js';
@@ -59,6 +60,7 @@ function cardIdFor(taskId) {
  * @property {string} [acceptance] acceptance criteria, one per line; they replace the default criterion
  * @property {string} [project] the Portal project the task belongs to, by registry id or name (default: the project
  *   of the repository it runs in)
+ * @property {string} [repository] the Git remote of an approved registered checkout
  * @property {string} [projectRoot] the exact approved local repository path for the card
  * @property {string} [resultDocument] the Google Doc the result is delivered to, as a link or a document id
  * @property {string} [taskNumber] the task number column (default: `Task #`); setting it makes the number part of
@@ -254,6 +256,27 @@ export function createBoardDispatcher(options) {
     throw new Error(`Unapproved or unavailable project root for task ${task.taskId}: ${root}`);
   }
 
+  function assignment(task, projectId) {
+    let cwd = approvedProjectRoot(task);
+    let url = rowValue(task, cardFields.repository);
+    if (!url && !cwd) return {};
+    let tabs = projectTabsFor(service.orchestration.stateGraph);
+    if (url) {
+      let project = tabs.projectForRemote(url, options.allowedProjectRoots ?? []);
+      if (!project || (cwd && cwd !== fs.realpathSync(project.path))) {
+        throw new Error('Tracker repository must match one approved registered checkout for ' + task.taskId);
+      }
+      cwd = fs.realpathSync(project.path);
+    }
+    let directory = tabs.resolveProjectIdentity({ cwd });
+    let declared = projectId ? tabs.resolveProjectIdentity({ projectId }) : null;
+    if (directory.candidates.length || declared?.candidates.length
+      || (directory.projectId && projectId && directory.projectId !== declared.projectId)) {
+      throw new Error('Resolve conflicting tracker project and repository for ' + task.taskId);
+    }
+    return { cwd, ...(directory.projectId ? { projectId: directory.projectId } : {}) };
+  }
+
   function rowResultDocument(task) {
     return rowValue(task, cardFields.resultDocument) || null;
   }
@@ -413,7 +436,7 @@ export function createBoardDispatcher(options) {
       }
       let { deliverable, ...target } = placement(task);
       let { related, relatedCardIds, ...fromRow } = rowCardFields(task);
-      let cwd = approvedProjectRoot(task);
+      let project = assignment(task, fromRow.projectId);
       let revision = task.revision ?? 1;
       // Named from the first delegation on, so that delegation records the document's baseline revision.
       let resultDocumentId = documentIdOf(rowResultDocument(task));
@@ -423,7 +446,7 @@ export function createBoardDispatcher(options) {
         ...(boardId ? { boardId } : {}),
         ...target,
         ...fromRow,
-        ...(cwd ? { cwd } : {}),
+        ...project,
         title: task.title,
         description: cardDescription(task),
         metadata: {

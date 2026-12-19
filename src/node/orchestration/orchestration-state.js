@@ -1,7 +1,6 @@
 // Durable orchestration state of one Portal installation: the logical MAIN session for all projects
 // (`orchestrationMain`: its chat and Claude session) and the checkpoints of MAIN and every project
-// orchestrator. Nothing here runs a model: MAIN's intake decisions are deterministic, and a MAIN chat
-// turn is an ordinary delegation whose context the turn preparation (turn-context.js) restores.
+// orchestrator. Board and owner turns share MAIN's chat and restore its checkpoint in turn-context.js.
 import { MAIN_SCOPE } from './checkpoint-fold.js';
 import { createOrchestrationCheckpoints } from './checkpoints.js';
 import { appendJournalEvent, journalEventId } from './orchestration-journal.js';

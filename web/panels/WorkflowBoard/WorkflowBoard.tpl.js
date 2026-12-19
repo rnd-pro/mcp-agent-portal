@@ -18,6 +18,10 @@ export default html`
       </sn-button>
     </div>
     <div class="wb-control-actions">
+      <sn-button process-inner-html="false" ref="mainSession" variant="secondary" hidden>
+        <span class="material-symbols-outlined">hub</span>
+      </sn-button>
+      <select ref="mainReturns" class="wb-setting-control wb-main-returns" hidden></select>
       <div class="wb-view-toggle" role="group">
         <sn-button
           ref="kanbanViewBtn"

@@ -55,7 +55,7 @@ export class PgWorkspace extends Symbiote {
     active: false,
     // Read by the panels of this workspace as `^workspaceProjectId` (web/common/workspace-scope.js); null is Global.
     workspaceProjectId: null,
-  }
+  };
 
   /** Saved hash for this workspace (restored on re-activation) */
   lastHash = '';
@@ -152,7 +152,7 @@ export class PgWorkspace extends Symbiote {
         if (this._wasActive && typeof location !== 'undefined' && this._currentHashBelongsToWorkspace()) {
           this.lastHash = location.hash;
         }
-        this.lastSection = '';
+        // The layout stays mounted. Only a section change or explicit refresh replaces it.
         return;
       }
 

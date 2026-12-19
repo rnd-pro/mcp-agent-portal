@@ -380,6 +380,10 @@ pg-workflow-board .wb-settings-form {
   margin-block-end: 10px;
 }
 
+pg-workflow-board .wb-main-returns {
+  max-inline-size: 15rem;
+}
+
 pg-workflow-board .wb-setting-field {
   display: grid;
   gap: 4px;
