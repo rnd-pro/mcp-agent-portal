@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { DEFAULT_WORKFLOW_BOARD_ID } from '../../src/iso/workflow-board.js';
+import { cardWorkMetrics } from '../../src/iso/workflow-card-facts.js';
 import { StateGraph } from '../../src/node/state-graph.js';
 import { createWorkflowBoardService } from '../../src/node/workflow-board-service.js';
 import { humanPrincipal } from '../../src/node/server/principal.js';
@@ -137,6 +138,65 @@ describe('workflow board face projection (web list slimming)', () => {
   function scope() {
     return { projectId: 'project-face', goalId: 'goal-face', chatId: 'chat-face' };
   }
+
+  it('uses the latest actual terminal entry for face and detail timing', () => {
+    let board = service.ensureBoard(DEFAULT_WORKFLOW_BOARD_ID);
+    board.columns.push({ id: 'shipped-custom', automation: { action: 'close' } });
+    sg.commit([{ op: 'set', path: `workflowBoards/${board.id}`, value: board }], 'test:board');
+    let card = {
+      id: 'settlement-card',
+      boardId: board.id,
+      columnId: 'shipped-custom',
+      createdAt: 1000,
+      updatedAt: 9000,
+      metadata: { resolution: { status: 'done', at: 4000 }, reworkCycles: 2 },
+    };
+    let event = (id, fromColumnId, toColumnId, createdAt, status = 'accepted') => ({
+      id, boardId: board.id, cardId: card.id, eventType: 'transition',
+      fromColumnId, toColumnId, createdAt, status,
+    });
+    let save = (path, value) => ({ op: 'set', path, value });
+    sg.commit([
+      save(`workflowCards/${card.id}`, card),
+      ...[
+        event('close-one', 'ready', 'done', 4000),
+        event('reopen', 'done', 'ready', 5000),
+        event('close-two', 'ready', 'shipped-custom', 7000),
+        event('comment', 'shipped-custom', 'shipped-custom', 9000),
+        event('blocked', 'ready', 'done', 9500, 'blocked'),
+      ].map(item => save(`workflowTransitions/${item.id}`, item)),
+    ], 'test:settlement');
+    let read = () => {
+      let face = service.getBoardProjection({ boardId: board.id, cardView: 'face' });
+      return [
+        face.columns.flatMap(column => column.cards).find(item => item.id === card.id),
+        service.getWorkflowCardDetail({ boardId: board.id, cardId: card.id }).card,
+      ];
+    };
+    for (let projected of read()) {
+      assert.equal(projected.terminal, true);
+      assert.equal(projected.settledAt, 7000);
+      assert.equal(projected.metadata.reworkCycles, 2);
+      assert.equal(cardWorkMetrics(projected, { now: 10000 }).waitingMs, 6000);
+      assert.equal(cardWorkMetrics(projected, { now: 20000 }).waitingMs, 6000);
+    }
+    card = { ...card, columnId: 'ready', updatedAt: 11000 };
+    sg.commit([save(`workflowCards/${card.id}`, card)], 'test:reopen');
+    for (let projected of read()) {
+      assert.equal(projected.terminal, false);
+      assert.equal(projected.settledAt, null);
+      assert.equal(cardWorkMetrics(projected, { now: 12000 }).waitingMs, 11000);
+    }
+    card = { ...card, columnId: 'done', updatedAt: 14000 };
+    sg.commit([
+      save(`workflowCards/${card.id}`, card),
+      save('workflowTransitions/close-three', event('close-three', 'ready', 'done', 13000)),
+    ], 'test:reclose');
+    for (let projected of read()) {
+      assert.equal(projected.settledAt, 13000);
+      assert.equal(cardWorkMetrics(projected, { now: 20000 }).waitingMs, 12000);
+    }
+  });
 
   it('adds cardView=face to the web board url', () => {
     assert.equal(

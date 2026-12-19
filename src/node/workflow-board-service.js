@@ -5179,6 +5179,7 @@ export function createWorkflowBoardService(opts = {}) {
     }
     if (source.escalation !== undefined) face.escalation = source.escalation;
     if (source.resolution !== undefined) face.resolution = source.resolution;
+    if (source.reworkCycles !== undefined) face.reworkCycles = source.reworkCycles;
     if (source.realization !== undefined) face.realization = source.realization;
     if (source.tracker !== undefined) face.tracker = source.tracker;
     if (Array.isArray(source.returns) && source.returns.length) {
@@ -5596,10 +5597,20 @@ export function createWorkflowBoardService(opts = {}) {
     });
     let orchestrators = projectOrchestrators.list()
       .filter(record => !projectId || record.projectId === projectId);
+    let classifier = classifyWorkflowGraph(board);
+    persistedBoardCards = persistedBoardCards.map(card => {
+      let terminal = classifier.isTerminal(card.columnId);
+      let history = byCard.get(card.id).events;
+      let settledAt = terminal ? history
+        .filter(event => event.status === 'accepted' && event.fromColumnId && event.toColumnId
+          && !classifier.isTerminal(event.fromColumnId) && classifier.isTerminal(event.toColumnId))
+        .sort(compareEvents).at(-1)?.createdAt ?? null : null;
+      return { ...card, terminal, settledAt };
+    });
     let waitingContext = {
       board,
       now: now(),
-      classifier: classifyWorkflowGraph(board),
+      classifier,
       humanLaneId: decisionColumnId(board),
       queuePositions: queuePositionsFor(board, queueEntries),
       orchestrators,

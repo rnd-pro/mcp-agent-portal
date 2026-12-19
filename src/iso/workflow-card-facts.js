@@ -269,17 +269,21 @@ function completedStageTime(runs, stage) {
  */
 export function cardWorkMetrics(card, { now = Date.now(), auditPassed = null } = {}) {
   let runs = asArray(card.runs).map(rawRun);
+  let settled = card.terminal ?? Boolean(card.metadata?.resolution);
+  let endAt = settled
+    ? finiteOrNull(card.settledAt) ?? finiteOrNull(card.metadata?.resolution?.at)
+    : now;
   let activeMs = 0;
   for (let run of runs) {
     let start = finiteOrNull(run.startedAt);
     if (start === null) continue;
-    let end = finiteOrNull(run.completedAt) ?? (RUNNING_STATUSES.has(text(run.status)) ? now : finiteOrNull(run.updatedAt) ?? start);
+    let fallbackEnd = RUNNING_STATUSES.has(text(run.status))
+      ? endAt ?? start : finiteOrNull(run.updatedAt) ?? start;
+    let end = finiteOrNull(run.completedAt) ?? fallbackEnd;
     activeMs += Math.max(0, end - start);
   }
   let createdAt = finiteOrNull(card.createdAt);
-  let settled = Boolean(card.metadata?.resolution) || card.terminal === true;
-  let endAt = settled ? finiteOrNull(card.updatedAt) ?? now : now;
-  let elapsedMs = createdAt === null ? null : Math.max(0, endAt - createdAt);
+  let elapsedMs = createdAt === null || endAt === null ? null : Math.max(0, endAt - createdAt);
   let executeRuns = runs.filter(run => runStage(run) === 'execute').length;
   let auditRuns = runs.filter(run => runStage(run) === 'audit').length;
   let reworkRuns = Math.max(0, executeRuns - 1);
