@@ -1,34 +1,71 @@
-import { isProcessAlive } from '../ops/process.js';
+import { RUNNING_RUN_STATUSES, WORKER_ALIVE, taskWorkerState } from '../workflow-run-liveness.js';
 
 export const TASK_RECORD_TTL_MS = 10 * 60 * 1000;
+const FINISHED = new Set(['done', 'completed', 'error', 'failed', 'cancelled', 'lost']);
 
-/**
- * Deletes a finished task's stored record. A soft-timed-out record stays while its worker process lives, since its late
- * result may still arrive; returns false when it was kept.
- * @param {{get: Function, del: Function}} sg
- * @param {string} taskId
- * @param {(pid: number) => boolean} [isAlive]
- * @returns {boolean}
- */
-function purgeFinishedTaskRecord(sg, taskId, isAlive = isProcessAlive) {
-  let task = sg.get(`tasks/${taskId}`);
-  if (!task) return true;
-  if (task.softTimeout === true && isAlive(task.pid)) return false;
-  try { sg.del(`tasks/${taskId}`, 'task-ttl'); } catch (e) { console.warn(`[TaskNotify] TTL cleanup failed for ${taskId}:`, e.message); }
-  return true;
+/** @returns {Set<string>} */
+function pendingTasks(sg) {
+  let pending = new Set();
+  for (let run of Object.values(sg.get('workflowRuns') ?? {})) {
+    if (!RUNNING_RUN_STATUSES.has(run?.status)) continue;
+    for (let id of run.taskIds ?? []) pending.add(id);
+  }
+  for (let chat of Object.values(sg.get('chats') ?? {})) {
+    if (chat?.pendingTaskId) pending.add(chat.pendingTaskId);
+  }
+  return pending;
+}
+
+/** @returns {boolean} */
+function keepTask(task, taskId, pending) {
+  return pending.has(taskId) || task.suspended
+    || (task.softTimeout === true && taskWorkerState(task) === WORKER_ALIVE);
 }
 
 /**
- * Purges a finished task's record after the delay, rescheduling while a soft-timed-out record is kept.
  * @param {{get: Function, del: Function}} sg
  * @param {string} taskId
- * @param {number} delayMs
+ * @param {number} completedAt
+ * @param {number} [delayMs]
  * @returns {void}
  */
-export function scheduleTaskRecordPurge(sg, taskId, delayMs) {
+export function scheduleTaskRecordPurge(sg, taskId, completedAt, delayMs = TASK_RECORD_TTL_MS) {
   scheduleUnrefTimer(() => {
-    if (!purgeFinishedTaskRecord(sg, taskId)) scheduleTaskRecordPurge(sg, taskId, delayMs);
+    let task = sg.get(`tasks/${taskId}`);
+    if (!FINISHED.has(task?.status) || task.completedAt !== completedAt) return;
+    if (keepTask(task, taskId, pendingTasks(sg))) {
+      scheduleTaskRecordPurge(sg, taskId, completedAt);
+      return;
+    }
+    try {
+      sg.del(`tasks/${taskId}`, 'task-ttl');
+    } catch (error) {
+      console.warn(`[TaskNotify] Failed to expire ${taskId}. Check state ownership.`, error.message);
+    }
   }, delayMs);
+}
+
+/**
+ * Rebuild the cache timers lost on restart before adopting any previously running work.
+ * @param {{get: Function, del: Function, commit: Function}} sg
+ * @returns {void}
+ */
+export function restoreTaskRecordPurges(sg) {
+  let now = Date.now();
+  let pending = pendingTasks(sg);
+  let expired = [];
+  for (let [id, task] of Object.entries(sg.get('tasks') ?? {})) {
+    if (!FINISHED.has(task?.status)) continue;
+    let at = task.completedAt;
+    if (!Number.isFinite(at) || at <= 0 || at > now) continue;
+    let remaining = at + TASK_RECORD_TTL_MS - now;
+    if (remaining <= 0 && !keepTask(task, id, pending)) {
+      expired.push({ op: 'delete', path: `tasks/${id}` });
+    } else {
+      scheduleTaskRecordPurge(sg, id, at, remaining > 0 ? remaining : TASK_RECORD_TTL_MS);
+    }
+  }
+  if (expired.length) sg.commit(expired, 'task-ttl');
 }
 
 /**

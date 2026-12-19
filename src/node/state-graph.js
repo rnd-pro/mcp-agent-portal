@@ -31,6 +31,7 @@ import { isProcessAlive } from './ops/process.js';
 import { portalStateDir } from './ops/portal-paths.js';
 import { readStateJson } from '../../packages/agent-pool-mcp/src/isolation/state-file.js';
 import { createLoadReconciler } from './runtime-continuity/load-reconcile.js';
+import { restoreTaskRecordPurges } from './proxy/task-record-purge.js';
 import { conversationMessageCount, lastConversationMessage, storeChatEvent } from './chat-events/chat-event.js';
 import { SessionJournal } from './chat-events/session-journal.js';
 import { checksum, sessionControl } from './chat-events/session-projection.js';
@@ -595,6 +596,8 @@ export class StateGraph extends EventEmitter {
 
     // Trim ring buffer
     while (this._ring.length > RING_BUFFER_SIZE) this._ring.shift();
+
+    restoreTaskRecordPurges(this);
 
     // 4. Tasks a previous server lifecycle left running: a finished result, a live agent or a reached safe
     //    checkpoint keeps the run (load-reconcile.js); the rest are marked 'lost'.

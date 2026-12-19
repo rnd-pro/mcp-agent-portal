@@ -4,7 +4,7 @@ import { validSessionId } from '../session-id.js';
 import { fetchTaskResult } from './mcp-helpers.js';
 import { extractFinalAgentResponse } from './task-router-text.js';
 import { runUsage, runCost, reportedEstimate } from './task-usage.js';
-import { TASK_RECORD_TTL_MS, scheduleTaskRecordPurge, scheduleUnrefTimer } from './task-record-purge.js';
+import { scheduleTaskRecordPurge, scheduleUnrefTimer } from './task-record-purge.js';
 import { findChatForTask, replayTaskNotifications, streamMetaDelta, taskEventSummary } from './task-router-stream.js';
 import { applyRunEvent } from '../chat-events/run-events.js';
 import { persistProjectTransactions, updateDelegationLink } from './task-router-persist.js';
@@ -151,10 +151,14 @@ export class TaskRouter {
       if (isTerminalTaskNotificationType(type)) {
         taskUpdate.status = terminalStatusForType(type);
         taskUpdate.completedAt = taskUpdate.completedAt || Date.now();
-        scheduleTaskRecordPurge(sg, taskId, TASK_RECORD_TTL_MS);
       }
       let ops = [{ op: 'merge', path: `tasks/${taskId}`, value: taskUpdate }];
-      try { sg.commit(ops, `agent-pool:${type}`); } catch (err) {
+      try {
+        sg.commit(ops, `agent-pool:${type}`);
+        if (isTerminalTaskNotificationType(type)) {
+          scheduleTaskRecordPurge(sg, taskId, taskUpdate.completedAt);
+        }
+      } catch (err) {
         console.error(`[TaskNotify] StateGraph commit failed for ${taskId}:`, err.message);
       }
     }

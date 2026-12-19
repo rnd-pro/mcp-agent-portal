@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { StateGraph } from '../../src/node/state-graph.js';
+import { TASK_RECORD_TTL_MS } from '../../src/node/proxy/task-record-purge.js';
 import { createLoadReconciler } from '../../src/node/runtime-continuity/load-reconcile.js';
 import { claimGeneration, createGenerationFence, readGeneration } from '../../src/node/runtime-continuity/generation.js';
 import { createRuntimeDrain } from '../../src/node/runtime-continuity/drain.js';
@@ -113,6 +114,43 @@ describe('runtime continuity', () => {
     assert.equal(restarted.get('tasks/finished').sessionId, 'session-finished', 'the finished result is adopted');
     assert.equal(restarted.get('tasks/parked').suspended.sessionId, 'session-parked', 'the suspended session stays resumable');
     assert.deepEqual(restarted.loadOutcomes.map(item => item.outcome).sort(), ['adopted', 'lost', 'process_alive', 'suspended']);
+  });
+
+  it('expires finished cache records across restart while preserving work still in use', t => {
+    let now = Date.now();
+    t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now });
+    let options = {
+      snapshotPath: path.join(tmpDir, 'state.json'),
+      walPath: path.join(tmpDir, 'state.wal'),
+      chatsDir: path.join(tmpDir, 'chats'),
+    };
+    let expired = { status: 'done', completedAt: now - TASK_RECORD_TTL_MS };
+    let recent = { status: 'error', completedAt: expired.completedAt + 100 };
+    let original = new StateGraph(options);
+    original.set('tasks', {
+      old: expired,
+      soft: { ...expired, softTimeout: true, pid: process.pid },
+      pending: expired,
+      noTime: { status: 'done' },
+      recent,
+      replaced: recent,
+    }, 'test');
+    original.set('workflowRuns/run', { status: 'running', taskIds: ['pending'] }, 'test');
+    original.flush();
+    let restarted = new StateGraph(options);
+    restarted.load();
+    assert.equal(restarted.get('tasks/old'), undefined);
+    assert.deepEqual(restarted.get('tasks/soft'), { ...expired, softTimeout: true, pid: process.pid });
+    assert.deepEqual(restarted.get('tasks/pending'), expired);
+    assert.deepEqual(restarted.get('tasks/noTime'), { status: 'done' });
+    restarted.set('tasks/replaced', { status: 'done', completedAt: now }, 'test');
+    restarted.flush();
+    t.mock.timers.tick(99);
+    assert.deepEqual(restarted.get('tasks/recent'), recent);
+    t.mock.timers.tick(1);
+    assert.equal(restarted.get('tasks/recent'), undefined);
+    assert.equal(restarted.get('tasks/replaced').completedAt, now);
+    restarted.flush();
   });
 
   it('claims a new generation per backend start and fences the older one', () => {
