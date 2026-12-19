@@ -205,17 +205,26 @@ describe('audit PASS hands a code card to the orchestrator commit decision', () 
     assert.equal(waiting?.reason, 'commit_decision');
   });
 
-  it('completes an audited task once without a Git request and rejects a worker decision', async () => {
+  it('completes an audited task once without a Git request and rejects a worker decision', async t => {
     createService({ ahead: 0 });
     plantAuditedCard('explicit');
     plantBoardPass('explicit', await contentRevisionOf('explicit'));
     await drive();
     let args = { cardId: 'explicit', reason: 'Read-only result delivered' };
     let worker = { principal: agentPrincipal({ slug: 'worker' }) };
-    assert.equal((await service.completeCard(args, worker)).ok, false);
-    let decision = await service.completeCard(args);
-    assert.equal(decision.ok, true, decision.reason);
-    assert.equal(decision.commitDecision.decision, 'no_commit');
+    let wake = t.mock.method(service.reconcileTick, 'requestTick');
+    service.reconcileTick.start();
+    try {
+      assert.equal((await service.completeCard(args, worker)).ok, false);
+      assert.equal(wake.mock.callCount(), 0);
+      let decision = await service.completeCard(args);
+      assert.equal(decision.ok, true, decision.reason);
+      assert.equal(decision.commitDecision.decision, 'no_commit');
+      assert.equal((await service.completeCard(args)).idempotent, true);
+      assert.equal(wake.mock.callCount(), 1, 'only the accepted decision wakes the scheduler');
+    } finally {
+      service.reconcileTick.stop();
+    }
     await drive();
     let card = service.getCard('explicit');
     assert.equal(card.columnId, 'done');

@@ -5202,13 +5202,16 @@ export function createWorkflowBoardService(opts = {}) {
     let newestEvent = (Array.isArray(card.events) ? card.events : [])
       .slice()
       .sort((a, b) => ((b?.createdAt ?? 0) - (a?.createdAt ?? 0)))[0];
-    let { body, context, acceptanceCriteria, ...rest } = card;
-    return {
-      ...rest,
+    let face = {
+      ...card,
       runs: newestRun ? [newestRun] : [],
       events: newestEvent ? [newestEvent] : [],
       metadata: faceCardMetadata(card.metadata),
     };
+    delete face.body;
+    delete face.context;
+    delete face.acceptanceCriteria;
+    return face;
   }
 
   // Apply the face truncation across a v2 projection while keeping its exact top-level shape (board,
@@ -7805,7 +7808,10 @@ export function createWorkflowBoardService(opts = {}) {
         if (['error', 'failed', 'cancelled'].includes(nextStatus) && !resumableInterruption && !settledByDecomposition) {
           failedUpstreamIds.add(card.id);
         }
-        let completedAt = terminal ? workflowRunCompletedAt(run, runtimeTasks, currentNow) : null;
+        let completedAt = null;
+        if (terminal) {
+          completedAt = watchdogLost ? currentNow : workflowRunCompletedAt(run, runtimeTasks, currentNow);
+        }
         // A decomposition-settled parent keeps its TRUE run status. Settling controls the ROUTING (the
         // card retires to the close column, no reopen, no escalation churn) — it must not falsify the
         // run record: an errored runtime task recorded as `completed` hides exactly the failures that
@@ -8642,12 +8648,11 @@ export function createWorkflowBoardService(opts = {}) {
     if (args.patch && typeof args.patch === 'object') {
       patch = args.patch;
     } else {
-      let {
-        cardId: _c, card_id: _cs, id: _id, boardId: _b, board_id: _bs,
-        expectedVersion: _ev, expected_version: _evs, checks: _ch, reason: _r,
-        actor: _a, patch: _p, ...rest
-      } = args;
-      patch = rest;
+      patch = { ...args };
+      for (let key of [
+        'cardId', 'card_id', 'id', 'boardId', 'board_id', 'expectedVersion', 'expected_version',
+        'checks', 'reason', 'actor', 'patch',
+      ]) delete patch[key];
     }
     let current = getCard(cardId);
     let requestedColumnId = textOrNull(patch.columnId ?? patch.column_id);
@@ -8656,8 +8661,9 @@ export function createWorkflowBoardService(opts = {}) {
         `Workflow card ${cardId} cannot change column via update. Use action=transition to move columns through the gate.`,
       );
     }
-    let { columnId: _ignoredColumn, column_id: _ignoredColumnSnake, ...contentPatch } = patch;
-    let { skillSelections: skillPatch, skill_selections: skillPatchSnake, ...fieldPatch } = contentPatch;
+    let { skillSelections: skillPatch, skill_selections: skillPatchSnake, ...fieldPatch } = patch;
+    delete fieldPatch.columnId;
+    delete fieldPatch.column_id;
     if (fieldPatch.metadata?.roleChoice !== undefined) {
       fieldPatch.metadata = {
         ...asObject(current.metadata),
@@ -10452,13 +10458,12 @@ export function createWorkflowBoardService(opts = {}) {
         sideEffects: [],
       };
     }
-    if (stageAction === 'execute' && !args.force) {
-      let runtimeTasks = await readRuntimeTasks(context);
+    if (stageAction === 'execute' || stageAction === 'audit') {
       let executeRuns = getRunsForCard(card.id).filter(run => run.roleRouting?.stage === 'execute');
-      if (hasLiveWorker(executeRuns, runtimeTasks)) {
+      if (executeRuns.length && hasLiveWorker(executeRuns, await readRuntimeTasks(context))) {
         throw transientAdmissionError(
-          `Workflow card ${card.id} still has a live executor on its worktree; `
-            + 'the new execute run waits until that worker exits.',
+          `Workflow card ${card.id} still has a live executor on its worktree. `
+            + `Wait for that worker to exit before starting ${stageAction}.`,
         );
       }
     }
@@ -10700,6 +10705,29 @@ export function createWorkflowBoardService(opts = {}) {
     return { ok: true, card: nextCard, run: nextRun, lease, capacity, boardCapacity, slotRejected, joinCardId: joinCard?.id ?? null, sideEffects: delegated.sideEffects };
   }
 
+  // Owner actions or a checkpoint may be the last event on an idle board. Wake the scheduler, which
+  // coalesces concurrent requests and applies the usual admission checks.
+  function requestCardTick(card) {
+    if (!card || !reconcileTick.active || card.blockers?.length || heldByPause(card.id)
+      || card.metadata?.orchestratorBlock || card.metadata?.awaitingHuman) return false;
+    let board = stateGraph.get(`workflowBoards/${card.boardId}`);
+    if (!['armed', 'autonomous'].includes(board?.mode) || board.automation?.pickup !== 'auto') return false;
+    let automation = cardAutomation(board, card);
+    if (automation.enabled === false || automation.autoAdvance === false || automation.mode === 'manual') return false;
+    reconcileTick.requestTick();
+    return true;
+  }
+
+  function requestCheckpointTick() {
+    let tasks;
+    for (let run of Object.values(getCollection(stateGraph, 'workflowRuns'))) {
+      if (!run?.suspension || !RUNNING_RUN_STATUSES.has(run.status)) continue;
+      tasks ??= readStateGraphRuntimeTasks();
+      if (!runtimeSuspension(run, tasks)) continue;
+      if (requestCardTick(stateGraph.get(`workflowCards/${run.cardId}`))) break;
+    }
+  }
+
   function resumeWorkItem(args = {}, context = {}) {
     let principal = resolvePrincipal(context);
     let cardId = normalizeCardId(args);
@@ -10773,6 +10801,7 @@ export function createWorkflowBoardService(opts = {}) {
         arguments: { task_id: releaseTaskId, release: true },
       }, 60_000).catch(() => {});
     }
+    if (pausedRuns.length || nextCard.blockers.length < card.blockers.length) requestCardTick(nextCard);
     return { ok: true, card: nextCard, run, resumedRunIds: pausedRuns.map(item => item.id) };
   }
 
@@ -12262,6 +12291,7 @@ export function createWorkflowBoardService(opts = {}) {
         if (timer) return;
         timer = setInterval(() => { tickOnce().catch(onError); }, intervalMs);
         if (typeof timer.unref === 'function') timer.unref();
+        requestCheckpointTick();
       },
       stop() {
         if (timer) { clearInterval(timer); timer = null; }
@@ -12363,6 +12393,7 @@ export function createWorkflowBoardService(opts = {}) {
   // The board internals the card delivery operations use (src/node/workflow-card-delivery.js).
   function cardDeliveryDeps() {
     return {
+      requestCardTick,
       gate,
       resolvePrincipal,
       getCard,

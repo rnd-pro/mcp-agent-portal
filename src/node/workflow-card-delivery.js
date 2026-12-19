@@ -17,6 +17,7 @@ import { queueEntryDropOps } from './workflow-queue-drop.js';
  */
 export function createCardDelivery(deps) {
   let {
+    requestCardTick,
     gate,
     resolvePrincipal,
     getCard,
@@ -150,6 +151,7 @@ export function createCardDelivery(deps) {
       delete metadata.commitDecisionPending;
       metadata.commitDecision = { ...decision, reason, runId: pending.runId, by: principal.label, at };
     });
+    requestCardTick(card);
     return { ok: true, idempotent: false, cardId: card.id, commitDecision: { ...decision, reason, runId: pending.runId, at } };
   }
 
