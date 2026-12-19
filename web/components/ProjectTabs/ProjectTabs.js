@@ -385,7 +385,6 @@ function configureProjectTabs(el) {
     if (!id || id === getProjectIdFromRoute()) return;
     rememberCurrentWorkspaceRoute();
     activateWorkspaceRoute(id);
-    renderProjectTabs(el);
   });
   el.addEventListener('project-tabs-close', /** @param {CustomEvent} event */ (event) => {
     if (event.detail?.id) hideProject(event.detail.id);
@@ -399,12 +398,16 @@ function configureProjectTabs(el) {
 
   dashEvents.addEventListener('projects-history-updated', () => renderProjectTabs(el));
   if (!portalCycle) dashEvents.addEventListener('project-tab-summary-updated', () => renderProjectTabs(el));
-  dashEvents.addEventListener('active-project-changed', () => renderProjectTabs(el));
+  // Both events can describe one navigation. Render once, after the router has selected the new project.
+  let syncSelection = () => {
+    if (el.$.activeId !== getProjectIdFromRoute()) renderProjectTabs(el);
+  };
+  dashEvents.addEventListener('active-project-changed', syncSelection);
   window.addEventListener('hashchange', () => {
     rememberCurrentWorkspaceRoute();
     showRouteProject();
     markRouteSeen();
-    renderProjectTabs(el);
+    syncSelection();
   });
 
   // Tab state changes on the server (MAIN opened a tab, another window hid or pinned one) and board activity.

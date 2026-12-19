@@ -60,7 +60,7 @@ function installProbe(root, build, fixture) {
   if (!html.includes('<head>')) throw new Error('Cannot instrument the Portal document');
   fs.writeFileSync(index, html.replace('<head>', () => '<head>' + probe));
   fs.writeFileSync(path.join(root, 'comparison.html'),
-    '<!doctype html><meta charset="utf-8"><pre></pre><script>document.querySelector("pre").textContent = decodeURIComponent(location.hash.slice(1))</script>');
+    '<!doctype html><meta charset="utf-8"><pre></pre><script>document.querySelector("pre").textContent = JSON.stringify(JSON.parse(decodeURIComponent(location.hash.slice(1))), null, 2)</script>');
   return base + '/?lang=ru#workflow-board?project=' + projectId;
 }
 
@@ -79,8 +79,10 @@ async function run(build) {
   try {
     let url = installProbe(root, build, fixture);
     let finished = new Promise((resolve, reject) => {
-      timer = setTimeout(() => reject(new Error('Comparison timed out')), 180000);
+      let visits = 0;
+      timer = setTimeout(() => reject(new Error('Comparison timed out after ' + visits + ' project visits')), 180000);
       fixture.server.on('request', (req, res) => {
+        if (req.url === '/api/projects/seen') visits++;
         if (/^\/comparison\.html\?ok=[01]$/.test(req.url)) {
           res.once('finish', () => resolve(req.url.endsWith('1')));
         }
@@ -94,7 +96,7 @@ async function run(build) {
       await chrome.page.viewport(1440, 900);
       await chrome.page.open(url, 300);
     } else if (browser === 'tauri') {
-      console.log('In the isolated dev WKWebView inspector, keep the app visible and run:\nlocation.assign(' + JSON.stringify(url) + ')');
+      console.log('Open in the disposable portal-comparison example. Keep the window visible until it closes.\n' + url);
     } else {
       console.log('Open in a separate Safari private window. Keep the page visible until the JSON report appears.\n' + url);
     }

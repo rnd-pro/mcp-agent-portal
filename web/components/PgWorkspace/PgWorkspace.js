@@ -61,7 +61,6 @@ export class PgWorkspace extends Symbiote {
   lastHash = '';
   lastSection = '';
   _projectId = 'global';
-  _sectionsInitialized = false;
   _wasActive = false;
   _teardown = new AbortController();
 
@@ -166,7 +165,6 @@ export class PgWorkspace extends Symbiote {
       let isFirstActivation = !this._wasActive;
       this._wasActive = true;
 
-      // Activating: re-initialize sidebar sections
       this._initSections();
 
       // A requested route of this workspace wins; otherwise restore the saved hash or open the default.
@@ -187,9 +185,7 @@ export class PgWorkspace extends Symbiote {
         }
       }
 
-      // Sync sidebar highlight with current route
-      let route = getRoute();
-      this.ref.sidebar.setActiveSection(route.panel);
+      this._syncActiveSection(getRoute().panel);
 
       this._handleRoute();
       this._restoreScroll();
@@ -198,7 +194,7 @@ export class PgWorkspace extends Symbiote {
     // Listen to global ROUTER/panel and ONLY update sidebar if we are active
     this.sub('ROUTER/panel', (panel) => {
       if (!this.$.active) return;
-      this.ref.sidebar.setActiveSection(panel);
+      this._syncActiveSection(panel);
     });
 
     // Only active workspace listens to hashchange. The section shown so far keeps its scroll before its layout goes.
@@ -230,11 +226,13 @@ export class PgWorkspace extends Symbiote {
     this._stopUiStateSync?.();
   }
 
-  /**
-   * (Re-)initialize sidebar with appropriate sections for this workspace type.
-   * Each call to setSections() re-subscribes the sidebar to ROUTER/panel,
-   * which is the mechanism that keeps the highlight in sync after tab switch.
-   */
+  /** @param {string} panel */
+  _syncActiveSection(panel) {
+    let sidebar = this.ref.sidebar;
+    if (sidebar.$.activeSection !== panel) sidebar.setActiveSection(panel);
+  }
+
+  // Refresh saved layout and visibility. The sidebar retains its active section across switches.
   _initSections() {
     let isHome = this._projectId === 'global';
     let { tabSections, globalSections } = getSidebarSections(isHome ? null : this._projectId);
@@ -247,7 +245,6 @@ export class PgWorkspace extends Symbiote {
     this.ref.sidebar.setPinnedSections(isHome ? globalSections.map(withSubPanels) : globalSections);
     this.ref.sidebar.setPinnedCollapsed(readGlobalCollapsed());
     this._syncSidebarHeading();
-    this._sectionsInitialized = true;
   }
 
   _syncSidebarHeading() {

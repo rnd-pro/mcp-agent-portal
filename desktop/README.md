@@ -62,6 +62,28 @@ From the checkout root, run `npm run build` and then `npm --prefix desktop run p
 
 For a separate offline compiler check, use `cargo check --manifest-path desktop/src-tauri/Cargo.toml --locked --offline` with a populated Cargo cache. If the linker rejects an architecture in the default SDK, export `SDKROOT` pointing to a compatible installed SDK. With the standalone Command Line Tools, `export SDKROOT="$(xcode-select -p)/SDKs/MacOSX.sdk"` can select a different SDK from `xcrun --show-sdk-path`.
 
+### Compare rendering in a disposable Tauri window
+
+The `portal-comparison` example uses the locked Tauri runtime and a nonpersistent WKWebView. It opens a single window for the loopback fixture, skips the desktop supervisor and settings, and blocks popups, downloads and navigation to other origins.
+
+From the checkout root, build the example before starting the timed fixture.
+
+```sh
+cargo build --manifest-path desktop/src-tauri/Cargo.toml --example portal-comparison --locked --offline
+npm run browser:comparison -- --browser=tauri --mode=fallback
+```
+
+In another terminal at the checkout root, set `url` to the quoted address printed by the fixture. Use a fresh temporary home for each run. If Cargo uses a custom target directory, adjust the executable path.
+
+```sh
+home_dir=$(mktemp -d) && mkdir "$home_dir/tmp" &&
+env -i HOME="$home_dir" CFFIXED_USER_HOME="$home_dir" TMPDIR="$home_dir/tmp/" \
+  PATH=/usr/bin:/bin LANG=en_US.UTF-8 \
+  desktop/src-tauri/target/debug/examples/portal-comparison "$url" 1280 760
+```
+
+Keep the window visible until the report loads and the window closes. The executable prints the URL-encoded JSON after `PORTAL_COMPARISON=` and exits with a nonzero status on a failed measurement. Remove the temporary home after the process exits. The optional dimensions are in logical pixels. Match the report's `viewport` and `scale` because window chrome can change the usable height. Repeat with `--mode=mux` at the same dimensions. Check the supervised backend separately as described below.
+
 ### Disposable environment
 
 Use a fresh macOS account or VM with no sign-ins, plugins, credentials or existing app data. Changing `HOME` isolates shared Portal settings, but native `harness.json`, logs and WKWebView storage can still use the account profile. Verify them separately. Keep only loopback networking available during the session because the supervised backend can query provider catalogs on startup. Skip the sign-in smoke test below.
@@ -81,8 +103,6 @@ env -i PATH="$PATH" SDKROOT="${SDKROOT:-$(xcrun --show-sdk-path)}" \
 ```
 
 After checking native isolation, replace the final line of the `env` command with `npm --prefix desktop run dev`. Check the supervised backend through **Harness > Backend Status**.
-
-To compare WKWebView rendering, run `npm run browser:comparison -- --browser=tauri --mode=fallback` from the checkout in another terminal. In the development window's Web Inspector use the printed `location.assign` command with its temporary loopback URL. Keep the window visible until it displays the result. Repeat with `--mode=mux`. This comparison loads a separate local fixture and does not exercise the desktop supervisor.
 
 ## Smoke test
 

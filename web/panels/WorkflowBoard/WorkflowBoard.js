@@ -267,6 +267,7 @@ export class WorkflowBoard extends Symbiote {
   #routeSyncHandler = null;
   #stopTrackerWatch = null;
   #fallbackRefreshTimer = null;
+  #fallbackConnected = false;
   #hiddenRefresh = createHiddenRefresh(() => {
     if (this.isConnected) this.loadBoard({ silent: true, reason: 'shown-sync' });
   });
@@ -341,6 +342,14 @@ export class WorkflowBoard extends Symbiote {
     this.ref.region.setAttribute('retry-text', tPortal('text.retry'));
     this.ref.region.addEventListener('async-state-retry', () => this.loadBoard({ reason: 'retry' }));
     this.#routeSyncHandler = () => {
+      // The first board can receive hashchange before the router suspends its workspace.
+      let workspace = boardWorkspace(this, location.hash);
+      if (workspace?.ownsRoute === false) return;
+      // Reusing a mounted board must not cancel catch-up for changes received while hidden.
+      if (workspace && this.#canReuseBoard()) {
+        this.#syncRouteCard();
+        return;
+      }
       if (!this.#hiddenRefresh.postpone()) this.loadBoard({ reason: 'route-change' });
     };
     globalThis.addEventListener?.('hashchange', this.#routeSyncHandler);
@@ -555,9 +564,7 @@ export class WorkflowBoard extends Symbiote {
     if (this.#hiddenRefresh.postpone() || document.hidden) return { status: 'stale' };
     if (this.#workspaceFeed?.key === key && reason !== 'retry') {
       if (!this.#board) return this.#workspaceFeed.promise;
-      let selected = this.#selectedCardId;
-      this.#applyRouteCard();
-      if (this.#selectedCardId !== selected) this.selectCard(this.#selectedCardId);
+      this.#syncRouteCard();
       return { status: 'ready', data: this.#board };
     }
     this.#stopWorkspace();
@@ -609,6 +616,10 @@ export class WorkflowBoard extends Symbiote {
   }
 
   #subscribeRealtime() {
+    this.#realtimeUnsubscribers.push(stateSync.onStatus(status => {
+      this.#fallbackConnected = status === 'open';
+      if (!this.#fallbackConnected) this.#hiddenRefresh.postpone();
+    }));
     let ready = false;
     let onPatch = (key, value, ops) => {
       // Ignore the synchronous initial delivery emitted while subscribing; the
@@ -1085,6 +1096,19 @@ export class WorkflowBoard extends Symbiote {
     this.#renderContextBoard = this.#board;
     this.#renderContextScopeKey = scopeKey;
     return this.#renderContext;
+  }
+
+  #canReuseBoard() {
+    if (!this.#fallbackConnected || !this.#board) return false;
+    let region = this.ref.region;
+    if (region.getAttribute('state') !== 'ready' || region.hasAttribute('error-text')) return false;
+    return this.#boardKey === scopeKey(boardRequestScope(this.#scopeState(), workspaceIdOf(this)));
+  }
+
+  #syncRouteCard() {
+    let selected = this.#selectedCardId;
+    this.#applyRouteCard();
+    if (this.#selectedCardId !== selected) this.selectCard(this.#selectedCardId);
   }
 
   // A link to a card (`card=<id>` in the route) selects it once per route.
