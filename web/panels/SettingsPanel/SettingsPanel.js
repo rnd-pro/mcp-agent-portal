@@ -772,7 +772,9 @@ export class SettingsPanel extends Symbiote {
     let title = this._activeProvider;
     let details = [];
 
-    if (this._activeProvider === 'opencode') {
+    if (auth.installed === null) {
+      title = tPortal('settingsPanel.cliNotChecked');
+    } else if (this._activeProvider === 'opencode') {
       title = auth.installed ? `OpenCode ${auth.version || ''}`.trim() : tPortal('settingsPanel.notInstalled', { provider: 'OpenCode' });
       let poolModels = auth.modelPool?.models || [];
       if (!auth.installed) {

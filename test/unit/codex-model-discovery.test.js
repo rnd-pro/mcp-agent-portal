@@ -248,6 +248,10 @@ describe('Codex model discovery', () => {
 
     let refreshed = await readResponse(settings['POST /api/settings/models/refresh']);
     assert.equal(refreshed.ok, true);
+    for (let response of [initial, refreshed]) {
+      assert.equal(response.providerAuth.providers.claude.installed, null);
+      assert.equal(response.providerAuth.providers.opencode.installed, null);
+    }
     assert.equal(refreshed.codexDiscovery.status, 'ready');
     assert.deepEqual(refreshed.codexModels.map(model => model.id), ['gpt-sol-1', 'gpt-luna-1']);
     let warm = await readResponse(types);

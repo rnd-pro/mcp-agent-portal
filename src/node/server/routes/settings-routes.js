@@ -136,7 +136,7 @@ export function startClaudeAuthLogin(options = {}) {
 
 /**
  * Returns provider auth diagnostics without returning tokens or credential file paths.
- * @param {{ env?: object, homeDir?: string, commandVersion?: Function, commandJson?: Function }} [options]
+ * @param {{ env?: object, homeDir?: string, commandVersion?: Function, commandJson?: Function, probeCli?: boolean }} [options]
  * @returns {object}
  */
 export function getProviderAuthStatus(options = {}) {
@@ -145,7 +145,8 @@ export function getProviderAuthStatus(options = {}) {
   let versionReader = options.commandVersion || readCommandVersion;
   let jsonReader = options.commandJson || readCommandJson;
 
-  let openCodeVersion = versionReader('opencode');
+  let probeCli = options.probeCli !== false;
+  let openCodeVersion = probeCli ? versionReader('opencode') : null;
   let openCodeCredentials = readOpenCodeCredentialProviders(homeDir);
   let poolModels = modelPoolModels(options.homeDir
     ? {
@@ -157,7 +158,7 @@ export function getProviderAuthStatus(options = {}) {
   if (env.DEEPSEEK_API_KEY) openCodeEnvProviders.push('deepseek');
   if (env.OPENROUTER_API_KEY) openCodeEnvProviders.push('openrouter');
 
-  let claudeVersion = versionReader('claude');
+  let claudeVersion = probeCli ? versionReader('claude') : null;
   let shouldReadClaudeAuthStatus = Boolean(claudeVersion) && (!options.commandVersion || options.commandJson);
   let claudeAuthStatus = shouldReadClaudeAuthStatus
     ? jsonReader('claude', ['auth', 'status'], createClaudeCommandEnv(env))
@@ -181,7 +182,7 @@ export function getProviderAuthStatus(options = {}) {
   return {
     providers: {
       opencode: {
-        installed: Boolean(openCodeVersion),
+        installed: probeCli ? Boolean(openCodeVersion) : null,
         version: openCodeVersion,
         authenticated: openCodeCredentials.credentialProviders.length > 0 || openCodeEnvProviders.length > 0,
         credentialStorePresent: openCodeCredentials.credentialStorePresent,
@@ -196,7 +197,7 @@ export function getProviderAuthStatus(options = {}) {
         },
       },
       claude: {
-        installed: Boolean(claudeVersion),
+        installed: probeCli ? Boolean(claudeVersion) : null,
         version: claudeVersion,
         authenticated: claudeAuthenticated,
         authSource: env.CLAUDE_CODE_OAUTH_TOKEN
@@ -231,8 +232,7 @@ export function policyModelIds(policy) {
 
 // Keep local auth hints in model responses without invoking version or login checks in isolation.
 function readModelAuthStatus() {
-  if (isIsolationMode()) return getProviderAuthStatus({ commandVersion: () => null });
-  return getProviderAuthStatus();
+  return getProviderAuthStatus({ probeCli: !isIsolationMode() });
 }
 
 export function createSettingsRoutes(ctx = {}) {

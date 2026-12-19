@@ -212,7 +212,7 @@ npm start
 
 #### Isolated browser and history checks
 
-In an isolated test or review profile, adapter imports and reads of `/api/adapter/types` or `/api/settings/models` use the local model catalog without starting provider CLIs. Model responses skip version and login probes. A missing version there does not establish that a CLI is absent. An explicit model refresh can still start an enabled provider.
+In an isolated test or review profile, adapter imports and reads of `/api/adapter/types` or `/api/settings/models` use the local model catalog without starting provider CLIs. Model responses skip version and login probes and return `installed: null` for Claude Code and OpenCode. Settings shows that installation was not checked. An explicit model refresh can still start an enabled provider.
 
 In an isolated test or review profile, `PORTAL_UI_CYCLE=1` switches live dashboard reads to one authenticated `/portal/mux` WebSocket per window. Board changes and project counts arrive together. Commands use HTTP with request IDs. Older chat pages and tool details load on demand. The public demo does not open this socket.
 
