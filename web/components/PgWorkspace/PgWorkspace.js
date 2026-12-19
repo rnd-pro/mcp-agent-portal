@@ -21,7 +21,8 @@ import { layoutMatchesSection } from '../../layout-policy.js';
 import { layoutPathForKey, persistLayout, readLayout } from '../../common/ui-state.js';
 import { tPortal } from '../../common/localization.js';
 import { applySidebarLabels } from '../../common/chrome-labels.js';
-import { projectName } from '../../common/project-name.js';
+import { applyProjectAccent } from '../../common/project-accent.js';
+import { projectById } from '../../common/project-name.js';
 import { events as dashEvents } from '../../dashboard-state.js';
 import { stateSync } from '../../state-sync.js';
 import { parseWorkspaceRoute } from '../ProjectTabs/workspace-routes.js';
@@ -120,7 +121,8 @@ export class PgWorkspace extends Symbiote {
       persistGlobalCollapsed(event.detail?.collapsed);
     });
     let { signal } = this._teardown;
-    dashEvents.addEventListener('projects-history-updated', () => this._syncSidebarHeading(), { signal });
+    dashEvents.addEventListener('projects-history-updated', () => this._syncProject(), { signal });
+    this._syncProject();
 
     this.addEventListener('scroll', () => this._scheduleScrollSave(), true);
     // A selection such as an Explorer file replaces the route without a hashchange.
@@ -255,12 +257,15 @@ export class PgWorkspace extends Symbiote {
     // Global tools open on the Global tab; only there do they list their open panels.
     this.ref.sidebar.setPinnedSections(isHome ? globalSections.map(withSubPanels) : globalSections);
     this.ref.sidebar.setPinnedCollapsed(readGlobalCollapsed());
-    this._syncSidebarHeading();
   }
 
-  _syncSidebarHeading() {
-    let heading = this._projectId === 'global' ? tPortal('workspace.allProjects') : projectName(this._projectId);
+  _syncProject() {
+    let project = projectById(this.$.workspaceProjectId);
+    let heading = this._projectId === 'global'
+      ? tPortal('workspace.allProjects')
+      : project?.name || this._projectId;
     this.ref.sidebar.setAttribute('heading', heading);
+    applyProjectAccent(this, project?.color);
   }
 
   /**

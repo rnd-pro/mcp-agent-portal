@@ -7,6 +7,8 @@ import { state as dashState, events as dashEvents, emit as dashEmit } from '../.
 import { stateSync } from '../../state-sync.js';
 import { followWorkspace, portalCycle } from '../../services/portal-client.js';
 import { tPortal } from '../../common/localization.js';
+import { applyProjectAccent } from '../../common/project-accent.js';
+import { projectById } from '../../common/project-name.js';
 import { postJson as postJsonStrict } from '../../common/http.js';
 import '../../common/async-feedback-locales.js';
 import { createTabOperations } from './tab-operations.js';
@@ -37,7 +39,8 @@ let tabOperations = createTabOperations({
 });
 
 function updateFavicon(activeColor) {
-  let link = document.querySelector("link[rel*='icon']") || document.createElement('link');
+  let link = /** @type {HTMLLinkElement | null} */ (document.querySelector('link[rel*="icon"]'))
+    || document.createElement('link');
   link.type = 'image/svg+xml';
   link.rel = 'shortcut icon';
   if (!activeColor) {
@@ -77,21 +80,6 @@ function activateWorkspaceRoute(workspaceId) {
   }
 }
 
-function applyActiveProjectAccent(activeColor) {
-  let root = document.documentElement;
-  if (activeColor) {
-    root.style.setProperty('--project-accent', activeColor);
-    root.style.setProperty('--sn-composer-send-hover-bg', activeColor);
-  } else {
-    root.style.removeProperty('--project-accent');
-    root.style.removeProperty('--sn-composer-send-hover-bg');
-  }
-}
-
-function projectById(id) {
-  return (dashState.projectHistory || []).find((p) => p.id === id) || null;
-}
-
 function renderProjectTabs(el) {
   let openIds = dashState.openProjectIds || [];
   let summary = dashState.projectTabSummary || {};
@@ -125,7 +113,7 @@ function renderProjectTabs(el) {
     addTitle: tPortal('tabs.openFolder'),
     listTitle: tPortal('tabs.list'),
   });
-  applyActiveProjectAccent(activeColor);
+  applyProjectAccent(document.querySelector('.app-topbar'), activeColor);
   updateFavicon(activeColor);
 }
 
@@ -300,7 +288,8 @@ function showProjectPicker(anchor) {
   if (!picker) {
     picker = document.createElement('pg-project-picker');
     document.body.append(picker);
-    picker.addEventListener('project-picker-select', (event) => showProject(event.detail.id));
+    picker.addEventListener('project-picker-select',
+      /** @param {CustomEvent} event */ (event) => showProject(event.detail.id));
     picker.addEventListener('project-picker-add', () => chooseProjectFolder());
   }
   picker.showFor(anchor);

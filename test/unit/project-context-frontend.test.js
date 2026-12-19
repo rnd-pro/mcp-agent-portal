@@ -2,6 +2,7 @@ import { strict as assert } from 'node:assert';
 import fs from 'node:fs';
 import path from 'node:path';
 import { describe, it } from 'node:test';
+import { applyProjectAccent } from '../../web/common/project-accent.js';
 
 const ROOT = path.resolve(new URL('../..', import.meta.url).pathname);
 
@@ -123,13 +124,25 @@ describe('project scoped frontend data loading', () => {
     assert.match(styleSource, /#active-project-path\s*\{[\s\S]*text-overflow: ellipsis;/);
   });
 
-  it('projects the active tab accent into chat composer hover styling', () => {
-    let projectTabsSource = readSource('web/components/ProjectTabs/ProjectTabs.js');
-
-    assert.match(projectTabsSource, /let activeColor = projectById\(activeId\)\?\.color \|\| null;/);
-    assert.match(projectTabsSource, /root\.style\.setProperty\('--project-accent', activeColor\);/);
-    assert.match(projectTabsSource, /root\.style\.setProperty\('--sn-composer-send-hover-bg', activeColor\);/);
-    assert.match(projectTabsSource, /root\.style\.removeProperty\('--sn-composer-send-hover-bg'\);/);
+  it('keeps the composer hover accent local and restores inheritance when a color is cleared', () => {
+    let values = new Map();
+    let writes = 0;
+    let style = {
+      getPropertyValue: key => values.get(key) ?? '',
+      setProperty(key, value) {
+        writes++;
+        values.set(key, value);
+      },
+      removeProperty: key => values.delete(key),
+    };
+    let workspace = { style };
+    applyProjectAccent(workspace, 'coral');
+    assert.equal(values.get('--project-accent'), 'coral');
+    assert.equal(values.get('--sn-composer-send-hover-bg'), 'coral');
+    applyProjectAccent(workspace, 'coral');
+    assert.equal(writes, 2);
+    applyProjectAccent(workspace, null);
+    assert.equal(values.size, 0);
   });
 
   it('restores the selected project tab workspace route instead of forcing chat', () => {
