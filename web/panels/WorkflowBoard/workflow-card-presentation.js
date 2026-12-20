@@ -1,6 +1,7 @@
 import { tPortal } from '../../common/localization.js';
 import { PANEL_LOCALE_MESSAGES } from '../../common/panel-locales.js';
 import { checkPassed } from '../../../src/iso/workflow-board.js';
+import { workflowTaskNumber } from '../../services/workflow-task-number.js';
 import { awaitsDecisionWithoutAudit } from './workflow-card-inspector-decision.js';
 import {
   latestRun,
@@ -31,6 +32,20 @@ import {
 function asText(value, fallback = '') {
   let out = String(value ?? '').trim();
   return out || fallback;
+}
+
+/**
+ * @param {import('../../services/workflow-task-number.js').WorkflowTaskNumberCard & {title?: unknown}} [card]
+ * @param {string} [fallback]
+ * @returns {string}
+ */
+export function workflowCardDisplayTitle(card = {}, fallback = '') {
+  let title = asText(card.title, fallback);
+  let number = workflowTaskNumber(card);
+  if (!number) return title;
+  let prefix = `#${number}`;
+  if (title.match(/^#(\d+)(?=$|[\s:–—-])/)?.[1] === number) return title;
+  return title ? `${prefix} ${title}` : prefix;
 }
 
 function prettyLabel(value) {
@@ -202,10 +217,10 @@ export function cardMetaChips(card = {}, { showProject = true, projectName = (id
   let group = asText(card.resourceGroup ?? card.raw?.resourceGroup);
   let tracker = (card.metadata ?? card.raw?.metadata)?.tracker;
   let trackerTaskId = asText(tracker?.taskId);
-  let trackerNumber = asText(tracker?.taskNumber);
+  let trackerNumber = workflowTaskNumber(card);
   return [
-    trackerTaskId ? {
-      label: trackerNumber ? `#${trackerNumber} ${trackerTaskId}` : trackerTaskId,
+    trackerTaskId && !trackerNumber ? {
+      label: trackerTaskId,
       icon: 'table_view',
       kind: '',
       title: tPortal('workflow.card.trackerTitle', { taskId: trackerTaskId }),

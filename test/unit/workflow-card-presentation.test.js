@@ -5,10 +5,14 @@ import { resetLocalization } from 'symbiote-ui/locale';
 import { configurePortalLocalization } from '../../web/common/localization.js';
 import {
   auditVerdictChip,
+  cardMetaChips,
   deriveCardTicker,
   effectiveColumnAutomation,
   statusChipKind,
+  workflowCardDisplayTitle,
 } from '../../web/panels/WorkflowBoard/workflow-card-presentation.js';
+import { workflowTaskNumber } from '../../web/services/workflow-task-number.js';
+import { normalizeWorkflowBoardPayload } from '../../web/services/workflow-board.js';
 import { renderInspectorAudit } from '../../web/panels/WorkflowBoard/workflow-card-inspector-audit.js';
 
 describe('workflow card presentation helpers', () => {
@@ -18,6 +22,53 @@ describe('workflow card presentation helpers', () => {
       settings: { localization: { mode: 'en' } },
       document: { documentElement: { dataset: {}, lang: '', dir: '' } },
     });
+  });
+
+  it('shows the source task number on compact cards and in the inspector title', () => {
+    let source = {
+      id: 'technical-902',
+      columnId: 'backlog',
+      title: 'Readable task',
+      description: 'Readable details',
+      metadata: { tracker: { taskNumber: ' #0088 ', taskId: 'T-902', rowKey: '17' } },
+    };
+    let board = normalizeWorkflowBoardPayload({
+      projection: { columns: [{ id: 'backlog', cards: [source] }] },
+    });
+    let card = board.columns[0].cards[0];
+    assert.equal(workflowTaskNumber(card), '0088');
+    assert.equal(workflowCardDisplayTitle(card), '#0088 Readable task');
+    assert.equal(card.body, 'Readable details');
+    assert.equal(card.title, 'Readable task');
+    assert.equal(card.id, 'technical-902');
+    let chips = cardMetaChips(card);
+    assert.equal(chips.some(chip => chip.label.includes('T-902') || chip.label.includes('#0088')), false);
+
+    let changed = { ...card, metadata: { tracker: { taskNumber: 89, taskId: 'T-902' } } };
+    assert.equal(workflowCardDisplayTitle(changed), '#89 Readable task');
+    assert.equal(
+      workflowCardDisplayTitle({ ...changed, title: '#89 Readable task' }), '#89 Readable task',
+    );
+  });
+
+  it('accepts only source numbers and leaves unnumbered titles readable', () => {
+    let numbered = { metadata: { tracker: { taskNumber: '  # 0042  ' } } };
+    assert.equal(workflowTaskNumber(numbered), '0042');
+    assert.equal(workflowTaskNumber({ metadata: { tracker: { taskNumber: 0 } } }), '0');
+    for (let value of [null, undefined, {}, [], true, 'task 42', '##42', '4.2', -1, Infinity]) {
+      let card = {
+        id: 'T-42', title: 'Readable task', metadata: { tracker: { taskNumber: value, rowKey: '42' } },
+      };
+      assert.equal(workflowTaskNumber(card), '');
+      assert.equal(workflowCardDisplayTitle(card), 'Readable task');
+    }
+  });
+
+  it('uses raw tracker metadata only when the current tracker is absent', () => {
+    let raw = { metadata: { tracker: { taskNumber: 42 } } };
+    assert.equal(workflowTaskNumber({ raw }), '42');
+    assert.equal(workflowTaskNumber({ raw, metadata: { tracker: { taskNumber: 43 } } }), '43');
+    assert.equal(workflowTaskNumber({ raw, metadata: { tracker: {} } }), '');
   });
 
   it('keeps execution state, outcome, attention, and quiet metadata in separate chip families', () => {

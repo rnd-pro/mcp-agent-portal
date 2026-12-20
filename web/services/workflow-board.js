@@ -1,3 +1,5 @@
+import { workflowTaskNumber } from './workflow-task-number.js';
+
 const WORKFLOW_BOARD_ENDPOINT = '/api/workflow-board';
 const WORKFLOW_TRANSITIONS_ENDPOINT = '/api/workflow-board/transitions';
 const WORKFLOW_DECOMPOSE_ENDPOINT = '/api/workflow-board/decompose';
@@ -412,6 +414,7 @@ function deriveCardRenderSignature(card) {
     card.id,
     card.columnId,
     card.title,
+    workflowTaskNumber(card),
     card.priority,
     card.kind,
     card.lifecycle || card.status,

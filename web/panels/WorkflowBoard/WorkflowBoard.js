@@ -51,6 +51,7 @@ import {
   effectiveColumnAutomation,
   localizedColumnTitle,
   localizeWorkflowEnum,
+  workflowCardDisplayTitle,
 } from './workflow-card-presentation.js';
 import {
   buildWorkflowBoardProjectionFromContext,
@@ -1579,7 +1580,7 @@ export class WorkflowBoard extends Symbiote {
     return {
       id: card.id,
       columnId: card.columnId,
-      title: card.title,
+      title: workflowCardDisplayTitle(card),
       // Backward-compat only: the fixed-geometry card no longer renders a summary line (long texts
       // live in the inspector), but the normalized model still accepts the field.
       summary: card.summary || '',

@@ -14,6 +14,8 @@
  */
 
 import { DEFAULT_WORKFLOW_COLUMN_IDS } from '../../src/iso/workflow-board.js';
+import { tPortal } from '../common/localization.js';
+import { workflowTaskNumber } from './workflow-task-number.js';
 
 /**
  * Canonical board column id → muteable board stage. The stages mirror the
@@ -132,7 +134,7 @@ export function buildCardStageEvent(board, card, toColumnId, options = {}) {
     boardId: asText(board?.boardId || board?.id),
     columnId,
     message: title,
-    params: { title, stage: label },
+    params: { title: workflowTaskNumber(card) || tPortal('workflow.unnumbered'), stage: label },
   };
 }
 
@@ -163,24 +165,19 @@ export function severityForEventType(type) {
  * @returns {Array<object>} notification events for NotificationWidget.notify
  */
 export function diffBoardTransitions(previousBoard, currentBoard) {
-  if (!currentBoard) return [];
-  let current = indexBoardCards(currentBoard);
   // First observation: seed the baseline silently.
-  if (!previousBoard) return [];
+  if (!previousBoard || !currentBoard) return [];
   let previous = indexBoardCards(previousBoard);
+  let current = new Map();
+  for (let card of currentBoard.cards || []) {
+    if (card?.id) current.set(card.id, card);
+  }
 
   let events = [];
-  for (let [cardId, now] of current) {
-    let before = previous.get(cardId);
-    if (before && before.columnId === now.columnId) continue;
-    // New card lands directly in a working/terminal column, or an existing card
-    // changed columns: both are a "card entered stage" narration.
-    let card = (currentBoard.cards || []).find((entry) => entry?.id === cardId) || {
-      id: cardId,
-      title: now.title,
-      columnId: now.columnId,
-    };
-    events.push(buildCardStageEvent(currentBoard, card, now.columnId));
+  for (let [cardId, card] of current) {
+    let columnId = asText(card.columnId);
+    if (previous.get(cardId)?.columnId === columnId) continue;
+    events.push(buildCardStageEvent(currentBoard, card, columnId));
   }
   return events;
 }

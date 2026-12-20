@@ -286,6 +286,22 @@ describe('workflow board face projection (web list slimming)', () => {
     }
   });
 
+  it('invalidates the card face when the tracker task number changes', () => {
+    let signatureFor = taskNumber => {
+      let card = {
+        id: 'card-1',
+        columnId: 'backlog',
+        title: 'Task title',
+        metadata: { tracker: { taskId: 'task-1', taskNumber } },
+      };
+      return normalizeWorkflowBoardPayload({ board: { cards: [card] } }).cards[0].raw.renderSignature;
+    };
+
+    assert.notEqual(signatureFor(undefined), signatureFor(42));
+    assert.equal(signatureFor(42), signatureFor('#42'));
+    assert.notEqual(signatureFor(42), signatureFor(43));
+  });
+
   it('deriveCardTicker produces the same ticker from a length-1 events array as from the full history', () => {
     seedBusyBoard(3);
     let full = service.getBoardProjection({ ...scope(), includeCards: true, includeEvents: true });
