@@ -142,10 +142,24 @@ function entries(stateDir) {
   return fs.readdirSync(stateDir).filter(name => name !== 'runtime-continuity').sort();
 }
 
+// Recursive cp can create directories with the helper's umask instead of the source mode.
+function copyStateTree(from, to) {
+  let stat = fs.lstatSync(from);
+  if (stat.isDirectory()) {
+    fs.mkdirSync(to, { mode: 0o700 });
+    for (let name of fs.readdirSync(from)) {
+      copyStateTree(path.join(from, name), path.join(to, name));
+    }
+  } else if (stat.isFile()) {
+    fs.cpSync(from, to, { preserveTimestamps: true, force: false, errorOnExist: true });
+  } else {
+    throw new Error(`Unsupported state entry ${from}`);
+  }
+  fs.chmodSync(to, stat.mode & 0o777);
+}
+
 function copyEntry(from, to) {
-  fs.cpSync(from, to, {
-    recursive: true, dereference: false, verbatimSymlinks: true, preserveTimestamps: true,
-  });
+  copyStateTree(from, to);
   if (treeDigest(from) !== treeDigest(to)) throw new Error(`Copy differs: ${from}`);
   syncTree(to);
 }
