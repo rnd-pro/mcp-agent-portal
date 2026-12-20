@@ -258,6 +258,7 @@ export class WorkflowCardInspector extends Symbiote {
         ? detail.runs : card.runs,
       events: (Array.isArray(detail.events) && detail.events.length >= (card.events?.length ?? 0))
         ? detail.events : card.events,
+      workReviewFacts: detail.workReviewFacts ?? card.workReviewFacts,
       body: text(card.body) || text(detail.body),
       metadata: { ...(detail.metadata || {}), ...(card.metadata || {}) },
       raw: { ...(detail.raw || {}), ...(card.raw || {}) },

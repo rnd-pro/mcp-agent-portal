@@ -367,6 +367,7 @@ function normalizeCard(raw = {}, index = 0, fallbackColumnId = DEFAULT_COLUMN_ID
     events,
     run,
     runs,
+    workReviewFacts: asArray(card.workReviewFacts),
     lease: normalizeLease(card.lease || card.workflowLease || card.workflow_lease),
     automation: asObject(card.automation),
     waiting: card.waiting && typeof card.waiting === 'object' ? card.waiting : null,

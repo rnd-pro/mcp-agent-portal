@@ -14,6 +14,7 @@ function plainCard(card) {
   return {
     ...raw,
     metadata: card.metadata ?? raw.metadata,
+    workReviewFacts: card.workReviewFacts ?? raw.workReviewFacts,
     runs: (Array.isArray(card.runs) ? card.runs : []).map(run => run?.raw ?? run),
     events: (Array.isArray(card.events) ? card.events : []).map(event => event?.raw ?? event),
     childCardIds: Array.isArray(card.childCardIds) ? card.childCardIds : [],

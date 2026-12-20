@@ -4,6 +4,7 @@ import { cardWorkMetrics } from '../../src/iso/workflow-card-facts.js';
 import { projectReviewFacts } from '../../src/node/workflow-review-facts.js';
 import { auditVerdict, nextStageRequest } from '../../src/node/workflow-run-markers.js';
 import { configurePortalLocalization } from '../../web/common/localization.js';
+import { fetchWorkflowCardDetail } from '../../web/services/workflow-board.js';
 import { createInspectorFactRows } from '../../web/panels/WorkflowBoard/workflow-card-inspector-facts.js';
 
 let run = (stage, at, extra = {}) => ({
@@ -29,6 +30,30 @@ let measure = (runs, independentAudit = null, events = []) => {
 };
 
 describe('review work metrics', () => {
+  it('renders review facts from the normalized inspector detail', async () => {
+    let facts = [
+      { review: true, verdict: 'fail', artifact: 'a', at: 1 },
+      { stage: 'orchestrate', request: 'execute', at: 2 },
+      { stage: 'execute', artifact: 'b', at: 3 },
+      { review: true, verdict: 'pass', artifact: 'b', at: 4 },
+    ];
+    configurePortalLocalization({ settings: { localization: { mode: 'en' } } });
+    let fetchDetail = card => fetchWorkflowCardDetail({ cardId: 'card' }, {
+      fetchImpl: async () => ({ ok: true, json: async () => ({ card }) }),
+    });
+    let detail = await fetchDetail({ id: 'card', workReviewFacts: facts });
+    assert.deepEqual(detail.workReviewFacts, facts);
+    let attempts = createInspectorFactRows({ ...detail, raw: { id: 'card' } })
+      .find(row => row.key === 'attempts').value;
+    assert.match(attempts, /not accepted/);
+    assert.match(attempts, /rework 1/i);
+    let absent = await fetchDetail({ id: 'card' });
+    assert.deepEqual(absent.workReviewFacts, []);
+    let absentAttempts = createInspectorFactRows(absent).find(row => row.key === 'attempts').value;
+    assert.match(absentAttempts, /not reviewed/i);
+    assert.match(absentAttempts, /rework 0/i);
+  });
+
   it('accepts an explicit first review and ignores a duplicate independent signature', () => {
     let metrics = measure([run('execute', 1), audit(4, 'pass')], {
       status: 'approved', artifactRevision: 'a', scopeRevision: 'scope', completedAt: 8,
