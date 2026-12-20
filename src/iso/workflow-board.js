@@ -458,7 +458,10 @@ export function isWakeDrivingReturn(event) {
  * Normalize a typed return event. Flags are denormalized so the hot path does zero table lookups.
  * Returns null on an unknown kind or a missing correlationId (the inbox key, frozen as the cardId).
  * @param {object} input
- * @param {{ now?: number, seq?: number, correlationId?: string, runId?: string, taskId?: string, raisedBy?: string, eventId?: string }} [opts]
+ * @param {{
+ *   now?: number, seq?: number, correlationId?: string, runId?: string,
+ *   taskId?: string, raisedBy?: string, eventId?: string, routed?: boolean
+ * }} [opts]
  */
 export function normalizeWorkflowReturnEvent(input = {}, opts = {}) {
   let source = objectOrEmpty(input);
