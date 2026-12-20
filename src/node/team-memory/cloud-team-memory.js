@@ -3,6 +3,7 @@ import { setTimeout as wait } from 'node:timers/promises';
 import { parseMarkdownFrontmatter } from '../agents/frontmatter.js';
 import { createReadLimiter, readInOrder } from './document-reads.js';
 import { documentLink, parseMetadataCatalog } from './metadata-catalog.js';
+import { resolveMarkdownSections } from './markdown-sections.js';
 import { takeBudget } from './skill-delivery.js';
 
 const DRIVE_FILES_API = 'https://www.googleapis.com/drive/v3/files';
@@ -393,6 +394,38 @@ export function createCloudTeamMemory(options) {
       catalog,
       documentByPath,
       skillDocument,
+
+      /**
+       * Resolve only sections whose catalog documents the caller may read.
+       * @param {string[]} references
+       * @param {object} options
+       * @param {(document: { path: string, id: string }) => Promise<boolean>} options.authorize
+       * @returns {Promise<{ sections: import('./markdown-sections.js').ResolvedSection[],
+       *   issues: Array<{ reference: string, reason: string }> }>}
+       */
+      async resolveSections(references, { authorize }) {
+        // Section reads must pair the exported content with its own verified revision.
+        async function verifiedExport(id) {
+          if (!readRevision) throw new TeamMemoryError('unavailable', 'A document revision is required.');
+          let before = requireRevision(id, await scheduleRead(() => readRevision(id)));
+          let body = await scheduleRead(() => readDocument(id, 'text/markdown'));
+          let after = requireRevision(id, await scheduleRead(() => readRevision(id)));
+          if (before !== after) throw new TeamMemoryError('revision_changed', 'The document changed during export.');
+          return { text: body, revision: after };
+        }
+        let currentCatalog = parseCatalog((await verifiedExport(entryId)).text);
+        return resolveMarkdownSections(references, {
+          authorize: async path => {
+            let id = currentCatalog.get(path);
+            return id && await authorize({ path, id }) ? id : null;
+          },
+          read: async (id, path) => {
+            let document = await verifiedExport(id);
+            used.set(path, { id, revision: document.revision });
+            return document;
+          },
+        });
+      },
 
       /** Entries of the metadata catalog, or null when no metadata catalog is configured. */
       async metadataCatalog() {

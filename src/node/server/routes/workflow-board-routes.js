@@ -475,5 +475,19 @@ export function createWorkflowBoardRoutes(ctx = {}) {
         routeError(res, error);
       }
     },
+
+    'GET /api/workflow-board/markdown/sections': async (req, res) => {
+      let principal = principalForRequest(req);
+      if (principal.kind !== 'human') return json(res, { ok: false, error: 'Owner session required.' }, 403);
+      try {
+        let result = await resolveService().resolveWorkflowMarkdown({
+          cardId: queryValue(req, 'cardId'),
+          reference: queryValue(req, 'reference'),
+        }, { principal });
+        json(res, result);
+      } catch (error) {
+        routeError(res, error);
+      }
+    },
   };
 }

@@ -55,7 +55,14 @@ import {
   applyAutonomyLevel as applyAutonomyLevelToBoard,
   WORKFLOW_COLUMN_ACTIONS,
 } from '../iso/workflow-board.js';
-import { parseMarkdownFrontmatter } from './agents/frontmatter.js';
+import {
+  buildWorkflowMarkdown, parseWorkflowMarkdown, WORKFLOW_MARKDOWN_SCHEMA, workflowMarkdownArtifact,
+} from './workflow-markdown.js';
+import { cloudTeamMemory } from './team-memory/team-memory-agents.js';
+import { readConfig } from './config-store.js';
+import { pluginServices } from './plugins/plugin-services.js';
+import { googleIdsIn } from './google-workspace/agent-scope.js';
+import { resolveTaskScope } from './google-workspace/task-scope.js';
 import { prepareDelegateTaskCall } from './proxy/chat-delegate-routing.js';
 import { createWorkspaceDocResultDelivery, resultDocumentOf } from './google-workspace/doc-result-delivery.js';
 import {
@@ -646,40 +653,6 @@ function firstText(value) {
 function slugSegment(value, fallback = 'item') {
   let text = textOrNull(value) ?? fallback;
   return text.toLowerCase().replace(/[^a-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '') || fallback;
-}
-
-function yamlScalar(value) {
-  if (value === null || value === undefined) return 'null';
-  if (typeof value === 'boolean' || typeof value === 'number') return String(value);
-  let text = String(value);
-  return JSON.stringify(text);
-}
-
-function yamlBlock(value, indent = 0) {
-  let pad = ' '.repeat(indent);
-  if (Array.isArray(value)) {
-    if (!value.length) return '[]';
-    return value.map(item => `${pad}- ${yamlScalar(item)}`).join('\n');
-  }
-  if (value && typeof value === 'object') {
-    let lines = [];
-    for (let [key, child] of Object.entries(value)) {
-      if (child === undefined || child === null || child === '') continue;
-      if (Array.isArray(child) || (child && typeof child === 'object')) {
-        let rendered = yamlBlock(child, indent + 2);
-        lines.push(`${pad}${key}:`);
-        if (rendered) lines.push(rendered);
-      } else {
-        lines.push(`${pad}${key}: ${yamlScalar(child)}`);
-      }
-    }
-    return lines.join('\n');
-  }
-  return yamlScalar(value);
-}
-
-function buildMarkdown(frontmatter, body = '') {
-  return `---\n${yamlBlock(frontmatter)}\n---\n\n${String(body || '').trim()}\n`;
 }
 
 function safeRelativePath(file, root) {
@@ -12715,55 +12688,25 @@ export function createWorkflowBoardService(opts = {}) {
     return files;
   }
 
-  function cardInputFromMarkdown(file, parsed, fallbackProjectId) {
+  function cardInputFromMarkdown(file, parsed, fallbackProjectId, boardId) {
     let meta = asObject(parsed?.meta);
-    let workflow = asObject(meta.workflow);
-    let entityRefs = asObject(meta.entity_refs ?? meta.entityRefs);
-    let links = asObject(meta.links);
     let root = workspaceRoot();
     let relPath = safeRelativePath(file, root) ?? file;
-    let seedBoardId = textOrNull(meta.seed_board ?? meta.seedBoard);
-    let seedColumnId = textOrNull(meta.seed_column ?? meta.seedColumn);
+    let taskNumber = textOrNull(meta.task_number);
     return {
-      id: textOrNull(meta.id ?? meta.card_id ?? meta.cardId) ?? `work-item-${slugSegment(path.basename(file, '.md'))}`,
+      id: textOrNull(meta.id) ?? `work-item-${slugSegment(path.basename(file, '.md'))}`,
       title: textOrNull(meta.title) ?? path.basename(file, '.md'),
       body: parsed?.body || '',
-      boardId: textOrNull(workflow.board_id ?? workflow.boardId ?? meta.board_id ?? meta.boardId ?? seedBoardId)
-        ?? DEFAULT_WORKFLOW_BOARD_ID,
-      columnId: textOrNull(
-        meta.columnId
-          ?? meta.column_id
-          ?? meta.workflow_column
-          ?? workflow.column_snapshot
-          ?? seedColumnId,
-      ),
-      projectId: textOrNull(meta.project_id ?? meta.projectId) ?? fallbackProjectId,
+      boardId: boardId ?? DEFAULT_WORKFLOW_BOARD_ID,
+      projectId: fallbackProjectId,
       domain: meta.domain,
       kind: meta.kind,
       priority: meta.priority,
-      owner: meta.owner,
-      assignedAgent: meta.assigned_agent ?? meta.agent,
-      resourceGroup: meta.resource_group,
-      approvalMode: meta.approval_mode,
-      acceptanceCriteria: meta.acceptance_criteria ?? meta.acceptanceCriteria,
-      context: meta.context,
-      routingHints: meta.routing_hints ?? meta.routingHints,
-      entityRefs: {
-        goalId: firstText(entityRefs.goal_id ?? entityRefs.goalId ?? links.goal_ids ?? links.goalIds),
-        chatId: firstText(entityRefs.chat_id ?? entityRefs.chatId ?? links.chat_ids ?? links.chatIds),
-        taskIds: entityRefs.task_ids ?? entityRefs.taskIds ?? links.task_ids ?? links.taskIds,
-      },
       metadata: {
-        ...asObject(meta.metadata),
         markdownPath: relPath,
         markdownImportedAt: now(),
         markdownSchema: textOrNull(meta.schema),
-        markdownSeedBoard: seedBoardId,
-        markdownSeedColumn: seedColumnId,
-        planningStatus: textOrNull(meta.planning_status ?? meta.planningStatus),
-        runtimeSource: textOrNull(meta.runtime_source ?? meta.runtimeSource),
-        privacy: textOrNull(meta.privacy),
-        publicExport: meta.public_export ?? meta.publicExport,
+        ...(taskNumber ? { tracker: { taskNumber } } : {}),
       },
     };
   }
@@ -12794,15 +12737,32 @@ export function createWorkflowBoardService(opts = {}) {
     let skipped = [];
     for (let file of files) {
       let content = await fs.readFile(file, 'utf8');
-      let parsed = parseMarkdownFrontmatter(content);
+      let parsed = parseWorkflowMarkdown(content);
       if (!parsed) continue;
       let root = workspaceRoot();
       let rel = safeRelativePath(file, root) || '';
       let projectId = textOrNull(args.projectId ?? args.project_id)
         ?? rel.split(path.sep)[0]
         ?? null;
-      let cardInput = cardInputFromMarkdown(file, parsed, projectId);
-      // A seed with no declared column lands in the target board's human intake column.
+      let cardInput = cardInputFromMarkdown(file, parsed, projectId, textOrNull(args.boardId ?? args.board_id));
+      if (isInternalOperationCard(cardInput)) {
+        skipped.push({
+          cardId: cardInput.id,
+          markdownPath: cardInput.metadata.markdownPath,
+          reason: 'internal_card_kind',
+        });
+        continue;
+      }
+      // Task file links can expand a run's Google scope. Markdown cannot supply those grants.
+      if (googleIdsIn(`${cardInput.title}\n${cardInput.body}`).length) {
+        skipped.push({
+          cardId: cardInput.id,
+          markdownPath: cardInput.metadata.markdownPath,
+          reason: 'google_link_requires_board_authorization',
+        });
+        continue;
+      }
+      // Placement comes from board policy, never from the Markdown snapshot.
       cardInput.columnId ??= entryPointColumnId(ensureBoard(cardInput.boardId)) ?? 'ideas';
       let existing = stateGraph.get(`workflowCards/${cardInput.id}`);
       if (existing) {
@@ -12835,6 +12795,56 @@ export function createWorkflowBoardService(opts = {}) {
     return { ok: true, imported, skipped, count: imported.length };
   }
 
+  /**
+   * Resolve a declared reference under the stored card's execution role and project.
+   * Markdown supplies the reference only. It never supplies the access scope.
+   */
+  async function resolveWorkflowMarkdown(args = {}, context = {}) {
+    let principal = resolvePrincipal(context);
+    if (principal.kind !== 'human') throw new Error('An owner session is required to inspect sections.');
+    let card = getCard(normalizeCardId(args));
+    let artifact = workflowMarkdownArtifact(card.body ?? '');
+    let reference = textOrNull(args.reference);
+    if (!reference) return { ok: true, artifact, sections: [], issues: [] };
+    if (!artifact.references.includes(reference)) {
+      return { ok: false, error: 'reference_not_declared' };
+    }
+    let board = stateGraph.get(`workflowBoards/${card.boardId}`);
+    let project = card.projectId && stateGraph.get(`projects/${card.projectId}`);
+    if (!board || !card.projectId || project?.id !== card.projectId) {
+      return { ok: false, error: 'card_role_or_project_missing' };
+    }
+    let target = executionTargetColumnId(board, stageColumnId(board, card));
+    let automation = target && columnAutomation(board, target);
+    let role = card.metadata?.roleChoice?.execute?.agent ?? card.assignedAgent;
+    if (!role || !automation || !stageAgentCandidates(automation).includes(role)
+      || chooseStageRole(automation, card).refused) {
+      return { ok: false, error: 'card_role_or_project_missing' };
+    }
+    let workspace = pluginServices.get('googleWorkspace');
+    let memory = cloudTeamMemory();
+    if (!memory || !workspace?.routeAccess) return { ok: false, error: 'team_memory_unavailable' };
+    // The board and registered project establish the route. Markdown contributes no file grants.
+    let route = {
+      ...resolveTaskScope({
+        config: readConfig(),
+        role,
+        stage: 'execute',
+        projectId: card.projectId,
+        readOnly: true,
+      }),
+      verified: true,
+    };
+    let result = await memory.open().resolveSections([reference], {
+      authorize: async document => {
+        let access = await workspace.routeAccess(route, [document]);
+        return access.docsRead === true
+          && access.documents?.some(item => item.id === document.id && item.read === true) === true;
+      },
+    });
+    return { ok: true, ...result };
+  }
+
   async function exportWorkflowWorkItem(args = {}, context = {}) {
     let principal = resolvePrincipal(context);
     let cardId = normalizeCardId(args);
@@ -12862,34 +12872,17 @@ export function createWorkflowBoardService(opts = {}) {
       throw new Error('Workflow markdown export path must stay inside team-memory workspace.');
     }
     let frontmatter = {
+      schema: WORKFLOW_MARKDOWN_SCHEMA,
       id: card.id,
       title: card.title,
       project_id: card.projectId,
       domain: card.domain,
       kind: card.kind,
       priority: card.priority,
-      owner: card.owner,
-      assigned_agent: card.assignedAgent,
-      resource_group: card.resourceGroup,
-      approval_mode: card.approvalMode,
-      acceptance_criteria: card.acceptanceCriteria,
-      context: card.context,
-      routing_hints: card.routingHints,
-      entity_refs: {
-        goal_id: card.entityRefs.goalId,
-        chat_id: card.entityRefs.chatId,
-        task_ids: card.entityRefs.taskIds,
-      },
-      workflow: {
-        board_id: card.boardId,
-        column_snapshot: card.columnId,
-        card_version: card.version,
-        runtime_source: 'state_graph',
-        exported_at: new Date(now()).toISOString(),
-      },
+      task_number: card.metadata?.tracker?.taskNumber,
     };
     await fs.mkdir(path.dirname(absPath), { recursive: true });
-    await fs.writeFile(absPath, buildMarkdown(frontmatter, card.body || ''), 'utf8');
+    await fs.writeFile(absPath, buildWorkflowMarkdown(frontmatter, card.body || ''), 'utf8');
     let relPath = safeRelativePath(absPath, root);
     // Re-read fresh: the two awaits above (mkdir, writeFile) yield the event loop long enough for a
     // concurrent card write (a human edit, a reconcile tick) to land. Deriving the commit from the
@@ -13089,6 +13082,7 @@ export function createWorkflowBoardService(opts = {}) {
     parseRunEscalation,
     importWorkflowWorkItems,
     exportWorkflowWorkItem,
+    resolveWorkflowMarkdown,
     getWorkflowRecoveryState,
     listWorkflowEvents,
     reconcileTick,
