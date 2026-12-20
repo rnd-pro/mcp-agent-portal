@@ -186,6 +186,11 @@ pub fn run() {
                 start_backend(app.handle(), &settings)?;
                 Ok(settings)
             });
+            if resolved.is_err() && desktop_handover::state_arg().is_some() {
+                eprintln!("agent portal: desktop handover startup failed");
+                app.handle().exit(1);
+                return Ok(());
+            }
             app.manage(Resolved(resolved));
             app.set_menu(menu(app)?)?;
             app.on_menu_event(|app, event| match event.id().as_ref() {
