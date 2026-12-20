@@ -56,7 +56,8 @@ The app checks the handover runtime, `HARNESS_PORTAL_DIR`, `portalDir`, then the
 - `configPath`: an optional absolute path to an existing readable Portal settings file. The harness
   passes it as `PORTAL_CONFIG_PATH` on start, restart and automatic recovery. When omitted, the backend uses its usual
   `PORTAL_CONFIG_PATH` environment value or `~/.agent-portal/agent-portal.json`. An invalid explicit
-  path or invalid JSON prevents launch. See the backend log for launch errors.
+  path or invalid JSON prevents launch. On first launch with an explicit file, Portal imports project
+  identities and selection but leaves connection and CLI settings in that file.
 - `isolateCliHomes` / `HARNESS_ISOLATE_CLI_HOMES=0`: use your own CLI homes instead.
 
 The backend log is in `~/Library/Logs/com.rnd-pro.agent-portal/portal.log`.
