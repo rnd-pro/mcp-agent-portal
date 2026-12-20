@@ -227,7 +227,7 @@ export function createProjectOrchestrators({ stateGraph, now = () => Date.now(),
   };
 }
 
-const PLAN_TEXT_LIMIT = 8000;
+export const PLAN_TEXT_LIMIT = 8000;
 
 /**
  * The orchestrator's plan as kept on the card for the execute stage, bounded.
@@ -244,9 +244,11 @@ export function boundedPlanText(text) {
 /**
  * Prompt block of a project orchestrator turn.
  * @param {object} record project orchestrator record
+ * @param {object[]} routes available executor routes
+ * @param {{protocol?: string, cardId?: string, runId?: string}} stage stage request context
  * @returns {string}
  */
-export function orchestratorTurnBlock(record, routes = []) {
+export function orchestratorTurnBlock(record, routes = [], stage = {}) {
   return [
     '',
     '',
@@ -256,8 +258,11 @@ export function orchestratorTurnBlock(record, routes = []) {
     '- Either decompose into child cards with `workflow_board` action `decompose` (owners, acceptance criteria, file scopes), or answer with a plan that the execute stage carries out: the steps, the files, the checks, and the executor role it needs.',
     '- Keep discovery small: read what the plan needs; native sub-agents run on the routine model under a concurrency limit.',
     '- You name the next stage; the board moves nothing on its own. The executor reads your plan.',
-    '- Request execution with `NEXT_STAGE: execute` or a new audit with `NEXT_STAGE: audit`.',
-    '- Without a stage directive the card stays where it is. '
+    stage.protocol === 'tool'
+      ? `- Request a stage with workflow_board action=request_stage, cardId ${stage.cardId}, `
+        + `runId ${stage.runId}, stage execute or audit, and the complete plan (up to 8000 characters).`
+      : '- Request execution with `NEXT_STAGE: execute` or a new audit with `NEXT_STAGE: audit`.',
+    '- Without a stage request the card stays where it is. '
       + 'Use `WORKFLOW_RESULT: needs_follow_up` to hold it.',
     ...(routes.length ? [
       '- For a justified execute model change, use workflow_board update_item on this card with patch.metadata.modelChoice.execute = {provider, model, reasoningEffort, reason}. Pick one exact route below and give a short reason. Leave unchanged when the default is sufficient.',
@@ -274,7 +279,7 @@ export function orchestratorTurnBlock(record, routes = []) {
  */
 export function executionPlanBlock(card) {
   let plan = card?.metadata?.plan;
-  let text = boundedPlanText(plan?.text);
+  let text = plan?.structured ? plan.text : boundedPlanText(plan?.text);
   if (!text) return '';
   return [
     '',

@@ -395,6 +395,17 @@ export async function prepareDelegateTaskCall(proxyManager, toolName, args = {},
     // An effort the caller or the chat names wins over the active group's role binding.
     if (next.reasoningEffort == null && next.reasoning_effort == null) Object.assign(next.route, routeReasoningEffort(next.route));
   }
+  if (options.resolveStagePrompt) {
+    let resolvedPrompt = await options.resolveStagePrompt(next);
+    if (typeof requestedPrompt !== 'string' || !next.prompt.includes(requestedPrompt)) {
+      throw new Error('Cannot bind the stage protocol to the delegated prompt.');
+    }
+    next.prompt = next.prompt.replace(requestedPrompt, () => resolvedPrompt);
+    if (next.fallback_prompt?.includes(requestedPrompt)) {
+      next.fallback_prompt = next.fallback_prompt.replace(requestedPrompt, () => resolvedPrompt);
+    }
+    requestedPrompt = resolvedPrompt;
+  }
   // Roles, project context, permissions, task and skills from the current policy and Team Memory, at every
   // intake (src/node/team-memory/run-preparation.js).
   let { preparation, refusal: preparationRefusal } = await prepareDelegationContext(sg, next, {

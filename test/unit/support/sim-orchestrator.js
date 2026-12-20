@@ -16,6 +16,15 @@ export async function decideTurn(service, sg, taskId, nextOutcome = 'exec_ok') {
   // Interrupted and blocked turns are scripted directly. Other plans request their executor.
   if (card.columnId === 'ready' && !card.recoveryFlags.includes('needs_resume')
     && !['exec_block_human', 'exec_block_decision', 'exec_lost'].includes(nextOutcome)) {
+    if (run.stageProtocol === 'tool') {
+      let result = service.requestWorkflowStage({
+        cardId: card.id, runId: run.id, stage: 'execute', plan: 'Implement the task.',
+      }, {
+        principal: agentPrincipal({ slug: run.roleRouting.agent }), verifiedTaskId: taskId,
+      });
+      if (!result.ok) throw new Error('Stage request refused: ' + result.reason);
+      return 'Implement the task.\nWORKFLOW_RESULT: completed';
+    }
     return 'Implement the task.\nWORKFLOW_RESULT: completed\nNEXT_STAGE: execute';
   }
   // A turn re-picking an interrupted run does the work itself.

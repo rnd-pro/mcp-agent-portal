@@ -492,6 +492,7 @@ export function startWebServer(projectRoot) {
   let stopWorkspaceReconciler = () => {};
   server.listen(requestedPort, networkAccess.bindHost, () => {
     let port = server.address().port;
+    proxyManager.portalMcpUrl = `http://127.0.0.1:${port}/mcp`;
     let projectName = path.basename(projectRoot);
     Object.assign(networkAccessStatus, createNetworkAccessStatus(port, networkAccess));
     if (process.env.PORTAL_LOCAL_GATEWAY !== 'off') {
@@ -592,7 +593,7 @@ async function _refreshToolCache(proxyManager) {
  *   the in-process portal tools; child MCP servers receive args alone.
  * @returns {Promise<object>}
  */
-async function _routeToolCall(proxyManager, toolName, args, options = {}) {
+export async function _routeToolCall(proxyManager, toolName, args, options = {}) {
   if (META_TOOLS.some(t => t.name === toolName)) {
     if (options.browserOrigin && !BROWSER_META_TOOLS.has(toolName)) return browserToolBlockedResult(`tool ${toolName} is not available to the browser`);
     return _routePortalToolCall(proxyManager, toolName, args, options);

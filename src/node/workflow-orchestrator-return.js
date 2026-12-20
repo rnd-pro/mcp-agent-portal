@@ -24,11 +24,29 @@ export function orchestratorReturnCap(board) {
 /**
  * Returns to the orchestrator since the card's audit last passed: audit and release reworks plus board returns.
  * @param {object} card
+ * @param {number} cap
  * @returns {number}
  */
-export function orchestratorReturnCount(card) {
+export function orchestratorReturnCount(card, cap = 8) {
   let metadata = card?.metadata ?? {};
-  return (Number(metadata.reworkCycles) || 0) + (Number(metadata.orchestratorReturns?.count) || 0);
+  let total = (Number(metadata.reworkCycles) || 0) + (Number(metadata.orchestratorReturns?.count) || 0);
+  let credits = cap < 8 ? 0 : Number(metadata.reworkProgress?.credits) || 0;
+  return Math.max(0, total - credits);
+}
+
+/**
+ * @param {object|null} progress
+ * @param {string|null} revision independently verified artifact revision
+ * @returns {object} persisted revision history and progress credits
+ */
+export function recordReworkRevision(progress, revision) {
+  let seen = Array.isArray(progress?.seen) ? [...progress.seen] : [];
+  let credits = Number(progress?.credits) || 0;
+  if (revision && !seen.includes(revision)) {
+    if (seen.length && progress?.last) credits++;
+    seen.push(revision);
+  }
+  return { seen, credits, last: revision || null };
 }
 
 /**
@@ -74,20 +92,25 @@ export function withOrchestratorTurn(metadata, outcome, at) {
 /**
  * Prompt block of an orchestrator turn on a card that rests outside the orchestrate column.
  * @param {object} card
- * @param {{columnId: string, auditColumnId: string|null}} position
+ * @param {{columnId: string, auditColumnId: string|null, stageProtocol?: string, runId?: string}} position
  * @returns {string}
  */
-export function orchestratorPositionBlock(card, { columnId, auditColumnId }) {
+export function orchestratorPositionBlock(card, { columnId, auditColumnId, stageProtocol, runId }) {
   let outcome = card.metadata?.orchestratorTurn?.outcome;
   return [
     '',
     '',
     `Card position: the card stays in column "${columnId}". The board moves no card on an outcome; you decide and move it.`,
     `Board calls take cardId "${card.id}" and boardId "${card.boardId}".`,
-    '- start or redo execution: provide the full plan and request `NEXT_STAGE: execute`;',
+    stageProtocol === 'tool'
+      ? `- Request execution or audit with workflow_board action=request_stage, cardId ${card.id}, `
+        + `runId ${runId}, stage execute or audit, and the complete plan (up to 8000 characters).`
+      : '- start or redo execution: provide the full plan and request `NEXT_STAGE: execute`;',
     '- Before repeating execution, identify new evidence and the concrete correction or changed route. Do not repeat a stalled plan. If the same blocker persists, consult or report the blocker and wait without naming a stage.',
-    auditColumnId ? '- send it to the audit, or audit it again: request `NEXT_STAGE: audit`;' : '',
-    '- On a handoff, put `WORKFLOW_RESULT:` before the final standalone stage directive.',
+    auditColumnId && stageProtocol !== 'tool'
+      ? '- send it to the audit, or audit it again: request `NEXT_STAGE: audit`;' : '',
+    stageProtocol !== 'tool'
+      ? '- On a handoff, put `WORKFLOW_RESULT:` before the final standalone stage directive.' : '',
     '- after a passing audit, use `commit_review` and `commit_card` only when changes need committing;',
     '- after the authorized commit, immediately call `complete_card` with a reason;',
     '- `complete_card` also closes a no-commit result;',

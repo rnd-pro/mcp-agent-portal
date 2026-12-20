@@ -23,15 +23,26 @@ export const EXECUTOR_CAPABILITIES = Object.freeze([
   'read-only-guard',
 ]);
 
-// What each provider's runner supports in Agent Pool. Only Claude Code installs the run guard hook (tool
-// boundary, read-only, native sub-agent limits) and resumes with the current system prompt.
+// Claude, Codex and OpenCode install run guards in Agent Pool.
 const BUILT_IN_CAPABILITIES = {
   claude: [...EXECUTOR_CAPABILITIES],
-  codex: ['code-edit', 'shell', 'mcp-hub', 'session-resume'],
+  codex: ['code-edit', 'shell', 'mcp-hub', 'session-resume', 'run-guard', 'read-only-guard'],
   antigravity: ['code-edit', 'shell', 'session-resume'],
   opencode: ['code-edit', 'shell', 'mcp-hub', 'session-resume', 'run-guard', 'read-only-guard'],
   kimi: ['code-edit', 'shell'],
 };
+
+/**
+ * @param {object[]} routes resolved routes that may run this turn
+ * @param {boolean} authenticatedHub whether this Portal exposes its MCP endpoint
+ * @returns {'tool'|'directive'}
+ */
+export function stageProtocolForRoutes(routes, authenticatedHub) {
+  let authenticatedRunners = ['claude', 'codex', 'opencode'];
+  return authenticatedHub && routes.length > 0 && routes.every(route =>
+    !route.refused && authenticatedRunners.includes(route.provider)
+    && route.executor?.capabilities?.includes('mcp-hub')) ? 'tool' : 'directive';
+}
 
 function isObject(value) {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);

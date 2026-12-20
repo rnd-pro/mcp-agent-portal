@@ -44,6 +44,13 @@ const ACTIONS = {
     required: ['cardId', 'childItems'],
     mutates: true,
   },
+  request_stage: {
+    method: 'requestWorkflowStage',
+    description: 'Record a stage intent for the current project orchestrator turn. '
+      + 'Applied on successful settlement.',
+    required: ['cardId', 'runId', 'stage', 'plan'],
+    mutates: true,
+  },
   update_item: {
     method: 'updateWorkItem',
     description: 'Patch a workflow card/work item.',
@@ -197,6 +204,9 @@ const ACTION_ORDER = Object.keys(ACTIONS);
 
 const ACTION_EXAMPLES = {
   help: { action: 'help' },
+  request_stage: {
+    action: 'request_stage', cardId: 'card-id', runId: 'run-id', stage: 'execute', plan: 'Plan',
+  },
   get_board: { action: 'get_board', boardId: DEFAULT_WORKFLOW_BOARD_ID, projectId: 'project-id' },
   create_board: {
     action: 'create_board',
@@ -499,6 +509,9 @@ export const WORKFLOW_BOARD_TOOLS = [
         view: { type: 'string', enum: ['status', 'queue'], description: 'Projection view for get_board/queue. Use status for compact monitoring, queue for scheduler depth.' },
         includeResolved: { type: 'boolean', description: 'Include resolved recovery records for recovery.' },
         cardId: { type: 'string', description: 'Workflow card/work-item ID.' },
+        runId: { type: 'string', description: 'Current orchestrator run for request_stage.' },
+        stage: { type: 'string', enum: ['execute', 'audit'], description: 'Requested stage.' },
+        plan: { type: 'string', description: 'Complete stage plan, at most 8000 characters.' },
         parentCardId: { type: 'string', description: 'Parent workflow card ID for child cards.' },
         title: { type: 'string', description: 'Work-item title for create_item.' },
         body: { type: 'string', description: 'Optional work-item body for create_item, reply text for action=reply, or the owner answer for action=answer_owner.' },
@@ -716,6 +729,13 @@ function validateActionArgs(action, args = {}) {
     };
   }
 
+  if (action === 'request_stage') {
+    let allowed = new Set(['action', 'cardId', 'runId', 'stage', 'plan']);
+    let rejected = Object.keys(args).filter(key => !allowed.has(key));
+    if (rejected.length || !['execute', 'audit'].includes(args.stage)) {
+      return { ok: false, message: 'request_stage accepts only cardId, runId, stage and plan.' };
+    }
+  }
   if (action === 'complete_card') {
     let allowed = new Set(['action', 'boardId', 'cardId', 'reason']);
     let rejected = Object.keys(args).filter(key => !allowed.has(key) && args[key] !== undefined);
@@ -822,6 +842,9 @@ function serviceArgsForAction(action, args = {}) {
     limit: args.limit,
   });
 
+  if (action === 'request_stage') {
+    return { cardId: args.cardId, runId: args.runId, stage: args.stage, plan: args.plan };
+  }
   if (action === 'list_boards') {
     return cleanUndefined({
       projectId: args.projectId,

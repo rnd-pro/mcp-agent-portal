@@ -13,9 +13,15 @@ Implemented in `src/node/workflow-worktree.js`; wired into the board by
 Starting a turn updates its lifecycle and keeps its current column. A task
 eligible for shortened planning can use the original task as the plan.
 
-- End the plan with a standalone `NEXT_STAGE: execute` or `NEXT_STAGE: audit`
-  to request that stage. A quoted example or an instruction followed by prose
-  does not start work. An unresolved turn or repeated plan waits for new input.
+- For a tool-protocol run, call `workflow_board` with `action: "request_stage"`,
+  the current `cardId` and `runId`, `stage: "execute"` or `"audit"`, and the
+  complete `plan` (up to 8000 characters). The call records an intent.
+  The board rechecks authority and gates at successful settlement before
+  applying the handoff once. A denied call cannot be replaced by a text directive.
+- For a directive-protocol run, end the plan with a standalone
+  `NEXT_STAGE: execute` or `NEXT_STAGE: audit`. A quoted example or an instruction
+  followed by prose does not start work. An unresolved turn or repeated plan
+  waits for new input.
 - A board may close a parent at the explicit decomposition command. An older
   set of children cannot close a reopened parent.
 
@@ -27,6 +33,11 @@ eligible for shortened planning can use the original task as the plan.
   stale and returns the card to the orchestrator.
 - The `/commit` gate checks only the manifest, message and forbidden files. The
   auditor judges tests, documentation and JSDoc.
+
+The board selects and records one stage protocol per run. Tool mode requires an
+authenticated Portal MCP route and support for `mcp-hub` on every possible
+executor route. Runs without that capability use the directive protocol.
+Failure, interruption or a stale request leaves the card in place.
 
 ## One worktree + branch per card
 

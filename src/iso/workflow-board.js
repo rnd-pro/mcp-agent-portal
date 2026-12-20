@@ -1996,6 +1996,9 @@ export function normalizeWorkflowRunInput(input = {}, opts = {}) {
     sessionContinuity: input.sessionContinuity && typeof input.sessionContinuity === 'object' ? { ...input.sessionContinuity } : null,
     // Fingerprints of the guidance dispatched to this executor session, or null for older runs.
     guidanceFingerprints: normalizeGuidanceFingerprints(input.guidanceFingerprints),
+    stageProtocol: ['tool', 'directive'].includes(input.stageProtocol) ? input.stageProtocol : null,
+    stageScopeRevision: textOrNull(input.stageScopeRevision),
+    stageIntent: input.stageIntent && typeof input.stageIntent === 'object' ? { ...input.stageIntent } : null,
     // The models the run used against its route (Agent Pool's observed-model check): requested and
     // actual models, deviations, unauthorized models and the action taken; null before it reports.
     routeCheck: normalizeRunRouteCheck(input.routeCheck),

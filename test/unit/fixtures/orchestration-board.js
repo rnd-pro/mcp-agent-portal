@@ -7,7 +7,8 @@ import path from 'node:path';
 
 import { StateGraph } from '../../../src/node/state-graph.js';
 import { createWorkflowBoardService } from '../../../src/node/workflow-board-service.js';
-import { humanPrincipal } from '../../../src/node/server/principal.js';
+import { agentPrincipal, humanPrincipal } from '../../../src/node/server/principal.js';
+import { nextStageRequest } from '../../../src/node/workflow-run-markers.js';
 
 /**
  * @param {object} [options]
@@ -17,6 +18,7 @@ export function makePool({ firstTask = 0 } = {}) {
   let pool = {
     calls: [],
     proxy: {
+      portalMcpUrl: 'http://127.0.0.1:1234/mcp',
       requestFromChild: async (server, _method, payload) => {
         if (server !== 'agent-pool') return { content: [{ type: 'text', text: JSON.stringify({ ok: true, files: [] }) }] };
         if (payload?.name !== 'delegate_task') return { content: [{ type: 'text', text: 'ok' }] };
@@ -97,8 +99,21 @@ export function createBoardHarness(options = {}) {
     return Object.values(sg.get('workflowRuns') || {}).filter(run => run.cardId === cardId).at(-1) ?? null;
   }
 
+  function requestFixtureStage(run, text, status = 'completed') {
+    let stage = nextStageRequest(text);
+    if (!stage || run.stageProtocol !== 'tool' || status !== 'completed') return;
+    let plan = text.replace(/\n?NEXT_STAGE: (execute|audit)\s*$/i, '')
+      .replace(/^WORKFLOW_RESULT:.*$/gm, '').trim();
+    let result = service.requestWorkflowStage({ cardId: run.cardId, runId: run.id, stage, plan }, {
+      principal: agentPrincipal({ slug: run.roleRouting.agent }),
+      verifiedTaskId: run.taskIds[0],
+    });
+    if (!result.ok) throw new Error('Fixture stage request refused: ' + result.reason);
+  }
+
   async function finish(cardId, text, status = 'completed') {
     let run = runOf(cardId);
+    requestFixtureStage(run, text, status);
     let runtimeTasks = new Map(run.taskIds.map(taskId => [taskId, {
       id: taskId,
       status,
@@ -128,6 +143,7 @@ export function createBoardHarness(options = {}) {
     readyCard,
     runOf,
     finish,
+    requestFixtureStage,
     close,
     remove,
   };
