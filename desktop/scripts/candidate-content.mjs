@@ -53,24 +53,31 @@ export function encodedRustFlags(paths) {
 
 /**
  * @param {Map<string, string>} paths
+ * @param {string} [bundle]
  * @returns {(file: string) => Promise<void>}
  */
-export function contentCheck(paths) {
+export function contentCheck(paths, bundle) {
   // Hosted runners share a home. Keep checking the specific checkout, tool and target paths.
-  let privateDirs = [];
+  let variants = new Map();
   for (let [dir, alias] of paths) {
     if (['/tmp', '/private/tmp'].includes(dir)) continue;
     if (alias === '/builder' && path.basename(dir) === 'runner') continue;
-    privateDirs.push(alias === '/builder' ? dir + path.sep : dir);
+    let prefix = alias === '/builder' ? dir + path.sep : dir;
+    for (let value of [prefix, encodeURI(prefix), prefix.normalize('NFD')]) {
+      variants.set(value, alias.slice(1));
+    }
   }
-  let variants = new Set(privateDirs.flatMap(dir => [dir, encodeURI(dir), dir.normalize('NFD')]));
-  let needles = [...variants].map(value => Buffer.from(value));
-  let overlap = Math.max(1, ...needles.map(value => value.length)) - 1;
+  let needles = [...variants].reverse().map(([value, kind]) => ({ bytes: Buffer.from(value), kind }));
+  let overlap = Math.max(1, ...needles.map(needle => needle.bytes.length)) - 1;
   return async file => {
     let tail = Buffer.alloc(0);
     for await (let chunk of fs.createReadStream(file)) {
       let bytes = Buffer.concat([tail, chunk]);
-      if (needles.some(value => bytes.includes(value))) throw new Error('Builder path in desktop candidate.');
+      let match = needles.find(needle => bytes.includes(needle.bytes));
+      if (match) {
+        let name = bundle && file.startsWith(bundle + path.sep) ? path.relative(bundle, file) : path.basename(file);
+        throw new Error(`Builder path in desktop candidate (${match.kind}): ${JSON.stringify(name)}`);
+      }
       tail = bytes.subarray(Math.max(0, bytes.length - overlap));
     }
   };

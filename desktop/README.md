@@ -45,7 +45,7 @@ npm run build      # src-tauri/target/release/bundle/macos/Agent Portal.app and 
 
 `npm run build` first runs `scripts/stage-portal.mjs` (also `npm run stage`): it copies the backend, the web build, the production `node_modules`, the `packages/` it runs and the Node.js binary that runs the script (or `--node <path>`) into `src-tauri/runtime/`, which is git-ignored and bundled as the app's resources (`src-tauri/tauri.bundle.conf.json`). The bundle is for the build machine's architecture and carries that Node.js version. `npm run dev` and `cargo test` do not need the staged runtime.
 
-The app runs the portal it carries, or the checkout it was built from when it carries none. To use another checkout, Node.js, project folder or a fixed port, set them in `~/Library/Application Support/com.rnd-pro.agent-portal/harness.json` or in the environment:
+The app checks the handover runtime, `HARNESS_PORTAL_DIR`, `portalDir`, then the bundled runtime, in that order. Only debug builds fall back to the build checkout. Release builds require a bundled or explicitly configured runtime. To use another checkout, Node.js, project folder or a fixed port, set them in `~/Library/Application Support/com.rnd-pro.agent-portal/harness.json` or in the environment:
 
 - `portalDir` / `HARNESS_PORTAL_DIR`: an Agent Portal checkout to run instead.
 - `projectRoot` / `HARNESS_PROJECT_ROOT`: the folder the backend starts in and its MCP servers index (default: `~/Projects`, or home when that folder does not exist).

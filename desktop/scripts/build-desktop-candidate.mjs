@@ -176,12 +176,14 @@ async function main() {
     env.CARGO_TARGET_DIR = cargoTarget;
     let paths = builderPaths(root, cargoTarget);
     env.CARGO_ENCODED_RUSTFLAGS = encodedRustFlags(paths);
-    let check = contentCheck(paths);
+    delete env.RUSTFLAGS;
+    env.PORTAL_EXPECTED_RUSTFLAGS = env.CARGO_ENCODED_RUSTFLAGS;
     run(path.join(desktop, 'node_modules', '.bin', 'tauri'), [
       'build', '--config', config, '--target', target, '--bundles', 'app', '--', '--locked', '--offline',
     ], desktop);
     cleanSource(commit);
     let app = path.join(cargoTarget, target, 'release', 'bundle', 'macos', 'Agent Portal.app');
+    let check = contentCheck(paths, app);
     let runtime = path.join(app, 'Contents', 'Resources', 'runtime');
     await checkTree(app, async file => {
       if (!file.startsWith(runtime + path.sep)) return check(file);

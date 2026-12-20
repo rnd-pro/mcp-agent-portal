@@ -74,15 +74,18 @@ impl Settings {
 
         let bundled_portal =
             runtime::bundled(app, "agent-portal").filter(|dir| dir.join("index.js").is_file());
-        // A development build runs the Agent Portal checkout it was built from.
         let portal_dir = handover
             .as_ref()
             .and_then(|_| desktop_handover::app_path())
             .map(|app| app.join("Contents/Resources/runtime/agent-portal"))
             .or_else(|| env_path("HARNESS_PORTAL_DIR"))
             .or(file.portal_dir)
-            .or(bundled_portal)
-            .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."));
+            .or(bundled_portal);
+        // rustc path remapping does not rewrite env! string literals.
+        #[cfg(portal_dev_checkout)]
+        let portal_dir =
+            portal_dir.or_else(|| Some(Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")));
+        let portal_dir = portal_dir.ok_or("Agent Portal runtime missing: set HARNESS_PORTAL_DIR")?;
         let portal_dir = portal_dir.canonicalize().unwrap_or(portal_dir);
         if !portal_dir.join("index.js").is_file() {
             return Err(format!(
