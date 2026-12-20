@@ -116,3 +116,57 @@ After checking native isolation, replace the final line of the `env` command wit
 ## Tests
 
 The supervisor is tested in symbiote-ui (`cargo test` in `crates/symbiote-desktop`); the backend side of the contract in `test/unit/desktop-service.test.js`.
+
+## macOS desktop candidates
+
+Use a clean, dedicated checkout of the full commit that has been independently reviewed.
+The four submodules must be initialized at the revisions recorded by that commit. The
+builder uses the selected native Node binary and Rust toolchain, the macOS SDK, and
+populated offline npm and Cargo caches. Install the Rust target for the selected
+architecture. The build changes the checkout's ignored dependency and build directories.
+
+Run the builder with the selected Node binary. Supply the reviewed commit separately,
+the exact Node version and SHA256, and the complete output of rustc --version.
+The output directory must be new and outside the checkout. The notes file contains
+the release notes for the candidate.
+
+```sh
+node desktop/scripts/build-desktop-candidate.mjs \
+  --commit <full-commit> --reviewed-commit <full-commit> \
+  --version <portal-version> --arch <arm64-or-x64> \
+  --node-version <node-version> --node-sha256 <sha256> \
+  --rust-version '<rustc-version-output>' --schema-min <number> --schema-max <number> \
+  --notes /absolute/path/notes.txt --output /absolute/path/new-candidate
+```
+
+The schema maximum must equal the build's written schema. The bundle carries the
+source identity in release.json. The signed manifest also records installed package
+versions and paths, submodule revisions and lockfile hashes, Node hash, and ZIP size
+and hash. The builder uses a fresh temporary Cargo target directory and removes it
+after preparing the candidate. The root install links the two local Symbiote
+submodules. Their tracked source and lockfiles are staged directly, while Agent Pool
+and Project Graph receive separate offline npm installs. The Symbiote submodules
+must have no local node_modules directories that could shadow the pinned source.
+Apple distribution signing remains a separate Tauri build configuration.
+
+On the offline signing host, review the manifest and payload before signing with
+the protected Ed25519 key. Keep that key outside the candidate and client.
+
+```sh
+node desktop/scripts/sign-desktop-candidate.mjs \
+  --directory /absolute/path/new-candidate --key /absolute/offline/key.pem
+```
+
+The signer writes candidate.sig and SHA256SUMS. The detached signature covers
+the exact UTF-8 bytes of candidate.json. Checksums alone do not authorize a release.
+
+Provision the corresponding public key as
+`<stateDir>/runtime-continuity/desktop-updates/trusted-public-key.pem`, outside
+the app and candidate. It must be owned by the installation user and must not be
+group- or world-writable. Keep its parent directories protected from other users.
+Stage from the signed local directory or an HTTPS directory containing
+candidate.json, candidate.sig, and candidate.zip. HTTPS redirects and embedded
+credentials are refused. Staging authenticates and extracts the bundle without
+installing it. Runtime Control rechecks the archive and extracted tree before an
+explicitly authorized handover. Preserve the local directory for manual staging
+if the download is unavailable.
