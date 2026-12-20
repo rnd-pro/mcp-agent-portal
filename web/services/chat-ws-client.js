@@ -1,5 +1,12 @@
-import { ICONS } from '../common/icons.js';
 import { emit as dashEmit } from '../dashboard-state.js';
+import { portalCycle, runCommand } from './portal-client.js';
+import { trackChatRun } from './chat-run.js';
+
+/** @typedef {'idle' | 'connecting' | 'open' | 'closed'} ChatSocketStatus `idle` before the first send or resume */
+/** @typedef {'run' | 'connection' | 'timeout'} RunEndReason Server-reported failure, lost socket, or no answer in time */
+
+/** @param {RunEndReason} reason */
+let runEndError = (reason) => Object.assign(new Error(''), { reason });
 
 /**
  * Server-authoritative chat WS client.
@@ -23,13 +30,15 @@ export class ChatWsClient {
     this.opts = opts;
     /*
       opts:
+      isOpenChat: (chatId) => boolean  (view callbacks run only for the chat the panel shows)
       getMessages: () => Array
       setMessages: (Array) => void
       onSessionId: (id) => void
       onBackgroundToggle: (isActive) => void
       onMetaHtml: (html) => void
       onDone: () => void
-      onError: (errText) => void
+      onError: (errText, { reason, taskId, chatId }) => void  (errText is the server's text, '' when it sent none)
+      onStatus: (status: ChatSocketStatus) => void
       onMeta: ({ phase, messageCount, lastToolName, thinkingStatus }) => void
       onProjectTransaction: ({ chatId, projectId, transaction }) => void
       pullMessages: (chatId, { final }) => Promise<void>
@@ -37,10 +46,64 @@ export class ChatWsClient {
       buildSessionMetaHtml: (text) => string
     */
     this._chatWs = null;
-    /** @type {number|null} Periodic pull timer for messages during streaming */
-    this._pullTimer = null;
+    /** @type {ChatSocketStatus} */
+    this._status = 'idle';
+    /** @type {Map<string, ReturnType<typeof setInterval>>} Periodic pull timers per streaming chat */
+    this._pullTimers = new Map();
+    /** @type {Map<string, () => string>} Chats with a live listener, with the task id it follows */
+    this._followedChats = new Map();
     /** @type {number} Last known messageCount from server */
     this._lastMessageCount = 0;
+    this._chatCounts = new Map();
+    /** @type {Set<() => void>} Ends a live listener of send or resume without a view update */
+    this._liveListenerReleases = new Set();
+  }
+
+  /**
+   * Releases every live listener, pull timer and the socket without view updates, for a destroyed panel.
+   * Runs go on in the server; the next send or resume opens a new socket.
+   */
+  dispose() {
+    for (let release of [...this._liveListenerReleases]) release();
+    for (let chatId of [...this._pullTimers.keys()]) this._stopPull(chatId);
+    let ws = this._chatWs;
+    this._chatWs = null;
+    this._status = 'idle';
+    if (!ws) return;
+    ws.onopen = null;
+    ws.onclose = null;
+    try { ws.close(); } catch { /* already closed */ }
+  }
+
+  /** @returns {ChatSocketStatus} */
+  get status() {
+    return this._status;
+  }
+
+  /** @param {ChatSocketStatus} status */
+  _setStatus(status) {
+    if (this._status === status) return;
+    this._status = status;
+    this.opts.onStatus?.(status);
+  }
+
+  /**
+   * View callbacks (status, sending state, messages) belong to the chat the panel shows.
+   * @param {string} chatId
+   * @returns {boolean}
+   */
+  _isOpenChat(chatId) {
+    return this.opts.isOpenChat ? this.opts.isOpenChat(chatId) : true;
+  }
+
+  /**
+   * Calls a view callback only while its chat is open.
+   * @param {string} chatId
+   * @param {string} name Option name, for example 'onMeta'
+   * @param {...any} args
+   */
+  _notifyView(chatId, name, ...args) {
+    if (this._isOpenChat(chatId)) this.opts[name]?.(...args);
   }
 
   _ensureChatWs() {
@@ -50,10 +113,19 @@ export class ChatWsClient {
     }
 
     let base = new URL('.', location.href).href.replace(/^http/, 'ws');
-    this._chatWs = new WebSocket(`${base}ws/chat`);
-    this._chatWs.onclose = () => { this._chatWs = null; };
-    this._chatWs.onerror = () => {};
-    return this._chatWs;
+    let ws = new WebSocket(`${base}ws/chat`);
+    this._chatWs = ws;
+    this._setStatus('connecting');
+    ws.onopen = () => {
+      if (this._chatWs === ws) this._setStatus('open');
+    };
+    ws.onclose = () => {
+      if (this._chatWs !== ws) return;
+      this._chatWs = null;
+      this._setStatus('closed');
+    };
+    ws.onerror = () => {};
+    return ws;
   }
 
   /**
@@ -63,7 +135,8 @@ export class ChatWsClient {
   async _pullMessages(chatId, detail = {}) {
     try {
       if (this.opts.pullMessages) {
-        await this.opts.pullMessages(chatId, detail);
+        let changed = await this.opts.pullMessages(chatId, detail);
+        if (changed === false) return;
         dashEmit("chat-live-updated", {
           id: chatId,
           chatId,
@@ -80,7 +153,7 @@ export class ChatWsClient {
       });
       if (!res.ok) return;
       let chat = await res.json();
-      if (chat && chat.messages) {
+      if (chat?.messages && this._isOpenChat(chatId)) {
         let messages = this.opts.onPulledChat
           ? await this.opts.onPulledChat(chat, detail)
           : chat.messages;
@@ -96,28 +169,75 @@ export class ChatWsClient {
           this.opts.onSessionId(chat.sessionId);
         }
       }
-    } catch (e) {
-      // Non-critical: pull failure doesn't break the flow
-    }
+    } catch { /* A failed pull keeps the shown messages; the next pull retries */ }
+  }
+
+  /** @param {string} chatId Pulls its messages periodically while it streams */
+  _startPull(chatId) {
+    this._stopPull(chatId);
+    this._pullTimers.set(chatId, setInterval(() => this._pullMessages(chatId), 30000));
+  }
+
+  /** @param {string} chatId */
+  _stopPull(chatId) {
+    clearInterval(this._pullTimers.get(chatId));
+    this._pullTimers.delete(chatId);
+    this._chatCounts.delete(chatId);
   }
 
   /**
-   * Start periodic message pulling during streaming.
+   * A lightweight status update (no message content): live-update event for other views, live status for the chat.
    * @param {string} chatId
+   * @param {{ phase?: string, messageCount?: number, lastToolName?: string, thinkingStatus?: string, taskId?: string }} params
+   * @param {string} taskId
    */
-  _startPull(chatId) {
-    this._stopPull();
-    this._pullTimer = setInterval(() => this._pullMessages(chatId), 2000);
+  _applyMeta(chatId, params, taskId) {
+    let { phase, messageCount, lastToolName, thinkingStatus } = params;
+    if (this._chatCounts.get(chatId) !== messageCount && this._pullTimers.has(chatId) && this._isOpenChat(chatId)) {
+      this._pullMessages(chatId);
+    }
+    this._chatCounts.set(chatId, messageCount);
+    this._lastMessageCount = messageCount;
+    dashEmit("chat-live-updated", {
+      id: chatId,
+      chatId,
+      taskId: taskId || params.taskId || null,
+      phase,
+      messageCount,
+      lastToolName,
+      source: "meta",
+    });
+    this._notifyView(chatId, 'onMeta', { phase, messageCount, lastToolName, thinkingStatus });
   }
 
-  _stopPull() {
-    if (this._pullTimer) {
-      clearInterval(this._pullTimer);
-      this._pullTimer = null;
-    }
+  /**
+   * Ends the view's streaming state of a chat (background mark and live status).
+   * @param {string} chatId
+   */
+  _endView(chatId) {
+    this._notifyView(chatId, 'onBackgroundToggle', false);
+    this._notifyView(chatId, 'onMeta', null);
+  }
+
+  /**
+   * Marks a chat as followed by a live listener until the returned release runs.
+   * @param {string} chatId
+   * @param {() => string} taskId Task id the listener follows, '' while unknown
+   * @returns {() => void}
+   */
+  _follow(chatId, taskId) {
+    this._followedChats.set(chatId, taskId);
+    return () => {
+      if (this._followedChats.get(chatId) === taskId) this._followedChats.delete(chatId);
+    };
   }
 
   send(chatId, prompt, chatParams, sessionId, options = {}) {
+    if (portalCycle) {
+      return trackChatRun(this, chatId, {
+        prompt, params: chatParams, taskId: options.taskId, restart: options.method === 'chat.restart',
+      });
+    }
     return new Promise((resolve, reject) => {
       let ws = this._ensureChatWs();
       let startTime = Date.now();
@@ -127,8 +247,19 @@ export class ChatWsClient {
       let openErrorHandler = null;
       let onMessage = null;
       let onClose = null;
+      let release = this._follow(chatId, () => activeTaskId);
+      let isFinished = false;
+      let abandon = () => {
+        if (isFinished) return;
+        isFinished = true;
+        cleanup();
+        resolve('');
+      };
+      this._liveListenerReleases.add(abandon);
       let cleanup = () => {
-        this._stopPull();
+        this._liveListenerReleases.delete(abandon);
+        this._stopPull(chatId);
+        release();
         if (timeout) {
           clearTimeout(timeout);
           timeout = null;
@@ -137,11 +268,7 @@ export class ChatWsClient {
         if (onClose) ws.removeEventListener('close', onClose);
         if (openErrorHandler) ws.removeEventListener('error', openErrorHandler);
       };
-      
-      // Show initial thinking indicator via onMeta
-      if (this.opts.onMeta) {
-        this.opts.onMeta({ phase: 'thinking', messageCount: 0, lastToolName: null, thinkingStatus: '' });
-      }
+      this._notifyView(chatId, 'onMeta', { phase: 'thinking', messageCount: 0, lastToolName: null, thinkingStatus: '' });
 
       let sendMsg = () => {
         let params = { ...chatParams, chatId, prompt };
@@ -151,23 +278,14 @@ export class ChatWsClient {
         ws.send(JSON.stringify({ method: options.method || 'chat.send', params }));
       };
 
-      let isFinished = false;
-
+      // The socket closed before the run ended: the view ends the stop mode and says the connection was lost.
       onClose = () => {
         if (isFinished) return;
         isFinished = true;
         cleanup();
-        
-        this.opts.onBackgroundToggle(false);
-        if (this.opts.onMeta) this.opts.onMeta(null);
-
-        // Fetch final state from server
-        this._pullMessages(chatId, { final: true }).then(() => {
-          let msgs = [...this.opts.getMessages()];
-          msgs.push({ role: 'system', text: `${ICONS.WAIT} Process crashed or connection closed unexpectedly.` });
-          this.opts.setMessages(msgs);
-        });
-        
+        this._endView(chatId);
+        this._notifyView(chatId, 'onError', '', { chatId, taskId: activeTaskId, reason: 'connection' });
+        this._pullMessages(chatId, { final: true });
         resolve('');
       };
       ws.addEventListener('close', onClose);
@@ -185,41 +303,25 @@ export class ChatWsClient {
             case 'chat.delegated': {
               // Server created the task — start periodic pulling for messages
               activeTaskId = msg.params?.taskId || activeTaskId;
-              this.opts.onTaskStarted?.(msg.params || {});
+              this._notifyView(chatId, 'onTaskStarted', msg.params || {});
               this._startPull(chatId);
               break;
             }
 
             case 'chat.meta': {
-              // Lightweight status update — no message content
-              let { phase, messageCount, lastToolName, thinkingStatus } = msg.params;
-              this._lastMessageCount = messageCount;
-              dashEmit("chat-live-updated", {
-                id: chatId,
-                chatId,
-                taskId: eventTaskId || activeTaskId || msg.params?.taskId || null,
-                phase,
-                messageCount,
-                lastToolName,
-                source: "meta",
-              });
-              if (this.opts.onMeta) {
-                this.opts.onMeta({ phase, messageCount, lastToolName, thinkingStatus });
-              }
+              this._applyMeta(chatId, msg.params, eventTaskId || activeTaskId);
               break;
             }
 
             case 'chat.projectTransaction': {
-              this.opts.onProjectTransaction?.(msg.params);
+              this._notifyView(chatId, 'onProjectTransaction', msg.params);
               break;
             }
 
             case 'chat.done': {
               isFinished = true;
               cleanup();
-              
-              this.opts.onBackgroundToggle(false);
-              if (this.opts.onMeta) this.opts.onMeta(null);
+              this._endView(chatId);
 
               // Fetch final messages from server — single source of truth
               setTimeout(() => {
@@ -228,7 +330,7 @@ export class ChatWsClient {
                 }).catch(() => {
                   dashEmit("chats-updated");
                 }).finally(() => {
-                  if (this.opts.onDone) this.opts.onDone(msg.params || {});
+                  this._notifyView(chatId, 'onDone', msg.params || {});
                   resolve('');
                 });
               }, 500);
@@ -239,27 +341,25 @@ export class ChatWsClient {
             case 'chat.error': {
               isFinished = true;
               cleanup();
-              
-              this.opts.onBackgroundToggle(false);
-              if (this.opts.onMeta) this.opts.onMeta(null);
+              this._endView(chatId);
 
               // Fetch current state from server
               this._pullMessages(chatId).then(() => {
                 dashEmit("chats-updated");
-                if (this.opts.onDone) this.opts.onDone(msg.params || {});
+                this._notifyView(chatId, 'onDone', msg.params || {});
               }).catch(() => {
-                if (this.opts.onDone) this.opts.onDone(msg.params || {});
+                this._notifyView(chatId, 'onDone', msg.params || {});
               });
 
-              let errText = msg.params?.text || msg.params?.error || 'Unknown error';
-              this.opts.onError?.(errText, msg.params || {});
+              let errText = msg.params?.text || msg.params?.error || '';
+              this._notifyView(chatId, 'onError', errText, { ...msg.params, reason: 'run' });
               resolve(errText);
               break;
             }
 
           case 'chat.resumed': {
             // Resume confirmed — start pulling
-            this.opts.onTaskStarted?.(msg.params || {});
+            this._notifyView(chatId, 'onTaskStarted', msg.params || {});
             this._startPull(chatId);
               break;
             }
@@ -273,8 +373,8 @@ export class ChatWsClient {
         if (isFinished) return;
         isFinished = true;
         cleanup();
-        this.opts.onBackgroundToggle(false);
-        if (this.opts.onMeta) this.opts.onMeta(null);
+        this._endView(chatId);
+        this._notifyView(chatId, 'onError', '', { chatId, taskId: activeTaskId, reason: 'timeout' });
         resolve('');
       }, 600_000);
 
@@ -285,7 +385,7 @@ export class ChatWsClient {
         openErrorHandler = () => {
           isFinished = true;
           cleanup();
-          reject(new Error('WebSocket connection failed'));
+          reject(runEndError('connection'));
         };
         ws.addEventListener('error', openErrorHandler, { once: true });
       }
@@ -301,29 +401,35 @@ export class ChatWsClient {
   }
 
   stop(chatId, taskId) {
-    let ws = this._ensureChatWs();
-    let sendCancel = () => {
-      ws.send(JSON.stringify({ method: 'chat.cancel', params: { chatId, taskId } }));
-    };
-    if (ws.readyState === WebSocket.OPEN) {
-      sendCancel();
-    } else {
-      ws.addEventListener('open', sendCancel, { once: true });
+    if (portalCycle) {
+      return runCommand('cancel', { chatId, taskId }).then(result => {
+        if (!result.ok) throw new Error(result.error);
+      }).catch(error => this._notifyView(chatId, 'onError', error.message, { chatId, taskId, reason: 'run' }));
     }
+    let ws = this._ensureChatWs();
+    let sendCancel = () => ws.send(JSON.stringify({ method: 'chat.cancel', params: { chatId, taskId } }));
+    if (ws.readyState === WebSocket.OPEN) sendCancel();
+    else ws.addEventListener('open', sendCancel, { once: true });
   }
 
   resume(chatId, taskId) {
-    if (this.opts.onMeta) {
-      this.opts.onMeta({ phase: 'thinking', messageCount: 0, lastToolName: null, thinkingStatus: 'Reconnecting...' });
-    }
-    this.opts.onBackgroundToggle(true);
+    this._notifyView(chatId, 'onMeta', { phase: 'thinking', messageCount: 0, lastToolName: null, thinkingStatus: 'Reconnecting...' });
+    this._notifyView(chatId, 'onBackgroundToggle', true);
+
+    // A listener of this client already follows the chat (for example A, B, A during a run): no second one.
+    let followedTaskId = this._followedChats.get(chatId)?.();
+    if (followedTaskId !== undefined && (!followedTaskId || followedTaskId === taskId)) return;
+    if (portalCycle) return trackChatRun(this, chatId, { taskId });
 
     let ws = this._ensureChatWs();
     let timeout = null;
     let onMessage = null;
     let onClose = null;
+    let release = this._follow(chatId, () => taskId);
     let cleanup = () => {
-      this._stopPull();
+      this._liveListenerReleases.delete(cleanup);
+      this._stopPull(chatId);
+      release();
       if (timeout) {
         clearTimeout(timeout);
         timeout = null;
@@ -336,18 +442,20 @@ export class ChatWsClient {
       ws.send(JSON.stringify({ method: 'chat.resume', params: { chatId, taskId } }));
     };
 
+    this._liveListenerReleases.add(cleanup);
+
+    // A closed socket ends the resume: the view leaves the stop mode and offers Retry (the task may still run).
     onClose = () => {
       cleanup();
-      this.opts.onBackgroundToggle(false);
-      if (this.opts.onMeta) this.opts.onMeta(null);
+      this._endView(chatId);
+      this._notifyView(chatId, 'onError', '', { chatId, taskId, reason: 'connection' });
     };
     ws.addEventListener('close', onClose);
 
     timeout = setTimeout(() => {
       cleanup();
-      this.opts.onBackgroundToggle(false);
-      if (this.opts.onMeta) this.opts.onMeta(null);
-      this.opts.onError?.('Task resume timed out.');
+      this._endView(chatId);
+      this._notifyView(chatId, 'onError', '', { chatId, taskId, reason: 'timeout' });
     }, 600_000);
 
     onMessage = (e) => {
@@ -360,61 +468,40 @@ export class ChatWsClient {
           case 'chat.resumed': {
             // Resume confirmed — start periodic message pulling
             this._startPull(chatId);
-            if (this.opts.onMeta) {
-              this.opts.onMeta({ phase: 'thinking', messageCount: 0, lastToolName: null, thinkingStatus: 'Reconnected' });
-            }
+            this._notifyView(chatId, 'onMeta', { phase: 'thinking', messageCount: 0, lastToolName: null, thinkingStatus: 'Reconnected' });
             break;
           }
 
           case 'chat.meta': {
-            let { phase, messageCount, lastToolName, thinkingStatus } = msg.params;
-            this._lastMessageCount = messageCount;
-            dashEmit("chat-live-updated", {
-              id: chatId,
-              chatId,
-              taskId: msg.params?.taskId || taskId || null,
-              phase,
-              messageCount,
-              lastToolName,
-              source: "meta",
-            });
-            if (this.opts.onMeta) {
-              this.opts.onMeta({ phase, messageCount, lastToolName, thinkingStatus });
-            }
+            this._applyMeta(chatId, msg.params, msg.params?.taskId || taskId);
             break;
           }
 
           case 'chat.projectTransaction': {
-            this.opts.onProjectTransaction?.(msg.params);
+            this._notifyView(chatId, 'onProjectTransaction', msg.params);
             break;
           }
 
           case 'chat.done': {
             cleanup();
-            this.opts.onBackgroundToggle(false);
-            if (this.opts.onMeta) this.opts.onMeta(null);
-
-            // Fetch final state from server
+            this._endView(chatId);
             this._pullMessages(chatId, { final: true }).then(() => {
               dashEmit("chats-updated");
             }).catch(() => {
               dashEmit("chats-updated");
             }).finally(() => {
-              this.opts.onDone(msg.params || {});
+              this._notifyView(chatId, 'onDone', msg.params || {});
             });
             break;
           }
 
           case 'chat.error': {
             cleanup();
-            this.opts.onBackgroundToggle(false);
-            if (this.opts.onMeta) this.opts.onMeta(null);
-            
-            // Fetch current state from server
+            this._endView(chatId);
             this._pullMessages(chatId);
 
-            let errText = msg.params?.text || msg.params?.error || 'Task failed';
-            this.opts.onError(errText);
+            let errText = msg.params?.text || msg.params?.error || '';
+            this._notifyView(chatId, 'onError', errText, { chatId, taskId, reason: 'run' });
             break;
           }
         }

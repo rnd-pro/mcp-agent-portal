@@ -3,8 +3,10 @@ import { mcpCall } from '../../common/mcp-call.js';
 import { tPortal } from '../../common/localization.js';
 import template from './WorkflowExplorer.tpl.js';
 import css from './WorkflowExplorer.css.js';
-import { sharedUiStyles as sharedCss } from 'symbiote-ui/ui';
-import 'symbiote-ui/ui';
+import { sharedUiStyles as sharedCss } from 'symbiote-ui/ui/helpers';
+import 'symbiote-ui/ui/control';
+import 'symbiote-ui/ui/display';
+import 'symbiote-ui/ui/list';
 import './WorkflowItem.js';
 import './WorkflowStep.js';
 
@@ -22,7 +24,7 @@ export class WorkflowExplorer extends Symbiote {
     onWorkflowSelect: (e) => {
       let workflowName = e.detail?.name
         || e.detail?.item?.name
-        || e.currentTarget?.getRootNode?.().host?.$.name;
+        || e.target?.closest?.('we-workflow-item')?.$.name;
       let workflow = this._workflows.find(w => w.name === workflowName);
       if (!workflow) return;
 
@@ -31,7 +33,8 @@ export class WorkflowExplorer extends Symbiote {
       this.showWorkflowDetails(workflow);
     },
     onStepToggle: async (e) => {
-      let stepEl = e.currentTarget.getRootNode().host;
+      let stepEl = e.currentTarget.closest('we-workflow-step');
+      if (!stepEl) return;
       let isExpanded = stepEl.$.isExpanded;
 
       this.ref.stepsList.querySelectorAll('we-workflow-step').forEach((el) => {
@@ -134,7 +137,7 @@ export class WorkflowExplorer extends Symbiote {
         md = data?.content || JSON.stringify(data, null, 2);
       }
 
-      let codeBlock = document.createElement('code-block');
+      let codeBlock = /** @type {import('../../../types/symbiote-ui-elements').CodeBlock} */ (document.createElement('code-block'));
       codeBlock.setAttribute('mode-markdown', '');
       containerElement.replaceChildren(codeBlock);
       customElements.whenDefined('code-block').then(() => {

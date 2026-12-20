@@ -54,7 +54,11 @@ describe('workflow card telemetry helpers', () => {
       ],
     };
     assert.equal(latestRun(card).id, 'r2');
-    assert.equal(latestRun({ runs: [{ id: 'a', updatedAt: '2020-01-01T00:01:00.000Z' }, { id: 'b', updatedAt: '2020-01-01T00:09:00.000Z' }] }).id, 'b');
+    let older = { id: 'a', updatedAt: '2020-01-01T00:01:00.000Z' };
+    let newer = { id: 'b', updatedAt: '2020-01-01T00:09:00.000Z' };
+    let records = [older, newer].map(run => ({ ...run, updatedAt: Date.parse(run.updatedAt) }));
+    assert.equal(latestRun({ runs: [older, newer] }).id, 'b');
+    assert.equal(latestRun({ runs: records }).id, 'b');
     assert.equal(latestRun({}), null);
   });
 
@@ -158,5 +162,25 @@ describe('workflow card telemetry helpers', () => {
     assert.equal(formatStatusLabel('running'), 'Running');
     assert.equal(formatStatusLabel(''), '');
     assert.equal(formatStatusLabel(null), '');
+  });
+
+  it('shows a paused run as suspending until its safe checkpoint, then suspended, whatever the lease says', () => {
+    let lease = { leaseExpiresAt: new Date(Date.now() + 60_000).toISOString() };
+    let paused = (suspension) => ({
+      lifecycle: 'running',
+      lease,
+      runs: [
+        { status: 'completed', updatedAt: '2020-01-01T00:00:00.000Z' },
+        { status: 'paused', updatedAt: '2020-01-01T00:05:00.000Z', suspension },
+      ],
+    });
+    let suspending = paused({ requestedAt: 1 });
+    assert.equal(effectiveStatus(suspending), 'suspending');
+    assert.equal(isCardActive(suspending), true);
+    let suspended = paused({ requestedAt: 1, reachedAt: 2, sessionId: 'session-1' });
+    assert.equal(effectiveStatus(suspended), 'suspended');
+    assert.equal(isCardActive(suspended), false);
+    assert.equal(effectiveStatus(paused(null)), 'paused');
+    assert.equal(isCardActive(paused(null)), false);
   });
 });

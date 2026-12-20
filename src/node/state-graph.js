@@ -13,10 +13,10 @@
  *
  * @module state-graph
  */
+import { portalCycleEnabled } from './ops/isolation.js';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
-import os from 'node:os';
 import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import {
@@ -28,13 +28,31 @@ import {
 } from '../iso/chat-goals.js';
 import { resolveChatCreationAgent } from '../iso/chat-orchestration.js';
 import { isProcessAlive } from './ops/process.js';
+import { portalStateDir } from './ops/portal-paths.js';
+import { readStateJson } from '../../packages/agent-pool-mcp/src/isolation/state-file.js';
+import { createLoadReconciler } from './runtime-continuity/load-reconcile.js';
+import { restoreTaskRecordPurges } from './proxy/task-record-purge.js';
+import { conversationMessageCount, lastConversationMessage, storeChatEvent } from './chat-events/chat-event.js';
+import { SessionJournal } from './chat-events/session-journal.js';
+import { checksum, sessionControl } from './chat-events/session-projection.js';
+import { prepareChatCommand } from './chat-events/session-command.js';
+import { assertNotManagedPath } from './workspace-lifecycle/exclusion.js';
+import { readScanSettings } from './workspace-lifecycle/settings.js';
 
 // ── Paths ────────────────────────────────────────────────
-const STATE_DIR = process.env.PORTAL_STATE_DIR || path.join(os.homedir(), '.agent-portal');
+const STATE_DIR = portalStateDir();
 const SNAPSHOT_PATH = process.env.PORTAL_STATE_PATH || path.join(STATE_DIR, 'agent-portal-state.json');
 const WAL_PATH = process.env.PORTAL_WAL_PATH || path.join(STATE_DIR, 'agent-portal.wal');
 const OLD_CONFIG_PATH = process.env.PORTAL_CONFIG_PATH || path.join(STATE_DIR, 'agent-portal.json');
 const CHATS_DIR = process.env.PORTAL_CHATS_DIR || path.join(STATE_DIR, 'agent-portal-chats');
+
+// The backend's load reads the Agent Pool ledger and run controls of this installation's state.
+function defaultLoadReconciler() {
+  return createLoadReconciler({
+    ledgerDir: process.env.AGENT_POOL_LEDGER_DIR || path.join(STATE_DIR, 'agent-pool-ledger'),
+    runControlsDir: path.join(STATE_DIR, 'run-controls'),
+  });
+}
 
 
 // ── Tuning ───────────────────────────────────────────────
@@ -182,6 +200,8 @@ export class StateGraph extends EventEmitter {
    * @param {string} [opts.walPath]
    * @param {string} [opts.chatsDir]
    * @param {number} [opts.chatCacheLimit]
+   * @param {(taskId: string, task: object) => {task: object, outcome: string}} [opts.reconcileRunningTask] decides at
+   *   load what a task left running became (runtime-continuity/load-reconcile.js); without it every such task is lost
    */
   constructor(opts = {}) {
     super();
@@ -189,8 +209,12 @@ export class StateGraph extends EventEmitter {
     this._walPath = opts.walPath || WAL_PATH;
     this._chatsDir = opts.chatsDir || CHATS_DIR;
     this._oldConfigPath = opts.oldConfigPath || OLD_CONFIG_PATH;
+    this._reconcileRunningTask = typeof opts.reconcileRunningTask === 'function' ? opts.reconcileRunningTask : null;
+    /** @type {Array<{taskId: string, outcome: string}>} what load decided for each task left running */
+    this._loadOutcomes = [];
     this._state = defaultState();
     this._version = 0;
+    this._notifications = [];
 
     // ── Ring Buffer for delta sync ──
     /** @type {Array<{ v: number, ts: number, source: string, ops: object[] }>} */
@@ -209,6 +233,11 @@ export class StateGraph extends EventEmitter {
     this._dirtyChats = new Set();
     this._deletedChats = new Set();
     this._chatWriteSeq = new Map();
+    this._sessionFiles = new SessionJournal(this._chatsDir, {
+      cacheLimit: this._chatCacheLimit,
+      guard: () => !this._ownershipLost && this._ownsSnapshot(),
+    });
+    this._journal = portalCycleEnabled() ? this._sessionFiles : null;
 
     // ── Snapshot compaction tracking ──
     this._commitsSinceSnapshot = 0;
@@ -290,6 +319,9 @@ export class StateGraph extends EventEmitter {
 
   // Current monotonic version.
   get version() { return this._version; }
+  // What the last load decided for each task the previous lifecycle left running.
+  get loadOutcomes() { return this._loadOutcomes; }
+  get snapshotPath() { return this._snapshotPath; }
 
   /**
    * Read value at path.
@@ -403,10 +435,17 @@ export class StateGraph extends EventEmitter {
       this._writeSnapshot();
     }
 
-    // 7. Emit for WS broadcast (synchronous — UI gets update instantly)
-    this.emit('commit', { v: this._version, ops, source });
-
-    return this._version;
+    // A projection may commit while another listener still awaits this batch.
+    // Drain in version order, including events appended during iteration.
+    this._notifications.push({ v: entry.v, ops, source });
+    if (this._notifications.length === 1) {
+      try {
+        for (let change of this._notifications) this.emit('commit', change);
+      } finally {
+        this._notifications.length = 0;
+      }
+    }
+    return entry.v;
   }
 
   /**
@@ -487,23 +526,23 @@ export class StateGraph extends EventEmitter {
     // Claim snapshot ownership up front so any older instance steps down while we read the latest
     // state, then load from that fresh snapshot+WAL — the newest writer always has the freshest base.
     this._claimOwnership();
+    this._sessionFiles.recover();
 
     let snapshotLoaded = false;
 
 
 
-    // 1. Try loading snapshot
-    if (fs.existsSync(this._snapshotPath)) {
-      try {
-        let raw = fs.readFileSync(this._snapshotPath, 'utf8');
-        let data = JSON.parse(raw);
-        this._state = this._deepMerge(defaultState(), data);
-        this._version = data._v || 0;
-        this._snapshotVersion = this._version;
-        snapshotLoaded = true;
-      } catch (err) {
-        console.error('[StateGraph] Snapshot load failed:', err.message);
-      }
+    // 1. Load the snapshot. A damaged one throws (CorruptStateError) and stays as it is: starting from the
+    //    default state would write it over at the next compaction.
+    let snapshot = readStateJson(this._snapshotPath, {
+      empty: () => null,
+      label: 'Portal state snapshot',
+    });
+    if (snapshot) {
+      this._state = this._deepMerge(defaultState(), snapshot);
+      this._version = snapshot._v || 0;
+      this._snapshotVersion = this._version;
+      snapshotLoaded = true;
     }
 
     // 2. Replay WAL entries — version-sorted, so replay is order-independent.
@@ -558,13 +597,28 @@ export class StateGraph extends EventEmitter {
     // Trim ring buffer
     while (this._ring.length > RING_BUFFER_SIZE) this._ring.shift();
 
-    // 4. Cleanup stale tasks — running tasks from a previous server lifecycle
-    //    Their processes are dead after restart. Mark as 'lost'.
+    restoreTaskRecordPurges(this);
+
+    // 4. Tasks a previous server lifecycle left running: a finished result, a live agent or a reached safe
+    //    checkpoint keeps the run (load-reconcile.js); the rest are marked 'lost'.
     let tasks = this._state.tasks || {};
     let cleaned = 0;
+    this._loadOutcomes = [];
     for (let [id, task] of Object.entries(tasks)) {
       if (task && task.status === 'running') {
-        tasks[id] = { ...task, status: 'lost', error: 'Server restarted', completedAt: Date.now() };
+        let decided = this._reconcileRunningTask?.(id, task) ?? null;
+        this._loadOutcomes.push({ taskId: id, outcome: decided?.outcome ?? 'lost' });
+        if (decided && decided.outcome !== 'lost') {
+          tasks[id] = decided.task;
+          cleaned++;
+          continue;
+        }
+        if (this._journal && (!decided || Object.values(this._state.chats ?? {}).some(chat => chat.pendingTaskId === id))) {
+          tasks[id] = { ...task, status: 'unknown-provider-down' };
+          this._loadOutcomes.at(-1).outcome = 'unknown-provider-down';
+          continue;
+        }
+        tasks[id] = decided?.task ?? { ...task, status: 'lost', error: 'Server restarted', completedAt: Date.now() };
         cleaned++;
 
         // Clear the pending task from its chat
@@ -895,6 +949,9 @@ export class StateGraph extends EventEmitter {
   _clearAllChatFiles() {
     try {
       if (!fs.existsSync(this._chatsDir)) return 0;
+      this._sessionFiles.requireWriter();
+      this._sessionFiles.cache.clear();
+      fs.rmSync(this._sessionFiles.root, { recursive: true, force: true });
       let files = fs.readdirSync(this._chatsDir).filter((f) => f.endsWith('.json'));
       for (let f of files) {
         try { fs.unlinkSync(path.join(this._chatsDir, f)); } catch { /* best effort */ }
@@ -914,11 +971,13 @@ export class StateGraph extends EventEmitter {
       let old = JSON.parse(fs.readFileSync(this._oldConfigPath, 'utf8'));
       let ops = [];
 
-      // Settings
-      if (old.mcpServers) ops.push({ op: 'set', path: 'settings/mcpServers', value: old.mcpServers });
-      if (old.globalCli) ops.push({ op: 'set', path: 'settings/globalCli', value: old.globalCli });
-      if (old.providerModels) ops.push({ op: 'set', path: 'settings/providerModels', value: old.providerModels });
-      if (old.adapters) ops.push({ op: 'set', path: 'settings/adapters', value: old.adapters });
+      // A selected desktop config stays external. Its connection and CLI settings can contain credentials.
+      let externalSettings = process.env.PORTAL_CONFIG_REQUIRED === '1';
+      if (!externalSettings) {
+        for (let key of ['mcpServers', 'globalCli', 'providerModels', 'adapters']) {
+          if (old[key]) ops.push({ op: 'set', path: `settings/${key}`, value: old[key] });
+        }
+      }
 
       // Projects
       let projects = old.projects || [];
@@ -930,7 +989,7 @@ export class StateGraph extends EventEmitter {
           color: proj.color || null,
           lastOpened: proj.lastOpened || Date.now(),
           open: activeIds.includes(proj.id),
-          cli: proj.cli || null,
+          cli: externalSettings ? null : proj.cli || null,
         }});
       }
 
@@ -959,8 +1018,8 @@ export class StateGraph extends EventEmitter {
               agentIcon: data.agentIcon || null,
               agentColor: data.agentColor || null,
               origin: normalizeChatOrigin(data.origin),
-              messageCount: data.messages?.length || 0,
-              lastMessage: data.messages?.length ? (data.messages[data.messages.length - 1].text || '').slice(0, 80) : '',
+              messageCount: conversationMessageCount(data.messages),
+              lastMessage: (lastConversationMessage(data.messages)?.text || '').slice(0, 80),
               updatedAt: data.updatedAt || 0,
               createdAt: data.createdAt || 0,
               pendingTaskId: data.pendingTaskId || null,
@@ -988,13 +1047,19 @@ export class StateGraph extends EventEmitter {
 
   _chatMetadata(chat = {}, fallback = {}) {
     let messages = Array.isArray(chat.messages) ? chat.messages : [];
-    let lastMessage = messages.length
-      ? String(messages[messages.length - 1].text || '').slice(0, 80)
+    let lastText = lastConversationMessage(messages);
+    let lastMessage = lastText
+      ? String(lastText.text || '').slice(0, 80)
       : fallback.lastMessage || '';
     return {
       name: chat.name ?? fallback.name ?? 'Untitled',
       projectId: metadataValue(chat.projectId, fallback.projectId),
       parentChatId: metadataValue(chat.parentChatId, fallback.parentChatId),
+      workItemKey: chat.workItemKey ?? fallback.workItemKey ?? null,
+      archivedAt: fallback.archivedAt ?? null,
+      archiveReason: fallback.archiveReason ?? null,
+      consultationScope: fallback.consultationScope ?? null,
+      consultationGrant: fallback.consultationGrant ?? null,
       adapter: metadataValue(chat.adapter, fallback.adapter, 'pool'),
       agent: chat.agent || chat.agent_slug || fallback.agent || null,
       provider: metadataValue(chat.provider, fallback.provider),
@@ -1007,7 +1072,7 @@ export class StateGraph extends EventEmitter {
       agentIcon: metadataValue(chat.agentIcon, fallback.agentIcon),
       agentColor: metadataValue(chat.agentColor, fallback.agentColor),
       origin: normalizeChatOrigin(chat.origin ?? fallback.origin),
-      messageCount: messages.length || fallback.messageCount || 0,
+      messageCount: messages.length ? conversationMessageCount(messages) : fallback.messageCount || 0,
       lastMessage,
       updatedAt: chat.updatedAt ?? fallback.updatedAt ?? 0,
       createdAt: chat.createdAt ?? fallback.createdAt ?? 0,
@@ -1051,7 +1116,19 @@ export class StateGraph extends EventEmitter {
     }
   }
 
-  _queueChatWrite(chatId, chat) {
+  _queueChatWrite(chatId, chat, receipt = null, controlChange = null) {
+    if (this._journal) {
+      this._chatCache.delete(chatId);
+      let events = this._journal.write(chat, receipt, controlChange);
+      this._deletedChats.delete(chatId);
+      this._rememberChat(chatId, chat);
+      if (events.length) {
+        let control = this.sessionControl(chatId);
+        this.emit('session', { chatId, sessionId: control.sessionId, events, control });
+      }
+      return;
+    }
+    this._sessionFiles.resumeLegacy(chatId);
     this._deletedChats.delete(chatId);
     this._dirtyChats.add(chatId);
     let writeSeq = (this._chatWriteSeq.get(chatId) || 0) + 1;
@@ -1073,9 +1150,16 @@ export class StateGraph extends EventEmitter {
   }
 
   _queueChatDelete(chatId) {
+    let sessionId = this._journal?.open(chatId)?.sessionId;
+    this._sessionFiles.forget(chatId);
     this._chatCache.delete(chatId);
     this._dirtyChats.delete(chatId);
     this._deletedChats.add(chatId);
+    if (this._journal) {
+      fs.rmSync(this._journal.paths(chatId).file, { force: true });
+      if (sessionId) this.emit('session', { chatId, sessionId, deleted: true, events: [], control: null });
+      return;
+    }
     this._chatFileQueue = this._chatFileQueue.then(async () => {
       await fsp.rm(path.join(this._chatsDir, `${chatId}.json`), { force: true });
     }).catch((err) => {
@@ -1127,6 +1211,7 @@ export class StateGraph extends EventEmitter {
    * @returns {{ id: string }}
    */
   addProject(proj, source = 'system') {
+    assertNotManagedPath(proj.path, readScanSettings(this), 'register as a project');
     // Find existing by path
     let projects = this._state.projects || {};
     for (let [id, p] of Object.entries(projects)) {
@@ -1194,10 +1279,11 @@ export class StateGraph extends EventEmitter {
       name: opts.name || 'New Chat',
       projectId: opts.projectId || null,
       parentChatId: opts.parentChatId || null,
+      workItemKey: opts.workItemKey || null,
       adapter: opts.adapter || 'pool',
       agent,
       provider: opts.provider || null,
-      model: opts.model || (opts.adapter === 'antigravity' ? 'default' : opts.adapter === 'opencode' ? 'deepseek/deepseek-v4-pro' : null),
+      model: opts.model || null,
       reasoningEffort: opts.reasoningEffort ?? null,
       serviceTier: opts.serviceTier ?? null,
       approval_mode: opts.approval_mode || null,
@@ -1221,11 +1307,12 @@ export class StateGraph extends EventEmitter {
       id,
       projectId: opts.projectId || null,
       parentChatId: opts.parentChatId || null,
+      workItemKey: opts.workItemKey || null,
       name: opts.name || 'New Chat',
       adapter: opts.adapter || 'pool',
       agent,
       provider: opts.provider || null,
-      model: opts.model || (opts.adapter === 'antigravity' ? 'default' : opts.adapter === 'opencode' ? 'deepseek/deepseek-v4-pro' : null),
+      model: opts.model || null,
       reasoningEffort: opts.reasoningEffort ?? null,
       serviceTier: opts.serviceTier ?? null,
       approval_mode: opts.approval_mode || null,
@@ -1248,26 +1335,33 @@ export class StateGraph extends EventEmitter {
 
   // Get full chat data (with messages) from file.
   getChat(chatId) {
+    let chat = this._chatCache.get(chatId) ?? this.readChatSnapshot(chatId);
+    return chat ? this._cloneChat(chat) : null;
+  }
+
+  // Read-only server projections. Never pass the cached object to a writer.
+  readChatSnapshot(chatId) {
     if (this._deletedChats.has(chatId)) return null;
+    if (this._journal) return this._journal.open(chatId)?.chat ?? null;
     if (this._chatCache.has(chatId)) {
       let chat = this._chatCache.get(chatId);
       this._chatCache.delete(chatId);
       this._chatCache.set(chatId, chat);
-      return this._cloneChat(chat);
+      return chat;
     }
     let file = path.join(this._chatsDir, `${chatId}.json`);
     if (!fs.existsSync(file)) return null;
     try {
       let chat = JSON.parse(fs.readFileSync(file, 'utf8'));
       this._rememberChat(chatId, chat);
-      return this._cloneChat(chat);
+      return this._chatCache.get(chatId) ?? chat;
     }
     catch { return null; }
   }
 
   getChatMessagePage(chatId, opts = {}) {
     if (this._deletedChats.has(chatId)) return null;
-    let chat = this._chatCache.get(chatId);
+    let chat = this._journal ? this.readChatSnapshot(chatId) : this._chatCache.get(chatId);
     if (!chat) {
       let file = path.join(this._chatsDir, `${chatId}.json`);
       if (!fs.existsSync(file)) return null;
@@ -1278,6 +1372,7 @@ export class StateGraph extends EventEmitter {
       }
     }
     let messages = Array.isArray(chat.messages) ? chat.messages : [];
+    if (opts.select) messages = opts.select(messages);
     let total = messages.length;
     let rawLimit = Number(opts.limit);
     let limit = Number.isFinite(rawLimit) && rawLimit > 0
@@ -1308,6 +1403,147 @@ export class StateGraph extends EventEmitter {
     };
   }
 
+  /**
+   * @param {string} chatId
+   * @returns {Record<string, any>|null}
+   */
+  sessionControl(chatId) {
+    let state = this._journal?.open(chatId);
+    return state ? sessionControl(state, this) : null;
+  }
+
+  /**
+   * @param {string} chatId
+   * @param {string} taskId
+   * @returns {string|null}
+   */
+  sessionSettled(chatId, taskId) {
+    return this._journal?.open(chatId)?.outcomes.get(taskId) ?? null;
+  }
+
+  /**
+   * @param {string} chatId
+   * @param {number} [fromSeq]
+   * @param {number} [limit]
+   * @returns {Record<string, any>|null}
+   */
+  sessionEvents(chatId, fromSeq, limit) {
+    return this._journal?.follow(this, chatId, fromSeq, limit) ?? null;
+  }
+
+  // A new HTTP identity must never spend the same accepted prompt twice, including
+  // a replay through the other execution route or after the HTTP receipt expired.
+  _promptState(chatId, requestId, identity) {
+    let state = this._journal?.open(chatId);
+    let receipt = state?.receipts.get(requestId);
+    if (!identity || receipt?.kind !== 'user/message' || receipt.scope !== checksum(identity)) {
+      throw Object.assign(new Error('Missing prompt receipt.'), { status: 403 });
+    }
+    if (state.receipts.has('pool:' + requestId)) {
+      throw Object.assign(new Error('Prompt already reserved. Check the chat.'), { status: 409 });
+    }
+    // A delayed launch from another window must not run behind a newer prompt.
+    // A settled direct receipt can still be read without starting the adapter.
+    if (!state.outcomes.has('direct:' + requestId)
+      && state.chat.messages.findLast(row => row.role === 'user')?.requestId !== requestId) {
+      throw Object.assign(new Error('A newer message superseded this prompt.'), { status: 409 });
+    }
+    return state;
+  }
+
+  /**
+   * @param {string} chatId
+   * @param {string} requestId
+   * @param {string} identity
+   * @returns {void}
+   */
+  reservePoolRun(chatId, requestId, identity) {
+    let state = this._promptState(chatId, requestId, identity);
+    if (state.receipts.has('direct:' + requestId) || this.get('chats/' + chatId)?.archivedAt) {
+      throw Object.assign(new Error('Prompt is no longer available.'), { status: 409 });
+    }
+    this._queueChatWrite(chatId, this.getChat(chatId), { kind: 'turn/reserved', requestId: 'pool:' + requestId });
+  }
+
+  /**
+   * A settled turn remains readable by its owner even when the adapter is offline.
+   * @param {string} chatId
+   * @param {string} requestId
+   * @param {string} identity
+   * @returns {{recorded: boolean, status: string, control: Record<string, any>}|null}
+   */
+  directRunReceipt(chatId, requestId, identity) {
+    let state = this._promptState(chatId, requestId, identity);
+    let runId = 'direct:' + requestId;
+    let status = state.outcomes.get(runId);
+    if (status) return { recorded: true, status, control: sessionControl(state, this) };
+    if (state.receipts.has(runId) || state.chat.pendingTaskId) {
+      throw Object.assign(new Error('Run unconfirmed. Check the chat before retrying.'), { status: 409 });
+    }
+    if (this.get('chats/' + chatId)?.archivedAt) {
+      throw Object.assign(new Error('Archived chat.'), { status: 409 });
+    }
+    return null;
+  }
+
+  /**
+   * Recheck after admission and reserve before invoking the adapter.
+   * @param {string} chatId
+   * @param {string} requestId
+   * @param {string} [identity]
+   * @returns {boolean}
+   */
+  reserveDirectRun(chatId, requestId, identity = 'local') {
+    if (this.directRunReceipt(chatId, requestId, identity)) return false;
+    let runId = 'direct:' + requestId;
+    let chat = this.getChat(chatId);
+    chat.pendingTaskId = runId;
+    this._queueChatWrite(chatId, chat, { kind: 'turn/start', requestId: runId });
+    return true;
+  }
+
+  /**
+   * @param {string} chatId
+   * @param {string} requestId
+   * @param {Record<string, any>[]} messages
+   * @param {string} status
+   * @returns {void}
+   */
+  settleDirectRun(chatId, requestId, messages, status) {
+    let runId = 'direct:' + requestId;
+    let state = this._journal?.open(chatId);
+    if (!state?.receipts.has(runId) || state.outcomes.has(runId)) return;
+    let chat = this.getChat(chatId);
+    let now = Date.now();
+    chat.messages.push(...messages.map(row => ({ ...row, ts: now, requestId })));
+    if (chat.pendingTaskId === runId) chat.pendingTaskId = null;
+    chat.lastTaskStatus = status;
+    chat.updatedAt = now;
+    this._queueChatWrite(chatId, chat, {
+      kind: 'turn/end', requestId: 'terminal:' + runId, taskId: runId, status,
+    });
+    let meta = this.get('chats/' + chatId);
+    this.merge('chats/' + chatId, { ...this._chatMetadata(chat, meta), pendingTaskId: null, lastTaskStatus: status }, 'chat');
+  }
+
+  /**
+   * @param {Record<string, any>} command
+   * @param {string} [identity]
+   * @returns {{ok: boolean, requestId: string, sessionId: string, seq: number, replayed?: boolean}}
+   */
+  chatCommand(command, identity = 'local') {
+    if (!this._journal || !identity) throw Object.assign(new Error('Chat command unavailable.'), { status: 403 });
+    let { chatId, sessionId, requestId } = command;
+    let state = this._journal.open(chatId);
+    let meta = this.get('chats/' + chatId);
+    if (!meta) throw Object.assign(new Error('Unknown chat.'), { status: 404 });
+    let change = prepareChatCommand(state, command, identity, Boolean(meta.archivedAt));
+    if (change.result) return change.result;
+    this._queueChatWrite(chatId, change.chat, change.receipt);
+    this.merge('chats/' + chatId, this._chatMetadata(change.chat, meta), 'chat-command');
+    return { ok: true, requestId, sessionId, seq: state.receipts.get(requestId).seq };
+  }
+
   // Append message + update metadata.
   appendChatMessage(chatId, msg) {
     let chat = this.getChat(chatId);
@@ -1324,18 +1560,47 @@ export class StateGraph extends EventEmitter {
   }
 
   // Replace all messages in a chat.
-  replaceChatMessages(chatId, messages) {
+  /**
+   * @param {string} chatId
+   * @param {Record<string, any>[]} messages
+   * @param {Record<string, any>|null} [receipt]
+   * @returns {void}
+   */
+  replaceChatMessages(chatId, messages, receipt = null) {
     let chat = this.getChat(chatId);
     if (!chat) return;
     chat.messages = messages;
     chat.updatedAt = Date.now();
-    this._queueChatWrite(chatId, chat);
+    this._queueChatWrite(chatId, chat, receipt);
 
     this.commit([{
       op: 'merge',
       path: `chats/${chatId}`,
       value: this._chatMetadata(chat, this.get(`chats/${chatId}`) || {}),
     }], 'chat');
+  }
+
+  /**
+   * Append a chat event once per idempotency key, with the chat's next sequence number
+   * (src/node/chat-events/chat-event.js). With `upsert`, a stored event of the same key is updated in place.
+   * @param {string} chatId
+   * @param {import('./chat-events/chat-event.js').ChatEventInput} event
+   * @param {{upsert?: boolean}} [options]
+   * @returns {object|null} the stored event, or null when the chat is unknown or nothing changed
+   */
+  appendChatEvent(chatId, event, options = {}) {
+    let chat = this.getChat(chatId);
+    if (!chat) return null;
+    let stored = storeChatEvent(chat, event, options);
+    if (!stored) return null;
+    chat.updatedAt = Date.now();
+    this._queueChatWrite(chatId, chat);
+    this.commit([{
+      op: 'merge',
+      path: `chats/${chatId}`,
+      value: this._chatMetadata(chat, this.get(`chats/${chatId}`) || {}),
+    }], 'chat-event');
+    return stored.message;
   }
 
   appendChatProjectTransactions(chatId, transactions) {
@@ -1396,6 +1661,10 @@ export class StateGraph extends EventEmitter {
     };
     this.commit([{ op: 'set', path: `goals/${goalId}`, value: next }], source);
     this.flush();
+    if (this._journal && current.chatId && this.get('chats/' + current.chatId)?.activeGoalId === goalId) {
+      let chat = this.getChat(current.chatId);
+      if (chat) this._queueChatWrite(current.chatId, chat, null, 'queue/updated');
+    }
     return { id: goalId, ...next };
   }
 
@@ -1788,7 +2057,10 @@ export function getStateGraph() {
     // Only the long-lived backend process (PORTAL_BACKEND=1) enforces single-writer ownership; ephemeral
     // CLI invocations that read state must not claim it.
     let ownershipGuard = process.env.PORTAL_BACKEND === '1';
-    _instance = new StateGraph({ ownershipGuard });
+    _instance = new StateGraph({
+      ownershipGuard,
+      ...(ownershipGuard ? { reconcileRunningTask: defaultLoadReconciler() } : {}),
+    });
     _instance.load();
 
     if (ownershipGuard) {

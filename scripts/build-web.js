@@ -3,6 +3,8 @@ import { brotliCompressSync, constants as zlibConstants, gzipSync } from 'node:z
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import * as esbuild from 'esbuild';
+import { WEB_RUNTIME_ALIASES, copyBundledRuntimeAssets } from './web-runtime-assets.js';
+import { PORTAL_THEME_DEFAULT_STATE, PORTAL_THEME_DEFAULT_STATE_ATTRIBUTE } from '../web/common/theme-defaults.js';
 
 let repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 let webRoot = path.join(repoRoot, 'web');
@@ -15,6 +17,7 @@ let appEntry = 'app.js';
 
 let sharedBuildOptions = {
   absWorkingDir: webRoot,
+  alias: WEB_RUNTIME_ALIASES,
   bundle: true,
   format: 'esm',
   legalComments: 'none',
@@ -23,7 +26,8 @@ let sharedBuildOptions = {
   outdir: distRoot,
   platform: 'browser',
   sourcemap: false,
-  splitting: false,
+  // Splitting keeps dynamically imported modules (the code engine) out of the start-up chunks.
+  splitting: true,
   target: ['chrome120'],
 };
 
@@ -46,6 +50,32 @@ async function copyStaticFiles(sourceDir = webRoot, targetDir = distRoot) {
     await mkdir(path.dirname(targetPath), { recursive: true });
     await writeFile(targetPath, await readFile(sourcePath));
   }
+}
+
+/**
+ * The output files the entry loads before it runs (its static import closure), and the rest, which load on demand.
+ * @param {import('esbuild').Metafile} metafile
+ * @param {string} entryOutput output file name of the entry
+ * @returns {{ initial: string[], lazy: string[] }}
+ */
+function splitInitialOutputs(metafile, entryOutput) {
+  let byName = new Map(Object.entries(metafile.outputs)
+    .filter(([outputPath]) => outputPath.endsWith('.js'))
+    .map(([outputPath, meta]) => [path.basename(outputPath), meta]));
+  let initial = new Set();
+  let pending = [entryOutput];
+  while (pending.length) {
+    let name = pending.pop();
+    if (initial.has(name) || !byName.has(name)) continue;
+    initial.add(name);
+    for (let item of byName.get(name).imports) {
+      if (item.kind === 'import-statement' && !item.external) pending.push(path.basename(item.path));
+    }
+  }
+  return {
+    initial: [...initial].sort(),
+    lazy: [...byName.keys()].filter((name) => !initial.has(name)).sort(),
+  };
 }
 
 function resolveEntryOutput(metafile, entryName) {
@@ -77,12 +107,23 @@ async function rewriteIndexHtml(hashedAppName) {
 // the client; SSR-ing them would double-render since they do not opt into isoMode.
 const SHELL_PLACEHOLDER = '<app-shell class="app-shell"></app-shell>';
 
+// Symbiote SSR writes attribute values without escaping quotes, so the theme widget's JSON
+// default-state would end at its first quote and the first visit would lose the Portal theme.
+function escapeThemeDefaultState(shellHtml) {
+  if (shellHtml.includes(PORTAL_THEME_DEFAULT_STATE_ATTRIBUTE)) return shellHtml;
+  let unescaped = `default-state="${JSON.stringify(PORTAL_THEME_DEFAULT_STATE)}"`;
+  if (!shellHtml.includes(unescaped)) {
+    throw new Error('Failed to locate the theme widget default-state in the SSR shell');
+  }
+  return shellHtml.replaceAll(unescaped, PORTAL_THEME_DEFAULT_STATE_ATTRIBUTE);
+}
+
 async function injectSsrShell() {
   let { SSR } = await import('@symbiotejs/symbiote/node/SSR.js');
   let shellModuleUrl = pathToFileURL(path.join(webRoot, 'shell', 'AppShell.js')).href;
   await SSR.init();
   await import(shellModuleUrl);
-  let shellHtml = await SSR.processHtml(SHELL_PLACEHOLDER);
+  let shellHtml = escapeThemeDefaultState(await SSR.processHtml(SHELL_PLACEHOLDER));
   SSR.destroy();
 
   let indexPath = path.join(distRoot, 'index.html');
@@ -135,7 +176,7 @@ async function collectFiles(dir, base = dir) {
   return files.sort((a, b) => a.path.localeCompare(b.path));
 }
 
-async function writeBuildManifest({ hashedApp }) {
+async function writeBuildManifest({ hashedApp, chunks }) {
   let manifest = {
     format: 'agent-portal-web-build-v1',
     target: 'chrome120',
@@ -143,6 +184,8 @@ async function writeBuildManifest({ hashedApp }) {
       appEntry,
     ],
     hashedApp,
+    initialChunks: chunks.initial,
+    lazyChunks: chunks.lazy,
     outputs: await collectFiles(distRoot),
     builtAt: new Date().toISOString(),
   };
@@ -157,14 +200,35 @@ await copyStaticFiles();
 
 let appResult = await esbuild.build({
   ...sharedBuildOptions,
-  entryNames: '[dir]/[name]-[hash]',
-  chunkNames: '[dir]/[name]-[hash]',
+  // A comparison build labels the router's request without changing the production bundle or HTTP payload.
+  plugins: process.argv.includes('--comparison') ? [{
+    name: 'comparison-initiator',
+    setup(build) {
+      build.onLoad({ filter: /\/workspace-router\.js$/ }, async ({ path }) => {
+        let source = await readFile(path, 'utf8');
+        let call = `api('/api/skeleton', { projectId }, { signal: controller.signal })`;
+        if (source.split(call).length !== 2) throw new Error('Cannot identify the project switch request');
+        return { contents: source.replace(call, 'window.__portalMarkSkeleton?.(controller.signal);\n  ' + call) };
+      });
+    },
+  }] : [],
+  // Flat names keep every chunk next to the entry, where `import.meta.url` runtime assets are copied.
+  entryNames: '[name]-[hash]',
+  chunkNames: '[name]-[hash]',
   entryPoints: [appEntry],
   metafile: true,
 });
 let hashedApp = resolveEntryOutput(appResult.metafile, appEntry);
+await copyBundledRuntimeAssets({
+  metafile: appResult.metafile,
+  workingDir: webRoot,
+  bundleDir: distRoot,
+});
 
 await rewriteIndexHtml(hashedApp);
 await injectSsrShell();
 await precompressAssets();
-await writeBuildManifest({ hashedApp });
+await writeBuildManifest({
+  hashedApp,
+  chunks: splitInitialOutputs(appResult.metafile, hashedApp),
+});

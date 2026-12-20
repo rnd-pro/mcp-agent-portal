@@ -1,0 +1,94 @@
+{
+  "totals": {
+    "geometry": 436,
+    "weights": 30,
+    "uppercase": 9
+  },
+  "files": {
+    "web/components/FollowRibbon/FollowRibbon.css.js": {
+      "geometry": 7,
+      "weights": 1,
+      "uppercase": 0
+    },
+    "web/components/GoogleWorkspaceSettings/GoogleWorkspaceSettings.css.js": {
+      "geometry": 13,
+      "weights": 1,
+      "uppercase": 0
+    },
+    "web/panels/ActionBoard/ActionBoard.css.js": {
+      "geometry": 15,
+      "weights": 1,
+      "uppercase": 0
+    },
+    "web/panels/ActiveContext/ActiveContext.css.js": {
+      "geometry": 8,
+      "weights": 0,
+      "uppercase": 0
+    },
+    "web/panels/AgentChat/AgentChat.css.js": {
+      "geometry": 5,
+      "weights": 2,
+      "uppercase": 0
+    },
+    "web/panels/AgentProcessGraph/AgentProcessGraph.css.js": {
+      "geometry": 39,
+      "weights": 0,
+      "uppercase": 2
+    },
+    "web/panels/CodeViewer/CodeNavList.css.js": {
+      "geometry": 0,
+      "weights": 2,
+      "uppercase": 0
+    },
+    "web/panels/CtxPanel/CtxPanel.css.js": {
+      "geometry": 14,
+      "weights": 0,
+      "uppercase": 0
+    },
+    "web/panels/GraphFlows/GraphFlows.css.js": {
+      "geometry": 14,
+      "weights": 1,
+      "uppercase": 0
+    },
+    "web/panels/GroupManager/GroupManager.css.js": {
+      "geometry": 49,
+      "weights": 1,
+      "uppercase": 2
+    },
+    "web/panels/HealthPanel/HealthPanel.css.js": {
+      "geometry": 4,
+      "weights": 1,
+      "uppercase": 1
+    },
+    "web/panels/SettingsPanel/SettingsPanel.css.js": {
+      "geometry": 67,
+      "weights": 5,
+      "uppercase": 1
+    },
+    "web/panels/WorkflowBoard/WorkflowBoard.css.js": {
+      "geometry": 60,
+      "weights": 3,
+      "uppercase": 0
+    },
+    "web/panels/WorkflowBoard/WorkflowCardInspector.css.js": {
+      "geometry": 70,
+      "weights": 4,
+      "uppercase": 3
+    },
+    "web/panels/WorkflowBoard/WorkflowCardInspector.facts.css.js": {
+      "geometry": 14,
+      "weights": 1,
+      "uppercase": 0
+    },
+    "web/panels/dep-graph.css.js": {
+      "geometry": 22,
+      "weights": 1,
+      "uppercase": 0
+    },
+    "web/style.css": {
+      "geometry": 35,
+      "weights": 6,
+      "uppercase": 0
+    }
+  }
+}

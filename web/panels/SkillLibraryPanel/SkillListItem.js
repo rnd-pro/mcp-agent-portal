@@ -1,6 +1,6 @@
 import { Symbiote } from '@symbiotejs/symbiote';
-import 'symbiote-ui/ui';
-import { syncListItem } from 'symbiote-ui/ui';
+import { syncListItem } from 'symbiote-ui/ui/helpers';
+import 'symbiote-ui/ui/list';
 import template from './SkillListItem.tpl.js';
 import css from './SkillListItem.css.js';
 

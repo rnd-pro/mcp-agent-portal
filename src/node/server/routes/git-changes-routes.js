@@ -2,8 +2,8 @@ import { getStateGraph } from '../../state-graph.js';
 import {
   listWorkingChanges,
   readWorkingChangeDiff,
-  resolveProjectDir,
 } from '../../git-working-changes.js';
+import { resolveProjectDir } from '../project-containment.js';
 import { json } from './http.js';
 
 /**

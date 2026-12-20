@@ -125,6 +125,22 @@ describe('deriveWorkflowWaiting (F2 unified waiting record)', () => {
     assert.equal(w.wakeOn, 'reconcile');
   });
 
+  it('holds an audited card on its blockers instead of reporting a run error', () => {
+    let audited = card({ recoveryFlags: ['blocked', 'needs_resume'], blockers: ['Owner decision pending'] });
+    let w = deriveWorkflowWaiting(audited, { now: 10, auditPassed: true });
+    assert.equal(w.reason, 'hold');
+    assert.equal(w.owner, 'owner');
+    assert.deepEqual(w.blockers, ['Owner decision pending']);
+    assert.equal(deriveWorkflowWaiting(audited, { now: 10 }).reason, 'run_error', 'without a passed audit the flags are still a run error');
+  });
+
+  it('keeps a live recovery or an expired lease a run error even after a passed audit', () => {
+    let recovering = deriveWorkflowWaiting(card({ recoveryFlags: ['recovering'], blockers: ['x'] }), { now: 10, auditPassed: true });
+    assert.equal(recovering.reason, 'run_error');
+    let expired = deriveWorkflowWaiting(card({ recoveryFlags: ['needs_resume'] }), { now: 10, auditPassed: true, leaseExpired: true });
+    assert.equal(expired.reason, 'run_error');
+  });
+
   it('precedence: a person\'s turn outranks a machine backoff on the same card', () => {
     let w = deriveWorkflowWaiting(card({
       metadata: { escalation: { kind: 'needs_human', lastAt: 10, nextAttemptAt: 5000 } },
@@ -143,5 +159,42 @@ describe('deriveWorkflowWaiting (F2 unified waiting record)', () => {
       let w = deriveWorkflowWaiting(sample, { now: 0 });
       assert.ok(WORKFLOW_WAITING_REASONS.includes(w.reason), `reason ${w.reason} is known`);
     }
+  });
+
+  it('reports a paused run as waiting for a resume by the owner, not as a run error', () => {
+    let paused = card({
+      lifecycle: 'running',
+      recoveryFlags: ['blocked'],
+      runs: [
+        { status: 'paused', updatedAt: 5, suspension: { requestedAt: 4, reachedAt: 5 } },
+      ],
+    });
+    let w = deriveWorkflowWaiting(paused, { now: 10 });
+    assert.equal(w.reason, 'paused');
+    assert.equal(w.owner, 'owner');
+    assert.equal(w.waitClass, 'owner');
+    assert.equal(w.since, 4);
+    assert.equal(deriveWorkflowWaiting(card({ recoveryFlags: ['blocked'] }), { now: 10 }).reason, 'run_error');
+  });
+
+  it('keeps a pending or running independent audit with the reviewer', () => {
+    for (let status of ['pending', 'running']) {
+      let w = deriveWorkflowWaiting(card({ metadata: { independentAudit: { status, requestedAt: 3 } } }), { now: 10 });
+      assert.equal(w.reason, 'audit_hold', `${status} audit holds the card`);
+      assert.equal(w.owner, 'reviewer', `${status} audit waits for its reviewer`);
+      assert.equal(w.wakeOn, 'review');
+      assert.equal(w.since, 3);
+    }
+  });
+
+  it('hands a stale, changes-requested or failed independent audit to the orchestrator, not the reviewer', () => {
+    for (let status of ['stale', 'changes_requested', 'failed']) {
+      let w = deriveWorkflowWaiting(card({ metadata: { independentAudit: { status, requestedAt: 3 } } }), { now: 10 });
+      assert.equal(w.reason, 'audit_hold', `${status} audit still holds the card`);
+      assert.equal(w.owner, 'orchestrator', `${status} audit waits for the orchestrator to request a new audit`);
+      assert.equal(w.wakeOn, 'return');
+      assert.equal(w.waitClass, 'approval');
+    }
+    assert.equal(deriveWorkflowWaiting(card({ metadata: { independentAudit: { status: 'approved', requestedAt: 3 } } }), { now: 10 }), null, 'an approved audit does not hold');
   });
 });

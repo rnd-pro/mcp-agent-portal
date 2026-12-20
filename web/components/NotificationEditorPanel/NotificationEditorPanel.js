@@ -1,5 +1,5 @@
 import { Symbiote } from '@symbiotejs/symbiote';
-import 'symbiote-ui/ui';
+import 'symbiote-ui/ui/notifications';
 import tpl from './NotificationEditorPanel.tpl.js';
 import css from './NotificationEditorPanel.css.js';
 

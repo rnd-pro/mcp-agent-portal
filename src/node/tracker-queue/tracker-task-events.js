@@ -1,0 +1,110 @@
+// The logical events of the tasks a tracker queue runs (input-revision.js), delivered to its dispatcher once
+// each, and the revision check that keeps a result of an older input off the row.
+import {
+  DEFAULT_STATUS_EVENTS,
+  detectTaskEvents,
+  inputSnapshot,
+  markHandled,
+  rebaselineInput,
+  taskInputFields,
+} from './input-revision.js';
+
+/** @typedef {import('./queue-journal.js').JournalEntry} JournalEntry */
+/** @typedef {import('./tracker-rows.js').TrackerTask} TrackerTask */
+
+/**
+ * @param {object} context
+ * @param {import('./tracker-queue.js').TrackerDispatcher} context.dispatcher
+ * @param {import('./tracker-rows.js').TrackerFieldMap} context.fields
+ * @param {string[]} context.writtenFields fields the queue writes
+ * @param {import('./tracker-queue.js').TrackerQueueOptions} context.options
+ * @param {number} context.coalesceMs
+ * @param {string} context.owner
+ * @param {ReturnType<typeof import('./queue-journal.js').createQueueJournal>} context.journal
+ * @param {(task: TrackerTask) => boolean} context.assignedHere
+ * @param {(entry: JournalEntry, task: TrackerTask, note: string) => Promise<JournalEntry>} context.acknowledge
+ * @param {(entry: JournalEntry, task: TrackerTask, state: 'released'|'cancelled', message: string) => Promise<JournalEntry>} context.release
+ * @param {() => number} context.now
+ */
+export function createTaskEvents(context) {
+  let { dispatcher, fields, writtenFields, options, coalesceMs, owner, journal, assignedHere, acknowledge, release, now } = context;
+  let inputFields = options.inputFields ?? taskInputFields({
+    fields,
+    contextFields: options.contextFields,
+    cardFields: options.cardFields,
+    writtenFields,
+  });
+  let statusEvents = {
+    pause: (options.statusEvents?.pause ?? DEFAULT_STATUS_EVENTS.pause).map(status => status.toLowerCase()),
+    cancel: (options.statusEvents?.cancel ?? DEFAULT_STATUS_EVENTS.cancel).map(status => status.toLowerCase()),
+  };
+  let priorityField = options.cardFields?.priority ?? null;
+
+  /**
+   * Deliver the logical events of a running task (input revisions, status events, reassignment) to the
+   * dispatcher once each, acknowledge them on the row, and release a task that left this worker.
+   * @param {JournalEntry} entry
+   * @param {TrackerTask|null} task
+   * @param {{events: Array<{taskId: string, kind: string, revision: number}>}} result
+   * @returns {Promise<JournalEntry>}
+   */
+  async function applyTaskEvents(entry, task, result) {
+    if (!task || !dispatcher.applyEvent) return entry;
+    let snapshot = inputSnapshot(task.fields, inputFields);
+    let baseline = rebaselineInput(entry, snapshot, inputFields);
+    let detected = detectTaskEvents({
+      entry: baseline,
+      task: {
+        ...task,
+        fields: {
+          ...task.fields,
+          assignee: String(task.fields[fields.assignee] ?? ''),
+        },
+      },
+      assignedHere: assignedHere(task),
+      snapshot,
+      statusEvents,
+      priorityField,
+      coalesceMs,
+      now: now(),
+    });
+    let next = detected.entry;
+    for (let event of detected.events) {
+      if (next.handled?.includes(event.key)) continue;
+      let applied = await dispatcher.applyEvent(entry.sessionId ?? '', task, event);
+      next = markHandled(next, event.key);
+      result.events.push({
+        taskId: entry.taskId,
+        kind: event.kind,
+        revision: event.revision,
+      });
+      if (event.kind === 'reassignment' || event.kind === 'cancellation') {
+        return release(next, task, event.kind === 'cancellation' ? 'cancelled' : 'released', applied?.note ?? `${event.kind} acknowledged by ${owner}`);
+      }
+      if (applied?.note) next = await acknowledge(next, task, applied.note);
+    }
+    if (next !== entry) journal.put(next);
+    return next;
+  }
+
+  /**
+   * A result is returned to the row only for the revision the row states now: an edit still settling, or a
+   * result of an earlier revision, keeps the task open.
+   * @param {JournalEntry} entry
+   * @param {TrackerTask|null} task
+   * @param {{revision?: number|null}} report
+   * @returns {boolean}
+   */
+  function revisionVerified(entry, task, report) {
+    if (!task || !dispatcher.applyEvent) return true;
+    let current = inputSnapshot(task.fields, inputFields).fingerprint;
+    let resultRevision = report.revision ?? entry.revision ?? 1;
+    return current === (entry.fingerprint ?? current) && resultRevision === (entry.revision ?? 1);
+  }
+
+  return {
+    inputFields,
+    applyTaskEvents,
+    revisionVerified,
+  };
+}

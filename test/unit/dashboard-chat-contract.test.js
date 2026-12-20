@@ -2,7 +2,7 @@ import { strict as assert } from 'node:assert';
 import fs from 'node:fs';
 import path from 'node:path';
 import { describe, it } from 'node:test';
-import { buildChatNavTree } from '../../web/components/ChatSidebar/chat-tree.js';
+import { buildChatNavTree, mergeSyncedChats } from '../../web/components/ChatSidebar/chat-tree.js';
 
 const ROOT = path.resolve(new URL('../..', import.meta.url).pathname);
 
@@ -41,10 +41,10 @@ describe('dashboard chat route', () => {
 
     assert.match(source, /function chatPatchId\(value\)/);
     assert.match(source, /function scheduleCreatedChatRefresh\(detail = \{\}\)/);
-    assert.match(source, /dashEmit\("chats-updated", \{ \.\.\.emitDetail, hydrated: true \}\);/);
-    assert.match(source, /dashEmit\("chat-created", \{ id: emitDetail\.id, source: "monitor" \}\);/);
-    assert.match(source, /scheduleCreatedChatRefresh\(\{ id: chatId, path: o\.params\.path \}\);/);
-    assert.match(source, /dashEmit\("chat-updated", \{ id: chatId, source: "monitor" \}\);/);
+    assert.match(source, /dashEmit\(['"]chats-updated['"], \{ \.\.\.emitDetail, hydrated: true \}\);/);
+    assert.match(source, /dashEmit\(['"]chat-created['"], \{ id: emitDetail\.id, source: ['"]monitor['"] \}\);/);
+    assert.match(source, /scheduleCreatedChatRefresh\(\{ id: chatId, path: params\.path \}\);/);
+    assert.match(source, /dashEmit\(['"]chat-updated['"], \{ id: chatId, source: ['"]monitor['"] \}\);/);
     assert.doesNotMatch(source, /scheduleChatRefresh/);
     assert.match(
       readSource('web/components/ChatSidebar/ChatSidebar.js'),
@@ -54,9 +54,9 @@ describe('dashboard chat route', () => {
     assert.match(routesSource, /let broadcastChatCreated = \(chat\) => \{/);
     assert.match(routesSource, /let broadcastChatUpdate = \(chatId\) => \{/);
     assert.match(routesSource, /sg\.appendChatMessage\(chatId, \{ role, text \}\);[\s\S]*broadcastChatUpdate\(chatId\);/);
-    assert.match(routesSource, /sg\.replaceChatMessages\(chatId, cleaned\);[\s\S]*broadcastChatUpdate\(chatId\);/);
-    assert.match(routesSource, /sg\.updateChat\(id, updates, 'http'\);[\s\S]*broadcastChatUpdate\(id\);/);
-    assert.match(serverSource, /let projectRoutes = createProjectRoutes\(\{ proxyManager \}\);/);
+    assert.match(routesSource, /sg\.replaceChatMessages\(chatId, mergeClientChatMessages\(stored\.messages, cleaned\)\);[\s\S]*broadcastChatUpdate\(chatId\);/);
+    assert.match(routesSource, /updateChatSettings\(getGraph\(\), id, updates, 'http'\);[\s\S]*broadcastChatUpdate\(id\);/);
+    assert.match(serverSource, /let projectRoutes = createProjectRoutes\(\{ proxyManager, identityFor \}\);/);
   });
 
   it('groups global chat navigation by project metadata', () => {
@@ -184,7 +184,7 @@ describe('dashboard chat route', () => {
   it('keeps project group expansion on the existing sidebar toggle path', () => {
     let source = readSource('web/components/ChatSidebar/ChatSidebar.js');
 
-    assert.match(source, /chat-sidebar-toggle', \(event\) => \{/);
+    assert.match(source, /chat-sidebar-toggle', \/\*\* @param \{CustomEvent\} event \*\/ \(event\) => \{/);
     assert.match(source, /_handleGroupToggle\(event\.detail\?\.id, Boolean\(event\.detail\?\.expanded\)\)/);
     assert.match(source, /this\._expandedGroupIds\.add\(id\);/);
     assert.match(source, /this\._activeGroupId = id;/);
@@ -212,7 +212,7 @@ describe('dashboard chat route', () => {
   });
 
   it('keeps project chat links active on the global dashboard route', () => {
-    let source = readSource('web/app.js');
+    let source = readSource('web/workspace-router.js');
 
     assert.match(
       source,
@@ -239,13 +239,12 @@ describe('dashboard chat route', () => {
   });
 
   it('keeps existing sidebar order stable when synced chat metadata changes', () => {
-    let source = readSource('web/components/ChatSidebar/ChatSidebar.js');
-
-    assert.match(source, /_mergeSyncedChats\(chatsObj\)/);
-    assert.match(source, /for \(let chat of dashState\.chats \|\| \[\]\)/);
-    assert.match(source, /existing\.push\(incoming\.get\(chat\.id\)\)/);
-    assert.match(source, /let added = \[\.\.\.incoming\.values\(\)\]\.sort/);
-    assert.match(source, /return \[\.\.\.existing, \.\.\.added\];/);
+    let rows = mergeSyncedChats([{ id: 'a', workflowTasks: [{ id: 'task' }] }, { id: 'b' }, { id: 'gone' }], {
+      b: { updatedAt: 100 }, a: { updatedAt: 1 }, c: { updatedAt: 10 }, d: { updatedAt: 30 },
+    });
+    assert.deepEqual(rows.map(row => row.id), ['a', 'b', 'd', 'c']);
+    assert.equal(rows[0].workflowTasks[0].id, 'task');
+    assert.equal(rows[1].updatedAt, 100);
   });
 
   it('restores a project chat selection when the project chat route has no chat query', () => {

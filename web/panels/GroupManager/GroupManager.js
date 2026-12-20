@@ -1,9 +1,22 @@
 import { Symbiote } from '@symbiotejs/symbiote';
+import { stateSync } from '../../state-sync.js';
 import { mcpCall } from '../../common/mcp-call.js';
+import { isAbortError, postJson, requestJson } from '../../common/http.js';
+import { createLatest, loadInto } from '../../common/request-scope.js';
+import { tPortal } from '../../common/localization.js';
+import { offeredProviders } from '../../common/enabled-providers.js';
 import template from './GroupManager.tpl.js';
-import { buildHash, getRoute, parseQuery, sharedUiStyles as cssShared } from 'symbiote-ui/ui';
+import { buildHash, getRoute, parseQuery } from 'symbiote-ui/layout';
+import { sharedUiStyles as cssShared, uiConfirm, uiPrompt } from 'symbiote-ui/ui/helpers';
+import 'symbiote-ui/ui/control';
+import 'symbiote-ui/ui/display';
+import 'symbiote-ui/ui/layout';
 import 'symbiote-ui/board';
 import cssLocal from './GroupManager.css.js';
+import './ResourcePolicy.js';
+import './IsolationView.js';
+import './RoutingSimulator.js';
+import { ResourceSections, sectionOf } from './resource-sections.js';
 import {
   cloneLoadedGroups,
   modelReasoningEfforts,
@@ -15,12 +28,20 @@ import {
 
 const PROVIDERS = ['codex', 'claude', 'opencode', 'antigravity'];
 const DEFAULT_CHAT_AGENT = 'orchestrator';
+const DEFAULT_ROLE_COLUMNS = ['main', 'orchestrate', 'execute', 'audit', 'consult', 'subagent'];
 const APPROVAL_MODES = ['yolo', 'auto_edit', 'plan'];
-const DEFAULT_MODELS = {
-  codex: ['default'],
-  claude: ['default', 'fable', 'opus', 'sonnet', 'haiku', 'claude-fable-5', 'claude-opus-4-8', 'claude-sonnet-4-6', 'claude-haiku-4-5'],
-  opencode: ['default', 'deepseek/deepseek-v4-pro', 'deepseek/deepseek-v4-flash'],
-  antigravity: ['default', 'Gemini 3.5 Flash (Medium)', 'Gemini 3.5 Flash (High)', 'Gemini 3.1 Pro (Low)', 'Gemini 3.1 Pro (High)'],
+// The tolerances a group role may set (value of the key, in the unit shown): attempts and waits of the work run on its models.
+const TOLERANCE_FIELDS = [
+  ['maxAttempts', 'attempts'], ['environmentFailureLimit', 'attempts'], ['orchestratorReturnCap', 'attempts'],
+  ['backoffMs', 'ms'], ['maxBackoffMs', 'ms'],
+  ['auditStartRetries', 'attempts'], ['auditStartRetryMs', 'ms'], ['lostTaskResumeLimit', 'attempts'],
+  ['runStaleMs', 'ms'], ['heartbeatFreshnessMs', 'ms'], ['columnStaleAgeMs', 'ms'],
+];
+const GROUPS_SCOPE = {
+  project: 'global',
+  tab: 'resource-groups',
+  panel: 'group-manager',
+  operation: 'groups',
 };
 
 function makeElement(tagName, className = '', text = '') {
@@ -46,12 +67,38 @@ function makeIconButton(className = '') {
   return button;
 }
 
+/**
+ * @param {string} key a catalog key with .one and .other forms
+ * @param {number} count
+ */
+function countText(key, count) {
+  return tPortal(`${key}.${count === 1 ? 'one' : 'other'}`, { count });
+}
+
 function makeOption(value, selected = false) {
   let option = document.createElement('option');
   option.value = value;
   option.textContent = value;
   option.selected = selected;
   return option;
+}
+
+function emptyRole(group, name) {
+  return {
+    profiles: [],
+    rotation_mode: group.rotation_mode || 'error_fallback',
+    approval_mode: ['audit', 'consult'].includes(name) ? 'plan' : group.approval_mode || 'auto_edit',
+    max_agents: group.max_agents ?? null,
+    timeout: group.timeout ?? null,
+  };
+}
+
+function setProfiles(role, profiles) {
+  let { profiles: previous, provider, model } = role;
+  role.profiles = profiles;
+  role.provider = profiles[0]?.provider;
+  role.model = profiles[0]?.model;
+  return () => Object.assign(role, { profiles: previous, provider, model });
 }
 
 export class GroupManager extends Symbiote {
@@ -62,143 +109,396 @@ export class GroupManager extends Symbiote {
 
   _modelsByProvider = {};
   _defaultModelsByProvider = {};
+  _policyModelsByProvider = {};
   _dragProfile = null;
   _dragAgent = null;
   _pendingDeleteGroup = null;
+  _activeGroupName = null;
+  _hostActiveGroup = null;
+  _presets = [];
   _deleteConfirmTimer = null;
+  _groupsLoaded = false;
+  _loads = createLatest();
+  #saveQueues = new Map();
+  #pendingEdits = new WeakMap();
+  #agentMoves = new Map();
+  #groupsWithMissingSubagent = new WeakSet();
 
   initCallback() {
+    let region = this.ref.region;
+    region.setAttribute('empty-text', tPortal('groups.empty'));
+    region.setAttribute('partial-text', tPortal('groups.partial'));
+    region.setAttribute('retry-text', tPortal('text.retry'));
+    region.addEventListener('async-state-retry', () => this.loadGroups());
     this.ref.refreshBtn.onclick = () => this.loadGroups();
     this.ref.newBtn.onclick = () => this.showCreateForm();
+    this._sections = new ResourceSections(this, {
+      switcher: this.ref.sections,
+      scope: this.ref.scope,
+      unsaved: this.ref.unsaved,
+      note: this.ref.sectionNote,
+      policy: this.ref.policy,
+      isolation: this.ref.isolation,
+      simulator: this.ref.simulator,
+      groupViews: [
+        region,
+        this.ref.newBtn,
+        this.ref.refreshBtn,
+      ],
+    });
+    this._sections.init();
+    this._stopHostGroup = stateSync.on('settings', settings => {
+      let active = settings?.agentPortal?.activeResourceGroup;
+      if (!active || active === this._hostActiveGroup) return;
+      this._hostActiveGroup = active;
+      if (this._groupsLoaded) this.renderBoard();
+    });
     this.loadGroups();
+    // `?view=<section>&layer=<project>` opens a section on a project's layer; `view=policy` (the board and inspector links) opens Routing.
+    this.sub('ROUTER/panel', () => this.#syncSectionRoute());
+    this.sub('ROUTER/query', () => this.#syncSectionRoute());
   }
 
-  _mcpCall(toolName, args = {}) {
-    return mcpCall('agent-pool', toolName, args);
+  destroyCallback() {
+    this._stopHostGroup?.();
+    this._loads.dispose();
+    clearTimeout(this._deleteConfirmTimer);
+    clearTimeout(this._statusTimer);
   }
 
-  async loadGroups({ retry = true } = {}) {
-    try {
-      this._renderBoardMessage('Loading groups...');
-      this.ref.unassigned.hidden = true;
-      let [groups, modelsInfo, agentsInfo] = await Promise.all([
-        this._mcpCall('list_groups', { json: true }),
-        fetch('/api/settings/models').then(res => res.json()).catch(() => ({ userModels: {} })),
-        fetch(`/api/agents?ts=${Date.now()}`, { cache: 'no-store' })
-          .then(res => res.json())
-          .catch(() => ({ agents: [] })),
-      ]);
-      if (typeof groups === 'string') {
-        try { groups = JSON.parse(groups); } catch { groups = []; }
-      }
-      this._modelsByProvider = modelsInfo.userModels || {};
-      this._defaultModelsByProvider = modelsInfo.defaultModels || {};
-      this._codexModelsMetadata = modelsInfo.codexModels || [];
-      this._codexDiscovery = modelsInfo.codexDiscovery || null;
-      this.$.groups = cloneLoadedGroups(groups);
-      this.$.agents = Array.isArray(agentsInfo.agents) ? agentsInfo.agents.map(agent => ({ ...agent })) : [];
-      if (retry && this.$.groups.length === 0) {
-        setTimeout(() => this.loadGroups({ retry: false }), 1000);
-      }
-      this.renderBoard();
-      if (this._codexDiscovery?.error) {
-        this._flashStatus(`Codex model discovery: ${this._codexDiscovery.error}`);
-      }
-    } catch (err) {
-      console.error('Failed to load groups:', err);
-      this._renderBoardMessage(`Error: ${err.message}`);
-    }
+  #syncSectionRoute() {
+    if (getRoute().panel !== 'resource-groups') return;
+    let query = parseQuery(getRoute().query || '');
+    this._sections.show(sectionOf(query.view), query.layer || null);
   }
+
+  _mcpCall(toolName, args = {}, options = {}) {
+    return mcpCall('agent-pool', toolName, args, options);
+  }
+
+  // The first load shows a placeholder; a refresh keeps the groups on screen with a progress bar.
+  /** @returns {Promise<void>} */
+  async loadGroups() {
+    let partial = false;
+    // Models and agents only enrich the groups: without them the groups still show, marked partial.
+    let optional = (request, fallback) => request.catch((error) => {
+      if (isAbortError(error)) throw error;
+      partial = true;
+      return fallback;
+    });
+    let region = this.ref.region;
+    region.setAttribute('failed-text', tPortal(this._groupsLoaded ? 'groups.refreshFailed' : 'groups.loadFailed'));
+    await loadInto(region, this._loads, GROUPS_SCOPE, ({ signal }) => Promise.all([
+      requestJson('/api/settings/groups?bindings=1', { signal, cache: 'no-store' }),
+      optional(requestJson('/api/settings/models', { signal }), { userModels: {} }),
+      optional(requestJson(`/api/agents?ts=${Date.now()}`, {
+        signal,
+        cache: 'no-store',
+      }), { agents: [] }),
+    ]), {
+      apply: ([settingsInfo, modelsInfo, agentsInfo]) => {
+        this._groupsLoaded = true;
+        this._presets = settingsInfo.presets || [];
+        this._hostActiveGroup = settingsInfo.active || null;
+        this._activeGroupName ??= this._hostActiveGroup;
+        this._providers = offeredProviders(PROVIDERS, modelsInfo.providers);
+        this._modelsByProvider = modelsInfo.userModels || {};
+        this._defaultModelsByProvider = modelsInfo.defaultModels || {};
+        this._policyModelsByProvider = modelsInfo.policyModels || {};
+        this._codexModelsMetadata = modelsInfo.codexModels || [];
+        this._codexDiscovery = modelsInfo.codexDiscovery || null;
+        this.$.groups = cloneLoadedGroups(settingsInfo.groups);
+        this.$.agents = Array.isArray(agentsInfo.agents) ? agentsInfo.agents.map(agent => ({ ...agent })) : [];
+        this.renderBoard();
+        // A provider the policy disables is not offered, so its discovery is no concern here.
+        if (this._codexDiscovery?.error && this._providers.includes('codex')) {
+          this._flashStatus(tPortal('groupBoard.discoveryFailed', { error: this._codexDiscovery.error }), 'error');
+        }
+      },
+      isEmpty: () => !this._presets.length && this.$.groups.length === 0,
+      isPartial: () => partial,
+    });
+  }
+
   _modelsFor(provider) {
     return providerModelIds({
       provider,
       apiDefaults: this._defaultModelsByProvider[provider] || [],
-      fallbackDefaults: DEFAULT_MODELS[provider] || ['default'],
+      policyModels: this._policyModelsByProvider[provider] || [],
       userModels: this._modelsByProvider[provider] || [],
       codexModels: this._codexModelsMetadata || [],
     });
   }
 
+  _activeGroup() {
+    let groups = this.$.groups || [];
+    if (!groups.length) {
+      this._activeGroupName = null;
+      return null;
+    }
+    let found = groups.find(item => item.name === this._activeGroupName);
+    if (found) return found;
+    this._activeGroupName = groups[0].name;
+    return groups[0];
+  }
+
+  _ensureGroupRoles(group) {
+    if (!group) return {};
+    if (!group.roles || typeof group.roles !== 'object' || Array.isArray(group.roles)) {
+      group.roles = {};
+    }
+    if (!group.roles.subagent) this.#groupsWithMissingSubagent.add(group);
+    for (let roleKey of DEFAULT_ROLE_COLUMNS) {
+      group.roles[roleKey] ??= emptyRole(group, roleKey);
+    }
+    return group.roles;
+  }
+
+  _roleColumnsFor(group) {
+    let roles = this._ensureGroupRoles(group);
+    let orderedKeys = [
+      ...DEFAULT_ROLE_COLUMNS.filter(key => key in roles),
+      ...Object.keys(roles).filter(key => !DEFAULT_ROLE_COLUMNS.includes(key)),
+    ];
+    return orderedKeys.map((roleKey) => {
+      let entry = roles[roleKey];
+      entry.name = roleKey;
+      entry._isRoleColumn = true;
+      entry._parentGroup = group;
+      return entry;
+    });
+  }
+
+  _renderGroupTabs(groups, activeGroup) {
+    let bar = this.ref.groupTabs;
+    if (!bar) return;
+    bar.hidden = !activeGroup && !this._presets.length;
+    // Each tab also takes a dropped agent, which moves it into that group.
+    let tabs = makeElement('sn-segmented-control');
+    if (activeGroup) tabs.setAttribute('value', activeGroup.name);
+    let names = new Set([...this._presets, ...groups.map(group => group.name)]);
+    tabs.replaceChildren(...[...names].map(name => {
+      let group = groups.find(group => group.name === name);
+      if (!group) {
+        let setup = makeElement('button', '', name + ' +');
+        setup.type = 'button';
+        setup.value = name;
+        setup.title = tPortal('hostControl.setup', { name });
+        return setup;
+      }
+      let tab = makeElement('button', '', group.name);
+      tab.type = 'button';
+      tab.value = group.name;
+      if (!this._cloudAgents()) tab.dataset.agentDropGroup = group.name;
+      if (group.name === this._hostActiveGroup) tab.dataset.hostActive = '';
+      return tab;
+    }));
+    tabs.addEventListener('sn-segmented-change', (event) => {
+      let name = /** @type {CustomEvent} */ (event).detail.value;
+      if (!groups.some(group => group.name === name)) {
+        tabs.setAttribute('value', this._activeGroupName ?? '');
+        this.showCreateForm(name);
+        return;
+      }
+      if (this._activeGroupName === name) return;
+      this._activeGroupName = name;
+      this._clearDeleteIntent(false);
+      this.renderBoard();
+    });
+
+    if (!activeGroup) {
+      bar.replaceChildren(tabs);
+      return;
+    }
+    let actions = makeElement('div', 'gm-group-tabs-actions');
+    let activeControl;
+    if (activeGroup.name === this._hostActiveGroup) {
+      activeControl = makeElement('sn-badge', '', tPortal('groupBoard.active'));
+      activeControl.setAttribute('variant', 'success');
+    } else {
+      activeControl = makeElement('sn-button', '', tPortal('groupBoard.setActive'));
+      activeControl.setAttribute('size', 'sm');
+      activeControl.setAttribute('variant', 'ghost');
+      activeControl.onclick = () => this._setHostActiveGroup(activeGroup.name);
+    }
+
+    let addRoleButton = makeElement('sn-button', '', tPortal('groupBoard.addRole'));
+    addRoleButton.setAttribute('size', 'sm');
+    addRoleButton.setAttribute('variant', 'ghost');
+    addRoleButton.onclick = () => this._addRoleColumn(activeGroup);
+
+    let deleteArmed = this._pendingDeleteGroup === `group:${activeGroup.name}`;
+    let deleteButton = makeIconButton('gm-column-delete');
+    deleteButton.title = tPortal(deleteArmed ? 'groupBoard.deleteConfirm' : 'groupBoard.delete', { name: activeGroup.name });
+    if (deleteArmed) deleteButton.dataset.deleteArmed = 'true';
+    deleteButton.replaceChildren(makeIcon(deleteArmed ? 'delete_forever' : 'delete'));
+    deleteButton.onclick = () => this._requestDeleteGroup(`group:${activeGroup.name}`);
+
+    let copyButton = action => {
+      let control = makeElement('sn-button', '', tPortal('hostControl.' + action));
+      control.setAttribute('size', 'sm');
+      control.setAttribute('variant', 'ghost');
+      control.onclick = () => this.showCreateForm('', action);
+      return control;
+    };
+    actions.replaceChildren(activeControl, addRoleButton, copyButton('clone'));
+    if (!this._presets.includes(activeGroup.name) && activeGroup.name !== this._hostActiveGroup) {
+      actions.append(copyButton('rename'), deleteButton);
+    }
+    bar.replaceChildren(tabs, actions);
+  }
+
+  async _setHostActiveGroup(groupName) {
+    let previous = this._hostActiveGroup;
+    this._hostActiveGroup = groupName;
+    this.renderBoard();
+    try {
+      await this.#saveQueues.get(groupName);
+      await postJson('/api/settings/groups', { action: 'activate', name: groupName });
+      this._flashStatus(tPortal('groupBoard.activeSet', { name: groupName }));
+    } catch (err) {
+      this._hostActiveGroup = previous;
+      this.renderBoard();
+      this._flashStatus(err.message, 'error');
+    }
+  }
+
+  async _addRoleColumn(group) {
+    let raw = (await uiPrompt(tPortal('groupBoard.newRole')))?.trim().toLowerCase();
+    if (!raw) return;
+    let roles = this._ensureGroupRoles(group);
+    if (Object.hasOwn(roles, raw)) return;
+    roles[raw] = emptyRole(group, raw);
+    await this._commitEdit(group, () => {
+      delete roles[raw];
+    });
+  }
+
   renderBoard() {
     let groups = this.$.groups || [];
+    let region = this.ref.region;
+    // An edit that empties or refills the board settles the region; a load in progress settles it itself.
+    if (['ready', 'empty'].includes(region.getAttribute('state'))) {
+      region.setAttribute('state', groups.length || this._presets.length ? 'ready' : 'empty');
+    }
     if (groups.length === 0) {
-      this._renderBoardMessage('No groups found');
+      this._renderGroupTabs([], null);
+      this.ref.board.setBoard({ columns: [] });
+      this.ref.groupAgents.hidden = true;
+      this.ref.unassigned.hidden = true;
       return;
     }
 
+    let activeGroup = this._activeGroup();
+    this._renderGroupTabs(groups, activeGroup);
+    let roleColumns = this._roleColumnsFor(activeGroup);
+
     this.ref.board.setBoard({
-      id: 'resource-groups',
-      title: 'Resource Groups',
-      columns: groups.map(group => ({
-        id: group.name,
-        title: group.name,
-        description: group.description || group.model_tier || 'resource group',
-        count: this._profilesFor(group).length,
-        groupName: group.name,
+      id: `resource-group-${activeGroup.name}`,
+      title: activeGroup.name,
+      columns: roleColumns.map(roleCol => ({
+        id: `${activeGroup.name}:${roleCol.name}`,
+        title: roleCol.name,
+        description: roleCol.model_tier || `${activeGroup.name} · ${roleCol.name}`,
+        count: this._profilesFor(roleCol).length,
+        groupName: roleCol.name,
       })),
     }, {
       renderColumnHeader: (column) => {
-        let group = this._findGroup(column.raw.groupName);
-        if (!group) return null;
-        let rendered = this._renderColumn(group);
+        let roleCol = this._findGroup(column.raw.groupName);
+        if (!roleCol) return null;
+        let rendered = this._renderColumn(roleCol);
         return rendered.querySelector('.gm-column-head');
       },
       renderColumnBody: (column) => {
-        let group = this._findGroup(column.raw.groupName);
-        if (!group) return null;
-        let rendered = this._renderColumn(group);
+        let roleCol = this._findGroup(column.raw.groupName);
+        if (!roleCol) return null;
+        let rendered = this._renderColumn(roleCol);
         return Array.from(rendered.children).slice(1);
       },
     });
+    if (this._cloudAgents()) this.ref.groupAgents.hidden = true;
+    else this._renderGroupAgents(activeGroup);
     this._renderUnassignedAgents(groups);
     this._bindBoard();
   }
 
-  _renderBoardMessage(message) {
-    this.ref.board.setAttribute('empty-text', message);
-    this.ref.board.setBoard({ columns: [] });
+  _cloudAgents() {
+    return Boolean(this.$.agents?.[0]?.columns);
+  }
+
+  _agentColumn(agent, group) {
+    if (!agent.columns) return null;
+    let column = Object.hasOwn(agent.columns, group.name)
+      ? agent.columns[group.name]
+      : agent.resourceGroup;
+    return column && Object.hasOwn(group.roles, column) ? column : null;
   }
 
   _groupAgents(group) {
     return (this.$.agents || [])
-      .filter(agent => agent.resourceGroup === group.name)
+      .filter(agent => !agent.columns && agent.resourceGroup === group.name)
       .sort((a, b) => a.slug.localeCompare(b.slug));
   }
 
   _unassignedAgents(groups) {
     let groupNames = new Set(groups.map(group => group.name));
+    let active = this._activeGroup();
     return (this.$.agents || [])
-      .filter(agent => !agent.resourceGroup || !groupNames.has(agent.resourceGroup))
+      .filter(agent => agent.columns
+        ? !this._agentColumn(agent, active)
+        : !agent.resourceGroup || !groupNames.has(agent.resourceGroup))
       .sort((a, b) => a.slug.localeCompare(b.slug));
   }
 
   _profilesFor(group) {
-    return group.profiles?.length
-      ? group.profiles
-      : [{ provider: group.provider || 'codex', model: group.model || 'default', inherited: true }];
+    if (group.profiles?.length) return group.profiles;
+    if (!group.provider || !group.model) return [];
+    return [{ provider: group.provider, model: group.model, inherited: true }];
+  }
+
+  // Agents belong to a group, not to one of its role columns, so they stand above the board.
+  _renderGroupAgents(group) {
+    let agents = this._groupAgents(group);
+    this._renderAgentStrip(this.ref.groupAgents, {
+      heading: `${tPortal('text.agents')}: ${group.name}`,
+      agents,
+      groupName: group.name,
+    });
+    this.ref.groupAgents.hidden = false;
   }
 
   _renderUnassignedAgents(groups) {
     let agents = this._unassignedAgents(groups);
     let panel = this.ref.unassigned;
-    panel.hidden = agents.length === 0;
-    if (!agents.length) {
+    panel.hidden = !agents.length && !this._cloudAgents();
+    if (panel.hidden) {
       panel.replaceChildren();
       return;
     }
-    let label = makeElement('div', 'gm-section-label', 'Unassigned agents');
+    this._renderAgentStrip(panel, {
+      heading: tPortal('groups.unassignedAgents'),
+      agents,
+      groupName: null,
+    });
+  }
+
+  _renderAgentStrip(panel, { heading, agents, groupName }) {
+    let label = makeElement('sn-section-header');
+    label.setAttribute('heading', heading);
     let list = makeElement('div', 'gm-agent-list gm-agent-list-pool');
-    list.dataset.agentDropGroup = 'none';
-    list.replaceChildren(...agents.map(agent => this._renderAgent(agent, null)));
+    list.dataset.agentDropGroup = groupName || 'none';
+    list.replaceChildren(
+      ...(agents.length
+        ? agents.map(agent => this._renderAgent(agent, groupName))
+        : [makeElement('div', 'gm-agent-empty', tPortal('groupBoard.dropAgents'))]),
+    );
     panel.replaceChildren(label, list);
   }
 
   _renderColumn(group) {
     let profiles = this._profilesFor(group);
     let rotation = group.rotation_mode || 'error_fallback';
-    let provider = group.provider || 'codex';
-    let models = this._modelsFor(provider);
-    let agents = this._groupAgents(group);
 
     let column = makeElement('section', 'gm-column');
     column.dataset.group = group.name;
@@ -209,10 +509,9 @@ export class GroupManager extends Symbiote {
     let title = makeElement('h2', '', group.name);
     let description = group.description ? makeElement('p', 'gm-description', group.description) : null;
     let meta = makeElement('div', 'gm-meta');
-    meta.append(makeElement('span', '', group.model_tier || 'resource group'));
-    meta.append(makeElement('span', '', `${profiles.length} model${profiles.length === 1 ? '' : 's'}`));
-    if (agents.length) meta.append(makeElement('span', '', `${agents.length} agent${agents.length === 1 ? '' : 's'}`));
-    if (group.max_agents) meta.append(makeElement('span', '', `${group.max_agents} max`));
+    meta.append(makeElement('span', '', group.model_tier || tPortal('groupBoard.resourceGroup')));
+    meta.append(makeElement('span', '', countText('groupBoard.models', profiles.length)));
+    if (group.max_agents) meta.append(makeElement('span', '', tPortal('groupBoard.maxAgents', { count: group.max_agents })));
     if (group.policy) meta.append(makeElement('span', '', group.policy));
     if (group.approval_mode) meta.append(makeElement('span', '', group.approval_mode));
     if (group.timeout) meta.append(makeElement('span', '', `${group.timeout}s`));
@@ -222,15 +521,16 @@ export class GroupManager extends Symbiote {
     if (deleteArmed) column.dataset.deleteArmed = 'true';
 
     let deleteButton = makeIconButton('gm-column-delete');
-    deleteButton.title = deleteArmed ? `Click again to delete ${group.name}` : `Delete ${group.name}`;
+    deleteButton.title = tPortal(deleteArmed ? 'groupBoard.deleteConfirm' : 'groupBoard.delete', { name: group.name });
     deleteButton.dataset.deleteGroup = group.name;
     if (deleteArmed) deleteButton.dataset.deleteArmed = 'true';
     deleteButton.replaceChildren(makeIcon(deleteArmed ? 'delete_forever' : 'delete'));
-    header.replaceChildren(titleWrap, deleteButton);
+    // A default role column is always part of a group: deleting it would only bring it back.
+    header.replaceChildren(...[titleWrap, DEFAULT_ROLE_COLUMNS.includes(group.name) ? null : deleteButton].filter(Boolean));
 
     let config = makeElement('div', 'gm-column-config');
     let rotationLabel = document.createElement('label');
-    let rotationText = makeElement('span', '', 'Rotation');
+    let rotationText = makeElement('span', '', tPortal('text.rotation'));
     let rotationSelect = document.createElement('select');
     rotationSelect.dataset.field = 'rotation_mode';
     rotationSelect.dataset.group = group.name;
@@ -238,23 +538,23 @@ export class GroupManager extends Symbiote {
       makeOption('error_fallback', rotation === 'error_fallback'),
       makeOption('round_robin', rotation === 'round_robin'),
     );
-    rotationSelect.options[0].textContent = 'fallback on error';
-    rotationSelect.options[1].textContent = 'task round robin';
+    rotationSelect.options[0].textContent = tPortal('text.fallbackOnError');
+    rotationSelect.options[1].textContent = tPortal('text.taskRoundRobin');
     rotationLabel.replaceChildren(rotationText, rotationSelect);
 
     let maxLabel = document.createElement('label');
-    let maxText = makeElement('span', '', 'Max');
+    let maxText = makeElement('span', '', tPortal('text.max'));
     let maxInput = document.createElement('input');
     maxInput.dataset.field = 'max_agents';
     maxInput.dataset.group = group.name;
     maxInput.type = 'number';
     maxInput.min = '1';
     maxInput.value = group.max_agents || '';
-    maxInput.placeholder = 'unlimited';
+    maxInput.placeholder = tPortal('groupBoard.unlimited');
     maxLabel.replaceChildren(maxText, maxInput);
 
     let approvalLabel = document.createElement('label');
-    let approvalText = makeElement('span', '', 'Access');
+    let approvalText = makeElement('span', '', tPortal('groupBoard.access'));
     let approvalSelect = document.createElement('select');
     approvalSelect.dataset.field = 'approval_mode';
     approvalSelect.dataset.group = group.name;
@@ -262,70 +562,96 @@ export class GroupManager extends Symbiote {
     approvalLabel.replaceChildren(approvalText, approvalSelect);
 
     let timeoutLabel = document.createElement('label');
-    let timeoutText = makeElement('span', '', 'Timeout');
+    let timeoutText = makeElement('span', '', tPortal('groupBoard.timeout'));
     let timeoutInput = document.createElement('input');
     timeoutInput.dataset.field = 'timeout';
     timeoutInput.dataset.group = group.name;
     timeoutInput.type = 'number';
     timeoutInput.min = '0';
     timeoutInput.value = group.timeout || '';
-    timeoutInput.placeholder = 'default';
+    timeoutInput.placeholder = tPortal('groupBoard.default');
     timeoutLabel.replaceChildren(timeoutText, timeoutInput);
 
     config.replaceChildren(rotationLabel, maxLabel, approvalLabel, timeoutLabel);
 
-    let agentSection = makeElement('div', 'gm-agent-section');
-    let agentLabel = makeElement('div', 'gm-section-label', 'Agents');
-    let agentList = makeElement('div', 'gm-agent-list');
-    agentList.dataset.agentDropGroup = group.name;
-    agentList.replaceChildren(
-      ...(agents.length
-        ? agents.map(agent => this._renderAgent(agent, group.name))
-        : [makeElement('div', 'gm-agent-empty', 'Drop agents here')]),
-    );
-    agentSection.replaceChildren(agentLabel, agentList);
+    let tolerances = makeElement('details', 'gm-tolerances');
+    let tolerancesTitle = document.createElement('summary');
+    tolerancesTitle.textContent = tPortal('groupBoard.tolerances');
+    tolerances.replaceChildren(tolerancesTitle, ...TOLERANCE_FIELDS.map(([key, unit]) => {
+      let label = document.createElement('label');
+      let text = makeElement('span', '', tPortal(`groupBoard.tolerance.${key}`));
+      let input = document.createElement('input');
+      input.type = 'number';
+      input.min = '1';
+      input.dataset.tolerance = key;
+      input.dataset.group = group.name;
+      input.value = group.tolerances?.[key] ?? '';
+      input.placeholder = tPortal('groupBoard.default');
+      input.title = unit === 'ms' ? tPortal('groupBoard.toleranceMs') : tPortal('groupBoard.toleranceCount');
+      label.replaceChildren(text, input);
+      return label;
+    }));
+    config.append(tolerances);
 
     let profileList = makeElement('div', 'gm-profile-list');
     profileList.dataset.dropGroup = group.name;
     profileList.replaceChildren(
       ...profiles.map((profile, index) => this._renderProfile(group, profile, index)),
     );
+    if (!profiles.length) {
+      profileList.append(makeElement('div', 'gm-agent-empty', tPortal('hostControl.missing')));
+    }
 
+    let providers = this._providers ?? PROVIDERS;
+    let provider = profiles[0]?.provider ?? group.provider;
+    let addProvider = providers.includes(provider) ? provider : providers[0] || '';
+    let addModels = addProvider ? this._modelsFor(addProvider) : [];
     let addProfile = makeElement('div', 'gm-add-profile');
-    addProfile.dataset.provider = provider;
+    addProfile.dataset.provider = addProvider;
     let providerSelect = document.createElement('select');
     providerSelect.dataset.addProvider = group.name;
-    providerSelect.replaceChildren(...PROVIDERS.map(p => makeOption(p, p === provider)));
+    providerSelect.setAttribute('aria-label', tPortal('groupBoard.provider'));
+    providerSelect.replaceChildren(...providers.map(p => makeOption(p, p === addProvider)));
 
     let modelSelect = document.createElement('select');
     modelSelect.dataset.addModel = group.name;
-    modelSelect.replaceChildren(...models.map(m => makeOption(m)));
+    modelSelect.setAttribute('aria-label', tPortal('groupBoard.model'));
+    modelSelect.replaceChildren(...addModels.map(m => makeOption(m)));
 
-    let activeModel = models[0] || 'default';
+    let activeModel = addModels[0] || 'default';
 
     let reasoningSelect = document.createElement('select');
     reasoningSelect.dataset.addReasoning = group.name;
-    reasoningSelect.title = 'Provider reasoning effort';
-    let reasoningLevels = modelReasoningEfforts(provider, activeModel, this._codexModelsMetadata);
+    reasoningSelect.title = tPortal('groupBoard.reasoningEffort');
+    let reasoningLevels = modelReasoningEfforts(addProvider, activeModel, this._codexModelsMetadata);
     reasoningSelect.replaceChildren(...reasoningLevels.map(level => makeOption(level)));
     reasoningSelect.hidden = reasoningLevels.length === 0;
     reasoningSelect.disabled = reasoningLevels.length === 0;
 
     let serviceTierSelect = document.createElement('select');
     serviceTierSelect.dataset.addServiceTier = group.name;
-    serviceTierSelect.title = 'Service tier';
-    let serviceTiers = modelServiceTiers(provider, activeModel, this._codexModelsMetadata);
+    serviceTierSelect.title = tPortal('groupBoard.serviceTier');
+    let serviceTiers = modelServiceTiers(addProvider, activeModel, this._codexModelsMetadata);
     serviceTierSelect.replaceChildren(...serviceTiers.map(tier => makeOption(tier)));
     serviceTierSelect.hidden = serviceTiers.length === 0;
     serviceTierSelect.disabled = serviceTiers.length === 0;
 
     let addButton = makeIconButton();
-    addButton.title = 'Add profile';
+    addButton.title = tPortal('groupBoard.addProfile');
     addButton.dataset.addProfile = group.name;
     addButton.replaceChildren(makeIcon('add'));
     addProfile.replaceChildren(providerSelect, modelSelect, reasoningSelect, serviceTierSelect, addButton);
 
-    column.replaceChildren(header, agentSection, config, profileList, addProfile);
+    column.replaceChildren(header, config, profileList, addProfile);
+    if (this._cloudAgents()) {
+      let active = this._activeGroup();
+      let agents = this.$.agents.filter(agent => this._agentColumn(agent, active) === group.name);
+      let list = makeElement('div', 'gm-agent-list');
+      list.dataset.agentDropGroup = group.name;
+      list.replaceChildren(...agents.map(agent => this._renderAgent(agent, group.name)));
+      if (!agents.length) list.append(makeElement('div', 'gm-agent-empty', tPortal('groupBoard.dropAgents')));
+      column.append(list);
+    }
     return column;
   }
 
@@ -344,14 +670,14 @@ export class GroupManager extends Symbiote {
     let main = makeElement('div', 'gm-agent-main');
     let slug = makeElement('div', 'gm-agent-slug', agent.slug);
     let meta = makeElement('div', 'gm-agent-meta');
-    meta.append(makeElement('span', '', agent.role || 'agent'));
+    meta.append(makeElement('span', '', agent.role || tPortal('groupBoard.agentRole')));
     if (agent.slug === DEFAULT_CHAT_AGENT) {
-      meta.append(makeElement('span', 'gm-agent-default', 'default chat'));
+      meta.append(makeElement('span', 'gm-agent-default', tPortal('groupBoard.defaultChat')));
     }
     main.replaceChildren(slug, meta);
 
     let editButton = makeIconButton('gm-agent-edit');
-    editButton.title = `Edit ${agent.slug} markdown`;
+    editButton.title = tPortal('groupBoard.editAgent', { slug: agent.slug });
     editButton.dataset.agentEdit = agent.slug;
     editButton.draggable = false;
     editButton.replaceChildren(makeIcon('edit_note'));
@@ -392,7 +718,7 @@ export class GroupManager extends Symbiote {
     }
 
     let removeButton = makeIconButton('gm-profile-remove');
-    removeButton.title = 'Remove profile';
+    removeButton.title = tPortal('text.removeProfile');
     removeButton.dataset.removeGroup = group.name;
     removeButton.dataset.removeIndex = String(index);
     removeButton.replaceChildren(makeIcon('close'));
@@ -408,14 +734,25 @@ export class GroupManager extends Symbiote {
         let previous = group[el.dataset.field];
         let value = el.type === 'number' ? (el.value ? Number(el.value) : null) : el.value;
         group[el.dataset.field] = value;
-        this.renderBoard();
-        try {
-          await this._saveGroup(group, `${group.name} saved`);
-        } catch (err) {
+        await this._commitEdit(group, () => {
           group[el.dataset.field] = previous;
-          this.renderBoard();
-          this._flashStatus(`Failed to save ${group.name}: ${err.message}`);
-        }
+        });
+      };
+    });
+
+    this.ref.board.querySelectorAll('[data-tolerance]').forEach(el => {
+      el.onchange = async () => {
+        let group = this._findGroup(el.dataset.group);
+        if (!group) return;
+        let previous = group.tolerances;
+        let next = { ...previous };
+        let value = Number(el.value);
+        if (el.value && Number.isInteger(value) && value >= 1) next[el.dataset.tolerance] = value;
+        else delete next[el.dataset.tolerance];
+        group.tolerances = Object.keys(next).length ? next : null;
+        await this._commitEdit(group, () => {
+          group.tolerances = previous;
+        });
       };
     });
 
@@ -469,7 +806,7 @@ export class GroupManager extends Symbiote {
       btn.onclick = () => this._requestDeleteGroup(btn.dataset.deleteGroup);
     });
 
-    this.querySelectorAll('[data-agent-edit]').forEach(btn => {
+    /** @type {NodeListOf<HTMLElement>} */ (this.querySelectorAll('[data-agent-edit]')).forEach(btn => {
       btn.onclick = (event) => {
         event.preventDefault();
         event.stopPropagation();
@@ -484,7 +821,11 @@ export class GroupManager extends Symbiote {
           event.preventDefault();
           return;
         }
-        this._dragProfile = { groupName: card.dataset.group, index: Number(card.dataset.index) };
+        this._dragProfile = {
+          group: this._activeGroup(),
+          role: card.dataset.group,
+          index: Number(card.dataset.index),
+        };
         event.dataTransfer.effectAllowed = 'move';
       };
       card.ondragend = () => {
@@ -515,9 +856,9 @@ export class GroupManager extends Symbiote {
       };
     });
 
-    this.querySelectorAll('.gm-agent-card').forEach(card => {
+    /** @type {NodeListOf<HTMLElement>} */ (this.querySelectorAll('.gm-agent-card')).forEach(card => {
       card.ondragstart = (event) => {
-        if (event.target?.closest?.('[data-agent-edit]')) {
+        if (/** @type {Element | null} */ (event.target)?.closest?.('[data-agent-edit]')) {
           event.preventDefault();
           return;
         }
@@ -533,7 +874,7 @@ export class GroupManager extends Symbiote {
       };
     });
 
-    this.querySelectorAll('[data-agent-drop-group]').forEach(list => {
+    /** @type {NodeListOf<HTMLElement>} */ (this.querySelectorAll('[data-agent-drop-group]')).forEach(list => {
       list.ondragover = (event) => {
         if (!this._dragAgent) return;
         event.preventDefault();
@@ -560,8 +901,12 @@ export class GroupManager extends Symbiote {
     window.location.hash = buildHash('skills', '', params);
   }
 
+  // Board controls name a role column of the group on screen (prepared by _roleColumnsFor); other callers name a group.
   _findGroup(name) {
-    return (this.$.groups || []).find(group => group.name === name);
+    let groups = this.$.groups || [];
+    let roles = groups.find(group => group.name === this._activeGroupName)?.roles;
+    if (roles && Object.hasOwn(roles, name)) return roles[name];
+    return groups.find(group => group.name === name);
   }
 
   _syncAddProfileControls(providerEl, modelEl, reasoningEl, serviceTierEl) {
@@ -636,9 +981,12 @@ export class GroupManager extends Symbiote {
     let modelEl = this.ref.board.querySelector(`[data-add-model="${CSS.escape(groupName)}"]`);
     let reasoningEl = this.ref.board.querySelector(`[data-add-reasoning="${CSS.escape(groupName)}"]`);
     let serviceTierEl = this.ref.board.querySelector(`[data-add-service-tier="${CSS.escape(groupName)}"]`);
-    let previousProfiles = this._normalProfiles(group).map(profile => ({ ...profile }));
-    let provider = providerEl?.value || group.provider || 'codex';
-    let nextProfile = { provider, model: modelEl?.value || 'default' };
+    let provider = providerEl?.value;
+    if (!provider || !modelEl?.value) {
+      this._flashStatus(tPortal('hostControl.missing'), 'error');
+      return;
+    }
+    let nextProfile = { provider, model: modelEl.value };
 
     if (reasoningEl && !reasoningEl.disabled && !reasoningEl.hidden) {
       let val = reasoningEl.value;
@@ -661,7 +1009,7 @@ export class GroupManager extends Symbiote {
           let supported = Array.isArray(meta.supportedReasoningEfforts) &&
             meta.supportedReasoningEfforts.some(e => e.reasoningEffort === nextProfile.reasoningEffort);
           if (!supported) {
-            this._flashStatus(`Invalid reasoning effort: ${nextProfile.reasoningEffort} is not supported by ${nextProfile.model}`);
+            this._flashStatus(tPortal('groupBoard.invalidReasoning', { value: nextProfile.reasoningEffort, model: nextProfile.model }), 'error');
             return;
           }
         }
@@ -669,108 +1017,180 @@ export class GroupManager extends Symbiote {
           let supported = Array.isArray(meta.serviceTiers) &&
             meta.serviceTiers.some(t => t.id === nextProfile.serviceTier);
           if (!supported) {
-            this._flashStatus(`Invalid service tier: ${nextProfile.serviceTier} is not supported by ${nextProfile.model}`);
+            this._flashStatus(tPortal('groupBoard.invalidServiceTier', { value: nextProfile.serviceTier, model: nextProfile.model }), 'error');
             return;
           }
         }
       }
     }
 
-    group.profiles = this._normalProfiles(group);
-    group.profiles.push(nextProfile);
-    this.renderBoard();
-    try {
-      await this._saveGroup(group, `${group.name} saved`);
-    } catch (err) {
-      group.profiles = previousProfiles;
-      this.renderBoard();
-      this._flashStatus(`Failed to save ${group.name}: ${err.message}`);
-    }
+    let profiles = [...this._normalProfiles(group), nextProfile];
+    await this._commitEdit(group, setProfiles(group, profiles));
   }
 
   async _removeProfile(groupName, index) {
     let group = this._findGroup(groupName);
     if (!group) return;
-    let previousProfiles = this._normalProfiles(group).map(profile => ({ ...profile }));
-    group.profiles = this._normalProfiles(group);
-    group.profiles.splice(index, 1);
-    this.renderBoard();
-    try {
-      await this._saveGroup(group, `${group.name} saved`);
-    } catch (err) {
-      group.profiles = previousProfiles;
-      this.renderBoard();
-      this._flashStatus(`Failed to save ${group.name}: ${err.message}`);
-    }
+    let profiles = this._normalProfiles(group);
+    if (!profiles[index]) return;
+    profiles.splice(index, 1);
+    await this._commitEdit(group, setProfiles(group, profiles));
   }
 
-  async _moveProfile(targetGroupName, targetIndex = Number.POSITIVE_INFINITY) {
+  async _moveProfile(targetRole, targetIndex = Number.POSITIVE_INFINITY) {
     if (!this._dragProfile) return;
-    let source = this._findGroup(this._dragProfile.groupName);
-    let target = this._findGroup(targetGroupName);
-    if (!source || !target) return;
+    let { group, role, index } = this._dragProfile;
+    if (!group || group !== this._activeGroup()) return;
+    if (!Object.hasOwn(group.roles, role) || !Object.hasOwn(group.roles, targetRole)) return;
+    let source = group.roles[role];
+    let target = group.roles[targetRole];
     let sourceProfiles = this._normalProfiles(source);
-    let profile = sourceProfiles[this._dragProfile.index];
+    let profile = sourceProfiles[index];
     if (!profile) return;
     let targetProfiles = source === target ? sourceProfiles : this._normalProfiles(target);
     let nextIndex = Number.isFinite(targetIndex) ? targetIndex : targetProfiles.length;
     nextIndex = Math.max(0, Math.min(nextIndex, targetProfiles.length));
-    sourceProfiles.splice(this._dragProfile.index, 1);
-    if (source === target) {
-      if (nextIndex > this._dragProfile.index) nextIndex -= 1;
-      if (nextIndex === this._dragProfile.index) {
-        source.profiles = sourceProfiles;
-        source.profiles.splice(this._dragProfile.index, 0, profile);
-        return;
-      }
-      sourceProfiles.splice(nextIndex, 0, profile);
-      source.profiles = sourceProfiles;
-    } else {
-      source.profiles = sourceProfiles;
-      targetProfiles.splice(nextIndex, 0, { ...profile });
-      target.profiles = targetProfiles;
-    }
-    this.renderBoard();
-    await Promise.all(source === target ? [this._saveGroup(source)] : [this._saveGroup(source), this._saveGroup(target)]);
+    if (source === target && nextIndex > index) nextIndex -= 1;
+    if (source === target && nextIndex === index) return;
+    sourceProfiles.splice(index, 1);
+    targetProfiles.splice(nextIndex, 0, profile);
+    let undoSource = setProfiles(source, sourceProfiles);
+    let undoTarget = source === target ? null : setProfiles(target, targetProfiles);
+    await this._commitEdit(group, () => {
+      undoSource();
+      undoTarget?.();
+    });
   }
 
   async _moveAgent(targetGroupName) {
     if (!this._dragAgent) return;
     let target = targetGroupName === 'none' ? null : targetGroupName;
     let agent = (this.$.agents || []).find(item => item.slug === this._dragAgent.slug);
-    if (!agent || (agent.resourceGroup || null) === target) return;
-    let previous = agent.resourceGroup || null;
-    agent.resourceGroup = target;
+    if (!agent) return;
+    let active = this._activeGroup();
+    let previous = agent.columns ? this._agentColumn(agent, active) : agent.resourceGroup || null;
+    if (previous === target) return;
+    let group = agent.columns ? active.name : null;
+    let queue = this.#agentMoves.get(agent.slug) ?? {
+      tail: Promise.resolve(),
+      confirmed: agent.columns ?? previous,
+    };
+    if (group) agent.columns = { ...agent.columns, [group]: target };
+    else agent.resourceGroup = target;
     this.renderBoard();
-    try {
-      let response = await fetch('/api/agents/resource-group', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          agent: agent.slug,
-          resourceGroup: target || 'none',
-        }),
+    let move = async () => {
+      if (group && target) {
+        await this.#saveQueues.get(group);
+        if (target === 'subagent' && this.#groupsWithMissingSubagent.has(active)) {
+          await this._saveGroup(active);
+        }
+      }
+      let data = await postJson('/api/agents/resource-group', {
+        agent: agent.slug,
+        resourceGroup: group || target || 'none',
+        column: group ? target : undefined,
       });
-      let data = await response.json().catch(() => ({}));
-      if (!response.ok || data.error) throw new Error(data.error || `HTTP ${response.status}`);
-      agent.resourceGroup = data.agent?.resourceGroup || null;
-      this._flashStatus(`${agent.slug} saved`);
-      this.renderBoard();
+      if (data.error) throw new Error(data.error);
+      queue.confirmed = group
+        ? { ...queue.confirmed, [group]: target }
+        : data.agent.resourceGroup;
+    };
+    let saving = queue.tail.then(move, move);
+    queue.tail = saving;
+    this.#agentMoves.set(agent.slug, queue);
+    try {
+      await saving;
+      this._flashStatus(tPortal('groupBoard.saved', { name: agent.slug }));
     } catch (err) {
-      agent.resourceGroup = previous;
-      this.renderBoard();
-      this._flashStatus(`Failed to move ${agent.slug}: ${err.message}`);
+      this._flashStatus(tPortal('groupBoard.moveFailed', {
+        agent: agent.slug,
+        message: err.message,
+      }), 'error');
+    } finally {
+      if (queue.tail === saving) {
+        this.#agentMoves.delete(agent.slug);
+        if (group) agent.columns = queue.confirmed;
+        else agent.resourceGroup = queue.confirmed;
+        this.renderBoard();
+      }
     }
   }
 
-  async _saveGroup(group, message = '') {
+  /**
+   * @param {{ name: string, _parentGroup?: { name: string } }} entry
+   * @param {() => void} rollback
+   */
+  async _commitEdit(entry, rollback) {
+    let group = entry._parentGroup || entry;
+    let pending = this.#pendingEdits.get(group) ?? [];
+    this.#pendingEdits.set(group, pending);
+    pending.push(rollback);
+    this.renderBoard();
+    try {
+      await this._saveGroup(group);
+      pending.splice(0, pending.indexOf(rollback) + 1);
+      this._flashStatus(tPortal('groupBoard.saved', { name: group.name }));
+    } catch (err) {
+      if (pending.at(-1) === rollback) {
+        this.#pendingEdits.delete(group);
+        for (let undo of pending.reverse()) undo();
+        this.renderBoard();
+      }
+      this._flashStatus(tPortal('groupBoard.saveFailed', {
+        names: group.name,
+        message: err.message,
+      }), 'error');
+    }
+  }
+
+  _saveGroup(group) {
+    let payload = this._groupPayload(group);
+    let previous = this.#saveQueues.get(group.name) ?? Promise.resolve();
+    let save = async () => {
+      let result = await this._mcpCall('create_group', payload);
+      if (payload.roles && Object.hasOwn(payload.roles, 'subagent')) {
+        this.#groupsWithMissingSubagent.delete(group);
+      }
+      return result;
+    };
+    let saving = previous.then(save, save);
+    this.#saveQueues.set(group.name, saving);
+    return saving.finally(() => {
+      if (this.#saveQueues.get(group.name) === saving) this.#saveQueues.delete(group.name);
+    });
+  }
+
+  _groupPayload(group) {
     let profiles = this._normalProfiles(group);
     let first = profiles[0] || null;
-    await this._mcpCall('create_group', {
+    let roles = undefined;
+    if (group.roles && typeof group.roles === 'object') {
+      roles = {};
+      for (let [roleKey, entry] of Object.entries(group.roles)) {
+        if (!entry || typeof entry !== 'object') continue;
+        let roleProfiles = this._normalProfiles(entry);
+        let roleFirst = roleProfiles[0] || null;
+        roles[roleKey] = {
+          provider: roleFirst?.provider || entry.provider || undefined,
+          model: roleFirst?.model || entry.model || undefined,
+          profiles: roleProfiles,
+          reasoningEffort: entry.reasoningEffort ?? undefined,
+          approval_mode: entry.approval_mode || undefined,
+          max_agents: entry.max_agents || undefined,
+          timeout: entry.timeout ?? undefined,
+          allowed_tools: entry.allowed_tools ?? entry.allowedTools ?? undefined,
+          rotation_mode: entry.rotation_mode || 'error_fallback',
+          tolerances: entry.tolerances ?? undefined,
+        };
+      }
+    }
+    return {
       name: group.name,
-      provider: first?.provider || group.provider || 'codex',
-      model: first?.model || group.model || null,
+      provider: first?.provider || group.provider || undefined,
+      model: first?.model || group.model || undefined,
       profiles,
+      roles,
+      reasoningEffort: group.reasoningEffort || undefined,
       runner: group.runner || undefined,
       skill: group.skill || undefined,
       policy: group.policy || undefined,
@@ -778,10 +1198,12 @@ export class GroupManager extends Symbiote {
       max_agents: group.max_agents || undefined,
       timeout: group.timeout ?? undefined,
       include_dirs: group.include_dirs || undefined,
+      allowed_tools: group.allowed_tools ?? group.allowedTools ?? undefined,
+      opencode_catalog_override: group.opencode_catalog_override ?? undefined,
       rotation_mode: group.rotation_mode || 'error_fallback',
+      tolerances: group.tolerances ?? undefined,
       model_tier: group.model_tier || undefined,
-    });
-    if (message) this._flashStatus(message);
+    };
   }
 
   _requestDeleteGroup(groupName) {
@@ -794,7 +1216,7 @@ export class GroupManager extends Symbiote {
     this._pendingDeleteGroup = groupName;
     clearTimeout(this._deleteConfirmTimer);
     this.renderBoard();
-    this._flashStatus(`Click delete again to delete ${groupName}`);
+    this._flashStatus(tPortal('groupBoard.deleteArmed', { name: groupName.replace(/^group:/, '') }));
     this._deleteConfirmTimer = setTimeout(() => {
       if (this._pendingDeleteGroup !== groupName) return;
       this._clearDeleteIntent();
@@ -808,41 +1230,110 @@ export class GroupManager extends Symbiote {
     if (render) this.renderBoard();
   }
 
-  async _deleteGroup(groupName) {
-    let group = this._findGroup(groupName);
-    if (!group) return;
+  // `group:<name>` comes from the tab bar and removes the group; a bare name removes a role column.
+  async _deleteGroup(target) {
     this._clearDeleteIntent(false);
+    if (!target.startsWith('group:')) {
+      let activeGroup = this._activeGroup();
+      if (DEFAULT_ROLE_COLUMNS.includes(target) || !activeGroup?.roles
+        || !Object.hasOwn(activeGroup.roles, target)) return;
+      let previous = activeGroup.roles[target];
+      delete activeGroup.roles[target];
+      await this._commitEdit(activeGroup, () => {
+        activeGroup.roles[target] = previous;
+      });
+      return;
+    }
+    let groupName = target.slice('group:'.length);
     let previousGroups = this.$.groups || [];
+    if (!previousGroups.some(item => item.name === groupName)) return;
+    let previousActive = this._activeGroupName;
     this.$.groups = previousGroups.filter(item => item.name !== groupName);
     this.renderBoard();
     try {
       await this._mcpCall('delete_group', { name: groupName });
-      this._flashStatus(`${groupName} deleted`);
-      await this.loadGroups({ retry: false });
+      this._flashStatus(tPortal('groupBoard.deleted', { name: groupName }));
+      await this.loadGroups();
     } catch (err) {
       this.$.groups = previousGroups;
+      this._activeGroupName = previousActive;
       this.renderBoard();
-      this._flashStatus(`Failed to delete ${groupName}: ${err.message}`);
+      this._flashStatus(tPortal('groupBoard.deleteFailed', { name: groupName, message: err.message }), 'error');
     }
   }
 
-  showCreateForm() {
-    let name = window.prompt('Group name');
-    if (!name) return;
-    this._mcpCall('create_group', {
-      name,
-      provider: 'codex',
-      model: 'default',
-      profiles: [{ provider: 'codex', model: 'default' }],
-      rotation_mode: 'error_fallback',
-      approval_mode: 'yolo',
-      timeout: 600,
-    }).then(() => this.loadGroups()).catch(err => window.alert(`Failed to create group: ${err.message}`));
+  /**
+   * @param {string} [preset]
+   * @param {string} [action]
+   * @returns {Promise<void>}
+   */
+  async showCreateForm(preset = '', action = 'create') {
+    let button = this.ref.newBtn;
+    if (button.loading) return;
+    let source = this._activeGroupName;
+    let typedName = preset || (await uiPrompt(tPortal(action === 'create' ? 'groups.new' : 'hostControl.' + action)))?.trim();
+    if (!typedName) return;
+    // Agent Pool accepts only kebab-case names for new groups, so convert what was typed.
+    let name = typedName.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
+    if (!name) {
+      this._flashStatus(tPortal('groupBoard.createFailed', { message: `"${typedName}" has no letters or digits to build a kebab-case name.` }), 'error');
+      return;
+    }
+    if (this.$.groups.some(group => group.name === name)) {
+      this._flashStatus(tPortal('hostControl.exists'), 'error');
+      return;
+    }
+    button.loading = true;
+    try {
+      if (action !== 'create') {
+        await this.#saveQueues.get(source);
+        await postJson('/api/settings/groups', { action, name: source, target: name });
+        this._activeGroupName = name;
+        await this.loadGroups();
+        return;
+      }
+      let selected = this._providers?.map(provider => ({
+        provider,
+        model: this._modelsFor(provider).find(model => model?.trim() && !/^(auto|default)$/i.test(model.trim())),
+      })).find(item => item.model);
+      if (!selected) throw new Error(tPortal('hostControl.missing'));
+      let { provider: defaultProv, model: defaultMod } = selected;
+      if (!await uiConfirm(tPortal('hostControl.confirm', { name, provider: defaultProv, model: defaultMod }))) return;
+      let baseProfile = { provider: defaultProv, model: defaultMod };
+      let roles = Object.fromEntries(DEFAULT_ROLE_COLUMNS.map(roleKey => [roleKey, {
+        provider: defaultProv,
+        model: defaultMod,
+        profiles: [{ ...baseProfile }],
+        rotation_mode: 'error_fallback',
+        approval_mode: roleKey === 'audit' || roleKey === 'consult' ? 'plan' : 'auto_edit',
+        timeout: 600,
+      }]));
+      await this._mcpCall('create_group', {
+        name,
+        provider: defaultProv,
+        model: defaultMod,
+        profiles: [baseProfile],
+        roles,
+        rotation_mode: 'error_fallback',
+        approval_mode: 'auto_edit',
+        timeout: 600,
+      });
+      this._activeGroupName = name;
+      await this.loadGroups();
+    } catch (err) {
+      this._flashStatus(tPortal('groupBoard.createFailed', { message: err.message }), 'error');
+    } finally {
+      button.loading = false;
+    }
   }
 
-  _flashStatus(message) {
+  // An error stays visible until the next status; other statuses fade.
+  _flashStatus(message, kind = '') {
+    let isError = kind === 'error';
     this.ref.status.textContent = message;
+    this.ref.status.toggleAttribute('error', isError);
     clearTimeout(this._statusTimer);
+    if (isError) return;
     this._statusTimer = setTimeout(() => { this.ref.status.textContent = ''; }, 2500);
   }
 }

@@ -1,6 +1,6 @@
 import { Symbiote, html } from '@symbiotejs/symbiote';
-import 'symbiote-ui/ui';
-import { bindListItemSelect, syncListItem } from 'symbiote-ui/ui';
+import { bindListItemSelect, syncListItem } from 'symbiote-ui/ui/helpers';
+import 'symbiote-ui/ui/list';
 
 export class WorkflowItem extends Symbiote {
   init$ = {
@@ -17,6 +17,8 @@ export class WorkflowItem extends Symbiote {
   }
 
   #syncListItem() {
+    // The narrow list column cuts long workflow names; the host title keeps the full name reachable.
+    this.title = this.$.name;
     let listItem = syncListItem(this, {
       label: this.$.name,
       description: this.$.stepCountText,

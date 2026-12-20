@@ -297,7 +297,7 @@ describe('workflow escalation driver — return wake (S9–S10)', () => {
     assert.ok(service.getCard(owner.id).metadata.returns[0].consumedAt, 'the routed return is consumed once');
   });
 
-  it('a dormant orchestrator resting in quality-audit is re-engaged out of it (governed rework)', async () => {
+  it('a dormant orchestrator resting in quality-audit is re-engaged where it rests', async () => {
     let ledger = makeLedgerProxy({ groupLimits: { impl: 5 } });
     let service = makeService(ledger.proxy);
     relaxBoardPreChecks(service);
@@ -305,8 +305,7 @@ describe('workflow escalation driver — return wake (S9–S10)', () => {
     let board = service.ensureBoard();
 
     // A finished orchestrator rests in quality-audit (idle) carrying a routed join return to deliver, but
-    // NO escalation and NO failed audit — the rework-to-ready edge would block without the daemon's
-    // re-engagement authorization. The driver must still move it out of quality-audit to re-orchestrate.
+    // NO escalation and NO failed audit. The driver runs an orchestrator turn on it without moving it.
     let owner = makeReadyCard(service, { title: 'dormant-owner', resourceGroup: 'impl' });
     let base = sg.get(`workflowCards/${owner.id}`);
     sg.commit([{ op: 'set', path: `workflowCards/${owner.id}`, value: {
@@ -316,7 +315,9 @@ describe('workflow escalation driver — return wake (S9–S10)', () => {
 
     let r = await service.reconcileWorkflowEscalations({ boardId: board.id }, { proxyManager: ledger.proxy });
     assert.equal(r.reengaged.length, 1, 'the dormant orchestrator is re-engaged');
-    assert.notEqual(service.getCard(owner.id).columnId, 'quality-audit', 'the governed rework moved it out of quality-audit to re-orchestrate');
+    assert.equal(service.getCard(owner.id).columnId, 'quality-audit', 'the board moves no card');
+    let turn = Object.values(sg.get('workflowRuns')).find(run => run.cardId === owner.id && run.status === 'running');
+    assert.equal(turn?.roleRouting?.stage, 'orchestrate', 'the orchestrator turn runs on it');
   });
 
   it('a human/agent transition cannot self-authorize the rework edge (daemon-only flag)', () => {
@@ -626,16 +627,15 @@ describe('workflow escalation driver — return wake (S9–S10)', () => {
     assert.notEqual(after.columnId, 'rejected', 'the escalated card is NOT auto-rejected while paused');
   });
 
-  it('AU04: a return-only wake whose dispatch is blocked keeps its return unconsumed (retries, not lost)', async () => {
+  it('AU04: a publish-held card with a queued return is a named hold: not dispatched, the return stays unconsumed', async () => {
     let ledger = makeLedgerProxy({ groupLimits: { impl: 5 } });
     let service = makeService(ledger.proxy);
     relaxBoardPreChecks(service);
     service.updateWorkflowBoard({ patch: { automation: { recovery: 'auto', returnWake: 'auto' } }, actor: 'test', reason: 'auto' });
     let board = service.ensureBoard();
-    // A card parked in commit-publish (there is no commit-publish -> ready edge), carrying a queued
-    // wake-driving return. The driver tries to route it to `ready`, the transition is blocked, so the
-    // dispatch does not deliver — the return must NOT be consumed-and-dropped.
-    let card = makeReadyCard(service, { title: 'blocked-dispatch', resourceGroup: 'impl' });
+    // A card resting in commit-publish is a named hold (an owner action is due), carrying a queued soft
+    // return. The return waits for the owner: the card is not dispatched and the return is not consumed.
+    let card = makeReadyCard(service, { title: 'publish-held', resourceGroup: 'impl' });
     let base = sg.get(`workflowCards/${card.id}`);
     sg.commit([{ op: 'set', path: `workflowCards/${card.id}`, value: {
       ...base, columnId: 'commit-publish', lifecycle: 'idle',
@@ -643,9 +643,8 @@ describe('workflow escalation driver — return wake (S9–S10)', () => {
     } }], 'seed-blocked-dispatch', { durable: true });
 
     let res = await service.reconcileWorkflowEscalations({ boardId: board.id }, { proxyManager: ledger.proxy });
-    let entry = res.reengaged.find(r => r.cardId === card.id);
-    assert.ok(entry && entry.ok === false, 'the dispatch was attempted but the transition was blocked');
+    assert.equal(res.reengaged.some(r => r.cardId === card.id), false, 'a publish-held card is not dispatched');
     let after = service.getCard(card.id);
-    assert.ok(!after.metadata.returns[0].consumedAt, 'consumed==delivered: an undelivered wake stays unconsumed to retry');
+    assert.ok(!after.metadata.returns[0].consumedAt, 'the queued return stays unconsumed until an owner acts');
   });
 });

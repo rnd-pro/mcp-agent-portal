@@ -15,6 +15,8 @@ process.env.PORTAL_STATE_DIR = testStateDir;
 process.env.PORTAL_STATE_PATH = path.join(testStateDir, 'agent-portal-state.json');
 process.env.PORTAL_WAL_PATH = path.join(testStateDir, 'agent-portal.wal');
 process.env.PORTAL_CONFIG_PATH = path.join(testStateDir, 'agent-portal.json');
+// The registry lists only enabled providers; enable every built-in one for the metadata checks.
+process.env.AGENT_POOL_PROVIDERS = 'claude,antigravity,codex,kimi,opencode';
 process.env.PORTAL_CHATS_DIR = path.join(testStateDir, 'agent-portal-chats');
 
 after(() => {
@@ -62,6 +64,23 @@ describe('adapters-registry', () => {
     assert.ok(types.includes('pool'), 'should include pool');
     assert.ok(metadata, 'should return metadata');
     assert.equal(types.length, 6, 'should have exactly 6 adapter types in metadata');
+    assert.deepEqual(metadata._providers.enabled, ['claude', 'antigravity', 'codex', 'kimi', 'opencode']);
+  });
+
+  it('does not offer providers the enabled-provider policy disables', async (t) => {
+    let { listAdapterTypes } = await import('../../src/node/adapters/index.js');
+    let previous = process.env.AGENT_POOL_PROVIDERS;
+    t.after(() => {
+      process.env.AGENT_POOL_PROVIDERS = previous;
+    });
+    process.env.AGENT_POOL_PROVIDERS = 'claude';
+
+    let { types, metadata } = listAdapterTypes();
+    assert.deepEqual(types, ['pool', 'claude']);
+    assert.deepEqual(metadata._providers, {
+      enabled: ['claude'],
+      default: 'claude',
+    });
   });
 
   it('exposes DeepSeek models for OpenCode provider selection only', async () => {
@@ -87,10 +106,10 @@ describe('adapters-registry', () => {
     let claudeValues = claudeOptions.map(option => option.val);
     let claudeLabels = new Map(claudeOptions.map(option => [option.val, option.text]));
 
-    for (let id of ['default', 'fable', 'opus', 'sonnet', 'haiku', 'claude-fable-5', 'claude-opus-4-8', 'claude-sonnet-4-6', 'claude-haiku-4-5']) {
+    for (let id of ['default', 'fable', 'opus', 'sonnet', 'haiku', 'claude-fable-5-2', 'claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5']) {
       assert.ok(claudeValues.includes(id), `${id} should be selectable for Claude Code`);
     }
-    assert.equal(claudeLabels.get('claude-sonnet-4-6'), 'Claude Sonnet 4.6');
+    assert.equal(claudeLabels.get('claude-sonnet-5-5'), 'Claude Sonnet 5.5');
   });
 
   it('exposes agent resource groups without agent-owned runtime policy', async () => {
@@ -141,6 +160,35 @@ describe('adapters-registry', () => {
       assert.equal(group.max_agents, 2);
       assert.equal(group.timeout, 120);
       assert.deepEqual(metadata._resourceGroupDefaults.byProvider.codex, ['gpt-test']);
+    } finally {
+      if (oldConfigDir == null) delete process.env.AGENT_PORTAL_CONFIG_DIR;
+      else process.env.AGENT_PORTAL_CONFIG_DIR = oldConfigDir;
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('preserves independent cloud columns across group edits and rejects unknown groups', async () => {
+    let oldConfigDir = process.env.AGENT_PORTAL_CONFIG_DIR;
+    let tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'adapter-group-agents-'));
+    fs.writeFileSync(path.join(tmpDir, 'resource-groups.json'), JSON.stringify({
+      implementation: { provider: 'codex', __agentAssignments: ['backend-engineer'] },
+      review: { provider: 'claude', __agentAssignments: ['code-reviewer'] },
+    }));
+    try {
+      process.env.AGENT_PORTAL_CONFIG_DIR = tmpDir;
+      let { listGroups, assignCloudAgent, createGroup } = await import('../../packages/agent-pool-mcp/src/tools/groups.js');
+      let cwd = process.cwd();
+      assignCloudAgent(cwd, 'backend-engineer', 'implementation', 'execute');
+      assignCloudAgent(cwd, 'backend-engineer', 'review', 'audit');
+      createGroup(cwd, { name: 'review', provider: 'codex' });
+      assert.throws(() => assignCloudAgent(cwd, 'backend-engineer', 'unknown', 'audit'));
+      let groups = listGroups(cwd);
+      assert.equal(groups[0].__agentColumns['backend-engineer'], 'execute');
+      assert.equal(groups[1].__agentColumns['backend-engineer'], 'audit');
+      assignCloudAgent(cwd, 'backend-engineer', 'review', null);
+      assert.equal(listGroups(cwd)[1].__agentColumns['backend-engineer'], null);
+      assert.deepEqual(groups.map(group => group.name), ['implementation', 'review']);
+      assert.deepEqual(JSON.parse(fs.readFileSync(path.join(tmpDir, 'resource-groups.json'), 'utf8')).implementation.__agentAssignments, ['backend-engineer']);
     } finally {
       if (oldConfigDir == null) delete process.env.AGENT_PORTAL_CONFIG_DIR;
       else process.env.AGENT_PORTAL_CONFIG_DIR = oldConfigDir;

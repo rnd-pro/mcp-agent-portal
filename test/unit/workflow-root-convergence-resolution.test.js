@@ -4,16 +4,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import { classifyWorkflowGraph } from '../../src/iso/workflow-board.js';
 import { StateGraph } from '../../src/node/state-graph.js';
 import { createWorkflowBoardService } from '../../src/node/workflow-board-service.js';
 import { humanPrincipal } from '../../src/node/server/principal.js';
 
-// resolveRootConvergenceBreaches is the active half of the per-root convergence cap (Step 4): the
-// admission gate REFUSES a capped re-decompose wave, this sweep ROUTES the breached root to a terminal
-// so the HARD INVARIANT (every card reaches a terminal) holds. These tests pin: a breached root parks in
-// the human-decision lane with an attributable reason + marker; idempotency (a re-run never re-parks);
-// the reject-terminal fallback when no decision lane exists; and that an under-cap root is left alone.
 describe('workflow board per-root convergence breach resolution', () => {
   let tmpDir;
   let sg;
@@ -59,138 +53,172 @@ describe('workflow board per-root convergence breach resolution', () => {
     }).card;
   }
 
-  // Tighten fanout to 2 so a root + one descendant breaches the cap with a minimal subtree.
-  function capFanoutAt(limit) {
-    let res = service.updateWorkflowBoard({ boardId, automation: { rootConvergence: { fanout: limit } } });
-    assert.equal(res.ok, true);
+  function breachFanout() {
+    let result = service.updateWorkflowBoard({
+      boardId,
+      automation: {
+        rootConvergence: {
+          fanout: 2,
+        },
+      },
+    });
+    assert.equal(result.ok, true);
+    let root = makeCard();
+    let child = makeCard({
+      parentCardId: root.id,
+      rootCardId: root.id,
+    });
+    return { root, child };
   }
 
-  it('parks a breached root in the human-decision lane with an attributable marker', () => {
-    capFanoutAt(2);
-    let root = makeCard();
-    makeCard({ parentCardId: root.id, rootCardId: root.id });
+  function sweep() {
+    let result = service.resolveRootConvergenceBreaches(boardId);
+    assert.equal(result.ok, true);
+    return result.resolved;
+  }
 
-    let res = service.resolveRootConvergenceBreaches(boardId);
-    assert.equal(res.ok, true);
-    assert.equal(res.resolved.length, 1, 'exactly the breached root is resolved');
-    let entry = res.resolved[0];
+  it('guards the whole wave in place with one attributable return on the root', () => {
+    let { root, child } = breachFanout();
+    let nested = makeCard({
+      parentCardId: child.id,
+      rootCardId: root.id,
+    });
+
+    let resolved = sweep();
+
+    assert.equal(resolved.length, 1);
+    let [entry] = resolved;
     assert.equal(entry.cardId, root.id);
     assert.equal(entry.root, root.id);
-    assert.equal(entry.terminal, 'decision');
-
-    let parked = service.getCard(root.id);
-    assert.equal(parked.columnId, 'needs-decision', 'the breached root parks in the decision lane');
-    assert.ok(parked.metadata?.rootConvergenceBreached, 'the convergence marker is stamped');
-    assert.equal(parked.metadata.rootConvergenceBreached.root, root.id);
-    let fanout = parked.metadata.rootConvergenceBreached.breaches.find(b => b.dimension === 'fanout');
-    assert.ok(fanout, 'the breached dimension is recorded on the marker');
-    let state = parked.metadata.escalation;
-    assert.equal(state.kind, 'needs_decision');
-    assert.match(state.lastEscalation.detail, /convergence cap/);
-    assert.match(state.lastEscalation.detail, new RegExp(root.id));
+    assert.deepEqual(entry.held, [root.id, child.id, nested.id]);
+    assert.deepEqual(entry.breaches, [
+      {
+        dimension: 'fanout',
+        limit: 2,
+        spent: 3,
+      },
+    ]);
+    for (let id of entry.held) {
+      let card = service.getCard(id);
+      assert.equal(card.columnId, 'backlog');
+      assert.equal(card.metadata.resolution, undefined);
+      assert.equal(card.metadata.escalation, undefined);
+      assert.equal(card.metadata.ownerEscalation, undefined);
+      let marker = card.metadata.rootConvergenceBreached;
+      assert.equal(marker.root, root.id);
+      assert.deepEqual(marker.breaches, entry.breaches);
+      assert.equal(service.cardWaiting(id).reason, 'guard');
+    }
+    let { returns, orchestratorBlock } = service.getCard(root.id).metadata;
+    assert.equal(returns.length, 1);
+    assert.equal(returns[0].kind, 'discovered');
+    assert.equal(returns[0].routed, true);
+    assert.equal(returns[0].correlationId, root.id);
+    assert.equal(returns[0].detail, orchestratorBlock.detail);
+    assert.ok(returns[0].detail.includes(root.id));
+    assert.equal(service.getCard(child.id).metadata.returns?.length ?? 0, 0);
+    assert.equal(service.getCard(nested.id).metadata.returns?.length ?? 0, 0);
   });
 
-  it('is idempotent — a re-run never re-parks an already-resolved root', () => {
-    capFanoutAt(2);
-    let root = makeCard();
-    makeCard({ parentCardId: root.id, rootCardId: root.id });
+  it('guards later children once without rewriting or waking the root again', () => {
+    let { root, child } = breachFanout();
+    sweep();
+    let first = service.getCard(root.id);
+    let heldChild = service.getCard(child.id);
+    assert.deepEqual(sweep(), []);
+    let late = makeCard({
+      parentCardId: child.id,
+      rootCardId: root.id,
+    });
 
-    let first = service.resolveRootConvergenceBreaches(boardId);
-    assert.equal(first.resolved.length, 1);
-    let versionAfterFirst = service.getCard(root.id).version;
+    let [entry] = sweep();
 
-    let second = service.resolveRootConvergenceBreaches(boardId);
-    assert.equal(second.resolved.length, 0, 'an already-resolved root is skipped');
-    assert.equal(service.getCard(root.id).version, versionAfterFirst, 'the card is not re-written');
+    assert.equal(entry.cardId, root.id);
+    assert.deepEqual(entry.held, [late.id]);
+    assert.equal(service.cardWaiting(late.id).reason, 'guard');
+    assert.equal(service.getCard(late.id).metadata.returns?.length ?? 0, 0);
+    assert.deepEqual(sweep(), []);
+    assert.deepEqual(service.getCard(root.id), first);
+    assert.deepEqual(service.getCard(child.id), heldChild);
   });
 
-  it('retires a breached root to the reject terminal when no decision lane exists', () => {
-    // Strip the await_human action from the decision column so decisionColumnId(board) resolves null and
-    // parkCardForDecisionOps returns null — without orphaning the reject terminal's inbound edge (which a
-    // full column delete would). The column stays a passive waypoint; the sweep falls back to reject-retire.
+  it('retains the root and its children when the board has no decision lane', () => {
     let board = service.ensureBoard();
-    let columns = board.columns.map(column =>
-      column.id === 'needs-decision'
-        ? { ...column, automation: { ...column.automation, action: 'classify' } }
-        : column);
-    sg.commit([{ op: 'set', path: `workflowBoards/${board.id}`, value: { ...board, columns } }], { actor: 'test' });
+    let columns = board.columns.map(column => column.id === 'needs-decision'
+      ? {
+        ...column,
+        automation: {
+          ...column.automation,
+          action: 'classify',
+        },
+      }
+      : column);
+    sg.commit([
+      {
+        op: 'set',
+        path: `workflowBoards/${board.id}`,
+        value: {
+          ...board,
+          columns,
+        },
+      },
+    ], {
+      actor: 'test',
+    });
+    let { root, child } = breachFanout();
 
-    capFanoutAt(2);
-    let root = makeCard();
-    makeCard({ parentCardId: root.id, rootCardId: root.id });
+    let [entry] = sweep();
 
-    let res = service.resolveRootConvergenceBreaches(boardId);
-    assert.equal(res.resolved.length, 1);
-    assert.equal(res.resolved[0].terminal, 'rejected');
-
-    let retired = service.getCard(root.id);
-    assert.equal(retired.columnId, 'rejected', 'the breached root retires to the reject terminal');
-    assert.ok(retired.metadata?.rootConvergenceBreached, 'the marker rides along on the fallback path too');
-    assert.equal(retired.metadata.resolution.status, 'rejected');
+    assert.equal(entry.cardId, root.id);
+    for (let id of [root.id, child.id]) {
+      assert.equal(service.getCard(id).columnId, 'backlog');
+      assert.equal(service.cardWaiting(id).reason, 'guard');
+    }
   });
 
   it('leaves an under-cap root untouched', () => {
-    // Default ceilings — a tiny subtree is well under depth/fanout/runs.
     let root = makeCard();
-    makeCard({ parentCardId: root.id, rootCardId: root.id });
+    makeCard({
+      parentCardId: root.id,
+      rootCardId: root.id,
+    });
+    let initial = service.getCard(root.id);
 
-    let res = service.resolveRootConvergenceBreaches(boardId);
-    assert.equal(res.resolved.length, 0, 'no breach, no resolution');
-    assert.equal(service.getCard(root.id).columnId, 'backlog', 'the root stays where it is');
+    assert.deepEqual(sweep(), []);
+
+    assert.deepEqual(service.getCard(root.id), initial);
   });
 
-  // The cap is monotonic + permanent for a root, so the breaching wave's just-created children (backlog,
-  // no run, parentCardId lineage but no dependsOn edge to the root) can never be admitted and are caught by
-  // no other backstop. The sweep must cascade-terminalize them or they are stranded non-terminal forever —
-  // a HARD INVARIANT breach. After the root is resolved, every non-terminal, non-running descendant retires.
-  it('cascade-terminalizes the breached root\'s un-admittable descendants (no card stranded non-terminal)', () => {
-    capFanoutAt(2);
-    let root = makeCard();
-    // Two descendants tip fanout past the cap; both rest in backlog with no run — never admitted, no edge.
-    let kidA = makeCard({ parentCardId: root.id, rootCardId: root.id });
-    let kidB = makeCard({ parentCardId: kidA.id, rootCardId: root.id });
+  it('routes through auto-closed ancestors to the first surviving grandchild', () => {
+    let { root, child } = breachFanout();
+    let nested = makeCard({
+      parentCardId: child.id,
+      rootCardId: root.id,
+    });
+    let closed = [root.id, child.id];
+    sg.commit(closed.map(id => ({
+      op: 'set',
+      path: `workflowCards/${id}`,
+      value: {
+        ...service.getCard(id),
+        columnId: 'done',
+      },
+    })), {
+      actor: 'test',
+    });
+    let before = closed.map(id => service.getCard(id));
 
-    let res = service.resolveRootConvergenceBreaches(boardId);
-    assert.equal(res.resolved.length, 1, 'the root is resolved once');
+    let [entry] = sweep();
 
-    // The root parks in the human-decision lane (its terminal resolution); the cascaded descendants are
-    // discarded to the reject terminal so none of the three is stranded in a live (backlog) column.
-    let classifier = classifyWorkflowGraph(service.ensureBoard());
-    assert.equal(service.getCard(root.id).columnId, 'needs-decision', 'the root parks in the decision lane');
-    for (let id of [kidA.id, kidB.id]) {
-      let card = service.getCard(id);
-      assert.ok(classifier.isTerminal(card.columnId), `descendant ${id} reaches a terminal column`);
-      assert.equal(card.columnId, 'rejected', `descendant ${id} is retired to the reject terminal`);
-      assert.equal(card.metadata.resolution.status, 'cancelled', `descendant ${id} is a discard, not a success`);
-    }
-  });
-
-  // Regression: decompositionClosesParent (the default) auto-closes a root to a terminal column on its
-  // first decompose, so a breaching subtree's root card is itself terminal. The sweep must NOT skip the
-  // subtree on the root's column — the cap is a property of the subtree. A guard that `continue`d on a
-  // terminal root left the breaching wave's just-created children un-admittable AND un-cascaded, i.e.
-  // stranded non-terminal forever (a HARD INVARIANT breach the green suite masked).
-  it('cascade-terminalizes descendants even when the root was already auto-closed to a terminal', () => {
-    capFanoutAt(2);
-    let root = makeCard();
-    let kidA = makeCard({ parentCardId: root.id, rootCardId: root.id });
-    let kidB = makeCard({ parentCardId: kidA.id, rootCardId: root.id });
-    // Simulate decompositionClosesParent: the root is already retired to the `done` (close) terminal while
-    // its subtree keeps breaching.
-    let live = sg.get(`workflowCards/${root.id}`);
-    sg.commit([{ op: 'set', path: `workflowCards/${root.id}`, value: { ...live, columnId: 'done' } }], { actor: 'test' });
-
-    let res = service.resolveRootConvergenceBreaches(boardId);
-    assert.equal(res.ok, true);
-
-    let classifier = classifyWorkflowGraph(service.ensureBoard());
-    // The already-closed root is left in its terminal column (no re-park), but its un-admittable
-    // descendants are still cascaded to a terminal so none is stranded in a live column.
-    assert.equal(service.getCard(root.id).columnId, 'done', 'the already-closed root keeps its terminal column');
-    for (let id of [kidA.id, kidB.id]) {
-      let card = service.getCard(id);
-      assert.ok(classifier.isTerminal(card.columnId), `descendant ${id} reaches a terminal column (not stranded)`);
-      assert.equal(card.metadata.resolution.status, 'cancelled', `descendant ${id} is a discard`);
-    }
+    assert.equal(entry.root, root.id);
+    assert.equal(entry.cardId, nested.id);
+    assert.deepEqual(entry.held, [nested.id]);
+    assert.deepEqual(closed.map(id => service.getCard(id)), before);
+    assert.equal(service.cardWaiting(nested.id).reason, 'guard');
+    let inbox = service.getCard(nested.id).metadata.returns;
+    assert.equal(inbox.length, 1);
+    assert.equal(inbox[0].correlationId, nested.id);
+    assert.equal(inbox[0].routed, true);
+    assert.equal(inbox[0].kind, 'discovered');
   });
 });

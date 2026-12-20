@@ -104,7 +104,7 @@ function boardCardMissingFromCollection(value, board = {}, scope = {}) {
   let collectionIds = new Set(collectionValues(value).map(item => normalizeText(item?.id)).filter(Boolean));
   for (let card of asArray(board.cards)) {
     let id = normalizeText(card?.id);
-    if (!id || card.metadata?.runtimeOnly || card.raw?.metadata?.runtimeOnly) continue;
+    if (!id) continue;
     if (!scopeAllowsEntity(card, scope)) continue;
     if (!collectionIds.has(id)) return true;
   }
@@ -198,8 +198,21 @@ function fullReloadCollectionDecision(key, value, board = {}, scope = {}) {
   return collectionValues(value).some(item => entityMatchesBoard(item, board, scope)) ? 'full' : 'skip';
 }
 
-export function decideWorkflowBoardRealtimeRefresh({ key = '', value = {}, board = null, scope = {} } = {}) {
+/**
+ * @param {{key?: string, value?: Record<string, any>, board?: Record<string, any>|null, scope?: Record<string, any>, ops?: Record<string, any>[]|null}} [options]
+ * @returns {string}
+ */
+export function decideWorkflowBoardRealtimeRefresh({ key = '', value = {}, board = null, scope = {}, ops = null } = {}) {
   if (!board) return FULL_RELOAD_KEYS.has(key) ? 'full' : 'skip';
+  // A snapshot or collection replacement still requires the full comparison.
+  // A single run must not inherit relevance from another project's unchanged run.
+  if (ops && (key === 'workflowRuns' || key === 'workflowTransitions')) {
+    let changes = ops.filter(op => op.path.split('/')[0] === key);
+    if (changes.some(op => op.op === 'delete' || op.op === 'del')) return 'full';
+    if (changes.length && changes.every(op => op.path.includes('/'))) {
+      value = changes.map(op => value[op.path.split('/')[1]]).filter(Boolean);
+    }
+  }
   if (key === 'tasks') return taskDecision(value, board, scope);
   if (FULL_RELOAD_KEYS.has(key)) return fullReloadCollectionDecision(key, value, board, scope);
   return 'skip';

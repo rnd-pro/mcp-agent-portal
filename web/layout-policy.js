@@ -1,8 +1,9 @@
-import { LayoutTree } from 'symbiote-ui/ui';
+import { LayoutTree } from 'symbiote-ui/layout';
 import { getLayout } from './router-registry.js';
 
 export const sectionLayoutMigrations = {
   dashboard: {
+    requiredPanelTypes: new Set(['agent-process-graph']),
     disallowedPanelTypes: new Set(['action-board']),
   },
   orchestration: {

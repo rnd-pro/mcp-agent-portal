@@ -1,13 +1,27 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { createHash } from 'node:crypto';
 import { git } from './git-command.js';
+import { checkTargetBranch, commitCardManifest } from './workflow-commit-gate.js';
+import { excludeInWorktree, excludeLocalArtifacts } from './workflow-worktree-excludes.js';
 
 export { isGitRepo } from './git-command.js';
+export {
+  cardMergeMessage,
+  commitMessageRefusal,
+  reviewCardCommit,
+  reviewedCommitMessage,
+  verifyStoredCommitApproval,
+} from './workflow-commit-gate.js';
+export { runCommitReviewChecks } from './workflow-commit-review.js';
 
 // Per-card git worktree isolation for the autonomous workflow board. Each file-mutating card runs in
 // its own git worktree on a dedicated branch cut from the base ref, so concurrent cards never share an
 // uncommitted working tree. The board commits the worktree to its branch, merges it back into the base,
-// and removes the worktree — all autonomously in autonomous mode. With isolation in force, the
+// and removes the worktree — all autonomously in autonomous mode. Commits and merges run as the
+// configured git identity (never an identity of the board's own), stage explicit paths, and pass every
+// installed git hook. Card branches are never deleted and nothing is ever pushed: publication beyond
+// the local base branch belongs to a human or the orchestrator that supervises the board. With isolation in force, the
 // file-scope blocker only has to reserve files for a RUNNING run; a finished-but-uncommitted card holds
 // its changes in its OWN tree, invisible to peers, so independent cards run fully in parallel and any
 // real overlap surfaces (serialized) at merge time as a conflict the board escalates to a human.
@@ -18,7 +32,6 @@ export { isGitRepo } from './git-command.js';
 // crashing a reconcile pass.
 
 const DEFAULT_BRANCH_PREFIX = 'agent-portal';
-const DEFAULT_COMMITTER = { name: 'Agent Portal', email: 'agent-portal@localhost' };
 
 // Reduce a card id (already `card-<hex>` in practice) to a path/branch-safe token. Defensive only.
 function sanitizeToken(value) {
@@ -51,7 +64,13 @@ function worktreePathFor(worktreeRoot, cardId) {
 }
 
 function branchFor(branchPrefix, cardId) {
-  return `${branchPrefix}/${sanitizeToken(cardId)}`;
+  let token = sanitizeToken(cardId);
+  // Tracker IDs can contain provider names rejected by Git hooks. Keep the full ID in the
+  // worktree path and derive a stable, neutral branch suffix for those IDs.
+  if (/^tracker-/i.test(token) && /codex|claude|gemini|antigravity|deepseek|opencode|openai|anthropic/i.test(token)) {
+    token = `card-${createHash('sha256').update(String(cardId)).digest('hex').slice(0, 20)}`;
+  }
+  return `${branchPrefix}/${token}`;
 }
 
 async function branchExists(repoRoot, branch) {
@@ -59,14 +78,14 @@ async function branchExists(repoRoot, branch) {
   return ref.ok;
 }
 
-async function refreshReusableWorktree({ repoRoot, worktreePath, branch, baseRef, baseSha }) {
+async function refreshReusableWorktree({ worktreePath, branch, baseRef, baseSha }) {
   if (!baseRef || !baseSha) return false;
   let currentBranch = await git(['rev-parse', '--abbrev-ref', 'HEAD'], worktreePath, { timeout: 5000 });
   if (!currentBranch.ok || currentBranch.stdout.trim() !== branch) return false;
   let head = await git(['rev-parse', 'HEAD'], worktreePath, { timeout: 5000 });
   if (head.ok && head.stdout.trim() === baseSha) return false;
 
-  await excludeInWorktree(worktreePath, 'node_modules');
+  await excludeLocalArtifacts(worktreePath);
   let status = await git(['status', '--porcelain'], worktreePath, { timeout: 10_000 });
   if (!status.ok || status.stdout.trim()) return false;
 
@@ -115,8 +134,19 @@ async function linkNodeModules(repoRoot, worktreePath) {
     return false;
   }
   try {
+    let workspaceLinks = await findWorkspaceLinks(repoRoot, source);
     let existing = await fs.lstat(target).catch(() => null);
-    if (!existing) await fs.symlink(source, target, 'dir');
+    if (!workspaceLinks.size) {
+      if (!existing) await fs.symlink(source, target, 'dir');
+    } else {
+      if (existing?.isSymbolicLink()) await fs.unlink(target);
+      await fs.mkdir(target, { recursive: true });
+      for (let entry of await fs.readdir(source)) {
+        let link = path.join(target, entry);
+        if (await fs.lstat(link).catch(() => null)) continue;
+        await fs.symlink(workspaceLinks.get(entry) ?? path.join(source, entry), link);
+      }
+    }
     // The repo's `.gitignore` matches `node_modules/` (a directory) but the worktree's node_modules is a
     // SYMLINK (a file), which that pattern does NOT match — so without help `git add -A` would stage the
     // symlink and `git status` would count it as a change. Exclude it per-worktree so it is invisible to
@@ -128,51 +158,122 @@ async function linkNodeModules(repoRoot, worktreePath) {
   }
 }
 
+// Workspace packages are installed as relative links from node_modules into the repo (for example
+// `symbiote-ui -> ../packages/symbiote-ui`). Reached through a symlinked node_modules they resolve to the
+// BASE checkout, so the card's tools and tests would read the base sources and report their paths outside
+// the card (`../../packages/...`) — which the type gate counts as the project's own errors. Returns the
+// entry name -> relative link target of those links, so the card can repoint them at its own checkout.
+async function findWorkspaceLinks(repoRoot, nodeModulesPath) {
+  let links = new Map();
+  for (let entry of await fs.readdir(nodeModulesPath, { withFileTypes: true })) {
+    if (!entry.isSymbolicLink()) continue;
+    let linkTarget = await fs.readlink(path.join(nodeModulesPath, entry.name));
+    if (path.isAbsolute(linkTarget)) continue;
+    let resolved = path.resolve(nodeModulesPath, linkTarget);
+    let insideRepo = !path.relative(repoRoot, resolved).startsWith('..');
+    let insideModules = !path.relative(nodeModulesPath, resolved).startsWith('..');
+    if (insideRepo && !insideModules) links.set(entry.name, linkTarget);
+  }
+  return links;
+}
+
 // A fresh worktree checks out gitlinks as empty directories: without their submodules a card whose
 // tests import a submodule path fails ERR_MODULE_NOT_FOUND, pushing workers into copy-in workarounds
-// that then leak into the auto-commit. Populate them from the shared object store ($GIT_COMMON_DIR/
-// modules — already cloned for the main checkout, so no network). Best-effort like linkNodeModules:
-// a repo without submodules is a fast no-op, a failure degrades to the old behavior.
-async function initSubmodules(worktreePath) {
+// that then leak into the auto-commit. Each submodule is cloned from the base checkout's own submodule
+// (no network), not from the recorded URL: that URL can be a local path to another checkout whose HEAD
+// is not the pinned revision, so the pinned commit would be missing, `update` would fail and the card
+// would silently keep the clone-time HEAD, a different source than the project worktree runs against.
+// Best-effort like linkNodeModules: a repo without submodules is a fast no-op.
+async function initSubmodules(repoRoot, worktreePath) {
   let hasModules = await fs.access(path.join(worktreePath, '.gitmodules')).then(() => true, () => false);
   if (!hasModules) return false;
-  // A linked worktree gets its own submodule gitdirs, so this clones from the recorded URLs. file://
-  // must be re-allowed for locally-pathed submodules: the same .gitmodules is already trusted and
-  // initialized in the main checkout this worktree was cut from.
+  let listed = await git(
+    ['config', '-f', '.gitmodules', '--get-regexp', '^submodule\\..*\\.path$'],
+    worktreePath, { timeout: 5000 },
+  );
+  let urlOverrides = [];
+  for (let line of listed.ok ? listed.stdout.split('\n') : []) {
+    let match = line.match(/^submodule\.(.+)\.path (.+)$/);
+    if (!match) continue;
+    let baseSubmodule = path.join(repoRoot, match[2]);
+    let isCheckedOut = await fs.access(path.join(baseSubmodule, '.git')).then(() => true, () => false);
+    if (isCheckedOut) urlOverrides.push('-c', `submodule.${match[1]}.url=${baseSubmodule}`);
+  }
   let res = await git(
-    ['-c', 'protocol.file.allow=always', 'submodule', 'update', '--init', '--recursive'],
+    [
+      '-c', 'protocol.file.allow=always', '-c', 'uploadpack.allowAnySHA1InWant=true',
+      ...urlOverrides, 'submodule', 'update', '--init', '--recursive',
+    ],
     worktreePath, { timeout: 300_000 },
   );
   return res.ok;
 }
 
-// Append an entry to a worktree's local git exclude file (idempotent, best-effort).
-async function excludeInWorktree(worktreePath, entry) {
-  let res = await git(['rev-parse', '--git-path', 'info/exclude'], worktreePath, { timeout: 5000 });
-  let rel = res.ok ? res.stdout.trim() : '';
-  if (!rel) return;
-  let excludePath = path.isAbsolute(rel) ? rel : path.join(worktreePath, rel);
-  try {
-    let current = await fs.readFile(excludePath, 'utf-8').catch(() => '');
-    if (current.split('\n').some(line => line.trim() === entry)) return;
-    await fs.mkdir(path.dirname(excludePath), { recursive: true });
-    await fs.appendFile(excludePath, `${current && !current.endsWith('\n') ? '\n' : ''}${entry}\n`);
-  } catch {
-    // best-effort; commitWorktree also excludes node_modules defensively
-  }
+// The card worktree root stays out of the base repo's `git status` even when the repo does not ignore it:
+// a root inside the repo is listed in the repo's local exclude file (shared by all its worktrees).
+async function excludeWorktreeRoot(repoRoot, worktreeRoot) {
+  let relative = path.relative(await realpathOrResolve(repoRoot), await realpathOrResolve(worktreeRoot));
+  if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) return;
+  await excludeInWorktree(repoRoot, `/${relative.split(path.sep).join('/')}/`);
 }
 
-// Provision (or reuse) a worktree + branch for a card. Idempotent: a second call for the same card
-// returns the existing worktree. Returns { ok, path, branch, baseRef, baseSha, reused } or
-// { ok:false, error }.
+const OWNER_MARKER = 'agent-portal-owner';
+
+// The worktree's own git admin dir (`<repo>/.git/worktrees/<name>`): never part of any checkout, so an
+// owner marker there cannot be committed or seen by the card's run.
+async function worktreeAdminDir(worktreePath) {
+  let res = await git(['rev-parse', '--absolute-git-dir'], worktreePath, { timeout: 5000 });
+  return res.ok ? res.stdout.trim() || null : null;
+}
+
+async function markWorktreeOwner(worktreePath, owner) {
+  let adminDir = await worktreeAdminDir(worktreePath);
+  if (!adminDir) return;
+  await fs.writeFile(path.join(adminDir, OWNER_MARKER), `${owner}\n`).catch(() => {});
+}
+
+async function readOwnerMarker(adminDir) {
+  if (!adminDir) return null;
+  let owner = await fs.readFile(path.join(adminDir, OWNER_MARKER), 'utf-8').catch(() => '');
+  return owner.trim() || null;
+}
+
+/**
+ * @param {string} worktreePath
+ * @returns {Promise<string|null>} the installation that provisioned the checkout, if marked
+ */
+export async function readWorktreeOwner(worktreePath) {
+  return readOwnerMarker(await worktreeAdminDir(worktreePath));
+}
+
+/**
+ * Create a card branch and checkout, or reuse the same installation's checkout.
+ * @param {object} params
+ * @param {string} params.repoRoot
+ * @param {string} params.worktreeRoot
+ * @param {string} params.cardId
+ * @param {string} [params.branchPrefix]
+ * @param {string|null} [params.owner]
+ * @param {string|null} [params.existingBranch]
+ * @returns {Promise<{ok: true, path: string, branch: string, baseRef: string|null,
+ *   baseSha: string|null, reused: boolean}|{ok: false, error: string}>}
+ */
 export async function provisionWorktree({
-  repoRoot, worktreeRoot, cardId, branchPrefix = DEFAULT_BRANCH_PREFIX,
+  repoRoot, worktreeRoot, cardId, branchPrefix = DEFAULT_BRANCH_PREFIX, owner = null, existingBranch = null,
 }) {
   if (!repoRoot || !worktreeRoot || !cardId) {
     return { ok: false, error: 'provisionWorktree requires repoRoot, worktreeRoot and cardId' };
   }
   let worktreePath = worktreePathFor(worktreeRoot, cardId);
-  let branch = branchFor(branchPrefix, cardId);
+  let neutralBranch = branchFor(branchPrefix, cardId);
+  let legacyBranch = `${branchPrefix}/${sanitizeToken(cardId)}`;
+  if (existingBranch != null && existingBranch !== neutralBranch && existingBranch !== legacyBranch) {
+    return { ok: false, error: 'existing branch does not match the card branch' };
+  }
+  let branch = existingBranch ?? neutralBranch;
+  if (branch !== neutralBranch && !(await branchExists(repoRoot, branch))) {
+    return { ok: false, error: 'legacy card branch does not exist' };
+  }
 
   // Reuse an already-registered worktree (by branch — unique per card — or by realpath) so a re-run /
   // restart attaches to the card's existing tree instead of failing on a duplicate add.
@@ -183,14 +284,25 @@ export async function provisionWorktree({
     if (wt.branch === branch || (await realpathOrResolve(wt.path)) === wantPath) { existing = wt; break; }
   }
   if (existing) {
+    // A worktree created before neutral suffixes were introduced keeps its original branch.
+    if (existingBranch == null && existing.branch === legacyBranch) {
+      branch = existing.branch;
+    }
+    if (existing.branch !== branch) {
+      return { ok: false, error: `worktree ${existing.path} is on ${existing.branch ?? 'a detached HEAD'}, expected ${branch}` };
+    }
     let onDisk = await fs.stat(existing.path).catch(() => null);
     if (onDisk?.isDirectory()) {
+      if (await readWorktreeOwner(existing.path) !== owner) {
+        return { ok: false, error: 'Cannot reuse a worktree with missing or different ownership.' };
+      }
       let baseRef = await resolveBaseRef(repoRoot);
       let baseSha = (await git(['rev-parse', 'HEAD'], repoRoot, { timeout: 5000 })).stdout.trim() || null;
       await linkNodeModules(repoRoot, existing.path);
-      await refreshReusableWorktree({ repoRoot, worktreePath: existing.path, branch, baseRef, baseSha });
+      await refreshReusableWorktree({ worktreePath: existing.path, branch, baseRef, baseSha });
       await linkNodeModules(repoRoot, existing.path);
-      await initSubmodules(existing.path);
+      await initSubmodules(repoRoot, existing.path);
+      await excludeWorktreeRoot(repoRoot, worktreeRoot);
       return { ok: true, path: await realpathOrResolve(existing.path), branch, baseRef, baseSha, reused: true };
     }
     // Registered but the directory is gone — prune the stale admin record before recreating.
@@ -207,20 +319,31 @@ export async function provisionWorktree({
     return { ok: false, error: `cannot create worktree root: ${err.message}` };
   }
 
-  let add = (await branchExists(repoRoot, branch))
+  let hasBranch = await branchExists(repoRoot, branch);
+  if (branch !== neutralBranch && !hasBranch) {
+    return { ok: false, error: 'legacy card branch does not exist' };
+  }
+  let add = hasBranch
     ? await git(['worktree', 'add', worktreePath, branch], repoRoot)
     : await git(['worktree', 'add', '-b', branch, worktreePath, baseRef], repoRoot);
   if (!add.ok) {
     return { ok: false, error: `git worktree add failed: ${(add.stderr || add.stdout || '').trim()}` };
   }
+  await excludeWorktreeRoot(repoRoot, worktreeRoot);
+  if (owner) await markWorktreeOwner(worktreePath, owner);
   await linkNodeModules(repoRoot, worktreePath);
-  await initSubmodules(worktreePath);
+  await initSubmodules(repoRoot, worktreePath);
   return { ok: true, path: await realpathOrResolve(worktreePath), branch, baseRef, baseSha, reused: false };
 }
 
-// Stage and commit everything in the worktree onto its branch. "Nothing to commit" is a benign no-op
-// (the work was already committed). Returns { ok, committed, sha, reason }.
-export async function commitWorktree({ worktreePath, message, committer = DEFAULT_COMMITTER }) {
+// Stage the reviewed manifest and commit it onto the card branch through the /commit gate. The gate
+// refuses private evidence, a target-branch mismatch, a missing approval or drift (see
+// workflow-commit-gate.js). "Nothing to commit" is a benign no-op, which is also the crash-retry path.
+/**
+ * @param {{ worktreePath: string, repoRoot: string, baseRef: string, approval?: object|null, cardId: string, title?: string|null }} input
+ * @returns {Promise<{ ok: boolean, committed: boolean, reason?: string, revalidate?: boolean, sha?: string|null, paths?: string[], leftOutside?: string[], checks?: object }>}
+ */
+export async function commitWorktree({ worktreePath, repoRoot, baseRef, approval = null, cardId, title }) {
   if (!worktreePath) return { ok: false, committed: false, reason: 'no worktree path' };
   // Idempotent on a removed worktree: if a prior pass already committed + merged + removed the tree and
   // then crashed before the card was marked done, the re-entry finds no directory — treat it as "already
@@ -230,34 +353,46 @@ export async function commitWorktree({ worktreePath, message, committer = DEFAUL
   } catch {
     return { ok: true, committed: false, reason: 'worktree already removed' };
   }
-  // Keep the node_modules symlink out of the commit. The directory-only `.gitignore` pattern does not
-  // match a symlink, so ensure the git-exclude lists it, then a PLAIN `git add -A` skips it. (An explicit
-  // `:(exclude)node_modules` pathspec is NOT usable here: once node_modules is excluded, git errors that
-  // the explicitly-named path is ignored — plain `add -A` silently skips ignored paths, which is what we
-  // want.)
-  await excludeInWorktree(worktreePath, 'node_modules');
-  let add = await git(['add', '-A'], worktreePath);
-  if (!add.ok) return { ok: false, committed: false, reason: `git add failed: ${(add.stderr || '').trim()}` };
-  let status = await git(['status', '--porcelain'], worktreePath, { timeout: 10_000 });
-  if (status.ok && status.stdout.trim() === '') {
-    let head = await git(['rev-parse', 'HEAD'], worktreePath, { timeout: 5000 });
-    return { ok: true, committed: false, sha: head.stdout.trim() || null, reason: 'nothing to commit' };
+  return commitCardManifest({ worktreePath, repoRoot, baseRef, approval, cardId, title });
+}
+
+// Copy the private evidence a card left in its worktree (never committed) to the card's evidence area,
+// outside Git, before the worktree is removed. Idempotent: a retry copies the same files again.
+/**
+ * @param {{ repoRoot: string, cardId: string, worktreePath: string, paths?: string[] }} input
+ * @returns {Promise<{ ok: boolean, dir?: string|null, paths?: string[], detail?: string }>}
+ */
+export async function preserveCardEvidence({ repoRoot, cardId, worktreePath, paths }) {
+  let dir = path.join(cardWorktreeRoot(repoRoot), 'evidence', sanitizeToken(cardId));
+  if (!paths?.length) return { ok: true, dir: null, paths: [] };
+  try {
+    for (let rel of paths) {
+      let target = path.join(dir, rel);
+      await fs.mkdir(path.dirname(target), { recursive: true });
+      await fs.copyFile(path.join(worktreePath, rel), target);
+    }
+  } catch (err) {
+    return { ok: false, dir, detail: `copy to ${dir} failed: ${err.message}` };
   }
-  let commit = await git([
-    '-c', `user.name=${committer.name}`,
-    '-c', `user.email=${committer.email}`,
-    'commit', '-m', message || 'Agent Portal: autonomous card commit',
-  ], worktreePath);
-  if (!commit.ok) {
-    return { ok: false, committed: false, reason: `git commit failed: ${(commit.stderr || commit.stdout || '').trim()}` };
+  return { ok: true, dir, paths };
+}
+
+// The merge brings in exactly the commit the /commit gate approved: when an approved commit is given, the
+// branch's commits beyond base must be that commit alone. A retry without an approved commit is unchecked.
+async function branchMatchesApprovedCommit({ repoRoot, branch, baseRef, approvedCommit }) {
+  if (!approvedCommit) return { ok: true };
+  let res = await git(['rev-list', `${baseRef}..${branch}`], repoRoot, { timeout: 10_000 });
+  if (!res.ok) return { ok: false, detail: `git rev-list ${baseRef}..${branch} failed: ${(res.stderr || '').trim()}` };
+  let ahead = res.stdout.split('\n').map(line => line.trim()).filter(Boolean);
+  if (ahead.length !== 1 || ahead[0] !== approvedCommit) {
+    return { ok: false, detail: `branch ${branch} has commits beyond the approved commit ${approvedCommit}: ${ahead.join(', ')}` };
   }
-  let head = await git(['rev-parse', 'HEAD'], worktreePath, { timeout: 5000 });
-  return { ok: true, committed: true, sha: head.stdout.trim() || null };
+  return { ok: true };
 }
 
 // Count commits on the card branch ahead of the base ref — whether there is anything to merge.
-// A failed count is NOT "nothing to merge": conflating them lets the publish tail delete a branch
-// that still holds unmerged commits. Resolves { ok:true, count } or { ok:false, detail }.
+// A failed count is NOT "nothing to merge": conflating them would let the publish tail close a card
+// whose branch still holds unmerged commits. Resolves { ok:true, count } or { ok:false, detail }.
 export async function branchAheadOfBase({ repoRoot, branch, baseRef }) {
   if (!baseRef) return { ok: false, count: null, detail: 'no base ref to count against' };
   let res = await git(['rev-list', '--count', `${baseRef}..${branch}`], repoRoot, { timeout: 10_000 });
@@ -267,29 +402,55 @@ export async function branchAheadOfBase({ repoRoot, branch, baseRef }) {
   return { ok: true, count: Number(res.stdout.trim()) || 0 };
 }
 
+// The merge commit on the base ref that brought the branch tip in, or null when there is none (the
+// branch never had commits of its own).
+async function existingMergeCommit({ repoRoot, branch, baseRef }) {
+  let tip = await git(['rev-parse', branch], repoRoot, { timeout: 5000 });
+  if (!tip.ok) return null;
+  let tipSha = tip.stdout.trim();
+  let merges = await git(['log', '--merges', '--format=%H %P', `${tipSha}..${baseRef}`], repoRoot, { timeout: 10_000 });
+  if (!merges.ok) return null;
+  let found = merges.stdout.split('\n')
+    .map(line => line.trim().split(' '))
+    .reverse()
+    .find(([, ...parents]) => parents.slice(1).includes(tipSha));
+  return found?.[0] ?? null;
+}
+
 // Merge the card branch into the base ref in the main repo. A clean merge resolves
-// { ok:true, merged }. A conflict aborts the merge (restoring the base tree) and resolves
-// { ok:false, conflict:true, detail } so the caller can escalate to a human with the worktree intact.
+// { ok:true, merged, sha } (sha: the merge commit). A conflict aborts the merge (restoring the base
+// tree) and resolves { ok:false, conflict:true, detail } so the caller can escalate to a human with the
+// worktree intact.
 // Any failure to even COUNT what needs merging (renamed/deleted base ref, rev-list timeout) also
 // resolves { ok:false } — never "nothing to merge" — so the caller parks the card with the branch
 // intact instead of publishing a false success and deleting committed work.
-export async function mergeWorktree({ repoRoot, branch, baseRef, message, committer = DEFAULT_COMMITTER }) {
+// The merge commit is made by the configured git identity and passes the merge hooks.
+export async function mergeWorktree({ repoRoot, branch, baseRef, message, approvedCommit = null }) {
   if (!repoRoot || !branch) return { ok: false, conflict: false, detail: 'merge requires repoRoot and branch' };
-  // Crash-retry: a prior pass already merged and deleted the branch, then died before closing the card.
-  // A missing branch is the ONLY case where "nothing to merge" may be inferred from an unanswerable
-  // ahead-count.
+  // Crash-retry, or a branch a human removed after the merge: a missing branch is the ONLY case where
+  // "nothing to merge" may be inferred from an unanswerable ahead-count.
   if (!(await branchExists(repoRoot, branch))) {
     return { ok: true, merged: false, detail: 'card branch no longer exists (already merged and removed)' };
   }
   let ahead = await branchAheadOfBase({ repoRoot, branch, baseRef });
   if (!ahead.ok) return { ok: false, conflict: false, detail: `cannot determine commits ahead of base: ${ahead.detail}` };
-  if (ahead.count === 0) return { ok: true, merged: false, detail: 'branch has no commits ahead of base' };
-  let merge = await git([
-    '-c', `user.name=${committer.name}`,
-    '-c', `user.email=${committer.email}`,
-    'merge', '--no-ff', '-m', message || `Agent Portal: merge ${branch}`, branch,
-  ], repoRoot);
-  if (merge.ok) return { ok: true, merged: true };
+  if (ahead.count === 0) {
+    // A retry after a merge whose result was not recorded (a crash between the merge and the card
+    // write) finds the branch already in the base: it reports that merge instead of a silent no-op.
+    let existing = await existingMergeCommit({ repoRoot, branch, baseRef });
+    return existing
+      ? { ok: true, merged: false, alreadyMerged: true, sha: existing, detail: 'branch was already merged into base' }
+      : { ok: true, merged: false, detail: 'branch has no commits ahead of base' };
+  }
+  let target = await checkTargetBranch({ repoRoot, targetBranch: baseRef });
+  if (!target.ok) return { ok: false, conflict: false, detail: target.reason };
+  let tied = await branchMatchesApprovedCommit({ repoRoot, branch, baseRef, approvedCommit });
+  if (!tied.ok) return { ok: false, conflict: false, detail: tied.detail };
+  let merge = await git(['merge', '--no-ff', '-m', message || 'chore: merge card worktree', branch], repoRoot);
+  if (merge.ok) {
+    let head = await git(['rev-parse', 'HEAD'], repoRoot, { timeout: 5000 });
+    return { ok: true, merged: true, sha: head.stdout.trim() || null };
+  }
   // A conflict (or any merge that left MERGE_HEAD behind) must be aborted so the base tree is restored
   // and never left half-merged. Detect an in-progress merge and abort it.
   let inProgress = await git(['rev-parse', '-q', '--verify', 'MERGE_HEAD'], repoRoot, { timeout: 5000 });
@@ -305,24 +466,85 @@ export async function mergeWorktree({ repoRoot, branch, baseRef, message, commit
   return { ok: false, conflict: conflictFiles.length > 0, detail, conflictFiles };
 }
 
-// Remove a card's worktree and (by default) delete its branch. Best-effort and idempotent: a missing
-// worktree or branch is fine. Returns { ok } — a failure is logged by the caller, not thrown.
-export async function removeWorktree({ repoRoot, worktreePath, branch, deleteBranch = true }) {
-  if (worktreePath) {
-    await git(['worktree', 'remove', worktreePath, '--force'], repoRoot, { timeout: 30_000 });
-    await fs.rm(worktreePath, { recursive: true, force: true }).catch(() => {});
+// The work a removal would lose (uncommitted changes, commits not on the base), or null when there is none.
+async function heldWorkOf({ repoRoot, worktreePath, branch, baseRef, owner }) {
+  let adminDir = await worktreeAdminDir(worktreePath);
+  if (!adminDir || await readOwnerMarker(adminDir) !== owner) {
+    return { code: 'ownership', detail: 'the worktree owner is missing or different' };
   }
-  await git(['worktree', 'prune'], repoRoot, { timeout: 10_000 });
-  if (deleteBranch && branch) {
-    await git(['branch', '-D', branch], repoRoot, { timeout: 10_000 });
+  let ref = await git(['symbolic-ref', '--quiet', 'HEAD'], worktreePath, { timeout: 5000 });
+  if (!branch || !ref.ok || ref.stdout.trim() !== `refs/heads/${branch}`) {
+    return { code: 'branch', detail: 'the checked-out branch differs from the card record' };
   }
-  return { ok: true };
+  // Include nested work even when the repository hides it with submodule.<name>.ignore.
+  let changes = await git([
+    'status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignore-submodules=none',
+  ], worktreePath, { timeout: 10_000 });
+  if (!changes.ok) return { code: 'unreadable', detail: changes.stderr.trim() || 'git status failed' };
+  if (changes.stdout) {
+    return { code: 'uncommitted', detail: 'the checkout or a submodule has changes or untracked files' };
+  }
+  let base = baseRef ?? await resolveBaseRef(repoRoot);
+  let ahead = await branchAheadOfBase({ repoRoot, branch, baseRef: base });
+  if (!ahead.ok) return { code: 'unreadable', detail: ahead.detail };
+  if (ahead.count > 0) return { code: 'unmerged', detail: `its branch has commits not merged into ${base}` };
+  // Git refuses these checkouts. A clean superproject cannot prove nested refs and stashes
+  // are disposable. Detect the repository storage without parsing translated Git errors.
+  try {
+    await fs.access(path.join(adminDir, 'modules'));
+    return { code: 'submodules', detail: 'initialized submodule repositories require separate review' };
+  } catch (error) {
+    if (error.code !== 'ENOENT') return { code: 'unreadable', detail: 'cannot inspect submodules' };
+  }
+  return null;
 }
 
-// Remove worktrees/branches under our prefix whose card is no longer live (deleted, or terminal/done
-// with no live run). `liveCardIds` is the set of ids that may still legitimately own a worktree.
+/**
+ * Remove a card's checkout only when it holds no work. Keep its branch in every case.
+ * @param {object} params
+ * @param {string} params.repoRoot
+ * @param {string|null} params.worktreePath
+ * @param {string|null} [params.branch]
+ * @param {string|null} [params.baseRef]
+ * @param {string|null} [params.owner] installation that provisioned the checkout
+ * @returns {Promise<{ok: boolean, removed: boolean, kept: boolean, path: string|null,
+ *   branch: string|null, code?: string, detail?: string}>}
+ */
+export async function removeWorktree({
+  repoRoot, worktreePath, branch = null, baseRef = null, owner = null,
+}) {
+  let removed = { ok: true, removed: true, kept: false, path: worktreePath || null, branch };
+  if (!worktreePath) return removed;
+  let keep = held => ({ ok: true, removed: false, kept: true, path: worktreePath, branch, ...held });
+  try {
+    await fs.access(worktreePath);
+  } catch (error) {
+    if (error.code === 'ENOENT') return removed;
+    return keep({ code: 'unreadable', detail: 'cannot access the checkout' });
+  }
+  let held = await heldWorkOf({ repoRoot, worktreePath, branch, baseRef, owner });
+  if (held) return keep(held);
+  let removal = await git(['worktree', 'remove', worktreePath], repoRoot, { timeout: 30_000 });
+  if (removal.ok) return removed;
+  let detail = (removal.stderr || removal.stdout).trim();
+  return keep({ code: 'unreadable', detail: `git refused to remove it: ${detail}` });
+}
+
+/**
+ * Remove inactive card checkouts under the managed root while preserving their branches.
+ * @param {object} params
+ * @param {string} params.repoRoot
+ * @param {string} params.worktreeRoot
+ * @param {Set<string>|string[]} params.liveCardIds
+ * @param {string} [params.branchPrefix]
+ * @param {string|null} [params.owner]
+ * @param {boolean} [params.reapUnmarked]
+ * @param {((entry: object) => void)|null} [params.onRetained]
+ * @returns {Promise<Array<{cardId: string, path: string, branch: string}>>}
+ */
 export async function reapOrphanWorktrees({
-  repoRoot, worktreeRoot, liveCardIds, branchPrefix = DEFAULT_BRANCH_PREFIX,
+  repoRoot, worktreeRoot, liveCardIds, branchPrefix = DEFAULT_BRANCH_PREFIX, owner = null,
+  reapUnmarked = owner === null, onRetained = null,
 }) {
   let live = liveCardIds instanceof Set ? liveCardIds : new Set(liveCardIds || []);
   let prefix = `${branchPrefix}/`;
@@ -335,9 +557,19 @@ export async function reapOrphanWorktrees({
       let real = await realpathOrResolve(wt.path);
       if (real !== managedRoot && !real.startsWith(managedRoot + path.sep)) continue;
     }
-    let cardId = wt.branch.slice(prefix.length);
+    let suffix = wt.branch.slice(prefix.length);
+    let pathId = path.basename(wt.path);
+    let cardId = branchFor(branchPrefix, pathId) === wt.branch ? pathId : suffix;
     if (live.has(cardId)) continue;
-    await removeWorktree({ repoRoot, worktreePath: wt.path, branch: wt.branch });
+    let marked = await readWorktreeOwner(wt.path);
+    if (marked ? marked !== owner : !reapUnmarked) continue;
+    let result = await removeWorktree({
+      repoRoot, worktreePath: wt.path, branch: wt.branch, owner: marked,
+    });
+    if (result.kept) {
+      onRetained?.({ cardId, ...result });
+      continue;
+    }
     removed.push({ cardId, path: wt.path, branch: wt.branch });
   }
   return removed;

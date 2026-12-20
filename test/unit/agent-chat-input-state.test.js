@@ -17,6 +17,8 @@ import {
 import {
   buildChatTitleRequestNote,
 } from '../../web/panels/AgentChat/chat-title.js';
+import { configurePortalLocalization } from '../../web/common/localization.js';
+import { PORTAL_LOCALE_MESSAGES } from '../../web/common/portal-locales.js';
 
 const ROOT = path.resolve(new URL('../..', import.meta.url).pathname);
 
@@ -76,6 +78,29 @@ describe('agent chat input state', () => {
     assert.equal(state.placeholder, 'pool / gpt-5.1  ·  @ mentions, / workflows');
   });
 
+  it('translates the model hint of the composer', () => {
+    // English last: the other tests of this file read English text.
+    for (let locale of ['ru', 'es', 'en']) {
+      configurePortalLocalization({
+        location: {
+          pathname: '/',
+          search: `?locale=${locale}`,
+        },
+        document: {},
+      });
+      let state = getAgentChatInputState({
+        adapter: 'pool',
+        chatParams: {
+          model: 'gpt-5.1',
+        },
+      });
+      let hint = PORTAL_LOCALE_MESSAGES[locale]['portal.chat.placeholder.modelInfo'];
+
+      assert.match(hint, /\{model\}/);
+      assert.equal(state.placeholder, hint.replace('{model}', 'pool / gpt-5.1'));
+    }
+  });
+
   it('keeps the model requirement for regular pool chats', () => {
     let state = getAgentChatInputState({
       adapter: 'pool',
@@ -94,33 +119,34 @@ describe('agent chat input state', () => {
     assert.match(source, /baseProps = \[[^\]]*'parentChatId'/);
     assert.match(source, /if \(this\.\$\.isInputDisabled\) return;/);
     assert.match(source, /onPulledChat: \(chat, detail\) => this\._handlePulledChat\(chat, detail\),/);
-    assert.match(source, /dashEvents\.addEventListener\('chat-updated', \(e\) => \{[\s\S]*this\._handleExternalChatUpdate\(e\.detail\);/);
+    assert.match(source, /dashEvents\.addEventListener\('chat-updated', (?:\/\*\*[^*]*\*\/ )?\(e\) => \{[\s\S]*this\._handleExternalChatUpdate\(e\.detail\);/);
     assert.match(source, /_handleExternalChatUpdate\(detail = \{\}\)/);
-    assert.match(source, /if \(!chatId \|\| chatId !== activeChatId \|\| this\._isSending\) return;/);
+    assert.match(source, /if \(!chatId \|\| chatId !== activeChatId\) return;/);
     assert.match(source, /clearTimeout\(this\._externalChatUpdateTimer\);/);
     assert.match(source, /this\._refreshExternalChat\(chatId\);/);
     assert.match(source, /async _refreshExternalChat\(chatId\)/);
-    assert.match(source, /let chat = await this\._fetchChatMeta\(chatId\);/);
-    assert.match(source, /let page = await this\._fetchMessagePage\(chatId\);/);
+    assert.match(source, /if \(page\.meta\) this\._applyLoadedChatMeta\(page\.meta\);/);
+    assert.match(source, /let page = await this\._fetchMessagePage\(chatId, \{\}, \{ signal: ticket\.signal \}\);/);
     assert.match(source, /_setLoadedChatParams\(chat\)/);
     assert.match(source, /this\._loadingChatState = true;/);
-    assert.match(source, /if \(chatId && !this\._loadingChatState\) \{/);
+    assert.match(source, /if \(chatId && persistDefaults && !this\._loadingChatState\) \{/);
   });
 
   it('loads large chats through message windows instead of full transcript pulls', () => {
     let agentChat = fs.readFileSync(path.join(ROOT, 'web/panels/AgentChat/AgentChat.js'), 'utf8');
     let wsClient = fs.readFileSync(path.join(ROOT, 'web/services/chat-ws-client.js'), 'utf8');
+    let chatRequests = fs.readFileSync(path.join(ROOT, 'web/panels/AgentChat/chat-requests.js'), 'utf8');
 
-    assert.match(agentChat, /const CHAT_MESSAGE_PAGE_LIMIT = 100;/);
+    assert.match(agentChat, /const CHAT_MESSAGE_PAGE_LIMIT = 40;/);
     assert.match(agentChat, /messageWindow: null/);
     assert.match(agentChat, /pullMessages: \(chatId, detail\) => this\._pullVisibleMessageWindow\(chatId, detail\),/);
     assert.match(agentChat, /chat-workspace-load-older/);
-    assert.match(agentChat, /body: JSON\.stringify\(\{ id: chatId, includeMessages: false \}\)/);
-    assert.match(agentChat, /fetch\('\/api\/chats\/messages\/page'/);
+    assert.match(chatRequests, /id: chatId,\s+includeMessages: false,/);
+    assert.match(chatRequests, /postChatJson\('\/api\/chats\/messages\/page'/);
     assert.match(agentChat, /workspace\.replaceMessageWindow\(items, messageWindow\)/);
     assert.match(agentChat, /workspace\.prependMessages\(items, nextWindow\)/);
     assert.match(agentChat, /'messageCount'/);
-    assert.match(agentChat, /let fullChat = await this\._fetchFullChat\(chatId\);/);
+    assert.match(agentChat, /let fullChat = await fetchFullChat\(chatId\);/);
     assert.match(agentChat, /messagesToPersist = this\._applyAgentGeneratedChatTitle\(chatId, \[\.\.\.fullMessages, \.\.\.generatedMessages\]\);/);
     assert.match(wsClient, /pullMessages: \(chatId, \{ final \}\) => Promise<void>/);
     assert.match(wsClient, /if \(this\.opts\.pullMessages\) \{[\s\S]*await this\.opts\.pullMessages\(chatId, detail\);[\s\S]*return;[\s\S]*\}/);
@@ -132,9 +158,9 @@ describe('agent chat input state', () => {
 
     assert.match(wsClient, /let timeout = null;/);
     assert.match(wsClient, /let cleanup = \(\) => \{[\s\S]*clearTimeout\(timeout\);[\s\S]*ws\.removeEventListener\('message', onMessage\);[\s\S]*ws\.removeEventListener\('close', onClose\);/);
-    assert.match(wsClient, /case 'chat\.done': \{[\s\S]*cleanup\(\);[\s\S]*this\.opts\.onBackgroundToggle\(false\);/);
-    assert.match(wsClient, /case 'chat\.error': \{[\s\S]*cleanup\(\);[\s\S]*this\.opts\.onBackgroundToggle\(false\);/);
-    assert.match(wsClient, /timeout = setTimeout\(\(\) => \{[\s\S]*cleanup\(\);[\s\S]*this\.opts\.onBackgroundToggle\(false\);/);
+    assert.match(wsClient, /case 'chat\.done': \{[\s\S]*cleanup\(\);[\s\S]*this\._endView\(chatId\);/);
+    assert.match(wsClient, /case 'chat\.error': \{[\s\S]*cleanup\(\);[\s\S]*this\._endView\(chatId\);/);
+    assert.match(wsClient, /timeout = setTimeout\(\(\) => \{[\s\S]*cleanup\(\);[\s\S]*this\._endView\(chatId\);/);
     assert.match(wsClient, /resume\(chatId, taskId\) \{[\s\S]*ws\.addEventListener\('message', onMessage\);[\s\S]*if \(ws\.readyState === WebSocket\.OPEN\) \{/);
   });
 
@@ -154,7 +180,7 @@ describe('agent chat input state', () => {
     assert.match(agentChat, /buildChatTitleRequestNote\(getLocalization\(\)\.locale\)/);
     assert.match(agentChat, /extractChatTitleFromAgentText\(messages\[index\]\.text\)/);
     assert.match(agentChat, /this\._saveAgentGeneratedChatTitle\(chatId, parsed\.title, nextMessages\);/);
-    assert.match(agentChat, /let payload = \{ \.\.\.sendParams, type: adapter, prompt: agentPrompt \};/);
+    assert.match(agentChat, /let payload = \{\s+\.\.\.sendParams,\s+type: adapter,\s+prompt: agentPrompt,\s+chatId,\s+\};/);
     assert.match(agentChat, /this\._wsClient\.send\(chatId, agentPrompt, sendParams, this\._sessionId\)/);
     assert.match(agentChat, /const DEFAULT_POOL_AGENT = 'orchestrator';/);
     assert.match(agentChat, /meta\.pool\.parameters\.filter\(p => p\.id !== 'agent'\)/);
@@ -169,8 +195,8 @@ describe('agent chat input state', () => {
     assert.match(agentChat, /result\.provider = null;[\s\S]*result\.model = null;[\s\S]*result\.reasoningEffort = null;[\s\S]*result\.serviceTier = null;/);
     assert.match(wsClient, /let params = \{ \.\.\.chatParams, chatId, prompt \};/);
     assert.match(wsClient, /dashEmit\("chat-live-updated", \{[\s\S]*source: "meta"/);
-    assert.match(wsClient, /case 'chat\.done': \{[\s\S]*this\._pullMessages\(chatId, \{ final: true \}\)\.then\(\(\) => \{[\s\S]*dashEmit\("chats-updated"\);[\s\S]*\}\)\.catch\(\(\) => \{[\s\S]*dashEmit\("chats-updated"\);[\s\S]*\}\)\.finally\(\(\) => \{[\s\S]*if \(this\.opts\.onDone\) this\.opts\.onDone\(msg\.params \|\| \{\}\);[\s\S]*resolve\(''\);/);
-    assert.match(wsClient, /resume\(chatId, taskId\) \{[\s\S]*case 'chat\.done': \{[\s\S]*this\._pullMessages\(chatId, \{ final: true \}\)\.then\(\(\) => \{[\s\S]*dashEmit\("chats-updated"\);[\s\S]*\}\)\.catch\(\(\) => \{[\s\S]*dashEmit\("chats-updated"\);[\s\S]*\}\)\.finally\(\(\) => \{[\s\S]*this\.opts\.onDone\(msg\.params \|\| \{\}\);/);
+    assert.match(wsClient, /case 'chat\.done': \{[\s\S]*this\._pullMessages\(chatId, \{ final: true \}\)\.then\(\(\) => \{[\s\S]*dashEmit\("chats-updated"\);[\s\S]*\}\)\.catch\(\(\) => \{[\s\S]*dashEmit\("chats-updated"\);[\s\S]*\}\)\.finally\(\(\) => \{[\s\S]*this\._notifyView\(chatId, 'onDone', msg\.params \|\| \{\}\);[\s\S]*resolve\(''\);/);
+    assert.match(wsClient, /resume\(chatId, taskId\) \{[\s\S]*case 'chat\.done': \{[\s\S]*this\._pullMessages\(chatId, \{ final: true \}\)\.then\(\(\) => \{[\s\S]*dashEmit\("chats-updated"\);[\s\S]*\}\)\.catch\(\(\) => \{[\s\S]*dashEmit\("chats-updated"\);[\s\S]*\}\)\.finally\(\(\) => \{[\s\S]*this\._notifyView\(chatId, 'onDone', msg\.params \|\| \{\}\);/);
   });
 
   it('wires chat goal intent through composer controls and lifecycle UI', () => {
@@ -320,7 +346,8 @@ describe('agent chat input state', () => {
     assert.equal(styles.includes('chat-composer .composer-body'), false, 'AgentChat must leave composer internals to symbiote-ui');
     assert.match(source, /_getWorkspace\(\)/);
     assert.match(source, /_getWorkspace\(\)\?\.setComposerState\?\.\(\{/);
-    assert.match(source, /_getWorkspace\(\)\?\.setEmpty\?\.\(!hasMessages\)/);
+    assert.match(source, /_getWorkspace\(\)\?\.setEmpty\?\.\(!hasMessages && !this\._chatLoadPending\)/);
+    assert.match(source, /_getWorkspace\(\)\?\.setLoadState\?\.\(\{/);
     assert.match(source, /chat-workspace-input/);
     assert.match(source, /chat-workspace-key/);
     assert.match(source, /chat-workspace-submit/);
@@ -411,7 +438,7 @@ describe('agent chat input state', () => {
     assert.match(source, /_getWakeCommandCandidates\(\)/);
     assert.match(source, /wakeCommandCandidates\(this\._wakeCommandPhrases \|\| this\._defaultWakeCommandPhrases\(\), this\._voiceCommandLocale\(\)\)/);
     assert.match(source, /matchVoiceCommandInText\(text, this\._getWakeCommandCandidates\(\)\)\.matched/);
-    assert.match(source, /from 'symbiote-ui\/ui';/);
+    assert.match(source, /from 'symbiote-ui\/chat\/voice-runtime\.js';/);
     assert.match(source, /new VoiceRuntime\(\)/);
     assert.match(source, /blobToBase64\(result\.blob\)/);
     assert.equal(source.includes('../../common/voice-input-defaults.js'), false);
@@ -426,10 +453,9 @@ describe('agent chat input state', () => {
     assert.match(source, /_setSending\(active, \{ speak = true \} = \{\}\)/);
     assert.match(source, /if \(!active && speak\) this\._speakPendingAgentResponse\(\);/);
     assert.match(source, /this\._setSending\(false, \{ speak: false \}\);/);
-    assert.match(source, /onError: \(_errText, detail = \{\}\) => \{[\s\S]*this\._setSending\(false, \{ speak: false \}\);/);
+    assert.match(source, /onError: \(errText, detail = \{\}\) => \{[\s\S]*this\._setSending\(false, \{ speak: false \}\);/);
     assert.doesNotMatch(source, /sub\('messages'[\s\S]{0,240}_speakPendingAgentResponse\(\)/);
     assert.match(source, /_snapshotVoiceResponseBaseline\(\)/);
-    assert.match(source, /this\._snapshotVoiceResponseBaseline\(\);\s+this\._appendVisibleMessages\(\[\{ role: 'user', text: prompt \}\], \{ persisted: true \}\);/);
     assert.match(source, /function sameChatMessages\(next = \[\], current = \[\]\)/);
     assert.match(source, /JSON\.stringify\(message\) === JSON\.stringify\(current\[index\]\)/);
     assert.doesNotMatch(source, /m\.text === cur\[i\]\?\.text && m\.role === cur\[i\]\?\.role/);

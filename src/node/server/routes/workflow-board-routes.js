@@ -1,5 +1,4 @@
-import { getStateGraph } from '../../state-graph.js';
-import { createWorkflowBoardService } from '../../workflow-board-service.js';
+import { getWorkflowBoardService } from '../../workflow-board-service.js';
 import { isLocalRequest } from '../network-auth.js';
 import { derivePrincipal } from '../principal.js';
 import { json, parseBody } from './http.js';
@@ -20,13 +19,12 @@ function queryBoolean(req, name, fallback = false) {
 }
 
 export function createWorkflowBoardRoutes(ctx = {}) {
-  let resolveService = () => createWorkflowBoardService({
-    stateGraph: ctx.stateGraph ?? ctx.proxyManager?.stateGraph ?? getStateGraph(),
-    now: ctx.now,
-    makeId: ctx.makeId,
-    projectRoot: ctx.projectRoot ?? ctx.proxyManager?.projectRoot,
-    proxyManager: ctx.proxyManager,
-  });
+  // Reuse the server's orchestration listener. A new service per inspector GET retains every reader.
+  let service;
+  function resolveService() {
+    service ??= getWorkflowBoardService(ctx.proxyManager, ctx);
+    return service;
+  }
 
   // Server-derived HTTP identity. A same-uid loopback request is the bootstrap human
   // (Option B); a verified LAN session (tracked by the network-auth controller) is a
@@ -106,6 +104,24 @@ export function createWorkflowBoardRoutes(ctx = {}) {
       }
     },
 
+    // Completion wait: answers when the card settles in a terminal column, or after `timeoutMs`
+    // (default 5 min, max 1 h) with `settled: false` and its waiting reason. A caller that ended its
+    // turn after submitting runs this as a blocking background command and resumes on the answer.
+    'GET /api/workflow-board/card/wait': async (req, res) => {
+      try {
+        let aborted = new AbortController();
+        res.on('close', () => aborted.abort());
+        let result = await resolveService().waitForCardSettlement({
+          cardId: queryValue(req, 'cardId') ?? queryValue(req, 'card'),
+          timeoutMs: queryValue(req, 'timeoutMs'),
+          signal: aborted.signal,
+        });
+        if (!res.writableEnded) json(res, { ok: true, ...result });
+      } catch (error) {
+        routeError(res, error);
+      }
+    },
+
     'GET /api/workflow-board/boards': (req, res) => {
       try {
         let result = resolveService().listWorkflowBoards({
@@ -115,6 +131,16 @@ export function createWorkflowBoardRoutes(ctx = {}) {
           limit: queryValue(req, 'limit'),
         });
         json(res, { ok: true, ...result });
+      } catch (error) {
+        routeError(res, error);
+      }
+    },
+
+    'POST /api/workflow-board/main': (req, res) => {
+      if (principalForRequest(req).kind !== 'human') return json(res, { error: 'Owner session required.' }, 403);
+      try {
+        let main = resolveService().orchestration.ensureMain();
+        json(res, { ok: true, chatId: main.chatId });
       } catch (error) {
         routeError(res, error);
       }
@@ -135,6 +161,36 @@ export function createWorkflowBoardRoutes(ctx = {}) {
         let body = await parseBody(req);
         let result = resolveService().updateWorkItem(body, mutationContext(req));
         json(res, { ok: true, ...result });
+      } catch (error) {
+        routeError(res, error);
+      }
+    },
+
+    'POST /api/workflow-board/cards/commit-review': async (req, res) => {
+      try {
+        let body = await parseBody(req);
+        let result = await resolveService().reviewCardCommitForCard(body, mutationContext(req));
+        json(res, { ...result });
+      } catch (error) {
+        routeError(res, error);
+      }
+    },
+
+    'POST /api/workflow-board/cards/commit': async (req, res) => {
+      try {
+        let body = await parseBody(req);
+        let result = await resolveService().commitCardForCard(body, mutationContext(req));
+        json(res, { ...result });
+      } catch (error) {
+        routeError(res, error);
+      }
+    },
+
+    'POST /api/workflow-board/cards/reconcile-delivered': async (req, res) => {
+      try {
+        let body = await parseBody(req);
+        let result = await resolveService().reconcileDeliveredCard(body, mutationContext(req));
+        json(res, { ...result });
       } catch (error) {
         routeError(res, error);
       }
@@ -287,6 +343,44 @@ export function createWorkflowBoardRoutes(ctx = {}) {
       }
     },
 
+    // Owner controls of a card (both board views): the actions with the reason one is unavailable, a
+    // preview, and the command itself. A stale or repeated command answers 409 with the current state.
+    'GET /api/workflow-board/card/controls': (req, res) => {
+      try {
+        let result = resolveService().ownerControls.list({
+          cardId: queryValue(req, 'cardId') ?? queryValue(req, 'card_id'),
+        }, mutationContext(req));
+        json(res, result);
+      } catch (error) {
+        routeError(res, error);
+      }
+    },
+
+    'POST /api/workflow-board/card/controls/preview': async (req, res) => {
+      try {
+        let body = await parseBody(req);
+        let result = await resolveService().ownerControls.preview(body, mutationContext(req));
+        json(res, result);
+      } catch (error) {
+        routeError(res, error);
+      }
+    },
+
+    'POST /api/workflow-board/card/controls/apply': async (req, res) => {
+      try {
+        let body = await parseBody(req);
+        let result = await resolveService().ownerControls.apply(body, mutationContext(req));
+        let conflict = [
+          'stale',
+          'duplicate',
+          'conflict',
+        ].includes(result.status);
+        json(res, result, conflict ? 409 : 200);
+      } catch (error) {
+        routeError(res, error);
+      }
+    },
+
     'POST /api/workflow-board/delete': async (req, res) => {
       try {
         let body = await parseBody(req);
@@ -377,6 +471,20 @@ export function createWorkflowBoardRoutes(ctx = {}) {
         let body = await parseBody(req);
         let result = await resolveService().exportWorkflowWorkItem(body, mutationContext(req));
         json(res, { ok: true, ...result });
+      } catch (error) {
+        routeError(res, error);
+      }
+    },
+
+    'GET /api/workflow-board/markdown/sections': async (req, res) => {
+      let principal = principalForRequest(req);
+      if (principal.kind !== 'human') return json(res, { ok: false, error: 'Owner session required.' }, 403);
+      try {
+        let result = await resolveService().resolveWorkflowMarkdown({
+          cardId: queryValue(req, 'cardId'),
+          reference: queryValue(req, 'reference'),
+        }, { principal });
+        json(res, result);
       } catch (error) {
         routeError(res, error);
       }

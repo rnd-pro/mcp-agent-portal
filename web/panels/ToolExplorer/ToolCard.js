@@ -1,5 +1,8 @@
 import { Symbiote, html } from '@symbiotejs/symbiote';
-import { sharedUiStyles as cssShared } from 'symbiote-ui/ui';
+import { sharedUiStyles as cssShared } from 'symbiote-ui/ui/helpers';
+import 'symbiote-ui/ui/surface';
+import 'symbiote-ui/ui/layout';
+import { tPortal } from '../../common/localization.js';
 
 export class ToolCard extends Symbiote {
   init$ = {
@@ -14,49 +17,46 @@ ToolCard.template = html`
   <div class="te-tool-name" ${{ textContent: 'name' }}></div>
   <div class="te-tool-desc" ${{ textContent: 'description' }}></div>
   <div>
-    <div class="te-schema-title">Input Schema</div>
+    <sn-section-header heading="${tPortal('toolExplorer.inputSchema')}"></sn-section-header>
     <div class="te-schema-block" ${{ textContent: 'schemaJson' }}></div>
   </div>
 </sn-card>
 `;
 
-ToolCard.rootStyles = `
+let css = `
 :host,
 te-tool-card {
   display: block;
 }
 .te-tool-name {
   font-weight: 600;
-  font-size: 14px;
+  font-size: var(--sn-text-lg);
   color: var(--sn-sys-accent);
   font-family: var(--sn-font-mono);
 }
 .te-tool-desc {
-  font-size: 12px;
-  opacity: 0.8;
+  font-size: var(--sn-text-sm);
+  color: var(--sn-sys-on-surface-dim);
   line-height: 1.5;
-  margin-top: 8px;
-  margin-bottom: 12px;
+  margin-top: var(--sn-step-4);
+  margin-bottom: var(--sn-step-6);
 }
 .te-schema-block {
   background: var(--sn-sys-surface);
-  padding: 10px;
-  border-radius: 6px;
+  padding: var(--sn-step-5);
+  border-radius: var(--sn-radius-md);
   font-family: var(--sn-font-mono);
-  font-size: 11px;
+  font-size: var(--sn-text-xs);
   overflow-x: auto;
   color: var(--sn-sys-on-surface);
   white-space: pre-wrap;
   border: 1px solid var(--sn-sys-outline);
 }
-.te-schema-title {
-  font-size: 11px;
-  text-transform: uppercase;
-  color: var(--sn-sys-on-surface-dim);
-  margin-bottom: 6px;
+te-tool-card sn-section-header {
+  margin-bottom: var(--sn-step-3);
 }
 `;
-ToolCard.rootStyles = cssShared + ToolCard.rootStyles;
+ToolCard.rootStyles = cssShared + css;
 
 ToolCard.reg('te-tool-card');
 export default ToolCard;

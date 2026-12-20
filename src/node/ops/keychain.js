@@ -1,5 +1,7 @@
 import { spawnSync } from 'node:child_process';
 
+import { assertKeychainAllowed, keychainDenied } from '../../../packages/agent-pool-mcp/src/isolation/keychain-guard.js';
+
 const SECURITY = '/usr/bin/security';
 const NOT_FOUND_EXIT = 44;
 const DEFAULT_ACCOUNT = 'agent-portal';
@@ -25,6 +27,7 @@ export class KeychainError extends Error {
 
 /** @type {SecurityRunner} */
 function runSecurity(args, input) {
+  assertKeychainAllowed('the model pool Keychain');
   let result = spawnSync(SECURITY, args, {
     input,
     encoding: 'utf8',
@@ -40,20 +43,23 @@ function runSecurity(args, input) {
 /**
  * Generic-password items of the macOS login Keychain, addressed by service name, as other tools read them
  * (`security find-generic-password -w -s <service>`). Values are written through `security -i` on stdin, so a
- * secret never appears in a process argument list, and are never read back into the portal.
+ * secret never appears in a process argument list, and are never read back into the portal. In an isolated run
+ * (tests, isolation modes) the login Keychain is refused before any `security` process starts.
  * @param {object} [options]
  * @param {SecurityRunner} [options.run]
  * @param {NodeJS.Platform} [options.platform]
  */
 export function createKeychain({ run = runSecurity, platform = process.platform } = {}) {
-  let supported = platform === 'darwin';
+  let isolated = run === runSecurity && keychainDenied();
+  let supported = platform === 'darwin' && !isolated;
 
   /** @param {string} service */
   function checkedService(service) {
     if (!KEYCHAIN_SERVICE_RE.test(String(service ?? ''))) {
       throw new KeychainError('invalid_service', 'A Keychain service name has letters, digits, dots, dashes or underscores.');
     }
-    if (!supported) throw new KeychainError('unsupported', 'The system Keychain is available on macOS only.');
+    if (platform !== 'darwin') throw new KeychainError('unsupported', 'The system Keychain is available on macOS only.');
+    if (isolated) throw new KeychainError('isolated', 'An isolated run never uses the login Keychain.');
     return service;
   }
 

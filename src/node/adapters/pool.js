@@ -1,5 +1,92 @@
 // @ctx adapters-pool.ctx
 import { resolveAdapter } from './registry.js';
+import { evaluateHostAdmission, waitForHostAdmission } from '../../../packages/agent-pool-mcp/src/runner/host-admission.js';
+import { resolveProvider } from '../../../packages/agent-pool-mcp/src/runner/provider-policy.js';
+import { resolveExecutionRoute } from '../../../packages/agent-pool-mcp/src/runner/execution-route.js';
+import { checkAttemptRoute } from '../../../packages/agent-pool-mcp/src/runner/launch-preflight.js';
+import { claudeRunGuard } from '../../../packages/agent-pool-mcp/src/runner/claude-run-guard.js';
+import { resolveRoute } from '../resource-policy/resolve-route.js';
+import { isValidProvider } from '../../../packages/agent-pool-mcp/src/runner/provider-registry.js';
+
+/** Direct adapter processes per type. */
+const MAX_ADAPTERS_PER_TYPE = 3;
+
+/**
+ * The Agent Pool's provider policy for a direct adapter type: a type that is not an enabled provider
+ * (agentPortal.providers) is refused, never replaced by another type.
+ *
+ * @param {string} type
+ * @returns {object|null} terminal admission refusal, or null when the type may run
+ */
+function providerRefusal(type) {
+  let decision = resolveProvider(type, { source: `the ${type} adapter` });
+  if (decision.ok) return null;
+  return {
+    admitted: false,
+    notStarted: true,
+    reason: decision.reason,
+    message: decision.message,
+    until: null,
+    retryAfterMs: null,
+    terminal: true,
+  };
+}
+
+/**
+ * Provider and exact model of one direct adapter run: the route from the resource policy (stage `chat`
+ * unless the caller names one), checked by Agent Pool's launch check like every other launch. A plugin
+ * adapter type the policy names no models for (a model gateway) runs its own configured model. Throws
+ * on a refused route: nothing runs.
+ *
+ * @param {string} type
+ * @param {object} opts adapter run options
+ * @returns {{ok: true, provider: string, model: string|null, routing: object}}
+ */
+function routeAdapterRun(type, opts = {}) {
+  let resolved = resolveRoute({
+    provider: type,
+    model: opts.model ?? null,
+    stage: opts.stage ?? 'chat',
+    complexity: opts.complexity ?? null,
+    projectId: opts.projectId ?? null,
+  });
+  let pluginDefault = resolved.refused
+    && resolved.reason === 'no_model_for_tier'
+    && !opts.model
+    && !isValidProvider(type);
+  if (pluginDefault) {
+    return {
+      ok: true,
+      provider: type,
+      model: null,
+      routing: {
+        deterministic: false,
+        provider: type,
+        model: null,
+        tier: null,
+        stage: resolved.stage ?? opts.stage ?? 'chat',
+        source: 'adapter-config',
+        reason: `the ${type} adapter runs its configured model`,
+      },
+    };
+  }
+  let route = resolveExecutionRoute({
+    route: resolved,
+    approvalMode: opts.approvalMode ?? null,
+    source: `the ${type} adapter`,
+  });
+  if (!route.ok) {
+    let error = new Error(route.refusal.message);
+    Object.assign(error, {
+      routing: {
+        refused: true,
+        ...route.refusal,
+      },
+    });
+    throw error;
+  }
+  return route;
+}
 
 /** Pool of LLM adapters resolved by provider name. */
 export class AdapterPool {
@@ -9,6 +96,7 @@ export class AdapterPool {
   constructor(config = {}) {
     this.config = config;
     this.instances = new Map(); // type -> AdapterInstance[]
+    this.releaseWaiters = new Set(); // wakes callers waiting for a slot when an adapter is released
     
     // Initialize collections for enabled adapters
     for (const [type, typeCfg] of Object.entries(this.config)) {
@@ -25,6 +113,7 @@ export class AdapterPool {
    * @returns {AdapterInstance|null}
    */
   acquire(type) {
+    if (providerRefusal(type)) return null;
     if (!this.instances.has(type)) {
       if (this.config[type] && this.config[type].enabled === false) {
         return null; // explicitly disabled
@@ -51,8 +140,7 @@ export class AdapterPool {
     let free = list.find((a) => !a.busy);
     if (free) return free;
 
-    // Capacity limit check (hardcoded to 3 per type for now)
-    if (list.length >= 3) {
+    if (list.length >= MAX_ADAPTERS_PER_TYPE) {
       return null;
     }
 
@@ -69,10 +157,33 @@ export class AdapterPool {
       instance,
       busySince: 0,
       get busy() { return instance.busy; },
-      async run(opts) {
+      async run(opts = {}) {
+        let route = routeAdapterRun(type, opts);
         this.busySince = Date.now();
         try {
-          return await instance.run(opts);
+          let result = await instance.run({
+            ...opts,
+            model: route.model ?? undefined,
+            timeout: opts.timeout ?? route.routing.limits?.softSeconds,
+            routing: route.routing,
+          });
+          // The models the run reported against its route (claude adapter), judged as on every Agent Pool
+          // launch path: an unauthorized model stopped the run, a deviation takes the policy's action.
+          let checked = {
+            ...result,
+            stats: {
+              observed: result?.observed ?? null,
+            },
+          };
+          checkAttemptRoute(checked, route.routing, claudeRunGuard({ stage: route.routing.stage }));
+          return {
+            ...result,
+            errors: [...new Set(checked.errors ?? result?.errors ?? [])],
+            routing: {
+              ...route.routing,
+              routeCheck: checked.routeCheck,
+            },
+          };
         } finally {
           this.busySince = 0;
         }
@@ -87,11 +198,103 @@ export class AdapterPool {
   }
 
   /**
-   * Release adapter (no-op functionally, but good for lifecycle tracking)
+   * Acquire an adapter when one is free and the host admits another agent process (the shared Agent
+   * Pool admission policy: CPU, memory and the load-derived agent limit). Waits without model calls,
+   * re-checking on every release and every recheck interval, up to `maxWaitMs`.
+   * @param {string} type
+   * @param {object} [options]
+   * @param {number} [options.maxWaitMs]
+   * @param {() => boolean} [options.isCancelled] e.g. the HTTP client went away
+   * @param {(refusal: object) => void} [options.onWait] called once per new wait reason
+   * @param {typeof evaluateHostAdmission} [options.evaluate]
+   * @param {number} [options.recheckMs]
+   * @returns {Promise<{ adapter: AdapterInstance|null, refusal: object|null }>} refusal: why it is
+   *   still waiting when the wait ended, or a `terminal` one when the provider is not enabled; both
+   *   null when the adapter type is disabled in the adapters config or unknown
+   */
+  async acquireWhenAdmitted(type, {
+    maxWaitMs = 10 * 60_000,
+    isCancelled = () => false,
+    onWait,
+    evaluate = evaluateHostAdmission,
+    recheckMs,
+  } = {}) {
+    let startedAt = Date.now();
+    let adapter = null;
+    let refusal = null;
+    let decide = () => {
+      let disabled = providerRefusal(type);
+      if (disabled) {
+        refusal = disabled;
+        return disabled;
+      }
+      if (this.config[type]?.enabled === false) return { admitted: true };
+      let list = this.instances.get(type) ?? [];
+      if (!list.some(item => !item.busy) && list.length >= MAX_ADAPTERS_PER_TYPE) {
+        refusal = {
+          admitted: false,
+          reason: 'concurrency',
+          message: `All ${MAX_ADAPTERS_PER_TYPE} ${type} adapters are busy. Not started; it starts when one is free.`,
+          until: null,
+          retryAfterMs: null,
+        };
+        return refusal;
+      }
+      let decision = evaluate({
+        runningTaskCount: this.busyCount(),
+        provider: isValidProvider(type) ? type : null,
+      });
+      if (!decision.admitted) {
+        refusal = decision;
+        return decision;
+      }
+      adapter = this.acquire(type);
+      refusal = null;
+      return { admitted: true };
+    };
+    await waitForHostAdmission(decide, {
+      isCancelled: () => isCancelled() || Date.now() - startedAt >= maxWaitMs,
+      onWait,
+      recheckMs,
+      sleep: ms => new Promise(resolve => {
+        let wake = () => {
+          clearTimeout(timer);
+          this.releaseWaiters.delete(wake);
+          resolve();
+        };
+        let timer = setTimeout(wake, Math.min(ms, Math.max(0, maxWaitMs - (Date.now() - startedAt))));
+        this.releaseWaiters.add(wake);
+      }),
+    });
+    if (adapter || !refusal) {
+      return {
+        adapter,
+        refusal: null,
+      };
+    }
+    let waiting = {
+      ...refusal,
+    };
+    delete waiting.admitted;
+    return {
+      adapter: null,
+      refusal: waiting,
+    };
+  }
+
+  /** Adapter processes running now, across types. */
+  busyCount() {
+    let count = 0;
+    for (let list of this.instances.values()) count += list.filter(adapter => adapter.busy).length;
+    return count;
+  }
+
+  /**
+   * Release adapter: its busy state is tracked by the instance; callers waiting for a slot re-check now.
    * @param {AdapterInstance} adapter 
    */
   release(adapter) {
-    // Adapter state is internally tracked via 'busy' getter
+    for (let wake of [...this.releaseWaiters]) wake();
   }
 
   /**

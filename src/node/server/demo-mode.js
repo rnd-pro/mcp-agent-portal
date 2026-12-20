@@ -464,7 +464,7 @@ function demoModels() {
     userModels: {
       opencode: ['deepseek/deepseek-v4-pro', 'deepseek/deepseek-v4-flash'],
       antigravity: ['Gemini 3.5 Flash (Medium)', 'Gemini 3.5 Flash (High)', 'Gemini 3.1 Pro (Low)', 'Gemini 3.1 Pro (High)'],
-      claude: ['claude-fable-5', 'claude-opus-4-8', 'claude-sonnet-4-6', 'claude-haiku-4-5'],
+      claude: ['claude-fable-5-2', 'claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5'],
       codex: ['gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-5.6-luna', 'gpt-5.5', 'gpt-5.4-mini', 'gpt-5.3-codex-spark'],
     },
     codexModels: [
@@ -609,10 +609,10 @@ function demoModels() {
         { id: 'opus', name: 'Opus alias', description: 'Claude Code alias for Claude Opus' },
         { id: 'sonnet', name: 'Sonnet alias', description: 'Claude Code alias for Claude Sonnet' },
         { id: 'haiku', name: 'Haiku alias', description: 'Claude Code alias for Claude Haiku' },
-        { id: 'claude-fable-5', name: 'Claude Fable 5', description: 'Most capable widely released Claude model' },
-        { id: 'claude-opus-4-8', name: 'Claude Opus 4.8', description: 'Opus-tier model for complex reasoning and agentic coding' },
-        { id: 'claude-sonnet-4-6', name: 'Claude Sonnet 4.6', description: 'Balanced model for coding, agents, and enterprise workflows' },
-        { id: 'claude-haiku-4-5', name: 'Claude Haiku 4.5', description: 'Fastest current Claude model' },
+        { id: 'claude-fable-5-2', name: 'Claude Fable 5.2', description: 'Most capable widely released Claude model' },
+        { id: 'claude-opus-5-5', name: 'Claude Opus 5.5', description: 'Opus-tier model for complex reasoning and agentic coding' },
+        { id: 'claude-sonnet-5-5', name: 'Claude Sonnet 5.5', description: 'Balanced model for coding, agents, and enterprise workflows' },
+        { id: 'claude-haiku-5-5', name: 'Claude Haiku 5.5', description: 'Fastest current Claude model' },
       ],
     },
     providerAuth: {
@@ -1298,11 +1298,18 @@ export function createServerDemoMode({ projectRoot, env = process.env } = {}) {
   function routeList() {
     return {
       'GET /api/instances': (_req, res) => json(res, instances),
+      // A public demo never serves the server's console lines.
+      'GET /api/logs': (_req, res) => json(res, { seq: 0, entries: [] }),
+      'POST /api/logs/clear': (_req, res) => json(res, { ok: true, seq: 0 }),
       'GET /api/projects/history': (_req, res) => json(res, demoProjectHistory(publicSources)),
       'POST /api/projects/open': async (_req, res) => json(res, { ok: true, demo: true, projectId: 'agent-portal' }),
       'POST /api/projects/close': async (_req, res) => json(res, { ok: true, demo: true }),
       'POST /api/projects/remove': async (_req, res) => json(res, { ok: true, demo: true }),
       'POST /api/projects/update': async (_req, res) => json(res, { ok: true, demo: true }),
+      'GET /api/projects/tabs/summary': (_req, res) => json(res, { summary: {} }),
+      'POST /api/projects/tab': async (_req, res) => json(res, { ok: true, demo: true }),
+      'POST /api/projects/tabs/order': async (_req, res) => json(res, { ok: true, demo: true }),
+      'POST /api/projects/seen': async (_req, res) => json(res, { ok: true, demo: true }),
       'POST /api/projects/choose-folder': async (_req, res) => json(res, { ok: false, demoMode: true, error: 'unsupported' }, 501),
       'POST /api/stop': async (_req, res) => json(res, { ok: false, demoMode: true, error: 'Server lifecycle actions are disabled in public demo mode.' }, 403),
       'POST /api/restart': async (_req, res) => json(res, { ok: false, demoMode: true, error: 'Server lifecycle actions are disabled in public demo mode.' }, 403),

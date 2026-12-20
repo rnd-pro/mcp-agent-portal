@@ -1,6 +1,5 @@
-import fs from 'node:fs';
-
 import { writeJsonAtomic } from '../ops/file-lock.js';
+import { readStateJson } from '../../../packages/agent-pool-mcp/src/isolation/state-file.js';
 
 /**
  * What this installation knows about a task it claimed. `done` and `failed` entries stay, so a re-published
@@ -9,10 +8,31 @@ import { writeJsonAtomic } from '../ops/file-lock.js';
  * @property {string} taskId
  * @property {string} rowKey
  * @property {string} token claim token on the row
- * @property {'claimed' | 'running' | 'done' | 'failed'} state
+ * @property {'claiming' | 'claimed' | 'running' | 'done' | 'failed' | 'released' | 'cancelled'} state claiming: the
+ *   claim token is journaled before the claim write, so a restart in the settle window finds its own claim;
+ *   released: reassigned to another worker (claimed afresh if it comes back); cancelled: by the owner
  * @property {string} [sessionId]
  * @property {string} [claimedStatus] the row's status when the claim was won
+ * @property {string} [startGuard] fingerprint of the claimed row before writing the start status
+ * @property {{state: 'done'|'failed', before: string, receipt: string, outputField?: string}} [delivery]
+ *   evidence for recovering a terminal write without copying the result into the journal
+ * @property {number} [revision] the input revision this worker has applied
+ * @property {string} [fingerprint] fingerprint of that revision's input fields
+ * @property {Record<string, string>} [inputValues] hash per input field of that revision
+ * @property {number} [fingerprintVersion] how the fingerprint was computed (input-revision.js FINGERPRINT_VERSION)
+ * @property {string[]} [inputFields] the input fields the fingerprint covers
+ * @property {{ entry: JournalEntry | null }} [previous] for a claim intent: the entry it replaces
+ * @property {{ fingerprint: string, firstSeenAt: number }} [pending] an input edit that is still settling
+ * @property {string} [lastStatus] the row status at the last poll
+ * @property {string} [writtenStatus] the status this queue last wrote (never an event)
+ * @property {boolean} [paused] paused by a status event
+ * @property {number} [statusEvents] status events (pause, resume, cancellation, owner response) delivered so far
+ * @property {string[]} [handled] logical event keys already delivered
+ * @property {string} [waitingForGroup] the status written on release for an unresolved group
  * @property {string} [reason]
+ * @property {string} [reported] the run state last written to the row: 'running' or 'waiting:<kind>:<reason>'
+ * @property {{ progress?: number, stage?: string }} [shown] the progress and stage last written to the row
+ * @property {string} [note] the waiting note last written to the notification field
  * @property {number} expiresAt claim expiry written to the row
  * @property {number} updatedAt
  */
@@ -21,19 +41,23 @@ import { writeJsonAtomic } from '../ops/file-lock.js';
  * The installation's local record of claimed tasks for one source, kept in a JSON file. Only the holder of the
  * queue's poll lock reads and writes it; call `reload` after taking the lock.
  * @param {string} filePath
+ * @param {import('./tracker-continuity.js').RuntimeFence|null} [fence]
  */
-export function createQueueJournal(filePath) {
+export function createQueueJournal(filePath, fence = null) {
   /** @type {Record<string, JournalEntry>} */
   let entries = {};
 
   return {
-    /** Re-read the file: another process may have held the poll lock since the last read. */
+    /**
+     * Re-read the file: another process may have held the poll lock since the last read. A missing file is an
+     * empty journal; a damaged one throws (CorruptStateError) and is left as it is, so no claim is made over
+     * the record of the tasks this installation runs.
+     */
     reload() {
-      try {
-        entries = JSON.parse(fs.readFileSync(filePath, 'utf8')).tasks ?? {};
-      } catch {
-        entries = {};
-      }
+      entries = readStateJson(filePath, {
+        empty: () => ({ tasks: {} }),
+        label: 'tracker queue journal',
+      }).tasks ?? {};
     },
     /**
      * @param {string} taskId
@@ -50,6 +74,7 @@ export function createQueueJournal(filePath) {
      * @param {JournalEntry} entry
      */
     put(entry) {
+      fence?.assertCurrent('update the tracker journal');
       entries[entry.taskId] = entry;
       writeJsonAtomic(filePath, {
         tasks: entries,
@@ -60,6 +85,7 @@ export function createQueueJournal(filePath) {
      * @param {string} taskId
      */
     forget(taskId) {
+      fence?.assertCurrent('remove a tracker journal entry');
       delete entries[taskId];
       writeJsonAtomic(filePath, {
         tasks: entries,

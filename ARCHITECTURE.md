@@ -172,6 +172,125 @@ Agent Portal runs multiple CLI agents **in parallel** through its internal `agen
 > [!NOTE]
 > The portal owns the public orchestration path. `agent-pool-mcp` is the primary internal execution server for providers such as Antigravity, Claude Code, Codex, and OpenCode. Claude Code model selection stays on native aliases and current Claude IDs surfaced by Claude Code, while DeepSeek V4 lanes run through OpenCode provider models such as `deepseek/deepseek-v4-pro`. Direct adapters under `src/node/adapters/` are fallback/diagnostic runners and are not a public MCP delegation surface.
 
+### Capacity and completion
+
+Every agent start, on every launch path (Agent Pool `delegate_task`, `consult_peer`, scheduled runs and pipeline steps, and the direct adapters behind `/api/adapter/run`), passes one host admission policy in `packages/agent-pool-mcp/src/runner/host-admission.js`: provider cooldown, concurrency limit, host memory and CPU, and an agent limit derived from the load. A refusal is a wait, not a failure: board cards stay in the durable admission queue with a `capacity` waiting reason, Agent Pool tasks and direct adapter requests wait until admitted, and scheduled work is deferred to a later tick. There is one capacity queue, Agent Pool's slot ledger: it reserves slots atomically against the host load and orders waiters by priority and by the running count of their project, so projects share the host fairly. The board keeps only the workflow order (dependencies, priority inheritance, board modes) and passes `admission_id`, `admission_project` and `admission_priority`; it never admits on its own. Every wait has a class the views show (`waitClass`: resource, quota, dependency, context, orchestrator, approval or recovery). Completion is an event, not something to poll: `GET /api/workflow-board/card/wait` answers when a card settles, and the tracker queue raises `task_done` and `task_failed` alerts.
+
+### Providers and model routing
+
+One enabled-provider configuration, `agentPortal.providers = { "enabled": [...], "default": "..." }` in `agent-portal.json`, decides which providers may run (built in: Claude Code only). Agent Pool (`packages/agent-pool-mcp/src/runner/provider-policy.js`) refuses a provider that is not enabled on every launch path, including `consult_peer`, schedules, pipeline steps, host admission and the direct adapters (plugin adapter types such as `model-pool` included); a refusal is a failure, not a capacity wait, and a disabled provider is never a fallback. On the board a refused route returns the card to the project orchestrator with its reason instead of entering recovery and retrying ([docs/autonomous-board-worktrees.md](docs/autonomous-board-worktrees.md)). The resource policy (`agentPortal.modelRouting` over the built-in defaults in Agent Pool's `model-routing.js`) decides the provider, exact model, tier, ceilings and run limits of every run. It has five layers, least to most specific: global (default provider, tier ceiling, tool ceiling, stage tiers, run limits, escalation steps, consultations, the observed-model action), project (`projects[id]`: provider, lower ceilings, stage and role tiers, model pins, limits), role, stage and task (the card's or caller's provider, model, complexity, escalation and authorization). A later layer overrides an earlier one only inside the ceilings: a project may lower the tier or tool ceiling, never raise it, and a tier above the ceiling or a premium model needs an authorization record. Deterministic operations get no model. `modelRouting.reasoningEffort` (`{ "default": "low", "stages": { "audit": "medium" } }`; levels `low`, `medium`, `high`, `xhigh`, `max`; unset by default) is the standing reasoning effort of Claude Code runs, per stage with a default. It applies to every Claude launch path, native sub-agents included, and caps the effort a task, resource group, agent definition, chat, schedule or pipeline step asks for: a lower request is kept, a higher one is lowered and the run says so. A turn typed in a chat runs under the `delegate` stage (the direct adapter under `chat`), so only the default or that stage's entry reaches it.
+
+Ownership is split in two, with one decision point. The Portal resolves the policy (`src/node/resource-policy/resolve-route.js`) for board stages, project orchestrator turns, chat delegations and the direct adapters, and sends the resolved route with the launch; every value carries the layer it came from (`sources`) and the run records it (`routing`). Agent Pool enforces the route mechanically on every launch, retry and resume (`packages/agent-pool-mcp/src/runner/execution-route.js`, `launch-preflight.js`): enabled provider, exact model of the declared tier, tier ceiling and authorization, tool ceiling, hard limit, consultations, and the provider availability record (`provider-availability.js`). Its own launch paths without a Portal route (`consult_peer`, schedules, pipeline steps) take the global stage entry of the same policy and pass the same check. A Claude Code run stops and the provider is refused for the next launch when the CLI reports an API-key login or paid overage; a rejected usage window waits until it resets. Every model the CLI reports is compared with the route as it appears, on every launch path (`model-watch.js`): an unauthorized model (premium, above the route's tier, unknown, or any other with `observedModel.deviations: 'none'`) stops the run at once without a fallback, and the board returns the card to the project orchestrator without a retry; an allowed deviation records an alert or fails the run (`observedModel.onMismatch`). The run keeps the requested and actual models (`routeCheck`), and the inspector shows them.
+
+The resource editor (Resource Groups panel, policy view: `web/panels/GroupManager/ResourcePolicy.js`) edits enabled providers, the exact model of each tier, every layer and the soft and hard run limits per stage (default 600 and 1200 seconds; the hard limit stops a run that is quiet for that long, or one that reaches its ceiling, twice the hard limit by default), shows which stage limits each launch path uses (`run-limit-map.js`; limits count from the process start, so a wait for capacity is excluded), and previews the effective route of each stage for a project, role and complexity with the layer of each value and Agent Pool's launch verdict, before saving. It saves through `/api/settings/resource-policy` with the loaded revision, and Agent Pool reads the policy on every launch, so a saved change applies to the next eligible run without a restart.
+
+### Workflow capabilities
+
+Workflow steps name capabilities (image, speech, vision, custom), kept apart from the executor guarantees of the routing policy. `agentPortal.capabilities` routes them to resources through layers that only narrow. Each task intake resolves a capability grant from the explicit role grants (`roleGrants`), narrowed by the workflow and the request under the global and project limits, beside role, skills and context, and puts it into the task scope. The per-task secret binds that scope on the server. The hub's `capabilities` door lists and invokes only granted capabilities, and Agent Pool checks the grant before any lease or dispatch. Agents propose approval or reassignment requests; a person or a role with decide authority decides, never the requesting task. Details, refusal reasons, extensions and a runnable demo: [docs/capabilities.md](docs/capabilities.md).
+
+### Project orchestrator sessions and stage boundaries
+
+Each project has one durable orchestrator chat and provider session (`src/node/project-orchestrators.js`,
+keyed by project id or base repo, stored in the `projectOrchestrators` collection). Orchestrate and scope
+turns of every card of the project resume that session in the base repo, one turn at a time (a busy session
+is an `orchestrator_busy` admission wait), and each turn is one process that exits: nothing runs between
+turns. One turn at a time holds across Portal processes sharing the state directory: a turn takes the
+project's lease file (`project-orchestrators/<key>.lease` next to the state snapshot,
+`src/node/orchestration/orchestrator-lease.js`) and releases it when its run settles; a lease left by a dead
+process or a settled run is taken over. The session belongs to the project and provider, not to a model: a
+tier change or an escalation resumes it on the newly routed model, and a provider change starts a new chat
+that keeps the previous one in `previousChatIds`. The board records the stage protocol on each run. Tool
+runs request a handoff through `workflow_board` `request_stage` with the card, run, stage and plan. The
+board rechecks authority and gates at successful settlement before applying the handoff. A denied tool
+request cannot fall back to a text directive. Legacy or non-capable runs use a final `NEXT_STAGE` directive.
+See [autonomous board worktrees](docs/autonomous-board-worktrees.md) for the stage contract. A turn on a
+card with a pending or recorded commit decision holds the card; executor chats are children of the project
+orchestrator chat, and execute, audit and publish keep card-owned chats and worktrees.
+
+Agent Pool enforces the stage boundary inside Claude Code runs (`packages/agent-pool-mcp/src/runner/claude-run-guard.js`, per-run flags only) and Codex runs (`packages/agent-pool-mcp/src/runner/codex-run-guard.js`, the same rules through Codex's hook configuration): orchestrate and scope runs lose the editing tools, and a PreToolUse hook refuses writes and non-read-only shell commands, also inside native sub-agents. Native sub-agents stay available, forced onto the routing policy's `nativeSubagents` model with a concurrency limit, a per-run count, the allowed agent types and host admission per start, and their usage and guard refusals are recorded on the run. A sub-agent call the native path cannot hold to the same role, model, tools, load and accounting (another agent type, or a model above its tier) is refused with the hint to delegate a managed Claude Code child through the Portal instead (`subagent-routing.js`). A column's `automation.skills` adds Team Memory skills to the role context of its runs (`stage_skills`). The project orchestrator assigns the relevant skills per stage before dispatch (`update_item` with `patch.skillSelections`, keyed by column id, each item `name: reason`, from the catalog with revisions in its run context); the board passes the selection of the card's current column to every run of that stage, audits included (`src/node/team-memory/skill-assignment.js`, `skill-delivery.js`). Each run records the skills it received with their source and reason, or the reason for an empty selection, and a run whose mandatory skill is missing or undelivered is refused. For a stage listed in `modelRouting.readOnlyStages` the board also pins the card's checkout (HEAD and a digest of its uncommitted changes) when the run starts and compares it when the run settles (`src/node/workflow-read-only-check.js`); a changed checkout fails the run. With `agentScope` on, a run reads the Google files its card links to besides Team Memory, never the trackers, which stay with MAIN's intake and reporting ([docs/google-workspace.md](docs/google-workspace.md)).
+
+### Stage roles and rework
+
+The orchestrator chooses the agents of the execute and audit stages with `workflow_board` `update_item` and `patch.metadata.roleChoice`, `{ execute: { agent, reason }, audit: { agent, reason } }`; each stage is merged on its own. The run guard lets an orchestrate turn make that call for the card it works on and no other card edit (`workItemId` of the task scope), and a top-level `metadata` on `update_item` is refused with the patch path. The next stage runs as the chosen agent (source `orchestrator`). An agent outside the stage pool is refused, and an audit never runs as an executor of its card.
+
+A rework resumes the session of the newest executor run that completed, or that ended in error after a final answer or after its run limit stopped it (the delegate wait is an inactivity limit: a run whose chat or task still shows fresh activity, or whose worker process still runs, is kept, not marked lost), when the run is compatible: same agent, same worktree and the same model family. A run the run limit stopped keeps its partial work in its worktree; the rework brief says it was stopped and lists the acceptance criteria still to meet. An unpinned route keeps the model the executor ran with. The rework delta carries the findings of the newest audit verdict: a board audit run whose COMPLETION_PROOF is FAIL, or the owner's independent review when it requested changes. A FAIL that a later PASS or approval followed is superseded, a passing report is never a finding, and the recorded rejection reason is used only when no audit verdict exists. It also carries the acceptance criteria that changed since the executor run started. An incompatible rework starts a fresh session with `new_session`, and its run records `sessionContinuity` with the reason. A resumed session with no transcript falls back once to a fresh session: a rework sends the full work brief with the findings and changes (`fallback_prompt`), and a chat turn sends its goal and message with a notice that the earlier history is unavailable. The chat and the task keep the id the fresh session reports. A delegate that times out keeps the run's chat on the run, the card and the recovery record.
+
+A run is ended by the liveness watchdog only in two cases, and its record names the case in `lostReason`. `exited`: the worker process of its runtime task is gone and the task shows no activity for the freshness window (10 minutes). `quiet`: the run is silent past the run limit (15 minutes) with no live worker, or a live worker is silent past its route's own ceiling: the route's hard limit times the hard timeout multiplier, plus the 10-minute freshness window. A route that records no hard limit has no board ceiling, and Agent Pool's hard limit ends such a worker. A run with a live worker inside the ceiling is never marked lost. A run's activity is the newest of its task's update, last event and completion stamps, because Agent Pool stops moving the update stamp while a worker streams. A delegate soft timeout (600 s) settles the Agent Pool task as done while its process still runs; the run then stays `running` with the named wait `waiting_live_worker` (`liveWorkerWait` carries the pid) until the late result arrives through `updateTaskResult` and completes the run normally, or the process exits. Only a task of a run still in flight can be lost: the task of a finished run that Agent Pool purged raises no `needs_audit` and starts no run. The soft-timed-out task itself is purged by Agent Pool's cleanup once its worker pid is gone, so a result that never arrives does not stay in the task list. The Portal's stored task record of it (written from Agent Pool's task meta, which carries `softTimeout`) is kept by the task router past its 10-minute retention while the pid lives, and removed once the late result arrives or the pid is gone. A card runs one executor at a time: an execute dispatch waits (transient admission) while any run of the card still has a live worker, and a card with a recorded commit decision starts no execute run. An escalation `insufficient_permission` whose refusal says the artifacts changed after the audit (the commit gate's audit refusal; an approval refusal is answered by a fresh `commit_review`) is answered by the board with a new audit run, not by an execute run. The board invalidates the card's passed audit check, clears its commit-decision hold, and dispatches the audit of the card in its audit column; this also applies to a card waiting for its commit decision, where the refusal keeps its kind instead of becoming `needs_decision`. The escalation is cleared only once that audit run is delivered; otherwise it keeps an accrued attempt and backoff, and the board restarts such an audit at most three times per card (`staleAuditRestarts`), after which the escalation returns to the orchestrator.
+
+### Technical context and delegation limits
+
+Code stages get a model-free Project Graph step (`src/node/project-graph/`): before work (orient: skeleton of the scoped directories, usages, deps and expand of their symbols) and after edits (check: deadcode, complexity and similar on the changed files, each dead code lead checked against its real consumers with `git grep`, tests, `.mjs` files and method calls included). `modelRouting.technicalContext` picks the stages of each phase (default: orient for scope, orchestrate and execute, check for audit). The findings are tied to the checkout's working revision (HEAD plus a digest of uncommitted changes); the card keeps the last record of each phase and reuses it only while revision, scope and the bundled analyzer source fingerprint match. The run records the commands and findings. Chat delegations with files get the orient phase. Each step runs the bundled project-graph-mcp in one separate process in the checkout, passes the scanned directory to `usages`, `deps` and `expand` (without it they resolve against the workspace's last skeleton path, which a concurrent scan may replace) and keeps the graph cache in its own temporary directory; card worktrees still exclude the cache file that older versions wrote into the scanned directory.
+
+The delegation limits are part of the resource policy (`modelRouting.delegation`, per project under `projects[id]`, which only lowers them; defaults in Agent Pool's `delegation-limits.js`): depth, children per parent, runs and the API-equivalent estimate under one root card, retries of a failed run, consultations per initiator, and complexity levels eligible for a shorter plan. The board applies the lower of the policy and its own `rootConvergence` at admission; a chat delegation or `create_chat` below `maxDepth`, past `maxChildren` or back into its own lineage is refused before a chat exists. For a complexity listed in `skipPlanning`, the orchestrator can reuse the task as its plan. Execution still needs an explicit stage request. `request_consultation` asks a peer once on the consult route and returns the verdict to the run that asked, which owns the decision; Agent Pool runs it as a child of that run's task, adds its API-equivalent estimate there, and refuses a consultation from a consultation or past the per-initiator limits. The resource editor shows every bound with its enforcement: enforced, enforced at launch only (the estimate limit: a running run is not stopped), or only measured (usage and estimates). A USD figure is the CLI's API-equivalent estimate, never a charge; the views label it so.
+
+A consultation has a mode: `advisory` (the default, no tools), `investigative` (read-only tools on the resources it is granted) or `review` (an independent read-only review against the acceptance criteria and artifacts it is given). The resource policy sets them in `modelRouting.consultations` on the global and project layers and their role and stage entries (enabled, default mode, allowed modes, readable resources: `teamMemory`, `projectFiles`, `projectGraph`, `git`); a card narrows them further with `metadata.consultation`, which the board passes as the task layer of the run's scope. Every layer only narrows what it inherits. The resource editor edits these entries and previews each stage's resulting mode and resources; Agent Pool resolves and enforces the grant for each consultation (its ARCHITECTURE.md).
+
+### Docs result delivery
+
+A card may name a result document (`metadata.resultDocument`, set by the tracker intake from a row field). Only a document the installation allows takes a result: `plugins["google-workspace"].resultDelivery.allow` lists documents and folders (a folder matches through the document's Drive parents), and without a list no document is allowed. A card naming another document is refused before its run starts and returned to the project orchestrator, without any call to that document. Otherwise the first delegation of each task input revision records the document revision the work starts from; when the card closes, the host appends the result at the end of the body with that revision as Google's required revision, reads the document back and checks that the revision advanced and the block is there (`src/node/google-workspace/doc-result-delivery.js`). A marker line per card run makes a retry idempotent, a result of an older input revision is never written, and a changed document, a refusal or an uncertain write returns the card to the project orchestrator with its reason while its partial results stay on it. Setup and permissions: [docs/google-workspace.md](docs/google-workspace.md).
+
+### MAIN, checkpoints and tracker events
+
+MAIN is one logical orchestration session for all projects (`src/node/orchestration/`, record `orchestrationMain`, chat "MAIN: all projects"). The board journal (`workflowTransitions`) is its only history: MAIN writes its intake, decision, dependency and delivery records there as typed side effects with deterministic ids, so a retried write is the same event. Checkpoints (`orchestrationCheckpoints/<scope>`, one for MAIN and one per project orchestrator) fold the journal deterministically: decisions with their sources (superseded ones stay, inactive), commitments, dependencies, permission references, accepted artifacts, pending callbacks, blockers, open chains and the next safe action. Each checkpoint stores the applied event count and a rolling digest; consolidation folds only unseen events, and a missing or damaged checkpoint is rebuilt from the journal to the same state. A tracker link (a dependency, a related task or a task needed by another) becomes a dependency record when both tasks have cards; a link whose other task arrives later is completed then, and a link across projects is also recorded in the other project's checkpoint. A checkpoint is context, not authority: it grants no permission and is no proof that an action happened. Team Memory stays authoritative for roles and skills, which the delegation hooks load on every turn.
+
+Before an orchestrator turn starts (`turn-context.js`), its scope is consolidated and checked against the context budget of the resource policy (`modelRouting.contextBudget.tokens`, per project under `projects[id]`). A new session starts with the checkpoint, mandatory parts first and older detail as linked one-line summaries; a resumed session whose history and turn exceed the budget is replaced (the chat keeps the history); a turn whose mandatory material does not fit is refused and the card returns to the project orchestrator. A Team Memory document export that Google Drive answers with a 5xx status, or does not answer within 60 s per request (the body included), is retried twice (after 1 s and 3 s) before the run is refused, so a stalled export fails within about three minutes; the refusal names the transient failure, and the card waits in the admission queue for a few retries with a growing delay before it returns to the project orchestrator with that cause.
+
+The tracker queue (`src/node/tracker-queue/`) turns row changes into logical events (`input-revision.js`): a settled input edit is a new revision (a requirement change, an owner response while a decision is open, or a priority change), configured existing statuses pause, resume or cancel, and another assignee is a reassignment. The queue's own writes and drafts are no events, edits coalesce, and each event has a key that is applied once. MAIN maps them onto the card (`main-intake.js`): a new revision replans an idle card past planning and clears audit sign-offs of the older revision, a running stage of the older revision is stopped and the card replanned (when the stop is not confirmed the stage runs on and its result is fenced at settle, `run.inputRevision`), and a row gets a result only for the revision it states now. An owner's scope amendment of a tracker card is written to the source row (`tracker-amendment.js`), only when the row still has the revision the preview showed and no edit is settling; it then arrives as a new revision on the same path.
+
+### Workflow Kanban
+
+One board component (`web/panels/WorkflowBoard/`) and one data source (`GET /api/workflow-board`, the board projection) serve two views in the existing tabs: the Global tab shows all projects, a project tab shows the same projection filtered by project. Facts are derived once per card in `src/iso/workflow-board-overview.js` and shared by the server and the web board: the routed model and stage role of the newest run, tokens over all runs with the sub-agents' share, routing refusals (failures, listed apart from waits), the project orchestrator session, and the admission queue. A card face shows its waiting reason (`capacity` with Agent Pool's cause such as `host_cpu` or `orchestrator_busy`, `dependency`, `human`), a refusal, the role, model, tokens, child cards and a link to its chat; the inspector adds the hierarchy (project orchestrator chat, parent, children), dependencies, queue place and the per-run passes. The board header shows the queue and the host load Agent Pool admission reads, refreshed with the board (no extra polling). Only work items are cards: runtime tasks and decomposition join barriers are internal records, not board cards. A join barrier never occupies a column, counts toward WIP or convergence fanout, or gets picked up by a drive; only the dependency engine, the join reuse lookup and the root cascade read it. The usage line splits a run's tokens into the main thread, sub-agents (only what Agent Pool reports as sub-agent work), helper calls (the CLI's background model) and consultations the run started, adds the per-model shares and the API-equivalent estimate, and keeps an unreported estimate unknown instead of 0; a card's recovery record lists its tasks but carries no usage of its own. The board header also shows the subscription quota window the CLI last reported (status, use, reset), or that it is unknown. The inspector lists a run's sub-agents and consultations as tree nodes and the card's evidence (commit, technical context, read-only check, audit, tracker row).
+
+Owner controls (`src/node/owner-controls/`, `GET /api/workflow-board/card/controls`, `.../controls/preview`, `.../controls/apply`) are the same in both views: pause or resume a branch, cancel selected descendants, change priority, amend the scope of a card (of a tracker card through its source row), override the model of the next run, hand off to another worker of the stage and request an independent audit. Each action states why it is unavailable and previews the affected cards, current and proposed values, dependencies, the projects concerned and extra runs. A command passes the server-side permission gate, must name the card version it was made for and is applied once per command id; a stale, repeated or conflicting command is refused with the current state. Every command is a journal event with actor, time, reason, before and after values and outcome. A pause stops new work and asks Agent Pool to suspend the running stage at its next safe checkpoint (`suspend_task`: before the next tool call); a resume continues the suspended run in the same session, or withdraws a request not reached yet; every run a control stops or cancels is a journal event, so no checkpoint waits for its callback. A reply on a card or a blocked child's question with a running run is a live wake: Agent Pool `wake_task` adds it to the main agent's next allowed tool call, and the Portal consumes the return only after the task reports it delivered; a paused card gets no wake. A model override is a task override checked against the policy ceilings and used from the next run; the policy is not changed. A handoff of a running card pauses it, stops its stage and stays pending until Agent Pool reports the stopped tasks ended; then the scope, checkpoint (branch, revision, uncommitted changes) and evidence go to the one new owner and the card is queued again. An independent audit runs a distinct reviewer of the audit stage, read-only, on pinned artifact and scope revisions; until it approves the revisions the card has now, the card does not close and its waiting class is approval, and a change of scope or artifacts starts a recheck. The handoff and audit records are service-owned card metadata.
+
+The board moves no card on an outcome. A finished worker or auditor run, a child card or a guard return is
+delivered to the project orchestrator while the card stays in its column, and only the orchestrator or a
+person moves it. An orchestrator turn on a card outside the orchestrate column is marked by
+`metadata.orchestratorTurn`: it runs the orchestrate stage where the card rests, requests execution or audit
+using the protocol recorded on that run, or moves the card with the `transition` action along a declared
+edge. A running turn changes the lifecycle. An undecided turn, a repeated plan, a refused orchestrator route
+or an exhausted automatic retry limit records a visible `guard` wait. The card stays in its stage. A root
+convergence guard retains the entire wave, including children created after the original breach. See [board
+decisions and recovery](docs/autonomous-board-worktrees.md#who-decides-the-next-stage).
+
+Card commits pass the /commit gate (`src/node/workflow-commit-gate.js`, `workflow-commit-review.js`,
+`workflow-commit-policy.js`). An audit PASS never commits, and it clears the card's `needs_audit` flag and
+its `needs_resume` flag unless the card's lease has expired. A passed audit left with blockers waits as a
+`hold` that names them, not as a `run_error`; only a live `recovering` flag stays a run error. On a board
+with a close stage the card waits for an explicit decision. The orchestrator or a person can use
+`complete_card` with a reason. It records the current review's commits or a `no_commit` reason, without
+invoking Git. The two explicit `commit_card` decisions remain supported. While the card waits, an unconsumed
+actionable return wakes the orchestrator once, even when an escalation episode is recorded on the card: the
+hold itself, a later audit result, or a completed execute or audit run on the card (keyed
+`commit-wait-<runId>`). The orchestrator's own commit-decision turn does not wake it, so it cannot wake
+itself. Directive runs request a stage with a final, standalone `NEXT_STAGE: execute` or `NEXT_STAGE: audit`
+in the turn's answer. Tool runs use `request_stage` as described above. The auditor performs checks before
+submitting the verdict. Committing is the explicit `commit_card` action (`POST
+/api/workflow-board/cards/commit`), which stages only the reviewed manifest recorded on the card by
+`commit_review`, never every changed path; other changes stay in the worktree and are reported as left
+outside. A hold comes from an `awaitingHuman` marker for the card's current column, or from the card resting
+in the publish column; a held card derives a `hold` waiting record, so escalation and re-engagement skip it;
+the escalation backstop never retires a card whose audit PASSED. `reconcile_delivered` closes such delivered
+work idempotently, verifying optional commit SHAs against the repo and the target branch, and never commits
+or re-runs work. `commit_review` runs the Project Graph JSDoc and undocumented checks on the changed lines
+of the reviewed manifest and a documentation check, and stores them in the approval; their code quality
+findings are advisory, and `commit_card` refuses a commit whose approval lacks one of them. The gate refuses
+forbidden paths (private evidence, secrets, scratch), a target-branch mismatch, a missing check, an approval
+for another revision, drift of the staged tree, base or file set, and a commit subject that is not
+conventional, is longer than 72 characters or repeats the card title. A refused commit leaves the index
+unchanged. The agent that implemented a card (an execute stage) may neither review nor commit it. The run
+guard admits the orchestrator's `commit_review`, `commit_card` and `complete_card` only for the card its run
+works on while the decision is open. A blocked attempt returns to the orchestrator. Result and proof markers
+count only as lines that start with the marker (`WORKFLOW_RESULT:`, `COMPLETION_PROOF:`,
+`RELEASE_AUTH_PACKET:`, in `src/node/workflow-run-markers.js`): the last `WORKFLOW_RESULT` line decides a
+run, a quotation inside prose does not, and a run reads only its own final answer, never another turn of its
+chat. A workflow worker (an execute or audit run, or a run on a card) refuses shell git commands that write
+history. Claude Code and Codex runs carry that hook (Codex through its hook configuration, the same rules).
+Agent Pool installs no pre-tool hook for the Kimi, OpenCode and Antigravity runners, so it refuses them for
+the execute stage of a card before a process starts; their audit runs are not refused and are not covered by
+a hook. The release probe lists untracked files one by one and refuses the same forbidden paths as the
+commit gate.
+
 ## Three Operating Modes
 
 ```
@@ -195,35 +314,38 @@ IDE ──stdio──→ Portal (master)
 
 ## Web Dashboard
 
-Built-in SPA with extensible section registry (`RouterRegistry` + `LayoutTree` from the public `symbiote-ui/ui` provider entrypoint):
+Built-in SPA with extensible section registry (`RouterRegistry` + `LayoutTree` from the public `symbiote-ui/layout` provider entrypoint):
 
 | Section | Hash | Panel Components |
 |---------|------|-----------------|
-| Dashboard | `#dashboard` | project-list with global agent-chat |
+| Chats | `#dashboard` | agent-chat with the chat list |
 | Agent Chat | `#agent-chat` | Full-screen agent chat with adapter/model selection |
 | Action Board | `#action-board` | action-board with global agent-chat |
 | Marketplace | `#marketplace` | MCP server management — install, remove, status |
 | Topology | `#topology` | Network visualization of connected nodes |
 | Tool Explorer | `#tool-explorer` | Per-server tool schema browser |
 | Active Tasks | `#orchestration` | Running agent task monitor |
+| Workflow Board | `#workflow-board` | workflow-board with the card inspector |
 | Workflows | `#workflows` | Workflow discovery and execution |
 | Pipelines | `#pipelines` | Multi-step pipeline orchestration |
 | Resource Groups | `#resource-groups` | Agent group management |
 | Skills | `#skills` | `.agent-portal` tree, open library, editor, metadata |
 | Peer Review | `#peer-review` | Agent peer review interface |
 | Explorer | `#explorer` | file-tree, active-context, code-viewer, ctx-panel |
-| Changes | `#changes` | git-changes: uncommitted staged, unstaged and untracked files with a read-only diff view |
+| Changes | `#changes` | git-changes: uncommitted staged, unstaged and untracked files with a read-only diff view; on the Global tab grouped by project and repository |
 | Graph | `#graph` | file-tree, dependency graph, graph flows |
 | Follow | `#follow` | file-tree, graph, code-viewer, monitor |
 | Analysis | `#analysis` | health-panel (code quality dashboard) |
-| Monitor | `#monitor` | Live operations/event monitor |
+| Live Monitor | `#monitor` | Live operations/event monitor |
 | Runtime | `#runtime` | Runtime control and status |
 | Settings | `#settings` | Portal configuration, Telegram token, model management |
+
+Each section declares its scope in `web/router-registry.js`. The sidebar of a tab lists the sections of that tab's scope at the top: project sections in a project tab, the shared sections (Chats, Active Tasks, Workflow Board, Skills, Changes, Live Monitor) on the Global tab, where they cover all registered projects. The global tools (`group: GLOBAL_SECTION_GROUP`) sit in a collapsible group at the bottom of every tab and open on the Global tab. Every tab remembers its own route per section.
 
 Additional panels registered but composed within sections:
 - `ActiveContext` — live context tracking data
 - `GraphFlows` — workflow and media-flow views for graph-backed project data
-- `RuntimeControl` — local runtime controls and health
+- `RuntimeControl` — local runtime controls and health, and the Workspaces view
 - `SkillManager` / `SkillMetadata` — skill editing and metadata views
 - `ChatList` — chat session management
 
@@ -231,7 +353,7 @@ New sections are registered via `registerSection()`. MCP servers can inject thei
 
 ### UI Provider Boundary
 
-Agent Portal is a product adapter over `symbiote-ui` and `symbiote-engine` provider contracts. Reusable graph, layout, theme, display, chat, list, tree, and browser UI primitives are consumed through public `symbiote-ui` package exports such as `symbiote-ui/ui`, `symbiote-ui/layout`, `symbiote-ui/graph`, `symbiote-ui/manifest`, `symbiote-ui/tokens/*`, `symbiote-ui/rules/*`, `symbiote-ui/schemas/*`, and `symbiote-ui/custom-elements.json`. Runtime execution contracts are consumed through `symbiote-engine`. Portal code must not deep-import provider implementation paths.
+Agent Portal is a product adapter over `symbiote-ui` and `symbiote-engine` provider contracts. Reusable graph, layout, theme, display, chat, list, tree, and browser UI primitives are consumed through narrow public `symbiote-ui` package exports such as the `symbiote-ui/ui/<group>` component groups, `symbiote-ui/ui/helpers`, `symbiote-ui/layout`, `symbiote-ui/graph`, `symbiote-ui/manifest`, `symbiote-ui/tokens/*`, `symbiote-ui/rules/*`, `symbiote-ui/schemas/*`, and `symbiote-ui/custom-elements.json`. Runtime execution contracts are consumed through `symbiote-engine`. Portal code must not deep-import provider implementation paths, and web modules do not load the `symbiote-ui/ui` umbrella.
 
 Host-level product policy remains in `web/` and `src/`: route composition, project selection, adapter orchestration, API endpoints, persistence, and MCP proxying. Provider metadata is discoverable with `npx symbiote-ui discover`; `symbiote-engine` owns runtime graph execution and handler packs.
 
@@ -247,6 +369,7 @@ Host-level product policy remains in `web/` and `src/`: route composition, proje
 | **Telegram** | `src/node/plugins/telegram/` | Chat bot + alert notifications |
 | Slack | `src/node/plugins/slack/` | Block Kit webhook alerts |
 | GitHub | `src/node/plugins/github/` | Crash → GitHub Issue |
+| Capabilities | `src/node/plugins/capabilities/` | Capability door on the MCP hub (granted capabilities only) |
 
 ### Gateway Layer
 
@@ -301,6 +424,8 @@ Portal configuration is stored at `~/.agent-portal/agent-portal.json`:
 }
 ```
 
+The Project Graph server runs from the pinned `packages/project-graph-mcp` submodule by default; `"runtime": "npm"` in its `mcpServers` entry runs the configured command (`npx -y project-graph-mcp`, the npm release) instead. `AGENT_PORTAL_BUNDLED_SERVERS=1` (desktop harness, tests) runs every shipped server from its submodule and `=0` runs every configured command. The start-up log and `GET /api/health` name the runtime, its version and the pinned revision.
+
 ## MCP Ecosystem
 
 Agent Portal manages the RND-PRO MCP ecosystem. The core workspace owns `project-graph-mcp`, `agent-pool-mcp`, and `.agent-portal`; optional servers are added through marketplace or local configuration.
@@ -347,9 +472,12 @@ Agent Portal manages the RND-PRO MCP ecosystem. The core workspace owns `project
 | `/api/settings/models` | GET | Get configured provider models plus the live Codex catalog, capabilities, and discovery state |
 | `/api/settings/models` | POST | Save provider model configuration |
 | `/api/settings/models/refresh` | POST | Force and await independent provider catalog refreshes, returning partial errors when needed |
+| `/api/settings/resource-policy` | GET | Resource policy document, revision, effective-route preview and editor catalog |
+| `/api/settings/resource-policy` | POST | Save providers and the routing policy; 400 with every invalid entry, 409 on a stale revision |
+| `/api/settings/resource-policy/preview` | POST | Effective route of every stage for a draft policy and a project, role and complexity |
 | `/api/adapter/status` | GET | Adapter pool status |
 | `/api/adapter/types` | GET | Available adapter types |
-| `/api/adapter/run` | POST | Run a prompt through an adapter |
+| `/api/adapter/run` | POST | Run a prompt through an adapter; waits for a free adapter and host capacity |
 
 ### Projects & Chats
 
@@ -374,10 +502,29 @@ Agent Portal manages the RND-PRO MCP ecosystem. The core workspace owns `project
 | Endpoint | Method | Description |
 |----------|--------|-------------|
 | `/api/state` | GET | Read from StateGraph `?path=projects.list` |
+| `/api/workflow-board/card/wait` | GET | Wait until a card settles `?cardId=&timeoutMs=` (completion event, no polling) |
+| `/api/workflow-board/cards/commit-review` | POST | Record the reviewed /commit of a card: manifest paths, conventional message, docs reason (same as the `commit_review` board action) |
+| `/api/workflow-board/cards/commit` | POST | Explicitly commit a card worktree on its own branch using its stored /commit approval (the `commit_card` board action); no merge, the worktree is kept; never run by the release tail |
+| `/api/workflow-board/cards/reconcile-delivered` | POST | Close already-delivered work as done, optionally recording verified commit SHAs; idempotent (the `reconcile_delivered` board action) |
 | `/api/state/commit` | POST | Write to StateGraph |
 | `/api/lint-file` | POST | Server-side ESLint for a file |
 | `/api/flywheel/stats` | GET | MLOps flywheel statistics |
 | `/api/cli/config` | GET/POST | CLI adapter configuration |
+
+### Workspaces
+
+Managed disposable workspaces under `<projectsRoot>/.agent-workspaces/` (`src/node/workspace-lifecycle/`, Runtime Control, Workspaces). Every action re-evaluates protection on the server; writes require a loopback client and a JSON body from the local page.
+
+| Endpoint | Method | Description |
+|----------|--------|-------------|
+| `/api/workspaces` | GET | Registered entries with size, git state, protection decision and usage totals |
+| `/api/workspaces/dry-run` | GET | What a reconcile pass would do, without changing anything |
+| `/api/workspaces/settings` | GET/POST | The `workspaceLifecycle` setting: projects roots, overrides, retention days, disk limit and reconcile interval |
+| `/api/workspaces/pin` | POST | Pin or unpin an entry `{ id, pinned }` |
+| `/api/workspaces/worktrees` | POST | Create and register a git worktree under a configured projects root |
+| `/api/workspaces/quarantine` | POST | Move a safe owned entry to `trash/` with a content digest `{ id }` |
+| `/api/workspaces/restore` | POST | Restore a quarantined entry after verifying its digest `{ id }` |
+| `/api/workspaces/reconcile` | POST | Run the reconcile pass used on task completion, startup and the periodic timer |
 
 ## WebSocket Channels
 
@@ -487,6 +634,7 @@ mcp-agent-portal/
 
 3. **Auto-Restart on Crash**: 
    Crashed children are respawned with exponential backoff (1s → 30s max). Crash counter resets after 10s of stable uptime.
+   A child the backend started that is down at a request (a clean exit, a signal, a failed start or too many crashes) starts again at that request, so a caller's retry recovers; one stopped on purpose stays down. A request to a server without a process fails at once with `server_not_running`, naming the server and why.
 
 4. **Error Notifications & Alerting**:
    Crash events trigger `pluginLoader.dispatchAlert()` → Telegram/Slack/GitHub.

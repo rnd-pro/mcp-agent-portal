@@ -1,4 +1,7 @@
 import { Symbiote, html } from '@symbiotejs/symbiote';
+import 'symbiote-ui/ui/control';
+import 'symbiote-ui/ui/display';
+import { tPortal } from '../../common/localization.js';
 
 const ENDPOINT = '/api/model-pool/credentials';
 const SAVED_EVENT = 'provider-key-saved';
@@ -13,15 +16,15 @@ function credentialRow(credential, keychainSupported) {
   let stored = credential.stored;
   return {
     keychain: credential.keychain ?? '',
-    referenceText: credential.keychain ? `Keychain: ${credential.keychain}` : `Environment only: ${credential.env.join(', ')}`,
+    referenceText: credential.keychain ? tPortal('settingsPanel.keychainItem', { item: credential.keychain }) : tPortal('settingsPanel.environmentOnly', { env: credential.env.join(', ') }),
     providersText: credential.providers.map((provider) => provider.id).join(', ') || '-',
     poolsText: credential.pools.map((pool) => pool.label).join(', ') || '-',
     envText: credential.env.join(', ') || '-',
-    storedText: stored === true ? 'Stored in Keychain' : stored === false ? 'Not in Keychain' : 'Keychain not checked',
+    storedText: tPortal(stored === true ? 'settingsPanel.keyStored' : stored === false ? 'settingsPanel.keyMissing' : 'settingsPanel.keyUnchecked'),
     storedVariant: stored === true ? 'success' : stored === false ? 'warning' : 'neutral',
-    loadedText: credential.loaded ? 'Loaded by gateway' : 'Not loaded',
+    loadedText: tPortal(credential.loaded ? 'settingsPanel.keyLoaded' : 'settingsPanel.keyNotLoaded'),
     loadedVariant: credential.loaded ? 'success' : 'neutral',
-    envNote: credential.envOverride ? `${credential.env.join(', ')} is set in the portal environment and takes precedence over the Keychain item.` : '',
+    envNote: credential.envOverride ? tPortal('settingsPanel.envOverride', { env: credential.env.join(', ') }) : '',
     canStore: Boolean(credential.keychain) && keychainSupported,
   };
 }
@@ -54,7 +57,7 @@ export class ProviderKey extends Symbiote {
     if (!key || this.$.saving) return;
     this.set$({
       saving: true,
-      statusText: 'Saving to Keychain...',
+      statusText: tPortal('settingsPanel.savingKey'),
       statusKind: 'muted',
     });
     try {
@@ -72,7 +75,7 @@ export class ProviderKey extends Symbiote {
       if (!response.ok) throw new Error(result.error || `HTTP ${response.status}`);
       input.value = '';
       this.set$({
-        statusText: result.restarted ? 'Saved. The gateway restarted with the new key.' : 'Saved. Restart the gateway to use the new key.',
+        statusText: tPortal(result.restarted ? 'settingsPanel.keySavedRestarted' : 'settingsPanel.keySavedRestart'),
         statusKind: 'success',
       });
       this.dispatchEvent(new CustomEvent(SAVED_EVENT, {
@@ -80,7 +83,7 @@ export class ProviderKey extends Symbiote {
       }));
     } catch (error) {
       this.set$({
-        statusText: `Not saved: ${error.message}`,
+        statusText: tPortal('settingsPanel.notSaved', { message: error.message }),
         statusKind: 'error',
       });
     } finally {
@@ -96,17 +99,17 @@ ProviderKey.template = html`
     <sn-badge ${{ '@variant': 'loadedVariant', textContent: 'loadedText' }}></sn-badge>
   </div>
   <sn-description-list process-inner-html="false">
-    <sn-description-item process-inner-html="false" label="Providers"><span ${{ textContent: 'providersText' }}></span></sn-description-item>
-    <sn-description-item process-inner-html="false" label="Pools"><span ${{ textContent: 'poolsText' }}></span></sn-description-item>
-    <sn-description-item process-inner-html="false" label="Env variable"><span ${{ textContent: 'envText' }}></span></sn-description-item>
+    <sn-description-item process-inner-html="false" label="${tPortal('settingsPanel.providers')}"><span ${{ textContent: 'providersText' }}></span></sn-description-item>
+    <sn-description-item process-inner-html="false" label="${tPortal('settingsPanel.pools')}"><span ${{ textContent: 'poolsText' }}></span></sn-description-item>
+    <sn-description-item process-inner-html="false" label="${tPortal('settingsPanel.envVariable')}"><span ${{ textContent: 'envText' }}></span></sn-description-item>
   </sn-description-list>
   <div class="pk-note" ${{ '@hidden': '!envNote', textContent: 'envNote' }}></div>
   <div class="pk-form" ${{ '@hidden': '!canStore' }}>
     <sn-field process-inner-html="false" variant="compact">
-      <span slot="label">New key</span>
-      <input type="password" autocomplete="off" spellcheck="false" placeholder="Paste the provider API key" ${{ ref: 'keyInput', onkeydown: 'onKeyInput' }}>
+      <span slot="label">${tPortal('settingsPanel.newKey')}</span>
+      <input type="password" autocomplete="off" spellcheck="false" placeholder="${tPortal('settingsPanel.keyPlaceholder')}" ${{ ref: 'keyInput', onkeydown: 'onKeyInput' }}>
     </sn-field>
-    <sn-button variant="primary" ${{ onclick: 'onSave', '@disabled': 'saving' }}>Save to Keychain</sn-button>
+    <sn-button variant="primary" ${{ onclick: 'onSave', '@disabled': 'saving' }}>${tPortal('settingsPanel.saveKey')}</sn-button>
   </div>
   <div class="pk-status" ${{ '@data-status': 'statusKind', textContent: 'statusText' }}></div>
 `;
@@ -116,7 +119,7 @@ ProviderKey.reg('pm-provider-key');
 export class ProviderKeys extends Symbiote {
   init$ = {
     credentials: [],
-    summary: 'Loading provider credentials...',
+    summary: tPortal('settingsPanel.keysLoading'),
     summaryKind: 'muted',
   };
 
@@ -133,16 +136,16 @@ export class ProviderKeys extends Symbiote {
       if (!data.enabled) {
         this.set$({
           credentials: [],
-          summary: 'The model pool plugin is not enabled in this portal.',
+          summary: tPortal('settingsPanel.poolDisabled'),
           summaryKind: 'muted',
         });
         return;
       }
       let rows = (data.credentials ?? []).map((credential) => credentialRow(credential, data.keychainSupported));
       let summary = data.error
-        ? `Gateway unavailable: ${data.error}`
-        : `${rows.length} credential${rows.length === 1 ? '' : 's'} in the provider registry, gateway ${data.gateway}.`;
-      if (!data.keychainSupported) summary += ' The system Keychain is not available on this platform.';
+        ? tPortal('settingsPanel.gatewayUnavailable', { message: data.error })
+        : tPortal(`settingsPanel.credentials.${rows.length === 1 ? 'one' : 'other'}`, { count: rows.length, gateway: data.gateway });
+      if (!data.keychainSupported) summary += ` ${tPortal('settingsPanel.keychainUnsupported')}`;
       this.set$({
         credentials: rows,
         summary,
@@ -151,7 +154,7 @@ export class ProviderKeys extends Symbiote {
     } catch (error) {
       this.set$({
         credentials: [],
-        summary: `Provider credentials unavailable: ${error.message}`,
+        summary: tPortal('settingsPanel.keysUnavailable', { message: error.message }),
         summaryKind: 'error',
       });
     }
@@ -159,7 +162,7 @@ export class ProviderKeys extends Symbiote {
 }
 
 ProviderKeys.template = html`
-  <div class="pk-intro">Provider API keys are stored in the system Keychain under the item the provider registry references. One key serves every pool of its providers. Stored keys are never shown.</div>
+  <div class="pk-intro">${tPortal('settingsPanel.providerKeysIntro')}</div>
   <div class="pk-summary" ${{ '@data-status': 'summaryKind', textContent: 'summary' }}></div>
   <div class="pk-list" ${{ itemize: 'credentials', 'item-tag': 'pm-provider-key' }}></div>
 `;

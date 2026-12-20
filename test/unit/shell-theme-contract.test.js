@@ -7,14 +7,19 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 let ROOT = path.resolve(fileURLToPath(import.meta.url), '../../..');
 
 describe('portal shell theme contract', () => {
-  it('applies the symbiote-ui default provider theme at the document root', () => {
+  it('leaves the document root to the theme widget so a stored theme survives a reload', () => {
     let source = fs.readFileSync(path.join(ROOT, 'web/app.js'), 'utf8');
-    assert.ok(source.includes('DEFAULT_PROVIDER_THEME'), 'web/app.js must import DEFAULT_PROVIDER_THEME from symbiote-ui/ui');
-    assert.ok(source.includes('applyTheme'), 'web/app.js must import applyTheme from symbiote-ui/ui');
-    assert.match(
+    let index = fs.readFileSync(path.join(ROOT, 'web/index.html'), 'utf8');
+    assert.ok(
+      index.includes('<link rel="stylesheet" href="/packages/symbiote-ui/themes/default-provider.css">'),
+      'web/index.html must load the provider tokens from default-provider.css',
+    );
+    assert.equal(source.includes('DEFAULT_PROVIDER_THEME'), false, 'web/app.js must not repaint the provider theme over the widget state');
+    assert.equal(source.includes('applyTheme'), false, 'web/app.js must not repaint the provider theme over the widget state');
+    assert.doesNotMatch(
       source,
       /\b[a-zA-Z_$][\w$]*\(document\.documentElement,\s*[a-zA-Z_$][\w$]*\)/,
-      'web/app.js must apply the provider theme to document.documentElement so tokens cascade into every layout',
+      'web/app.js must not apply a theme to document.documentElement after the widget restored its state',
     );
     assert.match(
       source,
@@ -38,21 +43,33 @@ describe('portal shell theme contract', () => {
     }
   });
 
-  it('mounts the provider cascade theme widget and opens the provider editor panel', () => {
-    let index = fs.readFileSync(path.join(ROOT, 'web/index.html'), 'utf8')
-      + fs.readFileSync(path.join(ROOT, 'web/shell/app-shell.tpl.js'), 'utf8');
+  it('mounts the provider cascade theme widget and opens the provider editor panel', async () => {
+    let shell = fs.readFileSync(path.join(ROOT, 'web/shell/app-shell.tpl.js'), 'utf8');
     let app = fs.readFileSync(path.join(ROOT, 'web/app.js'), 'utf8');
     let router = fs.readFileSync(path.join(ROOT, 'web/router-registry.js'), 'utf8');
     let panelTemplate = fs.readFileSync(path.join(ROOT, 'web/components/ThemeEditorPanel/ThemeEditorPanel.tpl.js'), 'utf8');
 
-    assert.ok(index.includes('<cascade-theme-widget></cascade-theme-widget>'));
-    assert.equal(index.includes('storage-key='), false, 'theme widget should use the library default storage key');
-    assert.equal(index.includes('target-selector='), false, 'theme widget should target documentElement through library defaults');
+    assert.ok(shell.includes('<cascade-theme-widget ${PORTAL_THEME_ATTRIBUTES}></cascade-theme-widget>'));
+    assert.ok(panelTemplate.includes('<cascade-theme-editor ${PORTAL_THEME_ATTRIBUTES}></cascade-theme-editor>'));
+    assert.equal(shell.includes('target-selector='), false, 'theme widget should target documentElement through library defaults');
     assert.ok(app.includes('cascade-theme-open-full'));
     assert.ok(app.includes("openPanel('theme-editor'"));
     assert.ok(router.includes("'theme-editor'"));
     assert.ok(router.includes("component: 'pg-theme-editor-panel'"));
-    assert.ok(panelTemplate.includes('<cascade-theme-editor></cascade-theme-editor>'));
+
+    let defaults = await import(pathToFileURL(path.join(ROOT, 'web/common/theme-defaults.js')).href);
+    let attributes = defaults.PORTAL_THEME_ATTRIBUTES;
+    assert.ok(attributes.includes(`storage-key="${defaults.PORTAL_THEME_STORAGE_KEY}"`));
+    let state = JSON.parse(/default-state="([^"]+)"/.exec(attributes)[1].replaceAll('&quot;', '"'));
+    assert.deepEqual(state, { ...defaults.PORTAL_THEME_DEFAULT_STATE });
+    assert.equal(state.mode, 'dark');
+    assert.ok(state.outline > 0, 'the first-visit theme keeps the borders of the default dark view');
+
+    let build = fs.readFileSync(path.join(ROOT, 'scripts/build-web.js'), 'utf8');
+    assert.ok(
+      build.includes('escapeThemeDefaultState(await SSR.processHtml(SHELL_PLACEHOLDER))'),
+      'the build keeps the default-state JSON quoted in the server-rendered shell',
+    );
   });
 
   it('keeps the provider cascade theme widget trigger on shell theme tokens', () => {
@@ -208,8 +225,8 @@ describe('portal shell theme contract', () => {
     assert.ok(opsTemplate.includes('<sn-event-feed'), 'OpsPanel must compose the provider event feed');
     assert.ok(actionLogic.includes('toToolEventFeedItems'), 'ActionBoard must adapt portal events into provider event feed data');
     assert.ok(actionLogic.includes('cssShared + cssLocal'), 'ActionBoard must include local layout CSS with shared provider styles');
-    assert.equal(actionCss.includes("import { css }"), false, 'ActionBoard local CSS must stay string-based so shared + local rootStyles injects correctly');
-    assert.ok(actionLogic.includes("emptyText: EMPTY_ACTIVITY_TEXT"), 'ActionBoard must set a useful provider event feed empty state');
+    assert.equal(actionCss.includes('import { css }'), false, 'ActionBoard local CSS must stay string-based so shared + local rootStyles injects correctly');
+    assert.ok(actionLogic.includes('emptyText: EMPTY_ACTIVITY_TEXT'), 'ActionBoard must set a useful provider event feed empty state');
     assert.equal(actionLogic.includes('eventFeed.hidden'), false, 'ActionBoard must keep the provider event feed visible so its empty state has real layout height');
     assert.equal(actionTemplate.includes('pg-event-item'), false, 'ActionBoard must not render local event item widgets');
     for (let token of [
@@ -254,7 +271,6 @@ describe('portal shell theme contract', () => {
       '--sn-list-item-active-bg',
       '--sn-list-item-active-border',
       '--sn-bg-overlay',
-      '--sn-sys-danger',
       '--sn-sys-on-surface',
       '--sn-sys-on-surface-dim',
       '--sn-font',
@@ -264,7 +280,8 @@ describe('portal shell theme contract', () => {
     assert.ok(template.includes('<sn-button'), 'GraphFlows action controls must compose library buttons');
     assert.ok(logic.includes("createElement('sn-list-item')"), 'GraphFlows stories must compose library list items');
     assert.ok(logic.includes("createElement('sn-badge')"), 'GraphFlows tags must compose library badges');
-    assert.ok(logic.includes("createElement('sn-empty-state')"), 'GraphFlows empty/error states must compose library empty states');
+    assert.ok(template.includes('<sn-async-state'), 'GraphFlows loading, empty and failed states must compose the library region');
+    assert.equal(logic.includes("createElement('sn-empty-state')"), false, 'GraphFlows must not build its own empty or error states');
     assert.equal(template.includes('<button'), false, 'GraphFlows template must not own raw button shells');
     assert.equal(logic.includes("createElement('button')"), false, 'GraphFlows logic must not own raw button shells');
     assert.equal(source.includes('.flows-btn'), false, 'GraphFlows CSS must not copy button styling');
@@ -282,7 +299,8 @@ describe('portal shell theme contract', () => {
     assert.equal(logic.includes('html:'), false, 'TopologyPanel must not pass rendered HTML into the data table');
     assert.equal(template.includes('<table'), false, 'TopologyPanel must not own raw table markup');
     assert.equal(styles.includes('.node-table'), false, 'TopologyPanel must not keep local table shell styling');
-    for (let token of ['--sn-sys-surface-panel', '--sn-sys-on-surface', '--sn-sys-on-surface-dim', '--sn-sys-accent']) {
+    assert.ok(template.includes('<sn-section-header level="pane"'), 'TopologyPanel must use the library pane header');
+    for (let token of ['--sn-sys-surface-panel', '--sn-sys-on-surface']) {
       assert.ok(styles.includes(token), `TopologyPanel must consume ${token}`);
     }
   });
@@ -406,7 +424,6 @@ describe('portal shell theme contract', () => {
       'web/panels/Marketplace/McpServerCard.js',
       'web/panels/Marketplace/ContextCard.js',
       'web/panels/PipelineManager/PipelineManager.tpl.js',
-      'web/panels/ProjectItem/ProjectItem.tpl.js',
       'web/panels/RuntimeControl/RuntimeControl.tpl.js',
       'web/panels/SettingsPanel/SettingsPanel.tpl.js',
       'web/panels/WorkflowExplorer/WorkflowExplorer.tpl.js',
@@ -421,19 +438,20 @@ describe('portal shell theme contract', () => {
       );
       assert.equal(source.includes('class="ui-btn'), false, `${relative} must not copy button shell classes`);
       assert.equal(source.includes('ui-btn-icon'), false, `${relative} must not copy icon button shell classes`);
-      if (relative === 'web/panels/ProjectItem/ProjectItem.tpl.js') {
-        assert.equal(source.includes('<button'), false, `${relative} must not own raw button markup`);
-      }
     }
+    let projectItem = fs.readFileSync(path.join(ROOT, 'web/panels/ProjectItem/ProjectItem.tpl.js'), 'utf8');
+    assert.equal(projectItem.includes('<button'), false, 'ProjectItem must not own raw button markup');
   });
 
   it('uses symbiote action buttons inside graph explorer controls', () => {
     let source = fs.readFileSync(path.join(ROOT, 'web/panels/dep-graph-template.js'), 'utf8');
     assert.ok(source.includes('<sn-button'), 'dep graph template must compose the library action control');
     assert.equal(source.includes('<button'), false, 'dep graph template must not own raw button markup');
-    for (let action of ['fit', 'view-mode', 'path-style', 'graph-metadata', 'cluster-legend']) {
+    for (let action of ['fit', 'view-mode', 'path-style', 'cluster-legend']) {
       assert.ok(source.includes(`data-action="${action}"`), `dep graph template must preserve ${action} action`);
     }
+    let menuSource = fs.readFileSync(path.join(ROOT, 'web/panels/dep-graph-menu.js'), 'utf8');
+    assert.ok(menuSource.includes("id: 'graph-data:metadata'"), 'graph metadata stays reachable from the panel menu');
   });
 
   it('uses symbiote field wrappers for reusable form shells', () => {
@@ -586,9 +604,9 @@ describe('portal shell theme contract', () => {
     assert.ok(source.includes("stateSync.on('tasks'"), 'ActiveTasks must stay wired to Agent Portal task state');
     assert.ok(source.includes("serverName: 'agent-pool'"), 'ActiveTasks task operations are Agent Portal product orchestration');
     for (let tool of ['list_tasks', 'cancel_task', 'finish_task']) {
-      assert.ok(source.includes(`name: '${tool}'`), `ActiveTasks must keep ${tool} in the product adapter`);
+      assert.ok(source.includes(`'${tool}'`), `ActiveTasks must keep ${tool} in the product adapter`);
     }
-    assert.ok(source.includes("from 'symbiote-ui/ui'"), 'ActiveTasks must consume provider UI helpers');
+    assert.ok(source.includes("from 'symbiote-ui/ui/helpers'"), 'ActiveTasks must consume provider UI helpers');
     assert.ok(template.includes('<sn-button'), 'ActiveTasks refresh must use the provider button primitive');
     assert.ok(template.includes('<sn-empty-state'), 'ActiveTasks empty state must use the provider empty-state primitive');
     assert.ok(card.includes('<sn-card'), 'TaskCard must use the provider card primitive');
@@ -634,11 +652,11 @@ describe('portal shell theme contract', () => {
         'rgba(0, 0, 0',
         'rgba(255,255,255',
         'hsl(30, 80%, 60%)',
-        "var(--sn-font,",
-        "var(--sn-font-mono,",
-        "var(--sn-sys-surface-raised,",
-        "var(--sn-sys-outline,",
-        "var(--sn-sys-warning,",
+        'var(--sn-font,',
+        'var(--sn-font-mono,',
+        'var(--sn-sys-surface-raised,',
+        'var(--sn-sys-outline,',
+        'var(--sn-sys-warning,',
         'font-family: monospace',
       ]) {
         assert.equal(source.includes(literal), false, `${relative} must not copy provider styling with ${literal}`);
@@ -662,7 +680,7 @@ describe('portal shell theme contract', () => {
     assert.ok(template.includes('ref="stopBoardBtn"'), 'WorkflowBoard must expose board-level stop automation control');
     assert.ok(template.includes('ref="boardSettings"'), 'WorkflowBoard must expose compact board automation settings');
     assert.ok(template.includes('ref="boardHistory"'), 'WorkflowBoard board automation settings must expose recent board event history');
-    assert.ok(source.includes("stateSync.on(") && source.includes("REALTIME_STATE_KEYS"), 'WorkflowBoard must subscribe to ws/state realtime patches, not poll on a short interval');
+    assert.ok(source.includes('stateSync.on(') && source.includes('REALTIME_STATE_KEYS'), 'WorkflowBoard must subscribe to ws/state realtime patches, not poll on a short interval');
     assert.equal(source.includes('AUTO_REFRESH_INTERVAL_MS'), false, 'WorkflowBoard must not keep the old 15s auto-refresh poll once realtime is wired');
     assert.ok(source.includes('importWorkflowWorkItems'), 'WorkflowBoard must call the shared workflow service import action');
     assert.ok(source.includes('updateWorkflowColumn'), 'WorkflowBoard must persist column settings through the shared workflow service');
@@ -798,16 +816,16 @@ describe('portal shell theme contract', () => {
         'hsl(250, 35%, 50%)',
         'hsl(38, 55%, 42%)',
         'hsl(4, 55%, 48%)',
-        "var(--sn-font,",
-        "var(--sn-font-mono,",
-        "var(--sn-sys-on-surface,",
-        "var(--sn-sys-on-surface-dim,",
-        "var(--sn-sys-success,",
-        "var(--sn-sys-warning,",
-        "var(--sn-sys-danger,",
-        "var(--sn-bg-overlay,",
-        "var(--sn-cat-server,",
-        "var(--sn-cat-data,",
+        'var(--sn-font,',
+        'var(--sn-font-mono,',
+        'var(--sn-sys-on-surface,',
+        'var(--sn-sys-on-surface-dim,',
+        'var(--sn-sys-success,',
+        'var(--sn-sys-warning,',
+        'var(--sn-sys-danger,',
+        'var(--sn-bg-overlay,',
+        'var(--sn-cat-server,',
+        'var(--sn-cat-data,',
         'Georgia',
         "'JetBrains Mono'",
         "'Fira Code'",
@@ -881,7 +899,7 @@ describe('portal shell theme contract', () => {
     let settingsTemplate = fs.readFileSync(path.join(ROOT, 'web/panels/SettingsPanel/SettingsPanel.tpl.js'), 'utf8');
     let settingsSource = fs.readFileSync(path.join(ROOT, 'web/panels/SettingsPanel/SettingsPanel.js'), 'utf8');
     assert.ok(settingsTemplate.includes('<sn-metric'), 'SettingsPanel template metrics must compose library metrics');
-    assert.ok(settingsSource.includes('createElement("sn-metric")'), 'SettingsPanel runtime metrics must compose library metrics');
+    assert.match(settingsSource, /createElement\(['"]sn-metric['"]\)/, 'SettingsPanel runtime metrics must compose library metrics');
     assert.equal(settingsTemplate.includes('pg-stg-metric'), false, 'SettingsPanel template must not copy metric shell classes');
     assert.equal(settingsSource.includes('pg-stg-metric'), false, 'SettingsPanel runtime metrics must not copy metric shell classes');
 

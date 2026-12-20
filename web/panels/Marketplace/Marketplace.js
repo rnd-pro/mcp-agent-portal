@@ -1,12 +1,15 @@
 import { Symbiote } from '@symbiotejs/symbiote';
 import template from './Marketplace.tpl.js';
-import { uiConfirm } from 'symbiote-ui/ui';
+import { uiConfirm, sharedUiStyles as cssShared } from 'symbiote-ui/ui/helpers';
+import 'symbiote-ui/ui/control';
+import 'symbiote-ui/ui/display';
+import 'symbiote-ui/ui/layout';
 import { tPortal } from '../../common/localization.js';
 import cssLocal from './Marketplace.css.js';
-import { sharedUiStyles as cssShared } from 'symbiote-ui/ui';
 import './McpServerCard.js';
 import './McpCatalogSection.js';
 import './ContextCard.js';
+import { state as dashState } from '../../dashboard-state.js';
 
 /**
  * MCP Marketplace — curated catalog with categories, hot install/remove,
@@ -16,12 +19,13 @@ import './ContextCard.js';
  *      /api/marketplace/install-custom (POST), /api/marketplace/remove (POST)
  */
 
+// Provider names stay as they are; the other category labels come from the catalog.
 let CATEGORY_META = {
   'rnd-pro':   { label: 'RND-PRO',   icon: 'science', accent: 'var(--sn-provider-rnd-pro-color)' },
   'google':    { label: 'Google',     icon: 'search', accent: 'var(--sn-provider-google-color)' },
-  'official':  { label: 'Official',   icon: 'check_circle', accent: 'var(--sn-provider-official-color)' },
-  '3rd-party': { label: '3rd Party',  icon: 'extension', accent: 'var(--sn-provider-rnd-pro-color)' },
-  'community': { label: 'Community',  icon: 'public', accent: 'var(--sn-provider-community-color)' },
+  'official':  { label: tPortal('marketplace.category.official'), icon: 'check_circle', accent: 'var(--sn-provider-official-color)' },
+  '3rd-party': { label: tPortal('marketplace.category.thirdParty'), icon: 'extension', accent: 'var(--sn-provider-rnd-pro-color)' },
+  'community': { label: tPortal('marketplace.category.community'), icon: 'public', accent: 'var(--sn-provider-community-color)' },
 };
 
 let ICON_MAP = {
@@ -116,7 +120,8 @@ class Marketplace extends Symbiote {
         this.ref.installedTab.hidden = target !== 'installed';
         this.ref.catalogTab.hidden = target !== 'catalog';
         this.ref.customTab.hidden = target !== 'custom';
-        this.ref.searchBar.hidden = target === 'custom';
+        // Kept in the layout so the toolbar height does not change on the Custom tab.
+        this.ref.searchBar.style.visibility = target === 'custom' ? 'hidden' : '';
       };
     }
   }
@@ -124,14 +129,9 @@ class Marketplace extends Symbiote {
   _setupSearch() {
     this.ref.searchInput.oninput = () => {
       let q = this.ref.searchInput.value.toLowerCase();
-      let cards = [
-        ...this.shadowRoot.querySelectorAll('mp-server-card, mp-context-card'),
-        ...[...this.shadowRoot.querySelectorAll('mp-catalog-section')]
-          .flatMap(section => [...(section.shadowRoot?.querySelectorAll('mp-server-card') || [])]),
-      ];
+      let cards = /** @type {NodeListOf<HTMLElement>} */ (this.querySelectorAll('mp-server-card, mp-context-card'));
       for (let card of cards) {
-        let text = (card.shadowRoot?.textContent || card.textContent).toLowerCase();
-        card.hidden = !text.includes(q);
+        card.hidden = !card.textContent.toLowerCase().includes(q);
       }
     };
   }
@@ -400,13 +400,7 @@ class Marketplace extends Symbiote {
     card.$.isError = false;
     
     try {
-      // If destination is project, we need the active project's path.
-      // The Agent Portal has global selectedProject. Wait, we can fetch it via API or just send empty and let backend fail if missing.
-      // Let's get the active project from the URL or state.
-      let activeProject = document.querySelector('agent-portal-app').$.activeProject;
-      let projectPath = activeProject ? activeProject.path : '';
-      
-      if (destination === 'project' && !projectPath) {
+      if (destination === 'project' && !dashState.activeProjectId) {
         throw new Error(tPortal('text.noActiveProjectInstall'));
       }
       
@@ -414,7 +408,7 @@ class Marketplace extends Symbiote {
       
     } catch (err) {
       console.error(err);
-      card.$.status = `Error: ${err.message}`;
+      card.$.status = tPortal('text.errorWithMessage', { message: err.message });
       card.$.isError = true;
     } finally {
       btn.replaceChildren(...originalNodes);

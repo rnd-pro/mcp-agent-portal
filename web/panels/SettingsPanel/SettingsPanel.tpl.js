@@ -1,218 +1,258 @@
+import 'symbiote-ui/ui/layout';
+import 'symbiote-ui/ui/list';
+import 'symbiote-ui/ui/navigation';
+import { tPortal } from '../../common/localization.js';
+
+// Categories in the list, the selected category (or the search results) in the detail. Refresh, Restart and Stop
+// are panel menu actions (server-lifecycle.js); Save stores the voice, Telegram and Team Memory fields.
 export default`
-<sn-card process-inner-html="false">
-  <span slot="title">Actions</span>
-  <div class="stg-actions">
-    <sn-button ref="refreshBtn"><span class="material-symbols-outlined">refresh</span>Refresh</sn-button>
-    <sn-button variant="danger" ref="restartBtn"><span class="material-symbols-outlined">restart_alt</span>Restart</sn-button>
-    <sn-button variant="danger" ref="stopBtn"><span class="material-symbols-outlined">stop</span>Stop</sn-button>
-  </div>
-</sn-card>
-<div ref="restartStatus" class="stg-status"></div>
-<div ref="providerAuthSummary" class="pm-auth-summary" hidden></div>
-
-<sn-card process-inner-html="false" class="pg-language-settings" ref="languageCard">
-  <span slot="title">Interface Language</span>
-  <sn-field process-inner-html="false" variant="compact">
-    <span slot="label">Language Mode</span>
-    <select ref="localeModeInput"></select>
+<sn-list-detail-shell process-inner-html="false" class="stg-shell" has-detail ref="shell">
+  <sn-field slot="list-header" process-inner-html="false" variant="compact" class="stg-search">
+    <span class="material-symbols-outlined stg-search-icon" aria-hidden="true">search</span>
+    <input type="search" spellcheck="false" ref="settingsSearch">
   </sn-field>
-  <div class="pg-language-note" ref="languageNote">Choose automatic browser language or pin the demo UI to one language.</div>
-  <div class="pg-language-status" ref="languageStatus"></div>
-</sn-card>
-
-<sn-card process-inner-html="false" class="pg-voice-settings" ref="voiceCard">
-  <span slot="title">Voice Input</span>
-  <div class="pg-voice-group-title">Send recognized text</div>
-  <div class="pg-voice-grid">
-    <sn-field process-inner-html="false" variant="compact">
-      <span slot="label">English Command</span>
-      <input type="text" ref="voiceSendCommandEnInput" placeholder="send">
-    </sn-field>
-    <sn-field process-inner-html="false" variant="compact">
-      <span slot="label">Russian Command</span>
-      <input type="text" ref="voiceSendCommandRuInput" placeholder="отправить">
-    </sn-field>
-    <sn-field process-inner-html="false" variant="compact">
-      <span slot="label">Spanish Command</span>
-      <input type="text" ref="voiceSendCommandEsInput" placeholder="enviar">
-    </sn-field>
+  <sn-nav-list slot="list" ref="categoryNav"></sn-nav-list>
+  <sn-badge slot="detail-actions" variant="warning" ref="unsavedBadge" hidden>${tPortal('settingsNav.unsaved')}</sn-badge>
+  <sn-button slot="detail-actions" variant="primary" ref="saveSettingsBtn" title="${tPortal('settingsNav.saveScope')}">${tPortal('text.save')}</sn-button>
+  <div slot="detail" class="stg-detail" ref="sections">
+    <div ref="restartStatus" class="stg-status"></div>
+    <div ref="saveStatus" class="stg-status" role="status" hidden></div>
+    <sn-banner process-inner-html="false" ref="loadNotice" hidden>
+      <span ref="loadNoticeText"></span>
+      <sn-button size="sm" ref="loadRetryBtn" hidden></sn-button>
+    </sn-banner>
+    <div ref="providerAuthSummary" class="pm-auth-summary" hidden></div>
+    <section class="stg-section" data-category="general">
+      <sn-section-header></sn-section-header>
+      <sn-card process-inner-html="false">
+        <span slot="title">Backend</span>
+        <div ref="backendCard"></div>
+      </sn-card>
+      <sn-card process-inner-html="false" ref="lifecycleCard">
+        <span slot="title">Server Lifecycle</span>
+        <sn-metric process-inner-html="false" ref="shutdownMetric"><span slot="label">Auto-shutdown</span><span slot="value" ref="shutdownTimer">—</span></sn-metric>
+        <sn-metric process-inner-html="false"><span slot="label">Uptime</span><span slot="value" ref="uptimeVal">—</span></sn-metric>
+      </sn-card>
+      <sn-card process-inner-html="false" variant="flat" class="stg-instance-section">
+        <span slot="title">Active Instances</span>
+        <div ref="instanceList"></div>
+      </sn-card>
+    </section>
+    <section class="stg-section" data-category="appearance">
+      <sn-section-header></sn-section-header>
+      <sn-card process-inner-html="false" class="pg-language-settings" ref="languageCard">
+        <span slot="title">Interface Language</span>
+        <sn-field process-inner-html="false" variant="compact">
+          <span slot="label">Language Mode</span>
+          <select ref="localeModeInput"></select>
+        </sn-field>
+        <div class="pg-language-note" ref="languageNote">${tPortal('settingsNav.languageNote')}</div>
+        <div class="pg-language-status" ref="languageStatus"></div>
+      </sn-card>
+    </section>
+    <section class="stg-section" data-category="voice">
+      <sn-section-header></sn-section-header>
+      <sn-card process-inner-html="false" class="pg-voice-settings" ref="voiceCard">
+        <span slot="title">Voice Input</span>
+        <sn-section-header heading="${tPortal('settings.voice.sendGroup')}"></sn-section-header>
+        <div class="pg-voice-grid">
+          <sn-field process-inner-html="false" variant="compact">
+            <span slot="label">English Command</span>
+            <input type="text" ref="voiceSendCommandEnInput" placeholder="send">
+          </sn-field>
+          <sn-field process-inner-html="false" variant="compact">
+            <span slot="label">Russian Command</span>
+            <input type="text" ref="voiceSendCommandRuInput" placeholder="отправить">
+          </sn-field>
+          <sn-field process-inner-html="false" variant="compact">
+            <span slot="label">Spanish Command</span>
+            <input type="text" ref="voiceSendCommandEsInput" placeholder="enviar">
+          </sn-field>
+        </div>
+        <sn-section-header heading="${tPortal('settings.voice.wakeGroup')}"></sn-section-header>
+        <div class="pg-voice-grid">
+          <sn-field process-inner-html="false" variant="compact">
+            <span slot="label">English Start Command</span>
+            <input type="text" ref="voiceWakeCommandEnInput" placeholder="Okay Agent">
+          </sn-field>
+          <sn-field process-inner-html="false" variant="compact">
+            <span slot="label">Russian Start Command</span>
+            <input type="text" ref="voiceWakeCommandRuInput" placeholder="О'кей Агент">
+          </sn-field>
+          <sn-field process-inner-html="false" variant="compact">
+            <span slot="label">Spanish Start Command</span>
+            <input type="text" ref="voiceWakeCommandEsInput" placeholder="Okey Agente">
+          </sn-field>
+        </div>
+        <sn-section-header heading="${tPortal('settings.voice.cancelGroup')}"></sn-section-header>
+        <div class="pg-voice-grid">
+          <sn-field process-inner-html="false" variant="compact">
+            <span slot="label">English Command</span>
+            <input type="text" ref="voiceCancelCommandEnInput" placeholder="cancel, stop">
+          </sn-field>
+          <sn-field process-inner-html="false" variant="compact">
+            <span slot="label">Russian Command</span>
+            <input type="text" ref="voiceCancelCommandRuInput" placeholder="отмена, стоп">
+          </sn-field>
+          <sn-field process-inner-html="false" variant="compact">
+            <span slot="label">Spanish Command</span>
+            <input type="text" ref="voiceCancelCommandEsInput" placeholder="cancelar, detener">
+          </sn-field>
+        </div>
+        <sn-section-header heading="${tPortal('settings.voice.deleteGroup')}"></sn-section-header>
+        <div class="pg-voice-grid">
+          <sn-field process-inner-html="false" variant="compact">
+            <span slot="label">English Command</span>
+            <input type="text" ref="voiceDeleteCommandEnInput" placeholder="delete, clear">
+          </sn-field>
+          <sn-field process-inner-html="false" variant="compact">
+            <span slot="label">Russian Command</span>
+            <input type="text" ref="voiceDeleteCommandRuInput" placeholder="удали, удалить, очистить">
+          </sn-field>
+          <sn-field process-inner-html="false" variant="compact">
+            <span slot="label">Spanish Command</span>
+            <input type="text" ref="voiceDeleteCommandEsInput" placeholder="borra, eliminar">
+          </sn-field>
+        </div>
+        <sn-section-header heading="${tPortal('settings.voice.offGroup')}"></sn-section-header>
+        <div class="pg-voice-grid">
+          <sn-field process-inner-html="false" variant="compact">
+            <span slot="label">English Command</span>
+            <input type="text" ref="voiceOffCommandEnInput" placeholder="turn off">
+          </sn-field>
+          <sn-field process-inner-html="false" variant="compact">
+            <span slot="label">Russian Command</span>
+            <input type="text" ref="voiceOffCommandRuInput" placeholder="выключи">
+          </sn-field>
+          <sn-field process-inner-html="false" variant="compact">
+            <span slot="label">Spanish Command</span>
+            <input type="text" ref="voiceOffCommandEsInput" placeholder="apagar">
+          </sn-field>
+        </div>
+        <div class="pg-voice-note">Separate alternative commands with commas.</div>
+        <div class="pg-voice-note">${tPortal('settingsPanel.languageModeNote')}</div>
+      </sn-card>
+    </section>
+    <section class="stg-section" data-category="projects">
+      <sn-section-header></sn-section-header>
+      <sn-card>
+        <span slot="title">${tPortal('settingsPanel.projects')}</span>
+        <pm-projects-root></pm-projects-root>
+      </sn-card>
+    </section>
+    <section class="stg-section" data-category="integrations">
+      <sn-section-header></sn-section-header>
+      <sn-card process-inner-html="false" class="stg-integrations" ref="integrationsCard">
+        <span slot="title">Integrations</span>
+        <sn-field process-inner-html="false" variant="compact">
+          <span slot="label">Telegram Token</span>
+          <input type="password" ref="telegramTokenInput" placeholder="123456:ABC-DEF...">
+        </sn-field>
+        <sn-field process-inner-html="false" variant="compact">
+          <span slot="label">Authorized Chat ID</span>
+          <input type="text" ref="telegramChatIdInput" placeholder="-100123456789">
+        </sn-field>
+      </sn-card>
+      <sn-card process-inner-html="false" ref="modelsCard">
+        <span slot="title">Provider Models</span>
+        <div class="pm-actions">
+          <span class="pm-status" ref="policyNote"></span>
+          <sn-button ref="openPolicyBtn"></sn-button>
+        </div>
+        <div class="pm-provider-tabs" ref="providerTabs"></div>
+        <div class="pm-auth-status" ref="providerAuthStatus"></div>
+        <div class="pm-model-list" ref="modelList"></div>
+        <div class="pm-actions">
+          <sn-button ref="syncCliBtn"><span class="material-symbols-outlined">sync</span>Discover & Update</sn-button>
+          <sn-button variant="primary" ref="saveModelsBtn">Save Favorites</sn-button>
+          <span class="pm-status" ref="modelStatus"></span>
+        </div>
+        
+        <div class="pm-directory" ref="directoryEl">
+          <sn-field process-inner-html="false" variant="compact" class="pm-search">
+            <span class="material-symbols-outlined stg-search-icon">search</span>
+            <input type="text" ref="searchInput" placeholder="Search models by name or ID...">
+          </sn-field>
+          <div class="pm-grid-header" ref="sortHeaders">
+            <div></div>
+            <div class="sortable" data-sort="name">Model <span class="s-icon"></span></div>
+            <div class="sortable" data-sort="context_desc">Context <span class="s-icon"></span></div>
+            <div class="sortable" data-sort="newest">Date <span class="s-icon"></span></div>
+            <div class="sortable" data-sort="price_asc">Prompt / 1M <span class="s-icon"></span></div>
+            <div class="sortable" data-sort="price_asc_out">Output / 1M <span class="s-icon"></span></div>
+          </div>
+          <div class="pm-grid-body" ref="directoryList"></div>
+        </div>
+      </sn-card>
+    </section>
+    <section class="stg-section" data-category="googleWorkspace">
+      <sn-section-header></sn-section-header>
+      <pg-google-workspace-settings></pg-google-workspace-settings>
+    </section>
+    <section class="stg-section" data-category="teamMemory">
+      <sn-section-header></sn-section-header>
+      <sn-card process-inner-html="false" class="pg-library-settings" ref="agentPortalCard">
+        <span slot="title">Agent Portal Libraries</span>
+        <sn-field process-inner-html="false" variant="compact">
+          <span slot="label">Team Memory Root</span>
+          <input type="text" ref="teamMemoryRootInput" placeholder="/path/to/team-memory">
+        </sn-field>
+        <div class="pg-library-note">Absolute path to the shared team-memory directory holding agents, skills, contexts, and workflows. Leave empty when team memory is not configured.</div>
+        <sn-field process-inner-html="false" variant="compact">
+          <span slot="label">Open Library Path</span>
+          <input type="text" ref="openLibraryPathInput" placeholder="/path/to/public-agent-portal-library">
+        </sn-field>
+        <sn-field process-inner-html="false" variant="compact">
+          <span slot="label">Team Library Repository</span>
+          <input type="url" ref="teamLibraryRepoInput" placeholder="git@example.com:org/agent-portal-library.git">
+        </sn-field>
+        <sn-field process-inner-html="false" variant="compact">
+          <span slot="label">Team Library Branch</span>
+          <input type="text" ref="teamLibraryBranchInput" placeholder="main">
+        </sn-field>
+        <div class="pg-library-note">Public items are installed into the private team library before project use. Secrets and runtime state stay outside .agent-portal.</div>
+      </sn-card>
+    </section>
+    <section class="stg-section" data-category="security">
+      <sn-section-header></sn-section-header>
+      <sn-card process-inner-html="false" class="pg-network-settings" ref="networkCard">
+        <span slot="title">Network Access</span>
+        <label class="pg-settings-toggle">
+          <input type="checkbox" ref="lanAccessInput">
+          <span>Expose Agent Portal on the local network</span>
+        </label>
+        <div class="pg-network-status" ref="networkStatus">Restart is required after changing LAN access.</div>
+        <div class="pg-network-links" ref="networkLinks"></div>
+        <div class="pg-network-approvals" ref="networkApprovals"></div>
+      </sn-card>
+      <sn-card>
+        <span slot="title">${tPortal('settingsPanel.providerKeys')}</span>
+        <pm-provider-keys></pm-provider-keys>
+      </sn-card>
+    </section>
+    <section class="stg-section" data-category="history">
+      <sn-section-header></sn-section-header>
+      <sn-card>
+        <span slot="title">Settings History</span>
+        <pm-config-history></pm-config-history>
+      </sn-card>
+    </section>
+    <section class="stg-section" data-category="advanced">
+      <sn-section-header></sn-section-header>
+      <sn-card process-inner-html="false" class="stg-reset-section" ref="resetCard">
+        <span slot="title">Reset / Clear Data</span>
+        <div class="stg-reset-note">Clears all boards, cards, chats, goals, tasks and runtime state so the app looks freshly installed. Your settings are kept.</div>
+        <label class="pg-settings-toggle">
+          <input type="checkbox" ref="resetKeepSettingsInput" checked>
+          <span>Keep my settings</span>
+        </label>
+        <div class="stg-actions">
+          <sn-button variant="danger" ref="resetDataBtn"><span class="material-symbols-outlined">delete_sweep</span>Clear all data</sn-button>
+        </div>
+        <div ref="resetStatus" class="stg-status"></div>
+      </sn-card>
+    </section>
+    <sn-empty-state ref="searchEmpty" hidden></sn-empty-state>
   </div>
-  <div class="pg-voice-group-title">Start voice input</div>
-  <div class="pg-voice-grid">
-    <sn-field process-inner-html="false" variant="compact">
-      <span slot="label">English Start Command</span>
-      <input type="text" ref="voiceWakeCommandEnInput" placeholder="Okay Agent">
-    </sn-field>
-    <sn-field process-inner-html="false" variant="compact">
-      <span slot="label">Russian Start Command</span>
-      <input type="text" ref="voiceWakeCommandRuInput" placeholder="О'кей Агент">
-    </sn-field>
-    <sn-field process-inner-html="false" variant="compact">
-      <span slot="label">Spanish Start Command</span>
-      <input type="text" ref="voiceWakeCommandEsInput" placeholder="Okey Agente">
-    </sn-field>
-  </div>
-  <div class="pg-voice-group-title">Stop voice input</div>
-  <div class="pg-voice-grid">
-    <sn-field process-inner-html="false" variant="compact">
-      <span slot="label">English Command</span>
-      <input type="text" ref="voiceCancelCommandEnInput" placeholder="cancel, stop">
-    </sn-field>
-    <sn-field process-inner-html="false" variant="compact">
-      <span slot="label">Russian Command</span>
-      <input type="text" ref="voiceCancelCommandRuInput" placeholder="отмена, стоп">
-    </sn-field>
-    <sn-field process-inner-html="false" variant="compact">
-      <span slot="label">Spanish Command</span>
-      <input type="text" ref="voiceCancelCommandEsInput" placeholder="cancelar, detener">
-    </sn-field>
-  </div>
-  <div class="pg-voice-group-title">Clear recognized text</div>
-  <div class="pg-voice-grid">
-    <sn-field process-inner-html="false" variant="compact">
-      <span slot="label">English Command</span>
-      <input type="text" ref="voiceDeleteCommandEnInput" placeholder="delete, clear">
-    </sn-field>
-    <sn-field process-inner-html="false" variant="compact">
-      <span slot="label">Russian Command</span>
-      <input type="text" ref="voiceDeleteCommandRuInput" placeholder="удали, удалить, очистить">
-    </sn-field>
-    <sn-field process-inner-html="false" variant="compact">
-      <span slot="label">Spanish Command</span>
-      <input type="text" ref="voiceDeleteCommandEsInput" placeholder="borra, eliminar">
-    </sn-field>
-  </div>
-  <div class="pg-voice-group-title">Turn off listening</div>
-  <div class="pg-voice-grid">
-    <sn-field process-inner-html="false" variant="compact">
-      <span slot="label">English Command</span>
-      <input type="text" ref="voiceOffCommandEnInput" placeholder="turn off">
-    </sn-field>
-    <sn-field process-inner-html="false" variant="compact">
-      <span slot="label">Russian Command</span>
-      <input type="text" ref="voiceOffCommandRuInput" placeholder="выключи">
-    </sn-field>
-    <sn-field process-inner-html="false" variant="compact">
-      <span slot="label">Spanish Command</span>
-      <input type="text" ref="voiceOffCommandEsInput" placeholder="apagar">
-    </sn-field>
-  </div>
-  <div class="pg-voice-note">Separate alternative commands with commas.</div>
-  <div class="pg-voice-note">In Auto language mode, the recording panel uses commands for the detected interface language.</div>
-</sn-card>
-
-<sn-card process-inner-html="false">
-  <span slot="title">Backend</span>
-  <div ref="backendCard"></div>
-</sn-card>
-
-<sn-card process-inner-html="false" class="pg-network-settings" ref="networkCard">
-  <span slot="title">Network Access</span>
-  <label class="pg-settings-toggle">
-    <input type="checkbox" ref="lanAccessInput">
-    <span>Expose Agent Portal on the local network</span>
-  </label>
-  <div class="pg-network-status" ref="networkStatus">Restart is required after changing LAN access.</div>
-  <div class="pg-network-links" ref="networkLinks"></div>
-  <div class="pg-network-approvals" ref="networkApprovals"></div>
-</sn-card>
-
-<sn-card process-inner-html="false" variant="flat" class="stg-instance-section">
-  <span slot="title">Active Instances</span>
-  <div ref="instanceList"></div>
-</sn-card>
-
-<sn-card process-inner-html="false" ref="lifecycleCard">
-  <span slot="title">Server Lifecycle</span>
-  <sn-metric process-inner-html="false" ref="shutdownMetric"><span slot="label">Auto-shutdown</span><span slot="value" ref="shutdownTimer">—</span></sn-metric>
-  <sn-metric process-inner-html="false"><span slot="label">Uptime</span><span slot="value" ref="uptimeVal">—</span></sn-metric>
-</sn-card>
-
-<sn-card process-inner-html="false" class="stg-integrations" ref="integrationsCard">
-  <span slot="title">Integrations</span>
-  <sn-field process-inner-html="false" variant="compact">
-    <span slot="label">Telegram Token</span>
-    <input type="password" ref="telegramTokenInput" placeholder="123456:ABC-DEF...">
-  </sn-field>
-  <sn-field process-inner-html="false" variant="compact">
-    <span slot="label">Authorized Chat ID</span>
-    <input type="text" ref="telegramChatIdInput" placeholder="-100123456789">
-  </sn-field>
-  <sn-button variant="primary" class="stg-save-btn" ref="saveSettingsBtn">Save</sn-button>
-</sn-card>
-
-<sn-card>
-  <span slot="title">Projects</span>
-  <pm-projects-root></pm-projects-root>
-</sn-card>
-
-<pg-google-workspace-settings></pg-google-workspace-settings>
-
-<sn-card process-inner-html="false" class="pg-library-settings" ref="agentPortalCard">
-  <span slot="title">Agent Portal Libraries</span>
-  <sn-field process-inner-html="false" variant="compact">
-    <span slot="label">Team Memory Root</span>
-    <input type="text" ref="teamMemoryRootInput" placeholder="/path/to/team-memory">
-  </sn-field>
-  <div class="pg-library-note">Absolute path to the shared team-memory directory holding agents, skills, contexts, and workflows. Leave empty when team memory is not configured.</div>
-  <sn-field process-inner-html="false" variant="compact">
-    <span slot="label">Open Library Path</span>
-    <input type="text" ref="openLibraryPathInput" placeholder="/path/to/public-agent-portal-library">
-  </sn-field>
-  <sn-field process-inner-html="false" variant="compact">
-    <span slot="label">Team Library Repository</span>
-    <input type="url" ref="teamLibraryRepoInput" placeholder="git@example.com:org/agent-portal-library.git">
-  </sn-field>
-  <sn-field process-inner-html="false" variant="compact">
-    <span slot="label">Team Library Branch</span>
-    <input type="text" ref="teamLibraryBranchInput" placeholder="main">
-  </sn-field>
-  <div class="pg-library-note">Public items are installed into the private team library before project use. Secrets and runtime state stay outside .agent-portal.</div>
-</sn-card>
-
-<sn-card>
-  <span slot="title">Model Pool Provider Keys</span>
-  <pm-provider-keys></pm-provider-keys>
-</sn-card>
-
-<sn-card process-inner-html="false" ref="modelsCard">
-  <span slot="title">Provider Models</span>
-  <div class="pm-provider-tabs" ref="providerTabs"></div>
-  <div class="pm-auth-status" ref="providerAuthStatus"></div>
-  <div class="pm-model-list" ref="modelList"></div>
-  <div class="pm-actions">
-    <sn-button ref="syncCliBtn"><span class="material-symbols-outlined">sync</span>Discover & Update</sn-button>
-    <sn-button variant="primary" ref="saveModelsBtn">Save Favorites</sn-button>
-    <span class="pm-status" ref="modelStatus"></span>
-  </div>
-  
-  <div class="pm-directory" ref="directoryEl">
-    <sn-field process-inner-html="false" variant="compact" class="pm-search">
-      <span class="material-symbols-outlined stg-search-icon">search</span>
-      <input type="text" ref="searchInput" placeholder="Search models by name or ID...">
-    </sn-field>
-    <div class="pm-grid-header" ref="sortHeaders">
-      <div></div>
-      <div class="sortable" data-sort="name">Model <span class="s-icon"></span></div>
-      <div class="sortable" data-sort="context_desc">Context <span class="s-icon"></span></div>
-      <div class="sortable" data-sort="newest">Date <span class="s-icon"></span></div>
-      <div class="sortable" data-sort="price_asc">Prompt / 1M <span class="s-icon"></span></div>
-      <div class="sortable" data-sort="price_asc_out">Output / 1M <span class="s-icon"></span></div>
-    </div>
-    <div class="pm-grid-body" ref="directoryList"></div>
-  </div>
-</sn-card>
-
-<sn-card process-inner-html="false" class="stg-reset-section" ref="resetCard">
-  <span slot="title">Reset / Clear Data</span>
-  <div class="stg-reset-note">Clears all boards, cards, chats, goals, tasks and runtime state so the app looks freshly installed. Your settings are kept.</div>
-  <label class="pg-settings-toggle">
-    <input type="checkbox" ref="resetKeepSettingsInput" checked>
-    <span>Keep my settings</span>
-  </label>
-  <div class="stg-actions">
-    <sn-button variant="danger" ref="resetDataBtn"><span class="material-symbols-outlined">delete_sweep</span>Clear all data</sn-button>
-  </div>
-  <div ref="resetStatus" class="stg-status"></div>
-</sn-card>
+</sn-list-detail-shell>
 `;

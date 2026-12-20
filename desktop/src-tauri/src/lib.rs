@@ -2,6 +2,7 @@
 //! its web UI. The generic shell (supervisor, login-shell PATH, bundled runtime, settings file) is the
 //! symbiote-desktop plugin from symbiote-ui; what is specific to Agent Portal is here. See ../README.md.
 
+mod desktop_handover;
 mod settings;
 
 use settings::Settings;
@@ -30,6 +31,20 @@ fn show_status_page(app: &tauri::AppHandle) {
 }
 
 fn restart_backend(app: &tauri::AppHandle) {
+    if let Some(resolved) = app.try_state::<Resolved>() {
+        if let Ok(settings) = &resolved.0 {
+            if settings.managed_bundle.is_some() {
+                match desktop_handover::read(&settings.state_dir) {
+                    Ok(None) => {}
+                    Ok(Some(record)) if desktop_handover::terminal(&record) => {}
+                    _ => {
+                        show_status_page(app);
+                        return;
+                    }
+                }
+            }
+        }
+    }
     if let Some(service) = app.services().find(None) {
         std::thread::spawn(move || {
             if let Err(error) = service.restart() {
@@ -84,8 +99,50 @@ fn menu(app: &tauri::App) -> tauri::Result<Menu<tauri::Wry>> {
 }
 
 /// Starts the backend and shows its page whenever it runs at a new address (a restart picks a new free port).
-fn start_backend(app: &tauri::AppHandle, settings: &Settings) {
-    let (config, options) = settings.service();
+fn start_backend(app: &tauri::AppHandle, settings: &Settings) -> Result<(), String> {
+    let mut switch = None;
+    if let Some(bundle) = &settings.managed_bundle {
+        let lease = desktop_handover::SupervisorLease::acquire(&settings.state_dir)?;
+        switch = desktop_handover::startup(&settings.state_dir, bundle)?;
+        if let Some(record) = &switch {
+            if matches!(record.phase.as_str(), "candidate_starting" | "restoring")
+                && record.generation.is_none()
+            {
+                return Err("The desktop generation is missing.".into());
+            }
+        }
+        app.manage(lease);
+        let state = settings.state_dir.clone();
+        let handle = app.clone();
+        std::thread::spawn(move || loop {
+            match desktop_handover::read(&state) {
+                Ok(Some(record))
+                    if matches!(record.phase.as_str(), "stop_desktop" | "stop_for_restore") =>
+                {
+                    handle.exit(0);
+                    return;
+                }
+                Err(error) => {
+                    eprintln!("agent portal: cannot read desktop handover: {error}");
+                    handle.exit(1);
+                    return;
+                }
+                _ => {}
+            }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        });
+    }
+    let (mut config, options) = settings.service();
+    if let Some(record) = switch {
+        if matches!(record.phase.as_str(), "candidate_starting" | "restoring") {
+            config.env.retain(|(key, _)| key != "AGENT_PORTAL_PORT");
+            config.env.push(("AGENT_PORTAL_PORT".into(), record.port.to_string()));
+            let generation = record.generation.ok_or("The desktop generation is missing.")?;
+            config.env.push(("PORTAL_RUNTIME_GENERATION".into(), generation.to_string()));
+            config.env.push(("PORTAL_RUNTIME_ACTIVATION".into(), record.id.clone()));
+            config.env.push(("PORTAL_DESKTOP_TRIAL".into(), record.id));
+        }
+    }
     let supervisor = Supervisor::with_options(config, options);
     app.services().add(Arc::clone(&supervisor));
     let shown = Mutex::new(None::<String>);
@@ -118,15 +175,21 @@ fn start_backend(app: &tauri::AppHandle, settings: &Settings) {
             eprintln!("agent portal: {error}");
         }
     });
+    Ok(())
 }
 
 pub fn run() {
     tauri::Builder::default()
         .plugin(symbiote_desktop::init())
         .setup(|app| {
-            let resolved = Settings::resolve(app.handle());
-            if let Ok(settings) = &resolved {
-                start_backend(app.handle(), settings);
+            let resolved = Settings::resolve(app.handle()).and_then(|settings| {
+                start_backend(app.handle(), &settings)?;
+                Ok(settings)
+            });
+            if resolved.is_err() && desktop_handover::state_arg().is_some() {
+                eprintln!("agent portal: desktop handover startup failed");
+                app.handle().exit(1);
+                return Ok(());
             }
             app.manage(Resolved(resolved));
             app.set_menu(menu(app)?)?;

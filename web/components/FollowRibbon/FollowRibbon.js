@@ -1,5 +1,5 @@
-import { StatusRibbon } from 'symbiote-ui/ui';
-import { events } from '../../app.js';
+import { StatusRibbon } from 'symbiote-ui/ui/display';
+import { events } from '../../explorer-context.js';
 import css from './FollowRibbon.css.js';
 
 export class FollowRibbon extends StatusRibbon {

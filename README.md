@@ -67,6 +67,8 @@ IDE Window 3 (~/project-c) ──stdio──┘      │ (detached process)    �
 - **MCP Gateway** — unified Agent Portal tools plus selected public child tools from one MCP entry
 - **Development Map** — orchestration responses include a bounded subagent map, task timings, latest tool usage with exact or estimated timing, runtime usage, task-state errors, and prompt hints
 - **Web Dashboard** — extensible project and home sections for Agent Chat, Skills, Graph, Runtime, Settings, Marketplace, Topology, and workflow operations
+- **Host controls** — select a configured resource group and independently adjust admission from 0 to 100%. Zero holds new work. Quiet (1–10%) allows at most one agent and one independent operation within capacity. Running work drains when the limit drops. Activate a group only after assigning a model to every role, including custom columns. Clearing the last profile leaves the role unbound. The next run in that role requires a new binding.
+- **Monitoring** — arrange and resize widgets, choose the dashboard as the landing view, and follow linked activity in the live orchestration graph. Subscription usage and reset times reflect reported provider windows. Missing measurements remain unknown. Use Tab to reach a divider, arrow keys to resize and Home or End to reach the limits. The graph checks the selected operation again when you open Runtime.
 - **Internal Agent Runtime** — Agent Portal runs heterogeneous CLI adapters (Antigravity, Claude, Codex, OpenCode) behind portal-owned chat orchestration
 - **Plugin System** — external integrations (Telegram, Slack, GitHub) with alert dispatch
 - **Distributed Mode** — master/client topology via WebSocket for multi-machine tool sharing
@@ -165,7 +167,7 @@ Agent Portal can expose an Anthropic-compatible gateway endpoint at `/anthropic`
 }
 ```
 
-Then set `DEEPSEEK_API_KEY` for clients that use this endpoint directly. Agent Pool's `provider: "claude"` runner keeps Claude Code on native Claude auth and does not inject `ANTHROPIC_BASE_URL` or `ANTHROPIC_AUTH_TOKEN`; its UI catalog exposes Claude Code aliases (`default`, `fable`, `opus`, `sonnet`, `haiku`) plus current pinned Claude IDs such as `claude-fable-5`, `claude-opus-4-8`, `claude-sonnet-4-6`, and `claude-haiku-4-5`. DeepSeek V4 lanes should use `provider: "opencode"` with models such as `deepseek/deepseek-v4-pro`.
+Then set `DEEPSEEK_API_KEY` for clients that use this endpoint directly. Agent Pool's `provider: "claude"` runner keeps Claude Code on native Claude auth and does not inject `ANTHROPIC_BASE_URL` or `ANTHROPIC_AUTH_TOKEN`; its UI catalog exposes Claude Code aliases (`default`, `fable`, `opus`, `sonnet`, `haiku`) plus current pinned Claude IDs such as `claude-fable-5-2`, `claude-opus-5-5`, `claude-sonnet-5-5`, and `claude-haiku-5-5`; models disabled by `agentPortal.modelRouting.disabledModels` are left out. DeepSeek V4 lanes should use `provider: "opencode"` with models such as `deepseek/deepseek-v4-pro`.
 
 ### Public Demo Mode
 
@@ -208,6 +210,32 @@ npm start
 
 `npm run build` creates the production browser bundle in `dist/web`. Normal MCP/server starts use that bundle when it is present and fall back to `web/` when it is not. Use `npm run dev` for source-module development against `web/`, or set `AGENT_PORTAL_WEB_ROOT` to serve an explicit UI directory in container builds.
 
+#### Isolated browser and history checks
+
+In an isolated test or review profile, adapter imports and reads of `/api/adapter/types` or `/api/settings/models` use the local model catalog without starting provider CLIs. Model responses skip version and login probes and return `installed: null` for Claude Code and OpenCode. Settings shows that installation was not checked. An explicit model refresh can still start an enabled provider.
+
+In an isolated test or review profile, `PORTAL_UI_CYCLE=1` switches live dashboard reads to one authenticated `/portal/mux` WebSocket per window. Board changes and project counts arrive together. Commands use HTTP with request IDs. Older chat pages and tool details load on demand. The public demo does not open this socket.
+
+With that switch enabled, each window can keep the file trees of up to four open projects in memory. A return still requests the tree through Project Graph over HTTP. Portal checks access and compares the complete result with the window’s revision. An exact match needs only a confirmation. Quick Open, the file list and the graph wait for validation before showing retained data. Closing a project, losing access or changing its root clears its copy. With the switch off, the browser requests complete trees.
+
+After a lost response the chat checks the original request ID. A direct adapter lookup reads the recorded outcome without launching the adapter, even when it has gone offline. If the outcome is unknown, check the chat before sending again. After switching off the journal, reload open windows before issuing new commands.
+
+Unsent text and attachments stay in memory for each chat in its current panel. Reloading or closing the panel clears them. Scroll positions belong to the window. A reload can fetch older pages to restore the visible message. Layouts are shared and a new window waits for saved settings before writing its initial layout. Expired quota readings appear as unknown until the next report.
+
+Leaving a board cancels its subscription. For up to 15 seconds the window can hold four detached board snapshots of up to 512 KiB each in memory. On return the server checks access and compares the current board and counts for that exact view. Only a match lets the client use its copy. A changed view receives a new snapshot. A disconnected live subscription still uses cursor replay.
+
+After building, run `node --import ./test/setup/isolated-home.js --test test/unit/portal-mux.test.js test/unit/session-journal.test.js test/unit/workspace-view.test.js`. Isolated profiles skip startup model discovery through OpenCode and OpenRouter. Rejecting an approved LAN request revokes its session. Open a new page after obtaining a fresh approval.
+
+Run `npm run browser:comparison` and `npm --prefix desktop run preflight` to check the local build without launching a client. Both print the same hashed entry for a matching build. The JavaScript target is Chrome 120. Verify WebKit behavior on the actual client.
+
+For an isolated Safari comparison, use `npm run browser:comparison -- --browser=safari --mode=fallback` and open the printed loopback URL in a private window. Keep the page visible and save the JSON report. Repeat with `--mode=mux` at the same viewport. Each invocation starts a temporary server with two synthetic projects, warms both boards, measures 30 tab switches and observes 60 seconds of idle time. After the idle interval, mux closes its socket once and checks for a fresh board publication, the original card and a single replacement connection. Compare the reported CSS viewport and display scale across runs. Discard runs with visibility changes or resizing during measurement. HTTP transfer sizes and incoming WebSocket payload bytes use different accounting. The server stops on completion or timeout. Safari remote automation is optional.
+
+Use `npm run build -- --comparison` before the comparison to identify project switches that request an explorer skeleton. A regular build leaves the caller unidentified. Each report groups incoming messages by view and kind in `ws` as pairs of message count and payload bytes. The `wsReceivedFrames` field counts browser message events. The report also records MCP calls, subscription changes and inserted board nodes. After idle, the fixture changes a hidden card once and then in a burst, checking the final title and publication count on each return. Run `npm run build` to restore the ordinary bundle.
+
+For Tauri, follow the [desktop isolation and WKWebView instructions](desktop/README.md#compare-rendering-in-a-disposable-tauri-window). The comparison page measures rendering. Check the supervised backend and its data paths separately.
+
+New journal segments and a rollback copy of each chat stay in the isolated profile. For an offline parity check with the writer stopped, run `node scripts/rebuild-session-journals.js <isolated-chat-directory>` inside the same isolated environment. To switch back, stop the server, unset the flag, restart this build against the same profile and reload the windows. Pending journal writes are recovered before the earlier read path resumes. Check pending commands by request ID before starting more work.
+
 Initialize the product submodules:
 
 ```bash
@@ -229,7 +257,16 @@ Then set the **Team Memory Root** to that clone, either in the Agent Portal Sett
 
 Edits, commits, and pushes happen once in that shared clone — there is no per-project pointer to bump. See the team-memory `README.md` for the layout.
 
-When Team Memory lives in Google Docs, set `agentPortal.teamMemory.entryPoint` to the entry point document (its URL or id) instead. Agent Portal then reads agent definitions (`agents/<slug>.md`) and the skills they name from the documents the entry point links by source path, through the [Google Workspace](docs/google-workspace.md) integration's identity (within the agents' Drive permission), and hands the assembled prompt to the delegated agent. An unreadable entry point or a missing agent or skill fails the delegation with the gap named. Resource groups named in those definitions are not used; give a run its provider and model explicitly (for the task queue, `autoRun.provider` and `autoRun.model`).
+When Team Memory lives in Google Docs, set `agentPortal.teamMemory.entryPoint` to the entry point document (its URL or id) instead. Agent Portal reads these documents through the [Google Workspace](docs/google-workspace.md) integration's identity, within the agents' Drive permission. At every intake, including a resumed session, a stage or model change, a compacted or recovered orchestrator session and a changed document, it rebuilds the run's context from Team Memory and the current policy, never from the conversation:
+
+- the role prompt with the bodies of its skills;
+- the team instructions, which are the global role (`teamMemory.globalRole`, from the Git checkout), the always-on contexts and `teamMemory.runInstructions`;
+- a run context with the project context and focus, permissions, task, acceptance criteria and mandatory skills;
+- for orchestrators, the descriptions and links of the related optional skills.
+
+The activation rules come from the metadata catalog (`teamMemory.metadataCatalog`). Documents are cached by revision. A run whose mandatory context cannot be resolved is parked with the reason, and the run records its role, revisions, skills and preparation cost. Resource groups named in agent definitions are not used; the provider and model of a run come from Agent Pool's routing policy (see [Providers and model routing](ARCHITECTURE.md#providers-and-model-routing)).
+
+When no local Team Memory root is configured, Resource Groups loads agent cards from the cloud metadata catalog. If the catalog lists no agents, Portal reads the agent definitions linked from the entry document. Drag a card to a role column or back to the unassigned list. Each group keeps its own column assignments in the local `resource-groups.json` file. Changing tabs restores that group's assignments. These edits leave Google Docs unchanged.
 
 ## Related Projects
 

@@ -191,7 +191,7 @@ describe('workflow board task dependencies', () => {
     assert.equal(service.getCard('down-audit').lifecycle, 'queued', 'audit_passed releases on a passed audit check');
   });
 
-  it('raises a needs_decision escalation on the dependent when a block_and_escalate upstream terminal-fails', async () => {
+  it('returns the dependent to the orchestrator when a block_and_escalate upstream terminal-fails', async () => {
     makeCard('up-fail');
     makeCard('down-block');
     service.linkDependency({ cardId: 'down-block', dependsOn: ['up-fail'] });
@@ -223,9 +223,12 @@ describe('workflow board task dependencies', () => {
     let down = service.getCard('down-block');
     let escalation = down.metadata?.escalation;
     assert.ok(escalation, 'dependent carries an escalation episode');
-    assert.equal(escalation.kind, 'needs_decision', 'a typed needs_decision, not a silent block');
+    assert.equal(escalation.kind, 'rework', 'the orchestrator decides, never a silent block');
+    assert.equal(down.metadata.orchestratorReturns.cause, 'dependency_blocked');
+    assert.ok(down.metadata.dependencyDecision, 'the orchestrator turn of the dependent may run despite the open edge');
+    assert.notEqual(down.lifecycle, 'blocked');
     let events = service.listEvents({ cardId: 'down-block' });
-    assert.ok(events.some(event => event.eventType === 'escalation'), 'an escalation event is recorded');
+    assert.ok(events.some(event => event.sideEffects?.some(effect => effect.type === 'orchestrator_return')), 'the return is recorded');
   });
 
   it('lets a release-on-failure dependent proceed and cancels a cancel_self dependent', () => {
@@ -264,7 +267,8 @@ describe('workflow board task dependencies', () => {
     let deleted = service.deleteWorkItem({ cardId: 'fan-a' });
     assert.ok(deleted.propagated.some(item => item.cardId === 'fan-down' && item.resolution === 'block_and_escalate'));
     let down = service.getCard('fan-down');
-    assert.equal(down.metadata?.escalation?.kind, 'needs_decision');
+    assert.equal(down.metadata?.escalation?.kind, 'rework');
+    assert.equal(down.metadata.orchestratorReturns.cause, 'dependency_blocked');
     // fan-b is still an open edge — the dependent is escalated, not silently released.
     assert.ok(down.dependsOn.some(dep => dep.cardId === 'fan-b'));
   });
@@ -288,15 +292,13 @@ describe('workflow board task dependencies', () => {
   });
 
   it('inherits the max downstream-waiter priority onto the upstream admission entry', () => {
-    makeCard('chain-up', { columnId: 'done', priority: 'low' });
+    makeCard('chain-up', { priority: 'low' });
     makeCard('chain-down', { priority: 'critical' });
-    makeCard('unrelated', { columnId: 'done', priority: 'low' });
+    makeCard('unrelated', { priority: 'low' });
 
-    // chain-down waits on chain-up; chain-up is already done so it does not itself enqueue, but a
-    // low-priority upstream feeding a critical waiter must inherit the elevated admission priority.
-    service.linkDependency({ cardId: 'chain-down', dependsOn: ['chain-up'] });
-
-    // Re-make chain-up as a not-yet-done blocked upstream to observe the inherited enqueue priority.
+    // The unfinished upstream must inherit the priority of its critical waiter.
+    let linked = service.linkDependency({ cardId: 'chain-down', dependsOn: ['chain-up'] });
+    assert.equal(linked.ok, true);
     let up = service.getCard('chain-up');
     let enqueued = service.enqueueWorkItem(sg.get(`workflowBoards/${DEFAULT_WORKFLOW_BOARD_ID}`), up);
     assert.equal(enqueued.ok, true);
@@ -371,7 +373,8 @@ describe('workflow board task dependencies', () => {
     assert.equal(service.getCard('down-can').columnId, 'rejected', 'cancel_self retires the dependent to the reject terminal');
     assert.notEqual(service.getCard('down-can').lifecycle, 'blocked', 'cancel_self unblocks the dependent');
     let esc = service.getCard('down-esc');
-    assert.equal(esc.metadata?.escalation?.kind, 'needs_decision', 'block_and_escalate raises a typed needs_decision');
+    assert.equal(esc.metadata?.escalation?.kind, 'rework', 'block_and_escalate returns the dependent to the orchestrator');
+    assert.equal(esc.metadata.orchestratorReturns.cause, 'dependency_blocked');
   });
 
   // AU12(c): a card retired to the reject terminal with ZERO runs (convergence cascade, exhaustion
@@ -392,7 +395,7 @@ describe('workflow board task dependencies', () => {
     assert.notEqual(service.getCard('down-of-rejected').lifecycle, 'blocked', 'the run-less rejected upstream frees the dependent');
   });
 
-  it('escalates a card blocked past the max-blocked-age threshold', () => {
+  it('returns a card blocked past the max-blocked-age threshold to the orchestrator', () => {
     makeCard('stale-up');
     makeCard('stale-down');
     service.linkDependency({ cardId: 'stale-down', dependsOn: ['stale-up'] });
@@ -403,8 +406,10 @@ describe('workflow board task dependencies', () => {
     let tick = service.releaseDependencies(DEFAULT_WORKFLOW_BOARD_ID);
     assert.ok(tick.escalated.some(item => item.cardId === 'stale-down'));
     let down = service.getCard('stale-down');
-    assert.equal(down.metadata?.escalation?.kind, 'needs_decision', 'max-blocked-age escalates, never a silent permanent block');
-    assert.equal(down.lifecycle, 'blocked', 'the card stays blocked but is now human-visible');
+    assert.equal(down.metadata?.escalation?.kind, 'rework', 'max-blocked-age returns to the orchestrator, never a silent permanent block');
+    assert.equal(down.metadata.orchestratorReturns.cause, 'dependency_blocked');
+    assert.equal(down.metadata.dependencyBlock, undefined, 'the block clock restarts with the next block');
+    assert.equal(service.listEvents({ cardId: 'stale-down', eventTypes: ['notification'] }).length, 0, 'no owner notification below the cap');
   });
 
   // ── S4: join-policy fold in allDependenciesSatisfied ─────────────────────────────────────────────

@@ -8,15 +8,27 @@ import crypto from 'node:crypto';
  * @property {string} status
  * @property {string} title
  * @property {string} description
- * @property {string} claim claim record (owner, token, expiry); may share a column with notification, whose
- *   message replaces the claim when the run ends
+ * @property {string} claim claim record (owner, token, expiry); may share a column with notification: a
+ *   waiting note follows the claim on the next line, and the result message replaces the claim when the run ends
  * @property {string} session session id of the run (written back; '' leaves it unmapped); may share a column
  *   with output
  * @property {string} startedAt time the claim was won (written back; '' leaves it unmapped)
  * @property {string} finishedAt time the run finished (written back; '' leaves it unmapped)
  * @property {string} notification short result message for people (written back; '' leaves it unmapped)
  * @property {string} output where the run's output lives (written back; '' leaves it unmapped)
+ * @property {string} [commitId] recorded commit ids, empty disables the column
+ * @property {string} progress run progress as a percentage (written back; '' leaves it unmapped)
+ * @property {string} stage the active column and child, or the wait reason (written back; '' leaves it unmapped)
+ * @property {string} lastUpdate time of the last claim, stage, progress or wait change (written back; '' leaves it unmapped)
  */
+
+/** @type {Record<string, string>} */
+export const DEFAULT_NOTIFICATIONS = {
+  done: 'Done by {owner}: {sessionId}',
+  failed: 'Failed: {reason}',
+  waiting: 'Waiting: {reason}',
+  decision: 'Needs decision: {reason}',
+};
 
 /** @type {TrackerFieldMap} */
 export const DEFAULT_FIELDS = {
@@ -31,7 +43,30 @@ export const DEFAULT_FIELDS = {
   finishedAt: '',
   notification: '',
   output: '',
+  progress: '',
+  stage: '',
+  lastUpdate: '',
 };
+
+/**
+ * The immutable task number column the queue never writes; its default card field is `cardFields.taskNumber`.
+ * @type {string}
+ */
+export const TASK_NUMBER_COLUMN = 'Task #';
+export const COMMIT_ID_COLUMN = 'Git commit ID';
+
+/**
+ * @param {TrackerTask} task
+ * @param {TrackerFieldMap} fields
+ * @param {string} [commitId]
+ * @returns {Record<string, string>}
+ */
+export function commitIdPatch(task, fields, commitId) {
+  if (commitId === undefined || fields.commitId === '') return {};
+  let column = fields.commitId ?? COMMIT_ID_COLUMN;
+  if (fields.commitId === undefined && !Object.hasOwn(task.fields, column)) return {};
+  return { [column]: commitId };
+}
 
 /** @typedef {'iso' | 'date' | 'datetime'} TrackerDateFormat */
 
@@ -58,9 +93,41 @@ export function formatTrackerDate(epochMs, format = 'iso') {
 }
 
 /**
+ * What a row patch holds: text, or for a source with `nativeValues` a progress or time value it stores natively.
+ * @typedef {string | { type: 'progress', percent: number } | { type: 'time', epochMs: number, dateOnly: boolean }} TrackerCellValue
+ */
+
+/**
+ * @param {{ nativeValues?: boolean }} source
+ * @param {number} percent
+ * @returns {TrackerCellValue}
+ */
+export function progressCell(source, percent) {
+  return source.nativeValues ? {
+    type: 'progress',
+    percent,
+  } : `${percent}%`;
+}
+
+/**
+ * @param {{ nativeValues?: boolean }} source
+ * @param {number} epochMs
+ * @param {TrackerDateFormat} format a native value keeps the time of day unless the format is `date`
+ * @returns {TrackerCellValue}
+ */
+export function timeCell(source, epochMs, format) {
+  return source.nativeValues ? {
+    type: 'time',
+    epochMs,
+    dateOnly: format === 'date',
+  } : formatTrackerDate(epochMs, format);
+}
+
+/**
  * A patch that sets each mapped field; unmapped fields ('' names) are left out.
- * @param {Array<[string, string]>} entries [field name, value]
- * @returns {Record<string, string>}
+ * @template {TrackerCellValue} V
+ * @param {Array<[string, V]>} entries [field name, value]
+ * @returns {Record<string, V>}
  */
 export function mappedPatch(entries) {
   let patch = {};
@@ -102,7 +169,8 @@ export function formatClaim(claim) {
  * @returns {TrackerClaim | null} null for an empty or unreadable claim cell
  */
 export function parseClaim(value) {
-  let match = CLAIM_PATTERN.exec(String(value ?? '').trim());
+  // The claim is the cell's first line: a shared notification column carries a waiting note below it.
+  let match = CLAIM_PATTERN.exec(String(value ?? '').trim().split('\n')[0].trim());
   if (!match) return null;
   let expiresAt = Date.parse(match[3]);
   if (!Number.isFinite(expiresAt)) return null;
@@ -188,4 +256,28 @@ export function taskFromRow(sourceId, row, fieldMap) {
 export function findTask(tasks, taskId, rowKey) {
   return tasks.find(task => task.rowKey === rowKey && task.taskId === taskId)
     ?? tasks.find(task => task.taskId === taskId);
+}
+
+/**
+ * The row fields the queue itself writes: the claim, the run fields and every field a status patch sets. They
+ * are never part of a task's input.
+ * @param {TrackerFieldMap} fields
+ * @param {Array<Record<string, string>>} patches
+ * @returns {string[]}
+ */
+export function writtenFieldNames(fields, patches) {
+  return [...new Set([
+    fields.id,
+    fields.claim,
+    fields.session,
+    fields.startedAt,
+    fields.finishedAt,
+    fields.notification,
+    fields.output,
+    fields.commitId,
+    fields.progress,
+    fields.stage,
+    fields.lastUpdate,
+    ...patches.flatMap(patch => Object.keys(patch)),
+  ].filter(Boolean))];
 }

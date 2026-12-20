@@ -1,46 +1,29 @@
-import {
-  discoverCodexModels,
-  getCachedCodexModels,
-  getCodexDiscoveryStatus,
-} from './codex-discovery.js';
+import { discoverCodexModels, getCachedCodexModels, getCodexDiscoveryStatus } from './codex-discovery.js';
 export { discoverCodexModels, getCachedCodexModels, getCodexDiscoveryStatus } from './codex-discovery.js';
-import {
-  discoverKimiModels,
-  getCachedKimiModels,
-  getKimiDiscoveryStatus,
-} from './kimi-discovery.js';
+import { discoverKimiModels, getCachedKimiModels, getKimiDiscoveryStatus } from './kimi-discovery.js';
 export { discoverKimiModels, getCachedKimiModels, getKimiDiscoveryStatus, clearKimiDiscoveryCache } from './kimi-discovery.js';
+import { isIsolationMode } from '../../../packages/agent-pool-mcp/src/isolation/path-guard.js';
+import { getAgentPortalConfig } from '../config-store.js';
 import { getStateGraph } from '../state-graph.js';
 import { listGroups } from '../../../packages/agent-pool-mcp/src/tools/groups.js';
 import { getSkillsRoot, getTeamMemoryRoot } from '../../../packages/agent-pool-mcp/src/runtime/paths.js';
 import { modelPoolModels } from '../../../packages/agent-pool-mcp/src/runner/model-pool-provider.js';
+import { isProviderEnabled, readProviderSettings } from '../../../packages/agent-pool-mcp/src/runner/provider-policy.js';
 import { execFile } from 'node:child_process';
 import { join, resolve } from 'node:path';
 import { loadAgents, getAgentCatalog } from '../agents/agent-parser.js';
+import { cloudTeamMemory } from '../team-memory/team-memory-agents.js';
+import { CLAUDE_CODE_MODEL_NAMES, claudeModelCatalog, claudeServedModelIds } from './claude-model-catalog.js';
 
 export { registerAdapter, resolveAdapter, unregisterAdapter } from './registry.js';
-
-const CLAUDE_CODE_MODEL_CATALOG = Object.freeze([
-  { id: 'default', name: 'Default', description: 'Claude Code tier default' },
-  { id: 'fable', name: 'Fable alias', description: 'Claude Code alias for Claude Fable' },
-  { id: 'opus', name: 'Opus alias', description: 'Claude Code alias for Claude Opus' },
-  { id: 'sonnet', name: 'Sonnet alias', description: 'Claude Code alias for Claude Sonnet' },
-  { id: 'haiku', name: 'Haiku alias', description: 'Claude Code alias for Claude Haiku' },
-  { id: 'claude-fable-5', name: 'Claude Fable 5', description: 'Most capable widely released Claude model' },
-  { id: 'claude-opus-4-8', name: 'Claude Opus 4.8', description: 'Opus-tier model for complex reasoning and agentic coding' },
-  { id: 'claude-sonnet-4-6', name: 'Claude Sonnet 4.6', description: 'Balanced model for coding, agents, and enterprise workflows' },
-  { id: 'claude-haiku-4-5', name: 'Claude Haiku 4.5', description: 'Fastest current Claude model' },
-]);
 
 // Default (fallback) models per provider — used only if no CLI / user config
 const DEFAULT_MODELS = {
   antigravity: ['default', 'Gemini 3.5 Flash (Medium)', 'Gemini 3.5 Flash (High)', 'Gemini 3.1 Pro (Low)', 'Gemini 3.1 Pro (High)', 'Claude Sonnet 4.6 (Thinking)', 'Claude Opus 4.6 (Thinking)', 'GPT-OSS 120B (Medium)'],
-  claude: CLAUDE_CODE_MODEL_CATALOG.map(model => model.id),
   codex: ['default'],
   kimi: ['default', 'kimi-code/k3'],
   opencode: ['default', 'deepseek/deepseek-v4-pro', 'deepseek/deepseek-v4-flash'],
 };
-const CLAUDE_CODE_MODEL_NAMES = new Map(CLAUDE_CODE_MODEL_CATALOG.map(model => [model.id, model.name]));
 
 // Cached CLI-discovered models (populated by discoverOpenCodeModels)
 /** @type {any[]} */
@@ -84,6 +67,7 @@ async function fetchOpenRouterMetadata() {
  * @returns {Promise<Array<{id: string, name: string, context?: number, pricePrompt?: string, priceCompletion?: string, isFree?: boolean}>>}
  */
 export async function discoverOpenCodeModels() {
+  if (isIsolationMode()) return [];
   await fetchOpenRouterMetadata();
   return new Promise((resolve) => {
     execFile('opencode', ['models'], { timeout: 10000 }, (err, stdout) => {
@@ -146,7 +130,7 @@ export function getCLIModels() {
 
 export function getDefaultProviderModels() {
   return {
-    claude: CLAUDE_CODE_MODEL_CATALOG.map(model => ({ ...model })),
+    claude: claudeModelCatalog().map(model => ({ ...model })),
     opencode: modelPoolModels().map(model => ({
       id: model.id,
       name: model.name,
@@ -167,10 +151,7 @@ function getEffectiveModels(provider) {
   let models = [];
   
   if (provider === 'claude') {
-    models = [
-      ...DEFAULT_MODELS.claude,
-      ...(userModels.claude || []),
-    ];
+    models = claudeServedModelIds(userModels.claude);
   } else if (provider === 'codex') {
     let discovered = getCachedCodexModels().map(model => model.id);
     models = ['default', ...(userModels.codex || []), ...discovered];
@@ -323,6 +304,27 @@ export function getAgentList() {
   return _agentCache;
 }
 
+/**
+ * Cloud Team Memory agent metadata for GroupManager. Resource-group assignments are local overrides.
+ * @returns {Promise<Array<object>>}
+ */
+export async function getCloudAgentList() {
+  let memory = cloudTeamMemory();
+  if (!memory) return [];
+  let agents = await memory.agentCards();
+  let groups = listGroups(process.cwd());
+  return agents.map(agent => {
+    let assigned = groups.find(group => group.__agentAssignments?.includes(agent.slug));
+    let columns = {};
+    for (let group of groups) {
+      if (Object.hasOwn(group.__agentColumns ?? {}, agent.slug)) {
+        columns[group.name] = group.__agentColumns[agent.slug];
+      }
+    }
+    return { ...agent, resourceGroup: assigned?.name ?? agent.resourceGroup, columns };
+  });
+}
+
 export function invalidateAgentList() {
   _agentCache = null;
   _agentCacheTime = 0;
@@ -359,6 +361,7 @@ function loadResourceGroupPreferences() {
         policy: config.policy || null,
         max_agents: config.max_agents || null,
         timeout: config.timeout || null,
+        tolerances: config.tolerances || null,
       });
       // Preferred models by provider
       if (config.model && !seen.has(`${provider}:${config.model}`)) {
@@ -400,7 +403,7 @@ function buildAdapterMetadata() {
     groupOptions.push({ val: g.name, text: g.name, subtitle });
   }
 
-  return preferDefaultProvider({
+  return enabledProvidersOnly(preferDefaultProvider({
     pool: {
       name: 'Agent Pool',
       parameters: [
@@ -455,12 +458,32 @@ function buildAdapterMetadata() {
       ]
     },
     _resourceGroupDefaults: {
+      activeGroup: getAgentPortalConfig().activeResourceGroup ?? null,
       defaultModel: rgPrefs.defaultModel,
       byProvider: rgPrefs.byProvider,
       groups: rgPrefs.groups,
       configUrl: '/#resource-groups',
     },
-  });
+  }));
+}
+
+/**
+ * Only enabled providers are offered (provider-policy.js): a disabled one would be refused on send, so
+ * the composer never lists it. `_providers` tells the UI which are enabled and which is the default.
+ * @param {Record<string, any>} metadata
+ * @returns {Record<string, any>}
+ */
+function enabledProvidersOnly(metadata) {
+  let settings = readProviderSettings();
+  let offered = Object.fromEntries(Object.entries(metadata)
+    .filter(([key]) => key === 'pool' || key.startsWith('_') || isProviderEnabled(key, settings)));
+  return {
+    ...offered,
+    _providers: {
+      enabled: settings.enabled,
+      default: settings.default,
+    },
+  };
 }
 
 /**
@@ -470,7 +493,7 @@ function buildAdapterMetadata() {
  * @returns {Record<string, any>}
  */
 function preferDefaultProvider(metadata) {
-  let preferred = process.env.AGENT_PORTAL_DEFAULT_PROVIDER;
+  let preferred = metadata._providers?.default ?? process.env.AGENT_PORTAL_DEFAULT_PROVIDER;
   if (!preferred || preferred === 'pool' || !metadata[preferred]) return metadata;
   let {
     pool,
@@ -491,9 +514,22 @@ export function listAdapterTypes() {
   return { types, metadata };
 }
 
-// Pre-warm the cache on module load so that getEffectiveModels has metadata available 
-// immediately for the initial /api/adapter/types request when a chat opens.
-discoverOpenCodeModels().catch(() => {});
-discoverAntigravityModels().catch(() => {});
-discoverCodexModels().catch(() => {});
-discoverKimiModels().catch(() => {});
+/**
+ * Serve passive reads from the current cache in isolation. A normal cold read waits for discovery,
+ * which records its own errors for the metadata response. Explicit refresh has a separate route.
+ * @param {ReturnType<typeof readProviderSettings>} [providers]
+ * @returns {Promise<void>}
+ */
+export async function prepareCodexMetadata(providers) {
+  if (isIsolationMode() || !isProviderEnabled('codex', providers)) return;
+  await discoverCodexModels().catch(() => {});
+}
+
+// An import must not launch provider CLIs or contact model catalogs in an isolated run.
+if (!isIsolationMode()) {
+  let providers = readProviderSettings();
+  if (isProviderEnabled('opencode', providers)) discoverOpenCodeModels().catch(() => {});
+  if (isProviderEnabled('antigravity', providers)) discoverAntigravityModels().catch(() => {});
+  prepareCodexMetadata(providers);
+  if (isProviderEnabled('kimi', providers)) discoverKimiModels().catch(() => {});
+}

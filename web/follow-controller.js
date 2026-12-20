@@ -1,4 +1,4 @@
-import { FocusController } from 'symbiote-ui/ui';
+import { FocusController } from 'symbiote-ui/layout';
 import { tPortal } from './common/localization.js';
 
 class FollowController extends FocusController {

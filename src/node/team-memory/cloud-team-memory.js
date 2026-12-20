@@ -1,19 +1,31 @@
+import { setTimeout as wait } from 'node:timers/promises';
+
 import { parseMarkdownFrontmatter } from '../agents/frontmatter.js';
+import { createReadLimiter, readInOrder } from './document-reads.js';
+import { documentLink, parseMetadataCatalog } from './metadata-catalog.js';
+import { resolveMarkdownSections } from './markdown-sections.js';
+import { takeBudget } from './skill-delivery.js';
 
 const DRIVE_FILES_API = 'https://www.googleapis.com/drive/v3/files';
 const DOC_URL_RE = /https:\/\/docs\.google\.com\/document\/d\/([\w-]+)/;
 const LINK_RE = /\[([^\]]+)\]\((https:\/\/docs\.google\.com\/document\/d\/[\w-]+[^)]*)\)/g;
 const PATH_RE = /^[\w.@-]+(?:\/[\w.@-]+)*\.md$/;
 const CACHE_TTL_MS = 5 * 60_000;
+const EXPORT_RETRY_BACKOFF_MS = [1000, 3000];
+const EXPORT_REQUEST_TIMEOUT_MS = 60_000;
+const METADATA_RETRY_BACKOFF_MS = [1000];
+const METADATA_REQUEST_TIMEOUT_MS = 10_000;
 
 export class TeamMemoryError extends Error {
   /**
-   * @param {string} code `not_configured`, `unavailable`, `agent_not_found`, `skill_not_found`
+   * @param {string} code failure category, including `unavailable` and `quota_exceeded`
    * @param {string} message
+   * @param {{ transient?: boolean }} [options] a failure a retry may clear: a Drive 5xx answer or no answer at all
    */
-  constructor(code, message) {
+  constructor(code, message, { transient = false } = {}) {
     super(message);
     this.code = code;
+    this.transient = transient;
   }
 }
 
@@ -65,52 +77,166 @@ export function parseCatalog(markdown) {
 }
 
 /**
- * Catalog path of a skill named in an agent's frontmatter: `skills/<any>/<name>.md` or
- * `skills/<any>/<name>/SKILL.md`.
+ * Catalog path of a skill named in an agent's frontmatter or selected for a run: `skills/<any>/<name>.md` or
+ * `skills/<any>/<name>/SKILL.md`, else a workflow `workflows/<any>/<name>.md`.
  * @param {Map<string, string>} catalog
  * @param {string} name
  * @returns {string | null}
  */
 export function skillPath(catalog, name) {
-  for (let path of catalog.keys()) {
-    if (!path.startsWith('skills/')) continue;
-    if (path.endsWith(`/${name}.md`) || path.endsWith(`/${name}/SKILL.md`)) return path;
-  }
-  return null;
+  let paths = [...catalog.keys()];
+  let matches = (prefix) => paths.find(path => path.startsWith(prefix) && (path.endsWith(`/${name}.md`) || path.endsWith(`/${name}/SKILL.md`)));
+  return matches('skills/') ?? matches('workflows/') ?? null;
 }
 
 /**
- * Reads Google Docs as text through the Google Workspace integration's identity (Drive export over REST with
- * the integration's token), within the agents' Drive permission: Team Memory is context agents work from.
+ * @typedef {object} DriveReadOptions
+ * @property {(ms: number) => Promise<void>} [sleep] wait before another read
+ * @property {number[]} [backoffMs] delays between attempts
+ * @property {number} [timeoutMs] one GET, including its response body
+ */
+
+/**
+ * @param {Response} response
+ * @param {string} id
+ * @param {'export'|'metadata'} kind
+ * @returns {Promise<TeamMemoryError>}
+ */
+async function driveFailure(response, id, kind) {
+  let { status } = response;
+  let transient = status >= 500;
+  if (status === 429) {
+    return new TeamMemoryError('quota_exceeded', 'Google Drive quota exhausted (429).');
+  }
+  if (kind === 'metadata') {
+    let message = `Google Drive could not read the metadata of ${id} (${status}).`;
+    return new TeamMemoryError('unavailable', message, { transient });
+  }
+  let detail = await response.text();
+  try {
+    detail = JSON.parse(detail).error?.message ?? detail;
+  } catch {
+    // Drive may return a plain-text error instead of JSON.
+  }
+  let message = `Google Drive could not export document ${id} (${status}): ${String(detail).slice(0, 200)}`;
+  return new TeamMemoryError('unavailable', message, { transient });
+}
+
+/**
+ * Retry only idempotent reads. One authorization refresh is shared across attempts.
+ * @template T
+ * @param {object} workspace
+ * @param {string} url
+ * @param {string} id
+ * @param {'export'|'metadata'} kind
+ * @param {(response: Response) => Promise<T>} readBody
+ * @param {DriveReadOptions} [options]
+ * @returns {Promise<T>}
+ */
+async function readDriveFile(workspace, url, id, kind, readBody, options) {
+  let metadata = kind === 'metadata';
+  let {
+    sleep = wait,
+    backoffMs = metadata ? METADATA_RETRY_BACKOFF_MS : EXPORT_RETRY_BACKOFF_MS,
+    timeoutMs = metadata ? METADATA_REQUEST_TIMEOUT_MS : EXPORT_REQUEST_TIMEOUT_MS,
+  } = options ?? {};
+  let refreshed = false;
+  let forceRefresh = false;
+  let retry = 0;
+  while (true) {
+    if (!['read', 'write'].includes(workspace.permissions?.agents?.drive)) {
+      let message = 'Team Memory requires Google Drive read access for agents.';
+      throw new TeamMemoryError('unavailable', message);
+    }
+    let token = await workspace.account.getAccessToken({ forceRefresh });
+    forceRefresh = false;
+    let response;
+    let failure;
+    try {
+      response = await workspace.fetch(url, {
+        headers: { Authorization: `Bearer ${token}` },
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      if (response.ok) return await readBody(response);
+      let refresh = response.status === 401 && !refreshed;
+      if (refresh || metadata || response.status === 429) await response.body?.cancel();
+      if (refresh) {
+        refreshed = true;
+        forceRefresh = true;
+        continue;
+      }
+      failure = await driveFailure(response, id, kind);
+    } catch (error) {
+      if (error instanceof TeamMemoryError) throw error;
+      if (error instanceof SyntaxError) {
+        throw new TeamMemoryError('unavailable', `Google Drive returned invalid metadata for ${id}.`);
+      }
+      let message = `Google Drive could not be reached for document ${id}: ${error.message}`;
+      failure = new TeamMemoryError('unavailable', message, {
+        transient: !response || response.ok || response.status >= 500,
+      });
+    }
+    if (!failure.transient) throw failure;
+    if (retry >= backoffMs.length) {
+      let message = `Google Drive ${kind} of document ${id} failed with a transient error `
+        + `after ${retry + 1} attempts: ${failure.message}`;
+      throw new TeamMemoryError('unavailable', message, { transient: true });
+    }
+    await sleep(backoffMs[retry]);
+    retry++;
+  }
+}
+
+/**
+ * Read Google Docs as text through the integration's Drive identity and permissions.
  * @param {object} workspace the `googleWorkspace` plugin service
+ * @param {DriveReadOptions} [options]
  * @returns {(id: string, mimeType: 'text/plain' | 'text/markdown') => Promise<string>}
  */
-export function createWorkspaceDocReader(workspace) {
+export function createWorkspaceDocReader(workspace, options) {
   return async (id, mimeType) => {
-    if (workspace.permissions.agents.drive === 'none') {
-      throw new TeamMemoryError('unavailable', 'The agents permission for Google Drive is "none", so Team Memory documents cannot be read.');
-    }
     let url = `${DRIVE_FILES_API}/${encodeURIComponent(id)}/export?mimeType=${encodeURIComponent(mimeType)}`;
-    for (let attempt = 0; ; attempt += 1) {
-      let token = await workspace.account.getAccessToken({
-        forceRefresh: attempt > 0,
-      });
-      let response = await workspace.fetch(url, {
-        headers: {
-          Authorization: `Bearer ${token}`,
-        },
-      });
-      if (response.status === 401 && attempt === 0) continue;
-      let text = await response.text();
-      if (!response.ok) {
-        let message = text;
-        try {
-          message = JSON.parse(text).error?.message ?? text;
-        } catch {}
-        throw new TeamMemoryError('unavailable', `Google Drive could not export document ${id} (${response.status}): ${String(message).slice(0, 200)}`);
-      }
-      return text.replace(/^﻿/, '');
-    }
+    let body = await readDriveFile(workspace, url, id, 'export', response => response.text(), options);
+    return body.replace(/^\uFEFF/, '');
+  };
+}
+
+/**
+ * Read Drive metadata for revision checks and folder ancestry.
+ * @param {object} workspace the `googleWorkspace` plugin service
+ * @param {DriveReadOptions} [options]
+ * @returns {(id: string, fields: string) => Promise<object>}
+ */
+export function createWorkspaceFileMetadataReader(workspace, options) {
+  return (id, fields) => {
+    let url = `${DRIVE_FILES_API}/${encodeURIComponent(id)}?fields=${encodeURIComponent(fields)}`
+      + '&supportsAllDrives=true';
+    return readDriveFile(workspace, url, id, 'metadata', response => response.json(), options);
+  };
+}
+
+/**
+ * A missing revision must never be a cache hit, even on a previously authorized document.
+ * @param {string} id
+ * @param {unknown} value
+ * @returns {string}
+ */
+function requireRevision(id, value) {
+  if (typeof value === 'string' && value.trim()) return value;
+  if (Number.isSafeInteger(value)) return String(value);
+  throw new TeamMemoryError('unavailable', `Google Drive did not provide a revision for ${id}.`);
+}
+
+/**
+ * @param {object} workspace the `googleWorkspace` plugin service
+ * @param {DriveReadOptions} [options]
+ * @returns {(id: string) => Promise<string>}
+ */
+export function createWorkspaceRevisionReader(workspace, options) {
+  let metadata = createWorkspaceFileMetadataReader(workspace, options);
+  return async id => {
+    let meta = await metadata(id, 'version,modifiedTime');
+    return requireRevision(id, meta?.version ?? meta?.modifiedTime);
   };
 }
 
@@ -119,112 +245,294 @@ export function createWorkspaceDocReader(workspace) {
  * document by its source path. Agent definitions (`agents/<slug>.md`) and the skills they name are resolved
  * there and assembled into the agent's prompt like the local agent files were (frontmatter skills first, inline
  * `{{skill:name}}` in place, joined by `---`); an orchestrator also gets the catalog of the other agents.
- * Documents are cached for a few minutes.
+ *
+ * With `readRevision` the document cache is revision-validated: a cached text is reused only while the
+ * document's revision is unchanged, so a document edit applies at the next preparation. Without it documents
+ * are cached for `ttlMs`. `open()` starts a preparation: it checks each revision once and counts the requests.
  * @param {object} options
  * @param {string} options.entryPoint entry point document URL or id
  * @param {(id: string, mimeType: 'text/plain' | 'text/markdown') => Promise<string>} options.readDocument
+ * @param {(id: string) => Promise<string>} [options.readRevision]
+ * @param {string} [options.metadataCatalog] metadata catalog document URL or id (activation rules)
  * @param {() => number} [options.now]
  * @param {number} [options.ttlMs]
+ * @returns {{ entryId: string, open: Function,
+ *   resolveAgent: (slug: string, resolveOptions?: { stageSkills?: string[],
+ *     budget?: import('./skill-delivery.js').BodyBudget }) => Promise<object>,
+ *   listAgents: () => Promise<string[]>, agentCards: () => Promise<object[]> }}
  */
 export function createCloudTeamMemory(options) {
-  let { readDocument, now = Date.now, ttlMs = CACHE_TTL_MS } = options;
+  let { readDocument, readRevision = null, now = Date.now, ttlMs = CACHE_TTL_MS } = options;
   let entryId = documentId(options.entryPoint);
   if (!entryId) throw new TeamMemoryError('not_configured', `The Team Memory entry point "${options.entryPoint}" is not a Google Docs URL or id.`);
-  /** @type {Map<string, { at: number, value: Promise<any> }>} */
+  let metadataCatalogId = options.metadataCatalog ? documentId(options.metadataCatalog) : null;
+  let scheduleRead = createReadLimiter();
+  /** @type {Map<string, { at: number, revision: string|null, value: Promise<string> }>} */
   let cache = new Map();
 
-  function cached(key, load) {
-    let entry = cache.get(key);
-    if (entry && now() - entry.at < ttlMs) return entry.value;
-    let value = load();
-    cache.set(key, {
-      at: now(),
-      value,
-    });
-    value.catch(() => cache.delete(key));
-    return value;
-  }
+  function open() {
+    /** @type {Map<string, Promise<string|null>>} */
+    let revisions = new Map();
+    let stats = {
+      revisionChecks: 0,
+      exports: 0,
+      cacheHits: 0,
+      bytes: 0,
+    };
+    /** @type {Map<string, { id: string, revision: string|null }|null>} */
+    let used = new Map();
 
-  function catalog() {
-    return cached('catalog', async () => parseCatalog(await readDocument(entryId, 'text/markdown')));
-  }
+    /**
+     * @param {string} id
+     * @returns {Promise<string|null>}
+     */
+    function revisionOf(id) {
+      if (!readRevision) return Promise.resolve(null);
+      if (!revisions.has(id)) {
+        stats.revisionChecks += 1;
+        revisions.set(id, scheduleRead(async () => requireRevision(id, await readRevision(id))));
+      }
+      return revisions.get(id);
+    }
 
-  function documentText(path) {
-    return cached(`doc:${path}`, async () => {
+    /**
+     * @param {string} id
+     * @param {'text/plain'|'text/markdown'} mimeType
+     * @param {string} label
+     * @returns {Promise<string>}
+     */
+    async function text(id, mimeType, label) {
+      // Reserve the access record in request order, regardless of completion order.
+      if (label && !used.has(label)) used.set(label, null);
+      let key = `${id}:${mimeType}`;
+      let revision = await revisionOf(id);
+      let entry = cache.get(key);
+      let fresh = entry && (readRevision ? entry.revision === revision : now() - entry.at < ttlMs);
+      if (fresh) {
+        stats.cacheHits += 1;
+      } else {
+        stats.exports += 1;
+        let value = scheduleRead(() => readDocument(id, mimeType));
+        entry = {
+          at: now(),
+          revision,
+          value,
+        };
+        cache.set(key, entry);
+        value.catch(() => {
+          if (cache.get(key) === entry) cache.delete(key);
+        });
+      }
+      let body = await entry.value;
+      if (!fresh) stats.bytes += body.length;
+      if (label) used.set(label, { id, revision });
+      return body;
+    }
+
+    let catalogValue = null;
+    function catalog() {
+      catalogValue ??= text(entryId, 'text/markdown', 'entry-point').then(parseCatalog);
+      return catalogValue;
+    }
+
+    async function documentByPath(path) {
       let id = (await catalog()).get(path);
       if (!id) throw new TeamMemoryError(path.startsWith('agents/') ? 'agent_not_found' : 'skill_not_found', `Team Memory has no document for ${path}.`);
-      return readDocument(id, 'text/plain');
-    });
-  }
-
-  async function skillText(name) {
-    let path = skillPath(await catalog(), name);
-    if (!path) throw new TeamMemoryError('skill_not_found', `Team Memory has no skill "${name}".`);
-    return (await documentText(path)).trim();
-  }
-
-  async function agentDefinition(slug) {
-    let raw = await documentText(`agents/${slug}.md`);
-    let parsed = parseMarkdownFrontmatter(raw) ?? {
-      meta: {},
-      body: raw.trim(),
-    };
-    let { meta, body } = parsed;
-    return {
-      slug: meta.name || slug,
-      description: meta.description || '',
-      role: meta.role || 'executor',
-      resourceGroup: meta.resource_group || meta.resourceGroup || meta.group || null,
-      skills: Array.isArray(meta.skills) ? meta.skills : [],
-      body,
-    };
-  }
-
-  async function agentSlugs() {
-    return [...(await catalog()).keys()]
-      .map(path => path.match(/^agents\/([^/]+)\.md$/)?.[1])
-      .filter(Boolean);
-  }
-
-  async function agentCatalog(excludeSlug) {
-    let lines = [];
-    for (let slug of (await agentSlugs()).filter(item => item !== excludeSlug)) {
-      let agent = await agentDefinition(slug);
-      let group = agent.resourceGroup ? `, group: ${agent.resourceGroup}` : '';
-      lines.push(`- **${slug}** (${agent.role}${group}): ${agent.description}`);
+      return {
+        path,
+        id,
+        link: documentLink(id),
+        text: await text(id, 'text/plain', path),
+        revision: (await revisionOf(id)),
+      };
     }
-    return lines.length ? `[Available Agents]\n${lines.join('\n')}` : '';
+
+    async function skillDocument(name) {
+      let path = skillPath(await catalog(), name);
+      if (!path) throw new TeamMemoryError('skill_not_found', `Team Memory has no skill "${name}".`);
+      return documentByPath(path);
+    }
+
+    async function agentDefinition(slug) {
+      let raw = (await documentByPath(`agents/${slug}.md`)).text;
+      let parsed = parseMarkdownFrontmatter(raw) ?? {
+        meta: {},
+        body: raw.trim(),
+      };
+      let { meta, body } = parsed;
+      return {
+        slug: meta.name || slug,
+        description: meta.description || '',
+        role: meta.role || 'executor',
+        resourceGroup: meta.resource_group || meta.resourceGroup || meta.group || null,
+        skills: Array.isArray(meta.skills) ? meta.skills : [],
+        body,
+      };
+    }
+
+    async function agentSlugs() {
+      return [...(await catalog()).keys()]
+        .map(path => path.match(/^agents\/([^/]+)\.md$/)?.[1])
+        .filter(Boolean);
+    }
+
+    /**
+     * @param {string} excludeSlug
+     * @returns {Promise<string>}
+     */
+    async function agentCatalog(excludeSlug) {
+      let peers = (await agentSlugs()).filter(slug => slug !== excludeSlug);
+      let agents = await readInOrder(peers, agentDefinition);
+      let lines = agents.map((agent, index) => {
+        let group = agent.resourceGroup ? `, group: ${agent.resourceGroup}` : '';
+        return `- **${peers[index]}** (${agent.role}${group}): ${agent.description}`;
+      });
+      return lines.length ? `[Available Agents]\n${lines.join('\n')}` : '';
+    }
+
+    return {
+      catalog,
+      documentByPath,
+      skillDocument,
+
+      /**
+       * Resolve only sections whose catalog documents the caller may read.
+       * @param {string[]} references
+       * @param {object} options
+       * @param {(document: { path: string, id: string }) => Promise<boolean>} options.authorize
+       * @returns {Promise<{ sections: import('./markdown-sections.js').ResolvedSection[],
+       *   issues: Array<{ reference: string, reason: string }> }>}
+       */
+      async resolveSections(references, { authorize }) {
+        // Section reads must pair the exported content with its own verified revision.
+        async function verifiedExport(id) {
+          if (!readRevision) throw new TeamMemoryError('unavailable', 'A document revision is required.');
+          let before = requireRevision(id, await scheduleRead(() => readRevision(id)));
+          let body = await scheduleRead(() => readDocument(id, 'text/markdown'));
+          let after = requireRevision(id, await scheduleRead(() => readRevision(id)));
+          if (before !== after) throw new TeamMemoryError('revision_changed', 'The document changed during export.');
+          return { text: body, revision: after };
+        }
+        let currentCatalog = parseCatalog((await verifiedExport(entryId)).text);
+        return resolveMarkdownSections(references, {
+          authorize: async path => {
+            let id = currentCatalog.get(path);
+            return id && await authorize({ path, id }) ? id : null;
+          },
+          read: async (id, path) => {
+            let document = await verifiedExport(id);
+            used.set(path, { id, revision: document.revision });
+            return document;
+          },
+        });
+      },
+
+      /** Entries of the metadata catalog, or null when no metadata catalog is configured. */
+      async metadataCatalog() {
+        if (!metadataCatalogId) return null;
+        return parseMetadataCatalog(await text(metadataCatalogId, 'text/markdown', 'metadata-catalog'));
+      },
+
+      /**
+       * An agent with its assembled prompt. The prompt lists the role's own skills, then the work stage's skills, then
+       * the agent body. The stage skills (the run's mandatory and selected skills) are delivered as full bodies outside
+       * the body budget. The budget covers the role's own skills and the skills referenced from the body; a body that
+       * does not fit it is linked instead, and its name is returned in `linked`.
+       * @param {string} slug
+       * @param {object} [options]
+       * @param {string[]} [options.stageSkills]
+       * @param {import('./skill-delivery.js').BodyBudget} [options.budget]
+       */
+      async resolveAgent(slug, { stageSkills = [], budget = { left: Infinity } } = {}) {
+        let { body, ...agent } = await agentDefinition(slug);
+        agent.skills = [...new Set([...agent.skills, ...stageSkills])];
+        let linked = [];
+        let bodies = new Map();
+        async function skillPart(name, { required = false } = {}) {
+          if (bodies.has(name)) return bodies.get(name);
+          let document = await skillDocument(name);
+          let text = document.text.trim();
+          let fits = required || takeBudget(budget, text);
+          if (!fits) linked.push(name);
+          let part = fits ? text : `Skill "${name}" is over the body budget; read the original: ${document.link}`;
+          bodies.set(name, part);
+          return part;
+        }
+        for (let name of new Set(stageSkills)) await skillPart(name, { required: true });
+        let parts = [];
+        for (let name of agent.skills) parts.push(await skillPart(name));
+        for (let [, name] of body.matchAll(/\{\{skill:([\w][\w-]*)\}\}/g)) await skillPart(name);
+        parts.push(body.replace(/\{\{skill:([\w][\w-]*)\}\}/g, (_, name) => bodies.get(name)));
+        let prompt = parts.join('\n\n---\n\n');
+        if (agent.role === 'orchestrator') {
+          let others = await agentCatalog(agent.slug);
+          if (others) prompt += `\n\n${others}`;
+        }
+        return {
+          ...agent,
+          prompt,
+          linked,
+        };
+      },
+
+      /** Revision of a Team Memory document by its source path, or null when the path is not in Team Memory. */
+      async revisionByPath(sourcePath) {
+        let id = (await catalog()).get(sourcePath);
+        return id ? revisionOf(id) : null;
+      },
+
+      listAgents: agentSlugs,
+
+      /** Documents this preparation used, by source path, with their revisions. */
+      used: () => Object.fromEntries([...used].filter(([, document]) => document)),
+      stats: () => ({
+        ...stats,
+      }),
+    };
   }
 
   return {
     entryId,
-
+    open,
     /**
-     * An agent with its assembled prompt.
-     * @param {string} slug
-     * @returns {Promise<{ slug: string, description: string, role: string, resourceGroup: string | null, skills: string[], prompt: string }>}
+     * Read agent headers from the index if the metadata catalog only covers skills.
+     * @returns {Promise<object[]>}
      */
-    async resolveAgent(slug) {
-      let { body, ...agent } = await agentDefinition(slug);
-      let parts = [];
-      for (let name of agent.skills) parts.push(await skillText(name));
-      let inline = new Map();
-      for (let [, name] of body.matchAll(/\{\{skill:([\w][\w-]*)\}\}/g)) {
-        if (!inline.has(name)) inline.set(name, await skillText(name));
+    async agentCards() {
+      let session = open();
+      let entries = await session.metadataCatalog();
+      let agents = entries?.filter(entry => /^agents\/[a-z0-9][a-z0-9_-]*\.md$/i.test(entry.path)) ?? [];
+      if (!agents.length) {
+        agents = await readInOrder(await session.listAgents(), async slug => {
+          let path = `agents/${slug}.md`;
+          let { text } = await session.documentByPath(path);
+          return { ...parseMarkdownFrontmatter(text)?.meta, path };
+        });
       }
-      parts.push(body.replace(/\{\{skill:([\w][\w-]*)\}\}/g, (_, name) => inline.get(name)));
-      let prompt = parts.join('\n\n---\n\n');
-      if (agent.role === 'orchestrator') {
-        let others = await agentCatalog(agent.slug);
-        if (others) prompt += `\n\n${others}`;
-      }
-      return {
-        ...agent,
-        prompt,
-      };
+      return agents.map(meta => {
+        let slug = meta.path.slice('agents/'.length, -'.md'.length);
+        return {
+          slug,
+          name: meta.name || slug,
+          description: meta.description || '',
+          role: meta.role || 'executor',
+          color: meta.color || '#666',
+          icon: meta.icon || 'smart_toy',
+          resourceGroup: meta.resource_group || meta.resourceGroup || meta.group || null,
+        };
+      });
     },
 
+    /**
+     * An agent with its assembled prompt (one preparation).
+     * @param {string} slug
+     * @param {object} [options]
+     * @param {string[]} [options.stageSkills]
+     * @returns {Promise<{ slug: string, description: string, role: string, resourceGroup: string | null, skills: string[], prompt: string }>}
+     */
+    resolveAgent: (slug, resolveOptions) => open().resolveAgent(slug, resolveOptions),
+
     /** Slugs of the agents the entry point lists. */
-    listAgents: agentSlugs,
+    listAgents: () => open().listAgents(),
   };
 }

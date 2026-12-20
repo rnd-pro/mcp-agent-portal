@@ -3,6 +3,12 @@ import { mcpCall } from '../../common/mcp-call.js';
 import template from './ActiveContext.tpl.js';
 import css from './ActiveContext.css.js';
 import { events } from '../../dashboard-state.js';
+import { createHiddenRefresh } from '../../common/hidden-refresh.js';
+import { tPortal } from '../../common/localization.js';
+import 'symbiote-ui/ui/control';
+import 'symbiote-ui/ui/display';
+import 'symbiote-ui/ui/list';
+import 'symbiote-ui/ui/layout';
 
 function makeEmptyState(message, variant = '') {
   let node = document.createElement('sn-empty-state');
@@ -15,7 +21,7 @@ function makeFileRow(file) {
   let row = document.createElement('div');
   row.className = 'ctx-file-row';
 
-  let item = document.createElement('sn-list-item');
+  let item = /** @type {HTMLElement & { setItem?: (item: object) => void }} */ (document.createElement('sn-list-item'));
   item.className = 'ctx-file-item';
   item.title = file;
   let listItem = {
@@ -31,11 +37,13 @@ function makeFileRow(file) {
 
   let button = document.createElement('sn-button');
   button.setAttribute('variant', 'icon');
-  button.setAttribute('title', 'Untrack file');
+  button.setAttribute('title', tPortal('text.untrackFile'));
+  button.setAttribute('aria-label', tPortal('text.untrackFile'));
   button.dataset.untrack = file;
 
   let closeIcon = document.createElement('span');
   closeIcon.className = 'material-symbols-outlined';
+  closeIcon.setAttribute('aria-hidden', 'true');
   closeIcon.textContent = 'close';
 
   button.replaceChildren(closeIcon);
@@ -44,6 +52,19 @@ function makeFileRow(file) {
 }
 
 export class ActiveContext extends Symbiote {
+  _teardown = new AbortController();
+
+  // Tracked-file changes while the workspace is hidden load nothing; one load runs when it is shown.
+  _hiddenRefresh = createHiddenRefresh(() => this.loadContext());
+
+  suspendLayout(context) {
+    this._hiddenRefresh.suspend(context);
+  }
+
+  resumeLayout(context) {
+    this._hiddenRefresh.resume(context);
+  }
+
   init$ = {
     files: [],
     onRefresh: () => {
@@ -61,17 +82,26 @@ export class ActiveContext extends Symbiote {
     });
     
     // Auto-refresh when tools are called
-    events.addEventListener('global-tool-event', (e) => {
+    events.addEventListener('global-tool-event', /** @param {CustomEvent} e */ (e) => {
       let t = e.detail;
       if (t && t.server === 'agent-pool' && (t.tool === 'track_files' || t.tool === 'untrack_files')) {
-        setTimeout(() => this.loadContext(), 500);
+        clearTimeout(this._refreshTimer);
+        this._refreshTimer = setTimeout(() => {
+          if (!this._hiddenRefresh.postpone()) this.loadContext();
+        }, 500);
       }
-    });
+    }, { signal: this._teardown.signal });
+  }
+
+  destroyCallback() {
+    this._teardown.abort();
+    clearTimeout(this._refreshTimer);
   }
 
   async loadContext() {
+    this._hiddenRefresh.done();
     try {
-      this.ref.fileList.replaceChildren(makeEmptyState('Loading...', 'ctx-empty-loading'));
+      this.ref.fileList.replaceChildren(makeEmptyState(tPortal('text.loadingDots'), 'ctx-empty-loading'));
       let res = await mcpCall('agent-pool', 'get_tracked_files', {});
       
       let data = res;
@@ -82,7 +112,7 @@ export class ActiveContext extends Symbiote {
       
       let files = data.tracked_files || [];
       if (files.length === 0) {
-        this.ref.fileList.replaceChildren(makeEmptyState('No files tracked.', 'ctx-empty-muted'));
+        this.ref.fileList.replaceChildren(makeEmptyState(tPortal('text.noFilesTracked'), 'ctx-empty-muted'));
         return;
       }
       

@@ -5,18 +5,26 @@
  * @module api-routes
  */
 import { createAgentPortalRoutes } from './routes/agent-portal-routes.js';
+import { createCapabilityRoutes } from './routes/capability-routes.js';
 import { createCoreRoutes } from './routes/core-routes.js';
 import { createGitChangesRoutes } from './routes/git-changes-routes.js';
 import { createGoogleWorkspaceRoutes } from './routes/google-workspace-routes.js';
+import { createHostResourcesRoutes } from './routes/host-resources-routes.js';
 import { createOperationRoutes } from './routes/operation-routes.js';
 import { createProjectGraphRoutes } from './routes/project-graph-routes.js';
 import { createSettingsRoutes } from './routes/settings-routes.js';
+import { createConfigHistoryRoutes } from './routes/config-history-routes.js';
 import { createAudioTranscribeRoutes } from './routes/audio-transcribe-routes.js';
 import { createModelPoolRoutes } from './routes/model-pool-routes.js';
 import { createProjectRootRoutes } from './routes/project-root-routes.js';
+import { createReviewRoutes } from './routes/review-routes.js';
 import { createStateRoutes } from './routes/state-routes.js';
 import { createTrackerQueueRoutes } from './routes/tracker-queue-routes.js';
 import { createWorkflowBoardRoutes } from './routes/workflow-board-routes.js';
+import { createRuntimeContinuityRoutes } from './routes/runtime-continuity-routes.js';
+import { createWorkspaceLifecycleRoutes } from './routes/workspace-lifecycle-routes.js';
+import { createLogsRoutes } from './routes/logs-routes.js';
+import { createObserveRoutes } from './routes/observe-routes.js';
 
 /**
  * Build the Portal root route map. Accepts context once at init time.
@@ -28,6 +36,8 @@ export function createRoutes(ctx) {
     ...createCoreRoutes(ctx),
     ...createProjectGraphRoutes(ctx),
     ...createSettingsRoutes(ctx),
+    ...createConfigHistoryRoutes(),
+    ...createCapabilityRoutes(ctx),
     ...createAgentPortalRoutes(ctx),
     ...createOperationRoutes(ctx),
     ...createStateRoutes(ctx),
@@ -36,8 +46,14 @@ export function createRoutes(ctx) {
     ...createModelPoolRoutes(),
     ...createProjectRootRoutes(ctx),
     ...createGitChangesRoutes(ctx),
+    ...createReviewRoutes(ctx),
     ...createTrackerQueueRoutes(),
     ...createGoogleWorkspaceRoutes(),
+    ...createHostResourcesRoutes(),
+    ...createRuntimeContinuityRoutes(),
+    ...createWorkspaceLifecycleRoutes(),
+    ...createLogsRoutes(),
+    ...createObserveRoutes(ctx),
   };
 }
 

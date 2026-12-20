@@ -11,9 +11,17 @@ export default html`
       <sn-badge process-inner-html="false" ref="modeBadge" variant="info">{{modeLabel}}</sn-badge>
       <span ref="scopeLabel">{{scopeLabel}}</span>
       <span class="wb-board-readout" ref="boardReadout"></span>
+      <span class="wb-load" ref="loadStrip" role="status"></span>
       <sn-badge ref="trackerBadge" hidden></sn-badge>
+      <sn-button ref="trackerControl" variant="icon" hidden>
+        <span class="material-symbols-outlined">pause</span>
+      </sn-button>
     </div>
     <div class="wb-control-actions">
+      <sn-button process-inner-html="false" ref="mainSession" variant="secondary" hidden>
+        <span class="material-symbols-outlined">hub</span>
+      </sn-button>
+      <select ref="mainReturns" class="wb-setting-control wb-main-returns" hidden></select>
       <div class="wb-view-toggle" role="group">
         <sn-button
           ref="kanbanViewBtn"
@@ -49,6 +57,9 @@ export default html`
       </sn-button>
       <sn-button ref="reconcileBtn" variant="icon">
         <span class="material-symbols-outlined">sync_problem</span>
+      </sn-button>
+      <sn-button ref="policyBtn" variant="icon">
+        <span class="material-symbols-outlined">model_training</span>
       </sn-button>
       <details class="wb-board-settings" ref="boardSettings">
         <summary class="wb-board-settings-summary">
@@ -116,21 +127,23 @@ export default html`
     </div>
   </section>
 
-  <main class="wb-main">
-    <section class="wb-board-region" ref="kanbanRegion">
-      <sn-kanban-board class="wb-board" ref="boardView"></sn-kanban-board>
-      <sn-empty-state class="wb-empty" ref="emptyState" hidden></sn-empty-state>
-    </section>
-    <section class="wb-graph-region" ref="graphRegion" hidden>
-      <div class="wb-graph-toolbar">
-        <sn-button class="wb-graph-btn" ref="graphFitBtn" variant="icon">
-          <span class="material-symbols-outlined">fit_screen</span>
-        </sn-button>
-        <span class="wb-graph-stats" ref="graphStats"></span>
-      </div>
-      <canvas-graph class="wb-graph-canvas" ref="graphCanvas"></canvas-graph>
-      <sn-empty-state class="wb-graph-empty" ref="graphEmpty" hidden></sn-empty-state>
-    </section>
-  </main>
+  <sn-async-state ref="region" process-inner-html="false" state="loading">
+    <main class="wb-main">
+      <section class="wb-board-region" ref="kanbanRegion">
+        <sn-kanban-board class="wb-board" ref="boardView"></sn-kanban-board>
+        <sn-empty-state class="wb-empty" ref="emptyState" hidden></sn-empty-state>
+      </section>
+      <section class="wb-graph-region" ref="graphRegion" hidden>
+        <div class="wb-graph-toolbar">
+          <sn-button class="wb-graph-btn" ref="graphFitBtn" variant="icon">
+            <span class="material-symbols-outlined">fit_screen</span>
+          </sn-button>
+          <span class="wb-graph-stats" ref="graphStats"></span>
+        </div>
+        <canvas-graph class="wb-graph-canvas" ref="graphCanvas"></canvas-graph>
+        <sn-empty-state class="wb-graph-empty" ref="graphEmpty" hidden></sn-empty-state>
+      </section>
+    </main>
+  </sn-async-state>
 </div>
 `;

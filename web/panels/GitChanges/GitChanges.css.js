@@ -3,17 +3,17 @@ pg-git-changes {
   display: block;
   height: 100%;
 
+  &[review-mode] > sn-list-detail-shell {
+    display: none;
+  }
+
   sn-list-detail-shell {
     height: 100%;
     --sn-list-detail-sidebar-width: minmax(240px, 32%);
-
-    .sn-list-detail-main {
-      --sn-list-detail-title-transform: none;
-    }
   }
 
-  .change-list[hidden],
-  sn-source-diff[hidden] {
+  sn-source-diff[hidden],
+  sn-empty-state[hidden] {
     display: none;
   }
 
@@ -21,38 +21,24 @@ pg-git-changes {
     display: grid;
     gap: var(--sn-step-4);
 
-    h4 {
-      margin: 0;
-      padding: var(--sn-step-2) var(--sn-step-6);
-      color: var(--sn-sys-on-surface-dim);
-      font-size: var(--sn-text-xs);
-      font-weight: 600;
-      text-transform: uppercase;
-    }
-
-    section[hidden],
-    .notice[hidden] {
-      display: none;
+    .groups {
+      display: grid;
+      gap: var(--sn-step-6);
     }
   }
 
-  .summary,
-  .notice {
+  .list-status {
     display: flex;
-    flex-wrap: wrap;
+    align-items: center;
     gap: var(--sn-step-3);
     margin: 0;
     padding: var(--sn-step-2) var(--sn-step-6);
     color: var(--sn-sys-on-surface-dim);
     font-size: var(--sn-text-xs);
-  }
 
-  .additions {
-    color: var(--sn-sys-success);
-  }
-
-  .deletions {
-    color: var(--sn-sys-danger);
+    &[hidden] {
+      display: none;
+    }
   }
 
   .change-detail {
@@ -71,6 +57,13 @@ pg-git-changes {
 
     .sn-source-diff-body {
       max-height: none;
+    }
+
+    .sn-source-diff-engine {
+      .cm-editor,
+      .cm-mergeView {
+        max-block-size: none;
+      }
     }
   }
 }

@@ -14,6 +14,9 @@
  */
 
 import { DEFAULT_WORKFLOW_COLUMN_IDS } from '../../src/iso/workflow-board.js';
+import { PORTAL_LOCALE_MESSAGES } from '../common/portal-locales.js';
+import { tPortal } from '../common/localization.js';
+import { workflowTaskNumber } from './workflow-task-number.js';
 
 /**
  * Canonical board column id → muteable board stage. The stages mirror the
@@ -57,6 +60,19 @@ const COLUMN_EVENT_TYPE = Object.freeze({
 const DEFAULT_EVENT_TYPE = 'task.moved';
 const DEFAULT_STAGE = 'orchestrate';
 
+const COORDINATOR_LABELS = new Set(['MAIN']);
+const COORDINATOR_STAGE_LABELS = new Set(['MAIN · Intake', 'MAIN · Triage']);
+const ORCHESTRATOR_LABELS = new Set(['Orchestrator', 'Orquestador']);
+
+for (let messages of Object.values(PORTAL_LOCALE_MESSAGES)) {
+  COORDINATOR_LABELS.add(messages['portal.workflow.enum.main']);
+  let stageLabel = messages['portal.workflow.main'];
+  COORDINATOR_STAGE_LABELS.add(stageLabel);
+  let stage = stageLabel?.split(' · ')[1];
+  if (stage) COORDINATOR_STAGE_LABELS.add(`MAIN · ${stage}`);
+  ORCHESTRATOR_LABELS.add(messages['portal.inspector.orchestrator']);
+}
+
 function asText(value, fallback = '') {
   let text = String(value ?? '').trim();
   return text || fallback;
@@ -78,7 +94,21 @@ export function eventTypeForColumn(columnId) {
 /** Human-facing stage label for narration params, derived from the column title. */
 function stageLabel(board, columnId) {
   let column = (board?.columns || []).find((entry) => entry?.id === columnId);
-  return asText(column?.title, titleFromColumnId(columnId));
+  let title = asText(column?.title, titleFromColumnId(columnId));
+  if (!asText(column?.title)) return title;
+  let automation = column?.automation;
+  if (automation?.coordinator === 'main') {
+    if (COORDINATOR_LABELS.has(title)) return tPortal('workflow.enum.main');
+    if (COORDINATOR_STAGE_LABELS.has(title)) return tPortal('workflow.main');
+  }
+  let agents = automation?.agents;
+  let isOrchestrator = automation?.action === 'orchestrate'
+    && (!automation.agent || automation.agent === 'orchestrator')
+    && (Array.isArray(agents)
+      ? agents.length === 1 && agents[0] === 'orchestrator'
+      : automation.agent === 'orchestrator');
+  if (isOrchestrator && ORCHESTRATOR_LABELS.has(title)) return tPortal('inspector.orchestrator');
+  return title;
 }
 
 function titleFromColumnId(columnId) {
@@ -132,7 +162,7 @@ export function buildCardStageEvent(board, card, toColumnId, options = {}) {
     boardId: asText(board?.boardId || board?.id),
     columnId,
     message: title,
-    params: { title, stage: label },
+    params: { title: workflowTaskNumber(card) || tPortal('workflow.unnumbered'), stage: label },
   };
 }
 
@@ -163,24 +193,19 @@ export function severityForEventType(type) {
  * @returns {Array<object>} notification events for NotificationWidget.notify
  */
 export function diffBoardTransitions(previousBoard, currentBoard) {
-  if (!currentBoard) return [];
-  let current = indexBoardCards(currentBoard);
   // First observation: seed the baseline silently.
-  if (!previousBoard) return [];
+  if (!previousBoard || !currentBoard) return [];
   let previous = indexBoardCards(previousBoard);
+  let current = new Map();
+  for (let card of currentBoard.cards || []) {
+    if (card?.id) current.set(card.id, card);
+  }
 
   let events = [];
-  for (let [cardId, now] of current) {
-    let before = previous.get(cardId);
-    if (before && before.columnId === now.columnId) continue;
-    // New card lands directly in a working/terminal column, or an existing card
-    // changed columns: both are a "card entered stage" narration.
-    let card = (currentBoard.cards || []).find((entry) => entry?.id === cardId) || {
-      id: cardId,
-      title: now.title,
-      columnId: now.columnId,
-    };
-    events.push(buildCardStageEvent(currentBoard, card, now.columnId));
+  for (let [cardId, card] of current) {
+    let columnId = asText(card.columnId);
+    if (previous.get(cardId)?.columnId === columnId) continue;
+    events.push(buildCardStageEvent(currentBoard, card, columnId));
   }
   return events;
 }

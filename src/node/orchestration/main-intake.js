@@ -1,0 +1,493 @@
+// MAIN's tracker intake: the deterministic part of the logical MAIN session. A ready task is taken once per
+// task id, revision and claim; MAIN records why it was routed where it was (with the tracker row as the
+// source), its acceptance, priority, related work and the permission references in force, and later maps
+// each logical tracker event onto the board: a new revision replans only the affected card and fences its
+// stale result, pause/resume/cancel control the card, a reassignment pauses it until a fresh claim.
+// Every record goes to the journal with a deterministic id, so a retried event is applied once.
+import { journalEventId } from './orchestration-journal.js';
+import { projectTabsFor } from '../project-tabs.js';
+
+const TRACKER_PAUSE_REASON = 'Paused in the tracker.';
+const DOCS_LINK = /\/document\/d\/([A-Za-z0-9_-]{10,})/;
+const DOCUMENT_ID = /^[A-Za-z0-9_-]{20,}$/;
+
+/**
+ * The document id of a Google Docs link or a bare document id; null for anything else.
+ * @param {string|null|undefined} value
+ * @returns {string|null}
+ */
+export function documentIdOf(value) {
+  let text = String(value ?? '').trim();
+  if (!text) return null;
+  let linked = text.match(DOCS_LINK);
+  if (linked) return linked[1];
+  return DOCUMENT_ID.test(text) ? text : null;
+}
+const REASSIGNED_PAUSE_REASON = 'Reassigned in the tracker; it continues only after a fresh claim.';
+
+/**
+ * @typedef {object} CardContent card fields a tracker row states
+ * @property {string} [title]
+ * @property {string} [description]
+ * @property {string[]} [acceptanceCriteria]
+ * @property {string} [priority]
+ */
+
+/**
+ * @param {object} options
+ * @param {object} options.service the workflow board service
+ * @param {string} options.sourceId
+ * @param {string|null} [options.owner] the tracker worker id of this queue
+ * @param {string[]} [options.contextFields] row fields that only add context to the card description
+ * @param {object} options.context the principal context MAIN acts with
+ * @param {(task: object) => CardContent} options.cardContent
+ * @param {(task: object) => string|null} [options.resultDocumentOf] the result document a row names: a Google
+ *   Docs link or a document id
+ */
+export function createMainIntake({
+  service,
+  sourceId,
+  owner = null,
+  context,
+  cardContent,
+  contextFields = [],
+  resultDocumentOf = () => null,
+}) {
+  let orchestration = service.orchestration;
+
+  function trackerSource(task, revision) {
+    return `tracker:${sourceId}#row${task.rowKey}@rev${revision}`;
+  }
+
+  function cardOrNull(cardId) {
+    try {
+      return service.getCard(cardId);
+    } catch {
+      return null;
+    }
+  }
+
+  function closedKind(card) {
+    let board = service.ensureBoard(card.boardId);
+    let column = board.columns?.find(item => item.id === card.columnId);
+    return column?.automation?.action === 'close' ? (column.automation.closeKind ?? 'done') : null;
+  }
+
+  function endpoint(card, taskId = null) {
+    return {
+      cardId: card?.id ?? null,
+      taskId: taskId ?? card?.metadata?.tracker?.taskId ?? null,
+      projectId: card?.projectId ?? null,
+    };
+  }
+
+  function dependencyRecords(card, taskId, related) {
+    let records = [];
+    for (let relatedTaskId of related.taskIds) {
+      let relatedCard = related.cardIdOf(relatedTaskId) ? cardOrNull(related.cardIdOf(relatedTaskId)) : null;
+      records.push({
+        type: 'dependency',
+        relation: 'related',
+        from: endpoint(card, taskId),
+        to: relatedCard ? endpoint(relatedCard, relatedTaskId) : {
+          cardId: null,
+          taskId: relatedTaskId,
+          projectId: null,
+        },
+        crossProject: Boolean(relatedCard && relatedCard.projectId !== card.projectId),
+        resolved: Boolean(relatedCard && closedKind(relatedCard)),
+      });
+    }
+    for (let edge of card.dependsOn ?? []) {
+      let upstream = cardOrNull(edge.cardId);
+      records.push({
+        type: 'dependency',
+        relation: 'depends_on',
+        from: endpoint(card, taskId),
+        to: endpoint(upstream ?? { id: edge.cardId }),
+        crossProject: Boolean(upstream && upstream.projectId !== card.projectId),
+        resolved: Boolean(upstream && closedKind(upstream)),
+      });
+    }
+    return records;
+  }
+
+  // A Related reference MAIN took before the other task had a card: now that it has one, the link is
+  // completed on the card that holds it, and MAIN tells the other project (orchestration-state.js).
+  function completeEarlierLinks(card, taskId) {
+    orchestration.consolidatePending();
+    let mainCheckpoint = orchestration.checkpoints.get(orchestration.MAIN_SCOPE);
+    for (let dependency of mainCheckpoint?.dependencies ?? []) {
+      if (dependency.status !== 'open' || dependency.counterpart || dependency.to.cardId || dependency.to.taskId !== taskId) continue;
+      let holder = dependency.from.cardId ? cardOrNull(dependency.from.cardId) : null;
+      if (!holder) continue;
+      record(journalEventId('dependency', `${dependency.key}:card:${card.id}`), 'dependency', holder, `${taskId} is card ${card.id} in project ${card.projectId ?? 'none'} now.`, [
+        {
+          type: 'dependency',
+          relation: dependency.relation,
+          from: dependency.from,
+          to: endpoint(card, taskId),
+          crossProject: holder.projectId !== card.projectId,
+          resolved: Boolean(closedKind(card)),
+        },
+      ]);
+    }
+  }
+
+  // Where a card works, for its project identity.
+  function workOf(card) {
+    return {
+      projectId: card?.metadata?.requestedProject ?? card?.projectId ?? null,
+      cwd: card?.cwd ?? null,
+      repoRoot: card?.metadata?.worktree?.repoRoot ?? null,
+    };
+  }
+
+  function projectRecords(identity, base, task, card) {
+    if (identity.status === 'resolved') return [];
+    let candidates = identity.candidates.length ? `; candidates: ${identity.candidates.join(', ')}` : '';
+    return [
+      {
+        type: 'decision',
+        ...base,
+        key: `project:${task.taskId}`,
+        kind: 'project_unresolved',
+        text: `The project of ${task.taskId} (card ${card.id}, project ${card.projectId ?? 'none'}) is unresolved: ${identity.reason}${candidates}. No project tab was opened.`,
+        reason: 'project identity from the registry, the repository and its remote',
+        candidates: identity.candidates,
+      },
+    ];
+  }
+
+  // A distinct assignment (task and claim; a revision is not one) shows the tabs of the projects it
+  // affects in the background: the card's project and the projects of cross-project dependencies.
+  function showAssignedProjects(assignmentKey, card, dependencies) {
+    let tabs = projectTabsFor(orchestration.stateGraph);
+    tabs.noteAssignment({
+      key: assignmentKey,
+      cardId: card.id,
+      ...workOf(card),
+    });
+    for (let dependency of dependencies) {
+      let other = dependency.crossProject && dependency.to.cardId ? cardOrNull(dependency.to.cardId) : null;
+      if (!other) continue;
+      tabs.noteAssignment({
+        key: `${assignmentKey}:${other.id}`,
+        cardId: other.id,
+        ...workOf(other),
+      });
+    }
+  }
+
+  // The card delivers its result to the document its row names (google-workspace/doc-result-delivery.js). A new
+  // document replaces the old one with its baseline; the same document keeps the recorded baseline.
+  function syncResultDocument(card, task) {
+    let documentId = documentIdOf(resultDocumentOf(task));
+    if (!documentId || card.metadata?.resultDocument?.documentId === documentId) return card;
+    let updated = service.updateWorkItem({
+      cardId: card.id,
+      patch: {
+        metadata: {
+          ...card.metadata,
+          resultDocument: {
+            documentId,
+          },
+        },
+      },
+    }, context);
+    return updated.ok === false ? card : updated.card ?? card;
+  }
+
+  function resultDocumentRecords(card, base, task) {
+    let documentId = card.metadata?.resultDocument?.documentId;
+    if (!documentId) return [];
+    return [
+      {
+        type: 'decision',
+        ...base,
+        key: `result:${task.taskId}`,
+        text: `The result of ${task.taskId} is delivered to document ${documentId}`,
+        reason: 'result document of the row',
+      },
+    ];
+  }
+
+  function permissionReferences(board) {
+    return [
+      `board:${board.id}:mode:${board.mode ?? 'manual'}`,
+      ...(owner ? [`tracker:${sourceId}:worker:${owner}`] : []),
+    ];
+  }
+
+  function record(id, eventType, card, reason, records) {
+    let result = orchestration.record({
+      id,
+      eventType,
+      boardId: card.boardId,
+      cardId: card.id,
+      reason,
+      records,
+      actor: 'main',
+    });
+    orchestration.consolidatePending();
+    return result;
+  }
+
+  /**
+   * MAIN takes a claimed ready task: one intake record per task id, revision and claim.
+   * @param {object} intake
+   * @param {object} intake.task the tracker row task
+   * @param {object} intake.card its board card
+   * @param {number} intake.revision
+   * @param {string|null} intake.fingerprint
+   * @param {string|null} [intake.claimToken]
+   * @param {{taskIds: string[], cardIdOf: (taskId: string) => string|null}} [intake.related]
+   * @returns {{created: boolean}}
+   */
+  function ready({ task, card, revision, fingerprint, claimToken = null, related = { taskIds: [], cardIdOf: () => null } }) {
+    orchestration.ensureMain();
+    card = syncResultDocument(card, task);
+    let board = service.ensureBoard(card.boardId);
+    let column = board.columns?.find(item => item.id === card.columnId);
+    let source = trackerSource(task, revision);
+    let status = task.claimedStatus ?? task.status;
+    let base = {
+      taskId: task.taskId,
+      revision,
+      sources: [source],
+      scope: 'main',
+    };
+    let identity = orchestration.stateGraph ? projectTabsFor(orchestration.stateGraph).resolveProjectIdentity(workOf(card)) : null;
+    let dependencies = dependencyRecords(card, task.taskId, related);
+    let { created } = record(journalEventId('intake', `${sourceId}:${task.taskId}:ready:${revision}:${claimToken ?? ''}`), 'intake', card, `MAIN took ${task.taskId} at revision ${revision}.`, [
+      {
+        type: 'intake',
+        kind: 'ready',
+        taskId: task.taskId,
+        sourceId,
+        rowKey: task.rowKey,
+        revision,
+        fingerprint,
+        title: task.title,
+        status,
+      },
+      {
+        type: 'decision',
+        ...base,
+        key: `route:${task.taskId}`,
+        text: `${task.taskId} runs as card ${card.id} on board ${board.id}, column ${column?.title ?? card.columnId}, project ${card.metadata?.mainRequest ? 'MAIN triage' : card.projectId ?? 'none'}`,
+        reason: `the row status "${status}" is ready${claimToken ? ` and claim ${claimToken} won` : ''}`,
+        permissions: permissionReferences(board),
+      },
+      {
+        type: 'decision',
+        ...base,
+        key: `acceptance:${task.taskId}`,
+        text: card.acceptanceCriteria?.length ? card.acceptanceCriteria.join('; ') : 'none stated',
+        reason: 'acceptance criteria of the row',
+      },
+      {
+        type: 'decision',
+        ...base,
+        key: `priority:${task.taskId}`,
+        text: card.priority ?? 'normal',
+        reason: 'priority of the row',
+      },
+      ...resultDocumentRecords(card, base, task),
+      ...dependencies,
+      ...(identity ? projectRecords(identity, base, task, card) : []),
+    ]);
+    if (created && identity) showAssignedProjects(`${sourceId}:${task.taskId}:${claimToken ?? ''}`, card, dependencies);
+    completeEarlierLinks(card, task.taskId);
+    return {
+      created,
+    };
+  }
+
+  // What MAIN does for each logical event; each returns the acknowledgement written to the row.
+  let handlers = {
+    async requirement_change(card, task, event, affectsWork = true) {
+      syncResultDocument(card, task);
+      let applied = await service.applyInputRevision({
+        cardId: card.id,
+        revision: event.revision,
+        fingerprint: event.fingerprint,
+        changed: event.changed,
+        affectsWork,
+        ...cardContent(task),
+        reason: `Task input revision ${event.revision} (${(event.changed ?? []).join(', ') || 'input'} changed).`,
+      }, context);
+      if (applied.ok === false) throw new Error(applied.reason ?? applied.error ?? 'revision refused');
+      let outcome = {
+        replan: 'the card is replanned',
+        kept_running: 'the running stage continues, and the orchestrator decides how the change applies',
+        updated: 'the card is updated',
+      }[applied.outcome] ?? 'nothing to change';
+      return {
+        note: `Revision ${event.revision} acknowledged by ${owner ?? 'MAIN'}: ${outcome}.`,
+        records: [
+          {
+            type: 'decision',
+            key: `acceptance:${task.taskId}`,
+            text: applied.card?.acceptanceCriteria?.length ? applied.card.acceptanceCriteria.join('; ') : 'none stated',
+            reason: `revision ${event.revision} changed ${(event.changed ?? []).join(', ') || 'the input'}`,
+            scope: 'main',
+          },
+          {
+            type: 'decision',
+            key: `revision:${task.taskId}`,
+            text: `Work follows revision ${event.revision}: ${outcome}`,
+            reason: 'requirement change',
+            scope: 'main',
+          },
+        ],
+      };
+    },
+    async priority(card, task, event) {
+      await service.applyInputRevision({
+        cardId: card.id,
+        revision: event.revision,
+        fingerprint: event.fingerprint,
+        changed: event.changed,
+        priority: cardContent(task).priority,
+        affectsWork: false,
+        reason: `Task priority changed (revision ${event.revision}).`,
+      }, context);
+      return {
+        note: `Priority change acknowledged by ${owner ?? 'MAIN'}.`,
+        records: [
+          {
+            type: 'decision',
+            key: `priority:${task.taskId}`,
+            text: cardContent(task).priority ?? 'normal',
+            reason: `priority changed at revision ${event.revision}`,
+            scope: 'main',
+          },
+        ],
+      };
+    },
+    async owner_response(card, task, event) {
+      let answer = `Tracker owner response on row ${task.rowKey} (revision ${event.revision}): ${event.fingerprint
+        ? `the task was updated (${(event.changed ?? []).join(', ')}).`
+        : `the status was set to "${event.status}".`}`;
+      let reply = service.replyToCard({
+        boardId: card.boardId,
+        cardId: card.id,
+        body: answer,
+        replyId: `tracker:${task.taskId}:${event.revision}`,
+      }, context);
+      if (reply.ok === false) throw new Error(reply.reason ?? reply.error ?? 'reply refused');
+      let onlyContext = Boolean(event.changed?.length) && event.changed.every(name => contextFields.includes(name));
+      if (event.fingerprint) await handlers.requirement_change(card, task, event, !onlyContext);
+      return {
+        note: `Response acknowledged by ${owner ?? 'MAIN'}.`,
+        records: [
+          {
+            type: 'decision',
+            key: `answer:${task.taskId}`,
+            text: answer,
+            reason: 'owner response in the tracker',
+            scope: 'main',
+          },
+        ],
+      };
+    },
+    async pause(card) {
+      await service.controlWorkItem({ cardId: card.id, action: 'pause', reason: TRACKER_PAUSE_REASON }, context);
+      return {
+        note: `Paused by ${owner ?? 'MAIN'}; a running stage finishes, nothing new starts.`,
+      };
+    },
+    async resume(card) {
+      service.resumeWorkItem({ cardId: card.id, reason: TRACKER_PAUSE_REASON }, context);
+      return {
+        note: `Resumed by ${owner ?? 'MAIN'}.`,
+      };
+    },
+    async cancellation(card) {
+      await service.retireWorkItem({ cardId: card.id, reason: 'Cancelled in the tracker.' }, context);
+      return {
+        note: `Cancelled by ${owner ?? 'MAIN'}; the card is retired.`,
+      };
+    },
+    async reassignment(card, task, event) {
+      await service.controlWorkItem({ cardId: card.id, action: 'pause', reason: REASSIGNED_PAUSE_REASON }, context);
+      return {
+        note: `Released by ${owner ?? 'MAIN'}: reassigned to ${event.assignee || 'someone else'}.`,
+      };
+    },
+  };
+
+  /**
+   * Apply one logical tracker event to the task's card, once per event key.
+   * @param {string} cardId
+   * @param {object} task
+   * @param {import('../tracker-queue/input-revision.js').TaskEvent} event
+   * @returns {Promise<{note?: string}>}
+   */
+  async function apply(cardId, task, event) {
+    let card = cardOrNull(cardId);
+    if (!card) return {};
+    let id = journalEventId('intake', `${sourceId}:${event.key}`);
+    let applied = orchestration.journalEvent(id);
+    if (applied) return { note: applied.reason };
+    let handled = await handlers[event.kind](card, task, event);
+    let records = [
+      {
+        type: 'intake',
+        kind: event.kind,
+        taskId: task.taskId,
+        sourceId,
+        rowKey: task.rowKey,
+        revision: event.revision,
+        fingerprint: event.fingerprint ?? null,
+        title: task.title,
+        status: event.status ?? null,
+      },
+      ...(handled.records ?? []).map(item => ({
+        ...item,
+        taskId: task.taskId,
+        revision: event.revision,
+        sources: [trackerSource(task, event.revision)],
+      })),
+    ];
+    record(id, 'intake', cardOrNull(cardId) ?? card, handled.note, records);
+    return {
+      note: handled.note,
+    };
+  }
+
+  /**
+   * The result was written back to the task's row.
+   * @param {{taskId: string, sessionId: string|null, revision: number|null, state: string, output: string|null}} delivery
+   */
+  function delivered(delivery) {
+    let card = delivery.sessionId ? cardOrNull(delivery.sessionId) : null;
+    if (!card) return;
+    record(journalEventId('delivery', `${sourceId}:${delivery.taskId}:${delivery.revision}:${delivery.state}`), 'delivery', card, `The ${delivery.state} result of ${delivery.taskId} revision ${delivery.revision} is on the tracker row.`, [
+      {
+        type: 'delivery',
+        taskId: delivery.taskId,
+        revision: delivery.revision,
+        state: delivery.state,
+        output: delivery.output,
+      },
+    ]);
+  }
+
+  /**
+   * A reassigned task claimed here again continues.
+   * @param {object} card
+   */
+  function resumeReclaimed(card) {
+    if (!card.blockers?.includes(REASSIGNED_PAUSE_REASON)) return;
+    service.resumeWorkItem({ cardId: card.id, reason: REASSIGNED_PAUSE_REASON }, context);
+  }
+
+  return {
+    ready,
+    apply,
+    delivered,
+    resumeReclaimed,
+  };
+}

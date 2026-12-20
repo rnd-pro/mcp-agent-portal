@@ -18,6 +18,18 @@ function needsHumanEscalation(card) {
   return state;
 }
 
+/**
+ * A card waiting in the decision lane before any audit ran: it waits for a person's decision (a question,
+ * or a board hand-off such as a refused route), so it shows that, not an audit verdict or a run failure.
+ * @param {object} card
+ * @returns {boolean}
+ */
+export function awaitsDecisionWithoutAudit(card = {}) {
+  if ((card.columnId || card.raw?.columnId) !== DECISION_COLUMN_ID) return false;
+  let runs = Array.isArray(card.runs) ? card.runs : [];
+  return !runs.some(run => text(run?.routing?.stage ?? run?.raw?.routing?.stage) === 'audit');
+}
+
 function optionModel(option = {}) {
   let id = text(option.id);
   if (!id) return null;

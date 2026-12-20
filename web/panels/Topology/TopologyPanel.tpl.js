@@ -1,14 +1,12 @@
 import { html } from '@symbiotejs/symbiote';
+import { tPortal } from '../../common/localization.js';
 
+// The panel chrome names the view, so the pane header carries the description only.
 export default html`
 <div class="topo-main">
-  <div class="topo-header">
-    <div class="topo-title">
-      <span class="material-symbols-outlined">hub</span> Network Topology
-    </div>
-    <div class="topo-desc">Connected nodes participating in the Distributed Agent Pool.</div>
+  <sn-section-header level="pane" description="${tPortal('topology.description')}"></sn-section-header>
+  <div class="topo-body">
+    <sn-data-table ref="dataTable"></sn-data-table>
   </div>
-
-  <sn-data-table ref="dataTable"></sn-data-table>
 </div>
 `;

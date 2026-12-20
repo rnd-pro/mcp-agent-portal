@@ -4,11 +4,13 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 
 import { DEFAULT_WORKFLOW_BOARD_ID, checkPassed } from '../../src/iso/workflow-board.js';
 import { StateGraph } from '../../src/node/state-graph.js';
 import { createWorkflowBoardService } from '../../src/node/workflow-board-service.js';
 import { humanPrincipal } from '../../src/node/server/principal.js';
+import { auditSnapshot, initAuditRepository } from './support/audit-repository.js';
 
 // A delegate stub that mirrors the agent-pool slot ledger: it reserves a capacity slot keyed by
 // `admission_id` under a per-group limit, idempotent on admissionId (a re-drive of the same
@@ -121,12 +123,15 @@ describe('workflow admission scheduler (WS-B1)', () => {
     });
   }
 
+  let projectSeq = 0;
   function makeReadyCard(service, overrides = {}) {
     let created = service.createOrUpdateCard({
       title: overrides.title ?? `Card ${++idSeq}`,
       body: 'Schedulable work item.',
       columnId: 'ready',
-      projectId: 'agent-portal',
+      // One project per card: cards of one project share its orchestrator session and run one turn at a
+      // time, which would hide the ledger limits these tests exercise.
+      projectId: overrides.projectId ?? `agent-portal-${++projectSeq}`,
       domain: 'backend',
       owner: 'orchestrator',
       assignedAgent: 'backend-engineer',
@@ -352,14 +357,129 @@ describe('workflow admission scheduler (WS-B1)', () => {
     assert.ok(drain.skipped.some(s => s.admissionId === entry.admissionId && s.reason === 'not_before'));
   });
 
+  async function queueEscalation(service) {
+    relaxBoardPreChecks(service);
+    service.updateWorkflowBoard({
+      patch: { automation: { recovery: 'auto' } }, actor: 'test', reason: 'Enable recovery.',
+    });
+    let board = service.ensureBoard();
+    let card = makeReadyCard(service);
+    let base = service.getCard(card.id);
+    sg.commit([{
+      op: 'set',
+      path: `workflowCards/${card.id}`,
+      value: {
+        ...base,
+        metadata: {
+          ...base.metadata,
+          escalation: { kind: 'needs_decision', detail: 'Choose a route.', attemptCount: 0 },
+        },
+      },
+    }], 'test:escalation');
+    await service.reconcileWorkflowEscalations({ boardId: board.id });
+    return { board, card };
+  }
+
+  it('wakes only the escalation delay after a reply and still honors a board hold', async () => {
+    let ledger = makeLedgerProxy();
+    let service = makeService(ledger.proxy);
+    let { board, card } = await queueEscalation(service);
+    let entry = service.listQueueEntries(board.id).find(item => item.cardId === card.id);
+    assert.ok(entry.notBefore > now);
+    service.updateWorkflowBoard({ patch: { mode: 'paused' }, actor: 'test', reason: 'Hold.' });
+    let answer = { cardId: card.id, body: 'Use route A.', resolve: true, replyId: 'answer-1' };
+    let commitCAS = sg.commitCAS.bind(sg);
+    sg.commitCAS = () => ({ ok: false, conflict: true });
+    try {
+      assert.equal(service.replyToCard(answer).error, 'queue_contended');
+      assert.equal(service.getCard(card.id).metadata.humanAnswer, undefined);
+    } finally {
+      sg.commitCAS = commitCAS;
+    }
+    let reply = service.replyToCard(answer);
+    let repeated = service.replyToCard(answer);
+    assert.equal(repeated.returnEventId, reply.returnEventId);
+    assert.equal(repeated.deduped, true);
+    let live = service.listQueueEntries(board.id).find(item => item.cardId === card.id);
+    assert.equal(live.admissionId, entry.admissionId);
+    assert.equal(live.notBefore, null);
+    await sg.flushChatWrites();
+    sg.flush();
+    sg = new StateGraph({
+      snapshotPath: path.join(tmpDir, 'state.json'),
+      walPath: path.join(tmpDir, 'state.wal'),
+      chatsDir: path.join(tmpDir, 'chats'),
+    });
+    sg.load();
+    service = makeService(ledger.proxy);
+    assert.equal(service.replyToCard(answer).deduped, true);
+    let held = await service.drainWorkflowQueue(board.id, {});
+    assert.ok(held.skipped.some(item => item.reason === 'board_mode_paused'));
+    service.updateWorkflowBoard({
+      patch: { mode: 'autonomous' }, actor: 'test', reason: 'Resume.',
+    });
+    await service.controlWorkItem({ cardId: card.id, action: 'pause', reason: 'Owner hold.' });
+    let paused = await service.drainWorkflowQueue(board.id, {});
+    assert.ok(paused.skipped.some(item => item.reason === 'paused'));
+    await service.resumeWorkItem({ cardId: card.id, reason: 'Owner hold.' });
+    let resumed = await service.drainWorkflowQueue(board.id, {});
+    assert.equal(service.getCard(card.id).lifecycle, 'running', JSON.stringify(resumed));
+    let calls = ledger.calls.length;
+    assert.equal(service.replyToCard(answer).deduped, true);
+    let later = service.replyToCard({ ...answer, replyId: 'answer-2', resolve: false });
+    assert.notEqual(later.returnEventId, reply.returnEventId);
+    let distinct = service.replyToCard({ cardId: card.id, body: 'Use route A.', resolve: false });
+    assert.notEqual(distinct.returnEventId, later.returnEventId);
+    await service.drainWorkflowQueue(board.id, {});
+    assert.equal(ledger.calls.length, calls);
+  });
+
+  it('automatically drains a reply-woken escalation through the scheduler', async () => {
+    let ledger = makeLedgerProxy();
+    let service = makeService(ledger.proxy);
+    let { board, card } = await queueEscalation(service);
+    let entry = service.listQueueEntries(board.id).find(item => item.cardId === card.id);
+    assert.ok(entry.notBefore > now);
+    service.reconcileTick.start();
+    try {
+      let result = service.replyToCard({ cardId: card.id, body: 'Use route A.', resolve: true });
+      assert.equal(result.ok, true);
+      let deadline = Date.now() + 5000;
+      while (service.getCard(card.id).lifecycle !== 'running' && Date.now() < deadline) {
+        await delay(25);
+      }
+      assert.equal(service.getCard(card.id).lifecycle, 'running',
+        JSON.stringify(service.getCard(card.id)));
+      assert.equal(ledger.slotCount(), 1);
+    } finally {
+      service.reconcileTick.stop();
+    }
+  });
+
+  it('preserves a provider retry deadline on reply', async () => {
+    let ledger = makeLedgerProxy();
+    let service = makeService(ledger.proxy);
+    let board = service.ensureBoard();
+    let card = makeReadyCard(service);
+    let deadline = now + 100_000;
+    let queued = service.enqueueWorkItem(board, service.getCard(card.id), { notBefore: deadline });
+    let reply = service.replyToCard({ cardId: card.id, body: 'Extra context.', resolve: false });
+    assert.equal(reply.ok, true);
+    let entry = service.listQueueEntries(board.id).find(item => item.cardId === card.id);
+    assert.equal(entry.admissionId, queued.entry.admissionId);
+    assert.equal(entry.notBefore, deadline);
+    let drain = await service.drainWorkflowQueue(board.id, {});
+    assert.ok(drain.skipped.some(item => item.reason === 'not_before'));
+  });
+
   it('AU20: an intake card carrying stale execution recovery flags is cleaned and flows, not frozen', async () => {
     let ledger = makeLedgerProxy({ groupLimits: { impl: 5 } });
     let service = makeService(ledger.proxy);
     relaxBoardPreChecks(service);
     service.updateWorkflowBoard({ mode: 'autonomous', automation: { publishMode: 'manual' } }, { gatedBy: 'board.control' });
-    let board = service.ensureBoard();
+    service.ensureBoard();
     // A card in the classify column (ideas) carrying execution residue (needs_resume) — meaningless in an
-    // intake column. Before the fix the inbox driver skipped it, recovery ignored it (non-execution
+    // intake column. Before the fix the intake driver skipped it, recovery ignored it (non-execution
     // column), and the stale sweep exempted it (zero runs): frozen forever.
     let created = service.createOrUpdateCard({
       id: 'intake-residue', title: 'Rerouted idea', body: 'An idea that came back with residue flags.',
@@ -374,14 +494,14 @@ describe('workflow admission scheduler (WS-B1)', () => {
     let after = service.getCard('intake-residue');
     assert.equal(after.recoveryFlags.includes('needs_resume'), false, 'stale needs_resume is cleared');
     assert.equal(after.recoveryFlags.includes('recovering'), false, 'stale recovering is cleared');
-    assert.notEqual(after.columnId, 'ideas', 'the card flowed out of the intake column instead of freezing');
+    assert.equal(service.getRunsForCard('intake-residue').length, 1, 'the orchestrator is woken on the card instead of freezing it');
   });
 
-  it('rework backstop: past the hard ceiling the board parks an exhausted rework card in the decision lane', async () => {
+  it('rework backstop: past the orchestrator return cap the board stops retries', async () => {
     let ledger = makeLedgerProxy({ groupLimits: { impl: 5 } });
     let service = makeService(ledger.proxy);
     relaxBoardPreChecks(service);
-    service.updateWorkflowBoard({ patch: { automation: { recovery: 'auto' } }, actor: 'test', reason: 'enable recovery' });
+    service.updateWorkflowBoard({ patch: { automation: { recovery: 'auto', orchestratorReturnCap: 4 } }, actor: 'test', reason: 'enable recovery' });
     let board = service.ensureBoard();
 
     let card = makeReadyCard(service, { title: 'rework-exhausted', resourceGroup: 'impl' });
@@ -391,9 +511,7 @@ describe('workflow admission scheduler (WS-B1)', () => {
       attemptCount: 0, nextAttemptAt: null,
       lastEscalation: { kind: 'rework', detail: 'needs rework' },
     };
-    // reworkCycles past the hard ceiling (> DEFAULT_AUDIT_REWORK_LIMIT + 1): the orchestrator has had
-    // its rework chances and the loop must not hang — the board parks it for a human, the documented
-    // extreme. needs_audit is cleared and the card leaves the pending-change column (frees file scope).
+    // reworkCycles past the configured cap: the orchestrator has had its returns and the loop must not hang.
     sg.commit([{ op: 'set', path: `workflowCards/${card.id}`, value: {
       ...base, columnId: 'ready', recoveryFlags: ['needs_audit'],
       metadata: { ...base.metadata, escalation, reworkCycles: 5 },
@@ -403,10 +521,12 @@ describe('workflow admission scheduler (WS-B1)', () => {
     assert.equal(result.ok, true);
 
     let parked = service.getCard(card.id);
-    assert.equal(parked.columnId, 'needs-decision', 'an exhausted rework card is parked in the decision lane');
-    assert.equal(parked.metadata.escalation.kind, 'needs_decision', 'parked as a needs_decision a human can act on');
-    assert.ok((result.terminated || []).some(t => t.cardId === card.id && t.kind === 'needs_decision'), 'reported as parked');
-    assert.equal((parked.recoveryFlags || []).includes('needs_audit'), false, 'needs_audit cleared on park');
+    assert.equal(parked.columnId, 'ready');
+    assert.equal(parked.metadata.orchestratorBlock.cause, 'return_cap');
+    assert.ok(result.terminated.some(t => t.cardId === card.id && t.kind === 'orchestrator_block'));
+    assert.ok(parked.recoveryFlags.includes('needs_audit'), 'the pending audit is preserved');
+    assert.ok(!Object.values(sg.get('workflowTransitions')).some(event => event.cardId === card.id
+      && event.sideEffects?.some(effect => effect.channel === 'human_escalated')));
   });
 
   // F-SCH-1 regression: an idempotent existing ACTIVE run (orchestrateWorkItem returns
@@ -744,14 +864,14 @@ describe('workflow runtime reconcile auto-advance + on_enter drive', () => {
   let ledger;
   let service;
   let gitRepos;
+  let auditRepo;
   // Stubbed release-gate test verdict (injected so the suite never spawns a real `npm` subprocess).
   // Default available:false → the gate is a no-op, preserving every pre-gate test's behavior; the
   // gate-specific tests below override it to assert pass/hold.
-  let releaseTestVerdict;
 
   beforeEach(() => {
     gitRepos = [];
-    releaseTestVerdict = { available: false };
+    auditRepo = null;
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'workflow-runtime-reconcile-'));
     sg = new StateGraph({
       snapshotPath: path.join(tmpDir, 'state.json'),
@@ -768,7 +888,6 @@ describe('workflow runtime reconcile auto-advance + on_enter drive', () => {
       projectRoot: tmpDir,
       proxyManager: ledger.proxy,
       defaultPrincipal: humanPrincipal({ transport: { channel: 'loopback' }, label: 'local-human' }),
-      probeReleaseTests: async () => releaseTestVerdict,
     });
   });
 
@@ -813,28 +932,27 @@ describe('workflow runtime reconcile auto-advance + on_enter drive', () => {
     return { cardId: id, runId, taskId };
   }
 
-  it('drive off: auto-advances to quality-audit, normalizes lifecycle running→idle, writes a runtime event, and spawns NOTHING', async () => {
+  it('drive off: a completed run is delivered while its card stays put, lifecycle running→idle, and spawns NOTHING', async () => {
     let { cardId, runId, taskId } = plantRunningCard();
     assert.equal(service.getCard(cardId).columnId, 'in-progress');
     assert.equal(service.getCard(cardId).lifecycle, 'running');
 
-    // The runtime task is now completed; the reconcile must terminalize the run and advance the card.
+    // The runtime task is now completed; the reconcile must terminalize the run and deliver its outcome.
     let runtimeTasks = new Map([[taskId, { id: taskId, status: 'completed', completedAt: 1500 }]]);
     let result = await service.reconcileWorkflowRuntimeTasks({ boardId: DEFAULT_WORKFLOW_BOARD_ID }, runtimeTasks);
 
     let card = service.getCard(cardId);
-    assert.equal(card.columnId, 'quality-audit', 'completed run auto-advances the card to quality-audit');
+    assert.equal(card.columnId, 'in-progress', 'the board moves no card: the orchestrator decides');
     assert.equal(card.lifecycle, 'idle', 'a terminated run normalizes the stale running lifecycle to idle');
     assert.equal(sg.get(`workflowRuns/${runId}`).status, 'completed', 'the run is terminalized');
 
-    // The auto-advance is surfaced; no drive means no driven outcomes are computed.
-    assert.ok(result.advanced.some(item => item.cardId === cardId && item.toColumnId === 'quality-audit'));
+    // Nothing advanced; no drive means no driven outcomes are computed.
+    assert.equal(result.advanced.some(item => item.cardId === cardId), false);
     assert.equal(result.driven, undefined, 'drive off omits the driven report');
 
-    // A runtime transition event is recorded for the advance.
-    let events = service.listEvents({ cardId });
-    assert.ok(events.some(event => event.eventType === 'runtime' && event.toColumnId === 'quality-audit'),
-      'a runtime event captures the advance');
+    let delivered = card.metadata.returns.find(item => item.kind === 'completed' && item.routed);
+    assert.match(delivered?.detail ?? '', /The card stays in "in-progress"/, 'the outcome waits for the orchestrator');
+    assert.equal(service.listEvents({ cardId }).some(event => event.toColumnId === 'quality-audit'), false);
 
     // Side-effect-light: the READ path must not spawn an audit. No agent-pool delegate, no new run.
     assert.equal(ledger.calls.filter(call => call.server === 'agent-pool').length, 0, 'no agent-pool delegation');
@@ -843,7 +961,7 @@ describe('workflow runtime reconcile auto-advance + on_enter drive', () => {
       'no second (audit) run was created');
   });
 
-  it('resume: a lost/orphaned run re-queues the card for resume (orchestrate stage + needs_resume), not audit', async () => {
+  it('resume: a lost/orphaned run leaves the card in place with an orchestrator turn due (needs_resume), not audit', async () => {
     let { cardId, runId, taskId } = plantRunningCard('resume-wip');
     assert.equal(service.getCard(cardId).columnId, 'in-progress');
 
@@ -851,10 +969,11 @@ describe('workflow runtime reconcile auto-advance + on_enter drive', () => {
     // RESUMABLE interruption — workflowRunStatusFromRuntime surfaces it as run status `error`, but it must
     // NOT be treated as finished-but-failed.
     let runtimeTasks = new Map([[taskId, { id: taskId, status: 'lost', updatedAt: 1500 }]]);
-    let result = await service.reconcileWorkflowRuntimeTasks({ boardId: DEFAULT_WORKFLOW_BOARD_ID }, runtimeTasks);
+    await service.reconcileWorkflowRuntimeTasks({ boardId: DEFAULT_WORKFLOW_BOARD_ID }, runtimeTasks);
 
     let card = service.getCard(cardId);
-    assert.equal(card.columnId, 'ready', 'a resumable interruption returns the card to the orchestrate stage, not quality-audit');
+    assert.equal(card.columnId, 'in-progress', 'a resumable interruption moves no card');
+    assert.ok(card.metadata.orchestratorTurn, 'an orchestrator turn is due to resume it');
     assert.equal(card.recoveryFlags.includes('needs_resume'), true, 'it is flagged for resume');
     assert.equal(card.recoveryFlags.includes('needs_audit'), false, 'a resumable interruption is not finished-but-failed');
     assert.equal(card.lifecycle, 'idle', 'the orphaned run lifecycle normalizes to idle');
@@ -875,7 +994,8 @@ describe('workflow runtime reconcile auto-advance + on_enter drive', () => {
     let result = await service.reconcileWorkflowRuntimeTasks({ boardId: DEFAULT_WORKFLOW_BOARD_ID }, new Map());
 
     let card = service.getCard(cardId);
-    assert.equal(card.columnId, 'ready', 'the dead/phantom run re-queues the card to the orchestrate stage');
+    assert.equal(card.columnId, 'in-progress', 'the dead/phantom run moves no card');
+    assert.ok(card.metadata.orchestratorTurn, 'an orchestrator turn is due to resume it');
     assert.equal(card.recoveryFlags.includes('needs_resume'), true, 'it is flagged for resume');
     assert.equal(sg.get(`workflowRuns/${runId}`).status, 'error', 'the phantom run is terminalized so re-engagement can proceed');
     assert.equal(result.propagated?.some?.(p => p.cardId === cardId) ?? false, false, 'a resumable interruption is not a terminal failure to dependents');
@@ -985,7 +1105,7 @@ describe('workflow runtime reconcile auto-advance + on_enter drive', () => {
     );
   });
 
-  it('drive on: fires the quality-audit on_enter automation for the advanced card (a real audit delegation)', async () => {
+  it('drive on: a finished stage starts no next stage; the orchestrator is woken where the card rests', async () => {
     let { cardId, taskId } = plantRunningCard('wip-drive');
     let runtimeTasks = new Map([[taskId, { id: taskId, status: 'completed', completedAt: 1500 }]]);
 
@@ -993,20 +1113,19 @@ describe('workflow runtime reconcile auto-advance + on_enter drive', () => {
       { boardId: DEFAULT_WORKFLOW_BOARD_ID }, runtimeTasks, { drive: true },
     );
 
-    // The card advanced AND the drive attempted its on_enter audit.
-    assert.ok(result.advanced.some(item => item.cardId === cardId && item.toColumnId === 'quality-audit'));
-    assert.ok(Array.isArray(result.driven), 'drive on reports driven outcomes');
-    let drivenEntry = result.driven.find(item => item.cardId === cardId);
-    assert.ok(drivenEntry, 'the advanced card is driven');
-    assert.equal(drivenEntry.ok, true, 'the on_enter audit orchestration succeeded');
+    assert.equal(service.getCard(cardId).columnId, 'in-progress');
+    assert.equal(result.advanced.some(item => item.cardId === cardId), false);
+    assert.equal(ledger.calls.filter(call => call.server === 'agent-pool').length, 0, 'no audit and no re-run');
 
-    // The drive went through the real admission/delegation path: the agent-pool stub was called and a
-    // slot reserved for the audit. The card is no longer stuck needs_audit with nothing running.
-    assert.ok(ledger.calls.some(call => call.server === 'agent-pool'), 'the audit reached the agent-pool delegate');
-    assert.equal(ledger.slotCount(), 1, 'exactly one audit slot reserved for the advanced card');
+    service.updateWorkflowBoard({ automation: { recovery: 'auto', returnWake: 'auto' } }, { gatedBy: 'board.control' });
+    await service.reconcileWorkflowEscalations({ boardId: DEFAULT_WORKFLOW_BOARD_ID }, { proxyManager: ledger.proxy });
+
     let card = service.getCard(cardId);
-    assert.equal(card.columnId, 'quality-audit');
-    assert.equal(card.lifecycle, 'running', 'the freshly-admitted audit run puts the card back to running');
+    assert.equal(card.columnId, 'in-progress', 'the wake moves no card');
+    assert.equal(card.lifecycle, 'running');
+    assert.equal(ledger.slotCount(), 1, 'exactly one run is admitted');
+    let turn = Object.values(sg.get('workflowRuns')).find(run => run.cardId === cardId && run.status === 'running');
+    assert.equal(turn.roleRouting?.stage, 'orchestrate', 'the admitted run is the orchestrator turn');
   });
 
   it('without drive the card stays out of audit: lifecycle is idle, needs_audit is NOT set, and no audit runs (locks the bug)', async () => {
@@ -1023,7 +1142,7 @@ describe('workflow runtime reconcile auto-advance + on_enter drive', () => {
     assert.equal(ledger.slotCount(), 0, 'the read reconcile never starts an audit run');
   });
 
-  it('execute proof-contract: a `completed` run that produced NO diff is flagged needs_audit on advance', async () => {
+  it('execute proof-contract: a `completed` run that produced NO diff is flagged needs_audit', async () => {
     // A clean repo: the execute run exited cleanly but changed nothing — a no-op masquerading as done.
     let { cardId, taskId } = plantRunningCard('wip-nodiff', { cwd: makeGitRepo('nodiff', { dirtyPaths: [] }) });
     let runtimeTasks = new Map([[taskId, { id: taskId, status: 'completed', completedAt: 1500 }]]);
@@ -1031,19 +1150,19 @@ describe('workflow runtime reconcile auto-advance + on_enter drive', () => {
     await service.reconcileWorkflowRuntimeTasks({ boardId: DEFAULT_WORKFLOW_BOARD_ID }, runtimeTasks);
 
     let card = service.getCard(cardId);
-    assert.equal(card.columnId, 'quality-audit', 'the card still advances to audit (audit is the safety net)');
+    assert.equal(card.columnId, 'in-progress', 'the orchestrator decides what follows');
     assert.equal(card.recoveryFlags.includes('needs_audit'), true,
       'a no-diff completion is surfaced for scrutiny, not presented as finished work');
   });
 
-  it('execute proof-contract: a `completed` run WITH a real diff advances clean (no needs_audit)', async () => {
+  it('execute proof-contract: a `completed` run WITH a real diff is clean (no needs_audit)', async () => {
     let { cardId, taskId } = plantRunningCard('wip-realdiff', { cwd: makeGitRepo('realdiff') });
     let runtimeTasks = new Map([[taskId, { id: taskId, status: 'completed', completedAt: 1500 }]]);
 
     await service.reconcileWorkflowRuntimeTasks({ boardId: DEFAULT_WORKFLOW_BOARD_ID }, runtimeTasks);
 
     let card = service.getCard(cardId);
-    assert.equal(card.columnId, 'quality-audit');
+    assert.equal(card.columnId, 'in-progress');
     assert.equal(card.recoveryFlags.includes('needs_audit'), false,
       'a real, non-trivial diff is not flagged as a no-op');
   });
@@ -1079,7 +1198,10 @@ describe('workflow runtime reconcile auto-advance + on_enter drive', () => {
 
   // Plant a card parked in quality-audit whose audit run has already terminated with `runStatus`,
   // mirroring a card the core reconcile advanced and whose on_enter audit then finished.
-  function plantAuditedCard(id, runStatus = 'completed', { cwd = null, executedBy = [], leaseOwner = null } = {}) {
+  async function plantAuditedCard(
+    id, runStatus = 'completed', { cwd = null, executedBy = [], leaseOwner = null } = {},
+  ) {
+    auditRepo ??= initAuditRepository(path.join(tmpDir, 'audit-repo'));
     let created = service.createOrUpdateCard({
       id,
       title: `Card ${id}`,
@@ -1090,7 +1212,7 @@ describe('workflow runtime reconcile auto-advance + on_enter drive', () => {
       owner: 'orchestrator',
       assignedAgent: 'backend-engineer',
       acceptanceCriteria: ['Done when audited'],
-      cwd,
+      cwd: cwd ?? auditRepo,
       actor: 'test',
     });
     let card = created.card;
@@ -1103,6 +1225,7 @@ describe('workflow runtime reconcile auto-advance + on_enter drive', () => {
       { op: 'set', path: `workflowRuns/run-${id}`, value: {
         schema: 'workflow-run/v1', id: `run-${id}`, boardId: DEFAULT_WORKFLOW_BOARD_ID, cardId: id,
         status: runStatus, taskIds: [`task-${id}`], startedAt: 900, updatedAt: 1500, completedAt: 1500,
+        auditRevision: await auditSnapshot(card),
         ...(leaseOwner ? { leaseOwner } : {}),
       } },
     ], 'test:plant-audited');
@@ -1115,27 +1238,42 @@ describe('workflow runtime reconcile auto-advance + on_enter drive', () => {
     return new Map([[`task-${cardId}`, { id: `task-${cardId}`, status: 'completed', completedAt: 1500, events: [{ text }] }]]);
   }
 
-  it('autonomous tail: a PASS verdict signs the audit floor check and advances to commit-publish', async () => {
-    // Pin publishMode 'manual' so the card halts at commit-publish (the L5 default auto-merges to done).
+  // The tail moves nothing on a PASS: it asks the orchestrator, whose recorded decision closes the card.
+  async function decideClose(cardId) {
+    let held = service.getCard(cardId);
+    assert.equal(held.columnId, 'quality-audit', 'the PASS is delivered while the card stays in audit');
+    assert.ok(held.metadata.commitDecisionPending, 'the orchestrator is asked to decide');
+    let decided = await service.commitCardForCard({
+      cardId,
+      decision: 'no_commit',
+      reason: 'Nothing to commit for this card.',
+    });
+    assert.equal(decided.ok, true, decided.reason);
+    return service.reconcileWorkflowRuntimeTasks({ boardId: DEFAULT_WORKFLOW_BOARD_ID }, new Map(), { drive: true });
+  }
+
+  it('autonomous tail: a PASS verdict closes the card as delivered', async () => {
+    // Pin publishMode 'manual': a PASS closes the card without forcing a commit-publish transition.
     service.updateWorkflowBoard({ mode: 'autonomous', automation: { publishMode: 'manual' } }, { gatedBy: 'board.control' });
-    let cardId = plantAuditedCard('aud-pass');
+    let cardId = await plantAuditedCard('aud-pass');
 
     let result = await service.reconcileWorkflowRuntimeTasks(
-      { boardId: DEFAULT_WORKFLOW_BOARD_ID }, verdictTasks(cardId, 'Audit complete. COMPLETION_PROOF: PASS'), { drive: true },
+      { boardId: DEFAULT_WORKFLOW_BOARD_ID }, verdictTasks(cardId, 'Audit complete.\nCOMPLETION_PROOF: PASS'), { drive: true },
     );
+    result = await decideClose(cardId);
 
     let card = service.getCard(cardId);
-    assert.equal(card.columnId, 'commit-publish', 'a PASS verdict advances the card past quality-audit');
+    assert.equal(card.columnId, 'done', 'a PASS verdict closes the card as delivered');
     let checks = sg.get(`workflowChecks/${cardId}`)?.checks ?? {};
     assert.equal(checkPassed(checks.audit), true, 'the daemon signed the audit floor check on a real verdict');
     assert.equal(checks.audit.signedBy, 'daemon', 'the signature records the daemon as the signer');
-    assert.ok(result.releaseTail.advanced.some(item => item.cardId === cardId && item.toColumnId === 'commit-publish'));
-    assert.equal(result.releaseTail.closed.includes(cardId), false, 'manual publishMode does not auto-close');
+    assert.ok(result.releaseTail.closed.includes(cardId));
+    assert.equal(result.releaseTail.advanced.some(item => item.toColumnId === 'commit-publish'), false, 'no commit-publish transition is forced');
   });
 
   it('autonomous tail: ignores non-audit terminal runs instead of treating them as audit no-verdict', async () => {
     service.updateWorkflowBoard({ mode: 'autonomous', automation: { publishMode: 'manual' } }, { gatedBy: 'board.control' });
-    let cardId = plantAuditedCard('aud-non-audit-run', 'completed', {
+    let cardId = await plantAuditedCard('aud-non-audit-run', 'completed', {
       leaseOwner: 'orchestrator',
       executedBy: ['daemon'],
     });
@@ -1165,39 +1303,15 @@ describe('workflow runtime reconcile auto-advance + on_enter drive', () => {
     assert.equal(card.metadata?.escalation, undefined, 'the release tail must not invent a no-verdict audit escalation');
     assert.equal(card.recoveryFlags.includes('needs_audit'), false, 'no false audit flag is added from a non-audit run');
     assert.equal(result.releaseTail.advanced.some(item => item.cardId === cardId), false, 'non-audit evidence does not advance');
-    assert.equal(result.releaseTail.reworked.some(item => item.cardId === cardId), false, 'non-audit evidence does not rework');
-  });
-
-  it('autonomous scope: a backlog card with acceptance but no owner gets an owner and self-advances', async () => {
-    service.updateWorkflowBoard({ mode: 'autonomous' }, { gatedBy: 'board.control' });
-    let created = service.createOrUpdateCard({
-      title: 'Self-scope me',
-      body: 'Arrived without an owner.',
-      columnId: 'backlog',
-      projectId: 'agent-portal',
-      domain: 'ui',
-      acceptanceCriteria: ['It runs'],
-      files: ['symbiote-ui/widget.js'],
-      actor: 'test',
-    });
-    assert.equal(created.card.owner ?? null, null, 'no owner at intake');
-
-    await service.reconcileWorkflowRuntimeTasks(
-      { boardId: DEFAULT_WORKFLOW_BOARD_ID }, new Map(), { drive: true },
-    );
-
-    let card = service.getCard(created.card.id);
-    assert.notEqual(card.columnId, 'backlog', 'the autonomous scope stage advanced the card out of backlog');
-    assert.ok(card.owner, 'the autonomous scope stage assigned an owner so the execution contract is met');
   });
 
   it('separated-duty: the daemon may NOT self-sign+advance a card it executed without a waiver', async () => {
     service.updateWorkflowBoard({ mode: 'autonomous' }, { gatedBy: 'board.control' });
     // The daemon both ran AND reconciles this card (autonomous mode): 'daemon' is in executedBy.
-    let cardId = plantAuditedCard('aud-selfsign', 'completed', { executedBy: ['daemon'] });
+    let cardId = await plantAuditedCard('aud-selfsign', 'completed', { executedBy: ['daemon'] });
 
     let result = await service.reconcileWorkflowRuntimeTasks(
-      { boardId: DEFAULT_WORKFLOW_BOARD_ID }, verdictTasks(cardId, 'Audit complete. COMPLETION_PROOF: PASS'), { drive: true },
+      { boardId: DEFAULT_WORKFLOW_BOARD_ID }, verdictTasks(cardId, 'Audit complete.\nCOMPLETION_PROOF: PASS'), { drive: true },
     );
 
     let card = service.getCard(cardId);
@@ -1209,47 +1323,54 @@ describe('workflow runtime reconcile auto-advance + on_enter drive', () => {
 
   it('separated-duty: an INDEPENDENT audit sign-off lets the daemon advance the card it executed', async () => {
     service.updateWorkflowBoard({ mode: 'autonomous' }, { gatedBy: 'board.control' });
-    let cardId = plantAuditedCard('aud-indep', 'completed', { executedBy: ['daemon'] });
+    let cardId = await plantAuditedCard('aud-indep', 'completed', { executedBy: ['daemon'] });
     // A reviewer who did NOT execute the card signs the audit floor (the update_item AUDIT path).
     let reviewer = humanPrincipal({ id: 'code-reviewer', label: 'code-reviewer' });
     let signed = service.createOrUpdateCard({ cardId, checks: { audit: 'passed' } }, reviewer);
     assert.equal(signed.ok, true, 'an independent principal can sign the floor');
 
     let result = await service.reconcileWorkflowRuntimeTasks(
-      { boardId: DEFAULT_WORKFLOW_BOARD_ID }, new Map(), { drive: true },
+      { boardId: DEFAULT_WORKFLOW_BOARD_ID },
+      verdictTasks(cardId, 'COMPLETION_PROOF: PASS'), { drive: true },
     );
+    result = await decideClose(cardId);
 
     let card = service.getCard(cardId);
-    assert.equal(card.columnId, 'commit-publish', 'an independent sign-off advances the card');
-    assert.ok(result.releaseTail.advanced.some(i => i.cardId === cardId && i.toColumnId === 'commit-publish'));
+    assert.equal(card.columnId, 'done', 'an independent sign-off advances the card');
+    assert.ok(result.releaseTail.closed.includes(cardId));
   });
 
   it('autonomous tail: a configured reviewer agent PASS run is an independent sign-off (no human needed)', async () => {
     service.updateWorkflowBoard({ mode: 'autonomous' }, { gatedBy: 'board.control' });
     // The daemon executed the card; an independent reviewer agent (code-reviewer is a configured
     // quality-audit agent) ran the audit and reported PASS — separated duty is satisfied without a human.
-    let cardId = plantAuditedCard('aud-reviewer', 'completed', { executedBy: ['daemon'], leaseOwner: 'code-reviewer' });
+    let cardId = await plantAuditedCard('aud-reviewer', 'completed', {
+      executedBy: ['daemon'], leaseOwner: 'code-reviewer',
+    });
 
     let result = await service.reconcileWorkflowRuntimeTasks(
-      { boardId: DEFAULT_WORKFLOW_BOARD_ID }, verdictTasks(cardId, 'Audit complete. COMPLETION_PROOF: PASS'), { drive: true },
+      { boardId: DEFAULT_WORKFLOW_BOARD_ID }, verdictTasks(cardId, 'Audit complete.\nCOMPLETION_PROOF: PASS'), { drive: true },
     );
+    result = await decideClose(cardId);
 
     let card = service.getCard(cardId);
-    assert.equal(card.columnId, 'commit-publish', 'an independent reviewer-agent PASS advances the card autonomously');
+    assert.equal(card.columnId, 'done', 'an independent reviewer-agent PASS advances the card autonomously');
     let audit = sg.get(`workflowChecks/${cardId}`)?.checks?.audit;
     assert.equal(checkPassed(audit), true, 'the floor is signed on the reviewer PASS');
     assert.equal(audit.signedBy, 'code-reviewer', 'the sign is attributed to the independent reviewer, not the daemon');
-    assert.ok(result.releaseTail.advanced.some(i => i.cardId === cardId && i.toColumnId === 'commit-publish'));
+    assert.ok(result.releaseTail.closed.includes(cardId));
   });
 
   it('autonomous tail: a PASS run owned by a non-reviewer agent is NOT an independent sign-off (held)', async () => {
     service.updateWorkflowBoard({ mode: 'autonomous' }, { gatedBy: 'board.control' });
     // The run is owned by an executor agent, not a configured quality-audit reviewer — separated duty
     // is not satisfied, so a daemon-executed card is held for a real independent sign-off.
-    let cardId = plantAuditedCard('aud-nonrev', 'completed', { executedBy: ['daemon'], leaseOwner: 'backend-engineer' });
+    let cardId = await plantAuditedCard('aud-nonrev', 'completed', {
+      executedBy: ['daemon'], leaseOwner: 'backend-engineer',
+    });
 
     await service.reconcileWorkflowRuntimeTasks(
-      { boardId: DEFAULT_WORKFLOW_BOARD_ID }, verdictTasks(cardId, 'Audit complete. COMPLETION_PROOF: PASS'), { drive: true },
+      { boardId: DEFAULT_WORKFLOW_BOARD_ID }, verdictTasks(cardId, 'Audit complete.\nCOMPLETION_PROOF: PASS'), { drive: true },
     );
 
     let card = service.getCard(cardId);
@@ -1262,157 +1383,34 @@ describe('workflow runtime reconcile auto-advance + on_enter drive', () => {
       { mode: 'autonomous', automation: { daemonFloorSignWaiver: { approver: 'local-human', reason: 'small board, accepted risk' } } },
       { gatedBy: 'board.control' },
     );
-    let cardId = plantAuditedCard('aud-waived', 'completed', { executedBy: ['daemon'] });
+    let cardId = await plantAuditedCard('aud-waived', 'completed', { executedBy: ['daemon'] });
 
     let result = await service.reconcileWorkflowRuntimeTasks(
-      { boardId: DEFAULT_WORKFLOW_BOARD_ID }, verdictTasks(cardId, 'Audit complete. COMPLETION_PROOF: PASS'), { drive: true },
+      { boardId: DEFAULT_WORKFLOW_BOARD_ID }, verdictTasks(cardId, 'Audit complete.\nCOMPLETION_PROOF: PASS'), { drive: true },
     );
+    result = await decideClose(cardId);
 
     let card = service.getCard(cardId);
-    assert.equal(card.columnId, 'commit-publish', 'the waiver authorizes the daemon self-sign+advance');
+    assert.equal(card.columnId, 'done', 'the waiver authorizes the daemon self-sign+advance');
     let audit = sg.get(`workflowChecks/${cardId}`)?.checks?.audit;
     assert.equal(checkPassed(audit), true, 'the audit floor is signed under the waiver');
     assert.equal(audit.signedBy, 'daemon', 'the daemon is recorded as the signer');
     assert.equal(audit.waiver.approver, 'local-human', 'the waiver approver is recorded for attribution');
-    assert.ok(result.releaseTail.advanced.some(i => i.cardId === cardId && i.toColumnId === 'commit-publish'));
+    assert.ok(result.releaseTail.closed.includes(cardId));
   });
 
-  it('release gate: a PASS verdict still runs the unit suite — a failing run holds the card, never ships', async () => {
+  it('release gate: a PASS verdict closes the card as delivered', async () => {
     service.updateWorkflowBoard({ mode: 'autonomous' }, { gatedBy: 'board.control' });
-    let cardId = plantAuditedCard('aud-testfail');
-    releaseTestVerdict = { available: true, passed: false, failing: 1, reason: 'unit tests failed (1 failing)' };
+    let cardId = await plantAuditedCard('aud-testpass');
 
     let result = await service.reconcileWorkflowRuntimeTasks(
-      { boardId: DEFAULT_WORKFLOW_BOARD_ID }, verdictTasks(cardId, 'Audit complete. COMPLETION_PROOF: PASS'), { drive: true },
+      { boardId: DEFAULT_WORKFLOW_BOARD_ID }, verdictTasks(cardId, 'Audit complete.\nCOMPLETION_PROOF: PASS'), { drive: true },
     );
+    result = await decideClose(cardId);
 
     let card = service.getCard(cardId);
-    assert.equal(card.columnId, 'quality-audit', 'failing unit tests hold the card despite a self-reported PASS');
-    assert.equal(card.recoveryFlags.includes('needs_audit'), true, 'it is held for rework');
-    assert.equal(card.metadata.escalation?.kind, 'rework', 'the failing release gate is actionable, not a silent hold');
-    assert.match(card.metadata.escalation.lastEscalation.detail, /Release test gate failed/, 'the rework reason names the release gate');
-    assert.equal(result.releaseTail.advanced.some(i => i.cardId === cardId), false, 'broken work never advances to commit');
-    assert.ok(result.releaseTail.reworked.some(i => i.cardId === cardId), 'the release tail reports the rework');
-  });
-
-  it('release gate: a PASS verdict with a green unit suite advances to commit-publish', async () => {
-    service.updateWorkflowBoard({ mode: 'autonomous' }, { gatedBy: 'board.control' });
-    let cardId = plantAuditedCard('aud-testpass');
-    releaseTestVerdict = { available: true, passed: true, passing: 869, reason: 'unit tests passed (869)' };
-
-    let result = await service.reconcileWorkflowRuntimeTasks(
-      { boardId: DEFAULT_WORKFLOW_BOARD_ID }, verdictTasks(cardId, 'Audit complete. COMPLETION_PROOF: PASS'), { drive: true },
-    );
-
-    let card = service.getCard(cardId);
-    assert.equal(card.columnId, 'commit-publish', 'a green suite plus a PASS verdict advances the card');
-    assert.ok(result.releaseTail.advanced.some(i => i.cardId === cardId && i.toColumnId === 'commit-publish'));
-  });
-
-  // AU21: expected-red is a STRUCTURED, SCOPED contract — a typed `metadata.expectedRedTests` allow-list,
-  // every failing test must match it, the red set must be enumerable (no timeouts), and only an
-  // INDEPENDENT auditor may ledger it. Helper plants the declaration + a scoped failing probe.
-  function plantExpectedRed(id, { declared, failingNames, enumerable = true, leaseOwner = 'qa-engineer', executedByAgents = null }) {
-    service.updateWorkflowBoard({ mode: 'autonomous', automation: { publishMode: 'manual' } }, { gatedBy: 'board.control' });
-    let cardId = plantAuditedCard(id, 'completed', {
-      cwd: makeGitRepo(id, { dirtyPaths: ['src/feature.js'] }),
-      executedBy: ['daemon'],
-      leaseOwner,
-    });
-    let card = service.getCard(cardId);
-    sg.commit([{
-      op: 'set',
-      path: `workflowCards/${cardId}`,
-      value: {
-        ...card,
-        metadata: {
-          ...card.metadata,
-          expectedRedTests: declared,
-          ...(executedByAgents ? { executedByAgents } : {}),
-        },
-        version: card.version + 1,
-      },
-    }], 'test:expected-red-contract');
-    releaseTestVerdict = {
-      available: true, passed: false, failing: failingNames.length, passing: 83,
-      failingNames, enumerable, timedOut: !enumerable,
-      reason: `unit tests failed (${failingNames.length} failing)`,
-    };
-    return cardId;
-  }
-
-  it('release gate: a structured expected-red contract advances when EVERY failing test is declared', async () => {
-    let cardId = plantExpectedRed('aud-expected-red', {
-      declared: ['downstream slice'],
-      failingNames: ['downstream slice A regenerates', 'downstream slice B regenerates'],
-    });
-
-    let result = await service.reconcileWorkflowRuntimeTasks(
-      { boardId: DEFAULT_WORKFLOW_BOARD_ID },
-      verdictTasks(cardId, 'Reviewed; the two downstream-slice reds are the declared expected-red set. COMPLETION_PROOF: PASS'),
-      { drive: true },
-    );
-
-    let advanced = service.getCard(cardId);
-    assert.equal(advanced.columnId, 'commit-publish', 'a fully-declared expected-red set lets audit advance');
-    let audit = sg.get(`workflowChecks/${cardId}`)?.checks?.audit;
-    assert.equal(checkPassed(audit), true, 'the audit floor is still signed');
-    assert.equal(audit.signedBy, 'qa-engineer');
-    assert.equal(audit.releaseTests.expectedRed, true);
-    assert.deepEqual(audit.releaseTests.declared, ['downstream slice']);
-    assert.ok(result.releaseTail.advanced.some(i => i.cardId === cardId && i.toColumnId === 'commit-publish'));
-  });
-
-  it('release gate: an UNDECLARED failing test (a real regression riding along) HOLDS, does not advance', async () => {
-    let cardId = plantExpectedRed('aud-unexpected-red', {
-      declared: ['downstream slice'],
-      failingNames: ['downstream slice A regenerates', 'auth login flow'], // second is a real regression
-    });
-
-    await service.reconcileWorkflowRuntimeTasks(
-      { boardId: DEFAULT_WORKFLOW_BOARD_ID },
-      verdictTasks(cardId, 'COMPLETION_PROOF: PASS'),
-      { drive: true },
-    );
-
-    let held = service.getCard(cardId);
-    assert.equal(held.columnId, 'quality-audit', 'a red outside the declared set is not waved through');
-    assert.equal(held.recoveryFlags.includes('needs_audit'), true);
-  });
-
-  it('release gate: an un-enumerable red (timeout) is never accepted as expected-red', async () => {
-    let cardId = plantExpectedRed('aud-timeout-red', {
-      declared: ['downstream slice'],
-      failingNames: [],
-      enumerable: false,
-    });
-
-    await service.reconcileWorkflowRuntimeTasks(
-      { boardId: DEFAULT_WORKFLOW_BOARD_ID },
-      verdictTasks(cardId, 'COMPLETION_PROOF: PASS'),
-      { drive: true },
-    );
-
-    assert.equal(service.getCard(cardId).columnId, 'quality-audit', 'a timed-out suite is un-scopeable and holds');
-  });
-
-  it('release gate: a daemon self-sign cannot ledger expected-red (only an independent auditor may)', async () => {
-    // Same agent slug ran the work AND the audit → auditorIndependent is false (AU01), so there is no
-    // independent ledger authority; the expected-red declaration must NOT wave the red suite through.
-    let cardId = plantExpectedRed('aud-selfsign-red', {
-      declared: ['downstream slice'],
-      failingNames: ['downstream slice A regenerates'],
-      leaseOwner: 'backend-engineer',
-      executedByAgents: ['backend-engineer'],
-    });
-
-    await service.reconcileWorkflowRuntimeTasks(
-      { boardId: DEFAULT_WORKFLOW_BOARD_ID },
-      verdictTasks(cardId, 'COMPLETION_PROOF: PASS'),
-      { drive: true },
-    );
-
-    assert.equal(service.getCard(cardId).columnId, 'quality-audit', 'no independent auditor → expected-red is not honoured');
+    assert.equal(card.columnId, 'done', 'a PASS verdict and the close decision advance the card');
+    assert.ok(result.releaseTail.closed.includes(cardId));
   });
 
   it('AU01: an auditor that also produced the work (overlapping pool) is NOT treated as independent', async () => {
@@ -1420,7 +1418,7 @@ describe('workflow runtime reconcile auto-advance + on_enter drive', () => {
     // work AND ran the audit. The audit run's PASS must NOT be laundered as an "independent reviewer
     // PASS" — that is a self-audit, and it is the only gate before an unsupervised merge.
     service.updateWorkflowBoard({ mode: 'autonomous', automation: { publishMode: 'manual' } }, { gatedBy: 'board.control' });
-    let cardId = plantAuditedCard('aud-selfpool', 'completed', {
+    let cardId = await plantAuditedCard('aud-selfpool', 'completed', {
       cwd: makeGitRepo('selfpool', { dirtyPaths: ['src/feature.js'] }),
       executedBy: ['daemon'],
       leaseOwner: 'qa-engineer',
@@ -1430,11 +1428,10 @@ describe('workflow runtime reconcile auto-advance + on_enter drive', () => {
       op: 'set', path: `workflowCards/${cardId}`,
       value: { ...card, metadata: { ...card.metadata, executedByAgents: ['qa-engineer'] }, version: card.version + 1 },
     }], 'test:overlap-pool');
-    releaseTestVerdict = { available: true, passed: true, passing: 900, reason: 'unit tests passed (900)' };
 
     await service.reconcileWorkflowRuntimeTasks(
       { boardId: DEFAULT_WORKFLOW_BOARD_ID },
-      verdictTasks(cardId, 'Reviewed, all good. COMPLETION_PROOF: PASS'),
+      verdictTasks(cardId, 'Reviewed, all good.\nCOMPLETION_PROOF: PASS'),
       { drive: true },
     );
 
@@ -1445,7 +1442,7 @@ describe('workflow runtime reconcile auto-advance + on_enter drive', () => {
     // Contrast: the executor agent (backend-engineer) differs from the auditor (qa-engineer), so the
     // reviewer PASS is a genuine independent sign-off and the card advances as before.
     service.updateWorkflowBoard({ mode: 'autonomous', automation: { publishMode: 'manual' } }, { gatedBy: 'board.control' });
-    let cardId = plantAuditedCard('aud-disjoint', 'completed', {
+    let cardId = await plantAuditedCard('aud-disjoint', 'completed', {
       cwd: makeGitRepo('disjoint', { dirtyPaths: ['src/feature.js'] }),
       executedBy: ['daemon'],
       leaseOwner: 'qa-engineer',
@@ -1455,41 +1452,43 @@ describe('workflow runtime reconcile auto-advance + on_enter drive', () => {
       op: 'set', path: `workflowCards/${cardId}`,
       value: { ...card, metadata: { ...card.metadata, executedByAgents: ['backend-engineer'] }, version: card.version + 1 },
     }], 'test:disjoint-pool');
-    releaseTestVerdict = { available: true, passed: true, passing: 900, reason: 'unit tests passed (900)' };
 
     await service.reconcileWorkflowRuntimeTasks(
       { boardId: DEFAULT_WORKFLOW_BOARD_ID },
-      verdictTasks(cardId, 'Reviewed, all good. COMPLETION_PROOF: PASS'),
+      verdictTasks(cardId, 'Reviewed, all good.\nCOMPLETION_PROOF: PASS'),
       { drive: true },
     );
+    await decideClose(cardId);
 
-    assert.equal(service.getCard(cardId).columnId, 'commit-publish', 'an independent reviewer PASS advances the card');
+    assert.equal(service.getCard(cardId).columnId, 'done', 'an independent reviewer PASS advances the card');
   });
 
   it('release gate: a docs-only changeset skips the unit suite (nothing to verify) and advances', async () => {
     // Intent is the Stage-1 audit gate skip; pin publishMode 'manual' so the card halts at commit-publish
     // (the L5 default would otherwise auto-merge it straight to done).
     service.updateWorkflowBoard({ mode: 'autonomous', automation: { publishMode: 'manual' } }, { gatedBy: 'board.control' });
-    let cardId = plantAuditedCard('aud-docsonly', 'completed', { cwd: makeGitRepo('docsonly', { dirtyPaths: ['docs/note.md'] }) });
+    let cardId = await plantAuditedCard('aud-docsonly', 'completed', {
+      cwd: makeGitRepo('docsonly', { dirtyPaths: ['docs/note.md'] }),
+    });
     // A failing stub WOULD hold a code change — but a docs-only changeset must skip the gate entirely,
     // so the load-sensitive suite can never falsely hold a change it could not verify anyway.
-    releaseTestVerdict = { available: true, passed: false, failing: 1, reason: 'unit tests failed (1 failing)' };
 
     let result = await service.reconcileWorkflowRuntimeTasks(
-      { boardId: DEFAULT_WORKFLOW_BOARD_ID }, verdictTasks(cardId, 'Audit complete. COMPLETION_PROOF: PASS'), { drive: true },
+      { boardId: DEFAULT_WORKFLOW_BOARD_ID }, verdictTasks(cardId, 'Audit complete.\nCOMPLETION_PROOF: PASS'), { drive: true },
     );
+    result = await decideClose(cardId);
 
     let card = service.getCard(cardId);
-    assert.equal(card.columnId, 'commit-publish', 'a docs-only change is not gated on the unit suite');
+    assert.equal(card.columnId, 'done', 'a docs-only change is not gated on the unit suite');
     assert.equal(card.recoveryFlags.includes('needs_audit'), false, 'not held for rework');
-    assert.ok(result.releaseTail.advanced.some(i => i.cardId === cardId && i.toColumnId === 'commit-publish'));
+    assert.ok(result.releaseTail.closed.includes(cardId));
   });
 
   it('proof-contract: a completed audit run with NO verdict is held as needs_audit, never auto-passed', async () => {
     service.updateWorkflowBoard(
       { mode: 'autonomous', automation: { publishMode: 'after_audit' } }, { gatedBy: 'board.control' },
     );
-    let cardId = plantAuditedCard('aud-noverdict');
+    let cardId = await plantAuditedCard('aud-noverdict');
 
     // Empty runtimeTasks → the run completed cleanly but emitted no PASS/FAIL verdict.
     let result = await service.reconcileWorkflowRuntimeTasks(
@@ -1505,7 +1504,7 @@ describe('workflow runtime reconcile auto-advance + on_enter drive', () => {
 
   it('return loop: a verdict-less audit raises a rework escalation so the orchestrator re-routes it', async () => {
     service.updateWorkflowBoard({ mode: 'autonomous' }, { gatedBy: 'board.control' });
-    let cardId = plantAuditedCard('aud-return');
+    let cardId = await plantAuditedCard('aud-return');
 
     await service.reconcileWorkflowRuntimeTasks({ boardId: DEFAULT_WORKFLOW_BOARD_ID }, new Map(), { drive: true });
 
@@ -1518,7 +1517,7 @@ describe('workflow runtime reconcile auto-advance + on_enter drive', () => {
 
   it('return loop: a card ALREADY flagged needs_audit (no escalation) is still rescued back to the orchestrator', async () => {
     service.updateWorkflowBoard({ mode: 'autonomous' }, { gatedBy: 'board.control' });
-    let cardId = plantAuditedCard('aud-prewedged');
+    let cardId = await plantAuditedCard('aud-prewedged');
     // Simulate a card wedged before this code shipped: needs_audit set, no verdict, no escalation.
     let seeded = service.getCard(cardId);
     sg.commit([{ op: 'set', path: `workflowCards/${cardId}`, value: { ...seeded, recoveryFlags: ['needs_audit'] } }], 'test:prewedge');
@@ -1529,9 +1528,9 @@ describe('workflow runtime reconcile auto-advance + on_enter drive', () => {
     assert.equal(card.metadata.escalation?.kind, 'rework', 'a pre-flagged needs_audit card still gets a rework escalation raised');
   });
 
-  it('return-loop backstop: past the rework limit a verdict-less audit still returns to the orchestrator (the board never fabricates a human ask)', async () => {
+  it('return-loop: below the return cap a verdict-less audit returns to the orchestrator with its count (no business rework limit)', async () => {
     service.updateWorkflowBoard({ mode: 'autonomous' }, { gatedBy: 'board.control' });
-    let cardId = plantAuditedCard('aud-backstop');
+    let cardId = await plantAuditedCard('aud-backstop');
     let seeded = service.getCard(cardId);
     sg.commit([{ op: 'set', path: `workflowCards/${cardId}`, value: { ...seeded, metadata: { ...seeded.metadata, reworkCycles: 3 } } }], 'test:seed-rework');
 
@@ -1541,7 +1540,9 @@ describe('workflow runtime reconcile auto-advance + on_enter drive', () => {
     assert.equal(card.metadata.escalation.kind, 'rework', 'past the limit it still returns to the orchestrator as rework — asking a human is the orchestrator\'s decision, not the board\'s');
     assert.notEqual(card.columnId, 'needs-decision', 'the board never parks it for a human itself');
     assert.deepEqual(card.metadata.escalation.lastEscalation.options, [], 'no board-fabricated retry/reject options');
-    assert.match(card.metadata.escalation.lastEscalation.detail, /exhausted/i, 'the detail directs the orchestrator to terminate (reject or ask a human)');
+    assert.doesNotMatch(card.metadata.escalation.lastEscalation.detail, /exhausted|used up/i, 'no hardcoded rework limit');
+    assert.match(card.metadata.escalation.lastEscalation.detail, /4 of 8 returns before automatic retries stop/, 'the detail names the count against the cap');
+    assert.equal(card.metadata.reworkCycles, 4);
   });
 
   it('reject decision: a run that ends WORKFLOW_RESULT: rejected retires the card to the reject terminal', async () => {
@@ -1598,44 +1599,42 @@ describe('workflow runtime reconcile auto-advance + on_enter drive', () => {
 
   it('convergence: a daemon-executed card with an independently-signed PASS audit advances out of quality-audit', async () => {
     service.updateWorkflowBoard({ mode: 'autonomous' }, { gatedBy: 'board.control' });
-    let cardId = plantAuditedCard('aud-signed', 'completed', { executedBy: ['daemon'] });
+    let cardId = await plantAuditedCard('aud-signed', 'completed', { executedBy: ['daemon'] });
     // An independent reviewer (NOT the executor) signs the audit floor PASS via the update_item AUDIT path.
     let reviewer = humanPrincipal({ id: 'code-reviewer', label: 'code-reviewer' });
     let signed = service.createOrUpdateCard({ cardId, checks: { audit: 'passed' } }, reviewer);
     assert.equal(signed.ok !== false, true, 'the independent reviewer can sign the audit floor');
-    await service.reconcileWorkflowRuntimeTasks({ boardId: DEFAULT_WORKFLOW_BOARD_ID }, new Map(), { drive: true });
+    await service.reconcileWorkflowRuntimeTasks(
+      { boardId: DEFAULT_WORKFLOW_BOARD_ID },
+      verdictTasks(cardId, 'COMPLETION_PROOF: PASS'), { drive: true },
+    );
+    await decideClose(cardId);
     let card = service.getCard(cardId);
     assert.notEqual(card.columnId, 'quality-audit',
       `a daemon-executed card with an independently-signed PASS audit must advance out of quality-audit; stuck in ${card.columnId}`);
   });
 
-  it('autonomous tail + publishMode after_audit: walks a verdict-passed card all the way to done', async () => {
+  it('autonomous tail + publishMode after_audit: a verdict-passed card closes as delivered, skipping commit-publish', async () => {
     service.updateWorkflowBoard(
       { mode: 'autonomous', automation: { publishMode: 'after_audit' } }, { gatedBy: 'board.control' },
     );
-    // A real working tree with a non-empty, junk-free diff so the release-tail probe (not a daemon
-    // rubber-stamp) signs the clean-diff/hygiene floor.
-    let cardId = plantAuditedCard('aud-close', 'completed', { cwd: makeGitRepo('close') });
+    let repo = makeGitRepo('close', { dirtyPaths: ['src/feature.js'] });
+    let cardId = await plantAuditedCard('aud-close', 'completed', { cwd: repo });
 
     let result = await service.reconcileWorkflowRuntimeTasks(
       { boardId: DEFAULT_WORKFLOW_BOARD_ID }, verdictTasks(cardId, 'WORKFLOW_RESULT: pass'), { drive: true },
     );
+    result = await decideClose(cardId);
 
     let card = service.getCard(cardId);
-    assert.equal(card.columnId, 'done', 'after_audit publishMode closes the card autonomously');
+    assert.equal(card.columnId, 'done', 'a passed audit closes the card as delivered');
     let checks = sg.get(`workflowChecks/${cardId}`)?.checks ?? {};
     assert.equal(checkPassed(checks.audit), true, 'audit floor check signed');
-    assert.equal(checkPassed(checks.cleanDiff), true, 'clean-diff floor check signed');
-    assert.equal(checkPassed(checks.hygiene), true, 'hygiene floor check signed');
-    // The clean-diff/hygiene pass is backed by a real probe, not a bare daemon signature.
-    assert.equal(checks.cleanDiff.signedBy, 'daemon-probe', 'clean-diff signed off a real probe');
-    assert.equal(checks.hygiene.signedBy, 'daemon-probe', 'hygiene signed off a real probe');
-    assert.ok(checks.cleanDiff.evidence.changedFiles >= 1, 'probe evidence records the real changeset');
     assert.ok(result.releaseTail.closed.includes(cardId), 'the card is reported closed');
-    // A runtime transition event captures each leg of the autonomous walk.
+    assert.equal(fs.existsSync(path.join(repo, 'src/feature.js')), true, 'the uncommitted change is left in place');
     let events = service.listEvents({ cardId });
-    assert.ok(events.some(e => e.toColumnId === 'commit-publish'), 'quality-audit → commit-publish recorded');
-    assert.ok(events.some(e => e.toColumnId === 'done'), 'commit-publish → done recorded');
+    assert.equal(events.some(e => e.toColumnId === 'commit-publish'), false, 'no commit-publish transition is recorded');
+    assert.ok(events.some(e => e.toColumnId === 'done'), 'the close is recorded');
   });
 
   it('an audited card with an empty working tree closes on its verified result, without commit or publication', async () => {
@@ -1643,11 +1642,14 @@ describe('workflow runtime reconcile auto-advance + on_enter drive', () => {
       { mode: 'autonomous', automation: { publishMode: 'after_audit' } }, { gatedBy: 'board.control' },
     );
     // A clean repo (no uncommitted diff): a result-only task has nothing to commit or publish.
-    let cardId = plantAuditedCard('aud-empty', 'completed', { cwd: makeGitRepo('empty', { dirtyPaths: [] }) });
+    let cardId = await plantAuditedCard('aud-empty', 'completed', {
+      cwd: makeGitRepo('empty', { dirtyPaths: [] }),
+    });
 
     let result = await service.reconcileWorkflowRuntimeTasks(
       { boardId: DEFAULT_WORKFLOW_BOARD_ID }, verdictTasks(cardId, 'WORKFLOW_RESULT: pass'), { drive: true },
     );
+    result = await decideClose(cardId);
 
     let card = service.getCard(cardId);
     assert.equal(card.columnId, 'done', 'the passed audit closes the card; there is nothing to publish');
@@ -1656,31 +1658,31 @@ describe('workflow runtime reconcile auto-advance + on_enter drive', () => {
     assert.equal(result.releaseTail.closed.includes(cardId), true);
   });
 
-  it('proof-contract: a hygiene offender in the worktree at publish HOLDS the card, never auto-closes', async () => {
+  it('proof-contract: a hygiene offender in the worktree does not block delivery; no hygiene pass is fabricated', async () => {
     service.updateWorkflowBoard(
       { mode: 'autonomous', automation: { publishMode: 'after_audit' } }, { gatedBy: 'board.control' },
     );
-    // A real diff that includes a scratch/secret-bearing path the hygiene probe must reject.
-    let cardId = plantAuditedCard('aud-junk', 'completed', {
+    let cardId = await plantAuditedCard('aud-junk', 'completed', {
       cwd: makeGitRepo('junk', { dirtyPaths: ['src/feature.js', '.env.local'] }),
     });
 
     let result = await service.reconcileWorkflowRuntimeTasks(
       { boardId: DEFAULT_WORKFLOW_BOARD_ID }, verdictTasks(cardId, 'WORKFLOW_RESULT: pass'), { drive: true },
     );
+    result = await decideClose(cardId);
 
     let card = service.getCard(cardId);
-    assert.equal(card.columnId, 'commit-publish', 'a hygiene offender blocks the auto-close');
-    assert.equal(card.recoveryFlags.includes('needs_audit'), true, 'held for re-audit on a hygiene violation');
+    assert.equal(card.columnId, 'done', 'the audited card closes; the commit gate is the one that refuses offenders');
+    assert.equal(card.recoveryFlags.includes('needs_audit'), false);
     assert.equal(checkPassed(sg.get(`workflowChecks/${cardId}`)?.checks?.hygiene), false, 'no hygiene pass fabricated');
-    assert.equal(result.releaseTail.closed.includes(cardId), false);
+    assert.ok(result.releaseTail.closed.includes(cardId));
   });
 
   it('autonomous tail: a failed audit run is NOT auto-passed — it is left in quality-audit for recovery', async () => {
     service.updateWorkflowBoard(
       { mode: 'autonomous', automation: { publishMode: 'after_audit' } }, { gatedBy: 'board.control' },
     );
-    let cardId = plantAuditedCard('aud-fail', 'error');
+    let cardId = await plantAuditedCard('aud-fail', 'error');
 
     await service.reconcileWorkflowRuntimeTasks({ boardId: DEFAULT_WORKFLOW_BOARD_ID }, new Map(), { drive: true });
 
@@ -1693,7 +1695,7 @@ describe('workflow runtime reconcile auto-advance + on_enter drive', () => {
   it('armed mode: the autonomous tail stays off — a finished audit card waits for a human', async () => {
     // The default board is now L5 full-auto; this test pins armed to exercise the non-autonomous tail.
     service.updateWorkflowBoard({ mode: 'armed' }, { gatedBy: 'board.control' });
-    let cardId = plantAuditedCard('aud-armed');
+    let cardId = await plantAuditedCard('aud-armed');
 
     let result = await service.reconcileWorkflowRuntimeTasks(
       { boardId: DEFAULT_WORKFLOW_BOARD_ID }, new Map(), { drive: true },
@@ -1702,7 +1704,7 @@ describe('workflow runtime reconcile auto-advance + on_enter drive', () => {
     let card = service.getCard(cardId);
     assert.equal(card.columnId, 'quality-audit', 'armed mode keeps the independent human/agent sign-off');
     assert.equal(result.releaseTail, null, 'no release tail runs outside autonomous mode');
-    assert.equal(result.backlog, null, 'no backlog self-start runs outside autonomous mode');
+    assert.equal(result.intake, null, 'no intake wake runs outside autonomous mode');
   });
 
   // Plant a card parked in backlog with or without an execution contract, without firing creation-time
@@ -1719,47 +1721,32 @@ describe('workflow runtime reconcile auto-advance + on_enter drive', () => {
     return id;
   }
 
-  it('autonomous backlog: a scoped card auto-promotes to the orchestrate column (then orchestration fires)', async () => {
+  it('autonomous intake: wakes the orchestrator once on a backlog card, with or without a contract, and moves nothing', async () => {
     service.updateWorkflowBoard({ mode: 'autonomous' }, { gatedBy: 'board.control' });
-    let cardId = plantBacklogCard('bl-scoped', { contract: true });
+    let ids = [plantBacklogCard('bl-scoped', { contract: true }), plantBacklogCard('bl-raw', { contract: false })];
+    let drive = () => service.reconcileWorkflowRuntimeTasks({ boardId: DEFAULT_WORKFLOW_BOARD_ID }, new Map(), { drive: true });
 
-    let result = await service.reconcileWorkflowRuntimeTasks(
-      { boardId: DEFAULT_WORKFLOW_BOARD_ID }, new Map(), { drive: true },
-    );
+    let first = await drive();
+    let second = await drive();
 
-    assert.ok(result.backlog.promoted.some(p => p.cardId === cardId && p.toColumnId === 'ready'),
-      'a scoped backlog card is promoted to the orchestrate column');
-    assert.notEqual(service.getCard(cardId).columnId, 'backlog', 'the card has left the backlog');
+    assert.deepEqual(first.intake.woken.toSorted(), ids.toSorted());
+    assert.deepEqual(second.intake.woken, [], 'one wake per stay in the column');
+    for (let id of ids) assert.equal(service.getCard(id).columnId, 'backlog', 'the board moves no intake card');
+    assert.equal(service.getCard('bl-raw').owner ?? null, null, 'the board names no owner');
   });
 
-  it('autonomous backlog: a raw card with no contract is surfaced for one-shot scope, not promoted', async () => {
-    service.updateWorkflowBoard({ mode: 'autonomous' }, { gatedBy: 'board.control' });
-    let cardId = plantBacklogCard('bl-raw', { contract: false });
-
-    let result = await service.reconcileWorkflowRuntimeTasks(
-      { boardId: DEFAULT_WORKFLOW_BOARD_ID }, new Map(), { drive: true },
-    );
-
-    assert.ok(result.backlog.scopeNeeded.includes(cardId), 'a raw backlog card is surfaced for scope');
-    assert.equal(result.backlog.promoted.some(p => p.cardId === cardId), false, 'a card with no contract is not promoted');
-  });
-
-  it('autonomous inbox: a raw idea is auto-promoted from the classify column into backlog for scoping', async () => {
+  it('autonomous intake: an idea stays in its column and the orchestrator is asked to split it', async () => {
     service.updateWorkflowBoard({ mode: 'autonomous' }, { gatedBy: 'board.control' });
     service.createOrUpdateCard({
       id: 'idea-1', title: 'Raw idea', body: 'Something to maybe do.', columnId: 'ideas',
       projectId: 'agent-portal', actor: 'test',
     });
-    assert.equal(service.getCard('idea-1').columnId, 'ideas', 'the idea starts in the inbox');
 
-    await service.reconcileWorkflowRuntimeTasks(
-      { boardId: DEFAULT_WORKFLOW_BOARD_ID }, new Map(), { drive: true },
-    );
+    await service.reconcileWorkflowRuntimeTasks({ boardId: DEFAULT_WORKFLOW_BOARD_ID }, new Map(), { drive: true });
 
-    // The inbox driver promotes ideas → backlog; the backlog driver then keeps it in backlog for the
-    // one-shot scope (a raw idea has no execution contract yet). The board now runs idea → done with no
-    // human step at all.
-    assert.equal(service.getCard('idea-1').columnId, 'backlog', 'the idea is auto-promoted to backlog for scoping');
+    let card = service.getCard('idea-1');
+    assert.equal(card.columnId, 'ideas');
+    assert.match(card.metadata.orchestratorTurn.outcome, /into "backlog" as child cards \(`decompose`/);
   });
 
   it('inbox promotion is autonomous-only: armed mode keeps the classify column a human inbox', async () => {
@@ -1779,12 +1766,14 @@ describe('workflow runtime reconcile auto-advance + on_enter drive', () => {
     // No mode/automation override — the default board IS L5 (autonomous + after_audit + every autoAdvance).
     assert.equal(service.ensureBoard().mode, 'autonomous');
     assert.equal(service.ensureBoard().automation.autonomyLevel, 5);
-    let cardId = plantAuditedCard('aud-l5', 'completed', { cwd: makeGitRepo('l5', { dirtyPaths: ['src/x.js'] }) });
-    releaseTestVerdict = { available: true, passed: true };
+    let cardId = await plantAuditedCard('aud-l5', 'completed', {
+      cwd: makeGitRepo('l5', { dirtyPaths: ['src/x.js'] }),
+    });
 
     await service.reconcileWorkflowRuntimeTasks(
-      { boardId: DEFAULT_WORKFLOW_BOARD_ID }, verdictTasks(cardId, 'Audit complete. COMPLETION_PROOF: PASS'), { drive: true },
+      { boardId: DEFAULT_WORKFLOW_BOARD_ID }, verdictTasks(cardId, 'Audit complete.\nCOMPLETION_PROOF: PASS'), { drive: true },
     );
+    await decideClose(cardId);
 
     assert.equal(service.getCard(cardId).columnId, 'done', 'L5 auto-advances + auto-merges the card to done');
   });
@@ -1793,11 +1782,12 @@ describe('workflow runtime reconcile auto-advance + on_enter drive', () => {
     service.updateWorkflowColumn(
       { columnId: 'quality-audit', patch: { automation: { autoAdvance: false } }, actor: 'test', reason: 'gate audit' },
     );
-    let cardId = plantAuditedCard('aud-gated', 'completed', { cwd: makeGitRepo('gated', { dirtyPaths: ['src/y.js'] }) });
-    releaseTestVerdict = { available: true, passed: true };
+    let cardId = await plantAuditedCard('aud-gated', 'completed', {
+      cwd: makeGitRepo('gated', { dirtyPaths: ['src/y.js'] }),
+    });
 
     let result = await service.reconcileWorkflowRuntimeTasks(
-      { boardId: DEFAULT_WORKFLOW_BOARD_ID }, verdictTasks(cardId, 'Audit complete. COMPLETION_PROOF: PASS'), { drive: true },
+      { boardId: DEFAULT_WORKFLOW_BOARD_ID }, verdictTasks(cardId, 'Audit complete.\nCOMPLETION_PROOF: PASS'), { drive: true },
     );
 
     let card = service.getCard(cardId);
@@ -1809,28 +1799,28 @@ describe('workflow runtime reconcile auto-advance + on_enter drive', () => {
 
   it('per-column autoAdvance gate: a true quality-audit column advances the card (control)', async () => {
     assert.equal(service.ensureBoard().columns.find(c => c.id === 'quality-audit').automation.autoAdvance, true);
-    let cardId = plantAuditedCard('aud-ungated', 'completed', { cwd: makeGitRepo('ungated', { dirtyPaths: ['src/z.js'] }) });
-    releaseTestVerdict = { available: true, passed: true };
+    let cardId = await plantAuditedCard('aud-ungated', 'completed', {
+      cwd: makeGitRepo('ungated', { dirtyPaths: ['src/z.js'] }),
+    });
 
     let result = await service.reconcileWorkflowRuntimeTasks(
-      { boardId: DEFAULT_WORKFLOW_BOARD_ID }, verdictTasks(cardId, 'Audit complete. COMPLETION_PROOF: PASS'), { drive: true },
+      { boardId: DEFAULT_WORKFLOW_BOARD_ID }, verdictTasks(cardId, 'Audit complete.\nCOMPLETION_PROOF: PASS'), { drive: true },
     );
+    result = await decideClose(cardId);
 
     assert.notEqual(service.getCard(cardId).columnId, 'quality-audit', 'autoAdvance:true advances past audit');
     assert.ok(result.releaseTail.advanced.some(i => i.cardId === cardId) || result.releaseTail.closed.includes(cardId));
   });
 
-  it('per-column autoAdvance gate: a false commit-publish column halts the merge under after_audit (Stage 2)', async () => {
-    service.updateWorkflowColumn(
-      { columnId: 'commit-publish', patch: { automation: { autoAdvance: false } }, actor: 'test', reason: 'gate publish' },
-    );
-    // Plant the card already in commit-publish with its floor signed, so only Stage 2 (the merge) is left.
-    let cardId = plantAuditedCard('pub-gated', 'completed', { cwd: makeGitRepo('pubgated', { dirtyPaths: ['src/p.js'] }) });
+  it('a card resting in commit-publish is held under a named hold wait, never merged, closed or escalated by the tail', async () => {
+    let cardId = await plantAuditedCard('pub-held', 'completed', {
+      cwd: makeGitRepo('pubheld', { dirtyPaths: ['src/p.js'] }),
+    });
     sg.commit([
       { op: 'set', path: `workflowCards/${cardId}`, value: { ...service.getCard(cardId), columnId: 'commit-publish' } },
       { op: 'set', path: `workflowChecks/${cardId}`, value: {
         schema: 'workflow-checks/v1', cardId,
-        checks: { audit: 'passed', cleanDiff: 'passed', hygiene: 'passed' }, updatedAt: 1500, updatedBy: 'test',
+        checks: { audit: 'passed' }, updatedAt: 1500, updatedBy: 'test',
       } },
     ], 'test:plant-publish');
 
@@ -1839,9 +1829,9 @@ describe('workflow runtime reconcile auto-advance + on_enter drive', () => {
     );
 
     let card = service.getCard(cardId);
-    assert.equal(card.columnId, 'commit-publish', 'autoAdvance:false keeps the card in commit-publish for a human merge');
-    assert.equal(card.metadata?.awaitingHuman?.stage, 'commit-publish');
-    assert.equal(result.releaseTail.closed.includes(cardId), false, 'the board does not auto-merge it');
+    assert.equal(card.columnId, 'commit-publish', 'the tail does not move a publish-held card');
+    assert.equal(result.releaseTail.closed.includes(cardId), false, 'the tail never merges or closes it');
+    assert.equal(card.metadata.escalation, undefined, 'a named hold is not an escalation');
   });
 
   it('per-column autoAdvance gate: a false ready column does not auto-start on-enter orchestration', async () => {

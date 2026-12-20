@@ -1,10 +1,12 @@
 import { afterEach, beforeEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
 import { StateGraph } from '../../src/node/state-graph.js';
+import { createCloudTeamMemory } from '../../src/node/team-memory/cloud-team-memory.js';
 import { extractResourceGroupDiagnostics, parseResourceGroupDiagnostics, prepareDelegateTaskCall } from '../../src/node/proxy/chat-delegate-routing.js';
 
 describe('chat delegate routing', () => {
@@ -197,6 +199,8 @@ describe('chat delegate routing', () => {
       prompt: 'Continue same route',
     }, { stateGraph: sg, source: 'test' });
     assert.equal(inherited.args.session_id, 'claude-session');
+    assert.match(inherited.args.fallback_prompt, /earlier messages of this chat are not available/);
+    assert.ok(inherited.args.fallback_prompt.endsWith(inherited.args.prompt));
 
     let switched = await prepareDelegateTaskCall(proxyManager, 'delegate_task', {
       chat_id: chat.id,
@@ -204,11 +208,38 @@ describe('chat delegate routing', () => {
       resource_group: 'orchestration-readonly',
     }, { stateGraph: sg, source: 'test' });
     assert.equal(switched.args.session_id, undefined);
+    assert.equal(switched.args.fallback_prompt, undefined);
     assert.equal(switched.args.resource_group, 'orchestration-readonly');
     assert.equal(switched.delegationPolicy.accessMode, null);
     assert.equal(switched.delegationPolicy.accessModeSource, 'agent_pool_resource_group');
     assert.equal(switched.delegationPolicy.readOnly, true);
     assert.equal(switched.delegationPolicy.routingOverride, true);
+  });
+
+  it('keeps the chat session when the caller repeats the chat route, and drops it for another model', async () => {
+    let chat = sg.createChat({
+      name: 'Card',
+      agent: 'orchestrator',
+      provider: 'claude',
+      model: 'claude-sonnet-5-5',
+    }, 'test');
+    sg.updateChatSession(chat.id, 'card-session');
+
+    let same = await prepareDelegateTaskCall(proxyManager, 'delegate_task', {
+      chat_id: chat.id,
+      prompt: 'Next stage on the same route',
+      provider: 'claude',
+      model: 'claude-sonnet-5-5',
+    }, { stateGraph: sg, source: 'test' });
+    assert.equal(same.args.session_id, 'card-session');
+
+    let other = await prepareDelegateTaskCall(proxyManager, 'delegate_task', {
+      chat_id: chat.id,
+      prompt: 'Escalated stage',
+      provider: 'claude',
+      model: 'claude-haiku-5-5',
+    }, { stateGraph: sg, source: 'test' });
+    assert.equal(other.args.session_id, undefined);
   });
 
   it('treats resource_group none as an explicit group clear', async () => {
@@ -235,8 +266,28 @@ describe('chat delegate routing', () => {
     assert.equal(prepared.args.session_id, undefined);
   });
 
-  it('adds compact project graph focus context from files hints', async () => {
+  it('adds Project Graph findings of the checkout at its revision from files hints, without the hub or a model', async () => {
     let projectPath = path.join(tmpDir, 'project');
+    fs.mkdirSync(path.join(projectPath, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(projectPath, 'src/demo.js'), [
+      'export class DemoRoute {',
+      '  handleFocus() {',
+      '    return renderRoute(this);',
+      '  }',
+      '}',
+      '',
+      'export function renderRoute(route) {',
+      '  return String(route);',
+      '}',
+      '',
+    ].join('\n'));
+    let git = (...args) => execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', ...args], {
+      cwd: projectPath,
+      encoding: 'utf8',
+    }).trim();
+    git('init', '-q');
+    git('add', '.');
+    git('commit', '-q', '-m', 'base');
     let project = sg.addProject({ path: projectPath, name: 'Project' });
     let chat = sg.createChat({
       name: 'Main',
@@ -244,67 +295,9 @@ describe('chat delegate routing', () => {
       agent: 'backend-engineer',
     }, 'test');
     let calls = [];
-    proxyManager.requestFromChild = async (server, method, payload) => {
-      calls.push({ server, method, payload });
-      if (payload.name === 'get_skeleton') {
-        return {
-          content: [{
-            type: 'text',
-            text: JSON.stringify({
-              L: {
-                DR: 'DemoRoute',
-                HF: 'handleFocus',
-                OR: 'OtherRoute',
-              },
-              n: {
-                DR: { f: 'src/demo.js', l: 12, m: ['HF'] },
-                OR: { f: 'src/other.js', l: 8, m: [] },
-              },
-              X: {
-                'src/demo.js': ['HF'],
-              },
-              I: {
-                'src/demo.js': [{ s: 'node:path' }, { s: './service.js' }],
-              },
-              W: {
-                DR: {
-                  tag: 'demo-route',
-                  file: 'src/demo.js',
-                  template: 'src/demo.tpl.js',
-                  style: 'src/demo.css.js',
-                  children: ['child-card'],
-                  events: ['click'],
-                  dispatches: ['route-ready'],
-                  subscriptions: ['route/items'],
-                  bindings: ['onclick:onRouteClick'],
-                  tokens: ['--sn-sys-on-surface'],
-                },
-              },
-            }),
-          }],
-        };
-      }
-      if (payload.name === 'navigate' && payload.arguments.action === 'deps') {
-        return {
-          content: [{
-            type: 'text',
-            text: JSON.stringify({
-              symbol: payload.arguments.symbol,
-              imports: ['node:path'],
-              usedBy: ['App'],
-              calls: ['Svc.handle'],
-              files: ['src/demo.tpl.js', 'src/demo.css.js'],
-              elements: ['CC'],
-              web: {
-                tag: 'demo-route',
-                template: 'src/demo.tpl.js',
-                style: 'src/demo.css.js',
-              },
-            }),
-          }],
-        };
-      }
-      throw new Error(`Unexpected project graph call: ${payload.name}`);
+    proxyManager.requestFromChild = async (...args) => {
+      calls.push(args);
+      return {};
     };
 
     let prepared = await prepareDelegateTaskCall(proxyManager, 'delegate_task', {
@@ -313,38 +306,17 @@ describe('chat delegate routing', () => {
       files: [path.join(projectPath, 'src/demo.js')],
     }, { stateGraph: sg, source: 'test' });
 
+    assert.equal(calls.length, 0);
     assert.equal(prepared.args.agent_slug, 'orchestrator');
     assert.deepEqual(prepared.args.files, [path.join(projectPath, 'src/demo.js')]);
     assert.deepEqual(prepared.args.focus_graph.files, ['src/demo.js']);
-    assert.deepEqual(prepared.args.focus_graph.imports, [{
-      file: 'src/demo.js',
-      sources: ['node:path', './service.js'],
-    }]);
-    assert.deepEqual(prepared.args.focus_graph.symbols.map(symbol => symbol.id), ['DR', 'HF']);
-    assert.deepEqual(prepared.args.focus_graph.web, [{
-      symbol: 'DR',
-      name: 'DemoRoute',
-      tag: 'demo-route',
-      file: 'src/demo.js',
-      template: 'src/demo.tpl.js',
-      style: 'src/demo.css.js',
-      children: ['child-card'],
-      events: ['click'],
-      dispatches: ['route-ready'],
-      subscriptions: ['route/items'],
-      bindings: ['onclick:onRouteClick'],
-      tokens: ['--sn-sys-on-surface'],
-    }]);
-    assert.deepEqual(prepared.args.focus_graph.dependencies.map(dep => dep.symbol), ['DR', 'HF']);
-    assert.deepEqual(prepared.args.focus_graph.dependencies[0].files, ['src/demo.tpl.js', 'src/demo.css.js']);
-    assert.deepEqual(prepared.args.focus_graph.dependencies[0].elements, ['CC']);
-    assert.deepEqual(prepared.args.focus_graph.dependencies[0].web, {
-      tag: 'demo-route',
-      template: 'src/demo.tpl.js',
-      style: 'src/demo.css.js',
-    });
-    assert.equal(calls[0].payload.name, 'get_skeleton');
-    assert.equal(calls.filter(call => call.payload.name === 'navigate').length, 2);
+    assert.ok(prepared.args.focus_graph.symbols.some(symbol => symbol.name === 'DemoRoute'));
+    assert.ok(prepared.args.focus_graph.symbols.some(symbol => symbol.name === 'renderRoute'));
+    assert.equal(prepared.technicalContext.revision.sha, git('rev-parse', 'HEAD'));
+    assert.equal(prepared.args.focus_graph.revision, prepared.technicalContext.revision.key);
+    assert.match(prepared.args.prompt, /Technical context \(Project Graph, model-free\) at revision/);
+    assert.match(prepared.args.prompt, /consumers of renderRoute: 1/);
+    assert.equal(fs.existsSync(path.join(projectPath, 'src/.project-graph-cache.json')), false);
   });
 
   it('does not load project graph focus context when context mode is off', async () => {
@@ -373,14 +345,27 @@ describe('chat delegate routing', () => {
       name: 'Main',
       agent: 'orchestrator',
     }, 'test');
-    let resolved = [];
+    let documents = {
+      'entry-point-document-0001': [
+        '[agents/orchestrator.md](https://docs.google.com/document/d/agent-orchestrator-00001/edit)',
+        '[skills/agents/agent-orchestration.md](https://docs.google.com/document/d/skill-orchestration-0001/edit)',
+      ].join('\n'),
+      'agent-orchestrator-00001': '---\nname: orchestrator\nrole: executor\n---\nYou are the orchestrator.',
+      'skill-orchestration-0001': 'Delegate through the Portal.',
+    };
+    let teamMemory = createCloudTeamMemory({
+      entryPoint: 'entry-point-document-0001',
+      readDocument: async (id) => {
+        if (!(id in documents)) throw new Error(`no document ${id}`);
+        return documents[id];
+      },
+      readRevision: async () => '1',
+    });
     let options = {
       stateGraph: sg,
       source: 'test',
-      teamMemoryAgentPrompt: async (slug) => {
-        resolved.push(slug);
-        return `Prompt of ${slug}`;
-      },
+      teamMemory,
+      workspace: null,
     };
 
     let prepared = await prepareDelegateTaskCall(proxyManager, 'delegate_task', {
@@ -388,7 +373,15 @@ describe('chat delegate routing', () => {
       prompt: 'Plan the work',
     }, options);
     assert.equal(prepared.args.agent_slug, 'orchestrator');
-    assert.equal(prepared.args.system_prompt, 'Prompt of orchestrator');
+    assert.equal(prepared.args.system_prompt, 'You are the orchestrator.');
+    assert.match(prepared.args.run_context, /^\[RUN CONTEXT [0-9a-f]{12}\]/);
+
+    let staged = await prepareDelegateTaskCall(proxyManager, 'delegate_task', {
+      chat_id: chat.id,
+      prompt: 'Plan the work',
+      stage_skills: ['agent-orchestration'],
+    }, options);
+    assert.match(staged.args.system_prompt, /^Delegate through the Portal\./, 'the stage skills reach the role resolution');
 
     let explicit = await prepareDelegateTaskCall(proxyManager, 'delegate_task', {
       chat_id: chat.id,
@@ -396,28 +389,25 @@ describe('chat delegate routing', () => {
       system_prompt: 'Given by the caller',
     }, options);
     assert.equal(explicit.args.system_prompt, 'Given by the caller');
-    assert.deepEqual(resolved, [
-      'orchestrator',
-    ]);
 
     let local = await prepareDelegateTaskCall(proxyManager, 'delegate_task', {
       chat_id: chat.id,
       prompt: 'Plan the work',
     }, {
       ...options,
-      teamMemoryAgentPrompt: async () => null,
+      teamMemory: null,
     });
     assert.equal(local.args.system_prompt, undefined);
+    assert.equal(local.preparation.source, 'local');
 
-    await assert.rejects(prepareDelegateTaskCall(proxyManager, 'delegate_task', {
-      chat_id: chat.id,
-      prompt: 'Plan the work',
-    }, {
-      ...options,
-      teamMemoryAgentPrompt: async (slug) => {
-        throw new Error(`Agent '${slug}' could not be resolved from Team Memory in Google Workspace.`);
-      },
-    }), /could not be resolved from Team Memory/);
+    let missing = await prepareDelegateTaskCall(proxyManager, 'delegate_task', {
+      parent_chat_id: chat.id,
+      prompt: 'Write it',
+      agent_slug: 'writer',
+    }, options);
+    assert.equal(missing.args.route.refused, true, 'a role Team Memory cannot resolve parks the run instead of failing it');
+    assert.equal(missing.args.route.kind, 'context');
+    assert.match(missing.args.route.message, /Team Memory has no document for agents\/writer\.md/);
   });
 });
 

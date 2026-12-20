@@ -1,0 +1,173 @@
+// Start a Portal backend from a release directory, wait for its health gate, and stop a backend by its recorded
+// process identity (PID, start time and name: a reused PID is never signalled). Used by the one-shot
+// activator for the candidate and for a rollback to the previous release.
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import http from 'node:http';
+import path from 'node:path';
+
+import { identityState, readProcessIdentity, readProcessTable } from '../../../packages/agent-pool-mcp/src/operations/process-identity.js';
+
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+/**
+ * @param {object} options
+ * @param {string} options.releaseDir
+ * @param {string} options.projectRoot
+ * @param {number} options.port
+ * @param {number} options.generation the generation the backend must claim
+ * @param {string|null} options.activationId
+ * @param {string} options.logFile
+ * @param {NodeJS.ProcessEnv} [options.env]
+ * @returns {{pid: number, identity: {pid: number, startedAt: number, name: string}|null}}
+ */
+export function startRelease({ releaseDir, projectRoot, port, generation, activationId, logFile, env = process.env }) {
+  let entry = path.join(releaseDir, 'src', 'node', 'server', 'backend.js');
+  if (!fs.existsSync(entry)) throw new Error(`The release ${releaseDir} has no backend entry.`);
+  fs.mkdirSync(path.dirname(logFile), {
+    recursive: true,
+  });
+  let log = fs.openSync(logFile, 'a');
+  let child = spawn(process.execPath, [
+    entry,
+    projectRoot,
+  ], {
+    cwd: releaseDir,
+    detached: true,
+    stdio: [
+      'ignore',
+      log,
+      log,
+    ],
+    env: {
+      ...env,
+      PORTAL_BACKEND: '1',
+      AGENT_PORTAL_PORT: String(port),
+      PORTAL_RUNTIME_GENERATION: String(generation),
+      ...(activationId ? { PORTAL_RUNTIME_ACTIVATION: activationId } : {}),
+    },
+  });
+  child.unref();
+  fs.closeSync(log);
+  return {
+    pid: child.pid,
+    identity: readProcessIdentity(child.pid),
+  };
+}
+
+/**
+ * @param {number} port
+ * @param {string} urlPath
+ * @param {number} timeoutMs
+ * @returns {Promise<any>}
+ */
+export function getJson(port, urlPath, timeoutMs = 2000) {
+  return new Promise((resolve, reject) => {
+    let request = http.get({
+      host: '127.0.0.1',
+      port,
+      path: urlPath,
+      timeout: timeoutMs,
+    }, response => {
+      let chunks = [];
+      response.on('data', chunk => chunks.push(chunk));
+      response.on('end', () => {
+        try {
+          resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+        } catch (error) {
+          reject(error);
+        }
+      });
+    });
+    request.on('timeout', () => request.destroy(new Error('timeout')));
+    request.on('error', reject);
+  });
+}
+
+/**
+ * Wait until the backend on `port` reports the expected generation and commit with every health check passed.
+ * @param {object} options
+ * @param {number} options.port
+ * @param {{generation: number, commit: string|null}} options.expect
+ * @param {number} options.timeoutMs
+ * @param {number} [options.intervalMs]
+ * @param {() => boolean} [options.alive] stop early when the started process has exited
+ * @returns {Promise<{ok: boolean, elapsedMs: number, reason: string|null, report: object|null}>}
+ */
+export async function healthGate({ port, expect, timeoutMs, intervalMs = 250, alive = () => true }) {
+  let started = Date.now();
+  let report = null;
+  let reason = 'no answer';
+  while (Date.now() - started < timeoutMs) {
+    if (!alive()) {
+      reason = 'process exited';
+      break;
+    }
+    try {
+      report = await getJson(port, '/api/runtime/continuity');
+      let identity = report?.identity ?? {};
+      if (identity.generation !== expect.generation) reason = `generation ${identity.generation} instead of ${expect.generation}`;
+      else if (expect.commit && identity.commit !== expect.commit) reason = `commit ${identity.commit} instead of ${expect.commit}`;
+      else if (!report.health?.ok) reason = `failed checks: ${(report.health?.checks ?? []).filter(check => check.state === 'failed').map(check => check.name).join(', ')}`;
+      else {
+        return {
+          ok: true,
+          elapsedMs: Date.now() - started,
+          reason: null,
+          report,
+        };
+      }
+    } catch (error) {
+      reason = error.message;
+    }
+    await sleep(intervalMs);
+  }
+  return {
+    ok: false,
+    elapsedMs: Date.now() - started,
+    reason,
+    report,
+  };
+}
+
+/**
+ * @param {{pid: number, startedAt: number, name: string}|null} identity
+ * @returns {'alive'|'gone'|'reused'|'unknown'}
+ */
+export function processState(identity) {
+  if (!identity) return 'unknown';
+  try {
+    return identityState(identity, readProcessTable());
+  } catch {
+    return 'unknown';
+  }
+}
+
+/**
+ * Stop the process with this identity: SIGTERM, then SIGKILL after the grace time. A PID that now belongs to
+ * another process is left alone.
+ * @param {{pid: number, startedAt: number, name: string}|null} identity
+ * @param {{graceMs?: number}} [options]
+ * @returns {Promise<'stopped'|'gone'|'reused'|'unknown'|'survived'>}
+ */
+export async function stopProcess(identity, { graceMs = 5000 } = {}) {
+  let state = processState(identity);
+  if (state !== 'alive') return state;
+  try {
+    process.kill(identity.pid, 'SIGTERM');
+  } catch {
+    return 'gone';
+  }
+  let deadline = Date.now() + graceMs;
+  while (Date.now() < deadline) {
+    await sleep(100);
+    if (processState(identity) !== 'alive') return 'stopped';
+  }
+  try {
+    process.kill(identity.pid, 'SIGKILL');
+  } catch {
+    return 'stopped';
+  }
+  await sleep(200);
+  return processState(identity) === 'alive' ? 'survived' : 'stopped';
+}

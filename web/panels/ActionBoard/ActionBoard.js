@@ -1,8 +1,11 @@
 import { Symbiote } from "@symbiotejs/symbiote";
 import { state, events } from "../../dashboard-state.js";
-import { sharedUiStyles as cssShared } from "symbiote-ui/ui";
+import { sharedUiStyles as cssShared } from "symbiote-ui/ui/helpers";
+import "symbiote-ui/ui/display";
+import "symbiote-ui/ui/layout";
 import { toToolEventFeedItems } from "../../common/tool-event-feed-adapter.js";
 import { tPortal } from "../../common/localization.js";
+import { createHiddenRefresh } from '../../common/hidden-refresh.js';
 import template from "./ActionBoard.tpl.js";
 import cssLocal from "./ActionBoard.css.js";
 
@@ -31,21 +34,33 @@ export class ActionBoard extends Symbiote {
     statusText: tPortal('text.loadingOperationalSummary'),
   };
   
+  // Events that arrive while the workspace is hidden are rendered once when it is shown.
+  _hiddenRefresh = createHiddenRefresh(() => this._renderEvents());
+
+  suspendLayout(context) {
+    this._hiddenRefresh.suspend(context);
+  }
+
+  resumeLayout(context) {
+    this._hiddenRefresh.resume(context);
+  }
+
   initCallback() {
     this._onGlobalToolEvent = () => {
-      this._renderEvents();
+      if (!this._hiddenRefresh.postpone()) this._renderEvents();
     };
     events.addEventListener("global-tool-event", this._onGlobalToolEvent);
     this._renderEvents();
     this._loadFlywheelStats();
   }
 
-  disconnectedCallback() {
-    super.disconnectedCallback?.();
+  // A layout move disconnects and reconnects the panel without a new initCallback, so teardown waits for destroy.
+  destroyCallback() {
     events.removeEventListener("global-tool-event", this._onGlobalToolEvent);
   }
 
   _renderEvents() {
+    this._hiddenRefresh.done();
     let rawEvents = [...state.events].reverse();
     let feedItems = toToolEventFeedItems(rawEvents);
     this.ref.eventFeed?.set$?.({ emptyText: EMPTY_ACTIVITY_TEXT });

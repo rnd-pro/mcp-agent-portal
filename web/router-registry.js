@@ -13,8 +13,9 @@ import {
   getLayout,
   hasSection,
   withGlobalPanel,
-} from 'symbiote-ui/ui';
+} from 'symbiote-ui/layout';
 import { tPortal } from './common/localization.js';
+import './panels/MonitoringDashboard/monitoring-locales.js';
 
 export {
   registerSection,
@@ -26,6 +27,39 @@ export {
   hasSection,
   withChat,
 };
+
+/** Sections of this group are global tools: they open on Home and every tab lists them in the pinned Global group. */
+export const GLOBAL_SECTION_GROUP = 'global';
+
+/**
+ * The sidebar of a workspace: its own tools (Home = all projects) and the global tools pinned below them.
+ * @param {string|null} projectId null for Home
+ * @returns {{ tabSections: Array<Record<string, any>>, globalSections: Array<Record<string, any>> }}
+ */
+export function getSidebarSections(projectId) {
+  return {
+    tabSections: getSectionsForScope(projectId || null).filter((section) => section.group !== GLOBAL_SECTION_GROUP),
+    globalSections: getSections({ group: GLOBAL_SECTION_GROUP }),
+  };
+}
+
+/**
+ * @param {string} sectionId
+ * @returns {boolean}
+ */
+export function isGlobalSection(sectionId) {
+  return getSections({ group: GLOBAL_SECTION_GROUP }).some((section) => section.id === sectionId);
+}
+
+/**
+ * Whether a section can show in a workspace: Home sections on Home, project sections in a project tab.
+ * @param {string} sectionId
+ * @param {string|null} projectId null for Home
+ * @returns {boolean}
+ */
+export function sectionBelongsToWorkspace(sectionId, projectId) {
+  return getSectionsForScope(projectId || null).some((section) => section.id === sectionId);
+}
 
 // ── Panel Type Definitions ──────────────────────────────────────
 // Each panel type maps an ID to a web component tag.
@@ -50,6 +84,8 @@ export const panelTypes = {
   'health':       { title: tPortal('text.health'),        icon: 'analytics',     component: 'pg-health-panel' },
   'monitor':      { title: tPortal('text.liveMonitor'),   icon: 'monitor_heart', component: 'pg-ops-panel' },
   'runtime-control': { title: tPortal('text.runtime'),    icon: 'memory',        component: 'pg-runtime-control' },
+  'monitoring-dashboard': { title: tPortal('monitor.title'), icon: 'dashboard', component: 'pg-monitoring-dashboard' },
+  'live-orchestration': { title: tPortal('monitor.graph'), icon: 'account_tree', component: 'pg-live-orchestration' },
   'settings':     { title: tPortal('text.settings'),      icon: 'settings',      component: 'pg-settings-panel' },
   'project-list': { title: tPortal('text.workspaces'),    icon: 'dashboard',     component: 'pg-project-list' },
   'action-board': { title: tPortal('text.actionBoard'),   icon: 'monitor_heart', component: 'pg-action-board' },
@@ -71,6 +107,13 @@ export const panelTypes = {
   'skill-meta':   { title: tPortal('text.metadata'),      icon: 'tune',          component: 'pg-skill-metadata' },
   'peer-review':  { title: tPortal('text.peerReview'),    icon: 'forum',         component: 'pg-peer-review' },
   'workflow-exp': { title: tPortal('text.workflows'),     icon: 'account_tree',  component: 'pg-workflow-explorer' },
+  'portal-console': {
+    title: tPortal('console.title'),
+    icon: 'terminal',
+    headerClose: true,
+    component: 'portal-console-panel',
+    behavior: { importance: 40, minBlockSize: 160, collapse: 'manual', mobileDock: 'end', swipeControl: 'rail' },
+  },
 };
 
 /**
@@ -199,31 +242,46 @@ function withChat(layoutFn, isExpanded = false, options = {}) {
 
 registerSection('dashboard', {
   icon: 'forum', label: tPortal('text.chats'), order: 10, scope: 'home',
-  layout: () => panel('agent-chat', 'chat')
+  layout: () => split('horizontal',
+    panel('agent-chat', 'chat'),
+    panel('agent-process-graph', 'agentProcessGraph', { collapsed: true }),
+    0.72,
+    'chatDock'
+  )
+});
+
+registerSection('monitoring-dashboard', {
+  icon: 'dashboard', label: tPortal('monitor.title'), order: 18, scope: 'home', group: GLOBAL_SECTION_GROUP,
+  layout: () => panel('monitoring-dashboard', 'primary')
+});
+
+registerSection('live-orchestration', {
+  icon: 'account_tree', label: tPortal('monitor.graph'), order: 19, scope: 'home', group: GLOBAL_SECTION_GROUP,
+  layout: () => panel('live-orchestration', 'primary')
 });
 
 registerSection('action-board', {
-  icon: 'monitor_heart', label: tPortal('text.actionBoard'), order: 20, scope: 'home',
+  icon: 'monitor_heart', label: tPortal('text.actionBoard'), order: 20, scope: 'home', group: GLOBAL_SECTION_GROUP,
   layout: withChat(() => panel('action-board', 'board'), false, { ratio: 0.78 })
 });
 
 registerSection('marketplace', {
-  icon: 'storefront', label: tPortal('text.marketplace'), order: 25, scope: 'home', visible: false,
+  icon: 'storefront', label: tPortal('text.marketplace'), order: 25, scope: 'home', group: GLOBAL_SECTION_GROUP, visible: false,
   layout: withChat(() => panel('marketplace', 'board'), false)
 });
 
 registerSection('topology', {
-  icon: 'hub', label: tPortal('text.topology'), order: 27, scope: 'home',
+  icon: 'hub', label: tPortal('text.topology'), order: 27, scope: 'home', group: GLOBAL_SECTION_GROUP,
   layout: withChat(() => panel('topology-panel', 'primary'), false)
 });
 
 registerSection('tool-explorer', {
-  icon: 'build', label: tPortal('text.toolExplorer'), order: 28, scope: 'home',
+  icon: 'build', label: tPortal('text.toolExplorer'), order: 28, scope: 'home', group: GLOBAL_SECTION_GROUP,
   layout: withChat(() => panel('tool-explorer', 'primary'), false)
 });
 
 registerSection('orchestration', {
-  icon: 'memory', label: tPortal('text.activeTasks'), order: 29, scope: 'home',
+  icon: 'memory', label: tPortal('text.activeTasks'), order: 29, scope: 'both',
   layout: withChat(() => panel('active-tasks', 'board'), false)
 });
 
@@ -242,17 +300,17 @@ registerSection('workflow-board', {
 });
 
 registerSection('workflows', {
-  icon: 'account_tree', label: tPortal('text.workflows'), order: 29.1, scope: 'home',
+  icon: 'account_tree', label: tPortal('text.workflows'), order: 29.1, scope: 'home', group: GLOBAL_SECTION_GROUP,
   layout: withChat(() => panel('workflow-exp', 'primary'), false)
 });
 
 registerSection('pipelines', {
-  icon: 'schema', label: tPortal('text.pipelines'), order: 29.2, scope: 'home',
+  icon: 'schema', label: tPortal('text.pipelines'), order: 29.2, scope: 'home', group: GLOBAL_SECTION_GROUP,
   layout: withChat(() => panel('pipeline-mgr', 'primary'), false)
 });
 
 registerSection('resource-groups', {
-  icon: 'view_kanban', label: tPortal('text.resourceGroups'), order: 29.5, scope: 'home',
+  icon: 'view_kanban', label: tPortal('text.resourceGroups'), order: 29.5, scope: 'home', group: GLOBAL_SECTION_GROUP,
   layout: withChat(() => panel('group-mgr', 'board'), false)
 });
 
@@ -271,7 +329,7 @@ registerSection('skills', {
 });
 
 registerSection('peer-review', {
-  icon: 'forum', label: tPortal('text.peerReview'), order: 31, scope: 'home',
+  icon: 'forum', label: tPortal('text.peerReview'), order: 31, scope: 'home', group: GLOBAL_SECTION_GROUP,
   layout: withChat(() => panel('peer-review', 'primary'), false)
 });
 
@@ -289,7 +347,7 @@ registerSection('explorer', {
 });
 
 registerSection('changes', {
-  icon: 'difference', label: tPortal('text.changes'), order: 35, scope: 'project',
+  icon: 'difference', label: tPortal('text.changes'), order: 35, scope: 'both',
   layout: withChat(() => panel('git-changes', 'primary'), false)
 });
 
@@ -327,12 +385,12 @@ registerSection('monitor', {
 });
 
 registerSection('runtime', {
-  icon: 'memory', label: tPortal('text.runtime'), order: 75, scope: 'both',
+  icon: 'memory', label: tPortal('text.runtime'), order: 75, scope: 'home', group: GLOBAL_SECTION_GROUP,
   layout: withChat(() => panel('runtime-control', 'primary'), false)
 });
 
 registerSection('settings', {
-  icon: 'settings', label: tPortal('text.settings'), order: 100, scope: 'both',
+  icon: 'settings', label: tPortal('text.settings'), order: 100, scope: 'home', group: GLOBAL_SECTION_GROUP,
   layout: withChat(() => panel('settings', 'secondary'), false)
 });
 

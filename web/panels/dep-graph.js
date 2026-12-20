@@ -17,23 +17,23 @@ import {
   normalizeProjectGraphMetadata,
   prepareGraphBuild,
 } from 'symbiote-ui/graph';
+import { Frame, NodeEditor } from 'symbiote-ui/core';
 import {
-  Frame,
   addGraphDirectoryFrames as addDirectoryFrames,
   buildFlatPathHash,
   computeAutoLayout,
   computeTreeLayout,
   computeInitialGraphPositions,
+  findSingleRootGroup,
+  followLayoutFocus,
   createForceLayoutPayload,
   getFileSelectionNodeId,
   getFlatFocusRestoreKey,
   getGraphHashNavigationState,
   getDrillableFiles,
   getGraphCacheKey,
-  getGraphUrlParams,
   getOrBuildGraph,
   getNextGraphPathStyle as getNextPathStyle,
-  parseGraphHash,
   renderClusterPanel,
   renderGraphPathStyleButton as renderPathStyleButton,
   renderGraphStats,
@@ -41,36 +41,71 @@ import {
   resolveFlatHashChange,
   resolveGraphNodeClick,
   resolveInitialGraphViewMode as resolveInitialViewMode,
-  resolveToolbarAction,
-  selectGraphLabelMode as selectLabelMode,
   setGraphLayerVisible,
   shouldClearFocusOnSelection,
   shouldFitForceLayoutInitialTick,
   shouldRestoreFlatFocus,
   SubgraphRouter,
   PinExpansion,
-  toggleGraphLayerButtonState as toggleLayerButtonState,
   ForceLayout,
-  updateHashParam,
-} from 'symbiote-ui/ui';
+} from 'symbiote-ui/canvas';
+import { buildHash, getGraphUrlParams, parseGraphHash, updateHashParam } from 'symbiote-ui/layout';
+import 'symbiote-ui/ui/canvas';
+import 'symbiote-ui/ui/control';
+import 'symbiote-ui/ui/display';
 import { findConnectionPath, resolveSymbolFile } from 'symbiote-ui/graph';
-import { api, state, events, emit, getActiveRouteProjectId, resolveProjectPath, skeletonMatchesProject } from '../app.js';
-import { emit as dashEmit, events as dashEvents, state as dashState } from '../dashboard-state.js';
+import { api, state, events, emit, getActiveRouteProjectId, skeletonMatchesProject } from '../explorer-context.js';
+import { emit as dashEmit, events as dashEvents } from '../dashboard-state.js';
 import { persistUiValue, readUiValue } from '../common/ui-state.js';
+import { panelShowsProject } from '../common/workspace-scope.js';
+import { tPortal } from '../common/localization.js';
+import { loadProjectGraphMetadata, projectGraphMetadataUrl } from '../common/graph-metadata.js';
 
 import PCB_CSS from './dep-graph.css.js';
 import DEP_GRAPH_TEMPLATE from './dep-graph-template.js';
+import { getGraphInfoText, getGraphStatLabels } from './dep-graph-text.js';
+import { GraphViewportMemory } from './dep-graph-viewport.js';
+import { createGraphMenuActions, parseGraphMenuAction } from './dep-graph-menu.js';
+import { GraphLoadState } from './dep-graph-load.js';
+import { runToolbarAction } from './dep-graph-toolbar.js';
+
+/**
+ * @typedef {HTMLElement & {
+ *   setProgress(pct: number, phase: string, sub?: string): void,
+ *   hide(onComplete?: () => void): void,
+ *   show(): void,
+ * }} LoadingOverlayHost
+ */
+
+// Automatic structured fits stop at a zoom where node labels, scaled by label-min-px, still fit
+// their nodes: a graph larger than the panel opens at its top-left and stays pannable. FIT shows everything.
+const READABLE_STRUCTURED_FIT = {
+  minZoom: 0.5,
+  align: 'start',
+  refitOnResize: true,
+};
+const FULL_FIT = {
+  refitOnResize: true,
+};
+// A focused node is shown with its nearest dependencies.
+const NEIGHBORHOOD_FOCUS = {
+  limit: 6,
+  padding: 48,
+  minZoom: 0.5,
+  maxZoom: 1.2,
+};
+
 export class DepGraph extends Symbiote {
   init$ = {};
 
 
-  /** @type {import('symbiote-ui/ui').NodeEditor|null} */
+  /** @type {import('symbiote-ui/core').NodeEditor|null} */
   _editor = null;
   /** @type {boolean} Tracks whether a node was dragged (suppresses click-to-focus) */
   _wasDragged = false;
   /** @type {Map<string, string>} */
   _fileMap = new Map();
-  /** @type {HTMLElement|null} */
+  /** @type {import('../../types/symbiote-ui-elements').NodeCanvas|null} */
   _canvas = null;
   /** @type {object|null} Skeleton data for resolving pin names */
   _skeleton = null;
@@ -80,6 +115,7 @@ export class DepGraph extends Symbiote {
   _pinExpansion = null;
   /** @type {boolean} Guard against duplicate graph builds */
   _graphBuilt = false;
+  _graphMasked = false;
   _projectGraphMetadata = normalizeProjectGraphMetadata();
   _pendingClusterId = null;
   _clusterLegendOpen = false;
@@ -91,45 +127,85 @@ export class DepGraph extends Symbiote {
    * @param {string} [sub] - optional subtitle
    */
   _setProgress(pct, phase, sub = '') {
-    this.querySelector('sn-loading-overlay')?.setProgress(pct, phase, sub);
+    this._loadingOverlay()?.setProgress(pct, phase, sub);
   }
 
   /** Hide the PCB preloader overlay */
   _hideLoader() {
-    this.querySelector('sn-loading-overlay')?.hide(() => this._replayPendingFollowFocus());
+    this._loadingOverlay()?.hide(() => this._replayPendingFollowFocus());
   }
 
   /** Show (or re-show) the PCB preloader overlay */
   _showLoader() {
-    this.querySelector('sn-loading-overlay')?.show();
+    this._loadingOverlay()?.show();
+  }
+
+  _loadingOverlay() {
+    return /** @type {LoadingOverlayHost | null} */ (this.querySelector('sn-loading-overlay'));
   }
 
   initCallback() {
+    // The same panel serves the Graph and Follow sections; graph path and focus live under the hosting route.
+    this._routePrefix = this._resolveRoutePrefix();
+
     // Build DOM
     this.replaceChildren(document.createRange().createContextualFragment(DEP_GRAPH_TEMPLATE));
+    this._load = new GraphLoadState(this, this.querySelector('.pcb-load-state'), {
+      app: {
+        api,
+        state,
+        emit,
+        getActiveRouteProjectId,
+        skeletonMatchesProject,
+      },
+      hasGraph: (projectId) => this._graphBuilt && this._graphProjectId === projectId,
+    });
 
-    this._canvas = this.querySelector('node-canvas');
-    this._pgCanvasGraph = this.querySelector('canvas-graph');
+    this._canvas = /** @type {import('../../types/symbiote-ui-elements').NodeCanvas} */ (this.querySelector('node-canvas'));
+    this._pgCanvasGraph = /** @type {import('../../types/symbiote-ui-elements').CanvasGraph} */ (this.querySelector('canvas-graph'));
+    this._pgCanvasGraph.$ = {
+      infoText: getGraphInfoText(),
+    };
+
+    this._viewportMemory = new GraphViewportMemory(() => this._getGraphViewportStorageKey());
+    this._canvas.addEventListener('manualviewport', () => {
+      this._viewportRestorePending = false;
+      this._viewportMemory.save({
+        zoom: this._canvas.$.zoom,
+        panX: this._canvas.$.panX,
+        panY: this._canvas.$.panY,
+      });
+    });
 
     // Toolbar handlers
     this.querySelector('[data-action="fit"]').addEventListener('click', () => {
       if (this._viewMode === 'flat') {
-        this._pgCanvasGraph?.resetView();
+        this._pgCanvasGraph?.fitView(FULL_FIT);
       } else {
-        this._canvas?.fitView();
+        this._viewportRestorePending = false;
+        this._viewportMemory.forget();
+        this._canvas?.fitView(FULL_FIT);
       }
     });
+    for (const eventName of ['subgraph-enter', 'subgraph-exit']) {
+      this._canvas.addEventListener(eventName, () => requestAnimationFrame(() => this._renderGraphStats()));
+    }
+    if (this._routePrefix === 'follow') {
+      // Follow shows the selected file in the code panel next to the graph.
+      this._canvas?.setInspector(false);
+    }
     
-    this._pgCanvasGraph.addEventListener('path-changed', (e) => {
+    this._pgCanvasGraph.addEventListener('path-changed', /** @param {CustomEvent} e */ (e) => {
+      if (this._graphMasked || this._load.projectId() !== getActiveRouteProjectId()) return;
       if (!this._isEmbeddedGraphMode() && this._viewMode === 'flat' && this._initialViewRestored) {
         const path = e.detail.path;
         if (path.startsWith('cluster:')) return;
-        const { params } = parseGraphHash();
-        history.replaceState(null, '', buildFlatPathHash(path, params));
+        const { params } = parseGraphHash(window.location.hash, this._routePrefix);
+        history.replaceState(null, '', buildFlatPathHash(path, params, this._routePrefix));
       }
     });
     
-    this._pgCanvasGraph.addEventListener('file-selected', (e) => {
+    this._pgCanvasGraph.addEventListener('file-selected', /** @param {CustomEvent} e */ (e) => {
       const path = e.detail.path;
       // Update URL with focus= so it's bookmarkable
       this._updateHashParam('focus', path);
@@ -137,7 +213,7 @@ export class DepGraph extends Symbiote {
       dashEmit('graph-context-selected', { type: 'file', path, source: 'dep-graph' });
     });
 
-    this._pgCanvasGraph.addEventListener('group-selected', (e) => {
+    this._pgCanvasGraph.addEventListener('group-selected', /** @param {CustomEvent} e */ (e) => {
       const path = e.detail.path;
       if (path.startsWith('cluster:')) {
         this._emitClusterContext(path.slice('cluster:'.length));
@@ -152,14 +228,14 @@ export class DepGraph extends Symbiote {
 
     // Deselect in flat mode: clear focus= when clicking empty space
     this._pgCanvasGraph.addEventListener('node-deselected', () => {
-      if (!this._initialViewRestored) return;
+      if (this._graphMasked || !this._initialViewRestored) return;
       if (window.location.hash.includes('focus=')) {
         this._updateHashParam('focus', null);
       }
     });
 
-    this._pgCanvasGraph.addEventListener('layout-snapshot', (e) => {
-      if (this._viewMode !== 'flat') return;
+    this._pgCanvasGraph.addEventListener('layout-snapshot', /** @param {CustomEvent} e */ (e) => {
+      if (this._graphMasked || this._viewMode !== 'flat') return;
       this._persistGraphLayoutSnapshot(e.detail);
     });
     
@@ -167,40 +243,27 @@ export class DepGraph extends Symbiote {
     // In continuous mode, layout-done can take seconds. Positions are usable after ~10 ticks.
     this._flatTickCount = 0;
     this._pgCanvasGraph.addEventListener('layout-tick', () => {
-      if (this._viewMode !== 'flat' || this._initialViewRestored) return;
+      if (this._graphMasked || this._viewMode !== 'flat' || this._initialViewRestored) return;
       this._flatTickCount++;
       if (this._flatTickCount >= 10) {
         this._initialViewRestored = true;
         this._restoreFlatFocus();
+        this._followFlatLayout();
       }
     });
     // Fallback: also listen for layout-done in case continuous mode is disabled
     this._pgCanvasGraph.addEventListener('layout-done', () => {
-      if (this._viewMode === 'flat' && !this._initialViewRestored) {
+      if (!this._graphMasked && this._viewMode === 'flat' && !this._initialViewRestored) {
         this._initialViewRestored = true;
         this._restoreFlatFocus();
       }
     });
 
-    // Label Mode controls
-    const labelBtns = this.querySelectorAll('.label-mode-btn');
-    labelBtns.forEach(btn => {
-      btn.addEventListener('click', () => {
-        selectLabelMode(labelBtns, btn, this._canvas);
-      });
-    });
-
-    // Phase 3: Layer toggle controls
-    this.querySelectorAll('.graph-explorer-layer-btn').forEach(btn => {
-      btn.addEventListener('click', () => {
-        const layer = btn.getAttribute('data-layer');
-        this._toggleLayer(layer, toggleLayerButtonState(btn));
-      });
-    });
+    this._initGraphMenu();
 
     const urlParams = getGraphUrlParams();
     this._viewMode = this._resolveInitialViewMode(urlParams);
-    const viewModeBtn = this.querySelector('[data-action="view-mode"]');
+    const viewModeBtn = /** @type {HTMLElement | null} */ (this.querySelector('[data-action="view-mode"]'));
     renderViewModeButton(viewModeBtn, this._viewMode);
     if (this._isGraphModeLocked() && viewModeBtn) viewModeBtn.hidden = true;
     this._updateModeVisibility(this._viewMode);
@@ -228,9 +291,8 @@ export class DepGraph extends Symbiote {
       this._lastFlatFocusRestoreKey = null;
       if (this._failsafeTimer) { clearTimeout(this._failsafeTimer); this._failsafeTimer = null; }
       this._showLoader();
-      if (state.skeleton && skeletonMatchesProject(state.skeleton, getActiveRouteProjectId())) {
-        this._buildGraph(state.skeleton);
-      }
+      let skeleton = this._load.loadedSkeleton(this._load.projectId());
+      if (skeleton) this._buildGraph(skeleton);
     };
 
     viewModeBtn?.addEventListener('click', () => {
@@ -238,9 +300,6 @@ export class DepGraph extends Symbiote {
       this._setMode(wantFlat ? 'flat' : 'structured');
     });
 
-    this.querySelector('[data-action="graph-metadata"]')?.addEventListener('click', () => {
-      this._openGraphMetadataEditor();
-    });
     this.querySelector('[data-action="cluster-legend"]')?.addEventListener('click', () => {
       this._clusterLegendOpen = !this._clusterLegendOpen;
       this._renderClusterPanel();
@@ -253,14 +312,14 @@ export class DepGraph extends Symbiote {
         this._closeGraphMetadataEditor();
       });
     });
-    events.addEventListener('graph-story-beat-selected', (e) => {
+    events.addEventListener('graph-story-beat-selected', /** @param {CustomEvent} e */ (e) => {
       this._applyStoryBeat(e.detail);
     });
     this.querySelector('.pcb-metadata-dialog')?.addEventListener('close', () => {
       this._setMetadataSaving(false);
     });
     this.querySelector('.pcb-metadata-dialog')?.addEventListener('cancel', (e) => {
-      if (e.currentTarget?.hasAttribute('data-saving')) e.preventDefault();
+      if (/** @type {Element | null} */ (e.currentTarget)?.hasAttribute('data-saving')) e.preventDefault();
     });
 
     // Connection Path Style toggling
@@ -288,19 +347,45 @@ export class DepGraph extends Symbiote {
     const ro = new ResizeObserver((entries) => {
       const rect = entries[0].contentRect;
       if (rect.width > 0 && rect.height > 0) {
-        if (!this._graphBuilt && state.skeleton && skeletonMatchesProject(state.skeleton, getActiveRouteProjectId())) {
-          // Wrap in rAF to prevent loop if ResizeObserver caught mid-render
-          requestAnimationFrame(() => this._buildGraph(state.skeleton));
-        }
+        let skeleton = this._graphBuilt ? null : this._load.loadedSkeleton(this._load.projectId());
+        // Wrap in rAF to prevent loop if ResizeObserver caught mid-render
+        if (skeleton) requestAnimationFrame(() => this._buildGraph(skeleton));
       }
     });
     ro.observe(this);
     this._resizeObserver = ro;
 
+    this._onSkeletonInvalidated = (e) => {
+      let projectId = this._load.projectId();
+      if (e.detail.projectId !== undefined && e.detail.projectId !== projectId) return;
+      this._load.cancel();
+      this._maskGraph(true);
+      if (e.type === 'skeleton-cleared') {
+        this._discardGraph();
+        this._load.fail(projectId, e.detail.error || '');
+      } else if (!this._graphBuilt) {
+        this._load.waitForSkeleton(projectId);
+      }
+    };
     this._onSkeletonLoaded = (e) => {
+      let projectId = getActiveRouteProjectId();
+      if (!panelShowsProject(this, projectId) || !skeletonMatchesProject(e.detail, projectId)) return;
+      this._load.settle();
+      if (this._graphMasked && this._graphBuilt) {
+        if (this._skeleton === e.detail) {
+          this._maskGraph(false);
+          return;
+        }
+        this._graphBuilt = false;
+      }
       if (this._graphBuilt || this.style.display === 'none' || this.offsetWidth === 0) return;
-      if (!skeletonMatchesProject(e.detail, getActiveRouteProjectId())) return;
       requestAnimationFrame(() => this._buildGraph(e.detail));
+    };
+    this._onSkeletonFailed = (e) => {
+      let projectId = e.detail.projectId || null;
+      if (projectId !== this._load.projectId()) return;
+      if (this._graphMasked) this._discardGraph();
+      this._load.fail(projectId, e.detail.error);
     };
     
     this._onFollowStateChanged = (e) => {
@@ -315,10 +400,12 @@ export class DepGraph extends Symbiote {
     };
     
     this._onFileSelected = (e) => {
+      if (this._graphMasked) return;
       if (this.style.display === 'none' || this.offsetWidth === 0) return;
       if (e.detail.source === 'canvas') return; // Prevent echo from our own clicks
       const file = e.detail.path;
       if (file) {
+        this._viewportRestorePending = false;
         this._updateHashParam('focus', file);
         const nodeId = getFileSelectionNodeId(file);
         if (this._viewMode === 'flat' && this._pgCanvasGraph) {
@@ -330,35 +417,32 @@ export class DepGraph extends Symbiote {
     };
 
     // Wait for canvas to initialize, then listen for data
+    events.addEventListener('skeleton-pending', this._onSkeletonInvalidated);
+    events.addEventListener('skeleton-cleared', this._onSkeletonInvalidated);
     events.addEventListener('skeleton-loaded', this._onSkeletonLoaded);
+    events.addEventListener('skeleton-failed', this._onSkeletonFailed);
+    // A mounted graph can skip rebuilding only after its exact snapshot is confirmed.
     this._onActiveProjectChanged = () => {
-      this._graphBuilt = false;
-      this._showLoader();
       const projectId = getActiveRouteProjectId();
-      api('/api/skeleton', { projectId }).then((skeleton) => {
-        if (getActiveRouteProjectId() !== projectId) return;
-        if (!skeletonMatchesProject(skeleton, projectId)) return;
-        state.skeleton = skeleton;
-        state.skeletonProjectId = projectId;
-        emit('skeleton-loaded', skeleton);
-      }).catch(() => {});
+      if (!panelShowsProject(this, projectId) || this._load.hasGraph(projectId)) return;
+      this._graphBuilt = false;
+      // Let the current route and mounted panels settle before checking the router's request.
+      queueMicrotask(() => {
+        let skeleton = this._load.loadedSkeleton(projectId);
+        if (skeleton) {
+          requestAnimationFrame(() => this._buildGraph(skeleton));
+        } else {
+          this._load.waitForSkeleton(projectId);
+        }
+      });
     };
     dashEvents.addEventListener('active-project-changed', this._onActiveProjectChanged);
 
-    // Initial fetch if we don't have it
-    if (!state.skeleton || !skeletonMatchesProject(state.skeleton, getActiveRouteProjectId())) {
-      // Self-fetch skeleton (graph panel may mount before FileTree)
-      const projectId = getActiveRouteProjectId();
-      api('/api/skeleton', { projectId }).then((skeleton) => {
-        if (getActiveRouteProjectId() !== projectId) return;
-        if (!skeletonMatchesProject(skeleton, projectId)) return;
-        if (skeleton && !this._graphBuilt) {
-          state.skeleton = skeleton;
-          state.skeletonProjectId = projectId;
-          emit('skeleton-loaded', skeleton);
-        }
-      }).catch(() => {});
-    }
+    // A newly mounted panel fetches only if the router has neither a result nor a pending request.
+    queueMicrotask(() => {
+      let projectId = this._load.projectId();
+      if (!this._load.loadedSkeleton(projectId)) this._load.waitForSkeleton(projectId);
+    });
 
     // Autopilot: listen for orchestrator events
     events.addEventListener('follow-focus-changed', this._onFollowFocusChanged);
@@ -367,7 +451,7 @@ export class DepGraph extends Symbiote {
     // Update route within graph section
     // On node click → save file path (just focusing)
     this._canvas?.addEventListener('click', (e) => {
-      const nodeEl = e.target.closest('graph-node');
+      const nodeEl = /** @type {Element} */ (e.target).closest('graph-node');
       if (!nodeEl) return;
 
       // Skip click-to-focus if this click came from a drag-end
@@ -380,18 +464,32 @@ export class DepGraph extends Symbiote {
       const path = this._idToPath?.get(nodeId);
       const symbol = this._symbolMap?.get(nodeId);
       const depth = this._router?.depth || 0;
-      const clickAction = resolveGraphNodeClick({ nodeId, path, symbol, depth, hash: window.location.hash });
+      const clickAction = resolveGraphNodeClick({
+        nodeId,
+        path,
+        symbol,
+        depth,
+        hash: window.location.hash,
+        prefix: this._routePrefix,
+      });
       if (!clickAction) return;
 
       for (const [key, value] of clickAction.hashUpdates) {
         this._updateHashParam(key, value);
       }
-      if (clickAction.fileEvent) emit('file-selected', clickAction.fileEvent);
+      // A function or class node opens its file at the declaration, resolved by name in the Code panel.
+      if (clickAction.fileEvent) {
+        emit('file-selected', {
+          ...clickAction.fileEvent,
+          ...(symbol?.name ? { symbol: symbol.name } : {}),
+        });
+      }
 
     });
 
     // Deselect: when no nodes selected → clear focus from URL
-    this._canvas?.addEventListener('selection-changed', (e) => {
+    this._canvas?.addEventListener('selection-changed', /** @param {CustomEvent} e */ (e) => {
+      if (this._graphMasked) return;
       if (shouldClearFocusOnSelection({
         selectedNodes: e.detail.nodes,
         initialViewRestored: this._initialViewRestored,
@@ -402,34 +500,17 @@ export class DepGraph extends Symbiote {
     });
 
     // Toolbar custom actions (e.g. explore, view-code, enter)
-    this.addEventListener('toolbar-action', (e) => {
-      const { action, nodeId } = e.detail;
-      const toolbarAction = resolveToolbarAction({
-        action,
-        nodeId,
-        viewMode: this._viewMode,
-        path: this._idToPath?.get(nodeId),
-        symbol: this._symbolMap?.get(nodeId),
-      });
-
-      if (toolbarAction?.type === 'fly-to-node') {
-        this._pgCanvasGraph?.flyToNode(toolbarAction.nodeId);
-      } else if (toolbarAction?.type === 'explore-node') {
-        this._exploreFromNode(toolbarAction.nodeId);
-      } else if (toolbarAction?.type === 'open-file') {
-        window.location.hash = toolbarAction.hash;
-      } else if (toolbarAction?.type === 'drill-node') {
-        this._pgCanvasGraph?.drill(toolbarAction.nodeId);
-      }
+    this.addEventListener('toolbar-action', /** @param {CustomEvent} e */ (e) => {
+      runToolbarAction(this, e.detail, { state, emit });
     });
 
     events.addEventListener('file-selected', this._onFileSelected);
 
     // React to hash changes from file-tree, back/forward, or external URL paste
     this._onHashChange = () => {
-      if (this._isEmbeddedGraphMode()) return;
+      if (this._isEmbeddedGraphMode() || this._load.projectId() !== getActiveRouteProjectId()) return;
       const hash = window.location.hash;
-      if (!hash.startsWith('#graph')) return;
+      if (!hash.startsWith(`#${this._routePrefix}`)) return;
 
       const routeMode = this._resolveInitialViewMode(getGraphUrlParams());
       if (routeMode !== this._viewMode) {
@@ -438,7 +519,7 @@ export class DepGraph extends Symbiote {
       }
       
       if (this._viewMode === 'flat') {
-        const flatHash = resolveFlatHashChange(hash);
+        const flatHash = resolveFlatHashChange(hash, this._routePrefix);
         if (flatHash && this._pgCanvasGraph) {
           this._pgCanvasGraph.setPath(flatHash.path);
           if (shouldRestoreFlatFocus({
@@ -456,7 +537,8 @@ export class DepGraph extends Symbiote {
       if (!this._router || !this._editor || !this._initialViewRestored) return;
       
       let attempts = 0;
-      const doRestore = () => {
+      let doRestore = () => {
+        if (!this._router || this._graphMasked) return;
         if (this.offsetWidth > 0 && this.offsetHeight > 0) {
           this._router.restoreFromHash(this._editor);
         } else if (attempts < 20) {
@@ -469,9 +551,15 @@ export class DepGraph extends Symbiote {
     window.addEventListener('hashchange', this._onHashChange);
   }
 
-  disconnectedCallback() {
-    super.disconnectedCallback?.();
+  // A layout move disconnects and reconnects the panel without a new initCallback, so teardown waits for destroy.
+  destroyCallback() {
+    if (this._onSkeletonInvalidated) {
+      events.removeEventListener('skeleton-pending', this._onSkeletonInvalidated);
+      events.removeEventListener('skeleton-cleared', this._onSkeletonInvalidated);
+    }
     if (this._onSkeletonLoaded) events.removeEventListener('skeleton-loaded', this._onSkeletonLoaded);
+    if (this._onSkeletonFailed) events.removeEventListener('skeleton-failed', this._onSkeletonFailed);
+    this._load?.dispose();
     if (this._onActiveProjectChanged) dashEvents.removeEventListener('active-project-changed', this._onActiveProjectChanged);
     if (this._onFollowStateChanged) events.removeEventListener('follow-state-changed', this._onFollowStateChanged);
     if (this._onFollowFocusChanged) events.removeEventListener('follow-focus-changed', this._onFollowFocusChanged);
@@ -481,6 +569,117 @@ export class DepGraph extends Symbiote {
       this._resizeObserver.disconnect();
       this._resizeObserver = null;
     }
+    clearTimeout(this._layoutPassTimer);
+    clearTimeout(this._failsafeTimer);
+    this._forceLayout?.stop();
+  }
+
+  /**
+   * Hide both renderers without changing the canvas dimensions or the saved viewport.
+   * @param {boolean} masked
+   */
+  _maskGraph(masked) {
+    if (this._graphMasked === masked) return;
+    this._graphMasked = masked;
+    // Symbiote removes the slot attribute when it mounts the two renderers.
+    let surfaces = this.querySelectorAll('node-canvas, canvas-graph, .pcb-stats, .pcb-clusters');
+    for (let element of /** @type {NodeListOf<HTMLElement>} */ (surfaces)) {
+      element.inert = masked;
+      element.style.visibility = masked ? 'hidden' : '';
+    }
+  }
+
+  _discardGraph() {
+    this._graphBuilt = false;
+    this._skeleton = null;
+    this._graphCache = null;
+    this._router?.destroy();
+    this._router = null;
+    this._pinExpansion?.clearPins();
+    this._fileMap.clear();
+    this._idToPath?.clear();
+    this._dirNodeMap?.clear();
+    this._symbolMap?.clear();
+    this._drillableFiles = null;
+    this._pendingFollowFocus = null;
+    this._nodeObserver?.disconnect();
+    this._nodeObserver = null;
+    this._forceLayout?.stop();
+    this._stopFlatLayoutFollow?.();
+    clearTimeout(this._layoutPassTimer);
+    clearTimeout(this._failsafeTimer);
+    this._runRelayoutPass = null;
+    if (this._editor) this._canvas.setEditor(new NodeEditor());
+    this._editor = null;
+    if (this._pgCanvasGraph.graphDB?.nodes.size) this._pgCanvasGraph.setGraphModel({ nodes: [], edges: [] });
+    this.querySelector('.pcb-stats')?.replaceChildren();
+  }
+
+  _resolveRoutePrefix() {
+    let section = String(window.location.hash || '').replace(/^#/, '').split(/[/?]/)[0];
+    return section === 'follow' ? 'follow' : 'graph';
+  }
+
+  _hasGraphNavigation() {
+    return getGraphHashNavigationState(window.location.hash, this._routePrefix).shouldRestore;
+  }
+
+  /** The canvas shape, so the structured tree layout wraps top-level folders into columns that fill it. */
+  _structuredTargetAspect() {
+    let rect = this._canvas?.getBoundingClientRect();
+    return rect?.width > 0 && rect?.height > 0 ? rect.width / rect.height : 0;
+  }
+
+  _fitStructured() {
+    this._fitAutomatically(READABLE_STRUCTURED_FIT);
+  }
+
+  /**
+   * A fit that the person did not ask for: a viewport they chose for this view wins over it.
+   * @param {Object} [options]
+   */
+  _fitAutomatically(options) {
+    if (this._restoreSavedViewport()) return;
+    this._canvas?.fitView(options);
+  }
+
+  _restoreSavedViewport() {
+    let saved = this._viewportMemory?.read();
+    return Boolean(saved && this._canvas?.setViewport?.(saved));
+  }
+
+  /**
+   * Project totals next to the counts of the level the canvas shows.
+   * @param {import('symbiote-ui/core').NodeEditor|null} [editor]
+   */
+  _renderGraphStats(editor = this._canvas?._editor) {
+    const statsEl = this.querySelector('.pcb-stats');
+    if (!statsEl || !editor || !this._skeleton) return;
+    const connections = editor.getConnections();
+    renderGraphStats(statsEl, buildGraphStatItems({
+      skeletonStats: this._skeleton.s || {},
+      fileCount: this._countSkeletonFiles(this._skeleton),
+      visibleNodeCount: editor.getNodes().length,
+      edgeCount: connections.length,
+      viaCount: connections.filter(c => c._via).length,
+      labels: getGraphStatLabels(),
+    }));
+  }
+
+  /** One remembered viewport per section, project, mode, route path, drill depth and focused path. */
+  _getGraphViewportStorageKey() {
+    const routeState = this._getGraphRouteState();
+    const projectId = routeState.params.get('project') || state.activeProjectId || 'global';
+    const mode = this._viewMode === 'flat' ? 'flat' : 'tree';
+    return [
+      'pg-graph-viewport-v1',
+      this._routePrefix || 'graph',
+      projectId,
+      mode,
+      encodeURIComponent(routeState.path || 'root'),
+      this._router?.depth || 0,
+      encodeURIComponent(routeState.params.get('focus') || ''),
+    ].join('-');
   }
 
   _isEmbeddedGraphMode() {
@@ -501,7 +700,7 @@ export class DepGraph extends Symbiote {
     if (this._isEmbeddedGraphMode()) {
       return { path: '', params: new URLSearchParams() };
     }
-    return parseGraphHash();
+    return parseGraphHash(window.location.hash, this._routePrefix);
   }
 
   _getGraphRoutePath() {
@@ -557,15 +756,28 @@ export class DepGraph extends Symbiote {
         // Sync tree sidebar
         state.activeFile = treePath;
         emit('file-selected', { path: treePath, source: 'canvas' });
-        setTimeout(() => emit('file-selected', { path: treePath, source: 'canvas' }), 500);
+        let skeleton = this._skeleton;
+        setTimeout(() => {
+          if (!this._graphMasked && skeleton && skeleton === state.skeleton) emit('file-selected', { path: treePath, source: 'canvas' });
+        }, 500);
         return;
       }
     }
     
     // No focus param — fit the full view
     if (this._pgCanvasGraph) {
-      this._pgCanvasGraph.fitView?.();
+      this._pgCanvasGraph.fitView?.(FULL_FIT);
     }
+  }
+
+  /** The first full fit of the flat graph follows the force layout while it still spreads the nodes. */
+  _followFlatLayout() {
+    this._stopFlatLayoutFollow?.();
+    this._stopFlatLayoutFollow = null;
+    if (this._getGraphRouteState().params.get('focus')) return;
+    this._stopFlatLayoutFollow = followLayoutFocus(this._pgCanvasGraph, {
+      focus: () => this._pgCanvasGraph.fitView?.(FULL_FIT),
+    });
   }
 
   /**
@@ -574,21 +786,19 @@ export class DepGraph extends Symbiote {
    */
   _updateModeVisibility(mode) {
     const hideStructuredOnly = mode === 'flat';
-    this.querySelectorAll('.graph-explorer-structured-only').forEach(el => {
+    /** @type {NodeListOf<HTMLElement>} */ (this.querySelectorAll('.graph-explorer-structured-only')).forEach(el => {
       el.hidden = hideStructuredOnly;
     });
     const hideFlatOnly = mode !== 'flat';
-    this.querySelectorAll('.graph-explorer-flat-only').forEach(el => {
+    /** @type {NodeListOf<HTMLElement>} */ (this.querySelectorAll('.graph-explorer-flat-only')).forEach(el => {
       el.hidden = hideFlatOnly;
     });
+    this._emitGraphMenuActions();
   }
 
   async _loadProjectGraphMetadata() {
     try {
-      let res = await fetch(this._getProjectGraphMetadataUrl());
-      if (!res.ok) throw new Error(`metadata load failed: ${res.status}`);
-      let data = await res.json();
-      this._projectGraphMetadata = normalizeProjectGraphMetadata(data.metadata || {});
+      this._projectGraphMetadata = await loadProjectGraphMetadata(this._load.projectId());
       this._renderClusterPanel();
       if (state.skeleton && this._graphBuilt && this._projectGraphMetadata.clusters.length > 0) {
         this._rebuildWithGraphMetadata();
@@ -691,8 +901,7 @@ export class DepGraph extends Symbiote {
   }
 
   _getProjectGraphMetadataUrl() {
-    let qs = new URLSearchParams({ projectPath: resolveProjectPath('.') });
-    return `/api/project-graph-metadata?${qs.toString()}`;
+    return projectGraphMetadataUrl(this._load.projectId());
   }
 
   _setMetadataStatus(text, isError = false, isSuccess = false) {
@@ -704,18 +913,22 @@ export class DepGraph extends Symbiote {
   }
 
   _setMetadataSaving(isSaving) {
-    let dialog = this.querySelector('.pcb-metadata-dialog');
+    let dialog = this._metadataDialog();
     if (!dialog) return;
     dialog.toggleAttribute('data-saving', Boolean(isSaving));
-    this.querySelectorAll(
+    /** @type {NodeListOf<HTMLButtonElement>} */ (this.querySelectorAll(
       '[data-action="save-graph-metadata"], [data-action="close-graph-metadata"], .pcb-icon-btn',
-    ).forEach((button) => {
+    )).forEach((button) => {
       button.disabled = Boolean(isSaving);
     });
   }
 
+  _metadataDialog() {
+    return /** @type {HTMLDialogElement | null} */ (this.querySelector('.pcb-metadata-dialog'));
+  }
+
   _openGraphMetadataEditor() {
-    let dialog = this.querySelector('.pcb-metadata-dialog');
+    let dialog = this._metadataDialog();
     let textarea = dialog?.querySelector('textarea');
     if (!dialog || !textarea) return;
     textarea.value = JSON.stringify(this._projectGraphMetadata || normalizeProjectGraphMetadata(), null, 2);
@@ -726,21 +939,22 @@ export class DepGraph extends Symbiote {
   }
 
   _closeGraphMetadataEditor() {
-    let dialog = this.querySelector('.pcb-metadata-dialog');
+    let dialog = this._metadataDialog();
     if (!dialog || dialog.hasAttribute('data-saving')) return;
     dialog.close('cancel');
   }
 
   _rebuildWithGraphMetadata() {
     this._renderClusterPanel();
-    if (!state.skeleton || !this._graphBuilt) return;
+    let skeleton = this._load.loadedSkeleton(this._load.projectId());
+    if (!skeleton || !this._graphBuilt) return;
     this._graphBuilt = false;
     this._showLoader();
-    this._buildGraph(state.skeleton);
+    this._buildGraph(skeleton);
   }
 
   async _saveGraphMetadataFromEditor() {
-    let dialog = this.querySelector('.pcb-metadata-dialog');
+    let dialog = this._metadataDialog();
     let textarea = dialog?.querySelector('textarea');
     if (!dialog || !textarea || dialog.hasAttribute('data-saving')) return;
 
@@ -762,7 +976,10 @@ export class DepGraph extends Symbiote {
       let res = await fetch('/api/project-graph-metadata', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ projectPath: resolveProjectPath('.'), metadata: parsed }),
+        body: JSON.stringify({
+          projectId: getActiveRouteProjectId(),
+          metadata: parsed,
+        }),
       });
       let text = await res.text();
       let data = {};
@@ -917,17 +1134,36 @@ export class DepGraph extends Symbiote {
   }
 
   /**
-   * Build and render a complete dependency graph from skeleton data.
+   * Build and render a complete dependency graph from skeleton data; a failed build shows the failure with Retry
+   * instead of leaving the overlay up.
    * @param {object} skeleton
    * @returns {void}
    */
   _buildGraph(skeleton) {
+    let projectId = this._load.projectId();
+    if (projectId !== getActiveRouteProjectId() || this._load.loadedSkeleton(projectId) !== skeleton) return;
+    try {
+      this._drawGraph(skeleton);
+      this._maskGraph(false);
+    } catch (error) {
+      this._graphBuilt = false;
+      if (this._graphMasked) this._discardGraph();
+      console.error('[dep-graph] build failed:', error);
+      this._load.fail(this._load.projectId(), error, tPortal('graph.buildFailed'));
+    }
+  }
+
+  /** @param {object} skeleton */
+  _drawGraph(skeleton) {
     if (!skeleton || !this._canvas) return;
     // Guard: both ResizeObserver and skeleton-loaded schedule rAF calls
     // that check _graphBuilt BEFORE the rAF. If both fire in the same
     // frame, _buildGraph runs twice → double nodes. Guard here too.
     if (this._graphBuilt) return;
     this._graphBuilt = true;
+    this._graphProjectId = this._load.projectId();
+    this._skeleton = skeleton;
+    this._load.settle();
 
     // ── Tear down previous build state ──
     // Disconnect stale ResizeObserver to prevent old callbacks firing on new nodes
@@ -953,7 +1189,7 @@ export class DepGraph extends Symbiote {
     this._showLoader();
 
     // Phase 0: Parsing
-    this._setProgress(10, 'Parsing graph…', '');
+    this._setProgress(10, tPortal('graph.phase.parsing'));
 
     const isStructured = this._viewMode === 'structured';
 
@@ -975,8 +1211,8 @@ export class DepGraph extends Symbiote {
         this._pgCanvasGraph.setLayoutSnapshot?.(this._readGraphLayoutSnapshot());
         this._pgCanvasGraph.setGraphModel(graphModel);
         
-        // Restore path from URL
-        this._pgCanvasGraph.setPath(this._getGraphRoutePath());
+        // Restore path from URL; a graph with a single root opens that root instead of one node.
+        this._pgCanvasGraph.setPath(this._getGraphRoutePath() || findSingleRootGroup(this._pgCanvasGraph.graphDB) || '');
         if (this._pendingClusterId) {
           this._focusSemanticCluster(this._pendingClusterId);
           this._pendingClusterId = null;
@@ -997,7 +1233,7 @@ export class DepGraph extends Symbiote {
 
     const wasCached = this._graphCache[cacheKey]?.skeleton === skeleton;
     if (!wasCached) {
-      this._setProgress(15, 'Parsing graph…', isStructured ? 'structured mode' : 'flat mode');
+      this._setProgress(15, tPortal('graph.phase.parsing'), tPortal(isStructured ? 'graph.phase.structuredMode' : 'graph.phase.flatMode'));
     }
     const { graph, cached, groups, drillableFiles } = prepareGraphBuild({
       cache: this._graphCache,
@@ -1010,7 +1246,7 @@ export class DepGraph extends Symbiote {
       buildFileGraphFn: buildFileGraph,
     });
     const { editor, fileMap, dirFiles, dirNodeMap, idToPath, symbolMap } = graph;
-    this._setProgress(40, 'Building nodes…', `${editor.getNodes().length} nodes${cached ? ' (cached)' : ''}`);
+    this._setProgress(40, tPortal('graph.phase.building'), tPortal(cached ? 'graph.phase.nodesCached' : 'graph.phase.nodes', { count: editor.getNodes().length }));
 
     this._editor = editor;
     this._fileMap = fileMap;
@@ -1020,23 +1256,26 @@ export class DepGraph extends Symbiote {
     this._drillableFiles = drillableFiles;
 
     if (this._router) this._router.destroy();
+    this._viewportRestorePending = true;
     this._router = new SubgraphRouter(this._canvas, {
-      hashPrefix: 'graph',
+      hashPrefix: this._routePrefix,
       fileMap,
       dirNodeMap,
       symbolMap,
       drillableFiles: this._drillableFiles,
+      focusNeighborhood: NEIGHBORHOOD_FOCUS,
       onNavigate: (_path) => {
-        // Optional hook: focus/pulse upon non-visual navigation
+        // Focus restored from the URL after a build returns to the viewport chosen there.
+        if (this._viewportRestorePending) this._restoreSavedViewport();
       }
     });
 
     // Set editor on canvas
 
-    this._setProgress(55, 'Building nodes…', 'rendering DOM');
+    this._setProgress(55, tPortal('graph.phase.building'), tPortal('graph.phase.drawing'));
     this._canvas.setEditor(editor);
 
-    this._setProgress(70, 'Placing nodes…', '');
+    this._setProgress(70, tPortal('graph.phase.placing'));
 
     // Apply settings
     this._canvas.setReadonly(true);
@@ -1045,13 +1284,14 @@ export class DepGraph extends Symbiote {
     this._canvas.setPathStyle(urlParams.get('style') || readUiValue('ui/preferences/graphStyle', 'connection-style', 'pcb'));
 
     // --- Layout strategy depends on mode ---
+    const targetAspect = this._structuredTargetAspect();
     const positions = computeInitialGraphPositions({
       editor,
       isStructured,
       dirFiles,
       dirNodeMap,
       groups,
-      computeTreeLayoutFn: computeTreeLayout,
+      computeTreeLayoutFn: (layoutEditor, layoutOptions) => computeTreeLayout(layoutEditor, { ...layoutOptions, targetAspect }),
     });
 
     this._canvas.setBatchMode(true);
@@ -1107,12 +1347,12 @@ export class DepGraph extends Symbiote {
           this._canvas.style.transition = 'opacity 0.2s ease-in';
           this._canvas.style.opacity = '1';
           // Only fitView on first tick if there's no focus= param to preserve
-          if (shouldFitForceLayoutInitialTick(window.location.hash)) {
-            this._canvas.fitView();
+          if (shouldFitForceLayoutInitialTick(window.location.hash, this._routePrefix)) {
+            this._fitStructured();
           }
           // In continuous mode: restore hash navigation after initial convergence settles
           setTimeout(() => {
-            if (getGraphHashNavigationState(window.location.hash).shouldRestore) {
+            if (this._hasGraphNavigation()) {
               if (this._router) {
                 this._router.restoreFromHash(editor);
               } else if (this._pgCanvasGraph) {
@@ -1144,18 +1384,18 @@ export class DepGraph extends Symbiote {
           this._hideLoader();
         }
         // Restore focus/hash navigation now that all node positions are final
-        if (getGraphHashNavigationState(window.location.hash).shouldRestore) {
+        if (this._hasGraphNavigation()) {
           if (this._router) {
             this._router.restoreFromHash(editor);
           } else if (this._pgCanvasGraph) {
             this._restoreFlatFocus();
           }
         } else {
-          this._canvas.fitView();
+          this._fitAutomatically();
         }
       };
 
-      this._setProgress(85, 'Simulating layout…', `${editorNodes.length} nodes · ${editorConns.length} edges`);
+      this._setProgress(85, tPortal('graph.phase.simulating'), tPortal('graph.phase.nodesAndEdges', { nodes: editorNodes.length, edges: editorConns.length }));
       this._forceLayout.start({
         nodes: forcePayload.nodes,
         edges: forcePayload.edges,
@@ -1230,10 +1470,10 @@ export class DepGraph extends Symbiote {
               const focusParam = params.get('focus');
               if (focusParam && this._router) {
                 // Defer to allow DOM to settle, then fly to the correct newly measured position
-                requestAnimationFrame(() => this._router.navigateTo(decodeURIComponent(focusParam)));
+                requestAnimationFrame(() => this._router?.navigateTo(decodeURIComponent(focusParam)));
               }
             } else if (this._canvas.fitView) {
-              requestAnimationFrame(() => this._canvas.fitView());
+              requestAnimationFrame(() => this._fitStructured());
             }
           });
         });
@@ -1249,7 +1489,7 @@ export class DepGraph extends Symbiote {
         if (level === 0) {
           // Exiting to root — extract parent directory from current URL to use as focus
           const hash = window.location.hash;
-          const pathMatch = hash.match(/#graph\/([^?&]+)/);
+          const pathMatch = hash.match(new RegExp(`^#${this._routePrefix}/([^?&]+)`));
           if (pathMatch) {
             let focusDir = pathMatch[1];
             // Walk up to find known directory
@@ -1285,30 +1525,30 @@ export class DepGraph extends Symbiote {
     // so things don't overlap vertically in a messy stack.
     if (!this._nodeObserver) {
       this._nodeObserver = new ResizeObserver((entries) => {
-          if (!this._canvas) return;
-          let needsRefresh = false;
-          for (const entry of entries) {
-            if (entry.target.tagName.toLowerCase() === 'graph-node') {
-              const el = entry.target;
-              const newW = entry.contentRect.width;
-              const newH = entry.contentRect.height;
-              
-              // Ignore culling-induced resizes (when contentVisibility: hidden makes dimensions 0)
-              if (newW === 0 || newH === 0) continue;
-              
-              // Ignore if the dimensions are practically identical to cached (allow up to 3px jitter for transform/zoom text rendering rounding)
-              if (el._cachedW && Math.abs(el._cachedW - newW) <= 3 && Math.abs(el._cachedH - newH) <= 3) {
-                continue;
-              }
-              
-              // Real resize detected! Update cache and flag refresh
-              el._cachedW = newW;
-              el._cachedH = newH;
-              needsRefresh = true;
-            }
-          }
+        if (!this._canvas) return;
+        let needsRefresh = false;
+        for (const entry of entries) {
+          if (entry.target.tagName.toLowerCase() === 'graph-node') {
+            const el = /** @type {Element & { _cachedW?: number, _cachedH?: number }} */ (entry.target);
+            const newW = entry.contentRect.width;
+            const newH = entry.contentRect.height;
 
-          if (needsRefresh) {
+            // Ignore culling-induced resizes (when contentVisibility: hidden makes dimensions 0)
+            if (newW === 0 || newH === 0) continue;
+
+            // Ignore if the dimensions are practically identical to cached (allow up to 3px jitter for transform/zoom text rendering rounding)
+            if (el._cachedW && Math.abs(el._cachedW - newW) <= 3 && Math.abs(el._cachedH - newH) <= 3) {
+              continue;
+            }
+
+            // Real resize detected! Update cache and flag refresh
+            el._cachedW = newW;
+            el._cachedH = newH;
+            needsRefresh = true;
+          }
+        }
+
+        if (needsRefresh) {
           // Immediately secure connections
           if (this._refreshRaf) cancelAnimationFrame(this._refreshRaf);
           this._refreshRaf = requestAnimationFrame(() => this._canvas.refreshConnections());
@@ -1340,7 +1580,7 @@ export class DepGraph extends Symbiote {
       
       let correctedPositions;
       if (isStructured && dirFiles) {
-        const dirPaths = {};
+        const dirPaths = /** @type {Record<string, string>} */ ({});
         const rootNodeIds = new Set(editor.getNodes().map(n => n.id));
         for (const [dir, nodeId] of dirNodeMap.entries()) {
           if (rootNodeIds.has(nodeId)) {
@@ -1352,6 +1592,7 @@ export class DepGraph extends Symbiote {
           nodeWidth: 250, nodeHeight: 100,
           gapX: 40, gapY: 60,
           startX: 60, startY: 60,
+          targetAspect: this._structuredTargetAspect(),
         });
       } else {
         // FLAT mode: force-directed layout with group-aware circular initial positions
@@ -1410,14 +1651,14 @@ export class DepGraph extends Symbiote {
             // Reveal canvas and fit view on convergence
             if (!this._initialViewRestored) {
               this._initialViewRestored = true;
-              if (getGraphHashNavigationState(window.location.hash).shouldRestore) {
+              if (this._hasGraphNavigation()) {
                 if (this._router) {
                   this._router.restoreFromHash(editor);
                 } else if (this._pgCanvasGraph) {
                   this._restoreFlatFocus();
                 }
               } else {
-                this._canvas.fitView();
+                this._fitAutomatically();
               }
               requestAnimationFrame(() => {
                 if (this._canvas) {
@@ -1460,14 +1701,14 @@ export class DepGraph extends Symbiote {
         this._initialViewRestored = true;
 
         // restoreFromHash handles path, ?focus=, and ?in= params
-        if (getGraphHashNavigationState(window.location.hash).shouldRestore) {
+        if (this._hasGraphNavigation()) {
           if (this._router) {
             this._router.restoreFromHash(editor);
           } else if (this._pgCanvasGraph) {
             this._restoreFlatFocus();
           }
         } else {
-          this._canvas.fitView();
+          this._fitStructured();
         }
 
 
@@ -1487,33 +1728,37 @@ export class DepGraph extends Symbiote {
     // Failsafe: if the node dimensions were completely cached/synchronous and 
     // ResizeObserver didn't have anything new to report, we trigger it once manually.
     if (!this._failsafeTimer) {
-       this._failsafeTimer = setTimeout(() => {
-          if (!this._initialViewRestored && this._runRelayoutPass) {
-             this._runRelayoutPass(isStructured, dirFiles, dirNodeMap, editor, groups);
-          } else {
-             // Handle late layout updates for drilled views
-             if (window.location.hash.includes('focus=')) {
-               const params = getGraphUrlParams();
-               const focusParam = params.get('focus');
-               if (focusParam && this._router) {
-                 this._router.navigateTo(decodeURIComponent(focusParam));
-               }
-             } else if (this._canvas.fitView) {
-               this._canvas.fitView();
-             }
-             this._canvas.refreshConnections();
+      this._failsafeTimer = setTimeout(() => {
+        if (!this._initialViewRestored && this._runRelayoutPass) {
+          this._runRelayoutPass(isStructured, dirFiles, dirNodeMap, editor, groups);
+        } else {
+          // Handle late layout updates for drilled views
+          if (window.location.hash.includes('focus=')) {
+            const params = getGraphUrlParams();
+            const focusParam = params.get('focus');
+            if (focusParam && this._router) {
+              this._router.navigateTo(decodeURIComponent(focusParam));
+            }
+          } else if (this._canvas.fitView) {
+            this._fitStructured();
           }
-       }, 300);
+          this._canvas.refreshConnections();
+        }
+      }, 300);
     }
-    this._skeleton = skeleton;
     this._pinExpansion?.clearPins();
     if (!isStructured) {
       if (!this._pinExpansion) {
         this._pinExpansion = new PinExpansion(this._canvas, {
+          // A pin without a line in the skeleton opens at its declaration, resolved by name.
           onPinClick: (pin, _nodeId) => {
             if (pin.file) {
               state.activeFile = pin.file;
-              emit('file-selected', { path: pin.file, line: pin.line || 1 });
+              emit('file-selected', {
+                path: pin.file,
+                line: pin.line || null,
+                symbol: pin.name,
+              });
             }
           }
         });
@@ -1521,24 +1766,14 @@ export class DepGraph extends Symbiote {
       this._buildPinCache(skeleton, fileMap);
     }
 
-    // Update stats
-    const viaCount = editor.getConnections().filter(c => c._via).length;
-    const statsEl = this.querySelector('.pcb-stats');
-    if (statsEl) {
-      renderGraphStats(statsEl, buildGraphStatItems({
-        skeletonStats: skeleton.s || {},
-        fileCount: fileMap.size,
-        edgeCount: editor.getConnections().length,
-        viaCount,
-      }));
-    }
+    this._renderGraphStats(editor);
   }
 
 
   /**
    * Post-render reflow: measure actual DOM SubgraphNode sizes and re-position
    * to eliminate overlaps. Uses a simple top-to-bottom column packing approach.
-   * @param {import('symbiote-ui/ui').NodeEditor} editor
+   * @param {import('symbiote-ui/core').NodeEditor} editor
    * @param {Object} _initialPositions
    * @returns {void}
    */
@@ -1606,7 +1841,7 @@ export class DepGraph extends Symbiote {
     this._canvas.refreshConnections();
     // Only fit the full view if no focus= was applied (focus already positions the viewport)
     if (!window.location.hash.includes('focus=')) {
-      this._canvas.fitView();
+      this._fitStructured();
     }
   }
 
@@ -1614,7 +1849,7 @@ export class DepGraph extends Symbiote {
    * Restore drill-down state from a path (directory or file).
    * Finds the SubgraphNode whose params.path matches and drills in.
    * @param {string} targetPath - e.g. 'src/core/' or 'src/core/parser.js'
-   * @param {import('symbiote-ui/ui').NodeEditor} editor
+   * @param {import('symbiote-ui/core').NodeEditor} editor
    * @returns {boolean}
    */
 
@@ -1675,22 +1910,106 @@ export class DepGraph extends Symbiote {
 
   /**
    * Create directory grouping frames from dirFiles map and node positions
-   * @param {import('symbiote-ui/ui').NodeEditor} editor
+   * @param {import('symbiote-ui/core').NodeEditor} editor
    * @param {Map<string, string>} fileMap
    * @param {Map<string, string[]>} dirFiles
    * @param {Object<string, {x: number, y: number}>} positions
    */
   _addDirectoryFrames(editor, fileMap, dirFiles, positions) {
     addDirectoryFrames({ editor, fileMap, dirFiles, positions, FrameClass: Frame });
+    if (!this._graphMenu.layers.zones) requestAnimationFrame(() => this._toggleLayer('zones', false));
   }
 
   /**
    * Toggle layer visibility
-   * @param {'zones'|'vias'} layer
+   * @param {'zones'|'vias'|'edges'} layer
    * @param {boolean} visible
    */
   _toggleLayer(layer, visible) {
+    if (layer === 'edges') {
+      if (visible) {
+        this._canvas?.setAttribute('edge-filter', 'selection');
+      } else {
+        this._canvas?.removeAttribute('edge-filter');
+      }
+      return;
+    }
     setGraphLayerVisible(this._canvas, layer, visible);
+  }
+
+  /**
+   * Secondary graph controls live in the panel actions menu, merged with the canvas's own
+   * actions (flow motion), which the canvas publishes through the same event.
+   */
+  _initGraphMenu() {
+    this._graphMenu = {
+      labelMode: 'always',
+      layers: {
+        zones: true,
+        vias: !this._canvas.hasAttribute('data-hide-vias'),
+        edges: false,
+      },
+    };
+    this._canvasMenuActions = [];
+    this.addEventListener('panel-menu-actions', /** @param {CustomEvent} event */ (event) => {
+      if (event.target === this) return;
+      event.stopPropagation();
+      if (event.target === this._canvas) this._canvasMenuActions = event.detail?.actions || [];
+      this._emitGraphMenuActions();
+    });
+    this.addEventListener('panel-menu-action', /** @param {CustomEvent} event */ (event) => {
+      let actionId = event.detail?.actionId;
+      if (String(actionId).startsWith('flow:')) {
+        this._canvas?.dispatchEvent(new CustomEvent('panel-menu-action', {
+          detail: event.detail,
+        }));
+        return;
+      }
+      let action = parseGraphMenuAction(actionId);
+      if (!action) return;
+      if (action.kind === 'labels') {
+        this._graphMenu.labelMode = action.value;
+        this._canvas?.setAttribute('data-label-mode', action.value);
+      } else if (action.kind === 'layer') {
+        let visible = !this._graphMenu.layers[action.value];
+        this._graphMenu.layers[action.value] = visible;
+        this._toggleLayer(/** @type {'zones'|'vias'|'edges'} */ (action.value), visible);
+      } else if (action.kind === 'metadata') {
+        this._openGraphMetadataEditor();
+      }
+      this._emitGraphMenuActions();
+    });
+    this._emitGraphMenuActions();
+  }
+
+  /**
+   * Opens a file in the Explorer of this project, at a symbol's declaration when the node is a function or class.
+   * @param {string} file
+   * @param {string} [symbolName]
+   */
+  async _openInExplorer(file, symbolName) {
+    let project = getActiveRouteProjectId();
+    let line = symbolName ? Number((await api('/api/expand', { symbol: symbolName }).catch(() => null))?.line) || null : null;
+    window.location.hash = buildHash('explorer', file, {
+      ...(project ? { project } : {}),
+      ...(line ? { line: String(line) } : {}),
+    });
+  }
+
+  _emitGraphMenuActions() {
+    this.dispatchEvent(new CustomEvent('panel-menu-actions', {
+      bubbles: true,
+      composed: true,
+      detail: {
+        actions: [
+          ...(this._viewMode === 'flat' ? [] : this._canvasMenuActions),
+          ...createGraphMenuActions({
+            mode: this._viewMode === 'flat' ? 'flat' : 'structured',
+            ...this._graphMenu,
+          }),
+        ],
+      },
+    }));
   }
 
   /**
@@ -1721,7 +2040,7 @@ export class DepGraph extends Symbiote {
       } else if (action === 'chain' && target.from && target.to) {
         this._highlightCallChain(target.from, target.to);
       } else if (action === 'fit') {
-        this._canvas.fitView();
+        this._fitStructured();
       }
     } else if (type === 'file' && target) {
       this._focusFile(target);

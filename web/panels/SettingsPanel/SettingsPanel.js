@@ -1,78 +1,104 @@
-import { Symbiote } from "@symbiotejs/symbiote";
-import {
-  formatVoiceCommandList,
-  normalizeVoiceCommandSettings,
-  sharedUiStyles as cssShared,
-  uiConfirm,
-} from "symbiote-ui/ui";
-import cssLocal from "./SettingsPanel.css.js";
-import template from "./SettingsPanel.tpl.js";
-import "./ProviderKeys.js";
-import "./ProjectsRoot.js";
-import "../../components/GoogleWorkspaceSettings/GoogleWorkspaceSettings.js";
+import { Symbiote } from '@symbiotejs/symbiote';
+import { formatVoiceCommandList } from 'symbiote-ui/chat/voice-input-defaults.js';
+import { normalizeVoiceCommandSettings } from 'symbiote-ui/chat/voice-settings.js';
+import { sharedUiStyles as cssShared, uiConfirm } from 'symbiote-ui/ui/helpers';
+import 'symbiote-ui/ui/control';
+import 'symbiote-ui/ui/display';
+import 'symbiote-ui/ui/surface';
+import cssLocal from './SettingsPanel.css.js';
+import template from './SettingsPanel.tpl.js';
+import './ProviderKeys.js';
+import './ProjectsRoot.js';
+import './ConfigHistory.js';
+import '../../components/GoogleWorkspaceSettings/GoogleWorkspaceSettings.js';
 import {
   getPortalLocaleOptions,
   setPortalLocaleMode,
   tPortal,
 } from '../../common/localization.js';
 import { getLocalization } from 'symbiote-ui/locale';
+import { offeredProviders } from '../../common/enabled-providers.js';
+import { openResourcePolicy } from '../../common/open-resource-policy.js';
+import { createPanelPolling } from '../../common/panel-polling.js';
+import { getJson, postJson } from '../../common/http.js';
+import { createLatest } from '../../common/request-scope.js';
+import { frameOrTimeout } from '../../common/frame.js';
+import { createSettingsLoadState, saveFromControl } from './settings-load.js';
+import { ServerLifecycle, setStatus } from './server-lifecycle.js';
+import { SettingsNav } from './settings-nav.js';
 
-function renderMetric(label, value, status = "") {
-  let metric = document.createElement("sn-metric");
-  if (status) metric.setAttribute("status", status);
+const MODEL_PROVIDERS = ['opencode', 'antigravity', 'claude', 'codex'];
 
-  let labelEl = document.createElement("span");
-  labelEl.slot = "label";
+/** @param {string} operation */
+function settingsScope(operation) {
+  return {
+    project: 'global',
+    tab: 'settings',
+    panel: 'settings',
+    operation,
+  };
+}
+
+function renderMetric(label, value, status = '') {
+  let metric = document.createElement('sn-metric');
+  if (status) metric.setAttribute('status', status);
+
+  let labelEl = document.createElement('span');
+  labelEl.slot = 'label';
   labelEl.textContent = String(label);
 
-  let valueEl = document.createElement("span");
-  valueEl.slot = "value";
-  valueEl.textContent = String(value ?? "—");
+  let valueEl = document.createElement('span');
+  valueEl.slot = 'value';
+  valueEl.textContent = String(value ?? '—');
 
   metric.append(labelEl, valueEl);
   return metric;
 }
 
-function renderEmptyState(message, variant = "") {
-  let state = document.createElement("sn-empty-state");
+function renderEmptyState(message, variant = '') {
+  let state = document.createElement('sn-empty-state');
   state.textContent = message;
   if (variant) state.classList.add(`stg-empty-${variant}`);
   return state;
 }
 
 function renderIconTextButton(button, icon, label, spinning = false) {
-  let iconEl = document.createElement("span");
+  let iconEl = document.createElement('span');
   iconEl.className = `material-symbols-outlined${spinning ? ' stg-spin' : ''}`;
   iconEl.textContent = icon;
   button.replaceChildren(iconEl, document.createTextNode(` ${label}`));
 }
 
 function renderLink(url, label = url) {
-  let link = document.createElement("a");
+  let link = document.createElement('a');
   link.href = url;
-  link.target = "_blank";
-  link.rel = "noreferrer";
+  link.target = '_blank';
+  link.rel = 'noreferrer';
   link.textContent = label;
   return link;
 }
 
-function setStatus(el, message, kind = "muted") {
-  el.textContent = message;
-  el.dataset.status = kind;
-}
-
-function _fmtTime(s) {
-  if (s <= 0) return "now";
-  let m = Math.floor(s / 60), sec = s % 60;
-  return m > 0 ? `${m}m ${sec}s` : `${sec}s`;
-}
-
 export class SettingsPanel extends Symbiote {
   init$ = {};
-  _statusInterval = null;
-  _approvalInterval = null;
-  _providerAuthInterval = null;
   _providerAuthRefreshInFlight = null;
+  _teardown = new AbortController();
+  // Saves and the backend info load are single-flight: a second press while one is on its way joins it.
+  _saves = createLatest();
+  // Status, approvals and provider sign-in refresh while the panel is shown; a hidden or moved panel pauses them.
+  _polling = createPanelPolling([
+    {
+      everyMs: 5000,
+      run: () => this._server?.fetchStatus(),
+    },
+    {
+      everyMs: 3000,
+      run: () => this._fetchNetworkApprovals(),
+    },
+    {
+      everyMs: 5000,
+      run: () => this._refreshProviderAuth({ notify: true }),
+    },
+  ]);
   _onProviderAuthVisibilityChange = () => {
     if (!globalThis.document?.hidden) this._refreshProviderAuth({ notify: true });
   };
@@ -80,23 +106,67 @@ export class SettingsPanel extends Symbiote {
 
   renderCallback() {
     this._initProviderModels();
-    this.ref.refreshBtn.onclick = () => this.fetchInfo();
-    this.ref.restartBtn.onclick = () => this.restartServer();
-    this.ref.stopBtn.onclick = () => this.stopServer();
+    // Board stages route by the resource policy's tier models; this catalog is not that list.
+    this.ref.policyNote.textContent = tPortal('settings.policyNote');
+    renderIconTextButton(this.ref.openPolicyBtn, 'tune', tPortal('settings.openPolicy'));
+    this.ref.openPolicyBtn.onclick = () => openResourcePolicy();
+    this._server = new ServerLifecycle({
+      status: this.ref.restartStatus,
+      uptime: this.ref.uptimeVal,
+      shutdown: this.ref.shutdownTimer,
+      shutdownMetric: this.ref.shutdownMetric,
+      refresh: () => this.fetchInfo(),
+    });
+    this._nav = new SettingsNav({
+      shell: this.ref.shell,
+      nav: this.ref.categoryNav,
+      search: this.ref.settingsSearch,
+      body: this.ref.sections,
+      empty: this.ref.searchEmpty,
+      saveControls: [this.ref.saveSettingsBtn],
+      savedCards: [this.ref.voiceCard, this.ref.integrationsCard, this.ref.agentPortalCard],
+      unsaved: this.ref.unsavedBadge,
+    });
+    this._nav.init();
+    this.addEventListener('panel-menu-action', /** @param {CustomEvent} event */ (event) => this._server.runMenuAction(event.detail?.actionId));
+    // The layout node takes menu actions once it is set up around the panel, a frame after the panel's own init.
+    frameOrTimeout(() => this.dispatchEvent(new CustomEvent('panel-menu-actions', {
+      bubbles: true,
+      composed: true,
+      detail: {
+        actions: this._server.menuActions(),
+      },
+    })));
     this.ref.saveSettingsBtn.onclick = () => this.saveSettings();
     this.ref.resetDataBtn.onclick = () => this.resetData();
     this.ref.lanAccessInput.onchange = () => this.saveNetworkAccessSettings();
     this.ref.localeModeInput.onchange = () => this.saveLocalizationSettings();
+    this._settingsLoad = createSettingsLoadState({
+      controls: () => this._settingsControls(),
+      cards: () => [this.ref.languageCard, this.ref.voiceCard, this.ref.networkCard, this.ref.integrationsCard, this.ref.agentPortalCard],
+      notice: this.ref.loadNotice,
+      noticeText: this.ref.loadNoticeText,
+      retry: this.ref.loadRetryBtn,
+    });
+    this.ref.loadRetryBtn.textContent = tPortal('text.retry');
+    this.ref.loadRetryBtn.onclick = () => this.fetchSettings();
     this._renderLocaleModeOptions();
     this.fetchInfo();
     this.fetchSettings();
-    this._startStatusPolling();
-    this._startProviderAuthPolling();
+    this._server.fetchStatus();
+    this._fetchNetworkApprovals();
+    globalThis.document?.addEventListener?.('visibilitychange', this._onProviderAuthVisibilityChange, { signal: this._teardown.signal });
+  }
+
+  connectedCallback() {
+    super.connectedCallback();
+    this._polling.connect();
   }
 
   async fetchSettings() {
+    this._settingsLoad.begin();
     try {
-      let r = await fetch("/api/settings").then(res => res.json());
+      let r = await getJson('/api/settings');
       if (r.telegramToken) {
         this.ref.telegramTokenInput.value = r.telegramToken;
       }
@@ -108,32 +178,55 @@ export class SettingsPanel extends Symbiote {
       this._applyVoiceInputSettings(r.voiceInput || {});
       this._applyAgentPortalSettings(r.agentPortal || {});
       if (this._lastNetworkAccess) this._renderNetworkAccess(this._lastNetworkAccess);
+      this._settingsLoad.succeed();
+      this._nav?.setDirty(false);
     } catch (e) {
-      console.error('Failed to fetch settings:', e);
+      this._settingsLoad.fail(e);
     }
   }
 
-  async saveSettings() {
-    try {
-      let telegramToken = this.ref.telegramTokenInput.value.trim();
-      let telegramChatId = this.ref.telegramChatIdInput.value.trim();
-      let agentPortal = this._readAgentPortalSettings();
-      let localization = this._readLocalizationSettings();
-      let voiceInput = this._readVoiceInputSettings();
-      await fetch('/api/settings', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ telegramToken, telegramChatId, localization, voiceInput, agentPortal })
-      });
-      this._settings = { ...this._settings, telegramToken, telegramChatId, localization, voiceInput, agentPortal };
+  /** Controls whose values come from the stored settings. */
+  _settingsControls() {
+    return [
+      this.ref.localeModeInput,
+      ...this.ref.voiceCard.querySelectorAll('input'),
+      this.ref.lanAccessInput,
+      this.ref.telegramTokenInput,
+      this.ref.telegramChatIdInput,
+      this.ref.saveSettingsBtn,
+      ...this.ref.agentPortalCard.querySelectorAll('input'),
+    ];
+  }
+
+  // "Saved" appears only after the server confirmed the save; a failure shows the server's text.
+  saveSettings() {
+    return this._saves.run(settingsScope('save'), async () => {
       let btn = this.ref.saveSettingsBtn;
-      btn.textContent = tPortal('text.savedRestart');
-      setTimeout(() => {
+      let status = this.ref.saveStatus;
+      btn.loading = true;
+      setStatus(status, '');
+      status.hidden = true;
+      try {
+        let telegramToken = this.ref.telegramTokenInput.value.trim();
+        let telegramChatId = this.ref.telegramChatIdInput.value.trim();
+        let agentPortal = this._readAgentPortalSettings();
+        let localization = this._readLocalizationSettings();
+        let voiceInput = this._readVoiceInputSettings();
+        await postJson('/api/settings', { telegramToken, telegramChatId, localization, voiceInput, agentPortal });
+        this._settings = { ...this._settings, telegramToken, telegramChatId, localization, voiceInput, agentPortal };
+        this._nav?.setDirty(false);
+        btn.textContent = tPortal('text.savedRestart');
+        setTimeout(() => {
+          btn.textContent = tPortal('text.save');
+        }, 4000);
+      } catch (e) {
         btn.textContent = tPortal('text.save');
-      }, 4000);
-    } catch (e) {
-      console.error('Failed to save settings:', e);
-    }
+        setStatus(status, tPortal('settings.saveFailed', { message: e.message }), 'error');
+        status.hidden = false;
+      } finally {
+        btn.loading = false;
+      }
+    });
   }
 
   async resetData() {
@@ -161,12 +254,13 @@ export class SettingsPanel extends Symbiote {
 
   async saveLocalizationSettings() {
     let localization = this._readLocalizationSettings();
+    let storedMode = this._settings.localization?.mode || getLocalization().mode;
     try {
-      await fetch('/api/settings', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ localization }),
-      });
+      await saveFromControl(
+        this.ref.localeModeInput,
+        () => this._saves.run(settingsScope('localization'), () => postJson('/api/settings', { localization })),
+        () => { this.ref.localeModeInput.value = storedMode; },
+      );
       this._settings = { ...this._settings, localization };
       setPortalLocaleMode(localization.mode);
       setStatus(this.ref.languageStatus, tPortal('settings.language.saved'), 'success');
@@ -260,18 +354,19 @@ export class SettingsPanel extends Symbiote {
   }
 
   async saveNetworkAccessSettings() {
+    let storedLan = this._settings.agentPortal?.networkAccess?.lanEnabled === true;
     try {
       let agentPortal = this._readAgentPortalSettings();
-      await fetch('/api/settings', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ agentPortal }),
-      });
+      await saveFromControl(
+        this.ref.lanAccessInput,
+        () => this._saves.run(settingsScope('network'), () => postJson('/api/settings', { agentPortal })),
+        () => { this.ref.lanAccessInput.checked = storedLan; },
+      );
       this._settings = { ...this._settings, agentPortal };
       this._renderNetworkAccess(this._lastNetworkAccess || null);
-      setStatus(this.ref.restartStatus, tPortal('text.networkSettingSaved'), "warning");
+      setStatus(this.ref.restartStatus, tPortal('text.networkSettingSaved'), 'warning');
     } catch (e) {
-      setStatus(this.ref.restartStatus, `Failed to save network setting: ${e.message}`, "error");
+      setStatus(this.ref.restartStatus, tPortal('settings.network.saveFailed', { message: e.message }), 'error');
     }
   }
 
@@ -299,36 +394,21 @@ export class SettingsPanel extends Symbiote {
   }
 
   disconnectedCallback() {
-    super.disconnectedCallback && super.disconnectedCallback();
-    if (this._statusInterval) {
-      clearInterval(this._statusInterval);
-      this._statusInterval = null;
-    }
-    if (this._approvalInterval) {
-      clearInterval(this._approvalInterval);
-      this._approvalInterval = null;
-    }
-    if (this._providerAuthInterval) {
-      clearInterval(this._providerAuthInterval);
-      this._providerAuthInterval = null;
-    }
-    globalThis.document?.removeEventListener?.('visibilitychange', this._onProviderAuthVisibilityChange);
+    this._polling.disconnect();
+    super.disconnectedCallback();
   }
 
-  _startStatusPolling() {
-    this._fetchStatus();
-    this._fetchNetworkApprovals();
-    this._statusInterval = setInterval(() => this._fetchStatus(), 5000);
-    this._approvalInterval = setInterval(() => this._fetchNetworkApprovals(), 3000);
+  destroyCallback() {
+    this._teardown.abort();
+    this._settingsLoad?.dispose();
   }
 
-  _startProviderAuthPolling() {
-    if (this._providerAuthInterval) clearInterval(this._providerAuthInterval);
-    this._providerAuthInterval = setInterval(() => {
-      this._refreshProviderAuth({ notify: true });
-    }, 5000);
-    globalThis.document?.removeEventListener?.('visibilitychange', this._onProviderAuthVisibilityChange);
-    globalThis.document?.addEventListener?.('visibilitychange', this._onProviderAuthVisibilityChange);
+  suspendLayout() {
+    this._polling.suspend();
+  }
+
+  resumeLayout() {
+    this._polling.resume();
   }
 
   _applyProviderAuth(providerAuth, { render = true, notify = true } = {}) {
@@ -374,31 +454,6 @@ export class SettingsPanel extends Symbiote {
       return null;
     } finally {
       this._providerAuthRefreshInFlight = null;
-    }
-  }
-
-  async _fetchStatus() {
-    try {
-      let r = await fetch("/api/server-status").then((res) => {
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        return res.json();
-      });
-      this.ref.uptimeVal.textContent = _fmtTime(r.uptime);
-      if (r.shutdownAt !== null && r.shutdownAt > 0) {
-        this.ref.shutdownTimer.textContent = _fmtTime(r.shutdownAt);
-        this.ref.shutdownMetric.setAttribute("status", "warning");
-      } else {
-        let clients = r.agents + r.monitors;
-        this.ref.shutdownTimer.textContent = tPortal(
-          clients === 1 ? 'text.activeClientCount' : 'text.activeClientsCount',
-          { count: clients },
-        );
-        this.ref.shutdownMetric.setAttribute("status", "success");
-      }
-    } catch {
-      this.ref.shutdownTimer.textContent = "—";
-      this.ref.uptimeVal.textContent = "—";
-      this.ref.shutdownMetric.removeAttribute("status");
     }
   }
 
@@ -468,61 +523,24 @@ export class SettingsPanel extends Symbiote {
     await this._fetchNetworkApprovals();
   }
 
-  async stopServer() {
-    if (!(await uiConfirm(tPortal('text.stopServerConfirm')))) return;
-    try {
-      let res = await fetch("/api/stop", { method: "POST" });
-      if (!res.ok) {
-        let body = await res.json().catch(() => ({}));
-        throw new Error(body.error || `HTTP ${res.status}`);
-      }
-      setStatus(this.ref.restartStatus, tPortal('text.serverStopped'), "error");
-    } catch (e) {
-      setStatus(this.ref.restartStatus, tPortal('text.errorWithMessage', { message: e.message }), "error");
-    }
+  fetchInfo() {
+    return this._saves.run(settingsScope('info'), () => this._loadInfo());
   }
 
-  async restartServer() {
-    let t = this.ref.restartStatus;
-    setStatus(t, tPortal('text.restartingServer'), "warning");
-    try {
-      let res = await fetch("/api/restart", { method: "POST" });
-      if (!res.ok) {
-        let body = await res.json().catch(() => ({}));
-        throw new Error(body.error || `HTTP ${res.status}`);
-      }
-      setStatus(t, tPortal('text.serverStoppedReconnecting'), "warning");
-      let retries = 0;
-      let timer = setInterval(async () => {
-        retries++;
-        try {
-          if ((await fetch("/api/project-info")).ok) {
-            clearInterval(timer);
-            setStatus(t, tPortal('text.serverRestarted'), "success");
-            this.fetchInfo();
-            setTimeout(() => { setStatus(t, "", "muted"); }, 3000);
-            return;
-          }
-        } catch (e) { /* expected — server is restarting */ }
-        if (retries > 15) {
-          clearInterval(timer);
-          setStatus(t, tPortal('text.serverRestartFailed'), "error");
-        }
-      }, 1000);
-    } catch (e) {
-      setStatus(t, tPortal('text.errorWithMessage', { message: e.message }), "error");
+  // A refresh keeps the shown backend facts until the new ones arrive; only the first load shows Loading.
+  async _loadInfo() {
+    let card = this.ref.backendCard;
+    if (!this._infoShown) {
+      let loading = renderEmptyState(tPortal('text.loading'));
+      loading.classList.add('pg-stg-pulse');
+      card.replaceChildren(loading);
     }
-  }
-
-  async fetchInfo() {
-    let loading = renderEmptyState(tPortal('text.loading'));
-    loading.classList.add("pg-stg-pulse");
-    this.ref.backendCard.replaceChildren(loading);
+    card.setAttribute('aria-busy', 'true');
     try {
       let [info, instances, modelsInfo] = await Promise.all([
-        fetch("/api/project-info").then((res) => res.json()),
-        fetch("/api/instances").then((res) => res.json()),
-        fetch("/api/settings/models").then((res) => res.json()).catch(() => ({ userModels: {}, cliModels: [] })),
+        fetch('/api/project-info').then((res) => res.json()),
+        fetch('/api/instances').then((res) => res.json()),
+        fetch('/api/settings/models').then((res) => res.json()).catch(() => ({ userModels: {}, cliModels: [] })),
       ]);
       
       this._userModels = modelsInfo.userModels || {};
@@ -530,32 +548,34 @@ export class SettingsPanel extends Symbiote {
       this._codexModels = modelsInfo.codexModels || [];
       this._codexDiscovery = modelsInfo.codexDiscovery || null;
       this._defaultModels = modelsInfo.defaultModels || {};
+      this._providers = offeredProviders(MODEL_PROVIDERS, modelsInfo.providers);
       this._applyProviderAuth(modelsInfo.providerAuth || { providers: {} }, { render: false, notify: true });
       this._renderProviderTabs();
-      if (this._codexDiscovery?.error) {
-        this._setModelStatus(`Codex discovery: ${this._codexDiscovery.error}`, 'error');
+      if (this._codexDiscovery?.error && this._providers.includes('codex')) {
+        this._setModelStatus(tPortal('settingsNav.codexDiscovery', { error: this._codexDiscovery.error }), 'error');
       }
       
       this.ref.backendCard.replaceChildren(
-        renderMetric(tPortal('text.status'), tPortal('text.running'), "success"),
-        renderMetric(tPortal('text.project'), info.name || "—"),
-        renderMetric(tPortal('text.path'), info.path || "—"),
-        renderMetric("PID", info.pid || "—"),
-        renderMetric(tPortal('text.connectedAgents'), info.agents ?? "—"),
+        renderMetric(tPortal('text.status'), tPortal('text.running'), 'success'),
+        renderMetric(tPortal('text.project'), info.name || '—'),
+        renderMetric(tPortal('text.path'), info.path || '—'),
+        renderMetric('PID', info.pid || '—'),
+        renderMetric(tPortal('text.connectedAgents'), info.agents ?? '—'),
       );
+      this._infoShown = true;
       this._renderNetworkAccess(info.networkAccess || null);
 
       let n = this.ref.instanceList;
       n.replaceChildren();
       if (Array.isArray(instances) && instances.length > 0) {
         for (let inst of instances) {
-          let uptime = inst.startedAt ? `${Math.round((Date.now() - inst.startedAt) / 60000)} min` : "—";
-          let s = document.createElement("sn-card");
+          let uptime = inst.startedAt ? tPortal('settingsNav.minutes', { count: Math.round((Date.now() - inst.startedAt) / 60000) }) : '—';
+          let s = document.createElement('sn-card');
           s.replaceChildren(
-            renderMetric(tPortal('text.name'), inst.name || "unknown"),
-            renderMetric(tPortal('text.path'), inst.project || inst.projectPath || "—"),
-            renderMetric("PID", inst.pid),
-            renderMetric(tPortal('text.port'), inst.port ?? "—"),
+            renderMetric(tPortal('text.name'), inst.name || tPortal('settingsNav.unknownName')),
+            renderMetric(tPortal('text.path'), inst.project || inst.projectPath || '—'),
+            renderMetric('PID', inst.pid),
+            renderMetric(tPortal('text.port'), inst.port ?? '—'),
             renderMetric(tPortal('text.uptime'), uptime),
           );
           n.appendChild(s);
@@ -564,17 +584,20 @@ export class SettingsPanel extends Symbiote {
         n.replaceChildren(renderEmptyState(tPortal('text.noActiveInstances')));
       }
     } catch (t) {
-      console.error("[SettingsPanel] fetch error:", t);
-      this.ref.backendCard.replaceChildren(
-        renderEmptyState(tPortal('text.errorWithMessage', { message: t.message }), "error"),
+      console.error('[SettingsPanel] fetch error:', t);
+      this._infoShown = false;
+      card.replaceChildren(
+        renderEmptyState(tPortal('text.errorWithMessage', { message: t.message }), 'error'),
       );
+    } finally {
+      card.setAttribute('aria-busy', 'false');
     }
   }
 
   _renderNetworkAccess(networkAccess) {
     this._lastNetworkAccess = networkAccess;
     if (!networkAccess) {
-      setStatus(this.ref.networkStatus, tPortal('text.networkUnavailable'), "warning");
+      setStatus(this.ref.networkStatus, tPortal('text.networkUnavailable'), 'warning');
       this.ref.networkLinks.replaceChildren();
       return;
     }
@@ -586,9 +609,9 @@ export class SettingsPanel extends Symbiote {
       pending
         ? tPortal('text.networkPendingRestart', { target: requested ? 'LAN' : tPortal('text.loopbackOnly') })
         : active
-          ? tPortal('text.networkLanEnabled', { host: networkAccess.bindHost || "—" })
-          : tPortal('text.networkLanDisabled', { host: networkAccess.bindHost || "127.0.0.1" }),
-      pending ? "warning" : active ? "success" : "muted",
+          ? tPortal('text.networkLanEnabled', { host: networkAccess.bindHost || '—' })
+          : tPortal('text.networkLanDisabled', { host: networkAccess.bindHost || '127.0.0.1' }),
+      pending ? 'warning' : active ? 'success' : 'muted',
     );
 
     let links = [];
@@ -621,7 +644,7 @@ export class SettingsPanel extends Symbiote {
   }
 
   _renderProviderTabs() {
-    let providers = ['opencode', 'antigravity', 'claude', 'codex'];
+    let providers = this._providers ?? MODEL_PROVIDERS;
     if (!providers.includes(this._activeProvider)) this._activeProvider = providers[0];
 
     let buttons = providers.map(p => {
@@ -749,8 +772,10 @@ export class SettingsPanel extends Symbiote {
     let title = this._activeProvider;
     let details = [];
 
-    if (this._activeProvider === 'opencode') {
-      title = auth.installed ? `OpenCode ${auth.version || ''}`.trim() : 'OpenCode not installed';
+    if (auth.installed === null) {
+      title = tPortal('settingsPanel.cliNotChecked');
+    } else if (this._activeProvider === 'opencode') {
+      title = auth.installed ? `OpenCode ${auth.version || ''}`.trim() : tPortal('settingsPanel.notInstalled', { provider: 'OpenCode' });
       let poolModels = auth.modelPool?.models || [];
       if (!auth.installed) {
         status = 'error';
@@ -769,7 +794,7 @@ export class SettingsPanel extends Symbiote {
       if (auth.credentialProviders?.length) details.push(`Credentials: ${auth.credentialProviders.join(', ')}`);
       if (auth.credentialStoreUnreadable) details.push('Credential store unreadable');
     } else if (this._activeProvider === 'claude') {
-      title = auth.installed ? `Claude Code ${auth.version || ''}`.trim() : 'Claude Code not installed';
+      title = auth.installed ? `Claude Code ${auth.version || ''}`.trim() : tPortal('settingsPanel.notInstalled', { provider: 'Claude Code' });
       if (!auth.installed) {
         status = 'error';
       } else if (auth.authenticated) {
@@ -1082,22 +1107,22 @@ export class SettingsPanel extends Symbiote {
   }
 
   async _saveProviderModels() {
-    this._setModelStatus(tPortal('text.saving'), "muted");
+    this._setModelStatus(tPortal('text.saving'), 'muted');
     try {
       await fetch('/api/settings/models', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ provider: this._activeProvider, models: this._userModels[this._activeProvider] || [] })
       });
-      this._setModelStatus(tPortal('text.saveSuccessful'), "success");
+      this._setModelStatus(tPortal('text.saveSuccessful'), 'success');
     } catch (e) {
-      this._setModelStatus(`Error: ${e.message}`, "error");
+      this._setModelStatus(`Error: ${e.message}`, 'error');
     }
   }
 
   async _syncFromCli() {
     let btn = this.ref.syncCliBtn;
-    renderIconTextButton(btn, "sync", tPortal('text.discovering'), true);
+    renderIconTextButton(btn, 'sync', tPortal('text.discovering'), true);
     btn.disabled = true;
     try {
       let response = await fetch('/api/settings/models/refresh', { method: 'POST' });
@@ -1114,21 +1139,30 @@ export class SettingsPanel extends Symbiote {
         let details = Object.values(r.errors || {}).join(' · ') || `HTTP ${response.status}`;
         throw new Error(details);
       }
-      this._setModelStatus(`Discovered ${r.count} OpenCode and ${r.codexCount || 0} Codex models`, "accent");
+      // Only the offered providers are named: a provider the policy disables was not asked for its models.
+      let offered = this._providers ?? MODEL_PROVIDERS;
+      let found = [
+        offered.includes('opencode') ? tPortal('settings.discoveredOpencode', { count: r.count || 0 }) : '',
+        offered.includes('codex') ? tPortal('settings.discoveredCodex', { count: r.codexCount || 0 }) : '',
+      ].filter(Boolean);
+      this._setModelStatus(found.length ? tPortal('settings.discovered', { list: found.join(', ') }) : tPortal('settings.discoveryNone'), 'accent');
     } catch (e) {
-      this._setModelStatus(`Sync failed: ${e.message}`, "error");
+      this._setModelStatus(`Sync failed: ${e.message}`, 'error');
     } finally {
-      renderIconTextButton(btn, "sync", tPortal('text.discoverUpdate'));
+      renderIconTextButton(btn, 'sync', tPortal('text.discoverUpdate'));
       btn.disabled = false;
     }
   }
   
+  // An error stays until the next status; other statuses fade.
   _setModelStatus(msg, kind) {
     setStatus(this.ref.modelStatus, msg, kind);
-    setTimeout(() => { if (this.ref.modelStatus.textContent === msg) this.ref.modelStatus.textContent = ''; }, 3000);
+    clearTimeout(this._modelStatusTimer);
+    if (kind === 'error') return;
+    this._modelStatusTimer = setTimeout(() => { if (this.ref.modelStatus.textContent === msg) this.ref.modelStatus.textContent = ''; }, 3000);
   }
 }
 
 SettingsPanel.template = template;
 SettingsPanel.rootStyles = cssShared + cssLocal;
-SettingsPanel.reg("pg-settings-panel");
+SettingsPanel.reg('pg-settings-panel');

@@ -2,6 +2,11 @@
 
 This project follows release notes through git history, npm versions, and tagged releases.
 
+## 1.0.0-alpha.6
+
+- Coordinators can choose when to apply verified Development updates in the desktop app.
+- Agent Portal refreshes technical context when the bundled project graph changes.
+
 ## 1.0.0-alpha.4
 
 - Current published npm package version.

@@ -1,31 +1,44 @@
 // @ctx claude.ctx
 import { spawn } from 'node:child_process';
 import { createClaudeDirectEnv } from '../../../packages/agent-pool-mcp/src/runner/provider-config.js';
+import { claudeRunControls, claudeRunGuard } from '../../../packages/agent-pool-mcp/src/runner/claude-run-guard.js';
+import { claudeRunObservation } from '../../../packages/agent-pool-mcp/src/runner/provider-availability.js';
+import { createModelWatch } from '../../../packages/agent-pool-mcp/src/runner/model-watch.js';
+import { instructionParts, teamInstructions } from '../../../packages/agent-pool-mcp/src/runner/team-instructions.js';
+import {
+  createClaudeStreamNormalizer,
+  extractToolCalls,
+  extractToolResults,
+  routeViolationEvent,
+} from '../../../packages/agent-pool-mcp/src/runner/claude-stream-events.js';
+import { extractClaudeResponseText } from '../../../packages/agent-pool-mcp/src/runner/claude-usage.js';
 
 let DEFAULT_TIMEOUT_SEC = 300;
 
 /**
- * Extract structured content blocks from Claude stream-json events.
- * Returns an array of { type, text?, name?, input?, result? } blocks.
+ * The run's main-thread text and tool calls in order, each call with its result matched by id (the shared
+ * Agent Pool stream contract, claude-stream-events.js).
  * @param {Array} events - raw stream-json events
- * @returns {Array}
+ * @returns {Array<{type: string, text?: string, name?: string, input?: object, id?: string|null, result?: string}>}
  */
 function extractContentBlocks(events) {
+  let results = new Map(extractToolResults(events).map(result => [result.id, result.output]));
+  let calls = extractToolCalls(events);
   let blocks = [];
   for (let ev of events) {
-    if (ev.type === 'assistant' && ev.message?.content) {
-      for (let block of ev.message.content) {
-        if (block.type === 'text' && block.text) {
-          blocks.push({ type: 'text', text: block.text });
-        } else if (block.type === 'tool_use') {
-          blocks.push({ type: 'tool_use', name: block.name, input: block.input, id: block.id });
-        }
-      }
-    } else if (ev.type === 'tool_result' || ev.type === 'result_tool_use') {
-      // Match tool result to its call by id
-      let existingTool = blocks.find(b => b.type === 'tool_use' && b.id === ev.tool_use_id);
-      if (existingTool) {
-        existingTool.result = ev.content?.map?.(c => c.text)?.join('') ?? ev.output ?? '';
+    if (ev.type !== 'assistant' || !Array.isArray(ev.message?.content) || ev.parent_tool_use_id) continue;
+    for (let block of ev.message.content) {
+      if (block.type === 'text' && block.text) {
+        blocks.push({ type: 'text', text: block.text });
+      } else if (block.type === 'tool_use') {
+        let call = calls.find(item => item.id === block.id);
+        blocks.push({
+          type: 'tool_use',
+          name: block.name,
+          input: call?.args ?? block.input,
+          id: block.id,
+          ...(results.has(block.id) ? { result: results.get(block.id) } : {}),
+        });
       }
     }
   }
@@ -48,30 +61,42 @@ export function createClaudeAdapter(config = {}) {
     type: 'claude',
     get busy() { return busy; },
 
-    async run({ prompt, cwd, model, timeout }) {
+    async run({ prompt, cwd, model, timeout, reasoningEffort, stage = 'chat', routing = null }) {
       busy = true;
       try {
-        const { getGlobalTeamRules } = await import('../server/context-injector.js');
-        const rules = getGlobalTeamRules();
-        let finalPrompt = prompt;
-        if (rules) {
-          finalPrompt = `[GLOBAL TEAM CONTEXT AND RULES]\n${rules}\n[/GLOBAL TEAM CONTEXT AND RULES]\n\nTask:\n${prompt}`;
-        }
+        // As on the Agent Pool path: team rules go to the system channel, never into the task text, and a
+        // local rules file is marked as a local fallback (team-instructions.js). The run's events say which.
+        let systemParts = instructionParts();
+        let instructionSource = teamInstructions(null).source;
 
         return await new Promise((resolve) => {
           // The portal configures no MCP servers for these runs; --strict-mcp-config keeps the profile's own
           // (plugin servers, claude.ai connectors) out of them.
           let args = [
-            '-p', finalPrompt,
+            '-p', prompt,
             '--output-format', 'stream-json',
+            '--verbose',
             '--strict-mcp-config',
           ];
+          if (systemParts.length > 0) {
+            args.push('--append-system-prompt', systemParts.join('\n\n'));
+            args.push('--system-prompt-snapshot', 'off');
+          }
 
           let effectiveModel = model || config.model;
           if (effectiveModel === 'default') effectiveModel = null;
           if (effectiveModel) {
             args.push('--model', effectiveModel);
           }
+          // Native sub-agents and helper calls follow the same policy as Agent Pool runs.
+          let guard = claudeRunGuard({
+            stage,
+          });
+          // A requested effort counts only under a standing one, which caps it (modelRouting.reasoningEffort).
+          let controls = claudeRunControls(guard, {
+            effort: guard.effort ? reasoningEffort : null,
+          });
+          args.push(...controls.args);
 
           let timeoutMs = (timeout ?? DEFAULT_TIMEOUT_SEC) * 1000;
 
@@ -81,7 +106,7 @@ export function createClaudeAdapter(config = {}) {
               ...process.env,
               TERM: 'dumb',
               CI: '1',
-              ...(effectiveModel ? { ANTHROPIC_SMALL_FAST_MODEL: effectiveModel } : {}),
+              ...controls.env,
             }),
             stdio: ['pipe', 'pipe', 'pipe'],
             detached: true,
@@ -90,6 +115,43 @@ export function createClaudeAdapter(config = {}) {
           childProc = spawn('claude', args, spawnOpts);
 
           let events = [];
+          let watchedRoute = routing ?? {
+            model: effectiveModel,
+            provider: 'claude',
+          };
+          let normalizer = createClaudeStreamNormalizer({
+            requestedModel: watchedRoute.model ?? null,
+            subagentModel: guard.subagents?.model ?? null,
+          });
+          // The run's events in the Agent Pool contract, for the chat history (operation-routes.js).
+          let runEvents = [{
+            type: 'run_instructions',
+            source: instructionSource,
+            channel: systemParts.length > 0 ? 'system' : null,
+            chars: {
+              teamInstructions: 0,
+              runContext: 0,
+              systemPrompt: 0,
+            },
+            resumed: false,
+          }];
+          // The same live check as Agent Pool runs: an API key login, paid credits or an unauthorized model
+          // stop the run at its report (model-watch.js). Events from the violating one on are not the answer.
+          let violation = null;
+          let violationIndex = -1;
+          let answerEvents = () => violationIndex >= 0 ? events.slice(0, violationIndex) : events;
+          let watch = createModelWatch({
+            route: watchedRoute,
+            subagentModel: guard.subagents?.model ?? null,
+            onStop: (stop) => {
+              violation = stop;
+              violationIndex = events.length - 1;
+              runEvents.push(routeViolationEvent(stop, watchedRoute));
+              if (childProc?.pid) {
+                try { process.kill(-childProc.pid, 'SIGTERM'); } catch (e) { console.warn('[claude] kill failed:', e.message); }
+              }
+            },
+          });
           let stderrData = '';
           let buffer = '';
           let timeoutHandle;
@@ -101,17 +163,15 @@ export function createClaudeAdapter(config = {}) {
               timeoutHandle = null;
               resolved = true;
 
-              let responseText = events
-                .filter((e) => e.type === 'assistant')
-                .map((e) => e.message?.content?.map(b => b.text)?.join('') ?? '')
-                .join('\n');
+              let responseText = extractClaudeResponseText(answerEvents());
 
               resolve({
                 response: responseText || '⏳ Timeout reached. Partial results returned.',
                 exitCode: null,
                 errors: stderrData ? [stderrData] : [],
                 totalEvents: events.length,
-                events: extractContentBlocks(events),
+                events: extractContentBlocks(answerEvents()),
+                runEvents,
               });
 
               if (childProc && childProc.pid) {
@@ -127,11 +187,16 @@ export function createClaudeAdapter(config = {}) {
             for (let line of lines) {
               let trimmed = line.trim();
               if (!trimmed) continue;
+              let parsed;
               try {
-                events.push(JSON.parse(trimmed));
+                parsed = JSON.parse(trimmed);
               } catch (e) {
                 // Ignore partial JSON chunks during stream
+                continue;
               }
+              events.push(parsed);
+              watch.observe(parsed);
+              if (!violation) runEvents.push(...normalizer.normalize(parsed).filter(event => event.type !== 'message' && event.type !== 'tool_use' && event.type !== 'tool_result'));
             }
           });
 
@@ -149,19 +214,19 @@ export function createClaudeAdapter(config = {}) {
               try { events.push(JSON.parse(buffer.trim())); } catch (e) { console.warn('[claude] final parse error:', e.message); }
             }
 
-            // Claude stream-json: result event has the final response
-            let resultEvent = events.find((e) => e.type === 'result');
-            let assistantMessages = events
-              .filter((e) => e.type === 'assistant')
-              .map((e) => e.message?.content?.map(b => b.text)?.join('') ?? '');
             let errors = events.filter((e) => e.type === 'error');
 
             resolve({
-              response: resultEvent?.result ?? assistantMessages.join(''),
+              response: extractClaudeResponseText(answerEvents()),
               exitCode: code,
-              errors: errors.map((e) => e.error?.message ?? JSON.stringify(e)).concat(stderrData ? [stderrData] : []),
+              errors: (violation ? [violation.message] : [])
+                .concat(errors.map((e) => e.error?.message ?? JSON.stringify(e)))
+                .concat(stderrData ? [stderrData] : []),
               totalEvents: events.length,
-              events: extractContentBlocks(events),
+              events: extractContentBlocks(answerEvents()),
+              runEvents,
+              observed: claudeRunObservation(events),
+              ...(violation ? { routeViolation: violation } : {}),
             });
           });
 

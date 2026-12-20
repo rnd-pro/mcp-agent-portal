@@ -1,5 +1,8 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { selectNarrationPhrase } from 'symbiote-ui';
+import { resetLocalization } from 'symbiote-ui/locale';
+import { configurePortalLocalization } from '../../web/common/localization.js';
 
 import {
   buildCardStageEvent,
@@ -70,14 +73,38 @@ describe('board notification source — column mapping', () => {
 });
 
 describe('board notification source — event composition', () => {
-  it('builds a card stage event with title + localized stage label params', () => {
-    let b = board([{ id: 'c1', title: 'Fix login', columnId: 'in-progress' }]);
+  it('keeps the visual title and speaks the source task number', () => {
+    let b = board([{
+      id: 'task-912', title: 'Fix login', row: 7, columnId: 'in-progress',
+      metadata: { tracker: { taskNumber: '0030' } },
+    }]);
     let event = buildCardStageEvent(b, b.cards[0], 'in-progress');
     assert.equal(event.type, 'task.started');
     assert.equal(event.stage, 'execute');
-    assert.equal(event.cardId, 'c1');
+    assert.equal(event.cardId, 'task-912');
     assert.equal(event.message, 'Fix login');
-    assert.deepEqual(event.params, { title: 'Fix login', stage: 'In Progress' });
+    assert.deepEqual(event.params, { title: '0030', stage: 'In Progress' });
+  });
+
+  it('uses a neutral localized reference for missing or invalid numbers', () => {
+    try {
+      for (let [locale, reference] of [
+        ['en', 'unnumbered'], ['ru', 'без номера'], ['es', 'sin número'],
+      ]) {
+        configurePortalLocalization({ settings: { localization: { mode: locale } } });
+        for (let taskNumber of [undefined, '30x']) {
+          let b = board([{
+            id: 'task-912', title: 'Private title', row: 7, columnId: 'ready',
+            metadata: { tracker: { taskNumber } },
+          }]);
+          let event = buildCardStageEvent(b, b.cards[0], 'ready');
+          assert.equal(event.message, 'Private title');
+          assert.equal(event.params.title, reference);
+        }
+      }
+    } finally {
+      resetLocalization();
+    }
   });
 
   it('derives the stage label from the board column title', () => {
@@ -107,13 +134,27 @@ describe('board notification source — transition diff', () => {
   });
 
   it('emits a transition event when a card changes column', () => {
-    let prev = board([{ id: 'c1', title: 'Fix login', columnId: 'ready' }]);
-    let curr = board([{ id: 'c1', title: 'Fix login', columnId: 'in-progress' }]);
+    let card = {
+      id: 'c912', title: 'Fix login', row: 7, metadata: { tracker: { taskNumber: '30' } },
+    };
+    let prev = board([{ ...card, columnId: 'ready' }]);
+    let curr = board([{ ...card, columnId: 'in-progress' }]);
     let events = diffBoardTransitions(prev, curr);
     assert.equal(events.length, 1);
     assert.equal(events[0].type, 'task.started');
     assert.equal(events[0].columnId, 'in-progress');
-    assert.equal(events[0].params.title, 'Fix login');
+    assert.equal(events[0].params.title, '30');
+    let phrase = selectNarrationPhrase({ ...events[0], locale: 'en', depth: 'terse', random: () => 0 });
+    assert.equal(phrase, '30 started');
+  });
+
+  it('renders the destination stage in a moved phrase without exposing task text', () => {
+    let card = { id: 'c912', title: 'Private title', metadata: { tracker: { taskNumber: '30' } } };
+    let prev = board([{ ...card, columnId: 'ready' }]);
+    let curr = board([{ ...card, columnId: 'quality-audit' }]);
+    let events = diffBoardTransitions(prev, curr);
+    let phrase = selectNarrationPhrase({ ...events[0], locale: 'en', depth: 'terse', random: () => 0 });
+    assert.equal(phrase, '30 → Quality Audit');
   });
 
   it('does not emit for cards resting in the same column across loads', () => {

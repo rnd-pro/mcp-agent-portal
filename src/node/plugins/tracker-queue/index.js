@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -6,15 +7,21 @@ import { createBoardDispatcher } from '../../tracker-queue/board-dispatcher.js';
 import { createTaskSource } from '../../tracker-queue/task-sources.js';
 import '../../tracker-queue/google-sheets-source.js';
 import { createTrackerQueue } from '../../tracker-queue/tracker-queue.js';
+import { registerAmendment, unregisterAmendment } from '../../tracker-queue/amendments.js';
+import { registerRedelivery, unregisterRedelivery } from '../../tracker-queue/redeliveries.js';
+import { readOwnerPause, writeOwnerPause } from '../../tracker-queue/owner-pause.js';
 import { getWorkflowBoardService } from '../../workflow-board-service.js';
-import { portalStateDir } from '../../ops/portal-paths.js';
+import { portalSettingsDir, portalStateDir } from '../../ops/portal-paths.js';
+import { withFileLockSync, writeJsonAtomic } from '../../ops/file-lock.js';
+import { runtimeFence } from '../../runtime-continuity/runtime-continuity.js';
 
 /** Only one backend sharing a portal config runs this plugin (see PluginLoader). */
 export const singleton = true;
 
 let timer = null;
 let running = false;
-let polling = false;
+/** @type {Promise<void>|null} */
+let polling = null;
 let tickNow = null;
 /** @type {{ since: number, message: string } | null} */
 let authRequired = null;
@@ -24,6 +31,14 @@ let watching = null;
 let lastPoll = null;
 /** @type {{ at: number, taskIds: string[] } | null} */
 let lastClaim = null;
+/** @type {{ since: number, reason: string } | null} a runtime drain holds intake: no poll, no claim, no row write */
+let intakePaused = null;
+/** @type {{ since: number } | null} the owner's pause: running tasks go on, no ready row is claimed */
+let ownerPause = null;
+/** @type {string | null} */
+let ownerPauseDir = null;
+/** @type {{ reason: string, pinnedStateDir: string } | null} */
+let refused = null;
 
 /**
  * Whether the running queue lost its task source's sign-in (a poll failed with `google_auth_required`).
@@ -39,7 +54,7 @@ export function queueAuthState() {
 
 /**
  * What the workflow board shows about the queue: the auth state, what it watches and the last poll.
- * @returns {ReturnType<typeof queueAuthState> & { watching: typeof watching, lastPoll: typeof lastPoll, lastClaim: typeof lastClaim }}
+ * @returns {ReturnType<typeof queueAuthState> & { watching: typeof watching, lastPoll: typeof lastPoll, lastClaim: typeof lastClaim, ownerPause: typeof ownerPause }}
  */
 export function queueStatus() {
   return {
@@ -47,7 +62,59 @@ export function queueStatus() {
     watching,
     lastPoll,
     lastClaim,
+    intakePaused,
+    ownerPause,
+    refused,
   };
+}
+
+function requireRunningQueue() {
+  if (!running) throw new Error('No tracker queue runs in this backend, so the owner pause has nothing to hold. Enable the tracker-queue plugin and restart the portal.');
+}
+
+/**
+ * The owner's pause: running tasks keep their claims and write their results, but no ready row is claimed. Saved in
+ * the queue's state directory, so it holds through a restart or handover until resumed.
+ * @returns {{ since: number }}
+ */
+export function pauseOwnerIntake() {
+  requireRunningQueue();
+  if (!ownerPause) {
+    let pause = {
+      since: Date.now(),
+    };
+    writeOwnerPause(ownerPauseDir, pause);
+    ownerPause = pause;
+  }
+  return ownerPause;
+}
+
+/**
+ * Clears the owner's pause and polls at once, so a ready row is claimed without a restart.
+ * @returns {void}
+ */
+export function resumeOwnerIntake() {
+  requireRunningQueue();
+  writeOwnerPause(ownerPauseDir, null);
+  ownerPause = null;
+  tickNow?.();
+}
+
+/**
+ * Hold tracker intake for a runtime drain: polls stop (no claim, no row write) until resumed or the process ends.
+ * @param {string} reason
+ */
+export function pauseIntake(reason) {
+  intakePaused = {
+    since: Date.now(),
+    reason,
+  };
+  return polling;
+}
+
+export function resumeIntake() {
+  intakePaused = null;
+  tickNow?.();
 }
 
 /** A new sign-in resolves the loss; the next poll (started now) raises it again if the source still refuses. */
@@ -92,6 +159,52 @@ export function defaultInstallationId(env = process.env) {
 }
 
 /**
+ * The installation id of the tracker queue, pinned beside the settings: the first backend that runs the queue
+ * records its id and state directory, and every later backend of this machine reuses the id (a staged build
+ * on the same state adopts its claims and journal). A backend with another state directory refuses to run the
+ * queue: its separate journal would take the pinned installation's tasks again (a second card, a duplicate run).
+ * @param {object} [options]
+ * @param {string} [options.settingsDir]
+ * @param {string} [options.stateDir]
+ * @param {string} [options.configured] the installation id named in the plugin config
+ * @param {NodeJS.ProcessEnv} [options.env]
+ * @returns {{ installationId: string, refused: { reason: string, pinnedStateDir: string } | null }}
+ */
+export function pinnedInstallation({ settingsDir = portalSettingsDir(), stateDir = portalStateDir(), configured, env = process.env } = {}) {
+  let file = path.join(settingsDir, 'tracker-queue', 'installation.json');
+  return withFileLockSync(`${file}.lock`, () => {
+    let pin = null;
+    try {
+      pin = JSON.parse(fs.readFileSync(file, 'utf8'));
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+    }
+    if (!pin) {
+      pin = {
+        installationId: configured || defaultInstallationId(env),
+        stateDir: path.resolve(stateDir),
+        pinnedAt: Date.now(),
+      };
+      writeJsonAtomic(file, pin);
+    }
+    let installationId = configured || pin.installationId;
+    if (path.resolve(stateDir) !== pin.stateDir) {
+      return {
+        installationId,
+        refused: {
+          reason: 'state_dir_mismatch',
+          pinnedStateDir: pin.stateDir,
+        },
+      };
+    }
+    return {
+      installationId,
+      refused: null,
+    };
+  });
+}
+
+/**
  * With `onlyInstallation` set, only that installation runs the queue (the one holding the task source's
  * sign-in), and other backends sharing the portal config do not even take the singleton lease.
  * @param {{ onlyInstallation?: string }} config
@@ -104,8 +217,9 @@ export function runsHere(config) {
 /**
  * Tracker queue plugin. Config (`plugins["tracker-queue"]` in the portal config):
  * `workerId`, `source` ({ type, ... }), optional `installationId`, `onlyInstallation`, `fields`, `skipStatuses`,
- * `eligibleStatuses`, `claimedPatch`, `donePatch`, `failedPatch`, `dateFormat`, `notifications`, `concurrency`,
- * `leaseTtlMs`, `settleMs`, `maxWriteLagMs`, `pollIntervalMs`, `boardId`, `columnId`, `autoRun`, `contextFields`.
+ * `eligibleStatuses`, `claimedPatch`, `donePatch`, `failedPatch`, `waitingPatch`, `dateFormat`, `notifications`, `concurrency`,
+ * `leaseTtlMs`, `settleMs`, `maxWriteLagMs`, `pollIntervalMs`, `boardId`, `columnId`, `autoRun`, `contextFields`, `cardFields`,
+ * `allowedProjectRoots`, `inputFields`, `statusEvents`, `coalesceMs`.
  * A Google Sheets source reaches Google through the google-workspace plugin's service.
  * @param {{ mcpProxy?: object, services?: { get: (name: string) => any } }} portalAPI
  * @param {object} config
@@ -116,31 +230,50 @@ export async function init(portalAPI, config, scope) {
     console.error('[tracker-queue] workerId and source are required; the queue is off.');
     return;
   }
+  let onAlert = alert => portalAPI.mcpProxy?.pluginLoader?.dispatchAlert(alert);
+  let installation = pinnedInstallation({
+    configured: config.installationId,
+  });
+  if (installation.refused) {
+    refused = installation.refused;
+    onAlert({
+      type: 'tracker',
+      reason: 'installation_state_mismatch',
+      message: `The tracker queue of installation ${installation.installationId} keeps its journal in ${refused.pinnedStateDir}; this backend uses another state directory and does not take tracker tasks.`,
+    });
+    console.error(`[tracker-queue] not started: installation ${installation.installationId} is pinned to ${refused.pinnedStateDir}`);
+    return;
+  }
+  let queueStateDir = path.join(portalStateDir(), 'tracker-queue');
+  ownerPauseDir = queueStateDir;
+  ownerPause = readOwnerPause(queueStateDir);
   let source = createTaskSource(config.source, {
     services: scope?.services ?? portalAPI.services,
   });
-  let onAlert = alert => portalAPI.mcpProxy?.pluginLoader?.dispatchAlert(alert);
   let dispatcher = createBoardDispatcher({
     service: getWorkflowBoardService(portalAPI.mcpProxy ?? null),
     boardId: config.boardId,
     columnId: config.columnId,
     sourceId: source.id,
+    owner: config.workerId,
     autoRun: config.autoRun,
     contextFields: config.contextFields,
+    cardFields: config.cardFields,
+    allowedProjectRoots: config.allowedProjectRoots,
     onAlert,
   });
   let queue = createTrackerQueue({
     ...config,
     source,
     dispatcher,
-    installationId: config.installationId || defaultInstallationId(),
-    stateDir: path.join(portalStateDir(), 'tracker-queue'),
+    installationId: installation.installationId,
+    stateDir: queueStateDir,
+    fence: runtimeFence(),
+    claimsHeld: () => ownerPause !== null || intakePaused !== null,
     onAlert,
   });
 
-  let tick = async () => {
-    if (polling) return;
-    polling = true;
+  let poll = async () => {
     try {
       let result = await queue.poll();
       if (!result.busy) noteAuthOutcome(null, onAlert);
@@ -164,9 +297,12 @@ export async function init(portalAPI, config, scope) {
       };
       noteAuthOutcome(error, onAlert);
       console.error('[tracker-queue] poll failed:', error.message);
-    } finally {
-      polling = false;
     }
+  };
+  let tick = () => {
+    if (polling || intakePaused) return polling ?? Promise.resolve();
+    polling = poll().finally(() => { polling = null; });
+    return polling;
   };
   let baseMs = config.pollIntervalMs ?? 60_000;
   // A source with a daily request budget stretches the interval so the queue leaves room for agents.
@@ -179,6 +315,13 @@ export async function init(portalAPI, config, scope) {
     timer.unref?.();
   };
   tickNow = tick;
+  // An owner's scope amendment is written to the row and picked up by the next poll, started now.
+  registerAmendment(source.id, async (args) => {
+    let result = await queue.amendInput(args);
+    if (result.ok) tickNow?.();
+    return result;
+  });
+  registerRedelivery(source.id, args => queue.redeliver(args));
   running = true;
   watching = {
     sourceId: source.id,
@@ -189,7 +332,15 @@ export async function init(portalAPI, config, scope) {
   console.error(`[tracker-queue] watching ${source.id} as ${queue.owner}`);
 }
 
+/**
+ * Stops the queue and forgets its runtime state; the owner's saved pause stays on disk for the next start.
+ * @returns {Promise<void>}
+ */
 export async function destroy() {
+  if (watching) {
+    unregisterAmendment(watching.sourceId);
+    unregisterRedelivery(watching.sourceId);
+  }
   running = false;
   if (timer) clearTimeout(timer);
   timer = null;
@@ -198,6 +349,10 @@ export async function destroy() {
   watching = null;
   lastPoll = null;
   lastClaim = null;
+  intakePaused = null;
+  ownerPause = null;
+  ownerPauseDir = null;
+  refused = null;
 }
 
 export default {

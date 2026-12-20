@@ -4,42 +4,94 @@ pg-group-manager {
   display: block;
 }
 
+/* Each policy section shows the parts of the policy editor that name it in data-section (ResourcePolicy.tpl.js);
+   Capabilities has its own layer and Save. */
+pg-group-manager {
+  &[data-section="models"] pg-resource-policy [data-section]:not([data-section~="models"]),
+  &[data-section="routing"] pg-resource-policy [data-section]:not([data-section~="routing"]),
+  &[data-section="roles"] pg-resource-policy [data-section]:not([data-section~="roles"]),
+  &[data-section="capabilities"] pg-resource-policy [data-section]:not([data-section~="capabilities"]),
+  &[data-section="operations"] pg-resource-policy [data-section]:not([data-section~="operations"]) {
+    display: none;
+  }
+
+  .gm-sections {
+    flex: 1;
+    min-width: 0;
+
+    [data-unsaved]::after {
+      content: '';
+      display: inline-block;
+      inline-size: var(--sn-step-3);
+      block-size: var(--sn-step-3);
+      margin-inline-start: var(--sn-step-2);
+      vertical-align: middle;
+      border-radius: var(--sn-radius-full);
+      background: var(--sn-sys-warning);
+    }
+  }
+}
+
 .gm-root {
   height: 100%;
   display: flex;
   flex-direction: column;
   background: var(--sn-sys-surface-panel);
   color: var(--sn-sys-on-surface);
-}
 
-.gm-toolbar {
-  height: 48px;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 0 14px;
-  border-bottom: 1px solid var(--sn-sys-outline);
-  background: var(--sn-sys-surface);
-  flex-shrink: 0;
+  > sn-async-state {
+    display: flex;
+    flex-direction: column;
+    flex: 1;
+    min-height: 0;
+
+    &[hidden] {
+      display: none;
+    }
+  }
 }
 
 .gm-status {
-  font-size: 12px;
+  margin-inline-start: auto;
   color: var(--sn-sys-success);
-  margin-left: auto;
+  font-size: var(--sn-header-section-title-size);
+
+  &[error] {
+    color: var(--sn-sys-danger);
+  }
 }
 
-.gm-title {
+.gm-group-tabs {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
-  color: var(--sn-sys-on-surface);
-  font-size: 14px;
-  font-weight: 600;
+  gap: var(--sn-step-4);
+  padding: var(--sn-step-4) var(--sn-step-6);
+  border-bottom: 1px solid var(--sn-sys-outline);
+
+  &[hidden] {
+    display: none;
+  }
+
+  [data-host-active]::after {
+    content: '';
+    inline-size: var(--sn-step-3);
+    block-size: var(--sn-step-3);
+    margin-inline-start: var(--sn-step-2);
+    border-radius: var(--sn-radius-full);
+    background: var(--sn-sys-success);
+  }
+
+  .drag-over {
+    outline: 1px dashed var(--sn-sys-accent);
+  }
 }
 
-.gm-title .material-symbols-outlined {
-  color: var(--sn-sys-accent);
+.gm-group-tabs-actions {
+  margin-inline-start: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sn-step-3);
 }
 
 .gm-board {
@@ -57,7 +109,7 @@ pg-group-manager {
   --sn-kanban-column-bg: var(--sn-sys-surface);
 }
 
-.gm-unassigned {
+.gm-agents {
   display: grid;
   grid-template-columns: 128px minmax(0, 1fr);
   gap: 10px;
@@ -65,6 +117,10 @@ pg-group-manager {
   padding: 10px 12px;
   border-bottom: 1px solid var(--sn-sys-outline);
   background: var(--sn-sys-surface);
+
+  &[hidden] {
+    display: none;
+  }
 }
 
 .gm-board .sn-kanban-column-header {
@@ -73,7 +129,7 @@ pg-group-manager {
 
 .gm-board .sn-kanban-column-body {
   display: grid;
-  grid-template-rows: auto auto minmax(0, 1fr) auto;
+  grid-template-rows: auto minmax(0, 1fr) auto;
 }
 
 .gm-column-head {
@@ -86,10 +142,10 @@ pg-group-manager {
 }
 
 .gm-column-head h2 {
-  margin: 0 0 4px 0;
-  font-size: 13px;
-  font-weight: 650;
-  color: var(--sn-sys-on-surface);
+  margin: 0 0 var(--sn-step-2) 0;
+  font-size: var(--sn-kanban-title-size);
+  font-weight: var(--sn-kanban-title-weight);
+  color: var(--sn-kanban-title-color);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -133,21 +189,6 @@ pg-group-manager {
   gap: 8px;
   padding: 10px 12px;
   border-bottom: 1px solid var(--sn-sys-outline);
-}
-
-.gm-agent-section {
-  padding: 10px;
-  border-bottom: 1px solid var(--sn-sys-outline);
-  background: color-mix(in srgb, var(--sn-sys-surface-raised) 72%, transparent);
-}
-
-.gm-section-label {
-  margin-bottom: 8px;
-  color: var(--sn-sys-on-surface-dim);
-  font-size: 10px;
-  font-weight: 650;
-  letter-spacing: 0;
-  text-transform: uppercase;
 }
 
 .gm-agent-list {
@@ -260,6 +301,21 @@ pg-group-manager {
   color: var(--sn-sys-on-surface-dim);
   font-size: 11px;
   text-align: center;
+}
+
+.gm-tolerances {
+  grid-column: 1 / -1;
+}
+
+.gm-tolerances summary {
+  cursor: pointer;
+  color: var(--sn-sys-on-surface-dim);
+  font-size: var(--sn-text-sm);
+}
+
+.gm-tolerances label {
+  display: block;
+  margin-top: var(--sn-space-sm);
 }
 
 .gm-column-config label,

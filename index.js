@@ -5,7 +5,9 @@ import { claimStdoutForEndpoint, supervisorPid, watchSupervisor } from './src/no
 // A desktop shell supervising this backend, `--web` or PORTAL_WEB_ONLY=1 run the web backend even without a TTY;
 // otherwise a piped stdin means an IDE MCP client.
 let supervisor = supervisorPid();
-let forceWeb = Boolean(supervisor) || process.argv.includes('--web') || process.env.PORTAL_WEB_ONLY === '1';
+let forceWeb = Boolean(supervisor) || process.env.PORTAL_DESKTOP_MANAGED === '1' ||
+  process.env.PORTAL_DESKTOP_TRIAL !== undefined ||
+  process.argv.includes('--web') || process.env.PORTAL_WEB_ONLY === '1';
 let isIDEMode = !process.stdin.isTTY && !forceWeb;
 let reportEndpoint = supervisor ? claimStdoutForEndpoint() : null;
 
@@ -133,6 +135,22 @@ async function main() {
 
     // Terminal mode: run the backend directly (attached)
     console.log('🌐 Running in web-only mode (no IDE detected)');
+    let desktopRuntime = Boolean(supervisor || process.env.PORTAL_DESKTOP_MANAGED === '1' ||
+      process.env.PORTAL_DESKTOP_TRIAL !== undefined ||
+      process.env.PORTAL_RUNTIME_GENERATION || process.env.PORTAL_RUNTIME_ACTIVATION);
+    let desktopTrial = null;
+    let continuity = null;
+    if (process.env.PORTAL_CONFIG_REQUIRED === '1') {
+      let { readRequiredPortalConfig } = await import('./src/node/ops/config-file.js');
+      readRequiredPortalConfig();
+    }
+    if (desktopRuntime) {
+      process.env.PORTAL_BACKEND = '1';
+      let { beginDesktopTrial } = await import('./src/node/runtime-continuity/desktop-trial.js');
+      desktopTrial = beginDesktopTrial();
+      continuity = await import('./src/node/runtime-continuity/runtime-continuity.js');
+      continuity.claimRuntimeGeneration();
+    }
     const { startWebServer } = await import('./src/node/server/web-server.js');
     
     if (isMaster) {
@@ -145,24 +163,61 @@ async function main() {
       process.env.PORTAL_MODE = 'standalone';
     }
 
-    let { server, proxyManager } = startWebServer(projectRoot);
-    
-    if (connectUrl) {
-      const { startWSClient } = await import('./src/node/discovery/ws-client.js');
-      startWSClient(connectUrl, proxyManager);
-    } else {
-      proxyManager.startAllServers();
+    let { server, proxyManager, networkAccess, startBackgroundServices } =
+      startWebServer(projectRoot, { desktopTrial });
+    if (continuity) {
+      let { getStateGraph } = await import('./src/node/state-graph.js');
+      continuity.attachRuntimeContinuity({
+        stateGraph: getStateGraph(),
+        proxyManager,
+        projectRoot,
+        getPort: () => server.address()?.port ?? null,
+      });
     }
+
+    let workStarted = false;
+    async function startAttachedWork() {
+      if (workStarted || desktopTrial?.held || (!server.listening && (desktopTrial || !connectUrl))) return;
+      workStarted = true;
+      if (desktopTrial) proxyManager.resumeStartupEffects();
+      startBackgroundServices();
+      if (connectUrl) {
+        const { startWSClient } = await import('./src/node/discovery/ws-client.js');
+        startWSClient(connectUrl, proxyManager);
+      } else {
+        // Child agents use this installation's listener even without the shared gateway.
+        let address = server.address();
+        if (!address || typeof address === 'string') throw new Error('Portal listener has no TCP address');
+        proxyManager.portalMcpUrl = `http://127.0.0.1:${address.port}/mcp`;
+        proxyManager.startAllServers();
+      }
+    }
+    function startWork() {
+      startAttachedWork().catch(error => {
+        console.error(`[portal] Startup failed: ${error.message}`);
+        process.exit(1);
+      });
+    }
+    if (server.listening || (connectUrl && !desktopTrial)) startWork();
+    else server.once('listening', startWork);
+    let stopTrialWatch = desktopTrial?.watch(startWork);
 
     // A host-run installation with its own state (the desktop app) sets PORTAL_LOCAL_GATEWAY=off: it must not
     // become the backend that IDE clients and portal.local find, nor remove theirs on exit.
     let usesLocalGateway = process.env.PORTAL_LOCAL_GATEWAY !== 'off';
+    let reportedEndpoint = false;
     const checkInterval = setInterval(() => {
       const addr = server.address();
       if (addr) {
+        if (!reportedEndpoint) {
+          reportEndpoint?.(addr.port);
+          reportedEndpoint = true;
+        }
+        if (desktopTrial?.held) return;
         clearInterval(checkInterval);
-        if (usesLocalGateway) writePortFile(projectRoot, addr.port);
-        reportEndpoint?.(addr.port);
+        if (usesLocalGateway) {
+          writePortFile(projectRoot, addr.port, networkAccess, continuity?.runtimePortFields());
+        }
         console.log(`✅ mcp-agent-portal started. Web UI: http://portal.local/`);
       }
     }, 50);
@@ -171,8 +226,10 @@ async function main() {
     function cleanup() {
       if (shuttingDown) return;
       shuttingDown = true;
+      stopTrialWatch?.();
+      continuity?.runtimeContinuity()?.stop();
       console.error('\n🛑 Shutting down...');
-      if (usesLocalGateway) removePortFile(projectRoot);
+      if (usesLocalGateway && !desktopTrial?.held) removePortFile(projectRoot);
       proxyManager.stopAll();
       setTimeout(() => process.exit(0), 500);
     }

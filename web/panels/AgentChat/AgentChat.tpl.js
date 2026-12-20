@@ -4,7 +4,10 @@ export default html`
 <div class="chat-shell">
   <chat-sidebar></chat-sidebar>
 
-  <chat-workspace class="chat-workspace-view" ref="workspace" sidebar="hidden"></chat-workspace>
+  <div class="task-chat-view">
+    <nav class="task-stage-history" ref="stageHistory" aria-label="Task stages" hidden></nav>
+    <chat-workspace class="chat-workspace-view" ref="workspace" sidebar="hidden"></chat-workspace>
+  </div>
   <div class="composer-action-menu" ref="composerActionMenu" hidden>
     <div class="composer-action-menu-surface">
       <button type="button" class="composer-action-item" data-action="planning" aria-pressed="false" ${{ onclick: 'onComposerActionClick' }}>

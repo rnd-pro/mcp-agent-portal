@@ -81,6 +81,6 @@ describe('dep-graph-routing', () => {
     assert.match(source, /if \(this\._isGraphModeLocked\(\)\) return;/);
     assert.match(source, /if \(this\._isEmbeddedGraphMode\(\)\) return;\s*updateHashParam\(key, value\);/);
     assert.match(source, /return \{ path: '', params: new URLSearchParams\(\) \};/);
-    assert.match(source, /this\._pgCanvasGraph\.setPath\(this\._getGraphRoutePath\(\)\);/);
+    assert.match(source, /this\._pgCanvasGraph\.setPath\(this\._getGraphRoutePath\(\) \|\| findSingleRootGroup\(this\._pgCanvasGraph\.graphDB\) \|\| ''\);/);
   });
 });

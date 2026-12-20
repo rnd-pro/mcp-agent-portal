@@ -1,14 +1,23 @@
 import { tPortal } from '../../common/localization.js';
+import { PANEL_LOCALE_MESSAGES } from '../../common/panel-locales.js';
 import { checkPassed } from '../../../src/iso/workflow-board.js';
+import { workflowTaskNumber } from '../../services/workflow-task-number.js';
+import { awaitsDecisionWithoutAudit } from './workflow-card-inspector-decision.js';
 import {
   latestRun,
   formatDuration,
-  formatTokens,
   relativeTime,
   effectiveStatus,
   isCardActive,
   formatStatusLabel,
 } from './workflow-card-telemetry.js';
+import {
+  childrenChip,
+  modelChip,
+  refusalChip,
+  tokensChip,
+  waitingChip,
+} from './workflow-card-overview.js';
 
 // Pure presentation mapping shared by the board cards, the column headers, and the card inspector.
 // One separated status taxonomy (the sn-kanban-board chip contract, final vocabulary):
@@ -23,6 +32,20 @@ import {
 function asText(value, fallback = '') {
   let out = String(value ?? '').trim();
   return out || fallback;
+}
+
+/**
+ * @param {import('../../services/workflow-task-number.js').WorkflowTaskNumberCard & {title?: unknown}} [card]
+ * @param {string} [fallback]
+ * @returns {string}
+ */
+export function workflowCardDisplayTitle(card = {}, fallback = '') {
+  let title = asText(card.title, fallback);
+  let number = workflowTaskNumber(card);
+  if (!number) return title;
+  let prefix = `#${number}`;
+  if (title.match(/^#(\d+)(?=$|[\s:–—-])/)?.[1] === number) return title;
+  return title ? `${prefix} ${title}` : prefix;
 }
 
 function prettyLabel(value) {
@@ -55,13 +78,16 @@ export function flagLabel(flag) {
 }
 
 const STATE_STATUSES = new Set([
-  'running', 'queued', 'recovering', 'requested', 'started', 'active', 'streaming', 'admitting',
+  'running', 'queued', 'recovering', 'requested', 'started', 'active', 'streaming', 'admitting', 'suspending',
 ]);
 const ERROR_STATUSES = new Set([
   'error', 'failed', 'fail', 'blocked', 'lost', 'cancelled', 'rejected', 'reject',
 ]);
+export const FAILED_RUN_STATUSES = new Set([
+  'error', 'failed', 'fail', 'lost',
+]);
 const WARNING_STATUSES = new Set([
-  'stale', 'needs_resume', 'needs_audit', 'pendingapproval', 'pending_approval', 'paused',
+  'stale', 'needs_resume', 'needs_audit', 'pendingapproval', 'pending_approval', 'paused', 'suspended',
   'recovery_detected', 'needs_decision', 'needs_human', 'needs_permission', 'needs_context',
 ]);
 const POSITIVE_STATUSES = new Set([
@@ -154,8 +180,21 @@ export function auditVerdictChip(card = {}) {
       title: signedBy ? `${passTitle} · ${signedBy}` : passTitle,
     };
   }
+  // A card waiting for a decision before any audit ran has no audit verdict and no run failure to show.
+  if (!auditRejected(audit) && awaitsDecisionWithoutAudit(card)) return null;
   let flags = Array.isArray(card.flags) ? card.flags : [];
   let needsAudit = flags.includes('needs_audit');
+  // No audit ran: an escalation after a failed run is the run's failure, not an audit verdict.
+  if (!auditRejected(audit) && needsAudit && cardHasAuditEscalation(card) && FAILED_RUN_STATUSES.has(String(latestRun(card)?.status ?? ''))) {
+    let state = card?.metadata?.escalation;
+    let reason = asText(state?.detail || state?.lastEscalation?.detail) || asText(state?.kind || state?.lastEscalation?.kind);
+    let failTitle = tPortal('workflow.card.runFailedTitle');
+    return {
+      label: tPortal('workflow.card.runFailed'),
+      kind: 'error',
+      title: reason ? `${failTitle} · ${reason}` : failTitle,
+    };
+  }
   if (auditRejected(audit) || (needsAudit && cardHasAuditEscalation(card))) {
     let state = card?.metadata?.escalation;
     let reason = (audit && typeof audit === 'object' ? asText(audit.reason) : '')
@@ -171,13 +210,16 @@ export function auditVerdictChip(card = {}) {
   return null;
 }
 
-// The meta row: quiet identity/telemetry (tracker task, resource group, project, card kind) plus the one loud
-// exception — an attention-priority chip. Long-form content stays in the inspector.
-export function cardMetaChips(card = {}) {
+// The meta row: quiet identity/telemetry (tracker task, resource group, project in the all-projects view,
+// routed model, child cards, card kind) plus the one loud exception — an attention-priority chip.
+// Long-form content stays in the inspector.
+export function cardMetaChips(card = {}, { showProject = true, projectName = (id) => id } = {}) {
   let group = asText(card.resourceGroup ?? card.raw?.resourceGroup);
-  let trackerTaskId = asText((card.metadata ?? card.raw?.metadata)?.tracker?.taskId);
+  let tracker = (card.metadata ?? card.raw?.metadata)?.tracker;
+  let trackerTaskId = asText(tracker?.taskId);
+  let trackerNumber = workflowTaskNumber(card);
   return [
-    trackerTaskId ? {
+    trackerTaskId && !trackerNumber ? {
       label: trackerTaskId,
       icon: 'table_view',
       kind: '',
@@ -189,33 +231,43 @@ export function cardMetaChips(card = {}) {
       kind: '',
       title: tPortal('workflow.card.groupTitle', { group }),
     } : null,
-    card.projectId ? { label: card.projectId, kind: '' } : null,
-    card.kind ? { label: card.kind, kind: '' } : null,
+    showProject && card.projectId ? {
+      label: projectName(card.projectId),
+      icon: 'folder',
+      kind: '',
+      title: tPortal('workflow.card.projectTitle', { projectId: projectName(card.projectId) }),
+    } : null,
+    modelChip(card),
+    childrenChip(card),
+    card.kind && card.kind !== 'work-item' ? { label: card.kind, kind: '' } : null,
     priorityChip(card.priority),
   ].filter(Boolean);
 }
 
-// Priority-ordered footer candidates: execution state first (what's happening now), then lock/unlock,
-// audit verdict, identity, quiet telemetry, then flags. The caller applies its chip budget + overflow.
+// Priority-ordered footer candidates: execution state first (running, or why the card waits), a routing
+// refusal, then lock/unlock, audit verdict, the stage role, quiet telemetry, then flags. The caller
+// applies its chip budget + overflow.
 export function cardFooterChips(card = {}, { blockedBy = 0, unlocks = 0, agentChip = null } = {}) {
   let liveStatus = effectiveStatus(card);
   let run = latestRun(card);
   let duration = formatDuration(run);
-  let tokens = formatTokens(run?.tokens);
+  let stateChip = liveStatus === 'running' ? null : waitingChip(card);
   let auditChip = auditVerdictChip(card);
+  let awaitsDecision = awaitsDecisionWithoutAudit(card);
   let flagChips = (Array.isArray(card.flags) ? card.flags : [])
-    .filter(flag => !(auditChip && flag === 'needs_audit'))
+    .filter(flag => !((auditChip || awaitsDecision) && flag === 'needs_audit'))
     .slice(0, 2)
     .map(flag => ({ label: flagLabel(flag), kind: flagChipKind(flag) }));
 
   return [
-    liveStatus ? { label: formatStatusLabel(liveStatus), kind: 'state' } : null,
-    blockedBy ? { label: String(blockedBy), icon: 'lock', kind: 'dep-blocked', title: tPortal('workflow.card.blockedByTitle', { count: blockedBy }) } : null,
+    stateChip ?? (liveStatus ? { label: formatStatusLabel(liveStatus), kind: 'state' } : null),
+    refusalChip(card),
+    blockedBy && stateChip?.kind !== 'dep-blocked' ? { label: String(blockedBy), icon: 'lock', kind: 'dep-blocked', title: tPortal('workflow.card.blockedByTitle', { count: blockedBy }) } : null,
     auditChip,
     unlocks ? { label: String(unlocks), icon: 'lock_open', kind: 'dep-unlocks', title: tPortal('workflow.card.unlocksTitle', { count: unlocks }) } : null,
     agentChip,
+    tokensChip(card),
     duration ? { label: duration, icon: 'schedule', kind: '' } : null,
-    tokens ? { label: tPortal('workflow.card.tokens', { tokens }), icon: 'toll', kind: '' } : null,
     ...flagChips,
   ].filter(Boolean);
 }
@@ -236,14 +288,25 @@ function tickerTimestamp(value) {
 // client already holds — the most recent of: (a) the latest run status change, (b) the latest card
 // event, (c) the latest worker return note (metadata.returns), (d) a live lease. Returns
 // `{ label, icon, kind, title }` for the sn-kanban-board ticker row, or null when nothing happened.
-export function deriveCardTicker(card = {}, { now = Date.now() } = {}) {
+// A child's failure routed to its parent: the parent's face names the child and warns, it is not failed itself.
+function childFailureTicker(entry, cardTitle) {
+  let childId = asText(entry?.payload?.fromCardId);
+  if (!entry?.routed || !childId || entry.kind !== 'failed') return null;
+  let title = asText(cardTitle(childId)) || childId;
+  return {
+    text: [tPortal('workflow.ticker.childFailed', { title }), asText(entry.detail)].filter(Boolean).join(': '),
+    kind: 'warning',
+  };
+}
+
+export function deriveCardTicker(card = {}, { now = Date.now(), cardTitle = () => '' } = {}) {
   let best = null;
   // Candidates are considered in source order (run, event, return, lease); a strictly newer
   // timestamp wins, so ties keep the earlier — most authoritative — source.
-  let consider = (ts, actor, text, statusToken) => {
+  let consider = (ts, actor, text, statusToken, kind = null) => {
     if (!ts || !asText(text)) return;
     if (best && ts <= best.ts) return;
-    best = { ts, actor: asText(actor), text: asText(text), statusToken: asText(statusToken) };
+    best = { ts, actor: asText(actor), text: asText(text), statusToken: asText(statusToken), kind };
   };
 
   let run = latestRun(card);
@@ -276,11 +339,13 @@ export function deriveCardTicker(card = {}, { now = Date.now() } = {}) {
     if (ts && (!newestReturn || ts > newestReturn.ts)) newestReturn = { ...entry, ts };
   }
   if (newestReturn) {
+    let childFailure = childFailureTicker(newestReturn, cardTitle);
     consider(
       newestReturn.ts,
-      newestReturn.raisedBy,
-      newestReturn.detail || formatStatusLabel(newestReturn.kind),
+      childFailure ? '' : newestReturn.raisedBy,
+      childFailure?.text ?? (newestReturn.detail || formatStatusLabel(newestReturn.kind)),
       newestReturn.kind,
+      childFailure?.kind,
     );
   }
 
@@ -298,7 +363,7 @@ export function deriveCardTicker(card = {}, { now = Date.now() } = {}) {
   if (!best) return null;
   // A failed/recovery source keeps its severity even on an idle card; otherwise a busy card ticks
   // as live state and a settled one stays quiet.
-  let severity = statusChipKind(best.statusToken);
+  let severity = best.kind ?? statusChipKind(best.statusToken);
   let kind = severity === 'error' || severity === 'warning' || severity === 'state'
     ? severity
     : (isCardActive(card) ? 'state' : '');
@@ -309,6 +374,14 @@ export function deriveCardTicker(card = {}, { now = Date.now() } = {}) {
     rel ? tPortal('workflow.ticker.ago', { time: rel }) : '',
   ].filter(Boolean).join(' · ');
   return { label, icon: TICKER_ICONS[kind], kind, title: label };
+}
+
+// A built-in column keeps its English default title in the board data, so that title is shown in the interface
+// language; a title the owner set is board data and stays as written.
+export function localizedColumnTitle(column = {}) {
+  let key = `workflow.columnTitle.${column.id}`;
+  let english = PANEL_LOCALE_MESSAGES.en[`portal.${key}`];
+  return english && english === column.title ? tPortal(key) : column.title;
 }
 
 const AUTOMATED_BOARD_MODES = new Set(['autonomous', 'armed']);

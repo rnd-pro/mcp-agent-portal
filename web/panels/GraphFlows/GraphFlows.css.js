@@ -19,40 +19,17 @@ pg-graph-flows {
   grid-template-rows: auto minmax(0, 1fr) auto;
 }
 
-.flows-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 10px 12px;
-  border-bottom: 1px solid var(--sn-sys-outline);
-}
-
-.flows-title {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  font-size: 12px;
-  font-weight: 700;
-  text-transform: uppercase;
-}
-
-.flows-title .material-symbols-outlined,
 pg-graph-flows sn-button .material-symbols-outlined {
   font-size: 16px;
 }
 
-.flows-list {
+.flows-region {
+  min-height: 0;
   overflow: auto;
+}
+
+.flows-list {
   padding: 8px;
-}
-
-.flows-empty,
-.flows-error {
-  min-height: var(--sn-empty-state-min-height);
-}
-
-.flows-error {
-  color: var(--sn-sys-danger);
 }
 
 .flows-story {

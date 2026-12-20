@@ -8,5 +8,5 @@
 - Add fields here only when multiple dashboard panels need the same state.
 
 ## Decisions
-- Keeps dashboard state separate from project graph state in `web/state.js`.
+- Keeps dashboard state separate from the Explorer state in `web/explorer-context.js`.
 - Uses simple mutable state plus custom events instead of a larger frontend store.

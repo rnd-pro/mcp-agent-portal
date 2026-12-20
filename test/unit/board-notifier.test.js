@@ -100,13 +100,15 @@ describe('installBoardNotifier', () => {
     doc._widgets.push(widget);
 
     let stop = installBoardNotifier({ documentRef: doc });
-    doc.dispatch('workflow-board-loaded', { board: board('b', [{ id: 'c1', title: 'A', columnId: 'ready' }]) });
+    let card = { id: 'c1', title: 'A', metadata: { tracker: { taskNumber: '30' } } };
+    doc.dispatch('workflow-board-loaded', { board: board('b', [{ ...card, columnId: 'ready' }]) });
     assert.equal(widget.notified.length, 0, 'first load is silent');
 
-    doc.dispatch('workflow-board-loaded', { board: board('b', [{ id: 'c1', title: 'A', columnId: 'in-progress' }]) });
+    doc.dispatch('workflow-board-loaded', { board: board('b', [{ ...card, columnId: 'in-progress' }]) });
     assert.equal(widget.notified.length, 1);
     assert.equal(widget.notified[0].type, 'task.started');
-    assert.equal(widget.notified[0].params.title, 'A');
+    assert.equal(widget.notified[0].params.title, '30');
+    assert.equal(widget.notified[0].message, 'A');
     stop();
   });
 

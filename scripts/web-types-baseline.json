@@ -1,0 +1,75 @@
+{
+  "typescript": "5.9.3",
+  "project": "jsconfig.json",
+  "total": 68,
+  "files": {
+    "src/iso/workflow-board.js": {
+      "TS2322": 1,
+      "TS2339": 17,
+      "TS2365": 1
+    },
+    "web/common/request-scope.js": {
+      "TS2322": 1
+    },
+    "web/components/GoogleWorkspaceSettings/GoogleWorkspaceSettings.js": {
+      "TS2339": 2
+    },
+    "web/components/ProjectTabs/ProjectPicker.js": {
+      "TS2339": 1
+    },
+    "web/panels/AgentChat/chat-event-view.js": {
+      "TS2769": 1
+    },
+    "web/panels/AgentChat/input-state.js": {
+      "TS2339": 7
+    },
+    "web/panels/CodeViewer/CodeViewer.js": {
+      "TS2339": 1
+    },
+    "web/panels/GitChanges/GitChanges.js": {
+      "TS2339": 1
+    },
+    "web/panels/GroupManager/ResourcePolicy.js": {
+      "TS2339": 2
+    },
+    "web/panels/GroupManager/consultation-draft.js": {
+      "TS2339": 1,
+      "TS2345": 1
+    },
+    "web/panels/PipelineManager/PipelineManager.js": {
+      "TS2339": 1
+    },
+    "web/panels/WorkflowBoard/workflow-board-realtime.js": {
+      "TS2769": 1
+    },
+    "web/panels/WorkflowBoard/workflow-board-render-context.js": {
+      "TS2769": 1
+    },
+    "web/panels/WorkflowBoard/workflow-card-inspector-execution.js": {
+      "TS2339": 1
+    },
+    "web/panels/WorkflowBoard/workflow-card-presentation.js": {
+      "TS2339": 4
+    },
+    "web/panels/dep-graph-viewport.js": {
+      "TS2339": 4
+    },
+    "web/panels/dep-graph.js": {
+      "TS2322": 2,
+      "TS2339": 5,
+      "TS2345": 2
+    },
+    "web/router-registry.js": {
+      "TS2353": 1
+    },
+    "web/services/agent-process-graph.js": {
+      "TS2339": 7
+    },
+    "web/services/board-graph.js": {
+      "TS2339": 1
+    },
+    "web/services/workflow-board.js": {
+      "TS2339": 1
+    }
+  }
+}

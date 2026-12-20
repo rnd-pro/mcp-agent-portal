@@ -299,6 +299,7 @@ for (let spec of allSpecs) {
     continue;
   }
   let resolved = resolveSpecifier(spec, 'symbiote-ui', uiDir)
+    || resolvePackageExport(spec, 'symbiote-ui', uiDir)
     || resolveSpecifier(spec, 'symbiote-engine', engineDir)
     || resolveSpecifier(spec, '@symbiotejs/symbiote', symbioteDir);
   if (resolved) {

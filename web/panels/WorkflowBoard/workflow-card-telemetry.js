@@ -1,34 +1,13 @@
 import { tPortal } from '../../common/localization.js';
+import { newestCardRun, runPauseState } from '../../../src/iso/workflow-card-facts.js';
 
 function asText(value, fallback = '') {
   let out = String(value ?? '').trim();
   return out || fallback;
 }
 
-function runRecency(run) {
-  return Date.parse(run?.updatedAt || run?.startedAt || '') || 0;
-}
-
-export function latestRun(card = null) {
-  let pool = Array.isArray(card?.runs) ? card.runs : [];
-  // `card.run` is the projection's singular run, which the normalizer fills from runs[0] (array order,
-  // not recency) when the projection omits it. Fold it into the pool and pick the newest by timestamp
-  // so a stale first run never shadows the actual latest (e.g. an old `paused` hiding a live `running`).
-  let latest = null;
-  let latestRecency = -Infinity;
-  for (let run of pool) {
-    let recency = runRecency(run);
-    if (!latest || recency > latestRecency) {
-      latest = run;
-      latestRecency = recency;
-    }
-  }
-  if (card?.run && (card.run.id || card.run.status)) {
-    let recency = runRecency(card.run);
-    if (!latest || recency > latestRecency) latest = card.run;
-  }
-  return latest;
-}
+/** @type {(card?: Record<string, any> | null) => Record<string, any> | null} */
+export const latestRun = newestCardRun;
 
 function cardLifecycle(card = null) {
   return asText(card?.lifecycle || card?.raw?.lifecycle).toLowerCase();
@@ -51,7 +30,11 @@ function leaseIsLive(card = null) {
 // A card is active when its newest run reports an active status, OR it holds an unexpired lease (a run
 // is in flight regardless of the status token), OR its lifecycle is mid-execution. `queued` is excluded:
 // a queued card is waiting in line, not working, so it gets a status label but no spinner.
+// A paused run that reached its safe checkpoint is not working, whatever its card's lease and lifecycle say;
+// one still running to its checkpoint is.
 export function isCardActive(card = null) {
+  let pause = runPauseState(latestRun(card));
+  if (pause) return pause === 'suspending';
   if (ACTIVE_RUN_STATUSES.has(asText(latestRun(card)?.status).toLowerCase())) return true;
   if (leaseIsLive(card)) return true;
   let lifecycle = cardLifecycle(card);
@@ -64,11 +47,13 @@ export function isCardActive(card = null) {
 // "Completed" run sitting in Ready awaiting rework reads as nonsense). Returns '' when the column says
 // it all, so no chip is drawn.
 export function effectiveStatus(card = null) {
+  let pause = runPauseState(latestRun(card));
+  if (pause) return pause;
   if (isCardActive(card)) return 'running';
   return cardLifecycle(card) === 'queued' ? 'queued' : '';
 }
 
-// Status tokens the UI itself produces (effectiveStatus: running/queued) carry curated translations
+// Status tokens the UI itself produces (effectiveStatus: running/queued/suspending/suspended/paused) carry curated translations
 // under portal.workflow.status.*; any other token falls back to the prettified identifier so raw
 // run-status vocabulary (data) is surfaced verbatim.
 export function formatStatusLabel(value) {

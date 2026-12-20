@@ -1,12 +1,43 @@
 # Autonomous board: per-card worktree isolation
 
-In autonomous mode, the workflow board can take a card from execute through audit
-to publish without a human. To keep concurrent cards from clobbering one shared
-working tree, each file-mutating card runs in its own git worktree on a dedicated
-branch. The board owns the full lifecycle: provision → commit → merge → remove.
+In autonomous mode, each file-mutating card runs in its own Git worktree on
+a dedicated branch. The board provisions the worktree and coordinates cleanup.
+The project orchestrator chooses the next stage and explicitly requests each
+reviewed commit. Closing a card does not merge or push its branch.
 
 Implemented in `src/node/workflow-worktree.js`; wired into the board by
 `src/node/workflow-board-service.js`.
+
+## Who decides the next stage
+
+Starting a turn updates its lifecycle and keeps its current column. A task
+eligible for shortened planning can use the original task as the plan.
+
+- For a tool-protocol run, call `workflow_board` with `action: "request_stage"`,
+  the current `cardId` and `runId`, `stage: "execute"` or `"audit"`, and the
+  complete `plan` (up to 8000 characters). The call records an intent.
+  The board rechecks authority and gates at successful settlement before
+  applying the handoff once. A denied call cannot be replaced by a text directive.
+- For a directive-protocol run, end the plan with a standalone
+  `NEXT_STAGE: execute` or `NEXT_STAGE: audit`. A quoted example or an instruction
+  followed by prose does not start work. An unresolved turn or repeated plan
+  waits for new input.
+- A board may close a parent at the explicit decomposition command. An older
+  set of children cannot close a reopened parent.
+
+- A card in an intake column (Ideas, Backlog) stays there and wakes the
+  orchestrator once: it puts the plan of an idea into Backlog as child cards,
+  or names the next stage.
+  Tracker tasks skip these columns and start in the orchestrate column.
+- A commit refused because the files changed after the audit marks that audit
+  stale and returns the card to the orchestrator.
+- The `/commit` gate checks only the manifest, message and forbidden files. The
+  auditor judges tests, documentation and JSDoc.
+
+The board selects and records one stage protocol per run. Tool mode requires an
+authenticated Portal MCP route and support for `mcp-hub` on every possible
+executor route. Runs without that capability use the directive protocol.
+Failure, interruption or a stale request leaves the card in place.
 
 ## One worktree + branch per card
 
@@ -15,8 +46,13 @@ Before a card's first file-mutating run is dispatched, the board provisions
 
 - The branch is `agent-portal/<cardId>`, cut from the repo's current base ref
   (its branch, or HEAD sha when detached).
-- The worktree is checked out under `.git/agent-portal-worktrees/<cardId>` —
-  untracked and outside the source tree.
+- The worktree is checked out under `.agent-portal-worktrees/<cardId>` in the
+  card's base repo (not under `.git/`, which agent harnesses often refuse to write).
+  The board lists that folder in the repo's local exclude file, so it never shows
+  as untracked even in a repo whose `.gitignore` does not list it.
+- The worktree's git admin dir gets an owner marker naming the installation (a
+  hash of its state file), so the reaper of another installation sharing the repo
+  leaves it alone.
 - The base repo's `node_modules` is symlinked into the worktree so the release
   gate and the worker see the installed dependency tree (the link is gitignored).
 
@@ -29,7 +65,10 @@ fully in parallel; any real overlap surfaces — serialized — at merge time.
 
 Isolation applies in autonomous mode on a git repo for mutating stages. A
 non-git repo or non-autonomous board falls back to the shared working tree, and
-a board can opt out via `automation.worktreeIsolation: false`. A provision
+a board can opt out via `automation.worktreeIsolation: false`.
+Project orchestrator turns (orchestrate and scope stages run by the orchestrator
+role) never get a worktree: they resume the project's session in the base repo
+and do not edit files. A provision
 failure degrades transparently — it is recorded on the card and the run falls
 back to the shared tree rather than crashing the reconcile pass.
 
@@ -51,56 +90,76 @@ unchanged, so the common single-repo board is unaffected. `resolveRepoForProject
 is the one hook a richer project registry plugs into; it returns null today for
 any project id with no `path` on its state record.
 
-## Commit and merge on publish
+## Commit and completion
 
-When an autonomous card reaches publish, the board commits and merges its work
-back to base, then closes the card:
+An independent audit PASS returns the card to the orchestrator. Use
+`commit_review` to approve the manifest and message, then `commit_card` for
+that approval. Repeat for each additional commit. A changed worktree requires
+a fresh review. An implementer cannot approve or commit their own work.
 
-1. `commitWorktree` stages everything (`git add -A`) and commits it onto the
-   card branch. "Nothing to commit" is a benign no-op.
-2. `mergeWorktree` merges the card branch into the base ref in the main repo
-   with `--no-ff`.
-3. On a clean merge, the worktree and its branch are removed and the card's
-   worktree pointer is cleared before it closes.
-
-A non-isolated card skips straight to close, leaving its uncommitted changes for
-a human exactly as before.
+Use `complete_card` with `cardId` and `reason` after the audit. This records
+the decision with zero, one or several recorded commits for that review.
+A retry with the same reason returns the same decision. The action makes no
+commit. The board closes the card after result delivery, preserving a worktree
+that still holds work. The explicit `commit_card` decisions `finish` and
+`no_commit` remain supported.
 
 ## Cards without code changes
 
-Stages follow the deliverable. When the audit of a card passes and the card has no
-code changes (no diff in its working tree and no commits on its branch), there is
-nothing to test, commit or publish: the board closes it from quality-audit on its
-verified result and removes its worktree. A working directory outside Git cannot
-show that, so such a card keeps the publish stage unless it declares
-`metadata.deliverable: "result"` (the tracker queue sets it with
-`autoRun.codeField`). The audit prompt carries the work run's final answer, which
+For result-only work, the orchestrator records why no commit was needed.
+The tracker can declare `metadata.deliverable: "result"` via `autoRun.codeField`.
+The audit prompt carries the work run's final answer, which
 is what a result-only task is verified on; the task itself is quoted there as the
 work under review, so its own reply instructions do not replace the verdict. When
 agent-pool refuses to start an audit (no slot, host under load), the board starts
 it again a minute later, up to 10 times per stay in the column.
 
-## Merge conflict parks the card
+## Step outcomes return to the orchestrator
 
-A merge conflict is the one case the board will not self-resolve. The in-progress
-merge is aborted (`git merge --abort`), restoring the base tree so it is never
-left half-merged. The card then parks in the **needs-decision** lane with the
-conflict detail (branch, base ref, conflicting files) recorded on its metadata.
-The worktree and branch are kept intact so a human can resolve the conflict in
-place. The board never force-merges.
+No worker, auditor, child card or board guard moves a card into the
+**needs-decision** lane. A refused route (a provider that is not enabled, the tier
+guard, an unknown model, a missing skill, an unreadable mandatory context), a run
+stopped on an unauthorized model, an audit FAIL, a failed result delivery, a
+worker's needs_human block and a dependent blocked on its upstream all return the
+card to the project orchestrator with the outcome as a rework escalation. The
+orchestrator decides the next action: rework, another route or skill, a stronger
+model consultation, the next stage, a commit, reject, or an owner question
+(`WORKFLOW_RESULT: needs_human`). A capacity refusal waits in the admission queue,
+and so does a mandatory context that Google Drive fails to serve transiently, a few
+times with a growing delay, before it returns to the orchestrator.
+
+The board counts returns until the audit passes. At
+`automation.orchestratorReturnCap` (default 8), the next failed attempt stops
+automatic retries. A refused orchestrator route also stops retries. The card
+keeps its column, worktree and outcome in `metadata.orchestratorBlock`. The
+`guard` wait displays the reason. A reply or revised task can resume the work.
+Only the orchestrator's explicit request for a human decision parks the card
+for a person.
+
+A root convergence limit stops admission for the affected wave. Running work
+can settle. The board retains unstarted children and records one return for
+the root or a surviving child. A reply cannot override the limit. The wait
+clears when the revised budget permits admission.
 
 ## Reaping each drive pass
 
 `reconcileWorktreeCleanup` runs every drive pass (best-effort, idempotent) and
 reclaims worktrees that should no longer exist, from two sources:
 
-- A **terminal** card (done or rejected) still holding a worktree pointer — its
-  work is finished or discarded, so the worktree and branch are removed and the
-  pointer cleared. This covers the reject path and backstops a done card whose
+- A **terminal** card (done or rejected) still holding a worktree pointer — the
+  worktree is removed (the branch is kept) and the pointer cleared, but only when it
+  holds no work. A worktree with uncommitted or untracked changes, branch commits
+  not merged into its base, or a state that cannot be read is never force-removed:
+  it is kept and recorded once under `metadata.worktree.retained` with a
+  `discovered` return. This covers the reject path and backstops a done card whose
   publish-time cleanup did not run.
 - A worktree whose card was **deleted** outright, leaving no metadata to drive
-  the case above — swept by the `agent-portal/` branch prefix against the set of
-  cards that may still legitimately own a worktree, and only within the managed
-  worktree root.
+  the case above — swept by the `agent-portal/` branch prefix against the cards of
+  every board that may still legitimately own a worktree, and only within the managed
+  worktree root. Its branch is kept as well, and a worktree that holds work is kept
+  and reported once in the log instead of removed. The project root is swept every pass;
+  the other repos cards use (registered projects, card base repos) every 10 minutes,
+  and there only worktrees carrying this installation's owner marker are removed.
+  A worktree marked by another installation is never removed.
 
 A still-running terminal card is left alone until its run ends.

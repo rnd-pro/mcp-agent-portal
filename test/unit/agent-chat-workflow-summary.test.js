@@ -70,7 +70,7 @@ test('chat workflow board hash carries project, goal, and chat filters when know
   );
 });
 
-test('chat workflow summary fetch carries workflow ref filters to the board service', async () => {
+test('chat workflow summary fetch carries the goal and chat refs without a project filter', async () => {
   let requestedUrl = '';
   let summary = await fetchGoalWorkflowSummary({
     projectId: 'agent-portal',
@@ -103,7 +103,7 @@ test('chat workflow summary fetch carries workflow ref filters to the board serv
   // the face projection carries.
   assert.equal(
     requestedUrl,
-    '/api/workflow-board?projectId=agent-portal&goalId=goal-1&chatId=chat-1&cardView=face',
+    '/api/workflow-board?goalId=goal-1&chatId=chat-1&cardView=face',
   );
   assert.equal(summary.cardCount, 1);
   assert.equal(summary.stageLabel, 'Tasks / Ready');

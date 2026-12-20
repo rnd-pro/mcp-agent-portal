@@ -24,8 +24,9 @@ export function buildGoalWorkflowBoardHash(filters = {}) {
 }
 
 export async function fetchGoalWorkflowSummary(filters = {}, options = {}) {
+  // The summary is matched by goal and chat refs; a project filter would drop a workflow card that
+  // carries those refs without its own projectId.
   let board = await fetchWorkflowBoard({
-    projectId: filters.projectId || filters.project_id,
     goalId: filters.goalId || filters.goal_id,
     chatId: filters.chatId || filters.chat_id,
   }, options);

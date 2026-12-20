@@ -5,6 +5,7 @@ import { join, resolve, dirname, basename } from 'node:path';
 import { spawn } from 'node:child_process';
 import { createConnection } from 'node:net';
 import { fileURLToPath } from 'node:url';
+import '../ops/isolation.js';
 import { isProcessAlive } from '../ops/process.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -115,7 +116,13 @@ export function readPortFile(rootPath) {
   }
 }
 
-export function writePortFile(rootPath, port, networkAccess = {}) {
+/**
+ * @param {string} rootPath
+ * @param {number} port
+ * @param {object} [networkAccess]
+ * @param {Record<string, unknown>} [runtime] build identity and generation (runtime-continuity.js runtimePortFields)
+ */
+export function writePortFile(rootPath, port, networkAccess = {}, runtime = {}) {
   mkdirSync(LOCAL_GATEWAY_DIR, { recursive: true });
   const absPath = resolve(rootPath);
   const projectName = basename(absPath) || 'root';
@@ -132,6 +139,7 @@ export function writePortFile(rootPath, port, networkAccess = {}) {
     name: projectName,
     projectName,
     version: _getVersion(),
+    ...runtime,
     startedAt: Date.now(),
     mcpUrl: `http://portal.local/mcp`,
     mcpDirect,

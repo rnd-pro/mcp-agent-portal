@@ -3,7 +3,22 @@
  * All data operations go through StateGraph (single source of truth).
  * @module api-routes-projects
  */
+import { portalCycleEnabled } from '../ops/isolation.js';
 import { getStateGraph } from '../state-graph.js';
+import { INVALID_SESSION_ID_MESSAGE, validSessionId } from '../session-id.js';
+import { mergeClientChatMessages } from '../chat-events/chat-event.js';
+import { publicHistory } from '../chat-events/public-history.js';
+import { updateChatSettings } from '../chat-events/config-events.js';
+import { createProjectOrchestrators } from '../project-orchestrators.js';
+import { chatWindow } from '../orchestration/chat-window.js';
+import { mainDiagnosticContext } from '../orchestration/main-diagnostics.js';
+import { localPageWriteRefusal } from './network-auth.js';
+import { processHistory } from '../orchestration/process-history.js';
+import { chatSummaries } from '../orchestration/chat-summaries.js';
+import { taskHistory } from '../orchestration/task-history.js';
+import { createChatLifecycle } from '../orchestration/chat-lifecycle.js';
+import { projectTabsFor } from '../project-tabs.js';
+import { projectTabSummary } from '../project-tab-summary.js';
 
 /**
  * Parse JSON body from request.
@@ -50,6 +65,8 @@ function parseOptionalInteger(value, name, { min = 0 } = {}) {
  */
 export function createProjectRoutes(deps = {}) {
   let { proxyManager = null, stateGraph = null } = deps;
+  let cycle = portalCycleEnabled();
+  let publicChat = chat => cycle ? publicHistory(chat) : chat;
   let getGraph = () => stateGraph || getStateGraph();
   let broadcastChatUpdate = (chatId) => {
     proxyManager?.broadcastMonitor?.({
@@ -62,7 +79,7 @@ export function createProjectRoutes(deps = {}) {
     proxyManager?.broadcastMonitor?.({
       jsonrpc: '2.0',
       method: 'patch',
-      params: { path: 'chats.created', value: chat },
+      params: { path: 'chats.created', value: publicChat(chat) },
     });
   };
   let broadcastGoalUpdate = (goal) => {
@@ -80,34 +97,76 @@ export function createProjectRoutes(deps = {}) {
       let sg = getGraph();
       json(res, {
         projects: sg.getProjectHistory(),
-        activeIds: sg.getActiveProjectIds(),
+        activeIds: projectTabsFor(sg).openIds(),
       });
     },
 
+    // Per-project counts for the tabs and the project list (running, decision, error, unseen).
+    'GET /api/projects/tabs/summary': (req, res) => {
+      json(res, { summary: projectTabSummary(getGraph()) });
+    },
+
+    // Show a tab: by registry id (the project list, a link) or by path (the folder picker registers it).
     'POST /api/projects/open': async (req, res) => {
       try {
-        let { name, path, color, cli } = await parseBody(req);
-        if (!path) return json(res, { error: 'Missing path' }, 400);
+        let { id, name, path, color, cli } = await parseBody(req);
         let sg = getGraph();
-        let result = sg.addProject({ name, path, color, cli }, 'http');
-
-        // Also mark as open tab
-        sg.setProjectOpen(result.id, true, 'http');
-        json(res, { ok: true, id: result.id });
+        if (!id) {
+          if (!path) return json(res, { error: 'Missing path' }, 400);
+          id = sg.addProject({ name, path, color, cli }, 'http').id;
+        }
+        if (!projectTabsFor(sg).open(id, { by: 'owner', source: 'http' })) return json(res, { error: 'Unknown project' }, 404);
+        json(res, { ok: true, id });
       } catch (err) {
         json(res, { error: err.message }, 400);
       }
     },
 
+    // Hide a tab; the project's runs, chats, sessions and history stay as they are.
     'POST /api/projects/close': async (req, res) => {
       try {
         let { id } = await parseBody(req);
         if (!id) return json(res, { error: 'Missing id' }, 400);
-        let sg = getGraph();
-        sg.setProjectOpen(id, false, 'http');
+        if (!projectTabsFor(getGraph()).hide(id, { by: 'owner', source: 'http' })) return json(res, { error: 'Unknown project' }, 404);
         json(res, { ok: true });
       } catch (err) {
         json(res, { error: err.message }, 400);
+      }
+    },
+
+    'POST /api/projects/tab': async (req, res) => {
+      try {
+        let { id, pinned } = await parseBody(req);
+        if (!id || typeof pinned !== 'boolean') return json(res, { error: 'Missing id or pinned' }, 400);
+        if (!projectTabsFor(getGraph()).setPinned(id, pinned)) return json(res, { error: 'Unknown project' }, 404);
+        json(res, { ok: true });
+      } catch (err) {
+        json(res, { error: err.message }, 400);
+      }
+    },
+
+    'POST /api/projects/tabs/order': async (req, res) => {
+      try {
+        let { ids } = await parseBody(req);
+        if (!Array.isArray(ids)) return json(res, { error: 'Missing ids' }, 400);
+        json(res, { ok: true, ids: projectTabsFor(getGraph()).reorder(ids) });
+      } catch (err) {
+        json(res, { error: err.message }, 400);
+      }
+    },
+
+    'POST /api/projects/seen': async (req, res) => {
+      try {
+        let { id, requestId, lookup } = await parseBody(req);
+        if (!id) return json(res, { error: 'Missing id' }, 400);
+        if (cycle && !requestId) return json(res, { error: 'Missing request ID' }, 400);
+        let identity = deps.identityFor ? deps.identityFor(req) : 'local';
+        if (!identity) return json(res, { error: 'Project access denied' }, 403);
+        let receipt = projectTabsFor(getGraph()).markSeen(id, requestId, identity, lookup === true);
+        if (receipt === false) return json(res, { error: 'Unknown project' }, 404);
+        json(res, receipt === true ? { ok: true } : { ok: true, receipt });
+      } catch (err) {
+        json(res, { error: err.message }, err.status === 409 ? 409 : 400);
       }
     },
 
@@ -129,6 +188,13 @@ export function createProjectRoutes(deps = {}) {
         if (!id) return json(res, { error: 'Missing id' }, 400);
         let sg = getGraph();
         sg.updateProject(id, updates, 'http');
+        if ('archived' in updates || 'archivedAt' in updates) {
+          let archived = Boolean(updates.archived ?? updates.archivedAt);
+          let lifecycle = createChatLifecycle({ stateGraph: sg });
+          for (let project of createProjectOrchestrators({ stateGraph: sg }).list()) {
+            if (project.projectId === id) lifecycle.setProjectArchived(project.chatId, archived);
+          }
+        }
         json(res, { ok: true });
       } catch (err) {
         json(res, { error: err.message }, 400);
@@ -162,9 +228,20 @@ export function createProjectRoutes(deps = {}) {
     },
 
     // ── Chats ─────────────────────────────────────────────
+    'GET /api/chats/process-history': (req, res) => {
+      let params = new URL(req.url, 'http://localhost').searchParams;
+      let graph = getGraph();
+      let history = processHistory(graph, { projectId: params.get('projectId'), cardId: params.get('cardId') });
+      if (params.has('compact')) {
+        let pack = event => [event.ts, event.type, event.messageIndex, event.name, event.status, event.end, event.chatId];
+        history.events = history.events.map(pack);
+        for (let run of history.runs) run.events = run.events.map(pack);
+      }
+      json(res, history);
+    },
+
     'GET /api/chats': (req, res) => {
-      let sg = getGraph();
-      json(res, { chats: sg.listChats() });
+      json(res, { chats: publicChat(chatSummaries(getGraph(), proxyManager)) });
     },
 
     'GET /api/goals': (req, res) => {
@@ -400,7 +477,7 @@ export function createProjectRoutes(deps = {}) {
         let result = sg.createChat(opts, 'http');
         let chat = sg.getChat(result.id);
         if (chat) broadcastChatCreated(chat);
-        json(res, { ok: true, id: result.id });
+        json(res, { ok: true, id: result.id, ...(cycle ? { control: sg.sessionControl(result.id) } : {}) });
       } catch (err) {
         json(res, { error: err.message }, 400);
       }
@@ -412,14 +489,15 @@ export function createProjectRoutes(deps = {}) {
         let targetChatId = chatId || id;
         if (!targetChatId) return json(res, { error: 'Missing chatId' }, 400);
         let sg = getGraph();
-        let chat = sg.getChat(targetChatId);
-        if (!chat) return json(res, { error: 'Chat not found' }, 404);
+        let source = (cycle || !includeMessages) && sg.readChatSnapshot ? sg.readChatSnapshot(targetChatId) : sg.getChat(targetChatId);
+        if (!source) return json(res, { error: 'Chat not found' }, 404);
+        let chat = { ...source };
         if (chat.activeGoalId) chat.activeGoal = sg.getChatGoal(chat.activeGoalId);
         if (includeMessages === false) {
           let { messages = [], ...meta } = chat;
-          return json(res, { ...meta, messageCount: messages.length });
+          return json(res, { ...publicChat(meta), messageCount: messages.length });
         }
-        json(res, chat);
+        json(res, publicChat(chat));
       } catch (err) {
         json(res, { error: err.message }, 400);
       }
@@ -427,9 +505,18 @@ export function createProjectRoutes(deps = {}) {
 
     'POST /api/chats/messages/page': async (req, res) => {
       try {
-        let { chatId, id, offset, before, limit } = await parseBody(req);
+        let request = await parseBody(req);
+        let { chatId, id, offset, before, limit, selection } = request;
         let targetChatId = chatId || id;
         if (!targetChatId) return json(res, { error: 'Missing chatId' }, 400);
+        if (selection === 'main-diagnostics') {
+          if (localPageWriteRefusal(req)) return json(res, { error: 'Local owner required' }, 403);
+          let sg = getGraph();
+          if (sg.get('orchestrationMain')?.chatId !== targetChatId) {
+            return json(res, { error: 'Workspace Coordinator not found' }, 404);
+          }
+          return json(res, { ok: true, diagnostics: mainDiagnosticContext(sg, targetChatId) });
+        }
         let parsedOffset = parseOptionalInteger(offset, 'offset');
         if (parsedOffset.error) return json(res, { error: parsedOffset.error }, 400);
         let parsedBefore = parseOptionalInteger(before, 'before');
@@ -437,19 +524,49 @@ export function createProjectRoutes(deps = {}) {
         let parsedLimit = parseOptionalInteger(limit, 'limit', { min: 1 });
         if (parsedLimit.error) return json(res, { error: parsedLimit.error }, 400);
         let sg = getGraph();
+        if (request.window === true) {
+          let registry = createProjectOrchestrators({ stateGraph: sg });
+          let record = registry.list().find(item => item.chatId === targetChatId || item.previousChatIds?.includes(targetChatId));
+          let page = chatWindow(sg, record?.chatId ?? targetChatId, record, {
+            ...request, before: parsedBefore.value, limit: parsedLimit.value,
+          });
+          if (!page) return json(res, { error: 'Chat or tool no longer available' }, 404);
+          let visible = publicChat(page);
+          if (cycle) visible.control = sg.sessionControl(record?.chatId ?? targetChatId);
+          return json(res, { ok: true, ...visible });
+        }
+        let main = selection === 'main' && sg.get('orchestrationMain')?.chatId === targetChatId;
+        let scoped = typeof selection === 'string' && createProjectOrchestrators({ stateGraph: sg }).findByChat(targetChatId);
         let page = sg.getChatMessagePage(targetChatId, {
+          ...(main ? { select: messages => messages.filter(message => !['system', 'tool', 'thinking'].includes(message.role)
+            && (message.role !== 'event' || ['intake', 'stage_transition', 'needs_decision', 'card_wait', 'consultation', 'handoff', 'dependency'].includes(message.type))) } : {}),
+          ...(scoped ? { select: messages => taskHistory(sg).select(targetChatId, messages, selection) } : {}),
           offset: parsedOffset.value,
           before: parsedBefore.value,
           limit: parsedLimit.value,
         });
         if (!page) return json(res, { error: 'Chat not found' }, 404);
-        json(res, { ok: true, ...page });
+        json(res, { ok: true, ...publicChat(page) });
       } catch (err) {
         json(res, { error: err.message }, 400);
       }
     },
 
+    'POST /api/chats/command': async (req, res) => {
+      if (!cycle) return json(res, { error: 'Journal commands disabled.' }, 404);
+      try {
+        let command = await parseBody(req);
+        let identity = deps.identityFor ? deps.identityFor(req) : 'local';
+        let answer = getGraph().chatCommand(command, identity);
+        if (!answer.replayed) broadcastChatUpdate(command.chatId);
+        json(res, answer);
+      } catch (error) {
+        json(res, { ok: false, error: error.message }, error.status ?? 400);
+      }
+    },
+
     'POST /api/chats/message': async (req, res) => {
+      if (cycle) return json(res, { error: 'Use a scoped user/message command.' }, 409);
       try {
         let { chatId, role, text } = await parseBody(req);
         if (!chatId || !role || !text) return json(res, { error: 'Missing chatId, role, or text' }, 400);
@@ -463,6 +580,7 @@ export function createProjectRoutes(deps = {}) {
     },
 
     'PUT /api/chats/messages': async (req, res) => {
+      if (cycle) return json(res, { error: 'Client history replacement is disabled.' }, 405);
       try {
         let { chatId, messages } = await parseBody(req);
         if (!chatId || !Array.isArray(messages)) return json(res, { error: 'Missing chatId or messages array' }, 400);
@@ -473,7 +591,9 @@ export function createProjectRoutes(deps = {}) {
           return !t.startsWith('⏳') && !t.startsWith('✅') && !t.startsWith('⚠️') && t !== 'Processing...';
         });
         let sg = getGraph();
-        sg.replaceChatMessages(chatId, cleaned);
+        let stored = sg.getChat(chatId);
+        // Server-written events and run messages the client's list does not know survive (chat-event.js).
+        if (stored) sg.replaceChatMessages(chatId, mergeClientChatMessages(stored.messages, cleaned));
         broadcastChatUpdate(chatId);
         json(res, { ok: true });
       } catch (err) {
@@ -485,10 +605,9 @@ export function createProjectRoutes(deps = {}) {
       try {
         let { id, ...updates } = await parseBody(req);
         if (!id) return json(res, { error: 'Missing id' }, 400);
-        let sg = getGraph();
-        sg.updateChat(id, updates, 'http');
+        updateChatSettings(getGraph(), id, updates, 'http');
         broadcastChatUpdate(id);
-        json(res, { ok: true });
+        json(res, { ok: true, ...(cycle ? { control: getGraph().sessionControl(id) } : {}) });
       } catch (err) {
         json(res, { error: err.message }, 400);
       }
@@ -507,9 +626,11 @@ export function createProjectRoutes(deps = {}) {
     },
 
     'POST /api/chats/session': async (req, res) => {
+      if (cycle) return json(res, { error: 'Provider sessions are managed by the server.' }, 405);
       try {
         let { chatId, sessionId } = await parseBody(req);
         if (!chatId || !sessionId) return json(res, { error: 'Missing chatId or sessionId' }, 400);
+        if (!validSessionId(sessionId)) return json(res, { error: INVALID_SESSION_ID_MESSAGE }, 400);
         let sg = getGraph();
         sg.updateChatSession(chatId, sessionId);
         json(res, { ok: true });

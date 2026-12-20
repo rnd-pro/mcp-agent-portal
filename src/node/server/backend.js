@@ -1,12 +1,16 @@
 import { readFileSync } from 'node:fs';
 import { resolve, join } from 'node:path';
-import { execSync } from 'node:child_process';
 import { startWebServer } from './web-server.js';
 import { writePortFile, removePortFile, readPortFile } from './backend-lifecycle.js';
-import { ensureGatewayAlive, getGatewayPort } from './local-gateway.js';
+import { ensureGatewayAlive, getGatewayPort, localGatewayDisabled } from './local-gateway.js';
 import { registerLocal } from './mdns.js';
+import { getStateGraph } from '../state-graph.js';
+import { attachRuntimeContinuity, claimRuntimeGeneration, runtimePortFields } from '../runtime-continuity/runtime-continuity.js';
 
 const projectRoot = resolve(process.argv[2] || '.');
+
+// The generation is claimed before the state loads, so a backend of an older generation is fenced at once.
+claimRuntimeGeneration();
 
 // Only remove port file if it belongs to THIS process (prevents restart race)
 function cleanup() {
@@ -24,7 +28,14 @@ process.on('SIGTERM', () => { cleanup(); process.exit(); });
 
 // Start the web server and MCP Proxy Manager
 const { server, proxyManager, networkAccess } = startWebServer(projectRoot);
-proxyManager.startAllServers();
+if (server.listening) proxyManager.startAllServers();
+else server.once('listening', () => proxyManager.startAllServers());
+attachRuntimeContinuity({
+  stateGraph: getStateGraph(),
+  proxyManager,
+  projectRoot,
+  getPort: () => server.address()?.port ?? null,
+});
 
 // Start Telegram Gateway (will naturally skip if no token)
 import('../gateways/telegram.js').then(m => {
@@ -38,7 +49,7 @@ const checkInterval = setInterval(() => {
   const addr = server.address();
   if (addr) {
     clearInterval(checkInterval);
-    writePortFile(projectRoot, addr.port, networkAccess);
+    writePortFile(projectRoot, addr.port, networkAccess, runtimePortFields());
   }
 }, 50);
 
@@ -46,7 +57,9 @@ const checkInterval = setInterval(() => {
 // is a no-op when a live gateway already owns the listener and re-hosts it here otherwise, so if the backend
 // that happened to host the gateway dies, the next surviving backend re-hosts it within one heartbeat — and
 // routes stay fresh across backend restarts (portal.local no longer drops with the backend).
-ensureGatewayAlive();
+// With PORTAL_LOCAL_GATEWAY=off the backend neither hosts the gateway nor announces portal.local.
+let usesLocalGateway = !localGatewayDisabled();
+if (usesLocalGateway) ensureGatewayAlive();
 
 // Keep portal.local advertised whenever THIS backend hosts the gateway. The gateway-host setup only
 // advertised the name on the no-projectName registerService path; a backend that TAKES OVER :80 via
@@ -55,31 +68,30 @@ ensureGatewayAlive();
 // the advert while we own the gateway pid, drop it when we don't, and re-assert if the advertiser was
 // reaped while we still host. Best-effort — advert maintenance must never crash the backend.
 let _portalAdvert = null;
+const gatewayRoot = process.env.PORTAL_LOCAL_GATEWAY_DIR
+  || join(process.env.HOME || process.env.USERPROFILE || '/tmp', '.local-gateway');
 function _gatewayHostPid() {
   try {
-    const gwRoot = process.env.PORTAL_LOCAL_GATEWAY_DIR
-      || join(process.env.HOME || process.env.USERPROFILE || '/tmp', '.local-gateway');
-    return JSON.parse(readFileSync(join(gwRoot, 'gateway.pid'), 'utf8'))?.pid ?? null;
+    return JSON.parse(readFileSync(join(gatewayRoot, 'gateway.pid'), 'utf8'))?.pid ?? null;
   } catch { return null; }
 }
 function _portalAdvertAlive() {
-  // macOS advertises via a detached `dns-sd` child that can be reaped independently; other platforms use
-  // an in-process responder (Node UDP) / avahi child whose handle we hold, so the handle is the signal.
-  if (process.platform !== 'darwin') return Boolean(_portalAdvert);
-  try { return execSync('pgrep -f "dns-sd.*portal\\.local" 2>/dev/null || true', { encoding: 'utf8' }).trim().length > 0; }
-  catch { return Boolean(_portalAdvert); }
+  // macOS advertises via a `dns-sd` child that can be reaped independently; its handle reports whether that
+  // child still runs. Other platforms use an in-process responder (Node UDP) / avahi child, so the handle is the signal.
+  return Boolean(_portalAdvert) && (_portalAdvert.alive?.() ?? true);
 }
 function maintainPortalAdvert() {
   try {
     if (_gatewayHostPid() === process.pid) {
-      if (!_portalAdvert || !_portalAdvertAlive()) _portalAdvert = registerLocal('portal.local', getGatewayPort());
+      if (!_portalAdvert || !_portalAdvertAlive()) _portalAdvert = registerLocal('portal.local', getGatewayPort(), gatewayRoot);
     } else if (_portalAdvert) {
       try { _portalAdvert.cleanup?.(); } catch { /* best effort */ }
       _portalAdvert = null;
     }
   } catch { /* best effort */ }
 }
-maintainPortalAdvert();
-
-const gatewayHeartbeat = setInterval(() => { ensureGatewayAlive(); maintainPortalAdvert(); }, 10000);
-gatewayHeartbeat.unref();
+if (usesLocalGateway) {
+  maintainPortalAdvert();
+  const gatewayHeartbeat = setInterval(() => { ensureGatewayAlive(); maintainPortalAdvert(); }, 10000);
+  gatewayHeartbeat.unref();
+}

@@ -1,0 +1,57 @@
+const RESULT_LINE_PATTERN = /^[ \t]*WORKFLOW_RESULT:[ \t]*([a-z_]+)/gim;
+const PROOF_LINE_PATTERN = /^[ \t]*(?:COMPLETION_PROOF|RELEASE_AUTH_PACKET)[ \t]*:[ \t]*(PASS|FAIL)\b/gim;
+const NEXT_STAGE_LINE_PATTERN = /^NEXT_STAGE[ \t]*:[ \t]*(execute|audit)$/i;
+const PASS_RESULT_VALUES = ['pass', 'passed', 'ok', 'success'];
+const FAIL_RESULT_VALUES = ['fail', 'failed', 'blocked', 'rejected'];
+
+/**
+ * Read a consistent explicit audit verdict from a worker's final answer.
+ * @param {string|null} text
+ * @returns {'pass'|'fail'|null}
+ */
+export function auditVerdict(text) {
+  let result = lastWorkflowResult(text);
+  let verdicts = new Set(proofLineVerdicts(text));
+  if (PASS_RESULT_VALUES.includes(result)) verdicts.add('pass');
+  if (FAIL_RESULT_VALUES.includes(result)) verdicts.add('fail');
+  return verdicts.size === 1 ? [...verdicts][0] : null;
+}
+
+/**
+ * The result of a run's final answer: the value of its last WORKFLOW_RESULT line. Only a line that starts with the
+ * marker counts, so a quotation inside prose or backticks never decides.
+ * @param {string|null|undefined} text
+ * @returns {string|null}
+ */
+export function lastWorkflowResult(text) {
+  let matches = [...String(text ?? '').matchAll(RESULT_LINE_PATTERN)];
+  return matches.length ? matches.at(-1)[1].toLowerCase() : null;
+}
+
+/**
+ * The verdicts of the proof marker lines (COMPLETION_PROOF, RELEASE_AUTH_PACKET) of a final answer, lower-cased.
+ * @param {string|null|undefined} text
+ * @returns {string[]}
+ */
+export function proofLineVerdicts(text) {
+  return [...String(text ?? '').matchAll(PROOF_LINE_PATTERN)].map(match => match[1].toLowerCase());
+}
+
+/**
+ * Only an explicit final directive authorizes the stage. Examples in a plan or a fenced block do not.
+ * @param {string|null|undefined} text
+ * @returns {string|null}
+ */
+export function nextStageRequest(text) {
+  let lines = String(text ?? '').trimEnd().split(/\r?\n/);
+  let match = NEXT_STAGE_LINE_PATTERN.exec(lines.pop().trimStart());
+  if (!match) return null;
+  let fence = null;
+  for (let line of lines) {
+    let marker = line.trimStart().match(/^(`{3,}|~{3,})/)?.[1];
+    if (!marker) continue;
+    if (!fence) fence = marker;
+    else if (line.trim() === marker && marker.startsWith(fence)) fence = null;
+  }
+  return fence ? null : match[1].toLowerCase();
+}

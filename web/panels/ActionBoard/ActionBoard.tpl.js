@@ -1,16 +1,12 @@
+import { tPortal } from '../../common/localization.js';
+
+// The panel chrome names the board, so its pane header carries only the status line and the runtime facts.
 export default`
 <div class="ab-shell">
-  <header class="ab-header">
-    <div>
-      <div class="ab-eyebrow">Operations</div>
-      <h2>Action Board</h2>
-      <p bind="textContent: statusText">Loading operational summary</p>
-    </div>
-    <div class="ab-header-meta">
-      <sn-badge variant="info" bind="textContent: runtimeStatus">Loading</sn-badge>
-      <span bind="textContent: lastUpdatedText">Waiting for activity</span>
-    </div>
-  </header>
+  <sn-section-header level="pane" process-inner-html="false" bind="@description: statusText">
+    <sn-badge slot="actions" variant="info" bind="textContent: runtimeStatus"></sn-badge>
+    <span slot="actions" class="ab-updated" bind="textContent: lastUpdatedText"></span>
+  </sn-section-header>
 
   <sn-banner class="ab-status-banner" ref="statusBanner" hidden></sn-banner>
 
@@ -24,20 +20,14 @@ export default`
       </div>
 
       <section class="ab-feed-panel">
-        <header class="ab-section-head">
-          <span>Activity feed</span>
-          <span bind="textContent: feedSummary">No events</span>
-        </header>
+        <sn-section-header level="pane" heading="${tPortal('text.activityFeed')}" bind="@description: feedSummary"></sn-section-header>
         <sn-event-feed ref="eventFeed"></sn-event-feed>
         <sn-empty-state class="ab-empty-note" ref="feedEmpty" hidden>No tool activity in this demo session yet</sn-empty-state>
       </section>
     </section>
 
     <aside class="ab-next-actions" aria-label="Next actions">
-      <header class="ab-section-head">
-        <span>Next actions</span>
-        <span>Demo-safe</span>
-      </header>
+      <sn-section-header level="pane" heading="${tPortal('text.nextActions')}" description="${tPortal('text.demoSafe')}"></sn-section-header>
       <ol class="ab-action-list">
         <li>
           <span class="material-symbols-outlined">forum</span>

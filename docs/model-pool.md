@@ -5,7 +5,7 @@ The `model-pool` plugin connects the portal to a model pool gateway (repository 
 The pools reach the portal in two ways:
 
 - Agentic chats and Resource Groups: the plugin publishes the gateway's virtual models as OpenCode models `model-pool/<virtual model>` (for example `model-pool/pool/free`). OpenCode, run by Agent Pool, owns the tool loop and talks to the gateway as a standard compatible provider; the gateway sends turns that carry tools only to routes known to support tool calling. They appear in the OpenCode model lists of the chat composer and Resource Groups.
-- The adapter type `model-pool`: one prompt in, one completion out, no tools or session. Anything that takes an adapter type can use it: `POST /api/adapter/run`, the Telegram plugin's `adapterType`, and other plugins through `portalAPI.adapterPool`.
+- The adapter type `model-pool`: one prompt in, one completion out, no tools or session. Anything that takes an adapter type can use it: `POST /api/adapter/run`, the Telegram plugin's `adapterType`, and other plugins through `portalAPI.adapterPool`. It runs only when `model-pool` is listed in `agentPortal.providers.enabled`; without a `modelRouting.models["model-pool"]` entry it uses its configured `model`.
 
 ## Configuration
 

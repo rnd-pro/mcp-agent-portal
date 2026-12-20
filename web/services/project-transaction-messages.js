@@ -26,6 +26,14 @@ export function createProjectTransactionEvent(projectId, transaction) {
   return { type: 'agent-portal-project-transaction', detail };
 }
 
+/**
+ * @param {{
+ *   transactions?: Array<Record<string, any>>,
+ *   projectId?: string | null,
+ *   applied?: Set<string>,
+ *   dispatch?: (event: any) => unknown,
+ * }} [options]
+ */
 export function applyProjectTransactions({
   transactions,
   projectId = null,

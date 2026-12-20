@@ -1,3 +1,5 @@
+import { newestCardRun, runPauseState } from './workflow-card-facts.js';
+
 export const WORKFLOW_BOARD_SCHEMA = 'workflow-board/v2';
 export const WORKFLOW_CARD_SCHEMA = 'workflow-card/v2';
 export const WORKFLOW_TRANSITION_SCHEMA = 'workflow-transition/v1';
@@ -178,8 +180,21 @@ export function hasActiveEscalation(card = {}) {
 export const WORKFLOW_WAITING_SCHEMA = 'workflow-waiting/v1';
 // Precedence encodes whose turn it is: a human's answer outranks a machine backoff outranks a queued
 // orchestrator return outranks a run-error resume. `dependency` sits just under `human` (an upstream
-// edge is nobody's turn until it releases).
-export const WORKFLOW_WAITING_REASONS = ['human', 'dependency', 'backoff', 'return', 'run_error'];
+// edge is nobody's turn until it releases). `capacity` is a queued card that Agent Pool did not start
+// yet (host load, agent limit, concurrency limit, provider cooldown or a full resource group); the
+// admission drain starts it when the host admits.
+export const WORKFLOW_WAITING_REASONS = [
+  'human',
+  'hold',
+  'dependency',
+  'capacity',
+  'backoff',
+  'return',
+  'paused',
+  'run_error',
+  'audit_hold',
+  'commit_decision',
+];
 
 // A human reply return is minted by replyToCard with a stable `reply-<hash>` eventId — that prefix
 // is the durable wire contract (AU06) the wake carve-outs key on.
@@ -203,17 +218,72 @@ function waitingRecord(reason, since, dueAt, owner, wakeOn, wake) {
   };
 }
 
+const CAPACITY_WAIT_LIFECYCLES = [
+  'queued',
+  'admitting',
+];
+
 /**
  * Fold a card's durable waiting state into one
  * `{schema, reason, since, dueAt, owner, wakeOn, wake}` record, or null when the card is not
- * waiting. Pure and defensive — never throws on a partial card.
+ * waiting. A capacity wait also carries Agent Pool's refusal `cause` (host_cpu, orchestrator_busy, ...),
+ * its `attempts` and `message`. Pure and defensive — never throws on a partial card.
  * @param {object} card
- * @param {{ now?: number, inHumanLane?: boolean, isTerminal?: boolean, hasActiveRun?: boolean, maxBlockedAgeMs?: number }} [opts]
+ * @param {{ now?: number, inHumanLane?: boolean, isTerminal?: boolean, hasActiveRun?: boolean, maxBlockedAgeMs?: number, capacityWait?: object|null, auditPassed?: boolean, leaseExpired?: boolean }} [opts]
  *   inHumanLane: the card rests in the board's await_human column (resolved by the caller, which sees
  *   the board). isTerminal / hasActiveRun: caller-supplied so a settled or actively-running card is
  *   never reported as waiting. maxBlockedAgeMs: the dependency escalation horizon, for `dueAt`.
+ *   capacityWait: the card's queue entry record of an Agent Pool admission refusal. auditPassed: the card's
+ *   audit (or its waiver) passed, so its failed-work flags are not run errors, except an expired lease
+ *   (leaseExpired) and a live recovery.
+ *   inHoldColumn: the card rests in the board's publish column, a stage that waits for an explicit commit.
  */
+// The wait class of a waiting record: what has to happen for the card to move again. Every class is a
+// wait, never a failure (a refused route is a failure and is listed apart).
+const CAPACITY_CAUSE_CLASSES = {
+  context_unavailable: 'context',
+  orchestrator_busy: 'orchestrator',
+  cooldown: 'quota',
+  quota: 'quota',
+};
+const WAIT_REASON_CLASSES = {
+  dependency: 'dependency',
+  audit_hold: 'approval',
+  hold: 'approval',
+  backoff: 'recovery',
+  return: 'recovery',
+  run_error: 'recovery',
+  commit_decision: 'orchestrator',
+  paused: 'owner',
+};
+
+/** Wait classes, in the order the owner reads them. */
+export const WORKFLOW_WAIT_CLASSES = ['resource', 'quota', 'dependency', 'context', 'orchestrator', 'approval', 'owner', 'recovery'];
+
+/**
+ * @param {{reason: string, cause?: string}} waiting
+ * @param {object} card
+ * @returns {string}
+ */
+export function workflowWaitClass(waiting, card = {}) {
+  if (waiting.reason === 'capacity') return CAPACITY_CAUSE_CLASSES[waiting.cause] ?? 'resource';
+  if (waiting.reason === 'human') {
+    // A run refused because its mandatory context does not fit or cannot be resolved parks for a person,
+    // but what it waits for is context, not an approval.
+    return objectOrEmpty(card.metadata).routeRefusal?.kind === 'context' ? 'context' : 'approval';
+  }
+  return WAIT_REASON_CLASSES[waiting.reason] ?? 'recovery';
+}
+
 export function deriveWorkflowWaiting(card = {}, opts = {}) {
+  let waiting = deriveWaitingRecord(card, opts);
+  return waiting ? {
+    ...waiting,
+    waitClass: workflowWaitClass(waiting, card),
+  } : null;
+}
+
+function deriveWaitingRecord(card = {}, opts = {}) {
   if (opts.isTerminal === true || opts.hasActiveRun === true) return null;
   let now = Number(opts.now);
   let metadata = objectOrEmpty(card.metadata);
@@ -240,6 +310,21 @@ export function deriveWorkflowWaiting(card = {}, opts = {}) {
     return waitingRecord('human', escalation?.lastAt ?? escalation?.firstAt, null, 'human', 'human_reply', wake);
   }
 
+  let guard = metadata.orchestratorBlock;
+  if (guard) {
+    return {
+      ...waitingRecord('guard', guard.at, null, 'orchestrator', 'resume', wake),
+      message: guard.detail,
+    };
+  }
+
+  // 1b. An explicit hold — a stage parked the card for an owner action (the awaitingHuman marker of the column the
+  //     card rests in, or the publish column). A marker left in another column is stale and holds nothing.
+  let awaitingHuman = objectOrEmpty(metadata.awaitingHuman);
+  if (opts.inHoldColumn === true || (awaitingHuman.stage && awaitingHuman.stage === card.columnId)) {
+    return waitingRecord('hold', awaitingHuman.at ?? metadata.enteredColumnAt ?? null, null, 'human', 'owner_action', wake);
+  }
+
   // 2. Upstream dependency — lifecycle blocked with the durable block clock.
   if (normalizeWorkflowLifecycle(card.lifecycle) === 'blocked') {
     let block = objectOrEmpty(metadata.dependencyBlock);
@@ -249,7 +334,19 @@ export function deriveWorkflowWaiting(card = {}, opts = {}) {
     return waitingRecord('dependency', since, dueAt, 'upstream', 'upstream_release', wake);
   }
 
-  // 3. Machine backoff — a live escalation the daemon re-engages on its retry timer.
+  // 3. Host capacity — queued, and Agent Pool has not admitted it yet; the admission drain retries.
+  let capacityWait = objectOrEmpty(opts.capacityWait);
+  if (capacityWait.reason && CAPACITY_WAIT_LIFECYCLES.includes(normalizeWorkflowLifecycle(card.lifecycle))) {
+    let owner = capacityWait.reason === 'orchestrator_busy' ? 'orchestrator' : 'host';
+    return {
+      ...waitingRecord('capacity', capacityWait.since, capacityWait.retryAt, owner, 'capacity', wake),
+      cause: capacityWait.reason,
+      attempts: Number.isFinite(Number(capacityWait.attempts)) ? Number(capacityWait.attempts) : null,
+      message: typeof capacityWait.message === 'string' ? capacityWait.message : null,
+    };
+  }
+
+  // 4. Machine backoff — a live escalation the daemon re-engages on its retry timer.
   if (active) {
     let pendingWindow = Number.isFinite(escalation.nextAttemptAt)
       && (!Number.isFinite(now) || escalation.nextAttemptAt > now);
@@ -263,15 +360,48 @@ export function deriveWorkflowWaiting(card = {}, opts = {}) {
     );
   }
 
-  // 4. A queued, unconsumed wake-driving return waiting to re-engage the orchestrator.
+  // A card whose audit PASSED waits for the orchestrator's commit decision (commit_card) in its audit column. An
+  // unconsumed actionable return during the wait sets wake.actionableReturn, and the re-engagement driver then moves
+  // the card to ready and consumes that return once.
+  let commitDecision = objectOrEmpty(metadata.commitDecisionPending);
+  if (commitDecision.runId) {
+    return waitingRecord('commit_decision', commitDecision.at ?? null, null, 'orchestrator', 'commit_decision', wake);
+  }
+
+  // 5. A queued, unconsumed wake-driving return waiting to re-engage the orchestrator.
   let pending = returns.find(event => isWakeDrivingReturn(event));
   if (pending) {
     return waitingRecord('return', pending.raisedAt ?? null, null, 'orchestrator', 'return', wake);
   }
 
-  // 5. Run-error resume — recovery flags mark interrupted/failed work the daemon reconcile re-drives.
-  if (normalizeRecoveryFlags(card.recoveryFlags).length) {
+  // 6. A paused run: it waits for a resume, whether it is still running to its safe checkpoint or already
+  //    suspended there. Its pause keeps the card's block flag, which is not a run error.
+  let pausedRun = newestCardRun(card);
+  if (runPauseState(pausedRun)) {
+    return waitingRecord('paused', pausedRun.suspension?.requestedAt ?? pausedRun.updatedAt ?? null, null, 'owner', 'resume', wake);
+  }
+
+  // 7. Run-error resume — recovery flags mark interrupted/failed work the daemon reconcile re-drives. A passed
+  //    audit leaves no failed work: only a live recovery still counts, and its blockers hold the card for the owner.
+  let recoveryFlags = normalizeRecoveryFlags(card.recoveryFlags);
+  let interrupted = opts.auditPassed === true
+    ? recoveryFlags.includes('recovering') || (opts.leaseExpired === true && recoveryFlags.includes('needs_resume'))
+    : recoveryFlags.length > 0;
+  if (opts.auditPassed === true && !interrupted && card.blockers?.length) {
+    return { ...waitingRecord('hold', null, null, 'owner', 'owner_action', wake), blockers: [...card.blockers] };
+  }
+  if (interrupted) {
     return waitingRecord('run_error', null, null, 'daemon', 'reconcile', wake);
+  }
+
+  // 8. Acceptance held for an independent audit the owner requested. A review still under way is the
+  //    reviewer's turn; a finished audit that did not approve waits for the orchestrator to request a new one.
+  let audit = objectOrEmpty(metadata.independentAudit);
+  if (audit.status && audit.status !== 'approved') {
+    let reviewerTurn = audit.status === 'pending' || audit.status === 'running';
+    let owner = reviewerTurn ? 'reviewer' : 'orchestrator';
+    let wakeOn = reviewerTurn ? 'review' : 'return';
+    return waitingRecord('audit_hold', audit.requestedAt, null, owner, wakeOn, wake);
   }
   return null;
 }
@@ -328,7 +458,10 @@ export function isWakeDrivingReturn(event) {
  * Normalize a typed return event. Flags are denormalized so the hot path does zero table lookups.
  * Returns null on an unknown kind or a missing correlationId (the inbox key, frozen as the cardId).
  * @param {object} input
- * @param {{ now?: number, seq?: number, correlationId?: string, runId?: string, taskId?: string, raisedBy?: string, eventId?: string }} [opts]
+ * @param {{
+ *   now?: number, seq?: number, correlationId?: string, runId?: string,
+ *   taskId?: string, raisedBy?: string, eventId?: string, routed?: boolean
+ * }} [opts]
  */
 export function normalizeWorkflowReturnEvent(input = {}, opts = {}) {
   let source = objectOrEmpty(input);
@@ -800,6 +933,11 @@ const DEFAULT_WORKFLOW_COLUMNS = [
 export const DEFAULT_ROOT_MAX_DEPTH = 6;     // ancestor-chain length under a root (decompose nesting)
 export const DEFAULT_ROOT_MAX_FANOUT = 64;   // total descendants sharing the root
 export const DEFAULT_ROOT_MAX_RUNS = 128;    // cumulative runs charged across the root subtree
+// Anti-loop safety cap of the orchestrator return channel: how many times the board may return one card
+// to the project orchestrator (audit FAIL rework, a refused route, an unreadable context, a failed result
+// delivery, a blocked dependency) without the card's audit passing. Past it the board raises ONE owner
+// escalation instead of waking the orchestrator again. A board may set automation.orchestratorReturnCap.
+export const DEFAULT_ORCHESTRATOR_RETURN_CAP = 8;
 
 const DEFAULT_WORKFLOW_BOARD_AUTOMATION = {
   pickup: 'auto',
@@ -813,6 +951,7 @@ const DEFAULT_WORKFLOW_BOARD_AUTOMATION = {
   autonomyLevel: 5,
   defaultApprovalMode: 'plan',
   globalParallelLimit: 8,
+  orchestratorReturnCap: DEFAULT_ORCHESTRATOR_RETURN_CAP,
   fallbackAgents: ['orchestrator'],
   // A decomposed parent's own work IS the decomposition: once it spawns children, the idea is
   // processed, so it auto-closes to the terminal column instead of lingering in an active lane. The
@@ -820,7 +959,7 @@ const DEFAULT_WORKFLOW_BOARD_AUTOMATION = {
   // per board to keep the parent in place.
   decompositionClosesParent: true,
   // Per-card git worktree isolation (autonomous mode). Each file-mutating card runs in its own worktree
-  // on a dedicated branch; the board commits and merges it back to base autonomously. With isolation on,
+  // on a dedicated branch; after its audit the project orchestrator commits that branch through /commit. With isolation on,
   // the file-scope blocker only reserves files for a RUNNING run, so independent cards run in parallel
   // and real overlaps surface as merge conflicts the board escalates. Opt out per board to fall back to
   // the shared-working-tree model (a finished-but-uncommitted card reserves its files until merge).
@@ -980,7 +1119,11 @@ export function listWorkflowGateIds() {
   return [...GATE_PREDICATES.keys()];
 }
 
-function checkFailed(value) {
+/**
+ * @param {unknown} value
+ * @returns {boolean}
+ */
+export function checkFailed(value) {
   if (value === false) return true;
   if (value === null || value === undefined || value === true) return false;
   if (typeof value === 'object') return checkFailed(value.status);
@@ -1007,7 +1150,12 @@ function textOrNull(value) {
   return text.length > 0 ? text : null;
 }
 
-function textArray(value) {
+/**
+ * The distinct non-empty texts of a value or a list of values, in order.
+ * @param {unknown} value
+ * @returns {string[]}
+ */
+export function textArray(value) {
   let source = Array.isArray(value) ? value : (value === undefined || value === null ? [] : [value]);
   let items = source
     .map(item => textOrNull(item))
@@ -1025,6 +1173,169 @@ function nonNegativeIntOrNull(value) {
   let n = Number(value);
   if (!Number.isFinite(n) || n < 0) return null;
   return Math.floor(n);
+}
+
+function nonNegativeNumberOrNull(value) {
+  if (value === null || value === undefined || value === '') return null;
+  let n = Number(value);
+  return Number.isFinite(n) && n >= 0 ? n : null;
+}
+
+// Token usage of a run or runtime task, as Agent Pool reports it: the breakdown of `tokens` (the run's
+// own usage, sub-agents and helper calls included), the sub-agents' and the helper calls' shares of it,
+// the tool calls the run guard refused (Agent Pool claude-run-guard.js), and consultations the run
+// initiated, kept apart from its own tokens. Null when nothing was reported (unknown).
+export const WORKFLOW_USAGE_FIELDS = [
+  'input',
+  'output',
+  'cacheRead',
+  'cacheWrite',
+  'subagents',
+  'subagentTokens',
+  'helperTokens',
+  'consultations',
+  'consultTokens',
+  'guardRefusals',
+];
+
+/**
+ * Per-model usage `{ [model]: { tokens, costUsd } }` from Agent Pool's `stats.models` (or an already
+ * normalized map). Null when no model reported anything.
+ * @param {unknown} value
+ * @returns {Record<string, {tokens: number, costUsd: number|null}>|null}
+ */
+function normalizeModelUsage(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  let models = {};
+  for (let [model, usage] of Object.entries(value)) {
+    let tokens = nonNegativeIntOrNull(usage?.tokens ?? usage?.total);
+    if (!textOrNull(model) || tokens === null) continue;
+    models[model] = {
+      tokens,
+      costUsd: nonNegativeNumberOrNull(usage?.costUsd),
+    };
+  }
+  return Object.keys(models).length ? models : null;
+}
+
+export function normalizeWorkflowUsage(value) {
+  if (!value || typeof value !== 'object') return null;
+  let usage = {};
+  for (let field of WORKFLOW_USAGE_FIELDS) {
+    let count = nonNegativeIntOrNull(value[field]);
+    if (count !== null) usage[field] = count;
+  }
+  let models = normalizeModelUsage(value.models);
+  if (models) usage.models = models;
+  let subagentItems = normalizeSubagentItems(value.subagentItems);
+  if (subagentItems) usage.subagentItems = subagentItems;
+  let consultationTaskIds = textArray(value.consultationTaskIds).slice(0, USAGE_NODES_KEPT);
+  if (consultationTaskIds.length) usage.consultationTaskIds = consultationTaskIds;
+  return Object.keys(usage).length ? usage : null;
+}
+
+// The execution tree nodes inside a run (Agent Pool stats): its native sub-agents and the consultations
+// it started, at most USAGE_NODES_KEPT of each.
+const USAGE_NODES_KEPT = 20;
+
+function normalizeSubagentItems(value) {
+  if (!Array.isArray(value)) return null;
+  let items = value.filter(item => textOrNull(item?.id)).slice(0, USAGE_NODES_KEPT).map(item => ({
+    id: textOrNull(item.id),
+    type: textOrNull(item.type),
+    description: textOrNull(item.description),
+    tokens: nonNegativeIntOrNull(item.tokens),
+  }));
+  return items.length ? items : null;
+}
+
+/**
+ * Add one normalized usage record to a running total (the counted fields and the per-model map; a model
+ * cost turns unknown once one part of it is unknown). Mutates and returns `total`.
+ * @param {object} total
+ * @param {object|null} usage
+ * @returns {object}
+ */
+export function addWorkflowUsage(total, usage) {
+  if (!usage) return total;
+  for (let field of WORKFLOW_USAGE_FIELDS) {
+    let count = nonNegativeIntOrNull(usage[field]);
+    if (count !== null) total[field] = (total[field] ?? 0) + count;
+  }
+  for (let [model, part] of Object.entries(normalizeModelUsage(usage.models) ?? {})) {
+    let current = total.models?.[model];
+    total.models ??= {};
+    total.models[model] = current ? {
+      tokens: current.tokens + part.tokens,
+      costUsd: current.costUsd === null || part.costUsd === null ? null : current.costUsd + part.costUsd,
+    } : part;
+  }
+  return total;
+}
+
+/** Complexity levels the model routing policy reads (Agent Pool src/runner/model-routing.js). */
+export const WORKFLOW_COMPLEXITY_LEVELS = ['low', 'normal', 'high'];
+
+const WORKFLOW_ROUTING_TEXT_FIELDS = [
+  'provider', 'model', 'tier', 'stage', 'role', 'projectId', 'complexity', 'source', 'reason',
+  'message', 'kind', 'subagentModel', 'resolvedBy', 'billing', 'billingPolicy', 'reasoningEffort',
+  'requestedReasoningEffort', 'reasoningEffortSource',
+];
+const WORKFLOW_ROUTING_SOURCE_FIELDS = ['provider', 'model', 'tier', 'maxTier', 'approvalMode', 'limits'];
+
+/**
+ * The model routing decision recorded on a run: what ran (or was refused) and why. Null when absent.
+ * @param {unknown} value
+ * @returns {object|null}
+ */
+export function normalizeWorkflowRouting(value) {
+  if (!value || typeof value !== 'object') return null;
+  let routing = {};
+  for (let field of WORKFLOW_ROUTING_TEXT_FIELDS) {
+    let text = textOrNull(value[field]);
+    if (text) routing[field] = text;
+  }
+  if (value.refused === true) routing.refused = true;
+  if (value.deterministic === true) routing.deterministic = true;
+  if (value.orchestrateOnly === true) routing.orchestrateOnly = true;
+  if (value.readOnly === true) routing.readOnly = true;
+  if (/** @type {{ transient?: boolean }} */ (value).transient === true) routing.transient = true;
+  // The policy layer of each value (resource policy: global, project, role, stage, task), the ceilings
+  // and the run limits the route was checked against.
+  let sources = Object.fromEntries(WORKFLOW_ROUTING_SOURCE_FIELDS
+    .map(field => [field, textOrNull(value.sources?.[field])])
+    .filter(([, layer]) => layer));
+  if (Object.keys(sources).length) routing.sources = sources;
+  let maxTier = textOrNull(value.ceiling?.maxTier);
+  let approvalMode = textOrNull(value.ceiling?.approvalMode);
+  if (maxTier || approvalMode) {
+    routing.ceiling = {
+      maxTier,
+      approvalMode,
+    };
+  }
+  let softSeconds = positiveIntegerOrUndefined(value.limits?.softSeconds);
+  let hardSeconds = positiveIntegerOrUndefined(value.limits?.hardSeconds);
+  if (softSeconds && hardSeconds) {
+    routing.limits = {
+      softSeconds,
+      hardSeconds,
+    };
+  }
+  return Object.keys(routing).length ? routing : null;
+}
+
+/**
+ * An owner's authorization for a model above the approved tier: who approved it and why. Null unless
+ * both are present.
+ * @param {unknown} value
+ * @returns {{approvedBy: string, reason: string}|null}
+ */
+export function normalizeModelAuthorization(value) {
+  if (!value || typeof value !== 'object') return null;
+  let approvedBy = textOrNull(value.approvedBy ?? value.approved_by);
+  let reason = textOrNull(value.reason);
+  return approvedBy && reason ? { approvedBy, reason } : null;
 }
 
 function normalizeKnownValue(value, supported, fallback) {
@@ -1059,6 +1370,10 @@ export function normalizeWorkflowAutomation(input = {}) {
   let automation = objectOrEmpty(input);
   let normalized = {
     trigger: textOrNull(automation.trigger),
+    coordinator: automation.coordinator === 'main' ? 'main' : undefined,
+    executionTarget: textOrNull(automation.executionTarget),
+    consultation: textOrNull(automation.consultation),
+    escalation: textOrNull(automation.escalation),
     action: textOrNull(automation.action),
     // Terminal flavor for an `action: 'close'` column. `success` (or absent) is the happy-path Done
     // terminal; `rejected` is the discard terminal (cancelled / rejected / runtime-debris). Lets the
@@ -1073,6 +1388,8 @@ export function normalizeWorkflowAutomation(input = {}) {
       : Boolean(automation.autoAdvance ?? automation.auto_advance),
     agent: textOrNull(automation.agent ?? automation.agentSlug ?? automation.agent_slug),
     agents: textArray(automation.agents ?? automation.agentPool ?? automation.agent_pool),
+    // Skills of the stage, by name from the skill catalog, added to the stage agent's role context.
+    skills: textArray(automation.skills),
     approvalMode: textOrNull(automation.approvalMode ?? automation.approval_mode),
     resourceGroup: textOrNull(automation.resourceGroup ?? automation.resource_group),
     parallelLimit: Number.isFinite(Number(automation.parallelLimit ?? automation.parallel_limit))
@@ -1181,7 +1498,7 @@ function normalizeWorkflowRootConvergence(input) {
 // once spend reaches it (>=), mirroring evaluateWorkflowBoardBudget exactly. The limits come from a
 // normalized rootConvergence record (always present via the DEFAULT constants), so — unlike the budget
 // — there is no uncapped branch: an unauthored board still bounds every root. Returns the breached
-// dimensions so the caller can refuse admission and route the root to a terminal with an attributable reason.
+// dimensions so the caller can refuse admission and preserve the wave with an attributable wait.
 export function evaluateRootConvergence({ depth, fanout, runCount } = {}, override) {
   let limits = normalizeWorkflowRootConvergence(override);
   let spend = { depth, fanout, runCount };
@@ -1256,6 +1573,9 @@ export function normalizeWorkflowBoardAutomation(input = {}) {
   let leaseTtlMs = positiveIntegerOrUndefined(
     automation.leaseTtlMs ?? automation.lease_ttl_ms,
   );
+  let orchestratorReturnCap = positiveIntegerOrUndefined(
+    automation.orchestratorReturnCap ?? automation.orchestrator_return_cap,
+  );
   return {
     pickup: normalizeKnownValue(
       automation.pickup ?? automation.pickupMode ?? automation.pickup_mode,
@@ -1289,6 +1609,7 @@ export function normalizeWorkflowBoardAutomation(input = {}) {
     defaultApprovalMode: textOrNull(automation.defaultApprovalMode ?? automation.default_approval_mode)
       ?? DEFAULT_WORKFLOW_BOARD_AUTOMATION.defaultApprovalMode,
     globalParallelLimit: globalParallelLimit ?? DEFAULT_WORKFLOW_BOARD_AUTOMATION.globalParallelLimit,
+    orchestratorReturnCap: orchestratorReturnCap ?? DEFAULT_WORKFLOW_BOARD_AUTOMATION.orchestratorReturnCap,
     fallbackAgents: fallbackAgents.length
       ? fallbackAgents
       : [...DEFAULT_WORKFLOW_BOARD_AUTOMATION.fallbackAgents],
@@ -1515,6 +1836,8 @@ export function normalizeWorkflowCardInput(input = {}, opts = {}) {
     resourceGroup: textOrNull(input.resourceGroup ?? input.resource_group),
     provider: textOrNull(input.provider),
     model: textOrNull(input.model),
+    complexity: WORKFLOW_COMPLEXITY_LEVELS.includes(textOrNull(input.complexity)) ? textOrNull(input.complexity) : null,
+    modelAuthorization: normalizeModelAuthorization(input.modelAuthorization ?? input.model_authorization),
     approvalMode: textOrNull(input.approvalMode ?? input.approval_mode),
     acceptanceCriteria: textArray(input.acceptanceCriteria ?? input.acceptance_criteria),
     context: textArray(input.context),
@@ -1593,6 +1916,26 @@ export function normalizeWorkflowTransitionEvent(input = {}, opts = {}) {
   };
 }
 
+const RECOVERY_RECORD_PREFIX = 'recovery-';
+
+/**
+ * The id of a card's recovery record: the bookkeeping the recovery reconcile keeps per card. It lists every
+ * task of the card, so it is not a run of its own and carries no usage.
+ * @param {string} cardSlug
+ * @returns {string}
+ */
+export function recoveryRecordId(cardSlug) {
+  return `${RECOVERY_RECORD_PREFIX}${cardSlug}`;
+}
+
+/**
+ * @param {object|null|undefined} run
+ * @returns {boolean}
+ */
+export function isRecoveryRecord(run) {
+  return String(run?.id ?? '').startsWith(RECOVERY_RECORD_PREFIX);
+}
+
 export function normalizeWorkflowRunInput(input = {}, opts = {}) {
   let now = opts.now ?? Date.now();
   let id = textOrNull(opts.id ?? input.id);
@@ -1604,6 +1947,8 @@ export function normalizeWorkflowRunInput(input = {}, opts = {}) {
     id,
     boardId: textOrNull(input.boardId ?? input.board_id) ?? DEFAULT_WORKFLOW_BOARD_ID,
     cardId,
+    /** @type {string|null} Admission identity supplied when the run was dispatched. */
+    admissionId: textOrNull(input.admissionId ?? input.admission_id),
     transitionId: textOrNull(input.transitionId ?? input.transition_id),
     leaseOwner: textOrNull(input.leaseOwner ?? input.lease_owner),
     taskIds: textArray(input.taskIds ?? input.task_ids),
@@ -1611,8 +1956,175 @@ export function normalizeWorkflowRunInput(input = {}, opts = {}) {
     startedAt: input.startedAt ?? input.started_at ?? now,
     updatedAt: opts.updatedAt ?? input.updatedAt ?? input.updated_at ?? now,
     completedAt: input.completedAt ?? input.completed_at ?? null,
+    // Why the liveness watchdog ended the run: `exited` (worker process gone) or `quiet` (silent past the limit).
+    lostReason: textOrNull(input.lostReason ?? input.lost_reason),
+    // The named wait of a run whose worker process still runs after the delegate soft timeout (workflow-run-liveness.js).
+    liveWorkerWait: input.liveWorkerWait && typeof input.liveWorkerWait === 'object'
+      ? {
+        ...input.liveWorkerWait,
+      }
+      : null,
     tokens: nonNegativeIntOrNull(input.tokens ?? input.token_total ?? input.totalTokens),
+    usage: normalizeWorkflowUsage(input.usage),
+    // API-equivalent cost in USD the CLI reported for the run; null when it reported none (unknown, not 0).
+    cost: nonNegativeNumberOrNull(input.cost),
+    routing: normalizeWorkflowRouting(input.routing),
     chatId: textOrNull(input.chatId ?? input.chat_id),
+    // The project orchestrator session this run is a turn of (project-orchestrators.js), else null.
+    projectOrchestrator: textOrNull(input.projectOrchestrator ?? input.project_orchestrator),
+    // The task input revision the run was started for (card.metadata.tracker.revision); a result for an
+    // older revision is fenced at settle instead of advancing the card.
+    inputRevision: nonNegativeIntOrNull(input.inputRevision ?? input.input_revision),
+    // The acceptance criteria the run started against; a rework reports the ones that changed since.
+    acceptanceCriteria: textArray(input.acceptanceCriteria ?? input.acceptance_criteria),
+    // How the run's context was prepared (team-memory/run-preparation.js): role, Team Memory revisions,
+    // mandatory and selected skills, access check and preparation cost.
+    preparation: normalizeRunPreparation(input.preparation),
+    // The Project Graph technical context step of the run (project-graph/technical-findings.js summary):
+    // phase, revision, commands and findings counts, or null when the stage has none.
+    technicalContext: input.technicalContext && typeof input.technicalContext === 'object' ? { ...input.technicalContext } : null,
+    verification: input.verification && typeof input.verification === 'object'
+      ? { ...input.verification } : null,
+    auditRevision: input.auditRevision && typeof input.auditRevision === 'object'
+      ? { ...input.auditRevision } : null,
+    // A read-only stage run's checkout check (workflow-read-only-check.js): the pinned working revision,
+    // the revision when it ended and whether it changed; null for other runs.
+    readOnlyCheck: normalizeReadOnlyCheck(input.readOnlyCheck),
+    // The stage agent and its source (orchestrator, assigned, specialty or fallback) with the reason it was chosen.
+    roleRouting: input.roleRouting && typeof input.roleRouting === 'object' ? { ...input.roleRouting } : null,
+    // The chat that carried the run's session at delegation (chatId is backfilled later from the runtime task).
+    sessionChatId: textOrNull(input.sessionChatId ?? input.session_chat_id),
+    // The working directory the run executed in, and whether a rework resumed the previous executor session.
+    workingDir: textOrNull(input.workingDir ?? input.working_dir),
+    sessionContinuity: input.sessionContinuity && typeof input.sessionContinuity === 'object' ? { ...input.sessionContinuity } : null,
+    // Fingerprints of the guidance dispatched to this executor session, or null for older runs.
+    guidanceFingerprints: normalizeGuidanceFingerprints(input.guidanceFingerprints),
+    stageProtocol: ['tool', 'directive'].includes(input.stageProtocol) ? input.stageProtocol : null,
+    stageScopeRevision: textOrNull(input.stageScopeRevision),
+    stageIntent: input.stageIntent && typeof input.stageIntent === 'object' ? { ...input.stageIntent } : null,
+    // The models the run used against its route (Agent Pool's observed-model check): requested and
+    // actual models, deviations, unauthorized models and the action taken; null before it reports.
+    routeCheck: normalizeRunRouteCheck(input.routeCheck),
+    // The reasoning effort the run asked for against the one its runner reported; the effective value is
+    // null where the runner cannot report it (never the requested value).
+    effortCheck: normalizeRunEffortCheck(input.effortCheck),
+    // An owner pause of the running stage: when the suspension was asked for and when the run reached
+    // its safe checkpoint (the session to resume); null for a run that was never paused while live.
+    suspension: normalizeRunSuspension(input.suspension),
+    // The run limit stop Agent Pool recorded on the run's task, kept after the task is purged; null when none.
+    stopped: normalizeRunStop(input.stopped),
+  };
+}
+
+/**
+ * @param {unknown} value
+ * @returns {{plan: string|null, humanReply: string|null, handoff?: string|null}|null}
+ */
+function normalizeGuidanceFingerprints(value) {
+  if (!value || typeof value !== 'object') return null;
+  let fields = /** @type {{plan?: unknown, humanReply?: unknown, handoff?: unknown}} */ (value);
+  let valid = item => item === null || (typeof item === 'string' && /^[a-f0-9]{64}$/.test(item));
+  if (![fields.plan, fields.humanReply].every(valid)) return null;
+  if (fields.handoff !== undefined && !valid(fields.handoff)) return null;
+  return {
+    plan: /** @type {string|null} */ (fields.plan),
+    humanReply: /** @type {string|null} */ (fields.humanReply),
+    ...(fields.handoff !== undefined ? { handoff: /** @type {string|null} */ (fields.handoff) } : {}),
+  };
+}
+
+function normalizeRunStop(value) {
+  let stop = /** @type {{ reason?: unknown, limitSeconds?: unknown, elapsedSeconds?: unknown } | null} */ (value);
+  if (!stop || typeof stop !== 'object' || !textOrNull(stop.reason)) return null;
+  return {
+    reason: textOrNull(stop.reason),
+    limitSeconds: Number(stop.limitSeconds) || null,
+    elapsedSeconds: Number(stop.elapsedSeconds) || null,
+  };
+}
+
+function normalizeRunRouteCheck(value) {
+  if (!value || typeof value !== 'object' || !(value.checked || textOrNull(value.requested))) return null;
+  return {
+    requested: textOrNull(value.requested ?? value.expected),
+    actual: textArray(value.actual ?? value.models),
+    deviations: textArray(value.deviations),
+    unauthorized: textArray(value.unauthorized),
+    action: textOrNull(value.action),
+  };
+}
+
+function normalizeRunEffortCheck(value) {
+  if (!value || typeof value !== 'object') return null;
+  let requested = textOrNull(value.requested);
+  let effective = textOrNull(value.effective);
+  if (!requested && !effective) return null;
+  return {
+    requested,
+    effective,
+    mismatch: Boolean(requested && effective && requested !== effective),
+  };
+}
+
+function normalizeRunSuspension(value) {
+  if (!value || typeof value !== 'object') return null;
+  return {
+    reason: textOrNull(value.reason),
+    requestedAt: value.requestedAt ?? null,
+    taskIds: textArray(value.taskIds),
+    reachedAt: value.reachedAt ?? null,
+    sessionId: textOrNull(value.sessionId),
+  };
+}
+
+function normalizeReadOnlyCheck(value) {
+  if (!value || typeof value !== 'object' || !textOrNull(value.before)) return null;
+  return {
+    cwd: textOrNull(value.cwd),
+    before: textOrNull(value.before),
+    after: textOrNull(value.after),
+    changed: typeof value.changed === 'boolean' ? value.changed : null,
+  };
+}
+
+function normalizeRunPreparation(value) {
+  if (!value || typeof value !== 'object') return null;
+  return {
+    at: value.at ?? null,
+    contextRevision: textOrNull(value.contextRevision),
+    triggers: textArray(value.triggers),
+    source: textOrNull(value.source),
+    role: textOrNull(value.role),
+    stage: textOrNull(value.stage),
+    revisions: value.revisions && typeof value.revisions === 'object' ? {
+      ...value.revisions,
+    } : {},
+    skills: {
+      mandatory: textArray(value.skills?.mandatory),
+      selected: textArray(value.skills?.selected),
+      optional: textArray(value.skills?.optional),
+      delivered: textArray(value.skills?.delivered),
+      linked: textArray(value.skills?.linked),
+      resolvedBy: textOrNull(value.skills?.resolvedBy),
+      reasons: Array.isArray(value.skills?.reasons) ? value.skills.reasons
+        .map(item => ({
+          name: textOrNull(item?.name),
+          source: textOrNull(item?.source),
+          reason: textOrNull(item?.reason),
+        }))
+        .filter(item => item.name) : [],
+      emptyReason: textOrNull(value.skills?.emptyReason),
+    },
+    teamInstructions: textArray(value.teamInstructions),
+    access: value.access && typeof value.access === 'object' ? value.access : null,
+    // The summary of the task's resolved access scope (google-workspace/task-scope.js).
+    scope: value.scope && typeof value.scope === 'object' ? {
+      ...value.scope,
+    } : null,
+    refusal: value.refusal && typeof value.refusal === 'object' ? value.refusal : null,
+    cost: value.cost && typeof value.cost === 'object' ? {
+      ...value.cost,
+    } : null,
   };
 }
 

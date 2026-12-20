@@ -312,6 +312,46 @@ Body
     }
   });
 
+  it('PUT /api/chats/messages keeps server-written events a stale client list does not know', async () => {
+    let tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agent-chat-put-route-'));
+    let { StateGraph } = await import('../../src/node/state-graph.js');
+    let { createProjectRoutes } = await import('../../src/node/server/api-routes-projects.js');
+    let sg = new StateGraph({
+      snapshotPath: path.join(tmpDir, 'state.json'),
+      walPath: path.join(tmpDir, 'state.wal'),
+      chatsDir: path.join(tmpDir, 'chats'),
+    });
+
+    try {
+      let routes = createProjectRoutes({ ...makeRoutes(tmpDir), stateGraph: sg });
+      let { id } = sg.createChat({ name: 'Put route chat' }, 'test');
+      sg.appendChatMessage(id, { role: 'user', text: 'question' });
+      let stale = sg.getChat(id).messages;
+      sg.appendChatEvent(id, {
+        key: 'task-1|pool:1',
+        class: 'observed',
+        kind: 'model',
+        type: 'model_observed',
+        source: 'claude-code',
+        taskId: 'task-1',
+        summary: 'claude-haiku-5-5',
+      });
+
+      let res = makeRes();
+      await routes['PUT /api/chats/messages'](
+        makeReq('PUT', '/api/chats/messages', { chatId: id, messages: [...stale, { role: 'agent', text: 'answer' }] }),
+        res,
+      );
+
+      assert.equal(res.status, 200);
+      assert.deepEqual(sg.getChat(id).messages.map(message => message.role), ['user', 'event', 'agent']);
+    } finally {
+      await sg.flushChatWrites();
+      sg.flush();
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
   it('POST /api/chats/get can return chat metadata without messages', async () => {
     let tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agent-chat-meta-route-'));
     let { StateGraph } = await import('../../src/node/state-graph.js');

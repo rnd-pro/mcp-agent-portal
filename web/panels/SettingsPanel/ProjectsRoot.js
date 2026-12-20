@@ -1,4 +1,6 @@
 import { Symbiote, html } from '@symbiotejs/symbiote';
+import 'symbiote-ui/ui/control';
+import { tPortal } from '../../common/localization.js';
 
 const SETTINGS_ENDPOINT = '/api/settings';
 const CHOOSE_FOLDER_ENDPOINT = '/api/projects/choose-folder';
@@ -24,7 +26,7 @@ export class ProjectsRoot extends Symbiote {
       let settings = await response.json();
       this.ref.rootInput.value = settings.projectsRoot || '';
     } catch (error) {
-      this.setStatus(`Settings unavailable: ${error.message}`, 'error');
+      this.setStatus(tPortal('settingsPanel.settingsUnavailable', { message: error.message }), 'error');
     }
   }
 
@@ -46,7 +48,7 @@ export class ProjectsRoot extends Symbiote {
   async onChoose() {
     if (this.$.busy) return;
     this.$.busy = true;
-    this.setStatus('Waiting for the folder dialog...', 'muted');
+    this.setStatus(tPortal('settingsPanel.waitingForDialog'), 'muted');
     try {
       let response = await fetch(CHOOSE_FOLDER_ENDPOINT, {
         method: 'POST',
@@ -59,7 +61,7 @@ export class ProjectsRoot extends Symbiote {
       });
       let result = await response.json().catch(() => ({}));
       if (!response.ok) {
-        let reason = result.error === 'unsupported' ? 'The system folder dialog is not available here. Type the path instead.' : result.error || `HTTP ${response.status}`;
+        let reason = result.error === 'unsupported' ? tPortal('settingsPanel.dialogUnsupported') : result.error || `HTTP ${response.status}`;
         this.setStatus(reason, 'error');
         return;
       }
@@ -69,7 +71,7 @@ export class ProjectsRoot extends Symbiote {
       }
       this.ref.rootInput.value = result.path;
     } catch (error) {
-      this.setStatus(`Folder dialog failed: ${error.message}`, 'error');
+      this.setStatus(tPortal('settingsPanel.dialogFailed', { message: error.message }), 'error');
       return;
     } finally {
       this.$.busy = false;
@@ -92,9 +94,9 @@ export class ProjectsRoot extends Symbiote {
       });
       let result = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(result.error || `HTTP ${response.status}`);
-      this.setStatus(this.ref.rootInput.value.trim() ? 'Saved.' : 'Cleared. The folder picker opens at the home folder.', 'success');
+      this.setStatus(tPortal(this.ref.rootInput.value.trim() ? 'settingsPanel.saved' : 'settingsPanel.cleared'), 'success');
     } catch (error) {
-      this.setStatus(`Not saved: ${error.message}`, 'error');
+      this.setStatus(tPortal('settingsPanel.notSaved', { message: error.message }), 'error');
     } finally {
       this.$.busy = false;
     }
@@ -104,13 +106,13 @@ export class ProjectsRoot extends Symbiote {
 ProjectsRoot.template = html`
   <div class="pr-form">
     <sn-field process-inner-html="false" variant="compact">
-      <span slot="label">Projects Root</span>
+      <span slot="label">${tPortal('settingsPanel.projectsRoot')}</span>
       <input type="text" spellcheck="false" placeholder="/path/to/projects" ${{ ref: 'rootInput', onkeydown: 'onRootKey' }}>
     </sn-field>
-    <sn-button ${{ onclick: 'onChoose', '@disabled': 'busy' }}>Choose...</sn-button>
+    <sn-button ${{ onclick: 'onChoose', '@disabled': 'busy' }}>${tPortal('settingsPanel.choose')}</sn-button>
     <sn-button variant="primary" ${{ onclick: 'onSave', '@disabled': 'busy' }}>Save</sn-button>
   </div>
-  <div class="pr-note">The folder that holds your projects. The + button in the tab bar opens the folder picker here, and the chosen folder opens as a project tab. Agents can work in any project under this folder.</div>
+  <div class="pr-note">${tPortal('settingsPanel.projectsRootNote')}</div>
   <div class="pr-status" ${{ '@data-status': 'statusKind', textContent: 'statusText' }}></div>
 `;
 

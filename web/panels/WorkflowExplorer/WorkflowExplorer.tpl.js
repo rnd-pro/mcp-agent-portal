@@ -1,16 +1,18 @@
 import { html } from '@symbiotejs/symbiote';
 import { tPortal } from '../../common/localization.js';
 
+// The panel chrome names the workflows, so the list header holds its refresh action and the detail header the selection.
 export default html`
 <sn-list-detail-shell process-inner-html="false"
-  sidebar-title="${tPortal('text.workflows')}"
-  sidebar-icon="account_tree"
   detail-icon="schema"
   detail-description="${tPortal('text.workflowDiagramSteps')}"
-  ${{ 'detail-title': 'selectedWorkflowName', '@has-detail': 'hasSelectedWorkflow' }}
+  ${{
+    '@detail-title': 'selectedWorkflowName',
+    '@has-detail': 'hasSelectedWorkflow',
+  }}
 >
-  <sn-button slot="sidebar-actions" variant="icon" ref="refreshBtn" title="${tPortal('text.refresh')}">
-    <span class="material-symbols-outlined">refresh</span>
+  <sn-button slot="sidebar-actions" variant="icon" ref="refreshBtn" title="${tPortal('text.refresh')}" aria-label="${tPortal('text.refresh')}">
+    <span class="material-symbols-outlined" aria-hidden="true">refresh</span>
   </sn-button>
   <div slot="list" ref="workflowList" ${{ itemize: 'workflows', 'item-tag': 'we-workflow-item' }}></div>
   <sn-empty-state process-inner-html="false" slot="list-empty" ${{ hidden: '!workflowListEmptyText' }}>{{workflowListEmptyText}}</sn-empty-state>

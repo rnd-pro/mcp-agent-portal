@@ -183,7 +183,9 @@ describe('api-routes-runtime', () => {
 
     assert.deepEqual(Object.keys(routes).sort(), [
       'GET /api/runtime',
+      'GET /api/runtime/environment',
       'GET /api/runtime/health',
+      'GET /api/runtime/host',
     ]);
   });
 });

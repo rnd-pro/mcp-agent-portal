@@ -1,5 +1,7 @@
 import { Symbiote } from '@symbiotejs/symbiote';
-import 'symbiote-ui/ui';
+import 'symbiote-ui/ui/control';
+import 'symbiote-ui/ui/surface';
+import 'symbiote-ui/ui/layout';
 
 import { tPortal } from '../../common/localization.js';
 import css from './GoogleWorkspaceSettings.css.js';
@@ -36,6 +38,16 @@ const LABELS = [
 
 function t(key, params) {
   return tPortal(`googleWorkspace.${key}`, params);
+}
+
+const PERMISSION_CONSUMERS = ['queue', 'agents'];
+const PERMISSION_PRODUCTS = ['sheets', 'docs', 'drive'];
+
+function permissionNames() {
+  return Object.fromEntries(PERMISSION_CONSUMERS.flatMap(consumer => PERMISSION_PRODUCTS.map(product => [
+    `${consumer}${product}Name`,
+    `${t(`${consumer}Label`)}: ${t(`${product}Label`)}`,
+  ])));
 }
 
 /**
@@ -95,6 +107,7 @@ export class GoogleWorkspaceSettings extends Symbiote {
       key,
       t(key),
     ])),
+    ...permissionNames(),
     stateText: '',
     stateTone: '',
     usageText: '',
@@ -110,6 +123,9 @@ export class GoogleWorkspaceSettings extends Symbiote {
     authorizeUrl: '',
     message: '',
     messageTone: '',
+    busy: false,
+    '+busyState': () => String(this.$.busy),
+    '+signInBlocked': () => this.$.busy || this.$.authorizing,
   };
 
   pollTimer = null;
@@ -138,11 +154,14 @@ export class GoogleWorkspaceSettings extends Symbiote {
     return data;
   }
 
-  async refresh() {
+  /**
+   * @param {{ keepMessage?: boolean }} [options] keepMessage: a failed read leaves the shown message as it is
+   */
+  async refresh({ keepMessage = false } = {}) {
     try {
       this.showStatus(await this.request('GET', '/status'));
     } catch (error) {
-      this.say(error.message, 'error');
+      if (!keepMessage) this.say(error.message, 'error');
     }
   }
 
@@ -188,13 +207,32 @@ export class GoogleWorkspaceSettings extends Symbiote {
     });
   }
 
-  async run(action, successKey) {
+  /**
+   * One action at a time: the controls are disabled, the card is busy and the pressed button shows its progress
+   * until the server answered. A failure shows the server's text and reads the status again, so the permission
+   * selects show the stored values. Focus goes back to the control that had it.
+   * @param {() => Promise<any>} action
+   * @param {string} successKey
+   * @param {EventTarget | null} [control] The pressed sn-button
+   */
+  async run(action, successKey, control = null) {
+    if (this.$.busy) return;
+    let focused = this.contains(document.activeElement) ? /** @type {HTMLElement} */ (document.activeElement) : null;
+    let button = /** @type {any} */ (control);
+    this.say('', '');
+    this.$.busy = true;
+    if (button && 'loading' in button) button.loading = true;
     try {
       let status = await action();
       this.say(successKey ? t(successKey) : '', 'success');
       if (status) this.showStatus(status);
     } catch (error) {
       this.say(error.message, 'error');
+      await this.refresh({ keepMessage: true });
+    } finally {
+      if (button && 'loading' in button) button.loading = false;
+      this.$.busy = false;
+      if (focused?.isConnected && document.activeElement !== focused) focused.focus();
     }
   }
 
@@ -209,7 +247,7 @@ export class GoogleWorkspaceSettings extends Symbiote {
     }), 'imported');
   }
 
-  async onClientPaste() {
+  async onClientPaste(event) {
     let clientId = this.ref.clientIdInput.value.trim();
     let clientSecret = this.ref.clientSecretInput.value.trim();
     await this.run(async () => {
@@ -220,24 +258,24 @@ export class GoogleWorkspaceSettings extends Symbiote {
       this.ref.clientIdInput.value = '';
       this.ref.clientSecretInput.value = '';
       return status;
-    }, 'imported');
+    }, 'imported', event?.currentTarget);
   }
 
-  async onSignIn() {
+  async onSignIn(event) {
     let serviceAccount = this.$.serviceAccount;
     await this.run(async () => {
       let started = await this.request('POST', '/authorize');
       this.$.authorizeUrl = started.url ?? '';
       return this.request('GET', '/status');
-    }, serviceAccount ? 'reconnecting' : 'browserOpened');
+    }, serviceAccount ? 'reconnecting' : 'browserOpened', event?.currentTarget);
   }
 
-  async onSignOut() {
-    await this.run(() => this.request('POST', '/sign-out'), 'signedOut');
+  async onSignOut(event) {
+    await this.run(() => this.request('POST', '/sign-out'), 'signedOut', event?.currentTarget);
   }
 
-  async onRemoveClient() {
-    await this.run(() => this.request('DELETE', '/client'), 'removed');
+  async onRemoveClient(event) {
+    await this.run(() => this.request('DELETE', '/client'), 'removed', event?.currentTarget);
   }
 
   async onPermissionsChange(event) {

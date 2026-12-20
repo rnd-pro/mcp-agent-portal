@@ -1,4 +1,5 @@
 import { getStateGraph } from '../../state-graph.js';
+import { browserOps, browserPath, browserSnapshot } from '../../proxy/browser-state.js';
 import { json, parseBody } from './http.js';
 
 export function createStateRoutes() {
@@ -42,15 +43,17 @@ export function createStateRoutes() {
       let p = url.searchParams.get('path') || '';
       let sinceParam = url.searchParams.get('since');
 
+      if (p && !browserPath(p)) return json(res, { error: 'Invalid state path' }, 403);
       res.writeHead(200, { 'Content-Type': 'application/json' });
 
       if (sinceParam) {
         let sinceVersion = parseInt(sinceParam, 10);
         let patches = sg.getPatches(sinceVersion);
         if (patches) {
-          res.end(JSON.stringify({ ok: true, v: sg.version, patches }));
+          let visible = patches.map(({ v, ops }) => ({ v, ops: browserOps(v, ops) }));
+          res.end(JSON.stringify({ ok: true, v: sg.version, patches: visible }));
         } else {
-          res.end(JSON.stringify({ ok: true, ...sg.getSnapshot() }));
+          res.end(JSON.stringify({ ok: true, ...browserSnapshot(sg) }));
         }
         return;
       }
@@ -58,7 +61,7 @@ export function createStateRoutes() {
       if (p) {
         res.end(JSON.stringify({ ok: true, v: sg.version, path: p, value: sg.get(p) }));
       } else {
-        res.end(JSON.stringify({ ok: true, ...sg.getSnapshot() }));
+        res.end(JSON.stringify({ ok: true, ...browserSnapshot(sg) }));
       }
     },
 
@@ -71,6 +74,7 @@ export function createStateRoutes() {
           return;
         }
         let sg = getStateGraph();
+        if (!ops.every(op => browserPath(op?.path))) return json(res, { error: 'Invalid state path' }, 403);
         let v = sg.commit(ops, body.source || 'http');
         json(res, { ok: true, v });
       } catch (err) {

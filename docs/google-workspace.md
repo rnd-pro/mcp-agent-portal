@@ -72,6 +72,44 @@ Each consumer has a level per product: `none`, `read` or `write`. Read allows on
 }
 ```
 
+### Agent route scope
+
+`agentScope` narrows the agents' permission per calling route. It is off unless `enabled` is `true`. The hub identifies the caller by its per-task secret: the agent slug it was started as, and the stage and project of its task. Native sub-agents share their parent run's hub connection and act as its route. A caller without a valid secret is an unverified route and never writes.
+
+```json
+"agentScope": {
+  "enabled": true,
+  "deny": { "files": ["<file id>"], "trackerSources": true },
+  "allow": { "folders": ["<Team Memory folder id>"], "files": [] },
+  "roles": { "<agent slug>": { "write": ["docs"], "allow": { "folders": [] } } },
+  "projects": { "<project id>": { "write": [] } },
+  "revisionGuard": true
+}
+```
+
+- `deny`: files no agent route may read or write. With `trackerSources` (the default), these include the spreadsheets of the `tracker-queue` plugin. The queue consumer keeps its own access, so intake and reporting stay with the Portal.
+- `allow`: once an allow list applies to a route, a file must be listed or sit under a listed folder. Parents are checked through Drive metadata. Listings and searches drop the files a route may not see.
+- Task files: a verified run may also read the Google files its card links to (title, description, acceptance criteria). Another task of the same role may not, and a linked file in `deny`, a tracker included, stays denied. Consultants, native sub-agents and unverified routes read what `allow` lists, Team Memory included.
+- Outside the hub, Agent Pool refuses shell commands that reach Google directly or name a denied file, and starts runs without the profile's Google credentials.
+- `roles` and `projects`: a role may write the products listed in its `write`. A project entry narrows that list.
+- `revisionGuard`: write tools gain an `expectedRevision` argument. A write without it, or based on an older revision, is refused with the current revision. After an authorized write, the file is read back and the result reports the old and new revisions.
+
+Every run's preparation records whether the route can read the Team Memory documents it used. The check lists the agents' Docs tools and applies the scope, with no model involved.
+
+A Team Memory document export that fails transiently (HTTP 5xx, a refused connection, or no answer within 60 seconds per request) is retried twice, after 1 and 3 seconds. Only then does the run park, and the message names the transient cause. A refused export (for example HTTP 403) is not retried.
+
+### Result documents
+
+A card's result is appended to its result document (ARCHITECTURE.md, Docs result delivery) by the queue consumer, which then needs `docs: "write"`. Only allowed documents take results:
+
+```json
+"resultDelivery": {
+  "allow": { "files": ["<result document id>"], "folders": ["<results folder id>"] }
+}
+```
+
+A document that is neither listed nor under a listed folder is refused before the card's run starts, and the card waits for a decision. Without `allow` no document takes a result. `readTool` and `updateTool` name other Docs tools when needed (defaults `read_doc` and `update_doc`).
+
 `endpoint` picks the server flavour: `v1self` (default) for clients that cannot answer approval prompts, or `v1`, which adds the tools that may ask for approval.
 
 ## Quota

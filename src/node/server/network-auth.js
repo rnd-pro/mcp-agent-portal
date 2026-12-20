@@ -124,7 +124,7 @@ export function createNetworkAuthController(options = {}) {
       }
     }
     let item = {
-      id: crypto.randomUUID().slice(0, 8),
+      id: crypto.randomUUID(),
       createdAt: now(),
       ...identity,
     };
@@ -132,10 +132,18 @@ export function createNetworkAuthController(options = {}) {
     return item;
   }
 
+  function identityFor(req) {
+    if (isLocalRequest(req)) return 'local';
+    try {
+      let token = parseCookies(req.headers.cookie).get(COOKIE_NAME);
+      return sessions.get(token)?.id ?? null;
+    } catch {
+      return null;
+    }
+  }
+
   function isAuthorized(req) {
-    if (isLocalRequest(req)) return true;
-    let token = parseCookies(req.headers.cookie).get(COOKIE_NAME);
-    return Boolean(token && sessions.has(token));
+    return Boolean(identityFor(req));
   }
 
   function requireNetworkAuthorization(req, res) {
@@ -161,18 +169,21 @@ export function createNetworkAuthController(options = {}) {
     cleanup();
     let item = pending.get(id);
     if (!item || item.rejectedAt) return null;
+    if (item.approvedAt) return serializePublicRequest(item);
     item.approvedAt = now();
     item.sessionToken = crypto.randomBytes(24).toString('base64url');
-    sessions.set(item.sessionToken, {
-      createdAt: item.approvedAt,
-      address: item.address,
-      userAgent: item.userAgent,
-    });
+    sessions.set(item.sessionToken, serializePublicRequest(item));
     return serializePublicRequest(item);
   }
 
   function reject(id) {
+    // Approved sessions outlive the short polling window of the approval page.
     let item = pending.get(id);
+    for (let [token, session] of sessions) {
+      if (session.id !== id) continue;
+      sessions.delete(token);
+      item ??= session;
+    }
     if (!item) return null;
     item.rejectedAt = now();
     return serializePublicRequest(item);
@@ -243,6 +254,7 @@ export function createNetworkAuthController(options = {}) {
   return {
     approve,
     hasAuthorizedUpgrade,
+    identityFor,
     isAuthorized,
     listPending,
     reject,

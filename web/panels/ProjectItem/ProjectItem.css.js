@@ -13,13 +13,22 @@ pg-project-item {
     border-color: var(--project-accent, var(--sn-sys-accent));
   }
 
+  /* The project name is a section-level title of its card. */
   .project-title {
-    font-size: 14px;
-    font-weight: 500;
-    margin-bottom: 2px;
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: var(--sn-step-4);
+    min-width: 0;
+    margin-bottom: var(--sn-step-1);
+    font-size: var(--sn-header-section-title-size);
+    font-weight: var(--sn-header-section-title-weight);
+
+    a {
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
   }
 
   .token-badge {
@@ -38,31 +47,8 @@ pg-project-item {
     display: none;
   }
 
-  .project-remove[variant="icon"] {
-    --sn-button-size: 24px;
-    --sn-button-padding: 0;
-    --sn-button-bg: transparent;
-    --sn-button-border: transparent;
-    --sn-button-color: var(--sn-sys-on-surface-dim);
-    margin-left: auto;
-    opacity: 0;
-    transition: opacity 0.2s;
-  }
-
-  .project-remove[variant="icon"] .material-symbols-outlined {
-    font-size: 16px;
-  }
-
-  sn-card:hover .project-remove[variant="icon"] {
-    opacity: 1;
-  }
-
-  .project-remove[variant="icon"]:hover {
-    --sn-button-color: var(--sn-sys-danger);
-  }
-
   .path {
-    font-size: 11px;
+    font-size: var(--sn-text-xs);
     font-family: var(--sn-font-mono);
     color: var(--sn-sys-on-surface-dim);
     word-break: break-all;

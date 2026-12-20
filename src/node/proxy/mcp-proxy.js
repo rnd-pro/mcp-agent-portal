@@ -1,4 +1,6 @@
 // @ctx mcp-proxy.ctx
+import { browserOps, browserPath, browserSnapshot } from './browser-state.js';
+import { randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { WebSocketServer } from 'ws';
 import fs from 'node:fs';
@@ -12,13 +14,14 @@ import { logTrajectory } from '../mlops/flywheel.js';
 import { findInRegistry } from '../server/marketplace-registry.js';
 import { getSkillsRoot, getTeamMemoryRoot } from '../../../packages/agent-pool-mcp/src/runtime/paths.js';
 import { ChatWsServer } from './chat-ws-server.js';
-import { TaskRouter } from './task-router.js';
+import { isTerminalTaskNotificationType, TaskRouter } from './task-router.js';
 import { MCPMultiplexer } from './mcp-multiplexer.js';
-import { resolveServerLaunch } from './bundled-servers.js';
+import { describeServerRuntime, resolveServerLaunch } from './bundled-servers.js';
 import { resolveRequestedPort } from '../server/network-access.js';
 import { portalConfigPath, portalStatePath } from '../ops/portal-paths.js';
 import { updateConfig } from '../config-store.js';
 import { ServerProcessRegistry, stopOrphanedServers } from './server-process-registry.js';
+import { attachBoardChatProjection } from '../chat-events/board-projection.js';
 
 let pkgJson;
 try {
@@ -34,6 +37,22 @@ const CONFIG_PATH = portalConfigPath();
 const SERVER_PROCESSES_DIR = portalStatePath(['mcp-servers']);
 
 const MAX_CRASHES = 10;
+
+/**
+ * The error of a request to a server that has no process: which server, and why.
+ * @param {string} serverName
+ * @param {object|undefined} settings
+ */
+function serverNotRunning(serverName, settings) {
+  let why = !settings
+    ? 'it is not installed in this Portal'
+    : settings.spawnError ? `it could not start: ${settings.spawnError}`
+      : settings.startedOnce ? 'it stopped and did not start again' : 'this Portal has not started it';
+  return Object.assign(new Error(`Server not running: "${serverName}" (${why}).`), {
+    code: 'server_not_running',
+    server: serverName,
+  });
+}
 const DISABLED_MCP_SERVERS = new Set(['context-x']);
 const MCP_CLIENT_SUMMARY_LIMIT = 12;
 
@@ -66,16 +85,39 @@ function createWatchdog(onTimeout, inactivityMs = 30000) {
   return watchdog;
 }
 
+/**
+ * Whether a request still progresses: a failed progress check counts as no progress.
+ * @param {(() => Promise<boolean>|boolean)|undefined} keepAlive
+ * @returns {Promise<boolean>}
+ */
+async function progressing(keepAlive) {
+  if (!keepAlive) return false;
+  try {
+    return Boolean(await keepAlive());
+  } catch {
+    return false;
+  }
+}
+
 /** Manages spawning, lifecycle, and communication with child MCP servers. */
 export class MCPProxyManager {
   /** @type {Set<import('ws').WebSocket>} */
   #stateClients = new Set();
+  #stateEpoch = randomUUID();
+
+  #statePatch(v, ops) {
+    return {
+      jsonrpc: '2.0',
+      method: 'patch',
+      params: { v, base: v - 1, epoch: this.#stateEpoch, ops: browserOps(v, ops), serverVersion: SERVER_VERSION },
+    };
+  }
   #initializedServers = new Set();
   #healthInterval = null;
   #healthFailures = new Map();
   #reconcileTickRetry = null;
 
-  constructor(projectRoot = process.cwd()) {
+  constructor(projectRoot = process.cwd(), { deferStartupEffects = false } = {}) {
     this.projectRoot = projectRoot;
     /** @type {Map<string, object>} */
     this.servers = new Map();
@@ -99,12 +141,18 @@ export class MCPProxyManager {
     this.chatWsServer = new ChatWsServer(this);
     this.taskRouter = new TaskRouter(this);
 
-    for (let orphan of stopOrphanedServers(SERVER_PROCESSES_DIR)) {
-      console.error(`[mcp-proxy] stopped ${orphan.name} (pid ${orphan.pid}) left by a backend that exited without cleanup`);
-    }
+    this.deferredStartup = deferStartupEffects;
+    this.pendingCoreServers = [];
+    if (!deferStartupEffects) this.#stopOrphanedServers();
     this.serverProcesses = new ServerProcessRegistry(SERVER_PROCESSES_DIR);
 
     this.loadConfig();
+  }
+
+  #stopOrphanedServers() {
+    for (let orphan of stopOrphanedServers(SERVER_PROCESSES_DIR)) {
+      console.error(`[mcp-proxy] stopped ${orphan.name} (pid ${orphan.pid}) left by an exited backend`);
+    }
   }
 
   trackMcpClient(ws) {
@@ -205,6 +253,7 @@ export class MCPProxyManager {
           ...config,
           plugins: {
             'google-workspace': {},
+            capabilities: {},
             ...config.plugins,
           },
         }, {
@@ -252,7 +301,8 @@ export class MCPProxyManager {
     }
     
     if (installedCore.length) {
-      this.#persistConfig(installedCore);
+      if (this.deferredStartup) this.pendingCoreServers = installedCore;
+      else this.#persistConfig(installedCore);
     }
   }
 
@@ -297,7 +347,16 @@ export class MCPProxyManager {
     }
   }
 
+  resumeStartupEffects() {
+    if (!this.deferredStartup) return;
+    this.#stopOrphanedServers();
+    if (this.pendingCoreServers.length) this.#persistConfig(this.pendingCoreServers);
+    this.pendingCoreServers = [];
+    this.deferredStartup = false;
+  }
+
   startAllServers() {
+    this.resumeStartupEffects();
     for (let serverName of this.servers.keys()) {
       this.spawnServer(serverName);
     }
@@ -361,28 +420,59 @@ export class MCPProxyManager {
     let initId = initMsg.id;
     let targetServers = serverName ? [serverName] : [...this.servers.keys()];
 
+    let answers = [];
     for (let sName of targetServers) {
       let s = this.servers.get(sName);
       if (s && s.process) {
-        // Register a pending request so the initialize response doesn't error
-        this.pendingRequests.set(`${sName}:${initId}`, {
-          resolve: () => {
-            // After initialize response, send initialized notification
-            this.sendToChild(sName, {
-              jsonrpc: '2.0',
-              method: 'notifications/initialized',
-            });
-          },
-          reject: () => {},
-        });
-        this.sendToChild(sName, initMsg);
+        answers.push(new Promise((settle) => {
+          // Register a pending request so the initialize response doesn't error
+          this.pendingRequests.set(`${sName}:${initId}`, {
+            resolve: () => {
+              // After initialize response, send initialized notification
+              this.sendToChild(sName, {
+                jsonrpc: '2.0',
+                method: 'notifications/initialized',
+              });
+              settle(true);
+            },
+            reject: () => settle(false),
+          });
+          this.sendToChild(sName, initMsg);
 
-        // Set up timeout to clean up pending request
-        setTimeout(() => {
-          this.pendingRequests.delete(`${sName}:${initId}`);
-        }, 5000);
+          // Set up timeout to clean up pending request
+          setTimeout(() => {
+            this.pendingRequests.delete(`${sName}:${initId}`);
+            settle(false);
+          }, 5000);
+        }));
       }
     }
+    return Promise.all(answers);
+  }
+
+  /**
+   * Start a server this Portal started before and that is down now (it exited, gave up after repeated
+   * crashes, or waits for its next respawn), and wait for its initialize answer. A server stopped on purpose
+   * (stopServer) stays down. A caller's retry (the Resource Groups board, a chat) brings it back instead of
+   * failing until the Portal restarts. One start at a time per server.
+   * @param {string} serverName
+   * @returns {Promise<void>}
+   */
+  #startAgain(serverName) {
+    let settings = this.servers.get(serverName);
+    if (settings.startingAgain) return settings.startingAgain;
+    if (settings.respawnTimer) clearTimeout(settings.respawnTimer);
+    settings.respawnTimer = null;
+    settings.crashes = 0;
+    console.error(`[mcp-proxy] ${serverName}: down at a request; starting it again`);
+    settings.startingAgain = (async () => {
+      this.#initializedServers?.add(serverName);
+      this.spawnServer(serverName);
+      await this.#sendSyntheticInitialize(serverName);
+    })().finally(() => {
+      settings.startingAgain = null;
+    });
+    return settings.startingAgain;
   }
 
   /**
@@ -422,7 +512,8 @@ export class MCPProxyManager {
     // Agent runs reach this backend's MCP hub, not another portal's port file (a fixed port is known before
     // the server listens).
     let port = resolveRequestedPort(env);
-    if (port && !env.PORTAL_MCP_URL) env.PORTAL_MCP_URL = `http://127.0.0.1:${port}/mcp`;
+    if (this.portalMcpUrl) env.PORTAL_MCP_URL = this.portalMcpUrl;
+    else if (port && !env.PORTAL_MCP_URL) env.PORTAL_MCP_URL = `http://127.0.0.1:${port}/mcp`;
     // PORTAL_BACKEND=1 is the single-writer ownership trigger: ONLY the long-lived backend process may
     // enforce ownership of the shared ~/.agent-portal state (see getStateGraph). It must NOT leak into
     // child MCP servers (e.g. the agent-pool) or their descendants (worker `claude -p` agents) — a
@@ -430,13 +521,18 @@ export class MCPProxyManager {
     // hit `ownership-lost` and exit(0), causing a restart-churn storm that flaps portal.local.
     delete env.PORTAL_BACKEND;
     let launch = resolveServerLaunch(serverName, settings, env);
-    if (launch.bundled) console.error(`[mcp-proxy] ${serverName}: bundled ${launch.args[0]}`);
+    settings.launchInfo = describeServerRuntime(serverName, launch);
+    let { source, version, revision, command } = settings.launchInfo;
+    console.error(`[mcp-proxy] ${serverName}: ${source} ${source === 'bundled' ? `${version} at ${revision || 'unknown revision'}` : command}`);
     let child = spawn(launch.command, launch.args, {
       cwd: settings.cwd || this.projectRoot,
       env,
       stdio: ['pipe', 'pipe', 'pipe'],
       detached: true,
     });
+    settings.startedOnce = true;
+    settings.stopped = false;
+    settings.spawnError = null;
     settings.process = child;
     settings.pid = child.pid;
     this.serverProcesses.add(serverName, child.pid);
@@ -470,7 +566,10 @@ export class MCPProxyManager {
         if (line.startsWith('__TASK_NOTIFY__')) {
           try {
             let msg = JSON.parse(line.slice('__TASK_NOTIFY__'.length));
-            if (this.taskRouter) this.taskRouter.route(msg);
+            // Agent Pool settles on stderr. Its payload must stay off the MCP multiplexers.
+            if (msg.method === 'notifications/task/event') {
+              this.#routeTaskEvent(msg, isTerminalTaskNotificationType(msg.params?.type));
+            }
           } catch (err) {
             console.error(`[${serverName}] Failed to parse __TASK_NOTIFY__:`, err.message);
           }
@@ -485,6 +584,14 @@ export class MCPProxyManager {
 
     child.on('error', (err) => {
       console.error(`[${serverName}] Spawn error:`, err);
+      // A child that never started (no pid: a missing command or working directory) emits no exit. Clear it, so
+      // requests fail at once with the cause and a retry starts it again, instead of waiting for a timeout.
+      if (child.pid === undefined && settings.process === child) {
+        settings.process = null;
+        settings.pid = null;
+        settings.spawnError = err.message;
+        this.#rejectPending(serverName, serverNotRunning(serverName, settings));
+      }
     });
 
     // A child that crashes/exits on startup closes its stdin read end, so any in-flight write to it
@@ -501,12 +608,7 @@ export class MCPProxyManager {
       this.serverProcesses.remove(child.pid);
 
       // P1: Immediately reject all pending requests for this server
-      for (let [key, req] of this.pendingRequests) {
-        if (key.startsWith(`${serverName}:`)) {
-          this.pendingRequests.delete(key);
-          req.reject(new Error(`Server "${serverName}" crashed`));
-        }
-      }
+      this.#rejectPending(serverName, new Error(`Server "${serverName}" crashed`));
 
       // Intentional shutdown (SIGTERM from stop/restart) — don't respawn
       if (signal === 'SIGTERM' || code === 0) {
@@ -579,6 +681,19 @@ export class MCPProxyManager {
     });
   }
 
+  /**
+   * @param {string} serverName
+   * @param {Error} error
+   */
+  #rejectPending(serverName, error) {
+    for (let [key, req] of this.pendingRequests) {
+      if (key.startsWith(`${serverName}:`)) {
+        this.pendingRequests.delete(key);
+        req.reject(error);
+      }
+    }
+  }
+
   sendToChild(serverName, msg) {
     let s = this.servers.get(serverName);
     if (s && s.process && s.process.stdin.writable) {
@@ -590,6 +705,13 @@ export class MCPProxyManager {
         if (err?.code !== 'EPIPE') throw err;
       }
     }
+  }
+
+  #routeTaskEvent(msg, wake) {
+    this.taskRouter?.route(msg);
+    if (!wake || !msg.params?.taskId) return;
+    this.ensureWorkflowReconcileTick();
+    this.workflowBoardService?.reconcileTick?.requestTick?.();
   }
 
   /**
@@ -606,14 +728,7 @@ export class MCPProxyManager {
       req.resolve(msg.result || msg);
       return;
     }
-    if (msg.method === 'notifications/task/event') {
-      if (this.taskRouter) this.taskRouter.route(msg);
-      // Edge-trigger the workflow reconcile: a task status change / WORKFLOW_RETURN marker wakes
-      // the orchestrator without waiting for the periodic tick (debounced; the tick is the backstop).
-      // Also self-heal a failed boot (AU09): re-attempt the tick start if it never came up.
-      this.ensureWorkflowReconcileTick();
-      this.workflowBoardService?.reconcileTick?.requestTick?.();
-    }
+    if (msg.method === 'notifications/task/event') this.#routeTaskEvent(msg, true);
     for (let cb of this.multiplexerCallbacks) {
       cb(serverName, msg);
     }
@@ -678,21 +793,38 @@ export class MCPProxyManager {
    * @param {string} serverName
    * @param {string} method
    * @param {object} params
-   * @param {number} [timeout=5000]
+   * @param {number} [timeout=5000] inactivity limit in milliseconds
+   * @param {Object} [options]
+   * @param {() => Promise<boolean>|boolean} [options.keepAlive] asked when the limit passes; a true answer re-arms
+   *   the limit, so a request that still progresses is not timed out
    * @returns {Promise<object>}
    */
-  requestFromChild(serverName, method, params, timeout = 5000) {
+  requestFromChild(serverName, method, params, timeout = 5000, options = {}) {
+    let server = this.servers.get(serverName);
+    if (server && !server.process && !server.inProcess && server.startedOnce && !server.stopped) {
+      return this.#startAgain(serverName).then(() => this.#requestRunning(serverName, method, params, timeout, options));
+    }
+    return this.#requestRunning(serverName, method, params, timeout, options);
+  }
+
+  #requestRunning(serverName, method, params, timeout, options = {}) {
     return new Promise((resolve, reject) => {
       let s = this.servers.get(serverName);
       if (!s || !s.process) {
-        return reject(new Error('Server not running'));
+        return reject(serverNotRunning(serverName, s));
       }
       let id = this.nextRequestId++;
       let startTime = Date.now();
+      let key = `${serverName}:${id}`;
       
-      let wd = createWatchdog(() => {
-        if (this.pendingRequests.has(`${serverName}:${id}`)) {
-          this.pendingRequests.delete(`${serverName}:${id}`);
+      let wd = createWatchdog(async () => {
+        if (!this.pendingRequests.has(key)) return;
+        if (await progressing(options.keepAlive)) {
+          if (this.pendingRequests.has(key)) wd.kick();
+          return;
+        }
+        if (this.pendingRequests.has(key)) {
+          this.pendingRequests.delete(key);
           reject(new Error('Timeout'));
         }
       }, timeout);
@@ -835,36 +967,17 @@ export class MCPProxyManager {
 
       let sg = getStateGraph();
       let url = new URL(req.url, 'http://localhost');
-      let sinceParam = url.searchParams.get('since');
-      let sinceVersion = sinceParam ? parseInt(sinceParam, 10) : 0;
-
-      // Delta sync: send only missed patches if possible
-      if (sinceVersion > 0) {
-        let patches = sg.getPatches(sinceVersion);
-        if (patches) {
-          // Delta sync — send individual patches
-          for (let p of patches) {
-            ws.send(JSON.stringify({
-              jsonrpc: '2.0', method: 'patch',
-              params: { v: p.v, ops: p.ops, serverVersion: SERVER_VERSION },
-            }));
-          }
-        } else {
-          // Too old — full snapshot
-          let snap = sg.getSnapshot();
-          snap.serverVersion = SERVER_VERSION;
-          ws.send(JSON.stringify({
-            jsonrpc: '2.0', method: 'snapshot',
-            params: snap,
-          }));
-        }
+      let since = Number(url.searchParams.get('since'));
+      let samePublisher = url.searchParams.get('epoch') === this.#stateEpoch;
+      let patches = samePublisher && Number.isSafeInteger(since) && since > 0 && since <= sg.version
+        ? sg.getPatches(since) : null;
+      if (patches) {
+        for (let { v, ops } of patches) ws.send(JSON.stringify(this.#statePatch(v, ops)));
       } else {
-        // First connect — full snapshot
-        let snap = sg.getSnapshot();
-        snap.serverVersion = SERVER_VERSION;
         ws.send(JSON.stringify({
-          jsonrpc: '2.0', method: 'snapshot',
-          params: snap,
+          jsonrpc: '2.0',
+          method: 'snapshot',
+          params: { ...browserSnapshot(sg), epoch: this.#stateEpoch, serverVersion: SERVER_VERSION },
         }));
       }
 
@@ -876,6 +989,7 @@ export class MCPProxyManager {
         try {
           let msg = JSON.parse(raw.toString());
           if (msg.method === 'commit' && Array.isArray(msg.params?.ops)) {
+            if (!msg.params.ops.every(op => browserPath(op?.path))) return;
             sg.commit(msg.params.ops, msg.params?.source || 'browser');
           }
         } catch (err) {
@@ -891,16 +1005,22 @@ export class MCPProxyManager {
    */
   initStateSync() {
     let sg = getStateGraph();
+    // Board facts (stage, owner command, decision, revision, intake, waits, pause, checkpoint) in their chats.
+    attachBoardChatProjection(sg, {
+      waitingOf: (cardId) => {
+        try {
+          return this.workflowBoardService?.cardWaiting?.(cardId);
+        } catch {
+          return undefined;
+        }
+      },
+    });
     const { MAX_WS_QUEUE } = /** @type {any} */ (
       /** @type {typeof import('../state-graph.js')} */ ({MAX_WS_QUEUE: 500})
     );
 
     sg.on('commit', ({ v, ops }) => {
-      let msg = JSON.stringify({
-        jsonrpc: '2.0',
-        method: 'patch',
-        params: { v, ops, serverVersion: SERVER_VERSION },
-      });
+      let msg = JSON.stringify(this.#statePatch(v, ops));
       for (let client of this.#stateClients) {
         try {
           if (client.readyState !== 1) {
@@ -1053,6 +1173,7 @@ export class MCPProxyManager {
     if (s.respawnTimer) clearTimeout(s.respawnTimer);
     s.respawnTimer = null;
     s.crashes = 0;
+    s.stopped = true;
     if (s.process) {
       try { process.kill(-s.process.pid, 'SIGTERM'); } catch (e) {
         try { s.process.kill('SIGTERM'); } catch (e2) {}
@@ -1135,7 +1256,7 @@ export class MCPProxyManager {
         results[name] = { status: 'stopped' };
       } else {
         let fails = this.#healthFailures?.get(name) || 0;
-        results[name] = { status: fails > 0 ? 'degraded' : 'healthy', failures: fails };
+        results[name] = { status: fails > 0 ? 'degraded' : 'healthy', failures: fails, runtime: s.launchInfo || null };
       }
     }
     return results;

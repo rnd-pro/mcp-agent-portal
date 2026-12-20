@@ -1,5 +1,7 @@
 import { Symbiote, html } from '@symbiotejs/symbiote';
-import 'symbiote-ui/ui';
+import 'symbiote-ui/ui/display';
+import 'symbiote-ui/ui/surface';
+import 'symbiote-ui/ui/layout';
 
 export class PipelineStep extends Symbiote {
   init$ = {
@@ -14,10 +16,9 @@ export class PipelineStep extends Symbiote {
 
 PipelineStep.template = html`
 <sn-card process-inner-html="false">
-  <div class="pm-step-title" slot="title">
-    <span ${{ textContent: 'name' }}></span>
+  <sn-section-header slot="title" process-inner-html="false" ${{ '@heading': 'name' }}>
     <sn-badge variant="warning" ${{ textContent: 'triggerText', hidden: '!triggerText' }}></sn-badge>
-  </div>
+  </sn-section-header>
   <div class="pm-step-prompt" ${{ textContent: 'prompt' }}></div>
   <div class="pm-step-badges">
     <sn-badge variant="info" ${{ textContent: 'skillText', hidden: '!skillText' }}></sn-badge>
@@ -33,15 +34,12 @@ pm-pipeline-step {
   display: block;
 }
 
-.pm-step-title {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin-block-end: 8px;
+pm-pipeline-step sn-section-header {
+  margin-block-end: var(--sn-step-4);
 }
 
 .pm-step-prompt {
-  margin-block-end: 12px;
+  margin-block-end: var(--sn-step-6);
   color: var(--sn-sys-on-surface);
   font-family: var(--sn-font-mono);
   white-space: pre-wrap;
@@ -49,7 +47,7 @@ pm-pipeline-step {
 
 .pm-step-badges {
   display: flex;
-  gap: 8px;
+  gap: var(--sn-step-4);
   flex-wrap: wrap;
 }
 `;

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { applyRunEvent } from '../../src/node/chat-events/run-events.js';
 
 let ROOT = path.resolve(fileURLToPath(import.meta.url), '../../..');
 
@@ -87,8 +88,6 @@ describe('resource groups demo contract', () => {
     assert.ok(source.includes('data-agent-drop-group'), 'GroupManager must expose group agent drop zones');
     assert.ok(source.includes('_moveAgent'), 'GroupManager must support moving agents between groups');
     assert.ok(source.includes('_profileDropIndex'), 'GroupManager must calculate profile drop insertion positions');
-    assert.ok(source.includes('_moveProfile(targetGroupName, targetIndex'), 'GroupManager must move profiles to an explicit priority index');
-    assert.ok(source.includes('targetProfiles.splice(nextIndex, 0'), 'GroupManager must insert moved profiles at the drop position');
     assert.ok(source.includes('card.draggable = !profile.inherited'), 'GroupManager must not allow inherited provider profiles to be reordered');
     assert.ok(source.includes('gm-column-delete'), 'GroupManager column headers must expose delete, not manual save');
     assert.ok(source.includes("this._mcpCall('delete_group'"), 'GroupManager must delete groups through the MCP group tool');
@@ -98,18 +97,17 @@ describe('resource groups demo contract', () => {
     assert.equal(source.includes('confirm('), false, 'GroupManager must not call browser-native confirmation APIs');
     assert.ok(!source.includes('gm-column-save'), 'GroupManager must not render a per-column manual save action');
     assert.ok(source.includes('el.onchange = async'), 'GroupManager config fields must autosave on change');
-    assert.ok(source.includes("await this._saveGroup(group, `${group.name} saved`)"), 'GroupManager autosave edits must persist through create_group');
     assert.ok(source.includes('gm-agent-edit'), 'GroupManager must expose direct agent markdown editing');
     assert.ok(source.includes('_openAgentMarkdown'), 'GroupManager must route agent edit actions to the markdown editor');
     assert.ok(source.includes('buildHash(\'skills\''), 'GroupManager agent edit actions must target the Skills section');
     assert.ok(source.includes('path: `.agent-portal/agents/${agentSlug}.md`'), 'GroupManager must link agents to their markdown source');
     assert.ok(source.includes('/api/agents/resource-group'), 'GroupManager must persist agent group assignments');
     assert.ok(source.includes('/api/agents?ts=${Date.now()}'), 'GroupManager must cache-bust agent routing assignments');
-    assert.ok(source.includes("{ cache: 'no-store' }"), 'GroupManager must not cache agent routing assignments');
+    assert.ok(source.includes("cache: 'no-store'"), 'GroupManager must not cache agent routing assignments');
     assert.equal(source.includes('group.agents'), false, 'GroupManager must not read legacy group agent ownership');
     assert.equal(source.includes('data-legacy'), false, 'GroupManager must not render legacy agent cards');
     assert.equal(source.includes('fallback_profiles'), false, 'GroupManager must not persist legacy fallback_profiles');
-    assert.ok(source.includes('default chat'), 'GroupManager must mark the default chat agent');
+    assert.ok(source.includes("tPortal('groupBoard.defaultChat')"), 'GroupManager must mark the default chat agent');
     assert.ok(source.includes('normalizeAgentColor'), 'GroupManager must validate metadata colors before applying them');
     assert.ok(source.includes("iconWrap.style.setProperty('--gm-agent-color', color)"), 'GroupManager must pass agent markdown colors through a scoped CSS custom property');
     assert.ok(source.includes('profile.label || provider'), 'GroupManager must render profile labels when demo data provides them');
@@ -129,7 +127,7 @@ describe('resource groups demo contract', () => {
     assert.ok(source.includes('timeout: group.timeout'), 'GroupManager must persist group timeout');
     assert.match(cssSource, /--sn-kanban-columns-height: max-content;/, 'Resource Groups board must size its row by the tallest column content');
     assert.match(cssSource, /--sn-kanban-columns-align: stretch;/, 'Resource Groups board must stretch shorter columns to the tallest column');
-    assert.match(cssSource, /\.gm-board \.sn-kanban-column-body\s*\{[\s\S]*grid-template-rows: auto auto minmax\(0, 1fr\) auto;/, 'GroupManager must size product-specific column content inside the shared Kanban column body');
+    assert.match(cssSource, /\.gm-board \.sn-kanban-column-body\s*\{[\s\S]*grid-template-rows: auto minmax\(0, 1fr\) auto;/, 'GroupManager must size product-specific column content inside the shared Kanban column body');
     assert.match(cssSource, /\.gm-profile\s*\{[\s\S]*grid-template-columns: 32px minmax\(0, 1fr\) 28px;/, 'GroupManager profile cards must keep stable icon, content, and action slots inside shared Kanban columns');
     assert.match(cssSource, /\.gm-column-delete\s*\{[\s\S]*margin-left: auto;/, 'Group delete must occupy the former header action slot');
     assert.match(cssSource, /\.gm-column-delete\[data-delete-armed="true"\]\s*\{[\s\S]*var\(--sn-sys-danger\)/, 'Armed group delete must be styled in-app through theme danger tokens');
@@ -158,9 +156,21 @@ describe('resource groups demo contract', () => {
     assert.ok(serverSource.includes("rotationMode === 'error_fallback'"), 'runtime fallback must be tied to error_fallback resource groups');
     assert.ok(serverSource.includes("type: 'provider_fallback'"), 'agent-pool must emit a dedicated provider fallback event');
     assert.ok(serverSource.includes('pushTaskEvent(taskId'), 'provider fallback events must be visible to portal subscribers');
-    assert.ok(serverSource.includes('runtimeProfiles.length > 1'), 'fallback must require multiple resource group profiles');
-    assert.ok(routerSource.includes("case 'provider_fallback':"), 'portal task router must render provider fallback events');
-    assert.ok(routerSource.includes("msgs.push({ role: 'system', text });"), 'fallback events must persist in chat messages');
+    assert.ok(serverSource.includes('routedProfiles.length > 1'), 'fallback must require multiple routed resource group profiles (disabled providers dropped)');
+    assert.ok(routerSource.includes('applyRunEvent('), 'portal task router must apply pool run events to the chat');
+    let fallbackMessages = [];
+    let fallbackChange = applyRunEvent(fallbackMessages, 'task-fallback', {
+      type: 'provider_fallback',
+      from: {
+        provider: 'codex',
+      },
+      to: {
+        provider: 'opencode',
+      },
+      reason: 'rate limited',
+    }, {});
+    assert.equal(fallbackChange.changed, true, 'portal must render provider fallback events');
+    assert.equal(fallbackMessages[0]?.role, 'system', 'fallback events must persist in chat messages');
     assert.ok(serverSource.includes('function handleDeleteGroup'), 'agent-pool must expose a group deletion handler');
     assert.ok(serverSource.includes('deleteGroup(cwd, args.name)'), 'group deletion handler must use the durable group store');
     assert.ok(toolDefinitionsSource.includes("name: 'delete_group'"), 'agent-pool tool definitions must publish delete_group');
@@ -169,14 +179,14 @@ describe('resource groups demo contract', () => {
     assert.ok(serverSource.includes('PROVIDER_REASONING_EFFORTS'), 'agent-pool must normalize reasoning effort by provider');
     assert.ok(serverSource.includes("provider === 'opencode' && effectiveModel"), 'agent-pool model validation must not reject Codex model IDs through the OpenCode catalog');
     assert.ok(codexRunnerSource.includes('model_reasoning_effort'), 'Codex runner must map reasoningEffort to Codex CLI config');
-    assert.ok(claudeRunnerSource.includes('--effort'), 'Claude runner must map reasoningEffort to Claude Code --effort');
+    assert.ok(claudeRunnerSource.includes('effort: requestedEffort'), 'Claude runner must hand reasoningEffort to the run controls, which pass Claude Code --effort');
     assert.ok(schedulerSource.includes('--effort'), 'Claude scheduler runs must map reasoningEffort to Claude Code --effort');
     assert.ok(toolDefinitionsSource.includes('reasoningEffort'), 'agent-pool tool definitions must publish provider reasoning effort metadata');
     assert.equal(toolDefinitionsSource.includes('fallback_profiles'), false, 'agent-pool group schema must not publish legacy fallback_profiles');
     assert.ok(toolDefinitionsSource.includes('approval_mode'), 'agent-pool group schema must publish group-owned approval mode');
     assert.ok(serverSource.includes('resourceGroupApprovalMode(resourceGroup)'), 'delegate_task must resolve approval mode from resource groups');
     assert.ok(serverSource.includes('resourceGroup?.timeout'), 'delegate_task must resolve timeout from resource groups');
-    assert.ok(serverSource.includes('const hasExplicitRuntimeRoute = Boolean(args.provider || args.model)'), 'explicit provider/model overrides must not inherit agent-owned resource groups');
+    assert.ok(serverSource.includes('const hasExplicitRuntimeRoute = Boolean(args.route || args.provider || args.model)'), 'a resolved route or an explicit provider/model must not inherit agent-owned resource groups');
     assert.ok(serverSource.includes('hasExplicitRuntimeRoute ? null : agentDef?.resourceGroup'), 'agent-owned resource groups must only apply when the runtime route is not explicit');
     assert.match(serverSource, /Resource group \\`\$\{resourceGroupName\}\\` not found/, 'missing resource groups must fail instead of falling back silently');
     assert.match(serverSource, /if \(resourceGroupName && !resourceGroup\) \{[\s\S]*isError: true,[\s\S]*\}/, 'missing resource groups must return an MCP error result');

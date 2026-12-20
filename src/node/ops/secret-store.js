@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 
+import { assertKeychainAllowed } from '../../../packages/agent-pool-mcp/src/isolation/keychain-guard.js';
 import { writeJsonAtomic } from './file-lock.js';
 
 const SECURITY = '/usr/bin/security';
@@ -28,6 +29,7 @@ const PRIVATE_FILE = {
 
 /** @type {SecurityRunner} */
 function runSecurity(args, input) {
+  assertKeychainAllowed('the Portal secret store');
   let result = spawnSync(SECURITY, args, {
     input,
     encoding: 'utf8',
@@ -115,7 +117,8 @@ function createFileStore(filePath) {
 
 /**
  * The secret store of the installation whose state lives in `dir`: the macOS Keychain on macOS, an owner-only
- * file elsewhere or with `PORTAL_SECRET_STORE=file`.
+ * file elsewhere or with `PORTAL_SECRET_STORE=file`. An isolated run (tests, isolation modes) is refused the
+ * login Keychain here, before any `security` process starts; it uses `PORTAL_SECRET_STORE=file`.
  * @param {object} options
  * @param {string} options.dir the installation's folder for this kind of secret (also names its keychain items)
  * @param {NodeJS.Platform} [options.platform]
@@ -126,6 +129,7 @@ function createFileStore(filePath) {
 export function createSecretStore(options) {
   let { dir, platform = process.platform, env = process.env, run = runSecurity } = options;
   if (platform === 'darwin' && env.PORTAL_SECRET_STORE !== 'file') {
+    if (run === runSecurity) assertKeychainAllowed('the login Keychain secret store');
     let account = crypto.createHash('sha256').update(path.resolve(dir)).digest('hex').slice(0, 12);
     return createKeychainStore(account, run);
   }

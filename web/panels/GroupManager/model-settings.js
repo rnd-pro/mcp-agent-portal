@@ -13,12 +13,30 @@ export function visibleCodexModels(models) {
   return models.filter(model => model && typeof model.id === 'string' && model.id && !model.hidden);
 }
 
-export function providerModelIds({ provider, apiDefaults = [], fallbackDefaults = [], userModels = [], codexModels = [] }) {
+/**
+ * The model ids a provider profile offers: the provider default, the adapter catalog, the models the routing
+ * policy assigns to the provider's tiers, the user's own models and the discovered Codex models.
+ * @param {{
+ *   provider: string,
+ *   apiDefaults?: Array<string | { id?: string }>,
+ *   policyModels?: string[],
+ *   userModels?: string[],
+ *   codexModels?: object[],
+ * }} sources
+ * @returns {string[]}
+ */
+export function providerModelIds({ provider, apiDefaults = [], policyModels = [], userModels = [], codexModels = [] }) {
   let discovered = provider === 'codex' ? visibleCodexModels(codexModels).map(model => model.id) : [];
   let normalizedDefaults = apiDefaults
     .map(model => typeof model === 'string' ? model : model?.id)
     .filter(Boolean);
-  return [...new Set([...normalizedDefaults, ...fallbackDefaults, ...userModels, ...discovered])];
+  return [...new Set([
+    'default',
+    ...normalizedDefaults,
+    ...policyModels,
+    ...userModels,
+    ...discovered,
+  ])];
 }
 
 export function modelReasoningEfforts(provider, modelId, codexModels = []) {

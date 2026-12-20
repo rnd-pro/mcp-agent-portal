@@ -1,4 +1,5 @@
 import { isPublicMcpToolServer } from './mcp-tool-visibility.js';
+import { isInternalOperationCard } from '../../iso/workflow-board-overview.js';
 import {
   buildDevelopmentMap,
   compactDevelopmentMap,
@@ -6,6 +7,8 @@ import {
   parseTaskStateResult,
 } from './orchestration-development-map.js';
 import { extractFinalAgentResponse } from './task-router.js';
+import { INVALID_SESSION_ID_MESSAGE, validSessionId } from '../session-id.js';
+import { updateChatSettings } from '../chat-events/config-events.js';
 import {
   WORKFLOW_BOARD_TOOLS,
   handleWorkflowBoardTool,
@@ -16,6 +19,11 @@ import {
   handleGitChangesTool,
   isGitChangesTool,
 } from './git-changes-tools.js';
+import {
+  CONSULTATION_TOOLS,
+  handleConsultationTool,
+  isConsultationTool,
+} from './consultation-tools.js';
 
 const FINAL_AGENT_MESSAGE_TEXT_LIMIT = 4000;
 const INTERNAL_TASK_TOOL_TIMEOUT_MS = 600_000;
@@ -191,6 +199,7 @@ export const ORCHESTRATOR_META_TOOLS = [
   },
   ...WORKFLOW_BOARD_TOOLS,
   ...GIT_CHANGES_TOOLS,
+  ...CONSULTATION_TOOLS,
 ];
 
 const ORCHESTRATOR_TOOL_NAMES = new Set(
@@ -942,7 +951,7 @@ function requiredFinalMarkersForWorkflowTask(sg = null, chatId = null, taskId = 
     candidates.push(cardsById[explicitCardId]);
   }
   for (let card of Object.values(cardsById)) {
-    if (!card || card.id === explicitCardId) continue;
+    if (!card || card.id === explicitCardId || isInternalOperationCard(card)) continue;
     let taskIds = workflowCardTaskIds(card);
     if (taskId && taskIds.includes(String(taskId))) {
       candidates.push(card);
@@ -1169,6 +1178,13 @@ export async function handlePortalOrchestratorTool(
     return errorResult(`Unknown Agent Portal orchestrator tool: ${toolName}`);
   }
 
+  if (isConsultationTool(toolName)) {
+    return handleConsultationTool(proxyManager, toolName, args, {
+      source,
+      context: options.context,
+    });
+  }
+
   let sg = await getStateGraph(options);
 
   if (isGitChangesTool(toolName)) {
@@ -1235,11 +1251,9 @@ export async function handlePortalOrchestratorTool(
     if (!chatId) return errorResult('Missing chatId.');
     let { chatId: _chatId, chat_id: _chat_id, id: _id, agent_slug, pendingTaskId, pending_task_id, ...updates } = args;
     if (agent_slug && !updates.agent) updates.agent = agent_slug;
-    if (Object.keys(updates).length) sg.updateChat(chatId, updates, source);
-    if (pendingTaskId !== undefined || pending_task_id !== undefined) {
-      let taskId = pendingTaskId ?? pending_task_id;
-      sg.updateChatTask(chatId, taskId ? String(taskId) : null);
-    }
+    updateChatSettings(sg, chatId, updates, source, 'orchestrator');
+    let taskId = pendingTaskId ?? pending_task_id;
+    if (pendingTaskId !== undefined || pending_task_id !== undefined) sg.updateChatTask(chatId, taskId ? String(taskId) : null);
     broadcastChat(proxyManager, chatId);
     return textResult({ ok: true, chat: sg.getChat(chatId) });
   }
@@ -1263,6 +1277,7 @@ export async function handlePortalOrchestratorTool(
     let chatId = getChatId(args);
     let sessionId = args.sessionId || args.session_id;
     if (!chatId || !sessionId) return errorResult('Missing chatId or sessionId.');
+    if (!validSessionId(sessionId)) return errorResult(INVALID_SESSION_ID_MESSAGE);
     sg.updateChatSession(chatId, sessionId);
     broadcastChat(proxyManager, chatId);
     return textResult({ ok: true, chatId, hasSession: true });

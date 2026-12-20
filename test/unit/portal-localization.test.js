@@ -7,6 +7,7 @@ import { resetLocalization } from 'symbiote-ui/locale';
 import {
   configurePortalLocalization,
   getPortalLocaleOptions,
+  installPortalDomLocalization,
   localizePortalTree,
   resolvePortalLocaleMode,
   setPortalLocaleMode,
@@ -147,6 +148,101 @@ describe('portal localization bootstrap', () => {
     assert.equal(input.placeholder, 'Спросите что-нибудь, @ для упоминаний, / для workflows');
   });
 
+  it('watches the document for text to translate only when the locale is not English', () => {
+    let observed = [];
+    let OriginalObserver = globalThis.MutationObserver;
+    globalThis.MutationObserver = class {
+      observe(target) {
+        observed.push(target);
+      }
+
+      disconnect() {}
+    };
+    let body = {
+      nodeType: 1,
+      matches: () => false,
+      querySelectorAll: () => [],
+      ownerDocument: {
+        createTreeWalker: () => ({
+          nextNode: () => null,
+        }),
+      },
+    };
+    try {
+      for (let [search, expected] of [
+        ['?locale=en', 0],
+        ['?locale=ru', 1],
+      ]) {
+        observed = [];
+        configurePortalLocalization({
+          location: { pathname: '/', search },
+          document: { documentElement: { dataset: {}, lang: '', dir: '' } },
+        });
+        installPortalDomLocalization({ document: { body } });
+        assert.equal(observed.length, expected, search);
+      }
+    } finally {
+      globalThis.MutationObserver = OriginalObserver;
+    }
+  });
+
+  it('localizes only a subtree added to the document, not the whole body again', async () => {
+    configurePortalLocalization({
+      location: { pathname: '/', search: '?locale=ru' },
+      document: { documentElement: { dataset: {}, lang: '', dir: '' } },
+    });
+
+    let callbacks = [];
+    let OriginalObserver = globalThis.MutationObserver;
+    globalThis.MutationObserver = class {
+      constructor(callback) {
+        callbacks.push(callback);
+      }
+
+      observe() {}
+
+      disconnect() {}
+    };
+    let textNode = { nodeType: 3, nodeValue: 'Voice Input', parentElement: null };
+    let talkedRoots = [];
+    let ownerDocument = {
+      createTreeWalker(root) {
+        talkedRoots.push(root);
+        let done = false;
+        return {
+          nextNode() {
+            if (done) return null;
+            done = true;
+            return root === added ? textNode : null;
+          },
+        };
+      },
+    };
+    let added = {
+      nodeType: 1,
+      matches: () => false,
+      getAttribute: () => null,
+      querySelectorAll: () => [],
+      ownerDocument,
+    };
+    let body = {
+      nodeType: 1,
+      matches: () => false,
+      querySelectorAll: () => [],
+      ownerDocument,
+    };
+    try {
+      installPortalDomLocalization({ document: { body } });
+      talkedRoots = [];
+      callbacks[0]([{ type: 'childList', addedNodes: [added] }]);
+      await Promise.resolve();
+      assert.deepEqual(talkedRoots, [added]);
+      assert.equal(textNode.nodeValue, 'Голосовой ввод');
+    } finally {
+      globalThis.MutationObserver = OriginalObserver;
+    }
+  });
+
   it('localizes open shadow roots and provider tree attributes', () => {
     configurePortalLocalization({
       location: { pathname: '/demos/agent-portal-vr/', search: '?locale=es' },
@@ -203,13 +299,28 @@ describe('portal localization bootstrap', () => {
     assert.deepEqual(Object.keys(PORTAL_LOCALE_MESSAGES.es).sort(), englishKeys);
   });
 
+  it('translates the runtime dev plane label', () => {
+    let english = PORTAL_LOCALE_MESSAGES.en['portal.text.devPlane'];
+    for (let locale of [
+      'ru',
+      'es',
+    ]) {
+      assert.notEqual(PORTAL_LOCALE_MESSAGES[locale]['portal.text.devPlane'], english, locale);
+    }
+  });
+
   it('loads localization before symbiote UI and exposes the locale import map', () => {
     let app = fs.readFileSync(path.join(ROOT, 'web/app.js'), 'utf8');
     let index = fs.readFileSync(path.join(ROOT, 'web/index.html'), 'utf8');
 
-    assert.ok(
-      app.indexOf('from "./common/localization.js";') < app.indexOf('from "symbiote-ui/ui"'),
-      'portal localization must run before symbiote-ui/ui auto-detection',
+    let imports = [...app.matchAll(/^import\s+(?:[^;'"`]+?\s+from\s+)?['"]([^'"]+)['"]/gm)].map(match => match[1]);
+    let locale = imports.indexOf('./common/localization.js');
+    let ui = imports.findIndex(name => name.startsWith('symbiote-ui/'));
+    assert.ok(locale >= 0 && locale < ui, 'portal localization must run before symbiote-ui modules load');
+    assert.equal(
+      /["']symbiote-ui\/ui["']/.test(app),
+      false,
+      'the symbiote-ui/ui umbrella auto-detects the locale on import; the Portal uses narrow entries',
     );
     assert.ok(index.includes('"symbiote-ui/locale": "/packages/symbiote-ui/locale/index.js"'));
   });

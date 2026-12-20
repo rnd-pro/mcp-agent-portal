@@ -8,6 +8,8 @@ import { DEFAULT_WORKFLOW_BOARD_ID } from '../../src/iso/workflow-board.js';
 import { StateGraph } from '../../src/node/state-graph.js';
 import { createWorkflowBoardService } from '../../src/node/workflow-board-service.js';
 import { humanPrincipal } from '../../src/node/server/principal.js';
+import { decideTurn } from './support/sim-orchestrator.js';
+import { initAuditRepository } from './support/audit-repository.js';
 
 // Fleet simulation: extends the single-card chain simulator to MULTIPLE cards driven through the same
 // real reconcile tick — the product's actual use case (autonomous parallel work: many cards, many
@@ -45,7 +47,7 @@ describe('workflow board fleet simulation (multi-card liveness)', () => {
     let tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'workflow-fleet-sim-'));
     fs.mkdirSync(path.join(tmpDir, 'chats'), { recursive: true });
     let repo = path.join(tmpDir, 'repo');
-    fs.mkdirSync(repo, { recursive: true });
+    initAuditRepository(repo);
     let sg = new StateGraph({
       snapshotPath: path.join(tmpDir, 'state.json'),
       walPath: path.join(tmpDir, 'state.wal'),
@@ -76,7 +78,7 @@ describe('workflow board fleet simulation (multi-card liveness)', () => {
       stateGraph: sg,
       now: clock,
       makeId: (prefix) => `${prefix}-${++idSeq}`,
-      projectRoot: tmpDir,
+      projectRoot: repo,
       proxyManager: proxy,
       worktreeOps: {
         isGitRepo: async () => false,
@@ -86,9 +88,7 @@ describe('workflow board fleet simulation (multi-card liveness)', () => {
         removeWorktree: async () => ({ ok: true }),
         reapOrphanWorktrees: async () => [],
       },
-      probeReleaseTests: async () => ({ available: false }),
       probeReleaseGate: SIM_RELEASE_GATE,
-      changesetTouchesCode: () => false,
       defaultPrincipal: humanPrincipal({ transport: { channel: 'loopback' }, label: 'sim-human' }),
     });
     cleanups.push(async () => {
@@ -100,15 +100,16 @@ describe('workflow board fleet simulation (multi-card liveness)', () => {
 
     // Map a running pool task to its card via the task record the service stamps, then pull that
     // card's next scripted outcome. Cards not in the script fall through to a passing filler.
-    let applyOutcomes = (scripts) => {
+    let applyOutcomes = async (scripts) => {
       let applied = 0;
       for (let task of tasks.values()) {
         if (task.status !== 'running') continue;
         let stamped = sg.get(`tasks/${task.id}`);
         let cardId = stamped?.workflowCardId ?? stamped?.workflow?.cardId ?? null;
         let queue = cardId && scripts.has(cardId) ? scripts.get(cardId) : null;
-        let key = queue && queue.length ? queue.shift() : 'ok_pass';
-        let outcome = OUTCOMES[key] ?? OUTCOMES.ok_pass;
+        let decision = await decideTurn(service, sg, task.id);
+        let key = !decision && queue && queue.length ? queue.shift() : 'ok_pass';
+        let outcome = decision ? { status: 'completed', text: decision } : OUTCOMES[key] ?? OUTCOMES.ok_pass;
         task.status = outcome.status;
         task.updatedAt = simNow;
         task.completedAt = simNow;
@@ -147,7 +148,7 @@ describe('workflow board fleet simulation (multi-card liveness)', () => {
       for (let i = 0; i < MAX_ITERATIONS; i++) {
         await service.reconcileTick.tickOnce();
         if (onTick) onTick(i);
-        let applied = applyOutcomes(map);
+        let applied = await applyOutcomes(map);
         let hash = boardHash();
         if (hash === lastHash && !applied) {
           let at = nextTimer();

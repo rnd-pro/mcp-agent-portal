@@ -71,6 +71,8 @@ export function createInspectorRunsModel(card = {}, options = {}) {
       normalizeText(run.completedAt),
       run.tokens ?? null,
       normalizeText(run.chatId),
+      normalizeText(run.routing?.model),
+      Boolean(run.routing?.refused),
     ])),
   };
 }
@@ -96,4 +98,23 @@ export function createInspectorHistoryModel(card = {}, options = {}) {
       normalizeText(event.toColumnId),
     ])),
   };
+}
+
+/**
+ * The locale key of the inspector's post-audit "Next" hint, from the card's current column: a passed audit
+ * waits for the publish sign-off (or auto-advances on an autonomous board) only while the card is in the audit
+ * column, or in the publish column of a board that is not autonomous; a rejection is re-orchestrated only from
+ * the audit column. A card that moved on (commit, publish, done) has no next step left to announce.
+ * @param {{ passed?: boolean, rejected?: boolean, mode?: string, action?: string }} state
+ * @returns {string} empty when no hint applies
+ */
+export function auditNextHintKey({ passed, rejected, mode, action }) {
+  let autonomous = mode === 'autonomous';
+  if (action === 'audit') {
+    if (passed) return autonomous ? 'inspector.auditNextAutoCommit' : 'inspector.auditNextAwaitPublish';
+    if (rejected) return 'inspector.auditNextReorchestrate';
+    return '';
+  }
+  if (action === 'publish' && passed && !autonomous) return 'inspector.auditNextAwaitPublish';
+  return '';
 }

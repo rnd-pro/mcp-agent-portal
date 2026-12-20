@@ -2,7 +2,7 @@ import { html } from '@symbiotejs/symbiote';
 
 function permissionSelect(consumer, product) {
   return html`
-    <select name="${consumer}.${product}">
+    <select name="${consumer}.${product}" ${{'@disabled': 'busy', '@aria-label': `${consumer}${product}Name`}}>
       <option value="none">{{levelNone}}</option>
       <option value="read">{{levelRead}}</option>
       <option value="write">{{levelWrite}}</option>
@@ -10,7 +10,7 @@ function permissionSelect(consumer, product) {
 }
 
 export default html`
-<sn-card process-inner-html="false">
+<sn-card process-inner-html="false" ${{'@aria-busy': '+busyState'}}>
   <span slot="title">{{title}}</span>
   <p class="intro">{{intro}}</p>
   <div class="state" ${{'@data-status': 'stateTone'}}>{{stateText}}</div>
@@ -21,36 +21,36 @@ export default html`
   </div>
 
   <section ${{'@hidden': 'hasClient'}}>
-    <h4>{{importTitle}}</h4>
+    <sn-section-header ${{'@heading': 'importTitle'}}></sn-section-header>
     <label class="file">
       <span>{{importFile}}</span>
-      <input type="file" accept=".json,application/json" ${{onchange: 'onClientFile'}}>
+      <input type="file" accept=".json,application/json" ${{onchange: 'onClientFile', '@disabled': 'busy'}}>
     </label>
     <div class="paste">
       <sn-field process-inner-html="false" variant="compact">
         <span slot="label">{{clientIdLabel}}</span>
-        <input type="text" autocomplete="off" spellcheck="false" ref="clientIdInput" placeholder="1234-abc.apps.googleusercontent.com">
+        <input type="text" autocomplete="off" spellcheck="false" ref="clientIdInput" placeholder="1234-abc.apps.googleusercontent.com" ${{'@disabled': 'busy'}}>
       </sn-field>
       <sn-field process-inner-html="false" variant="compact">
         <span slot="label">{{clientSecretLabel}}</span>
-        <input type="password" autocomplete="off" ref="clientSecretInput">
+        <input type="password" autocomplete="off" ref="clientSecretInput" ${{'@disabled': 'busy'}}>
       </sn-field>
-      <sn-button process-inner-html="false" ${{onclick: 'onClientPaste'}}>{{saveClient}}</sn-button>
+      <sn-button process-inner-html="false" ${{onclick: 'onClientPaste', '@disabled': 'busy'}}>{{saveClient}}</sn-button>
     </div>
   </section>
 
   <section ${{'@hidden': '!hasClient'}}>
     <div class="client">{{clientText}}</div>
     <div class="actions">
-      <sn-button process-inner-html="false" variant="primary" ${{onclick: 'onSignIn', '@disabled': 'authorizing'}}>{{signInLabel}}</sn-button>
-      <sn-button process-inner-html="false" ${{onclick: 'onSignOut', '@hidden': '!canSignOut'}}>{{signOut}}</sn-button>
-      <sn-button process-inner-html="false" variant="danger" ${{onclick: 'onRemoveClient', '@hidden': 'serviceAccount'}}>{{removeClient}}</sn-button>
+      <sn-button process-inner-html="false" variant="primary" ${{onclick: 'onSignIn', '@disabled': '+signInBlocked'}}>{{signInLabel}}</sn-button>
+      <sn-button process-inner-html="false" ${{onclick: 'onSignOut', '@hidden': '!canSignOut', '@disabled': 'busy'}}>{{signOut}}</sn-button>
+      <sn-button process-inner-html="false" variant="danger" ${{onclick: 'onRemoveClient', '@hidden': 'serviceAccount', '@disabled': 'busy'}}>{{removeClient}}</sn-button>
     </div>
     <a target="_blank" rel="noopener" ${{href: 'authorizeUrl', '@hidden': '!authorizeUrl'}}>{{openSignIn}}</a>
   </section>
 
   <form ${{onchange: 'onPermissionsChange'}}>
-    <h4>{{permissionsTitle}}</h4>
+    <sn-section-header ${{'@heading': 'permissionsTitle'}}></sn-section-header>
     <div class="grid">
       <span></span>
       <span>{{queueLabel}}</span>
@@ -69,11 +69,11 @@ export default html`
   </form>
 
   <section ${{'@hidden': '!approvalsText'}}>
-    <h4>{{approvalsTitle}}</h4>
+    <sn-section-header ${{'@heading': 'approvalsTitle'}}></sn-section-header>
     <p class="note">{{approvalsText}}</p>
     <p class="note">{{approvalsNote}}</p>
   </section>
 
-  <div class="message" ${{'@data-status': 'messageTone', '@hidden': '!message'}}>{{message}}</div>
+  <div class="message" role="status" ${{'@data-status': 'messageTone', '@hidden': '!message'}}>{{message}}</div>
 </sn-card>
 `;

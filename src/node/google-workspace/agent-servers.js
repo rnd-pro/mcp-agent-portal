@@ -1,16 +1,143 @@
+import { EXPECTED_REVISION_ARGUMENT, fileIdsOf } from './agent-scope.js';
+import { toolResultValue } from './mcp-client.js';
 import { agentToolName } from './workspace-service.js';
+
+/** `_meta` key under which the hub passes the calling agent's route to an in-process server. */
+export const AGENT_ROUTE_META = 'agent-portal/route';
+
+function errorResult(text, reason = null) {
+  return {
+    isError: true,
+    content: [
+      {
+        type: 'text',
+        text,
+      },
+    ],
+    ...(reason ? {
+      structuredContent: {
+        refused: reason,
+      },
+    } : {}),
+  };
+}
+
+function withRevisionArgument(tool) {
+  let schema = tool.inputSchema ?? {
+    type: 'object',
+  };
+  return {
+    ...tool,
+    description: `${tool.description ?? ''}\n\nPortal write guard: pass ${EXPECTED_REVISION_ARGUMENT}, the revision of the file you read; a newer revision refuses the write.`.trim(),
+    inputSchema: {
+      ...schema,
+      properties: {
+        ...schema.properties,
+        [EXPECTED_REVISION_ARGUMENT]: {
+          type: 'string',
+          description: 'Revision of the file this edit is based on (from the Portal refusal or the file metadata).',
+        },
+      },
+    },
+  };
+}
+
+/**
+ * A listing result without the files the route may not see.
+ * @param {object} result
+ * @param {ReturnType<import('./agent-scope.js').createAgentScope>} scope
+ * @param {object|null} route
+ */
+function scopedListing(result, scope, route) {
+  let value = toolResultValue(result);
+  if (!value || typeof value !== 'object') return result;
+  let { value: kept, removed } = scope.filterListing(value, route);
+  if (!removed) return result;
+  return {
+    ...result,
+    ...(result.structuredContent ? {
+      structuredContent: kept,
+    } : {}),
+    content: [
+      {
+        type: 'text',
+        text: JSON.stringify(kept),
+      },
+      {
+        type: 'text',
+        text: `[Portal scope] ${removed} file(s) outside this route's scope were left out.`,
+      },
+    ],
+  };
+}
 
 /**
  * An in-process MCP server that shows agents one Workspace product through the portal's MCP hub: the official
  * server's tools the agents' permission allows, named `google_<product>_<tool>`, each call forwarded with this
  * installation's Google sign-in. Without a sign-in it lists no tools and a call answers with the reason.
+ * With an enabled agent scope (agent-scope.js) every call is checked against the calling route the hub
+ * passes in `_meta`, listings are filtered, and authorized writes are revision-guarded and read back.
  * @param {ReturnType<import('./workspace-service.js').createWorkspaceService>} service
  * @param {import('./permissions.js').WorkspaceProduct} product
+ * @param {object} [options]
+ * @param {ReturnType<import('./agent-scope.js').createAgentScope>|null} [options.scope]
+ * @param {(fileId: string) => Promise<string>} [options.readBack] content of a file after a write
  * @returns {{ request: (method: string, params?: object) => Promise<object> }}
  */
-export function createAgentServer(service, product) {
+export function createAgentServer(service, product, { scope = null, readBack = null } = {}) {
   let client = service.client('agents', product);
   let prefix = agentToolName(product, '');
+
+  async function scopedCall(toolName, params) {
+    let route = params?._meta?.[AGENT_ROUTE_META] ?? null;
+    let args = {
+      ...(params.arguments ?? {}),
+    };
+    let expected = args[EXPECTED_REVISION_ARGUMENT];
+    delete args[EXPECTED_REVISION_ARGUMENT];
+    let tool = (await client.listTools()).find(item => item.name === toolName);
+    if (!tool) return client.callToolRaw(toolName, args);
+    let readOnly = tool.annotations?.readOnlyHint === true;
+    let refusal = await scope.authorize({
+      product,
+      tool: toolName,
+      args,
+      readOnly,
+    }, route);
+    if (refusal) return errorResult(`[Portal scope] ${refusal.message}`, refusal.reason);
+    if (readOnly) return scopedListing(await client.callToolRaw(toolName, args), scope, route);
+
+    let target = fileIdsOf(args)[0] ?? null;
+    if (!target || !scope.revisionGuard) return client.callToolRaw(toolName, args);
+    let stale = await scope.checkRevision(target, expected);
+    if (stale) return errorResult(`[Portal write guard] ${stale.message}`, stale.reason);
+    let result = await client.callToolRaw(toolName, args);
+    if (result?.isError) return result;
+    let after = await scope.revisionOf(target).catch(() => null);
+    let content = readBack ? await readBack(target).catch(() => null) : null;
+    let confirmed = after !== null && String(after) !== String(expected) && (!readBack || typeof content === 'string');
+    return {
+      ...result,
+      content: [
+        ...(result.content ?? []),
+        {
+          type: 'text',
+          text: confirmed
+            ? `[Portal write guard] ${target}: revision ${expected} -> ${after}; read back ${content === null ? 'by revision' : `${content.length} characters`}.`
+            : `[Portal write guard] ${target}: the write is NOT confirmed (revision ${expected} -> ${after ?? 'unreadable'}). Read the file before any further edit.`,
+        },
+      ],
+      structuredContent: {
+        ...(result.structuredContent ?? {}),
+        writeGuard: {
+          fileId: target,
+          before: String(expected),
+          after: after === null ? null : String(after),
+          confirmed,
+        },
+      },
+    };
+  }
 
   /** @type {Record<string, (params: object) => Promise<object>>} */
   let methods = {
@@ -33,9 +160,10 @@ export function createAgentServer(service, product) {
         };
       }
       let tools = await client.listTools().catch(() => []);
+      let guarded = scope?.enabled && scope.revisionGuard;
       return {
         tools: tools.map(tool => ({
-          ...tool,
+          ...(guarded && tool.annotations?.readOnlyHint !== true ? withRevisionArgument(tool) : tool),
           name: agentToolName(product, tool.name),
         })),
       };
@@ -43,18 +171,12 @@ export function createAgentServer(service, product) {
     async 'tools/call'(params) {
       let name = String(params?.name ?? '');
       if (!name.startsWith(prefix)) throw new Error(`Unknown tool ${name}.`);
+      let toolName = name.slice(prefix.length);
       try {
-        return await client.callToolRaw(name.slice(prefix.length), params.arguments ?? {});
+        if (scope?.enabled) return await scopedCall(toolName, params);
+        return await client.callToolRaw(toolName, params.arguments ?? {});
       } catch (error) {
-        return {
-          isError: true,
-          content: [
-            {
-              type: 'text',
-              text: error.message,
-            },
-          ],
-        };
+        return errorResult(error.message);
       }
     },
   };

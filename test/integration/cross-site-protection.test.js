@@ -195,6 +195,22 @@ describe('cross-site protection', () => {
     assert.equal(await openSocket({ origin: 'null' }), 'refused 403');
   });
 
+  it('refuses writes and sockets from a page that another local server serves on a different port', async () => {
+    let marker = `other-port-${Date.now()}`;
+    let otherPage = {
+      origin: 'http://localhost:6274',
+      'sec-fetch-site': 'same-site',
+    };
+    let write = await createChat(marker, {
+      'content-type': 'application/json',
+      ...otherPage,
+    });
+    assert.equal(write.status, 403);
+    assert.match(write.text, /another local page/);
+    assert.ok(!(await chatNames()).includes(marker), 'no chat was created');
+    assert.equal(await openSocket(otherPage), 'refused 403');
+  });
+
   it('refuses a DNS-rebound host name, also for reads', async () => {
     let read = await send({
       path: '/api/chats',
@@ -211,7 +227,7 @@ describe('cross-site protection', () => {
     assert.equal(write.status, 403);
   });
 
-  it('keeps the portal UI, LAN UI, loopback tools, the desktop shell and non-browser clients working', async () => {
+  it('keeps the portal UI, LAN UI, the MCP endpoint for loopback tools, the desktop shell and non-browser clients working', async () => {
     let marker = `allowed-${Date.now()}`;
     let callers = {
       ownPage: {
@@ -221,10 +237,6 @@ describe('cross-site protection', () => {
       localHostProxy: {
         origin: 'http://agent-portal.localhost',
         'sec-fetch-site': 'same-origin',
-      },
-      loopbackTool: {
-        origin: 'http://localhost:6274',
-        'sec-fetch-site': 'same-site',
       },
       desktopShell: {
         origin: 'tauri://localhost',

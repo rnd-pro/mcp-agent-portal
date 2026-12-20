@@ -6,18 +6,20 @@ import path from 'node:path';
 
 import { createJsonFileTaskSource } from '../../src/node/tracker-queue/task-sources.js';
 import { createTrackerQueue } from '../../src/node/tracker-queue/tracker-queue.js';
+import { trackerBudget } from './fixtures/tracker-host.js';
 import { formatClaim, parseClaim } from '../../src/node/tracker-queue/tracker-rows.js';
+import { createInstallationClock } from './fixtures/fake-google-sheets.js';
 
-let delay = ms => new Promise(resolve => setTimeout(resolve, ms));
-
+// Read and write delays run in the installation that reads or writes (see withInstallationDelays).
 function memorySource(records, timing = {}) {
-  let readDelay = timing.readDelay ?? (() => 0);
-  let writeDelay = timing.writeDelay ?? (() => 0);
   return {
     id: 'memory:test',
     records,
+    delays: {
+      read: timing.readDelay ?? (() => 0),
+      write: timing.writeDelay ?? (() => 0),
+    },
     async listRows() {
-      await delay(readDelay());
       return records.map((record, index) => ({
         rowKey: String(index + 1),
         fields: {
@@ -26,8 +28,23 @@ function memorySource(records, timing = {}) {
       }));
     },
     async updateRow(rowKey, patch) {
-      await delay(writeDelay());
       Object.assign(records[Number(rowKey) - 1], patch);
+    },
+  };
+}
+
+// The source as one installation sees it: its delays wait on that installation's clock, so they move it.
+function withInstallationDelays(source, sleep) {
+  if (!source.delays) return source;
+  return {
+    ...source,
+    async listRows(...args) {
+      await sleep(source.delays.read());
+      return source.listRows(...args);
+    },
+    async updateRow(...args) {
+      await sleep(source.delays.write());
+      return source.updateRow(...args);
     },
   };
 }
@@ -64,16 +81,21 @@ describe('tracker queue', () => {
     });
   });
 
+  // Each installation's clock moves only while it waits (the waits still take real time), so a loaded host that
+  // stalls the test process between a claim's read and write cannot push the claim past maxWriteLagMs.
   function queueFor(source, overrides = {}) {
     let installationId = overrides.installationId ?? 'inst-a';
+    let clock = createInstallationClock();
     return createTrackerQueue({
-      source,
+      readBudget: trackerBudget,
+      source: withInstallationDelays(source, clock.sleep),
       dispatcher: overrides.dispatcher ?? fakeDispatcher(),
       workerId: 'worker-1',
       installationId,
       stateDir: path.join(tmpDir, `state-${installationId}`),
       settleMs: 40,
       maxWriteLagMs: 20,
+      ...clock,
       ...overrides,
     });
   }
@@ -87,6 +109,16 @@ describe('tracker queue', () => {
   function readTaskFile(filePath) {
     return JSON.parse(fs.readFileSync(filePath, 'utf8'));
   }
+
+  it('refuses a worker id with whitespace, whose claims could never be read back', () => {
+    let source = memorySource([]);
+    assert.throws(() => queueFor(source, {
+      workerId: 'Portal pilot',
+    }), /must not contain whitespace/);
+    assert.ok(queueFor(source, {
+      workerId: 'Portal-pilot',
+    }));
+  });
 
   it('claims an assigned task and writes the stable id, claim and session back', async () => {
     let filePath = writeTaskFile([
@@ -313,7 +345,91 @@ describe('tracker queue', () => {
     assert.equal(dispatcher.starts.length, 2);
   });
 
-  it('runs no more than its concurrency', async () => {
+  it('raises a completion alert when a task is done, so the submitter resumes on it', async () => {
+    let source = memorySource([
+      {
+        id: 'T-done',
+        title: 'Finishes',
+        assignee: 'worker-1',
+      },
+    ]);
+    let dispatcher = fakeDispatcher();
+    let alerts = [];
+    let queue = queueFor(source, {
+      dispatcher,
+      onAlert: alert => alerts.push(alert),
+    });
+    await queue.poll();
+    for (let sessionId of dispatcher.statuses.keys()) dispatcher.statuses.set(sessionId, 'done');
+    await queue.poll();
+    assert.deepEqual(alerts.map(alert => [alert.type, alert.reason, alert.taskId]), [['tracker', 'task_done', 'T-done']]);
+  });
+
+  it('uses the remaining agent budget with no static ceiling and drains on a reduction', async () => {
+    let source = memorySource(['A', 'B', 'C', 'D', 'E'].map(id => ({
+      id,
+      title: id,
+      assignee: 'worker-1',
+      status: 'New',
+    })));
+    let dispatcher = fakeDispatcher();
+    let budget = trackerBudget(0);
+    let queue = queueFor(source, {
+      dispatcher,
+      readBudget: () => budget,
+    });
+    let claims = async () => (await queue.poll()).claimed.map(item => item.taskId);
+    assert.deepEqual(await claims(), []);
+    assert.ok(source.records.every(record => !record.claim));
+    budget = trackerBudget(10);
+    assert.deepEqual(await claims(), ['A']);
+    let token = parseClaim(source.records[0].claim).token;
+    dispatcher.statuses.set('session-A', { state: 'waiting', kind: 'decision' });
+    assert.deepEqual(await claims(), ['B']);
+    assert.equal(parseClaim(source.records[0].claim).token, token);
+    budget = trackerBudget(100, 6);
+    assert.deepEqual(await claims(), ['C', 'D']);
+    budget = trackerBudget(10, 3);
+    assert.deepEqual(await claims(), []);
+    assert.deepEqual(dispatcher.starts, ['A', 'B', 'C', 'D']);
+  });
+
+  it('leaves an unmapped group waiting with a reason and admits another row in the same poll', async () => {
+    let source = memorySource([
+      { id: 'T-a', title: 'A', assignee: 'worker-1', status: 'New', group: 'missing' },
+      { id: 'T-b', title: 'B', assignee: 'worker-1', status: 'New' },
+    ]);
+    let dispatcher = fakeDispatcher();
+    let start = dispatcher.start;
+    dispatcher.start = async (task) => {
+      if (task.fields.group === 'missing') {
+        let error = new Error('Resource group missing is unavailable');
+        error.code = 'TRACKER_GROUP_REQUIRED';
+        throw error;
+      }
+      return start(task);
+    };
+    let queue = queueFor(source, {
+      dispatcher,
+      concurrency: 1,
+      fields: { notification: 'notice' },
+      cardFields: { resourceGroup: 'group' },
+    });
+    assert.deepEqual((await queue.poll()).claimed.map(item => item.taskId), ['T-b']);
+    let row = source.records[0];
+    assert.equal(row.status, 'Waiting for user');
+    assert.match(row.notice, /missing is unavailable/);
+    assert.equal(parseClaim(row.claim), null);
+    dispatcher.statuses.set('session-T-b', 'done');
+    let waiting = await queue.poll();
+    assert.equal(waiting.skipped.some(item => item.taskId === 'T-a'), false);
+    assert.equal(waiting.claimed.length, 0);
+    row.group = 'balanced';
+    row.status = 'New';
+    assert.deepEqual((await queue.poll()).claimed.map(item => item.taskId), ['T-a']);
+  });
+
+  it('runs no more than its explicit concurrency ceiling', async () => {
     let source = memorySource([
       {
         id: 'T-a',
@@ -326,12 +442,64 @@ describe('tracker queue', () => {
         assignee: 'worker-1',
       },
     ]);
-    let queue = queueFor(source);
+    assert.throws(() => queueFor(source, { concurrency: 'invalid' }), /concurrency ceiling/);
+    let queue = queueFor(source, { concurrency: 1 });
 
     let result = await queue.poll();
 
     assert.equal(result.claimed.length, 1);
     assert.equal(result.skipped[0].reason, 'at_capacity');
+  });
+
+  it('admits work when a reconciled run waits, while counting new and resumed runs', async () => {
+    let source = memorySource([
+      { id: 'T-a', title: 'A', assignee: 'worker-1' },
+      { id: 'T-b', title: 'B', assignee: 'worker-1' },
+      { id: 'T-c', title: 'C', assignee: 'worker-1' },
+    ]);
+    let dispatcher = fakeDispatcher();
+    let queue = queueFor(source, { dispatcher, concurrency: 1 });
+    await queue.poll();
+    dispatcher.statuses.set('session-T-a', { state: 'waiting', kind: 'backoff' });
+    let second = await queue.poll();
+    assert.deepEqual(second.claimed.map(item => item.taskId), ['T-b']);
+    assert.equal(second.skipped.find(item => item.taskId === 'T-c').reason, 'at_capacity');
+    dispatcher.statuses.set('session-T-a', 'running');
+    let third = await queue.poll();
+    assert.equal(third.claimed.length, 0);
+    assert.deepEqual(dispatcher.starts, ['T-a', 'T-b']);
+  });
+
+  it('reserves capacity for an unknown report during reconciliation', async () => {
+    let source = memorySource([
+      { id: 'T-a', title: 'A', assignee: 'worker-1' },
+      { id: 'T-b', title: 'B', assignee: 'worker-1' },
+    ]);
+    let dispatcher = fakeDispatcher();
+    let queue = queueFor(source, { dispatcher, concurrency: 1 });
+    await queue.poll();
+    dispatcher.statuses.set('session-T-a', 'unknown');
+    let result = await queue.poll();
+    assert.deepEqual(result.finished.map(item => [item.taskId, item.state, item.reason]), [
+      ['T-a', 'failed', 'session_missing'],
+    ]);
+    assert.equal(result.claimed.length, 0);
+    assert.equal(result.skipped.find(item => item.taskId === 'T-b').reason, 'at_capacity');
+    assert.deepEqual((await queue.poll()).claimed.map(item => item.taskId), ['T-b']);
+  });
+
+  it('admits work while a locally paused task retains its claim', async () => {
+    let source = memorySource([
+      { id: 'T-a', title: 'A', assignee: 'worker-1', status: 'To do' },
+      { id: 'T-b', title: 'B', assignee: 'worker-1', status: 'To do' },
+    ]);
+    let dispatcher = fakeDispatcher();
+    dispatcher.applyEvent = async () => ({});
+    let queue = queueFor(source, { dispatcher, concurrency: 1 });
+    await queue.poll();
+    source.records[0].status = 'Paused';
+    let result = await queue.poll();
+    assert.deepEqual(result.claimed.map(item => item.taskId), ['T-b']);
   });
 
   it('dispatches again after a crash between claim and session writeback', async () => {

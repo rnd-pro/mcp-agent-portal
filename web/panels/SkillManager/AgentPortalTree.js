@@ -1,7 +1,4 @@
 import { Symbiote } from '@symbiotejs/symbiote';
-import 'symbiote-ui/ui';
-import { events, emit, state } from '../../app.js';
-import { tPortal } from '../../common/localization.js';
 import {
   collapseTree,
   highlightTreePath,
@@ -10,7 +7,10 @@ import {
   showTree,
   showTreePlaceholder,
   syncTreeFilter,
-} from 'symbiote-ui/ui';
+} from 'symbiote-ui/ui/helpers';
+import 'symbiote-ui/tree/TreePanel';
+import { events, emit, state } from '../../explorer-context.js';
+import { tPortal } from '../../common/localization.js';
 import template from './AgentPortalTree.tpl.js';
 import css from './AgentPortalTree.css.js';
 
@@ -45,14 +45,21 @@ export class AgentPortalTree extends Symbiote {
     },
   };
 
+  _teardown = new AbortController();
+
   initCallback() {
     this._tree = [];
-    events.addEventListener('agent-portal-tree-refresh', () => this.loadTree());
-    events.addEventListener('file-selected', (event) => {
+    let { signal } = this._teardown;
+    events.addEventListener('agent-portal-tree-refresh', () => this.loadTree(), { signal });
+    events.addEventListener('file-selected', /** @param {CustomEvent} event */ (event) => {
       if (event.detail.path?.startsWith('.agent-portal/')) {
         requestAnimationFrame(() => this._highlightFile(event.detail.path));
       }
-    });
+    }, { signal });
+  }
+
+  destroyCallback() {
+    this._teardown.abort();
   }
 
   renderCallback() {

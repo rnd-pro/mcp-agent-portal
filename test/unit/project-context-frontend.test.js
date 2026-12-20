@@ -2,6 +2,8 @@ import { strict as assert } from 'node:assert';
 import fs from 'node:fs';
 import path from 'node:path';
 import { describe, it } from 'node:test';
+import { applyProjectAccent } from '../../web/common/project-accent.js';
+import { createProjectTreeReader } from '../../web/services/project-tree.js';
 
 const ROOT = path.resolve(new URL('../..', import.meta.url).pathname);
 
@@ -10,30 +12,70 @@ function readSource(file) {
 }
 
 describe('project scoped frontend data loading', () => {
+  it('discards late tree replies and never reuses a denied or closed project', async t => {
+    let roots = new Map([['a', '/a'], ['b', '/b']]);
+    let cleared = [];
+    let reader = createProjectTreeReader(id => roots.get(id), id => cleared.push(id));
+    let requests = [];
+    let answer = version => Response.json({
+      treeRevision: version,
+      content: [{ text: JSON.stringify({ s: { files: 1 }, L: { A: version } }) }],
+    });
+    let pending = Promise.withResolvers();
+    let next = () => pending.promise;
+    t.mock.method(globalThis, 'fetch', async (_url, options) => {
+      requests.push(JSON.parse(options.body).treeRevision);
+      return next();
+    });
+    let first = reader.read('a', '/a');
+    next = () => answer('b');
+    await reader.read('b', '/b');
+    next = () => answer('new');
+    let [tree, duplicate] = await Promise.all([reader.read('a', '/a'), reader.read('a', '/a')]);
+    assert.equal(tree, duplicate);
+    pending.resolve(answer('late'));
+    await assert.rejects(first, { name: 'AbortError' });
+    next = () => Response.json({ treeRevision: 'new', unchanged: true });
+    assert.equal(await reader.read('a', '/a'), tree);
+    assert.deepEqual(requests, ['', '', '', 'new']);
+    next = () => Response.json({ error: 'Access expired' }, { status: 403 });
+    await assert.rejects(reader.read('a', '/a'), { status: 403 });
+    assert.deepEqual(cleared, [undefined]);
+    next = () => answer('b');
+    await reader.read('b', '/b');
+    assert.equal(requests.at(-1), '');
+    roots.delete('b');
+    reader.reconcile();
+    assert.equal(cleared.at(-1), 'b');
+    roots.set('b', '/elsewhere');
+    await reader.read('b', '/elsewhere');
+    assert.equal(requests.at(-1), '');
+  });
+
   it('passes active project id through skeleton and file API calls', () => {
-    let source = readSource('web/app.js');
+    let app = readSource('web/app.js');
+    let router = readSource('web/workspace-router.js');
+    let source = readSource('web/explorer-context.js');
 
     assert.match(source, /function getProjectScopedPathArgs\(params = \{\}\)/);
     assert.match(source, /let projectId = getApiProjectId\(params\);/);
     assert.match(source, /path: resolveProjectPath\(params\.path, projectId\)/);
-    assert.match(source, /"\/api\/skeleton": \{ name: "get_skeleton", args: p => getProjectScopedPathArgs\(p\) \}/);
-    assert.match(source, /"\/api\/file": \{ name: "compact", args: p => \(\{ action: "compact_file", \.\.\.getProjectScopedPathArgs\(p\), beautify: true \}\) \}/);
-    assert.match(source, /"\/api\/docs": \{ name: "docs", args: p => \(\{ action: "get", path: resolveProjectPath\('\.', getApiProjectId\(p\)\) \|\| '\.', file: p\.file \|\| p\.path, projectId: getApiProjectId\(p\) \}\) \}/);
-    assert.match(source, /api\('\/api\/skeleton', \{ projectId \}\)/);
-    assert.match(source, /if \(_currentProjectId !== projectId\) return;/);
-    assert.match(source, /projectId === _currentProjectId && state\.skeleton && skeletonMatchesProject\(state\.skeleton, projectId\)/);
+    assert.match(source, /'\/api\/skeleton': \{ name: 'get_skeleton', args: p => getProjectScopedPathArgs\(p\) \}/);
+    assert.match(source, /'\/api\/file': \{ name: 'compact', args: p => \(\{ action: 'compact_file', \.\.\.getProjectScopedPathArgs\(p\), beautify: true \}\) \}/);
+    assert.match(source, /'\/api\/docs': \{ name: 'docs', args: p => \(\{ action: 'get', path: resolveProjectPath\('\.', getApiProjectId\(p\)\) \|\| '\.', file: p\.file \|\| p\.path, projectId: getApiProjectId\(p\) \}\) \}/);
+    assert.match(router, /api\('\/api\/skeleton', \{ projectId \}, \{ signal: controller\.signal \}\)/);
+    assert.match(router, /if \(skeletonController !== controller \|\| _currentProjectId !== projectId\) return;/);
+    assert.match(router, /state\.skeletonProjectId === projectId && skeletonMatchesProject\(state\.skeleton, projectId\)/);
     assert.match(source, /function skeletonMatchesProject\(skeleton, projectId\)/);
     assert.match(source, /function getActiveRouteProjectId\(\)/);
-    assert.match(source, /!t \|\| !skeletonMatchesProject\(t, getActiveRouteProjectId\(\)\)/);
-    assert.match(source, /!e \|\| !skeletonMatchesProject\(e, getActiveRouteProjectId\(\)\)/);
     assert.match(source, /requiresPublicSource = String\(project\?\.path \|\| ''\)\.includes\('\/workspace\/public-projects\/'\)/);
     assert.match(source, /location\.pathname\.includes\('\/demos\/agent-portal-vr\/'\) && Boolean\(projectId\)/);
     assert.match(source, /if \(!sourceProjectId\) return !requiresPublicSource;/);
-    assert.match(source, /if \(!skeletonMatchesProject\(sk, projectId\)\) return;/);
+    assert.match(router, /if \(!skeletonMatchesProject\(sk, projectId\)\) return;/);
     assert.match(source, /routeProjectId \|\| dashState\.activeProjectId \|\| null/);
-    assert.match(source, /emit\('file-selected', \{ path: subPath, projectId, fromRoute: true \}\)/);
-    assert.match(source, /new URL\(path, baseUrl\)/);
-    assert.ok(source.includes("String(e.prefix || '').replace(/^\\/+/, '')"));
+    assert.match(router, /emit\('file-selected', \{ path: subPath, line, projectId, fromRoute: true \}\)/);
+    assert.match(app, /new URL\(path, baseUrl\)/);
+    assert.ok(app.includes("String(e.prefix || '').replace(/^\\/+/, '')"));
   });
 
   it('keeps explorer document loads scoped to the route project', () => {
@@ -41,47 +83,80 @@ describe('project scoped frontend data loading', () => {
     let ctxPanelSource = readSource('web/panels/CtxPanel/CtxPanel.js');
     let localeSource = readSource('web/common/portal-locales.js');
 
-    assert.match(codeViewerSource, /_loadRequestId = 0;/);
-    assert.match(codeViewerSource, /this\._loadFile\(event\.detail\.path, event\.detail\.projectId\)/);
-    assert.match(codeViewerSource, /api\("\/api\/file", \{ path, projectId \}\)/);
-    assert.match(codeViewerSource, /if \(requestId !== this\._loadRequestId\) return;/);
+    assert.match(codeViewerSource, /_fileRequests = createLatest\(\);/);
+    assert.match(codeViewerSource, /let projectId = event\.detail\.projectId \|\| getActiveRouteProjectId\(\);\s+if \(!panelShowsProject\(this, projectId\)\) return;\s+this\._openLocation\(event\.detail\.path, projectId, event\.detail\.line, event\.detail\.symbol,/);
+    assert.match(codeViewerSource, /api\('\/api\/file', \{ path, projectId \}, \{ signal \}\)/);
+    assert.match(codeViewerSource, /loadInto\(this\.ref\.region, this\._fileRequests, fileScope\(projectId, path\)/);
     assert.match(codeViewerSource, /resolveProjectPath\(path, projectId\)/);
 
-    assert.match(ctxPanelSource, /import \{ getSourceLanguage \} from 'symbiote-ui\/ui';/);
-    assert.match(ctxPanelSource, /_loadRequestId = 0;/);
+    assert.match(ctxPanelSource, /import \{ getSourceLanguage \} from 'symbiote-ui\/ui\/display';/);
+    assert.match(ctxPanelSource, /_docRequests = createLatest\(\);/);
     assert.match(ctxPanelSource, /let projectId = detail\.projectId \|\| getActiveRouteProjectId\(\);/);
     assert.match(ctxPanelSource, /getSourceLanguage\(file\) === 'md'/);
-    assert.match(ctxPanelSource, /api\('\/api\/docs', \{ file, projectId \}\)/);
-    assert.match(ctxPanelSource, /if \(requestId !== this\._loadRequestId\) return;/);
+    assert.match(ctxPanelSource, /api\('\/api\/docs', \{ file, projectId \}, \{ signal \}\)/);
+    assert.match(ctxPanelSource, /loadInto\(this\.ref\.region, this\._docRequests, docScope\(projectId, file\)/);
     assert.match(ctxPanelSource, /tPortal\('text\.markdownShownInViewer'\)/);
     assert.match(localeSource, /'portal\.text\.markdownShownInViewer'/);
+  });
+
+  // Stage 1 S04/S07/S08: a failed skeleton left "Loading files..." forever and a failed file showed "// Error" as code.
+  it('shows a failed skeleton or file load with Retry instead of a stuck or misleading state', () => {
+    let app = readSource('web/workspace-router.js');
+    let fileTree = readSource('web/panels/FileTree/FileTree.js');
+    let fileTreeTemplate = readSource('web/panels/FileTree/FileTree.tpl.js');
+    let codeViewer = readSource('web/panels/CodeViewer/CodeViewer.js');
+    let codeViewerTemplate = readSource('web/panels/CodeViewer/CodeViewer.tpl.js');
+    let quickOpen = readSource('web/components/QuickOpen/QuickOpen.js');
+
+    assert.match(app, /emit\('skeleton-failed', \{ projectId: projectId \|\| null, error \}\);/);
+    // No monitor push may hand a skeleton to whichever project is active.
+    assert.equal(app.includes('s("skeleton"'), false);
+    assert.equal(app.includes('}).catch(() => {}).finally(() => {'), false);
+
+    // The tree panel ref must stay the file tree's own: without process-inner-html="false" the region owns it.
+    assert.match(fileTreeTemplate, /<sn-async-state ref="region" process-inner-html="false" state="loading">\s*<sn-tree-panel\s+ref="panel"/);
+    assert.match(fileTree, /events\.addEventListener\('skeleton-failed'/);
+    assert.match(fileTree, /region\.setAttribute\('state', this\._treeItems\.length \? 'ready' : 'failed'\);/);
+    assert.match(fileTree, /addEventListener\('async-state-retry', \(\) => this\._fetchSkeleton\(\)\)/);
+
+    assert.match(codeViewerTemplate, /<sn-async-state ref="region">\s*<source-viewer/);
+    assert.equal(codeViewer.includes('showError('), false);
+    assert.match(codeViewer, /tPortal\('explorer\.fileFailed', \{ path \}\)/);
+    assert.match(codeViewer, /addEventListener\('async-state-retry'/);
+
+    assert.match(quickOpen, /this\.setAttribute\('loading-text', tPortal\('text\.loadingFiles'\)\);/);
+    assert.match(quickOpen, /this\.setFiles\(\[\]\);\n\s+this\.setLoading\(true\);/);
   });
 
   it('prevents panel self-fetches from accepting stale project skeletons', () => {
     let fileTreeSource = readSource('web/panels/FileTree/FileTree.js');
     let graphSource = readSource('web/panels/dep-graph.js');
 
-    assert.match(fileTreeSource, /api\('\/api\/skeleton', \{ projectId \}\)/);
+    assert.match(fileTreeSource, /api\('\/api\/skeleton', \{ projectId \}, \{ signal \}\)/);
     assert.match(fileTreeSource, /getActiveRouteProjectId\(\) !== projectId/);
-    assert.match(fileTreeSource, /state\.skeleton && skeletonMatchesProject\(state\.skeleton, getActiveRouteProjectId\(\)\)/);
-    assert.match(fileTreeSource, /dashEvents\.addEventListener\('active-project-changed'/);
+    // A tree mounted by a switch must not take the previous project's skeleton (beta's tree showed alpha's files).
+    assert.match(fileTreeSource, /queueMicrotask\(\(\) => \{\s+let projectId = getActiveRouteProjectId\(\);/);
+    assert.match(fileTreeSource, /state\.skeletonProjectId === projectId\s+&& skeletonMatchesProject\(state\.skeleton, projectId\)/);
+    assert.match(fileTreeSource, /if \(!panelShowsProject\(this, projectId\)\) return;/);
     assert.match(fileTreeSource, /customElements\.whenDefined\('sn-tree-panel'\)/);
     assert.match(fileTreeSource, /customElements\.whenDefined\('sn-tree-view'\)/);
     assert.match(fileTreeSource, /setTreeItems\(this, this\._treeItems, this\.\$\.filterText\)/);
     assert.match(fileTreeSource, /this\.querySelector\('sn-tree-panel'\)/);
     assert.match(fileTreeSource, /panel\.setItems\(this\._treeItems\)/);
-    assert.match(fileTreeSource, /skeletonMatchesProject\(event\.detail, getActiveRouteProjectId\(\)\)/);
+    assert.match(fileTreeSource, /!panelShowsProject\(this, projectId\) \|\| !skeletonMatchesProject\(event\.detail, projectId\)/);
     assert.match(fileTreeSource, /skeletonMatchesProject\(skeleton, projectId\)/);
-    assert.match(graphSource, /api\('\/api\/skeleton', \{ projectId \}\)/);
-    assert.match(graphSource, /getActiveRouteProjectId\(\) !== projectId/);
-    assert.match(graphSource, /!state\.skeleton \|\| !skeletonMatchesProject\(state\.skeleton, getActiveRouteProjectId\(\)\)/);
+    let graphLoadSource = readSource('web/panels/dep-graph-load.js');
+    assert.match(graphLoadSource, /api\('\/api\/skeleton', \{ projectId \}, \{ signal: ticket\.signal \}\)/);
+    assert.match(graphLoadSource, /if \(!ticket\.isCurrent\(\) \|\| this\.projectId\(\) !== projectId\) return;/);
+    assert.match(graphLoadSource, /if \(!skeletonMatchesProject\(skeleton, projectId\)\) return;/);
+    assert.match(graphLoadSource, /state\.skeletonProjectId === projectId\s+&& skeletonMatchesProject\(state\.skeleton, projectId\)/);
+    assert.match(graphSource, /queueMicrotask\(\(\) => \{\s+let projectId = this\._load\.projectId\(\);\s+if \(!this\._load\.loadedSkeleton\(projectId\)\) this\._load\.waitForSkeleton\(projectId\);/);
     assert.match(graphSource, /dashEvents\.addEventListener\('active-project-changed', this\._onActiveProjectChanged\)/);
-    assert.match(graphSource, /skeletonMatchesProject\(e\.detail, getActiveRouteProjectId\(\)\)/);
-    assert.match(graphSource, /skeletonMatchesProject\(skeleton, projectId\)/);
+    assert.match(graphSource, /!panelShowsProject\(this, projectId\) \|\| !skeletonMatchesProject\(e\.detail, projectId\)/);
   });
 
   it('keeps the final project directory visible in the topbar path', () => {
-    let appSource = readSource('web/app.js');
+    let appSource = readSource('web/workspace-router.js');
     let styleSource = readSource('web/style.css');
 
     assert.match(appSource, /formatProjectPathForTopbar\(proj\.path\)/);
@@ -89,13 +164,25 @@ describe('project scoped frontend data loading', () => {
     assert.match(styleSource, /#active-project-path\s*\{[\s\S]*text-overflow: ellipsis;/);
   });
 
-  it('projects the active tab accent into chat composer hover styling', () => {
-    let projectTabsSource = readSource('web/components/ProjectTabs/ProjectTabs.js');
-
-    assert.match(projectTabsSource, /let activeProject = history\.find\(\(p\) => p\.id === activeId\);/);
-    assert.match(projectTabsSource, /root\.style\.setProperty\('--project-accent', activeColor\);/);
-    assert.match(projectTabsSource, /root\.style\.setProperty\('--sn-composer-send-hover-bg', activeColor\);/);
-    assert.match(projectTabsSource, /root\.style\.removeProperty\('--sn-composer-send-hover-bg'\);/);
+  it('keeps the composer hover accent local and restores inheritance when a color is cleared', () => {
+    let values = new Map();
+    let writes = 0;
+    let style = {
+      getPropertyValue: key => values.get(key) ?? '',
+      setProperty(key, value) {
+        writes++;
+        values.set(key, value);
+      },
+      removeProperty: key => values.delete(key),
+    };
+    let workspace = { style };
+    applyProjectAccent(workspace, 'coral');
+    assert.equal(values.get('--project-accent'), 'coral');
+    assert.equal(values.get('--sn-composer-send-hover-bg'), 'coral');
+    applyProjectAccent(workspace, 'coral');
+    assert.equal(writes, 2);
+    applyProjectAccent(workspace, null);
+    assert.equal(values.size, 0);
   });
 
   it('restores the selected project tab workspace route instead of forcing chat', () => {
@@ -103,8 +190,8 @@ describe('project scoped frontend data loading', () => {
 
     assert.match(projectTabsSource, /function rememberCurrentWorkspaceRoute\(\)/);
     assert.match(projectTabsSource, /function activateWorkspaceRoute\(workspaceId\)/);
-    assert.match(projectTabsSource, /persistUiValue\(getWorkspaceRoutePath\(workspaceId\), hash, getWorkspaceRouteKey\(workspaceId\)\);/);
-    assert.match(projectTabsSource, /readUiValue\(getWorkspaceRoutePath\(workspaceId\), getWorkspaceRouteKey\(workspaceId\), ''\)/);
+    assert.match(projectTabsSource, /rememberWorkspaceRoute\(location\.hash\);/);
+    assert.match(projectTabsSource, /workspaceRouteFor\(workspaceId \|\| GLOBAL_WORKSPACE_ID, location\.hash\)/);
     assert.match(projectTabsSource, /navigate\('explorer', '', \{ project: workspaceId \}\);/);
     assert.match(projectTabsSource, /activateWorkspaceRoute\(id\);/);
     assert.match(projectTabsSource, /activateWorkspaceRoute\(data\.id\);/);
@@ -117,6 +204,7 @@ describe('project scoped frontend data loading', () => {
     let demoIndexSource = readSource('demo/index.html');
     let demoBuildSource = readSource('demo/build.js');
     let appSource = readSource('web/app.js');
+    let routerSource = readSource('web/workspace-router.js');
 
     for (let [name, source] of [
       ['web/index.html', indexSource],
@@ -127,22 +215,24 @@ describe('project scoped frontend data loading', () => {
       assert.equal(source.includes('id="app-sidebar"'), false, `${name} must not mount a global sidebar`);
       assert.equal(source.includes('id="app-layout"'), false, `${name} must not mount a global panel layout`);
     }
-    assert.match(appSource, /import "\.\/components\/PgWorkspace\/PgWorkspace\.js";/);
-    assert.match(appSource, /function ensureWorkspace\(projectId\)/);
-    assert.match(appSource, /document\.createElement\('pg-workspace'\)/);
-    assert.match(appSource, /workspace\.setAttribute\('project-id', workspaceId\);/);
-    assert.match(appSource, /host\.querySelectorAll\('pg-workspace'\)/);
-    assert.match(appSource, /if \(workspace\.\$\.active === active\) return;/);
-    assert.match(appSource, /workspace\.isConnected && workspace\.\$ && workspace\.\$\.active !== active/);
-    assert.match(appSource, /workspace\.\$\.active = active;/);
-    assert.match(appSource, /activateWorkspace\(projectId\);/);
+    assert.match(appSource, /import ['"]\.\/components\/PgWorkspace\/PgWorkspace\.js['"];/);
+    assert.match(routerSource, /function ensureWorkspace\(projectId\)/);
+    assert.match(routerSource, /document\.createElement\('pg-workspace'\)/);
+    assert.match(routerSource, /workspace\.setAttribute\('project-id', workspaceId\);/);
+    assert.match(routerSource, /host\.querySelectorAll\('pg-workspace'\)/);
+    assert.match(routerSource, /if \(workspace\.\$\.active === active\) return;/);
+    assert.match(routerSource, /workspace\.isConnected && workspace\.\$ && workspace\.\$\.active !== active/);
+    assert.match(routerSource, /workspace\.\$\.active = active;/);
+    assert.match(routerSource, /activateWorkspace\(projectId\);/);
     assert.match(appSource, /refreshActiveWorkspace\(projectId\);/);
-    assert.equal(appSource.includes("document.getElementById('app-layout')"), false);
-    assert.equal(appSource.includes("document.getElementById('app-sidebar')"), false);
-    assert.equal(appSource.includes('Legacy single-layout fallback'), false);
-    assert.equal(appSource.includes('_currentSection'), false);
-    assert.equal(appSource.includes('waitForElementApi'), false);
-    assert.equal(appSource.includes('getSectionsForScope'), false);
+    for (let source of [appSource, routerSource]) {
+      assert.equal(source.includes("document.getElementById('app-layout')"), false);
+      assert.equal(source.includes("document.getElementById('app-sidebar')"), false);
+      assert.equal(source.includes('Legacy single-layout fallback'), false);
+      assert.equal(source.includes('_currentSection'), false);
+      assert.equal(source.includes('waitForElementApi'), false);
+      assert.equal(source.includes('getSectionsForScope'), false);
+    }
   });
 
   it('declares a runtime base path before API calls are patched', () => {
@@ -152,7 +242,7 @@ describe('project scoped frontend data loading', () => {
     assert.match(indexSource, /<base href="\$\{basePath \|\| '\/'\}">/);
     assert.ok(indexSource.indexOf('<base href=') < indexSource.indexOf('<script type="importmap">'));
     assert.match(indexSource, /src="app\.js\?v=workspace-router-theme-widget-agent-groups-overlay-tool-card-agent-process-v14"/);
-    assert.ok(appSource.includes('import "./common/base-path.js";'));
+    assert.match(appSource, /import ['"]\.\/common\/base-path\.js['"];/);
   });
 
   it('keeps Settings focused on current provider auth and model configuration', () => {
@@ -169,7 +259,8 @@ describe('project scoped frontend data loading', () => {
     assert.ok(source.includes('claudeCodeLoginAction'));
     assert.ok(source.includes('/api/settings/provider-auth/claude/login'));
     assert.ok(source.includes('/api/settings/provider-auth'));
-    assert.ok(source.includes('_startProviderAuthPolling'));
+    assert.ok(source.includes('createPanelPolling('));
+    assert.ok(source.includes('run: () => this._refreshProviderAuth({ notify: true })'));
     assert.ok(source.includes('claudeCodeLoginComplete'));
     assert.ok(cssSource.includes('pm-auth-action'));
     assert.match(cssSource, /\.pm-auth-action\s*\{\s*margin-left: auto;\s*\}/);
@@ -190,19 +281,40 @@ describe('project scoped frontend data loading', () => {
     let appSource = readSource('web/app.js');
     let uiStateSource = readSource('web/common/ui-state.js');
 
-    assert.match(appSource, /function scheduleFrame\(callback\)/);
-    assert.match(appSource, /globalThis\.requestAnimationFrame \|\| globalThis\.window\?\.requestAnimationFrame/);
-    assert.match(appSource, /setTimeout\(callback, 0\);/);
-    assert.match(appSource, /registerGlobalParam\('project'\);\n  handleRoute\(\);\n\n  scheduleFrame\(async \(\) => \{/);
-    assert.match(appSource, /scheduleFrame\(async \(\) => \{/);
+    assert.match(appSource, /import \{ frameOrTimeout \} from ['"]\.\/common\/frame\.js['"];/);
+    assert.match(appSource, /registerGlobalParam\('project'\);\n  routeInitialHash\(\);\n\n  frameOrTimeout\(async \(\) => \{/);
     assert.equal(appSource.includes('requestAnimationFrame(async () => {'), false);
-    assert.match(appSource, /import \{ persistLayout, persistUiValue, readUiValue, writeStringCache \} from "\.\/common\/ui-state\.js";/);
-    assert.match(appSource, /writeStringCache\("pg-explorer-layout", null\);/);
-    assert.match(appSource, /writeStringCache\("pg-layout-v2", null\);/);
-    assert.match(appSource, /writeStringCache\("pg-layout-v3", null\);/);
+    assert.match(appSource, /import \{ persistLayout, readUiValue, writeStringCache \} from ['"]\.\/common\/ui-state\.js['"];/);
+    assert.match(appSource, /writeStringCache\(['"]pg-explorer-layout['"], null\);/);
+    assert.match(appSource, /writeStringCache\(['"]pg-layout-v2['"], null\);/);
+    assert.match(appSource, /writeStringCache\(['"]pg-layout-v3['"], null\);/);
     assert.equal(appSource.includes('localStorage.removeItem'), false);
     assert.match(uiStateSource, /readJsonCache as readJsonCacheSource/);
     assert.match(uiStateSource, /export function readJsonCache\(key\)[\s\S]*catch \{[\s\S]*return undefined;/);
     assert.match(uiStateSource, /export function writeStringCache\(key, value\)[\s\S]*catch \{\}/);
+  });
+
+  it('sends the first project tool call only after the project list gave its root', () => {
+    let source = readSource('web/app.js');
+    let context = readSource('web/explorer-context.js');
+    let api = context.slice(context.indexOf('export async function api('));
+
+    assert.match(api, /if \(requestProjectId && !getProjectRoot\(requestProjectId\)\) await whenProjectRegistrySettled\(\);\n  let projectRoot = resolveProjectPath/);
+    // The instance list loads beside the boot; its failure never stops the registry from settling.
+    assert.equal(source.includes('fetchProjects'), false);
+    assert.match(source, /\n    instanceList\.start\(\(list\) => \{/);
+    assert.match(source, /dashState\.projectHistory = histRes\.projects \|\| \[\];[\s\S]*\} catch \{\}\n    settleProjectRegistry\(\);/);
+  });
+
+  // Panels get the server's error text, cancellation and timeouts from the shared HTTP helpers.
+  it('sends project graph reads through the shared MCP and HTTP helpers', () => {
+    let source = readSource('web/explorer-context.js');
+    let api = source.slice(source.indexOf('export async function api('));
+
+    assert.match(api, /^export async function api\(endpoint, params = \{\}, options = \{\}\)/);
+    assert.match(api, /if \(tool\) return mcpCall\(serverName, tool\.name, tool\.args\(params\), options\);/);
+    assert.match(api, /return getJson\(`\$\{endpoint\}\$\{qs \? '\?' \+ qs : ''\}`, options\);/);
+    assert.equal(api.includes('fetch('), false);
+    assert.equal(api.includes('API error'), false);
   });
 });

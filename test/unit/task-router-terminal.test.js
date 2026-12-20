@@ -10,9 +10,16 @@ import {
   extractFinalAgentResponse,
   formatProviderFallbackMessage,
   isTerminalTaskNotificationType,
+  reportedEstimate,
   TaskRouter,
 } from '../../src/node/proxy/task-router.js';
 import { ChatWsServer } from '../../src/node/proxy/chat-ws-server.js';
+import { applyRunEvent } from '../../src/node/chat-events/run-events.js';
+import { mergeRunToolMessages } from '../../src/node/chat-events/run-result.js';
+import {
+  codexSnapshot,
+  normalizeCodexEvent,
+} from '../../packages/agent-pool-mcp/src/runner/codex-stream-events.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const TASK_ROUTER_PATH = resolve(__dirname, '../../src/node/proxy/task-router.js');
@@ -28,6 +35,25 @@ function createWsClient() {
   };
 }
 
+/** @param {import('node:test').TestContext} t */
+function createRouter(t) {
+  let tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'task-router-terminal-'));
+  let sg = new StateGraph({
+    snapshotPath: path.join(tmpDir, 'state.json'),
+    walPath: path.join(tmpDir, 'state.wal'),
+    chatsDir: path.join(tmpDir, 'chats'),
+  });
+  t.after(async () => {
+    await sg.flushChatWrites();
+    sg.flush();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+  return {
+    sg,
+    router: new TaskRouter({ stateGraph: sg, broadcastMonitor() {} }),
+  };
+}
+
 describe('TaskRouter terminal lifecycle handling', () => {
   it('treats cancelled as a terminal task notification', () => {
     assert.equal(isTerminalTaskNotificationType('done'), true);
@@ -35,18 +61,6 @@ describe('TaskRouter terminal lifecycle handling', () => {
     assert.equal(isTerminalTaskNotificationType('cancelled'), true);
     assert.equal(isTerminalTaskNotificationType('lost'), true);
     assert.equal(isTerminalTaskNotificationType('event'), false);
-  });
-
-  it('normalizes terminal task notifications into terminal StateGraph status', () => {
-    let source = fs.readFileSync(TASK_ROUTER_PATH, 'utf8');
-
-    assert.match(source, /function terminalStatusForType\(type\)/);
-    assert.match(source, /if \(type === 'done'\) return 'done';/);
-    assert.match(source, /if \(type === 'error'\) return 'error';/);
-    assert.match(source, /if \(type === 'cancelled'\) return 'cancelled';/);
-    assert.match(source, /if \(type === 'lost'\) return 'lost';/);
-    assert.match(source, /taskUpdate\.status = terminalStatusForType\(type\);/);
-    assert.match(source, /taskUpdate\.completedAt = taskUpdate\.completedAt \|\| Date\.now\(\);/);
   });
 
   it('finalizes cancelled tasks without fetching a final result report', () => {
@@ -59,35 +73,98 @@ describe('TaskRouter terminal lifecycle handling', () => {
   });
 
   it('uses nullish fallbacks for falsy task result payload fields', () => {
-    let source = fs.readFileSync(TASK_ROUTER_PATH, 'utf8');
+    let msgs = [];
+    let state = { phase: 'thinking' };
+    applyRunEvent(msgs, 'task-falsy', { type: 'tool_use', id: 'call-1', name: 'Count', parameters: {} }, state);
+    applyRunEvent(msgs, 'task-falsy', { type: 'tool_result', tool_use_id: 'call-1', output: 0, status: 'success' }, state);
+    assert.equal(msgs[0].result, 0);
+    assert.equal(msgs[0].resultUnavailableReason, null);
 
-    assert.match(source, /let result = data\.output \?\? data\.status \?\? '';/);
-    assert.match(source, /result: tRes \? \(tRes\.output \?\? tRes\.status\) : null,/);
-    assert.doesNotMatch(source, /data\.output \|\| data\.status/);
-    assert.doesNotMatch(source, /tRes\.output \|\| tRes\.status/);
+    let merged = mergeRunToolMessages([], 'task-falsy', {
+      toolCalls: [{ id: 'call-2', name: 'Count', args: {} }],
+      toolResults: [{ id: 'call-2', output: 0, status: 'success' }],
+    });
+    assert.equal(merged[0].result, 0);
+    assert.equal(merged[0].resultUnavailableReason, null);
   });
 
-  it('preserves tool correlation and timing fields in cached task events', () => {
-    let source = fs.readFileSync(TASK_ROUTER_PATH, 'utf8');
-
-    assert.match(source, /function eventTimestamp\(event = \{\}\)/);
-    assert.match(source, /ts: eventTimestamp\(data\),/);
-    for (let field of [
-      'tool_id',
-      'tool_use_id',
-      'call_id',
-      'durationMs',
-      'elapsedMs',
-      'duration_ms',
-      'elapsed_ms',
-      'startedAt',
-      'completedAt',
-    ]) {
-      assert.match(source, new RegExp(`'${field}'`));
+  it('preserves tool correlation and timing fields in cached task events', (t) => {
+    let { router, sg } = createRouter(t);
+    let taskId = 'task-timing';
+    let common = {
+      type: 'tool_result',
+      tool_id: 'tool',
+      tool_use_id: 'use',
+      call_id: 'call',
+      durationMs: 0,
+      elapsedMs: 20,
+      duration_ms: 10,
+      elapsed_ms: 30,
+      startedAt: 100,
+      completedAt: 110,
+    };
+    let variants = [
+      { ts: 0, id: 'explicit', toolCall: { id: 'ignored' } },
+      { timestamp: 111, toolCall: { id: 'camel' } },
+      { time: 112, tool_call: { id: 'snake' } },
+      { createdAt: 113, part: { id: 'part' } },
+    ];
+    for (let variant of variants) {
+      router.route({
+        params: {
+          taskId,
+          type: 'event',
+          data: { ...common, ...variant },
+        },
+      });
     }
-    assert.match(source, /if \(data\.toolCall\?\.id && summary\.id === undefined\) summary\.id = data\.toolCall\.id;/);
-    assert.match(source, /if \(data\.tool_call\?\.id && summary\.id === undefined\) summary\.id = data\.tool_call\.id;/);
-    assert.match(source, /if \(data\.part\?\.id && summary\.id === undefined\) summary\.id = data\.part\.id;/);
+    let task = sg.get(`tasks/${taskId}`);
+    assert.deepEqual(task.events, [
+      { ...common, ts: 0, id: 'explicit' },
+      { ...common, ts: 111, id: 'camel' },
+      { ...common, ts: 112, id: 'snake' },
+      { ...common, ts: 113, id: 'part' },
+    ]);
+    assert.equal(task.lastEventAt, 113);
+  });
+
+  it('reconciles streamed, replayed and final tools by task and call including repeated commands', () => {
+    let first = { type: 'command_execution', id: 'item_1', command: 'pwd', aggregated_output: 'one' };
+    let repeat = { ...first, id: 'item_2', aggregated_output: 'two', exit_code: 1 };
+    let mcp = { type: 'mcp_tool_call', id: 'item_3', tool: 'read', arguments: {}, output: 'three' };
+    let items = [first, repeat, first, mcp, { type: 'file_change', id: 'item_4', changes: [] }];
+    let events = items.map(item => ({ type: 'item.completed', item }));
+    let msgs = [];
+    let state = { phase: 'thinking' };
+    applyRunEvent(msgs, 'other', { type: 'tool_use', id: first.id, name: 'other' }, state);
+    applyRunEvent(msgs, 'legacy', { type: 'tool_use', name: 'legacy' }, state);
+    for (let [index, event] of events.entries()) {
+      for (let data of normalizeCodexEvent(event, index)) {
+        if (data.type === 'tool_result' && data.tool_use_id === mcp.id) continue;
+        applyRunEvent(msgs, 'current', data, state);
+      }
+    }
+    let result = codexSnapshot(events, Date.now(), null);
+    let closed = mergeRunToolMessages(msgs, 'current', result);
+    assert.deepEqual(closed.slice(0, 2), msgs.slice(0, 2));
+    assert.deepEqual(closed.slice(2).map(m => [m.key, m.name, m.result, m.status]), [
+      ['current|tool:item_1', 'shell', 'one', 'success'],
+      ['current|tool:item_2', 'shell', 'two', 'error'],
+      ['current|tool:item_3', 'read', 'three', 'success'],
+      ['current|tool:item_4', 'file_change', '', 'success'],
+    ]);
+    let reopened = JSON.parse(JSON.stringify(closed));
+    assert.deepEqual(mergeRunToolMessages(reopened, 'current', result), closed);
+  });
+
+  it('keeps a recovered warning outside the tool history and the answer', () => {
+    let msgs = [];
+    let warning = { type: 'runner_warning', seq: 12, content: 'A request was denied.' };
+    let { events } = applyRunEvent(msgs, 'current', warning, { phase: 'responding' });
+    assert.equal(msgs.length, 0);
+    assert.equal(events[0].event.status, 'warning');
+    assert.equal(events[0].event.summary, warning.content);
+    assert.equal(events[0].event.key, 'current|pool:12');
   });
 
   it('extracts the final agent response without terminal report sections', () => {
@@ -213,29 +290,60 @@ describe('TaskRouter terminal lifecycle handling', () => {
       'Provider fallback: opencode/deepseek/deepseek-v4-pro -> codex/default. Reason: exit code 1',
     );
 
-    let source = fs.readFileSync(TASK_ROUTER_PATH, 'utf8');
-    assert.match(source, /case 'provider_fallback':/);
-    assert.match(source, /msgs\.push\(\{ role: 'system', text \}\);/);
+    let msgs = [];
+    applyRunEvent(msgs, 'task-fallback', {
+      type: 'provider_fallback',
+      from: { provider: 'opencode', model: 'deepseek/deepseek-v4-pro' },
+      to: { provider: 'codex', model: 'default' },
+      reason: 'exit code 1',
+    }, { phase: 'thinking' });
+    assert.equal(msgs.length, 1);
+    assert.equal(msgs[0].role, 'system');
+    assert.equal(msgs[0].text, 'Provider fallback: opencode/deepseek/deepseek-v4-pro -> codex/default. Reason: exit code 1');
+    assert.equal(Number.isFinite(msgs[0].ts), true);
   });
 
-  it('replaces streaming agent text with the normalized final response', () => {
-    let source = fs.readFileSync(TASK_ROUTER_PATH, 'utf8');
+  it('reads the API-equivalent estimate of a run summary, in its current and its earlier wording', () => {
+    let summary = label => [
+      'Done.',
+      '',
+      '## Stats',
+      '',
+      '- Tokens: 120 total',
+      '- Consultations: 1 (5 tokens, API-equivalent estimate $0.0020)',
+      `- ${label}: $0.0123`,
+      '- Exit code: 0',
+    ].join('\n');
+    assert.equal(reportedEstimate(summary('API-equivalent estimate')), 0.0123);
+    assert.equal(reportedEstimate(summary('Cost')), 0.0123);
+    assert.equal(reportedEstimate('- Tokens: 120 total'), null);
+  });
 
-    assert.match(source, /let body = extractFinalAgentResponse\(text\);/);
-    assert.match(source, /lastAgent\.text = body \|\| lastAgent\.text;/);
-    assert.match(source, /lastAgent\.taskId = taskId;/);
-    assert.match(source, /lastAgent\.streaming = false;/);
+  it('replaces streaming agent text with the normalized final response', test => {
+    let { sg, router } = createRouter(test);
+    let chatId = sg.createChat({}).id;
+    sg.appendChatMessage(chatId, { role: 'agent', text: 'Draft', taskId: 'task', streaming: true });
+    router.persistFinalTaskResult(chatId, 'task', '## Agent Response\n\nFinished\n\n## Stats\n- Exit code: 0');
+    let answers = sg.getChat(chatId).messages.filter(message => message.role === 'agent');
+    assert.deepEqual(answers.map(({ text, taskId, streaming }) => [text, taskId, streaming]), [
+      ['Finished', 'task', false],
+    ]);
   });
 
   it('tags persisted agent, tool, and completion messages with task id', () => {
-    let source = fs.readFileSync(TASK_ROUTER_PATH, 'utf8');
+    let msgs = [];
+    let state = { phase: 'thinking' };
+    applyRunEvent(msgs, 'task-tag', { type: 'message', role: 'assistant', content: 'Working' }, state);
+    applyRunEvent(msgs, 'task-tag', { type: 'message', role: 'assistant', content: 'Working on it' }, state);
+    applyRunEvent(msgs, 'task-tag', { type: 'tool_use', id: 'call-1', name: 'Bash', parameters: { command: 'ls' } }, state);
+    assert.deepEqual(msgs.map(message => [message.role, message.taskId]), [
+      ['agent', 'task-tag'],
+      ['tool', 'task-tag'],
+    ]);
+    assert.equal(msgs[0].text, 'Working on it');
 
-    assert.match(source, /msgs\[lastIdx\] = \{ \.\.\.last, text, taskId \};/);
-    assert.match(source, /msgs\.push\(\{ role: 'agent', text, taskId, streaming: true \}\);/);
-    assert.match(source, /msgs\.push\(\{ role: 'agent', text: body, taskId, streaming: false \}\);/);
-    assert.match(source, /role: 'tool',\n\s+taskId,/);
-    assert.match(source, /resultSummary: summarizeToolResult/);
-    assert.match(source, /resultUnavailableReason: missingToolResultReason/);
+    let source = fs.readFileSync(TASK_ROUTER_PATH, 'utf8');
+    assert.match(source, /msgs\.push\(\{ role: 'agent', text: body, taskId, streaming: false, ts: Date\.now\(\) \}\);/);
     assert.match(source, /role: 'thinking',\n\s+taskId,/);
   });
 
@@ -247,10 +355,10 @@ describe('TaskRouter terminal lifecycle handling', () => {
     );
 
     assert.ok(terminalBranch.indexOf('this._persistFinalTaskResult') > -1);
-    assert.ok(terminalBranch.indexOf("broadcastTaskEvent(taskId, method") > -1);
+    assert.ok(terminalBranch.indexOf('broadcastTaskEvent(taskId, method') > -1);
     assert.ok(
       terminalBranch.indexOf('this._persistFinalTaskResult')
-        < terminalBranch.indexOf("broadcastTaskEvent(taskId, method"),
+        < terminalBranch.indexOf('broadcastTaskEvent(taskId, method'),
       'project transactions must be persisted and broadcast before chat.done/chat.error closes the client listener',
     );
   });
@@ -287,49 +395,16 @@ describe('TaskRouter terminal lifecycle handling', () => {
     }]);
   });
 
-  it('classifies lost as a terminal notification and normalizes status even without meta', () => {
-    let source = fs.readFileSync(TASK_ROUTER_PATH, 'utf8');
-
-    assert.match(source, /'lost'/);
-    assert.match(source, /const TERMINAL_TYPES = new Set\(\['done', 'error', 'cancelled', 'lost'\]\);/);
-    assert.match(source, /if \(type === 'lost'\) return 'lost';/);
-    assert.match(source, /if \(isTerminalTaskNotificationType\(type\)\) \{/);
-    assert.match(source, /taskUpdate\.completedAt = taskUpdate\.completedAt \|\| Date\.now\(\);/);
-  });
-
-  it('sets terminal StateGraph status from notification type when meta is absent', () => {
-    let tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'task-router-terminal-'));
-    let sg = new StateGraph({
-      snapshotPath: path.join(tmpDir, 'state.json'),
-      walPath: path.join(tmpDir, 'state.wal'),
-      chatsDir: path.join(tmpDir, 'chats'),
-    });
-    let router = new TaskRouter({
-      stateGraph: sg,
-      chatWsServer: {
-        taskChatMap: new Map(),
-        chatSubscriptions: new Map(),
-      },
-    });
-
-    try {
-      sg.set('tasks/task-lost-no-meta', { status: 'running', events: [] }, 'test');
-
-      router.route({
-        params: {
-          taskId: 'task-lost-no-meta',
-          type: 'lost',
-          data: {},
-        },
-      });
-
-      let task = sg.get('tasks/task-lost-no-meta');
-      assert.equal(task.status, 'lost');
-      assert.equal(task.type, 'lost');
-      assert.equal(Number.isFinite(task.completedAt), true);
-    } finally {
-      sg.flush();
-      fs.rmSync(tmpDir, { recursive: true, force: true });
+  it('sets terminal StateGraph status from notification type when meta is absent', (t) => {
+    let { router, sg } = createRouter(t);
+    for (let type of ['done', 'error', 'cancelled', 'lost']) {
+      let taskId = `task-${type}`;
+      sg.set(`tasks/${taskId}`, { status: 'running', events: [] }, 'test');
+      router.route({ params: { taskId, type, data: {} } });
+      let task = sg.get(`tasks/${taskId}`);
+      assert.equal(task.status, type);
+      assert.equal(task.type, type);
+      assert.ok(Number.isFinite(task.completedAt));
     }
   });
 });

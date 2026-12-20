@@ -1,5 +1,7 @@
 import { Symbiote, html } from '@symbiotejs/symbiote';
-import { sharedUiStyles as cssShared } from 'symbiote-ui/ui';
+import { sharedUiStyles as cssShared } from 'symbiote-ui/ui/helpers';
+import 'symbiote-ui/ui/control';
+import 'symbiote-ui/ui/surface';
 
 const css = `
 :host,
@@ -126,11 +128,12 @@ export class McpServerCard extends Symbiote {
   };
 }
 
+// The icon text is a ligature name, not copy: the page localizer must leave it ("edit" equals a catalog text).
 McpServerCard.template = html`
 <sn-card process-inner-html="false">
   <div class="mp-card-header">
     <div class="mp-card-icon" ${{ 'style.background': 'gradient' }}>
-      <span class="material-symbols-outlined" ${{ textContent: 'icon' }}></span>
+      <span class="material-symbols-outlined" aria-hidden="true" data-no-localize ${{ textContent: 'icon' }}></span>
     </div>
     <div>
       <div class="sn-card-title mp-card-name" ${{ textContent: 'name' }}></div>

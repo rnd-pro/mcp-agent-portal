@@ -8,159 +8,159 @@ rc-instance-item {
   width: 100%;
 }
 
-.rtc-header {
-  align-items: center;
-  background: var(--sn-sys-surface-panel);
-  border-bottom: 1px solid var(--sn-sys-outline);
-  display: flex;
-  flex-shrink: 0;
-  gap: 12px;
-  justify-content: space-between;
-  padding: 16px 20px;
-}
+pg-runtime-control {
+  .rtc-main {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    padding: var(--sn-step-6) var(--sn-step-8);
 
-.rtc-title {
-  align-items: center;
-  color: var(--sn-sys-on-surface);
-  display: flex;
-  font-size: 16px;
-  font-weight: 600;
-  gap: 8px;
-}
-
-.rtc-title .material-symbols-outlined {
-  color: var(--sn-sys-accent);
-}
-
-.rtc-main {
-  flex: 1;
-  min-height: 0;
-  overflow-y: auto;
-  padding: 16px;
-}
-
-.rtc-btn-icon {
-  font-size: 16px;
-}
-
-.rtc-summary {
-  display: grid;
-  gap: 12px;
-  grid-template-columns: repeat(5, minmax(130px, 1fr));
-  margin-bottom: 18px;
-}
-
-.rtc-summary-card {
-  display: block;
-  min-height: 86px;
-  --sn-card-margin-block-end: 0;
-  --sn-metric-border: transparent;
-  --sn-metric-gap: 10px;
-  --sn-metric-label-size: 11px;
-  --sn-metric-value-size: 24px;
-  --sn-metric-value-weight: 700;
-}
-
-.rtc-summary-note {
-  color: var(--sn-sys-on-surface-dim);
-  font-size: 11px;
-  margin-top: 8px;
-}
-
-.rtc-section-head {
-  align-items: flex-end;
-  display: flex;
-  justify-content: space-between;
-  gap: 12px;
-  margin-bottom: 10px;
-}
-
-.rtc-section-title {
-  color: var(--sn-card-title-color);
-  font-size: var(--sn-card-title-size);
-  font-weight: var(--sn-card-title-weight);
-  text-transform: uppercase;
-  margin-bottom: 4px;
-}
-
-.rtc-updated {
-  color: var(--sn-sys-on-surface-dim);
-  font-size: 12px;
-}
-
-.rtc-instance-list {
-  display: grid;
-  gap: 10px;
-}
-
-.rtc-instance {
-  display: block;
-  --sn-card-margin-block-end: 0;
-}
-
-.rtc-instance-head {
-  align-items: center;
-  display: flex;
-  gap: 10px;
-  justify-content: space-between;
-  margin-bottom: 12px;
-}
-
-.rtc-instance-name {
-  color: var(--sn-sys-on-surface);
-  font-size: 13px;
-  font-weight: 600;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.rtc-status {
-  align-items: center;
-  color: var(--sn-sys-success);
-  display: inline-flex;
-  flex-shrink: 0;
-  font-size: 12px;
-  gap: 6px;
-}
-
-.rtc-status-dot {
-  background: currentColor;
-  border-radius: 50%;
-  height: 7px;
-  width: 7px;
-}
-
-.rtc-metrics {
-  display: grid;
-  gap: 8px 14px;
-  grid-template-columns: repeat(4, minmax(120px, 1fr));
-  --sn-metric-border: transparent;
-  --sn-metric-gap: 4px;
-  --sn-metric-label-size: 10px;
-}
-
-.rtc-empty {
-  min-height: 140px;
-}
-
-@media (max-width: 900px) {
-  .rtc-summary,
-  .rtc-metrics {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-}
-
-@media (max-width: 560px) {
-  .rtc-summary,
-  .rtc-metrics {
-    grid-template-columns: 1fr;
+    sn-section-header {
+      margin-block-end: var(--sn-step-4);
+    }
   }
 
-  .rtc-section-head {
-    align-items: flex-start;
-    flex-direction: column;
+  /* As many columns as fit; long values wrap inside their card instead of running into the next one. */
+  .rtc-summary {
+    display: grid;
+    gap: var(--sn-step-4);
+    grid-template-columns: repeat(auto-fill, minmax(min(168px, 100%), 1fr));
+    margin-bottom: var(--sn-step-6);
+  }
+
+  .rtc-summary-card {
+    display: block;
+    --sn-card-padding: var(--sn-step-5) var(--sn-step-6);
+    --sn-card-margin-block-end: 0;
+    --sn-metric-border: transparent;
+    --sn-metric-gap: var(--sn-step-2);
+    --sn-metric-label-size: var(--sn-text-xs);
+    --sn-metric-value-size: var(--sn-text-2xl);
+  }
+
+  .rtc-value {
+    display: block;
+    text-align: start;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
+  .rtc-summary-note {
+    color: var(--sn-sys-on-surface-dim);
+    font-size: var(--sn-text-xs);
+    margin-top: var(--sn-step-2);
+  }
+
+  .rtc-updated {
+    color: var(--sn-sys-on-surface-dim);
+    font-size: var(--sn-text-sm);
+  }
+
+  .rtc-instance-list {
+    display: grid;
+    gap: var(--sn-step-4);
+  }
+
+  .rtc-instance {
+    display: block;
+    --sn-card-padding: var(--sn-step-5) var(--sn-step-6);
+    --sn-card-margin-block-end: 0;
+  }
+
+  .rtc-instance-head {
+    align-items: center;
+    display: flex;
+    gap: var(--sn-step-5);
+    justify-content: space-between;
+    margin-bottom: var(--sn-step-4);
+
+    &:only-child {
+      margin-bottom: 0;
+    }
+  }
+
+  .rtc-instance-name {
+    color: var(--sn-sys-on-surface);
+    font-size: var(--sn-text-md);
+    font-weight: var(--sn-card-title-weight);
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .rtc-status {
+    align-items: center;
+    color: var(--sn-sys-success);
+    display: inline-flex;
+    flex-shrink: 0;
+    font-size: var(--sn-text-sm);
+    gap: var(--sn-step-3);
+  }
+
+  .rtc-status-dot {
+    background: currentColor;
+    border-radius: 50%;
+    height: 7px;
+    width: 7px;
+  }
+
+  .rtc-metrics {
+    display: grid;
+    gap: var(--sn-step-2) var(--sn-step-7);
+    grid-template-columns: repeat(auto-fill, minmax(min(144px, 100%), 1fr));
+    --sn-metric-border: transparent;
+    --sn-metric-gap: var(--sn-step-1);
+    --sn-metric-label-size: var(--sn-text-2xs);
+  }
+
+  /* An empty list is one line, not a placeholder block. */
+  .rtc-empty,
+  .rtc-host-empty {
+    --sn-empty-state-padding: var(--sn-step-4);
+  }
+
+  .rtc-status {
+    &[data-variant='waiting'],
+    &[data-variant='warning'] {
+      color: var(--sn-sys-warning);
+    }
+
+    &[data-variant='error'] {
+      color: var(--sn-sys-error);
+    }
+  }
+
+  /* The runtime version and the host are separate sections below the instance list. */
+  rc-runtime-activation {
+    display: block;
+
+    /* The running build and its health are long values: one half of the card each. */
+    .rtc-metrics {
+      grid-template-columns: 1fr 1fr;
+    }
+  }
+
+  .rtc-actions {
+    display: flex;
+    gap: var(--sn-step-3);
+    margin-top: var(--sn-step-4);
+  }
+
+  .rtc-host,
+  rc-runtime-activation {
+    border-top: 1px solid var(--sn-sys-outline);
+    margin-top: var(--sn-step-8);
+    padding-top: var(--sn-step-6);
+
+    & > .rtc-summary-note {
+      margin: calc(-1 * var(--sn-step-2)) 0 var(--sn-step-6);
+    }
+
+    & > .rtc-instance + sn-section-header,
+    & > .rtc-instance-list + sn-section-header {
+      margin-block-start: var(--sn-step-7);
+    }
   }
 }
 `;

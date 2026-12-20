@@ -7,6 +7,7 @@ import {
   parseTaskStateResult,
 } from '../../proxy/orchestration-development-map.js';
 import { getStateGraph } from '../../state-graph.js';
+import { assertRealPathInside } from '../project-containment.js';
 import { json, parseBody } from './http.js';
 
 const LOCAL_AGENT_PORTAL_NAMES = new Set([
@@ -207,22 +208,6 @@ async function writeTextAtomic(filePath, content) {
   let tmpPath = path.join(dir, `.${path.basename(filePath)}.${process.pid}.${Date.now()}.tmp`);
   await fs.writeFile(tmpPath, content, 'utf8');
   await fs.rename(tmpPath, filePath);
-}
-
-function isPathInside(root, targetPath) {
-  let rel = path.relative(root, targetPath);
-  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
-}
-
-async function assertRealPathInside(root, targetPath, label) {
-  let [realRoot, realTarget] = await Promise.all([
-    fs.realpath(root),
-    fs.realpath(targetPath),
-  ]);
-  if (!isPathInside(realRoot, realTarget)) {
-    throw new Error(`${label} must stay inside configured root`);
-  }
-  return realTarget;
 }
 
 async function assertSafeWriteTarget(root, targetPath) {

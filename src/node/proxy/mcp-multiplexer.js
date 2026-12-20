@@ -30,6 +30,8 @@ import {
   parseTaskStateResult,
 } from './orchestration-development-map.js';
 import { DEFAULT_WORKFLOW_BOARD_ID } from '../../iso/workflow-board.js';
+import { applyTaskSessionToChat } from '../session-id.js';
+import { chatDelegationRefusal } from './chat-delegation-limits.js';
 
 const INTERNAL_TASK_STATE_TIMEOUT_MS = 5_000;
 const TOOL_INDEX_REBUILD_TIMEOUT_MS = 10_000;
@@ -488,6 +490,7 @@ export async function resumeChatTool(proxyManager, args = {}) {
     if (proxyManager.chatWsServer) {
       proxyManager.chatWsServer.taskChatMap.set(taskId, chatId);
     }
+    applyTaskSessionToChat(sg, taskId, chatId);
   }
 
   let taskState = await readInternalTaskState(proxyManager);
@@ -665,17 +668,21 @@ export class MCPMultiplexer {
       // Register IDE workspaces as projects from MCP roots
       let roots = msg.params?.roots || [];
       if (roots.length > 0) {
-        import('../state-graph.js').then(({ getStateGraph }) => {
-          let sg = getStateGraph();
+        Promise.all([
+          import('../state-graph.js'),
+          import('../project-tabs.js'),
+        ]).then(([{ getStateGraph }, { projectTabsFor }]) => {
+          let tabs = projectTabsFor(getStateGraph());
           for (let root of roots) {
             let rootPath = root.uri?.replace(/^file:\/\//, '') || root.uri;
             if (!rootPath) continue;
-            let proj = sg.addProject({ path: rootPath }, 'ide');
-            sg.setProjectOpen(proj.id, true, 'ide');
+            // A reconnecting IDE does not bring back a tab the owner hid.
+            let { id, opened } = tabs.ideConnect(rootPath);
+            if (!opened) continue;
             this.proxyManager.broadcastMonitor({
               jsonrpc: '2.0',
               method: 'patch',
-              params: { path: 'projects.opened', value: proj.id },
+              params: { path: 'projects.opened', value: id },
             });
           }
         }).catch(err => {
@@ -836,7 +843,19 @@ export class MCPMultiplexer {
           let parentMeta = sg.get(`chats/${args.parentChatId}`);
           if (parentMeta) projectId = parentMeta.projectId || null;
         }
-        
+        let limitRefusal = chatDelegationRefusal(sg, {
+          parentChatId: args.parentChatId || null,
+          chatId: null,
+          projectId,
+        });
+        if (limitRefusal) {
+          this.sendToIde({
+            jsonrpc: '2.0',
+            id: msg.id,
+            result: jsonTextResult({ ok: false, error: limitRefusal.message, refusal: limitRefusal }, { isError: true }),
+          });
+          return;
+        }
         let resourceGroup = normalizeResourceGroup(args.resource_group);
         let chat = sg.createChat({
           name: args.name,

@@ -94,12 +94,10 @@ describe('workflow board routes', () => {
 
     try {
       await writeRouteWorkItemSeed(tmpDir, 'project-alpha', 'work-item-route-seed.md', `
-schema: agent-workflow-card/v1
+schema: workflow-markdown/v1
 id: work-item-route-seed
 project_id: project-alpha
 title: Route seed work item
-seed_board: agent-workflow-default
-seed_column: backlog
 `);
 
       for (let key of [
@@ -224,7 +222,6 @@ seed_column: backlog
       assert.deepEqual(board.projection.cards.map(card => card.id), [
         created.card.id,
         'card-route-child',
-        'runtime-task-route-orphan',
       ]);
       assert.deepEqual(
         board.projection.cards.find(card => card.id === created.card.id).childCardIds,
@@ -234,8 +231,7 @@ seed_column: backlog
         board.projection.cards.some(card => card.id === 'work-item-route-seed'),
         false,
       );
-      assert.equal(board.projection.cards.find(card => card.id === 'runtime-task-route-orphan').events.length, 1);
-      assert.equal(board.projection.cards.some(card => card.id === 'runtime-task-route-chat-only'), false);
+      assert.equal(board.projection.cards.some(card => card.kind === 'runtime-task'), false);
 
       let statusBoardRes = makeRes();
       await routes['GET /api/workflow-board'](
@@ -274,7 +270,7 @@ seed_column: backlog
       assert.equal(importingBoardRes.status, 200);
       assert.equal(
         importingBoard.projection.cards.find(card => card.id === 'work-item-route-seed').columnId,
-        'backlog',
+        'ideas',
       );
 
       let columnRes = makeRes();

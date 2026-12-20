@@ -6,6 +6,7 @@ import {
 } from '../../iso/workflow-board.js';
 import { derivePrincipal } from '../server/principal.js';
 import { listBackends } from '../server/backend-lifecycle.js';
+import { TESTING_MODES } from '../workflow-stage-prompt.js';
 
 const WORKFLOW_BOARD_TOOL_NAME = 'workflow_board';
 const WORKFLOW_BOARD_TOOL_SCHEMA = 'workflow-board-tool/v1';
@@ -40,8 +41,17 @@ const ACTIONS = {
   },
   decompose: {
     method: 'decomposeWorkItem',
-    description: 'Split a broad workflow card into first-class child cards without starting them automatically. The origin idea is NOT auto-copied into children: each child\'s `body` and `context` must be self-contained. Carry any binding proof marker (e.g. COMPLETION_PROOF, RELEASE_AUTH_PACKET) or hard constraint from the origin idea explicitly into the specific child that must satisfy it. Children inherit a stamped metadata.rootCardId pointing at the origin idea and dereference it by reading that root card. Re-decomposable: a re-engaged orchestrator (re-woken on a child\'s routed intermediate return) may decompose ANOTHER wave instead of rework/reject/needs_human — each decompose bumps the parent\'s monotonic metadata.decomposeWaveSeq and mints a FRESH per-wave join (the retired prior-wave join is one-shot), so a later wave\'s completion still wakes the owner exactly once. The always-on per-root convergence cap (automation.rootConvergence) bounds total waves/fan-out/runs so the re-decompose loop always converges; once a root breaches the cap, admission is refused and the root is routed to a terminal (needs-decision park, reject fallback), never an unbounded loop.',
+    description: 'Split a broad workflow card into first-class child cards without starting them automatically. The origin idea is NOT auto-copied into children: each child\'s `body` and `context` must be self-contained. Carry any binding proof marker (e.g. COMPLETION_PROOF, RELEASE_AUTH_PACKET) or hard constraint from the origin idea explicitly into the specific child that must satisfy it. Children inherit a stamped metadata.rootCardId pointing at the origin idea and dereference it by reading that root card. Re-decomposable: a re-engaged orchestrator (re-woken on a child\'s routed intermediate return) may decompose ANOTHER wave instead of rework/reject/needs_human — each decompose bumps the parent\'s monotonic metadata.decomposeWaveSeq and mints a FRESH per-wave join (the retired prior-wave join is one-shot), so a later wave\'s completion still wakes the owner exactly once. The always-on per-root convergence cap (automation.rootConvergence) bounds total waves/fan-out/runs so the re-decompose loop always converges; at the cap, keep each card in its stage and send one guarded return to the orchestrator.',
     required: ['cardId', 'childItems'],
+    mutates: true,
+  },
+  request_stage: {
+    method: 'requestWorkflowStage',
+    description: 'Record a stage intent for the current project orchestrator turn. '
+      + 'Applied on successful settlement. '
+      + 'Use action, cardId, runId, stage and plan, with optional testingMode. Omit boardId. '
+      + 'An omitted testingMode preserves the task decision, initially neutral.',
+    required: ['cardId', 'runId', 'stage', 'plan'],
     mutates: true,
   },
   update_item: {
@@ -50,15 +60,45 @@ const ACTIONS = {
     required: ['cardId'],
     mutates: true,
   },
+  commit_review: {
+    method: 'reviewCardCommitForCard',
+    description: 'Run the /commit review of a card worktree. commitReview.paths is the reviewed manifest, and commitReview.message {subject, body} is written from the diff. Stores the approval the publish tail commits; needs an approved independent audit of the current revision.',
+    required: ['cardId', 'commitReview'],
+    mutates: true,
+  },
+  complete_card: {
+    method: 'completeCard',
+    description: 'Finish an audited card with the reason and any recorded commits. Never runs Git.',
+    required: ['cardId', 'reason'],
+    mutates: true,
+  },
+  commit_card: {
+    method: 'commitCardForCard',
+    description: 'Explicitly commit the reviewed manifest of a card worktree on its own branch, using the /commit approval stored by commit_review. Never runs automatically and never merges; the worktree is kept. A card may take several commits, each under a fresh review; retrying an already committed approval returns the recorded commit. After an audit PASS a card with changes waits for the orchestrator: finish it with decision finish (after its commits) or decision no_commit with a reason; the card then closes. The decision is a top-level argument of commit_card, never inside commitReview; a retry without it on a waiting card returns decision_required.',
+    required: ['cardId'],
+    mutates: true,
+  },
+  reconcile_delivered: {
+    method: 'reconcileDeliveredCard',
+    description: 'Close already-delivered work as done without re-running or re-dispatching anything. Human principals only (agents are refused). Requires the latest audit to have PASSED and the card to sit in the publish column or to have been retired by the escalation backstop. Optional commitShas are verified (present in the repo and reachable from the card target branch) and recorded as the release record, and the tracker source row is corrected to Done once. Idempotent; never commits.',
+    required: ['cardId', 'reason'],
+    mutates: true,
+  },
   reply: {
     method: 'replyToCard',
     description: 'Answer a parked workflow card decision or add a human reply that wakes the orchestrator through the return inbox. `resolve` defaults to true when a live needs_decision/needs_human episode exists.',
     required: ['cardId'],
     mutates: true,
   },
+  answer_owner: {
+    method: 'answerOwner',
+    description: 'The orchestrator writes a short answer for the owner of the card task (for example to a question in the Input Context). The tracker row shows it in its notification. Changes neither the card status nor the claim.',
+    required: ['cardId', 'body'],
+    mutates: true,
+  },
   update_board: {
     method: 'updateWorkflowBoard',
-    description: 'Patch board-level automation mode and defaults such as pickup, recovery, stop policy, fallback agents, and global parallel limit. Optional automation.rootConvergence ({depth,fanout,runCount}) overrides the per-root re-decomposition convergence cap; UNLIKE the optional cost budget it is always-on (the DEFAULT_ROOT_MAX_* limits apply even unconfigured) and independent of automation.budget, so a runaway re-decompose loop always converges. The cap is enforced at candidate admission: when any dimension is breached the root is routed to a terminal through the existing path — parked in the needs-decision lane (reject-terminal fallback when no decision lane exists) with a reason naming the breached dimension(s) and rootCardId — never silently stalled or looped. Pass autonomyLevel (1..5 or "manual") to instead cascade that level\'s preset to columns (per-stage autoAdvance/mode + board publishMode) via the autonomy slider; routing to applyAutonomyLevel, which still requires DEFINE/CONTROL.',
+    description: 'Patch board-level automation mode and defaults such as pickup, recovery, stop policy, fallback agents, and global parallel limit. Optional automation.rootConvergence ({depth,fanout,runCount}) overrides the per-root re-decomposition convergence cap; UNLIKE the optional cost budget it is always-on (the DEFAULT_ROOT_MAX_* limits apply even unconfigured) and independent of automation.budget, so a runaway re-decompose loop always converges. At the cap, preserve the root and its children in their stages. Return the reason to the orchestrator and stop automatic retries until the limit permits work. Pass autonomyLevel (1..5 or "manual") to instead cascade that level\'s preset to columns (per-stage autoAdvance/mode + board publishMode) via the autonomy slider; routing to applyAutonomyLevel, which still requires DEFINE/CONTROL.',
     required: [],
     mutates: true,
   },
@@ -167,6 +207,9 @@ const ACTION_ORDER = Object.keys(ACTIONS);
 
 const ACTION_EXAMPLES = {
   help: { action: 'help' },
+  request_stage: {
+    action: 'request_stage', cardId: 'card-id', runId: 'run-id', stage: 'execute', plan: 'Plan',
+  },
   get_board: { action: 'get_board', boardId: DEFAULT_WORKFLOW_BOARD_ID, projectId: 'project-id' },
   create_board: {
     action: 'create_board',
@@ -416,6 +459,9 @@ function createRemoteWorkflowBoardService(backend) {
     getWorkflowBoard: args => get('/api/workflow-board', args),
     createWorkItem: args => post('/api/workflow-board/cards', args),
     updateWorkItem: args => post('/api/workflow-board/cards/update', args),
+    reviewCardCommitForCard: args => post('/api/workflow-board/cards/commit-review', args),
+    commitCardForCard: args => post('/api/workflow-board/cards/commit', args),
+    reconcileDeliveredCard: args => post('/api/workflow-board/cards/reconcile-delivered', args),
     decomposeWorkItem: args => post('/api/workflow-board/decompose', args, true),
     updateWorkflowBoard: args => post('/api/workflow-board/automation', args, true),
     controlWorkflowBoard: args => post('/api/workflow-board/automation', args, true),
@@ -466,10 +512,18 @@ export const WORKFLOW_BOARD_TOOLS = [
         view: { type: 'string', enum: ['status', 'queue'], description: 'Projection view for get_board/queue. Use status for compact monitoring, queue for scheduler depth.' },
         includeResolved: { type: 'boolean', description: 'Include resolved recovery records for recovery.' },
         cardId: { type: 'string', description: 'Workflow card/work-item ID.' },
+        runId: { type: 'string', description: 'Current orchestrator run for request_stage.' },
+        stage: { type: 'string', enum: ['execute', 'audit'], description: 'Requested stage.' },
+        plan: { type: 'string', description: 'Complete stage plan, at most 8000 characters.' },
+        testingMode: {
+          type: 'string', enum: [...TESTING_MODES],
+          description: 'Optional request_stage testing decision. Omit to preserve the task decision.',
+        },
         parentCardId: { type: 'string', description: 'Parent workflow card ID for child cards.' },
         title: { type: 'string', description: 'Work-item title for create_item.' },
-        body: { type: 'string', description: 'Optional work-item body for create_item, or reply text for action=reply.' },
+        body: { type: 'string', description: 'Optional work-item body for create_item, reply text for action=reply, or the owner answer for action=answer_owner.' },
         optionId: { type: 'string', description: 'Optional selected decision option for action=reply.' },
+        replyId: { type: 'string', description: 'Stable delivery ID for retrying the same reply.' },
         resolve: { type: 'boolean', description: 'For action=reply, clear the live decision/escalation episode. Defaults to true when one is live.' },
         childItems: {
           type: 'array',
@@ -522,7 +576,18 @@ export const WORKFLOW_BOARD_TOOLS = [
         },
         metadata: { type: 'object', description: 'Optional work-item metadata for create_item.' },
         subscription: { type: 'object', description: 'Optional orchestrator return subscription (e.g. a join over members) for create_item or orchestrate. Persisted on the card so the join materializes on first orchestration, including by auto-pickup. Pass subscription.wave (>=1) to tag the join for a specific re-decomposition wave: each re-decompose mints a FRESH join keyed on the parent\'s current wave, so a later wave\'s completion still wakes the owner exactly once; absent leaves the single-wave path unchanged.' },
-        patch: { type: 'object', description: 'Fields to patch for update_item.' },
+        patch: { type: 'object', description: 'Fields to patch for update_item. metadata.modelChoice.execute selects an allowed resource group route with {provider, model, reasoningEffort, reason}. metadata.roleChoice records the orchestrator role choice of the stages: {execute: {agent, reason}, audit: {agent, reason}}, each stage merged on its own; an agent outside the stage is refused. skillSelections sets the skills the runs of each stage receive: an object keyed by stage column id, each value a list of "name: reason" items from the run context catalog; an empty list clears that stage.' },
+        commitReview: { type: 'object', description: 'Reviewed /commit record for commit_review: paths (manifest), message {subject, body}.' },
+        decision: {
+          type: 'string',
+          enum: [
+            'finish',
+            'no_commit',
+          ],
+          description: 'commit_card only, top-level (not inside commitReview), after the audit PASSED and the card waits for the commit decision: finish ends the decision after its commits (at least one), no_commit ends it without a commit and needs a reason. Omit to commit the reviewed manifest.',
+        },
+        reason: { type: 'string', description: 'Required for complete_card and a commit_card no_commit decision. Optional for finish.' },
+        commitShas: { type: 'array', items: { type: 'string' }, description: 'Optional commit SHAs for reconcile_delivered; each is verified against the repo and the card target branch and recorded as the release record.' },
         checks: { type: 'object', description: 'Optional gate checks for update_item.' },
         fromColumnId: { type: 'string', description: 'Expected current column for transition.' },
         toColumnId: { type: 'string', description: 'Destination column for transition; validated board-aware by the service (assertBoardColumn / known_column), so custom-board columns are accepted.' },
@@ -629,6 +694,22 @@ function helpPayload() {
   };
 }
 
+/**
+ * Arguments of a commit_card call the service would drop silently: the decision placed inside commitReview and any
+ * top-level name the tool does not declare.
+ * @param {object} args
+ * @returns {string[]}
+ */
+function commitCardRejectedArguments(args = {}) {
+  let declared = new Set(Object.keys(WORKFLOW_BOARD_TOOLS[0].inputSchema.properties));
+  let rejected = [];
+  if (args.commitReview?.decision !== undefined) rejected.push('commitReview.decision');
+  for (let key of Object.keys(args)) {
+    if (!declared.has(key) && args[key] !== undefined) rejected.push(key);
+  }
+  return rejected;
+}
+
 function validateActionArgs(action, args = {}) {
   let config = ACTIONS[action];
   if (!config) {
@@ -651,6 +732,63 @@ function validateActionArgs(action, args = {}) {
         action,
         required: config.required,
         example: ACTION_EXAMPLES[action] || { action, boardId: DEFAULT_WORKFLOW_BOARD_ID },
+      },
+    };
+  }
+
+  if (action === 'request_stage') {
+    let allowed = new Set(['action', 'cardId', 'runId', 'stage', 'plan', 'testingMode']);
+    let rejected = Object.keys(args).filter(key => !allowed.has(key));
+    if (rejected.length || !['execute', 'audit'].includes(args.stage)
+      || (args.testingMode !== undefined && !TESTING_MODES.includes(args.testingMode))) {
+      return { ok: false, message: 'request_stage accepts cardId, runId, stage, plan and optional testingMode.' };
+    }
+  }
+  if (action === 'complete_card') {
+    let allowed = new Set(['action', 'boardId', 'cardId', 'reason']);
+    let rejected = Object.keys(args).filter(key => !allowed.has(key) && args[key] !== undefined);
+    if (rejected.length) {
+      return { ok: false, message: 'Unexpected completion arguments: ' + rejected.join(', ') };
+    }
+  }
+  if (action === 'commit_card') {
+    let rejected = commitCardRejectedArguments(args);
+    if (rejected.length > 0) {
+      return {
+        ok: false,
+        message: `commit_card does not accept ${rejected.join(', ')}. Pass the commit decision as the top-level decision argument (finish or no_commit) and its reason as the top-level reason argument.`,
+        details: {
+          action,
+          rejected,
+          example: {
+            action,
+            cardId: 'card-id',
+            decision: 'finish',
+          },
+        },
+      };
+    }
+  }
+
+  if (action === 'update_item' && args.metadata !== undefined) {
+    return {
+      ok: false,
+      message: 'update_item takes card fields under patch. Put the role choice at patch.metadata.roleChoice, not at the top level.',
+      details: {
+        action,
+        required: config.required,
+        example: {
+          action,
+          boardId: DEFAULT_WORKFLOW_BOARD_ID,
+          cardId: 'card-id',
+          patch: {
+            metadata: {
+              roleChoice: {
+                execute: { agent: 'backend-engineer', reason: 'server-side change' },
+              },
+            },
+          },
+        },
       },
     };
   }
@@ -712,6 +850,11 @@ function serviceArgsForAction(action, args = {}) {
     limit: args.limit,
   });
 
+  if (action === 'request_stage') {
+    return cleanUndefined({
+      cardId: args.cardId, runId: args.runId, stage: args.stage, plan: args.plan, testingMode: args.testingMode,
+    });
+  }
   if (action === 'list_boards') {
     return cleanUndefined({
       projectId: args.projectId,
@@ -772,6 +915,16 @@ function serviceArgsForAction(action, args = {}) {
       checks: args.checks,
     });
   }
+  if (action === 'commit_review') {
+    return cleanUndefined({ ...common, commitReview: args.commitReview });
+  }
+  if (action === 'complete_card') return cleanUndefined({ ...common, reason: args.reason });
+  if (action === 'commit_card') {
+    return cleanUndefined({ ...common, decision: args.decision, reason: args.reason });
+  }
+  if (action === 'reconcile_delivered') {
+    return cleanUndefined({ ...common, commitShas: args.commitShas });
+  }
   if (action === 'reply') {
     return cleanUndefined({
       ...common,
@@ -779,6 +932,9 @@ function serviceArgsForAction(action, args = {}) {
       optionId: args.optionId,
       resolve: args.resolve,
     });
+  }
+  if (action === 'answer_owner') {
+    return cleanUndefined({ ...common, body: args.body });
   }
   if (action === 'decompose') {
     return cleanUndefined({
@@ -993,7 +1149,7 @@ function nextForAction(action, args = {}, result = {}) {
       call: statusRefreshCall(),
     };
   }
-  if (action === 'orchestrate' || action === 'control' || action === 'control_board' || action === 'update_item' || action === 'reply' || action === 'update_board' || action === 'update_column' || action === 'delete_item' || action === 'link_dependency' || action === 'unlink_dependency') {
+  if (action === 'orchestrate' || action === 'control' || action === 'control_board' || action === 'update_item' || action === 'reply' || action === 'answer_owner' || action === 'update_board' || action === 'update_column' || action === 'delete_item' || action === 'link_dependency' || action === 'unlink_dependency') {
     return {
       recommendedAction: 'get_board',
       reason: 'Refresh board state after runtime or card mutation.',
@@ -1089,6 +1245,14 @@ function getWorkflowServiceMethod(service, action, args = {}) {
   return service[methodName].bind(service);
 }
 
+/**
+ * @param {Record<string, any>|null} proxyManager
+ * @param {string} toolName
+ * @param {Record<string, any>} [args]
+ * @param {string} [source]
+ * @param {Record<string, any>} [options]
+ * @returns {Promise<ReturnType<typeof textResult>>}
+ */
 export async function handleWorkflowBoardTool(
   proxyManager,
   toolName,
@@ -1114,7 +1278,7 @@ export async function handleWorkflowBoardTool(
   // write. Read-only actions may still use the live backend for a cross-process board read (no
   // mutation, so no privilege to launder). The local-UI loopback-human path on the route is
   // untouched: a real local browser with no forwarded principal stays human.
-  let resolveOptions = ACTIONS[action]?.mutates
+  let resolveOptions = ACTIONS[action]?.mutates || (action === 'get_board' && args.cardId)
     ? { ...options, disableLiveWorkflowBackend: true }
     : options;
 

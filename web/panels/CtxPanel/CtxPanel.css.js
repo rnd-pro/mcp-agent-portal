@@ -22,19 +22,8 @@ export default `
     border-bottom: 1px solid var(--sn-sys-outline);
     padding: 8px;
   }
-  .pg-outline-title {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    font-size: 11px;
-    font-weight: 600;
-    color: var(--sn-sys-on-surface-dim);
-    padding: 4px 4px 6px;
-    text-transform: uppercase;
-    letter-spacing: 0.5px;
-  }
-  .pg-outline-title-icon {
-    font-size: 14px;
+  .pg-outline-section > sn-section-header {
+    padding: var(--sn-space-1) var(--sn-space-1) var(--sn-space-2);
   }
   .pg-outline-item {
     --sn-icon-font: 'Material Symbols Outlined';
@@ -72,6 +61,4 @@ export default `
     font-size: 11px;
     color: var(--sn-sys-on-surface-dim);
   }
-  .pg-pulse { animation: pulse 1.5s ease infinite; }
-  @keyframes pulse { 0%,100%{opacity:1} 50%{opacity:0.4} }
 `;

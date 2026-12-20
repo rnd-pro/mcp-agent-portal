@@ -1,36 +1,43 @@
 import { Symbiote } from '@symbiotejs/symbiote';
 import 'symbiote-ui/display/code-block';
+import 'symbiote-ui/ui/display';
+import 'symbiote-ui/ui/layout';
 import { openChat } from '../../common/open-chat.js';
 import { tPortal } from '../../common/localization.js';
 import { agentCatalogSnapshot } from '../../services/agent-catalog.js';
 import template from './WorkflowCardInspector.tpl.js';
 import css from './WorkflowCardInspector.css.js';
+import factsCss from './WorkflowCardInspector.facts.css.js';
 import {
   getWorkflowBoardSelection,
+  requestWorkflowCardSelection,
   selectionEvents,
+  selectionScope,
+  workspaceIdOf,
 } from './workflow-board-selection.js';
 import {
   latestRun,
   agentName,
   formatDuration,
   formatTokens,
-  relativeTime,
   effectiveStatus,
   isCardActive,
   formatStatusLabel,
 } from './workflow-card-telemetry.js';
-import { statusChipKind } from './workflow-card-presentation.js';
-import {
-  createInspectorHistoryModel,
-  createInspectorRunsModel,
-} from './workflow-card-inspector-model.js';
+import { statusChipKind, workflowCardDisplayTitle } from './workflow-card-presentation.js';
+import { createInspectorHistoryModel, createInspectorRunsModel } from './workflow-card-inspector-model.js';
+import { renderInspectorAudit } from './workflow-card-inspector-audit.js';
+import { formatColumnId, renderInspectorHistory, renderInspectorRuns } from './workflow-card-inspector-lists.js';
 import { createInspectorDecisionModel } from './workflow-card-inspector-decision.js';
+import {
+  createInspectorExecutionModel,
+  renderInspectorExecution,
+} from './workflow-card-inspector-execution.js';
+import { createInspectorControls } from './workflow-card-inspector-controls.js';
 import { replyToCard, fetchWorkflowCardDetail } from '../../services/workflow-board.js';
-import { checkPassed } from '../../../src/iso/workflow-board.js';
-
-const AUDIT_COLUMN_ID = 'quality-audit';
-// The escalation kinds the auditor uses to bounce a card back to the orchestrator.
-const AUDIT_ESCALATION_KINDS = new Set(['insufficient_permission', 'insufficient_context', 'needs_decision', 'rework']);
+import { openResourcePolicy } from '../../common/open-resource-policy.js';
+import { createLatest, loadInto } from '../../common/request-scope.js';
+import './CardReview.js';
 
 // A terminal card's resolution status (cancelled / rejected / discarded) → a short localized badge
 // label; unknown statuses fall back to the prettified token.
@@ -42,40 +49,10 @@ function resolutionLabel(status) {
     : formatColumnId(status);
 }
 
-// Read a check value off the raw projection card. The web normalizer flattens `card.checks` into a
-// display array, but keeps the original object form on `card.raw.checks`, which is what the gate
-// semantics reason about (a bare 'passed'/'failed' string or a `{status, signedBy, reason}` record).
-function rawCheck(card, key) {
-  let checks = card?.raw?.checks;
-  if (!checks || typeof checks !== 'object') return undefined;
-  return checks[key];
-}
-
-// A reject is an explicit failed audit status (string or `{status:'failed'}`). `checkPassed` already
-// covers the pass side (and waivers); anything not pass and not an explicit fail is treated as pending.
-function checkRejected(value) {
-  if (value === false) return true;
-  if (value === null || value === undefined || value === true) return false;
-  if (typeof value === 'object') return checkRejected(value.status);
-  return ['failed', 'fail', 'rejected', 'reject'].includes(String(value).trim().toLowerCase());
-}
-
-function escalationState(card) {
-  let state = card?.metadata?.escalation ?? card?.raw?.metadata?.escalation;
-  return state && typeof state === 'object' ? state : null;
-}
-
 // The card's resolution record, set when it reached a terminal via cancel / reject / debris reap.
 function resolutionState(card) {
   let res = card?.metadata?.resolution ?? card?.raw?.metadata?.resolution;
   return res && typeof res === 'object' ? res : null;
-}
-
-// Does this card's escalation belong to the audit kickback flow (auditor rejected → re-orchestrate)?
-function hasAuditEscalation(card) {
-  let state = escalationState(card);
-  let kind = state?.kind || state?.lastEscalation?.kind;
-  return Boolean(kind && AUDIT_ESCALATION_KINDS.has(String(kind)));
 }
 
 function text(value, fallback = '') {
@@ -83,34 +60,26 @@ function text(value, fallback = '') {
   return out || fallback;
 }
 
+// An idle card has no live status: its lane says where it is (Done, Backlog, Needs Decision).
+function laneTitle(card, board) {
+  let columnId = text(card?.columnId || card?.raw?.columnId);
+  let column = Array.isArray(board?.columns) ? board.columns.find(item => item.id === columnId) : null;
+  return text(column?.title) || formatColumnId(columnId);
+}
+
+function detailFreshness(card) {
+  let run = card?.run ?? card?.runs?.[0] ?? null;
+  return [
+    card?.version,
+    run?.id,
+    run?.status,
+    run?.updatedAt,
+  ].join(':');
+}
+
 // The inspector shares the board's separated status taxonomy (workflow-card-presentation.js):
 // 'state' execution, 'status' positive outcome, 'error' / 'warning' problems, '' quiet.
 const statusKind = statusChipKind;
-
-function formatColumnId(id) {
-  let t = text(id);
-  if (!t) return '';
-  return t.replace(/[-_]+/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
-}
-
-// Describe a card event for the history list. A transition becomes "From → To"; everything else
-// falls back to its label/type so the row is never just a bare status like "accepted".
-function eventLabel(event = {}) {
-  let to = formatColumnId(event.toColumnId);
-  let from = formatColumnId(event.fromColumnId);
-  if (to && from && to !== from) return `${from} → ${to}`;
-  // Self-loop (e.g. an audit re-orchestrated within quality-audit): "X → X" is noise, so show the
-  // column plus what happened instead.
-  if (to) {
-    let kind = text(event.eventType);
-    return kind ? `${to} · ${kind}` : to;
-  }
-  return text(event.label || event.eventType, '—');
-}
-
-function eventTitle(event = {}) {
-  return [event.status, event.actor, event.note].map((p) => text(p)).filter(Boolean).join(' · ');
-}
 
 const HELD_FLAGS = new Set(['needs_audit', 'blocked', 'needs_resume', 'stale', 'recovering', 'lost']);
 
@@ -127,34 +96,46 @@ function heldReason(card = {}) {
 }
 
 export class WorkflowCardInspector extends Symbiote {
+  _detailRequests = createLatest();
+  _detailCache = new Map();
+  // The last detail request of each card and the card freshness it was made for; a failure is kept until
+  // the card moves on or Retry.
+  _detailFreshness = new Map();
+  _detailErrors = new Map();
+  _detailPendingId = '';
+  _replyPending = new Set();
+
   initCallback() {
     this.ref.lblStatus.textContent = tPortal('inspector.status');
     this.ref.lblDuration.textContent = tPortal('inspector.duration');
     this.ref.lblTokens.textContent = tPortal('inspector.tokens');
-    this.ref.lblAudit.textContent = tPortal('inspector.audit');
-    this.ref.lblRuns.textContent = tPortal('inspector.runs');
-    this.ref.lblHistory.textContent = tPortal('inspector.history');
-    this.ref.lblBody.textContent = tPortal('inspector.details');
+    this.ref.lblStatus.title = tPortal('inspector.statusTitle');
+    this.ref.lblTokens.title = tPortal('inspector.tokensTitle');
+    this._controls = createInspectorControls(this.ref.controlsHost);
     this.ref.empty.textContent = tPortal('inspector.empty');
     this.ref.chatBtn.textContent = tPortal('inspector.openChat');
-    this.ref.lblDecision.textContent = tPortal('inspector.decision');
     this.ref.decisionSendBtn.textContent = tPortal('inspector.decisionSend');
     this.ref.decisionText.placeholder = tPortal('inspector.decisionPlaceholder');
 
+    this.ref.detailRegion.setAttribute('retry-text', tPortal('text.retry'));
+    this.ref.detailRegion.addEventListener('async-state-retry', () => this.#retryCardDetail());
     this.ref.chatBtn.addEventListener('click', () => this.#openChat());
     this.ref.decisionSendBtn.addEventListener('click', () => this.#submitReply());
 
-    this._selectionHandler = (event) => this.renderSelection(event.detail);
+    this._selectionHandler = (event) => {
+      if (event.detail.scope === selectionScope(this)) this.renderSelection(event.detail.selection);
+    };
     selectionEvents.addEventListener('workflow-board-selection-change', this._selectionHandler);
-    this.renderSelection(getWorkflowBoardSelection());
+    this.renderSelection(getWorkflowBoardSelection(selectionScope(this)));
   }
 
-  disconnectedCallback() {
-    super.disconnectedCallback?.();
+  // A layout move disconnects and reconnects the panel without a new initCallback, so teardown waits for destroy.
+  destroyCallback() {
     if (this._selectionHandler) {
       selectionEvents.removeEventListener('workflow-board-selection-change', this._selectionHandler);
       this._selectionHandler = null;
     }
+    this._detailRequests.dispose();
   }
 
   #openChat() {
@@ -179,7 +160,8 @@ export class WorkflowCardInspector extends Symbiote {
       this._detailBoardVersion = boardVersion;
       this.clearDetailCache();
     }
-    let card = this.#hydrate(selection?.card || null);
+    this._faceCard = selection?.card || null;
+    let card = this.#hydrate(this._faceCard);
     if (!card) {
       this._chatId = null;
       this._decisionCard = null;
@@ -187,7 +169,7 @@ export class WorkflowCardInspector extends Symbiote {
       this._renderedCardId = '';
       this._selectedBoard = null;
       this._sig = null;
-      this.ref.title.textContent = tPortal('text.cardInspector');
+      this.ref.header.setAttribute('heading', tPortal('text.cardInspector'));
       this.ref.statusBadge.hidden = true;
       this.ref.resolutionBadge.hidden = true;
       this.ref.decisionSection.hidden = true;
@@ -202,13 +184,15 @@ export class WorkflowCardInspector extends Symbiote {
     this._renderedCardId = card.id;
     if (!sameCard || !this._sig) this._sig = {};
     // Kick off (or reuse) the lazy full-detail fetch for this card; when it lands it re-renders.
-    this.#ensureCardDetail(card, board);
+    this.#ensureCardDetail(card, board, sameCard);
 
     this.ref.empty.hidden = true;
     this.ref.content.hidden = false;
 
     let run = latestRun(card);
-    this.ref.title.textContent = text(card.title, tPortal('text.cardInspector'));
+    this.ref.header.setAttribute(
+      'heading', workflowCardDisplayTitle(card, tPortal('text.cardInspector')),
+    );
 
     let status = effectiveStatus(card);
     let active = isCardActive(card);
@@ -239,13 +223,16 @@ export class WorkflowCardInspector extends Symbiote {
     this._chatId = text(card.entityRefs?.chatId) || null;
     this.ref.chatBtn.hidden = !this._chatId;
 
-    this.ref.mStatus.textContent = formatStatusLabel(status) || '—';
+    this.ref.mStatus.textContent = formatStatusLabel(status) || laneTitle(card, board) || '—';
     this.ref.mStatus.dataset.kind = statusKind(status);
     this.ref.mDuration.textContent = formatDuration(run) || '—';
     this.ref.mTokens.textContent = formatTokens(run?.tokens) || '—';
 
     this.#renderResolution(card);
-    this.#renderAudit(card, board);
+    this.#renderExecution(card, board, sameCard);
+    this.ref.reviewSection.hidden = !this.ref.review.setCard(card);
+    this._controls.show(card);
+    renderInspectorAudit(this.ref, card, board);
     this.#renderDecision(card, sameCard);
     this.#renderRuns(card, sameCard);
     this.#renderHistory(card, sameCard);
@@ -273,128 +260,96 @@ export class WorkflowCardInspector extends Symbiote {
         ? detail.runs : card.runs,
       events: (Array.isArray(detail.events) && detail.events.length >= (card.events?.length ?? 0))
         ? detail.events : card.events,
+      workReviewFacts: detail.workReviewFacts ?? card.workReviewFacts,
       body: text(card.body) || text(detail.body),
       metadata: { ...(detail.metadata || {}), ...(card.metadata || {}) },
       raw: { ...(detail.raw || {}), ...(card.raw || {}) },
     };
   }
 
-  // Fetch the full card detail once per id (session cache) and re-render on arrival if the card is
-  // still selected. A fetch already in flight or a cached detail short-circuits.
-  #ensureCardDetail(card, board) {
-    if (!this._detailCache) this._detailCache = new Map();
-    if (!this._detailPending) this._detailPending = new Set();
+  // Fetch the full card detail once per card freshness (session cache) and re-render on arrival if the
+  // card is still selected. The runs and history region shows the load, a failure with Retry, or the lists.
+  // A detail is also refetched when the face card moved on since it was fetched: the board version
+  // of the face projection does not advance for a run-only change (a run paused or suspended).
+  #ensureCardDetail(card, board, sameCard = false) {
     let cardId = text(card?.id);
-    if (!cardId || this._detailCache.has(cardId) || this._detailPending.has(cardId)) return;
-    this._detailPending.add(cardId);
-    fetchWorkflowCardDetail({
+    if (!cardId) return;
+    let freshness = detailFreshness(card);
+    let scope = this.#detailScope(cardId, board);
+    if (this._detailFreshness.get(cardId)?.freshness === freshness) {
+      if (sameCard) return;
+      // Another card's pending detail is dropped, so its answer cannot settle this card's region.
+      if (this._detailPendingId && this._detailPendingId !== cardId) {
+        this._detailRequests.begin(scope);
+      }
+      if (this._detailPendingId !== cardId) this.#showSettledDetail(cardId);
+      return;
+    }
+    let attempt = { freshness };
+    this._detailFreshness.set(cardId, attempt);
+    this._detailErrors.delete(cardId);
+    this._detailPendingId = cardId;
+    let region = this.ref.detailRegion;
+    region.setAttribute('failed-text', tPortal(this._detailCache.has(cardId) ? 'inspector.detailRefreshFailed' : 'inspector.detailFailed'));
+    loadInto(region, this._detailRequests, scope, ({ signal }) => fetchWorkflowCardDetail({
       cardId,
       boardId: board?.boardId || board?.id,
       projectId: board?.projectId,
-    })
-      .then((detail) => {
-        this._detailPending.delete(cardId);
-        if (!detail) return;
-        this._detailCache.set(cardId, detail);
-        // Only re-render if this card is still the one on screen; a stale fetch never clobbers a newer
-        // selection.
+    }, { signal }), {
+      apply: (detail) => {
+        this._detailPendingId = '';
+        if (detail) this._detailCache.set(cardId, detail);
+        // Only the card on screen re-renders; a stale fetch never clobbers a newer selection.
         if (this._renderedCardId === cardId) {
           this.renderSelection({ card, board: this._selectedBoard || board });
         }
-      })
-      .catch(() => {
-        this._detailPending.delete(cardId);
-      });
+      },
+    }).then((result) => {
+      if (result.status === 'failed') {
+        this._detailErrors.set(cardId, result.error instanceof Error ? result.error.message : String(result.error));
+      }
+      if (result.status === 'stale' && this._detailFreshness.get(cardId) === attempt) {
+        this._detailFreshness.delete(cardId);
+      }
+      if (result.status !== 'stale' && this._detailPendingId === cardId) this._detailPendingId = '';
+    });
+  }
+
+  #detailScope(cardId, board) {
+    return {
+      project: text(board?.projectId, 'global'),
+      tab: workspaceIdOf(this) || 'standalone',
+      panel: 'card-inspector',
+      operation: `detail:${cardId}`,
+    };
+  }
+
+  // A card shown again gets the region state of its last detail load: the lists, or its failure.
+  #showSettledDetail(cardId) {
+    let region = this.ref.detailRegion;
+    let error = this._detailErrors.get(cardId);
+    region.removeAttribute('status-text');
+    if (error) {
+      region.setAttribute('failed-text', tPortal('inspector.detailFailed'));
+      region.setAttribute('error-text', error);
+    } else {
+      region.removeAttribute('error-text');
+    }
+    region.setAttribute('state', error ? 'failed' : 'ready');
+  }
+
+  #retryCardDetail() {
+    let cardId = text(this._faceCard?.id);
+    if (!cardId) return;
+    this._detailFreshness.delete(cardId);
+    this.#ensureCardDetail(this._faceCard, this._selectedBoard);
   }
 
   // Drop the per-session detail cache — the board reloaded, so cached full cards may be stale.
   clearDetailCache() {
-    this._detailCache?.clear();
-    this._detailPending?.clear();
-  }
-
-  // Surface the quality-audit outcome: the verdict (pass / reject / pending), the auditor and any
-  // signed reason, an orchestrator-kickback line when the auditor bounced the card, and a "next" hint
-  // derived from the board mode. Shown whenever the card carries an audit verdict, is parked in the
-  // audit column, or has an audit-related escalation; hidden otherwise.
-  #renderAudit(card, board) {
-    let audit = rawCheck(card, 'audit');
-    let waiver = rawCheck(card, 'auditWaiver');
-    let passed = checkPassed(audit) || checkPassed(waiver);
-    let inAuditColumn = (card.columnId || card.raw?.columnId) === AUDIT_COLUMN_ID;
-    let escalated = hasAuditEscalation(card);
-    // An audit-related escalation means the auditor bounced the card back to the orchestrator — that
-    // reads as a rejection in the badge, matching the card's ✗ rework chip, even when the audit check
-    // object itself is still empty (the proof-contract held it before any pass verdict was signed).
-    let rejected = !passed && (checkRejected(audit) || escalated);
-
-    let relevant = passed || rejected || inAuditColumn || escalated;
-    if (!relevant) {
-      this.ref.auditSection.hidden = true;
-      return;
-    }
-    this.ref.auditSection.hidden = false;
-
-    let badge = this.ref.auditBadge;
-    if (passed) {
-      badge.textContent = tPortal('inspector.auditPassed');
-      badge.dataset.kind = 'status';
-    } else if (rejected) {
-      badge.textContent = tPortal('inspector.auditRejected');
-      badge.dataset.kind = 'error';
-    } else {
-      badge.textContent = tPortal('inspector.auditPending');
-      badge.dataset.kind = 'warning';
-    }
-
-    // Auditor: prefer the recorded signer, fall back to the latest run's agent.
-    let signedBy = audit && typeof audit === 'object' ? text(audit.signedBy) : '';
-    let auditor = signedBy || agentName(card, latestRun(card));
-    if (auditor) {
-      this.ref.auditBy.textContent = tPortal('inspector.auditBy', { agent: auditor });
-      this.ref.auditBy.hidden = false;
-    } else {
-      this.ref.auditBy.hidden = true;
-    }
-
-    let reason = audit && typeof audit === 'object' ? text(audit.reason) : '';
-    if (reason) {
-      this.ref.auditReason.textContent = reason;
-      this.ref.auditReason.hidden = false;
-    } else {
-      this.ref.auditReason.hidden = true;
-    }
-
-    let escalation = escalationState(card);
-    if ((rejected || escalated) && escalation) {
-      let kind = text(escalation.kind || escalation.lastEscalation?.kind, '—');
-      let attempt = Number(escalation.attemptCount);
-      this.ref.auditReturned.textContent = tPortal('inspector.auditReturned', {
-        kind,
-        attempt: Number.isFinite(attempt) && attempt > 0 ? attempt : 1,
-      });
-      this.ref.auditReturned.hidden = false;
-      let detail = text(escalation.detail || escalation.lastEscalation?.detail);
-      let suggestion = text(escalation.lastEscalation?.suggestedResolution);
-      let detailText = [detail, suggestion].filter(Boolean).join(' — ');
-      if (detailText) {
-        this.ref.auditDetail.textContent = detailText;
-        this.ref.auditDetail.hidden = false;
-      } else {
-        this.ref.auditDetail.hidden = true;
-      }
-    } else {
-      this.ref.auditReturned.hidden = true;
-      this.ref.auditDetail.hidden = true;
-    }
-
-    let nextHint = this.#auditNextHint({ passed, rejected, mode: text(board?.mode).toLowerCase() });
-    if (nextHint) {
-      this.ref.auditNext.textContent = nextHint;
-      this.ref.auditNext.hidden = false;
-    } else {
-      this.ref.auditNext.hidden = true;
-    }
+    this._detailCache.clear();
+    this._detailFreshness.clear();
+    this._detailErrors.clear();
   }
 
   // The terminal resolution badge (Rejected / Cancelled / Discarded) for a card that reached a terminal
@@ -446,8 +401,10 @@ export class WorkflowCardInspector extends Symbiote {
       btn.addEventListener('click', () => this.#submitReply({ optionId: id }));
       host.append(btn);
     }
-    this.#setDecisionStatus('', '');
-    this.#decisionDisabled(false);
+    // A reply still on its way keeps this card's answer controls busy, also after another card was shown.
+    let pending = this._replyPending.has(card.id);
+    this.#setDecisionStatus(pending ? tPortal('inspector.decisionSubmitting') : '', pending ? 'warning' : '');
+    this.#decisionDisabled(pending);
   }
 
   #decisionDisabled(disabled) {
@@ -465,6 +422,9 @@ export class WorkflowCardInspector extends Symbiote {
 
   // Submit the human's answer to the orchestrator: a chosen optionId and/or free-text reply. The reply
   // becomes a routed return in the orchestrator's inbox; the orchestrator owns the routing decision.
+  /**
+   * @param {{ optionId?: string }} [reply]
+   */
   async #submitReply({ optionId } = {}) {
     let card = this._decisionCard;
     let board = this._decisionBoard;
@@ -473,128 +433,60 @@ export class WorkflowCardInspector extends Symbiote {
     if (!boardId || !cardId) return;
     let body = text(this.ref.decisionText?.value);
     if (!optionId && !body) return; // nothing to send
+    if (this._replyPending.has(cardId)) return;
+    this._replyPending.add(cardId);
     this.#decisionDisabled(true);
     this.#setDecisionStatus(tPortal('inspector.decisionSubmitting'), 'warning');
     try {
       await replyToCard({ boardId, cardId, optionId, body, actor: 'human' });
+      this._replyPending.delete(cardId);
+      // The answer of a card no longer on screen never writes into the card shown now.
+      if (this._renderedCardId !== cardId) return;
       this.#setDecisionStatus(tPortal('inspector.decisionDone'), 'status');
       if (this.ref.decisionText) this.ref.decisionText.value = '';
     } catch (error) {
+      this._replyPending.delete(cardId);
+      if (this._renderedCardId !== cardId) return;
       this.#setDecisionStatus(error?.message || String(error), 'error');
       this.#decisionDisabled(false);
     }
   }
 
-  // The post-audit step, by board mode: a pass waits for an independent publish sign-off in `armed`
-  // but auto-advances toward commit in `autonomous`; a reject is routed back for re-orchestration.
-  #auditNextHint({ passed, rejected, mode }) {
-    if (passed) {
-      return mode === 'autonomous'
-        ? tPortal('inspector.auditNextAutoCommit')
-        : tPortal('inspector.auditNextAwaitPublish');
-    }
-    if (rejected) return tPortal('inspector.auditNextReorchestrate');
-    return '';
+  #renderExecution(card, board, sameCard = false) {
+    let rows = createInspectorExecutionModel(card, board);
+    let signature = JSON.stringify(rows);
+    if (sameCard && this._sig?.execution === signature) return;
+    if (this._sig) this._sig.execution = signature;
+    this.ref.executionSection.hidden = rows.length === 0;
+    renderInspectorExecution(this.ref.executionFacts, rows, {
+      chat: openChat,
+      card: cardId => requestWorkflowCardSelection(cardId, selectionScope(this)),
+      policy: openResourcePolicy,
+    });
   }
 
   #renderRuns(card, sameCard = false) {
     let model = createInspectorRunsModel(card);
     if (sameCard && this._sig?.runs === model.signature) return;
     if (this._sig) this._sig.runs = model.signature;
-
-    let list = this.ref.runsList;
-    list.replaceChildren();
     // Only worth a list when the card went through more than one pass; a single run is already
     // summarized by the metrics row above.
-    if (model.totalCount < 2 || model.runs.length < 2) {
-      this.ref.runsSection.hidden = true;
-      return;
-    }
-    this.ref.runsSection.hidden = false;
-
-    for (let run of model.runs) {
-      let item = document.createElement('li');
-      item.className = 'wci-run-item';
-      let kind = statusKind(run.status);
-      if (kind) item.dataset.kind = kind;
-
-      let dot = document.createElement('span');
-      dot.className = 'wci-run-dot';
-      dot.setAttribute('aria-hidden', 'true');
-
-      let agent = document.createElement('span');
-      agent.className = 'wci-run-agent';
-      agent.textContent = text(run.leaseOwner, tPortal('inspector.unassigned'));
-
-      let meta = document.createElement('span');
-      meta.className = 'wci-run-meta';
-      let tokens = formatTokens(run.tokens);
-      meta.textContent = [text(run.status), formatDuration(run), tokens ? tPortal('workflow.card.tokens', { tokens }) : '']
-        .filter(Boolean)
-        .join(' · ');
-
-      item.append(dot, agent, meta);
-
-      let chatId = text(run.chatId) || text(card.entityRefs?.chatId);
-      if (chatId) {
-        let chatBtn = document.createElement('button');
-        chatBtn.type = 'button';
-        chatBtn.className = 'wci-run-chat';
-        chatBtn.textContent = '↗';
-        chatBtn.title = tPortal('inspector.openChat');
-        chatBtn.setAttribute('aria-label', tPortal('inspector.openChat'));
-        chatBtn.addEventListener('click', () => openChat(chatId));
-        item.append(chatBtn);
-      }
-      list.append(item);
-    }
+    let listed = model.totalCount >= 2 && model.runs.length >= 2;
+    this.ref.runsSection.hidden = !listed;
+    renderInspectorRuns(this.ref.runsList, card, listed ? model.runs : [], openChat);
   }
 
   #renderHistory(card, sameCard = false) {
     let model = createInspectorHistoryModel(card);
     if (sameCard && this._sig?.history === model.signature) return;
     if (this._sig) this._sig.history = model.signature;
-
-    let list = this.ref.historyList;
-    list.replaceChildren();
-    if (!model.events.length) {
-      this.ref.historySection.hidden = true;
-      return;
-    }
-    this.ref.historySection.hidden = false;
-
-    for (let event of model.events) {
-      let item = document.createElement('li');
-      item.className = 'wci-history-item';
-      let kind = statusKind(event.status || event.label);
-      if (kind) item.dataset.kind = kind;
-
-      let dot = document.createElement('span');
-      dot.className = 'wci-history-dot';
-      dot.setAttribute('aria-hidden', 'true');
-
-      let label = document.createElement('span');
-      label.className = 'wci-history-label';
-      label.textContent = eventLabel(event);
-      let title = eventTitle(event);
-      if (title) label.title = title;
-
-      let actor = document.createElement('span');
-      actor.className = 'wci-history-actor';
-      actor.textContent = text(event.actor);
-
-      let time = document.createElement('span');
-      time.className = 'wci-history-time';
-      time.textContent = relativeTime(event.timestamp);
-
-      item.append(dot, label, actor, time);
-      list.append(item);
-    }
+    this.ref.historySection.hidden = !model.events.length;
+    renderInspectorHistory(this.ref.historyList, model.events);
   }
 }
 
 WorkflowCardInspector.template = template;
-WorkflowCardInspector.rootStyles = css;
+WorkflowCardInspector.rootStyles = css + factsCss;
 WorkflowCardInspector.reg('pg-workflow-card-inspector');
 
 export default WorkflowCardInspector;

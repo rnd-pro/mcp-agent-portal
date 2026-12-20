@@ -1,22 +1,21 @@
+import { tPortal } from '../../common/localization.js';
+
 export default `
-  <div class="pg-code-header">
-    <span class="pg-code-filename" bind="textContent: filename"></span>
-    <div class="pg-code-controls">
-      <span class="pg-code-stats" bind="textContent: statusText"></span>
-      <sn-button process-inner-html="false" bind="onclick: onToggleEdit; hidden: !canEdit" title="Toggle edit mode">
-        <span class="material-symbols-outlined icon-sm">edit_note</span>
-        <span class="pg-mode-label" bind="textContent: modeLabel"></span>
-      </sn-button>
-      <sn-button bind="onclick: onInstall; hidden: !canInstall" title="Install to Team Library">
-        <span class="material-symbols-outlined icon-sm">download</span>
-        <span class="pg-mode-label">install</span>
-      </sn-button>
-      <sn-button bind="onclick: onSave; disabled: !dirty; hidden: !canEdit" title="Save">
-        <span class="material-symbols-outlined icon-sm">save</span>
-        <span class="pg-mode-label">save</span>
-      </sn-button>
-    </div>
-  </div>
+  <sn-section-header level="pane" process-inner-html="false" bind="@heading: filename">
+    <span class="pg-code-stats" role="status" bind="textContent: statusText"></span>
+    <sn-button slot="actions" process-inner-html="false" bind="onclick: onToggleEdit; hidden: !canEdit" title="${tPortal('skillEditor.toggleEdit')}">
+      <span class="material-symbols-outlined" aria-hidden="true">edit_note</span>
+      <span bind="textContent: modeLabel"></span>
+    </sn-button>
+    <sn-button slot="actions" bind="onclick: onInstall; hidden: !canInstall" title="${tPortal('text.installToTeamLibrary')}">
+      <span class="material-symbols-outlined" aria-hidden="true">download</span>
+      ${tPortal('text.install')}
+    </sn-button>
+    <sn-button slot="actions" bind="onclick: onSave; disabled: !dirty; @loading: saving; hidden: !canEdit" title="${tPortal('text.save')}">
+      <span class="material-symbols-outlined" aria-hidden="true">save</span>
+      ${tPortal('text.save')}
+    </sn-button>
+  </sn-section-header>
   <code-block ref="preview"></code-block>
   <source-editor class="pg-source-editor" ref="editor" disabled></source-editor>
 `;

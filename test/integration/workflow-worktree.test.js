@@ -5,17 +5,27 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
+import { workingRevision } from '../../src/node/project-graph/technical-context.js';
+import { excludeLocalArtifacts } from '../../src/node/workflow-worktree-excludes.js';
 import {
   branchAheadOfBase,
+  cardMergeMessage,
   cardWorktreeRoot,
   commitWorktree,
   isGitRepo,
   listWorktrees,
   mergeWorktree,
   provisionWorktree,
+  readWorktreeOwner,
   reapOrphanWorktrees,
+  removeWorktree,
   resolveBaseRef,
+  reviewCardCommit,
 } from '../../src/node/workflow-worktree.js';
+
+const APPROVED_CHECKS = {
+  artifacts: { ok: true, detail: 'fixture' },
+};
 
 // Real-git integration: provisions actual worktrees in throwaway repos and exercises the full
 // commit → merge → cleanup lifecycle plus the conflict-abort path. Subtests are consolidated and each
@@ -37,6 +47,26 @@ describe('workflow worktree isolation (real git)', () => {
     fs.writeFileSync(path.join(cwd, rel), contents);
   }
 
+  // The manifest is the card's changed paths, listed explicitly; the audit approves the revision as it is now.
+  async function commitCard(c, title = 'card work', subject = 'feat(worktree): record card work') {
+    await excludeLocalArtifacts(c.path);
+    let listing = execFileSync('git', ['status', '--porcelain=v1', '--untracked-files=all', '-z'], { cwd: c.path, encoding: 'utf-8' });
+    let manifest = listing.split('\0').filter(Boolean).map(record => record.slice(3));
+    let audit = { status: 'approved', artifactRevision: (await workingRevision(c.path))?.key ?? null };
+    let review = await reviewCardCommit({
+      worktreePath: c.path, repoRoot, targetBranch: 'main', manifest, message: { subject, body: '' }, title, audit,
+      revision: audit.artifactRevision, reviewChecks: APPROVED_CHECKS,
+    });
+    return commitWorktree({
+      worktreePath: c.path,
+      repoRoot,
+      baseRef: 'main',
+      approval: review.approval ?? null,
+      cardId: c.branch.split('/').pop(),
+      title,
+    });
+  }
+
   beforeEach(() => {
     repoRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'wt-repo-'));
     git(['init', '-q', '-b', 'main']);
@@ -46,6 +76,9 @@ describe('workflow worktree isolation (real git)', () => {
     writeFile('.gitignore', 'node_modules/\n.agent-portal-worktrees/\n');
     git(['add', '-A']);
     git(['commit', '-qm', 'base']);
+    // The configured identity the board must commit and merge as (the suite runs without a global config).
+    git(['config', 'user.name', 'Repo Owner']);
+    git(['config', 'user.email', 'owner@example.com']);
     worktreeRoot = cardWorktreeRoot(repoRoot);
   });
 
@@ -121,7 +154,7 @@ describe('workflow worktree isolation (real git)', () => {
   it('does not reset a reused branch that already contains card commits', async () => {
     let c = await provisionWorktree({ repoRoot, worktreeRoot, cardId: 'card-ahead' });
     writeFile('a.txt', 'card-change\n', c.path);
-    let commit = await commitWorktree({ worktreePath: c.path, message: 'card work' });
+    let commit = await commitCard(c, 'card work');
     assert.equal(commit.committed, true);
     let cardHead = git(['rev-parse', 'HEAD'], c.path);
 
@@ -141,7 +174,7 @@ describe('workflow worktree isolation (real git)', () => {
     let c2 = await provisionWorktree({ repoRoot, worktreeRoot, cardId: 'card-2' });
 
     // An empty worktree commits nothing and is not ahead of base.
-    let noop = await commitWorktree({ worktreePath: c1.path, message: 'noop' });
+    let noop = await commitCard(c1, 'noop');
     assert.equal(noop.ok, true);
     assert.equal(noop.committed, false);
     assert.deepEqual(await branchAheadOfBase({ repoRoot, branch: c1.branch, baseRef: 'main' }), { ok: true, count: 0 });
@@ -149,10 +182,10 @@ describe('workflow worktree isolation (real git)', () => {
     // Two cards edit DIFFERENT files — fully independent, both merge clean.
     writeFile('a.txt', 'line1-c1\nline2\n', c1.path);
     writeFile('b.txt', 'beta-c2\n', c2.path);
-    let commit1 = await commitWorktree({ worktreePath: c1.path, message: 'card-1 work' });
+    let commit1 = await commitCard(c1, 'card-1 work');
     assert.equal(commit1.committed, true);
     assert.deepEqual(await branchAheadOfBase({ repoRoot, branch: c1.branch, baseRef: 'main' }), { ok: true, count: 1 });
-    await commitWorktree({ worktreePath: c2.path, message: 'card-2 work' });
+    await commitCard(c2, 'card-2 work');
 
     let merge1 = await mergeWorktree({ repoRoot, branch: c1.branch, baseRef: 'main', message: 'merge card-1' });
     assert.equal(merge1.ok, true);
@@ -162,28 +195,121 @@ describe('workflow worktree isolation (real git)', () => {
     assert.equal(fs.readFileSync(path.join(repoRoot, 'a.txt'), 'utf-8'), 'line1-c1\nline2\n');
     assert.equal(fs.readFileSync(path.join(repoRoot, 'b.txt'), 'utf-8'), 'beta-c2\n');
 
-    // The reaper removes worktrees + branches whose card is no longer live.
+    // The reaper removes the worktrees whose card is no longer live and keeps their branches.
     let removed = await reapOrphanWorktrees({ repoRoot, worktreeRoot, liveCardIds: new Set(['card-1']) });
     assert.deepEqual(removed.map(r => r.cardId), ['card-2']);
     let remaining = await listWorktrees(repoRoot);
     assert.ok(remaining.some(wt => wt.branch === 'agent-portal/card-1'));
     assert.ok(!fs.existsSync(c2.path), 'reaped worktree is gone');
+    assert.ok(git(['rev-parse', '--verify', c2.branch]), 'the reaped card branch is kept');
   });
 
-  it('commitWorktree skips the node_modules symlink and never stages it', async () => {
+  it('keeps card worktrees out of a repo that does not ignore them, and reaps only its own in a shared repo', async () => {
+    let bareRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'wt-noignore-'));
+    try {
+      git(['init', '-q', '-b', 'main'], bareRepo);
+      writeFile('a.txt', 'alpha\n', bareRepo);
+      git(['add', 'a.txt'], bareRepo);
+      git(['commit', '-qm', 'base'], bareRepo);
+      let root = cardWorktreeRoot(bareRepo);
+      let mine = await provisionWorktree({ repoRoot: bareRepo, worktreeRoot: root, cardId: 'mine', owner: 'install-a' });
+      let theirs = await provisionWorktree({ repoRoot: bareRepo, worktreeRoot: root, cardId: 'theirs', owner: 'install-b' });
+      let unmarked = await provisionWorktree({ repoRoot: bareRepo, worktreeRoot: root, cardId: 'unmarked' });
+      assert.equal(git(['status', '--porcelain'], bareRepo), '', 'the card worktree root is not untracked in the base repo');
+      assert.equal(await readWorktreeOwner(mine.path), 'install-a');
+      assert.equal(await readWorktreeOwner(unmarked.path), null);
+      assert.equal(git(['status', '--porcelain'], mine.path), '', 'the owner marker is not in the checkout');
+
+      let removed = await reapOrphanWorktrees({
+        repoRoot: bareRepo,
+        worktreeRoot: root,
+        liveCardIds: new Set(),
+        owner: 'install-a',
+        reapUnmarked: false,
+      });
+      assert.deepEqual(removed.map(item => item.cardId), ['mine']);
+      assert.ok(fs.existsSync(theirs.path), 'another installation\'s worktree stays');
+      assert.ok(fs.existsSync(unmarked.path), 'an unmarked worktree stays outside the project root');
+      assert.ok(git(['rev-parse', '--verify', mine.branch], bareRepo), 'the reaped card branch is kept');
+    } finally {
+      fs.rmSync(bareRepo, { recursive: true, force: true });
+    }
+  });
+
+  it('commits and merges as the configured identity, stages explicit paths, runs hooks and keeps branches', async () => {
+    let c = await provisionWorktree({ repoRoot, worktreeRoot, cardId: 'card-pub' });
+    writeFile('a.txt', 'line1-pub\nline2\n', c.path);
+    fs.rmSync(path.join(c.path, 'b.txt'));
+    fs.mkdirSync(path.join(c.path, 'docs', 'deep'), { recursive: true });
+    writeFile('docs/deep/new.md', '# new\n', c.path);
+
+    let commit = await commitCard(c, 'Fix the README link', 'docs(readme): fix the README link');
+    assert.equal(commit.committed, true);
+    assert.deepEqual([...commit.paths].sort(), ['a.txt', 'b.txt', 'docs/deep/new.md'], 'explicit paths, one per change');
+    assert.equal(git(['log', '-1', '--format=%s', c.branch]), 'docs(readme): fix the README link', 'the reviewed subject is committed');
+    assert.equal(git(['log', '-1', '--format=%an <%ae>|%cn <%ce>', c.branch]), 'Repo Owner <owner@example.com>|Repo Owner <owner@example.com>');
+    assert.equal(
+      git(['log', '-1', '--format=%B', c.branch]),
+      'docs(readme): fix the README link\n\nCard: card-pub',
+    );
+    assert.equal(git(['status', '--porcelain'], c.path), '', 'every change is committed');
+
+    assert.equal(
+      cardMergeMessage({
+        title: 'docs: list the runner modules',
+        cardId: 'tracker-runner-doc',
+        branch: 'agent-portal/tracker-runner-doc',
+        baseRef: 'rnd-pro/a-long-feature-branch-name',
+      }),
+      'chore: merge agent-portal/tracker-runner-doc\n\ndocs: list the runner modules\n\nBase: rnd-pro/a-long-feature-branch-name\nCard: tracker-runner-doc\n',
+      'a merge subject never cuts a branch name; a long base ref moves to the body',
+    );
+    let mergeMessage = cardMergeMessage({ title: 'Fix the README link', cardId: 'card-pub', branch: c.branch, baseRef: 'main' });
+    let merge = await mergeWorktree({ repoRoot, branch: c.branch, baseRef: 'main', message: mergeMessage });
+    assert.equal(merge.merged, true);
+    assert.equal(merge.sha, git(['rev-parse', 'HEAD']));
+    assert.equal(git(['log', '-1', '--format=%an <%ae>|%cn <%ce>|%s']), 'Repo Owner <owner@example.com>|Repo Owner <owner@example.com>|chore: merge agent-portal/card-pub into main');
+
+    // 4F.10: a retry after a merge whose result was lost reports that merge instead of a silent no-op.
+    let retried = await mergeWorktree({ repoRoot, branch: c.branch, baseRef: 'main', message: mergeMessage });
+    assert.equal(retried.merged, false);
+    assert.equal(retried.alreadyMerged, true);
+    assert.equal(retried.sha, merge.sha, 'the existing merge commit is found again');
+    assert.equal(git(['rev-parse', 'HEAD']), merge.sha, 'nothing is merged twice');
+
+    await removeWorktree({ repoRoot, worktreePath: c.path, branch: c.branch });
+    await reapOrphanWorktrees({ repoRoot, worktreeRoot, liveCardIds: new Set() });
+    assert.equal(fs.existsSync(c.path), false, 'the worktree is removed');
+    assert.equal(git(['rev-parse', c.branch]), commit.sha, 'the card branch is kept with its commit');
+
+    // Hooks are honoured: a commit-msg hook that refuses the message refuses the board commit too.
+    let hooks = fs.mkdtempSync(path.join(os.tmpdir(), 'wt-hooks-'));
+    fs.writeFileSync(path.join(hooks, 'commit-msg'), '#!/bin/sh\necho "refused by hook" >&2\nexit 1\n', { mode: 0o755 });
+    git(['config', 'core.hooksPath', hooks]);
+    let refusedCard = await provisionWorktree({ repoRoot, worktreeRoot, cardId: 'card-hook' });
+    writeFile('a.txt', 'line1-hook\nline2\n', refusedCard.path);
+    let refused = await commitCard(refusedCard, 'chore: refused');
+    assert.equal(refused.ok, false);
+    assert.match(refused.reason, /refused by hook/);
+    fs.rmSync(hooks, { recursive: true, force: true });
+  });
+
+  it('commitWorktree skips the node_modules symlink and Project Graph cache files and never stages them', async () => {
     fs.mkdirSync(path.join(repoRoot, 'node_modules', 'pkg'), { recursive: true });
     fs.writeFileSync(path.join(repoRoot, 'node_modules', 'pkg', 'i.js'), '1');
     let c = await provisionWorktree({ repoRoot, worktreeRoot, cardId: 'card-nm' });
     fs.mkdirSync(path.join(c.path, 'docs'), { recursive: true });
     fs.writeFileSync(path.join(c.path, 'docs', 'note.md'), '# note\n');
+    fs.writeFileSync(path.join(c.path, 'docs', '.project-graph-cache.json'), '{}');
 
-    let res = await commitWorktree({ worktreePath: c.path, message: 'docs note' });
+    let res = await commitCard(c, 'docs note');
     assert.equal(res.ok, true, 'commit succeeds despite the node_modules symlink');
     assert.equal(res.committed, true);
 
     let tree = git(['ls-tree', '-r', '--name-only', c.branch]).split('\n');
     assert.ok(tree.includes('docs/note.md'), 'the doc is committed');
     assert.ok(!tree.some(p => p.startsWith('node_modules')), 'node_modules is never committed');
+    assert.ok(!tree.some(p => p.endsWith('.project-graph-cache.json')), 'a Project Graph cache file is never committed');
   });
 
   it('aborts a conflicting merge, restores the base tree, and keeps the worktree for a human', async () => {
@@ -193,8 +319,8 @@ describe('workflow worktree isolation (real git)', () => {
     // Both edit the SAME line of a.txt — the second merge must conflict.
     writeFile('a.txt', 'line1-c1\nline2\n', c1.path);
     writeFile('a.txt', 'line1-c2\nline2\n', c2.path);
-    await commitWorktree({ worktreePath: c1.path, message: 'card-1' });
-    await commitWorktree({ worktreePath: c2.path, message: 'card-2' });
+    await commitCard(c1, 'card-1');
+    await commitCard(c2, 'card-2');
 
     assert.equal((await mergeWorktree({ repoRoot, branch: c1.branch, baseRef: 'main', message: 'merge c1' })).ok, true);
     let merge2 = await mergeWorktree({ repoRoot, branch: c2.branch, baseRef: 'main', message: 'merge c2' });
@@ -212,7 +338,7 @@ describe('workflow worktree isolation (real git)', () => {
   it('never reports "nothing to merge" when the ahead-count itself fails — committed work survives', async () => {
     let c = await provisionWorktree({ repoRoot, worktreeRoot, cardId: 'card-1' });
     writeFile('a.txt', 'line1-c1\nline2\n', c.path);
-    let commit = await commitWorktree({ worktreePath: c.path, message: 'card-1 work' });
+    let commit = await commitCard(c, 'card-1 work');
     assert.equal(commit.committed, true);
 
     // The base ref recorded at provision time no longer resolves (renamed mid-flight). The merge must
@@ -240,7 +366,7 @@ describe('workflow worktree isolation (real git)', () => {
     assert.match(retry.detail, /no longer exists/);
   });
 
-  it('populates submodules in a fresh worktree so card tests can import them', async () => {
+  it('populates submodules and protects their local work during cleanup', async () => {
     let subRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'wt-sub-'));
     try {
       git(['init', '-q', '-b', 'main'], subRepo);
@@ -250,13 +376,71 @@ describe('workflow worktree isolation (real git)', () => {
       git(['-c', 'protocol.file.allow=always', 'submodule', 'add', subRepo, 'vendor/sub']);
       git(['commit', '-qm', 'add submodule']);
 
-      let c = await provisionWorktree({ repoRoot, worktreeRoot, cardId: 'card-sub' });
+      let owner = 'board';
+      let c = await provisionWorktree({ repoRoot, worktreeRoot, cardId: 'card-sub', owner });
       assert.equal(c.ok, true);
       // Without submodule init the gitlink checks out as an EMPTY directory and any card whose build or
       // tests import through it fails ERR_MODULE_NOT_FOUND.
       assert.ok(fs.existsSync(path.join(c.path, 'vendor/sub/lib.js')), 'submodule content is checked out');
       // The populated submodule is not a change: a no-op card must still produce an empty diff.
       assert.equal(git(['status', '--porcelain'], c.path), '', 'worktree stays clean after submodule init');
+      let remove = () => removeWorktree({
+        repoRoot, worktreePath: c.path, branch: c.branch, baseRef: c.baseRef, owner,
+      });
+      git(['config', 'submodule.vendor/sub.ignore', 'all'], c.path);
+      let dependency = path.join(c.path, 'vendor/sub');
+      writeFile('notes.txt', 'user work', dependency);
+      assert.equal((await remove()).code, 'uncommitted');
+      assert.equal(fs.readFileSync(path.join(dependency, 'notes.txt'), 'utf8'), 'user work');
+      git(['add', 'notes.txt'], dependency);
+      git(['commit', '-qm', 'local change'], dependency);
+      assert.equal((await remove()).code, 'uncommitted', 'the checkout moved beyond the gitlink');
+      git(['switch', '-qc', 'user-work'], dependency);
+      git(['checkout', '-q', '--detach', 'HEAD~'], dependency);
+      assert.equal((await remove()).code, 'submodules', 'never force-delete nested repositories');
+      assert.equal(git(['show', 'user-work:notes.txt'], dependency), 'user work');
+    } finally {
+      fs.rmSync(subRepo, { recursive: true, force: true });
+    }
+  });
+
+  it('repoints workspace package links of node_modules at the card checkout', async () => {
+    fs.mkdirSync(path.join(repoRoot, 'packages/ws-pkg'), { recursive: true });
+    writeFile('packages/ws-pkg/index.js', 'export default 1;\n');
+    git(['add', '-A']);
+    git(['commit', '-qm', 'add workspace package']);
+    fs.mkdirSync(path.join(repoRoot, 'node_modules/left-pad'), { recursive: true });
+    fs.symlinkSync('../packages/ws-pkg', path.join(repoRoot, 'node_modules/ws-pkg'), 'dir');
+
+    let c = await provisionWorktree({ repoRoot, worktreeRoot, cardId: 'card-ws-link' });
+    assert.equal(c.ok, true);
+    assert.equal(
+      fs.realpathSync(path.join(c.path, 'node_modules/ws-pkg')),
+      fs.realpathSync(path.join(c.path, 'packages/ws-pkg')),
+    );
+    assert.ok(fs.existsSync(path.join(c.path, 'node_modules/left-pad')));
+    assert.equal(git(['status', '--porcelain'], c.path), '');
+  });
+
+  it('checks submodules out at the pinned revision even when the recorded URL lacks it', async () => {
+    let subRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'wt-sub-'));
+    try {
+      git(['init', '-q', '-b', 'main'], subRepo);
+      writeFile('lib.js', 'export default 1;\n', subRepo);
+      git(['add', '-A'], subRepo);
+      git(['commit', '-qm', 'sub base'], subRepo);
+      git(['-c', 'protocol.file.allow=always', 'submodule', 'add', subRepo, 'vendor/sub']);
+      let submodulePath = path.join(repoRoot, 'vendor/sub');
+      writeFile('lib.js', 'export default 2;\n', submodulePath);
+      git(['commit', '-aqm', 'local only'], submodulePath);
+      let pinned = git(['rev-parse', 'HEAD'], submodulePath);
+      git(['add', 'vendor/sub']);
+      git(['commit', '-qm', 'pin submodule at a commit the recorded URL does not have']);
+
+      let c = await provisionWorktree({ repoRoot, worktreeRoot, cardId: 'card-sub-pinned' });
+      assert.equal(c.ok, true);
+      assert.equal(git(['rev-parse', 'HEAD'], path.join(c.path, 'vendor/sub')), pinned);
+      assert.equal(git(['status', '--porcelain'], c.path), '');
     } finally {
       fs.rmSync(subRepo, { recursive: true, force: true });
     }

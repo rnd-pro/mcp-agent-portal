@@ -1,8 +1,5 @@
 import { tPortal } from '../../common/localization.js';
-import {
-  normalizeChatInputState,
-  CHAT_INPUT_PLACEHOLDER_KEYS,
-} from 'symbiote-ui/chat/input-state.js';
+import { normalizeChatInputState } from 'symbiote-ui/chat/input-state.js';
 
 export function getAgentChatInputState({
   adapter = 'pool',
@@ -21,11 +18,15 @@ export function getAgentChatInputState({
     if (group) {
       let shortModel = group.model ? group.model.split('/').pop() : '';
       modelInfo = shortModel ? `${group.provider} / ${shortModel}` : group.provider;
+      let groupEffort = group.reasoningEffort ?? group.profiles?.[0]?.reasoningEffort;
+      if (modelInfo && groupEffort) modelInfo += ` (${groupEffort})`;
     }
   } else if (chatParams?.model) {
     let shortModel = chatParams.model.split('/').pop();
     let provider = chatParams?.provider || adapter;
     modelInfo = `${provider} / ${shortModel}`;
+    let chatEffort = /** @type {{reasoningEffort?: string}} */ (chatParams).reasoningEffort;
+    if (chatEffort) modelInfo += ` (${chatEffort})`;
   }
 
   let { disabled, placeholderKey } = normalizeChatInputState({
@@ -36,12 +37,9 @@ export function getAgentChatInputState({
     modelInfo,
   });
 
-  let placeholder;
-  if (placeholderKey === CHAT_INPUT_PLACEHOLDER_KEYS.MODEL_INFO) {
-    placeholder = `${modelInfo}  ·  @ mentions, / workflows`;
-  } else {
-    placeholder = tPortal(placeholderKey);
-  }
+  let placeholder = tPortal(placeholderKey, {
+    model: modelInfo,
+  });
 
   return { disabled, placeholder };
 }

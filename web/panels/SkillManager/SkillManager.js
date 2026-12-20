@@ -1,7 +1,12 @@
 import { Symbiote } from '@symbiotejs/symbiote';
-import { events } from '../../app.js';
+import { events } from '../../explorer-context.js';
 import { tPortal } from '../../common/localization.js';
-import { parseQuery } from 'symbiote-ui/ui';
+import { isAbortError } from '../../common/http.js';
+import { createLatest } from '../../common/request-scope.js';
+import { parseQuery } from 'symbiote-ui/layout';
+import 'symbiote-ui/ui/control';
+import 'symbiote-ui/ui/display';
+import 'symbiote-ui/ui/layout';
 import './SkillMetadata.js';
 import template from './SkillManager.tpl.js';
 import styles from './SkillManager.css.js';
@@ -64,21 +69,30 @@ export class SkillManager extends Symbiote {
     canEdit: false,
     canInstall: false,
     editMode: false,
-    modeLabel: 'edit',
+    saving: false,
+    modeLabel: tPortal('skillEditor.edit'),
     onSave: () => this.saveCurrentFile(),
     onInstall: () => this.installCurrentOpenFile(),
     onToggleEdit: () => this.setEditMode(!this.$.editMode)
   };
 
+  _teardown = new AbortController();
+  _fileRequests = createLatest();
+  _saves = createLatest();
+  // Counts edits, so a save knows whether the text changed while it was written.
+  _editVersion = 0;
+
   initCallback() {
-    events.addEventListener('file-selected', event => {
+    let { signal } = this._teardown;
+    events.addEventListener('file-selected', /** @param {CustomEvent} event */ (event) => {
       let path = event.detail.path || '';
       if (path.startsWith('.agent-portal/')) this.loadFile(path);
       if (path.startsWith('.open-library/')) this.loadFile(path, { source: 'open-library' });
-    });
-    this._onHashChange = () => this._loadRouteFile();
-    window.addEventListener('hashchange', this._onHashChange);
+    }, { signal });
+    window.addEventListener('hashchange', () => this._loadRouteFile(), { signal });
+    this.ref.editor.$.ariaLabel = tPortal('skillEditor.source');
     this.ref.editor.addEventListener('source-editor-input', () => {
+      this._editVersion += 1;
       this.setDirty(true);
       this.syncPreview();
       this.dispatchMetadata();
@@ -89,9 +103,11 @@ export class SkillManager extends Symbiote {
     this._loadRouteFile();
   }
 
-  disconnectedCallback() {
-    super.disconnectedCallback?.();
-    window.removeEventListener('hashchange', this._onHashChange);
+  // A layout move disconnects and reconnects the panel without a new initCallback, so teardown waits for destroy.
+  destroyCallback() {
+    this._teardown.abort();
+    this._fileRequests.dispose();
+    this._saves.dispose();
   }
 
   _loadRouteFile() {
@@ -123,12 +139,26 @@ export class SkillManager extends Symbiote {
     this.$.canEdit = false;
     this.$.canInstall = false;
     this.$.statusText = tPortal('text.loadingDots');
+    // The previous file's text goes at once and the last opened file wins: a slower answer for a file opened before
+    // never fills this one, so Save cannot write one file's text under another's path.
+    this.ref.editor.setContent('');
+    this.ref.editor.disabled = true;
+    this.setDirty(false);
+    let ticket = this._fileRequests.begin({
+      project: activeProjectId() || 'global',
+      tab: 'skills',
+      panel: 'skill-manager',
+      operation: 'file',
+    });
     try {
       let relPath = portalRelativePath(path.replace(/^\.open-library\/?/, ''));
       let url = source === 'open-library'
         ? `/api/agent-portal/open-library/file?path=${encodeURIComponent(relPath)}`
         : withActiveProject(`/api/agent-portal/file?path=${encodeURIComponent(relPath)}`);
-      let data = await this.fetchJson(url);
+      let data = await this.fetchJson(url, {
+        signal: ticket.signal,
+      });
+      if (!ticket.isCurrent()) return;
       this.ref.editor.setContent(data.content || '');
       this.ref.editor.disabled = source === 'open-library' || !EDITABLE_EXTS.has(extensionOf(path));
       this.ref.editor.setLanguage(isMarkdown(path) ? 'markdown' : extensionOf(path).replace(/^\./, '') || 'plain');
@@ -140,6 +170,7 @@ export class SkillManager extends Symbiote {
       this.setDirty(false);
       this.dispatchMetadata();
     } catch (err) {
+      if (!ticket.isCurrent() || isAbortError(err)) return;
       this.ref.editor.setContent(tPortal('text.errorWithMessage', { message: err.message }));
       this.ref.editor.disabled = true;
       this.$.hasFile = true;
@@ -157,7 +188,7 @@ export class SkillManager extends Symbiote {
 
   setEditMode(editMode) {
     this.$.editMode = !!editMode;
-    this.$.modeLabel = this.$.editMode ? tPortal('text.view') : tPortal('text.edit');
+    this.$.modeLabel = tPortal(this.$.editMode ? 'skillEditor.view' : 'skillEditor.edit');
     this.toggleAttribute('mode-edit', this.$.editMode);
     if (this.$.editMode) {
       requestAnimationFrame(() => this.ref.editor.focus());
@@ -188,33 +219,52 @@ export class SkillManager extends Symbiote {
   }
 
   applyContent(content) {
+    this._editVersion += 1;
     this.ref.editor.setContent(content, { dirty: true });
     this.syncPreview();
     this.setDirty(true);
   }
 
-  async saveCurrentFile() {
-    if (!this._currentPath || this.ref.editor.disabled) return;
-    this.$.statusText = tPortal('text.saving');
-    try {
-      await this.fetchJson(withActiveProject('/api/agent-portal/file'), {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          projectId: activeProjectId(),
-          path: portalRelativePath(this._currentPath),
-          content: this.ref.editor.getContent()
-        })
-      });
-      this.setDirty(false);
-      if (isMarkdown(this._currentPath)) this.setEditMode(false);
-      this.$.statusText = tPortal('text.saved');
-      setTimeout(() => {
-        if (!this.$.dirty) this.$.statusText = '';
-      }, 1200);
-    } catch (err) {
-      this.$.statusText = tPortal('text.errorWithMessage', { message: err.message });
-    }
+  // One save at a time, written to the file it started for. Text typed while it runs stays unsaved.
+  saveCurrentFile() {
+    let path = this._currentPath;
+    if (!path || this.ref.editor.disabled) return;
+    return this._saves.run({
+      project: activeProjectId() || 'global',
+      tab: 'skills',
+      panel: 'skill-manager',
+      operation: 'save',
+    }, async () => {
+      let savedVersion = this._editVersion;
+      this.$.saving = true;
+      this.$.statusText = tPortal('text.saving');
+      try {
+        await this.fetchJson(withActiveProject('/api/agent-portal/file'), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            projectId: activeProjectId(),
+            path: portalRelativePath(path),
+            content: this.ref.editor.getContent()
+          })
+        });
+        if (this._currentPath !== path) return;
+        if (this._editVersion !== savedVersion) {
+          this.setDirty(true);
+          return;
+        }
+        this.setDirty(false);
+        if (isMarkdown(path)) this.setEditMode(false);
+        this.$.statusText = tPortal('text.saved');
+        setTimeout(() => {
+          if (!this.$.dirty) this.$.statusText = '';
+        }, 1200);
+      } catch (err) {
+        if (this._currentPath === path) this.$.statusText = tPortal('text.errorWithMessage', { message: err.message });
+      } finally {
+        this.$.saving = false;
+      }
+    });
   }
 
   async installCurrentOpenFile() {

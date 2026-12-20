@@ -1,3 +1,5 @@
+import { workflowTaskNumber } from './workflow-task-number.js';
+
 const WORKFLOW_BOARD_ENDPOINT = '/api/workflow-board';
 const WORKFLOW_TRANSITIONS_ENDPOINT = '/api/workflow-board/transitions';
 const WORKFLOW_DECOMPOSE_ENDPOINT = '/api/workflow-board/decompose';
@@ -249,6 +251,8 @@ function normalizeEvent(raw = {}) {
     toColumnId: normalizeText(event.toColumnId || event.to_column_id || event.to),
     timestamp: normalizeTimestamp(event.timestamp || event.createdAt || event.updatedAt || event.time),
     note: normalizeText(event.note || event.reason || event.message || event.summary),
+    // The recorded event (its side effects: owner commands, answered decisions) for the inspector facts.
+    raw: event,
   };
 }
 
@@ -288,6 +292,10 @@ function normalizeRun(raw = {}) {
       ? Math.floor(Number(run.tokens ?? run.token_total ?? run.totalTokens))
       : null,
     chatId: normalizeText(run.chatId || run.chat_id),
+    usage: run.usage && typeof run.usage === 'object' ? run.usage : null,
+    routing: run.routing && typeof run.routing === 'object' ? run.routing : null,
+    effortCheck: run.effortCheck && typeof run.effortCheck === 'object' ? run.effortCheck : null,
+    projectOrchestrator: normalizeText(run.projectOrchestrator),
     raw: run,
   };
 }
@@ -361,8 +369,15 @@ function normalizeCard(raw = {}, index = 0, fallbackColumnId = DEFAULT_COLUMN_ID
     events,
     run,
     runs,
+    workReviewFacts: asArray(card.workReviewFacts),
     lease: normalizeLease(card.lease || card.workflowLease || card.workflow_lease),
     automation: asObject(card.automation),
+    waiting: card.waiting && typeof card.waiting === 'object' ? card.waiting : null,
+    queue: asObject(card.queue),
+    usage: card.usage && typeof card.usage === 'object' ? card.usage : null,
+    routing: card.routing && typeof card.routing === 'object' ? card.routing : null,
+    refusals: asArray(card.refusals),
+    orchestrator: card.orchestrator && typeof card.orchestrator === 'object' ? card.orchestrator : null,
     metadata: asObject(card.metadata),
     developmentMap: asObject(card.developmentMap || card.development_map),
     allowedTransitions: asArray(card.allowedTransitions || card.allowed_transitions),
@@ -399,6 +414,7 @@ function deriveCardRenderSignature(card) {
     card.id,
     card.columnId,
     card.title,
+    workflowTaskNumber(card),
     card.priority,
     card.kind,
     card.lifecycle || card.status,
@@ -409,6 +425,13 @@ function deriveCardRenderSignature(card) {
     asArray(card.raw?.dependsOn ?? card.dependsOn).length,
     card.lease?.leaseOwner || '',
     asArray(card.flags).join(','),
+    card.waiting?.reason || '',
+    card.waiting?.cause || '',
+    card.routing?.model || '',
+    card.usage?.tokens ?? '',
+    card.refusals.length,
+    card.entityRefs.chatId || '',
+    card.childCardIds.length,
   ]);
 }
 
@@ -704,8 +727,26 @@ export function normalizeWorkflowBoardPayload(payload = {}, filters = {}) {
     events,
     filters: asObject(source.filters || root.filters),
     recovery: asObject(source.recovery || root.recovery),
+    queue: asObject(projection.queue || root.queue),
+    systemLoad: asObject(projection.systemLoad || root.systemLoad),
+    quota: projection.quota || root.quota || null,
+    orchestrators: asArray(projection.orchestrators || root.orchestrators),
     raw: root,
   };
+}
+
+// Only the public board filters can reach a workspace subscription. Commands and read-time
+// reconciliation flags have no meaning on the live stream.
+/**
+ * @param {Record<string, any>} filters
+ * @returns {Record<string, any>}
+ */
+export function workspaceBoardParams(filters) {
+  let params = { view: 'workspace', board: true };
+  for (let key of ['boardId', 'projectId', 'goalId', 'chatId', 'mode', 'scope']) {
+    if (filters[key]) params[key] = filters[key];
+  }
+  return params;
 }
 
 export async function fetchWorkflowBoard(filters = {}, options = {}) {
@@ -856,6 +897,14 @@ export function controlWorkflowBoard(input = {}, options = {}) {
 
 export function deleteWorkflowCard(input = {}, options = {}) {
   return postWorkflowAction(WORKFLOW_DELETE_ENDPOINT, input, options);
+}
+
+export function addParallelStage(input) {
+  return postWorkflowAction('/api/workflow-board/columns/define', input);
+}
+
+export function openMainSession() {
+  return postWorkflowAction('/api/workflow-board/main');
 }
 
 export function updateWorkflowColumn(input = {}, options = {}) {
