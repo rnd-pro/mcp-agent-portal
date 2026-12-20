@@ -1,5 +1,6 @@
 import { graphModelToCanvasGraphModel } from 'symbiote-ui/graph';
 import { effortParts } from '../common/effort-text.js';
+import { portalRoleLabel } from '../common/localization.js';
 
 const NODE_COLORS = {
   goal: '#7E57C2',
@@ -429,6 +430,11 @@ export function buildAgentProcessGraphModel({ chat = null, chats = [], childChat
   let rootAgentId = agentNodeId(rootChatId, getChatAgentLabel(rootChat, 'orchestrator'));
   let rootAgentIcon = resolveAgentIcon(rootChat, agentIndex, 'hub');
   let rootRun = chatRunSummary(rootChat);
+  let rootLabel = compactLabel(getChatAgentLabel(rootChat), 'orchestrator');
+  if (rootChat.isMain) rootLabel = portalRoleLabel('main');
+  else if (rootChat.projectId && rootChat.agent === 'orchestrator') {
+    rootLabel = portalRoleLabel('orchestrator');
+  }
   let mapChats = developmentMapChats(rootChat, map);
   let mapNodeByChatId = new Map(asArray(map?.subagentMap?.nodes).map(node => [node.chatId, node]));
 
@@ -448,7 +454,7 @@ export function buildAgentProcessGraphModel({ chat = null, chats = [], childChat
   addNode(makeNode({
     id: rootAgentId,
     kind: 'agent.process.agent',
-    label: compactLabel(getChatAgentLabel(rootChat), 'orchestrator'),
+    label: rootLabel,
     type: 'agent',
     color: resolveAgentColor(rootChat, agentIndex, NODE_COLORS.agent),
     icon: rootAgentIcon,

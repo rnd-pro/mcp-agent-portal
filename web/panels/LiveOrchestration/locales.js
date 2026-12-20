@@ -2,10 +2,11 @@ import { configureLocalization } from 'symbiote-ui/locale';
 import { tPortal } from '../../common/localization.js';
 
 const labels = {
-  intake: ['Inbox / MAIN triage', 'Входящие / Разбор MAIN', 'Entrada / Clasificación MAIN'],
+  intake: ['Inbox / Workspace Coordinator triage', 'Входящие / Разбор координатора',
+    'Entrada / Clasificación del coordinador del espacio de trabajo'],
   accept: ['Owner handoff', 'Передача владельцу', 'Entrega al responsable'],
-  main: ['MAIN', 'MAIN', 'MAIN'],
-  orchestrator: ['Orchestrator', 'Оркестратор', 'Orquestador'],
+  main: ['Workspace Coordinator', 'Координатор', 'Coordinador del espacio de trabajo'],
+  orchestrator: ['Project Orchestrator', 'Оркестратор', 'Orquestador del proyecto'],
   project: ['Project', 'Проект', 'Proyecto'],
   triage: ['Triage', 'Разбор', 'Clasificación'],
   handoff: ['Handoff', 'Передача', 'Entrega'],
@@ -14,7 +15,8 @@ const labels = {
   dependency: ['Dependency', 'Зависимость', 'Dependencia'],
   approval: ['Approval', 'Согласование', 'Aprobación'],
   session: ['Session', 'Сессия', 'Sesión'],
-  diagnostics: ['MAIN diagnostics', 'Диагностика MAIN', 'Diagnóstico MAIN'],
+  diagnostics: ['Workspace Coordinator diagnostics', 'Диагностика координатора',
+    'Diagnóstico del coordinador del espacio de trabajo'],
   reflection: ['Reflection', 'Рефлексия', 'Reflexión'],
   closeDiagnostics: ['Close diagnostics', 'Закрыть диагностику', 'Cerrar diagnóstico'],
   diagnosticUnavailable: [

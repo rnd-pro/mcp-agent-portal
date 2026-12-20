@@ -513,7 +513,7 @@ export function createProjectRoutes(deps = {}) {
           if (localPageWriteRefusal(req)) return json(res, { error: 'Local owner required' }, 403);
           let sg = getGraph();
           if (sg.get('orchestrationMain')?.chatId !== targetChatId) {
-            return json(res, { error: 'MAIN not found' }, 404);
+            return json(res, { error: 'Workspace Coordinator not found' }, 404);
           }
           return json(res, { ok: true, diagnostics: mainDiagnosticContext(sg, targetChatId) });
         }

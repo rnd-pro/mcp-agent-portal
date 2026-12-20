@@ -62,8 +62,10 @@ export function createProjectOrchestrators({ stateGraph, now = () => Date.now(),
   }
 
   function createChat({ projectId, cwd }) {
+    let projectName = (projectId && stateGraph.get(`projects/${projectId}`)?.name)
+      || projectId || path.basename(cwd);
     return stateGraph.createChat({
-      name: `Project orchestrator: ${(projectId && stateGraph.get(`projects/${projectId}`)?.name) || projectId || path.basename(cwd)}`,
+      name: `Project Orchestrator: ${projectName}`,
       adapter: 'pool',
       agent: ORCHESTRATOR_AGENT,
       projectId,

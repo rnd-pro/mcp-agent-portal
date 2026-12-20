@@ -2196,6 +2196,7 @@ export class AgentChat extends Symbiote {
 
   _viewControl(value) {
     let control = orchestratorViewControl(value, this._orchestratorTasks());
+    control.title = tPortal(this._isMainChat() ? 'workflow.enum.main' : 'inspector.orchestrator');
     if (this._isMainChat()) control.options = [{ value: 'main', label: 'Decisions and handoffs' }, { value: 'chronology', label: 'Full history' }];
     return control;
   }

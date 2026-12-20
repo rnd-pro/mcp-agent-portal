@@ -237,7 +237,8 @@ export function liveOrchestration(state, options = {}) {
     if (!scope(own)) continue;
     let chatId = chatFor(owner.chatId, own);
     let node = `orchestrator:${id}`;
-    add(node, 'orchestrator', owner.agent || label('orchestrator'), {
+    let displayName = !owner.agent || owner.agent === 'orchestrator' ? label('orchestrator') : owner.agent;
+    add(node, 'orchestrator', displayName, {
       projectId: own, chatId, role: key(owner.agent), workspace: owner.cwd,
       model: key(chats[chatId]?.model),
     });

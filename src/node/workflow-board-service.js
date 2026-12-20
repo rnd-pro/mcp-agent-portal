@@ -9256,7 +9256,7 @@ export function createWorkflowBoardService(opts = {}) {
       if (mainParent) {
         // A model may select a registered project, never supply a checkout path.
         cwd = resolveRepoForProject(projectId);
-        if (!cwd) throw new Error('MAIN requires a registered project directory.');
+        if (!cwd) throw new Error('Workspace Coordinator requires a registered project directory.');
       }
       let metadata = { ...asObject(item.metadata), rootCardId, waveSeq: currentWaveSeq };
       delete metadata.mainRequest;
@@ -11139,7 +11139,8 @@ export function createWorkflowBoardService(opts = {}) {
     }
     let stageAction = cardStageAction(board, card);
     if (isMainCard(card) && (stageAction !== 'orchestrate' || !isOrchestratorAgent(stageAgent))) {
-      throw new Error('MAIN requests can only run a coordination turn. Delegate execution to project cards.');
+      throw new Error('Workspace Coordinator requests can only run a coordination turn. '
+        + 'Delegate execution to project cards.');
     }
     if (stageAction === 'execute' && card.metadata?.commitDecision) {
       throw new Error(`Workflow card ${card.id} has a recorded commit decision; no execute run starts for it.`);

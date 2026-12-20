@@ -45,10 +45,33 @@ function getChatMetaLabel(chat) {
   return '';
 }
 
-function toChatTreeItem(chat, children, activeChatId, defaultIcon) {
+function getChatDisplayName(chat, projectHistory) {
+  let name = getCleanName(chat.name);
+  if (chat.isMain) {
+    if (name === 'MAIN') return tPortal('workflow.enum.main');
+    if (['MAIN: all projects', 'Workspace Coordinator: all projects'].includes(name)) {
+      return `${tPortal('workflow.enum.main')}: ${tPortal('workspace.allProjects')}`;
+    }
+    return name;
+  }
+  if (chat.agent !== 'orchestrator' || !chat.projectId) return name;
+  let projectName = projectHistory.find(project => project.id === chat.projectId)?.name || chat.projectId;
+  let generatedNames = [
+    `Orchestrator: ${projectName}`,
+    `Project Orchestrator: ${projectName}`,
+    `Project orchestrator: ${projectName}`,
+  ];
+  if (generatedNames.includes(name)) {
+    return `${tPortal('inspector.orchestrator')}: ${projectName}`;
+  }
+  return name;
+}
+
+function toChatTreeItem(chat, children, activeChatId, defaultIcon, projectHistory) {
+  let cleanName = getChatDisplayName(chat, projectHistory);
   return {
     ...chat,
-    cleanName: getCleanName(chat.name),
+    cleanName,
     icon: chat.agentIcon || defaultIcon,
     agentColor: chat.agentColor || '',
     ...getStatusMeta(chat),
@@ -65,7 +88,7 @@ const RECENT_WINDOW_MS = 24 * 60 * 60_000;
 
 // Archived chats leave the live tree: within 24 hours of archiving they are listed under Recent, later
 // under Archive. Archiving hides a chat; its history stays available.
-function archiveGroup(id, name, icon, chats, activeChatId, expandedGroupIds) {
+function archiveGroup(id, name, icon, chats, activeChatId, expandedGroupIds, projectHistory) {
   return {
     id: `archive-group:${id}`,
     cleanName: name,
@@ -77,7 +100,9 @@ function archiveGroup(id, name, icon, chats, activeChatId, expandedGroupIds) {
     isGroup: true,
     isExpanded: expandedGroupIds.has(`archive-group:${id}`) || chats.some((chat) => chat.id === activeChatId),
     isActive: false,
-    subChats: chats.map((chat) => toChatTreeItem(chat, [], activeChatId, 'subdirectory_arrow_right')),
+    subChats: chats.map(chat => (
+      toChatTreeItem(chat, [], activeChatId, 'subdirectory_arrow_right', projectHistory)
+    )),
   };
 }
 
@@ -145,7 +170,7 @@ export function buildChatNavTree({
     for (let group of tasks.values()) {
       group.isExpanded = expandedGroupIds.has(group.id) || group.subChats.some((child) => hasActiveOrPending(child, activeChatId));
     }
-    return toChatTreeItem(chat, children, activeChatId, defaultIcon);
+    return toChatTreeItem(chat, children, activeChatId, defaultIcon, projectHistory);
   };
 
   let processedChats = rootChats.map((chat) => buildItem(chat));
@@ -181,12 +206,23 @@ export function buildChatNavTree({
     });
   }
 
-  if (main && !projectId) processedChats.unshift(toChatTreeItem(main, [], activeChatId, 'hub'));
+  if (main && !projectId) {
+    processedChats.unshift(toChatTreeItem(main, [], activeChatId, 'hub', projectHistory));
+  }
   let scopedArchived = projectId ? archivedChats.filter((chat) => chat.projectId === projectId) : archivedChats;
   let recent = scopedArchived.filter((chat) => now - chat.archivedAt < RECENT_WINDOW_MS);
   let older = scopedArchived.filter((chat) => now - chat.archivedAt >= RECENT_WINDOW_MS);
-  if (recent.length) processedChats.push(archiveGroup('recent', tPortal('text.recent'), 'history', recent, activeChatId, expandedGroupIds));
-  if (older.length) processedChats.push(archiveGroup('archive', tPortal('text.archive'), 'inventory_2', older, activeChatId, expandedGroupIds));
+  if (recent.length) {
+    processedChats.push(archiveGroup(
+      'recent', tPortal('text.recent'), 'history', recent, activeChatId, expandedGroupIds, projectHistory,
+    ));
+  }
+  if (older.length) {
+    processedChats.push(archiveGroup(
+      'archive', tPortal('text.archive'), 'inventory_2', older,
+      activeChatId, expandedGroupIds, projectHistory,
+    ));
+  }
   return processedChats;
 }
 

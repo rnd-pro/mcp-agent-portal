@@ -181,10 +181,10 @@ function createField(label, control) {
   return field;
 }
 
-function createSelect(value, options, dataset = {}) {
+function createSelect(value, options, dataset = {}, optionLabel = tEnum) {
   let select = makeElement('select', 'wb-setting-control');
   for (let option of options) {
-    select.append(new Option(tEnum(option || 'default'), option));
+    select.append(new Option(optionLabel(option || 'default'), option));
   }
   select.value = options.includes(value) ? value : '';
   for (let [key, item] of Object.entries(dataset)) select.dataset[key] = item;
@@ -1739,7 +1739,10 @@ export class WorkflowBoard extends Symbiote {
       createField(tPortal('workflow.column.parallelLimit'), createTextInput(automation.parallelLimit || '', { columnField: 'parallelLimit' }, { type: 'number', min: 1 })),
     );
     if (automation.action === 'orchestrate' && !this.#board?.projectId) {
-      form.append(createField(tPortal('workflow.column.coordinator'), createSelect(automation.coordinator || 'project', ['project', 'main'], { columnField: 'coordinator' })));
+      let coordinator = createSelect(automation.coordinator || 'project', ['project', 'main'],
+        { columnField: 'coordinator' }, value => value === 'project'
+          ? tPortal('inspector.orchestrator') : tPortal('workflow.enum.main'));
+      form.append(createField(tPortal('workflow.column.coordinator'), coordinator));
     }
     let target = createSelect('', [''], { columnField: 'executionTarget' });
     for (let edge of this.#board.transitions.filter(edge => edge.from === column.id)) {

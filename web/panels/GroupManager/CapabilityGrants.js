@@ -1,5 +1,5 @@
 import { Symbiote } from '@symbiotejs/symbiote';
-import { tPortal } from '../../common/localization.js';
+import { portalRoleLabel, tPortal } from '../../common/localization.js';
 import { getJson, isAbortError, postJson } from '../../common/http.js';
 import { createLatest } from '../../common/request-scope.js';
 import { choiceRows } from './capability-draft.js';
@@ -121,7 +121,7 @@ export class CapabilityGrants extends Symbiote {
     this.ref.role.replaceChildren(...roles.map((role) => {
       let option = document.createElement('option');
       option.value = role;
-      option.textContent = role;
+      option.textContent = portalRoleLabel(role);
       return option;
     }));
     this.ref.role.value = this._role;

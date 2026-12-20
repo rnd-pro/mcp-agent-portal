@@ -1,7 +1,8 @@
 import { getLocalization } from 'symbiote-ui/locale';
 
 let messages = {
-  title: ['MAIN diagnostics', 'Диагностика MAIN', 'Diagnóstico MAIN'],
+  title: ['Workspace Coordinator diagnostics', 'Диагностика координатора',
+    'Diagnóstico del coordinador del espacio de trabajo'],
   intro: ['Optional, bounded inspection. Normal monitoring continues independently.',
     'Необязательная ограниченная проверка. Обычный мониторинг работает независимо.',
     'Inspección opcional y limitada. La supervisión normal continúa independientemente.'],

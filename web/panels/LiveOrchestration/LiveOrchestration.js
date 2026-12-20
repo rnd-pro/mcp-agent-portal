@@ -31,10 +31,12 @@ function description(node) {
   let running = ['running', 'waiting', 'recovering', 'granted'].includes(data.status);
   let end = data.completedAt || (running ? Date.now() : null);
   let duration = data.startedAt && end ? formatDurationMs(end - data.startedAt) : '';
+  let role = node.kind === 'main' ? graphText('main') : data.role;
+  if (node.kind === 'orchestrator' && role === 'orchestrator') role = graphText('orchestrator');
   return [
     node.label, data.status, data.stage, duration,
     data.wait && `${graphText('waiting')} ${data.wait}`,
-    data.role && data.role !== node.label && `${graphText('role')} ${data.role}`,
+    role && role !== node.label && `${graphText('role')} ${role}`,
     data.model, data.skill, data.resources, data.workspace, data.pid && `PID ${data.pid}`,
     Number.isFinite(data.cpu) && `${graphText('peak')} CPU ${Math.round(data.cpu)}%`,
     Number.isFinite(data.ram) && `${graphText('peak')} RAM ${Math.round(data.ram)} MB`,
