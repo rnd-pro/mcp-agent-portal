@@ -133,7 +133,7 @@ describe('renamed-board composability contract', () => {
     );
   });
 
-  it('advances a delegated card from the renamed orchestrate column into the renamed execute column', async () => {
+  it('keeps a running orchestrator turn in the renamed orchestrate column', async () => {
     let card = makeCard('queue');
     let result = await service.orchestrateWorkItem({
       boardId: BOARD_ID,
@@ -142,7 +142,8 @@ describe('renamed-board composability contract', () => {
       force: true,
     });
     assert.equal(result.ok, true);
-    assert.equal(service.getCard(card.id).columnId, 'build', 'delegation hand-off resolves queue→build by archetype');
+    assert.equal(service.getCard(card.id).columnId, 'queue');
+    assert.equal(service.getCard(card.id).lifecycle, 'running');
   });
 
   it('keeps a terminal run where it rests on a renamed board, then lets it move to the renamed audit column', async () => {

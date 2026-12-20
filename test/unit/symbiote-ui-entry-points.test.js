@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import * as esbuild from 'esbuild';
+import { WEB_RUNTIME_ALIASES } from '../../scripts/web-runtime-assets.js';
 
 let ROOT = path.resolve(import.meta.dirname, '..', '..');
 let WEB = path.join(ROOT, 'web');
@@ -69,6 +70,7 @@ test('the web bundle registers every library element the Portal renders', async 
     .flatMap((file) => registeredTags(fs.readFileSync(file, 'utf8'))));
   let result = await esbuild.build({
     absWorkingDir: WEB,
+    alias: WEB_RUNTIME_ALIASES,
     entryPoints: ['app.js'],
     bundle: true,
     format: 'esm',
@@ -83,6 +85,8 @@ test('the web bundle registers every library element the Portal renders', async 
   let emittedInputs = new Set(Object.values(result.metafile.outputs).flatMap((output) => Object.entries(output.inputs)
     .filter(([, input]) => input.bytesInOutput > 0)
     .map(([input]) => input)));
+  let runtimes = [...emittedInputs].filter(input => input.endsWith('/symbiote/core/Symbiote.js'));
+  assert.equal(runtimes.length, 1, 'Portal and UI components must share one Symbiote runtime for itemize');
   let bundledTags = new Set([...emittedInputs]
     .map((input) => path.resolve(WEB, input))
     .filter((file) => file.startsWith(LIBRARY + path.sep))

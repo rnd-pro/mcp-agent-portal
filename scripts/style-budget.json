@@ -1,6 +1,6 @@
 {
   "totals": {
-    "geometry": 437,
+    "geometry": 436,
     "weights": 30,
     "uppercase": 9
   },
@@ -26,7 +26,7 @@
       "uppercase": 0
     },
     "web/panels/AgentChat/AgentChat.css.js": {
-      "geometry": 6,
+      "geometry": 5,
       "weights": 2,
       "uppercase": 0
     },

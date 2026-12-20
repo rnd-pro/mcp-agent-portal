@@ -28,7 +28,8 @@ process.on('SIGTERM', () => { cleanup(); process.exit(); });
 
 // Start the web server and MCP Proxy Manager
 const { server, proxyManager, networkAccess } = startWebServer(projectRoot);
-proxyManager.startAllServers();
+if (server.listening) proxyManager.startAllServers();
+else server.once('listening', () => proxyManager.startAllServers());
 attachRuntimeContinuity({
   stateGraph: getStateGraph(),
   proxyManager,

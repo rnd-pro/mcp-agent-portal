@@ -14,6 +14,7 @@ function plainCard(card) {
   return {
     ...raw,
     metadata: card.metadata ?? raw.metadata,
+    workReviewFacts: card.workReviewFacts ?? raw.workReviewFacts,
     runs: (Array.isArray(card.runs) ? card.runs : []).map(run => run?.raw ?? run),
     events: (Array.isArray(card.events) ? card.events : []).map(event => event?.raw ?? event),
     childCardIds: Array.isArray(card.childCardIds) ? card.childCardIds : [],
@@ -99,21 +100,27 @@ export function createInspectorFactRows(card = {}, board = null, { now = Date.no
       value: tPortal('inspector.billingValue', {
         subscription: formatTokens(usage.total.subscriptionTokens) || '0',
         api: formatTokens(usage.total.otherBillingTokens) || '0',
+        unknown: formatTokens(usage.total.unknownBillingTokens) || '0',
         cost: usage.total.cost === null ? '-' : `$${usage.total.cost.toFixed(2)}`,
       }),
     });
   }
   let audit = plain.metadata?.independentAudit ?? null;
-  let metrics = cardWorkMetrics(plain, {
-    now,
-    auditPassed: audit ? audit.status === 'approved' : null,
-  });
+  let metrics = cardWorkMetrics(plain, { now });
   rows.push({
     key: 'time',
     label: tPortal('inspector.time'),
     value: tPortal('inspector.timeValue', {
       active: formatMs(metrics.activeMs),
       waiting: formatMs(metrics.waitingMs),
+    }),
+  });
+  rows.push({
+    key: 'stageTime',
+    label: tPortal('inspector.stageTime'),
+    value: tPortal('inspector.stageTimeValue', {
+      execute: formatMs(metrics.executeMs),
+      audit: formatMs(metrics.auditMs),
     }),
   });
   rows.push({

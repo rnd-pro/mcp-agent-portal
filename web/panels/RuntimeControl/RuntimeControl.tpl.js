@@ -1,5 +1,6 @@
 import { html } from '@symbiotejs/symbiote';
 import { tPortal } from '../../common/localization.js';
+import '../MonitoringDashboard/monitoring-locales.js';
 
 // The panel chrome names the view, so the pane header holds the refresh action only.
 export default html`
@@ -23,6 +24,7 @@ export default html`
   <div class="rtc-instance-list" ref="instanceGrid" ${{ itemize: 'instances', 'item-tag': 'rc-instance-item' }}></div>
 
   <rc-runtime-activation></rc-runtime-activation>
+  <rc-desktop-release></rc-desktop-release>
 
   <section class="rtc-host">
     <sn-section-header heading="${tPortal('workspaces.title')}" process-inner-html="false">
@@ -39,6 +41,10 @@ export default html`
     </sn-section-header>
     <div class="rtc-summary" ref="hostSummary"></div>
     <div class="rtc-summary-note" ref="hostNotes"></div>
+    <sn-section-header heading="${tPortal('monitor.trends')}"></sn-section-header>
+    <div class="rtc-trends" ref="hostTrends"></div>
+    <sn-section-header heading="${tPortal('monitor.processes')}"></sn-section-header>
+    <div class="rtc-processes" ref="processes"></div>
     <sn-section-header heading="${tPortal('host.queue')}"></sn-section-header>
     <div class="rtc-instance-list" ref="hostQueue"></div>
     <sn-section-header heading="${tPortal('host.leases')}"></sn-section-header>

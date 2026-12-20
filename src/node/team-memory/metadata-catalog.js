@@ -26,8 +26,19 @@ const LIST_KEYS = {
  * @property {string[]} relatedContexts
  * @property {string[]} relatedSkills
  * @property {string[]} relatedWorkflows
+ * @property {string} [name]
+ * @property {string} [role]
+ * @property {string} [color]
+ * @property {string} [icon]
+ * @property {string} [resource_group]
+ * @property {string} [resourceGroup]
+ * @property {string} [group]
  */
 
+/**
+ * @param {string} value
+ * @returns {string}
+ */
 function unquote(value) {
   let text = String(value).trim();
   return /^(['"]).*\1$/.test(text) ? text.slice(1, -1) : text;

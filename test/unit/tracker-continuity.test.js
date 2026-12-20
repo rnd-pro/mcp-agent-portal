@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { createTrackerQueue } from '../../src/node/tracker-queue/tracker-queue.js';
+import { trackerBudget } from './fixtures/tracker-host.js';
 import { formatClaim, parseClaim } from '../../src/node/tracker-queue/tracker-rows.js';
 import { claimGeneration, createGenerationFence } from '../../src/node/runtime-continuity/generation.js';
 import { pinnedInstallation } from '../../src/node/plugins/tracker-queue/index.js';
@@ -90,6 +91,7 @@ describe('tracker intake continuity', () => {
   function queueFor(source, overrides = {}) {
     let installationId = overrides.installationId ?? 'inst-a';
     return createTrackerQueue({
+      readBudget: trackerBudget,
       source,
       dispatcher: overrides.dispatcher ?? fakeDispatcher(),
       workerId: 'worker-1',
@@ -273,7 +275,7 @@ describe('tracker intake continuity', () => {
     assert.equal(doneWrites(source).length, 0, 'no completion from the owner that lost the claim');
   });
 
-  it('refuses every row write of an older generation, so the new generation writes the completion once', async () => {
+  function nextFence() {
     let stateDir = path.join(tmpDir, 'portal-state');
     let identity = {
       commit: 'a'.repeat(40),
@@ -281,10 +283,158 @@ describe('tracker intake continuity', () => {
       stateSchema: 1,
       releaseDir: tmpDir,
     };
-    let first = claimGeneration({
-      stateDir,
-      identity,
+    let { generation } = claimGeneration({ stateDir, identity });
+    return createGenerationFence({ stateDir, generation });
+  }
+
+  for (let point of ['settlement', 'start acknowledgement']) {
+    it(`hands off during ${point} without a stale start or a second claim`, async () => {
+      let source = memorySource([{ id: 'A', title: 'Check queue', assignee: 'worker-1', status: 'New' }]);
+      let old = fakeDispatcher();
+      let current = fakeDispatcher();
+      let successor;
+      let config = { claimedPatch: { status: 'In progress' }, eligibleStatuses: ['New'] };
+      let handover = () => {
+        successor = queueFor(source, { ...config, dispatcher: current, fence: nextFence() });
+      };
+      let update = source.updateRow;
+      source.updateRow = async (key, patch) => {
+        await update(key, patch);
+        if (patch.status === 'In progress' && point === 'start acknowledgement') handover();
+      };
+      let queue = queueFor(source, {
+        ...config,
+        dispatcher: old,
+        fence: nextFence(),
+        sleep: async () => {
+          if (point === 'settlement') handover();
+        },
+      });
+      await assert.rejects(queue.poll(), { code: 'generation_fenced' });
+      let expected = point === 'settlement' ? 'claiming' : 'claimed';
+      assert.equal(journalOf().read().tasks.A.state, expected);
+      assert.deepEqual(old.starts, []);
+      let claim = source.records[0].claim;
+      await successor.poll();
+      assert.deepEqual(current.starts, ['A']);
+      assert.equal(source.records[0].claim, claim);
+      assert.equal(source.records[0].status, 'In progress');
+      current.statuses.set('session-A', 'done');
+      await successor.poll();
+      await successor.poll();
+      assert.equal(doneWrites(source).length, 1);
     });
+  }
+
+  it('retries an unwritten start status for the original claim only', async () => {
+    let source = memorySource([{ id: 'A', title: 'Check queue', assignee: 'worker-1', status: 'New' }]);
+    let update = source.updateRow;
+    let dispatcher = fakeDispatcher();
+    let config = { dispatcher, claimedPatch: { status: 'In progress' } };
+    let queue = queueFor(source, { ...config, fence: nextFence() });
+    source.updateRow = async (key, patch) => {
+      if (patch.status) throw new Error('offline');
+      await update(key, patch);
+    };
+    await assert.rejects(queue.poll(), /offline/);
+    let claim = source.records[0].claim;
+    assert.equal(source.records[0].status, 'New');
+    assert.deepEqual(dispatcher.starts, []);
+    source.updateRow = update;
+    let successor = queueFor(source, { ...config, fence: nextFence() });
+    let missing = source.records.pop();
+    await successor.poll();
+    assert.deepEqual(dispatcher.starts, []);
+    assert.equal(journalOf().read().tasks.A.state, 'claimed');
+    source.records.push(missing);
+    await successor.poll();
+    assert.equal(source.records[0].status, 'In progress');
+    assert.equal(source.records[0].claim, claim);
+    assert.deepEqual(dispatcher.starts, ['A']);
+  });
+
+  it('records an acknowledged result once after handover and holds conflicting evidence', async () => {
+    let source = memorySource([{ id: 'A', title: 'Check queue', assignee: 'worker-1', status: 'New' }]);
+    let dispatcher = fakeDispatcher();
+    let deliveries = [];
+    dispatcher.delivered = delivery => deliveries.push(delivery);
+    let config = {
+      dispatcher,
+      fields: { claim: 'note', notification: 'note', session: 'answer', output: 'answer' },
+    };
+    let first = queueFor(source, { ...config, fence: nextFence() });
+    await first.poll();
+    let answer = 'The original\nresult.';
+    dispatcher.statuses.set('session-A', { state: 'done', output: answer });
+    let update = source.updateRow;
+    let successor;
+    source.updateRow = async (key, patch) => {
+      await update(key, patch);
+      successor = queueFor(source, { ...config, fence: nextFence() });
+    };
+    await assert.rejects(first.poll(), { code: 'generation_fenced' });
+    let pending = journalOf().read().tasks.A;
+    assert.equal(pending.state, 'running');
+    assert.ok(!JSON.stringify(pending).includes('original'));
+    assert.deepEqual(deliveries, []);
+    let row = source.records[0];
+    let unchanged = { ...row };
+    let writes = source.writes.length;
+    source.records.push({ ...unchanged });
+    let duplicate = await successor.poll();
+    assert.equal(duplicate.skipped[0].reason, 'delivery_unconfirmed');
+    assert.deepEqual(deliveries, []);
+    source.records.pop();
+    for (let change of [
+      { answer: answer.replace('\n', ' ') },
+      { assignee: 'another' },
+      { title: 'Changed' },
+      { status: 'Paused' },
+      { note: 'Manual edit' },
+    ]) {
+      Object.assign(row, unchanged, change);
+      let result = await successor.poll();
+      assert.equal(result.skipped[0].reason, 'delivery_unconfirmed');
+      assert.deepEqual(deliveries, []);
+    }
+    Object.assign(row, unchanged);
+    await successor.poll();
+    await successor.poll();
+    assert.equal(source.writes.length, writes);
+    assert.equal(journalOf().read().tasks.A.state, 'done');
+    assert.deepEqual(dispatcher.starts, ['A']);
+    assert.deepEqual(deliveries, [{
+      taskId: 'A',
+      sessionId: 'session-A',
+      revision: 1,
+      state: 'done',
+      output: answer,
+    }]);
+  });
+
+  it('rejects an event observed before the handover and lets the next generation deliver it', async () => {
+    let source = memorySource([{ id: 'A', title: 'Queue', assignee: 'worker-1', status: 'New' }]);
+    let dispatcher = fakeDispatcher();
+    let read = source.listRows;
+    let successor;
+    source.listRows = async () => {
+      let rows = await read();
+      if (rows[0].fields.status === 'Paused' && !successor) {
+        successor = queueFor(source, { dispatcher, fence: nextFence() });
+      }
+      return rows;
+    };
+    let first = queueFor(source, { dispatcher, fence: nextFence() });
+    await first.poll();
+    source.records[0].status = 'Paused';
+    await assert.rejects(first.poll(), { code: 'generation_fenced' });
+    assert.deepEqual(dispatcher.events, []);
+    await successor.poll();
+    await successor.poll();
+    assert.deepEqual(dispatcher.events.map(event => event.kind), ['pause']);
+  });
+
+  it('refuses row writes of an older generation and lets the next one finish once', async () => {
     let source = memorySource([
       {
         title: 'Build the thing',
@@ -295,36 +445,22 @@ describe('tracker intake continuity', () => {
     let oldDispatcher = fakeDispatcher();
     let oldQueue = queueFor(source, {
       dispatcher: oldDispatcher,
-      fence: createGenerationFence({
-        stateDir,
-        generation: first.generation,
-      }),
+      fence: nextFence(),
     });
     await oldQueue.poll();
     let taskId = source.records[0].id;
 
-    // The successor claims the state while the old backend is inside a poll: its result arrives late.
-    let second = claimGeneration({
-      stateDir,
-      identity,
-    });
+    let fence = nextFence();
     oldDispatcher.statuses.set(`session-${taskId}`, 'done');
     let writesBefore = source.writes.length;
-    try {
-      await oldQueue.poll();
-    } catch (error) {
-      assert.equal(error.code, 'generation_fenced');
-    }
+    assert.equal((await oldQueue.poll()).busy, true);
     assert.equal(source.writes.length, writesBefore, 'the old generation writes nothing');
 
     let newDispatcher = fakeDispatcher();
     newDispatcher.statuses.set(`session-${taskId}`, 'done');
     let newQueue = queueFor(source, {
       dispatcher: newDispatcher,
-      fence: createGenerationFence({
-        stateDir,
-        generation: second.generation,
-      }),
+      fence,
     });
     await newQueue.poll();
     await newQueue.poll();

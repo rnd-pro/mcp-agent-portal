@@ -262,6 +262,8 @@ describe('workflow board: resource waiting is not failure (F2)', () => {
     assert.equal(service.getCard(cooling.id).lifecycle, 'queued');
     assert.deepEqual(runsOf(cooling.id), []);
     assert.equal(waitingOf(cooling.id).dueAt, COOLDOWN_UNTIL);
+    service.replyToCard({ cardId: cooling.id, body: 'Additional context.', resolve: false });
+    assert.equal(entryOf(cooling.id).notBefore, COOLDOWN_UNTIL);
 
     pool.answer = null;
     let callsBefore = pool.calls.length;
@@ -341,7 +343,7 @@ describe('workflow board: resource waiting is not failure (F2)', () => {
     assert.equal(entryOf(card.id), null);
   });
 
-  it('stops a card whose route is refused in the decision lane, with no recovery or retry', async () => {
+  it('stops a card whose route is refused in its current stage, with no recovery or retry', async () => {
     let card = readyCard('guarded');
     enqueue(card);
     let message = '❌ Model claude-opus-5-5 is tier premium, above the allowed tier. Nothing was started.';
@@ -353,11 +355,11 @@ describe('workflow board: resource waiting is not failure (F2)', () => {
     let drain = await service.drainWorkflowQueue(board.id, {});
     assert.equal(drain.admitted.length, 0);
     let current = service.getCard(card.id);
-    assert.equal(current.columnId, 'needs-decision');
+    assert.equal(current.columnId, 'ready');
     assert.equal(current.lifecycle, 'idle');
     assert.deepEqual(current.recoveryFlags, [], 'no needs_audit: recovery must not retry a refused route');
-    assert.equal(current.metadata.escalation.kind, 'needs_decision');
-    assert.match(current.metadata.escalation.lastEscalation.detail, /refused the orchestrate route of guarded \(routing tier_guard\)/);
+    assert.equal(current.metadata.orchestratorBlock.cause, 'orchestrator_route_refused');
+    assert.match(current.metadata.orchestratorBlock.detail, /refused the orchestrate route of guarded \(routing tier_guard\)/);
     assert.equal(current.metadata.routeRefusal.reason, 'tier_guard');
     let [run] = runsOf(card.id);
     assert.equal(run.status, 'failed');
@@ -372,8 +374,8 @@ describe('workflow board: resource waiting is not failure (F2)', () => {
     await service.reconcileWorkflowRuntimeTasks({ boardId: board.id }, new Map(), { drive: true });
     clock += 10 * 60_000;
     await service.reconcileWorkflowRuntimeTasks({ boardId: board.id }, new Map(), { drive: true });
-    assert.equal(pool.calls.length, 1, 'nothing is delegated again until a human decides');
-    assert.equal(service.getCard(card.id).columnId, 'needs-decision');
+    assert.equal(pool.calls.length, 1, 'nothing is delegated again until new input');
+    assert.equal(service.getCard(card.id).columnId, 'ready');
   });
 
   it('returns an audit whose provider is disabled to the orchestrator instead of re-driving it', async () => {

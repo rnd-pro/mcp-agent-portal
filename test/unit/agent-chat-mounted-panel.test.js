@@ -232,6 +232,30 @@ describe('AgentChat model settings events', () => {
 });
 
 describe('AgentChat dashboard bus listeners', () => {
+  it('keeps unsent text and files with their chat and drops only the deleted draft', async () => {
+    let panel = mountPanel();
+    server.releaseMetadata();
+    await openChat('plain');
+    panel.$.inputVal = 'Agent Portal history';
+    panel.$.attachedContext = [{ type: 'file', path: 'web/services/chat-run.js' }];
+    await openChat('other');
+    assert.equal(panel.$.inputVal, '');
+    assert.deepEqual(panel.$.attachedContext, []);
+    panel.$.inputVal = 'Agent Portal board';
+    await openChat('plain');
+    assert.equal(panel.$.inputVal, 'Agent Portal history');
+    assert.equal(panel.$.attachedContext[0]?.path, 'web/services/chat-run.js');
+    emit('chat-deleted', { id: 'other' });
+    await openChat('plain');
+    assert.equal(panel.$.inputVal, 'Agent Portal history');
+    await openChat('other');
+    assert.equal(panel.$.inputVal, '');
+    emit('chat-deleted', { id: 'plain' });
+    await openChat('plain');
+    assert.equal(panel.$.inputVal, '');
+    assert.deepEqual(panel.$.attachedContext, []);
+  });
+
   /** Count the panel handlers each bus event reaches, per panel. */
   function spyBusHandlers() {
     let calls = [];

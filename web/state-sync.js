@@ -10,6 +10,10 @@
  *   stateSync.connect();
  */
 import { createStateSync } from 'symbiote-ui/core';
+import { followShell, portalCycle } from './services/portal-client.js';
+
+let stopShell;
+let shellStatus = 'idle';
 
 const _sync = createStateSync();
 /** @type {Set<(status: string) => void>} */
@@ -22,7 +26,7 @@ const _statusListeners = new Set();
  */
 function onStatus(callback) {
   _statusListeners.add(callback);
-  callback(_sync.status);
+  callback(portalCycle ? shellStatus : _sync.status);
   return () => _statusListeners.delete(callback);
 }
 
@@ -76,6 +80,14 @@ function _checkVersion(serverVersion) {
 }
 
 function connect() {
+  if (portalCycle) {
+    stopShell ??= followShell(_sync, status => {
+      if (status === shellStatus) return;
+      shellStatus = status;
+      for (let callback of _statusListeners) callback(status);
+    });
+    return;
+  }
   let proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
   let url = `${proto}//${location.host}/ws/state`;
   _sync.connect(url, {
@@ -89,12 +101,42 @@ function connect() {
 }
 
 function disconnect() {
+  stopShell?.();
+  stopShell = null;
+  shellStatus = 'idle';
   _sync.disconnect();
 }
 
+const ACTIVITY_KEYS = new Set(['workflowCards', 'workflowBoards', 'workflowRuns']);
+let activity;
+let readers = 0;
+let unsubscribeActivity;
+
+function isActivity(key) {
+  return portalCycle && ACTIVITY_KEYS.has(key.split('/')[0]);
+}
+
+function subscribe(key, callback) {
+  if (!isActivity(key)) return _sync.on(key, callback);
+  if (!readers++) {
+    activity = createStateSync();
+    unsubscribeActivity = followShell(activity, () => {}, 'activity');
+  }
+  let off = activity.on(key, callback);
+  return () => {
+    if (!off) return;
+    off();
+    off = null;
+    if (!--readers) {
+      unsubscribeActivity();
+      activity = null;
+    }
+  };
+}
+
 export const stateSync = {
-  on: _sync.on,
-  get: _sync.get,
+  on: subscribe,
+  get: key => isActivity(key) ? activity?.get(key) : _sync.get(key),
   commit: _sync.commit,
   onStatus,
   connect,

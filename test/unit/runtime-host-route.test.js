@@ -3,11 +3,15 @@
 // The ledger is a temporary directory with an injected clock, process table and metrics; nothing is signalled.
 import { afterEach, beforeEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import { setImmediate as settle } from 'node:timers/promises';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
 import { createRuntimeRoutes } from '../../src/node/server/api-routes-runtime.js';
+import { currentHostSnapshot, hostFeed, notifyHostSettings } from '../../src/node/host-feed.js';
+import { createViewPublisher } from '../../src/node/proxy/portal-views.js';
 import { SlotLedger } from '../../packages/agent-pool-mcp/src/runner/slot-ledger.js';
 import { injectedSignals } from '../../packages/agent-pool-mcp/src/operations/host-signals.js';
 import { OperationLedger } from '../../packages/agent-pool-mcp/src/operations/operation-ledger.js';
@@ -23,6 +27,56 @@ const SIGNALS = injectedSignals({
   swapTotalMb: 7168,
   swapUsedMb: 100,
   diskFreeMb: 100_000,
+});
+
+it('shares the host sampler and retains a quota hold across a slow sample and reset', async () => {
+  let graph = new EventEmitter();
+  let proxy = {};
+  let first = Promise.withResolvers();
+  let reads = 0;
+  let reset = Date.now() + 3600000;
+  let week = { window: 'seven_day', resetsAt: reset, utilization: 0.2, units: null };
+  let quota = { provider: 'local', known: true, windows: [week] };
+  let host = { signals: SIGNALS, sampledAt: SIGNALS.sampledAt };
+  let readers = {
+    host: () => ++reads === 1 ? first.promise : { ...host, sampledAt: host.sampledAt + reads },
+    quota: () => quota,
+    runtime: () => ({ server: { uptime: reads } }),
+    workspaces: () => ({ items: [] }),
+  };
+  let updates = [];
+  let failures = [];
+  let views = createViewPublisher({ graph, proxy, sources: { host: args => hostFeed({ ...args, readers }) } });
+  let subscribe = () => views.open('local', { view: 'host' }, null,
+    item => updates.push(item), error => failures.push(error));
+  try {
+    let stopOne = subscribe();
+    let stopTwo = subscribe();
+    assert.equal(reads, 1);
+    stopOne();
+    quota = { ...quota, status: 'rejected', window: 'five_hour', resetsAt: reset };
+    graph.emit('commit', { ops: [{ path: 'tasks/a', value: { status: 'done' } }] });
+    quota = { ...quota, resetsAt: Date.now() - 1 };
+    notifyHostSettings();
+    notifyHostSettings();
+    first.resolve(host);
+    await settle();
+    assert.deepEqual(failures, []);
+    assert.equal(reads, 2);
+    assert.equal(updates.length, 3);
+    assert.equal(updates[0].kind, 'snapshot');
+    assert.equal(updates[1].ops[0].set.quota.status, 'rejected');
+    assert.deepEqual(updates[2].ops[0].set.quota.windows, [week]);
+    assert.equal(updates[2].ops[0].set.quota.status, undefined);
+    assert.ok(currentHostSnapshot(proxy));
+    stopTwo();
+    notifyHostSettings();
+    assert.equal(reads, 2);
+    assert.equal(graph.listenerCount('commit'), 0);
+    assert.equal(currentHostSnapshot(proxy), null);
+  } finally {
+    views.close();
+  }
 });
 
 async function getHost(routes) {
@@ -98,6 +152,25 @@ describe('GET /api/runtime/host', () => {
 
   afterEach(() => {
     fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('sees budget changes before the next grant without cancelling an existing operation', async () => {
+    let routes = createRuntimeRoutes({ proxyManager: null, projectRoot: dir, operations });
+    await request(700, 'build', 'running');
+    policy = resolveHostResourcesPolicy({ budgetPercent: 0 });
+    await request(701, 'light-test', 'pending');
+    let held = (await getHost(routes)).body;
+    assert.equal(held.budget.mode, 'hold');
+    assert.equal(held.budget.limit, 0);
+    assert.deepEqual(held.leases.map(item => item.taskId), ['running']);
+    assert.deepEqual(held.waiting.map(item => item.taskId), ['pending']);
+    policy = resolveHostResourcesPolicy({ budgetPercent: 50 });
+    await operations.reconcile();
+    let resumed = (await getHost(routes)).body;
+    assert.equal(resumed.budget.limit, 3);
+    assert.equal(resumed.capacity.budget.cpu, 5);
+    assert.equal(resumed.leases.length, 2);
+    assert.equal(resumed.waiting.length, 0);
   });
 
   it('reports leases, waiters with reasons, history and missing signals without command lines', async () => {

@@ -52,17 +52,17 @@ function getHealthStatus(proxyManager) {
 }
 
 /**
- * Build non-destructive runtime API routes.
+ * One reader shared by the HTTP routes and the subscribed host view.
  * @param {{ proxyManager: any, projectRoot: string, env?: NodeJS.ProcessEnv, config?: object, operations?: OperationLedger }} ctx
- * @returns {Record<string, (req: any, res: any) => void>}
+ * @returns {Record<string, Function>}
  */
-export function createRuntimeRoutes(ctx) {
+export function createRuntimeReader(ctx) {
   let { proxyManager, projectRoot, env = process.env, config = {} } = ctx;
   let operations = ctx.operations ?? null;
   let reconciledAt = 0;
 
   return {
-    'GET /api/runtime': (_req, res) => {
+    runtime() {
       let runtimeStatuses = listRuntimeStatuses({ projectRoot });
       let instances = getInstances(proxyManager);
       let health = getHealthStatus(proxyManager);
@@ -74,7 +74,7 @@ export function createRuntimeRoutes(ctx) {
         inactiveMcpServers: proxyManager?.inactiveServers,
       });
 
-      json(res, {
+      return {
         ok: true,
         server: {
           pid: process.pid,
@@ -86,8 +86,36 @@ export function createRuntimeRoutes(ctx) {
         devPlane,
         runtimeStatuses,
         instances,
-      });
+      };
     },
+
+    async host() {
+      operations ??= new OperationLedger();
+      if (Date.now() - reconciledAt >= RECONCILE_EVERY_MS) {
+        reconciledAt = Date.now();
+        await operations.reconcile();
+      }
+      return {
+        ok: true,
+        ...hostResourcesSnapshot({
+          operations,
+          historyLimit: HOST_HISTORY_LIMIT,
+        }),
+        modes: availableModes(),
+      };
+    },
+  };
+}
+
+/**
+ * @param {Parameters<typeof createRuntimeReader>[0]} ctx
+ * @returns {Record<string, (req: any, res: any) => void>}
+ */
+export function createRuntimeRoutes(ctx) {
+  let { proxyManager, projectRoot } = ctx;
+  let reader = createRuntimeReader(ctx);
+  return {
+    'GET /api/runtime': (_req, res) => json(res, reader.runtime()),
 
     'GET /api/runtime/health': (_req, res) => {
       let runtimeStatuses = listRuntimeStatuses({ projectRoot });
@@ -113,23 +141,9 @@ export function createRuntimeRoutes(ctx) {
       });
     },
 
-    // Host resources view: signals, operation queue and leases, history, agent slots. Leases of crashed
-    // holders are reconciled first, so a dead holder is not shown as running.
     'GET /api/runtime/host': async (_req, res) => {
       try {
-        operations ??= new OperationLedger();
-        if (Date.now() - reconciledAt >= RECONCILE_EVERY_MS) {
-          reconciledAt = Date.now();
-          await operations.reconcile();
-        }
-        json(res, {
-          ok: true,
-          ...hostResourcesSnapshot({
-            operations,
-            historyLimit: HOST_HISTORY_LIMIT,
-          }),
-          modes: availableModes(),
-        });
+        json(res, await reader.host());
       } catch (error) {
         json(res, {
           ok: false,

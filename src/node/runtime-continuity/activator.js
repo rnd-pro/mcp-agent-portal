@@ -26,6 +26,11 @@ function logFileFor(stateDir, id) {
   return path.join(continuityDir(stateDir), 'logs', `${id}.backend.log`);
 }
 
+function isDesktopRelease(releaseDir) {
+  return typeof releaseDir === 'string' &&
+    releaseDir.split(path.sep).some(part => part.endsWith('.app'));
+}
+
 /**
  * Start a release as the next generation and wait for its health gate.
  * @param {object} options
@@ -108,6 +113,9 @@ async function rollBack(stateDir, record, handoverStart, reason, failedIdentity)
 export async function runActivation(stateDir, id) {
   let record = readActivation(stateDir, id);
   if (!record) throw new Error(`Activation ${id} is not recorded.`);
+  if (isDesktopRelease(record.previous.releaseDir) || isDesktopRelease(record.candidate.releaseDir)) {
+    throw new Error('Managed desktop releases require Runtime Control and the desktop recovery helper.');
+  }
   if (record.phase !== 'drained') throw new Error(`Activation ${id} is ${record.phase}, not drained.`);
   let handoverStart = Date.now();
   advanceActivation(stateDir, id, 'stopping', handoverStart);
@@ -168,6 +176,9 @@ export async function runOfflineRollback({ stateDir, releaseDir, port, projectRo
   let latest = listActivations(stateDir)[0] ?? null;
   let target = releaseDir ?? latest?.previous.releaseDir ?? readGeneration(stateDir)?.releaseDir;
   if (!target) throw new Error('No release to start: give --release-dir.');
+  if (isDesktopRelease(target) || isDesktopRelease(readGeneration(stateDir)?.releaseDir)) {
+    throw new Error('Use the desktop recovery helper for a managed desktop installation.');
+  }
   let release = {
     commit: readBuildIdentity(target).commit,
     releaseDir: target,

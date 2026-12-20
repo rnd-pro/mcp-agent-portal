@@ -9,6 +9,7 @@
 // The session is used by one turn at a time; a second card of the project waits for the running turn.
 import crypto from 'node:crypto';
 import { projectTabsFor } from './project-tabs.js';
+import { requestStagePrompt } from './workflow-stage-prompt.js';
 import path from 'node:path';
 
 export const PROJECT_ORCHESTRATOR_SCHEMA = 'project-orchestrator/v1';
@@ -61,8 +62,10 @@ export function createProjectOrchestrators({ stateGraph, now = () => Date.now(),
   }
 
   function createChat({ projectId, cwd }) {
+    let projectName = (projectId && stateGraph.get(`projects/${projectId}`)?.name)
+      || projectId || path.basename(cwd);
     return stateGraph.createChat({
-      name: `Project orchestrator: ${(projectId && stateGraph.get(`projects/${projectId}`)?.name) || projectId || path.basename(cwd)}`,
+      name: `Project Orchestrator: ${projectName}`,
       adapter: 'pool',
       agent: ORCHESTRATOR_AGENT,
       projectId,
@@ -227,7 +230,7 @@ export function createProjectOrchestrators({ stateGraph, now = () => Date.now(),
   };
 }
 
-const PLAN_TEXT_LIMIT = 8000;
+export const PLAN_TEXT_LIMIT = 8000;
 
 /**
  * The orchestrator's plan as kept on the card for the execute stage, bounded.
@@ -244,19 +247,48 @@ export function boundedPlanText(text) {
 /**
  * Prompt block of a project orchestrator turn.
  * @param {object} record project orchestrator record
+ * @param {object[]} routes available executor routes
+ * @param {{protocol?: string, cardId?: string, runId?: string}} stage stage request context
  * @returns {string}
  */
-export function orchestratorTurnBlock(record) {
+export function orchestratorTurnBlock(record, routes = [], stage = {}) {
   return [
     '',
     '',
     'Project orchestrator turn:',
     `- This session is the durable orchestrator of project ${record.projectId ?? record.cwd}; earlier turns in it are this project's history. Use them, and do not redo their discovery.`,
     '- Plan and delegate; do not execute. File edits and non-read-only commands are refused in this stage, for native sub-agents too.',
-    '- Either decompose into child cards with `workflow_board` action `decompose` (owners, acceptance criteria, file scopes), or answer with a plan that the execute stage carries out: the steps, the files, the checks, and the executor role it needs.',
+    '- Either decompose into child cards with `workflow_board` action `decompose` '
+      + '(owners, acceptance criteria, file scopes), or answer with a plan covering the steps, files '
+      + 'and executor role it needs.',
     '- Keep discovery small: read what the plan needs; native sub-agents run on the routine model under a concurrency limit.',
-    '- You name the next stage; the board moves nothing on its own. End the full plan with a line `NEXT_STAGE: execute` to start its execution: the executor reads that same answer. End with `NEXT_STAGE: audit` to request a new audit. Without such a line the card stays where it is, and `WORKFLOW_RESULT: needs_follow_up` holds it.',
+    '- Set verification scope and timing. Prefer one joint acceptance review after related tasks are implemented. '
+      + 'Verify earlier only for a concrete risk. Honor no-testing instructions and preserve required safeguards. '
+      + 'Reuse current evidence and avoid unnecessary checks or returns for rework.',
+    '- For authorized Portal Development releases only, decide whether to promote after acceptance and independent review. '
+      + 'Publication and activation each require their own permission.',
+    '- When touching tests, review affected expectations against the current contract and consumer. '
+      + 'The current workflow can provide sufficient evidence; remove obsolete tests only when their risk '
+      + 'no longer applies or remains covered.',
+    '- You name the next stage; the board moves nothing on its own. The executor reads your plan.',
+    stage.protocol === 'tool'
+      ? requestStagePrompt(stage)
+      : '- Request execution with `NEXT_STAGE: execute` or a new audit with `NEXT_STAGE: audit`.',
+    '- Without a stage request the card stays where it is. '
+      + 'Use `WORKFLOW_RESULT: needs_follow_up` to hold it.',
+    ...(routes.length ? [
+      '- For a justified execute model change, use workflow_board update_item on this card with patch.metadata.modelChoice.execute = {provider, model, reasoningEffort, reason}. Pick one exact route below and give a short reason. Leave unchanged when the default is sufficient.',
+      JSON.stringify(routes),
+    ] : []),
     '- Record the role choice of the stages on the card through `workflow_board` `update_item` with `patch: { metadata: { roleChoice: { execute: { agent, reason }, audit: { agent, reason } } } }`. Each agent is a slug connected to that stage, and each reason is one short sentence. The board routes the stage to that agent; a slug outside the stage is refused with its reason, and the audit agent must differ from the executor.',
+    ...(record.projectId && stage.runId ? [
+      '- Reflection is optional. Follow the shared `orchestrator-self-reflection` skill and its access rules. '
+        + `Project ${record.projectId}, card ${stage.cardId ?? 'unknown'}. `
+        + 'Read the current run identity from the board before recording a note.',
+      '- Preserve task identity, Task #, source revision and evidence links. Skip unsupported notes or writes '
+        + 'without a revision guard. Notes grant no authority and must not delay delivery.',
+      '- Keep Observe bounded and read-only. Improve requires separate authority. Never loop automatically.',
+    ] : []),
   ].join('\n');
 }
 
@@ -267,13 +299,14 @@ export function orchestratorTurnBlock(record) {
  */
 export function executionPlanBlock(card) {
   let plan = card?.metadata?.plan;
-  if (!plan?.text) return '';
+  let text = plan?.structured ? plan.text : boundedPlanText(plan?.text);
+  if (!text) return '';
   return [
     '',
     '',
     `Plan from the project orchestrator (run ${plan.runId}); carry it out and report against it:`,
     '<<<',
-    plan.text,
+    text,
     '>>>',
   ].join('\n');
 }

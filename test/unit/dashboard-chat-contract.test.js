@@ -41,10 +41,10 @@ describe('dashboard chat route', () => {
 
     assert.match(source, /function chatPatchId\(value\)/);
     assert.match(source, /function scheduleCreatedChatRefresh\(detail = \{\}\)/);
-    assert.match(source, /dashEmit\("chats-updated", \{ \.\.\.emitDetail, hydrated: true \}\);/);
-    assert.match(source, /dashEmit\("chat-created", \{ id: emitDetail\.id, source: "monitor" \}\);/);
-    assert.match(source, /scheduleCreatedChatRefresh\(\{ id: chatId, path: o\.params\.path \}\);/);
-    assert.match(source, /dashEmit\("chat-updated", \{ id: chatId, source: "monitor" \}\);/);
+    assert.match(source, /dashEmit\(['"]chats-updated['"], \{ \.\.\.emitDetail, hydrated: true \}\);/);
+    assert.match(source, /dashEmit\(['"]chat-created['"], \{ id: emitDetail\.id, source: ['"]monitor['"] \}\);/);
+    assert.match(source, /scheduleCreatedChatRefresh\(\{ id: chatId, path: params\.path \}\);/);
+    assert.match(source, /dashEmit\(['"]chat-updated['"], \{ id: chatId, source: ['"]monitor['"] \}\);/);
     assert.doesNotMatch(source, /scheduleChatRefresh/);
     assert.match(
       readSource('web/components/ChatSidebar/ChatSidebar.js'),
@@ -56,7 +56,7 @@ describe('dashboard chat route', () => {
     assert.match(routesSource, /sg\.appendChatMessage\(chatId, \{ role, text \}\);[\s\S]*broadcastChatUpdate\(chatId\);/);
     assert.match(routesSource, /sg\.replaceChatMessages\(chatId, mergeClientChatMessages\(stored\.messages, cleaned\)\);[\s\S]*broadcastChatUpdate\(chatId\);/);
     assert.match(routesSource, /updateChatSettings\(getGraph\(\), id, updates, 'http'\);[\s\S]*broadcastChatUpdate\(id\);/);
-    assert.match(serverSource, /let projectRoutes = createProjectRoutes\(\{ proxyManager \}\);/);
+    assert.match(serverSource, /let projectRoutes = createProjectRoutes\(\{ proxyManager, identityFor \}\);/);
   });
 
   it('groups global chat navigation by project metadata', () => {

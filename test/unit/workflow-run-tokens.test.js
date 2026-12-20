@@ -8,6 +8,8 @@ import { DEFAULT_WORKFLOW_BOARD_ID, normalizeWorkflowRunInput } from '../../src/
 import { StateGraph } from '../../src/node/state-graph.js';
 import { createWorkflowBoardService } from '../../src/node/workflow-board-service.js';
 import { humanPrincipal } from '../../src/node/server/principal.js';
+import { cardUsageShares } from '../../src/iso/workflow-card-facts.js';
+import { subscriptionReport } from '../../web/panels/MonitoringDashboard/subscription-report.js';
 
 describe('workflow run token total — schema', () => {
   it('persists a non-negative integer token total and rejects junk', () => {
@@ -91,6 +93,28 @@ describe('workflow runtime reconcile — token aggregation', () => {
     let run = sg.get(`workflowRuns/${runId}`);
     assert.equal(run.status, 'completed');
     assert.equal(run.tokens, 15400);
+  });
+
+  it('reports observed billing on the card and monitor, including evidence after settlement', async () => {
+    let runId = plantRunningCard('billing', ['t']);
+    let route = { provider: 'codex', billingPolicy: 'any', billing: 'unknown' };
+    sg.merge(`workflowRuns/${runId}`, { routing: route });
+    let settle = async billing => {
+      let task = { id: 't', status: 'done', completedAt: 1400, tokens: 71, routing: { ...route, billing } };
+      await service.reconcileWorkflowRuntimeTasks({}, new Map([['t', task]]));
+      let run = sg.get(`workflowRuns/${runId}`);
+      assert.equal(run.routing.billingPolicy, 'any');
+      let report = subscriptionReport({ workflowRuns: { [runId]: run }, tasks: { t: task } });
+      return { shares: cardUsageShares([run]), monitored: report.totals.tokens };
+    };
+    let pending = await settle('unknown');
+    assert.equal(pending.shares.unknownBillingTokens, 71);
+    assert.equal(pending.shares.otherBillingTokens, 0);
+    assert.equal(pending.monitored, null);
+    let observed = await settle('subscription');
+    assert.equal(observed.shares.subscriptionTokens, 71);
+    assert.equal(observed.monitored, 71);
+    assert.equal(observed.shares.cost, null);
   });
 
   it('reads the stats.total_tokens fallback shape', async () => {

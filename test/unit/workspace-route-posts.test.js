@@ -22,7 +22,7 @@ afterEach(() => {
 });
 
 describe('workspace routes: one POST /api/ui per changed key (P4)', () => {
-  it('sends a route once and not again while the synced state holds it', () => {
+  it('serializes changes to each route while a previous save is pending', async () => {
     __stateSyncTest.applySnapshot({ v: Date.now(), state: { ui: { workspaces: {} } } });
     let route = '#explorer/src/a.js?project=posts-a';
     rememberWorkspaceRoute(route);
@@ -34,6 +34,8 @@ describe('workspace routes: one POST /api/ui per changed key (P4)', () => {
     assert.equal(posted.length, 2);
 
     rememberWorkspaceRoute('#explorer/src/b.js?project=posts-a');
+    assert.equal(posted.length, 2);
+    await new Promise(resolve => setImmediate(resolve));
     assert.deepEqual(posted.slice(2).map((item) => item.path), [
       'ui/workspaces/posts-a/routeHash',
       'ui/workspaces/posts-a/sectionRoutes/explorer',

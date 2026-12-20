@@ -1,13 +1,11 @@
-// The result re-delivery of each running tracker queue, by task source id. A board card that reconcile_delivered
-// closes as delivered corrects its source row through the queue that owns the task's journal entry
-// (tracker-queue.js redeliver), mirroring the scope amendment registry (amendments.js).
-
-/** @type {Map<string, (args: {taskId: string, sessionId: string, output?: string|null}) => Promise<{ok: boolean, idempotent?: boolean, reason?: string}>>} */
-const redeliveries = new Map();
+/** @typedef {ReturnType<typeof import('./redeliver.js').createRedeliver>} Redeliver */
+/** @type {Map<string, Redeliver>} */
+let redeliveries = new Map();
 
 /**
  * @param {string} sourceId
- * @param {(args: {taskId: string, sessionId: string, output?: string|null}) => Promise<{ok: boolean, idempotent?: boolean, reason?: string}>} redeliver
+ * @param {Redeliver} redeliver
+ * @returns {void}
  */
 export function registerRedelivery(sourceId, redeliver) {
   redeliveries.set(sourceId, redeliver);
@@ -15,6 +13,7 @@ export function registerRedelivery(sourceId, redeliver) {
 
 /**
  * @param {string} sourceId
+ * @returns {void}
  */
 export function unregisterRedelivery(sourceId) {
   redeliveries.delete(sourceId);
@@ -22,6 +21,7 @@ export function unregisterRedelivery(sourceId) {
 
 /**
  * @param {string|null|undefined} sourceId
+ * @returns {Redeliver|null}
  */
 export function redeliveryFor(sourceId) {
   return sourceId ? redeliveries.get(sourceId) ?? null : null;

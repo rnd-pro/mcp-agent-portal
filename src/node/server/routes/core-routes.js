@@ -3,9 +3,14 @@ import path from 'node:path';
 import { readConfig } from '../../config-store.js';
 import { getTeamMemoryRoot } from '../../../../packages/agent-pool-mcp/src/runtime/paths.js';
 import { assignCloudAgent } from '../../../../packages/agent-pool-mcp/src/tools/groups.js';
-import { getStateGraph } from '../../state-graph.js';
 import { getFlywheelStats } from '../../mlops/flywheel.js';
-import { discoverCodexModels, listAdapterTypes, getAgentList, getCloudAgentList, invalidateAgentList } from '../../adapters/index.js';
+import {
+  getAgentList,
+  getCloudAgentList,
+  invalidateAgentList,
+  listAdapterTypes,
+  prepareCodexMetadata,
+} from '../../adapters/index.js';
 import { REGISTRY, getRegistryByCategory } from '../marketplace-registry.js';
 import { json, parseBody } from './http.js';
 import { runtimeIdentity } from '../../runtime-continuity/runtime-continuity.js';
@@ -133,9 +138,7 @@ export function createCoreRoutes(ctx) {
     },
 
     'GET /api/adapter/types': async (_req, res) => {
-      try {
-        await discoverCodexModels();
-      } catch {}
+      await prepareCodexMetadata();
       json(res, listAdapterTypes());
     },
 

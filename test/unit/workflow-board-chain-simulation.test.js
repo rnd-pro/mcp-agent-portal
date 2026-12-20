@@ -8,6 +8,7 @@ import { StateGraph } from '../../src/node/state-graph.js';
 import { createWorkflowBoardService } from '../../src/node/workflow-board-service.js';
 import { humanPrincipal } from '../../src/node/server/principal.js';
 import { decideTurn } from './support/sim-orchestrator.js';
+import { initAuditRepository } from './support/audit-repository.js';
 
 // Board chain simulation: drive the REAL reconcile tick (the exact production cycle) over the
 // default autonomous board with a virtual clock and a simulated agent-pool, enumerating worker
@@ -40,6 +41,10 @@ const OUTCOMES = {
   exec_ok: { status: 'completed', text: 'Work complete.\nWORKFLOW_RESULT: completed', writeFile: true },
   exec_fail: { status: 'failed', text: 'Build exploded halfway through.' },
   exec_lost: { status: 'lost', text: null },
+  resume_and_request_audit: {
+    status: 'completed',
+    text: 'Resumed and finished the work.\nWORKFLOW_RESULT: completed\nNEXT_STAGE: audit',
+  },
   exec_block_human: {
     status: 'failed',
     text: 'WORKFLOW_RESULT: blocked\nESCALATION_KIND: needs_human\nESCALATION_DETAIL: Which API version should this target?',
@@ -99,7 +104,7 @@ describe('workflow board chain simulation (liveness to quiescence)', () => {
     let tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'workflow-chain-sim-'));
     fs.mkdirSync(path.join(tmpDir, 'chats'), { recursive: true });
     let repo = path.join(tmpDir, 'repo');
-    fs.mkdirSync(repo, { recursive: true });
+    initAuditRepository(repo);
     let sg = new StateGraph({
       snapshotPath: path.join(tmpDir, 'state.json'),
       walPath: path.join(tmpDir, 'state.wal'),
@@ -155,7 +160,7 @@ describe('workflow board chain simulation (liveness to quiescence)', () => {
     let idleJumps = 0;
 
     let applyOutcome = async (task) => {
-      let decision = await decideTurn(service, sg, task.id);
+      let decision = await decideTurn(service, sg, task.id, queue[0]);
       let outcome = decision ? { status: 'completed', text: decision } : OUTCOMES[queue.shift() ?? filler];
       task.status = outcome.status;
       task.updatedAt = simNow;
@@ -238,6 +243,9 @@ describe('workflow board chain simulation (liveness to quiescence)', () => {
     if (card.columnId === decisionColumnId && card.metadata?.escalation) {
       return { state: 'parked', card };
     }
+    if (card.waiting?.reason === 'guard' && card.waiting.owner === 'orchestrator') {
+      return { state: 'guarded', card };
+    }
     return { state: 'frozen', card };
   }
 
@@ -280,7 +288,7 @@ describe('workflow board chain simulation (liveness to quiescence)', () => {
     assert.equal(verdict.closeKind, 'success');
   });
 
-  it('exhaustion chain: repeated audit failures end at one owner escalation, never frozen or shipped', async () => {
+  it('exhaustion chain: repeated audit failures stop at the return limit, never frozen or shipped', async () => {
     let result = await runChain([
       'exec_ok', 'audit_fail', 'exec_ok', 'audit_fail',
       'exec_ok', 'audit_fail', 'exec_ok', 'audit_fail',
@@ -288,13 +296,21 @@ describe('workflow board chain simulation (liveness to quiescence)', () => {
     ], { filler: 'audit_fail' });
     let verdict = assertLive(result, 'exhaustion');
     assert.notEqual(verdict.closeKind, 'success', 'a never-passing card must not ship');
-    assert.equal(verdict.state, 'parked', 'past the orchestrator return cap the owner decides');
-    assert.ok(verdict.card.metadata.ownerEscalation, 'the park is the board owner escalation');
+    assert.equal(verdict.state, 'guarded');
+    assert.equal(verdict.card.metadata.orchestratorBlock.cause, 'audit_rework');
+    assert.equal(verdict.card.columnId, 'quality-audit');
   });
 
   it('lost-run chain: a resumable interruption re-orchestrates and still ships', async () => {
-    let result = await runChain(['exec_lost', 'exec_ok', 'audit_pass']);
+    // The resumed turn is the orchestrator's decision. A bare completion would wait for the owner.
+    let result = await runChain(['exec_lost', 'resume_and_request_audit', 'audit_pass']);
     let verdict = assertLive(result, 'lost-run');
+    let runs = Object.values(result.sg.get('workflowRuns')).filter(run => run.roleRouting?.stage);
+    assert.deepEqual(runs.slice(0, 3).map(run => [run.roleRouting.stage, run.status]), [
+      ['orchestrate', 'error'],
+      ['orchestrate', 'completed'],
+      ['audit', 'completed'],
+    ]);
     assert.equal(verdict.state, 'terminal');
     assert.equal(verdict.closeKind, 'success');
   });

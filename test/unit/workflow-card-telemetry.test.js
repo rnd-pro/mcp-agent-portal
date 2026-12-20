@@ -54,7 +54,11 @@ describe('workflow card telemetry helpers', () => {
       ],
     };
     assert.equal(latestRun(card).id, 'r2');
-    assert.equal(latestRun({ runs: [{ id: 'a', updatedAt: '2020-01-01T00:01:00.000Z' }, { id: 'b', updatedAt: '2020-01-01T00:09:00.000Z' }] }).id, 'b');
+    let older = { id: 'a', updatedAt: '2020-01-01T00:01:00.000Z' };
+    let newer = { id: 'b', updatedAt: '2020-01-01T00:09:00.000Z' };
+    let records = [older, newer].map(run => ({ ...run, updatedAt: Date.parse(run.updatedAt) }));
+    assert.equal(latestRun({ runs: [older, newer] }).id, 'b');
+    assert.equal(latestRun({ runs: records }).id, 'b');
     assert.equal(latestRun({}), null);
   });
 

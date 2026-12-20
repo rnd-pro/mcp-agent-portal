@@ -11,10 +11,12 @@
 // - Identity is never guessed: an ambiguous or unregistered project stays unresolved for MAIN to decide, and
 //   nothing is registered on MAIN's behalf.
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
 const RECENT_ASSIGNMENTS = 50;
+const SEEN_RECEIPT_LIMIT = 512;
 const SOURCE = 'project-tabs';
 
 function textOrNull(value) {
@@ -386,17 +388,34 @@ export function createProjectTabs({
     return known;
   }
 
-  /**
-   * The owner looked at the project's board: its settled results are seen.
-   * @param {string} id
-   * @returns {boolean}
-   */
-  function markSeen(id) {
-    if (!project(id)) return false;
-    write(id, {}, {
-      seenAt: now(),
-    }, SOURCE);
-    return true;
+  // The command and its original acknowledgement share one durable graph transaction.
+  function markSeen(id, requestId, identity = 'local', lookup = false) {
+    if (typeof id !== 'string' || !Object.hasOwn(stateGraph.get('projects') ?? {}, id)) return false;
+    if (requestId === undefined && !lookup) {
+      write(id, {}, { seenAt: now() }, SOURCE);
+      return true;
+    }
+    if (!identity) throw new Error('A project owner identity is required.');
+    if (typeof requestId !== 'string' || !/^[a-zA-Z0-9._:-]{1,128}$/.test(requestId)) {
+      throw new Error('Invalid requestId for marking a project seen.');
+    }
+    let key = createHash('sha256').update(JSON.stringify(['markSeen', identity, requestId])).digest('hex');
+    let receipts = stateGraph.get('projectSeenReceipts') ?? {};
+    let receipt = receipts[key];
+    if (receipt && receipt.id !== id) {
+      throw Object.assign(new Error('This requestId was used for another project.'), { status: 409 });
+    }
+    if (receipt || lookup) return receipt ?? null;
+    let seenAt = now();
+    let record = { id, seenAt };
+    let keys = Object.keys(receipts);
+    let expired = keys.slice(0, Math.max(0, keys.length + 1 - SEEN_RECEIPT_LIMIT));
+    stateGraph.commit([
+      { op: 'set', path: `projects/${id}/tab/seenAt`, value: seenAt },
+      { op: 'set', path: `projectSeenReceipts/${key}`, value: record },
+      ...expired.map(old => ({ op: 'delete', path: `projectSeenReceipts/${old}` })),
+    ], SOURCE, { durable: true });
+    return record;
   }
 
   /**

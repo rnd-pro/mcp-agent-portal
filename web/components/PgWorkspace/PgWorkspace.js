@@ -18,10 +18,11 @@ import {
 } from '../../router-registry.js';
 import { getPortalRuntimeLayout } from '../../services/portal-runtime.js';
 import { layoutMatchesSection } from '../../layout-policy.js';
-import { persistLayout, readLayout } from '../../common/ui-state.js';
+import { layoutPathForKey, persistLayout, readLayout } from '../../common/ui-state.js';
 import { tPortal } from '../../common/localization.js';
 import { applySidebarLabels } from '../../common/chrome-labels.js';
-import { projectName } from '../../common/project-name.js';
+import { applyProjectAccent } from '../../common/project-accent.js';
+import { projectById } from '../../common/project-name.js';
 import { events as dashEvents } from '../../dashboard-state.js';
 import { stateSync } from '../../state-sync.js';
 import { parseWorkspaceRoute } from '../ProjectTabs/workspace-routes.js';
@@ -61,7 +62,6 @@ export class PgWorkspace extends Symbiote {
   lastHash = '';
   lastSection = '';
   _projectId = 'global';
-  _sectionsInitialized = false;
   _wasActive = false;
   _teardown = new AbortController();
 
@@ -94,8 +94,10 @@ export class PgWorkspace extends Symbiote {
     // Disable automatic ROUTER/panel subscription in sidebar
     this.ref.sidebar.routerSync = false;
 
+    // The first tree is provisional. A cold window must not save it over another window's layout.
+    let uiStateLoaded = false;
     this.ref.layout.sub?.('layoutTree', (tree) => {
-      if (this._layoutStorageKey && tree) persistLayout(this._layoutStorageKey, tree);
+      if (uiStateLoaded && this._layoutStorageKey && tree) persistLayout(this._layoutStorageKey, tree);
       if (this.$.active) this._scheduleSubPanelSync();
     });
 
@@ -119,7 +121,8 @@ export class PgWorkspace extends Symbiote {
       persistGlobalCollapsed(event.detail?.collapsed);
     });
     let { signal } = this._teardown;
-    dashEvents.addEventListener('projects-history-updated', () => this._syncSidebarHeading(), { signal });
+    dashEvents.addEventListener('projects-history-updated', () => this._syncProject(), { signal });
+    this._syncProject();
 
     this.addEventListener('scroll', () => this._scheduleScrollSave(), true);
     // A selection such as an Explorer file replaces the route without a hashchange.
@@ -128,10 +131,19 @@ export class PgWorkspace extends Symbiote {
     }
 
     // The server UI state arrives after the first route; it replaces the browser cache once.
-    let uiStateLoaded = false;
-    this._stopUiStateSync = stateSync.on('ui', () => {
-      if (uiStateLoaded) return;
+    this._stopUiStateSync = stateSync.on('ui', ui => {
+      if (!ui || uiStateLoaded) return;
       uiStateLoaded = true;
+      let key = this._layoutStorageKey;
+      let current = this.ref.layout.$.layoutTree;
+      if (key && current) {
+        let saved = stateSync.get(layoutPathForKey(key));
+        if (layoutMatchesSection(this.lastSection, saved)) {
+          if (JSON.stringify(saved) !== JSON.stringify(current)) this.ref.layout.setLayout(structuredClone(saved));
+        } else {
+          persistLayout(key, current);
+        }
+      }
       this.ref.sidebar.setPinnedCollapsed(readGlobalCollapsed());
       if (this.$.active) this._restoreScroll();
     });
@@ -166,7 +178,6 @@ export class PgWorkspace extends Symbiote {
       let isFirstActivation = !this._wasActive;
       this._wasActive = true;
 
-      // Activating: re-initialize sidebar sections
       this._initSections();
 
       // A requested route of this workspace wins; otherwise restore the saved hash or open the default.
@@ -187,9 +198,7 @@ export class PgWorkspace extends Symbiote {
         }
       }
 
-      // Sync sidebar highlight with current route
-      let route = getRoute();
-      this.ref.sidebar.setActiveSection(route.panel);
+      this._syncActiveSection(getRoute().panel);
 
       this._handleRoute();
       this._restoreScroll();
@@ -198,7 +207,7 @@ export class PgWorkspace extends Symbiote {
     // Listen to global ROUTER/panel and ONLY update sidebar if we are active
     this.sub('ROUTER/panel', (panel) => {
       if (!this.$.active) return;
-      this.ref.sidebar.setActiveSection(panel);
+      this._syncActiveSection(panel);
     });
 
     // Only active workspace listens to hashchange. The section shown so far keeps its scroll before its layout goes.
@@ -230,11 +239,13 @@ export class PgWorkspace extends Symbiote {
     this._stopUiStateSync?.();
   }
 
-  /**
-   * (Re-)initialize sidebar with appropriate sections for this workspace type.
-   * Each call to setSections() re-subscribes the sidebar to ROUTER/panel,
-   * which is the mechanism that keeps the highlight in sync after tab switch.
-   */
+  /** @param {string} panel */
+  _syncActiveSection(panel) {
+    let sidebar = this.ref.sidebar;
+    if (sidebar.$.activeSection !== panel) sidebar.setActiveSection(panel);
+  }
+
+  // Refresh saved layout and visibility. The sidebar retains its active section across switches.
   _initSections() {
     let isHome = this._projectId === 'global';
     let { tabSections, globalSections } = getSidebarSections(isHome ? null : this._projectId);
@@ -246,13 +257,15 @@ export class PgWorkspace extends Symbiote {
     // Global tools open on the Global tab; only there do they list their open panels.
     this.ref.sidebar.setPinnedSections(isHome ? globalSections.map(withSubPanels) : globalSections);
     this.ref.sidebar.setPinnedCollapsed(readGlobalCollapsed());
-    this._syncSidebarHeading();
-    this._sectionsInitialized = true;
   }
 
-  _syncSidebarHeading() {
-    let heading = this._projectId === 'global' ? tPortal('workspace.allProjects') : projectName(this._projectId);
+  _syncProject() {
+    let project = projectById(this.$.workspaceProjectId);
+    let heading = this._projectId === 'global'
+      ? tPortal('workspace.allProjects')
+      : project?.name || this._projectId;
     this.ref.sidebar.setAttribute('heading', heading);
+    applyProjectAccent(this, project?.color);
   }
 
   /**
@@ -349,8 +362,8 @@ export class PgWorkspace extends Symbiote {
       if (!layoutMatchesSection(section, saved)) saved = null;
       if (saved) {
         try {
-          this.ref.layout.setLayout(saved);
-        } catch (err) {
+          this.ref.layout.setLayout(structuredClone(saved));
+        } catch {
           this._fallbackLayout(section);
         }
       } else {
@@ -382,7 +395,8 @@ export class PgWorkspace extends Symbiote {
     if (!this.$.active) return;
     let section = getRoute().panel;
     if (!hasSection(section)) return;
-    let panelNodes = Array.from(this.ref.layout.querySelectorAll('layout-node[node-type="panel"]'));
+    let panelNodes = Array.from(this.ref.layout.querySelectorAll('layout-node[node-type="panel"]'))
+      .filter(panel => panel.closest('panel-layout') === this.ref.layout);
     let panels = panelNodes.map((panel, index) => {
       let nodeData = panel.$.nodeData || {};
       let panelType = nodeData.panelType || 'panel';

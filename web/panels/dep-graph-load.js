@@ -24,8 +24,8 @@ import { panelProjectId } from '../common/workspace-scope.js';
 
 /**
  * Skeleton load feedback of a graph panel. The build overlay shows progress while the skeleton loads; a failure
- * replaces it with a failed region and Retry. A drawn graph of the same project stays: its failed refresh shows a
- * notice, and its retry shows the region's refresh progress instead of the overlay.
+ * replaces it with a failed region and Retry. An ordinary refresh may keep a drawn graph. On authorization
+ * changes the panel masks the graph immediately and discards its contents before reporting a rejection.
  */
 export class GraphLoadState {
   #requests = createLatest();
@@ -75,12 +75,14 @@ export class GraphLoadState {
    * @param {string | null} projectId
    */
   waitForSkeleton(projectId) {
+    if (projectId !== this.#app.getActiveRouteProjectId()) return;
     this.#showLoading();
     if (this.#app.state.skeletonProjectId !== projectId) this.fetch(projectId);
   }
 
   /** @param {string | null} projectId */
   async fetch(projectId) {
+    if (this.projectId() !== projectId || this.#app.getActiveRouteProjectId() !== projectId) return;
     let { api, state, emit, skeletonMatchesProject } = this.#app;
     let ticket = this.#requests.begin({
       project: projectId || 'global',
@@ -105,6 +107,7 @@ export class GraphLoadState {
       emit('skeleton-loaded', skeleton);
     } catch (error) {
       if (isAbortError(error) || !ticket.isCurrent()) return;
+      if (this.projectId() !== projectId || this.#app.getActiveRouteProjectId() !== projectId) return;
       this.fail(projectId, error);
     }
   }
@@ -125,6 +128,12 @@ export class GraphLoadState {
   /** Clears the failure and refresh states once the skeleton arrived. */
   settle() {
     this.#write('idle');
+  }
+
+  /** Supersede a panel retry when the router starts a new validation or clears this scope. */
+  cancel() {
+    this.#requests.dispose();
+    this.#requests = createLatest();
   }
 
   dispose() {

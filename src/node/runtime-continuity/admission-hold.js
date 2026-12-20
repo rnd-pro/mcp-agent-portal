@@ -5,11 +5,30 @@
 
 /** @type {{reason: string, drainId: string, since: number}|null} */
 let hold = null;
+let admissions = new Set();
+
+/** @returns {(() => void)|null} release the admission, or null when held */
+export function beginBoardAdmission() {
+  if (hold) return null;
+  let finish;
+  let pending = new Promise(resolve => { finish = resolve; });
+  admissions.add(pending);
+  return () => {
+    admissions.delete(pending);
+    finish();
+  };
+}
+
+/** @returns {Promise<void>} */
+export async function settleBoardAdmissions() {
+  await Promise.all(admissions);
+}
 
 /**
  * @param {{reason: string, drainId: string, since?: number}} value
  */
 export function setAdmissionHold(value) {
+  if (hold) throw new Error(`A runtime drain (${hold.drainId}) already holds admission.`);
   hold = {
     reason: value.reason,
     drainId: value.drainId,
@@ -17,8 +36,11 @@ export function setAdmissionHold(value) {
   };
 }
 
-export function clearAdmissionHold() {
+/** @param {string} [drainId] */
+export function clearAdmissionHold(drainId) {
+  if (drainId && hold?.drainId !== drainId) return false;
   hold = null;
+  return true;
 }
 
 /** @returns {{reason: string, drainId: string, since: number}|null} */

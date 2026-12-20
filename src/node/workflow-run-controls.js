@@ -11,6 +11,24 @@ function runTasks(run, runtimeTasks) {
 }
 
 /**
+ * Update the run only when its tasks supply new evidence. A mixed run cannot be attributed
+ * to one login, and expired tasks cannot invalidate a previously settled observation.
+ * @param {{routing?: Record<string, any>, taskIds?: string[]}} run
+ * @param {Map<string, object>} runtimeTasks
+ * @returns {object|null} updated route, or null for no change
+ */
+export function runtimeBillingRoute(run, runtimeTasks) {
+  if (!run.taskIds?.length) return null;
+  let tasks = runTasks(run, runtimeTasks);
+  if (tasks.length !== new Set(run.taskIds).size) return null;
+  let modes = new Set(tasks.map(({ task }) => task.routing?.billing));
+  if (!modes.has('subscription') && !modes.has('api') && !modes.has('unknown')) return null;
+  let billing = modes.size === 1 ? tasks[0].task.routing.billing : 'unknown';
+  if (run.routing?.billing === billing) return null;
+  return { ...run.routing, billing };
+}
+
+/**
  * The route check of the run's latest task that reported one, or null.
  * @param {object} run
  * @param {Map<string, object>} runtimeTasks

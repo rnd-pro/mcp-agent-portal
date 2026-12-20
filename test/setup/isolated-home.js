@@ -8,11 +8,21 @@
 // variables set (packages/agent-pool-mcp/src/runtime/harness-isolation.js): no built-in local gateway, bundled
 // core MCP servers, secrets in a file store. A test file run directly without this preload is still guarded:
 // the path helpers (src/node/ops/isolation.js) install the same guards.
+import { tmpdir } from 'node:os';
+import { delimiter, resolve } from 'node:path';
+
 import { startIsolatedRun } from '../../packages/agent-pool-mcp/src/isolation/isolated-run.js';
 import { assertDestination } from '../../packages/agent-pool-mcp/src/isolation/path-guard.js';
 
 const { HARNESS_CLEAR_VARIABLES, HARNESS_PROFILES, harnessIsolatedEnv } = await import('../../packages/agent-pool-mcp/src/runtime/harness-isolation.js');
 const { getPortalStatePath } = await import('../../packages/agent-pool-mcp/src/runtime/paths.js');
+
+// TMPDIR can be inside a real checkout. Fixtures may discover only repositories below it.
+let ceiling = resolve(tmpdir());
+let inherited = process.env.GIT_CEILING_DIRECTORIES;
+if (!inherited?.split(delimiter).includes(ceiling)) {
+  process.env.GIT_CEILING_DIRECTORIES = inherited ? ceiling + delimiter + inherited : ceiling;
+}
 
 const { home } = await startIsolatedRun({
   owner: 'agent-portal-tests',

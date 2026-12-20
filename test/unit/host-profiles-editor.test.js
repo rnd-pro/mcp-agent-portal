@@ -7,7 +7,7 @@ import fs from 'node:fs';
 
 import { portalConfigPath } from '../../src/node/ops/portal-paths.js';
 import { readConfig } from '../../src/node/config-store.js';
-import { readHostProfiles, saveHostProfiles } from '../../src/node/resource-policy/host-profiles.js';
+import { readHostProfiles, saveHostBudget, saveHostProfiles } from '../../src/node/resource-policy/host-profiles.js';
 import { readHostResourcesPolicy, resolveVector } from '../../packages/agent-pool-mcp/src/operations/profiles.js';
 
 function writeSettings(value) {
@@ -41,6 +41,26 @@ describe('operation profiles in the resource editor', () => {
       assert.equal(data.effective[name].sandbox.network, 'offline', 'a Sandbox run is offline unless its profile says otherwise');
     }
     assert.equal(typeof data.sandbox.ok, 'boolean', 'the editor sees whether the host can provide Sandbox');
+  });
+
+  it('stores only valid host budgets independently of concurrent profile edits', () => {
+    let { revision } = readHostProfiles();
+    assert.deepEqual(saveHostBudget(0), { ok: true, percent: 0 });
+    for (let value of [undefined, null, -1, 101, '50', 1.5]) {
+      assert.throws(() => saveHostBudget(value), /whole number/);
+    }
+    assert.equal(readHostResourcesPolicy().budgetPercent, 0);
+    let saved = saveHostProfiles({
+      baseRevision: revision,
+      profiles: { build: { cpu: 6 } },
+    });
+    assert.equal(saved.ok, true);
+    assert.equal(readHostResourcesPolicy().budgetPercent, 0);
+    saveHostBudget(50);
+    let current = readHostResourcesPolicy();
+    assert.equal(current.budgetPercent, 50);
+    assert.equal(current.heartbeatMs, 2000);
+    assert.equal(current.profiles.build.cpu, 6);
   });
 
   it('saves a Sandbox policy and refuses one that would widen it', () => {

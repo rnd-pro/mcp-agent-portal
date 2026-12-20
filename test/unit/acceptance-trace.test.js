@@ -233,7 +233,7 @@ describe('4G acceptance trace (isolated)', () => {
     assert.equal(replan.inputRevision, 2);
     let site = h.service.orchestration.checkpoints.get(projectOrchestratorKey({ projectId: 'site' }));
     let block = checkpointPromptBlock(site, { allowanceTokens: 10_000, card: id => h.sg.get(`workflowCards/${id}`) });
-    assert.match(block.text, /tracker-t-1 \(task T-1, revision 2\)/);
+    assert.match(block.text, /tracker-t-1 \[project site\] \(task T-1, revision 2\)/);
     assert.ok(replan.preparation, 'the run context was prepared again for this run');
     step('context refresh', `replan turn ${replan.id} at input revision 2; preparation ${replan.preparation.contextRevision ?? '-'} (triggers ${replan.preparation.triggers.join(', ') || '-'})`);
   });
@@ -288,7 +288,9 @@ describe('4G acceptance trace (isolated)', () => {
     let refusal = h.runOf('tracker-t-4')?.routing ?? open('tracker-t-4').routing;
     assert.equal(refusal?.refused, true);
     await h.poll();
-    assert.equal(h.row('T-4').status, 'Waiting for user', 'the decision reaches the row through the existing status');
+    assert.equal(open('tracker-t-4').columnId, 'ready');
+    assert.equal(h.service.cardWaiting('tracker-t-4').reason, 'guard');
+    assert.equal(h.row('T-4').status, 'In progress', 'a denied route is not a human question');
     step('denied routes', `Edit refused in the read-only audit (shell allowed); premium override refused (${forbidden.reason}); project ops on codex refused (${refusal.reason}), T-4 row "${h.row('T-4').status}"`);
   });
 

@@ -2,7 +2,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { git } from './git-command.js';
-import { changedPaths, checkTargetBranch, commitCardManifest } from './workflow-commit-gate.js';
+import { checkTargetBranch, commitCardManifest } from './workflow-commit-gate.js';
 import { excludeInWorktree, excludeLocalArtifacts } from './workflow-worktree-excludes.js';
 
 export { isGitRepo } from './git-command.js';
@@ -78,7 +78,7 @@ async function branchExists(repoRoot, branch) {
   return ref.ok;
 }
 
-async function refreshReusableWorktree({ repoRoot, worktreePath, branch, baseRef, baseSha }) {
+async function refreshReusableWorktree({ worktreePath, branch, baseRef, baseSha }) {
   if (!baseRef || !baseSha) return false;
   let currentBranch = await git(['rev-parse', '--abbrev-ref', 'HEAD'], worktreePath, { timeout: 5000 });
   if (!currentBranch.ok || currentBranch.stdout.trim() !== branch) return false;
@@ -232,19 +232,32 @@ async function markWorktreeOwner(worktreePath, owner) {
   await fs.writeFile(path.join(adminDir, OWNER_MARKER), `${owner}\n`).catch(() => {});
 }
 
-// The installation that provisioned a worktree, or null for a worktree without a marker (one made before
-// markers existed, or by hand).
-export async function readWorktreeOwner(worktreePath) {
-  let adminDir = await worktreeAdminDir(worktreePath);
+async function readOwnerMarker(adminDir) {
   if (!adminDir) return null;
   let owner = await fs.readFile(path.join(adminDir, OWNER_MARKER), 'utf-8').catch(() => '');
   return owner.trim() || null;
 }
 
-// Provision (or reuse) a worktree + branch for a card. Idempotent: a second call for the same card
-// returns the existing worktree. `owner` marks the worktree as this installation's, so a reaper of another
-// installation sharing the repo leaves it alone. Returns { ok, path, branch, baseRef, baseSha, reused } or
-// { ok:false, error }.
+/**
+ * @param {string} worktreePath
+ * @returns {Promise<string|null>} the installation that provisioned the checkout, if marked
+ */
+export async function readWorktreeOwner(worktreePath) {
+  return readOwnerMarker(await worktreeAdminDir(worktreePath));
+}
+
+/**
+ * Create a card branch and checkout, or reuse the same installation's checkout.
+ * @param {object} params
+ * @param {string} params.repoRoot
+ * @param {string} params.worktreeRoot
+ * @param {string} params.cardId
+ * @param {string} [params.branchPrefix]
+ * @param {string|null} [params.owner]
+ * @param {string|null} [params.existingBranch]
+ * @returns {Promise<{ok: true, path: string, branch: string, baseRef: string|null,
+ *   baseSha: string|null, reused: boolean}|{ok: false, error: string}>}
+ */
 export async function provisionWorktree({
   repoRoot, worktreeRoot, cardId, branchPrefix = DEFAULT_BRANCH_PREFIX, owner = null, existingBranch = null,
 }) {
@@ -280,14 +293,16 @@ export async function provisionWorktree({
     }
     let onDisk = await fs.stat(existing.path).catch(() => null);
     if (onDisk?.isDirectory()) {
+      if (await readWorktreeOwner(existing.path) !== owner) {
+        return { ok: false, error: 'Cannot reuse a worktree with missing or different ownership.' };
+      }
       let baseRef = await resolveBaseRef(repoRoot);
       let baseSha = (await git(['rev-parse', 'HEAD'], repoRoot, { timeout: 5000 })).stdout.trim() || null;
       await linkNodeModules(repoRoot, existing.path);
-      await refreshReusableWorktree({ repoRoot, worktreePath: existing.path, branch, baseRef, baseSha });
+      await refreshReusableWorktree({ worktreePath: existing.path, branch, baseRef, baseSha });
       await linkNodeModules(repoRoot, existing.path);
       await initSubmodules(repoRoot, existing.path);
       await excludeWorktreeRoot(repoRoot, worktreeRoot);
-      if (owner) await markWorktreeOwner(existing.path, owner);
       return { ok: true, path: await realpathOrResolve(existing.path), branch, baseRef, baseSha, reused: true };
     }
     // Registered but the directory is gone — prune the stale admin record before recreating.
@@ -452,43 +467,84 @@ export async function mergeWorktree({ repoRoot, branch, baseRef, message, approv
 }
 
 // The work a removal would lose (uncommitted changes, commits not on the base), or null when there is none.
-async function heldWorkOf({ repoRoot, worktreePath, branch, baseRef }) {
-  let changes = await changedPaths(worktreePath);
-  if (!changes.ok) return { code: 'unreadable', detail: `its state could not be read: ${changes.detail || 'git status failed'}` };
-  if (changes.entries.length) return { code: 'uncommitted', detail: 'it holds uncommitted or untracked changes' };
-  if (!branch) return { code: 'unreadable', detail: 'its branch is not recorded, so its commits cannot be checked' };
+async function heldWorkOf({ repoRoot, worktreePath, branch, baseRef, owner }) {
+  let adminDir = await worktreeAdminDir(worktreePath);
+  if (!adminDir || await readOwnerMarker(adminDir) !== owner) {
+    return { code: 'ownership', detail: 'the worktree owner is missing or different' };
+  }
+  let ref = await git(['symbolic-ref', '--quiet', 'HEAD'], worktreePath, { timeout: 5000 });
+  if (!branch || !ref.ok || ref.stdout.trim() !== `refs/heads/${branch}`) {
+    return { code: 'branch', detail: 'the checked-out branch differs from the card record' };
+  }
+  // Include nested work even when the repository hides it with submodule.<name>.ignore.
+  let changes = await git([
+    'status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignore-submodules=none',
+  ], worktreePath, { timeout: 10_000 });
+  if (!changes.ok) return { code: 'unreadable', detail: changes.stderr.trim() || 'git status failed' };
+  if (changes.stdout) {
+    return { code: 'uncommitted', detail: 'the checkout or a submodule has changes or untracked files' };
+  }
   let base = baseRef ?? await resolveBaseRef(repoRoot);
   let ahead = await branchAheadOfBase({ repoRoot, branch, baseRef: base });
   if (!ahead.ok) return { code: 'unreadable', detail: ahead.detail };
   if (ahead.count > 0) return { code: 'unmerged', detail: `its branch has commits not merged into ${base}` };
+  // Git refuses these checkouts. A clean superproject cannot prove nested refs and stashes
+  // are disposable. Detect the repository storage without parsing translated Git errors.
+  try {
+    await fs.access(path.join(adminDir, 'modules'));
+    return { code: 'submodules', detail: 'initialized submodule repositories require separate review' };
+  } catch (error) {
+    if (error.code !== 'ENOENT') return { code: 'unreadable', detail: 'cannot inspect submodules' };
+  }
   return null;
 }
 
 /**
- * Remove a card's worktree only when it holds no work; otherwise keep it and return where the work is. The branch
- * is kept in every case. Best-effort and idempotent: a missing worktree is fine.
- * @param {{ repoRoot: string, worktreePath: string|null, branch?: string|null, baseRef?: string|null }} params
- * @returns {Promise<{ ok: boolean, removed: boolean, kept: boolean, path: string|null, branch: string|null, code?: string, detail?: string }>}
+ * Remove a card's checkout only when it holds no work. Keep its branch in every case.
+ * @param {object} params
+ * @param {string} params.repoRoot
+ * @param {string|null} params.worktreePath
+ * @param {string|null} [params.branch]
+ * @param {string|null} [params.baseRef]
+ * @param {string|null} [params.owner] installation that provisioned the checkout
+ * @returns {Promise<{ok: boolean, removed: boolean, kept: boolean, path: string|null,
+ *   branch: string|null, code?: string, detail?: string}>}
  */
-export async function removeWorktree({ repoRoot, worktreePath, branch = null, baseRef = null }) {
-  if (worktreePath && await fs.access(worktreePath).then(() => true, () => false)) {
-    let keep = held => ({ ok: true, removed: false, kept: true, path: worktreePath, branch, ...held });
-    let held = await heldWorkOf({ repoRoot, worktreePath, branch, baseRef });
-    if (held) return keep(held);
-    let removal = await git(['worktree', 'remove', worktreePath], repoRoot, { timeout: 30_000 });
-    if (!removal.ok) return keep({ code: 'unreadable', detail: `git refused to remove it: ${(removal.stderr || removal.stdout || '').trim()}` });
+export async function removeWorktree({
+  repoRoot, worktreePath, branch = null, baseRef = null, owner = null,
+}) {
+  let removed = { ok: true, removed: true, kept: false, path: worktreePath || null, branch };
+  if (!worktreePath) return removed;
+  let keep = held => ({ ok: true, removed: false, kept: true, path: worktreePath, branch, ...held });
+  try {
+    await fs.access(worktreePath);
+  } catch (error) {
+    if (error.code === 'ENOENT') return removed;
+    return keep({ code: 'unreadable', detail: 'cannot access the checkout' });
   }
-  await git(['worktree', 'prune'], repoRoot, { timeout: 10_000 });
-  return { ok: true, removed: true, kept: false, path: worktreePath || null, branch };
+  let held = await heldWorkOf({ repoRoot, worktreePath, branch, baseRef, owner });
+  if (held) return keep(held);
+  let removal = await git(['worktree', 'remove', worktreePath], repoRoot, { timeout: 30_000 });
+  if (removal.ok) return removed;
+  let detail = (removal.stderr || removal.stdout).trim();
+  return keep({ code: 'unreadable', detail: `git refused to remove it: ${detail}` });
 }
 
-// Remove worktrees under our prefix whose card is no longer live (deleted, or terminal/done with no live
-// run). Their branches are kept. `liveCardIds` is the set of ids that may still legitimately own a worktree.
-// With `owner`, a worktree marked by another installation is never reaped, and an unmarked one only when
-// `reapUnmarked` is set. A worktree that holds work is kept and reported through `onRetained`.
+/**
+ * Remove inactive card checkouts under the managed root while preserving their branches.
+ * @param {object} params
+ * @param {string} params.repoRoot
+ * @param {string} params.worktreeRoot
+ * @param {Set<string>|string[]} params.liveCardIds
+ * @param {string} [params.branchPrefix]
+ * @param {string|null} [params.owner]
+ * @param {boolean} [params.reapUnmarked]
+ * @param {((entry: object) => void)|null} [params.onRetained]
+ * @returns {Promise<Array<{cardId: string, path: string, branch: string}>>}
+ */
 export async function reapOrphanWorktrees({
-  repoRoot, worktreeRoot, liveCardIds, branchPrefix = DEFAULT_BRANCH_PREFIX, owner = null, reapUnmarked = true,
-  onRetained = null,
+  repoRoot, worktreeRoot, liveCardIds, branchPrefix = DEFAULT_BRANCH_PREFIX, owner = null,
+  reapUnmarked = owner === null, onRetained = null,
 }) {
   let live = liveCardIds instanceof Set ? liveCardIds : new Set(liveCardIds || []);
   let prefix = `${branchPrefix}/`;
@@ -505,11 +561,11 @@ export async function reapOrphanWorktrees({
     let pathId = path.basename(wt.path);
     let cardId = branchFor(branchPrefix, pathId) === wt.branch ? pathId : suffix;
     if (live.has(cardId)) continue;
-    if (owner) {
-      let marked = await readWorktreeOwner(wt.path);
-      if (marked ? marked !== owner : !reapUnmarked) continue;
-    }
-    let result = await removeWorktree({ repoRoot, worktreePath: wt.path, branch: wt.branch });
+    let marked = await readWorktreeOwner(wt.path);
+    if (marked ? marked !== owner : !reapUnmarked) continue;
+    let result = await removeWorktree({
+      repoRoot, worktreePath: wt.path, branch: wt.branch, owner: marked,
+    });
     if (result.kept) {
       onRetained?.({ cardId, ...result });
       continue;

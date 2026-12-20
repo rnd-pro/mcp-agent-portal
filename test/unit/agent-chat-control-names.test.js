@@ -99,6 +99,8 @@ describe('chat control names', () => {
         goalStatusTitle,
       },
       _isGoalIntentActive: () => false,
+      _isOrchestratorChat: () => false,
+      _orchestratorView: () => 'active',
       _goalStatusLabel: (status) => status,
       _goalQueueMode: () => 'after',
       _syncGoalWorkflowDom: () => {},

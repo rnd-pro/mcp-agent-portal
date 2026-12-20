@@ -6,8 +6,12 @@ import 'symbiote-ui/ui/control';
 import 'symbiote-ui/ui/display';
 import 'symbiote-ui/board';
 import { state as dashState, events as dashEvents } from '../../dashboard-state.js';
+import { hasMainReturn } from '../../common/main-return.js';
 import { stateSync } from '../../state-sync.js';
+import { followWorkspace, portalCycle } from '../../services/portal-client.js';
+import { createQuotaReset } from '../../services/monitoring-sources.js';
 import {
+  workspaceBoardParams,
   fetchWorkflowBoardProjection,
   fetchWorkflowBoard,
   controlWorkflowCard,
@@ -47,6 +51,7 @@ import {
   effectiveColumnAutomation,
   localizedColumnTitle,
   localizeWorkflowEnum,
+  workflowCardDisplayTitle,
 } from './workflow-card-presentation.js';
 import {
   buildWorkflowBoardProjectionFromContext,
@@ -176,10 +181,10 @@ function createField(label, control) {
   return field;
 }
 
-function createSelect(value, options, dataset = {}) {
+function createSelect(value, options, dataset = {}, optionLabel = tEnum) {
   let select = makeElement('select', 'wb-setting-control');
   for (let option of options) {
-    select.append(new Option(tEnum(option || 'default'), option));
+    select.append(new Option(optionLabel(option || 'default'), option));
   }
   select.value = options.includes(value) ? value : '';
   for (let [key, item] of Object.entries(dataset)) select.dataset[key] = item;
@@ -255,14 +260,18 @@ export class WorkflowBoard extends Symbiote {
   #activeView = 'kanban';
   #loads = createLatest();
   #latestLoad = null;
+  #workspaceFeed = null;
+  #resetQuota = createQuotaReset(() => this.#renderLoadStrip());
   // The scope key of the board on screen; a status projection or a failed refresh is matched against it.
   #boardKey = '';
+  #boardValidator = null;
   // Cards with an action request in flight: busy on the board, their actions disabled.
   #pendingCardIds = new Set();
   #applyingAttributes = false;
   #routeSyncHandler = null;
   #stopTrackerWatch = null;
   #fallbackRefreshTimer = null;
+  #fallbackConnected = false;
   #hiddenRefresh = createHiddenRefresh(() => {
     if (this.isConnected) this.loadBoard({ silent: true, reason: 'shown-sync' });
   });
@@ -301,7 +310,7 @@ export class WorkflowBoard extends Symbiote {
   #routeCardKey = '';
   // Project names arrive with the project list; card chips and the scope label show them.
   #projectNamesHandler = () => {
-    if (!this.#board) return;
+    if (!this.#board || this.#hiddenRefresh.postpone() || (portalCycle && document.hidden)) return;
     this.#invalidateRenderContext();
     this.#render();
   };
@@ -337,6 +346,14 @@ export class WorkflowBoard extends Symbiote {
     this.ref.region.setAttribute('retry-text', tPortal('text.retry'));
     this.ref.region.addEventListener('async-state-retry', () => this.loadBoard({ reason: 'retry' }));
     this.#routeSyncHandler = () => {
+      // The first board can receive hashchange before the router suspends its workspace.
+      let workspace = boardWorkspace(this, location.hash);
+      if (workspace?.ownsRoute === false) return;
+      // Reusing a mounted board must not cancel catch-up for changes received while hidden.
+      if (workspace && this.#canReuseBoard()) {
+        this.#syncRouteCard();
+        return;
+      }
       if (!this.#hiddenRefresh.postpone()) this.loadBoard({ reason: 'route-change' });
     };
     globalThis.addEventListener?.('hashchange', this.#routeSyncHandler);
@@ -344,12 +361,18 @@ export class WorkflowBoard extends Symbiote {
       if (!this.#hiddenRefresh.postpone()) this.loadBoard({ silent: true, reason: 'focus-sync' });
     };
     this.#visibilitySyncHandler = () => {
-      if (!globalThis.document?.hidden && !this.#hiddenRefresh.postpone()) this.loadBoard({ silent: true, reason: 'visibility-sync' });
+      if (globalThis.document?.hidden) {
+        if (portalCycle) this.#stopWorkspace();
+        return;
+      }
+      if (!this.#hiddenRefresh.postpone()) this.loadBoard({ silent: true, reason: 'visibility-sync' });
     };
-    globalThis.addEventListener?.('focus', this.#focusSyncHandler);
     globalThis.document?.addEventListener?.('visibilitychange', this.#visibilitySyncHandler);
-    this.#subscribeRealtime();
-    this.#startFallbackRefresh();
+    if (!portalCycle) {
+      globalThis.addEventListener?.('focus', this.#focusSyncHandler);
+      this.#subscribeRealtime();
+      this.#startFallbackRefresh();
+    }
     this.#stopTrackerWatch = watchTrackerQueue({
       badge: this.ref.trackerBadge,
       control: this.ref.trackerControl,
@@ -362,6 +385,8 @@ export class WorkflowBoard extends Symbiote {
 
   // A layout move disconnects and reconnects the panel without a new initCallback, so teardown waits for destroy.
   destroyCallback() {
+    this.#resetQuota();
+    this.#stopWorkspace();
     this.#stopTrackerWatch?.();
     this.#stopTrackerWatch = null;
     selectionEvents.removeEventListener('workflow-card-select-request', this.#selectRequestHandler);
@@ -396,6 +421,7 @@ export class WorkflowBoard extends Symbiote {
   // A hidden workspace keeps its board; background refreshes wait until it is shown again.
   suspendLayout(context) {
     this.#hiddenRefresh.suspend(context);
+    if (portalCycle && this.#hiddenRefresh.postpone()) this.#stopWorkspace();
   }
 
   resumeLayout(context) {
@@ -422,6 +448,7 @@ export class WorkflowBoard extends Symbiote {
   setBoardData(payload = {}) {
     let filters = this.#scopeState();
     this.#board = normalizeWorkflowBoardPayload(payload, filters);
+    this.#boardValidator = null;
     this.#boardKey = scopeKey(boardRequestScope(filters, workspaceIdOf(this)));
     this.ref.region.setAttribute('state', 'ready');
     this.#invalidateRenderContext();
@@ -489,6 +516,7 @@ export class WorkflowBoard extends Symbiote {
     this.#statusAbortController?.abort();
     let region = this.ref.region;
     region.setAttribute('failed-text', tPortal(key === this.#boardKey ? 'workflow.refreshFailed' : 'workflow.error.unavailable'));
+    if (portalCycle) return this.#followBoard(filters, key, options.reason);
     let result = await loadInto(region, this.#loads, scope, async ({ signal }) => {
       let [board] = await Promise.all([
         fetchWorkflowBoard(filters, { signal }),
@@ -498,19 +526,7 @@ export class WorkflowBoard extends Symbiote {
       return board;
     }, {
       clear: () => this.#clearForScope(filters),
-      apply: (board) => {
-        this.#board = board;
-        this.#boardKey = key;
-        this.#invalidateRenderContext();
-        this.#applyRouteCard();
-        this.#ensureSelection();
-        this.#render();
-        this.#publishSelection(options.reason || 'load');
-        this.#dispatch('workflow-board-loaded', {
-          ...eventDetail(this.#board, this.#selectedCard()),
-          reason: options.reason || 'load',
-        });
-      },
+      apply: board => this.#showBoard(board, key, options.reason || 'load'),
       describeError: errorMessage,
     });
     if (result.status === 'failed') {
@@ -523,8 +539,91 @@ export class WorkflowBoard extends Symbiote {
     return result;
   }
 
+  #showBoard(board, key, reason) {
+    this.#board = board;
+    this.#boardKey = key;
+    this.#invalidateRenderContext();
+    this.#applyRouteCard();
+    this.#ensureSelection();
+    this.#render();
+    let notify = () => {
+      if (this.#board !== board || (portalCycle && this.#workspaceFeed?.key !== key)) return;
+      this.#publishSelection(reason);
+      this.#dispatch('workflow-board-loaded', {
+        ...eventDetail(board, this.#selectedCard()), reason,
+      });
+    };
+    // The tab strip may subscribe after the board. Wait for both consumers to install this transaction.
+    if (portalCycle) queueMicrotask(notify);
+    else notify();
+  }
+
+  #stopWorkspace() {
+    let feed = this.#workspaceFeed;
+    if (!feed) return;
+    this.#workspaceFeed = null;
+    // Keep a suspended view private without starting the loading indicator's minimum display timer.
+    this.ref.region.hidden = true;
+    feed.resolve({ status: 'stale' });
+    feed.stop?.();
+  }
+
+  #followBoard(filters, key, reason) {
+    if (this.#hiddenRefresh.postpone() || document.hidden) return { status: 'stale' };
+    if (this.#workspaceFeed?.key === key && reason !== 'retry') {
+      if (!this.#board) return this.#workspaceFeed.promise;
+      this.#syncRouteCard();
+      return { status: 'ready', data: this.#board };
+    }
+    this.#stopWorkspace();
+    let region = this.ref.region;
+    let feed = { key, ...Promise.withResolvers(), stop: null };
+    this.#workspaceFeed = feed;
+    let reset = () => {
+      this.#routeCardKey = '';
+      this.#clearForScope(filters);
+      region.setAttribute('state', 'loading');
+      region.hidden = false;
+    };
+    if (key !== this.#boardKey) reset();
+    let onError = error => {
+      if (this.#workspaceFeed !== feed) return;
+      let message = errorMessage(error);
+      region.setAttribute('state', 'failed');
+      region.setAttribute('error-text', message);
+      region.hidden = false;
+      this.#dispatch('workflow-board-error', { error, message, filters });
+      feed.resolve({ status: 'failed', error });
+    };
+    let receive = (snapshot, meta) => {
+      if (this.#workspaceFeed !== feed) return;
+      if (!snapshot) return reset();
+      if (!meta.initial && meta.ops.every(op => op.type === 'counts')) return;
+      if (!snapshot.board) return onError(new Error(tPortal('workflow.error.unavailable')));
+      // Only the exact confirmed projection may keep its rendered board and inspector.
+      if (meta.confirmed && meta.validator && meta.validator === this.#boardValidator && this.#boardKey === key) {
+        this.#syncRouteCard();
+      } else {
+        let board = normalizeWorkflowBoardPayload({ projection: snapshot.board }, filters);
+        this.#boardValidator = meta.validator ?? null;
+        this.#showBoard(board, key, meta.initial ? 'load' : 'workspace');
+      }
+      region.setAttribute('state', 'ready');
+      region.hidden = false;
+      region.removeAttribute('error-text');
+      feed.resolve({ status: 'ready', data: this.#board });
+    };
+    let cached = agentCatalogSnapshot();
+    fetchAgentCatalog().then(catalog => {
+      if (this.#workspaceFeed === feed && catalog !== cached && this.#board) this.#renderColumns();
+    });
+    feed.stop = followWorkspace(workspaceBoardParams(filters), receive, onError);
+    return feed.promise;
+  }
+
   #clearForScope(filters) {
     this.#board = null;
+    this.#boardValidator = null;
     this.#boardKey = '';
     this.#selectedCardId = '';
     this.#invalidateRenderContext();
@@ -535,21 +634,26 @@ export class WorkflowBoard extends Symbiote {
   }
 
   #subscribeRealtime() {
+    this.#realtimeUnsubscribers.push(stateSync.onStatus(status => {
+      this.#fallbackConnected = status === 'open';
+      if (!this.#fallbackConnected) this.#hiddenRefresh.postpone();
+    }));
     let ready = false;
-    let onPatch = (key, value) => {
+    let onPatch = (key, value, ops) => {
       // Ignore the synchronous initial delivery emitted while subscribing; the
       // first board load is driven by loadBoard() in initCallback.
-      if (ready) this.#scheduleRealtimeRefresh(this.#realtimeRefreshDecision(key, value));
+      if (ready) this.#scheduleRealtimeRefresh(this.#realtimeRefreshDecision(key, value, ops));
     };
     for (let key of REALTIME_STATE_KEYS) {
-      this.#realtimeUnsubscribers.push(stateSync.on(key, value => onPatch(key, value)));
+      this.#realtimeUnsubscribers.push(stateSync.on(key, (value, _, ops) => onPatch(key, value, ops)));
     }
     ready = true;
   }
 
-  #realtimeRefreshDecision(key, value) {
+  #realtimeRefreshDecision(key, value, ops) {
     return decideWorkflowBoardRealtimeRefresh({
       key,
+      ops,
       value,
       board: this.#board,
       scope: this.#scopeState(),
@@ -614,6 +718,7 @@ export class WorkflowBoard extends Symbiote {
   }
 
   #applyStatusProjection(projection = {}) {
+    this.#boardValidator = null;
     let load = projection.load || {};
     let activity = projection.activity || {};
     let columns = asArray(projection.columns);
@@ -628,6 +733,7 @@ export class WorkflowBoard extends Symbiote {
       },
       queue: load.queue ?? this.#board.queue,
       systemLoad: projection.systemLoad ?? this.#board.systemLoad,
+      quota: Object.hasOwn(projection, 'quota') ? projection.quota : this.#board.quota,
       raw: {
         ...(this.#board.raw || {}),
         statusProjection: projection,
@@ -1012,6 +1118,19 @@ export class WorkflowBoard extends Symbiote {
     return this.#renderContext;
   }
 
+  #canReuseBoard() {
+    if (!this.#fallbackConnected || !this.#board) return false;
+    let region = this.ref.region;
+    if (region.getAttribute('state') !== 'ready' || region.hasAttribute('error-text')) return false;
+    return this.#boardKey === scopeKey(boardRequestScope(this.#scopeState(), workspaceIdOf(this)));
+  }
+
+  #syncRouteCard() {
+    let selected = this.#selectedCardId;
+    this.#applyRouteCard();
+    if (this.#selectedCardId !== selected) this.selectCard(this.#selectedCardId);
+  }
+
   // A link to a card (`card=<id>` in the route) selects it once per route.
   #applyRouteCard() {
     if (boardWorkspace(this, location.hash)?.ownsRoute === false) return;
@@ -1071,8 +1190,7 @@ export class WorkflowBoard extends Symbiote {
     this.ref.mainReturns.setAttribute('aria-label', tPortal('workflow.handoff'));
     this.ref.mainReturns.hidden = !allProjects;
     if (allProjects) {
-      let returned = context.visibleCards.filter(card => card.raw?.metadata?.mainRequest
-        && (card.raw.metadata.projectReturned ?? card.raw.metadata.returns?.some(event => event.routed && event.terminal))
+      let returned = context.visibleCards.filter(card => hasMainReturn(card.raw?.metadata)
         && this.#columnById(card.columnId)?.automation?.action !== 'close');
       let picker = this.ref.mainReturns;
       picker.replaceChildren(new Option(tPortal('workflow.handoff') + ' (' + returned.length + ')', ''));
@@ -1168,6 +1286,7 @@ export class WorkflowBoard extends Symbiote {
   }
 
   #renderEmptyShell() {
+    this.#resetQuota();
     this.#graphRenderCache = null;
     this.$.modeLabel = formatMode('passive');
     this.$.scopeLabel = tPortal('workflow.scope.none');
@@ -1346,6 +1465,11 @@ export class WorkflowBoard extends Symbiote {
     this.ref.boardReadout.textContent = readoutText;
     this.ref.boardReadout.title = readoutText;
     this.ref.boardReadout.setAttribute('aria-label', readoutText);
+    this.#renderLoadStrip();
+  }
+
+  #renderLoadStrip() {
+    this.#resetQuota(this.#board?.quota);
     this.ref.loadStrip.replaceChildren(...[
       ...boardLoadChips(this.#board?.queue, this.#board?.systemLoad, this.#activeRunCount()),
       boardQuotaChip(this.#board?.quota),
@@ -1456,7 +1580,7 @@ export class WorkflowBoard extends Symbiote {
     return {
       id: card.id,
       columnId: card.columnId,
-      title: card.title,
+      title: workflowCardDisplayTitle(card),
       // Backward-compat only: the fixed-geometry card no longer renders a summary line (long texts
       // live in the inspector), but the normalized model still accepts the field.
       summary: card.summary || '',
@@ -1615,7 +1739,10 @@ export class WorkflowBoard extends Symbiote {
       createField(tPortal('workflow.column.parallelLimit'), createTextInput(automation.parallelLimit || '', { columnField: 'parallelLimit' }, { type: 'number', min: 1 })),
     );
     if (automation.action === 'orchestrate' && !this.#board?.projectId) {
-      form.append(createField(tPortal('workflow.column.coordinator'), createSelect(automation.coordinator || 'project', ['project', 'main'], { columnField: 'coordinator' })));
+      let coordinator = createSelect(automation.coordinator || 'project', ['project', 'main'],
+        { columnField: 'coordinator' }, value => value === 'project'
+          ? tPortal('inspector.orchestrator') : tPortal('workflow.enum.main'));
+      form.append(createField(tPortal('workflow.column.coordinator'), coordinator));
     }
     let target = createSelect('', [''], { columnField: 'executionTarget' });
     for (let edge of this.#board.transitions.filter(edge => edge.from === column.id)) {
@@ -1733,7 +1860,7 @@ export class WorkflowBoard extends Symbiote {
     setWorkflowBoardSelection({
       ...eventDetail(this.#board, this.#selectedCard(), { reason }),
     }, {
-      preserveEmpty: !['empty-shell', 'delete-result'].includes(reason),
+      preserveEmpty: !portalCycle && !['empty-shell', 'delete-result'].includes(reason),
       scope: selectionScope(this),
     });
   }

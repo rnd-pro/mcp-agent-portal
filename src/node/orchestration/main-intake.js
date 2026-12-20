@@ -374,6 +374,7 @@ export function createMainIntake({
         boardId: card.boardId,
         cardId: card.id,
         body: answer,
+        replyId: `tracker:${task.taskId}:${event.revision}`,
       }, context);
       if (reply.ok === false) throw new Error(reply.reason ?? reply.error ?? 'reply refused');
       let onlyContext = Boolean(event.changed?.length) && event.changed.every(name => contextFields.includes(name));

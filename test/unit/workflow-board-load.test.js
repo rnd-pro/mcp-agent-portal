@@ -176,7 +176,7 @@ describe('board host load and active agents while runs are active', () => {
     assert.equal(chips.at(-1).label, 'Agents 2');
   });
 
-  it('shows the subscription quota as the CLI last reported it, and unknown before any report (4G.8)', async () => {
+  it('shows the reported quota only until its reset, then waits for a new report', async () => {
     let file = process.env.AGENT_POOL_AVAILABILITY_FILE;
     fs.rmSync(file, { force: true });
     let service = serviceWith(stubPool({ tasks: [] }));
@@ -205,10 +205,11 @@ describe('board host load and active agents while runs are active', () => {
       assert.deepEqual([reported.quota.known, reported.quota.status, reported.quota.window, reported.quota.resetsAt], [true, 'rejected', 'five_hour', 1_900_000_000_000]);
       // The web board keeps the quota of the payload it normalizes (the header chip reads it there).
       assert.deepEqual(normalizeWorkflowBoardPayload(reported, {}).quota, reported.quota);
-      let chip = boardQuotaChip(reported.quota);
+      let chip = boardQuotaChip(reported.quota, reported.quota.resetsAt - 1);
       assert.match(chip.label, /^Quota used up until /);
       assert.equal(chip.kind, 'error');
       assert.match(chip.title, /claude five_hour window, status rejected/);
+      assert.deepEqual(boardQuotaChip(reported.quota, reported.quota.resetsAt), boardQuotaChip(unknown.quota));
     } finally {
       fs.rmSync(file, { force: true });
     }

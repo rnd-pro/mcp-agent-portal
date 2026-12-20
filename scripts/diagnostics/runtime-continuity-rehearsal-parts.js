@@ -12,8 +12,8 @@ import path from 'node:path';
  * Code does, so a suspension stops it at that checkpoint and a resume (`--resume <session>`) goes on from the
  * step it stopped before. Each step that ran is one line in the effects log: a step that appears twice is a
  * duplicate effect. At `buildStep` the agent stages a Portal release (a copy of the running one with its own
- * commit id). Other stages answer at once with the markers the board reads.
- * @param {{stateFile: string, effectsFile: string, logFile: string, steps: number, stepMs: number, buildStep: number, build: {from: string, to: string, manifest: object}}} config
+ * commit id). The orchestrator selects the next stage and the auditor returns the proof marker.
+ * @param {{port: number, stateFile: string, effectsFile: string, logFile: string, steps: number, stepMs: number, buildStep: number, build: {from: string, to: string, manifest: object}}} config
  * @returns {string}
  */
 export function stubClaudeSource(config) {
@@ -34,7 +34,7 @@ const stage = guard.stage || 'unknown';
 const log = event => fs.appendFileSync(CONFIG.logFile, JSON.stringify({ at: Date.now(), pid: process.pid, stage, sessionId, controlFile: guard.controlFile || null, ...event }) + '\\n');
 const emit = event => process.stdout.write(JSON.stringify(event) + '\\n');
 const PASS = 'Plan: do the work in one step.\\nWork complete.\\nWORKFLOW_RESULT: completed\\nCOMPLETION_PROOF: PASS';
-log({ event: 'start', resume: Boolean(arg('--resume')) });
+log({ event: 'start', model, resume: Boolean(arg('--resume')) });
 emit({ type: 'system', subtype: 'init', apiKeySource: 'none', model, session_id: sessionId, permissionMode: 'bypassPermissions' });
 function finish(text, extra = {}) {
   emit({ type: 'assistant', parent_tool_use_id: null, message: { id: 'm', model, content: [{ type: 'text', text }] } });
@@ -70,7 +70,28 @@ function buildRelease() {
   fs.renameSync(partial, CONFIG.build.to);
   log({ event: 'built', releaseDir: CONFIG.build.to });
 }
-if (stage !== 'execute') {
+async function decideStage() {
+  let url = 'http://127.0.0.1:' + CONFIG.port;
+  let read = async route => (await fetch(url + route, { signal: AbortSignal.timeout(3000) })).json();
+  let { runtime } = await read('/api/health');
+  if (path.dirname(runtime.releaseDir) !== path.dirname(CONFIG.build.from)) throw new Error('Unexpected rehearsal release');
+  // Orchestrator turns share a session. Only the task id identifies the current card.
+  let taskId = path.basename(guard.controlFile, '.json');
+  let runs = Object.values((await read('/api/state?path=workflowRuns')).value);
+  let cardId = runs.find(run => run.taskIds?.includes(taskId))?.cardId;
+  if (!cardId) throw new Error('No card for task ' + taskId);
+  let { card } = await read('/api/workflow-board/card?cardId=' + encodeURIComponent(cardId));
+  log({ event: 'turn', cardId, column: card.columnId, version: runtime.version, generation: runtime.generation });
+  if (card.metadata?.commitDecisionPending || card.metadata?.commitDecision) return finish(PASS);
+  let executed = runs.some(run => run.cardId === cardId && run.routing?.stage === 'execute' && run.status === 'completed');
+  finish('Plan: verify the synthetic result.\\nNEXT_STAGE: ' + (executed ? 'audit' : 'execute'));
+}
+if (stage === 'orchestrate') {
+  setTimeout(() => decideStage().catch(error => {
+    log({ event: 'error', message: error.message });
+    process.exit(1);
+  }), 200);
+} else if (stage !== 'execute') {
   setTimeout(() => finish(PASS), 200);
 } else {
   let step = readState()[sessionId] ?? 0;
@@ -174,6 +195,8 @@ export function request(port, method, urlPath, body, timeoutMs = 10_000) {
     let payload = body ? JSON.stringify(body) : null;
     let req = http.request({
       host: '127.0.0.1',
+      // A synchronous release copy can outlast the server's idle socket. Never replay a POST.
+      agent: false,
       port,
       method,
       path: urlPath,

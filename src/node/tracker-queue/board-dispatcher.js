@@ -3,30 +3,17 @@ import path from 'node:path';
 
 import { createMainIntake, documentIdOf } from '../orchestration/main-intake.js';
 import { projectTabsFor } from '../project-tabs.js';
-import { getChat } from '../config-store.js';
+import { boardProgress } from './board-progress.js';
+import {
+  answerExcerpt,
+  commitOutput,
+  failureDetailOf,
+  finishNotification,
+  oneLine,
+} from './board-report.js';
+import { trackerGroup } from '../resource-policy/execution-groups.js';
 import { daemonPrincipal } from '../server/principal.js';
-import { childRunState, hasActiveRun, runReport, waitingRollupReport } from './tracker-reports.js';
 import { TASK_NUMBER_COLUMN } from './tracker-rows.js';
-
-const OUTPUT_EXCERPT_LIMIT = 3500;
-
-function answerExcerpt(chatId) {
-  if (!chatId) return '';
-  try {
-    let chat = getChat(chatId);
-    let messages = Array.isArray(chat?.messages) ? chat.messages : [];
-    let last = messages.filter(m => m?.role === 'agent' || m?.role === 'assistant').at(-1);
-    let raw = String(last?.text ?? last?.content ?? '').trim();
-    if (!raw) return '';
-    let cleaned = raw.replace(/\n*WORKFLOW_RESULT:\s*\S+[\s\S]*$/i, '').trim();
-    if (!cleaned) return '';
-    return cleaned.length > OUTPUT_EXCERPT_LIMIT
-      ? `${cleaned.slice(0, OUTPUT_EXCERPT_LIMIT - 1).trimEnd()}…`
-      : cleaned;
-  } catch {
-    return '';
-  }
-}
 
 /** @typedef {import('./tracker-rows.js').TrackerTask} TrackerTask */
 
@@ -61,6 +48,7 @@ function cardIdFor(taskId) {
  * @property {string} [project] the Portal project the task belongs to, by registry id or name (default: the project
  *   of the repository it runs in)
  * @property {string} [repository] the Git remote of an approved registered checkout
+ * @property {string} [resourceGroup] host-local group name
  * @property {string} [projectRoot] the exact approved local repository path for the card
  * @property {string} [resultDocument] the Google Doc the result is delivered to, as a link or a document id
  * @property {string} [taskNumber] the task number column (default: `Task #`); setting it makes the number part of
@@ -89,68 +77,6 @@ function acceptanceLines(value) {
 function orchestrateColumnId(board) {
   return board.columns?.find(column => column.automation?.action === 'orchestrate'
     && column.automation?.trigger === 'on_enter')?.id;
-}
-
-function commitShas(card) {
-  let decision = card.metadata?.commitDecision;
-  if (decision?.decision === 'committed') return decision.commits;
-  return (card.metadata?.publication?.commits ?? []).slice(-1).map(entry => entry.sha);
-}
-
-/**
- * The finish message replaces the row's earlier answer: it names the commit, or the reason for none. The owner
- * answer and receipts stay on the card and are never folded into it.
- * @param {object} card
- * @param {string|null} failureNotice
- * @returns {{notification?: string}}
- */
-function finishNotification(card, failureNotice) {
-  let decision = card.metadata?.commitDecision;
-  let shas = commitShas(card);
-  let commitNote = decision?.decision === 'no_commit'
-    ? `No commit: ${decision.reason}`
-    : shas.length ? `Commit: ${shas.join(', ')}` : null;
-  let notes = [failureNotice, commitNote].filter(Boolean);
-  return notes.length ? { notification: notes.join(' ') } : {};
-}
-
-// A single card's progress by the stage it reached: 0 before execute, 40 in execute, 75 from audit on. The decision
-// lane sits after those stages but says nothing about them, so a card held there keeps the percentage it showed.
-function singleCardProgress(board, column) {
-  if (column?.automation?.action === 'await_human') return undefined;
-  let columns = board.columns ?? [];
-  let position = columns.indexOf(column);
-  let reached = action => {
-    let at = columns.findIndex(item => item.automation?.action === action);
-    return at !== -1 && position >= at;
-  };
-  if (reached('audit')) return 75;
-  if (reached('execute')) return 40;
-  return 0;
-}
-
-const STAGE_LIMIT = 120;
-// Waits that end with the orchestrator's next turn: the card rests in its column until it decides.
-const ORCHESTRATOR_WAITS = new Set(['return', 'commit_decision']);
-
-function oneLine(text) {
-  let line = String(text ?? '').split('\n')[0].trim();
-  return line.length > STAGE_LIMIT ? `${line.slice(0, STAGE_LIMIT - 1).trimEnd()}…` : line;
-}
-
-function failureDetailOf(card, rejectedChild) {
-  return card.metadata?.escalation?.lastEscalation?.detail || (rejectedChild ? `delegated card ${rejectedChild.id} was rejected` : '');
-}
-
-function commitOutput(card) {
-  let decision = card.metadata?.commitDecision;
-  if (decision?.decision === 'no_commit') return `; no commit: ${decision.reason}`;
-  let shas = commitShas(card);
-  if (!shas.length) return '';
-  let publication = card.metadata.publication;
-  let label = shas.length === 1 ? 'commit' : 'commits';
-  let base = publication.baseRef ? ` (base ${publication.baseRef})` : '';
-  return `; ${label} ${shas.map(sha => sha.slice(0, 12)).join(', ')} on ${publication.branch}${base}`;
 }
 
 /**
@@ -225,11 +151,13 @@ export function createBoardDispatcher(options) {
 
   // Priority, acceptance criteria, project and related tasks from the row, when their fields are mapped and set.
   function rowCardFields(task) {
+    let resourceGroup = cardFields.resourceGroup ? trackerGroup(rowValue(task, cardFields.resourceGroup)) : null;
     let priority = CARD_PRIORITIES[rowValue(task, cardFields.priority).toLowerCase()];
     let acceptanceCriteria = acceptanceLines(rowValue(task, cardFields.acceptance));
     let projectId = rowValue(task, cardFields.project);
     let related = rowValue(task, cardFields.related).split(/[\s,;]+/).filter(Boolean);
     return {
+      ...(resourceGroup ? { resourceGroup } : {}),
       ...(priority ? { priority } : {}),
       ...(acceptanceCriteria.length ? { acceptanceCriteria } : {}),
       ...(projectId ? { projectId } : {}),
@@ -315,84 +243,13 @@ export function createBoardDispatcher(options) {
     ].filter(Boolean).join('\n\n');
   }
 
-  function columnTitle(column) {
-    return column?.title ?? column?.id ?? 'Unknown column';
-  }
-
-  function childColumn(child) {
-    return service.ensureBoard(child.boardId).columns?.find(item => item.id === child.columnId);
-  }
-
-  function childStage(child) {
-    return `${columnTitle(childColumn(child))}: ${child.title ?? child.id}`;
-  }
-
-  // The report of a card that is not closed, with its progress and stage: the share of closed descendants when
-  // the card is decomposed (below 100 until it closes), the column or the active child otherwise.
-  function runningReport(report, board, column, descendants, closeKinds) {
-    let openChild = descendants.find(child => !closeKinds.has(child.columnId));
-    let closed = descendants.filter(child => closeKinds.has(child.columnId)).length;
-    let progress = descendants.length
-      ? Math.min(99, Math.floor((closed * 100) / descendants.length))
-      : singleCardProgress(board, column);
-    let stage = openChild ? childStage(openChild) : columnTitle(column);
-    if (ORCHESTRATOR_WAITS.has(report.kind)) stage = `${columnTitle(column)}: waiting for the orchestrator`;
-    else if (report.state === 'waiting') stage = `Waiting: ${report.reason}`;
-    return {
-      ...report,
-      progress,
-      stage: oneLine(stage),
-    };
-  }
-
-  // A card that is not closed runs, waits for a person's decision (the await_human lane, or a needs_human
-  // episode), or waits for something else (capacity, a dependency, a backoff timer...).
-  /** @returns {import('./tracker-reports.js').TrackerRunReport} */
-  function progressReport(card, column) {
-    let waiting = service.cardWaiting(card.id);
-    if (column?.automation?.action === 'await_human' || waiting?.reason === 'human' || waiting?.reason === 'run_error') {
-      let escalation = card.metadata?.escalation;
-      let runErrorReason = waiting?.reason === 'run_error'
-        ? (waiting.detail ?? waiting.message ?? 'run_error')
-        : null;
-      return {
-        state: 'waiting',
-        kind: 'decision',
-        reason: runErrorReason ?? escalation?.lastEscalation?.detail ?? escalation?.detail ?? column?.title ?? column?.id ?? 'decision',
-      };
-    }
-    if (waiting) {
-      return {
-        state: 'waiting',
-        kind: waiting.reason,
-        reason: waiting.cause ? `${waiting.reason} (${waiting.cause})` : waiting.reason,
-      };
-    }
-    return { state: 'running' };
-  }
-
-  function childRollup(child) {
-    let report = progressReport(child, childColumn(child));
-    return { id: child.id, title: child.title ?? child.id, state: childRunState(report), question: report.reason };
-  }
-
-  /**
-   * The orchestrator's answer for the owner rides on a running or waiting report; the queue writes it to the row.
-   * @param {object} card
-   * @param {string|object} report
-   * @returns {string|object}
-   */
-  function withOwnerAnswer(card, report) {
-    let answer = card.metadata?.ownerAnswer ?? null;
-    return answer ? { ...runReport(report), answer: { key: answer.key, text: answer.text } } : report;
-  }
-
   // The card content a row states, for a new input revision.
   function cardContent(task) {
-    let { priority, acceptanceCriteria } = rowCardFields(task);
+    let { priority, acceptanceCriteria, resourceGroup } = rowCardFields(task);
     return {
       title: task.title,
       description: cardDescription(task),
+      ...(resourceGroup ? { resourceGroup } : {}),
       ...(priority ? { priority } : {}),
       ...(acceptanceCriteria ? { acceptanceCriteria } : {}),
     };
@@ -425,9 +282,15 @@ export function createBoardDispatcher(options) {
   return {
     async start(task) {
       let cardId = cardIdFor(task.taskId);
+      let { related, relatedCardIds, ...fromRow } = rowCardFields(task);
       let existing = existingCard(cardId);
       if (existing) {
         let current = syncTaskNumber(existing, task);
+        if (fromRow.resourceGroup && fromRow.resourceGroup !== current.resourceGroup) {
+          let updated = service.updateWorkItem({ cardId, patch: { resourceGroup: fromRow.resourceGroup } }, context);
+          if (updated.ok === false) throw new Error('The card rejected its resource group.');
+          current = updated.card;
+        }
         main.resumeReclaimed(current);
         takeIntake(task, current);
         return {
@@ -435,7 +298,6 @@ export function createBoardDispatcher(options) {
         };
       }
       let { deliverable, ...target } = placement(task);
-      let { related, relatedCardIds, ...fromRow } = rowCardFields(task);
       let project = assignment(task, fromRow.projectId);
       let revision = task.revision ?? 1;
       // Named from the first delegation on, so that delegation records the document's baseline revision.
@@ -514,24 +376,11 @@ export function createBoardDispatcher(options) {
       if (!card) return 'unknown';
       let board = service.ensureBoard(card.boardId);
       let column = board.columns?.find(item => item.id === card.columnId);
-      let closeKinds = new Map(board.columns
-        .filter(item => item.automation?.action === 'close')
-        .map(item => [item.id, item.automation.closeKind]));
-      let descendants = service.descendantCardsOf(card.id);
-      // An open descendant outranks a rejected one: the delegated work is still running. One held by the
-      // run cap waits for the owner, so its escalation is what the closed card reports.
-      let open = descendants.filter(child => !closeKinds.has(child.columnId));
-      let closed = column?.automation?.action === 'close';
-      if (!closed || open.length) {
-        let lane = board.columns.find(item => item.automation?.action === 'await_human');
-        let held = closed ? open.find(child => child.columnId === lane?.id && child.metadata?.rootConvergenceBreached) : null;
-        let base = held ? progressReport(held, lane) : progressReport(card, column);
-        if (base.state === 'running' && open.length && !hasActiveRun(service.getRunsForCard(card.id))) {
-          base = waitingRollupReport(open.map(childRollup)) ?? base;
-        }
-        return withOwnerAnswer(card, runningReport(base, board, column, descendants, closeKinds));
+      let { report, rejectedChild } = boardProgress(service, card, board, column);
+      if (report) {
+        let answer = card.metadata?.ownerAnswer;
+        return answer ? { ...report, answer: { key: answer.key, text: answer.text } } : report;
       }
-      let rejectedChild = descendants.find(child => closeKinds.get(child.columnId) === 'rejected');
       let failed = column.automation.closeKind === 'rejected' || Boolean(rejectedChild);
       let published = commitOutput(card);
       let failureDetail = failed ? failureDetailOf(card, rejectedChild) : '';
@@ -539,7 +388,7 @@ export function createBoardDispatcher(options) {
       let failureNotice = failureDetail ? `Failed: ${failureDetail}` : null;
       // The answer stays in the Portal chat of the card's last completed execution (P6).
       let answerChatId = service.getRunsForCard(card.id)
-        .filter(run => run.status === 'completed' && run.routing?.stage === 'execute' && run.chatId)
+        .filter(run => run.status === 'completed' && (run.roleRouting?.stage ?? run.routing?.stage) === 'execute' && run.chatId)
         .at(-1)?.chatId ?? card.entityRefs?.chatId ?? null;
       let excerpt = answerExcerpt(answerChatId);
       let header = `Board ${board.id}, card ${card.id} (${column.title ?? column.id})${published}${answerChatId ? `; answer in chat ${answerChatId}` : ''}`;

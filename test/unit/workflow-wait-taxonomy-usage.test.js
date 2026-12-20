@@ -153,6 +153,7 @@ describe('card usage facts', () => {
       metadata: {
         reworkCycles: 0,
       },
+      workReviewFacts: [{ review: true, verdict: 'pass', at: 500 }],
       events: [
         {
           actor: 'local-human',
@@ -164,7 +165,7 @@ describe('card usage facts', () => {
           ],
         },
       ],
-    }, { now: 1_000, auditPassed: true });
+    }, { now: 1_000 });
     assert.equal(metrics.activeMs, 300);
     assert.equal(metrics.reworkCycles, 0);
     assert.equal(metrics.firstPassAccepted, true);

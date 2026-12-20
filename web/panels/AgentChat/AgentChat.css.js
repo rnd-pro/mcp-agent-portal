@@ -16,7 +16,7 @@ pg-agent-chat {
   height: 100%;
   background: var(--sn-sys-surface);
   color: var(--sn-sys-on-surface);
-  font-size: 13px;
+  font-size: var(--sn-text-sm);
 }
 
 .task-chat-view {
@@ -29,8 +29,8 @@ pg-agent-chat {
 .task-stage-history:not([hidden]) {
   display: flex;
   align-items: start;
-  gap: 12px;
-  padding: 8px 12px;
+  gap: var(--sn-step-6);
+  padding: var(--sn-step-4) var(--sn-step-6);
   overflow: auto;
   max-height: 25%;
   border-bottom: 1px solid var(--sn-sys-outline-variant);

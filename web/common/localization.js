@@ -151,6 +151,16 @@ export function tPortal(key, params = {}) {
   return translate(`portal.${key}`, params);
 }
 
+/**
+ * @param {string} role
+ * @returns {string}
+ */
+export function portalRoleLabel(role) {
+  if (role === 'main') return tPortal('workflow.enum.main');
+  if (role === 'orchestrator') return tPortal('inspector.orchestrator');
+  return role;
+}
+
 // Feature catalogs take part too, so library text the Portal cannot pass can be matched by a feature portal.text.* key.
 let englishTextLookup = null;
 function getEnglishTextLookup() {

@@ -1,4 +1,5 @@
 import { Symbiote } from '@symbiotejs/symbiote';
+import { getRoute, parseQuery } from 'symbiote-ui/layout';
 import { sharedUiStyles as cssShared } from 'symbiote-ui/ui/helpers';
 import 'symbiote-ui/ui/control';
 import 'symbiote-ui/ui/display';
@@ -7,6 +8,10 @@ import 'symbiote-ui/ui/layout';
 import { tPortal } from '../../common/localization.js';
 import { createPanelPolling } from '../../common/panel-polling.js';
 import { createLatest } from '../../common/request-scope.js';
+import { readHost, subscribeHost } from '../../services/monitoring-sources.js';
+import { portalCycle } from '../../services/portal-client.js';
+import { renderTrends, renderProcessTree, focusLease } from './host-monitor.js';
+import cssMonitor from './host-monitor.css.js';
 import cssLocal from './RuntimeControl.css.js';
 import { createDevPlaneRuntimeSummary } from './dev-plane-summary.js';
 import { HostResourcesView } from './host-resources-view.js';
@@ -14,6 +19,7 @@ import { WorkspacesView } from './workspaces-view.js';
 import template from './RuntimeControl.tpl.js';
 import './InstanceItem.js';
 import './RuntimeActivation.js';
+import './DesktopRelease.js';
 
 function formatDuration(seconds) {
   if (!Number.isFinite(seconds)) return '-';
@@ -158,8 +164,26 @@ export class RuntimeControl extends Symbiote {
 
   _requests = createLatest();
   _hasRuntime = false;
+  _focusedLease = '';
+  _suspended = false;
+  _revision = 0;
+  _stopHost = null;
+  _inventorySignature = '';
+  _runtimeSignature = '';
+
+  _focusOperation = () => {
+    let route = getRoute();
+    let lease = route.panel === 'runtime' ? parseQuery(route.query).lease : '';
+    if (!lease) this._focusedLease = '';
+    if (!lease || lease === this._focusedLease || !this.ref.processes || !this.offsetWidth) return;
+    if (focusLease(this.ref.processes, lease)) this._focusedLease = lease;
+  };
 
   initCallback() {
+    window.addEventListener('hashchange', this._focusOperation);
+    // Switching the panel type can hide this cached element without disconnecting it.
+    this._visibility = new ResizeObserver(() => this._syncVisibility());
+    this._visibility.observe(this);
     this.ref.refreshBtn.onclick = () => this.loadRuntime();
     this._hostView = new HostResourcesView({
       summary: this.ref.hostSummary,
@@ -182,25 +206,63 @@ export class RuntimeControl extends Symbiote {
       summaryCard,
       detailCard,
     }, () => this.loadRuntime({ silent: true }));
-    this.loadRuntime();
+    if (!portalCycle) this.loadRuntime();
   }
 
   connectedCallback() {
     super.connectedCallback();
-    this._polling.connect();
+    if (!portalCycle) this._polling.connect();
+    else if (this._hostView) this._syncVisibility();
   }
 
   disconnectedCallback() {
+    this._pause();
     this._polling.disconnect();
     super.disconnectedCallback();
   }
 
-  suspendLayout() {
+  /** @returns {void} */
+  destroyCallback() {
+    this._pause();
+    this._visibility?.disconnect();
+    window.removeEventListener('hashchange', this._focusOperation);
+  }
+
+  _pause() {
+    this._revision++;
+    this._stopHost?.();
+    this._stopHost = null;
     this._polling.suspend();
   }
 
-  resumeLayout() {
-    this._polling.resume();
+  _syncVisibility() {
+    if (!this.isConnected || this._suspended || !this.offsetWidth || !this.offsetHeight) return this._pause();
+    if (!portalCycle) return this._polling.resume();
+    if (this._stopHost) return;
+    this._stopHost = subscribeHost(host => {
+      this._revision++;
+      this._renderReadout(host, host.runtime, host.workspaces, host.errors);
+    });
+  }
+
+  /**
+   * @param {Record<string, any>} [context]
+   * @returns {void}
+   */
+  suspendLayout(context = {}) {
+    if (context.reason === 'layout-move') return;
+    this._suspended = true;
+    this._pause();
+  }
+
+  /**
+   * @param {Record<string, any>} [context]
+   * @returns {void}
+   */
+  resumeLayout(context = {}) {
+    if (context.reason === 'layout-move') return;
+    this._suspended = false;
+    if (this._hostView) this._syncVisibility();
   }
 
   // One request at a time: a press during a poll joins it. A failed poll keeps the last state and its update time,
@@ -215,40 +277,63 @@ export class RuntimeControl extends Symbiote {
   }
 
   async _loadRuntime(options) {
+    let revision = this._revision;
     if (!options.silent) {
       this.ref.refreshBtn.loading = true;
       if (!this._hasRuntime) this._setBanner('loading', tPortal('text.loadingRuntimeStatus'));
     }
     let [runtimeResult, hostResult, workspacesResult] = await Promise.allSettled([
       fetchJson('/api/runtime'),
-      fetchJson('/api/runtime/host'),
+      readHost(portalCycle || !options.silent),
       fetchJson('/api/workspaces'),
     ]);
     this.ref.refreshBtn.loading = false;
-    this._hostView.render(
-      hostResult.status === 'fulfilled' ? hostResult.value : null,
-      hostResult.status === 'rejected' ? hostResult.reason.message : '',
-    );
-    this._workspacesView.render(
-      workspacesResult.status === 'fulfilled' ? workspacesResult.value : null,
-      workspacesResult.status === 'rejected' ? workspacesResult.reason.message : '',
-    );
-    let runtime = runtimeResult.status === 'fulfilled' ? runtimeResult.value : null;
-    let failure = runtimeResult.status === 'rejected' ? runtimeResult.reason.message : '';
-    if (failure && this._hasRuntime) {
+    if (revision !== this._revision) return;
+    let host = hostResult.status === 'fulfilled' ? hostResult.value : { error: hostResult.reason.message };
+    this._renderReadout(host, runtimeResult.status === 'fulfilled' ? runtimeResult.value : null,
+      workspacesResult.status === 'fulfilled' ? workspacesResult.value : null, {
+        runtime: runtimeResult.status === 'rejected' ? runtimeResult.reason.message : '',
+        workspaces: workspacesResult.status === 'rejected' ? workspacesResult.reason.message : '',
+      });
+  }
+
+  _renderReadout(host, runtime, workspaces, errors) {
+    this._hostView.render(host.data, host.error);
+    if (host.error && host.data) this.ref.hostNotes.textContent = tPortal('monitor.stale', { error: host.error });
+    renderTrends(this.ref.hostTrends, host.history || []);
+    let inventory = JSON.stringify([workspaces, errors.workspaces]);
+    if (inventory !== this._inventorySignature) {
+      this._workspacesView.render(workspaces, errors.workspaces || '');
+      this._inventorySignature = inventory;
+    }
+    renderProcessTree(this.ref.processes, host.data, runtime?.instances);
+    this._focusOperation();
+    let failure = errors.runtime;
+    if (failure && this._hasRuntime && (runtime || !portalCycle)) {
       this._setBanner('warning', tPortal('runtime.stale', { errors: failure }));
       return;
     }
     let hasInstances = Array.isArray(runtime?.instances);
     let instances = hasInstances ? runtime.instances : [];
-    this._renderSummary(runtime?.server || null, instances, hasInstances, runtime?.devPlane);
-    this._renderInstances(instances, hasInstances);
+    let signature = JSON.stringify(runtime);
+    if (signature !== this._runtimeSignature) {
+      this._renderSummary(runtime?.server || null, instances, hasInstances, runtime?.devPlane);
+      this._renderInstances(instances, hasInstances);
+      this._runtimeSignature = signature;
+    }
+    if (!runtime && !failure) {
+      this._hasRuntime = false;
+      this.ref.updatedAt.textContent = '';
+      this._setBanner('loading', tPortal('text.loadingRuntimeStatus'));
+      return;
+    }
     if (failure) {
       this._setBanner('error', tPortal('text.runtimeDataUnavailable', { errors: failure }));
       return;
     }
     this._hasRuntime = true;
-    this._clearBanner();
+    if (workspaces && errors.workspaces) this._setBanner('warning', tPortal('runtime.stale', { errors: errors.workspaces }));
+    else this._clearBanner();
     this.ref.updatedAt.textContent = tPortal('text.updatedAt', { time: new Date().toLocaleTimeString() });
   }
 
@@ -336,7 +421,7 @@ export class RuntimeControl extends Symbiote {
 }
 
 RuntimeControl.template = template;
-RuntimeControl.rootStyles = cssShared + cssLocal;
+RuntimeControl.rootStyles = cssShared + cssLocal + cssMonitor;
 RuntimeControl.reg('pg-runtime-control');
 
 export default RuntimeControl;

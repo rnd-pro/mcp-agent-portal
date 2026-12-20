@@ -10,6 +10,7 @@ import { columnLetter, rangeStart } from '../../src/node/tracker-queue/google-sh
 import { sheetCellValue } from '../../src/node/tracker-queue/google-sheets-values.js';
 import { createTaskSource } from '../../src/node/tracker-queue/task-sources.js';
 import { createTrackerQueue } from '../../src/node/tracker-queue/tracker-queue.js';
+import { trackerBudget } from './fixtures/tracker-host.js';
 import { createFakeGoogle, createInstallationClock, createMemorySecrets, signInFake } from './fixtures/fake-google-sheets.js';
 
 const SPREADSHEET_ID = 'test-spreadsheet';
@@ -141,6 +142,7 @@ for (let access of [
   function queueFor(source, overrides = {}) {
     let installationId = overrides.installationId ?? 'inst-a';
     return createTrackerQueue({
+      readBudget: trackerBudget,
       source,
       dispatcher: overrides.dispatcher,
       workerId: 'worker-1',

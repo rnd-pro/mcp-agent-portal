@@ -109,7 +109,8 @@ describe('concurrent card writes', () => {
 
     let card = harness.service.getCard('p4');
     assert.equal(card.title, 'Renamed by another writer');
-    assert.equal(card.columnId, 'in-progress', 'the orchestration move is still applied');
+    assert.equal(card.columnId, 'ready', 'the running turn stays in its stage');
+    assert.equal(card.lifecycle, 'running');
     assert.equal(harness.pool.calls.length, 1);
   });
 });

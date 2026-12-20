@@ -24,6 +24,7 @@ import { createWorkflowBoardRoutes } from './routes/workflow-board-routes.js';
 import { createRuntimeContinuityRoutes } from './routes/runtime-continuity-routes.js';
 import { createWorkspaceLifecycleRoutes } from './routes/workspace-lifecycle-routes.js';
 import { createLogsRoutes } from './routes/logs-routes.js';
+import { createObserveRoutes } from './routes/observe-routes.js';
 
 /**
  * Build the Portal root route map. Accepts context once at init time.
@@ -52,6 +53,7 @@ export function createRoutes(ctx) {
     ...createRuntimeContinuityRoutes(),
     ...createWorkspaceLifecycleRoutes(),
     ...createLogsRoutes(),
+    ...createObserveRoutes(ctx),
   };
 }
 

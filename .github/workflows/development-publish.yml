@@ -1,0 +1,67 @@
+name: Publish Development prerelease
+run-name: Publish reviewed ${{ inputs.commit }} from run ${{ inputs.run_id }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: Successful unsigned build run ID
+        required: true
+        type: string
+      commit:
+        description: Owner-reviewed full source SHA
+        required: true
+        type: string
+      signature:
+        description: Offline candidate.sig base64 line
+        required: true
+        type: string
+
+permissions: {}
+concurrency:
+  group: development-publication
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    environment: development-publication
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - name: Require independent publication approval
+        env:
+          APPROVED: ${{ vars.APPROVED_DEVELOPMENT_SHA }}
+          REQUESTED: ${{ inputs.commit }}
+        run: |
+          [[ "$APPROVED" =~ ^[a-f0-9]{40}$ && "$APPROVED" == "$REQUESTED" ]]
+      - name: Require repository release immutability
+        env:
+          GH_TOKEN: ${{ secrets.IMMUTABILITY_READ_TOKEN }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/immutable-releases" | jq -e '.enabled == true'
+        shell: bash
+      - name: Load only trusted publication tooling
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /.github/scripts/publish-development.mjs
+            /.github/workflows/development-build.yml
+            /src/node/runtime-continuity/
+            /package.json
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24.11.1'
+      - name: Authenticate build and publish verified draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD_RUN: ${{ inputs.run_id }}
+          SOURCE_SHA: ${{ inputs.commit }}
+          SIGNATURE: ${{ inputs.signature }}
+          PUBLIC_KEY: ${{ vars.DEVELOPMENT_ED25519_PUBLIC_KEY }}
+        run: node .github/scripts/publish-development.mjs

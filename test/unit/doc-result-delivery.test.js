@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -8,6 +9,7 @@ import { DEFAULT_WORKFLOW_BOARD_ID } from '../../src/iso/workflow-board.js';
 import { StateGraph } from '../../src/node/state-graph.js';
 import { createWorkflowBoardService } from '../../src/node/workflow-board-service.js';
 import { humanPrincipal } from '../../src/node/server/principal.js';
+import { scopeRevision } from '../../src/node/owner-controls/independent-audit.js';
 import {
   createDocResultDelivery,
   createWorkspaceDocResultDelivery,
@@ -611,7 +613,7 @@ describe('release tail delivers the result document', () => {
       stateGraph: sg,
       now: () => now++,
       makeId: prefix => `${prefix}-${++idSeq}`,
-      projectRoot: tmpDir,
+      projectRoot: path.join(tmpDir, 'checkout'),
       proxyManager: {
         requestFromChild: async () => ({
           delegated: ++delegations,
@@ -670,6 +672,20 @@ describe('release tail delivers the result document', () => {
   }
 
   function plantAuditedCard(id, baseRevision) {
+    let checkout = path.join(tmpDir, 'checkout');
+    let env = {
+      PATH: process.env.PATH,
+      GIT_CONFIG_NOSYSTEM: '1',
+      GIT_CONFIG_GLOBAL: '/dev/null',
+      GIT_AUTHOR_NAME: 'Test',
+      GIT_AUTHOR_EMAIL: 'test@example.invalid',
+      GIT_COMMITTER_NAME: 'Test',
+      GIT_COMMITTER_EMAIL: 'test@example.invalid',
+    };
+    let git = args => execFileSync('git', args, { cwd: checkout, env, encoding: 'utf8' });
+    git(['init', '--quiet', '--template=']);
+    git(['-c', 'commit.gpgsign=false', 'commit', '--quiet', '--allow-empty', '-m', 'Test fixture']);
+    let artifactRevision = git(['rev-parse', 'HEAD']).trim();
     service.createOrUpdateCard({
       id,
       title: `Card ${id}`,
@@ -694,7 +710,7 @@ describe('release tail delivers the result document', () => {
     service.createOrUpdateCard({
       cardId: id,
       checks: {
-        audit: 'passed',
+        audit: { status: 'passed', signedBy: 'code-reviewer', artifactRevision },
       },
     }, humanPrincipal({
       id: 'code-reviewer',
@@ -714,6 +730,10 @@ describe('release tail delivers the result document', () => {
       updatedAt: at,
       completedAt: at,
       leaseOwner: 'code-reviewer',
+      ...(runId.startsWith('audit-') ? {
+        roleRouting: { stage: 'audit', agent: 'code-reviewer' },
+        auditRevision: { artifactRevision, scopeRevision: scopeRevision(card) },
+      } : {}),
     });
     sg.commit([
       {
@@ -763,6 +783,7 @@ describe('release tail delivers the result document', () => {
 
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'doc-result-delivery-'));
+    fs.mkdirSync(path.join(tmpDir, 'checkout'));
     sg = new StateGraph({
       snapshotPath: path.join(tmpDir, 'state.json'),
       walPath: path.join(tmpDir, 'state.wal'),
@@ -812,7 +833,7 @@ describe('release tail delivers the result document', () => {
     assert.equal(service.getCard('starting').metadata.resultDocument.baseRevision, '3');
   });
 
-  it('refuses the run of a card whose document is outside the allow list and parks it, without a Google call', async () => {
+  it('refuses the run of a card whose document is outside the allow list and keeps its stage without a Google call', async () => {
     createService({
       allows: async documentId => ({
         ok: false,
@@ -844,9 +865,10 @@ describe('release tail delivers the result document', () => {
     });
 
     let card = service.getCard('unlisted');
-    assert.equal(card.metadata.escalation.kind, 'needs_decision');
-    assert.match(card.metadata.escalation.lastEscalation.detail, /did not start: Result document doc-result-fixture is neither listed/);
-    assert.match(card.metadata.escalation.lastEscalation.detail, /Nothing was read from or written to that document/);
+    assert.equal(card.columnId, 'ready');
+    assert.equal(card.metadata.orchestratorBlock.cause, 'orchestrator_route_refused');
+    assert.match(card.metadata.orchestratorBlock.detail, /did not start: Result document doc-result-fixture is neither listed/);
+    assert.match(card.metadata.orchestratorBlock.detail, /Nothing was read from or written to that document/);
     assert.equal(card.recoveryFlags.includes('needs_audit'), false);
     assert.equal(delegations, 0, 'no run started');
     assert.equal(doc.reads, 0);

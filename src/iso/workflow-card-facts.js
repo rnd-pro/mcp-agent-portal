@@ -26,6 +26,14 @@ const RUNNING_STATUSES = new Set([
   'running',
   'recovering',
 ]);
+const COMPLETED_RUN_STATUSES = new Set([
+  'completed',
+  'error',
+  'failed',
+  'cancelled',
+  'stopped',
+  'lost',
+]);
 
 function asArray(value) {
   return Array.isArray(value) ? value : [];
@@ -45,8 +53,40 @@ function rawRun(run) {
   return run?.raw && typeof run.raw === 'object' ? { ...run.raw, ...run } : run ?? {};
 }
 
+function recordReview(state, entry) {
+  if (!state.firstReviewSeen) {
+    state.firstPassAccepted = { pass: true, fail: false }[entry.verdict] ?? null;
+    state.firstReviewSeen = true;
+  }
+  state.failedArtifact = entry.verdict === 'fail' ? entry.artifact ?? null : null;
+  state.requestedExecute = false;
+}
+
+function reviewWorkMetrics(card) {
+  let entries = asArray(card.workReviewFacts).slice().sort((a, b) => a.at - b.at);
+  let state = {
+    firstPassAccepted: null,
+    firstReviewSeen: false,
+    failedArtifact: null,
+    requestedExecute: false,
+    reworkCycles: 0,
+  };
+  for (let entry of entries) {
+    if (entry.review) {
+      recordReview(state, entry);
+    } else if (state.failedArtifact && entry.request === 'execute' && entry.stage === 'orchestrate') {
+      state.requestedExecute = true;
+    } else if (entry.stage === 'execute' && state.requestedExecute && entry.artifact) {
+      if (state.failedArtifact !== entry.artifact) state.reworkCycles += 1;
+      state.failedArtifact = null;
+      state.requestedExecute = false;
+    }
+  }
+  return { firstPassAccepted: state.firstPassAccepted, reworkCycles: state.reworkCycles };
+}
+
 function runStage(run) {
-  return text(run?.routing?.stage ?? run?.stage) || null;
+  return text(run?.roleRouting?.stage ?? run?.routing?.stage ?? run?.stage) || null;
 }
 
 /**
@@ -86,6 +126,7 @@ export function cardUsageShares(runs = []) {
     subscriptionTokens: 0,
     subscriptionRuns: 0,
     otherBillingTokens: 0,
+    unknownBillingTokens: 0,
     cost: null,
     unknownCostRuns: 0,
   };
@@ -108,8 +149,10 @@ export function cardUsageShares(runs = []) {
     if (text(run.routing?.billing) === 'subscription') {
       shares.subscriptionTokens += total;
       shares.subscriptionRuns += 1;
-    } else {
+    } else if (run.routing?.billing === 'api') {
       shares.otherBillingTokens += total;
+    } else {
+      shares.unknownBillingTokens += total;
     }
     let cost = finiteOrNull(run.cost);
     if (cost === null) shares.unknownCostRuns += 1;
@@ -133,6 +176,7 @@ const ADDITIVE_FIELDS = [
   'subscriptionTokens',
   'subscriptionRuns',
   'otherBillingTokens',
+  'unknownBillingTokens',
   'unknownCostRuns',
 ];
 
@@ -216,38 +260,77 @@ export function ownerInterventions(events = []) {
   };
 }
 
+function runTimestamp(value) {
+  if (typeof value === 'number') return Number.isSafeInteger(value) && value >= 0 ? value : null;
+  if (typeof value !== 'string') return null;
+  let timestamp = Date.parse(value);
+  if (!Number.isFinite(timestamp) || timestamp < 0) return null;
+  let iso = new Date(timestamp).toISOString();
+  return value === iso || value === iso.replace('.000Z', 'Z') ? timestamp : null;
+}
+
+function hasCompletedRun(run) {
+  let status = text(run.status);
+  if (RUNNING_STATUSES.has(status)) return false;
+  return run.completedAt != null || COMPLETED_RUN_STATUSES.has(status);
+}
+
+function completedStageTime(runs, stage) {
+  let seen = new Set();
+  let total = null;
+  for (let run of runs) {
+    if (runStage(run) !== stage) continue;
+    if (!hasCompletedRun(run)) continue;
+    let id = text(run.id);
+    if (!id) return null;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    let start = runTimestamp(run.startedAt);
+    let end = runTimestamp(run.completedAt);
+    if (start === null || end === null || end < start) return null;
+    total = (total ?? 0) + (end - start);
+  }
+  return total;
+}
+
 /**
  * Time, attempts, rework, first-pass acceptance and owner interventions of a card.
  * @param {object} card
- * @param {{now?: number, auditPassed?: boolean|null}} [options]
+ * @param {{now?: number}} [options]
  * @returns {object}
  */
-export function cardWorkMetrics(card, { now = Date.now(), auditPassed = null } = {}) {
+export function cardWorkMetrics(card, { now = Date.now() } = {}) {
   let runs = asArray(card.runs).map(rawRun);
+  let settled = card.terminal ?? Boolean(card.metadata?.resolution);
+  let endAt = settled
+    ? finiteOrNull(card.settledAt) ?? finiteOrNull(card.metadata?.resolution?.at)
+    : now;
   let activeMs = 0;
   for (let run of runs) {
     let start = finiteOrNull(run.startedAt);
     if (start === null) continue;
-    let end = finiteOrNull(run.completedAt) ?? (RUNNING_STATUSES.has(text(run.status)) ? now : finiteOrNull(run.updatedAt) ?? start);
+    let fallbackEnd = RUNNING_STATUSES.has(text(run.status))
+      ? endAt ?? start : finiteOrNull(run.updatedAt) ?? start;
+    let end = finiteOrNull(run.completedAt) ?? fallbackEnd;
     activeMs += Math.max(0, end - start);
   }
   let createdAt = finiteOrNull(card.createdAt);
-  let settled = Boolean(card.metadata?.resolution) || card.terminal === true;
-  let endAt = settled ? finiteOrNull(card.updatedAt) ?? now : now;
-  let elapsedMs = createdAt === null ? null : Math.max(0, endAt - createdAt);
+  let elapsedMs = createdAt === null || endAt === null ? null : Math.max(0, endAt - createdAt);
   let executeRuns = runs.filter(run => runStage(run) === 'execute').length;
   let auditRuns = runs.filter(run => runStage(run) === 'audit').length;
-  let reworkRuns = Math.max(0, executeRuns - 1);
   let interventions = ownerInterventions(card.events);
+  let review = reviewWorkMetrics(card);
   return {
     activeMs,
+    executeMs: completedStageTime(runs, 'execute'),
+    auditMs: completedStageTime(runs, 'audit'),
     waitingMs: elapsedMs === null ? null : Math.max(0, elapsedMs - activeMs),
     attempts: runs.length,
     executeRuns,
     auditRuns,
-    reworkRuns,
-    reworkCycles: finiteOrNull(card.metadata?.reworkCycles) ?? 0,
-    firstPassAccepted: auditPassed === null ? null : auditPassed && reworkRuns === 0,
+    reworkRuns: review.reworkCycles,
+    reworkCycles: review.reworkCycles,
+    firstPassAccepted: review.firstPassAccepted,
     interventions: interventions.total,
     ownerCommands: interventions.commands,
     answeredDecisions: interventions.decisions,
@@ -255,10 +338,22 @@ export function cardWorkMetrics(card, { now = Date.now(), auditPassed = null } =
 }
 
 /**
+ * @typedef {object} RoutingDecision
+ * @property {string|null} runId
+ * @property {string|null} stage
+ * @property {string|null} model
+ * @property {string|null} tier
+ * @property {boolean} refused
+ * @property {boolean} readOnly
+ * @property {string} reason
+ * @property {object} sources
+ */
+
+/**
  * The reason of every routing decision on the card, newest first: the run's stage, model, tier, the
  * layer each value came from and the stated reason, or the refusal.
  * @param {object} card
- * @returns {Array<{runId: string|null, stage: string|null, model: string|null, tier: string|null, refused: boolean, reason: string, sources: object}>}
+ * @returns {RoutingDecision[]}
  */
 export function routingDecisions(card) {
   return asArray(card.runs).map(rawRun)
@@ -277,11 +372,30 @@ export function routingDecisions(card) {
 }
 
 /**
+ * @typedef {object} RunNode
+ * @property {'subagent'|'consultation'} kind
+ * @property {string|null} runId
+ * @property {string|null} stage
+ * @property {string} id
+ * @property {string|null} [type]
+ * @property {string|null} [description]
+ * @property {number|null} [tokens]
+ */
+
+/**
+ * @typedef {object} ExecutionTree
+ * @property {Array<{id: string, title: string, columnId: string|null, depth: number}>} children
+ * @property {RunNode[]} runNodes
+ * @property {number} subagents
+ * @property {number} consultations
+ */
+
+/**
  * The execution tree under a card: child cards with their state, and per run the native sub-agents and
  * consultations it started (those stay inside the run) as nodes of that run.
  * @param {object} card
  * @param {Map<string, object>} cardsById
- * @returns {{children: Array<{id: string, title: string, columnId: string|null, depth: number}>, runNodes: Array<{kind: 'subagent'|'consultation', runId: string|null, stage: string|null, id: string, type?: string|null, description?: string|null, tokens?: number|null}>, subagents: number, consultations: number}}
+ * @returns {ExecutionTree}
  */
 export function executionTree(card, cardsById = new Map()) {
   let children = [];
@@ -307,7 +421,7 @@ export function executionTree(card, cardsById = new Map()) {
   let runs = asArray(card.runs).map(rawRun);
   let subagents = runs.reduce((sum, run) => sum + (finiteOrNull(run.usage?.subagents) ?? 0), 0);
   let runNodes = runs.flatMap(run => [
-    ...asArray(run.usage?.subagentItems).map(item => ({
+    ...asArray(run.usage?.subagentItems).map(/** @returns {RunNode} */ item => ({
       kind: 'subagent',
       runId: run.id ?? null,
       stage: runStage(run),
@@ -316,7 +430,7 @@ export function executionTree(card, cardsById = new Map()) {
       description: text(item.description) || null,
       tokens: finiteOrNull(item.tokens),
     })),
-    ...asArray(run.usage?.consultationTaskIds).map(taskId => ({
+    ...asArray(run.usage?.consultationTaskIds).map(/** @returns {RunNode} */ taskId => ({
       kind: 'consultation',
       runId: run.id ?? null,
       stage: runStage(run),

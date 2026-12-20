@@ -164,6 +164,24 @@ describe('graph skeleton load state', () => {
     assert.deepEqual(emitted.map((item) => item.detail.id), ['alpha second']);
   });
 
+  it('drops an already resolved panel read on invalidation and allows an authorized retry', async () => {
+    let { app, requests, emitted, region, load } = createLoad();
+    let first = load.fetch('alpha');
+    requests[0].resolve({ id: 'old' });
+    load.cancel();
+    load.fail('alpha', new Error('Access expired'));
+    await first;
+    assert.equal(app.state.skeleton, null);
+    assert.deepEqual(emitted, []);
+    assert.equal(region.getAttribute('state'), 'failed');
+
+    region.dispatchEvent(new CustomEvent('async-state-retry'));
+    requests[1].resolve({ id: 'current' });
+    await tick();
+    assert.deepEqual(emitted.map(event => event.detail.id), ['current']);
+    assert.equal(region.getAttribute('state'), 'idle');
+  });
+
   // A graph left in a hidden workspace published its late skeleton as the active project's: the other workspace's
   // tree and graph then showed it under the other project's tab.
   it('drops the answer of a hidden workspace after the user switched to another project', async () => {

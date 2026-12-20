@@ -148,7 +148,7 @@ describe('workflow run controls', () => {
     assert.equal(harness.service.getCard('d1').columnId, 'in-progress');
   });
 
-  it('stops new work on pause, suspends the running stage at its checkpoint and continues the session on resume', async () => {
+  it('stops new work on pause, suspends the running stage at its checkpoint and continues the session on resume', async t => {
     harness = createBoardHarness();
     recordPoolControls(harness);
     let run = await executing('p1');
@@ -191,7 +191,23 @@ describe('workflow run controls', () => {
     assert.match(cardEvidence({ runs: [reached] }).find(item => item.kind === 'suspension').detail, /suspended at a safe checkpoint, session session-p1/);
     assert.equal(harness.service.getCard('p1').columnId, 'in-progress', 'a suspended run does not advance the card');
 
-    harness.service.resumeWorkItem({ cardId: 'p1', reason: 'Paused by the owner.' });
+    harness.sg.set(`tasks/${run.taskIds[0]}`, suspendedTask, 'test:checkpoint');
+    let scheduler = harness.service.reconcileTick;
+    let wake = t.mock.method(scheduler, 'requestTick');
+    scheduler.start();
+    try {
+      assert.equal(wake.mock.callCount(), 0, 'a paused run stays parked across startup');
+      let args = { cardId: 'p1', reason: 'Paused by the owner.' };
+      harness.service.resumeWorkItem(args);
+      harness.service.resumeWorkItem(args);
+      assert.equal(wake.mock.callCount(), 1, 'only the first resume needs a reconcile pass');
+      scheduler.stop();
+      scheduler.start();
+      scheduler.start();
+      assert.equal(wake.mock.callCount(), 2, 'restart picks up an active checkpoint once');
+    } finally {
+      scheduler.stop();
+    }
     assert.equal(poolCalls.filter(call => call.arguments.release).length, 0, 'a reached checkpoint has nothing to withdraw');
     await settleTasks(run, suspendedTask);
     let stopped = harness.sg.get(`workflowRuns/${run.id}`);
@@ -211,7 +227,7 @@ describe('workflow run controls', () => {
 
   // R6-11 live: the pause also paused the card's recovery record, the resume made it a running run and the
   // resumed stage never started.
-  it('leaves the recovery record out of a pause, so the resumed stage starts again', async () => {
+  it('leaves the recovery record out of a pause, so the resumed stage starts again', async t => {
     harness = createBoardHarness();
     recordPoolControls(harness);
     let run = await executing('p4');
@@ -235,7 +251,9 @@ describe('workflow run controls', () => {
       },
     };
     await settleTasks(run, suspendedTask);
+    let wake = t.mock.method(harness.service.reconcileTick, 'requestTick');
     harness.service.resumeWorkItem({ cardId: 'p4', reason: 'Paused by the owner.' });
+    assert.equal(wake.mock.callCount(), 0, 'manual scheduling stays manual');
     assert.equal(harness.sg.get('workflowRuns/recovery-p4').status, record.status);
     await settleTasks(run, suspendedTask);
     let callsBefore = harness.pool.calls.length;

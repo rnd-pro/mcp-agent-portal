@@ -366,7 +366,7 @@ describe('workflow worktree isolation (real git)', () => {
     assert.match(retry.detail, /no longer exists/);
   });
 
-  it('populates submodules in a fresh worktree so card tests can import them', async () => {
+  it('populates submodules and protects their local work during cleanup', async () => {
     let subRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'wt-sub-'));
     try {
       git(['init', '-q', '-b', 'main'], subRepo);
@@ -376,13 +376,29 @@ describe('workflow worktree isolation (real git)', () => {
       git(['-c', 'protocol.file.allow=always', 'submodule', 'add', subRepo, 'vendor/sub']);
       git(['commit', '-qm', 'add submodule']);
 
-      let c = await provisionWorktree({ repoRoot, worktreeRoot, cardId: 'card-sub' });
+      let owner = 'board';
+      let c = await provisionWorktree({ repoRoot, worktreeRoot, cardId: 'card-sub', owner });
       assert.equal(c.ok, true);
       // Without submodule init the gitlink checks out as an EMPTY directory and any card whose build or
       // tests import through it fails ERR_MODULE_NOT_FOUND.
       assert.ok(fs.existsSync(path.join(c.path, 'vendor/sub/lib.js')), 'submodule content is checked out');
       // The populated submodule is not a change: a no-op card must still produce an empty diff.
       assert.equal(git(['status', '--porcelain'], c.path), '', 'worktree stays clean after submodule init');
+      let remove = () => removeWorktree({
+        repoRoot, worktreePath: c.path, branch: c.branch, baseRef: c.baseRef, owner,
+      });
+      git(['config', 'submodule.vendor/sub.ignore', 'all'], c.path);
+      let dependency = path.join(c.path, 'vendor/sub');
+      writeFile('notes.txt', 'user work', dependency);
+      assert.equal((await remove()).code, 'uncommitted');
+      assert.equal(fs.readFileSync(path.join(dependency, 'notes.txt'), 'utf8'), 'user work');
+      git(['add', 'notes.txt'], dependency);
+      git(['commit', '-qm', 'local change'], dependency);
+      assert.equal((await remove()).code, 'uncommitted', 'the checkout moved beyond the gitlink');
+      git(['switch', '-qc', 'user-work'], dependency);
+      git(['checkout', '-q', '--detach', 'HEAD~'], dependency);
+      assert.equal((await remove()).code, 'submodules', 'never force-delete nested repositories');
+      assert.equal(git(['show', 'user-work:notes.txt'], dependency), 'user work');
     } finally {
       fs.rmSync(subRepo, { recursive: true, force: true });
     }

@@ -24,6 +24,21 @@ let scope = {
 };
 
 describe('workflow board realtime refresh decisions', () => {
+  it('ignores a foreign run when the mirror also contains an unchanged visible run', () => {
+    let input = {
+      key: 'workflowRuns',
+      value: {
+        local: { projectId: scope.projectId, cardId: 'visible-card' },
+        other: { projectId: 'another', cardId: 'another-card' },
+      },
+      board: board(),
+      scope,
+    };
+    let decide = id => decideWorkflowBoardRealtimeRefresh({ ...input, ops: [{ op: 'merge', path: 'workflowRuns/' + id }] });
+    assert.equal(decide('other'), 'skip');
+    assert.equal(decide('local'), 'full');
+  });
+
   it('skips unrelated task patches instead of forcing a full board reload', () => {
     assert.equal(
       decideWorkflowBoardRealtimeRefresh({

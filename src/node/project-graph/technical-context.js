@@ -23,8 +23,8 @@ const CONSUMER_CHECKS = 12;
 /**
  * @typedef {object} TechnicalContextPolicy
  * @property {boolean} enabled
- * @property {string[]} orientStages stages that get the findings before work
- * @property {string[]} checkStages stages that get the checks of the touched files
+ * @property {ReadonlyArray<string>} orientStages stages that get the findings before work
+ * @property {ReadonlyArray<string>} checkStages stages that get the checks of the touched files
  * @property {number} maxDirs directories scanned per step
  * @property {number} maxSymbols symbols followed with usages and deps
  * @property {number} timeoutSeconds
@@ -55,8 +55,39 @@ function sha256(text) {
 }
 
 /**
+ * Identify the bundled analyzer by its source bytes, including in desktop copies without Git metadata.
+ * An unreadable bundle cannot authorize reuse of a previous result.
+ *
+ * @returns {Promise<string|null>}
+ */
+async function analyzerRevision() {
+  let pending = ['src', 'vendor'];
+  let files = ['package.json'];
+  try {
+    while (pending.length) {
+      let directory = pending.pop();
+      let entries = await fs.readdir(path.join(BUNDLED_PROJECT_GRAPH, directory), { withFileTypes: true });
+      for (let entry of entries) {
+        let relative = path.join(directory, entry.name);
+        if (entry.isDirectory()) pending.push(relative);
+        else if (entry.isFile()) files.push(relative);
+      }
+    }
+    files.sort();
+    let digest = crypto.createHash('sha256');
+    for (let file of files) {
+      let body = await fs.readFile(path.join(BUNDLED_PROJECT_GRAPH, file));
+      digest.update(JSON.stringify([file, body.length])).update(body);
+    }
+    return digest.digest('hex');
+  } catch {
+    return null;
+  }
+}
+
+/**
  * The revision the findings belong to: HEAD, plus a digest of the uncommitted changes when the tree is
- * dirty (tracked diff, untracked names, sizes and times).
+ * dirty (tracked diff and untracked file contents).
  *
  * @param {string} checkout
  * @returns {Promise<{sha: string, dirty: boolean, digest: string|null, key: string}|null>} null outside git
@@ -66,7 +97,8 @@ export async function workingRevision(checkout) {
   if (!head.ok) return null;
   let sha = head.stdout.trim();
   let status = await git(['status', '--porcelain=v1', '-z', '--untracked-files=all'], checkout, { timeout: 15_000 });
-  if (!status.ok || !status.stdout) {
+  if (!status.ok) return null;
+  if (!status.stdout) {
     return {
       sha,
       dirty: false,
@@ -75,10 +107,21 @@ export async function workingRevision(checkout) {
     };
   }
   let diff = await git(['diff', 'HEAD', '--no-ext-diff', '--binary'], checkout, { timeout: 30_000 });
-  let untracked = status.stdout.split('\0').filter(entry => entry.startsWith('?? ')).map(entry => entry.slice(3));
-  let stamps = await Promise.all(untracked.map(file => fs.stat(path.join(checkout, file))
-    .then(stat => `${file}:${stat.size}:${stat.mtimeMs}`, () => file)));
-  let digest = sha256([status.stdout, diff.stdout, ...stamps].join('\0')).slice(0, 12);
+  if (!diff.ok) return null;
+  let untracked = status.stdout.split('\0')
+    .filter(entry => entry.startsWith('?? ')).map(entry => entry.slice(3));
+  let contents = await Promise.all(untracked.map(async file => {
+    let location = path.join(checkout, file);
+    try {
+      let stat = await fs.lstat(location);
+      let body = stat.isSymbolicLink() ? await fs.readlink(location) : await fs.readFile(location);
+      return `${file}:${sha256(body)}`;
+    } catch {
+      return null;
+    }
+  }));
+  if (contents.some(content => content === null)) return null;
+  let digest = sha256([status.stdout, diff.stdout, ...contents].join('\0')).slice(0, 12);
   return {
     sha,
     dirty: true,
@@ -328,8 +371,11 @@ export async function prepareTechnicalContext({
   if (!scope.dirs.length) {
     return { ...base, revision, skipped: phase === 'check' ? 'no_changed_source_files' : 'no_file_scope' };
   }
-  let key = sha256(JSON.stringify([phase, revision.key, scope.dirs, scope.files, baseRef])).slice(0, 16);
-  if (previous?.key === key && !previous.error) {
+  let analyzer = await analyzerRevision();
+  let key = sha256(JSON.stringify([
+    phase, revision.key, scope.dirs, scope.files, baseRef, analyzer,
+  ])).slice(0, 16);
+  if (analyzer && previous?.key === key && !previous.error) {
     return {
       ...previous,
       refreshed: false,
@@ -356,9 +402,18 @@ export async function prepareTechnicalContext({
   let session = await runSession(checkout, request, {
     timeoutSeconds: policy.timeoutSeconds,
   });
+  /**
+   * @type {typeof base & {
+   *   revision: typeof revision, analyzer: typeof analyzer, key: string, baseRef: typeof baseRef,
+   *   scope: typeof scope, refreshed: boolean, staleRevision: string|null,
+   *   pid: typeof session.pid, commands: typeof session.commands, error: typeof session.error,
+   *   check?: typeof session.check, orient?: typeof session.orient, consumers?: object[], ms?: number
+   * }}
+   */
   let record = {
     ...base,
     revision,
+    analyzer,
     key,
     baseRef: phase === 'check' ? baseRef : null,
     scope,

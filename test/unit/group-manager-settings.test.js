@@ -262,6 +262,9 @@ describe('GroupManager new group', () => {
     let { GroupManager } = await import('../../web/panels/GroupManager/GroupManager.js');
     let calls = [];
     let manager = {
+      $: { groups: [] },
+      _providers: ['codex'],
+      _modelsFor: () => ['default', 'auto', 'fixture-model'],
       ref: {
         newBtn: {
           loading: false,
@@ -280,6 +283,11 @@ describe('GroupManager new group', () => {
     assert.ok(dialog, 'the library prompt is open');
     dialog.querySelector('input').value = '  reviewers  ';
     dialog.querySelector('[data-dialog-action="confirm"]').onclick();
+    await new Promise(resolve => setImmediate(resolve));
+    let consent = document.querySelector('dialog.sn-dialog-confirm');
+    assert.match(consent.textContent, /fixture-model/);
+    assert.equal(calls.length, 0);
+    consent.querySelector('[data-dialog-action="confirm"]').onclick();
     await created;
     assert.equal(calls[0][0], 'create_group');
     assert.equal(calls[0][1].name, 'reviewers');
@@ -292,6 +300,49 @@ describe('GroupManager new group', () => {
 });
 
 describe('GroupManager standard role columns', () => {
+  it('keeps empty roles unbound until selection and clears the last removed profile', async () => {
+    let document = installDom();
+    let { GroupManager } = await import('../../web/panels/GroupManager/GroupManager.js');
+    let base = { provider: 'codex', model: 'base-model' };
+    let roles = ['main', 'orchestrate', 'execute', 'audit', 'consult'];
+    let group = {
+      name: 'team',
+      ...base,
+      profiles: [base],
+      roles: Object.fromEntries(roles.map(name => [name, { ...base }])),
+    };
+    let board = document.createElement('div');
+    board.innerHTML = `
+      <select data-add-provider="subagent"><option value="codex" selected>codex</option></select>
+      <select data-add-model="subagent"><option value="chosen" selected>chosen</option></select>
+    `;
+    let manager = new GroupManager();
+    Object.defineProperty(manager, '$', { value: { groups: [group] } });
+    Object.defineProperty(manager, 'ref', { value: { board } });
+    manager._activeGroupName = 'team';
+    manager.renderBoard = () => {};
+    manager._flashStatus = () => {};
+    let saved;
+    manager._mcpCall = async (name, payload) => { saved = JSON.parse(JSON.stringify(payload)); };
+    manager._roleColumnsFor(group);
+    group.roles.audit.timeout = 60;
+    await manager._commitEdit(group.roles.audit, () => {});
+    assert.equal(saved.roles.audit.model, 'base-model');
+    assert.equal(saved.roles.subagent.provider, undefined);
+    assert.equal(saved.roles.subagent.model, undefined);
+    assert.deepEqual(saved.roles.subagent.profiles, []);
+
+    await manager._addProfile('subagent');
+    assert.equal(saved.roles.subagent.model, 'chosen');
+    let reloaded = structuredClone(saved);
+    manager.$.groups = [reloaded];
+    manager._roleColumnsFor(reloaded);
+    await manager._removeProfile('subagent', 0);
+    assert.equal(saved.roles.subagent.provider, undefined);
+    assert.equal(saved.roles.subagent.model, undefined);
+    assert.deepEqual(saved.roles.subagent.profiles, []);
+  });
+
   it('fills legacy groups, protects standard columns and saves before assigning subagents', async () => {
     installDom();
     let { GroupManager } = await import('../../web/panels/GroupManager/GroupManager.js');
@@ -300,25 +351,22 @@ describe('GroupManager standard role columns', () => {
       provider: 'codex',
       reasoningEffort: 'low',
       profiles: [{ provider: 'codex', model: 'custom' }],
-      roles: { custom: { profiles: [{ provider: 'claude', model: 'sonnet' }] } },
+      roles: {
+        custom: {
+          reasoningEffort: 'high',
+          profiles: [{ provider: 'claude', model: 'sonnet' }],
+        },
+      },
     };
     let agent = { slug: 'worker', columns: {} };
     let calls = [];
-    let manager = {
-      $: { groups: [group], agents: [agent] },
-      _groupsWithMissingSubagent: new WeakSet(),
-      _saveQueues: new Map(),
-      _activeGroupName: 'team',
-      _dragAgent: { slug: 'worker' },
-      _clearDeleteIntent: () => {},
-      renderBoard: () => {},
-      _flashStatus: () => {},
-      _mcpCall: async (name, payload) => { calls.push([name, payload]); },
-    };
-    for (let name of [
-      '_profilesFor', '_ensureGroupRoles', '_roleColumnsFor', '_activeGroup', '_normalProfiles',
-      '_groupPayload', '_saveGroup', '_agentColumn', '_moveAgent', '_deleteGroup',
-    ]) manager[name] = GroupManager.prototype[name];
+    let manager = new GroupManager();
+    Object.defineProperty(manager, '$', { value: { groups: [group], agents: [agent] } });
+    manager._activeGroupName = 'team';
+    manager._dragAgent = { slug: 'worker' };
+    manager.renderBoard = () => {};
+    manager._flashStatus = () => {};
+    manager._mcpCall = async (name, payload) => { calls.push([name, payload]); };
     assert.deepEqual(manager._roleColumnsFor(group).map(role => role.name), [
       'main', 'orchestrate', 'execute', 'audit', 'consult', 'subagent', 'custom',
     ]);
@@ -333,14 +381,18 @@ describe('GroupManager standard role columns', () => {
     try {
       await manager._moveAgent('subagent');
       assert.equal(calls[0][0], 'create_group');
-      assert.ok(calls[0][1].roles.subagent);
+      assert.deepEqual(calls[0][1].roles.subagent.profiles, []);
+      assert.equal(calls[0][1].roles.subagent.model, undefined);
       assert.equal(calls[0][1].reasoningEffort, 'low');
+      assert.equal(calls[0][1].roles.custom.reasoningEffort, 'high');
       assert.deepEqual(calls[0][1].roles.custom.profiles, [{ provider: 'claude', model: 'sonnet' }]);
       assert.deepEqual(calls[1], [
         '/api/agents/resource-group', { agent: 'worker', resourceGroup: 'team', column: 'subagent' },
       ]);
       assert.equal(agent.columns.team, 'subagent');
-      assert.equal(manager._groupsWithMissingSubagent.has(group), false);
+      await manager._moveAgent('audit');
+      await manager._moveAgent('subagent');
+      assert.equal(calls.filter(([name]) => name === 'create_group').length, 1);
     } finally {
       globalThis.fetch = previousFetch;
     }

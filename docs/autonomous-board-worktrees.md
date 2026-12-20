@@ -1,20 +1,30 @@
 # Autonomous board: per-card worktree isolation
 
-In autonomous mode, the workflow board can take a card from execute through audit
-to publish without a human. To keep concurrent cards from clobbering one shared
-working tree, each file-mutating card runs in its own git worktree on a dedicated
-branch. The board owns the full lifecycle: provision → commit → merge → remove.
+In autonomous mode, each file-mutating card runs in its own Git worktree on
+a dedicated branch. The board provisions the worktree and coordinates cleanup.
+The project orchestrator chooses the next stage and explicitly requests each
+reviewed commit. Closing a card does not merge or push its branch.
 
 Implemented in `src/node/workflow-worktree.js`; wired into the board by
 `src/node/workflow-board-service.js`.
 
 ## Who decides the next stage
 
-The project orchestrator decides every step; the board carries the decision out.
+Starting a turn updates its lifecycle and keeps its current column. A task
+eligible for shortened planning can use the original task as the plan.
 
-- A turn that ends with `NEXT_STAGE: execute` sends the card to execution with its
-  plan, and `NEXT_STAGE: audit` starts a new audit. A turn that names no stage
-  moves nothing, and the outcome returns to the orchestrator.
+- For a tool-protocol run, call `workflow_board` with `action: "request_stage"`,
+  the current `cardId` and `runId`, `stage: "execute"` or `"audit"`, and the
+  complete `plan` (up to 8000 characters). The call records an intent.
+  The board rechecks authority and gates at successful settlement before
+  applying the handoff once. A denied call cannot be replaced by a text directive.
+- For a directive-protocol run, end the plan with a standalone
+  `NEXT_STAGE: execute` or `NEXT_STAGE: audit`. A quoted example or an instruction
+  followed by prose does not start work. An unresolved turn or repeated plan
+  waits for new input.
+- A board may close a parent at the explicit decomposition command. An older
+  set of children cannot close a reopened parent.
+
 - A card in an intake column (Ideas, Backlog) stays there and wakes the
   orchestrator once: it puts the plan of an idea into Backlog as child cards,
   or names the next stage.
@@ -23,6 +33,11 @@ The project orchestrator decides every step; the board carries the decision out.
   stale and returns the card to the orchestrator.
 - The `/commit` gate checks only the manifest, message and forbidden files. The
   auditor judges tests, documentation and JSDoc.
+
+The board selects and records one stage protocol per run. Tool mode requires an
+authenticated Portal MCP route and support for `mcp-hub` on every possible
+executor route. Runs without that capability use the directive protocol.
+Failure, interruption or a stale request leaves the card in place.
 
 ## One worktree + branch per card
 
@@ -75,55 +90,29 @@ unchanged, so the common single-repo board is unaffected. `resolveRepoForProject
 is the one hook a richer project registry plugs into; it returns null today for
 any project id with no `path` on its state record.
 
-## Commit and merge on publish
+## Commit and completion
 
-When an autonomous card reaches publish, the board commits and merges its work
-back to base, then closes the card:
+An independent audit PASS returns the card to the orchestrator. Use
+`commit_review` to approve the manifest and message, then `commit_card` for
+that approval. Repeat for each additional commit. A changed worktree requires
+a fresh review. An implementer cannot approve or commit their own work.
 
-1. `commitWorktree` stages the changed paths `git status` reports, by name (no
-   `git add -A`), and commits them onto the card branch. "Nothing to commit" is a
-   benign no-op.
-2. `mergeWorktree` merges the card branch into the base ref in the main repo
-   with `--no-ff`.
-3. On a clean merge, the worktree is removed and the card's worktree pointer is
-   replaced by `metadata.publication` (branch, base ref, commit, staged paths,
-   merge commit) before it closes. The tracker queue writes the commit and branch
-   to the task's output field.
-
-Commits and merges run as the configured git identity (the board sets none of
-its own), with Conventional Commits messages (`cardCommitMessage`: a conventional
-card title is kept, any other becomes `chore: <title>`; the body names the card;
-no attribution lines), and every installed git hook runs. A refused commit or
-merge (no identity, a hook) parks the card in **needs-decision** with the reason.
-The board never pushes and never deletes a branch: card branches stay as the
-record of each card's work, and publishing beyond the local base branch is left
-to a human or the supervising orchestrator.
-
-A non-isolated card skips straight to close, leaving its uncommitted changes for
-a human exactly as before.
+Use `complete_card` with `cardId` and `reason` after the audit. This records
+the decision with zero, one or several recorded commits for that review.
+A retry with the same reason returns the same decision. The action makes no
+commit. The board closes the card after result delivery, preserving a worktree
+that still holds work. The explicit `commit_card` decisions `finish` and
+`no_commit` remain supported.
 
 ## Cards without code changes
 
-Stages follow the deliverable. When the audit of a card passes and the card has no
-code changes (no diff in its working tree and no commits on its branch), there is
-nothing to commit or publish: the orchestrator records a `no_commit` decision, and
-the board then closes the card and removes its worktree. A working directory outside Git cannot
-show that, so such a card keeps the publish stage unless it declares
-`metadata.deliverable: "result"` (the tracker queue sets it with
-`autoRun.codeField`). The audit prompt carries the work run's final answer, which
+For result-only work, the orchestrator records why no commit was needed.
+The tracker can declare `metadata.deliverable: "result"` via `autoRun.codeField`.
+The audit prompt carries the work run's final answer, which
 is what a result-only task is verified on; the task itself is quoted there as the
 work under review, so its own reply instructions do not replace the verdict. When
 agent-pool refuses to start an audit (no slot, host under load), the board starts
 it again a minute later, up to 10 times per stay in the column.
-
-## Merge conflict parks the card
-
-A merge conflict is the one case the board will not self-resolve. The in-progress
-merge is aborted (`git merge --abort`), restoring the base tree so it is never
-left half-merged. The card then parks in the **needs-decision** lane with the
-conflict detail (branch, base ref, conflicting files) recorded on its metadata.
-The worktree and branch are kept intact so a human can resolve the conflict in
-place. The board never force-merges.
 
 ## Step outcomes return to the orchestrator
 
@@ -139,14 +128,18 @@ model consultation, the next stage, a commit, reject, or an owner question
 and so does a mandatory context that Google Drive fails to serve transiently, a few
 times with a growing delay, before it returns to the orchestrator.
 
-The board's anti-loop cap, `automation.orchestratorReturnCap` (default 8), counts
-these returns until the card's audit passes. Past it, and when a refused or stopped
-orchestrator turn cannot decide for itself, the board raises one owner escalation
-(the card parks with `metadata.ownerEscalation` and one `human_escalated`
-notification) and stops waking the orchestrator. The board runs no tests:
-the auditor runs the ones the change needs, and its PASS or FAIL goes straight to
-the orchestrator, which decides the next step. Cards that an earlier version held in the lane return to the
-orchestrator on the next escalation pass; a card a person moved there stays.
+The board counts returns until the audit passes. At
+`automation.orchestratorReturnCap` (default 8), the next failed attempt stops
+automatic retries. A refused orchestrator route also stops retries. The card
+keeps its column, worktree and outcome in `metadata.orchestratorBlock`. The
+`guard` wait displays the reason. A reply or revised task can resume the work.
+Only the orchestrator's explicit request for a human decision parks the card
+for a person.
+
+A root convergence limit stops admission for the affected wave. Running work
+can settle. The board retains unstarted children and records one return for
+the root or a surviving child. A reply cannot override the limit. The wait
+clears when the revised budget permits admission.
 
 ## Reaping each drive pass
 

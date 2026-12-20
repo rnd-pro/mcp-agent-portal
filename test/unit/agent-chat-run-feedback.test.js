@@ -182,6 +182,30 @@ describe('AgentChat run feedback', () => {
     assert.equal(load.errorText, 'disk full');
   });
 
+  it('takes the speech baseline before showing a transcribed prompt and never repeats the last answer', async () => {
+    let panel = await mountPanel();
+    panel._loadedChatId = 'voice';
+    panel._chatRequests.open('voice', 'global');
+    panel.$.messages = [{ role: 'agent', text: 'Previous answer' }];
+    panel.$.inputVal = 'Transcribed prompt';
+    let spoken = [];
+    let baseline;
+    let append = panel._appendVisibleMessages.bind(panel);
+    panel._appendVisibleMessages = (...args) => {
+      baseline = panel._voiceResponseLastAgentKey;
+      append(...args);
+    };
+    panel._wakeModeEnabled = true;
+    panel._voiceResponseEnabled = true;
+    panel._speakAgentResponseText = text => spoken.push(text);
+    panel._wsClient.send = async () => '';
+    await panel._sendMessage({ voiceTranscribed: true });
+    assert.equal(baseline, '0:Previous answer');
+    assert.deepEqual(panel.$.messages.at(-1), { role: 'user', text: 'Transcribed prompt' });
+    assert.equal(posts('/api/chats/message'), 1);
+    assert.deepEqual(spoken, []);
+  });
+
   it('sends one cancel for repeated stop presses', async () => {
     let panel = await mountPanel();
     panel._loadedChatId = 'chat-1';

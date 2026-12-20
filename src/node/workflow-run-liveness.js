@@ -1,6 +1,8 @@
 import { runCeilingSeconds } from '../../packages/agent-pool-mcp/src/runner/config.js';
 import { isProcessAlive } from './ops/process.js';
 
+export const RUNNING_RUN_STATUSES = new Set(['requested', 'running', 'recovering']);
+
 export const WORKER_ALIVE = 'alive';
 export const WORKER_EXITED = 'exited';
 export const WORKER_UNKNOWN = 'unknown';

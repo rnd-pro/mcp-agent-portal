@@ -3,12 +3,21 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import http from 'node:http';
 import { execFileSync as run } from 'node:child_process';
 
 import { StateGraph } from '../../src/node/state-graph.js';
 import { createWorkflowBoardService } from '../../src/node/workflow-board-service.js';
 import { createProjectOrchestrators, projectOrchestratorKey } from '../../src/node/project-orchestrators.js';
-import { humanPrincipal } from '../../src/node/server/principal.js';
+import { agentPrincipal, humanPrincipal } from '../../src/node/server/principal.js';
+import { nextStageRequest } from '../../src/node/workflow-run-markers.js';
+import { handleWorkflowBoardTool } from '../../src/node/proxy/workflow-board-tools.js';
+import {
+  resolveExecutorPolicy, stageProtocolForRoutes,
+} from '../../src/node/resource-policy/executor-capabilities.js';
+import { createMcpHttpHandler } from '../../src/node/proxy/mcp-http-handler.js';
+import { _routeToolCall } from '../../src/node/server/web-server.js';
+import { TaskSecretStore } from '../../packages/agent-pool-mcp/src/runner/task-secret-store.js';
 
 // An Agent Pool stub: every delegate starts a task and answers with the route the Portal resolved, as the
 // real pool records it after its launch check (plus the policy sub-agent model and the orchestrate-only guard).
@@ -16,6 +25,7 @@ function makePool() {
   let pool = {
     calls: [],
     proxy: {
+      portalMcpUrl: 'http://127.0.0.1:1234/mcp',
       requestFromChild: async (server, _method, payload) => {
         if (server !== 'agent-pool') return { content: [{ type: 'text', text: JSON.stringify({ ok: true, files: [] }) }] };
         if (payload?.name !== 'delegate_task') return { content: [{ type: 'text', text: 'ok' }] };
@@ -100,8 +110,131 @@ describe('project orchestrator sessions', () => {
     return Object.values(sg.get('projectOrchestrators') || {});
   }
 
+  it('selects the protocol from the resolved executor and authenticated hub', async () => {
+    let route = provider => ({
+      provider,
+      executor: { capabilities: ['mcp-hub'] },
+    });
+    assert.equal(stageProtocolForRoutes([route('codex')], true), 'tool');
+    assert.equal(stageProtocolForRoutes([route('claude')], true), 'tool');
+    assert.equal(stageProtocolForRoutes([route('codex')], false), 'directive');
+    assert.equal(stageProtocolForRoutes([route('antigravity')], true), 'directive');
+    let disabled = { provider: 'codex', executor: { capabilities: [] } };
+    assert.equal(stageProtocolForRoutes([disabled], true), 'directive');
+    assert.equal(stageProtocolForRoutes([route('codex'), route('kimi')], true), 'directive');
+    pool.proxy.portalMcpUrl = null;
+    readyCard('legacy');
+    await service.orchestrateWorkItem({ cardId: 'legacy', force: true });
+    assert.equal(runOf('legacy').stageProtocol, 'directive');
+    assert.match(pool.calls.at(-1).prompt, /NEXT_STAGE: execute/);
+    assert.doesNotMatch(pool.calls.at(-1).prompt, /workflow_board action=request_stage/);
+  });
+
+  it('uses the resolved route policy even when the hub is available', async () => {
+    let previous = process.env.AGENT_POOL_MODEL_ROUTING;
+    let capabilities = resolveExecutorPolicy().capabilities;
+    for (let provider of Object.keys(capabilities)) {
+      capabilities[provider] = capabilities[provider].filter(capability => capability !== 'mcp-hub');
+    }
+    process.env.AGENT_POOL_MODEL_ROUTING = JSON.stringify({ executors: { capabilities } });
+    try {
+      readyCard('no-hub-capability');
+      await service.orchestrateWorkItem({ cardId: 'no-hub-capability', force: true });
+      assert.equal(runOf('no-hub-capability').stageProtocol, 'directive');
+      assert.match(pool.calls.at(-1).prompt, /NEXT_STAGE: execute/);
+      assert.doesNotMatch(pool.calls.at(-1).prompt, /workflow_board action=request_stage/);
+    } finally {
+      if (previous === undefined) delete process.env.AGENT_POOL_MODEL_ROUTING;
+      else process.env.AGENT_POOL_MODEL_ROUTING = previous;
+    }
+  });
+
+  it('selects tool protocol for the guarded Codex route without launching a provider', async () => {
+    let previous = process.env.AGENT_POOL_PROVIDERS;
+    process.env.AGENT_POOL_PROVIDERS = 'codex';
+    try {
+      readyCard('codex');
+      await service.orchestrateWorkItem({ cardId: 'codex', force: true, provider: 'codex' });
+      let call = pool.calls.at(-1);
+      assert.equal(call.route.provider, 'codex');
+      assert.equal(runOf('codex').stageProtocol, 'tool');
+      assert.match(call.prompt, /workflow_board action=request_stage/);
+      assert.doesNotMatch(call.prompt, /NEXT_STAGE:/);
+    } finally {
+      if (previous === undefined) delete process.env.AGENT_POOL_PROVIDERS;
+      else process.env.AGENT_POOL_PROVIDERS = previous;
+    }
+  });
+
+  it('binds direct and hub requests to the authenticated task', async () => {
+    readyCard('transport');
+    await service.orchestrateWorkItem({ cardId: 'transport', force: true });
+    let run = runOf('transport');
+    assert.equal(run.stageProtocol, 'tool');
+    let store = new TaskSecretStore();
+    let { secret } = store.mint({ taskId: run.taskIds[0], serverAssignedSlug: run.roleRouting.agent });
+    pool.proxy.workflowBoardService = service;
+    let handler = createMcpHttpHandler({
+      tools: [{ name: 'workflow_board' }, { name: 'call_tool' }],
+      onToolCall: (name, args, options) => _routeToolCall(pool.proxy, name, args, {
+        ...options, stateGraph: sg,
+      }),
+    });
+    let server = http.createServer(handler);
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+    try {
+      let url = 'http://127.0.0.1:' + server.address().port + '/mcp';
+      let send = (body, headers = {}) => fetch(url, {
+        method: 'POST', headers: { 'Content-Type': 'application/json', ...headers },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, ...body }),
+      });
+      let initParams = {
+        protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test', version: '1' },
+      };
+      let init = await send({
+        method: 'initialize',
+        params: initParams,
+      }, { 'X-Agent-Portal-Task-Secret': secret });
+      let session = init.headers.get('mcp-session-id');
+      await init.json();
+      assert.ok(session);
+      let args = {
+        action: 'request_stage', cardId: 'transport', runId: run.id, stage: 'execute', plan: 'Plan.',
+      };
+      let invoke = async (name, arguments_, sessionId = session) => {
+        let response = await send({ method: 'tools/call', params: { name, arguments: arguments_ } },
+          { 'Mcp-Session-Id': sessionId });
+        let body = await response.json();
+        return JSON.parse(body.result.content[0].text).result;
+      };
+      assert.equal((await invoke('workflow_board', args)).recorded, true);
+      assert.equal((await invoke('call_tool', { name: 'workflow_board', arguments: args })).replay, true);
+      let anonymous = await send({
+        method: 'initialize',
+        params: initParams,
+      });
+      let anonymousSession = anonymous.headers.get('mcp-session-id');
+      await anonymous.json();
+      let denied = await invoke('workflow_board', args, anonymousSession);
+      assert.equal(denied.reason, 'stage_authority_mismatch');
+      assert.equal(service.getCard('transport').columnId, 'ready');
+    } finally {
+      await new Promise(resolve => server.close(resolve));
+    }
+  });
+
   async function finish(cardId, text) {
     let run = runOf(cardId);
+    let stage = nextStageRequest(text);
+    if (stage && run.stageProtocol === 'tool') {
+      let plan = text.replace(/\n?NEXT_STAGE: (execute|audit)\s*$/i, '')
+        .replace(/^WORKFLOW_RESULT:.*$/gm, '').trim();
+      let result = service.requestWorkflowStage({ cardId, runId: run.id, stage, plan }, {
+        principal: agentPrincipal({ slug: run.roleRouting.agent }),
+        verifiedTaskId: run.taskIds[0],
+      });
+      assert.equal(result.ok, true, JSON.stringify(result));
+    }
     let runtimeTasks = new Map(run.taskIds.map(taskId => [taskId, {
       id: taskId,
       status: 'completed',
@@ -189,9 +322,195 @@ describe('project orchestrator sessions', () => {
     assert.equal(pool.calls.filter(call => call.stage === 'orchestrate').length, 2);
   });
 
+  it('preserves an authenticated testing decision through handoff and renders it for workers', async () => {
+    readyCard('testing-decision');
+    await service.orchestrateWorkItem({ cardId: 'testing-decision', force: true });
+    let run = runOf('testing-decision');
+    let args = {
+      action: 'request_stage', cardId: 'testing-decision', runId: run.id,
+      stage: 'execute', plan: 'Review the source. Tests are required in this text only.', testingMode: 'none',
+    };
+    let context = { verifiedSlug: run.roleRouting.agent, verifiedTaskId: run.taskIds[0] };
+    let call = async input => {
+      let result = await handleWorkflowBoardTool(null, 'workflow_board', input, 'mcp', {
+        workflowService: service, context,
+      });
+      return JSON.parse(result.content[0].text);
+    };
+    assert.equal((await call({ ...args, testingMode: 'invalid' })).ok, false);
+    assert.equal(service.requestWorkflowStage({ ...args, action: undefined }, context).ok, false);
+    assert.equal((await call(args)).result.recorded, true);
+    assert.equal((await call(args)).result.replay, true);
+    assert.equal((await call({ ...args, testingMode: 'required' })).result.ok, false);
+    let tasks = new Map(run.taskIds.map(id => [id, {
+      id, status: 'completed', completedAt: clock, events: [{ text: 'WORKFLOW_RESULT: completed' }],
+    }]));
+    await service.reconcileWorkflowRuntimeTasks({ boardId: board.id }, tasks);
+    assert.equal(service.getCard('testing-decision').metadata.testingDecision.mode, 'none');
+    service.updateWorkItem({
+      cardId: 'testing-decision', patch: { metadata: { testingDecision: { mode: 'required' } } },
+    });
+    assert.equal(service.getCard('testing-decision').metadata.testingDecision.mode, 'none');
+    await service.drainWorkflowQueue(board.id, {});
+    assert.match(pool.calls.at(-1).prompt, /Testing decision: no tests/);
+    await finish('testing-decision', 'Source reviewed.\nWORKFLOW_RESULT: completed');
+    let card = service.getCard('testing-decision');
+    sg.merge('workflowCards/testing-decision', {
+      metadata: { ...card.metadata, orchestratorTurn: { at: clock } },
+    }, 'test');
+    await service.orchestrateWorkItem({ cardId: 'testing-decision', force: true });
+    let returned = runOf('testing-decision');
+    assert.match(pool.calls.at(-1).prompt, /Testing decision: no tests/);
+    let revision = {
+      cardId: 'testing-decision', runId: returned.id, stage: 'audit', plan: 'Review the change.',
+      testingMode: 'required',
+    };
+    let principal = agentPrincipal({ slug: returned.roleRouting.agent });
+    let revised = service.requestWorkflowStage(revision, {
+      principal, verifiedTaskId: returned.taskIds[0],
+    });
+    assert.equal(revised.ok, true, JSON.stringify(revised));
+    let auditTasks = new Map(returned.taskIds.map(id => [id, {
+      id, status: 'completed', completedAt: clock, events: [{ text: 'WORKFLOW_RESULT: completed' }],
+    }]));
+    await service.reconcileWorkflowRuntimeTasks({ boardId: board.id }, auditTasks);
+    assert.equal(service.getCard('testing-decision').metadata.testingDecision.mode, 'required');
+    let auditPrompt = service.buildWorkItemPrompt(service.getCard('testing-decision'), { stage: 'audit' });
+    assert.match(auditPrompt, /Testing decision: tests are required/);
+    assert.match(auditPrompt, /Quality audit task:/);
+  });
+
+  it('binds a stage intent to its verified task and settles it once', async () => {
+    readyCard('intent');
+    await service.orchestrateWorkItem({ cardId: 'intent', force: true });
+    let run = runOf('intent');
+    let args = {
+      action: 'request_stage', cardId: 'intent', runId: run.id, stage: 'execute', plan: '  Exact plan.\n',
+    };
+    let options = {
+      workflowService: service,
+      context: { verifiedSlug: run.roleRouting.agent, verifiedTaskId: run.taskIds[0] },
+    };
+    let call = async (input, context = options.context) => {
+      let result = await handleWorkflowBoardTool(null, 'workflow_board', input, 'mcp', {
+        ...options, context,
+      });
+      return JSON.parse(result.content[0].text);
+    };
+    assert.equal((await call(args, { ...options.context, verifiedTaskId: 'foreign' })).result.ok, false);
+    assert.equal((await call(args, { ...options.context, verifiedSlug: 'foreign' })).result.ok, false);
+    assert.equal((await call({ ...args, cardId: 'foreign' })).result.ok, false);
+    assert.equal((await call({ ...args, plan: ' ' })).result?.ok ?? false, false);
+    assert.equal((await call({ ...args, status: 'done' })).result?.ok ?? false, false);
+    assert.equal((await call(args)).result.recorded, true);
+    assert.equal((await call(args)).result.replay, true);
+    assert.equal((await call({ ...args, plan: 'different' })).result.ok, false);
+    assert.equal(service.getCard('intent').columnId, 'ready');
+    let tasks = new Map(run.taskIds.map(id => [id, {
+      id, status: 'completed', completedAt: clock, events: [{ text: 'WORKFLOW_RESULT: completed' }],
+    }]));
+    await service.reconcileWorkflowRuntimeTasks({ boardId: board.id }, tasks);
+    assert.equal(service.getCard('intent').columnId, 'in-progress');
+    assert.equal(service.getCard('intent').metadata.plan.text, args.plan);
+    assert.equal(service.getCard('intent').metadata.testingDecision, undefined);
+    await service.reconcileWorkflowRuntimeTasks({ boardId: board.id }, tasks);
+    assert.equal((await call(args)).result.ok, false);
+  });
+
+  it('recovers an intent after restart and rejects stale or failed turns', async () => {
+    readyCard('restart');
+    await service.orchestrateWorkItem({ cardId: 'restart', force: true });
+    let run = runOf('restart');
+    let args = { cardId: 'restart', runId: run.id, stage: 'execute', plan: 'Implement the fix.' };
+    let context = {
+      principal: agentPrincipal({ slug: run.roleRouting.agent }), verifiedTaskId: run.taskIds[0],
+    };
+    assert.equal(service.requestWorkflowStage(args, context).ok, true);
+    await sg.flushChatWrites();
+    sg.flush();
+    sg = new StateGraph({
+      snapshotPath: path.join(tmpDir, 'state.json'),
+      walPath: path.join(tmpDir, 'state.wal'),
+      chatsDir: path.join(tmpDir, 'chats'),
+    });
+    sg.load();
+    service = createWorkflowBoardService({
+      stateGraph: sg, now: () => clock++, makeId: prefix => `${prefix}-${++idSeq}`,
+      projectRoot: tmpDir, proxyManager: pool.proxy,
+      defaultPrincipal: humanPrincipal({ transport: { channel: 'loopback' }, label: 'local-human' }),
+    });
+    assert.equal(service.requestWorkflowStage(args, context).replay, true);
+    sg.merge('workflowCards/restart', { body: 'Changed scope.' }, 'test');
+    assert.equal(service.requestWorkflowStage(args, context).ok, false);
+    let tasks = new Map(run.taskIds.map(id => [id, {
+      id, status: 'failed', completedAt: clock, events: [{ text: 'Failed.' }],
+    }]));
+    await service.reconcileWorkflowRuntimeTasks({ boardId: board.id }, tasks);
+    assert.equal(service.getCard('restart').columnId, 'ready');
+  });
+
+  it('does not apply an intent after a failed turn even on unchanged input', async () => {
+    readyCard('failed');
+    await service.orchestrateWorkItem({ cardId: 'failed', force: true });
+    let run = runOf('failed');
+    let result = service.requestWorkflowStage({
+      cardId: 'failed', runId: run.id, stage: 'execute', plan: 'Implement.',
+    }, {
+      principal: agentPrincipal({ slug: run.roleRouting.agent }), verifiedTaskId: run.taskIds[0],
+    });
+    assert.equal(result.ok, true);
+    let tasks = new Map(run.taskIds.map(id => [id, {
+      id, status: 'failed', completedAt: clock, events: [{ text: 'Failed.' }],
+    }]));
+    await service.reconcileWorkflowRuntimeTasks({ boardId: board.id }, tasks);
+    assert.equal(service.getCard('failed').columnId, 'ready');
+  });
+
+  it('does not interpret a text directive without a tool intent', async () => {
+    readyCard('absent');
+    await service.orchestrateWorkItem({ cardId: 'absent', force: true });
+    let run = runOf('absent');
+    let tasks = new Map(run.taskIds.map(id => [id, {
+      id, status: 'completed', completedAt: clock,
+      events: [{ text: 'Plan.\nWORKFLOW_RESULT: completed\nNEXT_STAGE: execute' }],
+    }]));
+    await service.reconcileWorkflowRuntimeTasks({ boardId: board.id }, tasks);
+    assert.equal(service.getCard('absent').columnId, 'ready');
+    assert.equal(service.getCard('absent').metadata.plan, undefined);
+  });
+
+  it('retains an external wait while dropping its own task reference', async () => {
+    readyCard('waiting');
+    await service.orchestrateWorkItem({ cardId: 'waiting', force: true });
+    let run = runOf('waiting');
+    let answer = `WAIT_FOR: ${run.taskIds[0]}, external-task | external result\n`
+      + 'WORKFLOW_RESULT: completed';
+    await finish('waiting', answer);
+    let inbox = sg.get(`orchestratorInboxes/${run.projectOrchestrator}`);
+    assert.deepEqual(inbox.waiting?.waitingFor, ['external-task']);
+  });
+
+  it('ignores text directives and self waits on tool turns', async () => {
+    readyCard('self');
+    await service.orchestrateWorkItem({ cardId: 'self', force: true });
+    let run = runOf('self');
+    await finish('self', `WAIT_FOR: ${run.taskIds[0]} | own task\nWORKFLOW_RESULT: completed`);
+    assert.equal(service.getCard('self').columnId, 'ready');
+    assert.notDeepEqual(sg.get(`orchestratorInboxes/${run.projectOrchestrator}`)?.waiting?.waitingFor,
+      [run.taskIds[0]]);
+  });
+
   it('hands a planned card to the execute stage, where an executor role runs the plan in its own session', async () => {
     readyCard('task', { files: ['src/node/x.js'] });
     await service.orchestrateWorkItem({ cardId: 'task', force: true });
+    let planningPrompt = pool.calls.at(-1).prompt;
+    let initialRun = runOf('task');
+    assert.equal(initialRun.stageProtocol, 'tool');
+    assert.ok(planningPrompt.includes(`"cardId":"task","runId":"${initialRun.id}"`));
+    assert.match(planningPrompt, /Omit boardId/);
+    assert.match(planningPrompt, /workflow_board action=request_stage/);
+    assert.match(planningPrompt, /"runId":"[^"]+"/);
+    assert.doesNotMatch(planningPrompt, /NEXT_STAGE:/);
     let orchestratorChatId = pool.calls.at(-1).chat_id;
 
     await finish('task', 'Plan: change src/node/x.js and add a unit test.\nWORKFLOW_RESULT: completed\nNEXT_STAGE: execute');
@@ -237,6 +556,18 @@ describe('project orchestrator sessions', () => {
     assert.match(card.metadata.plan.text, /redo the missing step/);
   });
 
+  it('renders the current handoff arguments on a returned turn', async () => {
+    readyCard('prompt-return', { columnId: 'in-progress', metadata: { orchestratorTurn: { at: 1 } } });
+    await service.orchestrateWorkItem({ cardId: 'prompt-return', force: true });
+    let returnedRun = runOf('prompt-return');
+    let returnedPrompt = pool.calls.at(-1).prompt;
+    assert.equal(returnedRun.stageProtocol, 'tool');
+    assert.match(returnedPrompt, /Card position:.*in-progress/);
+    assert.ok(returnedPrompt.includes(`"cardId":"prompt-return","runId":"${returnedRun.id}"`));
+    assert.match(returnedPrompt, /Omit boardId/);
+    assert.doesNotMatch(returnedPrompt, /Board calls take/);
+  });
+
   it('returns a finished plan that names no stage to the orchestrator and starts no executor', async () => {
     readyCard('unnamed');
     await service.orchestrateWorkItem({ cardId: 'unnamed', force: true });
@@ -257,16 +588,17 @@ describe('project orchestrator sessions', () => {
     await service.orchestrateWorkItem({ cardId: 'unasked', force: true });
     await finish('unasked', 'Plan: change src/node/y.js, the owner must confirm the scope first.\nWORKFLOW_RESULT: needs_follow_up');
     let held = service.getCard('unasked');
-    assert.equal(held.columnId, 'in-progress', 'without NEXT_STAGE the card stays where its orchestrate run left it');
+    assert.equal(held.columnId, 'ready', 'without NEXT_STAGE the card stays where its orchestrate run left it');
     assert.equal(held.metadata.plan, undefined, 'no plan is handed to an executor');
     assert.equal(held.recoveryFlags.includes('needs_audit'), false);
-    assert.equal(held.metadata.awaitingHuman.stage, 'in-progress', 'the card names its wait: a hold on its stage');
-    assert.equal(service.cardWaiting(held.id).reason, 'hold');
+    assert.equal(held.metadata.awaitingHuman, undefined);
+    assert.equal(service.cardWaiting(held.id).reason, 'guard');
+    assert.equal(service.cardWaiting(held.id).owner, 'orchestrator');
 
     await service.drainWorkflowQueue(board.id, {});
     assert.equal(pool.calls.filter(call => call.stage === 'execute' && call.prompt.includes('Card unasked')).length, 0,
       'no execute run starts for the held card');
-    assert.equal(service.getCard('unasked').columnId, 'in-progress', 'the drain does not move the held card');
+    assert.equal(service.getCard('unasked').columnId, 'ready', 'the drain does not move the held card');
   });
 
   it('does not hand a card with a pending commit decision to execute when the orchestrator turn ends without finish', async () => {
@@ -288,7 +620,7 @@ describe('project orchestrator sessions', () => {
     assert.equal(runOf('committing').routing.stage, 'orchestrate', 'the commit turn is an orchestrate turn');
     await finish('committing', 'Committed the reviewed diff; the finish decision is not recorded yet.\nWORKFLOW_RESULT: completed');
 
-    assert.equal(service.getCard('committing').columnId, 'in-progress', 'the card stays where its commit decision is pending');
+    assert.equal(service.getCard('committing').columnId, 'ready', 'the card stays where its commit decision is pending');
     assert.equal(service.getCard('committing').metadata.plan, undefined, 'no plan is handed to an executor');
     let drain = await service.drainWorkflowQueue(board.id, {});
     assert.equal(drain.admitted.some(item => item.cardId === 'committing'), false, 'the pending commit decision refuses admission');
@@ -377,31 +709,36 @@ describe('project orchestrator sessions', () => {
     assert.equal(card.metadata.plan, undefined, 'no plan is handed to an executor');
   });
 
-  it('skips the planning turn of a low complexity card: no model call, its task is the plan in the execute stage', async () => {
-    readyCard('small', { complexity: 'low', acceptanceCriteria: ['The flag is renamed'] });
-    let skipped = await service.orchestrateWorkItem({ cardId: 'small', force: true });
-    assert.equal(skipped.planningSkipped, true);
-    assert.equal(skipped.run, null);
-    assert.equal(pool.calls.length, 0, 'no planning call');
-    assert.equal(registry().length, 0, 'no orchestrator session for a card that needs no plan');
-    let card = service.getCard('small');
-    assert.equal(card.columnId, 'in-progress');
-    assert.equal(card.lifecycle, 'queued');
-    assert.equal(card.metadata.plan.source, 'deterministic');
-    assert.match(card.metadata.plan.text, /The flag is renamed/);
-    let transition = Object.values(sg.get('workflowTransitions') || {}).find(event => event.cardId === 'small' && event.toColumnId === 'in-progress');
-    assert.equal(transition.sideEffects[0].type, 'planning_skipped');
-    assert.equal(transition.sideEffects[0].modelCall, false);
-
-    await service.drainWorkflowQueue(board.id, {});
-    assert.equal(pool.calls.length, 1);
-    assert.equal(pool.calls[0].stage, 'execute');
-    assert.match(pool.calls[0].prompt, /The flag is renamed/);
+  it('keeps a quoted example or qualified suggestion from dispatching work', async () => {
+    for (let [id, answer] of [
+      ['example', 'Example:\n~~~\nNEXT_STAGE: execute\n~~~'],
+      ['open-fence', 'Example:\n~~~\nNEXT_STAGE: audit'],
+      ['qualified', 'NEXT_STAGE: execute only after approval'],
+      ['non-final', 'NEXT_STAGE: execute\nWORKFLOW_RESULT: completed'],
+    ]) {
+      readyCard(id);
+      await service.orchestrateWorkItem({ cardId: id, force: true });
+      await finish(id, answer);
+      assert.equal(service.getCard(id).columnId, 'ready');
+      assert.equal(service.cardWaiting(id).reason, 'guard');
+    }
   });
 
-  it('keeps the role, its preparation, the audit stage and the manual publish gate of a card that skips planning', async () => {
+  it('requires a stage decision even on a low complexity card', async () => {
+    readyCard('small', { complexity: 'low', acceptanceCriteria: ['The flag is renamed'] });
+    await service.orchestrateWorkItem({ cardId: 'small', force: true });
+    assert.equal(pool.calls[0].stage, 'orchestrate');
+    assert.equal(service.getCard('small').columnId, 'ready');
+    await finish('small', 'No next stage.\nWORKFLOW_RESULT: completed');
+    await service.drainWorkflowQueue(board.id, {});
+    assert.equal(service.getCard('small').columnId, 'ready');
+    assert.equal(pool.calls.length, 1);
+  });
+
+  it('keeps the role, its preparation, the audit stage and the manual publish gate of a low complexity card', async () => {
     readyCard('gated', { complexity: 'low', acceptanceCriteria: ['The flag is renamed'] });
     await service.orchestrateWorkItem({ cardId: 'gated', force: true });
+    await finish('gated', 'Rename the flag.\nNEXT_STAGE: execute');
     await service.drainWorkflowQueue(board.id, {});
     let execute = pool.calls.at(-1);
     assert.equal(execute.stage, 'execute');
@@ -423,21 +760,16 @@ describe('project orchestrator sessions', () => {
     assert.notEqual(card.columnId, 'done', 'the manual publish and close stages still wait for a person');
   });
 
-  it('skips the planning turn of an admitted low complexity card and queues it for the execute stage', async () => {
+  it('keeps a queued small task in place until the orchestrator names execute', async () => {
     readyCard('queued-small', { complexity: 'low' });
-    readyCard('normal');
     service.enqueueWorkItem(board, service.getCard('queued-small'));
-    service.enqueueWorkItem(board, service.getCard('normal'));
-    let drain = await service.drainWorkflowQueue(board.id, {});
-    assert.equal(pool.calls.filter(call => call.stage === 'orchestrate').length, 1, 'only the normal card plans');
-    let card = service.getCard('queued-small');
-    assert.equal(card.columnId, 'in-progress');
-    assert.equal(card.metadata.plan.source, 'deterministic');
-    assert.ok(drain.admitted.some(item => item.cardId === 'normal'));
-    let entries = service.listQueueEntries(board.id).filter(item => item.cardId === 'queued-small');
-    assert.equal(entries.length <= 1, true, 'one live queue entry at most');
     await service.drainWorkflowQueue(board.id, {});
-    assert.ok(pool.calls.some(call => call.stage === 'execute' && call.prompt.includes('Card queued-small')));
+    assert.deepEqual(pool.calls.map(call => call.stage), ['orchestrate']);
+    assert.equal(service.getCard('queued-small').columnId, 'ready');
+    await finish('queued-small', 'Implement.\nNEXT_STAGE: execute');
+    await service.drainWorkflowQueue(board.id, {});
+    assert.deepEqual(pool.calls.map(call => call.stage), ['orchestrate', 'execute']);
+    assert.equal(service.getCard('queued-small').columnId, 'in-progress');
   });
 
   it('keeps the session on a tier change or an escalation and records the turn model', async () => {

@@ -3,7 +3,7 @@ import { brotliCompressSync, constants as zlibConstants, gzipSync } from 'node:z
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import * as esbuild from 'esbuild';
-import { copyBundledRuntimeAssets } from './web-runtime-assets.js';
+import { WEB_RUNTIME_ALIASES, copyBundledRuntimeAssets } from './web-runtime-assets.js';
 import { PORTAL_THEME_DEFAULT_STATE, PORTAL_THEME_DEFAULT_STATE_ATTRIBUTE } from '../web/common/theme-defaults.js';
 
 let repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -17,6 +17,7 @@ let appEntry = 'app.js';
 
 let sharedBuildOptions = {
   absWorkingDir: webRoot,
+  alias: WEB_RUNTIME_ALIASES,
   bundle: true,
   format: 'esm',
   legalComments: 'none',
@@ -199,6 +200,18 @@ await copyStaticFiles();
 
 let appResult = await esbuild.build({
   ...sharedBuildOptions,
+  // A comparison build labels the router's request without changing the production bundle or HTTP payload.
+  plugins: process.argv.includes('--comparison') ? [{
+    name: 'comparison-initiator',
+    setup(build) {
+      build.onLoad({ filter: /\/workspace-router\.js$/ }, async ({ path }) => {
+        let source = await readFile(path, 'utf8');
+        let call = `api('/api/skeleton', { projectId }, { signal: controller.signal })`;
+        if (source.split(call).length !== 2) throw new Error('Cannot identify the project switch request');
+        return { contents: source.replace(call, 'window.__portalMarkSkeleton?.(controller.signal);\n  ' + call) };
+      });
+    },
+  }] : [],
   // Flat names keep every chunk next to the entry, where `import.meta.url` runtime assets are copied.
   entryNames: '[name]-[hash]',
   chunkNames: '[name]-[hash]',

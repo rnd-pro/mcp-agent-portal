@@ -9,6 +9,7 @@ import { createWorkflowBoardService } from '../../src/node/workflow-board-servic
 import { normalizeWorkflowRunInput } from '../../src/iso/workflow-board.js';
 import { humanPrincipal } from '../../src/node/server/principal.js';
 import { TaskRouter } from '../../src/node/proxy/task-router.js';
+import { workAnswerBlock } from '../../src/node/workflow-stage-roles.js';
 
 const BOARD_ID = 'agent-workflow-default';
 const ROUTED_MODEL = 'claude-haiku-5-5';
@@ -162,6 +163,215 @@ describe('rework continuity, findings and timeout chat', () => {
     assert.match(rework.prompt, /FAIL: the empty state is missing\./);
     assert.doesNotMatch(rework.prompt, /Admission of card/);
     assert.doesNotMatch(rework.prompt, /Execute stage work item\./);
+  });
+
+  it('renders changed guidance with older review evidence and omits unchanged guidance', async () => {
+    let delegations = [];
+    let service = makeService(makeLedgerProxy(delegations));
+    let cardId = makeExecuteCard(service, 'updated-brief');
+    let firstId = await runFirstExecute(service, cardId);
+    sg.updateChatSession(service.getCard(cardId).entityRefs.chatId, 'session-first');
+    let priorChat = sg.createChat({ name: 'prior decision' });
+    sg.appendChatMessage(priorChat.id, {
+      role: 'agent', taskId: 'prior-task',
+      text: 'ESCALATION_DETAIL: The old adapter is unsupported.\nWORKFLOW_RESULT: rejected',
+    });
+    let prior = normalizeWorkflowRunInput({
+      id: 'prior-rejection', boardId: BOARD_ID, cardId, status: 'completed',
+      taskIds: ['prior-task'], chatId: priorChat.id, startedAt: 4000,
+      roleRouting: { stage: 'orchestrate', agent: 'orchestrator' },
+    }, { id: 'prior-rejection', now: 4000 });
+    sg.commit([{ op: 'set', path: 'workflowRuns/prior-rejection', value: prior }], 'test:prior');
+    addAuditRun(cardId, { id: 'older-audit', startedAt: 5000, report: 'FAIL: remove the stale handler.' });
+    sendToRework(service, cardId, firstId, { kind: 'needs_decision', detail: 'Review requested changes.' });
+    let reply = service.replyToCard({
+      cardId, optionId: 'keep-route', body: 'Keep the existing public route.', resolve: true,
+    });
+    assert.equal(reply.ok, true);
+    assert.equal(service.answerOwner({ cardId, body: 'Status sent to the owner only.' }).ok, true);
+    let card = service.getCard(cardId);
+    sg.merge(`workflowCards/${cardId}`, {
+      metadata: {
+        ...card.metadata,
+        plan: {
+          runId: 'new-plan', executionKey: 'new-key', at: now++,
+          text: 'Replace the adapter and verify cancellation.',
+        },
+      },
+    });
+    let secondId = await runFirstExecute(service, cardId);
+    let changed = delegations.at(-1);
+    for (let prompt of [changed.prompt, changed.fallback_prompt]) {
+      assert.match(prompt, /Replace the adapter and verify cancellation\./);
+      assert.match(prompt, /Keep the existing public route\./);
+      assert.match(prompt, /FAIL: remove the stale handler\./);
+      assert.equal(prompt.split('Replace the adapter and verify cancellation.').length, 2);
+      assert.equal(prompt.split('Keep the existing public route.').length, 2);
+      assert.match(prompt, /Selected option: keep-route/);
+      assert.doesNotMatch(prompt, /Review requested changes/);
+      assert.doesNotMatch(prompt, /The old adapter is unsupported/);
+      assert.doesNotMatch(prompt, /Status sent to the owner only/);
+    }
+    sendToRework(service, cardId, secondId, { kind: 'rework', detail: 'Review requested changes.' });
+    await runFirstExecute(service, cardId);
+    let unchanged = delegations.at(-1);
+    assert.doesNotMatch(unchanged.prompt, /Replace the adapter|Keep the existing public route/);
+    assert.match(unchanged.prompt, /FAIL: remove the stale handler/);
+    assert.match(unchanged.fallback_prompt, /Replace the adapter/);
+    assert.match(unchanged.fallback_prompt, /Keep the existing public route/);
+    assert.equal(unchanged.fallback_prompt.split('Keep the existing public route.').length, 2);
+  });
+
+  it('dispatches plan and owner changes independently and withdraws cleared guidance', async () => {
+    let delegations = [];
+    let service = makeService(makeLedgerProxy(delegations));
+    let cardId = makeExecuteCard(service, 'independent-guidance');
+    let runId = await runFirstExecute(service, cardId);
+    sg.updateChatSession(service.getCard(cardId).entityRefs.chatId, 'session-first');
+    let updateMetadata = patch => {
+      let card = service.getCard(cardId);
+      sg.merge(`workflowCards/${cardId}`, { metadata: { ...card.metadata, ...patch } });
+    };
+    let resume = async () => {
+      sendToRework(service, cardId, runId, { kind: 'rework', detail: 'Review requested changes.' });
+      runId = await runFirstExecute(service, cardId);
+      return delegations.at(-1);
+    };
+    updateMetadata({
+      plan: { runId: 'plan-1', executionKey: 'key', text: 'First plan.', at: now++ },
+    });
+    assert.equal(service.replyToCard({
+      cardId, optionId: 'keep', body: 'First owner instruction.', resolve: true,
+    }).ok, true);
+    let both = await resume();
+    assert.match(both.prompt, /First plan\./);
+    assert.match(both.prompt, /First owner instruction\./);
+    updateMetadata({
+      plan: { runId: 'plan-2', executionKey: 'key', text: 'Second plan.', at: now++ },
+    });
+    let planOnly = await resume();
+    assert.match(planOnly.prompt, /Second plan\./);
+    assert.doesNotMatch(planOnly.prompt, /First owner instruction|Latest owner guidance/);
+    assert.match(planOnly.fallback_prompt, /First owner instruction\./);
+    assert.equal(service.replyToCard({
+      cardId, optionId: 'keep', body: 'Second owner instruction.', resolve: true,
+    }).ok, true);
+    let ownerOnly = await resume();
+    assert.match(ownerOnly.prompt, /Second owner instruction\./);
+    assert.doesNotMatch(ownerOnly.prompt, /Second plan\.|Current orchestrator plan/);
+    assert.equal(ownerOnly.fallback_prompt.split('Second owner instruction.').length, 2);
+    let unchanged = await resume();
+    assert.doesNotMatch(unchanged.prompt, /Second plan|Second owner instruction/);
+    updateMetadata({ plan: null, humanAnswer: null });
+    let cleared = await resume();
+    assert.match(cleared.prompt, /previous orchestrator plan has been withdrawn/);
+    assert.match(cleared.prompt, /previous owner guidance has been withdrawn/);
+    assert.doesNotMatch(cleared.fallback_prompt, /Second plan|Second owner instruction/);
+    let stillClear = await resume();
+    assert.doesNotMatch(stillClear.prompt, /has been withdrawn/);
+    updateMetadata({
+      plan: { runId: 'plan-3', executionKey: 'key', text: 'Third plan.', at: now++ },
+    });
+    sg.merge(`workflowRuns/${runId}`, { guidanceFingerprints: null });
+    let unknown = await resume();
+    assert.match(unknown.prompt, /Third plan\./);
+    assert.doesNotMatch(unknown.prompt, /has been withdrawn/);
+  });
+
+  it('resends a changed completed handoff only to the assigned successor', async () => {
+    let delegations = [];
+    let service = makeService(makeLedgerProxy(delegations));
+    let cardId = makeExecuteCard(service, 'handoff-continuity');
+    let runId = await runFirstExecute(service, cardId);
+    sg.updateChatSession(service.getCard(cardId).entityRefs.chatId, 'session-first');
+    let updateHandoff = handoff => {
+      let card = service.getCard(cardId);
+      sg.merge(`workflowCards/${cardId}`, { metadata: { ...card.metadata, handoff } });
+    };
+    let resume = async () => {
+      sendToRework(service, cardId, runId, { kind: 'rework', detail: 'Review requested changes.' });
+      runId = await runFirstExecute(service, cardId);
+      return delegations.at(-1);
+    };
+    let handoff = {
+      phase: 'complete', to: 'backend-engineer', from: 'previous-worker',
+      scope: { scopeRevision: 'scope-a' },
+      checkpoint: { columnId: 'in-progress', revision: 'revision-a' },
+      evidence: [{ runId: 'accepted-run', stage: 'execute' }],
+    };
+    updateHandoff(handoff);
+    assert.match((await resume()).prompt, /revision-a/);
+    updateHandoff({ ...handoff, checkpoint: { ...handoff.checkpoint, revision: 'revision-b' } });
+    let changed = await resume();
+    assert.equal(changed.session_id, 'session-first');
+    assert.match(changed.prompt, /revision-b/);
+    assert.doesNotMatch(changed.prompt, /revision-a/);
+    assert.doesNotMatch((await resume()).prompt, /revision-b/);
+    updateHandoff({ ...handoff, to: 'another-worker' });
+    let withdrawn = await resume();
+    assert.match(withdrawn.prompt, /previous handoff no longer applies/);
+    assert.doesNotMatch(withdrawn.fallback_prompt, /revision-a|accepted-run/);
+  });
+
+  it('returns a complete research replacement after review, including evidence beyond the preview', async () => {
+    let delegations = [];
+    let service = makeService(makeLedgerProxy(delegations));
+    let board = service.ensureBoard();
+    let cardId = makeExecuteCard(service, 'research', {
+      kind: 'research',
+      approvalMode: 'plan',
+      acceptanceCriteria: ['Explain cancellation', 'Count traffic', 'Verify the cache'],
+    });
+    let firstId = await runFirstExecute(service, cardId);
+    let first = sg.get(`workflowRuns/${firstId}`);
+    let chatId = service.getCard(cardId).entityRefs.chatId;
+    sg.updateChatSession(chatId, 'research-session');
+    sg.appendChatMessage(chatId, { role: 'agent', taskId: first.taskIds[0], text: 'Old research answer' });
+    addAuditRun(cardId, { id: 'first-audit', startedAt: now++, report: 'Missing client version' });
+    sendToRework(service, cardId, firstId, { kind: 'rework', detail: 'Revise' });
+
+    let secondId = await runFirstExecute(service, cardId);
+    let rework = delegations.at(-1);
+    assert.equal(rework.session_id, 'research-session');
+    for (let prompt of [rework.prompt, rework.fallback_prompt]) {
+      assert.match(prompt, /self-contained replacement/);
+      assert.match(prompt, /Missing client version/);
+      for (let criterion of service.getCard(cardId).acceptanceCriteria) assert.ok(prompt.includes(criterion));
+    }
+    assert.doesNotMatch(rework.prompt, /Old research answer/);
+    assert.match(rework.fallback_prompt, /Old research answer/);
+
+    let second = sg.get(`workflowRuns/${secondId}`);
+    let text = 'Cancellation and socket loss differ. ' + 'data '.repeat(850) + 'Traffic totals. Confirm client version.';
+    sg.appendChatMessage(second.sessionChatId, { role: 'agent', taskId: second.taskIds[0], text });
+    let task = { id: second.taskIds[0], status: 'completed', completedAt: now++ };
+    await service.reconcileWorkflowRuntimeTasks({ boardId: board.id }, new Map([[task.id, task]]));
+    assert.equal(sg.get(`workflowRuns/${secondId}`).status, 'completed');
+    sg.merge(`workflowCards/${cardId}`, { assignedAgent: 'code-reviewer' });
+    let tr = await service.requestWorkflowTransition({
+      cardId, fromColumnId: 'in-progress', toColumnId: 'quality-audit', actor: 'human', reason: 'Review the revision',
+    });
+    assert.equal(tr.status, 'accepted');
+    assert.equal(delegations.length, 3);
+    let audit = delegations.at(-1);
+    assert.equal(audit.stage, 'audit');
+    assert.ok(audit.prompt.includes(text));
+    assert.ok(audit.prompt.includes(secondId));
+    assert.doesNotMatch(audit.prompt, /Old research answer|Missing client version/);
+  });
+
+  it('points a long preview at just the final answer in the original chat', () => {
+    let chat = sg.createChat({ name: 'research' });
+    let text = 'A'.repeat(16_000) + 'correction';
+    sg.appendChatMessage(chat.id, { role: 'user', text: 'brief' });
+    sg.appendChatMessage(chat.id, { role: 'agent', taskId: 'work', text });
+    sg.appendChatMessage(chat.id, { role: 'agent', taskId: 'later', text: 'unrelated' });
+    let block = workAnswerBlock('run', { text, chatId: chat.id, taskId: 'work', offset: 1 });
+    assert.match(block, /Preview only/);
+    let pointer = JSON.parse(block.match(/get_chat_messages (\{[^\n]+?\})/)[1]);
+    let page = sg.getChatMessagePage(pointer.chatId, pointer);
+    assert.deepEqual(page.messages.map(m => m.text), [text]);
+    assert.doesNotMatch(block, /correction/);
   });
 
   it('the rework delta carries the findings of the newest audit run, not an earlier one', async () => {

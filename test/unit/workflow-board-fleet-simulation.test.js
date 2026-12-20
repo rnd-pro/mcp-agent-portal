@@ -9,6 +9,7 @@ import { StateGraph } from '../../src/node/state-graph.js';
 import { createWorkflowBoardService } from '../../src/node/workflow-board-service.js';
 import { humanPrincipal } from '../../src/node/server/principal.js';
 import { decideTurn } from './support/sim-orchestrator.js';
+import { initAuditRepository } from './support/audit-repository.js';
 
 // Fleet simulation: extends the single-card chain simulator to MULTIPLE cards driven through the same
 // real reconcile tick — the product's actual use case (autonomous parallel work: many cards, many
@@ -46,7 +47,7 @@ describe('workflow board fleet simulation (multi-card liveness)', () => {
     let tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'workflow-fleet-sim-'));
     fs.mkdirSync(path.join(tmpDir, 'chats'), { recursive: true });
     let repo = path.join(tmpDir, 'repo');
-    fs.mkdirSync(repo, { recursive: true });
+    initAuditRepository(repo);
     let sg = new StateGraph({
       snapshotPath: path.join(tmpDir, 'state.json'),
       walPath: path.join(tmpDir, 'state.wal'),
@@ -77,7 +78,7 @@ describe('workflow board fleet simulation (multi-card liveness)', () => {
       stateGraph: sg,
       now: clock,
       makeId: (prefix) => `${prefix}-${++idSeq}`,
-      projectRoot: tmpDir,
+      projectRoot: repo,
       proxyManager: proxy,
       worktreeOps: {
         isGitRepo: async () => false,

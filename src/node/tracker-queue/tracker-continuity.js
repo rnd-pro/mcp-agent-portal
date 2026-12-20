@@ -1,7 +1,10 @@
 // What keeps tracker intake single across restarts and handovers: the generation fence on every row write,
 // the claim intent journaled before the claim write (a restart inside the settle window finds its own claim
 // instead of waiting out the lease), and the statuses that never start work.
-import { findTask, newClaimToken } from './tracker-rows.js';
+import crypto from 'node:crypto';
+
+import { claimedRow, rowGuard } from './tracker-claim.js';
+import { newClaimToken } from './tracker-rows.js';
 
 /** A row in this status is never taken and pauses the task it holds; configuration cannot make it eligible. */
 export const PAUSED_STATUS = 'paused';
@@ -45,6 +48,50 @@ export function fencedSource(source, fence) {
 }
 
 /**
+ * @param {import('./tracker-queue.js').TrackerDispatcher} dispatcher
+ * @param {RuntimeFence|null} fence
+ * @returns {import('./tracker-queue.js').TrackerDispatcher}
+ */
+export function fencedDispatcher(dispatcher, fence) {
+  if (!fence) return dispatcher;
+  return {
+    start(task) {
+      fence.assertCurrent('start a tracker task');
+      return dispatcher.start(task);
+    },
+    status: sessionId => dispatcher.status(sessionId),
+    ...(dispatcher.applyEvent ? {
+      applyEvent(sessionId, task, event) {
+        fence.assertCurrent('apply a tracker event');
+        return dispatcher.applyEvent(sessionId, task, event);
+      },
+    } : {}),
+    ...(dispatcher.delivered ? {
+      delivered(delivery) {
+        fence.assertCurrent('record tracker delivery');
+        return dispatcher.delivered(delivery);
+      },
+    } : {}),
+  };
+}
+
+/**
+ * A sheet may display dates and progress in different formats. Compare the ownership and content
+ * fields exactly, including whitespace inside a result.
+ * @param {import('./tracker-rows.js').TrackerTask} task
+ * @param {import('./tracker-rows.js').TrackerFieldMap} fields
+ * @param {string[]} guardFields
+ * @param {object} [patch]
+ * @returns {string}
+ */
+export function rowReceipt(task, fields, guardFields, patch = {}) {
+  let projected = { ...task, fields: { ...task.fields, ...patch } };
+  let values = rowGuard(projected, fields, guardFields);
+  let entries = Object.keys(values).sort().map(name => [name, values[name]]);
+  return crypto.createHash('sha256').update(JSON.stringify(entries)).digest('hex');
+}
+
+/**
  * The claim a journaled intent left on the row, when the row still holds this installation's token: the claim
  * write landed before a restart. It is adopted once it has stood for the settle time since the intent, the
  * same proof the claim-and-verify path waits for; before that the caller waits out the rest.
@@ -60,13 +107,13 @@ export function fencedSource(source, fence) {
 export async function adoptClaimIntent({ intent, readTasks, owner, settleMs, now, sleep }) {
   let holds = task => task?.claim?.token === intent.token && task.claim.owner === owner;
   let { tasks } = await readTasks();
-  let fresh = findTask(tasks, intent.taskId, intent.rowKey);
+  let fresh = claimedRow(tasks, intent);
   if (!holds(fresh)) return null;
   let remaining = intent.updatedAt + settleMs - now();
   if (remaining <= 0) return fresh;
   await sleep(remaining);
   ({ tasks } = await readTasks());
-  fresh = findTask(tasks, intent.taskId, intent.rowKey);
+  fresh = claimedRow(tasks, intent);
   return holds(fresh) ? fresh : null;
 }
 
@@ -77,6 +124,11 @@ export async function adoptClaimIntent({ intent, readTasks, owner, settleMs, now
  * @param {import('./tracker-queue.js').TrackerDispatcher} context.dispatcher
  * @param {number} context.leaseTtlMs
  * @param {() => number} context.now
+ * @returns {{
+ *   journalIntent: (task: import('./tracker-rows.js').TrackerTask, entry?: import('./queue-journal.js').JournalEntry) => import('./queue-journal.js').JournalEntry,
+ *   restoreIntent: (intent: import('./queue-journal.js').JournalEntry) => void,
+ *   yieldToClaimHolder: (entry: import('./queue-journal.js').JournalEntry, task: import('./tracker-rows.js').TrackerTask) => Promise<void>
+ * }}
  */
 export function createClaimIntents({ journal, dispatcher, leaseTtlMs, now }) {
   /**
@@ -124,7 +176,9 @@ export function createClaimIntents({ journal, dispatcher, leaseTtlMs, now }) {
       revision: entry.revision ?? 1,
       assignee: task.claim?.owner ?? '',
     };
-    if (dispatcher.applyEvent && !entry.handled?.includes(event.key)) await dispatcher.applyEvent(entry.sessionId ?? '', task, event);
+    if (entry.sessionId && dispatcher.applyEvent && !entry.handled?.includes(event.key)) {
+      await dispatcher.applyEvent(entry.sessionId, task, event);
+    }
     journal.put({
       ...entry,
       state: 'released',

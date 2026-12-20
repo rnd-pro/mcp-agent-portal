@@ -1,5 +1,5 @@
 import { Symbiote } from '@symbiotejs/symbiote';
-import { tPortal } from '../../common/localization.js';
+import { portalRoleLabel, tPortal } from '../../common/localization.js';
 import { isAbortError } from '../../common/http.js';
 import { createLatest, loadInto } from '../../common/request-scope.js';
 import { POLICY_EDIT_EVENT, fillSelect } from './PolicyRows.js';
@@ -209,7 +209,7 @@ export class ResourcePolicy extends Symbiote {
         enabled: enabled.has(id),
       })),
       stageRows: stageRows(modelRouting, this._effective, layer, this.modelStages()).map(withOptions),
-      roleRows: roles.map(withOptions),
+      roleRows: roles.map(row => withOptions({ ...row, label: portalRoleLabel(row.key) })),
       modelRows: isGlobal ? modelRows(modelRouting, this._effective, catalog.tiers) : [],
       tierNames: catalog.tiers.map(name => ({
         name,

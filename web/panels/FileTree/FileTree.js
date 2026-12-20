@@ -14,7 +14,7 @@ import 'symbiote-ui/tree/TreePanel';
 import 'symbiote-ui/ui/display';
 import { api, state, events, emit, getActiveRouteProjectId, skeletonMatchesProject } from '../../explorer-context.js';
 import { tPortal } from '../../common/localization.js';
-import { panelShowsProject } from '../../common/workspace-scope.js';
+import { panelProjectId, panelShowsProject } from '../../common/workspace-scope.js';
 import { frameOrTimeout } from '../../common/frame.js';
 import { createLatest, loadInto } from '../../common/request-scope.js';
 import template from './FileTree.tpl.js';
@@ -38,6 +38,8 @@ export class FileTree extends Symbiote {
 
   _treeData = null;
   _treeItems = [];
+  _renderedSkeleton = null;
+  _pendingSkeleton = false;
   _skeletonRequests = createLatest();
   _treeSyncPending = false;
   _revealedPath = '';
@@ -54,6 +56,20 @@ export class FileTree extends Symbiote {
     this.ref.region.addEventListener('async-state-retry', () => this._fetchSkeleton());
 
     let { signal } = this._teardown;
+    let invalidate = /** @param {CustomEvent} event */ (event) => {
+      let { projectId } = event.detail;
+      if (projectId !== undefined && projectId !== panelProjectId(this, getActiveRouteProjectId())) return;
+      this._skeletonRequests.dispose();
+      this._skeletonRequests = createLatest();
+      // Mask the retained rows synchronously, including while the region delays its progress indicator.
+      this._pendingSkeleton = true;
+      this.ref.panel.style.visibility = 'hidden';
+      if (event.type === 'skeleton-pending') this.ref.region.setAttribute('state', 'refreshing');
+      else this._showSkeletonFailure(event.detail.error || '');
+    };
+    events.addEventListener('skeleton-pending', invalidate, { signal });
+    events.addEventListener('skeleton-cleared', invalidate, { signal });
+
     // The app loads the skeleton of every project switch; a tree takes only its own workspace's project.
     events.addEventListener('skeleton-loaded', /** @param {CustomEvent} event */ (event) => {
       let projectId = getActiveRouteProjectId();
@@ -75,8 +91,7 @@ export class FileTree extends Symbiote {
       }
     }, { signal });
 
-    // A workspace mounted by a project switch sees the previous project's skeleton until the app starts the new
-    // request in the same task, so the check waits for it.
+    // Wait for the router to register its request in the same task.
     queueMicrotask(() => {
       let projectId = getActiveRouteProjectId();
       if (!panelShowsProject(this, projectId)) return;
@@ -106,8 +121,16 @@ export class FileTree extends Symbiote {
     return tPortal(this._treeItems.length ? 'explorer.filesRefreshFailed' : 'explorer.filesFailed');
   }
 
-  // Without a tree the region shows the failure with Retry; a shown tree stays, with a refresh-failed notice.
+  // A failed revalidation cannot reveal retained project files, even if the same workspace stayed mounted.
   _showSkeletonFailure(error) {
+    if (this._pendingSkeleton) {
+      this._renderedSkeleton = null;
+      this._treeData = null;
+      this._treeItems = [];
+      this._revealedPath = '';
+      this.ref.panel.selectedId = '';
+      setTreeItems(this, [], this.$.filterText);
+    }
     let region = this.ref.region;
     let failedText = this._failedText();
     region.setAttribute('failed-text', failedText);
@@ -117,6 +140,8 @@ export class FileTree extends Symbiote {
   }
 
   _showTreeReady() {
+    this._pendingSkeleton = false;
+    this.ref.panel.style.visibility = '';
     let region = this.ref.region;
     region.removeAttribute('error-text');
     region.removeAttribute('status-text');
@@ -125,8 +150,9 @@ export class FileTree extends Symbiote {
 
   async _fetchSkeleton() {
     let projectId = getActiveRouteProjectId();
+    if (!panelShowsProject(this, projectId)) return;
     this.ref.region.setAttribute('failed-text', this._failedText());
-    await loadInto(this.ref.region, this._skeletonRequests, {
+    let result = await loadInto(this.ref.region, this._skeletonRequests, {
       project: projectId || 'global',
       tab: 'explorer',
       panel: 'file-tree',
@@ -135,13 +161,12 @@ export class FileTree extends Symbiote {
       apply: (skeleton) => {
         if (getActiveRouteProjectId() !== projectId) return;
         if (!skeletonMatchesProject(skeleton, projectId)) return;
-        if (!state.skeleton || state.skeletonProjectId !== projectId) {
-          state.skeleton = skeleton;
-          state.skeletonProjectId = projectId;
-        }
+        state.skeleton = skeleton;
+        state.skeletonProjectId = projectId;
         emit('skeleton-loaded', skeleton);
       },
     });
+    if (result.status === 'failed' && this._pendingSkeleton) this._showSkeletonFailure(result.error);
   }
 
   _handleTreeSelect(item) {
@@ -149,7 +174,7 @@ export class FileTree extends Symbiote {
   }
 
   _selectItem(item) {
-    if (!item) return;
+    if (!item || this._pendingSkeleton || !panelShowsProject(this, getActiveRouteProjectId())) return;
     let tree = this.ref.panel || this.ref.tree;
     if (tree) {
       tree.selectedId = item.id;
@@ -243,6 +268,12 @@ export class FileTree extends Symbiote {
   }
 
   _renderTree(skeleton) {
+    if (skeleton === this._renderedSkeleton && skeleton) {
+      this._showTreeReady();
+      return;
+    }
+    this._renderedSkeleton = skeleton;
+    this._treeItems = [];
     this._showTreeReady();
     if (!skeleton) {
       this._setPlaceholder(tPortal('text.noFilesFound'));
@@ -251,6 +282,7 @@ export class FileTree extends Symbiote {
 
     this._treeData = this._buildResourceEntries(skeleton);
     if (this._treeData.length === 0) {
+      setTreeItems(this, [], this.$.filterText);
       this._setPlaceholder(tPortal('text.noFilesFound'));
       return;
     }

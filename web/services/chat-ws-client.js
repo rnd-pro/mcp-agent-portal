@@ -1,4 +1,6 @@
 import { emit as dashEmit } from '../dashboard-state.js';
+import { portalCycle, runCommand } from './portal-client.js';
+import { trackChatRun } from './chat-run.js';
 
 /** @typedef {'idle' | 'connecting' | 'open' | 'closed'} ChatSocketStatus `idle` before the first send or resume */
 /** @typedef {'run' | 'connection' | 'timeout'} RunEndReason Server-reported failure, lost socket, or no answer in time */
@@ -231,6 +233,11 @@ export class ChatWsClient {
   }
 
   send(chatId, prompt, chatParams, sessionId, options = {}) {
+    if (portalCycle) {
+      return trackChatRun(this, chatId, {
+        prompt, params: chatParams, taskId: options.taskId, restart: options.method === 'chat.restart',
+      });
+    }
     return new Promise((resolve, reject) => {
       let ws = this._ensureChatWs();
       let startTime = Date.now();
@@ -394,6 +401,11 @@ export class ChatWsClient {
   }
 
   stop(chatId, taskId) {
+    if (portalCycle) {
+      return runCommand('cancel', { chatId, taskId }).then(result => {
+        if (!result.ok) throw new Error(result.error);
+      }).catch(error => this._notifyView(chatId, 'onError', error.message, { chatId, taskId, reason: 'run' }));
+    }
     let ws = this._ensureChatWs();
     let sendCancel = () => ws.send(JSON.stringify({ method: 'chat.cancel', params: { chatId, taskId } }));
     if (ws.readyState === WebSocket.OPEN) sendCancel();
@@ -407,6 +419,7 @@ export class ChatWsClient {
     // A listener of this client already follows the chat (for example A, B, A during a run): no second one.
     let followedTaskId = this._followedChats.get(chatId)?.();
     if (followedTaskId !== undefined && (!followedTaskId || followedTaskId === taskId)) return;
+    if (portalCycle) return trackChatRun(this, chatId, { taskId });
 
     let ws = this._ensureChatWs();
     let timeout = null;

@@ -15,6 +15,7 @@ import {
   withGlobalPanel,
 } from 'symbiote-ui/layout';
 import { tPortal } from './common/localization.js';
+import './panels/MonitoringDashboard/monitoring-locales.js';
 
 export {
   registerSection,
@@ -83,6 +84,8 @@ export const panelTypes = {
   'health':       { title: tPortal('text.health'),        icon: 'analytics',     component: 'pg-health-panel' },
   'monitor':      { title: tPortal('text.liveMonitor'),   icon: 'monitor_heart', component: 'pg-ops-panel' },
   'runtime-control': { title: tPortal('text.runtime'),    icon: 'memory',        component: 'pg-runtime-control' },
+  'monitoring-dashboard': { title: tPortal('monitor.title'), icon: 'dashboard', component: 'pg-monitoring-dashboard' },
+  'live-orchestration': { title: tPortal('monitor.graph'), icon: 'account_tree', component: 'pg-live-orchestration' },
   'settings':     { title: tPortal('text.settings'),      icon: 'settings',      component: 'pg-settings-panel' },
   'project-list': { title: tPortal('text.workspaces'),    icon: 'dashboard',     component: 'pg-project-list' },
   'action-board': { title: tPortal('text.actionBoard'),   icon: 'monitor_heart', component: 'pg-action-board' },
@@ -245,6 +248,16 @@ registerSection('dashboard', {
     0.72,
     'chatDock'
   )
+});
+
+registerSection('monitoring-dashboard', {
+  icon: 'dashboard', label: tPortal('monitor.title'), order: 18, scope: 'home', group: GLOBAL_SECTION_GROUP,
+  layout: () => panel('monitoring-dashboard', 'primary')
+});
+
+registerSection('live-orchestration', {
+  icon: 'account_tree', label: tPortal('monitor.graph'), order: 19, scope: 'home', group: GLOBAL_SECTION_GROUP,
+  layout: () => panel('live-orchestration', 'primary')
 });
 
 registerSection('action-board', {

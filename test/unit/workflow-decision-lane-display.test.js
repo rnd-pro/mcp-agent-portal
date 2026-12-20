@@ -126,7 +126,7 @@ describe('a card the board parks for a decision', () => {
     return cardFooterChips(card).map(chip => chip.label);
   }
 
-  it('shows the decision it waits for, neither "Needs audit" nor a run failure, after the board parks it', async () => {
+  it('shows a route guard without inventing a human decision or an audit', async () => {
     service.createOrUpdateCard({
       id: 'parked',
       title: 'Card parked',
@@ -145,24 +145,22 @@ describe('a card the board parks for a decision', () => {
         },
       },
     });
-    // The allow list refuses the run before it starts; the board parks the card through its decision path.
+    // The allow list refuses the run before it starts; the board waits in place.
     await service.orchestrateWorkItem({
       cardId: 'parked',
       force: true,
     });
 
     let card = webCard('parked');
-    assert.equal(card.columnId, 'needs-decision');
+    assert.equal(card.columnId, 'ready');
     assert.equal(card.flags.includes('needs_audit'), false);
     assert.equal(auditVerdictChip(card), null);
-    assert.equal(footerLabels(card).includes('Needs audit'), false);
-    assert.equal(footerLabels(card).includes('✗ run failed'), false);
+    let wait = cardFooterChips(card).find(chip => chip.label === 'Automatic retries stopped');
+    assert.ok(wait);
+    assert.match(wait.title, /did not start: Result document doc-unlisted/);
     let ref = auditRefs();
     renderInspectorAudit(ref, card, null);
-    assert.equal(ref.lblAudit.attributes.heading, 'Human decision');
-    assert.equal(ref.auditBadge.textContent, 'Waiting for your decision');
-    assert.match(ref.auditDetail.textContent, /did not start: Result document doc-unlisted/);
-    assert.equal(ref.auditReturned.hidden, true);
+    assert.equal(ref.auditSection.hidden, true);
   });
 
   it('keeps that wording for a question parked with a failed run and a leftover flag, and the D7 run failure elsewhere', () => {

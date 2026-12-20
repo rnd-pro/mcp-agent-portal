@@ -1,76 +1,88 @@
 // @ctx .context/web/app.ctx
-import "./common/base-path.js";
-import "./shell/AppShell.js";
-import { tPortal } from "./common/localization.js";
-import { registerGlobalParam, getRoute, parseQuery, buildHash, navigate } from "symbiote-ui/layout";
-import { uiAlert } from "symbiote-ui/ui/helpers";
-import { ToastRegion } from "symbiote-ui/ui/display";
-import "symbiote-ui/themes/CascadeThemeWidget/CascadeThemeWidget.js";
-import "symbiote-ui/ui/notifications";
-import { applyPortalProjectTransaction, getPortalProjectRuntime } from "./services/portal-runtime.js";
-import { getTransactionLayoutRoots } from "./services/project-runtime-package.js";
-import { followController } from "./follow-controller.js";
-import "./components/FollowRibbon/FollowRibbon.js";
-import "./components/LiveStatus/LiveStatus.js";
-import { ensureNotificationWidget, installBoardNotifier } from "./common/board-notifier.js";
-import { installGoogleAuthNotice } from "./common/google-auth-notice.js";
-import { frameOrTimeout } from "./common/frame.js";
-import { emit, events, getActiveRouteProjectId, settleProjectRegistry, skeletonMatchesProject, state } from "./explorer-context.js";
-import { followRoutes, markSelectionRestored, refreshActiveWorkspace, routeInitialHash, updateTopbarPath } from "./workspace-router.js";
-import "./panels/FileTree/FileTree.js";
-import "./panels/CodeViewer/CodeViewer.js";
-import "./panels/GitChanges/GitChanges.js";
-import "./panels/CtxPanel/CtxPanel.js";
-import "./panels/dep-graph.js";
-import "./panels/AgentProcessGraph/AgentProcessGraph.js";
-import "./panels/GraphFlows/GraphFlows.js";
-import "./panels/HealthPanel/HealthPanel.js";
-import "./panels/OpsPanel/OpsPanel.js";
-import "./components/QuickOpen/QuickOpen.js";
-import "./panels/ActiveContext/ActiveContext.js";
+import './common/base-path.js';
+import './shell/AppShell.js';
+import { tPortal } from './common/localization.js';
+import { registerGlobalParam, getRoute, parseQuery, buildHash, navigate } from 'symbiote-ui/layout';
+import { uiAlert } from 'symbiote-ui/ui/helpers';
+import { ToastRegion } from 'symbiote-ui/ui/display';
+import 'symbiote-ui/themes/CascadeThemeWidget/CascadeThemeWidget.js';
+import 'symbiote-ui/ui/notifications';
+import { applyPortalProjectTransaction, getPortalProjectRuntime } from './services/portal-runtime.js';
+import { getTransactionLayoutRoots } from './services/project-runtime-package.js';
+import { followController } from './follow-controller.js';
+import './components/FollowRibbon/FollowRibbon.js';
+import './components/LiveStatus/LiveStatus.js';
+import { ensureNotificationWidget, installBoardNotifier } from './common/board-notifier.js';
+import { installGoogleAuthNotice } from './common/google-auth-notice.js';
+import { frameOrTimeout } from './common/frame.js';
+import { emit, events, settleProjectRegistry } from './explorer-context.js';
+import { followRoutes, markSelectionRestored, refreshActiveWorkspace, routeInitialHash, updateTopbarPath } from './workspace-router.js';
+import './panels/FileTree/FileTree.js';
+import './panels/CodeViewer/CodeViewer.js';
+import './panels/GitChanges/GitChanges.js';
+import './panels/CtxPanel/CtxPanel.js';
+import './panels/dep-graph.js';
+import './panels/AgentProcessGraph/AgentProcessGraph.js';
+import './panels/GraphFlows/GraphFlows.js';
+import './panels/HealthPanel/HealthPanel.js';
+import './panels/OpsPanel/OpsPanel.js';
+import './components/QuickOpen/QuickOpen.js';
+import './panels/ActiveContext/ActiveContext.js';
 
 // Dashboard panels
-import "./panels/ProjectList/ProjectList.js";
-import "./panels/ActionBoard/ActionBoard.js";
-import "./panels/SettingsPanel/SettingsPanel.js";
-import "./panels/RuntimeControl/RuntimeControl.js";
-import "./panels/AgentChat/AgentChat.js";
-import "./panels/Marketplace/Marketplace.js";
-import "./panels/Topology/TopologyPanel.js";
-import "./panels/ToolExplorer/ToolExplorer.js";
-import "./panels/ActiveTasks/ActiveTasks.js";
-import "./panels/PipelineManager/PipelineManager.js";
-import "./panels/WorkflowBoard/WorkflowBoard.js";
-import "./panels/WorkflowBoard/WorkflowCardInspector.js";
-import "./panels/WorkflowExplorer/WorkflowExplorer.js";
-import "./panels/GroupManager/GroupManager.js";
-import "./panels/PortalConsole/PortalConsole.js";
-import "./panels/SkillManager/AgentPortalTree.js";
-import "./panels/SkillManager/OpenLibraryTree.js";
-import "./panels/SkillManager/SkillManager.js";
-import "./panels/SkillManager/SkillMetadata.js";
-import "./panels/PeerReview/PeerReview.js";
-import { readWorkspaceRoute } from "./components/ProjectTabs/ProjectTabs.js";
-import "./components/PgWorkspace/PgWorkspace.js";
-import "./components/ThemeEditorPanel/ThemeEditorPanel.js";
-import "./components/NotificationEditorPanel/NotificationEditorPanel.js";
-import { state as dashState, emit as dashEmit } from "./dashboard-state.js";
-import { stateSync } from "./state-sync.js";
-import { instanceList } from "./common/instance-list.js";
-import { persistLayout, readUiValue, writeStringCache } from "./common/ui-state.js";
+import './panels/ProjectList/ProjectList.js';
+import './panels/ActionBoard/ActionBoard.js';
+import './panels/SettingsPanel/SettingsPanel.js';
+import './panels/RuntimeControl/RuntimeControl.js';
+import './panels/LiveOrchestration/LiveOrchestration.js';
+import './panels/MonitoringDashboard/MonitoringDashboard.js';
+import './panels/AgentChat/AgentChat.js';
+import './panels/Marketplace/Marketplace.js';
+import './panels/Topology/TopologyPanel.js';
+import './panels/ToolExplorer/ToolExplorer.js';
+import './panels/ActiveTasks/ActiveTasks.js';
+import './panels/PipelineManager/PipelineManager.js';
+import './panels/WorkflowBoard/WorkflowBoard.js';
+import './panels/WorkflowBoard/WorkflowCardInspector.js';
+import './panels/WorkflowExplorer/WorkflowExplorer.js';
+import './panels/GroupManager/GroupManager.js';
+import './panels/PortalConsole/PortalConsole.js';
+import './panels/SkillManager/AgentPortalTree.js';
+import './panels/SkillManager/OpenLibraryTree.js';
+import './panels/SkillManager/SkillManager.js';
+import './panels/SkillManager/SkillMetadata.js';
+import './panels/PeerReview/PeerReview.js';
+import { readWorkspaceRoute } from './components/ProjectTabs/ProjectTabs.js';
+import './components/PgWorkspace/PgWorkspace.js';
+import './components/ThemeEditorPanel/ThemeEditorPanel.js';
+import './components/NotificationEditorPanel/NotificationEditorPanel.js';
+import { state as dashState, emit as dashEmit } from './dashboard-state.js';
+import { stateSync } from './state-sync.js';
+import { followMonitor, portalCycle } from './services/portal-client.js';
+import { instanceList } from './common/instance-list.js';
+import { persistLayout, readUiValue, writeStringCache } from './common/ui-state.js';
 
 /** @typedef {import('./components/PgWorkspace/PgWorkspace.js').PgWorkspace} PgWorkspace */
 
 window.alert = (msg) => uiAlert(msg);
-const baseUrl = new URL(".", import.meta.url).href;
+const baseUrl = new URL('.', import.meta.url).href;
 
 // Panel types and sections are defined in router-registry.js
 // They can be extended at runtime by marketplace plugins and MCP servers
 
+let stopMonitor;
 function initDashboardWS(e) {
+  if (portalCycle) {
+    stopMonitor ??= followMonitor(message => {
+      let prefix = message.params?.state?.project?.name ?? message.params?.prefix ?? message.prefix;
+      let instance = dashState.projects.find(item => item.prefix === prefix) ?? { prefix };
+      receiveMonitor(instance, message, JSON.stringify(message));
+    });
+    return;
+  }
   if (!e.length) return;
-  const t = "https:" === location.protocol ? "wss://" : "ws://", o = location.host;
-  for (const r of e) connectDashboardWS(r, t, o)
+  const t = 'https:' === location.protocol ? 'wss://' : 'ws://', o = location.host;
+  for (const r of e) connectDashboardWS(r, t, o);
 }
 
 function chatPatchId(value) {
@@ -89,9 +101,9 @@ function scheduleCreatedChatRefresh(detail = {}) {
     pendingCreatedChatPatch = null;
     fetch('/api/chats').then(r => r.json()).then(d => {
       dashState.chats = d.chats || [];
-      dashEmit("chats-updated", { ...emitDetail, hydrated: true });
+      dashEmit('chats-updated', { ...emitDetail, hydrated: true });
       if (emitDetail.id) {
-        dashEmit("chat-created", { id: emitDetail.id, source: "monitor" });
+        dashEmit('chat-created', { id: emitDetail.id, source: 'monitor' });
       }
     });
   }, 150);
@@ -117,44 +129,61 @@ function connectDashboardWS(e, t, o, _att = 0) {
   };
   n.onmessage = t => {
     let raw = t.data;
-    let o; try { o = JSON.parse(raw) } catch { return }
-    if ("snapshot" === o.method && o.params?.state) {
-      const t = o.params.state, r = dashState.projects.find(t => t.prefix === e.prefix);
-      return void (r && t.project && (Object.assign(r, { projectName: t.project.name, projectPath: t.project.path, color: t.project.color, agents: t.project.agents, pid: t.project.pid, connected: true }), dashEmit("projects-updated", dashState.projects)))
-    }
-    if ("patch" === o.method && o.params) {
-      if (o.params.path === "chats.created" || o.params.path === "chats.updated") {
-        const chatId = chatPatchId(o.params.value);
-        if (o.params.path === "chats.created") {
-          scheduleCreatedChatRefresh({ id: chatId, path: o.params.path });
-        } else if (chatId) {
-          dashEmit("chat-updated", { id: chatId, source: "monitor" });
-        }
-      }
-      if (o.params.path === "projects.opened") {
-        fetch('/api/projects/history').then(r => r.json()).then(d => { dashState.projectHistory = d.projects || []; dashState.openProjectIds = d.activeIds || []; dashEmit("projects-history-updated"); });
-      }
-      const t = dashState.projects.find(t => t.prefix === e.prefix);
-      return void (t && "project.agents" === o.params.path && (t.agents = o.params.value, dashEmit("projects-updated", dashState.projects)))
-    }
-    if ("event" === o.method && o.params) {
-      if (isRepeatedMonitorEvent(raw)) return;
-      const t = o.params;
-      t._projectPrefix = e.prefix;
-      t._projectName = e.name || e.projectName;
-      dashState.events.push(t);
-      dashState.events.length > 1e3 && dashState.events.shift();
-      return void dashEmit("global-tool-event", t)
-    }
-    if (o.type && isRepeatedMonitorEvent(raw)) return;
-    o.type && (o._projectPrefix = e.prefix, o._projectName = e.name || e.projectName, dashState.events.push(o), dashState.events.length > 1e3 && dashState.events.shift(), dashEmit("global-tool-event", o))
+    let o; try { o = JSON.parse(raw); } catch { return; }
+    receiveMonitor(e, o, raw);
   };
   n.onerror = () => {};
-  n.onclose = r => {
+  n.onclose = () => {
     const n = dashState.projects.find(t => t.prefix === e.prefix);
-    n && (n.connected = false, dashEmit("projects-updated", dashState.projects));
+    n && (n.connected = false, dashEmit('projects-updated', dashState.projects));
     setTimeout(() => connectDashboardWS(e, t, o, _att + 1), Math.min(500 * Math.pow(2, _att), 3e4));
+  };
+}
+
+function receiveMonitor(instance, message, raw) {
+  let project = dashState.projects.find(item => item.prefix === instance.prefix);
+  let params = message.params;
+  if (message.method === 'snapshot' && params?.state) {
+    let entry = params.state.project;
+    if (project && entry) {
+      Object.assign(project, {
+        projectName: entry.name,
+        projectPath: entry.path ?? project.projectPath,
+        color: entry.color,
+        agents: entry.agents,
+        pid: entry.pid,
+        connected: true,
+      });
+      dashEmit('projects-updated', dashState.projects);
+    }
+    return;
   }
+  if (message.method === 'patch' && params) {
+    let chatId = chatPatchId(params.value);
+    if (params.path === 'chats.created') {
+      if (portalCycle) dashEmit('chat-created', { id: chatId, source: 'monitor' });
+      else scheduleCreatedChatRefresh({ id: chatId, path: params.path });
+    } else if (params.path === 'chats.updated' && chatId) {
+      dashEmit('chat-updated', { id: chatId, source: 'monitor' });
+    } else if (params.path === 'projects.opened') {
+      fetch('/api/projects/history').then(response => response.json()).then(data => {
+        dashState.projectHistory = data.projects || [];
+        dashState.openProjectIds = data.activeIds || [];
+        dashEmit('projects-history-updated');
+      }).catch(error => console.error('[Portal] Project history refresh failed', error));
+    } else if (project && params.path === 'project.agents') {
+      project.agents = params.value;
+      dashEmit('projects-updated', dashState.projects);
+    }
+    return;
+  }
+  let event = message.method === 'event' ? params : message.type && message;
+  if (!event || (!portalCycle && isRepeatedMonitorEvent(raw))) return;
+  event._projectPrefix = instance.prefix;
+  event._projectName = instance.name || instance.projectName;
+  dashState.events.push(event);
+  if (dashState.events.length > 1000) dashState.events.shift();
+  dashEmit('global-tool-event', event);
 }
 
 function applyRuntimeTransaction(projectId, transaction) {
@@ -233,27 +262,33 @@ async function u() {
     await customElements.whenDefined('pg-workspace');
 
     // File selection routing
-    events.addEventListener("file-selected", /** @param {CustomEvent} e */ e => {
+    events.addEventListener('file-selected', /** @param {CustomEvent} e */ e => {
       if (e.detail.fromRoute) return;
-      if (e.detail.source === "canvas") return;
+      if (e.detail.source === 'canvas') return;
       let filePath = e.detail.path;
       let route = getRoute();
-      if (filePath && route.panel === "explorer") {
+      if (filePath && route.panel === 'explorer') {
         let currentParams = parseQuery(route.query);
         delete currentParams.line;
         if (e.detail.line) currentParams.line = String(e.detail.line);
-        history.replaceState(null, "", "#" + buildHash('explorer', filePath, currentParams));
+        history.replaceState(null, '', '#' + buildHash('explorer', filePath, currentParams));
       }
     });
 
     // The instance list loads beside the boot; pg-live-status shows its failure with Retry.
     instanceList.start((list) => {
       dashState.projects = list.map(t => ({ prefix: t.prefix, ...t, connected: false, agents: 0 }));
-      dashEmit("projects-updated", dashState.projects);
+      dashEmit('projects-updated', dashState.projects);
       initDashboardWS(dashState.projects);
     });
 
     // Connect StateGraph sync for reactive task/chat/settings updates
+    if (portalCycle) {
+      stateSync.on('chats', chats => {
+        dashState.chats = Object.values(chats ?? {}).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+        dashEmit('chats-updated', { hydrated: true });
+      });
+    }
     stateSync.connect();
 
     let uiRes = {};
@@ -261,13 +296,13 @@ async function u() {
       const [histRes, cliRes, chatRes, uiStateRes] = await Promise.all([
         fetch('/api/projects/history').then(r => r.json()),
         fetch('/api/cli/config').then(r => r.json()),
-        fetch('/api/chats').then(r => r.json()),
+        portalCycle ? null : fetch('/api/chats').then(r => r.json()),
         fetch('/api/ui').then(r => r.json()).catch(() => ({})),
       ]);
       dashState.projectHistory = histRes.projects || [];
       dashState.openProjectIds = histRes.activeIds || [];
       dashState.globalCli = cliRes.global || {};
-      dashState.chats = chatRes.chats || [];
+      if (chatRes) dashState.chats = chatRes.chats || [];
       uiRes = uiStateRes || {};
       dashEmit('projects-history-updated', dashState.projectHistory);
       dashEmit('chats-updated');
@@ -275,15 +310,23 @@ async function u() {
     } catch {}
     settleProjectRegistry();
 
-    writeStringCache("pg-explorer-layout", null);
-    writeStringCache("pg-layout-v2", null);
-    writeStringCache("pg-layout-v3", null);
+    writeStringCache('pg-explorer-layout', null);
+    writeStringCache('pg-layout-v2', null);
+    writeStringCache('pg-layout-v3', null);
 
     // Initial sidebar + route setup
     let savedProjectId = readUiValue('ui/activeProjectId', 'pg-active-project-id', null);
     let route = getRoute();
     let globals = parseQuery(route.query);
     let savedSelection = uiRes.activeProjectId || savedProjectId || null;
+    if (portalCycle) {
+      try {
+        let local = sessionStorage.getItem('pg-active-project-id');
+        if (local !== null) savedSelection = local || null;
+      } catch {
+        // With storage disabled the requested hash still selects this window.
+      }
+    }
     let savedSelectionVisible = (dashState.openProjectIds || []).includes(savedSelection);
     let initialProjectId = globals.project || (savedSelectionVisible ? savedSelection : null);
     markSelectionRestored();
@@ -291,6 +334,10 @@ async function u() {
     // Without a requested route, restore the selected tab at its last route, or open the default section.
     followRoutes(() => {
       if (requestedHash && requestedHash !== '#' && requestedHash !== '#default') return;
+      if (uiRes.preferences?.monitoringLanding === true) {
+        navigate('monitoring-dashboard', '', {});
+        return;
+      }
       let savedRoute = initialProjectId ? readWorkspaceRoute(initialProjectId, uiRes.workspaces?.[initialProjectId]?.routeHash) : '';
       if (savedRoute) {
         history.replaceState(null, '', savedRoute);
@@ -302,22 +349,16 @@ async function u() {
       }
     });
   });
-
-  // A skeleton loaded by a panel for the route project becomes the shared one.
-  events.addEventListener("skeleton-loaded", /** @param {CustomEvent} event */ (event) => {
-    let skeleton = event.detail;
-    if (skeleton && skeletonMatchesProject(skeleton, getActiveRouteProjectId())) state.skeleton = skeleton;
-  });
 }
 
-function f() { document.querySelector("pg-quick-open") || document.body.appendChild(document.createElement("pg-quick-open")) }
-function _initRibbon() { if (!document.querySelector("follow-ribbon")) document.body.appendChild(document.createElement("follow-ribbon")) }
-function _initLiveStatus() { if (!document.querySelector("pg-live-status")) document.body.appendChild(document.createElement("pg-live-status")) }
+function f() { document.querySelector('pg-quick-open') || document.body.appendChild(document.createElement('pg-quick-open')); }
+function _initRibbon() { if (!document.querySelector('follow-ribbon')) document.body.appendChild(document.createElement('follow-ribbon')); }
+function _initLiveStatus() { if (!document.querySelector('pg-live-status')) document.body.appendChild(document.createElement('pg-live-status')); }
 function _initNotifications() {
   // Follow the portal's active interface locale (set on <html lang> by the
   // localization bootstrap) so board notifications narrate in the UI language.
-  let locale = document.documentElement?.lang || "";
-  ensureNotificationWidget({ storageKey: "agentPortal.notifications", locale });
+  let locale = document.documentElement?.lang || '';
+  ensureNotificationWidget({ storageKey: 'agentPortal.notifications', locale });
   installBoardNotifier();
   installGoogleAuthNotice({
     showToast: options => ToastRegion.show(options),
@@ -325,8 +366,8 @@ function _initNotifications() {
   });
 }
 
-if ("loading" === document.readyState) {
-  document.addEventListener("DOMContentLoaded", () => { u(), f(), followController.init(events, emit), _initRibbon(), _initLiveStatus(), _initNotifications() });
+if ('loading' === document.readyState) {
+  document.addEventListener('DOMContentLoaded', () => { u(), f(), followController.init(events, emit), _initRibbon(), _initLiveStatus(), _initNotifications(); });
 } else {
   u(), f(), followController.init(events, emit), _initRibbon(), _initLiveStatus(), _initNotifications();
 }

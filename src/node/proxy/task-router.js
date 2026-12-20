@@ -1,13 +1,14 @@
+import { portalCycleEnabled } from '../ops/isolation.js';
 import { getStateGraph } from '../state-graph.js';
 import { validSessionId } from '../session-id.js';
 import { fetchTaskResult } from './mcp-helpers.js';
 import { extractFinalAgentResponse } from './task-router-text.js';
 import { runUsage, runCost, reportedEstimate } from './task-usage.js';
-import { TASK_RECORD_TTL_MS, scheduleTaskRecordPurge, scheduleUnrefTimer } from './task-record-purge.js';
-import { findChatForTask, replayTaskNotifications, streamMetaDelta } from './task-router-stream.js';
+import { scheduleTaskRecordPurge, scheduleUnrefTimer } from './task-record-purge.js';
+import { findChatForTask, replayTaskNotifications, streamMetaDelta, taskEventSummary } from './task-router-stream.js';
 import { applyRunEvent } from '../chat-events/run-events.js';
 import { persistProjectTransactions, updateDelegationLink } from './task-router-persist.js';
-import { compactRedacted, redactPayload, redactText } from '../chat-events/redaction.js';
+import { redactText } from '../chat-events/redaction.js';
 import { waitEndedEvent } from '../chat-events/run-waits.js';
 import {
   cancelledEvent,
@@ -19,19 +20,8 @@ import {
 export { extractFinalAgentResponse, runUsage, runCost, reportedEstimate };
 export { formatProviderFallbackMessage } from '../chat-events/run-events.js';
 
-function eventTimestamp(event = {}) {
-  return event.ts ?? event.timestamp ?? event.time ?? event.createdAt ?? Date.now();
-}
-
-function copyDefined(target, source, keys) {
-  for (let key of keys) {
-    if (source[key] !== undefined) target[key] = source[key];
-  }
-}
-
 const TERMINAL_TYPES = new Set(['done', 'error', 'cancelled', 'lost']);
 const TASK_EVENT_CACHE_LIMIT = 200;
-const ROUTE_EVENT_TYPES = new Set(['route_refused', 'route_violation']);
 
 export function isTerminalTaskNotificationType(type) {
   return TERMINAL_TYPES.has(type);
@@ -43,6 +33,25 @@ function terminalStatusForType(type) {
   if (type === 'cancelled') return 'cancelled';
   if (type === 'lost') return 'lost';
   return null;
+}
+
+/** @param {object} proxy @param {string} taskId */
+async function settledResult(proxy, taskId) {
+  let structured = portalCycleEnabled();
+  let report = await fetchTaskResult(proxy, taskId, { structured });
+  if (structured) {
+    let record = report.structuredContent;
+    if (record?.schema !== 'portal-session/v1' || record.taskId !== taskId
+      || !['done', 'error'].includes(record.status) || !record.result) {
+      throw new Error('No verified settlement for this task.');
+    }
+    let parsedResult = { ...record.result, status: record.status, mode: record.mode };
+    let text = parsedResult.response || redactText(record.error || parsedResult.errors?.join('\n') || '');
+    return { text, parsedResult, structured };
+  }
+  let text = report.content?.[0]?.text ?? '';
+  let payload = report.content?.find(item => item.text?.startsWith('__RESULT_JSON__:'))?.text;
+  return { text, parsedResult: payload ? JSON.parse(payload.substring(16)) : null, structured };
 }
 
 /** Routes task notifications from child servers to WebSocket subscribers. */
@@ -102,6 +111,9 @@ export class TaskRouter {
 
     let sg = this._getStateGraph();
     let meta = data?.meta;
+    let chatWsServer = this.mcpProxy.chatWsServer;
+    let chatId = chatWsServer?.taskChatMap.get(taskId) ?? meta?.chatId ?? findChatForTask(this, taskId);
+    if (chatId && sg.sessionSettled?.(chatId, taskId)) return;
     // Agent Pool numbers a task's events: one seen before (a replay of cached notifications, a reconnect) is
     // neither cached nor written to the chat again.
     let replayed = type === 'event' && Number.isFinite(data?.seq)
@@ -110,69 +122,7 @@ export class TaskRouter {
     // Cache ALL events in StateGraph for delta sync and recovery
     if (type === 'event' && data && !replayed) {
       try {
-        // Compact event summary for a bounded task event tail.
-        let summary = {
-          type: data.type ?? 'unknown',
-          ts: eventTimestamp(data),
-        };
-        copyDefined(summary, data, [
-          'id',
-          'tool_id',
-          'tool_use_id',
-          'call_id',
-          'durationMs',
-          'elapsedMs',
-          'duration_ms',
-          'elapsed_ms',
-          'startedAt',
-          'completedAt',
-        ]);
-        if (data.toolCall?.id && summary.id === undefined) summary.id = data.toolCall.id;
-        if (data.tool_call?.id && summary.id === undefined) summary.id = data.tool_call.id;
-        if (data.part?.id && summary.id === undefined) summary.id = data.part.id;
-        if (Number.isFinite(data.seq)) summary.seq = data.seq;
-        if (data.role) summary.role = data.role;
-        let name = data.name
-          ?? data.tool_name
-          ?? data.toolCall?.name
-          ?? data.tool_call?.name
-          ?? data.function?.name
-          ?? data.part?.name
-          ?? data.part?.tool;
-        if (name) summary.name = name;
-        if (data.content && typeof data.content === 'string') {
-          summary.content = compactRedacted(data.content);
-        }
-        let args = data.arguments
-          ?? data.parameters
-          ?? data.input
-          ?? data.toolCall?.arguments
-          ?? data.tool_call?.arguments
-          ?? data.part?.parameters
-          ?? data.part?.state?.input;
-        if (args) summary.arguments = redactPayload(args);
-        if (data.output) summary.output = compactRedacted(data.output);
-        if (data.status) summary.status = data.status;
-        if (ROUTE_EVENT_TYPES.has(data.type)) {
-          copyDefined(summary, data, [
-            'reason',
-            'requested',
-            'actual',
-            'stopped',
-            'failed',
-            'attempt',
-          ]);
-          if (data.message) summary.message = compactRedacted(data.message);
-        }
-        if (data.type === 'provider_fallback') {
-          if (data.from) summary.from = data.from;
-          if (data.to) summary.to = data.to;
-          if (data.reason) summary.reason = data.reason;
-          if (data.resourceGroup) summary.resourceGroup = data.resourceGroup;
-          if (data.attempt) summary.attempt = data.attempt;
-          if (data.total) summary.total = data.total;
-        }
-
+        let summary = taskEventSummary(data);
         let task = sg.get(`tasks/${taskId}`);
         let events = Array.isArray(task?.events) ? task.events : [];
         let eventCount = Number.isFinite(task?.eventCount) ? task.eventCount + 1 : events.length + 1;
@@ -201,16 +151,18 @@ export class TaskRouter {
       if (isTerminalTaskNotificationType(type)) {
         taskUpdate.status = terminalStatusForType(type);
         taskUpdate.completedAt = taskUpdate.completedAt || Date.now();
-        scheduleTaskRecordPurge(sg, taskId, TASK_RECORD_TTL_MS);
       }
       let ops = [{ op: 'merge', path: `tasks/${taskId}`, value: taskUpdate }];
-      try { sg.commit(ops, `agent-pool:${type}`); } catch (err) {
+      try {
+        sg.commit(ops, `agent-pool:${type}`);
+        if (isTerminalTaskNotificationType(type)) {
+          scheduleTaskRecordPurge(sg, taskId, taskUpdate.completedAt);
+        }
+      } catch (err) {
         console.error(`[TaskNotify] StateGraph commit failed for ${taskId}:`, err.message);
       }
     }
 
-    let chatWsServer = this.mcpProxy.chatWsServer;
-    let chatId = chatWsServer?.taskChatMap.get(taskId) ?? data?.meta?.chatId ?? findChatForTask(this, taskId);
     if (sessionReport && chatId) sg.updateChatSession(chatId, sessionId);
 
     // ── Phase 1: Atomically update chat.messages[] on server ──
@@ -221,12 +173,17 @@ export class TaskRouter {
 
     let clients = chatWsServer ? chatWsServer.chatSubscriptions.get(taskId) : null;
 
-    if (!clients || clients.size === 0) {
-      if (!this.pendingNotifications.has(taskId)) {
-        this.pendingNotifications.set(taskId, []);
-        scheduleUnrefTimer(() => this.pendingNotifications.delete(taskId), 5000);
+    // A reader can join while a final result is being fetched. Deliver to the
+    // readers present at settlement, even if the socket was absent at dispatch.
+    let liveTerminal = chatWsServer && chatId && portalCycleEnabled() && isTerminalTaskNotificationType(type);
+    if (!liveTerminal && !clients?.size && !chatWsServer?.runReaders?.get(chatId)?.size) {
+      if (!replayed && (!chatId || !portalCycleEnabled())) {
+        if (!this.pendingNotifications.has(taskId)) {
+          this.pendingNotifications.set(taskId, []);
+          scheduleUnrefTimer(() => this.pendingNotifications.delete(taskId), 5000);
+        }
+        this.pendingNotifications.get(taskId).push(notification);
       }
-      this.pendingNotifications.get(taskId).push(notification);
 
       if (isTerminalTaskNotificationType(type)) {
         if (chatId) {
@@ -236,15 +193,11 @@ export class TaskRouter {
             this._finalizeCancelledTask(chatId, taskId, chatWsServer);
             return;
           }
-          fetchTaskResult(this.mcpProxy, taskId).then(result => {
-            let text = result.content?.[0]?.text ?? '';
-            let jsonStr = result.content?.find(c => c.text?.startsWith('__RESULT_JSON__:'))?.text;
-            let parsedResult = jsonStr ? JSON.parse(jsonStr.substring(16)) : null;
-            this._persistFinalTaskResult(chatId, taskId, text, data?.meta?.startedAt, parsedResult);
-            this._getStateGraph().updateChatTask(chatId, null, { expectedTaskId: taskId });
+          settledResult(this.mcpProxy, taskId).then(({ text, parsedResult, structured }) => {
+            this._persistFinalTaskResult(chatId, taskId, text, data?.meta?.startedAt, parsedResult, structured);
           }).catch(err => {
             console.error(`[TaskRouter] Failed to fetch final task result:`, err.message);
-            this._getStateGraph().updateChatTask(chatId, null, { expectedTaskId: taskId });
+            if (!portalCycleEnabled()) sg.updateChatTask(chatId, null, { expectedTaskId: taskId });
           });
         }
       }
@@ -263,21 +216,17 @@ export class TaskRouter {
       this._endStreamState(chatId, taskId);
 
       let method = type === 'done' ? 'chat.done' : 'chat.error';
-      fetchTaskResult(this.mcpProxy, taskId).then(result => {
-        let text = result.content?.[0]?.text ?? '';
-        let jsonStr = result.content?.find(c => c.text?.startsWith('__RESULT_JSON__:'))?.text;
-        let parsedResult = jsonStr ? JSON.parse(jsonStr.substring(16)) : null;
-
+      settledResult(this.mcpProxy, taskId).then(({ text, parsedResult, structured }) => {
         if (chatId) {
-          this._persistFinalTaskResult(chatId, taskId, text, data?.meta?.startedAt, parsedResult);
-          this._getStateGraph().updateChatTask(chatId, null, { expectedTaskId: taskId });
+          if (sg.sessionSettled?.(chatId, taskId)) return;
+          this._persistFinalTaskResult(chatId, taskId, text, data?.meta?.startedAt, parsedResult, structured);
         }
         if (chatWsServer) {
           chatWsServer.broadcastTaskEvent(taskId, method, { taskId, chatId });
         }
       }).catch(err => {
         console.error(`[TaskRouter] Failed to fetch final task result:`, err.message);
-        if (chatId) this._getStateGraph().updateChatTask(chatId, null, { expectedTaskId: taskId });
+        if (chatId && !portalCycleEnabled()) sg.updateChatTask(chatId, null, { expectedTaskId: taskId });
         if (chatWsServer) {
           chatWsServer.broadcastTaskEvent(taskId, 'chat.error', {
             taskId,
@@ -317,6 +266,7 @@ export class TaskRouter {
   }
 
   _finalizeCancelledTask(chatId, taskId, chatWsServer = this.mcpProxy.chatWsServer) {
+    if (chatId && this._getStateGraph().sessionSettled?.(chatId, taskId)) return;
     if (chatWsServer) {
       chatWsServer.broadcastTaskEvent(taskId, 'chat.error', {
         taskId,
@@ -354,9 +304,11 @@ export class TaskRouter {
    * @param {string} text
    * @param {number} startedAt
    * @param {object} parsedResult
+   * @param {boolean} [structured]
    */
-  _persistFinalTaskResult(chatId, taskId, text, startedAt, parsedResult) {
+  _persistFinalTaskResult(chatId, taskId, text, startedAt, parsedResult, structured = false) {
     let sg = this._getStateGraph();
+    if (sg.sessionSettled?.(chatId, taskId)) return;
     let chat = sg.getChat(chatId);
     if (!chat) return;
 
@@ -372,7 +324,7 @@ export class TaskRouter {
 
     let meta = {};
     if (text) {
-      let body = extractFinalAgentResponse(text);
+      let body = structured ? text : extractFinalAgentResponse(text);
       let lastAgentIndex = msgs.findLastIndex(m => m.role === 'agent' && m.taskId === taskId);
       let lastAgent = lastAgentIndex >= 0 ? msgs[lastAgentIndex] : [...msgs].reverse().find(m => m.role === 'agent');
       if (lastAgent?.taskId === taskId && body) {
@@ -390,6 +342,15 @@ export class TaskRouter {
         lastAgent.streaming = false;
       }
 
+    }
+    if (structured) {
+      if (parsedResult.mode) meta.mode = parsedResult.mode;
+      if (Number.isInteger(parsedResult.exitCode)) meta.exitCode = parsedResult.exitCode;
+      if (Array.isArray(parsedResult.toolCalls)) meta.tools = parsedResult.toolCalls.length;
+      if (parsedResult.errors?.length) meta.errors = parsedResult.errors.join('\n');
+      let estimate = runCost(parsedResult.stats);
+      if (estimate !== null) meta.cost = estimate;
+    } else if (text) {
       let modeMatch = text.match(/- Mode:\s*(.+)/i);
       if (modeMatch) meta.mode = modeMatch[1].trim();
       let footerText = parsedResult ? '' : text;
@@ -411,7 +372,7 @@ export class TaskRouter {
 
     let sessionId = validSessionId(parsedResult?.sessionId);
     if (sessionId) {
-      meta.sessionId = sessionId;
+      if (!portalCycleEnabled()) meta.sessionId = sessionId;
       sg.updateChatSession(chatId, sessionId);
     }
 
@@ -489,15 +450,13 @@ export class TaskRouter {
     // Finalize all streaming flags
     msgs = msgs.map(m => m.streaming ? { ...m, streaming: false } : m);
 
-    sg.replaceChatMessages(chatId, msgs);
+    let lastTaskStatus = stopped || parsedResult?.status === 'error' || (meta.exitCode !== undefined && meta.exitCode !== 0) ? 'error' : 'done';
+    sg.replaceChatMessages(chatId, msgs, {
+      kind: 'turn/end', taskId, status: lastTaskStatus, requestId: 'terminal:' + taskId,
+    });
     persistProjectTransactions(this, chat, taskId, text, parsedResult);
     sg.updateChatTask(chatId, null, { expectedTaskId: taskId });
-    
 
-    let lastTaskStatus = 'done';
-    if (stopped || (meta.exitCode !== undefined && meta.exitCode !== 0)) {
-      lastTaskStatus = 'error';
-    }
     sg.updateChat(chatId, { lastTaskStatus });
     updateDelegationLink(this, chat, lastTaskStatus);
 

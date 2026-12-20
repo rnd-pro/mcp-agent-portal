@@ -10,6 +10,7 @@ import { StateGraph } from '../../src/node/state-graph.js';
 import { createWorkflowBoardService } from '../../src/node/workflow-board-service.js';
 import { humanPrincipal } from '../../src/node/server/principal.js';
 import { workingContentRevision } from '../../src/node/project-graph/technical-context.js';
+import { scopeRevision } from '../../src/node/owner-controls/independent-audit.js';
 
 // The audit verdict of a finished audit run decides the card's audit check. The newest explicit verdict for the
 // current revision wins over an earlier signature, and a report that carries both PASS and FAIL is no verdict.
@@ -65,7 +66,7 @@ describe('the newest explicit audit verdict decides the audit check', () => {
 
   // A card in quality-audit with an isolated worktree and a finished audit run by the reviewer agent, whose final
   // answer is `runFinalText`.
-  function plantAuditedCard(id, runFinalText) {
+  async function plantAuditedCard(id, runFinalText) {
     service.createOrUpdateCard({
       id,
       title: `Card ${id}`,
@@ -112,6 +113,10 @@ describe('the newest explicit audit verdict decides the audit check', () => {
           updatedAt: 950,
           completedAt: 950,
           leaseOwner: 'code-reviewer',
+          auditRevision: {
+            artifactRevision: await workingContentRevision(wtPath, headOf(wtPath)),
+            scopeRevision: scopeRevision(card),
+          },
         },
       },
     ], 'test:plant-audited');
@@ -119,15 +124,15 @@ describe('the newest explicit audit verdict decides the audit check', () => {
   }
 
   // The board's PASS of an earlier revision, signed by the reviewer before the audit run finished.
-  function plantEarlierPass(id, artifactRevision) {
+  function plantEarlierPass(id, artifactRevision, at = 800) {
     sg.commit([{
       op: 'set',
       path: `workflowChecks/${id}`,
       value: {
         schema: 'workflow-checks/v1',
         cardId: id,
-        checks: { audit: { status: 'passed', signedBy: 'code-reviewer', artifactRevision, at: 800 } },
-        updatedAt: 800,
+        checks: { audit: { status: 'passed', signedBy: 'code-reviewer', artifactRevision, at } },
+        updatedAt: at,
         updatedBy: 'test',
       },
     }], 'test:plant-earlier-pass');
@@ -160,7 +165,9 @@ describe('the newest explicit audit verdict decides the audit check', () => {
   });
 
   it('a later explicit FAIL on a new revision wins over an earlier independent PASS', async () => {
-    plantAuditedCard('later-fail', 'The criterion is not met.\n\nCOMPLETION_PROOF: FAIL the criterion is not met');
+    await plantAuditedCard(
+      'later-fail', 'The criterion is not met.\n\nCOMPLETION_PROOF: FAIL the criterion is not met',
+    );
     plantEarlierPass('later-fail', 'earlier-revision');
 
     await drive();
@@ -172,7 +179,7 @@ describe('the newest explicit audit verdict decides the audit check', () => {
   });
 
   it('a report that quotes both proof markers is not a PASS', async () => {
-    plantAuditedCard(
+    await plantAuditedCard(
       'both-markers',
       'The skill says COMPLETION_PROOF: PASS when every criterion is met.\nMy verdict: COMPLETION_PROOF: FAIL one criterion is open',
     );
@@ -185,7 +192,7 @@ describe('the newest explicit audit verdict decides the audit check', () => {
   });
 
   it('reads an audit report that quotes a blocked marker and ends with completed as its PASS', async () => {
-    plantAuditedCard(
+    await plantAuditedCard(
       'audit-shape',
       'Finding: the report quotes `WORKFLOW_RESULT: blocked` as an example of a bad report.\n\nCOMPLETION_PROOF: PASS\n\nWORKFLOW_RESULT: completed',
     );
@@ -196,7 +203,7 @@ describe('the newest explicit audit verdict decides the audit check', () => {
   });
 
   it('a newer explicit PASS of the reviewer records the signature on the current revision', async () => {
-    let wtPath = plantAuditedCard('new-pass', 'Every criterion is met.\n\nCOMPLETION_PROOF: PASS');
+    let wtPath = await plantAuditedCard('new-pass', 'Every criterion is met.\n\nCOMPLETION_PROOF: PASS');
     plantEarlierPass('new-pass', 'earlier-revision');
 
     await drive();
@@ -204,5 +211,27 @@ describe('the newest explicit audit verdict decides the audit check', () => {
     assert.equal(auditOf('new-pass').status, 'passed');
     assert.equal(auditOf('new-pass').artifactRevision, await workingContentRevision(wtPath, headOf(wtPath)));
     assert.notEqual(auditOf('new-pass').artifactRevision, 'earlier-revision');
+  });
+
+  it('keeps a subsequent independent signature without rebinding a stale audit run', async () => {
+    let repo = await plantAuditedCard('later-signature', 'COMPLETION_PROOF: PASS');
+    fs.writeFileSync(path.join(repo, 'changed.txt'), 'new content');
+    let revision = await workingContentRevision(repo, headOf(repo));
+    plantEarlierPass('later-signature', revision, 1000);
+    await drive();
+    assert.equal(auditOf('later-signature').artifactRevision, revision);
+    assert.equal(auditOf('later-signature').at, 1000);
+    assert.equal(service.getCard('later-signature').metadata?.resultAudit, undefined);
+  });
+
+  it('does not accept PASS from a read-only run that changed its checkout', async () => {
+    await plantAuditedCard('changed-readonly', 'COMPLETION_PROOF: PASS');
+    let run = sg.get('workflowRuns/run-changed-readonly');
+    sg.commit([{ op: 'set', path: 'workflowRuns/run-changed-readonly', value: {
+      ...run, readOnlyCheck: { before: 'before', after: 'after', changed: true },
+    } }], 'test:changed-readonly');
+    await drive();
+    assert.equal(auditOf('changed-readonly'), undefined);
+    assert.equal(service.getCard('changed-readonly').metadata?.commitDecisionPending, undefined);
   });
 });

@@ -280,7 +280,9 @@ export class CodeNavigator {
   }
 
   skeleton(projectId) {
-    return skeletonMatchesProject(state.skeleton, projectId) ? state.skeleton : null;
+    return state.skeletonProjectId === projectId && skeletonMatchesProject(state.skeleton, projectId)
+      ? state.skeleton
+      : null;
   }
 
   show(content) {

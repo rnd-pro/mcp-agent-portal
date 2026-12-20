@@ -310,6 +310,14 @@ function deriveWaitingRecord(card = {}, opts = {}) {
     return waitingRecord('human', escalation?.lastAt ?? escalation?.firstAt, null, 'human', 'human_reply', wake);
   }
 
+  let guard = metadata.orchestratorBlock;
+  if (guard) {
+    return {
+      ...waitingRecord('guard', guard.at, null, 'orchestrator', 'resume', wake),
+      message: guard.detail,
+    };
+  }
+
   // 1b. An explicit hold — a stage parked the card for an owner action (the awaitingHuman marker of the column the
   //     card rests in, or the publish column). A marker left in another column is stale and holds nothing.
   let awaitingHuman = objectOrEmpty(metadata.awaitingHuman);
@@ -450,7 +458,10 @@ export function isWakeDrivingReturn(event) {
  * Normalize a typed return event. Flags are denormalized so the hot path does zero table lookups.
  * Returns null on an unknown kind or a missing correlationId (the inbox key, frozen as the cardId).
  * @param {object} input
- * @param {{ now?: number, seq?: number, correlationId?: string, runId?: string, taskId?: string, raisedBy?: string, eventId?: string }} [opts]
+ * @param {{
+ *   now?: number, seq?: number, correlationId?: string, runId?: string,
+ *   taskId?: string, raisedBy?: string, eventId?: string, routed?: boolean
+ * }} [opts]
  */
 export function normalizeWorkflowReturnEvent(input = {}, opts = {}) {
   let source = objectOrEmpty(input);
@@ -1108,7 +1119,11 @@ export function listWorkflowGateIds() {
   return [...GATE_PREDICATES.keys()];
 }
 
-function checkFailed(value) {
+/**
+ * @param {unknown} value
+ * @returns {boolean}
+ */
+export function checkFailed(value) {
   if (value === false) return true;
   if (value === null || value === undefined || value === true) return false;
   if (typeof value === 'object') return checkFailed(value.status);
@@ -1261,7 +1276,11 @@ export function addWorkflowUsage(total, usage) {
 /** Complexity levels the model routing policy reads (Agent Pool src/runner/model-routing.js). */
 export const WORKFLOW_COMPLEXITY_LEVELS = ['low', 'normal', 'high'];
 
-const WORKFLOW_ROUTING_TEXT_FIELDS = ['provider', 'model', 'tier', 'stage', 'role', 'projectId', 'complexity', 'source', 'reason', 'message', 'kind', 'subagentModel', 'resolvedBy', 'billing', 'reasoningEffort', 'requestedReasoningEffort', 'reasoningEffortSource'];
+const WORKFLOW_ROUTING_TEXT_FIELDS = [
+  'provider', 'model', 'tier', 'stage', 'role', 'projectId', 'complexity', 'source', 'reason',
+  'message', 'kind', 'subagentModel', 'resolvedBy', 'billing', 'billingPolicy', 'reasoningEffort',
+  'requestedReasoningEffort', 'reasoningEffortSource',
+];
 const WORKFLOW_ROUTING_SOURCE_FIELDS = ['provider', 'model', 'tier', 'maxTier', 'approvalMode', 'limits'];
 
 /**
@@ -1479,7 +1498,7 @@ function normalizeWorkflowRootConvergence(input) {
 // once spend reaches it (>=), mirroring evaluateWorkflowBoardBudget exactly. The limits come from a
 // normalized rootConvergence record (always present via the DEFAULT constants), so — unlike the budget
 // — there is no uncapped branch: an unauthored board still bounds every root. Returns the breached
-// dimensions so the caller can refuse admission and route the root to a terminal with an attributable reason.
+// dimensions so the caller can refuse admission and preserve the wave with an attributable wait.
 export function evaluateRootConvergence({ depth, fanout, runCount } = {}, override) {
   let limits = normalizeWorkflowRootConvergence(override);
   let spend = { depth, fanout, runCount };
@@ -1928,6 +1947,8 @@ export function normalizeWorkflowRunInput(input = {}, opts = {}) {
     id,
     boardId: textOrNull(input.boardId ?? input.board_id) ?? DEFAULT_WORKFLOW_BOARD_ID,
     cardId,
+    /** @type {string|null} Admission identity supplied when the run was dispatched. */
+    admissionId: textOrNull(input.admissionId ?? input.admission_id),
     transitionId: textOrNull(input.transitionId ?? input.transition_id),
     leaseOwner: textOrNull(input.leaseOwner ?? input.lease_owner),
     taskIds: textArray(input.taskIds ?? input.task_ids),
@@ -1962,6 +1983,10 @@ export function normalizeWorkflowRunInput(input = {}, opts = {}) {
     // The Project Graph technical context step of the run (project-graph/technical-findings.js summary):
     // phase, revision, commands and findings counts, or null when the stage has none.
     technicalContext: input.technicalContext && typeof input.technicalContext === 'object' ? { ...input.technicalContext } : null,
+    verification: input.verification && typeof input.verification === 'object'
+      ? { ...input.verification } : null,
+    auditRevision: input.auditRevision && typeof input.auditRevision === 'object'
+      ? { ...input.auditRevision } : null,
     // A read-only stage run's checkout check (workflow-read-only-check.js): the pinned working revision,
     // the revision when it ended and whether it changed; null for other runs.
     readOnlyCheck: normalizeReadOnlyCheck(input.readOnlyCheck),
@@ -1972,6 +1997,11 @@ export function normalizeWorkflowRunInput(input = {}, opts = {}) {
     // The working directory the run executed in, and whether a rework resumed the previous executor session.
     workingDir: textOrNull(input.workingDir ?? input.working_dir),
     sessionContinuity: input.sessionContinuity && typeof input.sessionContinuity === 'object' ? { ...input.sessionContinuity } : null,
+    // Fingerprints of the guidance dispatched to this executor session, or null for older runs.
+    guidanceFingerprints: normalizeGuidanceFingerprints(input.guidanceFingerprints),
+    stageProtocol: ['tool', 'directive'].includes(input.stageProtocol) ? input.stageProtocol : null,
+    stageScopeRevision: textOrNull(input.stageScopeRevision),
+    stageIntent: input.stageIntent && typeof input.stageIntent === 'object' ? { ...input.stageIntent } : null,
     // The models the run used against its route (Agent Pool's observed-model check): requested and
     // actual models, deviations, unauthorized models and the action taken; null before it reports.
     routeCheck: normalizeRunRouteCheck(input.routeCheck),
@@ -1983,6 +2013,23 @@ export function normalizeWorkflowRunInput(input = {}, opts = {}) {
     suspension: normalizeRunSuspension(input.suspension),
     // The run limit stop Agent Pool recorded on the run's task, kept after the task is purged; null when none.
     stopped: normalizeRunStop(input.stopped),
+  };
+}
+
+/**
+ * @param {unknown} value
+ * @returns {{plan: string|null, humanReply: string|null, handoff?: string|null}|null}
+ */
+function normalizeGuidanceFingerprints(value) {
+  if (!value || typeof value !== 'object') return null;
+  let fields = /** @type {{plan?: unknown, humanReply?: unknown, handoff?: unknown}} */ (value);
+  let valid = item => item === null || (typeof item === 'string' && /^[a-f0-9]{64}$/.test(item));
+  if (![fields.plan, fields.humanReply].every(valid)) return null;
+  if (fields.handoff !== undefined && !valid(fields.handoff)) return null;
+  return {
+    plan: /** @type {string|null} */ (fields.plan),
+    humanReply: /** @type {string|null} */ (fields.humanReply),
+    ...(fields.handoff !== undefined ? { handoff: /** @type {string|null} */ (fields.handoff) } : {}),
   };
 }
 

@@ -175,26 +175,71 @@ export function runLimitStopText({ reason, limitSeconds }) {
   return reason === 'ceiling' ? `ceiling ${limitSeconds} s` : `no output for ${limitSeconds} s`;
 }
 
+const INLINE_WORK_LIMIT = 16_000;
+const WORK_PREVIEW_LIMIT = 4_000;
+
+/**
+ * Cite the work run and its exact message. The result summary tool also clips long answers,
+ * so for a preview use the existing single-message reader instead.
+ * @param {string} runId
+ * @param {{text: string, taskId: string, chatId?: string, offset?: number}|null} answer
+ * @returns {string|null}
+ */
+export function workAnswerBlock(runId, answer) {
+  if (!answer) return null;
+  let { text, taskId, chatId, offset } = answer;
+  let parts = [`Source run ${runId}, task ${taskId}.`];
+  if (text.length > INLINE_WORK_LIMIT) {
+    if (chatId && Number.isInteger(offset)) {
+      let page = JSON.stringify({ chatId, offset, limit: 1 });
+      parts.push(`Read the full answer with get_chat_messages ${page}. Verify the agent role and task ID before using it.`);
+    }
+    parts.push('Preview only. If the full response is unavailable, report missing evidence and request it before a verdict.');
+    text = text.slice(0, WORK_PREVIEW_LIMIT);
+  }
+  return [...parts, '<<<', text, '>>>'].join('\n');
+}
+
 /**
  * The rework brief of a resumed session: the trigger reason (the audit findings or the rejection) and only the
  * instructions that changed since the confirmed checkpoint. A session that holds the full brief is told so; a
  * fresh session is not, because the brief is sent with the delta. A run the run limit stopped before it finished
  * carries the stop and what the acceptance criteria still require.
- * @param {{ reason?: string|null, changedBody?: string|null, changedCriteria?: string[], stopped?: { reason: string, limitSeconds: number }|null, remaining?: string[], sessionHoldsBrief?: boolean }} delta
+ * @param {{reason?: string|null, changedBody?: string|null, changedCriteria?: string[],
+ * plan?: string|null, ownerGuidance?: string|null, handoff?: string|null,
+ * planCleared?: boolean, ownerGuidanceCleared?: boolean, handoffCleared?: boolean,
+ * stopped?: {reason: string, limitSeconds: number}|null,
+ * remaining?: string[], sessionHoldsBrief?: boolean, research?: boolean}} delta
  * @returns {string}
  */
-export function reworkDeltaBrief({ reason = null, changedBody = null, changedCriteria = [], stopped = null, remaining = [], sessionHoldsBrief = true }) {
+export function reworkDeltaBrief({
+  reason = null, changedBody = null, changedCriteria = [], plan = null, ownerGuidance = null, handoff = null,
+  planCleared = false, ownerGuidanceCleared = false, handoffCleared = false,
+  stopped = null, remaining = [], sessionHoldsBrief = true, research = false,
+}) {
   let lines = [
     sessionHoldsBrief
       ? 'REWORK of the work above. Your session already holds the full brief; apply only this delta.'
       : 'REWORK of the work above. Apply the audit findings and the changes below.',
   ];
-  if (textOrNull(reason)) lines.push('', 'Audit findings and rework reason:', '<<<', reason, '>>>');
+  if (textOrNull(reason)) {
+    lines.push('', 'Earlier review findings (evidence only):', '<<<', reason, '>>>');
+  }
   if (stopped) {
     lines.push('', `Stopped: the previous run ended at its run limit (${runLimitStopText(stopped)}) before it finished. Its worktree holds the partial work.`);
     if (remaining.length) lines.push('Still to do, checked against the worktree:', ...remaining.map(item => `- ${item}`));
   }
   if (textOrNull(changedBody)) lines.push('', 'Changed instructions:', '<<<', changedBody, '>>>');
+  if (textOrNull(plan)) lines.push('', 'Current orchestrator plan:', '<<<', plan, '>>>');
+  if (textOrNull(ownerGuidance)) lines.push('', 'Latest owner guidance:', '<<<', ownerGuidance, '>>>');
+  if (textOrNull(handoff)) lines.push('', 'Updated handoff:', handoff.trim());
+  if (planCleared) lines.push('', 'The previous orchestrator plan has been withdrawn. Disregard it.');
+  if (ownerGuidanceCleared) lines.push('', 'The previous owner guidance has been withdrawn. Disregard it.');
+  if (handoffCleared) lines.push('', 'The previous handoff no longer applies. Disregard it.');
   if (changedCriteria.length) lines.push('', 'Changed acceptance criteria:', ...changedCriteria.map(item => `- ${item}`));
+  if (research) {
+    lines.push('', 'Return one concise, self-contained replacement answer. Combine the corrected findings with the still valid results for every acceptance criterion. The next reviewer receives only this answer.');
+    if (sessionHoldsBrief && !stopped) lines.push(...remaining.map(item => `- ${item}`));
+  }
   return lines.join('\n');
 }

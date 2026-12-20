@@ -1,0 +1,248 @@
+// Runtime Control owns approval. The copied helper owns replacement and offline recovery.
+import { execFile, spawn } from 'node:child_process';
+import fsSync from 'node:fs';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+
+import { readProcessIdentity } from '../../../packages/agent-pool-mcp/src/operations/process-identity.js';
+import { tryFileLock } from '../ops/file-lock.js';
+import { resumeIntake } from '../plugins/tracker-queue/index.js';
+import { admissionHold, clearAdmissionHold } from './admission-hold.js';
+import { currentBuildIdentity } from './build-identity.js';
+import { verifyDesktopCandidate } from './desktop-candidate.js';
+import { handoverFile, readHandover, treeDigest, writeDurable } from './desktop-recovery.js';
+import { continuityDir, readGeneration } from './generation.js';
+
+/** @type {Map<string, DesktopHandoverPlan>} */
+const previews = new Map();
+const exec = promisify(execFile);
+const RECOVERY = fileURLToPath(new URL('./desktop-recovery.js', import.meta.url));
+const TERMINAL = new Set(['committed', 'rolled_back', 'cancelled']);
+
+/**
+ * @typedef {object} DesktopHandoverPlan
+ * @property {import('./desktop-candidate.js').DesktopCandidate} candidate
+ * @property {string} digest
+ * @property {string} commit
+ * @property {string} version
+ * @property {number} generation
+ * @property {string} previousCommit
+ * @property {string} bundle
+ */
+
+function desktopOwner(stateDir) {
+  let bundle = process.env.PORTAL_DESKTOP_BUNDLE;
+  let pid = Number(process.env.PORTAL_DESKTOP_PID);
+  let generation = readGeneration(stateDir);
+  let identity = currentBuildIdentity();
+  if (process.platform !== 'darwin' || process.env.PORTAL_DESKTOP_MANAGED !== '1'
+    || !bundle || !path.isAbsolute(bundle) || !bundle.endsWith('.app')
+    || !identity.releaseDir.startsWith(bundle + path.sep) || !process.execPath.startsWith(bundle + path.sep)
+    || generation?.process?.pid !== process.pid || generation.commit !== identity.commit) {
+    throw new Error('A managed macOS desktop runtime is required.');
+  }
+  let desktopProcess = readProcessIdentity(pid);
+  if (!desktopProcess || !Number.isSafeInteger(generation.generation)) {
+    throw new Error('The desktop supervisor identity is unavailable.');
+  }
+  let release = JSON.parse(fsSync.readFileSync(path.join(identity.releaseDir, 'release.json'), 'utf8'));
+  if (release.commit !== identity.commit ||
+    !fsSync.existsSync(path.join(identity.releaseDir, 'index.js')) ||
+    !fsSync.existsSync(path.join(bundle, 'Contents', 'Resources', 'runtime', 'node', 'bin', 'node'))) {
+    throw new Error('The previous desktop has no recoverable runtime.');
+  }
+  let ledger = process.env.AGENT_POOL_LEDGER_DIR;
+  if (ledger && !path.resolve(ledger).startsWith(path.resolve(stateDir) + path.sep)) {
+    throw new Error('The external agent ledger cannot be included in the snapshot.');
+  }
+  let relative = path.relative(bundle, stateDir);
+  if (!relative.startsWith('..') && !path.isAbsolute(relative)) throw new Error('State is inside the app.');
+  if (fsSync.realpathSync(stateDir) !== path.resolve(stateDir) || fsSync.realpathSync(bundle) !== bundle) {
+    throw new Error('Desktop state and bundle must use their canonical paths.');
+  }
+  fsSync.accessSync(path.dirname(bundle), fsSync.constants.W_OK);
+  return { bundle, desktopProcess, generation };
+}
+
+/**
+ * Preview a verified candidate for this desktop and generation.
+ * @param {{stateDir: string, digest: string}} options
+ * @returns {Promise<DesktopHandoverPlan>}
+ */
+export async function planDesktopHandover({ stateDir, digest }) {
+  let candidate = await verifyDesktopCandidate({ stateDir, digest });
+  let owner = desktopOwner(stateDir);
+  let active = readHandover(stateDir);
+  if (active && !TERMINAL.has(active.phase)) throw new Error('A desktop handover is already in progress.');
+  let plan = {
+    candidate,
+    digest,
+    commit: candidate.commit,
+    version: candidate.version,
+    generation: owner.generation.generation,
+    previousCommit: owner.generation.commit,
+    bundle: owner.bundle,
+  };
+  previews.set(stateDir, plan);
+  return plan;
+}
+
+/**
+ * Recheck the approved preview, drain, and start the detached recovery helper.
+ * The activation owner supplies its runtime dependencies and a deduplicated command ID.
+ * @param {{stateDir: string, digest: string, commit: string, version: string, commandId: string}} input
+ * @param {object} runtime
+ * @param {ReturnType<typeof import('./drain.js').createRuntimeDrain>} runtime.drain
+ * @param {{flush: () => void}} runtime.stateGraph
+ * @param {string} runtime.projectRoot
+ * @param {() => number|null} runtime.getPort
+ * @returns {Promise<import('./desktop-recovery.js').DesktopHandover>}
+ */
+export async function startDesktopHandover(input, runtime) {
+  let { stateDir, digest, commit, version, commandId } = input;
+  let { drain, stateGraph, projectRoot, getPort } = runtime;
+  let port = getPort();
+  if (!/^[a-f0-9-]{36}$/.test(commandId ?? '') || !drain?.drain || !stateGraph?.flush
+    || !Number.isInteger(port) || port <= 0 || port > 65535 || !path.isAbsolute(projectRoot ?? '')) {
+    throw new Error('Desktop activation is unavailable.');
+  }
+  let previous = readHandover(stateDir);
+  if (previous?.id === commandId) {
+    if (previous.digest !== digest || previous.commit !== commit || previous.version !== version) {
+      throw new Error('Command ID was used for a different release.');
+    }
+    return previous;
+  }
+  let plan = previews.get(stateDir);
+  let candidate = await verifyDesktopCandidate({ stateDir, digest });
+  let owner = desktopOwner(stateDir);
+  if (!plan || plan.digest !== digest || plan.commit !== commit || plan.version !== version
+    || candidate.commit !== commit || candidate.version !== version
+    || plan.generation !== owner.generation.generation || plan.previousCommit !== owner.generation.commit
+    || plan.bundle !== owner.bundle) {
+    throw new Error('The desktop preview is stale.');
+  }
+  let lockFile = path.join(continuityDir(stateDir), 'desktop-command.lock');
+  let unlock = tryFileLock(lockFile, { staleMs: 24 * 60 * 60_000 });
+  if (!unlock) throw new Error('Another desktop command is in progress.');
+  let workDir = path.join(continuityDir(stateDir), 'desktop-handovers', commandId);
+  let sibling = name => path.join(path.dirname(owner.bundle), `.${name}-${commandId}.app`);
+  let incomingBundle = sibling('incoming');
+  let previousBundle = sibling('previous');
+  let failedBundle = sibling('failed');
+  let record;
+  let held = false;
+  let draining = false;
+  let transferring = false;
+  let drainId = `desktop-${commandId}`;
+  try {
+    previous = readHandover(stateDir);
+    if (previous && !TERMINAL.has(previous.phase)) throw new Error('A desktop handover is already in progress.');
+    await fs.mkdir(workDir, { recursive: true, mode: 0o700 });
+    if ([incomingBundle, previousBundle, failedBundle].some(file => fsSync.existsSync(file))) {
+      throw new Error('Desktop recovery bundles already exist.');
+    }
+    await exec('/usr/bin/ditto', [candidate.appPath, incomingBundle]);
+    let bundleDigest = treeDigest(incomingBundle);
+    await verifyDesktopCandidate({ stateDir, digest });
+    if (bundleDigest !== treeDigest(candidate.appPath)) throw new Error('Copied desktop bundle differs.');
+    let helper = path.join(workDir, 'desktop-helper.js');
+    let node = path.join(workDir, 'node');
+    await fs.copyFile(RECOVERY, path.join(workDir, 'desktop-recovery.js'));
+    await fs.copyFile(new URL('./desktop-helper.js', import.meta.url), helper);
+    await fs.writeFile(path.join(workDir, 'package.json'), '{"type":"module"}', { mode: 0o600 });
+    await fs.copyFile(process.execPath, node);
+    await fs.chmod(node, 0o700);
+    let current = desktopOwner(stateDir).generation;
+    if (current.generation !== owner.generation.generation) throw new Error('The runtime changed.');
+    record = {
+      id: commandId,
+      stateDir,
+      workDir,
+      bundle: owner.bundle,
+      incomingBundle,
+      previousBundle,
+      failedBundle,
+      desktopProcess: owner.desktopProcess,
+      previousProcess: owner.generation.process,
+      previousCommit: owner.generation.commit,
+      previousSchema: owner.generation.stateSchema,
+      previousDigest: treeDigest(owner.bundle),
+      fromGeneration: owner.generation.generation,
+      projectRoot,
+      candidate,
+      commit,
+      version,
+      digest,
+      bundleDigest,
+      port,
+      healthTimeoutMs: 60_000,
+      phase: 'draining',
+    };
+    writeDurable(handoverFile(stateDir), record);
+    if (admissionHold()) throw new Error('Another runtime drain already holds admission.');
+    draining = true;
+    let result = await drain.drain({
+      drainId,
+      reason: 'The owner approved a desktop update.',
+      deadlineMs: 300_000,
+      generation: owner.generation.generation,
+    });
+    record.intakePausedAt = result.startedAt;
+    held = true;
+    if (result.outcome !== 'drained') throw new Error('The runtime did not drain before the deadline.');
+    if (readGeneration(stateDir)?.generation !== record.fromGeneration) {
+      throw new Error('The runtime restarted during the drain.');
+    }
+    stateGraph.flush();
+    let log = await fs.open(path.join(workDir, 'helper.log'), 'a', 0o600);
+    try {
+      let child = spawn(node, [helper, stateDir, 'run'], {
+        detached: true,
+        stdio: ['ignore', log.fd, log.fd],
+      });
+      await new Promise((resolve, reject) => {
+        child.once('spawn', resolve);
+        child.once('error', reject);
+      });
+      child.unref();
+      let ready = path.join(workDir, 'helper-ready');
+      let deadline = Date.now() + 5_000;
+      while (!fsSync.existsSync(ready) && Date.now() < deadline) {
+        await new Promise(resolve => setTimeout(resolve, 100));
+      }
+      if (!fsSync.existsSync(ready)) throw new Error('The offline helper did not start.');
+    } finally {
+      await log.close();
+    }
+    record.phase = 'stop_desktop';
+    // A failed directory sync can still leave the stop phase visible to the helper.
+    transferring = true;
+    writeDurable(handoverFile(stateDir), record);
+    previews.delete(stateDir);
+    return record;
+  } catch (error) {
+    if (transferring) {
+      throw new Error('Desktop stop durability is uncertain; the drain remains held.', { cause: error });
+    }
+    if (held || draining) {
+      if (drain.active?.id === drainId && admissionHold()?.drainId === drainId) await drain.release();
+      if (admissionHold()?.drainId === drainId) {
+        clearAdmissionHold();
+        resumeIntake();
+      }
+    }
+    let current = record && readHandover(stateDir);
+    if (current?.id === commandId && current.phase === 'draining') {
+      let intakePauseMs = record.intakePausedAt ? Date.now() - record.intakePausedAt : 0;
+      writeDurable(handoverFile(stateDir), {
+        ...record, phase: 'cancelled', reason: error.message, intakePauseMs,
+      });
+    }
+    throw error;
+  } finally {
+    unlock();
+  }
+}

@@ -3,9 +3,10 @@
 // while the orchestrator's turn on it is due or running. A worker, an auditor, a child card or a board guard never
 // parks a card for a person: every step outcome it cannot settle (an audit FAIL, a refused route, an unreadable
 // mandatory context, a failed result delivery, a blocked dependency) returns the card to its project orchestrator, which alone decides
-// the next action. The anti-loop cap bounds the channel: past it the board raises one owner escalation instead of
+// the next action. The anti-loop cap bounds the channel: past it a durable guard stops
 // waking the orchestrator again. Only the orchestrator's own `WORKFLOW_RESULT: needs_human` asks a person earlier.
 import { normalizeWorkflowBoardAutomation } from '../iso/workflow-board.js';
+import { requestStagePrompt } from './workflow-stage-prompt.js';
 
 // A transiently unreadable mandatory context (a Google Drive 5xx) is retried by the admission queue this many times,
 // with a growing delay, before the card returns to the orchestrator as an unresolved context.
@@ -15,7 +16,7 @@ const CONTEXT_RETRY_MAX_MS = 15 * 60 * 1000;
 
 /**
  * @param {object} board
- * @returns {number} returns to the orchestrator one card may take before its owner escalation
+ * @returns {number} returns to the orchestrator one card may take before automatic retries stop
  */
 export function orchestratorReturnCap(board) {
   return normalizeWorkflowBoardAutomation(board?.automation).orchestratorReturnCap;
@@ -24,11 +25,29 @@ export function orchestratorReturnCap(board) {
 /**
  * Returns to the orchestrator since the card's audit last passed: audit and release reworks plus board returns.
  * @param {object} card
+ * @param {number} cap
  * @returns {number}
  */
-export function orchestratorReturnCount(card) {
+export function orchestratorReturnCount(card, cap = 8) {
   let metadata = card?.metadata ?? {};
-  return (Number(metadata.reworkCycles) || 0) + (Number(metadata.orchestratorReturns?.count) || 0);
+  let total = (Number(metadata.reworkCycles) || 0) + (Number(metadata.orchestratorReturns?.count) || 0);
+  let credits = cap < 8 ? 0 : Number(metadata.reworkProgress?.credits) || 0;
+  return Math.max(0, total - credits);
+}
+
+/**
+ * @param {object|null} progress
+ * @param {string|null} revision independently verified artifact revision
+ * @returns {object} persisted revision history and progress credits
+ */
+export function recordReworkRevision(progress, revision) {
+  let seen = Array.isArray(progress?.seen) ? [...progress.seen] : [];
+  let credits = Number(progress?.credits) || 0;
+  if (revision && !seen.includes(revision)) {
+    if (seen.length && progress?.last) credits++;
+    seen.push(revision);
+  }
+  return { seen, credits, last: revision || null };
 }
 
 /**
@@ -48,7 +67,7 @@ export function isOrchestratorRun(run) {
  * @returns {string}
  */
 export function orchestratorReturnDetail(detail, count, cap) {
-  return `${detail} Returned to the orchestrator (${count} of ${cap} returns before an owner escalation): `
+  return `${detail} Returned to the orchestrator (${count} of ${cap} returns before automatic retries stop): `
     + 'decide the next action (rework with corrections, another route or skill, consult a stronger model on a '
     + 'technical stall, the next stage, or reject); ask the owner only for a genuine owner decision.';
 }
@@ -74,36 +93,44 @@ export function withOrchestratorTurn(metadata, outcome, at) {
 /**
  * Prompt block of an orchestrator turn on a card that rests outside the orchestrate column.
  * @param {object} card
- * @param {{columnId: string, auditColumnId: string|null}} position
+ * @param {{columnId: string, auditColumnId: string|null, stageProtocol?: string, runId?: string}} position
  * @returns {string}
  */
-export function orchestratorPositionBlock(card, { columnId, auditColumnId }) {
+export function orchestratorPositionBlock(card, { columnId, auditColumnId, stageProtocol, runId }) {
   let outcome = card.metadata?.orchestratorTurn?.outcome;
   return [
     '',
     '',
     `Card position: the card stays in column "${columnId}". The board moves no card on an outcome; you decide and move it.`,
-    `Board calls take cardId "${card.id}" and boardId "${card.boardId}".`,
-    '- start or redo execution: answer with the full plan and end with a line `NEXT_STAGE: execute`;',
+    `For card commands that accept boardId, use cardId "${card.id}" and boardId "${card.boardId}".`,
+    stageProtocol === 'tool'
+      ? requestStagePrompt({ cardId: card.id, runId })
+      : '- start or redo execution: provide the full plan and request `NEXT_STAGE: execute`;',
     '- Before repeating execution, identify new evidence and the concrete correction or changed route. Do not repeat a stalled plan. If the same blocker persists, consult or report the blocker and wait without naming a stage.',
-    auditColumnId ? '- send it to the audit, or audit it again: end with a line `NEXT_STAGE: audit`;' : '',
-    '- close a card whose audit passed: `workflow_board` action `commit_card` with decision finish or no_commit;',
+    auditColumnId && stageProtocol !== 'tool'
+      ? '- send it to the audit, or audit it again: request `NEXT_STAGE: audit`;' : '',
+    stageProtocol !== 'tool'
+      ? '- On a handoff, put `WORKFLOW_RESULT:` before the final standalone stage directive.' : '',
+    '- after a passing audit, use `commit_review` and `commit_card` only when changes need committing;',
+    '- after the authorized commit, immediately call `complete_card` with a reason;',
+    '- `complete_card` also closes a no-commit result;',
+    '- if interrupted after committing, retry `complete_card` on this card. Do not repeat Git operations;',
     '- discard it: `WORKFLOW_RESULT: rejected`.',
     outcome ? `Outcome to decide on:\n${outcome}` : '',
   ].filter(Boolean).join('\n');
 }
 
 /**
- * The single owner escalation the cap raises.
+ * The reason recorded on a guarded return.
  * @param {string} cardId
  * @param {string} detail the outcome that would have returned the card once more
  * @param {number} returns
  * @param {number} cap
  * @returns {string}
  */
-export function ownerEscalationReason(cardId, detail, returns, cap) {
+export function orchestratorBlockReason(cardId, detail, returns, cap) {
   return `${cardId} returned to the orchestrator ${returns} times without a passing audit (cap ${cap}); `
-    + `the board stops waking the orchestrator and asks the owner. Last outcome: ${detail}`;
+    + `automatic retries stopped until new input. Last outcome: ${detail}`;
 }
 
 /**

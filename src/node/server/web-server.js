@@ -1,4 +1,5 @@
 // @ctx web-server.ctx
+import { portalCycleEnabled } from '../ops/isolation.js';
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -35,6 +36,11 @@ import {
 import { createAnthropicGatewayHandler } from './anthropic-gateway.js';
 import { createNetworkAccessStatus, getNetworkAccessConfig, resolveRequestedPort } from './network-access.js';
 import { createNetworkAuthController } from './network-auth.js';
+import { createPortalMux } from '../proxy/portal-mux.js';
+import { workspaceView } from '../workspace-view.js';
+import { hostFeed } from '../host-feed.js';
+import { processFeed } from '../process-feed.js';
+import { createChatRunRoute } from './routes/chat-run.js';
 import { createServerDemoMode } from './demo-mode.js';
 import { createRequestGuard } from './request-origin.js';
 import { AGENT_ROUTE_META } from '../google-workspace/agent-servers.js';
@@ -221,6 +227,12 @@ function serveStaticFile(reqPath, method, res, options = {}) {
   }
 
   let headers = createStaticFileHeaders(targetPath);
+  if (options.cycle && targetPath === path.join(options.webRoot, 'index.html')) {
+    let html = fs.readFileSync(targetPath, 'utf8').replace(/<head(\s[^>]*)?>/i, '$&<meta name="portal-cycle" content="1">');
+    res.writeHead(200, { ...headers, 'Cache-Control': 'no-store' });
+    res.end(method === 'HEAD' ? undefined : html);
+    return;
+  }
   let variant = negotiatePrecompressedVariant(targetPath, options.acceptEncoding);
   if (variant) {
     headers['Content-Encoding'] = variant.encoding;
@@ -281,19 +293,26 @@ function proxyToBackend(req, res, url, proxyManager) {
 /**
  * Start the web server with HTTP API + static file serving.
  * @param {string} projectRoot
- * @returns {{ server: http.Server, proxyManager: MCPProxyManager }}
+ * @param {object} [options]
+ * @param {ReturnType<typeof import('../runtime-continuity/desktop-trial.js').beginDesktopTrial>}
+ *   [options.desktopTrial]
+ * @returns {{server: http.Server, proxyManager: MCPProxyManager, networkAccess: object,
+ *   startBackgroundServices: () => void}}
  */
-export function startWebServer(projectRoot) {
+export function startWebServer(projectRoot, { desktopTrial = null } = {}) {
   let webRoot = resolveWebRoot();
   let networkAccess = getNetworkAccessConfig();
   let requestedPort = resolveRequestedPort();
+  if (desktopTrial && requestedPort !== desktopTrial.port) {
+    throw new Error('Desktop handover requires the recorded listening port.');
+  }
   let networkAccessStatus = { ...networkAccess, localUrl: null, lanUrls: [] };
   let networkAuth = createNetworkAuthController();
   let serverDemoMode = createServerDemoMode({ projectRoot });
   let requestGuard = createRequestGuard({ publicHost: serverDemoMode.enabled });
-  let proxyManager = new MCPProxyManager(projectRoot);
+  let proxyManager = new MCPProxyManager(projectRoot, { deferStartupEffects: Boolean(desktopTrial) });
   proxyManager.initStateSync();
-  projectTabsFor(getPortalStateGraph()).watchChildCards();
+  if (!desktopTrial) projectTabsFor(getPortalStateGraph()).watchChildCards();
   let routes = createRoutes({
     proxyManager,
     projectRoot,
@@ -302,7 +321,18 @@ export function startWebServer(projectRoot) {
     getServerAddress: () => server.address(),
   });
   routes = { ...routes, ...networkAuth.routes() };
-  let projectRoutes = createProjectRoutes({ proxyManager });
+  let cycle = portalCycleEnabled() && !serverDemoMode.enabled;
+  let { identityFor } = networkAuth;
+  let mux = cycle && createPortalMux({
+    graph: getPortalStateGraph(),
+    proxy: proxyManager,
+    identityFor,
+    sources: { workspace: workspaceView, host: hostFeed, process: processFeed },
+  });
+  if (cycle) {
+    routes['POST /api/chats/run'] = createChatRunRoute(proxyManager, identityFor);
+  }
+  let projectRoutes = createProjectRoutes({ proxyManager, identityFor });
   let runtimeRoutes = createRuntimeRoutes({ proxyManager, projectRoot });
   let allRoutes = { ...routes, ...projectRoutes, ...runtimeRoutes };
   if (serverDemoMode.enabled) {
@@ -345,6 +375,19 @@ export function startWebServer(projectRoot) {
     if (hostRefusal) {
       res.writeHead(403, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: hostRefusal }));
+      return;
+    }
+
+    if (desktopTrial?.held && (req.method !== 'GET' ||
+      !['/api/health', '/api/runtime/continuity'].includes(url.pathname))) {
+      if (req.method === 'GET' && url.pathname === '/') {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+        res.end('<!doctype html><meta http-equiv="refresh" content="2"><title>Agent Portal</title>' +
+          '<p>Waiting for desktop handover.</p>');
+        return;
+      }
+      res.writeHead(503, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Desktop handover is awaiting commit.' }));
       return;
     }
 
@@ -397,6 +440,18 @@ export function startWebServer(projectRoot) {
       return;
     }
 
+    if (['/api/chats/run', '/api/chats/command'].includes(url.pathname)
+      && (!cycle || !identityFor(req))) {
+      res.writeHead(403);
+      res.end();
+      return;
+    }
+    if (cycle && ['/api/state', '/api/state/commit'].includes(url.pathname)) {
+      res.writeHead(403);
+      res.end();
+      return;
+    }
+
     // Route map dispatch — one-liner routing (CIT pattern)
     if (dispatch(allRoutes, req, res)) return;
 
@@ -415,10 +470,15 @@ export function startWebServer(projectRoot) {
     serveStaticFile(url.pathname, req.method, res, {
       webRoot,
       acceptEncoding: req.headers['accept-encoding'],
+      cycle: cycle && Boolean(identityFor(req)),
     });
   });
 
   server.on('upgrade', (req, socket, head) => {
+    if (desktopTrial?.held) {
+      socket.destroy();
+      return;
+    }
     // Browsers do not apply CORS to WebSockets, so another page could otherwise drive chats and agents. The
     // IDE and remote-server channels carry every tool and are never opened by a browser page.
     let upgradeRefusal = requestGuard.hostRefusal(req) || requestGuard.ownPageRefusal(req)
@@ -433,7 +493,18 @@ export function startWebServer(projectRoot) {
       socket.destroy();
       return;
     }
-    if (serverDemoMode.handleUpgrade(req, socket, head)) {
+    let pathname = new URL(req.url, 'http://localhost').pathname;
+    if (pathname === '/portal/mux') {
+      if (mux) mux.upgrade(req, socket, head);
+      else socket.destroy();
+      return;
+    }
+    if (cycle && /^\/+ws\/+(state|chat)(\/|$)/.test(pathname)) {
+      socket.destroy();
+      return;
+    }
+    if (serverDemoMode.enabled) {
+      if (!serverDemoMode.handleUpgrade(req, socket, head)) socket.destroy();
       return;
     }
     if (proxyManager.handleUpgrade(req, socket, head)) {
@@ -443,8 +514,13 @@ export function startWebServer(projectRoot) {
   });
 
   let stopWorkspaceReconciler = () => {};
-  server.listen(requestedPort, networkAccess.bindHost, () => {
+  let servicesStarted = false;
+  function startBackgroundServices() {
+    if (servicesStarted || desktopTrial?.held || !server.listening) return;
+    servicesStarted = true;
     let port = server.address().port;
+    if (desktopTrial) projectTabsFor(getPortalStateGraph()).watchChildCards();
+    proxyManager.portalMcpUrl = `http://127.0.0.1:${port}/mcp`;
     let projectName = path.basename(projectRoot);
     Object.assign(networkAccessStatus, createNetworkAccessStatus(port, networkAccess));
     if (process.env.PORTAL_LOCAL_GATEWAY !== 'off') {
@@ -461,10 +537,14 @@ export function startWebServer(projectRoot) {
     );
     // Fire-and-forget: populate OpenCode model cache
     discoverOpenCodeModels().catch(() => {});
-  });
+  }
+  server.listen(requestedPort, networkAccess.bindHost, startBackgroundServices);
+
+  if (mux) server.on('close', () => mux.close());
 
   function shutdown() {
     stopWorkspaceReconciler();
+    if (mux) mux.close();
     proxyManager.stopAll();
     server.close();
     process.exit(0);
@@ -473,7 +553,7 @@ export function startWebServer(projectRoot) {
   process.on('SIGINT', shutdown);
   process.on('SIGTERM', shutdown);
 
-  return { server, proxyManager, networkAccess: networkAccessStatus };
+  return { server, proxyManager, networkAccess: networkAccessStatus, startBackgroundServices };
 }
 
 export default startWebServer;
@@ -542,7 +622,7 @@ async function _refreshToolCache(proxyManager) {
  *   the in-process portal tools; child MCP servers receive args alone.
  * @returns {Promise<object>}
  */
-async function _routeToolCall(proxyManager, toolName, args, options = {}) {
+export async function _routeToolCall(proxyManager, toolName, args, options = {}) {
   if (META_TOOLS.some(t => t.name === toolName)) {
     if (options.browserOrigin && !BROWSER_META_TOOLS.has(toolName)) return browserToolBlockedResult(`tool ${toolName} is not available to the browser`);
     return _routePortalToolCall(proxyManager, toolName, args, options);

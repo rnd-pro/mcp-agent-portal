@@ -5,6 +5,7 @@
 // requested by the orchestrator or the owner.
 import { appendJournalEvent, journalEventId } from '../orchestration/orchestration-journal.js';
 import { chooseReviewer, independentAuditOf, reviewVerdict, reviewerPrompt, scopeRevision } from './independent-audit.js';
+import { auditEvidence } from './audit-evidence.js';
 
 const ENDED_TASK_STATUSES = new Set([
   'completed',
@@ -99,7 +100,9 @@ export function createAuditRunner({ service, stateGraph, deps, now }) {
     let started = await deps.delegateReview({
       card,
       agent: audit.reviewer,
-      prompt: reviewerPrompt(card, audit),
+      prompt: reviewerPrompt(card, audit, auditEvidence(
+        state.runs, deps.checksOf?.(card.id), audit.artifactRevision, card.id,
+      )),
       context,
     });
     audit = {

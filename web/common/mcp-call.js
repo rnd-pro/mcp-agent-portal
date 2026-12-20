@@ -43,6 +43,15 @@ export async function mcpCall(serverName, toolName, args = {}, { signal, timeout
     signal,
     timeoutMs,
   });
+  return readMcpResult(data);
+}
+
+/**
+ * Decode a tool response, including HTTP-successful MCP errors.
+ * @param {any} data
+ * @returns {any}
+ */
+export function readMcpResult(data) {
   let failure = toolFailure(data);
   if (failure !== null) throw new RequestError(failure, { status: 200, kind: 'tool' });
   let fallback = data?.result ?? data;

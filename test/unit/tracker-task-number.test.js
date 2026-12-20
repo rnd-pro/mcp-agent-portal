@@ -8,7 +8,10 @@ import { DEFAULT_WORKFLOW_BOARD_ID } from '../../src/iso/workflow-board.js';
 import { StateGraph } from '../../src/node/state-graph.js';
 import { createWorkflowBoardService } from '../../src/node/workflow-board-service.js';
 import { createBoardDispatcher } from '../../src/node/tracker-queue/board-dispatcher.js';
-import { cardMetaChips } from '../../web/panels/WorkflowBoard/workflow-card-presentation.js';
+import {
+  cardMetaChips,
+  workflowCardDisplayTitle,
+} from '../../web/panels/WorkflowBoard/workflow-card-presentation.js';
 
 function taskOf(taskId, fields = {}) {
   return {
@@ -60,7 +63,11 @@ describe('tracker Task # column on the workflow board', () => {
       'Task #': ' 84 ',
     }));
 
-    assert.equal(service.getCard('tracker-ops-84').metadata.tracker.taskNumber, '84');
+    let card = service.getCard('tracker-ops-84');
+    assert.equal(card.metadata.tracker.taskNumber, '84');
+    assert.equal(card.metadata.tracker.taskId, 'OPS-84');
+    assert.equal(workflowCardDisplayTitle(card), '#84 Task OPS-84');
+    assert.equal(cardMetaChips(card).some(chip => chip.icon === 'table_view'), false);
   });
 
   it('fills the Task # on a card that already exists when its task is picked up again', async () => {
@@ -130,31 +137,9 @@ describe('tracker Task # column on the workflow board', () => {
     });
     await dispatcher.start(taskOf('OPS-88', {}));
 
-    assert.equal('taskNumber' in service.getCard('tracker-ops-88').metadata.tracker, false);
-  });
-
-  it('shows #<number> before the task id on the card chip', () => {
-    let chips = cardMetaChips({
-      metadata: {
-        tracker: {
-          taskId: 'OPS-84',
-          taskNumber: '84',
-        },
-      },
-    }, { showProject: false });
-
-    assert.equal(chips[0].label, '#84 OPS-84');
-  });
-
-  it('shows the task id alone on a chip of a card without a number', () => {
-    let chips = cardMetaChips({
-      metadata: {
-        tracker: {
-          taskId: 'OPS-89',
-        },
-      },
-    }, { showProject: false });
-
-    assert.equal(chips[0].label, 'OPS-89');
+    let card = service.getCard('tracker-ops-88');
+    assert.equal('taskNumber' in card.metadata.tracker, false);
+    assert.equal(workflowCardDisplayTitle(card), 'Task OPS-88');
+    assert.equal(cardMetaChips(card, { showProject: false })[0].label, 'OPS-88');
   });
 });

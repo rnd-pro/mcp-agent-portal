@@ -60,7 +60,7 @@ export class IsolationView extends Symbiote {
     this.ref.table.setColumns(COLUMNS.map((key) => ({
       key,
       label: tPortal(`isolationView.${key}`),
-      ...(key === 'profile' ? { pinned: 'left' } : {}),
+      ...(key === 'profile' || key === 'mode' ? { pinned: 'left', width: 128 } : {}),
     })));
     this.ref.region.setAttribute('retry-text', tPortal('text.retry'));
     this.ref.region.addEventListener('async-state-retry', () => this.load());

@@ -1,3 +1,5 @@
+import { workflowTaskNumber } from './workflow-task-number.js';
+
 const WORKFLOW_BOARD_ENDPOINT = '/api/workflow-board';
 const WORKFLOW_TRANSITIONS_ENDPOINT = '/api/workflow-board/transitions';
 const WORKFLOW_DECOMPOSE_ENDPOINT = '/api/workflow-board/decompose';
@@ -367,6 +369,7 @@ function normalizeCard(raw = {}, index = 0, fallbackColumnId = DEFAULT_COLUMN_ID
     events,
     run,
     runs,
+    workReviewFacts: asArray(card.workReviewFacts),
     lease: normalizeLease(card.lease || card.workflowLease || card.workflow_lease),
     automation: asObject(card.automation),
     waiting: card.waiting && typeof card.waiting === 'object' ? card.waiting : null,
@@ -411,6 +414,7 @@ function deriveCardRenderSignature(card) {
     card.id,
     card.columnId,
     card.title,
+    workflowTaskNumber(card),
     card.priority,
     card.kind,
     card.lifecycle || card.status,
@@ -729,6 +733,20 @@ export function normalizeWorkflowBoardPayload(payload = {}, filters = {}) {
     orchestrators: asArray(projection.orchestrators || root.orchestrators),
     raw: root,
   };
+}
+
+// Only the public board filters can reach a workspace subscription. Commands and read-time
+// reconciliation flags have no meaning on the live stream.
+/**
+ * @param {Record<string, any>} filters
+ * @returns {Record<string, any>}
+ */
+export function workspaceBoardParams(filters) {
+  let params = { view: 'workspace', board: true };
+  for (let key of ['boardId', 'projectId', 'goalId', 'chatId', 'mode', 'scope']) {
+    if (filters[key]) params[key] = filters[key];
+  }
+  return params;
 }
 
 export async function fetchWorkflowBoard(filters = {}, options = {}) {

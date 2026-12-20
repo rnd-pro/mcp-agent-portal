@@ -20,6 +20,7 @@ import path from 'node:path';
 import { activationMatches } from '../../../packages/agent-pool-mcp/src/tools/memory-layout.js';
 import { estimateTokens } from '../resource-policy/context-budget.js';
 import { skillPath } from './cloud-team-memory.js';
+import { readInOrder } from './document-reads.js';
 import { assignSkills, catalogLine, parseSelectedSkills, skillName } from './skill-assignment.js';
 import { localAgentSkills, localReferenceDocuments, localSkillBodies, localSkillCatalog, localSkillIndex, localSkillsRoot, optionalSkills, referenceDocuments, section, takeBudget, undeliveredSkillRefusal, unavailableSkillRefusal } from './skill-delivery.js';
 
@@ -50,6 +51,10 @@ const ORCHESTRATE_STAGES = new Set([
  * @property {() => number} [now]
  */
 
+/**
+ * @param {string} text
+ * @returns {string}
+ */
 function shortHash(text) {
   return createHash('sha256').update(String(text)).digest('hex').slice(0, 12);
 }
@@ -61,6 +66,7 @@ function list(values) {
 /**
  * Why this preparation runs, against the chat's previous one.
  * @param {PreparationInput} input
+ * @param {Record<string, string|null>} revisions
  * @returns {string[]}
  */
 function preparationTriggers({ args, previous }, revisions) {
@@ -105,6 +111,7 @@ export function withTurnTrigger(record, turnContext) {
  * The global role from the Team Memory Git checkout, or null when none is configured.
  * @param {string|null} root
  * @param {string|undefined} relativePath
+ * @returns {{ path: string, text: string, revision: string }|null}
  */
 function readGlobalRole(root, relativePath) {
   if (!relativePath) return null;
@@ -138,10 +145,13 @@ function projectDocuments(catalog, project, cwd) {
   ].filter(item => catalog.has(item));
 }
 
+/** @typedef {{ reason: string, message: string, transient?: boolean }} PreparationRefusal */
+
 /**
- * Prepare a run's context. Never throws: a mandatory part that cannot be resolved is returned as a refusal.
+ * Prepare a run's context. A mandatory part that cannot be resolved is returned as a refusal.
  * @param {PreparationInput} input
- * @returns {Promise<{ agentPrompt: string|null, teamInstructions: string|null, runContext: string|null, record: object, refusal: { reason: string, message: string }|null }>}
+ * @returns {Promise<{ agentPrompt: string|null, teamInstructions: string|null,
+ *   runContext: string|null, record: object, refusal: PreparationRefusal|null }>}
  */
 export async function prepareRunContext(input) {
   let { args, project = null, workItem = null, memory = null, routeAccess = null, googleGrant = null, config = {}, now = Date.now } = input;
@@ -165,6 +175,7 @@ export async function prepareRunContext(input) {
   let contextBudget = {
     left: config.maxBodyChars ?? DEFAULT_MAX_BODY_CHARS,
   };
+  /** @type {Record<string, string|null>} */
   let revisions = {};
   let teamParts = [];
   let teamPaths = [];
@@ -174,6 +185,7 @@ export async function prepareRunContext(input) {
   let optional = [];
   let agentPrompt = null;
   let access = null;
+  /** @type {PreparationRefusal|null} */
   let refusal = null;
   let received = [];
   let assign = activated => assignSkills({
@@ -189,7 +201,6 @@ export async function prepareRunContext(input) {
   let catalog = null;
   let entries = [];
   let contextPaths = [];
-  let lookup = () => null;
 
   try {
     if (!session) {
@@ -222,8 +233,9 @@ export async function prepareRunContext(input) {
       ];
       assignment = assign(active.filter(item => item.path.startsWith('skills/')).map(item => skillName(item.path)));
 
-      for (let sourcePath of [...alwaysOn, ...list(config.runInstructions)]) {
-        let document = await session.documentByPath(sourcePath);
+      let instructions = [...alwaysOn, ...list(config.runInstructions)];
+      for (let document of await readInOrder(instructions, session.documentByPath)) {
+        let sourcePath = document.path;
         teamParts.push(section(`${sourcePath} rev ${document.revision ?? 'unknown'} (${document.link})`, document.text));
         teamPaths.push(sourcePath);
       }
@@ -236,10 +248,13 @@ export async function prepareRunContext(input) {
         ].map(choice => choice.name),
       });
       if (orchestrator) {
-        for (let item of optional) item.revision = await session.revisionByPath(item.path);
+        optional = await readInOrder(optional, async item => ({
+          ...item,
+          revision: await session.revisionByPath(item.path),
+        }));
       }
     }
-    lookup = name => (session ? skillPath(catalog, name) : localSkills?.get(name)?.path ?? null);
+    let lookup = name => session ? skillPath(catalog, name) : localSkills?.get(name)?.path ?? null;
     let choices = [
       ...assignment.mandatory,
       ...assignment.selected,
@@ -258,8 +273,7 @@ export async function prepareRunContext(input) {
         agentSkills = agent.skills;
         bodyLinked = agent.linked;
       } else {
-        for (let name of names) {
-          let document = await session.documentByPath(lookup(name));
+        for (let document of await readInOrder(names.map(lookup), session.documentByPath)) {
           teamParts.push(section(`${document.path} rev ${document.revision ?? 'unknown'} (${document.link})`, document.text));
           teamPaths.push(document.path);
         }
@@ -339,8 +353,9 @@ export async function prepareRunContext(input) {
       }));
     }
     refusal ??= undeliveredSkillRefusal(assignment, received);
-    for (let sourcePath of [...new Set(contextPaths)]) {
-      let document = await session.documentByPath(sourcePath);
+    let contexts = session ? await readInOrder([...new Set(contextPaths)], session.documentByPath) : [];
+    for (let document of contexts) {
+      let sourcePath = document.path;
       if (takeBudget(contextBudget, document.text)) {
         contextParts.push(section(`${sourcePath} rev ${document.revision ?? 'unknown'} (${document.link})`, document.text));
         loaded.push(sourcePath);
@@ -362,12 +377,13 @@ export async function prepareRunContext(input) {
     }
   } catch (error) {
     let transient = error.transient === true;
+    let remedy = 'Check access and the required Team Memory document before retrying.';
+    if (transient) remedy = 'Retry once Google Drive answers.';
+    if (error.code === 'quota_exceeded') remedy = 'Wait for Drive quota to recover before retrying.';
     refusal = {
       reason: 'mandatory_context_unavailable',
-      message: `The mandatory context of this ${stage ?? 'delegation'} run could not be resolved: ${error.message} `
-        + (transient
-          ? 'Nothing was started; Google Drive failed transiently, so retry the card once Drive answers.'
-          : 'Nothing was started; fix or install the Team Memory document, then retry.'),
+      message: `The mandatory context of this ${stage ?? 'delegation'} run could not be resolved: `
+        + `${error.message} Nothing was started. ${remedy}`,
       transient,
     };
   }

@@ -82,7 +82,7 @@ describe('orchestrator turn context and budget', () => {
     assert.match(args.prompt, /What is open\?$/);
   });
 
-  it('parks a turn whose mandatory context exceeds the budget, without starting it', async () => {
+  it('holds a turn whose mandatory context exceeds the budget, without starting it', async () => {
     writePolicy({ projects: { site: { contextBudget: { tokens: 1_000 } } } });
     harness = createBoardHarness();
     harness.readyCard('too-big');
@@ -90,7 +90,8 @@ describe('orchestrator turn context and budget', () => {
     let card = harness.service.getCard('too-big');
     let run = harness.runOf('too-big');
     assert.equal(harness.pool.calls.length, 0, 'nothing started');
-    assert.equal(card.columnId, 'needs-decision');
+    assert.equal(card.columnId, 'ready');
+    assert.equal(card.metadata.orchestratorBlock.cause, 'orchestrator_route_refused');
     assert.equal(run.status, 'failed');
     assert.equal(run.routing.kind, 'context');
     assert.equal(run.routing.reason, 'context_budget_exceeded');
@@ -98,7 +99,7 @@ describe('orchestrator turn context and budget', () => {
   });
 
   it('keeps a resumed session that fits, replaces one that outgrew the budget and starts the new one from the checkpoint', async () => {
-    writePolicy({ contextBudget: { tokens: 3_000 } });
+    writePolicy({ contextBudget: { tokens: 5_000 } });
     harness = createBoardHarness();
     let { service, sg, pool } = harness;
     harness.readyCard('first');

@@ -1,5 +1,4 @@
-import { getStateGraph } from '../../state-graph.js';
-import { createWorkflowBoardService } from '../../workflow-board-service.js';
+import { getWorkflowBoardService } from '../../workflow-board-service.js';
 import { isLocalRequest } from '../network-auth.js';
 import { derivePrincipal } from '../principal.js';
 import { json, parseBody } from './http.js';
@@ -20,13 +19,12 @@ function queryBoolean(req, name, fallback = false) {
 }
 
 export function createWorkflowBoardRoutes(ctx = {}) {
-  let resolveService = () => createWorkflowBoardService({
-    stateGraph: ctx.stateGraph ?? ctx.proxyManager?.stateGraph ?? getStateGraph(),
-    now: ctx.now,
-    makeId: ctx.makeId,
-    projectRoot: ctx.projectRoot ?? ctx.proxyManager?.projectRoot,
-    proxyManager: ctx.proxyManager,
-  });
+  // Reuse the server's orchestration listener. A new service per inspector GET retains every reader.
+  let service;
+  function resolveService() {
+    service ??= getWorkflowBoardService(ctx.proxyManager, ctx);
+    return service;
+  }
 
   // Server-derived HTTP identity. A same-uid loopback request is the bootstrap human
   // (Option B); a verified LAN session (tracked by the network-auth controller) is a
@@ -473,6 +471,20 @@ export function createWorkflowBoardRoutes(ctx = {}) {
         let body = await parseBody(req);
         let result = await resolveService().exportWorkflowWorkItem(body, mutationContext(req));
         json(res, { ok: true, ...result });
+      } catch (error) {
+        routeError(res, error);
+      }
+    },
+
+    'GET /api/workflow-board/markdown/sections': async (req, res) => {
+      let principal = principalForRequest(req);
+      if (principal.kind !== 'human') return json(res, { ok: false, error: 'Owner session required.' }, 403);
+      try {
+        let result = await resolveService().resolveWorkflowMarkdown({
+          cardId: queryValue(req, 'cardId'),
+          reference: queryValue(req, 'reference'),
+        }, { principal });
+        json(res, result);
       } catch (error) {
         routeError(res, error);
       }

@@ -1,4 +1,88 @@
+import { compactRedacted, redactPayload } from '../chat-events/redaction.js';
 import { scheduleUnrefTimer } from './task-record-purge.js';
+
+const ROUTE_EVENT_TYPES = new Set(['route_refused', 'route_violation']);
+
+/**
+ * @param {object} target
+ * @param {object} source
+ * @param {string[]} keys
+ */
+function copyDefined(target, source, keys) {
+  for (let key of keys) {
+    if (source[key] !== undefined) target[key] = source[key];
+  }
+}
+
+/**
+ * Return the redacted event kept in the task's bounded replay history.
+ * @param {Record<string, any>} data
+ * @returns {Record<string, any>}
+ */
+export function taskEventSummary(data) {
+  let summary = {
+    type: data.type ?? 'unknown',
+    ts: data.ts ?? data.timestamp ?? data.time ?? data.createdAt ?? Date.now(),
+  };
+  copyDefined(summary, data, [
+    'id',
+    'tool_id',
+    'tool_use_id',
+    'call_id',
+    'durationMs',
+    'elapsedMs',
+    'duration_ms',
+    'elapsed_ms',
+    'startedAt',
+    'completedAt',
+  ]);
+  if (data.toolCall?.id && summary.id === undefined) summary.id = data.toolCall.id;
+  if (data.tool_call?.id && summary.id === undefined) summary.id = data.tool_call.id;
+  if (data.part?.id && summary.id === undefined) summary.id = data.part.id;
+  if (Number.isFinite(data.seq)) summary.seq = data.seq;
+  if (data.role) summary.role = data.role;
+  let name = data.name
+    ?? data.tool_name
+    ?? data.toolCall?.name
+    ?? data.tool_call?.name
+    ?? data.function?.name
+    ?? data.part?.name
+    ?? data.part?.tool;
+  if (name) summary.name = name;
+  if (data.content && typeof data.content === 'string') {
+    summary.content = compactRedacted(data.content);
+  }
+  let args = data.arguments
+    ?? data.parameters
+    ?? data.input
+    ?? data.toolCall?.arguments
+    ?? data.tool_call?.arguments
+    ?? data.part?.parameters
+    ?? data.part?.state?.input;
+  if (args) summary.arguments = redactPayload(args);
+  if (data.output) summary.output = compactRedacted(data.output);
+  if (data.status) summary.status = data.status;
+  if (ROUTE_EVENT_TYPES.has(data.type)) {
+    copyDefined(summary, data, [
+      'reason',
+      'requested',
+      'actual',
+      'stopped',
+      'failed',
+      'attempt',
+    ]);
+    if (data.message) summary.message = compactRedacted(data.message);
+  }
+  if (data.type === 'provider_fallback') {
+    if (data.from) summary.from = data.from;
+    if (data.to) summary.to = data.to;
+    if (data.reason) summary.reason = data.reason;
+    if (data.resourceGroup) summary.resourceGroup = data.resourceGroup;
+    if (data.attempt) summary.attempt = data.attempt;
+    if (data.total) summary.total = data.total;
+  }
+  return summary;
+}
 
 /**
  * Builds the metadata of a streamed delta for a task: its phase, the chat's message count and the last tool or

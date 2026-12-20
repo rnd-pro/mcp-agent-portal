@@ -66,7 +66,7 @@ describe('owner controls', () => {
   async function executing(cardId) {
     harness.readyCard(cardId);
     await harness.service.orchestrateWorkItem({ cardId, force: true });
-    await harness.finish(cardId, 'Plan: do the work.');
+    await harness.finish(cardId, 'Plan: do the work.\nWORKFLOW_RESULT: completed\nNEXT_STAGE: execute');
     await harness.service.orchestrateWorkItem({ cardId, force: true });
     let run = harness.runOf(cardId);
     assert.equal(run.routing.stage, 'execute');
@@ -108,7 +108,10 @@ describe('owner controls', () => {
   it('pauses and resumes a branch and cancels selected descendants without undoing a publication', async () => {
     harness.readyCard('root');
     harness.readyCard('kid-a', { parentCardId: 'root' });
-    harness.readyCard('kid-b', { parentCardId: 'root', metadata: { publication: { branch: 'agent-portal/kid-b', mergeCommit: 'abc' } } });
+    harness.readyCard('kid-b', { parentCardId: 'root' });
+    harness.sg.merge('workflowCards/kid-b/metadata', {
+      publication: { branch: 'agent-portal/kid-b', mergeCommit: 'abc' },
+    }, 'test:published');
     let paused = await command('root', 'pause_branch');
     assert.deepEqual(paused.event.sideEffects[0].affected.sort(), ['kid-a', 'kid-b', 'root']);
     assert.ok(harness.service.getCard('kid-a').blockers.includes('Paused by the owner.'));

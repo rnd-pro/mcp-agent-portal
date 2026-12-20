@@ -9,9 +9,7 @@ import { createWorkflowBoardService } from '../../src/node/workflow-board-servic
 import { createBoardDispatcher } from '../../src/node/tracker-queue/board-dispatcher.js';
 import { humanPrincipal } from '../../src/node/server/principal.js';
 
-// A root's run cap must never discard started work: a descendant with a run or a worktree is held for the
-// owner, also when the root itself was already closed by its decomposition.
-describe('workflow board root cap holds started work', () => {
+describe('workflow board root cap guards on a closed subtree', () => {
   let tmpDir;
   let sg;
   let now;
@@ -153,31 +151,58 @@ describe('workflow board root cap holds started work', () => {
     return service.resolveRootConvergenceBreaches(boardId);
   }
 
-  it('holds started descendants for the owner under a closed root and retires the rest', () => {
+  function assertGuarded(id, expectedColumn = 'backlog') {
+    let { columnId, metadata } = service.getCard(id);
+    assert.equal(columnId, expectedColumn, id);
+    assert.equal(metadata.resolution, undefined);
+    assert.equal(metadata.ownerEscalation, undefined);
+    assert.equal(metadata.escalation, undefined);
+    let block = metadata.orchestratorBlock;
+    assert.equal(block.cause, 'root_convergence');
+    assert.ok(Number.isFinite(block.at));
+    assert.equal(block.at, metadata.rootConvergenceBreached.at);
+    assert.match(block.detail, /fanout 4\/2/);
+    let waiting = service.cardWaiting(id);
+    assert.equal(waiting.reason, 'guard');
+    assert.equal(waiting.owner, 'orchestrator');
+    assert.equal(waiting.message, block.detail);
+    assert.ok(!cardEvents(id).some(event => event.eventType === 'notification'));
+  }
+
+  it('keeps completed runs, worktrees and unstarted work with one routed return', () => {
     breachedClosedRoot();
+    patchCard('ran', {
+      columnId: 'in-progress',
+    });
+    let runs = service.getRunsForCard('ran');
+    let closed = service.getCard('root');
+    let worktree = service.getCard('isolated').metadata.worktree;
 
-    sweep();
+    let { resolved } = sweep();
 
-    for (let id of [
-      'ran',
-      'isolated',
-    ]) {
-      let card = service.getCard(id);
-      assert.equal(card.columnId, 'needs-decision', `${id} is held`);
-      assert.equal(card.metadata.resolution, undefined, `${id} is not discarded`);
-      assert.equal(card.metadata.ownerEscalation.cause, 'root_convergence');
-      assert.equal(card.metadata.escalation.kind, 'needs_decision');
-      assert.match(card.metadata.escalation.lastEscalation.detail, /convergence cap \(fanout 4\/2\)/);
-      assert.ok(cardEvents(id).some(event => event.eventType === 'notification'), `${id} notifies the owner`);
-    }
-    assert.equal(service.getCard('isolated').metadata.worktree.branch, 'card/isolated');
-    assert.equal(service.getCard('fresh').columnId, 'rejected');
-    assert.equal(service.getCard('fresh').metadata.resolution.status, 'cancelled');
-    assert.equal(service.getCard('root').columnId, 'done');
+    assert.equal(resolved.length, 1);
+    assert.equal(resolved[0].cardId, 'ran');
+    assert.equal(resolved[0].root, 'root');
+    assertGuarded('ran', 'in-progress');
+    assertGuarded('isolated');
+    assertGuarded('fresh');
+    assert.deepEqual(service.getRunsForCard('ran'), runs);
+    assert.deepEqual(service.getCard('isolated').metadata.worktree, worktree);
+    assert.deepEqual(service.getCard('root'), closed);
+    let inbox = service.getCard('ran').metadata.returns;
+    assert.equal(inbox.length, 1);
+    assert.equal(inbox[0].kind, 'discovered');
+    assert.equal(inbox[0].routed, true);
+    assert.equal(inbox[0].correlationId, 'ran');
+    assert.equal(service.getCard('isolated').metadata.returns?.length ?? 0, 0);
+    assert.equal(service.getCard('fresh').metadata.returns?.length ?? 0, 0);
   });
 
-  it('does not re-park or re-notify on a later tick, and does not admit a held card', async () => {
+  it('drops queued admission once and keeps the hold through reconciliation', async () => {
     breachedClosedRoot();
+    patchCard('ran', {
+      lifecycle: 'queued',
+    });
     sg.commit([
       {
         op: 'set',
@@ -193,38 +218,44 @@ describe('workflow board root cap holds started work', () => {
       actor: 'test',
     });
     sweep();
-    let version = service.getCard('ran').version;
-    let events = cardEvents('ran').length;
-    assert.equal(service.getCard('ran').columnId, 'needs-decision');
+    let held = service.getCard('ran');
+    assert.equal(held.lifecycle, 'idle');
+    assert.equal(sg.get('workflowQueueEntries/admission-ran') ?? null, null);
 
-    sweep();
+    assert.deepEqual(sweep().resolved, []);
     service.releaseDependencies(boardId);
     await service.reconcileWorkflowEscalations({
       boardId,
     });
 
-    assert.equal(service.getCard('ran').version, version);
-    assert.equal(cardEvents('ran').length, events);
-    assert.equal(sg.get('workflowQueueEntries/admission-ran') ?? null, null);
-    assert.equal(service.perRootConvergenceAvailable(service.ensureBoard(), service.getCard('ran')).ok, false);
+    assertGuarded('ran');
+    assert.deepEqual(service.getCard('ran'), held);
+    assert.equal(service.perRootConvergenceAvailable(service.ensureBoard(), held).ok, false);
   });
 
-  it('leaves a card moved out of the lane alone until a raised cap is breached again', () => {
+  it('releases guards and exposes the original return only after the cap exceeds spend', () => {
     breachedClosedRoot();
     sweep();
-    patchCard('ran', {
-      columnId: 'backlog',
-    });
+    let inbox = service.getCard('ran').metadata.returns;
 
+    capFanoutAt(4);
+    assert.deepEqual(sweep().resolved, []);
+    assert.equal(service.cardWaiting('ran').reason, 'guard');
+    capFanoutAt(5);
     sweep();
-    assert.equal(service.getCard('ran').columnId, 'backlog');
 
-    capFanoutAt(3);
-    sweep();
-    assert.equal(service.getCard('ran').columnId, 'needs-decision');
+    for (let id of ['ran', 'isolated', 'fresh']) {
+      let { metadata } = service.getCard(id);
+      assert.equal(metadata.orchestratorBlock, undefined);
+      assert.equal(metadata.rootConvergenceBreached, undefined);
+    }
+    assert.deepEqual(service.getCard('ran').metadata.returns, inbox);
+    assert.equal(service.cardWaiting('ran').reason, 'return');
+    assert.equal(service.cardWaiting('isolated'), null);
+    assert.equal(service.cardWaiting('fresh'), null);
   });
 
-  it('keeps a held card when the dependency it cancels on was retired by the cap', () => {
+  it('retains dependency edges and clocks without triggering upstream cancellation', () => {
     breachedClosedRoot();
     patchCard('ran', {
       lifecycle: 'blocked',
@@ -241,15 +272,20 @@ describe('workflow board root cap holds started work', () => {
         blockedAt: 1,
       },
     });
+    let original = service.getCard('ran');
 
     sweep();
     service.releaseDependencies(boardId);
 
-    assert.equal(service.getCard('ran').columnId, 'needs-decision');
-    assert.equal(service.getCard('ran').metadata.resolution, undefined);
+    assertGuarded('ran');
+    let held = service.getCard('ran');
+    assert.equal(held.lifecycle, 'blocked');
+    assert.deepEqual(held.dependsOn, original.dependsOn);
+    assert.deepEqual(held.metadata.dependencyBlock, original.metadata.dependencyBlock);
+    assertGuarded('fresh');
   });
 
-  it('reports the held card as the decision the closed tracker card waits for', async () => {
+  it('reports the descendant guard through the closed tracker root', async () => {
     breachedClosedRoot();
     let dispatcher = createBoardDispatcher({
       service,
@@ -260,11 +296,11 @@ describe('workflow board root cap holds started work', () => {
     let report = await dispatcher.status('root');
 
     assert.equal(report.state, 'waiting');
-    assert.equal(report.kind, 'decision');
-    assert.match(report.reason, /convergence cap/);
+    assert.equal(report.kind, 'guard');
+    assert.equal(report.reason, service.getCard('ran').metadata.orchestratorBlock.detail);
   });
 
-  it('retires started descendants on a board without a decision lane', () => {
+  it('keeps started and fresh descendants on a board without a decision lane', () => {
     let board = service.ensureBoard();
     let columns = board.columns.map(column => column.id === 'needs-decision'
       ? {
@@ -291,7 +327,6 @@ describe('workflow board root cap holds started work', () => {
 
     sweep();
 
-    assert.equal(service.getCard('ran').columnId, 'rejected');
-    assert.equal(service.getCard('isolated').columnId, 'rejected');
+    for (let id of ['ran', 'isolated', 'fresh']) assertGuarded(id);
   });
 });

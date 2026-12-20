@@ -22,8 +22,31 @@ describe('workflow board: no automatic card move', () => {
   let stages = () => harness.pool.calls.map(call => call.route.stage);
 
   async function wake() {
-    await harness.service.reconcileWorkflowEscalations({ boardId: harness.board.id });
     harness.clock.value += 60 * 60 * 1000;
+    await harness.service.reconcileWorkflowEscalations({ boardId: harness.board.id });
+    await harness.service.drainWorkflowQueue(harness.board.id, {});
+  }
+
+  async function retryWake() {
+    await harness.service.reconcileWorkflowEscalations({ boardId: harness.board.id });
+    await harness.service.drainWorkflowQueue(harness.board.id, {});
+    let dueAt = card().metadata.escalation?.nextAttemptAt;
+    if (!dueAt || dueAt <= harness.clock.value) return;
+    let calls = harness.pool.calls.length;
+    harness.clock.value = dueAt - 10000;
+    await harness.service.reconcileWorkflowEscalations({ boardId: harness.board.id });
+    await harness.service.drainWorkflowQueue(harness.board.id, {});
+    assert.equal(harness.pool.calls.length, calls, 'retry waits for its backoff');
+    harness.clock.value = dueAt + 1;
+    await harness.service.reconcileWorkflowEscalations({ boardId: harness.board.id });
+    await harness.service.drainWorkflowQueue(harness.board.id, {});
+    let entries = Object.values(harness.sg.get('workflowQueueEntries') ?? {});
+    let entry = entries.find(item => item.cardId === 'task');
+    if (!entry?.notBefore || entry.notBefore <= harness.clock.value) return;
+    harness.clock.value = entry.notBefore - 10000;
+    await harness.service.drainWorkflowQueue(harness.board.id, {});
+    assert.equal(harness.pool.calls.length, calls, 'queued retry waits for admission');
+    harness.clock.value = entry.notBefore + 1;
     await harness.service.drainWorkflowQueue(harness.board.id, {});
   }
 
@@ -38,6 +61,7 @@ describe('workflow board: no automatic card move', () => {
 
   // The audit verdict as the reconcile tick reads it.
   async function judged(text) {
+    harness.requestFixtureStage(harness.runOf('task'), text);
     let runtimeTasks = new Map(harness.runOf('task').taskIds.map(taskId => [taskId, {
       id: taskId,
       status: 'completed',
@@ -73,7 +97,10 @@ describe('workflow board: no automatic card move', () => {
     assert.equal(card().columnId, 'in-progress');
     assert.deepEqual(stages(), ['orchestrate', 'execute', 'orchestrate']);
     assert.match(harness.pool.calls.at(-1).prompt, /the card stays in column "in-progress"/);
-    assert.match(harness.pool.calls.at(-1).prompt, /NEXT_STAGE: audit/);
+    assert.match(harness.pool.calls.at(-1).prompt, /workflow_board action=request_stage/);
+    let prompt = harness.pool.calls.at(-1).prompt;
+    assert.match(prompt, /WORKFLOW_RESULT:.*after the report/);
+    assert.doesNotMatch(prompt, /NEXT_STAGE:/);
   });
 
   it('starts the audit only after the orchestrator moved the card, and leaves the verdict where it is', async () => {
@@ -108,9 +135,14 @@ describe('workflow board: no automatic card move', () => {
   });
 
   it('lets the orchestrator turn move its own card back out of execution, and no other agent', async () => {
-    await executed('Blocked.\nESCALATION_KIND: rework\nWORKFLOW_RESULT: blocked');
+    await executed();
     assert.equal(card().columnId, 'in-progress');
     await wake();
+    let run = harness.runOf('task');
+    let lease = harness.sg.get('workflowLeases/task');
+    assert.equal(run.status, 'running');
+    assert.equal(lease.runId, run.id);
+    assert.ok(lease.leaseExpiresAt > harness.clock.value);
 
     let other = await harness.service.requestWorkflowTransition({
       cardId: 'task',
@@ -123,6 +155,21 @@ describe('workflow board: no automatic card move', () => {
     assert.equal(card().columnId, 'in-progress');
     assert.equal((await transitionByTurn('ready')).status, 'accepted');
     assert.equal(card().columnId, 'ready');
+  });
+
+  it('blocks another agent while a run remains active even if its lease has expired', async () => {
+    await executed();
+    await wake();
+    let run = harness.runOf('task');
+    let lease = harness.sg.get('workflowLeases/task');
+    assert.equal(run.status, 'running');
+    assert.equal(lease.runId, run.id);
+    harness.clock.value = lease.leaseExpiresAt + 1;
+    let other = await harness.service.requestWorkflowTransition({
+      cardId: 'task', toColumnId: 'ready', reason: 'The lease expired.',
+    }, { principal: agentPrincipal({ slug: 'backend-engineer' }) });
+    assert.equal(other.status, 'blocked');
+    assert.equal(card().columnId, 'in-progress');
   });
 
   it('retains the named wait without generating a fresh run', async () => {
@@ -147,6 +194,33 @@ describe('workflow board: no automatic card move', () => {
     assert.deepEqual(stages(), ['orchestrate', 'execute', 'orchestrate', 'execute']);
   });
 
+  it('preserves the plan verbatim and suppresses a whitespace-only retry', async () => {
+    harness.readyCard('task');
+    await harness.service.orchestrateWorkItem({ cardId: 'task', force: true });
+    let requestPlan = plan => {
+      let run = harness.runOf('task');
+      let result = harness.service.requestWorkflowStage({
+        cardId: 'task', runId: run.id, stage: 'execute', plan,
+      }, {
+        principal: agentPrincipal({ slug: run.roleRouting.agent }), verifiedTaskId: run.taskIds[0],
+      });
+      assert.equal(result.ok, true);
+    };
+    let plan = '  Plan: do the work.\n';
+    requestPlan(plan);
+    await harness.finish('task', 'Plan submitted.\nWORKFLOW_RESULT: completed');
+    assert.equal(card().metadata.plan.text, plan);
+    await harness.service.drainWorkflowQueue(harness.board.id, {});
+    await harness.finish('task', 'Done.\nWORKFLOW_RESULT: completed');
+    await wake();
+    requestPlan('\nPlan: do the work.  ');
+    await harness.finish('task', 'Plan submitted.\nWORKFLOW_RESULT: completed');
+    await wake();
+    assert.equal(card().metadata.orchestratorBlock.cause, 'duplicate_plan');
+    assert.equal(card().metadata.plan.text, plan);
+    assert.deepEqual(stages(), ['orchestrate', 'execute', 'orchestrate']);
+  });
+
   for (let [scenario, answer] of [
     ['no decision', 'Looked at it.\nWORKFLOW_RESULT: completed'],
     ['duplicate plan', 'Plan: do the work.\nWORKFLOW_RESULT: completed\nNEXT_STAGE: execute'],
@@ -158,7 +232,8 @@ describe('workflow board: no automatic card move', () => {
       await wake();
       await harness.service.drainWorkflowQueue(harness.board.id, {});
       assert.equal(card().columnId, 'in-progress');
-      assert.equal(card().metadata.awaitingHuman?.stage, 'in-progress');
+      assert.equal(card().metadata.awaitingHuman, undefined);
+      assert.equal(card().metadata.orchestratorBlock.cause, scenario === 'no decision' ? 'undecided' : 'duplicate_plan');
       assert.deepEqual(stages(), ['orchestrate', 'execute', 'orchestrate']);
     });
   }
@@ -168,13 +243,16 @@ describe('workflow board: no automatic card move', () => {
     await wake();
     await harness.finish('task', 'The model call failed.', 'error');
     assert.equal(card().columnId, 'in-progress');
-    await wake();
+    await retryWake();
     assert.deepEqual(stages(), ['orchestrate', 'execute', 'orchestrate', 'orchestrate']);
     for (let turn = 0; turn < 10; turn += 1) {
-      await harness.finish('task', 'The model call failed.', 'error');
-      await wake();
+      if (harness.runOf('task').status === 'running') {
+        await harness.finish('task', 'The model call failed.', 'error');
+      }
+      await retryWake();
     }
-    assert.equal(card().columnId, 'needs-decision', 'the re-engagement cap hands it to the owner');
+    assert.equal(card().columnId, 'in-progress');
+    assert.equal(harness.service.cardWaiting('task').reason, 'guard');
     assert.equal(stages().filter(stage => stage === 'execute').length, 1);
     assert.ok(harness.pool.calls.length < 12, 'the wakes stop');
   });

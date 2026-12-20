@@ -1,15 +1,29 @@
 import fs from 'node:fs';
 import os from 'node:os';
+import { isDeepStrictEqual } from 'node:util';
 import path from 'node:path';
+import { validKey } from '../../../iso/portal-view.js';
 import { execFileSync, spawn } from 'node:child_process';
+import { isIsolationMode } from '../../../../packages/agent-pool-mcp/src/isolation/path-guard.js';
 import {
   getAgentPortalConfig,
   getAnthropicGatewayConfig,
   setAgentPortalConfig,
   setAnthropicGatewayConfig,
+  updateConfig,
 } from '../../config-store.js';
+import { copyGroup, BUILTIN_GROUP_IDS } from '../../../../packages/agent-pool-mcp/src/tools/groups.js';
+import { hostGroups, trackerGroup } from '../../resource-policy/execution-groups.js';
 import { getStateGraph } from '../../state-graph.js';
-import { discoverOpenCodeModels, getCLIModels, getDefaultProviderModels, discoverCodexModels, getCachedCodexModels, getCodexDiscoveryStatus } from '../../adapters/index.js';
+import {
+  discoverCodexModels,
+  discoverOpenCodeModels,
+  getCachedCodexModels,
+  getCLIModels,
+  getCodexDiscoveryStatus,
+  getDefaultProviderModels,
+  prepareCodexMetadata,
+} from '../../adapters/index.js';
 import { json, parseBody } from './http.js';
 import { validateProjectsRoot } from './project-root-routes.js';
 import { createClaudeDirectEnv } from '../../../../packages/agent-pool-mcp/src/runner/provider-config.js';
@@ -122,7 +136,7 @@ export function startClaudeAuthLogin(options = {}) {
 
 /**
  * Returns provider auth diagnostics without returning tokens or credential file paths.
- * @param {{ env?: object, homeDir?: string, commandVersion?: Function, commandJson?: Function }} [options]
+ * @param {{ env?: object, homeDir?: string, commandVersion?: Function, commandJson?: Function, probeCli?: boolean }} [options]
  * @returns {object}
  */
 export function getProviderAuthStatus(options = {}) {
@@ -131,7 +145,8 @@ export function getProviderAuthStatus(options = {}) {
   let versionReader = options.commandVersion || readCommandVersion;
   let jsonReader = options.commandJson || readCommandJson;
 
-  let openCodeVersion = versionReader('opencode');
+  let probeCli = options.probeCli !== false;
+  let openCodeVersion = probeCli ? versionReader('opencode') : null;
   let openCodeCredentials = readOpenCodeCredentialProviders(homeDir);
   let poolModels = modelPoolModels(options.homeDir
     ? {
@@ -143,7 +158,7 @@ export function getProviderAuthStatus(options = {}) {
   if (env.DEEPSEEK_API_KEY) openCodeEnvProviders.push('deepseek');
   if (env.OPENROUTER_API_KEY) openCodeEnvProviders.push('openrouter');
 
-  let claudeVersion = versionReader('claude');
+  let claudeVersion = probeCli ? versionReader('claude') : null;
   let shouldReadClaudeAuthStatus = Boolean(claudeVersion) && (!options.commandVersion || options.commandJson);
   let claudeAuthStatus = shouldReadClaudeAuthStatus
     ? jsonReader('claude', ['auth', 'status'], createClaudeCommandEnv(env))
@@ -167,7 +182,7 @@ export function getProviderAuthStatus(options = {}) {
   return {
     providers: {
       opencode: {
-        installed: Boolean(openCodeVersion),
+        installed: probeCli ? Boolean(openCodeVersion) : null,
         version: openCodeVersion,
         authenticated: openCodeCredentials.credentialProviders.length > 0 || openCodeEnvProviders.length > 0,
         credentialStorePresent: openCodeCredentials.credentialStorePresent,
@@ -182,7 +197,7 @@ export function getProviderAuthStatus(options = {}) {
         },
       },
       claude: {
-        installed: Boolean(claudeVersion),
+        installed: probeCli ? Boolean(claudeVersion) : null,
         version: claudeVersion,
         authenticated: claudeAuthenticated,
         authSource: env.CLAUDE_CODE_OAUTH_TOKEN
@@ -215,11 +230,50 @@ export function policyModelIds(policy) {
   ]));
 }
 
+// Keep local auth hints in model responses without invoking version or login checks in isolation.
+function readModelAuthStatus() {
+  return getProviderAuthStatus({ probeCli: !isIsolationMode() });
+}
+
 export function createSettingsRoutes(ctx = {}) {
   let providerAuthStatusReader = ctx.getProviderAuthStatus || getProviderAuthStatus;
+  let modelAuthStatusReader = ctx.getProviderAuthStatus || readModelAuthStatus;
   let claudeAuthLoginStarter = ctx.startClaudeAuthLogin || startClaudeAuthLogin;
 
   return {
+    'GET /api/settings/groups': (req, res) => {
+      try {
+        let bindings = new URL(req.url, 'http://localhost').searchParams.get('bindings') === '1';
+        json(res, hostGroups(bindings));
+      } catch (error) {
+        json(res, { error: error.message }, 500);
+      }
+    },
+    'POST /api/settings/groups': async (req, res) => {
+      try {
+        let { action, name, target } = await parseBody(req);
+        let config = getAgentPortalConfig();
+        if (!name || typeof name !== 'string') throw new Error('A group name is required.');
+        if (action === 'activate') {
+          let activeResourceGroup = trackerGroup(name);
+          updateConfig(current => {
+            current.agentPortal = { ...current.agentPortal, activeResourceGroup };
+          });
+          getStateGraph().set('settings/agentPortal/activeResourceGroup', activeResourceGroup, 'http');
+        } else if (action === 'clone' || action === 'rename') {
+          if (action !== 'clone' && (config.activeResourceGroup === name || BUILTIN_GROUP_IDS.includes(name))) {
+            throw new Error('Built-in and active groups must be kept. Switch the host group first.');
+          }
+          copyGroup(process.cwd(), name, target, action === 'rename');
+        } else {
+          throw new Error('Unknown group action.');
+        }
+        json(res, hostGroups());
+      } catch (error) {
+        json(res, { error: error.message }, 400);
+      }
+    },
+
     'GET /api/settings': (_req, res) => {
       let sg = getStateGraph();
       json(res, {
@@ -237,11 +291,11 @@ export function createSettingsRoutes(ctx = {}) {
     'POST /api/ui': async (req, res) => {
       try {
         let { path, value } = await parseBody(req);
-        if (!path || (!path.startsWith('ui/') && !path.startsWith('layouts/'))) {
+        if (typeof path !== 'string' || !path.split('/').every(validKey) || (!path.startsWith('ui/') && !path.startsWith('layouts/'))) {
           throw new Error('Invalid UI state path');
         }
         let sg = getStateGraph();
-        sg.set(path, value, 'http');
+        if (!isDeepStrictEqual(sg.get(path), value)) sg.set(path, value, 'http');
         json(res, { ok: true });
       } catch (err) {
         json(res, { error: err.message }, 400);
@@ -271,11 +325,7 @@ export function createSettingsRoutes(ctx = {}) {
     'GET /api/settings/models': async (_req, res) => {
       let providers = readProviderSettings();
       let codexEnabled = isProviderEnabled('codex', providers);
-      if (codexEnabled) {
-        try {
-          await discoverCodexModels();
-        } catch {}
-      }
+      await prepareCodexMetadata(providers);
       let sg = getStateGraph();
       let userModels = sg.getAllProviderModels();
       let cliModels = getCLIModels();
@@ -287,7 +337,7 @@ export function createSettingsRoutes(ctx = {}) {
         codexDiscovery: codexEnabled ? getCodexDiscoveryStatus() : DISABLED_DISCOVERY,
         defaultModels: getDefaultProviderModels(),
         policyModels: policyModelIds(readModelRouting()),
-        providerAuth: providerAuthStatusReader(),
+        providerAuth: modelAuthStatusReader(),
         providers,
       });
     },
@@ -412,7 +462,7 @@ export function createSettingsRoutes(ctx = {}) {
         errors,
         defaultModels: getDefaultProviderModels(),
         policyModels: policyModelIds(readModelRouting()),
-        providerAuth: providerAuthStatusReader(),
+        providerAuth: modelAuthStatusReader(),
         providers,
       });
     },

@@ -94,12 +94,10 @@ describe('workflow board routes', () => {
 
     try {
       await writeRouteWorkItemSeed(tmpDir, 'project-alpha', 'work-item-route-seed.md', `
-schema: agent-workflow-card/v1
+schema: workflow-markdown/v1
 id: work-item-route-seed
 project_id: project-alpha
 title: Route seed work item
-seed_board: agent-workflow-default
-seed_column: backlog
 `);
 
       for (let key of [
@@ -272,7 +270,7 @@ seed_column: backlog
       assert.equal(importingBoardRes.status, 200);
       assert.equal(
         importingBoard.projection.cards.find(card => card.id === 'work-item-route-seed').columnId,
-        'backlog',
+        'ideas',
       );
 
       let columnRes = makeRes();

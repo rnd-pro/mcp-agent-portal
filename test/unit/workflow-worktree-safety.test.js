@@ -81,6 +81,16 @@ describe('removing a worktree keeps work that is not merged', () => {
     assert.match(git(repoRoot, ['branch', '--list', wt.branch]), /agent-portal\/merged-card/, 'the branch is kept');
   });
 
+  it('leaves a checkout alone after the user switched its branch', async () => {
+    let wt = await provision('switched-card');
+    git(wt.path, ['switch', '-q', '-c', 'user-work']);
+    let result = await worktreeModule.removeWorktree({
+      repoRoot, worktreePath: wt.path, branch: wt.branch, baseRef: wt.baseRef,
+    });
+    assert.equal(result.code, 'branch');
+    assert.equal(git(wt.path, ['branch', '--show-current']), 'user-work');
+  });
+
   it('the reaper keeps a dirty orphan worktree and reports it instead of removing it', async () => {
     let wt = await provision('orphan-card');
     fs.writeFileSync(path.join(wt.path, 'orphan.txt'), 'work of a deleted card\n');
@@ -118,6 +128,7 @@ describe('the board keeps the worktree of a terminal card that holds work', () =
       now: () => 1000,
       makeId: prefix => `${prefix}-test`,
       projectRoot: repoRoot,
+      worktreeOwner: 'board-test',
       proxyManager: {
         requestFromChild: async () => ({ content: [{ type: 'text', text: 'ok' }] }),
         chatWsServer: { taskChatMap: new Map() },
@@ -135,7 +146,7 @@ describe('the board keeps the worktree of a terminal card that holds work', () =
   }
 
   // A rejected card whose isolated worktree is provisioned for real, with `dirty` deciding whether it holds work.
-  async function plantRejectedCard(id, { dirty }) {
+  async function plantRejectedCard(id, { dirty, owner = 'board-test' }) {
     service.createOrUpdateCard({
       id,
       title: `Card ${id}`,
@@ -147,7 +158,7 @@ describe('the board keeps the worktree of a terminal card that holds work', () =
       acceptanceCriteria: ['Done'],
       actor: 'test',
     });
-    let wt = await worktreeModule.provisionWorktree({ repoRoot, worktreeRoot, cardId: id });
+    let wt = await worktreeModule.provisionWorktree({ repoRoot, worktreeRoot, cardId: id, owner });
     assert.equal(wt.ok, true, wt.error);
     if (dirty) fs.writeFileSync(path.join(wt.path, 'unsaved.txt'), 'the only copy of this work\n');
     let card = service.getCard(id);
@@ -236,5 +247,17 @@ describe('the board keeps the worktree of a terminal card that holds work', () =
 
     assert.equal(fs.existsSync(wt.path), false, 'the clean worktree is removed');
     assert.equal(service.getCard('rejected-clean').metadata.worktree, undefined, 'the pointer is cleared');
+  });
+
+  it('cannot adopt or remove another installation’s checkout via the card record', async () => {
+    let id = 'foreign-card';
+    let wt = await plantRejectedCard(id, { dirty: false, owner: 'other-board' });
+    let reuse = await worktreeModule.provisionWorktree({
+      repoRoot, worktreeRoot, cardId: id, owner: 'board-test',
+    });
+    assert.equal(reuse.ok, false);
+    await drive();
+    assert.equal(service.getCard(id).metadata.worktree.retained.code, 'ownership');
+    assert.equal(await worktreeModule.readWorktreeOwner(wt.path), 'other-board');
   });
 });

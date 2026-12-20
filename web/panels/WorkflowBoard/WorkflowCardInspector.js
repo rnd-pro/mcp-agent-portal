@@ -24,7 +24,7 @@ import {
   isCardActive,
   formatStatusLabel,
 } from './workflow-card-telemetry.js';
-import { statusChipKind } from './workflow-card-presentation.js';
+import { statusChipKind, workflowCardDisplayTitle } from './workflow-card-presentation.js';
 import { createInspectorHistoryModel, createInspectorRunsModel } from './workflow-card-inspector-model.js';
 import { renderInspectorAudit } from './workflow-card-inspector-audit.js';
 import { formatColumnId, renderInspectorHistory, renderInspectorRuns } from './workflow-card-inspector-lists.js';
@@ -190,7 +190,9 @@ export class WorkflowCardInspector extends Symbiote {
     this.ref.content.hidden = false;
 
     let run = latestRun(card);
-    this.ref.header.setAttribute('heading', text(card.title, tPortal('text.cardInspector')));
+    this.ref.header.setAttribute(
+      'heading', workflowCardDisplayTitle(card, tPortal('text.cardInspector')),
+    );
 
     let status = effectiveStatus(card);
     let active = isCardActive(card);
@@ -258,6 +260,7 @@ export class WorkflowCardInspector extends Symbiote {
         ? detail.runs : card.runs,
       events: (Array.isArray(detail.events) && detail.events.length >= (card.events?.length ?? 0))
         ? detail.events : card.events,
+      workReviewFacts: detail.workReviewFacts ?? card.workReviewFacts,
       body: text(card.body) || text(detail.body),
       metadata: { ...(detail.metadata || {}), ...(card.metadata || {}) },
       raw: { ...(detail.raw || {}), ...(card.raw || {}) },

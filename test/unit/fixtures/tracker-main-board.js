@@ -6,6 +6,7 @@ import { createBoardHarness } from './orchestration-board.js';
 import { createBoardDispatcher } from '../../../src/node/tracker-queue/board-dispatcher.js';
 import { createJsonFileTaskSource } from '../../../src/node/tracker-queue/task-sources.js';
 import { createTrackerQueue } from '../../../src/node/tracker-queue/tracker-queue.js';
+import { trackerBudget } from './tracker-host.js';
 
 export const COALESCE_MS = 1_000;
 
@@ -60,6 +61,7 @@ export function createTrackerHarness({ rows, dir, contextFields = [] }) {
     value: 100_000,
   };
   let queue = createTrackerQueue({
+    readBudget: trackerBudget,
     source,
     dispatcher,
     workerId: 'w1',

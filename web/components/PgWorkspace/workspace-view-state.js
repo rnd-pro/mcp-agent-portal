@@ -1,4 +1,5 @@
 import { persistUiValue, readUiValue } from '../../common/ui-state.js';
+import { portalCycle } from '../../services/portal-client.js';
 
 const GLOBAL_COLLAPSED_PATH = 'ui/sidebar/globalCollapsed';
 const GLOBAL_COLLAPSED_KEY = 'pg-sidebar-global-collapsed';
@@ -15,6 +16,7 @@ const SCROLL_RESTORE_DELAYS_MS = [
  * @property {string} path element path below the workspace root, one `tag:index` step per level
  * @property {number} top
  * @property {number} left
+ * @property {{index: number, offset: number}} [anchor]
  */
 
 /**
@@ -50,7 +52,16 @@ function scrollKey(workspaceId, section) {
  * @returns {WorkspaceScroll|null}
  */
 export function readWorkspaceScroll(workspaceId, section) {
-  let value = readUiValue(scrollPath(workspaceId, section), scrollKey(workspaceId, section), null);
+  let key = scrollKey(workspaceId, section);
+  let value;
+  if (portalCycle) {
+    try {
+      value = JSON.parse(sessionStorage.getItem(key) ?? 'null');
+    } catch {
+      // A window without storage can still start from the shared preference.
+    }
+  }
+  value ??= readUiValue(scrollPath(workspaceId, section), key, null);
   return value && typeof value.hash === 'string' && Array.isArray(value.positions) ? value : null;
 }
 
@@ -58,9 +69,29 @@ export function readWorkspaceScroll(workspaceId, section) {
  * @param {string} workspaceId
  * @param {string} section
  * @param {WorkspaceScroll} scroll
+ * @returns {void}
  */
 export function persistWorkspaceScroll(workspaceId, section, scroll) {
-  persistUiValue(scrollPath(workspaceId, section), scroll, scrollKey(workspaceId, section));
+  let key = scrollKey(workspaceId, section);
+  if (!portalCycle) return persistUiValue(scrollPath(workspaceId, section), scroll, key);
+  try {
+    sessionStorage.setItem(key, JSON.stringify(scroll));
+  } catch {
+    // Never replace a different window's position when storage is unavailable.
+  }
+}
+
+// A prepend moves the scrollbar but preserves the visible message. Item hosts use display: contents.
+function transcriptAnchor(element) {
+  if (!portalCycle || !element.matches('.chat-messages')) return;
+  let top = element.getBoundingClientRect().top;
+  for (let item of element.querySelectorAll('chat-message-item')) {
+    let row = item.querySelector('.message');
+    let rect = row?.getBoundingClientRect();
+    if (rect?.bottom > top && Number.isSafeInteger(item.$?.messageIndex)) {
+      return { index: item.$.messageIndex, offset: Math.round(rect.top - top) };
+    }
+  }
 }
 
 /**
@@ -107,11 +138,13 @@ export function captureScroll(root) {
   for (let element of root.querySelectorAll('*')) {
     let top = Math.round(element.scrollTop || 0);
     let left = Math.round(element.scrollLeft || 0);
-    if (!top && !left) continue;
+    let anchor = transcriptAnchor(element);
+    if (!top && !left && !anchor) continue;
     positions.push({
       path: elementPath(root, element),
       top,
       left,
+      ...(anchor && { anchor }),
     });
   }
   return positions;
@@ -128,9 +161,26 @@ export function applyScroll(root, positions) {
   return positions.filter((position) => {
     let element = elementAtPath(root, position.path);
     if (!element) return true;
-    element.scrollTop = position.top;
+    let top = position.top;
+    let transcript = position.anchor && /** @type {import('symbiote-ui/ui/chat').ChatTranscript|null} */ (
+      element.closest('chat-transcript')
+    );
+    if (transcript) {
+      let { index, offset } = position.anchor;
+      let view = transcript.getMessageWindow();
+      if (index < view.startIndex && view.hasOlder) {
+        transcript.dispatchEvent(new CustomEvent('chat-transcript-load-older', { bubbles: true, composed: true }));
+        return true;
+      }
+      let item = /** @type {import('symbiote-ui/ui/chat').ChatMessageItem|null} */ (transcript.findMessageItem(index));
+      let row = item?.querySelector('.message');
+      if (row && item.$.messageIndex === index) {
+        top = element.scrollTop + row.getBoundingClientRect().top - element.getBoundingClientRect().top - offset;
+      }
+    }
+    element.scrollTop = top;
     element.scrollLeft = position.left;
-    return Math.abs(element.scrollTop - position.top) > 1 || Math.abs(element.scrollLeft - position.left) > 1;
+    return Math.abs(element.scrollTop - top) > 1 || Math.abs(element.scrollLeft - position.left) > 1;
   });
 }
 

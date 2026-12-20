@@ -1,3 +1,4 @@
+import { portalCycleEnabled } from '../../ops/isolation.js';
 import { spawn } from 'node:child_process';
 import { openSync, unlinkSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -9,15 +10,22 @@ import { lintFile } from '../lint-service.js';
 import { findInRegistry } from '../marketplace-registry.js';
 import { resolveProjectDir } from '../../git-working-changes.js';
 import { resolveProjectScopedToolParams } from '../../project-graph/project-scoped-args.js';
+import { readProjectTree } from '../../project-graph/conditional-tree.js';
 import { readScanSettings } from '../../workspace-lifecycle/settings.js';
 import { getStateGraph } from '../../state-graph.js';
 import { json, parseBody } from './http.js';
-import { appendDirectRunEvents } from '../../chat-events/direct-run.js';
+import { appendDirectRunEvents, directMessages } from '../../chat-events/direct-run.js';
+import { publicHistory } from '../../chat-events/public-history.js';
 
 let __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 /**
- * @param {{ proxyManager: any, projectRoot: string }} ctx
+ * @param {object} ctx
+ * @param {any} ctx.proxyManager
+ * @param {string} ctx.projectRoot
+ * @param {{identityFor: (req: any) => string|null}} [ctx.networkAuth]
+ * @param {ReturnType<typeof getStateGraph>} [ctx.stateGraph]
+ * @param {() => string|{port: number}|null} [ctx.getServerAddress]
  * @returns {Record<string, (req: any, res: any) => void | Promise<void>>}
  */
 export function createOperationRoutes(ctx) {
@@ -67,8 +75,9 @@ export function createOperationRoutes(ctx) {
 
     'POST /api/mcp-call': async (req, res) => {
       try {
-        let { serverName, method, params } = await parseBody(req);
-        let refusal = await browserMcpCallRefusal({ serverName, method, params }, portalContainmentContext(ctx));
+        let { serverName, method, params, treeRevision } = await parseBody(req);
+        let context = portalContainmentContext(ctx);
+        let refusal = await browserMcpCallRefusal({ serverName, method, params }, context);
         if (refusal) {
           console.error(`[mcp-call] refused: ${refusal}`);
           json(res, { error: refusal, refused: true }, 403);
@@ -79,8 +88,18 @@ export function createOperationRoutes(ctx) {
           res.end('Missing serverName or method');
           return;
         }
-        let callParams = serverName === 'project-graph' && method === 'tools/call'
-          ? resolveProjectScopedToolParams(params || {}, projectDirFor, readScanSettings(getStateGraph()))
+        let projectTool = serverName === 'project-graph' && method === 'tools/call';
+        if (projectTool && params?.name === 'get_skeleton' && typeof treeRevision === 'string' && portalCycleEnabled()) {
+          let result = await readProjectTree(context, () => ctx.networkAuth?.identityFor(req) ?? null,
+            params.arguments, treeRevision, root => proxyManager.requestFromChild(serverName, method, {
+              name: params.name,
+              arguments: { ...params.arguments, path: root },
+            }));
+          if (!result) return json(res, { error: 'Project access changed', refused: true }, 403);
+          return json(res, result);
+        }
+        let callParams = projectTool
+          ? resolveProjectScopedToolParams(params || {}, projectDirFor, readScanSettings(context.stateGraph))
           : params || {};
         let result = await proxyManager.requestFromChild(serverName, method, callParams);
         json(res, result);
@@ -149,11 +168,24 @@ export function createOperationRoutes(ctx) {
     },
 
     'POST /api/adapter/run': async (req, res) => {
+      let identityFor = () => ctx.networkAuth ? ctx.networkAuth.identityFor(req) : 'local';
+      let principal;
       try {
-        let { type, prompt, cwd, model, timeout, reasoningEffort, serviceTier, chatId } = await parseBody(req, 10 * 1024 * 1024);
-        if (!type || !prompt) {
-          json(res, { error: 'Missing type or prompt' }, 400);
-          return;
+        let {
+          type, prompt, cwd, model, timeout, reasoningEffort, serviceTier, chatId, clientRequestId, lookup,
+        } = await parseBody(req, 10 * 1024 * 1024);
+        let journal = chatId && portalCycleEnabled();
+        if (!journal && (lookup || clientRequestId !== undefined)) {
+          return json(res, { error: 'Journal command unavailable. Refresh the chat.' }, 409);
+        }
+        if (!lookup && (!type || !prompt)) return json(res, { error: 'Missing type or prompt' }, 400);
+        let graph = chatId && (proxyManager.stateGraph ?? getStateGraph());
+        if (journal) {
+          principal = identityFor();
+          if (!principal) return json(res, { error: 'Access expired' }, 403);
+          let receipt = graph.directRunReceipt(chatId, clientRequestId, principal);
+          if (receipt) return json(res, receipt);
+          if (lookup) return json(res, { error: 'Run unconfirmed. Check the chat before retrying.' }, 409);
         }
         // Waits (no model calls) for a free adapter and host capacity, while the client stays connected.
         let clientGone = false;
@@ -190,23 +222,35 @@ export function createOperationRoutes(ctx) {
         }
         try {
           let startedAt = Date.now();
+          if (journal && identityFor() !== principal) return json(res, { error: 'Access expired' }, 403);
+          if (journal && !graph.reserveDirectRun(chatId, clientRequestId, principal)) {
+            return json(res, graph.directRunReceipt(chatId, clientRequestId, principal));
+          }
           let { runEvents, ...result } = await adapter.run({ prompt, cwd, model, timeout, reasoningEffort, serviceTier }) ?? {};
           // The run's configuration and observed events go into the chat history when the caller names it.
           if (chatId) {
-            appendDirectRunEvents(proxyManager.stateGraph ?? getStateGraph(), chatId, {
+            appendDirectRunEvents(graph, chatId, {
               type,
+              ...(journal ? { runId: clientRequestId } : {}),
               runEvents: runEvents ?? [],
               routing: result.routing ?? null,
               model: model ?? null,
               reasoningEffort: reasoningEffort ?? null,
               startedAt,
             });
+            if (journal) {
+              graph.settleDirectRun(chatId, clientRequestId, directMessages(result), result.error ? 'error' : 'done');
+              if (identityFor() !== principal) return json(res, { error: 'Access expired' }, 403);
+              return json(res, { ...publicHistory(result), control: graph.sessionControl(chatId) });
+            }
           }
           json(res, result);
         } finally {
           proxyManager.adapterPool.release(adapter);
         }
       } catch (err) {
+        if (principal && identityFor() !== principal) return json(res, { error: 'Access expired' }, 403);
+        if (principal && [403, 409].includes(err.status)) return json(res, { error: err.message }, err.status);
         if (err.routing) {
           json(res, {
             error: err.message,

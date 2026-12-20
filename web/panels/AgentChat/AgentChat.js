@@ -78,8 +78,12 @@ import {
   validateBoundaries,
 } from 'symbiote-ui/chat/message-window.js';
 import { sanitizeVoiceResponseText } from './voice-response-text.js';
+import { portalCycle, followChat, chatCommand, runDirect } from '../../services/portal-client.js';
 import {
   createChatRequests,
+  editHistory,
+  followWindow,
+  mergeWindowPage,
   fetchChatMeta,
   fetchFullChat,
   fetchMessagePage,
@@ -105,6 +109,11 @@ import '../../components/ChatSidebar/ChatSidebar.js';
 
 const DEFAULT_POOL_AGENT = 'orchestrator';
 const CHAT_MESSAGE_PAGE_LIMIT = 40;
+
+/** A page key includes the chat and history selection. A restored journal must match too. */
+function sameChatWindow(page, prior) {
+  return Boolean(page?.key && page.key === prior?.key && page.control?.sessionId === prior.control?.sessionId);
+}
 
 function sameChatMessages(next = [], current = []) {
   if (next === current) return true;
@@ -172,6 +181,8 @@ export class AgentChat extends Symbiote {
   _workflowGoalSummaryKey = '';
   _workflowGoalSummaryText = '';
   _chatRequests = createChatRequests();
+  /** @type {Map<string | null, { inputVal: string, attachedContext: object[] }>} */
+  _drafts = new Map();
   _teardown = new AbortController();
   // Status of the open chat's delegation board; stopped on chat switch and destroy.
   _delegation = createDelegationPoller({
@@ -272,7 +283,7 @@ export class AgentChat extends Symbiote {
       onDone: (detail = {}) => {
         if (this._isStaleTaskEvent(detail)) return;
         this._activeTaskId = '';
-        this._pendingAgentTitleChatId = '';
+        if (!portalCycle) this._pendingAgentTitleChatId = '';
         this._setSending(false);
         this._renderLiveStatus(null);
         this._updateEmptyState();
@@ -306,12 +317,21 @@ export class AgentChat extends Symbiote {
     dashEvents.addEventListener('chat-updated', /** @param {CustomEvent} e */ (e) => {
       this._handleExternalChatUpdate(e.detail);
     }, { signal });
+    dashEvents.addEventListener('chat-deleted', /** @param {CustomEvent} e */ (e) => {
+      let id = e.detail.id;
+      this._drafts.delete(id);
+      if (id === this._loadedChatId) this._setDraft();
+    }, { signal });
     dashEvents.addEventListener('graph-task-selected', /** @param {CustomEvent} e */ (e) => {
       let { chatId, cardId } = e.detail;
       if (chatId !== this._loadedChatId || !this._isOrchestratorChat()) return;
       if (this._orchestratorTasks().some(task => task.id === cardId)) this._setOrchestratorView('task:' + cardId);
     }, { signal });
     dashEvents.addEventListener('chats-updated', () => {
+      if (portalCycle && this._loadedChatId && (this._historySelection !== this._windowSelection()
+        || dashState.chats?.some(chat => chat.previousChatIds?.includes(this._loadedChatId)))) {
+        this._loadChat(this._loadedChatId, { filterChanged: true });
+      }
       if (!this._isOrchestratorChat()) return;
       this._syncGoalStatusDom();
       this._renderStageHistory();
@@ -400,6 +420,8 @@ export class AgentChat extends Symbiote {
     // A destroyed panel can be connected again: it gets a fresh guard and loads its chat anew.
     this._chatRequests.dispose();
     this._chatRequests = createChatRequests();
+    this._drafts.clear();
+    this._setDraft();
     this._loadedChatId = null;
     this._shownChatId = null;
   }
@@ -1249,6 +1271,7 @@ export class AgentChat extends Symbiote {
    * @param {string} sessionId
    */
   async _adoptSessionId(sessionId) {
+    if (portalCycle) return;
     let targetChatId = this._loadedChatId || dashState.activeChatId;
     if (targetChatId) {
       let isShownChat = () => (this._loadedChatId || dashState.activeChatId) === targetChatId;
@@ -2173,6 +2196,7 @@ export class AgentChat extends Symbiote {
 
   _viewControl(value) {
     let control = orchestratorViewControl(value, this._orchestratorTasks());
+    control.title = tPortal(this._isMainChat() ? 'workflow.enum.main' : 'inspector.orchestrator');
     if (this._isMainChat()) control.options = [{ value: 'main', label: 'Decisions and handoffs' }, { value: 'chronology', label: 'Full history' }];
     return control;
   }
@@ -2210,6 +2234,10 @@ export class AgentChat extends Symbiote {
     this.$.composerFooterControls = (this.$.composerFooterControls || [])
       .map(control => (control.id === 'orchestratorView' ? this._viewControl(value) : control));
     this._renderStageHistory();
+    if (portalCycle) {
+      if (this._historySelection !== this._windowSelection()) this._loadChat(chatId, { filterChanged: true });
+      return;
+    }
     this._chatRequests.windowReplaced();
     this._pullVisibleMessageWindow(chatId).catch(error => console.error('[AgentChat] view load failed', error));
   }
@@ -2481,45 +2509,73 @@ export class AgentChat extends Symbiote {
     }
   }
 
+  _windowSelection() {
+    return this._isOrchestratorChat() || this._isMainChat() ? this._orchestratorView() : undefined;
+  }
+
+  _followMessageWindow(chatId, view) {
+    this._historySelection = this._windowSelection();
+    let initial = true;
+    return followWindow(chatId, view, {
+      options: { selection: this._historySelection, limit: CHAT_MESSAGE_PAGE_LIMIT },
+      follow: followChat,
+      refresh: () => this._fetchMessagePage(chatId, {}, { signal: view.signal }),
+      show: page => {
+        if (page.meta && !page.unchanged) this._applyLoadedChatMeta(page.meta);
+        this._replaceVisibleMessageWindow(page);
+        if (!initial && this._pendingAgentTitleChatId === chatId && !page.control.activeRunId
+          && page.messages?.at(-1)?.role !== 'user') {
+          this._applyAgentGeneratedChatTitle(chatId, page.messages, page.control);
+        }
+        initial = false;
+      },
+      failed: (error, invalidated) => {
+        if (invalidated || [401, 403, 404].includes(error.status)) this._discardChatWindow(error);
+        else this._showChatNotice('chat.loadFailed', error);
+      },
+    });
+  }
+
   /**
    * @param {string} chatId
    * @param {Record<string, any>} [opts]
    * @param {{ signal?: AbortSignal }} [request]
    */
   async _fetchMessagePage(chatId, opts = {}, { signal } = {}) {
-    let selection = this._isOrchestratorChat() || this._isMainChat() ? this._orchestratorView() : undefined;
+    let selection = this._windowSelection();
     let key = JSON.stringify([chatId, selection]);
     let prior = this._pageCache?.key === key && opts.before == null ? this._pageCache : null;
     let page = await fetchMessagePage(chatId, {
       window: true, selection, limit: CHAT_MESSAGE_PAGE_LIMIT, ...opts,
       revision: prior?.revision, known: prior?.keys,
     }, { signal });
-    if (page.unchanged) return { ...prior, unchanged: true };
-    if (!page.keys) return page;
-    let cache = new Map(prior?.keys.map((hash, index) => [hash, prior.messages[index]]));
-    for (let [index, row] of page.changes) cache.set(page.keys[index], row);
-    page.messages = page.keys.map(hash => cache.get(hash));
-    page.key = key;
-    return page;
+    let merged = mergeWindowPage(page, key, prior);
+    if (!merged) throw new Error('Incomplete chat page.');
+    return merged;
   }
 
   async _openTool(card) {
     let item = card.closest('chat-message-item');
-    let index = item?.$?.messageIndex - (this.$.messageWindow?.startIndex ?? 0);
-    let row = this.$.messages?.[index];
-    if (!row?.toolRef || card.dataset.loading) return;
+    let reference = () => this.$.messages?.[item?.$?.messageIndex - (this.$.messageWindow?.startIndex ?? 0)]?.toolRef;
+    let tool = reference();
+    if (!tool || card.dataset.loading || card.dataset.loaded === tool[2]) return;
+    let windowPage = this._pageCache;
+    // The digest covers the source chat, absolute index and tool contents even after a prepend.
+    let current = () => card.isConnected && sameChatWindow(this._pageCache, windowPage) && reference()?.[2] === tool[2];
     card.dataset.loading = 'true';
     try {
-      let page = await this._fetchMessagePage(this._loadedChatId, { tool: row.toolRef });
-      if (!card.isConnected || !page.tool || this.$.messages[index] !== row) return;
+      let page = await this._fetchMessagePage(this._loadedChatId, { tool });
+      if (!current() || !page.tool) return;
       let pre = document.createElement('pre');
       pre.className = 'tool-code';
       pre.textContent = [page.tool.input, page.tool.result ?? page.tool.text]
         .filter(value => value != null).map(value => typeof value === 'string' ? value : JSON.stringify(value, null, 2)).join('\n\n');
       card.replaceChildren(card.querySelector('summary'), pre);
+      card.dataset.loaded = tool[2];
     } catch (error) {
+      if (current()) this._showChatNotice('chat.loadFailed', error);
+    } finally {
       delete card.dataset.loading;
-      this._showChatNotice('chat.loadFailed', error);
     }
   }
 
@@ -2545,21 +2601,26 @@ export class AgentChat extends Symbiote {
     let prior = this._pageCache;
     this._pageCache = page;
     if (page.unchanged) return;
-    if (page.key && prior?.key === page.key && page.start === prior.start && sameChatMessages(page.messages, prior.messages)) return;
-    if (page.key && prior?.key === page.key && page.start >= prior.start && page.start <= prior.end
-      && page.end >= prior.end && this.$.messageWindow?.startIndex < page.start && this.$.messageWindow.startIndex < prior.start) {
-      let offset = page.start - this.$.messageWindow.startIndex;
-      page = { ...page, start: this.$.messageWindow.startIndex, hasBefore: this.$.messageWindow.hasOlder,
-        messages: [...this.$.messages.slice(0, offset), ...page.messages] };
-    }
+    let same = sameChatWindow(page, prior);
+    if (same && page.start === prior.start && sameChatMessages(page.messages, prior.messages)) return;
     let transcript = this._getTranscript();
     let container = transcript?.getScrollContainer?.();
-    let keep = container && prior?.key === page.key && prior && !transcript.isAtBottom?.(10);
+    let keep = container && same && !transcript.isAtBottom?.(10);
     let scrollTop = keep ? container.scrollTop : null;
-    let open = prior && prior.key === page.key && container
+    let open = same && container
       ? Array.from(container.querySelectorAll('details.tool-card[open]'), node => node.closest('chat-message-item')?.$?.messageIndex)
       : [];
-    this._chatRequests.windowReplaced();
+    let windowState = this.$.messageWindow;
+    // A sliding tail keeps the reader's first row and the boundary of an in-flight older page.
+    // The cache above remains the exact server tail for the next delta.
+    if (same && windowState?.startIndex <= prior.start && page.start >= prior.start
+      && page.start <= prior.end && page.end >= prior.end
+      && (keep || this._olderPageTicket?.isCurrent() || windowState.startIndex < prior.start)) {
+      let prefix = this.$.messages.slice(0, page.start - windowState.startIndex);
+      page = { ...page, start: windowState.startIndex, hasBefore: windowState.hasOlder, messages: [...prefix, ...page.messages] };
+    } else {
+      this._chatRequests.windowReplaced();
+    }
     let messages = this._cleanLoadedMessages(page.messages || []);
     this.$.messageWindow = this._messageWindowFromPage({ ...page, messages });
     this.$.messages = messages;
@@ -2575,9 +2636,13 @@ export class AgentChat extends Symbiote {
   }
 
   _prependVisibleMessageWindow(page = {}) {
+    let current = this.$.messageWindow;
+    if (!sameChatWindow(page, this._pageCache) || page.end !== current?.startIndex) return;
     let messages = this._cleanLoadedMessages(page.messages || []);
     if (!messages.length) return;
-    let nextWindow = this._messageWindowFromPage({ ...page, messages });
+    let nextWindow = this._messageWindowFromPage({
+      ...page, end: current.end, total: current.totalItems, hasAfter: current.hasNewer,
+    });
     this._assertWindowBoundaries(nextWindow, { ...page, messages });
     let nextMessages = [...messages, ...(this.$.messages || [])];
     this.$.messageWindow = nextWindow;
@@ -2610,12 +2675,13 @@ export class AgentChat extends Symbiote {
     if (!ticket) return false;
     try {
       let page = await this._fetchMessagePage(chatId, {}, { signal: ticket.signal });
-      if (!ticket.isCurrent() || page.unchanged) return false;
+      if (!ticket.isCurrent()) return false;
+      if (page.unchanged) return false;
       if (page.meta) this._applyLoadedChatMeta(page.meta);
       if (detail.final && this._pendingAgentTitleChatId === chatId) {
         let full = page.keys ? await fetchFullChat(chatId, { signal: ticket.signal }) : page;
         if (!ticket.isCurrent()) return false;
-        this._applyAgentGeneratedChatTitle(chatId, full.messages || []);
+        this._applyAgentGeneratedChatTitle(chatId, full.messages || [], page.control);
       }
       this._replaceVisibleMessageWindow(page);
       return true;
@@ -2735,15 +2801,23 @@ export class AgentChat extends Symbiote {
     if (!prompt) return;
     // A second Enter while the new chat is being created would create a second chat.
     if (this._creatingChat) return;
+    let adapter = this.$.chatAdapter || 'pool';
     let sendParams = this._getChatSendParams();
     let persistedParams = this._getPersistedChatParams(sendParams);
     let requestChatTitle = !chatId;
+    let checkpoint = this._pageCache?.control;
+    let draftText = this.$.inputVal;
+    let draftContext = this.$.attachedContext;
+    let draftProjectId = dashState.activeProjectId;
+    // A late create or settings response must not consume another composer's draft.
+    let ownsDraft = () => !this._teardown.signal.aborted && draftProjectId === dashState.activeProjectId
+      && chatId === (this._loadedChatId || dashState.activeChatId)
+      && (Boolean(overridePrompt) || (draftText === this.$.inputVal && draftContext === this.$.attachedContext));
 
     // Auto-create chat on first message (quick-start flow)
     if (!chatId) {
       this._creatingChat = true;
       try {
-        let adapter = this.$.chatAdapter || 'pool';
         let routeParams = parseQuery(getRoute().query || '');
         let projectId = dashState.activeProjectId || routeParams.project || null;
         let project = projectId ? (dashState.projectHistory || []).find(p => p.id === projectId) : null;
@@ -2751,8 +2825,10 @@ export class AgentChat extends Symbiote {
         // Include current chatParams (provider, model, etc.) in the new chat
         let createPayload = { ...persistedParams, adapter, projectId, name };
         let data = await postJson('/api/chats', createPayload);
+        if (!ownsDraft()) return;
         if (data.ok) {
           chatId = data.id;
+          checkpoint = data.control;
           this._pendingAgentTitleChatId = chatId;
           // The new chat is the one on screen: its first load refreshes it and keeps the message being sent.
           this._shownChatId = chatId;
@@ -2764,7 +2840,7 @@ export class AgentChat extends Symbiote {
           return;
         }
       } catch (err) {
-        this._showChatNotice('chat.createFailed', err, { retry: false });
+        if (ownsDraft()) this._showChatNotice('chat.createFailed', err, { retry: false });
         return;
       } finally {
         this._creatingChat = false;
@@ -2778,14 +2854,25 @@ export class AgentChat extends Symbiote {
       persistedParams = this._getPersistedChatParams(sendParams);
     }
     if (changedParams && chatId) {
-      fetch('/api/chats/update', {
+      let update = fetch('/api/chats/update', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ id: chatId, ...persistedParams })
       });
+      if (portalCycle) {
+        try {
+          let response = await update;
+          if (!response.ok) throw new Error('Cannot save chat settings.');
+          checkpoint = (await response.json()).control;
+          if (!ownsDraft()) return;
+        } catch (error) {
+          if (ownsDraft()) this._showChatNotice('chat.loadFailed', error);
+          return;
+        }
+      }
     }
 
-    let attachedContext = overridePrompt ? [] : (this.$.attachedContext || []);
+    let attachedContext = overridePrompt ? [] : (draftContext || []);
     let attachedFiles = extractAttachedFilePaths(attachedContext);
     if (attachedFiles.length) {
       let existingFiles = Array.isArray(sendParams.files) ? sendParams.files : [];
@@ -2801,7 +2888,11 @@ export class AgentChat extends Symbiote {
     this._sendRunId = sendRunId;
 
     this._snapshotVoiceResponseBaseline();
-    this._appendVisibleMessages([{ role: 'user', text: prompt }], { persisted: true });
+    let clientRequestId = portalCycle ? crypto.randomUUID() : null;
+    let confirmed = false;
+    this._appendVisibleMessages([{
+      role: 'user', text: prompt, ...(clientRequestId ? { requestId: clientRequestId } : {}),
+    }], { persisted: !portalCycle });
     if (!overridePrompt) {
       this.$.inputVal = '';
       this.$.attachedContext = []; // Clear context after send
@@ -2814,8 +2905,14 @@ export class AgentChat extends Symbiote {
 
     try {
       // Persist: a failure here ends the stop mode below instead of leaving it on.
-      await postJson('/api/chats/message', { chatId, role: 'user', text: prompt });
-      let adapter = this.$.chatAdapter || 'pool';
+      if (portalCycle) {
+        sendParams.clientRequestId = clientRequestId;
+        await editHistory(chatCommand, checkpoint, {
+          chatId, requestId: clientRequestId, kind: 'user/message', text: prompt,
+          ...(restartTaskId ? { restartTaskId } : {}),
+        });
+        confirmed = true;
+      } else await postJson('/api/chats/message', { chatId, role: 'user', text: prompt });
       let reply = '';
       let structuredEvents = null;
 
@@ -2828,7 +2925,7 @@ export class AgentChat extends Symbiote {
 
         // _sendViaWs handles thinking block, final messages, and persistence
       } else {
-        this._appendVisibleMessages([{ role: 'system', text: tPortal('text.processing') }]);
+        if (!portalCycle) this._appendVisibleMessages([{ role: 'system', text: tPortal('text.processing') }]);
         this._setBackgroundActive(true);
 
         let payload = {
@@ -2838,12 +2935,18 @@ export class AgentChat extends Symbiote {
           chatId,
         };
         if (!payload.timeout) payload.timeout = 300;
-        let res = await fetch('/api/adapter/run', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(payload),
-        });
-        let data = await res.json();
+        let data;
+        if (portalCycle) {
+          data = await runDirect(payload);
+          if (data.error || data.status === 'error') throw new Error(data.error || tPortal('chat.runFailed'));
+        } else {
+          let res = await fetch('/api/adapter/run', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+          });
+          data = await res.json();
+        }
         if (this._chatRequests.isOpen(chatId)) {
           this.$.messages = this.$.messages.filter(m => m.text !== tPortal('text.processing'));
         }
@@ -2858,8 +2961,8 @@ export class AgentChat extends Symbiote {
       }
 
       // If we got structured events from HTTP adapter, render them
-      let messagesToPersist = this.$.messages;
-      if (adapter !== 'pool') {
+      if (!portalCycle && adapter !== 'pool') {
+        let messagesToPersist = this.$.messages;
         let generatedMessages = [];
         if (structuredEvents?.length) {
           for (let block of structuredEvents) {
@@ -2886,13 +2989,6 @@ export class AgentChat extends Symbiote {
           messagesToPersist = this._applyAgentGeneratedChatTitle(chatId, this.$.messages);
           this.$.messages = messagesToPersist;
         }
-      } else {
-        // Pool adapter: Handler in _sendViaWs already merged the final result
-        // into the last streamed agent message. Nothing to do here.
-      }
-
-      // Persist the full chat state (pool adapter persists inside _sendViaWs handler)
-      if (adapter !== 'pool') {
         await fetch('/api/chats/messages', {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
@@ -2904,6 +3000,14 @@ export class AgentChat extends Symbiote {
       }
     } catch (err) {
       if (this._chatRequests.isOpen(chatId)) {
+        if (portalCycle && !confirmed) {
+          this.$.messages = this.$.messages.filter(row => row.requestId !== clientRequestId);
+          if (!overridePrompt && !this.$.inputVal && !this.$.attachedContext?.length) {
+            this.$.inputVal = draftText;
+            this.$.attachedContext = attachedContext;
+            this._getComposer()?.setValue?.(draftText);
+          }
+        }
         let notice = runFailureNotice(err?.reason, err?.message);
         this._showChatNotice(notice.failedKey, new Error(notice.detail), { retry: notice.retry });
       }
@@ -2924,7 +3028,7 @@ export class AgentChat extends Symbiote {
     return this._applyAgentGeneratedChatTitle(chat?.id, messages);
   }
 
-  _applyAgentGeneratedChatTitle(chatId, messages = []) {
+  _applyAgentGeneratedChatTitle(chatId, messages = [], checkpoint = this._pageCache?.control) {
     if (!chatId || this._pendingAgentTitleChatId !== chatId) return messages;
     let index = messages.findLastIndex(message => message?.role === 'agent' && message.text);
     if (index < 0) return messages;
@@ -2933,6 +3037,14 @@ export class AgentChat extends Symbiote {
     if (!parsed.title) return messages;
 
     this._pendingAgentTitleChatId = '';
+    if (portalCycle) {
+      editHistory(chatCommand, checkpoint, {
+        chatId, kind: 'chat/title', requestId: crypto.randomUUID(),
+      }).catch(error => {
+        if (this._chatRequests.isOpen(chatId)) this._showChatNotice('chat.loadFailed', error);
+      });
+      return messages;
+    }
     let nextMessages = [...messages];
     nextMessages[index] = { ...nextMessages[index], text: parsed.text };
     this._saveAgentGeneratedChatTitle(chatId, parsed.title, nextMessages);
@@ -3018,6 +3130,7 @@ export class AgentChat extends Symbiote {
   }
 
   _handleExternalChatUpdate(detail = {}) {
+    if (portalCycle) return;
     let chatId = detail?.id || null;
     let activeChatId = this._loadedChatId || dashState.activeChatId || null;
     if (!chatId || chatId !== activeChatId) return;
@@ -3083,13 +3196,31 @@ export class AgentChat extends Symbiote {
     }
   }
 
-  async _loadChat(chatId) {
+  /** Restore the composer only in the panel where the draft was written. */
+  _setDraft({ inputVal = '', attachedContext = [] } = {}) {
+    this._ac?.hide();
+    this.$.inputVal = inputVal;
+    this.$.attachedContext = attachedContext;
+  }
+
+  /** @param {string | null} chatId The new-chat composer has no id until its first send. */
+  _switchDraft(chatId) {
+    let previous = this._loadedChatId ?? null;
+    if (chatId === previous || (this._creatingChat && !previous && chatId === this._shownChatId)) return;
+    let { inputVal, attachedContext } = this.$;
+    if (inputVal || attachedContext?.length) this._drafts.set(previous, { inputVal, attachedContext });
+    this._setDraft(this._drafts.get(chatId));
+    this._drafts.delete(chatId);
+  }
+
+  async _loadChat(chatId, { filterChanged = false } = {}) {
     let canonical = dashState.chats?.find(item => item.previousChatIds?.includes(chatId));
     if (canonical) {
       dashState.activeChatId = canonical.id;
       updateParams({ chat: canonical.id });
       chatId = canonical.id;
     }
+    this._switchDraft(chatId ?? null);
     this._pageCache = null;
     this._loadedChatId = chatId;
     this._renderStageHistory();
@@ -3098,19 +3229,19 @@ export class AgentChat extends Symbiote {
     let refresh = Boolean(chatId) && chatId === this._shownChatId;
     if (chatId) this._setChatLoadState(refresh ? 'refreshing' : 'loading');
     if (!refresh) {
+      if (portalCycle) this._pendingAgentTitleChatId = '';
       this._shownChatId = null;
       this.$.messageWindow = null;
       this.$.messages = [];
     }
     this._delegation.stop();
     this._delegationBoard = null;
-    // Clean up any active voice recording
-    this._removeVoicePreview();
-    this._audioRecorder.cancel();
-    this._syncVoiceControls();
-    // Reset sending state — each chat manages its own task lifecycle independently.
-    // The correct state will be restored below if the chat has a pendingTaskId.
-    this._setSending(false, { speak: false });
+    if (!filterChanged) {
+      this._removeVoicePreview();
+      this._audioRecorder.cancel();
+      this._syncVoiceControls();
+      this._setSending(false, { speak: false });
+    }
     if (!chatId) {
       this._setChatLoadState('idle');
       this.$.chatName = tPortal('text.newChat');
@@ -3127,30 +3258,51 @@ export class AgentChat extends Symbiote {
     }
 
     try {
-      let page = await this._fetchMessagePage(chatId, {}, { signal: view.signal });
+      let page = portalCycle
+        ? await this._followMessageWindow(chatId, view)
+        : await this._fetchMessagePage(chatId, {}, { signal: view.signal });
       if (!view.isCurrent()) return;
       let chat = page.meta ?? await fetchChatMeta(chatId, { signal: view.signal });
       if (!view.isCurrent()) return;
-      this._applyLoadedChatMeta(chat);
       this._chatLoadPending = false;
-      this._replaceVisibleMessageWindow(page);
+      if (!portalCycle) {
+        this._applyLoadedChatMeta(chat);
+        this._replaceVisibleMessageWindow(page);
+      }
       this._shownChatId = chatId;
       this._setChatLoadState('ready');
 
       // Resume pending task if exists (e.g. browser was reloaded mid-chat)
-      if (chat.pendingTaskId) {
+      if (chat.pendingTaskId && (!portalCycle || ['running', 'queued'].includes(page.control?.status))) {
         this._setSending(true);
         this._wsClient.resume(chatId, chat.pendingTaskId);
-      } else {
+      } else if (!filterChanged) {
         this._focusInput();
       }
       
     } catch (err) {
       if (isAbortError(err) || !view.isCurrent()) return;
+      if (portalCycle && [401, 403, 404].includes(err.status)) {
+        this._discardChatWindow(err);
+        return;
+      }
       console.error('[AgentChat] Catch error:', err);
       // A failed reload keeps the messages on screen; a chat that never loaded shows the failure with Retry.
       this._setChatLoadState(refresh ? 'ready' : 'failed', err);
     }
+  }
+
+  _discardChatWindow(error) {
+    this._chatRequests.dispose();
+    this._chatRequests = createChatRequests();
+    this._pageCache = null;
+    this._shownChatId = null;
+    this._activeTaskId = '';
+    this.$.messageWindow = null;
+    this.$.messages = [];
+    this.$.activeGoal = null;
+    this._setSending(false, { speak: false });
+    this._setChatLoadState('failed', error);
   }
 
   /**

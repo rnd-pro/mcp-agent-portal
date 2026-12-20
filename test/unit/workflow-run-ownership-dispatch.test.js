@@ -23,6 +23,7 @@ describe('workflow run ownership dispatch', () => {
         updatedAt: silentSince,
       });
 
+      let reconciledAt = fx.now;
       await fx.reconcile(fx.runtimeTasks([{
         id: 'task-dead',
         pid: fx.deadPid(),
@@ -32,6 +33,7 @@ describe('workflow run ownership dispatch', () => {
 
       assert.equal(fx.runOf('run-dead').status, 'error');
       assert.equal(fx.runOf('run-dead').lostReason, 'exited');
+      assert.equal(fx.runOf('run-dead').completedAt, reconciledAt);
     });
 
     it('does not mark a run lost while its worker process is alive and inside the ceiling', async () => {
@@ -102,19 +104,17 @@ describe('workflow run ownership dispatch', () => {
   });
 
   describe('one executor per worktree', () => {
-    beforeEach(() => {
+    async function expectHeld(columnId, force) {
+      let cardId = 'worktree-card';
       fx.now = 100 * MINUTE;
-      fx.plantCard('worktree-card');
-      fx.plantRun('worktree-card', 'run-prior', {
+      fx.plantCard(cardId, { columnId });
+      fx.plantRun(cardId, 'run-prior', {
         status: 'error',
         taskIds: ['task-prior'],
         startedAt: fx.now,
         updatedAt: fx.now,
         stage: 'execute',
       });
-    });
-
-    it('holds a new execute dispatch while the previous worker still runs on the card', async () => {
       fx.sg.commit([
         {
           op: 'set',
@@ -131,13 +131,26 @@ describe('workflow run ownership dispatch', () => {
 
       await assert.rejects(
         fx.service.orchestrateWorkItem({
-          cardId: 'worktree-card',
+          cardId,
           delegate: false,
+          force,
         }, {}),
         error => error.admissionTransient === true && /live executor/.test(error.message),
       );
-      let runs = Object.values(fx.sg.get('workflowRuns') ?? {}).filter(run => run.cardId === 'worktree-card');
+      let runs = Object.values(fx.sg.get('workflowRuns') ?? {}).filter(run => run.cardId === cardId);
       assert.equal(runs.length, 1, 'no second run was started');
+      return cardId;
+    }
+
+    it('holds a new execute dispatch while the previous worker still runs on the card', async () => {
+      await expectHeld('in-progress', false);
+    });
+
+    it('waits to audit until the executor exits, even if dispatch was forced', async () => {
+      let cardId = await expectHeld('quality-audit', true);
+      fx.sg.del('tasks/task-prior', 'test:worker-exited');
+      let accepted = await fx.service.orchestrateWorkItem({ cardId, delegate: false }, {});
+      assert.equal(accepted.run.roleRouting.stage, 'audit');
     });
   });
 

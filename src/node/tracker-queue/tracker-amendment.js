@@ -5,8 +5,9 @@
 // previewed (`expectedFingerprint`) or between reading and writing it (every input field is guarded).
 import { tryFileLock } from '../ops/file-lock.js';
 import { inputSnapshot } from './input-revision.js';
-import { rowGuard } from './tracker-claim.js';
-import { findTask } from './tracker-rows.js';
+import { claimedRow } from './tracker-claim.js';
+
+/** @typedef {import('./tracker-rows.js').TrackerTask} TrackerTask */
 
 const ACTIVE_STATES = new Set([
   'claimed',
@@ -31,17 +32,21 @@ const ACTIVE_STATES = new Set([
 
 /**
  * @param {object} context
- * @param {import('./task-sources.js').TrackerTaskSource} context.source
+ * @param {(task: TrackerTask, patch: Record<string, string>) => Promise<void>} context.writeRow
+ * @param {(task: TrackerTask) => boolean} context.assignedHere
+ * @param {string} context.owner
  * @param {import('./tracker-rows.js').TrackerFieldMap} context.fields
  * @param {Record<string, string>} [context.cardFields]
  * @param {string[]} context.inputFields
  * @param {ReturnType<typeof import('./queue-journal.js').createQueueJournal>} context.journal
  * @param {string} context.lockPath the queue's poll lock
  * @param {number} context.lockStaleMs
- * @param {() => Promise<{tasks: import('./tracker-rows.js').TrackerTask[]}>} context.readTasks
+ * @param {() => Promise<{tasks: TrackerTask[]}>} context.readTasks
  * @returns {(args: {taskId: string, patch: ScopeAmendment, expectedFingerprint?: string|null}) => Promise<AmendmentResult>}
  */
-export function createAmendment({ source, fields, cardFields = {}, inputFields, journal, lockPath, lockStaleMs, readTasks }) {
+export function createAmendment(context) {
+  let { fields, cardFields = {}, inputFields, journal, lockPath, lockStaleMs } = context;
+  let { readTasks, writeRow, assignedHere, owner } = context;
   let rowFields = {
     title: fields.title,
     body: fields.description,
@@ -92,12 +97,13 @@ export function createAmendment({ source, fields, cardFields = {}, inputFields, 
           reason: 'not_running',
         };
       }
-      let task = findTask((await readTasks()).tasks, taskId, entry.rowKey);
-      if (!task) {
-        return {
-          ok: false,
-          reason: 'row_missing',
-        };
+      let { tasks } = await readTasks();
+      let task = claimedRow(tasks, entry);
+      if (!task && !tasks.some(row => row.taskId === taskId)) {
+        return { ok: false, reason: 'row_missing' };
+      }
+      if (!task || task.claim?.owner !== owner || !assignedHere(task)) {
+        return { ok: false, reason: 'stale_revision' };
       }
       let current = inputSnapshot(task.fields, inputFields).fingerprint;
       if (expectedFingerprint && current !== expectedFingerprint) {
@@ -115,15 +121,8 @@ export function createAmendment({ source, fields, cardFields = {}, inputFields, 
           fingerprint: current,
         };
       }
-      let guard = {
-        ...rowGuard(task, fields),
-        ...Object.fromEntries(inputFields.map(name => [
-          name,
-          String(task.fields[name] ?? ''),
-        ])),
-      };
       try {
-        await source.updateRow(task.rowKey, mapped, guard);
+        await writeRow(task, mapped);
       } catch (error) {
         if (error?.code !== 'row_changed') throw error;
         return {
