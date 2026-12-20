@@ -166,7 +166,7 @@ import {
 import { projectTabsFor } from './project-tabs.js';
 import { lastConversationMessage } from './chat-events/chat-event.js';
 import { mergeSkillSelections, normalizeSkillSelections, storedSkillSelections } from './team-memory/skill-assignment.js';
-import { admissionHold } from './runtime-continuity/admission-hold.js';
+import { admissionHold, beginBoardAdmission } from './runtime-continuity/admission-hold.js';
 import { TESTING_MODES, testingDecisionBlock } from './workflow-stage-prompt.js';
 import { queueEntryDropOps } from './workflow-queue-drop.js';
 
@@ -707,6 +707,18 @@ function transientAdmissionError(message) {
   let error = new Error(message);
   error.admissionTransient = true;
   return error;
+}
+
+async function withBoardAdmission(boardId, action) {
+  let release = beginBoardAdmission();
+  if (!release) {
+    throw transientAdmissionError(`Workflow board ${boardId} is not accepting orchestration during a runtime drain.`);
+  }
+  try {
+    return await action();
+  } finally {
+    release();
+  }
 }
 
 function recoverySummary(cards) {
@@ -11083,6 +11095,13 @@ export function createWorkflowBoardService(opts = {}) {
       { cardId },
     );
     if (!orchestrateGate.ok) return orchestrateGate;
+    return withBoardAdmission(
+      args.boardId ?? args.board_id ?? 'workflow',
+      () => orchestrateAdmittedWorkItem(args, context, principal, cardId),
+    );
+  }
+
+  async function orchestrateAdmittedWorkItem(args, context, principal, cardId) {
     let actor = principal.label;
     let card = getCard(cardId);
     let board = ensureBoard(args.boardId ?? args.board_id ?? card.boardId);
@@ -11181,6 +11200,15 @@ export function createWorkflowBoardService(opts = {}) {
             + `Wait for that worker to exit before starting ${stageAction}.`,
         );
       }
+    }
+    // Preflight can yield while a runtime drain takes the hold.
+    if (admissionHold()) {
+      throw transientAdmissionError(`Workflow board ${board.id} is not accepting orchestration during a runtime drain.`);
+    }
+    // Another caller may have created the run while the runtime task check was pending.
+    existingRun = activeRunForCard(card.id);
+    if (existingRun && !args.force) {
+      return { ok: true, card, run: existingRun, idempotent: true, sideEffects: [] };
     }
     let ts = now();
     let runId = textOrNull(effectiveArgs.runId ?? effectiveArgs.run_id) ?? nextId(makeId, 'run');
@@ -13245,46 +13273,52 @@ export function createWorkflowBoardService(opts = {}) {
       artifactRevision: auditArtifactRevision,
       checksOf: cardId => stateGraph.get(`workflowChecks/${cardId}`) ?? null,
       async delegateReview({ card, agent, prompt, context }) {
-        let pm = context.proxyManager ?? proxyManager;
-        if (!pm?.requestFromChild) return { taskId: null, chatId: null, routing: null, error: 'Agent Pool is not connected.' };
-        // A distinct reviewer session: a new child chat of the card's chat (so the reviewer agent runs,
-        // not the chat default), read-only tools, the audit stage route. It waits for capacity in Agent
-        // Pool's queue like any run (no admission id: the pool keeps it).
-        let parentChatId = textOrNull(card.entityRefs?.chatId);
-        if (!parentChatId) return { taskId: null, chatId: null, routing: null, error: 'The card has no chat to review from.' };
-        let prepared = await prepareDelegateTaskCall(pm, 'delegate_task', {
-          prompt,
-          parent_chat_id: parentChatId,
-          project_id: card.projectId ?? null,
-          cwd: cardWorkingDir(card),
-          agent_slug: agent,
-          stage: 'audit',
-          read_only: true,
-          context_mode: 'auto',
-          admission_project: card.projectId ?? null,
-          work_item: cardWorkItem(card),
-        }, { source: WORKFLOW_SOURCE, stateGraph, orchestration });
-        let result = await pm.requestFromChild('agent-pool', 'tools/call', {
-          name: 'delegate_task',
-          arguments: prepared.args,
-        }, 600_000);
-        let taskId = result?.isError ? null : extractTaskIdFromDelegateResult(result);
-        if (taskId) {
-          stateGraph.merge(`tasks/${taskId}`, {
-            kind: 'workflow-review-task',
-            source: WORKFLOW_SOURCE,
+        return withBoardAdmission(card.boardId, async () => {
+          let pm = context.proxyManager ?? proxyManager;
+          if (!pm?.requestFromChild) {
+            return { taskId: null, chatId: null, routing: null, error: 'Agent Pool is not connected.' };
+          }
+          // A distinct reviewer session: a new child chat of the card's chat (so the reviewer agent runs,
+          // not the chat default), read-only tools, the audit stage route. It waits for capacity in Agent
+          // Pool's queue like any run (no admission id: the pool keeps it).
+          let parentChatId = textOrNull(card.entityRefs?.chatId);
+          if (!parentChatId) {
+            return { taskId: null, chatId: null, routing: null, error: 'The card has no chat to review from.' };
+          }
+          let prepared = await prepareDelegateTaskCall(pm, 'delegate_task', {
+            prompt,
+            parent_chat_id: parentChatId,
+            project_id: card.projectId ?? null,
+            cwd: cardWorkingDir(card),
+            agent_slug: agent,
+            stage: 'audit',
+            read_only: true,
+            context_mode: 'auto',
+            admission_project: card.projectId ?? null,
+            work_item: cardWorkItem(card),
+          }, { source: WORKFLOW_SOURCE, stateGraph, orchestration });
+          let result = await pm.requestFromChild('agent-pool', 'tools/call', {
+            name: 'delegate_task',
+            arguments: prepared.args,
+          }, 600_000);
+          let taskId = result?.isError ? null : extractTaskIdFromDelegateResult(result);
+          if (taskId) {
+            stateGraph.merge(`tasks/${taskId}`, {
+              kind: 'workflow-review-task',
+              source: WORKFLOW_SOURCE,
+              chatId: prepared.chatId ?? null,
+              projectId: card.projectId,
+              workflowCardId: card.id,
+            }, WORKFLOW_SOURCE);
+            if (prepared.chatId) stateGraph.updateChatTask(prepared.chatId, taskId);
+          }
+          return {
+            taskId,
             chatId: prepared.chatId ?? null,
-            projectId: card.projectId,
-            workflowCardId: card.id,
-          }, WORKFLOW_SOURCE);
-          if (prepared.chatId) stateGraph.updateChatTask(prepared.chatId, taskId);
-        }
-        return {
-          taskId,
-          chatId: prepared.chatId ?? null,
-          routing: result?.structuredContent?.routing ?? null,
-          error: taskId ? null : (result?.content?.[0]?.text || 'Delegation failed.'),
-        };
+            routing: result?.structuredContent?.routing ?? null,
+            error: taskId ? null : (result?.content?.[0]?.text || 'Delegation failed.'),
+          };
+        });
       },
       finalAnswerText: (taskIds, runtimeTasks) => workerFinalAnswerText({ taskIds }, runtimeTasks),
       runtimeTasks: () => readStateGraphRuntimeTasks(),

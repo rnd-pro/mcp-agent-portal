@@ -233,6 +233,10 @@ export function createTrackerQueue(options) {
   });
 
   async function dispatch(entry, task, result) {
+    if (claimsHeld()) {
+      skip(result, task, 'paused');
+      return;
+    }
     let sessionId;
     try {
       ({ sessionId } = await dispatcher.start({
@@ -310,6 +314,10 @@ export function createTrackerQueue(options) {
         if (!task.claim || !assignedHere(task) || changed
             || (task.status !== active.lastStatus && !retryStart)) {
           await release(active, task, 'released', 'Task changed before dispatch');
+          return;
+        }
+        if (claimsHeld()) {
+          skip(result, task, 'paused');
           return;
         }
         if (retryStart) await writeRow(task, claimStartPatch());
@@ -425,6 +433,10 @@ export function createTrackerQueue(options) {
           alert('missing_fields', `The task source has no ${missing.join(', ')} field; nothing is claimed until it does.`);
           continue;
         }
+        if (claimsHeld()) {
+          skip(result, fresh, 'paused');
+          continue;
+        }
         // The claim intent is journaled before the write: a restart in the settle window finds its own claim.
         pending = journalIntent(fresh, entry);
         let written = await writeClaim(fresh, observedAt, pending.token);
@@ -469,6 +481,10 @@ export function createTrackerQueue(options) {
         updatedAt: now(),
       }, startPatch);
       journal.put(claimed);
+      if (claimsHeld()) {
+        skip(result, fresh, 'paused');
+        continue;
+      }
       if (Object.keys(startPatch).length) {
         try {
           await writeRow(fresh, startPatch);

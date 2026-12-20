@@ -5,7 +5,7 @@
 // next generation resumes the session. Nothing is killed: a task that does not reach a checkpoint before
 // the deadline is reported unsettled, and the caller decides (an activation stops there).
 import { normalizeWorkflowRunInput } from '../../iso/workflow-board.js';
-import { clearAdmissionHold, setAdmissionHold } from './admission-hold.js';
+import { clearAdmissionHold, setAdmissionHold, settleBoardAdmissions } from './admission-hold.js';
 
 const LIVE_RUN_STATUSES = new Set([
   'requested',
@@ -23,6 +23,8 @@ const LIVE_RUN_STATUSES = new Set([
  * @property {number} deadlineAt
  * @property {number} settledAt
  * @property {'drained'|'deadline'} outcome
+ * @property {boolean} intakeSettled
+ * @property {boolean} boardSettled
  * @property {{tasks: number, runs: number, suspendRequested: number, suspended: number, finished: number, unsettled: number, queuedBefore: number, queuedAfter: number}} counts
  * @property {{suspended: string[], finished: string[], unsettled: string[], refused: string[]}} taskIds
  */
@@ -43,7 +45,7 @@ function toolJson(result) {
  * @param {object} options
  * @param {object} options.stateGraph
  * @param {(name: string, args: object) => Promise<object>} options.callPool an Agent Pool tool call
- * @param {{pause: (reason: string) => void, resume: () => void}} [options.intake] the tracker intake
+ * @param {{pause: (reason: string) => Promise<void>|void|null, resume: () => void}} [options.intake] the tracker intake
  * @param {() => number} [options.now]
  * @param {(ms: number) => Promise<void>} [options.sleep]
  * @param {number} [options.pollMs]
@@ -63,6 +65,21 @@ export function createRuntimeDrain({
   let queuedCount = () => Object.keys(collection('workflowQueueEntries')).length;
   /** @type {DrainRecord|null} */
   let active = null;
+  let owner = null;
+  let releasing = false;
+
+  async function settleBeforeDeadline(pending, deadlineAt) {
+    if (!pending) return true;
+    let timer;
+    try {
+      return await Promise.race([
+        Promise.resolve(pending).then(() => true),
+        new Promise(resolve => { timer = setTimeout(() => resolve(false), Math.max(0, deadlineAt - now())); }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
 
   // Board runs of the drained tasks keep a suspension record: when the task stops at its checkpoint the
   // reconcile settles the run as stopped (suspended) and queues the card again for resume.
@@ -118,83 +135,109 @@ export function createRuntimeDrain({
      * @returns {Promise<DrainRecord>}
      */
     async drain({ drainId, reason, deadlineMs, generation = null, activationId = null }) {
-      if (active) throw new Error(`A runtime drain (${active.id}) is already in progress.`);
+      if (!drainId) throw new Error('A runtime drain needs an id.');
+      if (owner) throw new Error(`A runtime drain (${owner}) is already in progress.`);
       let startedAt = now();
       setAdmissionHold({
         reason,
         drainId,
         since: startedAt,
       });
-      intake?.pause(reason);
-      let queuedBefore = queuedCount();
-      let taskIds = runningTaskIds();
-      let requested = [];
-      let refused = [];
-      for (let taskId of taskIds) {
-        try {
-          let answer = toolJson(await callPool('suspend_task', {
-            task_id: taskId,
-            reason,
-          }));
-          (answer?.requested ? requested : refused).push(taskId);
-        } catch {
-          refused.push(taskId);
+      owner = drainId;
+      try {
+        let deadlineAt = startedAt + deadlineMs;
+        let intakePending = intake?.pause(reason);
+        let intakeSettled = false;
+        let boardSettled = false;
+        let admissionsSettled = await settleBeforeDeadline(
+          Promise.all([
+            Promise.resolve(intakePending).then(() => { intakeSettled = true; }),
+            settleBoardAdmissions().then(() => { boardSettled = true; }),
+          ]), deadlineAt,
+        );
+        let queuedBefore = queuedCount();
+        let taskIds = admissionsSettled ? runningTaskIds() : [];
+        let requested = [];
+        let refused = [];
+        for (let taskId of taskIds) {
+          try {
+            let answer = toolJson(await callPool('suspend_task', {
+              task_id: taskId,
+              reason,
+            }));
+            (answer?.requested ? requested : refused).push(taskId);
+          } catch {
+            refused.push(taskId);
+          }
         }
+        let runs = markRuns(requested, reason, startedAt);
+        while (classify(taskIds).unsettled.length && now() < deadlineAt) await sleep(pollMs);
+        let settled = classify(taskIds);
+        /** @type {DrainRecord} */
+        let record = {
+          id: drainId,
+          generation,
+          activationId,
+          reason,
+          startedAt,
+          deadlineAt,
+          settledAt: now(),
+          outcome: !admissionsSettled || settled.unsettled.length ? 'deadline' : 'drained',
+          intakeSettled,
+          boardSettled,
+          counts: {
+            tasks: taskIds.length,
+            runs,
+            suspendRequested: requested.length,
+            suspended: settled.suspended.length,
+            finished: settled.finished.length,
+            unsettled: settled.unsettled.length,
+            queuedBefore,
+            queuedAfter: queuedCount(),
+          },
+          taskIds: {
+            ...settled,
+            refused,
+          },
+        };
+        stateGraph.commit([
+          {
+            op: 'set',
+            path: `runtimeContinuity/drains/${drainId}`,
+            value: record,
+          },
+        ], 'runtime-drain', { durable: true });
+        active = record;
+        return record;
+      } catch (error) {
+        clearAdmissionHold(drainId);
+        owner = null;
+        intake?.resume();
+        throw error;
       }
-      let runs = markRuns(requested, reason, startedAt);
-      let deadlineAt = startedAt + deadlineMs;
-      while (classify(taskIds).unsettled.length && now() < deadlineAt) await sleep(pollMs);
-      let settled = classify(taskIds);
-      /** @type {DrainRecord} */
-      let record = {
-        id: drainId,
-        generation,
-        activationId,
-        reason,
-        startedAt,
-        deadlineAt,
-        settledAt: now(),
-        outcome: settled.unsettled.length ? 'deadline' : 'drained',
-        counts: {
-          tasks: taskIds.length,
-          runs,
-          suspendRequested: requested.length,
-          suspended: settled.suspended.length,
-          finished: settled.finished.length,
-          unsettled: settled.unsettled.length,
-          queuedBefore,
-          queuedAfter: queuedCount(),
-        },
-        taskIds: {
-          ...settled,
-          refused,
-        },
-      };
-      stateGraph.commit([
-        {
-          op: 'set',
-          path: `runtimeContinuity/drains/${drainId}`,
-          value: record,
-        },
-      ], 'runtime-drain', { durable: true });
-      active = record;
-      return record;
     },
     /**
      * End the hold without a handover: withdraw the suspension requests not reached yet and resume intake.
      * Runs that already stopped at their checkpoint are queued again by the board as usual.
      */
     async release() {
-      if (!active) return;
-      for (let taskId of active.taskIds.unsettled) {
-        await callPool('suspend_task', {
-          task_id: taskId,
-          release: true,
-        }).catch(() => {});
+      if (!owner) return;
+      if (!active || releasing) throw new Error(`A runtime drain (${owner}) is already in progress.`);
+      releasing = true;
+      try {
+        for (let taskId of active.taskIds.unsettled) {
+          await callPool('suspend_task', {
+            task_id: taskId,
+            release: true,
+          }).catch(() => {});
+        }
+        active = null;
+        clearAdmissionHold(owner);
+        owner = null;
+        intake?.resume();
+      } finally {
+        releasing = false;
       }
-      active = null;
-      clearAdmissionHold();
-      intake?.resume();
     },
   };
 }

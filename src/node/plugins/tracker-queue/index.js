@@ -20,7 +20,8 @@ export const singleton = true;
 
 let timer = null;
 let running = false;
-let polling = false;
+/** @type {Promise<void>|null} */
+let polling = null;
 let tickNow = null;
 /** @type {{ since: number, message: string } | null} */
 let authRequired = null;
@@ -108,6 +109,7 @@ export function pauseIntake(reason) {
     since: Date.now(),
     reason,
   };
+  return polling;
 }
 
 export function resumeIntake() {
@@ -267,13 +269,11 @@ export async function init(portalAPI, config, scope) {
     installationId: installation.installationId,
     stateDir: queueStateDir,
     fence: runtimeFence(),
-    claimsHeld: () => ownerPause !== null,
+    claimsHeld: () => ownerPause !== null || intakePaused !== null,
     onAlert,
   });
 
-  let tick = async () => {
-    if (polling || intakePaused) return;
-    polling = true;
+  let poll = async () => {
     try {
       let result = await queue.poll();
       if (!result.busy) noteAuthOutcome(null, onAlert);
@@ -297,9 +297,12 @@ export async function init(portalAPI, config, scope) {
       };
       noteAuthOutcome(error, onAlert);
       console.error('[tracker-queue] poll failed:', error.message);
-    } finally {
-      polling = false;
     }
+  };
+  let tick = () => {
+    if (polling || intakePaused) return polling ?? Promise.resolve();
+    polling = poll().finally(() => { polling = null; });
+    return polling;
   };
   let baseMs = config.pollIntervalMs ?? 60_000;
   // A source with a daily request budget stretches the interval so the queue leaves room for agents.
