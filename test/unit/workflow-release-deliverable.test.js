@@ -8,6 +8,8 @@ import { DEFAULT_WORKFLOW_BOARD_ID } from '../../src/iso/workflow-board.js';
 import { StateGraph } from '../../src/node/state-graph.js';
 import { createWorkflowBoardService } from '../../src/node/workflow-board-service.js';
 import { humanPrincipal } from '../../src/node/server/principal.js';
+import { auditSnapshot, initAuditRepository } from './support/audit-repository.js';
+import { workingRevision } from '../../src/node/project-graph/technical-context.js';
 
 // The autonomous release tail after a passed audit: a card closes as delivered on its verified result. The
 // tail never commits or merges; a card with code keeps its worktree for an explicit commit.
@@ -18,6 +20,7 @@ describe('release tail follows the deliverable', () => {
   let idSeq;
   let calls;
   let service;
+  let auditRepo;
 
   function createService({ gate, ahead = 0 }) {
     calls = [];
@@ -102,7 +105,9 @@ describe('release tail follows the deliverable', () => {
 
   // A card in quality-audit whose audit an independent reviewer signed (with `releaseFloor`, also the
   // clean-diff and hygiene floor of the publish stage), with its finished audit run.
-  function plantAuditedCard(id, { worktree = false, deliverable, releaseFloor = false } = {}) {
+  async function plantAuditedCard(id, { worktree = false, deliverable, releaseFloor = false } = {}) {
+    auditRepo ??= initAuditRepository(path.join(tmpDir, 'audit-repo'));
+    let baseSha = (await workingRevision(auditRepo)).sha;
     service.createOrUpdateCard({
       id,
       title: `Card ${id}`,
@@ -111,6 +116,7 @@ describe('release tail follows the deliverable', () => {
       projectId: 'agent-portal',
       domain: 'backend',
       owner: 'orchestrator',
+      cwd: auditRepo,
       acceptanceCriteria: [
         'Done',
       ],
@@ -140,7 +146,8 @@ describe('release tail follows the deliverable', () => {
       ...card.metadata,
       ...(worktree ? {
         worktree: {
-          path: `/wt/${id}`,
+          path: auditRepo,
+          baseSha,
           branch: `agent-portal/${id}`,
           baseRef: 'main',
           repoRoot: tmpDir,
@@ -173,21 +180,27 @@ describe('release tail follows the deliverable', () => {
           startedAt: 900,
           updatedAt: 950,
           completedAt: 950,
+          auditRevision: await auditSnapshot({ ...card, metadata }),
           leaseOwner: 'code-reviewer',
         },
       },
     ], 'test:plant-audited');
   }
 
-  function drive() {
+  function drive(audits = []) {
+    // These fixtures model a completed audit with an explicit reviewer verdict.
+    let tasks = new Map(audits.map(id => [`task-${id}`, {
+      id: `task-${id}`, status: 'completed', events: [{ text: 'COMPLETION_PROOF: PASS' }],
+    }]));
     return service.reconcileWorkflowRuntimeTasks({
       boardId: DEFAULT_WORKFLOW_BOARD_ID,
-    }, new Map(), {
+    }, tasks, {
       drive: true,
     });
   }
 
   beforeEach(() => {
+    auditRepo = null;
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'release-deliverable-'));
     sg = new StateGraph({
       snapshotPath: path.join(tmpDir, 'state.json'),
@@ -226,18 +239,18 @@ describe('release tail follows the deliverable', () => {
         hygiene: true,
       },
     });
-    plantAuditedCard('no-code', {
+    await plantAuditedCard('no-code', {
       worktree: true,
     });
 
-    await drive();
+    await drive(['no-code']);
     await decideNoCommit('no-code');
     let result = await drive();
 
     assert.equal(service.getCard('no-code').columnId, 'done');
     assert.equal(service.getCard('no-code').metadata.worktree, undefined);
     assert.deepEqual(calls, [
-      'remove /wt/no-code',
+      `remove ${auditRepo}`,
     ]);
     assert.ok(result.releaseTail.closed.includes('no-code'));
   });
@@ -251,12 +264,12 @@ describe('release tail follows the deliverable', () => {
       },
       ahead: 1,
     });
-    plantAuditedCard('committed', {
+    await plantAuditedCard('committed', {
       worktree: true,
       releaseFloor: true,
     });
 
-    await drive();
+    await drive(['committed']);
 
     assert.equal(service.getCard('committed').columnId, 'quality-audit', 'the card is not closed before the commit decision');
     assert.equal(service.getCard('committed').metadata.commitDecisionPending.runId, 'run-committed');
@@ -271,12 +284,12 @@ describe('release tail follows the deliverable', () => {
         reason: 'not a git work tree',
       },
     });
-    plantAuditedCard('result-only', {
+    await plantAuditedCard('result-only', {
       deliverable: 'result',
     });
-    plantAuditedCard('undeclared');
+    await plantAuditedCard('undeclared');
 
-    await drive();
+    await drive(['result-only', 'undeclared']);
     await decideNoCommit('result-only');
     await decideNoCommit('undeclared');
     await drive();

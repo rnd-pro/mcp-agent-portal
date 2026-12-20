@@ -88,7 +88,10 @@ export function orchestratorPositionBlock(card, { columnId, auditColumnId }) {
     '- Before repeating execution, identify new evidence and the concrete correction or changed route. Do not repeat a stalled plan. If the same blocker persists, consult or report the blocker and wait without naming a stage.',
     auditColumnId ? '- send it to the audit, or audit it again: request `NEXT_STAGE: audit`;' : '',
     '- On a handoff, put `WORKFLOW_RESULT:` before the final standalone stage directive.',
-    '- after a passing audit, finish with `complete_card` and a reason. Git is a separate guarded action;',
+    '- after a passing audit, use `commit_review` and `commit_card` only when changes need committing;',
+    '- after the authorized commit, immediately call `complete_card` with a reason;',
+    '- `complete_card` also closes a no-commit result;',
+    '- if interrupted after committing, retry `complete_card` on this card. Do not repeat Git operations;',
     '- discard it: `WORKFLOW_RESULT: rejected`.',
     outcome ? `Outcome to decide on:\n${outcome}` : '',
   ].filter(Boolean).join('\n');

@@ -6,6 +6,8 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { createBoardHarness } from './fixtures/orchestration-board.js';
+import { scopeRevision } from '../../src/node/owner-controls/independent-audit.js';
+import { workingContentRevision } from '../../src/node/project-graph/technical-context.js';
 
 // P5 option B (4A.8): every stage the policy lists in readOnlyStages gets the worktree check the
 // independent audit has, because a shell command can write without an edit tool.
@@ -63,10 +65,29 @@ describe('read-only stage worktree check', () => {
       toColumnId: 'quality-audit',
       reason: 'Ready for review.',
     });
-    await harness.service.orchestrateWorkItem({ cardId, force: true });
+    if (harness.runOf(cardId)?.roleRouting?.stage !== 'audit') {
+      await harness.service.orchestrateWorkItem({ cardId, force: true });
+    }
     let run = harness.runOf(cardId);
     assert.equal(run.routing.stage, 'audit');
     return run;
+  }
+
+  function auditTasks(run) {
+    return new Map(run.taskIds.map(id => [id, {
+      id, status: 'completed', completedAt: 2000,
+      events: [{ text: 'Looks good.\nCOMPLETION_PROOF: PASS' }],
+    }]));
+  }
+
+  function enableAutonomousAudit() {
+    harness.service.updateWorkflowBoard({
+      mode: 'autonomous',
+      automation: {
+        publishMode: 'after_audit',
+        daemonFloorSignWaiver: { approver: 'local-human', reason: 'Test board' },
+      },
+    }, { gatedBy: 'board.control' });
   }
 
   it('pins a read-only stage checkout and fails the run that changed it', async () => {
@@ -96,5 +117,42 @@ describe('read-only stage worktree check', () => {
     let settled = harness.sg.get(`workflowRuns/${run.id}`);
     assert.equal(settled.status, 'completed');
     assert.deepEqual([settled.readOnlyCheck.changed, settled.readOnlyCheck.after], [false, settled.readOnlyCheck.before]);
+  });
+
+  it('does not sign content changed after the audit finished', async () => {
+    let run = await auditing('ro3');
+    assert.ok(run.auditRevision?.artifactRevision);
+    await harness.finish('ro3', 'Looks good.\nCOMPLETION_PROOF: PASS');
+    fs.appendFileSync(path.join(run.readOnlyCheck.cwd, 'page.md'), 'changed after review\n');
+    enableAutonomousAudit();
+    await harness.service.reconcileWorkflowRuntimeTasks(
+      { boardId: harness.board.id }, auditTasks(run), { drive: true },
+    );
+    let card = harness.service.getCard('ro3');
+    assert.equal(card.metadata?.resultAudit, undefined);
+    let checks = harness.sg.get('workflowChecks/ro3')?.checks;
+    assert.notEqual(checks?.audit?.status, 'passed');
+    assert.notEqual(card.columnId, 'done');
+  });
+
+  it('records the pinned revision when an unchanged audit passes', async () => {
+    let run = await auditing('ro4');
+    await harness.finish('ro4', 'Looks good.\nCOMPLETION_PROOF: PASS');
+    let before = harness.service.getCard('ro4');
+    assert.equal(scopeRevision(before), run.auditRevision.scopeRevision);
+    let revision = await workingContentRevision(
+      before.metadata.worktree.path, before.metadata.worktree.baseSha,
+    );
+    assert.equal(revision, run.auditRevision.artifactRevision);
+    enableAutonomousAudit();
+    await harness.service.reconcileWorkflowRuntimeTasks(
+      { boardId: harness.board.id }, auditTasks(run), { drive: true },
+    );
+    let card = harness.service.getCard('ro4');
+    let checks = harness.sg.get('workflowChecks/ro4')?.checks;
+    assert.equal(checks?.audit?.artifactRevision, run.auditRevision.artifactRevision);
+    if (card.metadata?.resultAudit) {
+      assert.equal(card.metadata.resultAudit.artifactRevision, run.auditRevision.artifactRevision);
+    }
   });
 });

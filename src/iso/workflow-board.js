@@ -1116,7 +1116,11 @@ export function listWorkflowGateIds() {
   return [...GATE_PREDICATES.keys()];
 }
 
-function checkFailed(value) {
+/**
+ * @param {unknown} value
+ * @returns {boolean}
+ */
+export function checkFailed(value) {
   if (value === false) return true;
   if (value === null || value === undefined || value === true) return false;
   if (typeof value === 'object') return checkFailed(value.status);
@@ -1974,6 +1978,10 @@ export function normalizeWorkflowRunInput(input = {}, opts = {}) {
     // The Project Graph technical context step of the run (project-graph/technical-findings.js summary):
     // phase, revision, commands and findings counts, or null when the stage has none.
     technicalContext: input.technicalContext && typeof input.technicalContext === 'object' ? { ...input.technicalContext } : null,
+    verification: input.verification && typeof input.verification === 'object'
+      ? { ...input.verification } : null,
+    auditRevision: input.auditRevision && typeof input.auditRevision === 'object'
+      ? { ...input.auditRevision } : null,
     // A read-only stage run's checkout check (workflow-read-only-check.js): the pinned working revision,
     // the revision when it ended and whether it changed; null for other runs.
     readOnlyCheck: normalizeReadOnlyCheck(input.readOnlyCheck),

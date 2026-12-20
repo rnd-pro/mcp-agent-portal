@@ -10,6 +10,7 @@ import { StateGraph } from '../../src/node/state-graph.js';
 import { createWorkflowBoardService } from '../../src/node/workflow-board-service.js';
 import { agentPrincipal, humanPrincipal } from '../../src/node/server/principal.js';
 import { reviewedCommitMessage } from '../../src/node/workflow-commit-gate.js';
+import { workingContentRevision } from '../../src/node/project-graph/technical-context.js';
 import { __testing as worktreeTesting } from '../../src/node/workflow-worktree.js';
 
 // A captured-call stub for the worktree git ops, so these tests exercise the SERVICE's orchestration of
@@ -337,10 +338,19 @@ describe('per-card worktree isolation (service wiring)', () => {
   });
 
   // A commit stub whose sha follows the call count, so each commit is distinguishable.
-  function rebuildWithCommitStub() {
+  function rebuildWithCommitStub({ real = false } = {}) {
     ({ stub, calls } = makeWorktreeStub({
       commitWorktree: async ({ worktreePath, approval, title }) => {
         calls.push({ op: 'commit', worktreePath, approval, title });
+        if (real) {
+          let git = (...args) => execFileSync('git', [
+            '-c', 'user.name=test', '-c', 'user.email=test@example.invalid',
+            '-c', 'commit.gpgsign=false', ...args,
+          ], { cwd: worktreePath, encoding: 'utf8' }).trim();
+          git('add', '--', ...approval.paths);
+          git('commit', '-q', '-m', reviewedCommitMessage(approval, 'pub-retry'));
+          return { ok: true, committed: true, sha: git('rev-parse', 'HEAD'), paths: approval.paths };
+        }
         let sha = `commit${calls.filter(c => c.op === 'commit').length}`;
         return { ok: true, committed: true, sha, paths: approval.paths, leftOutside: [], checks: approval.checks };
       },
@@ -400,15 +410,21 @@ describe('per-card worktree isolation (service wiring)', () => {
   });
 
   it('a retry of an already committed approval returns the recorded commit without a second commit', async () => {
-    rebuildWithCommitStub();
+    rebuildWithCommitStub({ real: true });
     plantPublishCard('pub-retry');
-    await service.commitCardForCard({ cardId: 'pub-retry' });
+    let subject = 'feat(x): add the x module';
+    let message = reviewedCommitMessage({ message: { subject } }, 'pub-retry');
+    let repo = commitOnReviewedBase('pub-retry', message);
+    execFileSync('git', ['reset', '--soft', 'HEAD^'], { cwd: repo.wtDir });
+    await pointCardAtRepo('pub-retry', repo.wtDir, { ...repo, subject });
+    let first = await service.commitCardForCard({ cardId: 'pub-retry' });
+    assert.equal(first.ok, true);
 
     let retry = await service.commitCardForCard({ cardId: 'pub-retry' });
 
     assert.equal(retry.ok, true);
     assert.equal(retry.idempotent, true);
-    assert.equal(retry.commit.sha, 'commit1');
+    assert.equal(retry.commit.sha, first.commit.sha);
     assert.equal(service.getCard('pub-retry').metadata.publication.commits.length, 1, 'no duplicate entry');
     assert.equal(calls.filter(c => c.op === 'commit').length, 1, 'no second commit');
   });
@@ -430,16 +446,27 @@ describe('per-card worktree isolation (service wiring)', () => {
   }
 
   // Points a planted card at a real worktree and the reviewed base, staged tree and message of that repository.
-  function pointCardAtRepo(id, wtDir, { baseSha, stagedTree, subject }) {
+  async function pointCardAtRepo(id, wtDir, { baseSha, stagedTree, subject }) {
     let card = service.getCard(id);
+    let branch = execFileSync('git', ['symbolic-ref', '--short', 'HEAD'], {
+      cwd: wtDir, encoding: 'utf8',
+    }).trim();
+    let revision = await workingContentRevision(wtDir, baseSha);
     sg.commit([{ op: 'set', path: `workflowCards/${id}`, value: {
       ...card,
       metadata: {
         ...card.metadata,
-        worktree: { ...card.metadata.worktree, path: wtDir },
-        commitApproval: { ...card.metadata.commitApproval, baseSha, stagedTree, message: { subject } },
+        worktree: { ...card.metadata.worktree, path: wtDir, branch, baseSha },
+        commitManifest: ['x.js'],
+        commitApproval: {
+          ...card.metadata.commitApproval, baseSha, stagedTree, paths: ['x.js'], message: { subject },
+          artifactRevision: revision,
+        },
       },
     } }], 'test:point-at-repo');
+    service.createOrUpdateCard({ cardId: id, checks: { audit: {
+      status: 'passed', signedBy: 'code-reviewer', artifactRevision: revision,
+    } } }, humanPrincipal({ id: 'code-reviewer', label: 'code-reviewer' }));
   }
 
   it('a commit whose record was lost is recorded on retry: HEAD carries the reviewed tree and message, nothing is committed again', async () => {
@@ -447,7 +474,7 @@ describe('per-card worktree isolation (service wiring)', () => {
     plantPublishCard('pub-lost');
     let subject = 'feat(x): add the x module';
     let repo = commitOnReviewedBase('pub-lost', reviewedCommitMessage({ message: { subject } }, 'pub-lost'));
-    pointCardAtRepo('pub-lost', repo.wtDir, { baseSha: repo.baseSha, stagedTree: repo.stagedTree, subject });
+    await pointCardAtRepo('pub-lost', repo.wtDir, { ...repo, subject });
 
     let result = await service.commitCardForCard({ cardId: 'pub-lost' });
 
@@ -463,7 +490,7 @@ describe('per-card worktree isolation (service wiring)', () => {
     plantPublishCard('pub-manual');
     let subject = 'feat(x): add the x module';
     let repo = commitOnReviewedBase('pub-manual', 'chore: a hand-made commit');
-    pointCardAtRepo('pub-manual', repo.wtDir, { baseSha: repo.baseSha, stagedTree: repo.stagedTree, subject });
+    await pointCardAtRepo('pub-manual', repo.wtDir, { ...repo, subject });
 
     let result = await service.commitCardForCard({ cardId: 'pub-manual' });
 

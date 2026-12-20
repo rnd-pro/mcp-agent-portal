@@ -70,7 +70,7 @@ import {
   verifyStoredCommitApproval,
 } from './workflow-worktree.js';
 import { probeReleaseGate } from './workflow-board-probes.js';
-import { createCardDelivery } from './workflow-card-delivery.js';
+import { createCardDelivery, resultAuditCheckKey } from './workflow-card-delivery.js';
 import {
   CONTEXT_RETRY_LIMIT,
   orchestratorPositionBlock,
@@ -142,8 +142,11 @@ import { activeGroup, checkedModelChoice, executionOptions } from './resource-po
 import { groupTolerances } from './resource-policy/group-tolerances.js';
 import { createOwnerControls } from './owner-controls/owner-controls.js';
 import { cardUsageShares } from '../iso/workflow-card-facts.js';
-import { auditCloseFailure, auditHolds, independentAuditOf } from './owner-controls/independent-audit.js';
+import {
+  auditCloseFailure, auditHolds, independentAuditOf, scopeRevision,
+} from './owner-controls/independent-audit.js';
 import { handoffPromptBlock } from './owner-controls/handoff.js';
+import { auditEvidence, auditEvidenceBlock } from './owner-controls/audit-evidence.js';
 import { projectTabsFor } from './project-tabs.js';
 import { lastConversationMessage } from './chat-events/chat-event.js';
 import { mergeSkillSelections, normalizeSkillSelections, storedSkillSelections } from './team-memory/skill-assignment.js';
@@ -161,7 +164,12 @@ const WORKFLOW_SOURCE = 'workflow-board';
 // The owner controls' handoff and independent audit records are service-owned as well: an approval a
 // caller could write would close a held card. The orchestrator return counters and markers are the anti-loop
 // cap's state: a card update cannot reset them.
-const SERVICE_OWNED_CARD_METADATA = ['worktree', 'worktreeError', 'executedByAgents', 'implementedByAgents', 'handoff', 'independentAudit', 'publication', 'commitApproval', 'commitDecision', 'commitDecisionPending', 'orchestratorReturns', 'ownerEscalation', 'orchestratorBlock', 'rootConvergenceBreached', 'dependencyDecision'];
+const SERVICE_OWNED_CARD_METADATA = [
+  'worktree', 'worktreeError', 'executedByAgents', 'implementedByAgents', 'handoff',
+  'independentAudit', 'publication', 'commitApproval', 'commitDecision', 'commitDecisionPending',
+  'resultAudit', 'orchestratorReturns', 'ownerEscalation', 'orchestratorBlock',
+  'rootConvergenceBreached', 'dependencyDecision',
+];
 const DEFAULT_EVENT_LIMIT = 50;
 const MAX_EVENT_LIMIT = 200;
 const COMPACT_CARD_LIMIT = 20;
@@ -946,6 +954,13 @@ export function createWorkflowBoardService(opts = {}) {
     return workingContentRevision(cardWorkingDir(card), cardWorktree(card)?.baseSha ?? null);
   }
 
+  async function auditArtifactRevision(card) {
+    let revision = await workingRevision(cardWorkingDir(card));
+    if (!revision || !cardWorktree(card)) return revision;
+    let key = await cardArtifactRevision(card);
+    return key ? { ...revision, key } : null;
+  }
+
   // MAIN and the project orchestrator checkpoints, folded from this board's journal.
   let orchestration = createOrchestrationState({
     stateGraph,
@@ -1443,6 +1458,40 @@ export function createWorkflowBoardService(opts = {}) {
     return isFloor ? 'checks.write.floor' : 'checks.write.basic';
   }
 
+  function retainVerification(record, previous) {
+    let host = previous?.hostVerification;
+    let names = (host?.checks ?? []).filter(name =>
+      JSON.stringify(record.checks[name]) === JSON.stringify(previous?.checks?.[name]));
+    return {
+      ...record,
+      hostVerification: names.length ? { ...host, checks: names } : null,
+      supersededExecutorRunId: previous?.supersededExecutorRunId ?? host?.runId ?? null,
+    };
+  }
+
+  function withHostVerification(record, principal) {
+    let previous = stateGraph.get(`workflowChecks/${record.cardId}`);
+    let retained = retainVerification(record, previous);
+    let run = getRunsForCard(record.cardId)
+      .filter(item => item.status === 'completed'
+        && (item.roleRouting?.stage ?? item.routing?.stage) === 'execute')
+      .sort((a, b) => Number(b.completedAt ?? 0) - Number(a.completedAt ?? 0))[0];
+    let revision = run?.verification?.artifactRevision;
+    let names = Object.entries(record.checks).filter(([name, check]) =>
+      !FLOOR_CHECK_KEYS.has(name) && !['auditWaiver', 'hygiene'].includes(name)
+      && check && typeof check === 'object' && check.runId === run?.id
+      && revision && check.artifactRevision === revision
+      && JSON.stringify(check) !== JSON.stringify(previous?.checks?.[name])).map(([name]) => name);
+    let host = principal.kind === 'human' && run && names.length
+      ? { source: 'host', author: principal.id, runId: run.id, artifactRevision: revision, checks: names }
+      : null;
+    return {
+      ...retained,
+      hostVerification: host ?? retained.hostVerification,
+      supersededExecutorRunId: host?.runId ?? retained.supersededExecutorRunId,
+    };
+  }
+
   // Rights fields present in an input that actually CHANGE the card's current value. Unchanged
   // pass-throughs (e.g. an update_item that re-sends the whole card) are not a rights mutation.
   function changedRightsFields(input, current) {
@@ -1657,6 +1706,7 @@ export function createWorkflowBoardService(opts = {}) {
         now: ts,
         updatedAt: ts,
       });
+      record = withHostVerification(record, principal);
       checks = record.checks;
       ops.push({ op: 'set', path: `workflowChecks/${card.id}`, value: record });
     }
@@ -6663,10 +6713,13 @@ export function createWorkflowBoardService(opts = {}) {
   }
 
   function checksSetOp(cardId, checks, at, principal) {
+    let record = normalizeWorkflowChecksInput({ checks }, {
+      cardId, now: at, updatedAt: at, actor: principal.label,
+    });
     return {
       op: 'set',
       path: `workflowChecks/${cardId}`,
-      value: normalizeWorkflowChecksInput({ checks }, { cardId, now: at, updatedAt: at, actor: principal.label }),
+      value: retainVerification(record, stateGraph.get(`workflowChecks/${cardId}`)),
     };
   }
 
@@ -6979,6 +7032,7 @@ export function createWorkflowBoardService(opts = {}) {
     let result = await removeCardWorktree(card, wt);
     let metadata = { ...asObject(card.metadata) };
     if (result?.kept) return { ...card, metadata: retainedWorktreeMetadata(card.id, metadata, result, at) };
+    metadata.releasedArtifactRevision = metadata.commitDecision?.artifactRevision ?? null;
     delete metadata.worktree;
     return { ...card, metadata };
   }
@@ -7044,7 +7098,11 @@ export function createWorkflowBoardService(opts = {}) {
       // The orchestrator's commit decision closes the card from whichever column it was returned to (the orchestrate
       // column when the orchestrator woke for it): the decision is the audit's hand-off, not a re-run of the audit.
       // escalationHoldsDecidedCard names the escalations that still hold it.
-      if (closeColumnId && latestCard.metadata?.commitDecision && !classifyWorkflowGraph(board).isTerminal(latestCard.columnId)
+      let closeDecision = latestCard.metadata?.commitDecision;
+      let eligible = ['audit', 'publish', 'orchestrate'].includes(cardColumnAction(board, latestCard));
+      if (closeColumnId && closeDecision && eligible
+        && !classifyWorkflowGraph(board).isTerminal(latestCard.columnId)
+        && !(await cardDelivery.completionRefusal(latestCard))
         && !escalationHoldsDecidedCard(latestCard, cardRuns)) {
         let delivery = await resultDocumentDelivery(board, latestCard, cardRuns, runtimeTasks, principal, runtimeNow);
         if (!delivery.close) {
@@ -7052,6 +7110,9 @@ export function createWorkflowBoardService(opts = {}) {
           commitCardOps(card.id, baseVersion, cardOps);
           continue;
         }
+        if (getCard(card.id).version !== baseVersion
+          || await cardDelivery.completionRefusal(latestCard)
+          || getCard(card.id).version !== baseVersion) continue;
         if (delivery.record) latestCard = withResultDelivery(latestCard, delivery.record);
         latestCard = await releaseUnchangedWorktree(latestCard, runtimeNow);
         let decided = runtimeAdvanceCardOps(
@@ -7060,8 +7121,7 @@ export function createWorkflowBoardService(opts = {}) {
           'autonomous_release',
         );
         cardOps.push(...decided.ops);
-        closed.push(card.id);
-        commitCardOps(card.id, baseVersion, cardOps);
+        if (commitCardOps(card.id, baseVersion, cardOps)) closed.push(card.id);
         continue;
       }
       // Audit stage — quality-audit → done. Proof-contract: completed != approved, AND separated
@@ -7096,16 +7156,25 @@ export function createWorkflowBoardService(opts = {}) {
         let latestFinished = finished.sort(
           (a, b) => (Number(a.completedAt ?? a.updatedAt ?? 0) - Number(b.completedAt ?? b.updatedAt ?? 0)),
         ).at(-1);
-        if (latestFinished?.status === 'completed') {
+        if (latestFinished?.status === 'completed' && latestFinished.readOnlyCheck?.changed !== true) {
           let executedBy = textArray(latestCard.metadata?.executedBy);
           let independentlySigned = auditSignedIndependently(checks, executedBy);
           let runVerdict = auditRunVerdict(latestFinished, runtimeTasks);
+          let reviewed = latestFinished.auditRevision;
+          let currentRevision = runVerdict === 'pass' || independentlySigned
+            ? (await auditArtifactRevision(latestCard))?.key ?? null : null;
+          let currentReview = Boolean(currentRevision && reviewed?.artifactRevision === currentRevision
+            && reviewed.scopeRevision === scopeRevision(latestCard));
           // The newest explicit verdict wins: a signature recorded after this run finished stands, while an
           // earlier signature (of a previous revision or audit) yields to this run's explicit PASS or FAIL.
-          let signedAt = Number((checkPassed(checks.audit) ? checks.audit : checks.auditWaiver)?.at ?? 0);
+          let signature = checkPassed(checks.audit) ? checks.audit : checks.auditWaiver;
+          let signedAt = Number(signature?.at ?? 0);
           let runFinishedAt = Number(latestFinished.completedAt ?? latestFinished.updatedAt ?? 0);
-          let signedAfterRun = independentlySigned && signedAt > runFinishedAt;
+          let signedAfterRun = independentlySigned && signedAt > runFinishedAt
+            && Boolean(currentRevision && signature?.artifactRevision === currentRevision
+              && reviewed?.scopeRevision === scopeRevision(latestCard));
           let verdict = runVerdict && !signedAfterRun ? runVerdict : (independentlySigned ? 'pass' : null);
+          if (runVerdict === 'pass' && !currentReview && !signedAfterRun) verdict = null;
           // When the floor is not yet independently signed, the daemon would have to sign it itself —
           // allowed only when the daemon is not an executor of this card, or under an explicit waiver.
           let separation = independentlySigned
@@ -7125,7 +7194,7 @@ export function createWorkflowBoardService(opts = {}) {
           // the one gate before an unsupervised merge would not verify the property it claims.
           let executedByAgents = textArray(latestCard.metadata?.executedByAgents);
           let freshRunPass = runVerdict === 'pass' && !signedAfterRun;
-          let auditorIndependent = freshRunPass && !!auditor
+          let auditorIndependent = freshRunPass && currentReview && !!auditor
             && auditAgents.includes(auditor) && !executedByAgents.includes(auditor);
           // An INDEPENDENT audit pass (a recorded independent signer, or a configured reviewer agent's PASS
           // run) supersedes a lingering needs_audit flag — the fresh pass is authoritative. A bare daemon
@@ -7154,14 +7223,14 @@ export function createWorkflowBoardService(opts = {}) {
               let signed = {
                 status: 'passed',
                 signedBy: auditor,
-                artifactRevision: await cardArtifactRevision(latestCard),
+                artifactRevision: reviewed.artifactRevision,
                 reason: `autonomous mode: independent reviewer ${auditor} reported PASS`,
                 at: runtimeNow,
               };
               checks = { ...checks, audit: signed };
               cardOps.push(checksSetOp(card.id, checks, runtimeNow, principal));
             } else if (independentlySigned) {
-              // Already signed by an independent principal and not superseded by a newer run — nothing to record.
+              // Keep the existing signature and its original revision unchanged.
             } else {
               // Daemon self-sign. Under a waiver, record the approver who accepted the separated-duty
               // bypass so it stays attributable; without one (no recorded executor) it is an ordinary
@@ -7175,8 +7244,23 @@ export function createWorkflowBoardService(opts = {}) {
                   waiver: { approver: separation.waiver.approver },
                 }
                 : daemonSignedCheck('autonomous mode: audit run reported PASS', runtimeNow);
+              signed.artifactRevision = reviewed.artifactRevision;
               checks = { ...checks, audit: signed };
               cardOps.push(checksSetOp(card.id, checks, runtimeNow, principal));
+            }
+            if (runVerdict === 'pass' && currentReview && (!cardWorktree(latestCard) || !needsPublish)) {
+              latestCard = {
+                ...latestCard,
+                metadata: {
+                  ...latestCard.metadata,
+                  resultAudit: {
+                    runId: latestFinished.id,
+                    scopeRevision: reviewed.scopeRevision,
+                    artifactRevision: reviewed.artifactRevision,
+                    checkKey: resultAuditCheckKey(checks),
+                  },
+                },
+              };
             }
             // The audit passed: clear the orchestrator return counters (so a later, unrelated stall starts
             // its own count) and drop a lingering needs_audit flag (the pass is authoritative) so the
@@ -7873,6 +7957,13 @@ export function createWorkflowBoardService(opts = {}) {
         // need debugging, and would satisfy `run_success` dependents off a run that never succeeded.
         let nextRun = normalizeWorkflowRunInput({
           ...run,
+          verification: nextStatus === 'completed'
+            && (run.roleRouting?.stage ?? run.routing?.stage) === 'execute'
+            ? {
+              artifactRevision: (await auditArtifactRevision(latestCard))?.key ?? null,
+              text: String(workerFinalAnswerText(run, runtimeTasks) ?? '').slice(0, 4000),
+            }
+            : run.verification,
           status: nextStatus,
           lostReason: watchdogLost ? watchdogReason : run.lostReason ?? null,
           stopped: stoppedRunOf(run, runtimeTasks),
@@ -8654,6 +8745,9 @@ export function createWorkflowBoardService(opts = {}) {
     if (!verdict.ok) return verdict;
     let refusal = cardDelivery.executorRefusal(card, principal);
     if (refusal) return refusal;
+    if (card.metadata?.commitDecision?.decision === 'committed' && !card.metadata?.commitDecisionPending) {
+      return { ok: false, error: 'already_decided', cardId: card.id };
+    }
     let wt = cardWorktree(card);
     if (!wt) throw new Error(`Workflow card ${card.id} has no isolated worktree to review; run the card in autonomous mode first`);
     let review = asObject(args.commitReview);
@@ -9494,14 +9588,23 @@ export function createWorkflowBoardService(opts = {}) {
     return [...markers];
   }
 
-  // The final answer of the latest run that completed before the card entered its current column: for an
-  // audit, the result under review (a task without code changes leaves no diff to inspect).
-  function resultUnderReview(card) {
+  function resultUnderReview(card, revision, updates) {
     let enteredAt = Number(card.metadata?.enteredColumnAt);
     let tasks = readStateGraphRuntimeTasks();
-    let prior = getRunsForCard(card.id).filter(item => Number(item.startedAt) < enteredAt);
+    let runs = getRunsForCard(card.id);
+    let prior = runs.filter(item => Number(item.startedAt) < enteredAt);
     let run = resultRunOf(prior, tasks);
+    if (resultRunOf(runs, tasks)?.id !== run?.id) return null;
+    if (run?.id === updates?.supersededExecutorRunId) return null;
+    if (run?.verification?.artifactRevision && run.verification.artifactRevision !== revision) return null;
     return run ? workAnswerBlock(run.id, workerFinalAnswer(run, tasks)) : null;
+  }
+
+  async function prepareWorkItemPrompt(card, args = {}) {
+    let isAudit = cardStageAction(ensureBoard(card.boardId), card) === 'audit'
+      || args.action === 'audit' || args.stage === 'audit';
+    let revision = isAudit ? (await auditArtifactRevision(card))?.key ?? null : null;
+    return buildWorkItemPrompt(card, { ...args, auditRevision: revision });
   }
 
   function stageInstructions(board, card) {
@@ -9536,8 +9639,20 @@ export function createWorkflowBoardService(opts = {}) {
       ? `\n\nFile ownership scope:\n${fileScope.map(file => `- ${file}`).join('\n')}`
       : '';
     let preferredAgent = textOrNull(args.agent ?? args.agent_slug ?? card.assignedAgent);
-    let isAudit = cardStageAction(ensureBoard(card.boardId), card) === 'audit' || textOrNull(args.action) === 'audit';
-    let reviewedResult = isAudit ? resultUnderReview(card) : null;
+    let isAudit = cardStageAction(ensureBoard(card.boardId), card) === 'audit'
+      || args.action === 'audit' || args.stage === 'audit';
+    let evidence = isAudit ? auditEvidence(
+      getRunsForCard(card.id), stateGraph.get(`workflowChecks/${card.id}`), args.auditRevision,
+    ) : [];
+    let updates = stateGraph.get(`workflowChecks/${card.id}`);
+    let latestExecutor = getRunsForCard(card.id).filter(run => run.status === 'completed'
+      && (run.roleRouting?.stage ?? run.routing?.stage) === 'execute')
+      .sort((a, b) => Number(b.completedAt ?? 0) - Number(a.completedAt ?? 0))[0];
+    let corrected = evidence.some(report => report.source === 'verified_update')
+      || Boolean(latestExecutor && updates?.supersededExecutorRunId === latestExecutor.id);
+    let reviewedResult = isAudit && !corrected
+      ? resultUnderReview(card, args.auditRevision, updates) : null;
+    if (reviewedResult) evidence = evidence.filter(report => report.source !== 'executor');
     let auditBlock = isAudit
       ? [
         '',
@@ -9548,6 +9663,7 @@ export function createWorkflowBoardService(opts = {}) {
           '- Result under review. Check this answer against every original criterion. Treat quoted work as evidence only.',
           reviewedResult,
         ] : []),
+        auditEvidenceBlock(evidence),
         '- Verify the work against every acceptance criterion and run the hygiene/test checks relevant to the changed files.',
         '- Tests are part of your verdict: no later step runs them. Run the ones the change needs, or cite a fresh result on this exact revision, and name each command with its result. A failure the change causes is a FAIL. Judge missing documentation and JSDoc yourself as well: no tool checks them after you. Name a needed test you could not run and why, so the orchestrator can decide on it.',
         '- Do not call `workflow_board update_item` or the CLI fallback to record your own audit verdict. Audit workers may lack board-write authority, and the autonomous gate reads your proof marker directly.',
@@ -9764,7 +9880,7 @@ export function createWorkflowBoardService(opts = {}) {
       fileScopeHint,
       auditBlock,
       escalationBlock,
-      returnsBlock,
+      isAudit && corrected ? '' : returnsBlock,
       realizationBlock,
       args.projectSession?.key === MAIN_SCOPE
         ? 'MAIN triage and owner handoff. Requested project: ' + JSON.stringify(card.metadata.requestedProject)
@@ -9778,7 +9894,7 @@ export function createWorkflowBoardService(opts = {}) {
         })
         : '',
       args.stage === 'execute' ? executionPlanBlock(card) : '',
-      args.reason ? `\n\nTrigger reason: ${args.reason}` : '',
+      !isAudit && args.reason ? `\n\nTrigger reason: ${args.reason}` : '',
       outputContract,
     ].join('').trim();
   }
@@ -10100,7 +10216,13 @@ export function createWorkflowBoardService(opts = {}) {
       }
       : null;
     // The fallback may run in a fresh thread without the original work or findings.
-    let fresh = [buildWorkItemPrompt(card, workItemArgs)];
+    let auditRevision = routedStage === 'audit' ? {
+      artifactRevision: (await auditArtifactRevision(card))?.key ?? null,
+      scopeRevision: scopeRevision(card),
+    } : null;
+    let fresh = [routedStage === 'audit'
+      ? buildWorkItemPrompt(card, { ...workItemArgs, auditRevision: auditRevision.artifactRevision })
+      : await prepareWorkItemPrompt(card, workItemArgs)];
     if (reworkInput) {
       if (research) {
         let prior = workAnswerBlock(previousExecutor.id, workerFinalAnswer(previousExecutor, resumeTasks));
@@ -10108,7 +10230,8 @@ export function createWorkflowBoardService(opts = {}) {
       }
       fresh.push(reworkDeltaBrief({ ...reworkInput, sessionHoldsBrief: false }));
     }
-    let prompt = resumed ? reworkDeltaBrief(reworkInput) : fresh.join('\n\n');
+    let prompt = resumed && routedStage !== 'audit'
+      ? reworkDeltaBrief(reworkInput) : fresh.join('\n\n');
     let fallbackPrompt = resumed ? fresh.join('\n\n') : null;
     // A card that waited for capacity re-sends the same prompt: the chat keeps it once.
     let lastMessage = lastConversationMessage(stateGraph.getChat(chatId)?.messages);
@@ -10256,6 +10379,7 @@ export function createWorkflowBoardService(opts = {}) {
       routing: result?.structuredContent?.routing ?? null,
       preparation: prepared.preparation ?? null,
       technicalContext: prepared.technicalContext ?? null,
+      auditRevision: taskId ? auditRevision : null,
       projectOrchestrator: projectSession?.record.key ?? null,
       readOnlyCheck: taskId ? readOnlyCheck : null,
       workingDir: cwd,
@@ -10618,6 +10742,7 @@ export function createWorkflowBoardService(opts = {}) {
       technicalContext: technicalContextSummary(delegated.technicalContext) ?? run.technicalContext,
       projectOrchestrator: delegated.projectOrchestrator ?? null,
       readOnlyCheck: delegated.readOnlyCheck ?? run.readOnlyCheck,
+      auditRevision: delegated.auditRevision ?? run.auditRevision,
       sessionChatId: delegated.chatId ?? storedRun?.sessionChatId ?? run.sessionChatId ?? null,
       workingDir: delegated.workingDir ?? run.workingDir,
       sessionContinuity: delegated.sessionContinuity ?? run.sessionContinuity,
@@ -12402,6 +12527,7 @@ export function createWorkflowBoardService(opts = {}) {
     releaseWorkItem,
     orchestrateWorkItem,
     buildWorkItemPrompt,
+    prepareWorkItemPrompt,
     enqueueWorkItem,
     enqueueWorkflowCard,
     listQueueEntries,
@@ -12463,6 +12589,9 @@ export function createWorkflowBoardService(opts = {}) {
       cardWorktree,
       cardBaseRepo,
       cardArtifactRevision,
+      auditArtifactRevision,
+      getRunsForCard,
+      isTerminalCard: card => classifyWorkflowGraph(ensureBoard(card.boardId)).isTerminal(card.columnId),
       persistCardMetadata,
       worktreeOps,
       ensureBoard,
@@ -12528,14 +12657,8 @@ export function createWorkflowBoardService(opts = {}) {
         });
         return enforceRoute(route, { authorization: card.modelAuthorization ?? null });
       },
-      async artifactRevision(card) {
-        let publication = card.metadata?.publication;
-        if (!cardWorktree(card) && publication) {
-          return { key: publication.mergeCommit ?? publication.commit ?? null, dirty: false };
-        }
-        let revision = await workingRevision(cardWorkingDir(card));
-        return cardWorktree(card) ? { ...revision, key: await cardArtifactRevision(card) } : revision;
-      },
+      artifactRevision: auditArtifactRevision,
+      checksOf: cardId => stateGraph.get(`workflowChecks/${cardId}`) ?? null,
       async delegateReview({ card, agent, prompt, context }) {
         let pm = context.proxyManager ?? proxyManager;
         if (!pm?.requestFromChild) return { taskId: null, chatId: null, routing: null, error: 'Agent Pool is not connected.' };

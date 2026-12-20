@@ -56,6 +56,18 @@ describe('orchestrator commit decision on the card that waits for it', () => {
     assert.equal(refusal, null);
   });
 
+  it('allows completion only on the scoped card', () => {
+    assert.equal(
+      decideToolUse(boardEvent({ action: 'complete_card', reason: 'done' }), orchestrateGuard()), null,
+    );
+    assert.match(decideToolUse(
+      boardEvent({ action: 'complete_card', cardId: 'other', reason: 'done' }), orchestrateGuard(),
+    ), /Only reading MCP tools run here/);
+    assert.match(decideToolUse(boardEvent({ action: 'complete_card', reason: 'done' }), orchestrateGuard({
+      commitDecisionCardId: null,
+    })), /Only reading MCP tools run here/);
+  });
+
   it('refuses the commit decision when the card does not wait for it', () => {
     let refusal = decideToolUse(boardEvent({ action: 'commit_card', decision: 'finish' }), orchestrateGuard({
       commitDecisionCardId: null,

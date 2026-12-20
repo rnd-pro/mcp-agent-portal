@@ -56,7 +56,7 @@ function sha256(text) {
 
 /**
  * The revision the findings belong to: HEAD, plus a digest of the uncommitted changes when the tree is
- * dirty (tracked diff, untracked names, sizes and times).
+ * dirty (tracked diff and untracked file contents).
  *
  * @param {string} checkout
  * @returns {Promise<{sha: string, dirty: boolean, digest: string|null, key: string}|null>} null outside git
@@ -66,7 +66,8 @@ export async function workingRevision(checkout) {
   if (!head.ok) return null;
   let sha = head.stdout.trim();
   let status = await git(['status', '--porcelain=v1', '-z', '--untracked-files=all'], checkout, { timeout: 15_000 });
-  if (!status.ok || !status.stdout) {
+  if (!status.ok) return null;
+  if (!status.stdout) {
     return {
       sha,
       dirty: false,
@@ -75,10 +76,21 @@ export async function workingRevision(checkout) {
     };
   }
   let diff = await git(['diff', 'HEAD', '--no-ext-diff', '--binary'], checkout, { timeout: 30_000 });
-  let untracked = status.stdout.split('\0').filter(entry => entry.startsWith('?? ')).map(entry => entry.slice(3));
-  let stamps = await Promise.all(untracked.map(file => fs.stat(path.join(checkout, file))
-    .then(stat => `${file}:${stat.size}:${stat.mtimeMs}`, () => file)));
-  let digest = sha256([status.stdout, diff.stdout, ...stamps].join('\0')).slice(0, 12);
+  if (!diff.ok) return null;
+  let untracked = status.stdout.split('\0')
+    .filter(entry => entry.startsWith('?? ')).map(entry => entry.slice(3));
+  let contents = await Promise.all(untracked.map(async file => {
+    let location = path.join(checkout, file);
+    try {
+      let stat = await fs.lstat(location);
+      let body = stat.isSymbolicLink() ? await fs.readlink(location) : await fs.readFile(location);
+      return `${file}:${sha256(body)}`;
+    } catch {
+      return null;
+    }
+  }));
+  if (contents.some(content => content === null)) return null;
+  let digest = sha256([status.stdout, diff.stdout, ...contents].join('\0')).slice(0, 12);
   return {
     sha,
     dirty: true,

@@ -8,6 +8,7 @@ import { StateGraph } from '../../src/node/state-graph.js';
 import { createWorkflowBoardService } from '../../src/node/workflow-board-service.js';
 import { humanPrincipal } from '../../src/node/server/principal.js';
 import { decideTurn } from './support/sim-orchestrator.js';
+import { initAuditRepository } from './support/audit-repository.js';
 
 // Board chain simulation: drive the REAL reconcile tick (the exact production cycle) over the
 // default autonomous board with a virtual clock and a simulated agent-pool, enumerating worker
@@ -103,7 +104,7 @@ describe('workflow board chain simulation (liveness to quiescence)', () => {
     let tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'workflow-chain-sim-'));
     fs.mkdirSync(path.join(tmpDir, 'chats'), { recursive: true });
     let repo = path.join(tmpDir, 'repo');
-    fs.mkdirSync(repo, { recursive: true });
+    initAuditRepository(repo);
     let sg = new StateGraph({
       snapshotPath: path.join(tmpDir, 'state.json'),
       walPath: path.join(tmpDir, 'state.wal'),
