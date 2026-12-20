@@ -5025,6 +5025,42 @@ export function createWorkflowBoardService(opts = {}) {
     };
   }
 
+  // A handover is a request for MAIN's next eligible turn, never a request to replay work.
+  function wakeMainForHandover(board) {
+    let inbox = orchestratorInboxes.read(MAIN_SCOPE);
+    let pending = inbox.events.some(event => event.type === 'notification'
+      && event.payload?.channel === 'desktop_handover');
+    if (!pending || runningProjectOrchestratorTurn(MAIN_SCOPE) || !proxyManager?.requestFromChild) return;
+    if (!['armed', 'autonomous'].includes(board.mode) || admissionHold()) return;
+
+    // MAIN is shared across boards. An existing admission will carry the pending signal.
+    let mainQueued = Object.values(getCollection(stateGraph, 'workflowQueueEntries')).some(entry => {
+      let card = stateGraph.get(`workflowCards/${entry.cardId}`);
+      return card && isMainCard(card);
+    });
+    if (mainQueued) return;
+
+    let classifier = classifyWorkflowGraph(board);
+    for (let card of workCards()) {
+      if (card.boardId !== board.id || !isMainCard(card) || card.blockers?.length || card.lifecycle === 'blocked'
+        || heldByPause(card.id) || activeRunForCard(card.id) || hasActiveEscalation(card)
+        || classifier.isTerminal(card.columnId) || card.metadata?.awaitingHuman
+        || card.metadata?.orchestratorBlock) continue;
+      if (!allDependenciesSatisfied(card, board, classifier, releasedEdgesFor(card))) continue;
+      let automation = cardStageAutomation(board, card);
+      if (automation.action !== 'orchestrate' || automation.mode === 'manual') continue;
+      let runs = getRunsForCard(card.id);
+      let lastTurn = runs.filter(run => isOrchestratorRun(run)).at(-1);
+      if (lastTurn && !card.metadata?.orchestratorTurn
+        && !normalizeRecoveryFlags(card.recoveryFlags).includes('needs_resume')) continue;
+      let role = chooseStageRole(automation, card);
+      if (role.refused || !isOrchestratorAgent(role.agent)) continue;
+      if (!autoOrchestrationCandidate(board, card).ok) continue;
+      enqueueWorkItem(board, card);
+      return;
+    }
+  }
+
   function compareEvents(a, b) {
     return (a.createdAt - b.createdAt) || a.id.localeCompare(b.id);
   }
@@ -8787,6 +8823,7 @@ export function createWorkflowBoardService(opts = {}) {
       }
       await redriveRefusedAudits(board, principal);
     }
+    if (drive) wakeMainForHandover(board);
     // Autonomous release tail (drive only, opt-in via board.mode==='autonomous'): walk audited cards
     // through quality-audit → done so verified work closes without a human. Runs every
     // drive pass (not just when this pass committed) so a card parked from an earlier pass — its audit
