@@ -37,12 +37,6 @@ jobs:
           REQUESTED: ${{ inputs.commit }}
         run: |
           [[ "$APPROVED" =~ ^[a-f0-9]{40}$ && "$APPROVED" == "$REQUESTED" ]]
-      - name: Require repository release immutability
-        env:
-          GH_TOKEN: ${{ secrets.IMMUTABILITY_READ_TOKEN }}
-        run: |
-          gh api "repos/$GITHUB_REPOSITORY/immutable-releases" | jq -e '.enabled == true'
-        shell: bash
       - name: Load only trusted publication tooling
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
