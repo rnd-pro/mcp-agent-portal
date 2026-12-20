@@ -10,7 +10,8 @@ import { createRuntimeDrain } from './drain.js';
 import { candidateOf, createRuntimeActivation } from './activation.js';
 import { listActivations } from './activation-record.js';
 import { createLoadReconciler } from './load-reconcile.js';
-import { processState } from './release-launch.js';
+import { identityState, readProcessTable } from '../../../packages/agent-pool-mcp/src/operations/process-identity.js';
+import { operationalHealth } from './operational-health.js';
 import { pauseIntake, queueStatus, resumeIntake } from '../plugins/tracker-queue/index.js';
 
 const RECHECK_MS = 5000;
@@ -103,20 +104,39 @@ function createService({ stateGraph, proxyManager, projectRoot, getPort }) {
 
   // A task whose agent process was still alive at load is checked again until the process ends; then the
   // same order as at load decides it (a result, the checkpoint, else lost).
-  let reconcile = createLoadReconciler({
-    ledgerDir: process.env.AGENT_POOL_LEDGER_DIR || path.join(stateDir, 'agent-pool-ledger'),
-    runControlsDir: path.join(stateDir, 'run-controls'),
-  });
+  let recoveryError = null;
   let recheck = setInterval(() => {
-    let tasks = stateGraph.get('tasks') ?? {};
-    let ops = [];
-    for (let [taskId, task] of Object.entries(tasks)) {
-      if (task?.status !== 'running' || task.continuity?.outcome !== 'process_alive') continue;
-      if (processState(task.continuity.process) === 'alive') continue;
-      let decided = reconcile(taskId, task);
-      if (decided.outcome !== 'process_alive') ops.push({ op: 'set', path: `tasks/${taskId}`, value: decided.task });
+    try {
+      if (fence && !fence.isCurrent()) return;
+      let tasks = Object.entries(stateGraph.get('tasks') ?? {}).filter(([, task]) =>
+        task?.status === 'running' && task.continuity?.outcome === 'process_alive');
+      if (tasks.length) {
+        let table = readProcessTable();
+        if (!table.rows.size) throw new Error('The process table is unavailable.');
+        let reconcile = createLoadReconciler({
+          ledgerDir: process.env.AGENT_POOL_LEDGER_DIR || path.join(stateDir, 'agent-pool-ledger'),
+          runControlsDir: path.join(stateDir, 'run-controls'),
+          readTable: () => table,
+        });
+        let ops = [];
+        for (let [taskId, task] of tasks) {
+          let identity = task.continuity.process;
+          if (!Number.isInteger(identity?.pid) || identity.pid <= 0 || !Number.isFinite(identity.startedAt)
+            || typeof identity.name !== 'string' || !identity.name) continue;
+          if (!['gone', 'reused'].includes(identityState(identity, table))) continue;
+          let decided = reconcile(taskId, task);
+          if (decided.outcome !== 'process_alive') {
+            ops.push({ op: 'set', path: `tasks/${taskId}`, value: decided.task });
+          }
+        }
+        if (ops.length) stateGraph.commit(ops, 'runtime-continuity');
+      }
+      recoveryError = null;
+    } catch (error) {
+      let message = error.message ?? String(error);
+      if (recoveryError !== message) console.error('[runtime-continuity] recheck unavailable:', message);
+      recoveryError = message;
     }
-    if (ops.length) stateGraph.commit(ops, 'runtime-continuity');
   }, RECHECK_MS);
   recheck.unref?.();
 
@@ -124,9 +144,9 @@ function createService({ stateGraph, proxyManager, projectRoot, getPort }) {
     if (!proxyManager.servers?.has('agent-pool')) return { name: 'pool', state: 'skipped', detail: 'not configured' };
     try {
       let answer = await callPool('list_tasks', {}, POOL_CHECK_TIMEOUT_MS);
-      return { name: 'pool', state: answer?.isError ? 'failed' : 'ok', detail: null };
+      return { name: 'pool', state: answer?.isError ? 'unavailable' : 'ok', detail: null };
     } catch (error) {
-      return { name: 'pool', state: 'pending', detail: error.message };
+      return { name: 'pool', state: 'unavailable', detail: error.message };
     }
   }
 
@@ -194,6 +214,7 @@ function createService({ stateGraph, proxyManager, projectRoot, getPort }) {
         drain: drain.active,
         activations: listActivations(stateDir).slice(0, 5),
         loadOutcomes: stateGraph.loadOutcomes ?? [],
+        operationalHealth: operationalHealth(stateGraph, { recoveryError }),
       };
     },
     stop() {

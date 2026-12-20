@@ -4,6 +4,7 @@ import 'symbiote-ui/ui/display';
 import 'symbiote-ui/ui/layout';
 import 'symbiote-ui/ui/surface';
 import './runtime-activation-locales.js';
+import './operational-health-locales.js';
 import { tPortal } from '../../common/localization.js';
 import { fetchRuntimeContinuity } from '../../services/runtime-continuity.js';
 import { portalCycle } from '../../services/portal-client.js';
@@ -14,6 +15,30 @@ import './RuntimeCandidate.js';
 
 // While an activation runs the backend restarts: the section keeps asking until the new version answers.
 const FOLLOW_MS = 2000;
+
+const HEALTH_LABELS = new Set([
+  'active', 'waiting', 'process_failure', 'verification_unavailable', 'rework', 'pending_reconciliation',
+  'read_delivery_receipt', 'board_reconcile', 'review_evidence', 'revise_work', 'lease_expired',
+  'delivery_unconfirmed', 'human', 'hold', 'dependency', 'capacity', 'backoff', 'return', 'paused',
+  'run_error', 'audit_hold', 'commit_decision', 'human_reply', 'owner_action', 'upstream_release',
+  'resume', 'timer', 'review', 'worker_exited',
+]);
+
+function healthLabel(value) {
+  if (!value) return '-';
+  return HEALTH_LABELS.has(value) ? tPortal(`operationalHealth.${value}`) : value;
+}
+
+function healthItemsOf(health) {
+  return (health?.items ?? []).map(item => ({
+    id: item.cardId,
+    title: item.title,
+    owner: item.owner ?? '-',
+    state: healthLabel(item.state),
+    waitReason: healthLabel(item.waitReason),
+    recoveryAction: healthLabel(item.recoveryAction),
+  }));
+}
 
 // The runtime version section of Runtime Control: the running build and its health, the staged releases the
 // owner can activate, and the recent activations with their outcome.
@@ -26,6 +51,10 @@ export class RuntimeActivation extends Symbiote {
     activations: [],
     noCandidates: true,
     noActivations: true,
+    healthItems: [],
+    noHealthItems: true,
+    healthCount: '',
+    recheckError: '',
   };
 
   renderCallback() {
@@ -50,7 +79,10 @@ export class RuntimeActivation extends Symbiote {
     clearTimeout(this._follow);
     let view = null;
     try {
-      view = runtimeActivationView(await fetchRuntimeContinuity());
+      let payload = await fetchRuntimeContinuity();
+      view = runtimeActivationView(payload);
+      let health = payload.operationalHealth;
+      let healthItems = healthItemsOf(health);
       this.set$({
         errorText: '',
         runningText: view.runningText,
@@ -59,6 +91,12 @@ export class RuntimeActivation extends Symbiote {
         activations: view.activations,
         noCandidates: view.candidates.length === 0,
         noActivations: view.activations.length === 0,
+        healthItems,
+        noHealthItems: healthItems.length === 0,
+        healthCount: health ? tPortal('operationalHealth.count', {
+          shown: healthItems.length, total: health.total,
+        }) : tPortal('operationalHealth.unavailable'),
+        recheckError: health?.recheckError ?? '',
       });
     } catch (error) {
       this.$.errorText = tPortal('runtimeActivation.loadFailed', {
@@ -84,6 +122,21 @@ RuntimeActivation.template = html`
     <sn-metric process-inner-html="false" variant="stacked"><span slot="label">${tPortal('runtimeActivation.health')}</span><span slot="value" class="rtc-value" ${{ textContent: 'healthText' }}></span></sn-metric>
   </div>
 </sn-card>
+<sn-section-header heading="${tPortal('operationalHealth.title')}"></sn-section-header>
+<div class="rtc-summary-note" ${{ textContent: 'healthCount' }}></div>
+<sn-banner variant="error" ${{ textContent: 'recheckError', '@hidden': '!recheckError' }}></sn-banner>
+<sn-empty-state class="rtc-empty" ${{ '@hidden': '!noHealthItems' }}>${tPortal('operationalHealth.empty')}</sn-empty-state>
+<div class="rtc-instance-list" ${{ itemize: 'healthItems' }}>
+  <template>
+    <sn-card process-inner-html="false" class="rtc-instance">
+      <div class="rtc-instance-head"><span class="rtc-instance-name">{{title}}</span></div>
+      <div class="rtc-value"><span>${tPortal('operationalHealth.state')}</span> · {{state}}</div>
+      <div class="rtc-value"><span>${tPortal('operationalHealth.owner')}</span> · {{owner}}</div>
+      <div class="rtc-value"><span>${tPortal('operationalHealth.wait')}</span> · {{waitReason}}</div>
+      <div class="rtc-value"><span>${tPortal('operationalHealth.action')}</span> · {{recoveryAction}}</div>
+    </sn-card>
+  </template>
+</div>
 <sn-section-header heading="${tPortal('runtimeActivation.candidates')}"></sn-section-header>
 <sn-empty-state class="rtc-empty" ${{ '@hidden': '!noCandidates' }}>${tPortal('runtimeActivation.noCandidates')}</sn-empty-state>
 <div class="rtc-instance-list" ${{ itemize: 'candidates', 'item-tag': 'rc-runtime-candidate' }}></div>
