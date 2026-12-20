@@ -13,8 +13,11 @@ import {
   validateDesktopManifest,
   validVersion,
 } from '../../src/node/runtime-continuity/desktop-candidate-manifest.js';
-import { validateDesktopArchive } from '../../src/node/runtime-continuity/desktop-candidate-archive.js';
+import { builderPaths, checkTree, contentCheck, encodedRustFlags } from './candidate-content.mjs';
+import { validateDesktopArchive, verifyDesktopTree } from '../../src/node/runtime-continuity/desktop-candidate-archive.js';
 import { STATE_SCHEMA_VERSION } from '../../src/node/runtime-continuity/build-identity.js';
+
+const MANIFEST_LIMIT = 32 * 1024 * 1024;
 
 let root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 let desktop = path.join(root, 'desktop');
@@ -23,6 +26,7 @@ let names = [
   '--schema-min', '--schema-max', '--rust-version', '--notes', '--output',
 ];
 
+/** @returns {Record<string, string>} */
 function options() {
   let args = process.argv.slice(2);
   let result = {};
@@ -38,10 +42,19 @@ function options() {
   return result;
 }
 
+/**
+ * @param {string[]} args
+ * @param {string} [cwd]
+ * @returns {string}
+ */
 function git(args, cwd = root) {
   return execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
 }
 
+/**
+ * @param {string} commit
+ * @returns {void}
+ */
 function cleanSource(commit) {
   if (git(['rev-parse', 'HEAD']) !== commit ||
     git(['status', '--porcelain', '--untracked-files=normal', '--ignore-submodules=none'])) {
@@ -62,6 +75,7 @@ function cleanSource(commit) {
   }
 }
 
+/** @returns {Promise<void>} */
 async function main() {
   let args = options();
   let commit = args['--commit'];
@@ -70,7 +84,18 @@ async function main() {
   let min = Number(args['--schema-min']);
   let max = Number(args['--schema-max']);
   let nodeHash = await fileSha256(process.execPath);
-  let rust = execFileSync('rustc', ['--version'], { encoding: 'utf8' }).trim();
+  /** @type {NodeJS.ProcessEnv} */
+  let env = {
+    ...process.env,
+    PATH: `${path.dirname(process.execPath)}:${process.env.PATH}`,
+    npm_config_offline: 'true',
+    CARGO_NET_OFFLINE: 'true',
+  };
+  let rust = execFileSync(env.RUSTC || env.CARGO_BUILD_RUSTC || 'rustc', ['--version'], {
+    cwd: path.join(desktop, 'src-tauri'),
+    env,
+    encoding: 'utf8',
+  }).trim();
   if (!/^[a-f0-9]{40}$/.test(commit) || args['--reviewed-commit'] !== commit ||
     process.platform !== 'darwin' || !['arm64', 'x64'].includes(arch) || process.arch !== arch ||
     !validVersion(version) || args['--node-version'] !== process.versions.node ||
@@ -117,13 +142,13 @@ async function main() {
     lockSha256: await fileSha256(path.join(root, 'package-lock.json')),
     packages,
   };
-  let env = {
-    ...process.env,
-    PATH: `${path.dirname(process.execPath)}:${process.env.PATH}`,
-    npm_config_offline: 'true',
-    CARGO_NET_OFFLINE: 'true',
-    PORTAL_STAGE_IDENTITY: JSON.stringify(identity),
-  };
+  env.PORTAL_STAGE_IDENTITY = JSON.stringify(identity);
+  /**
+   * @param {string} command
+   * @param {string[]} parameters
+   * @param {string} [cwd]
+   * @returns {void}
+   */
   function run(command, parameters, cwd = root) {
     execFileSync(command, parameters, { cwd, env, stdio: 'inherit' });
   }
@@ -138,18 +163,39 @@ async function main() {
   }
   run(process.execPath, ['scripts/build-web.js']);
   run(process.execPath, ['desktop/scripts/stage-portal.mjs']);
+  let staged = path.join(desktop, 'src-tauri', 'runtime');
+  let runtimeFiles = new Map();
+  await checkTree(staged, async file => {
+    runtimeFiles.set(path.relative(staged, file), await fileSha256(file));
+  });
   let target = arch === 'arm64' ? 'aarch64-apple-darwin' : 'x86_64-apple-darwin';
   let config = JSON.stringify({ version, bundle: { resources: { 'runtime/': 'runtime/' } } });
   // An isolated Cargo target prevents a previous ignored bundle from becoming the payload.
   let cargoTarget = fs.mkdtempSync(path.join(os.tmpdir(), 'portal-candidate-'));
   try {
     env.CARGO_TARGET_DIR = cargoTarget;
+    let paths = builderPaths(root, cargoTarget);
+    env.CARGO_ENCODED_RUSTFLAGS = encodedRustFlags(paths);
+    let check = contentCheck(paths);
     run(path.join(desktop, 'node_modules', '.bin', 'tauri'), [
       'build', '--config', config, '--target', target, '--bundles', 'app', '--', '--locked', '--offline',
     ], desktop);
     cleanSource(commit);
     let app = path.join(cargoTarget, target, 'release', 'bundle', 'macos', 'Agent Portal.app');
-    let release = readJson(path.join(app, 'Contents', 'Resources', 'runtime', 'agent-portal', 'release.json'));
+    let runtime = path.join(app, 'Contents', 'Resources', 'runtime');
+    await checkTree(app, async file => {
+      if (!file.startsWith(runtime + path.sep)) return check(file);
+      let relative = path.relative(runtime, file);
+      let hash = await fileSha256(file);
+      if (runtimeFiles.get(relative) !== hash) throw new Error('Bundled runtime differs from staging.');
+      // Upstream Node can contain paths from its own build host.
+      if (relative === 'node/bin/node') {
+        if (hash !== nodeHash) throw new Error('Bundled Node executable differs from selected binary.');
+      } else await check(file);
+      runtimeFiles.delete(relative);
+    });
+    if (runtimeFiles.size) throw new Error('Incomplete bundled runtime.');
+    let release = readJson(path.join(runtime, 'agent-portal', 'release.json'));
     validateDesktopManifest(release);
     for (let [key, value] of Object.entries(identity)) {
       if (JSON.stringify(release[key]) !== JSON.stringify(value)) throw new Error('Built identity differs.');
@@ -157,15 +203,24 @@ async function main() {
     fs.mkdirSync(output, { mode: 0o700 });
     try {
       let archive = path.join(output, 'candidate.zip');
-      run('/usr/bin/ditto', ['-c', '-k', '--norsrc', '--noextattr', '--noqtn', '--keepParent', app, archive]);
+      // Strip host extra fields and store links as links so archive validation rejects them.
+      delete env.ZIPOPT;
+      delete env.ZIP;
+      run('/usr/bin/zip', ['-q', '-X', '-y', '-r', archive, path.basename(app)], path.dirname(app));
       validateDesktopArchive(archive);
+      await verifyDesktopTree(archive, path.dirname(app));
+      await check(archive);
       let manifest = {
         ...release,
         notes,
         payload: { bytes: fs.statSync(archive).size, sha256: await fileSha256(archive) },
       };
       validateCandidateManifest(manifest);
-      fs.writeFileSync(path.join(output, 'candidate.json'), `${JSON.stringify(manifest, null, 2)}\n`, { flag: 'wx' });
+      let manifestFile = path.join(output, 'candidate.json');
+      let bytes = Buffer.from(`${JSON.stringify(manifest, null, 2)}\n`);
+      if (bytes.length > MANIFEST_LIMIT) throw new Error('Desktop candidate manifest exceeds 32 MiB.');
+      fs.writeFileSync(manifestFile, bytes, { flag: 'wx' });
+      await check(manifestFile);
       console.log('Unsigned candidate prepared. Offline signing and explicit staging are separate steps.');
     } catch (error) {
       fs.rmSync(output, { recursive: true, force: true });

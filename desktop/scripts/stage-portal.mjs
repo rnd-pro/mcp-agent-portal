@@ -8,6 +8,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { internalReport } from './candidate-content.mjs';
 import { STATE_SCHEMA_VERSION } from '../../src/node/runtime-continuity/build-identity.js';
 import {
   dependencyInventory,
@@ -24,6 +25,7 @@ let runtimeDir = path.join(desktopDir, 'src-tauri', 'runtime');
 let targetDir = path.join(runtimeDir, 'agent-portal');
 
 let PORTAL_ENTRIES = [
+  'LICENSE',
   'index.js',
   'package.json',
   'bin',
@@ -79,8 +81,8 @@ function devDependencyPaths(packageDir) {
 }
 
 /**
- * Copies a folder of a package without the package's development-only dependencies. Symlinks are copied as their
- * targets: the bundler drops linked folders, and node_modules links the symbiote packages from packages/.
+ * Copies a folder of a package without the package's development-only dependencies. Candidates stage linked
+ * Symbiote packages separately from tracked sources and reject other links.
  * @param {string} packageDir
  * @param {string} relative
  * @param {string} to
@@ -95,7 +97,10 @@ function copyProduction(packageDir, relative, to) {
       if (candidate && privateName(path.basename(source))) return false;
       if (candidate && packageDir === portalDir &&
         ['symbiote-ui', 'symbiote-engine'].includes(path.basename(source))) return false;
-      return !devPaths.has(path.relative(packageDir, source).split(path.sep).join('/'));
+      if (devPaths.has(path.relative(packageDir, source).split(path.sep).join('/'))) return false;
+      let stat = fs.lstatSync(source);
+      if (candidate && stat.isSymbolicLink()) throw new Error('Linked production source.');
+      return !stat.isFile() || !internalReport(path.relative(portalDir, source));
     },
   });
 }
@@ -113,7 +118,10 @@ function copyTracked(root, relative, destination) {
   for (let file of files) {
     if (file.split(path.sep).some(name => SKIPPED_NAMES.has(name) || privateName(name))) continue;
     let source = path.join(root, file);
-    if (!fs.lstatSync(source).isFile()) throw new Error(`Unsupported source file: ${file}`);
+    if (internalReport(path.relative(portalDir, source))) continue;
+    if (fs.realpathSync(source) !== source || !fs.lstatSync(source).isFile()) {
+      throw new Error('Unsupported tracked desktop source.');
+    }
     let target = path.join(destination, path.relative(relative, file));
     fs.mkdirSync(path.dirname(target), { recursive: true });
     fs.copyFileSync(source, target);
@@ -166,7 +174,9 @@ fs.mkdirSync(targetDir, { recursive: true });
 
 for (let entry of PORTAL_ENTRIES) {
   if (candidate && entry !== 'dist/web') {
-    if (fs.statSync(path.join(portalDir, entry)).isDirectory()) {
+    let source = path.join(portalDir, entry);
+    if (fs.realpathSync(source) !== source) throw new Error('Linked Portal source.');
+    if (fs.lstatSync(source).isDirectory()) {
       copyTracked(portalDir, entry, path.join(targetDir, entry));
     } else {
       fs.copyFileSync(path.join(portalDir, entry), path.join(targetDir, entry));
@@ -175,7 +185,12 @@ for (let entry of PORTAL_ENTRIES) {
   }
   fs.cpSync(path.join(portalDir, entry), path.join(targetDir, entry), {
     recursive: true,
-    filter: (source) => !SKIPPED_NAMES.has(path.basename(source)),
+    filter: source => {
+      if (SKIPPED_NAMES.has(path.basename(source))) return false;
+      let stat = fs.lstatSync(source);
+      if (candidate && stat.isSymbolicLink()) throw new Error('Linked web asset.');
+      return !stat.isFile() || !internalReport(path.relative(portalDir, source));
+    },
   });
 }
 copyProduction(portalDir, 'node_modules', path.join(targetDir, 'node_modules'));
@@ -200,7 +215,17 @@ fs.copyFileSync(node, nodeTarget);
 fs.chmodSync(nodeTarget, 0o755);
 
 if (candidate) {
-  fs.copyFileSync(path.join(portalDir, 'package-lock.json'), path.join(targetDir, 'package-lock.json'));
+  let lock = path.join(portalDir, 'package-lock.json');
+  if (!fs.lstatSync(lock).isFile()) throw new Error('Invalid Portal lockfile.');
+  fs.copyFileSync(lock, path.join(targetDir, 'package-lock.json'));
+  for (let name of PACKAGES) {
+    let dir = path.join(targetDir, 'packages', name);
+    let expected = candidate.packages[name];
+    if (readJson(path.join(dir, 'package.json')).version !== expected.version ||
+      sha256(fs.readFileSync(path.join(dir, 'package-lock.json'))) !== expected.lockSha256) {
+      throw new Error('Staged package differs from the selected identity.');
+    }
+  }
   let identity = { ...candidate, dependencies: dependencyInventory(targetDir) };
   validateDesktopManifest(identity);
   requireBundledDependencies(targetDir, identity.dependencies);

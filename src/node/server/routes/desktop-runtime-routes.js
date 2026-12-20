@@ -1,14 +1,14 @@
 import { randomUUID } from 'node:crypto';
 
 import { portalStateDir } from '../../ops/portal-paths.js';
-import { stageDesktopCandidate } from '../../runtime-continuity/desktop-candidate.js';
+import { discoverDevelopment, stageDesktopCandidate } from '../../runtime-continuity/desktop-candidate.js';
 import { runtimeContinuity, runtimeIdentity } from '../../runtime-continuity/runtime-continuity.js';
 import { localPageWriteRefusal } from '../network-auth.js';
 import { CAP, derivePrincipal, evaluateIntent } from '../principal.js';
 import { json, parseBody } from './http.js';
 
 /**
- * @param {import('../../runtime-continuity/desktop-candidate.js').DesktopCandidate} candidate
+ * @param {import('../../runtime-continuity/desktop-candidate.js').DevelopmentOffer} candidate
  * @returns {{digest: string, commit: string, version: string, notes: string}}
  */
 function publicCandidate({ digest, commit, version, notes }) {
@@ -36,6 +36,26 @@ export function createDesktopRuntimeRoutes() {
         let body = await parseBody(req, 8192);
         if (!body || typeof body !== 'object') throw new Error('A JSON object is required.');
         let activation = runtimeContinuity()?.activation;
+        if (action === 'discover' || action === 'stage-development') {
+          if (starting || started) throw new Error('A desktop handover is already in progress.');
+          let staging = action === 'stage-development';
+          if (staging && (typeof body.version !== 'string' || !body.version ||
+            typeof body.digest !== 'string' || !/^[a-f0-9]{64}$/.test(body.digest) ||
+            typeof body.commit !== 'string' || !/^[a-f0-9]{40}$/.test(body.commit))) {
+            throw new Error('A Development selection is required.');
+          }
+          preview = null;
+          planning++;
+          try {
+            let candidate = await discoverDevelopment(portalStateDir(), staging ? body : undefined);
+            json(res, { candidate: candidate ? publicCandidate(candidate) : null });
+          } catch {
+            // Never return signed redirect URLs, local paths or untrusted metadata.
+            json(res, { error: staging ? 'Development staging failed. Check for updates again.'
+              : 'Development search incomplete. Check search limits, GitHub access and desktop trust settings.' }, 409);
+          }
+          return;
+        }
         if (action === 'stage') {
           if (starting || started) throw new Error('A desktop handover is already in progress.');
           preview = null;
@@ -141,6 +161,8 @@ export function createDesktopRuntimeRoutes() {
   }
 
   return {
+    'POST /api/runtime/continuity/desktop/discover': route('discover'),
+    'POST /api/runtime/continuity/desktop/stage-development': route('stage-development'),
     'POST /api/runtime/continuity/desktop/stage': route('stage'),
     'POST /api/runtime/continuity/desktop/plan': route('plan'),
     'POST /api/runtime/continuity/desktop/defer': route('defer'),

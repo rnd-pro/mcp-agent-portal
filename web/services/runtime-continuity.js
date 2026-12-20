@@ -29,6 +29,31 @@ function desktopRequest(operation, input) {
   });
 }
 
+export class DevelopmentRequestError extends Error {}
+
+/**
+ * @param {'discover'|'stage-development'} operation
+ * @param {object} input
+ * @returns {Promise<any>}
+ */
+async function developmentRequest(operation, input) {
+  try {
+    return await desktopRequest(operation, input);
+  } catch {
+    throw new DevelopmentRequestError(operation);
+  }
+}
+
+/** @returns {Promise<{candidate: DesktopCandidate|null}>} */
+export function discoverDevelopment() {
+  return developmentRequest('discover', {});
+}
+
+/** @param {DesktopCandidate} candidate @returns {Promise<{candidate: DesktopCandidate}>} */
+export function stageDevelopment({ version, commit, digest }) {
+  return developmentRequest('stage-development', { version, commit, digest });
+}
+
 /**
  * @param {{source: string}} input
  * @returns {Promise<{candidate: DesktopCandidate}>}

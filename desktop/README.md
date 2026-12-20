@@ -119,6 +119,53 @@ The supervisor is tested in symbiote-ui (`cargo test` in `crates/symbiote-deskto
 
 ## macOS desktop candidates
 
+### Development prereleases on GitHub
+
+Protect the default branch and `release/development`, restrict changes to the
+workflows and release settings, and require reviewers for the
+`development-review` and `development-publication` environments. Enable immutable
+releases and restrict the publication environment to the default branch.
+Disable self-approval and restrict who can change environment variables.
+
+Before enabling publication, make the publisher the **only writer** for
+Development tags, drafts, assets and releases. Restrict tag creation and updates
+and remove competing write access from users, apps, tokens and other workflows.
+If you cannot enforce this, leave publication disabled. Actions serializes these
+runs, but GitHub checks and publishes a draft in separate requests. A failed run
+can leave a tag or draft behind. Inspect it before attempting another release.
+
+Configure the following GitHub Actions settings:
+
+- Set repository variables `DEVELOPMENT_NODE_ARM64_SHA256` to the SHA-256 of the
+  Node 24.11.1 arm64 executable and `DEVELOPMENT_RUSTC_VERSION` to the full
+  `rustc --version` output for Rust 1.92.0 on the macOS 15 arm64 runner with Xcode 16.4.
+- In `development-publication`, set variable `DEVELOPMENT_ED25519_PUBLIC_KEY`
+  to the trusted public key in PEM format and secret `IMMUTABILITY_READ_TOKEN`
+  to a token that can read the repository's immutable release setting.
+
+1. Review the full commit, including the root package version. Set
+   `REVIEWED_DEVELOPMENT_SHA` in `development-review` to that SHA. A push to
+   `release/development` triggers [the unsigned build](../.github/workflows/development-build.yml).
+   Approve the matching run to build for Apple silicon.
+2. Download `unsigned-<sha>-<attempt>` from the successful run. Compare the
+   manifest and ZIP hashes with the build log, review both files and
+   [sign offline](#offline-signing). Keep the private key off GitHub.
+3. Independently verify the source commit and build run. Set
+   `APPROVED_DEVELOPMENT_SHA` in `development-publication` to the full approved
+   SHA. Keep this variable scoped to that environment.
+4. Run [Publish Development prerelease](../.github/workflows/development-publish.yml)
+   on the default branch with the build run ID, reviewed SHA and single base64
+   line from `candidate.sig`. Approve only the matching dispatch. The publisher
+   uses Node 24.11.1 and compares the build workflow blob at the approved commit
+   with the default branch revision selected for publication. It verifies the
+   run and artifact digest, limits the outer archive to 2 GiB plus 36 MiB,
+   and checks the offline signature on the manifest (up to 32 MiB) before
+   extracting the signed payload (up to 2 GiB). It verifies the tag and draft
+   assets immediately before publishing and checks the immutable prerelease
+   afterward. Use a fresh `development-<version>` tag for each release.
+
+### Build locally
+
 Use a clean, dedicated checkout of the full commit that has been independently reviewed.
 The four submodules must be initialized at the revisions recorded by that commit. The
 builder uses the selected native Node binary and Rust toolchain, the macOS SDK, and
@@ -149,6 +196,12 @@ and Project Graph receive separate offline npm installs. The Symbiote submodules
 must have no local node_modules directories that could shadow the pinned source.
 Apple distribution signing remains a separate Tauri build configuration.
 
+Candidate staging excludes internal reports and keeps license notices. The builder
+remaps Rust build paths, rejects detected builder paths, links and macOS metadata,
+compares the bundled runtime with staging and verifies the ZIP against the app.
+
+### Offline signing
+
 On the offline signing host, review the manifest and payload before signing with
 the protected Ed25519 key. Keep that key outside the candidate and client.
 
@@ -160,13 +213,25 @@ node desktop/scripts/sign-desktop-candidate.mjs \
 The signer writes candidate.sig and SHA256SUMS. The detached signature covers
 the exact UTF-8 bytes of candidate.json. Checksums alone do not authorize a release.
 
-Provision the corresponding public key as
+### Trust and updates in Runtime Control
+
+Obtain the signing public key independently of the download and provision it as
 `<stateDir>/runtime-continuity/desktop-updates/trusted-public-key.pem`, outside
 the app and candidate. It must be owned by the installation user and must not be
 group- or world-writable. Keep its parent directories protected from other users.
-Stage from the signed local directory or an HTTPS directory containing
-candidate.json, candidate.sig, and candidate.zip. HTTPS redirects and embedded
-credentials are refused. Staging authenticates and extracts the bundle without
-installing it. Runtime Control rechecks the archive and extracted tree before an
-explicitly authorized handover. Preserve the local directory for manual staging
-if the download is unavailable.
+
+In **Runtime Control > Desktop update**, choose **Check Development releases**.
+The app needs a known installed commit. It searches up to 10 pages of 100 public
+releases each from `rnd-pro/mcp-agent-portal` within a 60-second window.
+It checks newer Development prereleases in descending version order against
+the Mac architecture and state schema. Before downloading the ZIP, it compares
+GitHub’s archive size and SHA-256 with the signed manifest. If the last page
+is full and no match is found, the app reports an incomplete search.
+
+Choose **Download and stage Development release** to recheck the selection,
+verify the ZIP and extract it. For manual staging, enter a local folder or HTTPS
+directory containing `candidate.json`, `candidate.sig` and `candidate.zip`, then
+choose **Stage release**. Manual HTTPS sources cannot redirect or embed credentials.
+
+Staging leaves the running app unchanged. Choose **Preview installation** to
+review the handover, then **Install and restart** to authorize activation.

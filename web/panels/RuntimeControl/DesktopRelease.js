@@ -7,9 +7,12 @@ import 'symbiote-ui/ui/surface';
 import { tPortal } from '../../common/localization.js';
 import {
   deferDesktopHandover,
+  DevelopmentRequestError,
+  discoverDevelopment,
   planDesktopHandover,
   readDesktopCommand,
   stageDesktopCandidate,
+  stageDevelopment,
   startDesktopHandover,
 } from '../../services/runtime-continuity.js';
 import './desktop-release-locales.js';
@@ -24,11 +27,14 @@ export class DesktopRelease extends Symbiote {
     status: '',
     error: '',
     canStage: true,
+    canDownload: false,
     canPreview: false,
     canInstall: false,
     canDefer: false,
     hasRetry: false,
     retryText: '',
+    onDiscover: () => this.discover(),
+    onDownload: () => this._offer && this.stage(this._offer),
     onStage: () => this.stage(),
     onPreview: () => this.preview(),
     onInstall: () => this.install(),
@@ -36,6 +42,8 @@ export class DesktopRelease extends Symbiote {
     onRetry: () => this.retry(),
   };
 
+  /** @type {import('../../services/runtime-continuity.js').DesktopCandidate|null} */
+  _offer = null;
   _candidate = null;
   _preview = null;
   _commandId = '';
@@ -48,6 +56,7 @@ export class DesktopRelease extends Symbiote {
     let available = !this.$.busy && !this._pending && !this._started && !this._deferring;
     this.set$({
       canStage: available,
+      canDownload: available && !!this._offer,
       canPreview: available && !!this._candidate,
       canInstall: available && !!this._preview,
       canDefer: available && !!this._preview,
@@ -64,7 +73,10 @@ export class DesktopRelease extends Symbiote {
     try {
       await operation();
     } catch (error) {
-      this.$.error = error.message;
+      this.$.status = '';
+      this.$.error = error instanceof DevelopmentRequestError
+        ? tPortal(error.message === 'discover' ? 'desktopRelease.checkFailed' : 'desktopRelease.downloadFailed')
+        : error.message;
       this._retry = retry;
     } finally {
       this.$.busy = false;
@@ -78,14 +90,35 @@ export class DesktopRelease extends Symbiote {
     this.$.previewText = '';
   }
 
-  stage() {
+  resetSelection() {
+    this._candidate = null;
+    this._offer = null;
+    this.clearPreview();
+    this.set$({ stagedText: '', notes: '' });
+  }
+
+  discover() {
+    if (!this.$.canStage) return;
+    return this.perform(async () => {
+      this.resetSelection();
+      this.$.status = tPortal('desktopRelease.checking');
+      let { candidate } = await discoverDevelopment();
+      this._offer = candidate;
+      this.set$({
+        notes: candidate?.notes || '',
+        status: candidate ? tPortal('desktopRelease.available', candidate) : tPortal('desktopRelease.none'),
+      });
+    });
+  }
+
+  /** @param {import('../../services/runtime-continuity.js').DesktopCandidate|null} [offer] */
+  stage(offer = null) {
     if (!this.$.canStage) return;
     let source = this.ref.source.value.trim();
     return this.perform(async () => {
-      this._candidate = null;
-      this.clearPreview();
-      this.set$({ stagedText: '', notes: '' });
-      let { candidate } = await stageDesktopCandidate({ source });
+      this.resetSelection();
+      if (offer) this.$.status = tPortal('desktopRelease.downloading');
+      let { candidate } = offer ? await stageDevelopment(offer) : await stageDesktopCandidate({ source });
       this._candidate = candidate;
       this.set$({
         stagedText: tPortal('desktopRelease.staged', candidate),
@@ -175,6 +208,14 @@ export class DesktopRelease extends Symbiote {
 DesktopRelease.template = html`
 <sn-section-header heading="${tPortal('desktopRelease.title')}"></sn-section-header>
 <sn-card process-inner-html="false" class="rtc-instance">
+  <div>
+    <sn-button ${{ onclick: 'onDiscover', '@disabled': '!canStage' }}>
+      ${tPortal('desktopRelease.discover')}
+    </sn-button>
+    <sn-button ${{ onclick: 'onDownload', '@hidden': '!canDownload' }}>
+      ${tPortal('desktopRelease.download')}
+    </sn-button>
+  </div>
   <label>${tPortal('desktopRelease.source')}
     <input ref="source" type="text" autocomplete="off" ${{ '@disabled': '!canStage' }}>
   </label>

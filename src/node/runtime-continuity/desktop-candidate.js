@@ -6,6 +6,7 @@ import { pipeline } from 'node:stream/promises';
 import { isDeepStrictEqual } from 'node:util';
 
 import { currentBuildIdentity, readBuildIdentity } from './build-identity.js';
+import { developmentReleases } from './development-releases.js';
 import { readGeneration } from './generation.js';
 import {
   compareVersions,
@@ -81,10 +82,11 @@ function authenticate(bytes, signature, key) {
 /**
  * @param {import('./desktop-candidate-manifest.js').CandidateManifest} manifest
  * @param {string} stateDir
+ * @returns {string|null}
  */
-function compatible(manifest, stateDir) {
+function compatibilityError(manifest, stateDir) {
   if (process.platform !== 'darwin' || manifest.arch !== process.arch) {
-    throw new Error('Desktop candidate target does not match this Mac.');
+    return 'Desktop candidate target does not match this Mac.';
   }
   let current = currentBuildIdentity();
   let generation = readGeneration(stateDir);
@@ -92,11 +94,18 @@ function compatible(manifest, stateDir) {
   let version = generation?.version ?? current.version;
   let commit = generation?.commit ?? current.commit;
   if (!Number.isSafeInteger(schema) || schema < manifest.schema.min || schema > manifest.schema.max) {
-    throw new Error('Desktop candidate does not support the current state schema.');
+    return 'Desktop candidate does not support the current state schema.';
   }
   if (manifest.commit === commit || compareVersions(manifest.version, version) <= 0) {
-    throw new Error('Desktop candidate is stale or would downgrade the installation.');
+    return 'Desktop candidate is stale or would downgrade the installation.';
   }
+  return null;
+}
+
+/** @param {import('./desktop-candidate-manifest.js').CandidateManifest} manifest @param {string} stateDir */
+function compatible(manifest, stateDir) {
+  let reason = compatibilityError(manifest, stateDir);
+  if (reason) throw new Error(reason);
 }
 
 /**
@@ -148,12 +157,17 @@ async function verifyBundle(dir, manifest) {
 }
 
 /**
- * Read a bounded source file or HTTPS response. Redirects are refused.
- * @param {string|URL} source
+ * @typedef {string|URL|((name: string) => Promise<Readable>)} CandidateSource
+ */
+
+/**
+ * Manual HTTPS sources cannot redirect.
+ * @param {CandidateSource} source
  * @param {string} name
  * @returns {Promise<import('node:stream').Readable>}
  */
 async function sourceStream(source, name) {
+  if (typeof source === 'function') return source(name);
   if (typeof source === 'string') {
     let file = path.join(source, name);
     regularFile(file);
@@ -164,8 +178,15 @@ async function sourceStream(source, name) {
   return Readable.fromWeb(response.body);
 }
 
+class MetadataLimitError extends Error {}
+
+/** @param {Buffer} bytes @param {import('./development-releases.js').ReleaseAsset} asset @returns {boolean} */
+function matchesAsset(bytes, asset) {
+  return bytes.length === asset.size && asset.digest === `sha256:${crypto.createHash('sha256').update(bytes).digest('hex')}`;
+}
+
 /**
- * @param {string|URL} source
+ * @param {CandidateSource} source
  * @param {string} name
  * @param {number} limit
  * @returns {Promise<Buffer>}
@@ -175,7 +196,7 @@ async function sourceBytes(source, name, limit) {
   let size = 0;
   for await (let chunk of await sourceStream(source, name)) {
     size += chunk.length;
-    if (size > limit) throw new Error('Desktop metadata exceeds its limit.');
+    if (size > limit) throw new MetadataLimitError('Desktop metadata exceeds its limit.');
     chunks.push(chunk);
   }
   return Buffer.concat(chunks);
@@ -236,6 +257,78 @@ export async function stageDesktopCandidate({ source, stateDir }) {
   let signature = await sourceBytes(location, 'candidate.sig', 256);
   let manifest = authenticate(bytes, signature, key);
   compatible(manifest, stateDir);
+  return stageAuthenticated(stateDir, location, bytes, signature, manifest);
+}
+
+/**
+ * @typedef {Pick<DesktopCandidate, 'digest'|'commit'|'version'|'notes'>} DevelopmentOffer
+ */
+
+/**
+ * @param {string} stateDir
+ * @param {Pick<DevelopmentOffer, 'version'|'commit'|'digest'>} [expected] Re-discover before staging the selected build.
+ * @returns {Promise<DevelopmentOffer|null>}
+ */
+export async function discoverDevelopment(stateDir, expected) {
+  let current = currentBuildIdentity();
+  let generation = readGeneration(stateDir);
+  let commit = generation?.commit ?? current.commit;
+  if (!commit || !/^[a-f0-9]{40}$/.test(commit)) throw new Error('The installed desktop commit is unknown.');
+  let key = trustedKey(stateDir);
+  let { releases, truncated, signal } = await developmentReleases(generation?.version ?? current.version);
+  for (let { version, payload, manifest: metadata, signature: proof, open } of releases) {
+    signal.throwIfAborted();
+    if (expected && expected.version !== version) continue;
+    if (metadata.size > MANIFEST_LIMIT || proof.size > 256) continue;
+    /** @type {Buffer} */
+    let bytes;
+    /** @type {Buffer} */
+    let signature;
+    try {
+      bytes = await sourceBytes(open, 'candidate.json', metadata.size);
+      signature = await sourceBytes(open, 'candidate.sig', proof.size);
+    } catch (error) {
+      if (error instanceof MetadataLimitError && !expected) continue;
+      throw error;
+    }
+    if (!matchesAsset(bytes, metadata) || !matchesAsset(signature, proof)) {
+      if (expected) throw new Error('Development metadata does not match GitHub.');
+      continue;
+    }
+    /** @type {import('./desktop-candidate-manifest.js').CandidateManifest} */
+    let manifest;
+    try {
+      manifest = authenticate(bytes, signature, key);
+    } catch (error) {
+      if (expected) throw error;
+      continue;
+    }
+    signal.throwIfAborted();
+    if (manifest.version !== version || manifest.payload.bytes !== payload.size ||
+      payload.digest !== `sha256:${manifest.payload.sha256}` || compatibilityError(manifest, stateDir)) {
+      if (expected) throw new Error('Development release is incompatible or inconsistent.');
+      continue;
+    }
+    let offer = { version, commit: manifest.commit, digest: manifest.payload.sha256, notes: manifest.notes };
+    if (!expected) return offer;
+    if (expected.digest !== offer.digest || expected.commit !== offer.commit) break;
+    return stageAuthenticated(stateDir, open, bytes, signature, manifest);
+  }
+  signal.throwIfAborted();
+  if (truncated) throw new Error('Development release search incomplete.');
+  if (expected) throw new Error('The Development selection is stale.');
+  return null;
+}
+
+/**
+ * @param {string} stateDir
+ * @param {CandidateSource} location
+ * @param {Buffer} bytes
+ * @param {Buffer} signature
+ * @param {import('./desktop-candidate-manifest.js').CandidateManifest} manifest
+ * @returns {Promise<DesktopCandidate>}
+ */
+async function stageAuthenticated(stateDir, location, bytes, signature, manifest) {
   let root = path.join(updatesDir(stateDir), 'staged');
   fs.mkdirSync(root, { recursive: true, mode: 0o700 });
   protectedDirectory(root);
