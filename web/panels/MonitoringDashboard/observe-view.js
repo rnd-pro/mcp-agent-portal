@@ -48,7 +48,7 @@ export let observeMarkup = `
 /** @param {HTMLElement} root @returns {void} */
 export function localizeObserve(root) {
   for (let node of root.querySelectorAll('[data-text]')) {
-    node.textContent = observeText(node.dataset.text);
+    node.textContent = observeText(node.getAttribute('data-text') ?? '');
   }
 }
 
@@ -107,7 +107,8 @@ export function renderObservation(item, canSubmit, submit, taskNumber) {
     }
   }
   if (canSubmit) {
-    let button = textElement('button', observeText('submit'));
+    let button = document.createElement('button');
+    button.textContent = observeText('submit');
     button.type = 'button';
     button.onclick = submit;
     card.append(button);
@@ -134,10 +135,15 @@ export function renderOutcome(item) {
   header.append(head);
   let body = document.createElement('tbody');
   let { baseline, outcome, delta } = item.comparison;
-  for (let [key, result] of [['baseline', baseline], ['result', outcome], ['difference', delta]]) {
+  for (let { key, result } of [
+    { key: 'baseline', result: baseline },
+    { key: 'result', result: outcome },
+    { key: 'difference', result: delta },
+  ]) {
     let row = document.createElement('tr');
     row.append(textElement('th', observeText(key)));
-    row.append(textElement('td', result.runCount), textElement('td', result.review));
+    row.append(textElement('td', 'runCount' in result ? result.runCount : null),
+      textElement('td', 'review' in result ? result.review : null));
     row.append(textElement('td', durationText(result.durationMs)), textElement('td', result.costUsd));
     body.append(row);
   }

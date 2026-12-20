@@ -270,6 +270,7 @@ export function mountObserve(host) {
       || !Number.isFinite(usd) || usd < 0 || usd > state.limits.costUsd) {
       throw new Error(observeText('invalidLimits'));
     }
+    /** @type {'improve'|'observe'} */
     let mode = improve.checked ? 'improve' : 'observe';
     if (improve.checked && (!cost.value || usd <= 0 || !state.limits.tasks || !signals.includes('runs'))) {
       throw new Error(observeText('improveLimit'));
@@ -282,7 +283,9 @@ export function mountObserve(host) {
     improve.checked = false;
   });
 
-  for (let name of ['stop', 'resume']) {
+  /** @type {('stop'|'resume')[]} */
+  let sessionActions = ['stop', 'resume'];
+  for (let name of sessionActions) {
     action(name).onclick = () => perform(async () => {
       if (!state.session) return;
       let result = requireSuccess(await writeObserve(name, { sessionId: state.session.id }));
