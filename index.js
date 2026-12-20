@@ -140,6 +140,10 @@ async function main() {
       process.env.PORTAL_RUNTIME_GENERATION || process.env.PORTAL_RUNTIME_ACTIVATION);
     let desktopTrial = null;
     let continuity = null;
+    if (process.env.PORTAL_CONFIG_REQUIRED === '1') {
+      let { readRequiredPortalConfig } = await import('./src/node/ops/config-file.js');
+      readRequiredPortalConfig();
+    }
     if (desktopRuntime) {
       process.env.PORTAL_BACKEND = '1';
       let { beginDesktopTrial } = await import('./src/node/runtime-continuity/desktop-trial.js');

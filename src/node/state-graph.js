@@ -971,11 +971,13 @@ export class StateGraph extends EventEmitter {
       let old = JSON.parse(fs.readFileSync(this._oldConfigPath, 'utf8'));
       let ops = [];
 
-      // Settings
-      if (old.mcpServers) ops.push({ op: 'set', path: 'settings/mcpServers', value: old.mcpServers });
-      if (old.globalCli) ops.push({ op: 'set', path: 'settings/globalCli', value: old.globalCli });
-      if (old.providerModels) ops.push({ op: 'set', path: 'settings/providerModels', value: old.providerModels });
-      if (old.adapters) ops.push({ op: 'set', path: 'settings/adapters', value: old.adapters });
+      // A selected desktop config stays external. Its connection and CLI settings can contain credentials.
+      let externalSettings = process.env.PORTAL_CONFIG_REQUIRED === '1';
+      if (!externalSettings) {
+        for (let key of ['mcpServers', 'globalCli', 'providerModels', 'adapters']) {
+          if (old[key]) ops.push({ op: 'set', path: `settings/${key}`, value: old[key] });
+        }
+      }
 
       // Projects
       let projects = old.projects || [];
@@ -987,7 +989,7 @@ export class StateGraph extends EventEmitter {
           color: proj.color || null,
           lastOpened: proj.lastOpened || Date.now(),
           open: activeIds.includes(proj.id),
-          cli: proj.cli || null,
+          cli: externalSettings ? null : proj.cli || null,
         }});
       }
 

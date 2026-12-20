@@ -17,7 +17,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { resolveChatCreationAgent } from '../iso/chat-orchestration.js';
 import { lastConversationMessage } from './chat-events/chat-event.js';
-import { updatePortalConfig, writePortalConfig } from './ops/config-file.js';
+import { readRequiredPortalConfig, updatePortalConfig, writePortalConfig } from './ops/config-file.js';
 import { portalConfigPath, portalStatePath } from './ops/portal-paths.js';
 
 let CHATS_DIR = process.env.PORTAL_CHATS_DIR || portalStatePath(['agent-portal-chats']);
@@ -70,6 +70,7 @@ export function settingsDir() {
 }
 
 export function readConfig() {
+  if (process.env.PORTAL_CONFIG_REQUIRED === '1') return readRequiredPortalConfig();
   let configPath = portalConfigPath();
   if (!fs.existsSync(configPath)) return { mcpServers: {}, projects: [], globalCli: {}, activeProjectIds: [] };
   try { return JSON.parse(fs.readFileSync(configPath, 'utf8')); }
