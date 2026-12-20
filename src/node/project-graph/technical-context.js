@@ -23,8 +23,8 @@ const CONSUMER_CHECKS = 12;
 /**
  * @typedef {object} TechnicalContextPolicy
  * @property {boolean} enabled
- * @property {string[]} orientStages stages that get the findings before work
- * @property {string[]} checkStages stages that get the checks of the touched files
+ * @property {ReadonlyArray<string>} orientStages stages that get the findings before work
+ * @property {ReadonlyArray<string>} checkStages stages that get the checks of the touched files
  * @property {number} maxDirs directories scanned per step
  * @property {number} maxSymbols symbols followed with usages and deps
  * @property {number} timeoutSeconds
@@ -52,6 +52,37 @@ export const TECHNICAL_CONTEXT_DEFAULTS = Object.freeze({
 
 function sha256(text) {
   return crypto.createHash('sha256').update(text).digest('hex');
+}
+
+/**
+ * Identify the bundled analyzer by its source bytes, including in desktop copies without Git metadata.
+ * An unreadable bundle cannot authorize reuse of a previous result.
+ *
+ * @returns {Promise<string|null>}
+ */
+async function analyzerRevision() {
+  let pending = ['src', 'vendor'];
+  let files = ['package.json'];
+  try {
+    while (pending.length) {
+      let directory = pending.pop();
+      let entries = await fs.readdir(path.join(BUNDLED_PROJECT_GRAPH, directory), { withFileTypes: true });
+      for (let entry of entries) {
+        let relative = path.join(directory, entry.name);
+        if (entry.isDirectory()) pending.push(relative);
+        else if (entry.isFile()) files.push(relative);
+      }
+    }
+    files.sort();
+    let digest = crypto.createHash('sha256');
+    for (let file of files) {
+      let body = await fs.readFile(path.join(BUNDLED_PROJECT_GRAPH, file));
+      digest.update(JSON.stringify([file, body.length])).update(body);
+    }
+    return digest.digest('hex');
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -340,8 +371,11 @@ export async function prepareTechnicalContext({
   if (!scope.dirs.length) {
     return { ...base, revision, skipped: phase === 'check' ? 'no_changed_source_files' : 'no_file_scope' };
   }
-  let key = sha256(JSON.stringify([phase, revision.key, scope.dirs, scope.files, baseRef])).slice(0, 16);
-  if (previous?.key === key && !previous.error) {
+  let analyzer = await analyzerRevision();
+  let key = sha256(JSON.stringify([
+    phase, revision.key, scope.dirs, scope.files, baseRef, analyzer,
+  ])).slice(0, 16);
+  if (analyzer && previous?.key === key && !previous.error) {
     return {
       ...previous,
       refreshed: false,
@@ -368,9 +402,18 @@ export async function prepareTechnicalContext({
   let session = await runSession(checkout, request, {
     timeoutSeconds: policy.timeoutSeconds,
   });
+  /**
+   * @type {typeof base & {
+   *   revision: typeof revision, analyzer: typeof analyzer, key: string, baseRef: typeof baseRef,
+   *   scope: typeof scope, refreshed: boolean, staleRevision: string|null,
+   *   pid: typeof session.pid, commands: typeof session.commands, error: typeof session.error,
+   *   check?: typeof session.check, orient?: typeof session.orient, consumers?: object[], ms?: number
+   * }}
+   */
   let record = {
     ...base,
     revision,
+    analyzer,
     key,
     baseRef: phase === 'check' ? baseRef : null,
     scope,
