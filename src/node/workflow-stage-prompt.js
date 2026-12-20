@@ -4,7 +4,31 @@
  */
 export function requestStagePrompt({ cardId, runId }) {
   return '- Request your own handoff with workflow_board action=request_stage. '
-    + 'Use only action, cardId, runId, stage and plan. Omit boardId. '
+    + 'Use action, cardId, runId, stage and plan, with optional testingMode. Omit boardId. '
+    + 'Use neutral, none or required to set or revise the task decision. '
+    + 'Omit testingMode to preserve it. '
     + 'Choose execute or audit for stage and supply the complete plan (up to 8000 characters).\n'
     + JSON.stringify({ action: 'request_stage', cardId, runId, stage: 'execute', plan: '<complete plan>' });
+}
+
+export const TESTING_MODES = Object.freeze(['neutral', 'none', 'required']);
+
+/**
+ * @param {'neutral'|'none'|'required'} [mode]
+ * @returns {string}
+ */
+export function testingDecisionBlock(mode = 'neutral') {
+  if (mode === 'none') {
+    return '- Testing decision: no tests. Do not run or add tests or treat their absence as a failure. '
+      + 'Review source and existing evidence. '
+      + 'Report concrete defects and real failures. '
+      + 'This decision governs verification suggestions in task text. '
+      + 'Owner requirements, independent audit and release safeguards still apply.';
+  }
+  if (mode === 'required') {
+    return '- Testing decision: tests are required. '
+      + 'Run the relevant checks or cite fresh results for this revision. '
+      + 'Report commands and results. A failure caused by the change is a failure.';
+  }
+  return '- Testing decision: the orchestrator chooses verification within the owner requirements.';
 }

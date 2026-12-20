@@ -49,8 +49,6 @@ let messages = {
   confidence: ['Confidence', 'Уверенность', 'Confianza'],
   revision: ['Revision', 'Ревизия', 'Revisión'],
   reflection: ['Reflection', 'Рефлексия', 'Reflexión'],
-  submitDefect: ['Submit verified defect to board', 'Передать подтверждённый дефект на доску',
-    'Enviar defecto verificado al tablero'],
   intake: ['Submission creates a candidate through normal intake. The project orchestrator controls execution and review.',
     'Предложение поступит через обычный процесс. Оркестратор проекта управляет выполнением и проверкой.',
     'La propuesta entra por el proceso normal. El orquestador del proyecto controla ejecución y revisión.'],

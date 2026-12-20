@@ -850,7 +850,7 @@ describe('workflow board model and service', () => {
       },
     ], 'test');
 
-    service.reconcileWorkflowRuntimeTasks({ boardId: DEFAULT_WORKFLOW_BOARD_ID });
+    await service.reconcileWorkflowRuntimeTasks({ boardId: DEFAULT_WORKFLOW_BOARD_ID });
 
     let after = service.getCard(parent.card.id);
     let run = sg.get('workflowRuns/run-retired-parent');
@@ -1352,22 +1352,14 @@ describe('workflow board model and service', () => {
       defaultPrincipal: humanPrincipal({ transport: { channel: 'loopback' }, label: 'local-human' }),
     });
     writeWorkItemSeed(tmpDir, 'agent-portal', 'work-item-2026-06-18-agent-workflow-kanban-mvp.md', `
-schema: agent-workflow-card/v1
+schema: workflow-markdown/v1
 id: work-item-2026-06-18-agent-workflow-kanban-mvp
 project_id: agent-portal
 title: Agent Workflow Kanban MVP
 kind: work-item
+domain: tooling
 priority: high
-seed_board: agent-workflow-default
-seed_column: in-progress
-planning_status: accepted
-runtime_source: stategraph-development-map
-links:
-  goal_ids: [goal-seed]
-  chat_ids: [chat-seed]
-  task_ids:
-    - task-seed
-`, 'Seed body must become card body only at import time.');
+`, '## Brief\n\nSeed body must become card body only at import time.');
 
     let readOnly = await service.getBoardProjectionWithRuntime({ projectId: 'agent-portal' });
     assert.equal(readOnly.cards.some(card => card.id === 'work-item-2026-06-18-agent-workflow-kanban-mvp'), false);
@@ -1381,18 +1373,18 @@ links:
 
     assert.ok(seeded);
     assert.equal(seeded.boardId, DEFAULT_WORKFLOW_BOARD_ID);
-    assert.equal(seeded.columnId, 'in-progress');
+    assert.equal(seeded.columnId, 'ideas');
     assert.equal(seeded.title, 'Agent Workflow Kanban MVP');
-    assert.equal(seeded.entityRefs.goalId, 'goal-seed');
-    assert.equal(seeded.entityRefs.chatId, 'chat-seed');
-    assert.deepEqual(seeded.entityRefs.taskIds, ['task-seed']);
-    assert.equal(seeded.metadata.markdownSeedColumn, 'in-progress');
-    assert.equal(sg.get(`workflowCards/${seeded.id}`).columnId, 'in-progress');
+    assert.equal(seeded.entityRefs.goalId, null);
+    assert.equal(seeded.entityRefs.chatId, null);
+    assert.deepEqual(seeded.entityRefs.taskIds, []);
+    assert.equal(seeded.body, '## Brief\n\nSeed body must become card body only at import time.');
+    assert.equal(sg.get(`workflowCards/${seeded.id}`).columnId, 'ideas');
 
     let moved = service.requestTransition({
       cardId: seeded.id,
-      fromColumnId: 'in-progress',
-      toColumnId: 'quality-audit',
+      fromColumnId: 'ideas',
+      toColumnId: 'backlog',
       expectedVersion: seeded.version,
       actor: 'test',
       reason: 'Audit imported seed',
@@ -1405,11 +1397,11 @@ links:
     });
 
     assert.equal(moved.status, 'accepted');
-    assert.equal(afterProjection.columnId, 'quality-audit');
+    assert.equal(afterProjection.columnId, 'backlog');
     assert.equal(explicitImport.count, 0);
     assert.equal(explicitImport.skipped.length, 1);
     assert.equal(explicitImport.skipped[0].reason, 'already_imported');
-    assert.equal(service.getCard(seeded.id).columnId, 'quality-audit');
+    assert.equal(service.getCard(seeded.id).columnId, 'backlog');
   });
 
   it('keeps runtime tasks off the board: no cards for unlinked workflow tasks or chat runs', () => {
@@ -2576,8 +2568,9 @@ links:
     });
     let content = fs.readFileSync(path.join(tmpDir, '.agent-portal', 'workspace', exported.markdownPath), 'utf8');
 
-    assert.match(content, /runtime_source: "state_graph"/);
-    assert.match(content, /column_snapshot: "ready"/);
+    assert.match(content, /schema: "workflow-markdown\/v1"/);
+    assert.doesNotMatch(content, /runtime_source:|column_snapshot:|assigned_agent:/);
+    assert.equal(created.card.columnId, 'ready');
 
     let secondGraph = new StateGraph({
       snapshotPath: path.join(tmpDir, 'state-import.json'),
@@ -2599,7 +2592,7 @@ links:
 
       assert.equal(imported.count, 1);
       assert.equal(importedCard.body, 'Durable prompt body.');
-      assert.equal(importedCard.assignedAgent, 'writer');
+      assert.equal(importedCard.assignedAgent, null);
       assert.equal(importedCard.metadata.markdownPath, exported.markdownPath);
 
       let repeated = await importingService.importWorkflowWorkItems({
@@ -2609,7 +2602,7 @@ links:
 
       assert.equal(repeated.count, 0);
       assert.equal(repeated.skipped[0].cardId, 'work-item-md');
-      assert.equal(importingService.getCard('work-item-md').columnId, 'ready');
+      assert.equal(importingService.getCard('work-item-md').columnId, 'ideas');
     } finally {
       await secondGraph.flushChatWrites();
       secondGraph.flush();

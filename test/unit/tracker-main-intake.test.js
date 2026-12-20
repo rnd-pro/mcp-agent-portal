@@ -7,6 +7,7 @@ import path from 'node:path';
 import { createTrackerHarness } from './fixtures/tracker-main-board.js';
 import { documentIdOf } from '../../src/node/orchestration/main-intake.js';
 import { isWakeDrivingReturn, normalizeWorkflowReturnEvent } from '../../src/iso/workflow-board.js';
+import { agentPrincipal } from '../../src/node/server/principal.js';
 
 // MAIN's tracker intake on the TEST path: a JSON task file, the board with an Agent Pool stub.
 describe('MAIN tracker intake and input revisions', () => {
@@ -356,7 +357,16 @@ describe('MAIN tracker intake and input revisions', () => {
     await harness.settle();
     assert.equal(harness.service.getCard(cardId).columnId, 'ready');
     assert.equal(harness.row('T-7').status, 'In progress');
-    await harness.finish(cardId, 'Plan: align it.\nNEXT_STAGE: execute');
+    let run = harness.runOf(cardId);
+    let request = harness.service.requestWorkflowStage({
+      cardId, runId: run.id, stage: 'execute', plan: 'Align it.',
+    }, {
+      principal: agentPrincipal({ slug: run.roleRouting.agent }),
+      verifiedTaskId: run.taskIds[0],
+    });
+    assert.equal(request.ok, false, 'the old scope cannot authorize execution');
+    assert.equal(request.reason, 'stage_authority_mismatch');
+    await harness.finish(cardId, 'Plan: align it.');
     assert.equal(harness.records('runtime_reconcile', cardId).at(-1).fenced, undefined, 'the board does not fence the run');
     assert.equal(harness.runOf(cardId).status, 'completed');
     assert.ok(harness.service.getCard(cardId).metadata.returns.some(item => item.kind === 'discovered' && item.payload?.revision === 2), 'the orchestrator is woken with revision 2');

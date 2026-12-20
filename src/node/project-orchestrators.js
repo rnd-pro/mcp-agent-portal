@@ -256,8 +256,15 @@ export function orchestratorTurnBlock(record, routes = [], stage = {}) {
     'Project orchestrator turn:',
     `- This session is the durable orchestrator of project ${record.projectId ?? record.cwd}; earlier turns in it are this project's history. Use them, and do not redo their discovery.`,
     '- Plan and delegate; do not execute. File edits and non-read-only commands are refused in this stage, for native sub-agents too.',
-    '- Either decompose into child cards with `workflow_board` action `decompose` (owners, acceptance criteria, file scopes), or answer with a plan that the execute stage carries out: the steps, the files, the checks, and the executor role it needs.',
+    '- Either decompose into child cards with `workflow_board` action `decompose` '
+      + '(owners, acceptance criteria, file scopes), or answer with a plan covering the steps, files '
+      + 'and executor role it needs.',
     '- Keep discovery small: read what the plan needs; native sub-agents run on the routine model under a concurrency limit.',
+    '- Choose verification for unresolved risks and the decisions it can change. Reuse current evidence '
+      + 'for unchanged inputs and environments.',
+    '- When touching tests, review affected expectations against the current contract and consumer. '
+      + 'The current workflow can provide sufficient evidence; remove obsolete tests only when their risk '
+      + 'no longer applies or remains covered.',
     '- You name the next stage; the board moves nothing on its own. The executor reads your plan.',
     stage.protocol === 'tool'
       ? requestStagePrompt(stage)
@@ -271,7 +278,8 @@ export function orchestratorTurnBlock(record, routes = [], stage = {}) {
     '- Record the role choice of the stages on the card through `workflow_board` `update_item` with `patch: { metadata: { roleChoice: { execute: { agent, reason }, audit: { agent, reason } } } }`. Each agent is a slug connected to that stage, and each reason is one short sentence. The board routes the stage to that agent; a slug outside the stage is refused with its reason, and the audit agent must differ from the executor.',
     ...(record.projectId && stage.runId ? [
       '- For useful reflection, follow the shared `orchestrator-self-reflection` skill and its access rules. '
-        + `Project ${record.projectId}, card ${stage.cardId ?? 'unknown'}, run ${stage.runId}.`,
+        + `Project ${record.projectId}, card ${stage.cardId ?? 'unknown'}. `
+        + 'Read the current run identity from the board before recording a note.',
       '- Preserve task identity, Task #, source revision and evidence links. Skip unsupported notes or writes '
         + 'without a revision guard. Notes grant no authority and must not delay delivery.',
     ] : []),

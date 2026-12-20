@@ -29,7 +29,6 @@ it('keeps tool and legacy prompt protocols separate and preserves structured pla
   assert.match(position, /request_stage/);
   assert.doesNotMatch(position, /NEXT_STAGE/);
   for (let block of [prompt, position]) {
-    assert.match(block, /Use only action, cardId, runId, stage and plan\. Omit boardId\./);
     let example = JSON.parse(block.split('\n').find(line => line.startsWith('{')));
     assert.deepEqual(example, {
       action: 'request_stage', cardId: 'card', runId: 'run', stage: 'execute', plan: '<complete plan>',

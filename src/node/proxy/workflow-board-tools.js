@@ -6,6 +6,7 @@ import {
 } from '../../iso/workflow-board.js';
 import { derivePrincipal } from '../server/principal.js';
 import { listBackends } from '../server/backend-lifecycle.js';
+import { TESTING_MODES } from '../workflow-stage-prompt.js';
 
 const WORKFLOW_BOARD_TOOL_NAME = 'workflow_board';
 const WORKFLOW_BOARD_TOOL_SCHEMA = 'workflow-board-tool/v1';
@@ -48,7 +49,8 @@ const ACTIONS = {
     method: 'requestWorkflowStage',
     description: 'Record a stage intent for the current project orchestrator turn. '
       + 'Applied on successful settlement. '
-      + 'Use only action, cardId, runId, stage and plan. Omit boardId.',
+      + 'Use action, cardId, runId, stage and plan, with optional testingMode. Omit boardId. '
+      + 'An omitted testingMode preserves the task decision, initially neutral.',
     required: ['cardId', 'runId', 'stage', 'plan'],
     mutates: true,
   },
@@ -513,6 +515,10 @@ export const WORKFLOW_BOARD_TOOLS = [
         runId: { type: 'string', description: 'Current orchestrator run for request_stage.' },
         stage: { type: 'string', enum: ['execute', 'audit'], description: 'Requested stage.' },
         plan: { type: 'string', description: 'Complete stage plan, at most 8000 characters.' },
+        testingMode: {
+          type: 'string', enum: [...TESTING_MODES],
+          description: 'Optional request_stage testing decision. Omit to preserve the task decision.',
+        },
         parentCardId: { type: 'string', description: 'Parent workflow card ID for child cards.' },
         title: { type: 'string', description: 'Work-item title for create_item.' },
         body: { type: 'string', description: 'Optional work-item body for create_item, reply text for action=reply, or the owner answer for action=answer_owner.' },
@@ -731,10 +737,11 @@ function validateActionArgs(action, args = {}) {
   }
 
   if (action === 'request_stage') {
-    let allowed = new Set(['action', 'cardId', 'runId', 'stage', 'plan']);
+    let allowed = new Set(['action', 'cardId', 'runId', 'stage', 'plan', 'testingMode']);
     let rejected = Object.keys(args).filter(key => !allowed.has(key));
-    if (rejected.length || !['execute', 'audit'].includes(args.stage)) {
-      return { ok: false, message: 'request_stage accepts only cardId, runId, stage and plan.' };
+    if (rejected.length || !['execute', 'audit'].includes(args.stage)
+      || (args.testingMode !== undefined && !TESTING_MODES.includes(args.testingMode))) {
+      return { ok: false, message: 'request_stage accepts cardId, runId, stage, plan and optional testingMode.' };
     }
   }
   if (action === 'complete_card') {
@@ -844,7 +851,9 @@ function serviceArgsForAction(action, args = {}) {
   });
 
   if (action === 'request_stage') {
-    return { cardId: args.cardId, runId: args.runId, stage: args.stage, plan: args.plan };
+    return cleanUndefined({
+      cardId: args.cardId, runId: args.runId, stage: args.stage, plan: args.plan, testingMode: args.testingMode,
+    });
   }
   if (action === 'list_boards') {
     return cleanUndefined({

@@ -322,6 +322,64 @@ describe('project orchestrator sessions', () => {
     assert.equal(pool.calls.filter(call => call.stage === 'orchestrate').length, 2);
   });
 
+  it('preserves an authenticated testing decision through handoff and renders it for workers', async () => {
+    readyCard('testing-decision');
+    await service.orchestrateWorkItem({ cardId: 'testing-decision', force: true });
+    let run = runOf('testing-decision');
+    let args = {
+      action: 'request_stage', cardId: 'testing-decision', runId: run.id,
+      stage: 'execute', plan: 'Review the source. Tests are required in this text only.', testingMode: 'none',
+    };
+    let context = { verifiedSlug: run.roleRouting.agent, verifiedTaskId: run.taskIds[0] };
+    let call = async input => {
+      let result = await handleWorkflowBoardTool(null, 'workflow_board', input, 'mcp', {
+        workflowService: service, context,
+      });
+      return JSON.parse(result.content[0].text);
+    };
+    assert.equal((await call({ ...args, testingMode: 'invalid' })).ok, false);
+    assert.equal(service.requestWorkflowStage({ ...args, action: undefined }, context).ok, false);
+    assert.equal((await call(args)).result.recorded, true);
+    assert.equal((await call(args)).result.replay, true);
+    assert.equal((await call({ ...args, testingMode: 'required' })).result.ok, false);
+    let tasks = new Map(run.taskIds.map(id => [id, {
+      id, status: 'completed', completedAt: clock, events: [{ text: 'WORKFLOW_RESULT: completed' }],
+    }]));
+    await service.reconcileWorkflowRuntimeTasks({ boardId: board.id }, tasks);
+    assert.equal(service.getCard('testing-decision').metadata.testingDecision.mode, 'none');
+    service.updateWorkItem({
+      cardId: 'testing-decision', patch: { metadata: { testingDecision: { mode: 'required' } } },
+    });
+    assert.equal(service.getCard('testing-decision').metadata.testingDecision.mode, 'none');
+    await service.drainWorkflowQueue(board.id, {});
+    assert.match(pool.calls.at(-1).prompt, /Testing decision: no tests/);
+    await finish('testing-decision', 'Source reviewed.\nWORKFLOW_RESULT: completed');
+    let card = service.getCard('testing-decision');
+    sg.merge('workflowCards/testing-decision', {
+      metadata: { ...card.metadata, orchestratorTurn: { at: clock } },
+    }, 'test');
+    await service.orchestrateWorkItem({ cardId: 'testing-decision', force: true });
+    let returned = runOf('testing-decision');
+    assert.match(pool.calls.at(-1).prompt, /Testing decision: no tests/);
+    let revision = {
+      cardId: 'testing-decision', runId: returned.id, stage: 'audit', plan: 'Review the change.',
+      testingMode: 'required',
+    };
+    let principal = agentPrincipal({ slug: returned.roleRouting.agent });
+    let revised = service.requestWorkflowStage(revision, {
+      principal, verifiedTaskId: returned.taskIds[0],
+    });
+    assert.equal(revised.ok, true, JSON.stringify(revised));
+    let auditTasks = new Map(returned.taskIds.map(id => [id, {
+      id, status: 'completed', completedAt: clock, events: [{ text: 'WORKFLOW_RESULT: completed' }],
+    }]));
+    await service.reconcileWorkflowRuntimeTasks({ boardId: board.id }, auditTasks);
+    assert.equal(service.getCard('testing-decision').metadata.testingDecision.mode, 'required');
+    let auditPrompt = service.buildWorkItemPrompt(service.getCard('testing-decision'), { stage: 'audit' });
+    assert.match(auditPrompt, /Testing decision: tests are required/);
+    assert.match(auditPrompt, /Quality audit task:/);
+  });
+
   it('binds a stage intent to its verified task and settles it once', async () => {
     readyCard('intent');
     await service.orchestrateWorkItem({ cardId: 'intent', force: true });
@@ -354,6 +412,7 @@ describe('project orchestrator sessions', () => {
     await service.reconcileWorkflowRuntimeTasks({ boardId: board.id }, tasks);
     assert.equal(service.getCard('intent').columnId, 'in-progress');
     assert.equal(service.getCard('intent').metadata.plan.text, args.plan);
+    assert.equal(service.getCard('intent').metadata.testingDecision, undefined);
     await service.reconcileWorkflowRuntimeTasks({ boardId: board.id }, tasks);
     assert.equal((await call(args)).result.ok, false);
   });

@@ -99,7 +99,7 @@ describe('orchestrator turn context and budget', () => {
   });
 
   it('keeps a resumed session that fits, replaces one that outgrew the budget and starts the new one from the checkpoint', async () => {
-    writePolicy({ contextBudget: { tokens: 3_000 } });
+    writePolicy({ contextBudget: { tokens: 5_000 } });
     harness = createBoardHarness();
     let { service, sg, pool } = harness;
     harness.readyCard('first');

@@ -167,6 +167,7 @@ import { projectTabsFor } from './project-tabs.js';
 import { lastConversationMessage } from './chat-events/chat-event.js';
 import { mergeSkillSelections, normalizeSkillSelections, storedSkillSelections } from './team-memory/skill-assignment.js';
 import { admissionHold } from './runtime-continuity/admission-hold.js';
+import { TESTING_MODES, testingDecisionBlock } from './workflow-stage-prompt.js';
 import { queueEntryDropOps } from './workflow-queue-drop.js';
 
 const WORKFLOW_SOURCE = 'workflow-board';
@@ -185,7 +186,7 @@ const SERVICE_OWNED_CARD_METADATA = [
   'independentAudit', 'publication', 'commitApproval', 'commitDecision', 'commitDecisionPending',
   'resultAudit', 'orchestratorReturns', 'ownerEscalation', 'orchestratorBlock',
   'rootConvergenceBreached', 'dependencyDecision', 'humanAnswer', 'plan', 'auditPlan',
-  'reworkCycles', 'reworkProgress',
+  'reworkCycles', 'reworkProgress', 'testingDecision',
 ];
 const DEFAULT_EVENT_LIMIT = 50;
 const MAX_EVENT_LIMIT = 200;
@@ -644,10 +645,6 @@ function fileScopesOverlap(left = '', right = '') {
   let b = normalizeScopePath(right);
   if (!a || !b) return false;
   return a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
-}
-
-function firstText(value) {
-  return textArray(value)[0] ?? null;
 }
 
 function slugSegment(value, fallback = 'item') {
@@ -8308,7 +8305,8 @@ export function createWorkflowBoardService(opts = {}) {
           : null;
         let handoffPlan = run.stageProtocol === 'tool' ? run.stageIntent?.plan
           : boundedPlanText(workerFinalAnswerText(run, runtimeTasks));
-        let executionKey = handoffColumnId ? executionHandoffKey(latestCard, handoffPlan ?? '') : null;
+        let executionKey = handoffColumnId
+          ? executionHandoffKey(latestCard, handoffPlan ?? '', run.stageIntent?.testingMode) : null;
         let repeatedPlan = Boolean(inPlaceRun && executionKey && executionKey === latestCard.metadata?.plan?.executionKey);
         if (repeatedPlan) handoffColumnId = null;
         let auditRequested = terminal && nextStatus === 'completed' && !resumableInterruption && !settledByDecomposition
@@ -8380,6 +8378,16 @@ export function createWorkflowBoardService(opts = {}) {
             completedAt ?? currentNow,
           ), currentNow, principal));
           if (nextColumnId === latestCard.columnId) turns.push(latestCard.id);
+        }
+        if ((handoffColumnId || auditRequested) && run.stageProtocol === 'tool'
+          && run.stageIntent?.testingMode !== undefined) {
+          nextMetadata = {
+            ...asObject(nextMetadata),
+            testingDecision: {
+              mode: run.stageIntent.testingMode, runId: run.id, taskId: run.stageIntent.taskId,
+              agent: run.stageIntent.agent,
+            },
+          };
         }
         // Terminal-return mint (S7): a run reaching a final status mints a completed|failed return. A
         // non-terminal status change (e.g. requested→running) carries any intermediate return parsed
@@ -9949,7 +9957,8 @@ export function createWorkflowBoardService(opts = {}) {
     let cwdHint = isolated
       ? `\n\nWorking directory: ${isolated.path}`
         + `\nThis is an ISOLATED git worktree on branch \`${isolated.branch}\` (cut from \`${isolated.baseRef}\`).`
-        + ' Make your changes here. The implementing agent never commits: after the audit, the project orchestrator commits this branch through /commit.'
+        + ' Make your changes here. The project orchestrator decides whether an authorized commit '
+        + 'is needed after audit.'
         + ' Do not commit, push, switch, or delete branches yourself.'
       : (card.cwd ? `\n\nWorking directory: ${card.cwd}` : '');
     let fileScope = workerFileScope(card, args);
@@ -9985,8 +9994,9 @@ export function createWorkflowBoardService(opts = {}) {
         auditEvidenceBlock(evidence),
         `- Refresh scoped evidence with workflow_board get_board for cardId=${card.id}`
           + ` and projectId=${card.projectId} before deciding the verdict.`,
-        '- Verify the work against every acceptance criterion and run the hygiene/test checks relevant to the changed files.',
-        '- Tests are part of your verdict: no later step runs them. Run the ones the change needs, or cite a fresh result on this exact revision, and name each command with its result. A failure the change causes is a FAIL. Judge missing documentation and JSDoc yourself as well: no tool checks them after you. Name a needed test you could not run and why, so the orchestrator can decide on it.',
+        '- Verify the work against every acceptance criterion and the relevant hygiene requirements.',
+        '- Judge documentation and JSDoc as part of the audit. '
+          + 'A demonstrated defect or real failure affects the verdict.',
         '- Do not call `workflow_board update_item` or the CLI fallback to record your own audit verdict. Audit workers may lack board-write authority, and the autonomous gate reads your proof marker directly.',
         '- ALWAYS end your report with the explicit verdict marker on its own line, because that marker — not the bare run exit, and not a check you may lack rights to write — is what the autonomous gate reads to advance or rework the card: `COMPLETION_PROOF: PASS` when the work meets every acceptance criterion, or `COMPLETION_PROOF: FAIL` (with a one-line reason) when it does not.',
         '- Do not advance the card yourself: your verdict goes to the project orchestrator, which decides the next step.',
@@ -10132,7 +10142,7 @@ export function createWorkflowBoardService(opts = {}) {
       'Final response contract:',
       '- Start with the workflow outcome: completed, blocked, or needs_follow_up.',
       '- Address every acceptance criterion explicitly.',
-      '- Name the concrete evidence inspected and commands or checks run.',
+      '- Name the concrete evidence inspected and any checks actually run.',
       '- Separate product findings from Agent Portal workflow/runtime issues.',
       '- Do not end with an introduction to a report; include the report itself.',
       proofMarkerContract,
@@ -10211,6 +10221,7 @@ export function createWorkflowBoardService(opts = {}) {
       fileHint,
       cwdHint,
       fileScopeHint,
+      `\n\n${testingDecisionBlock(card.metadata?.testingDecision?.mode)}\n`,
       auditBlock,
       escalationBlock,
       isAudit && corrected ? '' : returnsBlock,
@@ -10295,11 +10306,14 @@ export function createWorkflowBoardService(opts = {}) {
       } : null,
       executionEvidence: evidence,
     };
+    let refresh = card.metadata?.testingDecision?.mode === 'none' ? ''
+      : ' If evidence is stale, refresh '
+        + `workflow_board get_board with boardId=${card.boardId}, `
+        + `projectId=${card.projectId}, cardId=${card.id}`
+        + ' before choosing the next step.';
     return '\n\nReturn evidence. Findings with no matching artifact and scope are history only. '
       + 'Text parts with answerOffset refer to slices of latestExecutor.answer. '
-      + 'Verify current evidence independently. If the worker check was blocked, refresh '
-      + `workflow_board get_board with boardId=${card.boardId}, projectId=${card.projectId}, cardId=${card.id}`
-      + ' before choosing the next step. A host may add a scoped check through update_item.\n'
+      + 'Verify current evidence independently.' + refresh + '\n'
       + JSON.stringify(report).replace(/</g, '\\u003c');
   }
 
@@ -10499,7 +10513,7 @@ export function createWorkflowBoardService(opts = {}) {
           ...run,
           projectOrchestrator: projectSession.record.key,
           stageProtocol: projectSession.record.key === MAIN_SCOPE ? 'directive' : null,
-          stageScopeRevision: scopeRevision(card),
+          stageScopeRevision: stageScopeRevision(card),
         }, {
           id: run.id,
           now: now(),
@@ -10632,7 +10646,8 @@ export function createWorkflowBoardService(opts = {}) {
       }));
     }
     let prompt = resumed && routedStage !== 'audit'
-      ? reworkDeltaBrief(reworkInput) : fresh.join('\n\n');
+      ? `${reworkDeltaBrief(reworkInput)}\n\n${testingDecisionBlock(card.metadata?.testingDecision?.mode)}`
+      : fresh.join('\n\n');
     let fallbackPrompt = resumed ? fresh.join('\n\n') : null;
     // The route comes from the resource policy (prepareDelegateTaskCall resolves it from the project,
     // role, stage, complexity and rework escalation); a card's own provider/model is the task layer's
@@ -10815,7 +10830,7 @@ export function createWorkflowBoardService(opts = {}) {
     if (!RUNNING_RUN_STATUSES.has(run.status) || run.cardId !== card.id || run.boardId !== card.boardId) {
       return false;
     }
-    if (run.inputRevision !== workRevisionOf(card) || run.stageScopeRevision !== scopeRevision(card)) {
+    if (run.inputRevision !== workRevisionOf(card) || run.stageScopeRevision !== stageScopeRevision(card)) {
       return false;
     }
     let key = projectOrchestratorKey({ projectId: card.projectId, cwd: cardBaseRepo(card) });
@@ -10830,11 +10845,19 @@ export function createWorkflowBoardService(opts = {}) {
     return !orchestratorLeases || orchestratorLeases.holder(key)?.runId === run.id;
   }
 
+  function stageScopeRevision(card) {
+    return crypto.createHash('sha256').update(JSON.stringify([
+      card.title ?? '', card.body ?? '', card.acceptanceCriteria ?? [], workRevisionOf(card),
+      card.projectId, card.assignedAgent, card.resourceGroup, card.provider, card.model,
+      card.approvalMode,
+    ])).digest('hex');
+  }
+
   function stageDecisionRevision(card) {
     return crypto.createHash('sha256').update(JSON.stringify([
-      scopeRevision(card), card.projectId, card.columnId, card.assignedAgent, card.resourceGroup,
-      card.provider, card.model, card.approvalMode, card.blockers, card.metadata?.roleChoice ?? null,
+      stageScopeRevision(card), card.columnId, card.blockers,
       card.metadata?.modelChoice ?? null, card.metadata?.humanAnswer ?? null, card.metadata?.handoff ?? null,
+      card.metadata?.testingDecision ?? null, card.metadata?.roleChoice ?? null,
     ])).digest('hex');
   }
 
@@ -10842,6 +10865,7 @@ export function createWorkflowBoardService(opts = {}) {
     let intent = run?.stageIntent;
     return Boolean(stageAuthority(run, card) && intent && ['execute', 'audit'].includes(intent.stage)
       && typeof intent.plan === 'string' && intent.plan.trim() && intent.plan.length <= PLAN_TEXT_LIMIT
+      && (intent.testingMode === undefined || TESTING_MODES.includes(intent.testingMode))
       && intent.revision === stageDecisionRevision(card) && intent.runId === run.id
       && intent.leaseOwner === run.leaseOwner && intent.agent === run.roleRouting?.agent
       && run.taskIds?.includes(intent.taskId));
@@ -10850,11 +10874,14 @@ export function createWorkflowBoardService(opts = {}) {
   function requestWorkflowStage(args = {}, context = {}) {
     let principal = resolvePrincipal(context);
     let reject = reason => ({ ok: false, reason });
-    if (Object.keys(args).some(key => !['cardId', 'runId', 'stage', 'plan'].includes(key))
+    if (Object.keys(args).some(key => !['cardId', 'runId', 'stage', 'plan', 'testingMode'].includes(key))
       || typeof args.cardId !== 'string' || !args.cardId.trim()
       || typeof args.runId !== 'string' || !args.runId.trim()
       || !['execute', 'audit'].includes(args.stage) || typeof args.plan !== 'string'
-      || !args.plan.trim() || args.plan.length > PLAN_TEXT_LIMIT) return reject('invalid_stage_request');
+      || !args.plan.trim() || args.plan.length > PLAN_TEXT_LIMIT
+      || (args.testingMode !== undefined && !TESTING_MODES.includes(args.testingMode))) {
+      return reject('invalid_stage_request');
+    }
     let run = stateGraph.get(`workflowRuns/${args.runId}`);
     let card = stateGraph.get(`workflowCards/${args.cardId}`);
     if (principal.kind !== 'agent' || !context.verifiedTaskId || !run
@@ -10863,10 +10890,11 @@ export function createWorkflowBoardService(opts = {}) {
     let intent = {
       runId: run.id, leaseOwner: run.leaseOwner, revision: stageDecisionRevision(card),
       agent: principal.id, taskId: context.verifiedTaskId, stage: args.stage, plan: args.plan,
+      ...(args.testingMode !== undefined ? { testingMode: args.testingMode } : {}),
     };
     if (run.stageIntent) {
       return validStageIntent(run, card) && run.stageIntent.stage === intent.stage
-        && run.stageIntent.plan === intent.plan
+        && run.stageIntent.plan === intent.plan && run.stageIntent.testingMode === intent.testingMode
         ? { ok: true, recorded: true, replay: true } : reject('stage_intent_conflict');
     }
     stateGraph.commit([{
@@ -10896,11 +10924,12 @@ export function createWorkflowBoardService(opts = {}) {
     return nextStageRequest(answer);
   }
 
-  function executionHandoffKey(card, answer) {
+  function executionHandoffKey(card, answer, testingMode) {
     let material = JSON.stringify([
-      answer.trim(), card.metadata?.tracker?.revision, card.metadata?.roleChoice?.execute?.agent,
+      answer.trim(), workRevisionOf(card), card.metadata?.roleChoice?.execute?.agent,
       card.assignedAgent, card.resourceGroup, card.provider, card.model, card.approvalMode,
       card.body, card.acceptanceCriteria, card.metadata?.humanAnswer,
+      testingMode ?? card.metadata?.testingDecision?.mode ?? 'neutral',
     ]);
     return crypto.createHash('sha256').update(material).digest('hex');
   }
@@ -12853,9 +12882,10 @@ export function createWorkflowBoardService(opts = {}) {
     }
     let target = executionTargetColumnId(board, stageColumnId(board, card));
     let automation = target && columnAutomation(board, target);
-    let role = card.metadata?.roleChoice?.execute?.agent ?? card.assignedAgent;
-    if (!role || !automation || !stageAgentCandidates(automation).includes(role)
-      || chooseStageRole(automation, card).refused) {
+    let stageRole = automation && chooseStageRole(automation, card);
+    let role = card.metadata?.roleChoice?.execute?.agent ?? card.assignedAgent ?? stageRole?.agent;
+    if (!role || !automation || stageRole?.refused || stageRoleKind(automation) !== 'execute'
+      || stageRole?.agent !== role || !stageAgentCandidates(automation).includes(role)) {
       return { ok: false, error: 'card_role_or_project_missing' };
     }
     let workspace = pluginServices.get('googleWorkspace');

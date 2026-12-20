@@ -292,15 +292,13 @@ describe('workflow board task dependencies', () => {
   });
 
   it('inherits the max downstream-waiter priority onto the upstream admission entry', () => {
-    makeCard('chain-up', { columnId: 'done', priority: 'low' });
+    makeCard('chain-up', { priority: 'low' });
     makeCard('chain-down', { priority: 'critical' });
-    makeCard('unrelated', { columnId: 'done', priority: 'low' });
+    makeCard('unrelated', { priority: 'low' });
 
-    // chain-down waits on chain-up; chain-up is already done so it does not itself enqueue, but a
-    // low-priority upstream feeding a critical waiter must inherit the elevated admission priority.
-    service.linkDependency({ cardId: 'chain-down', dependsOn: ['chain-up'] });
-
-    // Re-make chain-up as a not-yet-done blocked upstream to observe the inherited enqueue priority.
+    // The unfinished upstream must inherit the priority of its critical waiter.
+    let linked = service.linkDependency({ cardId: 'chain-down', dependsOn: ['chain-up'] });
+    assert.equal(linked.ok, true);
     let up = service.getCard('chain-up');
     let enqueued = service.enqueueWorkItem(sg.get(`workflowBoards/${DEFAULT_WORKFLOW_BOARD_ID}`), up);
     assert.equal(enqueued.ok, true);
