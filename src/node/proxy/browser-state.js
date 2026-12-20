@@ -1,6 +1,6 @@
 import { validKey } from '../../iso/portal-view.js';
 
-const PRIVATE_ROOTS = new Set(['projectSeenReceipts', 'chatRunReceipts']);
+const PRIVATE_ROOTS = new Set(['projectSeenReceipts', 'chatRunReceipts', 'observeDiagnostics']);
 
 /**
  * @param {string} path

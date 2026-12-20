@@ -11,6 +11,8 @@ import { WIDGET_ROUTES, dashboardLayout, dashboardTree, dashboardRatios } from '
 import './MonitoringWidget.js';
 import template from './MonitoringDashboard.tpl.js';
 import css from './MonitoringDashboard.css.js';
+import observeCss from './observe.css.js';
+import { mountObserve } from './observe-panel.js';
 import cssMonitor from '../RuntimeControl/host-monitor.css.js';
 
 const LAYOUT_KEY = 'pg-monitoring-v1';
@@ -27,6 +29,7 @@ export class MonitoringDashboard extends Symbiote {
 
   /** @returns {void} */
   initCallback() {
+    this._unmountObserve = mountObserve(this.ref.observe);
     let { widgets, landing, picker, add, remove, before, after, reset } = this.ref;
     for (let key of Object.keys(WIDGET_ROUTES)) {
       let title = tPortal('monitor.' + key);
@@ -81,6 +84,7 @@ export class MonitoringDashboard extends Symbiote {
 
   /** @returns {void} */
   destroyCallback() {
+    this._unmountObserve?.();
     this._unsubLayout?.();
     this._unsubUi?.();
     this._unsubStatus?.();
@@ -137,5 +141,5 @@ export class MonitoringDashboard extends Symbiote {
 }
 
 MonitoringDashboard.template = template;
-MonitoringDashboard.rootStyles = cssShared + css + cssMonitor;
+MonitoringDashboard.rootStyles = cssShared + css + cssMonitor + observeCss;
 MonitoringDashboard.reg('pg-monitoring-dashboard');

@@ -73,5 +73,10 @@ pg-live-orchestration {
     margin-top: var(--sn-card-footer-gap);
     color: var(--sn-sys-on-surface-dim);
   }
+
+  .live-diagnostics {
+    margin-top: var(--sn-card-footer-gap);
+    white-space: pre-wrap;
+  }
 }
 `;

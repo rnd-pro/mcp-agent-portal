@@ -21,6 +21,7 @@ export default html`
 </div>
 <sn-banner ref="offline" variant="warning" hidden>${tPortal('monitor.offline')}</sn-banner>
 <div class="md-scroll" ref="viewport">
+  <div ref="observe"></div>
   <panel-layout ref="widgets" auto-collapse="never" min-panel-inline-size="260" min-panel-block-size="124"></panel-layout>
 </div>
 `;

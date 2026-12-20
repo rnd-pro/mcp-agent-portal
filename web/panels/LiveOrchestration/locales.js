@@ -14,6 +14,13 @@ const labels = {
   dependency: ['Dependency', 'Зависимость', 'Dependencia'],
   approval: ['Approval', 'Согласование', 'Aprobación'],
   session: ['Session', 'Сессия', 'Sesión'],
+  diagnostics: ['MAIN diagnostics', 'Диагностика MAIN', 'Diagnóstico MAIN'],
+  reflection: ['Reflection', 'Рефлексия', 'Reflexión'],
+  closeDiagnostics: ['Close diagnostics', 'Закрыть диагностику', 'Cerrar diagnóstico'],
+  diagnosticUnavailable: [
+    'No active local diagnostic session available.', 'Нет активной локальной сессии диагностики.',
+    'No hay una sesión local de diagnóstico activa.',
+  ],
   run: ['Run', 'Запуск', 'Ejecución'],
   task: ['Task', 'Задача', 'Tarea'],
   card: ['Card', 'Карточка', 'Tarjeta'],

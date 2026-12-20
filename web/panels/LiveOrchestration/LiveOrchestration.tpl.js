@@ -52,8 +52,11 @@ export default html`
       <sn-button ${{ onclick: 'onCard', hidden: 'hideCard' }}>${tPortal('text.cardInspector')}</sn-button>
       <sn-button ${{ onclick: 'onTask', hidden: 'hideTask' }}>${graphText('task')}</sn-button>
       <sn-button ${{ onclick: 'onProcess', hidden: 'hideProcess' }}>${tPortal('text.runtime')}</sn-button>
+      <sn-button ${{ onclick: 'onDiagnostics', hidden: 'hideDiagnostics' }}>${graphText('diagnostics')}</sn-button>
+      <sn-button ${{ onclick: 'onCloseDiagnostics', hidden: 'hideDiagnosticText' }}>${graphText('closeDiagnostics')}</sn-button>
     </div>
     <div role="status" ${{ textContent: 'notice' }}></div>
     <div class="live-details" ${{ textContent: 'details' }}></div>
+    <div class="live-diagnostics" ${{ hidden: 'hideDiagnosticText', textContent: 'diagnosticText' }}></div>
   </section>
 `;

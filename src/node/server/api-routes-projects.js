@@ -11,6 +11,8 @@ import { publicHistory } from '../chat-events/public-history.js';
 import { updateChatSettings } from '../chat-events/config-events.js';
 import { createProjectOrchestrators } from '../project-orchestrators.js';
 import { chatWindow } from '../orchestration/chat-window.js';
+import { mainDiagnosticContext } from '../orchestration/main-diagnostics.js';
+import { localPageWriteRefusal } from './network-auth.js';
 import { processHistory } from '../orchestration/process-history.js';
 import { chatSummaries } from '../orchestration/chat-summaries.js';
 import { taskHistory } from '../orchestration/task-history.js';
@@ -507,6 +509,14 @@ export function createProjectRoutes(deps = {}) {
         let { chatId, id, offset, before, limit, selection } = request;
         let targetChatId = chatId || id;
         if (!targetChatId) return json(res, { error: 'Missing chatId' }, 400);
+        if (selection === 'main-diagnostics') {
+          if (localPageWriteRefusal(req)) return json(res, { error: 'Local owner required' }, 403);
+          let sg = getGraph();
+          if (sg.get('orchestrationMain')?.chatId !== targetChatId) {
+            return json(res, { error: 'MAIN not found' }, 404);
+          }
+          return json(res, { ok: true, diagnostics: mainDiagnosticContext(sg, targetChatId) });
+        }
         let parsedOffset = parseOptionalInteger(offset, 'offset');
         if (parsedOffset.error) return json(res, { error: parsedOffset.error }, 400);
         let parsedBefore = parseOptionalInteger(before, 'before');

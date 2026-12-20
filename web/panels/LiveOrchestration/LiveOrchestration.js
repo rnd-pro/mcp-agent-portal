@@ -10,6 +10,7 @@ import { stateSync } from '../../state-sync.js';
 import { state as dashState, events } from '../../dashboard-state.js';
 import { buildAgentProcessCanvasGraphModel, formatDurationMs } from '../../services/agent-process-graph.js';
 import { LIVE_KEYS, liveOrchestration } from '../../services/live-orchestration.js';
+import { createMainDiagnostics } from '../../services/main-diagnostics.js';
 import { updateProcessGraph } from '../../services/process-graph-updates.js';
 import { refreshHost, subscribeHost } from '../../services/monitoring-sources.js';
 import { graphText } from './locales.js';
@@ -69,6 +70,16 @@ export class LiveOrchestration extends Symbiote {
     hideCard: true,
     hideTask: true,
     hideProcess: true,
+    hideDiagnostics: true,
+    hideDiagnosticText: true,
+    diagnosticText: '',
+    onDiagnostics: () => {
+      let chatId = stateSync.get('orchestrationMain')?.chatId;
+      if (this.#selectedId === 'main' && chatId && this.#selection.chatId === chatId) {
+        this.#diagnostics.open(chatId, graphText('diagnosticUnavailable'), graphText('reflection'));
+      }
+    },
+    onCloseDiagnostics: () => this.#diagnostics.close(),
     onFilter: () => {
       this.#target = {};
       this.#pendingTarget = false;
@@ -101,6 +112,9 @@ export class LiveOrchestration extends Symbiote {
     onProcess: () => this.#open('runtime', { project: null, lease: this.#selection.leaseId }),
   };
 
+  #diagnostics = createMainDiagnostics(text => {
+    this.set$({ diagnosticText: text, hideDiagnosticText: !text });
+  });
   #subscriptions = [];
   #canvasModel = null;
   #visibility = null;
@@ -146,6 +160,7 @@ export class LiveOrchestration extends Symbiote {
   }
 
   #stop() {
+    this.#diagnostics.close();
     this.#renderedHost = null;
     for (let unsubscribe of this.#subscriptions.splice(0)) unsubscribe();
     events.removeEventListener('global-tool-event', this.#schedule);
@@ -263,6 +278,8 @@ export class LiveOrchestration extends Symbiote {
   }
 
   #inspect(node) {
+    if (this.#selectedId === 'main'
+      && (node?.id !== 'main' || node.params.chatId !== this.#selection.chatId)) this.#diagnostics.close();
     if (node) this.#selectedId = node.id;
     this.#selection = node?.params || {};
     let { chatId, cardId, taskId } = this.#selection;
@@ -273,6 +290,7 @@ export class LiveOrchestration extends Symbiote {
       hideCard: !card || isInternalOperationCard(card),
       hideTask: !taskId,
       hideProcess: !this.#processLease(),
+      hideDiagnostics: node?.id !== 'main' || !chatId,
     });
   }
 
