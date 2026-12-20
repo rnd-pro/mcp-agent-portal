@@ -15,6 +15,7 @@ import { workingContentRevision, workingRevision } from '../../src/node/project-
 import { auditEvidence } from '../../src/node/owner-controls/audit-evidence.js';
 import { createAuditRunner } from '../../src/node/owner-controls/audit-runner.js';
 import { agentPrincipal, humanPrincipal } from '../../src/node/server/principal.js';
+import { handleWorkflowBoardTool } from '../../src/node/proxy/workflow-board-tools.js';
 import { resolveTaskScope } from '../../src/node/google-workspace/task-scope.js';
 
 // The hand-off after an audit PASS: a card with changes waits for the project orchestrator's commit decision
@@ -717,6 +718,74 @@ describe('audit PASS hands a code card to the orchestrator commit decision', () 
     assert.doesNotMatch(newPrompt, /Mac 58\/58 passed|Research verified|verified_update/);
     fs.writeFileSync(path.join(repo, 'changed.txt'), 'changed');
     assert.deepEqual(auditEvidence([recorded], updates, (await workingRevision(repo)).key), []);
+  });
+
+  it('reads late host evidence for the same artifact before audit without granting workers access', async () => {
+    createService();
+    let repo = path.join(tmpDir, 'late-evidence');
+    initRepo(repo);
+    await plantAuditedCard('late', { worktree: false, signed: false });
+    let card = service.getCard('late');
+    let run = sg.get('workflowRuns/run-late');
+    let revision = (await workingRevision(repo)).key;
+    sg.commit([
+      { op: 'set', path: 'workflowCards/late', value: { ...card, cwd: repo, columnId: 'in-progress' } },
+      { op: 'set', path: 'workflowRuns/run-late', value: {
+        ...run, roleRouting: { stage: 'execute' }, verification: { artifactRevision: revision, text: 'ps EPERM' },
+      } },
+      { op: 'set', path: 'workflowRuns/route-late', value: {
+        id: 'route-late', cardId: 'late', boardId: DEFAULT_WORKFLOW_BOARD_ID, status: 'running',
+        taskIds: ['route-task'], roleRouting: { stage: 'orchestrate', agent: 'orchestrator' },
+      } },
+    ]);
+    let args = { action: 'get_board', boardId: DEFAULT_WORKFLOW_BOARD_ID, projectId: 'agent-portal', cardId: 'late' };
+    let read = async (slug, taskId) => {
+      let result = await handleWorkflowBoardTool(null, 'workflow_board', args, 'mcp', {
+        workflowService: service, context: { verifiedSlug: slug, verifiedTaskId: taskId },
+      });
+      return JSON.parse(result.content[0].text).result.executionEvidence;
+    };
+    let before = await read('orchestrator', 'route-task');
+    assert.deepEqual(before.hostChecks, []);
+    assert.equal(before.executorClaims[0].text, 'ps EPERM');
+    let prompt = await service.prepareWorkItemPrompt(service.getCard('late'), { stage: 'orchestrate' });
+    assert.match(prompt, /workflow_board get_board with boardId=/);
+    let checks = { tests: { status: 'passed', runId: run.id, artifactRevision: revision, text: 'host pass' } };
+    service.updateWorkItem({ cardId: 'late', checks });
+    let after = await read('orchestrator', 'route-task');
+    assert.equal(after.hostChecks[0].runId, run.id);
+    assert.deepEqual(after.executorClaims, []);
+    assert.equal(await read('backend-engineer', 'route-task'), undefined);
+    assert.equal(await read('orchestrator', 'foreign-task'), undefined);
+    sg.commit([{ op: 'set', path: 'workflowRuns/audit-late', value: {
+      id: 'audit-late', cardId: 'late', boardId: DEFAULT_WORKFLOW_BOARD_ID, status: 'running',
+      taskIds: ['audit-task'], roleRouting: { stage: 'audit', agent: 'code-reviewer' },
+    } }]);
+    assert.equal((await read('code-reviewer', 'audit-task')).hostChecks[0].runId, run.id);
+    let auditPrompt = await service.prepareWorkItemPrompt(service.getCard('late'), { stage: 'audit' });
+    assert.match(auditPrompt, /host pass/);
+    let dispatched;
+    let runner = createAuditRunner({
+      service: { getCard: id => service.getCard(id) }, stateGraph: { get: () => null, commit: () => {} },
+      now: () => now++, deps: {
+        artifactRevision: async () => ({ key: revision }), auditAgents: () => ['code-reviewer'],
+        checksOf: () => sg.get('workflowChecks/late'), writeCard: () => {},
+        delegateReview: async input => { dispatched = input.prompt; return { taskId: 'audit-task' }; },
+      },
+    });
+    await runner.start({ card: service.getCard('late'), runs: [sg.get('workflowRuns/run-late')], board: {} },
+      { requestedBy: 'human' }, {});
+    assert.match(dispatched, /host pass/);
+    assert.doesNotMatch(dispatched, /ps EPERM/);
+    service.updateWorkItem({ cardId: 'late', checks: { tests: { ...checks.tests, status: 'failed' } } });
+    assert.equal((await read('orchestrator', 'route-task')).hostChecks[0].passed, false);
+    assert.doesNotMatch(await service.prepareWorkItemPrompt(service.getCard('late'), { stage: 'audit' }), /host pass/);
+    service.updateWorkItem({ cardId: 'late', checks: { tests: { ...checks.tests, runId: 'foreign' } } });
+    assert.deepEqual((await read('orchestrator', 'route-task')).hostChecks, []);
+    service.updateWorkItem({ cardId: 'late', checks });
+    fs.writeFileSync(path.join(repo, 'changed.txt'), 'changed');
+    assert.deepEqual((await read('orchestrator', 'route-task')).hostChecks, []);
+    assert.doesNotMatch(await service.prepareWorkItemPrompt(service.getCard('late'), { stage: 'audit' }), /host pass/);
   });
 
   it('requires a current audit without a worktree, including at the Done transition', async () => {

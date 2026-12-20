@@ -153,7 +153,7 @@ import {
   auditCloseFailure, auditHolds, independentAuditOf, scopeRevision,
 } from './owner-controls/independent-audit.js';
 import { handoffPromptBlock } from './owner-controls/handoff.js';
-import { auditEvidence, auditEvidenceBlock } from './owner-controls/audit-evidence.js';
+import { auditEvidence, auditEvidenceBlock, latestCompletedExecution } from './owner-controls/audit-evidence.js';
 import { projectTabsFor } from './project-tabs.js';
 import { lastConversationMessage } from './chat-events/chat-event.js';
 import { mergeSkillSelections, normalizeSkillSelections, storedSkillSelections } from './team-memory/skill-assignment.js';
@@ -1495,10 +1495,7 @@ export function createWorkflowBoardService(opts = {}) {
   function withHostVerification(record, principal) {
     let previous = stateGraph.get(`workflowChecks/${record.cardId}`);
     let retained = retainVerification(record, previous);
-    let run = getRunsForCard(record.cardId)
-      .filter(item => item.status === 'completed'
-        && (item.roleRouting?.stage ?? item.routing?.stage) === 'execute')
-      .sort((a, b) => Number(b.completedAt ?? 0) - Number(a.completedAt ?? 0))[0];
+    let run = latestCompletedExecution(getRunsForCard(record.cardId));
     let revision = run?.verification?.artifactRevision;
     let names = Object.entries(record.checks).filter(([name, check]) =>
       !FLOOR_CHECK_KEYS.has(name) && !['auditWaiver', 'hygiene'].includes(name)
@@ -1506,7 +1503,8 @@ export function createWorkflowBoardService(opts = {}) {
       && revision && check.artifactRevision === revision
       && JSON.stringify(check) !== JSON.stringify(previous?.checks?.[name])).map(([name]) => name);
     let host = principal.kind === 'human' && run && names.length
-      ? { source: 'host', author: principal.id, runId: run.id, artifactRevision: revision, checks: names }
+      ? { source: 'host', author: principal.id, cardId: record.cardId,
+        runId: run.id, artifactRevision: revision, checks: names }
       : null;
     return {
       ...retained,
@@ -8992,7 +8990,30 @@ export function createWorkflowBoardService(opts = {}) {
     let projection = args.includeRuntime
       ? await getBoardProjectionWithRuntime(args, context)
       : await getBoardProjectionWithSeed(args);
-    return { ok: true, projection };
+    let card = args.cardId && stateGraph.get(`workflowCards/${args.cardId}`);
+    let principal = resolvePrincipal(context);
+    let scoped = card && card.boardId === projection.boardId && args.projectId && card.projectId === args.projectId;
+    let reader = scoped && context.verifiedTaskId && getRunsForCard(card.id).some(run =>
+      RUNNING_RUN_STATUSES.has(run.status) && run.taskIds?.includes(context.verifiedTaskId)
+      && run.roleRouting?.agent === principal.id && ['orchestrate', 'audit'].includes(run.roleRouting?.stage));
+    let evidence = scoped && (principal.kind === 'human' || (principal.kind === 'agent' && reader))
+      ? executionEvidence(card, (await auditArtifactRevision(card))?.key ?? null) : null;
+    return { ok: true, projection, ...(evidence ? { executionEvidence: evidence } : {}) };
+  }
+
+  function executionEvidence(card, revision) {
+    let runs = getRunsForCard(card.id);
+    let executor = latestCompletedExecution(runs);
+    let reports = auditEvidence(runs, stateGraph.get(`workflowChecks/${card.id}`), revision, card.id, true);
+    return {
+      cardId: card.id,
+      currentArtifact: revision,
+      latestCompletedExecution: executor ? {
+        runId: executor.id, artifactRevision: executor.verification?.artifactRevision ?? null,
+      } : null,
+      hostChecks: reports.filter(report => report.source === 'verified_update'),
+      executorClaims: reports.filter(report => report.source === 'executor'),
+    };
   }
 
   async function createWorkItem(args = {}, context = {}) {
@@ -9882,7 +9903,8 @@ export function createWorkflowBoardService(opts = {}) {
   async function prepareWorkItemPrompt(card, args = {}) {
     let isAudit = cardStageAction(ensureBoard(card.boardId), card) === 'audit'
       || args.action === 'audit' || args.stage === 'audit';
-    let needsReturnEvidence = args.stage === 'orchestrate' && getRunsForCard(card.id).length > 1;
+    let needsReturnEvidence = args.stage === 'orchestrate'
+      && Boolean(latestCompletedExecution(getRunsForCard(card.id)));
     let revision = isAudit || needsReturnEvidence ? (await auditArtifactRevision(card))?.key ?? null : null;
     return buildWorkItemPrompt(card, { ...args, auditRevision: revision });
   }
@@ -9922,7 +9944,7 @@ export function createWorkflowBoardService(opts = {}) {
     let isAudit = cardStageAction(ensureBoard(card.boardId), card) === 'audit'
       || args.action === 'audit' || args.stage === 'audit';
     let evidence = isAudit ? auditEvidence(
-      getRunsForCard(card.id), stateGraph.get(`workflowChecks/${card.id}`), args.auditRevision,
+      getRunsForCard(card.id), stateGraph.get(`workflowChecks/${card.id}`), args.auditRevision, card.id,
     ) : [];
     let updates = stateGraph.get(`workflowChecks/${card.id}`);
     let latestExecutor = getRunsForCard(card.id).filter(run => run.status === 'completed'
@@ -9944,6 +9966,8 @@ export function createWorkflowBoardService(opts = {}) {
           reviewedResult,
         ] : []),
         auditEvidenceBlock(evidence),
+        `- Refresh scoped evidence with workflow_board get_board for cardId=${card.id}`
+          + ` and projectId=${card.projectId} before deciding the verdict.`,
         '- Verify the work against every acceptance criterion and run the hygiene/test checks relevant to the changed files.',
         '- Tests are part of your verdict: no later step runs them. Run the ones the change needs, or cite a fresh result on this exact revision, and name each command with its result. A failure the change causes is a FAIL. Judge missing documentation and JSDoc yourself as well: no tool checks them after you. Name a needed test you could not run and why, so the orchestrator can decide on it.',
         '- Do not call `workflow_board update_item` or the CLI fallback to record your own audit verdict. Audit workers may lack board-write authority, and the autonomous gate reads your proof marker directly.',
@@ -9995,8 +10019,8 @@ export function createWorkflowBoardService(opts = {}) {
     let queuedReturns = Array.isArray(card.metadata?.returns)
       ? card.metadata.returns.filter(item => !isOwnerReply(item))
         .filter(item => (isRevisionReturn(item)
-        ? args.stage === 'orchestrate' && isRevisionBriefReturn(item)
-        : isWakeDrivingReturn(item)))
+          ? args.stage === 'orchestrate' && isRevisionBriefReturn(item)
+          : isWakeDrivingReturn(item)))
       : [];
     let summarizeReturnPayload = (payload) => {
       if (!payload || typeof payload !== 'object') return '';
@@ -10235,8 +10259,8 @@ export function createWorkflowBoardService(opts = {}) {
     let tasks = readStateGraphRuntimeTasks();
     let matches = Boolean(revision && audit?.auditRevision?.artifactRevision === revision
       && audit.auditRevision.scopeRevision === scopeRevision(card));
-    let checks = getChecks(card.id);
-    let reports = auditEvidence(runs, checks, revision);
+    let checks = stateGraph.get(`workflowChecks/${card.id}`);
+    let reports = auditEvidence(runs, checks, revision, card.id);
     let evidence = {
       currentArtifact: revision ?? null,
       latestExecutor: executor ? {
@@ -10250,9 +10274,13 @@ export function createWorkflowBoardService(opts = {}) {
         findings: String(workerFinalAnswerText(audit, tasks) ?? '').slice(0, 4000),
       } : null,
       matchingVerification: reports,
+      executionEvidence: executionEvidence(card, revision),
     };
     return '\n\nReturn evidence. Findings with no matching artifact and scope are history only. '
-      + 'Verify current evidence independently.\n' + JSON.stringify(evidence).replace(/</g, '\\u003c');
+      + 'Verify current evidence independently. If the worker check was blocked, refresh '
+      + `workflow_board get_board with boardId=${card.boardId}, projectId=${card.projectId}, cardId=${card.id}`
+      + ' before choosing the next step. A host may add a scoped check through update_item.\n'
+      + JSON.stringify(evidence).replace(/</g, '\\u003c');
   }
 
   function reworkFindingsOf(card, runtimeTasks) {

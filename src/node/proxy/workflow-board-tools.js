@@ -1269,7 +1269,7 @@ export async function handleWorkflowBoardTool(
   // write. Read-only actions may still use the live backend for a cross-process board read (no
   // mutation, so no privilege to launder). The local-UI loopback-human path on the route is
   // untouched: a real local browser with no forwarded principal stays human.
-  let resolveOptions = ACTIONS[action]?.mutates
+  let resolveOptions = ACTIONS[action]?.mutates || (action === 'get_board' && args.cardId)
     ? { ...options, disableLiveWorkflowBackend: true }
     : options;
 
