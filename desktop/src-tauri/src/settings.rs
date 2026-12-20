@@ -1,5 +1,5 @@
 //! Where the app finds Node.js, Agent Portal and the installation profile, and how it runs the backend.
-//! Environment variables win over `harness.json` in the app config folder; both are optional. A bundled app runs
+//! Environment overrides apply to supported settings in `harness.json`; both are optional. A bundled app runs
 //! the Agent Portal and Node.js it carries (`runtime/`, staged by desktop/scripts/stage-portal.mjs); a development
 //! build runs the checkout it was built from with the login shell's Node.js.
 
@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use symbiote_desktop::supervisor::{HealthWatch, ServiceConfig, ServiceOptions};
-use symbiote_desktop::{runtime, settings, shell_env, PARENT_PID_ENV};
+use symbiote_desktop::{runtime, shell_env, PARENT_PID_ENV};
 use tauri::Manager;
 
 #[cfg(test)]
@@ -22,8 +22,27 @@ struct FileSettings {
     project_root: Option<PathBuf>,
     profile_dir: Option<PathBuf>,
     state_dir: Option<PathBuf>,
+    #[serde(default, deserialize_with = "explicit_path")]
+    config_path: Option<PathBuf>,
     port: Option<u16>,
     isolate_cli_homes: Option<bool>,
+}
+
+fn explicit_path<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<PathBuf>, D::Error> {
+    PathBuf::deserialize(deserializer).map(Some)
+}
+
+fn load_settings(file: &Path) -> Result<FileSettings, String> {
+    match std::fs::read_to_string(file) {
+        Ok(text) => serde_json::from_str(&text)
+            .map_err(|_| "Invalid harness.json: check the settings and configPath type.".into()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Ok(FileSettings::default())
+        }
+        Err(_) => Err("Cannot read harness.json: check its permissions.".into()),
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -33,8 +52,10 @@ pub struct Settings {
     pub portal_dir: PathBuf,
     pub project_root: PathBuf,
     pub profile_dir: Option<PathBuf>,
-    /// Portal state (board, chats, ledger, ...) of this installation; settings stay in ~/.agent-portal.
+    /// Portal state (board, chats, ledger, ...) of this installation.
     pub state_dir: PathBuf,
+    #[serde(skip)]
+    pub config_path: Option<PathBuf>,
     /// A fixed port; the backend picks a free one otherwise.
     pub port: Option<u16>,
     pub log_file: PathBuf,
@@ -68,7 +89,12 @@ impl Settings {
             .app_config_dir()
             .map_err(|error| error.to_string())?
             .join("harness.json");
-        let file: FileSettings = settings::load_json(&settings_file);
+        let file = load_settings(&settings_file)?;
+        if let Some(path) = &file.config_path {
+            if !path.is_absolute() || !path.is_file() {
+                return Err("configPath must be an absolute path to an existing file.".into());
+            }
+        }
         let data_dir = paths.app_data_dir().map_err(|error| error.to_string())?;
         let home = paths.home_dir().ok();
 
@@ -166,6 +192,7 @@ impl Settings {
             project_root,
             profile_dir,
             state_dir,
+            config_path: file.config_path,
             port,
             log_file,
             settings_file,
@@ -197,6 +224,13 @@ impl Settings {
         ];
         if let Some(port) = self.port {
             env.push(("AGENT_PORTAL_PORT".to_string(), port.to_string()));
+        }
+        if let Some(path) = &self.config_path {
+            env.push(("PORTAL_CONFIG_REQUIRED".into(), "1".into()));
+            env.push((
+                "PORTAL_CONFIG_PATH".into(),
+                path.to_string_lossy().into_owned(),
+            ));
         }
         if cfg!(target_os = "macos") {
             if let Some(bundle) = &self.managed_bundle {

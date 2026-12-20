@@ -8,10 +8,12 @@ fn supervised_backend_claims_the_installation_state() {
         project_root: "project".into(),
         profile_dir: None,
         state_dir: "desktop-state".into(),
+        config_path: None,
         port: None,
         log_file: "portal.log".into(),
         settings_file: "harness.json".into(),
         claude_sign_in: None,
+        managed_bundle: None,
         path: String::new(),
     };
 

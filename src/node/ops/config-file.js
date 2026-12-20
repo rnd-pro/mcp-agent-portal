@@ -77,6 +77,21 @@ export function portalConfigFile(file = portalConfigPath()) {
   return stores.get(file);
 }
 
+/** Read the explicit desktop settings without exposing file contents in launch errors. */
+export function readRequiredPortalConfig() {
+  if (!process.env.PORTAL_CONFIG_PATH) throw new Error('Missing desktop configPath.');
+  let settings;
+  try {
+    settings = portalConfigFile().read();
+  } catch {
+    throw new Error('Cannot read desktop configPath. Check file permissions and JSON syntax.');
+  }
+  if (!settings.exists || !isPlainObject(settings.value)) {
+    throw new Error('Desktop configPath must contain a settings object.');
+  }
+  return settings.value;
+}
+
 /**
  * Replace the settings file: schema check, guard, backup, atomic replace, history.
  * @param {object} config
