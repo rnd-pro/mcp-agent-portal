@@ -445,8 +445,12 @@ describe('project orchestrator sessions', () => {
     readyCard('task', { files: ['src/node/x.js'] });
     await service.orchestrateWorkItem({ cardId: 'task', force: true });
     let planningPrompt = pool.calls.at(-1).prompt;
+    let initialRun = runOf('task');
+    assert.equal(initialRun.stageProtocol, 'tool');
+    assert.ok(planningPrompt.includes(`"cardId":"task","runId":"${initialRun.id}"`));
+    assert.match(planningPrompt, /Omit boardId/);
     assert.match(planningPrompt, /workflow_board action=request_stage/);
-    assert.match(planningPrompt, /runId /);
+    assert.match(planningPrompt, /"runId":"[^"]+"/);
     assert.doesNotMatch(planningPrompt, /NEXT_STAGE:/);
     let orchestratorChatId = pool.calls.at(-1).chat_id;
 
@@ -491,6 +495,18 @@ describe('project orchestrator sessions', () => {
     assert.equal(card.columnId, 'in-progress');
     assert.equal(card.metadata.escalation, undefined, 'the planned rework clears the episode');
     assert.match(card.metadata.plan.text, /redo the missing step/);
+  });
+
+  it('renders the current handoff arguments on a returned turn', async () => {
+    readyCard('prompt-return', { columnId: 'in-progress', metadata: { orchestratorTurn: { at: 1 } } });
+    await service.orchestrateWorkItem({ cardId: 'prompt-return', force: true });
+    let returnedRun = runOf('prompt-return');
+    let returnedPrompt = pool.calls.at(-1).prompt;
+    assert.equal(returnedRun.stageProtocol, 'tool');
+    assert.match(returnedPrompt, /Card position:.*in-progress/);
+    assert.ok(returnedPrompt.includes(`"cardId":"prompt-return","runId":"${returnedRun.id}"`));
+    assert.match(returnedPrompt, /Omit boardId/);
+    assert.doesNotMatch(returnedPrompt, /Board calls take/);
   });
 
   it('returns a finished plan that names no stage to the orchestrator and starts no executor', async () => {

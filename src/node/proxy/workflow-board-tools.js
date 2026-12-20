@@ -47,7 +47,8 @@ const ACTIONS = {
   request_stage: {
     method: 'requestWorkflowStage',
     description: 'Record a stage intent for the current project orchestrator turn. '
-      + 'Applied on successful settlement.',
+      + 'Applied on successful settlement. '
+      + 'Use only action, cardId, runId, stage and plan. Omit boardId.',
     required: ['cardId', 'runId', 'stage', 'plan'],
     mutates: true,
   },

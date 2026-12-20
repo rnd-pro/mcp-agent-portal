@@ -9,6 +9,7 @@
 // The session is used by one turn at a time; a second card of the project waits for the running turn.
 import crypto from 'node:crypto';
 import { projectTabsFor } from './project-tabs.js';
+import { requestStagePrompt } from './workflow-stage-prompt.js';
 import path from 'node:path';
 
 export const PROJECT_ORCHESTRATOR_SCHEMA = 'project-orchestrator/v1';
@@ -259,8 +260,7 @@ export function orchestratorTurnBlock(record, routes = [], stage = {}) {
     '- Keep discovery small: read what the plan needs; native sub-agents run on the routine model under a concurrency limit.',
     '- You name the next stage; the board moves nothing on its own. The executor reads your plan.',
     stage.protocol === 'tool'
-      ? `- Request a stage with workflow_board action=request_stage, cardId ${stage.cardId}, `
-        + `runId ${stage.runId}, stage execute or audit, and the complete plan (up to 8000 characters).`
+      ? requestStagePrompt(stage)
       : '- Request execution with `NEXT_STAGE: execute` or a new audit with `NEXT_STAGE: audit`.',
     '- Without a stage request the card stays where it is. '
       + 'Use `WORKFLOW_RESULT: needs_follow_up` to hold it.',

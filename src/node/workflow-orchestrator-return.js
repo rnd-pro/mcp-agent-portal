@@ -6,6 +6,7 @@
 // the next action. The anti-loop cap bounds the channel: past it a durable guard stops
 // waking the orchestrator again. Only the orchestrator's own `WORKFLOW_RESULT: needs_human` asks a person earlier.
 import { normalizeWorkflowBoardAutomation } from '../iso/workflow-board.js';
+import { requestStagePrompt } from './workflow-stage-prompt.js';
 
 // A transiently unreadable mandatory context (a Google Drive 5xx) is retried by the admission queue this many times,
 // with a growing delay, before the card returns to the orchestrator as an unresolved context.
@@ -101,10 +102,9 @@ export function orchestratorPositionBlock(card, { columnId, auditColumnId, stage
     '',
     '',
     `Card position: the card stays in column "${columnId}". The board moves no card on an outcome; you decide and move it.`,
-    `Board calls take cardId "${card.id}" and boardId "${card.boardId}".`,
+    `For card commands that accept boardId, use cardId "${card.id}" and boardId "${card.boardId}".`,
     stageProtocol === 'tool'
-      ? `- Request execution or audit with workflow_board action=request_stage, cardId ${card.id}, `
-        + `runId ${runId}, stage execute or audit, and the complete plan (up to 8000 characters).`
+      ? requestStagePrompt({ cardId: card.id, runId })
       : '- start or redo execution: provide the full plan and request `NEXT_STAGE: execute`;',
     '- Before repeating execution, identify new evidence and the concrete correction or changed route. Do not repeat a stalled plan. If the same blocker persists, consult or report the blocker and wait without naming a stage.',
     auditColumnId && stageProtocol !== 'tool'
