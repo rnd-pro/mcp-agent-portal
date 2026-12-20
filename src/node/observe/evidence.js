@@ -57,6 +57,24 @@ export function isDiagnosticCard(card) {
     || String(card.metadata?.rootCardId).startsWith('observe-') || card.metadata?.observation?.id));
 }
 
+/**
+ * Reject reviewers known to have worked on or owned the card.
+ * @param {{metadata?: {executedBy?: string[], executedByAgents?: string[]}, assignedAgent?: string}} card
+ * @param {Array<{routing?: {role?: string}, roleRouting?: {agent?: string}, leaseOwner?: string}>} runs
+ * @param {string} reviewer
+ * @returns {boolean}
+ */
+export function hasIndependentReviewer(card, runs, reviewer) {
+  if (typeof reviewer !== 'string' || !reviewer) return false;
+  let workers = [
+    ...(card.metadata?.executedByAgents ?? []),
+    ...(card.metadata?.executedBy ?? []),
+    card.assignedAgent,
+    ...runs.flatMap(run => [run.routing?.role, run.roleRouting?.agent, run.leaseOwner]),
+  ];
+  return !workers.includes(reviewer);
+}
+
 function boundAudit(graph, card, run) {
   let audit = card.metadata?.independentAudit;
   let artifact = run.verification?.artifactRevision;
@@ -64,6 +82,7 @@ function boundAudit(graph, card, run) {
     || !artifact || audit.artifactRevision !== artifact || audit.scopeRevision !== scopeRevision(card)
     || reviewVerdict(audit.findings) !== audit.status) return null;
   let runs = Object.values(graph.get('workflowRuns') ?? {}).filter(item => item.cardId === card.id);
+  if (!hasIndependentReviewer(card, runs, audit.reviewer)) return null;
   if (latestCompletedExecution(runs)?.id !== run.id) return null;
   return ['approved', 'changes_requested'].includes(audit.status) ? audit : null;
 }

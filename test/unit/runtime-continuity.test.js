@@ -13,6 +13,8 @@ import { admissionHold } from '../../src/node/runtime-continuity/admission-hold.
 import { createRuntimeActivation } from '../../src/node/runtime-continuity/activation.js';
 import { listActivations } from '../../src/node/runtime-continuity/activation-record.js';
 import { readBuildIdentity } from '../../src/node/runtime-continuity/build-identity.js';
+import { signalDesktopHandover } from '../../src/node/orchestration/desktop-handover-signal.js';
+import { createOrchestratorInboxes } from '../../src/node/orchestration/orchestrator-inbox.js';
 import { derivePrincipal, evaluateIntent } from '../../src/node/server/principal.js';
 import { readProcessIdentity } from '../../packages/agent-pool-mcp/src/operations/process-identity.js';
 import { createBoardHarness } from './fixtures/orchestration-board.js';
@@ -53,6 +55,57 @@ describe('runtime continuity', () => {
       recursive: true,
       force: true,
     });
+  });
+
+  it('preserves a running task when its recorded worker cannot be verified', () => {
+    let ledgerDir = path.join(tmpDir, 'ledger');
+    let runControlsDir = path.join(tmpDir, 'controls');
+    let identity = { pid: 999999, startedAt: 1000, name: 'worker' };
+    writeJson(path.join(ledgerDir, 'slots.json'), {
+      slots: { slot: { taskId: 'task', status: 'running', identity } },
+    });
+    let reconcile = readTable => createLoadReconciler({ ledgerDir, runControlsDir, readTable });
+    let unknown = reconcile(() => { throw new Error('Unavailable'); })('task', { status: 'running' });
+    assert.equal(unknown.outcome, 'process_unverified');
+    assert.equal(unknown.task.status, 'running');
+    assert.deepEqual(unknown.task.continuity.process, identity);
+    assert.equal(reconcile(() => ({ rows: new Map() }))('task', unknown.task).outcome, 'process_unverified');
+    let table = { rows: new Map([[identity.pid, identity]]) };
+    assert.equal(reconcile(() => table)('task', unknown.task).outcome, 'process_alive');
+    table.rows.set(identity.pid, { ...identity, name: 'other' });
+    assert.equal(reconcile(() => table)('task', unknown.task).outcome, 'lost');
+  });
+
+  it('recovers a handover signal interrupted between journal and inbox writes', () => {
+    let graph = new StateGraph({
+      snapshotPath: path.join(tmpDir, 'state.json'),
+      walPath: path.join(tmpDir, 'state.wal'),
+      chatsDir: path.join(tmpDir, 'chats'),
+    });
+    let inbox = createOrchestratorInboxes({ stateGraph: graph });
+    inbox.enterWaiting('main', { consumedIds: [], reason: 'awaiting results' });
+    let interrupted = true;
+    let stateGraph = {
+      get: key => graph.get(key),
+      commit(ops, ...args) {
+        if (interrupted && ops.some(op => op.path === 'orchestratorInboxes/main')) {
+          interrupted = false;
+          throw new Error('Inbox unavailable');
+        }
+        return graph.commit(ops, ...args);
+      },
+    };
+    let handover = { id: 'handover', phase: 'committed' };
+    assert.throws(() => signalDesktopHandover(stateGraph, handover), /Inbox unavailable/);
+    assert.equal(signalDesktopHandover(stateGraph, handover), true);
+    assert.equal(signalDesktopHandover(stateGraph, handover), false);
+    assert.equal(inbox.pending('main').length, 1);
+    assert.equal(inbox.read('main').wakes, 1);
+    assert.equal(signalDesktopHandover(stateGraph, { id: 94, phase: 'committed' }), false);
+    assert.throws(
+      () => signalDesktopHandover(stateGraph, { ...handover, phase: 'rolled_back' }), /conflicts/,
+    );
+    graph.flush();
   });
 
   it('loads a run the previous backend left running as adopted, alive or suspended before it calls it lost', () => {

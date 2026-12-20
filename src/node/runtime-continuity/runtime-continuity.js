@@ -13,7 +13,6 @@ import { readHandover } from './desktop-recovery.js';
 import { createRuntimeDrain } from './drain.js';
 import { claimGeneration, createGenerationFence, readGeneration } from './generation.js';
 import { createLoadReconciler } from './load-reconcile.js';
-import { identityState, readProcessTable } from '../../../packages/agent-pool-mcp/src/operations/process-identity.js';
 import { operationalHealth } from './operational-health.js';
 import { pauseIntake, queueStatus, resumeIntake } from '../plugins/tracker-queue/index.js';
 
@@ -197,8 +196,7 @@ function createService({ stateGraph, proxyManager, projectRoot, getPort }) {
 
   let handoverError = null;
   let recoveryError = null;
-  // A task whose agent process was still alive at load is checked again until the process ends; then the
-  // same order as at load decides it (a result, the checkpoint, else lost).
+  // Recheck unresolved tasks in load order so a result can be adopted even without a process identity.
   let recheck = setInterval(() => {
     try {
       if (desktopTrialHeld()) return;
@@ -212,25 +210,23 @@ function createService({ stateGraph, proxyManager, projectRoot, getPort }) {
         handoverError = message;
       }
       let tasks = Object.entries(stateGraph.get('tasks') ?? {}).filter(([, task]) =>
-        task?.status === 'running' && task.continuity?.outcome === 'process_alive');
+        task?.status === 'running'
+        && ['process_alive', 'process_unverified'].includes(task.continuity?.outcome));
       if (tasks.length) {
-        let table = readProcessTable();
-        if (!table.rows.size) throw new Error('The process table is unavailable.');
         let reconcile = createLoadReconciler({
           ledgerDir: process.env.AGENT_POOL_LEDGER_DIR || path.join(stateDir, 'agent-pool-ledger'),
           runControlsDir: path.join(stateDir, 'run-controls'),
-          readTable: () => table,
         });
         let ops = [];
         for (let [taskId, task] of tasks) {
-          let identity = task.continuity.process;
-          if (!Number.isInteger(identity?.pid) || identity.pid <= 0 || !Number.isFinite(identity.startedAt)
-            || typeof identity.name !== 'string' || !identity.name) continue;
-          if (!['gone', 'reused'].includes(identityState(identity, table))) continue;
           let decided = reconcile(taskId, task);
-          if (decided.outcome !== 'process_alive') {
-            ops.push({ op: 'set', path: `tasks/${taskId}`, value: decided.task });
-          }
+          let previous = task.continuity;
+          let next = decided.task.continuity;
+          let sameProcess = previous.process?.pid === next.process?.pid
+            && previous.process?.startedAt === next.process?.startedAt
+            && previous.process?.name === next.process?.name;
+          if (previous.outcome === decided.outcome && sameProcess) continue;
+          ops.push({ op: 'set', path: `tasks/${taskId}`, value: decided.task });
         }
         if (ops.length) stateGraph.commit(ops, 'runtime-continuity');
       }

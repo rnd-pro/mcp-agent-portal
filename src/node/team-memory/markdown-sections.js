@@ -5,8 +5,28 @@
  */
 
 const REFERENCE = /^tm:([\w.@-]+(?:\/[\w.@-]+)*\.md)#([a-z0-9][a-z0-9-]*)$/;
-const LINK = /\[[^\]\n]+\]\((tm:[^\s)]+)\)/g;
+const LINK = /(?<![!\\])\[[^\]\n]+\]\((tm:[^\s)]+)(?:\s+(?:"[^"\n]*"|'[^'\n]*'))?\)/g;
 const MAX_SECTIONS = 64;
+
+// Preserve line positions while excluding fenced examples from Markdown structure.
+function visibleLines(markdown) {
+  let lines = String(markdown ?? '').split(/\r?\n/);
+  let fence = null;
+  return lines.map(line => {
+    let marker = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
+    if (fence) {
+      if (marker && marker[1][0] === fence[0] && marker[1].length >= fence.length && !marker[2].trim()) {
+        fence = null;
+      }
+      return '';
+    }
+    if (marker && (marker[1][0] !== '`' || !marker[2].includes('`'))) {
+      fence = marker[1];
+      return '';
+    }
+    return line;
+  });
+}
 
 /**
  * Parse a catalog path and a stable heading anchor. Paths are never filesystem paths.
@@ -25,7 +45,8 @@ export function parseSectionReference(reference) {
  * @returns {string[]}
  */
 export function sectionLinks(markdown) {
-  return [...new Set([...String(markdown ?? '').matchAll(LINK)]
+  let text = visibleLines(markdown).join('\n').replace(/(?<!`)(`+)(?!`)[\s\S]*?(?<!`)\1(?!`)/g, ' ');
+  return [...new Set([...text.matchAll(LINK)]
     .map(match => match[1]).filter(reference => parseSectionReference(reference)))];
 }
 
@@ -45,17 +66,10 @@ function headingAnchor(title) {
  */
 export function markdownSection(markdown, anchor, level = null) {
   let lines = String(markdown ?? '').split(/\r?\n/);
+  let visible = visibleLines(markdown);
   let headings = [];
-  let fence = null;
-  for (let index = 0; index < lines.length; index++) {
-    let line = lines[index];
-    let marker = line.match(/^ {0,3}(`{3,}|~{3,})/)?.[1];
-    if (marker) {
-      if (!fence) fence = marker;
-      else if (marker[0] === fence[0] && marker.length >= fence.length) fence = null;
-      continue;
-    }
-    if (fence) continue;
+  for (let index = 0; index < visible.length; index++) {
+    let line = visible[index];
     let match = line.match(/^ {0,3}(#{1,6})\s+(.+?)\s*#*\s*$/);
     if (match) headings.push({ index, level: match[1].length, anchor: headingAnchor(match[2]) });
   }
@@ -110,9 +124,11 @@ export async function resolveMarkdownSections(references, { read, authorize }) {
       delivered.add(key);
       sections.push({ ...parsed, id, revision: document.revision, text, links });
     } catch (error) {
-      issues.push({ reference, reason: error.code ?? 'document_unavailable' });
+      issues.push({ reference, reason: error?.code ?? 'document_unavailable' });
     }
   }
-  if (pending.some(reference => !seen.has(reference))) issues.push({ reference: '', reason: 'section_limit' });
+  if (pending.some(reference => !seen.has(reference))) {
+    issues.push({ reference: '', reason: 'section_limit' });
+  }
   return { sections, issues };
 }

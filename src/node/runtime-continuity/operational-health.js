@@ -78,7 +78,7 @@ function healthItem(card, { run, lease, board, checks, queue, pending, now }) {
   return {
     cardId: card.id,
     title: card.title ?? card.id,
-    owner: (!expired ? ownedLease?.leaseOwner : null) ?? (active ? run?.leaseOwner : null)
+    owner: (!expired ? ownedLease?.leaseOwner : null) ?? (active && !expired ? run?.leaseOwner : null)
       ?? card.assignedAgent ?? card.owner ?? waiting?.owner ?? null,
     state,
     waitReason: pending ? 'delivery_unconfirmed' : expired ? 'lease_expired'

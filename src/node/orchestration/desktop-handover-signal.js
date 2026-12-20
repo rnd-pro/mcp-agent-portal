@@ -13,7 +13,8 @@ const HANDOVER_ID = /^[A-Za-z0-9._-]{1,128}$/;
  * @returns {boolean} whether the inbox accepted a new signal
  */
 export function signalDesktopHandover(stateGraph, handover) {
-  if (!HANDOVER_ID.test(handover?.id ?? '') || !['committed', 'rolled_back'].includes(handover.phase)) {
+  if (typeof handover?.id !== 'string' || !HANDOVER_ID.test(handover.id)
+    || !['committed', 'rolled_back'].includes(handover.phase)) {
     return false;
   }
   let id = journalEventId('handover', handover.id);

@@ -1,5 +1,6 @@
 import { reviewVerdict, scopeRevision } from '../owner-controls/independent-audit.js';
 import { latestCompletedExecution } from '../owner-controls/audit-evidence.js';
+import { hasIndependentReviewer } from './evidence.js';
 
 /**
  * @typedef {{runCount: number, costUsd: number|null, durationMs: number|null, review: string|null}} Metrics
@@ -14,12 +15,13 @@ import { latestCompletedExecution } from '../owner-controls/audit-evidence.js';
  */
 export function cardMetrics(graph, cardId, revision = null) {
   let card = graph.get('workflowCards/' + cardId);
-  let runs = Object.values(graph.get('workflowRuns') ?? {}).filter(run => run.cardId === cardId
-    && (revision === null || run.inputRevision === revision
-      || (run.inputRevision == null && card?.metadata?.tracker?.revision == null)));
+  let cardRuns = Object.values(graph.get('workflowRuns') ?? {}).filter(run => run.cardId === cardId);
+  let runs = cardRuns.filter(run => revision === null || run.inputRevision === revision
+    || (run.inputRevision == null && card?.metadata?.tracker?.revision == null));
   let audit = card?.metadata?.independentAudit;
   let execution = latestCompletedExecution(runs);
-  let review = audit?.readOnly === true && audit.completedAt && audit.reviewer
+  let review = audit?.readOnly === true && audit.completedAt
+    && hasIndependentReviewer(card, cardRuns, audit.reviewer)
     && reviewVerdict(audit.findings) === audit.status
     && audit.scopeRevision === (card ? scopeRevision(card) : null)
     && audit?.artifactRevision && audit.artifactRevision === execution?.verification?.artifactRevision

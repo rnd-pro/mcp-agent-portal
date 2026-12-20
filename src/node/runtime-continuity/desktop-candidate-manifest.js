@@ -189,6 +189,8 @@ export function validateCandidateManifest(value) {
 
 /** @param {CandidateManifest} manifest @returns {DesktopIdentity} */
 export function releaseIdentity(manifest) {
-  let { notes, payload, ...identity } = manifest;
+  let identity = { ...manifest };
+  delete identity.notes;
+  delete identity.payload;
   return identity;
 }

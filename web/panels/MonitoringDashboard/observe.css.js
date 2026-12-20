@@ -7,7 +7,7 @@ pg-monitoring-dashboard .md-observe {
   overflow-wrap: anywhere;
 
   [hidden] { display: none !important; }
-  > summary { cursor: pointer; font-weight: 600; }
+  > summary { cursor: pointer; font-weight: var(--sn-header-section-title-weight); }
   p { margin-block: var(--sn-step-3); }
   fieldset {
     min-width: 0;

@@ -17,7 +17,7 @@ const POOL_STATUSES = {
 };
 
 /**
- * @typedef {'adopted'|'process_alive'|'suspended'|'lost'} LoadOutcome
+ * @typedef {'adopted'|'process_alive'|'process_unverified'|'suspended'|'lost'} LoadOutcome
  */
 
 /**
@@ -51,21 +51,30 @@ function controlName(taskId) {
  */
 export function createLoadReconciler({ ledgerDir, runControlsDir, readTable = () => readProcessTable(), now = Date.now }) {
   let table = null;
+  let tableRead = false;
   let slots = null;
 
-  function slotIdentity(taskId) {
+  function runningSlot(taskId) {
     slots ??= readJson(path.join(ledgerDir, 'slots.json'))?.slots ?? {};
-    let slot = Object.values(slots).find(item => item?.taskId === taskId && item.status === 'running');
-    return slot?.identity ?? null;
+    return Object.values(slots).find(item => item?.taskId === taskId && item.status === 'running');
+  }
+
+  function validIdentity(identity) {
+    return Number.isSafeInteger(identity?.pid) && identity.pid > 0 && Number.isFinite(identity.startedAt)
+      && typeof identity.name === 'string' && identity.name.length > 0;
   }
 
   function processState(identity) {
-    if (!identity) return 'unknown';
-    try {
-      table ??= readTable();
-    } catch {
-      return 'unknown';
+    if (!validIdentity(identity)) return 'unknown';
+    if (!tableRead) {
+      tableRead = true;
+      try {
+        table = readTable();
+      } catch {
+        return 'unknown';
+      }
     }
+    if (!table?.rows?.size) return 'unknown';
     return identityState(identity, table);
   }
 
@@ -96,14 +105,17 @@ export function createLoadReconciler({ ledgerDir, runControlsDir, readTable = ()
         },
       };
     }
-    let identity = slotIdentity(taskId);
-    if (processState(identity) === 'alive') {
+    let slot = runningSlot(taskId);
+    let identity = slot?.identity ?? task.continuity?.process ?? null;
+    let state = processState(identity);
+    if (state === 'alive' || (state === 'unknown' && validIdentity(identity))) {
+      let outcome = state === 'alive' ? 'process_alive' : 'process_unverified';
       return {
-        outcome: 'process_alive',
+        outcome,
         task: {
           ...task,
           continuity: {
-            outcome: 'process_alive',
+            outcome,
             process: identity,
             at,
           },
@@ -128,6 +140,12 @@ export function createLoadReconciler({ ledgerDir, runControlsDir, readTable = ()
             at,
           },
         },
+      };
+    }
+    if (state === 'unknown' && (slot || task.continuity?.outcome === 'process_unverified')) {
+      return {
+        outcome: 'process_unverified',
+        task: { ...task, continuity: { outcome: 'process_unverified', process: null, at } },
       };
     }
     return {
