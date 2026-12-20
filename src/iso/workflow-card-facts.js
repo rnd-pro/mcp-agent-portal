@@ -338,10 +338,22 @@ export function cardWorkMetrics(card, { now = Date.now() } = {}) {
 }
 
 /**
+ * @typedef {object} RoutingDecision
+ * @property {string|null} runId
+ * @property {string|null} stage
+ * @property {string|null} model
+ * @property {string|null} tier
+ * @property {boolean} refused
+ * @property {boolean} readOnly
+ * @property {string} reason
+ * @property {object} sources
+ */
+
+/**
  * The reason of every routing decision on the card, newest first: the run's stage, model, tier, the
  * layer each value came from and the stated reason, or the refusal.
  * @param {object} card
- * @returns {Array<{runId: string|null, stage: string|null, model: string|null, tier: string|null, refused: boolean, reason: string, sources: object}>}
+ * @returns {RoutingDecision[]}
  */
 export function routingDecisions(card) {
   return asArray(card.runs).map(rawRun)
@@ -360,11 +372,30 @@ export function routingDecisions(card) {
 }
 
 /**
+ * @typedef {object} RunNode
+ * @property {'subagent'|'consultation'} kind
+ * @property {string|null} runId
+ * @property {string|null} stage
+ * @property {string} id
+ * @property {string|null} [type]
+ * @property {string|null} [description]
+ * @property {number|null} [tokens]
+ */
+
+/**
+ * @typedef {object} ExecutionTree
+ * @property {Array<{id: string, title: string, columnId: string|null, depth: number}>} children
+ * @property {RunNode[]} runNodes
+ * @property {number} subagents
+ * @property {number} consultations
+ */
+
+/**
  * The execution tree under a card: child cards with their state, and per run the native sub-agents and
  * consultations it started (those stay inside the run) as nodes of that run.
  * @param {object} card
  * @param {Map<string, object>} cardsById
- * @returns {{children: Array<{id: string, title: string, columnId: string|null, depth: number}>, runNodes: Array<{kind: 'subagent'|'consultation', runId: string|null, stage: string|null, id: string, type?: string|null, description?: string|null, tokens?: number|null}>, subagents: number, consultations: number}}
+ * @returns {ExecutionTree}
  */
 export function executionTree(card, cardsById = new Map()) {
   let children = [];
@@ -390,7 +421,7 @@ export function executionTree(card, cardsById = new Map()) {
   let runs = asArray(card.runs).map(rawRun);
   let subagents = runs.reduce((sum, run) => sum + (finiteOrNull(run.usage?.subagents) ?? 0), 0);
   let runNodes = runs.flatMap(run => [
-    ...asArray(run.usage?.subagentItems).map(item => ({
+    ...asArray(run.usage?.subagentItems).map(/** @returns {RunNode} */ item => ({
       kind: 'subagent',
       runId: run.id ?? null,
       stage: runStage(run),
@@ -399,7 +430,7 @@ export function executionTree(card, cardsById = new Map()) {
       description: text(item.description) || null,
       tokens: finiteOrNull(item.tokens),
     })),
-    ...asArray(run.usage?.consultationTaskIds).map(taskId => ({
+    ...asArray(run.usage?.consultationTaskIds).map(/** @returns {RunNode} */ taskId => ({
       kind: 'consultation',
       runId: run.id ?? null,
       stage: runStage(run),

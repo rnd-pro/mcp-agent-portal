@@ -1,15 +1,12 @@
 {
   "typescript": "5.9.3",
   "project": "jsconfig.json",
-  "total": 70,
+  "total": 68,
   "files": {
     "src/iso/workflow-board.js": {
       "TS2322": 1,
       "TS2339": 17,
       "TS2365": 1
-    },
-    "src/iso/workflow-card-facts.js": {
-      "TS2322": 1
     },
     "web/common/request-scope.js": {
       "TS2322": 1
@@ -49,9 +46,6 @@
       "TS2769": 1
     },
     "web/panels/WorkflowBoard/workflow-card-inspector-execution.js": {
-      "TS2339": 1
-    },
-    "web/panels/WorkflowBoard/workflow-card-inspector-facts.js": {
       "TS2339": 1
     },
     "web/panels/WorkflowBoard/workflow-card-presentation.js": {
