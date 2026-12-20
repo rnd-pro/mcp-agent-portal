@@ -19,6 +19,7 @@ import { WorkspacesView } from './workspaces-view.js';
 import template from './RuntimeControl.tpl.js';
 import './InstanceItem.js';
 import './RuntimeActivation.js';
+import './DesktopRelease.js';
 
 function formatDuration(seconds) {
   if (!Number.isFinite(seconds)) return '-';

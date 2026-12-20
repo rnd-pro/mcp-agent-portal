@@ -26,6 +26,7 @@ const INBOX_PATH = 'orchestratorInboxes';
  * @property {string|null} [runId]
  * @property {string[]} turnIds events present when the running turn started
  * @property {number} wakes single scheduled wakes requested while a turn ends
+ * @property {string[]} [retainedIds] ids that must remain deduplicated after the recent history expires
  */
 
 const SEEN_LIMIT = 500;
@@ -50,8 +51,8 @@ export function createOrchestratorInboxes({ stateGraph, now = () => Date.now(), 
     });
   }
 
-  function write(record) {
-    stateGraph.commit([{ op: 'set', path: `${INBOX_PATH}/${record.key}`, value: record }], source);
+  function write(record, durable = false) {
+    stateGraph.commit([{ op: 'set', path: `${INBOX_PATH}/${record.key}`, value: record }], source, { durable });
     return record;
   }
 
@@ -60,23 +61,27 @@ export function createOrchestratorInboxes({ stateGraph, now = () => Date.now(), 
    * by exactly one request however many events arrive before its turn starts.
    * @param {string} key
    * @param {Omit<InboxEvent, 'at'> & {at?: number}} event
+   * @param {{durable?: boolean, retainId?: boolean}} [options]
    * @returns {{queued: boolean, wake: boolean}} wake: the caller starts the orchestrator's turn
    */
-  function enqueue(key, event) {
+  function enqueue(key, event, { durable = false, retainId = false } = {}) {
     let record = read(key);
     // Admission retries create new run ids for the same pending board signal.
     if (event.type === 'card-ready' && event.taskId && record.events.some(item =>
       item.type === event.type && item.taskId === event.taskId && item.payload?.stage === event.payload?.stage
       && !record.turnIds.includes(item.id))) return { queued: false, wake: false };
-    if (record.seen.includes(event.id)) return { queued: false, wake: false };
+    if (record.seen.includes(event.id) || record.retainedIds?.includes(event.id)) {
+      return { queued: false, wake: false };
+    }
     let wake = Boolean(record.waiting) && record.wakes === 0;
     write({
       ...record,
       events: [...record.events, { at: now(), ...event }],
       seen: [...record.seen, event.id].slice(-SEEN_LIMIT),
+      ...(retainId ? { retainedIds: [...(record.retainedIds ?? []), event.id] } : {}),
       waiting: null,
       wakes: wake ? record.wakes + 1 : record.wakes,
-    });
+    }, durable);
     return { queued: true, wake };
   }
 

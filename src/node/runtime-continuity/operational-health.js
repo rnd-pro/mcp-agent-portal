@@ -1,4 +1,4 @@
-import { checkPassed, deriveWorkflowWaiting } from '../../iso/workflow-board.js';
+import { checkPassed, deriveWorkflowWaiting, isRecoveryRecord } from '../../iso/workflow-board.js';
 
 const ACTIVE_RUNS = new Set(['requested', 'running', 'recovering']);
 const UNCERTAIN_REASONS = new Set(['write_uncertain', 'readback_unavailable', 'readback_mismatch']);
@@ -37,7 +37,8 @@ function healthItem(card, { run, lease, board, checks, queue, pending, now }) {
   let action = column?.automation?.action;
   let terminal = action === 'close';
   let active = ACTIVE_RUNS.has(run?.status);
-  let expired = Number(lease?.leaseExpiresAt) > 0 && Number(lease.leaseExpiresAt) < now;
+  let ownedLease = lease && (!lease.runId || lease.runId === run?.id) ? lease : null;
+  let expired = Number(ownedLease?.leaseExpiresAt) > 0 && Number(ownedLease.leaseExpiresAt) < now;
   let waiting = deriveWorkflowWaiting(card, {
     now,
     isTerminal: terminal,
@@ -77,7 +78,7 @@ function healthItem(card, { run, lease, board, checks, queue, pending, now }) {
   return {
     cardId: card.id,
     title: card.title ?? card.id,
-    owner: (!expired ? lease?.leaseOwner : null) ?? (active ? run?.leaseOwner : null)
+    owner: (!expired ? ownedLease?.leaseOwner : null) ?? (active ? run?.leaseOwner : null)
       ?? card.assignedAgent ?? card.owner ?? waiting?.owner ?? null,
     state,
     waitReason: pending ? 'delivery_unconfirmed' : expired ? 'lease_expired'
@@ -99,6 +100,8 @@ export function operationalHealth(stateGraph, { recoveryError = null } = {}) {
   let checks = stateGraph.get('workflowChecks') ?? {};
   let runs = new Map();
   for (let run of Object.values(stateGraph.get('workflowRuns') ?? {})) {
+    // Recovery records aggregate tasks and do not represent a stage run.
+    if (!run?.cardId || isRecoveryRecord(run) || run.status === 'recovery_detected') continue;
     let previous = runs.get(run.cardId);
     if (!previous || Number(run.startedAt ?? 0) > Number(previous.startedAt ?? 0)
       || (run.startedAt === previous.startedAt && Number(run.updatedAt ?? 0) > Number(previous.updatedAt ?? 0))) {

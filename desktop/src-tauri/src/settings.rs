@@ -3,6 +3,7 @@
 //! the Agent Portal and Node.js it carries (`runtime/`, staged by desktop/scripts/stage-portal.mjs); a development
 //! build runs the checkout it was built from with the login shell's Node.js.
 
+use crate::desktop_handover;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -40,6 +41,9 @@ pub struct Settings {
     pub settings_file: PathBuf,
     /// The command that signs Claude Code in for this installation's profile.
     pub claude_sign_in: Option<String>,
+    /// Only the Node and Portal shipped inside this app participate in managed replacement.
+    #[serde(skip)]
+    pub managed_bundle: Option<PathBuf>,
     #[serde(skip)]
     path: String,
 }
@@ -52,6 +56,13 @@ fn env_path(name: &str) -> Option<PathBuf> {
 
 impl Settings {
     pub fn resolve(app: &tauri::AppHandle) -> Result<Self, String> {
+        let handover_state = desktop_handover::state_arg();
+        let handover = handover_state
+            .as_ref()
+            .map(|state| {
+                desktop_handover::read(state)?.ok_or_else(|| "Missing desktop handover.".to_string())
+            })
+            .transpose()?;
         let paths = app.path();
         let settings_file = paths
             .app_config_dir()
@@ -64,7 +75,11 @@ impl Settings {
         let bundled_portal =
             runtime::bundled(app, "agent-portal").filter(|dir| dir.join("index.js").is_file());
         // A development build runs the Agent Portal checkout it was built from.
-        let portal_dir = env_path("HARNESS_PORTAL_DIR")
+        let portal_dir = handover
+            .as_ref()
+            .and_then(|_| desktop_handover::app_path())
+            .map(|app| app.join("Contents/Resources/runtime/agent-portal"))
+            .or_else(|| env_path("HARNESS_PORTAL_DIR"))
             .or(file.portal_dir)
             .or(bundled_portal)
             .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."));
@@ -77,15 +92,34 @@ impl Settings {
         }
 
         let mut path = shell_env::merged_path();
-        let node = runtime::node(app, env_path("HARNESS_NODE").or(file.node), &path)
-            .ok_or("Node.js was not found: install it or set HARNESS_NODE")?;
+        let bundled_node = handover
+            .as_ref()
+            .and_then(|_| desktop_handover::app_path())
+            .map(|app| app.join("Contents/Resources/runtime/node/bin/node"));
+        let node = runtime::node(
+            app,
+            bundled_node.or_else(|| env_path("HARNESS_NODE")).or(file.node),
+            &path,
+        )
+        .ok_or("Node.js was not found: install it or set HARNESS_NODE")?;
+        let managed_bundle = std::env::current_exe()
+            .ok()
+            .and_then(|exe| {
+                exe.ancestors()
+                    .find(|parent| parent.extension().is_some_and(|ext| ext == "app"))
+                    .map(Path::to_path_buf)
+            })
+            .filter(|bundle| portal_dir.starts_with(bundle) && node.starts_with(bundle));
         // The agent CLIs keep the login shell's Node.js; the app's own one is the fallback for those without one.
         if let Some(dir) = node.parent() {
             path = format!("{path}:{}", dir.display());
         }
 
         // ~/Projects rather than home: the backend's MCP servers index the project root.
-        let project_root = env_path("HARNESS_PROJECT_ROOT")
+        let project_root = handover
+            .as_ref()
+            .map(|record| record.project_root.clone())
+            .or_else(|| env_path("HARNESS_PROJECT_ROOT"))
             .or(file.project_root)
             .or_else(|| {
                 home.as_ref()
@@ -104,13 +138,15 @@ impl Settings {
                 .or(file.profile_dir)
                 .unwrap_or_else(|| data_dir.join("profile"))
         });
-        let state_dir = env_path("HARNESS_STATE_DIR")
+        let state_dir = handover_state.or_else(|| env_path("HARNESS_STATE_DIR"))
             .or(file.state_dir)
             .unwrap_or_else(|| data_dir.join("portal-state"));
-        let port = std::env::var("HARNESS_PORT")
-            .ok()
-            .and_then(|value| value.parse().ok())
-            .or(file.port);
+        let port = handover.as_ref().map(|record| record.port).or_else(|| {
+            std::env::var("HARNESS_PORT")
+                .ok()
+                .and_then(|value| value.parse().ok())
+                .or(file.port)
+        });
         let log_file = paths
             .app_log_dir()
             .map_err(|error| error.to_string())?
@@ -131,6 +167,7 @@ impl Settings {
             log_file,
             settings_file,
             claude_sign_in,
+            managed_bundle,
             path,
         })
     }
@@ -157,6 +194,13 @@ impl Settings {
         ];
         if let Some(port) = self.port {
             env.push(("AGENT_PORTAL_PORT".to_string(), port.to_string()));
+        }
+        if cfg!(target_os = "macos") {
+            if let Some(bundle) = &self.managed_bundle {
+                env.push(("PORTAL_DESKTOP_MANAGED".into(), "1".into()));
+                env.push(("PORTAL_DESKTOP_BUNDLE".into(), bundle.display().to_string()));
+                env.push(("PORTAL_DESKTOP_PID".into(), std::process::id().to_string()));
+            }
         }
         if let Some(dir) = &self.profile_dir {
             env.push((

@@ -1,5 +1,6 @@
 import { runtimeContinuity, runtimeIdentity } from '../../runtime-continuity/runtime-continuity.js';
 import { json, parseBody } from './http.js';
+import { createDesktopRuntimeRoutes } from './desktop-runtime-routes.js';
 
 const DEFAULT_DRAIN_DEADLINE_MS = 60_000;
 
@@ -11,6 +12,7 @@ const DEFAULT_DRAIN_DEADLINE_MS = 60_000;
  */
 export function createRuntimeContinuityRoutes() {
   return {
+    ...createDesktopRuntimeRoutes(),
     'GET /api/runtime/continuity': async (_req, res) => {
       let service = runtimeContinuity();
       if (!service) {

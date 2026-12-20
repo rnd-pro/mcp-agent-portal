@@ -43,16 +43,17 @@ export function journalEventId(prefix, identity) {
  * @param {object} input
  * @param {string} input.id deterministic id (journalEventId)
  * @param {string} input.eventType intake, decision, dependency or delivery
- * @param {string} input.boardId
+ * @param {string|null} input.boardId
  * @param {string|null} input.cardId
  * @param {string} input.reason
  * @param {object[]} input.records typed records (side effects)
  * @param {number} input.at
  * @param {string} [input.actor]
  * @param {string} [source]
+ * @param {{durable?: boolean}} [options]
  * @returns {{event: object, created: boolean}}
  */
-export function appendJournalEvent(stateGraph, input, source = 'orchestration') {
+export function appendJournalEvent(stateGraph, input, source = 'orchestration', options = {}) {
   let existing = stateGraph.get(`${COLLECTION}/${input.id}`);
   if (existing) {
     return {
@@ -80,7 +81,7 @@ export function appendJournalEvent(stateGraph, input, source = 'orchestration') 
       path: `${COLLECTION}/${event.id}`,
       value: event,
     },
-  ], source);
+  ], source, options);
   return {
     event,
     created: true,

@@ -171,7 +171,17 @@ export function prepareOrchestratorTurn({ stateGraph, orchestration, args, chatI
   let historyTokens = estimateTokens(messages.slice(target.session.startIndex ?? 0, current).map(message => message.text ?? '').join('\n'));
   let events = orchestration.inboxes?.pending(target.scope) ?? [];
   let eventsText = events.length
-    ? `New events for this turn:\n${events.map(event => line(`${event.type}${event.taskId ? ` (${event.taskId})` : ''}: ${event.id}`)).join('\n')}\n\n`
+    ? `New events for this turn:\n${events.map(event => {
+      let notification = target.scope === MAIN_SCOPE && event.type === 'notification'
+        && event.payload?.channel === 'desktop_handover' ? event.payload : null;
+      if (notification) {
+        return line(`Desktop handover ${notification.handoverId}: ${notification.outcome} `
+          + `(journal:${notification.journalId}). Review interrupted work with its project owners. `
+          + 'Verify current results and explicitly decide whether to resume or leave work alone. '
+          + 'Do not repeat completed operations.');
+      }
+      return line(`${event.type}${event.taskId ? ` (${event.taskId})` : ''}: ${event.id}`);
+    }).join('\n')}\n\n`
     : '';
   let turnTokens = estimateTokens(eventsText) + estimateTokens(args.system_prompt) + estimateTokens(args.team_instructions) + estimateTokens(args.run_context) + estimateTokens(args.prompt);
   let card = cardId => stateGraph.get(`workflowCards/${cardId}`) ?? null;

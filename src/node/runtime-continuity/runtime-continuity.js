@@ -4,11 +4,14 @@
 import path from 'node:path';
 
 import { portalStateDir } from '../ops/portal-paths.js';
+import { signalDesktopHandover } from '../orchestration/desktop-handover-signal.js';
 import { currentBuildIdentity } from './build-identity.js';
-import { claimGeneration, createGenerationFence } from './generation.js';
-import { createRuntimeDrain } from './drain.js';
+import { admissionHold } from './admission-hold.js';
 import { candidateOf, createRuntimeActivation } from './activation.js';
 import { listActivations } from './activation-record.js';
+import { readHandover } from './desktop-recovery.js';
+import { createRuntimeDrain } from './drain.js';
+import { claimGeneration, createGenerationFence, readGeneration } from './generation.js';
 import { createLoadReconciler } from './load-reconcile.js';
 import { identityState, readProcessTable } from '../../../packages/agent-pool-mcp/src/operations/process-identity.js';
 import { operationalHealth } from './operational-health.js';
@@ -17,6 +20,7 @@ import { pauseIntake, queueStatus, resumeIntake } from '../plugins/tracker-queue
 const RECHECK_MS = 5000;
 const POOL_CHECK_TIMEOUT_MS = 3000;
 const CANDIDATES_SHOWN = 10;
+const DESKTOP_TRIAL_PREFIX = 'desktop-trial:';
 
 /** @type {import('./generation.js').GenerationRecord|null} */
 let claimed = null;
@@ -102,12 +106,111 @@ function createService({ stateGraph, proxyManager, projectRoot, getPort }) {
     getPort,
   });
 
+  function desktopTrialHeld() {
+    return admissionHold()?.drainId.startsWith(DESKTOP_TRIAL_PREFIX) ?? false;
+  }
+
+  // The hold is set by the trial before this service attaches. A terminal phase can be visible briefly
+  // before the trial watcher clears the hold.
+  function verifiedDesktopTrial() {
+    if (!desktopTrialHeld()) return false;
+    try {
+      let hold = admissionHold();
+      let record = readHandover(stateDir);
+      let restoring = ['restoring', 'rolled_back'].includes(record?.phase);
+      let validPhase = ['candidate_starting', 'committed', 'restoring', 'rolled_back'].includes(record?.phase);
+      return Boolean(record?.id && validPhase
+        && hold.drainId === `${DESKTOP_TRIAL_PREFIX}${record.id}` && claimed?.activationId === record.id
+        && claimed.generation === record.generation && claimed.commit
+        && claimed.commit === (restoring ? record.previousCommit : record.commit));
+    } catch {
+      return false;
+    }
+  }
+
+  function identityChecks() {
+    let identity = runtimeIdentity();
+    let owner = null;
+    try {
+      owner = readGeneration(stateDir);
+    } catch { /* An unreadable generation cannot prove ownership. */ }
+    let processIdentity = identity.process;
+    let validProcess = Number.isSafeInteger(processIdentity?.pid) && processIdentity.pid === process.pid
+      && Number.isFinite(processIdentity.startedAt) && typeof processIdentity.name === 'string'
+      && processIdentity.name.length > 0;
+    let current = Boolean(validProcess && identity.commit && Number.isSafeInteger(identity.generation)
+      && identity.generation > 0 && owner?.generation === identity.generation && owner.commit === identity.commit
+      && owner.activationId === identity.activationId && owner.process?.pid === processIdentity.pid
+      && owner.process.startedAt === processIdentity.startedAt && owner.process.name === processIdentity.name
+      && fence?.isCurrent());
+    let schema = Number.isSafeInteger(identity.stateSchema) && identity.stateSchema > 0
+      && Number.isSafeInteger(owner?.stateSchema) && owner.stateSchema > 0
+      && identity.stateSchema >= owner.stateSchema;
+    return [
+      { name: 'generation', state: current ? 'ok' : 'failed', detail: null },
+      { name: 'schema', state: schema ? 'ok' : 'failed', detail: null },
+    ];
+  }
+
+  function desktopHandover() {
+    let record;
+    try {
+      record = readHandover(stateDir);
+    } catch {
+      return { phase: 'unavailable', outcome: null, failure: 'record_unavailable' };
+    }
+    if (!record) return null;
+    let terminal = ['committed', 'rolled_back', 'cancelled'].includes(record.phase);
+    let failure = record.detail || record.reason || record.phase === 'rolled_back';
+    return {
+      phase: record.phase,
+      intakePausedAt: Number.isFinite(record.intakePausedAt) ? record.intakePausedAt : null,
+      updatedAt: Number.isFinite(record.updatedAt) ? record.updatedAt : null,
+      intakePauseMs: Number.isFinite(record.intakePauseMs) ? record.intakePauseMs : null,
+      outcome: terminal ? record.phase : null,
+      failure: failure ? 'handover_failed' : null,
+    };
+  }
+
+  function reportIdentity() {
+    let { commit, version, stateSchema, generation, activationId, process: processIdentity } = runtimeIdentity();
+    return { commit, version, stateSchema, generation, activationId, process: processIdentity };
+  }
+
+  function notifyMainOfHandover() {
+    if (admissionHold() || !claimed || !fence?.isCurrent()) return;
+    let record = readHandover(stateDir);
+    if (!record || record.stateDir !== stateDir || !['committed', 'rolled_back'].includes(record.phase)) {
+      return;
+    }
+    let commit = record.phase === 'committed' ? record.commit : record.previousCommit;
+    if (!commit || claimed.commit !== commit || !Number.isSafeInteger(record.generation)
+      || claimed.generation < record.generation
+      || (claimed.generation === record.generation && claimed.activationId !== record.id)
+      || (claimed.generation > record.generation && claimed.activationId && claimed.activationId !== record.id)) {
+      return;
+    }
+    if (signalDesktopHandover(stateGraph, record)) {
+      proxyManager.workflowBoardService?.reconcileTick?.requestTick();
+    }
+  }
+
+  let handoverError = null;
+  let recoveryError = null;
   // A task whose agent process was still alive at load is checked again until the process ends; then the
   // same order as at load decides it (a result, the checkpoint, else lost).
-  let recoveryError = null;
   let recheck = setInterval(() => {
     try {
-      if (fence && !fence.isCurrent()) return;
+      if (desktopTrialHeld()) return;
+      if (identityChecks().some(check => check.state !== 'ok')) return;
+      try {
+        notifyMainOfHandover();
+        handoverError = null;
+      } catch (error) {
+        let message = error.message ?? String(error);
+        if (handoverError !== message) console.error('[runtime-continuity] handover signal unavailable:', message);
+        handoverError = message;
+      }
       let tasks = Object.entries(stateGraph.get('tasks') ?? {}).filter(([, task]) =>
         task?.status === 'running' && task.continuity?.outcome === 'process_alive');
       if (tasks.length) {
@@ -184,37 +287,50 @@ function createService({ stateGraph, proxyManager, projectRoot, getPort }) {
     drain,
     activation,
     /**
-     * The health the activator gates on: every check ok or skipped.
+     * The health the activator gates on. Verified desktop trials defer watcher and pool checks.
      * @returns {Promise<{ok: boolean, checks: Array<{name: string, state: string, detail: string|null}>}>}
      */
     async health() {
+      let held = desktopTrialHeld();
+      let deferred = held && verifiedDesktopTrial();
+      let identity = identityChecks();
       let checks = [
         {
           name: 'state',
           state: stateGraph.version >= 0 ? 'ok' : 'failed',
           detail: `version ${stateGraph.version}`,
         },
-        {
-          name: 'generation',
-          state: fence?.isCurrent() ? 'ok' : 'failed',
-          detail: `own ${fence?.generation ?? null}, state ${fence?.current() ?? null}`,
-        },
-        watcherCheck(),
-        await poolCheck(),
+        ...identity,
       ];
+      if (held) {
+        checks.push(
+          { name: 'desktop_trial', state: deferred ? 'ok' : 'failed', detail: null },
+          { name: 'watcher', state: 'deferred', detail: 'desktop trial hold' },
+          { name: 'pool', state: 'deferred', detail: 'desktop trial hold' },
+        );
+      } else if (checks.every(check => check.state === 'ok')) {
+        checks.push(watcherCheck(), await poolCheck());
+      } else {
+        checks.push(
+          { name: 'watcher', state: 'unavailable', detail: 'runtime identity unavailable' },
+          { name: 'pool', state: 'unavailable', detail: 'runtime identity unavailable' },
+        );
+      }
       return {
-        ok: checks.every(check => check.state === 'ok' || check.state === 'skipped'),
+        ok: checks.every(check => check.state === 'ok' || check.state === 'skipped'
+          || (deferred && check.state === 'deferred')),
         checks,
       };
     },
     status() {
       return {
-        identity: runtimeIdentity(),
+        identity: reportIdentity(),
         candidates: candidates(),
         drain: drain.active,
         activations: listActivations(stateDir).slice(0, 5),
         loadOutcomes: stateGraph.loadOutcomes ?? [],
         operationalHealth: operationalHealth(stateGraph, { recoveryError }),
+        desktopHandover: desktopHandover(),
       };
     },
     stop() {

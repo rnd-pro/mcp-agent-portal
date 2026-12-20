@@ -293,19 +293,26 @@ function proxyToBackend(req, res, url, proxyManager) {
 /**
  * Start the web server with HTTP API + static file serving.
  * @param {string} projectRoot
- * @returns {{ server: http.Server, proxyManager: MCPProxyManager }}
+ * @param {object} [options]
+ * @param {ReturnType<typeof import('../runtime-continuity/desktop-trial.js').beginDesktopTrial>}
+ *   [options.desktopTrial]
+ * @returns {{server: http.Server, proxyManager: MCPProxyManager, networkAccess: object,
+ *   startBackgroundServices: () => void}}
  */
-export function startWebServer(projectRoot) {
+export function startWebServer(projectRoot, { desktopTrial = null } = {}) {
   let webRoot = resolveWebRoot();
   let networkAccess = getNetworkAccessConfig();
   let requestedPort = resolveRequestedPort();
+  if (desktopTrial && requestedPort !== desktopTrial.port) {
+    throw new Error('Desktop handover requires the recorded listening port.');
+  }
   let networkAccessStatus = { ...networkAccess, localUrl: null, lanUrls: [] };
   let networkAuth = createNetworkAuthController();
   let serverDemoMode = createServerDemoMode({ projectRoot });
   let requestGuard = createRequestGuard({ publicHost: serverDemoMode.enabled });
-  let proxyManager = new MCPProxyManager(projectRoot);
+  let proxyManager = new MCPProxyManager(projectRoot, { deferStartupEffects: Boolean(desktopTrial) });
   proxyManager.initStateSync();
-  projectTabsFor(getPortalStateGraph()).watchChildCards();
+  if (!desktopTrial) projectTabsFor(getPortalStateGraph()).watchChildCards();
   let routes = createRoutes({
     proxyManager,
     projectRoot,
@@ -368,6 +375,19 @@ export function startWebServer(projectRoot) {
     if (hostRefusal) {
       res.writeHead(403, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: hostRefusal }));
+      return;
+    }
+
+    if (desktopTrial?.held && (req.method !== 'GET' ||
+      !['/api/health', '/api/runtime/continuity'].includes(url.pathname))) {
+      if (req.method === 'GET' && url.pathname === '/') {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+        res.end('<!doctype html><meta http-equiv="refresh" content="2"><title>Agent Portal</title>' +
+          '<p>Waiting for desktop handover.</p>');
+        return;
+      }
+      res.writeHead(503, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Desktop handover is awaiting commit.' }));
       return;
     }
 
@@ -455,6 +475,10 @@ export function startWebServer(projectRoot) {
   });
 
   server.on('upgrade', (req, socket, head) => {
+    if (desktopTrial?.held) {
+      socket.destroy();
+      return;
+    }
     // Browsers do not apply CORS to WebSockets, so another page could otherwise drive chats and agents. The
     // IDE and remote-server channels carry every tool and are never opened by a browser page.
     let upgradeRefusal = requestGuard.hostRefusal(req) || requestGuard.ownPageRefusal(req)
@@ -490,8 +514,12 @@ export function startWebServer(projectRoot) {
   });
 
   let stopWorkspaceReconciler = () => {};
-  server.listen(requestedPort, networkAccess.bindHost, () => {
+  let servicesStarted = false;
+  function startBackgroundServices() {
+    if (servicesStarted || desktopTrial?.held || !server.listening) return;
+    servicesStarted = true;
     let port = server.address().port;
+    if (desktopTrial) projectTabsFor(getPortalStateGraph()).watchChildCards();
     proxyManager.portalMcpUrl = `http://127.0.0.1:${port}/mcp`;
     let projectName = path.basename(projectRoot);
     Object.assign(networkAccessStatus, createNetworkAccessStatus(port, networkAccess));
@@ -509,7 +537,8 @@ export function startWebServer(projectRoot) {
     );
     // Fire-and-forget: populate OpenCode model cache
     discoverOpenCodeModels().catch(() => {});
-  });
+  }
+  server.listen(requestedPort, networkAccess.bindHost, startBackgroundServices);
 
   if (mux) server.on('close', () => mux.close());
 
@@ -524,7 +553,7 @@ export function startWebServer(projectRoot) {
   process.on('SIGINT', shutdown);
   process.on('SIGTERM', shutdown);
 
-  return { server, proxyManager, networkAccess: networkAccessStatus };
+  return { server, proxyManager, networkAccess: networkAccessStatus, startBackgroundServices };
 }
 
 export default startWebServer;

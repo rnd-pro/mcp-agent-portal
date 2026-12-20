@@ -24,6 +24,7 @@ export default html`
   <div class="rtc-instance-list" ref="instanceGrid" ${{ itemize: 'instances', 'item-tag': 'rc-instance-item' }}></div>
 
   <rc-runtime-activation></rc-runtime-activation>
+  <rc-desktop-release></rc-desktop-release>
 
   <section class="rtc-host">
     <sn-section-header heading="${tPortal('workspaces.title')}" process-inner-html="false">

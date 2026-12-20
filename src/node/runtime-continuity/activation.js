@@ -9,6 +9,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { readReleaseManifest } from './build-identity.js';
+import { planDesktopHandover, startDesktopHandover } from './desktop-handover.js';
 import { continuityDir, readGeneration } from './generation.js';
 import {
   TERMINAL_PHASES,
@@ -93,6 +94,9 @@ export function createRuntimeActivation({ stateDir, stateGraph, drain, identity,
    * @returns {{reason: string, detail: string|null}|null}
    */
   function refusal(candidate) {
+    if (process.env.PORTAL_DESKTOP_MANAGED === '1') {
+      return { reason: 'signed_desktop_release_required', detail: null };
+    }
     if (!candidate) return { reason: 'no_candidate', detail: null };
     let current = identity();
     if (candidate.commit === current.commit) return { reason: 'already_active', detail: candidate.commit };
@@ -185,6 +189,22 @@ export function createRuntimeActivation({ stateDir, stateGraph, drain, identity,
     refusal,
     plan,
     inProgress,
+    /**
+     * @param {{digest: string}} input
+     * @returns {ReturnType<typeof planDesktopHandover>}
+     */
+    desktopPlan({ digest }) {
+      return planDesktopHandover({ stateDir, digest });
+    },
+    /**
+     * @param {{digest: string, commit: string, version: string, commandId: string}} input
+     * @returns {ReturnType<typeof startDesktopHandover>}
+     */
+    desktopStart({ digest, commit, version, commandId }) {
+      return startDesktopHandover({ stateDir, digest, commit, version, commandId }, {
+        stateGraph, drain, projectRoot, getPort,
+      });
+    },
     /**
      * Start an activation; the handover runs in the background (drain, snapshot, activator).
      * @param {object} args

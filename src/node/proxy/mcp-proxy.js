@@ -117,7 +117,7 @@ export class MCPProxyManager {
   #healthFailures = new Map();
   #reconcileTickRetry = null;
 
-  constructor(projectRoot = process.cwd()) {
+  constructor(projectRoot = process.cwd(), { deferStartupEffects = false } = {}) {
     this.projectRoot = projectRoot;
     /** @type {Map<string, object>} */
     this.servers = new Map();
@@ -141,12 +141,18 @@ export class MCPProxyManager {
     this.chatWsServer = new ChatWsServer(this);
     this.taskRouter = new TaskRouter(this);
 
-    for (let orphan of stopOrphanedServers(SERVER_PROCESSES_DIR)) {
-      console.error(`[mcp-proxy] stopped ${orphan.name} (pid ${orphan.pid}) left by a backend that exited without cleanup`);
-    }
+    this.deferredStartup = deferStartupEffects;
+    this.pendingCoreServers = [];
+    if (!deferStartupEffects) this.#stopOrphanedServers();
     this.serverProcesses = new ServerProcessRegistry(SERVER_PROCESSES_DIR);
 
     this.loadConfig();
+  }
+
+  #stopOrphanedServers() {
+    for (let orphan of stopOrphanedServers(SERVER_PROCESSES_DIR)) {
+      console.error(`[mcp-proxy] stopped ${orphan.name} (pid ${orphan.pid}) left by an exited backend`);
+    }
   }
 
   trackMcpClient(ws) {
@@ -295,7 +301,8 @@ export class MCPProxyManager {
     }
     
     if (installedCore.length) {
-      this.#persistConfig(installedCore);
+      if (this.deferredStartup) this.pendingCoreServers = installedCore;
+      else this.#persistConfig(installedCore);
     }
   }
 
@@ -340,7 +347,16 @@ export class MCPProxyManager {
     }
   }
 
+  resumeStartupEffects() {
+    if (!this.deferredStartup) return;
+    this.#stopOrphanedServers();
+    if (this.pendingCoreServers.length) this.#persistConfig(this.pendingCoreServers);
+    this.pendingCoreServers = [];
+    this.deferredStartup = false;
+  }
+
   startAllServers() {
+    this.resumeStartupEffects();
     for (let serverName of this.servers.keys()) {
       this.spawnServer(serverName);
     }
