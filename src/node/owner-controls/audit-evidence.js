@@ -92,6 +92,52 @@ export function auditEvidence(runs, updates, revision, cardId, includeFailures =
 }
 
 /**
+ * Refer to text already shown in the same run's answer when rendering prompt evidence.
+ * @param {object[]} reports
+ * @param {{runId: string, text: string}|null} answer
+ * @returns {object[]}
+ */
+export function promptEvidenceReports(reports, answer) {
+  return reports.map(report => {
+    if (!answer?.text || report.source !== 'executor' || report.runId !== answer.runId
+      || typeof report.text !== 'string' || !report.text) return report;
+    let { text } = report;
+    let offset = answer.text.indexOf(text);
+    let parts;
+    if (offset >= 0) {
+      parts = [{ answerOffset: offset, length: text.length }];
+    } else {
+      offset = text.indexOf(answer.text);
+      if (offset >= 0) {
+        parts = [
+          { text: text.slice(0, offset) },
+          { answerOffset: 0, length: answer.text.length },
+          { text: text.slice(offset + answer.text.length) },
+        ].filter(part => part.text !== '');
+      } else {
+        for (let length = Math.min(text.length, answer.text.length) - 1; length >= 32; length--) {
+          if (text.endsWith(answer.text.slice(0, length))) {
+            parts = [{ text: text.slice(0, -length) }, { answerOffset: 0, length }];
+            break;
+          }
+          if (text.startsWith(answer.text.slice(-length))) {
+            parts = [
+              { answerOffset: answer.text.length - length, length },
+              { text: text.slice(length) },
+            ];
+            break;
+          }
+        }
+      }
+    }
+    if (!parts) return report;
+    let metadata = { ...report };
+    delete metadata.text;
+    return { ...metadata, textParts: parts };
+  });
+}
+
+/**
  * @param {object[]} reports
  * @returns {string}
  */
