@@ -1944,6 +1944,8 @@ export function normalizeWorkflowRunInput(input = {}, opts = {}) {
     id,
     boardId: textOrNull(input.boardId ?? input.board_id) ?? DEFAULT_WORKFLOW_BOARD_ID,
     cardId,
+    /** @type {string|null} Admission identity supplied when the run was dispatched. */
+    admissionId: textOrNull(input.admissionId ?? input.admission_id),
     transitionId: textOrNull(input.transitionId ?? input.transition_id),
     leaseOwner: textOrNull(input.leaseOwner ?? input.lease_owner),
     taskIds: textArray(input.taskIds ?? input.task_ids),
@@ -1992,6 +1994,8 @@ export function normalizeWorkflowRunInput(input = {}, opts = {}) {
     // The working directory the run executed in, and whether a rework resumed the previous executor session.
     workingDir: textOrNull(input.workingDir ?? input.working_dir),
     sessionContinuity: input.sessionContinuity && typeof input.sessionContinuity === 'object' ? { ...input.sessionContinuity } : null,
+    // Fingerprints of the guidance dispatched to this executor session, or null for older runs.
+    guidanceFingerprints: normalizeGuidanceFingerprints(input.guidanceFingerprints),
     // The models the run used against its route (Agent Pool's observed-model check): requested and
     // actual models, deviations, unauthorized models and the action taken; null before it reports.
     routeCheck: normalizeRunRouteCheck(input.routeCheck),
@@ -2003,6 +2007,23 @@ export function normalizeWorkflowRunInput(input = {}, opts = {}) {
     suspension: normalizeRunSuspension(input.suspension),
     // The run limit stop Agent Pool recorded on the run's task, kept after the task is purged; null when none.
     stopped: normalizeRunStop(input.stopped),
+  };
+}
+
+/**
+ * @param {unknown} value
+ * @returns {{plan: string|null, humanReply: string|null, handoff?: string|null}|null}
+ */
+function normalizeGuidanceFingerprints(value) {
+  if (!value || typeof value !== 'object') return null;
+  let fields = /** @type {{plan?: unknown, humanReply?: unknown, handoff?: unknown}} */ (value);
+  let valid = item => item === null || (typeof item === 'string' && /^[a-f0-9]{64}$/.test(item));
+  if (![fields.plan, fields.humanReply].every(valid)) return null;
+  if (fields.handoff !== undefined && !valid(fields.handoff)) return null;
+  return {
+    plan: /** @type {string|null} */ (fields.plan),
+    humanReply: /** @type {string|null} */ (fields.humanReply),
+    ...(fields.handoff !== undefined ? { handoff: /** @type {string|null} */ (fields.handoff) } : {}),
   };
 }
 

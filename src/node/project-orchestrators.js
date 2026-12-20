@@ -274,13 +274,14 @@ export function orchestratorTurnBlock(record, routes = []) {
  */
 export function executionPlanBlock(card) {
   let plan = card?.metadata?.plan;
-  if (!plan?.text) return '';
+  let text = boundedPlanText(plan?.text);
+  if (!text) return '';
   return [
     '',
     '',
     `Plan from the project orchestrator (run ${plan.runId}); carry it out and report against it:`,
     '<<<',
-    plan.text,
+    text,
     '>>>',
   ].join('\n');
 }

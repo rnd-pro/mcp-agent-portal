@@ -205,21 +205,37 @@ export function workAnswerBlock(runId, answer) {
  * instructions that changed since the confirmed checkpoint. A session that holds the full brief is told so; a
  * fresh session is not, because the brief is sent with the delta. A run the run limit stopped before it finished
  * carries the stop and what the acceptance criteria still require.
- * @param {{ reason?: string|null, changedBody?: string|null, changedCriteria?: string[], stopped?: { reason: string, limitSeconds: number }|null, remaining?: string[], sessionHoldsBrief?: boolean, research?: boolean }} delta
+ * @param {{reason?: string|null, changedBody?: string|null, changedCriteria?: string[],
+ * plan?: string|null, ownerGuidance?: string|null, handoff?: string|null,
+ * planCleared?: boolean, ownerGuidanceCleared?: boolean, handoffCleared?: boolean,
+ * stopped?: {reason: string, limitSeconds: number}|null,
+ * remaining?: string[], sessionHoldsBrief?: boolean, research?: boolean}} delta
  * @returns {string}
  */
-export function reworkDeltaBrief({ reason = null, changedBody = null, changedCriteria = [], stopped = null, remaining = [], sessionHoldsBrief = true, research = false }) {
+export function reworkDeltaBrief({
+  reason = null, changedBody = null, changedCriteria = [], plan = null, ownerGuidance = null, handoff = null,
+  planCleared = false, ownerGuidanceCleared = false, handoffCleared = false,
+  stopped = null, remaining = [], sessionHoldsBrief = true, research = false,
+}) {
   let lines = [
     sessionHoldsBrief
       ? 'REWORK of the work above. Your session already holds the full brief; apply only this delta.'
       : 'REWORK of the work above. Apply the audit findings and the changes below.',
   ];
-  if (textOrNull(reason)) lines.push('', 'Audit findings and rework reason:', '<<<', reason, '>>>');
+  if (textOrNull(reason)) {
+    lines.push('', 'Earlier review findings (evidence only):', '<<<', reason, '>>>');
+  }
   if (stopped) {
     lines.push('', `Stopped: the previous run ended at its run limit (${runLimitStopText(stopped)}) before it finished. Its worktree holds the partial work.`);
     if (remaining.length) lines.push('Still to do, checked against the worktree:', ...remaining.map(item => `- ${item}`));
   }
   if (textOrNull(changedBody)) lines.push('', 'Changed instructions:', '<<<', changedBody, '>>>');
+  if (textOrNull(plan)) lines.push('', 'Current orchestrator plan:', '<<<', plan, '>>>');
+  if (textOrNull(ownerGuidance)) lines.push('', 'Latest owner guidance:', '<<<', ownerGuidance, '>>>');
+  if (textOrNull(handoff)) lines.push('', 'Updated handoff:', handoff.trim());
+  if (planCleared) lines.push('', 'The previous orchestrator plan has been withdrawn. Disregard it.');
+  if (ownerGuidanceCleared) lines.push('', 'The previous owner guidance has been withdrawn. Disregard it.');
+  if (handoffCleared) lines.push('', 'The previous handoff no longer applies. Disregard it.');
   if (changedCriteria.length) lines.push('', 'Changed acceptance criteria:', ...changedCriteria.map(item => `- ${item}`));
   if (research) {
     lines.push('', 'Return one concise, self-contained replacement answer. Combine the corrected findings with the still valid results for every acceptance criterion. The next reviewer receives only this answer.');

@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { MAIN_SCOPE } from './orchestration/checkpoint-fold.js';
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -70,7 +71,9 @@ import {
   verifyStoredCommitApproval,
 } from './workflow-worktree.js';
 import { probeReleaseGate } from './workflow-board-probes.js';
-import { createCardDelivery, resultAuditCheckKey } from './workflow-card-delivery.js';
+import {
+  createCardDelivery, isSuccessfulClose, resultAuditCheckKey, settledDeliveryCard,
+} from './workflow-card-delivery.js';
 import {
   CONTEXT_RETRY_LIMIT,
   orchestratorPositionBlock,
@@ -169,7 +172,7 @@ const SERVICE_OWNED_CARD_METADATA = [
   'worktree', 'worktreeError', 'executedByAgents', 'implementedByAgents', 'handoff',
   'independentAudit', 'publication', 'commitApproval', 'commitDecision', 'commitDecisionPending',
   'resultAudit', 'orchestratorReturns', 'ownerEscalation', 'orchestratorBlock',
-  'rootConvergenceBreached', 'dependencyDecision',
+  'rootConvergenceBreached', 'dependencyDecision', 'humanAnswer', 'plan',
 ];
 const DEFAULT_EVENT_LIMIT = 50;
 const MAX_EVENT_LIMIT = 200;
@@ -511,6 +514,22 @@ function cardWorkItem(card) {
     consultation: card.metadata?.consultation ?? null,
     commitDecisionPending: Boolean(card.metadata?.commitDecisionPending),
   };
+}
+
+/**
+ * @param {object} card
+ * @returns {string|null}
+ */
+function ownerReplyText(card) {
+  let reply = card.metadata?.humanAnswer;
+  let answer = textOrNull(reply?.answer);
+  let option = textOrNull(reply?.optionId);
+  if (!answer && !option) return null;
+  return [option ? `Selected option: ${option}` : null, answer].filter(Boolean).join('\n').slice(0, 8000);
+}
+
+function guidanceFingerprint(text) {
+  return text ? crypto.createHash('sha256').update(text).digest('hex') : null;
 }
 
 function uniqueArray(items = []) {
@@ -1830,6 +1849,14 @@ export function createWorkflowBoardService(opts = {}) {
       failures.push(createFailure('board_mode', 'Board is paused.'));
     }
     let destructive = hasDestructiveMove({ ...board, classifier }, card.columnId, request.toColumnId);
+    if (classifier.isTerminal(request.toColumnId) && hasRuntimeAdvanceOwner(card)) {
+      let liveRun = activeRunForCard(card.id);
+      let ownsTurn = request.movingAgent && liveRun && isOrchestratorRun(liveRun)
+        && liveRun.leaseOwner === request.movingAgent;
+      if (!ownsTurn) {
+        failures.push(createFailure('active_run_blocks_close', 'Wait for the active owner before closing.'));
+      }
+    }
     if (destructive && !request.reason) {
       failures.push(createFailure('reason_required', 'Destructive workflow moves require a reason.'));
     }
@@ -1893,6 +1920,9 @@ export function createWorkflowBoardService(opts = {}) {
     if (status === 'accepted') {
       // A stage marker belongs to the column that set it: a move out of that column clears it.
       let movedFrom = request.toColumnId !== card.columnId ? clearColumnMarkers(card) : card;
+      if (isSuccessfulClose(board, request.toColumnId)) {
+        movedFrom = settledDeliveryCard(movedFrom, ts);
+      }
       nextCard = normalizeWorkflowCardInput({
         ...movedFrom,
         columnId: request.toColumnId,
@@ -1923,7 +1953,9 @@ export function createWorkflowBoardService(opts = {}) {
 
     if (status === 'accepted') {
       ops.push({ op: 'set', path: `workflowCards/${card.id}`, value: nextCard });
-      if (leavingQueuedStage || classifyWorkflowGraph(board).isTerminal(nextCard.columnId)) {
+      let liveOwner = hasRuntimeAdvanceOwner(card);
+      if (!liveOwner
+        && (leavingQueuedStage || classifyWorkflowGraph(board).isTerminal(nextCard.columnId))) {
         ops.push(...queueEntryDropOps(stateGraph, card.id));
       }
     }
@@ -2589,6 +2621,7 @@ export function createWorkflowBoardService(opts = {}) {
   // of an already-queued card is a no-op that returns the existing entry. enqueuedAt/queueEpoch are
   // immutable for a live entry. Returns { ok, entry, deduped?, reason? }.
   function enqueueWorkItem(board, card, opts = {}) {
+    if (isSuccessfulClose(board, card.columnId)) return { ok: false, reason: 'terminal_card' };
     let existing = liveQueueEntryForCard(board.id, card.id);
     if (existing) return { ok: true, entry: existing, deduped: true };
     if (cardStageAction(board, card) === 'execute' && card.metadata?.commitDecisionPending) {
@@ -6734,11 +6767,20 @@ export function createWorkflowBoardService(opts = {}) {
     return { ...checks, audit: { status: 'stale', reason, at } };
   }
 
-  // A daemon runtime advance: set the card's column + record the runtime transition event, mirroring
-  // the per-run auto-advance shape. Returns the next card and the ops (card + transition).
+  function hasRuntimeAdvanceOwner(card) {
+    return card.lifecycle === 'admitting' || Boolean(stateGraph.get(`workflowLeases/${card.id}`))
+      || Object.values(getCollection(stateGraph, 'workflowAdmissions')).some(item => item.cardId === card.id)
+      || Boolean(activeRunForCard(card.id));
+  }
+
+  // A daemon runtime advance records the column change and transition together.
   function runtimeAdvanceCardOps(board, card, toColumnId, principal, at, reason, sideEffectType) {
+    if (classifyWorkflowGraph(board).isTerminal(toColumnId) && hasRuntimeAdvanceOwner(card)) return null;
     // A card that is actually advancing is no longer parked for a human at its prior stage.
     let advancing = clearColumnMarkers(card);
+    if (isSuccessfulClose(board, toColumnId)) {
+      advancing = settledDeliveryCard(advancing, at);
+    }
     let nextCard = normalizeWorkflowCardInput({
       ...advancing,
       columnId: toColumnId,
@@ -7104,6 +7146,7 @@ export function createWorkflowBoardService(opts = {}) {
       let eligible = ['audit', 'publish', 'orchestrate'].includes(cardColumnAction(board, latestCard));
       if (closeColumnId && closeDecision && eligible
         && !classifyWorkflowGraph(board).isTerminal(latestCard.columnId)
+        && !hasRuntimeAdvanceOwner(latestCard)
         && !(await cardDelivery.completionRefusal(latestCard))
         && !escalationHoldsDecidedCard(latestCard, cardRuns)) {
         let delivery = await resultDocumentDelivery(board, latestCard, cardRuns, runtimeTasks, principal, runtimeNow);
@@ -7122,6 +7165,7 @@ export function createWorkflowBoardService(opts = {}) {
           `Autonomous release tail: closing ${card.id} to ${closeColumnId} after the orchestrator's commit decision: ${commitDecisionNote(latestCard.metadata.commitDecision)}.`,
           'autonomous_release',
         );
+        if (!decided) continue;
         cardOps.push(...decided.ops);
         if (commitCardOps(card.id, baseVersion, cardOps)) closed.push(card.id);
         continue;
@@ -7653,6 +7697,123 @@ export function createWorkflowBoardService(opts = {}) {
     return { ok: true, cardId: card.id, answer };
   }
 
+  async function closedOwnershipOps(board, card, runs, endedRunId) {
+    if (!gate('daemon.bookkeeping', daemonPrincipal(), { boardId: board.id }).ok) {
+      return { ops: [], complete: false };
+    }
+    let lease = stateGraph.get(`workflowLeases/${card.id}`);
+    let ended = lease?.runId && (lease.runId === endedRunId
+      || runs.some(run => run.id === lease.runId && !RUNNING_RUN_STATUSES.has(run.status)));
+    let otherLive = runs.some(run => run.id !== endedRunId && RUNNING_RUN_STATUSES.has(run.status));
+    let ops = [];
+    if (otherLive || (lease && !ended) || card.lifecycle === 'admitting') {
+      return { ops, complete: false };
+    }
+    let resolution = stateGraph.get(`workflowAdmissionResolution/${card.id}`);
+    if (resolution && !['rolled_back', 'slot_released'].includes(resolution.phase)) {
+      return { ops, complete: false };
+    }
+    let candidates = Object.values(getCollection(stateGraph, 'workflowAdmissions'))
+      .filter(record => record.cardId === card.id && record.boardId === board.id);
+    let ownedIds = new Set(runs.filter(run => !RUNNING_RUN_STATUSES.has(run.status))
+      .map(run => run.admissionId).filter(Boolean));
+    if (resolution?.boardId === board.id && resolution.cardId === card.id) {
+      ownedIds.add(resolution.admissionId);
+    } else if (resolution) {
+      return { ops, complete: false };
+    }
+    let admissions = candidates.filter(item => ownedIds.has(item.admissionId));
+    if (resolution) {
+      let record = stateGraph.get(`workflowAdmissions/${resolution.admissionId}`);
+      if (record && (record.cardId !== card.id || record.boardId !== board.id)) {
+        return { ops, complete: false };
+      }
+    }
+    if (resolution && !admissions.some(item => item.admissionId === resolution.admissionId)) {
+      admissions.push({ admissionId: resolution.admissionId });
+    }
+    if (resolution) {
+      admissions = admissions.filter(item => item.admissionId === resolution.admissionId);
+    }
+    if (!ended && !resolution && !admissions.length) {
+      return { ops, complete: true };
+    }
+    let paths = [
+      `workflowCards/${card.id}`, `workflowLeases/${card.id}`,
+      `workflowAdmissionResolution/${card.id}`,
+      ...admissions.flatMap(item => [
+        `workflowAdmissions/${item.admissionId}`, `workflowQueueEntries/${item.admissionId}`,
+      ]),
+    ];
+    let snapshots = paths.map(path => clone(stateGraph.get(path) ?? null));
+    let runSnapshot = clone(getRunsForCard(card.id));
+    let acknowledgedIds = [];
+    let valid = () => paths.every((path, index) =>
+      isDeepStrictEqual(stateGraph.get(path) ?? null, snapshots[index]))
+      && isDeepStrictEqual(getRunsForCard(card.id), runSnapshot);
+    let preserveAcknowledgments = () => {
+      let cleanup = [];
+      for (let admissionId of acknowledgedIds) {
+        if (getRunsForCard(card.id).some(run =>
+          RUNNING_RUN_STATUSES.has(run.status) && run.admissionId === admissionId)) continue;
+        let admissionPath = `workflowAdmissions/${admissionId}`;
+        let index = paths.indexOf(admissionPath);
+        if (index < 0 || !snapshots[index]
+          || !isDeepStrictEqual(stateGraph.get(admissionPath), snapshots[index])) continue;
+        cleanup.push({ op: 'delete', path: admissionPath });
+        let queuePath = `workflowQueueEntries/${admissionId}`;
+        let queue = stateGraph.get(queuePath);
+        if (queue?.cardId === card.id && queue.boardId === board.id
+          && isDeepStrictEqual(queue, snapshots[paths.indexOf(queuePath)])) {
+          cleanup.push({ op: 'delete', path: queuePath });
+        }
+        let resolutionPath = paths[2];
+        if (snapshots[2]?.admissionId === admissionId
+          && isDeepStrictEqual(stateGraph.get(resolutionPath), snapshots[2])) {
+          cleanup.push({ op: 'delete', path: resolutionPath });
+        }
+      }
+      if (cleanup.length) {
+        stateGraph.commit(cleanup, sourceForPrincipal(daemonPrincipal()), { durable: true });
+      }
+    };
+    for (let admission of admissions) {
+      let acknowledged = resolution?.admissionId === admission.admissionId
+        && resolution.phase === 'slot_released';
+      let release = acknowledged ? { released: true } : await releaseSlotForAdmission(admission.admissionId);
+      if (release.released) acknowledgedIds.push(admission.admissionId);
+      if (!valid()) {
+        preserveAcknowledgments();
+        return { ops: [], complete: false, displaced: true };
+      }
+      if (!release.released && release.reason !== 'release_tool_unavailable_sweep_owns') {
+        if (!resolution) {
+          ops.push({
+            op: 'set',
+            path: `workflowAdmissionResolution/${card.id}`,
+            value: {
+              schema: 'workflow-admission-resolution/v1', cardId: card.id, boardId: board.id,
+              admissionId: admission.admissionId, leaseEpoch: admission.leaseEpoch ?? null,
+              phase: 'rolled_back', startedAt: now(),
+            },
+          });
+        }
+        return { ops, complete: false, valid, preserveAcknowledgments };
+      }
+      ops.push({ op: 'delete', path: `workflowAdmissions/${admission.admissionId}` });
+      let queuePath = `workflowQueueEntries/${admission.admissionId}`;
+      let queue = stateGraph.get(queuePath);
+      if (queue?.cardId === card.id && queue.boardId === board.id) {
+        ops.push({ op: 'delete', path: queuePath });
+      }
+      if (resolution?.admissionId === admission.admissionId) {
+        ops.push({ op: 'delete', path: `workflowAdmissionResolution/${card.id}` });
+      }
+    }
+    if (ended) ops.push({ op: 'delete', path: `workflowLeases/${card.id}` });
+    return { ops, complete: true, valid, preserveAcknowledgments };
+  }
+
   async function reconcileWorkflowRuntimeTasks(filter = {}, runtimeTasks = readStateGraphRuntimeTasks(), { drive = false } = {}) {
     // Schedule/projection-driven board self-reconciliation: the board's own automation
     // commits these runtime transitions, so the committing identity is the daemon.
@@ -7663,6 +7824,11 @@ export function createWorkflowBoardService(opts = {}) {
     let chatId = textOrNull(filter.chatId ?? filter.chat_id);
     let currentNow = now();
     let ops = [];
+    let ownershipChecks = [];
+    let abortOwnershipPass = () => {
+      for (let check of ownershipChecks) check.preserveAcknowledgments();
+      return { ok: false, reason: 'ownership_changed', updated: 0 };
+    };
     // Per-pass owner-return drafts (finding: sibling routed returns clobbering on a shared ops batch).
     // Several children of the same parent can route a return in one pass; each routeReturnToParent call
     // reads/writes the accumulated owner draft here so the returns stack instead of last-write-wins, and
@@ -7695,6 +7861,27 @@ export function createWorkflowBoardService(opts = {}) {
       if (goalId && card.entityRefs?.goalId !== goalId) continue;
       if (chatId && card.entityRefs?.chatId !== chatId) continue;
       let allRuns = getRunsForCard(card.id);
+      let delivered = isSuccessfulClose(board, card.columnId);
+      if (delivered && !allRuns.some(run => RUNNING_RUN_STATUSES.has(run.status))) {
+        let repaired = settledDeliveryCard(card, currentNow);
+        let ownership = await closedOwnershipOps(board, card, allRuns, null);
+        if (ownership.displaced) return abortOwnershipPass();
+        if (ownership.valid) ownershipChecks.push(ownership);
+        let { ops: ownershipOps, complete } = ownership;
+        if (complete && !['admitting', 'idle'].includes(card.lifecycle)) {
+          repaired = { ...repaired, lifecycle: 'idle' };
+        }
+        if (repaired !== card) {
+          card = normalizeWorkflowCardInput({
+            ...repaired, version: card.version + 1,
+          }, {
+            id: card.id, actor: principal.label, now: currentNow, version: card.version + 1,
+            createdAt: card.createdAt, updatedAt: currentNow,
+          });
+          ops.push({ op: 'set', path: `workflowCards/${card.id}`, value: card });
+        }
+        ops.push(...ownershipOps);
+      }
       // Token backfill (timing-safe): a run's status can terminalize from its task before the
       // worker's token total lands on the task record (results persist asynchronously). Terminal
       // runs are not reprocessed below, so backfill their token total here while the runtime task is
@@ -7743,6 +7930,8 @@ export function createWorkflowBoardService(opts = {}) {
       if (!runs.length) continue;
       let latestCard = clone(card);
       let cardChanged = false;
+      let effectiveRuns = delivered ? new Map(allRuns.map(run => [run.id, run])) : null;
+      let lastDeliveredRunId = null;
       for (let run of runs) {
         if (uniqueArray(allRuns.find(item => item.id === run.id)?.taskIds).length) continue;
         if (!uniqueArray(run.taskIds).length) continue;
@@ -7818,6 +8007,18 @@ export function createWorkflowBoardService(opts = {}) {
             nextStatus = 'error';
             watchdogLost = true;
           }
+        }
+
+        // A late task result remains a run fact after delivery. It cannot route the closed card.
+        if (delivered) {
+          if (TERMINAL_RUN_STATUSES.has(nextStatus) && nextStatus !== run.status) {
+            effectiveRuns.set(run.id, { ...run, status: nextStatus });
+            lastDeliveredRunId = run.id;
+            ops.push({ op: 'set', path: `workflowRuns/${run.id}`, value: normalizeWorkflowRunInput({
+              ...run, status: nextStatus, completedAt: workflowRunCompletedAt(run, runtimeTasks, currentNow),
+            }, { id: run.id, now: currentNow, updatedAt: currentNow }) });
+          }
+          continue;
         }
 
         // Intermediate-return mint (S6): a still-live run may emit a `WORKFLOW_RETURN: <kind>` marker
@@ -8396,6 +8597,28 @@ export function createWorkflowBoardService(opts = {}) {
         ops.push({ op: 'set', path: `workflowTransitions/${event.id}`, value: event });
       }
 
+      if (lastDeliveredRunId) {
+        let ownership = await closedOwnershipOps(
+          board, latestCard, [...effectiveRuns.values()], lastDeliveredRunId,
+        );
+        if (ownership.displaced) return abortOwnershipPass();
+        if (ownership.valid) ownershipChecks.push(ownership);
+        let { ops: ownershipOps, complete } = ownership;
+        ops.push(...ownershipOps);
+        let repaired = settledDeliveryCard(latestCard, currentNow);
+        if (complete && !['idle', 'admitting'].includes(repaired.lifecycle)) {
+          repaired = { ...repaired, lifecycle: 'idle' };
+        }
+        if (repaired !== latestCard) {
+          latestCard = normalizeWorkflowCardInput({
+            ...repaired, version: card.version + 1,
+          }, {
+            id: card.id, actor: principal.label, now: currentNow, version: card.version + 1,
+            createdAt: card.createdAt, updatedAt: currentNow,
+          });
+          cardChanged = true;
+        }
+      }
       if (cardChanged) {
         // If this card also received routed returns as an owner EARLIER in THIS pass, the draft (built on
         // the pre-pass owner base) would clobber this fresher own-update — merge the draft's routed entries
@@ -8426,6 +8649,8 @@ export function createWorkflowBoardService(opts = {}) {
     }
 
     let committed = false;
+    let displaced = ownershipChecks.filter(check => !check.valid());
+    if (displaced.length) return abortOwnershipPass();
     if (ops.length) {
       // The daemon's self-driven reconcile is slot/step/lease bookkeeping — gated on
       // daemon.bookkeeping (DAEMON). A non-daemon principal here would fail the gate and
@@ -9709,8 +9934,14 @@ export function createWorkflowBoardService(opts = {}) {
     // kind, detail, the routed/terminal/hardInterrupt flags, and a one-line payload digest — so the
     // re-engaged orchestrator can act on the actual intermediate evidence, not a summary. Filtered to the
     // wake-driving set (actionable + unconsumed + intermediate-or-routed), matching hasQueuedActionableReturn.
+    let isOwnerReply = item => {
+      if (args.stage !== 'execute' || !item.routed || !item.payload?.commentId) return false;
+      let hash = crypto.createHash('sha256').update(`${card.id}:${item.payload.commentId}`);
+      return item.eventId === `reply-${hash.digest('hex').slice(0, 24)}`;
+    };
     let queuedReturns = Array.isArray(card.metadata?.returns)
-      ? card.metadata.returns.filter(item => (isRevisionReturn(item)
+      ? card.metadata.returns.filter(item => !isOwnerReply(item))
+        .filter(item => (isRevisionReturn(item)
         ? args.stage === 'orchestrate' && isRevisionBriefReturn(item)
         : isWakeDrivingReturn(item)))
       : [];
@@ -9896,6 +10127,9 @@ export function createWorkflowBoardService(opts = {}) {
         })
         : '',
       args.stage === 'execute' ? executionPlanBlock(card) : '',
+      args.stage === 'execute' && ownerReplyText(card)
+        ? `\n\nLatest owner guidance (current):\n<<<\n${ownerReplyText(card)}\n>>>`
+        : '',
       !isAudit && args.reason ? `\n\nTrigger reason: ${args.reason}` : '',
       outputContract,
     ].join('').trim();
@@ -10207,12 +10441,28 @@ export function createWorkflowBoardService(opts = {}) {
       ...args, stage: routedStage, resourceGroup, projectSession: projectSession?.record ?? null,
       executionTarget: projectSession ? executionTargetColumnId(board, stageColumnId(board, card)) : null,
     };
+    let plan = boundedPlanText(card.metadata?.plan?.text);
+    let ownerGuidance = ownerReplyText(card);
+    let handoff = handoffPromptBlock(card);
+    let guidanceFingerprints = {
+      plan: guidanceFingerprint(plan),
+      humanReply: guidanceFingerprint(ownerGuidance),
+      handoff: guidanceFingerprint(handoff),
+    };
+    let previousGuidance = previousExecutor?.guidanceFingerprints;
     let reworkInput = rework
       ? {
         research,
         reason: reworkFindingsOf(card, resumeTasks),
         changedBody: previousExecutor.inputRevision !== workRevisionOf(card) ? card.body : null,
         changedCriteria: changedCriteriaOf(previousExecutor.acceptanceCriteria, card.acceptanceCriteria),
+        plan: previousGuidance?.plan === guidanceFingerprints.plan ? null : plan,
+        ownerGuidance: previousGuidance?.humanReply === guidanceFingerprints.humanReply
+          ? null : ownerGuidance,
+        handoff: previousGuidance?.handoff === guidanceFingerprints.handoff ? null : handoff,
+        planCleared: Boolean(previousGuidance?.plan && !guidanceFingerprints.plan),
+        ownerGuidanceCleared: Boolean(previousGuidance?.humanReply && !guidanceFingerprints.humanReply),
+        handoffCleared: Boolean(previousGuidance?.handoff && !guidanceFingerprints.handoff),
         stopped: stoppedRunOf(previousExecutor, resumeTasks),
         remaining: card.acceptanceCriteria,
       }
@@ -10230,7 +10480,10 @@ export function createWorkflowBoardService(opts = {}) {
         let prior = workAnswerBlock(previousExecutor.id, workerFinalAnswer(previousExecutor, resumeTasks));
         if (prior) fresh.push('Previous research answer (evidence only):\n' + prior);
       }
-      fresh.push(reworkDeltaBrief({ ...reworkInput, sessionHoldsBrief: false }));
+      fresh.push(reworkDeltaBrief({
+        ...reworkInput, plan: null, ownerGuidance: null, handoff: null, planCleared: false,
+        ownerGuidanceCleared: false, handoffCleared: false, sessionHoldsBrief: false,
+      }));
     }
     let prompt = resumed && routedStage !== 'audit'
       ? reworkDeltaBrief(reworkInput) : fresh.join('\n\n');
@@ -10365,6 +10618,7 @@ export function createWorkflowBoardService(opts = {}) {
     }
     return {
       ok: Boolean(taskId),
+      guidanceFingerprints: taskId && routedStage === 'execute' ? guidanceFingerprints : null,
       sideEffects: [{
         type: 'delegate_task',
         status: taskId ? 'started' : 'failed',
@@ -10664,6 +10918,7 @@ export function createWorkflowBoardService(opts = {}) {
       cardId,
       status: 'requested',
       leaseOwner: lease.leaseOwner,
+      admissionId: effectiveArgs.admission_id ?? effectiveArgs.admissionId,
       taskIds: effectiveArgs.taskIds ?? effectiveArgs.task_ids,
       inputRevision: workRevisionOf(card),
       acceptanceCriteria: card.acceptanceCriteria,
@@ -10748,6 +11003,7 @@ export function createWorkflowBoardService(opts = {}) {
       sessionChatId: delegated.chatId ?? storedRun?.sessionChatId ?? run.sessionChatId ?? null,
       workingDir: delegated.workingDir ?? run.workingDir,
       sessionContinuity: delegated.sessionContinuity ?? run.sessionContinuity,
+      guidanceFingerprints: delegated.guidanceFingerprints ?? storedRun?.guidanceFingerprints ?? null,
     }, { id: run.id, now: ts, updatedAt: now() });
     let nextColumnId = card.columnId;
     // Execution attribution (inv 47): the principal that drove this run is recorded durably on
@@ -12038,6 +12294,30 @@ export function createWorkflowBoardService(opts = {}) {
     let principal = daemonPrincipal();
     let { cardId, admissionId } = resolution;
     let phase = resolution.phase ?? 'admitting';
+    let card = stateGraph.get(`workflowCards/${cardId}`);
+    let board = ensureBoard(boardId);
+    if (card && isSuccessfulClose(board, card.columnId)
+      && ['rolled_back', 'slot_released'].includes(phase)) {
+      let ownership = await closedOwnershipOps(board, card, getRunsForCard(cardId), null);
+      if (ownership.displaced || (ownership.valid && !ownership.valid())) {
+        ownership.preserveAcknowledgments?.();
+        return { cardId, admissionId, phase: 'ownership_changed' };
+      }
+      let { ops, complete } = ownership;
+      if (complete) {
+        let settled = settledDeliveryCard(card, now());
+        if (settled.lifecycle !== 'idle') settled = { ...settled, lifecycle: 'idle' };
+        if (settled !== card) {
+          let at = now();
+          ops.push({ op: 'set', path: `workflowCards/${cardId}`, value: normalizeWorkflowCardInput({
+            ...settled, version: card.version + 1, updatedAt: at, updatedBy: principal.label,
+          }, { id: cardId, actor: principal.label, now: at, version: card.version + 1,
+            createdAt: card.createdAt, updatedAt: at }) });
+        }
+      }
+      if (ops.length) stateGraph.commit(ops, sourceForPrincipal(principal), { durable: true });
+      return { cardId, admissionId, phase: complete ? 'cleared' : phase };
+    }
 
     if (phase === 'admitting') {
       // Run→terminal, lifecycle admitting→queued (head, enqueuedAt preserved via the live entry),
@@ -12091,7 +12371,10 @@ export function createWorkflowBoardService(opts = {}) {
     }
 
     if (phase === 'rolled_back') {
-      await releaseSlotForAdmission(admissionId, context);
+      let release = await releaseSlotForAdmission(admissionId, context);
+      if (!release.released && release.reason !== 'release_tool_unavailable_sweep_owns') {
+        return { cardId, admissionId, phase, reason: release.reason };
+      }
       stateGraph.commit([
         { op: 'set', path: `workflowAdmissionResolution/${cardId}`, value: { ...resolution, phase: 'slot_released', updatedAt: now() } },
       ], sourceForPrincipal(principal), { durable: true });
@@ -12593,6 +12876,7 @@ export function createWorkflowBoardService(opts = {}) {
       cardArtifactRevision,
       auditArtifactRevision,
       getRunsForCard,
+      hasRuntimeAdvanceOwner,
       isTerminalCard: card => classifyWorkflowGraph(ensureBoard(card.boardId)).isTerminal(card.columnId),
       persistCardMetadata,
       worktreeOps,

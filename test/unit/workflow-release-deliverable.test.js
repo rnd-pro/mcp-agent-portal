@@ -231,6 +231,74 @@ describe('release tail follows the deliverable', () => {
     assert.equal(decided.ok, true, decided.reason);
   }
 
+  it('preserves live ownership until the autonomous close can proceed', async () => {
+    createService({ gate: { available: true, hasDiff: false, hygiene: true } });
+    await plantAuditedCard('owned');
+    await drive(['owned']);
+    await decideNoCommit('owned');
+    sg.commit([
+      { op: 'set', path: 'workflowLeases/owned', value: { cardId: 'owned', runId: 'pending-run' } },
+      { op: 'set', path: 'workflowAdmissions/owned-slot', value: {
+        cardId: 'owned', admissionId: 'owned-slot', boardId: DEFAULT_WORKFLOW_BOARD_ID,
+      } },
+      { op: 'set', path: 'workflowQueueEntries/owned-slot', value: {
+        cardId: 'owned', admissionId: 'owned-slot',
+      } },
+    ], 'test:live-owner');
+    let held = await drive();
+    assert.equal(service.getCard('owned').columnId, 'quality-audit');
+    assert.ok(!held.releaseTail.closed.includes('owned'));
+    assert.ok(sg.get('workflowLeases/owned'));
+    assert.ok(sg.get('workflowAdmissions/owned-slot'));
+    assert.ok(sg.get('workflowQueueEntries/owned-slot'));
+    sg.commit([
+      { op: 'delete', path: 'workflowLeases/owned' },
+      { op: 'delete', path: 'workflowAdmissions/owned-slot' },
+    ], 'test:owner-released');
+    let released = await drive();
+    assert.ok(released.releaseTail.closed.includes('owned'));
+    assert.equal(service.getCard('owned').columnId, 'done');
+    assert.equal(sg.get('workflowQueueEntries/owned-slot'), undefined);
+  });
+
+  it('guards the persisted admission before a terminal transition', async () => {
+    createService({ gate: { available: true, hasDiff: false, hygiene: true } });
+    await plantAuditedCard('admitting', { releaseFloor: true });
+    await drive(['admitting']);
+    await decideNoCommit('admitting');
+    let advanced = service.requestTransition({
+      cardId: 'admitting', toColumnId: 'commit-publish', reason: 'Audit approved.',
+    });
+    assert.equal(advanced.status, 'accepted');
+    let card = service.getCard('admitting');
+    let admission = { cardId: card.id, boardId: card.boardId, admissionId: 'slot' };
+    sg.commit([
+      { op: 'set', path: 'workflowCards/admitting', value: { ...card, lifecycle: 'admitting' } },
+      { op: 'set', path: 'workflowAdmissions/slot', value: admission },
+      { op: 'set', path: 'workflowQueueEntries/slot', value: admission },
+    ], 'test:admission-fence');
+    for (let force of [false, true]) {
+      let move = service.requestTransition({
+        cardId: card.id, toColumnId: 'done', reason: 'Closeout approved.', force,
+      });
+      assert.equal(move.status, 'blocked');
+      assert.ok(move.gateResult.failures.some(failure => failure.gate === 'active_run_blocks_close'));
+      assert.deepEqual(sg.get('workflowAdmissions/slot'), admission);
+      assert.deepEqual(sg.get('workflowQueueEntries/slot'), admission);
+      assert.equal(service.getCard(card.id).lifecycle, 'admitting');
+    }
+    sg.commit([
+      { op: 'set', path: 'workflowCards/admitting', value: card },
+      { op: 'delete', path: 'workflowAdmissions/slot' },
+      { op: 'delete', path: 'workflowQueueEntries/slot' },
+    ], 'test:admission-finished');
+    let move = service.requestTransition({
+      cardId: card.id, toColumnId: 'done', reason: 'Closeout approved.',
+    });
+    assert.equal(move.status, 'accepted');
+    assert.equal(service.getCard(card.id).columnId, 'done');
+  });
+
   it('closes an audited card without changes, skipping tests, commit and publication', async () => {
     createService({
       gate: {

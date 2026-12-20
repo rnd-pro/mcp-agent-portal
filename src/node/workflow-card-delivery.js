@@ -1,7 +1,10 @@
 import crypto from 'node:crypto';
 import { CAP } from './server/principal.js';
 import { git } from './git-command.js';
-import { checkPassed, normalizeRecoveryFlags, normalizeWorkflowCardInput, normalizeWorkflowTransitionEvent } from '../iso/workflow-board.js';
+import {
+  checkPassed, isWakeDrivingReturn, normalizeRecoveryFlags, normalizeWorkflowCardInput,
+  normalizeWorkflowTransitionEvent,
+} from '../iso/workflow-board.js';
 import { isOrchestratorAgent } from './project-orchestrators.js';
 import {
   auditRefusal, commitAuditOf, missingCommitChecks, reviewedCommitMessage,
@@ -17,6 +20,45 @@ import { auditHolds, scopeRevision } from './owner-controls/independent-audit.js
 export function resultAuditCheckKey(checks) {
   return crypto.createHash('sha256')
     .update(JSON.stringify([checks?.audit ?? null, checks?.auditWaiver ?? null])).digest('hex');
+}
+
+/**
+ * @param {object} board
+ * @param {string} columnId
+ * @returns {boolean}
+ */
+export function isSuccessfulClose(board, columnId) {
+  return Boolean(columnId && board.columns?.some(column => column.id === columnId
+    && column.automation?.action === 'close' && column.automation?.closeKind !== 'rejected'));
+}
+
+/**
+ * @param {object} card
+ * @param {number} at
+ * @returns {object}
+ */
+export function settledDeliveryCard(card, at) {
+  let metadata = card.metadata;
+  let keys = [
+    'escalation', 'reworkCycles', 'awaitingHuman', 'commitDecisionPending',
+    'orchestratorTurn', 'orchestratorBlock', 'dependencyDecision',
+  ];
+  let flags = card.recoveryFlags ?? [];
+  let staleFlags = ['blocked', 'needs_audit', 'needs_resume', 'recovering'];
+  let clearKeys = keys.some(key => key in (metadata ?? {}));
+  let clearReturns = Array.isArray(metadata?.returns) && metadata.returns.some(isWakeDrivingReturn);
+  let clearFlags = flags.some(flag => staleFlags.includes(flag));
+  if (!clearKeys && !clearReturns && !clearFlags) return card;
+  let next = { ...metadata };
+  if (clearKeys) for (let key of keys) delete next[key];
+  if (clearReturns) {
+    next.returns = metadata.returns.map(item =>
+      isWakeDrivingReturn(item) ? { ...item, consumedAt: at } : item);
+  }
+  return {
+    ...card, metadata: next,
+    recoveryFlags: clearFlags ? flags.filter(flag => !staleFlags.includes(flag)) : flags,
+  };
 }
 
 /**
@@ -40,6 +82,7 @@ export function createCardDelivery(deps) {
     auditArtifactRevision,
     isTerminalCard,
     getRunsForCard,
+    hasRuntimeAdvanceOwner,
     persistCardMetadata,
     worktreeOps,
     ensureBoard,
@@ -482,13 +525,27 @@ export function createCardDelivery(deps) {
     if (!verdict.ok) return verdict;
     let existing = card.metadata?.releaseRecord;
     if (existing?.reconciled === true) {
+      if (isSuccessfulClose(ensureBoard(card.boardId), card.columnId)) {
+        let repaired = settledDeliveryCard(card, now());
+        if (repaired !== card) {
+          let at = now();
+          stateGraph.commit([{
+            op: 'set', path: `workflowCards/${card.id}`,
+            value: { ...repaired, version: card.version + 1,
+              updatedAt: at, updatedBy: principal.label },
+          }], sourceForPrincipal(principal));
+          card = getCard(card.id);
+        }
+      }
       let trackerDelivery = await redeliverTrackerResult(card, existing);
       return { ok: true, idempotent: true, cardId: card.id, columnId: card.columnId, releaseRecord: existing, trackerDelivery };
     }
     let board = ensureBoard(card.boardId);
     let { publishColumnId, closeColumnId } = releaseTailColumns(board);
     let rejectColumnId = rejectTerminalColumnId(board);
-    if (!closeColumnId) return { ok: false, error: 'no_close_column', cardId: card.id };
+    if (!isSuccessfulClose(board, closeColumnId)) {
+      return { ok: false, error: 'no_close_column', cardId: card.id };
+    }
     if (!checkPassed(getChecks(card.id).audit)) {
       return { ok: false, error: 'audit_not_passed', cardId: card.id, reason: 'only work whose latest audit PASSED can be closed as delivered' };
     }
@@ -534,18 +591,17 @@ export function createCardDelivery(deps) {
       by: principal.label,
       at: ts,
     };
-    let metadata = { ...live.metadata, releaseRecord };
-    delete metadata.escalation;
-    delete metadata.reworkCycles;
-    delete metadata.awaitingHuman;
+    let settled = settledDeliveryCard(live, ts);
+    let liveOwner = hasRuntimeAdvanceOwner(live);
+    let metadata = { ...settled.metadata, releaseRecord };
     if (metadata.resolution?.status === 'rejected') {
       metadata.resolution = { status: 'delivered', reason, at: ts, by: principal.label };
     }
     let next = normalizeWorkflowCardInput({
       ...live,
       columnId: closeColumnId,
-      lifecycle: 'idle',
-      recoveryFlags: normalizeRecoveryFlags((live.recoveryFlags ?? []).filter(flag => flag !== 'needs_audit' && flag !== 'blocked')),
+      lifecycle: liveOwner ? live.lifecycle : 'idle',
+      recoveryFlags: normalizeRecoveryFlags(settled.recoveryFlags),
       metadata,
       version: live.version + 1,
       updatedAt: ts,
@@ -579,7 +635,7 @@ export function createCardDelivery(deps) {
     stateGraph.commit([
       { op: 'set', path: `workflowCards/${card.id}`, value: next },
       { op: 'set', path: `workflowTransitions/${event.id}`, value: event },
-      ...queueEntryDropOps(stateGraph, card.id),
+      ...(!liveOwner ? queueEntryDropOps(stateGraph, card.id) : []),
     ], sourceForPrincipal(principal));
     let trackerDelivery = await redeliverTrackerResult(next, releaseRecord);
     return {
