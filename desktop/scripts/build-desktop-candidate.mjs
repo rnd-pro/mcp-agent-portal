@@ -183,6 +183,9 @@ async function main() {
     ], desktop);
     cleanSource(commit);
     let app = path.join(cargoTarget, target, 'release', 'bundle', 'macos', 'Agent Portal.app');
+    // Seal the outer bundle only. Nested binaries must retain their staged hashes.
+    run('/usr/bin/codesign', ['--force', '--sign', '-', '--timestamp=none', app]);
+    run('/usr/bin/codesign', ['--verify', '--strict', '--deep', app]);
     let check = contentCheck(paths, app);
     let runtime = path.join(app, 'Contents', 'Resources', 'runtime');
     await checkTree(app, async file => {
@@ -223,7 +226,7 @@ async function main() {
       if (bytes.length > MANIFEST_LIMIT) throw new Error('Desktop candidate manifest exceeds 32 MiB.');
       fs.writeFileSync(manifestFile, bytes, { flag: 'wx' });
       await check(manifestFile);
-      console.log('Unsigned candidate prepared. Offline signing and explicit staging are separate steps.');
+      console.log('Ad hoc sealed app prepared. Offline manifest signing and explicit staging are separate steps.');
     } catch (error) {
       fs.rmSync(output, { recursive: true, force: true });
       throw error;
