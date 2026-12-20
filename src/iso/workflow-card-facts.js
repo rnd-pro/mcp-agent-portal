@@ -53,8 +53,40 @@ function rawRun(run) {
   return run?.raw && typeof run.raw === 'object' ? { ...run.raw, ...run } : run ?? {};
 }
 
+function recordReview(state, entry) {
+  if (!state.firstReviewSeen) {
+    state.firstPassAccepted = { pass: true, fail: false }[entry.verdict] ?? null;
+    state.firstReviewSeen = true;
+  }
+  state.failedArtifact = entry.verdict === 'fail' ? entry.artifact ?? null : null;
+  state.requestedExecute = false;
+}
+
+function reviewWorkMetrics(card) {
+  let entries = asArray(card.workReviewFacts).slice().sort((a, b) => a.at - b.at);
+  let state = {
+    firstPassAccepted: null,
+    firstReviewSeen: false,
+    failedArtifact: null,
+    requestedExecute: false,
+    reworkCycles: 0,
+  };
+  for (let entry of entries) {
+    if (entry.review) {
+      recordReview(state, entry);
+    } else if (state.failedArtifact && entry.request === 'execute' && entry.stage === 'orchestrate') {
+      state.requestedExecute = true;
+    } else if (entry.stage === 'execute' && state.requestedExecute && entry.artifact) {
+      if (state.failedArtifact !== entry.artifact) state.reworkCycles += 1;
+      state.failedArtifact = null;
+      state.requestedExecute = false;
+    }
+  }
+  return { firstPassAccepted: state.firstPassAccepted, reworkCycles: state.reworkCycles };
+}
+
 function runStage(run) {
-  return text(run?.routing?.stage ?? run?.stage) || null;
+  return text(run?.roleRouting?.stage ?? run?.routing?.stage ?? run?.stage) || null;
 }
 
 /**
@@ -264,10 +296,10 @@ function completedStageTime(runs, stage) {
 /**
  * Time, attempts, rework, first-pass acceptance and owner interventions of a card.
  * @param {object} card
- * @param {{now?: number, auditPassed?: boolean|null}} [options]
+ * @param {{now?: number}} [options]
  * @returns {object}
  */
-export function cardWorkMetrics(card, { now = Date.now(), auditPassed = null } = {}) {
+export function cardWorkMetrics(card, { now = Date.now() } = {}) {
   let runs = asArray(card.runs).map(rawRun);
   let settled = card.terminal ?? Boolean(card.metadata?.resolution);
   let endAt = settled
@@ -286,8 +318,8 @@ export function cardWorkMetrics(card, { now = Date.now(), auditPassed = null } =
   let elapsedMs = createdAt === null || endAt === null ? null : Math.max(0, endAt - createdAt);
   let executeRuns = runs.filter(run => runStage(run) === 'execute').length;
   let auditRuns = runs.filter(run => runStage(run) === 'audit').length;
-  let reworkRuns = Math.max(0, executeRuns - 1);
   let interventions = ownerInterventions(card.events);
+  let review = reviewWorkMetrics(card);
   return {
     activeMs,
     executeMs: completedStageTime(runs, 'execute'),
@@ -296,9 +328,9 @@ export function cardWorkMetrics(card, { now = Date.now(), auditPassed = null } =
     attempts: runs.length,
     executeRuns,
     auditRuns,
-    reworkRuns,
-    reworkCycles: finiteOrNull(card.metadata?.reworkCycles) ?? 0,
-    firstPassAccepted: auditPassed === null ? null : auditPassed && reworkRuns === 0,
+    reworkRuns: review.reworkCycles,
+    reworkCycles: review.reworkCycles,
+    firstPassAccepted: review.firstPassAccepted,
     interventions: interventions.total,
     ownerCommands: interventions.commands,
     answeredDecisions: interventions.decisions,

@@ -136,7 +136,8 @@ import {
   taskActivityTimestamp,
   taskWorkerState,
 } from './workflow-run-liveness.js';
-import { lastWorkflowResult, nextStageRequest, proofLineVerdicts } from './workflow-run-markers.js';
+import { auditVerdict, lastWorkflowResult, nextStageRequest } from './workflow-run-markers.js';
+import { projectReviewFacts } from './workflow-review-facts.js';
 import { quotaExhaustion, runErrorText, threadBusy } from './workflow-run-error.js';
 import { activeGroup, checkedModelChoice, executionOptions } from './resource-policy/execution-groups.js';
 import { groupTolerances } from './resource-policy/group-tolerances.js';
@@ -268,8 +269,6 @@ const TERMINAL_RUN_STATUSES = new Set(['completed', 'error', 'failed', 'cancelle
 // Statuses of the per-card recovery record (`recovery-<card>`) that the recovery reconcile keeps.
 const RECOVERY_RECORD_STATUSES = new Set(['recovery_detected', 'clear']);
 const KNOWN_WORKFLOW_PROOF_MARKERS = ['COMPLETION_PROOF', 'RELEASE_AUTH_PACKET'];
-const PASS_RESULT_VALUES = ['pass', 'passed', 'ok', 'success'];
-const FAIL_RESULT_VALUES = ['fail', 'failed', 'blocked', 'rejected'];
 const PROOF_MARKER_PATTERN = /\b([A-Z][A-Z0-9_]{2,})\s*:\s*(?:\*|PASS|FAIL)(?=$|[^A-Z0-9_])/g;
 // Floor check keys (inv 33): the concrete `workflowChecks` keys consumed by the audit/hygiene
 // floor gates (audit_pass_or_explicit_waiver / clean_diff_and_hygiene). Writing any of these is a
@@ -5659,6 +5658,8 @@ export function createWorkflowBoardService(opts = {}) {
     });
     let waitingContext = {
       board,
+      runtimeTasks,
+      byCard,
       now: now(),
       classifier,
       humanLaneId: decisionColumnId(board),
@@ -5776,6 +5777,12 @@ export function createWorkflowBoardService(opts = {}) {
       usage: summarizeCardUsage(runs),
       // Own usage by share and billing over all runs, so a view can add up a card tree from faces.
       usageShares: cardUsageShares(runs),
+      workReviewFacts: projectReviewFacts({ ...card, events: context.byCard.get(card.id).events }, {
+        scopeRevision,
+        verdictOf: run => auditRunVerdict(run, context.runtimeTasks),
+        requestOf: run => isOrchestratorRun(run)
+          ? nextStageRequest(workerFinalAnswerText(run, context.runtimeTasks)) : null,
+      }),
       routing: latestCardRouting(runs),
       refusals: cardRoutingRefusals(runs),
       orchestrator: cardProjectOrchestrator(card, context.orchestrators),
@@ -6789,12 +6796,7 @@ export function createWorkflowBoardService(opts = {}) {
   // FAIL marker, or a marker that contradicts its result, has no verdict and is never read as a pass.
   function auditRunVerdict(run, runtimeTasks) {
     let text = workerFinalAnswerText(run, runtimeTasks) || '';
-    if (!text) return null;
-    let result = lastWorkflowResult(text);
-    let verdicts = new Set(proofLineVerdicts(text));
-    if (PASS_RESULT_VALUES.includes(result)) verdicts.add('pass');
-    if (FAIL_RESULT_VALUES.includes(result)) verdicts.add('fail');
-    return verdicts.size === 1 ? [...verdicts][0] : null;
+    return auditVerdict(text);
   }
 
   // A code card whose audit PASSED waits for the project orchestrator's commit decision (commit_card). The

@@ -1,6 +1,21 @@
 const RESULT_LINE_PATTERN = /^[ \t]*WORKFLOW_RESULT:[ \t]*([a-z_]+)/gim;
 const PROOF_LINE_PATTERN = /^[ \t]*(?:COMPLETION_PROOF|RELEASE_AUTH_PACKET)[ \t]*:[ \t]*(PASS|FAIL)\b/gim;
 const NEXT_STAGE_LINE_PATTERN = /^NEXT_STAGE[ \t]*:[ \t]*(execute|audit)$/i;
+const PASS_RESULT_VALUES = ['pass', 'passed', 'ok', 'success'];
+const FAIL_RESULT_VALUES = ['fail', 'failed', 'blocked', 'rejected'];
+
+/**
+ * Read a consistent explicit audit verdict from a worker's final answer.
+ * @param {string|null} text
+ * @returns {'pass'|'fail'|null}
+ */
+export function auditVerdict(text) {
+  let result = lastWorkflowResult(text);
+  let verdicts = new Set(proofLineVerdicts(text));
+  if (PASS_RESULT_VALUES.includes(result)) verdicts.add('pass');
+  if (FAIL_RESULT_VALUES.includes(result)) verdicts.add('fail');
+  return verdicts.size === 1 ? [...verdicts][0] : null;
+}
 
 /**
  * The result of a run's final answer: the value of its last WORKFLOW_RESULT line. Only a line that starts with the

@@ -105,10 +105,7 @@ export function createInspectorFactRows(card = {}, board = null, { now = Date.no
     });
   }
   let audit = plain.metadata?.independentAudit ?? null;
-  let metrics = cardWorkMetrics(plain, {
-    now,
-    auditPassed: audit ? audit.status === 'approved' : null,
-  });
+  let metrics = cardWorkMetrics(plain, { now });
   rows.push({
     key: 'time',
     label: tPortal('inspector.time'),
