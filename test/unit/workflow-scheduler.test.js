@@ -477,7 +477,7 @@ describe('workflow admission scheduler (WS-B1)', () => {
     let service = makeService(ledger.proxy);
     relaxBoardPreChecks(service);
     service.updateWorkflowBoard({ mode: 'autonomous', automation: { publishMode: 'manual' } }, { gatedBy: 'board.control' });
-    let board = service.ensureBoard();
+    service.ensureBoard();
     // A card in the classify column (ideas) carrying execution residue (needs_resume) — meaningless in an
     // intake column. Before the fix the intake driver skipped it, recovery ignored it (non-execution
     // column), and the stale sweep exempted it (zero runs): frozen forever.
@@ -969,7 +969,7 @@ describe('workflow runtime reconcile auto-advance + on_enter drive', () => {
     // RESUMABLE interruption — workflowRunStatusFromRuntime surfaces it as run status `error`, but it must
     // NOT be treated as finished-but-failed.
     let runtimeTasks = new Map([[taskId, { id: taskId, status: 'lost', updatedAt: 1500 }]]);
-    let result = await service.reconcileWorkflowRuntimeTasks({ boardId: DEFAULT_WORKFLOW_BOARD_ID }, runtimeTasks);
+    await service.reconcileWorkflowRuntimeTasks({ boardId: DEFAULT_WORKFLOW_BOARD_ID }, runtimeTasks);
 
     let card = service.getCard(cardId);
     assert.equal(card.columnId, 'in-progress', 'a resumable interruption moves no card');
