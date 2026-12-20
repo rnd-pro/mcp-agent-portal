@@ -140,8 +140,12 @@ Configure the following GitHub Actions settings:
   Node 24.11.1 arm64 executable and `DEVELOPMENT_RUSTC_VERSION` to the full
   `rustc --version` output for Rust 1.92.0 on the macOS 15 arm64 runner with Xcode 16.4.
 - In `development-publication`, set variable `DEVELOPMENT_ED25519_PUBLIC_KEY`
-  to the trusted public key in PEM format and secret `IMMUTABILITY_READ_TOKEN`
-  to a token that can read the repository's immutable release setting.
+  to the trusted public key in PEM format. The publisher uses the built-in
+  `github.token`.
+
+During the configuration audit, verify that immutable releases are enabled
+for the repository. If disabled, a mutable prerelease can go live before the
+post-publication check fails. Desktop discovery rejects mutable releases.
 
 1. Review the full commit, including the root package version. Set
    `REVIEWED_DEVELOPMENT_SHA` in `development-review` to that SHA. A push to
