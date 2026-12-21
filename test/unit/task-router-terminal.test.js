@@ -407,4 +407,28 @@ describe('TaskRouter terminal lifecycle handling', () => {
       assert.ok(Number.isFinite(task.completedAt));
     }
   });
+
+  it('extracts and strips <chat-title> server-side on first-turn completion without renaming subagent chats', (t) => {
+    let { router, sg } = createRouter(t);
+    let chat = sg.createChat({ name: 'New Chat', adapter: 'pool' });
+    let taskId = 'task-title-1';
+    let reply = 'Связь в порядке, готов к работе.\n\n<chat-title>Проверка связи</chat-title>';
+    sg.appendChatMessage(chat.id, { role: 'user', text: 'Проверка связи' });
+    sg.updateChatTask(chat.id, taskId);
+
+    router.persistFinalTaskResult(chat.id, taskId, reply, Date.now() - 1000, { status: 'done' });
+
+    let updated = sg.getChat(chat.id);
+    assert.equal(updated.name, 'Проверка связи');
+    let agentMsg = updated.messages.find(m => m.role === 'agent');
+    assert.equal(agentMsg.text, 'Связь в порядке, готов к работе.');
+
+    // Subagent/workflow chats must never be renamed by <chat-title>.
+    let subChat = sg.createChat({ name: 'Workflow: Card 1', adapter: 'pool', parentChatId: chat.id });
+    let subTaskId = 'task-title-2';
+    sg.appendChatMessage(subChat.id, { role: 'user', text: 'Run' });
+    sg.updateChatTask(subChat.id, subTaskId);
+    router.persistFinalTaskResult(subChat.id, subTaskId, reply, Date.now() - 1000, { status: 'done' });
+    assert.equal(sg.getChat(subChat.id).name, 'Workflow: Card 1');
+  });
 });

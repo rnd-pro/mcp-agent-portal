@@ -2676,12 +2676,35 @@ export class AgentChat extends Symbiote {
     try {
       let page = await this._fetchMessagePage(chatId, {}, { signal: ticket.signal });
       if (!ticket.isCurrent()) return false;
-      if (page.unchanged) return false;
+      let wantsTitle = Boolean(detail.final && this._pendingAgentTitleChatId === chatId);
+      if (page.unchanged && !wantsTitle) return false;
       if (page.meta) this._applyLoadedChatMeta(page.meta);
-      if (detail.final && this._pendingAgentTitleChatId === chatId) {
-        let full = page.keys ? await fetchFullChat(chatId, { signal: ticket.signal }) : page;
+      if (wantsTitle) {
+        let full = page.keys || page.unchanged ? await fetchFullChat(chatId, { signal: ticket.signal }) : page;
         if (!ticket.isCurrent()) return false;
-        this._applyAgentGeneratedChatTitle(chatId, full.messages || [], page.control);
+        let sourceMessages = full.messages || [];
+        let updated = this._applyAgentGeneratedChatTitle(chatId, sourceMessages, page.control);
+        if (updated !== sourceMessages) {
+          let stripVisibleTitle = (rows = []) => {
+            let idx = rows.findLastIndex(row => row?.role === 'agent' && row.text);
+            if (idx < 0) return rows;
+            let parsed = extractChatTitleFromAgentText(rows[idx].text);
+            if (!parsed.title || !parsed.changed) return rows;
+            let next = [...rows];
+            next[idx] = { ...next[idx], text: parsed.text };
+            return next;
+          };
+          if (page.unchanged) {
+            this.$.messages = stripVisibleTitle(this.$.messages || []);
+            if (this._pageCache?.messages) {
+              this._pageCache = { ...this._pageCache, messages: stripVisibleTitle(this._pageCache.messages) };
+            }
+            return true;
+          }
+          page = { ...page, messages: stripVisibleTitle(page.messages || []) };
+        } else if (page.unchanged) {
+          return false;
+        }
       }
       this._replaceVisibleMessageWindow(page);
       return true;
@@ -2805,6 +2828,10 @@ export class AgentChat extends Symbiote {
     let sendParams = this._getChatSendParams();
     let persistedParams = this._getPersistedChatParams(sendParams);
     let requestChatTitle = !chatId;
+    if (!requestChatTitle && !this.$.isSubagentChat && !(this.$.messages || []).some(m => m?.role === 'user')) {
+      requestChatTitle = true;
+      this._pendingAgentTitleChatId = chatId;
+    }
     let checkpoint = this._pageCache?.control;
     let draftText = this.$.inputVal;
     let draftContext = this.$.attachedContext;

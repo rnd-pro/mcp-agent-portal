@@ -1,3 +1,4 @@
+import { extractChatTitleFromAgentText } from 'symbiote-ui/chat/chat-title.js';
 import { portalCycleEnabled } from '../ops/isolation.js';
 import { getStateGraph } from '../state-graph.js';
 import { validSessionId } from '../session-id.js';
@@ -22,6 +23,12 @@ export { formatProviderFallbackMessage } from '../chat-events/run-events.js';
 
 const TERMINAL_TYPES = new Set(['done', 'error', 'cancelled', 'lost']);
 const TASK_EVENT_CACHE_LIMIT = 200;
+const DEFAULT_CHAT_NAMES = new Set(['', 'New Chat', 'Новый чат', 'Nuevo chat']);
+
+function isDefaultChatName(name) {
+  let value = String(name ?? '').trim();
+  return DEFAULT_CHAT_NAMES.has(value) || value.endsWith(' — Chat');
+}
 
 export function isTerminalTaskNotificationType(type) {
   return TERMINAL_TYPES.has(type);
@@ -450,6 +457,21 @@ export class TaskRouter {
     // Finalize all streaming flags
     msgs = msgs.map(m => m.streaming ? { ...m, streaming: false } : m);
 
+    let generatedTitle = '';
+    if (!chat.parentChatId && !chat.workItemKey) {
+      let agentIndex = msgs.findLastIndex(m => m.role === 'agent' && m.taskId === taskId && m.text);
+      if (agentIndex >= 0) {
+        let parsed = extractChatTitleFromAgentText(msgs[agentIndex].text);
+        if (parsed.title && parsed.changed) {
+          let isFirstAgentTurn = msgs.filter(m => m.role === 'agent').length === 1;
+          if (isFirstAgentTurn || isDefaultChatName(chat.name)) {
+            msgs[agentIndex] = { ...msgs[agentIndex], text: parsed.text };
+            generatedTitle = parsed.title;
+          }
+        }
+      }
+    }
+
     let lastTaskStatus = stopped || parsedResult?.status === 'error' || (meta.exitCode !== undefined && meta.exitCode !== 0) ? 'error' : 'done';
     sg.replaceChatMessages(chatId, msgs, {
       kind: 'turn/end', taskId, status: lastTaskStatus, requestId: 'terminal:' + taskId,
@@ -457,7 +479,10 @@ export class TaskRouter {
     persistProjectTransactions(this, chat, taskId, text, parsedResult);
     sg.updateChatTask(chatId, null, { expectedTaskId: taskId });
 
-    sg.updateChat(chatId, { lastTaskStatus });
+    sg.updateChat(chatId, {
+      lastTaskStatus,
+      ...(generatedTitle ? { name: generatedTitle } : {}),
+    });
     updateDelegationLink(this, chat, lastTaskStatus);
 
     this.mcpProxy.broadcastMonitor({ jsonrpc: '2.0', method: 'patch', params: { path: 'chats.updated', value: chatId } });
