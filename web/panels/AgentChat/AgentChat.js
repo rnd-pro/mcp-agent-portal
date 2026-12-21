@@ -39,6 +39,7 @@ import 'symbiote-ui/ui/chat';
 import template from './AgentChat.tpl.js';
 import css from './AgentChat.css.js';
 import { ICONS } from '../../common/icons.js';
+import { selectDefaultChat } from '../../components/ChatSidebar/chat-tree.js';
 import { ChatWsClient } from '../../services/chat-ws-client.js';
 import { ChatAutocomplete } from '../../services/chat-autocomplete.js';
 import {
@@ -2398,6 +2399,24 @@ export class AgentChat extends Symbiote {
     if (!panelShowsProject(this, globals.project)) return;
     let chatId = globals.chat || null;
     if (!chatId) {
+      let projectId = globals.project || dashState.activeProjectId || null;
+      let activeChat = dashState.activeChatId
+        ? (dashState.chats || []).find(item => item.id === dashState.activeChatId)
+        : null;
+      let activeMatchesScope = Boolean(
+        activeChat && !activeChat.archivedAt
+        && (!projectId ? !activeChat.projectId : activeChat.projectId === projectId)
+      );
+      if (activeMatchesScope) {
+        if (this._loadedChatId !== activeChat.id) this._loadChat(activeChat.id);
+        return;
+      }
+      let defaultChat = selectDefaultChat(dashState.chats || [], projectId);
+      if (defaultChat?.id) {
+        dashState.activeChatId = defaultChat.id;
+        dashEmit('active-chat-changed', { id: defaultChat.id, fromRouteDefault: true });
+        return;
+      }
       if (dashState.activeChatId) {
         dashState.activeChatId = null;
         dashEmit('active-chat-changed', { id: null, fromRoute: true });
@@ -2819,6 +2838,18 @@ export class AgentChat extends Symbiote {
       return;
     }
     let chatId = this._loadedChatId || dashState.activeChatId;
+    if (!chatId) {
+      let routeProject = parseQuery(getRoute().query || '').project || null;
+      let scopeProjectId = dashState.activeProjectId || routeProject;
+      let defaultChat = selectDefaultChat(dashState.chats || [], scopeProjectId);
+      if (defaultChat && (!scopeProjectId ? defaultChat.isMain : defaultChat.agent === 'orchestrator' && !defaultChat.parentChatId)) {
+        chatId = defaultChat.id;
+        this._shownChatId = chatId;
+        this._loadedChatId = chatId;
+        dashState.activeChatId = chatId;
+        dashEmit('active-chat-changed', { id: chatId, fromRouteDefault: true });
+      }
+    }
     let overridePrompt = String(promptOverride || '').trim();
     let prompt = overridePrompt || this.$.inputVal.trim();
     if (!prompt) return;
