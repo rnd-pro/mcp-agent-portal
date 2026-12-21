@@ -23,7 +23,7 @@ import {
  * @param {ReturnType<typeof import('./queue-journal.js').createQueueJournal>} context.journal
  * @param {(task: TrackerTask) => boolean} context.assignedHere
  * @param {(entry: JournalEntry, task: TrackerTask, note: string) => Promise<JournalEntry>} context.acknowledge
- * @param {(entry: JournalEntry, task: TrackerTask, state: 'released'|'cancelled', message: string) => Promise<JournalEntry>} context.release
+ * @param {(entry: JournalEntry, task: TrackerTask, state: 'released'|'cancelled'|'done', message: string) => Promise<JournalEntry>} context.release
  * @param {() => number} context.now
  */
 export function createTaskEvents(context) {
@@ -37,6 +37,7 @@ export function createTaskEvents(context) {
   let statusEvents = {
     pause: (options.statusEvents?.pause ?? DEFAULT_STATUS_EVENTS.pause).map(status => status.toLowerCase()),
     cancel: (options.statusEvents?.cancel ?? DEFAULT_STATUS_EVENTS.cancel).map(status => status.toLowerCase()),
+    done: (options.statusEvents?.done ?? DEFAULT_STATUS_EVENTS.done).map(status => status.toLowerCase()),
   };
   let priorityField = options.cardFields?.priority ?? null;
 
@@ -78,8 +79,11 @@ export function createTaskEvents(context) {
         kind: event.kind,
         revision: event.revision,
       });
-      if (event.kind === 'reassignment' || event.kind === 'cancellation') {
-        return release(next, task, event.kind === 'cancellation' ? 'cancelled' : 'released', applied?.note ?? `${event.kind} acknowledged by ${owner}`);
+      if (event.kind === 'reassignment' || event.kind === 'cancellation' || event.kind === 'completion') {
+        let nextState = event.kind === 'cancellation' ? 'cancelled'
+          : event.kind === 'completion' ? 'done'
+            : 'released';
+        return release(next, task, nextState, applied?.note ?? `${event.kind} acknowledged by ${owner}`);
       }
       if (applied?.note) next = await acknowledge(next, task, applied.note);
     }

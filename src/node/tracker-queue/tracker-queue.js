@@ -78,8 +78,8 @@ import {
  * @property {string[]} [contextFields] row fields that are part of the task input (as the dispatcher reads them)
  * @property {Record<string, string>} [cardFields] row fields mapped onto card fields, also part of the input
  * @property {string[]} [inputFields] the task input fields; default: title, description, contextFields, cardFields
- * @property {{ pause?: string[], cancel?: string[] }} [statusEvents] existing statuses that pause or cancel a
- *   running task (case-insensitive); leaving a pause status resumes it
+ * @property {{ pause?: string[], cancel?: string[], done?: string[] }} [statusEvents] existing statuses that pause,
+ *   cancel or complete a running task (case-insensitive); leaving a pause status resumes it
  * @property {number} [coalesceMs] how long an input edit must stay unchanged before it becomes a revision
  * @property {number} [concurrency] optional ceiling for installations sharing a worker id
  * @property {() => {limit: number, available: number}} [readBudget] current host admission capacity

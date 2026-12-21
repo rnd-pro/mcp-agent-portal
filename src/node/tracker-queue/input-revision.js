@@ -16,6 +16,7 @@ const HANDLED_KEYS_KEPT = 50;
 export const DEFAULT_STATUS_EVENTS = {
   pause: ['draft', 'paused'],
   cancel: ['rejected', 'cancelled'],
+  done: ['done', 'completed'],
 };
 
 function hash(value) {
@@ -116,7 +117,7 @@ export function taskInputFields({ fields, contextFields = [], cardFields = {}, w
 
 /**
  * @typedef {object} TaskEvent
- * @property {'requirement_change'|'owner_response'|'priority'|'pause'|'resume'|'cancellation'|'reassignment'} kind
+ * @property {'requirement_change'|'owner_response'|'priority'|'pause'|'resume'|'cancellation'|'completion'|'reassignment'} kind
  * @property {string} key stable per logical event
  * @property {number} revision the input revision after the event
  * @property {string} [fingerprint]
@@ -132,7 +133,7 @@ export function taskInputFields({ fields, contextFields = [], cardFields = {}, w
  * @param {import('./tracker-rows.js').TrackerTask} options.task
  * @param {boolean} options.assignedHere
  * @param {InputSnapshot} options.snapshot
- * @param {{pause: string[], cancel: string[]}} options.statusEvents
+ * @param {{pause: string[], cancel: string[], done?: string[]}} options.statusEvents
  * @param {string|null} options.priorityField
  * @param {number} options.coalesceMs
  * @param {number} options.now
@@ -161,20 +162,24 @@ export function detectTaskEvents({ entry, task, assignedHere, snapshot, statusEv
   let inputChanged = snapshot.fingerprint !== entry.fingerprint;
   let status = task.status.toLowerCase();
   let lastStatus = String(entry.lastStatus ?? entry.claimedStatus ?? '').toLowerCase();
-  if (status !== lastStatus) {
+  let selfWritten = !entry.paused && status === String(entry.writtenStatus ?? '').toLowerCase();
+  let doneStatuses = statusEvents.done ?? [];
+  let donePending = Boolean(doneStatuses.includes(status) && !selfWritten
+    && !(entry.handled ?? []).some(item => item.startsWith(`${entry.taskId}:completion:${revision}:`)));
+  if (status !== lastStatus || donePending) {
     next.lastStatus = task.status;
     // Back to the status the queue wrote: no event, except that it ends an owner's pause.
-    let selfWritten = !entry.paused && status === String(entry.writtenStatus ?? '').toLowerCase();
     let statusEvent = null;
     if (selfWritten) statusEvent = null;
     else if (statusEvents.cancel.includes(status)) statusEvent = 'cancellation';
+    else if (doneStatuses.includes(status)) statusEvent = 'completion';
     else if (statusEvents.pause.includes(status)) statusEvent = entry.paused ? null : 'pause';
     else if (entry.paused) statusEvent = 'resume';
     // An owner answering a decision may only change the status, or also edit the input: the edit then
     // carries the response once it has settled.
     else if (waitingForDecision && !inputChanged) statusEvent = 'owner_response';
     if (statusEvent === 'pause') next.paused = true;
-    if (statusEvent === 'resume') next.paused = false;
+    if (statusEvent === 'resume' || statusEvent === 'completion') next.paused = false;
     if (statusEvent) {
       // Counted per task: a second pause (or resume) at the same input revision is a new event, not a repeat.
       next.statusEvents = (entry.statusEvents ?? 0) + 1;

@@ -6469,6 +6469,14 @@ export function createWorkflowBoardService(opts = {}) {
     return !ahead.ok || ahead.count > 0;
   }
 
+  function completedTerminalColumnId(board) {
+    let columns = board.columns ?? [];
+    let completed = columns.find(column =>
+      textOrNull(column?.automation?.action) === 'close'
+      && textOrNull(column?.automation?.closeKind) !== 'rejected');
+    return completed?.id ?? null;
+  }
+
   // The reject terminal: a `close` column flavored `closeKind: 'rejected'` — cancelled, rejected, and
   // reaped runtime-debris cards land here. Resolved by action+flavor so the board stays data-driven;
   // falls back to a close column distinct from the success terminal, then null when the board has none.
@@ -11767,11 +11775,12 @@ export function createWorkflowBoardService(opts = {}) {
   }
 
   /**
-   * A cancelled task: a running run is cancelled and the card retires to the reject terminal with the
-   * resolution `cancelled`. A closed card stays as it is.
+   * A cancelled or externally completed task: any running run is cancelled and the card retires to the
+   * matching terminal column (`rejected` for `cancelled`, `done` for `completed`). A closed card stays as it is.
    * @param {object} args
    * @param {string} args.cardId
    * @param {string} [args.reason]
+   * @param {'cancelled'|'completed'} [args.resolution]
    * @param {object} [context]
    */
   async function retireWorkItem(args = {}, context = {}) {
@@ -11779,10 +11788,12 @@ export function createWorkflowBoardService(opts = {}) {
     let cardId = normalizeCardId(args);
     let retireGate = gate(isDaemonPrincipal(principal) ? 'daemon.bookkeeping' : 'card.control', principal, { cardId });
     if (!retireGate.ok) return retireGate;
-    let reason = textOrNull(args.reason) ?? 'Task cancelled.';
+    let resolution = textOrNull(args.resolution) === 'completed' ? 'completed' : 'cancelled';
+    let reason = textOrNull(args.reason) ?? (resolution === 'completed' ? 'Task completed.' : 'Task cancelled.');
     let card = getCard(cardId);
     let board = ensureBoard(card.boardId);
-    if (classifyWorkflowGraph(board).isTerminal(card.columnId)) {
+    let classifier = classifyWorkflowGraph(board);
+    if (classifier.isTerminal(card.columnId)) {
       return {
         ok: true,
         unchanged: true,
@@ -11793,6 +11804,63 @@ export function createWorkflowBoardService(opts = {}) {
     let control = running ? await controlWorkItem({ cardId, action: 'cancel', reason }, context) : null;
     if (control?.ok === false) return control;
     let current = getCard(cardId);
+    if (resolution === 'completed') {
+      let ts = now();
+      let targetColumnId = completedTerminalColumnId(board)
+        ?? board.columns.find(column => classifier.isTerminal(column.id))?.id
+        ?? current.columnId;
+      let metadata = { ...(current.metadata ?? {}) };
+      delete metadata.dependencyBlock;
+      if (classifier.isTerminal(targetColumnId)) {
+        metadata.resolution = { status: 'completed', reason, at: ts, by: principal.label };
+      }
+      let completed = normalizeWorkflowCardInput({
+        ...current,
+        blockers: [],
+        recoveryFlags: [],
+        lifecycle: 'idle',
+        columnId: targetColumnId,
+        metadata,
+        version: current.version + 1,
+        updatedAt: ts,
+        updatedBy: principal.label,
+      }, {
+        id: current.id,
+        actor: principal.label,
+        now: ts,
+        version: current.version + 1,
+        createdAt: current.createdAt,
+        updatedAt: ts,
+      });
+      let eventId = nextId(makeId, 'complete');
+      let event = normalizeWorkflowTransitionEvent({
+        id: eventId,
+        eventType: 'transition',
+        boardId: board.id,
+        cardId: current.id,
+        fromColumnId: current.columnId,
+        toColumnId: completed.columnId,
+        actor: principal.label,
+        mode: 'auto',
+        reason,
+        status: 'accepted',
+        sideEffects: [{
+          type: 'task_completion',
+          detail: reason,
+          cancelledRun: running,
+        }],
+      }, { id: eventId, now: ts });
+      stateGraph.commit([
+        { op: 'set', path: `workflowCards/${current.id}`, value: completed },
+        { op: 'set', path: `workflowTransitions/${event.id}`, value: event },
+        ...(classifier.isTerminal(completed.columnId) ? queueEntryDropOps(stateGraph, current.id) : []),
+      ], sourceForPrincipal(principal));
+      return {
+        ok: true,
+        card: completed,
+        sideEffects: control?.sideEffects ?? [],
+      };
+    }
     let retired = cancelDependentCard(board, {
       ...current,
       recoveryFlags: normalizeRecoveryFlags(current.recoveryFlags).filter(flag => flag !== 'needs_audit'),
