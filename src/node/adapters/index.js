@@ -351,12 +351,26 @@ function loadResourceGroupPreferences() {
     for (let group of groups) {
       let { name, ...config } = group;
       let provider = config.provider || 'codex';
+      let roles = config.roles && typeof config.roles === 'object'
+        ? Object.fromEntries(Object.entries(config.roles).flatMap(([roleKey, binding]) => {
+          if (!binding || typeof binding !== 'object') return [];
+          return [[roleKey, {
+            provider: binding.provider || provider,
+            model: binding.model || null,
+            reasoningEffort: binding.reasoningEffort ?? null,
+            profiles: Array.isArray(binding.profiles) ? binding.profiles.map(p => ({ ...p })) : [],
+            approval_mode: binding.approval_mode || binding.approvalMode || null,
+          }]];
+        }))
+        : null;
       // Full group entry for frontend
       result.groups.push({
         name,
         provider,
         model: config.model || null,
+        reasoningEffort: config.reasoningEffort ?? null,
         profiles: Array.isArray(config.profiles) ? config.profiles.map(p => ({ ...p })) : [],
+        roles,
         rotation_mode: config.rotation_mode || 'error_fallback',
         approval_mode: config.approval_mode || config.approvalMode || null,
         policy: config.policy || null,

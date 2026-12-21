@@ -5,6 +5,7 @@ export function getAgentChatInputState({
   adapter = 'pool',
   chatParams = {},
   isSubagentChat = false,
+  resourceGroupRole = null,
   adapterMeta = null,
 } = {}) {
   let hasGroup = Boolean(chatParams?.resource_group && chatParams.resource_group !== 'none');
@@ -16,9 +17,17 @@ export function getAgentChatInputState({
   if (hasGroup && adapterMeta?._resourceGroupDefaults?.groups) {
     let group = adapterMeta._resourceGroupDefaults.groups.find(g => g.name === chatParams.resource_group);
     if (group) {
-      let shortModel = group.model ? group.model.split('/').pop() : '';
-      modelInfo = shortModel ? `${group.provider} / ${shortModel}` : group.provider;
-      let groupEffort = group.reasoningEffort ?? group.profiles?.[0]?.reasoningEffort;
+      let roleKey = resourceGroupRole || (isSubagentChat ? 'subagent' : 'orchestrate');
+      let roleBinding = group.roles?.[roleKey] || (roleKey === 'main' ? group.roles?.orchestrate : null) || null;
+      let roleProfile = roleBinding?.profiles?.[0] || null;
+      let provider = roleBinding?.provider || roleProfile?.provider || group.provider;
+      let model = roleBinding?.model || roleProfile?.model || group.model;
+      let shortModel = model ? model.split('/').pop() : '';
+      modelInfo = shortModel ? `${provider} / ${shortModel}` : provider;
+      let groupEffort = roleBinding?.reasoningEffort
+        ?? roleProfile?.reasoningEffort
+        ?? group.reasoningEffort
+        ?? group.profiles?.[0]?.reasoningEffort;
       if (modelInfo && groupEffort) modelInfo += ` (${groupEffort})`;
     }
   } else if (chatParams?.model) {

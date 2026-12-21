@@ -333,6 +333,7 @@ export class AgentChat extends Symbiote {
         || dashState.chats?.some(chat => chat.previousChatIds?.includes(this._loadedChatId)))) {
         this._loadChat(this._loadedChatId, { filterChanged: true });
       }
+      this._updateInputState();
       if (!this._isOrchestratorChat()) return;
       this._syncGoalStatusDom();
       this._renderStageHistory();
@@ -362,7 +363,10 @@ export class AgentChat extends Symbiote {
       this._updateComposerFooter();
       this._updateInputState();
     });
-    this.sub('adapterMeta', () => this._updateComposerFooter());
+    this.sub('adapterMeta', () => {
+      this._updateComposerFooter();
+      this._updateInputState();
+    });
     this.sub('chatParams', () => {
       if (!this._updatingOptions) this._updateComposerFooter({ persistDefaults: true });
       this._syncActionMenuFlags();
@@ -768,10 +772,14 @@ export class AgentChat extends Symbiote {
   }
 
   _updateInputState() {
+    let resourceGroupRole = this.$.isSubagentChat
+      ? 'subagent'
+      : (this._isMainChat() ? 'main' : 'orchestrate');
     let state = getAgentChatInputState({
       adapter: this.$.chatAdapter || 'pool',
       chatParams: this.$.chatParams || {},
       isSubagentChat: this.$.isSubagentChat,
+      resourceGroupRole,
       adapterMeta: this.$.adapterMeta || null,
     });
     this.$.isInputDisabled = state.disabled;
@@ -2614,6 +2622,7 @@ export class AgentChat extends Symbiote {
     this._sessionId = chat.sessionId || null;
     this._activeTaskId = chat.pendingTaskId || '';
     this._setLoadedChatParams(chat);
+    this._updateInputState();
   }
 
   _replaceVisibleMessageWindow(page = {}) {
@@ -3311,6 +3320,7 @@ export class AgentChat extends Symbiote {
       this._sessionId = null;
       this.$.sessionMetaHtml = '';
       this._updateComposerFooter();
+      this._updateInputState();
       this._focusInput();
       return;
     }
