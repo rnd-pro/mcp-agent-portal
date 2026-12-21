@@ -3,6 +3,7 @@ import '../panels/RuntimeControl/desktop-release-locales.js';
 import {
   deferDesktopHandover,
   DevelopmentRequestError,
+  discoverDevelopment,
   fetchDesktopUpdateStatus,
   notifyDesktopUpdateChanged,
   onDesktopUpdateChanged,
@@ -21,26 +22,30 @@ function shortCommit(sha) {
 }
 
 /**
- * Bind the topbar desktop update badge and confirmation popover.
+ * Bind the topbar version menu, manual update check, and confirmation popover.
  * @param {HTMLDetailsElement|null|undefined} panel
  * @returns {() => void}
  */
 export function bindDesktopUpdateControl(panel) {
   if (!panel || !globalThis.location?.protocol?.startsWith('http')) return () => {};
 
+  let iconEl = /** @type {HTMLElement} */ (panel.querySelector('[data-update-icon]'));
   let badgeEl = /** @type {HTMLElement} */ (panel.querySelector('[data-update-badge]'));
   let titleEl = /** @type {HTMLElement} */ (panel.querySelector('[data-update-title]'));
   let metaEl = /** @type {HTMLElement} */ (panel.querySelector('[data-update-meta]'));
+  let checkedEl = /** @type {HTMLElement} */ (panel.querySelector('[data-update-checked]'));
   let warningEl = /** @type {HTMLElement} */ (panel.querySelector('[data-update-warning]'));
   let notesEl = /** @type {HTMLElement} */ (panel.querySelector('[data-update-notes]'));
   let statusEl = /** @type {HTMLElement} */ (panel.querySelector('[data-update-status]'));
   let errorEl = /** @type {HTMLElement} */ (panel.querySelector('[data-update-error]'));
+  let checkBtn = /** @type {HTMLButtonElement} */ (panel.querySelector('[data-action="check"]'));
   let prepareBtn = /** @type {HTMLButtonElement} */ (panel.querySelector('[data-action="prepare"]'));
   let installBtn = /** @type {HTMLButtonElement} */ (panel.querySelector('[data-action="install"]'));
   let deferBtn = /** @type {HTMLButtonElement} */ (panel.querySelector('[data-action="defer"]'));
   let retryBtn = /** @type {HTMLButtonElement} */ (panel.querySelector('[data-action="retry"]'));
   let runtimeLink = /** @type {HTMLAnchorElement} */ (panel.querySelector('[data-action="open-runtime"]'));
 
+  checkBtn.textContent = tPortal('desktopRelease.checkNow');
   prepareBtn.textContent = tPortal('desktopRelease.prepare');
   installBtn.textContent = tPortal('desktopRelease.install');
   deferBtn.textContent = tPortal('desktopRelease.defer');
@@ -70,35 +75,69 @@ export function bindDesktopUpdateControl(panel) {
 
   function render() {
     if (disposed) return;
+    let version = state?.identity?.version ?? '';
     let offer = state?.offer ?? null;
-    let visible = Boolean((offer && offer.digest !== deferredDigest) || preview || pending || started);
+    let highlightOffer = Boolean((offer && offer.digest !== deferredDigest) || preview || pending || started);
+    let visible = Boolean(version || highlightOffer);
     panel.hidden = !visible;
     if (!visible) {
       panel.open = false;
       return;
     }
+
     let active = candidate ?? offer;
-    if (active) {
-      let badgeText = tPortal('desktopRelease.badge', { version: active.version });
-      badgeEl.textContent = badgeText;
-      panel.querySelector('summary')?.setAttribute('aria-label', badgeText);
-      titleEl.textContent = tPortal('desktopRelease.availableTitle', { version: active.version });
-      let current = state?.identity
-        ? tPortal('desktopRelease.currentBuild', {
-          version: state.identity.version || '-',
-          commit: shortCommit(state.identity.commit),
-        })
-        : '';
-      metaEl.textContent = [current, shortCommit(active.commit)].filter(Boolean).join(' · ');
-      notesEl.textContent = active.notes || '';
-      notesEl.hidden = !active.notes;
+    panel.dataset.state = highlightOffer ? 'available' : 'current';
+    iconEl.textContent = highlightOffer ? 'system_update' : 'info';
+
+    let badgeText = highlightOffer && active
+      ? tPortal('desktopRelease.badge', { version: active.version })
+      : tPortal('desktopRelease.versionBadge', { version: version || '-' });
+    badgeEl.textContent = badgeText;
+    panel.querySelector('summary')?.setAttribute('aria-label', badgeText);
+
+    titleEl.textContent = active
+      ? tPortal('desktopRelease.availableTitle', { version: active.version })
+      : tPortal('desktopRelease.versionTitle', { version: version || '-' });
+
+    let metaParts = [];
+    if (state?.identity) {
+      metaParts.push(tPortal('desktopRelease.currentBuild', {
+        version: state.identity.version || '-',
+        commit: shortCommit(state.identity.commit),
+      }));
     }
-    let warning = '';
+    if (active) metaParts.push(shortCommit(active.commit));
+    else if (state) {
+      metaParts.push(tPortal(state.managed ? 'desktopRelease.managedMode' : 'desktopRelease.unmanagedMode'));
+    }
+    metaEl.textContent = metaParts.join(' · ');
+
+    let checkedParts = [];
+    if (state?.checkedAt) {
+      checkedParts.push(tPortal('desktopRelease.lastChecked', {
+        time: new Date(state.checkedAt).toLocaleTimeString(),
+      }));
+    } else {
+      checkedParts.push(tPortal('desktopRelease.neverChecked'));
+    }
+    if (active && state) {
+      checkedParts.push(tPortal(state.managed ? 'desktopRelease.managedMode' : 'desktopRelease.unmanagedMode'));
+    }
+    checkedEl.textContent = checkedParts.join(' · ');
+
+    notesEl.textContent = active?.notes || '';
+    notesEl.hidden = !active?.notes;
+
+    let warnings = [];
     if (state && !state.managed) {
-      warning = tPortal(state.unmanagedReason === 'unsupported_platform'
+      warnings.push(tPortal(state.unmanagedReason === 'unsupported_platform'
         ? 'desktopRelease.unsupportedPlatform'
-        : 'desktopRelease.unmanagedHint');
+        : 'desktopRelease.unmanagedHint'));
     }
+    if (state && !state.trusted) warnings.push(tPortal('desktopRelease.trustMissing'));
+    if (state?.error === 'rate_limited') warnings.push(tPortal('desktopRelease.rateLimited'));
+    else if (state?.error === 'check_failed' && !errorText) warnings.push(tPortal('desktopRelease.checkError'));
+    let warning = warnings.join(' ');
     warningEl.textContent = warning;
     warningEl.hidden = !warning;
 
@@ -108,7 +147,9 @@ export function bindDesktopUpdateControl(panel) {
 
     let idle = !busy && !pending && !started;
     let hasPreview = Boolean(preview);
-    prepareBtn.hidden = hasPreview || pending || started;
+    checkBtn.hidden = hasPreview || pending || started;
+    checkBtn.disabled = !idle;
+    prepareBtn.hidden = !offer || hasPreview || pending || started;
     prepareBtn.disabled = !idle || !state?.managed || !offer;
     installBtn.hidden = !hasPreview || started;
     installBtn.disabled = !idle || !hasPreview;
@@ -172,6 +213,24 @@ export function bindDesktopUpdateControl(panel) {
     }
     confirmStarted(result);
   }
+
+  checkBtn.onclick = () => {
+    perform(async () => {
+      clearPreview();
+      candidate = null;
+      deferredDigest = '';
+      statusText = tPortal('desktopRelease.checking');
+      render();
+      let { candidate: found } = await discoverDevelopment();
+      let next = await fetchDesktopUpdateStatus().catch(() => null);
+      if (next) state = next;
+      else if (state) state = { ...state, offer: found, checkedAt: Date.now(), error: null };
+      statusText = found
+        ? tPortal('desktopRelease.available', found)
+        : tPortal('desktopRelease.upToDate');
+      notifyDesktopUpdateChanged();
+    });
+  };
 
   prepareBtn.onclick = () => {
     let offer = state?.offer;
@@ -281,6 +340,7 @@ export function bindDesktopUpdateControl(panel) {
     offChanged();
     offStatus();
     document.removeEventListener('pointerdown', close);
+    checkBtn.onclick = null;
     prepareBtn.onclick = null;
     installBtn.onclick = null;
     deferBtn.onclick = null;

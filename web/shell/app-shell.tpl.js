@@ -15,18 +15,20 @@ export default /* html */ `
     <button ref="saveRetry" class="ui-save-retry" type="button" hidden></button>
     <details class="desktop-update-control" ref="desktopUpdate" hidden>
       <summary>
-        <span class="material-symbols-outlined" aria-hidden="true">system_update</span>
+        <span class="material-symbols-outlined" data-update-icon aria-hidden="true">info</span>
         <span data-update-badge></span>
       </summary>
       <div class="desktop-update-popover">
         <div class="desktop-update-title" data-update-title></div>
         <div class="desktop-update-meta" data-update-meta></div>
+        <div class="desktop-update-meta" data-update-checked></div>
         <div class="desktop-update-warning" data-update-warning hidden></div>
         <pre class="desktop-update-notes" data-update-notes hidden></pre>
         <div class="desktop-update-status" data-update-status role="status"></div>
         <div class="desktop-update-error" data-update-error role="alert" hidden></div>
         <div class="desktop-update-actions">
-          <button type="button" class="desktop-update-btn primary" data-action="prepare"></button>
+          <button type="button" class="desktop-update-btn" data-action="check"></button>
+          <button type="button" class="desktop-update-btn primary" data-action="prepare" hidden></button>
           <button type="button" class="desktop-update-btn primary" data-action="install" hidden></button>
           <button type="button" class="desktop-update-btn" data-action="defer" hidden></button>
           <button type="button" class="desktop-update-btn" data-action="retry" hidden></button>

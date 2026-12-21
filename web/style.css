@@ -359,15 +359,31 @@ layout-node[node-type="panel"]:hover ::-webkit-scrollbar-thumb:hover {
     display: inline-flex;
     align-items: center;
     gap: var(--sn-step-2);
-    padding: 2px 10px;
+    padding: 2px 8px;
     border-radius: var(--sn-radius-full);
-    border: 1px solid var(--sn-accent-border);
-    background: var(--sn-accent-bg-subtle);
-    color: var(--sn-sys-accent);
+    border: 1px solid var(--sn-sys-outline);
+    background: transparent;
+    color: var(--sn-sys-on-surface-dim);
+    font-family: var(--sn-font-mono);
     font-size: var(--sn-text-xs);
-    font-weight: 600;
+    font-weight: 500;
+    white-space: nowrap;
     cursor: pointer;
     list-style: none;
+
+    &:hover {
+      color: var(--sn-sys-on-surface);
+      background: color-mix(in oklch, var(--sn-sys-accent) var(--sn-sys-state-hover-mix), transparent);
+    }
+  }
+
+  &[data-state='available'] summary {
+    padding: 2px 10px;
+    border-color: var(--sn-accent-border);
+    background: var(--sn-accent-bg-subtle);
+    color: var(--sn-sys-accent);
+    font-family: var(--sn-font);
+    font-weight: 600;
   }
 
   & summary::-webkit-details-marker {
