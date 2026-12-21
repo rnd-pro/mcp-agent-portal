@@ -1,4 +1,5 @@
 import { Symbiote } from '@symbiotejs/symbiote';
+import { bindDesktopUpdateControl } from './desktop-update-control.js';
 import { bindHostControls } from './host-controls.js';
 import { retryUiSaves, watchUiSaves } from '../common/ui-state.js';
 import shellTemplate from './app-shell.tpl.js';
@@ -16,6 +17,7 @@ export class AppShell extends Symbiote {
   renderCallback() {
     applyThemeLabels(this.querySelector('cascade-theme-widget'));
     this.markEnvironment();
+    this._stopDesktopUpdate = bindDesktopUpdateControl(this.ref.desktopUpdate);
     this._stopControls = bindHostControls(this.ref.hostControls);
     this.ref.saveRetry.onclick = retryUiSaves;
     this.ref.saveRetry.textContent = tPortal('hostControl.unsaved');
@@ -27,6 +29,7 @@ export class AppShell extends Symbiote {
 
   /** @returns {void} */
   destroyCallback() {
+    this._stopDesktopUpdate?.();
     this._stopControls?.();
     this._stopSaves?.();
   }

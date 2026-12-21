@@ -70,6 +70,21 @@ function trustedKey(stateDir) {
   return key;
 }
 
+/**
+ * SHA-256 fingerprint of the provisioned Ed25519 desktop trust key, or null when missing/invalid.
+ * @param {string} stateDir
+ * @returns {string|null}
+ */
+export function desktopTrustFingerprint(stateDir) {
+  try {
+    let key = trustedKey(stateDir);
+    let der = key.export({ type: 'spki', format: 'der' });
+    return crypto.createHash('sha256').update(der).digest('hex');
+  } catch {
+    return null;
+  }
+}
+
 /** @param {Buffer} bytes @param {Buffer} signature @param {crypto.KeyObject} key */
 function authenticate(bytes, signature, key) {
   let encoded = signature.toString('ascii').trim();
@@ -266,16 +281,28 @@ export async function stageDesktopCandidate({ source, stateDir }) {
 
 /**
  * @param {string} stateDir
- * @param {Pick<DevelopmentOffer, 'version'|'commit'|'digest'>} [expected] Re-discover before staging the selected build.
- * @returns {Promise<DevelopmentOffer|null>}
+ * @param {{expected?: Pick<DevelopmentOffer, 'version'|'commit'|'digest'>, etag?: string|null, previousOffer?: DevelopmentOffer|null}} [options]
+ * @returns {Promise<{candidate: DevelopmentOffer|DesktopCandidate|null, etag: string|null, notModified: boolean}>}
  */
-export async function discoverDevelopment(stateDir, expected) {
+export async function discoverDevelopmentWithMeta(stateDir, { expected, etag = null, previousOffer = null } = {}) {
   let current = currentBuildIdentity();
   let generation = readGeneration(stateDir);
   let commit = generation?.commit ?? current.commit;
+  let currentVersion = generation?.version ?? current.version;
   if (!commit || !/^[a-f0-9]{40}$/.test(commit)) throw new Error('The installed desktop commit is unknown.');
   let key = trustedKey(stateDir);
-  let { releases, truncated, signal } = await developmentReleases(generation?.version ?? current.version);
+  let { releases, truncated, signal, etag: nextEtag, notModified } = await developmentReleases(
+    currentVersion,
+    expected ? {} : { etag },
+  );
+  if (!expected && notModified) {
+    let validCached = previousOffer
+      && previousOffer.commit !== commit
+      && compareVersions(previousOffer.version, currentVersion) > 0
+      ? previousOffer
+      : null;
+    return { candidate: validCached, etag: nextEtag, notModified: true };
+  }
   for (let { version, payload, manifest: metadata, signature: proof, open } of releases) {
     signal.throwIfAborted();
     if (expected && expected.version !== version) continue;
@@ -310,14 +337,25 @@ export async function discoverDevelopment(stateDir, expected) {
       continue;
     }
     let offer = { version, commit: manifest.commit, digest: manifest.payload.sha256, notes: manifest.notes };
-    if (!expected) return offer;
+    if (!expected) return { candidate: offer, etag: nextEtag, notModified: false };
     if (expected.digest !== offer.digest || expected.commit !== offer.commit) break;
-    return stageAuthenticated(stateDir, open, bytes, signature, manifest);
+    let staged = await stageAuthenticated(stateDir, open, bytes, signature, manifest);
+    return { candidate: staged, etag: nextEtag, notModified: false };
   }
   signal.throwIfAborted();
   if (truncated) throw new Error('Development release search incomplete.');
   if (expected) throw new Error('The Development selection is stale.');
-  return null;
+  return { candidate: null, etag: nextEtag, notModified: false };
+}
+
+/**
+ * @param {string} stateDir
+ * @param {Pick<DevelopmentOffer, 'version'|'commit'|'digest'>} [expected] Re-discover before staging the selected build.
+ * @returns {Promise<DevelopmentOffer|null>}
+ */
+export async function discoverDevelopment(stateDir, expected) {
+  let { candidate } = await discoverDevelopmentWithMeta(stateDir, { expected });
+  return candidate;
 }
 
 /**

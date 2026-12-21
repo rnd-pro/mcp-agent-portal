@@ -2,6 +2,7 @@ import { requestJson } from '../common/http.js';
 
 const CONTINUITY_ENDPOINT = '/api/runtime/continuity';
 const DESKTOP_ENDPOINT = `${CONTINUITY_ENDPOINT}/desktop`;
+const DESKTOP_UPDATE_CHANGED_EVENT = 'portal-desktop-update-changed';
 
 /**
  * @typedef {{digest: string, commit: string, version: string, notes: string}} DesktopCandidate
@@ -9,11 +10,47 @@ const DESKTOP_ENDPOINT = `${CONTINUITY_ENDPOINT}/desktop`;
  *   plan: {generation: number, previousCommit: string|null, snapshotId: string|null}}} DesktopPreview
  * @typedef {{digest: string, commit: string, version: string, previewId: string,
  *   snapshotId: string|null, commandId: string}} DesktopCommand
+ * @typedef {{
+ *   identity: {commit: string|null, version: string, stateSchema: number, generation: number|null},
+ *   handover: {phase: string, outcome: string|null, failure: string|null, intakePausedAt?: number|null,
+ *     updatedAt?: number|null, intakePauseMs?: number|null}|null,
+ *   channel: string,
+ *   managed: boolean,
+ *   unmanagedReason: 'unsupported_platform'|'not_managed_bundle'|null,
+ *   trusted: boolean,
+ *   autoCheckEnabled: boolean,
+ *   checking: boolean,
+ *   checkedAt: number|null,
+ *   offer: DesktopCandidate|null,
+ *   error: 'rate_limited'|'check_failed'|null,
+ *   rateLimitedUntil: number|null,
+ * }} DesktopUpdateStatus
  */
 
 /** @returns {Promise<object>} */
 export function fetchRuntimeContinuity() {
   return requestJson(CONTINUITY_ENDPOINT, { headers: { Accept: 'application/json' } });
+}
+
+/** @returns {Promise<DesktopUpdateStatus>} */
+export function fetchDesktopUpdateStatus() {
+  return requestJson(DESKTOP_ENDPOINT, { headers: { Accept: 'application/json' } });
+}
+
+/** @returns {void} */
+export function notifyDesktopUpdateChanged() {
+  if (typeof window === 'undefined') return;
+  window.dispatchEvent(new CustomEvent(DESKTOP_UPDATE_CHANGED_EVENT));
+}
+
+/**
+ * @param {() => void} listener
+ * @returns {() => void}
+ */
+export function onDesktopUpdateChanged(listener) {
+  if (typeof window === 'undefined') return () => {};
+  window.addEventListener(DESKTOP_UPDATE_CHANGED_EVENT, listener);
+  return () => window.removeEventListener(DESKTOP_UPDATE_CHANGED_EVENT, listener);
 }
 
 /**

@@ -346,6 +346,136 @@ layout-node[node-type="panel"]:hover ::-webkit-scrollbar-thumb:hover {
   padding-bottom: 8px;
 }
 
+.desktop-update-control {
+  position: relative;
+  color: var(--sn-sys-on-surface);
+  font-size: var(--sn-text-sm);
+
+  &[hidden] {
+    display: none;
+  }
+
+  & summary {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--sn-step-2);
+    padding: 2px 10px;
+    border-radius: var(--sn-radius-full);
+    border: 1px solid var(--sn-accent-border);
+    background: var(--sn-accent-bg-subtle);
+    color: var(--sn-sys-accent);
+    font-size: var(--sn-text-xs);
+    font-weight: 600;
+    cursor: pointer;
+    list-style: none;
+  }
+
+  & summary::-webkit-details-marker {
+    display: none;
+  }
+
+  & summary .material-symbols-outlined {
+    font-size: 14px;
+  }
+
+  & .desktop-update-popover {
+    position: absolute;
+    z-index: 1;
+    inset: calc(100% + var(--sn-step-4)) 0 auto auto;
+    display: grid;
+    gap: var(--sn-step-3);
+    width: min(380px, calc(100vw - 40px));
+    max-height: calc(100dvh - 64px);
+    overflow: auto;
+    padding: var(--sn-step-6);
+    border: 1px solid var(--sn-sys-outline);
+    border-radius: var(--sn-radius-md);
+    background: var(--sn-sys-surface);
+    box-shadow: 0 6px 24px color-mix(in srgb, var(--sn-sys-on-surface) 15%, transparent);
+  }
+
+  & .desktop-update-title {
+    font-weight: 600;
+    color: var(--sn-sys-on-surface);
+  }
+
+  & .desktop-update-meta,
+  & .desktop-update-status {
+    font-size: var(--sn-text-xs);
+    color: var(--sn-sys-on-surface-dim);
+  }
+
+  & .desktop-update-status:empty {
+    display: none;
+  }
+
+  & .desktop-update-warning {
+    padding: var(--sn-step-2) var(--sn-step-3);
+    border-radius: var(--sn-radius-sm);
+    font-size: var(--sn-text-xs);
+    color: var(--sn-sys-on-warning-container);
+    background: var(--sn-sys-warning-container);
+  }
+
+  & .desktop-update-notes {
+    margin: 0;
+    padding: var(--sn-step-3);
+    border: 1px solid var(--sn-sys-outline);
+    border-radius: var(--sn-radius-sm);
+    background: var(--sn-sys-surface-raised);
+    color: var(--sn-sys-on-surface-dim);
+    font-family: var(--sn-font-mono);
+    font-size: var(--sn-text-xs);
+    white-space: pre-wrap;
+    word-break: break-word;
+    max-height: 120px;
+    overflow: auto;
+  }
+
+  & .desktop-update-error {
+    font-size: var(--sn-text-xs);
+    color: var(--sn-sys-danger);
+  }
+
+  & .desktop-update-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--sn-step-2);
+  }
+
+  & .desktop-update-btn {
+    padding: var(--sn-step-2) var(--sn-step-4);
+    border-radius: var(--sn-radius-sm);
+    border: 1px solid var(--sn-sys-outline);
+    background: var(--sn-sys-surface-raised);
+    color: var(--sn-sys-on-surface);
+    font: inherit;
+    font-size: var(--sn-text-xs);
+    font-weight: 600;
+    cursor: pointer;
+
+    &.primary {
+      border-color: var(--sn-accent-border);
+      background: var(--sn-accent-bg);
+      color: var(--sn-sys-accent);
+    }
+
+    &:disabled {
+      opacity: 0.5;
+      cursor: default;
+    }
+
+    &[hidden] {
+      display: none;
+    }
+  }
+
+  & a {
+    font-size: var(--sn-text-xs);
+    color: var(--sn-sys-accent);
+  }
+}
+
 .host-controls {
   position: relative;
   color: var(--sn-sys-on-surface);
@@ -397,5 +527,6 @@ layout-node[node-type="panel"]:hover ::-webkit-scrollbar-thumb:hover {
 
 @media (max-width: 680px) {
   .app-topbar .topbar-center { display: none; }
+  .desktop-update-control .desktop-update-popover,
   .host-controls .host-settings { position: fixed; inset: 42px 10px auto auto; }
 }
