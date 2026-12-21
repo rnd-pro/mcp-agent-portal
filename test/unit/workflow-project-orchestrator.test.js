@@ -117,8 +117,9 @@ describe('project orchestrator sessions', () => {
     });
     assert.equal(stageProtocolForRoutes([route('codex')], true), 'tool');
     assert.equal(stageProtocolForRoutes([route('claude')], true), 'tool');
+    assert.equal(stageProtocolForRoutes([route('antigravity')], true), 'tool');
     assert.equal(stageProtocolForRoutes([route('codex')], false), 'directive');
-    assert.equal(stageProtocolForRoutes([route('antigravity')], true), 'directive');
+    assert.equal(stageProtocolForRoutes([route('kimi')], true), 'directive');
     let disabled = { provider: 'codex', executor: { capabilities: [] } };
     assert.equal(stageProtocolForRoutes([disabled], true), 'directive');
     assert.equal(stageProtocolForRoutes([route('codex'), route('kimi')], true), 'directive');

@@ -30,16 +30,25 @@ describe('capability-based executor selection', () => {
   it('skips the default provider that lacks a required capability for the next eligible enabled one', () => {
     let current = policies({
       providers: {
-        enabled: ['antigravity', 'claude'],
-        default: 'antigravity',
+        enabled: ['kimi', 'claude'],
+        default: 'kimi',
+      },
+      modelRouting: {
+        models: {
+          kimi: {
+            routine: 'kimi-code/k3',
+            planning: 'kimi-code/k3',
+            architecture: 'kimi-code/k3',
+          },
+        },
       },
     });
     let execute = resolveRoute({ stage: 'execute' }, current);
-    assert.equal(execute.provider, 'antigravity');
+    assert.equal(execute.provider, 'kimi');
     let orchestrate = resolveRoute({ stage: 'orchestrate' }, current);
     assert.equal(orchestrate.provider, 'claude');
     assert.equal(orchestrate.sources.provider, 'capability');
-    assert.deepEqual(orchestrate.executor.skipped, [{ provider: 'antigravity', missing: ['run-guard'] }]);
+    assert.deepEqual(orchestrate.executor.skipped, [{ provider: 'kimi', missing: ['run-guard'] }]);
   });
 
   it('follows the declared capabilities and stage requirements of the policy', () => {
@@ -67,17 +76,19 @@ describe('capability-based executor selection', () => {
   it('refuses a pinned provider without the capabilities instead of replacing it', () => {
     let current = policies({
       providers: {
-        enabled: ['claude', 'codex'],
+        enabled: ['claude', 'codex', 'antigravity'],
         default: 'claude',
       },
     });
-    let pinned = resolveRoute({ stage: 'orchestrate', provider: 'antigravity' }, {
-      ...current, providerSettings: providerSettingsOf({ enabled: ['claude', 'antigravity'] }),
+    let pinned = resolveRoute({ stage: 'orchestrate', provider: 'kimi' }, {
+      ...current, providerSettings: providerSettingsOf({ enabled: ['claude', 'kimi'] }),
     });
     assert.equal(pinned.refused, true);
     assert.equal(pinned.reason, 'executor_lacks_capability');
     assert.equal(resolveRoute({ stage: 'execute', provider: 'codex' }, current).provider, 'codex');
     assert.equal(resolveRoute({ stage: 'orchestrate', provider: 'codex' }, current).provider, 'codex');
+    assert.equal(resolveRoute({ stage: 'orchestrate', provider: 'antigravity' }, current).provider, 'antigravity');
+    assert.equal(resolveRoute({ stage: 'execute', provider: 'antigravity' }, current).provider, 'antigravity');
   });
 
   it('validates the executor policy and shows the requirement in the editor preview', () => {

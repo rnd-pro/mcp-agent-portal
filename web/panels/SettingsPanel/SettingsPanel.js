@@ -547,6 +547,8 @@ export class SettingsPanel extends Symbiote {
       this._cliModels = modelsInfo.cliModels || [];
       this._codexModels = modelsInfo.codexModels || [];
       this._codexDiscovery = modelsInfo.codexDiscovery || null;
+      this._antigravityModels = modelsInfo.antigravityModels || [];
+      this._antigravityDiscovery = modelsInfo.antigravityDiscovery || null;
       this._defaultModels = modelsInfo.defaultModels || {};
       this._providers = offeredProviders(MODEL_PROVIDERS, modelsInfo.providers);
       this._applyProviderAuth(modelsInfo.providerAuth || { providers: {} }, { render: false, notify: true });
@@ -630,6 +632,8 @@ export class SettingsPanel extends Symbiote {
   _cliModels = [];
   _codexModels = [];
   _codexDiscovery = null;
+  _antigravityModels = [];
+  _antigravityDiscovery = null;
   _defaultModels = {};
   _providerAuth = { providers: {} };
   
@@ -886,6 +890,29 @@ export class SettingsPanel extends Symbiote {
       }
       children.push(suggestions);
     }
+    if (this._activeProvider === 'antigravity') {
+      let agyModels = this._antigravityModels.length > 0
+        ? this._antigravityModels
+        : (this._defaultModels?.antigravity || []);
+      if (agyModels.length > 0) {
+        let suggestions = document.createElement('div');
+        suggestions.className = 'pm-model-suggestions';
+        let label = document.createElement('span');
+        label.textContent = 'Antigravity CLI models';
+        suggestions.append(label);
+        for (let entry of agyModels) {
+          let id = typeof entry === 'string' ? entry : entry?.id;
+          if (!id) continue;
+          let button = document.createElement('sn-button');
+          button.className = 'pm-suggest-model';
+          button.dataset.m = id;
+          button.textContent = typeof entry === 'string' ? entry : (entry.displayName || entry.name || id);
+          button.title = id;
+          suggestions.append(button);
+        }
+        children.push(suggestions);
+      }
+    }
 
     if (models.length === 0) {
       let state = renderEmptyState(tPortal('text.noCustomModels'));
@@ -1130,6 +1157,8 @@ export class SettingsPanel extends Symbiote {
       this._cliModels = r.models || [];
       this._codexModels = r.codexModels || this._codexModels;
       this._codexDiscovery = r.codexDiscovery || this._codexDiscovery;
+      this._antigravityModels = r.antigravityModels || this._antigravityModels;
+      this._antigravityDiscovery = r.antigravityDiscovery || this._antigravityDiscovery;
       this._defaultModels = r.defaultModels || this._defaultModels;
       this._providerAuth = r.providerAuth || this._providerAuth;
       this._renderProviderAuth();
@@ -1144,6 +1173,7 @@ export class SettingsPanel extends Symbiote {
       let found = [
         offered.includes('opencode') ? tPortal('settings.discoveredOpencode', { count: r.count || 0 }) : '',
         offered.includes('codex') ? tPortal('settings.discoveredCodex', { count: r.codexCount || 0 }) : '',
+        offered.includes('antigravity') ? `Antigravity: ${r.antigravityCount || 0}` : '',
       ].filter(Boolean);
       this._setModelStatus(found.length ? tPortal('settings.discovered', { list: found.join(', ') }) : tPortal('settings.discoveryNone'), 'accent');
     } catch (e) {

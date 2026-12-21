@@ -16,12 +16,16 @@ import { copyGroup, BUILTIN_GROUP_IDS } from '../../../../packages/agent-pool-mc
 import { hostGroups, trackerGroup } from '../../resource-policy/execution-groups.js';
 import { getStateGraph } from '../../state-graph.js';
 import {
+  discoverAntigravityModels,
   discoverCodexModels,
   discoverOpenCodeModels,
+  getAntigravityDiscoveryStatus,
+  getCachedAntigravityModels,
   getCachedCodexModels,
   getCLIModels,
   getCodexDiscoveryStatus,
   getDefaultProviderModels,
+  prepareAntigravityMetadata,
   prepareCodexMetadata,
 } from '../../adapters/index.js';
 import { json, parseBody } from './http.js';
@@ -79,6 +83,19 @@ function createClaudeCommandEnv(env = process.env) {
     commandEnv[key] = undefined;
   }
   return commandEnv;
+}
+
+function readCommandText(command, args = [], env = process.env) {
+  try {
+    return execFileSync(command, args, {
+      encoding: 'utf8',
+      env: createCommandEnv(env),
+      stdio: ['ignore', 'pipe', 'pipe'],
+      timeout: 5000,
+    }).trim();
+  } catch (error) {
+    return String(error.stdout || error.stderr || '').trim();
+  }
 }
 
 function readCommandJson(command, args = [], env = process.env) {
@@ -179,8 +196,25 @@ export function getProviderAuthStatus(options = {}) {
   let claudeAuthenticated = Boolean(env.CLAUDE_CODE_OAUTH_TOKEN)
     || claudeLoggedIn === true;
 
+  let textReader = options.commandText || readCommandText;
+  let antigravityVersion = probeCli ? versionReader('agy') : null;
+  let shouldReadAntigravityAuth = Boolean(antigravityVersion) && (!options.commandVersion || options.commandText);
+  let antigravityLoginText = shouldReadAntigravityAuth
+    ? textReader('agy', ['login', '--status'], env)
+    : '';
+  let antigravitySignedIn = shouldReadAntigravityAuth
+    ? /^signed in\b/i.test(antigravityLoginText)
+    : null;
+
   return {
     providers: {
+      antigravity: {
+        installed: probeCli ? Boolean(antigravityVersion) : null,
+        version: antigravityVersion,
+        authenticated: antigravitySignedIn,
+        loggedIn: antigravitySignedIn,
+        authSource: antigravitySignedIn ? 'google-oauth' : null,
+      },
       opencode: {
         installed: probeCli ? Boolean(openCodeVersion) : null,
         version: openCodeVersion,
@@ -325,16 +359,23 @@ export function createSettingsRoutes(ctx = {}) {
     'GET /api/settings/models': async (_req, res) => {
       let providers = readProviderSettings();
       let codexEnabled = isProviderEnabled('codex', providers);
-      await prepareCodexMetadata(providers);
+      let antigravityEnabled = isProviderEnabled('antigravity', providers);
+      await Promise.all([
+        prepareCodexMetadata(providers),
+        prepareAntigravityMetadata(providers),
+      ]);
       let sg = getStateGraph();
       let userModels = sg.getAllProviderModels();
       let cliModels = getCLIModels();
       let codexModels = getCachedCodexModels();
+      let antigravityModels = getCachedAntigravityModels();
       json(res, {
         userModels,
         cliModels,
         codexModels,
         codexDiscovery: codexEnabled ? getCodexDiscoveryStatus() : DISABLED_DISCOVERY,
+        antigravityModels,
+        antigravityDiscovery: antigravityEnabled ? getAntigravityDiscoveryStatus() : DISABLED_DISCOVERY,
         defaultModels: getDefaultProviderModels(),
         policyModels: policyModelIds(readModelRouting()),
         providerAuth: modelAuthStatusReader(),
@@ -441,17 +482,22 @@ export function createSettingsRoutes(ctx = {}) {
     'POST /api/settings/models/refresh': async (_req, res) => {
       let providers = readProviderSettings();
       let codexEnabled = isProviderEnabled('codex', providers);
-      let [openCodeResult, codexResult] = await Promise.allSettled([
+      let antigravityEnabled = isProviderEnabled('antigravity', providers);
+      let [openCodeResult, codexResult, antigravityResult] = await Promise.allSettled([
         isProviderEnabled('opencode', providers) ? discoverOpenCodeModels() : getCLIModels(),
         codexEnabled ? discoverCodexModels({ force: true }) : getCachedCodexModels(),
+        antigravityEnabled ? discoverAntigravityModels({ force: true }) : getCachedAntigravityModels(),
       ]);
       let errors = {};
       let openCodeModels = getCLIModels();
       let codexModels = getCachedCodexModels();
+      let antigravityModels = getCachedAntigravityModels();
       if (openCodeResult.status === 'fulfilled') openCodeModels = openCodeResult.value;
       else errors.opencode = openCodeResult.reason?.message || 'OpenCode discovery failed';
       if (codexResult.status === 'fulfilled') codexModels = codexResult.value;
       else errors.codex = codexResult.reason?.message || 'Codex discovery failed';
+      if (antigravityResult.status === 'fulfilled') antigravityModels = antigravityResult.value;
+      else errors.antigravity = antigravityResult.reason?.message || 'Antigravity discovery failed';
       json(res, {
         ok: Object.keys(errors).length === 0,
         count: openCodeModels.length,
@@ -459,6 +505,9 @@ export function createSettingsRoutes(ctx = {}) {
         codexCount: codexModels.length,
         codexModels,
         codexDiscovery: codexEnabled ? getCodexDiscoveryStatus() : DISABLED_DISCOVERY,
+        antigravityCount: antigravityModels.length,
+        antigravityModels,
+        antigravityDiscovery: antigravityEnabled ? getAntigravityDiscoveryStatus() : DISABLED_DISCOVERY,
         errors,
         defaultModels: getDefaultProviderModels(),
         policyModels: policyModelIds(readModelRouting()),

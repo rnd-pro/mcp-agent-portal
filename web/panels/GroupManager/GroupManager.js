@@ -207,6 +207,7 @@ export class GroupManager extends Symbiote {
         this._policyModelsByProvider = modelsInfo.policyModels || {};
         this._codexModelsMetadata = modelsInfo.codexModels || [];
         this._codexDiscovery = modelsInfo.codexDiscovery || null;
+        this._antigravityModelsMetadata = modelsInfo.antigravityModels || [];
         this.$.groups = cloneLoadedGroups(settingsInfo.groups);
         this.$.agents = Array.isArray(agentsInfo.agents) ? agentsInfo.agents.map(agent => ({ ...agent })) : [];
         this.renderBoard();
@@ -227,6 +228,7 @@ export class GroupManager extends Symbiote {
       policyModels: this._policyModelsByProvider[provider] || [],
       userModels: this._modelsByProvider[provider] || [],
       codexModels: this._codexModelsMetadata || [],
+      antigravityModels: this._antigravityModelsMetadata || [],
     });
   }
 
