@@ -38,6 +38,12 @@ export function fencedSource(source, fence) {
       fence.assertCurrent('write a tracker row');
       return source.updateRow(rowKey, patch, guard);
     },
+    ...(source.appendRow ? {
+      async appendRow(patch, idField) {
+        fence.assertCurrent('add a tracker row');
+        return source.appendRow(patch, idField);
+      },
+    } : {}),
     ...(source.compareAndSet ? {
       async compareAndSet(rowKey, expected, patch) {
         fence.assertCurrent('write a tracker row');
