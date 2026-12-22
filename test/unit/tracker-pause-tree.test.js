@@ -1,10 +1,8 @@
 // A pause of a tracker row holds every card below its card, on every route that creates or starts work.
 import { afterEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
-import path from 'node:path';
 
-import { createTrackerHarness } from './fixtures/tracker-main-board.js';
+import { createTrackerHarness, useMainCoordinator } from './fixtures/tracker-main-board.js';
 import { OWNER_PAUSE_REASON, TRACKER_PAUSE_REASON } from '../../src/node/orchestration/card-pause.js';
 import { agentPrincipal } from '../../src/node/server/principal.js';
 
@@ -51,27 +49,8 @@ function watchSuspensions(harness) {
 function harnessOn(options) {
   let harness = createTrackerHarness(options);
   harnesses.push(harness);
-  let { service, sg, dir } = harness;
-  let cwd = path.join(dir, 'shop');
-  fs.mkdirSync(cwd, { recursive: true });
-  sg.commit([
-    {
-      op: 'set',
-      path: 'projects/shop',
-      value: {
-        name: 'shop',
-        path: cwd,
-      },
-    },
-  ], 'test');
-  service.updateWorkflowColumn({
-    columnId: 'ready',
-    patch: {
-      automation: {
-        coordinator: 'main',
-      },
-    },
-  });
+  let { service } = harness;
+  useMainCoordinator(harness, 'shop');
   return {
     ...harness,
     suspensions: watchSuspensions(harness),

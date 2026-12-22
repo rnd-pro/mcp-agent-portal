@@ -19,14 +19,43 @@ const CARD_FIELDS = {
 };
 
 /**
+ * Route root cards to MAIN and register a project for its children.
+ * @param {ReturnType<typeof createTrackerHarness>} harness
+ * @param {string} projectId
+ */
+export function useMainCoordinator({ service, sg, dir }, projectId) {
+  let cwd = path.join(dir, projectId);
+  fs.mkdirSync(cwd, { recursive: true });
+  sg.commit([
+    {
+      op: 'set',
+      path: `projects/${projectId}`,
+      value: {
+        name: projectId,
+        path: cwd,
+      },
+    },
+  ], 'test');
+  service.updateWorkflowColumn({
+    columnId: 'ready',
+    patch: {
+      automation: {
+        coordinator: 'main',
+      },
+    },
+  });
+}
+
+/**
  * @param {object} options
  * @param {object[]} options.rows
  * @param {string} [options.dir] reuse a state directory (a restart)
  * @param {string[]} [options.contextFields] row fields appended to the card description
+ * @param {string} [options.stageField] the row field that shows the stage
  * @param {string[]} [options.autoStatuses] tracker statuses that run without intake approval
  * @param {object} [options.queueOptions] tracker queue options replacing the defaults here
  */
-export function createTrackerHarness({ rows, dir, contextFields = [], autoStatuses = ['ready'], queueOptions = {} }) {
+export function createTrackerHarness({ rows, dir, contextFields = [], autoStatuses = ['ready'], queueOptions = {}, stageField = '' }) {
   let harness = createBoardHarness(dir ? {
     dir,
     load: true,
@@ -56,6 +85,7 @@ export function createTrackerHarness({ rows, dir, contextFields = [], autoStatus
       statuses: autoStatuses,
     },
     contextFields,
+    stageField,
     cardFields: CARD_FIELDS,
   });
   let alerts = [];
@@ -72,6 +102,7 @@ export function createTrackerHarness({ rows, dir, contextFields = [], autoStatus
     fields: {
       notification: 'notification',
       output: 'output',
+      stage: stageField,
     },
     contextFields,
     cardFields: CARD_FIELDS,
