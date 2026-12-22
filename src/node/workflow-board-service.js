@@ -173,6 +173,7 @@ import { mergeSkillSelections, normalizeSkillSelections, storedSkillSelections }
 import { admissionHold, beginBoardAdmission } from './runtime-continuity/admission-hold.js';
 import { TESTING_MODES, testingDecisionBlock } from './workflow-stage-prompt.js';
 import { queueEntryDropOps } from './workflow-queue-drop.js';
+import { createImprovementProposals } from './improvement-proposals/improvement-proposals.js';
 
 const WORKFLOW_SOURCE = 'workflow-board';
 // Card metadata the worktree lifecycle alone writes (provision/commit/merge/cleanup). createOrUpdateCard
@@ -5373,6 +5374,7 @@ export function createWorkflowBoardService(opts = {}) {
     if (source.reworkCycles !== undefined) face.reworkCycles = source.reworkCycles;
     if (source.realization !== undefined) face.realization = source.realization;
     if (source.tracker !== undefined) face.tracker = source.tracker;
+    if (source.proposals !== undefined) face.proposals = source.proposals;
     if (Array.isArray(source.returns) && source.returns.length) {
       let newest = source.returns
         .slice()
@@ -13273,6 +13275,11 @@ export function createWorkflowBoardService(opts = {}) {
     let running = false;
     let pending = false;
     async function runCycle() {
+      try {
+        await improvementProposals.reconcile();
+      } catch (err) {
+        onError(err, DEFAULT_WORKFLOW_BOARD_ID);
+      }
       let { boards } = listWorkflowBoards({ includeArchived: false });
       for (let board of boards) {
         try {
@@ -13352,6 +13359,22 @@ export function createWorkflowBoardService(opts = {}) {
   let reconcileTick = createReconcileTick({ intervalMs: reconcileTickMs, onError: onReconcileTickError });
 
   let cardDelivery = createCardDelivery(cardDeliveryDeps());
+  let improvementProposals = createImprovementProposals({
+    stateGraph,
+    now,
+    newId: prefix => nextId(makeId, prefix),
+    gate,
+    resolvePrincipal,
+    sourceForPrincipal,
+    ensureBoard,
+    decisionColumnId,
+    columnIdByAction,
+    cardIsTerminal: card => classifyWorkflowGraph(ensureBoard(card.boardId)).isTerminal(card.columnId),
+    cardSucceeded: card => isSuccessfulClose(ensureBoard(card.boardId), card.columnId),
+    descendantCardsOf,
+    createWorkItem,
+    daemonPrincipal,
+  });
   let api = {
     ensureBoard,
     getCard,
@@ -13425,6 +13448,8 @@ export function createWorkflowBoardService(opts = {}) {
     listCardComments,
     replyToCard,
     answerOwner,
+    // The items of the permanent discussion card (src/node/improvement-proposals/).
+    improvementProposals,
     parseRunEscalation,
     importWorkflowWorkItems,
     exportWorkflowWorkItem,

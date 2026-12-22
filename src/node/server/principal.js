@@ -24,6 +24,8 @@ export const CAP = {
   DAEMON: 'board:daemon',
   // Activating a staged Portal release restarts the runtime every agent runs in: a person's decision only.
   RUNTIME_ACTIVATE: 'runtime:activate',
+  // Approving, deferring, rejecting or reopening an improvement proposal: a person's decision only.
+  PROPOSAL_DECIDE: 'proposal:decide',
 };
 
 const HUMAN_CAPABILITIES = [
@@ -36,6 +38,7 @@ const HUMAN_CAPABILITIES = [
   CAP.AUTHOR,
   CAP.AUDIT,
   CAP.RUNTIME_ACTIVATE,
+  CAP.PROPOSAL_DECIDE,
 ];
 
 const AGENT_CAPABILITIES = [
@@ -196,6 +199,8 @@ export const INTENT_CAPABILITY = {
   'board.control': CAP.CONTROL,
   'daemon.bookkeeping': CAP.DAEMON,
   'runtime.activate': CAP.RUNTIME_ACTIVATE,
+  'proposal.record': CAP.WRITE_CARD,
+  'proposal.decide': CAP.PROPOSAL_DECIDE,
 };
 
 // Policy-authorship capabilities: absence yields pendingApproval, not a hard block.

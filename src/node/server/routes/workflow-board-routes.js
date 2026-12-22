@@ -2,6 +2,7 @@ import { getWorkflowBoardService } from '../../workflow-board-service.js';
 import { isLocalRequest } from '../network-auth.js';
 import { derivePrincipal } from '../principal.js';
 import { json, parseBody } from './http.js';
+import { createImprovementProposalRoutes } from './improvement-proposal-routes.js';
 
 function routeError(res, error) {
   json(res, { ok: false, error: error.message }, 400);
@@ -52,6 +53,8 @@ export function createWorkflowBoardRoutes(ctx = {}) {
   };
 
   return {
+    ...createImprovementProposalRoutes({ resolveService, mutationContext }),
+
     // The per-root idea-realization rollup rides this existing projection response: the service stamps
     // metadata.realization onto each root card. No new query param or route.
     'GET /api/workflow-board': async (req, res) => {
