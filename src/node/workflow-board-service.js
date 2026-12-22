@@ -170,7 +170,7 @@ import { projectTabsFor } from './project-tabs.js';
 import { lastConversationMessage } from './chat-events/chat-event.js';
 import { mergeSkillSelections, normalizeSkillSelections, storedSkillSelections } from './team-memory/skill-assignment.js';
 import { admissionHold, beginBoardAdmission } from './runtime-continuity/admission-hold.js';
-import { TESTING_MODES, testingDecisionBlock } from './workflow-stage-prompt.js';
+import { EXECUTOR_SAFETY_BLOCK, TESTING_MODES, testingDecisionBlock } from './workflow-stage-prompt.js';
 import { queueEntryDropOps } from './workflow-queue-drop.js';
 
 const WORKFLOW_SOURCE = 'workflow-board';
@@ -10365,6 +10365,7 @@ export function createWorkflowBoardService(opts = {}) {
           runId: args.runId,
         })
         : '',
+      args.stage === 'execute' ? `\n${EXECUTOR_SAFETY_BLOCK}\n` : '',
       args.stage === 'execute' ? executionPlanBlock(card) : '',
       checklistLoop.promptBlock(ensureBoard(card.boardId), card, isAudit ? 'audit' : args.stage, args.runId),
       args.stage === 'audit' && card.metadata?.auditPlan?.text
@@ -10772,7 +10773,7 @@ export function createWorkflowBoardService(opts = {}) {
       }));
     }
     let prompt = resumed && routedStage !== 'audit'
-      ? `${reworkDeltaBrief(checklistLoop.brief(board, card, run.id, reworkInput))}\n\n${testingDecisionBlock(card.metadata?.testingDecision?.mode)}`
+      ? `${reworkDeltaBrief(checklistLoop.brief(board, card, run.id, reworkInput))}\n\n${EXECUTOR_SAFETY_BLOCK}\n\n${testingDecisionBlock(card.metadata?.testingDecision?.mode)}`
       : fresh.join('\n\n');
     let fallbackPrompt = resumed ? fresh.join('\n\n') : null;
     // The route comes from the resource policy (prepareDelegateTaskCall resolves it from the project,
