@@ -121,6 +121,7 @@ import {
   PLAN_TEXT_LIMIT,
   projectOrchestratorKey,
 } from './project-orchestrators.js';
+import { cardPauses, cardsBelow, ownerPauses, pausesAfterResume, treePause, WORKFLOW_PAUSE_REASON } from './orchestration/card-pause.js';
 import { createOrchestratorLeases } from './orchestration/orchestrator-lease.js';
 import { createOrchestrationState } from './orchestration/orchestration-state.js';
 import { taskHistory } from './orchestration/task-history.js';
@@ -184,7 +185,7 @@ const WORKFLOW_SOURCE = 'workflow-board';
 // caller could write would close a held card. The orchestrator return counters and markers are the anti-loop
 // cap's state: a card update cannot reset them.
 const SERVICE_OWNED_CARD_METADATA = [
-  'worktree', 'worktreeError', 'executedByAgents', 'implementedByAgents', 'handoff',
+  'worktree', 'worktreeError', 'executedByAgents', 'implementedByAgents', 'handoff', 'pauseReasons',
   'independentAudit', 'publication', 'commitApproval', 'commitDecision', 'commitDecisionPending',
   'resultAudit', 'orchestratorReturns', 'ownerEscalation', 'orchestratorBlock',
   'rootConvergenceBreached', 'dependencyDecision', 'humanAnswer', 'plan', 'auditPlan',
@@ -1622,6 +1623,8 @@ export function createWorkflowBoardService(opts = {}) {
         delete merged.metadata[field];
       }
     }
+    // A card edit never lifts the owner's pause: only a resume does.
+    if (current) merged.blockers = uniqueArray([...textArray(merged.blockers), ...ownerPauses(current)]);
     // Only board policy selects the global session. Never trust a caller's metadata.
     delete merged.metadata.mainRequest;
     delete merged.metadata.requestedProject;
@@ -1658,6 +1661,20 @@ export function createWorkflowBoardService(opts = {}) {
     // board's own column set is the authority here: a card may land in any default or
     // define_column-added column the board actually has, and a genuinely-unknown column is rejected.
     assertBoardColumn(board, card.columnId);
+
+    if (card.parentCardId && card.parentCardId !== current?.parentCardId) {
+      let refusal = pausedParentRefusal(card.parentCardId);
+      if (refusal) {
+        return {
+          ok: false,
+          status: 'blocked',
+          failures: [{ gate: 'paused_parent', reason: refusal }],
+          board,
+          card: current ? clone(current) : null,
+          checks: getChecks(id),
+        };
+      }
+    }
 
     // Narrow-only automation (inv 12). A card automation may only narrow (add to) a column's floor
     // gates, never drop one. Checked on the raw input automation (the card normalizer does not carry
@@ -2499,6 +2516,21 @@ export function createWorkflowBoardService(opts = {}) {
     return workCards().filter(card => card.id !== id
       && (textOrNull(card.parentCardId ?? card.parent_card_id) === id
         || textOrNull(card.metadata?.rootCardId) === id));
+  }
+
+  // Every card below a card, at any depth; `open` leaves the closed ones out.
+  function allCardsBelow(rootId, { open = false } = {}) {
+    return cardsBelow(rootId, workCards()).filter(card => !open
+      || !classifyWorkflowGraph(ensureBoard(card.boardId)).isTerminal(card.columnId));
+  }
+
+  function pauseOver(card) {
+    return treePause(card, id => stateGraph.get(`workflowCards/${id}`));
+  }
+
+  function pausedParentRefusal(parentId) {
+    let pause = pauseOver(stateGraph.get(`workflowCards/${parentId}`));
+    return pause ? `Card ${pause.cardId} is paused (${pause.reason}) No child card is added below it until it resumes.` : null;
   }
 
   function decompositionCloseColumnIdForParent(board, card) {
@@ -4412,7 +4444,7 @@ export function createWorkflowBoardService(opts = {}) {
   function heldByPause(cardId) {
     let card = stateGraph.get(`workflowCards/${cardId}`);
     if (!card) return false;
-    return normalizeRecoveryFlags(card.recoveryFlags).includes('blocked') || hasPausedRun(cardId);
+    return normalizeRecoveryFlags(card.recoveryFlags).includes('blocked') || hasPausedRun(cardId) || Boolean(pauseOver(card));
   }
 
   function hasPausedRun(cardId) {
@@ -9289,6 +9321,8 @@ export function createWorkflowBoardService(opts = {}) {
     );
     if (!decomposeGate.ok) return decomposeGate;
     let parent = getCard(cardId);
+    let pausedParent = pausedParentRefusal(cardId);
+    if (pausedParent) throw new Error(pausedParent);
     let expectedVersion = args.expectedVersion ?? args.expected_version;
     if (expectedVersion !== undefined && expectedVersion !== null) {
       let version = Number(expectedVersion);
@@ -9765,7 +9799,9 @@ export function createWorkflowBoardService(opts = {}) {
           boardId: board.id,
           cardId: card.id,
           action: cardAction,
-          reason: textOrNull(args.reason) ?? `${formatControlAction(action)} from workflow board automation.`,
+          // One text for every board pause, so the board's resume lifts it and no other pause.
+          reason: action === 'pause' ? WORKFLOW_PAUSE_REASON
+            : textOrNull(args.reason) ?? `${formatControlAction(action)} from workflow board automation.`,
         }, childContext);
         affectedCards.push(card.id);
         sideEffects.push({
@@ -9781,7 +9817,7 @@ export function createWorkflowBoardService(opts = {}) {
         let result = resumeWorkItem({
           boardId: board.id,
           cardId: card.id,
-          reason: textOrNull(args.reason) ?? 'Resume from workflow board automation.',
+          reason: WORKFLOW_PAUSE_REASON,
         }, childContext);
         affectedCards.push(card.id);
         sideEffects.push({
@@ -11367,6 +11403,8 @@ export function createWorkflowBoardService(opts = {}) {
     if (admissionHold()) {
       throw transientAdmissionError(`Workflow board ${board.id} is not accepting orchestration during a runtime drain.`);
     }
+    let pause = pauseOver(stateGraph.get(`workflowCards/${card.id}`));
+    if (pause) throw transientAdmissionError(`Workflow card ${card.id} starts no work: card ${pause.cardId} is paused (${pause.reason})`);
     // Another caller may have created the run while the runtime task check was pending.
     existingRun = activeRunForCard(card.id);
     if (existingRun && !args.force) {
@@ -11471,6 +11509,15 @@ export function createWorkflowBoardService(opts = {}) {
       sessionContinuity: delegated.sessionContinuity ?? run.sessionContinuity,
       guidanceFingerprints: delegated.guidanceFingerprints ?? storedRun?.guidanceFingerprints ?? null,
     }, { id: run.id, now: ts, updatedAt: now() });
+    // A pause that landed while the delegation was in flight found no task to suspend.
+    let latePauseTaskIds = delegated.ok && nextRun.status === 'paused' ? delegated.taskIds : [];
+    if (latePauseTaskIds.length) {
+      nextRun.suspension = {
+        reason: cardPauses(card)[0] ?? null,
+        requestedAt: now(),
+        taskIds: latePauseTaskIds,
+      };
+    }
     let nextColumnId = card.columnId;
     // Execution attribution (inv 47): the principal that drove this run is recorded durably on
     // card.metadata.executedBy (dedup). A floor-check write later checks this list — an executor
@@ -11590,6 +11637,7 @@ export function createWorkflowBoardService(opts = {}) {
       ops.push({ op: 'set', path: `workflowTransitions/${event.id}`, value: event });
     }
     stateGraph.commit(ops, sourceForPrincipal(principal));
+    await suspendTasks(context.proxyManager ?? proxyManager, latePauseTaskIds, nextRun.suspension?.reason);
     // S5 wiring: a persisted JOIN subscription materializes a synthetic join card that depends on the
     // members; when the join policy is satisfied its release wakes THIS owner through the return-loop
     // (see releaseDependencies). Idempotent per WAVE — a same-wave re-orchestrate reuses that wave's
@@ -11656,7 +11704,13 @@ export function createWorkflowBoardService(opts = {}) {
     // suspension withdrawn; a task that finished meanwhile settles as usual. Only a named task that no
     // paused run holds is tracked as a recovering run; a run without a task would hold the card with
     // nothing left to report.
-    let pausedRuns = getRunsForCard(card.id).filter(item => item.status === 'paused');
+    let liftedReason = textOrNull(args.reason) ?? WORKFLOW_PAUSE_REASON;
+    let keptPauses = pausesAfterResume(card, liftedReason);
+    let lifted = new Set([liftedReason, ...cardPauses(card).filter(reason => !keptPauses.includes(reason))]);
+    let blockers = card.blockers.filter(blocker => !lifted.has(blocker));
+    // Another pause on this card or above it keeps its runs paused until that one is lifted too.
+    let stillPaused = pauseOver({ ...card, blockers });
+    let pausedRuns = stillPaused ? [] : getRunsForCard(card.id).filter(item => item.status === 'paused');
     let resumedRunOps = pausedRuns.map(item => ({
       op: 'set',
       path: `workflowRuns/${item.id}`,
@@ -11677,17 +11731,14 @@ export function createWorkflowBoardService(opts = {}) {
         taskIds: [taskId],
       }, { id: runId, now: ts, updatedAt: ts });
     }
-    let pauseBlockers = new Set([
-      'Paused by workflow control.',
-      textOrNull(args.reason) ?? '',
-    ].filter(Boolean));
     let nextCard = normalizeWorkflowCardInput({
       ...card,
-      blockers: card.blockers.filter(blocker => !pauseBlockers.has(blocker)),
-      recoveryFlags: [...new Set([
+      blockers,
+      recoveryFlags: stillPaused ? card.recoveryFlags : [...new Set([
         ...normalizeRecoveryFlags(card.recoveryFlags).filter(flag => flag !== 'blocked' && flag !== 'needs_resume' && flag !== 'recovering'),
         ...(run ? ['recovering'] : []),
       ])],
+      metadata: { ...asObject(card.metadata), pauseReasons: keptPauses },
       version: card.version + 1,
       updatedAt: ts,
       updatedBy: actor,
@@ -11713,6 +11764,12 @@ export function createWorkflowBoardService(opts = {}) {
       }, 60_000).catch(() => {});
     }
     if (pausedRuns.length || nextCard.blockers.length < card.blockers.length) requestCardTick(nextCard);
+    // A card below may have been resumed first: its runs waited for this pause.
+    if (!stillPaused) {
+      for (let below of allCardsBelow(card.id, { open: true })) {
+        if (hasPausedRun(below.id) && !pauseOver(below)) resumeWorkItem({ cardId: below.id, reason: liftedReason }, context);
+      }
+    }
     return { ok: true, card: nextCard, run, resumedRunIds: pausedRuns.map(item => item.id) };
   }
 
@@ -12014,6 +12071,26 @@ export function createWorkflowBoardService(opts = {}) {
     };
   }
 
+  // Ask Agent Pool to suspend live tasks at their next safe checkpoint: the running tool call finishes, the next
+  // one does not start.
+  async function suspendTasks(pm, taskIds, reason) {
+    let effects = [];
+    if (!pm?.requestFromChild) return effects;
+    for (let taskId of taskIds) {
+      try {
+        let answer = await pm.requestFromChild('agent-pool', 'tools/call', {
+          name: 'suspend_task',
+          arguments: { task_id: taskId, reason: textOrNull(reason) ?? 'the owner paused this card' },
+        }, 60_000);
+        let parsed = parseToolJsonResult(answer);
+        effects.push({ type: 'suspend_task', status: parsed?.requested ? 'requested' : 'not_running', taskId });
+      } catch (error) {
+        effects.push({ type: 'suspend_task', status: 'failed', taskId, error: error.message });
+      }
+    }
+    return effects;
+  }
+
   async function controlWorkItem(args = {}, context = {}) {
     let principal = resolvePrincipal(context);
     let cardId = normalizeCardId(args);
@@ -12036,24 +12113,10 @@ export function createWorkflowBoardService(opts = {}) {
     ]);
     let sideEffects = [];
     let pm = context.proxyManager ?? proxyManager;
-    // A pause stops new work at once and asks each live task to suspend at its next safe checkpoint
-    // (Agent Pool `suspend_task`): the running tool call finishes, the next one does not start.
+    // A pause stops new work at once and asks each live task to suspend.
     let liveRuns = getRunsForCard(card.id).filter(run => RUNNING_RUN_STATUSES.has(run.status));
     let suspendTaskIds = action === 'pause' ? uniqueArray(liveRuns.flatMap(run => run.taskIds)) : [];
-    if (pm?.requestFromChild) {
-      for (let taskId of suspendTaskIds) {
-        try {
-          let answer = await pm.requestFromChild('agent-pool', 'tools/call', {
-            name: 'suspend_task',
-            arguments: { task_id: taskId, reason: textOrNull(args.reason) ?? 'the owner paused this card' },
-          }, 60_000);
-          let parsed = parseToolJsonResult(answer);
-          sideEffects.push({ type: 'suspend_task', status: parsed?.requested ? 'requested' : 'not_running', taskId });
-        } catch (error) {
-          sideEffects.push({ type: 'suspend_task', status: 'failed', taskId, error: error.message });
-        }
-      }
-    }
+    sideEffects.push(...await suspendTasks(pm, suspendTaskIds, args.reason));
     if (pm?.requestFromChild && (action === 'stop' || action === 'cancel')) {
       let toolName = action === 'stop' ? 'finish_task' : 'cancel_task';
       for (let taskId of taskIds) {
@@ -12117,10 +12180,14 @@ export function createWorkflowBoardService(opts = {}) {
     if (action === 'pause') flags.add('blocked');
     if (action === 'stop' || action === 'cancel') flags.add('needs_audit');
     let blockers = new Set(card.blockers);
-    if (action === 'pause') blockers.add(textOrNull(args.reason) ?? 'Paused by workflow control.');
+    let pauseReason = textOrNull(args.reason) ?? WORKFLOW_PAUSE_REASON;
+    if (action === 'pause') blockers.add(pauseReason);
     let nextCard = normalizeWorkflowCardInput({
       ...card,
       blockers: [...blockers],
+      ...(action === 'pause' ? {
+        metadata: { ...asObject(card.metadata), pauseReasons: uniqueArray([...cardPauses(card), pauseReason]) },
+      } : {}),
       recoveryFlags: [...flags],
       version: card.version + 1,
       updatedAt: ts,
@@ -13329,6 +13396,7 @@ export function createWorkflowBoardService(opts = {}) {
     ensureBoard,
     getCard,
     descendantCardsOf,
+    cardsBelow: allCardsBelow,
     createOrUpdateCard,
     getBoardProjection,
     getWorkspaceBoard,

@@ -4,12 +4,12 @@
 // each logical tracker event onto the board: a new revision replans only the affected card and fences its
 // stale result, pause/resume/cancel control the card, a reassignment pauses it until a fresh claim.
 // Every record goes to the journal with a deterministic id, so a retried event is applied once.
+import { pauseTree, REASSIGNED_PAUSE_REASON, resumeTree, TRACKER_PAUSE_REASON } from './card-pause.js';
 import { journalEventId } from './orchestration-journal.js';
 import { projectTabsFor } from '../project-tabs.js';
 import { boardProgress } from '../tracker-queue/board-progress.js';
 import { RUNNING_RUN_STATUSES } from '../workflow-run-liveness.js';
 
-const TRACKER_PAUSE_REASON = 'Paused in the tracker.';
 const DOCS_LINK = /\/document\/d\/([A-Za-z0-9_-]{10,})/;
 const DOCUMENT_ID = /^[A-Za-z0-9_-]{20,}$/;
 
@@ -25,7 +25,6 @@ export function documentIdOf(value) {
   if (linked) return linked[1];
   return DOCUMENT_ID.test(text) ? text : null;
 }
-const REASSIGNED_PAUSE_REASON = 'Reassigned in the tracker; it continues only after a fresh claim.';
 
 /**
  * @typedef {object} CardContent card fields a tracker row states
@@ -426,13 +425,13 @@ export function createMainIntake({
       };
     },
     async pause(card) {
-      await service.controlWorkItem({ cardId: card.id, action: 'pause', reason: TRACKER_PAUSE_REASON }, context);
+      await pauseTree(service, card.id, TRACKER_PAUSE_REASON, context);
       return {
         note: `Paused by ${owner ?? 'MAIN'}; a running stage finishes, nothing new starts.`,
       };
     },
     async resume(card, task, event) {
-      let resumed = service.resumeWorkItem({ cardId: card.id, reason: TRACKER_PAUSE_REASON }, context).card ?? card;
+      let resumed = resumeTree(service, card.id, TRACKER_PAUSE_REASON, context);
       let answered = Boolean(event.answersDecision) && needsAnswer(resumed);
       if (answered) relayAnswer(resumed, statusAnswer(task, event.revision, event.status), `tracker:${event.key}`);
       return {
@@ -456,7 +455,7 @@ export function createMainIntake({
       };
     },
     async reassignment(card, task, event) {
-      await service.controlWorkItem({ cardId: card.id, action: 'pause', reason: REASSIGNED_PAUSE_REASON }, context);
+      await pauseTree(service, card.id, REASSIGNED_PAUSE_REASON, context);
       return {
         note: `Released by ${owner ?? 'MAIN'}: reassigned to ${event.assignee || 'someone else'}.`,
       };
@@ -531,7 +530,7 @@ export function createMainIntake({
    */
   async function continueTask(card, task) {
     for (let reason of [REASSIGNED_PAUSE_REASON, TRACKER_PAUSE_REASON]) {
-      if (card.blockers?.includes(reason)) card = service.resumeWorkItem({ cardId: card.id, reason }, context).card;
+      card = resumeTree(service, card.id, reason, context);
     }
     card = syncResultDocument(card, task);
     let replyId = `tracker:${task.taskId}:claim:${task.claim?.token ?? task.revision}`;

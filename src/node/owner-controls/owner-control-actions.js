@@ -4,6 +4,7 @@
 import { auditOpen, independentAuditOf } from './independent-audit.js';
 import { createAuditRunner } from './audit-runner.js';
 import { createHandoff, currentWorker } from './handoff.js';
+import { OWNER_PAUSE_REASON } from '../orchestration/card-pause.js';
 import { amendmentFor } from '../tracker-queue/amendments.js';
 import { createRuntimeActivationAction } from './runtime-activation-action.js';
 
@@ -17,8 +18,6 @@ export const OWNER_ACTIONS = Object.freeze([
   'handoff',
   'request_audit',
 ]);
-
-export const OWNER_PAUSE_REASON = 'Paused by the owner.';
 
 const PRIORITIES = [
   'low',
