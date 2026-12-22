@@ -25,13 +25,13 @@ export class WorkflowStep extends Symbiote {
 // The step header is a disclosure button: keyboard reachable, announced with its expanded state.
 WorkflowStep.template = html`
 <div class="step-card">
-  <button type="button" class="step-header" ref="header" ${{ onclick: '^onStepToggle' }}>
+  <sn-button process-inner-html="false" class="step-header" ref="header" ${{ onclick: '^onStepToggle' }}>
     <span class="step-title">
       <span class="material-symbols-outlined" aria-hidden="true">psychology</span>
       <span ${{ textContent: 'name', title: 'name' }}></span>
     </span>
     <span class="node-id" ${{ textContent: 'id' }}></span>
-  </button>
+  </sn-button>
   <div class="step-content">
     <div class="step-description" ${{ textContent: 'description' }}></div>
     <div class="step-tools" ${{ textContent: 'toolsText', hidden: '!toolsText' }}></div>

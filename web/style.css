@@ -481,32 +481,7 @@ layout-node[node-type="panel"]:hover ::-webkit-scrollbar-thumb:hover {
     gap: var(--sn-step-2);
   }
 
-  & .desktop-update-btn {
-    padding: var(--sn-step-2) var(--sn-step-4);
-    border-radius: var(--sn-radius-sm);
-    border: 1px solid var(--sn-sys-outline);
-    background: var(--sn-sys-surface-raised);
-    color: var(--sn-sys-on-surface);
-    font: inherit;
-    font-size: var(--sn-text-xs);
-    font-weight: 600;
-    cursor: pointer;
-
-    &.primary {
-      border-color: var(--sn-accent-border);
-      background: var(--sn-accent-bg);
-      color: var(--sn-sys-accent);
-    }
-
-    &:disabled {
-      opacity: 0.5;
-      cursor: default;
-    }
-
-    &[hidden] {
-      display: none;
-    }
-  }
+  & .desktop-update-btn[hidden] { display: none; }
 
   & a {
     font-size: var(--sn-text-xs);

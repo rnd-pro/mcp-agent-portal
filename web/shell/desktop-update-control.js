@@ -38,17 +38,17 @@ export function bindDesktopUpdateControl(panel) {
   let notesEl = /** @type {HTMLElement} */ (panel.querySelector('[data-update-notes]'));
   let statusEl = /** @type {HTMLElement} */ (panel.querySelector('[data-update-status]'));
   let errorEl = /** @type {HTMLElement} */ (panel.querySelector('[data-update-error]'));
-  let checkBtn = /** @type {HTMLButtonElement} */ (panel.querySelector('[data-action="check"]'));
-  let prepareBtn = /** @type {HTMLButtonElement} */ (panel.querySelector('[data-action="prepare"]'));
-  let installBtn = /** @type {HTMLButtonElement} */ (panel.querySelector('[data-action="install"]'));
-  let deferBtn = /** @type {HTMLButtonElement} */ (panel.querySelector('[data-action="defer"]'));
-  let retryBtn = /** @type {HTMLButtonElement} */ (panel.querySelector('[data-action="retry"]'));
+  let checkBtn = /** @type {HTMLElement & { disabled: boolean }} */ (panel.querySelector('[data-action="check"]'));
+  let prepareBtn = /** @type {HTMLElement & { disabled: boolean }} */ (panel.querySelector('[data-action="prepare"]'));
+  let installBtn = /** @type {HTMLElement & { disabled: boolean }} */ (panel.querySelector('[data-action="install"]'));
+  let deferBtn = /** @type {HTMLElement & { disabled: boolean }} */ (panel.querySelector('[data-action="defer"]'));
+  let retryBtn = /** @type {HTMLElement & { disabled: boolean }} */ (panel.querySelector('[data-action="retry"]'));
   let runtimeLink = /** @type {HTMLAnchorElement} */ (panel.querySelector('[data-action="open-runtime"]'));
 
-  checkBtn.textContent = tPortal('desktopRelease.checkNow');
-  prepareBtn.textContent = tPortal('desktopRelease.prepare');
-  installBtn.textContent = tPortal('desktopRelease.install');
-  deferBtn.textContent = tPortal('desktopRelease.defer');
+  checkBtn.querySelector('[data-label]').textContent = tPortal('desktopRelease.checkNow');
+  prepareBtn.querySelector('[data-label]').textContent = tPortal('desktopRelease.prepare');
+  installBtn.querySelector('[data-label]').textContent = tPortal('desktopRelease.install');
+  deferBtn.querySelector('[data-label]').textContent = tPortal('desktopRelease.defer');
   runtimeLink.textContent = tPortal('desktopRelease.openRuntime');
 
   /** @type {import('../services/runtime-continuity.js').DesktopUpdateStatus|null} */
@@ -157,7 +157,7 @@ export function bindDesktopUpdateControl(panel) {
     deferBtn.disabled = !idle || !hasPreview;
     retryBtn.hidden = !retryAction || busy;
     retryBtn.disabled = busy;
-    retryBtn.textContent = tPortal(pending ? 'desktopRelease.check' : 'desktopRelease.retry');
+    retryBtn.querySelector('[data-label]').textContent = tPortal(pending ? 'desktopRelease.check' : 'desktopRelease.retry');
   }
 
   /**

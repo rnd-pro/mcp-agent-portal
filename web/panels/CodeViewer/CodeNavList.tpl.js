@@ -21,14 +21,14 @@ export default html`
     textContent: 'group',
     '@hidden': '!group',
   }}></p>
-      <button type="button" class="nav-item" role="listitem" ${{
+      <sn-button process-inner-html="false" class="nav-item" role="listitem" ${{
     onclick: '^onItemClick',
     '@data-index': 'index',
     '@hidden': '!label',
   }}>
         <span class="nav-label" ${{textContent: 'label'}}></span>
         <span class="nav-detail" ${{textContent: 'detail'}}></span>
-      </button>
+      </sn-button>
     </template>
   </div>
 `;

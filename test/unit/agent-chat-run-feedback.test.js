@@ -96,7 +96,7 @@ window.SpeechRecognition = class {
   stop() {}
 };
 
-const { AgentChat } = await import('../../web/panels/AgentChat/AgentChat.js');
+await import('../../web/panels/AgentChat/AgentChat.js');
 const { ChatWsClient } = await import('../../web/services/chat-ws-client.js');
 const { createDelegationPoller } = await import('../../web/panels/AgentChat/delegation-poller.js');
 const { tPortal } = await import('../../web/common/localization.js');

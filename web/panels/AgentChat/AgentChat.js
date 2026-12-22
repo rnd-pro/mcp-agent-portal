@@ -12,7 +12,6 @@ import {
   matchVoiceCommandInText,
   wakeCommandCandidates,
 } from 'symbiote-ui/chat/voice-input-defaults.js';
-import { escapeHtml } from 'symbiote-ui/display/markdown-formatter';
 import { extractChatTitleFromAgentText } from 'symbiote-ui/chat/chat-title.js';
 import {
   getRoute,
@@ -860,13 +859,13 @@ export class AgentChat extends Symbiote {
     this.openComposerActionMenu(anchorRect);
   }
 
-  openComposerActionMenu(anchorRect = null) {
+  openComposerActionMenu(_anchorRect = null) {
     this.$.isComposerActionMenuOpen = true;
     if (this.ref.composerActionMenu) {
       this.ref.composerActionMenu.hidden = false;
     }
-    this._positionComposerActionMenu(anchorRect);
-    requestAnimationFrame(() => this._positionComposerActionMenu(anchorRect));
+    this._positionComposerActionMenu();
+    requestAnimationFrame(() => this._positionComposerActionMenu());
     this._queueOverlayStackSync();
     this._syncActionMenuFlags();
   }
@@ -924,7 +923,7 @@ export class AgentChat extends Symbiote {
     }
   }
 
-  _positionComposerActionMenu(anchorRect = null) {
+  _positionComposerActionMenu() {
     let menu = this.ref.composerActionMenu;
     if (!menu) return;
     menu.dataset.placement = 'above';
@@ -1334,7 +1333,9 @@ export class AgentChat extends Symbiote {
         responseEnabled: this._voiceResponseEnabled,
         languageMode: this._voiceLanguageMode,
       });
-    } catch (_) {}
+    } catch {
+      // Continue with server persistence when local storage is unavailable.
+    }
     try {
       let settings = await fetch('/api/settings').then((res) => res.json());
       let voiceInput = {

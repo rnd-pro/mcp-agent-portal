@@ -41,11 +41,11 @@ export default html`
         <div class="desktop-update-status" data-update-status role="status"></div>
         <div class="desktop-update-error" data-update-error role="alert" hidden></div>
         <div class="desktop-update-actions">
-          <button type="button" class="desktop-update-btn" data-action="check"></button>
-          <button type="button" class="desktop-update-btn primary" data-action="prepare" hidden></button>
-          <button type="button" class="desktop-update-btn primary" data-action="install" hidden></button>
-          <button type="button" class="desktop-update-btn" data-action="defer" hidden></button>
-          <button type="button" class="desktop-update-btn" data-action="retry" hidden></button>
+          <sn-button size="sm" class="desktop-update-btn" data-action="check"><span data-label></span></sn-button>
+          <sn-button size="sm" class="desktop-update-btn" variant="primary" data-action="prepare" hidden><span data-label></span></sn-button>
+          <sn-button size="sm" class="desktop-update-btn" variant="primary" data-action="install" hidden><span data-label></span></sn-button>
+          <sn-button size="sm" class="desktop-update-btn" data-action="defer" hidden><span data-label></span></sn-button>
+          <sn-button size="sm" class="desktop-update-btn" data-action="retry" hidden><span data-label></span></sn-button>
         </div>
         <a href="#runtime" data-action="open-runtime"></a>
       </div>

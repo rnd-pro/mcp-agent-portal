@@ -13,20 +13,20 @@ export default html`
   </div>
   <div class="composer-action-menu" ref="composerActionMenu" hidden>
     <div class="composer-action-menu-surface">
-      <button type="button" class="composer-action-item" data-action="planning" aria-pressed="false" ${{ onclick: 'onComposerActionClick' }}>
+      <sn-button process-inner-html="false" class="composer-action-item" data-action="planning" aria-pressed="false" ${{ onclick: 'onComposerActionClick' }}>
         <span class="material-symbols-outlined">checklist</span>
         <span class="composer-action-label">{{actionMenuPlanningTitle}}</span>
         <span class="composer-action-switch" data-active="false">
           <span></span>
         </span>
-      </button>
-      <button type="button" class="composer-action-item" data-action="goal" aria-pressed="false" ${{ onclick: 'onComposerActionClick' }}>
+      </sn-button>
+      <sn-button process-inner-html="false" class="composer-action-item" data-action="goal" aria-pressed="false" ${{ onclick: 'onComposerActionClick' }}>
         <span class="material-symbols-outlined">track_changes</span>
         <span class="composer-action-label">{{actionMenuGoalTitle}}</span>
         <span class="composer-action-switch" data-active="false">
           <span></span>
         </span>
-      </button>
+      </sn-button>
     </div>
   </div>
   <div class="goal-status" ref="goalStatus" hidden>
