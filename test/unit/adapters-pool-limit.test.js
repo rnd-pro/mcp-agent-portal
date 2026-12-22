@@ -15,7 +15,7 @@ process.env.AGENT_POOL_MODEL_ROUTING = JSON.stringify({
 });
 
 describe('adapters-pool limit validation', () => {
-  it('pool capacity limit logic test', async () => {
+  it('has no fixed count per type and evicts stuck adapters', async () => {
      let { AdapterPool } = await import('../../src/node/adapters/pool.js');
      
      // Mock out the config and resolveAdapter at a high level
@@ -29,7 +29,8 @@ describe('adapters-pool limit validation', () => {
      ]);
      
      let res = pool.acquire('antigravity');
-     assert.equal(res, null, 'Should return null when 3 instances are busy');
+     assert.ok(res, 'three busy adapters do not limit a fourth; host admission does');
+     assert.equal(pool.instances.get('antigravity').length, 4);
      
      // Eviction logic test
      pool.instances.set('antigravity', [
@@ -37,9 +38,6 @@ describe('adapters-pool limit validation', () => {
        { busy: true, busySince: Date.now() }
      ]);
      
-     // Still need a factory to succeed if it's < 3, so we temporarily override this.config so factory lookup fails safely
-     // Actually if it passes the eviction, it will try to create a new one. Since we don't have a real factory loaded easily, 
-     // we just expect it to not throw an unexpected error.
      let err = null;
      try {
        pool.acquire('antigravity');
@@ -52,7 +50,7 @@ describe('adapters-pool limit validation', () => {
 });
 
 describe('adapters-pool capacity waiting', () => {
-  it('waits for a free adapter and host capacity, waking on release, instead of refusing', async () => {
+  it('waits for host capacity, waking on release, instead of refusing', async () => {
     let { AdapterPool } = await import('../../src/node/adapters/pool.js');
     let pool = new AdapterPool({ antigravity: { enabled: true } });
     let free = {
@@ -63,7 +61,8 @@ describe('adapters-pool capacity waiting', () => {
       busy: true,
       busySince: Date.now(),
     }));
-    pool.instances.set('antigravity', busy);
+    pool.instances.set('antigravity', [...busy, free]);
+    let asked = [];
     let host = {
       admitted: false,
       reason: 'host_cpu',
@@ -71,21 +70,20 @@ describe('adapters-pool capacity waiting', () => {
     };
     let reasons = [];
     let waiting = pool.acquireWhenAdmitted('antigravity', {
-      evaluate: () => host,
+      evaluate: (options) => {
+        asked.push(options);
+        return host;
+      },
       onWait: refusal => reasons.push(refusal.reason),
       recheckMs: 60_000,
     });
     await new Promise(resolve => setImmediate(resolve));
-    assert.deepEqual(reasons, ['concurrency'], 'all adapters busy');
-
-    pool.instances.set('antigravity', [
-      busy[0],
-      busy[1],
-      free,
-    ]);
-    pool.release(free);
+    assert.deepEqual(reasons, ['host_cpu'], 'only the host refuses');
+    assert.equal(asked[0].runningTaskCount, 3);
+    assert.equal(asked[0].launchingTaskCount, 3, 'runs too young for the host signals are named');
+    pool.release(busy[0]);
     await new Promise(resolve => setImmediate(resolve));
-    assert.deepEqual(reasons, ['concurrency', 'host_cpu'], 'a release re-checks at once; the host still refuses');
+    assert.equal(asked.length, 2, 'a release re-checks at once; the host still refuses');
 
     host = {
       admitted: true,
@@ -94,6 +92,25 @@ describe('adapters-pool capacity waiting', () => {
     let { adapter, refusal } = await waiting;
     assert.equal(adapter, free);
     assert.equal(refusal, null);
+    pool.destroy();
+  });
+
+  it('gives waiters released together an adapter each', async () => {
+    let { AdapterPool } = await import('../../src/node/adapters/pool.js');
+    let pool = new AdapterPool({ antigravity: { enabled: true } });
+    let admitted = false;
+    let waiting = [1, 2, 3, 4, 5].map(() => pool.acquireWhenAdmitted('antigravity', {
+      evaluate: () => admitted ? { admitted } : { admitted, reason: 'host_cpu', message: 'busy' },
+      recheckMs: 60_000,
+    }));
+    await new Promise(resolve => setImmediate(resolve));
+    admitted = true;
+    pool.release();
+    let adapters = (await Promise.all(waiting)).map(({ adapter }) => adapter);
+    assert.equal(new Set(adapters).size, 5);
+    assert.equal(pool.busyCount(), 5, 'counted before their runs start');
+    for (let adapter of adapters) pool.release(adapter);
+    assert.equal(pool.busyCount(), 0);
     pool.destroy();
   });
 
