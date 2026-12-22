@@ -1,3 +1,10 @@
+import { Symbiote, html } from '@symbiotejs/symbiote';
+import 'symbiote-ui/ui/control';
+import 'symbiote-ui/ui/display';
+import 'symbiote-ui/ui/layout';
+import { tPortal } from '../../common/localization.js';
+import { summaryCardData } from './RuntimeCards.js';
+
 const KEPT_VARIANT = 'waiting';
 
 /**
@@ -27,126 +34,148 @@ async function post(path, body) {
  * its protection verdict and the pin, quarantine and restore actions. The server decides; the view only
  * shows the verdict and sends the action.
  */
-export class WorkspacesView {
-  /**
-   * @param {{summary: HTMLElement, list: HTMLElement, dryRun: HTMLElement, dryRunResult: HTMLElement}} refs
-   * @param {(key: string, params?: Record<string, unknown>) => string} t
-   * @param {{summaryCard: Function, detailCard: Function}} cards
-   * @param {() => void} onChanged
-   */
-  constructor(refs, t, cards, onChanged) {
-    this.refs = refs;
-    this.t = t;
-    this.cards = cards;
-    this.onChanged = onChanged;
-    this.refs.dryRun.onclick = () => this._dryRun();
+export class WorkspacesView extends Symbiote {
+  init$ = {
+    summaryCards: [],
+    items: [],
+    dryRunResult: '',
+    hideDryRunResult: true,
+    emptyText: '',
+    hideEmpty: true,
+    onDryRun: () => this._dryRun(),
+  };
+
+  _onWorkspaceAction = (event) => {
+    let detail = event.detail;
+    if (!detail?.path || !detail?.body) return;
+    this._act(detail.path, detail.body);
+  };
+
+  initCallback() {
+    this.addEventListener('workspace-action', this._onWorkspaceAction);
   }
 
-  render(inventory, error) {
-    let { summary, list } = this.refs;
+  destroyCallback() {
+    this.removeEventListener('workspace-action', this._onWorkspaceAction);
+  }
+
+  /**
+   * @param {any} inventory
+   * @param {string} [error]
+   */
+  renderInventory(inventory, error = '') {
     if (!inventory) {
-      summary.replaceChildren();
-      list.replaceChildren(this._note(this.t('workspaces.unavailable', { error })));
+      this.$.summaryCards = [];
+      this.$.items = [];
+      this.$.emptyText = tPortal('workspaces.unavailable', { error });
+      this.$.hideEmpty = false;
       return;
     }
     let { usage, items } = inventory;
-    summary.replaceChildren(
-      this.cards.summaryCard(this.t('workspaces.used'), formatBytes(usage.usedBytes), this.t('workspaces.count', { count: items.length })),
-      this.cards.summaryCard(this.t('workspaces.reclaimable'), formatBytes(usage.reclaimableBytes)),
-      this.cards.summaryCard(
-        this.t('workspaces.limit'),
-        usage.diskLimitBytes ? formatBytes(usage.diskLimitBytes) : this.t('workspaces.noLimit'),
-        usage.overLimit ? this.t('workspaces.overLimit') : '',
+    this.$.summaryCards = [
+      summaryCardData(tPortal('workspaces.used'), formatBytes(usage.usedBytes), tPortal('workspaces.count', { count: items.length })),
+      summaryCardData(tPortal('workspaces.reclaimable'), formatBytes(usage.reclaimableBytes)),
+      summaryCardData(
+        tPortal('workspaces.limit'),
+        usage.diskLimitBytes ? formatBytes(usage.diskLimitBytes) : tPortal('workspaces.noLimit'),
+        usage.overLimit ? tPortal('workspaces.overLimit') : '',
         { variant: usage.overLimit ? 'warning' : '' },
       ),
-    );
-    list.replaceChildren(...(items.length
-      ? items.map(item => this._card(item))
-      : [this._note(this.t('workspaces.empty'))]));
-  }
-
-  _note(text) {
-    let note = document.createElement('div');
-    note.className = 'rtc-summary-note';
-    note.textContent = text;
-    return note;
+    ];
+    if (!items.length) {
+      this.$.items = [];
+      this.$.emptyText = tPortal('workspaces.empty');
+      this.$.hideEmpty = false;
+      return;
+    }
+    this.$.emptyText = '';
+    this.$.hideEmpty = true;
+    this.$.items = items.map(item => this._cardData(item));
   }
 
   _statusOf(item) {
-    if (item.quarantine) return this.t('workspaces.quarantinedUntil', { time: new Date(item.quarantine.retainUntil).toLocaleDateString() });
-    if (item.decision === 'quarantine') return this.t('workspaces.eligible');
-    return this.t('workspaces.keptBecause', { reason: this.t(`workspaces.reason.${item.reason}`) });
+    if (item.quarantine) return tPortal('workspaces.quarantinedUntil', { time: new Date(item.quarantine.retainUntil).toLocaleDateString() });
+    if (item.decision === 'quarantine') return tPortal('workspaces.eligible');
+    return tPortal('workspaces.keptBecause', { reason: tPortal(`workspaces.reason.${item.reason}`) });
   }
 
   _changesOf(item) {
-    if (item.dirtyEntries === null) return this.t('workspaces.changesUnknown');
-    return this.t('workspaces.changesValue', {
+    if (item.dirtyEntries === null) return tPortal('workspaces.changesUnknown');
+    return tPortal('workspaces.changesValue', {
       dirty: item.dirtyEntries,
       untracked: item.untrackedEntries,
       commits: item.uniqueCommits ?? '-',
     });
   }
 
-  _card(item) {
+  _cardData(item) {
     let fields = [
-      { label: this.t('workspaces.owner'), value: item.owner || '-' },
-      { label: this.t('workspaces.task'), value: item.taskId || '-' },
-      { label: this.t('workspaces.status'), value: item.status || '-' },
-      { label: this.t('workspaces.size'), value: formatBytes(item.bytes) },
-      { label: this.t('workspaces.changes'), value: this._changesOf(item) },
-      { label: this.t('workspaces.dependents'), value: String(item.dependents) },
+      { label: tPortal('workspaces.owner'), value: item.owner || '-' },
+      { label: tPortal('workspaces.task'), value: item.taskId || '-' },
+      { label: tPortal('workspaces.status'), value: item.status || '-' },
+      { label: tPortal('workspaces.size'), value: formatBytes(item.bytes) },
+      { label: tPortal('workspaces.changes'), value: this._changesOf(item) },
+      { label: tPortal('workspaces.dependents'), value: String(item.dependents) },
     ];
     if (item.uncertainty.length) {
       fields.push({
-        label: this.t('workspaces.uncertainty'),
-        value: item.uncertainty.map(code => this.t(`workspaces.uncertainty.${code}`)).join(', '),
+        label: tPortal('workspaces.uncertainty'),
+        value: item.uncertainty.map(code => tPortal(`workspaces.uncertainty.${code}`)).join(', '),
       });
     }
-    let card = this.cards.detailCard(item.id, this._statusOf(item), fields, {
+    let note = item.path || '';
+    let isQuarantined = Boolean(item.quarantine);
+    return {
+      title: item.id,
+      status: this._statusOf(item),
       variant: item.decision === 'keep' ? KEPT_VARIANT : '',
-      note: item.path,
-    });
-    card.append(this._actions(item));
-    return card;
-  }
-
-  _actions(item) {
-    let actions = document.createElement('div');
-    actions.className = 'rtc-actions';
-    let add = (label, run, disabled = false) => {
-      let button = document.createElement('sn-button');
-      button.textContent = label;
-      if (disabled) button.setAttribute('disabled', '');
-      button.onclick = () => run();
-      actions.append(button);
+      fields,
+      note,
+      hideNote: !note,
+      pinLabel: tPortal(item.pinned ? 'workspaces.unpin' : 'workspaces.pin'),
+      pinDisabled: isQuarantined,
+      pinPath: '/api/workspaces/pin',
+      pinBody: { id: item.id, pinned: !item.pinned },
+      actionLabel: tPortal(isQuarantined ? 'workspaces.restore' : 'workspaces.quarantine'),
+      actionDisabled: isQuarantined ? false : item.decision !== 'quarantine',
+      actionPath: isQuarantined ? '/api/workspaces/restore' : '/api/workspaces/quarantine',
+      actionBody: { id: item.id },
     };
-    let pinLabel = this.t(item.pinned ? 'workspaces.unpin' : 'workspaces.pin');
-    let pinned = !item.pinned;
-    add(pinLabel, () => this._act('/api/workspaces/pin', { id: item.id, pinned }), Boolean(item.quarantine));
-    if (item.quarantine) {
-      add(this.t('workspaces.restore'), () => this._act('/api/workspaces/restore', { id: item.id }));
-    } else {
-      let quarantineDisabled = item.decision !== 'quarantine';
-      add(this.t('workspaces.quarantine'), () => this._act('/api/workspaces/quarantine', { id: item.id }), quarantineDisabled);
-    }
-    return actions;
   }
 
   async _act(path, body) {
     let result = await post(path, body);
-    this.refs.dryRunResult.textContent = result.ok ? '' : this.t('workspaces.actionFailed', { error: result.body.error ?? '' });
-    this.onChanged();
+    let message = result.ok ? '' : tPortal('workspaces.actionFailed', { error: result.body.error ?? '' });
+    this.$.dryRunResult = message;
+    this.$.hideDryRunResult = !message;
+    this.dispatchEvent(new CustomEvent('workspaces-changed', { bubbles: true }));
   }
 
   async _dryRun() {
     let res = await fetch('/api/workspaces/dry-run');
     let plan = await res.json();
-    this.refs.dryRunResult.textContent = res.ok
-      ? this.t('workspaces.dryRunResult', {
+    let message = res.ok
+      ? tPortal('workspaces.dryRunResult', {
         quarantine: plan.wouldQuarantine.length,
         keep: plan.wouldKeep.length,
         purge: plan.wouldPurge.length,
       })
-      : this.t('workspaces.actionFailed', { error: plan.error ?? '' });
+      : tPortal('workspaces.actionFailed', { error: plan.error ?? '' });
+    this.$.dryRunResult = message;
+    this.$.hideDryRunResult = !message;
   }
 }
+
+WorkspacesView.template = html`
+<section class="rtc-host">
+  <sn-section-header heading="${tPortal('workspaces.title')}" process-inner-html="false">
+    <sn-button slot="actions" process-inner-html="false" ${{ onclick: 'onDryRun' }}>${tPortal('workspaces.dryRun')}</sn-button>
+  </sn-section-header>
+  <div class="rtc-summary" ${{ itemize: 'summaryCards', 'item-tag': 'rc-summary-card' }}></div>
+  <div class="rtc-summary-note" ${{ textContent: 'dryRunResult', '@hidden': 'hideDryRunResult' }}></div>
+  <sn-empty-state class="rtc-host-empty" ${{ textContent: 'emptyText', '@hidden': 'hideEmpty' }}></sn-empty-state>
+  <div class="rtc-instance-list" ${{ itemize: 'items', 'item-tag': 'rc-workspace-card' }}></div>
+</section>
+`;
+
+WorkspacesView.reg('rc-workspaces-view');

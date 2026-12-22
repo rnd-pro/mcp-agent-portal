@@ -1,5 +1,43 @@
 // The inspector's fact groups and the owner controls it folds away.
 export default /*css*/ `
+pg-workflow-card-inspector pg-wci-execution-group {
+  display: block;
+
+  &:first-child .wci-group-label {
+    margin-block-start: 0;
+  }
+}
+
+pg-workflow-card-inspector pg-wci-execution-row,
+pg-workflow-card-inspector pg-wci-control-fact-row {
+  display: grid;
+  grid-template-columns: subgrid;
+  grid-column: 1 / -1;
+}
+
+pg-workflow-card-inspector pg-wci-controls,
+pg-workflow-card-inspector pg-wci-control-action,
+pg-workflow-card-inspector pg-wci-control-descendant {
+  display: block;
+}
+
+pg-workflow-card-inspector pg-wci-control-action {
+  display: inline-flex;
+}
+
+pg-workflow-card-inspector .wci-execution-links {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+}
+
+pg-workflow-card-inspector pg-wci-execution-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
 pg-workflow-card-inspector .wci-facts {
   display: grid;
   grid-template-columns: max-content minmax(0, 1fr);
@@ -31,7 +69,7 @@ pg-workflow-card-inspector .wci-facts {
   }
 
   & .wci-chat-btn {
-    padding: 2px 8px;
+    --sn-button-sm-padding: var(--sn-step-1) var(--sn-step-4);
   }
 }
 

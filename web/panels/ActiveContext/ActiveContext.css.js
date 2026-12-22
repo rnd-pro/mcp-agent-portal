@@ -1,7 +1,18 @@
 export default `
-  :host { display: block; height: 100%; background: var(--sn-sys-surface-panel); }
-
   pg-active-context {
+    display: block;
+    height: 100%;
+    background: var(--sn-sys-surface-panel);
+
+    & pg-active-context-item {
+      display: block;
+    }
+
+    & .ctx-file-items[hidden],
+    & sn-empty-state[hidden] {
+      display: none;
+    }
+
     & .ctx-shell {
       display: flex;
       flex-direction: column;

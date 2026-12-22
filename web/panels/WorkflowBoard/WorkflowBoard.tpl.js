@@ -10,8 +10,9 @@ export default html`
     <div class="wb-control-meta">
       <sn-badge process-inner-html="false" ref="modeBadge" variant="info">{{modeLabel}}</sn-badge>
       <span ref="scopeLabel">{{scopeLabel}}</span>
+      <span class="wb-recovery-flag" ref="boardRecoveryFlag" role="status" hidden></span>
       <span class="wb-board-readout" ref="boardReadout"></span>
-      <span class="wb-load" ref="loadStrip" role="status"></span>
+      <span class="wb-load" ref="loadStrip" role="status" ${{ itemize: 'loadChips', 'item-tag': 'pg-wb-chip' }}></span>
       <sn-badge ref="trackerBadge" hidden></sn-badge>
       <sn-button ref="trackerControl" variant="icon" hidden>
         <span class="material-symbols-outlined">pause</span>
@@ -40,24 +41,30 @@ export default html`
           <span class="material-symbols-outlined">account_tree</span>
         </sn-button>
       </div>
-      <sn-button ref="pauseBoardBtn" variant="icon">
-        <span class="material-symbols-outlined">pause</span>
-      </sn-button>
-      <sn-button ref="resumeBoardBtn" variant="icon">
-        <span class="material-symbols-outlined">play_arrow</span>
-      </sn-button>
-      <sn-button ref="drainBoardBtn" variant="icon">
-        <span class="material-symbols-outlined">hourglass_bottom</span>
-      </sn-button>
-      <sn-button ref="stopBoardBtn" variant="icon">
-        <span class="material-symbols-outlined">stop_circle</span>
-      </sn-button>
-      <sn-button ref="importBtn" variant="icon">
-        <span class="material-symbols-outlined">upload_file</span>
-      </sn-button>
-      <sn-button ref="reconcileBtn" variant="icon">
-        <span class="material-symbols-outlined">sync_problem</span>
-      </sn-button>
+      <div class="wb-toolbar-group" ref="modeGroup" role="group">
+        <sn-button ref="pauseBoardBtn" variant="icon">
+          <span class="material-symbols-outlined">pause</span>
+        </sn-button>
+        <sn-button ref="resumeBoardBtn" variant="icon">
+          <span class="material-symbols-outlined">play_arrow</span>
+        </sn-button>
+      </div>
+      <div class="wb-toolbar-group wb-toolbar-group-danger" ref="destructiveGroup" role="group">
+        <sn-button ref="drainBoardBtn" variant="icon">
+          <span class="material-symbols-outlined">hourglass_bottom</span>
+        </sn-button>
+        <sn-button ref="stopBoardBtn" variant="icon">
+          <span class="material-symbols-outlined">stop_circle</span>
+        </sn-button>
+      </div>
+      <div class="wb-toolbar-group" ref="maintenanceGroup" role="group">
+        <sn-button ref="importBtn" variant="icon">
+          <span class="material-symbols-outlined">upload_file</span>
+        </sn-button>
+        <sn-button ref="reconcileBtn" variant="icon">
+          <span class="material-symbols-outlined">sync_problem</span>
+        </sn-button>
+      </div>
       <sn-button ref="policyBtn" variant="icon">
         <span class="material-symbols-outlined">model_training</span>
       </sn-button>
@@ -115,7 +122,7 @@ export default html`
               <input class="wb-setting-control" ref="boardAgentsInput" placeholder="orchestrator, reviewer" />
             </label>
           </div>
-          <div class="wb-board-history" ref="boardHistory"></div>
+          <div class="wb-board-history" ref="boardHistory" ${{ itemize: 'boardHistoryRows', 'item-tag': 'pg-wb-history-row' }}></div>
           <div class="wb-action-row">
             <sn-button process-inner-html="false" ref="saveBoardSettingsBtn" variant="primary">
               <span class="material-symbols-outlined">save</span>

@@ -38,6 +38,7 @@ import { getDefaultVoiceArbitrationChannel } from 'symbiote-ui/chat/voice-arbitr
 import 'symbiote-ui/ui/chat';
 import template from './AgentChat.tpl.js';
 import css from './AgentChat.css.js';
+import './TaskStageItem.js';
 import { ICONS } from '../../common/icons.js';
 import { selectDefaultChat } from '../../components/ChatSidebar/chat-tree.js';
 import { ChatWsClient } from '../../services/chat-ws-client.js';
@@ -184,6 +185,8 @@ export class AgentChat extends Symbiote {
   _chatRequests = createChatRequests();
   /** @type {Map<string | null, { inputVal: string, attachedContext: object[] }>} */
   _drafts = new Map();
+  /** @type {Map<string, { input: any, result: any }>} */
+  _loadedTools = new Map();
   _teardown = new AbortController();
   // Status of the open chat's delegation board; stopped on chat switch and destroy.
   _delegation = createDelegationPoller({
@@ -197,6 +200,9 @@ export class AgentChat extends Symbiote {
     messages: [],
     messageItems: [],
     messageWindow: null,
+    stageHistoryHidden: true,
+    stageHistoryHeading: '',
+    stageHistoryItems: [],
     inputVal: '',
     chatName: tPortal('text.selectChat'),
     chatAdapter: '',
@@ -426,6 +432,7 @@ export class AgentChat extends Symbiote {
     this._chatRequests.dispose();
     this._chatRequests = createChatRequests();
     this._drafts.clear();
+    this._loadedTools.clear();
     this._setDraft();
     this._loadedChatId = null;
     this._shownChatId = null;
@@ -2255,23 +2262,17 @@ export class AgentChat extends Symbiote {
     let container = this.ref.stageHistory;
     if (!container) return;
     let view = this._orchestratorView();
-    let task = view.startsWith('task:') && this._orchestratorTasks().find(item => item.id === view.slice(5));
+    let task = view.startsWith('task:') && this._orchestratorTasks().find((item) => item.id === view.slice(5));
     let stages = task?.stages ?? [];
-    container.hidden = !stages.length;
-    let selected = new Set([...container.querySelectorAll('details[open]')].map(item => item.dataset.run));
-    let heading = document.createElement('strong');
-    heading.textContent = task ? task.title + (task.paused ? ' · ' + this._goalStatusLabel('paused') : '') : '';
-    container.replaceChildren(heading, ...stages.map((run, index) => {
-      let detail = document.createElement('details');
-      detail.dataset.run = run.runId;
-      detail.open = selected.has(run.runId) || index === stages.length - 1;
-      let summary = document.createElement('summary');
-      summary.textContent = [index + 1, run.stage, run.status].filter(Boolean).join(' · ');
-      let link = document.createElement('a');
-      link.textContent = run.role || run.chatId;
-      link.href = '#agent-chat?' + new URLSearchParams({ chat: run.chatId, project: dashState.activeProjectId || '' });
-      detail.append(summary, link);
-      return detail;
+    let selected = new Set([...container.querySelectorAll('details[open]')].map((item) => item.dataset.run));
+    this.$.stageHistoryHidden = !stages.length;
+    this.$.stageHistoryHeading = task ? task.title + (task.paused ? ' · ' + this._goalStatusLabel('paused') : '') : '';
+    this.$.stageHistoryItems = stages.map((run, index) => ({
+      runId: run.runId,
+      isOpen: selected.has(run.runId) || index === stages.length - 1,
+      summary: [index + 1, run.stage, run.status].filter(Boolean).join(' · '),
+      label: run.role || run.chatId,
+      href: '#agent-chat?' + new URLSearchParams({ chat: run.chatId, project: dashState.activeProjectId || '' }),
     }));
   }
 
@@ -2448,11 +2449,20 @@ export class AgentChat extends Symbiote {
     let isAtBottom = transcript.isAtBottom?.(10) ?? true;
 
     let { items, streamingBoards } = this._buildTranscriptItems(this.$.messages || [], this.$.messageWindow?.startIndex);
+    let startIndex = this.$.messageWindow?.startIndex ?? 0;
 
-    let previous = new Map((this.$.messageItems || []).map(item => [item.messageIndex, item]));
-    items = items.map(item => {
+    let previous = new Map((this.$.messageItems || []).map((item) => [item.messageIndex, item]));
+    items = items.map((item) => {
       let prior = previous.get(item.messageIndex);
-      if (item.role === 'tool') item.isLatestTool = false;
+      if (item.role === 'tool') {
+        let digest = this.$.messages?.[item.messageIndex - startIndex]?.toolRef?.[2];
+        let loaded = digest ? this._loadedTools.get(digest) : null;
+        if (loaded) {
+          item = { ...item, ...loaded, isLatestTool: true };
+        } else {
+          item.isLatestTool = false;
+        }
+      }
       return prior && JSON.stringify(prior) === JSON.stringify(item) ? prior : item;
     });
     this.$.messageItems = items;
@@ -2583,22 +2593,33 @@ export class AgentChat extends Symbiote {
 
   async _openTool(card) {
     let item = card.closest('chat-message-item');
-    let reference = () => this.$.messages?.[item?.$?.messageIndex - (this.$.messageWindow?.startIndex ?? 0)]?.toolRef;
+    let relativeIndex = () => item?.$?.messageIndex - (this.$.messageWindow?.startIndex ?? 0);
+    let reference = () => this.$.messages?.[relativeIndex()]?.toolRef;
     let tool = reference();
-    if (!tool || card.dataset.loading || card.dataset.loaded === tool[2]) return;
+    if (!tool || !item || card.dataset.loading || this._loadedTools.has(tool[2])) return;
     let windowPage = this._pageCache;
     // The digest covers the source chat, absolute index and tool contents even after a prepend.
-    let current = () => card.isConnected && sameChatWindow(this._pageCache, windowPage) && reference()?.[2] === tool[2];
+    let current = () => item.isConnected && sameChatWindow(this._pageCache, windowPage) && reference()?.[2] === tool[2];
     card.dataset.loading = 'true';
     try {
       let page = await this._fetchMessagePage(this._loadedChatId, { tool });
       if (!current() || !page.tool) return;
-      let pre = document.createElement('pre');
-      pre.className = 'tool-code';
-      pre.textContent = [page.tool.input, page.tool.result ?? page.tool.text]
-        .filter(value => value != null).map(value => typeof value === 'string' ? value : JSON.stringify(value, null, 2)).join('\n\n');
-      card.replaceChildren(card.querySelector('summary'), pre);
-      card.dataset.loaded = tool[2];
+      let rawResult = page.tool.result ?? page.tool.text;
+      let formattedResult = rawResult == null
+        ? ''
+        : (typeof rawResult === 'string' ? rawResult : JSON.stringify(rawResult, null, 2));
+      let payload;
+      if (formattedResult.length > 500) {
+        let combined = [page.tool.input, rawResult]
+          .filter((value) => value != null)
+          .map((value) => (typeof value === 'string' ? value : JSON.stringify(value, null, 2)))
+          .join('\n\n');
+        payload = { input: combined, result: '' };
+      } else {
+        payload = { input: page.tool.input ?? '', result: rawResult ?? '' };
+      }
+      this._loadedTools.set(tool[2], payload);
+      this._renderMessages();
     } catch (error) {
       if (current()) this._showChatNotice('chat.loadFailed', error);
     } finally {
@@ -3297,6 +3318,7 @@ export class AgentChat extends Symbiote {
     if (chatId) this._setChatLoadState(refresh ? 'refreshing' : 'loading');
     if (!refresh) {
       if (portalCycle) this._pendingAgentTitleChatId = '';
+      this._loadedTools.clear();
       this._shownChatId = null;
       this.$.messageWindow = null;
       this.$.messages = [];
@@ -3364,6 +3386,7 @@ export class AgentChat extends Symbiote {
     this._chatRequests.dispose();
     this._chatRequests = createChatRequests();
     this._pageCache = null;
+    this._loadedTools.clear();
     this._shownChatId = null;
     this._activeTaskId = '';
     this.$.messageWindow = null;

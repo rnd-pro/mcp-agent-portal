@@ -146,10 +146,10 @@ ProjectPicker.template = html`
   </div>
   <div class="picker-list" role="listbox" ${{ '@aria-label': 'searchLabel' }} itemize="items" item-tag="pg-project-picker-item"></div>
   <p class="picker-empty" ${{ '@hidden': 'hasItems' }}>{{emptyText}}</p>
-  <button type="button" class="picker-add" ${{ onclick: 'onAdd' }}>
+  <sn-button class="picker-add" process-inner-html="false" ${{ onclick: 'onAdd' }}>
     <span class="material-symbols-outlined">create_new_folder</span>
     <span>{{addLabel}}</span>
-  </button>
+  </sn-button>
 `;
 
 ProjectPicker.rootStyles = /* css */ `
@@ -290,12 +290,15 @@ pg-project-picker {
   }
 
   .picker-add {
+    width: 100%;
     display: flex;
     align-items: center;
+    justify-content: flex-start;
     gap: 6px;
     padding: 8px 12px;
     border: none;
     border-top: 1px solid var(--sn-sys-outline);
+    border-radius: 0;
     background: transparent;
     color: var(--sn-sys-on-surface-dim);
     font: inherit;

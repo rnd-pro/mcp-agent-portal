@@ -1,6 +1,7 @@
+import { html } from '@symbiotejs/symbiote';
 import { tPortal } from '../../common/localization.js';
 
-export default `
+export default html`
   <graph-explorer-shell process-inner-html="false">
     <div slot="toolbar" class="graph-explorer-toolbar apg-toolbar">
       <sn-button class="graph-explorer-btn" data-action="fit" title="${tPortal('text.fitView')}">
@@ -63,12 +64,28 @@ export default `
       </label>
     </div>
     <canvas-graph slot="canvas"></canvas-graph>
-    <section slot="overlay" class="apg-steps" hidden></section>
+    <section slot="overlay" class="apg-steps" ref="steps" hidden>
+      <header>
+        <span ${{ textContent: 'stepsTitle' }}></span>
+        <strong ${{ '@hidden': '!stepsState', textContent: 'stepsState' }}></strong>
+        <small ${{ '@hidden': '!stepsTimestamp', textContent: 'stepsTimestamp' }}></small>
+      </header>
+      <ol ${{ itemize: 'stepItems', 'item-tag': 'apg-step-item' }}></ol>
+    </section>
     <div slot="overlay" class="apg-empty" data-empty>
       <span class="material-symbols-outlined">account_tree</span>
       <span ref="emptyText"></span>
     </div>
-    <div slot="overlay" class="apg-map-summary" ref="developmentMapSummary" data-development-map-summary hidden></div>
-    <div slot="stats" class="graph-explorer-stats apg-stats" ref="stats"></div>
+    <div slot="overlay" class="apg-map-summary" ref="developmentMapSummary" data-development-map-summary ${{ '@hidden': '!hasMapSummary' }}>
+      <div class="apg-map-summary-head" ${{ itemize: 'mapMetrics', 'item-tag': 'apg-map-metric' }}></div>
+      <div class="apg-map-summary-error" ${{ '@hidden': '!mapError', textContent: 'mapError' }}></div>
+      <div class="apg-map-summary-list" ${{ '@hidden': '!hasMapTools', itemize: 'mapTools', 'item-tag': 'apg-map-tool-row' }}></div>
+      <div class="apg-map-summary-subagents" ${{ '@hidden': '!hasMapSubagents', itemize: 'mapSubagents', 'item-tag': 'apg-map-subagent' }}></div>
+      <div class="apg-map-summary-hints" ${{ '@hidden': '!hasMapHints', itemize: 'mapHints', 'item-tag': 'apg-map-hint' }}></div>
+    </div>
+    <div slot="stats" class="graph-explorer-stats apg-stats" ref="stats">
+      <span class="graph-explorer-stat apg-run" ${{ '@hidden': '!runDescription', '@data-mismatch': 'runMismatch', textContent: 'runDescription' }}></span>
+      <div class="apg-stats-list" ${{ itemize: 'statItems', 'item-tag': 'apg-stat-item' }}></div>
+    </div>
   </graph-explorer-shell>
 `;

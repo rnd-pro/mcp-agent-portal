@@ -1,11 +1,20 @@
-import { Symbiote } from '@symbiotejs/symbiote';
+import { Symbiote, html } from '@symbiotejs/symbiote';
 import 'symbiote-ui/ui/control';
 import 'symbiote-ui/ui/display';
 import 'symbiote-ui/ui/layout';
 import { events } from '../../explorer-context.js';
 import { tPortal } from '../../common/localization.js';
 
-const FRONTMATTER_KEYS = ['name', 'description', 'category', 'tags', 'applies_to', 'token_cost', 'autoload', 'resource_group'];
+const FRONTMATTER_KEYS = [
+  'name',
+  'description',
+  'category',
+  'tags',
+  'applies_to',
+  'token_cost',
+  'autoload',
+  'resource_group',
+];
 
 function parseFrontmatter(content) {
   let match = String(content || '').match(/^---\s*\n([\s\S]*?)\n---\s*\n?/);
@@ -61,57 +70,23 @@ function isMarkdown(path) {
   return /\.(md|markdown)$/i.test(path || '');
 }
 
-function makeEmptyState(message) {
-  let node = document.createElement('sn-empty-state');
-  node.textContent = message;
-  return node;
-}
-
-function makeField(key, label, value) {
-  let field = document.createElement('sn-field');
-  let labelEl = document.createElement('label');
-  labelEl.textContent = label;
-  let input = document.createElement('input');
-  input.dataset.metaKey = key;
-  input.value = value == null ? '' : String(value);
-  field.replaceChildren(labelEl, input);
-  return field;
-}
-
-function makeAutoloadField(value) {
-  let field = document.createElement('sn-field');
-  let label = document.createElement('label');
-  label.textContent = tPortal('skillMeta.autoload');
-
-  let select = document.createElement('select');
-  select.dataset.metaKey = 'autoload';
-  // true and false are the YAML values written to the frontmatter.
-  for (let [optionValue, text] of [['', tPortal('skillMeta.unset')], ['true', 'true'], ['false', 'false']]) {
-    let option = document.createElement('option');
-    option.value = optionValue;
-    option.textContent = text;
-    select.append(option);
-  }
-  select.value = value === true ? 'true' : value === false ? 'false' : '';
-
-  field.replaceChildren(label, select);
-  return field;
-}
-
-function makeRawField(rawValue) {
-  let field = document.createElement('sn-field');
-  let label = document.createElement('label');
-  label.textContent = tPortal('skillMeta.raw');
-  let textarea = document.createElement('textarea');
-  textarea.dataset.rawFrontmatter = '';
-  textarea.value = rawValue || '';
-  field.replaceChildren(label, textarea);
-  return field;
-}
-
 /** @typedef {HTMLInputElement | HTMLSelectElement} MetaInput */
 
 export class SkillMetadata extends Symbiote {
+  init$ = {
+    showFields: false,
+    emptyMessage: tPortal('skillMeta.selectFile'),
+    name: '',
+    description: '',
+    category: '',
+    tags: '',
+    applies_to: '',
+    token_cost: '',
+    resource_group: '',
+    autoload: '',
+    raw: '',
+  };
+
   _teardown = new AbortController();
 
   initCallback() {
@@ -143,35 +118,35 @@ export class SkillMetadata extends Symbiote {
     }
     let fm = parseFrontmatter(current.content);
     let meta = parseYaml(fm.raw);
-    let fields = document.createElement('div');
-    fields.className = 'sm-fields';
-    fields.replaceChildren(
-      makeField('name', tPortal('text.name'), meta.name || ''),
-      makeField('description', tPortal('skillMeta.description'), meta.description || ''),
-      makeField('category', tPortal('skillMeta.category'), meta.category || ''),
-      makeField('tags', tPortal('skillMeta.tags'), Array.isArray(meta.tags) ? meta.tags.join(', ') : (meta.tags || '')),
-      makeField('applies_to', tPortal('skillMeta.appliesTo'), meta.applies_to || ''),
-      makeField('token_cost', tPortal('skillMeta.tokenCost'), meta.token_cost || ''),
-      makeField('resource_group', tPortal('skillMeta.resourceGroup'), meta.resource_group || ''),
-      makeAutoloadField(meta.autoload),
-      makeRawField(fm.raw),
-    );
-    this.ref.content.replaceChildren(fields);
-    requestAnimationFrame(() => this._bindInputs());
+    this.set$({
+      showFields: true,
+      emptyMessage: '',
+      name: String(meta.name || ''),
+      description: String(meta.description || ''),
+      category: String(meta.category || ''),
+      tags: Array.isArray(meta.tags) ? meta.tags.join(', ') : String(meta.tags || ''),
+      applies_to: String(meta.applies_to || ''),
+      token_cost: String(meta.token_cost || ''),
+      resource_group: String(meta.resource_group || ''),
+      autoload: meta.autoload === true ? 'true' : meta.autoload === false ? 'false' : '',
+      raw: fm.raw || '',
+    });
+  }
+
+  onFieldChange() {
+    this._applyFields();
+  }
+
+  onRawInput() {
+    let raw = this._rawInput();
+    if (raw) this._applyRaw(raw.value);
   }
 
   _renderEmpty(message) {
-    this.ref.content.replaceChildren(makeEmptyState(message));
-  }
-
-  _bindInputs() {
-    let inputs = /** @type {NodeListOf<MetaInput>} */ (this.querySelectorAll('[data-meta-key]'));
-    inputs.forEach(input => {
-      input.oninput = () => this._applyFields();
-      input.onchange = () => this._applyFields();
+    this.set$({
+      showFields: false,
+      emptyMessage: message,
     });
-    let raw = this._rawInput();
-    if (raw) raw.oninput = () => this._applyRaw(raw.value);
   }
 
   _editor() {
@@ -179,7 +154,7 @@ export class SkillMetadata extends Symbiote {
   }
 
   _rawInput() {
-    return /** @type {HTMLTextAreaElement | null} */ (this.querySelector('[data-raw-frontmatter]'));
+    return /** @type {HTMLTextAreaElement | null} */ (this.ref.rawInput || this.querySelector('[data-raw-frontmatter]'));
   }
 
   _body() {
@@ -205,15 +180,62 @@ export class SkillMetadata extends Symbiote {
       } else meta[key] = input.value.trim();
     }
     let raw = serializeYaml(meta);
+    this.$.raw = raw;
     if (rawInput) rawInput.value = raw;
     this._applyRaw(raw);
   }
 }
 
 // A pane header beside the editor's: the panel chrome says Metadata, the header names what the fields edit.
-SkillMetadata.template = `
+SkillMetadata.template = html`
   <sn-section-header level="pane" heading="${tPortal('skillMeta.frontmatter')}"></sn-section-header>
-  <div class="sm-content" ref="content"></div>
+  <div class="sm-content" ref="content">
+    <sn-empty-state process-inner-html="false" ${{ '@hidden': 'showFields' }}>
+      <span ${{ textContent: 'emptyMessage' }}></span>
+    </sn-empty-state>
+    <div class="sm-fields" ${{ '@hidden': '!showFields' }}>
+      <sn-field process-inner-html="false">
+        <label>${tPortal('text.name')}</label>
+        <input data-meta-key="name" ${{ value: 'name', oninput: 'onFieldChange', onchange: 'onFieldChange' }}>
+      </sn-field>
+      <sn-field process-inner-html="false">
+        <label>${tPortal('skillMeta.description')}</label>
+        <input data-meta-key="description" ${{ value: 'description', oninput: 'onFieldChange', onchange: 'onFieldChange' }}>
+      </sn-field>
+      <sn-field process-inner-html="false">
+        <label>${tPortal('skillMeta.category')}</label>
+        <input data-meta-key="category" ${{ value: 'category', oninput: 'onFieldChange', onchange: 'onFieldChange' }}>
+      </sn-field>
+      <sn-field process-inner-html="false">
+        <label>${tPortal('skillMeta.tags')}</label>
+        <input data-meta-key="tags" ${{ value: 'tags', oninput: 'onFieldChange', onchange: 'onFieldChange' }}>
+      </sn-field>
+      <sn-field process-inner-html="false">
+        <label>${tPortal('skillMeta.appliesTo')}</label>
+        <input data-meta-key="applies_to" ${{ value: 'applies_to', oninput: 'onFieldChange', onchange: 'onFieldChange' }}>
+      </sn-field>
+      <sn-field process-inner-html="false">
+        <label>${tPortal('skillMeta.tokenCost')}</label>
+        <input data-meta-key="token_cost" ${{ value: 'token_cost', oninput: 'onFieldChange', onchange: 'onFieldChange' }}>
+      </sn-field>
+      <sn-field process-inner-html="false">
+        <label>${tPortal('skillMeta.resourceGroup')}</label>
+        <input data-meta-key="resource_group" ${{ value: 'resource_group', oninput: 'onFieldChange', onchange: 'onFieldChange' }}>
+      </sn-field>
+      <sn-field process-inner-html="false">
+        <label>${tPortal('skillMeta.autoload')}</label>
+        <select data-meta-key="autoload" ${{ value: 'autoload', oninput: 'onFieldChange', onchange: 'onFieldChange' }}>
+          <option value="">${tPortal('skillMeta.unset')}</option>
+          <option value="true">true</option>
+          <option value="false">false</option>
+        </select>
+      </sn-field>
+      <sn-field process-inner-html="false">
+        <label>${tPortal('skillMeta.raw')}</label>
+        <textarea ref="rawInput" data-raw-frontmatter ${{ value: 'raw', oninput: 'onRawInput' }}></textarea>
+      </sn-field>
+    </div>
+  </div>
 `;
 
 SkillMetadata.rootStyles = `
@@ -230,6 +252,11 @@ pg-skill-metadata {
     overflow: auto;
     padding: var(--sn-step-6);
     box-sizing: border-box;
+  }
+
+  .sm-fields[hidden],
+  sn-empty-state[hidden] {
+    display: none;
   }
 
   sn-empty-state {

@@ -166,17 +166,13 @@ pg-workflow-card-inspector .wci-agent-name {
 
 pg-workflow-card-inspector .wci-chat-btn {
   flex: 0 0 auto;
-  padding: 4px 10px;
-  border: 1px solid var(--sn-sys-outline);
-  border-radius: 6px;
-  background: transparent;
-  color: var(--sn-sys-on-surface);
-  font: inherit;
-  font-size: 11px;
-  cursor: pointer;
-}
-pg-workflow-card-inspector .wci-chat-btn:hover {
-  background: color-mix(in oklch, var(--sn-sys-accent) var(--sn-sys-state-hover-mix), var(--sn-sys-surface-panel));
+  --sn-button-sm-padding: var(--sn-step-2) var(--sn-step-5);
+  --sn-button-sm-font-size: var(--sn-text-xs);
+  --sn-button-radius: var(--sn-radius-md);
+  --sn-button-border: var(--sn-sys-outline);
+  --sn-button-bg: transparent;
+  --sn-button-color: var(--sn-sys-on-surface);
+  --sn-button-hover-bg: color-mix(in oklch, var(--sn-sys-accent) var(--sn-sys-state-hover-mix), var(--sn-sys-surface-panel));
 }
 /* U15: title-attribute tooltip is not reachable by keyboard alone; a visible focus ring gives
    keyboard/AT users the same "this is interactive, here's what it does" affordance sighted
@@ -242,7 +238,7 @@ pg-workflow-card-inspector .wci-history-list {
   gap: 6px;
 }
 
-pg-workflow-card-inspector .wci-history-item {
+pg-workflow-card-inspector pg-wci-history-item {
   display: flex;
   align-items: baseline;
   gap: 8px;
@@ -257,9 +253,9 @@ pg-workflow-card-inspector .wci-history-dot {
   background: var(--sn-sys-on-surface-dim);
   align-self: center;
 }
-pg-workflow-card-inspector .wci-history-item[data-kind="error"] .wci-history-dot { background: var(--sn-sys-danger); }
-pg-workflow-card-inspector .wci-history-item[data-kind="warning"] .wci-history-dot { background: var(--sn-sys-warning); }
-pg-workflow-card-inspector .wci-history-item[data-kind="ok"] .wci-history-dot { background: var(--sn-sys-success); }
+pg-workflow-card-inspector pg-wci-history-item[data-kind="error"] .wci-history-dot { background: var(--sn-sys-danger); }
+pg-workflow-card-inspector pg-wci-history-item[data-kind="warning"] .wci-history-dot { background: var(--sn-sys-warning); }
+pg-workflow-card-inspector pg-wci-history-item[data-kind="ok"] .wci-history-dot { background: var(--sn-sys-success); }
 
 pg-workflow-card-inspector .wci-history-label {
   flex: 1 1 auto;
@@ -285,7 +281,7 @@ pg-workflow-card-inspector .wci-runs-list {
   gap: 6px;
 }
 
-pg-workflow-card-inspector .wci-run-item {
+pg-workflow-card-inspector pg-wci-run-item {
   display: flex;
   align-items: center;
   gap: 8px;
@@ -299,9 +295,9 @@ pg-workflow-card-inspector .wci-run-dot {
   border-radius: 50%;
   background: var(--sn-sys-on-surface-dim);
 }
-pg-workflow-card-inspector .wci-run-item[data-kind="error"] .wci-run-dot { background: var(--sn-sys-danger); }
-pg-workflow-card-inspector .wci-run-item[data-kind="warning"] .wci-run-dot { background: var(--sn-sys-warning); }
-pg-workflow-card-inspector .wci-run-item[data-kind="ok"] .wci-run-dot { background: var(--sn-sys-success); }
+pg-workflow-card-inspector pg-wci-run-item[data-kind="error"] .wci-run-dot { background: var(--sn-sys-danger); }
+pg-workflow-card-inspector pg-wci-run-item[data-kind="warning"] .wci-run-dot { background: var(--sn-sys-warning); }
+pg-workflow-card-inspector pg-wci-run-item[data-kind="ok"] .wci-run-dot { background: var(--sn-sys-success); }
 
 pg-workflow-card-inspector .wci-run-agent {
   flex: 0 0 auto;
@@ -326,20 +322,15 @@ pg-workflow-card-inspector .wci-run-meta {
 
 pg-workflow-card-inspector .wci-run-chat {
   flex: 0 0 auto;
-  width: 20px;
-  height: 20px;
-  padding: 0;
-  border: 1px solid var(--sn-sys-outline);
-  border-radius: 5px;
-  background: transparent;
-  color: var(--sn-sys-on-surface);
-  font: inherit;
-  font-size: 12px;
+  --sn-button-icon-size: var(--sn-step-9);
+  --sn-button-radius: var(--sn-radius-sm);
+  --sn-button-border: var(--sn-sys-outline);
+  --sn-button-bg: transparent;
+  --sn-button-color: var(--sn-sys-on-surface);
+  --sn-button-sm-font-size: var(--sn-text-sm);
+  --sn-button-hover-bg: color-mix(in oklch, var(--sn-sys-accent) var(--sn-sys-state-hover-mix), var(--sn-sys-surface-panel));
+  border-color: var(--sn-sys-outline);
   line-height: 1;
-  cursor: pointer;
-}
-pg-workflow-card-inspector .wci-run-chat:hover {
-  background: color-mix(in oklch, var(--sn-sys-accent) var(--sn-sys-state-hover-mix), var(--sn-sys-surface-panel));
 }
 /* U15: icon-only button, label carried solely by [title]; keyboard users get no hover tooltip,
    so a visible focus ring is the equivalent affordance (see .wci-chat-btn note above). */
@@ -382,21 +373,17 @@ pg-workflow-card-inspector .wci-decision-options:empty {
   display: none;
 }
 pg-workflow-card-inspector .wci-decision-option {
-  padding: 5px 10px;
-  border: 1px solid var(--sn-sys-outline);
-  border-radius: 6px;
-  background: var(--sn-sys-surface-panel);
-  color: var(--sn-sys-on-surface);
-  font: inherit;
-  font-size: 11px;
-  cursor: pointer;
-}
-pg-workflow-card-inspector .wci-decision-option:hover:not(:disabled) {
-  background: color-mix(in oklch, var(--sn-sys-accent) var(--sn-sys-state-hover-mix), var(--sn-sys-surface-panel));
+  --sn-button-sm-padding: var(--sn-step-2) var(--sn-step-5);
+  --sn-button-sm-font-size: var(--sn-text-xs);
+  --sn-button-radius: var(--sn-radius-md);
+  --sn-button-border: var(--sn-sys-outline);
+  --sn-button-bg: var(--sn-sys-surface-panel);
+  --sn-button-color: var(--sn-sys-on-surface);
+  --sn-button-hover-bg: color-mix(in oklch, var(--sn-sys-accent) var(--sn-sys-state-hover-mix), var(--sn-sys-surface-panel));
 }
 pg-workflow-card-inspector .wci-decision-option-reject {
-  border-color: color-mix(in oklch, var(--sn-sys-danger) 40%, transparent);
-  color: var(--sn-sys-danger);
+  --sn-button-border: color-mix(in oklch, var(--sn-sys-danger) 40%, transparent);
+  --sn-button-color: var(--sn-sys-danger);
 }
 pg-workflow-card-inspector .wci-decision-text {
   width: 100%;
@@ -417,24 +404,26 @@ pg-workflow-card-inspector .wci-decision-actions {
 }
 pg-workflow-card-inspector .wci-decision-btn {
   flex: 1 1 auto;
-  padding: 6px 10px;
-  border: 1px solid var(--sn-sys-outline);
-  border-radius: 6px;
-  background: transparent;
-  color: var(--sn-sys-on-surface);
-  font: inherit;
-  font-size: 11px;
-  cursor: pointer;
+  --sn-button-sm-padding: var(--sn-step-3) var(--sn-step-5);
+  --sn-button-sm-font-size: var(--sn-text-xs);
+  --sn-button-radius: var(--sn-radius-md);
+  --sn-button-border: var(--sn-sys-outline);
+  --sn-button-bg: transparent;
+  --sn-button-color: var(--sn-sys-on-surface);
+  --sn-button-hover-bg: color-mix(in oklch, var(--sn-sys-accent) var(--sn-sys-state-hover-mix), var(--sn-sys-surface-panel));
 }
 pg-workflow-card-inspector .wci-decision-send {
-  border-color: var(--sn-accent, var(--sn-sys-accent));
-  color: var(--sn-accent, var(--sn-sys-accent));
+  --sn-button-primary-border: var(--sn-accent, var(--sn-sys-accent));
+  --sn-button-primary-bg: transparent;
+  --sn-button-primary-color: var(--sn-accent, var(--sn-sys-accent));
 }
-pg-workflow-card-inspector .wci-decision-btn:hover:not(:disabled) {
-  background: color-mix(in oklch, var(--sn-sys-accent) var(--sn-sys-state-hover-mix), var(--sn-sys-surface-panel));
+pg-workflow-card-inspector .wci-decision-btn:focus-visible,
+pg-workflow-card-inspector .wci-decision-option:focus-visible {
+  outline: var(--sn-sys-focus-ring-width) solid var(--sn-sys-focus-ring);
+  outline-offset: var(--sn-sys-focus-ring-offset);
 }
-pg-workflow-card-inspector .wci-decision-btn:disabled,
-pg-workflow-card-inspector .wci-decision-option:disabled {
+pg-workflow-card-inspector .wci-decision-btn[disabled],
+pg-workflow-card-inspector .wci-decision-option[disabled] {
   opacity: 0.5;
   cursor: default;
 }

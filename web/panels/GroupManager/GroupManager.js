@@ -17,6 +17,8 @@ import './ResourcePolicy.js';
 import './IsolationView.js';
 import './RoutingSimulator.js';
 import { ResourceSections, sectionOf } from './resource-sections.js';
+import { setSelectOptions } from './PolicyRows.js';
+import { APPROVAL_MODES, GmColumnBody, GmColumnHead } from './GroupManagerItems.js';
 import {
   cloneLoadedGroups,
   modelReasoningEfforts,
@@ -29,7 +31,6 @@ import {
 const PROVIDERS = ['codex', 'claude', 'opencode', 'antigravity'];
 const DEFAULT_CHAT_AGENT = 'orchestrator';
 const DEFAULT_ROLE_COLUMNS = ['main', 'orchestrate', 'execute', 'audit', 'consult', 'subagent'];
-const APPROVAL_MODES = ['yolo', 'auto_edit', 'plan'];
 // The tolerances a group role may set (value of the key, in the unit shown): attempts and waits of the work run on its models.
 const TOLERANCE_FIELDS = [
   ['maxAttempts', 'attempts'], ['environmentFailureLimit', 'attempts'], ['orchestratorReturnCap', 'attempts'],
@@ -44,28 +45,11 @@ const GROUPS_SCOPE = {
   operation: 'groups',
 };
 
-function makeElement(tagName, className = '', text = '') {
-  let node = document.createElement(tagName);
-  if (className) node.className = className;
-  if (text !== '') node.textContent = text;
-  return node;
-}
-
-function makeIcon(name) {
-  return makeElement('span', 'material-symbols-outlined', name);
-}
-
-function normalizeAgentColor(value) {
-  let color = typeof value === 'string' ? value.trim() : '';
-  if (!color || color.length > 80) return '';
-  return globalThis.CSS?.supports?.('color', color) ? color : '';
-}
-
-function makeIconButton(className = '') {
-  let button = makeElement('sn-button', className);
-  button.setAttribute('variant', 'icon');
-  return button;
-}
+const PROVIDER_ICONS = {
+  claude: 'hub',
+  opencode: 'route',
+  antigravity: 'rocket_launch',
+};
 
 /**
  * @param {string} key a catalog key with .one and .other forms
@@ -73,14 +57,6 @@ function makeIconButton(className = '') {
  */
 function countText(key, count) {
   return tPortal(`${key}.${count === 1 ? 'one' : 'other'}`, { count });
-}
-
-function makeOption(value, selected = false) {
-  let option = document.createElement('option');
-  option.value = value;
-  option.textContent = value;
-  option.selected = selected;
-  return option;
 }
 
 function emptyRole(group, name) {
@@ -91,6 +67,26 @@ function emptyRole(group, name) {
     max_agents: group.max_agents ?? null,
     timeout: group.timeout ?? null,
   };
+}
+
+function syncModelDependentControls(codexModelsMetadata, provider, activeModel, reasoningEl, serviceTierEl) {
+  if (reasoningEl) {
+    let previousReasoning = reasoningEl.value;
+    let reasoningLevels = modelReasoningEfforts(provider, activeModel, codexModelsMetadata);
+    let nextReasoning = reconcileModelSetting(previousReasoning, reasoningLevels);
+    setSelectOptions(reasoningEl, reasoningLevels, nextReasoning);
+    reasoningEl.hidden = reasoningLevels.length === 0;
+    reasoningEl.disabled = reasoningLevels.length === 0;
+  }
+
+  if (serviceTierEl) {
+    let previousServiceTier = serviceTierEl.value;
+    let serviceTiers = modelServiceTiers(provider, activeModel, codexModelsMetadata);
+    let nextServiceTier = reconcileModelSetting(previousServiceTier, serviceTiers);
+    setSelectOptions(serviceTierEl, serviceTiers, nextServiceTier);
+    serviceTierEl.hidden = serviceTiers.length === 0;
+    serviceTierEl.disabled = serviceTiers.length === 0;
+  }
 }
 
 function setProfiles(role, profiles) {
@@ -105,6 +101,37 @@ export class GroupManager extends Symbiote {
   init$ = {
     groups: [],
     agents: [],
+    hideGroupTabs: true,
+    groupTabItems: [],
+    hasActiveGroup: false,
+    isActiveGroupHostActive: false,
+    canModifyActiveGroup: false,
+    activeDeleteTitle: '',
+    activeDeleteArmedAttr: false,
+    activeDeleteIcon: 'delete',
+    hideGroupAgents: true,
+    groupAgentsHeading: '',
+    groupAgentsDropGroup: false,
+    groupAgentItems: [],
+    hasGroupAgents: false,
+    hideUnassigned: true,
+    unassignedDropGroup: false,
+    unassignedAgentItems: [],
+    hasUnassignedAgents: false,
+    onSetHostActiveGroup: () => {
+      let active = this._activeGroup();
+      if (active) this._setHostActiveGroup(active.name);
+    },
+    onAddRoleColumn: () => {
+      let active = this._activeGroup();
+      if (active) this._addRoleColumn(active);
+    },
+    onCloneGroup: () => this.showCreateForm('', 'clone'),
+    onRenameGroup: () => this.showCreateForm('', 'rename'),
+    onDeleteActiveGroup: () => {
+      let active = this._activeGroup();
+      if (active) this._requestDeleteGroup(`group:${active.name}`);
+    },
   };
 
   _modelsByProvider = {};
@@ -132,6 +159,7 @@ export class GroupManager extends Symbiote {
     region.addEventListener('async-state-retry', () => this.loadGroups());
     this.ref.refreshBtn.onclick = () => this.loadGroups();
     this.ref.newBtn.onclick = () => this.showCreateForm();
+    this.ref.groupTabControl.addEventListener('sn-segmented-change', (event) => this._onGroupTabChange(event));
     this._sections = new ResourceSections(this, {
       switcher: this.ref.sections,
       scope: this.ref.scope,
@@ -271,83 +299,65 @@ export class GroupManager extends Symbiote {
     });
   }
 
+  _onGroupTabChange(event) {
+    let name = /** @type {CustomEvent} */ (event).detail.value;
+    let groups = this.$.groups || [];
+    if (!groups.some(group => group.name === name)) {
+      this.ref.groupTabControl.value = this._activeGroupName ?? '';
+      this.showCreateForm(name);
+      return;
+    }
+    if (this._activeGroupName === name) return;
+    this._activeGroupName = name;
+    this._clearDeleteIntent(false);
+    this.renderBoard();
+  }
+
   _renderGroupTabs(groups, activeGroup) {
     let bar = this.ref.groupTabs;
     if (!bar) return;
-    bar.hidden = !activeGroup && !this._presets.length;
-    // Each tab also takes a dropped agent, which moves it into that group.
-    let tabs = makeElement('sn-segmented-control');
-    if (activeGroup) tabs.setAttribute('value', activeGroup.name);
     let names = new Set([...this._presets, ...groups.map(group => group.name)]);
-    tabs.replaceChildren(...[...names].map(name => {
-      let group = groups.find(group => group.name === name);
+    let cloudAgents = this._cloudAgents();
+    let groupTabItems = [...names].map((name) => {
+      let group = groups.find(item => item.name === name);
       if (!group) {
-        let setup = makeElement('button', '', name + ' +');
-        setup.type = 'button';
-        setup.value = name;
-        setup.title = tPortal('hostControl.setup', { name });
-        return setup;
+        return {
+          value: name,
+          label: `${name} +`,
+          title: tPortal('hostControl.setup', { name }),
+          dropGroup: '',
+          isHostActive: false,
+        };
       }
-      let tab = makeElement('button', '', group.name);
-      tab.type = 'button';
-      tab.value = group.name;
-      if (!this._cloudAgents()) tab.dataset.agentDropGroup = group.name;
-      if (group.name === this._hostActiveGroup) tab.dataset.hostActive = '';
-      return tab;
-    }));
-    tabs.addEventListener('sn-segmented-change', (event) => {
-      let name = /** @type {CustomEvent} */ (event).detail.value;
-      if (!groups.some(group => group.name === name)) {
-        tabs.setAttribute('value', this._activeGroupName ?? '');
-        this.showCreateForm(name);
-        return;
-      }
-      if (this._activeGroupName === name) return;
-      this._activeGroupName = name;
-      this._clearDeleteIntent(false);
-      this.renderBoard();
+      return {
+        value: group.name,
+        label: group.name,
+        title: '',
+        dropGroup: cloudAgents ? '' : group.name,
+        isHostActive: group.name === this._hostActiveGroup,
+      };
     });
-
-    if (!activeGroup) {
-      bar.replaceChildren(tabs);
-      return;
+    let deleteArmed = activeGroup ? this._pendingDeleteGroup === `group:${activeGroup.name}` : false;
+    let canModifyActiveGroup = Boolean(
+      activeGroup
+      && !this._presets.includes(activeGroup.name)
+      && activeGroup.name !== this._hostActiveGroup,
+    );
+    this.set$({
+      hideGroupTabs: !activeGroup && !this._presets.length,
+      groupTabItems,
+      hasActiveGroup: Boolean(activeGroup),
+      isActiveGroupHostActive: Boolean(activeGroup && activeGroup.name === this._hostActiveGroup),
+      canModifyActiveGroup,
+      activeDeleteTitle: activeGroup
+        ? tPortal(deleteArmed ? 'groupBoard.deleteConfirm' : 'groupBoard.delete', { name: activeGroup.name })
+        : '',
+      activeDeleteArmedAttr: deleteArmed ? 'true' : false,
+      activeDeleteIcon: deleteArmed ? 'delete_forever' : 'delete',
+    });
+    if (this.ref.groupTabControl) {
+      this.ref.groupTabControl.value = activeGroup ? activeGroup.name : '';
     }
-    let actions = makeElement('div', 'gm-group-tabs-actions');
-    let activeControl;
-    if (activeGroup.name === this._hostActiveGroup) {
-      activeControl = makeElement('sn-badge', '', tPortal('groupBoard.active'));
-      activeControl.setAttribute('variant', 'success');
-    } else {
-      activeControl = makeElement('sn-button', '', tPortal('groupBoard.setActive'));
-      activeControl.setAttribute('size', 'sm');
-      activeControl.setAttribute('variant', 'ghost');
-      activeControl.onclick = () => this._setHostActiveGroup(activeGroup.name);
-    }
-
-    let addRoleButton = makeElement('sn-button', '', tPortal('groupBoard.addRole'));
-    addRoleButton.setAttribute('size', 'sm');
-    addRoleButton.setAttribute('variant', 'ghost');
-    addRoleButton.onclick = () => this._addRoleColumn(activeGroup);
-
-    let deleteArmed = this._pendingDeleteGroup === `group:${activeGroup.name}`;
-    let deleteButton = makeIconButton('gm-column-delete');
-    deleteButton.title = tPortal(deleteArmed ? 'groupBoard.deleteConfirm' : 'groupBoard.delete', { name: activeGroup.name });
-    if (deleteArmed) deleteButton.dataset.deleteArmed = 'true';
-    deleteButton.replaceChildren(makeIcon(deleteArmed ? 'delete_forever' : 'delete'));
-    deleteButton.onclick = () => this._requestDeleteGroup(`group:${activeGroup.name}`);
-
-    let copyButton = action => {
-      let control = makeElement('sn-button', '', tPortal('hostControl.' + action));
-      control.setAttribute('size', 'sm');
-      control.setAttribute('variant', 'ghost');
-      control.onclick = () => this.showCreateForm('', action);
-      return control;
-    };
-    actions.replaceChildren(activeControl, addRoleButton, copyButton('clone'));
-    if (!this._presets.includes(activeGroup.name) && activeGroup.name !== this._hostActiveGroup) {
-      actions.append(copyButton('rename'), deleteButton);
-    }
-    bar.replaceChildren(tabs, actions);
   }
 
   async _setHostActiveGroup(groupName) {
@@ -386,8 +396,16 @@ export class GroupManager extends Symbiote {
     if (groups.length === 0) {
       this._renderGroupTabs([], null);
       this.ref.board.setBoard({ columns: [] });
-      this.ref.groupAgents.hidden = true;
-      this.ref.unassigned.hidden = true;
+      this.set$({
+        hideGroupAgents: true,
+        groupAgentsDropGroup: false,
+        groupAgentItems: [],
+        hasGroupAgents: false,
+        hideUnassigned: true,
+        unassignedDropGroup: false,
+        unassignedAgentItems: [],
+        hasUnassignedAgents: false,
+      });
       return;
     }
 
@@ -408,19 +426,23 @@ export class GroupManager extends Symbiote {
     }, {
       renderColumnHeader: (column) => {
         let roleCol = this._findGroup(column.raw.groupName);
-        if (!roleCol) return null;
-        let rendered = this._renderColumn(roleCol);
-        return rendered.querySelector('.gm-column-head');
+        return roleCol ? this._createColumnHead(roleCol) : null;
       },
       renderColumnBody: (column) => {
         let roleCol = this._findGroup(column.raw.groupName);
-        if (!roleCol) return null;
-        let rendered = this._renderColumn(roleCol);
-        return Array.from(rendered.children).slice(1);
+        return roleCol ? this._createColumnBody(roleCol) : null;
       },
     });
-    if (this._cloudAgents()) this.ref.groupAgents.hidden = true;
-    else this._renderGroupAgents(activeGroup);
+    if (this._cloudAgents()) {
+      this.set$({
+        hideGroupAgents: true,
+        groupAgentsDropGroup: false,
+        groupAgentItems: [],
+        hasGroupAgents: false,
+      });
+    } else {
+      this._renderGroupAgents(activeGroup);
+    }
     this._renderUnassignedAgents(groups);
     this._bindBoard();
   }
@@ -462,270 +484,119 @@ export class GroupManager extends Symbiote {
   // Agents belong to a group, not to one of its role columns, so they stand above the board.
   _renderGroupAgents(group) {
     let agents = this._groupAgents(group);
-    this._renderAgentStrip(this.ref.groupAgents, {
-      heading: `${tPortal('text.agents')}: ${group.name}`,
-      agents,
-      groupName: group.name,
+    this.set$({
+      hideGroupAgents: false,
+      groupAgentsHeading: `${tPortal('text.agents')}: ${group.name}`,
+      groupAgentsDropGroup: group.name,
+      groupAgentItems: agents.map(agent => this._agentCardItem(agent, group.name)),
+      hasGroupAgents: agents.length > 0,
     });
-    this.ref.groupAgents.hidden = false;
   }
 
   _renderUnassignedAgents(groups) {
     let agents = this._unassignedAgents(groups);
-    let panel = this.ref.unassigned;
-    panel.hidden = !agents.length && !this._cloudAgents();
-    if (panel.hidden) {
-      panel.replaceChildren();
-      return;
-    }
-    this._renderAgentStrip(panel, {
-      heading: tPortal('groups.unassignedAgents'),
-      agents,
-      groupName: null,
+    let hidden = !agents.length && !this._cloudAgents();
+    this.set$({
+      hideUnassigned: hidden,
+      unassignedDropGroup: hidden ? false : 'none',
+      unassignedAgentItems: hidden ? [] : agents.map(agent => this._agentCardItem(agent, null)),
+      hasUnassignedAgents: agents.length > 0,
     });
   }
 
-  _renderAgentStrip(panel, { heading, agents, groupName }) {
-    let label = makeElement('sn-section-header');
-    label.setAttribute('heading', heading);
-    let list = makeElement('div', 'gm-agent-list gm-agent-list-pool');
-    list.dataset.agentDropGroup = groupName || 'none';
-    list.replaceChildren(
-      ...(agents.length
-        ? agents.map(agent => this._renderAgent(agent, groupName))
-        : [makeElement('div', 'gm-agent-empty', tPortal('groupBoard.dropAgents'))]),
-    );
-    panel.replaceChildren(label, list);
+  _agentCardItem(agent, groupName) {
+    let isDefaultChat = agent.slug === DEFAULT_CHAT_AGENT;
+    return {
+      slug: agent.slug,
+      groupName: groupName || 'none',
+      icon: agent.icon || 'smart_toy',
+      color: agent.color || '',
+      roleLabel: agent.role || tPortal('groupBoard.agentRole'),
+      isDefaultChat,
+      defaultChatLabel: isDefaultChat ? tPortal('groupBoard.defaultChat') : '',
+      editTitle: tPortal('groupBoard.editAgent', { slug: agent.slug }),
+    };
   }
 
-  _renderColumn(group) {
+  _profileCardItem(group, profile, index) {
+    let provider = profile.provider || group.provider || 'codex';
+    let model = profile.model || group.model || 'default';
+    return {
+      groupName: group.name,
+      index: String(index),
+      providerLabel: profile.label || provider,
+      model,
+      iconName: PROVIDER_ICONS[provider] || 'terminal',
+      settingSummary: profileSettingSummary(profile) || '',
+      inherited: Boolean(profile.inherited),
+      removeTitle: tPortal('text.removeProfile'),
+    };
+  }
+
+  _createColumnHead(group) {
     let profiles = this._profilesFor(group);
-    let rotation = group.rotation_mode || 'error_fallback';
-
-    let column = makeElement('section', 'gm-column');
-    column.dataset.group = group.name;
-    column.dataset.status = group.status || 'idle';
-
-    let header = makeElement('header', 'gm-column-head');
-    let titleWrap = document.createElement('div');
-    let title = makeElement('h2', '', group.name);
-    let description = group.description ? makeElement('p', 'gm-description', group.description) : null;
-    let meta = makeElement('div', 'gm-meta');
-    meta.append(makeElement('span', '', group.model_tier || tPortal('groupBoard.resourceGroup')));
-    meta.append(makeElement('span', '', countText('groupBoard.models', profiles.length)));
-    if (group.max_agents) meta.append(makeElement('span', '', tPortal('groupBoard.maxAgents', { count: group.max_agents })));
-    if (group.policy) meta.append(makeElement('span', '', group.policy));
-    if (group.approval_mode) meta.append(makeElement('span', '', group.approval_mode));
-    if (group.timeout) meta.append(makeElement('span', '', `${group.timeout}s`));
-    titleWrap.replaceChildren(...[title, description, meta].filter(Boolean));
-
+    let metaChips = [
+      group.model_tier || tPortal('groupBoard.resourceGroup'),
+      countText('groupBoard.models', profiles.length),
+      ...(group.max_agents ? [tPortal('groupBoard.maxAgents', { count: group.max_agents })] : []),
+      ...(group.policy ? [group.policy] : []),
+      ...(group.approval_mode ? [group.approval_mode] : []),
+      ...(group.timeout ? [`${group.timeout}s`] : []),
+    ].map(text => ({ text }));
     let deleteArmed = this._pendingDeleteGroup === group.name;
-    if (deleteArmed) column.dataset.deleteArmed = 'true';
+    let head = new GmColumnHead();
+    head.$ = {
+      groupName: group.name,
+      description: group.description || '',
+      metaChips,
+      // A default role column is always part of a group: deleting it would only bring it back.
+      canDelete: !DEFAULT_ROLE_COLUMNS.includes(group.name),
+      deleteTitle: tPortal(deleteArmed ? 'groupBoard.deleteConfirm' : 'groupBoard.delete', { name: group.name }),
+      deleteArmedAttr: deleteArmed ? 'true' : false,
+      deleteIcon: deleteArmed ? 'delete_forever' : 'delete',
+    };
+    return head;
+  }
 
-    let deleteButton = makeIconButton('gm-column-delete');
-    deleteButton.title = tPortal(deleteArmed ? 'groupBoard.deleteConfirm' : 'groupBoard.delete', { name: group.name });
-    deleteButton.dataset.deleteGroup = group.name;
-    if (deleteArmed) deleteButton.dataset.deleteArmed = 'true';
-    deleteButton.replaceChildren(makeIcon(deleteArmed ? 'delete_forever' : 'delete'));
-    // A default role column is always part of a group: deleting it would only bring it back.
-    header.replaceChildren(...[titleWrap, DEFAULT_ROLE_COLUMNS.includes(group.name) ? null : deleteButton].filter(Boolean));
-
-    let config = makeElement('div', 'gm-column-config');
-    let rotationLabel = document.createElement('label');
-    let rotationText = makeElement('span', '', tPortal('text.rotation'));
-    let rotationSelect = document.createElement('select');
-    rotationSelect.dataset.field = 'rotation_mode';
-    rotationSelect.dataset.group = group.name;
-    rotationSelect.replaceChildren(
-      makeOption('error_fallback', rotation === 'error_fallback'),
-      makeOption('round_robin', rotation === 'round_robin'),
-    );
-    rotationSelect.options[0].textContent = tPortal('text.fallbackOnError');
-    rotationSelect.options[1].textContent = tPortal('text.taskRoundRobin');
-    rotationLabel.replaceChildren(rotationText, rotationSelect);
-
-    let maxLabel = document.createElement('label');
-    let maxText = makeElement('span', '', tPortal('text.max'));
-    let maxInput = document.createElement('input');
-    maxInput.dataset.field = 'max_agents';
-    maxInput.dataset.group = group.name;
-    maxInput.type = 'number';
-    maxInput.min = '1';
-    maxInput.value = group.max_agents || '';
-    maxInput.placeholder = tPortal('groupBoard.unlimited');
-    maxLabel.replaceChildren(maxText, maxInput);
-
-    let approvalLabel = document.createElement('label');
-    let approvalText = makeElement('span', '', tPortal('groupBoard.access'));
-    let approvalSelect = document.createElement('select');
-    approvalSelect.dataset.field = 'approval_mode';
-    approvalSelect.dataset.group = group.name;
-    approvalSelect.replaceChildren(...APPROVAL_MODES.map(mode => makeOption(mode, mode === group.approval_mode)));
-    approvalLabel.replaceChildren(approvalText, approvalSelect);
-
-    let timeoutLabel = document.createElement('label');
-    let timeoutText = makeElement('span', '', tPortal('groupBoard.timeout'));
-    let timeoutInput = document.createElement('input');
-    timeoutInput.dataset.field = 'timeout';
-    timeoutInput.dataset.group = group.name;
-    timeoutInput.type = 'number';
-    timeoutInput.min = '0';
-    timeoutInput.value = group.timeout || '';
-    timeoutInput.placeholder = tPortal('groupBoard.default');
-    timeoutLabel.replaceChildren(timeoutText, timeoutInput);
-
-    config.replaceChildren(rotationLabel, maxLabel, approvalLabel, timeoutLabel);
-
-    let tolerances = makeElement('details', 'gm-tolerances');
-    let tolerancesTitle = document.createElement('summary');
-    tolerancesTitle.textContent = tPortal('groupBoard.tolerances');
-    tolerances.replaceChildren(tolerancesTitle, ...TOLERANCE_FIELDS.map(([key, unit]) => {
-      let label = document.createElement('label');
-      let text = makeElement('span', '', tPortal(`groupBoard.tolerance.${key}`));
-      let input = document.createElement('input');
-      input.type = 'number';
-      input.min = '1';
-      input.dataset.tolerance = key;
-      input.dataset.group = group.name;
-      input.value = group.tolerances?.[key] ?? '';
-      input.placeholder = tPortal('groupBoard.default');
-      input.title = unit === 'ms' ? tPortal('groupBoard.toleranceMs') : tPortal('groupBoard.toleranceCount');
-      label.replaceChildren(text, input);
-      return label;
-    }));
-    config.append(tolerances);
-
-    let profileList = makeElement('div', 'gm-profile-list');
-    profileList.dataset.dropGroup = group.name;
-    profileList.replaceChildren(
-      ...profiles.map((profile, index) => this._renderProfile(group, profile, index)),
-    );
-    if (!profiles.length) {
-      profileList.append(makeElement('div', 'gm-agent-empty', tPortal('hostControl.missing')));
-    }
-
+  _createColumnBody(group) {
+    let profiles = this._profilesFor(group);
     let providers = this._providers ?? PROVIDERS;
     let provider = profiles[0]?.provider ?? group.provider;
     let addProvider = providers.includes(provider) ? provider : providers[0] || '';
     let addModels = addProvider ? this._modelsFor(addProvider) : [];
-    let addProfile = makeElement('div', 'gm-add-profile');
-    addProfile.dataset.provider = addProvider;
-    let providerSelect = document.createElement('select');
-    providerSelect.dataset.addProvider = group.name;
-    providerSelect.setAttribute('aria-label', tPortal('groupBoard.provider'));
-    providerSelect.replaceChildren(...providers.map(p => makeOption(p, p === addProvider)));
-
-    let modelSelect = document.createElement('select');
-    modelSelect.dataset.addModel = group.name;
-    modelSelect.setAttribute('aria-label', tPortal('groupBoard.model'));
-    modelSelect.replaceChildren(...addModels.map(m => makeOption(m)));
-
     let activeModel = addModels[0] || 'default';
-
-    let reasoningSelect = document.createElement('select');
-    reasoningSelect.dataset.addReasoning = group.name;
-    reasoningSelect.title = tPortal('groupBoard.reasoningEffort');
-    let reasoningLevels = modelReasoningEfforts(addProvider, activeModel, this._codexModelsMetadata);
-    reasoningSelect.replaceChildren(...reasoningLevels.map(level => makeOption(level)));
-    reasoningSelect.hidden = reasoningLevels.length === 0;
-    reasoningSelect.disabled = reasoningLevels.length === 0;
-
-    let serviceTierSelect = document.createElement('select');
-    serviceTierSelect.dataset.addServiceTier = group.name;
-    serviceTierSelect.title = tPortal('groupBoard.serviceTier');
-    let serviceTiers = modelServiceTiers(addProvider, activeModel, this._codexModelsMetadata);
-    serviceTierSelect.replaceChildren(...serviceTiers.map(tier => makeOption(tier)));
-    serviceTierSelect.hidden = serviceTiers.length === 0;
-    serviceTierSelect.disabled = serviceTiers.length === 0;
-
-    let addButton = makeIconButton();
-    addButton.title = tPortal('groupBoard.addProfile');
-    addButton.dataset.addProfile = group.name;
-    addButton.replaceChildren(makeIcon('add'));
-    addProfile.replaceChildren(providerSelect, modelSelect, reasoningSelect, serviceTierSelect, addButton);
-
-    column.replaceChildren(header, config, profileList, addProfile);
-    if (this._cloudAgents()) {
-      let active = this._activeGroup();
-      let agents = this.$.agents.filter(agent => this._agentColumn(agent, active) === group.name);
-      let list = makeElement('div', 'gm-agent-list');
-      list.dataset.agentDropGroup = group.name;
-      list.replaceChildren(...agents.map(agent => this._renderAgent(agent, group.name)));
-      if (!agents.length) list.append(makeElement('div', 'gm-agent-empty', tPortal('groupBoard.dropAgents')));
-      column.append(list);
-    }
-    return column;
-  }
-
-  _renderAgent(agent, groupName) {
-    let card = makeElement('article', 'gm-agent-card');
-    card.draggable = true;
-    card.dataset.agentSlug = agent.slug;
-    card.dataset.agentGroup = groupName || 'none';
-    if (agent.slug === DEFAULT_CHAT_AGENT) card.dataset.defaultChat = 'true';
-
-    let iconWrap = makeElement('div', 'gm-agent-icon');
-    let color = normalizeAgentColor(agent.color);
-    if (color) iconWrap.style.setProperty('--gm-agent-color', color);
-    iconWrap.replaceChildren(makeIcon(agent.icon || 'smart_toy'));
-
-    let main = makeElement('div', 'gm-agent-main');
-    let slug = makeElement('div', 'gm-agent-slug', agent.slug);
-    let meta = makeElement('div', 'gm-agent-meta');
-    meta.append(makeElement('span', '', agent.role || tPortal('groupBoard.agentRole')));
-    if (agent.slug === DEFAULT_CHAT_AGENT) {
-      meta.append(makeElement('span', 'gm-agent-default', tPortal('groupBoard.defaultChat')));
-    }
-    main.replaceChildren(slug, meta);
-
-    let editButton = makeIconButton('gm-agent-edit');
-    editButton.title = tPortal('groupBoard.editAgent', { slug: agent.slug });
-    editButton.dataset.agentEdit = agent.slug;
-    editButton.draggable = false;
-    editButton.replaceChildren(makeIcon('edit_note'));
-
-    card.replaceChildren(iconWrap, main, editButton);
-    return card;
-  }
-
-  _renderProfile(group, profile, index) {
-    let provider = profile.provider || group.provider || 'codex';
-    let model = profile.model || group.model || 'default';
-    let card = makeElement('article', `gm-profile ${profile.inherited ? 'inherited' : ''}`.trim());
-    card.draggable = !profile.inherited;
-    card.dataset.group = group.name;
-    card.dataset.index = String(index);
-
-    let iconName = provider === 'claude'
-      ? 'hub'
-      : provider === 'opencode'
-        ? 'route'
-        : provider === 'antigravity'
-          ? 'rocket_launch'
-          : 'terminal';
-    let iconWrap = makeElement('div', 'gm-profile-icon');
-    iconWrap.replaceChildren(makeIcon(iconName));
-
-    let main = makeElement('div', 'gm-profile-main');
-    let providerNode = makeElement('div', 'gm-profile-provider', profile.label || provider);
-    let modelNode = makeElement('div', 'gm-profile-model', model);
-    modelNode.title = model;
-    let settingSummary = profileSettingSummary(profile);
-    let detailNode = settingSummary ? makeElement('div', 'gm-profile-meta-line', settingSummary) : null;
-    main.replaceChildren(...[providerNode, modelNode, detailNode].filter(Boolean));
-
-    if (profile.inherited) {
-      card.replaceChildren(iconWrap, main);
-      return card;
-    }
-
-    let removeButton = makeIconButton('gm-profile-remove');
-    removeButton.title = tPortal('text.removeProfile');
-    removeButton.dataset.removeGroup = group.name;
-    removeButton.dataset.removeIndex = String(index);
-    removeButton.replaceChildren(makeIcon('close'));
-    card.replaceChildren(iconWrap, main, removeButton);
-    return card;
+    let showAgents = this._cloudAgents();
+    let active = showAgents ? this._activeGroup() : null;
+    let agents = showAgents
+      ? (this.$.agents || []).filter(agent => this._agentColumn(agent, active) === group.name)
+      : [];
+    let body = new GmColumnBody();
+    body.$ = {
+      groupName: group.name,
+      rotationMode: group.rotation_mode || 'error_fallback',
+      maxAgents: group.max_agents ? String(group.max_agents) : '',
+      approvalMode: APPROVAL_MODES.includes(group.approval_mode) ? group.approval_mode : APPROVAL_MODES[0],
+      timeout: group.timeout ? String(group.timeout) : '',
+      tolerances: TOLERANCE_FIELDS.map(([key, unit]) => ({
+        key,
+        groupName: group.name,
+        label: tPortal(`groupBoard.tolerance.${key}`),
+        value: group.tolerances?.[key] ?? '',
+        title: unit === 'ms' ? tPortal('groupBoard.toleranceMs') : tPortal('groupBoard.toleranceCount'),
+      })),
+      profiles: profiles.map((profile, index) => this._profileCardItem(group, profile, index)),
+      hasProfiles: profiles.length > 0,
+      addProvider,
+      providers,
+      addModels,
+      reasoningLevels: modelReasoningEfforts(addProvider, activeModel, this._codexModelsMetadata),
+      serviceTiers: modelServiceTiers(addProvider, activeModel, this._codexModelsMetadata),
+      showAgents,
+      agentDropGroupAttr: showAgents ? group.name : false,
+      agents: agents.map(agent => this._agentCardItem(agent, group.name)),
+      hasAgents: agents.length > 0,
+    };
+    return body;
   }
 
   _bindBoard() {
@@ -775,24 +646,7 @@ export class GroupManager extends Symbiote {
         let serviceTierEl = this.ref.board.querySelector(`[data-add-service-tier="${CSS.escape(modelEl.dataset.addModel)}"]`);
         let provider = providerEl?.value || 'codex';
         let activeModel = modelEl.value || 'default';
-
-        if (reasoningEl) {
-          let previousReasoning = reasoningEl.value;
-          let reasoningLevels = modelReasoningEfforts(provider, activeModel, this._codexModelsMetadata);
-          reasoningEl.replaceChildren(...reasoningLevels.map(level => makeOption(level)));
-          reasoningEl.hidden = reasoningLevels.length === 0;
-          reasoningEl.disabled = reasoningLevels.length === 0;
-          reasoningEl.value = reconcileModelSetting(previousReasoning, reasoningLevels);
-        }
-
-        if (serviceTierEl) {
-          let previousServiceTier = serviceTierEl.value;
-          let serviceTiers = modelServiceTiers(provider, activeModel, this._codexModelsMetadata);
-          serviceTierEl.replaceChildren(...serviceTiers.map(tier => makeOption(tier)));
-          serviceTierEl.hidden = serviceTiers.length === 0;
-          serviceTierEl.disabled = serviceTiers.length === 0;
-          serviceTierEl.value = reconcileModelSetting(previousServiceTier, serviceTiers);
-        }
+        syncModelDependentControls(this._codexModelsMetadata, provider, activeModel, reasoningEl, serviceTierEl);
       };
     });
 
@@ -914,31 +768,14 @@ export class GroupManager extends Symbiote {
   _syncAddProfileControls(providerEl, modelEl, reasoningEl, serviceTierEl) {
     let provider = providerEl?.value || 'codex';
     let previousModel = modelEl.value;
-    let previousReasoning = reasoningEl?.value;
-    let previousServiceTier = serviceTierEl?.value;
     let models = this._modelsFor(provider);
-    modelEl.replaceChildren(...models.map(m => makeOption(m)));
-    modelEl.value = models.includes(previousModel) ? previousModel : (models[0] || '');
+    let nextModel = models.includes(previousModel) ? previousModel : (models[0] || '');
+    setSelectOptions(modelEl, models, nextModel);
     let addProfile = providerEl.closest?.('.gm-add-profile');
     if (addProfile) addProfile.dataset.provider = provider;
 
     let activeModel = modelEl.value || 'default';
-
-    if (reasoningEl) {
-      let reasoningLevels = modelReasoningEfforts(provider, activeModel, this._codexModelsMetadata);
-      reasoningEl.replaceChildren(...reasoningLevels.map(level => makeOption(level)));
-      reasoningEl.hidden = reasoningLevels.length === 0;
-      reasoningEl.disabled = reasoningLevels.length === 0;
-      reasoningEl.value = reconcileModelSetting(previousReasoning, reasoningLevels);
-    }
-
-    if (serviceTierEl) {
-      let serviceTiers = modelServiceTiers(provider, activeModel, this._codexModelsMetadata);
-      serviceTierEl.replaceChildren(...serviceTiers.map(tier => makeOption(tier)));
-      serviceTierEl.hidden = serviceTiers.length === 0;
-      serviceTierEl.disabled = serviceTiers.length === 0;
-      serviceTierEl.value = reconcileModelSetting(previousServiceTier, serviceTiers);
-    }
+    syncModelDependentControls(this._codexModelsMetadata, provider, activeModel, reasoningEl, serviceTierEl);
   }
 
   _normalProfiles(group) {

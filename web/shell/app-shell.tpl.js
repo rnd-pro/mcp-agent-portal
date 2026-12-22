@@ -1,6 +1,16 @@
+import { html } from '@symbiotejs/symbiote';
 import { PORTAL_THEME_ATTRIBUTES } from '../common/theme-defaults.js';
 
-export default /* html */ `
+export default html`
+<div id="version-warning-banner" class="app-version-banner" role="alert" hidden ${{
+    '@hidden': 'versionBannerHidden',
+    onclick: 'onVersionReload',
+  }}>
+  <span class="material-symbols-outlined app-version-banner-icon" aria-hidden="true">warning</span>
+  <span ${{ textContent: 'versionBannerPrefix' }}></span>
+  <a href="#" class="app-version-banner-link" ${{ textContent: 'versionBannerAction', onclick: 'onVersionReload' }}></a>
+  <span>.</span>
+</div>
 <header class="app-topbar">
   <div class="topbar-left">
     <span class="material-symbols-outlined app-title-icon">hub</span>
@@ -12,7 +22,11 @@ export default /* html */ `
     <span id="active-project-path">Workspace not selected</span>
   </div>
   <div class="topbar-right">
-    <button ref="saveRetry" class="ui-save-retry" type="button" hidden></button>
+    <sn-button ref="saveRetry" class="shell-save-retry" size="sm" process-inner-html="false" hidden ${{
+    '@hidden': 'saveRetryHidden',
+    '@title': 'saveRetryTitle',
+    onclick: 'onSaveRetry',
+  }}><span ${{ textContent: 'saveRetryLabel' }}></span></sn-button>
     <details class="desktop-update-control" ref="desktopUpdate" hidden>
       <summary>
         <span class="material-symbols-outlined" data-update-icon aria-hidden="true">info</span>

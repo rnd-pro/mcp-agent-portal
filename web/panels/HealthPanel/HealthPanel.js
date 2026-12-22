@@ -2,6 +2,7 @@
 import Symbiote from '@symbiotejs/symbiote';
 import { api, state, events } from '../../explorer-context.js';
 import { tPortal } from '../../common/localization.js';
+import './HealthPanelItems.js';
 import template from './HealthPanel.tpl.js';
 import css from './HealthPanel.css.js';
 import 'symbiote-ui/ui/display';
@@ -14,9 +15,25 @@ const GRADE_KEYS = {
   critical: 'health.grade.critical',
 };
 
+function makeMetric(label, value, isWarning = false) {
+  return {
+    label,
+    value: String(value),
+    status: isWarning ? 'warning' : '',
+  };
+}
+
 export class HealthPanel extends Symbiote {
   init$ = {
     loaded: false,
+    showEmpty: true,
+    emptyMessage: tPortal('health.analyzing'),
+    emptyClass: 'pg-pulse',
+    scoreText: '',
+    scoreClassName: 'pg-health-score',
+    gradeLabel: '',
+    metricCards: [],
+    noteText: '',
   };
 
   _teardown = new AbortController();
@@ -32,103 +49,78 @@ export class HealthPanel extends Symbiote {
   }
 
   async _loadHealth() {
-    if (!this.$.loaded) {
-      this._renderEmpty(tPortal('health.analyzing'), 'pg-pulse');
+    if (this.$.loaded) return;
+    this.set$({
+      showEmpty: true,
+      emptyMessage: tPortal('health.analyzing'),
+      emptyClass: 'pg-pulse',
+      noteText: '',
+    });
 
-      try {
-        const data = await api('/api/analysis-summary');
-        this.$.loaded = true;
+    try {
+      let data = await api('/api/analysis-summary');
+      this.$.loaded = true;
 
-        const score = data.healthScore ?? data.score ?? '?';
-        const scoreClass = score >= 80 ? 'good' : score >= 50 ? 'warning' : 'critical';
-        const grade = data.grade || tPortal(GRADE_KEYS[scoreClass]);
-        const skeletonStats = state.skeleton?.s || {};
-        const files = skeletonStats.files || Object.keys(state.skeleton?.X || {}).length || '—';
-        const functions = skeletonStats.functions || 0;
-        const classes = skeletonStats.classes || 0;
-        const exportsCount = Object.values(state.skeleton?.X || {}).reduce((sum, exports) => sum + exports.length, 0);
+      let score = data.healthScore ?? data.score ?? '?';
+      let scoreClass = score >= 80 ? 'good' : score >= 50 ? 'warning' : 'critical';
+      let grade = data.grade || tPortal(GRADE_KEYS[scoreClass]);
+      let skeletonStats = state.skeleton?.s || {};
+      let files = skeletonStats.files || Object.keys(state.skeleton?.X || {}).length || '—';
+      let functions = skeletonStats.functions || 0;
+      let classes = skeletonStats.classes || 0;
+      let exportsCount = Object.values(state.skeleton?.X || {}).reduce((sum, exports) => sum + exports.length, 0);
 
-        let grid = document.createElement('div');
-        grid.className = 'pg-health-grid';
-        grid.replaceChildren(
-          this._scoreCard(score, scoreClass, grade),
-          this._metricCard('code', tPortal('text.code'), [
-            this._metric(tPortal('health.sourceFiles'), files),
-            this._metric(tPortal('health.functions'), functions),
-            this._metric(tPortal('health.classes'), classes),
-            this._metric(tPortal('graph.info.exports'), exportsCount),
-          ]),
-          this._metricCard('bug_report', tPortal('paneHeader.issues'), [
-            this._metric(tPortal('health.complexity'), data.complexity || 0, data.complexity > 200),
-            this._metric(tPortal('health.jsdocIssues'), data.jsdocIssues || 0, data.jsdocIssues > 10),
-            this._metric(tPortal('health.undocumented'), data.undocumented || 0, data.undocumented > 5),
-          ]),
-          this._metricCard('speed', tPortal('paneHeader.cachePerformance'), [
-            this._metric(tPortal('health.cacheHits'), data.cache?.hits ?? '—'),
-            this._metric(tPortal('health.cacheMisses'), data.cache?.misses ?? '—'),
-            this._metric(tPortal('health.hitRate'), data.cache ? `${Math.round(data.cache.hits / (data.cache.hits + data.cache.misses) * 100)}%` : '—'),
-          ]),
-        );
+      let hitRate = data.cache
+        ? `${Math.round(data.cache.hits / (data.cache.hits + data.cache.misses) * 100)}%`
+        : '—';
 
-        let children = /** @type {HTMLElement[]} */ ([grid]);
-        if (data.note) children.push(this._note(data.note));
-        this.ref.content.replaceChildren(...children);
-      } catch (err) {
-        this._renderEmpty(tPortal('text.errorWithMessage', { message: err.message }), 'pg-health-error');
-      }
+      this.set$({
+        showEmpty: false,
+        emptyMessage: '',
+        emptyClass: '',
+        scoreText: String(score),
+        scoreClassName: `pg-health-score ${scoreClass}`,
+        gradeLabel: tPortal('health.score', { grade }),
+        metricCards: [
+          {
+            icon: 'code',
+            title: tPortal('text.code'),
+            metrics: [
+              makeMetric(tPortal('health.sourceFiles'), files),
+              makeMetric(tPortal('health.functions'), functions),
+              makeMetric(tPortal('health.classes'), classes),
+              makeMetric(tPortal('graph.info.exports'), exportsCount),
+            ],
+          },
+          {
+            icon: 'bug_report',
+            title: tPortal('paneHeader.issues'),
+            metrics: [
+              makeMetric(tPortal('health.complexity'), data.complexity || 0, data.complexity > 200),
+              makeMetric(tPortal('health.jsdocIssues'), data.jsdocIssues || 0, data.jsdocIssues > 10),
+              makeMetric(tPortal('health.undocumented'), data.undocumented || 0, data.undocumented > 5),
+            ],
+          },
+          {
+            icon: 'speed',
+            title: tPortal('paneHeader.cachePerformance'),
+            metrics: [
+              makeMetric(tPortal('health.cacheHits'), data.cache?.hits ?? '—'),
+              makeMetric(tPortal('health.cacheMisses'), data.cache?.misses ?? '—'),
+              makeMetric(tPortal('health.hitRate'), hitRate),
+            ],
+          },
+        ],
+        noteText: data.note || '',
+      });
+    } catch (err) {
+      this.set$({
+        showEmpty: true,
+        emptyMessage: tPortal('text.errorWithMessage', { message: err.message }),
+        emptyClass: 'pg-health-error',
+        noteText: '',
+      });
     }
-  }
-
-  _metric(label, value, isWarning = false) {
-    let metric = document.createElement('sn-metric');
-    if (isWarning) metric.setAttribute('status', 'warning');
-    let labelEl = document.createElement('span');
-    labelEl.slot = 'label';
-    labelEl.textContent = label;
-    let valueEl = document.createElement('span');
-    valueEl.slot = 'value';
-    valueEl.textContent = String(value);
-    metric.replaceChildren(labelEl, valueEl);
-    return metric;
-  }
-
-  _renderEmpty(message, className = '') {
-    let empty = document.createElement('sn-empty-state');
-    empty.textContent = message;
-    if (className) empty.className = className;
-    this.ref.content.replaceChildren(empty);
-  }
-
-  _scoreCard(score, scoreClass, grade) {
-    let card = document.createElement('sn-card');
-    card.className = 'pg-health-score-card';
-    let scoreEl = document.createElement('div');
-    scoreEl.className = `pg-health-score ${scoreClass}`;
-    scoreEl.textContent = String(score);
-    let label = document.createElement('div');
-    label.className = 'pg-health-score-label';
-    label.textContent = tPortal('health.score', { grade });
-    card.replaceChildren(scoreEl, label);
-    return card;
-  }
-
-  _metricCard(iconName, title, metrics) {
-    let card = document.createElement('sn-card');
-    let header = document.createElement('sn-section-header');
-    header.setAttribute('icon', iconName);
-    header.setAttribute('heading', title);
-    card.replaceChildren(header, ...metrics);
-    return card;
-  }
-
-  _note(text) {
-    let note = document.createElement('sn-banner');
-    note.setAttribute('variant', 'info');
-    let icon = document.createElement('span');
-    icon.className = 'material-symbols-outlined';
-    icon.textContent = 'info';
-    note.replaceChildren(icon, document.createTextNode(text));
-    return note;
   }
 }
 

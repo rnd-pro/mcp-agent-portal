@@ -1,3 +1,10 @@
+import { Symbiote, html } from '@symbiotejs/symbiote';
+import 'symbiote-ui/ui/display';
+import 'symbiote-ui/ui/layout';
+import { tPortal } from '../../common/localization.js';
+import { summaryCardData, detailCardData } from './RuntimeCards.js';
+import { renderTrends, renderProcessTree, focusLease } from './host-monitor.js';
+
 const STATE_VARIANTS = {
   waiting: 'waiting',
   orphaned: 'warning',
@@ -43,104 +50,155 @@ function formatTime(ms) {
   return Number.isFinite(ms) ? new Date(ms).toLocaleTimeString() : '-';
 }
 
+function formatMs(ms) {
+  if (!Number.isFinite(ms)) return '-';
+  if (ms < 1000) return `${Math.max(0, Math.round(ms))} ms`;
+  if (ms < 60000) return `${(ms / 1000).toFixed(1)}s`;
+  let seconds = ms / 1000;
+  let days = Math.floor(seconds / 86400);
+  let hours = Math.floor((seconds % 86400) / 3600);
+  let minutes = Math.floor((seconds % 3600) / 60);
+  if (days > 0) return `${days}d ${hours}h`;
+  if (hours > 0) return `${hours}h ${minutes}m`;
+  return `${minutes}m`;
+}
+
 /**
  * Renders the read-only host resources section of Runtime Control.
  */
-export class HostResourcesView {
-  /**
-   * @param {{summary: HTMLElement, notes: HTMLElement, sampled: HTMLElement, queue: HTMLElement, leases: HTMLElement, history: HTMLElement}} refs
-   * @param {(key: string, params?: Record<string, unknown>) => string} t
-   * @param {{summaryCard: Function, detailCard: Function, formatDuration: (seconds: number) => string}} cards
-   *   the Runtime Control card builders, so both sections share one card shell
-   */
-  constructor(refs, t, cards) {
-    this.refs = refs;
-    this.t = t;
-    this.cards = cards;
-  }
-
-  _formatMs(ms) {
-    if (!Number.isFinite(ms)) return '-';
-    if (ms < 1000) return `${Math.max(0, Math.round(ms))} ms`;
-    if (ms < 60000) return `${(ms / 1000).toFixed(1)}s`;
-    return this.cards.formatDuration(ms / 1000);
-  }
+export class HostResourcesView extends Symbiote {
+  init$ = {
+    sampledText: '',
+    summaryCards: [],
+    notesText: '',
+    hideNotes: true,
+    queueItems: [],
+    queueEmptyText: '',
+    hideQueueEmpty: true,
+    leaseItems: [],
+    leasesEmptyText: '',
+    hideLeasesEmpty: true,
+    historyItems: [],
+    historyEmptyText: '',
+    hideHistoryEmpty: true,
+  };
 
   /**
-   * @param {any} snapshot `GET /api/runtime/host` body, or null when the request failed
-   * @param {string} [error]
+   * @param {{data?: any, error?: string, history?: Record<string, any>[]}} host
+   * @param {Record<string, any>[]} [instances]
    */
-  render(snapshot, error = '') {
+  renderSnapshot(host, instances) {
+    this._renderHost(host?.data, host?.error || '');
+    if (host?.error && host?.data) {
+      this.$.notesText = tPortal('monitor.stale', { error: host.error });
+      this.$.hideNotes = false;
+    }
+    if (this.ref.hostTrends) renderTrends(this.ref.hostTrends, host?.history || []);
+    if (this.ref.processes) renderProcessTree(this.ref.processes, host?.data, instances);
+  }
+
+  /**
+   * @param {string} leaseId
+   * @returns {boolean}
+   */
+  focusLease(leaseId) {
+    if (!this.ref.processes) return false;
+    return focusLease(this.ref.processes, leaseId);
+  }
+
+  _renderHost(snapshot, error = '') {
     if (!snapshot?.ok) {
-      let message = this.t('host.unavailable', { error: snapshot?.error || error || '-' });
-      this.refs.summary.replaceChildren();
-      this.refs.notes.textContent = message;
-      this.refs.sampled.textContent = '';
-      for (let list of [this.refs.queue, this.refs.leases, this.refs.history]) list.replaceChildren();
+      let message = tPortal('host.unavailable', { error: snapshot?.error || error || '-' });
+      this.$.summaryCards = [];
+      this.$.notesText = message;
+      this.$.hideNotes = !message;
+      this.$.sampledText = '';
+      this.$.queueItems = [];
+      this.$.hideQueueEmpty = true;
+      this.$.leaseItems = [];
+      this.$.hideLeasesEmpty = true;
+      this.$.historyItems = [];
+      this.$.hideHistoryEmpty = true;
       return;
     }
     let now = Date.now();
-    this.refs.sampled.textContent = this.t(snapshot.signals?.platform === 'injected' ? 'host.sampledInjected' : 'host.sampled', {
+    this.$.sampledText = tPortal(snapshot.signals?.platform === 'injected' ? 'host.sampledInjected' : 'host.sampled', {
       time: new Date(snapshot.sampledAt).toLocaleTimeString(),
       mode: snapshot.policy?.agentAdmission ?? '-',
     });
-    this.refs.summary.replaceChildren(...this._summaryCards(snapshot));
-    this.refs.notes.textContent = this._capacityNotes(snapshot.capacity, snapshot.modes);
-    this._renderList(this.refs.queue, snapshot.waiting, lease => this._queueCard(lease, now), 'host.queueEmpty');
-    this._renderList(this.refs.leases, snapshot.leases, lease => this._leaseCard(lease, now), 'host.leasesEmpty');
-    this._renderList(this.refs.history, snapshot.history, entry => this._historyCard(entry, now), 'host.historyEmpty');
+    this.$.summaryCards = this._summaryCards(snapshot);
+    let notes = this._capacityNotes(snapshot.capacity, snapshot.modes);
+    this.$.notesText = notes;
+    this.$.hideNotes = !notes;
+    this._setList('queue', snapshot.waiting, lease => this._queueCard(lease, now), 'host.queueEmpty');
+    this._setList('leases', snapshot.leases, lease => this._leaseCard(lease, now), 'host.leasesEmpty');
+    this._setList('history', snapshot.history, entry => this._historyCard(entry, now), 'host.historyEmpty');
+  }
+
+  _setList(kind, items, toCard, emptyKey) {
+    let listKey = kind === 'leases' ? 'leaseItems' : `${kind}Items`;
+    let emptyTextKey = `${kind}EmptyText`;
+    let hideKey = `hide${kind[0].toUpperCase()}${kind.slice(1)}Empty`;
+    if (!items?.length) {
+      this.$[listKey] = [];
+      this.$[emptyTextKey] = tPortal(emptyKey);
+      this.$[hideKey] = false;
+      return;
+    }
+    this.$[emptyTextKey] = '';
+    this.$[hideKey] = true;
+    this.$[listKey] = items.map(toCard);
   }
 
   _missingNote(signal, note) {
     if (isKnown(signal)) return note;
-    return this.t('host.missing', { reason: signal?.missing ?? '-' });
+    return tPortal('host.missing', { reason: signal?.missing ?? '-' });
   }
 
   _pressureCard(signal, threshold) {
     let level = signal?.unit === 'level';
     let value = signalText(signal, reading => level ? String(reading) : [reading, signal.unit].join(' ').trim());
-    let note = level ? this.t('host.pressureNote', { threshold: threshold ?? '-' }) : this.t('host.pressureTime');
-    return this.cards.summaryCard(this.t('host.pressure'), value, this._missingNote(signal, note));
+    let note = level ? tPortal('host.pressureNote', { threshold: threshold ?? '-' }) : tPortal('host.pressureTime');
+    return summaryCardData(tPortal('host.pressure'), value, this._missingNote(signal, note));
   }
 
   _summaryCards(snapshot) {
     let { capacity, agents } = snapshot;
     let signals = { ...snapshot.signals };
     for (let name of ['cpu', 'memory', 'swap', 'gpu', 'disk']) signals[name] ??= {};
-    let t = this.t;
     let swapRate = signals.swap.swapOutsPerSec;
     return [
-      this.cards.summaryCard(t('host.cpuLoad'), signalText(signals.cpu.load1m, value => value.toFixed(2)), this._missingNote(signals.cpu.load1m, t('host.cpuLoadNote', {
+      summaryCardData(tPortal('host.cpuLoad'), signalText(signals.cpu.load1m, value => value.toFixed(2)), this._missingNote(signals.cpu.load1m, tPortal('host.cpuLoadNote', {
         count: signals.cpu.count ?? '-',
         ratio: signalText(signals.cpu.loadRatio1m, value => value.toFixed(2)),
       }))),
-      this.cards.summaryCard(t('host.cpuIdle'), this._idleCpu(signals), this._missingNote(signals.cpu.load1m, t('host.cpuIdleNote', {
+      summaryCardData(tPortal('host.cpuIdle'), this._idleCpu(signals), this._missingNote(signals.cpu.load1m, tPortal('host.cpuIdleNote', {
         count: signals.cpu.count ?? '-',
       }))),
-      this.cards.summaryCard(t('host.cpuBudget'), this._budgetValue(capacity.free.cpu, value => t('host.cores', { value: formatCores(value) })), t('host.cpuBudgetNote', {
+      summaryCardData(tPortal('host.cpuBudget'), this._budgetValue(capacity.free.cpu, value => tPortal('host.cores', { value: formatCores(value) })), tPortal('host.cpuBudgetNote', {
         budget: formatCores(capacity.budget.cpu),
         external: formatCores(capacity.externalCpu),
       })),
-      this.cards.summaryCard(t('host.memory'), signalText(signals.memory.availableMb, formatMb), this._missingNote(signals.memory.availableMb, t('host.memoryNote', {
+      summaryCardData(tPortal('host.memory'), signalText(signals.memory.availableMb, formatMb), this._missingNote(signals.memory.availableMb, tPortal('host.memoryNote', {
         total: signalText(signals.memory.totalMb, formatMb),
       }))),
-      this.cards.summaryCard(t('host.memoryBudget'), this._budgetValue(capacity.free.ramMb, formatMb), t('host.memoryBudgetNote', {
+      summaryCardData(tPortal('host.memoryBudget'), this._budgetValue(capacity.free.ramMb, formatMb), tPortal('host.memoryBudgetNote', {
         budget: formatMb(capacity.budget.ramMb),
       })),
       this._pressureCard(signals.memory.pressureLevel, snapshot.policy?.pressureHighLevel),
-      this.cards.summaryCard(t('host.swap'), signalText(signals.swap.usedRatio, value => `${Math.round(value * 100)}%`), this._missingNote(signals.swap.usedRatio, t('host.swapNote', {
+      summaryCardData(tPortal('host.swap'), signalText(signals.swap.usedRatio, value => `${Math.round(value * 100)}%`), this._missingNote(signals.swap.usedRatio, tPortal('host.swapNote', {
         used: signalText(signals.swap.usedMb, formatMb),
         total: signalText(signals.swap.totalMb, formatMb),
         rate: signalText(swapRate, value => value.toFixed(1)),
       }))),
-      this.cards.summaryCard(t('host.compressor'), signalText(signals.memory.compressorMb, formatMb), this._missingNote(signals.memory.compressorMb, '')),
-      this.cards.summaryCard(t('host.gpu'), signalText(signals.gpu.utilizationPct, value => `${Math.round(value)}%`), this._missingNote(signals.gpu.utilizationPct, t('host.gpuNote', {
+      summaryCardData(tPortal('host.compressor'), signalText(signals.memory.compressorMb, formatMb), this._missingNote(signals.memory.compressorMb, '')),
+      summaryCardData(tPortal('host.gpu'), signalText(signals.gpu.utilizationPct, value => `${Math.round(value)}%`), this._missingNote(signals.gpu.utilizationPct, tPortal('host.gpuNote', {
         free: Number.isFinite(capacity.free.gpu) ? capacity.free.gpu.toFixed(2) : '-',
       }))),
-      this.cards.summaryCard(t('host.disk'), signalText(signals.disk.freeMb, formatMb), this._missingNote(signals.disk.freeMb, t('host.diskNote', {
+      summaryCardData(tPortal('host.disk'), signalText(signals.disk.freeMb, formatMb), this._missingNote(signals.disk.freeMb, tPortal('host.diskNote', {
         total: signalText(signals.disk.totalMb, formatMb),
       }))),
-      this.cards.summaryCard(t('host.agents'), String(agents?.slots ?? '-'), t('host.agentsNote', {
+      summaryCardData(tPortal('host.agents'), String(agents?.slots ?? '-'), tPortal('host.agentsNote', {
         waiters: agents?.waiters ?? '-',
       })),
       this._sandboxCard(snapshot.sandbox),
@@ -150,41 +208,39 @@ export class HostResourcesView {
   // Measured idle CPU, approximate: CPUs minus the 1-minute load average.
   _idleCpu(signals) {
     if (!isKnown(signals.cpu.load1m) || !Number.isFinite(signals.cpu.count)) return '-';
-    return `≈ ${this.t('host.cores', { value: formatCores(Math.max(0, signals.cpu.count - signals.cpu.load1m.value)) })}`;
+    return `≈ ${tPortal('host.cores', { value: formatCores(Math.max(0, signals.cpu.count - signals.cpu.load1m.value)) })}`;
   }
 
   // What the admission budget has left; below zero it is a deficit, not a lack of idle hardware.
   _budgetValue(free, format) {
     if (!Number.isFinite(free)) return '-';
-    return free < 0 ? this.t('host.deficit', { amount: format(-free) }) : format(free);
+    return free < 0 ? tPortal('host.deficit', { amount: format(-free) }) : format(free);
   }
 
   // The OS sandbox backend's host probe: which checks passed, or why Sandbox runs are refused on this host.
   _sandboxCard(probe) {
-    let t = this.t;
-    if (!probe) return this.cards.summaryCard(t('host.sandbox'), '-', '');
+    if (!probe) return summaryCardData(tPortal('host.sandbox'), '-', '');
     let note = probe.ok
-      ? t('host.sandboxNote', {
+      ? tPortal('host.sandboxNote', {
         backend: probe.backend,
         checks: probe.checks.map(check => check.name).join(', '),
         ms: probe.ms,
       })
-      : t('host.sandboxReason', {
+      : tPortal('host.sandboxReason', {
         backend: probe.backend,
         reason: probe.reason,
       });
-    return this.cards.summaryCard(t('host.sandbox'), t(probe.ok ? 'host.sandboxAvailable' : 'host.sandboxUnavailable'), note);
+    return summaryCardData(tPortal('host.sandbox'), tPortal(probe.ok ? 'host.sandboxAvailable' : 'host.sandboxUnavailable'), note);
   }
 
   // What the sandbox backend recorded for one operation: backend, network and canary, or its refusal reason.
   _sandboxText(sandbox) {
-    let t = this.t;
     if (!sandbox) return '-';
-    if (sandbox.reason) return t('host.sandboxRefused', { reason: sandbox.reason });
+    if (sandbox.reason) return tPortal('host.sandboxRefused', { reason: sandbox.reason });
     let checks = sandbox.canary?.checks ?? [];
-    return t('host.sandboxRun', {
+    return tPortal('host.sandboxRun', {
       backend: sandbox.backend,
-      network: sandbox.network === 'local' ? t('host.network.local', { ports: joinOrDash(sandbox.ports ?? []) }) : t('host.network.offline'),
+      network: sandbox.network === 'local' ? tPortal('host.network.local', { ports: joinOrDash(sandbox.ports ?? []) }) : tPortal('host.network.offline'),
       passed: checks.filter(check => check.ok).length,
       total: checks.length,
       ms: sandbox.canary?.ms ?? '-',
@@ -193,22 +249,11 @@ export class HostResourcesView {
 
   _capacityNotes(capacity, modes) {
     let notes = [];
-    if (modes?.sandbox && !modes.sandbox.available) notes.push(this.t('host.sandboxNoBackend'));
-    if (capacity.unknown?.length) notes.push(this.t('host.unknownDimensions', { dimensions: capacity.unknown.join(', ') }));
+    if (modes?.sandbox && !modes.sandbox.available) notes.push(tPortal('host.sandboxNoBackend'));
+    if (capacity.unknown?.length) notes.push(tPortal('host.unknownDimensions', { dimensions: capacity.unknown.join(', ') }));
     let held = Object.keys(capacity.exclusiveHeld ?? {});
-    if (held.length) notes.push(this.t('host.exclusiveHeld', { keys: held.join(', ') }));
+    if (held.length) notes.push(tPortal('host.exclusiveHeld', { keys: held.join(', ') }));
     return notes.join(' ');
-  }
-
-  _renderList(container, items, toCard, emptyKey) {
-    if (!items?.length) {
-      let empty = document.createElement('sn-empty-state');
-      empty.className = 'rtc-host-empty';
-      empty.textContent = this.t(emptyKey);
-      container.replaceChildren(empty);
-      return;
-    }
-    container.replaceChildren(...items.map(toCard));
   }
 
   _title(lease) {
@@ -216,18 +261,17 @@ export class HostResourcesView {
   }
 
   _ownerFields(lease) {
-    let t = this.t;
     return [
       {
-        label: t('host.field.profile'),
+        label: tPortal('host.field.profile'),
         value: lease.profile ?? '-',
       },
       {
-        label: t('host.field.project'),
+        label: tPortal('host.field.project'),
         value: lease.project ?? '-',
       },
       {
-        label: t('host.field.task'),
+        label: tPortal('host.field.task'),
         value: lease.taskId ?? '-',
       },
     ];
@@ -236,32 +280,31 @@ export class HostResourcesView {
   // Required and effective isolation mode, why that mode is required, and the result of the check before
   // launch: admitted, or refused with a readable reason.
   _isolationFields(item) {
-    let t = this.t;
     let isolation = item.isolation;
     if (!isolation) {
       return [
         {
-          label: t('host.field.isolation'),
-          value: t('host.isolation.notRecorded'),
+          label: tPortal('host.field.isolation'),
+          value: tPortal('host.isolation.notRecorded'),
         },
       ];
     }
-    let why = (isolation.why ?? []).map(reason => t(`host.isolationWhy.${reason}`));
+    let why = (isolation.why ?? []).map(reason => tPortal(`host.isolationWhy.${reason}`));
     return [
       {
-        label: t('host.field.isolationRequired'),
-        value: why.length ? `${t(`host.isolation.${isolation.required}`)} (${why.join(', ')})` : t(`host.isolation.${isolation.required}`),
+        label: tPortal('host.field.isolationRequired'),
+        value: why.length ? `${tPortal(`host.isolation.${isolation.required}`)} (${why.join(', ')})` : tPortal(`host.isolation.${isolation.required}`),
       },
       {
-        label: t('host.field.isolationEffective'),
-        value: isolation.effective ? t(`host.isolation.${isolation.effective}`) : t('host.isolation.none'),
+        label: tPortal('host.field.isolationEffective'),
+        value: isolation.effective ? tPortal(`host.isolation.${isolation.effective}`) : tPortal('host.isolation.none'),
       },
       {
-        label: t('host.field.isolationCheck'),
-        value: isolation.blocked ? t('host.isolation.refused', { reason: t(`host.block.${isolation.blocked}`) }) : t('host.isolation.admitted'),
+        label: tPortal('host.field.isolationCheck'),
+        value: isolation.blocked ? tPortal('host.isolation.refused', { reason: tPortal(`host.block.${isolation.blocked}`) }) : tPortal('host.isolation.admitted'),
       },
       {
-        label: t('host.field.sandbox'),
+        label: tPortal('host.field.sandbox'),
         value: this._sandboxText(isolation.sandbox),
       },
     ];
@@ -270,7 +313,7 @@ export class HostResourcesView {
   // A readable exit reason; a reason without text of its own shows as recorded.
   _exitText(reason) {
     let key = `host.exit.${reason}`;
-    let text = this.t(key);
+    let text = tPortal(key);
     return text && !text.endsWith(key) ? text : reason;
   }
 
@@ -278,8 +321,8 @@ export class HostResourcesView {
     if (!lost) return [];
     return [
       {
-        label: this.t('host.field.holderLost'),
-        value: this.t('host.holderLostValue', {
+        label: tPortal('host.field.holderLost'),
+        value: tPortal('host.holderLostValue', {
           reason: lost.reason,
           time: formatTime(lost.at),
         }),
@@ -291,7 +334,7 @@ export class HostResourcesView {
     if (!item.duplicates) return [];
     return [
       {
-        label: this.t('host.field.duplicates'),
+        label: tPortal('host.field.duplicates'),
         value: String(item.duplicates),
       },
     ];
@@ -302,31 +345,30 @@ export class HostResourcesView {
   }
 
   _queueCard(lease, now) {
-    let t = this.t;
     let wait = lease.wait ?? {};
     let holders = (wait.blockedBy ?? []).map(blocker => `${blocker.taskId || blocker.project || '-'} (${blocker.leaseId})`);
-    let reason = wait.reason ? t(`host.reason.${wait.reason}`) : t('host.reason.pending');
-    return this.cards.detailCard(this._title(lease), reason, [
+    let reason = wait.reason ? tPortal(`host.reason.${wait.reason}`) : tPortal('host.reason.pending');
+    return detailCardData(this._title(lease), reason, [
       ...this._ownerFields(lease),
       {
-        label: t('host.field.waitingFor'),
+        label: tPortal('host.field.waitingFor'),
         value: wait.dimension ?? '-',
       },
       {
-        label: t('host.field.heldBy'),
-        value: holders.length ? holders.join(', ') : t(wait.reason === 'host_memory' || wait.reason === 'host_gpu' ? 'host.heldByHost' : 'host.heldByNone'),
+        label: tPortal('host.field.heldBy'),
+        value: holders.length ? holders.join(', ') : tPortal(wait.reason === 'host_memory' || wait.reason === 'host_gpu' ? 'host.heldByHost' : 'host.heldByNone'),
       },
       {
-        label: t('host.field.reason'),
+        label: tPortal('host.field.reason'),
         value: reason,
       },
       {
-        label: t('host.field.position'),
+        label: tPortal('host.field.position'),
         value: String(wait.position ?? '-'),
       },
       {
-        label: t('host.field.waited'),
-        value: this._formatMs(now - lease.requestedAt),
+        label: tPortal('host.field.waited'),
+        value: formatMs(now - lease.requestedAt),
       },
       ...this._isolationFields(lease),
       ...this._duplicateFields(lease),
@@ -337,37 +379,36 @@ export class HostResourcesView {
   }
 
   _leaseCard(lease, now) {
-    let t = this.t;
     let processGroup = lease.process ? `${lease.process.rootPid} / ${lease.process.pgid}` : '-';
     let usage = lease.usage;
-    return this.cards.detailCard(this._title(lease), t(`host.state.${lease.state}`), [
+    return detailCardData(this._title(lease), tPortal(`host.state.${lease.state}`), [
       ...this._ownerFields(lease),
       {
-        label: t('host.field.holder'),
+        label: tPortal('host.field.holder'),
         value: lease.holder?.pid ? String(lease.holder.pid) : '-',
       },
       {
-        label: t('host.field.process'),
+        label: tPortal('host.field.process'),
         value: processGroup,
       },
       {
-        label: t('host.field.descendants'),
+        label: tPortal('host.field.descendants'),
         value: String(lease.process?.descendants ?? 0),
       },
       {
-        label: t('host.field.ports'),
+        label: tPortal('host.field.ports'),
         value: joinOrDash(lease.ports ?? []),
       },
       {
-        label: t('host.field.consumers'),
+        label: tPortal('host.field.consumers'),
         value: String(lease.consumers?.length ?? 0),
       },
       {
-        label: t('host.field.held'),
-        value: this._formatMs(now - (lease.grantedAt ?? now)),
+        label: tPortal('host.field.held'),
+        value: formatMs(now - (lease.grantedAt ?? now)),
       },
       {
-        label: t('host.field.peak'),
+        label: tPortal('host.field.peak'),
         value: this._peak(usage),
       },
       ...this._isolationFields(lease),
@@ -379,40 +420,39 @@ export class HostResourcesView {
   }
 
   _historyCard(entry, now) {
-    let t = this.t;
     let usage = entry.usage;
     let exit = entry.signal ? `${entry.exitReason} (${entry.signal})` : `${entry.exitReason} (${entry.exitCode ?? '-'})`;
-    return this.cards.detailCard(this._title(entry), this._exitText(entry.exitReason), [
+    return detailCardData(this._title(entry), this._exitText(entry.exitReason), [
       ...this._ownerFields(entry),
       {
-        label: t('host.field.queue'),
-        value: this._formatMs(entry.queueMs),
+        label: tPortal('host.field.queue'),
+        value: formatMs(entry.queueMs),
       },
       {
-        label: t('host.field.run'),
-        value: this._formatMs(entry.execMs),
+        label: tPortal('host.field.run'),
+        value: formatMs(entry.execMs),
       },
       {
-        label: t('host.field.cleanup'),
-        value: this._formatMs(entry.cleanupMs),
+        label: tPortal('host.field.cleanup'),
+        value: formatMs(entry.cleanupMs),
       },
       {
-        label: t('host.field.exit'),
+        label: tPortal('host.field.exit'),
         value: exit,
       },
       {
-        label: t('host.field.peak'),
+        label: tPortal('host.field.peak'),
         value: this._peak(usage),
       },
       {
-        label: t('host.field.gaps'),
+        label: tPortal('host.field.gaps'),
         value: usage ? String(usage.samplingGaps) : '-',
       },
       {
-        label: t('host.field.ended'),
-        value: t('host.endedValue', {
+        label: tPortal('host.field.ended'),
+        value: tPortal('host.endedValue', {
           time: formatTime(entry.endedAt),
-          ago: t('host.ago', { duration: this._formatMs(now - entry.endedAt) }),
+          ago: tPortal('host.ago', { duration: formatMs(now - entry.endedAt) }),
         }),
       },
       ...this._isolationFields(entry),
@@ -424,3 +464,28 @@ export class HostResourcesView {
     });
   }
 }
+
+HostResourcesView.template = html`
+<section class="rtc-host">
+  <sn-section-header heading="${tPortal('host.title')}" process-inner-html="false">
+    <span slot="actions" class="rtc-updated" ${{ textContent: 'sampledText' }}></span>
+  </sn-section-header>
+  <div class="rtc-summary" ${{ itemize: 'summaryCards', 'item-tag': 'rc-summary-card' }}></div>
+  <div class="rtc-summary-note" ${{ textContent: 'notesText', '@hidden': 'hideNotes' }}></div>
+  <sn-section-header heading="${tPortal('monitor.trends')}"></sn-section-header>
+  <rc-host-trends class="rtc-trends" ref="hostTrends"></rc-host-trends>
+  <sn-section-header heading="${tPortal('monitor.processes')}"></sn-section-header>
+  <rc-process-tree class="rtc-processes" ref="processes"></rc-process-tree>
+  <sn-section-header heading="${tPortal('host.queue')}"></sn-section-header>
+  <sn-empty-state class="rtc-host-empty" ${{ textContent: 'queueEmptyText', '@hidden': 'hideQueueEmpty' }}></sn-empty-state>
+  <div class="rtc-instance-list" ${{ itemize: 'queueItems', 'item-tag': 'rc-detail-card' }}></div>
+  <sn-section-header heading="${tPortal('host.leases')}"></sn-section-header>
+  <sn-empty-state class="rtc-host-empty" ${{ textContent: 'leasesEmptyText', '@hidden': 'hideLeasesEmpty' }}></sn-empty-state>
+  <div class="rtc-instance-list" ${{ itemize: 'leaseItems', 'item-tag': 'rc-detail-card' }}></div>
+  <sn-section-header heading="${tPortal('host.history')}"></sn-section-header>
+  <sn-empty-state class="rtc-host-empty" ${{ textContent: 'historyEmptyText', '@hidden': 'hideHistoryEmpty' }}></sn-empty-state>
+  <div class="rtc-instance-list" ${{ itemize: 'historyItems', 'item-tag': 'rc-detail-card' }}></div>
+</section>
+`;
+
+HostResourcesView.reg('rc-host-resources');

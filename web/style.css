@@ -559,3 +559,43 @@ layout-node[node-type="panel"]:hover ::-webkit-scrollbar-thumb:hover {
   .desktop-update-control .desktop-update-popover,
   .host-controls .host-settings { position: fixed; inset: 42px 10px auto auto; }
 }
+
+.app-version-banner {
+  position: fixed;
+  inset-block-start: 0;
+  inset-inline-start: 0;
+  width: 100%;
+  padding: var(--sn-step-4);
+  background: color-mix(in srgb, var(--sn-sys-danger) 92%, var(--sn-sys-surface));
+  color: var(--sn-sys-on-surface);
+  text-align: center;
+  font-weight: 700;
+  cursor: pointer;
+  z-index: 999999;
+  box-shadow: var(--sn-shadow-md);
+}
+
+.app-version-banner[hidden] {
+  display: none;
+}
+
+.app-version-banner-icon {
+  font-size: var(--sn-text-lg);
+  vertical-align: middle;
+  margin-inline-end: var(--sn-step-2);
+}
+
+.app-version-banner-link {
+  color: inherit;
+  text-decoration: underline;
+}
+
+.shell-save-retry {
+  --sn-button-bg: var(--sn-sys-warning-container);
+  --sn-button-color: var(--sn-sys-on-warning-container);
+  --sn-button-border: color-mix(in oklch, var(--sn-sys-warning) 50%, var(--sn-sys-outline));
+}
+
+.shell-save-retry[hidden] {
+  display: none;
+}

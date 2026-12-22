@@ -6,7 +6,6 @@ import 'symbiote-ui/ui/surface';
 import { tPortal } from '../../common/localization.js';
 
 const css = `
-:host,
 mp-context-card {
   display: block;
 }
@@ -62,13 +61,17 @@ mp-context-card {
   min-height: 14px;
 }
 
-:host([status-error]) .mp-form-status,
-mp-context-card[status-error] .mp-form-status  {
+mp-context-card[status-error] .mp-form-status {
   color: var(--sn-sys-danger);
 }
 
 .material-symbols-outlined {
   font-size: 16px;
+}
+
+mp-context-card .material-symbols-outlined[hidden],
+mp-context-card .mp-spinner[hidden] {
+  display: none;
 }
 `;
 
@@ -80,6 +83,8 @@ export class ContextCard extends Symbiote {
     icon: 'lightbulb',
     status: '',
     isError: false,
+    installingProject: false,
+    installingTeam: false,
   };
 
   renderCallback() {
@@ -102,11 +107,26 @@ ContextCard.template = html`
   </div>
   <div class="mp-card-desc" ${{ textContent: 'description' }}></div>
   <div class="mp-card-actions">
-    <sn-button class="mp-context-btn" data-dest="project" ${{ onclick: '^onContextInstall' }}>
-      <span class="material-symbols-outlined" aria-hidden="true">download</span> ${tPortal('text.project')}
+    <sn-button
+      process-inner-html="false"
+      class="mp-context-btn"
+      data-dest="project"
+      ${{ '@disabled': 'installingProject', onclick: '^onContextInstall' }}
+    >
+      <span class="mp-spinner" ${{ '@hidden': '!installingProject' }}></span>
+      <span class="material-symbols-outlined" aria-hidden="true" ${{ '@hidden': 'installingProject' }}>download</span>
+      <span ${{ '@hidden': 'installingProject' }}>${tPortal('text.project')}</span>
     </sn-button>
-    <sn-button variant="primary" class="mp-context-btn" data-dest="team" ${{ onclick: '^onContextInstall' }}>
-      <span class="material-symbols-outlined" aria-hidden="true">group</span> ${tPortal('marketplace.team')}
+    <sn-button
+      process-inner-html="false"
+      variant="primary"
+      class="mp-context-btn"
+      data-dest="team"
+      ${{ '@disabled': 'installingTeam', onclick: '^onContextInstall' }}
+    >
+      <span class="mp-spinner" ${{ '@hidden': '!installingTeam' }}></span>
+      <span class="material-symbols-outlined" aria-hidden="true" ${{ '@hidden': 'installingTeam' }}>group</span>
+      <span ${{ '@hidden': 'installingTeam' }}>${tPortal('marketplace.team')}</span>
     </sn-button>
   </div>
   <div class="mp-form-status" ref="status" ${{ textContent: 'status' }}></div>

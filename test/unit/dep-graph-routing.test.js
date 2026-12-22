@@ -59,7 +59,7 @@ describe('dep-graph-routing', () => {
   it('GraphFlows does not auto-publish the first story beat on load', () => {
     let source = fs.readFileSync(path.join(ROOT, 'web/panels/GraphFlows/GraphFlows.js'), 'utf8');
 
-    assert.match(source, /button\.onclick = \(\) => \{\s*this\._activeStoryIndex = Number\(button\.dataset\.storyIndex\);[\s\S]*?this\._publishCurrentBeat\(\);[\s\S]*?\};/);
+    assert.match(source, /addEventListener\('flow-story-select',[\s\S]*?this\._activeStoryIndex = index;[\s\S]*?this\._activeBeatIndex = 0;[\s\S]*?this\._publishCurrentBeat\(\);[\s\S]*?\}\);/);
     assert.doesNotMatch(source, /metadata\.stories\.length\s*>\s*0\)\s*this\._publishCurrentBeat\(\)/);
   });
 

@@ -1,4 +1,5 @@
-import { renderProcessSteps } from './process-steps.js';
+import { buildProcessStepsModel } from './process-steps.js';
+import './AgentProcessGraphItems.js';
 import { Symbiote } from '@symbiotejs/symbiote';
 import { getRoute, parseQuery } from 'symbiote-ui/layout';
 import { sharedUiStyles } from 'symbiote-ui/ui/helpers';
@@ -222,8 +223,33 @@ function collectDescendantMetas(chats = [], rootChatId, limit = 24) {
   return result;
 }
 
+function syncSelectOptions(select, options) {
+  if (!select) return;
+  select.options.length = 0;
+  for (let { label, value } of options) {
+    select.add(new Option(label, value));
+  }
+}
+
 export class AgentProcessGraph extends Symbiote {
-  init$ = {};
+  init$ = {
+    runDescription: '',
+    runMismatch: false,
+    statItems: [],
+    hasMapSummary: false,
+    mapMetrics: [],
+    mapError: '',
+    hasMapTools: false,
+    mapTools: [],
+    hasMapSubagents: false,
+    mapSubagents: [],
+    hasMapHints: false,
+    mapHints: [],
+    stepsTitle: '',
+    stepsState: '',
+    stepsTimestamp: '',
+    stepItems: [],
+  };
   _processChat = null;
   _processMap = null;
   _processError = '';
@@ -619,7 +645,7 @@ export class AgentProcessGraph extends Symbiote {
           let ids = new Set(meta.workflowTasks.map(task => task.id));
           cards = cards.filter(card => ids.has(card.id));
         }
-        this._cardPicker.replaceChildren(...cards.map(card => new Option(card.title || card.id, card.id)));
+        syncSelectOptions(this._cardPicker, cards.map(card => ({ label: card.title || card.id, value: card.id })));
         if (!cards.length) return this._renderEmpty('No tasks');
         if (level === 'task' && meta?.workItemKey && !cards.some(card => card.id === selected)) return this._renderEmpty('Task unavailable');
         if (cards.some(card => card.id === selected)) this._cardPicker.value = selected;
@@ -648,7 +674,7 @@ export class AgentProcessGraph extends Symbiote {
     this._mode.hidden = !detail;
     this._steps.hidden = !detail || this._mode.value !== 'steps';
     this._canvasGraph.hidden = !this._steps.hidden;
-    if (!this._steps.hidden) renderProcessSteps(this._steps, history.cards[0], frame, live);
+    if (!this._steps.hidden) this._renderSteps(history.cards[0], frame, live);
     let canvas = buildAgentProcessCanvasGraphModel(model);
     let changed = this._layoutKey !== processGraphLayoutKey(key);
     this._layoutKey = processGraphLayoutKey(key);
@@ -714,52 +740,76 @@ export class AgentProcessGraph extends Symbiote {
     fade.onfinish = fade.oncancel = () => layer.remove();
   }
 
+  _renderSteps(card, frame, live) {
+    let same = this._steps.dataset.card === card.id;
+    let scroll = same ? this._steps.scrollTop : 0;
+    let openIds = same
+      ? new Set([...this._steps.querySelectorAll('details[open]')].map(row => row.getAttribute('data-id')).filter(Boolean))
+      : new Set();
+    let model = buildProcessStepsModel(card, frame, live, openIds);
+    this._steps.dataset.card = model.cardId;
+    this.set$({
+      stepsTitle: model.title,
+      stepsState: model.stateText,
+      stepsTimestamp: model.timestampText,
+      stepItems: model.steps,
+    });
+    this._steps.scrollTop = scroll;
+  }
+
   _renderStats(model) {
     let summary = summarizeAgentProcessGraphModel(model);
     let developmentMap = summary.metadata.developmentMap || null;
     if (!this._stats) return;
     if (!this._steps.hidden && summary.metadata.stageCount != null) {
-      this._stats.replaceChildren(this._stat('stages', summary.metadata.stageCount), this._stat('tools', summary.metadata.toolCount));
+      this.set$({
+        runDescription: '',
+        runMismatch: false,
+        statItems: [
+          { label: 'stages', value: String(summary.metadata.stageCount) },
+          { label: 'tools', value: String(summary.metadata.toolCount) },
+        ],
+      });
       return;
     }
     let stats = [
-      this._stat('nodes', summary.nodes),
-      this._stat('edges', summary.edges),
-      this._stat('tools', summary.metadata.toolCount || 0),
-      this._stat('files', summary.metadata.fileCount || 0),
-      this._stat('agents', summary.metadata.childChatCount || 0),
+      { label: 'nodes', value: String(summary.nodes) },
+      { label: 'edges', value: String(summary.edges) },
+      { label: 'tools', value: String(summary.metadata.toolCount || 0) },
+      { label: 'files', value: String(summary.metadata.fileCount || 0) },
+      { label: 'agents', value: String(summary.metadata.childChatCount || 0) },
     ];
     if (developmentMap) {
       stats.push(
-        this._stat('tasks', `${developmentMap.runningTasks}/${developmentMap.totalTasks}`),
-        this._stat('live tools', developmentMap.latestToolCount || 0),
-        this._stat('tool time', formatDurationMs(developmentMap.toolUsageMs) || '0ms'),
+        { label: 'tasks', value: `${developmentMap.runningTasks}/${developmentMap.totalTasks}` },
+        { label: 'live tools', value: String(developmentMap.latestToolCount || 0) },
+        { label: 'tool time', value: formatDurationMs(developmentMap.toolUsageMs) || '0ms' },
       );
     }
     // The canvas draws no node description, so the model and effort of the open chat are written here.
     let root = model.nodes.find(node => node.id === model.metadata.rootNodeId);
-    if (root?.metadata?.description) {
-      let run = document.createElement('span');
-      run.className = 'graph-explorer-stat apg-run';
-      run.textContent = root.metadata.description;
-      run.toggleAttribute('data-mismatch', root.params.effortMismatch === true);
-      stats.unshift(run);
-    }
-    this._stats.replaceChildren(...stats);
+    this.set$({
+      runDescription: root?.metadata?.description || '',
+      runMismatch: root?.params?.effortMismatch === true,
+      statItems: stats,
+    });
   }
 
-  _stat(label, value) {
-    let item = document.createElement('span');
-    item.className = 'graph-explorer-stat';
-    item.innerHTML = `<span class="graph-explorer-stat-val">${String(value)}</span> ${label}`;
-    return item;
-  }
-
+  // Feeds .apg-map-summary-subagents and summary sections in AgentProcessGraph.tpl.js.
   _renderDevelopmentMapSummary(map) {
     if (!this._developmentMapSummary) return;
-    this._developmentMapSummary.replaceChildren();
     if (!map) {
-      this._developmentMapSummary.hidden = true;
+      this.set$({
+        hasMapSummary: false,
+        mapMetrics: [],
+        mapError: '',
+        hasMapTools: false,
+        mapTools: [],
+        hasMapSubagents: false,
+        mapSubagents: [],
+        hasMapHints: false,
+        mapHints: [],
+      });
       return;
     }
 
@@ -773,102 +823,49 @@ export class AgentProcessGraph extends Symbiote {
       ? activityMap.promptHints.slice(0, 3)
       : Array.isArray(map.promptHintMap?.hints) ? map.promptHintMap.hints.slice(0, 3) : [];
 
-    let header = document.createElement('div');
-    header.className = 'apg-map-summary-head';
-    header.append(
-      this._summaryMetric('Tasks', `${usage.runningTasks || 0}/${usage.totalTasks || 0}`),
-      this._summaryMetric('Agents', usage.subagents || 0),
-      this._summaryMetric('Tools', usage.toolUses || 0),
-      this._summaryMetric('Time', formatDurationMs(usage.toolUsageMs) || '0ms'),
-      this._summaryMetric('Live', formatDevelopmentLiveness(usage.liveness) || 'idle'),
-    );
-    this._developmentMapSummary.append(header);
+    let mapMetrics = [
+      { label: 'Tasks', value: `${usage.runningTasks || 0}/${usage.totalTasks || 0}` },
+      { label: 'Agents', value: String(usage.subagents || 0) },
+      { label: 'Tools', value: String(usage.toolUses || 0) },
+      { label: 'Time', value: formatDurationMs(usage.toolUsageMs) || '0ms' },
+      { label: 'Live', value: formatDevelopmentLiveness(usage.liveness) || 'idle' },
+    ];
+    let mapTools = latestTools.map(tool => ({ text: formatDevelopmentTool(tool) }));
+    let mapSubagents = subagents.map(node => ({
+      title: [
+        compactMapLabel(node.agent || node.name || 'agent'),
+        `${node.runningTaskCount || 0}/${node.totalTaskCount || 0} tasks`,
+        formatDurationMs(node.totalElapsedMs),
+        formatDevelopmentLiveness(node.liveness),
+      ].filter(Boolean).join(' · '),
+      toolText: formatDevelopmentTool(node.latestTool || asArray(node.latestTools)[0] || null),
+    }));
+    let mapHints = hints.map(hint => ({
+      title: [hint.label || hint.id, hint.tool].filter(Boolean).join(' · '),
+      promptPreview: safePromptHintPreview(hint.prompt) || '',
+    }));
 
-    if (activityMap.stateError || map.stateError) {
-      let error = document.createElement('div');
-      error.className = 'apg-map-summary-error';
-      error.textContent = activityMap.stateError || map.stateError;
-      this._developmentMapSummary.append(error);
-    }
-
-    if (latestTools.length) {
-      let tools = document.createElement('div');
-      tools.className = 'apg-map-summary-list';
-      for (let tool of latestTools) {
-        let item = document.createElement('div');
-        item.className = 'apg-map-summary-row';
-        item.textContent = formatDevelopmentTool(tool);
-        tools.append(item);
-      }
-      this._developmentMapSummary.append(tools);
-    }
-
-    if (subagents.length) {
-      let agentList = document.createElement('div');
-      agentList.className = 'apg-map-summary-subagents';
-      for (let node of subagents) {
-        let item = document.createElement('div');
-        item.className = 'apg-map-summary-subagent';
-        let title = document.createElement('span');
-        title.className = 'apg-map-summary-subagent-title';
-        title.textContent = [
-          compactMapLabel(node.agent || node.name || 'agent'),
-          `${node.runningTaskCount || 0}/${node.totalTaskCount || 0} tasks`,
-          formatDurationMs(node.totalElapsedMs),
-          formatDevelopmentLiveness(node.liveness),
-        ].filter(Boolean).join(' · ');
-        item.append(title);
-        let toolText = formatDevelopmentTool(node.latestTool || asArray(node.latestTools)[0] || null);
-        if (toolText) {
-          let tool = document.createElement('span');
-          tool.className = 'apg-map-summary-subagent-tool';
-          tool.textContent = toolText;
-          item.append(tool);
-        }
-        agentList.append(item);
-      }
-      this._developmentMapSummary.append(agentList);
-    }
-
-    if (hints.length) {
-      let hintList = document.createElement('div');
-      hintList.className = 'apg-map-summary-hints';
-      for (let hint of hints) {
-        let item = document.createElement('div');
-        item.className = 'apg-map-summary-hint';
-        let title = document.createElement('span');
-        title.className = 'apg-map-summary-hint-title';
-        title.textContent = [hint.label || hint.id, hint.tool].filter(Boolean).join(' · ');
-        item.append(title);
-        let promptPreview = safePromptHintPreview(hint.prompt);
-        if (promptPreview) {
-          let prompt = document.createElement('span');
-          prompt.className = 'apg-map-summary-hint-prompt';
-          prompt.textContent = promptPreview;
-          item.append(prompt);
-        }
-        hintList.append(item);
-      }
-      this._developmentMapSummary.append(hintList);
-    }
-
-    this._developmentMapSummary.hidden = false;
-  }
-
-  _summaryMetric(label, value) {
-    let item = document.createElement('span');
-    item.className = 'apg-map-summary-metric';
-    let valueEl = document.createElement('strong');
-    valueEl.textContent = String(value ?? 0);
-    let labelEl = document.createElement('span');
-    labelEl.textContent = label;
-    item.append(valueEl, labelEl);
-    return item;
+    this.set$({
+      hasMapSummary: true,
+      mapMetrics,
+      mapError: activityMap.stateError || map.stateError || '',
+      hasMapTools: mapTools.length > 0,
+      mapTools,
+      hasMapSubagents: mapSubagents.length > 0,
+      mapSubagents,
+      hasMapHints: mapHints.length > 0,
+      mapHints,
+    });
   }
 
   _renderEmpty(text) {
     if (this._emptyText) this._emptyText.textContent = text;
-    this._stats?.replaceChildren();
+    this.set$({
+      runDescription: '',
+      runMismatch: false,
+      statItems: [],
+      stepItems: [],
+    });
     this._setEmpty(true);
     this._layoutKey = null;
     this._rootNodeId = null;

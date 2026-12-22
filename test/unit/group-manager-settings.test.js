@@ -189,6 +189,13 @@ function installDom() {
     Event: window.Event,
     CustomEvent: window.CustomEvent,
     MutationObserver: window.MutationObserver,
+    Option: window.Option ?? function Option(text = '', value = text, _defaultSelected = false, selected = false) {
+      let option = window.document.createElement('option');
+      option.textContent = String(text);
+      option.value = String(value);
+      option.selected = Boolean(selected);
+      return option;
+    },
     CSSStyleSheet: TestCSSStyleSheet,
     CSS: {
       escape: (value) => String(value),

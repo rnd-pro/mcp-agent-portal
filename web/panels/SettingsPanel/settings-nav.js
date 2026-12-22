@@ -84,19 +84,23 @@ export class SettingsNav {
    * @param {HTMLInputElement} refs.search
    * @param {HTMLElement} refs.body the element holding one section per category
    * @param {HTMLElement} refs.empty the no-match state
+   * @param {HTMLElement} [refs.emptyText] the text node inside the no-match state
    * @param {HTMLElement[]} refs.saveControls shown where the Save button applies
    * @param {HTMLElement[]} refs.savedCards the cards whose fields the Save button stores
    * @param {HTMLElement} refs.unsaved the unsaved changes badge
+   * @param {(items: Array<{category: string, icon: string, label: string, active: boolean, badge: string, disabled: boolean}>) => void} [refs.onNavItems]
    */
-  constructor({ shell, nav, search, body, empty, saveControls, savedCards, unsaved }) {
+  constructor({ shell, nav, search, body, empty, emptyText, saveControls, savedCards, unsaved, onNavItems }) {
     this.shell = shell;
     this.nav = nav;
     this.search = search;
     this.body = body;
     this.empty = empty;
+    this.emptyText = emptyText || empty;
     this.saveControls = saveControls;
     this.savedCards = savedCards;
     this.unsaved = unsaved;
+    this.onNavItems = onNavItems || (() => {});
     let requested = parseQuery(getRoute().query || '').category;
     this.active = SETTINGS_CATEGORIES.some((category) => category.id === requested) ? requested : SETTINGS_CATEGORIES[0].id;
     this.dirty = false;
@@ -106,18 +110,14 @@ export class SettingsNav {
     this.nav.setAttribute('aria-label', tPortal('settingsNav.label'));
     this.search.setAttribute('aria-label', tPortal('settingsNav.search'));
     this.search.placeholder = tPortal('settingsNav.search');
-    this.items = SETTINGS_CATEGORIES.map(({ id, icon }) => {
-      let item = document.createElement('sn-nav-item');
-      item.dataset.category = id;
-      item.setAttribute('icon', icon);
-      item.textContent = this.label(id);
-      return item;
-    });
-    this.nav.replaceChildren(...this.items);
     for (let section of this.sections()) {
       section.querySelector(':scope > sn-section-header')?.setAttribute('heading', this.label(section.dataset.category));
     }
-    this.nav.addEventListener('sn-nav-select', (event) => this.select(/** @type {HTMLElement} */ (event.target).dataset.category));
+    this.nav.addEventListener('sn-nav-select', (event) => {
+      let target = /** @type {HTMLElement | null} */ (event.target);
+      let category = target?.dataset?.category || target?.closest?.('[data-category]')?.getAttribute('data-category');
+      if (category) this.select(category);
+    });
     this.search.addEventListener('input', () => this.update());
     this.search.addEventListener('keydown', (event) => {
       if (event.key !== 'Escape' || !this.search.value) return;
@@ -184,19 +184,25 @@ export class SettingsNav {
       counts.set(category, count);
       section.hidden = searching ? count === 0 : category !== this.active;
     }
-    for (let item of this.items) {
-      let count = counts.get(item.dataset.category) || 0;
-      item.toggleAttribute('active', !searching && item.dataset.category === this.active);
-      item.setAttribute('badge', searching && count ? String(count) : '');
-      item.toggleAttribute('disabled', searching && !count);
-    }
+    let navItems = SETTINGS_CATEGORIES.map(({ id, icon }) => {
+      let count = counts.get(id) || 0;
+      return {
+        category: id,
+        icon,
+        label: this.label(id),
+        active: !searching && id === this.active,
+        badge: searching && count ? String(count) : '',
+        disabled: searching && !count,
+      };
+    });
+    this.onNavItems(navItems);
     let total = [...counts.values()].reduce((sum, count) => sum + count, 0);
     let category = SETTINGS_CATEGORIES.find((item) => item.id === this.active);
     this.shell.setAttribute('detail-title', searching ? tPortal('settingsNav.results') : this.label(this.active));
     this.shell.setAttribute('detail-icon', searching ? 'search' : category.icon);
     this.shell.toggleAttribute('searching', searching);
     this.empty.hidden = !searching || total > 0;
-    this.empty.textContent = searching ? tPortal('settingsNav.noMatches', { query: this.search.value.trim() }) : '';
+    this.emptyText.textContent = searching ? tPortal('settingsNav.noMatches', { query: this.search.value.trim() }) : '';
     let saveShown = searching
       ? [...SAVE_BUTTON_CATEGORIES].some((id) => counts.get(id))
       : SAVE_BUTTON_CATEGORIES.has(this.active);

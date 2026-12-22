@@ -1,3 +1,4 @@
+import { html } from '@symbiotejs/symbiote';
 import { tPortal } from '../../common/localization.js';
 import { RESOURCE_SECTIONS } from './resource-sections.js';
 
@@ -7,7 +8,7 @@ const sectionButtons = RESOURCE_SECTIONS
 
 // The panel chrome names the editor, so the pane header holds the section switch, the pinned scope, the unsaved
 // sections and the group actions. Each section's editor keeps its own Save.
-export default `
+export default html`
 <div class="gm-root">
   <sn-section-header level="pane" process-inner-html="false">
     <sn-segmented-control class="gm-sections" ref="sections" value="groups">${sectionButtons}</sn-segmented-control>
@@ -19,9 +20,31 @@ export default `
   </sn-section-header>
   <sn-banner variant="info" ref="sectionNote" hidden></sn-banner>
   <sn-async-state ref="region" process-inner-html="false" state="loading">
-    <div class="gm-group-tabs" ref="groupTabs" hidden></div>
-    <div class="gm-agents" ref="groupAgents" hidden></div>
-    <div class="gm-agents" ref="unassigned" hidden></div>
+    <div class="gm-group-tabs" ${{ ref: 'groupTabs', '@hidden': 'hideGroupTabs' }}>
+      <sn-segmented-control process-inner-html="false" ${{ ref: 'groupTabControl', itemize: 'groupTabItems', 'item-tag': 'pg-gm-group-tab' }}></sn-segmented-control>
+      <div class="gm-group-tabs-actions" ${{ '@hidden': '!hasActiveGroup' }}>
+        <sn-badge variant="success" ${{ '@hidden': '!isActiveGroupHostActive' }}>${tPortal('groupBoard.active')}</sn-badge>
+        <sn-button size="sm" variant="ghost" ${{ '@hidden': 'isActiveGroupHostActive', onclick: 'onSetHostActiveGroup' }}>${tPortal('groupBoard.setActive')}</sn-button>
+        <sn-button size="sm" variant="ghost" ${{ onclick: 'onAddRoleColumn' }}>${tPortal('groupBoard.addRole')}</sn-button>
+        <sn-button size="sm" variant="ghost" ${{ onclick: 'onCloneGroup' }}>${tPortal('hostControl.clone')}</sn-button>
+        <sn-button size="sm" variant="ghost" ${{ '@hidden': '!canModifyActiveGroup', onclick: 'onRenameGroup' }}>${tPortal('hostControl.rename')}</sn-button>
+        <sn-button process-inner-html="false" variant="icon" class="gm-column-delete" ${{ '@hidden': '!canModifyActiveGroup', '@title': 'activeDeleteTitle', '@data-delete-armed': 'activeDeleteArmedAttr', onclick: 'onDeleteActiveGroup' }}><span class="material-symbols-outlined" ${{ textContent: 'activeDeleteIcon' }}></span></sn-button>
+      </div>
+    </div>
+    <div class="gm-agents" ${{ ref: 'groupAgents', '@hidden': 'hideGroupAgents' }}>
+      <sn-section-header ${{ '@heading': 'groupAgentsHeading' }}></sn-section-header>
+      <div class="gm-agent-list gm-agent-list-pool" ${{ '@data-agent-drop-group': 'groupAgentsDropGroup' }}>
+        <div class="gm-agent-items" ${{ itemize: 'groupAgentItems', 'item-tag': 'pg-gm-agent-card' }}></div>
+        <div class="gm-agent-empty" ${{ '@hidden': 'hasGroupAgents' }}>${tPortal('groupBoard.dropAgents')}</div>
+      </div>
+    </div>
+    <div class="gm-agents" ${{ ref: 'unassigned', '@hidden': 'hideUnassigned' }}>
+      <sn-section-header heading="${tPortal('groups.unassignedAgents')}"></sn-section-header>
+      <div class="gm-agent-list gm-agent-list-pool" ${{ '@data-agent-drop-group': 'unassignedDropGroup' }}>
+        <div class="gm-agent-items" ${{ itemize: 'unassignedAgentItems', 'item-tag': 'pg-gm-agent-card' }}></div>
+        <div class="gm-agent-empty" ${{ '@hidden': 'hasUnassignedAgents' }}>${tPortal('groupBoard.dropAgents')}</div>
+      </div>
+    </div>
     <sn-kanban-board class="gm-board" ref="board" label="${tPortal('groupBoard.label')}"></sn-kanban-board>
   </sn-async-state>
   <pg-resource-policy ref="policy" hidden></pg-resource-policy>

@@ -7,12 +7,12 @@ import 'symbiote-ui/ui/display';
 import 'symbiote-ui/ui/surface';
 import cssLocal from './SettingsPanel.css.js';
 import template from './SettingsPanel.tpl.js';
+import './SettingsItems.js';
 import './ProviderKeys.js';
 import './ProjectsRoot.js';
 import './ConfigHistory.js';
 import '../../components/GoogleWorkspaceSettings/GoogleWorkspaceSettings.js';
 import {
-  getPortalLocaleOptions,
   setPortalLocaleMode,
   tPortal,
 } from '../../common/localization.js';
@@ -29,6 +29,21 @@ import { SettingsNav } from './settings-nav.js';
 
 const MODEL_PROVIDERS = ['opencode', 'antigravity', 'claude', 'codex'];
 
+const SORT_COLUMNS = [
+  ['name', 'sortNameClass', 'sortNameIcon'],
+  ['context_desc', 'sortContextClass', 'sortContextIcon'],
+  ['newest', 'sortNewestClass', 'sortNewestIcon'],
+  ['price_asc', 'sortPriceAscClass', 'sortPriceAscIcon'],
+  ['price_asc_out', 'sortPriceOutClass', 'sortPriceOutIcon'],
+];
+
+const AUTH_STATUS_ICONS = {
+  success: 'verified',
+  warning: 'warning',
+  error: 'error',
+  muted: 'info',
+};
+
 /** @param {string} operation */
 function settingsScope(operation) {
   return {
@@ -39,48 +54,323 @@ function settingsScope(operation) {
   };
 }
 
-function renderMetric(label, value, status = '') {
-  let metric = document.createElement('sn-metric');
-  if (status) metric.setAttribute('status', status);
-
-  let labelEl = document.createElement('span');
-  labelEl.slot = 'label';
-  labelEl.textContent = String(label);
-
-  let valueEl = document.createElement('span');
-  valueEl.slot = 'value';
-  valueEl.textContent = String(value ?? '—');
-
-  metric.append(labelEl, valueEl);
-  return metric;
-}
-
-function renderEmptyState(message, variant = '') {
-  let state = document.createElement('sn-empty-state');
-  state.textContent = message;
-  if (variant) state.classList.add(`stg-empty-${variant}`);
+/**
+ * @param {string} sortCol
+ * @param {number} sortDir
+ */
+function buildSortState(sortCol, sortDir) {
+  let state = {};
+  let glyph = sortDir === 1 ? '↓' : '↑';
+  for (let [col, classKey, iconKey] of SORT_COLUMNS) {
+    let active = sortCol === col;
+    state[classKey] = active ? 'sortable active' : 'sortable';
+    state[iconKey] = active ? glyph : '';
+  }
   return state;
 }
 
-function renderIconTextButton(button, icon, label, spinning = false) {
-  let iconEl = document.createElement('span');
-  iconEl.className = `material-symbols-outlined${spinning ? ' stg-spin' : ''}`;
-  iconEl.textContent = icon;
-  button.replaceChildren(iconEl, document.createTextNode(` ${label}`));
+/**
+ * @param {any} auth
+ */
+function buildOpenCodeAuthView(auth) {
+  let title = auth.installed
+    ? `OpenCode ${auth.version || ''}`.trim()
+    : tPortal('settingsPanel.notInstalled', { provider: 'OpenCode' });
+  let details = [];
+  let poolModels = auth.modelPool?.models || [];
+  let status = 'warning';
+  if (!auth.installed) {
+    status = 'error';
+  } else if (auth.deepseekConfigured || poolModels.length) {
+    status = 'success';
+    details.push(auth.deepseekConfigured ? 'DeepSeek connected' : 'DeepSeek not connected');
+  } else {
+    details.push('DeepSeek not connected');
+  }
+  if (poolModels.length) {
+    let toolModels = poolModels.filter((model) => model.toolCall).length;
+    details.push(`Model pool connected: ${poolModels.length} models, ${toolModels} with tool calling`);
+  }
+  if (auth.environmentProviders?.length) details.push(`Env: ${auth.environmentProviders.join(', ')}`);
+  if (auth.credentialProviders?.length) details.push(`Credentials: ${auth.credentialProviders.join(', ')}`);
+  if (auth.credentialStoreUnreadable) details.push('Credential store unreadable');
+  return { status, title, details };
 }
 
-function renderLink(url, label = url) {
-  let link = document.createElement('a');
-  link.href = url;
-  link.target = '_blank';
-  link.rel = 'noreferrer';
-  link.textContent = label;
-  return link;
+/**
+ * @param {any} auth
+ */
+function buildClaudeAuthView(auth) {
+  let title = auth.installed
+    ? `Claude Code ${auth.version || ''}`.trim()
+    : tPortal('settingsPanel.notInstalled', { provider: 'Claude Code' });
+  let details = [];
+  let status = 'warning';
+  if (!auth.installed) {
+    status = 'error';
+  } else if (auth.authenticated) {
+    status = 'success';
+    if (auth.authSource === 'oauth-env') {
+      details.push('OAuth env present');
+    } else if (auth.loggedIn === true) {
+      let methodSuffix = auth.authMethod && auth.authMethod !== 'none' ? ` via ${auth.authMethod}` : '';
+      details.push(`Logged in${methodSuffix}`);
+    } else {
+      details.push('Local auth detected');
+    }
+  } else {
+    details.push(auth.loggedIn === false ? 'Claude Code not logged in' : 'Native auth not verified');
+    details.push('Run claude auth login');
+  }
+  if (auth.localCredentialsPresent && auth.loggedIn !== true) {
+    details.push(
+      auth.loggedIn === false
+        ? 'Local credentials not accepted by current CLI'
+        : 'Local credentials present but not verified',
+    );
+  }
+  if (auth.ignoredProxyEnvPresent) details.push('Anthropic proxy/API env ignored');
+  return { status, title, details };
+}
+
+/**
+ * @param {string} provider
+ * @param {any} auth
+ */
+function buildProviderAuthView(provider, auth) {
+  if (auth.installed === null) {
+    return {
+      status: 'muted',
+      title: tPortal('settingsPanel.cliNotChecked'),
+      details: [],
+    };
+  }
+  if (provider === 'opencode') return buildOpenCodeAuthView(auth);
+  if (provider === 'claude') return buildClaudeAuthView(auth);
+  return {
+    status: 'muted',
+    title: `${provider} auth`,
+    details: ['Status not probed'],
+  };
+}
+
+/**
+ * @param {string} provider
+ * @param {Record<string, any[]>} defaultModels
+ * @param {any[]} codexModels
+ * @param {any[]} antigravityModels
+ */
+function buildModelSuggestions(provider, defaultModels, codexModels, antigravityModels) {
+  if (provider === 'antigravity') {
+    let models = antigravityModels.length ? antigravityModels : (defaultModels.antigravity || []);
+    let items = [];
+    for (let entry of models) {
+      let id = typeof entry === 'string' ? entry : entry?.id;
+      if (!id) continue;
+      items.push({ modelId: id, label: entry.displayName || entry.name || id, tooltip: id });
+    }
+    return { label: 'Antigravity CLI models', items };
+  }
+  if (provider === 'claude') {
+    let claudeModels = defaultModels.claude || [];
+    let items = [];
+    for (let entry of claudeModels) {
+      let id = typeof entry === 'string' ? entry : entry?.id;
+      if (!id) continue;
+      items.push({
+        modelId: id,
+        label: typeof entry === 'string' ? entry : (entry.name || id),
+        tooltip: entry?.description ? `${id} · ${entry.description}` : '',
+      });
+    }
+    return {
+      label: tPortal('text.claudeCodeModels'),
+      items,
+    };
+  }
+  if (provider === 'codex' && codexModels.length > 0) {
+    let items = codexModels.map((entry) => {
+      let efforts = entry.supportedReasoningEfforts?.map((option) => option.reasoningEffort).join(', ');
+      let tiers = entry.serviceTiers?.map((tier) => tier.name || tier.id).join(', ');
+      let tooltip = [entry.id, efforts ? `reasoning: ${efforts}` : '', tiers ? `tiers: ${tiers}` : '']
+        .filter(Boolean)
+        .join(' · ');
+      return {
+        modelId: entry.id,
+        label: entry.displayName || entry.id,
+        tooltip,
+      };
+    });
+    return {
+      label: 'Codex CLI models',
+      items,
+    };
+  }
+  return {
+    label: '',
+    items: [],
+  };
+}
+
+/**
+ * @param {any} a
+ * @param {any} b
+ * @param {string} sortCol
+ */
+function compareDirectoryColumn(a, b, sortCol) {
+  if (sortCol === 'price_asc') return (a.rawPrompt ?? 999999) - (b.rawPrompt ?? 999999);
+  if (sortCol === 'price_asc_out') return (a.rawCompletion ?? 999999) - (b.rawCompletion ?? 999999);
+  if (sortCol === 'context_desc') return (b.context ?? -1) - (a.context ?? -1);
+  if (sortCol === 'newest') return (b.created ?? 0) - (a.created ?? 0);
+  return (a.name || a.id).localeCompare(b.name || b.id);
+}
+
+/**
+ * @param {any[]} cliModels
+ * @param {string[]} favs
+ * @param {string} filterQuery
+ * @param {string} sortCol
+ * @param {number} sortDir
+ */
+function filterAndSortDirectory(cliModels, favs, filterQuery, sortCol, sortDir) {
+  let items = filterQuery
+    ? cliModels.filter((m) => {
+      let name = (m.name || '').toLowerCase();
+      let id = (m.id || '').toLowerCase();
+      return name.includes(filterQuery) || id.includes(filterQuery);
+    })
+    : [...cliModels];
+
+  items.sort((a, b) => {
+    let aFav = favs.includes(a.id);
+    let bFav = favs.includes(b.id);
+    if (aFav !== bFav) return aFav ? -1 : 1;
+
+    let diff = compareDirectoryColumn(a, b, sortCol);
+    if (diff !== 0) return diff * sortDir;
+
+    if (a.isFree !== b.isFree) return a.isFree ? -1 : 1;
+    return (a.name || a.id).localeCompare(b.name || b.id);
+  });
+  return items;
+}
+
+/**
+ * @param {any} m
+ * @param {boolean} isFav
+ */
+function buildDirectoryRow(m, isFav) {
+  let ctx = m.context ? `${Math.round(m.context / 1000)}k` : '—';
+  let pricePrompt = m.pricePrompt ? `$${m.pricePrompt}` : '—';
+  let priceCompletion = m.isFree ? '' : (m.priceCompletion ? `$${m.priceCompletion}` : '—');
+  let dateStr = '—';
+  if (m.created && m.created > 0) {
+    let date = new Date(m.created * 1000);
+    dateStr = date.toLocaleDateString('en-US', { month: 'short', year: 'numeric' });
+  }
+  let hasVision = Boolean(m.isVision);
+  let hasTools = Boolean(m.isTools);
+  let hasMaxOutput = Boolean(m.maxOutput);
+  return {
+    modelId: m.id,
+    name: m.name || m.id,
+    starClass: isFav ? 'pm-col-star active' : 'pm-col-star',
+    starGlyph: isFav ? '★' : '☆',
+    hasTags: hasVision || hasTools || hasMaxOutput,
+    hasVision,
+    hasTools,
+    hasMaxOutput,
+    maxOutputLabel: hasMaxOutput ? `${Math.round(m.maxOutput / 1000)}k Out` : '',
+    ctx,
+    dateStr,
+    isFree: Boolean(m.isFree),
+    pricePrompt,
+    priceCompletion,
+  };
+}
+
+/**
+ * @param {any} networkAccess
+ * @param {boolean} requested
+ * @param {boolean} active
+ */
+function buildNetworkLinks(networkAccess, requested, active) {
+  let links = [];
+  if (networkAccess.localUrl) {
+    links.push({
+      url: networkAccess.localUrl,
+      label: tPortal('text.currentLocalUrl', { url: networkAccess.localUrl }),
+    });
+  }
+  for (let url of networkAccess.lanUrls || []) {
+    links.push({
+      url,
+      label: tPortal('text.currentLanUrl', { url }),
+    });
+  }
+  if (requested && !active) {
+    for (let url of networkAccess.availableLanUrls || []) {
+      links.push({
+        url,
+        label: tPortal('text.afterRestartUrl', { url }),
+      });
+    }
+  }
+  return links;
+}
+
+/** @param {any} inst */
+function buildInstanceCard(inst) {
+  let uptime = inst.startedAt
+    ? tPortal('settingsNav.minutes', { count: Math.round((Date.now() - inst.startedAt) / 60000) })
+    : '—';
+  return {
+    name: inst.name || tPortal('settingsNav.unknownName'),
+    path: String(inst.project || inst.projectPath || '—'),
+    pid: String(inst.pid ?? '—'),
+    port: String(inst.port ?? '—'),
+    uptime,
+  };
 }
 
 export class SettingsPanel extends Symbiote {
-  init$ = {};
+  init$ = {
+    navItems: [],
+    backendBusy: 'false',
+    backendLoading: false,
+    backendLoadingText: tPortal('text.loading'),
+    backendError: '',
+    backendReady: false,
+    backendMetrics: [],
+    instanceCards: [],
+    hasInstances: false,
+    instancesEmpty: false,
+    networkLinks: [],
+    networkApprovals: [],
+    hasProviderAuthSummary: false,
+    providerAuthBanners: [],
+    providerTabs: [],
+    providerAuthVisible: false,
+    providerAuthCardStatus: 'muted',
+    providerAuthCardIcon: 'info',
+    providerAuthCardTitle: '',
+    providerAuthCardDetail: '',
+    hasModelSuggestions: false,
+    modelSuggestionsLabel: '',
+    modelSuggestions: [],
+    modelsEmpty: true,
+    modelChips: [],
+    syncCliBusy: false,
+    syncCliIconClass: 'material-symbols-outlined',
+    syncCliLabel: tPortal('text.discoverUpdate'),
+    directoryHidden: false,
+    directoryEmpty: false,
+    directoryRows: [],
+    ...buildSortState('name', 1),
+  };
+
   _providerAuthRefreshInFlight = null;
+  _claudeLoginStarting = false;
   _teardown = new AbortController();
   // Saves and the backend info load are single-flight: a second press while one is on its way joins it.
   _saves = createLatest();
@@ -106,10 +396,7 @@ export class SettingsPanel extends Symbiote {
 
   renderCallback() {
     this._initProviderModels();
-    // Board stages route by the resource policy's tier models; this catalog is not that list.
-    this.ref.policyNote.textContent = tPortal('settings.policyNote');
-    renderIconTextButton(this.ref.openPolicyBtn, 'tune', tPortal('settings.openPolicy'));
-    this.ref.openPolicyBtn.onclick = () => openResourcePolicy();
+    this._bindItemEvents();
     this._server = new ServerLifecycle({
       status: this.ref.restartStatus,
       uptime: this.ref.uptimeVal,
@@ -123,12 +410,19 @@ export class SettingsPanel extends Symbiote {
       search: this.ref.settingsSearch,
       body: this.ref.sections,
       empty: this.ref.searchEmpty,
+      emptyText: this.ref.searchEmptyText,
       saveControls: [this.ref.saveSettingsBtn],
       savedCards: [this.ref.voiceCard, this.ref.integrationsCard, this.ref.agentPortalCard],
       unsaved: this.ref.unsavedBadge,
+      onNavItems: (items) => {
+        this.$ = { navItems: items };
+      },
     });
     this._nav.init();
-    this.addEventListener('panel-menu-action', /** @param {CustomEvent} event */ (event) => this._server.runMenuAction(event.detail?.actionId));
+    this.addEventListener(
+      'panel-menu-action',
+      /** @param {CustomEvent} event */ (event) => this._server.runMenuAction(event.detail?.actionId),
+    );
     // The layout node takes menu actions once it is set up around the panel, a frame after the panel's own init.
     frameOrTimeout(() => this.dispatchEvent(new CustomEvent('panel-menu-actions', {
       bubbles: true,
@@ -143,19 +437,98 @@ export class SettingsPanel extends Symbiote {
     this.ref.localeModeInput.onchange = () => this.saveLocalizationSettings();
     this._settingsLoad = createSettingsLoadState({
       controls: () => this._settingsControls(),
-      cards: () => [this.ref.languageCard, this.ref.voiceCard, this.ref.networkCard, this.ref.integrationsCard, this.ref.agentPortalCard],
+      cards: () => [
+        this.ref.languageCard,
+        this.ref.voiceCard,
+        this.ref.networkCard,
+        this.ref.integrationsCard,
+        this.ref.agentPortalCard,
+      ],
       notice: this.ref.loadNotice,
       noticeText: this.ref.loadNoticeText,
       retry: this.ref.loadRetryBtn,
     });
-    this.ref.loadRetryBtn.textContent = tPortal('text.retry');
     this.ref.loadRetryBtn.onclick = () => this.fetchSettings();
     this._renderLocaleModeOptions();
     this.fetchInfo();
     this.fetchSettings();
     this._server.fetchStatus();
     this._fetchNetworkApprovals();
-    globalThis.document?.addEventListener?.('visibilitychange', this._onProviderAuthVisibilityChange, { signal: this._teardown.signal });
+    globalThis.document?.addEventListener?.(
+      'visibilitychange',
+      this._onProviderAuthVisibilityChange,
+      { signal: this._teardown.signal },
+    );
+  }
+
+  _bindItemEvents() {
+    this.addEventListener('network-approval-action', /** @param {CustomEvent} event */ (event) => {
+      if (!event.detail?.id) return;
+      this._resolveNetworkApproval(event.detail.id, Boolean(event.detail.approve));
+    });
+    this.addEventListener('provider-auth-action', /** @param {CustomEvent} event */ (event) => {
+      if (event.detail?.actionKey === 'claude-login') this._startClaudeLogin();
+    });
+    this.addEventListener('provider-tab-select', /** @param {CustomEvent} event */ (event) => {
+      let provider = event.detail?.provider;
+      if (!provider) return;
+      this._activeProvider = provider;
+      this.ref.searchInput.value = '';
+      this._filterQuery = '';
+      this._renderProviderTabs();
+    });
+    this.addEventListener('model-suggest-add', /** @param {CustomEvent} event */ (event) => {
+      let modelId = event.detail?.modelId;
+      if (!modelId) return;
+      if (!this._userModels[this._activeProvider]) this._userModels[this._activeProvider] = [];
+      if (!this._userModels[this._activeProvider].includes(modelId)) {
+        this._userModels[this._activeProvider].push(modelId);
+      }
+      this._renderModelList();
+    });
+    this.addEventListener('model-chip-remove', /** @param {CustomEvent} event */ (event) => {
+      let modelId = event.detail?.modelId;
+      if (!modelId) return;
+      let models = this._userModels[this._activeProvider] || [];
+      this._userModels[this._activeProvider] = models.filter((item) => item !== modelId);
+      this._renderModelList();
+      if (this._activeProvider === 'opencode') this._renderDirectory();
+    });
+    this.addEventListener('model-star-toggle', /** @param {CustomEvent} event */ (event) => {
+      let id = event.detail?.modelId;
+      if (!id) return;
+      if (!this._userModels.opencode) this._userModels.opencode = [];
+      let arr = this._userModels.opencode;
+      if (arr.includes(id)) {
+        this._userModels.opencode = arr.filter((item) => item !== id);
+      } else {
+        arr.push(id);
+      }
+      this._renderModelList();
+      this._renderDirectory();
+    });
+  }
+
+  onOpenPolicy() {
+    openResourcePolicy();
+  }
+
+  onSyncFromCli() {
+    this._syncFromCli();
+  }
+
+  /** @param {Event} event */
+  onSortClick(event) {
+    let target = /** @type {HTMLElement | null} */ (event.currentTarget);
+    let col = target?.dataset?.sort;
+    if (!col) return;
+    if (this._sortCol === col) {
+      this._sortDir *= -1;
+    } else {
+      this._sortCol = col;
+      this._sortDir = col === 'name' || col === 'price_asc' ? 1 : -1;
+    }
+    this._renderDirectory();
   }
 
   connectedCallback() {
@@ -275,14 +648,26 @@ export class SettingsPanel extends Symbiote {
   }
 
   _renderLocaleModeOptions(selected = getLocalization().mode) {
-    let options = getPortalLocaleOptions().map((item) => {
-      let option = document.createElement('option');
-      option.value = item.value;
-      option.textContent = item.label;
-      option.selected = item.value === selected;
-      return option;
-    });
-    this.ref.localeModeInput.replaceChildren(...options);
+    let select = this.ref.localeModeInput;
+    if (!select) return;
+    let options = [...(select.querySelectorAll?.('option') || select.options || [])];
+    if (options.length > 0) {
+      let match = null;
+      for (let option of options) {
+        if (option.value === selected) {
+          match = option;
+        } else {
+          option.selected = false;
+          option.removeAttribute('selected');
+        }
+      }
+      if (match) {
+        match.selected = true;
+        match.setAttribute('selected', '');
+      }
+      return;
+    }
+    select.value = selected;
   }
 
   _applyLocalizationSettings(raw) {
@@ -467,50 +852,15 @@ export class SettingsPanel extends Symbiote {
   }
 
   _renderNetworkApprovals(pending) {
-    let host = this.ref.networkApprovals;
-    if (!host) return;
-    if (!Array.isArray(pending) || pending.length === 0) {
-      host.replaceChildren();
-      return;
-    }
-    let items = pending.map((request) => {
-      let row = document.createElement('div');
-      row.className = 'pg-network-request';
-
-      let main = document.createElement('div');
-      main.className = 'pg-network-request-main';
-
-      let title = document.createElement('div');
-      title.className = 'pg-network-request-title';
-      title.textContent = tPortal('text.approveBrowser', { id: request.id });
-
-      let address = document.createElement('div');
-      address.className = 'pg-network-request-meta';
-      address.textContent = request.address || tPortal('text.unknownAddress');
-
-      let userAgent = document.createElement('div');
-      userAgent.className = 'pg-network-request-meta';
-      userAgent.textContent = request.userAgent || tPortal('text.unknownBrowser');
-      main.append(title, address, userAgent);
-
-      let actions = document.createElement('div');
-      actions.className = 'pg-network-request-actions';
-
-      let approve = document.createElement('sn-button');
-      approve.setAttribute('variant', 'primary');
-      approve.textContent = tPortal('text.approve');
-      approve.onclick = () => this._resolveNetworkApproval(request.id, true);
-
-      let reject = document.createElement('sn-button');
-      reject.setAttribute('variant', 'danger');
-      reject.textContent = tPortal('text.reject');
-      reject.onclick = () => this._resolveNetworkApproval(request.id, false);
-
-      actions.append(approve, reject);
-      row.append(main, actions);
-      return row;
-    });
-    host.replaceChildren(...items);
+    let items = Array.isArray(pending)
+      ? pending.map((request) => ({
+        requestId: request.id,
+        title: tPortal('text.approveBrowser', { id: request.id }),
+        address: request.address || tPortal('text.unknownAddress'),
+        userAgent: request.userAgent || tPortal('text.unknownBrowser'),
+      }))
+      : [];
+    this.$ = { networkApprovals: items };
   }
 
   async _resolveNetworkApproval(id, approve) {
@@ -529,20 +879,23 @@ export class SettingsPanel extends Symbiote {
 
   // A refresh keeps the shown backend facts until the new ones arrive; only the first load shows Loading.
   async _loadInfo() {
-    let card = this.ref.backendCard;
     if (!this._infoShown) {
-      let loading = renderEmptyState(tPortal('text.loading'));
-      loading.classList.add('pg-stg-pulse');
-      card.replaceChildren(loading);
+      this.$ = {
+        backendBusy: 'true',
+        backendLoading: true,
+        backendError: '',
+        backendReady: false,
+      };
+    } else {
+      this.$ = { backendBusy: 'true' };
     }
-    card.setAttribute('aria-busy', 'true');
     try {
       let [info, instances, modelsInfo] = await Promise.all([
         fetch('/api/project-info').then((res) => res.json()),
         fetch('/api/instances').then((res) => res.json()),
         fetch('/api/settings/models').then((res) => res.json()).catch(() => ({ userModels: {}, cliModels: [] })),
       ]);
-      
+
       this._userModels = modelsInfo.userModels || {};
       this._cliModels = modelsInfo.cliModels || [];
       this._codexModels = modelsInfo.codexModels || [];
@@ -556,43 +909,35 @@ export class SettingsPanel extends Symbiote {
       if (this._codexDiscovery?.error && this._providers.includes('codex')) {
         this._setModelStatus(tPortal('settingsNav.codexDiscovery', { error: this._codexDiscovery.error }), 'error');
       }
-      
-      this.ref.backendCard.replaceChildren(
-        renderMetric(tPortal('text.status'), tPortal('text.running'), 'success'),
-        renderMetric(tPortal('text.project'), info.name || '—'),
-        renderMetric(tPortal('text.path'), info.path || '—'),
-        renderMetric('PID', info.pid || '—'),
-        renderMetric(tPortal('text.connectedAgents'), info.agents ?? '—'),
-      );
+
+      let hasInstances = Array.isArray(instances) && instances.length > 0;
+      this.$ = {
+        backendLoading: false,
+        backendError: '',
+        backendReady: true,
+        backendMetrics: [
+          { label: tPortal('text.status'), value: tPortal('text.running'), status: 'success' },
+          { label: tPortal('text.project'), value: String(info.name || '—'), status: '' },
+          { label: tPortal('text.path'), value: String(info.path || '—'), status: '' },
+          { label: 'PID', value: String(info.pid || '—'), status: '' },
+          { label: tPortal('text.connectedAgents'), value: String(info.agents ?? '—'), status: '' },
+        ],
+        instanceCards: hasInstances ? instances.map(buildInstanceCard) : [],
+        hasInstances,
+        instancesEmpty: !hasInstances,
+      };
       this._infoShown = true;
       this._renderNetworkAccess(info.networkAccess || null);
-
-      let n = this.ref.instanceList;
-      n.replaceChildren();
-      if (Array.isArray(instances) && instances.length > 0) {
-        for (let inst of instances) {
-          let uptime = inst.startedAt ? tPortal('settingsNav.minutes', { count: Math.round((Date.now() - inst.startedAt) / 60000) }) : '—';
-          let s = document.createElement('sn-card');
-          s.replaceChildren(
-            renderMetric(tPortal('text.name'), inst.name || tPortal('settingsNav.unknownName')),
-            renderMetric(tPortal('text.path'), inst.project || inst.projectPath || '—'),
-            renderMetric('PID', inst.pid),
-            renderMetric(tPortal('text.port'), inst.port ?? '—'),
-            renderMetric(tPortal('text.uptime'), uptime),
-          );
-          n.appendChild(s);
-        }
-      } else {
-        n.replaceChildren(renderEmptyState(tPortal('text.noActiveInstances')));
-      }
     } catch (t) {
       console.error('[SettingsPanel] fetch error:', t);
       this._infoShown = false;
-      card.replaceChildren(
-        renderEmptyState(tPortal('text.errorWithMessage', { message: t.message }), 'error'),
-      );
+      this.$ = {
+        backendLoading: false,
+        backendReady: false,
+        backendError: tPortal('text.errorWithMessage', { message: t.message }),
+      };
     } finally {
-      card.setAttribute('aria-busy', 'false');
+      this.$ = { backendBusy: 'false' };
     }
   }
 
@@ -600,7 +945,7 @@ export class SettingsPanel extends Symbiote {
     this._lastNetworkAccess = networkAccess;
     if (!networkAccess) {
       setStatus(this.ref.networkStatus, tPortal('text.networkUnavailable'), 'warning');
-      this.ref.networkLinks.replaceChildren();
+      this.$ = { networkLinks: [] };
       return;
     }
     let active = networkAccess.lanEnabled === true;
@@ -615,14 +960,7 @@ export class SettingsPanel extends Symbiote {
           : tPortal('text.networkLanDisabled', { host: networkAccess.bindHost || '127.0.0.1' }),
       pending ? 'warning' : active ? 'success' : 'muted',
     );
-
-    let links = [];
-    if (networkAccess.localUrl) links.push(renderLink(networkAccess.localUrl, tPortal('text.currentLocalUrl', { url: networkAccess.localUrl })));
-    for (let url of networkAccess.lanUrls || []) links.push(renderLink(url, tPortal('text.currentLanUrl', { url })));
-    if (requested && !active) {
-      for (let url of networkAccess.availableLanUrls || []) links.push(renderLink(url, tPortal('text.afterRestartUrl', { url })));
-    }
-    this.ref.networkLinks.replaceChildren(...links);
+    this.$ = { networkLinks: buildNetworkLinks(networkAccess, requested, active) };
   }
 
   // ── Provider Models ──
@@ -634,13 +972,13 @@ export class SettingsPanel extends Symbiote {
   _codexDiscovery = null;
   _antigravityModels = [];
   _antigravityDiscovery = null;
+  /** @type {Record<string, any[]>} */
   _defaultModels = {};
   _providerAuth = { providers: {} };
-  
+
   _initProviderModels() {
-    this.ref.syncCliBtn.onclick = () => this._syncFromCli();
     this.ref.saveModelsBtn.onclick = () => this._saveProviderModels();
-    
+
     this.ref.searchInput.oninput = (e) => {
       this._filterQuery = e.target.value.toLowerCase();
       this._renderDirectory();
@@ -651,98 +989,56 @@ export class SettingsPanel extends Symbiote {
     let providers = this._providers ?? MODEL_PROVIDERS;
     if (!providers.includes(this._activeProvider)) this._activeProvider = providers[0];
 
-    let buttons = providers.map(p => {
-      let button = document.createElement('sn-button');
-      button.className = `pm-provider-tab ${p === this._activeProvider ? 'active' : ''}`.trim();
-      if (p === this._activeProvider) button.setAttribute('variant', 'primary');
-      button.dataset.p = p;
-      button.textContent = p;
-      return button;
-    });
-    this.ref.providerTabs.replaceChildren(...buttons);
-    
-    this.ref.providerTabs.querySelectorAll('.pm-provider-tab').forEach(b => {
-      b.onclick = () => {
-        this._activeProvider = b.dataset.p;
-        this.ref.searchInput.value = '';
-        this._filterQuery = '';
-        this._renderProviderTabs();
-      };
-    });
-    
-    if (this._activeProvider !== 'opencode') {
-      this.ref.directoryEl.hidden = true;
-    } else {
-      this.ref.directoryEl.hidden = false;
-      this._renderDirectory();
-    }
-    
+    let showDirectory = this._activeProvider === 'opencode';
+    this.$ = {
+      providerTabs: providers.map((provider) => ({
+        provider,
+        tabClass: `pm-provider-tab${provider === this._activeProvider ? ' active' : ''}`,
+        variant: provider === this._activeProvider ? 'primary' : '',
+      })),
+      directoryHidden: !showDirectory,
+    };
+
+    if (showDirectory) this._renderDirectory();
+
     this._renderProviderAuthSummary();
     this._renderProviderAuth();
     this._renderModelList();
   }
 
   _renderProviderAuthSummary() {
-    let host = this.ref.providerAuthSummary;
-    if (!host) return;
-
     let claude = this._providerAuth?.providers?.claude;
     let banners = [];
     if (claude?.installed && claude.authenticated === false) {
       let detail = claude.localCredentialsPresent
         ? tPortal('text.claudeCodeLocalCredentialsRejected')
         : tPortal('text.claudeCodeLoginHint');
-      banners.push(this._renderProviderAuthBanner({
+      banners.push({
+        actionKey: 'claude-login',
         status: 'warning',
         icon: 'warning',
         title: tPortal('text.claudeCodeNotLoggedIn'),
         detail,
-        actionLabel: tPortal('text.claudeCodeLoginAction'),
-        actionIcon: 'login',
-        onAction: (button) => this._startClaudeLogin(button),
-      }));
+        actionLabel: this._claudeLoginStarting
+          ? tPortal('text.claudeCodeLoginStarting')
+          : tPortal('text.claudeCodeLoginAction'),
+        actionIcon: this._claudeLoginStarting ? 'progress_activity' : 'login',
+        actionIconClass: this._claudeLoginStarting
+          ? 'material-symbols-outlined stg-spin'
+          : 'material-symbols-outlined',
+        hasAction: true,
+        actionDisabled: this._claudeLoginStarting,
+      });
     }
-
-    host.hidden = banners.length === 0;
-    host.replaceChildren(...banners);
+    this.$ = {
+      hasProviderAuthSummary: banners.length > 0,
+      providerAuthBanners: banners,
+    };
   }
 
-  _renderProviderAuthBanner({ status, icon, title, detail, actionLabel, actionIcon, onAction }) {
-    let card = document.createElement('div');
-    card.className = 'pm-auth-banner';
-    card.dataset.status = status;
-
-    let iconEl = document.createElement('span');
-    iconEl.className = 'material-symbols-outlined';
-    iconEl.textContent = icon;
-
-    let copy = document.createElement('div');
-    copy.className = 'pm-auth-copy';
-
-    let titleEl = document.createElement('strong');
-    titleEl.textContent = title;
-
-    let detailEl = document.createElement('span');
-    detailEl.textContent = detail;
-
-    copy.append(titleEl, detailEl);
-    card.append(iconEl, copy);
-    if (actionLabel && typeof onAction === 'function') {
-      let action = document.createElement('sn-button');
-      action.className = 'pm-auth-action';
-      action.setAttribute('variant', 'primary');
-      renderIconTextButton(action, actionIcon || 'login', actionLabel);
-      action.onclick = () => onAction(action);
-      card.append(action);
-    }
-    return card;
-  }
-
-  async _startClaudeLogin(button) {
-    if (button) {
-      renderIconTextButton(button, 'progress_activity', tPortal('text.claudeCodeLoginStarting'), true);
-      button.disabled = true;
-    }
+  async _startClaudeLogin() {
+    this._claudeLoginStarting = true;
+    this._renderProviderAuthSummary();
     try {
       let res = await fetch('/api/settings/provider-auth/claude/login', { method: 'POST' });
       let body = await res.json().catch(() => ({}));
@@ -758,198 +1054,37 @@ export class SettingsPanel extends Symbiote {
         'error',
       );
     } finally {
-      if (button) {
-        renderIconTextButton(button, 'login', tPortal('text.claudeCodeLoginAction'));
-        button.disabled = false;
-      }
+      this._claudeLoginStarting = false;
+      this._renderProviderAuthSummary();
     }
   }
 
   _renderProviderAuth() {
     let auth = this._providerAuth?.providers?.[this._activeProvider];
     if (!auth) {
-      this.ref.providerAuthStatus.replaceChildren();
+      this.$ = { providerAuthVisible: false };
       return;
     }
-
-    let status = 'muted';
-    let title = this._activeProvider;
-    let details = [];
-
-    if (auth.installed === null) {
-      title = tPortal('settingsPanel.cliNotChecked');
-    } else if (this._activeProvider === 'opencode') {
-      title = auth.installed ? `OpenCode ${auth.version || ''}`.trim() : tPortal('settingsPanel.notInstalled', { provider: 'OpenCode' });
-      let poolModels = auth.modelPool?.models || [];
-      if (!auth.installed) {
-        status = 'error';
-      } else if (auth.deepseekConfigured || poolModels.length) {
-        status = 'success';
-        details.push(auth.deepseekConfigured ? 'DeepSeek connected' : 'DeepSeek not connected');
-      } else {
-        status = 'warning';
-        details.push('DeepSeek not connected');
-      }
-      if (poolModels.length) {
-        let toolModels = poolModels.filter(model => model.toolCall).length;
-        details.push(`Model pool connected: ${poolModels.length} models, ${toolModels} with tool calling`);
-      }
-      if (auth.environmentProviders?.length) details.push(`Env: ${auth.environmentProviders.join(', ')}`);
-      if (auth.credentialProviders?.length) details.push(`Credentials: ${auth.credentialProviders.join(', ')}`);
-      if (auth.credentialStoreUnreadable) details.push('Credential store unreadable');
-    } else if (this._activeProvider === 'claude') {
-      title = auth.installed ? `Claude Code ${auth.version || ''}`.trim() : tPortal('settingsPanel.notInstalled', { provider: 'Claude Code' });
-      if (!auth.installed) {
-        status = 'error';
-      } else if (auth.authenticated) {
-        status = 'success';
-        if (auth.authSource === 'oauth-env') {
-          details.push('OAuth env present');
-        } else if (auth.loggedIn === true) {
-          details.push(`Logged in${auth.authMethod && auth.authMethod !== 'none' ? ` via ${auth.authMethod}` : ''}`);
-        } else {
-          details.push('Local auth detected');
-        }
-      } else {
-        status = 'warning';
-        details.push(auth.loggedIn === false ? 'Claude Code not logged in' : 'Native auth not verified');
-        details.push('Run claude auth login');
-      }
-      if (auth.localCredentialsPresent && auth.loggedIn !== true) {
-        details.push(auth.loggedIn === false ? 'Local credentials not accepted by current CLI' : 'Local credentials present but not verified');
-      }
-      if (auth.ignoredProxyEnvPresent) details.push('Anthropic proxy/API env ignored');
-    } else {
-      title = `${this._activeProvider} auth`;
-      details.push('Status not probed');
-    }
-
-    let card = document.createElement('div');
-    card.className = 'pm-auth-card';
-    card.dataset.status = status;
-
-    let icon = document.createElement('span');
-    icon.className = 'material-symbols-outlined';
-    icon.textContent = status === 'success' ? 'verified' : status === 'warning' ? 'warning' : status === 'error' ? 'error' : 'info';
-
-    let text = document.createElement('div');
-    text.className = 'pm-auth-copy';
-
-    let name = document.createElement('strong');
-    name.textContent = title;
-
-    let detail = document.createElement('span');
-    detail.textContent = details.join(' · ') || '—';
-
-    text.append(name, detail);
-    card.append(icon, text);
-    this.ref.providerAuthStatus.replaceChildren(card);
+    let { status, title, details } = buildProviderAuthView(this._activeProvider, auth);
+    this.$ = {
+      providerAuthVisible: true,
+      providerAuthCardStatus: status,
+      providerAuthCardIcon: AUTH_STATUS_ICONS[status] || 'info',
+      providerAuthCardTitle: title,
+      providerAuthCardDetail: details.join(' · ') || '—',
+    };
   }
 
   _renderModelList() {
     let models = this._userModels[this._activeProvider] || [];
-    let children = [];
-    if (this._activeProvider === 'claude') {
-      let claudeModels = this._defaultModels.claude || [];
-      if (claudeModels.length > 0) {
-        let suggestions = document.createElement('div');
-        suggestions.className = 'pm-model-suggestions';
-        let label = document.createElement('span');
-        label.textContent = tPortal('text.claudeCodeModels');
-        suggestions.append(label);
-        for (let entry of claudeModels) {
-          let id = typeof entry === 'string' ? entry : entry?.id;
-          if (!id) continue;
-          let button = document.createElement('sn-button');
-          button.className = 'pm-suggest-model';
-          button.dataset.m = id;
-          button.textContent = typeof entry === 'string' ? entry : (entry.name || id);
-          if (entry?.description) button.title = `${id} · ${entry.description}`;
-          suggestions.append(button);
-        }
-        children.push(suggestions);
-      }
-    }
-    if (this._activeProvider === 'codex' && this._codexModels.length > 0) {
-      let suggestions = document.createElement('div');
-      suggestions.className = 'pm-model-suggestions';
-      let label = document.createElement('span');
-      label.textContent = 'Codex CLI models';
-      suggestions.append(label);
-      for (let entry of this._codexModels) {
-        let button = document.createElement('sn-button');
-        button.className = 'pm-suggest-model';
-        button.dataset.m = entry.id;
-        button.textContent = entry.displayName || entry.id;
-        let efforts = entry.supportedReasoningEfforts?.map(option => option.reasoningEffort).join(', ');
-        let tiers = entry.serviceTiers?.map(tier => tier.name || tier.id).join(', ');
-        button.title = [entry.id, efforts ? `reasoning: ${efforts}` : '', tiers ? `tiers: ${tiers}` : '']
-          .filter(Boolean)
-          .join(' · ');
-        suggestions.append(button);
-      }
-      children.push(suggestions);
-    }
-    if (this._activeProvider === 'antigravity') {
-      let agyModels = this._antigravityModels.length > 0
-        ? this._antigravityModels
-        : (this._defaultModels?.antigravity || []);
-      if (agyModels.length > 0) {
-        let suggestions = document.createElement('div');
-        suggestions.className = 'pm-model-suggestions';
-        let label = document.createElement('span');
-        label.textContent = 'Antigravity CLI models';
-        suggestions.append(label);
-        for (let entry of agyModels) {
-          let id = typeof entry === 'string' ? entry : entry?.id;
-          if (!id) continue;
-          let button = document.createElement('sn-button');
-          button.className = 'pm-suggest-model';
-          button.dataset.m = id;
-          button.textContent = typeof entry === 'string' ? entry : (entry.displayName || entry.name || id);
-          button.title = id;
-          suggestions.append(button);
-        }
-        children.push(suggestions);
-      }
-    }
-
-    if (models.length === 0) {
-      let state = renderEmptyState(tPortal('text.noCustomModels'));
-      state.classList.add('pm-model-empty');
-      children.push(state);
-    } else {
-      for (let model of models) {
-        let chip = document.createElement('sn-badge');
-        chip.className = 'pm-model-chip';
-        chip.append(document.createTextNode(`${model} `));
-
-        let remove = document.createElement('span');
-        remove.className = 'remove';
-        remove.dataset.m = model;
-        remove.textContent = '×';
-        chip.append(remove);
-        children.push(chip);
-      }
-    }
-    this.ref.modelList.replaceChildren(...children);
-
-    this.ref.modelList.querySelectorAll('.pm-suggest-model').forEach(btn => {
-      btn.onclick = () => {
-        if (!this._userModels[this._activeProvider]) this._userModels[this._activeProvider] = [];
-        if (!this._userModels[this._activeProvider].includes(btn.dataset.m)) {
-          this._userModels[this._activeProvider].push(btn.dataset.m);
-        }
-        this._renderModelList();
-      };
-    });
-    this.ref.modelList.querySelectorAll('.remove').forEach(btn => {
-      btn.onclick = () => {
-        this._userModels[this._activeProvider] = models.filter(x => x !== btn.dataset.m);
-        this._renderModelList();
-        if (this._activeProvider === 'opencode') this._renderDirectory();
-      };
-    });
+    let suggestions = buildModelSuggestions(this._activeProvider, this._defaultModels, this._codexModels, this._antigravityModels);
+    this.$ = {
+      hasModelSuggestions: suggestions.items.length > 0,
+      modelSuggestionsLabel: suggestions.label,
+      modelSuggestions: suggestions.items,
+      modelsEmpty: models.length === 0,
+      modelChips: models.map((modelId) => ({ modelId })),
+    };
   }
 
   _filterQuery = '';
@@ -957,180 +1092,29 @@ export class SettingsPanel extends Symbiote {
   _sortDir = 1; // 1 for ASC, -1 for DESC
 
   _renderDirectory() {
+    let sortState = buildSortState(this._sortCol, this._sortDir);
     if (!this._cliModels || this._cliModels.length === 0) {
-      this.ref.directoryList.replaceChildren(
-        renderEmptyState(tPortal('text.noModelsDiscovered')),
-      );
+      this.$ = {
+        ...sortState,
+        directoryEmpty: true,
+        directoryRows: [],
+      };
       return;
     }
-    
-    // Update headers UI
-    this.ref.sortHeaders.querySelectorAll('.sortable').forEach(el => {
-      let col = el.dataset.sort;
-      el.classList.toggle('active', this._sortCol === col);
-      let icon = el.querySelector('.s-icon');
-      if (icon) {
-        icon.textContent = this._sortCol === col ? (this._sortDir === 1 ? '↓' : '↑') : '';
-      }
-      el.onclick = () => {
-        if (this._sortCol === col) {
-          this._sortDir *= -1;
-        } else {
-          this._sortCol = col;
-          this._sortDir = col === 'name' || col === 'price_asc' ? 1 : -1;
-        }
-        this._renderDirectory();
-      };
-    });
-    
-    let favs = this._userModels['opencode'] || [];
-    let items = this._cliModels;
-    
-    if (this._filterQuery) {
-      items = items.filter(m => {
-        let n = (m.name || '').toLowerCase();
-        let i = (m.id || '').toLowerCase();
-        return n.includes(this._filterQuery) || i.includes(this._filterQuery);
-      });
-    }
-    
-    // Sort logic
-    items.sort((a, b) => {
-      // 1. Favorites always on top
-      let aFav = favs.includes(a.id);
-      let bFav = favs.includes(b.id);
-      if (aFav !== bFav) return aFav ? -1 : 1;
-      
-      // 2. Main sort criteria
-      let diff = 0;
-      if (this._sortCol === 'price_asc') {
-        let pA = a.rawPrompt ?? 999999;
-        let pB = b.rawPrompt ?? 999999;
-        diff = pA - pB;
-      } else if (this._sortCol === 'price_asc_out') {
-        let pA = a.rawCompletion ?? 999999;
-        let pB = b.rawCompletion ?? 999999;
-        diff = pA - pB;
-      } else if (this._sortCol === 'context_desc') {
-        let cA = a.context ?? -1;
-        let cB = b.context ?? -1;
-        diff = cB - cA; // Descending base
-      } else if (this._sortCol === 'newest') {
-        let dA = a.created ?? 0;
-        let dB = b.created ?? 0;
-        diff = dB - dA;
-      } else {
-        diff = (a.name || a.id).localeCompare(b.name || b.id);
-      }
-      
-      if (diff !== 0) return diff * this._sortDir;
-      
-      // 3. Fallback: Free first, then alphabetical
-      if (a.isFree !== b.isFree) return a.isFree ? -1 : 1;
-      return (a.name || a.id).localeCompare(b.name || b.id);
-    });
-    
-    let rows = items.map(m => {
-      let isFav = favs.includes(m.id);
-      let ctx = m.context ? `${Math.round(m.context / 1000)}k` : '—';
-      let pp = m.pricePrompt ? `$${m.pricePrompt}` : '—';
-      let pc = m.priceCompletion ? `$${m.priceCompletion}` : '—';
-      
-      let dateStr = '—';
-      if (m.created && m.created > 0) {
-        let d = new Date(m.created * 1000);
-        dateStr = d.toLocaleDateString('en-US', { month: 'short', year: 'numeric' });
-      }
-      
-      let row = document.createElement('div');
-      row.className = 'pm-grid-row';
 
-      let star = document.createElement('div');
-      star.className = `pm-col-star ${isFav ? 'active' : ''}`.trim();
-      star.dataset.id = m.id;
-      star.textContent = isFav ? '★' : '☆';
-
-      let nameCol = document.createElement('div');
-      nameCol.className = 'pm-col-name';
-      nameCol.title = m.name || m.id;
-
-      let name = document.createElement('div');
-      name.className = 'pm-model-name';
-      name.textContent = m.name || m.id;
-
-      let id = document.createElement('div');
-      id.className = 'pm-model-id';
-      id.textContent = m.id;
-
-      nameCol.append(name, id);
-
-      let tags = [];
-      if (m.isVision) tags.push(this._modelTag('visibility', tPortal('text.vision')));
-      if (m.isTools) tags.push(this._modelTag('build', tPortal('text.tools')));
-      if (m.maxOutput) tags.push(this._modelTag('timer', `${Math.round(m.maxOutput / 1000)}k Out`));
-      if (tags.length > 0) {
-        let tagsEl = document.createElement('div');
-        tagsEl.className = 'pm-tags';
-        tagsEl.append(...tags);
-        nameCol.append(tagsEl);
-      }
-
-      let ctxCol = document.createElement('div');
-      ctxCol.className = 'pm-col-ctx';
-      ctxCol.textContent = ctx;
-
-      let dateCol = document.createElement('div');
-      dateCol.className = 'pm-col-ctx';
-      dateCol.textContent = dateStr;
-
-      let promptPrice = document.createElement('div');
-      promptPrice.className = 'pm-col-price';
-      if (m.isFree) {
-        let free = document.createElement('span');
-        free.className = 'pm-price-free';
-        free.textContent = tPortal('text.free');
-        promptPrice.append(free);
-      } else {
-        promptPrice.textContent = pp;
-      }
-
-      let completionPrice = document.createElement('div');
-      completionPrice.className = 'pm-col-price';
-      completionPrice.textContent = m.isFree ? '' : pc;
-
-      row.append(star, nameCol, ctxCol, dateCol, promptPrice, completionPrice);
-      return row;
-    });
-    this.ref.directoryList.replaceChildren(...rows);
-    
-    this.ref.directoryList.querySelectorAll('.pm-col-star').forEach(star => {
-      star.onclick = () => {
-        let id = star.dataset.id;
-        if (!this._userModels['opencode']) this._userModels['opencode'] = [];
-        
-        let arr = this._userModels['opencode'];
-        if (arr.includes(id)) {
-          this._userModels['opencode'] = arr.filter(x => x !== id);
-        } else {
-          arr.push(id);
-        }
-        
-        this._renderModelList();
-        this._renderDirectory();
-      };
-    });
-  }
-
-  _modelTag(icon, label) {
-    let tag = document.createElement('sn-badge');
-    tag.className = 'pm-tag';
-
-    let iconEl = document.createElement('span');
-    iconEl.className = 'material-symbols-outlined';
-    iconEl.textContent = icon;
-
-    tag.append(iconEl, document.createTextNode(` ${label}`));
-    return tag;
+    let favs = this._userModels.opencode || [];
+    let items = filterAndSortDirectory(
+      this._cliModels,
+      favs,
+      this._filterQuery,
+      this._sortCol,
+      this._sortDir,
+    );
+    this.$ = {
+      ...sortState,
+      directoryEmpty: false,
+      directoryRows: items.map((model) => buildDirectoryRow(model, favs.includes(model.id))),
+    };
   }
 
   async _saveProviderModels() {
@@ -1139,7 +1123,10 @@ export class SettingsPanel extends Symbiote {
       await fetch('/api/settings/models', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ provider: this._activeProvider, models: this._userModels[this._activeProvider] || [] })
+        body: JSON.stringify({
+          provider: this._activeProvider,
+          models: this._userModels[this._activeProvider] || [],
+        }),
       });
       this._setModelStatus(tPortal('text.saveSuccessful'), 'success');
     } catch (e) {
@@ -1148,9 +1135,11 @@ export class SettingsPanel extends Symbiote {
   }
 
   async _syncFromCli() {
-    let btn = this.ref.syncCliBtn;
-    renderIconTextButton(btn, 'sync', tPortal('text.discovering'), true);
-    btn.disabled = true;
+    this.$ = {
+      syncCliBusy: true,
+      syncCliIconClass: 'material-symbols-outlined stg-spin',
+      syncCliLabel: tPortal('text.discovering'),
+    };
     try {
       let response = await fetch('/api/settings/models/refresh', { method: 'POST' });
       let r = await response.json();
@@ -1175,21 +1164,31 @@ export class SettingsPanel extends Symbiote {
         offered.includes('codex') ? tPortal('settings.discoveredCodex', { count: r.codexCount || 0 }) : '',
         offered.includes('antigravity') ? `Antigravity: ${r.antigravityCount || 0}` : '',
       ].filter(Boolean);
-      this._setModelStatus(found.length ? tPortal('settings.discovered', { list: found.join(', ') }) : tPortal('settings.discoveryNone'), 'accent');
+      this._setModelStatus(
+        found.length
+          ? tPortal('settings.discovered', { list: found.join(', ') })
+          : tPortal('settings.discoveryNone'),
+        'accent',
+      );
     } catch (e) {
       this._setModelStatus(`Sync failed: ${e.message}`, 'error');
     } finally {
-      renderIconTextButton(btn, 'sync', tPortal('text.discoverUpdate'));
-      btn.disabled = false;
+      this.$ = {
+        syncCliBusy: false,
+        syncCliIconClass: 'material-symbols-outlined',
+        syncCliLabel: tPortal('text.discoverUpdate'),
+      };
     }
   }
-  
+
   // An error stays until the next status; other statuses fade.
   _setModelStatus(msg, kind) {
     setStatus(this.ref.modelStatus, msg, kind);
     clearTimeout(this._modelStatusTimer);
     if (kind === 'error') return;
-    this._modelStatusTimer = setTimeout(() => { if (this.ref.modelStatus.textContent === msg) this.ref.modelStatus.textContent = ''; }, 3000);
+    this._modelStatusTimer = setTimeout(() => {
+      if (this.ref.modelStatus.textContent === msg) this.ref.modelStatus.textContent = '';
+    }, 3000);
   }
 }
 
