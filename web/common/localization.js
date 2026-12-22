@@ -7,6 +7,7 @@ import {
 } from 'symbiote-ui/locale';
 import { PORTAL_LOCALE_MESSAGES } from './portal-locales.js';
 import { REVIEW_LOCALE_MESSAGES } from './review-locales.js';
+import { PROPOSAL_LOCALE_MESSAGES } from './proposal-locales.js';
 import { NAVIGATION_LOCALE_MESSAGES } from './navigation-locales.js';
 import { CHROME_LOCALE_MESSAGES } from './chrome-locales.js';
 import { PANE_HEADER_LOCALE_MESSAGES } from './pane-header-locales.js';
@@ -34,6 +35,7 @@ const PORTAL_MESSAGES = Object.freeze(Object.fromEntries(Object.entries(PORTAL_L
   {
     ...messages,
     ...REVIEW_LOCALE_MESSAGES[locale],
+    ...PROPOSAL_LOCALE_MESSAGES[locale],
     ...NAVIGATION_LOCALE_MESSAGES[locale],
     ...CHROME_LOCALE_MESSAGES[locale],
     ...PANE_HEADER_LOCALE_MESSAGES[locale],
