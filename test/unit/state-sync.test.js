@@ -62,7 +62,7 @@ it('keeps the live board, replay and restarted publisher consistent through a pr
   let { createServer } = await import('node:http');
   let { once } = await import('node:events');
   let { WebSocket } = await import('ws');
-  let { createStateSync } = await import('../../packages/symbiote-ui/core/state-sync.js');
+  let { createStateSync } = await import('symbiote-ui/core/state-sync.js');
   let { MCPProxyManager } = await import('../../src/node/proxy/mcp-proxy.js');
   let { getStateGraph } = await import('../../src/node/state-graph.js');
   let manager = new MCPProxyManager();
