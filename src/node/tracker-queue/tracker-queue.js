@@ -7,6 +7,7 @@ import { createQueueJournal } from './queue-journal.js';
 import { claimedRow, createClaimWriter, ownerFields } from './tracker-claim.js';
 import { canonicalTasks } from './canonical-rows.js';
 import { createRowWriter } from './tracker-row-writes.js';
+import { createContinuation, isFinished } from './continuation.js';
 import { createRedeliver } from './redeliver.js';
 import { createTrackerAlert } from './tracker-alert.js';
 import { FINGERPRINT_VERSION, inputSnapshot } from './input-revision.js';
@@ -42,8 +43,12 @@ import {
  * Runs claimed tasks. `start` must be idempotent per task id: after a crash the queue calls it again. The
  * optional `applyEvent` (a logical event of a running task, idempotent per event key) and `delivered` (the
  * result is on the row) let a dispatcher follow the task; without them it sees only ready tasks and results.
+ * `locate` finds the card that already holds a task; `problem` says why no single card can be named. A task that
+ * continues starts with the `cardId` to continue and a higher `revision` when its card must take the row again;
+ * `asksToRun` says the owner set a start status.
  * @typedef {object} TrackerDispatcher
- * @property {(task: TrackerTask & {revision?: number, fingerprint?: string}) => Promise<{ sessionId: string }>} start
+ * @property {(task: TrackerTask & {revision?: number, fingerprint?: string, cardId?: string|null, asksToRun?: boolean}) => Promise<{ sessionId: string }>} start
+ * @property {(task: TrackerTask, sessionId?: string) => {card: import('./continuation.js').HeldCard|null, problem: string|null}} [locate]
  * @property {(sessionId: string) => Promise<TrackerRunState | TrackerRunReport>} status
  * @property {(sessionId: string, task: TrackerTask, event: import('./input-revision.js').TaskEvent) => Promise<{ note?: string }>} [applyEvent]
  * @property {(delivery: {taskId: string, sessionId: string|null, revision: number|null, state: string, output: string|null}) => Promise<void>|void} [delivered]
@@ -108,7 +113,8 @@ import {
  * than `maxWriteLagMs` is not trusted and is withdrawn.
  *
  * Dedup: rows with the same stable task id are one task; only one row (the claimed or finished one, else the
- * first) is considered, and a task this installation finished is never taken again.
+ * first) is considered. A task this installation finished is taken again, on the same card, only after its owner
+ * set a start status (continuation.js).
  * @param {TrackerQueueOptions} options
  * @returns {{ owner: string, amendInput: ReturnType<typeof createAmendment>,
  *   redeliver: ReturnType<typeof createRedeliver>, poll: () => Promise<import('./tracker-reports.js').PollResult>,
@@ -209,6 +215,11 @@ export function createTrackerQueue(options) {
     return !eligibleStatuses || eligibleStatuses.has(status);
   }
 
+  // A finished task needs its owner's request on top of an eligible status.
+  function mayStart(task, entry) {
+    return assignedHere(task) && takenHere(task) && (!isFinished(entry) || reopens(task, entry));
+  }
+
   let {
     writeRow, withWrittenStatus, finish, reportProgress, reportPause, claimedShown, claimStartPatch,
     renewClaim, acknowledge, reportAnswer, release, snapshotPatch, finishedPatch, recoverDelivery,
@@ -225,6 +236,10 @@ export function createTrackerQueue(options) {
   let { inputFields, applyTaskEvents, revisionVerified } = createTaskEvents({
     dispatcher, fields, writtenFields, options, coalesceMs, owner, journal,
     assignedHere, acknowledge, release, now,
+  });
+
+  let { asksToRun, reopens, noteStatusLeft, continuationOf } = createContinuation({
+    dispatcher, fields, journal, eligibleStatuses,
   });
 
   let writeClaim = createClaimWriter({
@@ -247,6 +262,8 @@ export function createTrackerQueue(options) {
         claimedStatus: entry.claimedStatus ?? task.status,
         revision: entry.revision ?? 1,
         fingerprint: entry.fingerprint ?? null,
+        cardId: entry.sessionId ?? null,
+        asksToRun: asksToRun(entry.claimedStatus ?? task.status),
       }));
     } catch (error) {
       if (error.code === 'generation_fenced') throw error;
@@ -323,7 +340,7 @@ export function createTrackerQueue(options) {
           skip(result, task, 'paused');
           return;
         }
-        if (retryStart) await writeRow(task, claimStartPatch());
+        if (retryStart) await writeRow(task, claimStartPatch(task, active.shown));
         await dispatch(active, task, result);
         return;
       }
@@ -385,16 +402,19 @@ export function createTrackerQueue(options) {
     let running = journal.active().filter(entry => !notOccupying.has(entry.taskId)).length + reserved;
     let limit = concurrency;
     for (let task of canonicalTasks({ tasks, assignedHere, journal, skipStatuses, result })) {
+      noteStatusLeft(task, journal.get(task.taskId));
       if (!takenHere(task)) continue;
       // A task released by a reassignment is claimed afresh when it comes back (a new ownership check).
       let entry = journal.get(task.taskId);
       if (entry?.state === 'released' && entry.waitingForGroup && task.status === entry.waitingForGroup) continue;
       let intent = entry?.state === 'claiming' ? entry : null;
       if (intent) entry = intent.previous?.entry ?? undefined;
-      if (entry && entry.state !== 'released') {
-        if (['done', 'failed', 'cancelled'].includes(entry.state)) skip(result, task, `already_${entry.state}`);
-        continue;
-      }
+      if (isFinished(entry)) {
+        if (!intent && !reopens(task, entry)) {
+          skip(result, task, `already_${entry.state}`);
+          continue;
+        }
+      } else if (entry && entry.state !== 'released') continue;
       // A claim intent from before a restart: the row may already hold this installation's claim.
       let adopted = intent ? await adoptClaimIntent({ intent, readTasks, owner, settleMs, now, sleep }) : null;
       if (intent && !adopted) restoreIntent(intent);
@@ -425,7 +445,7 @@ export function createTrackerQueue(options) {
         }
         let { observedAt, tasks: freshTasks } = await readTasks();
         fresh = findTask(freshTasks, task.taskId, task.rowKey);
-        if (!fresh || !assignedHere(fresh) || !takenHere(fresh)) continue;
+        if (!fresh || !mayStart(fresh, entry)) continue;
         if (claimIsLive(fresh)) {
           skip(result, fresh, 'claimed');
           continue;
@@ -453,7 +473,7 @@ export function createTrackerQueue(options) {
         }
         fresh = written.task;
       }
-      if (!assignedHere(fresh) || !takenHere(fresh) || !fresh.title) {
+      if (!mayStart(fresh, entry) || !fresh.title) {
         await writeRow(fresh, { [fields.claim]: '' });
         restoreIntent(pending);
         skip(result, fresh, 'row_changed');
@@ -462,11 +482,13 @@ export function createTrackerQueue(options) {
       let claim = fresh.claim;
       // The claim takes the task at the input revision the row states now.
       let snapshot = inputSnapshot(fresh.fields, inputFields);
-      let shown = claimedShown();
-      let startPatch = claimStartPatch();
+      let { question, continued, sessionId, revision } = continuationOf(fresh, entry, snapshot.fingerprint);
+      let shown = claimedShown(continued);
+      let startPatch = claimStartPatch(fresh, shown);
       /** @type {JournalEntry} */
       let claimed = withWrittenStatus({
-        ...(entry ? { handled: entry.handled } : {}),
+        ...(entry ? { handled: entry.handled, statusEvents: entry.statusEvents, answeredKey: entry.answeredKey } : {}),
+        ...(sessionId ? { sessionId } : {}),
         taskId: fresh.taskId,
         rowKey: fresh.rowKey,
         token: claim.token,
@@ -475,14 +497,26 @@ export function createTrackerQueue(options) {
         claimedStatus: fresh.status,
         startGuard: rowReceipt(fresh, fields, guardFields),
         lastStatus: fresh.status,
-        revision: (entry?.revision ?? 0) + (entry?.fingerprint === snapshot.fingerprint ? 0 : 1),
+        revision,
         fingerprint: snapshot.fingerprint,
         inputValues: snapshot.values,
         inputFields: [...inputFields].sort(),
         fingerprintVersion: FINGERPRINT_VERSION,
         expiresAt: claim.expiresAt,
         updatedAt: now(),
-      }, startPatch);
+      }, question ? {} : startPatch);
+      if (question) {
+        try {
+          await release({ ...claimed, shown: {}, askedForCard: true }, fresh, 'released', question, true);
+        } catch (error) {
+          if (error.code !== 'row_changed') throw error;
+          skip(result, fresh, error.code);
+          continue;
+        }
+        skip(result, fresh, 'card_unrecognised');
+        alert('task_needs_decision', `Task ${fresh.taskId} needs a decision: ${question}`, fresh.taskId);
+        continue;
+      }
       journal.put(claimed);
       if (startsHeld()) {
         skip(result, fresh, 'paused');

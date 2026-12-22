@@ -44,8 +44,8 @@ In the portal config (`~/.agent-portal/agent-portal.json`, or `PORTAL_CONFIG_PAT
 }
 ```
 
-- `fields` maps each role to the tracker's column name; unset roles use the role name. `startedAt`, `finishedAt`, `notification` and `output` are only written when mapped; `session: ""` leaves the session id unwritten.
-- `progress`, `stage` and `lastUpdate` show the run on the row and are written only when mapped (default `""`). `progress` is a percentage (written as `40%`; the Google Sheets source writes the number 0.4): 0 when claimed, 40 in execute, 75 from audit on, 100 when done. A decomposed card shows the closed share of its descendants across boards (a rejected child counts as closed), below 100 until it closes; adding children can lower it. `stage` is one line: the active column and active child (for example `Execute: API`), the wait reason (`Waiting: capacity`), the column where the card rests until the orchestrator decides (`Audit: waiting for the orchestrator`), `Paused by owner` while the owner pauses the task, `Released` or `Cancelled` when the task leaves this worker, `Done`, or `Failed: <reason>`; a failed task keeps its last percentage. `lastUpdate` is the time of the last claim, stage, progress or wait change, and of each claim renewal, in the configured `dateFormat` (a native date-time on Google Sheets). A poll that changes nothing writes nothing.
+- `fields` maps each role to the tracker's column name; unset roles use the role name. Map `startedAt`: it tells a started task from a new one (see [Starting and continuing](#starting-and-continuing)). `startedAt`, `finishedAt`, `notification` and `output` are only written when mapped; `session: ""` leaves the session id unwritten.
+- `progress`, `stage` and `lastUpdate` show the run on the row and are written only when mapped (default `""`). `progress` is a percentage (written as `40%`; the Google Sheets source writes the number 0.4): 0 when first claimed (a task that continues keeps its value), 40 in execute, 75 from audit on, 100 when done. A decomposed card shows the closed share of its descendants across boards (a rejected child counts as closed), below 100 until it closes; adding children can lower it. `stage` is one line: the active column and active child (for example `Execute: API`), the wait reason (`Waiting: capacity`), the column where the card rests until the orchestrator decides (`Audit: waiting for the orchestrator`), `Paused by owner` while the owner pauses the task, `Released` or `Cancelled` when the task leaves this worker, `Done`, or `Failed: <reason>`; a failed task keeps its last percentage. `lastUpdate` is the time of the last claim, stage, progress or wait change, and of each claim renewal, in the configured `dateFormat` (a native date-time on Google Sheets). A poll that changes nothing writes nothing.
 - `fields.commitId` names the column for a full commit SHA or a comma-separated list from the reviewed decision. By default the queue uses `Git commit ID` when the header exists. An empty mapping disables the write. The final update writes both this field and the notification. An explicit `no_commit` clears the field and names the reason in the notification. Without a decision or commit evidence the field is unchanged.
 - A tracker without claim or session columns can share them: `claim` with `notification` (the claim shows while the task runs, a waiting note follows it on the next line, and the result message replaces both) and `session` with `output` (the session id shows until the output replaces it). A note a person left in the shared claim column of a free row is overwritten by the claim.
 - `cardFields` maps row fields onto the card: `priority` (`critical` or `urgent`, `high`, `normal` or `medium`, `low`; other values keep the board default), `acceptance` (one criterion per line, list markers dropped; replaces the default criterion) and `related` (task ids separated by commas or lines, kept in the card's tracker metadata as a reference, not as a dependency).
@@ -120,10 +120,21 @@ The source uses the installation's [Google Workspace](google-workspace.md) sign-
 ## Deduplication
 
 - The stable task id is the row's id field, or, for a row without one, an id minted from the source, assignee, title and description; it is written back with the claim.
-- Rows sharing a stable id are one task: only one row is considered (the claimed or finished one, else the first). A re-published copy of a finished task is not run again.
-- The installation keeps a journal of the tasks it claimed in `tracker-queue/` of its portal state folder (`PORTAL_STATE_DIR`, default `~/.agent-portal`); a task it finished stays finished there. To run a task again, give the row a new id.
+- Rows sharing a stable id are one task: only one row is considered (the claimed or finished one, else the first). A re-published copy beside a finished row is not run.
+- The installation keeps a journal of the tasks it claimed in `tracker-queue/` of its portal state folder (`PORTAL_STATE_DIR`, default `~/.agent-portal`); a task it finished stays finished there until its owner sets a start status again.
 
 Alerts (finished tasks as `task_done`, failed tasks as `task_failed`, a card that needs a decision as `task_needs_decision`, claim conflicts, withdrawn claims) go through the portal's plugin alerts, so the configured notification plugins deliver them.
+
+## Starting and continuing
+
+A start status starts a task or continues it on its card. The start statuses are `eligibleStatuses`, or `New` when that is not set.
+
+- A finished, failed or cancelled task set back to a start status reopens the same card with its history and the row's current text, as a new input revision, and starts one run. The status Portal itself left on the row is not a request: the row must leave that status first.
+- A task whose start date is set was started before. Its start date is never rewritten and its progress is not reset.
+- The card of a task is recognised by the source and task ids stored in the card's tracker metadata, the card id made from the task id, or a card id in the row's session field. A title is never used. When no card, several cards or a card of another task is found, no card is created: the row is set to `Waiting for user` (or the configured waiting status) and its notification says what to do. Write the id of the right card in the session field, or clear the start date to start a new card, and set the start status again.
+- Without a mapped `startedAt`, a session id on the row marks a started task (unless the session shares its column with the output).
+- A task assigned back to this worker continues on its card with the row's current text. If the card waits for its owner's decision, a start status counts as the answer.
+- Each status-only answer to a waiting task counts once, also when the text did not change.
 
 ## Input revisions
 
