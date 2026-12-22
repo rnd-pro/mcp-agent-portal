@@ -99,6 +99,7 @@ export function rowTarget({ config, statuses = {}, services, fence }) {
   }
   let columns = rowColumns(config);
   let configured = patch => config[patch]?.[columns.status];
+  let done = configured('donePatch') ?? 'Done';
   return {
     source: fencedSource(createTaskSource(config.source, { services }), fence),
     columns,
@@ -107,10 +108,10 @@ export function rowTarget({ config, statuses = {}, services, fence }) {
     /** @type {RowStatuses} */
     statuses: {
       waiting: configured('waitingPatch') ?? 'Waiting for user',
-      // The queue never takes this status, and no configuration can change that.
-      idle: 'Paused',
+      // Nothing waits for the owner. Paused and Draft belong to the owner, so the row does not use them.
+      idle: done,
       running: configured('claimedPatch') ?? 'In progress',
-      done: configured('donePatch') ?? 'Done',
+      done,
       failed: 'Rejected',
       ...statuses,
     },

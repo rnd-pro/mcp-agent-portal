@@ -21,13 +21,13 @@ Both switches are off by default and do not depend on each other. They are in Se
 
 - `recording`: agents may record and revise proposals.
 - `trackerRows.enabled`: the proposals are also shown in the task tracker (below).
-- `trackerRows.statuses` replaces the statuses written to the rows. Defaults: `waiting`, `running` and `done` are the status of the tracker queue's `waitingPatch`, `claimedPatch` and `donePatch` (else `Waiting for user`, `In progress` and `Done`), `idle` is `Paused`, `failed` is `Rejected`. Use statuses that no person or agent takes as a request to start.
+- `trackerRows.statuses` replaces the statuses written to the rows. Defaults: `waiting`, `running` and `done` are the status of the tracker queue's `waitingPatch`, `claimedPatch` and `donePatch` (else `Waiting for user`, `In progress` and `Done`), `idle` is the same status as `done`, `failed` is `Rejected`. Use statuses that no person or agent takes as a request to start.
 
 ## Tracker rows
 
 The rows use the tracker configured for the [tracker queue](tracker-queue.md): its `source` and `fields`, also when that plugin has `"enabled": false`. They need a `google-sheets` source with `rest` access and `write` permission for the task queue in the Google Workspace settings. If something is missing, nothing is written and the proposals card says why.
 
-- One standing row shows the card: `waiting` while an item is open or needs review, otherwise `idle`.
+- One standing row shows the card: `waiting` while an item is open or needs review, otherwise `idle` with the stage `Nothing to decide`. It never gets a start date, a finish date or a progress. Keep it when finished rows are cleaned up: it returns to `waiting` with the next open item.
 - Each approved item gets one row, which follows its task until it is done or failed. Open, deferred and rejected items get none, and neither do tasks that were over before the switch was turned on.
 - Task IDs start with `portal-proposals:`. The queue skips such rows with reason `portal_mirror_row`, whatever their Agent ID and status are. The Portal leaves the Agent ID empty and never writes the claim, `contextFields`, `cardFields` columns or `Input Context`.
 - A new row goes below the last filled one. Columns are found by header name. A column computed by a formula stops the creation.
@@ -52,7 +52,7 @@ Do this before a pilot. It writes one row and starts no task.
    - notification `Decide in Agent Portal, card "Improvement proposals". Open: 1, ...`, output `Card improvement-proposals`
    - last update set; Agent ID, Input Context, start, finish and progress empty; formula columns still formulas
 5. Set the status of that row to `New`. Within 11 minutes the card shows the conflict and the cell keeps `New`. No card or run appears. Set it back to `Waiting for user`; the conflict goes away within the same time.
-6. Reject the `TEST` item on the card. Within two minutes the status is `Paused` and the stage `Nothing to decide`.
+6. Reject the `TEST` item on the card. Within two minutes the status is `Done` and the stage `Nothing to decide`; finish and progress stay empty.
 7. Read the counters: `created` 1, `updated` at least 1, `conflicts` 0, `tasksFromRows` 0.
 8. Turn `trackerRows.enabled` off. Delete the row if it is not wanted; turning the switch on again adds it anew.
 

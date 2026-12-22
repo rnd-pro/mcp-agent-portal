@@ -185,7 +185,7 @@ describe('Settings of the improvement proposals trial', () => {
           trackerRows: {
             enabled: true,
             statuses: {
-              idle: 'Draft',
+              idle: 'Rejected',
             },
           },
         },
@@ -199,7 +199,7 @@ describe('Settings of the improvement proposals trial', () => {
       trackerRows: {
         enabled: false,
         statuses: {
-          idle: 'Draft',
+          idle: 'Rejected',
         },
       },
     });

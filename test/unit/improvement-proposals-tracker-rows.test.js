@@ -135,6 +135,36 @@ describe('tracker rows of the improvement proposals', () => {
     await rows.sync();
   }
 
+  async function pollQueue(options = {}) {
+    let starts = [];
+    let queue = createTrackerQueue({
+      ...CONFIG,
+      readBudget: trackerBudget,
+      source: rowTarget({ config, services, fence: null }).source,
+      dispatcher: {
+        async start(task) {
+          starts.push(task.taskId);
+          return {
+            sessionId: 'started',
+          };
+        },
+        status: async () => 'running',
+      },
+      installationId: 'inst-a',
+      stateDir: path.join(harness.dir, 'queue'),
+      settleMs: 20,
+      maxWriteLagMs: 10,
+      eligibleStatuses: [
+        'New',
+      ],
+      ...options,
+    });
+    return {
+      starts,
+      result: await queue.poll(),
+    };
+  }
+
   function setCell(row, name, value) {
     let index = google.state.grid.findIndex(cells => cells[google.state.grid[0].indexOf('Task ID')] === row['Task ID']);
     let cells = google.state.grid[index];
@@ -267,9 +297,61 @@ describe('tracker rows of the improvement proposals', () => {
     }
     await pass();
     assert.equal(sheetRows().length, 1);
-    assert.equal(standing().Status, 'Paused');
+    assert.equal(standing().Status, 'Done');
     assert.equal(first.state, 'open');
     assert.equal(browserPath('improvementProposalRows'), false);
+  });
+
+  it('rests on the done status without becoming a finished task, and waits again with the next proposal', async () => {
+    let reject = ({ id }) => proposals().decide({ id, revision: 1, decision: 'reject' }, owner);
+    let resting = () => ['Status', 'Stage', 'Started', 'Finished', 'Progress', 'Agent ID'].map(name => standing()[name]);
+    config = {
+      ...CONFIG,
+      donePatch: {
+        Status: 'Completed',
+      },
+    };
+    reject(record('First.'));
+    await pass();
+    assert.deepEqual(resting(), ['Completed', 'Nothing to decide', '', '', '', '']);
+    let card = () => harness.sg.get('workflowCards/improvement-proposals');
+    let columnId = card().columnId;
+
+    config = CONFIG;
+    let second = record('Second.');
+    await pass();
+    assert.deepEqual(resting(), ['Waiting for user', 'To decide: 1', '', '', '', '']);
+
+    // A person closes the waiting row: a conflict, although the value is also the resting status.
+    setCell(standing(), 'Status', 'Done');
+    record('Third.');
+    await pass();
+    assert.deepEqual(status().conflicts.map(({ code, columns }) => [code, columns]), [['edited', ['Status']]]);
+    assert.equal(standing().Stage, 'To decide: 1');
+    setCell(standing(), 'Status', 'Waiting for user');
+    for (let item of proposals().list(owner).items.filter(entry => entry.state === 'open')) reject(item);
+    await pass();
+    assert.deepEqual(status().conflicts, []);
+    assert.deepEqual(resting(), ['Done', 'Nothing to decide', '', '', '', '']);
+    assert.equal(second.state, 'open');
+
+    // Nor does a person's edit of the resting row reopen anything, also for a queue that would take the status.
+    setCell(standing(), 'Status', 'New');
+    setCell(standing(), 'Agent ID', 'worker-1');
+    let { starts, result } = await pollQueue();
+    assert.deepEqual(starts, []);
+    assert.deepEqual(result.skipped.map(entry => entry.reason), ['portal_mirror_row']);
+    setCell(standing(), 'Status', 'Done');
+    ({ starts, result } = await pollQueue({
+      eligibleStatuses: [
+        'Done',
+      ],
+      skipStatuses: [],
+    }));
+    assert.deepEqual(starts, []);
+    assert.deepEqual(result.skipped.map(entry => entry.reason), ['portal_mirror_row']);
+    assert.equal(card().columnId, columnId);
+    assert.equal(harness.runOf('improvement-proposals'), null);
   });
 
   it('follows an approved item from its start to the result', async () => {
@@ -282,7 +364,7 @@ describe('tracker rows of the improvement proposals', () => {
     assert.equal(row.Task, 'Fix it: Exports lose a row.');
     assert.match(row.Details, /Acceptance criteria:\n- It works\./);
     assert.match(row.Started, /^2026-12-22/);
-    assert.equal(standing().Status, 'Paused');
+    assert.equal(standing().Status, 'Done');
 
     closeCard(done, 'done', {
       commitDecision: {
@@ -484,29 +566,7 @@ describe('tracker rows of the improvement proposals', () => {
     await pass();
     setCell(rowOf(cardId), 'Agent ID', 'worker-1');
     setCell(rowOf(cardId), 'Status', 'New');
-    let starts = [];
-    let queue = createTrackerQueue({
-      ...CONFIG,
-      readBudget: trackerBudget,
-      source: rowTarget({ config, services, fence: null }).source,
-      dispatcher: {
-        async start(task) {
-          starts.push(task.taskId);
-          return {
-            sessionId: 'started',
-          };
-        },
-        status: async () => 'running',
-      },
-      installationId: 'inst-a',
-      stateDir: path.join(harness.dir, 'queue'),
-      settleMs: 20,
-      maxWriteLagMs: 10,
-      eligibleStatuses: [
-        'New',
-      ],
-    });
-    let result = await queue.poll();
+    let { starts, result } = await pollQueue();
     assert.deepEqual(starts, []);
     assert.deepEqual(result.skipped, [
       {
