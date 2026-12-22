@@ -20,6 +20,12 @@ const WRITTEN_FIELDS = [
   'stage',
   'lastUpdate',
 ];
+// The queue may also use these for its claim or as task context. A mirror row is never claimed or read as a task.
+const SHARED_FIELDS = [
+  'notification',
+  'stage',
+  'output',
+];
 const REQUIRED_FIELDS = [
   'id',
   'status',
@@ -41,8 +47,8 @@ export class RowsUnavailable extends Error {
 /** @typedef {{waiting: string, idle: string, running: string, done: string, failed: string}} RowStatuses */
 
 /**
- * The columns a mirror row may use: the queue's written ones, never the assignee, the claim or a column the owner
- * fills in.
+ * The columns a mirror row may use: the queue's written ones, never the assignee, a column the owner fills in, or a
+ * claim or session column of its own.
  * @param {Record<string, any>} config the tracker queue's plugin config
  * @returns {Record<string, string>} column name per role, '' when unused
  */
@@ -52,11 +58,20 @@ function rowColumns(config) {
     commitId: COMMIT_ID_COLUMN,
     ...config.fields,
   };
-  let owned = new Set(ownerFields({
-    ...config,
-    inputFields: [],
-  }).concat(fields.assignee).filter(Boolean).map(name => name.toLowerCase()));
-  owned.add(OWNER_COLUMN);
+  let names = list => list.filter(Boolean).map(name => name.toLowerCase());
+  let shared = new Set(names(SHARED_FIELDS.map(role => fields[role])));
+  let owned = new Set([
+    ...names([
+      ...ownerFields({
+        ...config,
+        inputFields: [],
+      }),
+      fields.claim,
+      fields.session,
+    ]).filter(name => !shared.has(name)),
+    ...names([fields.assignee]),
+    OWNER_COLUMN,
+  ]);
   let columns = Object.fromEntries(WRITTEN_FIELDS.map((role) => {
     let name = fields[role] ?? '';
     return [role, owned.has(name.toLowerCase()) ? '' : name];

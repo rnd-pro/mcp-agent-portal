@@ -596,6 +596,57 @@ describe('tracker rows of the improvement proposals', () => {
     assert.match(status().problem.message, /Stage/);
   });
 
+  it('writes the notification, stage and output the queue shares with its claim, session and context', async () => {
+    let shared = extra => ({
+      ...CONFIG,
+      ...extra,
+      fields: {
+        ...CONFIG.fields,
+        ...extra.fields,
+      },
+    });
+    let columnsOf = settings => rowTarget({
+      config: settings,
+      services,
+      fence: null,
+    }).columns;
+    let settings = shared({
+      contextFields: [
+        'Input Context',
+        'Stage',
+        'Related tasks',
+      ],
+      cardFields: {
+        related: 'Related tasks',
+        resultDocument: 'Output',
+      },
+    });
+    let columns = columnsOf(settings);
+    assert.equal(columns.notification, 'Notification message');
+    assert.equal(columns.stage, 'Stage');
+    assert.equal(columns.output, 'Output');
+    assert.ok(!Object.entries(columns).some(([role, name]) => role !== 'assignee'
+      && ['Input Context', 'Related tasks', 'Agent ID'].includes(name)));
+
+    // Never the owner's column, the assignee, or a claim or session column of its own.
+    let guarded = columnsOf(shared({
+      fields: {
+        notification: 'Input Context',
+        stage: 'Agent ID',
+        claim: 'Started',
+        session: 'Finished',
+      },
+    }));
+    assert.deepEqual([guarded.notification, guarded.stage, guarded.startedAt, guarded.finishedAt], ['', '', '', '']);
+
+    config = settings;
+    record('First.');
+    await pass();
+    assert.notEqual(standing()['Notification message'], '');
+    assert.notEqual(standing().Stage, '');
+    assert.equal(standing()['Input Context'], '');
+  });
+
   it('goes below the last filled row, past prepared formulas and checkboxes, and writes no formula column', async () => {
     let header = [...HEADER, 'Seen'];
     let person = ['=ROW()-1', '', '', '', 'Typed by a person', '', '', '', '', '', '', '', '', '', '', false];
