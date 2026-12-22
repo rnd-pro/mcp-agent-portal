@@ -89,6 +89,8 @@ import {
  * @property {() => boolean} [claimsHeld] read before each new claim: while true no ready task is claimed and a claim
  *   left from before a restart is still adopted; running tasks keep their claims and write their results. A pause
  *   that arrives during a poll may still let the claim being taken at that moment through.
+ * @property {() => boolean} [startsHeld] read before each dispatch: while true no claimed task is started. The claim
+ *   stays in the journal and the next poll without the hold starts it. A runtime drain sets it with `claimsHeld`.
  * @property {(alert: TrackerAlert) => void} [onAlert]
  * @property {import('./tracker-continuity.js').RuntimeFence|null} [fence] the runtime generation fence: once a newer
  *   generation owns the state, this queue polls no more and every row write is refused
@@ -133,6 +135,7 @@ export function createTrackerQueue(options) {
     sleep = ms => new Promise(resolve => setTimeout(resolve, ms)),
     fence = null,
     claimsHeld = () => false,
+    startsHeld = () => false,
   } = options;
   let source = options.source ? fencedSource(options.source, fence) : options.source;
   if (!source || !options.dispatcher || !workerId || !installationId || !stateDir) {
@@ -233,7 +236,7 @@ export function createTrackerQueue(options) {
   });
 
   async function dispatch(entry, task, result) {
-    if (claimsHeld()) {
+    if (startsHeld()) {
       skip(result, task, 'paused');
       return;
     }
@@ -316,7 +319,7 @@ export function createTrackerQueue(options) {
           await release(active, task, 'released', 'Task changed before dispatch');
           return;
         }
-        if (claimsHeld()) {
+        if (startsHeld()) {
           skip(result, task, 'paused');
           return;
         }
@@ -481,7 +484,7 @@ export function createTrackerQueue(options) {
         updatedAt: now(),
       }, startPatch);
       journal.put(claimed);
-      if (claimsHeld()) {
+      if (startsHeld()) {
         skip(result, fresh, 'paused');
         continue;
       }

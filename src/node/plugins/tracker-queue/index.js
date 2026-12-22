@@ -270,6 +270,7 @@ export async function init(portalAPI, config, scope) {
     stateDir: queueStateDir,
     fence: runtimeFence(),
     claimsHeld: () => ownerPause !== null || intakePaused !== null,
+    startsHeld: () => intakePaused !== null,
     onAlert,
   });
 

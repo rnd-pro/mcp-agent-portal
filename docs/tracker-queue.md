@@ -148,5 +148,6 @@ The owner can hold new claims at runtime, without a config change or a restart. 
 - `POST /api/tracker-queue/pause` and `POST /api/tracker-queue/resume` do the same from the portal's own page on this machine; they answer with the queue status, and with 409 where no queue runs. No agent tool exposes them.
 - The pause is saved as `owner-pause.json` in the tracker queue's state folder (`tracker-queue/` in `PORTAL_STATE_DIR`), so it holds through a restart until resumed. A file that cannot be read stops the queue from starting, because resuming on a guess could take tasks the owner held back.
 - A resume clears the file. When no poll is running, the queue polls at once and claims a ready row without waiting for the next interval. When a poll is running, the resume applies to the claims that poll has not yet made.
+- A claim this installation already made before a restart or an update is adopted and started, also while the pause holds.
 - A pause that arrives during a poll can let through the claim being taken at that moment; the remaining tasks of that poll are held.
 - Skipped tasks are reported in the poll result with reason `paused` and their rows are not written.

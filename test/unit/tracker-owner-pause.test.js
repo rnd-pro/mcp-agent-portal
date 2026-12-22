@@ -83,7 +83,7 @@ describe('tracker queue owner pause', () => {
     return JSON.parse(fs.readFileSync(filePath, 'utf8'));
   }
 
-  function queueFor(filePath, held, statuses = new Map()) {
+  function queueFor(filePath, held, statuses = new Map(), overrides = {}) {
     return createTrackerQueue({
       readBudget: trackerBudget,
       concurrency: 1,
@@ -100,6 +100,7 @@ describe('tracker queue owner pause', () => {
         status: 'Done',
       },
       claimsHeld: () => held.value,
+      ...overrides,
     });
   }
 
@@ -182,6 +183,53 @@ describe('tracker queue owner pause', () => {
     assert.equal(readRows(filePath)[0].session, 'session-OPS-1', 'the row keeps the adopted claim');
     assert.equal(readRows(filePath)[1].claim, undefined, 'no ready row is claimed while paused');
     assert.ok(restarted.skipped.some(item => item.taskId === 'OPS-2' && item.reason === 'paused'));
+  });
+
+  it('starts the claim a runtime drain left unstarted while the owner pause holds, and still claims no other ready row', async () => {
+    let filePath = writeRows([
+      {
+        id: 'OPS-1',
+        title: 'First',
+        assignee: 'worker-1',
+        status: 'To do',
+      },
+      {
+        id: 'OPS-2',
+        title: 'Second',
+        assignee: 'worker-1',
+        status: 'To do',
+      },
+    ]);
+    let held = {
+      value: false,
+    };
+    let statuses = new Map();
+    let draining = false;
+    let source = createJsonFileTaskSource({
+      path: filePath,
+    });
+    let drained = await queueFor(filePath, held, statuses, {
+      source: {
+        ...source,
+        async compareAndSet(...args) {
+          let won = await source.compareAndSet(...args);
+          draining = true;
+          return won;
+        },
+      },
+      claimsHeld: () => draining,
+      startsHeld: () => draining,
+    }).poll();
+    assert.deepEqual(drained.claimed, []);
+    assert.equal(statuses.size, 0, 'a drain starts nothing');
+    let claim = readRows(filePath)[0].claim;
+    assert.ok(claim, 'the claim taken as the drain arrived stays on the row');
+
+    held.value = true;
+    let restarted = await queueFor(filePath, held, statuses).poll();
+    assert.deepEqual(restarted.claimed.map(item => item.taskId), ['OPS-1']);
+    assert.equal(readRows(filePath)[0].claim, claim);
+    assert.equal(readRows(filePath)[1].claim, undefined, 'no ready row is claimed while paused');
   });
 });
 
