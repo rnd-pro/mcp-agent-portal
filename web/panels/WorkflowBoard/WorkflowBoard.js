@@ -34,6 +34,7 @@ import {
   buildWorkflowBoardGraphModel,
   summarizeWorkflowBoardGraphModel,
 } from '../../services/board-graph.js';
+import { isDiscussionCard } from '../../../src/iso/workflow-board.js';
 import { fetchAgentCatalog, agentCatalogSnapshot } from '../../services/agent-catalog.js';
 import template from './WorkflowBoard.tpl.js';
 import cssLocal from './WorkflowBoard.css.js';
@@ -1489,12 +1490,13 @@ export class WorkflowBoard extends Symbiote {
       meta: cardMetaChips(card, { showProject, projectName }),
       footer,
       actions: this.#cardActions(card, nextColumn),
-      draggable: !this.#pendingCardIds.has(card.id),
+      draggable: !isDiscussionCard(card) && !this.#pendingCardIds.has(card.id),
       raw: card,
     };
   }
 
   #cardActions(card, nextColumn) {
+    if (isDiscussionCard(card)) return [];
     let actions = [];
     if (card.entityRefs?.chatId) {
       actions.push({

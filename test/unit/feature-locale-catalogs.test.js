@@ -9,6 +9,7 @@ import { CHROME_LOCALE_MESSAGES } from '../../web/common/chrome-locales.js';
 import { NAVIGATION_LOCALE_MESSAGES } from '../../web/common/navigation-locales.js';
 import { PANE_HEADER_LOCALE_MESSAGES } from '../../web/common/pane-header-locales.js';
 import { POLICY_EDITOR_LOCALE_MESSAGES } from '../../web/common/policy-editor-locales.js';
+import { PROPOSAL_LOCALE_MESSAGES } from '../../web/common/proposal-locales.js';
 import { RESOURCE_SETTINGS_LOCALE_MESSAGES } from '../../web/common/resource-settings-locales.js';
 import { REVIEW_LOCALE_MESSAGES } from '../../web/common/review-locales.js';
 import { SHELL_STATUS_LOCALE_MESSAGES } from '../../web/common/shell-status-locales.js';
@@ -18,6 +19,7 @@ const FEATURE_CATALOGS = {
   navigation: NAVIGATION_LOCALE_MESSAGES,
   paneHeader: PANE_HEADER_LOCALE_MESSAGES,
   policyEditor: POLICY_EDITOR_LOCALE_MESSAGES,
+  proposals: PROPOSAL_LOCALE_MESSAGES,
   resourceSettings: RESOURCE_SETTINGS_LOCALE_MESSAGES,
   review: REVIEW_LOCALE_MESSAGES,
   shellStatus: SHELL_STATUS_LOCALE_MESSAGES,

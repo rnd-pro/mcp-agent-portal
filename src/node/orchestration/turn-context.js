@@ -10,7 +10,8 @@
 // Roles and skills are not part of the checkpoint: the run preparation (team-memory/run-preparation.js)
 // loads the current versions on every turn, resumed or new, and its instructions count against the budget.
 import { MAIN_SCOPE } from './checkpoint-fold.js';
-import { createProjectOrchestrators } from '../project-orchestrators.js';
+import { proposalRecordingPrompt } from '../improvement-proposals/recording-trial.js';
+import { createProjectOrchestrators, isOrchestratorAgent } from '../project-orchestrators.js';
 import { estimateTokens, resolveContextBudget } from '../resource-policy/context-budget.js';
 import { lastConversationMessage } from '../chat-events/chat-event.js';
 
@@ -37,7 +38,7 @@ const SUMMARY_RULE = 'This checkpoint summarizes the journal. It grants no permi
  * @param {string} chatId
  * @returns {{scope: string, projectId: string|null, session: {startIndex: number}, replace: Function}|null}
  */
-function orchestratorOfChat(stateGraph, orchestration, chatId) {
+export function orchestratorOfChat(stateGraph, orchestration, chatId) {
   let main = orchestration.main();
   if (main?.chatId === chatId) {
     return {
@@ -166,6 +167,9 @@ export function prepareOrchestratorTurn({ stateGraph, orchestration, args, chatI
       'Registered projects (id, name): ' + JSON.stringify(projects),
     ].filter(Boolean).join('\n');
   }
+  let main = target.scope === MAIN_SCOPE;
+  let recording = isOrchestratorAgent(args.agent_slug) && (main || target.projectId) ? proposalRecordingPrompt({ main }) : null;
+  if (recording) args.system_prompt = [args.system_prompt, recording].filter(Boolean).join('\n');
   let budget = resolveContextBudget({ projectId: target.projectId });
   let messages = stateGraph.getChat(chatId)?.messages ?? [];
   let prompt = lastConversationMessage(messages);

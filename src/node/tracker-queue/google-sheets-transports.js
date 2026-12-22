@@ -28,6 +28,9 @@ export function columnLetter(index) {
  * @property {(range: string) => Promise<{ range?: string, values?: string[][] }>} readRange
  * @property {(sheet: string, cells: Array<{ row: number, column: number, value: string|number }>) => Promise<void>} writeCells
  *   1-based row and column numbers
+ * @property {(range: string) => Promise<{ range?: string, values?: any[][] }>} [readFormulas] the cells with their
+ *   formulas instead of the displayed values
+ * @property {(sheet: string, count: number) => Promise<void>} [addRows] blank rows at the end of the tab
  * @property {() => Promise<string|undefined>} readTimeZone the spreadsheet's time zone
  * @property {(baseMs: number) => number} [pollDelayMs] how long to wait before the next poll
  */
@@ -160,6 +163,25 @@ export function createRestSheetsTransport({ spreadsheetId, getAccessToken, fetch
     access: 'rest',
     async readRange(range) {
       return api('GET', `${baseUrl}/values/${encodeURIComponent(range)}?valueRenderOption=FORMATTED_VALUE`);
+    },
+    async readFormulas(range) {
+      return api('GET', `${baseUrl}/values/${encodeURIComponent(range)}?valueRenderOption=FORMULA`);
+    },
+    async addRows(sheet, count) {
+      let data = await api('GET', `${baseUrl}?fields=sheets.properties(sheetId,title)`);
+      let properties = data.sheets?.find(entry => entry.properties.title === sheet)?.properties;
+      if (!properties) throw new Error(`The spreadsheet has no "${sheet}" tab.`);
+      await api('POST', `${baseUrl}:batchUpdate`, {
+        requests: [
+          {
+            appendDimension: {
+              sheetId: properties.sheetId ?? 0,
+              dimension: 'ROWS',
+              length: count,
+            },
+          },
+        ],
+      });
     },
     async readTimeZone() {
       let data = await api('GET', `${baseUrl}?fields=properties.timeZone`);

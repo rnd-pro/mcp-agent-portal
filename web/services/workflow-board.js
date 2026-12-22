@@ -428,6 +428,7 @@ function deriveCardRenderSignature(card) {
     card.waiting?.reason || '',
     card.waiting?.cause || '',
     card.routing?.model || '',
+    JSON.stringify(card.metadata?.proposals ?? null),
     card.usage?.tokens ?? '',
     card.refusals.length,
     card.entityRefs.chatId || '',

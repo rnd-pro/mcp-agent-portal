@@ -38,7 +38,9 @@ import { createInspectorControls } from './workflow-card-inspector-controls.js';
 import { replyToCard, fetchWorkflowCardDetail } from '../../services/workflow-board.js';
 import { openResourcePolicy } from '../../common/open-resource-policy.js';
 import { createLatest, loadInto } from '../../common/request-scope.js';
+import { isDiscussionCard } from '../../../src/iso/workflow-board.js';
 import './CardReview.js';
+import './ImprovementProposals.js';
 import './WorkflowCardInspectorItems.js';
 
 // A terminal card's resolution status (cancelled / rejected / discarded) → a short localized badge
@@ -187,6 +189,16 @@ export class WorkflowCardInspector extends Symbiote {
       this.clearDetailCache();
     }
     this._faceCard = selection?.card || null;
+    // The permanent discussion card has its own view: it never runs, moves or waits for a reply.
+    let discussion = isDiscussionCard(this._faceCard);
+    this.ref.proposals.hidden = !discussion;
+    if (discussion) {
+      this._renderedCardId = '';
+      this.ref.header.setAttribute('heading', workflowCardDisplayTitle(this._faceCard));
+      for (let ref of ['spinner', 'statusBadge', 'resolutionBadge', 'empty', 'content']) this.ref[ref].hidden = true;
+      this.ref.proposals.setCard(this._faceCard);
+      return;
+    }
     let card = this.#hydrate(this._faceCard);
     if (!card) {
       this._chatId = null;

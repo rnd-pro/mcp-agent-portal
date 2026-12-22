@@ -1,5 +1,5 @@
 import { getStateGraph } from '../../state-graph.js';
-import { browserOps, browserPath, browserSnapshot } from '../../proxy/browser-state.js';
+import { browserOps, browserPath, browserSnapshot, browserWritable } from '../../proxy/browser-state.js';
 import { json, parseBody } from './http.js';
 
 export function createStateRoutes() {
@@ -74,7 +74,7 @@ export function createStateRoutes() {
           return;
         }
         let sg = getStateGraph();
-        if (!ops.every(op => browserPath(op?.path))) return json(res, { error: 'Invalid state path' }, 403);
+        if (!browserWritable(ops)) return json(res, { error: 'Invalid state path' }, 403);
         let v = sg.commit(ops, body.source || 'http');
         json(res, { ok: true, v });
       } catch (err) {
