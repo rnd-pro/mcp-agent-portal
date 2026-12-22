@@ -8,8 +8,10 @@ import {
   checklistBudgetBreach,
   checklistPlanBlock,
   checklistReport,
+  checklistStateBlock,
   checklistWorkBlock,
   decideChecklistRound,
+  normalizeChecklistRound,
   reopenChecklist,
 } from '../iso/workflow-checklist.js';
 import { scopeRevision } from './owner-controls/independent-audit.js';
@@ -39,10 +41,16 @@ export function createChecklistLoop({
 }) {
   let settingsOf = board => normalizeWorkflowBoardAutomation(board?.automation).checklistLoop ?? null;
 
-  /** The checklist while the loop is on and the card still states the task it was assigned for. */
-  function current(board, card) {
+  /**
+   * The checklist while the loop is on and the card still states the task it was assigned for. A continuation that
+   * is already decided still runs after either changed, else nothing would drive the card; its end returns it.
+   */
+  function current(board, card, runId = null) {
     let checklist = card.metadata?.checklist;
-    return checklist && settingsOf(board) && checklist.scope === scopeRevision(card) ? checklist : null;
+    let settings = settingsOf(board);
+    if (!checklist || !settings) return null;
+    let valid = settings.enabled && checklist.scope === scopeRevision(card);
+    return valid || continuationDue(card, checklist, runId) ? checklist : null;
   }
 
   function executorRuns(card, checklist, extra = null) {
@@ -59,7 +67,7 @@ export function createChecklistLoop({
 
   return {
     assign(board, card, metadata, planRunId, at) {
-      if (!settingsOf(board)) return;
+      if (!settingsOf(board)?.enabled) return;
       let checklist = assignChecklist(metadata.plan?.text, {
         planRunId,
         scope: scopeRevision(card),
@@ -70,7 +78,36 @@ export function createChecklistLoop({
       else delete metadata.checklist;
     },
 
-    settle(board, card, run, text, { steer }) {
+    /**
+     * How the executor run `runId` starts, or null without a checklist. The previous run's context size decides
+     * about its session; an unknown size keeps the session.
+     */
+    round(board, card, runId, contextTokens) {
+      let checklist = current(board, card, runId);
+      if (!checklist) return null;
+      let limit = settingsOf(board).freshSessionTokens;
+      return {
+        continues: continuationDue(card, checklist, runId) ? checklist.continueAfter : null,
+        freshSession: limit !== null && contextTokens >= limit,
+        previousContextTokens: contextTokens,
+      };
+    },
+
+    /** Decides after a completed executor run and records the decision on it. */
+    settle(board, card, run, text, options) {
+      let decision = this.decide(board, card, run, text, options);
+      if (decision) {
+        run.checklistRound = normalizeChecklistRound({
+          ...run.checklistRound,
+          idle: decision.idle,
+          next: decision.next,
+          reason: decision.reason,
+        });
+      }
+      return decision;
+    },
+
+    decide(board, card, run, text, { steer }) {
       let checklist = current(board, card);
       if (!checklist || run.roleRouting?.stage !== 'execute') return null;
       let decision = decideChecklistRound(checklist, {
@@ -86,6 +123,7 @@ export function createChecklistLoop({
             continueAfter: null,
           },
           next: null,
+          idle: decision.idle,
         };
       }
       let failures = decision.next === 'audit' ? auditFailures(run, card) : [];
@@ -93,6 +131,7 @@ export function createChecklistLoop({
       return {
         checklist: decision.checklist,
         next: 'orchestrator',
+        idle: decision.idle,
         reason: 'audit_refused',
         detail: `All checklist items are marked, but the audit cannot start: ${failures.map(item => item.reason).join(' ')}`,
       };
@@ -135,7 +174,7 @@ export function createChecklistLoop({
     },
 
     brief(board, card, runId, delta) {
-      let checklist = current(board, card);
+      let checklist = current(board, card, runId);
       if (!checklist) return delta;
       let due = continuationDue(card, checklist, runId);
       return {
@@ -146,13 +185,14 @@ export function createChecklistLoop({
     },
 
     promptBlock(board, card, stage, runId) {
-      if (stage === 'orchestrate') return settingsOf(board) ? `\n\n${checklistPlanBlock()}` : '';
-      let checklist = current(board, card);
+      if (stage === 'orchestrate') return settingsOf(board)?.enabled ? `\n\n${checklistPlanBlock()}` : '';
+      let checklist = current(board, card, runId);
       if (!checklist) return '';
       if (stage === 'audit') return `\n\n${checklistAuditBlock(checklist)}`;
       if (stage !== 'execute') return '';
       let opening = continuationDue(card, checklist, runId) ? CONTINUATION_MESSAGE : undefined;
-      return `\n\n${checklistWorkBlock(checklist, opening)}`;
+      return ['', checklistStateBlock(checklist), checklistWorkBlock(checklist, opening)].filter((block, index) => !index || block)
+        .join('\n\n');
     },
   };
 }

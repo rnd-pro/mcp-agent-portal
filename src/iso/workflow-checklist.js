@@ -9,6 +9,7 @@ const DEFAULTS = {
   maxTokens: 95_000_000,
   maxCostUsd: 7,
   maxActiveMinutes: 120,
+  freshSessionTokens: 150_000,
 };
 
 const PLAN_ITEM_PATTERN = /^[ \t]*[-*][ \t]+\[ \][ \t]+(?:(C\d+)[ \t]*[:.][ \t]*)?(.+)$/gim;
@@ -20,12 +21,13 @@ export const CONTINUATION_MESSAGE = 'Task resumed automatically because not all 
 
 /**
  * @typedef {object} ChecklistSettings
- * @property {true} enabled
+ * @property {boolean} enabled
  * @property {number} noProgressRounds rounds in a row without measurable progress before the orchestrator decides
  * @property {number} itemAttempts failed attempts at one item before it counts as unsolved
  * @property {number|null} maxTokens executor tokens of one assignment
  * @property {number|null} maxCostUsd API-equivalent executor cost of one assignment
  * @property {number|null} maxActiveMinutes executor run time of one assignment
+ * @property {number|null} freshSessionTokens context size from which the next executor run starts a new session
  */
 
 /**
@@ -60,6 +62,18 @@ export const CONTINUATION_MESSAGE = 'Task resumed automatically because not all 
  * @property {'continue'|'audit'|'orchestrator'} next
  * @property {'blocked'|'cannot_solve'|'stopped_early'|'no_progress'|'budget'|null} reason
  * @property {string|null} detail
+ * @property {boolean} idle the round made no measurable progress
+ */
+
+/**
+ * What the loop recorded on an executor run: how it started and what its end decided.
+ * @typedef {object} ChecklistRound
+ * @property {string|null} continues the run this one continued without the orchestrator
+ * @property {boolean} freshSession started a new session because the previous context was too large
+ * @property {number|null} previousContextTokens
+ * @property {boolean} [idle]
+ * @property {'continue'|'audit'|'orchestrator'|null} [next] null when the orchestrator decided as without the loop
+ * @property {string|null} [reason]
  */
 
 /**
@@ -75,20 +89,21 @@ function positive(value, fallback, nullable = false) {
 }
 
 /**
- * The loop settings of a board automation, or null while the loop is off (the default).
+ * The loop settings of a board automation, or null when the board has none. They are kept while it is off.
  * @param {unknown} input
  * @returns {ChecklistSettings|null}
  */
 export function normalizeChecklistLoop(input) {
-  let source = input && typeof input === 'object' ? /** @type {Record<string, unknown>} */ (input) : {};
-  if (source.enabled !== true) return null;
+  if (!input || typeof input !== 'object') return null;
+  let source = /** @type {Record<string, unknown>} */ (input);
   return {
-    enabled: true,
+    enabled: source.enabled === true,
     noProgressRounds: Math.ceil(positive(source.noProgressRounds, DEFAULTS.noProgressRounds)),
     itemAttempts: Math.ceil(positive(source.itemAttempts, DEFAULTS.itemAttempts)),
     maxTokens: positive(source.maxTokens, DEFAULTS.maxTokens, true),
     maxCostUsd: positive(source.maxCostUsd, DEFAULTS.maxCostUsd, true),
     maxActiveMinutes: positive(source.maxActiveMinutes, DEFAULTS.maxActiveMinutes, true),
+    freshSessionTokens: positive(source.freshSessionTokens, DEFAULTS.freshSessionTokens, true),
   };
 }
 
@@ -143,7 +158,8 @@ export function assignChecklist(plan, { planRunId, scope, revision, at }) {
 }
 
 /**
- * The status lines of a final answer. The last line of an item wins, and a template echoed back is no report.
+ * The status lines of a complete final answer, whatever its turns. The last line of an item wins, a template echoed
+ * back is no report, and DONE without evidence claims nothing.
  * @param {string|null|undefined} text
  * @returns {{id: string, status: string, note: string}[]}
  */
@@ -156,9 +172,10 @@ export function checklistReport(text) {
       status: match[2].toUpperCase(),
       note: match[3].trim().slice(0, TEXT_LIMIT),
     };
-    if (!line.note || line.note.startsWith('<')) continue;
-    if (line.id === 'NEW') added.push(line);
-    else named.set(line.id, line);
+    if (line.note.startsWith('<') || (!line.note && (line.status === 'DONE' || line.id === 'NEW'))) continue;
+    line.note ||= 'no detail given';
+    if (line.id !== 'NEW') named.set(line.id, line);
+    else if (!added.some(item => item.note === line.note)) added.push(line);
   }
   return [...named.values(), ...added];
 }
@@ -259,6 +276,7 @@ export function decideChecklistRound(checklist, { runId, text, revision, runs },
     next: /** @type {const} */ ('orchestrator'),
     reason,
     detail: stopDetail(sentence, next),
+    idle,
   });
   if (!open.length) {
     return {
@@ -266,6 +284,7 @@ export function decideChecklistRound(checklist, { runId, text, revision, runs },
       next: 'audit',
       reason: null,
       detail: null,
+      idle,
     };
   }
   if (blockers.length) return stop('blocked', `the executor named a blocker (${blockers.join('; ')}).`);
@@ -287,6 +306,7 @@ export function decideChecklistRound(checklist, { runId, text, revision, runs },
     next: 'continue',
     reason: null,
     detail: null,
+    idle,
   };
 }
 
@@ -357,6 +377,27 @@ export function checklistWorkBlock(checklist, opening = 'Assigned checklist item
 }
 
 /**
+ * The part of the checklist a new session cannot know: the marked items with their evidence and the last failed
+ * attempts at the open ones.
+ * @param {Checklist} checklist
+ * @returns {string}
+ */
+export function checklistStateBlock(checklist) {
+  let marked = checklist.items.filter(item => item.claimed);
+  let tried = openItems(checklist).filter(item => item.attempts);
+  return [
+    ...(marked.length ? [
+      'Items marked in earlier rounds. Keep this work and do not repeat it:',
+      ...marked.map(item => `- [x] ${item.id}: ${item.text}\n  Evidence: ${item.evidence}`),
+    ] : []),
+    ...(tried.length ? [
+      'Earlier attempts at the open items:',
+      ...tried.map(item => `- ${item.id}: tried ${item.attempts}x, last: ${item.lastAttempt}`),
+    ] : []),
+  ].join('\n');
+}
+
+/**
  * @returns {string} how the orchestrator assigns checklist items
  */
 export function checklistPlanBlock() {
@@ -376,4 +417,54 @@ export function checklistAuditBlock(checklist) {
     'For every item that does not hold, add a line `ITEM <id>: FAIL - <finding>`. '
       + 'For a defect outside the list, add `ITEM NEW: FAIL - <finding>`. Any such line rules out a PASS.',
   ].join('\n');
+}
+
+/**
+ * @param {unknown} value
+ * @returns {ChecklistRound|null}
+ */
+export function normalizeChecklistRound(value) {
+  if (!value || typeof value !== 'object') return null;
+  let round = /** @type {Record<string, any>} */ (value);
+  return {
+    continues: round.continues ?? null,
+    freshSession: round.freshSession === true,
+    previousContextTokens: positive(round.previousContextTokens, null),
+    ...(round.next === undefined ? {} : {
+      idle: round.idle === true,
+      next: round.next,
+      reason: round.reason ?? null,
+    }),
+  };
+}
+
+/**
+ * The counters of a card, from its run records and review facts.
+ * @param {{runs?: object[], workReviewFacts?: object[]}} card
+ * @returns {{continuations: number, orchestratorRuns: number, executorRuns: number, idleRounds: number,
+ * freshSessions: number, returns: Record<string, number>, auditFailures: number, tokens: number,
+ * cost: number|null, unknownCostRuns: number}}
+ */
+export function checklistCounters({ runs = [], workReviewFacts = [] }) {
+  let own = runs.filter(run => run.roleRouting?.stage);
+  let rounds = own.map(run => run.checklistRound).filter(Boolean);
+  let priced = own.filter(run => run.cost !== null && run.cost !== undefined);
+  /** @type {Record<string, number>} */
+  let returns = {};
+  for (let round of rounds) {
+    if (round.next === 'orchestrator') returns[round.reason] = (returns[round.reason] ?? 0) + 1;
+  }
+  let staged = stage => own.filter(run => run.roleRouting.stage === stage).length;
+  return {
+    continuations: rounds.filter(round => round.continues).length,
+    orchestratorRuns: staged('orchestrate'),
+    executorRuns: staged('execute'),
+    idleRounds: rounds.filter(round => round.idle).length,
+    freshSessions: rounds.filter(round => round.freshSession).length,
+    returns,
+    auditFailures: workReviewFacts.filter(fact => fact.review && fact.verdict === 'fail').length,
+    tokens: own.reduce((total, run) => total + (run.tokens ?? 0), 0),
+    cost: priced.length ? priced.reduce((total, run) => total + run.cost, 0) : null,
+    unknownCostRuns: own.length - priced.length,
+  };
 }

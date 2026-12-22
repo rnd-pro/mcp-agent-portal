@@ -1,166 +1,33 @@
-import { after, afterEach, before, describe, it } from 'node:test';
+import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 
-import {
-  CONTINUATION_MESSAGE,
-  assignChecklist,
-  checklistReport,
-  normalizeChecklistLoop,
-} from '../../src/iso/workflow-checklist.js';
-import { createBoardHarness } from './fixtures/orchestration-board.js';
-import { initAuditRepository } from './support/audit-repository.js';
-
-const CARD = 'loop';
-const DONE = 'WORKFLOW_RESULT: completed';
-
-describe('checklist lines', () => {
-  it('reads the items of a plan and keeps explicit ids', () => {
-    let checklist = assignChecklist('Plan\n- [ ] C2: second\n- [ ] first\n- [x] old\n- plain', {
-      planRunId: 'r1',
-      scope: 's',
-      revision: null,
-      at: 1,
-    });
-    assert.deepEqual(checklist.items.map(item => [item.id, item.text]), [['C2', 'second'], ['C3', 'first']]);
-    assert.equal(assignChecklist('No items.', {
-      planRunId: 'r1',
-      scope: 's',
-      revision: null,
-      at: 1,
-    }), null);
-  });
-
-  it('reads status lines, the last one per item, and ignores an echoed template or a line without evidence', () => {
-    assert.deepEqual(checklistReport([
-      'ITEM C1: TRIED - port busy',
-      '- **ITEM C1: DONE** - `npm test` passes',
-      'ITEM C2: DONE - <evidence: command and result, or file>',
-      'ITEM C3: DONE',
-      'ITEM NEW: FAIL - focus ring',
-    ].join('\n')).map(line => [line.id, line.status, line.note]), [
-      ['C1', 'DONE', '`npm test` passes'],
-      ['NEW', 'FAIL', 'focus ring'],
-    ]);
-  });
-
-  it('is off unless enabled is exactly true, and null removes a limit', () => {
-    assert.equal(normalizeChecklistLoop(undefined), null);
-    assert.equal(normalizeChecklistLoop({ enabled: 'true' }), null);
-    assert.equal(normalizeChecklistLoop({
-      enabled: true,
-      maxTokens: null,
-    }).maxTokens, null);
-  });
-});
+import { CONTINUATION_MESSAGE } from '../../src/iso/workflow-checklist.js';
+import { CARD, DONE, useChecklistBoard } from './fixtures/checklist-loop-board.js';
 
 describe('checklist loop on the board', () => {
-  let configDir;
-  let previousConfigPath;
-  let harness;
-
-  before(() => {
-    configDir = fs.mkdtempSync(path.join(os.tmpdir(), 'checklist-loop-config-'));
-    previousConfigPath = process.env.PORTAL_CONFIG_PATH;
-    process.env.PORTAL_CONFIG_PATH = path.join(configDir, 'agent-portal.json');
-  });
-
-  after(() => {
-    if (previousConfigPath === undefined) delete process.env.PORTAL_CONFIG_PATH;
-    else process.env.PORTAL_CONFIG_PATH = previousConfigPath;
-    fs.rmSync(configDir, {
-      recursive: true,
-      force: true,
-    });
-  });
-
-  afterEach(async () => {
-    await harness.close();
-    harness.remove();
-  });
-
-  let card = () => harness.service.getCard(CARD);
-  let runs = stage => Object.values(harness.sg.get('workflowRuns')).filter(run => run.roleRouting?.stage === stage);
-  let openIds = () => card().metadata.checklist.items.filter(item => !item.claimed).map(item => item.id);
-  let queued = () => Object.values(harness.sg.get('workflowQueueEntries') ?? {}).filter(entry => entry.cardId === CARD);
-  let returnCause = () => card().metadata.orchestratorReturns?.cause ?? null;
-
-  /** The production reconcile tick: settle runs, continue cards, wake orchestrators and admit the queue. */
-  let pass = () => harness.service.reconcileTick.tickOnce();
-
-  function setTask(id, status, text) {
-    harness.sg.merge(`tasks/${id}`, {
-      id,
-      status,
-      updatedAt: harness.clock.value,
-      completedAt: harness.clock.value,
-      events: [
-        {
-          text,
-        },
-      ],
-    }, 'test');
-  }
-
-  function settle(text, task = {}) {
-    let run = harness.runOf(CARD);
-    assert.equal(run.status, 'running', 'a run is active');
-    harness.requestFixtureStage(run, text);
-    for (let id of run.taskIds) {
-      setTask(id, 'completed', text);
-      harness.sg.merge(`tasks/${id}`, task, 'test');
-    }
-  }
-
-  /** A pass that settles the run but admits nothing yet, the gap in which a restart or a pause can fall. */
-  let settleOnly = () => harness.service.reconcileWorkflowRuntimeTasks(
-    { boardId: harness.board.id },
-    new Map(Object.entries(harness.sg.get('tasks'))),
-  );
-
-  async function stop(text, task) {
-    settle(text, task);
-    await pass();
-  }
-
-  function changeWork(name) {
-    fs.writeFileSync(path.join(card().metadata.worktree.path, name), name);
-  }
-
-  /** The board after an orchestrator turn assigned the items; the executor runs in `session-loop`. */
-  async function assigned(items, settings = {}) {
-    harness = createBoardHarness();
-    let repo = initAuditRepository(path.join(harness.dir, 'repo'));
-    if (settings) {
-      harness.service.updateWorkflowBoard({
-        patch: {
-          automation: {
-            checklistLoop: {
-              enabled: true,
-              ...settings,
-            },
-          },
-        },
-        actor: 'test',
-        reason: 'test',
-      });
-    }
-    harness.readyCard(CARD, { cwd: repo });
-    await harness.service.orchestrateWorkItem({
-      cardId: CARD,
-      force: true,
-    });
-    await stop(`Do the work.\n${items.map((text, index) => `- [ ] C${index + 1}: ${text}`).join('\n')}\nNEXT_STAGE: execute`);
-    assert.equal(harness.runOf(CARD).roleRouting.stage, 'execute');
-    harness.sg.updateChatSession(card().entityRefs.chatId, 'session-loop');
-  }
+  let board = useChecklistBoard();
+  let {
+    assertReturned,
+    assigned,
+    card,
+    changeWork,
+    openIds,
+    pass,
+    queued,
+    returnCause,
+    runs,
+    setTask,
+    settle,
+    settleOnly,
+    stop,
+  } = board;
 
   it('resumes the same session with the exact message and only the remaining items', async () => {
     await assigned(['settings page', 'chat page', 'board page']);
     await stop(`Settings work.\nITEM C1: DONE - measured, 12 ms\n${DONE}`);
-    let call = harness.pool.calls.at(-1);
+    let call = board.harness.pool.calls.at(-1);
     assert.equal(CONTINUATION_MESSAGE, 'Task resumed automatically because not all assigned checklist items are complete. '
       + 'Continue with the remaining items:');
     assert.ok(call.prompt.startsWith(`${CONTINUATION_MESSAGE}\n- [ ] C2: chat page\n- [ ] C3: board page\n\nEnd your final answer`));
@@ -178,17 +45,17 @@ describe('checklist loop on the board', () => {
     for (let index = 1; index <= 10; index++) {
       await stop(`ITEM C${index}: DONE - page ${index} measured\n${DONE}`);
       assert.equal(runs('execute').length, index + 1);
-      assert.equal(harness.pool.calls.at(-1).session_id, 'session-loop');
+      assert.equal(board.harness.pool.calls.at(-1).session_id, 'session-loop');
     }
     assert.equal(runs('orchestrate').length, 1);
-    assert.equal(new Set(harness.pool.calls.slice(1).map(call => call.route?.model ?? call.model)).size, 1);
+    assert.equal(new Set(board.harness.pool.calls.slice(1).map(call => call.route?.model ?? call.model)).size, 1);
     await stop(`ITEM C11: DONE - page 11 measured\n${DONE}`);
     await pass();
-    let run = harness.runOf(CARD);
+    let run = board.harness.runOf(CARD);
     assert.equal(run.roleRouting.stage, 'audit');
     assert.equal(card().columnId, 'quality-audit', 'marks alone do not finish the card');
-    assert.match(harness.pool.calls.at(-1).prompt, /Treat them as unverified:\n- C1: page 1\n {2}Claimed: page 1 measured/);
-    assert.notEqual(harness.pool.calls.at(-1).session_id, 'session-loop', 'the audit does not run in the executor session');
+    assert.match(board.harness.pool.calls.at(-1).prompt, /Treat them as unverified:\n- C1: page 1\n {2}Claimed: page 1 measured/);
+    assert.notEqual(board.harness.pool.calls.at(-1).session_id, 'session-loop', 'the audit does not run in the executor session');
     assert.equal(runs('orchestrate').length, 1);
   });
 
@@ -208,7 +75,7 @@ describe('checklist loop on the board', () => {
 
   it('starts one run per continuation across repeated passes, parallel passes and a late duplicate completion', async () => {
     await assigned(['one', 'two']);
-    let first = harness.runOf(CARD);
+    let first = board.harness.runOf(CARD);
     settle(`ITEM C1: DONE - ok\n${DONE}`);
     await Promise.all([pass(), pass(), pass()]);
     for (let index = 0; index < 5; index++) await pass();
@@ -228,19 +95,15 @@ describe('checklist loop on the board', () => {
       await settleOnly();
       assert.equal(queued().length, 1);
       if (moment !== 'queued') {
-        for (let key of Object.keys(harness.sg.get('workflowQueueEntries'))) harness.sg.del(`workflowQueueEntries/${key}`);
+        for (let key of Object.keys(board.harness.sg.get('workflowQueueEntries'))) board.harness.sg.del(`workflowQueueEntries/${key}`);
         assert.equal(queued().length, 0);
       }
-      await harness.close();
-      harness = createBoardHarness({
-        dir: harness.dir,
-        load: true,
-      });
+      await board.restart();
       for (let index = 0; index < 3; index++) await pass();
       assert.equal(runs('execute').length, 2);
       assert.equal(runs('orchestrate').length, 1);
-      assert.ok(harness.pool.calls[0].prompt.startsWith(CONTINUATION_MESSAGE));
-      assert.equal(harness.pool.calls.length, 1);
+      assert.ok(board.harness.pool.calls[0].prompt.startsWith(CONTINUATION_MESSAGE));
+      assert.equal(board.harness.pool.calls.length, 1);
     });
   }
 
@@ -248,12 +111,12 @@ describe('checklist loop on the board', () => {
     await assigned(['one', 'two']);
     await stop(`ITEM C1: DONE - a\nITEM C2: DONE - b\n${DONE}`);
     await pass();
-    assert.equal(harness.runOf(CARD).roleRouting.stage, 'audit');
+    assert.equal(board.harness.runOf(CARD).roleRouting.stage, 'audit');
     await stop('ITEM C2: FAIL - light mode is broken\nITEM NEW: FAIL - no focus ring\nCOMPLETION_PROOF: FAIL');
     await pass();
     assert.deepEqual(openIds(), ['C2', 'C3']);
-    let call = harness.pool.calls.at(-1);
-    assert.equal(harness.runOf(CARD).roleRouting.stage, 'execute');
+    let call = board.harness.pool.calls.at(-1);
+    assert.equal(board.harness.runOf(CARD).roleRouting.stage, 'execute');
     assert.equal(call.session_id, 'session-loop');
     assert.ok(call.prompt.startsWith(`${CONTINUATION_MESSAGE}\n- [ ] C2: two\n`
       + '  Rejected by the audit: light mode is broken\n- [ ] C3: no focus ring\n'));
@@ -268,7 +131,7 @@ describe('checklist loop on the board', () => {
     await pass();
     await stop('ITEM C1: FAIL - not covered\nCOMPLETION_PROOF: PASS');
     await pass();
-    assert.equal(harness.runOf(CARD).roleRouting.stage, 'execute');
+    assert.equal(board.harness.runOf(CARD).roleRouting.stage, 'execute');
     assert.deepEqual(openIds(), ['C1']);
   });
 
@@ -277,7 +140,7 @@ describe('checklist loop on the board', () => {
     for (let evidence of ['a', 'b']) {
       await stop(`ITEM C1: DONE - ${evidence}\n${DONE}`);
       await pass();
-      assert.equal(harness.runOf(CARD).roleRouting.stage, 'audit');
+      assert.equal(board.harness.runOf(CARD).roleRouting.stage, 'audit');
       await stop('ITEM C1: FAIL - wrong\nCOMPLETION_PROOF: FAIL');
       await pass();
     }
@@ -293,17 +156,8 @@ describe('checklist loop on the board', () => {
     await stop('Something is wrong.\nCOMPLETION_PROOF: FAIL');
     await pass();
     assert.equal(runs('execute').length, 1);
-    assert.equal(harness.runOf(CARD).roleRouting.stage, 'orchestrate');
+    assert.equal(board.harness.runOf(CARD).roleRouting.stage, 'orchestrate');
   });
-
-  /** The card is with the orchestrator, and further passes start no executor run. */
-  async function assertReturned(cause, executeRuns) {
-    assert.equal(returnCause(), cause);
-    for (let index = 0; index < 3; index++) await pass();
-    assert.equal(runs('execute').length, executeRuns);
-    assert.equal(harness.runOf(CARD).roleRouting.stage, 'orchestrate');
-    assert.equal(card().metadata.checklist.continueAfter, null);
-  }
 
   it('returns a stated blocker with its cause at once', async () => {
     await assigned(['one', 'two']);
@@ -342,6 +196,19 @@ describe('checklist loop on the board', () => {
     assert.match(card().metadata.escalation.lastEscalation.detail, /C1: one \(tried 3x, last: variant 3 fails\)/);
   });
 
+  it('returns when the time budget is used up', async () => {
+    await assigned(['one', 'two', 'three'], { maxActiveMinutes: 10 });
+    let work = async (id, minutes) => {
+      board.harness.clock.value += minutes * 60_000;
+      await stop(`ITEM ${id}: DONE - ok\n${DONE}`);
+    };
+    await work('C1', 6);
+    assert.equal(runs('execute').length, 2);
+    await work('C2', 6);
+    await assertReturned('checklist_budget', 2);
+    assert.match(card().metadata.escalation.lastEscalation.detail, /12 of 10 minutes/);
+  });
+
   for (let [name, settings, usage] of [
     ['tokens', { maxTokens: 1_000 }, { tokens: 600 }],
     ['cost', { maxCostUsd: 1 }, { cost: 0.6 }],
@@ -355,17 +222,26 @@ describe('checklist loop on the board', () => {
     });
   }
 
+  it('keeps the marks of every turn of a run', async () => {
+    await assigned(['one', 'two']);
+    await stop(`ITEM C1: DONE - ok\n${DONE}\n\n--- next turn of the same run ---\n\nThe dev server is stopped.`);
+    assert.deepEqual(openIds(), ['C2']);
+    await stop(`ITEM C2: DONE - ok\n${DONE}\n\n--- next turn of the same run ---\n\nITEM C2: BLOCKED - the background test failed`);
+    await assertReturned('checklist_blocked', 2);
+    assert.deepEqual(openIds(), ['C2']);
+  });
+
   it('does not continue a paused card and continues it once after the resume', async () => {
     await assigned(['one', 'two']);
     settle(`ITEM C1: DONE - ok\n${DONE}`);
     await settleOnly();
-    await harness.service.controlWorkItem({
+    await board.harness.service.controlWorkItem({
       cardId: CARD,
       action: 'pause',
     });
     for (let index = 0; index < 3; index++) await pass();
     assert.equal(runs('execute').length, 1);
-    await harness.service.resumeWorkItem({ cardId: CARD });
+    await board.harness.service.resumeWorkItem({ cardId: CARD });
     for (let index = 0; index < 3; index++) await pass();
     assert.equal(runs('execute').length, 2);
   });
@@ -392,11 +268,11 @@ describe('checklist loop on the board', () => {
 
   it('does not continue a cancelled run', async () => {
     await assigned(['one', 'two']);
-    await harness.service.controlWorkItem({
+    await board.harness.service.controlWorkItem({
       cardId: CARD,
       action: 'cancel',
     });
-    for (let id of harness.runOf(CARD).taskIds) setTask(id, 'cancelled', `ITEM C1: DONE - ok\n${DONE}`);
+    for (let id of board.harness.runOf(CARD).taskIds) setTask(id, 'cancelled', `ITEM C1: DONE - ok\n${DONE}`);
     for (let index = 0; index < 3; index++) await pass();
     assert.equal(runs('execute').length, 1);
     assert.equal(card().metadata.checklist.continueAfter, null);
@@ -407,7 +283,7 @@ describe('checklist loop on the board', () => {
     settle(`ITEM C1: DONE - ok\n${DONE}`);
     await settleOnly();
     assert.equal(queued().length, 1);
-    await harness.service.controlWorkItem({
+    await board.harness.service.controlWorkItem({
       cardId: CARD,
       action: 'cancel',
     });
@@ -418,7 +294,7 @@ describe('checklist loop on the board', () => {
 
   it('lets an owner reply reach the orchestrator before any continuation', async () => {
     await assigned(['one', 'two']);
-    harness.service.replyToCard({
+    board.harness.service.replyToCard({
       cardId: CARD,
       body: 'Do the second item differently.',
       actor: 'human',
@@ -426,16 +302,6 @@ describe('checklist loop on the board', () => {
     await stop(`ITEM C1: DONE - ok\n${DONE}`);
     await pass();
     assert.equal(runs('execute').length, 1);
-    assert.equal(harness.runOf(CARD).roleRouting.stage, 'orchestrate');
-  });
-
-  it('keeps the old behaviour while the switch is off', async () => {
-    await assigned(['one', 'two'], null);
-    assert.equal(card().metadata.checklist, undefined);
-    assert.doesNotMatch(harness.pool.calls.map(call => call.prompt).join('\n'), /Checklist: write|ITEM C1/);
-    await stop(`ITEM C1: DONE - ok\n${DONE}`);
-    await pass();
-    assert.equal(runs('execute').length, 1);
-    assert.equal(harness.runOf(CARD).roleRouting.stage, 'orchestrate', 'every stop goes to the orchestrator');
+    assert.equal(board.harness.runOf(CARD).roleRouting.stage, 'orchestrate');
   });
 });

@@ -6396,6 +6396,7 @@ export function createWorkflowBoardService(opts = {}) {
       let usage = normalizeWorkflowUsage(runtimeTasks.get(taskId)?.usage);
       if (!usage) continue;
       total = addWorkflowUsage(total ?? {}, usage);
+      if (usage.contextTokens) total.contextTokens = usage.contextTokens;
     }
     return total;
   }
@@ -10717,8 +10718,19 @@ export function createWorkflowBoardService(opts = {}) {
     let continuity = previousExecutor
       ? executorContinuity(previousExecutor, { agent: desiredAgent, cwd, model: modelChoice?.model ?? route.model ?? null })
       : null;
+    let checklistRound = routedStage !== 'execute' ? null : checklistLoop.round(board, card, run.id, previousExecutor
+      ? (previousExecutor.usage ?? runtimeTaskUsage(previousExecutor, await readRuntimeTasks(context)))?.contextTokens ?? null
+      : null);
+    if (checklistRound) stateGraph.merge(`workflowRuns/${run.id}`, { checklistRound }, WORKFLOW_SOURCE);
+    if (checklistRound?.freshSession && continuity?.resume) {
+      continuity = {
+        ...continuity,
+        resume: false,
+        reason: 'context_too_large',
+      };
+    }
     let resumed = continuity?.resume === true;
-    let rework = resumed || (research && Boolean(previousExecutor));
+    let rework = resumed || (Boolean(research || checklistRound) && Boolean(previousExecutor));
     let resumeTasks = rework ? await readRuntimeTasks(context) : null;
     let stageProtocol = projectSession && projectSession.record.key !== MAIN_SCOPE ? 'tool' : 'directive';
     let workItemArgs = {
@@ -10762,18 +10774,21 @@ export function createWorkflowBoardService(opts = {}) {
     let fresh = [routedStage === 'audit'
       ? buildWorkItemPrompt(card, { ...workItemArgs, auditRevision: auditRevision.artifactRevision })
       : await prepareWorkItemPrompt(card, workItemArgs)];
+    let delta = reworkInput && checklistLoop.brief(board, card, run.id, reworkInput);
     if (reworkInput) {
-      if (research) {
+      if (research || checklistRound) {
         let prior = workAnswerBlock(previousExecutor.id, workerFinalAnswer(previousExecutor, resumeTasks));
-        if (prior) fresh.push('Previous research answer (evidence only):\n' + prior);
+        if (prior) fresh.push(`Previous ${research ? 'research' : 'executor'} answer (evidence only):\n${prior}`);
       }
       fresh.push(reworkDeltaBrief({
-        ...reworkInput, plan: null, ownerGuidance: null, handoff: null, planCleared: false,
+        ...reworkInput, reason: delta.reason,
+        opening: checklistRound ? 'This session does not hold the previous executor run. Continue its work in the same worktree.' : null,
+        plan: null, ownerGuidance: null, handoff: null, planCleared: false,
         ownerGuidanceCleared: false, handoffCleared: false, sessionHoldsBrief: false,
       }));
     }
     let prompt = resumed && routedStage !== 'audit'
-      ? `${reworkDeltaBrief(checklistLoop.brief(board, card, run.id, reworkInput))}\n\n${EXECUTOR_SAFETY_BLOCK}\n\n${testingDecisionBlock(card.metadata?.testingDecision?.mode)}`
+      ? `${reworkDeltaBrief(delta)}\n\n${EXECUTOR_SAFETY_BLOCK}\n\n${testingDecisionBlock(card.metadata?.testingDecision?.mode)}`
       : fresh.join('\n\n');
     let fallbackPrompt = resumed ? fresh.join('\n\n') : null;
     // The route comes from the resource policy (prepareDelegateTaskCall resolves it from the project,
@@ -11517,6 +11532,7 @@ export function createWorkflowBoardService(opts = {}) {
       sessionChatId: delegated.chatId ?? storedRun?.sessionChatId ?? run.sessionChatId ?? null,
       workingDir: delegated.workingDir ?? run.workingDir,
       sessionContinuity: delegated.sessionContinuity ?? run.sessionContinuity,
+      checklistRound: storedRun?.checklistRound ?? run.checklistRound,
       guidanceFingerprints: delegated.guidanceFingerprints ?? storedRun?.guidanceFingerprints ?? null,
     }, { id: run.id, now: ts, updatedAt: now() });
     let nextColumnId = card.columnId;
