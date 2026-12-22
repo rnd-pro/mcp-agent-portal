@@ -102,11 +102,20 @@ const DISPLAY = {
  * @param {string} options.sheet
  * @param {Array<Array<string|number>>} options.grid rows of cell values, row 1 first
  * @param {string} [options.timeZone]
+ * @param {number} [options.rowCount] rows of the tab, filled or not
  * @param {Record<string, 'percent'|'date'|'datetime'>} [options.formats] number format per header name of row 1
  */
-export function createFakeGoogle({ spreadsheetId, sheet, grid, timeZone = 'Etc/UTC', formats = {} }) {
+export function createFakeGoogle({ spreadsheetId, sheet, grid, timeZone = 'Etc/UTC', formats = {}, rowCount = 1000 }) {
   let state = {
     grid: grid.map(row => [...row]),
+    rowCount,
+    /**
+     * The next write: `before` fails with nothing stored, `after` fails with the cells stored; `hang-before` and
+     * `hang-after` never answer, like a process that stopped there.
+     */
+    failNextWrite: null,
+    /** What a formula cell displays, by formula. */
+    computed: {},
     accessTokens: new Set(),
     refreshTokens: new Map(),
     codes: new Map(),
@@ -125,6 +134,7 @@ export function createFakeGoogle({ spreadsheetId, sheet, grid, timeZone = 'Etc/U
   }
 
   function setCell(row, column, value) {
+    if (row > state.rowCount) throw new Error(`fake sheets: row ${row} exceeds the grid of ${state.rowCount} rows`);
     while (state.grid.length < row) state.grid.push([]);
     let cells = state.grid[row - 1];
     while (cells.length < column) cells.push('');
@@ -132,6 +142,8 @@ export function createFakeGoogle({ spreadsheetId, sheet, grid, timeZone = 'Etc/U
   }
 
   function displayed(value, index) {
+    if (typeof value === 'boolean') return String(value).toUpperCase();
+    if (typeof value === 'string' && value.startsWith('=') && state.computed[value] !== undefined) return state.computed[value];
     if (typeof value !== 'number') return value ?? '';
     let format = DISPLAY[formats[state.grid[0]?.[index]]];
     return format ? format(value) : String(value);
@@ -156,12 +168,12 @@ export function createFakeGoogle({ spreadsheetId, sheet, grid, timeZone = 'Etc/U
     };
   }
 
-  function readValues(range) {
+  function readValues(range, formulas = false) {
     if (range !== tab) return rowRange(range);
     return {
-      range: `${tab}!A1:${columnLetter(width())}${state.grid.length}`,
+      range: `${tab}!A1:${columnLetter(width())}${state.rowCount}`,
       majorDimension: 'ROWS',
-      values: state.grid.map(displayedRow),
+      values: state.grid.map(row => (formulas ? trimRow(row) : displayedRow(row))),
     };
   }
 
@@ -405,7 +417,22 @@ export function createFakeGoogle({ spreadsheetId, sheet, grid, timeZone = 'Etc/U
         properties: {
           timeZone,
         },
+        sheets: [
+          {
+            properties: {
+              sheetId: SHEET_ID,
+              title: sheet,
+            },
+          },
+        ],
       });
+    }
+    if (init.method === 'POST' && url.pathname === `/v4/spreadsheets/${spreadsheetId}:batchUpdate`) {
+      for (let { appendDimension } of JSON.parse(init.body).requests) {
+        if (appendDimension?.sheetId !== SHEET_ID || appendDimension.dimension !== 'ROWS') throw new Error('fake sheets: unexpected request');
+        state.rowCount += appendDimension.length;
+      }
+      return respond(200, {});
     }
     let rest = url.pathname.slice(`/v4/spreadsheets/${spreadsheetId}/`.length);
     if (!url.pathname.startsWith(`/v4/spreadsheets/${spreadsheetId}/`)) {
@@ -416,7 +443,10 @@ export function createFakeGoogle({ spreadsheetId, sheet, grid, timeZone = 'Etc/U
       });
     }
     if (init.method === 'GET' && rest.startsWith('values/')) {
-      return respond(200, readValues(decodeURIComponent(rest.slice('values/'.length))));
+      return respond(200, readValues(
+        decodeURIComponent(rest.slice('values/'.length)),
+        url.searchParams.get('valueRenderOption') === 'FORMULA',
+      ));
     }
     if (init.method === 'POST' && rest === 'values:batchUpdate') {
       let body = JSON.parse(init.body);
@@ -429,7 +459,13 @@ export function createFakeGoogle({ spreadsheetId, sheet, grid, timeZone = 'Etc/U
           value: item.values[0][0],
         };
       });
+      let failure = state.failNextWrite;
+      state.failNextWrite = null;
+      if (failure === 'before') throw new TypeError('fetch failed');
+      if (failure === 'hang-before') return new Promise(() => {});
       write('rest', body.valueInputOption === 'RAW', cells);
+      if (failure === 'after') throw new TypeError('fetch failed');
+      if (failure === 'hang-after') return new Promise(() => {});
       return respond(200, {
         totalUpdatedCells: cells.length,
       });

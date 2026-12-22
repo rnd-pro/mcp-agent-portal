@@ -1,6 +1,6 @@
 import { tPortal } from '../../common/localization.js';
 import { PANEL_LOCALE_MESSAGES } from '../../common/panel-locales.js';
-import { checkPassed } from '../../../src/iso/workflow-board.js';
+import { checkPassed, isDiscussionCard } from '../../../src/iso/workflow-board.js';
 import { workflowTaskNumber } from '../../services/workflow-task-number.js';
 import { awaitsDecisionWithoutAudit } from './workflow-card-inspector-decision.js';
 import {
@@ -35,11 +35,12 @@ function asText(value, fallback = '') {
 }
 
 /**
- * @param {import('../../services/workflow-task-number.js').WorkflowTaskNumberCard & {title?: unknown}} [card]
+ * @param {import('../../services/workflow-task-number.js').WorkflowTaskNumberCard & {id?: string, title?: unknown}} [card]
  * @param {string} [fallback]
  * @returns {string}
  */
 export function workflowCardDisplayTitle(card = {}, fallback = '') {
+  if (isDiscussionCard(card)) return tPortal('proposals.title');
   let title = asText(card.title, fallback);
   let number = workflowTaskNumber(card);
   if (!number) return title;
@@ -239,7 +240,7 @@ export function cardMetaChips(card = {}, { showProject = true, projectName = (id
     } : null,
     modelChip(card),
     childrenChip(card),
-    card.kind && card.kind !== 'work-item' ? { label: card.kind, kind: '' } : null,
+    card.kind && card.kind !== 'work-item' && !isDiscussionCard(card) ? { label: card.kind, kind: '' } : null,
     priorityChip(card.priority),
   ].filter(Boolean);
 }
@@ -248,6 +249,10 @@ export function cardMetaChips(card = {}, { showProject = true, projectName = (id
 // refusal, then lock/unlock, audit verdict, the stage role, quiet telemetry, then flags. The caller
 // applies its chip budget + overflow.
 export function cardFooterChips(card = {}, { blockedBy = 0, unlocks = 0, agentChip = null } = {}) {
+  if (isDiscussionCard(card)) {
+    let { open = 0, needs_review: review = 0 } = card.metadata?.proposals ?? {};
+    return open + review ? [{ label: tPortal('proposals.waiting', { count: open + review }), kind: '' }] : [];
+  }
   let liveStatus = effectiveStatus(card);
   let run = latestRun(card);
   let duration = formatDuration(run);

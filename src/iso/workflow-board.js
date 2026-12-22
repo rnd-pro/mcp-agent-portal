@@ -10,6 +10,19 @@ export const WORKFLOW_LEASE_SCHEMA = 'workflow-lease/v1';
 
 export const DEFAULT_WORKFLOW_BOARD_ID = 'agent-workflow-default';
 
+/** The reserved id of the permanent "Improvement proposals" card. Only the board service creates it. */
+export const DISCUSSION_CARD_ID = 'improvement-proposals';
+
+/**
+ * Whether a card is the permanent discussion card. It holds proposals and is never work: it does not move, run,
+ * queue, split or wait for an answer. The reserved id decides, so no caller can claim or drop the protection.
+ * @param {{ id?: string }|null} [card]
+ * @returns {boolean}
+ */
+export function isDiscussionCard(card) {
+  return card?.id === DISCUSSION_CARD_ID;
+}
+
 export const DEFAULT_WORKFLOW_COLUMN_IDS = [
   'ideas',
   'backlog',
@@ -285,6 +298,7 @@ export function deriveWorkflowWaiting(card = {}, opts = {}) {
 }
 
 function deriveWaitingRecord(card = {}, opts = {}) {
+  if (isDiscussionCard(card)) return null;
   if (opts.isTerminal === true || opts.hasActiveRun === true) return null;
   let now = Number(opts.now);
   let metadata = objectOrEmpty(card.metadata);
