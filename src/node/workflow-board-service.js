@@ -12219,13 +12219,15 @@ export function createWorkflowBoardService(opts = {}) {
     if (action === 'pause') flags.add('blocked');
     if (action === 'stop' || action === 'cancel') flags.add('needs_audit');
     let blockers = new Set(card.blockers);
-    let pauseReason = textOrNull(args.reason) ?? WORKFLOW_PAUSE_REASON;
-    if (action === 'pause') blockers.add(pauseReason);
+    if (action === 'pause') blockers.add(textOrNull(args.reason) ?? 'Paused by workflow control.');
     let nextCard = normalizeWorkflowCardInput({
       ...card,
       blockers: [...blockers],
       ...(action === 'pause' ? {
-        metadata: { ...asObject(card.metadata), pauseReasons: uniqueArray([...cardPauses(card), pauseReason]) },
+        metadata: {
+          ...asObject(card.metadata),
+          pauseReasons: uniqueArray([...cardPauses(card), textOrNull(args.reason) ?? WORKFLOW_PAUSE_REASON]),
+        },
       } : {}),
       recoveryFlags: [...flags],
       version: card.version + 1,
