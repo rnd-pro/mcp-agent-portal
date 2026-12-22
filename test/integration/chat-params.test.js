@@ -2,12 +2,12 @@
  * Integration test: Chat parameter lifecycle
  * Tests: create → set provider → cascade model reset → load → verify → garbage rejection
  *
- * Usage: PORTAL_PORT=<port> node test/integration/chat-params.test.js
+ * Usage: PORTAL_TEST_PORT=<port> node test/integration/chat-params.test.js
  */
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
 
-let BASE = `http://127.0.0.1:${process.env.PORTAL_PORT || 53357}`;
+let BASE = `http://127.0.0.1:${process.env.PORTAL_TEST_PORT}`;
 
 async function api(method, path, body) {
   let opts = { method, headers: { 'Content-Type': 'application/json' } };
@@ -18,7 +18,7 @@ async function api(method, path, body) {
   catch { return { status: res.status, data: text }; }
 }
 
-describe('Chat params lifecycle', { skip: !process.env.PORTAL_PORT }, () => {
+describe('Chat params lifecycle', { skip: !process.env.PORTAL_TEST_PORT }, () => {
   let chatId;
 
   test('1. create chat with adapter=pool', async () => {

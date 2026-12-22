@@ -17,7 +17,7 @@ import { ChatWsServer } from './chat-ws-server.js';
 import { isTerminalTaskNotificationType, TaskRouter } from './task-router.js';
 import { MCPMultiplexer } from './mcp-multiplexer.js';
 import { describeServerRuntime, resolveServerLaunch } from './bundled-servers.js';
-import { resolveRequestedPort } from '../server/network-access.js';
+import { resolveRequestedPort, withoutRequestedPort } from '../server/network-access.js';
 import { portalConfigPath, portalStatePath } from '../ops/portal-paths.js';
 import { updateConfig } from '../config-store.js';
 import { ServerProcessRegistry, stopOrphanedServers } from './server-process-registry.js';
@@ -520,6 +520,7 @@ export class MCPProxyManager {
     // descendant that touches getStateGraph() would otherwise claim the token and make the real backend
     // hit `ownership-lost` and exit(0), causing a restart-churn storm that flaps portal.local.
     delete env.PORTAL_BACKEND;
+    env = withoutRequestedPort(env);
     let launch = resolveServerLaunch(serverName, settings, env);
     settings.launchInfo = describeServerRuntime(serverName, launch);
     let { source, version, revision, command } = settings.launchInfo;

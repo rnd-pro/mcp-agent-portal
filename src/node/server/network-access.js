@@ -39,6 +39,19 @@ export function resolveRequestedPort(env = process.env) {
   return Number.isInteger(port) && port > 0 && port <= 65535 ? port : 0;
 }
 
+/**
+ * The environment of a process that serves no Portal (an MCP server or an agent run): without this backend's port,
+ * which a Portal or a test started there would otherwise try to listen on.
+ * @param {NodeJS.ProcessEnv} env
+ * @returns {NodeJS.ProcessEnv}
+ */
+export function withoutRequestedPort(env) {
+  let next = { ...env };
+  delete next.AGENT_PORTAL_PORT;
+  delete next.PORTAL_PORT;
+  return next;
+}
+
 export function getLanAddresses() {
   let addresses = [];
   let interfaces = os.networkInterfaces();

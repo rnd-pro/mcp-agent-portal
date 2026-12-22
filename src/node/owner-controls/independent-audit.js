@@ -101,7 +101,7 @@ export function reviewerPrompt(card, audit, evidence = []) {
   return [
     `Independent audit of the workflow card "${card.title}" (${card.id}).`,
     '',
-    'You are a reviewer with read-only tools: inspect files and run read-only commands; do not edit files or call tools that write.',
+    'You are a reviewer: inspect files and run the builds, tests and browser checks the review needs. Do not change files of the checkout under review or call tools that write to shared systems; temporary files, screenshots and reports go to the system temporary folder.',
     `Review the artifacts at revision ${audit.artifactRevision ?? 'unknown'} against the acceptance criteria of scope revision ${audit.scopeRevision}.`,
     '',
     'Acceptance criteria:',

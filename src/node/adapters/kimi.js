@@ -1,5 +1,6 @@
 // @ctx kimi.ctx
 import { spawn } from 'node:child_process';
+import { withoutRequestedPort } from '../server/network-access.js';
 
 let DEFAULT_TIMEOUT_SEC = 300;
 
@@ -116,7 +117,7 @@ export function createKimiAdapter(config = {}) {
           let spawnOpts = {
             cwd: cwd || process.env.HOME,
             env: {
-              ...process.env,
+              ...withoutRequestedPort(process.env),
               TERM: 'dumb',
               CI: '1',
               // Unconditional: an explicit effort wins, otherwise scrub any

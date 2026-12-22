@@ -15,6 +15,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { build as bundle } from 'esbuild';
 
 let __dirname = path.dirname(fileURLToPath(import.meta.url));
 let ROOT = path.join(__dirname, '..');
@@ -139,6 +140,10 @@ let isoCount = copyDir(
   sourceFilter,
 );
 console.log(`    src/iso: ${isoCount} files`);
+
+// The one Agent Pool module web/ imports (the consultation rules of the resource editor)
+let consultationModes = path.join('packages', 'agent-pool-mcp', 'src', 'runner', 'consultation-modes.js');
+copyFile(path.join(ROOT, consultationModes), path.join(DIST, consultationModes));
 
 // ── Step 3: Copy demo adapter ────────────────────────────────────
 console.log('  → Preparing demo adapter');
@@ -365,6 +370,43 @@ ${importMapJson}
 fs.writeFileSync(path.join(DIST, 'index.html'), indexHtml);
 fs.writeFileSync(path.join(DIST, '404.html'), indexHtml);
 fs.writeFileSync(path.join(DIST, '.nojekyll'), '');
+
+// ── Step 7: Check that every browser import is in the build ─────
+// The browser loads the modules one by one, so a file that was not copied would only fail there. esbuild walks
+// the same graph through the import map, writes nothing, and rejects (the build fails) on a missing module.
+console.log('  → Checking browser imports');
+
+function importMapTarget(spec) {
+  let prefix = Object.keys(imports).find((key) => key.endsWith('/') && spec.startsWith(key));
+  let url = imports[spec] ?? (prefix ? imports[prefix] + spec.slice(prefix.length) : null);
+  return url && path.join(DIST, url.slice(basePath.length));
+}
+
+await bundle({
+  entryPoints: [
+    path.join(DIST, 'web', 'app.js'),
+    path.join(DIST, 'demo', 'demo-adapter.js'),
+  ],
+  bundle: true,
+  write: false,
+  outdir: DIST,
+  format: 'esm',
+  // The code editor engine loads on demand and is not part of the demo: source views keep their basic viewer.
+  external: ['@codemirror/*'],
+  logLevel: 'error',
+  plugins: [
+    {
+      name: 'demo-import-map',
+      setup(checker) {
+        checker.onResolve({ filter: /^[^./]/ }, ({ path: spec, kind }) => {
+          if (kind === 'entry-point' || spec.startsWith('@codemirror/')) return null;
+          let target = importMapTarget(spec);
+          return target ? { path: target } : { errors: [{ text: `No import map entry for "${spec}"` }] };
+        });
+      },
+    },
+  ],
+});
 
 // ── Summary ──────────────────────────────────────────────────────
 let totalFiles = 0;

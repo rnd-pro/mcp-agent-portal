@@ -31,10 +31,10 @@ describe('standing reasoning effort of the direct Claude adapter', () => {
     launchFile = path.join(dir, 'launch.json');
     fs.writeFileSync(path.join(dir, 'claude'), [
       '#!/usr/bin/env node',
-      `require('node:fs').writeFileSync(${JSON.stringify(launchFile)}, JSON.stringify({ argv: process.argv.slice(2), env: process.env.CLAUDE_CODE_EFFORT_LEVEL ?? null }));`,
+      `require('node:fs').writeFileSync(${JSON.stringify(launchFile)}, JSON.stringify({ argv: process.argv.slice(2), env: process.env.CLAUDE_CODE_EFFORT_LEVEL ?? null, port: process.env.AGENT_PORTAL_PORT ?? null }));`,
       `console.log(JSON.stringify({ type: 'result', result: 'ok' }));`,
     ].join('\n'), { mode: 0o755 });
-    for (let key of ['PATH', 'AGENT_POOL_MODEL_ROUTING', 'CLAUDE_CODE_EFFORT_LEVEL']) previous[key] = process.env[key];
+    for (let key of ['PATH', 'AGENT_POOL_MODEL_ROUTING', 'CLAUDE_CODE_EFFORT_LEVEL', 'AGENT_PORTAL_PORT']) previous[key] = process.env[key];
     process.env.PATH = `${dir}${path.delimiter}${process.env.PATH}`;
     delete process.env.CLAUDE_CODE_EFFORT_LEVEL;
   });
@@ -63,6 +63,12 @@ describe('standing reasoning effort of the direct Claude adapter', () => {
       efforts: [],
       env: null,
     });
+  });
+
+  it('does not pass the port this Portal listens on to the run', async () => {
+    process.env.AGENT_PORTAL_PORT = '45001';
+    await launch(undefined, {});
+    assert.equal(JSON.parse(fs.readFileSync(launchFile, 'utf8')).port, null);
   });
 
   it('is validated by the resource editor like the other policy values', () => {

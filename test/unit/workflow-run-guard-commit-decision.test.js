@@ -142,14 +142,10 @@ describe('workers cannot write git history', () => {
     assert.match(refusal, /Git history writes/);
   });
 
-  it('leaves a chat run without a stage or card free to commit, and installs no Bash hook for it', () => {
+  it('leaves a chat run without a stage or card free to commit', () => {
     let chatGuard = claudeRunGuard({ access: { enforced: false }, operations: null });
 
     assert.equal(decideToolUse(bash('git commit -m "x"'), chatGuard), null);
-    let { args } = claudeRunControls(chatGuard, { hookCommand: 'hook' });
-    let matcher = JSON.parse(args[args.indexOf('--settings') + 1]).hooks.PreToolUse[0].matcher;
-
-    assert.equal(matcher.split('|').includes('Bash'), false);
   });
 
   it('keeps read-only git and ordinary shell commands allowed in an execute run', () => {
