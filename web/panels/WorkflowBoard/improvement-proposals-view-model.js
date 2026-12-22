@@ -29,6 +29,12 @@ const KNOWN_REFUSALS = new Set([
   'not_found',
 ]);
 
+// A finished item whose finding came up again keeps its state; the owner sees it and may reopen it.
+function seenAfterCompletion(item) {
+  let settledAt = item.state === 'done' ? item.tasks.at(-1)?.settledAt : null;
+  return settledAt ? item.evidence.filter((source) => source.at >= settledAt).length : 0;
+}
+
 /** What an item lacks for an approval; the server checks the same again. */
 function missingForApproval(item) {
   if (!item.projectName) return 'project';
@@ -50,6 +56,7 @@ export function canApprove(item) {
 function proposalRow(item, { selected, notice }) {
   let task = item.tasks.at(-1);
   let approvable = canApprove(item);
+  let seenAgain = seenAfterCompletion(item);
   let missing = APPROVABLE_STATES.has(item.state) ? missingForApproval(item) : '';
   return {
     proposalId: item.id,
@@ -87,6 +94,10 @@ function proposalRow(item, { selected, notice }) {
     failureText: item.state === 'needs_review' ? tPortal('proposals.taskFailed', {
       reason: task?.reason || item.history.at(-1)?.detail || '',
     }) : '',
+    seenAgain,
+    recurrenceText: seenAgain ? tPortal('proposals.seenAgain', {
+      count: seenAgain,
+    }) : '',
     missingText: missing ? tPortal(`proposals.missing.${missing}`) : '',
     noticeText: notice,
     selected,
@@ -95,6 +106,11 @@ function proposalRow(item, { selected, notice }) {
     canReject: REJECTABLE_STATES.has(item.state),
     canReopen: REOPENABLE_STATES.has(item.state),
   };
+}
+
+// An item seen again after completion stands with the open ones.
+function listPlace({ state, seenAgain }) {
+  return STATE_ORDER.indexOf(seenAgain ? 'open' : state);
 }
 
 /**
@@ -109,7 +125,7 @@ export function proposalLists(items, { selection, notices }) {
   }));
   return {
     current: rows.filter((row) => row.state !== 'rejected')
-      .sort((a, b) => STATE_ORDER.indexOf(a.state) - STATE_ORDER.indexOf(b.state)),
+      .sort((a, b) => listPlace(a) - listPlace(b)),
     rejected: rows.filter((row) => row.state === 'rejected'),
   };
 }

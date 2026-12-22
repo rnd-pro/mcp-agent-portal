@@ -22,6 +22,7 @@ export class ProposalItem extends Symbiote {
     sources: [],
     taskCardId: '',
     failureText: '',
+    recurrenceText: '',
     missingText: '',
     noticeText: '',
     selected: false,
@@ -77,6 +78,7 @@ ProposalItem.template = html`
   <p class="meta" ${{ textContent: 'metaText' }}></p>
   <p class="notice" ${{ textContent: 'noticeText', '@hidden': '!noticeText' }}></p>
   <p class="notice" ${{ textContent: 'failureText', '@hidden': '!failureText' }}></p>
+  <p class="notice" ${{ textContent: 'recurrenceText', '@hidden': '!recurrenceText' }}></p>
   <dl>
     <dt>${tPortal('proposals.change')}</dt>
     <dd ${{ textContent: 'proposedChange' }}></dd>
