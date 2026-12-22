@@ -3,11 +3,11 @@ import { googleIdsIn } from '../google-workspace/agent-scope.js';
 
 /**
  * @typedef {'open'|'deferred'|'rejected'|'approved'|'done'|'needs_review'} ProposalState
- * @typedef {{type: 'card'|'run'|'task'|'commit'|'url', ref: string, note: string|null, at: number, by: string}} ProposalEvidence
+ * @typedef {{type: 'card'|'run'|'task'|'commit'|'url'|'reflection', ref: string, note: string|null, at: number, by: string}} ProposalEvidence
  * @typedef {{cardId: string, projectId: string, revision: number, status: 'reserved'|'created'|'done'|'failed',
  *   approvedBy: string, approvedAt: number, settledAt: number|null, reason: string|null}} ProposalTask
  * @typedef {{at: number, by: string, action: string, revision: number, detail: string|null,
- *   before?: Record<string, any>}} ProposalHistoryEntry
+ *   taskId?: string, before?: Record<string, any>}} ProposalHistoryEntry
  * @typedef {{kind: 'problem'|'pattern', projectId: string|null, finding: string, proposedChange: string,
  *   expectedBenefit: string|null, acceptanceCriteria: string[]}} ProposalContent
  * @typedef {ProposalContent & {id: string, keys: string[], evidence: ProposalEvidence[], repeats: number,
@@ -115,11 +115,12 @@ export function proposalContent(input) {
   return content;
 }
 
-function normalizedSource(graph, input) {
+// The reflection notes of a project orchestrator live in Team Memory under its project; MAIN names the project.
+function normalizedSource(graph, input, main) {
   let type = String(input?.type ?? '');
   let ref = String(input?.ref ?? '').trim();
   let collection = Object.hasOwn(GRAPH_SOURCES, type) ? GRAPH_SOURCES[type] : null;
-  let known = collection
+  let known = type === 'reflection' ? main && Object.hasOwn(graph.get('projects') ?? {}, ref) : collection
     ? /^[\w.:-]{1,200}$/.test(ref) && Object.hasOwn(graph.get(collection) ?? {}, ref)
     : type === 'commit' ? /^[0-9a-f]{7,40}$/i.test(ref)
       : type === 'url' && ref.length <= 2000 && /^https?:$/.test(URL.canParse(ref) ? new URL(ref).protocol : '');
@@ -135,16 +136,16 @@ function normalizedSource(graph, input) {
  * The given sources that the item does not hold yet.
  * @param {{get: (path: string) => any}} graph
  * @param {Record<string, any>[]} sources
- * @param {{held?: ProposalEvidence[], at: number, by: string}} context
+ * @param {{held?: ProposalEvidence[], at: number, by: string, main?: boolean}} context
  * @returns {ProposalEvidence[]}
  */
-export function newEvidence(graph, sources, { held = [], at, by }) {
+export function newEvidence(graph, sources, { held = [], at, by, main = false }) {
   if (!Array.isArray(sources) || !sources.length) {
     throw new ProposalRefusal('source_required', 'A proposal needs at least one checkable source.');
   }
   let seen = new Set(held.map(item => `${item.type}:${item.ref}`));
   let added = [];
-  for (let source of sources.map(item => normalizedSource(graph, item))) {
+  for (let source of sources.map(item => normalizedSource(graph, item, main))) {
     let key = `${source.type}:${source.ref}`;
     if (seen.has(key)) continue;
     seen.add(key);

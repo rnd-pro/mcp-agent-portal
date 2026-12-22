@@ -28,7 +28,9 @@ export function createImprovementProposalRoutes({ resolveService, mutationContex
   return {
     'GET /api/workflow-board/proposals': (req, res) => {
       try {
-        json(res, { ok: true, ...service().list(mutationContext(req)) });
+        json(res, { ok: true, ...service().list(mutationContext(req), {
+          since: Number(new URL(req.url, 'http://localhost').searchParams.get('since')) || 0,
+        }) });
       } catch (error) {
         json(res, { ok: false, error: error.message }, 400);
       }

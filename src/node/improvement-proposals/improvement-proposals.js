@@ -1,6 +1,8 @@
 import {
   DEFAULT_WORKFLOW_BOARD_ID, DISCUSSION_CARD_ID, normalizeWorkflowCardInput,
 } from '../../iso/workflow-board.js';
+import { proposalCounters } from './proposal-counters.js';
+import { proposalRecordingEnabled } from './recording-trial.js';
 import { MAIN_SCOPE } from '../orchestration/checkpoint-fold.js';
 import { projectTabsFor } from '../project-tabs.js';
 import { withOrchestratorTurn } from '../workflow-orchestrator-return.js';
@@ -90,6 +92,7 @@ export function createImprovementProposals(deps) {
         action,
         revision: next.revision,
         detail,
+        ...(principal.transport?.taskId ? { taskId: principal.transport.taskId } : {}),
         ...(before ? { before } : {}),
       },
     ];
@@ -170,6 +173,7 @@ export function createImprovementProposals(deps) {
         held: known?.evidence,
         at: now(),
         by: principal.label,
+        main: principal.transport?.main === true,
       });
       if (known) {
         if (!added.length) return { ok: true, item: known, duplicate: true };
@@ -443,14 +447,21 @@ export function createImprovementProposals(deps) {
   }
 
   /**
-   * The items, newest first, with whether each one's project is registered.
+   * The items, newest first, with whether each one's project is registered, the trial switch and its counters.
    * @param {Record<string, any>} [context]
+   * @param {{since?: number}} [options] counts only what happened since this time
    */
-  function list(context = {}) {
+  function list(context = {}, { since } = {}) {
     if (!gate('read', resolvePrincipal(context)).ok) return { items: [] };
     settle();
+    let items = all();
     return {
-      items: all()
+      recording: proposalRecordingEnabled(),
+      counters: proposalCounters(stateGraph, items, {
+        since,
+        cardId: DISCUSSION_CARD_ID,
+      }),
+      items: items
         .sort((a, b) => b.createdAt - a.createdAt || a.id.localeCompare(b.id))
         .map(item => ({
           ...item,
