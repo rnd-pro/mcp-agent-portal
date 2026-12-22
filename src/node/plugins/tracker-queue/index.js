@@ -205,6 +205,19 @@ export function pinnedInstallation({ settingsDir = portalSettingsDir(), stateDir
 }
 
 /**
+ * Why this backend may not write to the tracker: the queue is pinned to another state directory. Only reads the pin,
+ * so it also answers where the queue is off or never ran.
+ * @param {{settingsDir?: string, stateDir?: string}} [options]
+ * @returns {{pinnedStateDir: string}|null}
+ */
+export function installationRefusal({ settingsDir = portalSettingsDir(), stateDir = portalStateDir() } = {}) {
+  let file = path.join(settingsDir, 'tracker-queue', 'installation.json');
+  if (!fs.existsSync(file)) return null;
+  let pin = JSON.parse(fs.readFileSync(file, 'utf8'));
+  return path.resolve(stateDir) === pin.stateDir ? null : { pinnedStateDir: pin.stateDir };
+}
+
+/**
  * With `onlyInstallation` set, only that installation runs the queue (the one holding the task source's
  * sign-in), and other backends sharing the portal config do not even take the singleton lease.
  * @param {{ onlyInstallation?: string }} config

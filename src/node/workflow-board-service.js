@@ -49,6 +49,8 @@ import {
   validateBoardLiveness,
   validateWorkflowTransitionGraph,
   createWorkflowBoard,
+  DISCUSSION_CARD_ID,
+  isDiscussionCard,
   isKnownWorkflowGate,
   listWorkflowGateIds,
   isKnownWorkflowAction,
@@ -172,6 +174,7 @@ import { mergeSkillSelections, normalizeSkillSelections, storedSkillSelections }
 import { admissionHold, beginBoardAdmission } from './runtime-continuity/admission-hold.js';
 import { TESTING_MODES, testingDecisionBlock } from './workflow-stage-prompt.js';
 import { queueEntryDropOps } from './workflow-queue-drop.js';
+import { createImprovementProposals } from './improvement-proposals/improvement-proposals.js';
 
 const WORKFLOW_SOURCE = 'workflow-board';
 // Card metadata the worktree lifecycle alone writes (provision/commit/merge/cleanup). createOrUpdateCard
@@ -1234,13 +1237,26 @@ export function createWorkflowBoardService(opts = {}) {
   // Standard blocked verdict, shaped exactly like the transition path's blocked result so the
   // gate is indistinguishable from a failed transition gate to every caller. A mutator calls
   // `gate(type, principal, extra)` and, on a non-ok verdict, returns this WITHOUT committing.
+  // The discussion card takes comments only: every other card intent on it is refused for every principal,
+  // the daemon included. Its proposals change through their own intents, which name no card.
   function gate(type, principal, extra = {}) {
+    if (extra.cardId === DISCUSSION_CARD_ID && type !== 'card.comment') {
+      return protectedCardRefusal('The improvement proposals card is permanent: it takes comments and owner decisions on its items, nothing else.');
+    }
     let verdict = evaluateIntent({ type, ...extra }, principal);
     if (verdict.ok) return { ok: true };
     return {
       ok: false,
       status: verdict.verdict === 'pendingApproval' ? 'pendingApproval' : 'blocked',
       failures: [{ gate: 'capability', reason: verdict.reason, capability: verdict.capability }],
+    };
+  }
+
+  function protectedCardRefusal(reason) {
+    return {
+      ok: false,
+      status: 'blocked',
+      failures: [createFailure('protected_card', reason)],
     };
   }
 
@@ -1575,6 +1591,16 @@ export function createWorkflowBoardService(opts = {}) {
     let daemonWrite = isDaemonPrincipal(principal);
     let bodyGate = gate(daemonWrite ? 'daemon.bookkeeping' : 'card.write', principal, { boardId: board.id, cardId: id });
     if (!bodyGate.ok) return { ...bodyGate, board, card: current ? clone(current) : null, checks: getChecks(id) };
+
+    // Work under the discussion card would send its results into that card.
+    if (textOrNull(input.parentCardId ?? input.parent_card_id) === DISCUSSION_CARD_ID) {
+      return {
+        ...protectedCardRefusal('The improvement proposals card has no child cards: approve an item to create its task.'),
+        board,
+        card: current ? clone(current) : null,
+        checks: getChecks(id),
+      };
+    }
 
     // Rights-field authorship (inv 13). A rights field that changes a card value is a policy.author
     // intent (AUTHOR). A non-author write is held: the rights field is dropped, never applied; the
@@ -2000,8 +2026,10 @@ export function createWorkflowBoardService(opts = {}) {
   // Cards that are work: internal operation cards (join barriers) never occupy a column, count toward WIP,
   // or get picked up by a drive. Only the dependency engine, the materializer's reuse lookup, the root
   // index cascade, the migration and the projection's includeInternal view read them (boardCardsFor).
+  // The discussion card is shown on the board, but it is no work either: no pass picks it up.
   function workCards() {
-    return Object.values(getCollection(stateGraph, 'workflowCards')).filter(card => !isInternalOperationCard(card));
+    return Object.values(getCollection(stateGraph, 'workflowCards'))
+      .filter(card => !isInternalOperationCard(card) && !isDiscussionCard(card));
   }
 
   function activeRunCountForColumn(boardId, columnId, excludeCardId = '') {
@@ -2660,7 +2688,7 @@ export function createWorkflowBoardService(opts = {}) {
 
   function listQueueEntries(boardId) {
     return Object.values(getCollection(stateGraph, 'workflowQueueEntries'))
-      .filter(entry => entry.boardId === boardId);
+      .filter(entry => entry.boardId === boardId && entry.cardId !== DISCUSSION_CARD_ID);
   }
 
   function liveQueueEntryForCard(boardId, cardId) {
@@ -3707,7 +3735,7 @@ export function createWorkflowBoardService(opts = {}) {
     let ownerId = textOrNull(parentId);
     if (!ownerId || !sourceEvent) return null;
     let owner = (drafts && drafts.get(ownerId)) || stateGraph.get(`workflowCards/${ownerId}`);
-    if (!owner) return null;
+    if (!owner || isDiscussionCard(owner)) return null;
     let eventId = `routed-${crypto.createHash('sha256').update(`${sourceEvent.eventId ?? ''}:${ownerId}`).digest('hex').slice(0, 24)}`;
     // `fromCardId` names the card that raised it, so the owner's face can say whose result it is.
     let returnEvent = normalizeWorkflowReturnEvent(
@@ -5386,6 +5414,7 @@ export function createWorkflowBoardService(opts = {}) {
     if (source.reworkCycles !== undefined) face.reworkCycles = source.reworkCycles;
     if (source.realization !== undefined) face.realization = source.realization;
     if (source.tracker !== undefined) face.tracker = source.tracker;
+    if (source.proposals !== undefined) face.proposals = source.proposals;
     if (Array.isArray(source.returns) && source.returns.length) {
       let newest = source.returns
         .slice()
@@ -7692,7 +7721,7 @@ export function createWorkflowBoardService(opts = {}) {
     if (!raw) return { ok: false, error: 'card_not_found' };
     let card = clone(raw);
     // The daemon posts the board's own notes (an independent audit's findings for its initiator).
-    let verdict = gate(isDaemonPrincipal(principal) ? 'daemon.bookkeeping' : 'card.write', principal, { boardId: board.id, cardId: card.id });
+    let verdict = gate(isDaemonPrincipal(principal) ? 'daemon.bookkeeping' : 'card.comment', principal, { boardId: board.id, cardId: card.id });
     if (!verdict.ok) return verdict;
     let ts = now();
     let comment = normalizeWorkflowComment(
@@ -12387,7 +12416,7 @@ export function createWorkflowBoardService(opts = {}) {
     let ops = [];
     let activeColumnIds = new Set(activeRecoveryColumnIds(projection.board));
 
-    for (let card of projection.cards.filter(item => activeColumnIds.has(item.columnId))) {
+    for (let card of projection.cards.filter(item => activeColumnIds.has(item.columnId) && !isDiscussionCard(item))) {
       let current = getCard(card.id);
       let flags = derivePersistentRecoveryFlags(projection.board, current, runtimeTasks, currentNow);
       let runs = getRunsForCard(current.id);
@@ -13323,6 +13352,11 @@ export function createWorkflowBoardService(opts = {}) {
     let running = false;
     let pending = false;
     async function runCycle() {
+      try {
+        await improvementProposals.reconcile();
+      } catch (err) {
+        onError(err, DEFAULT_WORKFLOW_BOARD_ID);
+      }
       let { boards } = listWorkflowBoards({ includeArchived: false });
       for (let board of boards) {
         try {
@@ -13402,6 +13436,22 @@ export function createWorkflowBoardService(opts = {}) {
   let reconcileTick = createReconcileTick({ intervalMs: reconcileTickMs, onError: onReconcileTickError });
 
   let cardDelivery = createCardDelivery(cardDeliveryDeps());
+  let improvementProposals = createImprovementProposals({
+    stateGraph,
+    now,
+    newId: prefix => nextId(makeId, prefix),
+    gate,
+    resolvePrincipal,
+    sourceForPrincipal,
+    ensureBoard,
+    decisionColumnId,
+    columnIdByAction,
+    cardIsTerminal: card => classifyWorkflowGraph(ensureBoard(card.boardId)).isTerminal(card.columnId),
+    cardSucceeded: card => isSuccessfulClose(ensureBoard(card.boardId), card.columnId),
+    descendantCardsOf,
+    createWorkItem,
+    daemonPrincipal,
+  });
   let api = {
     ensureBoard,
     getCard,
@@ -13476,6 +13526,8 @@ export function createWorkflowBoardService(opts = {}) {
     listCardComments,
     replyToCard,
     answerOwner,
+    // The items of the permanent discussion card (src/node/improvement-proposals/).
+    improvementProposals,
     parseRunEscalation,
     importWorkflowWorkItems,
     exportWorkflowWorkItem,

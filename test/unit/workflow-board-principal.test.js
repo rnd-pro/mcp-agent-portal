@@ -74,6 +74,7 @@ describe('workflow board principal layer', () => {
     assert.equal(session.kind, 'human');
     assert.deepEqual(session.capabilities, [
       CAP.READ, CAP.WRITE_CARD, CAP.TRANSITION, CAP.ORCHESTRATE, CAP.CONTROL, CAP.DEFINE, CAP.AUTHOR, CAP.AUDIT, CAP.RUNTIME_ACTIVATE,
+      CAP.PROPOSAL_DECIDE,
     ]);
 
     let loopback = derivePrincipal({ channel: 'loopback' });

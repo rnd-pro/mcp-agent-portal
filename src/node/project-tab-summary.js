@@ -2,6 +2,7 @@
 // cards with a running run, cards waiting for the owner's decision, cards whose latest run failed, and
 // settled cards the owner has not looked at since the project board was last opened. Cards without a
 // registered project count under Home.
+import { isDiscussionCard } from '../iso/workflow-board.js';
 import { isInternalOperationCard } from '../iso/workflow-board-overview.js';
 
 export const HOME_SUMMARY_KEY = 'home';
@@ -46,7 +47,7 @@ export function projectTabSummary(stateGraph) {
 
   let summary = {};
   for (let card of Object.values(stateGraph.get('workflowCards') ?? {})) {
-    if (!card || isInternalOperationCard(card)) continue;
+    if (!card || isInternalOperationCard(card) || isDiscussionCard(card)) continue;
     let projectId = card.projectId && Object.hasOwn(projects, card.projectId) ? card.projectId : null;
     let key = projectId ?? HOME_SUMMARY_KEY;
     let counts = summary[key] ??= {

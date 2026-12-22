@@ -22,6 +22,9 @@ import { withFileLock, writeJsonAtomic } from '../ops/file-lock.js';
  * @property {() => Promise<TrackerRow[]>} listRows
  * @property {(rowKey: string, patch: Record<string, import('./tracker-rows.js').TrackerCellValue>,
  *   guard?: Record<string, string>) => Promise<void>} updateRow
+ * @property {(patch: Record<string, import('./tracker-rows.js').TrackerCellValue>, idField: string) =>
+ *   Promise<{ rowKey: string, created: boolean }>} [appendRow] adds a row below the last one, unless a row already
+ *   holds the patch's `idField` value; writes the patched fields only
  * @property {boolean} [nativeValues] `updateRow` takes typed progress and time values and stores them natively;
  *   any other source gets text
  * @property {boolean} [fixedFields] every row lists every field the source can store (a sheet's header);

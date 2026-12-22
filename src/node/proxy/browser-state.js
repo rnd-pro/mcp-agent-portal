@@ -1,6 +1,14 @@
 import { validKey } from '../../iso/portal-view.js';
+import { DISCUSSION_CARD_ID } from '../../iso/workflow-board.js';
 
-const PRIVATE_ROOTS = new Set(['projectSeenReceipts', 'chatRunReceipts', 'observeDiagnostics']);
+const PRIVATE_ROOTS = new Set([
+  'projectSeenReceipts',
+  'chatRunReceipts',
+  'observeDiagnostics',
+  'improvementProposals',
+  'improvementProposalCalls',
+  'improvementProposalRows',
+]);
 
 /**
  * @param {string} path
@@ -10,6 +18,22 @@ export function browserPath(path) {
   if (typeof path !== 'string') return false;
   let parts = path.split('/');
   return parts.every(validKey) && !PRIVATE_ROOTS.has(parts[0]);
+}
+
+/**
+ * Whether a client may write these state operations directly. The board service owns the discussion card, so a
+ * raw write can neither change the card nor plant a run, lease or queue entry for it.
+ * @param {Record<string, any>[]} ops
+ * @returns {boolean}
+ */
+export function browserWritable(ops) {
+  return ops.every((op) => {
+    if (!browserPath(op?.path)) return false;
+    let parts = op.path.split('/');
+    if (!parts[0].startsWith('workflow')) return true;
+    if (op.path === 'workflowCards' || parts.includes(DISCUSSION_CARD_ID)) return false;
+    return !JSON.stringify(op.value ?? null).includes(`"${DISCUSSION_CARD_ID}"`);
+  });
 }
 
 /**

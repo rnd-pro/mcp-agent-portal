@@ -761,6 +761,8 @@ export class SettingsPanel extends Symbiote {
     this.ref.teamLibraryRepoInput.value = raw.teamLibraryRepo || '';
     this.ref.teamLibraryBranchInput.value = raw.teamLibraryBranch || 'main';
     this.ref.lanAccessInput.checked = raw.networkAccess?.lanEnabled === true;
+    this.ref.proposalRecordingInput.checked = raw.improvementProposals?.recording === true;
+    this.ref.proposalRowsInput.checked = raw.improvementProposals?.trackerRows?.enabled === true;
   }
 
   _readAgentPortalSettings() {
@@ -774,6 +776,14 @@ export class SettingsPanel extends Symbiote {
       networkAccess: {
         ...(current.networkAccess || {}),
         lanEnabled: this.ref.lanAccessInput.checked,
+      },
+      improvementProposals: {
+        ...(current.improvementProposals || {}),
+        recording: this.ref.proposalRecordingInput.checked,
+        trackerRows: {
+          ...(current.improvementProposals?.trackerRows || {}),
+          enabled: this.ref.proposalRowsInput.checked,
+        },
       },
     };
   }

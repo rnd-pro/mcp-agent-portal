@@ -72,7 +72,7 @@ In the portal config (`~/.agent-portal/agent-portal.json`, or `PORTAL_CONFIG_PAT
 
 ## Task sources
 
-A source lists rows and updates fields of a row (see `TrackerTaskSource` in `src/node/tracker-queue/task-sources.js`). `listRows` must return fresh data and an `updateRow` must be visible to every reader once it resolves. A source that can write conditionally also implements `compareAndSet`. Register a new type with `registerTaskSourceType(type, factory)`.
+A source lists rows and updates fields of a row (see `TrackerTaskSource` in `src/node/tracker-queue/task-sources.js`). `listRows` must return fresh data and an `updateRow` must be visible to every reader once it resolves. A source that can write conditionally also implements `compareAndSet`. `appendRow` adds a row unless its id is already there; the queue itself never calls it. Register a new type with `registerTaskSourceType(type, factory)`.
 
 Before writing, the queue checks the task ID, claim, assignee, status, task inputs, session and result fields against the last observation. It ignores changing display formulas. A changed row requires a fresh observation. A moved row is matched by task ID and token. A cleared claim can be renewed for a matching assignment, session and status before delivery on a later poll. A source whose rows list every column it can store (`fixedFields`, a sheet's header) makes the queue refuse to claim while a column it writes is missing.
 
@@ -120,6 +120,7 @@ The source uses the installation's [Google Workspace](google-workspace.md) sign-
 ## Deduplication
 
 - The stable task id is the row's id field, or, for a row without one, an id minted from the source, assignee, title and description; it is written back with the claim.
+- Rows whose Task ID starts with `portal-proposals:` show the Portal's [improvement proposals](improvement-proposals.md). They are never taken (skip reason `portal_mirror_row`).
 - Rows sharing a stable id are one task: only one row is considered (the claimed or finished one, else the first). A re-published copy beside a finished row is not run.
 - The installation keeps a journal of the tasks it claimed in `tracker-queue/` of its portal state folder (`PORTAL_STATE_DIR`, default `~/.agent-portal`); a task it finished stays finished there until its owner sets a start status again.
 
