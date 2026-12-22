@@ -7,7 +7,7 @@ import path from 'node:path';
 import { DEFAULT_WORKFLOW_BOARD_ID } from '../../src/iso/workflow-board.js';
 import { StateGraph } from '../../src/node/state-graph.js';
 import { createWorkflowBoardService } from '../../src/node/workflow-board-service.js';
-import { createJsonFileTaskSource } from '../../src/node/tracker-queue/task-sources.js';
+import { createJsonFileTaskSource, registerTaskSourceType } from '../../src/node/tracker-queue/task-sources.js';
 import { createTrackerQueue } from '../../src/node/tracker-queue/tracker-queue.js';
 import { trackerBudget } from './fixtures/tracker-host.js';
 import * as plugin from '../../src/node/plugins/tracker-queue/index.js';
@@ -285,7 +285,7 @@ describe('tracker queue owner pause on the plugin and its routes', () => {
     return JSON.parse(fs.readFileSync(filePath, 'utf8'));
   }
 
-  function startPlugin(filePath) {
+  function startPlugin(filePath, type = 'json-file') {
     return plugin.init({
       mcpProxy: {
         workflowBoardService: service,
@@ -294,7 +294,7 @@ describe('tracker queue owner pause on the plugin and its routes', () => {
       workerId: 'worker-2',
       readBudget: trackerBudget,
       source: {
-        type: 'json-file',
+        type,
         path: filePath,
       },
     });
@@ -337,6 +337,47 @@ describe('tracker queue owner pause on the plugin and its routes', () => {
     assert.equal(fs.existsSync(path.join(tmpDir, 'portal', 'tracker-queue', 'owner-pause.json')), false);
     await waitFor(() => readRows(filePath)[0].session);
     assert.equal(readRows(filePath)[0].session, 'tracker-ops-8', 'resume claims the row without a restart');
+  });
+
+  it('claims no row when the plugin stops during a poll while paused', async () => {
+    let filePath = writeRows([]);
+    let gate = Promise.resolve();
+    let reads = 0;
+    registerTaskSourceType('gated-json-file', config => {
+      let source = createJsonFileTaskSource(config);
+      return {
+        ...source,
+        async listRows() {
+          reads += 1;
+          await gate;
+          return source.listRows();
+        },
+      };
+    });
+    await startPlugin(filePath, 'gated-json-file');
+    await waitFor(() => plugin.queueStatus().lastPoll);
+    plugin.pauseOwnerIntake();
+    writeRows([
+      {
+        id: 'OPS-7',
+        title: 'Ready while paused',
+        assignee: 'worker-2',
+      },
+    ]);
+    let open;
+    gate = new Promise(resolve => {
+      open = resolve;
+    });
+    let before = reads;
+    plugin.signedIn();
+    await waitFor(() => reads > before);
+
+    await plugin.destroy();
+    open();
+    await waitFor(() => plugin.queueStatus().lastPoll);
+    assert.ok(plugin.queueStatus().lastPoll, 'the poll in flight ended');
+    assert.equal(readRows(filePath)[0].claim, undefined);
+    assert.equal(readRows(filePath)[0].session, undefined);
   });
 
   it('refuses to start when the saved pause cannot be read, and claims nothing', async () => {

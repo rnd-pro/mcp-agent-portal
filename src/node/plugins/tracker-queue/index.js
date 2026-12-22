@@ -269,8 +269,9 @@ export async function init(portalAPI, config, scope) {
     installationId: installation.installationId,
     stateDir: queueStateDir,
     fence: runtimeFence(),
-    claimsHeld: () => ownerPause !== null || intakePaused !== null,
-    startsHeld: () => intakePaused !== null,
+    // A poll still in flight when the plugin stops outlives the pauses destroy() clears; it takes and starts nothing more.
+    claimsHeld: () => !running || ownerPause !== null || intakePaused !== null,
+    startsHeld: () => !running || intakePaused !== null,
     onAlert,
   });
 
