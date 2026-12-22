@@ -279,6 +279,10 @@ export default html`
           <span slot="label">Team Library Branch</span>
           <input type="text" ref="teamLibraryBranchInput" placeholder="main">
         </sn-field>
+        <label class="pg-settings-toggle">
+          <input type="checkbox" ref="proposalRecordingInput">
+          <span>${tPortal('proposals.recordingSetting')}</span>
+        </label>
         <div class="pg-library-note">Public items are installed into the private team library before project use. Secrets and runtime state stay outside .agent-portal.</div>
       </sn-card>
     </section>

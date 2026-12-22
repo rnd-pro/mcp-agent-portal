@@ -99,6 +99,7 @@ function createPanel() {
   for (let name of ['teamMemoryRoot', 'openLibraryPath', 'teamLibraryRepo', 'teamLibraryBranch']) {
     ref[`${name}Input`] = agentPortalCard.appendChild(element('input'));
   }
+  ref.proposalRecordingInput = agentPortalCard.appendChild(element('input', { type: 'checkbox' }));
   Object.defineProperty(panel, 'ref', { value: ref });
   panel._renderLocaleModeOptions = (mode) => { ref.localeModeInput.value = mode; };
   return { panel, ref };
@@ -135,7 +136,7 @@ describe('Settings first load (P8)', () => {
     let loading = panel.fetchSettings();
     let request = await server.next();
     let controls = panel._settingsControls();
-    assert.equal(controls.length, 24);
+    assert.equal(controls.length, 25);
     assert.ok(controls.every((control) => control.disabled), 'every settings control is disabled while loading');
     assert.equal(ref.integrationsCard.getAttribute('aria-busy'), 'true');
 
@@ -171,6 +172,22 @@ describe('Settings first load (P8)', () => {
     await retry;
     assert.equal(ref.loadNotice.hidden, true, ref.loadNoticeText.textContent);
     assert.equal(ref.saveSettingsBtn.disabled, false);
+  });
+});
+
+describe('Settings of the improvement proposals trial', () => {
+  it('shows the trial as off until it is stored as on, and saves the choice', () => {
+    let { panel, ref } = createPanel();
+    panel._applyAgentPortalSettings({});
+    assert.equal(ref.proposalRecordingInput.checked, false);
+    assert.equal(panel._readAgentPortalSettings().improvementProposals.recording, false);
+    panel._applyAgentPortalSettings({
+      improvementProposals: {
+        recording: true,
+      },
+    });
+    assert.equal(ref.proposalRecordingInput.checked, true);
+    assert.equal(panel._readAgentPortalSettings().improvementProposals.recording, true);
   });
 });
 
