@@ -1,15 +1,13 @@
 // @ctx adapters-pool.ctx
 import { resolveAdapter } from './registry.js';
 import { evaluateHostAdmission, waitForHostAdmission } from '../../../packages/agent-pool-mcp/src/runner/host-admission.js';
+import { getSlotLedger, isLaunching } from '../../../packages/agent-pool-mcp/src/runner/slot-ledger.js';
 import { resolveProvider } from '../../../packages/agent-pool-mcp/src/runner/provider-policy.js';
 import { resolveExecutionRoute } from '../../../packages/agent-pool-mcp/src/runner/execution-route.js';
 import { checkAttemptRoute } from '../../../packages/agent-pool-mcp/src/runner/launch-preflight.js';
 import { claudeRunGuard } from '../../../packages/agent-pool-mcp/src/runner/claude-run-guard.js';
 import { resolveRoute } from '../resource-policy/resolve-route.js';
 import { isValidProvider } from '../../../packages/agent-pool-mcp/src/runner/provider-registry.js';
-
-/** Direct adapter processes per type. */
-const MAX_ADAPTERS_PER_TYPE = 3;
 
 /**
  * The Agent Pool's provider policy for a direct adapter type: a type that is not an enabled provider
@@ -140,10 +138,6 @@ export class AdapterPool {
     let free = list.find((a) => !a.busy);
     if (free) return free;
 
-    if (list.length >= MAX_ADAPTERS_PER_TYPE) {
-      return null;
-    }
-
     // Create new
     let factory;
     try {
@@ -156,8 +150,11 @@ export class AdapterPool {
     const wrapper = {
       instance,
       busySince: 0,
-      get busy() { return instance.busy; },
+      // Taken by a caller that has not started its run yet (acquireWhenAdmitted), until it runs or releases.
+      handedOut: false,
+      get busy() { return this.handedOut || instance.busy; },
       async run(opts = {}) {
+        this.handedOut = false;
         let route = routeAdapterRun(type, opts);
         this.busySince = Date.now();
         try {
@@ -198,8 +195,8 @@ export class AdapterPool {
   }
 
   /**
-   * Acquire an adapter when one is free and the host admits another agent process (the shared Agent
-   * Pool admission policy: CPU, memory and the load-derived agent limit). Waits without model calls,
+   * Acquire an adapter when the host admits another agent process (the shared Agent Pool admission
+   * policy: measured CPU and memory over the agents of every launcher). Waits without model calls,
    * re-checking on every release and every recheck interval, up to `maxWaitMs`.
    * @param {string} type
    * @param {object} [options]
@@ -229,19 +226,10 @@ export class AdapterPool {
         return disabled;
       }
       if (this.config[type]?.enabled === false) return { admitted: true };
-      let list = this.instances.get(type) ?? [];
-      if (!list.some(item => !item.busy) && list.length >= MAX_ADAPTERS_PER_TYPE) {
-        refusal = {
-          admitted: false,
-          reason: 'concurrency',
-          message: `All ${MAX_ADAPTERS_PER_TYPE} ${type} adapters are busy. Not started; it starts when one is free.`,
-          until: null,
-          retryAfterMs: null,
-        };
-        return refusal;
-      }
+      let ledger = getSlotLedger();
       let decision = evaluate({
-        runningTaskCount: this.busyCount(),
+        runningTaskCount: this.busyCount() + ledger.liveCountSync(),
+        launchingTaskCount: this.busyCount(item => isLaunching(item.busySince)) + ledger.launchingCountSync(),
         provider: isValidProvider(type) ? type : null,
       });
       if (!decision.admitted) {
@@ -249,6 +237,10 @@ export class AdapterPool {
         return decision;
       }
       adapter = this.acquire(type);
+      if (adapter) {
+        adapter.handedOut = true;
+        adapter.busySince = Date.now();
+      }
       refusal = null;
       return { admitted: true };
     };
@@ -282,10 +274,13 @@ export class AdapterPool {
     };
   }
 
-  /** Adapter processes running now, across types. */
-  busyCount() {
+  /**
+   * Adapter processes running now, across types.
+   * @param {(adapter: AdapterInstance) => boolean} [include]
+   */
+  busyCount(include = () => true) {
     let count = 0;
-    for (let list of this.instances.values()) count += list.filter(adapter => adapter.busy).length;
+    for (let list of this.instances.values()) count += list.filter(adapter => adapter.busy && include(adapter)).length;
     return count;
   }
 
@@ -294,6 +289,7 @@ export class AdapterPool {
    * @param {AdapterInstance} adapter 
    */
   release(adapter) {
+    if (adapter) adapter.handedOut = false;
     for (let wake of [...this.releaseWaiters]) wake();
   }
 

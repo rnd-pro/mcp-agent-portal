@@ -127,7 +127,7 @@ describe('workflow board model and service', () => {
     // The factory board is AUTONOMOUS: recovery defaults to auto so the escalation driver can
     // re-engage audit-fail rework and typed blocks out of the box (an explicit operator value wins).
     assert.equal(board.automation.recovery, 'auto');
-    assert.equal(board.automation.globalParallelLimit, 8);
+    assert.equal('globalParallelLimit' in board.automation, false, 'no fixed run count by default');
     assert.deepEqual(board.automation.fallbackAgents, ['orchestrator']);
     assert.equal(
       board.transitions.find(item => item.from === 'ideas' && item.to === 'backlog')?.gate,
@@ -138,7 +138,11 @@ describe('workflow board model and service', () => {
     assert.equal(readyColumn.automation.action, 'orchestrate');
     assert.equal(readyColumn.automation.mode, 'auto');
     assert.deepEqual(readyColumn.automation.agents, ['orchestrator']);
-    assert.equal(readyColumn.automation.parallelLimit, 4);
+    assert.deepEqual(
+      board.columns.filter(column => column.automation.parallelLimit).map(column => [column.id, column.automation.parallelLimit]),
+      [['commit-publish', 1]],
+      'only publishing to the shared base branch is serialized',
+    );
     assert.deepEqual(
       board.columns.find(column => column.id === 'in-progress').automation.agents,
       ['backend-engineer', 'ui-engineer', 'provider-engineer', 'tooling-engineer'],
@@ -317,12 +321,12 @@ describe('workflow board model and service', () => {
 
     assert.equal(board.version, 8);
     // Fill-only (inv 17): the customized mode/agent survive the policy-version bump; they are NOT
-    // reset to the default `auto`/`orchestrator`. Only missing default keys (agents, parallelLimit)
+    // reset to the default `auto`/`orchestrator`. Only missing default keys (agents)
     // are filled in.
     assert.equal(readyColumn.automation.mode, 'gated');
     assert.equal(readyColumn.automation.agent, 'legacy-agent');
     assert.deepEqual(readyColumn.automation.agents, ['orchestrator']);
-    assert.equal(readyColumn.automation.parallelLimit, 4);
+    assert.equal('parallelLimit' in readyColumn.automation, false);
     // inv 19: a missing default transition (the deleted backlog->ready) is still re-added.
     assert.ok(board.transitions.find(transition => transition.from === 'backlog' && transition.to === 'ready'));
     assert.equal(sg.get(`workflowBoards/${DEFAULT_WORKFLOW_BOARD_ID}`).version, 8);
@@ -399,7 +403,7 @@ describe('workflow board model and service', () => {
     assert.equal(migratedCard.schema, 'workflow-card/v2');
     assert.equal(migratedCard.lifecycle, 'idle');
     assert.deepEqual(migratedCard.dependsOn, []);
-    assert.deepEqual(sg.get('workflowSchema'), { version: 2 });
+    assert.deepEqual(sg.get('workflowSchema'), { version: 3 });
 
     // Idempotency: with the migration settled (marker set, board policy refreshed), a further
     // access must not re-commit. Capture version after a warm-up access, then assert the next
@@ -429,7 +433,7 @@ describe('workflow board model and service', () => {
       value: { ...legacyRest, schema: 'workflow-card/v1' },
     }], 'seed');
     service.getBoardProjection();
-    assert.deepEqual(sg.get('workflowSchema'), { version: 2 });
+    assert.deepEqual(sg.get('workflowSchema'), { version: 3 });
 
     // A second, freshly-constructed service (per-request seam) shares the StateGraph but starts with
     // its own per-instance flag. The DURABLE marker — not the flag — must keep it a no-op.

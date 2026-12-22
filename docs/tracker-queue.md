@@ -137,7 +137,7 @@ Alerts (finished tasks as `task_done`, failed tasks as `task_failed`, a card tha
 
 ## Waiting for capacity and for completion
 
-- A card that Agent Pool cannot start yet (host CPU or memory, the host's agent limit, a concurrency limit, a provider 429 cooldown or a full resource group) stays queued with a `capacity` waiting reason; it gets no failed run, no recovery flag, and the tracker row stays in progress. The board starts it at the next admission pass (every reconcile tick, 60 s, and after every task event) once the host admits it; a cooldown waits until its window ends.
+- A card that Agent Pool cannot start yet (host CPU or memory, the host's agent limit, a parallel limit set on the board or stage, a provider 429 cooldown or a full resource group) stays queued with a `capacity` waiting reason; it gets no failed run, no recovery flag, and the tracker row stays in progress. The board starts it at the next admission pass (every reconcile tick, 60 s, and after every task event) once the host admits it; a cooldown waits until its window ends.
 - The submitter does not need to poll: after submitting, it can end its turn and wait for `GET /api/workflow-board/card/wait?cardId=<card>&timeoutMs=<ms>`, which answers when the card settles (`settled: true`, `state: done` or `rejected`, the last run's tokens) or after the timeout (`settled: false` with the current waiting reason, to be asked again). The card id is the task's Output field. The `task_done` alert is the same event for notification plugins.
 
 ## Owner pause

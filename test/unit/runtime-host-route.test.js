@@ -167,7 +167,8 @@ describe('GET /api/runtime/host', () => {
     policy = resolveHostResourcesPolicy({ budgetPercent: 50 });
     await operations.reconcile();
     let resumed = (await getHost(routes)).body;
-    assert.equal(resumed.budget.limit, 3);
+    // Half of the 22 agents the injected 12000 MB hold.
+    assert.equal(resumed.budget.limit, 11);
     assert.equal(resumed.capacity.budget.cpu, 5);
     assert.equal(resumed.leases.length, 2);
     assert.equal(resumed.waiting.length, 0);

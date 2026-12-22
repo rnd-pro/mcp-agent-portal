@@ -36,6 +36,7 @@ import {
   normalizeWorkflowSubscription,
   isFloorGateMonotonic,
   isWorkflowLifecycleTransitionAllowed,
+  clearFormerParallelLimits,
   migrateWorkflowBoardToV2,
   migrateWorkflowCardToV2,
   normalizeWorkflowReturnEvent,
@@ -261,8 +262,9 @@ const RETURN_MARKER_PATTERN = /WORKFLOW_RETURN:\s*([a-z_]+)\s*(\{[\s\S]*\})?/i;
 const DEFAULT_WORKFLOW_POLICY_VERSION = 10;
 // Persisted board/card schema version. The iso normalizers are always-forward, so a single
 // one-time sweep (ensureWorkflowSchemaMigrated) rewrites every persisted board + card to v2 once;
+// v3 clears the former default parallel limits every board was saved with (clearFormerParallelLimits);
 // no read-time `schema === 'v1'` branch ever exists. The durable `workflowSchema` marker guards it.
-const WORKFLOW_SCHEMA_VERSION = 2;
+const WORKFLOW_SCHEMA_VERSION = 3;
 // Execution-class column actions: a card in a column with one of these actions can carry an
 // in-flight run that needs recovery (orchestrate/execute/audit/publish each spawn or require a
 // run). The passive intake/close actions (classify/scope/close) never strand a run.
@@ -1248,7 +1250,7 @@ export function createWorkflowBoardService(opts = {}) {
     return principal?.kind === 'daemon';
   }
 
-  // One-time forward migration to schema v2 (AD-8; inv 16). The durable `workflowSchema` marker is
+  // One-time forward migration to the current schema (AD-8; inv 16). The durable `workflowSchema` marker is
   // authoritative: if it already reports the current version this is a single `get` no-op on the hot
   // path. Otherwise sweep every persisted board + card through the always-forward iso migrators
   // once, commit only the entries that actually changed plus the marker in one commit, and never
@@ -1262,7 +1264,26 @@ export function createWorkflowBoardService(opts = {}) {
     let ops = [];
     let boards = getCollection(stateGraph, 'workflowBoards');
     for (let [id, board] of Object.entries(boards)) {
-      let migrated = migrateWorkflowBoardToV2(board);
+      let { board: migrated, cleared } = clearFormerParallelLimits(migrateWorkflowBoardToV2(board));
+      if (cleared.length) {
+        migrated = {
+          ...migrated,
+          version: boardVersion(migrated) + 1,
+        };
+        let event = boardEvent(migrated, daemonPrincipal(), {}, {
+          eventType: 'board_update',
+          reason: 'Cleared the former default parallel limits: '
+            + cleared.map(({ columnId, limit }) => `${columnId ?? 'board'} ${limit}`).join(', ')
+            + '. Host and provider capacity now decides. Set a limit again to keep one.',
+          sideEffects: [
+            {
+              type: 'parallel_limits_cleared',
+              cleared,
+            },
+          ],
+        });
+        ops.push({ op: 'set', path: `workflowTransitions/${event.id}`, value: event });
+      }
       if (JSON.stringify(board) !== JSON.stringify(migrated)) {
         ops.push({ op: 'set', path: `workflowBoards/${id}`, value: migrated });
       }
@@ -2009,6 +2030,20 @@ export function createWorkflowBoardService(opts = {}) {
     };
   }
 
+  // The refusal of an explicit stage or board limit, or null. Without a limit Agent Pool alone decides.
+  function explicitLimitRefusal(capacity, boardCapacity) {
+    let full = capacity.ok ? boardCapacity : capacity;
+    if (full.ok) return null;
+    return {
+      reason: 'concurrency',
+      scope: capacity.ok ? 'board' : 'stage',
+      message: `${full.reason} It starts when a run ends.`,
+      until: null,
+      retryAfterMs: null,
+      load: null,
+    };
+  }
+
   function stageOccupancyLimit(automation = {}) {
     let limit = Number(automation.occupancyLimit ?? automation.occupancy_limit);
     return Number.isFinite(limit) && limit > 0 ? Math.floor(limit) : null;
@@ -2533,14 +2568,9 @@ export function createWorkflowBoardService(opts = {}) {
         gateResult,
       };
     }
+    // A full explicit limit does not refuse the card: it waits in the admission queue.
     let capacity = stageCapacityAvailable(board, card, automation);
-    if (!capacity.ok && !args.force) {
-      return { ok: false, reason: capacity.reason, automation, capacity };
-    }
     let boardCapacity = boardCapacityAvailable(board, card);
-    if (!boardCapacity.ok && !args.force) {
-      return { ok: false, reason: boardCapacity.reason, automation, capacity, boardCapacity };
-    }
     let occupancy = columnOccupancyAvailable(board, card, automation);
     if (!occupancy.ok && !args.force) {
       return { ok: false, reason: occupancy.reason, automation, capacity, boardCapacity, occupancy };
@@ -4410,6 +4440,8 @@ export function createWorkflowBoardService(opts = {}) {
     let admitted = [];
     let rolledBack = [];
     let skipped = [];
+    let budgetSpent = false;
+    let hostRefusal = null;
 
     // Board budget breaker (Axis E): cumulative spend is a hard admission ceiling. Concurrency limits
     // bound how many runs execute at once but not their total cost, so a wide/deep decompose tree can
@@ -4437,7 +4469,10 @@ export function createWorkflowBoardService(opts = {}) {
       for (let queuedEntry of entries) {
         let entry = stateGraph.get(`workflowQueueEntries/${queuedEntry.admissionId}`);
         if (!entry) continue;
-        if (processed >= budget) break;
+        if (!hostRefusal && processed >= budget) {
+          budgetSpent = true;
+          break;
+        }
         // Re-read board mode per card (AD-16): a mode flip mid-pass must take effect immediately.
         let liveBoard = ensureBoard(board.id);
         if (['paused', 'draining', 'stopped', 'maintenance', 'recovery_only'].includes(liveBoard.mode)) {
@@ -4453,6 +4488,22 @@ export function createWorkflowBoardService(opts = {}) {
           skipped.push({ admissionId: entry.admissionId, cardId: entry.cardId, reason: 'paused' });
           continue;
         }
+        // A full explicit limit is known here: the entry waits without an attempt, so it cannot spend the
+        // budget of the stages behind it.
+        let queuedCard = opts.force ? null : stateGraph.get(`workflowCards/${entry.cardId}`);
+        let limitRefusal = queuedCard && explicitLimitRefusal(
+          stageCapacityAvailable(liveBoard, queuedCard, cardStageAutomation(liveBoard, queuedCard)),
+          boardCapacityAvailable(liveBoard, queuedCard),
+        );
+        if (limitRefusal && !activeRunForCard(entry.cardId)) {
+          recordEntryWait(entry, limitRefusal);
+          skipped.push({ admissionId: entry.admissionId, cardId: entry.cardId, reason: 'concurrency', refusal: limitRefusal });
+          continue;
+        }
+        if (hostRefusal) {
+          if (!activeRunForCard(entry.cardId)) recordEntryWait(entry, hostRefusal);
+          continue;
+        }
         processed += 1;
         if (now() - lastHeartbeat >= ADMISSION_LEASE_HEARTBEAT_MS) {
           heartbeatAdmissionLease(board.id, owner, lease.leaseEpoch);
@@ -4462,21 +4513,23 @@ export function createWorkflowBoardService(opts = {}) {
         if (outcome.admitted) admitted.push(outcome);
         else if (outcome.rolledBack) rolledBack.push(outcome);
         else skipped.push(outcome);
+        // Cards waiting for one busy project orchestrator must not spend the budget of the other cards.
+        if (outcome.refusal?.reason === 'orchestrator_busy') processed -= 1;
         // Agent Pool refused for the whole host (load, agent limit, concurrency limit): the other
-        // entries would be refused alike, so they keep their places and the next tick or task end
-        // retries. A full resource group or a provider cooldown lets the pass continue with others.
+        // entries would be refused alike, so they only show the reason and keep their places, and the
+        // next tick or task end retries. A full resource group or a provider cooldown lets the pass continue with others.
         if (isHostWideRefusal(outcome.refusal)) {
           skipped.push({
             reason: 'host_capacity',
             refusal: outcome.refusal,
           });
-          break;
+          hostRefusal = outcome.refusal;
         }
       }
     } finally {
       releaseAdmissionLease(board.id, owner, lease.leaseEpoch);
     }
-    return { ok: true, drained: true, owner, admitted, rolledBack, skipped };
+    return { ok: true, drained: true, owner, admitted, rolledBack, skipped, budgetSpent };
   }
 
   /**
@@ -4962,7 +5015,11 @@ export function createWorkflowBoardService(opts = {}) {
       };
     }
     let automation = candidate.automation;
-    let enqueued = enqueueWorkItem(board, card, { notBefore: args.notBefore ?? args.not_before });
+    let limitRefusal = args.force ? null : explicitLimitRefusal(candidate.capacity, candidate.boardCapacity);
+    let enqueued = enqueueWorkItem(board, card, {
+      notBefore: args.notBefore ?? args.not_before,
+      ...(limitRefusal ? { capacityWait: capacityWaitRecord(null, limitRefusal) } : {}),
+    });
     if (!enqueued.ok) {
       return {
         ok: false,
@@ -11094,6 +11151,37 @@ export function createWorkflowBoardService(opts = {}) {
     };
   }
 
+  // An explicit limit is full: nothing started. The admission pass keeps its entry; a direct call queues the card.
+  function waitForExplicitLimit(board, card, refusal, args) {
+    let enqueued = textOrNull(args.admission_id ?? args.admissionId)
+      ? null
+      : enqueueWorkItem(board, card, { capacityWait: capacityWaitRecord(null, refusal) });
+    return {
+      ok: false,
+      card: getCard(card.id),
+      run: null,
+      slotRejected: true,
+      waiting: true,
+      refusal,
+      queueEntry: enqueued?.ok ? enqueued.entry : null,
+      error: refusal.message,
+      sideEffects: [],
+    };
+  }
+
+  // Show on the queue entry why the pass left it queued; a repeated reason writes nothing.
+  function recordEntryWait(entry, refusal) {
+    if (entry.capacityWait?.reason === refusal.reason) return;
+    stateGraph.commit([{
+      op: 'set',
+      path: `workflowQueueEntries/${entry.admissionId}`,
+      value: {
+        ...entry,
+        capacityWait: capacityWaitRecord(entry.capacityWait, refusal),
+      },
+    }], sourceForPrincipal(daemonPrincipal()));
+  }
+
   // The queue entry's record of a capacity wait: why, since when, how many attempts, when to retry.
   function capacityWaitRecord(previous, refusal) {
     let ts = now();
@@ -11178,13 +11266,9 @@ export function createWorkflowBoardService(opts = {}) {
       throw new Error(gateResult.failures[0]?.reason ?? `Workflow card ${card.id} failed ready orchestration gates.`);
     }
     let capacity = stageCapacityAvailable(board, card, automation);
-    if (!capacity.ok && !args.force) {
-      throw transientAdmissionError(capacity.reason);
-    }
     let boardCapacity = boardCapacityAvailable(board, card);
-    if (!boardCapacity.ok && !args.force) {
-      throw transientAdmissionError(boardCapacity.reason);
-    }
+    let limitRefusal = args.force ? null : explicitLimitRefusal(capacity, boardCapacity);
+    if (limitRefusal && !activeRunForCard(card.id)) return waitForExplicitLimit(board, card, limitRefusal, args);
     let occupancy = columnOccupancyAvailable(board, card, automation);
     if (!occupancy.ok && !args.force) {
       throw transientAdmissionError(occupancy.reason);
@@ -13134,7 +13218,9 @@ export function createWorkflowBoardService(opts = {}) {
           }
           // Scheduler loop: a bounded admission pass drains the queue under the board-admission
           // lease. Separate from reconcile (which never takes that lease) per AD-9/16.
-          await drainWorkflowQueue(board.id, {});
+          let drain = await drainWorkflowQueue(board.id, {});
+          // More eligible entries than one pass takes: go on at once while the host still admits.
+          if (drain.budgetSpent && drain.admitted.length) pending = true;
         } catch (err) {
           onError(err, board.id);
         }

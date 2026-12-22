@@ -1,0 +1,328 @@
+// Parallel runs of a board follow the capacity Agent Pool admits, not a fixed run count; explicit limits,
+// dependencies and the queue still hold. The pool is a stub with a switchable host limit; no CLI is spawned.
+import { afterEach, beforeEach, describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+import { StateGraph } from '../../src/node/state-graph.js';
+import { createWorkflowBoardService } from '../../src/node/workflow-board-service.js';
+import { humanPrincipal } from '../../src/node/server/principal.js';
+import {
+  clearFormerParallelLimits,
+  createDefaultWorkflowBoard,
+  DEFAULT_WORKFLOW_BOARD_ID as BOARD,
+} from '../../src/iso/workflow-board.js';
+
+describe('dynamic board concurrency', () => {
+  let dir;
+  let sg;
+  let clock;
+  let ids;
+  let pool;
+  let service;
+
+  function refusal(reason, message) {
+    return {
+      isError: true,
+      content: [
+        {
+          type: 'text',
+          text: message,
+        },
+      ],
+      structuredContent: {
+        admission: {
+          notStarted: true,
+          reason,
+          message,
+          until: null,
+          retryAfterMs: null,
+          load: null,
+        },
+      },
+    };
+  }
+
+  function makePool() {
+    let next = {
+      limit: Infinity,
+      reason: 'host_processes',
+      refuse: null,
+      tasks: new Map(),
+      asked: 0,
+      running: () => [...next.tasks.values()].filter(task => task.status === 'running').length,
+    };
+    next.proxy = {
+      requestFromChild: async (server, _method, payload) => {
+        let text = value => ({ content: [{ type: 'text', text: JSON.stringify(value) }] });
+        if (server !== 'agent-pool') return text({ ok: true, files: [] });
+        if (payload?.name === 'list_tasks') return text({ tasks: [...next.tasks.values()] });
+        if (payload?.name !== 'delegate_task') return text('ok');
+        next.asked += 1;
+        let refused = next.refuse?.(payload.arguments);
+        if (refused) return refused;
+        if (next.running() >= next.limit) return refusal(next.reason, 'Host is at its agent limit. Task not started.');
+        let id = `${String(next.tasks.size + 1).padStart(8, '0')}-0000-4000-8000-000000000000`;
+        next.tasks.set(id, {
+          id,
+          status: 'running',
+          admissionId: payload.arguments.admission_id,
+          startedAt: clock,
+        });
+        return { content: [{ type: 'text', text: `Started task ${id}` }] };
+      },
+      chatWsServer: { taskChatMap: new Map() },
+    };
+    return next;
+  }
+
+  function makeService() {
+    return createWorkflowBoardService({
+      stateGraph: sg,
+      now: () => clock++,
+      makeId: prefix => `${prefix}-${++ids}`,
+      projectRoot: dir,
+      proxyManager: pool.proxy,
+      defaultPrincipal: humanPrincipal({ transport: { channel: 'loopback' }, label: 'local-human' }),
+    });
+  }
+
+  beforeEach(() => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'workflow-dynamic-concurrency-'));
+    sg = new StateGraph({
+      snapshotPath: path.join(dir, 'state.json'),
+      walPath: path.join(dir, 'state.wal'),
+      chatsDir: path.join(dir, 'chats'),
+    });
+    clock = 1_000;
+    ids = 0;
+    pool = makePool();
+    service = makeService();
+  });
+
+  afterEach(async () => {
+    await sg.flushChatWrites();
+    sg.flush();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  function addCard(id, overrides = {}) {
+    return service.createOrUpdateCard({
+      id,
+      title: `Card ${id}`,
+      body: 'Work item.',
+      columnId: 'in-progress',
+      projectId: 'site',
+      owner: 'orchestrator',
+      acceptanceCriteria: ['Done'],
+      actor: 'test',
+      ...overrides,
+    }).card;
+  }
+
+  function queueCards(count, overrides = {}, prefix = 'card') {
+    service.updateWorkflowBoard({ patch: { mode: 'armed' }, reason: 'test' });
+    return Array.from({ length: count }, (_, index) => {
+      let card = addCard(`${prefix}-${String(index).padStart(2, '0')}`, overrides);
+      service.enqueueWorkItem(service.ensureBoard(), service.getCard(card.id));
+      return card.id;
+    });
+  }
+
+  function lifecycles(cardIds) {
+    let counts = {};
+    for (let id of cardIds) {
+      let { lifecycle } = service.getCard(id);
+      counts[lifecycle] = (counts[lifecycle] ?? 0) + 1;
+    }
+    return counts;
+  }
+
+  let entryOf = cardId => service.listQueueEntries(BOARD).find(entry => entry.cardId === cardId) ?? null;
+
+  function limitStage(columnId, parallelLimit) {
+    service.updateWorkflowColumn({ columnId, patch: { automation: { parallelLimit } }, reason: 'test' });
+  }
+
+  function finishOne() {
+    let task = [...pool.tasks.values()].find(item => item.status === 'running');
+    task.status = 'completed';
+    task.completedAt = clock;
+    task.events = [{ text: 'Done.' }];
+    sg.commit([{ op: 'set', path: `tasks/${task.id}`, value: task }], 'test');
+  }
+
+  it('starts every eligible card while the host admits, beyond the former limits of 4, 8 and one pass', async () => {
+    let cards = queueCards(40);
+    await service.reconcileTick.tickOnce();
+    assert.deepEqual(lifecycles(cards), { running: 40 });
+    assert.equal(pool.running(), 40);
+  });
+
+  it('queues the excess with the host reason, asks once per pass while full, and resumes by itself', async () => {
+    pool.limit = 5;
+    pool.reason = 'host_cpu';
+    let cards = queueCards(14);
+    await service.reconcileTick.tickOnce();
+    assert.deepEqual(lifecycles(cards), { running: 5, queued: 9 });
+    for (let id of cards.filter(card => entryOf(card))) {
+      assert.equal(entryOf(id).capacityWait.reason, 'host_cpu');
+      assert.equal(service.getWorkflowCardDetail({ cardId: id }).card.waiting.reason, 'capacity');
+    }
+
+    let asked = pool.asked;
+    await service.reconcileTick.tickOnce();
+    assert.equal(pool.asked, asked + 1, 'a full host is asked once, not once per card');
+
+    pool.limit = 9;
+    await service.reconcileTick.tickOnce();
+    assert.deepEqual(lifecycles(cards), { running: 9, queued: 5 });
+    pool.limit = Infinity;
+    await service.reconcileTick.tickOnce();
+    assert.deepEqual(lifecycles(cards), { running: 14 });
+    assert.equal(pool.tasks.size, 14, 'each card started once');
+  });
+
+  it('asks the next card when Agent Pool ranks another waiter ahead', async () => {
+    let cards = queueCards(3);
+    let ahead = entryOf(cards[2]).admissionId;
+    pool.limit = 1;
+    pool.refuse = args => (args.admission_id === ahead || pool.running() ? null : refusal('queued', '1 waiting request is ahead.'));
+    await service.drainWorkflowQueue(BOARD, {});
+    assert.equal(service.getCard(cards[2]).lifecycle, 'running');
+    assert.equal(entryOf(cards[0]).capacityWait.reason, 'queued');
+  });
+
+  it('honours an explicit stage limit: the rest waits with a reason, asks nothing and starts as runs end', async () => {
+    let cards = queueCards(6);
+    limitStage('in-progress', 2);
+    await service.reconcileTick.tickOnce();
+    assert.deepEqual(lifecycles(cards), { running: 2, queued: 4 });
+    assert.equal(pool.asked, 2);
+    let queued = cards.filter(id => entryOf(id));
+    for (let id of queued) assert.equal(entryOf(id).capacityWait.reason, 'concurrency');
+    assert.match(entryOf(queued[0]).capacityWait.message, /2 active runs and capacity 2\. It starts when a run ends/);
+
+    finishOne();
+    await service.reconcileTick.tickOnce();
+    assert.equal(cards.filter(id => entryOf(id)).length, 3, 'the ended run let one more card start');
+
+    limitStage('in-progress', null);
+    assert.equal('parallelLimit' in service.ensureBoard().columns.find(column => column.id === 'in-progress').automation, false);
+    await service.reconcileTick.tickOnce();
+    assert.equal(cards.filter(id => entryOf(id)).length, 0, 'a removed limit no longer holds anything');
+  });
+
+  it('honours an explicit board limit, also equal to a former default, and lets it be removed', async () => {
+    let cards = queueCards(12);
+    service.updateWorkflowBoard({ patch: { automation: { globalParallelLimit: 8 } }, reason: 'test' });
+    service = makeService();
+    await service.reconcileTick.tickOnce();
+    assert.deepEqual(lifecycles(cards), { running: 8, queued: 4 });
+    service.updateWorkflowBoard({ patch: { automation: { globalParallelLimit: null } }, reason: 'test' });
+    await service.reconcileTick.tickOnce();
+    assert.deepEqual(lifecycles(cards), { running: 12 });
+  });
+
+  it('queues a direct start over an explicit limit instead of failing it', async () => {
+    let [first, second] = queueCards(1).concat(addCard('direct').id);
+    limitStage('in-progress', 1);
+    await service.drainWorkflowQueue(BOARD, {});
+    assert.equal(service.getCard(first).lifecycle, 'running');
+    let result = await service.orchestrateWorkItem({ cardId: second, mode: 'manual' });
+    assert.equal(result.waiting, true);
+    assert.equal(result.queueEntry.capacityWait.reason, 'concurrency');
+    assert.equal(service.getCard(second).lifecycle, 'queued');
+  });
+
+  it('does not lose an audit that entered its stage while an explicit limit was full', async () => {
+    service.updateWorkflowBoard({ patch: { mode: 'armed' }, reason: 'test' });
+    limitStage('quality-audit', 1);
+    let cards = ['audit-a', 'audit-b', 'audit-c'];
+    for (let id of cards) {
+      let card = addCard(id);
+      await service.requestWorkflowTransition({
+        cardId: id,
+        fromColumnId: 'in-progress',
+        toColumnId: 'quality-audit',
+        expectedVersion: card.version,
+        reason: 'Ready for audit.',
+      });
+    }
+    assert.deepEqual(lifecycles(cards), { running: 1, queued: 2 });
+    limitStage('quality-audit', null);
+    await service.drainWorkflowQueue(BOARD, {});
+    assert.deepEqual(lifecycles(cards), { running: 3 });
+  });
+
+  it('lets a card start behind more waiting cards than one pass takes', async () => {
+    let limited = queueCards(40, {}, 'limited');
+    limitStage('in-progress', 1);
+    let [audit] = queueCards(1, { columnId: 'quality-audit' }, 'audit');
+    await service.drainWorkflowQueue(BOARD, {});
+    assert.deepEqual(lifecycles(limited), { running: 1, queued: 39 });
+    assert.equal(service.getCard(audit).lifecycle, 'running');
+
+    let turns = queueCards(40, { columnId: 'ready', projectId: 'docs' }, 'turn');
+    let [work] = queueCards(1, { columnId: 'quality-audit', projectId: 'docs' }, 'work');
+    await service.drainWorkflowQueue(BOARD, {});
+    assert.deepEqual(lifecycles(turns), { running: 1, queued: 39 }, 'one orchestrator turn per project session');
+    assert.equal(service.getCard(work).lifecycle, 'running');
+  });
+
+  it('keeps a dependent card behind its upstream with ample capacity', async () => {
+    let [upstream] = queueCards(1);
+    addCard('dependent');
+    service.linkDependency({ cardId: 'dependent', dependsOn: [upstream] });
+    await service.reconcileTick.tickOnce();
+    assert.equal(service.getCard(upstream).lifecycle, 'running');
+    assert.equal(service.getCard('dependent').lifecycle, 'blocked');
+  });
+
+  it('clears the former defaults of a persisted board once, keeps other values and records it', () => {
+    let stored = createDefaultWorkflowBoard({ now: 1 });
+    stored.automation.globalParallelLimit = 8;
+    let former = {
+      ready: 4,
+      'in-progress': 3,
+      'quality-audit': 2,
+      'commit-publish': 1,
+    };
+    for (let column of stored.columns) {
+      if (former[column.id]) column.automation.parallelLimit = former[column.id];
+    }
+    let custom = {
+      ...stored,
+      id: 'custom',
+      automation: { ...stored.automation, globalParallelLimit: 5 },
+      columns: stored.columns.map(column => (column.id === 'ready'
+        ? { ...column, automation: { ...column.automation, action: 'classify' } }
+        : { ...column, automation: { ...column.automation, parallelLimit: undefined } })),
+    };
+    sg.commit([
+      { op: 'set', path: `workflowBoards/${BOARD}`, value: stored },
+      { op: 'set', path: 'workflowBoards/custom', value: custom },
+      { op: 'set', path: 'workflowSchema', value: { version: 2 } },
+    ], 'seed');
+
+    let limits = board => Object.fromEntries(board.columns
+      .filter(column => column.automation.parallelLimit)
+      .map(column => [column.id, column.automation.parallelLimit]));
+    let board = service.ensureBoard();
+    assert.equal(board.automation.globalParallelLimit, undefined);
+    assert.deepEqual(limits(board), { 'in-progress': 3, 'commit-publish': 1 });
+    let other = sg.get('workflowBoards/custom');
+    assert.equal(other.automation.globalParallelLimit, 5);
+    assert.deepEqual(limits(other), { ready: 4 }, 'the same number on another stage was never a default');
+    let events = service.listEvents({ eventTypes: ['board_update'] });
+    assert.equal(events.length, 1);
+    assert.match(events[0].reason, /board 8, ready 4, quality-audit 2/);
+
+    limitStage('ready', 4);
+    service = makeService();
+    assert.equal(limits(service.ensureBoard()).ready, 4, 'a limit set after the migration stays');
+    assert.deepEqual(clearFormerParallelLimits(createDefaultWorkflowBoard({ now: 1 })).cleared, []);
+  });
+});
