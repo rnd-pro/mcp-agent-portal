@@ -4,6 +4,7 @@ import path from 'node:path';
 import { tryFileLock } from '../ops/file-lock.js';
 import { hostAgentBudget } from '../../../packages/agent-pool-mcp/src/runner/host-admission.js';
 import { createQueueJournal } from './queue-journal.js';
+import { ownerStageOf } from './owner-stage.js';
 import { claimedRow, createClaimWriter, ownerFields } from './tracker-claim.js';
 import { canonicalTasks } from './canonical-rows.js';
 import { createRowWriter } from './tracker-row-writes.js';
@@ -261,6 +262,7 @@ export function createTrackerQueue(options) {
         claimedStatus: entry.claimedStatus ?? task.status,
         revision: entry.revision ?? 1,
         fingerprint: entry.fingerprint ?? null,
+        ...('ownerStage' in entry ? { ownerStage: entry.ownerStage } : {}),
         cardId: entry.sessionId ?? null,
         asksToRun: asksToRun(entry.claimedStatus ?? task.status),
       }));
@@ -486,6 +488,13 @@ export function createTrackerQueue(options) {
       let startPatch = claimStartPatch(fresh, shown);
       /** @type {JournalEntry} */
       let claimed = withWrittenStatus({
+        ...ownerStageOf({
+          task: fresh,
+          field: fields.stage,
+          entry,
+          started: continued,
+          foreignClaim: Boolean(task.claim && ![claim.token, entry?.token].includes(task.claim.token)),
+        }),
         ...(entry ? { handled: entry.handled, statusEvents: entry.statusEvents, answeredKey: entry.answeredKey } : {}),
         ...(sessionId ? { sessionId } : {}),
         taskId: fresh.taskId,

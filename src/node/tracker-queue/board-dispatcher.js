@@ -92,6 +92,7 @@ function orchestrateColumnId(board) {
  * @param {string} [options.owner] the tracker worker id of the queue
  * @param {TrackerAutoRun} [options.autoRun]
  * @param {string[]} [options.contextFields] row fields appended to the card description as `<name>: <value>`
+ * @param {string} [options.stageField] the column the queue shows its progress in; never read as task context
  * @param {TrackerCardFields} [options.cardFields] row fields mapped onto card fields
  * @param {string[]} [options.allowedProjectRoots] administrator-approved existing project directories
  * @param {(alert: import('./tracker-queue.js').TrackerAlert) => void} [options.onAlert]
@@ -105,6 +106,7 @@ export function createBoardDispatcher(options) {
     sourceId,
     autoRun,
     contextFields = [],
+    stageField = '',
     cardFields = {},
     owner = null,
     onAlert = () => {},
@@ -209,8 +211,19 @@ export function createBoardDispatcher(options) {
       ...(acceptanceCriteria.length ? { acceptanceCriteria } : {}),
       ...(projectId ? { projectId } : {}),
       related,
-      relatedCardIds: related.map(cardIdFor).filter(id => existingCard(id)),
+      relatedCardIds: related.map(relatedCardId).filter(Boolean),
     };
+  }
+
+  // The board card of a related task, named by its task id or its task number.
+  function relatedCardId(reference) {
+    let id = cardIdFor(reference);
+    if (existingCard(id)) return id;
+    let number = reference.replace(/^#/, '');
+    return Object.values(service.orchestration?.stateGraph?.get('workflowCards') ?? {}).find(card => {
+      let tracker = card.metadata?.tracker;
+      return tracker?.sourceId === sourceId && String(tracker.taskNumber ?? '').replace(/^#/, '') === number;
+    })?.id ?? null;
   }
 
   function approvedProjectRoot(task) {
@@ -279,9 +292,50 @@ export function createBoardDispatcher(options) {
     return updated.ok === false ? card : updated.card ?? card;
   }
 
+  // What the owner states now, else what the card already holds from the claim.
+  function withOwnerStage(task, card) {
+    return 'ownerStage' in task ? task : {
+      ...task,
+      ownerStage: card?.metadata?.tracker?.ownerStage ?? null,
+    };
+  }
+
+  function syncOwnerStage(card, task) {
+    if (task.ownerStage === (card.metadata?.tracker?.ownerStage ?? null)) return card;
+    let updated = service.updateWorkItem({
+      cardId: card.id,
+      patch: {
+        metadata: {
+          ...card.metadata,
+          tracker: {
+            ...card.metadata?.tracker,
+            ownerStage: task.ownerStage,
+          },
+        },
+      },
+    }, context);
+    if (updated.ok === false) throw new Error(`Card ${card.id} did not take the owner's stage text.`);
+    return updated.card;
+  }
+
+  function relatedLine(task) {
+    let related = rowValue(task, cardFields.related);
+    let { relatedCardIds } = rowCardFields(task);
+    return related && relatedCardIds.length ? `${related} (cards on this board: ${relatedCardIds.join(', ')})` : related;
+  }
+
   function cardDescription(task) {
-    let context = contextFields
-      .map(name => [name, String(task.fields[name] ?? '').trim()])
+    let rowContext = [
+      ['Tracker task number', rowTaskNumber(task)],
+      ['Project named in the tracker', rowValue(task, cardFields.project)],
+      ['Related tasks', relatedLine(task)],
+      ['Stage text the owner wrote before the claim', task.ownerStage],
+    ];
+    let added = contextFields.filter(name => name !== stageField && name !== cardFields.related && name !== cardFields.project);
+    let context = [
+      ...added.map(name => [name, String(task.fields[name] ?? '').trim()]),
+      ...rowContext,
+    ]
       .filter(([, value]) => value)
       .map(([name, value]) => `${name}: ${value}`);
     return [
@@ -321,7 +375,7 @@ export function createBoardDispatcher(options) {
       claimToken: task.claim?.token ?? null,
       related: {
         taskIds: rowCardFields(task).related,
-        cardIdOf: taskId => (existingCard(cardIdFor(taskId)) ? cardIdFor(taskId) : null),
+        cardIdOf: relatedCardId,
       },
     });
   }
@@ -354,7 +408,8 @@ export function createBoardDispatcher(options) {
       let cardId = existing?.id ?? cardIdFor(task.taskId);
       let { related, relatedCardIds, ...fromRow } = rowCardFields(task);
       if (existing) {
-        let current = syncTaskNumber(syncIdentity(existing, task), task);
+        task = withOwnerStage(task, existing);
+        let current = syncOwnerStage(syncTaskNumber(syncIdentity(existing, task), task), task);
         if (fromRow.resourceGroup && fromRow.resourceGroup !== current.resourceGroup) {
           let updated = service.updateWorkItem({ cardId, patch: { resourceGroup: fromRow.resourceGroup } }, context);
           if (updated.ok === false) throw new Error('The card rejected its resource group.');
@@ -392,6 +447,9 @@ export function createBoardDispatcher(options) {
             ...(taskNumber ? {
               taskNumber,
             } : {}),
+            ...(task.ownerStage ? {
+              ownerStage: task.ownerStage,
+            } : {}),
             ...(related.length ? {
               related,
               relatedCardIds,
@@ -420,7 +478,7 @@ export function createBoardDispatcher(options) {
     applyEvent(sessionId, task, event) {
       let card = existingCard(sessionId);
       if (card) syncTaskNumber(card, task);
-      return main.apply(sessionId, task, event);
+      return main.apply(sessionId, withOwnerStage(task, card), event);
     },
     delivered(delivery) {
       main.delivered(delivery);
