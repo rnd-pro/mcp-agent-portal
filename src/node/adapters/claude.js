@@ -12,6 +12,7 @@ import {
   routeViolationEvent,
 } from '../../../packages/agent-pool-mcp/src/runner/claude-stream-events.js';
 import { extractClaudeResponseText } from '../../../packages/agent-pool-mcp/src/runner/claude-usage.js';
+import { withoutRequestedPort } from '../server/network-access.js';
 
 let DEFAULT_TIMEOUT_SEC = 300;
 
@@ -103,7 +104,7 @@ export function createClaudeAdapter(config = {}) {
           let spawnOpts = {
             cwd: cwd || process.env.HOME,
             env: createClaudeDirectEnv({
-              ...process.env,
+              ...withoutRequestedPort(process.env),
               TERM: 'dumb',
               CI: '1',
               ...controls.env,

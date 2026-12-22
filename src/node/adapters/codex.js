@@ -1,5 +1,6 @@
 // @ctx adapters.ctx
 import child_process from 'node:child_process';
+import { withoutRequestedPort } from '../server/network-access.js';
 
 let DEFAULT_TIMEOUT_SEC = 300;
 
@@ -197,7 +198,7 @@ export function createCodexAdapter(config = {}) {
 
           let spawnOpts = {
             cwd: cwd || process.env.HOME,
-            env: { ...process.env, TERM: 'dumb', CI: '1' },
+            env: { ...withoutRequestedPort(process.env), TERM: 'dumb', CI: '1' },
             stdio: ['pipe', 'pipe', 'pipe'],
             detached: true,
           };

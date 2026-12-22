@@ -1,6 +1,7 @@
 // @ctx adapters.ctx
 import { spawn } from 'node:child_process';
 import { createAntigravityStreamNormalizer } from '../../../packages/agent-pool-mcp/src/runner/antigravity-stream.js';
+import { withoutRequestedPort } from '../server/network-access.js';
 
 const DEFAULT_TIMEOUT_SEC = 300;
 
@@ -78,7 +79,7 @@ export function createAntigravityAdapter(config = {}) {
           let timeoutMs = (timeout ?? DEFAULT_TIMEOUT_SEC) * 1000;
           let spawnOpts = {
             cwd: cwd || process.env.HOME,
-            env: { ...process.env, TERM: 'dumb', CI: '1' },
+            env: { ...withoutRequestedPort(process.env), TERM: 'dumb', CI: '1' },
             stdio: ['pipe', 'pipe', 'pipe'],
             detached: true,
           };

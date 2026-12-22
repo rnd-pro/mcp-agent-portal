@@ -27,7 +27,9 @@ process.stdin.on('data', (chunk) => {
     }
     let result = message.method === 'initialize'
       ? { protocolVersion: '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'fixture', version: '1' } }
-      : { content: [{ type: 'text', text: String(process.pid) }] };
+      : { content: [{ type: 'text', text: message.params?.name === 'env'
+        ? JSON.stringify([process.env.AGENT_PORTAL_PORT, process.env.PORTAL_PORT, process.env.PORTAL_MCP_URL])
+        : String(process.pid) }] };
     process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: message.id, result }) + '\\n');
     if (message.params?.name === 'exit') setTimeout(() => process.exit(0), 20);
   }
@@ -84,6 +86,22 @@ test('private settlement wakes the board once after routing without forwarding t
   await proxy.requestFromChild('settle', 'tools/call', { name: 'settle' });
   await wake.promise;
   assert.deepEqual(trace, ['event', 'done', 'wake']);
+});
+
+test('a child server gets the hub address of this backend, not its listening port', async t => {
+  let script = path.join(tmpDir, 'env-server.js');
+  fs.writeFileSync(script, FIXTURE);
+  let { MCPProxyManager } = await import('../../src/node/proxy/mcp-proxy.js');
+  let proxy = new MCPProxyManager(tmpDir);
+  t.after(() => proxy.stopAll());
+  proxy.portalMcpUrl = null;
+  proxy.servers.set('env', {
+    command: process.execPath, args: [script], agents: 0, crashes: 0,
+    env: { AGENT_PORTAL_PORT: '45001', PORTAL_PORT: '45001' },
+  });
+  proxy.spawnServer('env');
+  let answer = await proxy.requestFromChild('env', 'tools/call', { name: 'env' });
+  assert.deepEqual(JSON.parse(answer.content[0].text), [null, null, 'http://127.0.0.1:45001/mcp']);
 });
 
 test('a stopped child server starts again at the next request; one stopped on purpose stays down', async () => {

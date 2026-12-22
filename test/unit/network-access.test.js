@@ -7,6 +7,7 @@ import {
   createNetworkAccessStatus,
   normalizeNetworkAccessConfig,
   resolveRequestedPort,
+  withoutRequestedPort,
 } from '../../src/node/server/network-access.js';
 
 describe('network-access', () => {
@@ -51,6 +52,12 @@ describe('network-access', () => {
     assert.deepEqual(status.lanUrls, []);
     assert.ok(Array.isArray(status.availableLanUrls));
     assert.equal(status.networkAuthRequired, true);
+  });
+
+  it('keeps the listening port out of the environment of child processes', () => {
+    let env = { AGENT_PORTAL_PORT: '51615', PORTAL_PORT: '51615', PORTAL_MCP_URL: 'http://127.0.0.1:51615/mcp' };
+    assert.deepEqual(withoutRequestedPort(env), { PORTAL_MCP_URL: 'http://127.0.0.1:51615/mcp' });
+    assert.equal(env.AGENT_PORTAL_PORT, '51615', 'the backend keeps its own');
   });
 
   it('uses an explicit restart port when provided', () => {
