@@ -23,8 +23,10 @@ const CARD_FIELDS = {
  * @param {object[]} options.rows
  * @param {string} [options.dir] reuse a state directory (a restart)
  * @param {string[]} [options.contextFields] row fields appended to the card description
+ * @param {string[]} [options.autoStatuses] tracker statuses that run without intake approval
+ * @param {object} [options.queueOptions] tracker queue options replacing the defaults here
  */
-export function createTrackerHarness({ rows, dir, contextFields = [] }) {
+export function createTrackerHarness({ rows, dir, contextFields = [], autoStatuses = ['ready'], queueOptions = {} }) {
   let harness = createBoardHarness(dir ? {
     dir,
     load: true,
@@ -51,7 +53,7 @@ export function createTrackerHarness({ rows, dir, contextFields = [] }) {
     sourceId: source.id,
     owner: 'w1',
     autoRun: {
-      statuses: ['ready'],
+      statuses: autoStatuses,
     },
     contextFields,
     cardFields: CARD_FIELDS,
@@ -86,6 +88,7 @@ export function createTrackerHarness({ rows, dir, contextFields = [] }) {
     concurrency: 4,
     onAlert: alert => alerts.push(alert),
     now: () => queueClock.value,
+    ...queueOptions,
   });
 
   function readRows() {
