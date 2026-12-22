@@ -1,3 +1,4 @@
+import { normalizeChecklistLoop } from './workflow-checklist.js';
 import { newestCardRun, runPauseState } from './workflow-card-facts.js';
 
 export const WORKFLOW_BOARD_SCHEMA = 'workflow-board/v2';
@@ -1563,6 +1564,7 @@ export function normalizeWorkflowBoardAutomation(input = {}) {
   let rootConvergence = normalizeWorkflowRootConvergence(
     automation.rootConvergence ?? automation.root_convergence,
   );
+  let checklistLoop = normalizeChecklistLoop(automation.checklistLoop);
   let globalParallelLimit = positiveIntegerOrUndefined(
     automation.globalParallelLimit ?? automation.global_parallel_limit,
   );
@@ -1622,6 +1624,7 @@ export function normalizeWorkflowBoardAutomation(input = {}) {
     ...(leaseTtlMs ? { leaseTtlMs } : {}),
     ...(daemonFloorSignWaiver ? { daemonFloorSignWaiver } : {}),
     ...(budget ? { budget } : {}),
+    ...(checklistLoop ? { checklistLoop } : {}),
   };
 }
 
