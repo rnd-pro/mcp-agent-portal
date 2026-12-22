@@ -54,7 +54,7 @@ export function installGoogleAuthNotice(options) {
 
   function setMessage(text, busy) {
     toast.querySelector('span').textContent = text;
-    toast.querySelector('button').disabled = busy;
+    toast.querySelector('sn-button').disabled = busy;
   }
 
   async function reauthorize() {
@@ -85,9 +85,9 @@ export function installGoogleAuthNotice(options) {
       toast = showToast({
         variant: 'warning',
         duration: 0,
-        content: `<span></span> <button type="button">${escapeHtml(t(serviceAccount ? 'googleAuth.reconnect' : 'googleAuth.reauthorize'))}</button>`,
+        content: `<span></span> <sn-button size="sm">${escapeHtml(t(serviceAccount ? 'googleAuth.reconnect' : 'googleAuth.reauthorize'))}</sn-button>`,
       });
-      toast.querySelector('button').addEventListener('click', reauthorize);
+      toast.querySelector('sn-button').addEventListener('click', reauthorize);
     }
     if (state === 'authorizing') setMessage(t(serviceAccount ? 'googleAuth.reconnecting' : 'googleAuth.authorizing'), true);
     else setMessage(t(serviceAccount ? 'googleAuth.serviceAccountRequired' : 'googleAuth.required'), false);

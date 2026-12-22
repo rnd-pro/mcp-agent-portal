@@ -281,7 +281,8 @@ pg-workflow-board .wb-graph-empty {
   pointer-events: none;
 }
 
-pg-workflow-board .wb-chip {
+pg-workflow-board .wb-chip,
+pg-workflow-board pg-wb-chip {
   display: inline-flex;
   align-items: center;
   gap: 4px;
@@ -299,32 +300,37 @@ pg-workflow-board .wb-chip {
   white-space: nowrap;
 }
 
-pg-workflow-board .wb-chip .material-symbols-outlined {
+pg-workflow-board .wb-chip .material-symbols-outlined,
+pg-workflow-board pg-wb-chip .material-symbols-outlined {
   font-size: 12px;
 }
 
 /* U09/U15: the column-header effective-mode indicator carries a filled container per kind (state =
    live automation, status = gated automation) so its meaning does not rely on color alone — it
    already pairs an icon (bolt/checklist/pan_tool) and label text from effectiveColumnAutomation(). */
-pg-workflow-board .wb-chip[data-kind="state"] {
+pg-workflow-board .wb-chip[data-kind="state"],
+pg-workflow-board pg-wb-chip[data-kind="state"] {
   border-color: color-mix(in oklch, var(--sn-sys-accent) 46%, var(--sn-sys-outline));
   background: var(--sn-sys-accent-container);
   color: var(--sn-sys-on-accent-container);
 }
 
-pg-workflow-board .wb-chip[data-kind="status"] {
+pg-workflow-board .wb-chip[data-kind="status"],
+pg-workflow-board pg-wb-chip[data-kind="status"] {
   border-color: color-mix(in oklch, var(--sn-sys-success) 46%, var(--sn-sys-outline));
   background: var(--sn-sys-success-container);
   color: var(--sn-sys-on-success-container);
 }
 
-pg-workflow-board .wb-chip[data-kind="warning"] {
+pg-workflow-board .wb-chip[data-kind="warning"],
+pg-workflow-board pg-wb-chip[data-kind="warning"] {
   border-color: color-mix(in oklch, var(--sn-sys-warning) 50%, var(--sn-sys-outline));
   background: var(--sn-sys-warning-container);
   color: var(--sn-sys-on-warning-container);
 }
 
-pg-workflow-board .wb-chip[data-kind="error"] {
+pg-workflow-board .wb-chip[data-kind="error"],
+pg-workflow-board pg-wb-chip[data-kind="error"] {
   border-color: color-mix(in oklch, var(--sn-sys-danger) 50%, var(--sn-sys-outline));
   background: var(--sn-sys-danger-container);
   color: var(--sn-sys-on-danger-container);
@@ -337,6 +343,7 @@ pg-workflow-board .wb-empty {
   background: var(--sn-sys-surface-raised);
 }
 
+pg-workflow-board pg-wb-column-header,
 pg-workflow-board .wb-column-head {
   position: relative;
   display: grid;
@@ -413,20 +420,23 @@ pg-workflow-board .wb-board-history {
   line-height: 1.35;
 }
 
-pg-workflow-board .wb-board-history-row {
+pg-workflow-board .wb-board-history-row,
+pg-workflow-board pg-wb-history-row {
   display: flex;
   align-items: center;
   gap: 6px;
   min-width: 0;
 }
 
-pg-workflow-board .wb-board-history-row strong {
+pg-workflow-board .wb-board-history-row strong,
+pg-workflow-board pg-wb-history-row strong {
   min-width: max-content;
   color: var(--sn-sys-on-surface);
   font-weight: 650;
 }
 
-pg-workflow-board .wb-board-history-row span {
+pg-workflow-board .wb-board-history-row span,
+pg-workflow-board pg-wb-history-row span {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;

@@ -5,7 +5,7 @@ import { panelShowsProject } from '../../common/workspace-scope.js';
 import { portalCycle } from '../../services/portal-client.js';
 import { stateSync } from '../../state-sync.js';
 import { persistUiValue, readUiValue } from '../../common/ui-state.js';
-import { buildChatNavTree, mergeSyncedChats } from './chat-tree.js';
+import { buildChatNavTree, mergeSyncedChats, selectDefaultChat } from './chat-tree.js';
 import { deleteChatAfterConfirm } from './chat-delete.js';
 import { tPortal } from '../../common/localization.js';
 import '../../common/chat-control-locales.js';
@@ -178,7 +178,6 @@ export class ChatSidebar extends ChatSidebarShell {
     if (!panelShowsProject(this, dashState.activeProjectId)) return;
     let route = getRoute();
     let params = parseQuery(route.query || '');
-    if (route.panel !== 'agent-chat') return;
     let projectId = dashState.activeProjectId || params.project || null;
     if (params.chat) {
       this._activeGroupId = null;
@@ -190,17 +189,42 @@ export class ChatSidebar extends ChatSidebarShell {
     }
     if (dashState.activeChatId) {
       let activeChat = (dashState.chats || []).find((item) => item.id === dashState.activeChatId);
-      if (!projectId || activeChat?.projectId === projectId) return;
+      let scopeMatches = Boolean(
+        activeChat && !activeChat.archivedAt
+        && (!projectId ? !activeChat.projectId : activeChat?.projectId === projectId)
+      );
+      if (scopeMatches) return;
       dashState.activeChatId = null;
     }
     let chats = (dashState.chats || []).filter((chat) => (
       !projectId || chat.projectId === projectId
     ));
-    let chat = chats.find((item) => !item.parentChatId) || chats[0];
-    if (!chat?.id) return;
+    let chat = selectDefaultChat(chats, projectId);
+    if (!chat?.id) {
+      if (!projectId && !this._ensuringMain) this._ensureMainChat();
+      return;
+    }
     dashState.activeChatId = chat.id;
-    updateParams({ chat: chat.id });
+    if (route.panel === 'agent-chat') updateParams({ chat: chat.id });
     dashEmit('active-chat-changed', { id: chat.id, fromRouteDefault: true });
+  }
+
+  async _ensureMainChat() {
+    this._ensuringMain = true;
+    try {
+      let res = await fetch('/api/workflow-board/main', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{}',
+      });
+      if (!res.ok) return;
+      let data = await res.json();
+      if (data?.chatId) await this._fetchChats();
+    } catch {
+      // Main coordinator creation is best-effort if the board service is unavailable.
+    } finally {
+      this._ensuringMain = false;
+    }
   }
 
   _handleGroupToggle(id, expanded) {

@@ -364,19 +364,22 @@ export function createRowWriter(context) {
   }
 
   /**
-   * The task left this worker (reassigned) or was cancelled by the owner: clear the claim so the next
+   * The task left this worker (reassigned) or was cancelled/completed by the owner: clear the claim so the next
    * owner can take the row, leave the owner's status, and keep the entry so its result is fenced.
    * @param {object} entry
    * @param {object} task
-   * @param {'released'|'cancelled'} state
+   * @param {'released'|'cancelled'|'done'} state
    * @param {string} message
    * @returns {Promise<object>}
    */
   async function release(entry, task, state, message, needsGroup = false) {
     let waitingForGroup = needsGroup ? patches.waiting[fields.status] || 'Waiting for user' : null;
     let shown = {
-      progress: entry.shown?.progress,
-      stage: waitingForGroup ? message : state === 'cancelled' ? 'Cancelled' : 'Released',
+      progress: state === 'done' ? 100 : entry.shown?.progress,
+      stage: waitingForGroup ? message
+        : state === 'cancelled' ? 'Cancelled'
+          : state === 'done' ? 'Done'
+            : 'Released',
     };
     if (task.claim?.token === entry.token) {
       await writeRow(task, {

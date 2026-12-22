@@ -92,6 +92,38 @@ pg-group-manager {
   display: inline-flex;
   align-items: center;
   gap: var(--sn-step-3);
+
+  &[hidden],
+  > [hidden] {
+    display: none;
+  }
+}
+
+pg-group-manager .gm-group-tabs sn-segmented-control > pg-gm-group-tab {
+  transition: none;
+
+  > button {
+    background: transparent;
+    border: 0;
+    padding: 0;
+    color: inherit;
+    font: inherit;
+    cursor: inherit;
+  }
+}
+
+pg-gm-column-head {
+  display: block;
+}
+
+pg-gm-column-body {
+  display: contents;
+}
+
+.gm-agent-items,
+.gm-profile-items,
+.gm-tolerance-items {
+  display: contents;
 }
 
 .gm-board {
@@ -175,6 +207,10 @@ pg-group-manager {
 
 .gm-column-delete {
   margin-left: auto;
+
+  &[hidden] {
+    display: none;
+  }
 }
 
 .gm-column-delete[data-delete-armed="true"] {
@@ -198,6 +234,10 @@ pg-group-manager {
   min-height: 34px;
   border-radius: 7px;
   transition: background-color 0.12s, outline-color 0.12s;
+
+  &[hidden] {
+    display: none;
+  }
 }
 
 .gm-agent-list-pool {
@@ -287,6 +327,10 @@ pg-group-manager {
   border-radius: 999px;
   background: color-mix(in srgb, var(--sn-sys-accent) 18%, transparent);
   color: var(--sn-sys-accent) !important;
+
+  &[hidden] {
+    display: none;
+  }
 }
 
 .gm-agent-edit {
@@ -301,6 +345,10 @@ pg-group-manager {
   color: var(--sn-sys-on-surface-dim);
   font-size: 11px;
   text-align: center;
+
+  &[hidden] {
+    display: none;
+  }
 }
 
 .gm-tolerances {
@@ -432,6 +480,14 @@ pg-group-manager {
   color: var(--sn-sys-on-surface-dim);
   font-size: 10px;
   line-height: 14px;
+
+  &[hidden] {
+    display: none;
+  }
+}
+
+.gm-profile-remove[hidden] {
+  display: none;
 }
 
 .gm-add-profile {

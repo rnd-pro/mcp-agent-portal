@@ -410,6 +410,16 @@ export function createMainIntake({
         note: `Cancelled by ${owner ?? 'MAIN'}; the card is retired.`,
       };
     },
+    async completion(card) {
+      await service.retireWorkItem({
+        cardId: card.id,
+        reason: 'Marked done in the tracker.',
+        resolution: 'completed',
+      }, context);
+      return {
+        note: `Completed in the tracker; closed by ${owner ?? 'MAIN'}.`,
+      };
+    },
     async reassignment(card, task, event) {
       await service.controlWorkItem({ cardId: card.id, action: 'pause', reason: REASSIGNED_PAUSE_REASON }, context);
       return {

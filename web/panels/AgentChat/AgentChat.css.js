@@ -40,6 +40,9 @@ pg-agent-chat {
   flex: 0 0 auto;
   max-width: 24ch;
 }
+.task-stage-list {
+  display: contents;
+}
 .task-stage-history details {
   white-space: nowrap;
 }
@@ -324,8 +327,8 @@ pg-agent-chat {
   color: var(--sn-accent);
 }
 
-.goal-status-action.danger:hover {
-  color: var(--sn-danger, var(--sn-accent));
+pg-agent-chat .goal-status-actions sn-button.goal-status-action.danger:hover:not([disabled]):not([loading]) {
+  color: var(--sn-sys-danger, var(--sn-sys-accent));
 }
 
 .goal-status-action .material-symbols-outlined {

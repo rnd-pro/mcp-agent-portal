@@ -106,6 +106,30 @@ function archiveGroup(id, name, icon, chats, activeChatId, expandedGroupIds, pro
   };
 }
 
+/**
+ * Choose the default chat when no explicit `?chat=` query is selected:
+ * - Home (`!projectId`): live MAIN coordinator chat (`isMain`), then first live global root chat, then any live root chat.
+ * - Project (`projectId`): project's live root orchestrator chat, then first live root chat of that project.
+ * @param {Array<Record<string, any>>} chats
+ * @param {string|null} [projectId]
+ * @returns {Record<string, any>|null}
+ */
+export function selectDefaultChat(chats = [], projectId = null) {
+  let live = (chats || []).filter((chat) => chat?.id && !chat.archivedAt);
+  if (!projectId) {
+    let main = live.find((chat) => chat.isMain);
+    if (main) return main;
+    return live.find((chat) => !chat.parentChatId && !chat.projectId)
+      || live.find((chat) => !chat.parentChatId)
+      || live[0]
+      || null;
+  }
+  let scoped = live.filter((chat) => chat.projectId === projectId);
+  let orchestrator = scoped.find((chat) => !chat.parentChatId && chat.agent === 'orchestrator');
+  if (orchestrator) return orchestrator;
+  return scoped.find((chat) => !chat.parentChatId) || scoped[0] || null;
+}
+
 export function buildChatNavTree({
   chats = [],
   projectId = null,

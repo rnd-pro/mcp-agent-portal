@@ -2,7 +2,7 @@ import { strict as assert } from 'node:assert';
 import fs from 'node:fs';
 import path from 'node:path';
 import { describe, it } from 'node:test';
-import { buildChatNavTree, mergeSyncedChats } from '../../web/components/ChatSidebar/chat-tree.js';
+import { buildChatNavTree, mergeSyncedChats, selectDefaultChat } from '../../web/components/ChatSidebar/chat-tree.js';
 
 const ROOT = path.resolve(new URL('../..', import.meta.url).pathname);
 
@@ -271,5 +271,21 @@ describe('dashboard chat route', () => {
       /_renderNavItems\(\) \{[\s\S]*this\._ensureRouteActiveChat\(\);/,
       'Rendering the chat sidebar must recover route selection after project tab transitions'
     );
+  });
+
+  it('defaults Home chat selection to MAIN and project chat selection to the project orchestrator', () => {
+    let chats = [
+      { id: 'recent-chat', name: 'Random', projectId: null, agent: 'orchestrator' },
+      { id: 'proj-chat', name: 'Feature chat', projectId: 'p1', agent: 'backend-engineer' },
+      { id: 'proj-orch', name: 'Project orchestrator: App', projectId: 'p1', agent: 'orchestrator' },
+      { id: 'proj-sub', name: 'Subagent', projectId: 'p1', parentChatId: 'proj-orch', agent: 'orchestrator' },
+      { id: 'main-archived', name: 'Old MAIN', projectId: null, isMain: true, archivedAt: 100 },
+      { id: 'main-live', name: 'MAIN: all projects', projectId: null, isMain: true, agent: 'orchestrator' },
+    ];
+
+    assert.equal(selectDefaultChat(chats, null)?.id, 'main-live');
+    assert.equal(selectDefaultChat(chats, 'p1')?.id, 'proj-orch');
+    assert.equal(selectDefaultChat(chats.filter(c => c.id !== 'proj-orch'), 'p1')?.id, 'proj-chat');
+    assert.equal(selectDefaultChat(chats, 'p-missing'), null);
   });
 });

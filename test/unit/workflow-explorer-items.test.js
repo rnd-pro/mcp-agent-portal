@@ -70,8 +70,8 @@ describe('workflow explorer rows', () => {
       name: 'Prepare release notes',
     });
     let header = step.querySelector('.step-header');
-    assert.equal(header.localName, 'button');
-    assert.equal(header.getAttribute('type'), 'button');
+    assert.equal(header.localName, 'sn-button');
+    assert.equal(header.getAttribute('process-inner-html'), 'false');
     assert.equal(header.getAttribute('aria-expanded'), 'false');
     step.$.isExpanded = true;
     await tick();

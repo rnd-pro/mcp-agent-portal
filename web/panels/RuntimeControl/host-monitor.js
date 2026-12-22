@@ -1,3 +1,5 @@
+import { Symbiote, html } from '@symbiotejs/symbiote';
+import 'symbiote-ui/ui/display';
 import { tPortal } from '../../common/localization.js';
 import '../MonitoringDashboard/monitoring-locales.js';
 
@@ -10,22 +12,24 @@ export function orchestrationLink(kind, id) {
   return '#live-orchestration?' + new URLSearchParams({ [kind]: id });
 }
 
-function element(tag, text = '') {
-  let node = document.createElement(tag);
-  node.textContent = text;
-  return node;
-}
-
-function linkCell(kind, id) {
-  let cell = element('td');
-  if (id) {
-    let link = element('a', id);
-    link.href = orchestrationLink(kind, id);
-    cell.append(link);
-  } else {
-    cell.textContent = '—';
-  }
-  return cell;
+function rowViewModel(row) {
+  let taskId = row.taskId || '';
+  let agentId = row.agentId || '';
+  return {
+    name: row.name || '—',
+    status: row.status || '—',
+    taskId,
+    taskHref: taskId ? orchestrationLink('task', taskId) : '',
+    hideTaskLink: !taskId,
+    hideTaskDash: Boolean(taskId),
+    agentId,
+    agentHref: agentId ? orchestrationLink('agent', agentId) : '',
+    hideAgentLink: !agentId,
+    hideAgentDash: Boolean(agentId),
+    pid: row.pid ?? '—',
+    descendants: row.descendants ?? '—',
+    project: row.project || '—',
+  };
 }
 
 function treeRows(host, instances) {
@@ -63,62 +67,286 @@ function treeRows(host, instances) {
   return [...operations, ...services];
 }
 
-function tableRow(row) {
-  let tr = element('tr');
-  tr.append(
-    element('td', row.name || '—'),
-    element('td', row.status || '—'),
-    linkCell('task', row.taskId),
-    linkCell('agent', row.agentId),
-    element('td', row.pid ?? '—'),
-    element('td', row.descendants ?? '—'),
-    element('td', row.project || '—'),
-  );
-  return tr;
+export class ProcessChild extends Symbiote {
+  init$ = {
+    name: '—',
+    status: '—',
+    taskId: '',
+    taskHref: '',
+    hideTaskLink: true,
+    hideTaskDash: false,
+    agentId: '',
+    agentHref: '',
+    hideAgentLink: true,
+    hideAgentDash: false,
+    pid: '—',
+    descendants: '—',
+    project: '—',
+  };
+
+  renderCallback() {
+    this.setAttribute('role', 'row');
+  }
 }
 
-// Native table cells keep real, keyboard-accessible links. Only declared ownership is nested.
+ProcessChild.template = html`
+<div class="rtc-tree-cell" role="cell" ${{ textContent: 'name' }}></div>
+<div class="rtc-tree-cell" role="cell" ${{ textContent: 'status' }}></div>
+<div class="rtc-tree-cell" role="cell">
+  <a ${{ textContent: 'taskId', '@href': 'taskHref', '@hidden': 'hideTaskLink' }}></a>
+  <span ${{ '@hidden': 'hideTaskDash' }}>—</span>
+</div>
+<div class="rtc-tree-cell" role="cell">
+  <a ${{ textContent: 'agentId', '@href': 'agentHref', '@hidden': 'hideAgentLink' }}></a>
+  <span ${{ '@hidden': 'hideAgentDash' }}>—</span>
+</div>
+<div class="rtc-tree-cell" role="cell" ${{ textContent: 'pid' }}></div>
+<div class="rtc-tree-cell" role="cell" ${{ textContent: 'descendants' }}></div>
+<div class="rtc-tree-cell" role="cell" ${{ textContent: 'project' }}></div>
+`;
+
+ProcessChild.reg('rc-process-child');
+
+export class ProcessGroup extends Symbiote {
+  init$ = {
+    rowId: '',
+    name: '—',
+    status: '—',
+    taskId: '',
+    taskHref: '',
+    hideTaskLink: true,
+    hideTaskDash: false,
+    agentId: '',
+    agentHref: '',
+    hideAgentLink: true,
+    hideAgentDash: false,
+    pid: '—',
+    descendants: '—',
+    project: '—',
+    hideToggle: true,
+    hidePlainName: false,
+    isOpen: false,
+    children: [],
+    onToggle: (event) => {
+      let open = Boolean(event.currentTarget.open);
+      if (this.$.isOpen !== open) this.$.isOpen = open;
+    },
+  };
+
+  renderCallback() {
+    this.setAttribute('role', 'rowgroup');
+    let syncOpen = () => {
+      if (this.ref.details) this.ref.details.open = Boolean(this.$.isOpen);
+    };
+    this.sub('isOpen', syncOpen);
+    this.sub('rowId', syncOpen);
+  }
+}
+
+ProcessGroup.template = html`
+<div class="rtc-tree-row" role="row" ${{ '@data-id': 'rowId' }}>
+  <div class="rtc-tree-cell" role="cell">
+    <details ref="details" ${{ '@data-id': 'rowId', '@hidden': 'hideToggle', ontoggle: 'onToggle' }}>
+      <summary ${{ textContent: 'name' }}></summary>
+    </details>
+    <span ${{ textContent: 'name', '@hidden': 'hidePlainName' }}></span>
+  </div>
+  <div class="rtc-tree-cell" role="cell" ${{ textContent: 'status' }}></div>
+  <div class="rtc-tree-cell" role="cell">
+    <a ${{ textContent: 'taskId', '@href': 'taskHref', '@hidden': 'hideTaskLink' }}></a>
+    <span ${{ '@hidden': 'hideTaskDash' }}>—</span>
+  </div>
+  <div class="rtc-tree-cell" role="cell">
+    <a ${{ textContent: 'agentId', '@href': 'agentHref', '@hidden': 'hideAgentLink' }}></a>
+    <span ${{ '@hidden': 'hideAgentDash' }}>—</span>
+  </div>
+  <div class="rtc-tree-cell" role="cell" ${{ textContent: 'pid' }}></div>
+  <div class="rtc-tree-cell" role="cell" ${{ textContent: 'descendants' }}></div>
+  <div class="rtc-tree-cell" role="cell" ${{ textContent: 'project' }}></div>
+</div>
+<div class="rtc-tree-children" ${{ itemize: 'children', 'item-tag': 'rc-process-child' }}></div>
+`;
+
+ProcessGroup.reg('rc-process-group');
+
+export class ProcessTree extends Symbiote {
+  init$ = {
+    rows: [],
+    hideTable: true,
+    hideEmpty: false,
+    emptyText: tPortal('monitor.empty'),
+  };
+
+  _treeSignature = '';
+  _pendingTree = null;
+
+  _onFocusIn = (event) => {
+    let link = /** @type {HTMLElement} */ (event.target);
+    if (link.localName !== 'a') return;
+    let row = link.closest('[role="row"]');
+    let status = row?.querySelector('.rtc-tree-cell:nth-child(2)');
+    if (!status || !link.parentElement) return;
+    let scroller = this.closest('.rtc-processes') || this;
+    let covered = status.getBoundingClientRect().right - link.parentElement.getBoundingClientRect().left;
+    if (covered > 0) scroller.scrollLeft -= Math.ceil(covered);
+  };
+
+  renderCallback() {
+    this.addEventListener('focusin', this._onFocusIn);
+    if (this._pendingTree) {
+      let { host, instances } = this._pendingTree;
+      this._pendingTree = null;
+      this.updateTree(host, instances);
+    }
+  }
+
+  destroyCallback() {
+    this.removeEventListener('focusin', this._onFocusIn);
+  }
+
+  /**
+   * @param {Record<string, any>} host
+   * @param {Record<string, any>[]} instances
+   */
+  updateTree(host, instances) {
+    if (!this.isConnected) {
+      this._pendingTree = { host, instances };
+      return;
+    }
+    let rows = treeRows(host, instances);
+    let signature = JSON.stringify(rows);
+    if (this._treeSignature === signature) return;
+    this._treeSignature = signature;
+    let opened = new Set(Array.from(/** @type {NodeListOf<HTMLDetailsElement>} */ (this.querySelectorAll('details[open]')), item => item.dataset.id));
+    this.$.hideTable = !rows.length;
+    this.$.hideEmpty = Boolean(rows.length);
+    this.$.rows = rows.map(row => {
+      let hasChildren = row.children.length > 0;
+      return {
+        ...rowViewModel(row),
+        rowId: row.id,
+        hideToggle: !hasChildren,
+        hidePlainName: hasChildren,
+        isOpen: hasChildren && opened.has(row.id),
+        children: row.children.map(rowViewModel),
+      };
+    });
+  }
+}
+
+ProcessTree.template = html`
+<sn-empty-state class="rtc-host-empty" ${{ textContent: 'emptyText', '@hidden': 'hideEmpty' }}></sn-empty-state>
+<div class="rtc-tree" role="table" ${{ '@hidden': 'hideTable' }}>
+  <div class="rtc-tree-head" role="rowgroup">
+    <div class="rtc-tree-row" role="row">
+      <div class="rtc-tree-th" role="columnheader">${tPortal('monitor.operation')}</div>
+      <div class="rtc-tree-th" role="columnheader">${tPortal('text.status')}</div>
+      <div class="rtc-tree-th" role="columnheader">${tPortal('monitor.task')}</div>
+      <div class="rtc-tree-th" role="columnheader">${tPortal('inspector.agent')}</div>
+      <div class="rtc-tree-th" role="columnheader">PID</div>
+      <div class="rtc-tree-th" role="columnheader">${tPortal('monitor.children')}</div>
+      <div class="rtc-tree-th" role="columnheader">${tPortal('text.project')}</div>
+    </div>
+  </div>
+  <div class="rtc-tree-body" ${{ itemize: 'rows', 'item-tag': 'rc-process-group' }}></div>
+</div>
+`;
+
+ProcessTree.reg('rc-process-tree');
+
+export class HostTrends extends Symbiote {
+  init$ = {
+    summaryText: tPortal('text.statusUnavailable'),
+    hideChart: true,
+  };
+
+  _pendingHistory = null;
+  _pendingSpec = null;
+
+  renderCallback() {
+    if (this._pendingHistory) {
+      let history = this._pendingHistory;
+      this._pendingHistory = null;
+      this.updateHistory(history);
+      return;
+    }
+    if (this._pendingSpec && this.ref.chart?.setSpec) {
+      this.ref.chart.setSpec(this._pendingSpec);
+      this._pendingSpec = null;
+    }
+  }
+
+  /**
+   * @param {Record<string, any>[]} history
+   */
+  updateHistory(history) {
+    if (!this.isConnected) {
+      this._pendingHistory = history;
+      return;
+    }
+    let latest = history.at(-1);
+    if (!latest) {
+      this.$.summaryText = tPortal('text.statusUnavailable');
+      this.$.hideChart = true;
+      this._pendingSpec = null;
+      return;
+    }
+    let names = { cpu: tPortal('host.cpuLoad'), ram: 'RAM', gpu: 'GPU' };
+    let labels = [];
+    let series = [];
+    for (let [key, name] of Object.entries(names)) {
+      let value = latest[key];
+      labels.push(name + ' ' + (value === null ? '—' : value + '%'));
+      let data = history.map(point => point[key]);
+      // sn-chart coerces missing readings to zero, so omit incomplete series.
+      if (data.every(Number.isFinite)) series.push({ name, data });
+    }
+    this.$.summaryText = labels.join(' · ');
+    this.$.hideChart = !series.length;
+    if (series.length) {
+      let times = history.map((point, index) => {
+        if (index !== 0 && index !== history.length - 1) return '';
+        return new Date(point.time).toLocaleTimeString([], { hour12: false });
+      });
+      let spec = {
+        title: tPortal('text.updatedAt', { time: new Date(latest.time).toLocaleTimeString() }),
+        type: 'line',
+        xAxis: { type: 'category', data: times },
+        yAxis: { min: 0, label: '%' },
+        series,
+      };
+      if (this.ref?.chart?.setSpec) {
+        this.ref.chart.setSpec(spec);
+        this._pendingSpec = null;
+      } else {
+        this._pendingSpec = spec;
+      }
+    }
+  }
+}
+
+HostTrends.template = html`
+<div ${{ textContent: 'summaryText' }}></div>
+<sn-chart ref="chart" ${{ '@hidden': 'hideChart' }}></sn-chart>
+`;
+
+HostTrends.reg('rc-host-trends');
+
 /**
- * @param {HTMLElement & {treeSignature?: string}} target
+ * @param {HTMLElement} target
  * @param {Record<string, any>} host
  * @param {Record<string, any>[]} instances
  * @returns {void}
  */
 export function renderProcessTree(target, host, instances) {
-  let rows = treeRows(host, instances);
-  let signature = JSON.stringify(rows);
-  if (target.treeSignature === signature) return;
-  target.treeSignature = signature;
-  let opened = new Set(Array.from(/** @type {NodeListOf<HTMLDetailsElement>} */ (target.querySelectorAll('details[open]')), item => item.dataset.id));
-  let table = element('table');
-  table.className = 'rtc-tree';
-  table.addEventListener('focusin', event => {
-    let link = event.target;
-    if (link.localName !== 'a') return;
-    let status = link.closest('tr').cells[1];
-    let covered = status.getBoundingClientRect().right - link.parentElement.getBoundingClientRect().left;
-    if (covered > 0) target.scrollLeft -= Math.ceil(covered);
-  });
-  let head = table.createTHead().insertRow();
-  for (let key of ['monitor.operation', 'text.status', 'monitor.task', 'inspector.agent', 'PID', 'monitor.children', 'text.project']) {
-    let th = element('th', key === 'PID' ? key : tPortal(key));
-    th.scope = 'col';
-    head.append(th);
+  let view = target instanceof ProcessTree
+    ? target
+    : /** @type {ProcessTree | null} */ (target.querySelector('rc-process-tree'));
+  if (!view) {
+    view = new ProcessTree();
+    target.append(view);
   }
-  for (let row of rows) {
-    let body = table.createTBody();
-    let parent = tableRow(row);
-    parent.dataset.id = row.id;
-    body.append(parent);
-    if (!row.children.length) continue;
-    let toggle = element('details');
-    toggle.dataset.id = row.id;
-    toggle.open = opened.has(row.id);
-    toggle.append(element('summary', row.name));
-    parent.cells[0].replaceChildren(toggle);
-    for (let child of row.children) body.append(tableRow(child));
-  }
-  target.replaceChildren(rows.length ? table : element('span', tPortal('monitor.empty')));
+  view.updateTree(host, instances);
 }
 
 /**
@@ -127,10 +355,12 @@ export function renderProcessTree(target, host, instances) {
  * @returns {boolean}
  */
 export function focusLease(target, leaseId) {
-  let row = Array.from(/** @type {NodeListOf<HTMLTableRowElement>} */ (target.querySelectorAll('tr[data-id]'))).find(item => item.dataset.id === leaseId);
+  let row = Array.from(/** @type {NodeListOf<HTMLElement>} */ (target.querySelectorAll('[data-id]'))).find(item => item.dataset.id === leaseId && item.getAttribute('role') === 'row');
   if (!row) return false;
   let details = row.querySelector('details');
   if (details) details.open = true;
+  let group = /** @type {(HTMLElement & {$?: Record<string, any>}) | null} */ (row.closest('rc-process-group'));
+  if (group?.$) group.$.isOpen = true;
   row.tabIndex = -1;
   row.focus({ preventScroll: true });
   row.scrollIntoView({ block: 'center', inline: 'nearest' });
@@ -143,37 +373,12 @@ export function focusLease(target, leaseId) {
  * @returns {void}
  */
 export function renderTrends(target, history) {
-  let latest = history.at(-1);
-  if (!latest) {
-    target.textContent = tPortal('text.statusUnavailable');
-    return;
+  let view = target instanceof HostTrends
+    ? target
+    : /** @type {HostTrends | null} */ (target.querySelector('rc-host-trends'));
+  if (!view) {
+    view = new HostTrends();
+    target.append(view);
   }
-  let names = { cpu: tPortal('host.cpuLoad'), ram: 'RAM', gpu: 'GPU' };
-  let labels = [];
-  let series = [];
-  for (let [key, name] of Object.entries(names)) {
-    let value = latest[key];
-    labels.push(name + ' ' + (value === null ? '—' : value + '%'));
-    let data = history.map(point => point[key]);
-    // sn-chart coerces missing readings to zero, so omit incomplete series.
-    if (data.every(Number.isFinite)) series.push({ name, data });
-  }
-  let chart = target.querySelector('sn-chart') || element('sn-chart');
-  let summary = target.querySelector('div') || element('div');
-  if (!summary.parentNode) target.replaceChildren(summary, chart);
-  summary.textContent = labels.join(' · ');
-  chart.hidden = !series.length;
-  if (series.length) {
-    let times = history.map((point, index) => {
-      if (index !== 0 && index !== history.length - 1) return '';
-      return new Date(point.time).toLocaleTimeString([], { hour12: false });
-    });
-    chart.setSpec({
-      title: tPortal('text.updatedAt', { time: new Date(latest.time).toLocaleTimeString() }),
-      type: 'line',
-      xAxis: { type: 'category', data: times },
-      yAxis: { min: 0, label: '%' },
-      series,
-    });
-  }
+  view.updateHistory(history);
 }

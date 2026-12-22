@@ -112,6 +112,40 @@ describe('agent chat input state', () => {
     assert.equal(state.placeholder, 'Select a model to start...');
   });
 
+  it('resolves role-specific model and reasoning effort from the active resource group', () => {
+    let adapterMeta = {
+      _resourceGroupDefaults: {
+        groups: [{
+          name: 'antigravity-only',
+          provider: 'antigravity',
+          model: 'gemini-4-neon-low',
+          roles: {
+            main: { provider: 'antigravity', model: 'gemini-4-neon-high', reasoningEffort: null },
+            orchestrate: { provider: 'antigravity', model: 'gemini-4-neon-high', reasoningEffort: 'high' },
+            subagent: { provider: 'antigravity', model: 'gemini-4-neon-low', reasoningEffort: null },
+          },
+        }],
+      },
+    };
+
+    let mainState = getAgentChatInputState({
+      adapter: 'pool',
+      chatParams: { resource_group: 'antigravity-only' },
+      resourceGroupRole: 'main',
+      adapterMeta,
+    });
+    assert.equal(mainState.disabled, false);
+    assert.match(mainState.placeholder, /antigravity \/ gemini-4-neon-high/);
+
+    let orchState = getAgentChatInputState({
+      adapter: 'pool',
+      chatParams: { resource_group: 'antigravity-only' },
+      resourceGroupRole: 'orchestrate',
+      adapterMeta,
+    });
+    assert.match(orchState.placeholder, /antigravity \/ gemini-4-neon-high \(high\)/);
+  });
+
   it('derives sub-agent state from parentChatId without leaking it into adapter params', () => {
     let source = fs.readFileSync(path.join(ROOT, 'web/panels/AgentChat/AgentChat.js'), 'utf8');
 
@@ -214,7 +248,7 @@ describe('agent chat input state', () => {
     assert.match(agentChat, /leadingControls: this\._buildComposerLeadingControls\(\)/);
     assert.match(agentChat, /_handleWorkspaceLeadingIntent\(/);
     assert.match(agentChat, /detail\.anchorRect \|\| null/);
-    assert.match(agentChat, /_positionComposerActionMenu\(anchorRect = null\)/);
+    assert.match(agentChat, /_positionComposerActionMenu\(\) \{[^}]*this\._syncOverlayStackLayout\(\);/);
     assert.match(agentChat, /layoutOverlayStack/);
     assert.match(agentChat, /_syncOverlayStackLayout\(\)/);
     assert.match(agentChat, /element: menu/);

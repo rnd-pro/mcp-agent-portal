@@ -2,7 +2,7 @@ import { Symbiote } from '@symbiotejs/symbiote';
 import { portalRoleLabel, tPortal } from '../../common/localization.js';
 import { isAbortError } from '../../common/http.js';
 import { createLatest, loadInto } from '../../common/request-scope.js';
-import { POLICY_EDIT_EVENT, fillSelect } from './PolicyRows.js';
+import { POLICY_EDIT_EVENT, fillSelect, setSelectOptions } from './PolicyRows.js';
 import { applyConsultationEdit, consultationPreviewText } from './consultation-draft.js';
 import './ConsultationPolicy.js';
 import './HostProfiles.js';
@@ -167,20 +167,15 @@ export class ResourcePolicy extends Symbiote {
       ...projects.map(project => project.id),
       ...Object.keys(this._draft.modelRouting?.projects ?? {}),
     ]);
-    let select = this.ref.layer;
-    select.replaceChildren();
-    let global = document.createElement('option');
-    global.value = 'global';
-    global.textContent = tPortal('policyView.global');
-    select.append(global);
-    for (let id of [...projectIds].sort()) {
-      let option = document.createElement('option');
-      option.value = layerOf(id);
-      option.textContent = tPortal('policyView.project', { name: projects.find(project => project.id === id)?.name ?? id });
-      select.append(option);
-    }
-    if (![...select.options].some(option => option.value === this._layer)) this._layer = 'global';
-    select.value = this._layer;
+    let options = [
+      { value: 'global', label: tPortal('policyView.global') },
+      ...[...projectIds].sort().map(id => ({
+        value: layerOf(id),
+        label: tPortal('policyView.project', { name: projects.find(project => project.id === id)?.name ?? id }),
+      })),
+    ];
+    if (!options.some(option => option.value === this._layer)) this._layer = 'global';
+    setSelectOptions(this.ref.layer, options, this._layer);
   }
 
   onLayerChange() {

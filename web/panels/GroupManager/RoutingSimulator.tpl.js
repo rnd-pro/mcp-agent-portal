@@ -53,7 +53,9 @@ export default html`
           ${FIELDS.map(field).join('')}
         </sn-description-list>
         <sn-section-header heading="${tPortal('simulator.why')}"></sn-section-header>
-        <ul class="rs-why" ${{ ref: 'why' }}></ul>
+        <ul class="rs-why" ${{ itemize: 'explanations' }}>
+          <template><li>{{text}}</li></template>
+        </ul>
       </div>
     </sn-async-state>
   </div>

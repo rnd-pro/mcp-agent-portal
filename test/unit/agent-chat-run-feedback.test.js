@@ -5,10 +5,11 @@ import { afterEach, beforeEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { parseHTML } from 'linkedom';
 
-let { window, document, HTMLElement, customElements, Node, Event: DomEvent } = parseHTML('<!doctype html><html><body></body></html>');
+let { window, document, Element, HTMLElement, customElements, Node, Event: DomEvent } = parseHTML('<!doctype html><html><body></body></html>');
 Object.assign(globalThis, {
   window,
   document,
+  Element,
   HTMLElement,
   customElements,
   Node,
@@ -95,7 +96,7 @@ window.SpeechRecognition = class {
   stop() {}
 };
 
-const { AgentChat } = await import('../../web/panels/AgentChat/AgentChat.js');
+await import('../../web/panels/AgentChat/AgentChat.js');
 const { ChatWsClient } = await import('../../web/services/chat-ws-client.js');
 const { createDelegationPoller } = await import('../../web/panels/AgentChat/delegation-poller.js');
 const { tPortal } = await import('../../web/common/localization.js');

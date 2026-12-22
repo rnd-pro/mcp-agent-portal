@@ -1,3 +1,5 @@
+import { discoverAntigravityModels, getCachedAntigravityModels, getAntigravityDiscoveryStatus } from './antigravity-discovery.js';
+export { discoverAntigravityModels, getCachedAntigravityModels, getAntigravityDiscoveryStatus, clearAntigravityDiscoveryCache } from './antigravity-discovery.js';
 import { discoverCodexModels, getCachedCodexModels, getCodexDiscoveryStatus } from './codex-discovery.js';
 export { discoverCodexModels, getCachedCodexModels, getCodexDiscoveryStatus } from './codex-discovery.js';
 import { discoverKimiModels, getCachedKimiModels, getKimiDiscoveryStatus } from './kimi-discovery.js';
@@ -17,9 +19,19 @@ import { CLAUDE_CODE_MODEL_NAMES, claudeModelCatalog, claudeServedModelIds } fro
 
 export { registerAdapter, resolveAdapter, unregisterAdapter } from './registry.js';
 
+const ANTIGRAVITY_DEFAULT_CATALOG = Object.freeze([
+  { id: 'gemini-4-neon-low', name: 'Gemini Neon (Low)' },
+  { id: 'gemini-4-neon-medium', name: 'Gemini Neon (Medium)' },
+  { id: 'gemini-4-neon-high', name: 'Gemini Neon (High)' },
+  { id: 'gemini-4-neon-xhigh', name: 'Gemini Neon (XHigh)' },
+  { id: 'gemini-4-carbon-low', name: 'Gemini Carbon (Low)' },
+  { id: 'gemini-4-carbon-medium', name: 'Gemini Carbon (Medium)' },
+  { id: 'gemini-4-carbon-high', name: 'Gemini Carbon (High)' },
+]);
+
 // Default (fallback) models per provider — used only if no CLI / user config
 const DEFAULT_MODELS = {
-  antigravity: ['default', 'Gemini 3.5 Flash (Medium)', 'Gemini 3.5 Flash (High)', 'Gemini 3.1 Pro (Low)', 'Gemini 3.1 Pro (High)', 'Claude Sonnet 4.6 (Thinking)', 'Claude Opus 4.6 (Thinking)', 'GPT-OSS 120B (Medium)'],
+  antigravity: ['default', ...ANTIGRAVITY_DEFAULT_CATALOG.map(model => model.id)],
   codex: ['default'],
   kimi: ['default', 'kimi-code/k3'],
   opencode: ['default', 'deepseek/deepseek-v4-pro', 'deepseek/deepseek-v4-flash'],
@@ -30,10 +42,6 @@ const DEFAULT_MODELS = {
 let _cliModels = [];
 let _openRouterMetadata = new Map();
 let _lastMetadataFetch = 0;
-
-// Cached Antigravity CLI-discovered models (populated by discoverAntigravityModels)
-/** @type {string[]} */
-let _antigravityModels = [];
 
 async function fetchOpenRouterMetadata() {
   if (Date.now() - _lastMetadataFetch < 3600000 && _openRouterMetadata.size > 0) return;
@@ -95,29 +103,9 @@ export async function discoverOpenCodeModels() {
   });
 }
 
-/**
- * Discover Antigravity models via `agy models`.
- * @returns {Promise<string[]>}
- */
-export async function discoverAntigravityModels() {
-  return new Promise((resolve) => {
-    execFile('agy', ['models'], { timeout: 10000 }, (err, stdout) => {
-      if (err) {
-        resolve(_antigravityModels);
-        return;
-      }
-      let models = stdout.split('\n')
-        .map(l => l.trim())
-        .filter(l => l && !l.startsWith('INFO') && !l.startsWith('WARN'));
-      _antigravityModels = models;
-      resolve(models);
-    });
-  });
-}
-
-/** Get cached Antigravity models. */
+/** Get cached Antigravity model IDs. */
 export function getAntigravityModels() {
-  return _antigravityModels;
+  return getCachedAntigravityModels().map(model => model.id);
 }
 
 // Get the cached CLI models (from last discovery).
@@ -129,7 +117,12 @@ export function getCLIModels() {
 }
 
 export function getDefaultProviderModels() {
+  let discoveredAntigravity = getCachedAntigravityModels();
+  let antigravityCatalog = discoveredAntigravity.length > 0
+    ? discoveredAntigravity.map(model => ({ id: model.id, name: model.displayName || model.id }))
+    : ANTIGRAVITY_DEFAULT_CATALOG.map(model => ({ ...model }));
   return {
+    antigravity: antigravityCatalog,
     claude: claudeModelCatalog().map(model => ({ ...model })),
     opencode: modelPoolModels().map(model => ({
       id: model.id,
@@ -158,12 +151,16 @@ function getEffectiveModels(provider) {
   } else if (provider === 'kimi') {
     let discovered = getCachedKimiModels().map(model => model.id);
     models = [...DEFAULT_MODELS.kimi, ...(userModels.kimi || []), ...discovered];
+  } else if (provider === 'antigravity') {
+    let discovered = getCachedAntigravityModels().map(model => model.id);
+    let fallback = discovered.length > 0 || userModels.antigravity?.length > 0
+      ? []
+      : DEFAULT_MODELS.antigravity.filter(id => id !== 'default');
+    models = ['default', ...(userModels.antigravity || []), ...discovered, ...fallback];
   } else if (userModels[provider]?.length > 0) {
     models = userModels[provider];
   } else if (provider === 'opencode' && _cliModels.length > 0) {
     models = _cliModels.map(m => m.id);
-  } else if (provider === 'antigravity' && _antigravityModels.length > 0) {
-    models = ['default', ..._antigravityModels];
   } else {
     models = DEFAULT_MODELS[provider] || ['default'];
   }
@@ -178,6 +175,10 @@ function getEffectiveModels(provider) {
     let lookupId = id.replace('openrouter/', '');
     if (provider === 'claude' && CLAUDE_CODE_MODEL_NAMES.has(id)) {
       text = CLAUDE_CODE_MODEL_NAMES.get(id);
+    } else if (provider === 'antigravity') {
+      let found = getCachedAntigravityModels().find(m => m.id === id)
+        || ANTIGRAVITY_DEFAULT_CATALOG.find(m => m.id === id);
+      if (found) text = found.displayName || found.name || id;
     } else if (provider === 'codex') {
       let found = getCachedCodexModels().find(m => m.id === id);
       if (found) text = found.displayName || id;
@@ -350,12 +351,26 @@ function loadResourceGroupPreferences() {
     for (let group of groups) {
       let { name, ...config } = group;
       let provider = config.provider || 'codex';
+      let roles = config.roles && typeof config.roles === 'object'
+        ? Object.fromEntries(Object.entries(config.roles).flatMap(([roleKey, binding]) => {
+          if (!binding || typeof binding !== 'object') return [];
+          return [[roleKey, {
+            provider: binding.provider || provider,
+            model: binding.model || null,
+            reasoningEffort: binding.reasoningEffort ?? null,
+            profiles: Array.isArray(binding.profiles) ? binding.profiles.map(p => ({ ...p })) : [],
+            approval_mode: binding.approval_mode || binding.approvalMode || null,
+          }]];
+        }))
+        : null;
       // Full group entry for frontend
       result.groups.push({
         name,
         provider,
         model: config.model || null,
+        reasoningEffort: config.reasoningEffort ?? null,
         profiles: Array.isArray(config.profiles) ? config.profiles.map(p => ({ ...p })) : [],
+        roles,
         rotation_mode: config.rotation_mode || 'error_fallback',
         approval_mode: config.approval_mode || config.approvalMode || null,
         policy: config.policy || null,
@@ -425,6 +440,8 @@ function buildAdapterMetadata() {
     antigravity: {
       name: 'Antigravity CLI',
       supportsAudio: false,
+      models: getCachedAntigravityModels(),
+      discovery: getAntigravityDiscoveryStatus(),
       parameters: [
         { id: 'model', label: 'Model', type: 'select', options: getEffectiveModels('antigravity'), preferred: rgPrefs.byProvider['antigravity'] || [] }
       ]
@@ -525,11 +542,16 @@ export async function prepareCodexMetadata(providers) {
   await discoverCodexModels().catch(() => {});
 }
 
+export async function prepareAntigravityMetadata(providers) {
+  if (isIsolationMode() || !isProviderEnabled('antigravity', providers)) return;
+  await discoverAntigravityModels().catch(() => {});
+}
+
 // An import must not launch provider CLIs or contact model catalogs in an isolated run.
 if (!isIsolationMode()) {
   let providers = readProviderSettings();
   if (isProviderEnabled('opencode', providers)) discoverOpenCodeModels().catch(() => {});
-  if (isProviderEnabled('antigravity', providers)) discoverAntigravityModels().catch(() => {});
+  prepareAntigravityMetadata(providers);
   prepareCodexMetadata(providers);
   if (isProviderEnabled('kimi', providers)) discoverKimiModels().catch(() => {});
 }

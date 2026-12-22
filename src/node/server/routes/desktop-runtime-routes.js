@@ -2,6 +2,8 @@ import { randomUUID } from 'node:crypto';
 
 import { portalStateDir } from '../../ops/portal-paths.js';
 import { discoverDevelopment, stageDesktopCandidate } from '../../runtime-continuity/desktop-candidate.js';
+import { readHandover } from '../../runtime-continuity/desktop-recovery.js';
+import { createDesktopUpdateMonitor } from '../../runtime-continuity/desktop-update-monitor.js';
 import { runtimeContinuity, runtimeIdentity } from '../../runtime-continuity/runtime-continuity.js';
 import { localPageWriteRefusal } from '../network-auth.js';
 import { CAP, derivePrincipal, evaluateIntent } from '../principal.js';
@@ -47,7 +49,10 @@ export function createDesktopRuntimeRoutes() {
           preview = null;
           planning++;
           try {
-            let candidate = await discoverDevelopment(portalStateDir(), staging ? body : undefined);
+            let monitor = !staging ? runtimeContinuity()?.desktopUpdates : null;
+            let candidate = monitor
+              ? await monitor.check({ force: true })
+              : await discoverDevelopment(portalStateDir(), staging ? body : undefined);
             json(res, { candidate: candidate ? publicCandidate(candidate) : null });
           } catch {
             // Never return signed redirect URLs, local paths or untrusted metadata.
@@ -160,7 +165,48 @@ export function createDesktopRuntimeRoutes() {
     };
   }
 
+  async function desktopStatus(_req, res) {
+    let service = runtimeContinuity();
+    let identity = runtimeIdentity();
+    let updates = service?.desktopUpdates
+      ? service.desktopUpdates.status()
+      : createDesktopUpdateMonitor({ stateDir: portalStateDir() }).status();
+    let handover = null;
+    if (service?.desktopHandover) {
+      handover = service.desktopHandover();
+    } else {
+      try {
+        let record = readHandover(portalStateDir());
+        if (record) {
+          let terminal = ['committed', 'rolled_back', 'cancelled'].includes(record.phase);
+          let failure = record.detail || record.reason || record.phase === 'rolled_back';
+          handover = {
+            phase: record.phase,
+            intakePausedAt: Number.isFinite(record.intakePausedAt) ? record.intakePausedAt : null,
+            updatedAt: Number.isFinite(record.updatedAt) ? record.updatedAt : null,
+            intakePauseMs: Number.isFinite(record.intakePauseMs) ? record.intakePauseMs : null,
+            outcome: terminal ? record.phase : null,
+            failure: failure ? 'handover_failed' : null,
+          };
+        }
+      } catch {
+        handover = { phase: 'unavailable', outcome: null, failure: 'record_unavailable' };
+      }
+    }
+    json(res, {
+      identity: {
+        commit: identity.commit,
+        version: identity.version,
+        stateSchema: identity.stateSchema,
+        generation: identity.generation,
+      },
+      handover,
+      ...updates,
+    });
+  }
+
   return {
+    'GET /api/runtime/continuity/desktop': desktopStatus,
     'POST /api/runtime/continuity/desktop/discover': route('discover'),
     'POST /api/runtime/continuity/desktop/stage-development': route('stage-development'),
     'POST /api/runtime/continuity/desktop/stage': route('stage'),

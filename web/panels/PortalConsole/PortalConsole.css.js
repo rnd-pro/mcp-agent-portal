@@ -55,6 +55,10 @@ portal-console-panel {
     padding: var(--sn-step-2) var(--sn-step-4) var(--sn-step-6);
   }
 
+  pg-console-row {
+    display: block;
+  }
+
   .pc-row {
     white-space: pre-wrap;
     overflow-wrap: anywhere;

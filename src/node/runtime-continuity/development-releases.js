@@ -7,10 +7,32 @@ const MAX_PAGES = 10;
 const ASSETS = ['candidate.json', 'candidate.sig', 'candidate.zip'];
 const DOWNLOAD_HOSTS = ['release-assets.githubusercontent.com', 'objects.githubusercontent.com'];
 
+export class DevelopmentRateLimitError extends Error {
+  /** @param {number|null} [resetAt] */
+  constructor(resetAt = null) {
+    super('GitHub release API rate limit reached.');
+    this.name = 'DevelopmentRateLimitError';
+    this.resetAt = resetAt;
+  }
+}
+
+/** @param {Response} response @returns {number|null} */
+function parseRateLimitReset(response) {
+  let retryAfter = Number(response.headers.get('retry-after'));
+  if (Number.isFinite(retryAfter) && retryAfter > 0) return Date.now() + retryAfter * 1000;
+  let resetSeconds = Number(response.headers.get('x-ratelimit-reset'));
+  if (Number.isFinite(resetSeconds) && resetSeconds > 0) return resetSeconds * 1000;
+  return null;
+}
+
 /** @param {Response} response @returns {Promise<Readable>} */
 async function responseStream(response) {
   if (response.status !== 200 || !response.body) {
+    let rateLimited = response.status === 429
+      || (response.status === 403 && response.headers.get('x-ratelimit-remaining') === '0');
+    let resetAt = rateLimited ? parseRateLimitReset(response) : null;
     await response.body?.cancel();
+    if (rateLimited) throw new DevelopmentRateLimitError(resetAt);
     throw new Error('GitHub release request failed.');
   }
   let body = /** @type {import('node:stream/web').ReadableStream<Uint8Array>} */ (response.body);
@@ -61,14 +83,26 @@ function developmentAsset(release, signal) {
   };
 }
 
-/** @param {number} page @param {AbortSignal} signal @returns {Promise<Release[]>} */
-async function releasePage(page, signal) {
+/**
+ * @param {number} page
+ * @param {AbortSignal} signal
+ * @param {string|null} [etag]
+ * @returns {Promise<{releases: Release[], etag: string|null, notModified: boolean}>}
+ */
+async function releasePage(page, signal, etag = null) {
+  let headers = { Accept: 'application/vnd.github+json' };
+  if (page === 1 && etag) headers['If-None-Match'] = etag;
   let response = await fetch(`https://api.github.com/repos/${REPOSITORY}/releases?per_page=100&page=${page}`, {
-    headers: { Accept: 'application/vnd.github+json' },
+    headers,
     redirect: 'error',
     credentials: 'omit',
     signal,
   });
+  let responseEtag = response.headers.get('etag') || null;
+  if (page === 1 && etag && response.status === 304) {
+    await response.body?.cancel();
+    return { releases: [], etag: responseEtag || etag, notModified: true };
+  }
   let chunks = [];
   let size = 0;
   for await (let chunk of await responseStream(response)) {
@@ -78,28 +112,39 @@ async function releasePage(page, signal) {
   }
   let releases = JSON.parse(Buffer.concat(chunks).toString('utf8'));
   if (!Array.isArray(releases) || releases.length > 100) throw new Error('Invalid GitHub release list.');
-  return releases;
+  return { releases, etag: responseEtag, notModified: false };
 }
 
 /**
  * Ignore API-provided URLs. Rank candidate tags by version across the entire search window.
  * @param {string} currentVersion
- * @returns {Promise<{releases: DevelopmentRelease[], truncated: boolean, signal: AbortSignal}>}
+ * @param {{etag?: string|null}} [options]
+ * @returns {Promise<{releases: DevelopmentRelease[], truncated: boolean, signal: AbortSignal, etag: string|null, notModified: boolean}>}
  */
-export async function developmentReleases(currentVersion) {
+export async function developmentReleases(currentVersion, { etag = null } = {}) {
   let signal = AbortSignal.timeout(60_000);
   /** @type {DevelopmentRelease[]} */
   let releases = [];
   let truncated = false;
+  let pageOneEtag = null;
+  let singlePage = false;
   for (let page = 1; page <= MAX_PAGES; page++) {
-    let entries = await releasePage(page, signal);
-    for (let entry of entries) {
+    let result = await releasePage(page, signal, page === 1 ? etag : null);
+    if (result.notModified) {
+      return { releases: [], truncated: false, signal, etag: result.etag, notModified: true };
+    }
+    if (page === 1) {
+      pageOneEtag = result.etag;
+      singlePage = result.releases.length < 100;
+    }
+    for (let entry of result.releases) {
       let asset = developmentAsset(entry, signal);
       if (asset && compareVersions(asset.version, currentVersion) > 0) releases.push(asset);
     }
-    truncated = entries.length === 100;
+    truncated = result.releases.length === 100;
     if (!truncated) break;
   }
   releases.sort((left, right) => compareVersions(right.version, left.version));
-  return { releases, truncated, signal };
+  // Only cache an ETag when the entire release window fit on page 1.
+  return { releases, truncated, signal, etag: singlePage ? pageOneEtag : null, notModified: false };
 }

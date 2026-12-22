@@ -46,6 +46,7 @@ export function isolationRows(profiles) {
 export class IsolationView extends Symbiote {
   init$ = {
     noRefusals: true,
+    refusals: [],
     onEdit: () => this.dispatchEvent(new CustomEvent(RESOURCE_SECTION_EVENT, {
       bubbles: true,
       detail: {
@@ -80,17 +81,17 @@ export class IsolationView extends Symbiote {
         });
         let refusals = (host?.history || [])
           .filter((entry) => entry.exitReason === 'refused_isolation')
-          .map((entry) => {
-            let item = document.createElement('li');
-            item.textContent = tPortal('isolationView.refusal', {
+          .map((entry) => ({
+            text: tPortal('isolationView.refusal', {
               label: entry.label || entry.profile,
               mode: modeLabel(entry.isolation?.required),
               detail: entry.isolation?.detail || '',
-            });
-            return item;
-          });
-        this.ref.refusals.replaceChildren(...refusals);
-        this.$.noRefusals = refusals.length === 0;
+            }),
+          }));
+        this.set$({
+          refusals,
+          noRefusals: refusals.length === 0,
+        });
       },
     });
   }
@@ -105,7 +106,9 @@ IsolationView.template = html`
       <sn-data-table ${{ ref: 'table' }}></sn-data-table>
       <sn-section-header heading="${tPortal('isolationView.refusals')}"></sn-section-header>
       <sn-empty-state ${{ '@hidden': '!noRefusals' }}>${tPortal('isolationView.noRefusals')}</sn-empty-state>
-      <ul class="iso-refusals" ${{ ref: 'refusals', '@hidden': 'noRefusals' }}></ul>
+      <ul class="iso-refusals" ${{ itemize: 'refusals', '@hidden': 'noRefusals' }}>
+        <template><li>{{text}}</li></template>
+      </ul>
     </div>
   </sn-async-state>
 `;

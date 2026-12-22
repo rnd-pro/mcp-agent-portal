@@ -10,6 +10,7 @@ import { admissionHold } from './admission-hold.js';
 import { candidateOf, createRuntimeActivation } from './activation.js';
 import { listActivations } from './activation-record.js';
 import { readHandover } from './desktop-recovery.js';
+import { createDesktopUpdateMonitor } from './desktop-update-monitor.js';
 import { createRuntimeDrain } from './drain.js';
 import { claimGeneration, createGenerationFence, readGeneration } from './generation.js';
 import { createLoadReconciler } from './load-reconcile.js';
@@ -104,6 +105,8 @@ function createService({ stateGraph, proxyManager, projectRoot, getPort }) {
     projectRoot,
     getPort,
   });
+  let desktopUpdates = createDesktopUpdateMonitor({ stateDir });
+  desktopUpdates.start();
 
   function desktopTrialHeld() {
     return admissionHold()?.drainId.startsWith(DESKTOP_TRIAL_PREFIX) ?? false;
@@ -282,6 +285,8 @@ function createService({ stateGraph, proxyManager, projectRoot, getPort }) {
   return {
     drain,
     activation,
+    desktopUpdates,
+    desktopHandover,
     /**
      * The health the activator gates on. Verified desktop trials defer watcher and pool checks.
      * @returns {Promise<{ok: boolean, checks: Array<{name: string, state: string, detail: string|null}>}>}
@@ -327,10 +332,12 @@ function createService({ stateGraph, proxyManager, projectRoot, getPort }) {
         loadOutcomes: stateGraph.loadOutcomes ?? [],
         operationalHealth: operationalHealth(stateGraph, { recoveryError }),
         desktopHandover: desktopHandover(),
+        desktopUpdates: desktopUpdates.status(),
       };
     },
     stop() {
       clearInterval(recheck);
+      desktopUpdates.stop();
     },
   };
 }

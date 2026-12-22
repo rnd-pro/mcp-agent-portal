@@ -60,6 +60,15 @@ pg-marketplace {
     align-content: start;
     gap: var(--sn-step-6);
     padding: var(--sn-step-8);
+
+    &[hidden] {
+      display: none;
+    }
+  }
+
+  sn-empty-state[hidden],
+  .material-symbols-outlined[hidden] {
+    display: none;
   }
 
   .mp-custom-form {

@@ -1,4 +1,4 @@
-import { extractChatTitleFromAgentText } from '../../../packages/symbiote-ui/chat/chat-title.js';
+import { extractChatTitleFromAgentText } from 'symbiote-ui/chat/chat-title.js';
 import { checksum } from './session-projection.js';
 
 function reject(message, status = 409) {

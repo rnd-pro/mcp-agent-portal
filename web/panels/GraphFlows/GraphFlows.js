@@ -5,6 +5,7 @@ import { tPortal } from '../../common/localization.js';
 import { loadProjectGraphMetadata } from '../../common/graph-metadata.js';
 import { createLatest, loadInto } from '../../common/request-scope.js';
 import { panelProjectId } from '../../common/workspace-scope.js';
+import './GraphFlowItems.js';
 import template from './GraphFlows.tpl.js';
 import css from './GraphFlows.css.js';
 import 'symbiote-ui/ui/control';
@@ -12,39 +13,15 @@ import 'symbiote-ui/ui/display';
 import 'symbiote-ui/ui/list';
 import 'symbiote-ui/ui/layout';
 
-function makeStoryButton(story, index, isActive) {
-  let button = document.createElement('sn-list-item');
-  button.className = 'flows-story';
-  button.dataset.storyIndex = String(index);
-  if (isActive) button.dataset.active = '';
-
-  let title = document.createElement('span');
-  title.className = 'flows-story-title';
-  title.textContent = story.label;
-
-  let desc = document.createElement('span');
-  desc.className = 'flows-story-desc';
-  desc.textContent = story.description;
-
-  let count = document.createElement('span');
-  count.className = 'flows-story-count';
-  count.textContent = tPortal('text.beatsCount', { count: story.beats.length });
-
-  button.replaceChildren(title, desc, count);
-  return button;
-}
-
-function makeTag(tag) {
-  let node = document.createElement('sn-badge');
-  node.className = 'flows-tag';
-  node.title = tag;
-  node.textContent = tag;
-  return node;
-}
-
 export class GraphFlows extends Symbiote {
   init$ = {
     stories: [],
+    storyItems: [],
+    hasBeat: false,
+    beatKicker: '',
+    beatTitle: '',
+    beatNarrative: '',
+    beatTagItems: [],
   };
 
   _requests = createLatest();
@@ -58,6 +35,15 @@ export class GraphFlows extends Symbiote {
     this.ref.nextBtn.onclick = () => this._moveBeat(1);
     this.ref.attachBtn.onclick = () => this._attachCurrentBeat();
     this.ref.region.addEventListener('async-state-retry', () => this.loadStories());
+    this.ref.storyList.addEventListener('flow-story-select', /** @param {CustomEvent} event */ (event) => {
+      let index = Number(event.detail?.index);
+      if (!Number.isInteger(index)) return;
+      this._activeStoryIndex = index;
+      this._activeBeatIndex = 0;
+      this._renderStories();
+      this._renderBeat();
+      this._publishCurrentBeat();
+    });
     this.loadStories();
   }
 
@@ -83,9 +69,16 @@ export class GraphFlows extends Symbiote {
       try {
         await loadInto(region, this._requests, scope, () => loadProjectGraphMetadata(projectId), {
           clear: () => {
-            this.$.stories = [];
             this._metadata = null;
-            this.ref.beatPanel.hidden = true;
+            this.set$({
+              stories: [],
+              storyItems: [],
+              hasBeat: false,
+              beatKicker: '',
+              beatTitle: '',
+              beatNarrative: '',
+              beatTagItems: [],
+            });
           },
           apply: (metadata) => this._applyMetadata(metadata),
           isEmpty: (metadata) => metadata.stories.length === 0,
@@ -115,25 +108,20 @@ export class GraphFlows extends Symbiote {
   _renderStories() {
     let stories = this.$.stories || [];
     if (stories.length === 0) {
-      this.ref.storyList.replaceChildren();
-      this.ref.beatPanel.hidden = true;
+      this.set$({
+        storyItems: [],
+        hasBeat: false,
+      });
       return;
     }
 
-    let storyButtons = stories.map((story, index) => (
-      makeStoryButton(story, index, index === this._activeStoryIndex)
-    ));
-    this.ref.storyList.replaceChildren(...storyButtons);
-
-    this.ref.storyList.querySelectorAll('.flows-story').forEach((button) => {
-      button.onclick = () => {
-        this._activeStoryIndex = Number(button.dataset.storyIndex);
-        this._activeBeatIndex = 0;
-        this._renderStories();
-        this._renderBeat();
-        this._publishCurrentBeat();
-      };
-    });
+    this.$.storyItems = stories.map((story, index) => ({
+      storyIndex: index,
+      label: story.label || '',
+      description: story.description || '',
+      countText: tPortal('text.beatsCount', { count: story.beats.length }),
+      isActive: index === this._activeStoryIndex,
+    }));
   }
 
   _getCurrentStoryBeat() {
@@ -146,14 +134,12 @@ export class GraphFlows extends Symbiote {
   _renderBeat() {
     let { story, beat } = this._getCurrentStoryBeat();
     if (!story || !beat) {
-      this.ref.beatPanel.hidden = true;
+      this.set$({
+        hasBeat: false,
+        beatTagItems: [],
+      });
       return;
     }
-
-    this.ref.beatPanel.hidden = false;
-    this.ref.beatKicker.textContent = `${story.label} · ${this._activeBeatIndex + 1}/${story.beats.length}`;
-    this.ref.beatTitle.textContent = beat.label;
-    this.ref.beatNarrative.textContent = beat.narrative || story.description || '';
 
     let cluster = this._metadata?.clusters?.find((item) => item.id === beat.clusterId);
     let tags = [
@@ -161,7 +147,14 @@ export class GraphFlows extends Symbiote {
       beat.focusPath || '',
       ...beat.nodes,
     ].filter(Boolean);
-    this.ref.beatTags.replaceChildren(...tags.map((tag) => makeTag(tag)));
+
+    this.set$({
+      hasBeat: true,
+      beatKicker: `${story.label} · ${this._activeBeatIndex + 1}/${story.beats.length}`,
+      beatTitle: beat.label || '',
+      beatNarrative: beat.narrative || story.description || '',
+      beatTagItems: tags.map((label) => ({ label })),
+    });
   }
 
   _moveBeat(delta) {

@@ -1,5 +1,6 @@
 import { Symbiote } from '@symbiotejs/symbiote';
 import 'symbiote-ui/display/code-block';
+import 'symbiote-ui/ui/control';
 import 'symbiote-ui/ui/display';
 import 'symbiote-ui/ui/layout';
 import { openChat } from '../../common/open-chat.js';
@@ -27,17 +28,18 @@ import {
 import { statusChipKind, workflowCardDisplayTitle } from './workflow-card-presentation.js';
 import { createInspectorHistoryModel, createInspectorRunsModel } from './workflow-card-inspector-model.js';
 import { renderInspectorAudit } from './workflow-card-inspector-audit.js';
-import { formatColumnId, renderInspectorHistory, renderInspectorRuns } from './workflow-card-inspector-lists.js';
+import { formatColumnId, buildInspectorHistoryItems, buildInspectorRunItems } from './workflow-card-inspector-lists.js';
 import { createInspectorDecisionModel } from './workflow-card-inspector-decision.js';
 import {
   createInspectorExecutionModel,
-  renderInspectorExecution,
+  buildInspectorExecutionGroups,
 } from './workflow-card-inspector-execution.js';
 import { createInspectorControls } from './workflow-card-inspector-controls.js';
 import { replyToCard, fetchWorkflowCardDetail } from '../../services/workflow-board.js';
 import { openResourcePolicy } from '../../common/open-resource-policy.js';
 import { createLatest, loadInto } from '../../common/request-scope.js';
 import './CardReview.js';
+import './WorkflowCardInspectorItems.js';
 
 // A terminal card's resolution status (cancelled / rejected / discarded) → a short localized badge
 // label; unknown statuses fall back to the prettified token.
@@ -96,6 +98,13 @@ function heldReason(card = {}) {
 }
 
 export class WorkflowCardInspector extends Symbiote {
+  init$ = {
+    decisionOptions: [],
+    executionGroups: [],
+    runsItems: [],
+    historyItems: [],
+  };
+
   _detailRequests = createLatest();
   _detailCache = new Map();
   // The last detail request of each card and the card freshness it was made for; a failure is kept until
@@ -113,14 +122,31 @@ export class WorkflowCardInspector extends Symbiote {
     this.ref.lblTokens.title = tPortal('inspector.tokensTitle');
     this._controls = createInspectorControls(this.ref.controlsHost);
     this.ref.empty.textContent = tPortal('inspector.empty');
-    this.ref.chatBtn.textContent = tPortal('inspector.openChat');
-    this.ref.decisionSendBtn.textContent = tPortal('inspector.decisionSend');
+    this.ref.chatBtnLabel.textContent = tPortal('inspector.openChat');
+    this.ref.decisionSendLabel.textContent = tPortal('inspector.decisionSend');
     this.ref.decisionText.placeholder = tPortal('inspector.decisionPlaceholder');
 
     this.ref.detailRegion.setAttribute('retry-text', tPortal('text.retry'));
     this.ref.detailRegion.addEventListener('async-state-retry', () => this.#retryCardDetail());
     this.ref.chatBtn.addEventListener('click', () => this.#openChat());
     this.ref.decisionSendBtn.addEventListener('click', () => this.#submitReply());
+    this.addEventListener('wci-decision-select', (event) => {
+      let optionId = /** @type {CustomEvent} */ (event).detail?.optionId;
+      if (optionId) this.#submitReply({ optionId });
+    });
+    this.addEventListener('wci-open-chat', (event) => {
+      let chatId = /** @type {CustomEvent} */ (event).detail?.chatId;
+      if (chatId) openChat(chatId);
+    });
+    this.addEventListener('wci-execution-link', (event) => {
+      let { type, id } = /** @type {CustomEvent} */ (event).detail || {};
+      let handlers = {
+        chat: openChat,
+        card: cardId => requestWorkflowCardSelection(cardId, selectionScope(this)),
+        policy: openResourcePolicy,
+      };
+      if (type && id) handlers[type]?.(id);
+    });
 
     this._selectionHandler = (event) => {
       if (event.detail.scope === selectionScope(this)) this.renderSelection(event.detail.selection);
@@ -390,19 +416,13 @@ export class WorkflowCardInspector extends Symbiote {
       tPortal('inspector.decisionQuestion'),
     );
 
-    let host = this.ref.decisionOptions;
-    host.replaceChildren();
-    for (let opt of model.options) {
-      let id = opt.id;
-      let btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = 'wci-decision-option';
-      btn.textContent = text(opt.label, id);
-      btn.addEventListener('click', () => this.#submitReply({ optionId: id }));
-      host.append(btn);
-    }
     // A reply still on its way keeps this card's answer controls busy, also after another card was shown.
     let pending = this._replyPending.has(card.id);
+    this.$.decisionOptions = model.options.map((opt) => ({
+      optionId: opt.id,
+      label: text(opt.label, opt.id),
+      disabled: pending,
+    }));
     this.#setDecisionStatus(pending ? tPortal('inspector.decisionSubmitting') : '', pending ? 'warning' : '');
     this.#decisionDisabled(pending);
   }
@@ -411,7 +431,10 @@ export class WorkflowCardInspector extends Symbiote {
     for (let ref of [this.ref.decisionSendBtn, this.ref.decisionText]) {
       if (ref) ref.disabled = disabled;
     }
-    for (let btn of this.ref.decisionOptions?.children ?? []) btn.disabled = disabled;
+    this.$.decisionOptions = (this.$.decisionOptions || []).map((opt) => ({
+      ...opt,
+      disabled,
+    }));
   }
 
   #setDecisionStatus(message, kind) {
@@ -458,11 +481,7 @@ export class WorkflowCardInspector extends Symbiote {
     if (sameCard && this._sig?.execution === signature) return;
     if (this._sig) this._sig.execution = signature;
     this.ref.executionSection.hidden = rows.length === 0;
-    renderInspectorExecution(this.ref.executionFacts, rows, {
-      chat: openChat,
-      card: cardId => requestWorkflowCardSelection(cardId, selectionScope(this)),
-      policy: openResourcePolicy,
-    });
+    this.$.executionGroups = buildInspectorExecutionGroups(rows);
   }
 
   #renderRuns(card, sameCard = false) {
@@ -473,7 +492,7 @@ export class WorkflowCardInspector extends Symbiote {
     // summarized by the metrics row above.
     let listed = model.totalCount >= 2 && model.runs.length >= 2;
     this.ref.runsSection.hidden = !listed;
-    renderInspectorRuns(this.ref.runsList, card, listed ? model.runs : [], openChat);
+    this.$.runsItems = listed ? buildInspectorRunItems(card, model.runs) : [];
   }
 
   #renderHistory(card, sameCard = false) {
@@ -481,7 +500,7 @@ export class WorkflowCardInspector extends Symbiote {
     if (sameCard && this._sig?.history === model.signature) return;
     if (this._sig) this._sig.history = model.signature;
     this.ref.historySection.hidden = !model.events.length;
-    renderInspectorHistory(this.ref.historyList, model.events);
+    this.$.historyItems = buildInspectorHistoryItems(model.events);
   }
 }
 

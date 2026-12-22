@@ -1,3 +1,4 @@
+import { html } from '@symbiotejs/symbiote';
 import 'symbiote-ui/ui/layout';
 import 'symbiote-ui/ui/list';
 import 'symbiote-ui/ui/navigation';
@@ -5,13 +6,15 @@ import { tPortal } from '../../common/localization.js';
 
 // Categories in the list, the selected category (or the search results) in the detail. Refresh, Restart and Stop
 // are panel menu actions (server-lifecycle.js); Save stores the voice, Telegram and Team Memory fields.
-export default`
+export default html`
 <sn-list-detail-shell process-inner-html="false" class="stg-shell" has-detail ref="shell">
   <sn-field slot="list-header" process-inner-html="false" variant="compact" class="stg-search">
     <span class="material-symbols-outlined stg-search-icon" aria-hidden="true">search</span>
     <input type="search" spellcheck="false" ref="settingsSearch">
   </sn-field>
-  <sn-nav-list slot="list" ref="categoryNav"></sn-nav-list>
+  <sn-nav-list slot="list" process-inner-html="false" ref="categoryNav">
+    <div class="stg-nav-items" ${{ itemize: 'navItems', 'item-tag': 'pg-settings-nav-item' }}></div>
+  </sn-nav-list>
   <sn-badge slot="detail-actions" variant="warning" ref="unsavedBadge" hidden>${tPortal('settingsNav.unsaved')}</sn-badge>
   <sn-button slot="detail-actions" variant="primary" ref="saveSettingsBtn" title="${tPortal('settingsNav.saveScope')}">${tPortal('text.save')}</sn-button>
   <div slot="detail" class="stg-detail" ref="sections">
@@ -19,14 +22,22 @@ export default`
     <div ref="saveStatus" class="stg-status" role="status" hidden></div>
     <sn-banner process-inner-html="false" ref="loadNotice" hidden>
       <span ref="loadNoticeText"></span>
-      <sn-button size="sm" ref="loadRetryBtn" hidden></sn-button>
+      <sn-button size="sm" ref="loadRetryBtn" hidden>${tPortal('text.retry')}</sn-button>
     </sn-banner>
-    <div ref="providerAuthSummary" class="pm-auth-summary" hidden></div>
+    <div ref="providerAuthSummary" class="pm-auth-summary" ${{ '@hidden': '!hasProviderAuthSummary', itemize: 'providerAuthBanners', 'item-tag': 'pg-provider-auth-banner' }}></div>
     <section class="stg-section" data-category="general">
       <sn-section-header></sn-section-header>
       <sn-card process-inner-html="false">
         <span slot="title">Backend</span>
-        <div ref="backendCard"></div>
+        <div ref="backendCard" ${{ '@aria-busy': 'backendBusy' }}>
+          <sn-empty-state process-inner-html="false" class="pg-stg-pulse" ${{ '@hidden': '!backendLoading' }}>
+            <span ${{ textContent: 'backendLoadingText' }}></span>
+          </sn-empty-state>
+          <sn-empty-state process-inner-html="false" class="stg-empty-error" ${{ '@hidden': '!backendError' }}>
+            <span ${{ textContent: 'backendError' }}></span>
+          </sn-empty-state>
+          <div class="stg-metrics-list" ${{ itemize: 'backendMetrics', 'item-tag': 'pg-settings-metric', '@hidden': '!backendReady' }}></div>
+        </div>
       </sn-card>
       <sn-card process-inner-html="false" ref="lifecycleCard">
         <span slot="title">Server Lifecycle</span>
@@ -35,7 +46,12 @@ export default`
       </sn-card>
       <sn-card process-inner-html="false" variant="flat" class="stg-instance-section">
         <span slot="title">Active Instances</span>
-        <div ref="instanceList"></div>
+        <div ref="instanceList">
+          <div class="stg-instance-items" ${{ itemize: 'instanceCards', 'item-tag': 'pg-settings-instance-card', '@hidden': '!hasInstances' }}></div>
+          <sn-empty-state process-inner-html="false" ${{ '@hidden': '!instancesEmpty' }}>
+            <span>${tPortal('text.noActiveInstances')}</span>
+          </sn-empty-state>
+        </div>
       </sn-card>
     </section>
     <section class="stg-section" data-category="appearance">
@@ -44,7 +60,12 @@ export default`
         <span slot="title">Interface Language</span>
         <sn-field process-inner-html="false" variant="compact">
           <span slot="label">Language Mode</span>
-          <select ref="localeModeInput"></select>
+          <select ref="localeModeInput">
+            <option value="auto">${tPortal('settings.language.auto')}</option>
+            <option value="en">${tPortal('settings.language.en')}</option>
+            <option value="ru">${tPortal('settings.language.ru')}</option>
+            <option value="es">${tPortal('settings.language.es')}</option>
+          </select>
         </sn-field>
         <div class="pg-language-note" ref="languageNote">${tPortal('settingsNav.languageNote')}</div>
         <div class="pg-language-status" ref="languageStatus"></div>
@@ -156,32 +177,80 @@ export default`
       <sn-card process-inner-html="false" ref="modelsCard">
         <span slot="title">Provider Models</span>
         <div class="pm-actions">
-          <span class="pm-status" ref="policyNote"></span>
-          <sn-button ref="openPolicyBtn"></sn-button>
+          <span class="pm-status" ref="policyNote">${tPortal('settings.policyNote')}</span>
+          <sn-button process-inner-html="false" ref="openPolicyBtn" ${{ onclick: 'onOpenPolicy' }}>
+            <span class="material-symbols-outlined">tune</span>
+            <span>${tPortal('settings.openPolicy')}</span>
+          </sn-button>
         </div>
-        <div class="pm-provider-tabs" ref="providerTabs"></div>
-        <div class="pm-auth-status" ref="providerAuthStatus"></div>
-        <div class="pm-model-list" ref="modelList"></div>
+        <div
+          class="pm-provider-tabs"
+          ref="providerTabs"
+          ${{ itemize: 'providerTabs', 'item-tag': 'pg-provider-tab-item' }}
+        ></div>
+        <div class="pm-auth-status" ref="providerAuthStatus">
+          <div
+            class="pm-auth-card"
+            ${{ '@hidden': '!providerAuthVisible', '@data-status': 'providerAuthCardStatus' }}
+          >
+            <span class="material-symbols-outlined" ${{ textContent: 'providerAuthCardIcon' }}></span>
+            <div class="pm-auth-copy">
+              <strong ${{ textContent: 'providerAuthCardTitle' }}></strong>
+              <span ${{ textContent: 'providerAuthCardDetail' }}></span>
+            </div>
+          </div>
+        </div>
+        <div class="pm-model-list" ref="modelList">
+          <div class="pm-model-suggestions" ${{ '@hidden': '!hasModelSuggestions' }}>
+            <span ${{ textContent: 'modelSuggestionsLabel' }}></span>
+            <div
+              class="stg-itemize-contents"
+              ${{ itemize: 'modelSuggestions', 'item-tag': 'pg-model-suggestion-item' }}
+            ></div>
+          </div>
+          <sn-empty-state process-inner-html="false" class="pm-model-empty" ${{ '@hidden': '!modelsEmpty' }}>
+            <span>${tPortal('text.noCustomModels')}</span>
+          </sn-empty-state>
+          <div
+            class="stg-itemize-contents"
+            ${{ itemize: 'modelChips', 'item-tag': 'pg-model-chip-item', '@hidden': 'modelsEmpty' }}
+          ></div>
+        </div>
         <div class="pm-actions">
-          <sn-button ref="syncCliBtn"><span class="material-symbols-outlined">sync</span>Discover & Update</sn-button>
+          <sn-button
+            process-inner-html="false"
+            ref="syncCliBtn"
+            ${{ '@disabled': 'syncCliBusy', onclick: 'onSyncFromCli' }}
+          >
+            <span ${{ className: 'syncCliIconClass' }}>sync</span>
+            <span ${{ textContent: 'syncCliLabel' }}></span>
+          </sn-button>
           <sn-button variant="primary" ref="saveModelsBtn">Save Favorites</sn-button>
           <span class="pm-status" ref="modelStatus"></span>
         </div>
-        
-        <div class="pm-directory" ref="directoryEl">
+
+        <div class="pm-directory" ref="directoryEl" ${{ '@hidden': 'directoryHidden' }}>
           <sn-field process-inner-html="false" variant="compact" class="pm-search">
             <span class="material-symbols-outlined stg-search-icon">search</span>
             <input type="text" ref="searchInput" placeholder="Search models by name or ID...">
           </sn-field>
           <div class="pm-grid-header" ref="sortHeaders">
             <div></div>
-            <div class="sortable" data-sort="name">Model <span class="s-icon"></span></div>
-            <div class="sortable" data-sort="context_desc">Context <span class="s-icon"></span></div>
-            <div class="sortable" data-sort="newest">Date <span class="s-icon"></span></div>
-            <div class="sortable" data-sort="price_asc">Prompt / 1M <span class="s-icon"></span></div>
-            <div class="sortable" data-sort="price_asc_out">Output / 1M <span class="s-icon"></span></div>
+            <div data-sort="name" ${{ className: 'sortNameClass', onclick: 'onSortClick' }}>Model <span class="s-icon" ${{ textContent: 'sortNameIcon' }}></span></div>
+            <div data-sort="context_desc" ${{ className: 'sortContextClass', onclick: 'onSortClick' }}>Context <span class="s-icon" ${{ textContent: 'sortContextIcon' }}></span></div>
+            <div data-sort="newest" ${{ className: 'sortNewestClass', onclick: 'onSortClick' }}>Date <span class="s-icon" ${{ textContent: 'sortNewestIcon' }}></span></div>
+            <div data-sort="price_asc" ${{ className: 'sortPriceAscClass', onclick: 'onSortClick' }}>Prompt / 1M <span class="s-icon" ${{ textContent: 'sortPriceAscIcon' }}></span></div>
+            <div data-sort="price_asc_out" ${{ className: 'sortPriceOutClass', onclick: 'onSortClick' }}>Output / 1M <span class="s-icon" ${{ textContent: 'sortPriceOutIcon' }}></span></div>
           </div>
-          <div class="pm-grid-body" ref="directoryList"></div>
+          <div class="pm-grid-body" ref="directoryList">
+            <sn-empty-state process-inner-html="false" ${{ '@hidden': '!directoryEmpty' }}>
+              <span>${tPortal('text.noModelsDiscovered')}</span>
+            </sn-empty-state>
+            <div
+              class="stg-directory-items"
+              ${{ itemize: 'directoryRows', 'item-tag': 'pg-model-directory-row', '@hidden': 'directoryEmpty' }}
+            ></div>
+          </div>
         </div>
       </sn-card>
     </section>
@@ -222,8 +291,16 @@ export default`
           <span>Expose Agent Portal on the local network</span>
         </label>
         <div class="pg-network-status" ref="networkStatus">Restart is required after changing LAN access.</div>
-        <div class="pg-network-links" ref="networkLinks"></div>
-        <div class="pg-network-approvals" ref="networkApprovals"></div>
+        <div class="pg-network-links" ref="networkLinks" ${{ itemize: 'networkLinks' }}>
+          <template>
+            <a target="_blank" rel="noreferrer" ${{ '@href': 'url', textContent: 'label' }}></a>
+          </template>
+        </div>
+        <div
+          class="pg-network-approvals"
+          ref="networkApprovals"
+          ${{ itemize: 'networkApprovals', 'item-tag': 'pg-network-approval-item' }}
+        ></div>
       </sn-card>
       <sn-card>
         <span slot="title">${tPortal('settingsPanel.providerKeys')}</span>
@@ -252,7 +329,9 @@ export default`
         <div ref="resetStatus" class="stg-status"></div>
       </sn-card>
     </section>
-    <sn-empty-state ref="searchEmpty" hidden></sn-empty-state>
+    <sn-empty-state process-inner-html="false" ref="searchEmpty" hidden>
+      <span ref="searchEmptyText"></span>
+    </sn-empty-state>
   </div>
 </sn-list-detail-shell>
 `;

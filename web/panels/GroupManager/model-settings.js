@@ -15,18 +15,30 @@ export function visibleCodexModels(models) {
 
 /**
  * The model ids a provider profile offers: the provider default, the adapter catalog, the models the routing
- * policy assigns to the provider's tiers, the user's own models and the discovered Codex models.
+ * policy assigns to the provider's tiers, the user's own models and the discovered CLI models.
  * @param {{
  *   provider: string,
  *   apiDefaults?: Array<string | { id?: string }>,
  *   policyModels?: string[],
  *   userModels?: string[],
  *   codexModels?: object[],
+ *   antigravityModels?: object[],
  * }} sources
  * @returns {string[]}
  */
-export function providerModelIds({ provider, apiDefaults = [], policyModels = [], userModels = [], codexModels = [] }) {
-  let discovered = provider === 'codex' ? visibleCodexModels(codexModels).map(model => model.id) : [];
+export function providerModelIds({
+  provider,
+  apiDefaults = [],
+  policyModels = [],
+  userModels = [],
+  codexModels = [],
+  antigravityModels = [],
+}) {
+  let discovered = provider === 'codex'
+    ? visibleCodexModels(codexModels).map(model => model.id)
+    : provider === 'antigravity'
+      ? (Array.isArray(antigravityModels) ? antigravityModels.map(model => model?.id).filter(Boolean) : [])
+      : [];
   let normalizedDefaults = apiDefaults
     .map(model => typeof model === 'string' ? model : model?.id)
     .filter(Boolean);

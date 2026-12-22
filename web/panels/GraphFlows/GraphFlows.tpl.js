@@ -1,6 +1,7 @@
+import { html } from '@symbiotejs/symbiote';
 import { tPortal } from '../../common/localization.js';
 
-export default `
+export default html`
 <div class="flows-shell">
   <sn-section-header level="pane" process-inner-html="false">
     <sn-button slot="actions" variant="icon" ref="refreshBtn" title="${tPortal('paneHeader.reloadFlows')}" aria-label="${tPortal('paneHeader.reloadFlows')}">
@@ -13,13 +14,13 @@ export default `
     process-inner-html="false"
     empty-text="${tPortal('text.noGraphStories')}"
     retry-text="${tPortal('text.retry')}">
-    <div class="flows-list" ref="storyList"></div>
+    <div class="flows-list" ref="storyList" ${{ itemize: 'storyItems', 'item-tag': 'pg-flow-story-item' }}></div>
   </sn-async-state>
-  <section class="flows-beat" ref="beatPanel" hidden>
-    <div class="flows-beat-kicker" ref="beatKicker"></div>
-    <h3 ref="beatTitle"></h3>
-    <p ref="beatNarrative"></p>
-    <div class="flows-tags" ref="beatTags"></div>
+  <section class="flows-beat" ref="beatPanel" ${{ '@hidden': '!hasBeat' }}>
+    <div class="flows-beat-kicker" ref="beatKicker" ${{ textContent: 'beatKicker' }}></div>
+    <h3 ref="beatTitle" ${{ textContent: 'beatTitle' }}></h3>
+    <p ref="beatNarrative" ${{ textContent: 'beatNarrative' }}></p>
+    <div class="flows-tags" ref="beatTags" ${{ itemize: 'beatTagItems', 'item-tag': 'pg-flow-tag-item' }}></div>
     <footer>
       <sn-button ref="prevBtn" title="${tPortal('graphFlows.previousBeat')}">
         <span class="material-symbols-outlined">chevron_left</span>

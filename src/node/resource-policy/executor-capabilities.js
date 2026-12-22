@@ -23,11 +23,11 @@ export const EXECUTOR_CAPABILITIES = Object.freeze([
   'read-only-guard',
 ]);
 
-// Claude, Codex and OpenCode install run guards in Agent Pool.
+// Claude, Codex, OpenCode and Antigravity install run guards in Agent Pool.
 const BUILT_IN_CAPABILITIES = {
   claude: [...EXECUTOR_CAPABILITIES],
   codex: ['code-edit', 'shell', 'mcp-hub', 'session-resume', 'run-guard', 'read-only-guard'],
-  antigravity: ['code-edit', 'shell', 'session-resume'],
+  antigravity: ['code-edit', 'shell', 'mcp-hub', 'session-resume', 'run-guard', 'read-only-guard'],
   opencode: ['code-edit', 'shell', 'mcp-hub', 'session-resume', 'run-guard', 'read-only-guard'],
   kimi: ['code-edit', 'shell'],
 };
@@ -38,7 +38,7 @@ const BUILT_IN_CAPABILITIES = {
  * @returns {'tool'|'directive'}
  */
 export function stageProtocolForRoutes(routes, authenticatedHub) {
-  let authenticatedRunners = ['claude', 'codex', 'opencode'];
+  let authenticatedRunners = ['claude', 'codex', 'opencode', 'antigravity'];
   return authenticatedHub && routes.length > 0 && routes.every(route =>
     !route.refused && authenticatedRunners.includes(route.provider)
     && route.executor?.capabilities?.includes('mcp-hub')) ? 'tool' : 'directive';

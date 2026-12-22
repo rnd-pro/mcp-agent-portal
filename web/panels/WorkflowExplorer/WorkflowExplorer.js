@@ -67,12 +67,12 @@ export class WorkflowExplorer extends Symbiote {
     try {
       this.$.workflows = [];
       this.$.workflowListEmptyText = tPortal('text.loadingDots');
-      
+
       let data = await this._mcpCall('list_workflows', {});
       if (typeof data === 'string') {
-        try { data = JSON.parse(data); } catch(e){ data = []; }
+        try { data = JSON.parse(data); } catch { data = []; }
       }
-      
+
       this._workflows = Array.isArray(data) ? data : [];
       this.renderSidebar();
     } catch (err) {
@@ -90,7 +90,7 @@ export class WorkflowExplorer extends Symbiote {
       this.$.workflowListEmptyText = tPortal('text.noWorkflowsFound');
       return;
     }
-    
+
     this.$.workflowListEmptyText = '';
     this.$.workflows = workflows.map((w) => ({
       name: w.name,
@@ -112,6 +112,9 @@ export class WorkflowExplorer extends Symbiote {
         toolsText: this._formatTools(step.tools),
         isExpanded: false,
         contentLoaded: false,
+        hasCodeContent: false,
+        contentVariant: '',
+        contentMessage: tPortal('text.loadingContent'),
       }));
     } else {
       this.$.hasSteps = false;
@@ -127,9 +130,12 @@ export class WorkflowExplorer extends Symbiote {
   }
 
   async loadStepContent(stepEl) {
-    let containerElement = stepEl.ref.markdownContainer;
     let nodeId = stepEl.$.id;
-    containerElement.replaceChildren(this.createEmptyState(tPortal('text.fetchingMarkdownContent')));
+    stepEl.set$({
+      hasCodeContent: false,
+      contentVariant: '',
+      contentMessage: tPortal('text.fetchingMarkdownContent'),
+    });
     try {
       let data = await this._mcpCall('get_workflow_content', { nodeId });
       let md = data;
@@ -137,23 +143,24 @@ export class WorkflowExplorer extends Symbiote {
         md = data?.content || JSON.stringify(data, null, 2);
       }
 
-      let codeBlock = /** @type {import('../../../types/symbiote-ui-elements').CodeBlock} */ (document.createElement('code-block'));
-      codeBlock.setAttribute('mode-markdown', '');
-      containerElement.replaceChildren(codeBlock);
-      customElements.whenDefined('code-block').then(() => {
-        codeBlock.setContent(md, 'markdown');
+      stepEl.set$({
+        hasCodeContent: true,
+        contentVariant: '',
+        contentMessage: '',
       });
+      let codeBlock = /** @type {import('../../../types/symbiote-ui-elements').CodeBlock | null} */ (stepEl.ref.codeBlock);
+      if (codeBlock) {
+        customElements.whenDefined('code-block').then(() => {
+          codeBlock.setContent(md, 'markdown');
+        });
+      }
     } catch (err) {
-      let errorElement = this.createEmptyState(tPortal('text.failedLoadContent', { message: err.message }));
-      errorElement.setAttribute('variant', 'error');
-      containerElement.replaceChildren(errorElement);
+      stepEl.set$({
+        hasCodeContent: false,
+        contentVariant: 'error',
+        contentMessage: tPortal('text.failedLoadContent', { message: err.message }),
+      });
     }
-  }
-
-  createEmptyState(text) {
-    let emptyState = document.createElement('sn-empty-state');
-    emptyState.textContent = text;
-    return emptyState;
   }
 }
 

@@ -4,6 +4,29 @@ import { tPortal } from '../../common/localization.js';
 export const POLICY_EDIT_EVENT = 'policy-edit';
 
 /**
+ * Replace the options of a native select from strings or `{ value, label }` pairs, selecting
+ * `current` when provided (or preserving the previous value when still present).
+ *
+ * @param {HTMLSelectElement} select
+ * @param {Array<string|{value: string, label: string}>} options
+ * @param {string} [current]
+ */
+export function setSelectOptions(select, options, current) {
+  let target = current !== undefined ? current : select.value;
+  let normalized = options.map((item) => (typeof item === 'string'
+    ? { value: item, label: item }
+    : item));
+  select.replaceChildren(
+    ...normalized.map(({ value, label }) => new Option(label, value, false, value === target)),
+  );
+  if (current !== undefined) {
+    select.value = current;
+  } else if (normalized.some((option) => option.value === target)) {
+    select.value = target;
+  }
+}
+
+/**
  * Replace the options of a native select: an empty "inherit" option with the given label, then one
  * option per value (a value names itself unless it comes with a label), and select `current`.
  *
@@ -13,18 +36,7 @@ export const POLICY_EDIT_EVENT = 'policy-edit';
  * @param {string} inheritLabel
  */
 export function fillSelect(select, values, current, inheritLabel) {
-  select.replaceChildren();
-  let inherit = document.createElement('option');
-  inherit.value = '';
-  inherit.textContent = inheritLabel;
-  select.append(inherit);
-  for (let item of values) {
-    let option = document.createElement('option');
-    option.value = typeof item === 'string' ? item : item.value;
-    option.textContent = typeof item === 'string' ? item : item.label;
-    select.append(option);
-  }
-  select.value = current ?? '';
+  setSelectOptions(select, [{ value: '', label: inheritLabel }, ...values], current ?? '');
 }
 
 // Accessible names of the row controls (ref -> catalog key); the visible column heads are shared by every row.

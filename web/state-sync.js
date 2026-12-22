@@ -18,6 +18,8 @@ let shellStatus = 'idle';
 const _sync = createStateSync();
 /** @type {Set<(status: string) => void>} */
 const _statusListeners = new Set();
+/** @type {Set<(mismatch: { serverVersion: string, displayVersion: string } | null) => void>} */
+const _versionMismatchListeners = new Set();
 
 /**
  * Follows the /ws/state connection: idle, connecting, open or closed. The callback gets the current state at once.
@@ -31,51 +33,31 @@ function onStatus(callback) {
 }
 
 let _initialServerVersion = null;
+/** @type {{ serverVersion: string, displayVersion: string } | null} */
+let _versionMismatch = null;
+
+/**
+ * Subscribe to backend version mismatch notifications.
+ * @param {(mismatch: { serverVersion: string, displayVersion: string } | null) => void} callback
+ * @returns {() => void} unsubscribe
+ */
+function onVersionMismatch(callback) {
+  _versionMismatchListeners.add(callback);
+  callback(_versionMismatch);
+  return () => _versionMismatchListeners.delete(callback);
+}
 
 /** Check if backend version changed since page load. */
 function _checkVersion(serverVersion) {
   if (!serverVersion) return;
   if (!_initialServerVersion) {
     _initialServerVersion = serverVersion;
-  } else if (_initialServerVersion !== serverVersion) {
-    let banner = document.getElementById('version-warning-banner');
-    if (!banner) {
-      banner = document.createElement('div');
-      banner.id = 'version-warning-banner';
-      let displayVersion = serverVersion.split('+')[0];
-
-      let icon = document.createElement('span');
-      icon.className = 'material-symbols-outlined';
-      icon.textContent = 'warning';
-      Object.assign(icon.style, {
-        fontSize: '16px',
-        verticalAlign: 'middle',
-        marginRight: '4px',
-      });
-
-      let message = document.createTextNode(` Agent Portal was updated (v${displayVersion}). Please `);
-      let link = document.createElement('a');
-      link.href = '#';
-      link.textContent = 'refresh the page';
-      Object.assign(link.style, {
-        color: 'white',
-        textDecoration: 'underline',
-      });
-      link.onclick = (e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        location.reload();
-      };
-
-      banner.replaceChildren(icon, message, link, document.createTextNode('.'));
-      Object.assign(banner.style, {
-        position: 'fixed', top: '0', left: '0', width: '100%', background: 'color-mix(in srgb, var(--sn-sys-danger) 92%, var(--sn-sys-surface))', color: 'var(--sn-sys-on-surface)',
-        textAlign: 'center', padding: '8px', zIndex: '999999', fontWeight: 'bold', cursor: 'pointer',
-        boxShadow: 'var(--sn-shadow-md)'
-      });
-      banner.onclick = () => location.reload();
-      document.body.prepend(banner);
-    }
+    return;
+  }
+  if (_initialServerVersion !== serverVersion) {
+    let displayVersion = serverVersion.split('+')[0];
+    _versionMismatch = { serverVersion, displayVersion };
+    for (let callback of _versionMismatchListeners) callback(_versionMismatch);
   }
 }
 
@@ -139,6 +121,7 @@ export const stateSync = {
   get: key => isActivity(key) ? activity?.get(key) : _sync.get(key),
   commit: _sync.commit,
   onStatus,
+  onVersionMismatch,
   connect,
   disconnect,
 };

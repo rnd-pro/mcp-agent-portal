@@ -17,6 +17,7 @@ const CHAIN_STATUS_BY_INTAKE = {
   pause: 'paused',
   resume: 'open',
   cancellation: 'cancelled',
+  completion: 'completed',
   reassignment: 'released',
 };
 
@@ -201,9 +202,11 @@ function foldIntake(checkpoint, event, record, context) {
       source: `journal:${event.id}`,
     });
   }
-  if (record.kind === 'cancellation' || record.kind === 'reassignment') {
+  if (record.kind === 'cancellation' || record.kind === 'reassignment' || record.kind === 'completion') {
     setCommitment(checkpoint, `deliver:${record.taskId}`, {
-      status: record.kind === 'cancellation' ? 'cancelled' : 'released',
+      status: record.kind === 'cancellation' ? 'cancelled'
+        : record.kind === 'completion' ? 'completed'
+          : 'released',
       closedBy: `journal:${event.id}`,
     });
   }

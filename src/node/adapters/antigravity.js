@@ -1,7 +1,8 @@
 // @ctx adapters.ctx
 import { spawn } from 'node:child_process';
+import { createAntigravityStreamNormalizer } from '../../../packages/agent-pool-mcp/src/runner/antigravity-stream.js';
 
-let DEFAULT_TIMEOUT_SEC = 300;
+const DEFAULT_TIMEOUT_SEC = 300;
 
 function extractAntigravityBlocks(events, plainText) {
   let blocks = [];
@@ -20,10 +21,12 @@ function extractAntigravityBlocks(events, plainText) {
       if (lastTool) lastTool.result = typeof fr.response === 'string' ? fr.response : JSON.stringify(fr.response ?? '');
     }
     if (ev.type === 'tool_use') {
-      blocks.push({ type: 'tool_use', name: ev.name, input: ev.input || {}, id: ev.id });
+      blocks.push({ type: 'tool_use', name: ev.name, input: ev.arguments ?? ev.parameters ?? ev.input ?? {}, id: ev.id });
     }
     if (ev.type === 'tool_result') {
-      let match = blocks.find(b => b.type === 'tool_use' && b.id === ev.tool_use_id && !b.result);
+      let match = ev.tool_use_id
+        ? blocks.find(b => b.type === 'tool_use' && b.id === ev.tool_use_id && !b.result)
+        : [...blocks].reverse().find(b => b.type === 'tool_use' && !b.result);
       if (match) match.result = ev.content?.map?.(c => c.text)?.join('') ?? ev.output ?? '';
     }
   }
@@ -46,7 +49,7 @@ function buildResponse(events, plainText) {
     .filter((m) => m.role === 'assistant')
     .map((m) => m.content ?? m.text ?? '')
     .join('\n');
-  return resultEvent?.response ?? (responseText || plainText.trim());
+  return resultEvent?.response?.trim() || (responseText || plainText.trim());
 }
 
 export function createAntigravityAdapter(config = {}) {
@@ -68,10 +71,9 @@ export function createAntigravityAdapter(config = {}) {
         }
 
         return await new Promise((resolve) => {
-          let args = ['-p', finalPrompt, '--dangerously-skip-permissions'];
+          let args = ['-p', finalPrompt, '--output-format', 'stream-json', '--dangerously-skip-permissions'];
           let effectiveModel = model || config.model;
           if (effectiveModel && effectiveModel !== 'default') args.push('--model', effectiveModel);
-          if (cwd) args.push('--cwd', cwd);
 
           let timeoutMs = (timeout ?? DEFAULT_TIMEOUT_SEC) * 1000;
           let spawnOpts = {
@@ -83,7 +85,8 @@ export function createAntigravityAdapter(config = {}) {
 
           childProc = spawn('agy', args, spawnOpts);
 
-          const events = [];
+          let events = [];
+          let normalizeEvent = createAntigravityStreamNormalizer();
           let stderrData = '';
           let buffer = '';
           let plainText = '';
@@ -118,7 +121,7 @@ export function createAntigravityAdapter(config = {}) {
             for (let line of lines) {
               let parsed = parseJsonLine(line);
               if (parsed) {
-                events.push(parsed);
+                for (let event of normalizeEvent(parsed)) events.push(event);
               } else if (line.trim()) {
                 plainText += `${line}\n`;
               }
@@ -137,8 +140,11 @@ export function createAntigravityAdapter(config = {}) {
 
             if (buffer.trim()) {
               let parsed = parseJsonLine(buffer);
-              if (parsed) events.push(parsed);
-              else plainText += buffer;
+              if (parsed) {
+                for (let event of normalizeEvent(parsed)) events.push(event);
+              } else {
+                plainText += buffer;
+              }
             }
 
             let errors = events.filter((e) => e.type === 'error');

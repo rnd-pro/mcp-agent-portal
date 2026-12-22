@@ -9,32 +9,41 @@ import {
   deferDesktopHandover,
   DevelopmentRequestError,
   discoverDevelopment,
+  fetchDesktopUpdateStatus,
   planDesktopHandover,
   readDesktopCommand,
   stageDesktopCandidate,
   stageDevelopment,
   startDesktopHandover,
 } from '../../services/runtime-continuity.js';
+import { notifyDesktopUpdateChanged, onDesktopUpdateChanged } from '../../services/desktop-update-events.js';
 import './desktop-release-locales.js';
 import css from './RuntimeControl.css.js';
+
+/** @param {string|null|undefined} sha @returns {string} */
+function shortCommit(sha) {
+  return sha ? sha.slice(0, 12) : '-';
+}
 
 export class DesktopRelease extends Symbiote {
   init$ = {
     busy: false,
+    runtimeInfo: '',
+    runtimeWarning: '',
     stagedText: '',
     notes: '',
     previewText: '',
     status: '',
     error: '',
     canStage: true,
-    canDownload: false,
+    canPrepare: false,
     canPreview: false,
     canInstall: false,
     canDefer: false,
     hasRetry: false,
     retryText: '',
     onDiscover: () => this.discover(),
-    onDownload: () => this._offer && this.stage(this._offer),
+    onPrepare: () => this._offer && this.prepare(this._offer),
     onStage: () => this.stage(),
     onPreview: () => this.preview(),
     onInstall: () => this.install(),
@@ -48,16 +57,73 @@ export class DesktopRelease extends Symbiote {
   _preview = null;
   _commandId = '';
   _retry = null;
+  _managed = false;
   _pending = false;
   _started = false;
   _deferring = false;
+  _offChanged = null;
+
+  renderCallback() {
+    this._offChanged = onDesktopUpdateChanged(() => this.loadStatus());
+    this.loadStatus();
+  }
+
+  destroyCallback() {
+    this._offChanged?.();
+    this._offChanged = null;
+  }
+
+  async loadStatus() {
+    try {
+      let info = await fetchDesktopUpdateStatus();
+      this._managed = Boolean(info.managed);
+      let parts = [];
+      if (info.identity) {
+        parts.push(tPortal('desktopRelease.currentBuild', {
+          version: info.identity.version || '-',
+          commit: shortCommit(info.identity.commit),
+        }));
+      }
+      parts.push(tPortal(info.managed ? 'desktopRelease.managedMode' : 'desktopRelease.unmanagedMode'));
+      parts.push(info.checkedAt
+        ? tPortal('desktopRelease.lastChecked', { time: new Date(info.checkedAt).toLocaleTimeString() })
+        : tPortal('desktopRelease.neverChecked'));
+
+      let warnings = [];
+      if (!info.managed) {
+        warnings.push(tPortal(info.unmanagedReason === 'unsupported_platform'
+          ? 'desktopRelease.unsupportedPlatform'
+          : 'desktopRelease.unmanagedHint'));
+      }
+      if (!info.trusted) warnings.push(tPortal('desktopRelease.trustMissing'));
+      if (info.error === 'rate_limited') warnings.push(tPortal('desktopRelease.rateLimited'));
+      else if (info.error === 'check_failed') warnings.push(tPortal('desktopRelease.checkError'));
+
+      /** @type {Record<string, string>} */
+      let updates = {
+        runtimeInfo: parts.join(' · '),
+        runtimeWarning: warnings.join(' '),
+      };
+      if (!this.$.busy && !this._candidate && !this._preview && !this._pending && !this._started) {
+        this._offer = info.offer ?? null;
+        if (this._offer) {
+          updates.notes = this._offer.notes || '';
+          updates.status = tPortal('desktopRelease.available', this._offer);
+        }
+      }
+      this.set$(updates);
+      this.updateControls();
+    } catch {
+      // Status read is best-effort; manual actions still report concrete errors.
+    }
+  }
 
   updateControls() {
     let available = !this.$.busy && !this._pending && !this._started && !this._deferring;
     this.set$({
       canStage: available,
-      canDownload: available && !!this._offer,
-      canPreview: available && !!this._candidate,
+      canPrepare: available && !!this._offer && !this._preview && this._candidate?.digest !== this._offer.digest,
+      canPreview: available && !!this._candidate && !this._preview && this._managed,
       canInstall: available && !!this._preview,
       canDefer: available && !!this._preview,
       hasRetry: !!this._retry && !this.$.busy,
@@ -107,6 +173,41 @@ export class DesktopRelease extends Symbiote {
       this.set$({
         notes: candidate?.notes || '',
         status: candidate ? tPortal('desktopRelease.available', candidate) : tPortal('desktopRelease.none'),
+      });
+      notifyDesktopUpdateChanged();
+    });
+  }
+
+  /**
+   * Download, verify signature/bundle, and automatically prepare the installation preview for explicit confirmation.
+   * @param {import('../../services/runtime-continuity.js').DesktopCandidate} offer
+   */
+  prepare(offer) {
+    if (!this.$.canPrepare || !offer) return;
+    return this.perform(async () => {
+      this.clearPreview();
+      this._candidate = null;
+      this.$.status = tPortal(this._managed ? 'desktopRelease.preparing' : 'desktopRelease.downloading');
+      let { candidate } = await stageDevelopment(offer);
+      this._candidate = candidate;
+      this.set$({
+        stagedText: tPortal('desktopRelease.staged', candidate),
+        notes: candidate.notes,
+      });
+      if (!this._managed) {
+        this.$.status = tPortal('desktopRelease.stagedOnly');
+        return;
+      }
+      let result = await planDesktopHandover({ digest: candidate.digest });
+      this._candidate = result.candidate;
+      this._preview = result;
+      this._commandId = globalThis.crypto.randomUUID();
+      this.set$({
+        previewText: tPortal(result.plan.snapshotId ? 'desktopRelease.readySnapshot' : 'desktopRelease.ready', {
+          generation: result.plan.generation,
+          snapshot: result.plan.snapshotId || '-',
+        }),
+        status: tPortal('desktopRelease.stagedOnly'),
       });
     });
   }
@@ -166,6 +267,7 @@ export class DesktopRelease extends Symbiote {
     this._started = true;
     this.clearPreview();
     this.$.status = tPortal('desktopRelease.started', { id: result.id });
+    notifyDesktopUpdateChanged();
   }
 
   async checkCommand() {
@@ -195,6 +297,7 @@ export class DesktopRelease extends Symbiote {
       this._deferring = false;
       this.clearPreview();
       this.$.status = tPortal('desktopRelease.deferred');
+      notifyDesktopUpdateChanged();
     };
     this._deferring = true;
     return this.perform(operation);
@@ -208,18 +311,21 @@ export class DesktopRelease extends Symbiote {
 DesktopRelease.template = html`
 <sn-section-header heading="${tPortal('desktopRelease.title')}"></sn-section-header>
 <sn-card process-inner-html="false" class="rtc-instance">
-  <div>
+  <div class="rtc-summary-note" ${{ textContent: 'runtimeInfo', '@hidden': '!runtimeInfo' }}></div>
+  <sn-banner variant="warning" process-inner-html="false"
+    ${{ textContent: 'runtimeWarning', '@hidden': '!runtimeWarning' }}></sn-banner>
+  <div class="rtc-actions">
     <sn-button ${{ onclick: 'onDiscover', '@disabled': '!canStage' }}>
       ${tPortal('desktopRelease.discover')}
     </sn-button>
-    <sn-button ${{ onclick: 'onDownload', '@hidden': '!canDownload' }}>
-      ${tPortal('desktopRelease.download')}
+    <sn-button variant="primary" ${{ onclick: 'onPrepare', '@hidden': '!canPrepare' }}>
+      ${tPortal('desktopRelease.prepare')}
     </sn-button>
   </div>
   <label>${tPortal('desktopRelease.source')}
     <input ref="source" type="text" autocomplete="off" ${{ '@disabled': '!canStage' }}>
   </label>
-  <div>
+  <div class="rtc-actions">
     <sn-button ${{ onclick: 'onStage', '@disabled': '!canStage' }}>${tPortal('desktopRelease.stage')}</sn-button>
   </div>
   <div class="rtc-instance-name" ${{ textContent: 'stagedText', '@hidden': '!stagedText' }}></div>
@@ -228,7 +334,7 @@ DesktopRelease.template = html`
   <div class="rtc-summary-note" ${{ textContent: 'status', '@hidden': '!status' }}></div>
   <sn-banner variant="error" process-inner-html="false"
     ${{ textContent: 'error', '@hidden': '!error' }}></sn-banner>
-  <div>
+  <div class="rtc-actions">
     <sn-button ${{ onclick: 'onPreview', '@disabled': '!canPreview' }}>
       ${tPortal('desktopRelease.preview')}
     </sn-button>

@@ -424,6 +424,41 @@ describe('MAIN tracker intake and input revisions', () => {
     assert.deepEqual(later.skipped.filter(item => item.taskId === 'T-4').map(item => item.reason), ['already_cancelled']);
   });
 
+  it('closes a paused or running card into Done when the tracker row is marked Done instead of resuming it', async () => {
+    harness = createTrackerHarness({
+      rows: [
+        {
+          id: 'T-4B',
+          title: 'Finish manually outside portal',
+          description: 'Owner completes locally and marks Done.',
+        },
+      ],
+    });
+    let { service } = harness;
+    await harness.poll();
+    let cardId = 'tracker-t-4b';
+    harness.editRow('T-4B', { status: 'Paused' });
+    assert.deepEqual((await harness.poll()).events.map(item => item.kind), ['pause']);
+    assert.ok(service.getCard(cardId).blockers.includes('Paused in the tracker.'));
+
+    harness.editRow('T-4B', { status: 'Done' });
+    let completed = await harness.poll();
+    assert.deepEqual(completed.events.map(item => item.kind), ['completion']);
+    let card = service.getCard(cardId);
+    assert.equal(card.columnId, 'done');
+    assert.equal(card.lifecycle, 'idle');
+    assert.deepEqual(card.blockers, []);
+    assert.equal(card.metadata.resolution.status, 'completed');
+    assert.equal(harness.row('T-4B').status, 'Done');
+    assert.equal(harness.row('T-4B').claim, '');
+    assert.match(harness.row('T-4B').notification, /^Completed in the tracker; closed by w1/);
+
+    // Polling again does not re-claim or emit duplicate events.
+    let after = await harness.poll();
+    assert.deepEqual(after.events, []);
+    assert.deepEqual(after.claimed, []);
+  });
+
   it('releases a reassigned task and takes it back only through a fresh claim', async () => {
     harness = createTrackerHarness({
       rows: [

@@ -2,6 +2,7 @@ import { Symbiote } from '@symbiotejs/symbiote';
 import { portalRoleLabel, tPortal } from '../../common/localization.js';
 import { getJson, isAbortError, postJson } from '../../common/http.js';
 import { createLatest } from '../../common/request-scope.js';
+import { setSelectOptions } from './PolicyRows.js';
 import { choiceRows } from './capability-draft.js';
 import {
   addRole,
@@ -118,13 +119,10 @@ export class CapabilityGrants extends Symbiote {
   renderRoles() {
     let roles = roleNames(this._draft);
     if (!roles.includes(this._role)) this._role = roles[0] ?? '';
-    this.ref.role.replaceChildren(...roles.map((role) => {
-      let option = document.createElement('option');
-      option.value = role;
-      option.textContent = portalRoleLabel(role);
-      return option;
-    }));
-    this.ref.role.value = this._role;
+    setSelectOptions(this.ref.role, roles.map((role) => ({
+      value: role,
+      label: portalRoleLabel(role),
+    })), this._role);
     let grants = roleGrantOf(this._draft, this._role);
     this.set$({
       hasRole: Boolean(this._role),
@@ -204,16 +202,14 @@ export class CapabilityGrants extends Symbiote {
       emptyText: tPortal('grants.noRequests'),
     });
     let pending = requests.filter(request => request.state === 'pending');
-    this.ref.pending.replaceChildren(...pending.map((request) => {
-      let option = document.createElement('option');
-      option.value = request.id;
-      option.textContent = tPortal('grants.pendingOption', {
+    setSelectOptions(this.ref.pending, pending.map((request) => ({
+      value: request.id,
+      label: tPortal('grants.pendingOption', {
         capability: request.capability,
         task: request.taskId,
         role: request.role ?? '-',
-      });
-      return option;
-    }));
+      }),
+    })));
     this.$.hasPending = pending.length > 0;
   }
 

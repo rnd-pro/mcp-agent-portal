@@ -1,8 +1,22 @@
 export default `
-:host {
+pg-agent-process-graph {
   display: block;
   height: 100%;
   min-height: 0;
+}
+
+apg-stat-item,
+apg-map-metric,
+apg-map-tool-row,
+apg-map-subagent,
+apg-map-hint,
+apg-step-item,
+apg-step-event {
+  display: block;
+}
+
+.apg-stats-list {
+  display: contents;
 }
 
 graph-explorer-shell,
@@ -60,6 +74,8 @@ graph-explorer-shell .apg-steps:not([hidden]) {
   z-index: 1;
 }
 .apg-steps strong { display: block; color: var(--sn-sys-warning); }
+.apg-steps strong[hidden],
+.apg-steps small[hidden] { display: none; }
 .apg-steps ol {
   margin: var(--sn-space-sm) 0 0 var(--sn-space-sm);
   padding: 0;
@@ -90,6 +106,7 @@ graph-explorer-shell .apg-steps:not([hidden]) {
 }
 .apg-steps b { margin-left: var(--sn-space-sm); font-size: var(--sn-text-xs); color: var(--dot); }
 .apg-steps summary { cursor: pointer; }
+.apg-steps summary[data-empty] { list-style: none; }
 .apg-steps details > div { padding: var(--sn-step-3); background: var(--sn-sys-surface-raised); }
 .apg-steps small {
   display: block;
@@ -213,9 +230,9 @@ graph-explorer-shell .apg-steps:not([hidden]) {
 
 .apg-map-summary-error {
   padding: 6px 8px;
-  border: 1px solid color-mix(in oklab, #d64545 56%, var(--sn-border));
+  border: 1px solid color-mix(in oklab, var(--sn-sys-error) 56%, var(--sn-border));
   border-radius: 4px;
-  background: color-mix(in oklab, #d64545 12%, var(--sn-sys-surface-panel));
+  background: color-mix(in oklab, var(--sn-sys-error) 12%, var(--sn-sys-surface-panel));
   color: var(--sn-sys-on-surface);
 }
 
@@ -227,6 +244,12 @@ graph-explorer-shell .apg-steps:not([hidden]) {
 .apg-map-summary-subagents {
   display: grid;
   gap: 4px;
+}
+
+.apg-map-summary-list[hidden],
+.apg-map-summary-subagents[hidden],
+.apg-map-summary-hints[hidden] {
+  display: none;
 }
 
 .apg-map-summary-row {
