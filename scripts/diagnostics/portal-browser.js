@@ -39,7 +39,6 @@ async function prepareHome() {
     PORTAL_UI_CYCLE: mode === 'mux' ? '1' : '0',
   });
   // Prevent startup model discovery from contacting remote catalogs.
-  delete process.env.CHROME_DEBUG_PORT;
   let request = globalThis.fetch;
   globalThis.fetch = async (input, options) => {
     let url = new URL(input instanceof Request ? input.url : input);

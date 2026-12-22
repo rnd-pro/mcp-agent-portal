@@ -47,9 +47,9 @@ describe('web-server API', () => {
 
   it('GET /api/marketplace returns installed and available', async () => {
     // Discover port from environment or skip
-    let port = process.env.PORTAL_PORT;
+    let port = process.env.PORTAL_TEST_PORT;
     if (!port) {
-      console.log('  ⏭ Skipping: set PORTAL_PORT to run integration tests');
+      console.log('  ⏭ Skipping: set PORTAL_TEST_PORT to run integration tests');
       return;
     }
     BASE = `http://127.0.0.1:${port}`;
@@ -62,7 +62,7 @@ describe('web-server API', () => {
   });
 
   it('GET /api/instances returns array', async () => {
-    let port = process.env.PORTAL_PORT;
+    let port = process.env.PORTAL_TEST_PORT;
     if (!port) return;
     BASE = `http://127.0.0.1:${port}`;
 

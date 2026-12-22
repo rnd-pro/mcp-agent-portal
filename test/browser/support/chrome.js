@@ -1,6 +1,6 @@
 // Dependency-free browser driver for the browser checks: a local headless Chrome (muted, temporary profile)
-// over the DevTools protocol through the existing `ws` dependency. CHROME_PATH selects the browser binary,
-// CHROME_DEBUG_PORT the debugging port (default: any free port).
+// over the DevTools protocol through the existing `ws` dependency. CHROME_PATH selects the browser binary;
+// the debugging port is always a free one.
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -33,12 +33,12 @@ async function waitFor(read, timeoutMs, label) {
 }
 
 /**
- * The debugging port once Chrome answers on it: the fixed CHROME_DEBUG_PORT, or the one Chrome wrote to its profile.
+ * The debugging port once Chrome answers on it: the free port Chrome chose and wrote to its profile.
  * @param {string} profile
  */
 async function readDebugPort(profile) {
   let portFile = path.join(profile, 'DevToolsActivePort');
-  let port = process.env.CHROME_DEBUG_PORT || (fs.existsSync(portFile) && fs.readFileSync(portFile, 'utf8').split('\n')[0]);
+  let port = fs.existsSync(portFile) && fs.readFileSync(portFile, 'utf8').split('\n')[0];
   if (!port) return null;
   try {
     let response = await fetch(`http://127.0.0.1:${port}/json/version`);
@@ -54,7 +54,7 @@ async function readDebugPort(profile) {
 export async function launchChrome(executable) {
   let profile = fs.mkdtempSync(path.join(os.tmpdir(), 'portal-browser-check-'));
   let chrome = spawn(executable, [
-    `--remote-debugging-port=${process.env.CHROME_DEBUG_PORT || 0}`,
+    '--remote-debugging-port=0',
     `--user-data-dir=${profile}`,
     '--headless=new',
     '--disable-gpu',

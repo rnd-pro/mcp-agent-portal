@@ -12,7 +12,6 @@ function parseArgs(argv) {
   let options = {
     cards: 1000,
     chrome: process.env.CHROME_BIN || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-    chromePort: 9355,
     waitMs: 15000,
     reportPath: path.join('tmp', 'workflow-board-browser-smoke', 'report.json'),
     viewportWidth: 1440,
@@ -22,7 +21,6 @@ function parseArgs(argv) {
     let arg = argv[index];
     if (arg === '--cards') options.cards = Math.max(1, Number(argv[++index]) || options.cards);
     else if (arg === '--chrome') options.chrome = argv[++index] || options.chrome;
-    else if (arg === '--chrome-port') options.chromePort = Number(argv[++index]) || options.chromePort;
     else if (arg === '--wait-ms') options.waitMs = Number(argv[++index]) || options.waitMs;
     else if (arg === '--report') options.reportPath = argv[++index] || options.reportPath;
     else if (arg === '--viewport') {
@@ -300,7 +298,7 @@ async function main() {
     server = await createHarnessServer(options, tempDir);
     let serverPort = server.address().port;
     chrome = spawnProcess(options.chrome, [
-      `--remote-debugging-port=${options.chromePort}`,
+      '--remote-debugging-port=0',
       `--user-data-dir=${userDataDir}`,
       '--headless=new',
       '--disable-gpu',
@@ -308,8 +306,13 @@ async function main() {
       '--no-default-browser-check',
       'about:blank',
     ]);
-    await waitFor(() => requestJson(`http://127.0.0.1:${options.chromePort}/json/version`), options.waitMs);
-    page = await createPage(options.chromePort);
+    // Chrome takes a free port and writes it to its profile.
+    let chromePort = await waitFor(async () => {
+      let [port] = fs.readFileSync(path.join(userDataDir, 'DevToolsActivePort'), 'utf8').split('\n');
+      await requestJson(`http://127.0.0.1:${port}/json/version`);
+      return port;
+    }, options.waitMs);
+    page = await createPage(chromePort);
     let errors = [];
     page.on('Runtime.exceptionThrown', (params) => {
       errors.push(params.exceptionDetails?.text || params.exceptionDetails?.exception?.description || 'Runtime exception');
