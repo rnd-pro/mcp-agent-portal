@@ -253,6 +253,10 @@ or an exhausted automatic retry limit records a visible `guard` wait. The card s
 convergence guard retains the entire wave, including children created after the original breach. See [board
 decisions and recovery](docs/autonomous-board-worktrees.md#who-decides-the-next-stage).
 
+One exception is off by default and set per board: while an executor has open checklist items, the board resumes it
+without an orchestrator turn and starts the independent audit when all are marked. See [automatic
+continuation](docs/checklist-loop.md).
+
 Card commits pass the /commit gate (`src/node/workflow-commit-gate.js`, `workflow-commit-review.js`,
 `workflow-commit-policy.js`). An audit PASS never commits, and it clears the card's `needs_audit` flag and
 its `needs_resume` flag unless the card's lease has expired. A passed audit left with blockers waits as a
