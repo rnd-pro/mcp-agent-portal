@@ -23,7 +23,7 @@ describe('Codex run guard: the Claude Code hook rules applied through Codex hook
   it('installs the guard hook for one invocation, with the trust bypass Agent Pool needs', () => {
     let controls = codexRunControls(guard(), { hookCommand: HOOK_COMMAND });
     assert.equal(controls.args[0], '-c');
-    assert.match(controls.args[1], /^hooks\.PreToolUse=\[\{ matcher = "Agent\|Task\|Bash", hooks = \[\{ type = "command", command = "node \/opt\/agent-pool\/claude-run-guard\.js" \}\] \}\]$/);
+    assert.match(controls.args[1], /^hooks\.PreToolUse=\[\{ matcher = "Agent\|Task\|Bash\|Monitor", hooks = \[\{ type = "command", command = "node \/opt\/agent-pool\/claude-run-guard\.js" \}\] \}\]$/);
     assert.equal(controls.args[2], '--dangerously-bypass-hook-trust');
     assert.equal(JSON.parse(controls.env[RUN_GUARD_ENV]).workerRun, true);
   });
