@@ -1,4 +1,4 @@
-import { Symbiote, html } from '@symbiotejs/symbiote';
+import { Symbiote } from '@symbiotejs/symbiote';
 import { getJson, isAbortError, requestSignal } from '../../common/http.js';
 import { tPortal } from '../../common/localization.js';
 import { createPanelPolling } from '../../common/panel-polling.js';
@@ -13,9 +13,11 @@ import { portalCycle } from '../../services/portal-client.js';
 import { renderTrends, renderProcessTree } from '../RuntimeControl/host-monitor.js';
 import { STATE_KEYS, widgetRows } from './widget-rows.js';
 import { WIDGET_ROUTES } from './dashboard-layout.js';
+import template, { monitorRowTemplate } from './MonitoringWidget.tpl.js';
 import '../OpsPanel/OpsPanel.js';
 
 const HOST_WIDGETS = new Set(['trends', 'tasks', 'agents', 'processes']);
+const CUSTOM_WIDGETS = new Set(['processes', 'trends', 'activity', 'graph']);
 const STREAM_KEYS = { processes: 'runtime', workspace: 'workspaces', subscription: 'quota' };
 const LOADERS = {
   processes: signal => getJson('/api/runtime', { signal }),
@@ -23,32 +25,39 @@ const LOADERS = {
   subscription: async signal => ({ quota: await readSubscription({ signal }) }),
 };
 
-function rowElement({ label, value, href, table }) {
-  if (table) {
-    let details = document.createElement('details');
-    let summary = document.createElement('summary');
-    summary.textContent = label;
-    let note = document.createElement('div');
-    note.textContent = value;
-    details.append(summary, note);
-    details.ontoggle = () => {
-      if (!details.open || details.querySelector('sn-data-table')) return;
-      let counters = /** @type {import('symbiote-ui/ui/display').DataTable} */ (document.createElement('sn-data-table'));
-      details.append(counters);
-      counters.setData(table);
-    };
-    return details;
+class MonitoringWidgetRow extends Symbiote {
+  _tableLoaded = false;
+
+  init$ = {
+    label: '',
+    value: '',
+    href: '',
+    table: null,
+    hideTable: true,
+    hideRow: false,
+    hideLink: true,
+    hidePlainLabel: false,
+  };
+
+  /** @returns {void} */
+  initCallback() {
+    this.sub('table', (table) => {
+      this._tableLoaded = false;
+      if (table && this.ref.details?.open && this.ref.table) {
+        this._tableLoaded = true;
+        this.ref.table.setData(table);
+      }
+    });
   }
-  let row = document.createElement('div');
-  row.className = 'md-row';
-  let name = document.createElement(href ? 'a' : 'span');
-  name.textContent = label;
-  if (href) name.setAttribute('href', href);
-  let metric = document.createElement('span');
-  metric.textContent = value ?? '';
-  row.append(name, metric);
-  return row;
+
+  onToggle() {
+    if (!this.ref.details?.open || this._tableLoaded || !this.$.table || !this.ref.table) return;
+    this._tableLoaded = true;
+    this.ref.table.setData(this.$.table);
+  }
 }
+MonitoringWidgetRow.template = monitorRowTemplate;
+MonitoringWidgetRow.reg('pg-monitor-row');
 
 // Panel Layout can reuse a connected element for a different widget. Reset its source and content together.
 class MonitoringWidget extends Symbiote {
@@ -62,6 +71,16 @@ class MonitoringWidget extends Symbiote {
   _suspended = false;
   _active = false;
   _resetQuota = createQuotaReset(() => this._render());
+
+  init$ = {
+    titleText: '',
+    detailsHref: '',
+    messageText: '',
+    hasIssue: false,
+    rows: [],
+    hideRows: false,
+    hideCustom: true,
+  };
 
   set widgetId(key) {
     if (this._key === key) return;
@@ -87,14 +106,19 @@ class MonitoringWidget extends Symbiote {
   }
 
   _configure() {
-    let { title, details, content, message } = this.ref;
+    let { content, customContent } = this.ref;
+    let isCustom = CUSTOM_WIDGETS.has(this._key);
     this.dataset.widget = this._key;
-    title.textContent = tPortal('monitor.' + this._key);
-    details.href = WIDGET_ROUTES[this._key];
-    message.textContent = '';
+    this.$.titleText = tPortal('monitor.' + this._key);
+    this.$.detailsHref = WIDGET_ROUTES[this._key] || '';
+    this.$.messageText = '';
+    this.$.hasIssue = false;
+    this.$.rows = [];
+    this.$.hideRows = isCustom;
+    this.$.hideCustom = !isCustom;
     content.className = 'md-content';
-    content.treeSignature = '';
-    content.replaceChildren();
+    customContent.treeSignature = '';
+    customContent.replaceChildren();
     if (this._key === 'processes' || this._key === 'trends') content.classList.add('rtc-' + this._key);
     this._resize.observe(this);
     this._sync();
@@ -134,9 +158,9 @@ class MonitoringWidget extends Symbiote {
     let key = this._key;
     if (key === 'activity' || key === 'graph') {
       let tag = key === 'activity' ? 'pg-ops-panel' : 'pg-live-orchestration';
-      let previous = this.ref.content.querySelector(tag);
+      let previous = this.ref.customContent.querySelector(tag);
       if (previous) previous.resumeLayout?.();
-      else this.ref.content.replaceChildren(document.createElement(tag));
+      else this.ref.customContent.replaceChildren(document.createElement(tag));
       return;
     }
     for (let path of STATE_KEYS[key] || []) {
@@ -169,8 +193,8 @@ class MonitoringWidget extends Symbiote {
     this._request = null;
     for (let unsubscribe of this._unsubs.splice(0)) unsubscribe();
     if (!this._resize) return;
-    if (this._key === 'graph') this.ref.content.firstElementChild?.suspendLayout?.();
-    if (this._key === 'activity') this.ref.content.replaceChildren();
+    if (this._key === 'graph') this.ref.customContent.firstElementChild?.suspendLayout?.();
+    if (this._key === 'activity') this.ref.customContent.replaceChildren();
   }
 
   async _refresh() {
@@ -194,14 +218,14 @@ class MonitoringWidget extends Symbiote {
   _render() {
     let key = this._key;
     if (key === 'subscription') this._resetQuota(this._data?.quota);
-    let { content, message } = this.ref;
+    let { customContent } = this.ref;
     let host = this._host?.data;
     let error = this._failure || (HOST_WIDGETS.has(key) && this._host?.error);
     let paths = STATE_KEYS[key] || [];
     let state = Object.fromEntries(paths.map(path => [path, stateSync.get(path)]));
     let pending = (LOADERS[key] && !this._data) || (HOST_WIDGETS.has(key) && !host)
       || (paths.length && !state[paths[0]]);
-    message.toggleAttribute('data-issue', Boolean(error));
+    this.$.hasIssue = Boolean(error);
     let text = pending ? tPortal('text.loading') : '';
     if (error) {
       let stale = key === 'subscription' ? subscriptionWindows(this._data?.quota).length > 0 : !pending;
@@ -209,26 +233,24 @@ class MonitoringWidget extends Symbiote {
     }
     let rows = widgetRows(key, state, host, this._data);
     if (!rows.length && !text && STATE_KEYS[key]) text = tPortal('monitor.empty');
-    if (message.textContent !== text) message.textContent = text;
-    if (key === 'processes') return renderProcessTree(content, host, this._data?.instances);
-    if (key === 'trends') return renderTrends(content, this._host?.history || []);
+    if (this.$.messageText !== text) this.$.messageText = text;
+    if (key === 'processes') return renderProcessTree(customContent, host, this._data?.instances);
+    if (key === 'trends') return renderTrends(customContent, this._host?.history || []);
     let signature = JSON.stringify(rows);
     if (this._signature === signature) return;
     this._signature = signature;
-    let expanded = content.querySelector('details[open]');
-    content.replaceChildren(...rows.map(rowElement));
-    let details = content.querySelector('details');
-    if (expanded && details) details.open = true;
+    this.$.rows = rows.map(({ label, value, href, table }) => ({
+      label: String(label ?? ''),
+      value: String(value ?? ''),
+      href: href || '',
+      table: table || null,
+      hideTable: !table,
+      hideRow: Boolean(table),
+      hideLink: !href,
+      hidePlainLabel: Boolean(href),
+    }));
   }
 }
 
-MonitoringWidget.template = html`
-  <a ref="details" class="md-details">
-    <span ref="title"></span>
-    <span class="material-symbols-outlined" aria-hidden="true">open_in_new</span>
-  </a>
-  <div ref="message" class="md-message" role="status"></div>
-  <div ref="content" class="md-content"></div>
-`;
-
+MonitoringWidget.template = template;
 MonitoringWidget.reg('pg-monitor-widget');

@@ -4,7 +4,6 @@ import { MAIN_SCOPE } from './orchestration/checkpoint-fold.js';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import {
-  checkFailed,
   checkPassed,
   classifyWorkflowGraph,
   DEFAULT_WORKFLOW_BOARD_ID,
@@ -10947,8 +10946,8 @@ export function createWorkflowBoardService(opts = {}) {
       let checks = getChecks(card.id);
       if (stage === 'execute' && board.id === DEFAULT_WORKFLOW_BOARD_ID
         && card.columnId === 'quality-audit' && target === 'in-progress') {
-        if (!checkFailed(checks.audit)) {
-          reworkFailures.push(createFailure('rework_authorized', 'Execution from quality audit requires a failed audit.'));
+        if (checkPassed(checks.audit)) {
+          reworkFailures.push(createFailure('rework_authorized', 'Execution from quality audit is blocked after a passed audit.'));
           return null;
         }
         // Only this orchestrator intent can use the recovery edge, including on persisted default boards.
@@ -10957,7 +10956,7 @@ export function createWorkflowBoardService(opts = {}) {
           'rework_authorized', 'has_owner_and_acceptance', 'no_active_blocker',
         ]);
         let edge = { from: card.columnId, to: target, gates };
-        let result = evaluateRequest(board, card, checks, request, edge);
+        let result = evaluateRequest(board, card, checks, { ...request, reworkAuthorized: true }, edge);
         if (!result.ok) reworkFailures.push(...result.failures);
         return result.ok ? stage : null;
       }

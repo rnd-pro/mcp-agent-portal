@@ -1,6 +1,8 @@
 const MAX_DETAIL_LENGTH = 400;
-const QUOTA_PATTERN = /usage limit|rate limit|quota (?:exceeded|exhausted)|out of credits/i;
+const QUOTA_PATTERN = /usage limit|rate limit|quota (?:exceeded|exhausted|reached)|out of credits/i;
 const RETRY_CLOCK_PATTERN = /try again at (\d{1,2}):(\d{2})\s*(AM|PM)/i;
+const RESET_DURATION_PATTERN = /resets?\s+in\s+(?:(\d+)\s*h)?\s*(?:(\d+)\s*m)?\s*(?:(\d+)\s*s)?/i;
+const ISO_UNTIL_PATTERN = /\buntil\s+(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)\b/i;
 const QUOTA_DEFAULT_WAIT_MS = 30 * 60 * 1000;
 const QUOTA_RETRY_MARGIN_MS = 60 * 1000;
 const THREAD_BUSY_PATTERN = /already has an active writer/i;
@@ -40,6 +42,18 @@ export function runErrorText(run, runtimeTasks) {
 export function quotaExhaustion(text, now) {
   let source = String(text ?? '');
   if (!QUOTA_PATTERN.test(source)) return null;
+  let duration = source.match(RESET_DURATION_PATTERN);
+  if (duration && (duration[1] || duration[2] || duration[3])) {
+    let totalMs = ((Number(duration[1] || 0) * 3600)
+      + (Number(duration[2] || 0) * 60)
+      + Number(duration[3] || 0)) * 1000;
+    if (totalMs > 0) return { retryAt: now + totalMs + QUOTA_RETRY_MARGIN_MS };
+  }
+  let until = source.match(ISO_UNTIL_PATTERN);
+  if (until) {
+    let at = Date.parse(until[1]);
+    if (Number.isFinite(at) && at > now) return { retryAt: at + QUOTA_RETRY_MARGIN_MS };
+  }
   let clock = source.match(RETRY_CLOCK_PATTERN);
   if (!clock) return { retryAt: now + QUOTA_DEFAULT_WAIT_MS };
   let hours = Number(clock[1]) % 12 + (clock[3].toUpperCase() === 'PM' ? 12 : 0);
