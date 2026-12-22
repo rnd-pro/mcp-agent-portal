@@ -338,6 +338,89 @@ describe('continuing a tracker task', () => {
     assert.match(lastPrompt(), /Approved, option B\./);
   });
 
+  it('answers the open question once when a paused task returns to New without new text', async () => {
+    harness = createHarness();
+    await harness.poll();
+    await askOwner('Continue?');
+    harness.editRow(TASK_ID, { status: 'Paused' });
+    await repeatPolls();
+    assert.equal(runCount(), 1);
+    let paused = fs.readFileSync(journalFile(), 'utf8');
+
+    harness.editRow(TASK_ID, { status: 'New' });
+    let resumed = await harness.poll();
+    assert.deepEqual(resumed.events.map(item => item.kind), ['resume']);
+    await boardTick();
+    await harness.poll();
+    assert.equal(runCount(), 2);
+    assert.equal(harness.row(TASK_ID).status, 'In progress');
+    // The process ended after the reply and before the journal recorded the resume.
+    fs.writeFileSync(journalFile(), paused);
+    harness.editRow(TASK_ID, { status: 'New' });
+    await restart();
+    await repeatPolls();
+    assert.equal(runCount(), 2);
+
+    await askOwner('And now?');
+    for (let status of ['Paused', 'New']) {
+      harness.editRow(TASK_ID, { status });
+      await repeatPolls();
+    }
+    assert.equal(runCount(), 3, 'a second pause and New answers the next question');
+  });
+
+  it('answers a question in the decision lane once when text was added during the pause', async () => {
+    harness = createHarness();
+    await harness.poll();
+    await askOwner('Which option?');
+    harness.moveCard(CARD_ID, 'needs-decision');
+    await harness.poll();
+    harness.editRow(TASK_ID, { status: 'Paused', notes: 'Option C.' });
+    await harness.settle();
+    harness.editRow(TASK_ID, { status: 'New' });
+    await harness.poll();
+    let replies = harness.service.getCard(CARD_ID).metadata.returns.filter(item => item.payload?.commentId);
+    assert.equal(replies.length, 1, 'the text is the answer; New adds no second one');
+    await repeatPolls();
+    assert.equal(runCount(), 2);
+    assert.match(lastPrompt(), /Option C\./);
+  });
+
+  it('waits for text that arrives together with New and starts one run that sees it', async () => {
+    harness = createHarness();
+    await harness.poll();
+    await askOwner('Which option?');
+    harness.editRow(TASK_ID, { status: 'Paused' });
+    await harness.poll();
+    harness.editRow(TASK_ID, { status: 'New', notes: 'Option D.' });
+    await repeatPolls();
+    assert.equal(runCount(), 1, 'the edit is still settling');
+    await harness.poll(1_500);
+    await repeatPolls();
+    assert.equal(runCount(), 2);
+    assert.match(lastPrompt(), /Option D\./);
+  });
+
+  it('only resumes on another status, and on New while a run is live', async () => {
+    harness = createHarness();
+    await harness.poll();
+    for (let status of ['Paused', 'New']) {
+      harness.editRow(TASK_ID, { status });
+      await repeatPolls();
+    }
+    assert.equal(runCount(), 1);
+    assert.equal(harness.service.getCard(CARD_ID).metadata.humanAnswer, undefined);
+
+    await askOwner('Continue?');
+    for (let status of ['Paused', 'Waiting for user']) {
+      harness.editRow(TASK_ID, { status });
+      await repeatPolls();
+    }
+    assert.equal(runCount(), 1);
+    assert.equal(harness.service.getCard(CARD_ID).metadata.humanAnswer, undefined);
+    assert.equal(harness.row(TASK_ID).status, 'Waiting for user');
+  });
+
   it('gives a task that was edited while reassigned its current text and accepts its result', async () => {
     harness = createHarness();
     await harness.poll();

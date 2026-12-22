@@ -135,6 +135,7 @@ A start status starts a task or continues it on its card. The start statuses are
 - Without a mapped `startedAt`, a session id on the row marks a started task (unless the session shares its column with the output).
 - A task assigned back to this worker continues on its card with the row's current text. If the card waits for its owner's decision, a start status counts as the answer.
 - Each status-only answer to a waiting task counts once, also when the text did not change.
+- A paused task that leaves its pause status resumes. A start status also answers the question its row shows, once; text added during the pause belongs to the same answer. Another status only resumes the task.
 
 ## Input revisions
 

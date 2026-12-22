@@ -124,6 +124,7 @@ export function taskInputFields({ fields, contextFields = [], cardFields = {}, w
  * @property {string[]} [changed] input fields changed by the event
  * @property {string} [status] the row status that caused it
  * @property {string} [assignee]
+ * @property {boolean} [answersDecision] a resume that also answers the decision the row shows
  */
 
 /**
@@ -132,6 +133,7 @@ export function taskInputFields({ fields, contextFields = [], cardFields = {}, w
  * @param {import('./queue-journal.js').JournalEntry} options.entry
  * @param {import('./tracker-rows.js').TrackerTask} options.task
  * @param {boolean} options.assignedHere
+ * @param {boolean} [options.asksToRun] the row's status starts or continues a task
  * @param {InputSnapshot} options.snapshot
  * @param {{pause: string[], cancel: string[], done?: string[]}} options.statusEvents
  * @param {string|null} options.priorityField
@@ -139,7 +141,8 @@ export function taskInputFields({ fields, contextFields = [], cardFields = {}, w
  * @param {number} options.now
  * @returns {{events: TaskEvent[], entry: import('./queue-journal.js').JournalEntry}}
  */
-export function detectTaskEvents({ entry, task, assignedHere, snapshot, statusEvents, priorityField, coalesceMs, now }) {
+export function detectTaskEvents(options) {
+  let { entry, task, assignedHere, asksToRun = false, snapshot, statusEvents, priorityField, coalesceMs, now } = options;
   let next = {
     ...entry,
   };
@@ -188,6 +191,10 @@ export function detectTaskEvents({ entry, task, assignedHere, snapshot, statusEv
         key: `${entry.taskId}:${statusEvent}:${revision}:${status}:${next.statusEvents}`,
         revision,
         status: task.status,
+        // As above, an edit that is still settling carries the answer itself.
+        ...(statusEvent === 'resume' && asksToRun && waitingForDecision && !inputChanged ? {
+          answersDecision: true,
+        } : {}),
       });
     }
   }

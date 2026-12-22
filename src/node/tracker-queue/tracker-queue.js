@@ -233,13 +233,12 @@ export function createTrackerQueue(options) {
     },
     onDelivered: delivery => dispatcher.delivered?.(delivery),
   });
-  let { inputFields, applyTaskEvents, revisionVerified } = createTaskEvents({
-    dispatcher, fields, writtenFields, options, coalesceMs, owner, journal,
-    assignedHere, acknowledge, release, now,
-  });
-
   let { asksToRun, reopens, noteStatusLeft, continuationOf } = createContinuation({
     dispatcher, fields, journal, eligibleStatuses,
+  });
+  let { inputFields, applyTaskEvents, revisionVerified } = createTaskEvents({
+    dispatcher, fields, writtenFields, options, coalesceMs, owner, journal,
+    assignedHere, asksToRun, acknowledge, release, now,
   });
 
   let writeClaim = createClaimWriter({
