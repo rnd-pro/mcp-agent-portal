@@ -4,7 +4,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { DISCUSSION_CARD_ID } from '../../src/iso/workflow-board.js';
 import { configurePortalLocalization } from '../../web/common/localization.js';
-import { keptSelection, proposalLists } from '../../web/panels/WorkflowBoard/improvement-proposals-view-model.js';
+import { keptSelection, proposalLists, trackerNotices } from '../../web/panels/WorkflowBoard/improvement-proposals-view-model.js';
 import { cardFooterChips, workflowCardDisplayTitle } from '../../web/panels/WorkflowBoard/workflow-card-presentation.js';
 
 let item = (id, values = {}) => ({
@@ -30,6 +30,39 @@ let view = {
 };
 
 describe('improvement proposals view', () => {
+  it('says why no tracker row is written and which rows it leaves alone, only while the rows are on', () => {
+    let status = {
+      enabled: true,
+      problem: {
+        code: 'write_permission_missing',
+        message: '',
+      },
+      conflicts: [
+        {
+          taskId: 'portal-proposals:one',
+          code: 'edited',
+          rows: ['7'],
+          columns: ['Status'],
+        },
+      ],
+    };
+    let [problem, conflict] = trackerNotices(status).map((notice) => notice.text);
+    assert.match(problem, /may not write/);
+    assert.match(conflict, /row 7 was changed by a person \(Status\)/);
+    assert.match(trackerNotices({
+      ...status,
+      problem: {
+        code: 'ETIMEDOUT',
+        message: 'no answer',
+      },
+      conflicts: [],
+    })[0].text, /tried again: no answer/);
+    assert.deepEqual(trackerNotices({
+      ...status,
+      enabled: false,
+    }), []);
+  });
+
   it('drops the choice of an item that changed, was decided or is gone', () => {
     let selection = new Map([['same', 1], ['changed', 1], ['deferred', 1], ['gone', 1]]);
     let kept = keptSelection(selection, [

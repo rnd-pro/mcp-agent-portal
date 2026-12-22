@@ -27,9 +27,9 @@ export const proposalsClient = {
   /**
    * @param {AbortSignal} [signal]
    */
-  list: async (signal) => (await request(PROPOSALS_ENDPOINT, {
+  list: (signal) => request(PROPOSALS_ENDPOINT, {
     signal,
-  })).items,
+  }),
 
   /**
    * One new task per item, for the exact revisions given.

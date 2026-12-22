@@ -10,10 +10,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 import { DISCUSSION_CARD_ID } from '../../src/iso/workflow-board.js';
+import { PROPOSAL_LOCALE_MESSAGES } from '../../web/common/proposal-locales.js';
 import { findChrome, launchChrome } from './support/chrome.js';
 import { startPortalFixture } from './support/portal-fixture.js';
 
 const SETTLE_MS = 3000;
+const SETTINGS = 'pg-workspace:not([hidden]) pg-settings-panel';
 const VIEW = 'pg-workspace:not([hidden]) pg-improvement-proposals';
 
 let itemScript = (finding, body) => `(() => {
@@ -60,6 +62,14 @@ describe('improvement proposals in the card inspector', { skip: chromePath ? fal
     assert.equal(result.ok, true, result.message);
     return result.item;
   };
+  let openSettings = async () => {
+    await page.open('about:blank', 100);
+    await page.open(`${fixture.base}/#settings?category=teamMemory`, SETTLE_MS);
+    await page.evaluate(`document.querySelector('${SETTINGS} [data-category="teamMemory"] .pg-settings-toggle').scrollIntoView({ block: 'center' })`);
+    await page.delay(300);
+  };
+  let toggle = (key) => `[...document.querySelectorAll('${SETTINGS} .pg-settings-toggle')]
+    .find((label) => label.textContent.trim() === ${JSON.stringify(PROPOSAL_LOCALE_MESSAGES.en[`portal.proposals.${key}`])}).querySelector('input').click()`;
   let openCard = async () => {
     await page.open('about:blank', 100);
     await page.open(`${fixture.base}/#workflow-board`, SETTLE_MS);
@@ -249,6 +259,103 @@ describe('improvement proposals in the card inspector', { skip: chromePath ? fal
     assert.deepEqual(await page.evaluate(shownButtons('Retries hide')), ['Approve and start', 'Defer', 'Reject', 'Open task']);
   });
 
+  it('shows a finding that came up again after completion', async () => {
+    let item = record({
+      finding: 'Reports time out.',
+      proposedChange: 'Stream the report.',
+    });
+    await proposals.approve({
+      items: [
+        {
+          id: item.id,
+          revision: item.revision,
+        },
+      ],
+    }, {
+      principal: owner,
+    });
+    graph.merge(`workflowCards/${stored(item.id).tasks[0].cardId}`, {
+      columnId: 'done',
+    }, 'test');
+    proposals.settledItems();
+    record({
+      finding: 'Reports time out.',
+      proposedChange: 'Stream the report.',
+      evidence: [
+        {
+          type: 'commit',
+          ref: 'abcdef9',
+        },
+      ],
+    });
+    await openCard();
+    let text = await page.evaluate(textOf('Reports time out'));
+    assert.match(text, /Done/);
+    assert.match(text, /Seen again after completion, new sources: 1/);
+    assert.deepEqual(await page.evaluate(shownButtons('Reports time out')), ['Reopen', 'Open task']);
+  });
+
+  it('switches recording and tracker rows on in the settings, each on its own', async () => {
+    let saved = async () => (await (await fetch(`${fixture.base}/api/settings`)).json()).agentPortal?.improvementProposals;
+    await openSettings();
+    await page.evaluate(toggle('rowsSetting'));
+    await page.evaluate(`document.querySelector('${SETTINGS}').ref.saveSettingsBtn.click()`);
+    await page.delay(1500);
+    assert.deepEqual(await saved(), {
+      recording: false,
+      trackerRows: {
+        enabled: true,
+      },
+    });
+    await openSettings();
+    assert.deepEqual(await page.evaluate(`[...document.querySelectorAll('${SETTINGS} [data-category="teamMemory"] .pg-settings-toggle input')]
+      .map((input) => input.checked)`), [false, true]);
+    // The next pass of this backend finds no tracker; its state is what the card shows.
+    graph.commit([
+      {
+        op: 'set',
+        path: 'improvementProposalRows',
+        value: {
+          since: Date.now(),
+          standingId: 'portal-proposals:card-1',
+          rows: {
+            'portal-proposals:card-1': {
+              taskId: 'portal-proposals:card-1',
+              confirmedAt: Date.now(),
+              shown: {},
+              sending: null,
+              conflict: {
+                code: 'edited',
+                rows: ['12'],
+                columns: ['Status'],
+              },
+            },
+          },
+          counters: {
+            updated: 0,
+            retries: 0,
+          },
+          problem: {
+            code: 'tracker_missing',
+            message: '',
+            at: Date.now(),
+            failures: 0,
+            retryAt: null,
+          },
+          syncedAt: null,
+        },
+      },
+    ], 'test');
+    await openCard();
+    let [notices, height] = await page.evaluate(`(() => {
+      let tracker = document.querySelector('${VIEW} .tracker');
+      return [tracker.innerText, tracker.getBoundingClientRect().height];
+    })()`);
+    assert.ok(height > 0, 'the notices are on screen');
+    assert.match(notices, /no tracker is configured/);
+    assert.match(notices, /Tracker row 12 was changed by a person \(Status\)/);
+  });
+
   it('fits a phone width', async () => {
     await page.viewport(390, 844);
     await openCard();
@@ -282,6 +389,11 @@ describe('improvement proposals in the card inspector', { skip: chromePath ? fal
         })()`);
         await page.delay(300);
         await shoot(`${width}-${mode}-discussion`);
+        await page.evaluate(itemScript('Reports time out', 'item.scrollIntoView({ block: \'center\' });'));
+        await page.delay(300);
+        await shoot(`${width}-${mode}-seen-again`);
+        await openSettings();
+        await shoot(`${width}-${mode}-settings`);
       }
     }
   });

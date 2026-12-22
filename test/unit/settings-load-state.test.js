@@ -100,6 +100,7 @@ function createPanel() {
     ref[`${name}Input`] = agentPortalCard.appendChild(element('input'));
   }
   ref.proposalRecordingInput = agentPortalCard.appendChild(element('input', { type: 'checkbox' }));
+  ref.proposalRowsInput = agentPortalCard.appendChild(element('input', { type: 'checkbox' }));
   Object.defineProperty(panel, 'ref', { value: ref });
   panel._renderLocaleModeOptions = (mode) => { ref.localeModeInput.value = mode; };
   return { panel, ref };
@@ -136,7 +137,7 @@ describe('Settings first load (P8)', () => {
     let loading = panel.fetchSettings();
     let request = await server.next();
     let controls = panel._settingsControls();
-    assert.equal(controls.length, 25);
+    assert.equal(controls.length, 26);
     assert.ok(controls.every((control) => control.disabled), 'every settings control is disabled while loading');
     assert.equal(ref.integrationsCard.getAttribute('aria-busy'), 'true');
 
@@ -176,6 +177,34 @@ describe('Settings first load (P8)', () => {
 });
 
 describe('Settings of the improvement proposals trial', () => {
+  it('stores the tracker rows switch apart from the recording and keeps the other row settings', () => {
+    let { panel, ref } = createPanel();
+    panel._settings = {
+      agentPortal: {
+        improvementProposals: {
+          trackerRows: {
+            enabled: true,
+            statuses: {
+              idle: 'Draft',
+            },
+          },
+        },
+      },
+    };
+    panel._applyAgentPortalSettings(panel._settings.agentPortal);
+    assert.deepEqual([ref.proposalRowsInput.checked, ref.proposalRecordingInput.checked], [true, false]);
+    ref.proposalRowsInput.checked = false;
+    assert.deepEqual(panel._readAgentPortalSettings().improvementProposals, {
+      recording: false,
+      trackerRows: {
+        enabled: false,
+        statuses: {
+          idle: 'Draft',
+        },
+      },
+    });
+  });
+
   it('shows the trial as off until it is stored as on, and saves the choice', () => {
     let { panel, ref } = createPanel();
     panel._applyAgentPortalSettings({});

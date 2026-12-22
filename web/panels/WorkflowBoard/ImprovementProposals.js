@@ -5,7 +5,7 @@ import 'symbiote-ui/ui/layout';
 import { tPortal } from '../../common/localization.js';
 import { createLatest, loadInto } from '../../common/request-scope.js';
 import { proposalsClient } from '../../services/improvement-proposals.js';
-import { commentRows, keptSelection, proposalLists, refusalText } from './improvement-proposals-view-model.js';
+import { commentRows, keptSelection, proposalLists, refusalText, trackerNotices } from './improvement-proposals-view-model.js';
 import './ProposalItem.js';
 
 // The owner's view of the permanent discussion card in the card inspector: the items with their decisions, the
@@ -18,6 +18,8 @@ export class ImprovementProposals extends Symbiote {
     hasRejected: false,
     rejectedHeader: '',
     noCurrent: false,
+    trackerNotices: [],
+    hasTrackerNotices: false,
     comments: [],
     noComments: true,
     busy: false,
@@ -87,13 +89,15 @@ export class ImprovementProposals extends Symbiote {
       proposalsClient.list(signal),
       proposalsClient.comments(this.#cardId, signal),
     ]), {
-      apply: ([items, comments]) => {
+      apply: ([{ items, trackerRows }, comments]) => {
         let changed = this.#items.filter((shown) => items.some((item) => item.id === shown.id && item.revision !== shown.revision));
         for (let { id } of changed) {
           if (this.#selection.has(id)) this.#notices.set(id, refusalText({ error: 'stale_revision' }));
         }
         this.#items = items;
         this.#selection = keptSelection(this.#selection, items);
+        this.$.trackerNotices = trackerNotices(trackerRows);
+        this.$.hasTrackerNotices = this.$.trackerNotices.length > 0;
         this.$.comments = commentRows(comments);
         this.$.noComments = !comments.length;
         this.#render();
@@ -180,6 +184,9 @@ export class ImprovementProposals extends Symbiote {
 ImprovementProposals.template = html`
 <sn-async-state ref="region" process-inner-html="false" failed-text="${tPortal('proposals.loadFailed')}" retry-text="${tPortal('text.retry')}">
   <section>
+    <div class="tracker" role="status" ${{ itemize: 'trackerNotices', '@hidden': '!hasTrackerNotices' }}>
+      <template><p class="body" ${{ textContent: 'text' }}></p></template>
+    </div>
     <p class="hint" ${{ '@hidden': '!noCurrent' }}>${tPortal('proposals.empty')}</p>
     <div class="items" ${{ itemize: 'current', 'item-tag': 'pg-proposal-item' }}></div>
     <div class="approve-selected" ${{ '@hidden': '!hasSelection' }}>
@@ -240,6 +247,12 @@ pg-improvement-proposals {
 
   .hint {
     color: var(--sn-sys-on-surface-dim);
+  }
+
+  .tracker {
+    display: grid;
+    gap: var(--sn-step-3);
+    color: var(--sn-sys-warning);
   }
 
   .body {

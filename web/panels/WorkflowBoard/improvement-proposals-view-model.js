@@ -160,3 +160,36 @@ export function commentRows(comments) {
     body: comment.body || '',
   }));
 }
+
+const TRACKER_PROBLEMS = new Set([
+  'tracker_missing',
+  'source_unsupported',
+  'workspace_missing',
+  'write_permission_missing',
+  'sign_in_required',
+  'other_installation',
+]);
+
+/**
+ * What the owner should know about the tracker rows: why none is written, and the rows left alone.
+ * @param {{ enabled: boolean, problem: { code: string, message: string } | null,
+ *   conflicts: { taskId: string, code: string, rows: string[], columns: string[] }[] }} status
+ * @returns {{ text: string }[]}
+ */
+export function trackerNotices({ enabled, problem, conflicts }) {
+  if (!enabled) return [];
+  return [
+    ...(problem ? [TRACKER_PROBLEMS.has(problem.code)
+      ? tPortal(`proposals.rows.${problem.code}`)
+      : tPortal('proposals.rows.failed', {
+        message: problem.message,
+      })] : []),
+    ...conflicts.map(({ taskId, code, rows, columns }) => tPortal(`proposals.rows.${code}`, {
+      id: taskId,
+      rows: rows.join(', '),
+      columns: columns.join(', '),
+    })),
+  ].map((text) => ({
+    text,
+  }));
+}
