@@ -10,6 +10,7 @@
 import crypto from 'node:crypto';
 import { projectTabsFor } from './project-tabs.js';
 import { requestStagePrompt } from './workflow-stage-prompt.js';
+import { boundedAnswer } from './run-answer-turns.js';
 import path from 'node:path';
 
 export const PROJECT_ORCHESTRATOR_SCHEMA = 'project-orchestrator/v1';
@@ -241,7 +242,7 @@ export function boundedPlanText(text) {
   // The stage result marker belongs to the orchestrate turn, not to the plan the executor reads.
   let value = String(text ?? '').replace(/^\s*WORKFLOW_RESULT:.*$/gim, '').trim();
   if (!value) return null;
-  return value.length > PLAN_TEXT_LIMIT ? `${value.slice(0, PLAN_TEXT_LIMIT)}\n[plan truncated]` : value;
+  return value.length > PLAN_TEXT_LIMIT ? `${boundedAnswer(value, PLAN_TEXT_LIMIT)}\n[plan truncated]` : value;
 }
 
 /**

@@ -7,6 +7,7 @@ import {
   parseTaskStateResult,
 } from './orchestration-development-map.js';
 import { extractFinalAgentResponse } from './task-router.js';
+import { answerTurns, boundedAnswer } from '../run-answer-turns.js';
 import { INVALID_SESSION_ID_MESSAGE, validSessionId } from '../session-id.js';
 import { updateChatSettings } from '../chat-events/config-events.js';
 import {
@@ -252,7 +253,7 @@ function clipFinalAgentText(text = '') {
     return { text: safe, tail, lastLine, truncated: false };
   }
   return {
-    text: safe.slice(0, FINAL_AGENT_MESSAGE_TEXT_LIMIT - 3).trimEnd() + '...',
+    text: boundedAnswer(safe, FINAL_AGENT_MESSAGE_TEXT_LIMIT - 3).trimEnd() + '...',
     tail,
     lastLine,
     truncated: true,
@@ -439,7 +440,13 @@ function normalizeFinalMarkerLine(line = '') {
   return value;
 }
 
+// The last turn that states the marker decides, so a closing remark in a later turn does not hide it.
 function finalMarkerState(text = '', marker = '') {
+  let states = answerTurns(text).map(turn => turnMarkerState(turn, marker));
+  return states.findLast(state => state.found) ?? states.at(-1);
+}
+
+function turnMarkerState(text, marker) {
   let rawLines = String(text || '').split(/\r?\n/).map(line => line.trim()).filter(Boolean);
   let lines = rawLines.map(normalizeFinalMarkerLine);
   let safeMarker = marker.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');

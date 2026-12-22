@@ -6,6 +6,7 @@
 import { appendJournalEvent, journalEventId } from '../orchestration/orchestration-journal.js';
 import { chooseReviewer, independentAuditOf, reviewVerdict, reviewerPrompt, scopeRevision } from './independent-audit.js';
 import { auditEvidence } from './audit-evidence.js';
+import { boundedAnswer } from '../run-answer-turns.js';
 
 const ENDED_TASK_STATUSES = new Set([
   'completed',
@@ -148,7 +149,7 @@ export function createAuditRunner({ service, stateGraph, deps, now }) {
     postAuditComment(card, [
       `Independent audit for ${audit.requestedBy}: ${verdict} (reviewer ${audit.reviewer}, artifacts ${audit.artifactRevision ?? 'unknown'}, scope ${audit.scopeRevision}).`,
       '',
-      findings.length > FINDINGS_LIMIT ? `${findings.slice(0, FINDINGS_LIMIT)}...` : findings,
+      findings.length > FINDINGS_LIMIT ? `${boundedAnswer(findings, FINDINGS_LIMIT)}...` : findings,
     ].join('\n'), context);
   }
 
@@ -202,13 +203,13 @@ export function createAuditRunner({ service, stateGraph, deps, now }) {
     // The reviewer may run checks but not change the work: a change of the artifacts during the review means the reviewed
     // revision is gone (another writer, or a broken guard). Either way the verdict does not count.
     let changed = await changedSince(card, audit);
-    if (changed) return markStale(card, audit, changed, { findings: findings.slice(0, FINDINGS_LIMIT) }, context);
+    if (changed) return markStale(card, audit, changed, { findings: boundedAnswer(findings, FINDINGS_LIMIT) }, context);
     let verdict = reviewVerdict(findings);
     let settled = {
       ...audit,
       status: verdict ?? 'failed',
       completedAt: now(),
-      findings: findings.slice(0, FINDINGS_LIMIT),
+      findings: boundedAnswer(findings, FINDINGS_LIMIT),
       ...(verdict ? {} : { error: 'the reviewer reported no verdict' }),
     };
     deps.writeCard(card.id, {

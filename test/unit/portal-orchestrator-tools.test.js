@@ -10,6 +10,7 @@ import {
   handlePortalOrchestratorTool,
 } from '../../src/node/proxy/portal-orchestrator-tools.js';
 import { TaskRouter } from '../../src/node/proxy/task-router.js';
+import { ANSWER_TURN_SEPARATOR } from '../../src/node/run-answer-turns.js';
 
 describe('portal orchestrator MCP tools', () => {
   let tmpDir;
@@ -1209,6 +1210,47 @@ describe('portal orchestrator MCP tools', () => {
     assert.equal(payload.finalAnswerReady, true);
     assert.equal(payload.finalAgentMessage.quality.state, 'ok');
     assert.equal(payload.finalAgentMessage.lastLine, 'WORKFLOW_RESULT: **completed**');
+  });
+
+  it('accepts the proof marker of a report that a closing turn of the same run follows', async () => {
+    let chat = sg.createChat({ name: 'Two-turn proof chat' }, 'test');
+    let taskId = 'task-two-turn-proof';
+    sg.updateChatTask(chat.id, taskId);
+    sg.set(`tasks/${taskId}`, {
+      status: 'done',
+      chatId: chat.id,
+      prompt: 'Repair the lamp. Final proof marker must be COMPLETION_PROOF:*.',
+    }, 'test');
+    let response = [
+      'The lamp is repaired.\nCOMPLETION_PROOF:PASS',
+      'The background task has finished. Nothing new needs action.',
+    ].join(`\n\n${ANSWER_TURN_SEPARATOR}\n\n`);
+    sg.appendChatMessage(chat.id, {
+      role: 'agent',
+      text: response,
+      taskId,
+      streaming: false,
+    });
+    proxyManager.requestFromChild = async (serverName, method, params) => ({
+      content: params.name === 'get_task_result'
+        ? [
+          { type: 'text', text: response },
+          { type: 'text', text: `__RESULT_JSON__:${JSON.stringify({ response, exitCode: 0, totalEvents: 9, toolCalls: [{ name: 'Bash' }] })}` },
+        ]
+        : [{ type: 'text', text: JSON.stringify({ tasks: [], staleProcesses: [] }) }],
+    });
+
+    let result = await handlePortalOrchestratorTool(
+      proxyManager,
+      'get_chat_task_result',
+      { chatId: chat.id, taskId },
+      'test',
+      { stateGraph: sg },
+    );
+    let payload = JSON.parse(result.content[0].text);
+
+    assert.equal(payload.finalAnswerReady, true);
+    assert.match(payload.finalAgentMessage.text, /The lamp is repaired\./);
   });
 
   it('allows required proof marker rendered as a markdown heading', async () => {

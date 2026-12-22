@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { DEFAULT_WORKFLOW_BOARD_ID } from '../../src/iso/workflow-board.js';
+import { ANSWER_TURN_SEPARATOR } from '../../src/node/run-answer-turns.js';
 import { closeTestBoard, openTestBoard, plantCard } from './support/workflow-board-fixture.js';
 
 // An orchestrator turn can end `completed` in Agent Pool while its final text reports a blocked result. That turn
@@ -121,6 +122,28 @@ describe('a completed orchestrator turn that reports a blocked result', () => {
     assert.equal(card.columnId, 'in-progress', 'the card stays in place');
     assert.equal(runsOf(id).length, runsBefore, 'no execute run starts on the audited change');
     assert.equal(delegations.length, 0);
+  });
+
+  it('keeps the blocked report when a finished background task added a closing remark', async () => {
+    let id = 'completed-blocked-remark';
+    plantHeldCard(id, [
+      {
+        taskId: 'task-of-an-earlier-run',
+        text: 'WORKFLOW_RESULT: blocked\nESCALATION_DETAIL: an earlier run waited for a key',
+      },
+      {
+        taskId: `task-${id}`,
+        text: [
+          'WORKFLOW_RESULT: completed\nESCALATION_DETAIL: an interim turn',
+          'WORKFLOW_RESULT: blocked\nESCALATION_DETAIL: the lamp needs a new shade',
+          'The background task has finished. Nothing new needs action.',
+        ].join(`\n\n${ANSWER_TURN_SEPARATOR}\n\n`),
+      },
+    ]);
+
+    await reconcileCompletedTurn(id);
+
+    assert.equal(board.service.getCard(id).metadata.escalation?.lastEscalation?.detail, 'the lamp needs a new shade');
   });
 
   it('raises no escalation when the completed turn reports completed', async () => {

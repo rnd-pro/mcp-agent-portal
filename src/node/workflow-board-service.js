@@ -152,6 +152,7 @@ import {
   taskWorkerState,
 } from './workflow-run-liveness.js';
 import { auditVerdict, lastWorkflowResult, nextStageRequest } from './workflow-run-markers.js';
+import { boundedAnswer, decidingTurn } from './run-answer-turns.js';
 import { projectReviewFacts } from './workflow-review-facts.js';
 import { quotaExhaustion, runErrorText, threadBusy } from './workflow-run-error.js';
 import { activeGroup, checkedModelChoice, executionOptions } from './resource-policy/execution-groups.js';
@@ -6123,13 +6124,18 @@ export function createWorkflowBoardService(opts = {}) {
     return workerFinalAnswer(run, runtimeTasks)?.text ?? null;
   }
 
+  // The turn of the final answer whose control markers decide.
+  function workerDecisionText(run, runtimeTasks) {
+    return textOrNull(decidingTurn(workerFinalAnswerText(run, runtimeTasks)));
+  }
+
   // Parse a typed escalation from a terminal worker run. Returns a normalized escalation for a
   // `blocked` result (typed kind, or a `needs_decision` fallback for an untyped block); null for
   // completed/needs_follow_up or when no signal exists. Wrapped so a parse failure never breaks
   // reconcile — an unparseable block degrades to no escalation, not a thrown reconcile.
   function parseRunEscalation(run, runtimeTasks, opts = {}) {
     try {
-      let text = workerFinalAnswerText(run, runtimeTasks);
+      let text = workerDecisionText(run, runtimeTasks);
       let fromAuditColumn = Boolean(opts.fromAuditColumn);
       if (!text) {
         if (!opts.terminalBlocked) return null;
@@ -6281,7 +6287,7 @@ export function createWorkflowBoardService(opts = {}) {
   // common no-marker reconcile pass. Wrapped so a parse failure degrades to null, never a thrown reconcile.
   function computeIntermediateReturn(card, run, runtimeTasks, currentNow) {
     try {
-      let text = workerFinalAnswerText(run, runtimeTasks);
+      let text = workerDecisionText(run, runtimeTasks);
       if (!text) return null;
       let match = text.match(RETURN_MARKER_PATTERN);
       if (!match) return null;
@@ -7068,7 +7074,7 @@ export function createWorkflowBoardService(opts = {}) {
   // DECISION: the card retires to the reject terminal, distinct from `blocked` (which escalates back) and
   // `completed` (which advances). Returns the reason string when a reject is requested, else null.
   function runRequestsReject(run, runtimeTasks) {
-    let text = workerFinalAnswerText(run, runtimeTasks) || '';
+    let text = workerDecisionText(run, runtimeTasks) || '';
     if (!text) return null;
     let result = lastWorkflowResult(text);
     if (result !== 'rejected') return null;
@@ -7080,7 +7086,7 @@ export function createWorkflowBoardService(opts = {}) {
   // auto re-engages — this is a clean DECISION: park the card in the decision lane with the question and
   // optional button choices. Returns `{ detail, options }` when requested, else null.
   function runRequestsHumanDecision(run, runtimeTasks) {
-    let text = workerFinalAnswerText(run, runtimeTasks) || '';
+    let text = workerDecisionText(run, runtimeTasks) || '';
     if (!text) return null;
     let result = lastWorkflowResult(text);
     if (result !== 'needs_human') return null;
@@ -8284,7 +8290,7 @@ export function createWorkflowBoardService(opts = {}) {
             && (run.roleRouting?.stage ?? run.routing?.stage) === 'execute'
             ? {
               artifactRevision: (await auditArtifactRevision(latestCard))?.key ?? null,
-              text: String(workerFinalAnswerText(run, runtimeTasks) ?? '').slice(0, 4000),
+              text: boundedAnswer(workerFinalAnswerText(run, runtimeTasks), 4000),
             }
             : run.verification,
           status: nextStatus,
@@ -8390,7 +8396,7 @@ export function createWorkflowBoardService(opts = {}) {
         let stage = handoffColumnId ? 'execute' : auditRequested ? 'audit' : null;
         let waiting = null;
         if (terminal && isOrchestratorRun(run) && run.projectOrchestrator) {
-          let answer = workerFinalAnswerText(run, runtimeTasks) ?? '';
+          let answer = workerDecisionText(run, runtimeTasks) ?? '';
           let requested = answer.match(/^WAIT_FOR: *([^|\n]+)\| *(.+)$/m);
           if (requested && !stage && !stageFailures.length && nextStatus === 'completed') {
             let own = new Set([run.id, latestCard.id, ...uniqueArray(run.taskIds)]);
@@ -10010,7 +10016,7 @@ export function createWorkflowBoardService(opts = {}) {
     let answer = run && workerFinalAnswer(run, tasks);
     let block = answer && workAnswerBlock(run.id, answer);
     if (!block) return null;
-    let text = block.includes(answer.text) ? answer.text : answer.text.slice(0, 4000);
+    let text = block.includes(answer.text) ? answer.text : boundedAnswer(answer.text, 4000);
     return { runId: run.id, text, block };
   }
 
@@ -10379,7 +10385,7 @@ export function createWorkflowBoardService(opts = {}) {
       && audit.auditRevision.scopeRevision === scopeRevision(card));
     let evidence = executionEvidence(card, revision);
     let answer = executor && revision && executor.verification?.artifactRevision === revision
-      ? String(workerFinalAnswerText(executor, tasks) ?? '').slice(0, 4000) : null;
+      ? boundedAnswer(workerFinalAnswerText(executor, tasks), 4000) : null;
     evidence.executorClaims = promptEvidenceReports(evidence.executorClaims,
       answer ? { runId: executor.id, text: answer } : null);
     let report = {
@@ -10392,7 +10398,7 @@ export function createWorkflowBoardService(opts = {}) {
       latestAudit: audit ? {
         runId: audit.id, status: audit.status, matchesCurrentArtifact: matches,
         verdict: matches ? auditRunVerdict(audit, tasks) : null,
-        findings: matches ? String(workerFinalAnswerText(audit, tasks) ?? '').slice(0, 4000) : null,
+        findings: matches ? boundedAnswer(workerFinalAnswerText(audit, tasks), 4000) : null,
       } : null,
       executionEvidence: evidence,
     };

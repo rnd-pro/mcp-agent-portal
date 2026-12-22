@@ -1,3 +1,5 @@
+import { boundedAnswer } from './run-answer-turns.js';
+
 export const ROLE_STAGES = Object.freeze(['execute', 'audit']);
 
 export const ROLE_SOURCES = Object.freeze(['orchestrator', 'assigned', 'specialty', 'fallback']);
@@ -195,7 +197,7 @@ export function workAnswerBlock(runId, answer) {
       parts.push(`Read the full answer with get_chat_messages ${page}. Verify the agent role and task ID before using it.`);
     }
     parts.push('Preview only. If the full response is unavailable, report missing evidence and request it before a verdict.');
-    text = text.slice(0, WORK_PREVIEW_LIMIT);
+    text = boundedAnswer(text, WORK_PREVIEW_LIMIT);
   }
   return [...parts, '<<<', text, '>>>'].join('\n');
 }

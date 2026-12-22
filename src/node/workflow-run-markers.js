@@ -1,3 +1,5 @@
+import { decidingTurn } from './run-answer-turns.js';
+
 const RESULT_LINE_PATTERN = /^[ \t]*WORKFLOW_RESULT:[ \t]*([a-z_]+)/gim;
 const PROOF_LINE_PATTERN = /^[ \t]*(?:COMPLETION_PROOF|RELEASE_AUTH_PACKET)[ \t]*:[ \t]*(PASS|FAIL)\b/gim;
 const NEXT_STAGE_LINE_PATTERN = /^NEXT_STAGE[ \t]*:[ \t]*(execute|audit)$/i;
@@ -24,7 +26,7 @@ export function auditVerdict(text) {
  * @returns {string|null}
  */
 export function lastWorkflowResult(text) {
-  let matches = [...String(text ?? '').matchAll(RESULT_LINE_PATTERN)];
+  let matches = [...decidingTurn(text).matchAll(RESULT_LINE_PATTERN)];
   return matches.length ? matches.at(-1)[1].toLowerCase() : null;
 }
 
@@ -34,7 +36,7 @@ export function lastWorkflowResult(text) {
  * @returns {string[]}
  */
 export function proofLineVerdicts(text) {
-  return [...String(text ?? '').matchAll(PROOF_LINE_PATTERN)].map(match => match[1].toLowerCase());
+  return [...decidingTurn(text).matchAll(PROOF_LINE_PATTERN)].map(match => match[1].toLowerCase());
 }
 
 /**
@@ -43,7 +45,7 @@ export function proofLineVerdicts(text) {
  * @returns {string|null}
  */
 export function nextStageRequest(text) {
-  let lines = String(text ?? '').trimEnd().split(/\r?\n/);
+  let lines = decidingTurn(text).trimEnd().split(/\r?\n/);
   let match = NEXT_STAGE_LINE_PATTERN.exec(lines.pop().trimStart());
   if (!match) return null;
   let fence = null;
