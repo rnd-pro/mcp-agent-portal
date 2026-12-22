@@ -6,6 +6,8 @@
 // Every record goes to the journal with a deterministic id, so a retried event is applied once.
 import { journalEventId } from './orchestration-journal.js';
 import { projectTabsFor } from '../project-tabs.js';
+import { boardProgress } from '../tracker-queue/board-progress.js';
+import { RUNNING_RUN_STATUSES } from '../workflow-run-liveness.js';
 
 const TRACKER_PAUSE_REASON = 'Paused in the tracker.';
 const DOCS_LINK = /\/document\/d\/([A-Za-z0-9_-]{10,})/;
@@ -71,6 +73,10 @@ export function createMainIntake({
     let board = service.ensureBoard(card.boardId);
     let column = board.columns?.find(item => item.id === card.columnId);
     return column?.automation?.action === 'close' ? (column.automation.closeKind ?? 'done') : null;
+  }
+
+  function isClosed(card) {
+    return Boolean(closedKind(card));
   }
 
   function endpoint(card, taskId = null) {
@@ -304,6 +310,38 @@ export function createMainIntake({
     };
   }
 
+  function hasLiveRun(card) {
+    return service.getRunsForCard(card.id).some(run => RUNNING_RUN_STATUSES.has(run.status));
+  }
+
+  // The card waits for its owner's decision, no run is live, and no reply is already on its way to the orchestrator.
+  function needsAnswer(card) {
+    if (hasLiveRun(card)) return false;
+    if (card.metadata?.returns?.some(item => item.payload?.commentId && !item.consumedAt)) return false;
+    let board = service.ensureBoard(card.boardId);
+    let column = board.columns?.find(item => item.id === card.columnId);
+    return boardProgress(service, card, board, column).report?.kind === 'decision';
+  }
+
+  function answerPrefix(task, revision) {
+    return `Tracker owner response on row ${task.rowKey} (revision ${revision})`;
+  }
+
+  function statusAnswer(task, revision, status) {
+    return `${answerPrefix(task, revision)}: the status was set to "${status}".`;
+  }
+
+  // The owner's answer wakes the orchestrator once per reply id.
+  function relayAnswer(card, body, replyId) {
+    let reply = service.replyToCard({
+      boardId: card.boardId,
+      cardId: card.id,
+      body,
+      replyId,
+    }, context);
+    if (reply.ok === false) throw new Error(reply.reason ?? reply.error ?? 'reply refused');
+  }
+
   // What MAIN does for each logical event; each returns the acknowledgement written to the row.
   let handlers = {
     async requirement_change(card, task, event, affectsWork = true) {
@@ -367,16 +405,11 @@ export function createMainIntake({
       };
     },
     async owner_response(card, task, event) {
-      let answer = `Tracker owner response on row ${task.rowKey} (revision ${event.revision}): ${event.fingerprint
-        ? `the task was updated (${(event.changed ?? []).join(', ')}).`
-        : `the status was set to "${event.status}".`}`;
-      let reply = service.replyToCard({
-        boardId: card.boardId,
-        cardId: card.id,
-        body: answer,
-        replyId: `tracker:${task.taskId}:${event.revision}`,
-      }, context);
-      if (reply.ok === false) throw new Error(reply.reason ?? reply.error ?? 'reply refused');
+      let answer = event.fingerprint
+        ? `${answerPrefix(task, event.revision)}: the task was updated (${(event.changed ?? []).join(', ')}).`
+        : statusAnswer(task, event.revision, event.status);
+      // The event key tells two answers at one input revision apart and stays the same when a poll is repeated.
+      relayAnswer(card, answer, `tracker:${event.key}`);
       let onlyContext = Boolean(event.changed?.length) && event.changed.every(name => contextFields.includes(name));
       if (event.fingerprint) await handlers.requirement_change(card, task, event, !onlyContext);
       return {
@@ -398,10 +431,12 @@ export function createMainIntake({
         note: `Paused by ${owner ?? 'MAIN'}; a running stage finishes, nothing new starts.`,
       };
     },
-    async resume(card) {
-      service.resumeWorkItem({ cardId: card.id, reason: TRACKER_PAUSE_REASON }, context);
+    async resume(card, task, event) {
+      let resumed = service.resumeWorkItem({ cardId: card.id, reason: TRACKER_PAUSE_REASON }, context).card ?? card;
+      let answered = Boolean(event.answersDecision) && needsAnswer(resumed);
+      if (answered) relayAnswer(resumed, statusAnswer(task, event.revision, event.status), `tracker:${event.key}`);
       return {
-        note: `Resumed by ${owner ?? 'MAIN'}.`,
+        note: `Resumed by ${owner ?? 'MAIN'}${answered ? '; the new status answers the open question' : ''}.`,
       };
     },
     async cancellation(card) {
@@ -486,18 +521,52 @@ export function createMainIntake({
   }
 
   /**
-   * A reassigned task claimed here again continues.
+   * A task claimed again continues on its card: the pause of the tracker ends, and a revision the card has not
+   * taken brings the row's current text and reopens a closed card. When that starts no run, a card that was closed
+   * or waits for the owner's decision gets the owner's request as a reply, which wakes its orchestrator. Both are
+   * applied once per revision and claim, so a restart before the dispatch is journaled repeats nothing.
    * @param {object} card
+   * @param {object} task
+   * @returns {Promise<{card: object, held: string|null}>} `held`: why a reopened card has not started yet
    */
-  function resumeReclaimed(card) {
-    if (!card.blockers?.includes(REASSIGNED_PAUSE_REASON)) return;
-    service.resumeWorkItem({ cardId: card.id, reason: REASSIGNED_PAUSE_REASON }, context);
+  async function continueTask(card, task) {
+    for (let reason of [REASSIGNED_PAUSE_REASON, TRACKER_PAUSE_REASON]) {
+      if (card.blockers?.includes(reason)) card = service.resumeWorkItem({ cardId: card.id, reason }, context).card;
+    }
+    card = syncResultDocument(card, task);
+    let replyId = `tracker:${task.taskId}:claim:${task.claim?.token ?? task.revision}`;
+    let tracker = card.metadata?.tracker ?? {};
+    let closed = isClosed(card);
+    let held = null;
+    if (task.revision > (tracker.revision ?? 0)) {
+      let applied = await service.applyInputRevision({
+        cardId: card.id,
+        revision: task.revision,
+        fingerprint: task.fingerprint,
+        affectsWork: closed || tracker.fingerprint !== task.fingerprint,
+        ...cardContent(task),
+        reason: `The tracker task was claimed again with status "${task.claimedStatus ?? task.status}" (revision ${task.revision}).`,
+      }, context);
+      if (applied.ok === false) throw new Error(applied.reason ?? applied.error ?? 'revision refused');
+      card = cardOrNull(card.id) ?? applied.card;
+      if (closed && isClosed(card)) throw new Error(`Card ${card.id} is closed and its board has no column to reopen it in.`);
+      if (closed && applied.orchestration?.ok === false) held = applied.orchestration.reason ?? 'the board holds it';
+    }
+    if ((held && !hasLiveRun(card)) || (task.asksToRun && needsAnswer(card))) {
+      relayAnswer(card, statusAnswer(task, task.revision, task.claimedStatus ?? task.status), replyId);
+      card = cardOrNull(card.id) ?? card;
+    }
+    return {
+      card,
+      held,
+    };
   }
 
   return {
     ready,
     apply,
     delivered,
-    resumeReclaimed,
+    continueTask,
+    isClosed,
   };
 }
