@@ -7023,10 +7023,19 @@ export function createWorkflowBoardService(opts = {}) {
   }
 
   function undecidedTurn(card, metadata, run, ts, repeated = false) {
-    let detail = repeated ? 'The previous plan was repeated.' : 'The turn ended without a stage decision.';
-    return blockOrchestratorMetadata({ ...card, metadata }, detail, {
-      cause: repeated ? 'duplicate_plan' : 'undecided', runId: run.id,
-    }, ts);
+    let detail = 'The turn ended without a stage decision.';
+    let cause = 'undecided';
+    if (repeated) {
+      detail = 'The previous plan was repeated.';
+      cause = 'duplicate_plan';
+    } else if (run.stageIntent) {
+      let changed = run.stageIntent.revisions ? changedDecisionParts(run.stageIntent, card) : [];
+      detail = `The recorded ${run.stageIntent.stage} request no longer applies. ` + (changed.length
+        ? `Changed after the request: ${changed.join(', ')}.`
+        : 'The run lost its claim on the card, or other work of the card was already active.');
+      cause = 'stage_request_outdated';
+    }
+    return blockOrchestratorMetadata({ ...card, metadata }, detail, { cause, runId: run.id }, ts);
   }
 
   function commitDecisionNote(decision) {
@@ -10934,12 +10943,32 @@ export function createWorkflowBoardService(opts = {}) {
     ])).digest('hex');
   }
 
-  function stageDecisionRevision(card) {
-    return crypto.createHash('sha256').update(JSON.stringify([
-      stageScopeRevision(card), card.columnId, card.blockers,
-      card.metadata?.modelChoice ?? null, card.metadata?.humanAnswer ?? null, card.metadata?.handoff ?? null,
-      card.metadata?.testingDecision ?? null, card.metadata?.roleChoice ?? null,
-    ])).digest('hex');
+  // What a recorded stage request was decided on, one digest per named part. The role and model choices are
+  // not part of it: the next stage reads them from the card when it starts, so a later choice applies.
+  function stageDecisionRevisions(card) {
+    let parts = {
+      title: card.title,
+      body: card.body,
+      'acceptance criteria': card.acceptanceCriteria,
+      'input revision': workRevisionOf(card),
+      column: card.columnId,
+      blockers: card.blockers,
+      'human answer': card.metadata?.humanAnswer,
+      handoff: card.metadata?.handoff,
+      'testing decision': card.metadata?.testingDecision,
+      'project or execution settings': [
+        card.projectId, card.assignedAgent, card.resourceGroup, card.provider, card.model, card.approvalMode,
+      ],
+    };
+    return Object.fromEntries(Object.entries(parts).map(([name, value]) => [
+      name, crypto.createHash('sha256').update(JSON.stringify(value ?? null)).digest('hex'),
+    ]));
+  }
+
+  function changedDecisionParts(intent, card) {
+    return Object.entries(stageDecisionRevisions(card))
+      .filter(([name, revision]) => intent.revisions?.[name] !== revision)
+      .map(([name]) => name);
   }
 
   function validStageIntent(run, card) {
@@ -10947,7 +10976,7 @@ export function createWorkflowBoardService(opts = {}) {
     return Boolean(stageAuthority(run, card) && intent && ['execute', 'audit'].includes(intent.stage)
       && typeof intent.plan === 'string' && intent.plan.trim() && intent.plan.length <= PLAN_TEXT_LIMIT
       && (intent.testingMode === undefined || TESTING_MODES.includes(intent.testingMode))
-      && intent.revision === stageDecisionRevision(card) && intent.runId === run.id
+      && !changedDecisionParts(intent, card).length && intent.runId === run.id
       && intent.leaseOwner === run.leaseOwner && intent.agent === run.roleRouting?.agent
       && run.taskIds?.includes(intent.taskId));
   }
@@ -10969,7 +10998,7 @@ export function createWorkflowBoardService(opts = {}) {
       || !run.taskIds?.includes(context.verifiedTaskId) || run.roleRouting?.agent !== principal.id
       || run.cardId !== args.cardId || !stageAuthority(run, card)) return reject('stage_authority_mismatch');
     let intent = {
-      runId: run.id, leaseOwner: run.leaseOwner, revision: stageDecisionRevision(card),
+      runId: run.id, leaseOwner: run.leaseOwner, revisions: stageDecisionRevisions(card),
       agent: principal.id, taskId: context.verifiedTaskId, stage: args.stage, plan: args.plan,
       ...(args.testingMode !== undefined ? { testingMode: args.testingMode } : {}),
     };

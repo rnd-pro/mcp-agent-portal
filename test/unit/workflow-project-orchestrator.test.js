@@ -512,6 +512,46 @@ describe('project orchestrator sessions', () => {
     assert.match(card.metadata.orchestratorBlock.detail, /board_mode/);
   });
 
+  it('keeps a recorded request when the turn then chooses roles or models, and uses the later choice', async () => {
+    readyCard('chosen');
+    await service.orchestrateWorkItem({ cardId: 'chosen', force: true });
+    assert.equal(requestStage('chosen', 'execute').ok, true);
+    let update = service.updateWorkItem({
+      cardId: 'chosen',
+      patch: { metadata: { roleChoice: {
+        execute: { agent: 'ui-engineer', reason: 'It is interface work.' },
+        audit: { agent: 'code-reviewer', reason: 'It needs a code review.' },
+      } } },
+    });
+    assert.equal(update.ok, true, JSON.stringify(update));
+    await settleTurn('chosen');
+    let card = service.getCard('chosen');
+    assert.equal(card.metadata.orchestratorBlock ?? null, null);
+    assert.equal(card.columnId, 'in-progress');
+    await service.drainWorkflowQueue(board.id, {});
+    assert.equal(pool.calls.at(-1).stage, 'execute');
+    assert.equal(pool.calls.at(-1).agent_slug, 'ui-engineer');
+  });
+
+  for (let [part, change] of Object.entries({
+    body: { body: 'Another scope.' },
+    'acceptance criteria': { acceptanceCriteria: ['Another result.'] },
+    blockers: { blockers: ['Wait for the other card.'] },
+  })) {
+    it(`drops a recorded request after a change of the ${part} and names the change`, async () => {
+      readyCard('rescoped');
+      await service.orchestrateWorkItem({ cardId: 'rescoped', force: true });
+      assert.equal(requestStage('rescoped', 'execute').ok, true);
+      sg.merge('workflowCards/rescoped', change, 'test');
+      await settleTurn('rescoped');
+      let card = service.getCard('rescoped');
+      assert.equal(card.columnId, 'ready');
+      assert.equal(card.metadata.orchestratorBlock.cause, 'stage_request_outdated');
+      assert.equal(card.metadata.orchestratorBlock.detail,
+        `The recorded execute request no longer applies. Changed after the request: ${part}.`);
+    });
+  }
+
   it('does not apply an intent after a failed turn even on unchanged input', async () => {
     readyCard('failed');
     await service.orchestrateWorkItem({ cardId: 'failed', force: true });
