@@ -54,8 +54,9 @@ function progressPatch(source, fields, shown, previous = {}) {
  *   renewClaim: (entry: object, task: object|null) => Promise<'renewed'|'current'|'conflict'|'missing'>,
  *   acknowledge: (entry: object, task: object, note: string) => Promise<object>,
  *   reportAnswer: (entry: object, task: object, answer: object|null) => Promise<object>,
- *   reportPause: (entry: object, task: object) => Promise<object>, claimedShown: () => object,
- *   claimStartPatch: () => object, release: (entry: object, task: object, state: string, message: string, needsGroup?: boolean) => Promise<object>,
+ *   reportPause: (entry: object, task: object) => Promise<object>, claimedShown: (continued?: boolean) => object,
+ *   claimStartPatch: (task: object, shown: object) => object,
+ *   release: (entry: object, task: object, state: string, message: string, needsOwner?: boolean) => Promise<object>,
  *   snapshotPatch: (shown: object) => object, finishedPatch: () => object
  * }}
  */
@@ -284,15 +285,18 @@ export function createRowWriter(context) {
     return reportStage(entry, task, { progress: entry.shown?.progress, stage: PAUSED_STAGE });
   }
 
-  function claimedShown() {
-    return { progress: 0, stage: CLAIMED_STAGE };
+  // A task that continues keeps the progress its row shows.
+  function claimedShown(continued = false) {
+    return continued ? { stage: CLAIMED_STAGE } : { progress: 0, stage: CLAIMED_STAGE };
   }
 
-  function claimStartPatch() {
+  // The start date is the first start: a row that has one keeps it.
+  function claimStartPatch(task, shown) {
+    let started = String(task.fields[fields.startedAt] ?? '').trim();
     return {
       ...patches.claimed,
-      ...timePatch(fields.startedAt),
-      ...snapshotPatch(claimedShown()),
+      ...(started ? {} : timePatch(fields.startedAt)),
+      ...snapshotPatch(shown),
     };
   }
 
@@ -370,10 +374,11 @@ export function createRowWriter(context) {
    * @param {object} task
    * @param {'released'|'cancelled'|'done'} state
    * @param {string} message
+   * @param {boolean} [needsOwner] the row waits for its owner (a missing group, an unrecognised card)
    * @returns {Promise<object>}
    */
-  async function release(entry, task, state, message, needsGroup = false) {
-    let waitingForGroup = needsGroup ? patches.waiting[fields.status] || 'Waiting for user' : null;
+  async function release(entry, task, state, message, needsOwner = false) {
+    let waitingForGroup = needsOwner ? patches.waiting[fields.status] || 'Waiting for user' : null;
     let shown = {
       progress: state === 'done' ? 100 : entry.shown?.progress,
       stage: waitingForGroup ? message

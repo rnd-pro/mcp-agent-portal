@@ -22,12 +22,14 @@ import {
  * @param {string} context.owner
  * @param {ReturnType<typeof import('./queue-journal.js').createQueueJournal>} context.journal
  * @param {(task: TrackerTask) => boolean} context.assignedHere
+ * @param {(status: string) => boolean} context.asksToRun whether a status starts or continues a task
  * @param {(entry: JournalEntry, task: TrackerTask, note: string) => Promise<JournalEntry>} context.acknowledge
  * @param {(entry: JournalEntry, task: TrackerTask, state: 'released'|'cancelled'|'done', message: string) => Promise<JournalEntry>} context.release
  * @param {() => number} context.now
  */
 export function createTaskEvents(context) {
-  let { dispatcher, fields, writtenFields, options, coalesceMs, owner, journal, assignedHere, acknowledge, release, now } = context;
+  let { dispatcher, fields, writtenFields, options, coalesceMs, owner, journal } = context;
+  let { assignedHere, asksToRun, acknowledge, release, now } = context;
   let inputFields = options.inputFields ?? taskInputFields({
     fields,
     contextFields: options.contextFields,
@@ -63,6 +65,7 @@ export function createTaskEvents(context) {
         },
       },
       assignedHere: assignedHere(task),
+      asksToRun: asksToRun(task.status),
       snapshot,
       statusEvents,
       priorityField,

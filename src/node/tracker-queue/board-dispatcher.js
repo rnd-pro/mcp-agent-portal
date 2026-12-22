@@ -129,6 +129,53 @@ export function createBoardDispatcher(options) {
     }
   }
 
+  // The card that holds a task, by the identifiers the queue stored: the task and source ids in the card's tracker
+  // metadata, the card id made from the task id, and the session id on the row. A title is never evidence. The same
+  // task id from another source is another task, unless the row names that card.
+  function heldCard(task, sessionId = null) {
+    let ownId = cardIdFor(task.taskId);
+    let known = [sessionId, task.sessionId].filter(Boolean);
+    let own = Object.values(service.orchestration?.stateGraph?.get('workflowCards') ?? {}).filter(card => {
+      let tracker = card.metadata?.tracker ?? {};
+      if (tracker.taskId) {
+        return tracker.taskId === task.taskId
+          && (!tracker.sourceId || tracker.sourceId === sourceId || known.includes(card.id));
+      }
+      return card.id === ownId || known.includes(card.id);
+    });
+    let named = known.map(id => own.find(card => card.id === id)).find(Boolean);
+    let card = named ?? (own.length === 1 ? own[0] : null);
+    if (card) return { card: existingCard(card.id) ?? card, problem: null };
+    if (own.length) return { card: null, problem: `Several cards belong to this task: ${own.map(item => item.id).join(', ')}.` };
+    let other = existingCard(ownId)?.metadata.tracker;
+    return {
+      card: null,
+      problem: other ? `Card ${ownId} belongs to task "${other.taskId}" of ${other.sourceId ?? 'another source'}.` : null,
+    };
+  }
+
+  // A card found by the row or by its task id alone gets the tracker identity a created card has.
+  function syncIdentity(card, task) {
+    let tracker = card.metadata?.tracker;
+    if (tracker?.taskId === task.taskId && tracker.sourceId === sourceId) return card;
+    let updated = service.updateWorkItem({
+      cardId: card.id,
+      patch: {
+        metadata: {
+          ...card.metadata,
+          tracker: {
+            ...tracker,
+            sourceId,
+            taskId: task.taskId,
+            rowKey: task.rowKey,
+          },
+        },
+      },
+    }, context);
+    if (updated.ok === false) throw new Error(`Card ${card.id} did not take the tracker identity of ${task.taskId}.`);
+    return updated.card;
+  }
+
   function placement(task) {
     let status = (task.claimedStatus ?? task.status).toLowerCase();
     if (!autoStatuses.has(status)) {
@@ -279,20 +326,43 @@ export function createBoardDispatcher(options) {
     });
   }
 
+  function warnNotStarted(task, reason) {
+    onAlert({
+      type: 'tracker',
+      reason: 'auto_run_waiting',
+      message: `Task ${task.taskId} is on the board but has not started yet: ${reason}.`,
+      taskId: task.taskId,
+    });
+  }
+
   return {
+    locate(task, sessionId) {
+      let { card, problem } = heldCard(task, sessionId);
+      return {
+        card: card ? {
+          sessionId: card.id,
+          revision: card.metadata?.tracker?.revision ?? 0,
+          closed: main.isClosed(card),
+        } : null,
+        problem,
+      };
+    },
     async start(task) {
-      let cardId = cardIdFor(task.taskId);
+      let { card: existing, problem } = heldCard(task, task.cardId);
+      if (!problem && !existing && task.cardId) problem = `Card ${task.cardId} of this task no longer exists.`;
+      if (problem) throw new Error(problem);
+      let cardId = existing?.id ?? cardIdFor(task.taskId);
       let { related, relatedCardIds, ...fromRow } = rowCardFields(task);
-      let existing = existingCard(cardId);
       if (existing) {
-        let current = syncTaskNumber(existing, task);
+        let current = syncTaskNumber(syncIdentity(existing, task), task);
         if (fromRow.resourceGroup && fromRow.resourceGroup !== current.resourceGroup) {
           let updated = service.updateWorkItem({ cardId, patch: { resourceGroup: fromRow.resourceGroup } }, context);
           if (updated.ok === false) throw new Error('The card rejected its resource group.');
           current = updated.card;
         }
-        main.resumeReclaimed(current);
-        takeIntake(task, current);
+        let continued = await main.continueTask(current, task);
+        takeIntake(task, continued.card);
+        if (continued.held) warnNotStarted(task, continued.held);
         return {
           sessionId: cardId,
         };
@@ -341,12 +411,7 @@ export function createBoardDispatcher(options) {
       }
       takeIntake(task, existingCard(result.card.id) ?? result.card);
       if (target.owner && result.orchestration?.ok === false) {
-        onAlert({
-          type: 'tracker',
-          reason: 'auto_run_waiting',
-          message: `Task ${task.taskId} is on the board but has not started yet: ${result.orchestration.reason}.`,
-          taskId: task.taskId,
-        });
+        warnNotStarted(task, result.orchestration.reason);
       }
       return {
         sessionId: result.card.id,
