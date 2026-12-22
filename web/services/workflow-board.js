@@ -264,9 +264,9 @@ function normalizeBoardAutomation(raw = {}) {
     stopPolicy: normalizeText(automation.stopPolicy || automation.stop_policy, 'drain'),
     publishMode: normalizeText(automation.publishMode || automation.publish_mode, 'manual'),
     defaultApprovalMode: normalizeText(automation.defaultApprovalMode || automation.default_approval_mode, 'plan'),
-    globalParallelLimit: Number.isFinite(Number(automation.globalParallelLimit ?? automation.global_parallel_limit))
-      ? Math.max(1, Math.floor(Number(automation.globalParallelLimit ?? automation.global_parallel_limit)))
-      : 8,
+    globalParallelLimit: Number(automation.globalParallelLimit ?? automation.global_parallel_limit) >= 1
+      ? Math.floor(Number(automation.globalParallelLimit ?? automation.global_parallel_limit))
+      : null,
     fallbackAgents: normalizeStringList(automation.fallbackAgents || automation.fallback_agents || automation.agents),
     manualGateOverride: Boolean(automation.manualGateOverride || automation.manual_gate_override),
     leaseTtlMs: Number.isFinite(Number(automation.leaseTtlMs ?? automation.lease_ttl_ms))

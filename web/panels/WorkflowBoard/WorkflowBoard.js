@@ -836,7 +836,7 @@ export class WorkflowBoard extends Symbiote {
       mode: valueFor('mode'),
       approvalMode: valueFor('approvalMode'),
       agents,
-      parallelLimit: Number.isFinite(parallelValue) && parallelValue > 0 ? Math.floor(parallelValue) : undefined,
+      parallelLimit: Number.isFinite(parallelValue) && parallelValue > 0 ? Math.floor(parallelValue) : null,
     };
     let board = this.#board;
     let button = form.closest('details')?.querySelector('[data-column-settings-save]');
@@ -873,7 +873,7 @@ export class WorkflowBoard extends Symbiote {
       recovery: this.ref.boardRecoverySelect.value,
       defaultApprovalMode: this.ref.boardApprovalSelect.value,
       fallbackAgents: agents,
-      ...(Number.isFinite(parallelValue) && parallelValue > 0 ? { globalParallelLimit: Math.floor(parallelValue) } : {}),
+      globalParallelLimit: Number.isFinite(parallelValue) && parallelValue > 0 ? Math.floor(parallelValue) : null,
     };
     let board = this.#board;
     let mode = this.ref.boardModeSelect.value;
@@ -1316,6 +1316,7 @@ export class WorkflowBoard extends Symbiote {
     this.ref.boardPickupSelect.value = automation.pickup || 'auto';
     this.ref.boardRecoverySelect.value = automation.recovery || 'manual';
     this.ref.boardApprovalSelect.value = automation.defaultApprovalMode || '';
+    this.ref.boardParallelInput.placeholder = tPortal('workflow.settings.parallelLimitAuto');
     this.ref.boardParallelInput.value = automation.globalParallelLimit || '';
     this.ref.boardAgentsInput.value = asArray(automation.fallbackAgents).join(', ');
   }

@@ -196,7 +196,7 @@ WbColumnHeader.template = html`
       </label>
       <label class="wb-setting-field">
         <span>${tPortal('workflow.column.parallelLimit')}</span>
-        <input class="wb-setting-control" ref="parallelLimitInput" data-column-field="parallelLimit" type="number" min="1" />
+        <input class="wb-setting-control" ref="parallelLimitInput" data-column-field="parallelLimit" type="number" min="1" placeholder="${tPortal('workflow.settings.parallelLimitAuto')}" />
       </label>
       <label class="wb-setting-field" ${{ '@hidden': '+hideCoordinator' }}>
         <span>${tPortal('workflow.column.coordinator')}</span>
