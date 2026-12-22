@@ -334,7 +334,6 @@ const ACTION_EXAMPLES = {
         action: 'orchestrate',
         mode: 'auto',
         agents: ['orchestrator'],
-        parallelLimit: 4,
       },
     },
   },
@@ -345,7 +344,6 @@ const ACTION_EXAMPLES = {
       mode: 'armed',
       automation: {
         pickup: 'auto',
-        globalParallelLimit: 8,
         fallbackAgents: ['orchestrator'],
         rootConvergence: { depth: 6, fanout: 64, runCount: 128 },
       },
@@ -546,7 +544,7 @@ export const WORKFLOW_BOARD_TOOLS = [
         columnId: { type: 'string', description: 'Initial column for create_item; the target column for update_column, define_column, and delete_column.' },
         childColumnId: { type: 'string', description: 'Initial column for child cards created by action=decompose.' },
         cwd: { type: 'string', description: 'Optional working directory for delegated workflow execution. Captured on the card at intake; it also selects the repo the card\'s isolated worktree is cut from, so a card targeting another project runs in that project\'s repo. Absent, the card falls back to its registered project path, then the board project root.' },
-        automation: { type: 'object', description: 'Column automation patch for action=update_column; board-level automation patch for action=update_board (pickup, recovery, stop policy, fallbackAgents, globalParallelLimit). For update_board it may also carry automation.rootConvergence ({depth,fanout,runCount}) to override the always-on per-root re-decomposition convergence cap (independent of the optional automation.budget cost breaker).' },
+        automation: { type: 'object', description: 'Column automation patch for action=update_column; board-level automation patch for action=update_board (pickup, recovery, stop policy, fallbackAgents, globalParallelLimit). parallelLimit (column) and globalParallelLimit (board) are optional caps on concurrent runs: leave them out so measured host and provider capacity decides, null removes one. For update_board it may also carry automation.rootConvergence ({depth,fanout,runCount}) to override the always-on per-root re-decomposition convergence cap (independent of the optional automation.budget cost breaker).' },
         owner: { type: 'string', description: 'Optional work-item owner.' },
         assignedAgent: { type: 'string', description: 'Optional preferred agent for create_item routing.' },
         acceptanceCriteria: {

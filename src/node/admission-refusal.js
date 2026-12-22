@@ -13,6 +13,7 @@
  * @property {number|null} until epoch ms when a known window ends (cooldown)
  * @property {number|null} retryAfterMs
  * @property {object|null} load host snapshot at the refusal
+ * @property {'stage'|'board'} [scope] set on a `concurrency` refusal by the board's own explicit limit
  */
 
 let textRules = [
@@ -47,6 +48,8 @@ let scopedReasons = [
   'group_capacity',
   'cooldown',
   'orchestrator_busy',
+  // Capacity is free but waiters ranked ahead hold it: the one ahead may be the next card of this pass.
+  'queued',
 ];
 
 /**
@@ -100,12 +103,12 @@ export function classifyAdmissionRefusal(source, now = Date.now()) {
 /**
  * A refusal that applies to every waiting card alike (host load, the host's agent limit, the pool's
  * concurrency limit), so an admission pass stops after it instead of asking again for each card. A
- * full resource group, a provider cooldown or a busy project orchestrator only holds back the cards
- * of that group, provider or project.
+ * full resource group, a provider cooldown, a busy project orchestrator or an explicit limit of a stage
+ * only holds back the cards of that group, provider, project or stage.
  *
  * @param {AdmissionRefusal|null} refusal
  * @returns {boolean}
  */
 export function isHostWideRefusal(refusal) {
-  return Boolean(refusal) && !scopedReasons.includes(refusal.reason);
+  return Boolean(refusal) && !refusal.scope && !scopedReasons.includes(refusal.reason);
 }

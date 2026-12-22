@@ -864,7 +864,6 @@ const DEFAULT_WORKFLOW_COLUMNS = [
       action: 'orchestrate',
       mode: 'auto',
       agents: ['orchestrator'],
-      parallelLimit: 4,
     },
   },
   {
@@ -875,7 +874,6 @@ const DEFAULT_WORKFLOW_COLUMNS = [
       action: 'execute',
       mode: 'gated',
       agents: ['backend-engineer', 'ui-engineer', 'provider-engineer', 'tooling-engineer'],
-      parallelLimit: 4,
     },
   },
   {
@@ -886,7 +884,6 @@ const DEFAULT_WORKFLOW_COLUMNS = [
       action: 'audit',
       mode: 'gated',
       agents: ['qa-engineer', 'code-reviewer'],
-      parallelLimit: 2,
     },
   },
   {
@@ -898,6 +895,7 @@ const DEFAULT_WORKFLOW_COLUMNS = [
       mode: 'gated',
       agents: ['release-manager'],
       approvalMode: 'plan',
+      // Not a capacity limit: publishing writes the shared base branch, one card at a time.
       parallelLimit: 1,
     },
   },
@@ -950,7 +948,6 @@ const DEFAULT_WORKFLOW_BOARD_AUTOMATION = {
   // settings a numeric level implies are described by `autonomyPreset(level)`.
   autonomyLevel: 5,
   defaultApprovalMode: 'plan',
-  globalParallelLimit: 8,
   orchestratorReturnCap: DEFAULT_ORCHESTRATOR_RETURN_CAP,
   fallbackAgents: ['orchestrator'],
   // A decomposed parent's own work IS the decomposition: once it spawns children, the idea is
@@ -1392,9 +1389,8 @@ export function normalizeWorkflowAutomation(input = {}) {
     skills: textArray(automation.skills),
     approvalMode: textOrNull(automation.approvalMode ?? automation.approval_mode),
     resourceGroup: textOrNull(automation.resourceGroup ?? automation.resource_group),
-    parallelLimit: Number.isFinite(Number(automation.parallelLimit ?? automation.parallel_limit))
-      ? Math.max(1, Math.floor(Number(automation.parallelLimit ?? automation.parallel_limit)))
-      : undefined,
+    // Opt-in cap on the runs of the column; absent, Agent Pool's host and provider admission decides.
+    parallelLimit: positiveIntegerOrUndefined(automation.parallelLimit ?? automation.parallel_limit),
     // Occupancy WIP cap (Axis C): bounds how many cards may OCCUPY the column at once — including a
     // card that finished its run but was not advanced — whereas parallelLimit bounds only the
     // concurrently RUNNING agents. Opt-in per column; absent → uncapped.
@@ -1608,7 +1604,6 @@ export function normalizeWorkflowBoardAutomation(input = {}) {
     ),
     defaultApprovalMode: textOrNull(automation.defaultApprovalMode ?? automation.default_approval_mode)
       ?? DEFAULT_WORKFLOW_BOARD_AUTOMATION.defaultApprovalMode,
-    globalParallelLimit: globalParallelLimit ?? DEFAULT_WORKFLOW_BOARD_AUTOMATION.globalParallelLimit,
     orchestratorReturnCap: orchestratorReturnCap ?? DEFAULT_WORKFLOW_BOARD_AUTOMATION.orchestratorReturnCap,
     fallbackAgents: fallbackAgents.length
       ? fallbackAgents
@@ -1622,6 +1617,8 @@ export function normalizeWorkflowBoardAutomation(input = {}) {
     // Always present (no configured:false escape): the per-root convergence cap that bounds the
     // otherwise-unbounded re-decompose loop, independent of the optional `budget`.
     rootConvergence,
+    // Opt-in cap on the runs of the board; absent, Agent Pool's host and provider admission decides.
+    ...(globalParallelLimit ? { globalParallelLimit } : {}),
     ...(leaseTtlMs ? { leaseTtlMs } : {}),
     ...(daemonFloorSignWaiver ? { daemonFloorSignWaiver } : {}),
     ...(budget ? { budget } : {}),
@@ -2505,6 +2502,63 @@ export function migrateWorkflowCardToV2(card) {
     schema: WORKFLOW_CARD_SCHEMA,
     lifecycle: normalizeWorkflowLifecycle(source.lifecycle),
     dependsOn: normalizeWorkflowDependsOn(source.dependsOn ?? source.depends_on),
+  };
+}
+
+// The parallel limits every board used to be created with, by column id and action.
+const FORMER_BOARD_PARALLEL_LIMIT = 8;
+const FORMER_STAGE_PARALLEL_LIMITS = {
+  ready: {
+    action: 'orchestrate',
+    limit: 4,
+  },
+  'in-progress': {
+    action: 'execute',
+    limit: 4,
+  },
+  'quality-audit': {
+    action: 'audit',
+    limit: 2,
+  },
+};
+
+/**
+ * One-time forward migration of a board that stored the former default parallel limits: they were saved
+ * with every board, so they stand for no choice and would remain as silent caps. A limit with another
+ * value was set on purpose and stays. A limit chosen equal to a former default looks the same as the
+ * default and is cleared too; `cleared` names each one, so it can be recorded and set again.
+ * @param {object} board
+ * @returns {{board: object, cleared: {columnId: string|null, limit: number}[]}} columnId null: the board limit
+ */
+export function clearFormerParallelLimits(board) {
+  let source = objectOrEmpty(board);
+  let cleared = [];
+  let automation = { ...objectOrEmpty(source.automation) };
+  if (Number(automation.globalParallelLimit) === FORMER_BOARD_PARALLEL_LIMIT) {
+    cleared.push({
+      columnId: null,
+      limit: FORMER_BOARD_PARALLEL_LIMIT,
+    });
+    delete automation.globalParallelLimit;
+  }
+  let columns = (Array.isArray(source.columns) ? source.columns : []).map((column) => {
+    let former = Object.hasOwn(FORMER_STAGE_PARALLEL_LIMITS, column?.id) ? FORMER_STAGE_PARALLEL_LIMITS[column.id] : null;
+    let current = objectOrEmpty(column?.automation);
+    if (!former || current.action !== former.action || Number(current.parallelLimit) !== former.limit) return column;
+    cleared.push({
+      columnId: column.id,
+      limit: former.limit,
+    });
+    let next = { ...current };
+    delete next.parallelLimit;
+    return {
+      ...column,
+      automation: next,
+    };
+  });
+  return {
+    board: cleared.length ? { ...source, automation, columns } : source,
+    cleared,
   };
 }
 
