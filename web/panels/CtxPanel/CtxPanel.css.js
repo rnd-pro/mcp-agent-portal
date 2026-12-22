@@ -1,8 +1,4 @@
 export default `
-:host {
-  display: block;
-}
-
   pg-ctx-panel {
     display: flex;
     flex-direction: column;
@@ -12,8 +8,20 @@ export default `
     padding: 0;
     font-family: var(--sn-font);
   }
+  pg-ctx-outline-item,
+  pg-ctx-line {
+    display: block;
+  }
   .pg-ctx-outline { padding: 0; }
   .pg-ctx-body { padding: 8px; }
+  .pg-outline-section[hidden],
+  .pg-ctx-lines[hidden],
+  .pg-ctx-raw[hidden],
+  .pg-ctx-sig[hidden],
+  .pg-ctx-test[hidden],
+  .pg-ctx-desc[hidden] {
+    display: none;
+  }
   pg-ctx-panel sn-empty-state {
     padding: var(--sn-space-6);
     font-style: italic;

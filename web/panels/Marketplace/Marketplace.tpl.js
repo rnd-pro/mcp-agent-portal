@@ -24,7 +24,11 @@ export default html`
 
   <div class="mp-scrollable">
     <div class="mp-tab-content" ref="installedTab">
-      <div class="mp-grid" ref="installedGrid" ${{ itemize: 'installedItems', 'item-tag': 'mp-server-card' }}></div>
+      <sn-empty-state process-inner-html="false" ${{ '@hidden': '!installedEmptyMessage' }}>
+        <span class="material-symbols-outlined" ${{ '@hidden': '!installedEmptyIcon', textContent: 'installedEmptyIcon' }}></span>
+        <span ${{ textContent: 'installedEmptyMessage' }}></span>
+      </sn-empty-state>
+      <div class="mp-grid" ref="installedGrid" ${{ '@hidden': '!!installedEmptyMessage', itemize: 'installedItems', 'item-tag': 'mp-server-card' }}></div>
     </div>
 
     <div class="mp-tab-content" ref="catalogTab" hidden>
@@ -69,7 +73,10 @@ export default html`
 <div class="mp-mode-section" ref="contextSection" hidden>
   <p class="mp-context-intro">${tPortal('marketplace.contextDescription')}</p>
   <div class="mp-scrollable">
-    <div class="mp-grid" ref="contextGrid" ${{ itemize: 'contextItems', 'item-tag': 'mp-context-card' }}></div>
+    <sn-empty-state process-inner-html="false" ${{ '@hidden': '!contextEmptyMessage' }}>
+      <span ${{ textContent: 'contextEmptyMessage' }}></span>
+    </sn-empty-state>
+    <div class="mp-grid" ref="contextGrid" ${{ '@hidden': '!!contextEmptyMessage', itemize: 'contextItems', 'item-tag': 'mp-context-card' }}></div>
   </div>
 </div>
 `;

@@ -13,7 +13,9 @@ export default html`
     <section class="wci-agent" ref="agentSection">
       <span class="wci-agent-dot" aria-hidden="true"></span>
       <span class="wci-agent-name" ref="agentName"></span>
-      <button type="button" class="wci-chat-btn" ref="chatBtn" hidden></button>
+      <sn-button class="wci-chat-btn" size="sm" ref="chatBtn" hidden process-inner-html="false">
+        <span ref="chatBtnLabel"></span>
+      </sn-button>
     </section>
     <section class="wci-metrics">
       <div class="wci-metric">
@@ -33,10 +35,12 @@ export default html`
     <section class="wci-section wci-decision-section" ref="decisionSection" hidden>
       <sn-section-header heading="${tPortal('inspector.decision')}"></sn-section-header>
       <div class="wci-decision-question" ref="decisionQuestion"></div>
-      <div class="wci-decision-options" ref="decisionOptions"></div>
+      <div class="wci-decision-options" ref="decisionOptions" ${{ itemize: 'decisionOptions', 'item-tag': 'pg-wci-decision-option' }}></div>
       <textarea class="wci-decision-text" ref="decisionText" rows="2"></textarea>
       <div class="wci-decision-actions">
-        <button type="button" class="wci-decision-btn wci-decision-send" ref="decisionSendBtn"></button>
+        <sn-button class="wci-decision-btn wci-decision-send" variant="primary" size="sm" ref="decisionSendBtn" process-inner-html="false">
+          <span ref="decisionSendLabel"></span>
+        </sn-button>
       </div>
       <div class="wci-decision-status" ref="decisionStatus" role="status" hidden></div>
     </section>
@@ -57,7 +61,7 @@ export default html`
     </section>
     <section class="wci-section" ref="executionSection" hidden>
       <sn-section-header heading="${tPortal('inspector.execution')}"></sn-section-header>
-      <div ref="executionFacts"></div>
+      <div ref="executionFacts" ${{ itemize: 'executionGroups', 'item-tag': 'pg-wci-execution-group' }}></div>
     </section>
     <section class="wci-section" ref="reviewSection" hidden>
       <sn-section-header heading="${tPortal('review.card.label')}"></sn-section-header>
@@ -66,11 +70,11 @@ export default html`
     <sn-async-state ref="detailRegion" process-inner-html="false">
       <section class="wci-section" ref="runsSection" hidden>
         <sn-section-header heading="${tPortal('inspector.runs')}"></sn-section-header>
-        <ul class="wci-runs-list" ref="runsList"></ul>
+        <ul class="wci-runs-list" ref="runsList" ${{ itemize: 'runsItems', 'item-tag': 'pg-wci-run-item' }}></ul>
       </section>
       <section class="wci-section" ref="historySection" hidden>
         <sn-section-header heading="${tPortal('inspector.history')}"></sn-section-header>
-        <ul class="wci-history-list" ref="historyList"></ul>
+        <ul class="wci-history-list" ref="historyList" ${{ itemize: 'historyItems', 'item-tag': 'pg-wci-history-item' }}></ul>
       </section>
     </sn-async-state>
     <section class="wci-section wci-body-section">

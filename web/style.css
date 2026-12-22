@@ -399,3 +399,33 @@ layout-node[node-type="panel"]:hover ::-webkit-scrollbar-thumb:hover {
   .app-topbar .topbar-center { display: none; }
   .host-controls .host-settings { position: fixed; inset: 42px 10px auto auto; }
 }
+
+.app-version-banner {
+  position: fixed;
+  inset-block-start: 0;
+  inset-inline-start: 0;
+  width: 100%;
+  padding: var(--sn-step-4);
+  background: color-mix(in srgb, var(--sn-sys-danger) 92%, var(--sn-sys-surface));
+  color: var(--sn-sys-on-surface);
+  text-align: center;
+  font-weight: 700;
+  cursor: pointer;
+  z-index: 999999;
+  box-shadow: var(--sn-shadow-md);
+}
+
+.app-version-banner[hidden] {
+  display: none;
+}
+
+.app-version-banner-icon {
+  font-size: var(--sn-text-lg);
+  vertical-align: middle;
+  margin-inline-end: var(--sn-step-2);
+}
+
+.app-version-banner-link {
+  color: inherit;
+  text-decoration: underline;
+}

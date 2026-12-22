@@ -36,31 +36,16 @@ let ICON_MAP = {
   'docker': 'directions_boat', 'git': 'edit', 'sentry': 'bug_report', 'linear': 'assignment',
 };
 
-function makeEmptyState(message, iconName = '') {
-  let node = document.createElement('sn-empty-state');
-
-  if (!iconName) {
-    node.textContent = message;
-    return node;
-  }
-
-  let icon = document.createElement('span');
-  icon.className = 'material-symbols-outlined';
-  icon.textContent = iconName;
-
-  let text = document.createElement('span');
-  text.textContent = message;
-  node.replaceChildren(icon, text);
-  return node;
-}
-
 class Marketplace extends Symbiote {
 
   init$ = {
     serverCount: 0,
     installedItems: [],
+    installedEmptyMessage: '',
+    installedEmptyIcon: '',
     catalogSections: [],
     contextItems: [],
+    contextEmptyMessage: '',
     onServerAction: (e) => {
       let host = this._getItemHost(e, 'mp-server-card');
       if (!host) return;
@@ -75,7 +60,7 @@ class Marketplace extends Symbiote {
       let host = this._getItemHost(e, 'mp-context-card');
       let btn = this._getEventButton(e);
       if (!host || !btn) return;
-      this._installContextItem(host.$.description, btn.dataset.dest, btn, host);
+      this._installContextItem(host.$.description, btn.dataset.dest, host);
     },
   };
 
@@ -156,8 +141,11 @@ class Marketplace extends Symbiote {
       this._renderCatalog();
     } catch (err) {
       console.error('[ERROR] [marketplace] Failed to load:', err);
-      this.$.installedItems = [];
-      this.ref.installedGrid.replaceChildren(makeEmptyState(tPortal('text.failedLoadMcpServers')));
+      this.set$({
+        installedItems: [],
+        installedEmptyMessage: tPortal('text.failedLoadMcpServers'),
+        installedEmptyIcon: '',
+      });
     }
   }
 
@@ -192,14 +180,19 @@ class Marketplace extends Symbiote {
 
   _renderInstalled(servers) {
     if (!servers.length) {
-      this.$.installedItems = [];
-      let grid = this.ref.installedGrid;
-      grid.replaceChildren(makeEmptyState(tPortal('text.noMcpServersInstalled'), 'inventory_2'));
+      this.set$({
+        installedItems: [],
+        installedEmptyMessage: tPortal('text.noMcpServersInstalled'),
+        installedEmptyIcon: 'inventory_2',
+      });
       return;
     }
 
-    this.ref.installedGrid.replaceChildren();
-    this.$.installedItems = servers.map(server => this._toServerItem(server.name, server, true));
+    this.set$({
+      installedEmptyMessage: '',
+      installedEmptyIcon: '',
+      installedItems: servers.map(server => this._toServerItem(server.name, server, true)),
+    });
   }
 
   _renderCatalog() {
@@ -224,7 +217,6 @@ class Marketplace extends Symbiote {
       });
     }
 
-    this.ref.catalogContent.replaceChildren();
     this.$.catalogSections = sections;
   }
 
@@ -284,10 +276,11 @@ class Marketplace extends Symbiote {
 
       card.classList.add('mp-card-removing');
       setTimeout(() => {
-        card.remove();
-        this.$.installedItems = this.$.installedItems.filter(item => item.name !== name);
-        if (!this.$.installedItems.length) {
+        let remaining = this.$.installedItems.filter(item => item.name !== name);
+        if (!remaining.length) {
           this._renderInstalled([]);
+        } else {
+          this.$.installedItems = remaining;
         }
       }, 300);
       this._installedNames.delete(name);
@@ -358,61 +351,62 @@ class Marketplace extends Symbiote {
     }
   }
   async loadOpenMemory() {
-    this.$.contextItems = [];
-    this.ref.contextGrid.replaceChildren(makeEmptyState(
-      tPortal('text.openMemoryNotConnected'),
-    ));
+    this.set$({
+      contextItems: [],
+      contextEmptyMessage: tPortal('text.openMemoryNotConnected'),
+    });
   }
 
   _renderContextItems(paths) {
     if (!paths || paths.length === 0) {
-      this.$.contextItems = [];
-      this.ref.contextGrid.replaceChildren(makeEmptyState(tPortal('text.noContextItemsFound')));
+      this.set$({
+        contextItems: [],
+        contextEmptyMessage: tPortal('text.noContextItemsFound'),
+      });
       return;
     }
 
-    this.ref.contextGrid.replaceChildren();
-    this.$.contextItems = paths.map((p) => {
-      // e.g. "rules/core-workflow.md"
-      let parts = p.split('/');
-      let category = parts.length > 1 ? parts[0] : 'general';
-      let filename = parts.pop();
-      let icon = category === 'rules' ? 'description' : category === 'workflows' ? 'sync' : category === 'templates' ? 'insert_drive_file' : 'lightbulb';
+    this.set$({
+      contextEmptyMessage: '',
+      contextItems: paths.map((p) => {
+        // e.g. "rules/core-workflow.md"
+        let parts = p.split('/');
+        let category = parts.length > 1 ? parts[0] : 'general';
+        let filename = parts.pop();
+        let icon = category === 'rules' ? 'description' : category === 'workflows' ? 'sync' : category === 'templates' ? 'insert_drive_file' : 'lightbulb';
 
-      return {
-        title: filename,
-        description: p,
-        type: category,
-        icon,
-        status: '',
-        isError: false,
-      };
+        return {
+          title: filename,
+          description: p,
+          type: category,
+          icon,
+          status: '',
+          isError: false,
+          installingProject: false,
+          installingTeam: false,
+        };
+      }),
     });
   }
 
-  async _installContextItem(itemPath, destination, btn, card) {
-    let originalNodes = [...btn.childNodes];
-    let spinner = document.createElement('span');
-    spinner.className = 'mp-spinner';
-    btn.replaceChildren(spinner);
-    btn.disabled = true;
+  async _installContextItem(itemPath, destination, card) {
+    let loadingKey = destination === 'team' ? 'installingTeam' : 'installingProject';
+    card.$[loadingKey] = true;
     card.$.status = '';
     card.$.isError = false;
-    
+
     try {
       if (destination === 'project' && !dashState.activeProjectId) {
         throw new Error(tPortal('text.noActiveProjectInstall'));
       }
-      
+
       throw new Error(tPortal('text.openMemoryUnavailable'));
-      
     } catch (err) {
       console.error(err);
       card.$.status = tPortal('text.errorWithMessage', { message: err.message });
       card.$.isError = true;
     } finally {
-      btn.replaceChildren(...originalNodes);
-      btn.disabled = false;
+      card.$[loadingKey] = false;
     }
   }
 }

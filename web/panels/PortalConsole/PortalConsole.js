@@ -9,6 +9,7 @@ import 'symbiote-ui/ui/control';
 import { tPortal } from '../../common/localization.js';
 import { createPanelPolling } from '../../common/panel-polling.js';
 import { browserLog, clearBrowserLog, hookBrowserConsole } from './browser-log.js';
+import './PortalConsoleRow.js';
 import cssLocal from './PortalConsole.css.js';
 import template, { CONSOLE_LEVELS } from './PortalConsole.tpl.js';
 
@@ -18,18 +19,14 @@ const COPIED_MS = 1400;
 
 /** @typedef {import('./browser-log.js').LogEntry} LogEntry */
 
-/**
- * @param {string} className
- * @param {string} text
- */
-function span(className, text) {
-  let node = document.createElement('span');
-  node.className = className;
-  node.textContent = text;
-  return node;
-}
-
 export class PortalConsole extends Symbiote {
+  init$ = {
+    issuesState: 'ok',
+    issuesText: '',
+    countText: '0/0',
+    logRows: [],
+  };
+
   /** @type {LogEntry[]} */
   _entries = [];
   _lastSeq = 0;
@@ -138,14 +135,11 @@ export class PortalConsole extends Symbiote {
   /** @param {LogEntry[]} entries */
   _syncSources(entries) {
     let select = /** @type {HTMLSelectElement} */ (this.ref.source);
-    let known = new Set([...select.querySelectorAll('option')].map((option) => option.value));
+    let known = new Set([...select.options].map((option) => option.value));
     for (let entry of entries) {
       if (!entry.source || known.has(entry.source)) continue;
       known.add(entry.source);
-      let option = document.createElement('option');
-      option.value = entry.source;
-      option.textContent = entry.source;
-      select.append(option);
+      select.add(new Option(entry.source, entry.source));
     }
   }
 
@@ -155,21 +149,18 @@ export class PortalConsole extends Symbiote {
     this._syncSources(all);
     let list = this._filtered(all);
     let issues = all.filter((entry) => entry.level === 'error' || entry.level === 'warn').length;
-    this.ref.issues.dataset.state = issues ? 'issues' : 'ok';
-    this.ref.issues.textContent = tPortal('console.issues', { count: issues });
-    this.ref.count.textContent = `${list.length}/${all.length}`;
 
-    this.ref.rows.replaceChildren(...list.map((entry) => {
-      let row = document.createElement('div');
-      row.className = 'pc-row';
-      row.dataset.level = entry.level;
-      row.append(
-        span('pc-time', `${entry.t.slice(11, 23)} `),
-        span('pc-source', `[${entry.source}] `),
-        document.createTextNode(entry.text),
-      );
-      return row;
-    }));
+    this.set$({
+      issuesState: issues ? 'issues' : 'ok',
+      issuesText: tPortal('console.issues', { count: issues }),
+      countText: `${list.length}/${all.length}`,
+      logRows: list.map((entry) => ({
+        level: entry.level,
+        timeText: `${entry.t.slice(11, 23)} `,
+        sourceText: `[${entry.source}] `,
+        text: entry.text,
+      })),
+    });
     if (this._follow) this.ref.rows.scrollTop = this.ref.rows.scrollHeight;
   }
 

@@ -1,8 +1,4 @@
 export default `
-:host {
-  display: block;
-}
-
 pg-graph-flows {
   display: block;
   height: 100%;
@@ -11,6 +7,15 @@ pg-graph-flows {
   color: var(--sn-sys-on-surface);
   border-left: 1px solid var(--sn-sys-outline);
   font-family: var(--sn-font);
+}
+
+pg-flow-story-item {
+  display: block;
+}
+
+pg-flow-tag-item {
+  display: inline-flex;
+  max-width: 100%;
 }
 
 .flows-shell {
@@ -54,7 +59,6 @@ pg-graph-flows sn-button .material-symbols-outlined {
 .flows-story-desc,
 .flows-story-count,
 .flows-beat-kicker,
-.flows-beat p,
 .flows-beat p {
   color: var(--sn-sys-on-surface-dim);
   font-size: 11px;
@@ -70,6 +74,10 @@ pg-graph-flows sn-button .material-symbols-outlined {
   padding: 12px;
   border-top: 1px solid var(--sn-sys-outline);
   background: var(--sn-bg-overlay);
+}
+
+.flows-beat[hidden] {
+  display: none;
 }
 
 .flows-beat h3 {

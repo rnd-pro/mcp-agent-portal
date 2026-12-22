@@ -4,7 +4,7 @@ import { workflowTaskNumber } from '../../services/workflow-task-number.js';
 import { observeText } from './observe-locales.js';
 import { readObserve, writeObserve } from './observe-api.js';
 import {
-  observeMarkup, localizeObserve, textElement, renderObservation, renderOutcome,
+  localizeObserve, textElement, renderObservation, renderOutcome,
 } from './observe-view.js';
 
 function checkedValues(root, selector) {
@@ -58,7 +58,6 @@ function requireSuccess(payload) {
  * @returns {() => void}
  */
 export function mountObserve(host) {
-  host.innerHTML = observeMarkup;
   localizeObserve(host);
   let find = selector => host.querySelector(selector);
   let action = name => find('[data-action="' + name + '"]');

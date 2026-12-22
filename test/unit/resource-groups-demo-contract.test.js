@@ -77,52 +77,55 @@ describe('resource groups demo contract', () => {
   it('renders resource group metadata with scoped agent icon colors', () => {
     let source = fs.readFileSync(path.join(ROOT, 'web/panels/GroupManager/GroupManager.js'), 'utf8');
     let templateSource = fs.readFileSync(path.join(ROOT, 'web/panels/GroupManager/GroupManager.tpl.js'), 'utf8');
+    let itemsSource = fs.readFileSync(path.join(ROOT, 'web/panels/GroupManager/GroupManagerItems.js'), 'utf8');
+    let itemsTemplateSource = fs.readFileSync(path.join(ROOT, 'web/panels/GroupManager/GroupManagerItems.tpl.js'), 'utf8');
+    let groupSource = [source, templateSource, itemsSource, itemsTemplateSource].join('\n');
     let cssSource = fs.readFileSync(path.join(ROOT, 'web/panels/GroupManager/GroupManager.css.js'), 'utf8');
     let modelSettingsSource = fs.readFileSync(path.join(ROOT, 'web/panels/GroupManager/model-settings.js'), 'utf8');
     let skillManagerSource = fs.readFileSync(path.join(ROOT, 'web/panels/SkillManager/SkillManager.js'), 'utf8');
 
     assert.ok(source.includes("import 'symbiote-ui/board'"), 'GroupManager must use the shared Kanban board package export');
     assert.ok(templateSource.includes('sn-kanban-board'), 'GroupManager must render groups through the shared Kanban board primitive');
-    assert.ok(source.includes('gm-agent-list'), 'GroupManager must show group agent ownership');
-    assert.ok(source.includes('gm-agent-card'), 'GroupManager must render agents as movable cards');
-    assert.ok(source.includes('data-agent-drop-group'), 'GroupManager must expose group agent drop zones');
+    assert.ok(groupSource.includes('gm-agent-list'), 'GroupManager must show group agent ownership');
+    assert.ok(groupSource.includes('gm-agent-card'), 'GroupManager must render agents as movable cards');
+    assert.ok(groupSource.includes('data-agent-drop-group'), 'GroupManager must expose group agent drop zones');
     assert.ok(source.includes('_moveAgent'), 'GroupManager must support moving agents between groups');
     assert.ok(source.includes('_profileDropIndex'), 'GroupManager must calculate profile drop insertion positions');
-    assert.ok(source.includes('card.draggable = !profile.inherited'), 'GroupManager must not allow inherited provider profiles to be reordered');
-    assert.ok(source.includes('gm-column-delete'), 'GroupManager column headers must expose delete, not manual save');
+    assert.ok(itemsSource.includes('this.draggable = !isInherited'), 'GroupManager must not allow inherited provider profiles to be reordered');
+    assert.ok(groupSource.includes('gm-column-delete'), 'GroupManager column headers must expose delete, not manual save');
     assert.ok(source.includes("this._mcpCall('delete_group'"), 'GroupManager must delete groups through the MCP group tool');
     assert.ok(source.includes('_requestDeleteGroup'), 'GroupManager delete must use in-app two-step confirmation');
     assert.ok(source.includes('delete_forever'), 'GroupManager armed delete must show a stronger in-app icon');
     assert.equal(source.includes('window.confirm'), false, 'GroupManager must not use browser-native delete confirmations');
     assert.equal(source.includes('confirm('), false, 'GroupManager must not call browser-native confirmation APIs');
-    assert.ok(!source.includes('gm-column-save'), 'GroupManager must not render a per-column manual save action');
+    assert.ok(!groupSource.includes('gm-column-save'), 'GroupManager must not render a per-column manual save action');
     assert.ok(source.includes('el.onchange = async'), 'GroupManager config fields must autosave on change');
-    assert.ok(source.includes('gm-agent-edit'), 'GroupManager must expose direct agent markdown editing');
+    assert.ok(groupSource.includes('gm-agent-edit'), 'GroupManager must expose direct agent markdown editing');
     assert.ok(source.includes('_openAgentMarkdown'), 'GroupManager must route agent edit actions to the markdown editor');
     assert.ok(source.includes('buildHash(\'skills\''), 'GroupManager agent edit actions must target the Skills section');
     assert.ok(source.includes('path: `.agent-portal/agents/${agentSlug}.md`'), 'GroupManager must link agents to their markdown source');
     assert.ok(source.includes('/api/agents/resource-group'), 'GroupManager must persist agent group assignments');
     assert.ok(source.includes('/api/agents?ts=${Date.now()}'), 'GroupManager must cache-bust agent routing assignments');
     assert.ok(source.includes("cache: 'no-store'"), 'GroupManager must not cache agent routing assignments');
-    assert.equal(source.includes('group.agents'), false, 'GroupManager must not read legacy group agent ownership');
-    assert.equal(source.includes('data-legacy'), false, 'GroupManager must not render legacy agent cards');
-    assert.equal(source.includes('fallback_profiles'), false, 'GroupManager must not persist legacy fallback_profiles');
+    assert.equal(groupSource.includes('group.agents'), false, 'GroupManager must not read legacy group agent ownership');
+    assert.equal(groupSource.includes('data-legacy'), false, 'GroupManager must not render legacy agent cards');
+    assert.equal(groupSource.includes('fallback_profiles'), false, 'GroupManager must not persist legacy fallback_profiles');
     assert.ok(source.includes("tPortal('groupBoard.defaultChat')"), 'GroupManager must mark the default chat agent');
-    assert.ok(source.includes('normalizeAgentColor'), 'GroupManager must validate metadata colors before applying them');
-    assert.ok(source.includes("iconWrap.style.setProperty('--gm-agent-color', color)"), 'GroupManager must pass agent markdown colors through a scoped CSS custom property');
+    assert.ok(itemsSource.includes('normalizeAgentColor'), 'GroupManager must validate metadata colors before applying them');
+    assert.ok(itemsSource.includes("this.ref.iconWrap.style.setProperty('--gm-agent-color', color)"), 'GroupManager must pass agent markdown colors through a scoped CSS custom property');
     assert.ok(source.includes('profile.label || provider'), 'GroupManager must render profile labels when demo data provides them');
     assert.ok(source.includes('providerModelIds'), 'GroupManager must derive Codex CLI model choices from provider metadata');
     assert.ok(modelSettingsSource.includes('visibleCodexModels'), 'GroupManager must filter hidden discovered Codex models');
     assert.ok(source.includes('modelReasoningEfforts'), 'GroupManager must expose model-specific reasoning choices');
     assert.ok(modelSettingsSource.includes("'max'"), 'GroupManager must include the top Claude reasoning effort option');
-    assert.ok(source.includes('data-add-reasoning'), 'GroupManager must render a provider reasoning selector in add-profile controls');
+    assert.ok(groupSource.includes('data-add-reasoning'), 'GroupManager must render a provider reasoning selector in add-profile controls');
     assert.match(cssSource, /\.gm-add-profile:not\(\[data-provider="codex"\]\):not\(\[data-provider="claude"\]\) \[data-add-reasoning\]/, 'Providers without reasoning support must keep the add-profile reasoning selector hidden');
     assert.match(cssSource, /\.gm-add-profile:not\(\[data-provider="codex"\]\) \[data-add-service-tier\]/, 'Non-Codex providers must keep the service-tier selector hidden');
     assert.ok(source.includes('reasoningEffort'), 'GroupManager must persist provider reasoning effort on profiles');
-    assert.ok(source.includes('gm-profile-meta-line'), 'GroupManager must show profile-level reasoning metadata');
-    assert.ok(source.includes('APPROVAL_MODES'), 'GroupManager must publish approval-mode choices as group config');
-    assert.ok(source.includes("approvalSelect.dataset.field = 'approval_mode'"), 'GroupManager must render group approval-mode control');
-    assert.ok(source.includes("timeoutInput.dataset.field = 'timeout'"), 'GroupManager must render group timeout control');
+    assert.ok(groupSource.includes('gm-profile-meta-line'), 'GroupManager must show profile-level reasoning metadata');
+    assert.ok(groupSource.includes('APPROVAL_MODES'), 'GroupManager must publish approval-mode choices as group config');
+    assert.ok(itemsTemplateSource.includes('data-field="approval_mode"'), 'GroupManager must render group approval-mode control');
+    assert.ok(itemsTemplateSource.includes('data-field="timeout"'), 'GroupManager must render group timeout control');
     assert.ok(source.includes('approval_mode: group.approval_mode'), 'GroupManager must persist group approval mode');
     assert.ok(source.includes('timeout: group.timeout'), 'GroupManager must persist group timeout');
     assert.match(cssSource, /--sn-kanban-columns-height: max-content;/, 'Resource Groups board must size its row by the tallest column content');
@@ -140,7 +143,10 @@ describe('resource groups demo contract', () => {
     assert.ok(skillManagerSource.includes("panel !== 'skills'"), 'SkillManager must only honor path query values on the Skills route');
     assert.ok(skillManagerSource.includes('normalizeRoutePath(params.path)'), 'SkillManager must normalize route file paths');
     assert.ok(skillManagerSource.includes('fromRoute: true'), 'SkillManager route file loads must identify route-originated selection');
-    assert.equal(source.replace("iconWrap.style.setProperty('--gm-agent-color', color);", '').includes('style.'), false, 'GroupManager must keep all non-agent-color styling in CSS');
+    let styleChecked = (source + '\n' + itemsSource)
+      .replace("this.ref.iconWrap.style.setProperty('--gm-agent-color', color);", '')
+      .replace("this.ref.iconWrap.style.removeProperty('--gm-agent-color');", '');
+    assert.equal(styleChecked.includes('style.'), false, 'GroupManager must keep all non-agent-color styling in CSS');
   });
 
   it('routes error_fallback resource group profiles through runtime provider fallback', () => {

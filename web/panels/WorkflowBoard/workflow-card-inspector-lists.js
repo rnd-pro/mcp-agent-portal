@@ -70,74 +70,45 @@ function eventTitle(event = {}) {
   return [outcome ?? event.status, event.actor, event.note].map((p) => text(p)).filter(Boolean).join(' · ');
 }
 
-function listItem(className, kind) {
-  let item = document.createElement('li');
-  item.className = className;
-  if (kind) item.dataset.kind = kind;
-  return item;
-}
-
-function span(className, value = '') {
-  let element = document.createElement('span');
-  element.className = className;
-  element.textContent = value;
-  return element;
-}
-
-function dot(className) {
-  let element = span(className);
-  element.setAttribute('aria-hidden', 'true');
-  return element;
-}
-
 /**
- * The agent passes of a card, newest first, each with its own chat link.
- * @param {HTMLElement} list
+ * The agent passes of a card, newest first, as itemize data for `pg-wci-run-item`.
  * @param {object} card
  * @param {Array<object>} runs
- * @param {(chatId: string) => void} onOpenChat
+ * @returns {Array<object>}
  */
-export function renderInspectorRuns(list, card, runs, onOpenChat) {
-  list.replaceChildren();
-  for (let run of runs) {
-    let item = listItem('wci-run-item', statusChipKind(run.status));
+export function buildInspectorRunItems(card, runs) {
+  return runs.map((run) => {
     let tokens = formatTokens(run.tokens);
     let status = run.routing?.refused ? tPortal('inspector.refused') : text(run.status);
     let effort = runReasoningEffort(run);
-    let meta = [status, text(run.routing?.model), effortLabel(effort), formatDuration(run), tokens ? tPortal('workflow.card.tokens', { tokens }) : '']
-      .filter(Boolean)
-      .join(' · ');
-    item.append(dot('wci-run-dot'), span('wci-run-agent', text(run.leaseOwner, tPortal('inspector.unassigned'))), span('wci-run-meta', meta));
-    item.title = effortParts(effort).join(' · ');
-
-    let chatId = text(run.chatId) || text(card.entityRefs?.chatId);
-    if (chatId) {
-      let chatBtn = document.createElement('button');
-      chatBtn.type = 'button';
-      chatBtn.className = 'wci-run-chat';
-      chatBtn.textContent = '↗';
-      chatBtn.title = tPortal('inspector.openChat');
-      chatBtn.setAttribute('aria-label', tPortal('inspector.openChat'));
-      chatBtn.addEventListener('click', () => onOpenChat(chatId));
-      item.append(chatBtn);
-    }
-    list.append(item);
-  }
+    let meta = [
+      status,
+      text(run.routing?.model),
+      effortLabel(effort),
+      formatDuration(run),
+      tokens ? tPortal('workflow.card.tokens', { tokens }) : '',
+    ].filter(Boolean).join(' · ');
+    return {
+      kind: statusChipKind(run.status) || '',
+      title: effortParts(effort).join(' · '),
+      agent: text(run.leaseOwner, tPortal('inspector.unassigned')),
+      meta,
+      chatId: text(run.chatId) || text(card.entityRefs?.chatId),
+    };
+  });
 }
 
 /**
- * The card's history events, newest first.
- * @param {HTMLElement} list
+ * The card's history events, newest first, as itemize data for `pg-wci-history-item`.
  * @param {Array<object>} events
+ * @returns {Array<object>}
  */
-export function renderInspectorHistory(list, events) {
-  list.replaceChildren();
-  for (let event of events) {
-    let item = listItem('wci-history-item', statusChipKind(event.status || event.label));
-    let label = span('wci-history-label', eventLabel(event));
-    let title = eventTitle(event);
-    if (title) label.title = title;
-    item.append(dot('wci-history-dot'), label, span('wci-history-actor', text(event.actor)), span('wci-history-time', relativeTime(event.timestamp)));
-    list.append(item);
-  }
+export function buildInspectorHistoryItems(events) {
+  return events.map((event) => ({
+    kind: statusChipKind(event.status || event.label) || '',
+    label: eventLabel(event),
+    title: eventTitle(event),
+    actor: text(event.actor),
+    time: relativeTime(event.timestamp),
+  }));
 }

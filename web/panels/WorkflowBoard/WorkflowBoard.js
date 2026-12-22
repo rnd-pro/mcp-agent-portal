@@ -1,4 +1,5 @@
 import { Symbiote } from '@symbiotejs/symbiote';
+import { WbColumnHeader } from './WorkflowBoardItems.js';
 import { getRoute, navigate, parseQuery } from 'symbiote-ui/layout';
 import { sharedUiStyles as cssShared } from 'symbiote-ui/ui/helpers';
 import 'symbiote-ui/ui/canvas';
@@ -70,10 +71,6 @@ const REALTIME_DEBOUNCE_MS = 200;
 const REALTIME_STATE_KEYS = ['workflowBoards', 'workflowCards', 'workflowRuns', 'workflowLeases', 'workflowTransitions', 'tasks'];
 const LAUNCH_COLUMNS = new Set(['ideas', 'backlog']);
 const ACTIVE_CONTROL_COLUMNS = new Set(['ready', 'in-progress', 'quality-audit', 'commit-publish']);
-const COLUMN_TRIGGERS = ['manual', 'on_enter', 'lease_required'];
-const COLUMN_ACTIONS = ['', 'await_human', 'classify', 'scope', 'orchestrate', 'execute', 'audit', 'publish', 'close'];
-const COLUMN_MODES = ['manual', 'gated', 'auto'];
-const COLUMN_APPROVAL_MODES = ['', 'plan', 'auto_edit', 'yolo'];
 const RESUMABLE_BOARD_MODES = new Set(['paused', 'draining', 'stopped', 'maintenance', 'recovery_only']);
 const BOARD_CONTROL_BUTTONS = {
   pause: 'pauseBoardBtn',
@@ -135,73 +132,6 @@ function eventTimestamp(event = {}) {
   return event.timestamp || event.createdAt || event.updatedAt || '';
 }
 
-function makeElement(tagName, className = '', textContent = '') {
-  let element = document.createElement(tagName);
-  if (className) element.className = className;
-  if (textContent) element.textContent = textContent;
-  return element;
-}
-
-function makeIcon(name) {
-  let icon = makeElement('span', 'material-symbols-outlined', name);
-  icon.setAttribute('aria-hidden', 'true');
-  return icon;
-}
-
-// U15: chip semantics never rely on color alone — pair an icon + label, and always set a title so an
-// icon-adjacent tooltip/label is available (not just a bare colored pill).
-function makeChip(text, kind = '', options = {}) {
-  let chip = makeElement('span', 'wb-chip');
-  if (options.icon) chip.append(makeIcon(options.icon));
-  chip.append(document.createTextNode(text));
-  if (kind) chip.dataset.kind = kind;
-  if (options.title) chip.title = options.title;
-  return chip;
-}
-
-function createButton(label, options = {}) {
-  let button = document.createElement('sn-button');
-  if (options.variant) button.setAttribute('variant', options.variant);
-  if (options.className) button.className = options.className;
-  if (options.title) {
-    button.setAttribute('title', options.title);
-    button.setAttribute('aria-label', options.title);
-  }
-  if (options.icon) button.append(makeIcon(options.icon));
-  if (label) button.append(document.createTextNode(label));
-  for (let [key, value] of Object.entries(options.dataset || {})) {
-    if (value != null) button.dataset[key] = String(value);
-  }
-  return button;
-}
-
-function createField(label, control) {
-  let field = makeElement('label', 'wb-setting-field');
-  field.append(makeElement('span', '', label), control);
-  return field;
-}
-
-function createSelect(value, options, dataset = {}, optionLabel = tEnum) {
-  let select = makeElement('select', 'wb-setting-control');
-  for (let option of options) {
-    select.append(new Option(optionLabel(option || 'default'), option));
-  }
-  select.value = options.includes(value) ? value : '';
-  for (let [key, item] of Object.entries(dataset)) select.dataset[key] = item;
-  return select;
-}
-
-function createTextInput(value, dataset = {}, options = {}) {
-  let input = document.createElement('input');
-  input.className = 'wb-setting-control';
-  input.value = value || '';
-  input.type = options.type || 'text';
-  if (options.min != null) input.min = String(options.min);
-  if (options.placeholder) input.placeholder = options.placeholder;
-  for (let [key, item] of Object.entries(dataset)) input.dataset[key] = item;
-  return input;
-}
-
 function cardHasActiveRun(card = {}) {
   return isCardActive(card);
 }
@@ -253,6 +183,8 @@ export class WorkflowBoard extends Symbiote {
   init$ = {
     modeLabel: formatMode('passive'),
     scopeLabel: tPortal('workflow.scope.home'),
+    loadChips: [],
+    boardHistoryRows: [],
   };
 
   #board = null;
@@ -334,11 +266,11 @@ export class WorkflowBoard extends Symbiote {
     });
     this.ref.policyBtn.onclick = () => openResourcePolicy(this.#board?.projectId);
     this.ref.saveBoardSettingsBtn.onclick = () => this.saveBoardSettings();
-    this.#groupToolbarControls();
     this.ref.boardView.addEventListener('sn-board-card-select', (event) => this.#onBoardCardSelect(event));
     this.ref.boardView.addEventListener('sn-board-card-action', (event) => this.#onBoardCardAction(event));
     this.ref.boardView.addEventListener('sn-board-card-drop', (event) => this.#onBoardCardDrop(event));
     this.ref.boardView.addEventListener('click', (event) => this.#onBoardHeaderClick(event));
+    this.ref.boardView.addEventListener('wb-add-parallel-stage', (event) => this.#onAddParallelStage(event));
     this.ref.kanbanViewBtn.onclick = () => this.setView('kanban');
     this.ref.graphViewBtn.onclick = () => this.setView('graph');
     this.ref.graphFitBtn.onclick = () => this.#fitGraph();
@@ -888,10 +820,12 @@ export class WorkflowBoard extends Symbiote {
       .map(item => normalizeText(item))
       .filter(Boolean);
     let parallelValue = Number(valueFor('parallelLimit'));
+    let coordinatorField = form.querySelector('[data-column-field="coordinator"]');
+    let hasCoordinator = Boolean(coordinatorField && !coordinatorField.closest('[hidden]'));
     let automation = {
       trigger: valueFor('trigger'),
       action: valueFor('action'),
-      ...(form.querySelector('[data-column-field="coordinator"]') ? {
+      ...(hasCoordinator ? {
         coordinator: valueFor('action') === 'orchestrate' ? valueFor('coordinator') : '',
       } : {}),
       executionTarget: valueFor('action') === 'orchestrate' ? valueFor('executionTarget') : '',
@@ -1193,8 +1127,9 @@ export class WorkflowBoard extends Symbiote {
       let returned = context.visibleCards.filter(card => hasMainReturn(card.raw?.metadata)
         && this.#columnById(card.columnId)?.automation?.action !== 'close');
       let picker = this.ref.mainReturns;
-      picker.replaceChildren(new Option(tPortal('workflow.handoff') + ' (' + returned.length + ')', ''));
-      for (let card of returned) picker.append(new Option(card.title, card.id));
+      picker.options.length = 0;
+      picker.add(new Option(tPortal('workflow.handoff') + ' (' + returned.length + ')', ''));
+      for (let card of returned) picker.add(new Option(card.title, card.id));
       picker.disabled = returned.length === 0;
       picker.onchange = () => {
         if (picker.value) this.selectCard(picker.value);
@@ -1292,7 +1227,7 @@ export class WorkflowBoard extends Symbiote {
     this.$.scopeLabel = tPortal('workflow.scope.none');
     this.ref.boardView.setBoard({ columns: [] });
     this.ref.boardReadout.textContent = '';
-    this.ref.loadStrip.replaceChildren();
+    this.$.loadChips = [];
     this.#syncBoardAutomationControls();
     this.#renderBoardHistory();
     this.ref.emptyState.hidden = false;
@@ -1348,48 +1283,9 @@ export class WorkflowBoard extends Symbiote {
     for (let select of optionSelects) {
       for (let option of select.options) option.textContent = tEnum(option.value || 'default');
     }
-  }
-
-  // U12: the toolbar was 7 icon-only buttons in one flat row with no grouping and no active-state
-  // indication. Re-parent the existing button refs (already created by the template) into labeled
-  // groups once at init: a mode-toggle group (Pause/Resume collapse into one control below), a
-  // destructive-automation group (Drain/Stop), and a routine-maintenance group (Import/Reconcile) —
-  // separated by a visible divider so destructive actions are not adjacent to routine ones.
-  #groupToolbarControls() {
-    let actions = this.ref.pauseBoardBtn.parentElement;
-    if (!actions || actions.dataset.wbGrouped === 'true') return;
-    actions.dataset.wbGrouped = 'true';
-
-    // U12: surface the recovery count as its own visible flag ahead of the routine status text
-    // instead of burying it in the truncating readout string.
-    let recoveryFlag = makeElement('span', 'wb-recovery-flag');
-    recoveryFlag.hidden = true;
-    recoveryFlag.setAttribute('role', 'status');
-    this.ref.boardReadout.before(recoveryFlag);
-    this.ref.boardRecoveryFlag = recoveryFlag;
-
-    let modeGroup = makeElement('div', 'wb-toolbar-group');
-    modeGroup.setAttribute('role', 'group');
-    modeGroup.setAttribute('aria-label', tPortal('workflow.toolbar.modeGroup'));
-    modeGroup.append(this.ref.pauseBoardBtn, this.ref.resumeBoardBtn);
-
-    let destructiveGroup = makeElement('div', 'wb-toolbar-group wb-toolbar-group-danger');
-    destructiveGroup.setAttribute('role', 'group');
-    destructiveGroup.setAttribute('aria-label', tPortal('workflow.toolbar.dangerGroup'));
-    destructiveGroup.append(this.ref.drainBoardBtn, this.ref.stopBoardBtn);
-
-    let maintenanceGroup = makeElement('div', 'wb-toolbar-group');
-    maintenanceGroup.setAttribute('role', 'group');
-    maintenanceGroup.setAttribute('aria-label', tPortal('workflow.toolbar.maintenanceGroup'));
-    maintenanceGroup.append(this.ref.importBtn, this.ref.reconcileBtn);
-
-    let viewToggle = actions.querySelector('.wb-view-toggle');
-    let boardSettings = this.ref.boardSettings;
-    actions.replaceChildren();
-    if (viewToggle) actions.append(viewToggle);
-    actions.append(modeGroup, destructiveGroup, maintenanceGroup);
-    if (boardSettings) actions.append(boardSettings);
-    actions.append(this.ref.policyBtn);
+    this.ref.modeGroup?.setAttribute('aria-label', tPortal('workflow.toolbar.modeGroup'));
+    this.ref.destructiveGroup?.setAttribute('aria-label', tPortal('workflow.toolbar.dangerGroup'));
+    this.ref.maintenanceGroup?.setAttribute('aria-label', tPortal('workflow.toolbar.maintenanceGroup'));
   }
 
   #syncBoardAutomationControls() {
@@ -1470,10 +1366,15 @@ export class WorkflowBoard extends Symbiote {
 
   #renderLoadStrip() {
     this.#resetQuota(this.#board?.quota);
-    this.ref.loadStrip.replaceChildren(...[
+    this.$.loadChips = [
       ...boardLoadChips(this.#board?.queue, this.#board?.systemLoad, this.#activeRunCount()),
       boardQuotaChip(this.#board?.quota),
-    ].filter(Boolean).map(chip => makeChip(chip.label, chip.kind, chip)));
+    ].filter(Boolean).map((chip) => ({
+      label: chip.label || '',
+      kind: chip.kind || '',
+      icon: chip.icon || '',
+      title: chip.title || '',
+    }));
   }
 
   #renderBoardHistory() {
@@ -1483,20 +1384,17 @@ export class WorkflowBoard extends Symbiote {
       .slice(-3)
       .reverse();
     if (!events.length) {
-      this.ref.boardHistory.replaceChildren(makeElement('div', 'wb-board-history-row', tPortal('workflow.history.empty')));
+      this.$.boardHistoryRows = [{ title: '', meta: '', empty: tPortal('workflow.history.empty') }];
       return;
     }
-    this.ref.boardHistory.replaceChildren(...events.map((event) => {
-      let row = makeElement('div', 'wb-board-history-row');
-      row.append(
-        makeElement('strong', '', formatLabel(event.eventType)),
-        makeElement('span', '', [
-          event.note || event.reason,
-          event.actor,
-          formatDateTime(eventTimestamp(event)),
-        ].filter(Boolean).join(' · ')),
-      );
-      return row;
+    this.$.boardHistoryRows = events.map((event) => ({
+      title: formatLabel(event.eventType),
+      meta: [
+        event.note || event.reason,
+        event.actor,
+        formatDateTime(eventTimestamp(event)),
+      ].filter(Boolean).join(' · '),
+      empty: '',
     }));
   }
 
@@ -1686,8 +1584,9 @@ export class WorkflowBoard extends Symbiote {
     }
     let element = this.#renderColumnHeader(column);
     let entry = { key, element, stale: false };
-    element.querySelector('details.wb-column-settings')?.addEventListener('toggle', (event) => {
-      if (!event.target.open && entry.stale) {
+    element.addEventListener('wb-column-settings-toggle', (event) => {
+      let open = Boolean(/** @type {CustomEvent} */ (event).detail?.open);
+      if (!open && entry.stale) {
         entry.stale = false;
         this.#columnHeaderCache.delete(column.id);
         this.#columnHeaderRevision += 1;
@@ -1699,92 +1598,61 @@ export class WorkflowBoard extends Symbiote {
   }
 
   #renderColumnHeader(column) {
-    let root = makeElement('div', 'wb-column-head');
-    let copy = makeElement('div', 'wb-column-copy');
-    copy.append(makeElement('div', 'sn-kanban-column-title', column.title));
-    if (column.description) {
-      copy.append(makeElement('div', 'sn-kanban-column-description', column.description));
-    }
-    // The chip shows the EFFECTIVE execution mode (board mode × column mode); the configured mode
-    // and trigger live in the tooltip and the settings popover, not in the chip row.
-    let summary = effectiveColumnAutomation(this.#board?.mode, column.raw?.automation || column.automation || {});
-    let policy = makeElement('div', 'wb-column-policy');
-    policy.append(makeChip(summary.label, summary.kind, { icon: summary.icon, title: summary.title }));
-    copy.append(policy);
-    let tools = makeElement('div', 'wb-column-tools');
-    tools.append(
-      makeElement('span', 'sn-kanban-column-count', String(column.count)),
-    );
-    root.append(copy, tools, this.#renderColumnSettingsControl(column));
+    let automation = column.raw?.automation || column.automation || {};
+    let summary = effectiveColumnAutomation(this.#board?.mode, automation);
+    let executionTargets = asArray(this.#board?.transitions)
+      .filter((edge) => edge.from === column.id)
+      .map((edge) => this.#columnById(edge.to))
+      .filter((destination) => destination?.automation?.action === 'execute')
+      .map((destination) => ({ id: destination.id, title: destination.title }));
+    let root = new WbColumnHeader();
+    root.$ = {
+      columnId: column.id,
+      title: column.title || '',
+      description: column.description || '',
+      count: String(column.count),
+      policyLabel: summary.label || '',
+      policyKind: summary.kind || '',
+      policyIcon: summary.icon || '',
+      policyTitle: summary.title || '',
+      trigger: automation.trigger || 'manual',
+      action: automation.action || '',
+      mode: automation.mode || 'manual',
+      approvalMode: automation.approvalMode || '',
+      agents: asArray(automation.agents).join(', '),
+      parallelLimit: automation.parallelLimit ? String(automation.parallelLimit) : '',
+      coordinator: automation.coordinator || 'project',
+      executionTarget: automation.executionTarget || '',
+      executionTargets,
+      advance: automation.autoAdvance === false ? 'manual' : 'auto',
+      resourceGroup: automation.resourceGroup || '',
+      consultation: automation.consultation || '',
+      escalation: automation.escalation || '',
+      showCoordinator: automation.action === 'orchestrate' && !this.#board?.projectId,
+      showExecutionTarget: automation.action === 'orchestrate',
+      showParallelStage: automation.action === 'execute',
+    };
     return root;
   }
 
-  #renderColumnSettingsControl(column) {
-    let automation = column.raw?.automation || column.automation || {};
-    let details = makeElement('details', 'wb-column-settings');
-    details.dataset.columnSettingsPanel = column.id;
-    let summary = makeElement('summary', 'wb-column-settings-summary');
-    let settingsLabel = tPortal('workflow.column.settings');
-    summary.title = settingsLabel;
-    summary.setAttribute('aria-label', settingsLabel);
-    summary.append(makeIcon('settings'));
-    let form = makeElement('div', 'wb-settings-form');
-    form.dataset.columnSettingsForm = column.id;
-    form.append(
-      createField(tPortal('workflow.column.trigger'), createSelect(automation.trigger || 'manual', COLUMN_TRIGGERS, { columnField: 'trigger' })),
-      createField(tPortal('workflow.column.action'), createSelect(automation.action || '', COLUMN_ACTIONS, { columnField: 'action' })),
-      createField(tPortal('workflow.column.mode'), createSelect(automation.mode || 'manual', COLUMN_MODES, { columnField: 'mode' })),
-      createField(tPortal('workflow.column.approval'), createSelect(automation.approvalMode || '', COLUMN_APPROVAL_MODES, { columnField: 'approvalMode' })),
-      createField(tPortal('workflow.column.agentPool'), createTextInput(asArray(automation.agents).join(', '), { columnField: 'agents' }, { placeholder: 'orchestrator, reviewer' })),
-      createField(tPortal('workflow.column.parallelLimit'), createTextInput(automation.parallelLimit || '', { columnField: 'parallelLimit' }, { type: 'number', min: 1 })),
-    );
-    if (automation.action === 'orchestrate' && !this.#board?.projectId) {
-      let coordinator = createSelect(automation.coordinator || 'project', ['project', 'main'],
-        { columnField: 'coordinator' }, value => value === 'project'
-          ? tPortal('inspector.orchestrator') : tPortal('workflow.enum.main'));
-      form.append(createField(tPortal('workflow.column.coordinator'), coordinator));
-    }
-    let target = createSelect('', [''], { columnField: 'executionTarget' });
-    for (let edge of this.#board.transitions.filter(edge => edge.from === column.id)) {
-      let destination = this.#columnById(edge.to);
-      if (destination?.automation?.action === 'execute') target.append(new Option(destination.title, destination.id));
-    }
-    target.value = automation.executionTarget || '';
-    form.append(
-      ...(automation.action === 'orchestrate' ? [createField(tPortal('workflow.column.executionTarget'), target)] : []),
-      createField(tPortal('workflow.column.advance'), createSelect(automation.autoAdvance === false ? 'manual' : 'auto', ['auto', 'manual'], { columnField: 'advance' })),
-    );
-    for (let field of ['resourceGroup', 'consultation', 'escalation']) {
-      form.append(createField(tPortal('workflow.column.' + field), createTextInput(automation[field], { columnField: field })));
-    }
-    let actionRow = makeElement('div', 'wb-action-row');
-    actionRow.append(createButton(tPortal('workflow.column.save'), {
-      variant: 'primary',
-      icon: 'save',
-      dataset: { columnSettingsSave: column.id },
-    }));
-    if (automation.action === 'execute') {
-      let stage = createTextInput('', { columnField: 'parallelStage' }, { placeholder: 'execute-api' });
-      let add = createButton(tPortal('workflow.column.addRoute'), { icon: 'add' });
-      add.onclick = () => this.#withBusyControl(add, async () => {
-        try {
-          let { result } = await addParallelStage({
-            boardId: this.#board.boardId,
-            columnId: stage.value.trim(),
-            parallelTo: column.id,
-            after: column.id,
-            expectedVersion: this.#board.version,
-          });
-          if (!result.ok) throw new Error(result.failures[0].reason);
-          await this.loadBoard({ reason: 'parallel-stage' });
-        } catch (error) {
-          this.#setBanner('error', errorMessage(error));
-        }
-      });
-      form.append(createField(tPortal('workflow.column.routeId'), stage), add);
-    }
-    details.append(summary, form, actionRow);
-    return details;
+  #onAddParallelStage(event) {
+    let { columnId, stageId, control } = event.detail || {};
+    if (!columnId || !this.#board) return;
+    this.#withBusyControl(control, async () => {
+      try {
+        let { result } = await addParallelStage({
+          boardId: this.#board.boardId,
+          columnId: normalizeText(stageId),
+          parallelTo: columnId,
+          after: columnId,
+          expectedVersion: this.#board.version,
+        });
+        if (!result.ok) throw new Error(result.failures[0].reason);
+        await this.loadBoard({ reason: 'parallel-stage' });
+      } catch (error) {
+        this.#setBanner('error', errorMessage(error));
+      }
+    });
   }
 
   #onBoardHeaderClick(event) {

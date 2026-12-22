@@ -1,3 +1,51 @@
+import Symbiote, { html } from '@symbiotejs/symbiote';
+
+class ChatAutocompleteItem extends Symbiote {
+  init$ = {
+    index: -1,
+    icon: '',
+    label: '',
+    hint: '',
+    active: false,
+    '+itemClass': () => (this.$.active ? 'autocomplete-item active' : 'autocomplete-item'),
+    onSelect: () => {
+      this.dispatchEvent(new CustomEvent('autocomplete-select', {
+        bubbles: true,
+        detail: { index: this.$.index },
+      }));
+    },
+  };
+}
+
+ChatAutocompleteItem.template = html`
+  <div ${{ className: '+itemClass', '@data-index': 'index', onclick: 'onSelect' }}>
+    <span class="material-symbols-outlined">{{icon}}</span>
+    <span class="autocomplete-item-label">{{label}}</span>
+    <span class="autocomplete-item-hint">{{hint}}</span>
+  </div>
+`;
+ChatAutocompleteItem.reg('pg-chat-autocomplete-item');
+
+class ChatAutocompletePopup extends Symbiote {
+  init$ = {
+    header: '',
+    items: [],
+  };
+}
+
+ChatAutocompletePopup.template = html`
+  <div class="autocomplete-header">{{header}}</div>
+  <div itemize="items" item-tag="pg-chat-autocomplete-item"></div>
+`;
+ChatAutocompletePopup.rootStyles = /* css */ `
+pg-chat-autocomplete,
+pg-chat-autocomplete > [itemize],
+pg-chat-autocomplete-item {
+  display: contents;
+}
+`;
+ChatAutocompletePopup.reg('pg-chat-autocomplete');
+
 export class ChatAutocomplete {
   constructor(opts) {
     this.popup = opts.popupEl;
@@ -8,8 +56,9 @@ export class ChatAutocomplete {
     this._visible = false;
     this._items = [];
     this._index = -1;
-    this._trigger = null; // '@' or '/'
+    this._trigger = null;
     this._startPos = 0;
+    this._view = null;
   }
 
   get isVisible() {
@@ -17,7 +66,6 @@ export class ChatAutocomplete {
   }
 
   check(value, cursorPos) {
-    // Find trigger character before cursor
     let before = value.substring(0, cursorPos);
     let atMatch = before.match(/@([\w./\-]*)$/);
     let slashMatch = before.match(/^\/([\w]*)$/);
@@ -38,28 +86,29 @@ export class ChatAutocomplete {
   async _show(query) {
     let items = [];
     if (this._trigger === '/') {
-      // Workflows
       items = [
         { label: 'publish', hint: 'Cross-project publication', icon: 'rocket_launch' },
       ];
-      if (query) items = items.filter(i => i.label.startsWith(query));
+      if (query) items = items.filter((item) => item.label.startsWith(query));
     } else if (this._trigger === '@') {
-      // Files from project
       try {
         let res = await fetch('/api/files/list');
         if (res.ok) {
           let data = await res.json();
-          items = (data.files || []).map(f => ({
-            label: f.path || f, hint: f.type || 'file', icon: f.type === 'directory' ? 'folder' : 'description'
+          items = (data.files || []).map((file) => ({
+            label: file.path || file,
+            hint: file.type || 'file',
+            icon: file.type === 'directory' ? 'folder' : 'description',
           }));
         }
-      } catch (e) { console.warn('[ChatAutocomplete] file list fetch failed:', e.message); }
-      
-      // Fallback: allow typing arbitrary paths
+      } catch (error) {
+        console.warn('[ChatAutocomplete] file list fetch failed:', error.message);
+      }
+
       if (items.length === 0) {
         items = [{ label: query || 'path/to/file', hint: 'type a path', icon: 'description' }];
       }
-      if (query) items = items.filter(i => i.label.toLowerCase().includes(query.toLowerCase()));
+      if (query) items = items.filter((item) => item.label.toLowerCase().includes(query.toLowerCase()));
       items = items.slice(0, 12);
     }
 
@@ -72,7 +121,27 @@ export class ChatAutocomplete {
     this._visible = false;
     this._items = [];
     this._index = -1;
+    if (this._view?.isConnected) {
+      this._view.set$({ items: [] });
+    }
     if (this.popup) this.popup.classList.remove('visible');
+  }
+
+  _ensureView() {
+    if (!this.popup) return null;
+    if (this._view && this._view.parentElement === this.popup) return this._view;
+    let existing = this.popup.querySelector('pg-chat-autocomplete');
+    let view = existing || document.createElement('pg-chat-autocomplete');
+    if (!existing) {
+      this.popup.replaceChildren(view);
+    }
+    view.addEventListener('autocomplete-select', (event) => {
+      event.stopPropagation();
+      this._index = Number(event.detail?.index);
+      this.select();
+    });
+    this._view = view;
+    return view;
   }
 
   _render() {
@@ -83,42 +152,22 @@ export class ChatAutocomplete {
     }
     this._visible = true;
     let header = this._trigger === '@' ? 'Files' : 'Workflows';
-    let headerElement = document.createElement('div');
-    headerElement.className = 'autocomplete-header';
-    headerElement.textContent = header;
-
-    let itemElements = this._items.map((item, i) => {
-      let itemElement = document.createElement('div');
-      itemElement.className = `autocomplete-item${i === this._index ? ' active' : ''}`;
-      itemElement.dataset.index = String(i);
-
-      let iconElement = document.createElement('span');
-      iconElement.className = 'material-symbols-outlined';
-      iconElement.textContent = item.icon;
-
-      let labelElement = document.createElement('span');
-      labelElement.className = 'autocomplete-item-label';
-      labelElement.textContent = item.label;
-
-      let hintElement = document.createElement('span');
-      hintElement.className = 'autocomplete-item-hint';
-      hintElement.textContent = item.hint;
-
-      itemElement.append(iconElement, labelElement, hintElement);
-      return itemElement;
-    });
-
-    this.popup.replaceChildren(headerElement, ...itemElements);
-    this.popup.classList.add('visible');
-
-    // Click handler
-    this.popup.onclick = (e) => {
-      let el = e.target.closest('.autocomplete-item');
-      if (el) {
-        this._index = parseInt(el.dataset.index);
-        this.select();
+    let rows = this._items.map((item, index) => ({
+      index,
+      icon: item.icon,
+      label: item.label,
+      hint: item.hint,
+      active: index === this._index,
+    }));
+    let view = this._ensureView();
+    if (view) {
+      if (view.isConnected && view.$) {
+        view.set$({ header, items: rows });
+      } else {
+        view.$ = { header, items: rows };
       }
-    };
+    }
+    this.popup.classList.add('visible');
   }
 
   navigate(dir) {

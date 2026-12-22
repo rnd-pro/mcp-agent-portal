@@ -277,9 +277,10 @@ describe('portal shell theme contract', () => {
     ]) {
       assert.ok(source.includes(token), `GraphFlows must consume ${token}`);
     }
+    let items = fs.readFileSync(path.join(ROOT, 'web/panels/GraphFlows/GraphFlowItems.js'), 'utf8');
     assert.ok(template.includes('<sn-button'), 'GraphFlows action controls must compose library buttons');
-    assert.ok(logic.includes("createElement('sn-list-item')"), 'GraphFlows stories must compose library list items');
-    assert.ok(logic.includes("createElement('sn-badge')"), 'GraphFlows tags must compose library badges');
+    assert.ok(items.includes('<sn-list-item'), 'GraphFlows stories must compose library list items');
+    assert.ok(items.includes('<sn-badge'), 'GraphFlows tags must compose library badges');
     assert.ok(template.includes('<sn-async-state'), 'GraphFlows loading, empty and failed states must compose the library region');
     assert.equal(logic.includes("createElement('sn-empty-state')"), false, 'GraphFlows must not build its own empty or error states');
     assert.equal(template.includes('<button'), false, 'GraphFlows template must not own raw button shells');
@@ -400,7 +401,7 @@ describe('portal shell theme contract', () => {
       'web/panels/PipelineManager/PipelineStep.js',
       'web/panels/ProjectItem/ProjectItem.tpl.js',
       'web/panels/RuntimeControl/InstanceItem.js',
-      'web/panels/RuntimeControl/RuntimeControl.js',
+      'web/panels/RuntimeControl/RuntimeCards.js',
       'web/panels/SettingsPanel/SettingsPanel.tpl.js',
     ]) {
       let source = fs.readFileSync(path.join(ROOT, relative), 'utf8');
@@ -417,10 +418,10 @@ describe('portal shell theme contract', () => {
     for (let relative of [
       'web/panels/ActiveTasks/TaskCard.js',
       'web/panels/ActiveTasks/ActiveTasks.tpl.js',
-      'web/panels/ActiveContext/ActiveContext.js',
+      'web/panels/ActiveContext/ActiveContextItem.js',
       'web/panels/ActiveContext/ActiveContext.tpl.js',
-      'web/panels/GroupManager/GroupManager.js',
       'web/panels/GroupManager/GroupManager.tpl.js',
+      'web/panels/GroupManager/GroupManagerItems.tpl.js',
       'web/panels/Marketplace/McpServerCard.js',
       'web/panels/Marketplace/ContextCard.js',
       'web/panels/PipelineManager/PipelineManager.tpl.js',
@@ -468,7 +469,7 @@ describe('portal shell theme contract', () => {
 
   it('uses symbiote list items for reusable selectable rows', () => {
     for (let relative of [
-      'web/panels/ActiveContext/ActiveContext.js',
+      'web/panels/ActiveContext/ActiveContextItem.js',
       'web/panels/PipelineManager/PipelineItem.js',
       'web/panels/ToolExplorer/ToolServerItem.js',
       'web/panels/WorkflowExplorer/WorkflowItem.js',
@@ -511,7 +512,7 @@ describe('portal shell theme contract', () => {
     for (let relative of [
       'web/panels/ActiveTasks/TaskCard.js',
       'web/panels/Marketplace/ContextCard.js',
-      'web/panels/PeerReview/PeerReview.js',
+      'web/panels/PeerReview/PeerReview.tpl.js',
       'web/panels/PipelineManager/PipelineStep.js',
     ]) {
       let source = fs.readFileSync(path.join(ROOT, relative), 'utf8');
@@ -534,34 +535,36 @@ describe('portal shell theme contract', () => {
       assert.equal(source.includes('rtc-state'), false, `${relative} must not copy runtime banner shell classes`);
     }
 
-    for (let relative of [
-      'web/panels/PeerReview/PeerReview.js',
-      'web/panels/RuntimeControl/RuntimeControl.js',
-    ]) {
-      let source = fs.readFileSync(path.join(ROOT, relative), 'utf8');
-      assert.ok(source.includes("setAttribute('variant'"), `${relative} must drive the library status banner through variants`);
-      assert.ok(source.includes("removeAttribute('hidden'"), `${relative} must show the library status banner through attributes`);
-      assert.equal(/stateBanner\.hidden\s*=/.test(source), false, `${relative} must not drive Symbiote banner visibility through hidden property assignment`);
-      assert.equal(source.includes('ui-banner'), false, `${relative} must not copy banner shell classes`);
-      assert.equal(source.includes('dataset.kind'), false, `${relative} must not keep local banner state attributes`);
-    }
+    let peerTemplate = fs.readFileSync(path.join(ROOT, 'web/panels/PeerReview/PeerReview.tpl.js'), 'utf8');
+    let peerSource = fs.readFileSync(path.join(ROOT, 'web/panels/PeerReview/PeerReview.js'), 'utf8');
+    assert.ok(peerTemplate.includes("'@variant': 'bannerVariant'"), 'PeerReview must drive the library status banner through variants');
+    assert.ok(peerTemplate.includes("'@hidden': 'bannerHidden'"), 'PeerReview must show the library status banner through attributes');
+    assert.equal(peerSource.includes('ui-banner'), false, 'PeerReview must not copy banner shell classes');
+    assert.equal(peerSource.includes('dataset.kind'), false, 'PeerReview must not keep local banner state attributes');
+
+    let runtimeSource = fs.readFileSync(path.join(ROOT, 'web/panels/RuntimeControl/RuntimeControl.js'), 'utf8');
+    assert.ok(runtimeSource.includes("setAttribute('variant'"), 'web/panels/RuntimeControl/RuntimeControl.js must drive the library status banner through variants');
+    assert.ok(runtimeSource.includes("removeAttribute('hidden'"), 'web/panels/RuntimeControl/RuntimeControl.js must show the library status banner through attributes');
+    assert.equal(/stateBanner\.hidden\s*=/.test(runtimeSource), false, 'web/panels/RuntimeControl/RuntimeControl.js must not drive Symbiote banner visibility through hidden property assignment');
+    assert.equal(runtimeSource.includes('ui-banner'), false, 'web/panels/RuntimeControl/RuntimeControl.js must not copy banner shell classes');
+    assert.equal(runtimeSource.includes('dataset.kind'), false, 'web/panels/RuntimeControl/RuntimeControl.js must not keep local banner state attributes');
   });
 
   it('uses symbiote empty states for reusable placeholders', () => {
     for (let relative of [
-      'web/panels/ActiveContext/ActiveContext.js',
+      'web/panels/ActiveContext/ActiveContext.tpl.js',
       'web/panels/ActiveTasks/ActiveTasks.tpl.js',
-      'web/panels/HealthPanel/HealthPanel.js',
-      'web/panels/Marketplace/Marketplace.js',
+      'web/panels/HealthPanel/HealthPanel.tpl.js',
+      'web/panels/Marketplace/Marketplace.tpl.js',
       'web/panels/PeerReview/PeerReview.tpl.js',
       'web/panels/PipelineManager/PipelineManager.tpl.js',
       'web/panels/ProjectList/ProjectList.tpl.js',
       'web/panels/CtxPanel/CtxPanel.js',
       'web/panels/RuntimeControl/RuntimeControl.tpl.js',
-      'web/panels/SettingsPanel/SettingsPanel.js',
+      'web/panels/SettingsPanel/SettingsPanel.tpl.js',
       'web/panels/SkillManager/SkillMetadata.js',
       'web/panels/ToolExplorer/ToolExplorer.tpl.js',
-      'web/panels/WorkflowExplorer/WorkflowExplorer.js',
+      'web/panels/WorkflowExplorer/WorkflowStep.js',
       'web/panels/WorkflowExplorer/WorkflowExplorer.tpl.js',
     ]) {
       let source = fs.readFileSync(path.join(ROOT, relative), 'utf8');
@@ -667,6 +670,7 @@ describe('portal shell theme contract', () => {
   it('keeps workflow board controls tied to shared workflow service actions', () => {
     let template = fs.readFileSync(path.join(ROOT, 'web/panels/WorkflowBoard/WorkflowBoard.tpl.js'), 'utf8');
     let source = fs.readFileSync(path.join(ROOT, 'web/panels/WorkflowBoard/WorkflowBoard.js'), 'utf8');
+    let items = fs.readFileSync(path.join(ROOT, 'web/panels/WorkflowBoard/WorkflowBoardItems.js'), 'utf8');
     let styles = fs.readFileSync(path.join(ROOT, 'web/panels/WorkflowBoard/WorkflowBoard.css.js'), 'utf8');
     let inspectorPanel = fs.readFileSync(path.join(ROOT, 'web/panels/WorkflowBoard/WorkflowCardInspector.js'), 'utf8');
     let router = fs.readFileSync(path.join(ROOT, 'web/router-registry.js'), 'utf8');
@@ -689,12 +693,12 @@ describe('portal shell theme contract', () => {
     assert.ok(source.includes('syncBoardAutomationControls'), 'WorkflowBoard must synchronize global automation controls from board projection');
     assert.ok(source.includes('renderBoardHistory'), 'WorkflowBoard must render board-level automation history from the board projection');
     assert.ok(source.includes('data-column-settings'), 'WorkflowBoard column headers must expose column settings controls');
-    assert.ok(source.includes('wb-column-settings-summary'), 'WorkflowBoard column settings must live in the column header affordance');
+    assert.ok(items.includes('wb-column-settings-summary'), 'WorkflowBoard column settings must live in the column header affordance');
     assert.ok(
-      source.includes("tPortal('workflow.column.settings')") && source.includes("setAttribute('aria-label', settingsLabel)"),
+      items.includes("tPortal('workflow.column.settings')") && items.includes("'@aria-label': 'settingsLabel'"),
       'WorkflowBoard column settings icon must keep a localized accessible name',
     );
-    assert.equal(source.includes("makeElement('span', '', 'Settings')"), false, 'WorkflowBoard column settings trigger must not render a visible text label');
+    assert.equal(items.includes("makeElement('span', '', 'Settings')"), false, 'WorkflowBoard column settings trigger must not render a visible text label');
     assert.ok(styles.includes('.wb-column-settings'), 'WorkflowBoard must style inline column settings in the board layout');
     assert.ok(styles.includes('.wb-board-history'), 'WorkflowBoard must style compact board automation history without card shells');
     assert.match(
@@ -839,24 +843,28 @@ describe('portal shell theme contract', () => {
     assert.equal(settings.includes('.style.'), false, 'SettingsPanel visual state must use CSS classes or attributes');
 
     let healthPanel = fs.readFileSync(path.join(ROOT, 'web/panels/HealthPanel/HealthPanel.js'), 'utf8');
-    assert.ok(healthPanel.includes("createElement('sn-card')"), 'HealthPanel must compose library cards');
-    assert.ok(healthPanel.includes("createElement('sn-metric')"), 'HealthPanel must compose library metrics');
+    let healthTemplate = fs.readFileSync(path.join(ROOT, 'web/panels/HealthPanel/HealthPanel.tpl.js'), 'utf8');
+    let healthItems = fs.readFileSync(path.join(ROOT, 'web/panels/HealthPanel/HealthPanelItems.js'), 'utf8');
+    assert.ok(healthTemplate.includes('<sn-card') && healthItems.includes('<sn-card'), 'HealthPanel must compose library cards');
+    assert.ok(healthItems.includes('<sn-metric'), 'HealthPanel must compose library metrics');
     assert.equal(healthPanel.includes('pg-health-card'), false, 'HealthPanel must not copy card shell classes');
     assert.equal(healthPanel.includes('pg-placeholder'), false, 'HealthPanel must not copy placeholder shell classes');
     assert.equal(healthPanel.includes('pg-metric'), false, 'HealthPanel must not copy metric shell classes');
     assert.equal(healthPanel.includes('style="font-size'), false, 'HealthPanel must not inject inline icon styles');
 
     let ctxPanel = fs.readFileSync(path.join(ROOT, 'web/panels/CtxPanel/CtxPanel.js'), 'utf8');
-    assert.ok(ctxPanel.includes("createElement('sn-list-item')"), 'CtxPanel must compose library list items for outline rows');
-    assert.ok(ctxPanel.includes("createElement('code-block')"), 'CtxPanel must compose the library code block for raw docs');
+    let ctxTemplate = fs.readFileSync(path.join(ROOT, 'web/panels/CtxPanel/CtxPanel.tpl.js'), 'utf8');
+    let ctxItems = fs.readFileSync(path.join(ROOT, 'web/panels/CtxPanel/CtxPanelItems.js'), 'utf8');
+    assert.ok(ctxItems.includes('<sn-list-item'), 'CtxPanel must compose library list items for outline rows');
+    assert.ok(ctxTemplate.includes('<code-block'), 'CtxPanel must compose the library code block for raw docs');
     assert.equal(ctxPanel.includes('contentHTML'), false, 'CtxPanel must not render docs through HTML strings');
     assert.equal(ctxPanel.includes('outlineHTML'), false, 'CtxPanel must not render outline through HTML strings');
     assert.equal(ctxPanel.includes('pg-placeholder'), false, 'CtxPanel must not copy placeholder shell classes');
     assert.equal(ctxPanel.includes('style="font-size'), false, 'CtxPanel must not inject inline icon styles');
 
     let skillMetadata = fs.readFileSync(path.join(ROOT, 'web/panels/SkillManager/SkillMetadata.js'), 'utf8');
-    assert.ok(skillMetadata.includes("createElement('sn-field')"), 'SkillMetadata must compose library field wrappers');
-    assert.ok(skillMetadata.includes("createElement('sn-empty-state')"), 'SkillMetadata must compose library empty states');
+    assert.ok(skillMetadata.includes('<sn-field'), 'SkillMetadata must compose library field wrappers');
+    assert.ok(skillMetadata.includes('<sn-empty-state'), 'SkillMetadata must compose library empty states');
     assert.equal(skillMetadata.includes('contentHTML'), false, 'SkillMetadata must not render metadata through HTML strings');
     assert.equal(skillMetadata.includes('pg-placeholder'), false, 'SkillMetadata must not copy placeholder shell classes');
 
@@ -897,17 +905,20 @@ describe('portal shell theme contract', () => {
     assert.equal(actionBoardTemplate.includes('ab-stat-label'), false, 'ActionBoard must not copy metric label shell classes');
 
     let settingsTemplate = fs.readFileSync(path.join(ROOT, 'web/panels/SettingsPanel/SettingsPanel.tpl.js'), 'utf8');
+    let settingsItems = fs.readFileSync(path.join(ROOT, 'web/panels/SettingsPanel/SettingsItems.js'), 'utf8');
     let settingsSource = fs.readFileSync(path.join(ROOT, 'web/panels/SettingsPanel/SettingsPanel.js'), 'utf8');
     assert.ok(settingsTemplate.includes('<sn-metric'), 'SettingsPanel template metrics must compose library metrics');
-    assert.match(settingsSource, /createElement\(['"]sn-metric['"]\)/, 'SettingsPanel runtime metrics must compose library metrics');
+    assert.ok(settingsItems.includes('<sn-metric'), 'SettingsPanel item metrics must compose library metrics');
     assert.equal(settingsTemplate.includes('pg-stg-metric'), false, 'SettingsPanel template must not copy metric shell classes');
+    assert.equal(settingsItems.includes('pg-stg-metric'), false, 'SettingsPanel item metrics must not copy metric shell classes');
     assert.equal(settingsSource.includes('pg-stg-metric'), false, 'SettingsPanel runtime metrics must not copy metric shell classes');
 
     let runtimeItem = fs.readFileSync(path.join(ROOT, 'web/panels/RuntimeControl/InstanceItem.js'), 'utf8');
+    let runtimeCards = fs.readFileSync(path.join(ROOT, 'web/panels/RuntimeControl/RuntimeCards.js'), 'utf8');
     let runtimeSource = fs.readFileSync(path.join(ROOT, 'web/panels/RuntimeControl/RuntimeControl.js'), 'utf8');
     let runtimeCss = fs.readFileSync(path.join(ROOT, 'web/panels/RuntimeControl/RuntimeControl.css.js'), 'utf8');
     assert.ok(runtimeItem.includes('<sn-metric'), 'Runtime instance metrics must compose library metrics');
-    assert.ok(runtimeSource.includes("createElement('sn-metric')"), 'Runtime summary metrics must compose library metrics');
+    assert.ok(runtimeCards.includes('<sn-metric'), 'Runtime summary metrics must compose library metrics');
     assert.equal(runtimeItem.includes('rtc-metric-label'), false, 'Runtime instance metrics must not copy metric label shell classes');
     assert.equal(runtimeItem.includes('rtc-metric-value'), false, 'Runtime instance metrics must not copy metric value shell classes');
     assert.equal(runtimeSource.includes('rtc-summary-label'), false, 'Runtime summary metrics must not copy metric label shell classes');

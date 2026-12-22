@@ -28,8 +28,14 @@ pg-runtime-control {
     margin-bottom: var(--sn-step-6);
   }
 
+  rc-summary-card {
+    display: block;
+    height: 100%;
+  }
+
   .rtc-summary-card {
     display: block;
+    height: 100%;
     --sn-card-padding: var(--sn-step-5) var(--sn-step-6);
     --sn-card-margin-block-end: 0;
     --sn-metric-border: transparent;

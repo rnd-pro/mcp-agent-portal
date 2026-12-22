@@ -9,6 +9,9 @@ export class WorkflowStep extends Symbiote {
     toolsText: '',
     isExpanded: false,
     contentLoaded: false,
+    hasCodeContent: false,
+    contentVariant: '',
+    contentMessage: tPortal('text.loadingContent'),
   };
 
   renderCallback() {
@@ -32,7 +35,12 @@ WorkflowStep.template = html`
   <div class="step-content">
     <div class="step-description" ${{ textContent: 'description' }}></div>
     <div class="step-tools" ${{ textContent: 'toolsText', hidden: '!toolsText' }}></div>
-    <div class="step-markdown-container" ref="markdownContainer">${tPortal('text.loadingContent')}</div>
+    <div class="step-markdown-container" ref="markdownContainer">
+      <sn-empty-state process-inner-html="false" ${{ '@hidden': 'hasCodeContent', '@variant': 'contentVariant' }}>
+        <span ${{ textContent: 'contentMessage' }}></span>
+      </sn-empty-state>
+      <code-block ref="codeBlock" mode-markdown ${{ '@hidden': '!hasCodeContent' }}></code-block>
+    </div>
   </div>
 </div>
 `;
@@ -121,6 +129,11 @@ we-workflow-step {
     color: var(--sn-sys-on-surface-dim);
     font-family: var(--sn-font-mono);
     font-size: var(--sn-text-xs);
+  }
+
+  .step-markdown-container sn-empty-state[hidden],
+  .step-markdown-container code-block[hidden] {
+    display: none;
   }
 
   .node-id {

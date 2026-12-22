@@ -2,7 +2,7 @@ import { Symbiote } from '@symbiotejs/symbiote';
 import { tPortal } from '../../common/localization.js';
 import { getJson, isAbortError, postJson } from '../../common/http.js';
 import { createLatest } from '../../common/request-scope.js';
-import { fillSelect } from './PolicyRows.js';
+import { fillSelect, setSelectOptions } from './PolicyRows.js';
 import {
   ALL_CAPABILITIES,
   GLOBAL_LAYER,
@@ -70,21 +70,6 @@ function capabilityScope(operation) {
     panel: 'capability-policy',
     operation,
   };
-}
-
-/**
- * @param {HTMLSelectElement} select
- * @param {Array<{value: string, label: string}>} options
- * @param {string} current
- */
-function setOptions(select, options, current) {
-  select.replaceChildren(...options.map(({ value, label }) => {
-    let option = document.createElement('option');
-    option.value = value;
-    option.textContent = label;
-    return option;
-  }));
-  select.value = current;
 }
 
 // The workflow capabilities card of the resource editor: the configured resources with their availability, the
@@ -168,8 +153,8 @@ export class CapabilityPolicy extends Symbiote {
   renderLayer() {
     let layers = layerOptions(this._draft, this._projects, tPortal);
     if (!layers.some(option => option.value === this._layer)) this._layer = GLOBAL_LAYER;
-    setOptions(this.ref.layer, layers, this._layer);
-    setOptions(this.ref.capability, [
+    setSelectOptions(this.ref.layer, layers, this._layer);
+    setSelectOptions(this.ref.capability, [
       {
         value: ALL_CAPABILITIES,
         label: tPortal('capabilities.allCapabilities'),

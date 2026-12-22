@@ -3,6 +3,7 @@ import { tPortal } from '../../common/localization.js';
 import { isAbortError, postJson, requestJson } from '../../common/http.js';
 import { createLatest, loadInto } from '../../common/request-scope.js';
 import { loadHostFacts } from './host-facts.js';
+import { setSelectOptions } from './PolicyRows.js';
 import { capabilitySimulation, stageSimulation } from './routing-simulation.js';
 import template from './RoutingSimulator.tpl.js';
 import 'symbiote-ui/ui/control';
@@ -34,21 +35,6 @@ function scope(operation, projectId) {
     panel: 'routing-simulator',
     operation,
   };
-}
-
-/**
- * @param {HTMLSelectElement} select
- * @param {Array<{value: string, label: string}>} options
- */
-function fillOptions(select, options) {
-  let previous = select.value;
-  select.replaceChildren(...options.map(({ value, label }) => {
-    let option = document.createElement('option');
-    option.value = value;
-    option.textContent = label;
-    return option;
-  }));
-  if (options.some((option) => option.value === previous)) select.value = previous;
 }
 
 /**
@@ -94,6 +80,7 @@ export class RoutingSimulator extends Symbiote {
     draft: false,
     verdictText: '',
     verdictVariant: 'neutral',
+    explanations: [],
     ...Object.fromEntries(FIELD_KEYS.flatMap((key) => [
       [`${key}Text`, ''],
       [`${key}Variant`, 'neutral'],
@@ -111,7 +98,7 @@ export class RoutingSimulator extends Symbiote {
   renderCallback() {
     this.ref.region.setAttribute('retry-text', tPortal('simulator.retry'));
     this.ref.region.addEventListener('async-state-retry', () => this.load({ projectId: this._projectId }));
-    fillOptions(this.ref.complexity, COMPLEXITIES.map((value) => ({
+    setSelectOptions(this.ref.complexity, COMPLEXITIES.map((value) => ({
       value,
       label: value,
     })));
@@ -157,15 +144,15 @@ export class RoutingSimulator extends Symbiote {
 
   fillControls() {
     let { policy, capabilities } = this._facts;
-    fillOptions(this.ref.stage, Object.keys(policy.preview?.policy?.stages || {}).map((value) => ({
+    setSelectOptions(this.ref.stage, Object.keys(policy.preview?.policy?.stages || {}).map((value) => ({
       value,
       label: value,
     })));
-    fillOptions(this.ref.capability, (capabilities.catalog?.capabilities || []).map(({ name }) => ({
+    setSelectOptions(this.ref.capability, (capabilities.catalog?.capabilities || []).map(({ name }) => ({
       value: name,
       label: name,
     })));
-    fillOptions(this.ref.role, [
+    setSelectOptions(this.ref.role, [
       {
         value: '',
         label: tPortal('simulator.anyRole'),
@@ -179,7 +166,7 @@ export class RoutingSimulator extends Symbiote {
   }
 
   fillSteps() {
-    fillOptions(this.ref.step, [
+    setSelectOptions(this.ref.step, [
       {
         value: '',
         label: tPortal('simulator.noStep'),
@@ -254,6 +241,7 @@ export class RoutingSimulator extends Symbiote {
     let patch = {
       verdictText: simulation ? tPortal(simulation.allowed ? 'simulator.allowed' : 'simulator.refused') : failure || tPortal('simulator.none'),
       verdictVariant: simulation ? (simulation.allowed ? 'success' : 'error') : 'neutral',
+      explanations: (simulation?.explanations || []).map((text) => ({ text })),
     };
     for (let key of FIELD_KEYS) {
       let field = simulation?.fields.find((item) => item.key === key);
@@ -261,11 +249,6 @@ export class RoutingSimulator extends Symbiote {
       patch[`${key}Variant`] = field?.variant || 'neutral';
     }
     this.set$(patch);
-    this.ref.why.replaceChildren(...(simulation?.explanations || []).map((text) => {
-      let item = document.createElement('li');
-      item.textContent = text;
-      return item;
-    }));
   }
 }
 

@@ -5,7 +5,10 @@ export default html`
   <chat-sidebar></chat-sidebar>
 
   <div class="task-chat-view">
-    <nav class="task-stage-history" ref="stageHistory" aria-label="Task stages" hidden></nav>
+    <nav class="task-stage-history" ref="stageHistory" aria-label="Task stages" ${{ '@hidden': 'stageHistoryHidden' }}>
+      <strong>{{stageHistoryHeading}}</strong>
+      <div class="task-stage-list" itemize="stageHistoryItems" item-tag="pg-task-stage-item"></div>
+    </nav>
     <chat-workspace class="chat-workspace-view" ref="workspace" sidebar="hidden"></chat-workspace>
   </div>
   <div class="composer-action-menu" ref="composerActionMenu" hidden>
@@ -36,35 +39,35 @@ export default html`
       </span>
       <div class="goal-status-queue" ref="goalQueuePanel" hidden>
         <span class="goal-status-queue-label" ref="goalQueueLabel"></span>
-        <button type="button" class="goal-status-action mode" data-goal-action="queue-goal" ref="goalQueueNowButton" aria-pressed="false" ${{ title: 'goalQueueNowTitle', onclick: 'onGoalLifecycleClick' }}>
+        <sn-button variant="icon" size="sm" class="goal-status-action mode" data-goal-action="queue-goal" ref="goalQueueNowButton" aria-pressed="false" process-inner-html="false" ${{ '@title': 'goalQueueNowTitle', onclick: 'onGoalLifecycleClick' }}>
           <span class="material-symbols-outlined">bolt</span>
-        </button>
-        <button type="button" class="goal-status-action mode" data-goal-action="queue-after" ref="goalQueueAfterButton" aria-pressed="true" ${{ title: 'goalQueueAfterTitle', onclick: 'onGoalLifecycleClick' }}>
+        </sn-button>
+        <sn-button variant="icon" size="sm" class="goal-status-action mode" data-goal-action="queue-after" ref="goalQueueAfterButton" aria-pressed="true" process-inner-html="false" ${{ '@title': 'goalQueueAfterTitle', onclick: 'onGoalLifecycleClick' }}>
           <span class="material-symbols-outlined">playlist_add</span>
-        </button>
-        <button type="button" class="goal-status-action" data-goal-action="clear-queue" ref="goalQueueClearButton" ${{ title: 'goalQueueClearTitle', onclick: 'onGoalLifecycleClick' }}>
+        </sn-button>
+        <sn-button variant="icon" size="sm" class="goal-status-action" data-goal-action="clear-queue" ref="goalQueueClearButton" process-inner-html="false" ${{ '@title': 'goalQueueClearTitle', onclick: 'onGoalLifecycleClick' }}>
           <span class="material-symbols-outlined">playlist_remove</span>
-        </button>
+        </sn-button>
       </div>
       <div class="goal-status-actions">
-        <button type="button" class="goal-status-action" data-goal-action="open-workflow-board" ref="goalWorkflowButton" ${{ title: 'goalWorkflowTitle', onclick: 'onGoalLifecycleClick' }}>
+        <sn-button variant="icon" size="sm" class="goal-status-action" data-goal-action="open-workflow-board" ref="goalWorkflowButton" process-inner-html="false" ${{ '@title': 'goalWorkflowTitle', onclick: 'onGoalLifecycleClick' }}>
           <span class="material-symbols-outlined">view_kanban</span>
-        </button>
-        <button type="button" class="goal-status-action" data-goal-action="cancel-intent" ref="goalCancelButton" ${{ title: 'goalCancelTitle', onclick: 'onGoalLifecycleClick' }}>
+        </sn-button>
+        <sn-button variant="icon" size="sm" class="goal-status-action" data-goal-action="cancel-intent" ref="goalCancelButton" process-inner-html="false" ${{ '@title': 'goalCancelTitle', onclick: 'onGoalLifecycleClick' }}>
           <span class="material-symbols-outlined">close</span>
-        </button>
-        <button type="button" class="goal-status-action" data-goal-action="pause" ref="goalPauseButton" ${{ title: 'goalPauseTitle', onclick: 'onGoalLifecycleClick' }}>
+        </sn-button>
+        <sn-button variant="icon" size="sm" class="goal-status-action" data-goal-action="pause" ref="goalPauseButton" process-inner-html="false" ${{ '@title': 'goalPauseTitle', onclick: 'onGoalLifecycleClick' }}>
           <span class="material-symbols-outlined">pause</span>
-        </button>
-        <button type="button" class="goal-status-action" data-goal-action="resume" ref="goalResumeButton" ${{ title: 'goalResumeTitle', onclick: 'onGoalLifecycleClick' }}>
+        </sn-button>
+        <sn-button variant="icon" size="sm" class="goal-status-action" data-goal-action="resume" ref="goalResumeButton" process-inner-html="false" ${{ '@title': 'goalResumeTitle', onclick: 'onGoalLifecycleClick' }}>
           <span class="material-symbols-outlined">play_arrow</span>
-        </button>
-        <button type="button" class="goal-status-action" data-goal-action="stop" ref="goalStopButton" ${{ title: 'goalStopTitle', onclick: 'onGoalLifecycleClick' }}>
+        </sn-button>
+        <sn-button variant="icon" size="sm" class="goal-status-action" data-goal-action="stop" ref="goalStopButton" process-inner-html="false" ${{ '@title': 'goalStopTitle', onclick: 'onGoalLifecycleClick' }}>
           <span class="material-symbols-outlined">stop</span>
-        </button>
-        <button type="button" class="goal-status-action danger" data-goal-action="delete" ref="goalDeleteButton" ${{ title: 'goalDeleteTitle', onclick: 'onGoalLifecycleClick' }}>
+        </sn-button>
+        <sn-button variant="icon" size="sm" class="goal-status-action danger" data-goal-action="delete" ref="goalDeleteButton" process-inner-html="false" ${{ '@title': 'goalDeleteTitle', onclick: 'onGoalLifecycleClick' }}>
           <span class="material-symbols-outlined">delete</span>
-        </button>
+        </sn-button>
       </div>
     </div>
   </div>

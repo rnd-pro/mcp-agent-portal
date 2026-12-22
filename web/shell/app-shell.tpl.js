@@ -1,6 +1,16 @@
+import { html } from '@symbiotejs/symbiote';
 import { PORTAL_THEME_ATTRIBUTES } from '../common/theme-defaults.js';
 
-export default /* html */ `
+export default html`
+<div id="version-warning-banner" class="app-version-banner" role="alert" hidden ${{
+    '@hidden': 'versionBannerHidden',
+    onclick: 'onVersionReload',
+  }}>
+  <span class="material-symbols-outlined app-version-banner-icon" aria-hidden="true">warning</span>
+  <span>{{versionBannerPrefix}}</span>
+  <a href="#" class="app-version-banner-link" ${{ onclick: 'onVersionReload' }}>{{versionBannerAction}}</a>
+  <span>.</span>
+</div>
 <header class="app-topbar">
   <div class="topbar-left">
     <span class="material-symbols-outlined app-title-icon">hub</span>
@@ -12,7 +22,11 @@ export default /* html */ `
     <span id="active-project-path">Workspace not selected</span>
   </div>
   <div class="topbar-right">
-    <button ref="saveRetry" class="ui-save-retry" type="button" hidden></button>
+    <sn-button ref="saveRetry" class="shell-save-retry" variant="warning" size="sm" process-inner-html="false" hidden ${{
+    '@hidden': 'saveRetryHidden',
+    '@title': 'saveRetryTitle',
+    onclick: 'onSaveRetry',
+  }}>{{saveRetryLabel}}</sn-button>
     <details class="host-controls" ref="hostControls">
       <summary><span class="material-symbols-outlined" aria-hidden="true">tune</span><span data-label="controls">Resources</span></summary>
       <div class="host-settings">

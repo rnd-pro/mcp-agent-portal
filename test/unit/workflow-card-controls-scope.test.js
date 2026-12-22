@@ -2,11 +2,42 @@ import { afterEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { parseHTML } from 'linkedom';
 
-let { window, document } = parseHTML('<!doctype html><html><body></body></html>');
+class TestCSSStyleSheet {
+  replaceSync(text) {
+    this.cssText = String(text || '');
+  }
+}
+
+let { window } = parseHTML('<!doctype html><html><body></body></html>');
+let { document } = window;
 Object.assign(globalThis, {
   window,
   document,
+  HTMLElement: window.HTMLElement,
+  Element: window.Element,
+  customElements: window.customElements,
+  Node: window.Node,
+  Event: window.Event,
+  CustomEvent: window.CustomEvent,
+  MutationObserver: window.MutationObserver,
+  Option: window.Option ?? function Option(text = '', value = text, _defaultSelected = false, selected = false) {
+    let option = window.document.createElement('option');
+    option.textContent = String(text);
+    option.value = String(value);
+    option.selected = Boolean(selected);
+    return option;
+  },
+  CSSStyleSheet: TestCSSStyleSheet,
+  getComputedStyle: () => ({
+    transitionDuration: '0s',
+    animationDuration: '0s',
+    getPropertyValue: () => '',
+  }),
+  CSS: {
+    escape: (value) => String(value),
+  },
 });
+window.document.adoptedStyleSheets = [];
 
 const { createInspectorControls } = await import('../../web/panels/WorkflowBoard/workflow-card-inspector-controls.js');
 const { tPortal } = await import('../../web/common/localization.js');
@@ -61,8 +92,11 @@ function setup() {
   let host = document.createElement('div');
   document.body.append(host);
   let controls = createInspectorControls(host);
-  let [actions, , , , buttons, status] = host.children;
-  let [previewBtn, applyBtn] = buttons.children;
+  let view = host.querySelector('pg-wci-controls');
+  let actions = view.ref.actions;
+  let status = view.ref.status;
+  let previewBtn = view.ref.previewBtn;
+  let applyBtn = view.ref.applyBtn;
   return {
     controls,
     actions,
@@ -103,7 +137,7 @@ describe('Card inspector owner controls (H10 to H12)', () => {
     view.controls.show({ id: 'card-a' });
     (await server.request(1)).answer(controlsList('card-a'));
     await tick();
-    view.actions.children[0].click();
+    view.actions.children[0].querySelector('sn-button').click();
     view.applyBtn.disabled = false;
     view.applyBtn.click();
     let apply = await server.request(2);

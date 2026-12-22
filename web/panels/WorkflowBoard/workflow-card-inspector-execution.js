@@ -200,58 +200,29 @@ export function createInspectorExecutionModel(card = {}, board = null) {
   return groupRows(rows);
 }
 
-function renderRow(row, handlers) {
-  let term = document.createElement('dt');
-  term.textContent = row.label;
-  let detail = document.createElement('dd');
-  if (row.kind) detail.dataset.kind = row.kind;
-  if (row.title) detail.title = row.title;
-  if (row.value) {
-    let value = document.createElement('span');
-    value.textContent = row.value;
-    detail.append(value);
-  }
-  for (let link of row.links ?? []) {
-    let button = document.createElement('button');
-    button.type = 'button';
-    button.className = 'wci-chat-btn';
-    button.textContent = link.label;
-    button.title = link.hint ? `${link.label} (${link.hint})` : link.label;
-    button.addEventListener('click', () => handlers[link.type]?.(link.id));
-    detail.append(button);
-    if (link.hint) {
-      let hint = document.createElement('span');
-      hint.className = 'wci-link-hint';
-      hint.textContent = link.hint;
-      detail.append(hint);
-    }
-  }
-  return [
-    term,
-    detail,
-  ];
-}
-
 /**
- * Render the model as labelled groups of definition rows; links call back into the inspector.
- * @param {HTMLElement} host
+ * Build labelled groups of execution fact rows as itemize data for `pg-wci-execution-group`.
  * @param {object[]} rows
- * @param {{chat: (id: string) => void, card: (id: string) => void, policy: (projectId: string) => void}} handlers by link type
+ * @returns {Array<{label: string, rows: object[]}>}
  */
-export function renderInspectorExecution(host, rows, handlers) {
-  let groups = GROUP_ORDER
+export function buildInspectorExecutionGroups(rows) {
+  return GROUP_ORDER
     .map(group => [group, rows.filter(row => (row.group ?? 'work') === group)])
-    .filter(([, groupRowsOf]) => groupRowsOf.length);
-  host.replaceChildren(...groups.flatMap(([group, groupRowsOf]) => {
-    let label = document.createElement('div');
-    label.className = 'wci-group-label';
-    label.textContent = tPortal(`inspector.group.${group}`);
-    let list = document.createElement('dl');
-    list.className = 'wci-facts';
-    list.append(...groupRowsOf.flatMap(row => renderRow(row, handlers)));
-    return [
-      label,
-      list,
-    ];
-  }));
+    .filter(([, groupRowsOf]) => groupRowsOf.length)
+    .map(([group, groupRowsOf]) => ({
+      label: tPortal(`inspector.group.${group}`),
+      rows: groupRowsOf.map((row) => ({
+        label: row.label || '',
+        value: row.value || '',
+        kind: row.kind || '',
+        title: row.title || '',
+        links: (Array.isArray(row.links) ? row.links : []).map((link) => ({
+          linkType: link.type || '',
+          linkId: link.id || '',
+          label: link.label || '',
+          hint: link.hint || '',
+          title: link.hint ? `${link.label} (${link.hint})` : (link.label || ''),
+        })),
+      })),
+    }));
 }

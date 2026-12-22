@@ -40,6 +40,9 @@ pg-agent-chat {
   flex: 0 0 auto;
   max-width: 24ch;
 }
+.task-stage-list {
+  display: contents;
+}
 .task-stage-history details {
   white-space: nowrap;
 }

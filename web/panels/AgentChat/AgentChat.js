@@ -38,6 +38,7 @@ import { getDefaultVoiceArbitrationChannel } from 'symbiote-ui/chat/voice-arbitr
 import 'symbiote-ui/ui/chat';
 import template from './AgentChat.tpl.js';
 import css from './AgentChat.css.js';
+import './TaskStageItem.js';
 import { ICONS } from '../../common/icons.js';
 import { ChatWsClient } from '../../services/chat-ws-client.js';
 import { ChatAutocomplete } from '../../services/chat-autocomplete.js';
@@ -196,6 +197,9 @@ export class AgentChat extends Symbiote {
     messages: [],
     messageItems: [],
     messageWindow: null,
+    stageHistoryHidden: true,
+    stageHistoryHeading: '',
+    stageHistoryItems: [],
     inputVal: '',
     chatName: tPortal('text.selectChat'),
     chatAdapter: '',
@@ -2246,23 +2250,17 @@ export class AgentChat extends Symbiote {
     let container = this.ref.stageHistory;
     if (!container) return;
     let view = this._orchestratorView();
-    let task = view.startsWith('task:') && this._orchestratorTasks().find(item => item.id === view.slice(5));
+    let task = view.startsWith('task:') && this._orchestratorTasks().find((item) => item.id === view.slice(5));
     let stages = task?.stages ?? [];
-    container.hidden = !stages.length;
-    let selected = new Set([...container.querySelectorAll('details[open]')].map(item => item.dataset.run));
-    let heading = document.createElement('strong');
-    heading.textContent = task ? task.title + (task.paused ? ' · ' + this._goalStatusLabel('paused') : '') : '';
-    container.replaceChildren(heading, ...stages.map((run, index) => {
-      let detail = document.createElement('details');
-      detail.dataset.run = run.runId;
-      detail.open = selected.has(run.runId) || index === stages.length - 1;
-      let summary = document.createElement('summary');
-      summary.textContent = [index + 1, run.stage, run.status].filter(Boolean).join(' · ');
-      let link = document.createElement('a');
-      link.textContent = run.role || run.chatId;
-      link.href = '#agent-chat?' + new URLSearchParams({ chat: run.chatId, project: dashState.activeProjectId || '' });
-      detail.append(summary, link);
-      return detail;
+    let selected = new Set([...container.querySelectorAll('details[open]')].map((item) => item.dataset.run));
+    this.$.stageHistoryHidden = !stages.length;
+    this.$.stageHistoryHeading = task ? task.title + (task.paused ? ' · ' + this._goalStatusLabel('paused') : '') : '';
+    this.$.stageHistoryItems = stages.map((run, index) => ({
+      runId: run.runId,
+      isOpen: selected.has(run.runId) || index === stages.length - 1,
+      summary: [index + 1, run.stage, run.status].filter(Boolean).join(' · '),
+      label: run.role || run.chatId,
+      href: '#agent-chat?' + new URLSearchParams({ chat: run.chatId, project: dashState.activeProjectId || '' }),
     }));
   }
 
@@ -2556,22 +2554,21 @@ export class AgentChat extends Symbiote {
 
   async _openTool(card) {
     let item = card.closest('chat-message-item');
-    let reference = () => this.$.messages?.[item?.$?.messageIndex - (this.$.messageWindow?.startIndex ?? 0)]?.toolRef;
+    let messageIndex = item?.$?.messageIndex - (this.$.messageWindow?.startIndex ?? 0);
+    let reference = () => this.$.messages?.[messageIndex]?.toolRef;
     let tool = reference();
-    if (!tool || card.dataset.loading || card.dataset.loaded === tool[2]) return;
+    if (!tool || !item || card.dataset.loading || item.dataset.loadedTool === tool[2]) return;
     let windowPage = this._pageCache;
     // The digest covers the source chat, absolute index and tool contents even after a prepend.
-    let current = () => card.isConnected && sameChatWindow(this._pageCache, windowPage) && reference()?.[2] === tool[2];
+    let current = () => item.isConnected && sameChatWindow(this._pageCache, windowPage) && reference()?.[2] === tool[2];
     card.dataset.loading = 'true';
     try {
       let page = await this._fetchMessagePage(this._loadedChatId, { tool });
       if (!current() || !page.tool) return;
-      let pre = document.createElement('pre');
-      pre.className = 'tool-code';
-      pre.textContent = [page.tool.input, page.tool.result ?? page.tool.text]
-        .filter(value => value != null).map(value => typeof value === 'string' ? value : JSON.stringify(value, null, 2)).join('\n\n');
-      card.replaceChildren(card.querySelector('summary'), pre);
-      card.dataset.loaded = tool[2];
+      let result = page.tool.result ?? page.tool.text ?? '';
+      let input = page.tool.input ?? '';
+      item.dataset.loadedTool = tool[2];
+      item.set$({ input, result, isLatestTool: true });
     } catch (error) {
       if (current()) this._showChatNotice('chat.loadFailed', error);
     } finally {

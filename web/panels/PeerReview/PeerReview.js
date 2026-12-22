@@ -10,57 +10,94 @@ import 'symbiote-ui/ui/list';
 import 'symbiote-ui/ui/surface';
 import localCss from './PeerReview.css.js';
 
+const BANNER_ICONS = {
+  running: 'sync',
+  success: 'check_circle',
+  error: 'error',
+};
+
 export class PeerReview extends Symbiote {
   init$ = {
     taskId: null,
-    status: null
+    status: null,
+    consultDisabled: false,
+    consultIcon: 'psychology',
+    consultIconClass: 'material-symbols-outlined',
+    consultLabel: tPortal('peerReview.request'),
+    bannerHidden: true,
+    bannerVariant: 'info',
+    bannerIcon: 'info',
+    bannerMessage: '',
+    bannerHasRetry: false,
+    showEmptyFeedback: true,
+    hasFeedback: false,
+    verdictClass: 'info',
+    verdictLabel: '',
+    resultText: '',
   };
+
+  _bannerRetry = null;
 
   initCallback() {
     this.ref.refreshBtn.onclick = () => this.pollStatus();
-    
-    this._consultButton().onclick = async () => {
-      let context = this._textValue('#pr-context');
-      let proposal = this._textValue('#pr-proposal');
-      let history = this._textValue('#pr-history');
-      
-      if (!proposal) return alert(tPortal('peerReview.proposalRequired'));
-      
-      let consultBtn = this._consultButton();
-      consultBtn.disabled = true;
-      this._setConsultButton(consultBtn, 'sync', tPortal('peerReview.initiating'), true);
-      
-      try {
-        let resultText = await mcpCall('agent-pool', 'consult_peer', {
-          context,
-          proposal,
-          previous_rounds: history || undefined,
-        });
-        
-        if (typeof resultText === 'object') resultText = JSON.stringify(resultText);
-        let match = resultText.match(/Task ID\*\*: \`([a-f0-9-]+)\`/);
-        if (match && match[1]) {
-          this.$.taskId = match[1];
-          this.$.status = null;
-          this.querySelector('#pr-feedback').replaceChildren();
-          this.startPolling();
-        } else {
-          alert(tPortal('peerReview.taskIdMissing'));
-        }
-      } catch (err) {
-        alert(tPortal('peerReview.startFailed', { message: err.message }));
-      } finally {
-        let consultBtn = this._consultButton();
-        consultBtn.disabled = false;
-        this._setConsultButton(consultBtn, 'psychology', tPortal('peerReview.request'));
-      }
-    };
   }
-  
+
   destroyCallback() {
     if (this._pollTimer) clearInterval(this._pollTimer);
   }
-  
+
+  async onConsult() {
+    let context = this._textValue('#pr-context');
+    let proposal = this._textValue('#pr-proposal');
+    let history = this._textValue('#pr-history');
+
+    if (!proposal) return alert(tPortal('peerReview.proposalRequired'));
+
+    this.set$({
+      consultDisabled: true,
+      consultIcon: 'sync',
+      consultIconClass: 'material-symbols-outlined pr-spin',
+      consultLabel: tPortal('peerReview.initiating'),
+    });
+
+    try {
+      let resultText = await mcpCall('agent-pool', 'consult_peer', {
+        context,
+        proposal,
+        previous_rounds: history || undefined,
+      });
+
+      if (typeof resultText === 'object') resultText = JSON.stringify(resultText);
+      let match = resultText.match(/Task ID\*\*: `([a-f0-9-]+)`/);
+      if (match && match[1]) {
+        this.set$({
+          taskId: match[1],
+          status: null,
+          showEmptyFeedback: false,
+          hasFeedback: false,
+          verdictLabel: '',
+          resultText: '',
+        });
+        this.startPolling();
+      } else {
+        alert(tPortal('peerReview.taskIdMissing'));
+      }
+    } catch (err) {
+      alert(tPortal('peerReview.startFailed', { message: err.message }));
+    } finally {
+      this.set$({
+        consultDisabled: false,
+        consultIcon: 'psychology',
+        consultIconClass: 'material-symbols-outlined',
+        consultLabel: tPortal('peerReview.request'),
+      });
+    }
+  }
+
+  onBannerRetry() {
+    this._bannerRetry?.();
+  }
+
   startPolling() {
     if (this._pollTimer) clearInterval(this._pollTimer);
     this.pollStatus();
@@ -74,7 +111,7 @@ export class PeerReview extends Symbiote {
 
   async pollStatus() {
     if (!this.$.taskId) return;
-    
+
     try {
       let tasks = await mcpCall('agent-pool', 'list_tasks', { json: true });
       if (typeof tasks === 'string') {
@@ -84,15 +121,15 @@ export class PeerReview extends Symbiote {
         tasks = tasks.tasks;
       }
       if (!Array.isArray(tasks)) tasks = [];
-      
+
       let task = tasks.find(t => t.id === this.$.taskId);
       if (!task) {
         this.updateBanner('error', tPortal('text.taskNotFound'));
         return;
       }
-      
+
       this.$.status = task.status;
-      
+
       if (task.status === 'running') {
         this.updateBanner('running', tPortal('text.peerReviewRunning'));
       } else if (task.status === 'done') {
@@ -116,31 +153,19 @@ export class PeerReview extends Symbiote {
    * @param {{ retry?: () => void }} [options] adds a Retry button
    */
   updateBanner(type, message, { retry } = {}) {
-    let banner = this.querySelector('#pr-status-banner');
     // The same state again (a poll that fails or runs on) is not announced again.
-    if (!banner.hasAttribute('hidden') && banner.getAttribute('variant') === type && this._bannerMessage === message) return;
+    if (!this.$.bannerHidden && this.$.bannerVariant === type && this._bannerMessage === message) return;
     this._bannerMessage = message;
-    banner.removeAttribute('hidden');
-    banner.setAttribute('variant', type);
-    
-    let icon = 'info';
-    if (type === 'running') icon = 'sync';
-    if (type === 'success') icon = 'check_circle';
-    if (type === 'error') icon = 'error';
-    
-    let iconEl = document.createElement('span');
-    iconEl.className = 'material-symbols-outlined';
-    iconEl.textContent = icon;
-    banner.replaceChildren(iconEl, document.createTextNode(message));
-    if (retry) {
-      let retryButton = document.createElement('sn-button');
-      retryButton.setAttribute('size', 'sm');
-      retryButton.textContent = tPortal('text.retry');
-      retryButton.addEventListener('click', retry);
-      banner.append(retryButton);
-    }
+    this._bannerRetry = retry || null;
+    this.set$({
+      bannerHidden: false,
+      bannerVariant: type,
+      bannerIcon: BANNER_ICONS[type] || 'info',
+      bannerMessage: message,
+      bannerHasRetry: Boolean(retry),
+    });
   }
-  
+
   async renderResult(task) {
     if (this._pollTimer) clearInterval(this._pollTimer);
 
@@ -155,7 +180,6 @@ export class PeerReview extends Symbiote {
     }
     let text = typeof resultText === 'string' ? resultText : JSON.stringify(resultText, null, 2);
 
-    // Parse verdict
     let verdictClass = 'info';
     if (text.includes('AGREE')) verdictClass = 'success';
     else if (text.includes('DISAGREE')) verdictClass = 'error';
@@ -163,28 +187,13 @@ export class PeerReview extends Symbiote {
 
     let verdictText = text.match(/Verdict:\s*([A-Z_]+)/i)?.[1] || 'UNKNOWN';
 
-    let badge = document.createElement('sn-badge');
-    badge.setAttribute('variant', verdictClass);
-    badge.className = 'pr-verdict-badge';
-    badge.textContent = tPortal('peerReview.verdict', { verdict: verdictText });
-
-    let badgeRow = document.createElement('div');
-    badgeRow.className = 'pr-verdict-row';
-    badgeRow.append(badge);
-
-    let pre = document.createElement('pre');
-    pre.className = 'pr-result-text';
-    pre.textContent = text;
-
-    let preview = document.createElement('div');
-    preview.className = 'sm-markdown-preview pr-result-preview';
-    preview.append(pre);
-
-    this.querySelector('#pr-feedback').replaceChildren(badgeRow, preview);
-  }
-
-  _consultButton() {
-    return /** @type {HTMLElement & { disabled: boolean }} */ (this.querySelector('#consult-btn'));
+    this.set$({
+      showEmptyFeedback: false,
+      hasFeedback: true,
+      verdictClass,
+      verdictLabel: tPortal('peerReview.verdict', { verdict: verdictText }),
+      resultText: text,
+    });
   }
 
   /**
@@ -192,15 +201,6 @@ export class PeerReview extends Symbiote {
    */
   _textValue(selector) {
     return /** @type {HTMLTextAreaElement} */ (this.querySelector(selector)).value;
-  }
-
-  _setConsultButton(button, icon, label, spinning = false) {
-    let iconEl = document.createElement('span');
-    iconEl.className = 'material-symbols-outlined';
-    iconEl.setAttribute('aria-hidden', 'true');
-    iconEl.textContent = icon;
-    iconEl.classList.toggle('pr-spin', spinning);
-    button.replaceChildren(iconEl, document.createTextNode(` ${label}`));
   }
 }
 
