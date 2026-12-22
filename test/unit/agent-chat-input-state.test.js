@@ -248,7 +248,7 @@ describe('agent chat input state', () => {
     assert.match(agentChat, /leadingControls: this\._buildComposerLeadingControls\(\)/);
     assert.match(agentChat, /_handleWorkspaceLeadingIntent\(/);
     assert.match(agentChat, /detail\.anchorRect \|\| null/);
-    assert.match(agentChat, /_positionComposerActionMenu\(anchorRect = null\)/);
+    assert.match(agentChat, /_positionComposerActionMenu\(\) \{[^}]*this\._syncOverlayStackLayout\(\);/);
     assert.match(agentChat, /layoutOverlayStack/);
     assert.match(agentChat, /_syncOverlayStackLayout\(\)/);
     assert.match(agentChat, /element: menu/);
