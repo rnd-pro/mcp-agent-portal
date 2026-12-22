@@ -185,6 +185,7 @@ export function derivePrincipal(transport = {}) {
 export const INTENT_CAPABILITY = {
   read: CAP.READ,
   'card.write': CAP.WRITE_CARD,
+  'card.comment': CAP.WRITE_CARD,
   'card.transition': CAP.TRANSITION,
   'card.orchestrate': CAP.ORCHESTRATE,
   'card.control': CAP.CONTROL,

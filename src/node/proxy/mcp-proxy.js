@@ -1,5 +1,5 @@
 // @ctx mcp-proxy.ctx
-import { browserOps, browserPath, browserSnapshot } from './browser-state.js';
+import { browserOps, browserSnapshot, browserWritable } from './browser-state.js';
 import { randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { WebSocketServer } from 'ws';
@@ -990,7 +990,7 @@ export class MCPProxyManager {
         try {
           let msg = JSON.parse(raw.toString());
           if (msg.method === 'commit' && Array.isArray(msg.params?.ops)) {
-            if (!msg.params.ops.every(op => browserPath(op?.path))) return;
+            if (!browserWritable(msg.params.ops)) return;
             sg.commit(msg.params.ops, msg.params?.source || 'browser');
           }
         } catch (err) {
