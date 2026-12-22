@@ -35,11 +35,11 @@ class ChatAutocompletePopup extends Symbiote {
 
 ChatAutocompletePopup.template = html`
   <div class="autocomplete-header">{{header}}</div>
-  <div itemize="items" item-tag="pg-chat-autocomplete-item"></div>
+  <div class="autocomplete-list" itemize="items" item-tag="pg-chat-autocomplete-item"></div>
 `;
 ChatAutocompletePopup.rootStyles = /* css */ `
 pg-chat-autocomplete,
-pg-chat-autocomplete > [itemize],
+pg-chat-autocomplete > .autocomplete-list,
 pg-chat-autocomplete-item {
   display: contents;
 }
@@ -59,6 +59,11 @@ export class ChatAutocomplete {
     this._trigger = null;
     this._startPos = 0;
     this._view = null;
+    this._onSelect = (event) => {
+      event.stopPropagation();
+      this._index = Number(event.detail?.index);
+      this.select();
+    };
   }
 
   get isVisible() {
@@ -130,16 +135,16 @@ export class ChatAutocomplete {
   _ensureView() {
     if (!this.popup) return null;
     if (this._view && this._view.parentElement === this.popup) return this._view;
+    if (this._view) {
+      this._view.removeEventListener('autocomplete-select', this._onSelect);
+    }
     let existing = this.popup.querySelector('pg-chat-autocomplete');
     let view = existing || document.createElement('pg-chat-autocomplete');
     if (!existing) {
       this.popup.replaceChildren(view);
     }
-    view.addEventListener('autocomplete-select', (event) => {
-      event.stopPropagation();
-      this._index = Number(event.detail?.index);
-      this.select();
-    });
+    view.removeEventListener('autocomplete-select', this._onSelect);
+    view.addEventListener('autocomplete-select', this._onSelect);
     this._view = view;
     return view;
   }

@@ -7,8 +7,8 @@ export default html`
     onclick: 'onVersionReload',
   }}>
   <span class="material-symbols-outlined app-version-banner-icon" aria-hidden="true">warning</span>
-  <span>{{versionBannerPrefix}}</span>
-  <a href="#" class="app-version-banner-link" ${{ onclick: 'onVersionReload' }}>{{versionBannerAction}}</a>
+  <span ${{ textContent: 'versionBannerPrefix' }}></span>
+  <a href="#" class="app-version-banner-link" ${{ textContent: 'versionBannerAction', onclick: 'onVersionReload' }}></a>
   <span>.</span>
 </div>
 <header class="app-topbar">
@@ -22,11 +22,11 @@ export default html`
     <span id="active-project-path">Workspace not selected</span>
   </div>
   <div class="topbar-right">
-    <sn-button ref="saveRetry" class="shell-save-retry" variant="warning" size="sm" process-inner-html="false" hidden ${{
+    <sn-button ref="saveRetry" class="shell-save-retry" size="sm" process-inner-html="false" hidden ${{
     '@hidden': 'saveRetryHidden',
     '@title': 'saveRetryTitle',
     onclick: 'onSaveRetry',
-  }}>{{saveRetryLabel}}</sn-button>
+  }}><span ${{ textContent: 'saveRetryLabel' }}></span></sn-button>
     <details class="host-controls" ref="hostControls">
       <summary><span class="material-symbols-outlined" aria-hidden="true">tune</span><span data-label="controls">Resources</span></summary>
       <div class="host-settings">

@@ -429,3 +429,13 @@ layout-node[node-type="panel"]:hover ::-webkit-scrollbar-thumb:hover {
   color: inherit;
   text-decoration: underline;
 }
+
+.shell-save-retry {
+  --sn-button-bg: var(--sn-sys-warning-container);
+  --sn-button-color: var(--sn-sys-on-warning-container);
+  --sn-button-border: color-mix(in oklch, var(--sn-sys-warning) 50%, var(--sn-sys-outline));
+}
+
+.shell-save-retry[hidden] {
+  display: none;
+}

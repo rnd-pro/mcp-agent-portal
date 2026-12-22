@@ -5,10 +5,11 @@ import { afterEach, beforeEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { parseHTML } from 'linkedom';
 
-let { window, document, HTMLElement, customElements, Node, Event: DomEvent } = parseHTML('<!doctype html><html><body></body></html>');
+let { window, document, Element, HTMLElement, customElements, Node, Event: DomEvent } = parseHTML('<!doctype html><html><body></body></html>');
 Object.assign(globalThis, {
   window,
   document,
+  Element,
   HTMLElement,
   customElements,
   Node,

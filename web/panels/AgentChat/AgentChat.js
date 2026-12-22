@@ -184,6 +184,8 @@ export class AgentChat extends Symbiote {
   _chatRequests = createChatRequests();
   /** @type {Map<string | null, { inputVal: string, attachedContext: object[] }>} */
   _drafts = new Map();
+  /** @type {Map<string, { input: any, result: any }>} */
+  _loadedTools = new Map();
   _teardown = new AbortController();
   // Status of the open chat's delegation board; stopped on chat switch and destroy.
   _delegation = createDelegationPoller({
@@ -425,6 +427,7 @@ export class AgentChat extends Symbiote {
     this._chatRequests.dispose();
     this._chatRequests = createChatRequests();
     this._drafts.clear();
+    this._loadedTools.clear();
     this._setDraft();
     this._loadedChatId = null;
     this._shownChatId = null;
@@ -2419,11 +2422,20 @@ export class AgentChat extends Symbiote {
     let isAtBottom = transcript.isAtBottom?.(10) ?? true;
 
     let { items, streamingBoards } = this._buildTranscriptItems(this.$.messages || [], this.$.messageWindow?.startIndex);
+    let startIndex = this.$.messageWindow?.startIndex ?? 0;
 
-    let previous = new Map((this.$.messageItems || []).map(item => [item.messageIndex, item]));
-    items = items.map(item => {
+    let previous = new Map((this.$.messageItems || []).map((item) => [item.messageIndex, item]));
+    items = items.map((item) => {
       let prior = previous.get(item.messageIndex);
-      if (item.role === 'tool') item.isLatestTool = false;
+      if (item.role === 'tool') {
+        let digest = this.$.messages?.[item.messageIndex - startIndex]?.toolRef?.[2];
+        let loaded = digest ? this._loadedTools.get(digest) : null;
+        if (loaded) {
+          item = { ...item, ...loaded, isLatestTool: true };
+        } else {
+          item.isLatestTool = false;
+        }
+      }
       return prior && JSON.stringify(prior) === JSON.stringify(item) ? prior : item;
     });
     this.$.messageItems = items;
@@ -2554,10 +2566,10 @@ export class AgentChat extends Symbiote {
 
   async _openTool(card) {
     let item = card.closest('chat-message-item');
-    let messageIndex = item?.$?.messageIndex - (this.$.messageWindow?.startIndex ?? 0);
-    let reference = () => this.$.messages?.[messageIndex]?.toolRef;
+    let relativeIndex = () => item?.$?.messageIndex - (this.$.messageWindow?.startIndex ?? 0);
+    let reference = () => this.$.messages?.[relativeIndex()]?.toolRef;
     let tool = reference();
-    if (!tool || !item || card.dataset.loading || item.dataset.loadedTool === tool[2]) return;
+    if (!tool || !item || card.dataset.loading || this._loadedTools.has(tool[2])) return;
     let windowPage = this._pageCache;
     // The digest covers the source chat, absolute index and tool contents even after a prepend.
     let current = () => item.isConnected && sameChatWindow(this._pageCache, windowPage) && reference()?.[2] === tool[2];
@@ -2565,10 +2577,22 @@ export class AgentChat extends Symbiote {
     try {
       let page = await this._fetchMessagePage(this._loadedChatId, { tool });
       if (!current() || !page.tool) return;
-      let result = page.tool.result ?? page.tool.text ?? '';
-      let input = page.tool.input ?? '';
-      item.dataset.loadedTool = tool[2];
-      item.set$({ input, result, isLatestTool: true });
+      let rawResult = page.tool.result ?? page.tool.text;
+      let formattedResult = rawResult == null
+        ? ''
+        : (typeof rawResult === 'string' ? rawResult : JSON.stringify(rawResult, null, 2));
+      let payload;
+      if (formattedResult.length > 500) {
+        let combined = [page.tool.input, rawResult]
+          .filter((value) => value != null)
+          .map((value) => (typeof value === 'string' ? value : JSON.stringify(value, null, 2)))
+          .join('\n\n');
+        payload = { input: combined, result: '' };
+      } else {
+        payload = { input: page.tool.input ?? '', result: rawResult ?? '' };
+      }
+      this._loadedTools.set(tool[2], payload);
+      this._renderMessages();
     } catch (error) {
       if (current()) this._showChatNotice('chat.loadFailed', error);
     } finally {
@@ -3227,6 +3251,7 @@ export class AgentChat extends Symbiote {
     if (chatId) this._setChatLoadState(refresh ? 'refreshing' : 'loading');
     if (!refresh) {
       if (portalCycle) this._pendingAgentTitleChatId = '';
+      this._loadedTools.clear();
       this._shownChatId = null;
       this.$.messageWindow = null;
       this.$.messages = [];
@@ -3293,6 +3318,7 @@ export class AgentChat extends Symbiote {
     this._chatRequests.dispose();
     this._chatRequests = createChatRequests();
     this._pageCache = null;
+    this._loadedTools.clear();
     this._shownChatId = null;
     this._activeTaskId = '';
     this.$.messageWindow = null;
