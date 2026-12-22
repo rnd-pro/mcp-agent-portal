@@ -1,3 +1,4 @@
+import { normalizeChecklistLoop } from '../../src/iso/workflow-checklist.js';
 import { workflowTaskNumber } from './workflow-task-number.js';
 
 const WORKFLOW_BOARD_ENDPOINT = '/api/workflow-board';
@@ -272,6 +273,7 @@ function normalizeBoardAutomation(raw = {}) {
     leaseTtlMs: Number.isFinite(Number(automation.leaseTtlMs ?? automation.lease_ttl_ms))
       ? Math.max(1, Math.floor(Number(automation.leaseTtlMs ?? automation.lease_ttl_ms)))
       : null,
+    checklistLoop: normalizeChecklistLoop(automation.checklistLoop),
   };
 }
 
