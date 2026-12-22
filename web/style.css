@@ -61,7 +61,7 @@ html, body {
 
 .app-title {
   font-size: 13px;
-  font-weight: 700;
+  font-weight: var(--sn-toolbar-title-font-weight);
   color: var(--sn-sys-on-surface);
   letter-spacing: 0.5px;
 }
@@ -373,7 +373,7 @@ layout-node[node-type="panel"]:hover ::-webkit-scrollbar-thumb:hover {
     color: var(--sn-sys-on-surface-dim);
     font: inherit;
     font-size: var(--sn-shell-menu-action-size, 11px);
-    font-weight: 600;
+    font-weight: var(--sn-header-section-title-weight);
     letter-spacing: var(--sn-shell-menu-action-letter-spacing, 0.5px);
     white-space: nowrap;
     cursor: pointer;
@@ -433,7 +433,7 @@ layout-node[node-type="panel"]:hover ::-webkit-scrollbar-thumb:hover {
   }
 
   & .desktop-update-title {
-    font-weight: 600;
+    font-weight: var(--sn-header-section-title-weight);
     color: var(--sn-sys-on-surface);
   }
 

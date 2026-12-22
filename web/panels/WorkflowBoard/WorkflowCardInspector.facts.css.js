@@ -29,13 +29,13 @@ pg-workflow-card-inspector .wci-execution-links {
   display: inline-flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 4px 6px;
+  gap: var(--sn-step-2) var(--sn-step-3);
 }
 
 pg-workflow-card-inspector pg-wci-execution-link {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: var(--sn-step-2);
 }
 
 pg-workflow-card-inspector .wci-facts {
