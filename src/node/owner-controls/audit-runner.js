@@ -199,7 +199,7 @@ export function createAuditRunner({ service, stateGraph, deps, now }) {
     let findings = deps.finalAnswerText([audit.taskId], runtimeTasks) ?? '';
     // The end is reported before the final answer is stored in the chat: wait for the answer.
     if (!findings && ['completed', 'done'].includes(String(task.status))) return null;
-    // The reviewer had read-only tools: a change of the artifacts during the review means the reviewed
+    // The reviewer may run checks but not change the work: a change of the artifacts during the review means the reviewed
     // revision is gone (another writer, or a broken guard). Either way the verdict does not count.
     let changed = await changedSince(card, audit);
     if (changed) return markStale(card, audit, changed, { findings: findings.slice(0, FINDINGS_LIMIT) }, context);
