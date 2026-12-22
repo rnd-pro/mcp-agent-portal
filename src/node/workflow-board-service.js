@@ -4283,6 +4283,14 @@ export function createWorkflowBoardService(opts = {}) {
     return { card: cleared, extra: {} };
   }
 
+  // A dependency linked during the card's own turn could not block the running card: it takes effect when the turn
+  // ends. A card that asks the owner waits for the answer first.
+  function applyLinkedDependencies(board, cardId, principal) {
+    let card = stateGraph.get(`workflowCards/${cardId}`);
+    if (!card || activeRunForCard(cardId) || card.metadata?.awaitingHuman || hasActiveEscalation(card)) return;
+    restoreDependencyWait(board, card, principal);
+  }
+
   // A column auto-admits iff its automation trigger fires on entry without a manual gate (the S8 auto
   // path). Used to decide whether a freshly-satisfied dependent enqueues immediately or waits for the
   // release tick.
@@ -7049,6 +7057,7 @@ export function createWorkflowBoardService(opts = {}) {
       && !card.metadata?.commitDecision
       && !card.metadata?.awaitingHuman
       && audit !== 'pending' && audit !== 'running'
+      && allDependenciesSatisfied(card, board, classifier, releasedEdgesFor(card))
       && !liveQueueEntryForCard(board.id, card.id)
       && !hasQueuedActionableReturn(card)
       && !childCardsForParent(card.id).some(child => !classifier.isTerminal(child.columnId));
@@ -8849,6 +8858,7 @@ export function createWorkflowBoardService(opts = {}) {
       if (result.ok) {
         stateGraph.commit(ops, sourceForPrincipal(principal), { durable: stageChecks.length > 0 });
         committed = true;
+        for (let turn of settledTurns.values()) applyLinkedDependencies(board, turn.cardId, principal);
       }
     }
     // on_enter drive (opt-in): an auto-advanced card (e.g. into quality-audit) only fires its
