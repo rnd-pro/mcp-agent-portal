@@ -5,13 +5,12 @@ import {
   DevelopmentRequestError,
   discoverDevelopment,
   fetchDesktopUpdateStatus,
-  notifyDesktopUpdateChanged,
-  onDesktopUpdateChanged,
   planDesktopHandover,
   readDesktopCommand,
   stageDevelopment,
   startDesktopHandover,
 } from '../services/runtime-continuity.js';
+import { notifyDesktopUpdateChanged, onDesktopUpdateChanged } from '../services/desktop-update-events.js';
 import { stateSync } from '../state-sync.js';
 
 const POLL_INTERVAL_MS = 5 * 60_000;

@@ -2,7 +2,6 @@ import { requestJson } from '../common/http.js';
 
 const CONTINUITY_ENDPOINT = '/api/runtime/continuity';
 const DESKTOP_ENDPOINT = `${CONTINUITY_ENDPOINT}/desktop`;
-const DESKTOP_UPDATE_CHANGED_EVENT = 'portal-desktop-update-changed';
 
 /**
  * @typedef {{digest: string, commit: string, version: string, notes: string}} DesktopCandidate
@@ -35,22 +34,6 @@ export function fetchRuntimeContinuity() {
 /** @returns {Promise<DesktopUpdateStatus>} */
 export function fetchDesktopUpdateStatus() {
   return requestJson(DESKTOP_ENDPOINT, { headers: { Accept: 'application/json' } });
-}
-
-/** @returns {void} */
-export function notifyDesktopUpdateChanged() {
-  if (typeof window === 'undefined') return;
-  window.dispatchEvent(new CustomEvent(DESKTOP_UPDATE_CHANGED_EVENT));
-}
-
-/**
- * @param {() => void} listener
- * @returns {() => void}
- */
-export function onDesktopUpdateChanged(listener) {
-  if (typeof window === 'undefined') return () => {};
-  window.addEventListener(DESKTOP_UPDATE_CHANGED_EVENT, listener);
-  return () => window.removeEventListener(DESKTOP_UPDATE_CHANGED_EVENT, listener);
 }
 
 /**

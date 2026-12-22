@@ -10,14 +10,13 @@ import {
   DevelopmentRequestError,
   discoverDevelopment,
   fetchDesktopUpdateStatus,
-  notifyDesktopUpdateChanged,
-  onDesktopUpdateChanged,
   planDesktopHandover,
   readDesktopCommand,
   stageDesktopCandidate,
   stageDevelopment,
   startDesktopHandover,
 } from '../../services/runtime-continuity.js';
+import { notifyDesktopUpdateChanged, onDesktopUpdateChanged } from '../../services/desktop-update-events.js';
 import './desktop-release-locales.js';
 import css from './RuntimeControl.css.js';
 
