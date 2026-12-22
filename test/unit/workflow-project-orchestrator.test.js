@@ -450,6 +450,68 @@ describe('project orchestrator sessions', () => {
     assert.equal(service.getCard('restart').columnId, 'ready');
   });
 
+  function requestStage(cardId, stage) {
+    let run = runOf(cardId);
+    return service.requestWorkflowStage({
+      cardId, runId: run.id, stage, plan: 'Review the finished change.',
+    }, {
+      principal: agentPrincipal({ slug: run.roleRouting.agent }), verifiedTaskId: run.taskIds[0],
+    });
+  }
+
+  it('refuses an audit of a card whose work was never executed, and records nothing', async () => {
+    readyCard('unexecuted');
+    await service.orchestrateWorkItem({ cardId: 'unexecuted', force: true });
+    let refused = requestStage('unexecuted', 'audit');
+    assert.equal(refused.ok, false);
+    assert.equal(refused.reason, 'stage_not_available');
+    assert.deepEqual(refused.failures.map(failure => failure.gate), ['execution_required']);
+    assert.match(refused.message, /Request the execute stage first/);
+    assert.equal(runOf('unexecuted').stageIntent ?? null, null);
+    assert.equal(requestStage('unexecuted', 'execute').ok, true, 'the same turn can still request the execution');
+  });
+
+  async function executedCardInReady(cardId) {
+    readyCard(cardId);
+    await service.orchestrateWorkItem({ cardId, force: true });
+    await finish(cardId, 'Implement it.\nWORKFLOW_RESULT: completed\nNEXT_STAGE: execute');
+    await service.drainWorkflowQueue(board.id, {});
+    await finish(cardId, 'Implemented.\nWORKFLOW_RESULT: completed');
+    let card = service.getCard(cardId);
+    sg.merge(`workflowCards/${cardId}`, {
+      columnId: 'ready', metadata: { ...card.metadata, orchestratorTurn: { at: clock } },
+    }, 'test');
+    await service.orchestrateWorkItem({ cardId, force: true });
+  }
+
+  async function settleTurn(cardId) {
+    let run = runOf(cardId);
+    let tasks = new Map(run.taskIds.map(id => [id, {
+      id, status: 'completed', completedAt: clock, events: [{ text: 'WORKFLOW_RESULT: completed' }],
+    }]));
+    await service.reconcileWorkflowRuntimeTasks({ boardId: board.id }, tasks);
+  }
+
+  it('audits an executed card that returned to the orchestrate stage', async () => {
+    await executedCardInReady('returned');
+    assert.equal(requestStage('returned', 'audit').ok, true);
+    await settleTurn('returned');
+    let card = service.getCard('returned');
+    assert.equal(card.columnId, 'quality-audit');
+    assert.equal(card.metadata.auditPlan.text, 'Review the finished change.');
+  });
+
+  it('records why a stage request could not be applied at the end of the turn', async () => {
+    await executedCardInReady('paused');
+    assert.equal(requestStage('paused', 'audit').ok, true);
+    sg.merge(`workflowBoards/${board.id}`, { mode: 'paused' }, 'test');
+    await settleTurn('paused');
+    let card = service.getCard('paused');
+    assert.equal(card.columnId, 'ready');
+    assert.equal(card.metadata.orchestratorBlock.cause, 'stage_blocked');
+    assert.match(card.metadata.orchestratorBlock.detail, /board_mode/);
+  });
+
   it('does not apply an intent after a failed turn even on unchanged input', async () => {
     readyCard('failed');
     await service.orchestrateWorkItem({ cardId: 'failed', force: true });

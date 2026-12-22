@@ -8365,11 +8365,11 @@ export function createWorkflowBoardService(opts = {}) {
         // Project orchestrator hand-off: a turn that asks for the execute stage (`NEXT_STAGE: execute`) sends the
         // card there with the plan, and an executor role runs it; the card is not complete, so no return is minted.
         // A turn that names no stage moves nothing: its outcome goes back to the orchestrator.
-        let reworkFailures = [];
+        let stageFailures = [];
         let canRequestStage = terminal && nextStatus === 'completed' && !resumableInterruption && !settledByDecomposition
           && !revisionHold && escalationDelta?.status !== 'raised'
           && !runRequestsReject(run, runtimeTasks) && !runRequestsHumanDecision(run, runtimeTasks);
-        let requestedStage = canRequestStage ? stageRequest(run, workerFinalAnswerText(run, runtimeTasks), reworkFailures) : null;
+        let requestedStage = canRequestStage ? stageRequest(run, workerFinalAnswerText(run, runtimeTasks), stageFailures) : null;
         let handoffColumnId = requestedStage === 'execute' ? orchestratorHandoffColumnId(board, run, latestCard) : null;
         let handoffPlan = run.stageProtocol === 'tool' ? run.stageIntent?.plan
           : boundedPlanText(workerFinalAnswerText(run, runtimeTasks));
@@ -8383,7 +8383,7 @@ export function createWorkflowBoardService(opts = {}) {
         if (terminal && isOrchestratorRun(run) && run.projectOrchestrator) {
           let answer = workerFinalAnswerText(run, runtimeTasks) ?? '';
           let requested = answer.match(/^WAIT_FOR: *([^|\n]+)\| *(.+)$/m);
-          if (requested && !stage && !reworkFailures.length && nextStatus === 'completed') {
+          if (requested && !stage && !stageFailures.length && nextStatus === 'completed') {
             let own = new Set([run.id, latestCard.id, ...uniqueArray(run.taskIds)]);
             let dependencies = requested[1].split(',').map(id => id.trim()).filter(id => id && !own.has(id));
             if (dependencies.length) waiting = { reason: requested[2].trim(), waitingFor: dependencies };
@@ -8394,7 +8394,7 @@ export function createWorkflowBoardService(opts = {}) {
         // ask for execute awaits new input, and a turn on a card awaiting its commit decision waits there.
         let orchestrateTurnKept = terminal && nextStatus === 'completed' && !resumableInterruption && !settledByDecomposition
           && !revisionHold && !handoffColumnId && !auditRequested && Boolean(orchestratorHandoffColumnId(board, run, latestCard));
-        let followUpHeld = reworkFailures.length > 0 || repeatedPlan || !waiting && orchestrateTurnKept
+        let followUpHeld = stageFailures.length > 0 || repeatedPlan || !waiting && orchestrateTurnKept
           && lastWorkflowResult(workerFinalAnswerText(run, runtimeTasks)) === 'needs_follow_up';
         let commitWaitHeld = orchestrateTurnKept
           && Boolean(latestCard.metadata?.commitDecisionPending || latestCard.metadata?.commitDecision);
@@ -8403,10 +8403,10 @@ export function createWorkflowBoardService(opts = {}) {
           nextColumnId = latestCard.columnId;
         }
         if (followUpHeld || commitWaitHeld) nextColumnId = latestCard.columnId;
-        if (reworkFailures.length) {
+        if (stageFailures.length) {
           nextMetadata = blockOrchestratorMetadata({ ...latestCard, metadata: nextMetadata },
-            reworkFailures.map(failure => `${failure.gate}: ${failure.reason}`).join(' '),
-            { cause: 'rework_blocked', runId: run.id }, completedAt ?? currentNow);
+            stageFailures.map(failure => `${failure.gate}: ${failure.reason}`).join(' '),
+            { cause: 'stage_blocked', runId: run.id }, completedAt ?? currentNow);
         } else if (followUpHeld && !commitWaitHeld && escalationDelta?.status !== 'raised'
           && turnLeftUndecided(board, { ...latestCard, metadata: nextMetadata })) {
           nextMetadata = undecidedTurn(latestCard, nextMetadata, run, completedAt ?? currentNow, repeatedPlan);
@@ -10978,6 +10978,10 @@ export function createWorkflowBoardService(opts = {}) {
         && run.stageIntent.plan === intent.plan && run.stageIntent.testingMode === intent.testingMode
         ? { ok: true, recorded: true, replay: true } : reject('stage_intent_conflict');
     }
+    let failures = stageRequestFailures(run, card, args.stage);
+    if (failures.length) {
+      return { ...reject('stage_not_available'), failures, message: failures.map(failure => `${failure.gate}: ${failure.reason}`).join(' ') };
+    }
     stateGraph.commit([{
       op: 'set', path: `workflowRuns/${run.id}`,
       value: normalizeWorkflowRunInput({ ...run, stageIntent: intent }, { id: run.id, now: now() }),
@@ -10985,41 +10989,63 @@ export function createWorkflowBoardService(opts = {}) {
     return { ok: true, recorded: true, replay: false };
   }
 
-  function stageRequest(run, answer, reworkFailures = []) {
-    if (run.stageProtocol === 'tool') {
-      let card = getCard(run.cardId);
-      if (!validStageIntent(run, card)) return null;
-      let board = ensureBoard(card.boardId);
-      let stage = run.stageIntent.stage;
-      let target = stage === 'execute'
-        ? orchestratorHandoffColumnId(board, run, card) : columnIdByAction(board, 'audit');
-      if (!target) return null;
-      let direct = getWorkflowTransition(board, card.columnId, target);
-      if (target === card.columnId && !direct) return stage;
-      let request = {
-        toColumnId: target, fromColumnId: card.columnId, expectedVersion: null,
-        movingAgent: run.leaseOwner, reason: 'Project orchestrator requested ' + stage,
-      };
-      let checks = getChecks(card.id);
-      if (stage === 'execute' && board.id === DEFAULT_WORKFLOW_BOARD_ID
-        && card.columnId === 'quality-audit' && target === 'in-progress') {
-        if (checkPassed(checks.audit)) {
-          reworkFailures.push(createFailure('rework_authorized', 'Execution from quality audit is blocked after a passed audit.'));
-          return null;
-        }
-        // Only this orchestrator intent can use the recovery edge, including on persisted default boards.
-        let gates = uniqueArray([
-          ...textArray(direct?.gates ?? direct?.gate),
-          'rework_authorized', 'has_owner_and_acceptance', 'no_active_blocker',
-        ]);
-        let edge = { from: card.columnId, to: target, gates };
-        let result = evaluateRequest(board, card, checks, { ...request, reworkAuthorized: true }, edge);
-        if (!result.ok) reworkFailures.push(...result.failures);
-        return result.ok ? stage : null;
+  // The executed work an audit reviews: a completed execution of the card's current scope.
+  function hasExecutedScope(card) {
+    let revision = workRevisionOf(card);
+    return getRunsForCard(card.id).some(run => run.roleRouting?.stage === 'execute'
+      && run.status === 'completed' && (run.inputRevision ?? null) === revision);
+  }
+
+  // Why the board cannot apply a stage request to the card now; empty when it can. The request tool answers
+  // with the same failures the end of the turn would meet, so a request is never dropped without a reason.
+  function stageRequestFailures(run, card, stage) {
+    let board = ensureBoard(card.boardId);
+    let target = stage === 'execute'
+      ? orchestratorHandoffColumnId(board, run, card) : columnIdByAction(board, 'audit');
+    if (!target) return [createFailure('stage_column', `The card has no ${stage} stage to enter from "${card.columnId}".`)];
+    let direct = getWorkflowTransition(board, card.columnId, target);
+    if (target === card.columnId && !direct) return [];
+    let request = {
+      toColumnId: target, fromColumnId: card.columnId, expectedVersion: null,
+      movingAgent: run.leaseOwner, reason: 'Project orchestrator requested ' + stage,
+    };
+    let checks = getChecks(card.id);
+    if (stage === 'execute' && board.id === DEFAULT_WORKFLOW_BOARD_ID
+      && card.columnId === 'quality-audit' && target === 'in-progress') {
+      if (checkPassed(checks.audit)) {
+        return [createFailure('rework_authorized', 'Execution from quality audit is blocked after a passed audit.')];
       }
-      return evaluateRequest(board, card, checks, request).ok ? stage : null;
+      // Only this orchestrator intent can use the recovery edge, including on persisted default boards.
+      let gates = uniqueArray([
+        ...textArray(direct?.gates ?? direct?.gate),
+        'rework_authorized', 'has_owner_and_acceptance', 'no_active_blocker',
+      ]);
+      let edge = { from: card.columnId, to: target, gates };
+      return evaluateRequest(board, card, checks, { ...request, reworkAuthorized: true }, edge).failures;
     }
-    return nextStageRequest(answer);
+    if (stage === 'audit' && !direct && cardColumnAction(board, card) === 'orchestrate') {
+      if (!hasExecutedScope(card)) {
+        return [createFailure('execution_required', 'The current scope has no completed execution to audit. Request the execute stage first.')];
+      }
+      // A card back in the orchestrate stage may be audited again: its finished execution passes the gates
+      // of the declared execute-to-audit edge.
+      let declared = getWorkflowTransition(board, executionTargetColumnId(board, card.columnId), target);
+      let edge = {
+        from: card.columnId, to: target,
+        gates: uniqueArray([...textArray(declared?.gates ?? declared?.gate), 'no_active_blocker']),
+      };
+      return evaluateRequest(board, card, checks, request, edge).failures;
+    }
+    return evaluateRequest(board, card, checks, request).failures;
+  }
+
+  function stageRequest(run, answer, stageFailures = []) {
+    if (run.stageProtocol !== 'tool') return nextStageRequest(answer);
+    let card = getCard(run.cardId);
+    if (!validStageIntent(run, card)) return null;
+    let failures = stageRequestFailures(run, card, run.stageIntent.stage);
+    stageFailures.push(...failures);
+    return failures.length ? null : run.stageIntent.stage;
   }
 
   function executionHandoffKey(card, answer, testingMode) {
