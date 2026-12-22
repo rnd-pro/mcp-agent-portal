@@ -10,6 +10,15 @@ export function proposalRecordingEnabled() {
 }
 
 /**
+ * The second switch: whether the proposals show as rows of the owner's tracker. Off unless the owner turned it on
+ * (`agentPortal.improvementProposals.trackerRows.enabled`); it does not depend on the recording.
+ * @returns {boolean}
+ */
+export function proposalRowsEnabled() {
+  return getAgentPortalConfig().improvementProposals?.trackerRows?.enabled === true;
+}
+
+/**
  * The instruction of an orchestrator turn, only while the trial is on.
  * @param {{main: boolean}} turn
  * @returns {string|null}

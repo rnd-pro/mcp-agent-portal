@@ -1,0 +1,118 @@
+import { fencedSource } from '../tracker-queue/tracker-continuity.js';
+import { ownerFields } from '../tracker-queue/tracker-claim.js';
+import { createTaskSource } from '../tracker-queue/task-sources.js';
+import '../tracker-queue/google-sheets-source.js';
+import { COMMIT_ID_COLUMN, DEFAULT_FIELDS } from '../tracker-queue/tracker-rows.js';
+
+// The owner answers here, whatever the queue's configuration calls the column.
+const OWNER_COLUMN = 'input context';
+const WRITTEN_FIELDS = [
+  'id',
+  'status',
+  'title',
+  'description',
+  'startedAt',
+  'finishedAt',
+  'commitId',
+  'notification',
+  'output',
+  'progress',
+  'stage',
+  'lastUpdate',
+];
+const REQUIRED_FIELDS = [
+  'id',
+  'status',
+  'title',
+];
+
+/** Why no tracker row can be written, with a stable code: the card shows its own text for it. */
+export class RowsUnavailable extends Error {
+  /**
+   * @param {string} code
+   * @param {string} message
+   */
+  constructor(code, message) {
+    super(message);
+    this.code = code;
+  }
+}
+
+/** @typedef {{waiting: string, idle: string, running: string, done: string, failed: string}} RowStatuses */
+
+/**
+ * The columns a mirror row may use: the queue's written ones, never the assignee, the claim or a column the owner
+ * fills in.
+ * @param {Record<string, any>} config the tracker queue's plugin config
+ * @returns {Record<string, string>} column name per role, '' when unused
+ */
+function rowColumns(config) {
+  let fields = {
+    ...DEFAULT_FIELDS,
+    commitId: COMMIT_ID_COLUMN,
+    ...config.fields,
+  };
+  let owned = new Set(ownerFields({
+    ...config,
+    inputFields: [],
+  }).concat(fields.assignee).filter(Boolean).map(name => name.toLowerCase()));
+  owned.add(OWNER_COLUMN);
+  let columns = Object.fromEntries(WRITTEN_FIELDS.map((role) => {
+    let name = fields[role] ?? '';
+    return [role, owned.has(name.toLowerCase()) ? '' : name];
+  }));
+  let missing = REQUIRED_FIELDS.filter(role => !columns[role]);
+  if (missing.length) {
+    throw new RowsUnavailable('fields_unusable', `The tracker fields ${missing.join(', ')} are not mapped to columns the Portal may write.`);
+  }
+  return {
+    ...columns,
+    assignee: fields.assignee,
+  };
+}
+
+/**
+ * Where the rows of the improvement proposals go: the tracker the queue is configured for, also when the queue itself
+ * is off. Throws `RowsUnavailable` when something is missing.
+ * @param {object} options
+ * @param {Record<string, any>|undefined} options.config `plugins["tracker-queue"]` of the portal config
+ * @param {Partial<RowStatuses>} [options.statuses]
+ * @param {{get: (name: string) => any}} options.services
+ * @param {import('../tracker-queue/tracker-continuity.js').RuntimeFence|null} options.fence
+ */
+export function rowTarget({ config, statuses = {}, services, fence }) {
+  if (!config?.source) throw new RowsUnavailable('tracker_missing', 'No tracker is configured.');
+  let { type, access = 'rest' } = config.source;
+  if (type !== 'google-sheets' || access !== 'rest') {
+    throw new RowsUnavailable('source_unsupported', 'Rows are added to a Google Sheets tracker with access "rest" only.');
+  }
+  let workspace = services.get('googleWorkspace');
+  if (!workspace) throw new RowsUnavailable('workspace_missing', 'The Google Workspace integration is off.');
+  if (workspace.permissions.queue.sheets !== 'write') {
+    throw new RowsUnavailable('write_permission_missing', 'The task queue has no write permission for Google Sheets.');
+  }
+  let account = workspace.status();
+  // A sign-in without recorded scopes (taken over from an earlier version) is judged by Google's answer.
+  let refused = account.scopes.length > 0 && account.missingScopes.includes('queue:sheets');
+  if (account.method === 'oauth' && (!account.signedIn || refused)) {
+    throw new RowsUnavailable('sign_in_required', 'Google Sheets needs a sign-in that allows writing.');
+  }
+  let columns = rowColumns(config);
+  let configured = patch => config[patch]?.[columns.status];
+  return {
+    source: fencedSource(createTaskSource(config.source, { services }), fence),
+    columns,
+    dateFormat: config.dateFormat ?? 'iso',
+    settleMs: config.settleMs ?? 15_000,
+    /** @type {RowStatuses} */
+    statuses: {
+      waiting: configured('waitingPatch') ?? 'Waiting for user',
+      // The queue never takes this status, and no configuration can change that.
+      idle: 'Paused',
+      running: configured('claimedPatch') ?? 'In progress',
+      done: configured('donePatch') ?? 'Done',
+      failed: 'Rejected',
+      ...statuses,
+    },
+  };
+}

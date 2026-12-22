@@ -2,7 +2,8 @@ import {
   DEFAULT_WORKFLOW_BOARD_ID, DISCUSSION_CARD_ID, normalizeWorkflowCardInput,
 } from '../../iso/workflow-board.js';
 import { proposalCounters } from './proposal-counters.js';
-import { proposalRecordingEnabled } from './recording-trial.js';
+import { proposalRecordingEnabled, proposalRowsEnabled } from './recording-trial.js';
+import { trackerRowsStatus } from './tracker-rows.js';
 import { MAIN_SCOPE } from '../orchestration/checkpoint-fold.js';
 import { projectTabsFor } from '../project-tabs.js';
 import { withOrchestratorTurn } from '../workflow-orchestrator-return.js';
@@ -447,7 +448,8 @@ export function createImprovementProposals(deps) {
   }
 
   /**
-   * The items, newest first, with whether each one's project is registered, the trial switch and its counters.
+   * The items, newest first, with whether each one's project is registered, the trial switch, its counters and the
+   * state of the tracker rows.
    * @param {Record<string, any>} [context]
    * @param {{since?: number}} [options] counts only what happened since this time
    */
@@ -457,6 +459,7 @@ export function createImprovementProposals(deps) {
     let items = all();
     return {
       recording: proposalRecordingEnabled(),
+      trackerRows: trackerRowsStatus(stateGraph, proposalRowsEnabled()),
       counters: proposalCounters(stateGraph, items, {
         since,
         cardId: DISCUSSION_CARD_ID,
@@ -473,6 +476,11 @@ export function createImprovementProposals(deps) {
 
   return {
     list,
+    /** The items with the outcome of their tasks, for the Portal's own tracker rows. */
+    settledItems() {
+      settle();
+      return all();
+    },
     record,
     revise,
     decide,

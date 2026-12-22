@@ -1,7 +1,14 @@
 import { validKey } from '../../iso/portal-view.js';
 import { DISCUSSION_CARD_ID } from '../../iso/workflow-board.js';
 
-const PRIVATE_ROOTS = new Set(['projectSeenReceipts', 'chatRunReceipts', 'observeDiagnostics', 'improvementProposals', 'improvementProposalCalls']);
+const PRIVATE_ROOTS = new Set([
+  'projectSeenReceipts',
+  'chatRunReceipts',
+  'observeDiagnostics',
+  'improvementProposals',
+  'improvementProposalCalls',
+  'improvementProposalRows',
+]);
 
 /**
  * @param {string} path
