@@ -19,6 +19,7 @@ let stateDir;
 let projectRoot;
 let originalEnv;
 let stateGraphModule;
+let clients = [];
 
 const TEST_ENV_KEYS = [
   'PORTAL_LOCAL_GATEWAY_DIR',
@@ -38,7 +39,7 @@ async function setup() {
   process.env.PORTAL_STATE_DIR = stateDir;
   process.env.PORTAL_STATE_PATH = path.join(stateDir, 'agent-portal-state.json');
   process.env.PORTAL_WAL_PATH = path.join(stateDir, 'agent-portal.wal');
-  projectRoot = path.join(process.cwd(), 'tmp');
+  projectRoot = path.join(stateDir, 'agent-portal');
   fs.mkdirSync(projectRoot, { recursive: true });
 
   let { startWebServer } = await import('../../src/node/server/web-server.js');
@@ -64,6 +65,7 @@ async function setup() {
 function connectChatClient() {
   return new Promise((resolve, reject) => {
     let ws = new WebSocket(`ws://127.0.0.1:${port}/ws/chat`);
+    clients.push(ws);
     let timer = setTimeout(() => { ws.close(); reject(new Error('Connection timeout')); }, 3000);
     ws.on('open', () => { clearTimeout(timer); resolve(ws); });
     ws.on('error', (e) => { clearTimeout(timer); reject(e); });
@@ -72,6 +74,8 @@ function connectChatClient() {
 
 async function teardown() {
   proxyManager?.stopAll();
+  // A failed test leaves its socket open, and server.close() would wait for it forever.
+  for (let ws of clients) ws.terminate();
   if (server?.listening) {
     await new Promise((resolve) => server.close(resolve));
   }
@@ -219,7 +223,7 @@ async function run() {
     let ws = await connectChatClient();
     let { getStateGraph } = await import('../../src/node/state-graph.js');
     let sg = getStateGraph();
-    let project = sg.addProject({ path: process.cwd(), name: 'agent-portal' });
+    let project = sg.addProject({ path: projectRoot, name: 'agent-portal' });
     let chat = sg.createChat({
       name: 'Persisted agent chat',
       projectId: project.id,
@@ -275,7 +279,7 @@ async function run() {
     let ws = await connectChatClient();
     let { getStateGraph } = await import('../../src/node/state-graph.js');
     let sg = getStateGraph();
-    let project = sg.addProject({ path: process.cwd(), name: 'agent-portal' });
+    let project = sg.addProject({ path: projectRoot, name: 'agent-portal' });
     let chat = sg.createChat({
       name: 'Persisted Codex chat',
       projectId: project.id,
@@ -514,7 +518,7 @@ async function run() {
         method: 'chat.send',
         params: {
           prompt: 'emit project transaction',
-          cwd: process.cwd(),
+          cwd: projectRoot,
         }
       }));
 
