@@ -2033,6 +2033,8 @@ export function normalizeWorkflowRunInput(input = {}, opts = {}) {
     suspension: normalizeRunSuspension(input.suspension),
     // The run limit stop Agent Pool recorded on the run's task, kept after the task is purged; null when none.
     stopped: normalizeRunStop(input.stopped),
+    // The provider limit that ended the run, while the board restarts its card by itself: a wait, not a failure.
+    providerLimit: input.providerLimit && typeof input.providerLimit === 'object' ? { ...input.providerLimit } : null,
   };
 }
 

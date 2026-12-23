@@ -3414,6 +3414,7 @@ export function createWorkflowBoardService(opts = {}) {
     if (!runs.length) return false;
     if (runs.some(run => RUNNING_RUN_STATUSES.has(run.status))) return false;
     let latest = runs[runs.length - 1];
+    if (latest.providerLimit && !upstreamCard.metadata?.orchestratorBlock) return false;
     return ['error', 'failed', 'cancelled'].includes(textOrNull(latest.status));
   }
 
@@ -3520,7 +3521,9 @@ export function createWorkflowBoardService(opts = {}) {
         continue;
       }
       let block = dependencyBlockState(live);
-      let blockedAt = Number(block?.blockedAt);
+      // The time an upstream waited for its provider does not count towards the horizon.
+      let limits = cardDependsOn(live).flatMap(dep => getRunsForCard(dep.cardId)).map(run => run.providerLimit?.until ?? 0);
+      let blockedAt = Math.max(Number(block?.blockedAt), ...limits);
       if (Number.isFinite(blockedAt) && (currentNow - blockedAt) >= MAX_BLOCKED_AGE_MS && !hasActiveEscalation(live)) {
         // A card blocked past the horizon returns to the orchestrator, which decides whether to wait, release,
         // reroute or cancel it; past the return cap automatic retries stop.
@@ -6011,7 +6014,7 @@ export function createWorkflowBoardService(opts = {}) {
     let hasActiveRun = opts.hasActiveRun;
     if (hasActiveRun === undefined) hasActiveRun = Boolean(activeRunForCard(card.id));
     let entry = opts.queueEntry === undefined ? liveQueueEntryForCard(board.id, card.id) : opts.queueEntry;
-    return deriveWorkflowWaiting(mainResults.withoutHeldReturns(card), {
+    let waiting = deriveWorkflowWaiting(mainResults.withoutHeldReturns(card), {
       now: opts.now ?? now(),
       inHumanLane: Boolean(humanLaneId) && card.columnId === humanLaneId,
       inHoldColumn: Boolean(publishColumnId) && card.columnId === publishColumnId,
@@ -6022,6 +6025,12 @@ export function createWorkflowBoardService(opts = {}) {
       auditPassed: auditPassedFor(card.id),
       leaseExpired: leaseExpiredAt(card.id, opts.now ?? now()),
     });
+    if (waiting?.reason !== 'dependency') return waiting;
+    let upstream = cardDependsOn(card).flatMap(dep => {
+      let refusal = liveQueueEntryForCard(board.id, dep.cardId)?.capacityWait?.message;
+      return refusal ? [`${getCard(dep.cardId).title}: ${refusal}`] : [];
+    });
+    return upstream.length ? { ...waiting, message: upstream.join(' ') } : waiting;
   }
 
   function waitingDrivesReengagement(waiting) {
@@ -8815,7 +8824,8 @@ export function createWorkflowBoardService(opts = {}) {
           // sees a child's completed|failed (or carried intermediate) result before a full-join wake.
           // Non-actionable progress/partial is skipped; deterministic eventId + coalesce dedup any
           // re-route. Owner op rides the SAME reconcile commit batch (ops below at the pass commit).
-          // A child that hit a provider limit is waiting, not failed: its parent is told only when nothing restarts it.
+          // A card that hit a provider limit is waiting, not failed: its parent and its dependents are told only when
+          // nothing restarts it.
           let waitsForLimit = nextStatus !== 'completed' && escalationDelta?.status === 'raised'
             && normalizeWorkflowBoardAutomation(board.automation).recovery === 'auto'
             && providerLimitWait(run, runtimeTasks) !== null
@@ -8824,6 +8834,10 @@ export function createWorkflowBoardService(opts = {}) {
               columnId: nextColumnId,
               metadata: withOrchestratorTurn(nextMetadata, '', currentNow),
             }).ok;
+          if (waitsForLimit) {
+            nextRun.providerLimit = { ...runtimeTasks.get(run.taskIds.at(-1)).providerLimit };
+            failedUpstreamIds.delete(card.id);
+          }
           if (mintedReturn.actionable && textOrNull(latestCard.parentCardId) && !waitsForLimit) {
             routeReturnToParent(latestCard.parentCardId, mintedReturn, currentNow, principal, ownerReturnDrafts);
           }
@@ -13102,6 +13116,9 @@ export function createWorkflowBoardService(opts = {}) {
         && state.nextAttemptAt !== null && currentNow < state.nextAttemptAt && !args.force) {
         continue;
       }
+      // After a provider limit the queued attempt starts by itself, once the reset and the owner's pause allow it.
+      if (!wake.actionableReturn && !args.force && getRunsForCard(card.id).at(-1)?.providerLimit
+        && liveQueueEntryForCard(board.id, card.id)) continue;
       // Self-feed guard: never re-engage while a run is still active for this card. The backoff
       // window plus this guard mean each round drives exactly one orchestration.
       if (activeRunForCard(card.id) && !args.force) {

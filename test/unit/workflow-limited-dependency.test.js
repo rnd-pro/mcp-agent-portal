@@ -1,0 +1,151 @@
+// A card its provider limited waits for the reset: it has not failed for the cards that depend on it, and waiting spends no attempt.
+import { afterEach, describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+
+import { cardReport } from '../../src/node/tracker-queue/board-progress.js';
+import { HUMAN, closeBoards, item, openBoard, split } from './fixtures/card-ordering-board.js';
+
+const MINUTE = 60_000;
+const HOUR = 60 * MINUTE;
+
+afterEach(closeBoards);
+
+// Card `c` waits for the running card `b`. The provider of `b` refuses its starts until `limitedUntil`, like Agent Pool.
+async function limitedBoard() {
+  let harness = openBoard();
+  let { service, clock, pool, board } = harness;
+  let limitedUntil = 0;
+  let request = pool.proxy.requestFromChild;
+  await split(harness, [item('b', 'shop'), item('c', 'docs')]);
+  assert.equal(service.linkDependency({ cardId: 'c', dependsOn: [{ cardId: 'b' }] }, HUMAN).ok, true);
+  await harness.finish('task', 'WAIT_FOR: b | parts\nWORKFLOW_RESULT: completed');
+  await harness.tick();
+  assert.equal(harness.runOf('b').status, 'running');
+  let chatId = harness.card('b').entityRefs.chatId;
+  pool.proxy.requestFromChild = async (server, method, params, timeout) => {
+    if (params?.name !== 'delegate_task' || params.arguments.chat_id !== chatId || clock.value >= limitedUntil) {
+      return request(server, method, params, timeout);
+    }
+    let message = 'Provider "claude" quota window is used up';
+    return {
+      isError: true,
+      content: [{ type: 'text', text: message }],
+      structuredContent: { admission: { notStarted: true, reason: 'quota', message, until: limitedUntil } },
+    };
+  };
+  // Live tasks report progress, so the watchdog leaves them alone while the clock moves on.
+  let reconcile = service.reconcileWorkflowRuntimeTasks;
+  service.reconcileWorkflowRuntimeTasks = (args, tasks, ...rest) => {
+    for (let task of tasks.values()) if (task.status === 'running') task.updatedAt = task.lastEventAt = clock.value;
+    return reconcile(args, tasks, ...rest);
+  };
+  return {
+    ...harness,
+    async fail(task) {
+      let [id] = harness.runOf('b').taskIds;
+      await service.reconcileWorkflowRuntimeTasks({ boardId: board.id }, new Map([[id, {
+        id, status: 'error', completedAt: clock.value, events: [], ...task,
+      }]]));
+    },
+    async limit(duration) {
+      limitedUntil = clock.value + duration;
+      await this.fail({ error: "You've hit your session limit", providerLimit: { until: limitedUntil } });
+    },
+    async pass(duration, step = 15 * MINUTE) {
+      for (let end = clock.value + duration; clock.value < end;) {
+        clock.value = Math.min(end, clock.value + step);
+        await harness.tick();
+      }
+    },
+  };
+}
+
+function assertWaits(board) {
+  assert.equal(board.card('c').lifecycle, 'blocked');
+  assert.equal(board.card('c').metadata.escalation, undefined);
+  assert.equal(board.turns('c').length, 0);
+}
+
+describe('a card its provider limited', () => {
+  it('keeps its dependent waiting until it is done, and names the limit', async () => {
+    let board = await limitedBoard();
+    await board.limit(2 * HOUR);
+    await board.pass(HOUR + 50 * MINUTE);
+    assertWaits(board);
+    assert.equal(board.turns('b').length, 1, 'nothing started during the wait');
+    assert.match(board.service.cardWaiting('c').message, /^Part b: Provider "claude" quota window is used up$/);
+    assert.match(cardReport(board.service, board.card('c')).stage, /^Waiting: dependency on Part b \(Claude limit, resets .*\d\d:\d\d\)$/);
+
+    await board.pass(HOUR);
+    assert.equal(board.runOf('b').status, 'running');
+    assert.equal(board.turns('b').length, 2);
+    assertWaits(board);
+
+    await board.closeDone('b');
+    await board.pass(10 * MINUTE);
+    assert.equal(board.turns('c').length, 1);
+    assert.equal(board.runOf('c').status, 'running');
+  });
+
+  it('does not count a limit of days towards the time a dependent may wait', async () => {
+    let board = await limitedBoard();
+    await board.limit(60 * HOUR);
+    await board.pass(62 * HOUR, 2 * HOUR);
+    assert.equal(board.runOf('b').status, 'running');
+    assertWaits(board);
+  });
+
+  it('fails its dependent like any failure when the limit is not what ended it, or nothing restarts it', async () => {
+    let stopped = await limitedBoard();
+    await stopped.fail({ error: 'claude is drawing paid overage credits: usage limit' });
+    await stopped.tick();
+    assert.match(stopped.card('c').metadata.escalation.detail, /Upstream dependency b reached a terminal failure/);
+
+    let again = await limitedBoard();
+    await again.limit(HOUR);
+    await again.pass(2 * HOUR);
+    await again.fail({ error: 'SyntaxError' });
+    await again.tick();
+    assert.match(again.card('c').metadata.escalation.detail, /Upstream dependency b reached a terminal failure/);
+
+    let held = await limitedBoard();
+    await held.limit(HOUR);
+    await held.tick();
+    assertWaits(held);
+    held.patchCard('b', {}, { orchestratorBlock: { cause: 'return_cap', detail: 'Stopped', at: held.clock.value } });
+    await held.tick();
+    assert.match(held.card('c').metadata.escalation.detail, /Upstream dependency b reached a terminal failure/);
+
+    let manual = await limitedBoard();
+    manual.service.updateWorkflowBoard({ patch: { automation: { recovery: 'manual' } }, actor: 'test', reason: 'test' });
+    await manual.limit(HOUR);
+    await manual.tick();
+    assert.match(manual.card('c').metadata.escalation.detail, /Upstream dependency b reached a terminal failure/);
+  });
+
+  it('spends no attempt on limits in a row', async () => {
+    let board = await limitedBoard();
+    for (let count = 1; count <= 8; count++) {
+      await board.limit(2 * HOUR);
+      await board.pass(3 * HOUR + 10 * MINUTE);
+      assert.equal(board.card('b').metadata.orchestratorBlock, undefined);
+      assert.equal(board.runOf('b').status, 'running', `after limit ${count}`);
+      assert.equal(board.turns('b').length, count + 1);
+    }
+    assertWaits(board);
+  });
+
+  it('starts after an owner pause longer than the limit, and not during it', async () => {
+    let board = await limitedBoard();
+    await board.limit(10 * HOUR);
+    await board.pass(2 * MINUTE);
+    await board.service.controlWorkItem({ cardId: 'b', action: 'pause', reason: 'Paused' }, HUMAN);
+    await board.pass(11 * HOUR, 30 * MINUTE);
+    assert.equal(board.turns('b').length, 1);
+    board.service.resumeWorkItem({ cardId: 'b' }, HUMAN);
+    await board.pass(10 * MINUTE);
+    assert.equal(board.turns('b').length, 2);
+    assert.equal(board.runOf('b').status, 'running');
+    assertWaits(board);
+  });
+});

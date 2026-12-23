@@ -21,13 +21,16 @@ function dependencyReason(service, card) {
     .filter(Boolean);
   let open = upstream.filter(item => service.ensureBoard(item.boardId).columns
     .find(column => column.id === item.columnId)?.automation?.action !== 'close');
-  let names = (open.length ? open : upstream).map(upstreamName);
+  let names = (open.length ? open : upstream).map(item => {
+    let limit = limitReason(service.cardWaiting(item.id));
+    return limit ? `${upstreamName(item)} (${limit})` : upstreamName(item);
+  });
   return names.length ? `dependency on ${names.join(', ')}` : 'dependency';
 }
 
 // A wait for a provider limit: which provider, and when its window resets or the board tries again.
 function limitReason(waiting) {
-  if (waiting.reason !== 'capacity' || !['quota', 'cooldown'].includes(waiting.cause)) return null;
+  if (waiting?.reason !== 'capacity' || !['quota', 'cooldown'].includes(waiting.cause)) return null;
   let name = waiting.message?.match(/Provider "([\w-]+)"|([\w-]+) quota window/);
   let provider = (name && (name[1] ?? name[2])) || 'provider';
   let label = `${provider[0].toUpperCase()}${provider.slice(1)} limit`;
