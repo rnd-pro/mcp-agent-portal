@@ -184,28 +184,34 @@ async function findWorkspaceLinks(repoRoot, nodeModulesPath) {
 async function submoduleState(worktreePath, subPath, branch) {
   let dir = path.join(worktreePath, subPath);
   let hasCheckout = await fs.access(path.join(dir, '.git')).then(() => true, () => false);
-  if (!branch || !hasCheckout) return { dir, subPath, held: null, keep: false };
+  if (!branch || !hasCheckout) return { dir, subPath, held: null, start: null, keep: false };
   let head = await git(['rev-parse', 'HEAD'], dir, { timeout: 5000 });
   let ref = await git(['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`], dir, { timeout: 5000 });
   let held = ref.ok ? ref.stdout.trim() : null;
   let pin = await git(['rev-parse', '--verify', '--quiet', `:${subPath}`], worktreePath, { timeout: 5000 });
-  let keep = Boolean(held) && head.stdout.trim() === held && pin.ok && await isAncestor(dir, pin.stdout.trim(), held);
-  return { dir, subPath, held, keep, pin: pin.stdout.trim() };
+  let start = head.ok ? head.stdout.trim() : null;
+  let keep = Boolean(held) && start === held && pin.ok && await isAncestor(dir, pin.stdout.trim(), held);
+  return { dir, subPath, held, start, keep, pin: pin.stdout.trim() };
 }
 
-// Work on the card branch that the new pin does not contain moves to its own branch, so the card can commit on the pin.
-// Returns what the card has to know, or null when nothing was set aside.
-async function setAsideUnmerged({ dir, subPath, held, pin }, branch) {
-  if (!held) return null;
+// Commits the new pin does not contain move to a branch of their own: those of the card branch, so the card can commit on
+// the pin, and those of a detached HEAD, which no ref held. Returns what the card has to know.
+async function setAsideUnmerged({ dir, subPath, held, start, pin }, branch) {
+  if (!start) return [];
   let head = await git(['rev-parse', 'HEAD'], dir, { timeout: 5000 });
-  if (head.stdout.trim() !== pin) return `submodule ${subPath} could not be moved to its pin ${pin}; branch ${branch} there still holds ${held}`;
-  if (await isAncestor(dir, held, pin) || await isAncestor(dir, pin, held)) return null;
-  let kept = `${branch}-kept-${held.slice(0, 12)}`;
-  let created = await git(['update-ref', `refs/heads/${kept}`, held], dir, { timeout: 5000 });
-  let freed = created.ok && await git(['update-ref', '-d', `refs/heads/${branch}`, held], dir, { timeout: 5000 });
-  return freed && freed.ok
-    ? `submodule ${subPath} moved to its pin ${pin}, which does not contain the earlier work ${held} of this card; that work is kept on branch ${kept} of the submodule`
-    : `submodule ${subPath} moved to its pin ${pin}, which does not contain the work ${held} on branch ${branch} of the submodule`;
+  if (head.stdout.trim() !== pin) return [`submodule ${subPath} could not be moved to its pin ${pin}; it stays at ${head.stdout.trim()}`];
+  let notices = [];
+  let keep = async (sha, freeBranch) => {
+    let kept = `${branch}-kept-${sha.slice(0, 12)}`;
+    let created = await git(['update-ref', `refs/heads/${kept}`, sha], dir, { timeout: 5000 });
+    if (created.ok && freeBranch) await git(['update-ref', '-d', `refs/heads/${branch}`, sha], dir, { timeout: 5000 });
+    notices.push(`submodule ${subPath} moved to its pin ${pin}, which does not contain the earlier work ${sha} of this card; ${created.ok
+      ? `that work is kept on branch ${kept} of the submodule`
+      : 'no branch could be made for it, so save that commit before Git removes it'}`);
+  };
+  if (start !== held && !await isAncestor(dir, start, pin) && !(held && await isAncestor(dir, start, held))) await keep(start, false);
+  if (held && !await isAncestor(dir, held, pin) && !await isAncestor(dir, pin, held)) await keep(held, true);
+  return notices;
 }
 
 // A fresh worktree checks out gitlinks as empty directories: without their submodules a card whose
@@ -245,8 +251,8 @@ async function initSubmodules(repoRoot, worktreePath, branch) {
     worktreePath, { timeout: 300_000 },
   );
   let notices = [];
-  for (let state of toUpdate) notices.push(await setAsideUnmerged(state, branch));
-  return notices.filter(Boolean);
+  for (let state of toUpdate) notices.push(...await setAsideUnmerged(state, branch));
+  return notices;
 }
 
 // The card worktree root stays out of the base repo's `git status` even when the repo does not ignore it:

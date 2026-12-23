@@ -128,8 +128,8 @@ the commit. A retry after the submodule commit landed reuses that commit.
 
 A card that is provisioned again keeps its submodule commit only while that
 commit builds on the pin. Otherwise the submodule moves to the pin. Work that
-the pin does not contain is kept on `<card branch>-kept-<commit>` in the
-submodule, and the card records where it is.
+the pin does not contain, on the card branch or on a detached HEAD, is kept on
+`<card branch>-kept-<commit>` in the submodule, and the card records where it is.
 
 Integration of a card branch into its base is not part of the board. The
 local maintenance path is a session without a card: it runs under the

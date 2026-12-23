@@ -360,4 +360,24 @@ describe('submodule pins against the published remote (real git fixtures)', () =
     assert.equal(git(['rev-parse', `${sha}^`], subDir), next);
     assert.deepEqual((await provision()).submoduleNotices, [], 'reported once');
   });
+
+  it('keeps a commit on a detached submodule HEAD reachable, and the work on the card branch too', async () => {
+    let start = git(['rev-parse', 'HEAD'], subDir);
+    let onBranch = commitFile(subDir, 'x.js', 'export const x = 8;\n');
+    git(['update-ref', `refs/heads/${card.branch}`, onBranch], subDir);
+    git(['checkout', '-q', '--detach', start], subDir);
+    let detached = commitFile(subDir, 'x.js', 'export const x = 9;\n');
+    let next = publish('y.js', 'export const y = 1;\n');
+    pinInBase(next);
+    git(['reset', '-q', '--hard', 'main'], card.path);
+
+    let again = await provision();
+    assert.equal(git(['rev-parse', 'HEAD'], subDir), next);
+    for (let sha of [onBranch, detached]) {
+      let kept = `${card.branch}-kept-${sha.slice(0, 12)}`;
+      assert.equal(git(['rev-parse', `refs/heads/${kept}`], subDir), sha);
+      assert.equal(again.submoduleNotices.filter(notice => notice.includes(kept)).length, 1);
+    }
+    assert.deepEqual((await provision()).submoduleNotices, [], 'reported once');
+  });
 });
