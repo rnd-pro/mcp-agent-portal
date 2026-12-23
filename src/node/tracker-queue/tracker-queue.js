@@ -246,8 +246,9 @@ export function createTrackerQueue(options) {
     source, fields, guardFields, owner, leaseTtlMs, settleMs, maxWriteLagMs, now, sleep, readTasks,
   });
 
-  let { journalIntent, restoreIntent, yieldToClaimHolder } = createClaimIntents({
-    journal, dispatcher, leaseTtlMs, now,
+  let conditional = Boolean(source.compareAndSet);
+  let { journalIntent, confirmIntent, withdrawUnproven, restoreIntent, yieldToClaimHolder } = createClaimIntents({
+    journal, dispatcher, writeRow, readTasks, fields, owner, conditional, alert, leaseTtlMs, settleMs, now, sleep,
   });
 
   async function dispatch(entry, task, result) {
@@ -402,6 +403,7 @@ export function createTrackerQueue(options) {
   async function claimNew(tasks, result, { notOccupying, reserved }) {
     let running = journal.active().filter(entry => !notOccupying.has(entry.taskId)).length + reserved;
     let limit = concurrency;
+    await withdrawUnproven(tasks);
     for (let task of canonicalTasks({ tasks, assignedHere, journal, skipStatuses, result })) {
       noteStatusLeft(task, journal.get(task.taskId));
       if (!takenHere(task)) continue;
@@ -417,7 +419,11 @@ export function createTrackerQueue(options) {
         }
       } else if (entry && entry.state !== 'released') continue;
       // A claim intent from before a restart: the row may already hold this installation's claim.
-      let adopted = intent ? await adoptClaimIntent({ intent, readTasks, owner, settleMs, now, sleep }) : null;
+      let adopted = intent ? await adoptClaimIntent({ intent, readTasks, owner, conditional, settleMs, now, sleep }) : null;
+      if (intent && !adopted && !conditional && !intent.writtenAt) {
+        skip(result, task, 'claim_uncertain');
+        continue;
+      }
       if (intent && !adopted) restoreIntent(intent);
       if (claimsHeld() && !adopted) {
         skip(result, task, 'paused');
@@ -463,7 +469,7 @@ export function createTrackerQueue(options) {
         }
         // The claim intent is journaled before the write: a restart in the settle window finds its own claim.
         pending = journalIntent(fresh, entry);
-        let written = await writeClaim(fresh, observedAt, pending.token);
+        let written = await writeClaim(fresh, observedAt, pending.token, () => confirmIntent(pending));
         if (written.outcome !== 'won') {
           restoreIntent(pending);
           skip(result, fresh, `claim_${written.outcome}`);
