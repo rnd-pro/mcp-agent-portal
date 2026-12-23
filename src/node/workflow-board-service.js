@@ -101,7 +101,7 @@ import {
 import { commitAuditOf } from './workflow-commit-gate.js';
 import { CAP, daemonPrincipal, derivePrincipal, evaluateIntent } from './server/principal.js';
 import { getStateGraph } from './state-graph.js';
-import { cardOrdering, isUndecided, orderingRefusal } from './workflow-card-ordering.js';
+import { RESTART_CAP, cardOrdering, isUndecided, orderingRefusal, restartCapDetail } from './workflow-card-ordering.js';
 import { getTeamMemoryRoot } from '../../packages/agent-pool-mcp/src/runtime/paths.js';
 import { classifyAdmissionRefusal, isHostWideRefusal } from './admission-refusal.js';
 import { isDeterministicStage, workItemRoutingArgs } from './workflow-model-routing.js';
@@ -2003,7 +2003,7 @@ export function createWorkflowBoardService(opts = {}) {
       if (isSuccessfulClose(board, request.toColumnId)) {
         movedFrom = settledDeliveryCard(movedFrom, ts);
       }
-      if (ordered) movedFrom = withoutUndecidedHold(movedFrom);
+      if (ordered) movedFrom = withOrderedRestart(movedFrom);
       if (restart) movedFrom = withTurnDue(board, movedFrom, 'The orchestrator restarted this card. Continue it.');
       nextCard = normalizeWorkflowCardInput({
         ...movedFrom,
@@ -3895,11 +3895,12 @@ export function createWorkflowBoardService(opts = {}) {
       }
     }
     let byCardId = new Map(cardDependsOn(card).map(dep => [dep.cardId, dep]));
-    for (let dep of additions) byCardId.set(dep.cardId, dep);
+    // Only a person changes the conditions of an existing edge; an agent adds edges.
+    for (let dep of additions) if (principal.kind === 'human' || !byCardId.has(dep.cardId)) byCardId.set(dep.cardId, dep);
     let nextDependsOn = [...byCardId.values()];
     let ts = now();
     let linked = normalizeWorkflowCardInput({
-      ...(ordered ? withTurnDue(board, withoutUndecidedHold(card), PREREQUISITES_DONE) : card),
+      ...(ordered ? withTurnDue(board, withOrderedRestart(card), PREREQUISITES_DONE) : card),
       dependsOn: nextDependsOn,
       version: card.version + 1,
       updatedAt: ts,
@@ -4388,12 +4389,27 @@ export function createWorkflowBoardService(opts = {}) {
     ].join('\n');
   }
 
-  // The order answers the notice of the hold, so the notice wakes no further turn.
-  function withoutUndecidedHold(card) {
+  // An order lifts the undecided hold once: the restart counts as a return of the card. The order answers the notice of
+  // the hold, so the notice wakes no further turn.
+  function withOrderedRestart(card) {
     if (!isUndecided(card)) return card;
     let { orchestratorBlock, ...metadata } = card.metadata;
+    let at = now();
+    metadata.orchestratorReturns = {
+      count: (Number(metadata.orchestratorReturns?.count) || 0) + 1,
+      cause: 'ordered_restart',
+      at,
+      restartedAt: at,
+    };
     let notices = (metadata.returns ?? []).filter(item => item.eventId?.startsWith(`guard-${card.id}-`));
     return { ...card, metadata: consumeActionableReturns(metadata, now(), notices) };
+  }
+
+  // Whether an orchestrator restarted the card and it requested no stage since.
+  function restartSpent(card) {
+    let at = card.metadata?.orchestratorReturns?.restartedAt;
+    return Boolean(at) && !getRunsForCard(card.id)
+      .some(run => run.startedAt >= at && ['execute', 'audit'].includes(run.roleRouting?.stage));
   }
 
   // Outside the orchestrate column a card starts with an orchestrator turn where it rests.
@@ -6714,7 +6730,7 @@ export function createWorkflowBoardService(opts = {}) {
   }
 
   // A safety stop is a durable outcome for the orchestrator. Preserve the stage, evidence and
-  // counters. Only new input or a changed root limit can resume automatic work.
+  // counters. New input or a changed root limit resumes automatic work; an undecided card also resumes by one order.
   function blockOrchestratorMetadata(card, reason, marker, ts, notify = true) {
     let metadata = { ...asObject(card.metadata), orchestratorBlock: { ...marker, detail: reason, at: ts } };
     delete metadata.orchestratorTurn;
@@ -6732,6 +6748,10 @@ export function createWorkflowBoardService(opts = {}) {
   }
 
   function releaseOrchestratorBlock(metadata) {
+    if (metadata.orchestratorReturns?.restartedAt) {
+      metadata.orchestratorReturns = { ...metadata.orchestratorReturns };
+      delete metadata.orchestratorReturns.restartedAt;
+    }
     if (!metadata.orchestratorBlock || metadata.orchestratorBlock.cause === 'root_convergence') return;
     delete metadata.orchestratorBlock;
     delete metadata.reworkCycles;
@@ -6778,6 +6798,7 @@ export function createWorkflowBoardService(opts = {}) {
       at: ts,
     });
     metadata.orchestratorReturns = {
+      ...card.metadata?.orchestratorReturns,
       count: (Number(card.metadata?.orchestratorReturns?.count) || 0) + 1,
       cause,
       at: ts,
@@ -7201,6 +7222,10 @@ export function createWorkflowBoardService(opts = {}) {
     }
     let undelivered = mainResults.undeliveredChild(card);
     if (undelivered && cause === 'undecided') detail = `Child card ${undelivered.id} closed without a delivered result.`;
+    if (cause === 'undecided' && restartSpent(card)) {
+      detail = restartCapDetail(card.id);
+      cause = RESTART_CAP;
+    }
     return blockOrchestratorMetadata({ ...card, metadata }, detail, { cause, runId: run.id }, ts);
   }
 
@@ -8839,6 +8864,9 @@ export function createWorkflowBoardService(opts = {}) {
             : mainResults.resultOf(settled, run, workerFinalAnswerText(run, runtimeTasks), completedAt ?? currentNow);
           nextMetadata = result ? { ...asObject(nextMetadata), awaitingAcceptance: result }
             : undecidedTurn(latestCard, nextMetadata, run, completedAt ?? currentNow, false, waiting);
+          if (nextMetadata.orchestratorBlock?.cause === RESTART_CAP) {
+            routeReturnToParent(latestCard.parentCardId, nextMetadata.returns.at(-1), currentNow, principal, ownerReturnDrafts);
+          }
         }
         // A terminated run leaves no live lifecycle; normalize stale `running` back to `idle`
         // (valid per WORKFLOW_CARD_LIFECYCLE_STATES) so bookkeeping reflects the ended run. A card already
@@ -9585,6 +9613,14 @@ export function createWorkflowBoardService(opts = {}) {
         updatedAt: ts,
       });
     });
+    let { refusal } = cardOrdering({
+      args,
+      cardId,
+      children,
+      context,
+      principal,
+    }, cardOrderingDeps);
+    if (refusal) return { ok: false, reason: 'card_ordering_refused', detail: refusal, cardId };
     // Processed-idea close: the parent's own work is the decomposition. Once it has spawned children,
     // auto-close it to the terminal column (resolved by automation.action, never a hardcoded id) so it
     // leaves the active lanes instead of lingering. Opt-out via board automation; only when children
@@ -11187,8 +11223,20 @@ export function createWorkflowBoardService(opts = {}) {
     orchestratorKeyOf,
     columnAction: (card, columnId) => cardColumnAction(ensureBoard(card.boardId), { columnId }),
     waitsForOwner,
+    isRunTask,
     now,
   };
+
+  // A run delegates through a chat; the task of that chat names the task that delegated it.
+  function isRunTask(taskId) {
+    let tasks = new Set([taskId]);
+    for (let id of tasks) {
+      let task = stateGraph.get(`tasks/${id}`);
+      if (task?.workflowRunId) return true;
+      if (task?.delegatedBy) tasks.add(task.delegatedBy);
+    }
+    return false;
+  }
 
   function waitsForOwner(card) {
     let board = ensureBoard(card.boardId);

@@ -255,7 +255,12 @@ person moves it. An orchestrator turn on a card outside the orchestrate column i
 `metadata.orchestratorTurn`: it runs the orchestrate stage where the card rests, requests execution or audit
 using the protocol recorded on that run, or moves the card with the `transition` action along a declared
 edge. A running turn changes the lifecycle. An undecided turn, a repeated plan, a refused orchestrator route
-or an exhausted automatic retry limit records a visible `guard` wait. The card stays in its stage. A root
+or an exhausted automatic retry limit records a visible `guard` wait. The card stays in its stage.
+
+Orchestrators order cards themselves with `link_dependency`, `transition` and `decompose`. The board takes the run from
+the verified task binding and decides in one place (`src/node/workflow-card-ordering.js`): MAIN orders the cards below its
+global tasks in every project, a project orchestrator the cards of its own project. An order restarts an undecided card
+once; a second stop goes to the parent card and waits for new input. A root
 convergence guard retains the entire wave, including children created after the original breach. See [board
 decisions and recovery](docs/autonomous-board-worktrees.md#who-decides-the-next-stage).
 

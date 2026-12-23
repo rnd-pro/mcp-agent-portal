@@ -237,6 +237,18 @@ keeps its column, worktree and outcome in `metadata.orchestratorBlock`. The
 Only the orchestrator's explicit request for a human decision parks the card
 for a person.
 
+A turn that ends without a stage decision leaves its card undecided. An
+orchestrator may start that card again with `transition` or `link_dependency`:
+MAIN any card below its global tasks, a project orchestrator any card of its
+project. Paused cards, cards that wait for the owner and running cards are
+refused, and so is a call whose task belongs to no known run. One restart is
+allowed. If the card stops undecided again, its parent card gets one return with
+the reason, and the card waits for a reply or a revised task. A stage request or
+new input allows one more restart. Child cards from `decompose` follow the same
+scope, start in a planning column and need existing prerequisites without a
+cycle. An agent adds dependencies but never changes the conditions of an
+existing one.
+
 A root convergence limit stops admission for the affected wave. Running work
 can settle. The board retains unstarted children and records one return for
 the root or a surviving child. A reply cannot override the limit. The wait

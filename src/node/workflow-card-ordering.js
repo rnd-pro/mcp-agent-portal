@@ -8,13 +8,17 @@ const NOT_ORDERING = {
 };
 const PLANNING_ACTIONS = new Set(['classify', 'scope', 'orchestrate']);
 const STAGE_ACTIONS = new Set(['execute', 'audit']);
+/** The hold of a card that ended a restarted turn without a stage decision once more. */
+export const RESTART_CAP = 'restart_cap';
+export let restartCapDetail = cardId => `Card ${cardId} ended its turn without a stage decision again after an ordered restart. `
+  + 'No orchestrator restarts this card: create changed work with decompose, or ask the owner. New input on the card starts it.';
 
 /** How an orchestrator orders cards, for its turn instructions. */
 export const CARD_ORDERING_RULE = 'Moving, linking and scheduling your cards is your job. Never ask a person to move a card. '
   + 'Use workflow_board: `decompose` with `id` and `dependsOn` on the child items creates cards that start one after another; '
   + '`link_dependency` with cardId and dependsOn lets a card start by itself when the other cards are done; '
   + '`transition` with cardId and toColumnId starts a card in an orchestrate column such as ready, and with the column '
-  + 'the card rests in it restarts a card that stopped without a stage decision. '
+  + 'the card rests in it restarts, once, a card that stopped without a stage decision. '
   + 'Do not repeat an accepted call. A refusal says what to do instead.';
 
 /**
@@ -28,6 +32,7 @@ export const CARD_ORDERING_RULE = 'Moving, linking and scheduling your cards is 
  * @property {(card: object) => string} orchestratorKeyOf the project orchestrator of a card
  * @property {(card: object, columnId: string) => string|null} columnAction
  * @property {(card: object) => boolean} waitsForOwner
+ * @property {(taskId: string) => boolean} isRunTask a task of a workflow run, or one that such a task delegated
  * @property {() => number} now
  */
 
@@ -50,9 +55,49 @@ function parentsOf(card, getCard) {
   return parents;
 }
 
+// MAIN manages every card below its global tasks, a project orchestrator the cards of its project.
+function scopeOf(run, deps) {
+  let main = run.projectOrchestrator === MAIN_SCOPE;
+  let above = card => parentsOf(card, deps.getCard);
+  let manages = card => Boolean(card) && !deps.isMain(card) && (main
+    ? above(card).some(deps.isMain)
+    : Boolean(run.projectOrchestrator) && deps.orchestratorKeyOf(card) === run.projectOrchestrator);
+  let outside = id => `Card ${id} is not yours to order: ${main
+    ? 'you manage the cards below your global tasks. Create the work there with decompose.'
+    : 'you manage the cards of your project. Name the order you need in your answer; MAIN orders work across projects.'}`;
+  return {
+    main,
+    above,
+    manages,
+    outside,
+    // Why another card than the run's own takes no order now.
+    unavailable(cardId) {
+      let card = deps.getCard(cardId);
+      if (!manages(card)) return outside(cardId);
+      if (deps.hasActiveRun(cardId)) return `Card ${cardId} has an active run. End your turn and order it when the run is over.`;
+      if (deps.isHeld(cardId)) return `Card ${cardId} is paused. Only its pause's owner lifts it; continue with other work.`;
+      let asking = [card, ...above(card).filter(parent => parent.id !== run.cardId)].find(deps.waitsForOwner);
+      return asking ? `Card ${asking.id} waits for the owner. Order ${cardId} after the owner's answer.` : null;
+    },
+  };
+}
+
+function prerequisiteRefusal({ run, card, upstreamIds }, deps) {
+  let { main, above, manages, outside } = scopeOf(run, deps);
+  for (let id of upstreamIds) {
+    let upstream = deps.getCard(id);
+    if (!upstream) return `${id} is not a card. Read the card ids with get_board.`;
+    if (above(upstream).some(parent => parent.id === card.id) || above(card).some(parent => parent.id === id)) {
+      return `Cards ${card.id} and ${id} are parent and child. A parent needs no link: the board wakes it for its child cards.`;
+    }
+    if (!manages(upstream) && !(main && card.id === run.cardId)) return outside(id);
+  }
+  return null;
+}
+
 /**
- * Why a run may not order a card, or null. MAIN manages every card below its global tasks, a project orchestrator the
- * cards of its project; on its own card a run only adds prerequisites. The scope comes from the run and the board.
+ * Why a run may not order a card, or null. On its own card a run only adds prerequisites. The scope comes from the run
+ * and the board.
  *
  * @param {object} order
  * @param {object} order.run the orchestrate run that gives the order
@@ -68,22 +113,11 @@ export function orderingRefusal({
   upstreamIds = [],
   toColumnId = null,
 }, deps) {
-  let main = run.projectOrchestrator === MAIN_SCOPE;
-  let own = cardId === run.cardId;
   let card = deps.getCard(cardId);
-  let above = target => parentsOf(target, deps.getCard);
-  let manages = target => Boolean(target) && !deps.isMain(target) && (main
-    ? above(target).some(deps.isMain)
-    : Boolean(run.projectOrchestrator) && deps.orchestratorKeyOf(target) === run.projectOrchestrator);
-  let outside = id => `Card ${id} is not yours to order: ${main
-    ? 'you manage the cards below your global tasks. Create the work there with decompose.'
-    : 'you manage the cards of your project. Name the order you need in your answer; MAIN orders work across projects.'}`;
-  if (!own) {
-    if (!manages(card)) return outside(cardId);
-    if (deps.hasActiveRun(cardId)) return `Card ${cardId} has an active run. End your turn and order it when the run is over.`;
-    if (deps.isHeld(cardId)) return `Card ${cardId} is paused. Only its pause's owner lifts it; continue with other work.`;
-    let asking = [card, ...above(card).filter(parent => parent.id !== run.cardId)].find(deps.waitsForOwner);
-    if (asking) return `Card ${asking.id} waits for the owner. Order ${cardId} after the owner's answer.`;
+  if (cardId !== run.cardId) {
+    let unavailable = scopeOf(run, deps).unavailable(cardId);
+    if (unavailable) return unavailable;
+    if (card.metadata?.orchestratorBlock?.cause === RESTART_CAP) return restartCapDetail(cardId);
     let action = deps.columnAction(card, card.columnId);
     let restartable = isUndecided(card) && (PLANNING_ACTIONS.has(action) || STAGE_ACTIONS.has(action));
     let restart = toColumnId === card.columnId;
@@ -96,27 +130,52 @@ export function orderingRefusal({
       return `Column ${toColumnId} is entered only by the card's own stage request. Move ${cardId} to an orchestrate column instead.`;
     }
   }
-  for (let id of upstreamIds) {
-    let upstream = deps.getCard(id);
-    if (!upstream) return `${id} is not a card. Read the card ids with get_board.`;
-    if (above(upstream).some(parent => parent.id === cardId) || above(card).some(parent => parent.id === id)) {
-      return `Cards ${cardId} and ${id} are parent and child. A parent needs no link: the board wakes it for its child cards.`;
+  return prerequisiteRefusal({
+    run,
+    card,
+    upstreamIds,
+  }, deps);
+}
+
+// Why a run may not create these child cards below a card, or null.
+function splitRefusal({ run, cardId, children }, deps) {
+  let created = new Map(children.map(child => [child.id, child]));
+  let withCreated = {
+    ...deps,
+    getCard: id => created.get(id) ?? deps.getCard(id),
+  };
+  let { manages, outside, unavailable } = scopeOf(run, withCreated);
+  let refusal = cardId === run.cardId ? null : unavailable(cardId);
+  if (refusal) return refusal;
+  for (let child of children) {
+    if (!manages(child)) return outside(child.id);
+    if (!PLANNING_ACTIONS.has(deps.columnAction(child, child.columnId))) {
+      return `Column ${child.columnId} is entered only by the card's own stage request. Create ${child.id} in Backlog or an orchestrate column.`;
     }
-    if (!manages(upstream) && !(main && own)) return outside(id);
+    refusal = prerequisiteRefusal({
+      run,
+      card: child,
+      upstreamIds: child.dependsOn.map(dep => dep.cardId),
+    }, withCreated);
+    if (refusal) return refusal;
+    let after = new Set(child.dependsOn.map(dep => dep.cardId));
+    for (let id of after) for (let dep of withCreated.getCard(id)?.dependsOn ?? []) after.add(dep.cardId);
+    if (after.has(child.id)) return `Card ${child.id} would wait for itself through its prerequisites. Remove one dependsOn entry.`;
   }
   return null;
 }
 
 /**
- * The ordering decision for a link or move call. The run comes from the verified task binding of the call. A call from
- * a task of no workflow run, and a move of the run's own card, are no orders: the existing gates decide.
+ * The ordering decision for a link, move or decompose call. The run comes from the verified task binding of the call. A
+ * call from a task outside the workflow runs, and a move of the run's own card, are no orders: the existing gates decide.
  *
  * @param {object} input
  * @param {object} [input.args] the call arguments; an optional runId must name the resolved run
  * @param {string} input.cardId
  * @param {string[]} [input.upstreamIds]
  * @param {string|null} [input.toColumnId]
- * @param {{verifiedTaskId?: string}} [input.context] the hub binding of the call
+ * @param {object[]} [input.children] the cards a decompose call creates below the card
+ * @param {{verifiedTaskId?: string, verifiedScope?: object}} [input.context] the hub binding of the call
  * @param {{kind?: string, id?: string}} input.principal
  * @param {OrderingDeps} deps
  * @returns {{refusal: string|null, ordered: boolean}} `ordered` for an accepted order on another card
@@ -126,6 +185,7 @@ export function cardOrdering({
   cardId,
   upstreamIds = [],
   toColumnId = null,
+  children = null,
   context = {},
   principal,
 }, deps) {
@@ -137,9 +197,14 @@ export function cardOrdering({
   let runId = typeof args.runId === 'string' ? args.runId.trim() : '';
   if (!taskId) return runId ? refuse('The call has no verified task, so runId names no run of yours. Omit runId.') : NOT_ORDERING;
   let owned = deps.runs().filter(run => run.taskIds?.includes(taskId));
-  if (!owned.length && !runId) return NOT_ORDERING;
+  if (!owned.length && !runId) {
+    return context.verifiedScope?.stage || deps.isRunTask(taskId)
+      ? refuse('The board knows no orchestrator turn for this task. Name the order you need in your answer.') : NOT_ORDERING;
+  }
   if (args.force) return refuse('A run cannot force a move. Repeat it without force.');
-  let isLive = run => RUNNING_RUN_STATUSES.has(run.status) && isOrchestratorRun(run);
+  // A planning turn of an idea is no orchestrate run, but it creates the child cards of the plan.
+  let isLive = run => RUNNING_RUN_STATUSES.has(run.status)
+    && (isOrchestratorRun(run) || Boolean(children && run.projectOrchestrator));
   let run = runId ? owned.find(item => item.id === runId) : (owned.find(isLive) ?? owned[0]);
   if (!run) return refuse('This runId is not your run. Omit runId; the board knows your run.');
   let lease = deps.leaseOf(run.cardId);
@@ -149,7 +214,11 @@ export function cardOrdering({
   }
   let own = cardId === run.cardId;
   if (own && toColumnId) return NOT_ORDERING;
-  let refusal = orderingRefusal({
+  let refusal = children ? splitRefusal({
+    run,
+    cardId,
+    children,
+  }, deps) : orderingRefusal({
     run,
     cardId,
     upstreamIds,
