@@ -521,7 +521,7 @@ describe('the board keeps the worktree of a terminal card that holds work', () =
   it('never removes the folder of kept result files or anything in it', async () => {
     let managedRoot = worktreeModule.cardWorktreeRoot(repoRoot);
     let evidence = path.join(managedRoot, 'evidence');
-    let report = path.join(worktreeModule.cardEvidenceDir(repoRoot, 'deleted-card'), 'tmp/report.md');
+    let report = path.join(worktreeModule.cardOutputsFolder(repoRoot, 'deleted-card').dir, 'tmp/report.md');
     fs.mkdirSync(path.dirname(report), { recursive: true });
     fs.writeFileSync(report, 'result');
     // A checkout in the folder, clean and merged, on a card branch of this installation, whose card does not exist.
@@ -543,7 +543,7 @@ describe('the board keeps the worktree of a terminal card that holds work', () =
 
   it('keeps a worktree that holds worktrees or result files of other cards', async () => {
     let wt = await plantCard('host', {});
-    let report = path.join(worktreeModule.cardEvidenceDir(wt.path, 'guest'), 'report.md');
+    let report = path.join(worktreeModule.cardOutputsFolder(wt.path, 'guest').dir, 'report.md');
     fs.mkdirSync(path.dirname(report), { recursive: true });
     fs.writeFileSync(report, 'result');
     fs.appendFileSync(path.join(repoRoot, '.git/info/exclude'), '.agent-portal-worktrees/\n');

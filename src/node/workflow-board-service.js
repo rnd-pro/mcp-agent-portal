@@ -75,7 +75,7 @@ import { createWorkspaceDocResultDelivery, resultDocumentOf } from './google-wor
 import {
   baseHead,
   branchAheadOfBase,
-  cardEvidenceDir,
+  cardOutputsFolder,
   cardWorktreeRoot,
   commitWorktree,
   isGitRepo,
@@ -191,8 +191,9 @@ import {
   EXECUTOR_SAFETY_BLOCK, OUTPUT_FILES_PLAN_RULE, OUTPUT_FILES_RULE, TESTING_MODES, testingDecisionBlock,
 } from './workflow-stage-prompt.js';
 import {
-  auditOutputLines, declaredOutputs, keepOutputs, keptOutputsBlock, pinOutputs,
+  auditOutputLines, declaredOutputs, freeOutputsDir, keepOutputs, keptOutputsBlock, pinOutputs, redeclaredOutputs,
 } from './workflow-card-outputs.js';
+import { deliverablesRoot } from './workspace-lifecycle/deliverables.js';
 import { queueEntryDropOps } from './workflow-queue-drop.js';
 import { createImprovementProposals } from './improvement-proposals/improvement-proposals.js';
 
@@ -8026,21 +8027,33 @@ export function createWorkflowBoardService(opts = {}) {
     let declared = metadata.outputs?.paths ?? [];
     if (declared.length) {
       let repoRoot = wt.repoRoot ?? cardBaseRepo(card);
-      let dir = cardEvidenceDir(repoRoot, card.id);
+      let { passed } = metadata.outputs;
+      let projectsRoot = deliverablesRoot(stateGraph, repoRoot);
+      let folder = cardOutputsFolder(repoRoot, card.id, projectsRoot);
+      let dir = await freeOutputsDir(folder.dir, passed);
       let { files, problem } = await keepOutputs({
         root: wt.path,
+        base: folder.base,
         dir,
         names: declared,
-        pinned: metadata.outputs.passed,
+        pinned: passed,
         copy: (paths, hashOf) => worktreeOps.preserveCardEvidence({
-          repoRoot, cardId: card.id, worktreePath: wt.path, paths, hashOf,
+          dir, projectsRoot, worktreePath: wt.path, paths, hashOf,
         }),
       }).catch(error => ({ files: [], problem: `output files cannot be kept: ${error.message}` }));
       if (problem) {
         let held = { code: 'outputs', detail: problem, path: wt.path, branch: wt.branch };
         return { ...card, metadata: retainedWorktreeMetadata(card.id, metadata, held, at) };
       }
-      metadata.outputs = { dir, files };
+      let { runId, earlier } = metadata.outputs;
+      metadata.outputs = {
+        dir,
+        files,
+        runId,
+        auditRunId: passed.auditRunId,
+        keptAt: at,
+        ...(earlier?.length ? { earlier } : {}),
+      };
     }
     if (await cardNeedsPublish(card)) return { ...card, metadata };
     let result = await removeCardWorktree({ ...card, metadata }, wt, { ignoredFiles: true });
@@ -9325,7 +9338,7 @@ export function createWorkflowBoardService(opts = {}) {
         if (loop) nextMetadata = { ...asObject(nextMetadata), checklist: loop.checklist };
         let outputs = terminal && cardWorktree(latestCard) && (run.roleRouting?.stage ?? run.routing?.stage) === 'execute'
           ? declaredOutputs(workerFinalAnswerText(run, runtimeTasks)) : [];
-        if (outputs.length) nextMetadata = { ...asObject(nextMetadata), outputs: { paths: outputs, runId: run.id } };
+        if (outputs.length) nextMetadata = { ...asObject(nextMetadata), outputs: redeclaredOutputs(latestCard.metadata?.outputs, outputs, run.id) };
         let auditRequested = loop?.next === 'audit'
           || requestedStage === 'audit' && canStartAudit(board, run, latestCard);
         let stage = handoffColumnId ? 'execute' : auditRequested ? 'audit' : null;

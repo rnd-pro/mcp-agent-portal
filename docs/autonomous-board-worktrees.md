@@ -176,9 +176,15 @@ OUTPUT_FILE: tmp/report.md
   and gives the auditor the list. The hashes of the audit that passed stay in force
   when a later audit ends without a verdict.
 - After the PASS and the commit decision, before the worktree can be removed, the
-  host copies the files to `.agent-portal-worktrees/evidence/<cardId>` in the base
-  repo and records folder and hashes in `metadata.outputs`. Only the bytes the passed
+  host copies the files to `<projects root>/.agent-workspaces/artifacts/<repository folder>/<cardId>`
+  and records folder, hashes, runs and time in `metadata.outputs`. Only the bytes the passed
   audit saw count: a copy gets its name after its hash was checked.
+- The projects root is the workspace root from the lifecycle settings that contains the
+  repository, else the first one, else the projects root of the Portal settings. With none
+  of them set, the files go to `.agent-portal-worktrees/evidence/<cardId>` in the base repo,
+  where earlier versions kept them. Those files stay where they are and stay readable.
+- Kept bytes are never written over: another content under the same name goes to the
+  folder `<cardId>-2`, and so on. No cleanup takes anything from either folder.
 - Later runs of the cards of the same task get the file list, and a read-only
   permission for the folder where the provider supports one. The task is the tree of
   cards that `decompose` created, as the board recorded it; an edited parent counts
@@ -191,7 +197,8 @@ OUTPUT_FILE: tmp/report.md
   of the parent card, read the file and the reason in place of the file list.
 - Any other ignored file is not copied, also one the answer mentions. It keeps the worktree when the card closes;
   the worktree of a rejected or deleted card can be removed with it ([when](#reaping-each-drive-pass)).
-- A new declaration replaces the earlier one. A rejected card delivers no files.
+- A new declaration replaces the earlier one. What the card delivered before stays on disk and is listed under
+  `metadata.outputs.earlier`. A rejected card delivers no files.
 
 ## Publishing a design preview
 

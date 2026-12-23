@@ -108,14 +108,25 @@ describe('workspace lifecycle quarantine', () => {
     assert.equal(fs.existsSync(entry.trashPath), false);
   });
 
-  it('refuses to quarantine a path outside the managed previews and artifacts buckets', async () => {
+  it('never takes anything from the artifacts folder', async () => {
+    let kept = path.join(layout.artifacts, 'shop/card-1');
+    fs.mkdirSync(kept, { recursive: true });
+    fs.writeFileSync(path.join(kept, 'report.md'), 'audited');
+    for (let source of [kept, path.dirname(kept)]) {
+      let result = await quarantinePath({ source, layout, entryId: 'q-8', now: 0, retentionMs: DAY_MS });
+      assert.equal(result.ok, false);
+    }
+    assert.equal(fs.readFileSync(path.join(kept, 'report.md'), 'utf8'), 'audited');
+  });
+
+  it('refuses to quarantine a path outside the managed previews folder', async () => {
     let outside = path.join(projectsRoot, 'src');
     fs.mkdirSync(outside);
 
     let result = await quarantinePath({ source: outside, layout, entryId: 'q-7', now: 0, retentionMs: DAY_MS });
 
     assert.equal(result.ok, false);
-    assert.match(result.error, /outside the managed buckets/);
+    assert.match(result.error, /outside the previews folder/);
     assert.equal(fs.existsSync(outside), true);
   });
 });

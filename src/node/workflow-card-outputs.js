@@ -1,5 +1,5 @@
 // Output files of a card that Git does not deliver. The executor names them, the audit run fixes their hashes, and
-// the host copies exactly those bytes to the card's evidence folder before the worktree can go.
+// the host copies exactly those bytes to a durable folder of the card before the worktree can go.
 import crypto from 'node:crypto';
 import { constants } from 'node:fs';
 import fs from 'node:fs/promises';
@@ -119,18 +119,57 @@ async function linkOnTheWay(dir, name) {
 }
 
 /**
+ * The folder for the audited files of a card. Bytes kept there before stay as they are: when a file of the same name
+ * has other content, the files go to the next folder, `<dir>-2` and so on.
+ * @param {string} dir the first choice
+ * @param {PinnedOutputs|null|undefined} pinned
+ * @returns {Promise<string>}
+ */
+export async function freeOutputsDir(dir, pinned) {
+  for (let count = 1; ; count += 1) {
+    let candidate = count === 1 ? dir : `${dir}-${count}`;
+    let taken = false;
+    for (let file of pinned?.files ?? []) {
+      let kept = await readOutput(candidate, file.path);
+      // A link is left to the copy, which refuses it.
+      let free = kept.sha256 === file.sha256 || ['is missing', 'is reached through a link'].includes(kept.reason);
+      taken ||= !free;
+    }
+    if (!taken) return candidate;
+  }
+}
+
+/**
+ * `metadata.outputs` after a run declared files: the delivery it had so far stays listed under `earlier`.
+ * @param {object|null|undefined} outputs
+ * @param {string[]} paths
+ * @param {string} runId
+ * @returns {object}
+ */
+export function redeclaredOutputs(outputs, paths, runId) {
+  let { earlier = [], ...current } = outputs ?? {};
+  let deliveries = current.dir ? [...earlier, current] : earlier;
+  return {
+    paths,
+    runId,
+    ...(deliveries.length ? { earlier: deliveries } : {}),
+  };
+}
+
+/**
  * Copy the declared files with the bytes the audit saw. A file already copied by an earlier pass that then removed
  * the worktree counts as kept.
  * @param {object} input
  * @param {string} input.root the worktree
- * @param {string} input.dir the evidence folder of the card
+ * @param {string} input.base the folder below which no link is followed
+ * @param {string} input.dir the folder of the card in `base`
  * @param {string[]} input.names the declared files
  * @param {PinnedOutputs|null|undefined} input.pinned what the audit that passed saw
  * @param {(paths: string[], hashOf: (path: string) => string) => Promise<{ok: boolean, detail?: string}>} input.copy
  *   copies only bytes with the given hash
  * @returns {Promise<{files: OutputFile[], problem: string|null}>}
  */
-export async function keepOutputs({ root, dir, names, pinned, copy }) {
+export async function keepOutputs({ root, base, dir, names, pinned, copy }) {
   let files = [];
   let pending = [];
   for (let name of names) {
@@ -142,7 +181,7 @@ export async function keepOutputs({ root, dir, names, pinned, copy }) {
     if (!copied) {
       if (source.reason) return { files: [], problem: `output file ${name} ${source.reason}` };
       if (source.sha256 !== pin.sha256) return { files: [], problem: `output file ${name} is not the version that passed the audit` };
-      if (await linkOnTheWay(dir, name)) return { files: [], problem: `the evidence folder leads ${name} through a link` };
+      if (await linkOnTheWay(base, path.join(path.relative(base, dir), name))) return { files: [], problem: `the folder for kept files leads ${name} through a link` };
       pending.push(name);
     }
     files.push({ path: name, sha256: pin.sha256 });

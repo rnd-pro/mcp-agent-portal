@@ -9,6 +9,7 @@ import { fileSha256 } from './runtime-continuity/desktop-candidate-manifest.js';
 import { isAncestor } from './workflow-submodule-history.js';
 import { headCommits, hiddenChange, statusLines } from './worktree-changes.js';
 import { submoduleWork } from './worktree-submodules.js';
+import { deliverablesFolder, prepareDeliverables } from './workspace-lifecycle/deliverables.js';
 import { excludeInWorktree, excludeLocalArtifacts } from './workflow-worktree-excludes.js';
 
 export { isGitRepo } from './git-command.js';
@@ -434,12 +435,18 @@ export async function commitWorktree({ worktreePath, repoRoot, baseRef, approval
 }
 
 /**
+ * Where the result files of a card are kept, outside its worktree and outside Git: the managed artifacts folder of the
+ * projects root, or without one the evidence folder of the repository.
  * @param {string} repoRoot
  * @param {string} cardId
- * @returns {string} the evidence folder of a card, outside its worktree and outside Git
+ * @param {string|null} [projectsRoot]
+ * @returns {import('./workspace-lifecycle/deliverables.js').DeliverablesFolder}
  */
-export function cardEvidenceDir(repoRoot, cardId) {
-  return path.join(evidenceRoot(repoRoot), sanitizeToken(cardId));
+export function cardOutputsFolder(repoRoot, cardId, projectsRoot = null) {
+  let card = sanitizeToken(cardId);
+  if (projectsRoot) return deliverablesFolder(projectsRoot, sanitizeToken(path.basename(repoRoot)), card);
+  let base = evidenceRoot(repoRoot);
+  return { base, dir: path.join(base, card) };
 }
 
 // Shares the managed root with the checkouts but holds the only copies of result files: never a checkout to remove.
@@ -452,18 +459,19 @@ async function isInEvidence(repoRoot, dir) {
   return target === root || target.startsWith(root + path.sep);
 }
 
-// Copy the private evidence a card left in its worktree (never committed) to the card's evidence area,
-// outside Git, before the worktree is removed. Idempotent: a retry copies the same files again. A file gets its name
-// there only when its copy is complete and, with `hashOf`, holds the expected bytes.
+// Copy the private evidence a card left in its worktree (never committed) to a folder outside Git, before the worktree
+// is removed. Idempotent: a retry copies the same files again. A file gets its name there only when its copy is complete
+// and, with `hashOf`, holds the expected bytes.
 /**
- * @param {{ repoRoot: string, cardId: string, worktreePath: string, paths?: string[],
- *   hashOf?: (path: string) => string }} input `hashOf` gives the expected SHA-256 of a file
+ * @param {{ dir: string, projectsRoot?: string|null, worktreePath: string, paths?: string[],
+ *   hashOf?: (path: string) => string }} input `projectsRoot` when `dir` is in its managed folder; `hashOf` gives the
+ *   expected SHA-256 of a file
  * @returns {Promise<{ ok: boolean, dir?: string|null, paths?: string[], detail?: string }>}
  */
-export async function preserveCardEvidence({ repoRoot, cardId, worktreePath, paths, hashOf }) {
-  let dir = cardEvidenceDir(repoRoot, cardId);
+export async function preserveCardEvidence({ dir, projectsRoot = null, worktreePath, paths, hashOf }) {
   if (!paths?.length) return { ok: true, dir: null, paths: [] };
   try {
+    if (projectsRoot) await prepareDeliverables(projectsRoot);
     for (let rel of paths) {
       let target = path.join(dir, rel);
       await fs.mkdir(path.dirname(target), { recursive: true });
