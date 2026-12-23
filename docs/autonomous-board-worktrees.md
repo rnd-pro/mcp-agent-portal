@@ -337,8 +337,12 @@ the owner, and any other card stops with the reason.
 An orchestrator prompt lists every reply on the card that no started turn has
 read, however long the turn waited in the queue. A turn that died has read none. Long or many replies are cut
 with a note that names the comments. A recorded commit decision closes the card
-only after a turn has read the replies of a person. When that turn fails to start
-again and again, the card stops with the reason.
+only after a turn has read the replies of a person.
+
+An orchestrator turn that fails to start for any other reason is tried again on the
+next pass. At the retry limit (6 failures in a row by default) the card stops with
+the last error, and MAIN is woken with it. MAIN itself asks the owner. A reply or a
+change of the card's work or route allows new attempts.
 
 The board counts returns until the audit passes. At
 `automation.orchestratorReturnCap` (default 8), the next failed attempt stops
