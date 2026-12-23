@@ -55,7 +55,7 @@ const ORCHESTRATE_STAGES = new Set([
  * @param {string} text
  * @returns {string}
  */
-function shortHash(text) {
+export function shortHash(text) {
   return createHash('sha256').update(String(text)).digest('hex').slice(0, 12);
 }
 
@@ -126,12 +126,12 @@ function readGlobalRole(root, relativePath) {
 
 /**
  * Project context and focus documents of the project, by the Team Memory workspace name.
- * @param {Map<string, string>} catalog
+ * @param {{ has: (path: string) => boolean }} catalog
  * @param {PreparationInput['project']} project
  * @param {string|null} cwd
  * @returns {string[]}
  */
-function projectDocuments(catalog, project, cwd) {
+export function projectDocuments(catalog, project, cwd) {
   let candidates = [
     project?.name,
     project?.path ? path.basename(project.path) : null,
