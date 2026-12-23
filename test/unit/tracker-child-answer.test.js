@@ -181,24 +181,108 @@ describe('an owner answer for a card below the card of the row', () => {
     assert.match(card(ROOT).body, /also make it blue/);
   });
 
-  it('gives a line written during a pause to no card it does not name', async () => {
+  // The row event as the queue delivers it, for a card whose text the event changes.
+  function inputEvent(kind, revision, notes) {
+    return [ROOT, {
+      taskId: 'T-1',
+      rowKey: '1',
+      title: 'Feature',
+      status: 'In progress',
+      fields: {
+        ...harness.row('T-1'),
+        notes,
+      },
+    }, {
+      kind,
+      key: `T-1:input:${revision}:f${revision}`,
+      revision,
+      fingerprint: `f${revision}`,
+      changed: ['notes'],
+      seenAt: 1_000_000,
+    }];
+  }
+
+  for (let kind of ['requirement_change', 'owner_response']) {
+    for (let stop of ['after the text changed', 'before the text changed']) {
+      it(`gives a repeated ${kind} that stopped ${stop} to the same cards`, async () => {
+        await childrenAsk('kid', 'other');
+        await harness.dispatcher.applyEvent(...inputEvent('owner_response', 5, 'Child other: use A.'));
+        await tick();
+        assert.equal(repliesTo('other').length, 1);
+
+        let event = inputEvent(kind, 6, 'Child other: use A.\nChild other: also make it blue.');
+        let { applyInputRevision } = harness.service;
+        harness.service.applyInputRevision = async (...args) => {
+          if (stop === 'after the text changed') await applyInputRevision(...args);
+          throw new Error('stopped');
+        };
+        await assert.rejects(harness.dispatcher.applyEvent(...event), /stopped/);
+        harness.service.applyInputRevision = applyInputRevision;
+        let { note } = await harness.dispatcher.applyEvent(...event);
+
+        assert.match(card(ROOT).body, /also make it blue/);
+        assert.deepEqual(repliesTo('kid'), []);
+        assert.equal(harness.service.cardWaiting('kid').reason, 'human');
+        if (kind === 'requirement_change') assert.match(note, /Still waiting for the owner: kid \("Child kid"\)\./);
+      });
+    }
+  }
+
+  it('gives a repeated event no second card that asks meanwhile', async () => {
     await childrenAsk('kid', 'other');
-    await answer({
-      notes: 'Child other: use A.',
-    });
+    let event = inputEvent('requirement_change', 5, 'other: use A.');
+    let { applyInputRevision } = harness.service;
+    harness.service.applyInputRevision = async (...args) => {
+      await applyInputRevision(...args);
+      throw new Error('stopped');
+    };
+    await assert.rejects(harness.dispatcher.applyEvent(...event), /stopped/);
+    harness.service.applyInputRevision = applyInputRevision;
     await tick();
+    await harness.dispatcher.applyEvent(...event);
+    assert.equal(repliesTo('other').length, 1);
+    assert.deepEqual(repliesTo('kid'), []);
+  });
+
+  async function writeWhilePaused(notes) {
     harness.editRow('T-1', {
       status: 'Paused',
     });
     await harness.poll();
     await answer({
-      notes: 'Child other: use A.\nChild other: also make it blue.',
+      notes,
     });
+    assert.deepEqual([...repliesTo('kid'), ...repliesTo('other')], []);
     harness.editRow('T-1', {
       status: 'Ready',
     });
     await harness.poll();
-    assert.deepEqual(repliesTo('kid'), []);
+  }
+
+  it('gives a text written during a pause to the asking card it names when the row resumes, once', async () => {
+    await childrenAsk('kid', 'other');
+    await writeWhilePaused('Child kid: Use the 2026 template.');
+    assert.equal(repliesTo('kid').length, 1);
+    assert.match(card('kid').metadata.humanAnswer.answer, /notes: Child kid: Use the 2026 template\./);
+    assert.match(card('kid').metadata.humanAnswer.source, /@rev2$/);
+    assert.deepEqual(repliesTo('other'), []);
+
+    harness.editRow('T-1', {
+      status: 'Paused',
+    });
+    await harness.poll();
+    harness.editRow('T-1', {
+      status: 'Ready',
+    });
+    await harness.poll();
+    assert.equal(harness.service.getRunsForCard('kid').length > 0, true);
+    assert.equal(card('kid').metadata.comments.filter(item => item.kind === 'reply').length, 1);
+  });
+
+  it('gives a text written during a pause that names no asking card to none of several', async () => {
+    await childrenAsk('kid', 'other');
+    await writeWhilePaused('Use the 2026 template.');
+    assert.deepEqual([...repliesTo('kid'), ...repliesTo('other')], []);
   });
 
   it('gives the answer to no card when two that ask share the name', async () => {

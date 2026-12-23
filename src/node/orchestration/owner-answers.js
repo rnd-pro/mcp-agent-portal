@@ -1,9 +1,12 @@
 // The owner's answers on a tracker row, relayed as replies on the board. The question may come from the card of the row
 // or from one below it. The text is passed on as it is: the board reads no decision or permission out of it.
 import { treePause } from './card-pause.js';
+import { eventRecords, journalEventId, journalEvents } from './orchestration-journal.js';
 import { boardProgress, cardStatus } from '../tracker-queue/board-progress.js';
 import { rollupTitle } from '../tracker-queue/tracker-reports.js';
 import { RUNNING_RUN_STATUSES } from '../workflow-run-liveness.js';
+
+const RECIPIENTS = 'answer_recipients';
 
 /**
  * @param {object} options
@@ -20,6 +23,8 @@ export function createOwnerAnswers({
   cardOrNull,
   trackerSource,
 }) {
+  let { orchestration } = service;
+
   function hasLiveRun(card) {
     return service.getRunsForCard(card.id).some(run => RUNNING_RUN_STATUSES.has(run.status));
   }
@@ -90,28 +95,107 @@ export function createOwnerAnswers({
    */
 
   /**
-   * Give the owner's answer to the cards below that asked before it: the ones it names, else the only one. An answer that
-   * names a card which asks nothing releases no other card.
+   * Decide which cards below get the owner's answer, once per reply id: those that asked before it and that it names,
+   * else the only one that asks. An answer that names a card which asks nothing goes to no other card. The decision is
+   * kept in the journal before the text of the card changes, so a repeated event finds the same cards.
    * @param {object} card the card of the row
    * @param {object} task
    * @param {OwnerAnswer} answer
-   * @returns {{given: object[], waiting: object[]}} the cards that got it, and those that still wait
+   * @returns {{given: {cardId: string, askedAt: number}[]}}
    */
-  function answerBelow(card, task, { body, replyId, revision, at = Infinity, before = card.body ?? '' }) {
-    let asking = cardsAsking(card);
-    let older = asking.filter(item => askedAt(item) > 0 && askedAt(item) <= at);
+  function recipientsOf(card, task, { body, replyId, revision, at = Infinity, before = card.body ?? '' }) {
+    let id = journalEventId('decision', `${RECIPIENTS}:${card.id}:${replyId}`);
+    let decided = orchestration.journalEvent(id);
+    if (decided) return eventRecords(decided, RECIPIENTS)[0];
+    let older = cardsAsking(card).filter(item => askedAt(item) > 0 && askedAt(item) <= at);
     let onlyOne = older.length === 1 && !asksOwner(card);
     let named = namedCards(card, task, body, before);
     let given = [];
     if (!named.any) given = onlyOne ? older : [];
     else if (before !== null || onlyOne) given = older.filter(item => named.clear.includes(item.id));
-    for (let item of given) {
-      reply(item, body, `${replyId}:${item.id}`, trackerSource(task, revision), askedAt(item));
+    let recipients = {
+      type: RECIPIENTS,
+      replyId,
+      given: given.map(item => ({
+        cardId: item.id,
+        askedAt: askedAt(item),
+      })),
+      // No card takes an answer during a pause: what the text names waits for the resume.
+      ...(treePause(card, cardOrNull) ? {
+        paused: {
+          named: named.clear,
+          text: body,
+          source: trackerSource(task, revision),
+          at: Number.isFinite(at) ? at : null,
+        },
+      } : {}),
+    };
+    orchestration.record({
+      id,
+      eventType: 'decision',
+      boardId: card.boardId,
+      cardId: card.id,
+      reason: `The owner's text goes to ${given.map(item => item.id).join(', ') || 'no card below'}.`,
+      records: [recipients],
+    });
+    return recipients;
+  }
+
+  /**
+   * Give the owner's answer to the cards below it is for.
+   * @param {object} card the card of the row
+   * @param {object} task
+   * @param {OwnerAnswer} answer
+   * @returns {{given: object[], waiting: object[]}} the cards that got it, and those that still wait
+   */
+  function answerBelow(card, task, answer) {
+    let given = [];
+    for (let { cardId, askedAt: questionAt } of recipientsOf(card, task, answer).given) {
+      let item = cardOrNull(cardId);
+      // A question asked after the decision waits for its own answer.
+      if (!item || (asksOwner(item) && askedAt(item) > questionAt)) continue;
+      reply(item, answer.body, `${answer.replyId}:${item.id}`, trackerSource(task, answer.revision), questionAt);
+      given.push(item);
     }
     return {
       given,
-      waiting: asking.filter(item => !given.includes(item)),
+      waiting: cardsAsking(card),
     };
+  }
+
+  /**
+   * After a pause: give the text the owner wrote meanwhile to the cards it names, the newest text for each card.
+   * @param {object} card the resumed card of the row
+   * @returns {object[]} the cards that got it
+   */
+  function answerAfterPause(card) {
+    let given = [];
+    let seen = new Set();
+    let decisions = journalEvents(orchestration.stateGraph)
+      .filter(event => event.cardId === card.id)
+      .flatMap(event => eventRecords(event, RECIPIENTS).map(item => ({ ...item, decidedAt: event.createdAt })))
+      .filter(item => item.paused)
+      .reverse();
+    for (let { replyId, paused, decidedAt } of decisions) {
+      for (let item of cardsAsking(card)) {
+        if (!paused.named.includes(item.id) || seen.has(item.id)) continue;
+        seen.add(item.id);
+        if (askedAt(item) > (paused.at ?? decidedAt)) continue;
+        reply(item, paused.text, `${replyId}:${item.id}`, paused.source, askedAt(item));
+        given.push(item);
+      }
+    }
+    return given;
+  }
+
+  /**
+   * What the row and the journal say about an answer for the cards below.
+   * @param {{given: object[], waiting: object[]}} answered
+   * @returns {string}
+   */
+  function answerNote({ given, waiting }) {
+    return (given.length ? ` The text also went to the cards that asked: ${titles(given)}.` : '')
+      + (waiting.length ? ` Still waiting for the owner: ${titles(waiting)}.` : '');
   }
 
   function titles(cards) {
@@ -150,10 +234,13 @@ export function createOwnerAnswers({
   }
 
   return {
+    answerAfterPause,
     answerBelow,
+    answerNote,
     cardsAsking,
     hasLiveRun,
     needsAnswer,
+    recipientsOf,
     relayAnswer,
     rowText,
     unreadReplies,

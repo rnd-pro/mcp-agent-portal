@@ -54,7 +54,9 @@ export function createMainIntake({
   resultDocumentOf = () => null,
 }) {
   let orchestration = service.orchestration;
-  let { answerBelow, cardsAsking, hasLiveRun, needsAnswer, relayAnswer, rowText, unreadReplies } = createOwnerAnswers({
+  let {
+    answerAfterPause, answerBelow, answerNote, cardsAsking, hasLiveRun, needsAnswer, recipientsOf, relayAnswer, rowText, unreadReplies,
+  } = createOwnerAnswers({
     service,
     context,
     contextFields,
@@ -327,13 +329,12 @@ export function createMainIntake({
   let handlers = {
     async requirement_change(card, task, event, affectsWork = true) {
       // The row may show work in progress while a card below asks: the owner's text answers that question then.
-      let { given } = event.kind === 'requirement_change' ? answerBelow(card, task, {
+      let passedOn = event.kind === 'requirement_change' ? answerNote(answerBelow(card, task, {
         body: `${answerPrefix(task, event.revision)}: the task was updated (${(event.changed ?? []).join(', ')}).${rowText(task, event.changed ?? [])}`,
         replyId: `tracker:${event.key}`,
         revision: event.revision,
         at: event.seenAt,
-      }) : { given: [] };
-      let passedOn = given.length ? ` The text also went to the cards that asked: ${given.map(item => item.title).join(', ')}.` : '';
+      })) : '';
       syncResultDocument(card, task);
       let applied = await service.applyInputRevision({
         cardId: card.id,
@@ -427,6 +428,10 @@ export function createMainIntake({
     },
     async resume(card, task, event) {
       let resumed = resumeTree(service, card.id, TRACKER_PAUSE_REASON, context);
+      let passedOn = answerNote({
+        given: answerAfterPause(resumed),
+        waiting: [],
+      });
       let written = unreadReplies(resumed).findLast(item => item.payload.source);
       let answered = event.answersDecision && needsAnswer(resumed) || Boolean(written && cardsAsking(resumed).length);
       if (answered) {
@@ -440,7 +445,7 @@ export function createMainIntake({
         });
       }
       return {
-        note: `Resumed by ${owner ?? 'MAIN'}${answered ? '; the new status answers the open question' : ''}.`,
+        note: `Resumed by ${owner ?? 'MAIN'}${answered ? '; the new status answers the open question' : ''}.${passedOn}`,
       };
     },
     async cancellation(card) {
@@ -537,14 +542,20 @@ export function createMainIntake({
     for (let reason of [REASSIGNED_PAUSE_REASON, TRACKER_PAUSE_REASON]) {
       card = resumeTree(service, card.id, reason, context);
     }
-    card = syncResultDocument(card, task);
+    answerAfterPause(card);
+    card = syncResultDocument(cardOrNull(card.id) ?? card, task);
     let replyId = `tracker:${task.taskId}:claim:${task.claim?.token ?? task.revision}`;
     let tracker = card.metadata?.tracker ?? {};
     let reviewed = Boolean(service.pendingResult(card));
     let closed = isClosed(card);
     let edited = Boolean(task.fingerprint) && tracker.fingerprint !== task.fingerprint;
     let held = null;
-    let before = card.body ?? '';
+    let answer = {
+      body: statusAnswer(task, task.revision, task.claimedStatus ?? task.status) + rowText(task, edited ? contextFields : []),
+      replyId,
+      revision: task.revision,
+    };
+    if (closed || task.asksToRun) recipientsOf(card, task, answer);
     if (task.revision > (tracker.revision ?? 0)) {
       let applied = await service.applyInputRevision({
         cardId: card.id,
@@ -560,12 +571,7 @@ export function createMainIntake({
       if (closed && applied.orchestration?.ok === false) held = applied.orchestration.reason ?? 'the board holds it';
     }
     if ((held && !hasLiveRun(card)) || (task.asksToRun && (reviewed || needsAnswer(card)))) {
-      relayAnswer(card, task, {
-        body: statusAnswer(task, task.revision, task.claimedStatus ?? task.status) + rowText(task, edited ? contextFields : []),
-        replyId,
-        revision: task.revision,
-        before,
-      });
+      relayAnswer(card, task, answer);
       card = cardOrNull(card.id) ?? card;
     }
     return {
