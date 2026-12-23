@@ -9,6 +9,8 @@ import { createWorkflowBoardService } from '../../src/node/workflow-board-servic
 import { handleWorkflowBoardTool } from '../../src/node/proxy/workflow-board-tools.js';
 import { prepareDelegateTaskCall } from '../../src/node/proxy/chat-delegate-routing.js';
 import { previewPolicy, validatePolicyDocument } from '../../src/node/resource-policy/policy-editor.js';
+import { browserToolRefusal } from '../../src/node/server/browser-tool-policy.js';
+import { _routeToolCall } from '../../src/node/server/web-server.js';
 import { agentPrincipal, humanPrincipal, mcpClientPrincipal } from '../../src/node/server/principal.js';
 import { normalizeModelAuthorization, normalizeWorkflowCardInput, normalizeWorkflowRouting } from '../../src/iso/workflow-board.js';
 import { routingDecisions } from '../../src/iso/workflow-card-facts.js';
@@ -390,6 +392,51 @@ describe('standing approval of a role on the board', () => {
     assert.equal(other.args.route.approvalRole, undefined, 'the run takes another role than the board resolved');
     let board = await prepare({ approvalRole: 'ui-designer' });
     assert.equal(resolveExecutionRoute({ route: board.args.route }).ok, true);
+  });
+});
+
+describe('an approval a caller sends along', () => {
+  let forged = { model_authorization: FORGED, modelAuthorization: FORGED };
+
+  it('approves no delegation in any stage, while the approval of the card does', async () => {
+    let parent = sg.createChat({ name: 'chat', adapter: 'pool', agent: 'orchestrator' }, 'test');
+    let binding = { provider: 'claude', model: OPUS };
+    createGroup(tmpDir, { name: 'premium-team', ...binding, roles: { execute: binding, 'backend-engineer': binding } });
+    for (let stage of ['execute', 'audit', 'orchestrate', undefined]) {
+      let targets = stage === 'execute' ? [binding, { resource_group: 'premium-team' }] : [binding];
+      for (let target of targets) {
+        let prepare = options => prepareDelegateTaskCall(null, 'delegate_task', {
+          prompt: 'p', cwd: tmpDir, parent_chat_id: parent.id, agent_slug: 'backend-engineer', stage, ...target, ...forged,
+        }, { stateGraph: sg, teamMemory: null, workspace: null, ...options });
+        let check = ({ args }) => resolveExecutionRoute({ route: args.route ?? args.resource_group_routes[0].route });
+        let own = await prepare();
+        assert.doesNotMatch(JSON.stringify(own.args), /quoted from the task/, stage);
+        assert.equal(check(own).refusal.reason, 'tier_guard', stage);
+        assert.deepEqual(check(await prepare({ authorization: APPROVAL })).routing.authorization, { ...APPROVAL, source: 'card' }, stage);
+      }
+    }
+  });
+
+  it('reaches Agent Pool through no tool call of the hub', async () => {
+    let sent = [];
+    let hub = {
+      servers: new Map([['agent-pool', {}]]),
+      requestFromChild: async (...call) => {
+        sent.push(call);
+        return { tools: [{ name: 'delegate_task' }] };
+      },
+    };
+    let launch = { prompt: 'p', provider: 'claude', model: OPUS, ...forged, route: { authorization: FORGED } };
+    for (let name of ['delegate_task', 'delegate_task_readonly', 'delegate_to_group', 'consult_peer']) {
+      for (let [tool, args] of [[name, launch], ['call_tool', { name, arguments: launch }],
+        ['call_tool', { name: 'call_tool', arguments: { name, arguments: launch } }]]) {
+        let answer = await _routeToolCall(hub, tool, args, { context: { verifiedSlug: 'ui-designer' } });
+        assert.equal(answer.isError, true, `${tool} ${name}`);
+      }
+      assert.ok(browserToolRefusal('agent-pool', 'tools/call', { name, arguments: launch }), name);
+    }
+    assert.deepEqual(sent, []);
+    assert.equal(browserToolRefusal('agent-pool', 'tools/call', { name: 'consult_peer', arguments: { context: 'c', proposal: 'p' } }), null);
   });
 });
 

@@ -12441,6 +12441,7 @@ export function createWorkflowBoardService(opts = {}) {
     let prepared = await prepareDelegateTaskCall(pm, 'delegate_task', delegateArgs, {
       source: WORKFLOW_SOURCE,
       approvalRole: stageApprovalRole(columnAutomation(board, stageColumnId(board, card)), run.roleRouting),
+      authorization: card.modelAuthorization,
       stateGraph,
       orchestration,
       ...(projectSession && projectSession.record.key !== MAIN_SCOPE ? {
