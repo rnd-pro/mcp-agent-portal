@@ -104,6 +104,31 @@ commit. The board closes the card after result delivery, preserving a worktree
 that still holds work. The explicit `commit_card` decisions `finish` and
 `no_commit` remain supported.
 
+## Output files outside Git
+
+A worktree that holds only files Git ignores counts as empty and is removed when
+its card closes. An executor therefore names each result file of that kind in its
+final answer, one per line:
+
+```text
+OUTPUT_FILE: tmp/report.md
+```
+
+- When an audit run starts, the host records the SHA-256 of each file on the run
+  and gives the auditor the list.
+- After the PASS and the commit decision, before the worktree can be removed, the
+  host copies the files to `.agent-portal-worktrees/evidence/<cardId>` in the base
+  repo and records folder and hashes in `metadata.outputs`. Only the bytes the audit
+  saw count.
+- Later runs of cards below the same topmost card get the file list, and a read-only
+  permission for the folder where the provider supports one.
+- Refused are paths that leave the worktree, links, folders, Git data, names of key
+  files and content with an access key. The auditor sees the reason.
+- A refused, changed or uncopied file keeps the worktree. So does an ignored file
+  that an executor's answer names without an `OUTPUT_FILE` line. The reason is under
+  `metadata.worktree.retained` with the code `outputs`. The card still closes.
+- A new declaration replaces the earlier one. A rejected card delivers no files.
+
 ## Publishing a design preview
 
 A card can prepare a design preview in its worktree: a folder of images or a

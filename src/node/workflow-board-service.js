@@ -72,9 +72,11 @@ import { prepareDelegateTaskCall } from './proxy/chat-delegate-routing.js';
 import { createWorkspaceDocResultDelivery, resultDocumentOf } from './google-workspace/doc-result-delivery.js';
 import {
   branchAheadOfBase,
+  cardEvidenceDir,
   cardWorktreeRoot,
   commitWorktree,
   isGitRepo,
+  preserveCardEvidence,
   provisionWorktree,
   reapOrphanWorktrees,
   removeWorktree,
@@ -101,7 +103,7 @@ import {
 import { commitAuditOf } from './workflow-commit-gate.js';
 import { CAP, daemonPrincipal, derivePrincipal, evaluateIntent } from './server/principal.js';
 import { getStateGraph } from './state-graph.js';
-import { RESTART_CAP, cardOrdering, isUndecided, orderingRefusal, restartCapAdvice } from './workflow-card-ordering.js';
+import { RESTART_CAP, cardOrdering, isUndecided, orderingRefusal, parentsOf, restartCapAdvice } from './workflow-card-ordering.js';
 import { getTeamMemoryRoot } from '../../packages/agent-pool-mcp/src/runtime/paths.js';
 import { classifyAdmissionRefusal, isHostWideRefusal } from './admission-refusal.js';
 import { isDeterministicStage, workItemRoutingArgs } from './workflow-model-routing.js';
@@ -178,7 +180,12 @@ import { projectTabsFor } from './project-tabs.js';
 import { lastConversationMessage } from './chat-events/chat-event.js';
 import { mergeSkillSelections, normalizeSkillSelections, storedSkillSelections } from './team-memory/skill-assignment.js';
 import { admissionHold, beginBoardAdmission } from './runtime-continuity/admission-hold.js';
-import { EXECUTOR_SAFETY_BLOCK, TESTING_MODES, testingDecisionBlock } from './workflow-stage-prompt.js';
+import {
+  EXECUTOR_SAFETY_BLOCK, OUTPUT_FILES_PLAN_RULE, OUTPUT_FILES_RULE, TESTING_MODES, testingDecisionBlock,
+} from './workflow-stage-prompt.js';
+import {
+  auditOutputLines, declaredOutputs, keepOutputs, keptOutputsBlock, pinOutputs, undeclaredOutputs,
+} from './workflow-card-outputs.js';
 import { queueEntryDropOps } from './workflow-queue-drop.js';
 import { createImprovementProposals } from './improvement-proposals/improvement-proposals.js';
 
@@ -198,7 +205,7 @@ const SERVICE_OWNED_CARD_METADATA = [
   'independentAudit', 'publication', 'commitApproval', 'commitDecision', 'commitDecisionPending',
   'resultAudit', 'orchestratorReturns', 'ownerEscalation', 'orchestratorBlock',
   'rootConvergenceBreached', 'dependencyDecision', 'humanAnswer', 'plan', 'auditPlan',
-  'reworkCycles', 'reworkProgress', 'testingDecision', 'checklist',
+  'reworkCycles', 'reworkProgress', 'testingDecision', 'checklist', 'outputs',
 ];
 const DEFAULT_EVENT_LIMIT = 50;
 const MAX_EVENT_LIMIT = 200;
@@ -850,7 +857,7 @@ export function createWorkflowBoardService(opts = {}) {
     // real git. Production uses the real module against the project repo.
     worktreeOps = {
       isGitRepo, provisionWorktree, reviewCardCommit, runCommitReviewChecks, verifyStoredCommitApproval, commitWorktree,
-      removeWorktree, reapOrphanWorktrees, branchAheadOfBase,
+      removeWorktree, reapOrphanWorktrees, branchAheadOfBase, preserveCardEvidence,
     },
     // Specialty map that biases per-card stage-agent selection toward the best-fitting connected
     // agent. Data-driven and overridable so a host can extend the heuristics without forking the scorer.
@@ -7497,12 +7504,39 @@ export function createWorkflowBoardService(opts = {}) {
       && Number(item.startedAt) >= finishedAt);
   }
 
-  // A closing card whose worktree holds nothing to publish gives it up; any other worktree is preserved.
-  async function releaseUnchangedWorktree(card, at) {
+  // A closing card whose worktree holds nothing to publish gives it up; any other worktree is preserved. The declared
+  // output files are copied first, and a file that cannot be kept as audited keeps the worktree.
+  async function releaseUnchangedWorktree(card, at, runtimeTasks) {
     let wt = cardWorktree(card);
-    if (!wt || await cardNeedsPublish(card)) return card;
-    let result = await removeCardWorktree(card, wt);
+    if (!wt) return card;
+    let runs = getRunsForCard(card.id);
     let metadata = { ...asObject(card.metadata) };
+    let declared = metadata.outputs?.paths ?? [];
+    let keepWorktree = detail => ({
+      ...card,
+      metadata: retainedWorktreeMetadata(card.id, metadata, { code: 'outputs', detail, path: wt.path, branch: wt.branch }, at),
+    });
+    if (declared.length) {
+      let repoRoot = wt.repoRoot ?? cardBaseRepo(card);
+      let dir = cardEvidenceDir(repoRoot, card.id);
+      let audit = runs.findLast(run => run.status === 'completed' && run.auditRevision);
+      let { files, problem } = await keepOutputs({
+        root: wt.path,
+        dir,
+        names: declared,
+        pinned: audit?.auditRevision.outputs,
+        copy: paths => worktreeOps.preserveCardEvidence({ repoRoot, cardId: card.id, worktreePath: wt.path, paths }),
+      });
+      if (problem) return keepWorktree(problem);
+      metadata.outputs = { dir, files };
+    }
+    if (await cardNeedsPublish(card)) return { ...card, metadata };
+    let answers = runs.filter(run => (run.roleRouting?.stage ?? run.routing?.stage) === 'execute')
+      .map(run => workerFinalAnswerText(run, runtimeTasks) ?? run.verification?.text);
+    let undeclared = await undeclaredOutputs(wt.path, answers, declared).catch(() => null);
+    if (!undeclared) return keepWorktree('its ignored files cannot be listed');
+    if (undeclared.length) return keepWorktree(`the result names ignored files without an OUTPUT_FILE line: ${undeclared.join(', ')}`);
+    let result = await removeCardWorktree(card, wt);
     if (result?.kept) return { ...card, metadata: retainedWorktreeMetadata(card.id, metadata, result, at) };
     metadata.releasedArtifactRevision = metadata.commitDecision?.artifactRevision ?? null;
     delete metadata.worktree;
@@ -7587,7 +7621,7 @@ export function createWorkflowBoardService(opts = {}) {
           || await cardDelivery.completionRefusal(latestCard)
           || getCard(card.id).version !== baseVersion) continue;
         if (delivery.record) latestCard = withResultDelivery(latestCard, delivery.record);
-        latestCard = await releaseUnchangedWorktree(latestCard, runtimeNow);
+        latestCard = await releaseUnchangedWorktree(latestCard, runtimeNow, runtimeTasks);
         let decided = runtimeAdvanceCardOps(
           board, latestCard, closeColumnId, principal, runtimeNow,
           `Autonomous release tail: closing ${card.id} to ${closeColumnId} after the orchestrator's commit decision: ${commitDecisionNote(latestCard.metadata.commitDecision)}.`,
@@ -8734,6 +8768,9 @@ export function createWorkflowBoardService(opts = {}) {
             steer: escalationDelta?.status !== 'raised' && !runRequestsHumanDecision(run, runtimeTasks),
           }) : null;
         if (loop) nextMetadata = { ...asObject(nextMetadata), checklist: loop.checklist };
+        let outputs = terminal && cardWorktree(latestCard) && (run.roleRouting?.stage ?? run.routing?.stage) === 'execute'
+          ? declaredOutputs(workerFinalAnswerText(run, runtimeTasks)) : [];
+        if (outputs.length) nextMetadata = { ...asObject(nextMetadata), outputs: { paths: outputs, runId: run.id } };
         let auditRequested = loop?.next === 'audit'
           || requestedStage === 'audit' && canStartAudit(board, run, latestCard);
         let stage = handoffColumnId ? 'execute' : auditRequested ? 'audit' : null;
@@ -9737,6 +9774,7 @@ export function createWorkflowBoardService(opts = {}) {
       }
       let metadata = { ...asObject(item.metadata), rootCardId, waveSeq: currentWaveSeq };
       delete metadata.mainRequest;
+      delete metadata.outputs;
       if (mainParent) {
         for (let field of SERVICE_OWNED_CARD_METADATA) delete metadata[field];
       }
@@ -10450,6 +10488,16 @@ export function createWorkflowBoardService(opts = {}) {
     ].filter(Boolean);
   }
 
+  function executorRules(card) {
+    return cardWorktree(card) ? `${EXECUTOR_SAFETY_BLOCK}\n\n${OUTPUT_FILES_RULE}` : EXECUTOR_SAFETY_BLOCK;
+  }
+
+  // The cards below the same topmost card, and that card, whose audited output files the host kept.
+  function cardsWithKeptOutputs(card) {
+    let topOf = item => (parentsOf(item, id => stateGraph.get(`workflowCards/${id}`)).at(-1) ?? item).id;
+    return workCards().filter(item => item.metadata?.outputs?.dir && topOf(item) === topOf(card));
+  }
+
   function buildWorkItemPrompt(card, args = {}) {
     let criteria = card.acceptanceCriteria.length
       ? `\n\nAcceptance criteria:\n${card.acceptanceCriteria.map(item => `- ${item}`).join('\n')}`
@@ -10501,6 +10549,7 @@ export function createWorkflowBoardService(opts = {}) {
           '- Evidence text parts with answerOffset refer to slices of the result under review.',
         ] : []),
         auditEvidenceBlock(evidence),
+        ...auditOutputLines(args.outputs),
         `- Refresh scoped evidence with workflow_board get_board for cardId=${card.id}`
           + ` and projectId=${card.projectId} before deciding the verdict.`,
         '- Verify the work against every acceptance criterion and the relevant hygiene requirements.',
@@ -10637,6 +10686,7 @@ export function createWorkflowBoardService(opts = {}) {
       ...(isOrchestrate ? [
         '- For broad work with independent scopes, use `workflow_board` action `decompose` to create child cards with owners and acceptance criteria before doing or delegating the child work.',
         '- Move ready child cards through the workflow board so their runs, chats, task ids, checks, and transitions remain visible in board state and development maps.',
+        OUTPUT_FILES_PLAN_RULE,
         '- Aggregate child-card results only after verifying their evidence against current files and runtime state.',
       ] : [
         '- Never ask the human directly and never advance or park board statuses yourself; return all outcomes and blockers to the orchestrator.',
@@ -10750,7 +10800,8 @@ export function createWorkflowBoardService(opts = {}) {
           runId: args.runId,
         })
         : '',
-      args.stage === 'execute' ? `\n${EXECUTOR_SAFETY_BLOCK}\n` : '',
+      args.stage === 'execute' ? `\n${executorRules(card)}\n` : '',
+      keptOutputsBlock(cardsWithKeptOutputs(card)),
       args.stage === 'execute' ? executionPlanBlock(card) : '',
       checklistLoop.promptBlock(ensureBoard(card.boardId), card, isAudit ? 'audit' : args.stage, args.runId),
       args.stage === 'audit' && card.metadata?.auditPlan?.text
@@ -11155,9 +11206,13 @@ export function createWorkflowBoardService(opts = {}) {
     let auditRevision = routedStage === 'audit' ? {
       artifactRevision: (await auditArtifactRevision(card))?.key ?? null,
       scopeRevision: scopeRevision(card),
+      ...(cardWorktree(card) && card.metadata.outputs?.paths
+        ? { outputs: await pinOutputs(cardWorktree(card).path, card.metadata.outputs.paths) } : {}),
     } : null;
     let fresh = [routedStage === 'audit'
-      ? buildWorkItemPrompt(card, { ...workItemArgs, auditRevision: auditRevision.artifactRevision })
+      ? buildWorkItemPrompt(card, {
+        ...workItemArgs, auditRevision: auditRevision.artifactRevision, outputs: auditRevision.outputs,
+      })
       : await prepareWorkItemPrompt(card, workItemArgs)];
     let delta = reworkInput && checklistLoop.brief(board, card, run.id, reworkInput);
     if (reworkInput) {
@@ -11173,7 +11228,7 @@ export function createWorkflowBoardService(opts = {}) {
       }));
     }
     let prompt = resumed && routedStage !== 'audit'
-      ? `${reworkDeltaBrief(delta)}\n\n${EXECUTOR_SAFETY_BLOCK}\n\n${testingDecisionBlock(card.metadata?.testingDecision?.mode)}`
+      ? `${reworkDeltaBrief(delta)}\n\n${executorRules(card)}\n\n${testingDecisionBlock(card.metadata?.testingDecision?.mode)}`
       : fresh.join('\n\n');
     let fallbackPrompt = resumed ? fresh.join('\n\n') : null;
     // The route comes from the resource policy (prepareDelegateTaskCall resolves it from the project,
@@ -11194,9 +11249,11 @@ export function createWorkflowBoardService(opts = {}) {
     // The orchestrator runs in the project checkout and reviews the files earlier runs left in the card worktree.
     // It may only read them: include_dirs would also load skills and agents a worker wrote there.
     let reviewDir = routedStage === 'orchestrate' ? cardWorktree(card)?.path : null;
-    if (reviewDir && !readDirRefusal(reviewDir) && (await fs.stat(reviewDir).catch(() => null))?.isDirectory()) {
-      delegateArgs.read_dirs = [reviewDir];
+    let readDirs = [];
+    for (let dir of [reviewDir, ...cardsWithKeptOutputs(card).map(item => item.metadata.outputs.dir)]) {
+      if (dir && !readDirRefusal(dir) && (await fs.stat(dir).catch(() => null))?.isDirectory()) readDirs.push(dir);
     }
+    if (readDirs.length) delegateArgs.read_dirs = readDirs;
     let selectedSkills = [...new Set([
       ...textArray(args.selected_skills ?? args.selectedSkills),
       ...storedSkillSelections(card.metadata, stageColumnId(board, card)),

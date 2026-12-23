@@ -356,6 +356,15 @@ export async function commitWorktree({ worktreePath, repoRoot, baseRef, approval
   return commitCardManifest({ worktreePath, repoRoot, baseRef, approval, cardId, title });
 }
 
+/**
+ * @param {string} repoRoot
+ * @param {string} cardId
+ * @returns {string} the evidence folder of a card, outside its worktree and outside Git
+ */
+export function cardEvidenceDir(repoRoot, cardId) {
+  return path.join(cardWorktreeRoot(repoRoot), 'evidence', sanitizeToken(cardId));
+}
+
 // Copy the private evidence a card left in its worktree (never committed) to the card's evidence area,
 // outside Git, before the worktree is removed. Idempotent: a retry copies the same files again.
 /**
@@ -363,7 +372,7 @@ export async function commitWorktree({ worktreePath, repoRoot, baseRef, approval
  * @returns {Promise<{ ok: boolean, dir?: string|null, paths?: string[], detail?: string }>}
  */
 export async function preserveCardEvidence({ repoRoot, cardId, worktreePath, paths }) {
-  let dir = path.join(cardWorktreeRoot(repoRoot), 'evidence', sanitizeToken(cardId));
+  let dir = cardEvidenceDir(repoRoot, cardId);
   if (!paths?.length) return { ok: true, dir: null, paths: [] };
   try {
     for (let rel of paths) {

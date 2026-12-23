@@ -48,7 +48,12 @@ export function isUndecided(card) {
 }
 
 // Parentage is the parentCardId chain alone: metadata.rootCardId is not checked when a card is written.
-function parentsOf(card, getCard) {
+/**
+ * @param {object|null|undefined} card
+ * @param {(id: string) => object|null|undefined} getCard
+ * @returns {object[]} the cards above a card, the nearest first
+ */
+export function parentsOf(card, getCard) {
   let parents = [];
   let parent = card?.parentCardId ? getCard(card.parentCardId) : null;
   while (parent && !parents.some(item => item.id === parent.id)) {
