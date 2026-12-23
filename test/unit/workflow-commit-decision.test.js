@@ -1379,6 +1379,91 @@ describe('audit PASS hands a code card to the orchestrator commit decision', () 
     }
   });
 
+  // What the board reports to a parent: the child that closed, or the question of a blocked one.
+  function deliverFromChild(id, eventId, kind = 'completed') {
+    let { metadata } = service.getCard(id);
+    sg.merge(`workflowCards/${id}`, {
+      metadata: {
+        ...metadata,
+        returns: coalesceReturnEvents(metadata.returns, normalizeWorkflowReturnEvent({
+          kind,
+          detail: `CHILD-${eventId}.`,
+          correlationId: id,
+          eventId,
+          payload: { fromCardId: `child-${id}` },
+        }, { routed: true })),
+      },
+    }, 'test:child');
+  }
+
+  it('starts one turn for each result or question of a child card on a split card', async () => {
+    for (let column of ['ready', 'quality-audit', 'in-progress']) {
+      for (let kind of ['completed', 'blocked']) {
+        let id = `woken-${column}-${kind}`;
+        createWorkingService();
+        plantParent(id, column);
+        deliverFromChild(id, `1-${id}`, kind);
+        await ticks(3);
+        assert.equal(prompts.length, 1, id);
+        assert.equal(count(prompts[0], `CHILD-1-${id}.`), 1, id);
+        deliverFromChild(id, `2-${id}`, kind);
+        endTurns(id);
+        await ticks(3);
+        assert.equal(prompts.length, 2, id);
+        assert.equal(count(prompts[1], `CHILD-2-${id}.`), 1, id);
+        await workOff(id);
+        assert.equal(prompts.length, 2, `${id}: no further turn`);
+        let { version } = service.getCard(id);
+        await ticks(4);
+        assert.equal(service.getCard(id).version, version, `${id}: later passes write nothing`);
+      }
+    }
+  });
+
+  it('starts no turn for a child result on a card that is paused, stopped, decided or closed', async () => {
+    let block = (id, metadata) => sg.merge(`workflowCards/${id}`, {
+      metadata: {
+        ...service.getCard(id).metadata,
+        ...metadata,
+      },
+    }, 'test:held');
+    let holds = {
+      paused: async id => assert.equal((await service.controlWorkItem({ cardId: id, action: 'pause' })).ok, true),
+      stopped: async id => block(id, {
+        orchestratorBlock: {
+          cause: 'owner_stop',
+          detail: 'Stopped by the owner.',
+          at: now,
+        },
+      }),
+      decided: async id => block(id, {
+        commitDecision: {
+          decision: 'no_commit',
+          reason: 'docs only',
+          at: now,
+        },
+      }),
+      done: async id => sg.merge(`workflowCards/${id}`, { columnId: 'done' }, 'test:held'),
+      rejected: async id => sg.merge(`workflowCards/${id}`, { columnId: 'rejected' }, 'test:held'),
+    };
+    for (let column of ['ready', 'quality-audit', 'in-progress']) {
+      for (let [name, hold] of Object.entries(holds)) {
+        // Nothing closes a card in an execute column, so a decision holds nothing there.
+        if (name === 'decided' && column === 'in-progress') continue;
+        let id = `${name}-${column}`;
+        createWorkingService();
+        plantParent(id, column);
+        await hold(id);
+        deliverFromChild(id, `1-${id}`);
+        await ticks(3);
+        let { version } = service.getCard(id);
+        await ticks(4);
+        assert.equal(prompts.length, 0, id);
+        assert.equal(service.getCard(id).version, version, `${id}: later passes write nothing`);
+      }
+    }
+  });
+
   it('gives the results of child cards again when the turn that got them died, and only then', async () => {
     for (let column of ['ready', 'quality-audit']) {
       for (let status of ['error', 'lost', 'completed']) {

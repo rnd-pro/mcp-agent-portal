@@ -3106,6 +3106,13 @@ export function createWorkflowBoardService(opts = {}) {
     return releaseTailColumns(board).closeColumnId;
   }
 
+  // Whether a return that its wake has just marked as consumed starts a split card. A recorded commit decision that
+  // closes the card outweighs the result of a child, but not the question of a blocked one.
+  function startsForChildReturn(board, card, { returnWake, hardInterruptWake }) {
+    if (returnWake !== true) return false;
+    return hardInterruptWake === true || !card.metadata?.commitDecision || !heldByCommitDecision(board, card);
+  }
+
   function autoOrchestrationCandidate(board, card, args = {}) {
     let automation = cardStageAutomation(board, card);
     if (card.metadata?.orchestratorBlock) return { ok: false, reason: card.metadata.orchestratorBlock.detail, automation };
@@ -3137,6 +3144,7 @@ export function createWorkflowBoardService(opts = {}) {
       && !decidesOnLimit
       && decompositionCloseColumnIdForParent(board, card)
       && !waitingDrivesReengagement(waiting)
+      && !startsForChildReturn(board, card, args)
       // Its wake marks a reply as consumed before this check; only a started turn has read it.
       && !unreadReplies(card, getRunsForCard(card.id)).length
     ) {
@@ -14488,13 +14496,14 @@ export function createWorkflowBoardService(opts = {}) {
       let wake = waiting?.wake ?? {};
       let hardInterruptWake = wake.hardInterrupt === true;
       let humanReplyWake = wake.humanReply === true;
+      let returnWake = wake.actionableReturn === true;
       // Per-card wake gate (D4 + returnWake), applied PER-CARD not as a board-level early return:
       //   - an unconsumed hard-interrupt (a blocked child) wakes regardless — it cannot self-clear;
       //   - otherwise a queued wake-driving (soft) return is NEW actionable work, gated on `returnWake`
       //     (auto by default, so the return loop wakes a dormant orchestrator out of the box);
       //   - a card driven only by an escalation (stuck/recovering work) stays gated on `recovery`.
       if (!args.force && !hardInterruptWake) {
-        let gateOpen = wake.actionableReturn === true ? returnWakeAuto : recoveryAuto;
+        let gateOpen = returnWake ? returnWakeAuto : recoveryAuto;
         if (!gateOpen) continue;
       }
       let state = normalizeWorkflowEscalationState(card.metadata.escalation);
@@ -14633,12 +14642,13 @@ export function createWorkflowBoardService(opts = {}) {
       if (inPlace) {
         let outcome = [returnSummary, escalated ? state.detail : null].filter(Boolean).join('\n');
         consumedMetadata = withOrchestratorTurn(consumedMetadata, outcome, currentNow);
-        // A return-only wake the board cannot start yet (mode, pickup, capacity) is left untouched.
-        if (!escalated && !autoOrchestrationCandidate(board, { ...card, metadata: consumedMetadata }, {
-          humanReplyWake,
-          hardInterruptWake,
-        }).ok) continue;
       }
+      // A return-only wake the board cannot start yet (mode, pickup, capacity) is left untouched.
+      if (!escalated && !repliedInLane && !autoOrchestrationCandidate(board, { ...card, metadata: consumedMetadata }, {
+        humanReplyWake,
+        hardInterruptWake,
+        returnWake,
+      }).ok) continue;
       let accruedCard = normalizeWorkflowCardInput({
         ...card,
         metadata: consumedMetadata,
@@ -14680,6 +14690,7 @@ export function createWorkflowBoardService(opts = {}) {
         // context so the needs_human auto-start guard lets THIS dispatch through (and only this one).
         humanReplyWake,
         hardInterruptWake,
+        returnWake,
       };
       let outcome = null;
       try {
