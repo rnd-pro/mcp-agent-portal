@@ -17,9 +17,9 @@ export const PUBLIC_CONTENT_PATTERNS = [
     pattern: /\b[a-z][a-z0-9+.-]{1,20}:\/\/[^/\s:@"'`<>]{1,100}:[^/\s@"'`<>]{1,200}@/i,
   },
   {
-    // Unbroken random text or a UUID; words joined by dots, dashes or underscores name design tokens.
+    // Any longer value with a digit, except a name: words and short numbers joined by . _ - / or a member of `this`.
     label: 'token assignment',
-    pattern: /\b(?:[a-z0-9]{1,30}[_-]){0,3}token["']?\s*[:=]\s*["']?(?=[\w+/=-]{20})[\w+/-]{0,60}?(?:(?=[a-z]{0,60}\d)[a-z0-9]{16}|[0-9a-f]{8}-[0-9a-f]{4}-)/i,
+    pattern: /\b(?:[a-z0-9]{1,30}[_-]){0,3}token["']?\s*[:=]\s*["']?(?!this\.|(?=[\d._/-]{0,60}[a-z])[._/-]{0,8}(?:[a-z]{1,60}|\d{1,4})(?:[._/-]{1,8}(?:[a-z]{1,60}|\d{1,4})){0,60}(?![\w.~+/=-]))(?=[\w.~+/=-]{0,200}\d)[\w.~+/=-]{20,}/i,
   },
   {
     label: 'secret assignment',
