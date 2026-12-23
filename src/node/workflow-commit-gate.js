@@ -279,7 +279,7 @@ export async function reviewCardCommit({ worktreePath, repoRoot, targetBranch, m
   if (auditProblem) return { ok: false, revalidate: true, reason: `${auditProblem}; revalidate before commit` };
   let target = await checkTargetBranch({ repoRoot, targetBranch });
   if (!target.ok) return { ok: false, reason: target.reason };
-  let submodules = await reviewSubmodules(worktreePath, paths, split.named);
+  let submodules = await reviewSubmodules(worktreePath, paths, split.named, repoRoot);
   if (!submodules.ok) return { ok: false, committable: false, revalidate: true, reason: submodules.reason };
   let baseRes = await git(['rev-parse', 'HEAD'], worktreePath, { timeout: 5000 });
   let read = await readStagedManifest(worktreePath, paths);
@@ -310,6 +310,7 @@ export async function reviewCardCommit({ worktreePath, repoRoot, targetBranch, m
     leftOutside: inspected.leftOutside,
     submodules: submodules.submodules,
     pinMoves: submodules.pinMoves,
+    warnings: submodules.warnings,
     approval: {
       targetBranch,
       baseSha: baseRes.stdout.trim(),

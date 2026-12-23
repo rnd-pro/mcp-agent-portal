@@ -103,7 +103,13 @@ clean submodule whose pin moves, or for its removal. Forbidden paths are checked
 against the pin the parent commits (HEAD), whether the new pin is staged or not;
 a newly added submodule is checked in full. Every commit between that pin and the
 new one is checked too, so a key that was added and deleted again is refused. The
-commits of a newly added submodule are not. Forbidden paths and nested submodule
+commits of a newly added submodule are not. When the check finds a forbidden path,
+commits that the submodule's remote already publishes on a branch or tag are
+exempt. The host reads that remote itself, at the https or ssh URL that the
+commit of the base checkout records in `.gitmodules`; refs, URLs and Git settings
+of the card are not used. When the remote cannot be read, every commit is checked
+and the refusal says why. A pin that drops commits of the current pin is reported
+as a rewind in `warnings`. Forbidden paths and nested submodule
 changes refuse the review. A submodule without a checkout is refused. A git
 repository that the index does not record as a submodule before the review is
 refused, staged or not; a gitlink already staged before the review is reviewed

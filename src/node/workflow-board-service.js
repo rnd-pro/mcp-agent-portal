@@ -9573,6 +9573,7 @@ export function createWorkflowBoardService(opts = {}) {
       leftOutside: result.leftOutside ?? [],
       submodules: (result.submodules ?? []).map(sub => ({ path: sub.path, paths: sub.paths })),
       pinMoves: result.pinMoves ?? [],
+      warnings: result.warnings ?? [],
       checks: reviewChecks,
     };
     persistCardMetadata(card, metadata => {
