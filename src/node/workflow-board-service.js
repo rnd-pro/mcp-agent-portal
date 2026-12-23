@@ -6760,9 +6760,10 @@ export function createWorkflowBoardService(opts = {}) {
     delete metadata.escalation;
   }
 
-  // The owner answers on the task: MAIN may order each card below it that stopped at the restart limit once more.
+  // The owner answers on the task, on the board or through the tracker intake (the daemon): MAIN may order each card
+  // below it that stopped at the restart limit once more. A reply of an agent is no owner answer.
   function answeredBelowOps(card, principal, ts) {
-    if (!isMainCard(card)) return [];
+    if (principal.kind === 'agent' || !isMainCard(card)) return [];
     return allCardsBelow(card.id, { open: true })
       .filter(child => child.metadata?.orchestratorBlock?.cause === RESTART_CAP)
       .map(child => {

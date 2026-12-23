@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 
 import { TRACKER_PAUSE_REASON, pauseTree } from '../../src/node/orchestration/card-pause.js';
 import { cardReport } from '../../src/node/tracker-queue/board-progress.js';
+import { agentPrincipal, daemonPrincipal } from '../../src/node/server/principal.js';
 import { _routeToolCall } from '../../src/node/server/web-server.js';
 import {
   HUMAN,
@@ -208,16 +209,36 @@ describe('an owner who sees only the task', () => {
     assert.doesNotMatch(report.reason, /decompose|orchestrator|WORKFLOW_RESULT|transition/);
   });
 
-  it('allows one more restart of a stopped child by an answer or a revised task', async () => {
-    let answers = [
-      harness => harness.service.replyToCard({ cardId: 'task', body: 'Build variant 2.' }, HUMAN),
-      harness => harness.service.applyInputRevision({
-        cardId: 'task',
-        revision: 2,
-        changed: ['description'],
-        description: 'Build variant 2.',
-      }, HUMAN),
-    ];
+  let reply = context => harness => harness.service.replyToCard({ cardId: 'task', body: 'Build variant 2.' }, context);
+  let revise = context => harness => harness.service.applyInputRevision({
+    cardId: 'task',
+    revision: 2,
+    changed: ['description'],
+    description: 'Build variant 2.',
+  }, context);
+  const INTAKE = { principal: daemonPrincipal() };
+  const AGENT = { principal: agentPrincipal({ slug: 'backend-engineer' }) };
+
+  it('is not answered for by an agent: its reply reaches MAIN and releases no stopped child', async () => {
+    for (let answer of [
+      harness => boardCall(harness, 'worker', { action: 'reply', cardId: 'task', body: 'Go on.' }, { verifiedSlug: 'backend-engineer' }),
+      reply(AGENT),
+      revise(AGENT),
+    ]) {
+      let harness = await stoppedChild();
+      await harness.finish('task', 'WAIT_FOR: b | the part\nWORKFLOW_RESULT: completed');
+      let stopped = harness.card('b');
+      let turns = harness.turns('task').length;
+      assert.equal((await answer(harness)).ok, true);
+      assert.deepEqual(harness.card('b'), stopped);
+      await harness.tick();
+      assert.equal(harness.turns('task').length, turns + 1);
+      assertRefused(await harness.call('task', move('b')), /Do not start it or wait for it/, 'the restart limit stays');
+    }
+  });
+
+  it('allows one more restart of a stopped child by an answer or a revised task, from the board and the tracker', async () => {
+    let answers = [reply(HUMAN), revise(HUMAN), reply(INTAKE), revise(INTAKE)];
     for (let answer of answers) {
       let harness = await stoppedChild();
       await harness.finish('task', 'ESCALATION_DETAIL: Card b stopped twice. Which variant?\nWORKFLOW_RESULT: needs_human');
