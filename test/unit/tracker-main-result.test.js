@@ -169,10 +169,11 @@ function open(options = {}) {
 }
 
 // The task is claimed, split into child cards, and MAIN waits for them.
-async function started(ids = ['a', 'b'], options = {}) {
+async function started(ids = ['a', 'b'], options = {}, prepare = () => {}) {
   let harness = open(options);
   await harness.poll();
   await harness.split(ids);
+  prepare(harness);
   await harness.finish(MAIN, `WAIT_FOR: ${ids.join(', ')} | the parts\nWORKFLOW_RESULT: completed`);
   await harness.tick();
   return harness;
@@ -590,6 +591,197 @@ describe('a MAIN card that waits for its open child cards', () => {
     await harness.finish(MAIN, 'WAIT_FOR: a, b | the parts\nWORKFLOW_RESULT: completed');
     await harness.tick();
     await assertRests(harness, turns, CHILDREN);
+  });
+
+  // Passes of the board loop, an hour apart.
+  async function hours(harness, count) {
+    for (let hour = 0; hour < count; hour++) {
+      harness.clock.value += DAY / 24;
+      await harness.tick();
+    }
+    await harness.poll();
+  }
+
+  function stopChild(harness, id, cause, detail) {
+    let run = harness.runOf(id);
+    if (run.status === 'running') {
+      harness.sg.commit([
+        {
+          op: 'set',
+          path: `workflowRuns/${run.id}`,
+          value: {
+            ...run,
+            status: 'completed',
+            completedAt: harness.clock.value++,
+          },
+        },
+      ], 'test');
+    }
+    harness.patchCard(id, {
+      orchestratorTurn: undefined,
+      orchestratorBlock: {
+        cause,
+        detail,
+        at: harness.clock.value++,
+      },
+    }, {
+      columnId: 'backlog',
+      lifecycle: 'idle',
+    });
+  }
+
+  // MAIN reads the news of a stopped child in one turn and waits again.
+  async function readNews(harness, turns) {
+    await harness.tick();
+    assert.equal(harness.turns().length, turns + 1, 'one turn for the news');
+    await harness.finish(MAIN, 'WAIT_FOR: a | the part\nWORKFLOW_RESULT: completed');
+    await harness.tick();
+  }
+
+  let block = (harness, blockers) => harness.patchCard('a', {}, { blockers });
+
+  let asked = harness => harness.alerts.filter(alert => alert.reason === 'task_needs_decision');
+
+  function assertAsked(harness, pattern) {
+    let row = harness.row('T-1');
+    assert.equal(row.status, 'Waiting for user');
+    assert.match(row.notification, pattern);
+    assert.equal(asked(harness).length, 1, 'the owner is asked once');
+    assert.equal(harness.service.cardWaiting(MAIN).reason, 'human');
+  }
+
+  it('asks the owner once about a child that nothing starts again, without more turns', async () => {
+    let stops = {
+      undecided: [62, 'It ended twice without a next step.'],
+      return_cap: [96, 'It keeps returning.'],
+    };
+    for (let [cause, [duration, detail]] of Object.entries(stops)) {
+      let harness = await started(['a']);
+      recoverAlone(harness);
+      let turns = harness.turns().length;
+      stopChild(harness, 'a', cause, detail);
+      await readNews(harness, turns);
+      assert.ok(harness.service.auditBoardLiveness(harness.board.id).frozen.some(item => item.cardId === MAIN), cause);
+      await hours(harness, duration);
+      assert.equal(harness.turns().length, turns + 1, cause);
+      assertAsked(harness, new RegExp(`"Part a": ${detail}`));
+      await harness.close();
+      harnesses = harnesses.filter(item => item.dir !== harness.dir);
+
+      let restarted = open({
+        rows: [],
+        dir: harness.dir,
+      });
+      await hours(restarted, 24);
+      assert.equal(restarted.turns().length, turns + 1, `${cause}, after a restart`);
+      assert.equal(restarted.row('T-1').status, 'Waiting for user');
+      assert.equal(asked(restarted).length, 0);
+
+      restarted.service.replyToCard({
+        cardId: MAIN,
+        body: 'Try the other way.',
+      }, HUMAN);
+      await restarted.tick();
+      assert.equal(restarted.turns().length, turns + 2, `${cause}, the answer wakes MAIN`);
+    }
+  });
+
+  it('asks the owner about a new child that is blocked by more than a pause', async () => {
+    let harness = await started(['a'], {}, item => block(item, ['No access to the design files.']));
+    recoverAlone(harness);
+    let turns = harness.turns().length;
+    await hours(harness, 62);
+    assert.equal(harness.turns('a').length, 0);
+    assert.equal(harness.turns().length, turns);
+    assertAsked(harness, /"Part a": No access to the design files\./);
+  });
+
+  it('names the stopped card below a split child', async () => {
+    let harness = await started(['a']);
+    recoverAlone(harness);
+    let turns = harness.turns().length;
+    await harness.split(['c'], 'a');
+    await harness.tick();
+    stopChild(harness, 'c', 'undecided', 'It ended twice without a next step.');
+    await readNews(harness, turns);
+    await hours(harness, 3);
+    assert.equal(harness.turns().length, turns + 1);
+    assertAsked(harness, /"Part c": It ended twice/);
+  });
+
+  it('withdraws the question when the child goes on, and wakes once when it closes', async () => {
+    let harness = await started(['a'], {}, item => block(item, ['No access to the design files.']));
+    recoverAlone(harness);
+    let turns = harness.turns().length;
+    let { columnId } = harness.card();
+    await hours(harness, 3);
+    assertAsked(harness, /No access/);
+    block(harness, []);
+    await hours(harness, 2);
+    assert.equal(harness.card().columnId, columnId);
+    assert.equal(harness.service.cardWaiting(MAIN).cause, 'child_cards');
+    assert.equal(harness.row('T-1').status, 'In progress');
+    assert.equal(harness.turns().length, turns);
+    harness.closeChild('a');
+    await hours(harness, 1);
+    assert.equal(harness.turns().length, turns + 1);
+  });
+
+  it('waits while another child or a card below a stopped child still works', async () => {
+    let mixes = {
+      'a working child': [['a', 'b'], 'b', () => {}],
+      'a working grandchild': [['a'], 'c', harness => harness.split(['c'], 'a')],
+    };
+    for (let [name, [ids, working, mix]] of Object.entries(mixes)) {
+      let harness = await started(ids);
+      recoverAlone(harness);
+      let turns = harness.turns().length;
+      await mix(harness);
+      stopChild(harness, 'a', 'undecided', 'It ended twice without a next step.');
+      await readNews(harness, turns);
+      assert.equal(harness.runOf(working).status, 'running', name);
+      await assertRests(harness, turns + 1, CHILDREN);
+    }
+  });
+
+  it('asks about a child that waits for a stopped one, also in a circle', async () => {
+    let harness = await started(['a', 'b'], {}, item => {
+      for (let [id, upstream] of [['a', 'b'], ['b', 'a']]) {
+        item.patchCard(id, {
+          dependencyBlock: {
+            blockedAt: item.clock.value,
+          },
+        }, {
+          lifecycle: 'blocked',
+          dependsOn: [
+            {
+              cardId: upstream,
+            },
+          ],
+        });
+      }
+    });
+    recoverAlone(harness);
+    assert.notEqual(harness.service.cardWaiting(MAIN)?.cause, 'child_cards');
+    let turns = harness.turns().length;
+    await hours(harness, 3);
+    assert.equal(harness.turns().length, turns);
+    assertAsked(harness, /"Part a": It waits for "Part b"/);
+  });
+
+  it('keeps the board working when a child is on a board that no longer exists', async () => {
+    let harness = await started(['a'], {}, item => item.patchCard('a', {}, { boardId: 'gone' }));
+    recoverAlone(harness);
+    harness.readyCard('other', { columnId: 'backlog' });
+    let turns = harness.turns().length;
+    assert.equal(harness.service.cardWaiting(MAIN), null);
+    assert.equal(harness.service.cardWaiting('a'), null);
+    assert.ok(harness.service.auditBoardLiveness(harness.board.id).frozen.some(item => item.cardId === MAIN));
+    assert.ok(harness.service.getBoardProjection({ boardId: harness.board.id }).cards.some(card => card.id === 'other'));
+    await hours(harness, 3);
+    assert.equal(harness.turns().length, turns);
+    assert.ok(harness.turns('other').length, 'other cards go on');
+    assertAsked(harness, /"Part a": Its board no longer exists\./);
   });
 
   it('wakes once for a closed child after a long wait and a restart', async () => {

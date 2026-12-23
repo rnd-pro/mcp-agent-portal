@@ -1095,7 +1095,7 @@ function nextForAction(action, args = {}, result = {}) {
     };
   }
   // The refusal itself names the next step, and an ordered card that waits needs none.
-  if (result.reason === 'card_ordering_refused') return null;
+  if (['card_ordering_refused', 'stage_request_recorded'].includes(result.reason)) return null;
   if (action === 'transition') {
     if (result.card?.lifecycle === 'blocked') {
       return {

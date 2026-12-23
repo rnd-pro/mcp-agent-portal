@@ -19,7 +19,7 @@ function dependencyReason(service, card) {
   let upstream = (card.dependsOn ?? [])
     .map(dep => service.orchestration.stateGraph.get(`workflowCards/${dep.cardId}`))
     .filter(Boolean);
-  let open = upstream.filter(item => service.ensureBoard(item.boardId).columns
+  let open = upstream.filter(item => boardOf(service, item)?.columns
     .find(column => column.id === item.columnId)?.automation?.action !== 'close');
   let names = (open.length ? open : upstream).map(item => {
     let limit = limitReason(service.cardWaiting(item.id));
@@ -134,6 +134,15 @@ function stageOf(report, column, child) {
   return child ? `${columnTitle(child.column)}: ${child.title}` : columnTitle(column);
 }
 
+// A card can outlive its board: it then counts as open, and the row still reports the others.
+function boardOf(service, card) {
+  try {
+    return service.ensureBoard(card.boardId);
+  } catch {
+    return null;
+  }
+}
+
 function descendantStatus(service, card, board) {
   let descendants = service.descendantCardsOf(card.id);
   let boards = new Map([[board.id, board]]);
@@ -146,8 +155,8 @@ function descendantStatus(service, card, board) {
     if (reply) replies[child.id] = reply;
   }
   for (let child of descendants) {
-    if (!boards.has(child.boardId)) boards.set(child.boardId, service.ensureBoard(child.boardId));
-    let lane = boards.get(child.boardId).columns.find(item => item.id === child.columnId);
+    if (!boards.has(child.boardId)) boards.set(child.boardId, boardOf(service, child));
+    let lane = boards.get(child.boardId)?.columns.find(item => item.id === child.columnId);
     if (lane?.automation?.action !== 'close') open.push({ card: child, column: lane });
     else if (lane.automation.closeKind === 'rejected') rejectedChild ??= child;
   }
