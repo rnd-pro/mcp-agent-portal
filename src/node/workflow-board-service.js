@@ -161,7 +161,7 @@ import {
 import { auditVerdict, lastWorkflowResult, nextStageRequest } from './workflow-run-markers.js';
 import { boundedAnswer, decidingTurn } from './run-answer-turns.js';
 import { projectReviewFacts } from './workflow-review-facts.js';
-import { quotaExhaustion, runErrorText, threadBusy } from './workflow-run-error.js';
+import { isProviderLimit, quotaExhaustion, runErrorText, threadBusy } from './workflow-run-error.js';
 import { activeGroup, checkedModelChoice, executionOptions } from './resource-policy/execution-groups.js';
 import { groupTolerances } from './resource-policy/group-tolerances.js';
 import { createOwnerControls } from './owner-controls/owner-controls.js';
@@ -6329,11 +6329,13 @@ export function createWorkflowBoardService(opts = {}) {
     // thread another process holds) is not a failed attempt of the card: it gives the attempt back, so the cap counts
     // only turns that ran. Such a retry waits (the provider's reset time for a spent allowance, else a backoff that
     // doubles with every earlier failure) and is bounded by INFRASTRUCTURE_FAILURE_LIMIT earlier failures, after which
-    // the attempts count again.
+    // the attempts count again. A provider limit never counts: its attempts go back whole, and the wait stays bounded.
     let quota = quotaExhaustion(errorText, currentNow);
     let tolerances = groupTolerances(isOrchestratorRun(run) ? 'orchestrate' : cardColumnAction(board, card));
     let earlierFailures = existing?.history?.length ?? 0;
-    let environmentFailure = Boolean(errorText) && earlierFailures < (tolerances.environmentFailureLimit ?? INFRASTRUCTURE_FAILURE_LIMIT);
+    let limited = isProviderLimit(errorText);
+    let ownFailures = existing?.history?.filter(item => !isProviderLimit(item.detail)).length ?? 0;
+    let environmentFailure = limited || Boolean(errorText) && ownFailures < (tolerances.environmentFailureLimit ?? INFRASTRUCTURE_FAILURE_LIMIT);
     let waitUntil = quota?.retryAt
       ?? (environmentFailure ? threadBusy(errorText, currentNow)?.retryAt : null)
       ?? (environmentFailure
@@ -6346,7 +6348,9 @@ export function createWorkflowBoardService(opts = {}) {
     let nextState = normalizeWorkflowEscalationState({
       lastEscalation: escalation,
       // re-engagement owns accrual; never bump here (an environment failure gives back the attempt just spent)
-      attemptCount: Math.max(0, (existing?.attemptCount ?? 0) - (environmentFailure ? 1 : 0)),
+      attemptCount: limited
+        ? Math.min(existing?.attemptCount ?? 0, ownFailures)
+        : Math.max(0, (existing?.attemptCount ?? 0) - (environmentFailure ? 1 : 0)),
       firstAt: existing?.firstAt ?? currentNow,
       lastAt: currentNow,
       nextAttemptAt: waitUntil ?? existing?.nextAttemptAt ?? currentNow, // first episode is re-engageable now

@@ -1,5 +1,6 @@
 const MAX_DETAIL_LENGTH = 400;
 const QUOTA_PATTERN = /usage limit|rate limit|quota (?:exceeded|exhausted|reached)|out of credits/i;
+const PROVIDER_LIMIT_PATTERN = /hit your (?:[\w-]+ ){0,3}limit|quota window|cooldown active until|rate_limit_error|overloaded_error|\b(?:error|status|http)[:\s]+(?:429|529)\b/i;
 const RETRY_CLOCK_PATTERN = /try again at (\d{1,2}):(\d{2})\s*(AM|PM)/i;
 const RESET_DURATION_PATTERN = /resets?\s+in\s+(?:(\d+)\s*h)?\s*(?:(\d+)\s*m)?\s*(?:(\d+)\s*s)?/i;
 const ISO_UNTIL_PATTERN = /\buntil\s+(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)\b/i;
@@ -61,6 +62,17 @@ export function quotaExhaustion(text, now) {
   retry.setHours(hours, Number(clock[2]), 0, 0);
   if (retry.getTime() <= now) retry.setDate(retry.getDate() + 1);
   return { retryAt: retry.getTime() + QUOTA_RETRY_MARGIN_MS };
+}
+
+/**
+ * Whether a run ended on a limit of its provider (a spent allowance, a 429 or an overload). Such an end says
+ * nothing about the work, so it spends no attempt of the card.
+ * @param {string|null|undefined} text
+ * @returns {boolean}
+ */
+export function isProviderLimit(text) {
+  let source = String(text ?? '');
+  return QUOTA_PATTERN.test(source) || PROVIDER_LIMIT_PATTERN.test(source);
 }
 
 /**

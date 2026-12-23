@@ -3065,6 +3065,38 @@ priority: high
     assert.ok(stored.nextAttemptAt > now, 'the retry waits');
   });
 
+  it('counts no provider limit towards the re-engagement cap, and still counts the failures of the work', () => {
+    let limit = "You've hit your session limit";
+    let settle = (id, detail, attemptCount, taskError) => {
+      let { card } = service.createOrUpdateCard({
+        title: id,
+        columnId: 'in-progress',
+        projectId: 'agent-portal',
+        domain: 'backend',
+        owner: 'backend-engineer',
+        acceptanceCriteria: ['Edit src/iso'],
+        actor: 'test',
+      });
+      seedTerminalRun({ card, runId: `run-${id}`, taskId: `task-${id}`, text: null, taskError });
+      let stored = sg.get(`workflowCards/${card.id}`);
+      let escalation = {
+        schema: 'workflow-escalation-state/v1',
+        lastEscalation: { kind: 'needs_decision', detail },
+        attemptCount, firstAt: now - 1000, lastAt: now - 1000, nextAttemptAt: 0, humanEscalated: false,
+        lastRunId: 'run-earlier',
+        history: Array.from({ length: 12 }, (_, index) => ({ kind: 'needs_decision', detail, runId: `run-${index}`, at: now - 1000 })),
+      };
+      sg.commit([{ op: 'set', path: `workflowCards/${card.id}`, value: { ...stored, metadata: { ...stored.metadata, escalation } } }], 'test');
+      service.reconcileWorkflowRuntimeTasks({ boardId: DEFAULT_WORKFLOW_BOARD_ID });
+      return service.getCard(card.id).metadata.escalation;
+    };
+    let limited = settle('limited', limit, 5, limit);
+    assert.equal(limited.attemptCount, 0);
+    assert.equal(Math.round((limited.nextAttemptAt - now) / 60_000), 60, 'the wait is bounded');
+    assert.equal(settle('failing', 'Sandbox rejected the command', 5, limit).attemptCount, 5, 'a limit does not erase earlier failures');
+    assert.equal(settle('failed', 'Sandbox rejected the command', 5, 'Sandbox rejected the command').attemptCount, 5, 'a failure of the work spends its attempt');
+  });
+
   it('stores a typed escalation from a terminal blocked run and emits an escalation event', () => {
     let { card } = service.createOrUpdateCard({
       title: 'Worker blocked on permission',
