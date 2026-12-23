@@ -98,6 +98,10 @@ describe('start conditions of tracker rows', () => {
     assert.match(prompt, /Related tasks: T-1, #3/);
     assert.doesNotMatch(prompt, /stage: Claimed/);
     assert.match(standing, /State the decision: start, wait or ask/);
+    assert.match(standing, /^Wait: .*neither done nor paused, wait for it first, also when that task waits for the owner or this one still needs acceptance or activation\./m);
+    assert.match(standing, /^Wait: .*Do not ask the owner to confirm a documented dependency\./m);
+    assert.match(standing, /^Ask: .*not on the board, is paused .*all prerequisites are done and the owner must still accept or activate/m);
+    assert.match(standing, /A finished prerequisite is not owner acceptance or activation\./);
     assert.match(harness.card(4).body, /Related tasks: T-3 \(cards on this board: tracker-t-3\)/);
     assert.equal(ownerStageOn(harness, 5), ACTIVATION);
     assert.equal(ownerStageOn(harness, 3), null);
@@ -262,6 +266,40 @@ describe('start conditions of tracker rows', () => {
     assert.equal(harness.runOf('tracker-t-4').status, 'running');
     assert.equal(harness.row('T-5').status, 'Waiting for user');
     assert.equal(harness.card(4).metadata.orchestratorBlock, undefined);
+  });
+
+  it('waits for a prerequisite that asks the owner, and asks for the activation only after it is done', async () => {
+    let harness = open({
+      rows: [
+        ROWS[2],
+        {
+          ...ROWS[3],
+          stage: ACTIVATION,
+        },
+      ],
+    });
+    await harness.poll();
+    await harness.finish('tracker-t-3', 'ESCALATION_DETAIL: Which scope?\nWORKFLOW_RESULT: needs_human');
+    if (harness.runOf('tracker-t-4')?.status !== 'running') await harness.tick();
+    await harness.finish('tracker-t-4', 'WAIT_FOR: tracker-t-3 | the audit comes first\nWORKFLOW_RESULT: completed');
+    let calls = harness.pool.calls.length;
+    await harness.tick();
+    await harness.poll();
+    assert.equal(harness.pool.calls.length, calls);
+    assert.equal(harness.card(4).lifecycle, 'blocked');
+    assert.equal(harness.row('T-3').status, 'Waiting for user');
+    assert.equal(harness.row('T-4').status, 'In progress');
+    assert.equal(harness.row('T-4').stage, 'Waiting: dependency on #3');
+
+    harness.moveCard('tracker-t-3', 'done');
+    await harness.tick();
+    assert.equal(harness.pool.calls.length, calls + 1);
+    assert.equal(harness.runOf('tracker-t-4').status, 'running');
+    await harness.finish('tracker-t-4', 'ESCALATION_DETAIL: Activate the draft?\nWORKFLOW_RESULT: needs_human');
+    await harness.tick();
+    await harness.poll();
+    assert.equal(harness.row('T-4').status, 'Waiting for user');
+    assert.match(harness.row('T-4').notification, /Activate the draft/);
   });
 
   it('links the open task MAIN waits for, and not its own child or a finished task', async () => {

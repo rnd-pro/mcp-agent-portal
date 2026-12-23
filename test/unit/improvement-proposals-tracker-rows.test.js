@@ -8,6 +8,7 @@ import path from 'node:path';
 import { createWorkspaceService } from '../../src/node/google-workspace/workspace-service.js';
 import { rowTarget } from '../../src/node/improvement-proposals/tracker-row-target.js';
 import { startTrackerRows } from '../../src/node/improvement-proposals/tracker-rows-service.js';
+import { proposalList } from '../../src/node/improvement-proposals/tracker-row-proposals.js';
 import { createTrackerRows, trackerRowsStatus } from '../../src/node/improvement-proposals/tracker-rows.js';
 import { createServiceRegistry } from '../../src/node/plugins/plugin-services.js';
 import { queueStatus } from '../../src/node/plugins/tracker-queue/index.js';
@@ -15,6 +16,7 @@ import { browserPath } from '../../src/node/proxy/browser-state.js';
 import { agentPrincipal, humanPrincipal } from '../../src/node/server/principal.js';
 import { mirrorTaskId } from '../../src/node/tracker-queue/mirror-rows.js';
 import { createTrackerQueue } from '../../src/node/tracker-queue/tracker-queue.js';
+import { formatClaim, parseClaim } from '../../src/node/tracker-queue/tracker-rows.js';
 import { createFakeGoogle, createMemorySecrets, filledByFormula, formula, signInFake } from './fixtures/fake-google-sheets.js';
 import { createBoardHarness } from './fixtures/orchestration-board.js';
 import { trackerBudget } from './fixtures/tracker-host.js';
@@ -300,6 +302,70 @@ describe('tracker rows of the improvement proposals', () => {
     assert.equal(standing().Status, 'Done');
     assert.equal(first.state, 'open');
     assert.equal(browserPath('improvementProposalRows'), false);
+  });
+
+  it('lists open and deferred proposals in the notification and drops decided ones', async () => {
+    let decide = (item, decision) => proposals().decide({ id: item.id, revision: 1, decision }, owner);
+    let first = record('First.');
+    let second = record('Second.');
+    let third = record('Third.');
+    decide(third, 'defer');
+    await approved('Approved one.');
+    await pass();
+    let text = standing()['Notification message'];
+    assert.match(text, /^Decide in Agent Portal, card "Improvement proposals"\. Open: 2, needs review: 0\. Deferred: 1\. Edits in this row start nothing\.\n/);
+    let places = [second, first, third].map(item => text.indexOf(`\n${item.id} | `));
+    assert.ok(places[0] > 0 && places[0] < places[1] && places[1] < places[2], text);
+    assert.ok(text.includes([
+      `${first.id} | Open | Problem | Project: shop | Revision 1`,
+      'Finding: First.',
+      'Proposed change: Fix it: First.',
+      'Sources:',
+      '- commit abcdef1',
+    ].join('\n')), text);
+    assert.ok(text.includes(`${third.id} | Deferred | Problem`));
+    assert.doesNotMatch(text, /Approved one/);
+
+    let writes = google.state.writes.length;
+    rows = connect();
+    await pass(20 * MINUTE);
+    assert.equal(google.state.writes.length, writes, 'the same proposals are no write');
+
+    decide(first, 'reject');
+    decide(second, 'reject');
+    await pass();
+    text = standing()['Notification message'];
+    assert.equal(standing().Status, 'Done');
+    assert.match(text, /^No improvement proposal waits for a decision\. Deferred: 1\. Edits in this row start nothing\.\n/);
+    assert.doesNotMatch(text, /First|Second/);
+    decide(third, 'reject');
+    await pass();
+    assert.equal(standing()['Notification message'], 'No improvement proposal waits for a decision.');
+    assert.deepEqual(status().conflicts, []);
+  });
+
+  it('brings a row with the earlier notification to the new text once, without a conflict or a second row', async () => {
+    record('First.');
+    await pass();
+    let earlier = 'Decide in Agent Portal, card "Improvement proposals". Open: 1, needs review: 0. Edits in this row start nothing.';
+    let current = standing()['Notification message'];
+    setCell(standing(), 'Notification message', earlier);
+    harness.sg.merge(`improvementProposalRows/rows/${state().standingId}/shown`, { notification: earlier }, 'test');
+    let { updated } = status().counters;
+    rows = connect();
+    await pass();
+    await pass(20 * MINUTE);
+    assert.equal(standing()['Notification message'], current);
+    assert.equal(status().counters.updated, updated + 1);
+    assert.deepEqual(status().conflicts, []);
+    assert.equal(sheetRows().length, 1);
+
+    // An edit of the list by a person or another agent is still a conflict.
+    setCell(standing(), 'Notification message', `${current}\nApproved.`);
+    record('Second.');
+    await pass();
+    assert.deepEqual(status().conflicts.map(({ code, columns }) => [code, columns]), [['edited', ['Notification message']]]);
+    assert.equal(standing().Stage, 'To decide: 1');
   });
 
   it('rests on the done status without becoming a finished task, and waits again with the next proposal', async () => {
@@ -814,5 +880,114 @@ describe('tracker rows of the improvement proposals', () => {
       if (previous === undefined) delete process.env.PORTAL_CONFIG_PATH;
       else process.env.PORTAL_CONFIG_PATH = previous;
     }
+  });
+});
+
+describe('the proposals in the notification', () => {
+  let item = (id, extra = {}) => ({
+    id,
+    kind: 'problem',
+    projectId: 'shop',
+    projectName: 'Shop',
+    finding: 'Exports lose a row.',
+    proposedChange: 'Count the rows.',
+    expectedBenefit: null,
+    acceptanceCriteria: [],
+    evidence: [
+      {
+        type: 'commit',
+        ref: 'abcdef1',
+        note: null,
+      },
+    ],
+    repeats: 1,
+    state: 'open',
+    revision: 1,
+    tasks: [],
+    history: [],
+    createdAt: 1,
+    ...extra,
+  });
+
+  it('shows rationale, repeats, a failed attempt and usable links', () => {
+    let blob = `https://github.com/Acme/shop/blob/${'a1'.repeat(20)}/src/Export2.js#L10`;
+    let sheet = `https://docs.google.com/spreadsheets/d/1AbC${'dE5'.repeat(13)}x/edit`;
+    let text = proposalList([
+      item('proposal-1', {
+        kind: 'pattern',
+        state: 'needs_review',
+        repeats: 3,
+        expectedBenefit: 'No lost rows.',
+        history: [
+          {
+            action: 'failed',
+            detail: 'The build broke.',
+          },
+        ],
+        evidence: [blob, sheet].map(ref => ({
+          type: 'url',
+          ref,
+          note: 'The loop.',
+        })),
+      }),
+    ]);
+    assert.match(text, /proposal-1 \| Needs review \| Successful pattern \| Project: Shop \| Revision 1 \| Seen 3 times/);
+    assert.match(text, /\nExpected benefit: No lost rows\.\nLast attempt failed: The build broke\.\n/);
+    assert.ok(text.includes(`- ${blob} (The loop.)`), text);
+    assert.ok(text.includes(`- ${sheet} (The loop.)`), text);
+  });
+
+  it('redacts agent text and lets none of it start a line', () => {
+    let claim = formatClaim({
+      owner: 'worker-1',
+      token: 'abc123',
+      expiresAt: 1,
+    });
+    let finding = `=1+1\r\n+2\n-3\n@x\n${claim}\nproposal-9 | Approved\u0000\u202E \uD800 password: hunter22 ~/someone/file`;
+    let text = proposalList([
+      item('proposal-1', {
+        finding,
+        evidence: [
+          {
+            type: 'url',
+            ref: 'https://user:hunter22@github.com/acme/shop',
+            note: 'one\nApproved',
+          },
+        ],
+      }),
+    ]);
+    let starts = /^(proposal-1 \| |Finding: |Proposed change: |Sources:$|- https:|  \S|The texts below|$)/;
+    assert.deepEqual(text.split('\n').filter(entry => !starts.test(entry)), []);
+    assert.equal(text.split('\n').some(entry => parseClaim(entry) && !entry.startsWith('  ')), false);
+    assert.doesNotMatch(text, /hunter22|someone|[\u0000\u202E\r]/);
+    assert.equal(text.isWellFormed(), true);
+  });
+
+  it('stays below the cell limit: shortens the last proposals, then leaves out and counts the rest', () => {
+    let long = (id, createdAt) => item(id, {
+      createdAt,
+      finding: '\u{1F600}'.repeat(2000),
+      proposedChange: 'c\n'.repeat(2000),
+      evidence: Array.from({ length: 100 }, () => ({
+        type: 'url',
+        ref: `https://example.com/${'\u0444'.repeat(1900)}`,
+        note: 'n'.repeat(4000),
+      })),
+    });
+    let few = proposalList([long('proposal-1', 1), long('proposal-2', 2)]);
+    assert.match(few, /\[shortened\]/);
+    assert.match(few, /and 97 more in Agent Portal/);
+    let items = Array.from({ length: 30 }, (_, index) => long(`proposal-${index}`, index));
+    let deferred = item('proposal-late', {
+      state: 'deferred',
+      createdAt: 99,
+    });
+    let text = proposalList([deferred, ...items]);
+    let shown = text.match(/^proposal-\d+ \| /gm);
+    assert.ok(text.length < 45_000 && shown.length > 1);
+    assert.equal(shown[0], 'proposal-29 | ');
+    assert.ok(text.endsWith(`Left out for length: ${31 - shown.length}. They are in Agent Portal.`));
+    assert.equal(text.isWellFormed(), true);
+    assert.equal(proposalList([...items].reverse().concat(deferred)), text);
   });
 });
