@@ -122,6 +122,21 @@ The commit step stages on the real index and restores the saved index when no
 commit lands. A new submodule added with `git submodule add`, and a staged
 removal made with `git rm`, are reviewed and committed like other changes.
 
+A commit holds the bytes on disk that the audit read. After every staging the
+board compares each committed file with the file on disk, in the parent and in
+submodules. Only two differences are allowed: CRLF stored as LF in a file
+without NUL bytes, and the Git LFS pointer of the file. Any other file is refused by name, and the owner of the
+project decides how it is committed. This covers a filter, an encoding or a
+keyword rule. The comparison does not stop the filter command itself: Git can
+still run it in the process of the Portal. A `core.worktree` that names another
+folder is refused.
+
+The finished commit must hold the staged tree. When a hook changed it, the
+branch goes back to the reviewed base and the files on disk are not touched. The
+reviewed content and the commit of the hook stay on branches named
+`<card branch>-refused-<commit>`. When a hook changed the checked-out branch,
+nothing is moved; the reviewed content is kept the same way.
+
 The commit writes the submodule commit first, in its own repository, and keeps
 it on a branch with the card's branch name; a branch that already holds other
 history refuses the commit before any commit is made. The parent commit records
@@ -192,7 +207,14 @@ paths changed, commits, pushes without force and opens the link. Implemented in
 
 The permission is an entry directly under the heading `## Agent Permissions` of
 `workspace/<project>/context.md` in Team Memory, for the card's project. Agents
-receive that document with the run. An entry the host accepts has this form:
+receive that document with the run. The folder is the Team Memory workspace set in the
+menu of the project tab. That key decides alone: if its context does not exist, the
+request fails with `project_context_not_found`. Without a key the host looks for the
+registered project name, then the folder name. A workspace that matches several
+documents is not used. The key is set on the Portal page of this machine; a plain
+local request without the headers of a browser page is refused, but a local process
+that forges them is not. The page warns when the key has no context or another
+project uses it. An entry the host accepts has this form:
 
 ```text
 Agent Permissions · Owner <date> · Design previews. Mode: allowed within stated scope. Publish design previews to example/site without approval per preview. Conditions: ... Exclusions: ...

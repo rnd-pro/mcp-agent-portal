@@ -195,6 +195,16 @@ describe('audit PASS hands a code card to the orchestrator commit decision', () 
     return service.reconcileWorkflowRuntimeTasks({ boardId: DEFAULT_WORKFLOW_BOARD_ID }, new Map(), { drive: true });
   }
 
+  function runsOf(id) {
+    return Object.values(sg.get('workflowRuns') ?? {}).filter(run => run.cardId === id);
+  }
+
+  async function turnsOfDrive(id) {
+    let before = runsOf(id).length;
+    await drive();
+    return runsOf(id).length - before;
+  }
+
   function checksOf(id) {
     return sg.get(`workflowChecks/${id}`)?.checks ?? {};
   }
@@ -949,6 +959,177 @@ describe('audit PASS hands a code card to the orchestrator commit decision', () 
 
     assert.equal(service.getCard('woken').columnId, 'done');
     assert.equal(service.getCard('woken').metadata.commitDecision.reason, 'docs only');
+  });
+
+  // A person's answer put the held card back into the orchestrate column, where the orchestrator decided it.
+  async function decideInOrchestrateColumn(id) {
+    let wtPath = await plantAuditedCard(id);
+    await drive();
+    let card = service.getCard(id);
+    sg.commit([{
+      op: 'set',
+      path: `workflowCards/${id}`,
+      value: {
+        ...card,
+        columnId: 'ready',
+        metadata: {
+          ...card.metadata,
+          returns: [],
+        },
+      },
+    }], 'test:returned');
+    let decision = await service.commitCardForCard({
+      cardId: id,
+      decision: 'no_commit',
+      reason: 'docs only',
+    }, {});
+    assert.equal(decision.ok, true, decision.reason);
+    return wtPath;
+  }
+
+  it('closes a decided card in the orchestrate column without another orchestrator turn', async () => {
+    createService();
+    await decideInOrchestrateColumn('decided');
+
+    assert.equal(await turnsOfDrive('decided'), 0, 'a valid decision needs no further turn');
+    assert.equal(service.getCard('decided').columnId, 'done');
+    assert.equal(checksOf('decided').audit.status, 'passed', 'the audit evidence is kept');
+  });
+
+  it('closes a decided card whose lost turn was left to resume', async () => {
+    createService();
+    await decideInOrchestrateColumn('interrupted');
+    sg.commit([{ op: 'merge', path: 'workflowCards/interrupted', value: { recoveryFlags: ['needs_resume'] } }], 'test:lost');
+
+    assert.equal(await turnsOfDrive('interrupted'), 0, 'the decision was the end of the turn');
+    let card = service.getCard('interrupted');
+    assert.equal(card.columnId, 'done');
+    assert.deepEqual(card.recoveryFlags, []);
+  });
+
+  it('does not leave a decided card alone that the release tail cannot take', async () => {
+    createService();
+    await decideInOrchestrateColumn('recovering');
+    sg.commit([{ op: 'merge', path: 'workflowCards/recovering', value: { recoveryFlags: ['recovering'] } }], 'test:lost');
+
+    assert.equal(await turnsOfDrive('recovering'), 1);
+  });
+
+  it('asks for a new audit when the base changes a file of the audited card, not for other work', async () => {
+    createService();
+    let wtPath = await plantAuditedCard('based');
+    let baseCheckout = path.join(tmpDir, 'base-checkout');
+    gitIn(wtPath, ['worktree', 'add', '-q', baseCheckout, 'main']);
+    let commitOnBase = file => {
+      fs.writeFileSync(path.join(baseCheckout, file), 'from the base\n');
+      gitIn(baseCheckout, ['add', file]);
+      gitIn(baseCheckout, ['commit', '-q', '-m', 'test: base work']);
+    };
+    let card = service.getCard('based');
+    let worktree = {
+      ...card.metadata.worktree,
+      repoRoot: baseCheckout,
+    };
+    fs.writeFileSync(path.join(wtPath, 'change.js'), 'audited\n');
+    sg.commit([{ op: 'set', path: 'workflowCards/based', value: { ...card, metadata: { ...card.metadata, worktree } } }], 'test:repo');
+    plantBoardPass('based', await contentRevisionOf('based'));
+    await drive();
+    commitOnBase('other.js');
+    let decide = () => service.commitCardForCard({
+      cardId: 'based',
+      decision: 'no_commit',
+      reason: 'kept as a file',
+    }, {});
+    commitOnBase('change.js');
+    let refused = await decide();
+    assert.equal(refused.error, 'audit_required');
+    gitIn(baseCheckout, ['reset', '-q', '--hard', 'HEAD~1']);
+    let decided = await decide();
+    assert.equal(decided.ok, true, decided.reason);
+    commitOnBase('change.js');
+    await drive();
+    assert.notEqual(service.getCard('based').columnId, 'done');
+  });
+
+  it('keeps the audit when the base takes the untracked file of the card, or a submodule pin the card has too', async () => {
+    createService();
+    let wtPath = await plantAuditedCard('taken');
+    let pinned = path.join(tmpDir, 'pinned');
+    initRepo(pinned);
+    let pins = [headOf(pinned)];
+    for (let name of ['second', 'third']) {
+      gitIn(pinned, ['commit', '-q', '--allow-empty', '-m', name]);
+      pins.push(headOf(pinned));
+    }
+    let base = path.join(tmpDir, 'base-checkout');
+    gitIn(wtPath, ['worktree', 'add', '-q', base, 'main']);
+    let pinOnBase = sha => {
+      gitIn(base, ['update-index', '--add', '--cacheinfo', `160000,${sha},vendor`]);
+      gitIn(base, ['commit', '-q', '-m', 'test: pin']);
+      return headOf(base);
+    };
+    let baseSha = pinOnBase(pins[0]);
+    gitIn(wtPath, ['reset', '-q', '--hard', baseSha]);
+    fs.rmSync(path.join(wtPath, 'vendor'), { recursive: true, force: true });
+    execFileSync('git', ['clone', '-q', pinned, path.join(wtPath, 'vendor')]);
+    let useOnCard = sha => gitIn(path.join(wtPath, 'vendor'), ['checkout', '-q', sha]);
+    useOnCard(pins[1]);
+    fs.writeFileSync(path.join(wtPath, 'added.js'), 'audited\n');
+    let revision = () => workingContentRevision(wtPath, baseSha, headOf(base));
+    let audited = await revision();
+
+    fs.writeFileSync(path.join(base, 'added.js'), 'audited\n');
+    gitIn(base, ['add', 'added.js']);
+    gitIn(base, ['commit', '-q', '-m', 'test: the same file']);
+    assert.equal(await revision(), audited, 'identical bytes are no drift');
+    fs.writeFileSync(path.join(base, 'added.js'), 'other\n');
+    gitIn(base, ['commit', '-q', '-am', 'test: other bytes']);
+    assert.notEqual(await revision(), audited);
+    gitIn(base, ['reset', '-q', '--hard', 'HEAD~1']);
+
+    pinOnBase(pins[1]);
+    assert.equal(await revision(), audited, 'the base took the pin of the card');
+    pinOnBase(pins[2]);
+    assert.notEqual(await revision(), audited, 'the base moved the pin elsewhere');
+    useOnCard(pins[0]);
+    let unpinned = await revision();
+    gitIn(base, ['reset', '-q', '--hard', 'HEAD~1']);
+    assert.equal(await revision(), unpinned, 'a pin the card does not change is other work');
+  });
+
+  it('compares the kind of an untracked file with the base, not only its bytes', async () => {
+    createService();
+    let wtPath = await plantAuditedCard('kinds');
+    let baseSha = headOf(wtPath);
+    let base = path.join(tmpDir, 'base-checkout');
+    gitIn(wtPath, ['worktree', 'add', '-q', base, 'main']);
+    let entries = {
+      script: dir => fs.writeFileSync(path.join(dir, 'entry'), 'target', { mode: 0o755 }),
+      file: dir => fs.writeFileSync(path.join(dir, 'entry'), 'target', { mode: 0o644 }),
+      link: dir => fs.symlinkSync('target', path.join(dir, 'entry')),
+    };
+    for (let [own, writeOwn] of Object.entries(entries)) {
+      writeOwn(wtPath);
+      let audited = await workingContentRevision(wtPath, baseSha, baseSha);
+      for (let [other, writeOther] of Object.entries(entries)) {
+        writeOther(base);
+        gitIn(base, ['add', 'entry']);
+        gitIn(base, ['commit', '-q', '-m', 'test: entry']);
+        let revision = await workingContentRevision(wtPath, baseSha, headOf(base));
+        assert.equal(revision === audited, own === other, `${own} on the card, ${other} on the base`);
+        gitIn(base, ['reset', '-q', '--hard', baseSha]);
+      }
+      fs.rmSync(path.join(wtPath, 'entry'));
+    }
+  });
+
+  it('gives a decided card back to the orchestrator once its artifact changed', async () => {
+    createService();
+    let wtPath = await decideInOrchestrateColumn('drifted');
+    fs.writeFileSync(path.join(wtPath, 'late.txt'), 'changed after the decision\n');
+
+    assert.equal(await turnsOfDrive('drifted'), 1);
+    assert.notEqual(service.getCard('drifted').columnId, 'done');
   });
 
   it('a tracker revision after the orchestrator decided reopens the card without the stale decision closing it', async () => {

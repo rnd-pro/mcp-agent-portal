@@ -114,4 +114,42 @@ describe('the answers a board projection reads from stored chats', () => {
     visit(card);
     assert.deepEqual(sg.getChat(chatId), before);
   });
+
+  it('reads each chat once, whatever the size of the chat cache', () => {
+    sg._chatCacheLimit = 0;
+    let other = sg.createChat({ name: 'Other runs' }).id;
+    sg.appendChatMessage(other, {
+      role: 'agent',
+      taskId: 'task-0',
+      text: 'COMPLETION_PROOF: PASS',
+    });
+    sg.merge('workflowRuns/run-0', { chatId: other }, 'test');
+    let first = verdicts(project());
+    let reads = 0;
+    let read = sg.readChatSnapshot;
+    sg.readChatSnapshot = function counted(id) {
+      reads += 1;
+      return read.call(this, id);
+    };
+    assert.deepEqual(first, ['pass', 'pass', 'fail', 'pass', 'fail']);
+    assert.deepEqual(verdicts(project()), first);
+    assert.equal(reads, 0);
+  });
+
+  it('takes the last of two answers for one task, also when it arrives after the first read', () => {
+    assert.equal(verdicts(project())[0], 'fail');
+    sg.appendChatMessage(chatId, {
+      role: 'agent',
+      taskId: 'task-0',
+      text: 'Checked again.\nCOMPLETION_PROOF: PASS',
+    });
+    assert.deepEqual(verdicts(project()), ['pass', 'pass', 'fail', 'pass', 'fail']);
+  });
+
+  it('keeps nothing of a deleted chat', () => {
+    project();
+    sg.deleteChat(chatId);
+    assert.deepEqual(verdicts(project()), [null, null, null, null, null]);
+    assert.equal(sg._chatFacts.size, 0);
+  });
 });

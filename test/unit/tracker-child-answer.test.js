@@ -554,7 +554,7 @@ describe('an owner answer for a card below the card of the row', () => {
   it('says again that an edit held no answer when its event is repeated', async () => {
     await childrenAsk('kid');
     let event = inputEvent('owner_response', 5, '');
-    for (let time of [1, 2]) assert.equal((await harness.dispatcher.applyEvent(...event)).unanswered, true, `time ${time}`);
+    for (let time of [1, 2]) assert.equal((await harness.dispatcher.applyEvent(...event)).stillOpen, true, `time ${time}`);
   });
 
   it('gives a card its older line when the owner sets only a start status', async () => {
@@ -1034,6 +1034,14 @@ describe('an owner answer for a card below the card of the row', () => {
       stillAsks('kid');
       assert.deepEqual(repliesTo(ROOT), []);
       assertShowsQuestion();
+      let { updateRow } = harness.source;
+      let writes = [];
+      harness.source.updateRow = (rowKey, patch, ...rest) => {
+        writes.push(patch);
+        return updateRow(rowKey, patch, ...rest);
+      };
+      await harness.poll();
+      assert.deepEqual(writes, [], 'the question is written again once');
     });
   }
 
@@ -1196,5 +1204,27 @@ describe('an owner answer for a card below the card of the row', () => {
       notes: 'Use A.',
     });
     assert.deepEqual(repliesTo('kid'), []);
+  });
+
+  for (let [name, patch] of [
+    ['an unnamed text', { notes: 'Use A.' }],
+    ['a start status', { status: 'New' }],
+  ]) {
+    it(`shows the questions again, with how to answer one, after ${name} for several asking cards`, async () => {
+      await childrenAsk('kid', 'other');
+      let how = /Child kid: Which template for kid\?; Child other: [^\n]*\nTo answer one of these cards, add a line that starts with its title and a colon, for example "Child kid: <answer>"\./;
+      assert.match(harness.row('T-1').notification, how);
+      await answer(patch);
+      assert.equal(repliesTo(ROOT).length, 1);
+      for (let id of ['kid', 'other']) stillAsks(id);
+      assertShowsQuestion();
+      assert.match(harness.row('T-1').notification, how);
+      assert.equal(harness.alerts.filter(alert => alert.reason === 'task_needs_decision').length, 1);
+    });
+  }
+
+  it('shows no hint for a single question', async () => {
+    await childrenAsk('kid');
+    assert.doesNotMatch(harness.row('T-1').notification, /To answer one/);
   });
 });

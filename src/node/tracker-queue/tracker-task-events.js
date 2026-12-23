@@ -24,7 +24,7 @@ import { PAUSED_STATUS } from './tracker-continuity.js';
  * @param {ReturnType<typeof import('./queue-journal.js').createQueueJournal>} context.journal
  * @param {(task: TrackerTask) => boolean} context.assignedHere
  * @param {(status: string) => boolean} context.asksToRun whether a status is the owner's request to start or continue a task
- * @param {(entry: JournalEntry, task: TrackerTask, note: string) => Promise<JournalEntry>} context.acknowledge
+ * @param {(entry: JournalEntry, task: TrackerTask, note: string, edited: boolean) => Promise<JournalEntry>} context.acknowledge
  * @param {(entry: JournalEntry, task: TrackerTask, state: 'released'|'cancelled'|'done', message: string) => Promise<JournalEntry>} context.release
  * @param {() => number} context.now
  */
@@ -87,9 +87,9 @@ export function createTaskEvents(context) {
             : 'released';
         return release(next, task, nextState, applied?.note ?? `${event.kind} acknowledged by ${owner}`);
       }
-      // Without an answer the row shows the question again instead of a receipt.
-      if (applied?.unanswered && isDecision(next)) next = { ...next, reshow: true };
-      else if (applied?.note) next = await acknowledge(next, task, applied.note);
+      // While a question is open the row shows it again instead of a receipt.
+      if (applied?.stillOpen && isDecision(next)) next = { ...next, reshow: true };
+      else if (applied?.note) next = await acknowledge(next, task, applied.note, Boolean(event.fingerprint));
     }
     if (next !== entry) journal.put(next);
     return next;

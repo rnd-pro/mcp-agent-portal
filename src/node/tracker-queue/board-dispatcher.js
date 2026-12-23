@@ -1,9 +1,6 @@
-import fs from 'node:fs';
-import path from 'node:path';
-
 import { createMainIntake, documentIdOf } from '../orchestration/main-intake.js';
-import { projectTabsFor } from '../project-tabs.js';
 import { cardReport } from './board-progress.js';
+import { createRowProjects } from './row-project.js';
 import { trackerGroup } from '../resource-policy/execution-groups.js';
 import { daemonPrincipal } from '../server/principal.js';
 import { TASK_NUMBER_COLUMN } from './tracker-rows.js';
@@ -55,6 +52,13 @@ const CARD_PRIORITIES = {
   medium: 'normal',
   normal: 'normal',
   low: 'low',
+};
+
+const ROW_CONTEXT = {
+  taskNumber: 'Tracker task number',
+  project: 'Project named in the tracker',
+  related: 'Related tasks',
+  ownerStage: 'Stage text the owner wrote before the claim',
 };
 
 function rowValue(task, field) {
@@ -222,44 +226,11 @@ export function createBoardDispatcher(options) {
     })?.id ?? null;
   }
 
-  function approvedProjectRoot(task) {
-    let root = rowValue(task, cardFields.projectRoot);
-    if (!root) return null;
-    if (path.isAbsolute(root)) {
-      let resolved = path.resolve(root);
-      let approved = (options.allowedProjectRoots ?? []).some(candidate =>
-        typeof candidate === 'string' && path.isAbsolute(candidate) && path.resolve(candidate) === resolved);
-      if (approved) {
-        try {
-          if (fs.statSync(resolved).isDirectory()) return fs.realpathSync(resolved);
-        } catch {
-          // An unavailable approved directory is not safe to use.
-        }
-      }
-    }
-    throw new Error(`Unapproved or unavailable project root for task ${task.taskId}: ${root}`);
-  }
-
-  function assignment(task, projectId) {
-    let cwd = approvedProjectRoot(task);
-    let url = rowValue(task, cardFields.repository);
-    if (!url && !cwd) return {};
-    let tabs = projectTabsFor(service.orchestration.stateGraph);
-    if (url) {
-      let project = tabs.projectForRemote(url, options.allowedProjectRoots ?? []);
-      if (!project || (cwd && cwd !== fs.realpathSync(project.path))) {
-        throw new Error('Tracker repository must match one approved registered checkout for ' + task.taskId);
-      }
-      cwd = fs.realpathSync(project.path);
-    }
-    let directory = tabs.resolveProjectIdentity({ cwd });
-    let declared = projectId ? tabs.resolveProjectIdentity({ projectId }) : null;
-    if (directory.candidates.length || declared?.candidates.length
-      || (directory.projectId && projectId && directory.projectId !== declared.projectId)) {
-      throw new Error('Resolve conflicting tracker project and repository for ' + task.taskId);
-    }
-    return { cwd, ...(directory.projectId ? { projectId: directory.projectId } : {}) };
-  }
+  let projects = createRowProjects({
+    service,
+    allowedProjectRoots: options.allowedProjectRoots,
+    context,
+  });
 
   function rowResultDocument(task) {
     return rowValue(task, cardFields.resultDocument) || null;
@@ -322,22 +293,39 @@ export function createBoardDispatcher(options) {
 
   function cardDescription(task) {
     let rowContext = [
-      ['Tracker task number', rowTaskNumber(task)],
-      ['Project named in the tracker', rowValue(task, cardFields.project)],
-      ['Related tasks', relatedLine(task)],
-      ['Stage text the owner wrote before the claim', task.ownerStage],
+      [ROW_CONTEXT.taskNumber, rowTaskNumber(task)],
+      [ROW_CONTEXT.project, rowValue(task, cardFields.project)],
+      [ROW_CONTEXT.related, relatedLine(task)],
+      [ROW_CONTEXT.ownerStage, task.ownerStage],
     ];
-    let added = contextFields.filter(name => name !== stageField && name !== cardFields.related && name !== cardFields.project);
-    let context = [
-      ...added.map(name => [name, String(task.fields[name] ?? '').trim()]),
-      ...rowContext,
-    ]
-      .filter(([, value]) => value)
-      .map(([name, value]) => `${name}: ${value}`);
     return [
       task.description,
-      ...context,
+      ...ownerInput(task),
+      ...contextLines(rowContext),
     ].filter(Boolean).join('\n\n');
+  }
+
+  function contextLines(entries) {
+    return entries.filter(([, value]) => value).map(([name, value]) => `${name}: ${value}`);
+  }
+
+  // The context the owner writes for the task, as the card description states it.
+  function ownerInput(task) {
+    let added = contextFields.filter(name => name !== stageField && name !== cardFields.related && name !== cardFields.project);
+    return contextLines(added.map(name => [name, String(task.fields[name] ?? '').trim()]));
+  }
+
+  // Whether the card description holds exactly these inputs: the row context or the end follows them.
+  function statesInput(card, input) {
+    let block = ['', ...input, ''].join('\n\n');
+    let [, ...rest] = `\n\n${card.body ?? ''}\n\n`.split(block);
+    return !input.length || rest.some(after => !after || Object.values(ROW_CONTEXT).some(label => after.startsWith(`${label}: `)));
+  }
+
+  // An open project question outlasts an edit of the row, unless the project is known now or the owner wrote new input.
+  function openProjectQuestion(card, task) {
+    let question = projects.stillOpen(card, rowValue(task, cardFields.project));
+    return question && statesInput(card, ownerInput(task)) ? question : null;
   }
 
   // The card content a row states, for a new input revision.
@@ -349,6 +337,7 @@ export function createBoardDispatcher(options) {
       ...(resourceGroup ? { resourceGroup } : {}),
       ...(priority ? { priority } : {}),
       ...(acceptanceCriteria ? { acceptanceCriteria } : {}),
+      requestedProject: rowValue(task, cardFields.project) || null,
     };
   }
 
@@ -372,6 +361,8 @@ export function createBoardDispatcher(options) {
     cardContent,
     contextFields,
     resultDocumentOf: rowResultDocument,
+    openQuestionOf: openProjectQuestion,
+    asksIntakeQuestion: projects.asksForProject,
   });
 
   function takeIntake(task, card) {
@@ -431,7 +422,13 @@ export function createBoardDispatcher(options) {
         };
       }
       let { deliverable, ...target } = placement(task);
-      let project = assignment(task, fromRow.projectId);
+      let project = projects.assignment(task.taskId, {
+        root: rowValue(task, cardFields.projectRoot),
+        repository: rowValue(task, cardFields.repository),
+        projectId: fromRow.projectId,
+      });
+      let column = service.ensureBoard(boardId).columns.find(item => item.id === target.columnId);
+      let question = project.cwd ? {} : projects.openQuestion(column, fromRow.projectId);
       let revision = task.revision ?? 1;
       // Named from the first delegation on, so that delegation records the document's baseline revision.
       let resultDocumentId = documentIdOf(rowResultDocument(task));
@@ -463,6 +460,7 @@ export function createBoardDispatcher(options) {
               relatedCardIds,
             } : {}),
           },
+          ...question,
           ...(deliverable ? { deliverable } : {}),
           ...(resultDocumentId ? {
             resultDocument: {
@@ -476,7 +474,7 @@ export function createBoardDispatcher(options) {
         throw new Error(`Workflow board refused task ${task.taskId}: ${reason}`);
       }
       takeIntake(task, existingCard(result.card.id) ?? result.card);
-      if (target.owner && result.orchestration?.ok === false) {
+      if (target.owner && !question.escalation && result.orchestration?.ok === false) {
         warnNotStarted(task, result.orchestration.reason);
       }
       return {
@@ -505,6 +503,7 @@ export function createBoardDispatcher(options) {
         return 'running';
       }
       if (!card) return 'unknown';
+      if (projects.answerWhenRegistered(card)) card = service.getCard(sessionId);
       try {
         if (task) main.followQuestions(card, task, {
           settling,

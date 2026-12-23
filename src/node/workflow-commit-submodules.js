@@ -1,9 +1,10 @@
 import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { git, plainGit } from './git-command.js';
+import { committedBytesRefusal } from './workflow-commit-bytes.js';
 import { isCommitForbiddenPath } from './workflow-commit-policy.js';
 import {
-  changedPaths, sameFileSet, scratchTreeOf, stagedPaths, stageManifest, withIndexRollback,
+  changedPaths, commitStaged, sameFileSet, scratchTreeOf, stagedPaths, stageManifest, withIndexRollback,
 } from './workflow-commit-changes.js';
 import { commitFiles, isAncestor, pinRange } from './workflow-submodule-history.js';
 
@@ -147,6 +148,10 @@ async function reviewSubmodule(worktreePath, linkPath, named, repoRoot) {
   }
   let move = await pinMoveOf(worktreePath, linkPath, repoRoot);
   if (!move.ok) return { ok: false, reason: move.reason };
+  if (move.pinMove) {
+    let refusal = await committedBytesRefusal(dir, { base: move.pinMove.from, tree: move.pinMove.to, except: changedFiles, pinMove: true });
+    if (refusal) return { ok: false, reason: `submodule ${linkPath}: ${refusal}` };
+  }
   if (!changedFiles.length) return { ok: true, submodule: null, pinMove: move.pinMove };
   let paths = changedFiles;
   let nested = await gitlinksOf(dir, paths);
@@ -249,7 +254,7 @@ async function planSubmoduleCommit(worktreePath, sub, message, branch) {
     return { ok: false, revalidate: true, reason: `submodule ${sub.path} changed after the approval; review it again` };
   }
   let staged = await scratchTreeOf(dir, sub.paths);
-  if (!staged.ok) return { ok: false, reason: `submodule ${sub.path}: ${staged.reason}` };
+  if (!staged.ok) return { ok: false, revalidate: staged.revalidate, reason: `submodule ${sub.path}: ${staged.reason}` };
   if (staged.tree !== sub.stagedTree) {
     return { ok: false, revalidate: true, reason: `the content of submodule ${sub.path} changed after the approval; review it again` };
   }
@@ -277,18 +282,12 @@ async function commitSubmodule(worktreePath, sub, message, branch) {
   let dir = path.join(worktreePath, sub.path);
   let outcome = await withIndexRollback(dir, async () => {
     let staged = await stageManifest(dir, sub.paths);
-    if (!staged.ok) return { ok: false, committed: false, reason: `submodule ${sub.path}: ${staged.reason}` };
-    let commit = await git(['commit', '-m', message], dir);
-    if (!commit.ok) {
-      return { ok: false, committed: false, reason: `submodule ${sub.path}: git commit failed: ${(commit.stderr || commit.stdout || '').trim()}` };
-    }
-    return { ok: true, committed: true };
+    if (!staged.ok) return { ok: false, committed: false, revalidate: staged.revalidate, reason: staged.reason };
+    if (staged.tree !== sub.stagedTree) return { ok: false, committed: false, revalidate: true, reason: 'its content changed after the approval; review it again' };
+    return commitStaged(dir, { message, tree: staged.tree, branch, exactMessage: true });
   });
-  if (!outcome.committed) return { ok: false, reason: outcome.reason };
-  let head = await plainGit(['rev-parse', 'HEAD'], dir, { timeout: 5000 });
-  let sha = head.stdout.trim();
-  let altered = await commitRefusal(dir, sha, sub, message);
-  if (altered) return { ok: false, revalidate: true, reason: `${altered}; a commit hook changed the reviewed content, nothing else was committed` };
+  if (!outcome.ok) return { ok: false, revalidate: outcome.revalidate, reason: `submodule ${sub.path}: ${outcome.reason}` };
+  let { sha } = outcome;
   let kept = await keepOnBranch(dir, branch, sha);
   if (!kept.ok) return { ok: false, reason: `submodule ${sub.path} committed ${sha}, but ${kept.reason}` };
   return { ok: true, commit: { path: sub.path, sha, branch } };

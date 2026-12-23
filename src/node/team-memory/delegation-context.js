@@ -111,6 +111,7 @@ export async function prepareDelegationContext(stateGraph, args, options) {
       id: options.projectId,
       name: project.name ?? null,
       path: project.path ?? null,
+      teamMemoryKey: project.teamMemoryKey ?? null,
     } : null,
     workItem,
     previous: options.contextChatId ? stateGraph.get(`${PREPARATIONS}/${options.contextChatId}`) ?? null : null,

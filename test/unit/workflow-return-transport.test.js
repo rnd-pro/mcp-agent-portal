@@ -162,19 +162,138 @@ describe('workflow runtime reconcile — live-child → parent routed-return tra
     assert.equal(service.getCard('p3').metadata?.returns, undefined, 'a soft progress return is not routed');
   });
 
-  it('routes a terminal completed return to the parent before a full-join wake', async () => {
+  async function completeRun(id) {
+    await service.reconcileWorkflowRuntimeTasks({ boardId: DEFAULT_WORKFLOW_BOARD_ID }, new Map([
+      [
+        `task-${id}`,
+        {
+          id: `task-${id}`,
+          status: 'completed',
+          completedAt: 1500,
+        },
+      ],
+    ]));
+  }
+
+  // The column a person or the board put the card in.
+  function moveChild(id, columnId, metadata = {}) {
+    let card = service.getCard(id);
+    sg.commit([
+      {
+        op: 'set',
+        path: `workflowCards/${id}`,
+        value: {
+          ...card,
+          columnId,
+          lifecycle: 'idle',
+          metadata: {
+            ...card.metadata,
+            enteredColumn: columnId,
+            enteredColumnAt: now++,
+            ...metadata,
+          },
+        },
+      },
+    ], 'test:move-child');
+  }
+
+  function escalationPass() {
+    return service.reconcileWorkflowEscalations({ boardId: DEFAULT_WORKFLOW_BOARD_ID });
+  }
+
+  it('reports a child to its parent once per closing, not per finished stage run', async () => {
     plantParent('p4');
     plantRunningChild('c4', 'p4');
-    let runtimeTasks = new Map([['task-c4', { id: 'task-c4', status: 'completed', completedAt: 1500 }]]);
+    await completeRun('c4');
+    await escalationPass();
+    assert.deepEqual(ownerReturns('p4'), [], 'a finished stage run of an open child is progress');
 
-    await service.reconcileWorkflowRuntimeTasks({ boardId: DEFAULT_WORKFLOW_BOARD_ID }, runtimeTasks);
+    moveChild('c4', 'done');
+    await escalationPass();
+    await escalationPass();
+    let [closed, ...rest] = ownerReturns('p4');
+    assert.deepEqual(rest, [], 'one closing is one return');
+    assert.equal(closed.kind, 'completed');
+    assert.equal(closed.routed, true, 'the return wakes the parent');
+    assert.equal(closed.correlationId, 'p4');
+    assert.equal(closed.payload.fromCardId, 'c4');
 
-    let parentReturns = ownerReturns('p4');
-    assert.equal(parentReturns.length, 1, 'the terminal completed return is routed to the parent');
-    assert.equal(parentReturns[0].kind, 'completed');
-    assert.equal(parentReturns[0].terminal, true);
-    assert.equal(parentReturns[0].routed, true, 'a routed terminal is wake-driving for the parent');
-    assert.equal(parentReturns[0].correlationId, 'p4');
+    moveChild('c4', 'ready');
+    await escalationPass();
+    assert.equal(ownerReturns('p4').length, 1, 'a reopened child is no outcome');
+    moveChild('c4', 'rejected', {
+      resolution: {
+        status: 'rejected',
+        reason: 'not needed',
+      },
+    });
+    await escalationPass();
+    assert.equal(ownerReturns('p4').length, 2, 'a later closing is a new outcome');
+    assert.equal(ownerReturns('p4')[1].kind, 'failed');
+    assert.match(ownerReturns('p4')[1].detail, /not needed/);
+  });
+
+  it('reports a child whose orchestrator stopped, and a child that asks a person', async () => {
+    plantParent('p9');
+    plantRunningChild('stopped', 'p9');
+    plantRunningChild('asking', 'p9');
+    await completeRun('stopped');
+    await completeRun('asking');
+    moveChild('stopped', 'in-progress', {
+      orchestratorBlock: {
+        cause: 'return_cap',
+        detail: 'It keeps returning.',
+        at: now++,
+      },
+    });
+    moveChild('asking', 'needs-decision', {
+      escalation: {
+        kind: 'needs_human',
+        detail: 'Which target?',
+        lastAt: now++,
+      },
+    });
+    await escalationPass();
+    await escalationPass();
+    let returns = ownerReturns('p9');
+    assert.deepEqual(returns.map(item => item.payload.fromCardId).sort(), ['asking', 'stopped']);
+    assert.ok(returns.every(item => !item.terminal), 'neither child is closed');
+  });
+
+  it('reports a decomposed child only when the cards below it closed, and never what a later turn already read', async () => {
+    plantParent('p10');
+    plantRunningChild('mid10', 'p10');
+    plantRunningChild('leaf10', 'mid10');
+    await completeRun('mid10');
+    moveChild('mid10', 'done');
+    await escalationPass();
+    assert.deepEqual(ownerReturns('p10'), [], 'work below the closed child is still open');
+    await completeRun('leaf10');
+    moveChild('leaf10', 'done');
+    sg.commit([
+      {
+        op: 'set',
+        path: 'workflowRuns/run-p10',
+        value: {
+          schema: 'workflow-run/v1',
+          id: 'run-p10',
+          boardId: DEFAULT_WORKFLOW_BOARD_ID,
+          cardId: 'p10',
+          status: 'completed',
+          taskIds: [],
+          startedAt: now++,
+          updatedAt: now++,
+          roleRouting: {
+            stage: 'orchestrate',
+          },
+        },
+      },
+    ], 'test:parent-turn');
+    await escalationPass();
+    assert.deepEqual(ownerReturns('p10'), [], 'the parent turn started after the closing');
+    moveChild('leaf10', 'done');
+    await escalationPass();
+    assert.deepEqual(ownerReturns('p10').map(item => item.payload.fromCardId), ['mid10']);
   });
 
   it('re-parsing the same marker is idempotent (deterministic eventId → coalesce no-op, no double-wake)', async () => {
@@ -269,20 +388,17 @@ describe('workflow runtime reconcile — live-child → parent routed-return tra
     assert.ok(midReturns.some(r => r.routed && r.detail === 'leaf finding'), 'the child\'s routed return is not clobbered by mid\'s own update');
   });
 
-  it('two siblings terminal-completing in one pass both reach the parent (distinct routed eventIds)', async () => {
+  it('two siblings that close before one pass both reach the parent', async () => {
     plantParent('p8');
-    plantRunningChild('c8a', 'p8');
-    plantRunningChild('c8b', 'p8');
-    let runtimeTasks = new Map([
-      ['task-c8a', { id: 'task-c8a', status: 'completed', completedAt: 1500 }],
-      ['task-c8b', { id: 'task-c8b', status: 'completed', completedAt: 1500 }],
-    ]);
-
-    await service.reconcileWorkflowRuntimeTasks({ boardId: DEFAULT_WORKFLOW_BOARD_ID }, runtimeTasks);
+    for (let id of ['c8a', 'c8b']) {
+      plantRunningChild(id, 'p8');
+      await completeRun(id);
+      moveChild(id, 'done');
+    }
+    await escalationPass();
 
     let parentReturns = ownerReturns('p8');
-    assert.equal(parentReturns.length, 2, 'both terminal completions are routed (no eventId collision)');
-    assert.equal(new Set(parentReturns.map(r => r.eventId)).size, 2, 'the two routed copies carry distinct eventIds');
-    assert.ok(parentReturns.every(r => r.kind === 'completed' && r.routed && r.correlationId === 'p8'));
+    assert.equal(new Set(parentReturns.map(item => item.eventId)).size, 2, 'the two routed copies carry distinct eventIds');
+    assert.ok(parentReturns.every(item => item.kind === 'completed' && item.routed && item.correlationId === 'p8'));
   });
 });

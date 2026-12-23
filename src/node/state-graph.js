@@ -38,6 +38,7 @@ import { checksum, sessionControl } from './chat-events/session-projection.js';
 import { prepareChatCommand } from './chat-events/session-command.js';
 import { assertNotManagedPath } from './workspace-lifecycle/exclusion.js';
 import { readScanSettings } from './workspace-lifecycle/settings.js';
+import { workspaceKey } from './team-memory/project-workspace.js';
 
 // ── Paths ────────────────────────────────────────────────
 const STATE_DIR = portalStateDir();
@@ -229,6 +230,8 @@ export class StateGraph extends EventEmitter {
     this._walFlushing = false;
     this._chatCache = new Map();
     this._chatCacheLimit = Number.isFinite(opts.chatCacheLimit) ? Math.max(0, Math.floor(opts.chatCacheLimit)) : CHAT_CACHE_LIMIT;
+    // chatId -> key -> small value read from that chat, kept until the chat is written or deleted
+    this._chatFacts = new Map();
     this._chatFileQueue = Promise.resolve();
     this._dirtyChats = new Set();
     this._deletedChats = new Set();
@@ -936,6 +939,7 @@ export class StateGraph extends EventEmitter {
     // Wipe persisted chat files (whole dir, orphans included) + in-memory cache.
     let clearedChatFiles = this._clearAllChatFiles();
     this._chatCache.clear();
+    this._chatFacts.clear();
     this._dirtyChats.clear();
     this._deletedChats.clear();
     this._chatWriteSeq.clear();
@@ -1117,6 +1121,7 @@ export class StateGraph extends EventEmitter {
   }
 
   _queueChatWrite(chatId, chat, receipt = null, controlChange = null) {
+    this._chatFacts.delete(chatId);
     if (this._journal) {
       this._chatCache.delete(chatId);
       let events = this._journal.write(chat, receipt, controlChange);
@@ -1150,6 +1155,7 @@ export class StateGraph extends EventEmitter {
   }
 
   _queueChatDelete(chatId) {
+    this._chatFacts.delete(chatId);
     let sessionId = this._journal?.open(chatId)?.sessionId;
     this._sessionFiles.forget(chatId);
     this._chatCache.delete(chatId);
@@ -1357,6 +1363,26 @@ export class StateGraph extends EventEmitter {
       return this._chatCache.get(chatId) ?? chat;
     }
     catch { return null; }
+  }
+
+  /**
+   * A small value read from a stored chat, for reads that repeat over many chats. It outlives the chat cache and
+   * ends with the next write to the chat or its deletion. Return primitives or fresh objects, never a part of the chat.
+   * @template T
+   * @param {string} chatId
+   * @param {string} key names the value within the chat
+   * @param {(chat: Record<string, any>) => T} read
+   * @returns {T|null} null without a readable chat
+   */
+  chatFact(chatId, key, read) {
+    let facts = this._chatFacts.get(chatId);
+    if (facts?.has(key)) return facts.get(key);
+    let chat = this.readChatSnapshot(chatId);
+    if (!chat) return null;
+    let value = read(chat);
+    if (!facts) this._chatFacts.set(chatId, facts = new Map());
+    facts.set(key, value);
+    return value;
   }
 
   getChatMessagePage(chatId, opts = {}) {
@@ -1986,19 +2012,41 @@ export class StateGraph extends EventEmitter {
 
   // Remove a project from the graph.
   removeProject(id, source = 'system') {
+    if (!this.hasProject(id)) return false;
     this.del(`projects/${id}`, source);
+    return true;
   }
 
-  // Update project fields (merge).
+  /**
+   * Whether an id names a registered project, not a path below one or an inherited property.
+   * @param {unknown} id
+   * @returns {boolean}
+   */
+  hasProject(id) {
+    return typeof id === 'string' && Object.hasOwn(this._state.projects ?? {}, id);
+  }
+
+  /**
+   * Update project fields (merge).
+   * @param {string} id
+   * @param {Record<string, any>} updates
+   * @param {string} [source]
+   * @returns {boolean} whether the project exists
+   */
   updateProject(id, updates, source = 'system') {
-    if (Object.keys(updates).length === 0) return;
-    updates.updatedAt = Date.now();
-    this.merge(`projects/${id}`, updates, source);
+    if (!this.hasProject(id)) return false;
+    if (Object.keys(updates).length === 0) return true;
+    this.merge(`projects/${id}`, {
+      ...updates,
+      ...('teamMemoryKey' in updates ? { teamMemoryKey: workspaceKey(updates.teamMemoryKey) } : {}),
+      updatedAt: Date.now(),
+    }, source);
+    return true;
   }
 
   // Toggle project open/close tab.
   setProjectOpen(id, open, source = 'system') {
-    this.merge(`projects/${id}`, { open }, source);
+    return this.updateProject(id, { open }, source);
   }
 
   // ── Settings Helpers ───────────────────────────────────

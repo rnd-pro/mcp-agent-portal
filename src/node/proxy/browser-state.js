@@ -21,8 +21,10 @@ export function browserPath(path) {
 }
 
 /**
- * Whether a client may write these state operations directly. The board service owns the discussion card, so a
- * raw write can neither change the card nor plant a run, lease or queue entry for it.
+ * Whether a client may write these state operations directly. Registered projects change only through their own
+ * routes, because a project record decides whose Team Memory context and standing permissions apply.
+ * The board service owns the discussion card, so a raw write can neither change the card nor plant a run, lease or
+ * queue entry for it.
  * @param {Record<string, any>[]} ops
  * @returns {boolean}
  */
@@ -30,6 +32,7 @@ export function browserWritable(ops) {
   return ops.every((op) => {
     if (!browserPath(op?.path)) return false;
     let parts = op.path.split('/');
+    if (parts[0] === 'projects') return false;
     if (!parts[0].startsWith('workflow')) return true;
     if (op.path === 'workflowCards' || parts.includes(DISCUSSION_CARD_ID)) return false;
     return !JSON.stringify(op.value ?? null).includes(`"${DISCUSSION_CARD_ID}"`);

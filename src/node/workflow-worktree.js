@@ -81,6 +81,21 @@ async function branchExists(repoRoot, branch) {
   return ref.ok;
 }
 
+/**
+ * The current commit of the branch a card was cut from, or of the checkout when it was cut from a detached HEAD.
+ * @param {string} repoRoot
+ * @param {string|null} [baseRef]
+ * @returns {Promise<string|null>} null outside a git repository
+ */
+export async function baseHead(repoRoot, baseRef = null) {
+  if (!repoRoot) return null;
+  for (let ref of [baseRef && !/^[0-9a-f]{40,64}$/.test(baseRef) ? `refs/heads/${baseRef}` : null, 'HEAD']) {
+    let head = ref ? await git(['rev-parse', '--verify', '--quiet', `${ref}^{commit}`], repoRoot, { timeout: 5000 }) : null;
+    if (head?.ok) return head.stdout.trim();
+  }
+  return null;
+}
+
 async function refreshReusableWorktree({ worktreePath, branch, baseRef, baseSha }) {
   if (!baseRef || !baseSha) return false;
   let currentBranch = await plainGit(['rev-parse', '--abbrev-ref', 'HEAD'], worktreePath, { timeout: 5000 });
@@ -100,6 +115,14 @@ async function refreshReusableWorktree({ worktreePath, branch, baseRef, baseSha 
 
   let reset = await git(['reset', '--hard', baseRef], worktreePath, { timeout: 30_000 });
   return reset.ok;
+}
+
+// The commit the checkout really starts from. A checkout that did not follow the base keeps its fork point, so the
+// revision of its content does not change because other work landed on the base.
+async function forkPoint(worktreePath, repoHead) {
+  if (!repoHead) return null;
+  let base = await git(['merge-base', repoHead, 'HEAD'], worktreePath, { timeout: 5000 });
+  return base.ok ? base.stdout.trim() || repoHead : repoHead;
 }
 
 // Parse `git worktree list --porcelain` into [{ path, branch, head }].
@@ -302,12 +325,14 @@ export async function readWorktreeOwner(worktreePath) {
  * @param {string} [params.branchPrefix]
  * @param {string|null} [params.owner]
  * @param {string|null} [params.existingBranch]
+ * @param {string|null} [params.heldBaseSha] base of the audited artifact while its commit decision is open
  * @returns {Promise<{ok: true, path: string, branch: string, baseRef: string|null,
  *   baseSha: string|null, reused: boolean, submoduleNotices: string[]}|{ok: false, error: string}>}
  *   `submoduleNotices` names submodule work of the card that its new pin does not contain
  */
 export async function provisionWorktree({
   repoRoot, worktreeRoot, cardId, branchPrefix = DEFAULT_BRANCH_PREFIX, owner = null, existingBranch = null,
+  heldBaseSha = null,
 }) {
   if (!repoRoot || !worktreeRoot || !cardId) {
     return { ok: false, error: 'provisionWorktree requires repoRoot, worktreeRoot and cardId' };
@@ -345,9 +370,10 @@ export async function provisionWorktree({
         return { ok: false, error: 'Cannot reuse a worktree with missing or different ownership.' };
       }
       let baseRef = await resolveBaseRef(repoRoot);
-      let baseSha = (await git(['rev-parse', 'HEAD'], repoRoot, { timeout: 5000 })).stdout.trim() || null;
+      let repoHead = (await git(['rev-parse', 'HEAD'], repoRoot, { timeout: 5000 })).stdout.trim() || null;
       await linkNodeModules(repoRoot, existing.path);
-      await refreshReusableWorktree({ worktreePath: existing.path, branch, baseRef, baseSha });
+      if (!heldBaseSha) await refreshReusableWorktree({ worktreePath: existing.path, branch, baseRef, baseSha: repoHead });
+      let baseSha = heldBaseSha ?? await forkPoint(existing.path, repoHead);
       await linkNodeModules(repoRoot, existing.path);
       let submoduleNotices = await initSubmodules(repoRoot, existing.path, branch);
       await excludeWorktreeRoot(repoRoot, worktreeRoot);

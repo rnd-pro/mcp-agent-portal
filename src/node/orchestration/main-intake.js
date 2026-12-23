@@ -44,6 +44,9 @@ export function documentIdOf(value) {
  * @param {(task: object) => [string, string][]} options.rowInput the input fields of a row with their names
  * @param {(task: object) => string|null} [options.resultDocumentOf] the result document a row names: a Google
  *   Docs link or a document id
+ * @param {(card: object, task: object) => object|null} [options.openQuestionOf] the question of the intake that a
+ *   change of the row leaves open, so that no run starts for it
+ * @param {(card: object) => boolean} [options.asksIntakeQuestion] whether the card still asks the question of the intake
  */
 export function createMainIntake({
   service,
@@ -54,10 +57,12 @@ export function createMainIntake({
   rowInput,
   contextFields = [],
   resultDocumentOf = () => null,
+  openQuestionOf = () => null,
+  asksIntakeQuestion = () => false,
 }) {
   let orchestration = service.orchestration;
   let {
-    answerNote, giveAnswer, hasLiveRun, hasQuestion, hasShownQuestions, needsAnswer, noteQuestions,
+    answerNote, giveAnswer, hasLiveRun, hasQuestion, hasShownQuestions, needsAnswer, noteQuestions, showsQuestion,
   } = createOwnerAnswers({
     service,
     context,
@@ -328,15 +333,44 @@ export function createMainIntake({
     };
   }
 
+  // A question stays open: no card got the answer, or a card below was not meant.
+  function leavesOpen({ asked, received, waiting }) {
+    return (asked && !received) || waiting.length > 0;
+  }
+
+  // The card takes the change of the row and keeps asking.
+  async function keepAsking(card, task, event, question) {
+    syncResultDocument(card, task);
+    if (event.fingerprint) {
+      let applied = await service.applyInputRevision({
+        cardId: card.id,
+        revision: event.revision,
+        fingerprint: event.fingerprint,
+        changed: event.changed,
+        ...cardContent(task),
+        question,
+        reason: `Task input revision ${event.revision}; the question of the intake stays open.`,
+      }, context);
+      if (applied.ok === false) throw new Error(applied.reason ?? applied.error ?? 'revision refused');
+    }
+    return {
+      note: `Update received by ${owner ?? 'MAIN'}. Still open: ${question.detail}`,
+      stillOpen: true,
+    };
+  }
+
   // What MAIN does for each logical event; each returns the acknowledgement written to the row.
   let handlers = {
     async requirement_change(card, task, event) {
       // The row may show work in progress while a card below asks: the owner's text answers that question then.
       let asked = hasQuestion(card);
+      // The intake asked for the project, and the row states it now or holds new input about it.
+      let settled = asksIntakeQuestion(card);
       let answered = giveAnswer(card, task, {
         status: event.status,
         changed: event.changed,
         forCard: event.kind === 'owner_response',
+        request: settled,
         replyId: `tracker:${event.key}`,
         revision: event.revision,
       });
@@ -351,7 +385,7 @@ export function createMainIntake({
         changed: event.changed,
         affectsWork: !onlyContext,
         // An edit that is no answer leaves the question of the card open.
-        keepQuestion: asked && !answered.received,
+        keepQuestion: asked && !answered.received && !settled,
         ...cardContent(task),
         reason: `Task input revision ${event.revision} (${(event.changed ?? []).join(', ') || 'input'} changed).${passedOn}`,
       }, context);
@@ -361,10 +395,10 @@ export function createMainIntake({
         kept_running: 'the running stage continues, and the orchestrator decides how the change applies',
         updated: 'the card is updated',
       }[applied.outcome] ?? 'nothing to change';
-      let unanswered = answered.asked && !answered.received;
       return {
-        unanswered,
-        note: `Revision ${event.revision}${unanswered ? '' : ` acknowledged by ${owner ?? 'MAIN'}`}: ${outcome}.${passedOn}`,
+        received: answered.received,
+        stillOpen: leavesOpen(answered),
+        note: `Revision ${event.revision}${answered.asked && !answered.received ? '' : ` acknowledged by ${owner ?? 'MAIN'}`}: ${outcome}.${passedOn}`,
         records: [
           {
             type: 'decision',
@@ -414,14 +448,14 @@ export function createMainIntake({
         replyId: `tracker:${event.key}`,
         revision: event.revision,
       });
-      let unanswered = event.fingerprint ? answered.unanswered : !answered.received;
-      if (unanswered) {
+      if (!answered.received) {
         return {
-          unanswered,
+          stillOpen: event.fingerprint ? answered.stillOpen : true,
           note: `Revision ${event.revision} holds no answer to the open question.`,
         };
       }
       return {
+        stillOpen: event.fingerprint ? answered.stillOpen : leavesOpen(answered),
         note: `Response acknowledged by ${owner ?? 'MAIN'}.`,
         records: [
           {
@@ -442,11 +476,12 @@ export function createMainIntake({
     },
     async resume(card, task, event) {
       let resumed = resumeTree(service, card.id, TRACKER_PAUSE_REASON, context);
-      // An edit that is still settling carries the answer itself.
-      let answered = event.settling ? {
+      let question = Boolean(openQuestionOf(resumed, task));
+      // An edit that is still settling carries the answer itself, and no status answers the question of the intake.
+      let answered = event.settling || question ? {
         given: [],
         waiting: [],
-        asked: needsAnswer(resumed),
+        asked: question || showsQuestion(resumed),
         received: false,
       } : giveAnswer(resumed, task, {
         status: event.answersDecision ? event.status : null,
@@ -455,7 +490,7 @@ export function createMainIntake({
         revision: event.revision,
       });
       return {
-        unanswered: answered.asked && !answered.received,
+        stillOpen: leavesOpen(answered),
         note: `Resumed by ${owner ?? 'MAIN'}${answered.received ? '; the row answers the open question' : ''}.${answerNote(answered)}`,
       };
     },
@@ -488,7 +523,7 @@ export function createMainIntake({
    * @param {string} cardId
    * @param {object} task
    * @param {import('../tracker-queue/input-revision.js').TaskEvent} event
-   * @returns {Promise<{note?: string, unanswered?: boolean}>} `unanswered`: a question is open and no card got an answer
+   * @returns {Promise<{note?: string, stillOpen?: boolean}>} `stillOpen`: the event left a question of the row open
    */
   async function apply(cardId, task, event) {
     let card = cardOrNull(cardId);
@@ -498,10 +533,11 @@ export function createMainIntake({
     if (applied) {
       return {
         note: applied.reason,
-        unanswered: Boolean(eventRecords(applied, 'intake')[0]?.unanswered),
+        stillOpen: Boolean(eventRecords(applied, 'intake')[0]?.stillOpen),
       };
     }
-    let handled = await handlers[event.kind](card, task, event);
+    let question = ['requirement_change', 'owner_response', 'priority'].includes(event.kind) ? openQuestionOf(card, task) : null;
+    let handled = question ? await keepAsking(card, task, event, question) : await handlers[event.kind](card, task, event);
     let records = [
       {
         type: 'intake',
@@ -513,7 +549,7 @@ export function createMainIntake({
         fingerprint: event.fingerprint ?? null,
         title: task.title,
         status: event.status ?? null,
-        ...(handled.unanswered ? { unanswered: true } : {}),
+        ...(handled.stillOpen ? { stillOpen: true } : {}),
       },
       ...(handled.records ?? []).map(item => ({
         ...item,
@@ -525,7 +561,7 @@ export function createMainIntake({
     record(id, 'intake', cardOrNull(cardId) ?? card, handled.note, records);
     return {
       note: handled.note,
-      unanswered: Boolean(handled.unanswered),
+      stillOpen: Boolean(handled.stillOpen),
     };
   }
 
@@ -565,6 +601,7 @@ export function createMainIntake({
     let reviewed = Boolean(service.pendingResult(card));
     let closed = isClosed(card);
     let held = null;
+    let question = closed ? null : openQuestionOf(card, task);
     if (task.revision > (tracker.revision ?? 0)) {
       let applied = await service.applyInputRevision({
         cardId: card.id,
@@ -572,6 +609,7 @@ export function createMainIntake({
         fingerprint: task.fingerprint,
         affectsWork: closed || reviewed || tracker.fingerprint !== task.fingerprint,
         ...cardContent(task),
+        question,
         reason: `The tracker task was claimed again with status "${task.claimedStatus ?? task.status}" (revision ${task.revision}).`,
       }, context);
       if (applied.ok === false) throw new Error(applied.reason ?? applied.error ?? 'revision refused');
@@ -579,6 +617,7 @@ export function createMainIntake({
       if (closed && isClosed(card)) throw new Error(`Card ${card.id} is closed and its board has no column to reopen it in.`);
       if (closed && applied.orchestration?.ok === false) held = applied.orchestration.reason ?? 'the board holds it';
     }
+    if (question) return { card, held };
     let forCard = (held && !hasLiveRun(card)) || (task.asksToRun && (reviewed || needsAnswer(card)));
     if (forCard || task.asksToRun) {
       giveAnswer(card, task, {
@@ -606,7 +645,7 @@ export function createMainIntake({
    * @param {boolean} [state.asked] the row already showed a question before this poll
    */
   function followQuestions(card, task, { settling = false, asked = false } = {}) {
-    if (!settling) {
+    if (!settling && !openQuestionOf(card, task)) {
       giveAnswer(card, task, {
         revision: task.revision ?? card.metadata?.tracker?.revision ?? 1,
       });

@@ -5,6 +5,8 @@ import assert from 'node:assert/strict';
 
 import { createTrackerHarness, useMainCoordinator } from './fixtures/tracker-main-board.js';
 import { agentPrincipal, humanPrincipal } from '../../src/node/server/principal.js';
+import { createWriteCheck } from '../../src/node/tracker-queue/row-check.js';
+import { WriteUnconfirmedError } from '../../src/node/tracker-queue/task-sources.js';
 import { WORKFLOW_PAUSE_REASON } from '../../src/node/orchestration/card-pause.js';
 
 const AGENT = {
@@ -401,6 +403,62 @@ describe('what wakes MAIN while its child cards work', () => {
   it('leaves MAIN resting between the stages of a child and wakes it once when the child closes', async () => {
     let harness = await started();
     let turns = harness.turns().length;
+    harness.patchCard('a', {}, { columnId: 'ready' });
+    await harness.finish('a', 'Plan: build it.\nWORKFLOW_RESULT: completed\nNEXT_STAGE: execute');
+    await harness.tick();
+    assert.equal(harness.runOf('a').routing.stage, 'execute');
+    await harness.finish('a', 'Implemented.\nWORKFLOW_RESULT: completed');
+    assert.deepEqual(harness.card().metadata.returns.filter(item => item.routed), [], 'a finished stage is not reported');
+    await harness.tick();
+    await harness.tick();
+    assert.equal(harness.turns().length, turns);
+    harness.closeChild('a');
+    await harness.tick();
+    await harness.tick();
+    assert.equal(harness.turns().length, turns + 1);
+    await harness.finish(MAIN, 'WAIT_FOR: b | the other part\nWORKFLOW_RESULT: completed');
+    await harness.tick();
+    assert.equal(harness.turns().length, turns + 1);
+    harness.closeChild('b');
+    await harness.tick();
+    assert.equal(harness.turns().length, turns + 2);
+  });
+
+  it('reports a stop whose run ended before the last MAIN turn but was recorded after it started', async () => {
+    let harness = await started();
+    let undecided = 'Looked at it.\nWORKFLOW_RESULT: completed';
+    harness.patchCard('a', {}, { columnId: 'ready' });
+    let [taskId] = harness.runOf('a').taskIds;
+    let endedAt = harness.clock.value++;
+    harness.closeChild('b');
+    await harness.tick();
+    let turns = harness.turns().length;
+    assert.ok(harness.runOf(MAIN).startedAt > endedAt, 'the MAIN turn started after the run ended');
+    await harness.service.reconcileWorkflowRuntimeTasks({ boardId: harness.board.id }, new Map([
+      [
+        taskId,
+        {
+          id: taskId,
+          status: 'completed',
+          completedAt: endedAt,
+          events: [{ text: undecided }],
+        },
+      ],
+      ...harness.runOf(MAIN).taskIds.map(id => [id, { id, status: 'running', events: [] }]),
+    ]));
+    assert.equal(harness.card('a').metadata.orchestratorBlock?.at, endedAt);
+    let wait = 'WAIT_FOR: a | the stopped part\nWORKFLOW_RESULT: completed';
+    await harness.finish(MAIN, wait);
+    await harness.tick();
+    assert.equal(harness.turns().length, turns + 1, 'the turn that ran could not read the stop');
+    await harness.finish(MAIN, wait);
+    await harness.tick();
+    assert.equal(harness.turns().length, turns + 1, 'it is reported once');
+  });
+
+  it('starts no turn for a finished stage an earlier version queued while the child is open', async () => {
+    let harness = await started();
+    let turns = harness.turns().length;
     harness.patchCard(MAIN, {
       returns: [
         {
@@ -418,17 +476,347 @@ describe('what wakes MAIN while its child cards work', () => {
       ],
     });
     await harness.tick();
-    await harness.tick();
     assert.equal(harness.turns().length, turns);
     harness.closeChild('a');
     await harness.tick();
-    assert.equal(harness.turns().length, turns + 1);
-    await harness.finish(MAIN, 'WAIT_FOR: b | the other part\nWORKFLOW_RESULT: completed');
-    await harness.tick();
-    assert.equal(harness.turns().length, turns + 1);
+    assert.equal(harness.turns().length, turns + 1, 'the closing is reported');
+  });
+
+  it('shows the new question of a child on the row while MAIN itself waits for the owner, without a turn', async () => {
+    let harness = await started();
+    let asked = () => harness.alerts.filter(alert => alert.reason === 'task_needs_decision');
+    let link = `https://review.example.test/${'part/'.repeat(80)}a`;
     harness.closeChild('b');
     await harness.tick();
-    assert.equal(harness.turns().length, turns + 2);
+    await harness.finish(MAIN, 'ESCALATION_DETAIL: Which margin?\nWORKFLOW_RESULT: needs_human');
+    await harness.tick();
+    await harness.poll();
+    assert.match(harness.row('T-1').notification, /Which margin\?/);
+    assert.equal(asked().length, 1);
+
+    let turns = harness.turns().length;
+    await harness.finish('a', `ESCALATION_DETAIL: Please review the draft and say whether the colours fit. Review: ${link}\nWORKFLOW_RESULT: needs_human`);
+    await harness.tick();
+    await harness.poll();
+    let { status, notification } = harness.row('T-1');
+    assert.equal(status, 'Waiting for user');
+    assert.match(notification, /Which margin\?/);
+    assert.match(notification, /Part a: Please review the draft/);
+    assert.equal(notification.match(/https:\S*/g).join(), link, 'the review link is complete and stands once');
+    assert.equal(harness.turns().length, turns, 'no turn is spent on it');
+    assert.ok(harness.card().metadata.returns.some(item => /Card a .* asks a person: Please review/.test(item.detail)), 'MAIN holds the question for its next turn');
+    assert.equal(asked().length, 2);
+    assert.doesNotMatch(asked()[1].message, /Which margin/, 'only the new question is announced');
+
+    await harness.tick();
+    await harness.poll();
+    assert.equal(asked().length, 2);
+
+    harness.service.replyToCard({
+      cardId: MAIN,
+      body: 'Wide.',
+    }, HUMAN);
+    await harness.tick();
+    await harness.poll();
+    assert.equal(harness.turns().length, turns + 1);
+    await harness.finish(MAIN, 'WAIT_FOR: a | the review\nWORKFLOW_RESULT: completed');
+    await harness.tick();
+    await harness.poll();
+    assert.equal(harness.row('T-1').status, 'Waiting for user');
+    assert.ok(harness.row('T-1').notification.includes(link));
+    assert.doesNotMatch(harness.row('T-1').notification, /Which margin/);
+    assert.equal(asked().length, 2, 'the open question is not announced again');
+  });
+
+  it('shows neither an answered question nor an older answer again while the reply is worked on', async () => {
+    let harness = await started();
+    let asked = () => harness.alerts.filter(alert => alert.reason === 'task_needs_decision').length;
+    let old = 'No further owner decision is needed now.';
+    harness.service.answerOwner({
+      cardId: MAIN,
+      body: old,
+    }, AGENT);
+    await harness.poll();
+    assert.equal(harness.row('T-1').notification, old);
+    harness.closeChild('b');
+    await harness.tick();
+    await harness.finish(MAIN, 'ESCALATION_DETAIL: Which margin?\nWORKFLOW_RESULT: needs_human');
+    await harness.tick();
+    await harness.poll();
+    assert.match(harness.row('T-1').notification, /Which margin/);
+    assert.equal(asked(), 1);
+
+    harness.service.replyToCard({
+      cardId: MAIN,
+      body: 'Wide.',
+    }, HUMAN);
+    assert.equal(harness.card().columnId, 'needs-decision');
+    await harness.poll();
+    assert.doesNotMatch(harness.row('T-1').notification, /Needs decision/, 'the reply waits for the board');
+    assert.equal(harness.row('T-1').status, 'In progress');
+    assert.equal(asked(), 1);
+
+    await harness.tick();
+    await harness.poll();
+    assert.equal(harness.turns().at(-1).status, 'running');
+    assert.doesNotMatch(harness.row('T-1').notification, /No further owner decision/);
+    await harness.finish(MAIN, 'ESCALATION_DETAIL: Which colour?\nWORKFLOW_RESULT: needs_human');
+    await harness.tick();
+    await harness.poll();
+    assert.match(harness.row('T-1').notification, /Which colour/);
+    assert.equal(asked(), 2);
+  });
+
+  it('keeps the open question on the row beside an answer to the owner, in whichever order they come', async () => {
+    let harness = await started();
+    let note = () => harness.row('T-1').notification;
+    let answer = body => harness.service.answerOwner({
+      cardId: MAIN,
+      body,
+    }, AGENT);
+    harness.closeChild('b');
+    await harness.tick();
+    answer('The margin is wide now.');
+    await harness.finish(MAIN, 'ESCALATION_DETAIL: Which margin?\nWORKFLOW_RESULT: needs_human');
+    await harness.tick();
+    await harness.poll();
+    assert.equal(harness.row('T-1').status, 'Waiting for user');
+    assert.match(note(), /Which margin\?/, 'one poll sees the answer and the question');
+    assert.match(note(), /The margin is wide now\./);
+
+    answer('Both fit.');
+    await harness.poll();
+    assert.match(note(), /Which margin\?/);
+    assert.match(note(), /Both fit\./);
+    let shown = note();
+    await harness.poll();
+    assert.equal(note(), shown);
+
+    harness.service.replyToCard({
+      cardId: MAIN,
+      body: 'Wide.',
+    }, HUMAN);
+    await harness.tick();
+    answer('Taken.');
+    await harness.poll();
+    assert.equal(note(), 'Taken.', 'an answer given while the turn runs');
+  });
+
+  function answerFrom(harness, body) {
+    let result = harness.service.answerOwner({
+      cardId: MAIN,
+      body,
+    }, AGENT);
+    assert.equal(result.ok, true);
+  }
+
+  it('keeps an answer on the row while MAIN works on another task and a child closes', async () => {
+    let harness = await started(['a', 'b'], {
+      rows: [
+        LAYOUT,
+        THEME,
+      ],
+    });
+    answerFrom(harness, 'The margin is wide now.');
+    await harness.poll();
+    assert.equal(harness.row('T-1').notification, 'The margin is wide now.');
+    assert.equal(harness.turns('tracker-t-2').at(-1).status, 'running');
+    harness.closeChild('b');
+    await harness.tick();
+    await harness.poll();
+    assert.equal(harness.row('T-1').notification, 'Waiting: capacity (orchestrator_busy)\n\nThe margin is wide now.');
+    await harness.finish('tracker-t-2', `WAIT_FOR: ${MAIN} | the layout\nWORKFLOW_RESULT: completed`);
+    await harness.tick();
+    await harness.poll();
+    assert.equal(harness.turns().at(-1).status, 'running');
+    assert.equal(harness.row('T-1').notification, 'The margin is wide now.');
+  });
+
+  it('keeps an answer below the question of MAIN and a later one of a child until the owner replies', async () => {
+    let harness = await started();
+    let note = () => harness.row('T-1').notification;
+    answerFrom(harness, 'The margin is wide now.');
+    await harness.poll();
+    harness.closeChild('b');
+    await harness.tick();
+    await harness.finish(MAIN, 'ESCALATION_DETAIL: Which colour?\nWORKFLOW_RESULT: needs_human');
+    await harness.tick();
+    await harness.poll();
+    assert.match(note(), /Which colour\?[^]*\n\nThe margin is wide now\.$/);
+    await harness.finish('a', 'ESCALATION_DETAIL: Which font?\nWORKFLOW_RESULT: needs_human');
+    await harness.tick();
+    await harness.poll();
+    assert.match(note(), /Which colour\?[^]*Which font\?[^]*\n\nThe margin is wide now\.$/);
+    harness.service.replyToCard({
+      cardId: MAIN,
+      body: 'Blue.',
+    }, HUMAN);
+    await harness.tick();
+    await harness.poll();
+    assert.doesNotMatch(note(), /The margin is wide now/);
+    await harness.finish(MAIN, 'WAIT_FOR: a | the font\nWORKFLOW_RESULT: completed');
+    await harness.tick();
+    await harness.poll();
+    assert.match(note(), /Which font/);
+    assert.doesNotMatch(note(), /The margin is wide now/);
+  });
+
+  it('keeps an answer whose write was not confirmed, with and without a restart', async () => {
+    for (let restart of [false, true]) {
+      let harness = await started();
+      let write = harness.source.updateRow;
+      let refused = 0;
+      harness.source.updateRow = async (rowKey, patch, guard, identity) => {
+        if (refused++) return write(rowKey, patch, guard, identity);
+        let rows = await harness.source.listRows();
+        throw new WriteUnconfirmedError({
+          ...createWriteCheck({
+            rowKey,
+            identity,
+            patch,
+            guard,
+            rows,
+          }),
+          unanswered: true,
+        });
+      };
+      harness.closeChild('b');
+      await harness.tick();
+      answerFrom(harness, 'The margin is wide now.');
+      await harness.finish(MAIN, 'ESCALATION_DETAIL: Which colour?\nWORKFLOW_RESULT: needs_human');
+      await harness.tick();
+      await harness.poll();
+      assert.ok(harness.alerts.some(alert => alert.reason === 'write_unconfirmed'));
+      if (restart) {
+        await harness.close();
+        harnesses = [];
+        harness = open({
+          dir: harness.dir,
+        });
+      }
+      await harness.poll();
+      await harness.poll();
+      assert.match(harness.row('T-1').notification, /Which colour\?\S*\n\nThe margin is wide now\.$/);
+      await harness.finish('a', 'ESCALATION_DETAIL: Which font?\nWORKFLOW_RESULT: needs_human');
+      await harness.tick();
+      await harness.poll();
+      assert.match(harness.row('T-1').notification, /Which font\?[^]*\n\nThe margin is wide now\.$/);
+      harness.service.replyToCard({
+        cardId: MAIN,
+        body: 'Blue.',
+      }, HUMAN);
+      await harness.poll();
+      assert.equal(harness.row('T-1').notification, 'Needs decision: Part a: Which font?');
+    }
+  });
+
+  it('keeps an answer on a row that is assigned away and back', async () => {
+    let harness = await started();
+    answerFrom(harness, 'The margin is wide now.');
+    await harness.poll();
+    harness.editRow('T-1', { assignee: 'w2' });
+    await harness.poll();
+    assert.match(harness.row('T-1').notification, /^Released by [^]+\n\nThe margin is wide now\.$/);
+    harness.editRow('T-1', {
+      assignee: 'w1',
+      status: 'New',
+    });
+    await harness.settle();
+    await harness.poll();
+    assert.ok(harness.row('T-1').claim);
+    assert.equal(harness.row('T-1').notification, 'The margin is wide now.');
+  });
+
+  it('drops an answer and the old note when the text changed before the task came back', async () => {
+    for (let answered of [true, false]) {
+      let harness = await started();
+      if (answered) answerFrom(harness, 'The margin is wide now.');
+      await harness.poll();
+      harness.editRow('T-1', { assignee: 'w2' });
+      await harness.poll();
+      assert.match(harness.row('T-1').notification, /^Released by /);
+      harness.editRow('T-1', {
+        assignee: 'w1',
+        status: 'New',
+        ...(answered ? { title: 'Layout without a margin' } : {}),
+      });
+      await harness.settle();
+      await harness.poll();
+      assert.ok(harness.row('T-1').claim);
+      assert.doesNotMatch(harness.row('T-1').notification, /Released by|The margin is wide now/);
+    }
+  });
+
+  it('does not repeat the receipt for an edit with the result', async () => {
+    let harness = await started(['a']);
+    harness.closeChild('a');
+    await harness.tick();
+    harness.patchCard(MAIN, {
+      ownerAnswer: {
+        key: 'receipt-2',
+        text: 'Input revision 2 received.',
+      },
+    });
+    await harness.finish(MAIN, REPORT);
+    await harness.tick();
+    await harness.poll();
+    assert.equal(harness.row('T-1').status, 'Ready for Review');
+    assert.doesNotMatch(harness.row('T-1').notification, /Input revision/);
+  });
+
+  it('shows an open question again after a pause that did not answer it', async () => {
+    for (let status of ['In progress', 'Waiting for user']) {
+      let harness = await started();
+      harness.closeChild('b');
+      await harness.tick();
+      answerFrom(harness, 'The margin is wide now.');
+      await harness.finish(MAIN, 'ESCALATION_DETAIL: Which colour?\nWORKFLOW_RESULT: needs_human');
+      await harness.tick();
+      await harness.poll();
+      let asked = harness.row('T-1').notification;
+      assert.match(asked, /Which colour/);
+      let alerts = harness.alerts.length;
+      harness.editRow('T-1', { status: 'Paused' });
+      await harness.poll();
+      assert.match(harness.row('T-1').notification, /^Paused by /);
+      harness.editRow('T-1', { status });
+      await harness.poll();
+      assert.equal(harness.row('T-1').notification, asked);
+      assert.equal(harness.row('T-1').status, 'Waiting for user');
+      assert.equal(harness.alerts.length, alerts, 'the question is not announced again');
+      assert.equal(harness.card().metadata.humanAnswer, undefined);
+    }
+  });
+
+  it('shows an answer of the last turn with the result, and only there', async () => {
+    let harness = await started(['a']);
+    harness.closeChild('a');
+    await harness.tick();
+    answerFrom(harness, 'The margin is wide now.');
+    await harness.finish(MAIN, REPORT);
+    await harness.tick();
+    await harness.poll();
+    assert.equal(harness.row('T-1').status, 'Ready for Review');
+    assert.match(harness.row('T-1').notification, /^[^]+\n\nThe margin is wide now\.$/);
+    harness.editRow('T-1', { status: 'New' });
+    await harness.settle();
+    await harness.tick();
+    await harness.finish(MAIN, 'ESCALATION_DETAIL: Which colour?\nWORKFLOW_RESULT: needs_human');
+    await harness.tick();
+    await harness.poll();
+    assert.match(harness.row('T-1').notification, /Which colour/);
+    assert.doesNotMatch(harness.row('T-1').notification, /The margin is wide now/);
+
+    let seen = await started(['a']);
+    answerFrom(seen, 'The margin is wide now.');
+    await seen.poll();
+    seen.closeChild('a');
+    await seen.tick();
+    await seen.finish(MAIN, REPORT);
+    await seen.tick();
+    await seen.poll();
+    assert.equal(seen.row('T-1').status, 'Ready for Review');
+    assert.doesNotMatch(seen.row('T-1').notification, /The margin is wide now/, 'the result takes its place');
   });
 
   it('wakes MAIN for a failed run, a stopped child, a question and an edit of the owner', async () => {

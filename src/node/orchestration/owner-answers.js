@@ -58,10 +58,13 @@ export function createOwnerAnswers({
     return (card.metadata?.returns ?? []).filter(item => item.payload?.commentId && !item.consumedAt);
   }
 
-  // The card or one below it waits for the owner's decision, no run of the card is live, and no reply is already on
-  // its way to the orchestrator.
+  // No run of the card is live, and no reply is already on its way to the orchestrator.
   function needsAnswer(card) {
-    if (hasLiveRun(card) || unreadReplies(card).length) return false;
+    return !hasLiveRun(card) && !unreadReplies(card).length && showsQuestion(card);
+  }
+
+  // The card or one below it waits for the owner's decision.
+  function showsQuestion(card) {
     let board = service.ensureBoard(card.boardId);
     let column = board.columns?.find(item => item.id === card.columnId);
     return boardProgress(service, card, board, column).report?.kind === 'decision';
@@ -338,5 +341,6 @@ export function createOwnerAnswers({
     hasShownQuestions,
     needsAnswer,
     noteQuestions,
+    showsQuestion,
   };
 }
