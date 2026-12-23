@@ -5,6 +5,7 @@
 // reviewer's findings go back to the initiator as a comment.
 import crypto from 'node:crypto';
 import { auditEvidenceBlock } from './audit-evidence.js';
+import { decidingTurn } from '../run-answer-turns.js';
 
 export const AUDIT_STATUSES = Object.freeze([
   'pending',
@@ -80,9 +81,10 @@ export function chooseReviewer(auditAgents, workers) {
  */
 export function reviewVerdict(text) {
   if (!text) return null;
-  let markers = String(text).match(/\bCOMPLETION_PROOF\s*:\s*(?:PASS|FAIL)\b/gi) ?? [];
+  let answer = decidingTurn(text);
+  let markers = answer.match(/\bCOMPLETION_PROOF\s*:\s*(?:PASS|FAIL)\b/gi) ?? [];
   if (markers.length !== 1) return null;
-  let lastLine = String(text).trim().split('\n').at(-1)?.trim();
+  let lastLine = answer.trim().split('\n').at(-1)?.trim();
   let verdict = lastLine?.match(/^COMPLETION_PROOF\s*:\s*(PASS|FAIL)\b(?:\s+.*)?$/i)?.[1];
   if (!verdict) return null;
   return verdict.toUpperCase() === 'PASS' ? 'approved' : 'changes_requested';
