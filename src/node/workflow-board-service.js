@@ -6719,53 +6719,13 @@ export function createWorkflowBoardService(opts = {}) {
       .map(column => column.id);
   }
 
-  function columnPool(board, columnId) {
-    return stageAgentCandidates(board.columns.find(column => column.id === columnId)?.automation);
-  }
-
-  // A card resting in an execute or audit column reaches only its own column, the columns its resting
-  // column declares, and the default-board rework edge. Any other card enters from the orchestrate column.
-  function canEnterExecuteColumn(board, card, toColumnId) {
-    let restingAction = cardColumnAction(board, card);
-    if (restingAction === 'execute' || restingAction === 'audit') {
-      if (toColumnId === card.columnId || getWorkflowTransition(board, card.columnId, toColumnId)) return true;
-      return board.id === DEFAULT_WORKFLOW_BOARD_ID && restingAction === 'audit';
-    }
-    let fromColumnId = columnIdByAction(board, 'orchestrate') ?? card.columnId;
-    return Boolean(getWorkflowTransition(board, fromColumnId, toColumnId));
-  }
-
-  // Whether the execute column a role is routed to can take the card and connect the role. A card resting
-  // in an execute or audit column is checked against its own edges; a card elsewhere keeps the default target.
-  function executeColumnAcceptsCard(board, card, columnId, role) {
-    let pool = columnPool(board, columnId);
-    if (role && pool.length && !pool.includes(role)) return false;
-    let restingAction = cardColumnAction(board, card);
-    if (restingAction !== 'execute' && restingAction !== 'audit') return true;
-    return canEnterExecuteColumn(board, card, columnId);
-  }
-
-  // The execute column a card's stage goes to. The default target stays when it accepts the card and the
-  // chosen execute role; otherwise the first reachable execute column that connects the role takes the
-  // stage. When none does, the default target stays, so admission or the request refuses with its reason.
+  // The execute column a card's stage goes to. The board's columns and transitions decide it, never the chosen
+  // role. A card that already rests in an execute column with no edge to the target continues where it rests.
   function executionTargetForCard(board, card) {
-    let defaultTarget = executionTargetColumnId(board, stageColumnId(board, card));
-    let role = textOrNull(card?.metadata?.roleChoice?.execute?.agent);
-    if (!role || !defaultTarget) return defaultTarget;
-    if (executeColumnAcceptsCard(board, card, defaultTarget, role)) return defaultTarget;
-    let reachable = executeColumnIds(board).find(columnId => columnId !== defaultTarget
-      && columnPool(board, columnId).includes(role)
-      && canEnterExecuteColumn(board, card, columnId));
-    return reachable ?? defaultTarget;
-  }
-
-  function assertExecuteRoleRoutable(board, card, role) {
-    let target = executionTargetForCard(board, card);
-    if (target && executeColumnAcceptsCard(board, card, target, role)) return;
-    let columns = executeColumnIds(board).map(columnId => `${columnId} (${columnPool(board, columnId).join(', ') || 'any role'})`);
+    let target = executionTargetColumnId(board, stageColumnId(board, card));
     let resting = card.columnId;
-    throw new Error(`${ROLE_REFUSALS.notInPool}: no execute column reachable from "${resting}" accepts "${role}" for card ${card.id}. `
-      + `Execute columns: ${columns.join('; ') || 'none'}. Nothing was saved; connect the role to a reachable execute column or choose another role.`);
+    if (!target || target === resting || cardColumnAction(board, card) !== 'execute') return target;
+    return getWorkflowTransition(board, resting, target) ? target : resting;
   }
 
   // SUCCESS terminals (close columns not flavored `rejected`) — where finished, shipped work rests;
@@ -9627,11 +9587,10 @@ export function createWorkflowBoardService(opts = {}) {
       };
     }
     if (patchesExecuteRole) {
-      assertExecuteRoleRoutable(
-        ensureBoard(current.boardId),
-        { ...current, metadata: fieldPatch.metadata },
-        fieldPatch.metadata.roleChoice.execute.agent,
-      );
+      let board = ensureBoard(current.boardId);
+      let chosen = { ...current, metadata: fieldPatch.metadata };
+      let role = chooseStageRole(columnAutomation(board, executionTargetForCard(board, chosen)), chosen);
+      if (role.refused) throw new Error(`${role.reason}: ${role.message} Nothing was saved.`);
     }
     if (fieldPatch.metadata?.modelChoice !== undefined) {
       let choice = fieldPatch.metadata.modelChoice;
@@ -11558,14 +11517,10 @@ export function createWorkflowBoardService(opts = {}) {
       }
       // A card back in the orchestrate stage may be audited again: its finished execution passes the gates
       // of the declared execute-to-audit edge.
-      let declaredGates = uniqueArray([executionTargetColumnId(board, card.columnId), executionTargetForCard(board, card)]
-        .flatMap(executeId => {
-          let declared = getWorkflowTransition(board, executeId, target);
-          return textArray(declared?.gates ?? declared?.gate);
-        }));
+      let declared = getWorkflowTransition(board, executionTargetForCard(board, card), target);
       let edge = {
         from: card.columnId, to: target,
-        gates: uniqueArray([...declaredGates, 'no_active_blocker']),
+        gates: uniqueArray([...textArray(declared?.gates ?? declared?.gate), 'no_active_blocker']),
       };
       return evaluateRequest(board, card, checks, request, edge).failures;
     }
@@ -13692,7 +13647,8 @@ export function createWorkflowBoardService(opts = {}) {
     let stageRole = automation && chooseStageRole(automation, card);
     let role = card.metadata?.roleChoice?.execute?.agent ?? card.assignedAgent ?? stageRole?.agent;
     if (!role || !automation || stageRole?.refused || stageRoleKind(automation) !== 'execute'
-      || stageRole?.agent !== role || !stageAgentCandidates(automation).includes(role)) {
+      || stageRole?.agent !== role
+      || (stageRole.source !== 'orchestrator' && !stageAgentCandidates(automation).includes(role))) {
       return { ok: false, error: 'card_role_or_project_missing' };
     }
     let workspace = pluginServices.get('googleWorkspace');

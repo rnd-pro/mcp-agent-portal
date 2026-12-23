@@ -30,12 +30,30 @@ describe('orchestrator role choice', () => {
     assert.deepEqual(role, { agent: 'ui-engineer', source: 'orchestrator', reason: 'CSS-only change' });
   });
 
-  test('a choice outside the stage pool is refused with a named reason and no fallback', () => {
-    let calls = 0;
-    let role = resolveStageRole({
+  test('the orchestrator may choose any specialist role for execution, but not itself', () => {
+    let choose = agent => resolveStageRole({
       stage: 'execute',
       pool: POOL,
-      roleChoice: { execute: { agent: 'qa-engineer', reason: 'test-only change' } },
+      roleChoice: {
+        execute: {
+          agent,
+          reason: 'the work fits the role',
+        },
+      },
+      specialty: specialtyPrefers('backend-engineer'),
+    });
+    assert.equal(choose('ui-designer').agent, 'ui-designer');
+    assert.equal(choose('ui-designer').source, 'orchestrator');
+    assert.equal(choose('orchestrator').refused, true);
+    assert.equal(choose('orchestrator').reason, 'role_not_in_pool');
+  });
+
+  test('an audit choice outside the stage pool is refused with a named reason and no fallback', () => {
+    let calls = 0;
+    let role = resolveStageRole({
+      stage: 'audit',
+      pool: POOL,
+      roleChoice: { audit: { agent: 'qa-engineer', reason: 'test-only change' } },
       specialty: () => {
         calls += 1;
         return 'backend-engineer';

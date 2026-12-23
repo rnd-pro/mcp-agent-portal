@@ -1,3 +1,4 @@
+import { isOrchestratorAgent } from './project-orchestrators.js';
 import { boundedAnswer } from './run-answer-turns.js';
 
 export const ROLE_STAGES = Object.freeze(['execute', 'audit']);
@@ -74,7 +75,9 @@ export function mergeRoleChoice(existing, patch) {
 
 /**
  * Choose the agent of a stage and name where the choice came from.
- * Order: explicit argument, orchestrator choice (must be in the pool), assigned agent, specialty score, pool's first agent.
+ * Order: orchestrator choice, explicit argument, assigned agent, specialty score, pool's first agent. The pool of an
+ * execute stage is the set the board selects from on its own; the orchestrator may choose any specialist role there.
+ * The audit pool also limits the orchestrator's choice.
  * An audit never runs as any of the card's executors. A refusal names its reason instead of falling back.
  * @param {StageRoleInput} input
  * @returns {{ agent: string, source: string, reason: string } | { refused: true, reason: string, message: string }}
@@ -95,7 +98,11 @@ export function resolveStageRole({
     if (isAudit && executors.includes(choice.agent)) {
       return refusal(ROLE_REFUSALS.auditorIsExecutor, `The orchestrator chose ${choice.agent} to audit, but it executed this card. Choose a different auditor.`);
     }
-    if (pool.length && !pool.includes(choice.agent)) {
+    let connected = !pool.length || pool.includes(choice.agent);
+    if (!connected && !isAudit && isOrchestratorAgent(choice.agent)) {
+      return refusal(ROLE_REFUSALS.notInPool, `The ${choice.agent} role plans and decides; it does not execute cards. Choose a specialist role.`);
+    }
+    if (!connected && isAudit) {
       return refusal(ROLE_REFUSALS.notInPool, `The orchestrator chose ${choice.agent} for the ${stage} stage, but it is not connected to that stage. Connected: ${pool.join(', ') || 'none'}.`);
     }
     return { agent: choice.agent, source: 'orchestrator', reason: choice.reason };
