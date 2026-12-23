@@ -1,9 +1,8 @@
 // Delegation adapted to complexity, and the delegation limits of the resource policy on the board
 // (`modelRouting.delegation`, Agent Pool delegation-limits.js). A card whose complexity is one of
 // `skipPlanning` can use its task as the plan. Only the orchestrator requests execution.
-// The per-root convergence cap is the lower of the policy's limits and a board's own rootConvergence (the
-// board normalizer always fills it, with the same defaults), and the policy's spend limit bounds the
-// recorded cost under one root card.
+// The per-root convergence cap is the policy's limits, or a lower value the board sets itself in rootConvergence,
+// and the policy's spend limit bounds the recorded cost under one root card.
 import { delegationLimitsFor } from './resource-policy/delegation-policy.js';
 
 /**
@@ -35,16 +34,16 @@ function lowerLimit(boardValue, policyValue) {
 /**
  * The per-root convergence cap: per dimension the lower of the board's own value and the policy's.
  *
- * @param {object|undefined} boardOverride `automation.rootConvergence` of the board
+ * @param {object|undefined} boardOverride normalized `automation.rootConvergence` of the board
  * @param {{maxDepth: number, maxChildren: number, maxRuns: number}} limits
  * @returns {{depth: number, fanout: number, runCount: number}}
  */
 export function rootConvergenceLimits(boardOverride, limits) {
   let board = boardOverride && typeof boardOverride === 'object' ? boardOverride : {};
   return {
-    depth: lowerLimit(board.depth ?? board.max_depth, limits.maxDepth),
-    fanout: lowerLimit(board.fanout ?? board.max_fanout, limits.maxChildren),
-    runCount: lowerLimit(board.runCount ?? board.run_count, limits.maxRuns),
+    depth: lowerLimit(board.depth, limits.maxDepth),
+    fanout: lowerLimit(board.fanout, limits.maxChildren),
+    runCount: lowerLimit(board.runCount, limits.maxRuns),
   };
 }
 

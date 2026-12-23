@@ -4,6 +4,8 @@ export const ANSWER_TURN_SEPARATOR = '--- next turn of the same run ---';
 
 const TURN_BREAK = `\n\n${ANSWER_TURN_SEPARATOR}\n\n`;
 const CONTROL_LINE_PATTERN = /^[ \t]*(?:WORKFLOW_RESULT|WORKFLOW_RETURN|COMPLETION_PROOF|RELEASE_AUTH_PACKET|ESCALATION_[A-Z]+|WAIT_FOR|NEXT_STAGE)[ \t]*:/im;
+// Models decorate this line as Markdown: bold, code or a list item. The placeholder of the instruction is no reason.
+export const CONTINUE_RUNS_PATTERN = /^[ \t]*(?:(?:[-*+]|\d+[.)])[ \t]+)?([*_`]*)CONTINUE_RUNS[*_`]*[ \t]*:[*_`]*[ \t]*([^\s<*_`].*)$/im;
 
 /**
  * The texts of a final answer's turns, oldest first.
@@ -22,7 +24,7 @@ export function answerTurns(text) {
  */
 export function decidingTurn(text) {
   let turns = answerTurns(text);
-  return turns.findLast(turn => CONTROL_LINE_PATTERN.test(turn)) ?? turns.at(-1);
+  return turns.findLast(turn => CONTROL_LINE_PATTERN.test(turn) || CONTINUE_RUNS_PATTERN.test(turn)) ?? turns.at(-1);
 }
 
 /**

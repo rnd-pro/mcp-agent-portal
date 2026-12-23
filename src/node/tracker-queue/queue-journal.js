@@ -23,6 +23,8 @@ import { readStateJson } from '../../../packages/agent-pool-mcp/src/isolation/st
  * @property {number} [fingerprintVersion] how the fingerprint was computed (input-revision.js FINGERPRINT_VERSION)
  * @property {string[]} [inputFields] the input fields the fingerprint covers
  * @property {{ entry: JournalEntry | null }} [previous] for a claim intent: the entry it replaces
+ * @property {number} [writtenAt] for a claim intent: when its claim write returned within `maxWriteLagMs`; without it
+ *   the claim on the row is not trusted after a restart
  * @property {{ fingerprint: string, firstSeenAt: number }} [pending] an input edit that is still settling
  * @property {string} [lastStatus] the row status at the last poll
  * @property {string} [writtenStatus] the status this queue last wrote (never an event)

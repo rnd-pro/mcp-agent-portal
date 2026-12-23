@@ -181,6 +181,15 @@ export function parseClaim(value) {
   };
 }
 
+/**
+ * A claim cell without its claim: a shared notification column keeps the text below it.
+ * @param {string | undefined} value
+ * @returns {string}
+ */
+export function withoutClaim(value) {
+  return String(value ?? '').trim().split('\n').slice(1).join('\n').trim();
+}
+
 /** @returns {string} */
 export function newClaimToken() {
   return crypto.randomBytes(8).toString('hex');

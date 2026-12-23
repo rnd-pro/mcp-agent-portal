@@ -139,6 +139,7 @@ The source uses the installation's [Google Workspace](google-workspace.md) sign-
 - A claim is written into the row's claim field: `<workerId>@<installationId> #<token> until <ISO time>`. A claim past its time is free; a running task renews its claim every half lease.
 - With `compareAndSet` the claim is a single conditional write.
 - Without it the queue uses timed mutual exclusion: it reads the row, writes its claim within `maxWriteLagMs` (default 5 s), waits `settleMs` (default 15 s, must be longer), reads again and owns the task only if the row still holds its token. A claim write that took longer than `maxWriteLagMs` is withdrawn. Safety depends on the source honouring the freshness rule above.
+- After a restart the queue takes its own unstarted claim back only when its journal shows that the claim write was in time and the claim has not expired. Any other claim it left on a row (a stop before the journal recorded the write, or a journal of an older build) is withdrawn with a `claim_uncertain` alert, and a later poll claims the task again if it is still free. The withdrawal clears only this installation's claim, never text below it or another installation's claim. With `compareAndSet` the claim is always taken back.
 - A running installation that finds another live claim on its task raises a `claim_conflict` alert instead of overwriting it.
 
 ## Deduplication
@@ -188,6 +189,6 @@ The owner can hold new claims at runtime, without a config change or a restart. 
 - `POST /api/tracker-queue/pause` and `POST /api/tracker-queue/resume` do the same from the portal's own page on this machine; they answer with the queue status, and with 409 where no queue runs. No agent tool exposes them.
 - The pause is saved as `owner-pause.json` in the tracker queue's state folder (`tracker-queue/` in `PORTAL_STATE_DIR`), so it holds through a restart until resumed. A file that cannot be read stops the queue from starting, because resuming on a guess could take tasks the owner held back.
 - A resume clears the file. When no poll is running, the queue polls at once and claims a ready row without waiting for the next interval. When a poll is running, the resume applies to the claims that poll has not yet made.
-- A claim this installation already made before a restart or an update is adopted and started, also while the pause holds.
+- A claim this installation already made before a restart or an update is adopted and started, also while the pause holds. A claim that has to be withdrawn instead (see [Claims](#claims)) is not made again until the pause ends.
 - A pause that arrives during a poll can let through the claim being taken at that moment; the remaining tasks of that poll are held.
 - Skipped tasks are reported in the poll result with reason `paused` and their rows are not written.
