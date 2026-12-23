@@ -197,7 +197,8 @@ const SERVICE_OWNED_CARD_METADATA = [
   'worktree', 'worktreeError', 'executedByAgents', 'implementedByAgents', 'handoff', 'pauseReasons',
   'independentAudit', 'publication', 'commitApproval', 'commitDecision', 'commitDecisionPending',
   'resultAudit', 'orchestratorReturns', 'ownerEscalation', 'orchestratorBlock',
-  'rootConvergenceBreached', 'dependencyDecision', 'humanAnswer', 'plan', 'auditPlan',
+  'rootConvergenceBreached', 'rootDecision', 'dependencyDecision', 'humanAnswer',
+  'workRevisedAt', 'enteredColumn', 'enteredColumnAt', 'plan', 'auditPlan',
   'reworkCycles', 'reworkProgress', 'testingDecision', 'checklist',
 ];
 const DEFAULT_EVENT_LIMIT = 50;
@@ -2210,7 +2211,9 @@ export function createWorkflowBoardService(opts = {}) {
     return sumRunsBudget(boardRuns(boardId));
   }
 
+  // A provider limit is a wait, and the recovery record only repeats the tasks of other runs.
   function chargesRootConvergenceRun(run) {
+    if (run?.providerLimit || isRecoveryRecord(run)) return false;
     if (textArray(run?.taskIds).length) return true;
     let tokens = Number(run?.tokens);
     return Number.isFinite(tokens) && tokens > 0;
@@ -2303,12 +2306,46 @@ export function createWorkflowBoardService(opts = {}) {
       .sort((a, b) => b.tokens - a.tokens);
   }
 
-  // The three monotonic per-root convergence dimensions for one root, fed to the iso evaluateRootConvergence
-  // gate. depth = the deepest decompose-nesting chain under the root (max ancestor hops among its members);
-  // fanout = total descendants sharing the root (the descendantsByRoot group size); runCount = cumulative
-  // runs charged anywhere in the root subtree. Each strictly increments on a fresh re-decompose wave
-  // (one more nesting level and/or sibling, and at least one new run), so the gate converges the otherwise
-  // unbounded happy-path loop. Shares the single rootIndex pass — one grouped walk per drive, not per root.
+  // Since when the runs of a root count, read from its stored cards and runs. Progress is a child card closed as
+  // done, the first audit PASS of a revision, an owner answer or a task revision. `decision` is the orchestrator turn
+  // the board gave the root at the limit after that progress; its one continuation counts the runs anew.
+  function rootRunWindow(board, root, index) {
+    let group = (index.descendantsByRoot.get(root) ?? []).filter(card => !isInternalOperationCard(card));
+    let parents = new Set(group.map(card => card.parentCardId));
+    let progressAt = 0;
+    let decision = null;
+    for (let card of group) {
+      let metadata = card.metadata ?? {};
+      let doneAt = card.id !== root && !parents.has(card.id) && isSuccessfulClose(board, card.columnId)
+        ? metadata.enteredColumnAt : 0;
+      progressAt = Math.max(progressAt, doneAt || 0, metadata.humanAnswer?.at || 0, metadata.workRevisedAt || 0);
+      if (metadata.rootDecision && !(metadata.rootDecision.at <= decision?.at)) {
+        decision = {
+          ...metadata.rootDecision,
+          cardId: card.id,
+        };
+      }
+    }
+    let passes = new Map();
+    for (let run of index.runsByRoot.get(root) ?? []) {
+      let { passedAt, artifactRevision } = run.auditRevision ?? {};
+      if (!passedAt) continue;
+      let key = `${run.cardId}:${artifactRevision}`;
+      passes.set(key, Math.min(passedAt, passes.get(key) ?? Infinity));
+    }
+    for (let passedAt of passes.values()) progressAt = Math.max(progressAt, passedAt);
+    if (decision?.at <= progressAt) decision = null;
+    return {
+      since: Math.max(progressAt, decision?.continuedAt ?? 0),
+      decision,
+    };
+  }
+
+  // The per-root convergence dimensions for one root, fed to the iso evaluateRootConvergence gate.
+  // depth = the deepest decompose-nesting chain under the root (max ancestor hops among its members);
+  // fanout = total descendants sharing the root (the descendantsByRoot group size); runCount = the charged runs
+  // anywhere in the root subtree since its last progress (rootRunWindow). A re-decompose wave without progress
+  // increments each of them, so the gate converges the loop. Shares the single rootIndex pass.
   function perRootConvergenceCounts(board, root, index = rootIndex(board.id)) {
     let { byId, descendantsByRoot, runsByRoot } = index;
     // Join barriers stay in descendantsByRoot for the cascade but are not work: no fanout, no depth.
@@ -2326,7 +2363,8 @@ export function createWorkflowBoardService(opts = {}) {
     };
     let depth = 0;
     for (let card of group) depth = Math.max(depth, depthOf(card));
-    let runCount = sumRunsBudget((runsByRoot.get(root) ?? []).filter(chargesRootConvergenceRun)).runCount;
+    let { since } = rootRunWindow(board, root, index);
+    let runCount = (runsByRoot.get(root) ?? []).filter(run => run.startedAt > since && chargesRootConvergenceRun(run)).length;
     return { depth, fanout: group.length, runCount };
   }
 
@@ -2340,13 +2378,12 @@ export function createWorkflowBoardService(opts = {}) {
   // Each limit is the lower of the board's rootConvergence and the resource policy's delegation limits,
   // and the policy's maxSpendUsd bounds the recorded cost of the root's runs (checked before admission;
   // a running run is not stopped).
-  function perRootConvergenceAvailable(board, card) {
-    let index = rootIndex(board.id);
+  function perRootConvergenceAvailable(board, card, index = rootIndex(board.id)) {
     let root = index.rootKeyOf(card);
     let counts = perRootConvergenceCounts(board, root, index);
     let limits = boardDelegationLimits(card.projectId);
-    let override = rootConvergenceLimits(board.automation?.rootConvergence ?? board.automation?.root_convergence, limits);
-    let result = evaluateRootConvergence(counts, override);
+    let boardLimits = normalizeWorkflowBoardAutomation(board.automation).rootConvergence;
+    let result = evaluateRootConvergence(counts, rootConvergenceLimits(boardLimits, limits));
     if (limits.maxSpendUsd !== null) {
       let spend = recordedSpend(index.runsByRoot.get(root) ?? []);
       counts.spendUsd = spend.costUsd;
@@ -2359,9 +2396,12 @@ export function createWorkflowBoardService(opts = {}) {
       }
     }
     if (result.ok) return { ok: true, root, limits: result.limits, counts, breaches: [] };
+    let ownLimit = result.breaches.some(breach => breach.dimension === 'runCount') && boardLimits?.runCount < limits.maxRuns
+      ? ` The board sets this run limit itself; the resource policy allows ${limits.maxRuns}.` : '';
     return {
       ok: false,
-      reason: `Root ${root} convergence cap reached: ${formatRootConvergenceBreaches(result.breaches)}.`,
+      reason: `Root ${root} convergence cap reached: ${formatRootConvergenceBreaches(result.breaches)}.${ownLimit}`,
+      ownLimit,
       root,
       limits: result.limits,
       counts,
@@ -2373,7 +2413,7 @@ export function createWorkflowBoardService(opts = {}) {
     return breaches
       .map((breach) => {
         if (breach.dimension === 'spendUsd') return `API-equivalent estimate $${breach.spent.toFixed(4)} of $${breach.limit}`;
-        let label = breach.dimension === 'runCount' ? 'runs' : breach.dimension;
+        let label = breach.dimension === 'runCount' ? 'runs since the last progress' : breach.dimension;
         return `${label} ${breach.spent}/${breach.limit}`;
       })
       .join(', ');
@@ -2629,8 +2669,10 @@ export function createWorkflowBoardService(opts = {}) {
       return { ok: false, reason: 'audit already passed for this card', automation };
     }
     let waiting = deriveCardWaiting(board, card, { now: now() });
+    let decidesOnLimit = automation.action === 'orchestrate' && rootDecisionDue(card);
     if (
       automation.action === 'orchestrate'
+      && !decidesOnLimit
       && decompositionCloseColumnIdForParent(board, card)
       && !waitingDrivesReengagement(waiting)
     ) {
@@ -2681,7 +2723,7 @@ export function createWorkflowBoardService(opts = {}) {
     // through here and strictly increments depth/fanout/runCount). A breach refuses admission; the daemon
     // sweep records the reason without changing the current stage.
     let rootConvergence = perRootConvergenceAvailable(board, card);
-    if (!rootConvergence.ok && !args.force) {
+    if (!rootConvergence.ok && !(decidesOnLimit && onlyRunsBreached(rootConvergence)) && !args.force) {
       return { ok: false, reason: rootConvergence.reason, automation, capacity, boardCapacity, occupancy, boardBudget, rootConvergence };
     }
     // An in-place orchestrator turn is read-only: a resting peer's pending change never blocks the decision.
@@ -3686,8 +3728,86 @@ export function createWorkflowBoardService(opts = {}) {
     };
   }
 
+  function onlyRunsBreached(verdict) {
+    return !verdict.ok && verdict.breaches.every(breach => breach.dimension === 'runCount');
+  }
+
+  // Whether the card still has its orchestrator turn at the run limit: no such turn completed since the board gave it.
+  function rootDecisionDue(card) {
+    let at = card.metadata?.rootDecision?.at;
+    return Boolean(at) && !storedRuns().some(run => run.cardId === card.id && isOrchestratorRun(run)
+      && run.status === 'completed' && run.startedAt >= at);
+  }
+
+  // At the run limit the orchestrator decides once: on the root while it is open, else on the first open card below it.
+  // `cardId` is the card that decides, null while the root cannot start a turn; `grant` says the turn is still to give.
+  // Null when no turn is left: the root made no progress since the last one.
+  function rootDecisionTurn(board, root, group, index, classifier) {
+    let { decision } = rootRunWindow(board, root, index);
+    let decider = decision && index.byId.get(decision.cardId);
+    if (decider && !rootDecisionDue(decider)) return null;
+    if (decider && !classifier.isTerminal(decider.columnId)) return { cardId: decider.id };
+    let open = group.filter(card => !isInternalOperationCard(card) && !classifier.isTerminal(card.columnId));
+    let rootCard = open.find(card => card.id === root);
+    let candidate = (rootCard ? [rootCard] : open).find(card => {
+      let block = card.metadata?.orchestratorBlock;
+      return !activeRunForCard(card.id) && !heldByPause(card.id) && (!block || block.cause === 'root_convergence')
+        && !card.metadata?.awaitingHuman && card.columnId !== decisionColumnId(board)
+        && card.metadata?.escalation?.kind !== 'needs_human';
+    });
+    return {
+      cardId: candidate?.id ?? null,
+      grant: Boolean(candidate),
+    };
+  }
+
+  // The orchestrator turn at the run limit. It replaces the queued stage of the card and any wait for a dependency.
+  function rootDecisionOps(card, verdict, ts, principal) {
+    let detail = `${verdict.reason} No other run starts under this root until you decide in this turn. Name the cause and choose: `
+      + 'continue once with a line `CONTINUE_RUNS: <what changes now>` and the next stage, close work that is not worth '
+      + 'more runs, or ask the owner with `WORKFLOW_RESULT: needs_human`. Without that line the cards stay held.';
+    let metadata = { ...asObject(card.metadata) };
+    for (let key of ['orchestratorBlock', 'rootConvergenceBreached', 'orchestratorTurn']) delete metadata[key];
+    metadata.rootDecision = { at: ts };
+    if (normalizeWorkflowLifecycle(card.lifecycle) === 'blocked') {
+      delete metadata.dependencyBlock;
+      metadata.dependencyDecision = {
+        detail,
+        at: ts,
+      };
+    }
+    metadata.returns = coalesceReturnEvents(metadata.returns, normalizeWorkflowReturnEvent({
+      kind: 'discovered',
+      detail,
+    }, {
+      now: ts,
+      correlationId: card.id,
+      raisedBy: principal.label,
+      routed: true,
+      eventId: `run-limit-${card.id}-${card.version}`,
+    }));
+    return [
+      {
+        op: 'set',
+        path: `workflowCards/${card.id}`,
+        value: cardWithMetadata(card, { lifecycle: 'idle', metadata }, ts, principal),
+      },
+      ...queueEntryDropOps(stateGraph, card.id),
+    ];
+  }
+
+  // The tracker row shows this text to the owner.
+  function rootStoppedDetail(board, root, verdict, index) {
+    let [{ spent, limit }] = verdict.breaches;
+    let reason = rootRunWindow(board, root, index).decision?.reason;
+    return `"${index.byId.get(root).title}" stopped after ${spent} runs without progress (limit ${limit}).${verdict.ownLimit} `
+      + (reason ? `The orchestrator continued it once: ${reason}. ` : 'The orchestrator did not continue it. ')
+      + 'Answer what to change, or that it can be dropped.';
+  }
+
   // Guard the entire wave, including later children of a closed root. Admission still checks the
-  // live limits. Only one card receives the outcome for a given episode.
+  // live limits. A held card keeps its queue entry and its due turn, so a release continues it.
+  // Only one card receives the outcome for a given episode.
   function resolveRootConvergenceBreaches(boardId) {
     let board = ensureBoard(boardId);
     let classifier = classifyWorkflowGraph(board);
@@ -3697,13 +3817,17 @@ export function createWorkflowBoardService(opts = {}) {
     for (let [root, group] of index.descendantsByRoot) {
       let rootCard = index.byId.get(root);
       if (!rootCard) continue;
-      let verdict = perRootConvergenceAvailable(board, rootCard);
+      let verdict = perRootConvergenceAvailable(board, rootCard, index);
       let previous = group.find(card => card.metadata?.orchestratorBlock?.cause === 'root_convergence');
       if (verdict.ok && !previous) continue;
       let ts = now();
       let ops = [];
       let held = [];
-      let recipient = previous?.id;
+      let runsOnly = onlyRunsBreached(verdict);
+      let turn = runsOnly ? rootDecisionTurn(board, root, group, index, classifier) : null;
+      let detail = runsOnly && !turn ? rootStoppedDetail(board, root, verdict, index) : verdict.reason;
+      let recipient = turn?.cardId ?? previous?.id;
+      if (turn?.grant) ops.push(...rootDecisionOps(index.byId.get(turn.cardId), verdict, ts, principal));
       for (let card of [rootCard, ...group.filter(member => member.id !== root)]) {
         let block = card.metadata?.orchestratorBlock;
         if (verdict.ok) {
@@ -3717,18 +3841,23 @@ export function createWorkflowBoardService(opts = {}) {
           });
           continue;
         }
-        if (classifier.isTerminal(card.columnId) || activeRunForCard(card.id) || hasPausedRun(card.id)) continue;
+        if (card.id === turn?.cardId) continue;
         if (block || card.columnId === decisionColumnId(board) || card.metadata?.escalation?.kind === 'needs_human') continue;
-        let { breaches, counts, limits, reason } = verdict;
-        let marker = { root, at: ts, breaches, counts, limits };
-        let result = blockOrchestratorOps(card, reason, principal, ts,
-          { cause: 'root_convergence', root }, { rootConvergenceBreached: marker }, !recipient);
-        ops.push(...result.ops);
+        if (classifier.isTerminal(card.columnId) || activeRunForCard(card.id) || hasPausedRun(card.id)) continue;
+        let { breaches, counts, limits } = verdict;
+        let metadata = blockOrchestratorMetadata(card, detail, { cause: 'root_convergence', root }, ts, !turn && !recipient);
+        if (card.metadata?.orchestratorTurn) metadata.orchestratorTurn = card.metadata.orchestratorTurn;
+        metadata.rootConvergenceBreached = { root, at: ts, breaches, counts, limits };
+        ops.push({
+          op: 'set',
+          path: `workflowCards/${card.id}`,
+          value: cardWithMetadata(card, { metadata }, ts, principal),
+        });
         recipient ??= card.id;
         held.push(card.id);
       }
       if (ops.length) stateGraph.commit(ops, sourceForPrincipal(principal));
-      if (held.length) resolved.push({ cardId: recipient, root, breaches: verdict.breaches, held });
+      if (held.length || turn?.grant) resolved.push({ cardId: recipient, root, breaches: verdict.breaches, held });
     }
     return { ok: true, boardId: board.id, resolved };
   }
@@ -4700,6 +4829,10 @@ export function createWorkflowBoardService(opts = {}) {
         // A paused card starts no new work: its entry keeps its place until the card is resumed.
         if (heldByPause(entry.cardId)) {
           skipped.push({ admissionId: entry.admissionId, cardId: entry.cardId, reason: 'paused' });
+          continue;
+        }
+        if (stateGraph.get(`workflowCards/${entry.cardId}`)?.metadata?.orchestratorBlock?.cause === 'root_convergence') {
+          skipped.push({ admissionId: entry.admissionId, cardId: entry.cardId, reason: 'root_convergence' });
           continue;
         }
         // A full explicit limit is known here: the entry waits without an attempt, so it cannot spend the
@@ -6895,8 +7028,8 @@ export function createWorkflowBoardService(opts = {}) {
       });
   }
 
-  function blockOrchestratorOps(card, reason, principal, ts, marker, extra = {}, notify = true) {
-    let metadata = blockOrchestratorMetadata(card, reason, marker, ts, notify);
+  function blockOrchestratorOps(card, reason, principal, ts, marker, extra = {}) {
+    let metadata = blockOrchestratorMetadata(card, reason, marker, ts);
     let held = cardWithMetadata(card, {
       lifecycle: card.lifecycle === 'queued' || card.lifecycle === 'running' ? 'idle' : card.lifecycle,
       metadata: { ...metadata, ...extra },
@@ -7555,7 +7688,9 @@ export function createWorkflowBoardService(opts = {}) {
       if (cardRef.boardId !== board.id) continue;
       // Re-read fresh: earlier iterations' awaits may have let this card move since the loop snapshot.
       let card = getCard(cardRef.id);
-      if (!card || card.boardId !== board.id || card.metadata?.orchestratorBlock) continue;
+      // At the run limit of its root a card starts nothing, but the verdict of its finished audit is recorded.
+      let block = card?.metadata?.orchestratorBlock;
+      if (!card || card.boardId !== board.id || (block && block.cause !== 'root_convergence')) continue;
       let cardRuns = getRunsForCard(card.id);
       if (cardRuns.some(run => RUNNING_RUN_STATUSES.has(run.status))) continue;
       // Active recovery (blocked / lost lease / mid-recovery) means the card is not cleanly finished.
@@ -7723,6 +7858,14 @@ export function createWorkflowBoardService(opts = {}) {
               signed.artifactRevision = reviewed.artifactRevision;
               checks = { ...checks, audit: signed };
               cardOps.push(checksSetOp(card.id, checks, runtimeNow, principal));
+            }
+            if (freshRunPass && currentReview && !reviewed.passedAt) {
+              let auditRevision = { ...reviewed, passedAt: runtimeNow };
+              cardOps.push({
+                op: 'set',
+                path: `workflowRuns/${latestFinished.id}`,
+                value: { ...latestFinished, auditRevision },
+              });
             }
             if (runVerdict === 'pass' && currentReview && (!cardWorktree(latestCard) || !needsPublish)) {
               latestCard = {
@@ -9037,6 +9180,19 @@ export function createWorkflowBoardService(opts = {}) {
           if (resumableInterruption) resumeMeta.resumeCount = resumeCount + 1;
           else delete resumeMeta.resumeCount;
           if (isOrchestrateRun && !resumableInterruption) delete resumeMeta.dependencyDecision;
+          // The orchestrator continues past the run limit once, with its reason (rootDecisionOps).
+          let { rootDecision } = resumeMeta;
+          let continued = isOrchestratorRun(run) && nextStatus === 'completed' && rootDecision && !rootDecision.continuedAt
+            && run.startedAt >= rootDecision.at
+            && workerDecisionText(run, runtimeTasks)?.match(/^CONTINUE_RUNS: *(\S.*)$/m);
+          if (continued) {
+            resumeMeta.rootDecision = {
+              ...rootDecision,
+              continuedAt: completedAt ?? currentNow,
+              reason: continued[1].trim(),
+              runId: run.id,
+            };
+          }
           nextMetadata = resumeMeta;
         }
 
@@ -12353,6 +12509,7 @@ export function createWorkflowBoardService(opts = {}) {
         workRevision: affectsWork ? revision : workRevisionOf(card) ?? revision,
         fingerprint: textOrNull(args.fingerprint) ?? tracker.fingerprint ?? null,
       },
+      ...(affectsWork && principal.kind !== 'agent' ? { workRevisedAt: ts } : {}),
     };
     if (wake) {
       metadata.ownerAnswer = {

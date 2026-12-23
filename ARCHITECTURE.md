@@ -261,7 +261,8 @@ Orchestrators order cards themselves with `link_dependency`, `transition` and `d
 the verified task binding and decides in one place (`src/node/workflow-card-ordering.js`): MAIN orders the cards below its
 global tasks in every project, a project orchestrator the cards of its own project. An order restarts an undecided card
 once; a second stop goes to the parent card and waits for new input. A root
-convergence guard retains the entire wave, including children created after the original breach. See [board
+convergence guard retains the entire wave, including children created after the original breach. Its run limit counts
+only the runs since the last progress and gives the orchestrator one turn to decide. See [board
 decisions and recovery](docs/autonomous-board-worktrees.md#who-decides-the-next-stage).
 
 One exception is off by default and set per board: while an executor has open checklist items, the board resumes it

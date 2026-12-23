@@ -473,17 +473,17 @@ describe('workflow board MCP tool', () => {
     // decompose: re-engaged orchestrator may decompose another wave; the per-root cap converges it.
     assert.match(help.actions.decompose.description, /another wave/i);
     assert.match(help.actions.decompose.description, /rootConvergence/);
-    // decompose: the re-armable per-wave join is named (decomposeWaveSeq) and a breach leaves the wave intact.
+    // decompose: the re-armable per-wave join is named (decomposeWaveSeq) and what the cap counts.
     assert.match(help.actions.decompose.description, /decomposeWaveSeq/);
-    assert.match(help.actions.decompose.description, /guarded return/i);
+    assert.match(help.actions.decompose.description, /runs since the last progress/i);
     // orchestrate: a live child's typed return now reaches the parent before full join.
     assert.match(help.actions.orchestrate.description, /before all children settle/i);
     assert.match(help.actions.orchestrate.description, /realization rollup/i);
     // update_board: always-on per-root convergence cap, independent of the optional cost budget.
     assert.match(help.actions.update_board.description, /rootConvergence/);
-    assert.match(help.actions.update_board.description, /always-on/i);
-    assert.match(help.actions.update_board.description, /preserve the root and its children/i);
-    assert.match(help.actions.update_board.description, /stop automatic retries/i);
+    assert.match(help.actions.update_board.description, /always on/i);
+    assert.match(help.actions.update_board.description, /one turn: continue once with a CONTINUE_RUNS/);
+    assert.match(help.actions.update_board.description, /stay held in their stages/i);
     // get_board projection carries the per-root realization rollup.
     assert.match(help.actions.get_board.description, /realization/i);
 
