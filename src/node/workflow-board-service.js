@@ -3513,8 +3513,7 @@ export function createWorkflowBoardService(opts = {}) {
       // only fires on a status transition, so an already-failed upstream at link time never escalates
       // until the 24h tick). Apply the edge's policy now: release marks the edge satisfied,
       // cancel_self cancels the dependent, block_and_escalate raises needs_decision. After resolution
-      // the dependent's state may change, so re-read it before the satisfaction check below.
-      let resolvedAny = false;
+      // the dependent's state may change, so re-read it before the next edge and the satisfaction check below.
       for (let dep of cardDependsOn(live)) {
         if (releasedEdges.has(dep.cardId)) continue;
         let upstream = stateGraph.get(`workflowCards/${dep.cardId}`);
@@ -3530,15 +3529,15 @@ export function createWorkflowBoardService(opts = {}) {
         } else {
           escalateBlockedDependent(board, live, principal, detail, 'Decide whether to release, reroute, or cancel the dependent.');
         }
-        resolvedAny = true;
-      }
-      if (resolvedAny) {
-        let refreshed = stateGraph.get(`workflowCards/${card.id}`);
-        // cancel_self moved the card off `blocked` (to its terminal column) — nothing more to do.
-        if (!refreshed || normalizeWorkflowLifecycle(refreshed.lifecycle) !== 'blocked') continue;
-        live = clone(refreshed);
+        live = clone(stateGraph.get(`workflowCards/${card.id}`));
+        // Cancelled, or returned to the orchestrator: the other edges have nothing left to decide.
+        if (normalizeWorkflowLifecycle(live?.lifecycle) !== 'blocked') {
+          live = null;
+          break;
+        }
         releasedEdges = releasedEdgesFor(live);
       }
+      if (!live) continue;
       if (allDependenciesSatisfied(live, board, classifier, releasedEdges)) {
         // A satisfied JOIN card is not work to admit — it is a coordination barrier. Its release
         // wakes the owner through the return-loop (mint a `completed` return onto the owner) and

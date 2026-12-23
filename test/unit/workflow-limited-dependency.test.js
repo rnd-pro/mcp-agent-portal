@@ -191,6 +191,50 @@ describe('a card its provider limited', () => {
     }
   });
 
+  // `c` depends on `x`, which failed, and then on `b`, whose run ended at the same time. Two passes follow.
+  async function twoUpstreamsEnd(policy, limit) {
+    let board = await limitedBoard();
+    let { service, sg, clock } = board;
+    service.createOrUpdateCard({ ...item('x', 'docs'), columnId: 'ideas', actor: 'test' });
+    service.linkDependency({ cardId: 'c', dependsOn: [{ cardId: 'x', onUpstreamFailure: policy }] }, HUMAN);
+    let edge = id => board.card('c').dependsOn.find(({ cardId }) => cardId === id);
+    board.patchCard('c', { dependsOn: [edge('x'), edge('b')] });
+    let ended = { ...board.runOf('b'), status: 'error', completedAt: clock.value };
+    sg.commit([
+      { op: 'set', path: `workflowRuns/${ended.id}`, value: { ...ended, providerLimit: limit ? { until: clock.value + limit } : null } },
+      { op: 'set', path: 'workflowRuns/run-x', value: { ...ended, id: 'run-x', cardId: 'x', taskIds: [], providerLimit: null } },
+    ], 'test');
+    let events = () => Object.values(sg.get('workflowTransitions')).filter(({ cardId }) => cardId === 'c');
+    let before = events().length;
+    service.releaseDependencies(board.board.id);
+    let first = board.card('c');
+    clock.value += MINUTE;
+    service.releaseDependencies(board.board.id);
+    return { first, card: board.card('c'), events: events().slice(before) };
+  }
+
+  it('leaves the decision about another, failed upstream as it was made', async () => {
+    let cancelled = await twoUpstreamsEnd('cancel_self', 6 * HOUR);
+    assert.equal(cancelled.first.metadata.resolution?.status, 'cancelled');
+    assert.equal(cancelled.events.length, 1);
+
+    let returned = await twoUpstreamsEnd('block_and_escalate', 6 * HOUR);
+    assert.match(returned.first.metadata.dependencyDecision?.detail ?? '', /Upstream dependency x/);
+    assert.equal(returned.first.metadata.dependencyBlock, undefined);
+    assert.equal(returned.events.length, 1);
+
+    let released = await twoUpstreamsEnd('release', 6 * HOUR);
+    assert.deepEqual(released.first.metadata.dependencyBlock.releasedEdges, ['x']);
+    assert.ok(released.first.metadata.dependencyBlock.limitedMs > 0);
+    assert.equal(released.card.lifecycle, 'blocked');
+  });
+
+  it('stays cancelled when a second upstream has failed too', async () => {
+    let { card, events } = await twoUpstreamsEnd('cancel_self', 0);
+    assert.equal(card.metadata.resolution?.status, 'cancelled');
+    assert.equal(events.length, 1);
+  });
+
   it('can be deleted while its restart is queued', async () => {
     let board = await limitedBoard();
     let { service } = board;
