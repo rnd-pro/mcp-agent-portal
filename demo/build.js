@@ -16,6 +16,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { build as bundle } from 'esbuild';
+import { skeleton } from './mock-data.js';
 
 let __dirname = path.dirname(fileURLToPath(import.meta.url));
 let ROOT = path.join(__dirname, '..');
@@ -189,8 +190,25 @@ mockSrc = mockSrc.replace(/__SUBREADME:([^_]+)__/g, (_match, relPath) => {
 
 fs.mkdirSync(path.join(DIST, 'demo'), { recursive: true });
 fs.writeFileSync(path.join(DIST, 'demo', 'mock-data.js'), mockSrc);
-copyFile(path.join(ROOT, 'demo', 'demo-adapter.js'), path.join(DIST, 'demo', 'demo-adapter.js'));
-copyFile(path.join(ROOT, 'demo', 'mock-git-changes.js'), path.join(DIST, 'demo', 'mock-git-changes.js'));
+for (let name of ['demo-adapter.js', 'demo-routes.js', 'mock-board.js', 'mock-git-changes.js', 'mock-settings.js']) {
+  copyFile(path.join(ROOT, 'demo', name), path.join(DIST, 'demo', name));
+}
+
+// The source files of the demo project tree, so that the code view reads them from the demo itself
+let listedFiles = [skeleton.f, skeleton.a]
+  .flatMap((folders) => Object.entries(folders))
+  .flatMap(([dir, names]) => names.map((name) => path.posix.join(dir, name)));
+let sourceFiles = [...new Set([...listedFiles, ...Object.keys(skeleton.X), ...Object.values(skeleton.n).map((item) => item.f)])]
+  .filter((file) => fs.statSync(path.join(ROOT, file), { throwIfNoEntry: false })?.isFile());
+for (let file of sourceFiles) {
+  if (!fs.existsSync(path.join(DIST, file))) copyFile(path.join(ROOT, file), path.join(DIST, file));
+}
+let sourcesSrc = fs.readFileSync(path.join(ROOT, 'demo', 'mock-sources.js'), 'utf-8');
+fs.writeFileSync(
+  path.join(DIST, 'demo', 'mock-sources.js'),
+  sourcesSrc.replace('/* __SOURCE_FILES__ */', () => sourceFiles.map((file) => JSON.stringify(file)).join(', ')),
+);
+console.log(`    project sources: ${sourceFiles.length} files`);
 
 // ── Step 4: Copy static assets ──────────────────────────────────
 console.log('  → Copying static assets');
@@ -339,7 +357,6 @@ let indexHtml = `<!DOCTYPE html>
 <meta property="og:title" content="Agent Portal — Live Demo">
 <meta property="og:description" content="Interactive demo of the unified AI agent control plane. Explore MCP tools, multi-agent orchestration, and real-time monitoring.">
 <meta property="og:type" content="website">
-\t<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap">
 \t<link rel="stylesheet" href="${iconsCssPath}">
 \t<link rel="stylesheet" href="${themeCssPath}">
 \t<link rel="stylesheet" href="${styleCssPath}">
@@ -349,20 +366,7 @@ ${importMapJson}
 <script type="module" src="${basePath}demo/demo-adapter.js"></script>
 </head>
 <body>
-<div class="app-shell">
-<header class="app-topbar">
-<div class="topbar-left">
-<span class="material-symbols-outlined" style="font-size:20px;color:var(--project-accent,var(--sn-sys-accent))">hub</span>
-<span class="app-title">Agent Portal</span>
-</div>
-<div class="topbar-center" style="position: absolute; left: 50%; transform: translateX(-50%); font-family: 'SF Mono', monospace; font-size: 11px; color: var(--sn-sys-on-surface-dim); display: flex; align-items: center; gap: 6px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 40vw;">
-  <span class="material-symbols-outlined" style="font-size: 14px;">folder_open</span>
-  <span id="active-project-path">Workspace not selected</span>
-</div>
-</header>
-<project-tabs></project-tabs>
-<div id="main-layout" class="app-workspace" data-workspace-host></div>
-</div>
+<app-shell class="app-shell"></app-shell>
 <script type="module" src="${basePath}web/app.js"></script>
 </body>
 </html>`;

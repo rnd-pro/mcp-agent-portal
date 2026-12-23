@@ -163,6 +163,13 @@ async function connectPage(url) {
   return {
     send,
     delay,
+    /**
+     * @param {string} method DevTools event; one listener per event
+     * @param {(params: any) => void} listener
+     */
+    on(method, listener) {
+      listeners.set(method, listener);
+    },
     async evaluate(expression) {
       let result = await send('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true });
       if (result.exceptionDetails) throw new Error(result.exceptionDetails.exception?.description || result.exceptionDetails.text);

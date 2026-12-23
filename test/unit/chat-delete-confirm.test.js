@@ -1,6 +1,7 @@
 // Chat delete from the chat sidebar and from the chat list, under linkedom with the app dialog and a stubbed fetch.
 // Before: the sidebar deleted at once without asking, and the list cleared the active chat and said nothing when the
 // server refused the delete.
+// Also the default chat of the sidebar, which needs the same environment.
 import { afterEach, before, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { parseHTML } from 'linkedom';
@@ -144,4 +145,44 @@ describe('chat delete', () => {
 
 process.on('exit', () => {
   globalThis.fetch = realFetch;
+});
+
+describe('chat sidebar default chat', () => {
+  // Before: on Home without a global chat the sidebar rejected its own default, a project chat, and announced it
+  // again from the listeners of that announcement until the stack overflowed.
+  it('announces a project chat as the Home default once', async (t) => {
+    let { state, events } = await import('../../web/dashboard-state.js');
+    let { ChatSidebar: Sidebar } = await import('../../web/components/ChatSidebar/ChatSidebar.js');
+    let check = () => Sidebar.prototype._ensureRouteActiveChat.call({
+      _ensureMainChat() {},
+    });
+    let announced = [];
+    let onActiveChat = (event) => {
+      announced.push(event.detail.id);
+      if (announced.length < 5) check();
+    };
+    let { hash } = globalThis.location;
+    let before = { ...state };
+    t.after(() => {
+      events.removeEventListener('active-chat-changed', onActiveChat);
+      globalThis.location.hash = hash;
+      Object.assign(state, before);
+    });
+    globalThis.location.hash = '#dashboard';
+    Object.assign(state, {
+      activeProjectId: null,
+      activeChatId: null,
+      chats: [{ id: 'proj-chat', name: 'Feature chat', projectId: 'p1' }],
+    });
+    events.addEventListener('active-chat-changed', onActiveChat);
+
+    check();
+    check();
+    assert.deepEqual(announced, ['proj-chat']);
+    assert.equal(state.activeChatId, 'proj-chat');
+
+    state.chats = [];
+    check();
+    assert.equal(state.activeChatId, null, 'a chat that is gone leaves the selection');
+  });
 });

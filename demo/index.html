@@ -8,7 +8,6 @@
 <meta property="og:title" content="Agent Portal — Live Demo">
 <meta property="og:description" content="Interactive demo of the unified AI agent control plane. Explore MCP tools, multi-agent orchestration, and real-time monitoring.">
 <meta property="og:type" content="website">
-	<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap">
 	<link rel="stylesheet" href="/packages/symbiote-ui/icons/material-symbols.css">
 	<link rel="stylesheet" href="../packages/symbiote-ui/themes/default-provider.css">
 	<link rel="stylesheet" href="../web/style.css">
@@ -77,20 +76,7 @@
 <script type="module" src="./demo-adapter.js"></script>
 </head>
 <body>
-<div class="app-shell">
-<header class="app-topbar">
-<div class="topbar-left">
-<span class="material-symbols-outlined" style="font-size:20px;color:var(--project-accent,var(--sn-sys-accent))">hub</span>
-<span class="app-title">Agent Portal</span>
-</div>
-<div class="topbar-center" style="position: absolute; left: 50%; transform: translateX(-50%); font-family: 'SF Mono', monospace; font-size: 11px; color: var(--sn-sys-on-surface-dim); display: flex; align-items: center; gap: 6px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 40vw;">
-  <span class="material-symbols-outlined" style="font-size: 14px;">folder_open</span>
-  <span id="active-project-path">Workspace not selected</span>
-</div>
-</header>
-<project-tabs></project-tabs>
-<div id="main-layout" class="app-workspace" data-workspace-host></div>
-</div>
+<app-shell class="app-shell"></app-shell>
 <script type="module" src="../web/app.js"></script>
 </body>
 </html>

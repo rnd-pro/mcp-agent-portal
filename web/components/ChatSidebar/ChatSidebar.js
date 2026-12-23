@@ -194,13 +194,16 @@ export class ChatSidebar extends ChatSidebarShell {
         && (!projectId ? !activeChat.projectId : activeChat?.projectId === projectId)
       );
       if (scopeMatches) return;
-      dashState.activeChatId = null;
     }
     let chats = (dashState.chats || []).filter((chat) => (
       !projectId || chat.projectId === projectId
     ));
     let chat = selectDefaultChat(chats, projectId);
+    // Without a global chat the Home default is a project chat, which the scope check above rejects. It is already
+    // announced: a second event would re-enter this method from its own listeners without end.
+    if (chat?.id && chat.id === dashState.activeChatId) return;
     if (!chat?.id) {
+      dashState.activeChatId = null;
       if (!projectId && !this._ensuringMain) this._ensureMainChat();
       return;
     }
