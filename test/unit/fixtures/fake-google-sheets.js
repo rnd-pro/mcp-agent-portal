@@ -201,10 +201,10 @@ export function createFakeGoogle({ spreadsheetId, sheet, grid, history, timeZone
     return state.grid[row - 1]?.[column - 1] ?? '';
   }
 
-  function setCell(row, column, value) {
+  function setCell(row, column, value, grid = state.grid) {
     if (row > state.rowCount) throw new Error(`fake sheets: row ${row} exceeds the grid of ${state.rowCount} rows`);
-    while (state.grid.length < row) state.grid.push([]);
-    let cells = state.grid[row - 1];
+    while (grid.length < row) grid.push([]);
+    let cells = grid[row - 1];
     while (cells.length < column) cells.push('');
     cells[column - 1] = value;
   }
@@ -222,17 +222,23 @@ export function createFakeGoogle({ spreadsheetId, sheet, grid, history, timeZone
     return trimRow((row ?? []).map(displayed));
   }
 
-  function width() {
-    return Math.max(1, ...state.grid.map(row => row.length));
+  function width(grid = state.grid) {
+    return Math.max(1, ...grid.map(row => row.length));
+  }
+
+  function gridOf(name) {
+    if (name === tab) return state.grid;
+    return name === '\'History\'' ? state.history : null;
   }
 
   function rowRange(range) {
     let match = /^(.*)!(\d+):(\d+)$/.exec(range);
-    if (!match || match[1] !== tab) throw new Error(`fake sheets: unexpected range ${range}`);
+    let grid = match && gridOf(match[1]);
+    if (!grid) throw new Error(`fake sheets: unexpected range ${range}`);
     let row = Number(match[2]);
-    let values = displayedRow(state.grid[row - 1]);
+    let values = displayedRow(grid[row - 1]);
     return {
-      range: `${tab}!A${row}:${columnLetter(width())}${row}`,
+      range: `${match[1]}!A${row}:${columnLetter(width(grid))}${row}`,
       ...(values.length ? { values: [values] } : {}),
     };
   }
@@ -302,7 +308,7 @@ export function createFakeGoogle({ spreadsheetId, sheet, grid, history, timeZone
 
   function write(access, literal, cells) {
     editOnce('beforeNextWrite');
-    for (let { row, column, value } of cells) setCell(row, column, value);
+    for (let { row, column, value, history } of cells) setCell(row, column, value, history ? state.history : state.grid);
     state.writes.push({
       access,
       literal,
@@ -404,19 +410,22 @@ export function createFakeGoogle({ spreadsheetId, sheet, grid, history, timeZone
     }),
     update_spreadsheet(args) {
       let cells = args.requests.map(({ updateCells }) => {
-        if (updateCells?.start?.sheetId !== SHEET_ID) throw new Error('Invalid sheetId.');
+        let sheetId = updateCells?.start?.sheetId;
+        if (sheetId !== SHEET_ID && !(state.history && sheetId === SHEET_ID + 1)) throw new Error('Invalid sheetId.');
         let value = updateCells.rows[0].values[0].userEnteredValue;
         return {
           row: updateCells.start.rowIndex + 1,
           column: updateCells.start.columnIndex + 1,
           value: value.stringValue ?? value.numberValue ?? String(value.formulaValue ?? ''),
+          history: sheetId !== SHEET_ID,
           literal: !('formulaValue' in value) && updateCells.fields === 'userEnteredValue',
         };
       });
-      write('mcp', cells.every(cell => cell.literal), cells.map(({ row, column, value }) => ({
+      write('mcp', cells.every(cell => cell.literal), cells.map(({ row, column, value, history }) => ({
         row,
         column,
         value,
+        ...(history ? { history } : {}),
       })));
       return {
         content: {
@@ -644,11 +653,12 @@ export function createFakeGoogle({ spreadsheetId, sheet, grid, history, timeZone
       let body = JSON.parse(init.body);
       let cells = body.data.map((item) => {
         let match = /^(.*)!([A-Z]+)(\d+)$/.exec(item.range);
-        if (!match || match[1] !== tab) throw new Error(`fake sheets: unexpected range ${item.range}`);
+        if (!match || !gridOf(match[1])) throw new Error(`fake sheets: unexpected range ${item.range}`);
         return {
           row: Number(match[3]),
           column: columnNumber(match[2]),
           value: item.values[0][0],
+          ...(match[1] === tab ? {} : { history: true }),
         };
       });
       return storeWrite(() => write('rest', body.valueInputOption === 'RAW', cells));

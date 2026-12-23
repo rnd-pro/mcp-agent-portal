@@ -65,12 +65,15 @@ export function createQueueJournal(filePath, fence = null) {
   let writes = {};
   /** @type {string[]} names of the history tabs this queue has read, in lower case */
   let historySheets = [];
+  /** @type {Record<string, string[]>} the texts of the artifacts column that are the queue's own, by task */
+  let artifactTexts = {};
 
   function save() {
     writeJsonAtomic(filePath, {
       tasks: entries,
       ...(Object.keys(writes).length ? { writes } : {}),
       ...(historySheets.length ? { historySheets } : {}),
+      ...(Object.keys(artifactTexts).length ? { artifactTexts } : {}),
     });
   }
 
@@ -88,6 +91,7 @@ export function createQueueJournal(filePath, fence = null) {
       entries = stored.tasks ?? {};
       writes = stored.writes ?? {};
       historySheets = stored.historySheets ?? [];
+      artifactTexts = stored.artifactTexts ?? {};
     },
     /**
      * @param {string} taskId
@@ -131,6 +135,17 @@ export function createQueueJournal(filePath, fence = null) {
       if (!writes[taskId]) return;
       fence?.assertCurrent('settle a tracker write');
       delete writes[taskId];
+      save();
+    },
+    /** @param {string} taskId */
+    artifactTexts: taskId => artifactTexts[taskId] ?? [],
+    /**
+     * @param {string} taskId
+     * @param {string[]} texts
+     */
+    noteArtifactTexts(taskId, texts) {
+      fence?.assertCurrent('record a tracker artifacts text');
+      artifactTexts[taskId] = texts;
       save();
     },
     /** @param {string} name */

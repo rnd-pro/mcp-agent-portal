@@ -1,3 +1,4 @@
+import { taskArtifacts } from '../artifacts/artifact-index.js';
 import { createMainIntake, documentIdOf } from '../orchestration/main-intake.js';
 import { cardReport } from './board-progress.js';
 import { createRowProjects } from './row-project.js';
@@ -389,6 +390,10 @@ export function createBoardDispatcher(options) {
   }
 
   return {
+    artifacts(task) {
+      let { card } = heldCard(task);
+      return card && taskArtifacts(service.orchestration.stateGraph, card.id);
+    },
     locate(task, sessionId) {
       let { card, problem } = heldCard(task, sessionId);
       return {

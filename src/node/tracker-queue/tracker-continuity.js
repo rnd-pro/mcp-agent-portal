@@ -39,6 +39,12 @@ export function fencedSource(source, fence) {
       fence.assertCurrent('write a tracker row');
       return source.updateRow(rowKey, patch, guard, identity);
     },
+    ...(source.updateHistoryRow ? {
+      async updateHistoryRow(rowKey, patch, guard, identity) {
+        fence.assertCurrent('write a tracker history row');
+        return source.updateHistoryRow(rowKey, patch, guard, identity);
+      },
+    } : {}),
     ...(source.appendRow ? {
       async appendRow(patch, idField) {
         fence.assertCurrent('add a tracker row');
@@ -67,6 +73,7 @@ export function fencedDispatcher(dispatcher, fence) {
       return dispatcher.start(task);
     },
     status: (sessionId, task, state) => dispatcher.status(sessionId, task, state),
+    ...(dispatcher.artifacts ? { artifacts: task => dispatcher.artifacts(task) } : {}),
     ...(dispatcher.locate ? { locate: (task, sessionId) => dispatcher.locate(task, sessionId) } : {}),
     ...(dispatcher.applyEvent ? {
       applyEvent(sessionId, task, event) {

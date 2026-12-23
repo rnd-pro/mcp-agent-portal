@@ -13,23 +13,39 @@ function byCard(records) {
   return groups;
 }
 
+function taskOf(card, all) {
+  let seen = new Set([card.id]);
+  let current = card;
+  for (;;) {
+    let above = all[current.metadata?.rootCardId ?? current.parentCardId];
+    if (!above || seen.has(above.id)) return current;
+    seen.add(above.id);
+    current = above;
+  }
+}
+
+/**
+ * The results of a card and of the cards split from it, by the records alone: no file is looked at.
+ * @param {{ get: (path: string) => any }} stateGraph
+ * @param {string} cardId
+ * @returns {import('../../../types/artifacts.d.ts').IndexedArtifact[]}
+ */
+export function taskArtifacts(stateGraph, cardId) {
+  let all = stateGraph.get('workflowCards') ?? {};
+  let reviewSets = byCard(stateGraph.get('reviewSets'));
+  return Object.values(all)
+    .filter(card => card.id === cardId || taskOf(card, all).id === cardId)
+    .flatMap(card => cardArtifacts(card, {
+      reviewSets: reviewSets.get(card.id),
+    }));
+}
+
 /**
  * The results of all cards, derived from the state on every call.
  * @param {{ stateGraph: any, projectRoot: string }} context
  */
 export function createArtifactIndex({ stateGraph, projectRoot }) {
   let cards = () => stateGraph.get('workflowCards') ?? {};
-
-  function taskOf(card, all) {
-    let seen = new Set([card.id]);
-    let current = card;
-    for (;;) {
-      let above = all[current.metadata?.rootCardId ?? current.parentCardId];
-      if (!above || seen.has(above.id)) return current;
-      seen.add(above.id);
-      current = above;
-    }
-  }
 
   function recordsOf(card) {
     return {
