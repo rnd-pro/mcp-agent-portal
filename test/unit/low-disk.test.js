@@ -8,7 +8,7 @@ import { createSettingsRoutes } from '../../src/node/server/routes/settings-rout
 import { installBoardNotifier } from '../../web/common/board-notifier.js';
 import { configurePortalLocalization } from '../../web/common/localization.js';
 import { normalizeWorkflowBoardPayload } from '../../web/services/workflow-board.js';
-import { createNotificationDebouncer } from '../../packages/symbiote-ui/notifications/notification-queue.js';
+import { createNotificationDebouncer } from 'symbiote-ui/notifications';
 
 const GB = 1024;
 
