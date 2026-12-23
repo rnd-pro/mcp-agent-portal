@@ -611,6 +611,27 @@ describe('rework continuity, findings and timeout chat', () => {
     });
   });
 
+  it('a rework of a run that fell back to another provider does not resume its session', async () => {
+    let delegations = [];
+    let service = makeService(makeLedgerProxy(delegations));
+    let board = service.ensureBoard();
+    let cardId = makeExecuteCard(service, 'fell-back');
+    let firstRunId = await runFirstExecute(service, cardId);
+    let { sessionChatId, taskIds: [taskId] } = sg.get(`workflowRuns/${firstRunId}`);
+    sg.updateChatSession(sessionChatId, 'session-first');
+    let routing = { provider: 'kimi', model: 'kimi-code/k3', billing: 'unknown', fallback: true };
+    await service.reconcileWorkflowRuntimeTasks({}, new Map([[taskId, { id: taskId, status: 'done', completedAt: 1400, routing }]]));
+    let recorded = sg.get(`workflowRuns/${firstRunId}`).routing;
+    assert.deepEqual([recorded.provider, recorded.model], ['kimi', 'kimi-code/k3'], 'the run names the profile that ran');
+    sendToRework(service, cardId, firstRunId, { kind: 'rework', detail: 'Audit finding.' });
+
+    service.enqueueWorkItem(board, service.getCard(cardId), {});
+    await service.drainWorkflowQueue(board.id, {});
+
+    assert.equal(delegations[1].session_id, undefined);
+    assert.match(delegations[1].prompt, /Execute stage work item\./);
+  });
+
   it('a rework passes the acceptance criteria that changed since the executor run', async () => {
     let delegations = [];
     let service = makeService(makeLedgerProxy(delegations));

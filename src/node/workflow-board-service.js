@@ -162,7 +162,7 @@ import {
 import { auditVerdict, lastWorkflowResult, nextStageRequest } from './workflow-run-markers.js';
 import { boundedAnswer, decidingTurn } from './run-answer-turns.js';
 import { projectReviewFacts } from './workflow-review-facts.js';
-import { quotaExhaustion, runErrorText, threadBusy } from './workflow-run-error.js';
+import { providerLimitWait, quotaExhaustion, runErrorText, threadBusy } from './workflow-run-error.js';
 import { activeGroup, checkedModelChoice, executionOptions } from './resource-policy/execution-groups.js';
 import { groupTolerances } from './resource-policy/group-tolerances.js';
 import { createOwnerControls } from './owner-controls/owner-controls.js';
@@ -236,6 +236,9 @@ const DEFAULT_ESCALATION_BACKOFF_MS = 5 * 60 * 1000;
 // window keeps an exhausted-but-unterminable card visibly retrying at a bounded cadence.
 const MAX_ESCALATION_BACKOFF_MS = 60 * 60 * 1000;
 const INFRASTRUCTURE_FAILURE_LIMIT = 12;
+const DISTANT_RESET_MS = 15 * 60 * 1000;
+// A card in a long provider wait asks admission again this often, so it starts soon after a person clears the wait.
+const CAPACITY_RECHECK_MS = 15 * 60 * 1000;
 
 // The tolerances of the active group for the work of a run: its role's for an orchestrator turn, else the group's own.
 function runTolerances(run) {
@@ -2762,7 +2765,7 @@ export function createWorkflowBoardService(opts = {}) {
       priorityLabel: textOrNull(card.priority) ?? 'normal',
       enqueuedAt,
       queueEpoch,
-      notBefore: notBefore ?? opts.capacityWait?.retryAt ?? null,
+      notBefore: notBefore ?? recheckAt(opts.capacityWait),
       ...(opts.capacityWait ? { capacityWait: opts.capacityWait } : {}),
     };
     let queued = normalizeWorkflowCardInput({
@@ -5096,7 +5099,7 @@ export function createWorkflowBoardService(opts = {}) {
           value: {
             ...liveEntry,
             capacityWait,
-            notBefore: capacityWait.retryAt ?? liveEntry.notBefore ?? null,
+            notBefore: recheckAt(capacityWait) ?? liveEntry.notBefore ?? null,
           },
         });
       }
@@ -6392,16 +6395,17 @@ export function createWorkflowBoardService(opts = {}) {
 
     // A run that ended on an error of its environment (the provider's spent allowance, a refused sandbox call, a
     // thread another process holds) is not a failed attempt of the card: it gives the attempt back, so the cap counts
-    // only turns that ran. Such a retry waits (the provider's reset time for a spent allowance, else a backoff that
+    // only turns that ran. Such a retry waits (minutes for a text about a spent allowance, else a backoff that
     // doubles with every earlier failure) and is bounded by INFRASTRUCTURE_FAILURE_LIMIT earlier failures, after which
-    // the attempts count again.
-    let quota = quotaExhaustion(errorText, currentNow);
+    // the attempts count again. A limit with a distant reset never counts: Agent Pool holds the next run until then.
     let tolerances = groupTolerances(isOrchestratorRun(run) ? 'orchestrate' : cardColumnAction(board, card));
     let earlierFailures = existing?.history?.length ?? 0;
-    let environmentFailure = Boolean(errorText) && earlierFailures < (tolerances.environmentFailureLimit ?? INFRASTRUCTURE_FAILURE_LIMIT);
-    let waitUntil = quota?.retryAt
+    let limitWait = providerLimitWait(run, runtimeTasks);
+    let limited = limitWait !== null;
+    let environmentFailure = limitWait >= DISTANT_RESET_MS || (limited || Boolean(errorText)) && earlierFailures < (tolerances.environmentFailureLimit ?? INFRASTRUCTURE_FAILURE_LIMIT);
+    let waitUntil = (limited ? null : quotaExhaustion(errorText, currentNow)?.retryAt)
       ?? (environmentFailure ? threadBusy(errorText, currentNow)?.retryAt : null)
-      ?? (environmentFailure
+      ?? (limited || environmentFailure
         ? currentNow + Math.min((tolerances.backoffMs ?? DEFAULT_ESCALATION_BACKOFF_MS) * 2 ** earlierFailures, tolerances.maxBackoffMs ?? MAX_ESCALATION_BACKOFF_MS)
         : null);
     let history = [
@@ -8811,7 +8815,16 @@ export function createWorkflowBoardService(opts = {}) {
           // sees a child's completed|failed (or carried intermediate) result before a full-join wake.
           // Non-actionable progress/partial is skipped; deterministic eventId + coalesce dedup any
           // re-route. Owner op rides the SAME reconcile commit batch (ops below at the pass commit).
-          if (mintedReturn.actionable && textOrNull(latestCard.parentCardId)) {
+          // A child that hit a provider limit is waiting, not failed: its parent is told only when nothing restarts it.
+          let waitsForLimit = nextStatus !== 'completed' && escalationDelta?.status === 'raised'
+            && normalizeWorkflowBoardAutomation(board.automation).recovery === 'auto'
+            && providerLimitWait(run, runtimeTasks) !== null
+            && autoOrchestrationCandidate(board, {
+              ...latestCard,
+              columnId: nextColumnId,
+              metadata: withOrchestratorTurn(nextMetadata, '', currentNow),
+            }).ok;
+          if (mintedReturn.actionable && textOrNull(latestCard.parentCardId) && !waitsForLimit) {
             routeReturnToParent(latestCard.parentCardId, mintedReturn, currentNow, principal, ownerReturnDrafts);
           }
         }
@@ -10787,7 +10800,8 @@ export function createWorkflowBoardService(opts = {}) {
   }
 
   // Rework resumes the previous executor session only when it is compatible; the record says why not.
-  // An unpinned route resolves through the same policy, so it keeps the model the executor ran with.
+  // An unpinned route resolves through the same policy, so it keeps the model the executor ran with,
+  // unless that run fell back to another provider.
   function executorContinuity(previous, { agent, cwd, model }) {
     let previousChat = stateGraph.getChat(previous.sessionChatId ?? previous.chatId) ?? null;
     let previousModel = previous.routing?.model ?? previousChat?.model ?? null;
@@ -10798,7 +10812,7 @@ export function createWorkflowBoardService(opts = {}) {
         cwd: previous.workingDir ?? null,
         sessionId: previousChat?.sessionId ?? null,
       },
-      current: { agent, model: model ?? previousModel, cwd },
+      current: { agent, model: model ?? (previous.routing?.fallback ? null : previousModel), cwd },
     });
   }
 
@@ -11665,6 +11679,10 @@ export function createWorkflowBoardService(opts = {}) {
         capacityWait: capacityWaitRecord(entry.capacityWait, refusal),
       },
     }], sourceForPrincipal(daemonPrincipal()));
+  }
+
+  function recheckAt(capacityWait) {
+    return capacityWait?.retryAt ? Math.min(capacityWait.retryAt, now() + CAPACITY_RECHECK_MS) : null;
   }
 
   // The queue entry's record of a capacity wait: why, since when, how many attempts, when to retry.

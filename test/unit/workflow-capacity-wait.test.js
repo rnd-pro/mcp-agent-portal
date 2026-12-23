@@ -275,6 +275,33 @@ describe('workflow board: resource waiting is not failure (F2)', () => {
     assert.equal(service.getCard(cooling.id).lifecycle, 'running');
   });
 
+  it('asks admission again within minutes, so a card starts soon after a person clears a long wait', async () => {
+    let card = readyCard('cleared');
+    enqueue(card);
+    let until = clock + 5 * 3_600_000;
+    pool.answer = refusalResult('claude quota window is used up', { reason: 'quota', until });
+    await service.drainWorkflowQueue(board.id, {});
+    assert.equal(waitingOf(card.id).dueAt, until, 'the card shows the real reset');
+    pool.answer = null;
+    clock += 15 * 60_000;
+    await service.drainWorkflowQueue(board.id, {});
+    assert.equal(service.getCard(card.id).lifecycle, 'running');
+  });
+
+  it('starts a card of another provider in the pass where one provider quota is used up', async () => {
+    let limited = readyCard('limited', { priority: 'high', projectId: 'quota-a', provider: 'claude', model: 'claude-sonnet-5-5' });
+    let other = readyCard('other', { priority: 'low', projectId: 'quota-b', provider: 'codex', model: 'gpt-5.5' });
+    enqueue(limited);
+    enqueue(other);
+    pool.answer = args => (args.route?.provider ?? args.provider) === 'claude'
+      ? refusalResult('quota window is used up', { reason: 'quota', until: COOLDOWN_UNTIL })
+      : null;
+    clock = COOLDOWN_UNTIL - 10_000;
+    await service.drainWorkflowQueue(board.id, {});
+    assert.equal(entryOf(limited.id).capacityWait.reason, 'quota');
+    assert.equal(service.getCard(other.id).lifecycle, 'running');
+  });
+
   it('stops the pass on a host-wide refusal, keeping priority order and places', async () => {
     // Two projects: one project's cards share one orchestrator session and run one turn at a time.
     let low = readyCard('low', { priority: 'low', projectId: 'capacity-low' });
