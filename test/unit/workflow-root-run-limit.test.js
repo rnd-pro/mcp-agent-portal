@@ -1,6 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 
+import { agentPrincipal } from '../../src/node/server/principal.js';
 import { boardProgress } from '../../src/node/tracker-queue/board-progress.js';
 import {
   alternating, createRunLimitBoard, seedRuns, stageOf, sweep, verdict,
@@ -148,6 +149,30 @@ describe('a loop without progress', () => {
       assert.match(report.reason, /^"Part" stopped after .*Answer what to change/);
     });
   }
+
+  it('is no owner answer when the orchestrator replies on its own card each turn', async (t) => {
+    let board = createRunLimitBoard(t, LIMIT);
+    let card = board.addCard();
+    let work = alternating(board, { audits: false });
+    let started = 0;
+    await board.settle((run, taskId) => {
+      assert.ok(++started <= LIMIT + 1, 'the replies do not start the count anew');
+      let reply = board.service.replyToCard({
+        cardId: card.id,
+        body: `Go on with try ${started}.`,
+      }, {
+        principal: agentPrincipal({
+          slug: run.roleRouting.agent,
+        }),
+      });
+      assert.equal(reply.ok, true, reply.reason);
+      return work(run, taskId);
+    });
+    assert.equal(started, LIMIT + 1);
+    let { metadata } = board.service.getCard(card.id);
+    assert.equal(metadata.humanAnswer, undefined);
+    assert.match(metadata.orchestratorBlock.detail, /Answer what to change/);
+  });
 
   it('takes no deciding turn on a paused card', async (t) => {
     let board = createRunLimitBoard(t, LIMIT);

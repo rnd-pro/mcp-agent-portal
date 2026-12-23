@@ -8287,6 +8287,7 @@ export function createWorkflowBoardService(opts = {}) {
     if (!raw) return { ok: false, error: 'card_not_found' };
     let card = clone(raw);
     // The daemon relays an answer a person gave elsewhere (the tracker owner on the task's row).
+    let byAgent = principal.kind === 'agent';
     let verdict = gate(isDaemonPrincipal(principal) ? 'daemon.bookkeeping' : 'card.control', principal, { boardId: board.id, cardId: card.id });
     if (!verdict.ok) return verdict;
     let ts = now();
@@ -8330,10 +8331,12 @@ export function createWorkflowBoardService(opts = {}) {
     );
     let metadata = card.metadata && typeof card.metadata === 'object' ? { ...card.metadata } : {};
     metadata.returns = coalesceReturnEvents(metadata.returns, returnEvent);
-    metadata.humanAnswer = {
-      optionId: comment.optionId, answer: comment.body, at: ts, by: principal.label,
-      commentId: comment.id,
-    };
+    if (!byAgent) {
+      metadata.humanAnswer = {
+        optionId: comment.optionId, answer: comment.body, at: ts, by: principal.label,
+        commentId: comment.id,
+      };
+    }
     releaseOrchestratorBlock(metadata);
     // The person closes the decision: clear the live escalation episode (the routed return remains in the
     // inbox as the durable answer + wakes the orchestrator). The auto-rework budget resets with it.
