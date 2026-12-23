@@ -1097,6 +1097,32 @@ describe('audit PASS hands a code card to the orchestrator commit decision', () 
     assert.equal(await revision(), unpinned, 'a pin the card does not change is other work');
   });
 
+  it('compares the kind of an untracked file with the base, not only its bytes', async () => {
+    createService();
+    let wtPath = await plantAuditedCard('kinds');
+    let baseSha = headOf(wtPath);
+    let base = path.join(tmpDir, 'base-checkout');
+    gitIn(wtPath, ['worktree', 'add', '-q', base, 'main']);
+    let entries = {
+      script: dir => fs.writeFileSync(path.join(dir, 'entry'), 'target', { mode: 0o755 }),
+      file: dir => fs.writeFileSync(path.join(dir, 'entry'), 'target', { mode: 0o644 }),
+      link: dir => fs.symlinkSync('target', path.join(dir, 'entry')),
+    };
+    for (let [own, writeOwn] of Object.entries(entries)) {
+      writeOwn(wtPath);
+      let audited = await workingContentRevision(wtPath, baseSha, baseSha);
+      for (let [other, writeOther] of Object.entries(entries)) {
+        writeOther(base);
+        gitIn(base, ['add', 'entry']);
+        gitIn(base, ['commit', '-q', '-m', 'test: entry']);
+        let revision = await workingContentRevision(wtPath, baseSha, headOf(base));
+        assert.equal(revision === audited, own === other, `${own} on the card, ${other} on the base`);
+        gitIn(base, ['reset', '-q', '--hard', baseSha]);
+      }
+      fs.rmSync(path.join(wtPath, 'entry'));
+    }
+  });
+
   it('gives a decided card back to the orchestrator once its artifact changed', async () => {
     createService();
     let wtPath = await decideInOrchestrateColumn('drifted');

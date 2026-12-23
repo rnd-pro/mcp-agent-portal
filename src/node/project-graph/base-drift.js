@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { git } from '../git-command.js';
@@ -5,6 +6,8 @@ import { git } from '../git-command.js';
 // What the base changed under a card after its fork point, so that an audit of the card is not kept for other content.
 
 const SUBMODULE_MODE = '160000';
+const LINK_MODE = '120000';
+const EXECUTABLE_MODE = '100755';
 
 // Path to mode and object of the new side, from `git diff --raw -z`.
 async function rawChanges(checkout, revisions) {
@@ -14,16 +17,22 @@ async function rawChanges(checkout, revisions) {
   let changes = new Map();
   for (let index = 0; index + 1 < fields.length; index += 2) {
     let [oldMode, mode, , object] = fields[index].slice(1).split(' ');
-    changes.set(fields[index + 1], { object, submodule: [oldMode, mode].includes(SUBMODULE_MODE) });
+    changes.set(fields[index + 1], { object, mode, submodule: [oldMode, mode].includes(SUBMODULE_MODE) });
   }
   return changes;
 }
 
 // Git compares the index too, so it reports an untracked file or a submodule that is not staged although the checkout holds
 // what the base does.
-async function holdsObject(checkout, file, object) {
+async function holdsEntry(checkout, file, { object, mode }) {
   let location = path.join(checkout, file);
   let stat = await fs.lstat(location).catch(() => null);
+  if (stat?.isSymbolicLink()) {
+    let target = await fs.readlink(location, { encoding: 'buffer' });
+    let hash = createHash(object.length === 64 ? 'sha256' : 'sha1').update(`blob ${target.length}\0`).update(target);
+    return mode === LINK_MODE && hash.digest('hex') === object;
+  }
+  if (stat?.isFile() && (mode === LINK_MODE || Boolean(stat.mode & 0o100) !== (mode === EXECUTABLE_MODE))) return false;
   let held = stat?.isFile() ? await git(['hash-object', '--', file], checkout, { timeout: 15_000 })
     : stat?.isDirectory() ? await git(['rev-parse', 'HEAD'], location, { timeout: 5000 }) : null;
   return Boolean(held?.ok) && held.stdout.trim() === object;
@@ -48,8 +57,8 @@ export async function baseDrift(checkout, { baseSha, baseHead, files }) {
   let differs = await rawChanges(checkout, [baseHead]);
   if (!differs) return null;
   let drift = [];
-  for (let [file, { object }] of both) {
-    if (differs.has(file) && !await holdsObject(checkout, file, object)) drift.push(`base:${file}:${object}`);
+  for (let [file, entry] of both) {
+    if (differs.has(file) && !await holdsEntry(checkout, file, entry)) drift.push(`base:${file}:${entry.mode}:${entry.object}`);
   }
   return drift.sort();
 }
