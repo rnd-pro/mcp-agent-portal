@@ -30,28 +30,61 @@ function createFixture() {
 }
 
 describe('tracker row writer: owner answer and waiting notes', () => {
-  it('shows an owner answer until a waiting note replaces it, and does not bring it back', async () => {
+  it('keeps the last answer below a waiting note and shows it alone when the task runs again', async () => {
     let { row, writer, task, entry } = createFixture();
     let answer = { key: 'a1', text: 'Yes, in English.' };
     let answered = await writer.reportProgress(entry, task, { state: 'running', answer });
     assert.equal(row.notification, 'Yes, in English.');
 
     let waiting = await writer.reportProgress(answered, task, { state: 'waiting', kind: 'capacity', reason: 'dependency', answer });
-    assert.equal(row.notification, 'Waiting: dependency', 'a newer waiting note replaces the answer');
+    assert.equal(row.notification, 'Waiting: dependency\n\nYes, in English.');
 
     let running = await writer.reportProgress(waiting, task, { state: 'running', answer });
-    assert.equal(row.notification, '', 'running again clears the note');
+    assert.equal(row.notification, 'Yes, in English.');
     assert.equal(row.status, 'In progress', 'a non-decision wait keeps the status');
     assert.equal(running.answeredKey, 'a1');
   });
 
   it('writes an answer once per key', async () => {
     let { row, writer, task, entry } = createFixture();
-    let answered = await writer.reportAnswer(entry, task, { key: 'a1', text: 'First.' });
+    let report = { state: 'running', answer: { key: 'a1', text: 'First.' } };
+    let answered = await writer.reportProgress(entry, task, report);
     row.notification = 'overwritten by someone else';
-    let again = await writer.reportAnswer(answered, task, { key: 'a1', text: 'First.' });
+    let again = await writer.reportProgress(answered, task, report);
     assert.equal(again, answered);
     assert.equal(row.notification, 'overwritten by someone else');
+  });
+
+  it('ends the answer with the receipt for an edit of the row, not with another receipt', async () => {
+    let { row, writer, task, entry } = createFixture();
+    let report = { state: 'running', answer: { key: 'a1', text: 'First.' } };
+    let answered = await writer.reportProgress(entry, task, report);
+    let paused = await writer.acknowledge(answered, task, 'Paused.', false);
+    assert.equal(row.notification, 'Paused.\n\nFirst.');
+    let edited = await writer.acknowledge(paused, task, 'Revision 2 acknowledged.', true);
+    assert.equal(row.notification, 'Revision 2 acknowledged.');
+    await writer.reportProgress(edited, task, { ...report, state: 'waiting', kind: 'capacity', reason: 'capacity' });
+    assert.equal(row.notification, 'Waiting: capacity');
+  });
+
+  it('ends the answer only with a reply on a card whose question stood beside it', async () => {
+    let { row, writer, task, entry } = createFixture();
+    let answer = { key: 'a1', text: 'First.' };
+    let asks = (asking, replies = {}) => ({ state: 'waiting', kind: 'decision', reason: asking.join(' and '), asking, replies, answer });
+    let runs = (replies, asking = []) => ({ state: 'running', asking, replies, answer });
+    let shown = await writer.reportProgress(entry, task, runs({ main: 'r1' }));
+    shown = await writer.reportProgress(shown, task, runs({ main: 'r2' }));
+    assert.equal(row.notification, 'First.', 'no question stood beside it');
+    shown = await writer.reportProgress(shown, task, asks(['main', 'a'], { main: 'r2' }));
+    let other = await writer.reportProgress(shown, task, asks(['main', 'a'], { main: 'r2', b: 'r3' }));
+    assert.equal(row.notification, 'Needs decision: main and a\n\nFirst.', 'a comment on another card');
+    let withdrawn = await writer.reportProgress(other, task, runs({ main: 'r2', b: 'r3' }));
+    await writer.reportProgress(withdrawn, task, runs({ main: 'r4', b: 'r3' }));
+    assert.equal(row.notification, 'First.', 'the question was gone before the reply');
+    let hidden = await writer.reportProgress(other, task, runs({ main: 'r2', b: 'r3' }, ['main', 'a']));
+    assert.equal(row.notification, 'First.');
+    await writer.reportProgress(hidden, task, runs({ main: 'r2', b: 'r3', a: 'r5' }));
+    assert.equal(row.notification, '', 'the reply to a question a running turn hid');
   });
 });
 

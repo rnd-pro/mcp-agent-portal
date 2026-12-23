@@ -127,6 +127,12 @@ function descendantStatus(service, card, board) {
   let boards = new Map([[board.id, board]]);
   let open = [];
   let rejectedChild;
+  /** @type {Record<string, string>} */
+  let replies = {};
+  for (let child of [card, ...descendants]) {
+    let reply = child.metadata?.humanAnswer?.commentId;
+    if (reply) replies[child.id] = reply;
+  }
   for (let child of descendants) {
     if (!boards.has(child.boardId)) boards.set(child.boardId, service.ensureBoard(child.boardId));
     let lane = boards.get(child.boardId).columns.find(item => item.id === child.columnId);
@@ -136,7 +142,7 @@ function descendantStatus(service, card, board) {
   let ancestors = openAncestors(descendants, open);
   let children = open.map(item => childStatus(service, item, ancestors))
     .sort((a, b) => a.priority - b.priority || a.id.localeCompare(b.id));
-  return { total: descendants.length, children, rejectedChild };
+  return { total: descendants.length, children, rejectedChild, replies };
 }
 
 function parentReport({ active, report }, children, closed) {
@@ -159,15 +165,24 @@ function parentReport({ active, report }, children, closed) {
  * @returns {{report?: import('./tracker-reports.js').TrackerRunReport, rejectedChild?: object}}
  */
 export function boardProgress(service, card, board, column) {
-  let { total, children, rejectedChild } = descendantStatus(service, card, board);
+  let { total, children, rejectedChild, replies } = descendantStatus(service, card, board);
   let closed = column?.automation?.action === 'close';
   if (closed && !children.length) return { rejectedChild };
-  let report = parentReport(cardStatus(service, card, column), children, closed);
+  let own = cardStatus(service, card, column);
+  let report = parentReport(own, children, closed);
+  let askingChildren = children.filter(child => child.state === 'person').map(child => child.id).sort();
+  let asking = own.report.kind === 'decision' || askingChildren.length ? [card.id, ...askingChildren] : [];
   let progress = total
     ? Math.min(99, Math.floor((total - children.length) * 100 / total))
     : singleCardProgress(board, column);
   let stage = oneLine(stageOf(report, column, children[0]));
-  return { report: { ...report, progress, stage } };
+  return { report: { ...report, progress, stage, asking, replies } };
+}
+
+// The receipt for an input revision announces an answer; it is none itself, so a result does not repeat it.
+function resultAnswer(card) {
+  let answer = card.metadata?.ownerAnswer;
+  return answer && !answer.key.startsWith('receipt-') ? { answer: { key: answer.key, text: answer.text } } : {};
 }
 
 /**
@@ -185,6 +200,7 @@ export function cardReport(service, card) {
       state: 'done',
       revision: card.metadata?.tracker?.revision ?? null,
       output: `Board ${board.id}, card ${card.id} (${columnTitle(column)}), open until the owner accepts it\n\n${pending.summary}`,
+      ...resultAnswer(card),
     };
   }
   let { report, rejectedChild } = boardProgress(service, card, board, column);
@@ -209,5 +225,6 @@ export function cardReport(service, card) {
     output: excerpt ? `${header}\n\n${excerpt}` : header,
     ...(failureReason ? { reason: failureReason } : {}),
     ...finishNotification(card, failureNotice),
+    ...resultAnswer(card),
   };
 }

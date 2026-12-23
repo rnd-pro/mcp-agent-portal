@@ -23,7 +23,7 @@ import {
  * @param {ReturnType<typeof import('./queue-journal.js').createQueueJournal>} context.journal
  * @param {(task: TrackerTask) => boolean} context.assignedHere
  * @param {(status: string) => boolean} context.asksToRun whether a status starts or continues a task
- * @param {(entry: JournalEntry, task: TrackerTask, note: string) => Promise<JournalEntry>} context.acknowledge
+ * @param {(entry: JournalEntry, task: TrackerTask, note: string, edited: boolean) => Promise<JournalEntry>} context.acknowledge
  * @param {(entry: JournalEntry, task: TrackerTask, state: 'released'|'cancelled'|'done', message: string) => Promise<JournalEntry>} context.release
  * @param {() => number} context.now
  */
@@ -88,7 +88,7 @@ export function createTaskEvents(context) {
             : 'released';
         return release(next, task, nextState, applied?.note ?? `${event.kind} acknowledged by ${owner}`);
       }
-      if (applied?.note) next = await acknowledge(next, task, applied.note);
+      if (applied?.note) next = await acknowledge(next, task, applied.note, Boolean(event.fingerprint));
       // The owner moved the status of a question that stays open: the row states it again.
       if (applied?.stillOpen && task.status !== next.writtenStatus) {
         next = {

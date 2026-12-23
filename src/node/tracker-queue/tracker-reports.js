@@ -15,7 +15,9 @@
  * @property {string} [kind] why a waiting run waits: 'decision' (a person must decide) or another wait
  * @property {string} [reason] what a waiting run waits for, or why a failed run failed; shown to people
  * @property {OpenQuestion[]} [questions] the questions behind a 'decision' wait; each is announced once
- * @property {{ key: string, text: string }} [answer] the orchestrator's answer for the owner, written to the row once
+ * @property {{ key: string, text: string }} [answer] the orchestrator's last answer for the owner
+ * @property {string[]} [asking] the cards with an open question, and the task's own card, which takes replies for them
+ * @property {Record<string, string>} [replies] the owner's last reply (comment id) by card
  */
 
 /**
