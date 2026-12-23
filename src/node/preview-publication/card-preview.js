@@ -2,6 +2,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { isDeepStrictEqual } from 'node:util';
 import { readConfig } from '../config-store.js';
 import { cardAlias } from '../workflow-commit-gate.js';
 import { previewRequest, snapshotPreview } from './preview-content.js';
@@ -26,9 +27,8 @@ const UNCONFIRMED = new Set([
  * @typedef {object} CardPreviewDeps
  * @property {(cardId: string) => any} getCard
  * @property {(card: any) => any} cardWorktree
- * @property {(card: any) => Promise<string|null>} cardArtifactRevision
- * @property {(card: any) => Promise<any>} auditRefusalOf the refusal of a card without a passed audit of its current content
- * @property {(card: any, quote: unknown) => Promise<import('../team-memory/project-rule.js').ProjectRule|null>} projectRuleOf the quoted rule of the card's project
+ * @property {(card: any, revision: string) => Promise<any>} auditRefusalOf the refusal of a card without a passed audit of this content revision
+ * @property {(card: any, quote: unknown, repository: string) => Promise<import('../team-memory/project-rule.js').ProjectRule|null>} projectRuleOf the quoted rule of the card's project, if it allows the repository
  * @property {(card: any, mutate: (metadata: any) => void) => any} persistCardMetadata
  * @property {() => number} now
  */
@@ -69,7 +69,7 @@ export function createCardPreview(deps, {
   liveTimeoutMs = LIVE_TIMEOUT_MS,
   livePauseMs = LIVE_PAUSE_MS,
 } = {}) {
-  let { getCard, cardWorktree, cardArtifactRevision, auditRefusalOf, projectRuleOf, persistCardMetadata, now } = deps;
+  let { getCard, cardWorktree, auditRefusalOf, projectRuleOf, persistCardMetadata, now } = deps;
   // A finished job stays until a request took its answer, so a failure between two requests is not lost.
   /** @type {Map<string, { key: string, finished: boolean, done: Promise<any> }>} */
   let jobs = new Map();
@@ -110,10 +110,26 @@ export function createCardPreview(deps, {
     return turn;
   }
 
+  async function assertAudited(card, revision) {
+    let refusal = await auditRefusalOf(card, revision);
+    if (refusal) throw new PreviewRefusal(refusal.error, refusal.reason ?? 'no passed audit covers the current task and files of this card');
+  }
+
+  // The site command may run for a long time: what allowed the request has to hold at the push too.
+  async function assertStillAllowed(cardId, configured, request) {
+    let current = settings();
+    let refusal = settingsRefusal(current);
+    if (refusal) throw refusal;
+    if (!isDeepStrictEqual(current, configured)) throw new PreviewRefusal('settings_changed', 'the publication settings changed while the site was built; ask again');
+    let card = getCard(cardId);
+    await permittingRule(card, configured, request.rule.quote);
+    if (request.kind === 'publish') await assertAudited(card, request.sourceRevision);
+  }
+
   async function perform(card, configured, request) {
     let removal = request.kind === 'remove';
     try {
-      let { commit, link, repeated } = await inTurn(() => site.deliver(configured, request));
+      let { commit, link, repeated } = await inTurn(() => site.deliver(configured, request, () => assertStillAllowed(card.id, configured, request)));
       record(card, {
         state: removal ? 'removing' : 'pushed',
         commit,
@@ -205,35 +221,26 @@ export function createCardPreview(deps, {
     }
     let worktree = cardWorktree(card);
     if (!worktree) throw new PreviewRefusal('no_worktree', 'the card has no worktree to take the preview from');
-    let sourceRevision = await cardArtifactRevision(card);
     let holder = await fs.mkdtemp(path.join(os.tmpdir(), 'portal-preview-'));
     let cleanup = () => fs.rm(holder, {
       recursive: true,
       force: true,
     });
     try {
-      let contentHash = await snapshotPreview({
+      let { contentHash, revision, folder } = await snapshotPreview({
         worktreePath: worktree.path,
+        baseSha: worktree.baseSha,
         request,
         target: holder,
       });
-      // Checked after the copy: the copied files are the ones the audit passed.
-      let unaudited = await auditRefusalOf(card);
-      if (!unaudited && sourceRevision !== await cardArtifactRevision(card)) throw new PreviewRefusal('audit_required', 'the worktree changed while the preview was copied');
-      if (unaudited) {
-        await cleanup();
-        return {
-          ...unaudited,
-          reason: unaudited.reason ?? 'no passed audit covers the current task and files of this card',
-        };
-      }
+      await assertAudited(card, revision);
       return await start(card, configured, {
         ...common,
         ...request,
         kind: 'publish',
-        source: holder,
+        source: path.join(holder, folder),
         contentHash,
-        sourceRevision,
+        sourceRevision: revision,
       }, cleanup);
     } catch (error) {
       await cleanup();
@@ -241,14 +248,14 @@ export function createCardPreview(deps, {
     }
   }
 
-  // The standing permission of the project: a sentence of its context document that names the site repository.
+  // The standing permission of the project: an entry of its context document that allows the site repository.
   async function permittingRule(card, configured, quote) {
     let repository = await site.repositoryName(configured);
-    let rule = await projectRuleOf(card, quote).catch(() => {
+    let rule = await projectRuleOf(card, quote, repository).catch(() => {
       throw new PreviewRefusal('permission_unreadable', 'the project context in Team Memory cannot be read now, so the permission cannot be checked');
     });
-    if (rule?.quote.toLowerCase().includes(repository.toLowerCase())) return rule;
-    throw new PreviewRefusal('owner_decision_required', `permission must quote, word for word, the rule of this project's context.md that allows publication to ${repository}; without such a rule ask the owner`);
+    if (rule) return rule;
+    throw new PreviewRefusal('owner_decision_required', `permission must quote, word for word, the whole Agent Permissions entry "Design previews" of this project's context.md with "Mode: allowed within stated scope" that names ${repository} in its scope; without such an entry ask the owner`);
   }
 
   /**

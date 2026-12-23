@@ -101,6 +101,7 @@ import {
 import { commitAuditOf } from './workflow-commit-gate.js';
 import { CAP, daemonPrincipal, derivePrincipal, evaluateIntent } from './server/principal.js';
 import { getStateGraph } from './state-graph.js';
+import { childOrderingRefusal } from './workflow-child-ordering.js';
 import { getTeamMemoryRoot } from '../../packages/agent-pool-mcp/src/runtime/paths.js';
 import { classifyAdmissionRefusal, isHostWideRefusal } from './admission-refusal.js';
 import { isDeterministicStage, workItemRoutingArgs } from './workflow-model-routing.js';
@@ -1964,7 +1965,7 @@ export function createWorkflowBoardService(opts = {}) {
     };
   }
 
-  function requestTransition(input = {}, principal = resolvePrincipal()) {
+  function requestTransition(input = {}, principal = resolvePrincipal(), { releaseUndecided = false } = {}) {
     let actor = principal.label;
     let request = normalizeWorkflowTransitionRequest({ ...input, actor });
     let board = ensureBoard(request.boardId);
@@ -1998,6 +1999,10 @@ export function createWorkflowBoardService(opts = {}) {
       let movedFrom = request.toColumnId !== card.columnId ? clearColumnMarkers(card) : card;
       if (isSuccessfulClose(board, request.toColumnId)) {
         movedFrom = settledDeliveryCard(movedFrom, ts);
+      }
+      if (releaseUndecided && request.toColumnId !== card.columnId && movedFrom.metadata?.orchestratorBlock?.cause === 'undecided') {
+        let { orchestratorBlock, ...metadata } = movedFrom.metadata;
+        movedFrom = { ...movedFrom, metadata };
       }
       nextCard = normalizeWorkflowCardInput({
         ...movedFrom,
@@ -3872,6 +3877,14 @@ export function createWorkflowBoardService(opts = {}) {
     let board = ensureBoard(card.boardId);
     let additions = normalizeWorkflowDependsOn(args.dependsOn ?? args.depends_on);
     if (!additions.length) return { ok: false, reason: 'no_dependencies', card };
+    let { refusal: ordering } = childOrderingRefusal({
+      args,
+      cardId,
+      upstreamIds: additions.map(dep => dep.cardId),
+      context,
+      principal,
+    }, childOrderingDeps);
+    if (ordering) return { ok: false, reason: 'child_ordering_refused', detail: ordering, card };
     for (let dep of additions) {
       if (!stateGraph.get(`workflowCards/${dep.cardId}`)) {
         return { ok: false, reason: 'upstream_not_found', upstreamCardId: dep.cardId, card };
@@ -10003,7 +10016,18 @@ export function createWorkflowBoardService(opts = {}) {
 
   async function requestWorkflowTransition(args = {}, context = {}) {
     let principal = resolvePrincipal(context);
-    let transition = requestTransition(args, principal);
+    let movedCardId = textOrNull(args.cardId ?? args.card_id);
+    let movedCard = movedCardId ? stateGraph.get(`workflowCards/${movedCardId}`) : null;
+    let ordering = movedCardId ? childOrderingRefusal({
+      args,
+      cardId: movedCardId,
+      board: movedCard ? ensureBoard(movedCard.boardId) : null,
+      toColumnId: textOrNull(args.toColumnId ?? args.to_column_id),
+      context,
+      principal,
+    }, childOrderingDeps) : { refusal: null, ordered: false };
+    if (ordering.refusal) return { ok: false, status: 'refused', reason: 'child_ordering_refused', detail: ordering.refusal, cardId: movedCardId };
+    let transition = requestTransition(args, principal, { releaseUndecided: ordering.ordered });
     if (transition.status !== 'accepted') {
       return { ok: true, ...transition, orchestration: null, sideEffects: [] };
     }
@@ -11119,6 +11143,15 @@ export function createWorkflowBoardService(opts = {}) {
     return executionTargetColumnId(board, stageColumnId(board, card));
   }
 
+  const childOrderingDeps = {
+    getCard: id => stateGraph.get(`workflowCards/${id}`),
+    runs: () => Object.values(getCollection(stateGraph, 'workflowRuns')),
+    leaseOf: cardId => stateGraph.get(`workflowLeases/${cardId}`),
+    hasActiveRun: cardId => Boolean(activeRunForCard(cardId)),
+    isHeld: heldByPause,
+    now,
+  };
+
   function stageAuthority(run, card) {
     if (!run || !card || run.stageProtocol !== 'tool' || !isOrchestratorRun(run)) return false;
     if (!RUNNING_RUN_STATUSES.has(run.status) || run.cardId !== card.id || run.boardId !== card.boardId) {
@@ -11583,7 +11616,12 @@ export function createWorkflowBoardService(opts = {}) {
       return { ok: true, card, run: existingRun, idempotent: true, sideEffects: [] };
     }
     let ts = now();
-    let runId = textOrNull(effectiveArgs.runId ?? effectiveArgs.run_id) ?? nextId(makeId, 'run');
+    // A run id the caller passes names the caller's own run when it already exists; admission never
+    // overwrites an existing run record with a new card's run.
+    let requestedRunId = textOrNull(effectiveArgs.runId ?? effectiveArgs.run_id);
+    let runId = requestedRunId && !stateGraph.get(`workflowRuns/${requestedRunId}`)
+      ? requestedRunId
+      : nextId(makeId, 'run');
     let lease = ensureLease(card, effectiveArgs, runId, actor, ts);
     let run = normalizeWorkflowRunInput({
       id: runId,
@@ -13716,7 +13754,7 @@ export function createWorkflowBoardService(opts = {}) {
       sourceForPrincipal,
       textOrNull,
       asObject,
-      projectRuleOf: async (card, quote) => quotedProjectRule(card.projectId ? stateGraph.get(`projects/${card.projectId}`) : null, quote),
+      projectRuleOf: async (card, quote, repository) => quotedProjectRule(card.projectId ? stateGraph.get(`projects/${card.projectId}`) : null, quote, repository),
       previewPublication,
     };
   }

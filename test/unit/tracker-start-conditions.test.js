@@ -98,9 +98,10 @@ describe('start conditions of tracker rows', () => {
     assert.match(prompt, /Related tasks: T-1, #3/);
     assert.doesNotMatch(prompt, /stage: Claimed/);
     assert.match(standing, /State the decision: start, wait or ask/);
-    assert.match(standing, /^Wait: .*neither done nor paused, wait for it first, also when that task waits for the owner or this one still needs acceptance or activation\./m);
+    assert.match(standing, /^Wait: .*open on the board and not paused, wait for it first, also when that task waits for the owner, another prerequisite needs a question or this task still needs acceptance or activation\./m);
     assert.match(standing, /^Wait: .*Do not ask the owner to confirm a documented dependency\./m);
-    assert.match(standing, /^Ask: .*not on the board, is paused .*all prerequisites are done and the owner must still accept or activate/m);
+    assert.match(standing, /^Ask: when no prerequisite is open on the board, .*not on the board, is paused, was cancelled .*all prerequisites are done and the owner must still accept or activate/m);
+    assert.match(standing, /^Ask: .*Never wait silently for a paused task\./m);
     assert.match(standing, /A finished prerequisite is not owner acceptance or activation\./);
     assert.match(harness.card(4).body, /Related tasks: T-3 \(cards on this board: tracker-t-3\)/);
     assert.equal(ownerStageOn(harness, 5), ACTIVATION);
