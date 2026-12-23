@@ -1379,6 +1379,48 @@ describe('audit PASS hands a code card to the orchestrator commit decision', () 
     }
   });
 
+  it('gives the results of child cards again when the turn that got them died, and only then', async () => {
+    for (let column of ['ready', 'quality-audit']) {
+      for (let status of ['error', 'lost', 'completed']) {
+        let id = `results-${column}-${status}`;
+        createWorkingService();
+        service.updateWorkflowBoard({ automation: { decompositionClosesParent: false } }, { gatedBy: 'board.control' });
+        plantParent(id, column);
+        let { metadata } = service.getCard(id);
+        sg.merge(`workflowCards/${id}`, {
+          metadata: {
+            ...metadata,
+            returns: [normalizeWorkflowReturnEvent({
+              kind: 'completed',
+              detail: 'CHILD-RESULT.',
+              correlationId: id,
+              eventId: `result-${id}`,
+              payload: { fromCardId: `child-${id}` },
+            }, { routed: true })],
+          },
+        }, 'test:child');
+        await ticks(2);
+        assert.equal(prompts.length, 1, id);
+        assert.equal(count(prompts[0], 'CHILD-RESULT.'), 1, id);
+        endTurns(id, status);
+        if (status === 'completed') reply(id, 'REPLY-ONE');
+        for (let pass = 0; prompts.length < 2 && pass < 6; pass++) {
+          now += 3_600_000;
+          await ticks(1);
+        }
+        assert.equal(prompts.length, 2, id);
+        assert.equal(count(prompts[1], 'CHILD-RESULT.'), status === 'completed' ? 0 : 1, id);
+        endTurns(id);
+        await ticks(1);
+        reply(id, 'REPLY-TWO');
+        await ticks(2);
+        assert.equal(prompts.length, 3, id);
+        assert.equal(count(prompts[2], 'CHILD-RESULT.'), 0, `${id}: a turn has read it`);
+        await workOff(id);
+      }
+    }
+  });
+
   it('gives a reply that comes during a turn to the next one', async () => {
     createWorkingService();
     let wtPath = await decideInOrchestrateColumn('during');

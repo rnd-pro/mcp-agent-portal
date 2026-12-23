@@ -139,7 +139,7 @@ import {
 } from './project-orchestrators.js';
 import { cardPauses, cardsBelow, ownerPauses, pausesAfterResume, treePause, WORKFLOW_PAUSE_REASON } from './orchestration/card-pause.js';
 import { journalEventId } from './orchestration/orchestration-journal.js';
-import { createChildOutcomes } from './orchestration/child-outcomes.js';
+import { createChildOutcomes, lostResultsBlock } from './orchestration/child-outcomes.js';
 import { createMainResults } from './orchestration/main-results.js';
 import { isPersonReply, repliesBlock, unreadReplies, withRepliesRead } from './orchestration/card-replies.js';
 import { createOrchestratorLeases } from './orchestration/orchestrator-lease.js';
@@ -11901,6 +11901,7 @@ export function createWorkflowBoardService(opts = {}) {
       args.stage === 'execute' && ownerReplyText(card)
         ? `\n\nLatest owner guidance (current):\n<<<\n${ownerReplyText(card)}\n>>>`
         : '',
+      isOrchestrate ? lostResultsBlock(card, getRunsForCard(card.id)) : '',
       isOrchestrate ? repliesBlock(card, getRunsForCard(card.id)) : '',
       !isAudit && args.reason ? `\n\nTrigger reason: ${args.reason}` : '',
       outputContract,
