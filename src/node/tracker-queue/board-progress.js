@@ -2,7 +2,7 @@ import { RUNNING_RUN_STATUSES } from '../workflow-run-liveness.js';
 import {
   answerExcerpt, commitOutput, failureDetailOf, finishNotification, oneLine, ORCHESTRATOR_WAITS, singleCardProgress,
 } from './board-report.js';
-import { childRunState, waitingRollupReport } from './tracker-reports.js';
+import { childRunState, waitingRollupReport, withChildQuestions } from './tracker-reports.js';
 import { formatTrackerDate } from './tracker-rows.js';
 
 function columnTitle(column) {
@@ -41,7 +41,8 @@ function limitReason(waiting) {
 }
 
 function cardStatus(service, card, column) {
-  let active = service.getRunsForCard(card.id).some(run => RUNNING_RUN_STATUSES.has(run.status));
+  let runs = service.getRunsForCard(card.id);
+  let active = runs.some(run => RUNNING_RUN_STATUSES.has(run.status));
   /** @type {import('./tracker-reports.js').TrackerRunReport} */
   let report = { state: 'running' };
   if (active) return { active, report };
@@ -50,10 +51,17 @@ function cardStatus(service, card, column) {
   if (column?.automation?.action === 'await_human' || waiting?.reason === 'human' || needsDecision) {
     let escalation = card.metadata?.escalation;
     let question = needsDecision ? waiting.detail ?? waiting.message : null;
+    let reason = question ?? escalation?.lastEscalation?.detail ?? escalation?.detail ?? columnTitle(column);
     report = {
       state: 'waiting',
       kind: 'decision',
-      reason: question ?? escalation?.lastEscalation?.detail ?? escalation?.detail ?? columnTitle(column),
+      reason,
+      questions: [
+        {
+          key: `${card.id}:${runs.at(-1)?.id ?? ''}:${reason}`,
+          text: reason,
+        },
+      ],
     };
   } else if (waiting) {
     let cause = limitReason(waiting) ?? (waiting.cause ? `${waiting.reason} (${waiting.cause})` : waiting.reason);
@@ -100,6 +108,7 @@ function childStatus(service, { card, column }, ancestors) {
     priority: stagePriority(active, queued, passive, state),
     column,
     question: report.reason,
+    questionKey: report.questions?.[0].key,
     guard: report.kind === 'guard' ? report : undefined,
     held: column?.automation?.action === 'await_human' && card.metadata?.rootConvergenceBreached,
   };
@@ -129,6 +138,7 @@ function descendantStatus(service, card, board) {
 }
 
 function parentReport({ active, report }, children, closed) {
+  if (!active && report.kind === 'decision') return withChildQuestions(report, children);
   if (active || (report.state === 'waiting' && report.kind !== 'guard')) return report;
   let rollup = waitingRollupReport(children);
   if (!rollup) {

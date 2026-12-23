@@ -34,6 +34,7 @@ import { readStateJson } from '../../../packages/agent-pool-mcp/src/isolation/st
  * @property {boolean} [statusLeft] the row of a finished task has left the status it had at the finish
  * @property {string} [answeredKey] the orchestrator's answer last written to the row
  * @property {string} [reason]
+ * @property {string[]} [announced] keys of the questions the owner was last alerted about
  * @property {string} [reported] the run state last written to the row: 'running' or 'waiting:<kind>:<reason>'
  * @property {{ progress?: number, stage?: string }} [shown] the progress and stage last written to the row
  * @property {string|null} [ownerStage] the stage text the owner had written before the claim; null: none

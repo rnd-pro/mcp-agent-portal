@@ -480,6 +480,52 @@ describe('what wakes MAIN while its child cards work', () => {
     assert.equal(harness.turns().length, turns + 1, 'the closing is reported');
   });
 
+  it('shows the new question of a child on the row while MAIN itself waits for the owner, without a turn', async () => {
+    let harness = await started();
+    let asked = () => harness.alerts.filter(alert => alert.reason === 'task_needs_decision');
+    let link = `https://review.example.test/${'part/'.repeat(80)}a`;
+    harness.closeChild('b');
+    await harness.tick();
+    await harness.finish(MAIN, 'ESCALATION_DETAIL: Which margin?\nWORKFLOW_RESULT: needs_human');
+    await harness.tick();
+    await harness.poll();
+    assert.match(harness.row('T-1').notification, /Which margin\?/);
+    assert.equal(asked().length, 1);
+
+    let turns = harness.turns().length;
+    await harness.finish('a', `ESCALATION_DETAIL: Please review the draft and say whether the colours fit. Review: ${link}\nWORKFLOW_RESULT: needs_human`);
+    await harness.tick();
+    await harness.poll();
+    let { status, notification } = harness.row('T-1');
+    assert.equal(status, 'Waiting for user');
+    assert.match(notification, /Which margin\?/);
+    assert.match(notification, /Part a: Please review the draft/);
+    assert.ok(notification.includes(link), 'the review link is complete');
+    assert.equal(harness.turns().length, turns, 'no turn is spent on it');
+    assert.ok(harness.card().metadata.returns.some(item => /Card a .* asks a person: Please review/.test(item.detail)), 'MAIN holds the question for its next turn');
+    assert.equal(asked().length, 2);
+    assert.doesNotMatch(asked()[1].message, /Which margin/, 'only the new question is announced');
+
+    await harness.tick();
+    await harness.poll();
+    assert.equal(asked().length, 2);
+
+    harness.service.replyToCard({
+      cardId: MAIN,
+      body: 'Wide.',
+    }, HUMAN);
+    await harness.tick();
+    await harness.poll();
+    assert.equal(harness.turns().length, turns + 1);
+    await harness.finish(MAIN, 'WAIT_FOR: a | the review\nWORKFLOW_RESULT: completed');
+    await harness.tick();
+    await harness.poll();
+    assert.equal(harness.row('T-1').status, 'Waiting for user');
+    assert.ok(harness.row('T-1').notification.includes(link));
+    assert.doesNotMatch(harness.row('T-1').notification, /Which margin/);
+    assert.equal(asked().length, 2, 'the open question is not announced again');
+  });
+
   it('wakes MAIN for a failed run, a stopped child, a question and an edit of the owner', async () => {
     let wakes = {
       failure: harness => harness.patchCard(MAIN, {

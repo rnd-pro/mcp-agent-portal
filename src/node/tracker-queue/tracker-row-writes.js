@@ -230,10 +230,13 @@ export function createRowWriter(context) {
     let shownChanged = !sameShown(shown, entry.shown);
     if (!stateChanged && !shownChanged) return entry;
     let decision = waiting && report.kind === 'decision';
+    // A question stays announced while other questions come and go, and while a turn runs in between.
+    let unannounced = (report.questions ?? []).filter(question => !entry.announced?.includes(question.key));
     let patch = {};
     let updated = {
       ...entry,
       shown,
+      ...(decision && report.questions ? { announced: report.questions.map(question => question.key) } : {}),
       updatedAt: now(),
     };
     if (stateChanged) {
@@ -258,7 +261,10 @@ export function createRowWriter(context) {
       await writeRow(task, patch);
     }
     journal.put(updated);
-    if (decision && stateChanged) alert('task_needs_decision', `Task ${entry.taskId} needs a decision: ${report.reason ?? 'see the board'}.`, entry.taskId);
+    if (decision && stateChanged && (unannounced.length || !report.questions)) {
+      let asked = unannounced.map(question => question.text).join('; ') || report.reason;
+      alert('task_needs_decision', `Task ${entry.taskId} needs a decision: ${asked ?? 'see the board'}.`, entry.taskId);
+    }
     return updated;
   }
 
