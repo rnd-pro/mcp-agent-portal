@@ -510,6 +510,17 @@ describe('chat event storage', () => {
     for (let text of ['\u{1f468}\u200d\u{1f4bb} done', '\u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645', '/var/log/system.log', '/tmp/x']) assert.equal(redactText(text), text);
   });
 
+  it('redacts long text in linear time', () => {
+    assert.equal(redactText(`to ${'a'.repeat(80)}@company.io, b@company.io.`), 'to [email], [email].');
+    assert.equal(redactText('a@company.io%b@company.io'), '[email][email]');
+    assert.equal(redactText('a@b.cc%'.repeat(2_000_000)).includes('@'), false);
+    assert.equal(redactText(`${'eyJ'}${'a1B2'.repeat(600)}.${'a1B2'.repeat(3)}.${'a1B2'.repeat(3)}`), '[redacted-key]');
+    assert.equal(redactText(`${'-token'.repeat(100)}_9f2c1a7b3d4e end`).includes('9f2c'), false);
+    let started = performance.now();
+    for (let part of ['a', '-token']) redactText(part.repeat(1_000_000 / part.length));
+    assert.ok(performance.now() - started < 5_000);
+  });
+
   it('keeps ordinary words that name credentials and hides the values fused to them', () => {
     let readable = [
       'Resuming the chat session',
