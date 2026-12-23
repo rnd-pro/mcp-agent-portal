@@ -446,7 +446,7 @@ export function executionTree(card, cardsById = new Map()) {
 }
 
 /**
- * The evidence a card's result rests on, as references to open: the published commit and merge, the
+ * The evidence a card's result rests on, as references to open: the published commit and merge, the design preview, the
  * Project Graph records of each phase with their revision, the read-only checkout checks, the models each
  * run used against its route, an owner pause of a running stage, the independent audit with its artifact
  * revision, and the tracker delivery.
@@ -462,6 +462,14 @@ export function cardEvidence(card) {
       kind: 'commit',
       ref: text(publication.commit).slice(0, 12),
       detail: [publication.branch, publication.mergeCommit ? `merge ${text(publication.mergeCommit).slice(0, 12)} into ${publication.baseRef ?? '?'}` : ''].filter(Boolean).join(', ') || null,
+    });
+  }
+  let preview = publication?.preview;
+  if (preview?.publishedAt && preview.link) {
+    evidence.push({
+      kind: 'preview',
+      ref: text(preview.link),
+      detail: `source revision ${preview.sourceRevision}, permission ${preview.rule.document}@${preview.rule.revision}, ${new Date(preview.publishedAt).toISOString()}`,
     });
   }
   for (let [phase, record] of Object.entries(metadata.technicalContext ?? {})) {

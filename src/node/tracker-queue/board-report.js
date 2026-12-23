@@ -43,7 +43,9 @@ export function finishNotification(card, failureNotice) {
   let commitNote = decision?.decision === 'no_commit'
     ? `No commit: ${decision.reason}`
     : shas.length ? `Commit: ${shas.join(', ')}` : null;
-  let notes = [failureNotice, commitNote].filter(Boolean);
+  let preview = card.metadata?.publication?.preview;
+  let previewNote = preview?.publishedAt && preview.link ? `Preview: ${preview.link}` : null;
+  let notes = [failureNotice, commitNote, previewNote].filter(Boolean);
   return {
     ...(notes.length ? { notification: notes.join(' ') } : {}),
     ...(decision?.decision === 'no_commit'

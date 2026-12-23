@@ -2,6 +2,7 @@ import { DISCUSSION_CARD_ID } from '../../iso/workflow-board.js';
 import { cardReport } from '../tracker-queue/board-progress.js';
 import { oneLine } from '../tracker-queue/board-report.js';
 import { taskCardInput } from './proposal-record.js';
+import { proposalList } from './tracker-row-proposals.js';
 
 const NO_EFFECT = 'Edits in this row start nothing.';
 
@@ -17,14 +18,21 @@ const NO_EFFECT = 'Edits in this row start nothing.';
 
 /**
  * The standing row of the discussion card.
- * @param {import('./proposal-record.js').Proposal[]} items
+ * @param {import('./tracker-row-proposals.js').ListedProposal[]} items
  * @param {import('./tracker-row-target.js').RowStatuses} statuses
  * @returns {RowContent}
  */
 export function standingRow(items, statuses) {
   let open = items.filter(item => item.state === 'open').length;
   let review = items.filter(item => item.state === 'needs_review').length;
+  let deferred = items.filter(item => item.state === 'deferred').length;
   let waiting = open + review > 0;
+  let summary = [
+    waiting ? 'Decide in Agent Portal, card "Improvement proposals".' : 'No improvement proposal waits for a decision.',
+    waiting ? `Open: ${open}, needs review: ${review}.` : '',
+    deferred ? `Deferred: ${deferred}.` : '',
+    waiting || deferred ? NO_EFFECT : '',
+  ].filter(Boolean).join(' ');
   return {
     fixed: {
       title: 'Improvement proposals',
@@ -33,9 +41,10 @@ export function standingRow(items, statuses) {
     texts: {
       status: waiting ? statuses.waiting : statuses.idle,
       stage: waiting ? `To decide: ${open + review}` : 'Nothing to decide',
-      notification: waiting
-        ? `Decide in Agent Portal, card "Improvement proposals". Open: ${open}, needs review: ${review}. ${NO_EFFECT}`
-        : 'No improvement proposal waits for a decision.',
+      notification: [
+        summary,
+        proposalList(items),
+      ].filter(Boolean).join('\n\n'),
       output: `Card ${DISCUSSION_CARD_ID}`,
     },
   };

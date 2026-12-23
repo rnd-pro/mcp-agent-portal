@@ -205,7 +205,12 @@ const CONVENTIONAL_SUBJECT = /^[a-z]+(\([^)]+\))?!?: \S/;
 const FILE_COUNT_SUBJECT = /: (update|add|remove) \d+ files?$/;
 const PROHIBITED_MESSAGE_WORD = /codex/i;
 
-function cardAlias(cardId) {
+/**
+ * The card id a commit message may carry: an id with a provider name becomes a neutral one.
+ * @param {unknown} cardId
+ * @returns {string}
+ */
+export function cardAlias(cardId) {
   let token = String(cardId ?? '').trim().replace(/[^A-Za-z0-9._-]+/g, '_').replace(/^[-.]+/, '') || 'card';
   if (PROHIBITED_MESSAGE_WORD.test(token) || (/^tracker-/i.test(token) && /claude|gemini|antigravity|deepseek|opencode|openai|anthropic/i.test(token))) {
     return `card-${createHash('sha256').update(String(cardId)).digest('hex').slice(0, 20)}`;

@@ -1,0 +1,208 @@
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { compactRedacted } from '../chat-events/redaction.js';
+import { git as runGit } from '../git-command.js';
+import { runProcessWithWatchdog } from '../ops/process.js';
+import { commitMessageRefusal } from '../workflow-commit-gate.js';
+import { ignoredFiles } from './preview-content.js';
+import { PreviewRefusal } from './preview-refusal.js';
+
+// The host's path to a site repository: a temporary checkout of the freshly fetched branch, one change made and checked
+// by the site's own command, one commit and one push without force. What a preview looks like on the site is known only
+// to that command. The branch is the record: a commit names card, preview and content, so a repeated request finds it.
+
+const NETWORK_TIMEOUT_MS = 5 * 60_000;
+const COMMAND_TIMEOUT_MS = 30 * 60_000;
+const OUTPUT_LIMIT = 64 * 1024 * 1024;
+const REMOVED = 'removed';
+
+/**
+ * @typedef {{ enabled: boolean, checkout: string, branch: string, command: string[], paths: string[], pushEnvironment?: Record<string, string> }} PreviewSettings
+ * @typedef {{ kind: 'publish'|'remove', slug: string, title?: string, source?: string, contentHash?: string, sourceRevision?: string, card: string, rule: import('../team-memory/project-rule.js').ProjectRule, link: string|null, person: boolean }} SiteRequest
+ * @typedef {{ commit: string|null, link: string|null, repeated: boolean }} SiteResult
+ */
+
+/**
+ * @param {any} settings `agentPortal.previewPublication`
+ * @returns {PreviewRefusal|null}
+ */
+export function settingsRefusal(settings) {
+  if (settings?.enabled !== true) return new PreviewRefusal('feature_off', 'preview publication is off on this host; the owner turns it on in the settings');
+  let isText = value => typeof value === 'string' && value.trim() !== '';
+  let isList = value => Array.isArray(value) && value.length > 0 && value.every(isText);
+  let valid = {
+    checkout: isText(settings.checkout),
+    branch: isText(settings.branch),
+    command: isList(settings.command),
+    paths: isList(settings.paths) && settings.paths.some(item => item.includes('{slug}')),
+  };
+  let missing = Object.keys(valid).filter(key => !valid[key]);
+  return missing.length ? new PreviewRefusal('not_configured', `preview publication lacks these settings: ${missing.join(', ')}`) : null;
+}
+
+/**
+ * @param {{ git?: typeof runGit }} [options]
+ */
+export function createSiteRepository({ git = runGit } = {}) {
+  async function gitOrFail(args, cwd, code, reason) {
+    let result = await git(args, cwd, { timeout: NETWORK_TIMEOUT_MS });
+    if (!result.ok) throw failure(code, reason, result.stderr || result.stdout);
+    return result.stdout;
+  }
+
+  // A link to an unlisted preview opens it, so no reason repeats one.
+  function failure(code, reason, output = '') {
+    let lines = output.replace(/https?:\/\/\S+/g, '[link]').trim().split('\n').slice(-12);
+    let detail = compactRedacted(lines.join('\n'), 600);
+    return new PreviewRefusal(code, detail ? `${reason}: ${detail}` : reason);
+  }
+
+  /**
+   * The repository a publication is pushed to, as the owner's rule has to name it.
+   * @param {PreviewSettings} settings
+   * @returns {Promise<string>} `owner/name`
+   */
+  async function repositoryName({ checkout }) {
+    let url = await gitOrFail(['remote', 'get-url', '--push', 'origin'], checkout, 'site_unavailable', 'the configured site checkout has no origin');
+    return url.trim().replace(/(?:\.git)?\/*$/, '').split(/[/:]/).slice(-2).join('/');
+  }
+
+  async function fetchBranch({ checkout, branch }) {
+    let ref = `refs/remotes/origin/${branch}`;
+    await gitOrFail(['fetch', '--no-tags', 'origin', `+refs/heads/${branch}:${ref}`], checkout, 'site_unavailable', 'the site branch could not be fetched');
+    return (await gitOrFail(['rev-parse', '--verify', `${ref}^{commit}`], checkout, 'site_unavailable', 'the site branch cannot be read')).trim();
+  }
+
+  async function lastCommit(checkout, base, filter) {
+    let format = ['%H', ...['Card', 'Preview-Content'].map(key => `%(trailers:key=${key},valueonly,separator=%x2C)`)].join('%x00');
+    let log = await gitOrFail(['--literal-pathspecs', 'log', '-1', `--format=${format}`, base, ...filter], checkout, 'site_unavailable', 'the site history cannot be read');
+    let [commit, card, content] = log.trim().split('\0');
+    return commit ? {
+      commit,
+      card,
+      content,
+    } : null;
+  }
+
+  // The site's command changes the checkout, runs the site's checks and prints the link as its last line.
+  async function runSiteCommand({ command: [program, ...args] }, dir, request) {
+    let input = request.kind === 'remove' ? [] : [
+      `--title=${request.title}`,
+      `--source=${request.source}`,
+      `--revision=${request.contentHash}`,
+    ];
+    let { stdout } = await runProcessWithWatchdog(program, [...args, request.kind, `--slug=${request.slug}`, ...input], {
+      cwd: dir,
+      collect: true,
+      silent: true,
+      timeoutMs: COMMAND_TIMEOUT_MS,
+      inactivityMs: COMMAND_TIMEOUT_MS,
+      maxBuffer: OUTPUT_LIMIT,
+    }).catch(error => {
+      throw failure('site_command_failed', 'the command of the site refused the change or did not run', error.stderr || error.stdout || error.message);
+    });
+    let link = stdout.trim().split('\n').at(-1);
+    if (!/^https?:\/\/\S+$/.test(link)) throw new PreviewRefusal('site_command_failed', 'the command of the site printed no link in its last line');
+    return link;
+  }
+
+  async function commitChange(dir, base, allowed, request) {
+    let removal = request.kind === 'remove';
+    let subject = `feat(preview): ${removal ? 'remove' : 'publish'} ${request.slug}`;
+    let messageProblem = commitMessageRefusal({ subject });
+    if (messageProblem) throw new PreviewRefusal('invalid_slug', messageProblem);
+    let trailers = [
+      `Card: ${request.card}`,
+      `Preview: ${request.slug}`,
+      `Preview-Content: ${removal ? REMOVED : request.contentHash}`,
+      ...(removal ? [] : [`Source-Revision: ${request.sourceRevision}`]),
+      `Permission: ${request.rule.document}@${request.rule.revision}`,
+    ];
+    await gitOrFail(['commit', '-q', '-m', subject, '-m', trailers.join('\n')], dir, 'commit_failed', 'the commit was refused');
+    // Read from the commit, so a file a commit hook added is seen too.
+    let changed = await gitOrFail(['diff', '--name-only', '--no-renames', '-z', base, 'HEAD'], dir, 'commit_failed', 'the commit cannot be read');
+    let foreign = changed.split('\0').filter(Boolean).find(file => !allowed.some(item => (item.endsWith('/') ? file.startsWith(item) : file === item)));
+    if (foreign) throw new PreviewRefusal('foreign_change', `the change would touch a file of the site outside this preview: ${foreign}`);
+    return (await gitOrFail(['rev-parse', 'HEAD'], dir, 'commit_failed', 'the commit cannot be read')).trim();
+  }
+
+  /**
+   * Brings one publication or removal to the site branch, once.
+   * @param {PreviewSettings} settings
+   * @param {SiteRequest} request
+   * @returns {Promise<SiteResult>}
+   */
+  async function deliver(settings, request) {
+    let { checkout, branch, pushEnvironment } = settings;
+    let { slug, card, link: knownLink } = request;
+    let place = item => item.replaceAll('{slug}', slug);
+    let own = settings.paths.filter(item => item.includes('{slug}')).map(place);
+    let base = await fetchBranch(settings);
+    let lastChange = await lastCommit(checkout, base, ['--', ...own]);
+    if (lastChange && lastChange.card !== card) {
+      throw new PreviewRefusal('slug_taken', 'this slug belongs to other work on the site, or someone else changed the preview; choose another slug or ask the owner');
+    }
+    let landed = await lastCommit(checkout, base, [`--grep=^Preview: ${slug}$`]);
+    if (request.kind === 'remove' && !landed) {
+      return {
+        commit: null,
+        link: null,
+        repeated: true,
+      };
+    }
+    if (request.kind === 'publish' && landed?.content === REMOVED && !request.person) {
+      throw new PreviewRefusal('owner_decision_required', 'this preview was removed; only a person may publish it again');
+    }
+    let done = landed?.content === (request.kind === 'remove' ? REMOVED : request.contentHash);
+    if (done && knownLink) {
+      return {
+        commit: landed.commit,
+        link: knownLink,
+        repeated: true,
+      };
+    }
+
+    let holder = await fs.mkdtemp(path.join(os.tmpdir(), 'portal-preview-site-'));
+    let dir = path.join(holder, 'site');
+    try {
+      await gitOrFail(['worktree', 'add', '--detach', dir, base], checkout, 'site_unavailable', 'no clean checkout of the site could be made');
+      let link = await runSiteCommand(settings, dir, request);
+      let [dropped] = await ignoredFiles(dir, own);
+      if (dropped) throw new PreviewRefusal('invalid_preview', `the site ignores this file name: ${dropped}`);
+      await gitOrFail(['add', '-A'], dir, 'commit_failed', 'the prepared change cannot be staged');
+      if ((await git(['diff', '--cached', '--quiet', base], dir)).ok) {
+        if (!done) throw new PreviewRefusal('site_command_failed', 'the command of the site changed nothing');
+        return {
+          commit: landed.commit,
+          link,
+          repeated: true,
+        };
+      }
+      let commit = await commitChange(dir, base, settings.paths.map(place), request);
+      let push = await git(['push', '--porcelain', 'origin', `${commit}:refs/heads/${branch}`], dir, {
+        timeout: NETWORK_TIMEOUT_MS,
+        env: pushEnvironment,
+      });
+      if (!push.ok) {
+        throw failure('push_failed', 'the push to the site was refused or gave no answer; ask again, a change that landed is not repeated', `${push.stdout}\n${push.stderr}`);
+      }
+      return {
+        commit,
+        link,
+        repeated: false,
+      };
+    } finally {
+      await git(['worktree', 'remove', '--force', dir], checkout);
+      await fs.rm(holder, {
+        recursive: true,
+        force: true,
+      });
+    }
+  }
+
+  return {
+    repositoryName,
+    deliver,
+  };
+}

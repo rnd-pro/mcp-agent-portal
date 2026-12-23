@@ -16,6 +16,23 @@ Object.assign(globalThis, {
   requestAnimationFrame: (callback) => setTimeout(callback, 0),
   cancelAnimationFrame: (handle) => clearTimeout(handle),
 });
+// Browsers keep every abort handler until its signal fires. Node 24 keeps only the last one per event target,
+// so garbage collection could leave a removed panel's bus listeners attached.
+globalThis.EventTarget = class extends EventTarget {
+  addEventListener(type, listener, options) {
+    let {
+      signal,
+      ...listenerOptions
+    } = typeof options === 'object' && options ? options : {
+      capture: Boolean(options),
+    };
+    if (signal?.aborted) return;
+    super.addEventListener(type, listener, listenerOptions);
+    signal?.addEventListener('abort', () => this.removeEventListener(type, listener, listenerOptions), {
+      once: true,
+    });
+  }
+};
 globalThis.CSSStyleSheet ??= class {
   replaceSync() {}
 };

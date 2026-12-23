@@ -137,6 +137,11 @@ export function createImprovementProposals(deps) {
     return identity.status === 'resolved' ? identity.projectId : null;
   }
 
+  let withProjectName = item => ({
+    ...item,
+    projectName: stateGraph.get('projects')?.[resolvedProject(item.projectId)]?.name ?? null,
+  });
+
   function checkedContent(input) {
     let content = proposalContent(input);
     return {
@@ -467,19 +472,18 @@ export function createImprovementProposals(deps) {
       items: items
         .sort((a, b) => b.createdAt - a.createdAt || a.id.localeCompare(b.id))
         .map(item => ({
-          ...item,
+          ...withProjectName(item),
           keys: undefined,
-          projectName: stateGraph.get('projects')?.[resolvedProject(item.projectId)]?.name ?? null,
         })),
     };
   }
 
   return {
     list,
-    /** The items with the outcome of their tasks, for the Portal's own tracker rows. */
+    /** The items with the outcome of their tasks and the names of their projects, for the Portal's own tracker rows. */
     settledItems() {
       settle();
-      return all();
+      return all().map(withProjectName);
     },
     record,
     revise,
