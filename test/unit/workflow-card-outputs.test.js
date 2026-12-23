@@ -177,7 +177,7 @@ describe('output files of a card', () => {
       cardId: 'c',
       force: true,
     });
-    assert.ok(lastPrompt().includes(`- a: not delivered, output file ${REPORT} is larger than 64 MB`));
+    assert.ok(lastPrompt().includes(`- a: not delivered, output file ${REPORT} is larger than 64 MB\n`));
 
     addCard('stranger', 'top');
     await harness.service.orchestrateWorkItem({

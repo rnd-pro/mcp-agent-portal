@@ -263,8 +263,8 @@ function returnCapFor(board) {
 const LOST_TASK_RESUME_LIMIT = 3;
 // An instruction of an agent. The prefix `reply-` marks a person's words, which release a card that waits for them.
 const AGENT_REPLY_PREFIX = 'agent-reply-';
-// What an agent may not do to a card that asks the owner: it would go on without the answer.
-const AGENT_START_INTENTS = new Set(['card.orchestrate', 'card.transition']);
+// All an agent may do to a card that asks the owner. Anything else could change, close or remove it without the answer.
+const AGENT_INTENTS_ON_QUESTION = new Set(['read', 'card.comment', 'card.answer']);
 const ESCALATION_KIND_PATTERN = /ESCALATION_KIND:\s*([a-z_]+)/i;
 const ESCALATION_DETAIL_PATTERN = /ESCALATION_DETAIL:\s*(.+)/i;
 const ESCALATION_SUGGESTION_PATTERN = /ESCALATION_SUGGESTION:\s*(.+)/i;
@@ -1283,7 +1283,17 @@ export function createWorkflowBoardService(opts = {}) {
       return protectedCardRefusal('The improvement proposals card is permanent: it takes comments and owner decisions on its items, nothing else.');
     }
     let verdict = evaluateIntent({ type, ...extra }, principal);
-    if (verdict.ok) return AGENT_START_INTENTS.has(type) && ownerQuestionRefusal(principal, extra.cardId) || { ok: true };
+    if (verdict.ok && principal.kind === 'agent' && extra.cardId && !AGENT_INTENTS_ON_QUESTION.has(type)) {
+      let card = stateGraph.get(`workflowCards/${extra.cardId}`);
+      if (card && asksPerson(card)) {
+        return {
+          ok: false,
+          status: 'blocked',
+          failures: [createFailure('owner_question', `Card ${card.id} waits for the owner's answer. An agent can only comment on it.`)],
+        };
+      }
+    }
+    if (verdict.ok) return { ok: true };
     return {
       ok: false,
       status: verdict.verdict === 'pendingApproval' ? 'pendingApproval' : 'blocked',
@@ -1606,16 +1616,6 @@ export function createWorkflowBoardService(opts = {}) {
     };
   }
 
-  function ownerQuestionRefusal(principal, cardId) {
-    let card = principal.kind === 'agent' && cardId ? stateGraph.get(`workflowCards/${cardId}`) : null;
-    if (!card || !asksPerson(card)) return null;
-    return {
-      ok: false,
-      status: 'blocked',
-      failures: [createFailure('owner_question', `Card ${card.id} waits for the owner's answer. An agent cannot start or move it.`)],
-    };
-  }
-
   function createOrUpdateCard(input = {}, principal = resolvePrincipal()) {
     let actor = principal.label;
     let id = textOrNull(input.id ?? input.cardId ?? input.card_id) ?? nextId(makeId, 'card');
@@ -1639,10 +1639,7 @@ export function createWorkflowBoardService(opts = {}) {
     // (DAEMON); a human/agent edit is card.write (WRITE_CARD).
     let daemonWrite = isDaemonPrincipal(principal);
     let bodyGate = gate(daemonWrite ? 'daemon.bookkeeping' : 'card.write', principal, { boardId: board.id, cardId: id });
-    let columnId = textOrNull(input.columnId ?? input.column_id);
-    let refused = !bodyGate.ok ? bodyGate
-      : columnId && current && columnId !== current.columnId ? ownerQuestionRefusal(principal, id) : null;
-    if (refused) return { ...refused, board, card: current ? clone(current) : null, checks: getChecks(id) };
+    if (!bodyGate.ok) return { ...bodyGate, board, card: current ? clone(current) : null, checks: getChecks(id) };
 
     // Work under the discussion card would send its results into that card.
     if (textOrNull(input.parentCardId ?? input.parent_card_id) === DISCUSSION_CARD_ID) {
@@ -1701,12 +1698,10 @@ export function createWorkflowBoardService(opts = {}) {
         delete merged.metadata[field];
       }
     }
-    // A question to a person and the inbox that carries its answer are no agent's to edit.
+    // The inbox carries the answers of the owner: no agent edits it.
     if (principal.kind === 'agent') {
-      for (let field of ['returns', ...(current && asksPerson(current) ? ['escalation', 'awaitingHuman'] : [])]) {
-        if (current?.metadata?.[field] === undefined) delete merged.metadata[field];
-        else merged.metadata[field] = clone(current.metadata[field]);
-      }
+      if (current?.metadata?.returns === undefined) delete merged.metadata.returns;
+      else merged.metadata.returns = clone(current.metadata.returns);
     }
     // A card edit never lifts the owner's pause: only a resume does.
     if (current) merged.blockers = uniqueArray([...textArray(merged.blockers), ...ownerPauses(current)]);
@@ -3946,12 +3941,6 @@ export function createWorkflowBoardService(opts = {}) {
     let principal = resolvePrincipal(context);
     let cardId = textOrNull(args.cardId ?? args.card_id);
     if (!cardId) throw new Error('linkDependency requires cardId.');
-    let linkGate = gate(
-      isDaemonPrincipal(principal) ? 'daemon.bookkeeping' : 'card.write',
-      principal,
-      { cardId },
-    );
-    if (!linkGate.ok) return linkGate;
     let card = getCard(cardId);
     let board = ensureBoard(card.boardId);
     let additions = normalizeWorkflowDependsOn(args.dependsOn ?? args.depends_on);
@@ -3964,6 +3953,12 @@ export function createWorkflowBoardService(opts = {}) {
       principal,
     }, cardOrderingDeps);
     if (refusal) return { ok: false, reason: 'card_ordering_refused', detail: refusal, card };
+    let linkGate = gate(
+      isDaemonPrincipal(principal) ? 'daemon.bookkeeping' : 'card.write',
+      principal,
+      { cardId },
+    );
+    if (!linkGate.ok) return linkGate;
     for (let dep of additions) {
       if (!stateGraph.get(`workflowCards/${dep.cardId}`)) {
         return { ok: false, reason: 'upstream_not_found', upstreamCardId: dep.cardId, card };
@@ -4465,6 +4460,12 @@ export function createWorkflowBoardService(opts = {}) {
       ...cards.slice(0, UNDECIDED_CARDS_SHOWN).map(card => `- ${card.id} in ${card.columnId}: ${card.metadata.orchestratorBlock.detail}`),
       '- Start each with `transition` to ready, or to its own column for an orchestrator turn in place, or `link_dependency` it to the card it must follow.',
     ].join('\n');
+  }
+
+  function waitingBelowBlock(card) {
+    let asking = openTaskCards(card.id).filter(asksPerson);
+    if (!asking.length) return '';
+    return ['\n\nCards below that wait for the owner; only the owner\'s answer lets them go on:', ...asking.map(item => `- ${item.id}: ${item.title}`)].join('\n');
   }
 
   // An order lifts the undecided hold once: the restart counts as a return of the card. The order answers the notice of
@@ -8095,10 +8096,11 @@ export function createWorkflowBoardService(opts = {}) {
     if (!raw) return { ok: false, error: 'card_not_found' };
     let card = clone(raw);
     // The daemon relays an answer a person gave elsewhere (the tracker owner on the task's row).
-    let verdict = gate(isDaemonPrincipal(principal) ? 'daemon.bookkeeping' : 'card.control', principal, { boardId: board.id, cardId: card.id });
-    if (!verdict.ok) return verdict;
     let byAgent = principal.kind === 'agent';
-    if (byAgent && asksPerson(card)) {
+    let asComment = byAgent && asksPerson(card);
+    let verdict = gate(isDaemonPrincipal(principal) ? 'daemon.bookkeeping' : asComment ? 'card.comment' : 'card.control', principal, { boardId: board.id, cardId: card.id });
+    if (!verdict.ok) return verdict;
+    if (asComment) {
       let noted = addCardComment({ ...args, boardId: board.id, kind: 'comment' }, context);
       return noted.ok ? {
         ...noted,
@@ -8198,13 +8200,13 @@ export function createWorkflowBoardService(opts = {}) {
    * @param {object} args
    * @param {string} args.cardId
    * @param {string} args.body
-   * @param {object} [context] the caller's principal (its label and capabilities) for the card.control gate
+   * @param {object} [context] the caller's principal (its label and capabilities) for the card.answer gate
    * @returns {{ ok: true, cardId: string, answer: object }|{ ok: false, error: string }|{ ok: false, status: string, failures: object[] }}
    */
   function answerOwner(args = {}, context = {}) {
     let principal = resolvePrincipal(context);
     let cardId = normalizeCardId(args);
-    let verdict = gate(isDaemonPrincipal(principal) ? 'daemon.bookkeeping' : 'card.control', principal, { cardId });
+    let verdict = gate(isDaemonPrincipal(principal) ? 'daemon.bookkeeping' : 'card.answer', principal, { cardId });
     if (!verdict.ok) return verdict;
     if (!stateGraph.get(`workflowCards/${cardId}`)) return { ok: false, error: 'card_not_found' };
     let text = textOrNull(args.body);
@@ -9765,9 +9767,6 @@ export function createWorkflowBoardService(opts = {}) {
       { cardId },
     );
     if (!decomposeGate.ok) return decomposeGate;
-    // A decomposition may close the card and drops its question.
-    let unanswered = ownerQuestionRefusal(principal, cardId);
-    if (unanswered) return unanswered;
     let parent = getCard(cardId);
     let pausedParent = pausedParentRefusal(cardId);
     if (pausedParent) throw new Error(pausedParent);
@@ -10875,6 +10874,7 @@ export function createWorkflowBoardService(opts = {}) {
           executionOptions(args.resourceGroup, 'execute', args.executionTarget),
           { protocol: args.stageProtocol, cardId: card.id, runId: args.runId }) : '',
       args.projectSession ? undecidedCardsBlock({ cardId: card.id, projectOrchestrator: args.projectSession.key }) : '',
+      isOrchestrate ? waitingBelowBlock(card) : '',
       ...stageInstructions(ensureBoard(card.boardId), card),
       isOrchestrate && inPlaceTurnDue(ensureBoard(card.boardId), card)
         ? orchestratorPositionBlock(card, {

@@ -178,5 +178,6 @@ export function keptOutputsBlock(cards) {
     ...cards.flatMap(({ id, metadata }) => (metadata.outputs?.dir
       ? metadata.outputs.files.map(file => `- ${id}: ${path.join(metadata.outputs.dir, file.path)}`)
       : [`- ${id}: not delivered, ${metadata.worktree.retained.detail}`])),
+    '',
   ].join('\n');
 }

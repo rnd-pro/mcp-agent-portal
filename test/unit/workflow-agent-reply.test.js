@@ -104,26 +104,48 @@ describe('a reply of an agent', () => {
     assert.ok(result.returnEventId, JSON.stringify(result));
   });
 
-  it('has no other way: an agent cannot start, move or decompose the card, or edit its question or inbox', async () => {
+  it('has no other way: an agent can only comment on a card that asks, and a person can still change it', async () => {
     let harness = await childAnswered(ASKS);
     let { service } = harness;
     let runs = harness.turns('b').length;
-    for (let call of [
-      () => service.orchestrateWorkItem({ cardId: 'b' }, AGENT),
-      () => service.requestTransition({ cardId: 'b', toColumnId: 'ready' }, AGENT.principal),
-      () => service.createOrUpdateCard({ id: 'b', columnId: 'done' }, AGENT.principal),
-      () => service.decomposeWorkItem({ cardId: 'b', childColumnId: 'ready', childItems: [item('c', 'shop')] }, AGENT),
-    ]) {
+    let asking = harness.card('b');
+    let update = patch => () => service.updateWorkItem({ cardId: 'b', patch }, AGENT);
+    let calls = {
+      orchestrate: () => service.orchestrateWorkItem({ cardId: 'b' }, AGENT),
+      transition: () => service.requestTransition({ cardId: 'b', toColumnId: 'ready' }, AGENT.principal),
+      'create over it': () => service.createOrUpdateCard({ id: 'b', columnId: 'done' }, AGENT.principal),
+      decompose: () => service.decomposeWorkItem({ cardId: 'b', childColumnId: 'ready', childItems: [item('c', 'shop')] }, AGENT),
+      'kind join': update({ kind: 'join' }),
+      parent: update({ parentCardId: null }),
+      project: update({ projectId: 'docs' }),
+      question: update({ metadata: { escalation: null } }),
+      delete: () => service.deleteWorkItem({ cardId: 'b' }, AGENT),
+      retire: () => service.retireWorkItem({ cardId: 'b' }, AGENT),
+      complete: () => service.completeCard({ cardId: 'b', reason: 'Done.' }, AGENT),
+      link: () => service.linkDependency({ cardId: 'b', dependsOn: ['task'] }, AGENT),
+      control: () => service.controlWorkItem({ cardId: 'b', action: 'cancel' }, AGENT),
+    };
+    for (let [name, call] of Object.entries(calls)) {
       let result = await call();
-      assert.equal(result.ok, false);
-      assert.equal(result.failures?.[0]?.gate, 'owner_question', JSON.stringify(result));
+      assert.equal(result.ok, false, name);
+      assert.equal(result.failures?.[0]?.gate, 'owner_question', `${name}: ${result.reason ?? result.error}`);
     }
+    assert.deepEqual(harness.card('b'), asking);
     assert.equal(harness.sg.get('workflowCards/c') ?? null, null);
-    let { escalation } = harness.card('b').metadata;
-    let edited = service.updateWorkItem({
+    await harness.tick();
+    assertStillAsks(harness, runs);
+    assert.equal(service.answerOwner({ cardId: 'b', body: 'I read the row.' }, AGENT).ok, true);
+    assertStillAsks(harness, runs);
+
+    assert.equal(service.updateWorkItem({ cardId: 'b', patch: { body: 'Edited by the owner.' } }, HUMAN).ok, true);
+    assert.equal(service.deleteWorkItem({ cardId: 'b' }, HUMAN).ok, true);
+  });
+
+  it('cannot be planted in the inbox of a card before it asks', async () => {
+    let harness = await childAnswered(UNDECIDED);
+    let result = harness.service.updateWorkItem({
       cardId: 'b',
       patch: {
-        body: 'Edited by an agent.',
         metadata: {
           returns: [
             {
@@ -138,12 +160,14 @@ describe('a reply of an agent', () => {
         },
       },
     }, AGENT);
-    assert.notEqual(edited.ok, false, JSON.stringify(edited));
-    assert.equal(harness.card('b').body, 'Edited by an agent.');
-    assert.deepEqual(harness.card('b').metadata.escalation, escalation);
+    assert.equal(result.ok, true, JSON.stringify(result));
     assert.equal(harness.card('b').metadata.returns?.some(event => event.eventId === 'reply-planted') ?? false, false);
-    await harness.tick();
-    assertStillAsks(harness, runs);
+  });
+
+  it('names the asking card in the prompt of the orchestrator above it', async () => {
+    let harness = await childAnswered(ASKS);
+    await harness.service.orchestrateWorkItem({ cardId: 'task', force: true }, HUMAN);
+    assert.match(harness.pool.calls.at(-1).prompt, /Cards below that wait for the owner[^\n]*\n- b: Part b/);
   });
 
   it('wakes a card that waits for no person, as an instruction and not as owner guidance', async () => {
