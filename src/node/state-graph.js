@@ -229,6 +229,8 @@ export class StateGraph extends EventEmitter {
     this._walFlushing = false;
     this._chatCache = new Map();
     this._chatCacheLimit = Number.isFinite(opts.chatCacheLimit) ? Math.max(0, Math.floor(opts.chatCacheLimit)) : CHAT_CACHE_LIMIT;
+    // chatId -> key -> small value read from that chat, kept until the chat is written or deleted
+    this._chatFacts = new Map();
     this._chatFileQueue = Promise.resolve();
     this._dirtyChats = new Set();
     this._deletedChats = new Set();
@@ -936,6 +938,7 @@ export class StateGraph extends EventEmitter {
     // Wipe persisted chat files (whole dir, orphans included) + in-memory cache.
     let clearedChatFiles = this._clearAllChatFiles();
     this._chatCache.clear();
+    this._chatFacts.clear();
     this._dirtyChats.clear();
     this._deletedChats.clear();
     this._chatWriteSeq.clear();
@@ -1117,6 +1120,7 @@ export class StateGraph extends EventEmitter {
   }
 
   _queueChatWrite(chatId, chat, receipt = null, controlChange = null) {
+    this._chatFacts.delete(chatId);
     if (this._journal) {
       this._chatCache.delete(chatId);
       let events = this._journal.write(chat, receipt, controlChange);
@@ -1150,6 +1154,7 @@ export class StateGraph extends EventEmitter {
   }
 
   _queueChatDelete(chatId) {
+    this._chatFacts.delete(chatId);
     let sessionId = this._journal?.open(chatId)?.sessionId;
     this._sessionFiles.forget(chatId);
     this._chatCache.delete(chatId);
@@ -1357,6 +1362,26 @@ export class StateGraph extends EventEmitter {
       return this._chatCache.get(chatId) ?? chat;
     }
     catch { return null; }
+  }
+
+  /**
+   * A small value read from a stored chat, for reads that repeat over many chats. It outlives the chat cache and
+   * ends with the next write to the chat or its deletion. Return primitives or fresh objects, never a part of the chat.
+   * @template T
+   * @param {string} chatId
+   * @param {string} key names the value within the chat
+   * @param {(chat: Record<string, any>) => T} read
+   * @returns {T|null} null without a readable chat
+   */
+  chatFact(chatId, key, read) {
+    let facts = this._chatFacts.get(chatId);
+    if (facts?.has(key)) return facts.get(key);
+    let chat = this.readChatSnapshot(chatId);
+    if (!chat) return null;
+    let value = read(chat);
+    if (!facts) this._chatFacts.set(chatId, facts = new Map());
+    facts.set(key, value);
+    return value;
   }
 
   getChatMessagePage(chatId, opts = {}) {
