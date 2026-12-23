@@ -86,6 +86,9 @@ export function columnLetter(index) {
  * @property {(insert: { sheetId: number, row: number, column: number, cells: SheetCell[], prepared: boolean }) => Promise<void>} [insertRow]
  *   a new row with its cells in one request; nothing of a present row is overwritten. `prepared`: the cells carry the
  *   formats and validation, else the row takes them from the one above
+ * @property {(ranges: string[], fields: string) => Promise<any[]>} [readSheets] the tabs of the ranges as the Sheets API
+ *   describes them
+ * @property {(requests: object[]) => Promise<void>} [batchUpdate] applied together or not at all
  * @property {() => Promise<string|undefined>} readTimeZone the spreadsheet's time zone
  * @property {(baseMs: number) => number} [pollDelayMs] how long to wait before the next poll
  */
@@ -226,8 +229,25 @@ export function createRestSheetsTransport({ spreadsheetId, getAccessToken, fetch
     }
   }
 
+  async function batchUpdate(requests) {
+    await api('POST', `${baseUrl}:batchUpdate`, {
+      requests,
+    });
+  }
+
+  async function readSheets(ranges, fields) {
+    let query = new URLSearchParams([
+      ...ranges.map(range => ['ranges', range]),
+      ['fields', fields],
+      ['prettyPrint', 'false'],
+    ]);
+    return (await api('GET', `${baseUrl}?${query}`)).sheets;
+  }
+
   return {
     access: 'rest',
+    batchUpdate,
+    readSheets,
     async readRange(range) {
       return api('GET', `${baseUrl}/values/${encodeURIComponent(range)}?valueRenderOption=FORMATTED_VALUE`);
     },
@@ -245,13 +265,8 @@ export function createRestSheetsTransport({ spreadsheetId, getAccessToken, fetch
     // The grid read names what is a formula; the values API shows a formula and text starting with `=` alike.
     async readCells(ranges, { computed = false } = {}) {
       let value = computed ? 'effectiveValue,userEnteredFormat,dataValidation' : 'effectiveValue(errorValue(type))';
-      let query = new URLSearchParams([
-        ...ranges.map(range => ['ranges', range]),
-        ['fields', `sheets(properties(sheetId,gridProperties(rowCount)),data(startRow,startColumn,rowData(values(userEnteredValue,${value}))))`],
-        ['prettyPrint', 'false'],
-      ]);
-      let data = await api('GET', `${baseUrl}?${query}`);
-      let [{ properties, data: blocks }] = data.sheets;
+      let fields = `sheets(properties(sheetId,gridProperties(rowCount)),data(startRow,startColumn,rowData(values(userEnteredValue,${value}))))`;
+      let [{ properties, data: blocks }] = await readSheets(ranges, fields);
       return {
         sheetId: properties.sheetId ?? 0,
         rowCount: properties.gridProperties.rowCount,

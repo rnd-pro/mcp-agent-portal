@@ -94,7 +94,8 @@ Built in:
   "sheet": "<tab name>",
   "historySheet": "History",
   "headerRow": 1,
-  "access": "rest"
+  "access": "rest",
+  "archiveBy": "<installation id, see Automatic archiving>"
 }
 ```
 
@@ -110,7 +111,7 @@ Built in:
 
 ### History tab
 
-Move finished rows to a second tab with the same header row to keep the task tab short. Move whole rows (cut and paste, or a script); the queue does not move rows itself.
+Move finished rows to a second tab with the same header row to keep the task tab short. Move whole rows (cut and paste, or a script), or let the queue do it; see [Automatic archiving](#automatic-archiving).
 
 - Rows on the history tab are Done or Rejected. A rejected row keeps its status and moves under the same rules as a done one: back up first, nothing may still need the row, and its task ID and number stay taken. It needs no finish date and no full progress, but no work may be running for it.
 
@@ -122,6 +123,20 @@ Move finished rows to a second tab with the same header row to keep the task tab
 - Move a row only after its task has finished: a running task whose row is gone has no row for its result.
 - When the row of a running or waiting task is moved nevertheless with a cancel or done status (`statusEvents`), the next poll cancels or completes the task as on the task tab, without writing to the sheet. With any other status the task stays open and raises `history_open_task`; a pause status also pauses it until the row is back on the task tab. A task with rows on both tabs, or twice on the history tab, is not ended by them and raises `history_conflict`. While the history tab cannot be read, a task without a row stays open.
 - When the row of an unconfirmed result was moved, the queue looks for the written text on the history tab and closes the task by the status of the row. It only reads there; a result that is missing raises `write_dropped`, unless the row is rejected.
+
+### Automatic archiving
+
+`archiveBy` in the source settings turns it on for one installation: the queue whose installation id it names (the part after `@` in `queue.watching.owner` of `GET /api/tracker-queue/status`) moves finished rows to the history tab at the end of its polls. It is off by default, needs `access` `rest`, and calls no model.
+
+- A row moves when its status is `Done` with a finish date and 100 % progress, or `Rejected`, which keeps its status and needs neither. Rows with any other status stay, and so do rows without a task ID or a numeric task number and the rows of Portal's improvement proposals.
+- Nothing may still need the row: no claim, no question or decision waiting in the notification, no context field that ends with an unanswered question, no open row on the task tab that names it as related, no unconfirmed or unsent result, no open card and no running work. The row must also be unchanged in two polls in a row.
+- Rows of other agents follow the same rules. Another machine's board cannot be seen from here, so a claim text in any column keeps the row, also an expired one.
+- One row moves per poll, the lowest number first, into the order of the task numbers on the history tab. One request inserts, copies (formulas, formats, validation) and deletes, and Google applies it whole or not at all. Both tabs are read again just before and after it.
+- `archive_blocked` means that nothing was moved: the header rows of the tabs differ, the history tab is missing, an ID or number is there twice, a formula fills cells of the row, or Google refused. The alert names the reason; the queue goes on by itself once it is gone.
+- `archive_stopped` means that the tabs were not as expected after a move, for example because somebody moved rows at that moment. Nothing more is moved, also after a restart. Check the named task, then remove `archiveBy`, let the queue poll once, and set it again.
+- `archive_failed` is an error such as a lost connection. The next poll first checks whether the move was stored.
+
+Before each move the row's cells (values, formulas, formats, validation, notes) are saved in the queue's state folder, in `<source key>-archive-backup`, for 90 days. To bring a row back, send `POST /api/tracker-queue/restore` with `{ "taskId": "<task ID>" }` from the portal's own page. The row returns to the task tab with its saved cells, also when it is gone from both tabs, and edits made on the history tab after the move are not kept. It is archived again only after it changed. The backup is on this machine only and holds no comments; the version history of the spreadsheet covers those.
 
 ### Cell values
 

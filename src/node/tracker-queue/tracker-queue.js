@@ -6,12 +6,15 @@ import { hostAgentBudget } from '../../../packages/agent-pool-mcp/src/runner/hos
 import { createQueueJournal } from './queue-journal.js';
 import { reportDisplacedWrite } from './displaced-writes.js';
 import { createClaimWriter, ownerFields } from './tracker-claim.js';
+import { createArchiveRules } from './archive-rules.js';
 import { createArchivedTasks } from './archived-tasks.js';
 import { createCheckedWrites } from './tracker-checked-writes.js';
 import { createTrackerHistory } from './tracker-history.js';
 import { createRowWriter } from './tracker-row-writes.js';
 import { createContinuation } from './continuation.js';
 import { createNewClaims } from './new-claims.js';
+import { inputSnapshot } from './input-revision.js';
+import { createRowArchive } from './row-archive.js';
 import { createRunningTasks } from './running-tasks.js';
 import { createRedeliver } from './redeliver.js';
 import { createTrackerAlert } from './tracker-alert.js';
@@ -46,10 +49,11 @@ import {
  * result is on the row) let a dispatcher follow the task; without them it sees only ready tasks and results.
  * `locate` finds the card that already holds a task; `problem` says why no single card can be named. A task that
  * continues starts with the `cardId` to continue and a higher `revision` when its card must take the row again;
- * `asksToRun` says the owner set a start status.
+ * `asksToRun` says the owner set a start status. `rests` says that nothing runs or is open on a card and below it.
  * @typedef {object} TrackerDispatcher
  * @property {(task: TrackerTask & {revision?: number, fingerprint?: string, cardId?: string|null, asksToRun?: boolean}) => Promise<{ sessionId: string }>} start
  * @property {(task: TrackerTask, sessionId?: string) => {card: import('./continuation.js').HeldCard|null, problem: string|null}} [locate]
+ * @property {(sessionId: string) => boolean} [rests]
  * @property {(sessionId: string) => Promise<TrackerRunState | TrackerRunReport>} status
  * @property {(sessionId: string, task: TrackerTask, event: import('./input-revision.js').TaskEvent) => Promise<{ note?: string }>} [applyEvent]
  * @property {(delivery: {taskId: string, sessionId: string|null, revision: number|null, state: string, output: string|null}) => Promise<void>|void} [delivered]
@@ -119,7 +123,7 @@ import {
  * @param {TrackerQueueOptions} options
  * @returns {{ owner: string, amendInput: ReturnType<typeof createAmendment>,
  *   redeliver: ReturnType<typeof createRedeliver>, poll: () => Promise<import('./tracker-reports.js').PollResult>,
- *   forget: (taskId: string) => void }}
+ *   restoreArchived: ReturnType<typeof createRowArchive>['restore'], forget: (taskId: string) => void }}
  */
 export function createTrackerQueue(options) {
   let {
@@ -296,6 +300,19 @@ export function createTrackerQueue(options) {
     ...rowAccess, finishedPatch, snapshotPatch, donePatch, notifications, now, dispatcher,
   });
 
+  let rowArchive = createRowArchive({
+    source, installationId, identity, fields, alert, fence, now,
+    held: claimsHeld,
+    stateFile: path.join(stateDir, `${sourceKey}-archive.json`),
+    eligible: createArchiveRules({
+      fields, notifications, dispatcher, journal,
+      numberField: identity.number,
+      relatedField: options.cardFields?.related,
+      questionFields: options.contextFields ?? [],
+      inputFingerprint: task => inputSnapshot(task.fields, inputFields).fingerprint,
+    }),
+  });
+
   return {
     owner,
     // An owner's scope amendment through the task's row (tracker-amendment.js).
@@ -332,7 +349,23 @@ export function createTrackerQueue(options) {
         }
         let capacity = await reconcileActive(listing, result);
         await claimNew(listing, result, capacity);
+        await rowArchive.run(listing);
         return result;
+      } finally {
+        release();
+      }
+    },
+    /**
+     * Brings the row of an archived task back to the task tab from the cells saved before its move.
+     * @param {string} taskId
+     */
+    async restoreArchived(taskId) {
+      let release = tryFileLock(lockPath, {
+        staleMs: lockStaleMs,
+      });
+      if (!release) return { ok: false, reason: 'busy' };
+      try {
+        return await rowArchive.restore(taskId);
       } finally {
         release();
       }

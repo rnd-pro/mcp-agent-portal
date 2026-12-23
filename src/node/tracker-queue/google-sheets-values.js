@@ -40,3 +40,15 @@ export function sheetCellValue(value, timeZone) {
   let serial = (wallTime(value.epochMs, timeZone) - SERIAL_EPOCH) / DAY_MS;
   return value.dateOnly ? Math.floor(serial) : serial;
 }
+
+// A formula that fills the cells below or beside it; a value written into them breaks it.
+const SPILLING_FORMULA = /\b(ARRAYFORMULA|BYROW|FILTER|IMPORTRANGE|MAKEARRAY|MAP|QUERY|SCAN|SEQUENCE|SORT|UNIQUE)\s*\(/i;
+const QUOTED_TEXT = /"[^"]*"/g;
+
+/**
+ * @param {{ formula?: string }|undefined} cell
+ * @returns {boolean}
+ */
+export function spills(cell) {
+  return Boolean(cell?.formula) && SPILLING_FORMULA.test(cell.formula.replace(QUOTED_TEXT, ''));
+}

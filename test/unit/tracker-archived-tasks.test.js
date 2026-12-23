@@ -91,4 +91,24 @@ describe('tracker tasks whose row a person moved or whose event is refused', () 
     assert.equal(harness.service.getCard(CARD_ID).columnId, 'rejected');
     assert.equal(harness.row('T-1').claim, '');
   });
+
+  it('counts a card as at rest only once it is closed with nothing running', async () => {
+    await harness.poll();
+    let { dispatcher, sg } = harness;
+    assert.equal(dispatcher.rests(CARD_ID), false);
+    harness.moveCard(CARD_ID, 'done');
+    for (let id of Object.keys(sg.get('workflowRuns') ?? {})) {
+      sg.commit([
+        {
+          op: 'set',
+          path: `workflowRuns/${id}`,
+          value: {
+            ...sg.get(`workflowRuns/${id}`),
+            status: 'completed',
+          },
+        },
+      ], 'test');
+    }
+    assert.equal(dispatcher.rests(CARD_ID), true);
+  });
 });

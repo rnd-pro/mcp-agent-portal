@@ -1,5 +1,7 @@
 import crypto from 'node:crypto';
 
+import { createFakeRowMoves } from './fake-row-moves.js';
+
 const TOKEN_URI = 'https://oauth2.googleapis.com/token';
 const SHEETS_PREFIX = 'https://sheets.googleapis.com/v4/spreadsheets/';
 const MCP_HOSTS = [
@@ -216,6 +218,23 @@ export function createFakeGoogle({ spreadsheetId, sheet, grid, history, timeZone
     if (typeof value !== 'number') return value ?? '';
     let format = DISPLAY[formats[state.grid[0]?.[index]]];
     return format ? format(value) : String(value);
+  }
+
+  let rowMoves = createFakeRowMoves({
+    state,
+    sheet,
+    sheetId: SHEET_ID,
+    displayed,
+  });
+
+  function moveRows(requests) {
+    editOnce('beforeNextWrite');
+    rowMoves.write(requests);
+    state.writes.push({
+      access: 'rest',
+      moved: true,
+    });
+    editOnce('afterNextWrite');
   }
 
   function displayedRow(row) {
@@ -604,6 +623,7 @@ export function createFakeGoogle({ spreadsheetId, sheet, grid, history, timeZone
       });
     }
     if (init.method === 'GET' && url.pathname === `/v4/spreadsheets/${spreadsheetId}`) {
+      if (rowMoves.handlesRead(url.searchParams)) return respond(200, rowMoves.read(url.searchParams.getAll('ranges')));
       if (url.searchParams.has('ranges')) return respond(200, readGrid(url.searchParams));
       return respond(200, {
         properties: {
@@ -613,7 +633,9 @@ export function createFakeGoogle({ spreadsheetId, sheet, grid, history, timeZone
       });
     }
     if (init.method === 'POST' && url.pathname === `/v4/spreadsheets/${spreadsheetId}:batchUpdate`) {
-      let [{ insertDimension }, { updateCells }] = JSON.parse(init.body).requests;
+      let { requests } = JSON.parse(init.body);
+      if (rowMoves.handlesWrite(requests)) return storeWrite(() => moveRows(requests));
+      let [{ insertDimension }, { updateCells }] = requests;
       return storeWrite(() => insertRow(insertDimension, updateCells));
     }
     let rest = url.pathname.slice(`/v4/spreadsheets/${spreadsheetId}/`.length);

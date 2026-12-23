@@ -24,6 +24,8 @@ let running = false;
 /** @type {Promise<void>|null} */
 let polling = null;
 let tickNow = null;
+/** @type {ReturnType<typeof createTrackerQueue>|null} */
+let activeQueue = null;
 /** @type {{ since: number, message: string } | null} */
 let authRequired = null;
 /** @type {{ sourceId: string, owner: string, boardId: string | null } | null} */
@@ -102,6 +104,15 @@ export function resumeOwnerIntake() {
   writeOwnerPause(ownerPauseDir, null);
   ownerPause = null;
   tickNow?.();
+}
+
+/**
+ * Undo one automatic move of a row to the history tab.
+ * @param {string} taskId
+ */
+export function restoreArchivedRow(taskId) {
+  requireRunningQueue();
+  return activeQueue.restoreArchived(taskId);
 }
 
 /**
@@ -342,6 +353,7 @@ export async function init(portalAPI, config, scope) {
     return result;
   });
   registerRedelivery(source.id, args => queue.redeliver(args));
+  activeQueue = queue;
   running = true;
   watching = {
     sourceId: source.id,
@@ -365,6 +377,7 @@ export async function destroy() {
   if (timer) clearTimeout(timer);
   timer = null;
   tickNow = null;
+  activeQueue = null;
   authRequired = null;
   watching = null;
   lastPoll = null;

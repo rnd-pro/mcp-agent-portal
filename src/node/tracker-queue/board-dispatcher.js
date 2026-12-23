@@ -3,7 +3,7 @@ import path from 'node:path';
 
 import { createMainIntake, documentIdOf } from '../orchestration/main-intake.js';
 import { projectTabsFor } from '../project-tabs.js';
-import { cardReport } from './board-progress.js';
+import { cardReport, cardRests } from './board-progress.js';
 import { trackerGroup } from '../resource-policy/execution-groups.js';
 import { daemonPrincipal } from '../server/principal.js';
 import { TASK_NUMBER_COLUMN } from './tracker-rows.js';
@@ -394,6 +394,7 @@ export function createBoardDispatcher(options) {
         problem,
       };
     },
+    rests: sessionId => cardRests(service, service.getCard(sessionId)),
     async start(task) {
       let { card: existing, problem } = heldCard(task, task.cardId);
       if (!problem && !existing && task.cardId) problem = `Card ${task.cardId} of this task no longer exists.`;
