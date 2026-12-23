@@ -2,6 +2,7 @@
 // or from one below it. The text is passed on as it is: the board reads no decision or permission out of it.
 import { treePause } from './card-pause.js';
 import { boardProgress, cardStatus } from '../tracker-queue/board-progress.js';
+import { rollupTitle } from '../tracker-queue/tracker-reports.js';
 import { RUNNING_RUN_STATUSES } from '../workflow-run-liveness.js';
 
 /**
@@ -43,13 +44,26 @@ export function createOwnerAnswers({
     return cardStatus(service, card, column).report.kind === 'decision';
   }
 
-  function cardsAsking(card) {
-    return service.cardsBelow(card.id, { open: true }).filter(asksOwner);
+  function askedAt(card) {
+    return Math.max(service.cardWaiting(card.id)?.since ?? 0, card.metadata?.enteredColumnAt ?? 0);
   }
 
-  function askedBefore(card, at) {
-    let asked = Math.max(service.cardWaiting(card.id)?.since ?? 0, card.metadata?.enteredColumnAt ?? 0);
-    return asked > 0 && asked <= at;
+  // The cards of the task, by the links the board recorded: a card that only claims this parent gets no answer.
+  function cardsAsking(card) {
+    return service.openTaskCards(card.id).filter(asksOwner);
+  }
+
+  // The asking cards the answer names as the row's notification does: a new line starts with the id or the title and a
+  // colon. A name two of them share names neither.
+  function namedCards(asking, task, body, before) {
+    let fields = Object.keys(task.fields ?? {}).map(name => `${name}: `);
+    let lines = body.split('\n')
+      .map(line => line.slice(fields.find(field => line.startsWith(field))?.length ?? 0).trim())
+      .filter(line => line && !before.includes(line))
+      .map(line => line.toLowerCase());
+    let namesOf = card => [card.id, card.title, rollupTitle(card.title)].map(name => `${name}:`.toLowerCase());
+    return asking.filter(card => namesOf(card).some(name => lines.some(line => line.startsWith(name))
+      && !asking.some(other => other !== card && namesOf(other).includes(name))));
   }
 
   // The text the row now holds in these fields. The context fields come first: an answer is usually there.
@@ -59,46 +73,73 @@ export function createOwnerAnswers({
   }
 
   /**
-   * The owner's answer on the row of a card. It goes to the card, and also to the one open card below it that waits
-   * for the owner since before the answer. With several of them, or when the card asks itself, nobody but the
-   * orchestrator of the card can tell which question was meant, so it alone gets the answer with their names.
+   * @typedef {object} OwnerAnswer
+   * @property {string} body
+   * @property {string} replyId
+   * @property {number} revision
+   * @property {number} [at] when the answer was first seen
+   * @property {string} [before] the text of the card before the answer; its lines name no card again
+   */
+
+  /**
+   * Give the owner's answer to the cards below that asked before it: the ones it names, else the only one.
+   * @param {object} card the card of the row
+   * @param {object} task
+   * @param {OwnerAnswer} answer
+   * @returns {{given: object[], waiting: object[]}} the cards that got it, and those that still wait
+   */
+  function answerBelow(card, task, { body, replyId, revision, at = Infinity, before = card.body ?? '' }) {
+    let asking = cardsAsking(card);
+    let older = asking.filter(item => askedAt(item) > 0 && askedAt(item) <= at);
+    let named = namedCards(asking, task, body, before);
+    let given = named.filter(item => older.includes(item));
+    if (!named.length && older.length === 1 && !asksOwner(card)) given = older;
+    for (let item of given) {
+      reply(item, body, `${replyId}:${item.id}`, trackerSource(task, revision), askedAt(item));
+    }
+    return {
+      given,
+      waiting: asking.filter(item => !given.includes(item)),
+    };
+  }
+
+  function titles(cards) {
+    return cards.map(item => `${item.id} ("${item.title}")`).join(', ');
+  }
+
+  /**
+   * The owner's answer on the row of a card, for the card and the cards below it that it answers. The orchestrator of
+   * the card reads who got it and who still waits.
    * @param {object} card
    * @param {object} task
-   * @param {object} answer
-   * @param {string} answer.body
-   * @param {string} [answer.forAsking] the answer for the card below, when the card already has it
-   * @param {string} answer.replyId
-   * @param {number} answer.revision
-   * @param {number} [answer.at] when the answer was first seen
+   * @param {OwnerAnswer & {forAsking?: string}} answer `forAsking`: the text for the cards below, when the card has it
    */
-  function relayAnswer(card, task, { body, forAsking = body, replyId, revision, at = Infinity }) {
-    let source = trackerSource(task, revision);
-    let asking = cardsAsking(card);
-    let [only] = asking;
-    let note = '';
-    if (asking.length === 1 && !asksOwner(card) && askedBefore(only, at)) {
-      reply(only, forAsking, `${replyId}:${only.id}`, source);
-      note = `\n\nThe host gave this answer to card ${only.id} ("${only.title}"), which asked. Its orchestrator continues there.`;
-    } else if (asking.length) {
-      note = '\n\nThe host gave this answer to no other card. These cards below still wait for the owner: '
-        + `${asking.map(item => `${item.id} ("${item.title}")`).join(', ')}.`;
+  function relayAnswer(card, task, { forAsking, ...answer }) {
+    let { given, waiting } = answerBelow(card, task, { ...answer, body: forAsking ?? answer.body });
+    let note = given.length
+      ? `\n\nThe host gave this answer to the cards that asked: ${titles(given)}. Their orchestrators continue there.` : '';
+    if (waiting.length) {
+      note += `\n\nThese cards below still wait for the owner: ${titles(waiting)}. `
+        + 'The owner answers one of them with a new line on the row that starts with its title and a colon.';
     }
-    reply(card, body + note, replyId, source);
+    reply(card, answer.body + note, answer.replyId, trackerSource(task, answer.revision), null);
   }
 
   // A reply wakes the orchestrator of its card once per reply id.
-  function reply(card, body, replyId, source) {
+  function reply(card, body, replyId, source, questionAt) {
     let result = service.replyToCard({
       boardId: card.boardId,
       cardId: card.id,
       body,
       replyId,
       source,
+      askedAt: questionAt,
     }, context);
     if (result.ok === false) throw new Error(result.reason ?? result.error ?? 'reply refused');
   }
 
   return {
+    answerBelow,
     cardsAsking,
     hasLiveRun,
     needsAnswer,

@@ -263,6 +263,8 @@ function returnCapFor(board) {
 const LOST_TASK_RESUME_LIMIT = 3;
 // An instruction of an agent. The prefix `reply-` marks a person's words, which release a card that waits for them.
 const AGENT_REPLY_PREFIX = 'agent-reply-';
+// What an agent may not do to a card that asks the owner: it would go on without the answer.
+const AGENT_START_INTENTS = new Set(['card.orchestrate', 'card.transition']);
 const ESCALATION_KIND_PATTERN = /ESCALATION_KIND:\s*([a-z_]+)/i;
 const ESCALATION_DETAIL_PATTERN = /ESCALATION_DETAIL:\s*(.+)/i;
 const ESCALATION_SUGGESTION_PATTERN = /ESCALATION_SUGGESTION:\s*(.+)/i;
@@ -1281,6 +1283,16 @@ export function createWorkflowBoardService(opts = {}) {
       return protectedCardRefusal('The improvement proposals card is permanent: it takes comments and owner decisions on its items, nothing else.');
     }
     let verdict = evaluateIntent({ type, ...extra }, principal);
+    if (verdict.ok && principal.kind === 'agent' && AGENT_START_INTENTS.has(type)) {
+      let card = extra.cardId && stateGraph.get(`workflowCards/${extra.cardId}`);
+      if (card && asksPerson(card)) {
+        return {
+          ok: false,
+          status: 'blocked',
+          failures: [createFailure('owner_question', `Card ${card.id} waits for the owner's answer. An agent cannot start or move it.`)],
+        };
+      }
+    }
     if (verdict.ok) return { ok: true };
     return {
       ok: false,
@@ -1684,6 +1696,13 @@ export function createWorkflowBoardService(opts = {}) {
         else merged.metadata[field] = clone(cur);
       } else if (!daemonWrite) {
         delete merged.metadata[field];
+      }
+    }
+    // A question to a person and the inbox that carries its answer are no agent's to edit.
+    if (principal.kind === 'agent') {
+      for (let field of ['returns', ...(current && asksPerson(current) ? ['escalation', 'awaitingHuman'] : [])]) {
+        if (current?.metadata?.[field] === undefined) delete merged.metadata[field];
+        else merged.metadata[field] = clone(current.metadata[field]);
       }
     }
     // A card edit never lifts the owner's pause: only a resume does.
@@ -8122,7 +8141,7 @@ export function createWorkflowBoardService(opts = {}) {
       }
     }
     let returnEvent = normalizeWorkflowReturnEvent(
-      { kind: resolve ? 'completed' : 'discovered', detail: returnDetail, payload: { optionId: comment.optionId, answer: comment.body, commentId: comment.id, ...(source ? { source } : {}) } },
+      { kind: resolve ? 'completed' : 'discovered', detail: returnDetail, payload: { optionId: comment.optionId, answer: comment.body, commentId: comment.id, ...(source ? { source, askedAt: args.askedAt ?? null } : {}) } },
       { now: ts, correlationId: card.id, raisedBy: principal.label, eventId, routed: true },
     );
     let metadata = card.metadata && typeof card.metadata === 'object' ? { ...card.metadata } : {};
@@ -9796,6 +9815,7 @@ export function createWorkflowBoardService(opts = {}) {
       let metadata = { ...asObject(item.metadata), rootCardId, waveSeq: currentWaveSeq };
       delete metadata.mainRequest;
       delete metadata.outputs;
+      if (principal.kind === 'agent') delete metadata.returns;
       if (mainParent) {
         for (let field of SERVICE_OWNED_CARD_METADATA) delete metadata[field];
       }
@@ -11515,9 +11535,10 @@ export function createWorkflowBoardService(opts = {}) {
     return false;
   }
 
-  // Also a needs_human episode past its attempts and a stop at the restart limit: only a person's answer ends those.
+  // An open question or a stop that only a person's answer ends. A column without automatic advance alone is neither.
   function asksPerson(card) {
-    return waitsForOwner(card) || cardWaiting(card.id)?.reason === 'human'
+    let waiting = deriveCardWaiting(ensureBoard(card.boardId), card);
+    return waiting?.reason === 'human' || waiting?.reason === 'hold' && Boolean(card.metadata?.awaitingHuman)
       || card.metadata?.orchestratorBlock?.cause === RESTART_CAP;
   }
 
@@ -14024,6 +14045,7 @@ export function createWorkflowBoardService(opts = {}) {
     getCard,
     descendantCardsOf,
     cardsBelow: allCardsBelow,
+    openTaskCards,
     pendingResult: mainResults.pendingResult,
     createOrUpdateCard,
     getBoardProjection,

@@ -54,7 +54,7 @@ export function createMainIntake({
   resultDocumentOf = () => null,
 }) {
   let orchestration = service.orchestration;
-  let { cardsAsking, hasLiveRun, needsAnswer, relayAnswer, rowText, unreadReplies } = createOwnerAnswers({
+  let { answerBelow, cardsAsking, hasLiveRun, needsAnswer, relayAnswer, rowText, unreadReplies } = createOwnerAnswers({
     service,
     context,
     contextFields,
@@ -326,6 +326,14 @@ export function createMainIntake({
   // What MAIN does for each logical event; each returns the acknowledgement written to the row.
   let handlers = {
     async requirement_change(card, task, event, affectsWork = true) {
+      // The row may show work in progress while a card below asks: the owner's text answers that question then.
+      let { given } = event.kind === 'requirement_change' ? answerBelow(card, task, {
+        body: `${answerPrefix(task, event.revision)}: the task was updated (${(event.changed ?? []).join(', ')}).${rowText(task, event.changed ?? [])}`,
+        replyId: `tracker:${event.key}`,
+        revision: event.revision,
+        at: event.seenAt,
+      }) : { given: [] };
+      let passedOn = given.length ? ` The text also went to the cards that asked: ${given.map(item => item.title).join(', ')}.` : '';
       syncResultDocument(card, task);
       let applied = await service.applyInputRevision({
         cardId: card.id,
@@ -334,7 +342,7 @@ export function createMainIntake({
         changed: event.changed,
         affectsWork,
         ...cardContent(task),
-        reason: `Task input revision ${event.revision} (${(event.changed ?? []).join(', ') || 'input'} changed).`,
+        reason: `Task input revision ${event.revision} (${(event.changed ?? []).join(', ') || 'input'} changed).${passedOn}`,
       }, context);
       if (applied.ok === false) throw new Error(applied.reason ?? applied.error ?? 'revision refused');
       let outcome = {
@@ -343,7 +351,7 @@ export function createMainIntake({
         updated: 'the card is updated',
       }[applied.outcome] ?? 'nothing to change';
       return {
-        note: `Revision ${event.revision} acknowledged by ${owner ?? 'MAIN'}: ${outcome}.`,
+        note: `Revision ${event.revision} acknowledged by ${owner ?? 'MAIN'}: ${outcome}.${passedOn}`,
         records: [
           {
             type: 'decision',
@@ -425,7 +433,7 @@ export function createMainIntake({
         relayAnswer(resumed, task, {
           body: statusAnswer(task, event.revision, event.status),
           // An answer written during the pause reached the card of the row alone.
-          forAsking: written?.payload.answer,
+          ...(written ? { forAsking: written.payload.answer } : {}),
           replyId: `tracker:${event.key}`,
           revision: event.revision,
           at: written?.raisedAt ?? event.seenAt,
@@ -536,6 +544,7 @@ export function createMainIntake({
     let closed = isClosed(card);
     let edited = Boolean(task.fingerprint) && tracker.fingerprint !== task.fingerprint;
     let held = null;
+    let before = card.body ?? '';
     if (task.revision > (tracker.revision ?? 0)) {
       let applied = await service.applyInputRevision({
         cardId: card.id,
@@ -555,6 +564,7 @@ export function createMainIntake({
         body: statusAnswer(task, task.revision, task.claimedStatus ?? task.status) + rowText(task, edited ? contextFields : []),
         replyId,
         revision: task.revision,
+        before,
       });
       card = cardOrNull(card.id) ?? card;
     }

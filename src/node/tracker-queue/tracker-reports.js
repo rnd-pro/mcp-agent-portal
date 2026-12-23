@@ -69,6 +69,14 @@ function firstLineClipped(text, limit) {
 }
 
 /**
+ * @param {string} title
+ * @returns {string} how the row names a card that waits for the owner
+ */
+export function rollupTitle(title) {
+  return firstLineClipped(title, ROLLUP_ENTRY_LIMIT);
+}
+
+/**
  * @param {Array<{id: string, title: string, state: string, question?: string, guard?: TrackerRunReport}>} children
  * @returns {TrackerRunReport | null}
  */
@@ -81,7 +89,7 @@ export function waitingRollupReport(children) {
   let entries = [];
   let length = 0;
   for (let child of waiting) {
-    let title = firstLineClipped(child.title, ROLLUP_ENTRY_LIMIT);
+    let title = rollupTitle(child.title);
     let entry = `${title}: ${firstLineClipped(child.question, ROLLUP_ENTRY_LIMIT)}`;
     let remaining = waiting.length - entries.length - 1;
     let suffix = remaining ? `; ${remaining} more` : '';

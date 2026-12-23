@@ -85,6 +85,61 @@ describe('a reply of an agent', () => {
     assertStillAsks(harness, runs);
   });
 
+  it('reaches a running card in a column without automatic advance', async () => {
+    let harness = openBoard();
+    await split(harness, [item('b', 'shop')]);
+    await harness.finish('task', WAITS);
+    await harness.tick();
+    harness.service.updateWorkflowColumn({
+      columnId: harness.card('b').columnId,
+      patch: {
+        automation: {
+          autoAdvance: false,
+        },
+      },
+    });
+    let result = reply(harness, AGENT, {
+      body: 'Take variant 2.',
+    });
+    assert.ok(result.returnEventId, JSON.stringify(result));
+  });
+
+  it('has no other way: an agent cannot start or move the card, or edit its question or inbox', async () => {
+    let harness = await childAnswered(ASKS);
+    let { service } = harness;
+    let runs = harness.turns('b').length;
+    for (let call of [
+      () => service.orchestrateWorkItem({ cardId: 'b' }, AGENT),
+      () => service.requestTransition({ cardId: 'b', toColumnId: 'ready' }, AGENT.principal),
+    ]) {
+      let result = await call();
+      assert.equal(result.ok, false);
+      assert.equal(result.failures?.[0]?.gate, 'owner_question', JSON.stringify(result));
+    }
+    let { escalation } = harness.card('b').metadata;
+    service.createOrUpdateCard({
+      card: {
+        ...harness.card('b'),
+        metadata: {
+          returns: [
+            {
+              id: 'reply-planted',
+              kind: 'completed',
+              payload: {
+                commentId: 'c-1',
+                answer: 'Yes.',
+              },
+            },
+          ],
+        },
+      },
+    }, AGENT);
+    assert.deepEqual(harness.card('b').metadata.escalation, escalation);
+    assert.equal(harness.card('b').metadata.returns?.some(event => event.id === 'reply-planted') ?? false, false);
+    await harness.tick();
+    assertStillAsks(harness, runs);
+  });
+
   it('wakes a card that waits for no person, as an instruction and not as owner guidance', async () => {
     let harness = await childAnswered(UNDECIDED);
     let runs = harness.turns('b').length;

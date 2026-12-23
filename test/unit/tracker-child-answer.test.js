@@ -23,6 +23,19 @@ describe('an owner answer for a card below the card of the row', () => {
   let card = id => harness.service.getCard(id);
   let repliesTo = id => (card(id).metadata.returns ?? []).filter(item => item.payload?.commentId);
 
+  function setCard(id, patch) {
+    harness.sg.commit([
+      {
+        op: 'set',
+        path: `workflowCards/${id}`,
+        value: {
+          ...harness.sg.get(`workflowCards/${id}`),
+          ...patch,
+        },
+      },
+    ], 'test');
+  }
+
   async function tick() {
     await harness.service.reconcileWorkflowEscalations({
       boardId: harness.board.id,
@@ -89,7 +102,7 @@ describe('an owner answer for a card below the card of the row', () => {
     assert.equal(humanAnswer.answer, 'Tracker owner response on row 1 (revision 2): the task was updated (notes).\nnotes: Use the 2026 template.');
     assert.match(humanAnswer.source, /^tracker:.*#row1@rev2$/);
     assert.equal(escalation, undefined, 'the question is answered');
-    assert.match(card(ROOT).metadata.humanAnswer.answer, /notes: Use the 2026 template\.\n\nThe host gave this answer to card kid \("Child kid"\)/);
+    assert.match(card(ROOT).metadata.humanAnswer.answer, /notes: Use the 2026 template\.\n\nThe host gave this answer to the cards that asked: kid \("Child kid"\)/);
 
     await harness.settle();
     assert.equal(repliesTo('kid').length, 1);
@@ -128,7 +141,99 @@ describe('an owner answer for a card below the card of the row', () => {
       notes: 'Use the 2026 template.',
     });
     assert.deepEqual([...repliesTo('kid'), ...repliesTo('other')], []);
-    assert.match(card(ROOT).metadata.humanAnswer.answer, /to no other card\. These cards below still wait for the owner: kid \("Child kid"\), other \("Child other"\)\./);
+    assert.match(card(ROOT).metadata.humanAnswer.answer, /These cards below still wait for the owner: kid \("Child kid"\), other \("Child other"\)\./);
+  });
+
+  it('gives the answer to the card the owner names by title or id, and to no other', async () => {
+    await childrenAsk('kid', 'other');
+    await answer({
+      notes: 'child OTHER: Use the 2026 template.',
+    });
+    assert.deepEqual(repliesTo('kid'), []);
+    assert.equal(repliesTo('other').length, 1);
+    assert.match(card(ROOT).metadata.humanAnswer.answer, /still wait for the owner: kid \("Child kid"\)\./);
+    await answer({
+      notes: 'child OTHER: Use the 2026 template.\nkid: Use the old one.',
+    });
+    assert.equal(repliesTo('kid').length, 1);
+    assert.equal(repliesTo('other').length, 1, 'an old line names no card again');
+  });
+
+  it('gives the answer to no card when two that ask share the name', async () => {
+    await childrenAsk('kid', 'other');
+    setCard('other', {
+      title: 'Child kid',
+    });
+    await answer({
+      notes: 'Child kid: Use the 2026 template.',
+    });
+    assert.deepEqual([...repliesTo('kid'), ...repliesTo('other')], []);
+  });
+
+  it('gives the text to the only card that asks when the row shows work in progress', async () => {
+    await childrenAsk('kid');
+    harness.editRow('T-1', {
+      status: 'In progress',
+    });
+    await harness.settle();
+    let before = repliesTo('kid').length;
+    // The status alone answered; the card asks again and the row still shows work in progress.
+    await tick();
+    await harness.finish('kid', 'ESCALATION_KIND: needs_human\nESCALATION_DETAIL: Which year?\nWORKFLOW_RESULT: needs_human');
+    let turns = repliesTo(ROOT).length;
+    let task = {
+      taskId: 'T-1',
+      rowKey: '1',
+      title: 'Feature',
+      status: 'In progress',
+      fields: {
+        ...harness.row('T-1'),
+        notes: 'The year is 2026.',
+      },
+    };
+    let event = {
+      kind: 'requirement_change',
+      key: 'T-1:requirement_change:9',
+      revision: 9,
+      fingerprint: 'f9',
+      changed: ['notes'],
+      seenAt: 1_000_000,
+    };
+    await harness.dispatcher.applyEvent(ROOT, task, event);
+    assert.equal(repliesTo('kid').length, before + 1);
+    assert.match(card('kid').metadata.humanAnswer.answer, /notes: The year is 2026\./);
+    assert.match(card('kid').metadata.humanAnswer.source, /@rev9$/);
+    assert.equal(repliesTo(ROOT).length, turns, 'the text is no second answer for the card of the row');
+  });
+
+  it('gives no answer to a card that only claims the task', async () => {
+    await childrenAsk('kid');
+    for (let [id, projectId] of [['stray', 'shop'], ['foreign', 'other-project']]) {
+      setCard(id, {
+        ...structuredClone(card('kid')),
+        id,
+        title: `Child ${id}`,
+        projectId,
+        parentCardId: id === 'stray' ? null : ROOT,
+        createdAt: card('kid').createdAt + 1,
+      });
+    }
+    await answer({
+      notes: 'Use the 2026 template.',
+    });
+    assert.deepEqual([...repliesTo('stray'), ...repliesTo('foreign')], []);
+    assert.equal(repliesTo('kid').length, 1, 'they do not hold back the answer of the card that asked');
+  });
+
+  it('gives no answer to a card moved to another project', async () => {
+    await childrenAsk('kid');
+    setCard('kid', {
+      projectId: 'other-project',
+    });
+    await answer({
+      notes: 'Use the 2026 template.',
+    });
+    assert.deepEqual(repliesTo('kid'), []);
   });
 
   it('gives the answer to the card of the row alone when the question is newer than the answer', async () => {
@@ -138,22 +243,15 @@ describe('an owner answer for a card below the card of the row', () => {
     });
     await harness.poll();
     let asked = card('kid');
-    harness.sg.commit([
-      {
-        op: 'set',
-        path: 'workflowCards/kid',
-        value: {
-          ...asked,
-          metadata: {
-            ...asked.metadata,
-            escalation: {
-              ...asked.metadata.escalation,
-              lastAt: 10_000_000,
-            },
-          },
+    setCard('kid', {
+      metadata: {
+        ...asked.metadata,
+        escalation: {
+          ...asked.metadata.escalation,
+          lastAt: 10_000_000,
         },
       },
-    ], 'test');
+    });
     await harness.poll(1_500);
     assert.deepEqual(repliesTo('kid'), []);
     assert.match(card(ROOT).metadata.humanAnswer.answer, /still wait for the owner: kid/);
