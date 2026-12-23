@@ -162,7 +162,7 @@ describe('resource groups demo contract', () => {
     assert.ok(serverSource.includes("rotationMode === 'error_fallback'"), 'runtime fallback must be tied to error_fallback resource groups');
     assert.ok(serverSource.includes("type: 'provider_fallback'"), 'agent-pool must emit a dedicated provider fallback event');
     assert.ok(serverSource.includes('pushTaskEvent(taskId'), 'provider fallback events must be visible to portal subscribers');
-    assert.ok(serverSource.includes('routedProfiles.length > 1'), 'fallback must require multiple routed resource group profiles (disabled providers dropped)');
+    assert.ok(serverSource.includes('index < routedProfiles.length'), 'fallback must run through the routed resource group profiles (disabled providers dropped)');
     assert.ok(routerSource.includes('applyRunEvent('), 'portal task router must apply pool run events to the chat');
     let fallbackMessages = [];
     let fallbackChange = applyRunEvent(fallbackMessages, 'task-fallback', {
