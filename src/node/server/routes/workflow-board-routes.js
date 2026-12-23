@@ -162,7 +162,9 @@ export function createWorkflowBoardRoutes(ctx = {}) {
     'POST /api/workflow-board/cards/update': async (req, res) => {
       try {
         let body = await parseBody(req);
-        let result = resolveService().updateWorkItem(body, mutationContext(req));
+        let service = resolveService();
+        await service.assertKnownExecuteRole?.(body);
+        let result = service.updateWorkItem(body, mutationContext(req));
         json(res, { ok: true, ...result });
       } catch (error) {
         routeError(res, error);

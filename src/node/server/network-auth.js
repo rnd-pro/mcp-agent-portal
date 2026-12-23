@@ -46,6 +46,16 @@ export function localPageWriteRefusal(req) {
   return localPageRefusal(req);
 }
 
+/**
+ * Whether a request carries the headers a browser adds for a page. An agent's script or a command line on this
+ * machine has the local owner's address too, but sends neither header unless it forges one.
+ * @param {import('node:http').IncomingMessage} req
+ * @returns {boolean}
+ */
+export function hasPageHeaders(req) {
+  return Boolean(req.headers.origin || req.headers['sec-fetch-site']);
+}
+
 function parseCookies(header = '') {
   let cookies = new Map();
   for (let part of String(header).split(';')) {

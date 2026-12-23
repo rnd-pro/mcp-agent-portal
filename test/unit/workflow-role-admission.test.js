@@ -53,7 +53,7 @@ describe('stage role admission', () => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  function makeService(delegations = []) {
+  function makeService(delegations = [], options = {}) {
     let service = createWorkflowBoardService({
       stateGraph: sg,
       now: () => now++,
@@ -61,6 +61,7 @@ describe('stage role admission', () => {
       projectRoot: tmpDir,
       proxyManager: makeLedgerProxy(delegations),
       defaultPrincipal: humanPrincipal({ transport: { channel: 'loopback' }, label: 'local-human' }),
+      ...options,
     });
     service.updateWorkflowBoard({
       patch: { automation: { globalParallelLimit: 999 } },
@@ -120,17 +121,22 @@ describe('stage role admission', () => {
     return Object.values(sg.get('workflowQueueEntries') || {}).filter(entry => entry.cardId === cardId);
   }
 
-  it('refuses an orchestrator choice outside the stage pool: the card gets a named rework failure and later entries still admit', async () => {
+  it('refuses the orchestrator role as an executor: the card gets a named rework failure and later entries still admit', async () => {
     let service = makeService();
     let board = service.ensureBoard();
-    let refusedId = makeExecuteCard(service, 'out-of-pool', { execute: { agent: 'ui-engineer', reason: 'test-only change' } });
-    let laterId = makeExecuteCard(service, 'later');
-    service.updateWorkflowColumn({
-      columnId: 'in-progress',
-      patch: { automation: { agents: ['backend-engineer'] } },
-      actor: 'test',
-      reason: 'test: the pool narrows after the choice was saved',
+    let refusedId = makeExecuteCard(service, 'orchestrator-executes');
+    sg.merge(`workflowCards/${refusedId}`, {
+      metadata: {
+        ...service.getCard(refusedId).metadata,
+        roleChoice: {
+          execute: {
+            agent: 'orchestrator',
+            reason: 'small change',
+          },
+        },
+      },
     });
+    let laterId = makeExecuteCard(service, 'later');
     service.enqueueWorkItem(board, service.getCard(refusedId), {});
     service.enqueueWorkItem(board, service.getCard(laterId), {});
 
@@ -281,6 +287,31 @@ describe('stage role admission', () => {
     assert.equal(admitted.result.run.roleRouting.source, 'orchestrator');
   });
 
+  it('a role the catalog does not name is refused on save, and a known role outside the pool is not', async () => {
+    let choose = async (service, cardId, agent) => {
+      let result = await handleWorkflowBoardTool({}, 'workflow_board', {
+        action: 'update_item',
+        boardId: service.ensureBoard().id,
+        cardId,
+        patch: { metadata: { roleChoice: { execute: { agent, reason: 'Fits the work' } } } },
+      }, 'orchestrator', { workflowService: service });
+      return JSON.parse(result.content[0].text);
+    };
+    let service = makeService([], { listRoles: async () => ['orchestrator', 'data-analyst'] });
+    let cardId = makeExecuteCard(service, 'unknown-role');
+    for (let agent of ['no-such-role', 'main', 'Orchestrator']) {
+      let payload = await choose(service, cardId, agent);
+      assert.equal(payload.ok, false, agent);
+      assert.match(payload.error, new RegExp(agent));
+      assert.equal(service.getCard(cardId).metadata.roleChoice, undefined);
+    }
+    assert.equal((await choose(service, cardId, 'data-analyst')).ok, true);
+    assert.equal(service.getCard(cardId).metadata.roleChoice.execute.agent, 'data-analyst');
+
+    let withoutCatalog = makeService([], { listRoles: async () => [] });
+    assert.equal((await choose(withoutCatalog, cardId, 'no-such-role')).ok, true, 'an unreadable catalog refuses nothing');
+  });
+
   it('an update_item that puts the role choice at the top level is refused with the patch path and stores nothing', async () => {
     let service = makeService();
     let board = service.ensureBoard();
@@ -363,60 +394,49 @@ describe('stage role admission', () => {
     assert.equal(service.getCard(cardId).metadata.roleChoice.execute.agent, 'tooling-engineer');
   });
 
-  it('refuses on save an execute role the resting Design card cannot reach during an orchestrator turn', () => {
+  it('runs a specialist the In Progress column does not connect, without moving the card to another column', async () => {
     let service = makeService();
     addDesignStage(service);
     let board = service.ensureBoard();
-    let cardId = makeExecuteCard(service, 'design-turn', null, 'design');
-    sg.merge(`workflowCards/${cardId}`, { metadata: { ...service.getCard(cardId).metadata, orchestratorTurn: { at: 1 } } });
-
-    let refused = handleWorkflowBoardTool({}, 'workflow_board', {
-      action: 'update_item',
-      boardId: board.id,
-      cardId,
-      patch: { metadata: { roleChoice: { execute: { agent: 'ui-engineer', reason: 'CSS-only change' } } } },
-    }, 'orchestrator', { workflowService: service });
-
-    return refused.then(result => {
-      let payload = JSON.parse(result.content[0].text);
-      assert.equal(payload.ok, false);
-      assert.match(payload.error, /role_not_in_pool/);
-      assert.match(payload.error, /design/);
-      assert.equal(service.getCard(cardId).metadata.roleChoice, undefined);
-      let accepted = service.updateWorkItem({
-        cardId,
-        patch: { metadata: { roleChoice: { execute: { agent: 'ui-designer', reason: 'Layout work' } } } },
-      }, {});
-      assert.equal(accepted.card.metadata.roleChoice.execute.agent, 'ui-designer');
+    let cardId = makeExecuteCard(service, 'designer-in-progress', {
+      execute: {
+        agent: 'ui-designer',
+        reason: 'Layout work',
+      },
     });
+    service.enqueueWorkItem(board, service.getCard(cardId), {});
+
+    let drain = await service.drainWorkflowQueue(board.id, {});
+
+    assert.equal(drain.admitted.find(item => item.cardId === cardId).agent, 'ui-designer');
+    assert.equal(service.getCard(cardId).columnId, 'in-progress');
   });
 
-  it('refuses on save a role no reachable execute column connects, names the reason, and still saves an audit-only patch', async () => {
+  it('refuses the orchestrator role as an executor on save and an auditor the audit column does not connect at the audit', async () => {
     let service = makeService();
-    addDesignStage(service);
     let board = service.ensureBoard();
-    let cardId = makeExecuteCard(service, 'no-route');
+    let cardId = makeExecuteCard(service, 'no-self-execution');
 
     let result = await handleWorkflowBoardTool({}, 'workflow_board', {
       action: 'update_item',
       boardId: board.id,
       cardId,
-      patch: { metadata: { roleChoice: { execute: { agent: 'qa-engineer', reason: 'Test-only change' } } } },
+      patch: { metadata: { roleChoice: { execute: { agent: 'orchestrator', reason: 'Small change' } } } },
     }, 'orchestrator', { workflowService: service });
 
     let payload = JSON.parse(result.content[0].text);
     assert.equal(payload.ok, false);
     assert.match(payload.error, /role_not_in_pool/);
-    assert.match(payload.error, /qa-engineer/);
-    assert.match(payload.error, /in-progress \(/);
-    assert.match(payload.error, /design \(ui-designer\)/);
     assert.equal(service.getCard(cardId).metadata.roleChoice, undefined);
 
+    sg.merge(`workflowCards/${cardId}`, { columnId: 'quality-audit' });
     service.updateWorkItem({
       cardId,
-      patch: { metadata: { roleChoice: { audit: { agent: 'code-reviewer', reason: 'Independent review' } } } },
+      patch: { metadata: { roleChoice: { audit: { agent: 'ui-designer', reason: 'Reviews the layout' } } } },
     }, {});
-    assert.equal(service.getCard(cardId).metadata.roleChoice.audit.agent, 'code-reviewer');
+    service.enqueueWorkItem(board, service.getCard(cardId), {});
+    let drain = await service.drainWorkflowQueue(board.id, {});
+    assert.equal(drain.skipped.find(item => item.cardId === cardId).reason, 'role_not_in_pool');
   });
 
   it('a finished Design card reaches Quality Audit only through a declared gated transition', async () => {

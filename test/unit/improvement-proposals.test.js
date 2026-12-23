@@ -193,6 +193,13 @@ describe('improvement proposals card', () => {
     assert.equal(browserPath('improvementProposals'), false);
   });
 
+  it('refuses raw state writes to registered projects', () => {
+    for (let path of ['projects', 'projects/x', 'projects/x/teamMemoryKey', 'projects/x/name']) {
+      assert.equal(browserWritable([{ op: 'merge', path, value: {} }]), false, path);
+    }
+    assert.equal(browserPath('projects/x'), true);
+  });
+
   it('ignores a planted queue entry', async () => {
     record();
     let before = storedCard();

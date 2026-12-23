@@ -674,6 +674,45 @@ describe('run preparation from Team Memory', () => {
     assert.equal(result.record.cost.revisionChecks, reads.length);
   });
 
+  it('gives a run the workspace of the stored project key and never falls back when it has no context', async () => {
+    let { memory, documents, revisions } = teamMemoryFixture();
+    let contextOf = async (project) => {
+      sg.commit([{ op: 'set', path: 'projects/p1', value: project }], 'test');
+      let args = {
+        agent_slug: 'developer',
+        cwd: tmpDir,
+      };
+      await prepareDelegationContext(sg, args, {
+        contextChatId: 'chat-1',
+        contextChat: null,
+        projectId: 'p1',
+        teamMemory: memory,
+        workspace: null,
+        config: {},
+      });
+      return args.run_context;
+    };
+    let bound = await contextOf({
+      name: 'Another Name',
+      path: '/work/renamed-folder',
+      teamMemoryKey: 'demo',
+    });
+    assert.match(bound, /workspace\/demo\/context\.md/);
+    let gone = await contextOf({
+      name: 'demo',
+      path: '/work/demo',
+      teamMemoryKey: 'gone',
+    });
+    assert.doesNotMatch(gone, /workspace\/demo/);
+    assert.match(gone, /Project context missing: .*"gone"/);
+    assert.match(await contextOf({ name: 'Other' }), /Project context missing: no Team Memory workspace matches/);
+    documents[IDS.entry] += `\n[${PATHS.projectContext}](${docUrl(IDS.projectFocus)})`;
+    revisions[IDS.entry] = '2';
+    let doubled = await contextOf({ name: 'demo' });
+    assert.doesNotMatch(doubled, /Demo project context/);
+    assert.match(doubled, /Project context missing: several Team Memory documents/);
+  });
+
   it('keeps the latest preparation of a chat and applies nothing over a caller system prompt', async () => {
     let { memory } = teamMemoryFixture();
     let args = {

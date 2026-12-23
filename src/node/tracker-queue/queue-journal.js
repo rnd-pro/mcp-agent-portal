@@ -36,8 +36,13 @@ import { readStateJson } from '../../../packages/agent-pool-mcp/src/isolation/st
  * @property {boolean} [askedForCard] released because the card of an already started task was not recognised
  * @property {boolean} [statusLeft] the row of a finished task has left the status it had at the finish
  * @property {string} [answeredKey] the orchestrator's answer last written to the row
+ * @property {string} [answerText] that answer while the row still shows it, below any question or waiting note
+ * @property {Record<string, string>} [answerBeside] the cards whose open question the row showed beside the answer, each
+ *   with the owner's last reply at that time
  * @property {string} [reason]
- * @property {string} [reported] the run state last written to the row: 'running' or 'waiting:<kind>:<reason>'
+ * @property {string[]} [announced] keys of the questions the owner was last alerted about
+ * @property {string} [reported] the run state last written to the row: 'running' or 'waiting:<kind>:<reason>';
+ *   'reclaimed' while the row shows the note of an earlier claim
  * @property {{ progress?: number, stage?: string }} [shown] the progress and stage last written to the row
  * @property {string|null} [ownerStage] the stage text the owner had written before the claim; null: none
  * @property {string} [note] the waiting note last written to the notification field
