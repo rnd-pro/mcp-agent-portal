@@ -195,8 +195,8 @@ OUTPUT_FILE: tmp/report.md
 - A refused, changed or uncopied file keeps the worktree. The reason is under
   `metadata.worktree.retained` with the code `outputs`. The card still closes, and later runs of the task, also
   of the parent card, read the file and the reason in place of the file list.
-- Any other ignored file is not copied, also one the answer mentions. It keeps the worktree when the card closes;
-  the worktree of a rejected or deleted card can be removed with it ([when](#reaping-each-drive-pass)).
+- Any other ignored file is not copied, also one the answer mentions. It keeps the worktree
+  ([rules](#reaping-each-drive-pass)).
 - A new declaration replaces the earlier one. What the card delivered before stays on disk and is listed under
   `metadata.outputs.earlier`. A rejected card delivers no files.
 
@@ -430,8 +430,7 @@ A **done** card keeps its worktree until all of this holds as well:
 - the branch the base branch follows, as last fetched, has its commits. A merge that
   only the local base has does not count, nor does a squash merge. In a repository
   without a remote the local base counts;
-- its declared result files were copied to the evidence folder;
-- it has no ignored files of its own (see below), with or without submodules.
+- its declared result files were copied to the evidence folder.
 
 A pass checks at most five done cards. The folder of kept result files,
 `.agent-portal-worktrees/evidence`, is never treated as a worktree, nor is anything in
@@ -447,15 +446,14 @@ when the submodules, at any depth, hold nothing of their own:
   for this check: a pushed commit counts after the next fetch in the base checkout;
 - no ignored file besides `node_modules`, the Project Graph cache and `.DS_Store`;
   empty folders do not count, nor does a result file whose copy in the evidence folder
-  has the same bytes. In a rejected or deleted card's worktree without submodules,
-  ignored files do not keep it.
+  has the same bytes. This rule holds for every worktree, with or without submodules.
 
 Anything else, or a check that fails, keeps the worktree with the reason. The checks
 run again right before the removal. A finished card's worktree that was kept is
 checked again after 10 minutes at the earliest; unfinished cards are not checked.
 
 A still-running terminal card is left alone until its run ends, and a finished card while
-a pause or a question to the owner holds it or its root. The card is read again right
+a pause or a question to the owner holds it or its root, or an open card depends on it. The card is read again right
 before every removal, also for a worktree that looked like one of a deleted card.
 
 ## Low disk space

@@ -6,7 +6,7 @@ import {
   ensureNotificationWidget,
   installBoardNotifier,
 } from '../../web/common/board-notifier.js';
-import { createNotificationQueue } from '../../packages/symbiote-ui/notifications/notification-queue.js';
+import { createNotificationQueue } from 'symbiote-ui/notifications';
 
 function board(boardId, cards) {
   return {
