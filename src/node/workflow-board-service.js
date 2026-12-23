@@ -7969,7 +7969,28 @@ export function createWorkflowBoardService(opts = {}) {
   // Whether a person's reply waits for its turn. One that a running worker took holds only a card whose turn is due.
   function owesTurnForReply(board, card, cardRuns) {
     let due = cardStageAction(board, card) === 'orchestrate';
-    return unreadReplies(card, cardRuns).some(reply => isPersonReply(reply) && (due || !reply.consumedAt));
+    return unreadReplies(card, cardRuns).some(reply => isPersonReply(reply) && (due || !reply.consumedAt || reply.readBy));
+  }
+
+  // A decided card whose turn for a reply never starts stops at the cap of the re-engagement driver, with the last error.
+  function stopUnstartedReply(board, card, principal) {
+    let runs = getRunsForCard(card.id);
+    if (!card.metadata?.commitDecision || !owesTurnForReply(board, card, runs)) return false;
+    let since = Math.max(...unreadReplies(card, runs).map(reply => reply.raisedAt));
+    let cap = reengagementLimit(card.projectId);
+    let recent = runs.filter(run => isOrchestratorRun(run) && run.startedAt >= since).slice(-cap);
+    if (recent.length < cap || !recent.every(run => run.status === 'failed' && !run.taskIds.length)) return false;
+    let detail = `The turn for the reply on ${card.id} did not start ${cap} times in a row; automatic retries stopped. `
+      + `Last error: ${recent.at(-1).error ?? 'unknown'}`;
+    let blocked = blockOrchestratorOps(clone(card), detail, principal, now(), { cause: 'reengagement_cap' });
+    stateGraph.commit(blocked.ops, sourceForPrincipal(principal));
+    return true;
+  }
+
+  // Re-engagements without a completed orchestrator turn before automatic retries stop.
+  function reengagementLimit(projectId, maxAttempts = null) {
+    return (maxAttempts ?? groupTolerances('orchestrate').maxAttempts ?? boardDelegationLimits(projectId).maxRetries
+      ?? DEFAULT_ESCALATION_MAX_ATTEMPTS) * 2;
   }
 
   // A recorded decision that cannot close its card gets one turn to settle it; the same turn again would find the same.
@@ -10053,7 +10074,7 @@ export function createWorkflowBoardService(opts = {}) {
           if (card.lifecycle === 'blocked' && !card.metadata?.dependencyDecision) continue;
           // The release tail closes a card whose commit decision still holds; only new input asks for a turn.
           if (!inPlaceTurnDue(board, card) && await closesByDecision(board, card, getRunsForCard(card.id))) continue;
-          if (await stopUnclosedDecision(board, card, principal)) continue;
+          if (stopUnstartedReply(board, card, principal) || await stopUnclosedDecision(board, card, principal)) continue;
           if (card.columnId === orchestrateColumnId || inPlaceTurnDue(board, card)) driveSet.add(card.id);
         }
       }
@@ -12979,6 +13000,7 @@ export function createWorkflowBoardService(opts = {}) {
         returns,
       },
     };
+    let unread = unreadReplies(card, getRunsForCard(card.id));
     let ts = now();
     // A run id the caller passes names the caller's own run when it already exists; admission never
     // overwrites an existing run record with a new card's run.
@@ -13136,7 +13158,7 @@ export function createWorkflowBoardService(opts = {}) {
         : card.recoveryFlags,
       metadata: {
         ...asObject(card.metadata),
-        ...(delegated.ok && isOrchestratorRun(run) ? { returns: withRepliesRead(card, returns ?? [], ts) } : {}),
+        ...(delegated.ok && isOrchestratorRun(run) ? { returns: withRepliesRead(card, unread, run.id, ts) } : {}),
         executedBy: nextExecutedBy,
         ...(nextExecutedByAgents.length ? { executedByAgents: nextExecutedByAgents } : {}),
         ...(nextImplementedByAgents.length ? { implementedByAgents: nextImplementedByAgents } : {}),
@@ -14065,10 +14087,11 @@ export function createWorkflowBoardService(opts = {}) {
     let running = getRunsForCard(card.id).filter(run => RUNNING_RUN_STATUSES.has(run.status));
     let taskIds = uniqueArray(running.flatMap(run => run.taskIds));
     if (!pending.length || !taskIds.length || !pm?.requestFromChild) return null;
+    let unread = unreadReplies(card, getRunsForCard(card.id));
     let wakeId = `wake:${card.id}:${pending.map(item => item.eventId).join('+')}`;
     let message = [reason, summarizeQueuedReturns(card), repliesBlock(card, getRunsForCard(card.id)).trim()].filter(Boolean).join('\n');
     let delivered = false;
-    let toOrchestrator = false;
+    let reader = null;
     for (let taskId of taskIds) {
       try {
         let answer = await pm.requestFromChild('agent-pool', 'tools/call', {
@@ -14077,7 +14100,7 @@ export function createWorkflowBoardService(opts = {}) {
         }, 60_000);
         if (parseToolJsonResult(answer)?.delivered === true) {
           delivered = true;
-          toOrchestrator = running.some(run => isOrchestratorRun(run) && run.taskIds.includes(taskId));
+          reader = running.find(run => isOrchestratorRun(run) && run.taskIds.includes(taskId));
           break;
         }
       } catch (error) {
@@ -14090,7 +14113,7 @@ export function createWorkflowBoardService(opts = {}) {
       metadata.returns = (metadata.returns ?? []).map(item => (
         deliveredIds.has(item.eventId) && !item.consumedAt ? { ...item, consumedAt: now() } : item
       ));
-      if (toOrchestrator) metadata.returns = withRepliesRead({ metadata }, pending, now());
+      if (reader) metadata.returns = withRepliesRead({ metadata }, unread, reader.id, now());
     });
     return { cardId: card.id, kind: 'live_wake_delivered', eventIds: [...deliveredIds] };
   }
@@ -14145,7 +14168,7 @@ export function createWorkflowBoardService(opts = {}) {
     let currentNow = now();
     let maxAttempts = Number(args.maxAttempts ?? args.max_attempts);
     // The resource policy's delegation.maxRetries, unless the caller passes its own.
-    if (!Number.isFinite(maxAttempts) || maxAttempts < 1) maxAttempts = groupTolerances('orchestrate').maxAttempts ?? boardDelegationLimits(projectId).maxRetries ?? DEFAULT_ESCALATION_MAX_ATTEMPTS;
+    let attemptLimit = reengagementLimit(projectId, maxAttempts >= 1 ? maxAttempts : null);
     let reengaged = [];
     // No board-fabricated human escalations survive here (asking a person is the orchestrator's decision);
     // the loop-safety backstop now retires a terminally-stuck card to the reject terminal instead.
@@ -14299,7 +14322,7 @@ export function createWorkflowBoardService(opts = {}) {
       // escalated card keeps RETURNING TO THE ORCHESTRATOR through the normal re-engage path below, so the
       // orchestrator decides (rework, another route, consult a stronger model, reject, or ask the owner).
       // Past the hard ceiling of re-engagements that never completed an orchestrator turn, automatic retries stop until new input.
-      if (state.attemptCount >= maxAttempts * 2 && !humanReplyWake && !hardInterruptWake) {
+      if (state.attemptCount >= attemptLimit && !humanReplyWake && !hardInterruptWake) {
         let detail = textOrNull(state.detail) ?? state.kind;
         let reason = `Automatic re-engagement of ${card.id} ended after ${state.attemptCount} attempts without a completed orchestrator turn; `
           + `automatic retries stopped. Last escalation: ${detail}`;

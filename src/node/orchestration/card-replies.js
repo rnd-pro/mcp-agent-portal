@@ -9,23 +9,27 @@ const TOTAL_LIMIT = 24_000;
 // What a cut reply shows at least, also when newer ones used up the total.
 const EXCERPT_LIMIT = 200;
 const LIST_LIMIT = 30;
+// A turn that ended like this has worked on nothing for sure. A stopped one was ended in order.
+const DEAD_RUN_STATUSES = new Set(['error', 'failed', 'cancelled', 'lost', 'stale']);
 
 function repliesOf(card) {
   return (card?.metadata?.returns ?? []).filter(isCardReply);
 }
 
 /**
- * The unread replies of a card, oldest first. Replies consumed by an earlier version carry no `readAt`; a turn that
- * started later has read them.
+ * The unread replies of a card, oldest first. A reply is read by the run in `readBy` unless that run died; a run without
+ * a record has read it. Replies consumed by an earlier version carry no `readAt`; a turn that started later has read them.
  * @param {object} card
  * @param {object[]} runs
  * @returns {object[]}
  */
 export function unreadReplies(card, runs) {
-  let replies = repliesOf(card).filter(reply => !reply.readAt);
+  let replies = repliesOf(card);
   if (!replies.length) return replies;
-  let turns = runs.filter(run => isOrchestratorRun(run) && run.taskIds?.length);
-  return replies.filter(reply => !reply.consumedAt || !turns.some(turn => turn.startedAt >= reply.consumedAt));
+  let dead = new Set(runs.filter(run => DEAD_RUN_STATUSES.has(run.status)).map(run => run.id));
+  let turns = runs.filter(run => isOrchestratorRun(run) && run.taskIds?.length && !dead.has(run.id));
+  return replies.filter(reply => reply.readAt ? dead.has(reply.readBy)
+    : !reply.consumedAt || !turns.some(turn => turn.startedAt >= reply.consumedAt));
 }
 
 /**
@@ -41,16 +45,18 @@ export function isPersonReply(reply) {
 /**
  * The returns of a card after a turn read the replies its prompt could list.
  * @param {object} card the card as it is stored now
- * @param {object[]} read the replies of the card when the prompt was built
+ * @param {object[]} read the unread replies of the card when the prompt was built
+ * @param {string} runId the run of that turn
  * @param {number} at
  * @returns {object[]|undefined}
  */
-export function withRepliesRead(card, read, at) {
-  let ids = new Set(read.filter(isCardReply).map(reply => reply.eventId));
-  return card.metadata?.returns?.map(item => (ids.has(item.eventId) && !item.readAt ? {
+export function withRepliesRead(card, read, runId, at) {
+  let ids = new Set(read.map(reply => reply.eventId));
+  return card.metadata?.returns?.map(item => (ids.has(item.eventId) || (isCardReply(item) && item.consumedAt && !item.readAt) ? {
     ...item,
     consumedAt: item.consumedAt ?? at,
     readAt: at,
+    readBy: runId,
   } : item));
 }
 
