@@ -3,6 +3,7 @@ import { afterEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 
 import { TRACKER_PAUSE_REASON, pauseTree } from '../../src/node/orchestration/card-pause.js';
+import { cardReport } from '../../src/node/tracker-queue/board-progress.js';
 import { _routeToolCall } from '../../src/node/server/web-server.js';
 import {
   HUMAN,
@@ -77,7 +78,7 @@ describe('an orchestrator restarts a card once', () => {
     for (let id of ['a', 'b']) {
       assert.equal(harness.turns(id).length, 2);
       assert.equal(harness.card(id).metadata.orchestratorBlock.cause, 'restart_cap');
-      assert.match(harness.card(id).metadata.orchestratorBlock.detail, /again after an ordered restart.*ask the owner/);
+      assert.match(harness.card(id).metadata.orchestratorBlock.detail, /stopped twice without a next step\. Answer what to change/);
     }
   });
 
@@ -115,9 +116,9 @@ describe('an orchestrator restarts a card once', () => {
     await harness.tick();
     assert.equal(harness.turns('task').length, told + 1);
     assert.doesNotMatch(harness.pool.calls.at(-1).prompt, /^- b in ready/m);
-    assert.match(harness.pool.calls.at(-1).prompt, /again after an ordered restart/);
+    assert.match(harness.pool.calls.at(-1).prompt, /stopped twice[^]*at most one replacement[^]*needs_human and name the card and its problem/);
     for (let order of [move('b'), move('b', 'backlog'), link('b', 'task')]) {
-      assertRefused(await harness.call('task', order), /No orchestrator restarts this card/, JSON.stringify(order));
+      assertRefused(await harness.call('task', order), /Do not start it or wait for it.*ask the owner/, JSON.stringify(order));
     }
     await harness.finish('task', 'WAIT_FOR: b | the owner\nWORKFLOW_RESULT: completed');
     for (let pass = 0; pass < 5; pass++) await harness.tick();
@@ -139,7 +140,7 @@ describe('an orchestrator restarts a card once', () => {
     await harness.finish('a', 'WAIT_FOR: external-1 | x\nWORKFLOW_RESULT: completed');
     await harness.service.orchestrateWorkItem({ cardId: 'part', force: true });
     await harness.finish('part', UNDECIDED);
-    let told = () => harness.card('b').metadata.returns.filter(entry => /Card part ended its turn .* again/.test(entry.detail));
+    let told = () => harness.card('b').metadata.returns.filter(entry => /Card part stopped again/.test(entry.detail));
     assert.equal(told().length, 1);
     await harness.tick();
     assert.equal(told().length, 1);
@@ -179,6 +180,104 @@ describe('an orchestrator restarts a card once', () => {
       }
       assert.equal(harness.card('b').metadata.orchestratorBlock?.cause, 'undecided', String(reset));
     }
+  });
+});
+
+describe('an owner who sees only the task', () => {
+  async function stoppedChild() {
+    let harness = openBoard();
+    await split(harness, [item('b', 'shop')]);
+    await harness.finish('task', 'WAIT_FOR: b | the part\nWORKFLOW_RESULT: completed');
+    await harness.tick();
+    await harness.finish('b', UNDECIDED);
+    await harness.tick();
+    await harness.call('task', move('b'));
+    await harness.finish('task', 'WAIT_FOR: b | the part\nWORKFLOW_RESULT: completed');
+    await harness.tick();
+    await harness.finish('b', UNDECIDED);
+    await harness.tick();
+    assert.equal(harness.card('b').metadata.orchestratorBlock.cause, 'restart_cap');
+    return harness;
+  }
+
+  it('reads the stop of a child on the row without board terms', async () => {
+    let harness = await stoppedChild();
+    await harness.finish('task', 'WAIT_FOR: b | the part\nWORKFLOW_RESULT: completed');
+    let report = cardReport(harness.service, harness.card('task'));
+    assert.match(report.reason, /^"Part b" stopped twice without a next step\. Answer what to change, or that it can be dropped\./);
+    assert.doesNotMatch(report.reason, /decompose|orchestrator|WORKFLOW_RESULT|transition/);
+  });
+
+  it('allows one more restart of a stopped child by an answer or a revised task', async () => {
+    let answers = [
+      harness => harness.service.replyToCard({ cardId: 'task', body: 'Build variant 2.' }, HUMAN),
+      harness => harness.service.applyInputRevision({
+        cardId: 'task',
+        revision: 2,
+        changed: ['description'],
+        description: 'Build variant 2.',
+      }, HUMAN),
+    ];
+    for (let answer of answers) {
+      let harness = await stoppedChild();
+      await harness.finish('task', 'ESCALATION_DETAIL: Card b stopped twice. Which variant?\nWORKFLOW_RESULT: needs_human');
+      await harness.tick();
+      assert.equal(harness.card('task').columnId, 'needs-decision');
+      assert.equal((await answer(harness)).ok, true);
+      await harness.tick();
+      assert.equal(harness.turns('b').length, 2, 'the answer itself starts no child');
+      assert.equal(harness.runOf('task').status, 'running');
+      assert.match(harness.pool.calls.at(-1).prompt, /^- b in ready: .*The owner has answered on the task/m);
+      assert.equal((await harness.call('task', move('b'))).ok, true);
+      await harness.finish('task', 'WAIT_FOR: b | the part\nWORKFLOW_RESULT: completed');
+      await harness.tick();
+      assert.equal(harness.turns('b').length, 3);
+      await harness.finish('b', UNDECIDED);
+      assert.equal(harness.card('b').metadata.orchestratorBlock.cause, 'restart_cap', 'one answer allows one restart');
+    }
+  });
+});
+
+describe('a turn that waits for an unknown id', () => {
+  it('is held with the reason in every planning and execution column, and not started on every pass', async () => {
+    for (let column of ['ready', 'backlog', 'in-progress']) {
+      let harness = openBoard();
+      harness.readyCard('a', { columnId: 'ideas' });
+      harness.patchCard('a', {
+        projectId: 'shop',
+        columnId: 'ready',
+      });
+      await harness.tick();
+      harness.patchCard('a', { columnId: column });
+      for (let pass = 0; pass < 6; pass++) {
+        if (harness.runOf('a').status === 'running') await harness.finish('a', 'WAIT_FOR: 11111111-aaaa | its result\nWORKFLOW_RESULT: completed');
+        await harness.tick();
+      }
+      // Past planning a finished turn is delivered once before the card rests.
+      assert.equal(harness.turns('a').length, column === 'in-progress' ? 2 : 1, column);
+      assert.equal(harness.card('a').metadata.orchestratorBlock.cause, 'undecided');
+      assert.match(harness.card('a').metadata.orchestratorBlock.detail, /cannot wait for 11111111-aaaa.*is not a card/);
+    }
+  });
+
+  it('is not held while a task it names still runs', async () => {
+    let harness = openBoard();
+    await projectTurn(harness);
+    let run = harness.runOf('a');
+    await harness.service.reconcileWorkflowRuntimeTasks({ boardId: harness.board.id }, new Map([
+      [run.taskIds[0], {
+        id: run.taskIds[0],
+        status: 'completed',
+        completedAt: harness.clock.value,
+        events: [{ text: 'WAIT_FOR: worker-1 | its result\nWORKFLOW_RESULT: completed' }],
+      }],
+      ['worker-1', {
+        id: 'worker-1',
+        status: 'running',
+        events: [],
+      }],
+    ]));
+    assert.equal(harness.card('a').metadata.orchestratorBlock, undefined);
   });
 });
 
@@ -291,6 +390,51 @@ describe('the caller and the cards of an order', () => {
         assertRefused(await harness.call('a', args, { route }), /is paused/, JSON.stringify(args));
       }
     }
+  });
+
+  it('a project orchestrator splits its card with several calls in one turn, but not in a later one', async () => {
+    let harness = openBoard();
+    await projectTurn(harness);
+    let first = harness.runOf('a').taskIds[0];
+    assertRefused(await boardCall(harness, 'foreign', decompose('a', [item('x', 'shop')]), { verifiedScope: { stage: 'orchestrate' } }), NO_RUN, 'a foreign task');
+    assert.equal((await harness.call('a', decompose('a', [item('p1', 'shop')]))).ok, true);
+    assert.equal(harness.card('a').columnId, 'done');
+    for (let route of ROUTES) {
+      let id = `p2-${route}`;
+      let result = await harness.call('a', decompose('a', [item(id, 'shop', { dependsOn: ['p1'] })]), { route });
+      assert.equal(result.ok, true, JSON.stringify(result));
+      assert.equal(harness.card(id).parentCardId, 'a');
+    }
+    let refusals = [
+      [decompose('a', [item('x', 'docs')]), /cards of your project/],
+      [decompose('a', [item('x', 'shop', { columnId: 'in-progress' })]), /own stage request/],
+      [decompose('b', [item('x', 'shop')]), /Only a live orchestrator turn/],
+      [move('b'), /Only a live orchestrator turn/],
+      [link('p1', 'b'), /Only a live orchestrator turn/],
+    ];
+    for (let [args, pattern] of refusals) assertRefused(await harness.call('a', args), pattern, JSON.stringify(args));
+    let run = harness.runOf('a');
+    harness.sg.set('workflowRuns/run-later', {
+      ...run,
+      id: 'run-later',
+      startedAt: harness.clock.value++,
+      completedAt: harness.clock.value++,
+      taskIds: ['later'],
+    });
+    for (let taskId of [first, 'later']) {
+      assertRefused(await boardCall(harness, taskId, decompose('a', [item('x', 'shop')])), /Only a live orchestrator turn/, taskId);
+    }
+  });
+
+  it('MAIN reads how to wait for a card outside its tasks', async () => {
+    let harness = openBoard();
+    await harness.task('first');
+    await harness.finish('first', 'ESCALATION_DETAIL: Which one?\nWORKFLOW_RESULT: needs_human');
+    await split(harness, [item('b', 'shop')], 'second');
+    for (let args of [decompose('second', [item('x', 'shop', { dependsOn: ['first'] })]), link('b', 'first')]) {
+      assertRefused(await harness.call('second', args), /Let your own card wait: end with WAIT_FOR: first .*link_dependency/, args.action);
+    }
+    assert.equal((await harness.call('second', link('second', 'first'))).ok, true);
   });
 
   it('a chat task that a run delegated orders nothing', async () => {

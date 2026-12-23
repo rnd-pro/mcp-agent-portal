@@ -10,8 +10,10 @@ const PLANNING_ACTIONS = new Set(['classify', 'scope', 'orchestrate']);
 const STAGE_ACTIONS = new Set(['execute', 'audit']);
 /** The hold of a card that ended a restarted turn without a stage decision once more. */
 export const RESTART_CAP = 'restart_cap';
-export let restartCapDetail = cardId => `Card ${cardId} ended its turn without a stage decision again after an ordered restart. `
-  + 'No orchestrator restarts this card: create changed work with decompose, or ask the owner. New input on the card starts it.';
+/** What an orchestrator does about such a card. The owner answers on the task of the tracker row, not on the card. */
+export let restartCapAdvice = cardId => `Card ${cardId} stopped again after its one restart. Do not start it or wait for it. `
+  + 'If you know what to change, create at most one replacement with decompose. Otherwise ask the owner: end with '
+  + 'WORKFLOW_RESULT: needs_human and name the card and its problem in ESCALATION_DETAIL. The answer allows one more restart.';
 
 /** How an orchestrator orders cards, for its turn instructions. */
 export const CARD_ORDERING_RULE = 'Moving, linking and scheduling your cards is your job. Never ask a person to move a card. '
@@ -32,6 +34,7 @@ export const CARD_ORDERING_RULE = 'Moving, linking and scheduling your cards is 
  * @property {(card: object) => string} orchestratorKeyOf the project orchestrator of a card
  * @property {(card: object, columnId: string) => string|null} columnAction
  * @property {(card: object) => boolean} waitsForOwner
+ * @property {(run: object) => boolean} endedBySplit the newest run of its card, ended by the decompose call that closed the card
  * @property {(taskId: string) => boolean} isRunTask a task of a workflow run, or one that such a task delegated
  * @property {() => number} now
  */
@@ -90,7 +93,10 @@ function prerequisiteRefusal({ run, card, upstreamIds }, deps) {
     if (above(upstream).some(parent => parent.id === card.id) || above(card).some(parent => parent.id === id)) {
       return `Cards ${card.id} and ${id} are parent and child. A parent needs no link: the board wakes it for its child cards.`;
     }
-    if (!manages(upstream) && !(main && card.id === run.cardId)) return outside(id);
+    if (!manages(upstream) && !(main && card.id === run.cardId)) {
+      return main ? `Card ${id} is not below your global tasks, so no child card can wait for it. Let your own card wait: `
+        + `end with WAIT_FOR: ${id} | <reason>, or use link_dependency on your card. Create the child cards after that.` : outside(id);
+    }
   }
   return null;
 }
@@ -117,7 +123,7 @@ export function orderingRefusal({
   if (cardId !== run.cardId) {
     let unavailable = scopeOf(run, deps).unavailable(cardId);
     if (unavailable) return unavailable;
-    if (card.metadata?.orchestratorBlock?.cause === RESTART_CAP) return restartCapDetail(cardId);
+    if (card.metadata?.orchestratorBlock?.cause === RESTART_CAP) return restartCapAdvice(cardId);
     let action = deps.columnAction(card, card.columnId);
     let restartable = isUndecided(card) && (PLANNING_ACTIONS.has(action) || STAGE_ACTIONS.has(action));
     let restart = toColumnId === card.columnId;
@@ -208,8 +214,10 @@ export function cardOrdering({
   let run = runId ? owned.find(item => item.id === runId) : (owned.find(isLive) ?? owned[0]);
   if (!run) return refuse('This runId is not your run. Omit runId; the board knows your run.');
   let lease = deps.leaseOf(run.cardId);
-  if (principal?.kind !== 'agent' || run.roleRouting?.agent !== principal.id || !isLive(run)
-    || lease?.runId !== run.id || !(lease.leaseExpiresAt > deps.now())) {
+  let holdsCard = isLive(run) && lease?.runId === run.id && lease.leaseExpiresAt > deps.now();
+  // The first decompose call of a project turn closes its card and ends the run; the turn may go on splitting it.
+  let splitting = children && cardId === run.cardId && run.projectOrchestrator && deps.endedBySplit(run);
+  if (principal?.kind !== 'agent' || run.roleRouting?.agent !== principal.id || !(holdsCard || splitting)) {
     return refuse('Only a live orchestrator turn orders cards. Name the order you need in your answer; the orchestrator decides.');
   }
   let own = cardId === run.cardId;

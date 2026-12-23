@@ -245,7 +245,10 @@ describe('a project orchestrator orders the cards of its project', () => {
       await harness.tick();
       if (harness.runOf('task').status === 'running') await harness.finish('task', 'WAIT_FOR: b | x\nWORKFLOW_RESULT: completed');
       let before = harness.turns('b').length;
-      if (harness.runOf('a')?.status !== 'running') await harness.service.orchestrateWorkItem({ cardId: 'a', force: true });
+      if (harness.runOf('a')?.status !== 'running') {
+        await harness.service.replyToCard({ cardId: 'a', body: 'Go on.' }, HUMAN);
+        await harness.tick();
+      }
       assert.match(harness.pool.calls.at(-1).prompt, new RegExp(`- b in ${column}: The turn ended`));
       if (column === 'in-progress') {
         assertRefused(await harness.call('a', move('b')), /Restart it with toColumnId in-progress/, 'a move past the gates');

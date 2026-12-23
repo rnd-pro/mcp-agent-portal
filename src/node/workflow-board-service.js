@@ -101,7 +101,7 @@ import {
 import { commitAuditOf } from './workflow-commit-gate.js';
 import { CAP, daemonPrincipal, derivePrincipal, evaluateIntent } from './server/principal.js';
 import { getStateGraph } from './state-graph.js';
-import { RESTART_CAP, cardOrdering, isUndecided, orderingRefusal, restartCapDetail } from './workflow-card-ordering.js';
+import { RESTART_CAP, cardOrdering, isUndecided, orderingRefusal, restartCapAdvice } from './workflow-card-ordering.js';
 import { getTeamMemoryRoot } from '../../packages/agent-pool-mcp/src/runtime/paths.js';
 import { classifyAdmissionRefusal, isHostWideRefusal } from './admission-refusal.js';
 import { isDeterministicStage, workItemRoutingArgs } from './workflow-model-routing.js';
@@ -6760,6 +6760,24 @@ export function createWorkflowBoardService(opts = {}) {
     delete metadata.escalation;
   }
 
+  // The owner answers on the task: MAIN may order each card below it that stopped at the restart limit once more.
+  function answeredBelowOps(card, principal, ts) {
+    if (!isMainCard(card)) return [];
+    return allCardsBelow(card.id, { open: true })
+      .filter(child => child.metadata?.orchestratorBlock?.cause === RESTART_CAP)
+      .map(child => {
+        let metadata = { ...child.metadata };
+        let { at } = metadata.orchestratorBlock;
+        releaseOrchestratorBlock(metadata);
+        metadata.orchestratorBlock = {
+          cause: 'undecided',
+          at,
+          detail: `"${child.title}" stopped twice without a next step. The owner has answered on the task since.`,
+        };
+        return { op: 'set', path: `workflowCards/${child.id}`, value: cardWithMetadata(child, { metadata }, ts, principal) };
+      });
+  }
+
   function blockOrchestratorOps(card, reason, principal, ts, marker, extra = {}, notify = true) {
     let metadata = blockOrchestratorMetadata(card, reason, marker, ts, notify);
     let held = cardWithMetadata(card, {
@@ -7223,7 +7241,9 @@ export function createWorkflowBoardService(opts = {}) {
     let undelivered = mainResults.undeliveredChild(card);
     if (undelivered && cause === 'undecided') detail = `Child card ${undelivered.id} closed without a delivered result.`;
     if (cause === 'undecided' && restartSpent(card)) {
-      detail = restartCapDetail(card.id);
+      // The tracker row shows this text to the owner.
+      detail = `"${card.title}" stopped twice without a next step. Answer what to change, or that it can be dropped.`
+        + (waiting ? ` Last reason: ${waiting.reason}` : '');
       cause = RESTART_CAP;
     }
     return blockOrchestratorMetadata({ ...card, metadata }, detail, { cause, runId: run.id }, ts);
@@ -7951,6 +7971,7 @@ export function createWorkflowBoardService(opts = {}) {
     let built = buildCommentOps(board, card, comment, principal, ts, metadata, [
       { type: 'return', status: 'queued', kind: returnEvent.kind, source: 'human', resolved: resolve },
     ]);
+    built.ops.push(...answeredBelowOps(card, principal, ts));
     let entry = liveQueueEntryForCard(board.id, card.id);
     let wakeDelay = entry && card.lifecycle === 'queued' && !entry.capacityWait
       && state?.nextAttemptAt != null && entry.notBefore === state.nextAttemptAt
@@ -8852,9 +8873,9 @@ export function createWorkflowBoardService(opts = {}) {
           }
           turns.push(latestCard.id);
         }
-        // A wait that names cards, none of which the card can wait for, leaves the turn undecided. Other ids are tasks.
+        // A wait leaves the turn undecided unless it names a card this one can wait for or a task that still runs.
         let waitsForWork = waiting && (waitTargets(latestCard, run, waiting.waitingFor).length > 0
-          || (!isMainCard(latestCard) && waiting.waitingFor.some(id => !cardOrderingDeps.getCard(id))));
+          || (!isMainCard(latestCard) && waiting.waitingFor.some(id => RUNNING_RUN_STATUSES.has(runtimeStatusForTaskId(runtimeTasks, id)))));
         if (isOrchestrateRun && !waitsForWork && terminal && nextStatus === 'completed' && cardStays && !handoffColumnId && !auditRequested && !rejectReason
           && !humanAsk && !routeStop && !revisionHold && !resumableInterruption && !followUpHeld && !commitWaitHeld
           && escalationDelta?.status !== 'raised'
@@ -8865,7 +8886,10 @@ export function createWorkflowBoardService(opts = {}) {
           nextMetadata = result ? { ...asObject(nextMetadata), awaitingAcceptance: result }
             : undecidedTurn(latestCard, nextMetadata, run, completedAt ?? currentNow, false, waiting);
           if (nextMetadata.orchestratorBlock?.cause === RESTART_CAP) {
-            routeReturnToParent(latestCard.parentCardId, nextMetadata.returns.at(-1), currentNow, principal, ownerReturnDrafts);
+            routeReturnToParent(latestCard.parentCardId, {
+              ...nextMetadata.returns.at(-1),
+              detail: `${nextMetadata.orchestratorBlock.detail} ${restartCapAdvice(latestCard.id)}`,
+            }, currentNow, principal, ownerReturnDrafts);
           }
         }
         // A terminated run leaves no live lifecycle; normalize stale `running` back to `idle`
@@ -11223,6 +11247,9 @@ export function createWorkflowBoardService(opts = {}) {
     orchestratorKeyOf,
     columnAction: (card, columnId) => cardColumnAction(ensureBoard(card.boardId), { columnId }),
     waitsForOwner,
+    endedBySplit: run => run.status === 'completed' && getRunsForCard(run.cardId).at(-1)?.id === run.id
+      && Object.values(getCollection(stateGraph, 'workflowTransitions')).some(event => event.eventType === 'decomposition'
+        && event.cardId === run.cardId && event.fromColumnId !== event.toColumnId && event.createdAt === run.completedAt),
     isRunTask,
     now,
   };
@@ -12260,6 +12287,7 @@ export function createWorkflowBoardService(opts = {}) {
       { op: 'set', path: `workflowCards/${card.id}`, value: nextCard },
       { op: 'set', path: `workflowTransitions/${event.id}`, value: event },
       ...(staleChecks.length ? [checksSetOp(card.id, checks, ts, principal)] : []),
+      ...(affectsWork ? answeredBelowOps(card, principal, ts) : []),
     ], sourceForPrincipal(principal));
     let orchestrationResult = replan ? await maybeAutoOrchestrateCard(board, nextCard, {}, { ...context, principal }) : null;
     return {
