@@ -180,6 +180,110 @@ describe('a reply of an agent', () => {
     assert.equal(service.deleteWorkItem({ cardId: 'b' }, HUMAN).ok, true);
   });
 
+  // `b` asks the owner and depends on `a`, which the owner deletes.
+  async function upstreamDeleted(onUpstreamFailure, lifecycle = 'idle') {
+    let harness = openBoard();
+    await split(harness, [item('a', 'docs'), item('b', 'shop')]);
+    await harness.finish('task', WAITS);
+    await harness.tick();
+    await harness.finish('b', ASKS);
+    await harness.tick();
+    harness.patchCard('b', {
+      lifecycle,
+      dependsOn: [
+        {
+          cardId: 'a',
+          releaseWhen: 'card_done',
+          onUpstreamFailure,
+        },
+      ],
+    }, lifecycle === 'blocked' ? {
+      dependencyBlock: {
+        blockedAt: harness.clock.value,
+      },
+    } : {});
+    let asking = harness.card('b');
+    assert.equal(harness.service.deleteWorkItem({ cardId: 'a', force: true }, HUMAN).ok, true);
+    await harness.tick();
+    assert.deepEqual(harness.card('b'), asking);
+    return harness;
+  }
+
+  for (let lifecycle of ['idle', 'blocked']) {
+    it(`leaves the question of a card (${lifecycle}) open when its upstream is deleted, and the result counts after the answer`, async () => {
+      let harness = await upstreamDeleted('block_and_escalate', lifecycle);
+      let runs = harness.turns('b').length;
+      assert.equal(reply(harness, HUMAN).resolved, true);
+      await harness.tick();
+      assert.equal(harness.turns('b').length, runs + 1);
+      let { prompt } = harness.pool.calls.at(-1);
+      assert.match(prompt, /Yes, delete it\./);
+      assert.match(prompt, /Upstream dependency a was deleted/);
+    });
+  }
+
+  it('comes before the cancellation a deleted card it depends on asks for', async () => {
+    let harness = await upstreamDeleted('cancel_self');
+    assert.equal(reply(harness, HUMAN).resolved, true);
+    await harness.tick();
+    let { columnId, metadata } = harness.card('b');
+    assert.equal(columnId, 'rejected');
+    assert.equal(metadata.humanAnswer.answer, 'Yes, delete it.');
+    assert.equal(metadata.resolution.status, 'cancelled');
+  });
+
+  it('stays open on a card blocked by its upstream when that is cancelled, and the cancellation follows the answer', async () => {
+    let harness = openBoard();
+    await split(harness, [item('a', 'docs'), item('b', 'shop')]);
+    await harness.finish('task', WAITS);
+    await harness.tick();
+    await harness.finish('b', ASKS);
+    await harness.tick();
+    harness.patchCard('b', {
+      lifecycle: 'blocked',
+      dependsOn: [
+        {
+          cardId: 'a',
+          releaseWhen: 'card_done',
+          onUpstreamFailure: 'cancel_self',
+        },
+      ],
+    }, {
+      dependencyBlock: {
+        blockedAt: harness.clock.value,
+      },
+    });
+    let asking = harness.card('b');
+    await harness.service.retireWorkItem({ cardId: 'a' }, HUMAN);
+    await harness.tick();
+    assert.deepEqual(harness.card('b'), asking);
+    assert.equal(reply(harness, HUMAN).resolved, true);
+    await harness.tick();
+    assert.equal(harness.card('b').columnId, 'rejected');
+  });
+
+  it('has no other way while a run works on the card that asks', async () => {
+    let harness = await childAnswered(ASKS);
+    let { escalation } = harness.card('b').metadata;
+    assert.equal(reply(harness, HUMAN).resolved, true);
+    await harness.tick();
+    assert.equal(harness.runOf('b').status, 'running');
+    harness.patchCard('b', {}, {
+      escalation,
+    });
+    harness.service.updateWorkItem({ cardId: 'b', patch: { metadata: { escalation: null } } }, AGENT);
+    assert.equal(reply(harness, AGENT).resolved, false);
+    assert.equal(harness.service.deleteWorkItem({ cardId: 'b', force: true }, AGENT).ok, false);
+    assert.deepEqual(harness.card('b').metadata.escalation, escalation);
+  });
+
+  it('cannot be cut off by deleting the card of the task above the question', async () => {
+    let harness = await childAnswered(ASKS);
+    let result = harness.service.deleteWorkItem({ cardId: 'task', force: true }, AGENT);
+    assert.equal(result.failures?.[0]?.gate, 'owner_question');
+    assert.equal(harness.service.deleteWorkItem({ cardId: 'task', force: true }, HUMAN).ok, true);
+  });
+
   it('cannot be planted in the inbox of a card before it asks', async () => {
     let harness = await childAnswered(UNDECIDED);
     let result = harness.service.updateWorkItem({

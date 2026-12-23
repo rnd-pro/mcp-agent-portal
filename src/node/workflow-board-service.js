@@ -129,6 +129,7 @@ import {
   projectOrchestratorKey,
 } from './project-orchestrators.js';
 import { cardPauses, cardsBelow, ownerPauses, pausesAfterResume, treePause, WORKFLOW_PAUSE_REASON } from './orchestration/card-pause.js';
+import { journalEventId } from './orchestration/orchestration-journal.js';
 import { createMainResults } from './orchestration/main-results.js';
 import { createOrchestratorLeases } from './orchestration/orchestrator-lease.js';
 import { createOrchestrationState } from './orchestration/orchestration-state.js';
@@ -1286,11 +1287,7 @@ export function createWorkflowBoardService(opts = {}) {
     if (verdict.ok && principal.kind === 'agent' && extra.cardId && !AGENT_INTENTS_ON_QUESTION.has(type)) {
       let card = stateGraph.get(`workflowCards/${extra.cardId}`);
       if (card && asksPerson(card)) {
-        return {
-          ok: false,
-          status: 'blocked',
-          failures: [createFailure('owner_question', `Card ${card.id} waits for the owner's answer. An agent can only comment on it.`)],
-        };
+        return ownerQuestionRefusal(`Card ${card.id} waits for the owner's answer. An agent can only comment on it.`);
       }
     }
     if (verdict.ok) return { ok: true };
@@ -1298,6 +1295,14 @@ export function createWorkflowBoardService(opts = {}) {
       ok: false,
       status: verdict.verdict === 'pendingApproval' ? 'pendingApproval' : 'blocked',
       failures: [{ gate: 'capability', reason: verdict.reason, capability: verdict.capability }],
+    };
+  }
+
+  function ownerQuestionRefusal(reason) {
+    return {
+      ok: false,
+      status: 'blocked',
+      failures: [createFailure('owner_question', reason)],
     };
   }
 
@@ -1702,6 +1707,7 @@ export function createWorkflowBoardService(opts = {}) {
     if (principal.kind === 'agent') {
       if (current?.metadata?.returns === undefined) delete merged.metadata.returns;
       else merged.metadata.returns = clone(current.metadata.returns);
+      if (current && hasOwnerQuestion(current)) merged.metadata.escalation = clone(current.metadata.escalation);
     }
     // A card edit never lifts the owner's pause: only a resume does.
     if (current) merged.blockers = uniqueArray([...textArray(merged.blockers), ...ownerPauses(current)]);
@@ -3310,8 +3316,8 @@ export function createWorkflowBoardService(opts = {}) {
   // queue let that one orchestrator turn run). Its block clock restarts, so a dependent the orchestrator keeps
   // waiting is asked again only after a new horizon. A card that is not dependency-blocked keeps the in-place
   // escalation, which re-engages the orchestrator by itself. Returns the updated card.
-  function escalateBlockedDependent(board, card, principal, detail, suggestedResolution) {
-    let blocked = normalizeWorkflowLifecycle(card.lifecycle) === 'blocked' || Boolean(dependencyBlockState(card));
+  function escalateBlockedDependent(board, card, principal, detail, suggestedResolution, decideNow = false) {
+    let blocked = decideNow || normalizeWorkflowLifecycle(card.lifecycle) === 'blocked' || Boolean(dependencyBlockState(card));
     if (!blocked || activeRunForCard(card.id)) {
       return raiseDependencyEscalation(board, card, principal, detail, suggestedResolution);
     }
@@ -3321,6 +3327,7 @@ export function createWorkflowBoardService(opts = {}) {
     delete base.metadata.dependencyBlock;
     let returned = returnToOrchestratorOps(board, base, {
       cause: 'dependency_blocked',
+      releaseFromLane: card.columnId === decisionColumnId(board),
       detail: `${detail} ${suggestedResolution}`,
       extraMetadata: {
         dependencyDecision: {
@@ -3485,31 +3492,81 @@ export function createWorkflowBoardService(opts = {}) {
     return ['error', 'failed', 'cancelled'].includes(textOrNull(latest.status));
   }
 
+  // Apply the policy of one edge whose upstream failed or was deleted.
+  function resolveUpstreamEdge(board, card, edge, principal, kind, decideNow = false) {
+    let detail = dependencyFailureDetail(edge.cardId, card.id, edge.onUpstreamFailure, kind);
+    if (deferredResults(card).some(item => item.edge.cardId === edge.cardId)) setDeferredResult(board, card, edge, 'accepted', kind);
+    if (edge.onUpstreamFailure === 'release') {
+      commitReleasedEdge(card, edge.cardId, principal);
+      return 'release';
+    }
+    if (edge.onUpstreamFailure === 'cancel_self') {
+      cancelDependentCard(board, card, principal, detail);
+      return 'cancel_self';
+    }
+    // block_and_escalate (default): the dependent's blocked edge is a decision for the orchestrator.
+    escalateBlockedDependent(board, card, principal, detail, 'Decide whether to release, reroute, or cancel the dependent.', decideNow);
+    return 'block_and_escalate';
+  }
+
+  // The board event that keeps an upstream's result for a dependent with an open owner question.
+  function deferredResultId(card, edge) {
+    return journalEventId('dependency', `deferred:${card.id}:${card.createdAt}:${edge.cardId}`);
+  }
+
+  function setDeferredResult(board, card, edge, status, kind) {
+    let id = deferredResultId(card, edge);
+    let ts = now();
+    let value = normalizeWorkflowTransitionEvent({
+      eventType: 'dependency',
+      boardId: board.id,
+      cardId: card.id,
+      actor: daemonPrincipal().label,
+      mode: 'auto',
+      reason: `Upstream ${edge.cardId}: its result ${status === 'blocked' ? 'waits for' : 'was applied after'} the owner's answer.`,
+      status,
+      sideEffects: [{ type: 'dependency_deferred', upstreamCardId: edge.cardId, kind }],
+    }, { id, now: ts });
+    stateGraph.commit([{ op: 'set', path: `workflowTransitions/${id}`, value }], sourceForPrincipal(daemonPrincipal()));
+  }
+
+  function deferredResults(card) {
+    return cardDependsOn(card).flatMap(edge => {
+      let event = stateGraph.get(`workflowTransitions/${deferredResultId(card, edge)}`);
+      return event?.status === 'blocked' ? [{ edge, kind: event.sideEffects[0].kind }] : [];
+    });
+  }
+
+  // The owner has answered: what became of the upstream cards meanwhile counts now, unless a card recovered. The
+  // orchestrator gets the answer and the dependency decision in one turn.
+  function applyDeferredResults(board, card, deferred, principal) {
+    for (let { edge, kind } of deferred) {
+      let live = clone(stateGraph.get(`workflowCards/${card.id}`));
+      let upstream = stateGraph.get(`workflowCards/${edge.cardId}`);
+      let counts = kind === 'deleted' || !upstream || upstreamInTerminalFailure(upstream, board);
+      if (counts && !classifyWorkflowGraph(board).isTerminal(live.columnId)) resolveUpstreamEdge(board, live, edge, principal, kind, true);
+      else setDeferredResult(board, card, edge, 'accepted', kind);
+    }
+    return clone(stateGraph.get(`workflowCards/${card.id}`));
+  }
+
   // Failure propagation (inv 22): an upstream reaching a terminal-failure or being deleted resolves
   // every downstream edge that points at it, per the dependent's `onUpstreamFailure`. Fan-in fast-fail:
   // a dependent with multiple edges resolves the moment ANY required edge terminal-fails (we do not
-  // wait for the others). Never a silent permanent block.
+  // wait for the others). Never a silent permanent block. A dependent with an open owner question stays as it is:
+  // releaseDependencies applies the result after the answer.
   function propagateUpstreamResolution(upstreamCard, board, kind) {
     let principal = daemonPrincipal();
     let resolved = [];
     for (let dependent of boardCardsFor(board.id)) {
-      let deps = cardDependsOn(dependent);
-      let edge = deps.find(dep => dep.cardId === upstreamCard.id);
+      let edge = cardDependsOn(dependent).find(dep => dep.cardId === upstreamCard.id);
       if (!edge) continue;
       let live = clone(stateGraph.get(`workflowCards/${dependent.id}`));
       if (!live) continue;
-      let detail = dependencyFailureDetail(upstreamCard.id, dependent.id, edge.onUpstreamFailure, kind);
-      if (edge.onUpstreamFailure === 'release') {
-        commitReleasedEdge(live, upstreamCard.id, principal);
-        resolved.push({ cardId: dependent.id, resolution: 'release' });
-      } else if (edge.onUpstreamFailure === 'cancel_self') {
-        cancelDependentCard(board, live, principal, detail);
-        resolved.push({ cardId: dependent.id, resolution: 'cancel_self' });
-      } else {
-        // block_and_escalate (default): the dependent's blocked edge is a decision for the orchestrator.
-        escalateBlockedDependent(board, live, principal, detail, 'Decide whether to release, reroute, or cancel the dependent.');
-        resolved.push({ cardId: dependent.id, resolution: 'block_and_escalate' });
-      }
+      let resolution = 'deferred';
+      if (hasOwnerQuestion(live)) setDeferredResult(board, live, edge, 'blocked', kind);
+      else resolution = resolveUpstreamEdge(board, live, edge, principal, kind);
+      resolved.push({ cardId: dependent.id, resolution });
     }
     return resolved;
   }
@@ -3526,12 +3583,15 @@ export function createWorkflowBoardService(opts = {}) {
     let escalated = [];
     let currentNow = now();
     for (let card of boardCardsFor(board.id)) {
+      let deferred = deferredResults(card);
+      if (deferred.length && !hasOwnerQuestion(card)) card = applyDeferredResults(board, card, deferred, principal);
       // Process blocked cards plus any JOIN card that has not yet woken its owner — a join whose
       // members were already satisfied at materialization is created `idle`, so the plain blocked
       // guard would skip it and the owner would never be woken.
       let pendingJoin = card.kind === 'join' && !card.metadata?.ownerNotifiedAt;
       let dependencyBlocked = Boolean(dependencyBlockState(card));
       if (normalizeWorkflowLifecycle(card.lifecycle) !== 'blocked' && !pendingJoin && !dependencyBlocked) continue;
+      if (hasOwnerQuestion(card)) continue;
       let live = clone(card);
       let releasedEdges = releasedEdgesFor(live);
       // F-DEP-2: level-trigger onUpstreamFailure. Before the satisfaction check, resolve any edge
@@ -3547,14 +3607,7 @@ export function createWorkflowBoardService(opts = {}) {
           if (upstream) live = excuseProviderLimit(live, upstream, principal);
           continue;
         }
-        let detail = dependencyFailureDetail(dep.cardId, card.id, dep.onUpstreamFailure);
-        if (dep.onUpstreamFailure === 'release') {
-          commitReleasedEdge(live, dep.cardId, principal);
-        } else if (dep.onUpstreamFailure === 'cancel_self') {
-          cancelDependentCard(board, live, principal, detail);
-        } else {
-          escalateBlockedDependent(board, live, principal, detail, 'Decide whether to release, reroute, or cancel the dependent.');
-        }
+        resolveUpstreamEdge(board, live, dep, principal);
         live = clone(stateGraph.get(`workflowCards/${card.id}`));
         // Cancelled, or returned to the orchestrator: the other edges have nothing left to decide.
         if (normalizeWorkflowLifecycle(live?.lifecycle) !== 'blocked') {
@@ -8097,7 +8150,7 @@ export function createWorkflowBoardService(opts = {}) {
     let card = clone(raw);
     // The daemon relays an answer a person gave elsewhere (the tracker owner on the task's row).
     let byAgent = principal.kind === 'agent';
-    let asComment = byAgent && asksPerson(card);
+    let asComment = byAgent && hasOwnerQuestion(card);
     let verdict = gate(isDaemonPrincipal(principal) ? 'daemon.bookkeeping' : asComment ? 'card.comment' : 'card.control', principal, { boardId: board.id, cardId: card.id });
     if (!verdict.ok) return verdict;
     if (asComment) {
@@ -8190,6 +8243,10 @@ export function createWorkflowBoardService(opts = {}) {
     } else {
       stateGraph.commit(built.ops, sourceForPrincipal(principal));
     }
+    let answered = stateGraph.get(`workflowCards/${card.id}`);
+    let deferred = deferredResults(answered);
+    // An answered card still rests in the decision lane; the turn that takes the answer also decides on its upstream.
+    if (deferred.length && (resolve || !hasOwnerQuestion(answered))) applyDeferredResults(board, answered, deferred, daemonPrincipal());
     if (reconcileTick.active) reconcileTick.requestTick();
     return { ok: true, cardId: card.id, comment, resolved: resolve, returnEventId: returnEvent.eventId };
   }
@@ -9958,6 +10015,7 @@ export function createWorkflowBoardService(opts = {}) {
           type: 'child_card_created',
           cardId: child.id,
           parentCardId: parent.id,
+          parentCreatedAt: parent.createdAt,
           projectId: child.projectId,
           columnId: child.columnId,
           assignedAgent: child.assignedAgent,
@@ -10361,6 +10419,14 @@ export function createWorkflowBoardService(opts = {}) {
     );
     if (!deleteGate.ok) return deleteGate;
     let card = getCard(cardId);
+    if (principal.kind === 'agent') {
+      if (hasOwnerQuestion(card)) return ownerQuestionRefusal(`Card ${cardId} has an open question to the owner.`);
+      // The owner's answer reaches a card below through the card of the task.
+      let asking = recordedAbove(card, recordedLinks()).length ? [] : openTaskCards(cardId).filter(hasOwnerQuestion);
+      if (asking.length) {
+        return ownerQuestionRefusal(`Cards below ${cardId} wait for the owner's answer: ${asking.map(item => item.id).join(', ')}.`);
+      }
+    }
     let expectedVersion = args.expectedVersion ?? args.expected_version;
     if (expectedVersion !== undefined && expectedVersion !== null) {
       let version = Number(expectedVersion);
@@ -10539,6 +10605,11 @@ export function createWorkflowBoardService(opts = {}) {
     return cardWorktree(card) ? `${EXECUTOR_SAFETY_BLOCK}\n\n${OUTPUT_FILES_RULE}` : EXECUTOR_SAFETY_BLOCK;
   }
 
+  // One card for good: a deleted card's id can be used again, for a card of another task.
+  function cardKey(id, createdAt) {
+    return `${id}@${createdAt}`;
+  }
+
   // How each card a decompose call created began, as the board recorded it. A card edit can set parentCardId and
   // metadata.rootCardId, so they prove nothing here.
   function recordedLinks() {
@@ -10546,20 +10617,27 @@ export function createWorkflowBoardService(opts = {}) {
     for (let event of Object.values(getCollection(stateGraph, 'workflowTransitions'))) {
       if (event.eventType !== 'decomposition') continue;
       for (let effect of event.sideEffects ?? []) {
-        if (effect.type === 'child_card_created') links.set(effect.cardId, { ...effect, createdAt: event.createdAt });
+        if (effect.type !== 'child_card_created') continue;
+        // A link recorded without the parent's creation time counts only while that parent is still there.
+        let parent = stateGraph.get(`workflowCards/${effect.parentCardId}`);
+        let parentCreatedAt = effect.parentCreatedAt ?? (parent?.createdAt <= event.createdAt ? parent.createdAt : null);
+        links.set(cardKey(effect.cardId, event.createdAt), {
+          ...effect,
+          parentKey: parentCreatedAt === null ? null : cardKey(effect.parentCardId, parentCreatedAt),
+        });
       }
     }
     return links;
   }
 
-  // The cards above a card by these links. A card moved to another parent or project has none; one between it and the
-  // task may be gone or moved without cutting the card off.
+  // The keys of the cards above a card by these links. A card moved to another parent or project has none; one between
+  // it and the task may be gone or moved without cutting the card off.
   function recordedAbove(card, links) {
-    let link = links.get(card.id);
-    if (!link || link.parentCardId !== card.parentCardId || link.createdAt !== card.createdAt
+    let link = links.get(cardKey(card.id, card.createdAt));
+    if (!link || link.parentCardId !== card.parentCardId
       || (link.projectId !== undefined && link.projectId !== card.projectId)) return [];
     let above = [];
-    for (; link && !above.includes(link.parentCardId); link = links.get(link.parentCardId)) above.push(link.parentCardId);
+    for (; link?.parentKey && !above.includes(link.parentKey); link = links.get(link.parentKey)) above.push(link.parentKey);
     return above;
   }
 
@@ -10569,8 +10647,10 @@ export function createWorkflowBoardService(opts = {}) {
    * @returns {object[]}
    */
   function openTaskCards(cardId) {
+    let top = stateGraph.get(`workflowCards/${cardId}`);
+    if (!top) return [];
     let links = recordedLinks();
-    return workCards().filter(card => recordedAbove(card, links).includes(cardId)
+    return workCards().filter(card => recordedAbove(card, links).includes(cardKey(top.id, top.createdAt))
       && !classifyWorkflowGraph(ensureBoard(card.boardId)).isTerminal(card.columnId));
   }
 
@@ -10579,7 +10659,7 @@ export function createWorkflowBoardService(opts = {}) {
     let kept = workCards().filter(item => item.metadata?.outputs?.dir || item.metadata?.worktree?.retained?.code === 'outputs');
     if (!kept.length) return kept;
     let links = recordedLinks();
-    let topOf = item => recordedAbove(item, links).at(-1) ?? item.id;
+    let topOf = item => recordedAbove(item, links).at(-1) ?? cardKey(item.id, item.createdAt);
     return kept.filter(item => topOf(item) === topOf(card));
   }
 
@@ -11552,6 +11632,13 @@ export function createWorkflowBoardService(opts = {}) {
     return Boolean(escalation && normalizeWorkflowEscalationState(escalation).kind === 'needs_human')
       || Boolean(awaitingHuman?.stage && awaitingHuman.stage === card.columnId)
       || (waiting.reason === 'human' && !orchestratorBlock);
+  }
+
+  // Also while a run works on the card: its orchestrator's question stays open until the owner answers it.
+  function hasOwnerQuestion(card) {
+    let { escalation } = asObject(card.metadata);
+    return asksPerson(card) || Boolean(escalation && normalizeWorkflowEscalationState(escalation).kind === 'needs_human'
+      && !classifyWorkflowGraph(ensureBoard(card.boardId)).isTerminal(card.columnId));
   }
 
   function waitsForOwner(card) {

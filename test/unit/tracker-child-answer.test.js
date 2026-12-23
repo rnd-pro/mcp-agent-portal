@@ -3,6 +3,7 @@ import { afterEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 
 import { createTrackerHarness, useMainCoordinator } from './fixtures/tracker-main-board.js';
+import { HUMAN } from './fixtures/card-ordering-board.js';
 import { agentPrincipal } from '../../src/node/server/principal.js';
 
 const ROOT = 'tracker-t-1';
@@ -322,14 +323,16 @@ describe('an owner answer for a card below the card of the row', () => {
     });
   }
 
-  async function writeWhilePaused(notes) {
+  async function writeWhilePaused(...texts) {
     harness.editRow('T-1', {
       status: 'Paused',
     });
     await harness.poll();
-    await answer({
-      notes,
-    });
+    for (let notes of texts) {
+      await answer({
+        notes,
+      });
+    }
     assert.deepEqual([...repliesTo('kid'), ...repliesTo('other')], []);
     harness.editRow('T-1', {
       status: 'Ready',
@@ -355,6 +358,162 @@ describe('an owner answer for a card below the card of the row', () => {
     await harness.poll();
     assert.equal(harness.service.getRunsForCard('kid').length > 0, true);
     assert.equal(card('kid').metadata.comments.filter(item => item.kind === 'reply').length, 1);
+  });
+
+  let stillAsks = id => {
+    assert.deepEqual(repliesTo(id), []);
+    assert.equal(harness.service.cardWaiting(id).reason, 'human');
+  };
+
+  it('gives nobody a text the owner took back during the pause, and releases no other card', async () => {
+    await childrenAsk('kid', 'other');
+    await writeWhilePaused('Child kid: delete the old data.', '');
+    await tick();
+    stillAsks('kid');
+    stillAsks('other');
+  });
+
+  it('gives the only card that asks nothing when its text is gone at the resume, until the owner answers again', async () => {
+    await childrenAsk('kid');
+    harness.moveCard(ROOT, 'needs-decision');
+    await harness.poll();
+    harness.editRow('T-1', {
+      status: 'Paused',
+    });
+    await harness.poll();
+    await answer({
+      notes: 'Delete the old data.',
+    });
+    await answer({
+      notes: '',
+    });
+    harness.editRow('T-1', {
+      status: 'Ready',
+    });
+    await harness.settle();
+    stillAsks('kid');
+    assert.equal(card(ROOT).metadata.humanAnswer, undefined, 'the card of the row got no withdrawn text either');
+  });
+
+  it('gives a text corrected during the pause only to the card the row names at the resume', async () => {
+    await childrenAsk('kid', 'other');
+    await writeWhilePaused('Child kid: use K.', 'Child other: use K.');
+    assert.equal(repliesTo('other').length, 1);
+    assert.match(card('other').metadata.humanAnswer.answer, /notes: Child other: use K\.$/);
+    stillAsks('kid');
+  });
+
+  it('gives a text taken back in the same edit as the resume to nobody', async () => {
+    await childrenAsk('kid');
+    harness.editRow('T-1', {
+      status: 'Paused',
+    });
+    await harness.poll();
+    await answer({
+      notes: 'Delete the old data.',
+    });
+    await answer({
+      notes: '',
+      status: 'Ready',
+    });
+    stillAsks('kid');
+  });
+
+  it('gives each card its line after a pause, and the text as the row holds it', async () => {
+    await childrenAsk('kid', 'other');
+    await writeWhilePaused('Child kid: use K.', 'Child kid: use K.\nChild other: use O.');
+    for (let id of ['kid', 'other']) {
+      assert.equal(repliesTo(id).length, 1);
+      assert.match(card(id).metadata.humanAnswer.answer, /notes: Child kid: use K\.\nChild other: use O\.$/);
+    }
+  });
+
+  for (let [name, notes, given] of [
+    ['that the row still holds', 'Child kid: use K.', 1],
+    ['that is gone from the row', 'Never mind.', 0],
+  ]) {
+    it(`gives a card paused on its own a text ${name} when its pause ends: ${given}`, async () => {
+      await childrenAsk('kid', 'other');
+      assert.equal((await harness.service.controlWorkItem({
+        cardId: 'kid',
+        action: 'pause',
+      }, HUMAN)).ok, true);
+      await answer({
+        notes: 'Child kid: use K.',
+      });
+      await answer({
+        notes,
+      });
+      assert.deepEqual(repliesTo('kid'), []);
+      assert.notEqual((await harness.service.resumeWorkItem({
+        cardId: 'kid',
+      }, HUMAN)).ok, false);
+      await harness.poll();
+      await harness.poll();
+      assert.equal(repliesTo('kid').length, given);
+      stillAsks('other');
+    });
+  }
+
+  it('gives a repeated event nothing the owner took off the row meanwhile', async () => {
+    await childrenAsk('kid', 'other');
+    let event = inputEvent('owner_response', 5, 'Child kid: delete the old data.');
+    let { replyToCard } = harness.service;
+    harness.service.replyToCard = () => {
+      throw new Error('stopped');
+    };
+    await assert.rejects(harness.dispatcher.applyEvent(...event), /stopped/);
+    harness.service.replyToCard = replyToCard;
+    event[1].fields.notes = '';
+    await harness.dispatcher.applyEvent(...event);
+    stillAsks('kid');
+    stillAsks('other');
+    assert.equal(card(ROOT).metadata.humanAnswer, undefined);
+  });
+
+  it('does not follow the id of a deleted card to the task that uses it again', async () => {
+    await childrenAsk('kid', 'other');
+    await harness.dispatcher.applyEvent(...inputEvent('owner_response', 5, 'Child kid: go on.'));
+    let split = (cardId, id) => harness.service.decomposeWorkItem({
+      cardId,
+      childColumnId: 'ready',
+      childItems: [
+        {
+          id,
+          title: `Card ${id}`,
+          projectId: 'shop',
+          owner: 'orchestrator',
+          acceptanceCriteria: ['Done'],
+        },
+      ],
+    }, HUMAN);
+    await split('kid', 'grandkid');
+    assert.equal(harness.service.deleteWorkItem({ cardId: 'kid', force: true }, HUMAN).ok, true);
+    assert.deepEqual(harness.service.openTaskCards(ROOT).map(item => item.id).sort(), ['grandkid', 'other']);
+    setCard('task-2', {
+      ...structuredClone(card(ROOT)),
+      id: 'task-2',
+      title: 'Another task',
+    });
+    await split('task-2', 'kid');
+    assert.deepEqual(harness.service.openTaskCards('task-2').map(item => item.id), ['kid']);
+    assert.deepEqual(harness.service.openTaskCards(ROOT).map(item => item.id).sort(), ['grandkid', 'other']);
+  });
+
+  it('gives an old descendant no answer of another task that uses the same card id again', async () => {
+    await childrenAsk('kid');
+    let old = card(ROOT);
+    harness.sg.commit([
+      {
+        op: 'delete',
+        path: `workflowCards/${ROOT}`,
+      },
+    ], 'test');
+    setCard(ROOT, {
+      ...old,
+      createdAt: card('kid').createdAt + 1,
+    });
+    assert.deepEqual(harness.service.openTaskCards(ROOT), []);
   });
 
   it('gives a text written during a pause that names no asking card to none of several', async () => {

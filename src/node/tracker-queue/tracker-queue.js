@@ -50,7 +50,7 @@ import {
  * @typedef {object} TrackerDispatcher
  * @property {(task: TrackerTask & {revision?: number, fingerprint?: string, cardId?: string|null, asksToRun?: boolean}) => Promise<{ sessionId: string }>} start
  * @property {(task: TrackerTask, sessionId?: string) => {card: import('./continuation.js').HeldCard|null, problem: string|null}} [locate]
- * @property {(sessionId: string) => Promise<TrackerRunState | TrackerRunReport>} status
+ * @property {(sessionId: string, task?: TrackerTask) => Promise<TrackerRunState | TrackerRunReport>} status
  * @property {(sessionId: string, task: TrackerTask, event: import('./input-revision.js').TaskEvent) => Promise<{ note?: string }>} [applyEvent]
  * @property {(delivery: {taskId: string, sessionId: string|null, revision: number|null, state: string, output: string|null}) => Promise<void>|void} [delivered]
  */
@@ -364,7 +364,7 @@ export function createTrackerQueue(options) {
         else notOccupying.add(entry.taskId);
         return;
       }
-      let report = runReport(await dispatcher.status(entry.sessionId ?? ''));
+      let report = runReport(await dispatcher.status(entry.sessionId ?? '', task));
       if (['done', 'failed'].includes(report.state) && !revisionVerified(entry, task, report)) {
         let reason = entry.pending ? 'edit pending' : `current revision ${entry.revision ?? 1}`;
         let detail = `Task ${entry.taskId} held revision ${report.revision ?? '?'} (${reason}).`;

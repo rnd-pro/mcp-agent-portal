@@ -222,6 +222,10 @@ export function detectTaskEvents(options) {
       revision: next.revision,
       fingerprint: snapshot.fingerprint,
       changed,
+      // The status the owner set with the edit; the one the queue wrote says nothing.
+      ...(selfWritten || statusEvents.pause.includes(status) ? {} : {
+        status: task.status,
+      }),
       seenAt: entry.pending.firstSeenAt,
     });
   }

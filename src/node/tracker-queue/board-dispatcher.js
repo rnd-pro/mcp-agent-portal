@@ -476,7 +476,7 @@ export function createBoardDispatcher(options) {
     delivered(delivery) {
       main.delivered(delivery);
     },
-    async status(sessionId) {
+    async status(sessionId, task) {
       let card;
       try {
         card = service.getCard(sessionId);
@@ -490,7 +490,16 @@ export function createBoardDispatcher(options) {
         return 'running';
       }
       if (!card) return 'unknown';
-      return cardReport(service, card);
+      try {
+        if (task) main.deliverHeldAnswers(card, task);
+      } catch (error) {
+        onAlert({
+          type: 'tracker',
+          reason: 'held_answer',
+          message: `Could not give the owner's text to a card below ${sessionId}: ${error?.message ?? String(error)}. Retrying on the next poll.`,
+        });
+      }
+      return cardReport(service, service.getCard(sessionId));
     },
   };
 }

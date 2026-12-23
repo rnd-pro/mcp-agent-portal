@@ -6,7 +6,7 @@
 // Every record goes to the journal with a deterministic id, so a retried event is applied once.
 import { pauseTree, REASSIGNED_PAUSE_REASON, resumeTree, TRACKER_PAUSE_REASON } from './card-pause.js';
 import { journalEventId } from './orchestration-journal.js';
-import { createOwnerAnswers } from './owner-answers.js';
+import { answerPrefix, createOwnerAnswers } from './owner-answers.js';
 import { projectTabsFor } from '../project-tabs.js';
 
 const DOCS_LINK = /\/document\/d\/([A-Za-z0-9_-]{10,})/;
@@ -55,7 +55,7 @@ export function createMainIntake({
 }) {
   let orchestration = service.orchestration;
   let {
-    answerAfterPause, answerBelow, answerNote, cardsAsking, hasLiveRun, needsAnswer, recipientsOf, relayAnswer, rowText, unreadReplies,
+    answerBelow, answerNote, giveHeldAnswers, hasLiveRun, heldAnswers, needsAnswer, recipientsOf, relayAnswer,
   } = createOwnerAnswers({
     service,
     context,
@@ -317,10 +317,6 @@ export function createMainIntake({
     };
   }
 
-  function answerPrefix(task, revision) {
-    return `Tracker owner response on row ${task.rowKey} (revision ${revision})`;
-  }
-
   function statusAnswer(task, revision, status) {
     return `${answerPrefix(task, revision)}: the status was set to "${status}".`;
   }
@@ -330,7 +326,7 @@ export function createMainIntake({
     async requirement_change(card, task, event, affectsWork = true) {
       // The row may show work in progress while a card below asks: the owner's text answers that question then.
       let passedOn = event.kind === 'requirement_change' ? answerNote(answerBelow(card, task, {
-        body: `${answerPrefix(task, event.revision)}: the task was updated (${(event.changed ?? []).join(', ')}).${rowText(task, event.changed ?? [])}`,
+        fields: event.changed ?? [],
         replyId: `tracker:${event.key}`,
         revision: event.revision,
         at: event.seenAt,
@@ -400,7 +396,10 @@ export function createMainIntake({
         : statusAnswer(task, event.revision, event.status);
       // The event key tells two answers at one input revision apart and stays the same when a poll is repeated.
       relayAnswer(card, task, {
-        body: answer + rowText(task, event.changed ?? []),
+        fields: event.changed ?? [],
+        // With an edit, the status answers only when it adds no text and takes none back.
+        status: event.status && !(event.fingerprint && heldAnswers(card, task, `tracker:${event.key}`).withdrawn)
+          ? statusAnswer(task, event.revision, event.status) : null,
         replyId: `tracker:${event.key}`,
         revision: event.revision,
         at: event.seenAt,
@@ -428,22 +427,21 @@ export function createMainIntake({
     },
     async resume(card, task, event) {
       let resumed = resumeTree(service, card.id, TRACKER_PAUSE_REASON, context);
+      let held = heldAnswers(resumed, task);
+      let answer = {
+        fields: [],
+        status: statusAnswer(task, event.revision, event.status),
+        replyId: `tracker:${event.key}`,
+        revision: event.revision,
+        at: event.seenAt,
+        superseded: held.decides,
+      };
+      let answered = event.answersDecision && !recipientsOf(resumed, task, answer).superseded && needsAnswer(resumed);
       let passedOn = answerNote({
-        given: answerAfterPause(resumed),
+        given: giveHeldAnswers(resumed, task, held),
         waiting: [],
       });
-      let written = unreadReplies(resumed).findLast(item => item.payload.source);
-      let answered = event.answersDecision && needsAnswer(resumed) || Boolean(written && cardsAsking(resumed).length);
-      if (answered) {
-        relayAnswer(resumed, task, {
-          body: statusAnswer(task, event.revision, event.status),
-          // An answer written during the pause reached the card of the row alone.
-          ...(written ? { forAsking: written.payload.answer, before: null } : {}),
-          replyId: `tracker:${event.key}`,
-          revision: event.revision,
-          at: written?.raisedAt ?? event.seenAt,
-        });
-      }
+      if (answered) relayAnswer(resumed, task, answer);
       return {
         note: `Resumed by ${owner ?? 'MAIN'}${answered ? '; the new status answers the open question' : ''}.${passedOn}`,
       };
@@ -542,29 +540,24 @@ export function createMainIntake({
     for (let reason of [REASSIGNED_PAUSE_REASON, TRACKER_PAUSE_REASON]) {
       card = resumeTree(service, card.id, reason, context);
     }
-    answerAfterPause(card);
-    card = syncResultDocument(cardOrNull(card.id) ?? card, task);
     let replyId = `tracker:${task.taskId}:claim:${task.claim?.token ?? task.revision}`;
+    let earlier = heldAnswers(card, task, replyId);
+    card = syncResultDocument(cardOrNull(card.id) ?? card, task);
     let tracker = card.metadata?.tracker ?? {};
     let reviewed = Boolean(service.pendingResult(card));
     let closed = isClosed(card);
     let edited = Boolean(task.fingerprint) && tracker.fingerprint !== task.fingerprint;
     let held = null;
     let answer = {
-      body: statusAnswer(task, task.revision, task.claimedStatus ?? task.status) + rowText(task, edited ? contextFields : []),
+      fields: edited ? contextFields : [],
+      status: statusAnswer(task, task.revision, task.claimedStatus ?? task.status),
       replyId,
       revision: task.revision,
-      edited,
+      superseded: earlier.decides,
     };
     // After an interruption the card already has the new text: the stored decision still knows it as an edit.
-    if (closed || task.asksToRun) {
-      let decided = recipientsOf(card, task, answer);
-      answer = {
-        ...answer,
-        body: decided.text,
-        edited: decided.edited,
-      };
-    }
+    let decided = closed || task.asksToRun ? recipientsOf(card, task, answer) : null;
+    giveHeldAnswers(card, task, earlier);
     if (task.revision > (tracker.revision ?? 0)) {
       let applied = await service.applyInputRevision({
         cardId: card.id,
@@ -579,10 +572,10 @@ export function createMainIntake({
       if (closed && isClosed(card)) throw new Error(`Card ${card.id} is closed and its board has no column to reopen it in.`);
       if (closed && applied.orchestration?.ok === false) held = applied.orchestration.reason ?? 'the board holds it';
     }
-    if ((held && !hasLiveRun(card)) || (task.asksToRun && (reviewed || needsAnswer(card)))) {
+    if ((held && !hasLiveRun(card)) || (task.asksToRun && (reviewed || (!decided.superseded && needsAnswer(card))))) {
       relayAnswer(card, task, answer);
       card = cardOrNull(card.id) ?? card;
-    } else if (task.asksToRun && answer.edited) {
+    } else if (task.asksToRun && decided.lines.length) {
       // The card itself needs no reply, for instance while another card below works.
       answerBelow(card, task, answer);
     }
@@ -592,9 +585,19 @@ export function createMainIntake({
     };
   }
 
+  /**
+   * Give the answers the row still holds to the cards whose own pause has ended.
+   * @param {object} card
+   * @param {object} task
+   */
+  function deliverHeldAnswers(card, task) {
+    giveHeldAnswers(card, task);
+  }
+
   return {
     ready,
     apply,
+    deliverHeldAnswers,
     delivered,
     continueTask,
     isClosed,
