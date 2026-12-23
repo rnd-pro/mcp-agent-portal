@@ -6629,9 +6629,9 @@ export function createWorkflowBoardService(opts = {}) {
     return (board.columns ?? []).find(column => textOrNull(column?.automation?.action) === action)?.id ?? null;
   }
 
-  // The orchestrate hand-off target: the declared transition from `fromColumnId` into an
-  // execute-archetype column, else the first execute column (a board may omit the edge and rely on
-  // daemon-bypass moves). Null when the board defines no execute stage.
+  // The orchestrate hand-off target of a stage: its executionTarget or declared execute edge, else through
+  // the orchestrate column's own target, else the first execute column (a board may omit the edge and rely
+  // on daemon-bypass moves). Null when the board defines no execute stage.
   function executionTargetColumnId(board, fromColumnId) {
     let source = board.columns.find(column => column.id === fromColumnId);
     if (source?.automation?.action === 'execute') return source.id;
@@ -6642,12 +6642,71 @@ export function createWorkflowBoardService(opts = {}) {
       if (!valid) throw new Error('Execution target requires a declared transition to an execute column.');
       return target;
     }
-    let executeIds = new Set((board.columns ?? [])
+    let executeIds = executeColumnIds(board);
+    if (!executeIds.length) return null;
+    let declaredExecute = (board.transitions ?? []).find(t => t.from === fromColumnId && executeIds.includes(t.to))?.to;
+    if (declaredExecute) return declaredExecute;
+    let orchestrateId = columnIdByAction(board, 'orchestrate');
+    if (orchestrateId && orchestrateId !== fromColumnId) {
+      let viaOrchestrate = executionTargetColumnId(board, orchestrateId);
+      if (viaOrchestrate) return viaOrchestrate;
+    }
+    return executeIds[0];
+  }
+
+  function executeColumnIds(board) {
+    return (board.columns ?? [])
       .filter(column => textOrNull(column?.automation?.action) === 'execute')
-      .map(column => column.id));
-    if (!executeIds.size) return null;
-    return (board.transitions ?? []).find(t => t.from === fromColumnId && executeIds.has(t.to))?.to
-      ?? executeIds.values().next().value;
+      .map(column => column.id);
+  }
+
+  function columnPool(board, columnId) {
+    return stageAgentCandidates(board.columns.find(column => column.id === columnId)?.automation);
+  }
+
+  // A card resting in an execute or audit column reaches only its own column, the columns its resting
+  // column declares, and the default-board rework edge. Any other card enters from the orchestrate column.
+  function canEnterExecuteColumn(board, card, toColumnId) {
+    let restingAction = cardColumnAction(board, card);
+    if (restingAction === 'execute' || restingAction === 'audit') {
+      if (toColumnId === card.columnId || getWorkflowTransition(board, card.columnId, toColumnId)) return true;
+      return board.id === DEFAULT_WORKFLOW_BOARD_ID && restingAction === 'audit';
+    }
+    let fromColumnId = columnIdByAction(board, 'orchestrate') ?? card.columnId;
+    return Boolean(getWorkflowTransition(board, fromColumnId, toColumnId));
+  }
+
+  // Whether the execute column a role is routed to can take the card and connect the role. A card resting
+  // in an execute or audit column is checked against its own edges; a card elsewhere keeps the default target.
+  function executeColumnAcceptsCard(board, card, columnId, role) {
+    let pool = columnPool(board, columnId);
+    if (role && pool.length && !pool.includes(role)) return false;
+    let restingAction = cardColumnAction(board, card);
+    if (restingAction !== 'execute' && restingAction !== 'audit') return true;
+    return canEnterExecuteColumn(board, card, columnId);
+  }
+
+  // The execute column a card's stage goes to. The default target stays when it accepts the card and the
+  // chosen execute role; otherwise the first reachable execute column that connects the role takes the
+  // stage. When none does, the default target stays, so admission or the request refuses with its reason.
+  function executionTargetForCard(board, card) {
+    let defaultTarget = executionTargetColumnId(board, stageColumnId(board, card));
+    let role = textOrNull(card?.metadata?.roleChoice?.execute?.agent);
+    if (!role || !defaultTarget) return defaultTarget;
+    if (executeColumnAcceptsCard(board, card, defaultTarget, role)) return defaultTarget;
+    let reachable = executeColumnIds(board).find(columnId => columnId !== defaultTarget
+      && columnPool(board, columnId).includes(role)
+      && canEnterExecuteColumn(board, card, columnId));
+    return reachable ?? defaultTarget;
+  }
+
+  function assertExecuteRoleRoutable(board, card, role) {
+    let target = executionTargetForCard(board, card);
+    if (target && executeColumnAcceptsCard(board, card, target, role)) return;
+    let columns = executeColumnIds(board).map(columnId => `${columnId} (${columnPool(board, columnId).join(', ') || 'any role'})`);
+    let resting = card.columnId;
+    throw new Error(`${ROLE_REFUSALS.notInPool}: no execute column reachable from "${resting}" accepts "${role}" for card ${card.id}. `
+      + `Execute columns: ${columns.join('; ') || 'none'}. Nothing was saved; connect the role to a reachable execute column or choose another role.`);
   }
 
   // SUCCESS terminals (close columns not flavored `rejected`) — where finished, shipped work rests;
@@ -9486,6 +9545,7 @@ export function createWorkflowBoardService(opts = {}) {
     let { skillSelections: skillPatch, skill_selections: skillPatchSnake, ...fieldPatch } = patch;
     delete fieldPatch.columnId;
     delete fieldPatch.column_id;
+    let patchesExecuteRole = Boolean(fieldPatch.metadata?.roleChoice?.execute);
     if (fieldPatch.metadata?.roleChoice !== undefined) {
       fieldPatch.metadata = {
         ...asObject(current.metadata),
@@ -9493,12 +9553,19 @@ export function createWorkflowBoardService(opts = {}) {
         roleChoice: mergeRoleChoice(current.metadata?.roleChoice, fieldPatch.metadata.roleChoice),
       };
     }
+    if (patchesExecuteRole) {
+      assertExecuteRoleRoutable(
+        ensureBoard(current.boardId),
+        { ...current, metadata: fieldPatch.metadata },
+        fieldPatch.metadata.roleChoice.execute.agent,
+      );
+    }
     if (fieldPatch.metadata?.modelChoice !== undefined) {
       let choice = fieldPatch.metadata.modelChoice;
       if (!choice || Object.keys(choice).some(key => key !== 'execute')) throw new Error('Only the execute model can be chosen.');
       let group = fieldPatch.resourceGroup ?? current.resourceGroup ?? activeGroup();
       let board = ensureBoard(current.boardId);
-      let target = executionTargetColumnId(board, stageColumnId(board, current));
+      let target = executionTargetForCard(board, { ...current, metadata: fieldPatch.metadata });
       fieldPatch.metadata = {
         ...asObject(current.metadata),
         ...fieldPatch.metadata,
@@ -10986,7 +11053,7 @@ export function createWorkflowBoardService(opts = {}) {
     let stageProtocol = projectSession && projectSession.record.key !== MAIN_SCOPE ? 'tool' : 'directive';
     let workItemArgs = {
       ...args, stage: routedStage, resourceGroup, projectSession: projectSession?.record ?? null,
-      executionTarget: projectSession ? executionTargetColumnId(board, stageColumnId(board, card)) : null,
+      executionTarget: projectSession ? executionTargetForCard(board, card) : null,
       stageProtocol,
       runId: run.id,
     };
@@ -11232,7 +11299,7 @@ export function createWorkflowBoardService(opts = {}) {
   function orchestratorHandoffColumnId(board, run, card) {
     if (run.projectOrchestrator === MAIN_SCOPE || !run.projectOrchestrator || !isOrchestratorRun(run)) return null;
     if (!card.metadata?.orchestratorTurn && !['orchestrate', 'execute'].includes(cardColumnAction(board, card))) return null;
-    return executionTargetColumnId(board, stageColumnId(board, card));
+    return executionTargetForCard(board, card);
   }
 
   const cardOrderingDeps = {
@@ -11399,7 +11466,7 @@ export function createWorkflowBoardService(opts = {}) {
     };
     let checks = getChecks(card.id);
     if (stage === 'execute' && board.id === DEFAULT_WORKFLOW_BOARD_ID
-      && card.columnId === 'quality-audit' && target === 'in-progress') {
+      && cardColumnAction(board, card) === 'audit' && cardColumnAction(board, { columnId: target }) === 'execute') {
       if (checkPassed(checks.audit)) {
         return [createFailure('rework_authorized', 'Execution from quality audit is blocked after a passed audit.')];
       }
@@ -11417,10 +11484,14 @@ export function createWorkflowBoardService(opts = {}) {
       }
       // A card back in the orchestrate stage may be audited again: its finished execution passes the gates
       // of the declared execute-to-audit edge.
-      let declared = getWorkflowTransition(board, executionTargetColumnId(board, card.columnId), target);
+      let declaredGates = uniqueArray([executionTargetColumnId(board, card.columnId), executionTargetForCard(board, card)]
+        .flatMap(executeId => {
+          let declared = getWorkflowTransition(board, executeId, target);
+          return textArray(declared?.gates ?? declared?.gate);
+        }));
       let edge = {
         from: card.columnId, to: target,
-        gates: uniqueArray([...textArray(declared?.gates ?? declared?.gate), 'no_active_blocker']),
+        gates: uniqueArray([...declaredGates, 'no_active_blocker']),
       };
       return evaluateRequest(board, card, checks, request, edge).failures;
     }
@@ -13535,7 +13606,7 @@ export function createWorkflowBoardService(opts = {}) {
     if (!board || !card.projectId || project?.id !== card.projectId) {
       return { ok: false, error: 'card_role_or_project_missing' };
     }
-    let target = executionTargetColumnId(board, stageColumnId(board, card));
+    let target = executionTargetForCard(board, card);
     let automation = target && columnAutomation(board, target);
     let stageRole = automation && chooseStageRole(automation, card);
     let role = card.metadata?.roleChoice?.execute?.agent ?? card.assignedAgent ?? stageRole?.agent;
