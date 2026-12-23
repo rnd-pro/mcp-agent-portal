@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -57,13 +58,14 @@ describe('removing a finished worktree with submodules', () => {
     return made;
   }
 
-  function remove(target = worktree) {
+  function remove(target = worktree, options = {}) {
     return removeWorktree({
       repoRoot,
       worktreePath: target.path,
       branch: target.branch,
       baseRef: target.baseRef,
       owner: OWNER,
+      ...options,
     });
   }
 
@@ -122,6 +124,30 @@ describe('removing a finished worktree with submodules', () => {
     let result = await remove();
     assert.equal(result.removed, true, result.detail);
     assert.ok(git(path.join(repoRoot, 'vendor/sub'), 'cat-file', '-t', sha));
+  });
+
+  it('removes it with an ignored result file that the evidence folder has, and keeps it when the copy differs', async () => {
+    let text = 'result\n';
+    let dir = path.join(tmpDir, 'evidence');
+    for (let root of [worktree.path, dir]) {
+      fs.mkdirSync(path.join(root, 'tmp'), { recursive: true });
+      fs.writeFileSync(path.join(root, 'tmp/report.md'), text);
+    }
+    let keptOutputs = {
+      dir,
+      files: [
+        {
+          path: 'tmp/report.md',
+          sha256: createHash('sha256').update(text).digest('hex'),
+        },
+      ],
+    };
+    await assertKept('ignored_files', /tmp\//);
+    fs.writeFileSync(path.join(dir, 'tmp/report.md'), 'other');
+    assert.equal((await remove(worktree, { keptOutputs })).code, 'ignored_files');
+    fs.writeFileSync(path.join(dir, 'tmp/report.md'), text);
+    assert.equal((await remove(worktree, { keptOutputs })).removed, true);
+    assert.equal(fs.readFileSync(path.join(dir, 'tmp/report.md'), 'utf8'), text);
   });
 
   let held = {

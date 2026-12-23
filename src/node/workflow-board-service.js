@@ -219,6 +219,7 @@ const DEFAULT_EVENT_LIMIT = 50;
 const MAX_EVENT_LIMIT = 200;
 const COMPACT_CARD_LIMIT = 20;
 const AUDIT_START_RETRY_MS = 60 * 1000;
+const DELIVERED_CHECKS_PER_PASS = 5;
 const AUDIT_START_RETRIES = 10;
 const COMPACT_EVENT_LIMIT = 8;
 const DEFAULT_LEASE_TTL_MS = 30 * 60 * 1000;
@@ -1169,17 +1170,28 @@ export function createWorkflowBoardService(opts = {}) {
     return record;
   }
 
-  function removeCardWorktree(card, wt) {
+  function removeCardWorktree(card, wt, options = {}) {
     return worktreeOps.removeWorktree({
       repoRoot: wt.repoRoot ?? cardBaseRepo(card),
       worktreePath: wt.path,
       branch: wt.branch,
       baseRef: wt.baseRef,
       owner: worktreeOwner,
+      keptOutputs: card.metadata?.outputs ?? null,
+      ...options,
     });
   }
 
-  // Reclaim this installation's rejected and orphaned checkouts. Keep branches and active runs.
+  // Whether a done card may give up its worktree: the owner no longer reviews its task, and its result files were kept.
+  function deliveryIsClosed(card, isRunning) {
+    let outputs = card.metadata?.outputs;
+    if (outputs?.paths?.length || cardWorktree(card)?.retained?.code === 'outputs') return false;
+    let root = stateGraph.get(`workflowCards/${rootIdOf(card)}`);
+    let board = root && stateGraph.get(`workflowBoards/${root.boardId}`);
+    return Boolean(board) && classifyWorkflowGraph(board).isTerminal(root.columnId) && !isRunning(root.id);
+  }
+
+  // Reclaim this installation's finished and orphaned checkouts. Keep branches and active runs.
   async function reconcileWorktreeCleanup(board) {
     if (!worktreeIsolationEnabled(board)) return { removed: [], reaped: [] };
     let classifier = classifyWorkflowGraph(board);
@@ -1188,24 +1200,41 @@ export function createWorkflowBoardService(opts = {}) {
     let { closeColumnId } = releaseTailColumns(board);
     let removed = [];
     let retained = [];
+    let deliveredChecks = 0;
     for (let card of cards) {
       let wt = cardWorktree(card);
       if (!wt || !classifier.isTerminal(card.columnId) || isRunning(card.id)) continue;
-      // A delivered card keeps its worktree: its uncommitted changes are preserved for an explicit commit.
-      if (card.columnId === closeColumnId) continue;
+      let delivered = card.columnId === closeColumnId;
+      if (delivered && !deliveryIsClosed(card, isRunning)) continue;
       // AU14: only the worktree is removed. The card branch stays (a discarded card's branch holds
       // unmerged commits a human may want to inspect; a merged card's branch is the record of its work).
       if (recentlyKept(wt.path)) continue;
-      let result = await removeCardWorktree(card, wt);
+      // A full board has many of them after a restart. The next passes check the others.
+      if (delivered && ++deliveredChecks > DELIVERED_CHECKS_PER_PASS) continue;
+      let stillFinished = () => {
+        let latest = stateGraph.get(`workflowCards/${card.id}`);
+        return latest?.columnId === card.columnId && !isRunning(card.id) && (!delivered || deliveryIsClosed(latest, isRunning));
+      };
+      let result = await removeCardWorktree(card, wt, { published: delivered, mayRemove: stillFinished });
       if (result?.kept) {
+        // A card reopened during the checks gets no note.
+        if (!stillFinished()) continue;
         keptWorktrees.set(wt.path, now());
         retained.push({ cardId: card.id, ...result });
         if (!retentionRecorded(card, result)) {
-          persistCardMetadata(card, (m) => Object.assign(m, retainedWorktreeMetadata(card.id, m, result, now())));
+          persistCardMetadata(card, (m) => {
+            let { returns, worktree } = retainedWorktreeMetadata(card.id, m, result, now());
+            m.worktree = worktree;
+            // The task of a delivered card is closed: the note must not wake an agent.
+            if (!delivered) m.returns = returns;
+          });
         }
         continue;
       }
-      persistCardMetadata(card, (m) => { delete m.worktree; });
+      persistCardMetadata(card, (m) => {
+        delete m.worktree;
+        if (delivered) m.releasedArtifactRevision = m.commitDecision?.artifactRevision ?? null;
+      });
       removed.push({ cardId: card.id, branch: wt.branch });
     }
     let liveCardIds = liveWorktreeCardIds(isRunning);
@@ -1294,7 +1323,7 @@ export function createWorkflowBoardService(opts = {}) {
     for (let card of workCards()) {
       let board = boards[card.boardId];
       if (board && !classifiers.has(board.id)) classifiers.set(board.id, classifyWorkflowGraph(board));
-      // A delivered card keeps its worktree (uncommitted changes, or commits not yet taken): only reject terminals are reaped.
+      // The worktree of a delivered card has its own conditions (reconcileWorktreeCleanup), so it is never an orphan here.
       let delivered = Boolean(board) && card.columnId === releaseTailColumns(board).closeColumnId && Boolean(cardWorktree(card));
       if (!board || delivered || !classifiers.get(board.id).isTerminal(card.columnId) || isRunning(card.id)) live.add(card.id);
     }
@@ -8010,7 +8039,7 @@ export function createWorkflowBoardService(opts = {}) {
       metadata.outputs = { dir, files };
     }
     if (await cardNeedsPublish(card)) return { ...card, metadata };
-    let result = await removeCardWorktree(card, wt);
+    let result = await removeCardWorktree({ ...card, metadata }, wt);
     if (result?.kept) return { ...card, metadata: retainedWorktreeMetadata(card.id, metadata, result, at) };
     metadata.releasedArtifactRevision = metadata.commitDecision?.artifactRevision ?? null;
     delete metadata.worktree;

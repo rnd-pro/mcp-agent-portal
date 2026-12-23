@@ -354,9 +354,13 @@ export function createCardDelivery(deps) {
     if (auditHolds(card) || !checkPassed(getChecks(card.id).audit)) {
       return { ok: false, error: 'audit_required', cardId: card.id };
     }
-    if (decision.decision === 'no_commit' && !cardWorktree(card) && isTerminalCard(card)
+    if (!cardWorktree(card) && isTerminalCard(card)
       && Object.hasOwn(card.metadata, 'releasedArtifactRevision')
       && card.metadata.releasedArtifactRevision === decision.artifactRevision) {
+      let { committedSha } = card.metadata.commitApproval ?? {};
+      if (decision.decision === 'committed' && !(committedSha && decision.commits?.includes(committedSha))) {
+        return { ok: false, error: 'approval_stale', cardId: card.id };
+      }
       let audit = commitAuditOf(card, getChecks(card.id), decision.artifactRevision);
       if (resultAuditValid(card, decision.artifactRevision)
         || !auditRefusal(audit, decision.artifactRevision)) return null;

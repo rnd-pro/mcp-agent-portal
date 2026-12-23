@@ -1,10 +1,11 @@
-import { constants, createReadStream } from 'node:fs';
+import { constants } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { git, plainGit } from './git-command.js';
 import { checkTargetBranch, commitCardManifest } from './workflow-commit-gate.js';
 import { gitlinksOf } from './workflow-commit-submodules.js';
+import { fileSha256 } from './runtime-continuity/desktop-candidate-manifest.js';
 import { isAncestor } from './workflow-submodule-history.js';
 import { submoduleWork } from './worktree-submodules.js';
 import { excludeInWorktree, excludeLocalArtifacts } from './workflow-worktree-excludes.js';
@@ -437,17 +438,17 @@ export async function commitWorktree({ worktreePath, repoRoot, baseRef, approval
  * @returns {string} the evidence folder of a card, outside its worktree and outside Git
  */
 export function cardEvidenceDir(repoRoot, cardId) {
-  return path.join(cardWorktreeRoot(repoRoot), 'evidence', sanitizeToken(cardId));
+  return path.join(evidenceRoot(repoRoot), sanitizeToken(cardId));
 }
 
-/**
- * @param {string} file
- * @returns {Promise<string>}
- */
-async function fileSha256(file) {
-  let digest = createHash('sha256');
-  for await (let chunk of createReadStream(file)) digest.update(chunk);
-  return digest.digest('hex');
+// Shares the managed root with the checkouts but holds the only copies of result files: never a checkout to remove.
+function evidenceRoot(repoRoot) {
+  return path.join(cardWorktreeRoot(repoRoot), 'evidence');
+}
+
+async function isInEvidence(repoRoot, dir) {
+  let [root, target] = await Promise.all([evidenceRoot(repoRoot), dir].map(realpathOrResolve));
+  return target === root || target.startsWith(root + path.sep);
 }
 
 // Copy the private evidence a card left in its worktree (never committed) to the card's evidence area,
@@ -503,6 +504,20 @@ export async function branchAheadOfBase({ repoRoot, branch, baseRef }) {
     return { ok: false, count: null, detail: `git rev-list ${baseRef}..${branch} failed: ${(res.stderr || res.stdout || '').trim() || 'unknown error'}` };
   }
   return { ok: true, count: Number(res.stdout.trim()) || 0 };
+}
+
+// The remote-tracking branch of a base branch as it was last fetched. A repository without a remote has only its own branch.
+async function fetchedBaseRef({ repoRoot, baseRef }) {
+  let base = baseRef ?? await resolveBaseRef(repoRoot);
+  let remotes = await plainGit(['remote'], repoRoot);
+  if (!base || !remotes.ok) return null;
+  if (!remotes.stdout.trim()) return base;
+  let upstream = await plainGit(['for-each-ref', '--format=%(upstream)', `refs/heads/${base}`], repoRoot);
+  let candidates = [upstream.stdout.trim(), `refs/remotes/origin/${base}`];
+  for (let ref of candidates.filter(name => name.startsWith('refs/remotes/'))) {
+    if ((await plainGit(['rev-parse', '--verify', '--quiet', ref], repoRoot)).ok) return ref;
+  }
+  return null;
 }
 
 // The merge commit on the base ref that brought the branch tip in, or null when there is none (the
@@ -586,6 +601,10 @@ async function heldWorkOf({ repoRoot, worktreePath, branch, baseRef, owner, admi
   if (changes.stdout) {
     return { code: 'uncommitted', detail: 'the checkout or a submodule has changes or untracked files' };
   }
+  // Checkouts and result files of cards whose base repo is this checkout. Git ignores the folder.
+  if (await fs.access(cardWorktreeRoot(worktreePath)).then(() => true, error => error.code !== 'ENOENT')) {
+    return { code: 'nested', detail: 'it holds worktrees or result files of other cards' };
+  }
   let base = baseRef ?? await resolveBaseRef(repoRoot);
   let ahead = await branchAheadOfBase({ repoRoot, branch, baseRef: base });
   if (!ahead.ok) return { code: 'unreadable', detail: ahead.detail };
@@ -614,11 +633,15 @@ async function examineWorktree(worktree) {
  * @param {string|null} [params.branch]
  * @param {string|null} [params.baseRef]
  * @param {string|null} [params.owner] installation that provisioned the checkout
+ * @param {boolean} [params.published] remove it only when the fetched branch of the base has its commits and it has no
+ *   ignored files of its own
+ * @param {{ dir?: string, files?: { path: string, sha256: string }[] }|null} [params.keptOutputs] result files already copied
+ * @param {() => boolean} [params.mayRemove] asked directly before the removal, after the checks took their time
  * @returns {Promise<{ok: boolean, removed: boolean, kept: boolean, path: string|null,
  *   branch: string|null, code?: string, detail?: string}>}
  */
 export async function removeWorktree({
-  repoRoot, worktreePath, branch = null, baseRef = null, owner = null,
+  repoRoot, worktreePath, branch = null, baseRef = null, owner = null, published = false, keptOutputs = null, mayRemove = () => true,
 }) {
   let removed = { ok: true, removed: true, kept: false, path: worktreePath || null, branch };
   if (!worktreePath) return removed;
@@ -629,10 +652,14 @@ export async function removeWorktree({
     if (error.code === 'ENOENT') return removed;
     return keep({ code: 'unreadable', detail: 'cannot access the checkout' });
   }
-  let worktree = { repoRoot, worktreePath, branch, baseRef, owner };
+  if (await isInEvidence(repoRoot, worktreePath)) return keep({ code: 'evidence', detail: 'it is in the folder of kept result files' });
+  let base = published ? await fetchedBaseRef({ repoRoot, baseRef }) : baseRef;
+  if (published && !base) return keep({ code: 'unmerged', detail: 'its base has no branch fetched from a remote' });
+  let worktree = { repoRoot, worktreePath, branch, baseRef: base, owner, keptOutputs, ignoredFiles: published };
   let { held, force } = await examineWorktree(worktree);
   if (force && !held) ({ held, force } = await examineWorktree(worktree));
   if (held) return keep(held);
+  if (!mayRemove()) return keep({ code: 'changed', detail: 'the card changed during the checks' });
   let removal = await git(['worktree', 'remove', ...(force ? ['--force'] : []), worktreePath], repoRoot, { timeout: 60_000 });
   if (removal.ok) return removed;
   let detail = (removal.stderr || removal.stdout).trim();
