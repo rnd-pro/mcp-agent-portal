@@ -122,6 +122,20 @@ The commit step stages on the real index and restores the saved index when no
 commit lands. A new submodule added with `git submodule add`, and a staged
 removal made with `git rm`, are reviewed and committed like other changes.
 
+A commit holds the bytes on disk that the audit read. After every staging the
+board compares each committed file with the file on disk, in the parent and in
+submodules. Only two differences are allowed: CRLF stored as LF, and the Git LFS
+pointer of the file. Any other file is refused by name, and the owner of the
+project decides how it is committed. This covers a filter, an encoding or a
+keyword rule. The comparison does not stop the filter command itself: Git can
+still run it in the process of the Portal. A `core.worktree` that names another
+folder is refused.
+
+The finished commit must hold the staged tree. When a hook changed it, the
+branch goes back to the reviewed base, the refused commit stays on
+`<card branch>-refused-<commit>`, and the files on disk are not touched. When a
+hook changed the checked-out branch, nothing is moved and the refusal says so.
+
 The commit writes the submodule commit first, in its own repository, and keeps
 it on a branch with the card's branch name; a branch that already holds other
 history refuses the commit before any commit is made. The parent commit records

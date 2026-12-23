@@ -1,8 +1,9 @@
 import { copyFile, mkdtemp, rm } from 'node:fs/promises';
-import { lstatSync } from 'node:fs';
+import { existsSync, lstatSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { plainGit } from './git-command.js';
+import { git, plainGit } from './git-command.js';
+import { committedBytesRefusal } from './workflow-commit-bytes.js';
 
 // Git change reading and staging shared by the /commit gate and its submodule step. A review stages the manifest on a
 // scratch copy of the checkout's index, so it never changes what the user staged. Only the commit step stages on the
@@ -14,12 +15,23 @@ function changeKind(code) {
   return 'modified';
 }
 
+// core.worktree can make Git read the files of another folder than the one the audit read.
+async function otherWorktree(checkoutPath) {
+  let top = await plainGit(['rev-parse', '--show-toplevel'], checkoutPath, { timeout: 5000 });
+  let actual = top.stdout.replace(/\n$/, '');
+  if (top.ok && existsSync(actual) && realpathSync(actual) === realpathSync(checkoutPath)) return null;
+  return `Git does not read the files of ${checkoutPath} but of ${actual || 'no folder'}; `
+    + 'core.worktree in the Git config of that checkout has to name the checkout itself';
+}
+
 /**
  * The changed paths of a worktree (untracked files listed one by one, a rename lists both paths).
  * @param {string} worktreePath
  * @returns {Promise<{ ok: boolean, entries: { path: string, kind: string }[], detail?: string }>}
  */
 export async function changedPaths(worktreePath) {
+  let other = await otherWorktree(worktreePath);
+  if (other) return { ok: false, entries: [], detail: other };
   let status = await plainGit(['status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignore-submodules=none'], worktreePath, { timeout: 10_000 });
   if (!status.ok) return { ok: false, entries: [], detail: (status.stderr || '').trim() };
   let records = status.stdout.split('\0');
@@ -148,11 +160,11 @@ async function indexedPaths(worktreePath, paths, env) {
 
 /**
  * Stages the manifest and writes its tree. A path absent from both the index and the disk was removed with git rm and
- * is already staged, so it is not added again.
+ * is already staged, so it is not added again. The tree is refused when it does not hold the bytes on disk.
  * @param {string} worktreePath
  * @param {string[]} paths
  * @param {Record<string, string>} [env] index selection, for example GIT_INDEX_FILE of a scratch copy
- * @returns {Promise<{ ok: boolean, tree?: string, reason?: string }>} the tree the paths make, staged on the index
+ * @returns {Promise<{ ok: boolean, tree?: string, revalidate?: boolean, reason?: string }>} the tree the paths make, staged on the index
  */
 export async function stageManifest(worktreePath, paths, env = null) {
   let indexed = await indexedPaths(worktreePath, paths, env);
@@ -164,7 +176,60 @@ export async function stageManifest(worktreePath, paths, env = null) {
   }
   let tree = await plainGit(['write-tree'], worktreePath, { timeout: 10_000, env });
   if (!tree.ok) return { ok: false, reason: `git write-tree failed: ${(tree.stderr || '').trim()}` };
-  return { ok: true, tree: tree.stdout.trim() };
+  let sha = tree.stdout.trim();
+  let refusal = await committedBytesRefusal(worktreePath, { base: 'HEAD', tree: sha, paths });
+  return refusal ? { ok: false, revalidate: true, reason: refusal } : { ok: true, tree: sha };
+}
+
+async function headState(dir) {
+  let branch = await plainGit(['symbolic-ref', '--quiet', 'HEAD'], dir, { timeout: 5000 });
+  let head = await plainGit(['log', '-1', '--format=%H%x00%P%x00%T%x00%B', 'HEAD'], dir, { timeout: 5000 });
+  let [sha, parents, tree, body] = head.stdout.split('\0');
+  return { ok: head.ok, branch: branch.stdout.trim(), sha, parents, tree, body: String(body ?? '').trim() };
+}
+
+// Moves the branch back to the reviewed base. The refused commit stays on a branch of its own; no file on disk is touched.
+async function takeBack(dir, { before, after, branch }) {
+  let kept = `${branch}-refused-${after.sha.slice(0, 12)}`;
+  if (after.branch !== before.branch) return { ok: false, detail: 'it was not taken back, because the checked-out branch changed' };
+  let created = await git(['update-ref', `refs/heads/${kept}`, after.sha], dir, { timeout: 5000 });
+  let moved = created.ok && await git(['update-ref', 'HEAD', before.sha, after.sha], dir, { timeout: 5000 });
+  return moved && moved.ok
+    ? { ok: true, detail: `it was taken back and is kept on branch ${kept}` }
+    : { ok: false, detail: `it was not taken back: ${((created.ok ? moved.stderr : created.stderr) || '').trim()}` };
+}
+
+/**
+ * Commits the staged tree with the hooks of the repository and compares the finished commit with it. The staged tree holds
+ * the audited bytes, so a commit with that tree does too; any other commit is taken back.
+ * @param {string} dir
+ * @param {{ message: string, tree: string, branch: string, exactMessage?: boolean }} input `branch` names the branch that keeps a refused commit
+ * @returns {Promise<{ ok: boolean, committed: boolean, sha?: string, revalidate?: boolean, reason?: string }>} `committed`
+ *   tells whether the checkout is on a new commit
+ */
+export async function commitStaged(dir, { message, tree, branch, exactMessage = false }) {
+  let before = await headState(dir);
+  if (!before.ok) return { ok: false, committed: false, reason: 'cannot read the HEAD of the checkout' };
+  let commit = await git(['commit', '-m', message], dir);
+  let after = await headState(dir);
+  if (!commit.ok && after.sha === before.sha) {
+    return { ok: false, committed: false, reason: `git commit failed: ${(commit.stderr || commit.stdout || '').trim()}` };
+  }
+  if (!after.ok) return { ok: false, committed: true, revalidate: true, reason: 'cannot read the finished commit' };
+  let problem = null;
+  if (after.branch !== before.branch) problem = 'is on another branch';
+  else if (after.parents !== before.sha) problem = 'does not follow the reviewed base';
+  else if (after.tree !== tree) problem = 'does not hold the reviewed content';
+  else if (exactMessage && after.body !== message.trim()) problem = 'does not carry the reviewed message';
+  if (!problem) return { ok: true, committed: true, sha: after.sha };
+  let undone = await takeBack(dir, { before, after, branch });
+  return {
+    ok: false,
+    committed: !undone.ok,
+    revalidate: true,
+    reason: `commit ${after.sha} ${problem}; a commit hook changed the reviewed content or the branch, so the commit is refused: ${undone.detail}. `
+      + 'Ask the owner of the project to decide about the hook',
+  };
 }
 
 /**
