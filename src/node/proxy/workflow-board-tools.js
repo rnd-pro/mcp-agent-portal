@@ -123,7 +123,7 @@ const ACTIONS = {
   },
   transition: {
     method: 'requestWorkflowTransition',
-    description: 'Move a card through the shared gated transition engine. Entering auto columns can trigger orchestration. An orchestrate run moves its child cards only, into classify, scope or orchestrate columns. Its call carries only action, cardId, runId and toColumnId; runId is required and must name the current run of the orchestrating card, and a runId naming another run is refused. Omit boardId. A linked child in backlog is only queued when its prerequisite is done; move it to a column that starts work on entry, such as ready, to run it in order. A forced move, a move into execute, audit, publish, close or await_human, and any other card are refused.',
+    description: 'Move a card through the shared gated transition engine. Entering auto columns can trigger orchestration. An orchestrator turn starts the cards it manages with cardId and toColumnId: MAIN those below its global tasks, a project orchestrator those of its project. The target is a planning or orchestrate column such as ready; a linked card starts there by itself when its prerequisites are done. The column an undecided card rests in restarts it. The stage gates, force, paused and running cards and cards that wait for the owner stay closed to it.',
     required: ['cardId', 'toColumnId'],
     mutates: true,
   },
@@ -140,7 +140,7 @@ const ACTIONS = {
   },
   link_dependency: {
     method: 'linkDependency',
-    description: 'Add upstream dependency edge(s) to a card. A card with an unsatisfied edge is held blocked until released. An orchestrate run links its own child cards only: the dependent and each upstream must be children of the run card, checked on board state. Its call carries only action, cardId, runId and dependsOn; runId is required and resolved as for transition. Omit boardId. Any other card is refused.',
+    description: 'Add upstream dependency edge(s) to a card. A card with an unsatisfied edge is held blocked until released. An orchestrator turn links the cards it manages, with the scope of transition, and its own card to what it waits for. The linked card starts by itself when they are done.',
     required: ['cardId', 'dependsOn'],
     mutates: true,
   },
@@ -511,7 +511,7 @@ export const WORKFLOW_BOARD_TOOLS = [
         view: { type: 'string', enum: ['status', 'queue'], description: 'Projection view for get_board/queue. Use status for compact monitoring, queue for scheduler depth.' },
         includeResolved: { type: 'boolean', description: 'Include resolved recovery records for recovery.' },
         cardId: { type: 'string', description: 'Workflow card/work-item ID.' },
-        runId: { type: 'string', description: 'Current orchestrator run for request_stage, link_dependency and transition by an orchestrate run. Required for request_stage, link_dependency and transition by an orchestrate run; other callers do not need it for these actions. A runId naming another run is refused.' },
+        runId: { type: 'string', description: 'Current orchestrator run. Required for request_stage; transition and link_dependency find the run themselves.' },
         stage: { type: 'string', enum: ['execute', 'audit'], description: 'Requested stage.' },
         plan: { type: 'string', description: 'Complete stage plan, at most 8000 characters.' },
         testingMode: {
@@ -1094,7 +1094,15 @@ function nextForAction(action, args = {}, result = {}) {
       call: cleanUndefined({ action: 'transition', boardId, cardId, toColumnId: 'backlog' }),
     };
   }
+  // The refusal itself names the next step, and an ordered card that waits needs none.
+  if (result.reason === 'card_ordering_refused') return null;
   if (action === 'transition') {
+    if (result.card?.lifecycle === 'blocked') {
+      return {
+        recommendedAction: 'none',
+        reason: 'The card starts by itself when its prerequisites are done. Do not repeat the move.',
+      };
+    }
     if (result.status === 'blocked') {
       return {
         recommendedAction: 'update_item',
@@ -1112,7 +1120,7 @@ function nextForAction(action, args = {}, result = {}) {
       }
       return {
         recommendedAction: 'orchestrate',
-        reason: 'The ready column is configured for orchestrator handoff, but no automatic run was started.',
+        reason: `The ready column is configured for orchestrator handoff, but no automatic run was started. ${result.orchestration?.reason ?? ''}`.trim(),
         call: cleanUndefined({ action: 'orchestrate', boardId, cardId }),
       };
     }
@@ -1181,7 +1189,8 @@ function hintsForAction(action, result = {}) {
   if (action === 'enqueue') {
     hints.push('Use action=queue to watch queue depth; the scheduler admits queued cards under capacity.');
   }
-  if (result?.status === 'blocked' || result?.status === 'pendingApproval' || result?.ok === false) {
+  if (result?.reason !== 'card_ordering_refused'
+    && (result?.status === 'blocked' || result?.status === 'pendingApproval' || result?.ok === false)) {
     hints.push('Read gateResult/failures, then use action=update_item or checks before retrying.');
   }
   return hints;

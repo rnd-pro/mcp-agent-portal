@@ -11,6 +11,7 @@ import crypto from 'node:crypto';
 import { projectTabsFor } from './project-tabs.js';
 import { requestStagePrompt } from './workflow-stage-prompt.js';
 import { boundedAnswer } from './run-answer-turns.js';
+import { CARD_ORDERING_RULE } from './workflow-card-ordering.js';
 import path from 'node:path';
 
 export const PROJECT_ORCHESTRATOR_SCHEMA = 'project-orchestrator/v1';
@@ -262,6 +263,9 @@ export function orchestratorTurnBlock(record, routes = [], stage = {}) {
     '- Either decompose into child cards with `workflow_board` action `decompose` '
       + '(owners, acceptance criteria, file scopes), or answer with a plan covering the steps, files '
       + 'and executor role it needs.',
+    `- ${CARD_ORDERING_RULE} You manage the cards of this project; MAIN orders work across projects.`,
+    '- If this card must follow another card of the project, end with `WAIT_FOR: <card id> | <reason>` and no stage request: '
+      + 'the board links it and starts your next turn when that card is done.',
     '- Keep discovery small: read what the plan needs; native sub-agents run on the routine model under a concurrency limit.',
     '- Set verification scope and timing. Prefer one joint acceptance review after related tasks are implemented. '
       + 'Verify earlier only for a concrete risk. Honor no-testing instructions and preserve required safeguards. '
