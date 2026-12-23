@@ -508,9 +508,9 @@ describe('the board keeps the worktree of a terminal card that holds work', () =
     });
   }
 
-  function plantDependent(cardId) {
+  function plantDependent(cardId, id = 'dependent') {
     service.createOrUpdateCard({
-      id: 'dependent',
+      id,
       title: 'Uses the result',
       body: 'Work item.',
       columnId: 'in-progress',
@@ -520,7 +520,7 @@ describe('the board keeps the worktree of a terminal card that holds work', () =
       acceptanceCriteria: ['Done'],
       actor: 'test',
     });
-    sg.merge('workflowCards/dependent', { dependsOn: [{ cardId }] }, 'test');
+    sg.merge(`workflowCards/${id}`, { dependsOn: [{ cardId }] }, 'test');
   }
 
   for (let columnId of ['done', 'rejected', 'deleted']) {
@@ -550,6 +550,32 @@ describe('the board keeps the worktree of a terminal card that holds work', () =
       assert.equal(fs.existsSync(wt.path), false, 'nothing holds it any more');
     });
   }
+
+  it('keeps the worktree while an open card depends on it through finished cards, also in a circle', async () => {
+    publishMain();
+    let wt = await plantCard('first', { columnId: 'done' });
+    plantDependent('first', 'second');
+    plantDependent('second', 'third');
+    sg.merge('workflowCards/first', { dependsOn: [{ cardId: 'second' }] }, 'test');
+    sg.merge('workflowCards/second', { columnId: 'done' }, 'test');
+    await drive();
+    assert.ok(fs.existsSync(wt.path));
+    sg.merge('workflowCards/third', { columnId: 'done' }, 'test');
+    await driveLater();
+    assert.equal(fs.existsSync(wt.path), false, 'finished cards that depend on each other hold nothing');
+  });
+
+  it('keeps the worktree while an open card depends on the root of the finished card', async () => {
+    publishMain();
+    await plantCard('root', { columnId: 'done' });
+    let wt = await plantCard('child', { columnId: 'done', metadata: { rootCardId: 'root' } });
+    plantDependent('root', 'next');
+    await drive();
+    assert.ok(fs.existsSync(wt.path));
+    sg.merge('workflowCards/next', { columnId: 'done' }, 'test');
+    await driveLater();
+    assert.equal(fs.existsSync(wt.path), false);
+  });
 
   it('keeps the worktree when the card is reopened during the checks', async () => {
     publishMain();

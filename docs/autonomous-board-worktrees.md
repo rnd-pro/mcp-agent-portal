@@ -446,7 +446,8 @@ run again right before the removal. A finished card's worktree that was kept is
 checked again after 10 minutes at the earliest; unfinished cards are not checked.
 
 A still-running terminal card is left alone until its run ends, and a finished card while
-a pause or a question to the owner holds it or its root, or an open card depends on it. The card is read again right
+a pause or a question to the owner holds it or its root, or an open card depends
+on it or its root, also through other finished cards. The card is read again right
 before every removal, also for a worktree that looked like one of a deleted card.
 
 ## Low disk space

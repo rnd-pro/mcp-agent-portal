@@ -1191,18 +1191,32 @@ export function createWorkflowBoardService(opts = {}) {
     return Boolean(board) && classifyWorkflowGraph(board).isTerminal(root.columnId) && !isRunning(root.id);
   }
 
-  // An open card may read the files of a finished card it depends on, also of a deleted one.
-  function hasOpenDependent(cardId) {
-    return Object.values(getCollection(stateGraph, 'workflowCards')).some((card) => {
-      if (!cardDependsOn(card).some(edge => edge.cardId === cardId)) return false;
-      let board = stateGraph.get(`workflowBoards/${card.boardId}`);
-      return !board || !classifyWorkflowGraph(board).isTerminal(card.columnId);
-    });
+  // An open card may read the files of a finished card, also of a deleted one, when it depends on that card or its root,
+  // directly or through other finished cards.
+  function hasOpenDependent(cardId, rootId = cardId) {
+    let sources = new Set([cardId, rootId]);
+    let dependents = Object.values(getCollection(stateGraph, 'workflowCards'))
+      .filter(card => card.id !== cardId && (card.dependsOn ?? card.depends_on)?.length)
+      .map(card => ({
+        card,
+        upstream: cardDependsOn(card).map(edge => edge.cardId),
+      }));
+    // A set visits what is added during the loop, each card once.
+    for (let source of sources) {
+      for (let { card, upstream } of dependents) {
+        if (!upstream.includes(source)) continue;
+        let board = stateGraph.get(`workflowBoards/${card.boardId}`);
+        if (!board || !classifyWorkflowGraph(board).isTerminal(card.columnId)) return true;
+        sources.add(card.id);
+      }
+    }
+    return false;
   }
 
   // Whether an open dependent card, or a pause or a question to the owner on the card or its root, holds a finished card.
   function finishedCardIsHeld(card) {
-    return hasOpenDependent(card.id) || [...new Set([card.id, rootIdOf(card)])].some((id) => {
+    let rootId = rootIdOf(card);
+    return hasOpenDependent(card.id, rootId) || [...new Set([card.id, rootId])].some((id) => {
       let escalation = stateGraph.get(`workflowCards/${id}`)?.metadata?.escalation;
       return heldByPause(id) || Boolean(escalation && normalizeWorkflowEscalationState(escalation).kind === 'needs_human');
     });
