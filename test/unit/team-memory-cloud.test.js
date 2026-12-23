@@ -113,6 +113,23 @@ describe('Team Memory in Google Workspace', () => {
     assert.equal(skillPath(catalog, 'context'), null);
   });
 
+  it('names a path once per document it stands for and keeps the first document in the catalog', async () => {
+    let entry = [
+      ENTRY_MARKDOWN,
+      `[workspace/demo/context.md](${docUrl('project-context-0000001')})`,
+      `[workspace/demo/context.md](${docUrl('project-context-0000002')})`,
+    ].join('\n');
+    let session = createCloudTeamMemory({
+      entryPoint: ENTRY_ID,
+      readDocument: async () => entry,
+    }).open();
+    let paths = await session.paths();
+    assert.equal(paths.filter(item => item === 'workspace/demo/context.md').length, 2);
+    assert.equal(paths.filter(item => item === 'agents/writer.md').length, 1);
+    assert.equal((await session.catalog()).get('workspace/demo/context.md'), 'project-context-0000001');
+    assert.deepEqual([...(await session.catalog()).keys()], [...new Set(paths)]);
+  });
+
   it('assembles an agent prompt with frontmatter and inline skills', async () => {
     let reader = fakeReader();
     let memory = createCloudTeamMemory({

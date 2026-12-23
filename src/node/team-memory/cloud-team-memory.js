@@ -42,15 +42,18 @@ export function documentId(value) {
 }
 
 /**
- * The entry point's catalog: Team Memory source paths (`agents/orchestrator.md`) to Google Docs ids, read from
- * the entry point's Markdown export. A path is either the text of a link to its document, or a line of its own
- * followed by the document URL.
+ * The entries of the entry point: Team Memory source paths (`agents/orchestrator.md`) with their Google Docs ids, read
+ * from its Markdown export. A path is either the text of a link to its document, or a line of its own followed by the
+ * document URL. A path that names several documents has an entry for each.
  * @param {string} markdown
- * @returns {Map<string, string>}
+ * @returns {Array<[string, string]>}
  */
-export function parseCatalog(markdown) {
-  /** @type {Map<string, string>} */
-  let catalog = new Map();
+function catalogEntries(markdown) {
+  /** @type {Array<[string, string]>} */
+  let entries = [];
+  let add = (path, id) => {
+    if (!entries.some(entry => entry[0] === path && entry[1] === id)) entries.push([path, id]);
+  };
   let pendingPath = null;
   for (let rawLine of String(markdown).split(/\r?\n/)) {
     let line = rawLine.replace(/\\(.)/g, '$1').trim();
@@ -58,7 +61,7 @@ export function parseCatalog(markdown) {
     for (let [, text, url] of line.matchAll(LINK_RE)) {
       linked = true;
       let path = text.trim();
-      if (PATH_RE.test(path) && !catalog.has(path)) catalog.set(path, url.match(DOC_URL_RE)[1]);
+      if (PATH_RE.test(path)) add(path, url.match(DOC_URL_RE)[1]);
     }
     if (linked) {
       pendingPath = null;
@@ -66,14 +69,37 @@ export function parseCatalog(markdown) {
     }
     let url = line.match(DOC_URL_RE);
     if (url && pendingPath) {
-      if (!catalog.has(pendingPath)) catalog.set(pendingPath, url[1]);
+      add(pendingPath, url[1]);
       pendingPath = null;
       continue;
     }
     if (PATH_RE.test(line)) pendingPath = line;
     else if (line) pendingPath = null;
   }
+  return entries;
+}
+
+/**
+ * The entry point's catalog, path to document id. The first document of a path counts; `catalogPaths` shows the others.
+ * @param {string} markdown
+ * @returns {Map<string, string>}
+ */
+export function parseCatalog(markdown) {
+  /** @type {Map<string, string>} */
+  let catalog = new Map();
+  for (let [path, id] of catalogEntries(markdown)) {
+    if (!catalog.has(path)) catalog.set(path, id);
+  }
   return catalog;
+}
+
+/**
+ * The paths of the entry point, repeated for each document they name.
+ * @param {string} markdown
+ * @returns {string[]}
+ */
+export function catalogPaths(markdown) {
+  return catalogEntries(markdown).map(([path]) => path);
 }
 
 /**
@@ -329,9 +355,14 @@ export function createCloudTeamMemory(options) {
       return body;
     }
 
+    let entryValue = null;
     let catalogValue = null;
+    function entryPoint() {
+      entryValue ??= text(entryId, 'text/markdown', 'entry-point');
+      return entryValue;
+    }
     function catalog() {
-      catalogValue ??= text(entryId, 'text/markdown', 'entry-point').then(parseCatalog);
+      catalogValue ??= entryPoint().then(parseCatalog);
       return catalogValue;
     }
 
@@ -392,6 +423,7 @@ export function createCloudTeamMemory(options) {
 
     return {
       catalog,
+      paths: async () => catalogPaths(await entryPoint()),
       documentByPath,
       skillDocument,
 

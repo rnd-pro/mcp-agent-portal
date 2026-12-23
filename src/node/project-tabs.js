@@ -121,8 +121,12 @@ export function createProjectTabs({
       }));
   }
 
+  function isRegistered(id) {
+    return typeof id === 'string' && Object.hasOwn(stateGraph.get('projects') ?? {}, id);
+  }
+
   function project(id) {
-    let value = id ? stateGraph.get(`projects/${id}`) : null;
+    let value = isRegistered(id) ? stateGraph.get(`projects/${id}`) : null;
     return value && typeof value === 'object' ? value : null;
   }
 
@@ -395,7 +399,7 @@ export function createProjectTabs({
 
   // The command and its original acknowledgement share one durable graph transaction.
   function markSeen(id, requestId, identity = 'local', lookup = false) {
-    if (typeof id !== 'string' || !Object.hasOwn(stateGraph.get('projects') ?? {}, id)) return false;
+    if (!isRegistered(id)) return false;
     if (requestId === undefined && !lookup) {
       write(id, {}, { seenAt: now() }, SOURCE);
       return true;

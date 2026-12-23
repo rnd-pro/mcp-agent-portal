@@ -38,6 +38,7 @@ import { checksum, sessionControl } from './chat-events/session-projection.js';
 import { prepareChatCommand } from './chat-events/session-command.js';
 import { assertNotManagedPath } from './workspace-lifecycle/exclusion.js';
 import { readScanSettings } from './workspace-lifecycle/settings.js';
+import { workspaceKey } from './team-memory/project-workspace.js';
 
 // ── Paths ────────────────────────────────────────────────
 const STATE_DIR = portalStateDir();
@@ -1986,19 +1987,41 @@ export class StateGraph extends EventEmitter {
 
   // Remove a project from the graph.
   removeProject(id, source = 'system') {
+    if (!this.hasProject(id)) return false;
     this.del(`projects/${id}`, source);
+    return true;
   }
 
-  // Update project fields (merge).
+  /**
+   * Whether an id names a registered project, not a path below one or an inherited property.
+   * @param {unknown} id
+   * @returns {boolean}
+   */
+  hasProject(id) {
+    return typeof id === 'string' && Object.hasOwn(this._state.projects ?? {}, id);
+  }
+
+  /**
+   * Update project fields (merge).
+   * @param {string} id
+   * @param {Record<string, any>} updates
+   * @param {string} [source]
+   * @returns {boolean} whether the project exists
+   */
   updateProject(id, updates, source = 'system') {
-    if (Object.keys(updates).length === 0) return;
-    updates.updatedAt = Date.now();
-    this.merge(`projects/${id}`, updates, source);
+    if (!this.hasProject(id)) return false;
+    if (Object.keys(updates).length === 0) return true;
+    this.merge(`projects/${id}`, {
+      ...updates,
+      ...('teamMemoryKey' in updates ? { teamMemoryKey: workspaceKey(updates.teamMemoryKey) } : {}),
+      updatedAt: Date.now(),
+    }, source);
+    return true;
   }
 
   // Toggle project open/close tab.
   setProjectOpen(id, open, source = 'system') {
-    this.merge(`projects/${id}`, { open }, source);
+    return this.updateProject(id, { open }, source);
   }
 
   // ── Settings Helpers ───────────────────────────────────
