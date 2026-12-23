@@ -9,6 +9,7 @@ import '../../tracker-queue/google-sheets-source.js';
 import { createTrackerQueue } from '../../tracker-queue/tracker-queue.js';
 import { registerAmendment, unregisterAmendment } from '../../tracker-queue/amendments.js';
 import { registerRedelivery, unregisterRedelivery } from '../../tracker-queue/redeliveries.js';
+import { readDisplacedWrites } from '../../tracker-queue/displaced-writes.js';
 import { readOwnerPause, writeOwnerPause } from '../../tracker-queue/owner-pause.js';
 import { getWorkflowBoardService } from '../../workflow-board-service.js';
 import { portalSettingsDir, portalStateDir } from '../../ops/portal-paths.js';
@@ -53,8 +54,10 @@ export function queueAuthState() {
 }
 
 /**
- * What the workflow board shows about the queue: the auth state, what it watches and the last poll.
- * @returns {ReturnType<typeof queueAuthState> & { watching: typeof watching, lastPoll: typeof lastPoll, lastClaim: typeof lastClaim, ownerPause: typeof ownerPause }}
+ * What the workflow board shows about the queue: the auth state, what it watches, the last poll and the last writes
+ * that hit another row (their earlier texts are in the app log only).
+ * @returns {ReturnType<typeof queueAuthState> & { watching: typeof watching, lastPoll: typeof lastPoll, lastClaim: typeof lastClaim, ownerPause: typeof ownerPause,
+ *   displacedWrites: import('../../tracker-queue/displaced-writes.js').DisplacedWrite[] }}
  */
 export function queueStatus() {
   return {
@@ -65,6 +68,7 @@ export function queueStatus() {
     intakePaused,
     ownerPause,
     refused,
+    displacedWrites: readDisplacedWrites(path.join(portalStateDir(), 'tracker-queue')),
   };
 }
 

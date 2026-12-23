@@ -117,6 +117,39 @@ export function createTaskEvents(context) {
   }
 
   /**
+   * Delivers the terminal status a person gave a task whose row is on the history tab. The row is not written.
+   * @param {JournalEntry} entry
+   * @param {TrackerTask} task
+   * @param {'cancellation'|'completion'} kind
+   * @param {{events: Array<{taskId: string, kind: string, revision: number}>}} result
+   * @returns {Promise<JournalEntry>}
+   */
+  async function applyOwnerStatus(entry, task, kind, result) {
+    let revision = entry.revision ?? 1;
+    let statusCount = (entry.statusEvents ?? 0) + 1;
+    let event = {
+      kind,
+      key: `${entry.taskId}:${kind}:${revision}:${task.status.toLowerCase()}:${statusCount}`,
+      revision,
+      status: task.status,
+    };
+    let applied = entry.sessionId ? await dispatcher.applyEvent?.(entry.sessionId, task, event) : null;
+    result.events.push({
+      taskId: entry.taskId,
+      kind,
+      revision,
+    });
+    return {
+      ...markHandled(entry, event.key),
+      statusEvents: statusCount,
+      lastStatus: task.status,
+      paused: false,
+      reason: applied?.note ?? `${kind} acknowledged by ${owner}`,
+      updatedAt: now(),
+    };
+  }
+
+  /**
    * The owner's word on a finished result whose card is still open: a done status accepts it, a cancel status drops
    * it. The status is the owner's own, so the row needs no write; a start status reopens the task (continuation.js).
    * @param {JournalEntry|undefined} entry
@@ -151,6 +184,8 @@ export function createTaskEvents(context) {
 
   return {
     inputFields,
+    statusEvents,
+    applyOwnerStatus,
     applyAcceptance,
     applyTaskEvents,
     revisionVerified,

@@ -7,7 +7,8 @@ import path from 'node:path';
 import { createWorkspaceService } from '../../src/node/google-workspace/workspace-service.js';
 import { createServiceRegistry } from '../../src/node/plugins/plugin-services.js';
 import { columnLetter, createGoogleSheetsTaskSource, rangeStart } from '../../src/node/tracker-queue/google-sheets-source.js';
-import { createRestSheetsTransport } from '../../src/node/tracker-queue/google-sheets-transports.js';
+import { createRestSheetsTransport, isRefused } from '../../src/node/tracker-queue/google-sheets-transports.js';
+import { readDisplacedWrites } from '../../src/node/tracker-queue/displaced-writes.js';
 import { sheetCellValue } from '../../src/node/tracker-queue/google-sheets-values.js';
 import { createTaskSource } from '../../src/node/tracker-queue/task-sources.js';
 import { createTrackerQueue } from '../../src/node/tracker-queue/tracker-queue.js';
@@ -660,6 +661,880 @@ for (let access of [
     assert.equal(google.records()[0].Session, '');
   });
 
+  const NUMBERED_HEADER = [
+    'Task #',
+    ...HEADER,
+  ];
+
+  function historyRow(values) {
+    return taskRow({
+      'Agent ID': 'worker-1',
+      'Status': 'Done',
+      'Task': 'Finished earlier',
+      ...values,
+    }, NUMBERED_HEADER);
+  }
+
+  function newRow(values) {
+    return historyRow({
+      'Status': 'New',
+      'Task': 'Asked now',
+      ...values,
+    });
+  }
+
+  it('takes no row whose task id or number is on the history tab, in one read per idle poll', async () => {
+    let { google, source } = setup([
+      NUMBERED_HEADER,
+      newRow({
+        'Task ID': 'T-1',
+      }),
+      newRow({
+        'Task ID': 'T-7',
+        'Task #': '#12',
+      }),
+      newRow({
+        'Task ID': 'T-8',
+        'Task #': '13',
+      }),
+    ], {}, {
+      history: [
+        NUMBERED_HEADER,
+        historyRow({
+          'Task ID': 'T-1',
+          'Task #': '11',
+        }),
+        historyRow({
+          'Task ID': 'T-2',
+          'Task #': '12',
+        }),
+      ],
+    });
+    let alerts = [];
+    let runs = dispatcher();
+    let queue = queueFor(source, {
+      dispatcher: runs,
+      onAlert: alert => alerts.push(alert),
+    });
+
+    let result = await queue.poll();
+
+    assert.deepEqual(runs.starts.map(task => task.taskId), [
+      'T-8',
+    ]);
+    assert.deepEqual(result.skipped, [
+      {
+        taskId: 'T-1',
+        rowKey: '2',
+        reason: 'duplicate',
+        duplicateOf: 'history:2',
+      },
+      {
+        taskId: 'T-7',
+        rowKey: '3',
+        reason: 'duplicate',
+        duplicateOf: 'history:3',
+      },
+    ]);
+    assert.deepEqual(alerts.map(alert => [alert.reason, alert.taskId]), [
+      ['history_conflict', 'T-1'],
+      ['history_conflict', 'T-7'],
+    ]);
+    assert.match(alerts[1].message, /as T-2/);
+    assert.equal(google.records()[0].Claim, '');
+
+    google.state.requests.length = 0;
+    google.state.mcpCalls.length = 0;
+    await queue.poll();
+
+    if (access === 'rest') assert.deepEqual(google.state.requests.map(request => request.split('/').at(-1)), ['values:batchGet']);
+    else assert.deepEqual(google.state.mcpCalls, ['get_values', 'get_values']);
+  });
+
+  it('reopens a finished task on its card once its row is back from the history tab', async () => {
+    let { google, source } = setup([
+      HEADER,
+      taskRow({
+        'Task ID': 'T-1',
+        'Agent ID': 'worker-1',
+        'Status': 'New',
+        'Task': 'Reopened later',
+      }),
+    ], {}, {
+      history: [
+        HEADER,
+      ],
+    });
+    let runs = dispatcher();
+    let queue = queueFor(source, {
+      dispatcher: runs,
+      eligibleStatuses: ['New'],
+      claimedPatch: {
+        Status: 'In progress',
+      },
+      donePatch: {
+        Status: 'Done',
+      },
+    });
+    await queue.poll();
+    runs.report = 'done';
+    await queue.poll();
+    google.state.history.push(...google.state.grid.splice(1, 1));
+
+    assert.deepEqual((await queue.poll()).claimed, []);
+
+    google.state.grid.push(...google.state.history.splice(1, 1));
+    assert.deepEqual((await queue.poll()).claimed, []);
+    google.state.grid[1][HEADER.indexOf('Status')] = 'New';
+    runs.report = 'running';
+    let reopened = await queue.poll();
+
+    assert.deepEqual(reopened.claimed, [
+      {
+        taskId: 'T-1',
+        rowKey: '2',
+        sessionId: 'session-T-1',
+      },
+    ]);
+    assert.equal(runs.starts[1].cardId, 'session-T-1');
+    assert.equal(runs.starts[1].revision, 2);
+  });
+
+  function setupHistory(history, options = {}) {
+    let context = setup([
+      NUMBERED_HEADER,
+      newRow({
+        'Task ID': 'T-1',
+      }),
+    ], options, {
+      history,
+    });
+    let alerts = [];
+    let queue = queueFor(context.source, {
+      dispatcher: dispatcher(),
+      eligibleStatuses: ['New'],
+      claimedPatch: {
+        Status: 'In progress',
+      },
+      onAlert: alert => alerts.push(alert),
+    });
+    return {
+      ...context,
+      alerts,
+      queue,
+    };
+  }
+
+  it('starts nothing once a history tab it has used is gone, until the setting says otherwise', async () => {
+    let { google, queue, alerts, workspace } = setupHistory([
+      NUMBERED_HEADER,
+      historyRow({
+        'Task ID': 'T-1',
+      }),
+    ]);
+    assert.equal((await queue.poll()).skipped[0].duplicateOf, 'history:2');
+    google.state.history = null;
+
+    for (let poll of [1, 2]) assert.equal((await queue.poll()).skipped[0].reason, 'history_missing', `poll ${poll}`);
+    assert.deepEqual(alerts.map(alert => alert.reason), ['history_conflict', 'history_missing']);
+
+    // The name is kept with the queue state, so a new process knows it too.
+    let services = createServiceRegistry();
+    services.provide('googleWorkspace', workspace);
+    let restarted = historySheet => queueFor(createTaskSource({
+      type: 'google-sheets',
+      spreadsheetId: SPREADSHEET_ID,
+      sheet: SHEET,
+      access,
+      ...(historySheet === undefined ? {} : { historySheet }),
+    }, {
+      services,
+    }), {
+      dispatcher: dispatcher(),
+    });
+    assert.equal((await restarted().poll()).skipped[0].reason, 'history_missing');
+    assert.equal((await restarted('').poll()).claimed.length, 1);
+  });
+
+  it('starts nothing while a configured history tab is missing', async () => {
+    let { queue, alerts } = setupHistory(undefined, {
+      historySheet: 'Archive',
+    });
+    assert.equal((await queue.poll()).skipped[0].reason, 'history_missing');
+    assert.match(alerts[0].message, /"Archive"/);
+  });
+
+  it('ignores an unrelated tab named History unless it is configured', async () => {
+    let notes = [
+      ['Date', 'Note'],
+      ['1 May', 'T-1'],
+    ];
+    assert.equal((await setupHistory(notes).queue.poll()).claimed.length, 1);
+    fs.rmSync(path.join(tmpDir, 'state-inst-a'), {
+      recursive: true,
+    });
+    let configured = setupHistory(notes, {
+      historySheet: 'History',
+    });
+    assert.equal((await configured.queue.poll()).skipped[0].reason, 'history_unreadable');
+  });
+
+  it('raises the alert again when the history tab fails after it was readable in between', async () => {
+    let { google, queue, alerts } = setupHistory([
+      NUMBERED_HEADER,
+      historyRow({
+        'Task ID': 'T-1',
+      }),
+    ]);
+    for (let fails of [true, true, false, true]) {
+      google.state.historyFails = fails;
+      await queue.poll();
+    }
+    assert.equal(alerts.filter(alert => alert.reason === 'history_unreadable').length, 2);
+  });
+
+  it('works without a history tab and sees one that is added later', async () => {
+    let { google, source } = setup([
+      NUMBERED_HEADER,
+      newRow({
+        'Task ID': 'T-1',
+      }),
+    ]);
+    let runs = dispatcher();
+    let queue = queueFor(source, {
+      dispatcher: runs,
+    });
+
+    assert.equal((await queue.poll()).claimed.length, 1);
+    google.state.history = [
+      NUMBERED_HEADER,
+      historyRow({
+        'Task ID': 'T-2',
+      }),
+    ];
+    google.state.grid.push(newRow({
+      'Task ID': 'T-2',
+    }));
+
+    assert.equal((await queue.poll()).skipped[0].duplicateOf, 'history:2');
+    assert.equal(runs.starts.length, 1);
+  });
+
+  it('starts nothing while the history tab cannot be read and still writes results', async () => {
+    let { google, source } = setup([
+      NUMBERED_HEADER,
+      newRow({
+        'Task ID': 'T-1',
+      }),
+    ], {}, {
+      history: [
+        NUMBERED_HEADER,
+      ],
+    });
+    let alerts = [];
+    let runs = dispatcher();
+    let queue = queueFor(source, {
+      dispatcher: runs,
+      donePatch: {
+        Status: 'Done',
+      },
+      onAlert: alert => alerts.push(alert),
+    });
+    await queue.poll();
+    google.state.grid.push(newRow({
+      'Task ID': 'T-2',
+    }));
+    google.state.historyFails = true;
+    runs.report = 'done';
+
+    let result = await queue.poll();
+
+    assert.equal(google.records()[0].Status, 'Done');
+    assert.equal(result.skipped.find(item => item.taskId === 'T-2').reason, 'history_unreadable');
+    assert.equal(runs.starts.length, 1);
+    assert.ok(alerts.some(alert => alert.reason === 'history_unreadable'));
+
+    // Readable, but without the column that names the tasks.
+    google.state.historyFails = false;
+    google.state.history = [
+      ['Finished tasks'],
+      ['T-2'],
+    ];
+    assert.equal((await queue.poll()).skipped[0].reason, 'history_unreadable');
+
+    google.state.history = [
+      NUMBERED_HEADER,
+    ];
+    assert.equal((await queue.poll()).claimed[0].taskId, 'T-2');
+  });
+
+  it('accepts a result whose row went to the history tab before the poll saw its status', async () => {
+    let { google, source } = setup([
+      HEADER,
+      taskRow({
+        'Task ID': 'T-1',
+        'Agent ID': 'worker-1',
+        'Status': 'New',
+        'Task': 'Accepted and moved',
+      }),
+    ], {}, {
+      history: [
+        HEADER,
+      ],
+    });
+    let events = [];
+    let runs = {
+      ...dispatcher(),
+      locate: () => ({
+        card: {
+          sessionId: 'session-T-1',
+          closed: events.length > 0,
+        },
+        problem: null,
+      }),
+      async applyEvent(sessionId, task, event) {
+        events.push([sessionId, event.kind]);
+        return {};
+      },
+    };
+    let queue = queueFor(source, {
+      dispatcher: runs,
+      donePatch: {
+        Status: 'Ready for Review',
+      },
+    });
+    await queue.poll();
+    runs.report = 'done';
+    await queue.poll();
+    let [row] = google.state.grid.splice(1, 1);
+    row[HEADER.indexOf('Status')] = 'Done';
+    google.state.history.push(row);
+
+    await queue.poll();
+    await queue.poll();
+
+    assert.deepEqual(events, [
+      ['session-T-1', 'completion'],
+    ]);
+  });
+
+  function setupMoving(rows = []) {
+    let context = setup([
+      HEADER,
+      taskRow({
+        'Task ID': 'T-1',
+        'Agent ID': 'worker-1',
+        'Task': 'Finishing',
+      }),
+      ...rows,
+    ]);
+    let alerts = [];
+    let runs = dispatcher();
+    let queue = queueFor(context.source, {
+      dispatcher: runs,
+      donePatch: {
+        Status: 'Done',
+      },
+      onAlert: alert => alerts.push(alert),
+    });
+    return {
+      ...context,
+      alerts,
+      runs,
+      queue,
+    };
+  }
+
+  const FOREIGN_CLAIM = 'worker-2@inst-b #0123456789abcdef until 2099-01-01T00:00:00.000Z';
+
+  // The full messages of displaced writes in the app log.
+  function logOf(t) {
+    let { mock } = t.mock.method(console, 'error', () => {});
+    return () => mock.calls.map(call => String(call.arguments[0])).filter(line => line.includes('write_displaced'));
+  }
+
+  // The rows Portal wrote to, by row number.
+  let writtenRows = google => google.state.writes.map(write => write.cells[0].row);
+
+  it('reports the row a result hit after rows moved, never writes to it again and writes its own row next', async (t) => {
+    let logged = logOf(t);
+    let { google, runs, queue, alerts } = setupMoving([
+      taskRow({
+        'Task ID': 'T-2',
+        'Agent ID': 'worker-2',
+        'Status': 'In progress',
+        'Task': 'Someone else works here',
+        'Claim': FOREIGN_CLAIM,
+        'Notification': 'Two\nlines',
+      }),
+    ]);
+    await queue.poll();
+    runs.report = 'done';
+    google.state.writes.length = 0;
+    google.state.beforeNextWrite = () => {
+      google.state.grid.push(...google.state.grid.splice(1, 1));
+    };
+
+    let result = await queue.poll();
+
+    assert.deepEqual(result.finished, []);
+    assert.deepEqual(writtenRows(google), [2]);
+    assert.match(google.records()[1].Claim, /^worker-1@inst-a /);
+    let [alert, ...more] = alerts.filter(item => item.reason === 'write_displaced');
+    assert.deepEqual(more, []);
+    assert.equal(alert.taskId, 'T-1');
+    assert.match(alert.message, /\(Task ID T-2, row 2\)/);
+    assert.match(alert.message, /Restore by hand: Claim, Status, Finished, Notification\. .*app log/);
+    assert.ok(!alert.message.includes('Two') && !alert.message.includes(FOREIGN_CLAIM), 'no cell text leaves the app log');
+    let [line, ...others] = logged();
+    assert.deepEqual(others, []);
+    assert.ok(line.includes(`Claim: "${FOREIGN_CLAIM}"; Status: "In progress"; Finished: empty; Notification: "Two\\nlines"`), line);
+    let [entry] = readDisplacedWrites(path.join(tmpDir, 'state-inst-a'));
+    assert.deepEqual({ ...entry, at: 0 }, {
+      at: 0,
+      taskId: 'T-1',
+      rowKey: '2',
+      columns: [
+        'Claim',
+        'Status',
+        'Finished',
+        'Notification',
+      ],
+    });
+
+    assert.equal((await queue.poll()).finished.length, 1);
+    assert.deepEqual(writtenRows(google), [2, 3]);
+    assert.equal(google.records()[1].Status, 'Done');
+    assert.equal(google.records()[1].Claim, '');
+  });
+
+  it('writes into no further row when rows move again after a displaced write', async () => {
+    let { google, runs, queue } = setupMoving(['T-2', 'T-3'].map(id => taskRow({
+      'Task ID': id,
+      'Agent ID': 'worker-2',
+      'Task': 'Someone else works here',
+    })));
+    await queue.poll();
+    runs.report = 'done';
+    google.state.writes.length = 0;
+    let rotate = () => google.state.grid.push(...google.state.grid.splice(1, 1));
+    google.state.beforeNextWrite = () => {
+      rotate();
+      google.state.beforeNextWrite = rotate;
+    };
+
+    await queue.poll();
+
+    assert.equal(google.state.writes.length, 1);
+    assert.equal(google.records().find(row => row['Task ID'] === 'T-3').Notification, '');
+  });
+
+  it('names the task number of the hit row, and says so when its earlier texts were never read', async (t) => {
+    let logged = logOf(t);
+    let { google, source } = setup([
+      NUMBERED_HEADER,
+      newRow({
+        'Task ID': 'T-1',
+      }),
+    ]);
+    google.state.beforeNextWrite = () => {
+      google.state.grid.splice(1, 0, historyRow({
+        'Task #': '#7',
+        'Task ID': 'T-7',
+        'Agent ID': 'worker-2',
+      }));
+    };
+    let alerts = [];
+    let runs = dispatcher();
+    let queue = queueFor(source, {
+      dispatcher: runs,
+      onAlert: alert => alerts.push(alert),
+    });
+
+    let result = await queue.poll();
+
+    assert.deepEqual(runs.starts, []);
+    assert.equal(result.skipped[0].reason, 'claim_lost');
+    assert.match(logged()[0], /\(Task ID T-7, Task # 7, row 2\)\. The earlier texts of Claim are not known/);
+    assert.match(alerts[0].message, /\(Task ID T-7, Task # 7, row 2\)\. Restore by hand: Claim\. The earlier texts are not known/);
+    assert.equal((await queue.poll()).claimed[0].rowKey, '3');
+  });
+
+  // The write and the check are answered, or the check meets Google's rate limit.
+  function refuseChecks(google, count, edit) {
+    google.state.beforeNextWrite = () => {
+      edit?.();
+      google.state.refuseReads = count;
+    };
+  }
+
+  let moveDown = google => google.state.grid.push(...google.state.grid.splice(1, 1));
+
+  it('counts a result as done only once a later read confirms it, without a second write', async () => {
+    let { google, runs, queue, alerts } = setupMoving();
+    await queue.poll();
+    runs.report = 'done';
+    google.state.writes.length = 0;
+    refuseChecks(google, 1);
+
+    let result = await queue.poll();
+
+    assert.deepEqual(result.finished, []);
+    assert.deepEqual(result.skipped.map(item => item.reason), ['write_unconfirmed']);
+    assert.deepEqual(alerts.map(alert => alert.reason), ['write_unconfirmed']);
+
+    assert.equal((await queue.poll()).finished.length, 1);
+    assert.equal(google.state.writes.length, 1);
+  });
+
+  it('reports a displaced result at the next poll when the first or the second check read was refused', async (t) => {
+    let logged = logOf(t);
+    for (let refuseSecond of [false, true]) {
+      let { google, runs, queue, alerts } = setupMoving([
+        taskRow({
+          'Task ID': 'T-2',
+          'Task': 'Beside it',
+          'Status': 'Draft',
+        }),
+      ]);
+      await queue.poll();
+      runs.report = 'done';
+      google.state.writes.length = 0;
+      refuseChecks(google, refuseSecond ? 0 : 1, () => moveDown(google));
+      if (refuseSecond) {
+        google.state.afterNextWrite = () => {
+          google.state.refuseSecondRead = true;
+        };
+      }
+
+      assert.deepEqual((await queue.poll()).finished, []);
+      assert.ok(alerts.some(alert => alert.reason === 'write_unconfirmed'));
+
+      assert.equal((await queue.poll()).finished.length, 1);
+      let [alert] = alerts.filter(item => item.reason === 'write_displaced');
+      assert.match(alert.message, /\(Task ID T-2, row 2\)/);
+      assert.match(logged().at(-1), /\(Task ID T-2, row 2\).*Status: "Draft"/);
+      assert.deepEqual(writtenRows(google), [2, 3]);
+      fs.rmSync(path.join(tmpDir, 'state-inst-a'), {
+        recursive: true,
+      });
+    }
+  });
+
+  it('reports a displaced result whose own answer was lost', async (t) => {
+    let logged = logOf(t);
+    for (let failure of ['after', { status: 503, stored: true }]) {
+      let { google, runs, queue, alerts } = setupMoving([
+        taskRow({
+          'Task ID': 'T-2',
+          'Task': 'Beside it',
+          'Status': 'Draft',
+        }),
+      ]);
+      await queue.poll();
+      runs.report = 'done';
+      google.state.writes.length = 0;
+      google.state.failNextWrite = failure;
+      google.state.beforeNextWrite = () => moveDown(google);
+
+      assert.deepEqual((await queue.poll()).finished, []);
+      assert.equal((await queue.poll()).finished.length, 1);
+
+      assert.deepEqual(alerts.map(alert => alert.reason), ['write_unconfirmed', 'write_displaced', 'task_done']);
+      assert.match(logged().at(-1), /\(Task ID T-2, row 2\).*Status: "Draft"/);
+      assert.deepEqual(writtenRows(google), [2, 3]);
+      fs.rmSync(path.join(tmpDir, 'state-inst-a'), {
+        recursive: true,
+      });
+    }
+  });
+
+  it('writes a result again that Google never stored, without a report of a hit row', async () => {
+    for (let failure of ['before', { status: 503 }]) {
+      let { google, runs, queue, alerts } = setupMoving();
+      await queue.poll();
+      runs.report = 'done';
+      google.state.writes.length = 0;
+      google.state.failNextWrite = failure;
+
+      assert.deepEqual((await queue.poll()).finished, []);
+      assert.equal((await queue.poll()).finished.length, 1);
+
+      assert.deepEqual(alerts.map(alert => alert.reason), ['write_unconfirmed', 'task_done']);
+      assert.deepEqual(writtenRows(google), [2]);
+      fs.rmSync(path.join(tmpDir, 'state-inst-a'), {
+        recursive: true,
+      });
+    }
+  });
+
+  it('does not take a refused write for an unconfirmed one', async () => {
+    let { google, runs, queue, alerts } = setupMoving();
+    await queue.poll();
+    runs.report = 'done';
+    google.state.failNextWrite = {
+      status: 400,
+    };
+
+    await assert.rejects(queue.poll(), /The write failed/);
+    assert.deepEqual(alerts, []);
+    assert.equal((await queue.poll()).finished.length, 1);
+  });
+
+  it('settles an unconfirmed result from the history tab by reading only', async () => {
+    for (let stored of [true, false]) {
+      let { google, source } = setup([
+        HEADER,
+        taskRow({
+          'Task ID': 'T-1',
+          'Agent ID': 'worker-1',
+          'Task': 'Finishing',
+        }),
+      ], {}, {
+        history: [
+          HEADER,
+        ],
+      });
+      let alerts = [];
+      let delivered = [];
+      let runs = {
+        ...dispatcher(),
+        delivered: delivery => delivered.push(delivery),
+      };
+      let queue = queueFor(source, {
+        dispatcher: runs,
+        donePatch: {
+          Status: 'Ready for Review',
+        },
+        onAlert: alert => alerts.push(alert),
+      });
+      await queue.poll();
+      runs.report = {
+        state: 'done',
+        output: 'The result',
+      };
+      google.state.failNextWrite = stored ? 'after' : 'before';
+      await queue.poll();
+      let [row] = google.state.grid.splice(1, 1);
+      if (stored) row[HEADER.indexOf('Status')] = 'Done';
+      google.state.history.push(row);
+      let before = structuredClone(google.state.history);
+      google.state.writes.length = 0;
+
+      let result = await queue.poll();
+
+      assert.deepEqual(result.finished.map(item => [item.taskId, item.state]), [['T-1', 'done']]);
+      assert.deepEqual(delivered.map(item => item.output), stored ? ['The result'] : []);
+      assert.deepEqual(alerts.map(alert => alert.reason), [
+        'write_unconfirmed',
+        ...(stored ? [] : ['write_dropped']),
+        'task_done',
+      ]);
+      await queue.poll();
+      assert.equal(alerts.length, stored ? 2 : 3);
+      assert.deepEqual(google.state.writes, []);
+      assert.deepEqual(google.state.history, before);
+      fs.rmSync(path.join(tmpDir, 'state-inst-a'), {
+        recursive: true,
+      });
+    }
+  });
+
+  // The result write gets no answer; then a person edits the row and moves it to the history tab.
+  async function archiveUnconfirmed({ stored, edit, header = HEADER, fields = FIELDS }) {
+    let { google, source } = setup([
+      header,
+      taskRow({
+        'Task ID': 'T-1',
+        'Agent ID': 'worker-1',
+        'Task': 'Finishing',
+      }, header),
+    ], {}, {
+      history: [
+        header,
+      ],
+    });
+    let alerts = [];
+    let delivered = [];
+    let events = [];
+    let runs = {
+      ...dispatcher(),
+      delivered: delivery => delivered.push(delivery.state),
+      async applyEvent(sessionId, task, event) {
+        events.push([sessionId, event.kind]);
+        return {};
+      },
+    };
+    let queue = queueFor(source, {
+      dispatcher: runs,
+      fields,
+      donePatch: {
+        Status: 'Done',
+      },
+      onAlert: alert => alerts.push(alert.reason),
+    });
+    await queue.poll();
+    runs.report = 'done';
+    google.state.failNextWrite = stored ? 'after' : 'before';
+    await queue.poll();
+    let [row] = google.state.grid.splice(1, 1);
+    for (let [name, value] of Object.entries(edit)) row[header.indexOf(name)] = value;
+    google.state.history.push(row);
+    google.state.writes.length = 0;
+    let result = await queue.poll();
+    await queue.poll();
+    assert.deepEqual(google.state.writes, []);
+    return {
+      alerts,
+      delivered,
+      events,
+      finished: result.finished,
+    };
+  }
+
+  it('counts an archived result as delivered only by its own text when columns are shared', async () => {
+    let shared = {
+      header: HEADER.filter(name => name !== 'Claim' && name !== 'Session'),
+      fields: {
+        ...FIELDS,
+        claim: 'Notification',
+        session: 'Output',
+      },
+    };
+    let lost = await archiveUnconfirmed({
+      ...shared,
+      stored: false,
+      edit: {
+        Notification: '',
+        Status: 'Done',
+      },
+    });
+    assert.deepEqual(lost.delivered, []);
+    assert.deepEqual(lost.alerts, ['write_unconfirmed', 'write_dropped', 'task_done']);
+    fs.rmSync(path.join(tmpDir, 'state-inst-a'), {
+      recursive: true,
+    });
+
+    let kept = await archiveUnconfirmed({
+      ...shared,
+      stored: true,
+      edit: {},
+    });
+    assert.deepEqual(kept.delivered, ['done']);
+    assert.deepEqual(kept.alerts, ['write_unconfirmed', 'task_done']);
+  });
+
+  it('cancels a task with an unconfirmed result whose row was rejected and archived', async () => {
+    for (let stored of [true, false]) {
+      let outcome = await archiveUnconfirmed({
+        stored,
+        edit: {
+          Status: 'Rejected',
+        },
+      });
+      assert.deepEqual(outcome.events, [['session-T-1', 'cancellation']]);
+      assert.deepEqual(outcome.finished, []);
+      assert.deepEqual(outcome.alerts, ['write_unconfirmed']);
+      fs.rmSync(path.join(tmpDir, 'state-inst-a'), {
+        recursive: true,
+      });
+    }
+  });
+
+  it('repeats an unconfirmed progress write only when it is not on its row, also after a restart', async () => {
+    for (let moved of [false, true]) {
+      let { google, source } = setup([
+        RUN_HEADER,
+        ...['T-1', 'T-2'].map((id, index) => taskRow({
+          'Task ID': id,
+          'Agent ID': `worker-${index + 1}`,
+          'Task': 'Measure',
+        }, RUN_HEADER)),
+      ]);
+      let runs = dispatcher();
+      let start = () => queueFor(source, {
+        dispatcher: runs,
+        fields: RUN_FIELDS,
+      });
+      await start().poll();
+      google.state.writes.length = 0;
+      runs.report = {
+        state: 'running',
+        progress: 40,
+        stage: 'Execute: API',
+      };
+      refuseChecks(google, 1, moved ? () => moveDown(google) : undefined);
+      await start().poll();
+
+      await start().poll();
+      await start().poll();
+
+      assert.deepEqual(writtenRows(google), moved ? [2, 3] : [2]);
+      let row = google.records().find(item => item['Task ID'] === 'T-1');
+      assert.deepEqual([row.Stage, row.Progress], ['Execute: API', '40%']);
+      fs.rmSync(path.join(tmpDir, 'state-inst-a'), {
+        recursive: true,
+      });
+    }
+  });
+
+  it('starts a task whose claim or start write was not confirmed once the row shows it', async () => {
+    for (let write of [1, 2]) {
+      let { google, source } = setup([
+        HEADER,
+        taskRow({
+          'Task ID': 'T-1',
+          'Agent ID': 'worker-1',
+          'Status': 'New',
+          'Task': 'Begin',
+        }),
+      ]);
+      let runs = dispatcher();
+      let queue = queueFor(source, {
+        dispatcher: runs,
+        eligibleStatuses: ['New'],
+        claimedPatch: {
+          Status: 'In progress',
+        },
+      });
+      if (write === 1) refuseChecks(google, 1);
+      else google.state.beforeNextWrite = () => refuseChecks(google, 1);
+
+      await queue.poll();
+      if (write === 2) assert.deepEqual(runs.starts, []);
+      await queue.poll();
+
+      assert.equal(runs.starts.length, 1);
+      assert.equal(google.records()[0].Status, 'In progress');
+      assert.equal(google.records()[0].Session, 'session-T-1');
+      assert.equal(google.state.writes.length, 3);
+      fs.rmSync(path.join(tmpDir, 'state-inst-a'), {
+        recursive: true,
+      });
+    }
+  });
+
+  it('counts a write as done when its row moved only afterwards', async () => {
+    let { google, runs, queue, alerts } = setupMoving([
+      taskRow({
+        'Task ID': 'T-2',
+        'Task': 'Beside it',
+      }),
+    ]);
+    await queue.poll();
+    runs.report = 'done';
+    google.state.afterNextWrite = () => {
+      google.state.grid.push(...google.state.grid.splice(1, 1));
+    };
+
+    assert.equal((await queue.poll()).finished.length, 1);
+    assert.equal(google.records()[1].Status, 'Done');
+    assert.equal(google.records()[0].Status, '');
+    assert.deepEqual(alerts.map(alert => alert.reason), [
+      'task_done',
+    ]);
+  });
+
   it('claims nothing while a field it writes has no column', async () => {
     let header = HEADER.filter(name => name !== 'Session');
     let { google, source } = setup([
@@ -728,6 +1603,24 @@ describe('google sheets new rows', () => {
       rowKey: '3',
       created: true,
     });
+  });
+});
+
+describe('google sheets write failures', () => {
+  it('counts only a clear refusal as not written', () => {
+    let failure = (code, message, status) => Object.assign(new Error(message), { code, status });
+    for (let error of [
+      failure('google_auth_required', ''),
+      failure('mcp_error', '', 404),
+      failure('tool_error', 'update_spreadsheet: INVALID_ARGUMENT'),
+    ]) assert.equal(isRefused(error), true);
+    for (let error of [
+      new TypeError('fetch failed'),
+      failure('mcp_error', 'closed the event stream without an answer'),
+      failure('mcp_error', '', 502),
+      failure('tool_error', 'update_spreadsheet: DEADLINE_EXCEEDED'),
+      failure(undefined, '', 408),
+    ]) assert.equal(isRefused(error), false);
   });
 });
 

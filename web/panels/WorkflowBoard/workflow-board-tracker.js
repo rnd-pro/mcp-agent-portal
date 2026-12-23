@@ -12,7 +12,8 @@ const REFRESH_MS = 30_000;
  *   watching?: { sourceId: string, owner: string } | null,
  *   lastPoll?: { at: number, error: string | null } | null,
  *   lastClaim?: { at: number, taskIds: string[] } | null,
- *   ownerPause?: { since: number } | null
+ *   ownerPause?: { since: number } | null,
+ *   displacedWrites?: Array<{ at: number, taskId: string, rowKey: string, columns: string[] }>
  * } | null} TrackerQueueStatus
  */
 
@@ -23,7 +24,7 @@ const REFRESH_MS = 30_000;
  */
 export function trackerBadge(queue) {
   if (!queue?.running && !queue?.authRequired) return null;
-  let { watching, lastPoll, lastClaim, authRequired, ownerPause } = queue;
+  let { watching, lastPoll, lastClaim, authRequired, ownerPause, displacedWrites = [] } = queue;
   let time = (at) => new Date(at).toLocaleTimeString();
   let details = [
     watching ? tPortal('workflow.tracker.source', {
@@ -41,6 +42,12 @@ export function trackerBadge(queue) {
       time: time(ownerPause.since),
     }) : '',
     authRequired?.message || lastPoll?.error || '',
+    ...displacedWrites.map(write => tPortal('workflow.tracker.displacedWrite', {
+      task: write.taskId,
+      row: write.rowKey,
+      columns: write.columns.join(', '),
+      time: new Date(write.at).toLocaleString(),
+    })),
   ].filter(Boolean);
   let state = authRequired
     ? {

@@ -340,6 +340,7 @@ export class MCPProxyManager {
       this.#stopTrackerRows ??= startTrackerRows({
         service: this.workflowBoardService,
         stateGraph: getStateGraph(),
+        onAlert: alert => this.pluginLoader?.dispatchAlert(alert),
       });
       if (this.#reconcileTickRetry) { clearTimeout(this.#reconcileTickRetry); this.#reconcileTickRetry = null; }
     } catch (err) {
