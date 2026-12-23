@@ -350,6 +350,12 @@ export function createMainIntake({
     if (reply.ok === false) throw new Error(reply.reason ?? reply.error ?? 'reply refused');
   }
 
+  // A run that could not be cancelled leaves the card open; the event is then delivered again at the next poll.
+  async function retire(cardId, options) {
+    let retired = await service.retireWorkItem({ cardId, ...options }, context);
+    if (retired.ok === false) throw new Error(`Card ${cardId} was not closed: ${retired.reason ?? retired.error ?? 'refused'}`);
+  }
+
   // What MAIN does for each logical event; each returns the acknowledgement written to the row.
   let handlers = {
     async requirement_change(card, task, event, affectsWork = true) {
@@ -448,17 +454,16 @@ export function createMainIntake({
       };
     },
     async cancellation(card) {
-      await service.retireWorkItem({ cardId: card.id, reason: 'Cancelled in the tracker.' }, context);
+      await retire(card.id, { reason: 'Cancelled in the tracker.' });
       return {
         note: `Cancelled by ${owner ?? 'MAIN'}; the card is retired.`,
       };
     },
     async completion(card) {
-      await service.retireWorkItem({
-        cardId: card.id,
+      await retire(card.id, {
         reason: 'Marked done in the tracker.',
         resolution: 'completed',
-      }, context);
+      });
       return {
         note: `Completed in the tracker; closed by ${owner ?? 'MAIN'}.`,
       };

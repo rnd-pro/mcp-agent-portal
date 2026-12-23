@@ -21,8 +21,10 @@ export function createNewClaims(context) {
     writeRow, withWrittenStatus, claimedShown, claimStartPatch, release,
   } = context;
 
-  function claimIsLive(task) {
-    return Boolean(task.claim && task.claim.expiresAt > now());
+  // The claim a finished or released task left on its row is this queue's own and holds nobody.
+  function claimIsLive(task, entry) {
+    let left = task.claim?.owner === owner && task.claim.token === entry?.token;
+    return Boolean(task.claim && !left && task.claim.expiresAt > now());
   }
 
   // A finished task needs its owner's request on top of an eligible status.
@@ -79,7 +81,7 @@ export function createNewClaims(context) {
         skip(result, task, 'no_title');
         continue;
       }
-      if (claimIsLive(task) && !adopted) {
+      if (claimIsLive(task, entry) && !adopted) {
         skip(result, task, 'claimed');
         continue;
       }
@@ -99,7 +101,7 @@ export function createNewClaims(context) {
         let { observedAt, tasks: freshTasks } = await readTasks();
         fresh = findTask(freshTasks, task.taskId, task.rowKey);
         if (!fresh || !mayStart(fresh, entry)) continue;
-        if (claimIsLive(fresh)) {
+        if (claimIsLive(fresh, entry)) {
           skip(result, fresh, 'claimed');
           continue;
         }

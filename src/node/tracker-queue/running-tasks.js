@@ -74,7 +74,10 @@ export function createRunningTasks(context) {
         return;
       }
       let archived = archive?.tasks.filter(item => item.taskId === active.taskId) ?? [];
-      if (!task && archived.length === 1 && await archivedTasks.close(active, archived[0], result)) return;
+      if (!task && archived.length === 1) {
+        if (await archivedTasks.close(active, archived[0], result)) return;
+        active = await archivedTasks.keepOpen(active, archived[0], result);
+      }
       if (archived.length > (task ? 0 : 1)) history.reportRunning(active.taskId);
       if (active.delivery) {
         let unique = tasks.filter(item => item.taskId === active.taskId).length === 1;
@@ -157,6 +160,17 @@ export function createRunningTasks(context) {
       let answered = await reportAnswer(entry, task, report.answer ?? null);
       await finish(answered, task, report.state === 'done' ? 'done' : 'failed', reason, result, report);
     }
+    // A task whose event was refused keeps its claim until the event is applied.
+    async function reconcileOne(active, task) {
+      try {
+        await reconcile(active, task);
+      } catch (error) {
+        if (error.code !== 'event_failed') throw error;
+        if (!task) return;
+        skip(result, task, error.code);
+        if (task.claim?.token === active.token) await renewClaim(active, task);
+      }
+    }
     for (let active of journal.active()) {
       let task = claimedRow(tasks, active) ?? findTask(tasks, active.taskId, active.rowKey);
       if (journal.openWrite(active.taskId)) {
@@ -164,7 +178,7 @@ export function createRunningTasks(context) {
         continue;
       }
       try {
-        await reconcile(active, task);
+        await reconcileOne(active, task);
       } catch (error) {
         if (!RETRY_CODES.has(error.code) || !task) throw error;
         skip(result, task, error.code);

@@ -252,7 +252,7 @@ export function createTrackerQueue(options) {
   });
   let { inputFields, statusEvents, applyOwnerStatus, applyAcceptance, applyTaskEvents, revisionVerified } = createTaskEvents({
     dispatcher, fields, writtenFields, options, coalesceMs, owner, journal,
-    assignedHere, asksToRun, acknowledge, release, now,
+    assignedHere, asksToRun, acknowledge, release, alert, now,
   });
 
   let archivedTasks = createArchivedTasks({
@@ -323,7 +323,12 @@ export function createTrackerQueue(options) {
         let listed = [...tasks, ...(archive?.tasks ?? [])];
         for (let task of listed) {
           let unique = listed.filter(item => item.taskId === task.taskId).length === 1;
-          if (unique) await applyAcceptance(journal.get(task.taskId), task, result);
+          if (!unique) continue;
+          try {
+            await applyAcceptance(journal.get(task.taskId), task, result);
+          } catch (error) {
+            if (error.code !== 'event_failed') throw error;
+          }
         }
         let capacity = await reconcileActive(listing, result);
         await claimNew(listing, result, capacity);

@@ -25,11 +25,12 @@ import {
  * @param {(status: string) => boolean} context.asksToRun whether a status starts or continues a task
  * @param {(entry: JournalEntry, task: TrackerTask, note: string) => Promise<JournalEntry>} context.acknowledge
  * @param {(entry: JournalEntry, task: TrackerTask, state: 'released'|'cancelled'|'done', message: string) => Promise<JournalEntry>} context.release
+ * @param {ReturnType<typeof import('./tracker-alert.js').createTrackerAlert>} context.alert
  * @param {() => number} context.now
  */
 export function createTaskEvents(context) {
   let { dispatcher, fields, writtenFields, options, coalesceMs, owner, journal } = context;
-  let { assignedHere, asksToRun, acknowledge, release, now } = context;
+  let { assignedHere, asksToRun, acknowledge, release, alert, now } = context;
   let inputFields = options.inputFields ?? taskInputFields({
     fields,
     contextFields: options.contextFields,
@@ -42,6 +43,19 @@ export function createTaskEvents(context) {
     done: (options.statusEvents?.done ?? DEFAULT_STATUS_EVENTS.done).map(status => status.toLowerCase()),
   };
   let priorityField = options.cardFields?.priority ?? null;
+
+  // A refused event holds only its own task: the next poll delivers it again under the same key.
+  async function deliver(sessionId, task, event) {
+    try {
+      let applied = await dispatcher.applyEvent(sessionId, task, event);
+      alert.forget('event_failed', task.taskId);
+      return applied;
+    } catch (error) {
+      if (error.code === 'generation_fenced') throw error;
+      alert('event_failed', `Task ${task.taskId}: its ${event.kind.replace('_', ' ')} could not be applied: ${error.message}. The next poll tries again.`, task.taskId);
+      throw Object.assign(new Error(error.message, { cause: error }), { code: 'event_failed' });
+    }
+  }
 
   /**
    * Deliver the logical events of a running task (input revisions, status events, reassignment) to the
@@ -75,7 +89,7 @@ export function createTaskEvents(context) {
     let next = detected.entry;
     for (let event of detected.events) {
       if (next.handled?.includes(event.key)) continue;
-      let applied = await dispatcher.applyEvent(entry.sessionId ?? '', task, event);
+      let applied = await deliver(entry.sessionId ?? '', task, event);
       next = markHandled(next, event.key);
       result.events.push({
         taskId: entry.taskId,
@@ -110,10 +124,10 @@ export function createTaskEvents(context) {
   }
 
   /**
-   * Delivers the terminal status a person gave a task whose row is on the history tab. The row is not written.
+   * Delivers the status a person gave a task whose row is on the history tab. The row is not written.
    * @param {JournalEntry} entry
    * @param {TrackerTask} task
-   * @param {'cancellation'|'completion'} kind
+   * @param {'cancellation'|'completion'|'pause'} kind
    * @param {{events: Array<{taskId: string, kind: string, revision: number}>}} result
    * @returns {Promise<JournalEntry>}
    */
@@ -126,7 +140,7 @@ export function createTaskEvents(context) {
       revision,
       status: task.status,
     };
-    let applied = entry.sessionId ? await dispatcher.applyEvent?.(entry.sessionId, task, event) : null;
+    let applied = entry.sessionId && dispatcher.applyEvent ? await deliver(entry.sessionId, task, event) : null;
     result.events.push({
       taskId: entry.taskId,
       kind,
@@ -136,8 +150,8 @@ export function createTaskEvents(context) {
       ...markHandled(entry, event.key),
       statusEvents: statusCount,
       lastStatus: task.status,
-      paused: false,
-      reason: applied?.note ?? `${kind} acknowledged by ${owner}`,
+      paused: kind === 'pause',
+      ...(kind === 'pause' ? {} : { reason: applied?.note ?? `${kind} acknowledged by ${owner}` }),
       updatedAt: now(),
     };
   }
@@ -163,7 +177,7 @@ export function createTaskEvents(context) {
       revision,
       status: task.status,
     };
-    await dispatcher.applyEvent(entry.sessionId, task, event);
+    await deliver(entry.sessionId, task, event);
     journal.put({
       ...markHandled(entry, event.key),
       ...(kind === 'cancellation' ? { state: 'cancelled' } : {}),
