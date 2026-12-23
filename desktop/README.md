@@ -60,8 +60,8 @@ The app checks the handover runtime, `HARNESS_PORTAL_DIR`, `portalDir`, then the
   identities and selection but leaves connection and CLI settings in that file.
 - `isolateCliHomes` / `HARNESS_ISOLATE_CLI_HOMES=0`: use your own CLI homes instead.
 
-The backend log is in `~/Library/Logs/com.rnd-pro.agent-portal/portal.log`. When the app replaces a backend that ended or
-stopped answering, it adds a line with the time (UTC) and the reason.
+The backend log is in `~/Library/Logs/com.rnd-pro.agent-portal/portal.log`. The app adds lines with the time
+(UTC) and the reason when a backend ended or stopped answering, when a new start failed and when it gives up.
 
 ## Check a development build without launching it
 

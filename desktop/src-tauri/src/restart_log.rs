@@ -1,8 +1,9 @@
-//! One line in the backend log for each backend the supervisor replaces. A replaced backend cannot report it itself.
+//! Lines in the backend log for a backend that stopped and what the supervisor did. The backend cannot report it itself.
 
+use std::cell::Cell;
 use std::fs::OpenOptions;
 use std::io::Write;
-use std::path::Path;
+use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// The time in UTC, as `2026-01-31T23:59:58Z`.
@@ -31,29 +32,60 @@ fn utc(seconds: u64) -> String {
     )
 }
 
-/// Appends the reason; a log that cannot be written never stops the restart.
-pub fn record(log_file: &Path, reason: Option<&str>) {
-    let seconds = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |time| time.as_secs());
-    let line = format!(
-        "[desktop] {} backend replaced: {}\n",
-        utc(seconds),
-        reason.unwrap_or("unknown reason")
-    );
-    let written = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(log_file)
-        .and_then(|mut file| file.write_all(line.as_bytes()));
-    if let Err(error) = written {
-        eprintln!("agent portal: cannot log the restart: {error}");
+/// The line for a status of the supervisor, or none. `restarts` rises with each backend that stopped and is started
+/// again; the same number with a new error means that this start failed.
+fn message(state: &str, restarts: usize, logged: usize, error: Option<&str>) -> Option<String> {
+    let event = match state {
+        "restarting" if restarts > logged => "backend stopped, starting a new one",
+        "restarting" => "backend start failed",
+        "failed" => "backend failed, no further start",
+        _ => return None,
+    };
+    Some(format!("{event}: {}", error.unwrap_or("unknown reason")))
+}
+
+/// Writes the lines of one supervisor.
+pub struct RestartLog {
+    file: PathBuf,
+    logged: Cell<usize>,
+}
+
+impl RestartLog {
+    pub fn new(file: PathBuf) -> Self {
+        Self {
+            file,
+            logged: Cell::new(0),
+        }
+    }
+
+    /// Appends the line, if the status needs one. A log that cannot be written never stops the supervisor.
+    pub fn record(&self, state: &str, restarts: usize, error: Option<&str>) {
+        let logged = self.logged.replace(restarts);
+        let Some(message) = message(state, restarts, logged, error) else {
+            return;
+        };
+        let seconds = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |time| time.as_secs());
+        let line = format!("[desktop] {} {message}\n", utc(seconds));
+        let written = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.file)
+            .and_then(|mut file| file.write_all(line.as_bytes()));
+        if let Err(error) = written {
+            // Not eprintln!: it panics when stderr is closed.
+            let _ = writeln!(
+                std::io::stderr(),
+                "agent portal: cannot write the backend log: {error}"
+            );
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{record, utc};
+    use super::{utc, RestartLog};
 
     #[test]
     fn formats_utc_across_leap_days_and_year_ends() {
@@ -64,18 +96,37 @@ mod tests {
     }
 
     #[test]
-    fn appends_one_line_with_the_reason() {
+    fn names_a_stop_a_failed_start_and_the_end_apart() {
         let file = std::env::temp_dir().join(format!("restart-log-{}.log", std::process::id()));
         std::fs::write(&file, "earlier\n").unwrap();
-        record(&file, Some("agent-portal stopped answering /api/health"));
+        let log = RestartLog::new(file.clone());
+        log.record("running", 0, None);
+        log.record("restarting", 1, Some("no answer"));
+        log.record("restarting", 1, Some("cannot start"));
+        log.record("restarting", 2, Some("exit status: 1"));
+        log.record("running", 2, None);
+        log.record("failed", 2, Some("keeps stopping"));
+        log.record("stopped", 2, None);
         let text = std::fs::read_to_string(&file).unwrap();
         std::fs::remove_file(&file).unwrap();
-        let lines: Vec<_> = text.lines().collect();
-        assert_eq!(lines.len(), 2);
-        assert_eq!(lines[0], "earlier");
-        assert!(lines[1].starts_with("[desktop] 20"));
-        assert!(
-            lines[1].ends_with("Z backend replaced: agent-portal stopped answering /api/health")
+        let mut lines = text.lines();
+        assert_eq!(lines.next(), Some("earlier"));
+        let messages: Vec<_> = lines
+            .map(|line| line.split_once("Z ").expect("a time in UTC").1)
+            .collect();
+        assert_eq!(
+            messages,
+            [
+                "backend stopped, starting a new one: no answer",
+                "backend start failed: cannot start",
+                "backend stopped, starting a new one: exit status: 1",
+                "backend failed, no further start: keeps stopping",
+            ]
         );
+    }
+
+    #[test]
+    fn an_unwritable_log_is_no_panic() {
+        RestartLog::new(std::env::temp_dir()).record("failed", 0, None);
     }
 }
