@@ -21,6 +21,7 @@ import crypto from 'node:crypto';
  * @property {Record<string, string>} held the guarded and written columns of the row before the write
  * @property {Array<{ rowKey: string, key: string|null, texts: Record<string, string> }>} before every row, with the
  *   written and the identity columns
+ * @property {boolean} [unanswered] Google did not answer the write, so it may never have been stored
  */
 
 /**
@@ -148,25 +149,60 @@ export function judgeWrite(check, rows) {
 }
 
 /**
- * What a person needs to put the cells back. The Portal writes nothing more into such a row.
+ * @typedef {object} DisplacedReport
+ * @property {string} message what a person needs to put the cells back, with their earlier texts; for the app log
+ * @property {string} summary the rows and columns without cell texts
+ * @property {Array<{ rowKey: string, columns: string[] }>} rows
+ */
+
+/**
+ * The Portal writes nothing more into a row that got a write meant for another one.
  * @param {ReturnType<typeof judgeWrite>} verdict
  * @param {WriteCheck} check
- * @returns {string|null} null when the write is on its row, or went away with it
+ * @returns {DisplacedReport|null} null when the write is on its row, went away with it or was never stored
  */
-export function displacedMessage({ landed, own, hits }, check) {
+export function displacedReport({ landed, own, hits }, check) {
   if (landed || (!hits.length && !own)) return null;
+  // Without an answer nothing shows that the write was stored, and it could miss only a row that moved.
+  if (!hits.length && check.unanswered && own.rowKey === check.rowKey) return null;
   if (!hits.length) {
-    return `A write to row ${check.rowKey} is not on its row, and the row it may have hit was not recognised. Check ${Object.keys(check.patch).join(', ')} around that row in the version history of the sheet.`;
+    let columns = Object.keys(check.patch);
+    let message = `A write to row ${check.rowKey} is not on its row, and the row it may have hit was not recognised. Check ${columns.join(', ')} around that row in the version history of the sheet.`;
+    return {
+      message,
+      summary: message,
+      rows: [
+        {
+          rowKey: check.rowKey,
+          columns,
+        },
+      ],
+    };
   }
-  return hits.map(({ rowKey, id, number, columns, previous }) => {
-    let name = [
+  let named = hits.map(({ rowKey, id, number, columns, previous }) => ({
+    rowKey,
+    columns,
+    previous,
+    name: [
       id ? `Task ID ${id}` : 'no Task ID',
       ...(number ? [`Task # ${number.replace(/^#/, '')}`] : []),
       `row ${rowKey}`,
-    ].join(', ');
-    let cells = previous
-      ? `Restore by hand: ${columns.map(column => `${column}: ${previous[column] ? JSON.stringify(previous[column]) : 'empty'}`).join('; ')}.`
-      : `The earlier texts of ${columns.join(', ')} are not known; see the version history of the sheet.`;
-    return `Rows moved during a write of the Portal, and it hit another row (${name}). ${cells}`;
-  }).join('\n');
+    ].join(', '),
+  }));
+  return {
+    message: named.map(({ name, columns, previous }) => {
+      let cells = previous
+        ? `Restore by hand: ${columns.map(column => `${column}: ${previous[column] ? JSON.stringify(previous[column]) : 'empty'}`).join('; ')}.`
+        : `The earlier texts of ${columns.join(', ')} are not known; see the version history of the sheet.`;
+      return `Rows moved during a write of the Portal, and it hit another row (${name}). ${cells}`;
+    }).join('\n'),
+    summary: named.map(({ name, columns, previous }) => {
+      let texts = previous ? 'The earlier texts are in the app log of this Portal' : 'The earlier texts are not known; see the version history of the sheet';
+      return `Rows moved during a write of the Portal, and it hit another row (${name}). Restore by hand: ${columns.join(', ')}. ${texts}.`;
+    }).join('\n'),
+    rows: named.map(({ rowKey, columns }) => ({
+      rowKey,
+      columns,
+    })),
+  };
 }

@@ -59,25 +59,29 @@ export class RowChangedError extends Error {
   }
 }
 
-/** The row moved while it was written, so the write hit another row. The message says what that row held before. */
+/** The row moved while it was written, so the write hit another row. The report says what that row held before. */
 export class RowDisplacedError extends Error {
   /**
-   * @param {string} message
+   * @param {import('./row-check.js').DisplacedReport} report
    * @param {import('./row-check.js').WriteCheck} check
    */
-  constructor(message, check) {
-    super(message);
+  constructor(report, check) {
+    super(report.summary);
+    this.report = report;
     this.code = 'row_changed';
     this.displaced = true;
     this.check = check;
   }
 }
 
-/** The write was answered, but not the check of the row it reached. */
+/** Google did not answer the write or the check of the row it reached. */
 export class WriteUnconfirmedError extends Error {
-  /** @param {import('./row-check.js').WriteCheck} check judges the write by a later read of the tab */
-  constructor(check) {
-    super(`The write to tracker row ${check.rowKey} is not confirmed.`);
+  /**
+   * @param {import('./row-check.js').WriteCheck} check judges the write by a later read of the tab
+   * @param {Error} [cause]
+   */
+  constructor(check, cause) {
+    super(`The write to tracker row ${check.rowKey} is not confirmed.`, { cause });
     this.code = 'write_unconfirmed';
     this.check = check;
   }

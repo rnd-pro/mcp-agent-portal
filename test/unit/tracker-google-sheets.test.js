@@ -7,7 +7,8 @@ import path from 'node:path';
 import { createWorkspaceService } from '../../src/node/google-workspace/workspace-service.js';
 import { createServiceRegistry } from '../../src/node/plugins/plugin-services.js';
 import { columnLetter, createGoogleSheetsTaskSource, rangeStart } from '../../src/node/tracker-queue/google-sheets-source.js';
-import { createRestSheetsTransport } from '../../src/node/tracker-queue/google-sheets-transports.js';
+import { createRestSheetsTransport, isRefused } from '../../src/node/tracker-queue/google-sheets-transports.js';
+import { readDisplacedWrites } from '../../src/node/tracker-queue/displaced-writes.js';
 import { sheetCellValue } from '../../src/node/tracker-queue/google-sheets-values.js';
 import { createTaskSource } from '../../src/node/tracker-queue/task-sources.js';
 import { createTrackerQueue } from '../../src/node/tracker-queue/tracker-queue.js';
@@ -1046,10 +1047,17 @@ for (let access of [
 
   const FOREIGN_CLAIM = 'worker-2@inst-b #0123456789abcdef until 2099-01-01T00:00:00.000Z';
 
+  // The full messages of displaced writes in the app log.
+  function logOf(t) {
+    let { mock } = t.mock.method(console, 'error', () => {});
+    return () => mock.calls.map(call => String(call.arguments[0])).filter(line => line.includes('write_displaced'));
+  }
+
   // The rows Portal wrote to, by row number.
   let writtenRows = google => google.state.writes.map(write => write.cells[0].row);
 
-  it('reports the row a result hit after rows moved, never writes to it again and writes its own row next', async () => {
+  it('reports the row a result hit after rows moved, never writes to it again and writes its own row next', async (t) => {
+    let logged = logOf(t);
     let { google, runs, queue, alerts } = setupMoving([
       taskRow({
         'Task ID': 'T-2',
@@ -1076,7 +1084,23 @@ for (let access of [
     assert.deepEqual(more, []);
     assert.equal(alert.taskId, 'T-1');
     assert.match(alert.message, /\(Task ID T-2, row 2\)/);
-    assert.ok(alert.message.includes(`Claim: "${FOREIGN_CLAIM}"; Status: "In progress"; Finished: empty; Notification: "Two\\nlines"`), alert.message);
+    assert.match(alert.message, /Restore by hand: Claim, Status, Finished, Notification\. .*app log/);
+    assert.ok(!alert.message.includes('Two') && !alert.message.includes(FOREIGN_CLAIM), 'no cell text leaves the app log');
+    let [line, ...others] = logged();
+    assert.deepEqual(others, []);
+    assert.ok(line.includes(`Claim: "${FOREIGN_CLAIM}"; Status: "In progress"; Finished: empty; Notification: "Two\\nlines"`), line);
+    let [entry] = readDisplacedWrites(path.join(tmpDir, 'state-inst-a'));
+    assert.deepEqual({ ...entry, at: 0 }, {
+      at: 0,
+      taskId: 'T-1',
+      rowKey: '2',
+      columns: [
+        'Claim',
+        'Status',
+        'Finished',
+        'Notification',
+      ],
+    });
 
     assert.equal((await queue.poll()).finished.length, 1);
     assert.deepEqual(writtenRows(google), [2, 3]);
@@ -1105,7 +1129,8 @@ for (let access of [
     assert.equal(google.records().find(row => row['Task ID'] === 'T-3').Notification, '');
   });
 
-  it('names the task number of the hit row, and says so when its earlier texts were never read', async () => {
+  it('names the task number of the hit row, and says so when its earlier texts were never read', async (t) => {
+    let logged = logOf(t);
     let { google, source } = setup([
       NUMBERED_HEADER,
       newRow({
@@ -1130,7 +1155,8 @@ for (let access of [
 
     assert.deepEqual(runs.starts, []);
     assert.equal(result.skipped[0].reason, 'claim_lost');
-    assert.match(alerts[0].message, /\(Task ID T-7, Task # 7, row 2\)\. The earlier texts of Claim are not known/);
+    assert.match(logged()[0], /\(Task ID T-7, Task # 7, row 2\)\. The earlier texts of Claim are not known/);
+    assert.match(alerts[0].message, /\(Task ID T-7, Task # 7, row 2\)\. Restore by hand: Claim\. The earlier texts are not known/);
     assert.equal((await queue.poll()).claimed[0].rowKey, '3');
   });
 
@@ -1161,7 +1187,8 @@ for (let access of [
     assert.equal(google.state.writes.length, 1);
   });
 
-  it('reports a displaced result at the next poll when the first or the second check read was refused', async () => {
+  it('reports a displaced result at the next poll when the first or the second check read was refused', async (t) => {
+    let logged = logOf(t);
     for (let refuseSecond of [false, true]) {
       let { google, runs, queue, alerts } = setupMoving([
         taskRow({
@@ -1185,8 +1212,128 @@ for (let access of [
 
       assert.equal((await queue.poll()).finished.length, 1);
       let [alert] = alerts.filter(item => item.reason === 'write_displaced');
-      assert.match(alert.message, /\(Task ID T-2, row 2\).*Status: "Draft"/);
+      assert.match(alert.message, /\(Task ID T-2, row 2\)/);
+      assert.match(logged().at(-1), /\(Task ID T-2, row 2\).*Status: "Draft"/);
       assert.deepEqual(writtenRows(google), [2, 3]);
+      fs.rmSync(path.join(tmpDir, 'state-inst-a'), {
+        recursive: true,
+      });
+    }
+  });
+
+  it('reports a displaced result whose own answer was lost', async (t) => {
+    let logged = logOf(t);
+    for (let failure of ['after', { status: 503, stored: true }]) {
+      let { google, runs, queue, alerts } = setupMoving([
+        taskRow({
+          'Task ID': 'T-2',
+          'Task': 'Beside it',
+          'Status': 'Draft',
+        }),
+      ]);
+      await queue.poll();
+      runs.report = 'done';
+      google.state.writes.length = 0;
+      google.state.failNextWrite = failure;
+      google.state.beforeNextWrite = () => moveDown(google);
+
+      assert.deepEqual((await queue.poll()).finished, []);
+      assert.equal((await queue.poll()).finished.length, 1);
+
+      assert.deepEqual(alerts.map(alert => alert.reason), ['write_unconfirmed', 'write_displaced', 'task_done']);
+      assert.match(logged().at(-1), /\(Task ID T-2, row 2\).*Status: "Draft"/);
+      assert.deepEqual(writtenRows(google), [2, 3]);
+      fs.rmSync(path.join(tmpDir, 'state-inst-a'), {
+        recursive: true,
+      });
+    }
+  });
+
+  it('writes a result again that Google never stored, without a report of a hit row', async () => {
+    for (let failure of ['before', { status: 503 }]) {
+      let { google, runs, queue, alerts } = setupMoving();
+      await queue.poll();
+      runs.report = 'done';
+      google.state.writes.length = 0;
+      google.state.failNextWrite = failure;
+
+      assert.deepEqual((await queue.poll()).finished, []);
+      assert.equal((await queue.poll()).finished.length, 1);
+
+      assert.deepEqual(alerts.map(alert => alert.reason), ['write_unconfirmed', 'task_done']);
+      assert.deepEqual(writtenRows(google), [2]);
+      fs.rmSync(path.join(tmpDir, 'state-inst-a'), {
+        recursive: true,
+      });
+    }
+  });
+
+  it('does not take a refused write for an unconfirmed one', async () => {
+    let { google, runs, queue, alerts } = setupMoving();
+    await queue.poll();
+    runs.report = 'done';
+    google.state.failNextWrite = {
+      status: 400,
+    };
+
+    await assert.rejects(queue.poll(), /The write failed/);
+    assert.deepEqual(alerts, []);
+    assert.equal((await queue.poll()).finished.length, 1);
+  });
+
+  it('settles an unconfirmed result from the history tab by reading only', async () => {
+    for (let stored of [true, false]) {
+      let { google, source } = setup([
+        HEADER,
+        taskRow({
+          'Task ID': 'T-1',
+          'Agent ID': 'worker-1',
+          'Task': 'Finishing',
+        }),
+      ], {}, {
+        history: [
+          HEADER,
+        ],
+      });
+      let alerts = [];
+      let delivered = [];
+      let runs = {
+        ...dispatcher(),
+        delivered: delivery => delivered.push(delivery),
+      };
+      let queue = queueFor(source, {
+        dispatcher: runs,
+        donePatch: {
+          Status: 'Ready for Review',
+        },
+        onAlert: alert => alerts.push(alert),
+      });
+      await queue.poll();
+      runs.report = {
+        state: 'done',
+        output: 'The result',
+      };
+      google.state.failNextWrite = stored ? 'after' : 'before';
+      await queue.poll();
+      let [row] = google.state.grid.splice(1, 1);
+      if (stored) row[HEADER.indexOf('Status')] = 'Done';
+      google.state.history.push(row);
+      let before = structuredClone(google.state.history);
+      google.state.writes.length = 0;
+
+      let result = await queue.poll();
+
+      assert.deepEqual(result.finished.map(item => [item.taskId, item.state]), [['T-1', 'done']]);
+      assert.deepEqual(delivered.map(item => item.output), stored ? ['The result'] : []);
+      assert.deepEqual(alerts.map(alert => alert.reason), [
+        'write_unconfirmed',
+        ...(stored ? [] : ['write_dropped']),
+        'task_done',
+      ]);
+      await queue.poll();
+      assert.equal(alerts.length, stored ? 2 : 3);
+      assert.deepEqual(google.state.writes, []);
+      assert.deepEqual(google.state.history, before);
       fs.rmSync(path.join(tmpDir, 'state-inst-a'), {
         recursive: true,
       });
@@ -1355,6 +1502,24 @@ describe('google sheets new rows', () => {
       rowKey: '3',
       created: true,
     });
+  });
+});
+
+describe('google sheets write failures', () => {
+  it('counts only a clear refusal as not written', () => {
+    let failure = (code, message, status) => Object.assign(new Error(message), { code, status });
+    for (let error of [
+      failure('google_auth_required', ''),
+      failure('mcp_error', '', 404),
+      failure('tool_error', 'update_spreadsheet: INVALID_ARGUMENT'),
+    ]) assert.equal(isRefused(error), true);
+    for (let error of [
+      new TypeError('fetch failed'),
+      failure('mcp_error', 'closed the event stream without an answer'),
+      failure('mcp_error', '', 502),
+      failure('tool_error', 'update_spreadsheet: DEADLINE_EXCEEDED'),
+      failure(undefined, '', 408),
+    ]) assert.equal(isRefused(error), false);
   });
 });
 

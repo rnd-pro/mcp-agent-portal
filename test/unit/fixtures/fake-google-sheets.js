@@ -181,7 +181,7 @@ export function createFakeGoogle({ spreadsheetId, sheet, grid, history, timeZone
     rowCount,
     /**
      * The next write: `before` fails with nothing stored, `after` fails with the cells stored; `hang-before` and
-     * `hang-after` never answer, like a process that stopped there.
+     * `hang-after` never answer, like a process that stopped there. `{ status, stored }` answers an HTTP error.
      */
     failNextWrite: null,
     accessTokens: new Set(),
@@ -346,6 +346,14 @@ export function createFakeGoogle({ spreadsheetId, sheet, grid, history, timeZone
   function storeWrite(store) {
     let failure = state.failNextWrite;
     state.failNextWrite = null;
+    if (failure?.status) {
+      if (failure.stored) store();
+      return respond(failure.status, {
+        error: {
+          message: 'The write failed.',
+        },
+      });
+    }
     if (failure === 'before') throw new TypeError('fetch failed');
     if (failure === 'hang-before') return new Promise(() => {});
     store();
@@ -502,6 +510,7 @@ export function createFakeGoogle({ spreadsheetId, sheet, grid, history, timeZone
           ],
         });
       }
+      if (name === 'update_spreadsheet' && state.failNextWrite) return storeWrite(() => tool(args));
       try {
         return reply({
           content: [

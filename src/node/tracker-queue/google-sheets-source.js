@@ -1,6 +1,6 @@
 import { sheetCellValue } from './google-sheets-values.js';
-import { columnLetter, createMcpSheetsTransport, createRestSheetsTransport, quoteSheet } from './google-sheets-transports.js';
-import { createWriteCheck, displacedMessage, holdsOwnRow, judgeWrite } from './row-check.js';
+import { columnLetter, createMcpSheetsTransport, createRestSheetsTransport, isRefused, quoteSheet } from './google-sheets-transports.js';
+import { createWriteCheck, displacedReport, holdsOwnRow, judgeWrite } from './row-check.js';
 import { assertRowGuard, registerTaskSourceType, RowChangedError, RowDisplacedError, WriteUnconfirmedError } from './task-sources.js';
 
 export { columnLetter };
@@ -291,13 +291,13 @@ export function createGoogleSheetsTaskSource(config, deps = {}) {
       let shown = await transport.readRange(`${tab}!${check.rowKey}:${check.rowKey}`);
       if (holdsOwnRow(check, rowFields(columns, shown.values?.[0] ?? [], rangeStart(shown.range).column))) return;
       after = (await readTable()).rows;
-    } catch {
-      throw new WriteUnconfirmedError(check);
+    } catch (error) {
+      throw new WriteUnconfirmedError(check, error);
     }
     let verdict = judgeWrite(check, after);
     if (verdict.landed) return;
-    let message = displacedMessage(verdict, check);
-    if (message) throw new RowDisplacedError(message, check);
+    let report = displacedReport(verdict, check);
+    if (report) throw new RowDisplacedError(report, check);
     throw new RowChangedError(check.rowKey, check.identity.id);
   }
 
@@ -317,15 +317,23 @@ export function createGoogleSheetsTaskSource(config, deps = {}) {
       };
     });
     if (!cells.length) return;
-    await transport.writeCells(sheet, cells);
-    if (!identity) return;
-    await confirmWrite(createWriteCheck({
+    let check = identity && createWriteCheck({
       rowKey: String(row),
       identity,
       patch,
       guard,
       rows,
-    }), columns);
+    });
+    try {
+      await transport.writeCells(sheet, cells);
+    } catch (error) {
+      if (!check || isRefused(error)) throw error;
+      throw new WriteUnconfirmedError({
+        ...check,
+        unanswered: true,
+      }, error);
+    }
+    if (check) await confirmWrite(check, columns);
   }
 
   return {

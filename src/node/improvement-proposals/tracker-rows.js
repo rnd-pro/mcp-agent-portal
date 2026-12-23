@@ -9,7 +9,8 @@ import path from 'node:path';
 
 import { tryFileLock } from '../ops/file-lock.js';
 import { mirrorTaskId } from '../tracker-queue/mirror-rows.js';
-import { displacedMessage, judgeWrite } from '../tracker-queue/row-check.js';
+import { reportDisplacedWrite } from '../tracker-queue/displaced-writes.js';
+import { displacedReport, judgeWrite } from '../tracker-queue/row-check.js';
 import { progressCell, timeCell } from '../tracker-queue/tracker-rows.js';
 import { standingRow, taskRow } from './tracker-row-content.js';
 
@@ -22,7 +23,7 @@ import { standingRow, taskRow } from './tracker-row-content.js';
  * @property {Record<string, string>} shown the texts the row last held, by role
  * @property {Record<string, string>|null} sending the texts of a write whose outcome is not read back yet
  * @property {{write: import('../tracker-queue/row-check.js').WriteCheck, progress?: number, finished: boolean}} [unconfirmed] a
- *   write whose check got no answer, with what the row shows once it is found there
+ *   write that got no answer, or whose check got none, with what the row shows once it is found there
  * @property {number} [progress]
  * @property {boolean} [finished]
  * @property {RowConflict|null} conflict
@@ -93,7 +94,7 @@ export function trackerRowsStatus(stateGraph, enabled) {
  * @param {() => ReturnType<typeof import('./tracker-row-target.js').rowTarget>} deps.target throws when rows cannot be written
  * @param {() => boolean} [deps.held] a runtime handover holds all tracker writes
  * @param {() => import('./tracker-row-proposals.js').ListedProposal[]} deps.items the items with the outcome of their tasks
- * @param {string} deps.lockDir
+ * @param {string} deps.lockDir the tracker queue's state folder
  * @param {(alert: import('../tracker-queue/tracker-queue.js').TrackerAlert) => void} [deps.onAlert]
  * @param {() => number} [deps.now]
  * @param {(ms: number) => Promise<void>} [deps.sleep]
@@ -204,28 +205,28 @@ export function createTrackerRows(deps) {
     };
   }
 
-  function reportDisplaced(taskId, message) {
-    console.error('[improvement-proposals]', message);
-    onAlert({
-      type: 'tracker',
-      reason: 'write_displaced',
-      message,
+  function reportDisplaced(taskId, report) {
+    reportDisplacedWrite({
+      stateDir: lockDir,
       taskId,
+      report,
+      onAlert,
+      now,
     });
   }
 
-  /** Looks for a write whose check got no answer; one that hit another row is reported and written anew. */
+  /** Looks for a write that was not confirmed; one that hit another row is reported and written anew. */
   function settleWrite(record, rows) {
     let { write, progress, finished } = record.unconfirmed;
     let verdict = judgeWrite(write, rows);
-    let message = displacedMessage(verdict, write);
-    if (message) reportDisplaced(record.taskId, message);
+    let report = displacedReport(verdict, write);
+    if (report) reportDisplaced(record.taskId, report);
     if (verdict.landed) {
       record.shown = { ...record.shown, ...record.sending };
       record.progress = progress;
       record.finished = finished;
     }
-    if (verdict.landed || message) record.sending = null;
+    if (verdict.landed || report) record.sending = null;
     record.unconfirmed = undefined;
   }
 
@@ -311,7 +312,7 @@ export function createTrackerRows(deps) {
           }
           // A person or another writer was faster; the next pass looks at the row again.
           if (error.code !== 'row_changed') throw error;
-          if (error.displaced) reportDisplaced(taskId, error.message);
+          if (error.displaced) reportDisplaced(taskId, error.report);
           readFor = '';
         }
       } else if (!record.attemptedAt || now() - record.attemptedAt >= retryMs) {

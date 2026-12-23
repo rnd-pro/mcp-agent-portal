@@ -7,6 +7,7 @@ import path from 'node:path';
 import { DEFAULT_WORKFLOW_BOARD_ID } from '../../src/iso/workflow-board.js';
 import { StateGraph } from '../../src/node/state-graph.js';
 import { createWorkflowBoardService } from '../../src/node/workflow-board-service.js';
+import { reportDisplacedWrite } from '../../src/node/tracker-queue/displaced-writes.js';
 import { createJsonFileTaskSource, registerTaskSourceType } from '../../src/node/tracker-queue/task-sources.js';
 import { createTrackerQueue } from '../../src/node/tracker-queue/tracker-queue.js';
 import { trackerBudget } from './fixtures/tracker-host.js';
@@ -378,6 +379,45 @@ describe('tracker queue owner pause on the plugin and its routes', () => {
     assert.ok(plugin.queueStatus().lastPoll, 'the poll in flight ended');
     assert.equal(readRows(filePath)[0].claim, undefined);
     assert.equal(readRows(filePath)[0].session, undefined);
+  });
+
+  it('shows the last writes that hit another row, without their texts, also after a restart', async (t) => {
+    let { mock } = t.mock.method(console, 'error', () => {});
+    let sent = [];
+    for (let at = 1; at <= 12; at += 1) {
+      reportDisplacedWrite({
+        stateDir: path.join(tmpDir, 'portal', 'tracker-queue'),
+        taskId: 'OPS-1',
+        report: {
+          message: 'Notification: "a private text"',
+          summary: 'row 4, Notification',
+          rows: [
+            {
+              rowKey: '4',
+              columns: [
+                'Notification',
+              ],
+            },
+          ],
+        },
+        onAlert: alert => sent.push(alert),
+        now: () => at,
+      });
+    }
+    await startPlugin(writeRows([]));
+
+    let { displacedWrites } = plugin.queueStatus();
+    assert.deepEqual(displacedWrites.map(entry => entry.at), [3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+    assert.deepEqual(displacedWrites.at(-1), {
+      at: 12,
+      taskId: 'OPS-1',
+      rowKey: '4',
+      columns: [
+        'Notification',
+      ],
+    });
+    assert.ok(!JSON.stringify([plugin.queueStatus(), sent]).includes('a private text'));
+    assert.match(mock.calls[0].arguments[0], /a private text/);
   });
 
   it('refuses to start when the saved pause cannot be read, and claims nothing', async () => {

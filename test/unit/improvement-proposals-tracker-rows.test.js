@@ -14,6 +14,7 @@ import { createServiceRegistry } from '../../src/node/plugins/plugin-services.js
 import { queueStatus } from '../../src/node/plugins/tracker-queue/index.js';
 import { browserPath } from '../../src/node/proxy/browser-state.js';
 import { agentPrincipal, humanPrincipal } from '../../src/node/server/principal.js';
+import { readDisplacedWrites } from '../../src/node/tracker-queue/displaced-writes.js';
 import { mirrorTaskId } from '../../src/node/tracker-queue/mirror-rows.js';
 import { createTrackerQueue } from '../../src/node/tracker-queue/tracker-queue.js';
 import { formatClaim, parseClaim } from '../../src/node/tracker-queue/tracker-rows.js';
@@ -576,6 +577,22 @@ describe('tracker rows of the improvement proposals', () => {
     assert.deepEqual(status().conflicts, []);
   });
 
+  it('reports an update that hit another row when its own answer was lost', async () => {
+    record('First.');
+    await pass();
+    record('Second.');
+    google.state.beforeNextWrite = moveStandingRow;
+    google.state.failNextWrite = 'after';
+    google.state.writes.length = 0;
+    await pass();
+    assert.equal(status().problem.code, 'write_unconfirmed');
+    rows = connect();
+    await pass(3 * MINUTE);
+    assert.deepEqual(alerts.map(alert => alert.reason), ['write_displaced']);
+    assert.equal(standing().Stage, 'To decide: 2');
+    assert.deepEqual(google.state.writes.map(write => write.cells[0].row), [3, 2]);
+  });
+
   it('writes to neither of two rows with the same Task ID', async () => {
     record('First.');
     await pass();
@@ -767,7 +784,8 @@ describe('tracker rows of the improvement proposals', () => {
     google.state.grid.splice(1, 0, ...google.state.grid.splice(2, 1));
   }
 
-  it('reports an update that hit another row, and writes its own row at the next pass', async () => {
+  it('reports an update that hit another row, and writes its own row at the next pass', async (t) => {
+    let { mock } = t.mock.method(console, 'error', () => {});
     record('First.');
     await pass();
     record('Second.');
@@ -776,7 +794,11 @@ describe('tracker rows of the improvement proposals', () => {
     await pass();
     assert.equal(alerts.length, 1);
     assert.equal(alerts[0].reason, 'write_displaced');
-    assert.match(alerts[0].message, /\(Task ID person-1, Task # 1, row 3\).*Stage: empty/);
+    assert.match(alerts[0].message, /\(Task ID person-1, Task # 1, row 3\)/);
+    assert.match(mock.calls[0].arguments[0], /\(Task ID person-1, Task # 1, row 3\).*Stage: empty/);
+    let [entry] = readDisplacedWrites(path.join(harness.dir, 'locks', 'first'));
+    assert.equal(entry.rowKey, '3');
+    assert.ok(entry.columns.includes('Stage'));
     await pass();
     assert.equal(standing().Stage, 'To decide: 2');
     assert.deepEqual(google.state.writes.map(write => write.cells[0].row), [3, 2]);

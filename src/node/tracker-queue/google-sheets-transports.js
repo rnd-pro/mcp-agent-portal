@@ -24,6 +24,28 @@ function enteredValue(value) {
   return typeof value === 'number' ? { numberValue: value } : { stringValue: String(value) };
 }
 
+const REFUSAL_CODES = new Set([
+  'confirmation_required',
+  'google_auth_required',
+  'permission_denied',
+  'quota_exceeded',
+  'scope_missing',
+]);
+// The Sheets MCP server answers a refusal of the Sheets API as a tool error with the API's status name.
+const REFUSAL_NAMES = /\b(FAILED_PRECONDITION|INVALID_ARGUMENT|NOT_FOUND|PERMISSION_DENIED|RESOURCE_EXHAUSTED|UNAUTHENTICATED)\b/;
+
+/**
+ * Whether Google refused a request, so nothing was written. After any other failure (no answer, a timeout, a server
+ * error) the write may be stored.
+ * @param {any} error
+ * @returns {boolean}
+ */
+export function isRefused(error) {
+  if (REFUSAL_CODES.has(error.code)) return true;
+  if (error.code === 'tool_error') return REFUSAL_NAMES.test(error.message);
+  return error.status >= 400 && error.status < 500 && error.status !== 408;
+}
+
 /** @param {string} name */
 export function quoteSheet(name) {
   return `'${name.replace(/'/g, '\'\'')}'`;
@@ -198,7 +220,7 @@ export function createRestSheetsTransport({ spreadsheetId, getAccessToken, fetch
       if (response.status === 401) throw new GoogleAuthRequiredError('Google refused the sign-in; sign in again.', 'token_refused');
       if (response.status === 429) throw new WorkspaceMcpError('quota_exceeded', 'Google Sheets rate limit reached; the queue retries later.');
       if (!response.ok) {
-        throw new Error(`Google Sheets request failed (${response.status}): ${data.error?.message ?? response.statusText}`);
+        throw Object.assign(new Error(`Google Sheets request failed (${response.status}): ${data.error?.message ?? response.statusText}`), { status: response.status });
       }
       return data;
     }

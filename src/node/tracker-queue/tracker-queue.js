@@ -4,6 +4,7 @@ import path from 'node:path';
 import { tryFileLock } from '../ops/file-lock.js';
 import { hostAgentBudget } from '../../../packages/agent-pool-mcp/src/runner/host-admission.js';
 import { createQueueJournal } from './queue-journal.js';
+import { reportDisplacedWrite } from './displaced-writes.js';
 import { ownerStageOf } from './owner-stage.js';
 import { claimedRow, createClaimWriter, ownerFields } from './tracker-claim.js';
 import { canonicalTasks } from './canonical-rows.js';
@@ -191,16 +192,26 @@ export function createTrackerQueue(options) {
   let dispatcher = fencedDispatcher(options.dispatcher, fence);
   let journal = createQueueJournal(path.join(stateDir, `${sourceKey}.json`), fence);
   let lockPath = path.join(stateDir, `${sourceKey}.lock`);
-  let alert = createTrackerAlert(event => {
+  function sendAlert(event) {
     fence?.assertCurrent('send a tracker alert');
     onAlert(event);
-  });
+  }
+  let alert = createTrackerAlert(sendAlert);
   let identity = {
     id: fields.id,
     number: options.cardFields?.taskNumber ?? TASK_NUMBER_COLUMN,
   };
   let checked = createCheckedWrites({
     source, fields, identity, journal, alert,
+    reportDisplaced(taskId, report) {
+      reportDisplacedWrite({
+        stateDir,
+        taskId,
+        report,
+        onAlert: sendAlert,
+        now,
+      });
+    },
     onDelivered: delivery => dispatcher.delivered?.(delivery),
   });
   let history = createTrackerHistory({
@@ -237,7 +248,7 @@ export function createTrackerQueue(options) {
 
   let {
     writeRow, withWrittenStatus, finish, reportProgress, reportPause, claimedShown, claimStartPatch,
-    renewClaim, acknowledge, reportAnswer, release, snapshotPatch, finishedPatch, recoverDelivery,
+    renewClaim, acknowledge, reportAnswer, release, snapshotPatch, finishedPatch, recoverDelivery, closeArchived,
   } = createRowWriter({
     writeChecked: checked.write,
     source, fields, guardFields, owner, journal, notifications, dateFormat, leaseTtlMs, alert, now,
@@ -313,11 +324,16 @@ export function createTrackerQueue(options) {
     result.claimed.push({ taskId: entry.taskId, rowKey: task.rowKey, sessionId });
   }
 
-  async function reconcileActive(tasks, result) {
+  async function reconcileActive({ tasks, archive }, result) {
     let notOccupying = new Set();
     let reserved = 0;
     async function reconcile(active, task) {
       if (active.delivery) {
+        let archived = archive?.tasks.filter(item => item.taskId === active.taskId) ?? [];
+        if (!task && archived.length === 1) {
+          await closeArchived(active, archived[0], result);
+          return;
+        }
         let unique = tasks.filter(item => item.taskId === active.taskId).length === 1;
         let recovery = unique && task && assignedHere(task)
           ? await recoverDelivery(active, task, result) : 'hold';
@@ -624,7 +640,7 @@ export function createTrackerQueue(options) {
         journal.reload();
         let result = emptyResult();
         let listing = await history.read();
-        if (await checked.settleAll(listing.tasks)) listing = await history.read();
+        if (await checked.settleAll(listing.tasks, listing.archive?.tasks ?? null)) listing = await history.read();
         let { tasks, archive } = listing;
         // The owner may accept a result and move its row to the history before this poll sees the status.
         let listed = [...tasks, ...(archive?.tasks ?? [])];
@@ -632,7 +648,7 @@ export function createTrackerQueue(options) {
           let unique = listed.filter(item => item.taskId === task.taskId).length === 1;
           if (unique) await applyAcceptance(journal.get(task.taskId), task, result);
         }
-        let capacity = await reconcileActive(tasks, result);
+        let capacity = await reconcileActive(listing, result);
         await claimNew(listing, result, capacity);
         return result;
       } finally {
