@@ -96,7 +96,7 @@ export function eventInScope(event, context) {
     + eventRecords(event, 'decision').filter(record => decisionScope(record) === MAIN_SCOPE).length;
   // MAIN receives the direct project assignments it commissioned. Their internal
   // worker runs stay in the project; dependency closures still reach MAIN.
-  if (context.scope === MAIN_SCOPE) return Boolean(mainRecords || visibleToMain(card, context) || closesCard(event, context));
+  if (context.scope === MAIN_SCOPE) return Boolean(mainRecords || visibleToMain(card, context) || closeKindOf(event, context));
   if (!card || context.projectKeyOf(card) !== context.scope) return false;
   // An event of MAIN decisions only stays out; an intake that carries MAIN decisions as well is the
   // project's too (its task, revision and goal), and the fold skips the MAIN decisions in it.
@@ -107,17 +107,22 @@ export function eventInScope(event, context) {
   return !onlyMainDecisions;
 }
 
-function closesCard(event, context) {
+function closeKindOf(event, context) {
   let kind = event.toColumnId ? context.columnKind(event.boardId, event.toColumnId) : null;
-  return kind === 'done' || kind === 'rejected';
+  return kind === 'done' || kind === 'rejected' ? kind : null;
 }
 
-function resolveDependenciesOn(checkpoint, cardId, event) {
+// A rejected task ends the link without a result; when it is reopened and done later, the link is resolved.
+function endDependency(dependency, kind, event) {
+  if (dependency.status === 'open' || (dependency.status === 'rejected' && kind === 'done')) {
+    dependency.status = kind === 'done' ? 'resolved' : 'rejected';
+    dependency.resolvedBy = `journal:${event.id}`;
+  }
+}
+
+function endDependenciesOn(checkpoint, cardId, kind, event) {
   for (let dependency of checkpoint.dependencies) {
-    if (dependency.to.cardId === cardId && dependency.status === 'open') {
-      dependency.status = 'resolved';
-      dependency.resolvedBy = `journal:${event.id}`;
-    }
+    if (dependency.to.cardId === cardId) endDependency(dependency, kind, event);
   }
 }
 
@@ -216,8 +221,8 @@ function foldIntake(checkpoint, event, record, context) {
 // (the counterpart of a cross-project `depends_on`: work in another project waits for this card). MAIN
 // records a cross-project link once more on the other card as a counterpart, so the other project
 // learns it; MAIN itself keeps only the original. A later record of the same pair completes an endpoint
-// that was not a card yet, and with `resolved` it closes the link; that is how a project learns that
-// work in another project finished.
+// that was not a card yet, and with `resolved` or `rejected` it closes the link; that is how a project learns
+// that work in another project finished or was rejected.
 const DEPENDENCY_RELATIONS = new Set(['depends_on', 'related', 'required_by']);
 
 function foldDependency(checkpoint, event, record, context) {
@@ -229,10 +234,7 @@ function foldDependency(checkpoint, event, record, context) {
       existing.to = record.to;
       existing.crossProject = Boolean(record.crossProject);
     }
-    if (record.resolved && existing.status === 'open') {
-      existing.status = 'resolved';
-      existing.resolvedBy = `journal:${event.id}`;
-    }
+    if (record.resolved || record.rejected) endDependency(existing, record.resolved ? 'done' : 'rejected', event);
     return;
   }
   checkpoint.dependencies.push({
@@ -242,7 +244,7 @@ function foldDependency(checkpoint, event, record, context) {
     relation: DEPENDENCY_RELATIONS.has(record.relation) ? record.relation : 'depends_on',
     crossProject: Boolean(record.crossProject),
     ...(record.counterpart ? { counterpart: true } : {}),
-    status: record.resolved ? 'resolved' : 'open',
+    status: record.resolved ? 'resolved' : record.rejected ? 'rejected' : 'open',
     source: `journal:${event.id}`,
   });
 }
@@ -269,7 +271,7 @@ function clearBlockers(checkpoint, cardId) {
 function closeChain(checkpoint, chain, kind, event) {
   chain.status = kind;
   clearBlockers(checkpoint, chain.cardId);
-  resolveDependenciesOn(checkpoint, chain.cardId, event);
+  endDependenciesOn(checkpoint, chain.cardId, kind, event);
   if (kind === 'done') {
     checkpoint.artifacts.push({
       cardId: chain.cardId,
@@ -284,7 +286,8 @@ function closeChain(checkpoint, chain, kind, event) {
 function foldBoardEvent(checkpoint, event, context) {
   let chain = chainOf(checkpoint, event, context);
   if (!chain) {
-    if (event.cardId && closesCard(event, context)) resolveDependenciesOn(checkpoint, event.cardId, event);
+    let closed = closeKindOf(event, context);
+    if (event.cardId && closed) endDependenciesOn(checkpoint, event.cardId, closed, event);
     return;
   }
   if (event.toColumnId) chain.column = event.toColumnId;
