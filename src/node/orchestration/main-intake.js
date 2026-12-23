@@ -325,13 +325,18 @@ export function createMainIntake({
     return service.getRunsForCard(card.id).some(run => RUNNING_RUN_STATUSES.has(run.status));
   }
 
+  // The card or one below it asks its owner.
+  function asksOwner(card) {
+    let board = service.ensureBoard(card.boardId);
+    let column = board.columns?.find(item => item.id === card.columnId);
+    return boardProgress(service, card, board, column).report?.kind === 'decision';
+  }
+
   // The card waits for its owner's decision, no run is live, and no reply is already on its way to the orchestrator.
   function needsAnswer(card) {
     if (hasLiveRun(card)) return false;
     if (card.metadata?.returns?.some(item => item.payload?.commentId && !item.consumedAt)) return false;
-    let board = service.ensureBoard(card.boardId);
-    let column = board.columns?.find(item => item.id === card.columnId);
-    return boardProgress(service, card, board, column).report?.kind === 'decision';
+    return asksOwner(card);
   }
 
   function answerPrefix(task, revision) {
@@ -465,12 +470,12 @@ export function createMainIntake({
     },
     async resume(card, task, event) {
       let resumed = resumeTree(service, card.id, TRACKER_PAUSE_REASON, context);
-      let stillOpen = Boolean(openQuestionOf(resumed, task));
-      let answered = Boolean(event.answersDecision) && !stillOpen && needsAnswer(resumed);
+      let question = Boolean(openQuestionOf(resumed, task));
+      let answered = Boolean(event.answersDecision) && !question && needsAnswer(resumed);
       if (answered) relayAnswer(resumed, statusAnswer(task, event.revision, event.status), `tracker:${event.key}`);
       return {
         note: `Resumed by ${owner ?? 'MAIN'}${answered ? '; the new status answers the open question' : ''}.`,
-        stillOpen,
+        stillOpen: question || (!answered && asksOwner(resumed)),
       };
     },
     async cancellation(card) {
@@ -509,7 +514,8 @@ export function createMainIntake({
     if (!card) return {};
     let id = journalEventId('intake', `${sourceId}:${event.key}`);
     let applied = orchestration.journalEvent(id);
-    if (applied) return { note: applied.reason };
+    // A repeated delivery after a failed row write states an open question again, too.
+    if (applied) return { note: applied.reason, stillOpen: event.kind === 'resume' && asksOwner(card) };
     let question = ['requirement_change', 'owner_response', 'priority'].includes(event.kind) ? openQuestionOf(card, task) : null;
     let handled = question ? await keepAsking(card, task, event, question) : await handlers[event.kind](card, task, event);
     let records = [

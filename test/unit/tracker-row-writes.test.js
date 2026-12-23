@@ -1,9 +1,11 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 
+import { createArchivedTasks } from '../../src/node/tracker-queue/archived-tasks.js';
 import { createRowWriter } from '../../src/node/tracker-queue/tracker-row-writes.js';
 
 function createFixture() {
+  let saved = [];
   let row = { claim: 'w1@inst #tok until 9999', notification: '', status: 'In progress' };
   let source = {
     async updateRow(rowKey, patch) {
@@ -15,7 +17,11 @@ function createFixture() {
     writeChecked: (task, patch) => source.updateRow(task.rowKey, patch),
     fields: { claim: 'claim', notification: 'notification', status: 'status' },
     owner: 'w1',
-    journal: { put() {} },
+    journal: {
+      put(entry) {
+        saved.push(entry);
+      },
+    },
     patches: { claimed: { status: 'In progress' }, done: { status: 'Done' }, failed: { status: 'Failed' }, waiting: { status: 'Waiting for user' } },
     notifications: { waiting: 'Waiting: {reason}', decision: 'Needs decision: {reason}' },
     dateFormat: null,
@@ -26,7 +32,7 @@ function createFixture() {
   });
   let task = { rowKey: '1', claim: { token: 'tok' }, title: 'Write', status: 'In progress', fields: {} };
   let entry = { taskId: 'T-1', token: 'tok', sessionId: 's1', reported: 'running', expiresAt: 100_000 };
-  return { row, writer, task, entry };
+  return { row, writer, task, entry, source, saved };
 }
 
 describe('tracker row writer: owner answer and waiting notes', () => {
@@ -43,6 +49,56 @@ describe('tracker row writer: owner answer and waiting notes', () => {
     assert.equal(row.notification, 'Yes, in English.');
     assert.equal(row.status, 'In progress', 'a non-decision wait keeps the status');
     assert.equal(running.answeredKey, 'a1');
+  });
+
+  it('shortens an answer that does not fit into the cell below the question', async () => {
+    let { row, writer, task, entry } = createFixture();
+    let answer = { key: 'a1', text: 'long '.repeat(9_999) };
+    let answered = await writer.reportProgress(entry, task, { state: 'running', answer });
+    assert.ok(row.notification.length < 50_000);
+    let question = 'Which colour? '.repeat(200);
+    let asked = await writer.reportProgress(answered, task, { state: 'waiting', kind: 'decision', reason: question, answer });
+    assert.ok(row.notification.startsWith(`Needs decision: ${question}\n\nlong long`));
+    assert.ok(row.notification.endsWith('…') && row.notification.length < 50_000);
+    assert.equal(asked.answerText, answer.text, 'the journal keeps the whole answer');
+    let full = 'Which font? '.repeat(5_000);
+    await writer.reportProgress(asked, task, { state: 'waiting', kind: 'decision', reason: full, answer });
+    assert.ok(row.notification.startsWith('Needs decision: Which font?') && row.notification.length < 50_000);
+    assert.doesNotMatch(row.notification, /long/, 'the question wins');
+  });
+
+  it('knows the answer it wrote with a result that is confirmed later, on the task tab and on the history tab', async () => {
+    let { row, writer, task, entry, source, saved } = createFixture();
+    let write = source.updateRow;
+    source.updateRow = async (rowKey, patch) => {
+      await write(rowKey, patch);
+      throw Object.assign(new Error('not confirmed'), { code: 'write_unconfirmed' });
+    };
+    let running = { ...entry, state: 'running', answeredKey: 'a0' };
+    let report = { state: 'done', notification: 'Finished.', answer: { key: 'a1', text: 'First.' } };
+    let result = { finished: [] };
+    await assert.rejects(writer.finish(running, task, 'done', undefined, result, report), /not confirmed/);
+    assert.equal(row.notification, 'Finished.\n\nFirst.');
+    let delivering = saved.at(-1);
+    let landed = { ...task, claim: null, status: row.status, fields: { ...row } };
+
+    assert.equal(await writer.recoverDelivery(delivering, landed, result), 'done');
+    assert.deepEqual([saved.at(-1).state, saved.at(-1).answeredKey], ['done', 'a1']);
+
+    let archived = createArchivedTasks({
+      dispatcher: {},
+      fields: { status: 'status' },
+      patches: { done: { status: 'Done' }, failed: { status: 'Failed' } },
+      statusEvents: { cancel: [], done: ['done'] },
+      journal: { put() {} },
+      complete: writer.complete,
+      applyOwnerStatus: async item => item,
+      alert() {},
+    });
+    assert.equal(await archived.close(delivering, landed, result), true);
+    assert.equal(saved.at(-1).answeredKey, 'a1');
+    await archived.close(delivering, { ...landed, fields: {} }, result);
+    assert.equal(saved.at(-1).answeredKey, 'a0', 'a result that never arrived showed no answer');
   });
 
   it('writes an answer once per key', async () => {

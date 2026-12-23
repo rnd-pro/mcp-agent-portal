@@ -89,11 +89,12 @@ export function createTaskEvents(context) {
         return release(next, task, nextState, applied?.note ?? `${event.kind} acknowledged by ${owner}`);
       }
       if (applied?.note) next = await acknowledge(next, task, applied.note, Boolean(event.fingerprint));
-      // The owner moved the status of a question that stays open: the row states it again.
-      if (applied?.stillOpen && task.status !== next.writtenStatus) {
+      // The owner moved the status of a question that stays open, or a pause note hid it: the row states it again.
+      if (applied?.stillOpen && (event.kind === 'resume' || task.status !== next.writtenStatus)) {
         next = {
           ...next,
-          reported: undefined,
+          // Still a decision, without the reason the next report states.
+          reported: 'waiting:decision:',
         };
       }
     }

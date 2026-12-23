@@ -568,7 +568,10 @@ export function createTrackerQueue(options) {
           foreignClaim: Boolean(task.claim && ![claim.token, entry?.token].includes(task.claim.token)),
         }),
         ...(entry ? { handled: entry.handled, statusEvents: entry.statusEvents, answeredKey: entry.answeredKey } : {}),
-        ...(entry?.state === 'released' ? { answerText: entry.answerText, answerBeside: entry.answerBeside } : {}),
+        ...(entry?.state === 'released' && entry.fingerprint === snapshot.fingerprint
+          ? { answerText: entry.answerText, answerBeside: entry.answerBeside } : {}),
+        // The row still shows the note of the earlier claim: the first report replaces it.
+        ...(entry ? { reported: 'reclaimed' } : {}),
         ...(sessionId ? { sessionId } : {}),
         taskId: fresh.taskId,
         rowKey: fresh.rowKey,

@@ -17,12 +17,20 @@ function reportedState(report) {
   return report.state === 'waiting' ? `waiting:${report.kind ?? ''}:${report.reason ?? ''}` : 'running';
 }
 
-// A question, a waiting note or a result comes first, the answer to the owner below it.
-function noteWith(note, answerText) {
-  return [
-    note,
-    answerText,
-  ].filter(Boolean).join('\n\n');
+// A sheet cell holds 50,000 characters; the rest is for the claim line of a shared cell.
+const NOTE_LIMIT = 49_000;
+
+function shortened(text, room) {
+  if (text.length <= room) return text;
+  return room > 1 ? `${text.slice(0, room - 1).replace(/[\uD800-\uDBFF]$/, '')}…` : '';
+}
+
+// A question, a waiting note or a result comes first, the answer to the owner below it in the room that is left.
+function noteWith(note, answerText = '') {
+  let first = shortened(note ?? '', NOTE_LIMIT);
+  let separator = first && answerText ? '\n\n' : '';
+  let answer = shortened(answerText, NOTE_LIMIT - first.length - separator.length);
+  return answer ? `${first}${separator}${answer}` : first;
 }
 
 function shownOf(report, previous = {}) {
@@ -285,9 +293,7 @@ export function createRowWriter(context) {
     let decision = waiting && report.kind === 'decision';
     let isNew = isNewAnswer(entry, report.answer);
     let standing = standingAnswer(entry, report, decision);
-    // An entry without a note is a new claim, whose row may not show the answer.
-    let answerChanged = isNew || standing.answerText !== entry.answerText
-      || Boolean(standing.answerText && entry.note === undefined);
+    let answerChanged = isNew || standing.answerText !== entry.answerText;
     let besideChanged = !isDeepStrictEqual(standing.answerBeside, entry.answerBeside);
     if (!stateChanged && !shownChanged && !answerChanged && !besideChanged) return entry;
     // A question stays announced while other questions come and go, and while a turn runs in between.
@@ -445,7 +451,7 @@ export function createRowWriter(context) {
         ...mappedPatch([
           [
             fields.notification || (waitingForGroup ? fields.claim : ''),
-            state === 'released' ? noteWith(message, entry.answerText) : message,
+            noteWith(message, state === 'released' ? entry.answerText : ''),
           ],
         ]),
         ...progressPatch(source, fields, shown, entry.shown),

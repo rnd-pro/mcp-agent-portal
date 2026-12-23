@@ -41,7 +41,8 @@ import { readStateJson } from '../../../packages/agent-pool-mcp/src/isolation/st
  *   with the owner's last reply at that time
  * @property {string} [reason]
  * @property {string[]} [announced] keys of the questions the owner was last alerted about
- * @property {string} [reported] the run state last written to the row: 'running' or 'waiting:<kind>:<reason>'
+ * @property {string} [reported] the run state last written to the row: 'running' or 'waiting:<kind>:<reason>';
+ *   'reclaimed' while the row shows the note of an earlier claim
  * @property {{ progress?: number, stage?: string }} [shown] the progress and stage last written to the row
  * @property {string|null} [ownerStage] the stage text the owner had written before the claim; null: none
  * @property {string} [note] the waiting note last written to the notification field

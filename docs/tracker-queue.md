@@ -161,7 +161,7 @@ A start status starts a task or continues it on its card. The start statuses are
 - Without a mapped `startedAt`, a session id on the row marks a started task (unless the session shares its column with the output).
 - A task assigned back to this worker continues on its card with the row's current text. If the card waits for its owner's decision, a start status counts as the answer.
 - Each status-only answer to a waiting task counts once, also when the text did not change.
-- A paused task that leaves its pause status resumes. A start status also answers the question its row shows, once; text added during the pause belongs to the same answer. Another status only resumes the task.
+- A paused task that leaves its pause status resumes. A start status also answers the question its row shows, once; text added during the pause belongs to the same answer. Another status only resumes the task, and the row shows an open question again.
 - A pause covers every card below the task's card: running stages are asked to suspend at their next safe checkpoint, nothing below starts, and no child card can be created or moved there. Resuming the row lifts only this pause; a card the owner paused separately on the board stays paused.
 
 ## Input revisions
@@ -171,7 +171,7 @@ A start status starts a task or continues it on its card. The start statuses are
 - A run that ends while a revision is undelivered keeps its result and its plan. Its completion return names the run, the input revision it worked on and the current revision, so the orchestrator decides whether the result stands, needs rework, or is replanned. The board does not decide this. The return carries these in `payload.staleRevision`, whose `runInputRevision` is the revision the run worked on and whose `currentRevision` is the card's work revision when the run ended.
 - The finish message replaces the earlier answer or receipt in the row's notification. It names the commit (`Commit: <sha>`) or the reason for none (`No commit: <reason>`). When the card failed, the failure notice comes first. An answer the row has not shown yet stands below it; receipts are not folded into it. When a chat holds the answer, the run output names that chat.
 - The orchestrator decides, when woken: answer the owner, let the work go on and fold the change in later, or stop a running stage with the `control` action (`stop`) of `workflow_board` and replan.
-- A question asked in the Input Context is answered with the `answer_owner` action of `workflow_board`. Its body replaces the receipt in the row's notification and stays there, below any open question or waiting note, also after a restart. It ends when the owner replies to a question that stood beside it, when the receipt for a later edit of the row arrives, or with a newer answer or the result. The status and the claim do not change.
+- A question asked in the Input Context is answered with the `answer_owner` action of `workflow_board`. Its body replaces the receipt in the row's notification and stays there, below any open question or waiting note, also after a restart. It ends when the owner replies to a question that stood beside it, when the receipt for a later edit of the row arrives, or with a newer answer or the result. A task that was assigned away keeps it only when its text did not change meanwhile. An answer that does not fit into the cell below the question or note is shortened. The status and the claim do not change.
 - A priority-only change updates the card and wakes nothing.
 
 ## Waiting for capacity and for completion

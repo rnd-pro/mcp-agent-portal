@@ -727,6 +727,67 @@ describe('what wakes MAIN while its child cards work', () => {
     assert.equal(harness.row('T-1').notification, 'The margin is wide now.');
   });
 
+  it('drops an answer and the old note when the text changed before the task came back', async () => {
+    for (let answered of [true, false]) {
+      let harness = await started();
+      if (answered) answerFrom(harness, 'The margin is wide now.');
+      await harness.poll();
+      harness.editRow('T-1', { assignee: 'w2' });
+      await harness.poll();
+      assert.match(harness.row('T-1').notification, /^Released by /);
+      harness.editRow('T-1', {
+        assignee: 'w1',
+        status: 'New',
+        ...(answered ? { title: 'Layout without a margin' } : {}),
+      });
+      await harness.settle();
+      await harness.poll();
+      assert.ok(harness.row('T-1').claim);
+      assert.doesNotMatch(harness.row('T-1').notification, /Released by|The margin is wide now/);
+    }
+  });
+
+  it('does not repeat the receipt for an edit with the result', async () => {
+    let harness = await started(['a']);
+    harness.closeChild('a');
+    await harness.tick();
+    harness.patchCard(MAIN, {
+      ownerAnswer: {
+        key: 'receipt-2',
+        text: 'Input revision 2 received.',
+      },
+    });
+    await harness.finish(MAIN, REPORT);
+    await harness.tick();
+    await harness.poll();
+    assert.equal(harness.row('T-1').status, 'Ready for Review');
+    assert.doesNotMatch(harness.row('T-1').notification, /Input revision/);
+  });
+
+  it('shows an open question again after a pause that did not answer it', async () => {
+    for (let status of ['In progress', 'Waiting for user']) {
+      let harness = await started();
+      harness.closeChild('b');
+      await harness.tick();
+      answerFrom(harness, 'The margin is wide now.');
+      await harness.finish(MAIN, 'ESCALATION_DETAIL: Which colour?\nWORKFLOW_RESULT: needs_human');
+      await harness.tick();
+      await harness.poll();
+      let asked = harness.row('T-1').notification;
+      assert.match(asked, /Which colour/);
+      let alerts = harness.alerts.length;
+      harness.editRow('T-1', { status: 'Paused' });
+      await harness.poll();
+      assert.match(harness.row('T-1').notification, /^Paused by /);
+      harness.editRow('T-1', { status });
+      await harness.poll();
+      assert.equal(harness.row('T-1').notification, asked);
+      assert.equal(harness.row('T-1').status, 'Waiting for user');
+      assert.equal(harness.alerts.length, alerts, 'the question is not announced again');
+      assert.equal(harness.card().metadata.humanAnswer, undefined);
+    }
+  });
+
   it('shows an answer of the last turn with the result, and only there', async () => {
     let harness = await started(['a']);
     harness.closeChild('a');
