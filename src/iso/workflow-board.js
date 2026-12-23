@@ -260,6 +260,7 @@ const CAPACITY_WAIT_LIFECYCLES = [
 const CAPACITY_CAUSE_CLASSES = {
   context_unavailable: 'context',
   prompt_failed: 'recovery',
+  start_failed: 'recovery',
   cli_missing: 'owner',
   orchestrator_busy: 'orchestrator',
   cooldown: 'quota',
@@ -590,7 +591,8 @@ function capReturnInbox(list, limit) {
   if (!Array.isArray(list) || list.length <= limit) return Array.isArray(list) ? list.slice(-limit) : [];
   let isProtected = (r) => Boolean(r && (isCardReply(r) ? !r.readAt || r.readBy
     : !r.consumedAt && (r.needsResponse || r.hardInterrupt)));
-  let protectedCount = list.reduce((n, r) => (isProtected(r) ? n + 1 : n), 0);
+  // Replies stay in addition to the limit: they must not push out a result that no turn has read.
+  let protectedCount = list.filter(r => isProtected(r) && !isCardReply(r)).length;
   let budget = Math.max(0, limit - protectedCount);
   let keptOthers = new Set(list.filter(r => !isProtected(r)).slice(-budget));
   return list.filter(r => isProtected(r) || keptOthers.has(r));

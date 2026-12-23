@@ -26,6 +26,7 @@ const HUMAN = {
 const MAIN = 'tracker-t-1';
 const REPORT = 'Both parts are in place.\nWORKFLOW_RESULT: completed';
 const DAY = 86_400_000;
+const HOUR = 3_600_000;
 const QUEUE = {
   eligibleStatuses: ['New'],
   donePatch: {
@@ -1064,8 +1065,8 @@ describe('a MAIN card that waits for its open child cards', () => {
     assert.match(harness.pool.calls.at(-1).prompt, /Use the archive\.[^]*Corrected\./);
   });
 
-  // The pool refuses the delegations of a card as long as `fails` says so.
-  function refuseStarts(harness, cardId, fails) {
+  // The pool refuses the delegations of a card as long as `fails` says so, or throws `error`.
+  function refuseStarts(harness, cardId, fails, error) {
     let { proxy } = harness.pool;
     let { requestFromChild } = proxy;
     let attempts = 0;
@@ -1075,6 +1076,7 @@ describe('a MAIN card that waits for its open child cards', () => {
       }
       attempts++;
       if (!fails(attempts)) return requestFromChild(server, method, payload, ...rest);
+      if (error) throw error;
       return {
         content: [{ type: 'text', text: 'Agent \'x\' could not be resolved.' }],
         isError: true,
@@ -1084,11 +1086,12 @@ describe('a MAIN card that waits for its open child cards', () => {
   }
 
   // The real board loop every ten minutes. MAIN ends each of its turns with a wait.
-  async function loop(harness, hourCount) {
-    for (let pass = 0; pass < hourCount * 6; pass++) {
-      harness.clock.value += DAY / 144;
+  async function loop(harness, hourCount, tickMs = DAY / 144, inTurn = () => {}) {
+    for (let pass = 0; pass < hourCount * HOUR / tickMs; pass++) {
+      harness.clock.value += tickMs;
       await harness.service.reconcileTick.tickOnce();
       if (harness.runOf(MAIN).status === 'running') {
+        inTurn();
         await harness.finish(MAIN, 'WAIT_FOR: a | the part\nWORKFLOW_RESULT: completed');
       }
     }
@@ -1138,11 +1141,102 @@ describe('a MAIN card that waits for its open child cards', () => {
     assert.equal(attempts(), 18, 'so does a reply');
   });
 
+  it('starts a child and MAIN again by itself after an outage of the pool, whatever the tick', async () => {
+    let outages = {
+      'an error as any other': [
+        new Error('Server not running'),
+        8,
+      ],
+      'no process of the pool': [
+        Object.assign(new Error('Server not running: "agent-pool".'), {
+          code: 'server_not_running',
+          server: 'agent-pool',
+        }),
+        90,
+      ],
+    };
+    for (let [name, [error, minutes]] of Object.entries(outages)) {
+      for (let cardId of ['a', MAIN]) {
+        for (let tickMs of minutes > 60 ? [60_000] : [1_000, 60_000]) {
+          let label = `${name}, ${cardId}, ${tickMs}`;
+          let harness = await started(['a'], {}, item => item.patchCard('a', {}, { columnId: cardId === 'a' ? 'ready' : 'backlog' }));
+          let ends = Infinity;
+          let attempts = refuseStarts(harness, cardId, () => harness.clock.value < ends, error);
+          harness.service.replyToCard({
+            cardId,
+            body: 'Use the archive.',
+          }, HUMAN);
+          if (cardId === 'a') await harness.finish('a', 'WORKFLOW_RESULT: completed');
+          ends = harness.clock.value + minutes * 60_000 + 30_000;
+          await loop(harness, 60_000 / HOUR, tickMs);
+          await loop(harness, (minutes - 1) / 60, 60_000);
+          assert.ok(attempts() >= 1 && attempts() <= (minutes > 60 ? minutes : 2), `${label}: ${attempts()} attempts`);
+          let waiting = harness.service.cardWaiting(cardId);
+          assert.deepEqual([waiting.reason, waiting.cause], ['capacity', minutes > 60 ? 'server_not_running' : 'start_failed'], label);
+          assert.match(waiting.message, /Server not running/);
+          assert.match(harness.row('T-1').stage, /Server not running.* Next try /, label);
+          await loop(harness, 0.5, 60_000);
+          assert.ok(harness.turns(cardId).at(-1).taskIds.length, label);
+          assert.match(harness.pool.calls.findLast(call => call.prompt.includes(`Workflow card id: ${cardId}\n`)).prompt, /Use the archive\./, label);
+          assert.equal(harness.card(cardId).metadata.orchestratorBlock, undefined, label);
+          assert.equal(asked(harness).length, 0, label);
+        }
+      }
+    }
+  });
+
+  it('asks about a child that stops after MAIN had passing start errors', async () => {
+    let harness = await started(['a'], {}, item => item.patchCard('a', {}, { columnId: 'in-progress' }));
+    refuseStarts(harness, MAIN, attempt => attempt <= 3);
+    harness.service.replyToCard({
+      cardId: MAIN,
+      body: 'Go on.',
+    }, HUMAN);
+    await loop(harness, 1);
+    assert.equal(harness.turns().at(-1).status, 'completed');
+    assert.equal(harness.card().recoveryFlags.includes('needs_audit'), false);
+    block(harness, ['No access to the design files.']);
+    await loop(harness, 5);
+    assertAsked(harness, /"Part a": No access to the design files\./);
+  });
+
+  it('finds a stalled MAIN behind an error flag without a driver', async () => {
+    let harness = await started(['a'], {}, item => block(item, ['No access to the design files.']));
+    harness.patchCard(MAIN, {}, { recoveryFlags: ['needs_audit'] });
+    harness.clock.value += 2 * HOUR;
+    assert.equal(harness.service.auditBoardLiveness(harness.board.id).frozen.some(item => item.cardId === MAIN), true);
+    await loop(harness, 3);
+    assertAsked(harness, /"Part a": No access to the design files\./);
+  });
+
+  it('lets MAIN order a child that cannot start once more, then asks the owner', async () => {
+    let attempts;
+    let harness = await started(['a'], {}, item => {
+      attempts = refuseStarts(item, 'a', () => true);
+      item.patchCard('a', {}, { columnId: 'ready' });
+    });
+    let turns = harness.turns().length;
+    let order = () => harness.service.replyToCard({
+      cardId: 'a',
+      body: 'Try again.',
+    }, AGENT);
+    await loop(harness, 24, undefined, order);
+    assert.equal(attempts(), 12);
+    assert.equal(harness.turns().length, turns + 2);
+    assertAsked(harness, /Agent 'x' could not be resolved\./);
+    harness.service.replyToCard({
+      cardId: MAIN,
+      body: 'The agent is back.',
+    }, HUMAN);
+    await loop(harness, 3, undefined, order);
+    assert.equal(attempts(), 18, 'the answer of the owner allows another order');
+  });
+
   it('starts a child after a few passing errors without a question', async () => {
     let harness = await started(['a'], {}, item => refuseStarts(item, 'a', attempt => attempt <= 5));
     harness.patchCard('a', {}, { columnId: 'ready' });
     let turns = harness.turns().length;
-    await loop(harness, 1);
+    await loop(harness, 1.5);
     assert.equal(harness.turns('a').filter(run => run.status === 'failed').length, 5);
     assert.equal(harness.turns('a').some(run => run.status === 'running'), true);
     assert.equal(harness.card('a').metadata.orchestratorBlock, undefined);
@@ -1181,7 +1275,7 @@ describe('a MAIN card that waits for its open child cards', () => {
         restore = breakPrompt(item, failures, 'resolveStagePrompt');
         item.patchCard('a', {}, { columnId: 'ready' });
       });
-      await loop(harness, 2);
+      await loop(harness, failures === 2 ? 1 : 4);
       restore();
       assert.equal(harness.turns('a').filter(run => run.status === 'failed').length, failed);
       assert.equal(harness.turns('a').some(run => run.taskIds.length), failures === 2);

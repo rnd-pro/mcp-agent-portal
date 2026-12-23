@@ -339,10 +339,13 @@ read, however long the turn waited in the queue. A turn that died or was stopped
 with a note that names the comments. A recorded commit decision closes the card
 only after a turn has read the replies of a person.
 
-An orchestrator turn that fails to start for any other reason is tried again on the
-next pass. At the retry limit (6 failures in a row by default) the card stops with
-the last error, and MAIN is woken with it. MAIN itself asks the owner. A reply or a
-change of the card's work or route allows new attempts.
+An orchestrator turn that fails to start for any other reason is tried again after 5,
+10 and then every 15 minutes. The card and the row show the last error and the next
+try. At the retry limit (6 failures in a row by default, about an hour) the card stops,
+and MAIN is woken with the error. MAIN itself asks the owner. A reply or a change of
+the card's work or route allows new attempts. A reply of an agent does so once, until
+a turn starts or the owner answers. While Agent Pool has no process, cards wait without
+a limit and no failure is counted.
 
 The board counts returns until the audit passes. At
 `automation.orchestratorReturnCap` (default 8), the next failed attempt stops

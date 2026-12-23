@@ -11,6 +11,8 @@ import { PROVIDER_CLI_NAMES, providerCliName } from '../iso/provider-clis.js';
  *   orchestrator_busy (the project orchestrator session is in another turn) |
  *   context_unavailable (the mandatory context failed transiently, e.g. a Google Drive 5xx; the card retries)
  *   prompt_failed (the task text could not be built; the card retries a few times)
+ *   start_failed (the last orchestrator turns failed to start; the card retries over an hour)
+ *   server_not_running (Agent Pool has no process; every card waits for it)
  *   cli_missing (the provider's CLI is not on PATH; the owner installs it and the card retries)
  *   (provider_disabled is terminal and never classified as a refusal to wait on)
  * @property {string} message
@@ -71,6 +73,7 @@ let scopedReasons = [
   'cli_missing',
   'context_unavailable',
   'prompt_failed',
+  'start_failed',
   'group_capacity',
   'cooldown',
   'quota',
