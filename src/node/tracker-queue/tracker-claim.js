@@ -49,25 +49,28 @@ export function claimedRow(tasks, entry) {
  * @param {TrackerFieldMap} context.fields
  * @param {string[]} context.guardFields
  * @param {string} context.owner
+ * @param {ReturnType<typeof import('./queue-journal.js').createQueueJournal>} context.journal
  * @param {number} context.leaseTtlMs
  * @param {number} context.settleMs
  * @param {number} context.maxWriteLagMs
  * @param {() => number} context.now
  * @param {(ms: number) => Promise<void>} context.sleep
  * @param {() => Promise<{ observedAt: number, tasks: TrackerTask[] }>} context.readTasks
- * @returns {(task: TrackerTask, observedAt: number, token?: string) =>
+ * @param {ReturnType<typeof import('./tracker-checked-writes.js').createCheckedWrites>} context.checked
+ * @returns {(task: TrackerTask, observedAt: number, token?: string, onTimelyWrite?: () => void) =>
  *   Promise<{ outcome: string, task?: TrackerTask|null }>}
  */
 export function createClaimWriter(context) {
-  let { source, fields, guardFields, owner, leaseTtlMs, settleMs, maxWriteLagMs } = context;
-  let { now, sleep, readTasks } = context;
+  let { source, fields, guardFields, owner, journal, leaseTtlMs, settleMs, maxWriteLagMs } = context;
+  let { now, sleep, readTasks, checked } = context;
 
   /**
    * @param {TrackerTask} task
    * @param {number} observedAt
    * @param {string} [token] the token the queue journaled as its claim intent before this write
+   * @param {() => void} [onTimelyWrite] called before the settle time once the write is known to be in time
    */
-  async function writeClaim(task, observedAt, token = newClaimToken()) {
+  async function writeClaim(task, observedAt, token = newClaimToken(), onTimelyWrite = () => {}) {
     let claim = {
       owner,
       token,
@@ -87,20 +90,24 @@ export function createClaimWriter(context) {
     }
     if (now() - observedAt > maxWriteLagMs) return { outcome: 'slow_read' };
     try {
-      await source.updateRow(task.rowKey, patch, expected);
+      await checked.write(task, patch, expected);
+      if (now() - observedAt <= maxWriteLagMs) onTimelyWrite();
     } catch (error) {
-      if (error.code !== 'row_changed') throw error;
-      return { outcome: 'lost' };
+      if (error.code === 'row_changed') return { outcome: 'lost' };
+      // The read after the settle time shows whether the claim is there.
+      if (error.code !== 'write_unconfirmed') throw error;
     }
     let writeLag = now() - observedAt;
     await sleep(settleMs);
     let { tasks } = await readTasks();
+    let open = journal.openWrite(task.taskId);
+    if (open) await checked.settle(open, tasks);
     let fresh = claimedRow(tasks, { taskId: task.taskId, token });
     if (fresh?.claim?.owner !== owner) return { outcome: 'lost' };
     if (writeLag > maxWriteLagMs) {
-      await source.updateRow(fresh.rowKey, {
+      await checked.write(fresh, {
         [fields.claim]: '',
-      }, rowGuard(fresh, fields, guardFields));
+      }, rowGuard(fresh, fields, guardFields), { repeat: true });
       return { outcome: 'uncertain' };
     }
     return { outcome: 'won', task: fresh };

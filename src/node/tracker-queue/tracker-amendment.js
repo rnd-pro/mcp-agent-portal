@@ -6,6 +6,7 @@
 import { tryFileLock } from '../ops/file-lock.js';
 import { inputSnapshot } from './input-revision.js';
 import { claimedRow } from './tracker-claim.js';
+import { RETRY_CODES } from './tracker-checked-writes.js';
 
 /** @typedef {import('./tracker-rows.js').TrackerTask} TrackerTask */
 
@@ -24,7 +25,8 @@ const ACTIVE_STATES = new Set([
 /**
  * @typedef {object} AmendmentResult
  * @property {boolean} ok
- * @property {string} [reason] busy, not_running, row_missing, unmapped_field, stale_revision, edit_settling
+ * @property {string} [reason] busy, not_running, row_missing, unmapped_field, stale_revision, edit_settling,
+ *   write_unconfirmed (the row may hold the change; the next poll sees it like any edit)
  * @property {number} [revision] the input revision the amendment becomes once the queue applies it
  * @property {string} [fingerprint] the row input fingerprint after the write, or the current one when refused
  * @property {string[]} [fields] row fields written, or the amendment fields with no row field
@@ -124,10 +126,10 @@ export function createAmendment(context) {
       try {
         await writeRow(task, mapped);
       } catch (error) {
-        if (error?.code !== 'row_changed') throw error;
+        if (!RETRY_CODES.has(error?.code)) throw error;
         return {
           ok: false,
-          reason: 'stale_revision',
+          reason: error.code === 'row_changed' ? 'stale_revision' : error.code,
           fingerprint: current,
         };
       }

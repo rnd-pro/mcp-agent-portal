@@ -14,10 +14,11 @@ import { createServiceRegistry } from '../../src/node/plugins/plugin-services.js
 import { queueStatus } from '../../src/node/plugins/tracker-queue/index.js';
 import { browserPath } from '../../src/node/proxy/browser-state.js';
 import { agentPrincipal, humanPrincipal } from '../../src/node/server/principal.js';
+import { readDisplacedWrites } from '../../src/node/tracker-queue/displaced-writes.js';
 import { mirrorTaskId } from '../../src/node/tracker-queue/mirror-rows.js';
 import { createTrackerQueue } from '../../src/node/tracker-queue/tracker-queue.js';
 import { formatClaim, parseClaim } from '../../src/node/tracker-queue/tracker-rows.js';
-import { createFakeGoogle, createMemorySecrets, filledByFormula, formula, signInFake } from './fixtures/fake-google-sheets.js';
+import { createFakeGoogle, createMemorySecrets, filledByFormula, formula, ruled, signInFake } from './fixtures/fake-google-sheets.js';
 import { createBoardHarness } from './fixtures/orchestration-board.js';
 import { trackerBudget } from './fixtures/tracker-host.js';
 
@@ -103,6 +104,7 @@ describe('tracker rows of the improvement proposals', () => {
   let enabled;
   let config;
   let duringSettle;
+  let alerts;
   let rows;
 
   let proposals = () => harness.service.improvementProposals;
@@ -117,6 +119,7 @@ describe('tracker rows of the improvement proposals', () => {
       stateGraph: harness.sg,
       service: harness.service,
       enabled: () => enabled,
+      onAlert: alert => alerts.push(alert),
       items: proposals().settledItems,
       lockDir: path.join(harness.dir, 'locks', process),
       now: () => clock.value,
@@ -263,6 +266,7 @@ describe('tracker rows of the improvement proposals', () => {
     enabled = true;
     config = CONFIG;
     duringSettle = null;
+    alerts = [];
     rows = connect();
   });
 
@@ -573,6 +577,22 @@ describe('tracker rows of the improvement proposals', () => {
     assert.deepEqual(status().conflicts, []);
   });
 
+  it('reports an update that hit another row when its own answer was lost', async () => {
+    record('First.');
+    await pass();
+    record('Second.');
+    google.state.beforeNextWrite = moveStandingRow;
+    google.state.failNextWrite = 'after';
+    google.state.writes.length = 0;
+    await pass();
+    assert.equal(status().problem.code, 'write_unconfirmed');
+    rows = connect();
+    await pass(3 * MINUTE);
+    assert.deepEqual(alerts.map(alert => alert.reason), ['write_displaced']);
+    assert.equal(standing().Stage, 'To decide: 2');
+    assert.deepEqual(google.state.writes.map(write => write.cells[0].row), [3, 2]);
+  });
+
   it('writes to neither of two rows with the same Task ID', async () => {
     record('First.');
     await pass();
@@ -718,7 +738,12 @@ describe('tracker rows of the improvement proposals', () => {
     let number = formula('=ROW()-1', '1');
     let person = [number, '', '', '', 'Typed by a person', '', '', '', '', '', '', '', '', '', '', false];
     let prepared = [number, '', '', '', '', '', '', '', '', '', '', '', '', '', '', false];
-    openSheet([header, person, prepared, prepared], { rowCount: 4 });
+    let rules = {
+      format: { horizontalAlignment: 'CENTER' },
+      validation: { condition: { type: 'ONE_OF_LIST' } },
+    };
+    prepared[3] = ruled('', rules);
+    openSheet([header, person, prepared], { rowCount: 3 });
     record('First.');
     let cardId = await approved('Exports lose a row.');
     await pass();
@@ -727,7 +752,77 @@ describe('tracker rows of the improvement proposals', () => {
     assert.equal(google.state.grid[2][1], state().standingId);
     assert.equal(google.state.grid[3][1], mirrorTaskId(cardId));
     assert.deepEqual(google.state.grid.slice(1, 4).map(row => row[0]), [number, number, number]);
-    assert.equal(google.state.rowCount, 5, 'the full tab got one more row');
+    assert.deepEqual(google.state.grid[2][3], ruled('Waiting for user', rules));
+    assert.equal(google.state.grid[2][15], false);
+    assert.equal(google.state.grid[5][0], number, 'the prepared row stays below the new ones');
+    assert.equal(google.state.rowCount, 6, 'each new row is added to the tab');
+  });
+
+  it('adds rows to a tab without a free row', async () => {
+    openSheet([HEADER, ['1', 'person-1']], { rowCount: 2 });
+    record('First.');
+    await pass();
+    assert.equal(google.state.grid[2][1], state().standingId);
+    assert.equal(google.state.rowCount, 3);
+  });
+
+  it('overwrites nothing when a row is inserted above while it adds its own', async () => {
+    let person = [...google.state.grid[1]];
+    record('First.');
+    google.state.beforeNextWrite = () => {
+      google.state.grid.splice(1, 0, ['2', 'person-2']);
+      google.state.rowCount += 1;
+    };
+    await pass();
+    assert.deepEqual(google.state.grid.find(row => row[1] === 'person-1'), person);
+    assert.equal(sheetRows().length, 1);
+    assert.equal(standing().Stage, 'To decide: 1');
+    assert.equal(standing()['Input Context'], '');
+  });
+
+  function moveStandingRow() {
+    google.state.grid.splice(1, 0, ...google.state.grid.splice(2, 1));
+  }
+
+  it('reports an update that hit another row, and writes its own row at the next pass', async (t) => {
+    let { mock } = t.mock.method(console, 'error', () => {});
+    record('First.');
+    await pass();
+    record('Second.');
+    google.state.beforeNextWrite = moveStandingRow;
+    google.state.writes.length = 0;
+    await pass();
+    assert.equal(alerts.length, 1);
+    assert.equal(alerts[0].reason, 'write_displaced');
+    assert.match(alerts[0].message, /\(Task ID person-1, Task # 1, row 3\)/);
+    assert.match(mock.calls[0].arguments[0], /\(Task ID person-1, Task # 1, row 3\).*Stage: empty/);
+    let [entry] = readDisplacedWrites(path.join(harness.dir, 'locks', 'first'));
+    assert.equal(entry.rowKey, '3');
+    assert.ok(entry.columns.includes('Stage'));
+    await pass();
+    assert.equal(standing().Stage, 'To decide: 2');
+    assert.deepEqual(google.state.writes.map(write => write.cells[0].row), [3, 2]);
+  });
+
+  it('looks for an update whose check got no answer before it writes again', async () => {
+    record('First.');
+    await pass();
+    for (let moved of [false, true]) {
+      record(`Next ${moved}.`);
+      google.state.writes.length = 0;
+      google.state.beforeNextWrite = () => {
+        if (moved) moveStandingRow();
+        google.state.refuseReads = 1;
+      };
+      await pass();
+      assert.equal(status().problem.code, 'write_unconfirmed');
+      rows = connect();
+      await pass(3 * MINUTE);
+      await pass(3 * MINUTE);
+      assert.equal(google.state.writes.length, moved ? 2 : 1);
+      assert.equal(alerts.length, moved ? 1 : 0);
+      assert.equal(standing().Stage, `To decide: ${moved ? 3 : 2}`);
+    }
   });
 
   // A tab with the given cells in the rows below the header, by header name.

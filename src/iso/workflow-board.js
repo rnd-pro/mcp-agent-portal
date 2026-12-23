@@ -940,12 +940,16 @@ const DEFAULT_WORKFLOW_COLUMNS = [
 // Per-root convergence cap (iterative re-decomposition). The optional board budget (Axis E) is opt-in
 // and defaults to uncapped, so a happy-path re-decompose loop — which accrues nothing in attemptCount
 // or reworkCycles — is otherwise UNBOUNDED. This cap is ALWAYS-ON (no configured:false escape): the
-// DEFAULT constants always apply, bounding a root's growth across three monotonic dimensions so every
-// re-decompose wave strictly advances toward a terminal. Sized generously so a genuinely large idea is
+// DEFAULT constants always apply, bounding a root's growth across three dimensions. Sized generously so a genuinely large idea is
 // not clipped prematurely; a board may raise (or lower) any dimension via automation.rootConvergence.
 export const DEFAULT_ROOT_MAX_DEPTH = 6;     // ancestor-chain length under a root (decompose nesting)
 export const DEFAULT_ROOT_MAX_FANOUT = 64;   // total descendants sharing the root
-export const DEFAULT_ROOT_MAX_RUNS = 128;    // cumulative runs charged across the root subtree
+export const DEFAULT_ROOT_MAX_RUNS = 128;    // runs of one card under the root since its last progress
+const DEFAULT_ROOT_LIMITS = {
+  depth: DEFAULT_ROOT_MAX_DEPTH,
+  fanout: DEFAULT_ROOT_MAX_FANOUT,
+  runCount: DEFAULT_ROOT_MAX_RUNS,
+};
 // Anti-loop safety cap of the orchestrator return channel: how many times the board may return one card
 // to the project orchestrator (audit FAIL rework, a refused route, an unreadable context, a failed result
 // delivery, a blocked dependency) without the card's audit passing. Past it the board raises ONE owner
@@ -976,14 +980,6 @@ const DEFAULT_WORKFLOW_BOARD_AUTOMATION = {
   // and real overlaps surface as merge conflicts the board escalates. Opt out per board to fall back to
   // the shared-working-tree model (a finished-but-uncommitted card reserves its files until merge).
   worktreeIsolation: true,
-  // Always-on per-root convergence cap for iterative re-decomposition. Unlike the optional `budget`,
-  // this has no uncapped state: a missing dimension falls back to its DEFAULT_ROOT_MAX_* constant, so
-  // the re-decompose loop is bounded even on an unauthored full-autonomy board. Independent of `budget`.
-  rootConvergence: {
-    depth: DEFAULT_ROOT_MAX_DEPTH,
-    fanout: DEFAULT_ROOT_MAX_FANOUT,
-    runCount: DEFAULT_ROOT_MAX_RUNS,
-  },
 };
 
 const DEFAULT_WORKFLOW_TRANSITIONS = [
@@ -1494,7 +1490,15 @@ export function evaluateWorkflowBoardBudget(budget, spend = {}) {
   return { ok: breaches.length === 0, configured: true, budget: normalized, breaches };
 }
 
-// Normalize an optional board override for the per-root convergence cap. UNLIKE the budget there is no
+// The limits a board sets itself. Boards used to store the built-in defaults, so a value equal to its default is no
+// choice: the resource policy decides that dimension. Undefined when the board sets none.
+function boardRootConvergence(input) {
+  let limits = normalizeWorkflowRootConvergence(input);
+  let own = Object.entries(limits).filter(([dimension, limit]) => limit !== DEFAULT_ROOT_LIMITS[dimension]);
+  return own.length ? Object.fromEntries(own) : undefined;
+}
+
+// Normalize an optional override for the per-root convergence cap. UNLIKE the budget there is no
 // configured:false / uncapped state — a missing or non-positive dimension falls back to its DEFAULT
 // constant, so the bound is on even on an unauthored full-autonomy board.
 function normalizeWorkflowRootConvergence(input) {
@@ -1503,9 +1507,9 @@ function normalizeWorkflowRootConvergence(input) {
   let fanout = positiveIntegerOrUndefined(source.fanout ?? source.maxFanout ?? source.max_fanout);
   let runCount = positiveIntegerOrUndefined(source.runCount ?? source.run_count ?? source.maxRuns ?? source.max_runs);
   return {
-    depth: depth ?? DEFAULT_ROOT_MAX_DEPTH,
-    fanout: fanout ?? DEFAULT_ROOT_MAX_FANOUT,
-    runCount: runCount ?? DEFAULT_ROOT_MAX_RUNS,
+    depth: depth ?? DEFAULT_ROOT_LIMITS.depth,
+    fanout: fanout ?? DEFAULT_ROOT_LIMITS.fanout,
+    runCount: runCount ?? DEFAULT_ROOT_LIMITS.runCount,
   };
 }
 
@@ -1579,7 +1583,7 @@ export function normalizeWorkflowBoardAutomation(input = {}) {
     automation.daemonFloorSignWaiver ?? automation.daemon_floor_sign_waiver,
   );
   let budget = normalizeWorkflowBoardBudget(automation.budget ?? automation.costBudget ?? automation.cost_budget);
-  let rootConvergence = normalizeWorkflowRootConvergence(
+  let rootConvergence = boardRootConvergence(
     automation.rootConvergence ?? automation.root_convergence,
   );
   let checklistLoop = normalizeChecklistLoop(automation.checklistLoop);
@@ -1634,9 +1638,8 @@ export function normalizeWorkflowBoardAutomation(input = {}) {
     worktreeIsolation: (automation.worktreeIsolation ?? automation.worktree_isolation) === undefined
       ? DEFAULT_WORKFLOW_BOARD_AUTOMATION.worktreeIsolation
       : Boolean(automation.worktreeIsolation ?? automation.worktree_isolation),
-    // Always present (no configured:false escape): the per-root convergence cap that bounds the
-    // otherwise-unbounded re-decompose loop, independent of the optional `budget`.
-    rootConvergence,
+    // The board's own per-root convergence limits, independent of the optional `budget`. The cap itself is always on.
+    ...(rootConvergence ? { rootConvergence } : {}),
     // Opt-in cap on the runs of the board; absent, Agent Pool's host and provider admission decides.
     ...(globalParallelLimit ? { globalParallelLimit } : {}),
     ...(leaseTtlMs ? { leaseTtlMs } : {}),
@@ -1968,6 +1971,13 @@ export function normalizeWorkflowRunInput(input = {}, opts = {}) {
     id,
     boardId: textOrNull(input.boardId ?? input.board_id) ?? DEFAULT_WORKFLOW_BOARD_ID,
     cardId,
+    // The place of its card, stored when the card is deleted: the run and the card's progress still count there.
+    deletedCard: input.deletedCard ? {
+      rootCardId: textOrNull(input.deletedCard.rootCardId),
+      above: textArray(input.deletedCard.above),
+      doneAt: nonNegativeNumberOrNull(input.deletedCard.doneAt),
+      ownerInputAt: nonNegativeNumberOrNull(input.deletedCard.ownerInputAt),
+    } : null,
     /** @type {string|null} Admission identity supplied when the run was dispatched. */
     admissionId: textOrNull(input.admissionId ?? input.admission_id),
     transitionId: textOrNull(input.transitionId ?? input.transition_id),

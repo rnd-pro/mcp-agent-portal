@@ -107,6 +107,19 @@ export function formula(text, shown = '', error = undefined) {
 }
 
 /**
+ * A cell with a format or a validation rule of its own.
+ * @param {string|number} value
+ * @param {{ format?: object, validation?: object }} rules
+ */
+export function ruled(value, { format, validation }) {
+  return {
+    value,
+    format,
+    validation,
+  };
+}
+
+/**
  * A cell that a formula in another cell fills.
  * @param {string} shown
  */
@@ -123,6 +136,12 @@ function gridValue(value) {
 
 // A cell of `spreadsheets.get`: the formula or value of its own, and what it shows.
 function gridCell(value, computed) {
+  if (value?.validation || value?.format) {
+    return {
+      ...gridCell(value.value, computed),
+      ...(computed ? { userEnteredFormat: value.format, dataValidation: value.validation } : {}),
+    };
+  }
   let own = value?.formula ? { formulaValue: value.formula } : value?.shown !== undefined ? undefined : gridValue(value);
   let shown = value?.error ? { errorValue: { type: value.error } } : computed ? gridValue(value?.shown ?? value) : undefined;
   return {
@@ -140,17 +159,29 @@ function gridCell(value, computed) {
  * @param {string} options.spreadsheetId
  * @param {string} options.sheet
  * @param {Array<Array<string|number|boolean|object>>} options.grid rows of cell values, row 1 first
+ * @param {Array<Array<string|number>>} [options.history] the rows of a `History` tab; without it the tab is missing
  * @param {string} [options.timeZone]
  * @param {number} [options.rowCount] rows of the tab, filled or not
  * @param {Record<string, 'percent'|'date'|'datetime'>} [options.formats] number format per header name of row 1
  */
-export function createFakeGoogle({ spreadsheetId, sheet, grid, timeZone = 'Etc/UTC', formats = {}, rowCount = 1000 }) {
+export function createFakeGoogle({ spreadsheetId, sheet, grid, history, timeZone = 'Etc/UTC', formats = {}, rowCount = 1000 }) {
   let state = {
     grid: grid.map(row => [...row]),
+    /** The rows of the `History` tab, or null without one. */
+    history: history?.map(row => [...row]) ?? null,
+    /** The `History` tab exists, but reads of it fail. */
+    historyFails: false,
+    /** How many of the next reads Google refuses for its rate limit. */
+    refuseReads: 0,
+    /** The read after the next one is refused. */
+    refuseSecondRead: false,
+    /** Called once, just before or just after the next write is stored: another person edits the sheet. */
+    beforeNextWrite: null,
+    afterNextWrite: null,
     rowCount,
     /**
      * The next write: `before` fails with nothing stored, `after` fails with the cells stored; `hang-before` and
-     * `hang-after` never answer, like a process that stopped there.
+     * `hang-after` never answer, like a process that stopped there. `{ status, stored }` answers an HTTP error.
      */
     failNextWrite: null,
     accessTokens: new Set(),
@@ -181,6 +212,7 @@ export function createFakeGoogle({ spreadsheetId, sheet, grid, timeZone = 'Etc/U
   function displayed(value, index) {
     if (typeof value === 'boolean') return String(value).toUpperCase();
     if (value?.shown !== undefined) return value.shown;
+    if (value?.value !== undefined) return value.value;
     if (typeof value !== 'number') return value ?? '';
     let format = DISPLAY[formats[state.grid[0]?.[index]]];
     return format ? format(value) : String(value);
@@ -205,7 +237,28 @@ export function createFakeGoogle({ spreadsheetId, sheet, grid, timeZone = 'Etc/U
     };
   }
 
+  let tabNames = () => [
+    sheet,
+    ...(state.history ? ['History'] : []),
+  ];
+
+  let tabProperties = () => tabNames().map((title, index) => ({
+    properties: {
+      sheetId: SHEET_ID + index,
+      title,
+    },
+  }));
+
   function readValues(range) {
+    if (range === '\'History\'') {
+      if (!state.history) throw new Error('Unable to parse range: \'History\'');
+      if (state.historyFails) throw new Error('Internal error encountered.');
+      return {
+        range: `'History'!A1:Z${state.rowCount}`,
+        majorDimension: 'ROWS',
+        values: state.history.map(displayedRow),
+      };
+    }
     if (range !== tab) return rowRange(range);
     return {
       range: `${tab}!A1:${columnLetter(width())}${state.rowCount}`,
@@ -216,12 +269,13 @@ export function createFakeGoogle({ spreadsheetId, sheet, grid, timeZone = 'Etc/U
 
   // Only the parts the field mask names, as the real API answers.
   function readGrid(params) {
-    let computed = params.get('fields').includes('userEnteredValue,effectiveValue)');
+    let computed = params.get('fields').includes('userEnteredValue,effectiveValue,');
     let gridRow = row => ({ values: (row ?? []).map(value => gridCell(value, computed)) });
     return {
       sheets: [
         {
           properties: {
+            sheetId: SHEET_ID,
             gridProperties: {
               rowCount: state.rowCount,
             },
@@ -240,13 +294,83 @@ export function createFakeGoogle({ spreadsheetId, sheet, grid, timeZone = 'Etc/U
     };
   }
 
+  function editOnce(when) {
+    let edit = state[when];
+    state[when] = null;
+    edit?.();
+  }
+
   function write(access, literal, cells) {
+    editOnce('beforeNextWrite');
     for (let { row, column, value } of cells) setCell(row, column, value);
     state.writes.push({
       access,
       literal,
       cells,
     });
+    editOnce('afterNextWrite');
+  }
+
+  // Both requests of one batchUpdate. An array formula above fills the new row as it filled the one it pushes down.
+  function insertRow({ range, inheritFromBefore }, { start, rows: [{ values }], fields }) {
+    editOnce('beforeNextWrite');
+    let row = range.startIndex + 1;
+    if (range.sheetId !== SHEET_ID || start.sheetId !== SHEET_ID || start.rowIndex !== range.startIndex
+      || range.endIndex !== row || range.dimension !== 'ROWS') throw new Error('fake sheets: unexpected request');
+    if (row > state.rowCount + (inheritFromBefore ? 1 : 0)) throw new Error('fake sheets: the row is outside the grid');
+    while (state.grid.length < row - 1) state.grid.push([]);
+    let pushed = state.grid[row - 1] ?? [];
+    let formulas = state.grid.flat().filter(value => value?.formula);
+    let inserted = pushed.map(value => (value?.shown !== undefined && !value.formula ? value : ''));
+    values.forEach((entry, index) => {
+      let own = entry.userEnteredValue;
+      let value = own?.formulaValue
+        ? formulas.find(item => item.formula === own.formulaValue) ?? formula(own.formulaValue)
+        : own?.stringValue ?? own?.numberValue ?? own?.boolValue ?? inserted[start.columnIndex + index] ?? '';
+      let keeps = fields.includes('dataValidation') && (entry.dataValidation || entry.userEnteredFormat);
+      inserted[start.columnIndex + index] = keeps ? ruled(value, {
+        format: entry.userEnteredFormat,
+        validation: entry.dataValidation,
+      }) : value;
+    });
+    state.grid.splice(row - 1, 0, inserted);
+    state.rowCount += 1;
+    state.writes.push({
+      access: 'rest',
+      literal: true,
+      inserted: row,
+    });
+    editOnce('afterNextWrite');
+  }
+
+  function storeWrite(store) {
+    let failure = state.failNextWrite;
+    state.failNextWrite = null;
+    if (failure?.status) {
+      if (failure.stored) store();
+      return respond(failure.status, {
+        error: {
+          message: 'The write failed.',
+        },
+      });
+    }
+    if (failure === 'before') throw new TypeError('fetch failed');
+    if (failure === 'hang-before') return new Promise(() => {});
+    store();
+    if (failure === 'after') throw new TypeError('fetch failed');
+    if (failure === 'hang-after') return new Promise(() => {});
+    return respond(200, {});
+  }
+
+  function refusedRead() {
+    if (state.refuseSecondRead) {
+      state.refuseSecondRead = false;
+      state.refuseReads = 1;
+      return false;
+    }
+    if (!state.refuseReads) return false;
+    state.refuseReads -= 1;
+    return true;
   }
 
   function bearer(init) {
@@ -265,21 +389,17 @@ export function createFakeGoogle({ spreadsheetId, sheet, grid, timeZone = 'Etc/U
   // Sheets API response in `content`.
   /** @type {Record<string, (args: object) => object>} */
   let sheetsTools = {
-    get_values: args => readValues(args.range),
+    get_values(args) {
+      if (refusedRead()) throw new Error('Quota exceeded.');
+      return readValues(args.range);
+    },
     get_spreadsheet: () => ({
       content: {
         spreadsheetId,
         properties: {
           timeZone,
         },
-        sheets: [
-          {
-            properties: {
-              sheetId: SHEET_ID,
-              title: sheet,
-            },
-          },
-        ],
+        sheets: tabProperties(),
       },
     }),
     update_spreadsheet(args) {
@@ -390,6 +510,7 @@ export function createFakeGoogle({ spreadsheetId, sheet, grid, timeZone = 'Etc/U
           ],
         });
       }
+      if (name === 'update_spreadsheet' && state.failNextWrite) return storeWrite(() => tool(args));
       try {
         return reply({
           content: [
@@ -475,28 +596,25 @@ export function createFakeGoogle({ spreadsheetId, sheet, grid, timeZone = 'Etc/U
         },
       });
     }
+    if (init.method === 'GET' && refusedRead()) {
+      return respond(429, {
+        error: {
+          message: 'Quota exceeded.',
+        },
+      });
+    }
     if (init.method === 'GET' && url.pathname === `/v4/spreadsheets/${spreadsheetId}`) {
       if (url.searchParams.has('ranges')) return respond(200, readGrid(url.searchParams));
       return respond(200, {
         properties: {
           timeZone,
         },
-        sheets: [
-          {
-            properties: {
-              sheetId: SHEET_ID,
-              title: sheet,
-            },
-          },
-        ],
+        sheets: tabProperties(),
       });
     }
     if (init.method === 'POST' && url.pathname === `/v4/spreadsheets/${spreadsheetId}:batchUpdate`) {
-      for (let { appendDimension } of JSON.parse(init.body).requests) {
-        if (appendDimension?.sheetId !== SHEET_ID || appendDimension.dimension !== 'ROWS') throw new Error('fake sheets: unexpected request');
-        state.rowCount += appendDimension.length;
-      }
-      return respond(200, {});
+      let [{ insertDimension }, { updateCells }] = JSON.parse(init.body).requests;
+      return storeWrite(() => insertRow(insertDimension, updateCells));
     }
     let rest = url.pathname.slice(`/v4/spreadsheets/${spreadsheetId}/`.length);
     if (!url.pathname.startsWith(`/v4/spreadsheets/${spreadsheetId}/`)) {
@@ -505,6 +623,19 @@ export function createFakeGoogle({ spreadsheetId, sheet, grid, timeZone = 'Etc/U
           message: 'Requested entity was not found.',
         },
       });
+    }
+    if (init.method === 'GET' && rest === 'values:batchGet') {
+      try {
+        return respond(200, {
+          valueRanges: url.searchParams.getAll('ranges').map(readValues),
+        });
+      } catch (error) {
+        return respond(state.historyFails ? 500 : 400, {
+          error: {
+            message: error.message,
+          },
+        });
+      }
     }
     if (init.method === 'GET' && rest.startsWith('values/')) {
       return respond(200, readValues(decodeURIComponent(rest.slice('values/'.length))));
@@ -520,16 +651,7 @@ export function createFakeGoogle({ spreadsheetId, sheet, grid, timeZone = 'Etc/U
           value: item.values[0][0],
         };
       });
-      let failure = state.failNextWrite;
-      state.failNextWrite = null;
-      if (failure === 'before') throw new TypeError('fetch failed');
-      if (failure === 'hang-before') return new Promise(() => {});
-      write('rest', body.valueInputOption === 'RAW', cells);
-      if (failure === 'after') throw new TypeError('fetch failed');
-      if (failure === 'hang-after') return new Promise(() => {});
-      return respond(200, {
-        totalUpdatedCells: cells.length,
-      });
+      return storeWrite(() => write('rest', body.valueInputOption === 'RAW', cells));
     }
     throw new Error(`fake sheets: unexpected ${init.method} ${url.pathname}`);
   }

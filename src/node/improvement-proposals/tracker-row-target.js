@@ -2,7 +2,7 @@ import { fencedSource } from '../tracker-queue/tracker-continuity.js';
 import { ownerFields } from '../tracker-queue/tracker-claim.js';
 import { createTaskSource } from '../tracker-queue/task-sources.js';
 import '../tracker-queue/google-sheets-source.js';
-import { COMMIT_ID_COLUMN, DEFAULT_FIELDS } from '../tracker-queue/tracker-rows.js';
+import { COMMIT_ID_COLUMN, DEFAULT_FIELDS, TASK_NUMBER_COLUMN } from '../tracker-queue/tracker-rows.js';
 
 // The owner answers here, whatever the queue's configuration calls the column.
 const OWNER_COLUMN = 'input context';
@@ -118,6 +118,10 @@ export function rowTarget({ config, statuses = {}, services, fence }) {
   return {
     source: fencedSource(createTaskSource(config.source, { services }), fence),
     columns,
+    identity: {
+      id: columns.id,
+      number: config.cardFields?.taskNumber ?? TASK_NUMBER_COLUMN,
+    },
     dateFormat: config.dateFormat ?? 'iso',
     settleMs: config.settleMs ?? 15_000,
     /** @type {RowStatuses} */

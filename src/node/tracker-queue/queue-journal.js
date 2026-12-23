@@ -14,14 +14,17 @@ import { readStateJson } from '../../../packages/agent-pool-mcp/src/isolation/st
  * @property {string} [sessionId]
  * @property {string} [claimedStatus] the row's status when the claim was won
  * @property {string} [startGuard] fingerprint of the claimed row before writing the start status
- * @property {{state: 'done'|'failed', before: string, receipt: string, outputField?: string}} [delivery]
- *   evidence for recovering a terminal write without copying the result into the journal
+ * @property {{state: 'done'|'failed', before: string, receipt: string, evidence?: Record<string, string>, outputField?: string}} [delivery]
+ *   evidence for recovering a terminal write without copying the result into the journal; `evidence` holds hashes of
+ *   the written texts by column
  * @property {number} [revision] the input revision this worker has applied
  * @property {string} [fingerprint] fingerprint of that revision's input fields
  * @property {Record<string, string>} [inputValues] hash per input field of that revision
  * @property {number} [fingerprintVersion] how the fingerprint was computed (input-revision.js FINGERPRINT_VERSION)
  * @property {string[]} [inputFields] the input fields the fingerprint covers
  * @property {{ entry: JournalEntry | null }} [previous] for a claim intent: the entry it replaces
+ * @property {number} [writtenAt] for a claim intent: when its claim write returned within `maxWriteLagMs`; without it
+ *   the claim on the row is not trusted after a restart
  * @property {{ fingerprint: string, firstSeenAt: number }} [pending] an input edit that is still settling
  * @property {string} [lastStatus] the row status at the last poll
  * @property {string} [writtenStatus] the status this queue last wrote (never an event)
@@ -51,6 +54,18 @@ import { readStateJson } from '../../../packages/agent-pool-mcp/src/isolation/st
 export function createQueueJournal(filePath, fence = null) {
   /** @type {Record<string, JournalEntry>} */
   let entries = {};
+  /** @type {Record<string, import('./tracker-checked-writes.js').OpenWrite>} writes the next poll must look at, by task */
+  let writes = {};
+  /** @type {string[]} names of the history tabs this queue has read, in lower case */
+  let historySheets = [];
+
+  function save() {
+    writeJsonAtomic(filePath, {
+      tasks: entries,
+      ...(Object.keys(writes).length ? { writes } : {}),
+      ...(historySheets.length ? { historySheets } : {}),
+    });
+  }
 
   return {
     /**
@@ -59,10 +74,13 @@ export function createQueueJournal(filePath, fence = null) {
      * the record of the tasks this installation runs.
      */
     reload() {
-      entries = readStateJson(filePath, {
+      let stored = readStateJson(filePath, {
         empty: () => ({ tasks: {} }),
         label: 'tracker queue journal',
-      }).tasks ?? {};
+      });
+      entries = stored.tasks ?? {};
+      writes = stored.writes ?? {};
+      historySheets = stored.historySheets ?? [];
     },
     /**
      * @param {string} taskId
@@ -81,9 +99,7 @@ export function createQueueJournal(filePath, fence = null) {
     put(entry) {
       fence?.assertCurrent('update the tracker journal');
       entries[entry.taskId] = entry;
-      writeJsonAtomic(filePath, {
-        tasks: entries,
-      });
+      save();
     },
     /**
      * Forget a task so a row with its id can be claimed again.
@@ -92,9 +108,32 @@ export function createQueueJournal(filePath, fence = null) {
     forget(taskId) {
       fence?.assertCurrent('remove a tracker journal entry');
       delete entries[taskId];
-      writeJsonAtomic(filePath, {
-        tasks: entries,
-      });
+      save();
+    },
+    /** @param {string} taskId */
+    openWrite: taskId => writes[taskId],
+    openWrites: () => Object.values(writes),
+    /** @param {import('./tracker-checked-writes.js').OpenWrite} write */
+    holdWrite(write) {
+      fence?.assertCurrent('record an unconfirmed tracker write');
+      writes[write.taskId] = write;
+      save();
+    },
+    /** @param {string} taskId */
+    closeWrite(taskId) {
+      if (!writes[taskId]) return;
+      fence?.assertCurrent('settle a tracker write');
+      delete writes[taskId];
+      save();
+    },
+    /** @param {string} name */
+    usedHistory: name => historySheets.includes(name.toLowerCase()),
+    /** @param {string} name */
+    noteHistory(name) {
+      if (historySheets.includes(name.toLowerCase())) return;
+      fence?.assertCurrent('record the tracker history tab');
+      historySheets.push(name.toLowerCase());
+      save();
     },
   };
 }

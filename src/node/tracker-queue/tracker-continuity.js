@@ -3,8 +3,9 @@
 // instead of waiting out the lease), and the statuses that never start work.
 import crypto from 'node:crypto';
 
+import { RETRY_CODES } from './tracker-checked-writes.js';
 import { claimedRow, rowGuard } from './tracker-claim.js';
-import { newClaimToken } from './tracker-rows.js';
+import { newClaimToken, withoutClaim } from './tracker-rows.js';
 
 /** A row in this status is never taken and pauses the task it holds; configuration cannot make it eligible. */
 export const PAUSED_STATUS = 'paused';
@@ -34,9 +35,9 @@ export function fencedSource(source, fence) {
   if (!fence) return source;
   return {
     ...source,
-    async updateRow(rowKey, patch, guard) {
+    async updateRow(rowKey, patch, guard, identity) {
       fence.assertCurrent('write a tracker row');
-      return source.updateRow(rowKey, patch, guard);
+      return source.updateRow(rowKey, patch, guard, identity);
     },
     ...(source.appendRow ? {
       async appendRow(patch, idField) {
@@ -98,25 +99,32 @@ export function rowReceipt(task, fields, guardFields, patch = {}) {
   return crypto.createHash('sha256').update(JSON.stringify(entries)).digest('hex');
 }
 
+function holdsIntent(task, intent, owner) {
+  return task?.claim?.token === intent.token && task.claim.owner === owner;
+}
+
 /**
  * The claim a journaled intent left on the row, when the row still holds this installation's token: the claim
- * write landed before a restart. It is adopted once it has stood for the settle time since the intent, the
- * same proof the claim-and-verify path waits for; before that the caller waits out the rest.
+ * write landed before a restart. It is adopted while its lease runs, once it has stood for the settle time since
+ * the journaled timely write, the same proof the claim-and-verify path waits for; before that the caller waits
+ * out the rest. A source with `compareAndSet` needs no such proof: its claim write was conditional.
  * @param {object} options
  * @param {import('./queue-journal.js').JournalEntry} options.intent
  * @param {() => Promise<{tasks: import('./tracker-rows.js').TrackerTask[]}>} options.readTasks
  * @param {string} options.owner
+ * @param {boolean} options.conditional whether the source has `compareAndSet`
  * @param {number} options.settleMs
  * @param {() => number} options.now
  * @param {(ms: number) => Promise<void>} options.sleep
  * @returns {Promise<import('./tracker-rows.js').TrackerTask|null>} the row holding the claim, or null
  */
-export async function adoptClaimIntent({ intent, readTasks, owner, settleMs, now, sleep }) {
-  let holds = task => task?.claim?.token === intent.token && task.claim.owner === owner;
+export async function adoptClaimIntent({ intent, readTasks, owner, conditional, settleMs, now, sleep }) {
+  if (!conditional && !intent.writtenAt) return null;
+  let holds = task => holdsIntent(task, intent, owner) && task.claim.expiresAt > now();
   let { tasks } = await readTasks();
   let fresh = claimedRow(tasks, intent);
   if (!holds(fresh)) return null;
-  let remaining = intent.updatedAt + settleMs - now();
+  let remaining = (intent.writtenAt ?? intent.updatedAt) + settleMs - now();
   if (remaining <= 0) return fresh;
   await sleep(remaining);
   ({ tasks } = await readTasks());
@@ -129,15 +137,28 @@ export async function adoptClaimIntent({ intent, readTasks, owner, settleMs, now
  * @param {object} context
  * @param {ReturnType<typeof import('./queue-journal.js').createQueueJournal>} context.journal
  * @param {import('./tracker-queue.js').TrackerDispatcher} context.dispatcher
+ * @param {ReturnType<typeof import('./tracker-row-writes.js').createRowWriter>['writeRow']} context.writeRow
+ * @param {() => Promise<{tasks: import('./tracker-rows.js').TrackerTask[]}>} context.readTasks
+ * @param {import('./tracker-rows.js').TrackerFieldMap} context.fields
+ * @param {string} context.owner
+ * @param {boolean} context.conditional whether the source has `compareAndSet`
+ * @param {ReturnType<typeof import('./tracker-alert.js').createTrackerAlert>} context.alert
  * @param {number} context.leaseTtlMs
+ * @param {number} context.settleMs
  * @param {() => number} context.now
+ * @param {(ms: number) => Promise<void>} context.sleep
  * @returns {{
  *   journalIntent: (task: import('./tracker-rows.js').TrackerTask, entry?: import('./queue-journal.js').JournalEntry) => import('./queue-journal.js').JournalEntry,
+ *   confirmIntent: (intent: import('./queue-journal.js').JournalEntry) => void,
+ *   withdrawUnproven: (tasks: import('./tracker-rows.js').TrackerTask[]) => Promise<void>,
  *   restoreIntent: (intent: import('./queue-journal.js').JournalEntry) => void,
  *   yieldToClaimHolder: (entry: import('./queue-journal.js').JournalEntry, task: import('./tracker-rows.js').TrackerTask) => Promise<void>
  * }}
  */
-export function createClaimIntents({ journal, dispatcher, leaseTtlMs, now }) {
+export function createClaimIntents(context) {
+  let { journal, dispatcher, writeRow, readTasks, fields, owner, conditional, alert } = context;
+  let { leaseTtlMs, settleMs, now, sleep } = context;
+
   /**
    * Journal a claim before writing it to the row.
    * @param {import('./tracker-rows.js').TrackerTask} task
@@ -159,6 +180,50 @@ export function createClaimIntents({ journal, dispatcher, leaseTtlMs, now }) {
     };
     journal.put(intent);
     return intent;
+  }
+
+  /**
+   * The claim write of an intent returned in time: a restart may adopt the claim.
+   * @param {import('./queue-journal.js').JournalEntry} intent
+   */
+  function confirmIntent(intent) {
+    intent.writtenAt = now();
+    journal.put(intent);
+  }
+
+  /**
+   * Take back the claims whose write is not known to have been in time (a stop before the journal said so, or a
+   * journal of an older build). Another installation may have won the row, so nothing starts from such a claim.
+   * A row changed meanwhile, or a withdrawal that is not confirmed, keeps its intent for the next poll.
+   * @param {import('./tracker-rows.js').TrackerTask[]} tasks
+   */
+  async function withdrawUnproven(tasks) {
+    if (conditional) return;
+    for (let { taskId } of tasks) {
+      let intent = journal.get(taskId);
+      if (intent?.state !== 'claiming' || intent.writtenAt) continue;
+      let readHeld = async () => {
+        let fresh = claimedRow((await readTasks()).tasks, intent);
+        return holdsIntent(fresh, intent, owner) ? fresh : null;
+      };
+      let held = await readHeld();
+      let remaining = intent.updatedAt + settleMs - now();
+      if (!held && remaining > 0) {
+        // The write may still be on its way.
+        await sleep(remaining);
+        held = await readHeld();
+      }
+      if (held) {
+        try {
+          await writeRow(held, { [fields.claim]: withoutClaim(held.fields[fields.claim]) });
+        } catch (error) {
+          if (!RETRY_CODES.has(error.code)) throw error;
+          continue;
+        }
+        alert('claim_uncertain', `Claim of task ${taskId} from before a restart is not known to be in time; withdrawn.`, taskId);
+      }
+      restoreIntent(intent);
+    }
   }
 
   /**
@@ -197,6 +262,8 @@ export function createClaimIntents({ journal, dispatcher, leaseTtlMs, now }) {
 
   return {
     journalIntent,
+    confirmIntent,
+    withdrawUnproven,
     restoreIntent,
     yieldToClaimHolder,
   };

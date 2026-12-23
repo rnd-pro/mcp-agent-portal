@@ -424,6 +424,151 @@ describe('MAIN tracker intake and input revisions', () => {
     assert.deepEqual(later.skipped.filter(item => item.taskId === 'T-4').map(item => item.reason), ['already_cancelled']);
   });
 
+  function harnessOfTwo(rows = {}) {
+    return createTrackerHarness({
+      rows: ['T-1', 'T-2'].map(id => ({
+        id,
+        title: `Work on ${id}`,
+        ...rows[id],
+      })),
+    });
+  }
+
+  it('cancels a running or waiting task whose rejected row went to the history tab, without writing a row', async () => {
+    harness = harnessOfTwo();
+    let { service } = harness;
+    await harness.poll();
+    harness.moveCard('tracker-t-2', 'needs-decision');
+    await harness.poll();
+    assert.equal(harness.row('T-2').status, 'Waiting for user');
+    let writes = 0;
+    harness.archiveRow('T-1', { status: 'Rejected' });
+    harness.archiveRow('T-2', { status: 'rejected' });
+    let before = structuredClone(harness.archived);
+    let update = harness.source.updateRow;
+    harness.source.updateRow = (...args) => {
+      writes += 1;
+      return update(...args);
+    };
+
+    let result = await harness.poll();
+    let later = await harness.poll();
+
+    assert.deepEqual(result.events.map(item => [item.taskId, item.kind]), [['T-1', 'cancellation'], ['T-2', 'cancellation']]);
+    assert.deepEqual([...result.finished, ...later.finished, ...later.events], []);
+    for (let cardId of ['tracker-t-1', 'tracker-t-2']) {
+      assert.equal(service.getCard(cardId).columnId, 'rejected');
+      assert.equal(service.getCard(cardId).metadata.resolution.status, 'cancelled');
+    }
+    assert.equal(harness.alerts.some(alert => alert.reason === 'task_done'), false);
+    assert.equal(writes, 0);
+    assert.deepEqual(harness.archived, before);
+  });
+
+  it('keeps a task without a row open until the history tab can be read', async () => {
+    harness = harnessOfTwo();
+    await harness.poll();
+    harness.archiveRow('T-1', { status: 'Rejected' });
+    let read = harness.source.listWithHistory;
+    harness.source.listWithHistory = async () => {
+      let { rows, history } = await read();
+      return {
+        rows,
+        history: {
+          ...history,
+          state: 'unreadable',
+        },
+      };
+    };
+    harness.moveCard('tracker-t-1', 'done');
+    assert.deepEqual((await harness.poll()).finished, []);
+    assert.deepEqual(harness.alerts.map(alert => alert.reason), ['history_unreadable']);
+    harness.source.listWithHistory = read;
+    assert.deepEqual((await harness.poll()).events.map(item => [item.taskId, item.kind]), [['T-1', 'cancellation']]);
+  });
+
+  it('completes a running task whose done row went to the history tab', async () => {
+    harness = harnessOfTwo();
+    await harness.poll();
+    harness.archiveRow('T-1', { status: 'Completed' });
+    let result = await harness.poll();
+    assert.deepEqual(result.events.map(item => [item.taskId, item.kind]), [['T-1', 'completion']]);
+    assert.equal(harness.service.getCard('tracker-t-1').columnId, 'done');
+    assert.equal(harness.service.getCard('tracker-t-1').metadata.resolution.status, 'completed');
+  });
+
+  it('only reports a rejected history row while the task has a second row', async () => {
+    harness = harnessOfTwo();
+    await harness.poll();
+    harness.archiveRow('T-1', { status: 'Rejected' }, { keep: true });
+    harness.archiveRow('T-2', { status: 'Rejected' }, { keep: true });
+    harness.archiveRow('T-2', { status: 'Rejected' });
+
+    let result = await harness.poll();
+
+    assert.deepEqual(result.events, []);
+    assert.deepEqual(harness.alerts.map(alert => [alert.reason, alert.taskId]), [
+      ['history_conflict', 'T-1'],
+      ['history_conflict', 'T-2'],
+    ]);
+    for (let cardId of ['tracker-t-1', 'tracker-t-2']) assert.notEqual(harness.service.getCard(cardId).columnId, 'rejected');
+  });
+
+  it('keeps a link to a rejected task apart from one to a done task', async () => {
+    harness = createTrackerHarness({
+      rows: [
+        {
+          id: 'T-1',
+          title: 'Dropped',
+        },
+        {
+          id: 'T-2',
+          title: 'Finished',
+        },
+        {
+          id: 'T-3',
+          title: 'Later dropped',
+        },
+      ],
+    });
+    await harness.poll();
+    harness.moveCard('tracker-t-1', 'rejected');
+    harness.moveCard('tracker-t-2', 'done');
+    let { rows } = JSON.parse(fs.readFileSync(harness.file, 'utf8'));
+    fs.writeFileSync(harness.file, JSON.stringify({
+      rows: [
+        ...rows,
+        {
+          ...rows[0],
+          id: 'T-4',
+          title: 'Refers to the others',
+          status: 'Ready',
+          claim: '',
+          session: '',
+          notification: '',
+          related: 'T-1, T-2, T-3',
+        },
+      ],
+    }));
+    await harness.poll();
+    let links = () => Object.fromEntries(harness.service.orchestration.checkpoints.get('main').dependencies
+      .filter(item => item.from.taskId === 'T-4').map(item => [item.to.taskId, item.status]));
+    let recorded = harness.records('dependency', 'tracker-t-4');
+    assert.deepEqual(recorded.map(item => [item.to.taskId, item.resolved, item.rejected]).slice(0, 3), [
+      ['T-1', false, true],
+      ['T-2', true, undefined],
+      ['T-3', false, undefined],
+    ]);
+    harness.moveCard('tracker-t-3', 'rejected');
+    harness.service.orchestration.consolidatePending();
+    assert.deepEqual(links(), {
+      'T-1': 'rejected',
+      'T-2': 'resolved',
+      'T-3': 'rejected',
+    });
+    assert.ok(harness.events(event => event.cardId === 'tracker-t-4').some(event => event.reason === 'T-3 was rejected; T-4 gets no result from it.'));
+  });
+
   it('closes a paused or running card into Done when the tracker row is marked Done instead of resuming it', async () => {
     harness = createTrackerHarness({
       rows: [

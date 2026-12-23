@@ -198,7 +198,7 @@ describe('workflow board root cap guards on a closed subtree', () => {
     assert.equal(service.getCard('fresh').metadata.returns?.length ?? 0, 0);
   });
 
-  it('drops queued admission once and keeps the hold through reconciliation', async () => {
+  it('keeps the queued admission in place and the hold through reconciliation', async () => {
     breachedClosedRoot();
     patchCard('ran', {
       lifecycle: 'queued',
@@ -219,8 +219,8 @@ describe('workflow board root cap guards on a closed subtree', () => {
     });
     sweep();
     let held = service.getCard('ran');
-    assert.equal(held.lifecycle, 'idle');
-    assert.equal(sg.get('workflowQueueEntries/admission-ran') ?? null, null);
+    assert.equal(held.lifecycle, 'queued');
+    assert.equal(sg.get('workflowQueueEntries/admission-ran').cardId, 'ran');
 
     assert.deepEqual(sweep().resolved, []);
     service.releaseDependencies(boardId);
