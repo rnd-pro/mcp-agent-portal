@@ -15,6 +15,7 @@
  * @property {string} [kind] why a waiting run waits: 'decision' (a person must decide) or another wait
  * @property {string} [reason] what a waiting run waits for, or why a failed run failed; shown to people
  * @property {OpenQuestion[]} [questions] the questions behind a 'decision' wait; each is announced once
+ * @property {string} [hint] how the owner answers one of several questions; the notification shows it below them
  * @property {{ key: string, text: string }} [answer] the orchestrator's last answer for the owner
  * @property {string[]} [asking] the cards with an open question, and the task's own card, which takes replies for them
  * @property {Record<string, string>} [replies] the owner's last reply (comment id) by card
@@ -81,6 +82,22 @@ function clippedQuestion(text, limit) {
 }
 
 /**
+ * @param {string} title
+ * @returns {string} how the row names a card that waits for the owner
+ */
+export function rollupTitle(title) {
+  return clipped(title, ROLLUP_ENTRY_LIMIT);
+}
+
+/**
+ * @param {string} title a card that asks
+ * @returns {string} how the owner answers one of several cards on the row
+ */
+export function answerHint(title) {
+  return `To answer one of these cards, add a line that starts with its title and a colon, for example "${rollupTitle(title)}: <answer>".`;
+}
+
+/**
  * @typedef {object} OpenQuestion
  * @property {string} key the same question keeps its key, a question asked again by a later run gets a new one
  * @property {string} text
@@ -96,7 +113,7 @@ function childQuestions(children) {
     .filter(child => child.state === 'person')
     .sort((a, b) => a.id.localeCompare(b.id));
   let limit = Math.max(ROLLUP_ENTRY_LIMIT, Math.floor(ROLLUP_LIMIT / Math.max(1, waiting.length)));
-  let texts = waiting.map(child => `${clipped(child.title, ROLLUP_ENTRY_LIMIT)}: ${clippedQuestion(child.question, limit)}`);
+  let texts = waiting.map(child => `${rollupTitle(child.title)}: ${clippedQuestion(child.question, limit)}`);
   let entries = [];
   let length = 0;
   for (let text of texts) {
@@ -126,6 +143,22 @@ export function waitingRollupReport(children) {
     kind: 'decision',
     ...childQuestions(children),
   };
+}
+
+/**
+ * A notice the owner acts on, with the open questions of the children before it: a text on the row answers them.
+ * @param {TrackerRunReport} notice
+ * @param {Array<{id: string, title: string, state: string, question?: string, questionKey?: string}>} children
+ * @returns {TrackerRunReport}
+ */
+export function questionsWithNotice(notice, children) {
+  let { reason, questions } = childQuestions(children);
+  return questions.length ? {
+    state: 'waiting',
+    kind: 'decision',
+    reason: `${reason}; ${notice.reason}`,
+    questions,
+  } : notice;
 }
 
 /**

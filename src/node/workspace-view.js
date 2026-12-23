@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import { DEFAULT_WORKFLOW_BOARD_ID } from '../iso/workflow-board.js';
 import { isInternalOperationCard } from '../iso/workflow-board-overview.js';
+import { lowDiskWatch } from './low-disk.js';
 import { projectTabSummary } from './project-tab-summary.js';
 import { createWorkflowBoardService } from './workflow-board-service.js';
 
@@ -77,6 +78,7 @@ export function workspaceView({ graph, proxy, params, publish, fail }) {
   function dispose() {
     closed = true;
     graph.off('commit', update);
+    stopLowDisk?.();
   }
 
   function update(change) {
@@ -104,6 +106,7 @@ export function workspaceView({ graph, proxy, params, publish, fail }) {
   }
 
   graph.on('commit', update);
+  let stopLowDisk = filters && lowDiskWatch.follow(() => update());
   update();
   return dispose;
 }

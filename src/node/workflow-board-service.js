@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
+import { lowDiskWatch } from './low-disk.js';
 import { MAIN_SCOPE } from './orchestration/checkpoint-fold.js';
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -9,6 +10,7 @@ import {
   DEFAULT_WORKFLOW_BOARD_ID,
   createDefaultWorkflowBoard,
   deriveWorkflowWaiting,
+  waitsForPerson,
   evaluateWorkflowTransitionGates,
   getWorkflowTransition,
   hasActiveEscalation,
@@ -43,6 +45,7 @@ import {
   normalizeWorkflowComment,
   appendCardComment,
   coalesceReturnEvents,
+  isCardReply,
   isWakeDrivingReturn,
   normalizeWorkflowTransitionEvent,
   normalizeWorkflowTransitionRequest,
@@ -74,9 +77,11 @@ import { createWorkspaceDocResultDelivery, resultDocumentOf } from './google-wor
 import {
   baseHead,
   branchAheadOfBase,
+  cardEvidenceDir,
   cardWorktreeRoot,
   commitWorktree,
   isGitRepo,
+  preserveCardEvidence,
   provisionWorktree,
   reapOrphanWorktrees,
   removeWorktree,
@@ -90,6 +95,8 @@ import {
 } from './workflow-card-delivery.js';
 import {
   CONTEXT_RETRY_LIMIT,
+  PROMPT_RETRY_LIMIT,
+  START_RETRY_BASE_MS,
   orchestratorPositionBlock,
   withOrchestratorTurn,
   contextRetryDelayMs,
@@ -105,7 +112,7 @@ import { CAP, daemonPrincipal, derivePrincipal, evaluateIntent } from './server/
 import { getStateGraph } from './state-graph.js';
 import { RESTART_CAP, cardOrdering, isUndecided, orderingRefusal, restartCapAdvice } from './workflow-card-ordering.js';
 import { getTeamMemoryRoot } from '../../packages/agent-pool-mcp/src/runtime/paths.js';
-import { classifyAdmissionRefusal, isHostWideRefusal } from './admission-refusal.js';
+import { classifyAdmissionRefusal, isHostWideRefusal, withMissingCliRetry } from './admission-refusal.js';
 import { isDeterministicStage, workItemRoutingArgs } from './workflow-model-routing.js';
 import { ROLE_REFUSALS, changedCriteriaOf, mergeRoleChoice, normalizeRoleChoice, resolveStageRole, reworkContinuity, reworkDeltaBrief, workAnswerBlock } from './workflow-stage-roles.js';
 import { boardDelegationLimits, recordedSpend, rootConvergenceLimits, skipsPlanning } from './workflow-delegation.js';
@@ -129,8 +136,10 @@ import {
   projectOrchestratorKey,
 } from './project-orchestrators.js';
 import { cardPauses, cardsBelow, ownerPauses, pausesAfterResume, treePause, WORKFLOW_PAUSE_REASON } from './orchestration/card-pause.js';
+import { journalEventId } from './orchestration/orchestration-journal.js';
 import { createChildOutcomes } from './orchestration/child-outcomes.js';
 import { createMainResults } from './orchestration/main-results.js';
+import { isPersonReply, repliesBlock, unreadReplies, withRepliesRead } from './orchestration/card-replies.js';
 import { createOrchestratorLeases } from './orchestration/orchestrator-lease.js';
 import { createOrchestrationState } from './orchestration/orchestration-state.js';
 import { taskHistory } from './orchestration/task-history.js';
@@ -157,6 +166,7 @@ import {
   hasLiveWorker,
   isStaleAuditRefusal,
   liveWorkerCeilingMs,
+  taskRecordProof,
   runWorkerState,
   softTimeoutLiveWait,
   taskActivityTimestamp,
@@ -183,7 +193,12 @@ import { projectTabsFor } from './project-tabs.js';
 import { lastConversationMessage } from './chat-events/chat-event.js';
 import { mergeSkillSelections, normalizeSkillSelections, storedSkillSelections } from './team-memory/skill-assignment.js';
 import { admissionHold, beginBoardAdmission } from './runtime-continuity/admission-hold.js';
-import { EXECUTOR_SAFETY_BLOCK, TESTING_MODES, testingDecisionBlock } from './workflow-stage-prompt.js';
+import {
+  EXECUTOR_SAFETY_BLOCK, OUTPUT_FILES_PLAN_RULE, OUTPUT_FILES_RULE, TESTING_MODES, testingDecisionBlock,
+} from './workflow-stage-prompt.js';
+import {
+  auditOutputLines, declaredOutputs, keepOutputs, keptOutputsBlock, pinOutputs,
+} from './workflow-card-outputs.js';
 import { queueEntryDropOps } from './workflow-queue-drop.js';
 import { createImprovementProposals } from './improvement-proposals/improvement-proposals.js';
 
@@ -204,12 +219,13 @@ const SERVICE_OWNED_CARD_METADATA = [
   'resultAudit', 'orchestratorReturns', 'ownerEscalation', 'orchestratorBlock',
   'rootConvergenceBreached', 'rootDecision', 'countedUnder', 'dependencyDecision', 'humanAnswer',
   'workRevisedAt', 'enteredColumn', 'enteredColumnAt', 'plan', 'auditPlan',
-  'reworkCycles', 'reworkProgress', 'testingDecision', 'checklist', 'reportedOutcome',
+  'reworkCycles', 'reworkProgress', 'testingDecision', 'checklist', 'outputs', 'reportedOutcome',
 ];
 const DEFAULT_EVENT_LIMIT = 50;
 const MAX_EVENT_LIMIT = 200;
 const COMPACT_CARD_LIMIT = 20;
 const AUDIT_START_RETRY_MS = 60 * 1000;
+const DELIVERED_CHECKS_PER_PASS = 5;
 const AUDIT_START_RETRIES = 10;
 const COMPACT_EVENT_LIMIT = 8;
 const DEFAULT_LEASE_TTL_MS = 30 * 60 * 1000;
@@ -243,8 +259,17 @@ const DEFAULT_ESCALATION_BACKOFF_MS = 5 * 60 * 1000;
 const MAX_ESCALATION_BACKOFF_MS = 60 * 60 * 1000;
 const INFRASTRUCTURE_FAILURE_LIMIT = 12;
 const DISTANT_RESET_MS = 15 * 60 * 1000;
+// Board modes in which nothing is admitted.
+const HALTED_BOARD_MODES = [
+  'paused',
+  'draining',
+  'stopped',
+  'maintenance',
+  'recovery_only',
+];
 // A card in a long provider wait asks admission again this often, so it starts soon after a person clears the wait.
 const CAPACITY_RECHECK_MS = 15 * 60 * 1000;
+const POOL_RECHECK_MS = 60 * 1000;
 
 // The tolerances of the active group for the work of a run: its role's for an orchestrator turn, else the group's own.
 function runTolerances(run) {
@@ -260,6 +285,10 @@ function returnCapFor(board) {
 // most this many times. Audit FAIL rework has no cap of its own; it counts toward the orchestrator return cap
 // (automation.orchestratorReturnCap, workflow-orchestrator-return.js), the bound on automatic retries.
 const LOST_TASK_RESUME_LIMIT = 3;
+// An instruction of an agent. The prefix `reply-` marks a person's words, which release a card that waits for them.
+const AGENT_REPLY_PREFIX = 'agent-reply-';
+// All an agent may do to a card that asks the owner. Anything else could change, close or remove it without the answer.
+const AGENT_INTENTS_ON_QUESTION = new Set(['read', 'card.comment', 'card.answer']);
 const ESCALATION_KIND_PATTERN = /ESCALATION_KIND:\s*([a-z_]+)/i;
 const ESCALATION_DETAIL_PATTERN = /ESCALATION_DETAIL:\s*(.+)/i;
 const ESCALATION_SUGGESTION_PATTERN = /ESCALATION_SUGGESTION:\s*(.+)/i;
@@ -852,11 +881,13 @@ export function createWorkflowBoardService(opts = {}) {
     worktreeOwner = crypto.createHash('sha256').update(path.resolve(stateGraph?.snapshotPath ?? '')).digest('hex').slice(0, 16),
     // How often the reaper also sweeps the other repos cards use (registered projects, card base repos).
     otherRepoReapIntervalMs = 10 * 60_000,
+    // How long a finished worktree that holds work is left alone before it is examined again.
+    keptWorktreeRecheckMs = 10 * 60_000,
     // Worktree git ops seam — injectable so service-level tests stub the lifecycle instead of driving
     // real git. Production uses the real module against the project repo.
     worktreeOps = {
       isGitRepo, provisionWorktree, reviewCardCommit, runCommitReviewChecks, verifyStoredCommitApproval, commitWorktree,
-      removeWorktree, reapOrphanWorktrees, branchAheadOfBase,
+      removeWorktree, reapOrphanWorktrees, branchAheadOfBase, preserveCardEvidence,
     },
     // Specialty map that biases per-card stage-agent selection toward the best-fitting connected
     // agent. Data-driven and overridable so a host can extend the heuristics without forking the scorer.
@@ -875,8 +906,8 @@ export function createWorkflowBoardService(opts = {}) {
     throw new Error('Workflow board service requires a StateGraph instance.');
   }
   function closedAs(card) {
-    let board = storedBoard(card.boardId);
-    if (!classifyWorkflowGraph(board).isTerminal(card.columnId)) return null;
+    let board = boardOf(card);
+    if (!board || !classifyWorkflowGraph(board).isTerminal(card.columnId)) return null;
     return isSuccessfulClose(board, card.columnId) ? 'done' : 'rejected';
   }
 
@@ -885,9 +916,10 @@ export function createWorkflowBoardService(opts = {}) {
     runsOf: getRunsForCard,
     isMain: isMainCard,
     closedAs,
-    asksOwner: card => card.columnId === decisionColumnId(storedBoard(card.boardId)),
+    asksOwner: card => card.columnId === decisionColumnId(boardOf(card) ?? {}),
     auditPassed: id => checkPassed(getChecks(id).audit),
     revisionOf: workRevisionOf,
+    progressOf,
   });
   let childOutcomes = createChildOutcomes({
     cardOf: id => stateGraph.get(`workflowCards/${id}`),
@@ -1146,17 +1178,59 @@ export function createWorkflowBoardService(opts = {}) {
     return record;
   }
 
-  function removeCardWorktree(card, wt) {
+  function removeCardWorktree(card, wt, options = {}) {
     return worktreeOps.removeWorktree({
       repoRoot: wt.repoRoot ?? cardBaseRepo(card),
       worktreePath: wt.path,
       branch: wt.branch,
       baseRef: wt.baseRef,
       owner: worktreeOwner,
+      keptOutputs: card.metadata?.outputs ?? null,
+      ...options,
     });
   }
 
-  // Reclaim this installation's rejected and orphaned checkouts. Keep branches and active runs.
+  // Whether a done card may give up its worktree: the owner no longer reviews its task, and its result files were kept.
+  function deliveryIsClosed(card, isRunning) {
+    let outputs = card.metadata?.outputs;
+    if (outputs?.paths?.length || cardWorktree(card)?.retained?.code === 'outputs') return false;
+    let root = stateGraph.get(`workflowCards/${rootIdOf(card)}`);
+    let board = root && stateGraph.get(`workflowBoards/${root.boardId}`);
+    return Boolean(board) && classifyWorkflowGraph(board).isTerminal(root.columnId) && !isRunning(root.id);
+  }
+
+  // An open card may read the files of a finished card, also of a deleted one, when it depends on that card or its root,
+  // directly or through other finished cards.
+  function hasOpenDependent(cardId, rootId = cardId) {
+    let sources = new Set([cardId, rootId]);
+    let dependents = Object.values(getCollection(stateGraph, 'workflowCards'))
+      .filter(card => card.id !== cardId && (card.dependsOn ?? card.depends_on)?.length)
+      .map(card => ({
+        card,
+        upstream: cardDependsOn(card).map(edge => edge.cardId),
+      }));
+    // A set visits what is added during the loop, each card once.
+    for (let source of sources) {
+      for (let { card, upstream } of dependents) {
+        if (!upstream.includes(source)) continue;
+        let board = stateGraph.get(`workflowBoards/${card.boardId}`);
+        if (!board || !classifyWorkflowGraph(board).isTerminal(card.columnId)) return true;
+        sources.add(card.id);
+      }
+    }
+    return false;
+  }
+
+  // Whether an open dependent card, or a pause or a question to the owner on the card or its root, holds a finished card.
+  function finishedCardIsHeld(card) {
+    let rootId = rootIdOf(card);
+    return hasOpenDependent(card.id, rootId) || [...new Set([card.id, rootId])].some((id) => {
+      let escalation = stateGraph.get(`workflowCards/${id}`)?.metadata?.escalation;
+      return heldByPause(id) || Boolean(escalation && normalizeWorkflowEscalationState(escalation).kind === 'needs_human');
+    });
+  }
+
+  // Reclaim this installation's finished and orphaned checkouts. Keep branches and active runs.
   async function reconcileWorktreeCleanup(board) {
     if (!worktreeIsolationEnabled(board)) return { removed: [], reaped: [] };
     let classifier = classifyWorkflowGraph(board);
@@ -1165,34 +1239,55 @@ export function createWorkflowBoardService(opts = {}) {
     let { closeColumnId } = releaseTailColumns(board);
     let removed = [];
     let retained = [];
+    let deliveredChecks = 0;
     for (let card of cards) {
       let wt = cardWorktree(card);
-      if (!wt || !classifier.isTerminal(card.columnId) || isRunning(card.id)) continue;
-      // A delivered card keeps its worktree: its uncommitted changes are preserved for an explicit commit.
-      if (card.columnId === closeColumnId) continue;
+      if (!wt || !classifier.isTerminal(card.columnId) || isRunning(card.id) || finishedCardIsHeld(card)) continue;
+      let delivered = card.columnId === closeColumnId;
+      if (delivered && !deliveryIsClosed(card, isRunning)) continue;
       // AU14: only the worktree is removed. The card branch stays (a discarded card's branch holds
       // unmerged commits a human may want to inspect; a merged card's branch is the record of its work).
-      let result = await removeCardWorktree(card, wt);
+      if (recentlyKept(wt.path)) continue;
+      // A full board has many of them after a restart. The next passes check the others.
+      if (delivered && ++deliveredChecks > DELIVERED_CHECKS_PER_PASS) continue;
+      let stillFinished = () => {
+        let latest = stateGraph.get(`workflowCards/${card.id}`);
+        return latest?.columnId === card.columnId && !isRunning(card.id) && !finishedCardIsHeld(latest)
+          && (!delivered || deliveryIsClosed(latest, isRunning));
+      };
+      let result = await removeCardWorktree(card, wt, { published: delivered, mayRemove: stillFinished });
       if (result?.kept) {
+        // A card reopened during the checks gets no note.
+        if (!stillFinished()) continue;
+        keptWorktrees.set(wt.path, now());
         retained.push({ cardId: card.id, ...result });
         if (!retentionRecorded(card, result)) {
-          persistCardMetadata(card, (m) => Object.assign(m, retainedWorktreeMetadata(card.id, m, result, now())));
+          persistCardMetadata(card, (m) => {
+            let { returns, worktree } = retainedWorktreeMetadata(card.id, m, result, now());
+            m.worktree = worktree;
+            // The task of a delivered card is closed: the note must not wake an agent.
+            if (!delivered) m.returns = returns;
+          });
         }
         continue;
       }
-      persistCardMetadata(card, (m) => { delete m.worktree; });
+      persistCardMetadata(card, (m) => {
+        delete m.worktree;
+        if (delivered) m.releasedArtifactRevision = m.commitDecision?.artifactRevision ?? null;
+      });
       removed.push({ cardId: card.id, branch: wt.branch });
     }
-    let liveCardIds = liveWorktreeCardIds(isRunning);
+    let isLive = cardId => hasOpenDependent(cardId) || mayOwnWorktree(stateGraph.get(`workflowCards/${cardId}`), isRunning);
     let reaped = [];
     if (await repoIsGit(projectRoot)) {
       reaped = await worktreeOps.reapOrphanWorktrees({
         repoRoot: projectRoot,
         worktreeRoot,
-        liveCardIds,
+        isLive,
         owner: worktreeOwner,
         reapUnmarked: false,
-        onRetained: entry => reportRetainedOrphanWorktree(entry),
+        onRetained: reportRetainedOrphanWorktree,
+        skip: recentlyKept,
       });
     }
     if (now() - lastOtherRepoReapAt >= otherRepoReapIntervalMs) {
@@ -1203,10 +1298,11 @@ export function createWorkflowBoardService(opts = {}) {
         reaped.push(...await worktreeOps.reapOrphanWorktrees({
           repoRoot,
           worktreeRoot: cardWorktreeRoot(repoRoot),
-          liveCardIds,
+          isLive,
           owner: worktreeOwner,
           reapUnmarked: false,
-          onRetained: entry => reportRetainedOrphanWorktree(entry),
+          onRetained: reportRetainedOrphanWorktree,
+          skip: recentlyKept,
         }));
       }
     }
@@ -1236,31 +1332,37 @@ export function createWorkflowBoardService(opts = {}) {
     return retained?.code === result.code && retained?.path === result.path;
   }
 
+  // When a worktree was last found to hold work. The full check takes many Git calls, so it does not repeat every pass.
+  let keptWorktrees = new Map();
+
+  function recentlyKept(worktreePath) {
+    let at = keptWorktrees.get(worktreePath);
+    if (at !== undefined && now() - at < keptWorktreeRecheckMs) return true;
+    keptWorktrees.delete(worktreePath);
+    return false;
+  }
+
   let retainedOrphanPaths = new Set();
 
   // An orphan of a deleted card has no card to record on: report it once so the operator can find the work.
   function reportRetainedOrphanWorktree(entry) {
-    if (getCard(entry.cardId) || retainedOrphanPaths.has(entry.path)) return;
+    keptWorktrees.set(entry.path, now());
+    if (stateGraph.get(`workflowCards/${entry.cardId}`) || retainedOrphanPaths.has(entry.path)) return;
     retainedOrphanPaths.add(entry.path);
     console.warn(`[workflow-board] kept worktree ${entry.path} (branch ${entry.branch}): ${entry.detail}. Commit or merge its work before removing it.`);
   }
 
   let lastOtherRepoReapAt = -Infinity;
 
-  // Cards on any board that may still own a worktree: not in a terminal column of their own board, or
-  // still running. A card whose board is gone counts as live, so its worktree is never reaped blind.
-  function liveWorktreeCardIds(isRunning) {
-    let boards = getCollection(stateGraph, 'workflowBoards');
-    let classifiers = new Map();
-    let live = new Set();
-    for (let card of workCards()) {
-      let board = boards[card.boardId];
-      if (board && !classifiers.has(board.id)) classifiers.set(board.id, classifyWorkflowGraph(board));
-      // A delivered card keeps its worktree (uncommitted changes, or commits not yet taken): only reject terminals are reaped.
-      let delivered = Boolean(board) && card.columnId === releaseTailColumns(board).closeColumnId && Boolean(cardWorktree(card));
-      if (!board || delivered || !classifiers.get(board.id).isTerminal(card.columnId) || isRunning(card.id)) live.add(card.id);
-    }
-    return live;
+  // Whether a card on any board may still own a worktree: not in a terminal column of its own board, still
+  // running, or held. A card whose board is gone counts as live, so its worktree is never reaped blind.
+  function mayOwnWorktree(card, isRunning) {
+    if (!card) return false;
+    let board = stateGraph.get(`workflowBoards/${card.boardId}`);
+    if (!board || !classifyWorkflowGraph(board).isTerminal(card.columnId)) return true;
+    // The worktree of a delivered card has its own conditions (reconcileWorktreeCleanup), so it is never an orphan here.
+    let delivered = card.columnId === releaseTailColumns(board).closeColumnId && Boolean(cardWorktree(card));
+    return delivered || isRunning(card.id) || finishedCardIsHeld(card);
   }
 
   // The repos besides the project root where card worktrees may live: every registered project's repo and
@@ -1306,11 +1408,25 @@ export function createWorkflowBoardService(opts = {}) {
       return protectedCardRefusal('The improvement proposals card is permanent: it takes comments and owner decisions on its items, nothing else.');
     }
     let verdict = evaluateIntent({ type, ...extra }, principal);
+    if (verdict.ok && principal.kind === 'agent' && extra.cardId && !AGENT_INTENTS_ON_QUESTION.has(type)) {
+      let card = stateGraph.get(`workflowCards/${extra.cardId}`);
+      if (card && asksPerson(card)) {
+        return ownerQuestionRefusal(`Card ${card.id} waits for the owner's answer. An agent can only comment on it.`);
+      }
+    }
     if (verdict.ok) return { ok: true };
     return {
       ok: false,
       status: verdict.verdict === 'pendingApproval' ? 'pendingApproval' : 'blocked',
       failures: [{ gate: 'capability', reason: verdict.reason, capability: verdict.capability }],
+    };
+  }
+
+  function ownerQuestionRefusal(reason) {
+    return {
+      ok: false,
+      status: 'blocked',
+      failures: [createFailure('owner_question', reason)],
     };
   }
 
@@ -1711,6 +1827,12 @@ export function createWorkflowBoardService(opts = {}) {
         delete merged.metadata[field];
       }
     }
+    // The inbox carries the answers of the owner: no agent edits it.
+    if (principal.kind === 'agent') {
+      if (current?.metadata?.returns === undefined) delete merged.metadata.returns;
+      else merged.metadata.returns = clone(current.metadata.returns);
+      if (current && hasOwnerQuestion(current)) merged.metadata.escalation = clone(current.metadata.escalation);
+    }
     // A card edit never lifts the owner's pause: only a resume does.
     if (current) merged.blockers = uniqueArray([...textArray(merged.blockers), ...ownerPauses(current)]);
     // Only board policy selects the global session. Never trust a caller's metadata.
@@ -1749,6 +1871,8 @@ export function createWorkflowBoardService(opts = {}) {
       if (id) card.metadata[key] = id;
       else delete card.metadata[key];
     }
+    // A corrected card may start again.
+    if (stoppedAtStart(current?.metadata) && startInputOf(card) !== startInputOf(current)) releaseOrchestratorBlock(card.metadata);
 
     // Board-driven column authority (S5 carry-over). The iso normalizer is board-agnostic, so the
     // board's own column set is the authority here: a card may land in any default or
@@ -2008,7 +2132,7 @@ export function createWorkflowBoardService(opts = {}) {
     };
   }
 
-  function requestTransition(input = {}, principal = resolvePrincipal(), { ordered = false } = {}) {
+  function requestTransition(input = {}, principal = resolvePrincipal(), { ordered = false, stageRun = null } = {}) {
     let actor = principal.label;
     let request = normalizeWorkflowTransitionRequest({ ...input, actor });
     let board = ensureBoard(request.boardId);
@@ -2043,7 +2167,7 @@ export function createWorkflowBoardService(opts = {}) {
       // A stage marker belongs to the column that set it: a move out of that column clears it.
       let movedFrom = request.toColumnId !== card.columnId ? clearColumnMarkers(card) : card;
       if (isSuccessfulClose(board, request.toColumnId)) {
-        movedFrom = settledDeliveryCard(movedFrom, ts);
+        movedFrom = settledDeliveryCard(movedFrom, ts, { closing: true });
       }
       if (ordered) movedFrom = withOrderedRestart(movedFrom);
       if (restart) movedFrom = withTurnDue(board, movedFrom, 'The orchestrator restarted this card. Continue it.');
@@ -2077,6 +2201,11 @@ export function createWorkflowBoardService(opts = {}) {
 
     if (status === 'accepted') {
       ops.push({ op: 'set', path: `workflowCards/${card.id}`, value: nextCard });
+      if (stageRun) {
+        let { column } = stageDecisionRevisions(nextCard);
+        let stageIntent = { ...stageRun.stageIntent, revisions: { ...stageRun.stageIntent.revisions, column } };
+        ops.push({ op: 'set', path: `workflowRuns/${stageRun.id}`, value: { ...stageRun, stageIntent } });
+      }
       let liveOwner = hasRuntimeAdvanceOwner(card);
       if (!liveOwner
         && (leavingQueuedStage || classifyWorkflowGraph(board).isTerminal(nextCard.columnId))) {
@@ -2772,11 +2901,132 @@ export function createWorkflowBoardService(opts = {}) {
     });
   }
 
+  /**
+   * The proof that an open card goes on, or the best known reason of its rest.
+   * @param {object} card
+   * @returns {import('./orchestration/main-results.js').Progress}
+   */
+  function progressOf(card) {
+    let board = boardOf(card);
+    if (!board) {
+      return {
+        proof: null,
+        reason: 'Its board no longer exists.',
+      };
+    }
+    let runs = getRunsForCard(card.id);
+    let gap = resolveColumnStaleAgeMs(cardAutomation(board, card)) || DEFAULT_COLUMN_STALE_AGE_MS;
+    let review = reviewProof(card, gap);
+    if (runs.some(run => RUNNING_RUN_STATUSES.has(run.status)) || review === 'alive') return { proof: 'works' };
+    let waiting = deriveWorkflowWaiting(card, {
+      now: now(),
+      inHumanLane: card.columnId === decisionColumnId(board),
+      inHoldColumn: card.columnId === releaseTailColumns(board).publishColumnId,
+    });
+    let breaches = board.mode === 'paused' ? board.metadata?.budgetBreaker?.breaches : null;
+    if (HALTED_BOARD_MODES.includes(board.mode) && !breaches || hasPausedRun(card.id, runs) || pauseOver(card)
+      || waitsForPerson(waiting, card) || mainResults.pendingResult(card)) return { proof: 'person' };
+    if (breaches) {
+      return {
+        proof: null,
+        reason: `Its board is paused because the budget is used up (${formatBudgetBreaches(breaches)}).`,
+      };
+    }
+    let retries = waiting?.reason === 'backoff' && waiting.dueAt
+      && normalizeWorkflowBoardAutomation(board.automation).recovery === 'auto';
+    if (retries || liveQueueEntryForCard(board.id, card.id)) return { proof: 'works' };
+    if (review === 'unverified' || now() - lastWorkAt(card, runs) < gap) return { proof: 'gap' };
+    let stopped = waiting?.reason === 'guard' ? waiting.message : card.blockers?.join(' ');
+    let undecided = waiting?.reason === 'commit_decision' ? 'Its audit passed, but nobody decided on the commit.' : null;
+    let failed = waiting?.reason === 'backoff' ? card.metadata.escalation.detail
+      : startFailures(runs).length ? `Its last start failed: ${startFailures(runs)[0].error ?? 'unknown error'}` : null;
+    return {
+      proof: null,
+      upstream: stopped ? [] : openUpstreamOf(board, card),
+      anyUpstream: Boolean(card.metadata?.joinPolicy),
+      reason: stopped || (review ? 'Its independent audit gives no sign of life.' : null) || undecided || failed
+        || 'No agent is working on it and nothing is queued.',
+    };
+  }
+
+  // When a card last worked, arrived in its column, stopped or began to fail its starts, whose number is limited. Its
+  // `updatedAt` proves nothing: a failed start or a note renews it too.
+  function lastWorkAt(card, runs) {
+    let { enteredColumnAt, orchestratorBlock, independentAudit } = card.metadata ?? {};
+    let worked = runs.filter(run => run.taskIds.length && !RECOVERY_RECORD_STATUSES.has(run.status))
+      .map(run => run.completedAt ?? run.startedAt);
+    let failing = startFailures(runs).at(-1)?.startedAt;
+    return Math.max(...[card.createdAt, enteredColumnAt, orchestratorBlock?.at, independentAudit?.completedAt, failing, ...worked]
+      .map(at => Number(at) || 0));
+  }
+
+  // The orchestrator turns that failed before a task started, newest first, since the last one that started or that
+  // stopped the card.
+  function startFailures(runs) {
+    let turns = runs.filter(isOrchestratorRun).reverse();
+    let end = turns.findIndex(run => run.status !== 'failed' || run.taskIds.length || run.routing?.refused);
+    return end < 0 ? turns : turns.slice(0, end);
+  }
+
+  // The wait before a card starts again whose last orchestrator turns failed to start, or null.
+  function startRetryWait(board, card) {
+    if (cardStageAction(board, card) !== 'orchestrate') return null;
+    let failures = startFailures(getRunsForCard(card.id));
+    if (!failures.length) return null;
+    let until = failures[0].updatedAt + contextRetryDelayMs(failures.length - 1, START_RETRY_BASE_MS);
+    return until > now() ? {
+      ...capacityWaitRecord(null, {
+        reason: 'start_failed',
+        message: `The last start failed: ${failures[0].error ?? 'unknown error'}`,
+        until,
+      }),
+      since: failures.at(-1).startedAt,
+      attempts: failures.length,
+    } : null;
+  }
+
+  // What proves that the open independent audit of a card still goes on, or null without one. A reviewer may be silent as
+  // long as its route allows it to run.
+  function reviewProof(card, gap) {
+    let review = card.metadata?.independentAudit;
+    if (review?.status !== 'running') return null;
+    let task = stateGraph.get(`tasks/${review.taskId}`) ?? {};
+    let status = runtimeTaskStatus(task);
+    if (!RUNTIME_READY_STATUSES.has(status) && !RUNTIME_RUNNING_STATUSES.has(status)) return null;
+    let startedAt = task.startedAt ?? review.requestedAt;
+    return taskRecordProof({ ...task, startedAt }, now(), Math.max(gap, liveWorkerCeilingMs(review, gap) ?? 0));
+  }
+
+  // The cards a card still waits for. A missing one proves nothing, nor does a card above it, which waits for it in turn.
+  function openUpstreamOf(board, card) {
+    let classifier = classifyWorkflowGraph(board);
+    let released = releasedEdgesFor(card);
+    let above = new Set([card.id]);
+    let parentOf = item => stateGraph.get(`workflowCards/${item.parentCardId}`);
+    for (let parent = parentOf(card); parent && !above.has(parent.id); parent = parentOf(parent)) above.add(parent.id);
+    return cardDependsOn(card).filter(dep => !released.has(dep.cardId)).flatMap(dep => {
+      let upstream = stateGraph.get(`workflowCards/${dep.cardId}`);
+      if (!upstream || above.has(upstream.id)) {
+        return [{
+          proof: null,
+          title: upstream?.title ?? dep.cardId,
+          reason: 'The card no longer exists.',
+          circle: Boolean(upstream),
+        }];
+      }
+      return dependencyEdgeSatisfied(dep, upstream, getRunsForCard(upstream.id), getChecks(upstream.id), classifier)
+        ? [] : [upstream];
+    });
+  }
+
+  // Asked for many cards in each pass, so only the children are cloned, not the whole collection.
   function childCardsForParent(parentId) {
     let id = textOrNull(parentId);
     if (!id) return [];
-    return workCards()
-      .filter(card => textOrNull(card.parentCardId ?? card.parent_card_id) === id);
+    return Object.values(stateGraph.get('workflowCards') ?? {})
+      .filter(card => textOrNull(card.parentCardId ?? card.parent_card_id) === id
+        && !isInternalOperationCard(card) && !isDiscussionCard(card))
+      .map(clone);
   }
 
   function descendantCardsOf(rootId) {
@@ -2790,7 +3040,7 @@ export function createWorkflowBoardService(opts = {}) {
   // Every card below a card, at any depth; `open` leaves the closed ones out.
   function allCardsBelow(rootId, { open = false } = {}) {
     return cardsBelow(rootId, workCards()).filter(card => !open
-      || !classifyWorkflowGraph(ensureBoard(card.boardId)).isTerminal(card.columnId));
+      || !closedAs(card));
   }
 
   function pauseOver(card) {
@@ -2910,7 +3160,7 @@ export function createWorkflowBoardService(opts = {}) {
   //   workflowQueueEntries/{admissionId}  → { cardId, boardId, columnId, groupKey, priority,
   //                                           enqueuedAt, queueEpoch, admissionId, notBefore,
   //                                           capacityWait? { reason, message, since, lastAt,
-  //                                           attempts, retryAt, load } while Agent Pool refuses }
+  //                                           attempts, retryAt, load, missingCli? } while Agent Pool refuses }
   //   workflowQueueCursor/{boardId}       → { groupKey } persisted round-robin cursor
   //   workflowAdmissionLease/{boardId}    → { owner, leaseEpoch, startedAt, heartbeatAt, ttlMs }
   //   workflowAdmissionResolution/{cardId}→ { cardId, leaseEpoch, admissionId, phase, startedAt }
@@ -2957,7 +3207,8 @@ export function createWorkflowBoardService(opts = {}) {
     let enqueuedAt = now();
     let queueEpoch = readQueueEpoch(board.id);
     let admissionId = computeAdmissionId(board.id, card.id, enqueuedAt, queueEpoch);
-    let notBefore = finiteNumber(opts.notBefore);
+    let capacityWait = startRetryWait(board, card) ?? opts.capacityWait;
+    let notBefore = Math.max(finiteNumber(opts.notBefore) ?? 0, recheckAt(capacityWait) ?? 0) || null;
     // Priority inheritance (AD-5, inv 24): the admission-ordering priority is the MAX of this card's
     // own priority and every transitive downstream waiter's priority, so an upstream feeding a
     // high-priority dependent is admitted ahead of unrelated low-priority cards and never starved.
@@ -2975,8 +3226,8 @@ export function createWorkflowBoardService(opts = {}) {
       priorityLabel: textOrNull(card.priority) ?? 'normal',
       enqueuedAt,
       queueEpoch,
-      notBefore: notBefore ?? recheckAt(opts.capacityWait),
-      ...(opts.capacityWait ? { capacityWait: opts.capacityWait } : {}),
+      notBefore,
+      ...(capacityWait ? { capacityWait } : {}),
     };
     let queued = normalizeWorkflowCardInput({
       ...card,
@@ -3448,9 +3699,9 @@ export function createWorkflowBoardService(opts = {}) {
   // visibility. Returns the next metadata + event without committing, so callers can fold both into
   // their own (possibly CAS-fenced) frame. Shared by the release/max-blocked-age path and the
   // admission-time cycle guard (inv 22) so every escalation uses one vocabulary.
-  function buildDependencyEscalation(board, card, principal, detail, suggestedResolution, ts) {
+  function buildDependencyEscalation(board, card, principal, detail, suggestedResolution, ts, kind = 'needs_decision') {
     let escalation = normalizeWorkflowEscalation(
-      { kind: 'needs_decision', detail, suggestedResolution, raisedBy: principal.label },
+      { kind, detail, suggestedResolution, raisedBy: principal.label },
       { now: ts },
     );
     let existing = card.metadata?.escalation ? normalizeWorkflowEscalationState(card.metadata.escalation) : null;
@@ -3463,7 +3714,7 @@ export function createWorkflowBoardService(opts = {}) {
       humanEscalated: existing?.humanEscalated ?? false,
       history: [
         ...(existing?.history ?? []),
-        { kind: 'needs_decision', detail, runId: null, at: ts },
+        { kind, detail, runId: null, at: ts },
       ],
     });
     let metadata = { ...(card.metadata ?? {}), escalation: state };
@@ -3479,7 +3730,7 @@ export function createWorkflowBoardService(opts = {}) {
       mode: 'auto',
       reason: detail,
       status: 'accepted',
-      sideEffects: [{ type: 'escalation', status: 'raised', kind: 'needs_decision', detail }],
+      sideEffects: [{ type: 'escalation', status: 'raised', kind, detail }],
     }, { id: escId, now: ts });
     return { metadata, event };
   }
@@ -3489,8 +3740,8 @@ export function createWorkflowBoardService(opts = {}) {
   // queue let that one orchestrator turn run). Its block clock restarts, so a dependent the orchestrator keeps
   // waiting is asked again only after a new horizon. A card that is not dependency-blocked keeps the in-place
   // escalation, which re-engages the orchestrator by itself. Returns the updated card.
-  function escalateBlockedDependent(board, card, principal, detail, suggestedResolution) {
-    let blocked = normalizeWorkflowLifecycle(card.lifecycle) === 'blocked' || Boolean(dependencyBlockState(card));
+  function escalateBlockedDependent(board, card, principal, detail, suggestedResolution, decideNow = false) {
+    let blocked = decideNow || normalizeWorkflowLifecycle(card.lifecycle) === 'blocked' || Boolean(dependencyBlockState(card));
     if (!blocked || activeRunForCard(card.id)) {
       return raiseDependencyEscalation(board, card, principal, detail, suggestedResolution);
     }
@@ -3664,31 +3915,104 @@ export function createWorkflowBoardService(opts = {}) {
     return ['error', 'failed', 'cancelled'].includes(textOrNull(latest.status));
   }
 
+  // Apply the policy of one edge whose upstream failed or was deleted.
+  function resolveUpstreamEdge(board, card, edge, principal, kind, decideNow = false) {
+    let detail = dependencyFailureDetail(edge.cardId, card.id, edge.onUpstreamFailure, kind);
+    if (deferredResults(card).some(item => item.edge.cardId === edge.cardId)) setDeferredResult(board, card, edge, 'accepted', kind);
+    if (edge.onUpstreamFailure === 'release') {
+      commitReleasedEdge(card, edge.cardId, principal);
+      return 'release';
+    }
+    if (edge.onUpstreamFailure === 'cancel_self') {
+      cancelDependentCard(board, card, principal, detail);
+      return 'cancel_self';
+    }
+    // block_and_escalate (default): the dependent's blocked edge is a decision for the orchestrator.
+    escalateBlockedDependent(board, card, principal, detail, 'Decide whether to release, reroute, or cancel the dependent.', decideNow);
+    return 'block_and_escalate';
+  }
+
+  // The board event that keeps an upstream's result for a dependent with an open owner question.
+  function deferredResultId(card, edge) {
+    return journalEventId('dependency', `deferred:${card.id}:${card.createdAt}:${edge.cardId}`);
+  }
+
+  function setDeferredResult(board, card, edge, status, kind) {
+    let id = deferredResultId(card, edge);
+    let ts = now();
+    let value = normalizeWorkflowTransitionEvent({
+      eventType: 'dependency',
+      boardId: board.id,
+      cardId: card.id,
+      actor: daemonPrincipal().label,
+      mode: 'auto',
+      reason: `Upstream ${edge.cardId}: its result ${status === 'blocked' ? 'waits for' : 'was applied after'} the owner's answer.`,
+      status,
+      sideEffects: [{ type: 'dependency_deferred', upstreamCardId: edge.cardId, kind }],
+    }, { id, now: ts });
+    stateGraph.commit([{ op: 'set', path: `workflowTransitions/${id}`, value }], sourceForPrincipal(daemonPrincipal()));
+  }
+
+  function deferredResults(card) {
+    return cardDependsOn(card).flatMap(edge => {
+      let event = stateGraph.get(`workflowTransitions/${deferredResultId(card, edge)}`);
+      return event?.status === 'blocked' ? [{ edge, kind: event.sideEffects[0].kind }] : [];
+    });
+  }
+
+  // The upstream results an answered card has to decide on: the kept ones, and an upstream that was retired or failed
+  // without an event of its own.
+  function openUpstreamResults(card, board) {
+    let kept = deferredResults(card);
+    let released = releasedEdgesFor(card);
+    let { classifier } = boardGraph(board);
+    let failed = cardDependsOn(card).filter(edge => {
+      if (released.has(edge.cardId) || kept.some(item => item.edge.cardId === edge.cardId)) return false;
+      let upstream = stateGraph.get(`workflowCards/${edge.cardId}`);
+      if (!upstreamInTerminalFailure(upstream, board)) return false;
+      return classifier.isTerminal(upstream.columnId)
+        ? upstream.columnId === rejectTerminalColumnId(board) || ['rejected', 'cancelled'].includes(upstream.metadata?.resolution?.status)
+        : !dependencyEdgeSatisfied(edge, upstream, getRunsForCard(upstream.id), getChecks(upstream.id), classifier);
+    });
+    return [
+      ...kept,
+      ...failed.map(edge => ({
+        edge,
+        kind: 'terminal_failure',
+      })),
+    ];
+  }
+
+  // The owner has answered: what became of the upstream cards meanwhile counts now, unless a card recovered. The
+  // orchestrator gets the answer and the dependency decision in one turn.
+  function applyDeferredResults(board, card, deferred, principal) {
+    for (let { edge, kind } of deferred) {
+      let live = clone(stateGraph.get(`workflowCards/${card.id}`));
+      let upstream = stateGraph.get(`workflowCards/${edge.cardId}`);
+      let counts = kind === 'deleted' || !upstream || upstreamInTerminalFailure(upstream, board);
+      if (counts && !classifyWorkflowGraph(board).isTerminal(live.columnId)) resolveUpstreamEdge(board, live, edge, principal, kind, true);
+      else setDeferredResult(board, card, edge, 'accepted', kind);
+    }
+    return clone(stateGraph.get(`workflowCards/${card.id}`));
+  }
+
   // Failure propagation (inv 22): an upstream reaching a terminal-failure or being deleted resolves
   // every downstream edge that points at it, per the dependent's `onUpstreamFailure`. Fan-in fast-fail:
   // a dependent with multiple edges resolves the moment ANY required edge terminal-fails (we do not
-  // wait for the others). Never a silent permanent block.
+  // wait for the others). Never a silent permanent block. A dependent with an open owner question stays as it is:
+  // releaseDependencies applies the result after the answer.
   function propagateUpstreamResolution(upstreamCard, board, kind) {
     let principal = daemonPrincipal();
     let resolved = [];
     for (let dependent of boardCardsFor(board.id)) {
-      let deps = cardDependsOn(dependent);
-      let edge = deps.find(dep => dep.cardId === upstreamCard.id);
+      let edge = cardDependsOn(dependent).find(dep => dep.cardId === upstreamCard.id);
       if (!edge) continue;
       let live = clone(stateGraph.get(`workflowCards/${dependent.id}`));
       if (!live) continue;
-      let detail = dependencyFailureDetail(upstreamCard.id, dependent.id, edge.onUpstreamFailure, kind);
-      if (edge.onUpstreamFailure === 'release') {
-        commitReleasedEdge(live, upstreamCard.id, principal);
-        resolved.push({ cardId: dependent.id, resolution: 'release' });
-      } else if (edge.onUpstreamFailure === 'cancel_self') {
-        cancelDependentCard(board, live, principal, detail);
-        resolved.push({ cardId: dependent.id, resolution: 'cancel_self' });
-      } else {
-        // block_and_escalate (default): the dependent's blocked edge is a decision for the orchestrator.
-        escalateBlockedDependent(board, live, principal, detail, 'Decide whether to release, reroute, or cancel the dependent.');
-        resolved.push({ cardId: dependent.id, resolution: 'block_and_escalate' });
-      }
+      let resolution = 'deferred';
+      if (hasOwnerQuestion(live)) setDeferredResult(board, live, edge, 'blocked', kind);
+      else resolution = resolveUpstreamEdge(board, live, edge, principal, kind);
+      resolved.push({ cardId: dependent.id, resolution });
     }
     return resolved;
   }
@@ -3705,12 +4029,15 @@ export function createWorkflowBoardService(opts = {}) {
     let escalated = [];
     let currentNow = now();
     for (let card of boardCardsFor(board.id)) {
+      let deferred = deferredResults(card);
+      if (deferred.length && !hasOwnerQuestion(card)) card = applyDeferredResults(board, card, deferred, principal);
       // Process blocked cards plus any JOIN card that has not yet woken its owner — a join whose
       // members were already satisfied at materialization is created `idle`, so the plain blocked
       // guard would skip it and the owner would never be woken.
       let pendingJoin = card.kind === 'join' && !card.metadata?.ownerNotifiedAt;
       let dependencyBlocked = Boolean(dependencyBlockState(card));
       if (normalizeWorkflowLifecycle(card.lifecycle) !== 'blocked' && !pendingJoin && !dependencyBlocked) continue;
+      if (hasOwnerQuestion(card)) continue;
       let live = clone(card);
       let releasedEdges = releasedEdgesFor(live);
       // F-DEP-2: level-trigger onUpstreamFailure. Before the satisfaction check, resolve any edge
@@ -3726,14 +4053,7 @@ export function createWorkflowBoardService(opts = {}) {
           if (upstream) live = excuseProviderLimit(live, upstream, principal);
           continue;
         }
-        let detail = dependencyFailureDetail(dep.cardId, card.id, dep.onUpstreamFailure);
-        if (dep.onUpstreamFailure === 'release') {
-          commitReleasedEdge(live, dep.cardId, principal);
-        } else if (dep.onUpstreamFailure === 'cancel_self') {
-          cancelDependentCard(board, live, principal, detail);
-        } else {
-          escalateBlockedDependent(board, live, principal, detail, 'Decide whether to release, reroute, or cancel the dependent.');
-        }
+        resolveUpstreamEdge(board, live, dep, principal);
         live = clone(stateGraph.get(`workflowCards/${card.id}`));
         // Cancelled, or returned to the orchestrator: the other edges have nothing left to decide.
         if (normalizeWorkflowLifecycle(live?.lifecycle) !== 'blocked') {
@@ -3808,15 +4128,22 @@ export function createWorkflowBoardService(opts = {}) {
     let principal = daemonPrincipal();
     let currentNow = now();
     let escalated = [];
-    for (let card of boardWorkCards(board.id)) {
+    // MAIN last: a child that this pass sends back to its orchestrator is no stop.
+    for (let card of boardWorkCards(board.id).sort((a, b) => Number(isMainCard(a)) - Number(isMainCard(b)))) {
       if (classifier.isTerminal(card.columnId)) continue;
+      // A queued turn of MAIN reads the state itself.
+      if (isMainCard(card) && (liveQueueEntryForCard(board.id, card.id) || hasRuntimeAdvanceOwner(card))) continue;
       // A live run is progress, not staleness; and a card never worked is intake, not a stalled run.
       if (activeRunForCard(card.id)) continue;
       let runs = getRunsForCard(card.id);
       if (!runs.length) continue;
+      if (asksForStops(card)) {
+        if (mainResults.childRest(card)?.goesOn ?? true) withdrawStopQuestion(board, card, principal);
+        continue;
+      }
       // The release tail closes a decided card on its next pass.
       if (card.metadata?.commitDecision) continue;
-      let waiting = deriveCardWaiting(board, card, {
+      let waiting = deriveCardWaiting(board, withoutIdleError(card), {
         now: currentNow,
         classifier,
         isTerminal: false,
@@ -3830,6 +4157,12 @@ export function createWorkflowBoardService(opts = {}) {
       let lastRunEndedAt = Math.max(...runs.map(run => Number(run.completedAt ?? run.updatedAt) || 0));
       let age = currentNow - Math.max(enteredAt, lastRunEndedAt);
       if (age < budget) continue;
+      let rest = mainResults.childRest(card);
+      if (rest) {
+        askOwnerAboutStops(board, card, rest.stops, principal);
+        escalated.push({ cardId: card.id, columnId: card.columnId, ageMs: age });
+        continue;
+      }
       let hours = budget / 3600000;
       let label = hours >= 1 ? `${Math.floor(hours)}h` : `${Math.max(1, Math.round(budget / 60000))}m`;
       raiseDependencyEscalation(
@@ -3842,6 +4175,68 @@ export function createWorkflowBoardService(opts = {}) {
       escalated.push({ cardId: card.id, columnId: card.columnId, ageMs: age });
     }
     return { ok: true, boardId: board.id, escalated };
+  }
+
+  // An error flag on MAIN names no driver: a turn that will be tried again is queued. It must not hide a stall.
+  function withoutIdleError(card) {
+    return isMainCard(card) && !heldByPause(card.id) && !card.blockers?.length ? {
+      ...card,
+      recoveryFlags: [],
+    } : card;
+  }
+
+  // A new question of MAIN to the owner that no turn of it asked: the metadata and the event, without a commit.
+  function mainQuestion(board, card, principal, detail, suggestion, ts) {
+    let base = {
+      ...card,
+      metadata: {
+        ...card.metadata,
+        escalation: undefined,
+      },
+    };
+    return buildDependencyEscalation(board, base, principal, detail, suggestion, ts, 'needs_human');
+  }
+
+  // MAIN has read why its child cards stopped, and another turn would find the same: the escalation asks the owner.
+  function askOwnerAboutStops(board, card, stops, principal) {
+    let ts = now();
+    let detail = `Nothing below this task can go on by itself. ${stops.map(stop => `"${stop.title}": ${stop.reason}`).join(' ')}`;
+    let { metadata, event } = mainQuestion(board, card, principal, detail, 'Reply how to go on, or cancel the task.', ts);
+    metadata.childStopQuestion = {
+      at: ts,
+      columnId: card.columnId,
+    };
+    stateGraph.commit([
+      { op: 'set', path: `workflowCards/${card.id}`, value: dependencyLifecycleCard(card, card.lifecycle, principal, ts, metadata) },
+      { op: 'set', path: `workflowTransitions/${event.id}`, value: event },
+    ], sourceForPrincipal(principal));
+    // At once: a turn queued between the question and a later move into the lane would be lost.
+    driveNeedsDecisionParking(board, principal, ts);
+  }
+
+  // The open question is still the one the board asked about stopped child cards.
+  function asksForStops(card) {
+    let { childStopQuestion, escalation } = asObject(card.metadata);
+    return Boolean(childStopQuestion) && escalation?.kind === 'needs_human' && escalation.lastAt === childStopQuestion.at;
+  }
+
+  // A child goes on again or has news: the question is void and MAIN returns to the column it rested in.
+  function withdrawStopQuestion(board, card, principal) {
+    let ts = now();
+    let { childStopQuestion, escalation, ...metadata } = card.metadata;
+    let next = { ...card, metadata };
+    let returned = card.columnId === decisionColumnId(board) && runtimeAdvanceCardOps(
+      board,
+      next,
+      childStopQuestion.columnId,
+      principal,
+      ts,
+      'The child cards go on; the question to the owner is void.',
+      'needs_decision_release',
+    );
+    stateGraph.commit(returned ? returned.ops : [
+      { op: 'set', path: `workflowCards/${card.id}`, value: dependencyLifecycleCard(next, card.lifecycle, principal, ts) },
+    ], sourceForPrincipal(principal));
   }
 
   // F3 — read-only liveness assertion. `escalateStaleCards` is the ACTIVE occupancy backstop; this is
@@ -3862,7 +4257,7 @@ export function createWorkflowBoardService(opts = {}) {
     for (let card of boardWorkCards(board.id)) {
       if (classifier.isTerminal(card.columnId)) continue;
       let running = Boolean(activeRunForCard(card.id));
-      let record = deriveCardWaiting(board, card, {
+      let record = deriveCardWaiting(board, withoutIdleError(card), {
         now: currentNow,
         classifier,
         humanLaneId,
@@ -4207,12 +4602,6 @@ export function createWorkflowBoardService(opts = {}) {
     let principal = resolvePrincipal(context);
     let cardId = textOrNull(args.cardId ?? args.card_id);
     if (!cardId) throw new Error('linkDependency requires cardId.');
-    let linkGate = gate(
-      isDaemonPrincipal(principal) ? 'daemon.bookkeeping' : 'card.write',
-      principal,
-      { cardId },
-    );
-    if (!linkGate.ok) return linkGate;
     let card = getCard(cardId);
     let board = ensureBoard(card.boardId);
     let additions = normalizeWorkflowDependsOn(args.dependsOn ?? args.depends_on);
@@ -4225,6 +4614,12 @@ export function createWorkflowBoardService(opts = {}) {
       principal,
     }, cardOrderingDeps);
     if (refusal) return { ok: false, reason: 'card_ordering_refused', detail: refusal, card };
+    let linkGate = gate(
+      isDaemonPrincipal(principal) ? 'daemon.bookkeeping' : 'card.write',
+      principal,
+      { cardId },
+    );
+    if (!linkGate.ok) return linkGate;
     for (let dep of additions) {
       if (!stateGraph.get(`workflowCards/${dep.cardId}`)) {
         return { ok: false, reason: 'upstream_not_found', upstreamCardId: dep.cardId, card };
@@ -4728,6 +5123,12 @@ export function createWorkflowBoardService(opts = {}) {
     ].join('\n');
   }
 
+  function waitingBelowBlock(card) {
+    let asking = openTaskCards(card.id).filter(asksPerson);
+    if (!asking.length) return '';
+    return ['\n\nCards below that wait for the owner; only the owner\'s answer lets them go on:', ...asking.map(item => `- ${item.id}: ${item.title}`)].join('\n');
+  }
+
   // An order lifts the undecided hold once: the restart counts as a return of the card. The order answers the notice of
   // the hold, so the notice wakes no further turn.
   function withOrderedRestart(card) {
@@ -4981,7 +5382,7 @@ export function createWorkflowBoardService(opts = {}) {
         }
         // Re-read board mode per card (AD-16): a mode flip mid-pass must take effect immediately.
         let liveBoard = ensureBoard(board.id);
-        if (['paused', 'draining', 'stopped', 'maintenance', 'recovery_only'].includes(liveBoard.mode)) {
+        if (HALTED_BOARD_MODES.includes(liveBoard.mode)) {
           skipped.push({ admissionId: entry.admissionId, reason: `board_mode_${liveBoard.mode}` });
           break;
         }
@@ -5699,9 +6100,16 @@ export function createWorkflowBoardService(opts = {}) {
       .sort((a, b) => (a.createdAt - b.createdAt) || a.id.localeCompare(b.id));
   }
 
+  // A paused card or board starts nothing, so it tells no outage.
+  function queueSummary(board, entries) {
+    return summarizeAdmissionQueue(entries, {
+      held: entry => HALTED_BOARD_MODES.includes(board.mode) || heldByPause(entry.cardId),
+    });
+  }
+
   function compactCardlessLoadSummary(board, cards, runs, runtime = null) {
     let cardIds = new Set(cards.map(card => card.id));
-    let queue = summarizeAdmissionQueue(listQueueEntries(board.id).filter(entry => cardIds.has(entry.cardId)));
+    let queue = queueSummary(board, listQueueEntries(board.id).filter(entry => cardIds.has(entry.cardId)));
     let activeColumnIds = new Set(activeRecoveryColumnIds(board));
     let activeCards = cards.filter(card => activeColumnIds.has(card.columnId));
     let activeCardIds = new Set(activeCards.map(card => card.id));
@@ -5788,6 +6196,7 @@ export function createWorkflowBoardService(opts = {}) {
       load: compactCardlessLoadSummary(board, cards, runs, runtime),
       systemLoad: compactSystemLoad(runtimeState.systemLoad, runtimeState.tasks, runtimeState.loadError, runs),
       quota: providerQuota(),
+      lowDisk: lowDiskWatch.current(),
       activity: {
         latestEventAt,
         latestWorkflowEventAt,
@@ -5990,6 +6399,7 @@ export function createWorkflowBoardService(opts = {}) {
         depth: finiteNumber(queue.depth ?? telemetry.queueDepth) ?? 0,
         waiting: asObject(queue.waiting),
         waitingCount: finiteNumber(queue.waitingCount) ?? 0,
+        missingClis: textArray(queue.missingClis),
         oldestEnqueuedAt: finiteNumber(queue.oldestEnqueuedAt ?? telemetry.oldestEnqueuedAt),
         blockedOnDependencyCount: finiteNumber(
           queue.blockedOnDependencyCount ?? telemetry.blockedOnDependencyCount,
@@ -6161,6 +6571,7 @@ export function createWorkflowBoardService(opts = {}) {
       load: compactLoadSummary(projection, runtimeState),
       systemLoad: compactSystemLoad(runtimeState.systemLoad, runtimeState.tasks, runtimeState.loadError, projectionRuns(projection)),
       quota: providerQuota(),
+      lowDisk: lowDiskWatch.current(),
       activity: {
         latestEventAt,
         latestWorkflowEventAt: latestTimestamp(latestEvents.map(event => event.createdAt)),
@@ -6181,9 +6592,16 @@ export function createWorkflowBoardService(opts = {}) {
   // The board as stored, or the unsaved default board. Unlike ensureBoard it never writes.
   function storedBoard(boardId) {
     let id = boardId || DEFAULT_WORKFLOW_BOARD_ID;
+    let board = boardOf({ boardId: id });
+    if (!board) throw new Error('Workflow board not found.');
+    return board;
+  }
+
+  // The stored board of a card; null when it no longer exists.
+  function boardOf(card) {
+    let id = card.boardId || DEFAULT_WORKFLOW_BOARD_ID;
     let board = stateGraph.get(`workflowBoards/${id}`);
-    if (board) return board;
-    if (id !== DEFAULT_WORKFLOW_BOARD_ID) throw new Error('Workflow board not found.');
+    if (board || id !== DEFAULT_WORKFLOW_BOARD_ID) return board ?? null;
     return initialBoard ??= createDefaultWorkflowBoard({ id, now: now() });
   }
 
@@ -6199,6 +6617,7 @@ export function createWorkflowBoardService(opts = {}) {
       version: board.version,
       systemLoad: compactSystemLoad(systemLoad, null, null, runs),
       quota: providerQuota(),
+      lowDisk: lowDiskWatch.current(),
     };
   }
 
@@ -6308,7 +6727,7 @@ export function createWorkflowBoardService(opts = {}) {
 
     let blockedOnDependencyCount = cards.filter(card => card.lifecycle === 'blocked').length;
     let scopedCardIds = new Set(cards.map(card => card.id));
-    let queue = summarizeAdmissionQueue(queueEntries.filter(entry => scopedCardIds.has(entry.cardId)));
+    let queue = queueSummary(board, queueEntries.filter(entry => scopedCardIds.has(entry.cardId)));
     let includeCards = filter.includeCards ?? filter.include_cards;
     let includeEvents = filter.includeEvents ?? filter.include_events;
     let limit = resolveLimit(filter.eventLimit ?? filter.event_limit ?? 20);
@@ -6355,21 +6774,27 @@ export function createWorkflowBoardService(opts = {}) {
     let hasActiveRun = opts.hasActiveRun;
     if (hasActiveRun === undefined) hasActiveRun = Boolean(activeRunForCard(card.id));
     let entry = opts.queueEntry === undefined ? liveQueueEntryForCard(board.id, card.id) : opts.queueEntry;
+    let isTerminal = opts.isTerminal ?? classifier.isTerminal(card.columnId);
+    let rests = !isTerminal && !hasActiveRun;
+    let rest = rests ? mainResults.childRest(card) : null;
     let waiting = deriveWorkflowWaiting(card, {
       now: opts.now ?? now(),
       inHumanLane: Boolean(humanLaneId) && card.columnId === humanLaneId,
       inHoldColumn: Boolean(publishColumnId) && card.columnId === publishColumnId,
-      isTerminal: opts.isTerminal ?? classifier.isTerminal(card.columnId),
+      isTerminal,
       hasActiveRun: Boolean(hasActiveRun),
       maxBlockedAgeMs: MAX_BLOCKED_AGE_MS,
       capacityWait: entry?.capacityWait ?? null,
       auditPassed: auditPassedFor(card.id),
       leaseExpired: leaseExpiredAt(card.id, opts.now ?? now()),
+      pendingResult: rests ? mainResults.pendingResult(card) : null,
+      childWait: rest?.stops.length ? null : rest,
     });
     if (waiting?.reason !== 'dependency') return waiting;
     let upstream = cardDependsOn(card).flatMap(dep => {
       let target = stateGraph.get(`workflowCards/${dep.cardId}`);
-      let refusal = target && liveQueueEntryForCard(target.boardId, target.id)?.capacityWait?.message;
+      let refusal = target && liveQueueEntryForCard(target.boardId, target.id)?.capacityWait;
+      refusal = refusal?.missingCli?.message ?? refusal?.message;
       return refusal ? [`${target.title}: ${refusal}`] : [];
     });
     return upstream.length ? { ...waiting, message: upstream.join(' ') } : waiting;
@@ -6480,6 +6905,7 @@ export function createWorkflowBoardService(opts = {}) {
       ...projection,
       systemLoad: compactSystemLoad(runtimeState.systemLoad, runtimeState.tasks, runtimeState.loadError, projectionRuns(projection)),
       quota: providerQuota(),
+      lowDisk: lowDiskWatch.current(),
     };
   }
 
@@ -6557,7 +6983,7 @@ export function createWorkflowBoardService(opts = {}) {
   // rests: the same derived fact the board shows, for callers that report a card's state elsewhere.
   function cardWaiting(cardId, { hasActiveRun = undefined } = {}) {
     let card = getCard(cardId);
-    return deriveCardWaiting(ensureBoard(card.boardId), card, { hasActiveRun });
+    return boardOf(card) ? deriveCardWaiting(ensureBoard(card.boardId), card, { hasActiveRun }) : null;
   }
 
   function getWorkflowCardDetail(filter = {}) {
@@ -7162,14 +7588,23 @@ export function createWorkflowBoardService(opts = {}) {
     delete metadata.escalation;
   }
 
+  // Whether a card stopped because its turns could not start.
+  function stoppedAtStart(metadata) {
+    return metadata?.orchestratorBlock?.cause === 'reengagement_cap' && metadata.routeRefusal?.kind === 'start';
+  }
+
   // The owner answers on the task, on the board or through the tracker intake (the daemon): MAIN may order each card
-  // below it that stopped at the restart limit once more. A reply of an agent is no owner answer.
+  // below it that stopped at the restart limit, or twice at its start, once more. A reply of an agent is no owner answer.
   function answeredBelowOps(card, principal, ts) {
     if (principal.kind === 'agent' || !isMainCard(card)) return [];
     return allCardsBelow(card.id, { open: true })
-      .filter(child => child.metadata?.orchestratorBlock?.cause === RESTART_CAP)
+      .filter(child => child.metadata?.orchestratorBlock?.cause === RESTART_CAP || child.metadata?.startOrderedByAgent)
       .map(child => {
         let metadata = { ...child.metadata };
+        if (metadata.startOrderedByAgent) {
+          delete metadata.startOrderedByAgent;
+          return { op: 'set', path: `workflowCards/${child.id}`, value: cardWithMetadata(child, { metadata }, ts, principal) };
+        }
         let { at } = metadata.orchestratorBlock;
         releaseOrchestratorBlock(metadata);
         metadata.orchestratorBlock = {
@@ -7523,7 +7958,7 @@ export function createWorkflowBoardService(opts = {}) {
     // A card that is actually advancing is no longer parked for a human at its prior stage.
     let advancing = clearColumnMarkers(card);
     if (isSuccessfulClose(board, toColumnId)) {
-      advancing = settledDeliveryCard(advancing, at);
+      advancing = settledDeliveryCard(advancing, at, { closing: true });
     }
     let nextCard = normalizeWorkflowCardInput({
       ...advancing,
@@ -7659,6 +8094,48 @@ export function createWorkflowBoardService(opts = {}) {
     });
   }
 
+  // Whether an open or recorded commit decision owns the next step of a card. In an execute column it does not: the
+  // release tail closes no card there, and no run starts before a stage request replaces the decision. In an
+  // orchestrate column an open one is what the turn had to settle.
+  function heldByCommitDecision(board, card) {
+    let { commitDecisionPending: open, commitDecision: recorded } = asObject(card.metadata);
+    let action = cardColumnAction(board, card);
+    return action === 'orchestrate' ? Boolean(recorded && !open) : Boolean(open || recorded) && action !== 'execute';
+  }
+
+  // Whether a person's reply waits for its turn. One that a running worker took holds only a card whose turn is due.
+  function owesTurnForReply(board, card, cardRuns) {
+    let due = cardStageAction(board, card) === 'orchestrate';
+    return unreadReplies(card, cardRuns).some(reply => isPersonReply(reply) && (due || !reply.consumedAt || reply.readBy));
+  }
+
+  // Re-engagements without a completed orchestrator turn before automatic retries stop.
+  function reengagementLimit(projectId, maxAttempts = null) {
+    return (maxAttempts ?? groupTolerances('orchestrate').maxAttempts ?? boardDelegationLimits(projectId).maxRetries
+      ?? DEFAULT_ESCALATION_MAX_ATTEMPTS) * 2;
+  }
+
+  // A recorded decision that cannot close its card gets one turn to settle it; the same turn again would find the same.
+  async function stopUnclosedDecision(board, card, principal) {
+    let decision = card.metadata?.commitDecision;
+    if (!decision || card.columnId !== columnIdByAction(board, 'orchestrate') || inPlaceTurnDue(board, card)) return false;
+    // A queued turn holds new input, such as a reply of the owner.
+    if (liveQueueEntryForCard(board.id, card.id) || hasRuntimeAdvanceOwner(card)) return false;
+    if (owesTurnForReply(board, card, getRunsForCard(card.id))) return false;
+    let turn = getRunsForCard(card.id).at(-1);
+    if (!turn || !isOrchestratorRun(turn) || turn.status !== 'completed' || !(turn.startedAt >= decision.at)) return false;
+    let refusal = await cardDelivery.completionRefusal(card);
+    if (stateGraph.get(`workflowCards/${card.id}`)?.version !== card.version) return true;
+    let detail = `The recorded commit decision does not close the card${refusal ? ` (${refusal.error})` : ''}, and the last turn `
+      + 'named no next step.';
+    let blocked = blockOrchestratorOps(clone(card), detail, principal, now(), {
+      cause: 'undecided',
+      runId: turn.id,
+    });
+    stateGraph.commit(blocked.ops, sourceForPrincipal(principal));
+    return true;
+  }
+
   // Whether nothing else owns the next step of a card an orchestrator turn left in place: a person, a commit
   // decision, open child cards, a queued stage, a review or a new return.
   function turnLeftUndecided(board, card) {
@@ -7666,14 +8143,13 @@ export function createWorkflowBoardService(opts = {}) {
     let classifier = classifyWorkflowGraph(board);
     let audit = asObject(card.metadata?.independentAudit).status;
     return card.columnId !== decisionColumnId(board)
-      && !card.metadata?.commitDecisionPending
-      && !card.metadata?.commitDecision
+      && !heldByCommitDecision(board, card)
       && !card.metadata?.awaitingHuman
       && audit !== 'pending' && audit !== 'running'
       && allDependenciesSatisfied(card, board, classifier, releasedEdgesFor(card))
       && !liveQueueEntryForCard(board.id, card.id)
       && !hasQueuedActionableReturn(card)
-      && !childCardsForParent(card.id).some(child => !classifier.isTerminal(child.columnId))
+      && !childCardsForParent(card.id).some(mainResults.isOpen)
       && !(isMainCard(card) && (heldByPause(card.id) || mainResults.hasUnreadOutcome(card)));
   }
 
@@ -7837,12 +8313,35 @@ export function createWorkflowBoardService(opts = {}) {
       && Number(item.startedAt) >= finishedAt);
   }
 
-  // A closing card whose worktree holds nothing to publish gives it up; any other worktree is preserved.
+  // A closing card whose worktree holds nothing to publish gives it up; any other worktree is preserved. The declared
+  // output files are copied first, and a file that cannot be kept as audited keeps the worktree.
   async function releaseUnchangedWorktree(card, at) {
     let wt = cardWorktree(card);
-    if (!wt || await cardNeedsPublish(card)) return card;
-    let result = await removeCardWorktree(card, wt);
+    if (!wt) return card;
     let metadata = { ...asObject(card.metadata) };
+    let declared = metadata.outputs?.paths ?? [];
+    if (declared.length) {
+      let repoRoot = wt.repoRoot ?? cardBaseRepo(card);
+      let dir = cardEvidenceDir(repoRoot, card.id);
+      let { files, problem } = await keepOutputs({
+        root: wt.path,
+        dir,
+        names: declared,
+        pinned: metadata.outputs.passed,
+        copy: (paths, hashOf) => worktreeOps.preserveCardEvidence({
+          repoRoot, cardId: card.id, worktreePath: wt.path, paths, hashOf,
+        }),
+      }).catch(error => ({ files: [], problem: `output files cannot be kept: ${error.message}` }));
+      if (problem) {
+        let held = { code: 'outputs', detail: problem, path: wt.path, branch: wt.branch };
+        return { ...card, metadata: retainedWorktreeMetadata(card.id, metadata, held, at) };
+      }
+      metadata.outputs = { dir, files };
+    }
+    // The cleanup of a later pass removes the worktree of a held card, once nothing holds it.
+    if (finishedCardIsHeld(card) || await cardNeedsPublish(card)) return { ...card, metadata };
+    let result = await removeCardWorktree({ ...card, metadata }, wt, { mayRemove: () => !finishedCardIsHeld(card) });
+    if (result?.code === 'changed') return { ...card, metadata };
     if (result?.kept) return { ...card, metadata: retainedWorktreeMetadata(card.id, metadata, result, at) };
     metadata.releasedArtifactRevision = metadata.commitDecision?.artifactRevision ?? null;
     delete metadata.worktree;
@@ -7867,6 +8366,7 @@ export function createWorkflowBoardService(opts = {}) {
   // Whether the release tail closes the card for its commit decision now. The decision ended the orchestrator's work, so
   // a turn that was lost after it leaves nothing to resume.
   async function closesByDecision(board, card, cardRuns) {
+    if (owesTurnForReply(board, card, cardRuns)) return false;
     if (!releaseTailColumns(board).closeColumnId || !card.metadata?.commitDecision || card.blockers?.length) return false;
     let flags = normalizeRecoveryFlags(card.recoveryFlags);
     if (flags.includes('blocked') || flags.includes('recovering')) return false;
@@ -8072,6 +8572,16 @@ export function createWorkflowBoardService(opts = {}) {
               signed.artifactRevision = reviewed.artifactRevision;
               checks = { ...checks, audit: signed };
               cardOps.push(checksSetOp(card.id, checks, runtimeNow, principal));
+            }
+            // A later audit that ends without a verdict leaves this pass in force, and these are the files it saw.
+            if (freshRunPass && currentReview && reviewed.outputs && latestCard.metadata.outputs?.paths) {
+              latestCard = {
+                ...latestCard,
+                metadata: {
+                  ...latestCard.metadata,
+                  outputs: { ...latestCard.metadata.outputs, passed: { ...reviewed.outputs, auditRunId: latestFinished.id } },
+                },
+              };
             }
             if (freshRunPass && currentReview && !reviewed.passedAt) {
               let auditRevision = { ...reviewed, passedAt: runtimeNow };
@@ -8377,6 +8887,8 @@ export function createWorkflowBoardService(opts = {}) {
   // inbox carried only agent→orchestrator events, so a `needs_decision` could be closed only by another
   // agent run. A reply records an auditable comment AND mints a return into the card's inbox attributed
   // to the human, so the SAME re-engagement driver wakes the orchestrator carrying the person's answer.
+  // An agent steers a card with the same call, but never answers for a person: on a card that asks one, its text is
+  // only a comment, and anywhere else it wakes the orchestrator as an instruction, not as the owner's guidance.
   // Governed by board:control (card.control — the decision-closing capability). `resolve`
   // (default true when a decision is live) also clears the live escalation so the person closes the
   // episode directly; the routed return still wakes the orchestrator to act on the answer.
@@ -8389,8 +8901,17 @@ export function createWorkflowBoardService(opts = {}) {
     let card = clone(raw);
     // The daemon relays an answer a person gave elsewhere (the tracker owner on the task's row).
     let byAgent = principal.kind === 'agent';
-    let verdict = gate(isDaemonPrincipal(principal) ? 'daemon.bookkeeping' : 'card.control', principal, { boardId: board.id, cardId: card.id });
+    let asComment = byAgent && hasOwnerQuestion(card);
+    let verdict = gate(isDaemonPrincipal(principal) ? 'daemon.bookkeeping' : asComment ? 'card.comment' : 'card.control', principal, { boardId: board.id, cardId: card.id });
     if (!verdict.ok) return verdict;
+    if (asComment) {
+      let noted = addCardComment({ ...args, boardId: board.id, kind: 'comment' }, context);
+      return noted.ok ? {
+        ...noted,
+        resolved: false,
+        detail: `Card ${card.id} waits for the owner's answer. Your text is a comment on it; the question stays open.`,
+      } : noted;
+    }
     let ts = now();
     let state = card.metadata?.escalation ? normalizeWorkflowEscalationState(card.metadata.escalation) : null;
     let liveDecision = Boolean(state && !state.humanEscalated && (state.kind === 'needs_decision' || state.kind === 'needs_human'));
@@ -8412,10 +8933,12 @@ export function createWorkflowBoardService(opts = {}) {
     // Mint the reply as a routed actionable return into the inbox. `resolve` answers the open decision
     // (a routed `completed` — wake-driving, non-re-raising, mirroring a join answer routed to its owner);
     // a non-resolving reply is a routed `discovered` contribution that still wakes the loop once. raisedBy
-    // is the HUMAN, so the inbox is no longer an agent-only channel.
-    let returnDetail = [comment.optionId ? `Human chose: ${comment.optionId}` : null, comment.body]
-      .filter(Boolean).join(' — ') || 'Human reply.';
-    let eventId = `reply-${crypto.createHash('sha256').update(`${card.id}:${comment.id}`).digest('hex').slice(0, 24)}`;
+    // names who wrote it, so the inbox is no longer an agent-only channel.
+    // `source` is where the relayed answer was written; only the host may state it.
+    let source = isDaemonPrincipal(principal) ? textOrNull(args.source) : null;
+    let returnDetail = [comment.optionId ? `${byAgent ? 'Agent' : 'Human'} chose: ${comment.optionId}` : null, comment.body]
+      .filter(Boolean).join(' — ');
+    let eventId = `${byAgent ? AGENT_REPLY_PREFIX : 'reply-'}${crypto.createHash('sha256').update(`${card.id}:${comment.id}`).digest('hex').slice(0, 24)}`;
     if (replyId) {
       let previous = Object.values(getCollection(stateGraph, 'workflowTransitions')).find(event =>
         event.cardId === card.id && event.sideEffects?.some(effect =>
@@ -8427,7 +8950,7 @@ export function createWorkflowBoardService(opts = {}) {
       }
     }
     let returnEvent = normalizeWorkflowReturnEvent(
-      { kind: resolve ? 'completed' : 'discovered', detail: returnDetail, payload: { optionId: comment.optionId, answer: comment.body, commentId: comment.id } },
+      { kind: resolve ? 'completed' : 'discovered', detail: returnDetail, payload: { optionId: comment.optionId, answer: comment.body, commentId: comment.id, ...(source ? { source, askedAt: args.askedAt ?? null } : {}) } },
       { now: ts, correlationId: card.id, raisedBy: principal.label, eventId, routed: true },
     );
     let metadata = card.metadata && typeof card.metadata === 'object' ? { ...card.metadata } : {};
@@ -8435,10 +8958,16 @@ export function createWorkflowBoardService(opts = {}) {
     if (!byAgent) {
       metadata.humanAnswer = {
         optionId: comment.optionId, answer: comment.body, at: ts, by: principal.label,
-        commentId: comment.id,
+        commentId: comment.id, ...(source ? { source } : {}),
       };
     }
-    releaseOrchestratorBlock(metadata);
+    // An agent orders a card that cannot start once more. After that the cause is the owner's.
+    let held = byAgent && stoppedAtStart(metadata) && metadata.startOrderedByAgent;
+    if (!held) {
+      if (byAgent && stoppedAtStart(metadata)) metadata.startOrderedByAgent = true;
+      else if (!byAgent) delete metadata.startOrderedByAgent;
+      releaseOrchestratorBlock(metadata);
+    }
     // The person closes the decision: clear the live escalation episode (the routed return remains in the
     // inbox as the durable answer + wakes the orchestrator). The auto-rework budget resets with it.
     if (resolve && state) {
@@ -8446,7 +8975,7 @@ export function createWorkflowBoardService(opts = {}) {
       delete metadata.reworkCycles;
     }
     let built = buildCommentOps(board, card, comment, principal, ts, metadata, [
-      { type: 'return', status: 'queued', kind: returnEvent.kind, source: 'human', resolved: resolve },
+      { type: 'return', status: 'queued', kind: returnEvent.kind, source: byAgent ? 'agent' : 'human', resolved: resolve },
     ]);
     built.ops.push(...answeredBelowOps(card, principal, ts));
     let entry = liveQueueEntryForCard(board.id, card.id);
@@ -8471,8 +9000,19 @@ export function createWorkflowBoardService(opts = {}) {
     } else {
       stateGraph.commit(built.ops, sourceForPrincipal(principal));
     }
+    let answered = stateGraph.get(`workflowCards/${card.id}`);
+    let deferred = byAgent ? [] : openUpstreamResults(answered, board);
+    // An answered card still rests in the decision lane; the turn that takes the answer also decides on its upstream.
+    if (deferred.length && (resolve || !hasOwnerQuestion(answered))) applyDeferredResults(board, answered, deferred, daemonPrincipal());
     if (reconcileTick.active) reconcileTick.requestTick();
-    return { ok: true, cardId: card.id, comment, resolved: resolve, returnEventId: returnEvent.eventId };
+    return {
+      ok: true,
+      cardId: card.id,
+      comment,
+      resolved: resolve,
+      returnEventId: returnEvent.eventId,
+      ...(held ? { detail: `Card ${card.id} could not start again after an earlier reply. It stays stopped until the owner answers.` } : {}),
+    };
   }
 
   /**
@@ -8481,13 +9021,13 @@ export function createWorkflowBoardService(opts = {}) {
    * @param {object} args
    * @param {string} args.cardId
    * @param {string} args.body
-   * @param {object} [context] the caller's principal (its label and capabilities) for the card.control gate
+   * @param {object} [context] the caller's principal (its label and capabilities) for the card.answer gate
    * @returns {{ ok: true, cardId: string, answer: object }|{ ok: false, error: string }|{ ok: false, status: string, failures: object[] }}
    */
   function answerOwner(args = {}, context = {}) {
     let principal = resolvePrincipal(context);
     let cardId = normalizeCardId(args);
-    let verdict = gate(isDaemonPrincipal(principal) ? 'daemon.bookkeeping' : 'card.control', principal, { cardId });
+    let verdict = gate(isDaemonPrincipal(principal) ? 'daemon.bookkeeping' : 'card.answer', principal, { cardId });
     if (!verdict.ok) return verdict;
     if (!stateGraph.get(`workflowCards/${cardId}`)) return { ok: false, error: 'card_not_found' };
     let text = textOrNull(args.body);
@@ -8994,6 +9534,7 @@ export function createWorkflowBoardService(opts = {}) {
           stopped: stoppedRunOf(run, runtimeTasks),
           liveWorkerWait: softTimeoutLiveWait(run, runtimeTasks),
           completedAt: terminal ? completedAt : run.completedAt,
+          error: terminal && nextStatus !== 'completed' ? runErrorText(run, runtimeTasks) : null,
           tokens: runtimeTaskTokenTotal(run, runtimeTasks) ?? run.tokens ?? null,
           usage: runtimeTaskUsage(run, runtimeTasks) ?? run.usage ?? null,
           cost: runtimeTaskCost(run, runtimeTasks) ?? run.cost ?? null,
@@ -9034,6 +9575,15 @@ export function createWorkflowBoardService(opts = {}) {
           cardChanged = true;
         }
         let flags = new Set(normalizeRecoveryFlags(latestCard.recoveryFlags));
+        let flaggedByStart = terminal && latestCard.metadata?.startFailureFlag;
+        if (flaggedByStart) {
+          let { startFailureFlag, ...metadata } = latestCard.metadata;
+          latestCard = {
+            ...latestCard,
+            metadata,
+          };
+          cardChanged = true;
+        }
         if (terminal) {
           if (settledByDecomposition) {
             flags.delete('blocked');
@@ -9052,6 +9602,8 @@ export function createWorkflowBoardService(opts = {}) {
             flags.delete('recovering');
             flags.delete('needs_resume');
             if (nextStatus !== 'completed') flags.add('needs_audit');
+            // Failed starts left the flag. MAIN has no work of its own to audit.
+            else if (isMainCard(latestCard) || flaggedByStart) flags.delete('needs_audit');
             // Execute-stage proof-contract: a `completed` exit is not proof of work. Cross-check the
             // run's working tree — a clean process exit that produced NO diff is a no-op masquerading as
             // done, so it advances to audit flagged needs_audit rather than presented as finished work.
@@ -9094,6 +9646,9 @@ export function createWorkflowBoardService(opts = {}) {
             steer: escalationDelta?.status !== 'raised' && !runRequestsHumanDecision(run, runtimeTasks),
           }) : null;
         if (loop) nextMetadata = { ...asObject(nextMetadata), checklist: loop.checklist };
+        let outputs = terminal && cardWorktree(latestCard) && (run.roleRouting?.stage ?? run.routing?.stage) === 'execute'
+          ? declaredOutputs(workerFinalAnswerText(run, runtimeTasks)) : [];
+        if (outputs.length) nextMetadata = { ...asObject(nextMetadata), outputs: { paths: outputs, runId: run.id } };
         let auditRequested = loop?.next === 'audit'
           || requestedStage === 'audit' && canStartAudit(board, run, latestCard);
         let stage = handoffColumnId ? 'execute' : auditRequested ? 'audit' : null;
@@ -9114,8 +9669,7 @@ export function createWorkflowBoardService(opts = {}) {
           && !revisionHold && !handoffColumnId && !auditRequested && Boolean(orchestratorHandoffColumnId(board, run, latestCard));
         let followUpHeld = stageFailures.length > 0 || repeatedPlan || !waiting && orchestrateTurnKept
           && lastWorkflowResult(workerFinalAnswerText(run, runtimeTasks)) === 'needs_follow_up';
-        let commitWaitHeld = orchestrateTurnKept
-          && Boolean(latestCard.metadata?.commitDecisionPending || latestCard.metadata?.commitDecision);
+        let commitWaitHeld = orchestrateTurnKept && heldByCommitDecision(board, latestCard);
         // A completed turn that reports a blocked result holds its card in place: the escalation names the wait.
         if (terminal && nextStatus === 'completed' && escalationDelta?.status === 'raised') {
           nextColumnId = latestCard.columnId;
@@ -9663,11 +10217,12 @@ export function createWorkflowBoardService(opts = {}) {
           if (card.boardId !== board.id) continue;
           // The re-engagement driver owns returns, including their backoff, even in the ready column.
           if (hasActiveEscalation(card) || hasQueuedActionableReturn(card) || card.metadata?.orchestratorBlock) continue;
-          if (mainResults.awaitsChildren(card) || mainResults.pendingResult(card)) continue;
+          if (mainResults.childRest(card) || mainResults.pendingResult(card)) continue;
           // The release tick starts a card that waits for a dependency.
           if (card.lifecycle === 'blocked' && !card.metadata?.dependencyDecision) continue;
           // The release tail closes a card whose commit decision still holds; only new input asks for a turn.
           if (!inPlaceTurnDue(board, card) && await closesByDecision(board, card, getRunsForCard(card.id))) continue;
+          if (await stopUnclosedDecision(board, card, principal)) continue;
           if (card.columnId === orchestrateColumnId || inPlaceTurnDue(board, card)) driveSet.add(card.id);
         }
       }
@@ -10134,6 +10689,7 @@ export function createWorkflowBoardService(opts = {}) {
       }
       let metadata = { ...asObject(item.metadata), rootCardId, waveSeq: currentWaveSeq };
       for (let field of [...SERVICE_OWNED_CARD_METADATA, 'executedBy', 'mainRequest']) delete metadata[field];
+      if (principal.kind === 'agent') delete metadata.returns;
       return normalizeWorkflowCardInput({
         ...item,
         id,
@@ -10268,6 +10824,8 @@ export function createWorkflowBoardService(opts = {}) {
           type: 'child_card_created',
           cardId: child.id,
           parentCardId: parent.id,
+          parentCreatedAt: parent.createdAt,
+          projectId: child.projectId,
           columnId: child.columnId,
           assignedAgent: child.assignedAgent,
         })),
@@ -10439,6 +10997,9 @@ export function createWorkflowBoardService(opts = {}) {
     if (!changed) {
       return { ok: true, board: clone(board), event: null, noop: true };
     }
+    let metadata = { ...asObject(board.metadata) };
+    // The budget stop ends once the board is armed again; a later pause is a person's.
+    if (nextMode !== 'paused') delete metadata.budgetBreaker;
     let nextBoard = {
       ...board,
       mode: nextMode,
@@ -10446,7 +11007,7 @@ export function createWorkflowBoardService(opts = {}) {
       version: boardVersion(board) + 1,
       updatedAt: ts,
       metadata: {
-        ...asObject(board.metadata),
+        ...metadata,
         defaultPolicyVersion: DEFAULT_WORKFLOW_POLICY_VERSION,
         automationUpdatedAt: ts,
       },
@@ -10645,7 +11206,9 @@ export function createWorkflowBoardService(opts = {}) {
     }, cardOrderingDeps);
     if (refusal) return { ok: false, status: 'refused', reason: 'card_ordering_refused', detail: refusal, cardId };
     if (ordered) args = { ...args, boardId: getCard(cardId).boardId };
-    let transition = requestTransition(args, principal, { ordered });
+    let { run: stageRun, refusal: stageRefusal } = stageRequestOnMove(args, cardId, context);
+    if (stageRefusal) return { ok: false, status: 'refused', reason: 'stage_request_recorded', detail: stageRefusal, cardId };
+    let transition = requestTransition(args, principal, { ordered, stageRun });
     if (transition.status !== 'accepted') {
       return { ok: true, ...transition, orchestration: null, sideEffects: [] };
     }
@@ -10654,6 +11217,9 @@ export function createWorkflowBoardService(opts = {}) {
     return {
       ok: true,
       ...transition,
+      ...(stageRun ? {
+        detail: `The recorded ${stageRun.stageIntent.stage} request stays and is applied in "${transition.toColumnId}" when this turn ends.`,
+      } : {}),
       card: orchestration.result?.card ?? transition.card,
       orchestration,
       sideEffects: orchestration.sideEffects || [],
@@ -10670,6 +11236,14 @@ export function createWorkflowBoardService(opts = {}) {
     );
     if (!deleteGate.ok) return deleteGate;
     let card = getCard(cardId);
+    if (principal.kind === 'agent') {
+      if (hasOwnerQuestion(card)) return ownerQuestionRefusal(`Card ${cardId} has an open question to the owner.`);
+      // The owner's answer reaches a card below through the card of the task.
+      let asking = recordedAbove(card, recordedLinks()).length ? [] : openTaskCards(cardId).filter(hasOwnerQuestion);
+      if (asking.length) {
+        return ownerQuestionRefusal(`Cards below ${cardId} wait for the owner's answer: ${asking.map(item => item.id).join(', ')}.`);
+      }
+    }
     let expectedVersion = args.expectedVersion ?? args.expected_version;
     if (expectedVersion !== undefined && expectedVersion !== null) {
       let version = Number(expectedVersion);
@@ -10886,6 +11460,68 @@ export function createWorkflowBoardService(opts = {}) {
     ].filter(Boolean);
   }
 
+  function executorRules(card) {
+    return cardWorktree(card) ? `${EXECUTOR_SAFETY_BLOCK}\n\n${OUTPUT_FILES_RULE}` : EXECUTOR_SAFETY_BLOCK;
+  }
+
+  // One card for good: a deleted card's id can be used again, for a card of another task.
+  function cardKey(id, createdAt) {
+    return `${id}@${createdAt}`;
+  }
+
+  // How each card a decompose call created began, as the board recorded it. A card edit can set parentCardId and
+  // metadata.rootCardId, so they prove nothing here.
+  function recordedLinks() {
+    let links = new Map();
+    for (let event of Object.values(getCollection(stateGraph, 'workflowTransitions'))) {
+      if (event.eventType !== 'decomposition') continue;
+      for (let effect of event.sideEffects ?? []) {
+        if (effect.type !== 'child_card_created') continue;
+        // A link recorded without the parent's creation time counts only while that parent is still there.
+        let parent = stateGraph.get(`workflowCards/${effect.parentCardId}`);
+        let parentCreatedAt = effect.parentCreatedAt ?? (parent?.createdAt <= event.createdAt ? parent.createdAt : null);
+        links.set(cardKey(effect.cardId, event.createdAt), {
+          ...effect,
+          parentKey: parentCreatedAt === null ? null : cardKey(effect.parentCardId, parentCreatedAt),
+        });
+      }
+    }
+    return links;
+  }
+
+  // The keys of the cards above a card by these links. A card moved to another parent or project has none; one between
+  // it and the task may be gone or moved without cutting the card off.
+  function recordedAbove(card, links) {
+    let link = links.get(cardKey(card.id, card.createdAt));
+    if (!link || link.parentCardId !== card.parentCardId
+      || (link.projectId !== undefined && link.projectId !== card.projectId)) return [];
+    let above = [];
+    for (; link?.parentKey && !above.includes(link.parentKey); link = links.get(link.parentKey)) above.push(link.parentKey);
+    return above;
+  }
+
+  /**
+   * The open cards the orchestrators of a task created below its card, at any depth.
+   * @param {string} cardId
+   * @returns {object[]}
+   */
+  function openTaskCards(cardId) {
+    let top = stateGraph.get(`workflowCards/${cardId}`);
+    if (!top) return [];
+    let links = recordedLinks();
+    return workCards().filter(card => recordedAbove(card, links).includes(cardKey(top.id, top.createdAt))
+      && !closedAs(card));
+  }
+
+  // The cards of the same task, by the recorded links, that closed with declared output files, kept or refused.
+  function cardsWithOutputs(card) {
+    let kept = workCards().filter(item => item.metadata?.outputs?.dir || item.metadata?.worktree?.retained?.code === 'outputs');
+    if (!kept.length) return kept;
+    let links = recordedLinks();
+    let topOf = item => recordedAbove(item, links).at(-1) ?? cardKey(item.id, item.createdAt);
+    return kept.filter(item => topOf(item) === topOf(card));
+  }
+
   function buildWorkItemPrompt(card, args = {}) {
     let criteria = card.acceptanceCriteria.length
       ? `\n\nAcceptance criteria:\n${card.acceptanceCriteria.map(item => `- ${item}`).join('\n')}`
@@ -10937,6 +11573,7 @@ export function createWorkflowBoardService(opts = {}) {
           '- Evidence text parts with answerOffset refer to slices of the result under review.',
         ] : []),
         auditEvidenceBlock(evidence),
+        ...auditOutputLines(args.outputs),
         `- Refresh scoped evidence with workflow_board get_board for cardId=${card.id}`
           + ` and projectId=${card.projectId} before deciding the verdict.`,
         '- Verify the work against every acceptance criterion and the relevant hygiene requirements.',
@@ -10983,13 +11620,17 @@ export function createWorkflowBoardService(opts = {}) {
     // kind, detail, the routed/terminal/hardInterrupt flags, and a one-line payload digest — so the
     // re-engaged orchestrator can act on the actual intermediate evidence, not a summary. Filtered to the
     // wake-driving set (actionable + unconsumed + intermediate-or-routed), matching hasQueuedActionableReturn.
+    let isOrchestrate = !isAudit && (
+      args.stage === 'orchestrate'
+      || cardStageAction(ensureBoard(card.boardId), card) === 'orchestrate'
+    );
     let isOwnerReply = item => {
       if (args.stage !== 'execute' || !item.routed || !item.payload?.commentId) return false;
       let hash = crypto.createHash('sha256').update(`${card.id}:${item.payload.commentId}`);
       return item.eventId === `reply-${hash.digest('hex').slice(0, 24)}`;
     };
     let queuedReturns = Array.isArray(card.metadata?.returns)
-      ? card.metadata.returns.filter(item => !isOwnerReply(item))
+      ? card.metadata.returns.filter(item => !isOwnerReply(item) && !(isOrchestrate && isCardReply(item)))
         .filter(item => (isRevisionReturn(item)
           ? args.stage === 'orchestrate' && isRevisionBriefReturn(item)
           : isWakeDrivingReturn(item)))
@@ -11059,10 +11700,6 @@ export function createWorkflowBoardService(opts = {}) {
         '- Place required proof marker lines after the report body and before any `WORKFLOW_RESULT:` line.',
       ].join('\n')
       : '';
-    let isOrchestrate = !isAudit && (
-      args.stage === 'orchestrate'
-      || cardStageAction(ensureBoard(card.boardId), card) === 'orchestrate'
-    );
     let shortPlan = isOrchestrate && skipsPlanning(card, boardDelegationLimits(card.projectId));
     let outputContract = [
       '',
@@ -11073,6 +11710,7 @@ export function createWorkflowBoardService(opts = {}) {
       ...(isOrchestrate ? [
         '- For broad work with independent scopes, use `workflow_board` action `decompose` to create child cards with owners and acceptance criteria before doing or delegating the child work.',
         '- Move ready child cards through the workflow board so their runs, chats, task ids, checks, and transitions remain visible in board state and development maps.',
+        OUTPUT_FILES_PLAN_RULE,
         '- Aggregate child-card results only after verifying their evidence against current files and runtime state.',
       ] : [
         '- Never ask the human directly and never advance or park board statuses yourself; return all outcomes and blockers to the orchestrator.',
@@ -11182,6 +11820,7 @@ export function createWorkflowBoardService(opts = {}) {
             agentRoutes: agentExecutionOptions(args.resourceGroup, ensureBoard(card.boardId).columns.map(column => column.id)),
           }) : '',
       args.projectSession ? undecidedCardsBlock({ cardId: card.id, projectOrchestrator: args.projectSession.key }) : '',
+      isOrchestrate ? waitingBelowBlock(card) : '',
       ...stageInstructions(ensureBoard(card.boardId), card),
       isOrchestrate && inPlaceTurnDue(ensureBoard(card.boardId), card)
         ? orchestratorPositionBlock(card, {
@@ -11191,7 +11830,8 @@ export function createWorkflowBoardService(opts = {}) {
           runId: args.runId,
         })
         : '',
-      args.stage === 'execute' ? `\n${EXECUTOR_SAFETY_BLOCK}\n` : '',
+      args.stage === 'execute' ? `\n${executorRules(card)}\n` : '',
+      keptOutputsBlock(cardsWithOutputs(card)),
       args.stage === 'execute' ? executionPlanBlock(card) : '',
       checklistLoop.promptBlock(ensureBoard(card.boardId), card, isAudit ? 'audit' : args.stage, args.runId),
       args.stage === 'audit' && card.metadata?.auditPlan?.text
@@ -11199,6 +11839,7 @@ export function createWorkflowBoardService(opts = {}) {
       args.stage === 'execute' && ownerReplyText(card)
         ? `\n\nLatest owner guidance (current):\n<<<\n${ownerReplyText(card)}\n>>>`
         : '',
+      isOrchestrate ? repliesBlock(card, getRunsForCard(card.id)) : '',
       !isAudit && args.reason ? `\n\nTrigger reason: ${args.reason}` : '',
       outputContract,
     ].join('').trim();
@@ -11614,10 +12255,33 @@ export function createWorkflowBoardService(opts = {}) {
     let auditRevision = routedStage === 'audit' ? {
       artifactRevision: (await auditArtifactRevision(card))?.key ?? null,
       scopeRevision: scopeRevision(card),
+      ...(cardWorktree(card) && card.metadata.outputs?.paths
+        ? { outputs: await pinOutputs(cardWorktree(card).path, card.metadata.outputs.paths) } : {}),
     } : null;
-    let fresh = [routedStage === 'audit'
-      ? buildWorkItemPrompt(card, { ...workItemArgs, auditRevision: auditRevision.artifactRevision })
-      : await prepareWorkItemPrompt(card, workItemArgs)];
+    let fresh;
+    try {
+      fresh = [routedStage === 'audit'
+        ? buildWorkItemPrompt(card, {
+          ...workItemArgs, auditRevision: auditRevision.artifactRevision, outputs: auditRevision.outputs,
+        })
+        : await prepareWorkItemPrompt(card, workItemArgs)];
+    } catch (error) {
+      // A refusal, not a failed run: routeRetry tries it again a few times, then the card stops visibly.
+      return {
+        ok: false,
+        sideEffects: [{ type: 'delegate_task', status: 'failed', reason: error.message, runId: run.id }],
+        taskIds: [],
+        chatId: card.entityRefs.chatId,
+        goalId: card.entityRefs.goalId,
+        routing: {
+          refused: true,
+          kind: 'prompt',
+          reason: 'prompt_failed',
+          message: error.message,
+          stage: routedStage,
+        },
+      };
+    }
     let delta = reworkInput && checklistLoop.brief(board, card, run.id, reworkInput);
     if (reworkInput) {
       if (research || checklistRound) {
@@ -11632,7 +12296,7 @@ export function createWorkflowBoardService(opts = {}) {
       }));
     }
     let prompt = resumed && routedStage !== 'audit'
-      ? `${reworkDeltaBrief(delta)}\n\n${EXECUTOR_SAFETY_BLOCK}\n\n${testingDecisionBlock(card.metadata?.testingDecision?.mode)}`
+      ? `${reworkDeltaBrief(delta)}\n\n${executorRules(card)}\n\n${testingDecisionBlock(card.metadata?.testingDecision?.mode)}`
       : fresh.join('\n\n');
     let fallbackPrompt = resumed ? fresh.join('\n\n') : null;
     // The route comes from the resource policy (prepareDelegateTaskCall resolves it from the project,
@@ -11653,9 +12317,11 @@ export function createWorkflowBoardService(opts = {}) {
     // The orchestrator runs in the project checkout and reviews the files earlier runs left in the card worktree.
     // It may only read them: include_dirs would also load skills and agents a worker wrote there.
     let reviewDir = routedStage === 'orchestrate' ? cardWorktree(card)?.path : null;
-    if (reviewDir && !readDirRefusal(reviewDir) && (await fs.stat(reviewDir).catch(() => null))?.isDirectory()) {
-      delegateArgs.read_dirs = [reviewDir];
+    let readDirs = [];
+    for (let dir of [reviewDir, ...cardsWithOutputs(card).flatMap(item => item.metadata.outputs?.dir ?? [])]) {
+      if (dir && !readDirRefusal(dir) && (await fs.stat(dir).catch(() => null))?.isDirectory()) readDirs.push(dir);
     }
+    if (readDirs.length) delegateArgs.read_dirs = readDirs;
     let selectedSkills = [...new Set([
       ...textArray(args.selected_skills ?? args.selectedSkills),
       ...storedSkillSelections(card.metadata, stageColumnId(board, card)),
@@ -11859,6 +12525,24 @@ export function createWorkflowBoardService(opts = {}) {
     return false;
   }
 
+  // A question the orchestrator raised, or an approval step: a column that waits for a person, or a card placed in the
+  // decision lane. A stop of the board (a restart, run or resource limit, a lost task) asks nobody.
+  function asksPerson(card) {
+    let waiting = boardOf(card) && deriveCardWaiting(ensureBoard(card.boardId), card);
+    if (!waiting) return false;
+    let { awaitingHuman, escalation, orchestratorBlock } = asObject(card.metadata);
+    return Boolean(escalation && normalizeWorkflowEscalationState(escalation).kind === 'needs_human')
+      || Boolean(awaitingHuman?.stage && awaitingHuman.stage === card.columnId)
+      || (waiting.reason === 'human' && !orchestratorBlock);
+  }
+
+  // Also while a run works on the card: its orchestrator's question stays open until the owner answers it.
+  function hasOwnerQuestion(card) {
+    let { escalation } = asObject(card.metadata);
+    return asksPerson(card) || Boolean(escalation && normalizeWorkflowEscalationState(escalation).kind === 'needs_human'
+      && !closedAs(card));
+  }
+
   function waitsForOwner(card) {
     let board = ensureBoard(card.boardId);
     if (classifyWorkflowGraph(board).isTerminal(card.columnId)) return false;
@@ -11999,6 +12683,22 @@ export function createWorkflowBoardService(opts = {}) {
     return { ok: true, recorded: true, replay: false };
   }
 
+  // A turn that recorded a stage request may still choose the column of that stage: the request goes along. Any other
+  // move of the turn would drop it, so it is refused.
+  function stageRequestOnMove(args, cardId, context) {
+    let run = cardId && context.verifiedTaskId ? activeRunForCard(cardId) : null;
+    let card = run?.taskIds?.includes(context.verifiedTaskId) ? getCard(cardId) : null;
+    let toColumnId = textOrNull(args.toColumnId ?? args.to_column_id);
+    if (!card || toColumnId === card.columnId || !validStageIntent(run, card)) return {};
+    let { stage } = run.stageIntent;
+    if (cardColumnAction(ensureBoard(card.boardId), { columnId: toColumnId }) === stage) return { run };
+    return {
+      refusal: `This turn requested the ${stage} stage, and the board moves the card when the turn ends. A move to `
+        + `"${toColumnId}" would drop the request. End the turn, or move the card to a column of the ${stage} stage. To give the request up, `
+        + 'end the turn with WORKFLOW_RESULT: needs_human or WORKFLOW_RESULT: rejected.',
+    };
+  }
+
   // The executed work an audit reviews: a completed execution of the card's current scope.
   function hasExecutedScope(card) {
     let revision = workRevisionOf(card);
@@ -12058,6 +12758,16 @@ export function createWorkflowBoardService(opts = {}) {
     return failures.length ? null : run.stageIntent.stage;
   }
 
+  // What a card's own fields contribute to the start of its turn.
+  function startInputOf({ metadata, ...card }) {
+    let { roleChoice, modelChoice, skillSelections } = asObject(metadata);
+    return JSON.stringify([
+      card.title, card.body, card.acceptanceCriteria, card.context, card.projectId, card.cwd, card.files, card.owner,
+      card.assignedAgent, card.resourceGroup, card.provider, card.model, card.complexity, card.modelAuthorization,
+      card.approvalMode, roleChoice, modelChoice, skillSelections,
+    ]);
+  }
+
   function executionHandoffKey(card, answer, testingMode) {
     let material = JSON.stringify([
       answer.trim(), workRevisionOf(card), card.metadata?.roleChoice?.execute?.agent,
@@ -12109,6 +12819,14 @@ export function createWorkflowBoardService(opts = {}) {
       return `The ${stage} run of ${card.id} did not start: ${refusal.message} `
         + 'Decide: choose the model again with patch.metadata.modelChoice, or choose another execute role.';
     }
+    if (refusal.kind === 'prompt') {
+      return `The ${stage} run of ${card.id} did not start: its task text could not be built (${refusal.message}). `
+        + 'Correct the named data, then answer on the card.';
+    }
+    if (refusal.kind === 'start') {
+      return `The ${stage} run of ${card.id} did not start ${reengagementLimit(card.projectId)} times in a row; automatic retries stopped. `
+        + `Last error: ${refusal.message ?? 'unknown'} Correct the cause, then answer on the card.`;
+    }
     let cause = [refusal.kind, refusal.reason].filter(Boolean).join(' ');
     if (refusal.kind === 'context' && refusal.reason === 'mandatory_context_unavailable') {
       let action = refusal.transient
@@ -12125,15 +12843,40 @@ export function createWorkflowBoardService(opts = {}) {
       + 'authorization, enable the provider, or reject the card.';
   }
 
-  // The admission wait of a transiently unreadable mandatory context (a Google Drive 5xx or no answer), or null:
-  // a refusal of another kind, or one whose retries ran out, returns the card to the orchestrator instead.
-  function transientContextRetry(board, card, routeRefusal) {
-    if (routeRefusal.kind !== 'context' || routeRefusal.transient !== true) return null;
-    let previous = liveQueueEntryForCard(board.id, card.id)?.capacityWait;
-    let attempts = previous?.reason === 'context_unavailable' ? Number(previous.attempts) || 0 : 0;
-    if (attempts >= CONTEXT_RETRY_LIMIT) return null;
+  // MAIN has no card above it that could decide on a turn the host cannot start: its owner is asked.
+  function startQuestionOps(board, card, detail, extraMetadata, principal) {
+    let ts = now();
+    let { metadata, event } = mainQuestion(board, card, principal, detail, 'Reply to try again, or cancel the task.', ts);
+    delete metadata.orchestratorTurn;
+    let asked = cardWithMetadata(card, {
+      lifecycle: 'idle',
+      metadata: {
+        ...metadata,
+        ...extraMetadata,
+      },
+    }, ts, principal);
     return {
-      reason: 'context_unavailable',
+      ops: [
+        { op: 'set', path: `workflowCards/${card.id}`, value: asked },
+        { op: 'set', path: `workflowTransitions/${event.id}`, value: event },
+        ...queueEntryDropOps(stateGraph, card.id),
+      ],
+      card: asked,
+    };
+  }
+
+  // The admission wait of a transiently unreadable mandatory context (a Google Drive 5xx or no answer) or of a task text
+  // that could not be built, or null: a refusal of another kind, or one whose retries ran out, returns the card to the
+  // orchestrator instead.
+  function routeRetry(board, card, routeRefusal) {
+    let prompt = routeRefusal.kind === 'prompt';
+    if (!prompt && (routeRefusal.kind !== 'context' || routeRefusal.transient !== true)) return null;
+    let reason = prompt ? 'prompt_failed' : 'context_unavailable';
+    let previous = liveQueueEntryForCard(board.id, card.id)?.capacityWait;
+    let attempts = previous?.reason === reason ? Number(previous.attempts) || 0 : 0;
+    if (attempts >= (prompt ? PROMPT_RETRY_LIMIT : CONTEXT_RETRY_LIMIT)) return null;
+    return {
+      reason,
       message: routeRefusal.message ?? 'The mandatory context could not be read.',
       until: now() + contextRetryDelayMs(attempts),
       retryAfterMs: contextRetryDelayMs(attempts),
@@ -12227,17 +12970,64 @@ export function createWorkflowBoardService(opts = {}) {
   }
 
   // The queue entry's record of a capacity wait: why, since when, how many attempts, when to retry.
+  // A missing CLI stays recorded while another wait comes in between: only a start of its provider ends it.
   function capacityWaitRecord(previous, refusal) {
     let ts = now();
+    let missingCli = refusal.reason === 'cli_missing' ? {
+      provider: refusal.provider,
+      message: refusal.message,
+      attempts: (previous?.missingCli?.attempts ?? 0) + 1,
+    } : previous?.missingCli;
+    // The bounded retries of a cause do not count the waits for another one.
+    let countsAnew = previous?.reason === 'cli_missing' || ['context_unavailable', 'prompt_failed'].includes(refusal.reason)
+      && previous?.reason !== refusal.reason;
     return {
       reason: refusal.reason,
       message: refusal.message,
       since: Number(previous?.since) || ts,
       lastAt: ts,
-      attempts: (Number(previous?.attempts) || 0) + 1,
+      attempts: (Number(countsAnew ? 0 : previous?.attempts) || 0) + 1,
       retryAt: refusal.until ?? null,
       load: refusal.load ?? null,
+      ...(missingCli ? { missingCli } : {}),
     };
+  }
+
+  // The waits for a missing CLI on every board, changed in one commit. The next pass tries these cards again.
+  function updateMissingCliWaits(applies, change) {
+    let ops = Object.values(getCollection(stateGraph, 'workflowQueueEntries'))
+      .filter(entry => entry.capacityWait?.missingCli && applies(entry.capacityWait))
+      .map(entry => ({
+        op: 'set',
+        path: `workflowQueueEntries/${entry.admissionId}`,
+        value: {
+          ...entry,
+          ...(entry.capacityWait.reason === 'cli_missing' ? { notBefore: null } : {}),
+          capacityWait: change(entry.capacityWait),
+        },
+      }));
+    if (ops.length) stateGraph.commit(ops, sourceForPrincipal(daemonPrincipal()));
+  }
+
+  // A run of the provider started: its CLI is found, so the outage is over for every card, a paused one too.
+  function endMissingCli(provider) {
+    updateMissingCliWaits(wait => wait.missingCli.provider === provider, ({ missingCli, ...wait }) => (
+      wait.reason === 'cli_missing' ? {
+        ...wait,
+        reason: 'queued',
+        message: 'The agent CLI was found. The card waits for its turn.',
+        attempts: 0,
+        retryAt: null,
+      } : wait
+    ));
+  }
+
+  // The Portal started, perhaps with another PATH.
+  function retryMissingClis() {
+    updateMissingCliWaits(wait => wait.reason === 'cli_missing', wait => ({
+      ...wait,
+      retryAt: null,
+    }));
   }
 
   async function orchestrateWorkItem(args = {}, context = {}) {
@@ -12266,7 +13056,7 @@ export function createWorkflowBoardService(opts = {}) {
         throw new Error(`Workflow card version conflict for ${cardId}. Reload the card and retry.`);
       }
     }
-    if (['paused', 'draining', 'stopped', 'maintenance', 'recovery_only'].includes(board.mode)) {
+    if (HALTED_BOARD_MODES.includes(board.mode)) {
       throw transientAdmissionError(`Workflow board ${board.id} is not accepting orchestration while mode is ${board.mode}.`);
     }
     if (admissionHold()) {
@@ -12363,6 +13153,16 @@ export function createWorkflowBoardService(opts = {}) {
     if (existingRun && !args.force) {
       return { ok: true, card, run: existingRun, idempotent: true, sideEffects: [] };
     }
+    // The replies are read as late as possible: the escalation pass may have consumed one since the card was loaded.
+    let { returns } = stateGraph.get(`workflowCards/${card.id}`).metadata ?? {};
+    card = {
+      ...card,
+      metadata: {
+        ...card.metadata,
+        returns,
+      },
+    };
+    let unread = unreadReplies(card, getRunsForCard(card.id));
     let ts = now();
     // A run id the caller passes names the caller's own run when it already exists; admission never
     // overwrites an existing run record with a new card's run.
@@ -12407,6 +13207,13 @@ export function createWorkflowBoardService(opts = {}) {
             taskId: null,
             runId: run.id,
             error: error.message,
+            // Without a process of Agent Pool no card can start: the wait is not the card's failure.
+            admission: error.code === 'server_not_running' && error.server === 'agent-pool' ? {
+              notStarted: true,
+              reason: error.code,
+              message: error.message,
+              until: now() + POOL_RECHECK_MS,
+            } : null,
           }],
           taskIds: [],
           chatId: runChatId,
@@ -12425,15 +13232,31 @@ export function createWorkflowBoardService(opts = {}) {
     card = getCard(card.id);
     if (delegated.ok && run.roleRouting?.stage === 'orchestrate') consumeDeliveredRevisionWake(card, run.inputRevision);
     let refusal = delegationFailed ? classifyAdmissionRefusal(delegated.sideEffects?.[0], now()) : null;
-    if (refusal) return waitForAdmission(board, card, run, delegated, refusal, effectiveArgs, principal);
+    if (refusal) {
+      let wait = withMissingCliRetry(refusal, liveQueueEntryForCard(board.id, card.id)?.capacityWait, now());
+      return waitForAdmission(board, card, run, delegated, wait, effectiveArgs, principal);
+    }
     // A refused route (a disabled provider, the tier guard, an unknown model, a missing skill, an unreadable
     // mandatory context) cannot start by waiting: the run fails with the refusal on it and the card returns to
     // the orchestrator, which picks another route or skill. A transiently unreadable context (a Google Drive
     // 5xx) is retried by the admission queue first. A refused orchestrator turn cannot decide for itself, so
     // keep the refusal visible until a new input arrives.
     let routeRefusal = delegationFailed ? refusedRoute(delegated) : null;
-    let contextRetry = routeRefusal ? transientContextRetry(board, card, routeRefusal) : null;
-    if (contextRetry) return waitForAdmission(board, card, run, delegated, contextRetry, effectiveArgs, principal);
+    // A turn that keeps failing to start for any other reason stops like a refused route.
+    if (delegationFailed && !routeRefusal && stageAction === 'orchestrate') {
+      let limit = reengagementLimit(card.projectId);
+      if (startFailures(getRunsForCard(card.id).filter(item => item.id !== run.id)).length + 1 >= limit) {
+        routeRefusal = normalizeWorkflowRouting({
+          refused: true,
+          kind: 'start',
+          reason: 'start_failed',
+          message: delegated.sideEffects?.[0]?.error,
+          stage: stageAction,
+        });
+      }
+    }
+    let retry = routeRefusal ? routeRetry(board, card, routeRefusal) : null;
+    if (retry) return waitForAdmission(board, card, run, delegated, retry, effectiveArgs, principal);
     let parkForRoute = Boolean(routeRefusal);
     let slotRejected = false;
     // Reconcile may have linked or finished the run while the delegation was in flight: merge into the
@@ -12457,6 +13280,7 @@ export function createWorkflowBoardService(opts = {}) {
         ? advancedRun.status
         : delegated.ok ? 'running' : delegationFailed ? 'failed' : run.status,
       taskIds,
+      error: delegationFailed ? delegated.sideEffects?.[0]?.error : null,
       routing: routeRefusal ?? delegated.routing ?? run.routing,
       preparation: delegated.preparation ?? run.preparation,
       technicalContext: technicalContextSummary(delegated.technicalContext) ?? run.technicalContext,
@@ -12516,6 +13340,11 @@ export function createWorkflowBoardService(opts = {}) {
         : card.recoveryFlags,
       metadata: {
         ...asObject(card.metadata),
+        ...(delegated.ok && isOrchestratorRun(run) ? {
+          returns: withRepliesRead(card, unread, run.id, ts),
+          startOrderedByAgent: undefined,
+        } : {}),
+        ...(delegationFailed && !parkForRoute && !card.recoveryFlags?.includes('needs_audit') ? { startFailureFlag: true } : {}),
         executedBy: nextExecutedBy,
         ...(nextExecutedByAgents.length ? { executedByAgents: nextExecutedByAgents } : {}),
         ...(nextImplementedByAgents.length ? { implementedByAgents: nextImplementedByAgents } : {}),
@@ -12551,8 +13380,10 @@ export function createWorkflowBoardService(opts = {}) {
     if (delegationFailed) {
       ops.push({ op: 'delete', path: `workflowLeases/${card.id}` });
     }
+    let asksOwner = false;
     if (parkForRoute) {
       let reason = routeRefusalDecisionText(board, card, routeRefusal);
+      asksOwner = ['prompt', 'start'].includes(routeRefusal.kind) && stageAction === 'orchestrate' && isMainCard(card);
       let refusalRecord = {
         routeRefusal: {
           ...routeRefusal,
@@ -12560,9 +13391,9 @@ export function createWorkflowBoardService(opts = {}) {
           at: now(),
         },
       };
-      let settled = stageAction === 'orchestrate'
-        ? blockOrchestratorOps(nextCard, reason, principal, now(), {
-          cause: 'orchestrator_route_refused',
+      let settled = asksOwner ? startQuestionOps(board, nextCard, reason, refusalRecord, principal)
+        : stageAction === 'orchestrate' ? blockOrchestratorOps(nextCard, reason, principal, now(), {
+          cause: routeRefusal.kind === 'start' ? 'reengagement_cap' : 'orchestrator_route_refused',
         }, refusalRecord)
         : returnToOrchestratorOps(board, nextCard, {
           cause: 'route_refused',
@@ -12597,6 +13428,8 @@ export function createWorkflowBoardService(opts = {}) {
       ops.push({ op: 'set', path: `workflowTransitions/${event.id}`, value: event });
     }
     stateGraph.commit(ops, sourceForPrincipal(principal));
+    if (asksOwner) driveNeedsDecisionParking(board, principal, now());
+    if (delegated.ok) endMissingCli(nextRun.routing?.provider ?? card.provider);
     await suspendTasks(context.proxyManager ?? proxyManager, latePauseTaskIds, nextRun.suspension?.reason);
     // S5 wiring: a persisted JOIN subscription materializes a synthetic join card that depends on the
     // members; when the join policy is satisfied its release wakes THIS owner through the return-loop
@@ -12825,7 +13658,7 @@ export function createWorkflowBoardService(opts = {}) {
     let affectsWork = args.affectsWork !== false && !args.question;
     let ts = now();
     // A closed card always reopens: its result belongs to the older revision, even when a run still ends.
-    let replan = Boolean(affectsWork && orchestrateId
+    let replan = Boolean(affectsWork && !args.keepQuestion && orchestrateId
       && (action === 'close' || (!running && REVISION_REPLAN_ACTIONS.has(action))));
     // A running stage keeps running: the orchestrator decides what the change does to it.
     let wake = affectsWork && running;
@@ -13425,7 +14258,7 @@ export function createWorkflowBoardService(opts = {}) {
     let returns = card?.metadata?.returns;
     if (!Array.isArray(returns)) return '';
     let lines = returns
-      .filter(item => isWakeDrivingReturn(item))
+      .filter(item => isWakeDrivingReturn(item) && !isCardReply(item))
       .slice(-limit)
       .reverse()
       .map(item => `- ${item.kind}${item.detail ? `: ${item.detail}` : ''}`);
@@ -13437,13 +14270,14 @@ export function createWorkflowBoardService(opts = {}) {
   // once Agent Pool reports the message delivered; a repeated call with the same wake id reports that state.
   async function deliverLiveWake(card, { reason, pm }) {
     let pending = (card.metadata?.returns ?? []).filter(item => isWakeDrivingReturn(item) && !item.consumedAt);
-    let taskIds = uniqueArray(getRunsForCard(card.id)
-      .filter(run => RUNNING_RUN_STATUSES.has(run.status))
-      .flatMap(run => run.taskIds));
+    let running = getRunsForCard(card.id).filter(run => RUNNING_RUN_STATUSES.has(run.status));
+    let taskIds = uniqueArray(running.flatMap(run => run.taskIds));
     if (!pending.length || !taskIds.length || !pm?.requestFromChild) return null;
+    let unread = unreadReplies(card, getRunsForCard(card.id));
     let wakeId = `wake:${card.id}:${pending.map(item => item.eventId).join('+')}`;
-    let message = [reason, summarizeQueuedReturns(card)].filter(Boolean).join('\n');
+    let message = [reason, summarizeQueuedReturns(card), repliesBlock(card, getRunsForCard(card.id)).trim()].filter(Boolean).join('\n');
     let delivered = false;
+    let reader = null;
     for (let taskId of taskIds) {
       try {
         let answer = await pm.requestFromChild('agent-pool', 'tools/call', {
@@ -13452,6 +14286,7 @@ export function createWorkflowBoardService(opts = {}) {
         }, 60_000);
         if (parseToolJsonResult(answer)?.delivered === true) {
           delivered = true;
+          reader = running.find(run => isOrchestratorRun(run) && run.taskIds.includes(taskId));
           break;
         }
       } catch (error) {
@@ -13464,6 +14299,7 @@ export function createWorkflowBoardService(opts = {}) {
       metadata.returns = (metadata.returns ?? []).map(item => (
         deliveredIds.has(item.eventId) && !item.consumedAt ? { ...item, consumedAt: now() } : item
       ));
+      if (reader) metadata.returns = withRepliesRead({ metadata }, unread, reader.id, now());
     });
     return { cardId: card.id, kind: 'live_wake_delivered', eventIds: [...deliveredIds] };
   }
@@ -13518,7 +14354,7 @@ export function createWorkflowBoardService(opts = {}) {
     let currentNow = now();
     let maxAttempts = Number(args.maxAttempts ?? args.max_attempts);
     // The resource policy's delegation.maxRetries, unless the caller passes its own.
-    if (!Number.isFinite(maxAttempts) || maxAttempts < 1) maxAttempts = groupTolerances('orchestrate').maxAttempts ?? boardDelegationLimits(projectId).maxRetries ?? DEFAULT_ESCALATION_MAX_ATTEMPTS;
+    let attemptLimit = reengagementLimit(projectId, maxAttempts >= 1 ? maxAttempts : null);
     let reengaged = [];
     // No board-fabricated human escalations survive here (asking a person is the orchestrator's decision);
     // the loop-safety backstop now retires a terminally-stuck card to the reject terminal instead.
@@ -13529,7 +14365,7 @@ export function createWorkflowBoardService(opts = {}) {
     // Re-engagement dispatch would fail the mode check anyway, but the accrual ran first, so ~6 backoff
     // expiries on a paused board silently retired escalated cards to the reject terminal (work discarded
     // overnight while the board looked safely paused). Hold everything until the board resumes.
-    if (!args.force && ['paused', 'draining', 'stopped', 'maintenance', 'recovery_only'].includes(board.mode)) {
+    if (!args.force && HALTED_BOARD_MODES.includes(board.mode)) {
       return { ok: true, skipped: true, reason: `board mode is ${board.mode}`, reengaged, escalatedToHuman, terminated };
     }
     if (admissionHold()) {
@@ -13656,9 +14492,11 @@ export function createWorkflowBoardService(opts = {}) {
       // Self-feed guard: never re-engage while a run is still active for this card. The backoff
       // window plus this guard mean each round drives exactly one orchestration.
       if (activeRunForCard(card.id) && !args.force) {
-        if (humanReplyWake || hardInterruptWake) {
+        let agentReplied = card.metadata?.returns?.some(item => !item.consumedAt && item.eventId?.startsWith(AGENT_REPLY_PREFIX));
+        if (humanReplyWake || hardInterruptWake || agentReplied) {
           let liveWake = await deliverLiveWake(card, {
-            reason: humanReplyWake ? 'A person replied on this card.' : 'A blocked child asks for a decision on this card.',
+            reason: humanReplyWake ? 'A person replied on this card.'
+              : hardInterruptWake ? 'A blocked child asks for a decision on this card.' : 'An agent sent this card an instruction.',
             pm: context.proxyManager ?? proxyManager,
           });
           if (liveWake) terminated.push(liveWake);
@@ -13670,7 +14508,7 @@ export function createWorkflowBoardService(opts = {}) {
       // escalated card keeps RETURNING TO THE ORCHESTRATOR through the normal re-engage path below, so the
       // orchestrator decides (rework, another route, consult a stronger model, reject, or ask the owner).
       // Past the hard ceiling of re-engagements that never completed an orchestrator turn, automatic retries stop until new input.
-      if (state.attemptCount >= maxAttempts * 2 && !humanReplyWake && !hardInterruptWake) {
+      if (state.attemptCount >= attemptLimit && !humanReplyWake && !hardInterruptWake) {
         let detail = textOrNull(state.detail) ?? state.kind;
         let reason = `Automatic re-engagement of ${card.id} ended after ${state.attemptCount} attempts without a completed orchestrator turn; `
           + `automatic retries stopped. Last escalation: ${detail}`;
@@ -13721,6 +14559,7 @@ export function createWorkflowBoardService(opts = {}) {
       // (the guards above `continue` before this point), the returns stay unconsumed and retry next
       // tick; once stamped, `hasQueuedActionableReturn` returns false until a NEW return is minted.
       let consumedMetadata = consumeActionableReturns(escalationMetadata, currentNow, card.metadata?.returns ?? []);
+      // The prompt lists the replies themselves, however long the turn waits in the queue.
       let returnSummary = summarizeQueuedReturns(card);
       if (inPlace) {
         let outcome = [returnSummary, escalated ? state.detail : null].filter(Boolean).join('\n');
@@ -14362,6 +15201,7 @@ export function createWorkflowBoardService(opts = {}) {
         if (timer) return;
         timer = setInterval(() => { tickOnce().catch(onError); }, intervalMs);
         if (typeof timer.unref === 'function') timer.unref();
+        retryMissingClis();
         requestCheckpointTick();
       },
       stop() {
@@ -14396,6 +15236,7 @@ export function createWorkflowBoardService(opts = {}) {
     getCard,
     descendantCardsOf,
     cardsBelow: allCardsBelow,
+    openTaskCards,
     pendingResult: mainResults.pendingResult,
     createOrUpdateCard,
     getBoardProjection,

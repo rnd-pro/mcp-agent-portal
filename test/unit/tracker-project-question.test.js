@@ -175,6 +175,104 @@ describe('project of a tracker row before MAIN starts', () => {
     assert.equal(harness.pool.calls.length, 1);
   });
 
+  for (let paused of [false, true]) {
+    it(`keeps the question when the owner sets New${paused ? ' after a pause' : ''}`, async () => {
+      start('docs');
+      await harness.poll();
+      await tick();
+      await harness.poll();
+      if (paused) {
+        harness.editRow('T-1', { status: 'Paused' });
+        await harness.poll();
+      }
+      harness.editRow('T-1', { status: 'New' });
+      await harness.settle();
+      await tick();
+      await harness.poll();
+      assertAsked(/"docs" is not a registered/);
+      assert.match(harness.readRows()[0].notification, /"docs" is not a registered/);
+    });
+  }
+
+  it('starts MAIN when the owner clears the project of the row', async () => {
+    start('docs');
+    await harness.poll();
+    await tick();
+    await harness.poll();
+    harness.editRow('T-1', { project: '' });
+    await harness.settle();
+    await tick();
+    assert.equal(harness.pool.calls.length, 1);
+  });
+
+  for (let [name, before, edits] of [
+    ['written in the edit that pauses', '', [{ status: 'Paused', input: 'It is shop.' }]],
+    ['written after the pause', '', [{ status: 'Paused' }, { input: 'It is shop.' }]],
+    ['shortened after the pause', 'It is shop.\n\nOr site?', [{ status: 'Paused' }, { input: 'It is shop.' }]],
+  ]) {
+    it(`starts MAIN once after New with an input ${name}`, async () => {
+      start('docs', { contextFields: ['input'] });
+      harness.editRow('T-1', { input: before });
+      await harness.poll();
+      await tick();
+      await harness.poll();
+      assertAsked(/"docs" is not a registered/);
+      for (let edit of edits) {
+        harness.editRow('T-1', edit);
+        await harness.settle();
+        await tick();
+        await harness.poll();
+      }
+      assert.equal(harness.pool.calls.length, 0, 'nothing runs during the pause');
+      harness.editRow('T-1', { status: 'New' });
+      await harness.settle();
+      await tick();
+      await harness.poll();
+      await tick();
+      assert.equal(harness.pool.calls.length, 1);
+      assert.match(harness.pool.calls[0].prompt, /It is shop\./);
+      assert.doesNotMatch(harness.pool.calls[0].prompt, /Or site/);
+    });
+  }
+
+  it('keeps the question when the row is assigned back and claimed again with New', async () => {
+    start('docs');
+    await harness.poll();
+    await tick();
+    await harness.poll();
+    harness.editRow('T-1', { assignee: 'w2' });
+    await harness.poll();
+    harness.editRow('T-1', { assignee: 'w1', status: 'New' });
+    assert.deepEqual((await harness.poll()).claimed.map(item => item.taskId), ['T-1']);
+    await tick();
+    await harness.poll();
+    assertAsked(/"docs" is not a registered/);
+  });
+
+  it('starts MAIN when the owner clears the project before the row shows the question', async () => {
+    start('docs');
+    await harness.poll();
+    harness.editRow('T-1', { project: '' });
+    await harness.settle();
+    await tick();
+    assert.equal(harness.pool.calls.length, 1);
+  });
+
+  it('starts MAIN when the owner clears the project during a pause and resumes', async () => {
+    start('docs');
+    await harness.poll();
+    await tick();
+    await harness.poll();
+    harness.editRow('T-1', { status: 'Paused' });
+    await harness.poll();
+    harness.editRow('T-1', { project: '' });
+    await harness.settle();
+    harness.editRow('T-1', { status: 'In progress' });
+    await harness.settle();
+    await tick();
+    assert.equal(harness.pool.calls.length, 1);
+  });
+
   it('starts MAIN on the owner answer', async () => {
     start('docs');
     await harness.poll();

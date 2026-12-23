@@ -143,6 +143,7 @@ export function createRowProjects({
   }
 
   return {
+    asksForProject,
     assignment,
     openQuestion,
     stillOpen,

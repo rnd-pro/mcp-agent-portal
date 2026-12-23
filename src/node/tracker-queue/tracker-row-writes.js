@@ -287,7 +287,7 @@ export function createRowWriter(context) {
     let waiting = report.state === 'waiting';
     let reported = reportedState(report);
     if (!task || task.claim?.token !== entry.token) return entry;
-    let stateChanged = (entry.reported ?? 'running') !== reported;
+    let stateChanged = (entry.reported ?? 'running') !== reported || Boolean(entry.reshow);
     let shown = shownOf(report, entry.shown);
     let shownChanged = !sameShown(shown, entry.shown);
     let decision = waiting && report.kind === 'decision';
@@ -306,6 +306,7 @@ export function createRowWriter(context) {
       ...(decision && report.questions ? { announced: report.questions.map(question => question.key) } : {}),
       updatedAt: now(),
     };
+    delete updated.reshow;
     if (stateChanged || answerChanged) {
       let wasDecision = String(entry.reported ?? '').startsWith('waiting:decision:');
       let note = waiting ? fillTemplate(notifications[decision ? 'decision' : 'waiting'], {
@@ -313,7 +314,7 @@ export function createRowWriter(context) {
         owner,
         sessionId: entry.sessionId ?? '',
         reason: report.reason ?? report.kind ?? 'waiting',
-      }) : '';
+      }) + (report.hint ? `\n${report.hint}` : '') : '';
       let statusPatch = !stateChanged ? {} : decision ? patches.waiting : wasDecision ? patches.claimed : {};
       updated = withWrittenStatus({
         ...updated,

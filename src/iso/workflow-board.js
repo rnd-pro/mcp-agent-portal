@@ -208,6 +208,7 @@ export const WORKFLOW_WAITING_REASONS = [
   'run_error',
   'audit_hold',
   'commit_decision',
+  'acceptance',
 ];
 
 // A human reply return is minted by replyToCard with a stable `reply-<hash>` eventId — that prefix
@@ -243,7 +244,7 @@ const CAPACITY_WAIT_LIFECYCLES = [
  * waiting. A capacity wait also carries Agent Pool's refusal `cause` (host_cpu, orchestrator_busy, ...),
  * its `attempts` and `message`. Pure and defensive — never throws on a partial card.
  * @param {object} card
- * @param {{ now?: number, inHumanLane?: boolean, isTerminal?: boolean, hasActiveRun?: boolean, maxBlockedAgeMs?: number, capacityWait?: object|null, auditPassed?: boolean, leaseExpired?: boolean }} [opts]
+ * @param {{ now?: number, inHumanLane?: boolean, isTerminal?: boolean, hasActiveRun?: boolean, maxBlockedAgeMs?: number, capacityWait?: object|null, auditPassed?: boolean, leaseExpired?: boolean, pendingResult?: {at: number}|null, childWait?: {at: number, titles: string[]}|null }} [opts]
  *   inHumanLane: the card rests in the board's await_human column (resolved by the caller, which sees
  *   the board). isTerminal / hasActiveRun: caller-supplied so a settled or actively-running card is
  *   never reported as waiting. maxBlockedAgeMs: the dependency escalation horizon, for `dueAt`.
@@ -251,11 +252,16 @@ const CAPACITY_WAIT_LIFECYCLES = [
  *   audit (or its waiver) passed, so its failed-work flags are not run errors, except an expired lease
  *   (leaseExpired) and a live recovery.
  *   inHoldColumn: the card rests in the board's publish column, a stage that waits for an explicit commit.
+ *   pendingResult: the delivered result of the card that the owner has not accepted yet.
+ *   childWait: the open child cards a resting MAIN card waits for; a `dependency` wait with cause `child_cards`.
  */
 // The wait class of a waiting record: what has to happen for the card to move again. Every class is a
 // wait, never a failure (a refused route is a failure and is listed apart).
 const CAPACITY_CAUSE_CLASSES = {
   context_unavailable: 'context',
+  prompt_failed: 'recovery',
+  start_failed: 'recovery',
+  cli_missing: 'owner',
   orchestrator_busy: 'orchestrator',
   cooldown: 'quota',
   quota: 'quota',
@@ -268,6 +274,7 @@ const WAIT_REASON_CLASSES = {
   return: 'recovery',
   run_error: 'recovery',
   commit_decision: 'orchestrator',
+  acceptance: 'approval',
   paused: 'owner',
 };
 
@@ -287,6 +294,18 @@ export function workflowWaitClass(waiting, card = {}) {
     return objectOrEmpty(card.metadata).routeRefusal?.kind === 'context' ? 'context' : 'approval';
   }
   return WAIT_REASON_CLASSES[waiting.reason] ?? 'recovery';
+}
+
+/**
+ * Whether a card waits for an answer or an approval of a person. A recorded commit decision and a reply the board has not
+ * taken yet need no person.
+ * @param {object|null} waiting
+ * @param {object} card
+ * @returns {boolean}
+ */
+export function waitsForPerson(waiting, card) {
+  if (!waiting || waiting.wake?.humanReply) return false;
+  return waiting.reason === 'human' || waiting.reason === 'hold' && !waiting.blockers && !card.metadata?.commitDecision;
 }
 
 export function deriveWorkflowWaiting(card = {}, opts = {}) {
@@ -353,6 +372,16 @@ function deriveWaitingRecord(card = {}, opts = {}) {
   let capacityWait = objectOrEmpty(opts.capacityWait);
   if (capacityWait.reason && CAPACITY_WAIT_LIFECYCLES.includes(normalizeWorkflowLifecycle(card.lifecycle))) {
     let owner = capacityWait.reason === 'orchestrator_busy' ? 'orchestrator' : 'host';
+    let { missingCli } = capacityWait;
+    if (missingCli) {
+      return {
+        ...waitingRecord('capacity', capacityWait.since, capacityWait.retryAt, owner, 'capacity', wake),
+        cause: 'cli_missing',
+        provider: missingCli.provider,
+        attempts: missingCli.attempts,
+        message: missingCli.message,
+      };
+    }
     return {
       ...waitingRecord('capacity', capacityWait.since, capacityWait.retryAt, owner, 'capacity', wake),
       cause: capacityWait.reason,
@@ -418,6 +447,20 @@ function deriveWaitingRecord(card = {}, opts = {}) {
     let wakeOn = reviewerTurn ? 'review' : 'return';
     return waitingRecord('audit_hold', audit.requestedAt, null, owner, wakeOn, wake);
   }
+
+  // 9. A delivered result: the card stays open until the owner accepts it or asks for changes.
+  if (opts.pendingResult) {
+    return waitingRecord('acceptance', opts.pendingResult.at, null, 'owner', 'owner_action', wake);
+  }
+
+  // 10. Open child cards: a child that closes, stops or asks wakes the card with a return.
+  if (opts.childWait) {
+    return {
+      ...waitingRecord('dependency', opts.childWait.at, null, 'upstream', 'return', wake),
+      cause: 'child_cards',
+      message: opts.childWait.titles.join(', '),
+    };
+  }
   return null;
 }
 
@@ -467,6 +510,15 @@ export function isTerminalReturn(kind) { return WORKFLOW_RETURN_TERMINAL_KINDS.i
 export function isWakeDrivingReturn(event) {
   if (!event || event.actionable !== true || event.consumedAt) return false;
   return event.terminal !== true || event.routed === true;
+}
+
+/**
+ * Whether a return is a reply written on its card, by a person or an agent.
+ * @param {any} event
+ * @returns {boolean}
+ */
+export function isCardReply(event) {
+  return Boolean(event?.payload?.commentId) && /^(agent-)?reply-/.test(event.eventId ?? '');
 }
 
 /**
@@ -533,11 +585,14 @@ export function returnEventSupersedes(incoming, prior) {
 // aged out an unconsumed needsResponse / hard-interrupt return when enough newer sibling returns arrived
 // (fan-in of up to 64 children), silently dropping a question that must be answered. Keep every unconsumed
 // two-way return, then fill the remaining budget with the most recent others, preserving order. If the
-// unanswered questions alone exceed the limit they are all kept — a question never auto-vanishes.
+// unanswered questions alone exceed the limit they are all kept — a question never auto-vanishes. Nor does a reply no
+// orchestrator turn has read, or whose reading turn (`readBy`) may still die.
 function capReturnInbox(list, limit) {
   if (!Array.isArray(list) || list.length <= limit) return Array.isArray(list) ? list.slice(-limit) : [];
-  let isProtected = (r) => Boolean(r && !r.consumedAt && (r.needsResponse || r.hardInterrupt));
-  let protectedCount = list.reduce((n, r) => (isProtected(r) ? n + 1 : n), 0);
+  let isProtected = (r) => Boolean(r && (isCardReply(r) ? !r.readAt || r.readBy
+    : !r.consumedAt && (r.needsResponse || r.hardInterrupt)));
+  // Replies stay in addition to the limit: they must not push out a result that no turn has read.
+  let protectedCount = list.filter(r => isProtected(r) && !isCardReply(r)).length;
   let budget = Math.max(0, limit - protectedCount);
   let keptOthers = new Set(list.filter(r => !isProtected(r)).slice(-budget));
   return list.filter(r => isProtected(r) || keptOthers.has(r));
@@ -1987,6 +2042,8 @@ export function normalizeWorkflowRunInput(input = {}, opts = {}) {
     startedAt: input.startedAt ?? input.started_at ?? now,
     updatedAt: opts.updatedAt ?? input.updatedAt ?? input.updated_at ?? now,
     completedAt: input.completedAt ?? input.completed_at ?? null,
+    // Why the run failed or did not start; null for any other run.
+    error: textOrNull(input.error)?.slice(0, 400) ?? null,
     // Why the liveness watchdog ended the run: `exited` (worker process gone) or `quiet` (silent past the limit).
     lostReason: textOrNull(input.lostReason ?? input.lost_reason),
     // The named wait of a run whose worker process still runs after the delegate soft timeout (workflow-run-liveness.js).

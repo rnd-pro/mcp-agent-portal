@@ -1,10 +1,14 @@
+import { constants } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { git, plainGit } from './git-command.js';
 import { checkTargetBranch, commitCardManifest } from './workflow-commit-gate.js';
 import { gitlinksOf } from './workflow-commit-submodules.js';
+import { fileSha256 } from './runtime-continuity/desktop-candidate-manifest.js';
 import { isAncestor } from './workflow-submodule-history.js';
+import { headCommits, hiddenChange, statusLines } from './worktree-changes.js';
+import { submoduleWork } from './worktree-submodules.js';
 import { excludeInWorktree, excludeLocalArtifacts } from './workflow-worktree-excludes.js';
 
 export { isGitRepo } from './git-command.js';
@@ -429,20 +433,48 @@ export async function commitWorktree({ worktreePath, repoRoot, baseRef, approval
   return commitCardManifest({ worktreePath, repoRoot, baseRef, approval, cardId, title });
 }
 
-// Copy the private evidence a card left in its worktree (never committed) to the card's evidence area,
-// outside Git, before the worktree is removed. Idempotent: a retry copies the same files again.
 /**
- * @param {{ repoRoot: string, cardId: string, worktreePath: string, paths?: string[] }} input
+ * @param {string} repoRoot
+ * @param {string} cardId
+ * @returns {string} the evidence folder of a card, outside its worktree and outside Git
+ */
+export function cardEvidenceDir(repoRoot, cardId) {
+  return path.join(evidenceRoot(repoRoot), sanitizeToken(cardId));
+}
+
+// Shares the managed root with the checkouts but holds the only copies of result files: never a checkout to remove.
+function evidenceRoot(repoRoot) {
+  return path.join(cardWorktreeRoot(repoRoot), 'evidence');
+}
+
+async function isInEvidence(repoRoot, dir) {
+  let [root, target] = await Promise.all([evidenceRoot(repoRoot), dir].map(realpathOrResolve));
+  return target === root || target.startsWith(root + path.sep);
+}
+
+// Copy the private evidence a card left in its worktree (never committed) to the card's evidence area,
+// outside Git, before the worktree is removed. Idempotent: a retry copies the same files again. A file gets its name
+// there only when its copy is complete and, with `hashOf`, holds the expected bytes.
+/**
+ * @param {{ repoRoot: string, cardId: string, worktreePath: string, paths?: string[],
+ *   hashOf?: (path: string) => string }} input `hashOf` gives the expected SHA-256 of a file
  * @returns {Promise<{ ok: boolean, dir?: string|null, paths?: string[], detail?: string }>}
  */
-export async function preserveCardEvidence({ repoRoot, cardId, worktreePath, paths }) {
-  let dir = path.join(cardWorktreeRoot(repoRoot), 'evidence', sanitizeToken(cardId));
+export async function preserveCardEvidence({ repoRoot, cardId, worktreePath, paths, hashOf }) {
+  let dir = cardEvidenceDir(repoRoot, cardId);
   if (!paths?.length) return { ok: true, dir: null, paths: [] };
   try {
     for (let rel of paths) {
       let target = path.join(dir, rel);
       await fs.mkdir(path.dirname(target), { recursive: true });
-      await fs.copyFile(path.join(worktreePath, rel), target);
+      let partial = path.join(path.dirname(target), `.partial-${randomUUID()}`);
+      try {
+        await fs.copyFile(path.join(worktreePath, rel), partial, constants.COPYFILE_EXCL);
+        if (hashOf && await fileSha256(partial) !== hashOf(rel)) throw new Error(`${rel} changed`);
+        await fs.rename(partial, target);
+      } finally {
+        await fs.rm(partial, { force: true });
+      }
     }
   } catch (err) {
     return { ok: false, dir, detail: `copy to ${dir} failed: ${err.message}` };
@@ -473,6 +505,20 @@ export async function branchAheadOfBase({ repoRoot, branch, baseRef }) {
     return { ok: false, count: null, detail: `git rev-list ${baseRef}..${branch} failed: ${(res.stderr || res.stdout || '').trim() || 'unknown error'}` };
   }
   return { ok: true, count: Number(res.stdout.trim()) || 0 };
+}
+
+// The remote-tracking branch of a base branch as it was last fetched. A repository without a remote has only its own branch.
+async function fetchedBaseRef({ repoRoot, baseRef }) {
+  let base = baseRef ?? await resolveBaseRef(repoRoot);
+  let remotes = await plainGit(['remote'], repoRoot);
+  if (!base || !remotes.ok) return null;
+  if (!remotes.stdout.trim()) return base;
+  let upstream = await plainGit(['for-each-ref', '--format=%(upstream)', `refs/heads/${base}`], repoRoot);
+  let candidates = [upstream.stdout.trim(), `refs/remotes/origin/${base}`];
+  for (let ref of candidates.filter(name => name.startsWith('refs/remotes/'))) {
+    if ((await plainGit(['rev-parse', '--verify', '--quiet', ref], repoRoot)).ok) return ref;
+  }
+  return null;
 }
 
 // The merge commit on the base ref that brought the branch tip in, or null when there is none (the
@@ -539,9 +585,8 @@ export async function mergeWorktree({ repoRoot, branch, baseRef, message, approv
   return { ok: false, conflict: conflictFiles.length > 0, detail, conflictFiles };
 }
 
-// The work a removal would lose (uncommitted changes, commits not on the base), or null when there is none.
-async function heldWorkOf({ repoRoot, worktreePath, branch, baseRef, owner }) {
-  let adminDir = await worktreeAdminDir(worktreePath);
+// The work of the checkout itself a removal would lose (uncommitted changes, commits not on the base), or null.
+async function heldWorkOf({ repoRoot, worktreePath, branch, baseRef, owner, adminDir }) {
   if (!adminDir || await readOwnerMarker(adminDir) !== owner) {
     return { code: 'ownership', detail: 'the worktree owner is missing or different' };
   }
@@ -549,27 +594,38 @@ async function heldWorkOf({ repoRoot, worktreePath, branch, baseRef, owner }) {
   if (!branch || !ref.ok || ref.stdout.trim() !== `refs/heads/${branch}`) {
     return { code: 'branch', detail: 'the checked-out branch differs from the card record' };
   }
-  // Include nested work even when the repository hides it with submodule.<name>.ignore.
-  let changes = await plainGit([
-    'status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignore-submodules=none',
-  ], worktreePath, { timeout: 10_000 });
-  if (!changes.ok) return { code: 'unreadable', detail: changes.stderr.trim() || 'git status failed' };
-  if (changes.stdout) {
+  if ((await statusLines(worktreePath)).length) {
     return { code: 'uncommitted', detail: 'the checkout or a submodule has changes or untracked files' };
+  }
+  let hidden = await hiddenChange(worktreePath);
+  if (hidden) return { code: 'uncommitted', detail: `${hidden} has changes that an index flag hides from git status` };
+  // Checkouts and result files of cards whose base repo is this checkout. Git ignores the folder.
+  if (await fs.access(cardWorktreeRoot(worktreePath)).then(() => true, error => error.code !== 'ENOENT')) {
+    return { code: 'nested', detail: 'it holds worktrees or result files of other cards' };
   }
   let base = baseRef ?? await resolveBaseRef(repoRoot);
   let ahead = await branchAheadOfBase({ repoRoot, branch, baseRef: base });
   if (!ahead.ok) return { code: 'unreadable', detail: ahead.detail };
   if (ahead.count > 0) return { code: 'unmerged', detail: `its branch has commits not merged into ${base}` };
-  // Git refuses these checkouts. A clean superproject cannot prove nested refs and stashes
-  // are disposable. Detect the repository storage without parsing translated Git errors.
-  try {
-    await fs.access(path.join(adminDir, 'modules'));
-    return { code: 'submodules', detail: 'initialized submodule repositories require separate review' };
-  } catch (error) {
-    if (error.code !== 'ENOENT') return { code: 'unreadable', detail: 'cannot inspect submodules' };
+  let left = await plainGit([
+    'rev-list', '--max-count=1', ...await headCommits(worktreePath), '--not', '--branches', '--tags', '--remotes',
+  ], worktreePath, { timeout: 30_000, keepShallow: true });
+  if (!left.ok) return { code: 'unreadable', detail: `cannot check the commits made in it: ${left.stderr.trim()}` };
+  let commit = left.stdout.trim();
+  return commit ? { code: 'unreferenced', detail: `commit ${commit.slice(0, 12)} was made in it and is on no branch or tag` } : null;
+}
+
+// Everything a removal would lose. Git removes a checkout with submodules only by force and then checks nothing, so that
+// needs the mark of the installation in every case.
+async function examineWorktree(worktree) {
+  let adminDir = await worktreeAdminDir(worktree.worktreePath);
+  let held = await heldWorkOf({ ...worktree, adminDir }).catch(error => ({ code: 'unreadable', detail: error.message }));
+  if (held) return { held, force: false };
+  let submodules = await submoduleWork({ ...worktree, adminDir });
+  if (submodules.initialized && !worktree.owner) {
+    return { held: { code: 'ownership', detail: 'a checkout with submodules needs a known owner' }, force: false };
   }
-  return null;
+  return { held: submodules.held, force: submodules.initialized };
 }
 
 /**
@@ -580,11 +636,14 @@ async function heldWorkOf({ repoRoot, worktreePath, branch, baseRef, owner }) {
  * @param {string|null} [params.branch]
  * @param {string|null} [params.baseRef]
  * @param {string|null} [params.owner] installation that provisioned the checkout
+ * @param {boolean} [params.published] remove it only when the fetched branch of the base has its commits
+ * @param {{ dir?: string, files?: { path: string, sha256: string }[] }|null} [params.keptOutputs] result files already copied
+ * @param {() => boolean} [params.mayRemove] asked directly before the removal, after the checks took their time
  * @returns {Promise<{ok: boolean, removed: boolean, kept: boolean, path: string|null,
  *   branch: string|null, code?: string, detail?: string}>}
  */
 export async function removeWorktree({
-  repoRoot, worktreePath, branch = null, baseRef = null, owner = null,
+  repoRoot, worktreePath, branch = null, baseRef = null, owner = null, published = false, keptOutputs = null, mayRemove = () => true,
 }) {
   let removed = { ok: true, removed: true, kept: false, path: worktreePath || null, branch };
   if (!worktreePath) return removed;
@@ -595,9 +654,16 @@ export async function removeWorktree({
     if (error.code === 'ENOENT') return removed;
     return keep({ code: 'unreadable', detail: 'cannot access the checkout' });
   }
-  let held = await heldWorkOf({ repoRoot, worktreePath, branch, baseRef, owner });
+  if (await isInEvidence(repoRoot, worktreePath)) return keep({ code: 'evidence', detail: 'it is in the folder of kept result files' });
+  let base = published ? await fetchedBaseRef({ repoRoot, baseRef }) : baseRef;
+  if (published && !base) return keep({ code: 'unmerged', detail: 'its base has no branch fetched from a remote' });
+  let worktree = { repoRoot, worktreePath, branch, baseRef: base, owner, keptOutputs };
+  let { held, force } = await examineWorktree(worktree);
+  // The checks take a while, and Git itself does not ask about ignored files.
+  if (!held) ({ held, force } = await examineWorktree(worktree));
   if (held) return keep(held);
-  let removal = await git(['worktree', 'remove', worktreePath], repoRoot, { timeout: 30_000 });
+  if (!mayRemove()) return keep({ code: 'changed', detail: 'the card changed during the checks' });
+  let removal = await git(['worktree', 'remove', ...(force ? ['--force'] : []), worktreePath], repoRoot, { timeout: 60_000 });
   if (removal.ok) return removed;
   let detail = (removal.stderr || removal.stdout).trim();
   return keep({ code: 'unreadable', detail: `git refused to remove it: ${detail}` });
@@ -608,18 +674,18 @@ export async function removeWorktree({
  * @param {object} params
  * @param {string} params.repoRoot
  * @param {string} params.worktreeRoot
- * @param {Set<string>|string[]} params.liveCardIds
+ * @param {(cardId: string) => boolean} params.isLive asked before the checks and again directly before each removal
  * @param {string} [params.branchPrefix]
  * @param {string|null} [params.owner]
  * @param {boolean} [params.reapUnmarked]
  * @param {((entry: object) => void)|null} [params.onRetained]
+ * @param {((path: string) => boolean)|null} [params.skip] checkouts not to examine in this pass
  * @returns {Promise<Array<{cardId: string, path: string, branch: string}>>}
  */
 export async function reapOrphanWorktrees({
-  repoRoot, worktreeRoot, liveCardIds, branchPrefix = DEFAULT_BRANCH_PREFIX, owner = null,
-  reapUnmarked = owner === null, onRetained = null,
+  repoRoot, worktreeRoot, isLive, branchPrefix = DEFAULT_BRANCH_PREFIX, owner = null,
+  reapUnmarked = owner === null, onRetained = null, skip = null,
 }) {
-  let live = liveCardIds instanceof Set ? liveCardIds : new Set(liveCardIds || []);
   let prefix = `${branchPrefix}/`;
   let removed = [];
   let managedRoot = worktreeRoot ? await realpathOrResolve(worktreeRoot) : null;
@@ -633,12 +699,13 @@ export async function reapOrphanWorktrees({
     let suffix = wt.branch.slice(prefix.length);
     let pathId = path.basename(wt.path);
     let cardId = branchFor(branchPrefix, pathId) === wt.branch ? pathId : suffix;
-    if (live.has(cardId)) continue;
+    if (isLive(cardId) || skip?.(wt.path)) continue;
     let marked = await readWorktreeOwner(wt.path);
     if (marked ? marked !== owner : !reapUnmarked) continue;
     let result = await removeWorktree({
-      repoRoot, worktreePath: wt.path, branch: wt.branch, owner: marked,
+      repoRoot, worktreePath: wt.path, branch: wt.branch, owner: marked, mayRemove: () => !isLive(cardId),
     });
+    if (result.code === 'changed') continue;
     if (result.kept) {
       onRetained?.({ cardId, ...result });
       continue;

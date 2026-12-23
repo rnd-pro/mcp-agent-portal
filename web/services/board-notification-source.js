@@ -13,6 +13,7 @@
  * mapping is fully unit-testable in Node.
  */
 
+import { providerCliName } from '../../src/iso/provider-clis.js';
 import { DEFAULT_WORKFLOW_COLUMN_IDS } from '../../src/iso/workflow-board.js';
 import { PORTAL_LOCALE_MESSAGES } from '../common/portal-locales.js';
 import { tPortal } from '../common/localization.js';
@@ -163,6 +164,40 @@ export function buildCardStageEvent(board, card, toColumnId, options = {}) {
     columnId,
     message: title,
     params: { title: workflowTaskNumber(card) || tPortal('workflow.unnumbered'), stage: label },
+  };
+}
+
+/**
+ * @param {object} board
+ * @returns {string[]} the providers whose missing CLI the board's queued cards wait for
+ */
+export function missingClisOf(board) {
+  return Array.isArray(board?.queue?.missingClis) ? board.queue.missingClis : [];
+}
+
+/**
+ * What the owner reads about a missing agent CLI.
+ * @param {string} provider
+ * @returns {string}
+ */
+export function missingCliText(provider) {
+  return tPortal('workflow.missingCli', { name: providerCliName(provider) });
+}
+
+/**
+ * @param {string} provider
+ * @param {number} outage the number of this outage on the open page: the widget shows an id only once
+ * @returns {object} the notification that agent runs cannot start
+ */
+export function buildMissingCliEvent(provider, outage) {
+  return {
+    id: `missing-cli:${provider}:${outage}`,
+    type: 'task.blocked',
+    severity: severityForEventType('task.blocked'),
+    message: missingCliText(provider),
+    params: {
+      title: tPortal('workflow.waiting.cause.cli_missing'),
+    },
   };
 }
 

@@ -243,7 +243,7 @@ describe('workflow worktree isolation (real git)', () => {
     assert.equal(fs.readFileSync(path.join(repoRoot, 'b.txt'), 'utf-8'), 'beta-c2\n');
 
     // The reaper removes the worktrees whose card is no longer live and keeps their branches.
-    let removed = await reapOrphanWorktrees({ repoRoot, worktreeRoot, liveCardIds: new Set(['card-1']) });
+    let removed = await reapOrphanWorktrees({ repoRoot, worktreeRoot, isLive: cardId => cardId === 'card-1' });
     assert.deepEqual(removed.map(r => r.cardId), ['card-2']);
     let remaining = await listWorktrees(repoRoot);
     assert.ok(remaining.some(wt => wt.branch === 'agent-portal/card-1'));
@@ -270,7 +270,7 @@ describe('workflow worktree isolation (real git)', () => {
       let removed = await reapOrphanWorktrees({
         repoRoot: bareRepo,
         worktreeRoot: root,
-        liveCardIds: new Set(),
+        isLive: () => false,
         owner: 'install-a',
         reapUnmarked: false,
       });
@@ -325,7 +325,7 @@ describe('workflow worktree isolation (real git)', () => {
     assert.equal(git(['rev-parse', 'HEAD']), merge.sha, 'nothing is merged twice');
 
     await removeWorktree({ repoRoot, worktreePath: c.path, branch: c.branch });
-    await reapOrphanWorktrees({ repoRoot, worktreeRoot, liveCardIds: new Set() });
+    await reapOrphanWorktrees({ repoRoot, worktreeRoot, isLive: () => false });
     assert.equal(fs.existsSync(c.path), false, 'the worktree is removed');
     assert.equal(git(['rev-parse', c.branch]), commit.sha, 'the card branch is kept with its commit');
 
@@ -444,7 +444,7 @@ describe('workflow worktree isolation (real git)', () => {
       assert.equal((await remove()).code, 'uncommitted', 'the checkout moved beyond the gitlink');
       git(['switch', '-qc', 'user-work'], dependency);
       git(['checkout', '-q', '--detach', 'HEAD~'], dependency);
-      assert.equal((await remove()).code, 'submodules', 'never force-delete nested repositories');
+      assert.equal((await remove()).code, 'submodule_unpublished', 'a commit only this submodule has is kept');
       assert.equal(git(['show', 'user-work:notes.txt'], dependency), 'user work');
     } finally {
       fs.rmSync(subRepo, { recursive: true, force: true });

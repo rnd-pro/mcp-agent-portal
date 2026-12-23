@@ -20,6 +20,18 @@ export const EXECUTOR_SAFETY_BLOCK = [
   '- Do not commit, push, merge or publish unless this task assigns it to you.',
 ].join('\n');
 
+// Worktree runs only: what Git ignores goes with the worktree.
+export const OUTPUT_FILES_RULE = 'Output files: if a result of this task is a file Git ignores, name it in your final answer '
+  + 'on its own line `OUTPUT_FILE: <path relative to the worktree>`, one line per file and not in a code '
+  + 'block, also files of earlier runs that still count. The host gives them to the audit and keeps them after it passed. '
+  + 'It deletes every other ignored file with the worktree, also one your answer mentions. '
+  + 'Links, folders, hidden files, files over 64 MB, and files with keys or secrets are not accepted.';
+
+export const OUTPUT_FILES_PLAN_RULE = '- A card runs in its own worktree, which is removed after the audit. If a card must '
+  + 'hand over files Git ignores, such as reports or data for a later card, say in its plan which files it delivers. '
+  + 'The executor names each on an `OUTPUT_FILE: <relative path>` line, the audit reviews them, and the host keeps them '
+  + 'where the cards of the same task can read them. Do not plan writes to a folder outside the worktree.';
+
 export const TESTING_MODES = Object.freeze(['neutral', 'none', 'required']);
 
 /**

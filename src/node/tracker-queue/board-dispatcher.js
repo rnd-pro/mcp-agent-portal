@@ -89,6 +89,8 @@ function orchestrateColumnId(board) {
  * @param {string} [options.owner] the tracker worker id of the queue
  * @param {TrackerAutoRun} [options.autoRun]
  * @param {string[]} [options.contextFields] row fields appended to the card description as `<name>: <value>`
+ * @param {string[]} [options.inputFields] the input fields of the queue (input-revision.js); a column the queue writes is
+ *   never an answer of the owner
  * @param {string} [options.stageField] the column the queue shows its progress in; never read as task context
  * @param {TrackerCardFields} [options.cardFields] row fields mapped onto card fields
  * @param {string[]} [options.allowedProjectRoots] administrator-approved existing project directories
@@ -103,6 +105,7 @@ export function createBoardDispatcher(options) {
     sourceId,
     autoRun,
     contextFields = [],
+    inputFields = null,
     stageField = '',
     cardFields = {},
     owner = null,
@@ -338,7 +341,19 @@ export function createBoardDispatcher(options) {
     };
   }
 
+  // The fields that state the task, for the answers of the owner. An answer is usually in a context field.
+  function rowInput(task) {
+    let names = new Set([...contextFields, ...Object.values(cardFields)]
+      .filter(name => name && name !== stageField && (!inputFields || inputFields.includes(name))));
+    return [
+      ...[...names].map(name => [name, String(task.fields?.[name] ?? '')]),
+      ['description', task.description ?? String(task.fields?.description ?? '')],
+      ['title', task.title ?? ''],
+    ];
+  }
+
   let main = createMainIntake({
+    rowInput,
     service,
     sourceId,
     owner,
@@ -347,6 +362,7 @@ export function createBoardDispatcher(options) {
     contextFields,
     resultDocumentOf: rowResultDocument,
     openQuestionOf: openProjectQuestion,
+    asksIntakeQuestion: projects.asksForProject,
   });
 
   function takeIntake(task, card) {
@@ -473,7 +489,7 @@ export function createBoardDispatcher(options) {
     delivered(delivery) {
       main.delivered(delivery);
     },
-    async status(sessionId) {
+    async status(sessionId, task, { settling = false, asked = false } = {}) {
       let card;
       try {
         card = service.getCard(sessionId);
@@ -488,7 +504,19 @@ export function createBoardDispatcher(options) {
       }
       if (!card) return 'unknown';
       if (projects.answerWhenRegistered(card)) card = service.getCard(sessionId);
-      return cardReport(service, card);
+      try {
+        if (task) main.followQuestions(card, task, {
+          settling,
+          asked,
+        });
+      } catch (error) {
+        onAlert({
+          type: 'tracker',
+          reason: 'owner_question',
+          message: `Could not follow the questions of workflow card ${sessionId}: ${error?.message ?? String(error)}. Retrying on the next poll.`,
+        });
+      }
+      return cardReport(service, service.getCard(sessionId));
     },
   };
 }

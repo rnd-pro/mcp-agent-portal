@@ -87,7 +87,7 @@ const ACTIONS = {
   },
   reply: {
     method: 'replyToCard',
-    description: 'Answer a parked workflow card decision or add a human reply that wakes the orchestrator through the return inbox. `resolve` defaults to true when a live needs_decision/needs_human episode exists.',
+    description: 'Answer a parked workflow card decision or add a reply that wakes the orchestrator of the card through the return inbox. A reply of an agent is an instruction, never the answer of the owner: on a card that waits for the owner it is kept as a comment and the question stays open. `resolve` defaults to true when a live needs_decision/needs_human episode exists.',
     required: ['cardId'],
     mutates: true,
   },
@@ -1095,7 +1095,7 @@ function nextForAction(action, args = {}, result = {}) {
     };
   }
   // The refusal itself names the next step, and an ordered card that waits needs none.
-  if (result.reason === 'card_ordering_refused') return null;
+  if (['card_ordering_refused', 'stage_request_recorded'].includes(result.reason)) return null;
   if (action === 'transition') {
     if (result.card?.lifecycle === 'blocked') {
       return {

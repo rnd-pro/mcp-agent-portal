@@ -25,7 +25,8 @@ import { readStateJson } from '../../../packages/agent-pool-mcp/src/isolation/st
  * @property {{ entry: JournalEntry | null }} [previous] for a claim intent: the entry it replaces
  * @property {number} [writtenAt] for a claim intent: when its claim write returned within `maxWriteLagMs`; without it
  *   the claim on the row is not trusted after a restart
- * @property {{ fingerprint: string, firstSeenAt: number }} [pending] an input edit that is still settling
+ * @property {{ fingerprint: string, firstSeenAt: number, answer?: string|null }} [pending] an input edit that is still settling, and
+ *   the status the owner set with it to answer a question
  * @property {string} [lastStatus] the row status at the last poll
  * @property {string} [writtenStatus] the status this queue last wrote (never an event)
  * @property {boolean} [paused] paused by a status event
@@ -40,6 +41,7 @@ import { readStateJson } from '../../../packages/agent-pool-mcp/src/isolation/st
  * @property {Record<string, string>} [answerBeside] the cards whose open question the row showed beside the answer, each
  *   with the owner's last reply at that time
  * @property {string} [reason]
+ * @property {boolean} [reshow] the owner acted on the row but a question is still open: it is written again
  * @property {string[]} [announced] keys of the questions the owner was last alerted about
  * @property {string} [reported] the run state last written to the row: 'running' or 'waiting:<kind>:<reason>';
  *   'reclaimed' while the row shows the note of an earlier claim
