@@ -50,14 +50,39 @@ export function trackerGroup(value) {
 }
 
 /**
+ * The group binding of an execute run: of the assigned agent, else of the column, else of the stage.
+ * @param {string} name
+ * @param {string|null} column
+ * @param {string|null} agent
+ * @returns {string}
+ */
+export function executeBinding(name, column, agent) {
+  return groupRoleKey(name && getGroup(process.cwd(), name), column, 'execute', agent);
+}
+
+/**
+ * The execute routes of the bindings that belong to an agent: neither a standard role nor a column of the board.
+ * @param {string} name
+ * @param {string[]} columns
+ * @returns {Record<string, ReturnType<typeof executionOptions>>}
+ */
+export function agentExecutionOptions(name, columns) {
+  let agents = Object.keys((name && getGroup(process.cwd(), name)?.roles) || {})
+    .filter(key => !DEFAULT_GROUP_ROLES.includes(key) && !columns.includes(key));
+  return Object.fromEntries(agents.map(agent => [agent, executionOptions(name, 'execute', null, agent)])
+    .filter(([, options]) => options.length));
+}
+
+/**
  * @param {string} name
  * @param {string} [role]
  * @param {string|null} [column]
+ * @param {string|null} [agent] the slug of the assigned agent
  * @returns {Array<{provider: string, model: string, reasoningEffort?: string}>}
  */
-export function executionOptions(name, role = 'execute', column = null) {
+export function executionOptions(name, role = 'execute', column = null, agent = null) {
   let catalog = name && getGroup(process.cwd(), name);
-  let key = groupRoleKey(catalog, column, role);
+  let key = groupRoleKey(catalog, column, role, agent);
   let profiles = boundRoleProfiles(catalog?.roles?.[key]);
   let group = resolveGroupRole(catalog, key);
   return profiles.map(profile => ({
@@ -72,14 +97,19 @@ export function executionOptions(name, role = 'execute', column = null) {
  * @param {Record<string, any>} choice
  * @param {string} name
  * @param {string|null} [column]
+ * @param {string|null} [agent] the slug of the assigned agent
  * @returns {{provider: string, model: string, reasoningEffort?: string, reason: string}}
  */
-export function checkedModelChoice(choice, name, column = null) {
+export function checkedModelChoice(choice, name, column = null, agent = null) {
   let reason = typeof choice?.reason === 'string' && choice.reason.trim();
   if (!reason) throw new Error('The execute model choice needs a reason.');
-  let match = executionOptions(name, 'execute', column).find(option =>
+  let options = executionOptions(name, 'execute', column, agent);
+  let match = options.find(option =>
     option.provider === choice.provider && option.model === choice.model
       && (choice.reasoningEffort === undefined || choice.reasoningEffort === option.reasoningEffort));
-  if (!match) throw new Error('The execute model and effort must belong to the effective resource group.');
+  if (!match) {
+    throw new Error('The execute model and effort must belong to the effective resource group. '
+      + `Routes of its "${executeBinding(name, column, agent)}" binding: ${JSON.stringify(options)}.`);
+  }
   return { ...match, reason };
 }

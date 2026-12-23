@@ -193,6 +193,93 @@ describe('stage role admission', () => {
     assert.deepEqual(requests[0].resource_group_choice, choice);
   });
 
+  describe('a group binding named like the execute role', () => {
+    let column = { provider: 'codex', model: 'column-model', reasoningEffort: 'low' };
+    let design = { provider: 'codex', model: 'design-model', reasoningEffort: 'medium' };
+    let spare = { ...design, model: 'design-spare' };
+    let designRole = { agent: 'ui-engineer', reason: 'Design concept' };
+
+    function bindGroup(profiles = [design, spare]) {
+      createGroup(tmpDir, {
+        name: 'impl',
+        roles: {
+          execute: { ...column, model: 'stage-model' },
+          orchestrate: { ...column, model: 'planner' },
+          'in-progress': { profiles: [column] },
+          ...(profiles ? { 'ui-engineer': { profiles } } : {}),
+        },
+      });
+    }
+
+    function patch(service, cardId, metadata) {
+      return service.updateWorkItem({ cardId, patch: { metadata } }, {});
+    }
+
+    it('decides the routes and the allowed model choice, else the column does', async () => {
+      let requests = [];
+      let service = makeService(requests);
+      let board = service.ensureBoard();
+      bindGroup();
+      let start = async cardId => {
+        service.enqueueWorkItem(board, service.getCard(cardId), {});
+        await service.drainWorkflowQueue(board.id, {});
+        let request = requests.at(-1);
+        return [request.agent_slug, ...request.resource_group_routes.map(route => route.model)];
+      };
+      let designed = makeExecuteCard(service, 'designed', { execute: designRole });
+      assert.deepEqual(await start(designed), ['ui-engineer', 'design-model', 'design-spare']);
+      assert.deepEqual(await start(makeExecuteCard(service, 'plain')), ['backend-engineer', 'column-model']);
+
+      let cardId = makeExecuteCard(service, 'chosen');
+      let choice = { ...design, reason: 'Design concept' };
+      assert.throws(() => patch(service, cardId, { modelChoice: { execute: choice } }), /"in-progress" binding: .*column-model/);
+      patch(service, cardId, { roleChoice: { execute: designRole }, modelChoice: { execute: choice } });
+      assert.throws(() => patch(service, cardId, { modelChoice: { execute: { ...column, reason: 'Cheap' } } }), /"ui-engineer" binding: .*design-spare/);
+      assert.throws(
+        () => patch(service, cardId, { roleChoice: { execute: { agent: 'backend-engineer', reason: 'API' } } }),
+        /"in-progress" binding/,
+        'the stored model does not fit the new role',
+      );
+      assert.equal(service.getCard(cardId).metadata.roleChoice.execute.agent, 'ui-engineer');
+      patch(service, cardId, { modelChoice: { execute: { ...spare, reason: 'Second look' } } });
+      await start(cardId);
+      assert.equal(requests.at(-1).resource_group_choice.model, 'design-spare');
+    });
+
+    it('returns a stored model the group no longer allows to the orchestrator with the reason', async () => {
+      let requests = [];
+      let service = makeService(requests);
+      let board = service.ensureBoard();
+      bindGroup();
+      let cardId = makeExecuteCard(service, 'edited-group', { execute: designRole });
+      patch(service, cardId, { modelChoice: { execute: { ...design, reason: 'Design concept' } } });
+      bindGroup([spare]);
+      service.enqueueWorkItem(board, service.getCard(cardId), {});
+      await service.drainWorkflowQueue(board.id, {});
+      let { metadata } = service.getCard(cardId);
+      assert.equal(requests.length, 0);
+      assert.equal(metadata.orchestratorReturns.cause, 'route_refused');
+      assert.match(metadata.routeRefusal.message, /"ui-engineer" binding: .*design-spare/);
+      assert.match(metadata.escalation.lastEscalation.detail, /choose the model again/);
+    });
+
+    it('is shown to the orchestrator with its role, and only when the group has one', async () => {
+      for (let profiles of [[design], null]) {
+        let requests = [];
+        let service = makeService(requests);
+        let board = service.ensureBoard();
+        bindGroup(profiles);
+        let cardId = makeExecuteCard(service, profiles ? 'shown' : 'hidden', null, 'ready');
+        service.enqueueWorkItem(board, service.getCard(cardId), {});
+        await service.drainWorkflowQueue(board.id, {});
+        let { prompt } = requests.at(-1);
+        assert.ok(prompt.includes(JSON.stringify([column])));
+        assert.equal(prompt.includes(JSON.stringify({ 'ui-engineer': [design] })), Boolean(profiles));
+        assert.equal(/own routes/.test(prompt), Boolean(profiles));
+      }
+    });
+  });
+
   it('a role choice patch keeps the card escalation, skill selections and subscription', () => {
     let service = makeService();
     let cardId = makeExecuteCard(service, 'keeps-metadata');
