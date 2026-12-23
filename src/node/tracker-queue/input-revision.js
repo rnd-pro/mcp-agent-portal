@@ -5,11 +5,14 @@
 // - an input change is acted on once it stayed the same for `coalesceMs` (edits coalesce), and becomes a
 //   new input revision (a requirement change, an owner response while a decision is open, or a priority);
 // - a status change someone else made maps an existing status onto pause, resume, cancellation or an
-//   owner response; the status the queue wrote itself is ignored;
+//   owner response; the status the queue wrote itself is ignored. While a question is open only a start status is an
+//   answer, and any other status makes the row show the question again;
 // - an assignee other than this worker is a reassignment.
 // A missed event is the difference between the row and the entry, so it is recovered on the next poll;
 // every event has a stable key, and a key already handled is not delivered again.
 import crypto from 'node:crypto';
+
+import { DEFAULT_FIELDS, writtenFieldNames } from './tracker-rows.js';
 
 const HANDLED_KEYS_KEPT = 50;
 
@@ -116,6 +119,30 @@ export function taskInputFields({ fields, contextFields = [], cardFields = {}, w
 }
 
 /**
+ * The input fields of a queue, by its options.
+ * @param {import('./tracker-queue.js').TrackerQueueOptions} options
+ * @returns {string[]}
+ */
+export function queueInputFields(options) {
+  if (options.inputFields) return options.inputFields;
+  let fields = {
+    ...DEFAULT_FIELDS,
+    ...options.fields,
+  };
+  return taskInputFields({
+    fields,
+    contextFields: options.contextFields,
+    cardFields: options.cardFields,
+    writtenFields: writtenFieldNames(fields, [
+      options.claimedPatch,
+      options.donePatch,
+      options.failedPatch,
+      options.waitingPatch,
+    ].map(patch => patch ?? {})),
+  });
+}
+
+/**
  * @typedef {object} TaskEvent
  * @property {'requirement_change'|'owner_response'|'priority'|'pause'|'resume'|'cancellation'|'completion'|'reassignment'} kind
  * @property {string} key stable per logical event
@@ -143,7 +170,7 @@ export function isDecision(entry) {
  * @param {import('./queue-journal.js').JournalEntry} options.entry
  * @param {import('./tracker-rows.js').TrackerTask} options.task
  * @param {boolean} options.assignedHere
- * @param {boolean} [options.asksToRun] the row's status starts or continues a task
+ * @param {boolean} [options.asksToRun] the row's status is the owner's request to start or continue the task
  * @param {InputSnapshot} options.snapshot
  * @param {{pause: string[], cancel: string[], done?: string[]}} options.statusEvents
  * @param {string|null} options.priorityField
@@ -188,11 +215,12 @@ export function detectTaskEvents(options) {
     else if (doneStatuses.includes(status)) statusEvent = 'completion';
     else if (statusEvents.pause.includes(status)) statusEvent = entry.paused ? null : 'pause';
     else if (entry.paused) statusEvent = 'resume';
-    else if (waitingForDecision) statusEvent = 'owner_response';
+    else if (waitingForDecision && asksToRun) statusEvent = 'owner_response';
+    else if (waitingForDecision) next.reshow = true;
     // An owner answering a decision may only change the status, or also edit the input: the edit then
     // carries the response, with this status, once it has settled.
-    let answers = waitingForDecision && (statusEvent === 'owner_response' || (statusEvent === 'resume' && asksToRun));
-    if (inputChanged && (statusEvent !== null || selfWritten)) next.pending = {
+    let answers = waitingForDecision && asksToRun && ['owner_response', 'resume'].includes(statusEvent ?? '');
+    if (inputChanged) next.pending = {
       ...entry.pending,
       answer: answers ? task.status : null,
     };

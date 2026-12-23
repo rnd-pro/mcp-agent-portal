@@ -4,6 +4,8 @@ import assert from 'node:assert/strict';
 
 import { createTrackerHarness, useMainCoordinator } from './fixtures/tracker-main-board.js';
 import { HUMAN } from './fixtures/card-ordering-board.js';
+import { createWriteCheck } from '../../src/node/tracker-queue/row-check.js';
+import { WriteUnconfirmedError } from '../../src/node/tracker-queue/task-sources.js';
 import { agentPrincipal } from '../../src/node/server/principal.js';
 
 const ROOT = 'tracker-t-1';
@@ -15,10 +17,12 @@ const AGENT = {
 
 describe('an owner answer for a card below the card of the row', () => {
   let harness;
+  let harnessOptions = {};
 
   afterEach(async () => {
     await harness.close();
     harness.remove();
+    harnessOptions = {};
   });
 
   let card = id => harness.service.getCard(id);
@@ -56,6 +60,7 @@ describe('an owner answer for a card below the card of the row', () => {
         },
       ],
       contextFields: ['notes'],
+      ...harnessOptions,
     });
     useMainCoordinator(harness, 'shop');
     await harness.poll();
@@ -950,5 +955,246 @@ describe('an owner answer for a card below the card of the row', () => {
     await harness.poll();
     assert.equal(repliesTo('kid').length, 1);
     assert.match(card('kid').metadata.humanAnswer.answer, /notes: Use the 2026 template\./);
+  });
+
+  // The next row write that sets this status fails after (or without) reaching the row.
+  function failStatusWrite(status, error, { written }) {
+    let { updateRow } = harness.source;
+    harness.source.updateRow = async (rowKey, patch, guard, identity) => {
+      if (patch.status !== status) return updateRow(rowKey, patch, guard);
+      let rows = await harness.source.listRows();
+      harness.source.updateRow = updateRow;
+      if (written) await updateRow(rowKey, patch, guard);
+      throw error(createWriteCheck({
+        rowKey,
+        identity: identity ?? {
+          id: 'id',
+        },
+        patch,
+        guard,
+        rows,
+      }));
+    };
+  }
+
+  for (let place of ['on the row', 'on the board']) {
+    it(`takes no status the app wrote before a stop for an answer, after one ${place}`, async () => {
+      await childrenAsk('kid', 'other');
+      failStatusWrite('In progress', () => new Error('stopped'), {
+        written: true,
+      });
+      if (place === 'on the row') {
+        await assert.rejects(answer({
+          notes: 'Child kid: use A.',
+        }), /stopped/);
+      } else {
+        harness.service.replyToCard({
+          cardId: 'kid',
+          body: 'Use A.',
+        }, HUMAN);
+        await assert.rejects(harness.poll(), /stopped/);
+      }
+      assert.equal(harness.row('T-1').status, 'In progress');
+      await harness.poll();
+      await harness.poll();
+      stillAsks('other');
+      assert.equal(repliesTo('kid').length, 1);
+    });
+  }
+
+  it('takes no status left from an unconfirmed write for an answer, after a person edits the notification', async () => {
+    await childrenAsk('kid');
+    await answer({
+      notes: 'Use A.',
+    });
+    await tick();
+    assert.equal(harness.row('T-1').status, 'In progress');
+    failStatusWrite('Waiting for user', check => new WriteUnconfirmedError(check), {
+      written: false,
+    });
+    await assert.rejects(askAgain('kid'));
+    assert.equal(harness.row('T-1').status, 'In progress');
+    harness.editRow('T-1', {
+      notification: 'My remark',
+    });
+    for (let turn = 0; turn < 3; turn++) await harness.poll();
+    assert.equal(harness.service.cardWaiting('kid').reason, 'human');
+    assert.equal(revisionOf('kid'), 2);
+    assertShowsQuestion();
+  });
+
+  for (let status of ['In progress', 'Blocked', 'On hold']) {
+    it(`shows the question again when the owner sets only "${status}"`, async () => {
+      await childrenAsk('kid');
+      harness.editRow('T-1', {
+        status,
+      });
+      let polled = await harness.poll();
+      assert.deepEqual(polled.events, []);
+      stillAsks('kid');
+      assert.deepEqual(repliesTo(ROOT), []);
+      assertShowsQuestion();
+    });
+  }
+
+  it('takes no status the app writes for an answer when it is configured as a start status', async () => {
+    harnessOptions = {
+      queueOptions: {
+        eligibleStatuses: ['Ready', 'New', 'In progress'],
+      },
+    };
+    await childrenAsk('kid');
+    harness.editRow('T-1', {
+      status: 'In progress',
+    });
+    await harness.poll();
+    stillAsks('kid');
+    assertShowsQuestion();
+  });
+
+  it('takes a resume without a start status for no answer to a question an older build showed', async () => {
+    await childrenAsk('kid');
+    harness.editRow('T-1', {
+      status: 'Paused',
+    });
+    await harness.poll();
+    forgetShownQuestions();
+    harness.editRow('T-1', {
+      status: 'In progress',
+    });
+    await harness.poll();
+    assert.deepEqual(repliesTo(ROOT), []);
+    assertShowsQuestion();
+  });
+
+  it('takes no text in a column the app writes for an answer', async () => {
+    harnessOptions = {
+      contextFields: ['notes', 'output', 'status'],
+    };
+    await childrenAsk('kid');
+    harness.editRow('T-1', {
+      output: 'Use A.',
+    });
+    for (let turn = 0; turn < 2; turn++) await harness.settle();
+    stillAsks('kid');
+    await answer({
+      notes: 'Use B.',
+    });
+    assert.doesNotMatch(answerOf('kid'), /Use A|Waiting for user/);
+  });
+
+  // As after an update from a build that kept no record of the questions it showed.
+  function forgetShownQuestions() {
+    for (let event of harness.events(item => item.sideEffects?.some(effect => effect.type === 'owner_question'))) {
+      harness.sg.commit([
+        {
+          op: 'delete',
+          path: `workflowTransitions/${event.id}`,
+        },
+      ], 'test');
+    }
+  }
+
+  it('gives a text for a question an older build showed to the card of the row', async () => {
+    await childrenAsk('kid');
+    forgetShownQuestions();
+    await answer({
+      notes: 'Use A.',
+    });
+    assert.match(answerOf(ROOT), /notes: Use A\./);
+    assert.equal(repliesTo(ROOT).length, 1);
+    await answer({
+      notes: 'Use A.\nChild kid: yes, A.',
+    });
+    assert.match(answerOf('kid'), /yes, A\./);
+  });
+
+  it('gives a card no old line of which only the spaces changed beside a new line for another card', async () => {
+    await childrenAsk('kid', 'other');
+    await answer({
+      notes: 'Child kid: use  A.',
+    });
+    await askAgain('kid');
+    await answer({
+      notes: 'Child kid: use A.\nChild other: use B.',
+    });
+    assert.match(answerOf('other'), /use B\./);
+    assert.equal(revisionOf('kid'), 2);
+    assert.equal(harness.service.cardWaiting('kid').reason, 'human');
+  });
+
+  it('gives a card no older line beside a new line for another card and a start status', async () => {
+    await childrenAsk('kid', 'other');
+    await answer({
+      notes: 'Child kid: use A.',
+    });
+    await askAgain('kid');
+    await answer({
+      notes: 'Child kid: use A.\nChild other: use B.',
+      status: 'New',
+    });
+    assert.match(answerOf('other'), /use B\./);
+    assert.equal(revisionOf('kid'), 2);
+    assert.equal(harness.service.cardWaiting('kid').reason, 'human');
+  });
+
+  it('gives a card that asks something else at the second try no answer to its first question', async () => {
+    await childrenAsk('kid', 'other');
+    let event = inputEvent('owner_response', 5, 'Child kid: use A.');
+    let { replyToCard } = harness.service;
+    harness.service.replyToCard = () => {
+      throw new Error('stopped');
+    };
+    await assert.rejects(harness.dispatcher.applyEvent(...event), /stopped/);
+    harness.service.replyToCard = replyToCard;
+    let asked = card('kid');
+    setCard('kid', {
+      metadata: {
+        ...asked.metadata,
+        escalation: {
+          ...asked.metadata.escalation,
+          lastAt: 10_000_000,
+        },
+      },
+    });
+    await harness.dispatcher.applyEvent(...event);
+    stillAsks('kid');
+  });
+
+  it('shows the question while a text written with the resume settles', async () => {
+    await childrenAsk('kid');
+    harness.editRow('T-1', {
+      status: 'Paused',
+    });
+    await harness.poll();
+    harness.editRow('T-1', {
+      status: 'In progress',
+      notes: 'Use A.',
+    });
+    await harness.poll();
+    stillAsks('kid');
+    assertShowsQuestion();
+    await harness.poll(1_500);
+    assert.match(answerOf('kid'), /notes: Use A\./);
+  });
+
+  it('keeps a row paused although the configured pause statuses do not name it', async () => {
+    harnessOptions = {
+      queueOptions: {
+        statusEvents: {
+          pause: ['draft'],
+        },
+      },
+    };
+    await childrenAsk('kid');
+    harness.editRow('T-1', {
+      status: 'Paused',
+    });
+    assert.deepEqual((await harness.poll()).events.map(item => item.kind), ['pause']);
+    assert.equal(harness.row('T-1').status, 'Paused');
+    await answer({
+      notes: 'Use A.',
+    });
+    assert.deepEqual(repliesTo('kid'), []);
   });
 });

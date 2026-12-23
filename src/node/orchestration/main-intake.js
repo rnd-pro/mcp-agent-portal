@@ -57,7 +57,7 @@ export function createMainIntake({
 }) {
   let orchestration = service.orchestration;
   let {
-    answerNote, giveAnswer, hasLiveRun, hasQuestion, needsAnswer, noteQuestions,
+    answerNote, giveAnswer, hasLiveRun, hasQuestion, hasShownQuestions, needsAnswer, noteQuestions,
   } = createOwnerAnswers({
     service,
     context,
@@ -601,15 +601,18 @@ export function createMainIntake({
    * ended, and a new question is remembered with the input of the row it is shown on.
    * @param {object} card
    * @param {object} task
-   * @param {boolean} settling the owner still edits the row
+   * @param {object} [state]
+   * @param {boolean} [state.settling] the owner still edits the row
+   * @param {boolean} [state.asked] the row already showed a question before this poll
    */
-  function followQuestions(card, task, settling) {
+  function followQuestions(card, task, { settling = false, asked = false } = {}) {
     if (!settling) {
       giveAnswer(card, task, {
         revision: task.revision ?? card.metadata?.tracker?.revision ?? 1,
       });
     }
-    noteQuestions(card, task);
+    // Without any record an older build showed the question: the text being edited answers it once it has settled.
+    if (!(settling && asked && !hasShownQuestions(card))) noteQuestions(card, task);
   }
 
   return {

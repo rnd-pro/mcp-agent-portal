@@ -85,6 +85,8 @@ function orchestrateColumnId(board) {
  * @param {string} [options.owner] the tracker worker id of the queue
  * @param {TrackerAutoRun} [options.autoRun]
  * @param {string[]} [options.contextFields] row fields appended to the card description as `<name>: <value>`
+ * @param {string[]} [options.inputFields] the input fields of the queue (input-revision.js); a column the queue writes is
+ *   never an answer of the owner
  * @param {string} [options.stageField] the column the queue shows its progress in; never read as task context
  * @param {TrackerCardFields} [options.cardFields] row fields mapped onto card fields
  * @param {string[]} [options.allowedProjectRoots] administrator-approved existing project directories
@@ -99,6 +101,7 @@ export function createBoardDispatcher(options) {
     sourceId,
     autoRun,
     contextFields = [],
+    inputFields = null,
     stageField = '',
     cardFields = {},
     owner = null,
@@ -351,7 +354,8 @@ export function createBoardDispatcher(options) {
 
   // The fields that state the task, for the answers of the owner. An answer is usually in a context field.
   function rowInput(task) {
-    let names = new Set([...contextFields, ...Object.values(cardFields)].filter(name => name && name !== stageField));
+    let names = new Set([...contextFields, ...Object.values(cardFields)]
+      .filter(name => name && name !== stageField && (!inputFields || inputFields.includes(name))));
     return [
       ...[...names].map(name => [name, String(task.fields?.[name] ?? '')]),
       ['description', task.description ?? String(task.fields?.description ?? '')],
@@ -487,7 +491,7 @@ export function createBoardDispatcher(options) {
     delivered(delivery) {
       main.delivered(delivery);
     },
-    async status(sessionId, task, { settling = false } = {}) {
+    async status(sessionId, task, { settling = false, asked = false } = {}) {
       let card;
       try {
         card = service.getCard(sessionId);
@@ -502,7 +506,10 @@ export function createBoardDispatcher(options) {
       }
       if (!card) return 'unknown';
       try {
-        if (task) main.followQuestions(card, task, settling);
+        if (task) main.followQuestions(card, task, {
+          settling,
+          asked,
+        });
       } catch (error) {
         onAlert({
           type: 'tracker',

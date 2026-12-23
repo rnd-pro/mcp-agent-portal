@@ -15,7 +15,7 @@ import { createRowWriter } from './tracker-row-writes.js';
 import { createContinuation, isFinished } from './continuation.js';
 import { createRedeliver } from './redeliver.js';
 import { createTrackerAlert } from './tracker-alert.js';
-import { FINGERPRINT_VERSION, inputSnapshot } from './input-revision.js';
+import { FINGERPRINT_VERSION, inputSnapshot, isDecision } from './input-revision.js';
 import { createTaskEvents } from './tracker-task-events.js';
 import { emptyResult, runReport } from './tracker-reports.js';
 import { createAmendment } from './tracker-amendment.js';
@@ -55,7 +55,7 @@ import {
  * @typedef {object} TrackerDispatcher
  * @property {(task: TrackerTask & {revision?: number, fingerprint?: string, cardId?: string|null, asksToRun?: boolean}) => Promise<{ sessionId: string }>} start
  * @property {(task: TrackerTask, sessionId?: string) => {card: import('./continuation.js').HeldCard|null, problem: string|null}} [locate]
- * @property {(sessionId: string, task?: TrackerTask, state?: {settling: boolean}) => Promise<TrackerRunState | TrackerRunReport>} status
+ * @property {(sessionId: string, task?: TrackerTask, state?: {settling: boolean, asked: boolean}) => Promise<TrackerRunState | TrackerRunReport>} status
  * @property {(sessionId: string, task: TrackerTask, event: import('./input-revision.js').TaskEvent) => Promise<{ note?: string }>} [applyEvent]
  * @property {(delivery: {taskId: string, sessionId: string|null, revision: number|null, state: string, output: string|null}) => Promise<void>|void} [delivered]
  */
@@ -264,9 +264,18 @@ export function createTrackerQueue(options) {
   let { asksToRun, reopens, noteStatusLeft, continuationOf } = createContinuation({
     dispatcher, fields, journal, eligibleStatuses,
   });
+  let ownStatuses = new Set([claimedPatch, donePatch, failedPatch, waitingPatch]
+    .map(patch => String(patch[fields.status] ?? '').toLowerCase()));
+
+  // A status the queue writes itself is no request of the owner.
+  function ownerAsksToRun(status) {
+    return asksToRun(status) && !ownStatuses.has(status.toLowerCase());
+  }
+
   let { inputFields, statusEvents, applyOwnerStatus, applyAcceptance, applyTaskEvents, revisionVerified } = createTaskEvents({
-    dispatcher, fields, writtenFields, options, coalesceMs, owner, journal,
-    assignedHere, asksToRun, acknowledge, release, now,
+    dispatcher, fields, options, coalesceMs, owner, journal,
+    assignedHere, acknowledge, release, now,
+    asksToRun: ownerAsksToRun,
   });
 
   let archivedTasks = createArchivedTasks({
@@ -300,7 +309,7 @@ export function createTrackerQueue(options) {
         fingerprint: entry.fingerprint ?? null,
         ...('ownerStage' in entry ? { ownerStage: entry.ownerStage } : {}),
         cardId: entry.sessionId ?? null,
-        asksToRun: asksToRun(entry.claimedStatus ?? task.status),
+        asksToRun: ownerAsksToRun(entry.claimedStatus ?? task.status),
       }));
     } catch (error) {
       if (error.code === 'generation_fenced') throw error;
@@ -410,6 +419,7 @@ export function createTrackerQueue(options) {
       }
       let report = runReport(await dispatcher.status(entry.sessionId ?? '', task, {
         settling: Boolean(entry.pending),
+        asked: isDecision(entry),
       }));
       if (['done', 'failed'].includes(report.state) && !revisionVerified(entry, task, report)) {
         let reason = entry.pending ? 'edit pending' : `current revision ${entry.revision ?? 1}`;

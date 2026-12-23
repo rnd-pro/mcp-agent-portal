@@ -133,6 +133,11 @@ export function createOwnerAnswers({
       .map(item => [item.question, item]));
   }
 
+  // Whether this build has recorded any question of the task as shown.
+  function hasShownQuestions(card) {
+    return shownQuestions(card).size > 0;
+  }
+
   /**
    * Remember the input of the row for each question the owner sees from now on.
    * @param {object} card the card of the row
@@ -179,7 +184,7 @@ export function createOwnerAnswers({
   // Who gets the answer, from the row as it is now; null when it holds none. The owner has answered a question when the
   // input has a line it did not have when the question was shown, or by the status. A new line that names a card is for
   // that card; without one, the only card below that asks gets the answer when the card of the row asks nothing.
-  function decide(card, open, { status, forCard, request, replyId }, input) {
+  function decide(card, open, { status, changed, forCard, request, replyId }, input) {
     let shown = shownQuestions(card);
     let nameOf = namedBy(card);
     let questions = open.map(item => ({
@@ -192,7 +197,9 @@ export function createOwnerAnswers({
       ready: Boolean(status) && entry.before.replyId !== replyId,
     }));
     let answered = questions.filter(({ added, ready }) => ready || added.length);
-    if (!answered.length && !(forCard && (request || !open.length))) return null;
+    // The row showed a question an older build did not record: its text is at least for the card of the row.
+    let unrecorded = !shown.size && Boolean(status || changed?.length);
+    if (!answered.length && !(forCard && (request || !open.length || unrecorded))) return null;
     let below = questions.filter(({ item }) => item !== card);
     let given = answered.filter(({ item, added, ready }) => {
       if (item === card) return false;
@@ -328,6 +335,7 @@ export function createOwnerAnswers({
     giveAnswer,
     hasLiveRun,
     hasQuestion,
+    hasShownQuestions,
     needsAnswer,
     noteQuestions,
   };
