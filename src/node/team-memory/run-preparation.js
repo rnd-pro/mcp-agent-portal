@@ -124,25 +124,44 @@ function readGlobalRole(root, relativePath) {
   };
 }
 
+const WORKSPACE_CONTEXT = /^workspace\/([^/]+)\/context\.md$/;
+
+// Names compare by letters and digits only: "Agent Portal" and "agent-portal" name one workspace; nothing else is folded.
+function comparableName(name) {
+  return name.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '-').replace(/^-|-$/g, '');
+}
+
+function matchingKeys(keys, name) {
+  if (keys.includes(name)) return [name];
+  let form = comparableName(name);
+  return form ? keys.filter(key => comparableName(key) === form) : [];
+}
+
 /**
- * Project context and focus documents of the project, by the Team Memory workspace name.
- * @param {{ has: (path: string) => boolean }} catalog
+ * The Team Memory workspace of a project. The registered name decides; the folder name of the project path counts only
+ * when the name matches no workspace; the folder of cwd counts only without a project record. An ambiguous match ends the
+ * search with no workspace, so a folder never picks another project's context.
+ * @param {Iterable<string>} paths Team Memory document paths
  * @param {PreparationInput['project']} project
  * @param {string|null} cwd
- * @returns {string[]}
+ * @returns {{ key: string|null, documents: string[], missing: 'unknown'|'ambiguous'|null }}
  */
-export function projectDocuments(catalog, project, cwd) {
-  let candidates = [
-    project?.name,
-    project?.path ? path.basename(project.path) : null,
-    cwd ? path.basename(cwd) : null,
-  ].filter(Boolean);
-  let key = candidates.find(name => catalog.has(`workspace/${name}/context.md`));
-  if (!key) return [];
-  return [
-    `workspace/${key}/context.md`,
-    `workspace/${key}/focus.md`,
-  ].filter(item => catalog.has(item));
+export function projectWorkspace(paths, project, cwd) {
+  let available = new Set(paths);
+  let keys = [...available].map(item => item.match(WORKSPACE_CONTEXT)?.[1]).filter(Boolean);
+  let names = project ? [project.name, project.path && path.basename(project.path)] : [cwd && path.basename(cwd)];
+  for (let name of names.filter(Boolean)) {
+    let found = matchingKeys(keys, name);
+    if (found.length > 1) return { key: null, documents: [], missing: 'ambiguous' };
+    if (found.length === 1) {
+      return {
+        key: found[0],
+        documents: [`workspace/${found[0]}/context.md`, `workspace/${found[0]}/focus.md`].filter(item => available.has(item)),
+        missing: null,
+      };
+    }
+  }
+  return { key: null, documents: [], missing: 'unknown' };
 }
 
 /** @typedef {{ reason: string, message: string, transient?: boolean }} PreparationRefusal */
@@ -229,7 +248,7 @@ export async function prepareRunContext(input) {
       let alwaysOn = active.filter(entry => entry.scope === 'global' && entry.path.startsWith('contexts/')).map(entry => entry.path);
       contextPaths = [
         ...active.filter(entry => entry.scope !== 'global' && entry.path.startsWith('contexts/')).map(entry => entry.path),
-        ...projectDocuments(catalog, project, args.cwd ?? null),
+        ...projectWorkspace(catalog.keys(), project, args.cwd ?? null).documents,
       ];
       assignment = assign(active.filter(item => item.path.startsWith('skills/')).map(item => skillName(item.path)));
 
