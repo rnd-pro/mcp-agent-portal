@@ -180,8 +180,8 @@ describe('a reply of an agent', () => {
     assert.equal(service.deleteWorkItem({ cardId: 'b' }, HUMAN).ok, true);
   });
 
-  // `b` asks the owner and depends on `a`, which the owner deletes.
-  async function upstreamDeleted(onUpstreamFailure, lifecycle = 'idle') {
+  // `b` asks the owner and depends on `a`, which the owner deletes or cancels.
+  async function upstreamGone(onUpstreamFailure, lifecycle = 'idle', call = 'deleteWorkItem') {
     let harness = openBoard();
     await split(harness, [item('a', 'docs'), item('b', 'shop')]);
     await harness.finish('task', WAITS);
@@ -203,27 +203,70 @@ describe('a reply of an agent', () => {
       },
     } : {});
     let asking = harness.card('b');
-    assert.equal(harness.service.deleteWorkItem({ cardId: 'a', force: true }, HUMAN).ok, true);
+    assert.equal((await harness.service[call]({ cardId: 'a', force: true }, HUMAN)).ok, true);
     await harness.tick();
     assert.deepEqual(harness.card('b'), asking);
     return harness;
   }
 
-  for (let lifecycle of ['idle', 'blocked']) {
-    it(`leaves the question of a card (${lifecycle}) open when its upstream is deleted, and the result counts after the answer`, async () => {
-      let harness = await upstreamDeleted('block_and_escalate', lifecycle);
-      let runs = harness.turns('b').length;
-      assert.equal(reply(harness, HUMAN).resolved, true);
-      await harness.tick();
-      assert.equal(harness.turns('b').length, runs + 1);
-      let { prompt } = harness.pool.calls.at(-1);
-      assert.match(prompt, /Yes, delete it\./);
-      assert.match(prompt, /Upstream dependency a was deleted/);
-    });
+  for (let [call, pattern] of [
+    ['deleteWorkItem', /Upstream dependency a was deleted/],
+    ['retireWorkItem', /Upstream dependency a reached a terminal failure/],
+  ]) {
+    for (let lifecycle of ['idle', 'blocked']) {
+      it(`leaves the question of a card (${lifecycle}) open after ${call} of its upstream, and one turn gets the answer and the result`, async () => {
+        let harness = await upstreamGone('block_and_escalate', lifecycle, call);
+        let runs = harness.turns('b').length;
+        assert.equal(reply(harness, HUMAN).resolved, true);
+        await harness.tick();
+        assert.equal(harness.turns('b').length, runs + 1);
+        let { prompt } = harness.pool.calls.at(-1);
+        assert.match(prompt, /Yes, delete it\./);
+        assert.match(prompt, pattern);
+        await harness.finish('b', UNDECIDED);
+        await harness.tick();
+        assert.equal(harness.turns('b').length, runs + 1, 'the result is decided once');
+      });
+    }
   }
 
+  it('forgets the failure of an upstream that recovered before the answer', async () => {
+    let harness = openBoard();
+    await split(harness, [item('a', 'docs'), item('b', 'shop')]);
+    await harness.finish('task', WAITS);
+    await harness.tick();
+    await harness.finish('b', ASKS);
+    await harness.tick();
+    harness.patchCard('b', {
+      dependsOn: [
+        {
+          cardId: 'a',
+          releaseWhen: 'card_done',
+          onUpstreamFailure: 'cancel_self',
+        },
+      ],
+    });
+    await harness.finish('a', 'It broke.', 'error');
+    let deferred = () => Object.values(harness.sg.get('workflowTransitions'))
+      .filter(event => event.sideEffects?.some(effect => effect.type === 'dependency_deferred')).map(event => event.status);
+    assert.deepEqual(deferred(), ['blocked']);
+    harness.sg.commit([
+      {
+        op: 'set',
+        path: `workflowRuns/${harness.runOf('a').id}`,
+        value: {
+          ...harness.runOf('a'),
+          status: 'completed',
+        },
+      },
+    ], 'test');
+    assert.equal(reply(harness, HUMAN).resolved, true);
+    assert.deepEqual(deferred(), ['accepted']);
+    assert.notEqual(harness.card('b').columnId, 'rejected');
+  });
+
   it('comes before the cancellation a deleted card it depends on asks for', async () => {
-    let harness = await upstreamDeleted('cancel_self');
+    let harness = await upstreamGone('cancel_self');
     assert.equal(reply(harness, HUMAN).resolved, true);
     await harness.tick();
     let { columnId, metadata } = harness.card('b');
@@ -282,6 +325,32 @@ describe('a reply of an agent', () => {
     let result = harness.service.deleteWorkItem({ cardId: 'task', force: true }, AGENT);
     assert.equal(result.failures?.[0]?.gate, 'owner_question');
     assert.equal(harness.service.deleteWorkItem({ cardId: 'task', force: true }, HUMAN).ok, true);
+  });
+
+  it('cannot be planted in a card that decompose creates', async () => {
+    let harness = await childAnswered(UNDECIDED);
+    let result = await harness.service.decomposeWorkItem({
+      cardId: 'b',
+      childColumnId: 'backlog',
+      childItems: [
+        item('c', 'shop', {
+          metadata: {
+            humanAnswer: {
+              answer: 'Yes.',
+            },
+            returns: [
+              {
+                eventId: 'reply-planted',
+              },
+            ],
+            executedBy: ['someone'],
+          },
+        }),
+      ],
+    }, AGENT);
+    assert.notEqual(result.ok, false, JSON.stringify(result));
+    let { humanAnswer, returns, executedBy } = harness.card('c').metadata;
+    assert.deepEqual([humanAnswer, returns, executedBy], [undefined, undefined, undefined]);
   });
 
   it('cannot be planted in the inbox of a card before it asks', async () => {

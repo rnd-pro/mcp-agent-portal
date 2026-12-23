@@ -22,7 +22,8 @@ import { readStateJson } from '../../../packages/agent-pool-mcp/src/isolation/st
  * @property {number} [fingerprintVersion] how the fingerprint was computed (input-revision.js FINGERPRINT_VERSION)
  * @property {string[]} [inputFields] the input fields the fingerprint covers
  * @property {{ entry: JournalEntry | null }} [previous] for a claim intent: the entry it replaces
- * @property {{ fingerprint: string, firstSeenAt: number }} [pending] an input edit that is still settling
+ * @property {{ fingerprint: string, firstSeenAt: number, answer?: string|null }} [pending] an input edit that is still settling, and
+ *   the status the owner set with it to answer a question
  * @property {string} [lastStatus] the row status at the last poll
  * @property {string} [writtenStatus] the status this queue last wrote (never an event)
  * @property {boolean} [paused] paused by a status event
@@ -34,6 +35,7 @@ import { readStateJson } from '../../../packages/agent-pool-mcp/src/isolation/st
  * @property {boolean} [statusLeft] the row of a finished task has left the status it had at the finish
  * @property {string} [answeredKey] the orchestrator's answer last written to the row
  * @property {string} [reason]
+ * @property {boolean} [reshow] the owner acted on the row but did not answer its question: it is written again
  * @property {string} [reported] the run state last written to the row: 'running' or 'waiting:<kind>:<reason>'
  * @property {{ progress?: number, stage?: string }} [shown] the progress and stage last written to the row
  * @property {string|null} [ownerStage] the stage text the owner had written before the claim; null: none

@@ -3327,7 +3327,6 @@ export function createWorkflowBoardService(opts = {}) {
     delete base.metadata.dependencyBlock;
     let returned = returnToOrchestratorOps(board, base, {
       cause: 'dependency_blocked',
-      releaseFromLane: card.columnId === decisionColumnId(board),
       detail: `${detail} ${suggestedResolution}`,
       extraMetadata: {
         dependencyDecision: {
@@ -3535,6 +3534,29 @@ export function createWorkflowBoardService(opts = {}) {
       let event = stateGraph.get(`workflowTransitions/${deferredResultId(card, edge)}`);
       return event?.status === 'blocked' ? [{ edge, kind: event.sideEffects[0].kind }] : [];
     });
+  }
+
+  // The upstream results an answered card has to decide on: the kept ones, and an upstream that was retired or failed
+  // without an event of its own.
+  function openUpstreamResults(card, board) {
+    let kept = deferredResults(card);
+    let released = releasedEdgesFor(card);
+    let { classifier } = boardGraph(board);
+    let failed = cardDependsOn(card).filter(edge => {
+      if (released.has(edge.cardId) || kept.some(item => item.edge.cardId === edge.cardId)) return false;
+      let upstream = stateGraph.get(`workflowCards/${edge.cardId}`);
+      if (!upstreamInTerminalFailure(upstream, board)) return false;
+      return classifier.isTerminal(upstream.columnId)
+        ? upstream.columnId === rejectTerminalColumnId(board) || ['rejected', 'cancelled'].includes(upstream.metadata?.resolution?.status)
+        : !dependencyEdgeSatisfied(edge, upstream, getRunsForCard(upstream.id), getChecks(upstream.id), classifier);
+    });
+    return [
+      ...kept,
+      ...failed.map(edge => ({
+        edge,
+        kind: 'terminal_failure',
+      })),
+    ];
   }
 
   // The owner has answered: what became of the upstream cards meanwhile counts now, unless a card recovered. The
@@ -8244,7 +8266,7 @@ export function createWorkflowBoardService(opts = {}) {
       stateGraph.commit(built.ops, sourceForPrincipal(principal));
     }
     let answered = stateGraph.get(`workflowCards/${card.id}`);
-    let deferred = deferredResults(answered);
+    let deferred = byAgent ? [] : openUpstreamResults(answered, board);
     // An answered card still rests in the decision lane; the turn that takes the answer also decides on its upstream.
     if (deferred.length && (resolve || !hasOwnerQuestion(answered))) applyDeferredResults(board, answered, deferred, daemonPrincipal());
     if (reconcileTick.active) reconcileTick.requestTick();
@@ -9875,12 +9897,8 @@ export function createWorkflowBoardService(opts = {}) {
         if (!cwd) throw new Error('Workspace Coordinator requires a registered project directory.');
       }
       let metadata = { ...asObject(item.metadata), rootCardId, waveSeq: currentWaveSeq };
-      delete metadata.mainRequest;
-      delete metadata.outputs;
+      for (let field of [...SERVICE_OWNED_CARD_METADATA, 'executedBy', 'mainRequest']) delete metadata[field];
       if (principal.kind === 'agent') delete metadata.returns;
-      if (mainParent) {
-        for (let field of SERVICE_OWNED_CARD_METADATA) delete metadata[field];
-      }
       return normalizeWorkflowCardInput({
         ...item,
         id,
@@ -12576,7 +12594,7 @@ export function createWorkflowBoardService(opts = {}) {
     let affectsWork = args.affectsWork !== false;
     let ts = now();
     // A closed card always reopens: its result belongs to the older revision, even when a run still ends.
-    let replan = Boolean(affectsWork && orchestrateId
+    let replan = Boolean(affectsWork && !args.keepQuestion && orchestrateId
       && (action === 'close' || (!running && REVISION_REPLAN_ACTIONS.has(action))));
     // A running stage keeps running: the orchestrator decides what the change does to it.
     let wake = affectsWork && running;

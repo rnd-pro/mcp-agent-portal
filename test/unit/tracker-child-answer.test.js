@@ -100,10 +100,11 @@ describe('an owner answer for a card below the card of the row', () => {
     assert.deepEqual(answered.events.map(item => item.kind), ['owner_response']);
 
     let { humanAnswer, escalation } = card('kid').metadata;
-    assert.equal(humanAnswer.answer, 'Tracker owner response on row 1 (revision 2): the task was updated (notes).\nnotes: Use the 2026 template.');
+    assert.equal(humanAnswer.answer, 'Tracker owner response on row 1 (revision 2): the task was updated (notes).\nnotes: Use the 2026 template.\n'
+      + 'description: Build it.\ntitle: Feature\n\nNew since the question was shown:\n- Use the 2026 template.');
     assert.match(humanAnswer.source, /^tracker:.*#row1@rev2$/);
     assert.equal(escalation, undefined, 'the question is answered');
-    assert.match(card(ROOT).metadata.humanAnswer.answer, /notes: Use the 2026 template\.\n\nThe host gave this answer to the cards that asked: kid \("Child kid"\)/);
+    assert.match(card(ROOT).metadata.humanAnswer.answer, /notes: Use the 2026 template\.\n[^]*\n\nThe host gave this answer to the cards that asked: kid \("Child kid"\)/);
 
     await harness.settle();
     assert.equal(repliesTo('kid').length, 1);
@@ -224,7 +225,8 @@ describe('an owner answer for a card below the card of the row', () => {
         assert.match(card(ROOT).body, /also make it blue/);
         assert.deepEqual(repliesTo('kid'), []);
         assert.equal(harness.service.cardWaiting('kid').reason, 'human');
-        if (kind === 'requirement_change') assert.match(note, /Still waiting for the owner: kid \("Child kid"\)\./);
+        if (kind === 'owner_response') assert.match(note, /^Response acknowledged/);
+        else assert.match(note, /Still waiting for the owner: kid \("Child kid"\)\./);
       });
     }
   }
@@ -313,6 +315,7 @@ describe('an owner answer for a card below the card of the row', () => {
       await tick();
       await harness.finish('grandkid', 'ESCALATION_KIND: needs_human\nESCALATION_DETAIL: Which one?\nWORKFLOW_RESULT: needs_human');
       assert.equal(harness.service.cardWaiting('grandkid').reason, 'human');
+      await harness.poll();
       let result = change === 'deleted'
         ? harness.service.deleteWorkItem({ cardId: 'kid', force: true }, AGENT)
         : harness.service.updateWorkItem({ cardId: 'kid', patch: { parentCardId: null, metadata: { rootCardId: null } } }, AGENT);
@@ -373,34 +376,333 @@ describe('an owner answer for a card below the card of the row', () => {
     stillAsks('other');
   });
 
-  it('gives the only card that asks nothing when its text is gone at the resume, until the owner answers again', async () => {
-    await childrenAsk('kid');
-    harness.moveCard(ROOT, 'needs-decision');
+  it('gives a text corrected during the pause only to the card the row names at the resume', async () => {
+    await childrenAsk('kid', 'other');
+    await writeWhilePaused('Child kid: use K.', 'Child other: use K.');
+    assert.equal(repliesTo('other').length, 1);
+    assert.match(card('other').metadata.humanAnswer.answer, /notes: Child other: use K\.\ndescription/);
+    stillAsks('kid');
+  });
+
+  function assertShowsQuestion() {
+    let { notification, status } = harness.row('T-1');
+    assert.match(notification, /Which template/);
+    assert.doesNotMatch(notification, /acknowledged/);
+    assert.equal(status, 'Waiting for user');
+  }
+
+  // The card asks again, and the row shows the new question.
+  async function askAgain(id) {
+    await tick();
+    await harness.finish(id, `ESCALATION_KIND: needs_human\nESCALATION_DETAIL: Which template now, ${id}?\nWORKFLOW_RESULT: needs_human`);
+    for (let turn = 0; turn < 3; turn++) {
+      if (harness.runOf(ROOT).status === 'running') await harness.finish(ROOT, `WAIT_FOR: ${id} | the owner\nWORKFLOW_RESULT: completed`);
+      await tick();
+    }
     await harness.poll();
+    assert.deepEqual((card(id).metadata.returns ?? []).filter(item => item.payload?.commentId && !item.consumedAt), []);
+    assert.equal(harness.row('T-1').status, 'Waiting for user');
+  }
+
+  let answerOf = id => card(id).metadata.humanAnswer?.answer ?? '';
+  let revisionOf = id => Number(answerOf(id).match(/revision (\d+)/)?.[1]);
+
+  for (let status of [undefined, 'New']) {
+    let extra = status ? {
+      status,
+    } : {};
+    it(`takes a repeated text for the answer to a second question${status ? ', also with a start status' : ''}`, async () => {
+      await childrenAsk('kid');
+      await answer({
+        notes: 'Yes.',
+      });
+      assert.equal(revisionOf('kid'), 2);
+      await askAgain('kid');
+      await answer({
+        notes: 'Yes.\nYes.',
+        ...extra,
+      });
+      assert.equal(revisionOf('kid'), 3);
+      assert.match(answerOf('kid'), /notes: Yes\.\nYes\./);
+    });
+
+    it(`takes a text for an answer that the description already holds${status ? ', also with a start status' : ''}`, async () => {
+      await childrenAsk('kid');
+      await answer({
+        notes: 'Build it.',
+        ...extra,
+      });
+      assert.match(answerOf('kid'), /notes: Build it\./);
+    });
+  }
+
+  for (let [name, before, after] of [
+    ['whose spaces the owner corrects', 'Use A.  Then B.', 'Use A. Then B.'],
+    ['the owner splits into lines', 'Use A. Then B.', 'Use A.\nThen B.'],
+    ['a line of which the owner rewrites', 'Use A.\nThen B.', 'Use A.\nThen C.'],
+  ]) {
+    for (let status of ['Ready', 'New']) {
+      it(`gives a text written during the pause ${name}, then ${status}`, async () => {
+        await childrenAsk('kid');
+        harness.editRow('T-1', {
+          status: 'Paused',
+        });
+        await harness.poll();
+        await answer({
+          notes: before,
+        });
+        await answer({
+          notes: after,
+        });
+        harness.editRow('T-1', {
+          status,
+        });
+        await harness.poll();
+        assert.equal(repliesTo('kid').length, 1);
+        assert.ok(answerOf('kid').includes(`notes: ${after}`));
+      });
+    }
+
+    it(`gives a named text written during the pause ${name} to its card of two`, async () => {
+      await childrenAsk('kid', 'other');
+      await writeWhilePaused(`Child kid: ${before}`, `Child kid: ${after}`);
+      assert.equal(repliesTo('kid').length, 1);
+      assert.ok(answerOf('kid').includes(`notes: Child kid: ${after}`));
+      stillAsks('other');
+    });
+  }
+
+  it('gives a text the owner moved to another input field during the pause', async () => {
+    await childrenAsk('kid');
     harness.editRow('T-1', {
       status: 'Paused',
     });
     await harness.poll();
     await answer({
-      notes: 'Delete the old data.',
+      notes: 'Use A.',
     });
     await answer({
       notes: '',
+      description: 'Build it.\nUse A.',
     });
     harness.editRow('T-1', {
       status: 'Ready',
     });
-    await harness.settle();
-    stillAsks('kid');
-    assert.equal(card(ROOT).metadata.humanAnswer, undefined, 'the card of the row got no withdrawn text either');
+    await harness.poll();
+    assert.equal(repliesTo('kid').length, 1);
+    assert.match(answerOf('kid'), /description: Build it\.\nUse A\./);
+    assert.doesNotMatch(answerOf('kid'), /notes:/);
   });
 
-  it('gives a text corrected during the pause only to the card the row names at the resume', async () => {
+  it('gives a repeated event whose text changed only its spaces to the same card, once', async () => {
     await childrenAsk('kid', 'other');
-    await writeWhilePaused('Child kid: use K.', 'Child other: use K.');
+    let event = inputEvent('owner_response', 5, 'Child kid: use  A.');
+    let { replyToCard } = harness.service;
+    harness.service.replyToCard = (args, context) => {
+      if (args.cardId === 'kid') throw new Error('stopped');
+      return replyToCard(args, context);
+    };
+    await assert.rejects(harness.dispatcher.applyEvent(...event), /stopped/);
+    harness.service.replyToCard = replyToCard;
+    event[1].fields.notes = 'Child kid: use A.';
+    await harness.dispatcher.applyEvent(...event);
+    assert.equal(repliesTo('kid').length, 1);
+    assert.equal(repliesTo(ROOT).length, 1);
+    assert.match(answerOf('kid'), /notes: Child kid: use A\./);
+    stillAsks('other');
+  });
+
+  it('releases no second card by a start status at the second try, when the first card has the answer', async () => {
+    await childrenAsk('kid', 'other');
+    let event = inputEvent('owner_response', 5, 'Child kid: use A.');
+    event[2].status = 'New';
+    let { applyInputRevision } = harness.service;
+    harness.service.applyInputRevision = () => {
+      throw new Error('stopped');
+    };
+    await assert.rejects(harness.dispatcher.applyEvent(...event), /stopped/);
+    harness.service.applyInputRevision = applyInputRevision;
+    event[1].fields.notes = '';
+    await harness.dispatcher.applyEvent(...event);
+    assert.equal(repliesTo('kid').length, 1);
+    stillAsks('other');
+  });
+
+  it('gives a card that a person answered on the board between two tries no second answer', async () => {
+    await childrenAsk('kid', 'other');
+    let event = inputEvent('owner_response', 5, 'Child kid: use A.');
+    let { replyToCard } = harness.service;
+    harness.service.replyToCard = () => {
+      throw new Error('stopped');
+    };
+    await assert.rejects(harness.dispatcher.applyEvent(...event), /stopped/);
+    harness.service.replyToCard = replyToCard;
+    assert.equal(replyToCard({
+      cardId: 'kid',
+      body: 'Use B.',
+    }, HUMAN).ok, true);
+    await harness.dispatcher.applyEvent(...event);
+    assert.equal(answerOf('kid'), 'Use B.');
+    assert.equal(repliesTo('kid').length, 1);
+  });
+
+  it('says again that an edit held no answer when its event is repeated', async () => {
+    await childrenAsk('kid');
+    let event = inputEvent('owner_response', 5, '');
+    for (let time of [1, 2]) assert.equal((await harness.dispatcher.applyEvent(...event)).unanswered, true, `time ${time}`);
+  });
+
+  it('gives a card its older line when the owner sets only a start status', async () => {
+    await childrenAsk('kid', 'other');
+    await answer({
+      notes: 'Child kid: use A.',
+    });
+    await askAgain('kid');
+    harness.editRow('T-1', {
+      status: 'New',
+    });
+    await harness.poll();
+    assert.match(answerOf('kid'), /the status was set to "New"\.\nnotes: Child kid: use A\./);
+    stillAsks('other');
+  });
+
+  it('tells the card of a row claimed again also when the open question was not shown yet', async () => {
+    await childrenAsk('kid');
+    await answer({
+      notes: 'Go on.',
+    });
+    await tick();
+    await harness.finish('kid', 'ESCALATION_KIND: needs_human\nESCALATION_DETAIL: Which year?\nWORKFLOW_RESULT: needs_human');
+    for (let turn = 0; turn < 3; turn++) {
+      if (harness.runOf(ROOT).status === 'running') await harness.finish(ROOT, 'WAIT_FOR: kid | the owner\nWORKFLOW_RESULT: completed');
+      await tick();
+    }
+    let replies = card('kid').metadata.comments.length;
+    await claimAgainInterrupted('Go on.\nAnd faster.');
+    assert.match(answerOf(ROOT), /And faster\./);
+    assert.equal(card('kid').metadata.comments.length, replies);
+  });
+
+  it('decides again when the text names another card at the second try', async () => {
+    await childrenAsk('kid', 'other');
+    let event = inputEvent('owner_response', 5, 'Child kid: use A.');
+    let { replyToCard } = harness.service;
+    harness.service.replyToCard = () => {
+      throw new Error('stopped');
+    };
+    await assert.rejects(harness.dispatcher.applyEvent(...event), /stopped/);
+    harness.service.replyToCard = replyToCard;
+    event[1].fields.notes = 'Child other: use A.';
+    await harness.dispatcher.applyEvent(...event);
     assert.equal(repliesTo('other').length, 1);
-    assert.match(card('other').metadata.humanAnswer.answer, /notes: Child other: use K\.$/);
     stillAsks('kid');
+  });
+
+  for (let [name, patch] of [
+    ['removes a line', { notes: 'One.' }],
+    ['reorders lines', { notes: 'Two.\nOne.' }],
+    ['clears the field', { notes: '' }],
+    ['joins the lines', { notes: 'One. Two.' }],
+  ]) {
+    it(`takes an edit that only ${name} for no answer, keeps the question on the row, and takes the next one`, async () => {
+      await childrenAsk('kid');
+      await answer({
+        notes: 'One.\nTwo.',
+      });
+      await askAgain('kid');
+      let replies = repliesTo(ROOT).length;
+      await answer(patch);
+      assert.equal(revisionOf('kid'), 2);
+      assert.equal(repliesTo(ROOT).length, replies);
+      assert.equal(harness.service.cardWaiting('kid').reason, 'human');
+      assertShowsQuestion();
+      harness.editRow('T-1', {
+        status: 'New',
+      });
+      await harness.poll();
+      assert.match(answerOf('kid'), /the status was set to "New"/);
+    });
+  }
+
+  it('leaves the question of the row\'s own card open when an edit only removes a line of the description', async () => {
+    await childrenAsk('kid');
+    harness.moveCard(ROOT, 'needs-decision');
+    await harness.poll();
+    await answer({
+      description: '',
+    });
+    assert.equal(card(ROOT).columnId, 'needs-decision');
+    assert.equal(card(ROOT).metadata.humanAnswer, undefined);
+    assert.equal(harness.row('T-1').status, 'Waiting for user');
+    assert.doesNotMatch(harness.row('T-1').notification, /acknowledged/);
+    await answer({
+      notes: 'Go on.',
+    });
+    assert.match(answerOf(ROOT), /notes: Go on\./);
+  });
+
+  it('answers by the start status alone after the owner took the text back, without that text', async () => {
+    await childrenAsk('kid');
+    harness.editRow('T-1', {
+      status: 'Paused',
+    });
+    await harness.poll();
+    for (let notes of ['Delete the old data.', '']) {
+      await answer({
+        notes,
+      });
+    }
+    harness.editRow('T-1', {
+      status: 'New',
+    });
+    await harness.poll();
+    assert.match(answerOf('kid'), /the status was set to "New"/);
+    for (let id of ['kid', ROOT]) assert.doesNotMatch(answerOf(id), /Delete the old data/);
+  });
+
+  it('shows the question again after a pause that brought no answer', async () => {
+    await childrenAsk('kid');
+    harness.editRow('T-1', {
+      status: 'Paused',
+    });
+    await harness.poll();
+    harness.editRow('T-1', {
+      status: 'Ready',
+    });
+    await harness.poll();
+    stillAsks('kid');
+    assertShowsQuestion();
+  });
+
+  it('counts the start status when the owner takes back the edit that came with it', async () => {
+    await childrenAsk('kid');
+    harness.editRow('T-1', {
+      notes: 'Wait',
+      status: 'New',
+    });
+    await harness.poll();
+    stillAsks('kid');
+    harness.editRow('T-1', {
+      notes: '',
+    });
+    await harness.poll();
+    assert.match(answerOf('kid'), /the status was set to "New"/);
+  });
+
+  it('gives a text for a second card that asks after an ambiguous text to the card it names', async () => {
+    await childrenAsk('kid', 'other');
+    await answer({
+      notes: 'Use A.',
+    });
+    stillAsks('kid');
+    await tick();
+    if (harness.runOf(ROOT).status === 'running') await harness.finish(ROOT, 'WAIT_FOR: kid | the owner\nWORKFLOW_RESULT: completed');
+    await harness.poll();
+    await answer({
+      notes: 'Use A.\nChild kid: Use A.',
+    });
+    assert.equal(repliesTo('kid').length, 1);
+    stillAsks('other');
   });
 
   it('gives a text taken back in the same edit as the resume to nobody', async () => {
@@ -424,7 +726,7 @@ describe('an owner answer for a card below the card of the row', () => {
     await writeWhilePaused('Child kid: use K.', 'Child kid: use K.\nChild other: use O.');
     for (let id of ['kid', 'other']) {
       assert.equal(repliesTo(id).length, 1);
-      assert.match(card(id).metadata.humanAnswer.answer, /notes: Child kid: use K\.\nChild other: use O\.$/);
+      assert.match(card(id).metadata.humanAnswer.answer, /notes: Child kid: use K\.\nChild other: use O\.\ndescription/);
     }
   });
 
@@ -543,6 +845,7 @@ describe('an owner answer for a card below the card of the row', () => {
     // The status alone answered; the card asks again and the row still shows work in progress.
     await tick();
     await harness.finish('kid', 'ESCALATION_KIND: needs_human\nESCALATION_DETAIL: Which year?\nWORKFLOW_RESULT: needs_human');
+    await harness.poll();
     let turns = repliesTo(ROOT).length;
     let task = {
       taskId: 'T-1',
@@ -599,7 +902,7 @@ describe('an owner answer for a card below the card of the row', () => {
     assert.deepEqual(repliesTo('kid'), []);
   });
 
-  it('gives the answer to the card of the row alone when the question is newer than the answer', async () => {
+  it('takes no text for an answer to a question that was asked after it, and shows the question', async () => {
     await childrenAsk('kid');
     harness.editRow('T-1', {
       notes: 'Go on.',
@@ -617,7 +920,7 @@ describe('an owner answer for a card below the card of the row', () => {
     });
     await harness.poll(1_500);
     assert.deepEqual(repliesTo('kid'), []);
-    assert.match(card(ROOT).metadata.humanAnswer.answer, /still wait for the owner: kid/);
+    assertShowsQuestion();
   });
 
   it('gives the answer to the card of the row alone when that card asks too', async () => {

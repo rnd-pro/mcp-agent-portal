@@ -349,7 +349,18 @@ export function createBoardDispatcher(options) {
     };
   }
 
+  // The fields that state the task, for the answers of the owner. An answer is usually in a context field.
+  function rowInput(task) {
+    let names = new Set([...contextFields, ...Object.values(cardFields)].filter(name => name && name !== stageField));
+    return [
+      ...[...names].map(name => [name, String(task.fields?.[name] ?? '')]),
+      ['description', task.description ?? String(task.fields?.description ?? '')],
+      ['title', task.title ?? ''],
+    ];
+  }
+
   let main = createMainIntake({
+    rowInput,
     service,
     sourceId,
     owner,
@@ -476,7 +487,7 @@ export function createBoardDispatcher(options) {
     delivered(delivery) {
       main.delivered(delivery);
     },
-    async status(sessionId, task) {
+    async status(sessionId, task, { settling = false } = {}) {
       let card;
       try {
         card = service.getCard(sessionId);
@@ -491,12 +502,12 @@ export function createBoardDispatcher(options) {
       }
       if (!card) return 'unknown';
       try {
-        if (task) main.deliverHeldAnswers(card, task);
+        if (task) main.followQuestions(card, task, settling);
       } catch (error) {
         onAlert({
           type: 'tracker',
-          reason: 'held_answer',
-          message: `Could not give the owner's text to a card below ${sessionId}: ${error?.message ?? String(error)}. Retrying on the next poll.`,
+          reason: 'owner_question',
+          message: `Could not follow the questions of workflow card ${sessionId}: ${error?.message ?? String(error)}. Retrying on the next poll.`,
         });
       }
       return cardReport(service, service.getCard(sessionId));

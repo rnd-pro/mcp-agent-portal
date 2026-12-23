@@ -4,6 +4,7 @@ import {
   DEFAULT_STATUS_EVENTS,
   detectTaskEvents,
   inputSnapshot,
+  isDecision,
   markHandled,
   rebaselineInput,
   taskInputFields,
@@ -88,7 +89,9 @@ export function createTaskEvents(context) {
             : 'released';
         return release(next, task, nextState, applied?.note ?? `${event.kind} acknowledged by ${owner}`);
       }
-      if (applied?.note) next = await acknowledge(next, task, applied.note);
+      // Without an answer the row shows the question again instead of a receipt.
+      if (applied?.unanswered && isDecision(next)) next = { ...next, reshow: true };
+      else if (applied?.note) next = await acknowledge(next, task, applied.note);
     }
     if (next !== entry) journal.put(next);
     return next;

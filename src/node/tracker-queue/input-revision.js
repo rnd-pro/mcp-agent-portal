@@ -124,9 +124,18 @@ export function taskInputFields({ fields, contextFields = [], cardFields = {}, w
  * @property {string[]} [changed] input fields changed by the event
  * @property {string} [status] the row status that caused it
  * @property {string} [assignee]
- * @property {number} [seenAt] when the poll first saw the edit or the status
+ * @property {boolean} [settling] a resume while an edit of the row is still settling
  * @property {boolean} [answersDecision] a resume that also answers the decision the row shows
  */
+
+/**
+ * Whether the row shows a question to its owner.
+ * @param {import('./queue-journal.js').JournalEntry} entry
+ * @returns {boolean}
+ */
+export function isDecision(entry) {
+  return String(entry.reported ?? '').startsWith('waiting:decision:');
+}
 
 /**
  * The logical events of one poll for a claimed task, and the journal entry after them.
@@ -149,7 +158,7 @@ export function detectTaskEvents(options) {
   };
   let events = [];
   let revision = entry.revision ?? 1;
-  let waitingForDecision = String(entry.reported ?? '').startsWith('waiting:decision:');
+  let waitingForDecision = isDecision(entry);
   if (!assignedHere) {
     let assignee = normalize(task.fields?.assignee ?? '');
     events.push({
@@ -179,9 +188,15 @@ export function detectTaskEvents(options) {
     else if (doneStatuses.includes(status)) statusEvent = 'completion';
     else if (statusEvents.pause.includes(status)) statusEvent = entry.paused ? null : 'pause';
     else if (entry.paused) statusEvent = 'resume';
+    else if (waitingForDecision) statusEvent = 'owner_response';
     // An owner answering a decision may only change the status, or also edit the input: the edit then
-    // carries the response once it has settled.
-    else if (waitingForDecision && !inputChanged) statusEvent = 'owner_response';
+    // carries the response, with this status, once it has settled.
+    let answers = waitingForDecision && (statusEvent === 'owner_response' || (statusEvent === 'resume' && asksToRun));
+    if (inputChanged && (statusEvent !== null || selfWritten)) next.pending = {
+      ...entry.pending,
+      answer: answers ? task.status : null,
+    };
+    if (inputChanged && statusEvent === 'owner_response') statusEvent = null;
     if (statusEvent === 'pause') next.paused = true;
     if (statusEvent === 'resume' || statusEvent === 'completion') next.paused = false;
     if (statusEvent) {
@@ -192,18 +207,26 @@ export function detectTaskEvents(options) {
         key: `${entry.taskId}:${statusEvent}:${revision}:${status}:${next.statusEvents}`,
         revision,
         status: task.status,
-        seenAt: now,
-        // As above, an edit that is still settling carries the answer itself.
-        ...(statusEvent === 'resume' && asksToRun && waitingForDecision && !inputChanged ? {
-          answersDecision: true,
-        } : {}),
+        ...(statusEvent === 'resume' && inputChanged ? { settling: true } : {}),
+        ...(statusEvent === 'resume' && answers && !inputChanged ? { answersDecision: true } : {}),
       });
     }
   }
   if (!inputChanged) {
     delete next.pending;
+    // The owner took the edit back, and the status that came with it stands.
+    if (entry.pending?.answer && status === lastStatus && !entry.paused) {
+      next.statusEvents = (next.statusEvents ?? 0) + 1;
+      events.push({
+        kind: 'owner_response',
+        key: `${entry.taskId}:owner_response:${revision}:${status}:${next.statusEvents}`,
+        revision,
+        status: entry.pending.answer,
+      });
+    }
   } else if (entry.pending?.fingerprint !== snapshot.fingerprint) {
     next.pending = {
+      ...next.pending,
       fingerprint: snapshot.fingerprint,
       firstSeenAt: now,
     };
@@ -215,6 +238,7 @@ export function detectTaskEvents(options) {
     next.revision = revision + 1;
     next.fingerprint = snapshot.fingerprint;
     next.inputValues = snapshot.values;
+    let answer = next.pending?.answer;
     delete next.pending;
     events.push({
       kind,
@@ -222,11 +246,7 @@ export function detectTaskEvents(options) {
       revision: next.revision,
       fingerprint: snapshot.fingerprint,
       changed,
-      // The status the owner set with the edit; the one the queue wrote says nothing.
-      ...(selfWritten || statusEvents.pause.includes(status) ? {} : {
-        status: task.status,
-      }),
-      seenAt: entry.pending.firstSeenAt,
+      ...(answer ? { status: answer } : {}),
     });
   }
   return {

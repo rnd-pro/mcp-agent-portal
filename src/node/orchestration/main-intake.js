@@ -5,8 +5,8 @@
 // stale result, pause/resume/cancel control the card, a reassignment pauses it until a fresh claim.
 // Every record goes to the journal with a deterministic id, so a retried event is applied once.
 import { pauseTree, REASSIGNED_PAUSE_REASON, resumeTree, TRACKER_PAUSE_REASON } from './card-pause.js';
-import { journalEventId } from './orchestration-journal.js';
-import { answerPrefix, createOwnerAnswers } from './owner-answers.js';
+import { eventRecords, journalEventId } from './orchestration-journal.js';
+import { createOwnerAnswers } from './owner-answers.js';
 import { projectTabsFor } from '../project-tabs.js';
 
 const DOCS_LINK = /\/document\/d\/([A-Za-z0-9_-]{10,})/;
@@ -41,6 +41,7 @@ export function documentIdOf(value) {
  * @param {string[]} [options.contextFields] row fields that only add context to the card description
  * @param {object} options.context the principal context MAIN acts with
  * @param {(task: object) => CardContent} options.cardContent
+ * @param {(task: object) => [string, string][]} options.rowInput the input fields of a row with their names
  * @param {(task: object) => string|null} [options.resultDocumentOf] the result document a row names: a Google
  *   Docs link or a document id
  */
@@ -50,16 +51,17 @@ export function createMainIntake({
   owner = null,
   context,
   cardContent,
+  rowInput,
   contextFields = [],
   resultDocumentOf = () => null,
 }) {
   let orchestration = service.orchestration;
   let {
-    answerBelow, answerNote, giveHeldAnswers, hasLiveRun, heldAnswers, needsAnswer, recipientsOf, relayAnswer,
+    answerNote, giveAnswer, hasLiveRun, hasQuestion, needsAnswer, noteQuestions,
   } = createOwnerAnswers({
     service,
     context,
-    contextFields,
+    rowInput,
     cardOrNull,
     trackerSource,
   });
@@ -317,27 +319,30 @@ export function createMainIntake({
     };
   }
 
-  function statusAnswer(task, revision, status) {
-    return `${answerPrefix(task, revision)}: the status was set to "${status}".`;
-  }
-
   // What MAIN does for each logical event; each returns the acknowledgement written to the row.
   let handlers = {
-    async requirement_change(card, task, event, affectsWork = true) {
+    async requirement_change(card, task, event) {
       // The row may show work in progress while a card below asks: the owner's text answers that question then.
-      let passedOn = event.kind === 'requirement_change' ? answerNote(answerBelow(card, task, {
-        fields: event.changed ?? [],
+      let asked = hasQuestion(card);
+      let answered = giveAnswer(card, task, {
+        status: event.status,
+        changed: event.changed,
+        forCard: event.kind === 'owner_response',
         replyId: `tracker:${event.key}`,
         revision: event.revision,
-        at: event.seenAt,
-      })) : '';
+      });
+      let onlyContext = event.kind === 'owner_response'
+        && Boolean(event.changed?.length) && event.changed.every(name => contextFields.includes(name));
+      let passedOn = answerNote(answered);
       syncResultDocument(card, task);
       let applied = await service.applyInputRevision({
         cardId: card.id,
         revision: event.revision,
         fingerprint: event.fingerprint,
         changed: event.changed,
-        affectsWork,
+        affectsWork: !onlyContext,
+        // An edit that is no answer leaves the question of the card open.
+        keepQuestion: asked && !answered.received,
         ...cardContent(task),
         reason: `Task input revision ${event.revision} (${(event.changed ?? []).join(', ') || 'input'} changed).${passedOn}`,
       }, context);
@@ -347,8 +352,10 @@ export function createMainIntake({
         kept_running: 'the running stage continues, and the orchestrator decides how the change applies',
         updated: 'the card is updated',
       }[applied.outcome] ?? 'nothing to change';
+      let unanswered = answered.asked && !answered.received;
       return {
-        note: `Revision ${event.revision} acknowledged by ${owner ?? 'MAIN'}: ${outcome}.${passedOn}`,
+        unanswered,
+        note: `Revision ${event.revision}${unanswered ? '' : ` acknowledged by ${owner ?? 'MAIN'}`}: ${outcome}.${passedOn}`,
         records: [
           {
             type: 'decision',
@@ -391,28 +398,27 @@ export function createMainIntake({
       };
     },
     async owner_response(card, task, event) {
-      let answer = event.fingerprint
-        ? `${answerPrefix(task, event.revision)}: the task was updated (${(event.changed ?? []).join(', ')}).`
-        : statusAnswer(task, event.revision, event.status);
       // The event key tells two answers at one input revision apart and stays the same when a poll is repeated.
-      relayAnswer(card, task, {
-        fields: event.changed ?? [],
-        // With an edit, the status answers only when it adds no text and takes none back.
-        status: event.status && !(event.fingerprint && heldAnswers(card, task, `tracker:${event.key}`).withdrawn)
-          ? statusAnswer(task, event.revision, event.status) : null,
+      let answered = event.fingerprint ? await handlers.requirement_change(card, task, event) : giveAnswer(card, task, {
+        status: event.status,
+        forCard: true,
         replyId: `tracker:${event.key}`,
         revision: event.revision,
-        at: event.seenAt,
       });
-      let onlyContext = Boolean(event.changed?.length) && event.changed.every(name => contextFields.includes(name));
-      if (event.fingerprint) await handlers.requirement_change(card, task, event, !onlyContext);
+      let unanswered = event.fingerprint ? answered.unanswered : !answered.received;
+      if (unanswered) {
+        return {
+          unanswered,
+          note: `Revision ${event.revision} holds no answer to the open question.`,
+        };
+      }
       return {
         note: `Response acknowledged by ${owner ?? 'MAIN'}.`,
         records: [
           {
             type: 'decision',
             key: `answer:${task.taskId}`,
-            text: answer,
+            text: `The owner answered on row ${task.rowKey} (revision ${event.revision}): ${event.changed?.join(', ') || event.status}.`,
             reason: 'owner response in the tracker',
             scope: 'main',
           },
@@ -427,23 +433,21 @@ export function createMainIntake({
     },
     async resume(card, task, event) {
       let resumed = resumeTree(service, card.id, TRACKER_PAUSE_REASON, context);
-      let held = heldAnswers(resumed, task);
-      let answer = {
-        fields: [],
-        status: statusAnswer(task, event.revision, event.status),
+      // An edit that is still settling carries the answer itself.
+      let answered = event.settling ? {
+        given: [],
+        waiting: [],
+        asked: needsAnswer(resumed),
+        received: false,
+      } : giveAnswer(resumed, task, {
+        status: event.answersDecision ? event.status : null,
+        forCard: needsAnswer(resumed),
         replyId: `tracker:${event.key}`,
         revision: event.revision,
-        at: event.seenAt,
-        superseded: held.decides,
-      };
-      let answered = event.answersDecision && !recipientsOf(resumed, task, answer).superseded && needsAnswer(resumed);
-      let passedOn = answerNote({
-        given: giveHeldAnswers(resumed, task, held),
-        waiting: [],
       });
-      if (answered) relayAnswer(resumed, task, answer);
       return {
-        note: `Resumed by ${owner ?? 'MAIN'}${answered ? '; the new status answers the open question' : ''}.${passedOn}`,
+        unanswered: answered.asked && !answered.received,
+        note: `Resumed by ${owner ?? 'MAIN'}${answered.received ? '; the row answers the open question' : ''}.${answerNote(answered)}`,
       };
     },
     async cancellation(card) {
@@ -475,14 +479,19 @@ export function createMainIntake({
    * @param {string} cardId
    * @param {object} task
    * @param {import('../tracker-queue/input-revision.js').TaskEvent} event
-   * @returns {Promise<{note?: string}>}
+   * @returns {Promise<{note?: string, unanswered?: boolean}>} `unanswered`: a question is open and no card got an answer
    */
   async function apply(cardId, task, event) {
     let card = cardOrNull(cardId);
     if (!card) return {};
     let id = journalEventId('intake', `${sourceId}:${event.key}`);
     let applied = orchestration.journalEvent(id);
-    if (applied) return { note: applied.reason };
+    if (applied) {
+      return {
+        note: applied.reason,
+        unanswered: Boolean(eventRecords(applied, 'intake')[0]?.unanswered),
+      };
+    }
     let handled = await handlers[event.kind](card, task, event);
     let records = [
       {
@@ -495,6 +504,7 @@ export function createMainIntake({
         fingerprint: event.fingerprint ?? null,
         title: task.title,
         status: event.status ?? null,
+        ...(handled.unanswered ? { unanswered: true } : {}),
       },
       ...(handled.records ?? []).map(item => ({
         ...item,
@@ -506,6 +516,7 @@ export function createMainIntake({
     record(id, 'intake', cardOrNull(cardId) ?? card, handled.note, records);
     return {
       note: handled.note,
+      unanswered: Boolean(handled.unanswered),
     };
   }
 
@@ -540,24 +551,11 @@ export function createMainIntake({
     for (let reason of [REASSIGNED_PAUSE_REASON, TRACKER_PAUSE_REASON]) {
       card = resumeTree(service, card.id, reason, context);
     }
-    let replyId = `tracker:${task.taskId}:claim:${task.claim?.token ?? task.revision}`;
-    let earlier = heldAnswers(card, task, replyId);
     card = syncResultDocument(cardOrNull(card.id) ?? card, task);
     let tracker = card.metadata?.tracker ?? {};
     let reviewed = Boolean(service.pendingResult(card));
     let closed = isClosed(card);
-    let edited = Boolean(task.fingerprint) && tracker.fingerprint !== task.fingerprint;
     let held = null;
-    let answer = {
-      fields: edited ? contextFields : [],
-      status: statusAnswer(task, task.revision, task.claimedStatus ?? task.status),
-      replyId,
-      revision: task.revision,
-      superseded: earlier.decides,
-    };
-    // After an interruption the card already has the new text: the stored decision still knows it as an edit.
-    let decided = closed || task.asksToRun ? recipientsOf(card, task, answer) : null;
-    giveHeldAnswers(card, task, earlier);
     if (task.revision > (tracker.revision ?? 0)) {
       let applied = await service.applyInputRevision({
         cardId: card.id,
@@ -572,12 +570,16 @@ export function createMainIntake({
       if (closed && isClosed(card)) throw new Error(`Card ${card.id} is closed and its board has no column to reopen it in.`);
       if (closed && applied.orchestration?.ok === false) held = applied.orchestration.reason ?? 'the board holds it';
     }
-    if ((held && !hasLiveRun(card)) || (task.asksToRun && (reviewed || (!decided.superseded && needsAnswer(card))))) {
-      relayAnswer(card, task, answer);
+    let forCard = (held && !hasLiveRun(card)) || (task.asksToRun && (reviewed || needsAnswer(card)));
+    if (forCard || task.asksToRun) {
+      giveAnswer(card, task, {
+        status: task.asksToRun ? task.claimedStatus ?? task.status : null,
+        forCard,
+        request: true,
+        replyId: `tracker:${task.taskId}:claim:${task.claim?.token ?? task.revision}`,
+        revision: task.revision,
+      });
       card = cardOrNull(card.id) ?? card;
-    } else if (task.asksToRun && decided.lines.length) {
-      // The card itself needs no reply, for instance while another card below works.
-      answerBelow(card, task, answer);
     }
     return {
       card,
@@ -586,18 +588,25 @@ export function createMainIntake({
   }
 
   /**
-   * Give the answers the row still holds to the cards whose own pause has ended.
+   * What each poll of a running task does for its questions: an answer the row holds goes to a card whose own pause has
+   * ended, and a new question is remembered with the input of the row it is shown on.
    * @param {object} card
    * @param {object} task
+   * @param {boolean} settling the owner still edits the row
    */
-  function deliverHeldAnswers(card, task) {
-    giveHeldAnswers(card, task);
+  function followQuestions(card, task, settling) {
+    if (!settling) {
+      giveAnswer(card, task, {
+        revision: task.revision ?? card.metadata?.tracker?.revision ?? 1,
+      });
+    }
+    noteQuestions(card, task);
   }
 
   return {
     ready,
     apply,
-    deliverHeldAnswers,
+    followQuestions,
     delivered,
     continueTask,
     isClosed,
