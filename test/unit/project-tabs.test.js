@@ -4,6 +4,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { PassThrough } from 'node:stream';
 
 import { StateGraph } from '../../src/node/state-graph.js';
 import { createProjectTabs, normalizeGitRemote, projectTabsFor } from '../../src/node/project-tabs.js';
@@ -226,6 +227,139 @@ describe('project tabs: routes', () => {
       await call('POST /api/projects/seen', { id: b });
       assert.equal(typeof sg.get(`projects/${b}`).tab.seenAt, 'number');
       assert.deepEqual((await call('GET /api/projects/tabs/summary')).body, { summary: {} });
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('project tabs: Team Memory workspace key', () => {
+  it('identifies a project by its stored key before any name or folder', () => {
+    let dir = fs.mkdtempSync(path.join(os.tmpdir(), 'project-key-identity-'));
+    try {
+      let sg = makeGraph(dir);
+      let add = (name, folder, teamMemoryKey) => {
+        let { id } = sg.addProject({ name, path: path.join(dir, folder) });
+        if (teamMemoryKey) sg.updateProject(id, { teamMemoryKey });
+        return id;
+      };
+      let bound = add('Renamed', 'moved', 'shop');
+      let named = add('Shop', 'shop');
+      let resolve = work => projectTabsFor(sg).resolveProjectIdentity(work);
+      assert.deepEqual(resolve({ projectId: 'Shop' }), {
+        status: 'resolved',
+        projectId: bound,
+        via: 'key',
+        reason: null,
+        candidates: [],
+      });
+      assert.equal(resolve({ projectId: named }).projectId, named, 'the registry id stays first');
+      assert.equal(resolve({ projectId: 'shop', cwd: path.join(dir, 'shop') }).reason, 'name_conflicts_repository');
+      let second = add('Copy', 'copy', 'shop');
+      let shared = resolve({ projectId: 'shop' });
+      assert.equal(shared.reason, 'ambiguous_name');
+      assert.deepEqual(shared.candidates, [bound, second]);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses the CLI settings of an unknown project and changes nothing', async () => {
+    let dir = fs.mkdtempSync(path.join(os.tmpdir(), 'project-cli-'));
+    try {
+      let sg = makeGraph(dir);
+      let { id } = sg.addProject({ name: 'Shop', path: path.join(dir, 'shop') });
+      let routes = createProjectRoutes({ stateGraph: sg });
+      let configure = async body => {
+        let req = new PassThrough();
+        let status;
+        let pending = routes['POST /api/cli/config'](req, {
+          writeHead: value => { status = value; },
+          end() {},
+        });
+        req.end(JSON.stringify(body));
+        await pending;
+        return status;
+      };
+      let before = JSON.stringify([sg.get('projects'), sg.getGlobalCli()]);
+      for (let projectId of ['missing', '__proto__', `${id}/tab`]) {
+        assert.equal(await configure({ projectId, cli: { command: 'x' }, global: { command: 'y' } }), 404, projectId);
+      }
+      assert.equal(JSON.stringify([sg.get('projects'), sg.getGlobalCli()]), before);
+      assert.equal(await configure({ projectId: id, cli: { command: 'x' } }), 200);
+      assert.equal(sg.get(`projects/${id}`).cli.command, 'x');
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('lets only the local portal page set the key and keeps it through a rename', async () => {
+    let dir = fs.mkdtempSync(path.join(os.tmpdir(), 'project-key-'));
+    try {
+      let sg = makeGraph(dir);
+      let paths = ['workspace/shop-main/context.md', 'workspace/site/context.md'];
+      let memory = { open: () => ({ paths: async () => paths }) };
+      let routes = createProjectRoutes({ stateGraph: sg, teamMemory: { memory } });
+      let folder = path.join(dir, 'shop');
+      let { id } = sg.addProject({ name: 'Shop', path: folder });
+      let answer;
+      let update = async (body, { site = 'same-origin', address = '127.0.0.1', route = 'update' } = {}) => {
+        let req = Object.assign(new PassThrough(), {
+          headers: {
+            'content-type': 'application/json',
+            ...(site ? { 'sec-fetch-site': site } : {}),
+          },
+          socket: { remoteAddress: address },
+        });
+        let status;
+        let pending = routes[`POST /api/projects/${route}`](req, {
+          writeHead: value => { status = value; },
+          end: text => { answer = JSON.parse(text); },
+        });
+        req.end(JSON.stringify({ id, ...body }));
+        await pending;
+        return status;
+      };
+      let key = () => sg.get(`projects/${id}`).teamMemoryKey;
+      assert.equal(await update({ teamMemoryKey: 'shop-main' }, { site: 'cross-site' }), 403);
+      assert.equal(await update({ teamMemoryKey: 'shop-main' }, { address: '192.0.2.7' }), 403);
+      assert.equal(await update({ teamMemoryKey: 'shop-main' }, { site: null }), 403, 'a plain local request');
+      assert.equal(await update({ teamMemoryKey: '../other' }), 400);
+      assert.equal(await update({ teamMemoryKey: 7 }), 400);
+      assert.equal(key(), undefined);
+      assert.equal(await update({ teamMemoryKey: ' shop-main ' }), 200);
+      assert.equal(key(), 'shop-main');
+      await update({ name: 'Renamed' }, { site: null });
+      sg.addProject({ name: 'shop', path: folder });
+      assert.equal(key(), 'shop-main');
+      assert.equal(await update({ teamMemoryKey: 'shop-main' }), 200);
+      assert.equal(answer.warnings, undefined);
+      await update({ teamMemoryKey: 'gone' });
+      assert.deepEqual(answer.warnings, ['unknown']);
+      sg.addProject({ name: 'Site', path: path.join(dir, 'site') });
+      await update({ teamMemoryKey: 'site' });
+      assert.deepEqual(answer.warnings, ['shared']);
+      paths = null;
+      memory.open = () => { throw new Error('unreachable'); };
+      await update({ teamMemoryKey: 'site' });
+      assert.deepEqual(answer.warnings, ['unchecked']);
+      assert.equal(await update({ teamMemoryKey: '' }), 200);
+      assert.equal(key(), null);
+
+      let foreign = { name: 'Planted', teamMemoryKey: { any: 'value' } };
+      let before = JSON.stringify(sg.get('projects'));
+      for (let bad of ['__proto__', 'constructor', `${id}/teamMemoryKey`, `${id}/tab`, 'missing', ['x'], { a: 1 }]) {
+        for (let route of ['update', 'remove', 'open', 'close']) {
+          assert.equal(await update({ id: bad, [id]: foreign, planted: true }, { route }), 404, `${route} ${JSON.stringify(bad)}`);
+        }
+        assert.equal(await update({ id: bad, pinned: true }, { route: 'tab' }), 404);
+        assert.equal(sg.updateProject(bad, { planted: true }), false);
+      }
+      assert.equal(JSON.stringify(sg.get('projects')), before);
+      assert.throws(() => sg.updateProject(id, { teamMemoryKey: { any: 'value' } }), /name of one folder/);
+      assert.equal(await update({}, { route: 'remove' }), 200);
+      assert.equal(await update({ id: '__proto__', [id]: foreign }), 404);
+      assert.equal(sg.get(`projects/${id}`), undefined);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

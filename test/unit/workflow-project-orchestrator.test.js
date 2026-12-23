@@ -699,10 +699,10 @@ describe('project orchestrator sessions', () => {
     return { columnId, stage: execute.stage, agent: execute.agent_slug };
   }
 
-  it('an orchestrator execute request routes a ui-designer card from ready to Design and starts its run there', async () => {
+  it('an orchestrator execute request starts a ui-designer card in the execution target, not in the column that connects the role', async () => {
     addDesignStage();
     let routed = await routeExecute('designer', { execute: { agent: 'ui-designer', reason: 'Layout work' } });
-    assert.deepEqual(routed, { columnId: 'design', stage: 'execute', agent: 'ui-designer' });
+    assert.deepEqual(routed, { columnId: 'in-progress', stage: 'execute', agent: 'ui-designer' });
   });
 
   it('an orchestrator execute request with ui-engineer or no role choice starts in In Progress', async () => {
@@ -748,6 +748,16 @@ describe('project orchestrator sessions', () => {
       value: { cardId: 'reworked-engineer', checks: { audit: { status: 'failed', at: 1 } } },
     }], 'test:audit-result');
     assert.equal(requestStage('reworked-engineer', 'execute').ok, true);
+  });
+
+  it('a card resting in another execute column without an edge to the target continues there', async () => {
+    addDesignStage();
+    await executedCardInReady('resting');
+    sg.merge('workflowCards/resting', { columnId: 'design' });
+    let requested = requestStage('resting', 'execute');
+    assert.equal(requested.ok, true, requested.message);
+    await settleTurn('resting');
+    assert.equal(service.getCard('resting').columnId, 'design');
   });
 
   it('a passed audit refuses rework to execute with rework_authorized', async () => {

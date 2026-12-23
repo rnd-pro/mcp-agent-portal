@@ -390,4 +390,69 @@ describe('workflow board: every step outcome returns to the project orchestrator
       assert.equal(service.getCard(id).columnId, lane, `${id} stays with the owner`);
     }
   });
+
+  it('wakes the orchestrator with a person\'s answer without counting it as a returned board hold', async () => {
+    let id = 'answered';
+    card(id, { columnId: 'ready' });
+    seed(id, {
+      columnId: 'needs-decision',
+      lifecycle: 'idle',
+      metadata: {
+        escalation: {
+          schema: 'workflow-escalation-state/v1',
+          kind: 'needs_human',
+          detail: 'Which target?',
+          attemptCount: 0,
+          nextAttemptAt: 0,
+          lastRunId: 'run-question',
+        },
+      },
+    });
+    sg.commit([
+      {
+        op: 'set',
+        path: 'workflowRuns/run-question',
+        value: {
+          schema: 'workflow-run/v1',
+          id: 'run-question',
+          boardId: DEFAULT_WORKFLOW_BOARD_ID,
+          cardId: id,
+          status: 'completed',
+          taskIds: [],
+          startedAt: 900,
+          updatedAt: 950,
+          roleRouting: { stage: 'orchestrate' },
+        },
+      },
+      {
+        op: 'set',
+        path: 'workflowTransitions/park-answered',
+        value: {
+          id: 'park-answered',
+          eventType: 'transition',
+          boardId: DEFAULT_WORKFLOW_BOARD_ID,
+          cardId: id,
+          fromColumnId: 'ready',
+          toColumnId: 'needs-decision',
+          actor: 'workflow-daemon',
+          mode: 'auto',
+          status: 'accepted',
+          createdAt: clock++,
+        },
+      },
+    ], 'test');
+    let reply = service.replyToCard({
+      cardId: id,
+      body: 'The first one.',
+    }, {});
+    assert.equal(reply.ok, true, reply.reason);
+
+    let pass = await service.reconcileWorkflowEscalations({ boardId: board.id });
+
+    let answered = service.getCard(id);
+    assert.notEqual(answered.columnId, 'needs-decision');
+    assert.ok(pass.reengaged.some(item => item.cardId === id && item.ok), 'the answer wakes the orchestrator');
+    assert.equal(answered.metadata.orchestratorReturns, undefined, 'the answer spends no orchestrator return');
+    assert.notEqual(answered.metadata.escalation?.kind, 'rework');
+  });
 });

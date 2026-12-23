@@ -1,7 +1,7 @@
 // What a MAIN card waits for while its child cards work, and when its result is ready for the owner. A child that
 // decomposed further stands for the cards below it. MAIN is woken for a child that closed, stopped or asks, not
 // for every stage a child completes; its card stays open until the owner accepts the result.
-import { hasActiveEscalation, isWakeDrivingReturn } from '../../iso/workflow-board.js';
+import { hasActiveEscalation } from '../../iso/workflow-board.js';
 import { auditHolds } from '../owner-controls/independent-audit.js';
 import { boundedAnswer, decidingTurn } from '../run-answer-turns.js';
 import { isOrchestratorRun } from '../workflow-orchestrator-return.js';
@@ -13,7 +13,6 @@ const CONTROL_LINES = /^[ \t]*WORKFLOW_RESULT[ \t]*:.*$/gm;
 
 /**
  * @param {object} board
- * @param {(cardId: string) => object|null|undefined} board.cardOf
  * @param {(cardId: string) => object[]} board.childrenOf
  * @param {(cardId: string) => object[]} board.runsOf oldest first
  * @param {(card: object) => boolean} board.isMain
@@ -22,7 +21,7 @@ const CONTROL_LINES = /^[ \t]*WORKFLOW_RESULT[ \t]*:.*$/gm;
  * @param {(cardId: string) => boolean} board.auditPassed
  * @param {(card: object) => number|null} board.revisionOf the input revision the card's work must match
  */
-export function createMainResults({ cardOf, childrenOf, runsOf, isMain, closedAs, asksOwner, auditPassed, revisionOf }) {
+export function createMainResults({ childrenOf, runsOf, isMain, closedAs, asksOwner, auditPassed, revisionOf }) {
   function lastTurn(card) {
     return runsOf(card.id).filter(isOrchestratorRun).at(-1) ?? null;
   }
@@ -61,30 +60,6 @@ export function createMainResults({ cardOf, childrenOf, runsOf, isMain, closedAs
     if (closedAs(child) !== 'done' || auditHolds(child)) return false;
     let below = childrenOf(child.id);
     return below.every(isDelivered) && (below.length > 0 || auditPassed(child.id));
-  }
-
-  // A stage result of a child that goes on with its next stage stays queued until the child needs MAIN.
-  function holdsReturn(card, item) {
-    if (item.kind !== 'completed' || !item.payload?.fromCardId || !isWakeDrivingReturn(item) || !isMain(card)) return false;
-    let child = cardOf(item.payload.fromCardId);
-    return Boolean(child) && isOpen(child) && changedAt(child) === null;
-  }
-
-  /**
-   * The card with only the returns MAIN acts on now.
-   * @param {object} card
-   * @returns {object}
-   */
-  function withoutHeldReturns(card) {
-    let returns = card?.metadata?.returns;
-    if (!Array.isArray(returns) || !returns.some(item => holdsReturn(card, item))) return card;
-    return {
-      ...card,
-      metadata: {
-        ...card.metadata,
-        returns: returns.filter(item => !holdsReturn(card, item)),
-      },
-    };
   }
 
   /**
@@ -154,6 +129,6 @@ export function createMainResults({ cardOf, childrenOf, runsOf, isMain, closedAs
     pendingResult,
     resultOf,
     undeliveredChild,
-    withoutHeldReturns,
+    workBelow,
   };
 }

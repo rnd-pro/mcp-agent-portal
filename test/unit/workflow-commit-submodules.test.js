@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
+import { previewRequest, snapshotPreview } from '../../src/node/preview-publication/preview-content.js';
 import { verifyStoredCommitApproval } from '../../src/node/workflow-commit-gate.js';
 import { pinnedCommitRefusal } from '../../src/node/workflow-commit-submodules.js';
 import { workingContentRevision, workingRevision } from '../../src/node/project-graph/technical-context.js';
@@ -91,6 +92,38 @@ describe('/commit with a submodule in the card worktree (real git fixtures)', ()
 
   afterEach(() => {
     fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  it('gives a preview the audited revision of a card with a submodule change and a moved base', async () => {
+    let { baseSha } = card;
+    writeFile(card.path, 'preview/index.html', '<p>Card</p>\n');
+    writeFile(card.path, 'src/a.js', 'export const a = 2;\n');
+    let request = previewRequest({ slug: 'album', title: 'Album', path: 'preview' });
+    let previewed = async baseHead => {
+      let target = fs.mkdtempSync(path.join(root, 'copy-'));
+      return (await snapshotPreview({ worktreePath: card.path, baseSha, baseHead, request, target })).revision;
+    };
+    let filesOnly = await workingContentRevision(card.path, baseSha);
+    writeFile(subDir, 'x.js', 'export const x = 2;\n');
+    let withSubmodule = await workingContentRevision(card.path, baseSha);
+
+    let library = path.join(repoRoot, 'vendor/lib');
+    identify(library);
+    writeFile(library, 'y.js', 'export const y = 1;\n');
+    git(['add', '-A'], library);
+    git(['commit', '-qm', 'lib: add y'], library);
+    writeFile(repoRoot, 'src/a.js', 'export const a = 3;\n');
+    writeFile(repoRoot, 'preview/index.html', '<p>Base</p>\n');
+    git(['add', '-A']);
+    git(['commit', '-qm', 'change the same files and the pin']);
+    let baseHead = git(['rev-parse', 'HEAD']);
+    let audited = await workingContentRevision(card.path, baseSha, baseHead);
+
+    assert.equal(new Set([filesOnly, withSubmodule, audited]).size, 3, 'the submodule and the base both count');
+    assert.equal(await previewed(baseHead), audited);
+    assert.equal(await previewed(null), withSubmodule);
+    writeFile(subDir, 'x.js', 'export const x = 3;\n');
+    assert.notEqual(await previewed(baseHead), audited);
   });
 
   it('commits the submodule first and the parent pin names that commit', async () => {

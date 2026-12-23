@@ -56,7 +56,7 @@ import {
  * @property {(task: TrackerTask & {revision?: number, fingerprint?: string, cardId?: string|null, asksToRun?: boolean}) => Promise<{ sessionId: string }>} start
  * @property {(task: TrackerTask, sessionId?: string) => {card: import('./continuation.js').HeldCard|null, problem: string|null}} [locate]
  * @property {(sessionId: string) => Promise<TrackerRunState | TrackerRunReport>} status
- * @property {(sessionId: string, task: TrackerTask, event: import('./input-revision.js').TaskEvent) => Promise<{ note?: string }>} [applyEvent]
+ * @property {(sessionId: string, task: TrackerTask, event: import('./input-revision.js').TaskEvent) => Promise<{ note?: string, stillOpen?: boolean }>} [applyEvent]
  * @property {(delivery: {taskId: string, sessionId: string|null, revision: number|null, state: string, output: string|null}) => Promise<void>|void} [delivered]
  */
 
@@ -249,7 +249,7 @@ export function createTrackerQueue(options) {
 
   let {
     writeRow, withWrittenStatus, finish, reportProgress, reportPause, claimedShown, claimStartPatch,
-    renewClaim, acknowledge, reportAnswer, release, snapshotPatch, finishedPatch, recoverDelivery, complete,
+    renewClaim, acknowledge, release, snapshotPatch, finishedPatch, recoverDelivery, complete,
   } = createRowWriter({
     writeChecked: checked.write,
     source, fields, guardFields, owner, journal, notifications, dateFormat, leaseTtlMs, alert, now,
@@ -417,15 +417,13 @@ export function createTrackerQueue(options) {
       }
       if (report.state === 'running' || report.state === 'waiting') {
         let progressed = await reportProgress(entry, task, report);
-        let answered = await reportAnswer(progressed, task, report.answer ?? null);
-        if (await renewClaim(answered, task) === 'conflict') await yieldToClaimHolder(answered, task);
+        if (await renewClaim(progressed, task) === 'conflict') await yieldToClaimHolder(progressed, task);
         else if (report.state === 'waiting') notOccupying.add(entry.taskId);
         return;
       }
       let reason = report.state === 'unknown' ? 'session_missing' : undefined;
       if (reason) reserved++;
-      let answered = await reportAnswer(entry, task, report.answer ?? null);
-      await finish(answered, task, report.state === 'done' ? 'done' : 'failed', reason, result, report);
+      await finish(entry, task, report.state === 'done' ? 'done' : 'failed', reason, result, report);
     }
     for (let active of journal.active()) {
       let task = claimedRow(tasks, active) ?? findTask(tasks, active.taskId, active.rowKey);
@@ -570,6 +568,10 @@ export function createTrackerQueue(options) {
           foreignClaim: Boolean(task.claim && ![claim.token, entry?.token].includes(task.claim.token)),
         }),
         ...(entry ? { handled: entry.handled, statusEvents: entry.statusEvents, answeredKey: entry.answeredKey } : {}),
+        ...(entry?.state === 'released' && entry.fingerprint === snapshot.fingerprint
+          ? { answerText: entry.answerText, answerBeside: entry.answerBeside } : {}),
+        // The row still shows the note of the earlier claim: the first report replaces it.
+        ...(entry ? { reported: 'reclaimed' } : {}),
         ...(sessionId ? { sessionId } : {}),
         taskId: fresh.taskId,
         rowKey: fresh.rowKey,

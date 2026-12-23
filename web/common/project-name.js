@@ -2,7 +2,7 @@ import { state as dashState } from '../dashboard-state.js';
 
 /**
  * @param {string | null} id
- * @returns {{ id: string, name: string, color?: string, path?: string, tab?: { pinned?: boolean } } | null}
+ * @returns {{ id: string, name: string, color?: string, path?: string, teamMemoryKey?: string | null, tab?: { pinned?: boolean } } | null}
  */
 export function projectById(id) {
   return dashState.projectHistory?.find(project => project.id === id) ?? null;

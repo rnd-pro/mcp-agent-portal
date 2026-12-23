@@ -1,9 +1,9 @@
 import { createHash } from 'node:crypto';
 import { checkPassed, textArray } from '../iso/workflow-board.js';
-import { git, plainGit } from './git-command.js';
+import { plainGit } from './git-command.js';
 import { isCommitForbiddenPath } from './workflow-commit-policy.js';
 import {
-  changedPaths, sameFileSet, scratchTreeOf, splitChangedPaths, stagedPaths, stageManifest, withIndexRollback, withScratchIndex,
+  changedPaths, commitStaged, sameFileSet, scratchTreeOf, splitChangedPaths, stagedPaths, stageManifest, withIndexRollback, withScratchIndex,
 } from './workflow-commit-changes.js';
 import {
   commitSubmodules, gitlinksOf, reviewSubmodules, splitSubmoduleManifest, treeDiffersOnlyAtPins,
@@ -283,7 +283,7 @@ export async function reviewCardCommit({ worktreePath, repoRoot, targetBranch, m
   if (!submodules.ok) return { ok: false, committable: false, revalidate: true, reason: submodules.reason };
   let baseRes = await plainGit(['rev-parse', 'HEAD'], worktreePath, { timeout: 5000 });
   let read = await readStagedManifest(worktreePath, paths);
-  if (!read.staged.ok) return { ok: false, reason: read.staged.reason };
+  if (!read.staged.ok) return { ok: false, committable: false, revalidate: read.staged.revalidate, reason: read.staged.reason };
   let { staged, recorded, stat, stagedNames } = read;
   if (!recorded.ok) return { ok: false, committable: false, revalidate: true, reason: recorded.reason };
   let unreviewed = recorded.paths.filter(link => !submodules.links.includes(link));
@@ -358,9 +358,9 @@ export async function verifyStoredCommitApproval({ worktreePath, approval = null
   return auditProblem ? `${auditProblem}; revalidate before commit` : null;
 }
 
-async function commitParentPins({ worktreePath, paths, approval, commitMessage, submoduleCommits }) {
+async function commitParentPins({ worktreePath, paths, approval, commitMessage, submoduleCommits, branch }) {
   let pinned = await stageManifest(worktreePath, paths);
-  if (!pinned.ok) return { ok: false, committed: false, reason: pinned.reason };
+  if (!pinned.ok) return { ok: false, committed: false, revalidate: pinned.revalidate, reason: pinned.reason };
   let pinPaths = (approval.submodules ?? []).map(sub => sub.path);
   let pinsOnly = await treeDiffersOnlyAtPins(worktreePath, approval.stagedTree, pinned.tree, pinPaths);
   if (!pinsOnly) {
@@ -371,10 +371,10 @@ async function commitParentPins({ worktreePath, paths, approval, commitMessage, 
         : 'the staged content changed after the approval; revalidate before commit',
     };
   }
-  let commit = await git(['commit', '-m', commitMessage], worktreePath);
+  let commit = await commitStaged(worktreePath, { message: commitMessage, tree: pinned.tree, branch });
   if (!commit.ok) {
     let partial = submoduleCommits.length ? ` (submodule commits already landed: ${submoduleCommits.map(c => `${c.path}@${c.sha}`).join(', ')})` : '';
-    return { ok: false, committed: false, reason: `git commit failed: ${(commit.stderr || commit.stdout || '').trim()}${partial}` };
+    return { ...commit, reason: `${commit.reason}${partial}` };
   }
   return { ok: true, committed: true };
 }
@@ -422,7 +422,7 @@ export async function commitCardManifest({ worktreePath, repoRoot, baseRef, appr
   let target = await checkTargetBranch({ repoRoot, targetBranch: approval.targetBranch });
   if (!target.ok) return { ok: false, committed: false, reason: target.reason };
   let scratch = await scratchTreeOf(worktreePath, paths);
-  if (!scratch.ok) return { ok: false, committed: false, reason: scratch.reason };
+  if (!scratch.ok) return { ok: false, committed: false, revalidate: scratch.revalidate, reason: scratch.reason };
   let head = await plainGit(['rev-parse', 'HEAD'], worktreePath, { timeout: 5000 });
   let pinsOnly = await treeDiffersOnlyAtPins(worktreePath, approval.stagedTree, scratch.tree, (approval.submodules ?? []).map(sub => sub.path));
   let drift = approvalDrift(approval, { baseSha: head.stdout.trim(), pinsOnly, paths });
@@ -431,18 +431,19 @@ export async function commitCardManifest({ worktreePath, repoRoot, baseRef, appr
   }
   let commitMessage = reviewedCommitMessage(approval, cardId);
   let submoduleCommits = [];
+  let card = await plainGit(['symbolic-ref', '--short', 'HEAD'], worktreePath, { timeout: 5000 });
+  if (!card.ok) return { ok: false, committed: false, reason: `cannot read the card branch: ${(card.stderr || '').trim()}` };
+  let branch = card.stdout.trim();
   if (approval.submodules?.length) {
-    let branch = await plainGit(['symbolic-ref', '--short', 'HEAD'], worktreePath, { timeout: 5000 });
-    if (!branch.ok) return { ok: false, committed: false, reason: `cannot read the card branch: ${(branch.stderr || '').trim()}` };
     let landed = await commitSubmodules({
-      worktreePath, submodules: approval.submodules, message: commitMessage, branch: branch.stdout.trim(),
+      worktreePath, submodules: approval.submodules, message: commitMessage, branch,
     });
     submoduleCommits = landed.commits;
     if (!landed.ok) {
       return { ok: false, committed: false, revalidate: landed.revalidate, reason: landed.reason, submodules: submoduleCommits };
     }
   }
-  let parent = await withIndexRollback(worktreePath, () => commitParentPins({ worktreePath, paths, approval, commitMessage, submoduleCommits }));
+  let parent = await withIndexRollback(worktreePath, () => commitParentPins({ worktreePath, paths, approval, commitMessage, submoduleCommits, branch }));
   if (!parent.ok) {
     return { ok: false, committed: false, revalidate: parent.revalidate, reason: parent.reason, submodules: submoduleCommits };
   }
