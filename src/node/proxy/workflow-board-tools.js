@@ -63,7 +63,7 @@ const ACTIONS = {
   },
   commit_review: {
     method: 'reviewCardCommitForCard',
-    description: 'Run the /commit review of a card worktree. commitReview.paths is the reviewed manifest, and commitReview.message {subject, body} is written from the diff. Stores the approval the publish tail commits; needs an approved independent audit of the current revision.',
+    description: 'Run the /commit review of a card worktree. commitReview.paths is the reviewed manifest; it lists every changed file of a submodule as `<submodule>/<file>`, and a submodule path alone only when just its pin moves or it is removed. commitReview.message {subject, body} is written from the diff. Stores the approval the publish tail commits; needs an approved independent audit of the current revision.',
     required: ['cardId', 'commitReview'],
     mutates: true,
   },
