@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { getTeamMemoryRoot } from '../../../packages/agent-pool-mcp/src/runtime/paths.js';
-import { projectDocuments, shortHash } from './run-preparation.js';
+import { projectWorkspace, shortHash } from './run-preparation.js';
 import { cloudTeamMemory } from './team-memory-agents.js';
 
 // A standing permission is an entry the owner wrote into the Agent Permissions section of the project context in Team
@@ -10,6 +10,7 @@ import { cloudTeamMemory } from './team-memory-agents.js';
 // text means is judged by the orchestrator and the audit.
 
 /** @typedef {{ document: string, revision: string|null, quote: string }} ProjectRule */
+/** @typedef {{ missing: 'unknown'|'ambiguous' }} ProjectContextMissing */
 
 const SECTION = /^#{1,2} Agent Permissions$/;
 const HEADING = /^(?:#{1,6}(?: |$)|(?:=+|-{2,})$)/;
@@ -46,17 +47,23 @@ function allows(entry, repository) {
   return new RegExp(`(?<![\\w./-])${name}(?![\\w/-]|\\.\\w)`, 'i').test(scope.replace(BEYOND_SCOPE, ''));
 }
 
+function localWorkspacePaths(root) {
+  if (!root) return [];
+  let dir = path.join(root, 'workspace');
+  if (!fs.existsSync(dir)) return [];
+  return fs.readdirSync(dir, { withFileTypes: true })
+    .filter(entry => entry.isDirectory())
+    .flatMap(entry => ['context.md', 'focus.md'].map(file => `workspace/${entry.name}/${file}`))
+    .filter(item => fs.existsSync(path.join(root, item)));
+}
+
 async function projectContext(project, memory, root) {
   let session = memory?.open();
-  if (session) {
-    let [document] = projectDocuments(await session.catalog(), project, null);
-    return document ? session.documentByPath(document) : null;
-  }
-  if (!root) return null;
-  let [document] = projectDocuments({
-    has: name => fs.existsSync(path.join(root, name)),
-  }, project, null);
-  if (!document) return null;
+  let paths = session ? [...(await session.catalog()).keys()] : localWorkspacePaths(root);
+  let workspace = projectWorkspace(paths, project, null);
+  if (workspace.missing) return { missing: workspace.missing };
+  let [document] = workspace.documents;
+  if (session) return session.documentByPath(document);
   let text = fs.readFileSync(path.join(root, document), 'utf8');
   return {
     path: document,
@@ -70,12 +77,14 @@ async function projectContext(project, memory, root) {
  * @param {unknown} quote the whole entry, word for word
  * @param {string} repository `owner/name` the rule has to name
  * @param {{ memory?: ReturnType<typeof cloudTeamMemory>, root?: string|null }} [options] default: the installation's Team Memory
- * @returns {Promise<ProjectRule|null>} null when the project context holds no such entry now, or it does not allow this repository
+ * @returns {Promise<ProjectRule|ProjectContextMissing|null>} the missing cause when no workspace of the project resolves;
+ *   null when the project context holds no such entry now, or it does not allow this repository
  */
 export async function quotedProjectRule(project, quote, repository, { memory = cloudTeamMemory(), root = getTeamMemoryRoot() } = {}) {
+  let context = await projectContext(project, memory, root);
+  if (context?.missing) return context;
   let wanted = typeof quote === 'string' ? plain(quote).replace(ENTRY_HEADER, '') : '';
   if (!allows(wanted, repository)) return null;
-  let context = await projectContext(project, memory, root);
   return context && permissionEntries(context.text).includes(wanted) ? {
     document: context.path,
     revision: context.revision,

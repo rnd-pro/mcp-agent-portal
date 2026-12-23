@@ -477,9 +477,37 @@ describe('publication of an audited card preview', () => {
     };
     let find = (project, quote = permission) => quotedProjectRule(project, quote, 'example/site', { memory });
     assert.deepEqual(await find({ name: 'example-project' }), { document, revision: '7', quote: permission });
-    assert.equal(await find({ name: 'other' }), null);
-    assert.equal(await find(null), null);
+    assert.deepEqual(await find({ name: 'other' }), { missing: 'unknown' });
+    assert.deepEqual(await find(null), { missing: 'unknown' });
     assert.equal(await find({ name: 'example-project' }, `${permission} Always.`), null);
+  });
+
+  it('finds a registered project by its name in a renamed checkout and names an unknown or ambiguous one', async () => {
+    let document = 'workspace/example-project/context.md';
+    let text = `# Example\n\n## Agent Permissions\n\nAgent Permissions · Owner 2026-01-02 · ${permission}\n`;
+    let cloud = keys => ({
+      open: () => ({
+        catalog: async () => new Map(keys.map(key => [key, 'id'])),
+        documentByPath: async name => ({ path: name, text, revision: '7' }),
+      }),
+    });
+    let renamed = { name: 'Example Project', path: '/work/checkouts/renamed-folder' };
+    let find = (project, quote, memory) => quotedProjectRule(project, quote, 'example/site', { memory, root: null });
+    assert.deepEqual(await find(renamed, permission, cloud([document])), { document, revision: '7', quote: permission });
+    assert.equal((await quotedProjectRule(renamed, permission, 'example/site', { memory: null, root: path.join(root, 'memory') })).document, document);
+    assert.equal(await find(renamed, permission.replace('design previews', 'design preview'), cloud([document])), null);
+    assert.deepEqual(await find({ name: 'Other Project' }, permission, cloud([document])), { missing: 'unknown' });
+    let ambiguous = cloud([document, 'workspace/EXAMPLE-PROJECT/context.md']);
+    assert.deepEqual(await find({ name: 'Example Project', path: '/work/example-project' }, permission, ambiguous), { missing: 'ambiguous' });
+  });
+
+  it('refuses a card whose project matches no workspace, names the cause and does not ask the owner', async () => {
+    stateGraph.commit([{ op: 'set', path: 'projects/example', value: { id: 'example', name: 'Unknown Project' } }], 'test:project');
+    let answer = await ask();
+    assert.equal(answer.error, 'project_context_not_found');
+    assert.match(answer.reason, /no Team Memory workspace matches/);
+    assert.equal(answer.next, undefined);
+    assert.equal(published().length, 0);
   });
 
   it('refuses private content without repeating it', async () => {

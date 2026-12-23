@@ -804,6 +804,7 @@ describe('provider auth status', () => {
           CLAUDE_CODE_OAUTH_TOKEN: 'oauth-secret',
           ANTHROPIC_BASE_URL: 'http://proxy.local/anthropic',
           ANTHROPIC_AUTH_TOKEN: 'proxy-secret',
+          ANTHROPIC_PROFILE: 'profile-secret',
           OPENROUTER_API_KEY: 'openrouter-env-secret',
         },
         commandVersion(command) {
@@ -824,7 +825,11 @@ describe('provider auth status', () => {
       assert.equal(status.providers.claude.authSource, 'oauth-env');
       assert.equal(status.providers.claude.localCredentialsPresent, true);
       assert.equal(status.providers.claude.ignoredProxyEnvPresent, true);
-      assert.deepEqual(status.providers.claude.ignoredEnvKeys, ['ANTHROPIC_BASE_URL', 'ANTHROPIC_AUTH_TOKEN']);
+      assert.deepEqual(status.providers.claude.ignoredEnvKeys, [
+        'ANTHROPIC_BASE_URL',
+        'ANTHROPIC_AUTH_TOKEN',
+        'ANTHROPIC_PROFILE',
+      ]);
 
       let serialized = JSON.stringify(status);
       assert.equal(serialized.includes('secret'), false);
