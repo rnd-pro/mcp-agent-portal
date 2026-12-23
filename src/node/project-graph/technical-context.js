@@ -121,7 +121,9 @@ export async function workingRevision(checkout) {
     }
   }));
   if (contents.some(content => content === null)) return null;
-  let digest = sha256([status.stdout, diff.stdout, ...contents].join('\0')).slice(0, 12);
+  let nested = await dirtySubmoduleKeys(checkout, status.stdout);
+  if (!nested) return null;
+  let digest = sha256([status.stdout, diff.stdout, ...contents, ...nested].join('\0')).slice(0, 12);
   return {
     sha,
     dirty: true,
@@ -139,28 +141,83 @@ export async function workingRevision(checkout) {
  */
 export async function changedFiles(checkout, baseRef) {
   // A submodule pointer is another repository's change, not a file of this checkout.
-  let diff = await git(['diff', '--name-only', '--no-renames', '--relative', '--ignore-submodules=all', baseRef || 'HEAD'], checkout, { timeout: 15_000 });
-  let untracked = await git(['ls-files', '--others', '--exclude-standard'], checkout, { timeout: 15_000 });
-  return [...new Set([diff, untracked].flatMap(result => (result.ok ? result.stdout.split('\n') : [])).filter(Boolean))];
+  let diff = await git(['diff', '-z', '--name-only', '--no-renames', '--relative', '--ignore-submodules=all', baseRef || 'HEAD'], checkout, { timeout: 15_000 });
+  let untracked = await git(['ls-files', '-z', '--others', '--exclude-standard'], checkout, { timeout: 15_000 });
+  return [...new Set([diff, untracked].flatMap(result => (result.ok ? result.stdout.split('\0') : [])).filter(Boolean))];
 }
 
 /**
- * The content a branch carries since its fork point: every file changed since `baseSha`, committed or not, with
- * a digest of its current bytes. Unlike workingRevision it does not move when that content is committed, so a
- * review of the same content stays valid across several commits and changes once the content does.
+ * The content a branch carries since its fork point with the base: every file changed since `baseSha`, committed or not,
+ * with a digest of its current bytes. Submodule content is measured from that fork point, so a moved base pin does not count.
+ * Unlike workingRevision it does not move when that content is committed, so a review stays valid across several commits.
  *
  * @param {string} checkout
  * @param {string|null} baseSha
  * @returns {Promise<string|null>} null when the fork point cannot be resolved
  */
 export async function workingContentRevision(checkout, baseSha) {
-  if (!baseSha) return null;
   let base = await git(['rev-parse', '--verify', '--quiet', `${baseSha}^{commit}`], checkout, { timeout: 5000 });
   if (!base.ok) return null;
-  let files = (await changedFiles(checkout, base.stdout.trim())).sort();
-  let digests = await Promise.all(files.map(file => fs.readFile(path.join(checkout, file))
-    .then(body => `${file}:${sha256(body)}`, () => `${file}:deleted`)));
-  return sha256(digests.join('\0')).slice(0, 12);
+  let baseRef = base.stdout.trim();
+  let files = (await changedFiles(checkout, baseRef)).sort();
+  let digests = await Promise.all(files.map(file => fileDigest(checkout, file)));
+  let fork = await git(['merge-base', baseRef, 'HEAD'], checkout, { timeout: 5000 });
+  let submodules = (fork.ok || fork.code === 1) && await submoduleContentDigests(checkout, fork.ok ? fork.stdout.trim() : baseRef);
+  if (!submodules) return null;
+  return sha256([...digests, ...submodules].join('\0')).slice(0, 12);
+}
+
+function fileDigest(checkout, file) {
+  return fs.readFile(path.join(checkout, file))
+    .then(body => `${file}:${sha256(body)}`, () => `${file}:deleted`);
+}
+
+async function hasCheckout(dir) {
+  return fs.access(path.join(dir, '.git')).then(() => true, () => false);
+}
+
+async function dirtySubmoduleKeys(checkout, statusOutput) {
+  let names = statusOutput.split('\0').filter(entry => entry.length > 3).map(entry => entry.slice(3));
+  let keys = await Promise.all(names.map(async name => {
+    let dir = path.join(checkout, name);
+    if (!await hasCheckout(dir)) return '';
+    let inner = await workingRevision(dir);
+    return inner ? `${name}:${inner.key}` : null;
+  }));
+  return keys.includes(null) ? null : keys.filter(Boolean);
+}
+
+/**
+ * Each submodule changed since `baseRef` (the fork point), digested by its content since its pin (NUL-separated output).
+ * @param {string} checkout
+ * @param {string} baseRef
+ * @returns {Promise<string[]|null>} null when a submodule's content cannot be read
+ */
+async function submoduleContentDigests(checkout, baseRef) {
+  let raw = await git(['diff', '-z', '--raw', '--no-renames', '--no-abbrev', '--ignore-submodules=none', baseRef], checkout, { timeout: 15_000 });
+  if (!raw.ok) return null;
+  let records = raw.stdout.split('\0').filter(Boolean);
+  let links = records.flatMap((record, index) => {
+    let match = index % 2 === 0 && record.match(/^:(\d+) (\d+) ([0-9a-f]+) ([0-9a-f]+) \S+$/);
+    return match && (match[1] === '160000' || match[2] === '160000')
+      ? [{ path: records[index + 1], basePin: /^0+$/.test(match[3]) ? null : match[3], pin: match[4] }]
+      : [];
+  });
+  let digests = await Promise.all(links.map(link => submoduleDigest(checkout, link)));
+  return digests.includes(null) ? null : digests;
+}
+
+async function submoduleDigest(checkout, { path: name, basePin, pin }) {
+  let dir = path.join(checkout, name);
+  if (!await hasCheckout(dir)) return `${name}:absent:${pin}`;
+  if (!basePin) {
+    let files = await git(['ls-files', '--cached', '--others', '--exclude-standard', '-z'], dir, { timeout: 15_000 });
+    if (!files.ok) return null;
+    let digests = await Promise.all(files.stdout.split('\0').filter(Boolean).sort().map(file => fileDigest(dir, file)));
+    return `${name}:added:${sha256(digests.join('\0')).slice(0, 12)}`;
+  }
+  let inner = await workingContentRevision(dir, basePin);
+  return inner ? `${name}:${inner}` : null;
 }
 
 /**

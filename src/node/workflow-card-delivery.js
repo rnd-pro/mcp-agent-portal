@@ -9,6 +9,7 @@ import { isOrchestratorAgent } from './project-orchestrators.js';
 import {
   auditRefusal, commitAuditOf, missingCommitChecks, reviewedCommitMessage,
 } from './workflow-commit-gate.js';
+import { pinnedCommitRefusal, treeDiffersOnlyAtPins } from './workflow-commit-submodules.js';
 import { redeliveryFor } from './tracker-queue/redeliveries.js';
 import { queueEntryDropOps } from './workflow-queue-drop.js';
 import { auditHolds, scopeRevision } from './owner-controls/independent-audit.js';
@@ -143,7 +144,7 @@ export function createCardDelivery(deps) {
   }
 
   // The commit entry of a card's publication: the commit, its subject, paths and the approval it was made under.
-  async function commitEntry({ wt, approvalId, sha, paths }) {
+  async function commitEntry({ wt, approvalId, sha, paths, submodules = [] }) {
     let subject = await git(['log', '-1', '--format=%s', sha], wt.path);
     return {
       sha,
@@ -152,7 +153,16 @@ export function createCardDelivery(deps) {
       base: wt.baseRef ?? null,
       approvalId,
       at: now(),
+      ...(submodules.length ? { submodules } : {}),
     };
+  }
+
+  // The submodule commits a recovered parent commit pins: each pin names the commit made for that submodule.
+  async function pinnedSubmodules(wt, approvalSubmodules) {
+    return Promise.all(approvalSubmodules.map(async sub => {
+      let pin = await git(['rev-parse', `HEAD:${sub.path}`], wt.path);
+      return { path: sub.path, sha: pin.stdout.trim(), branch: wt.branch };
+    }));
   }
 
   // Records a commit on the card. The publication is rebuilt from the metadata the mutator re-reads, so a write
@@ -179,9 +189,21 @@ export function createCardDelivery(deps) {
     if (!head.ok) return null;
     let [header, message] = head.stdout.split('\0');
     let [sha, parent, tree] = header.trim().split(' ');
-    if (parent !== approval.baseSha || tree !== approval.stagedTree) return null;
+    if (parent !== approval.baseSha) return null;
+    let pinsOnly = await treeDiffersOnlyAtPins(wt.path, approval.stagedTree, tree, (approval.submodules ?? []).map(sub => sub.path));
+    if (!pinsOnly) return null;
     if (String(message ?? '').trim() !== reviewedCommitMessage(approval, cardId).trim()) return null;
+    if (await submoduleRecoveryRefusal(wt, approval, cardId)) return null;
     return sha;
+  }
+
+  async function submoduleRecoveryRefusal(wt, approval, cardId) {
+    let message = reviewedCommitMessage(approval, cardId);
+    for (let sub of approval.submodules ?? []) {
+      let refusal = await pinnedCommitRefusal(wt.path, sub, message, wt.branch);
+      if (refusal) return refusal;
+    }
+    return null;
   }
 
   async function recoverCommit(card, wt, revision) {
@@ -204,9 +226,16 @@ export function createCardDelivery(deps) {
       return { ok: false, reason: 'the landed commit no longer matches the reviewed approval' };
     }
     let sha = await headCommitOfApproval(wt, approval, card.id);
-    if (!sha) return { ok: false, reason: 'the card HEAD does not match the reviewed commit' };
+    if (!sha) {
+      let reason = await submoduleRecoveryRefusal(wt, approval, card.id);
+      return { ok: false, reason: reason ?? 'the card HEAD does not match the reviewed commit' };
+    }
     let commit = await commitEntry({
-      wt, approvalId: commitApprovalId(approval), sha, paths: approval.paths,
+      wt,
+      approvalId: commitApprovalId(approval),
+      sha,
+      paths: approval.paths,
+      submodules: await pinnedSubmodules(wt, approval.submodules ?? []),
     });
     return { ok: true, commit };
   }
@@ -493,7 +522,9 @@ export function createCardDelivery(deps) {
       if (!commitRes.ok || !commitRes.committed) {
         return { ok: false, error: 'commit_refused', cardId: card.id, reason: commitRes.reason ?? 'the commit did not run' };
       }
-      commit = await commitEntry({ wt, approvalId, sha: commitRes.sha, paths: commitRes.paths ?? [] });
+      commit = await commitEntry({
+        wt, approvalId, sha: commitRes.sha, paths: commitRes.paths ?? [], submodules: commitRes.submodules ?? [],
+      });
     }
     recordCommit(card, { wt, approvalId, commit });
     return { ok: true, idempotent: false, cardId: card.id, commit };

@@ -282,13 +282,15 @@ outside. A hold comes from an `awaitingHuman` marker for the card's current colu
 in the publish column; a held card derives a `hold` waiting record, so escalation and re-engagement skip it;
 the escalation backstop never retires a card whose audit PASSED. `reconcile_delivered` closes such delivered
 work idempotently, verifying optional commit SHAs against the repo and the target branch, and never commits
-or re-runs work. `commit_review` runs the Project Graph JSDoc and undocumented checks on the changed lines
-of the reviewed manifest and a documentation check, and stores them in the approval; their code quality
-findings are advisory, and `commit_card` refuses a commit whose approval lacks one of them. The gate refuses
-forbidden paths (private evidence, secrets, scratch), a target-branch mismatch, a missing check, an approval
-for another revision, drift of the staged tree, base or file set, and a commit subject that is not
-conventional, is longer than 72 characters or repeats the card title. A refused commit leaves the index
-unchanged. The agent that implemented a card (an execute stage) may neither review nor commit it. The run
+or re-runs work. `commit_review` runs the forbidden-artifact check and the staged-file check over the reviewed
+manifest and stores their results in the approval; a failing check makes the review not committable, and
+`commit_card` refuses a commit whose approval lacks a passing check. The gate refuses forbidden paths (private
+evidence, secrets, scratch), a target-branch mismatch, a missing check, an approval for another revision, drift
+of the staged tree, base or file set, and a commit subject that is not conventional, is longer than 72
+characters or repeats the card title. A manifest that lists a submodule commits the submodule's reviewed
+content first, in its own repository, and then the parent records the new pin; a submodule change after the
+review or the approval refuses the commit. A submodule path alone is listed only for a clean submodule whose
+pin moves or for its removal, and a submodule without a checkout is refused. A refused commit leaves the index unchanged. The agent that implemented a card (an execute stage) may neither review nor commit it. The run
 guard admits the orchestrator's `commit_review`, `commit_card` and `complete_card` only for the card its run
 works on while the decision is open. A blocked attempt returns to the orchestrator. Result and proof markers
 count only as lines that start with the marker (`WORKFLOW_RESULT:`, `COMPLETION_PROOF:`,

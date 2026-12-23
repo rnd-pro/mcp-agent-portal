@@ -97,6 +97,33 @@ An independent audit PASS returns the card to the orchestrator. Use
 that approval. Repeat for each additional commit. A changed worktree requires
 a fresh review. An implementer cannot approve or commit their own work.
 
+A manifest may list a submodule path. Every changed file of a dirty submodule
+is named as `<submodule>/<file>`; a submodule path alone is listed only for a
+clean submodule whose pin moves, or for its removal. Forbidden paths are checked
+against the pin the parent commits (HEAD), whether the new pin is staged or not;
+a newly added submodule is checked in full. Forbidden paths and nested submodule
+changes refuse the review. A submodule without a checkout is refused. A git
+repository that the index does not record as a submodule before the review is
+refused, staged or not; a gitlink already staged before the review is reviewed
+as a new submodule. A review reads the staged content on a scratch copy of the
+index, so it leaves the index of the card and of every submodule as it was.
+The commit step stages on the real index and restores the saved index when no
+commit lands. A new submodule added with `git submodule add`, and a staged
+removal made with `git rm`, are reviewed and committed like other changes.
+
+The commit writes the submodule commit first, in its own repository, and keeps
+it on a branch with the card's branch name; a branch that already holds other
+history refuses the commit before any commit is made. The parent commit records
+the new pin. Changing the submodule after the review or the approval refuses
+the commit. A retry after the submodule commit landed reuses that commit.
+
+Integration of a card branch into its base is not part of the board. The
+local maintenance path is a session without a card: it runs under the
+project's own permissions, not under the card run guard. It reviews and
+commits the change in the card worktree, then fetches the card's submodule
+branch into the base checkout's submodule, merges the card branch into the base
+checkout and runs `git submodule update`.
+
 Use `complete_card` with `cardId` and `reason` after the audit. This records
 the decision with zero, one or several recorded commits for that review.
 A retry with the same reason returns the same decision. The action makes no
