@@ -2,9 +2,11 @@ import { after, afterEach, beforeEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 
+import { pinRange } from '../../src/node/workflow-submodule-history.js';
 import { workingContentRevision } from '../../src/node/project-graph/technical-context.js';
 import { commitWorktree, provisionWorktree, reviewCardCommit } from '../../src/node/workflow-worktree.js';
 
@@ -101,7 +103,7 @@ describe('submodule pins against the published remote (real git fixtures)', () =
     remote = path.join(root, 'lib.git');
     author = path.join(root, 'author');
     repoRoot = path.join(root, 'repo');
-    fs.writeFileSync(globalConfig, `[url "${remote}"]\n\tinsteadOf = ${LIB_URL}\n[uploadpack]\n\tallowAnySHA1InWant = true\n`);
+    fs.writeFileSync(globalConfig, `[url "${root}/"]\n\tinsteadOf = https://git.example.test/\n[uploadpack]\n\tallowAnySHA1InWant = true\n`);
     git(['init', '-q', '--bare', '-b', 'main', remote], root);
     git(['init', '-q', '-b', 'main', author], root);
     identify(author);
@@ -193,6 +195,122 @@ describe('submodule pins against the published remote (real git fixtures)', () =
     let reviewed = await review();
     assert.equal(reviewed.committable, false);
     assert.match(reviewed.reason, /deploy\.key/);
+  });
+
+  // A key that one commit adds and the next one deletes; returns the deleting commit.
+  function leakKey() {
+    commitFile(subDir, 'deploy.key', 'fixture\n');
+    git(['rm', '-q', '--', 'deploy.key'], subDir);
+    git(['commit', '-qm', 'remove the key'], subDir);
+    return git(['rev-parse', 'HEAD'], subDir);
+  }
+
+  function gitPath(name) {
+    return git(['rev-parse', '--path-format=absolute', '--git-path', name], subDir);
+  }
+
+  async function refusesTheKey(label) {
+    let reviewed = await review();
+    assert.equal(reviewed.committable, false, label);
+    assert.match(reviewed.reason, /deploy\.key/, label);
+  }
+
+  it('reads the recorded url without the replace refs a card shares with its base', async () => {
+    leakKey();
+    git(['clone', '-q', '--bare', subDir, path.join(root, 'other.git')], root);
+    git(['push', '-q', path.join(root, 'other.git'), 'HEAD:refs/heads/main'], subDir);
+    let recorded = git(['rev-parse', 'HEAD:.gitmodules'], repoRoot);
+    let forged = path.join(root, 'forged');
+    fs.writeFileSync(forged, `[submodule "${LIB}"]\n\tpath = ${LIB}\n\turl = https://git.example.test/other.git\n`);
+    git(['replace', recorded, git(['hash-object', '-w', forged], card.path)], card.path);
+    await refusesTheKey('replaced .gitmodules');
+  });
+
+  it('sees every commit of a range whatever the Git directory of the card says', async () => {
+    let start = git(['rev-parse', 'HEAD'], subDir);
+    let removed = leakKey();
+    let shallow = gitPath('shallow');
+    fs.writeFileSync(shallow, `${removed}\n`);
+    await refusesTheKey('shallow');
+    fs.rmSync(shallow);
+
+    fs.mkdirSync(path.dirname(gitPath('info/grafts')), { recursive: true });
+    fs.writeFileSync(gitPath('info/grafts'), `${removed} ${start}\n`);
+    await refusesTheKey('grafts');
+    fs.rmSync(gitPath('info/grafts'));
+
+    let calls = path.join(root, 'calls');
+    let recorder = path.join(root, 'recorder');
+    fs.writeFileSync(recorder, `#!/bin/sh\necho called >> '${calls}'\nexit 1\n`, { mode: 0o755 });
+    fs.writeFileSync(path.join(root, 'included'), '[diff]\n\torderFile = /missing\n[log]\n\tshowRoot = false\n');
+    fs.writeFileSync(gitPath('info/attributes'), '* diff=card\n');
+    git(['config', 'include.path', path.join(root, 'included')], subDir);
+    git(['config', 'diff.card.textconv', recorder], subDir);
+    git(['config', 'diff.external', recorder], subDir);
+    git(['config', 'core.alternateRefsCommand', recorder], subDir);
+    let range = await pinRange({ repoRoot, linkPath: LIB, dir: subDir, from: start, to: removed });
+    assert.equal(range.ok, false);
+    assert.match(range.reason, /deploy\.key/);
+    assert.equal(fs.existsSync(calls), false, 'no program of the card ran');
+  });
+
+  it('refuses a move whose commits a shallow clone lacks, and takes one it holds in full', async () => {
+    let from = git(['rev-parse', 'HEAD'], subDir);
+    publish('y.js', 'export const y = 1;\n');
+    let to = publish('z.js', 'export const z = 1;\n');
+    let clone = path.join(root, 'shallow-clone');
+    git(['clone', '-q', '--depth', '1', `file://${remote}`, clone], root);
+    git(['fetch', '-q', '--depth', '1', 'origin', from], clone);
+    let lacking = await pinRange({ repoRoot, linkPath: LIB, dir: clone, from, to });
+    assert.equal(lacking.ok, false);
+    assert.match(lacking.reason, /the clone is shallow.*git fetch --unshallow/);
+
+    git(['fetch', '-q', '--depth', '3', 'origin', 'main'], clone);
+    let last = publish('last.js', 'export const last = 1;\n');
+    git(['fetch', '-q', '--depth', '2', 'origin', 'main'], clone);
+    fs.writeFileSync(path.join(clone, '.git/shallow'), `${to}\n`);
+    let held = await pinRange({ repoRoot, linkPath: LIB, dir: clone, from: to, to: last });
+    assert.equal(held.ok, true, held.reason);
+    assert.deepEqual(held.paths, ['last.js']);
+  });
+
+  it('never asks for credentials: no askpass, no credential helper, ssh in batch mode', async () => {
+    checkoutInCard(publish(SOURCE, 'export const policy = 1;\n'));
+    let calls = path.join(root, 'calls');
+    let recorder = path.join(root, 'recorder');
+    fs.writeFileSync(recorder, `#!/bin/sh\necho "$0 $@" >> '${calls}'\nexit 1\n`, { mode: 0o755 });
+    let server = http.createServer((_request, response) => {
+      response.writeHead(401, { 'WWW-Authenticate': 'Basic realm="fixture"' }).end();
+    });
+    await new Promise(resolve => server.listen(0, '127.0.0.1', () => resolve(undefined)));
+    let { port } = /** @type {import('node:net').AddressInfo} */ (server.address());
+    let saved = { ...process.env };
+    try {
+      Object.assign(process.env, { GIT_ASKPASS: recorder, SSH_ASKPASS: recorder, SSH_ASKPASS_REQUIRE: 'force' });
+      delete process.env.GIT_SSH_COMMAND;
+      fs.writeFileSync(globalConfig, [
+        `[url "http://127.0.0.1:${port}/"]`, '\tinsteadOf = https://git.example.test/',
+        '[credential]', `\thelper = ${recorder}`,
+        '[core]', `\taskPass = ${recorder}`, `\tsshCommand = ${recorder}`, '',
+      ].join('\n'));
+      let https = await review();
+      assert.equal(https.committable, false);
+      assert.match(https.reason, /cannot read the published commits/);
+      assert.equal(fs.existsSync(calls), false, 'nothing was asked');
+
+      recordUrl(repoRoot, 'ssh://git@git.example.test/lib.git');
+      let ssh = await review();
+      assert.equal(ssh.committable, false);
+      let lines = fs.readFileSync(calls, 'utf8').trim().split('\n');
+      assert.ok(lines.length > 0 && lines.every(line => line.includes('-o BatchMode=yes')), lines.join('\n'));
+    } finally {
+      for (let name of ['GIT_ASKPASS', 'SSH_ASKPASS', 'SSH_ASKPASS_REQUIRE', 'GIT_SSH_COMMAND']) {
+        if (saved[name] === undefined) delete process.env[name];
+        else process.env[name] = saved[name];
+      }
+      server.closeAllConnections();
+      await new Promise(resolve => server.close(resolve));
+    }
   });
 
   it('names a pin that drops commits of the current pin as a rewind', async () => {

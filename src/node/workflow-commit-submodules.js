@@ -5,7 +5,7 @@ import { isCommitForbiddenPath } from './workflow-commit-policy.js';
 import {
   changedPaths, sameFileSet, scratchTreeOf, stagedPaths, stageManifest, withIndexRollback,
 } from './workflow-commit-changes.js';
-import { PLAIN_HISTORY, droppedCommits, pinRangeRefusal } from './workflow-submodule-history.js';
+import { commitFiles, isAncestor, pinRange, plainGit } from './workflow-submodule-history.js';
 
 // Submodules of a card worktree. A dirty submodule names each changed file as `<submodule>/<file>`; a submodule
 // path alone is listed for a clean submodule whose pin moves or for its removal, and a submodule without a checkout
@@ -107,27 +107,19 @@ async function pinMoveOf(worktreePath, linkPath, repoRoot) {
   let to = head.stdout.trim();
   let from = earlier.pin;
   if (from === to) return { ok: true, pinMove: null };
-  let range = from
-    ? await git(['diff', '--no-renames', '--name-only', '-z', from, to], dir, { timeout: 10_000, env: PLAIN_HISTORY })
-    : await git(['ls-tree', '-r', '--name-only', '-z', to], dir, { timeout: 10_000, env: PLAIN_HISTORY });
-  let span = from ? `the range ${from}..${to} of submodule ${linkPath}` : `the content of new submodule ${linkPath} at ${to}`;
-  if (!range.ok) return { ok: false, reason: `cannot read ${span}: ${(range.stderr || '').trim()}` };
-  let files = range.stdout.split('\0').filter(Boolean);
   if (!from) {
-    let forbidden = files.filter(isCommitForbiddenPath);
-    if (forbidden.length) return { ok: false, reason: `forbidden paths in ${span}: ${forbidden.join(', ')}` };
-    return { ok: true, pinMove: { path: linkPath, from, to, paths: files } };
+    let content = await commitFiles(dir, linkPath, to);
+    if (!content.ok) return { ok: false, reason: content.reason };
+    let forbidden = content.paths.filter(isCommitForbiddenPath);
+    if (forbidden.length) return { ok: false, reason: `forbidden paths in the content of new submodule ${linkPath} at ${to}: ${forbidden.join(', ')}` };
+    return { ok: true, pinMove: { path: linkPath, from, to, paths: content.paths } };
   }
-  let refusal = await pinRangeRefusal({ repoRoot, linkPath, dir, from, to, files });
-  if (refusal) return { ok: false, reason: refusal };
-  let dropped = await droppedCommits(dir, from, to);
-  if (!dropped.ok) return { ok: false, reason: `cannot read the commits that ${span} drops: ${dropped.detail}` };
+  let range = await pinRange({ repoRoot, linkPath, dir, from, to });
+  if (!range.ok) return { ok: false, reason: range.reason };
+  let { paths, dropped } = range;
   return {
     ok: true,
-    pinMove: {
-      path: linkPath, from, to, paths: files,
-      ...(dropped.commits.length ? { rewind: true, dropped: dropped.commits } : {}),
-    },
+    pinMove: { path: linkPath, from, to, paths, ...(dropped.length ? { rewind: true, dropped } : {}) },
   };
 }
 
@@ -215,7 +207,7 @@ export async function reviewSubmodules(worktreePath, paths, named, repoRoot) {
  * @returns {Promise<string|null>}
  */
 async function commitRefusal(dir, sha, sub, message) {
-  let head = await git(['log', '-1', '--format=%P%x00%T%x00%B', sha], dir, { timeout: 5000 });
+  let head = await plainGit(['log', '-1', '--format=%P%x00%T%x00%B', sha], dir);
   if (!head.ok) return `cannot read commit ${sha} of submodule ${sub.path}`;
   let [parents, tree, body] = head.stdout.split('\0');
   if (parents.trim() !== sub.baseSha) return `commit ${sha} of submodule ${sub.path} does not follow the reviewed base ${sub.baseSha}`;
@@ -229,8 +221,7 @@ async function branchRefusal(dir, branch, target, sub) {
   if (!current.ok) return null;
   let previous = current.stdout.trim();
   if (previous === target) return null;
-  let ancestor = await git(['merge-base', '--is-ancestor', previous, target], dir, { timeout: 5000 });
-  return ancestor.ok ? null : `branch ${branch} in submodule ${sub.path} holds ${previous}, which is not an ancestor of ${target}; it was not moved`;
+  return await isAncestor(dir, previous, target) ? null : `branch ${branch} in submodule ${sub.path} holds ${previous}, which is not an ancestor of ${target}; it was not moved`;
 }
 
 async function planSubmoduleCommit(worktreePath, sub, message, branch) {
@@ -277,8 +268,7 @@ async function keepOnBranch(dir, branch, sha) {
   }
   let previous = current.stdout.trim();
   if (previous === sha) return { ok: true };
-  let ancestor = await git(['merge-base', '--is-ancestor', previous, sha], dir, { timeout: 5000 });
-  if (!ancestor.ok) return { ok: false, reason: `branch ${branch} is not an ancestor of the new commit; it was not moved` };
+  if (!await isAncestor(dir, previous, sha)) return { ok: false, reason: `branch ${branch} is not an ancestor of the new commit; it was not moved` };
   let moved = await git(['update-ref', ref, sha, previous], dir, { timeout: 5000 });
   return moved.ok ? { ok: true } : { ok: false, reason: `cannot move branch ${branch}: ${(moved.stderr || '').trim()}` };
 }
