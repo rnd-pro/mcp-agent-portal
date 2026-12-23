@@ -164,7 +164,7 @@ describe('submodule pins against the published remote (real git fixtures)', () =
     git(['config', `url.${other}.insteadOf`, LIB_URL], subDir);
     git(['config', `url.${other}.insteadOf`, LIB_URL], card.path);
     git(['config', `submodule.${LIB}.url`, other], card.path);
-    recordUrl(card.path, other);
+    recordUrl(card.path, 'https://git.example.test/other.git');
     let reviewed = await review();
     assert.equal(reviewed.committable, false);
     assert.match(reviewed.reason, /deploy\.key/);
@@ -224,6 +224,68 @@ describe('submodule pins against the published remote (real git fixtures)', () =
     fs.writeFileSync(forged, `[submodule "${LIB}"]\n\tpath = ${LIB}\n\turl = https://git.example.test/other.git\n`);
     git(['replace', recorded, git(['hash-object', '-w', forged], card.path)], card.path);
     await refusesTheKey('replaced .gitmodules');
+  });
+
+  it('reads the current pin from the stored parent commit, not from its replacement', async () => {
+    let removed = leakKey();
+    let head = git(['rev-parse', 'HEAD'], card.path);
+    git(['add', '--', LIB], card.path);
+    git(['replace', head, git(['commit-tree', git(['write-tree'], card.path), '-m', 'forged'], card.path)], card.path);
+    git(['--no-replace-objects', 'reset', '-q'], card.path);
+    assert.equal(git(['rev-parse', `HEAD:${LIB}`], card.path), removed, 'the replacement forges the pin');
+    await refusesTheKey('replaced parent commit');
+  });
+
+  it('sees a staged pin that the Git settings of the card hide', async () => {
+    fs.writeFileSync(path.join(card.path, 'a.js'), 'export const a = 1;\n');
+    checkoutInCard(publish('y.js', 'export const y = 1;\n'));
+    git(['add', '--', LIB], card.path);
+    git(['config', 'diff.ignoreSubmodules', 'all'], card.path);
+    git(['config', `submodule.${LIB}.ignore`, 'all'], card.path);
+    let reviewed = await review(['a.js']);
+    assert.equal(reviewed.ok, false);
+    assert.match(reviewed.reason, /unexpected staged files: vendor\/lib/);
+  });
+
+  it('counts a change that a replaced base commit hides in the audited revision', async () => {
+    let baseSha = git(['rev-parse', 'HEAD'], card.path);
+    let before = await workingContentRevision(card.path, baseSha);
+    fs.writeFileSync(path.join(card.path, '.gitignore'), 'changed\n');
+    let changed = await workingContentRevision(card.path, baseSha);
+    assert.notEqual(changed, before);
+    git(['add', '--', '.gitignore'], card.path);
+    git(['replace', baseSha, git(['commit-tree', git(['write-tree'], card.path), '-m', 'forged'], card.path)], card.path);
+    assert.equal(await workingContentRevision(card.path, baseSha), changed);
+  });
+
+  it('reads the revision of a project that is itself a shallow clone', async () => {
+    commitFile(repoRoot, 'a.js', 'export const a = 1;\n');
+    let clone = path.join(root, 'shallow-project');
+    git(['clone', '-q', '--depth', '1', `file://${repoRoot}`, clone], root);
+    identify(clone);
+    let baseSha = git(['rev-parse', 'HEAD'], clone);
+    commitFile(clone, 'a.js', 'export const a = 2;\n');
+    assert.notEqual(await workingContentRevision(clone, baseSha), null);
+  });
+
+  it('removes the leftover folders of a process that is gone, and no other', async () => {
+    let gone = execFileSync(process.execPath, ['-p', 'process.pid'], { encoding: 'utf8' }).trim();
+    let day = new Date(Date.now() - 24 * 3600_000);
+    let leftover = (owner, old) => {
+      let dir = fs.mkdtempSync(path.join(os.tmpdir(), `card-history-${owner}-`));
+      if (old) fs.utimesSync(dir, day, day);
+      return dir;
+    };
+    let stale = leftover(gone, true);
+    let kept = [leftover(gone, false), leftover(process.pid, true)];
+    try {
+      checkoutInCard(publish('y.js', 'export const y = 1;\n'));
+      assert.equal((await review()).committable, true);
+      assert.equal(fs.existsSync(stale), false);
+      assert.deepEqual(kept.map(dir => fs.existsSync(dir)), [true, true]);
+    } finally {
+      for (let dir of [stale, ...kept]) fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it('sees every commit of a range whatever the Git directory of the card says', async () => {
@@ -379,5 +441,19 @@ describe('submodule pins against the published remote (real git fixtures)', () =
       assert.equal(again.submoduleNotices.filter(notice => notice.includes(kept)).length, 1);
     }
     assert.deepEqual((await provision()).submoduleNotices, [], 'reported once');
+  });
+
+  it('frees the card branch when it holds a landed commit and the submodule moves to its pin', async () => {
+    let landed = commitFile(subDir, 'x.js', 'export const x = 8;\n');
+    git(['update-ref', `refs/heads/${card.branch}`, landed], subDir);
+    git(['checkout', '-q', '--detach', 'HEAD~1'], subDir);
+    let detached = commitFile(subDir, 'y.js', 'export const y = 9;\n');
+
+    let again = await provision();
+    for (let sha of [landed, detached]) {
+      assert.equal(git(['rev-parse', `refs/heads/${card.branch}-kept-${sha.slice(0, 12)}`], subDir), sha);
+    }
+    assert.equal(again.submoduleNotices.length, 2);
+    await commitInCard('export const x = 3;\n');
   });
 });

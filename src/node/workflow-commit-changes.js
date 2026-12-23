@@ -2,7 +2,7 @@ import { copyFile, mkdtemp, rm } from 'node:fs/promises';
 import { lstatSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { git } from './git-command.js';
+import { plainGit } from './git-command.js';
 
 // Git change reading and staging shared by the /commit gate and its submodule step. A review stages the manifest on a
 // scratch copy of the checkout's index, so it never changes what the user staged. Only the commit step stages on the
@@ -20,7 +20,7 @@ function changeKind(code) {
  * @returns {Promise<{ ok: boolean, entries: { path: string, kind: string }[], detail?: string }>}
  */
 export async function changedPaths(worktreePath) {
-  let status = await git(['status', '--porcelain=v1', '-z', '--untracked-files=all'], worktreePath, { timeout: 10_000 });
+  let status = await plainGit(['status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignore-submodules=none'], worktreePath, { timeout: 10_000 });
   if (!status.ok) return { ok: false, entries: [], detail: (status.stderr || '').trim() };
   let records = status.stdout.split('\0');
   let entries = new Map();
@@ -58,13 +58,13 @@ export function splitChangedPaths(entries, manifest) {
  * @returns {Promise<{ ok: boolean, paths?: string[], detail?: string }>} the paths in the index that differ from HEAD
  */
 export async function stagedPaths(worktreePath, env = null) {
-  let res = await git(['diff', '--cached', '--no-renames', '--name-only', '-z'], worktreePath, { timeout: 10_000, env });
+  let res = await plainGit(['diff', '--cached', '--no-renames', '--name-only', '-z', '--ignore-submodules=none'], worktreePath, { timeout: 10_000, env });
   if (!res.ok) return { ok: false, detail: (res.stderr || '').trim() };
   return { ok: true, paths: res.stdout.split('\0').filter(Boolean) };
 }
 
 async function indexFileOf(checkoutPath) {
-  let located = await git(['rev-parse', '--path-format=absolute', '--git-path', 'index'], checkoutPath, { timeout: 5000 });
+  let located = await plainGit(['rev-parse', '--path-format=absolute', '--git-path', 'index'], checkoutPath, { timeout: 5000 });
   if (!located.ok) return { ok: false, reason: `cannot locate the git index: ${(located.stderr || '').trim()}` };
   return { ok: true, file: located.stdout.trim() };
 }
@@ -141,7 +141,7 @@ function onDisk(worktreePath, file) {
 
 async function indexedPaths(worktreePath, paths, env) {
   if (!paths.length) return { ok: true, paths: new Set() };
-  let res = await git(['ls-files', '-z', '--', ...paths], worktreePath, { timeout: 10_000, env });
+  let res = await plainGit(['ls-files', '-z', '--', ...paths], worktreePath, { timeout: 10_000, env });
   if (!res.ok) return { ok: false, reason: `git ls-files failed: ${(res.stderr || '').trim()}` };
   return { ok: true, paths: new Set(res.stdout.split('\0').filter(Boolean)) };
 }
@@ -159,10 +159,10 @@ export async function stageManifest(worktreePath, paths, env = null) {
   if (!indexed.ok) return { ok: false, reason: indexed.reason };
   let addable = paths.filter(file => indexed.paths.has(file) || onDisk(worktreePath, file));
   if (addable.length) {
-    let add = await git(['add', '--', ...addable], worktreePath, { env });
+    let add = await plainGit(['add', '--', ...addable], worktreePath, { timeout: 120_000, env });
     if (!add.ok) return { ok: false, reason: `git add failed: ${(add.stderr || '').trim()}` };
   }
-  let tree = await git(['write-tree'], worktreePath, { timeout: 10_000, env });
+  let tree = await plainGit(['write-tree'], worktreePath, { timeout: 10_000, env });
   if (!tree.ok) return { ok: false, reason: `git write-tree failed: ${(tree.stderr || '').trim()}` };
   return { ok: true, tree: tree.stdout.trim() };
 }

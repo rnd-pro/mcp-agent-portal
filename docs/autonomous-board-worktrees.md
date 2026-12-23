@@ -108,7 +108,9 @@ commits that the submodule's remote already publishes on a branch or tag are
 exempt. The host reads that remote itself, at the https or ssh URL that the
 commit of the base checkout records in `.gitmodules`; refs, URLs and Git settings
 of the card are not used. Git asks for no password, credential helper or SSH
-prompt there, so a private https remote cannot be read. When the remote cannot be read, every commit is checked
+prompt there, so a private https remote cannot be read. The Git reads behind the
+audited revision, the review, the commit and the delivery ignore replace refs and
+grafts, and they list submodules that the Git settings hide. When the remote cannot be read, every commit is checked
 and the refusal says why. A pin that drops commits of the current pin is reported
 as a rewind in `warnings`. Forbidden paths and nested submodule
 changes refuse the review. A submodule without a checkout is refused. A git

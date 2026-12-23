@@ -1,7 +1,7 @@
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { git } from './git-command.js';
+import { git, plainGit } from './git-command.js';
 import { isCommitForbiddenPath } from './workflow-commit-policy.js';
 
 // Which commits a submodule pin moves to, and which of them its remote already publishes. A card can write its own
@@ -11,40 +11,10 @@ import { isCommitForbiddenPath } from './workflow-commit-policy.js';
 // is on.
 
 const REMOTE_TIMEOUT = 30_000;
+const SCRATCH_PREFIX = 'card-history-';
+const LEFTOVER_AGE = 3600_000;
 // Any other form reaches a local path, a helper command or an unencrypted host.
 const REMOTE_URL = /^(?:https:\/\/|ssh:\/\/|[\w.-]+@[\w.-]+:(?!:))[^\s]+$/;
-
-// The one environment of every Git call of this check: commits as they are stored, and no question to anyone.
-const PLAIN_ENV = Object.freeze({
-  GIT_NO_REPLACE_OBJECTS: '1',
-  GIT_GRAFT_FILE: os.devNull,
-  GIT_SHALLOW_FILE: os.devNull,
-  GIT_TERMINAL_PROMPT: '0',
-  GIT_ASKPASS: '',
-  SSH_ASKPASS: '',
-  SSH_ASKPASS_REQUIRE: 'never',
-  GCM_INTERACTIVE: 'never',
-});
-const PLAIN_CONFIG = [
-  'core.commitGraph=false',
-  'core.fsmonitor=false',
-  `core.hooksPath=${os.devNull}`,
-  'core.askPass=',
-  'credential.helper=',
-  'gc.auto=0',
-  'maintenance.auto=false',
-  'log.showRoot=true',
-].flatMap(setting => ['-c', setting]);
-
-/**
- * Runs Git for a check that must not believe or ask anyone.
- * @param {string[]} args
- * @param {string} cwd
- * @param {{ timeout?: number, env?: Record<string, string> }} [options]
- */
-export function plainGit(args, cwd, { timeout = 10_000, env = {} } = {}) {
-  return git([...PLAIN_CONFIG, ...args], cwd, { timeout, env: { ...env, ...PLAIN_ENV } });
-}
 
 function firstLine(result) {
   let line = (result.stderr || '').trim().split('\n')[0] || (result.killed ? 'timed out' : `exit code ${result.code}`);
@@ -62,6 +32,28 @@ async function recordedUrl(repoRoot, linkPath) {
     : { ok: false, detail: 'only an https or ssh url in the .gitmodules of the base checkout is read' };
 }
 
+function isRunning(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error.code !== 'ESRCH';
+  }
+}
+
+// A killed process leaves its temporary repository. The folder name carries the process id of its owner.
+async function removeLeftovers() {
+  let names = await fs.readdir(os.tmpdir()).catch(() => []);
+  for (let name of names) {
+    let owner = name.startsWith(SCRATCH_PREFIX) && name.slice(SCRATCH_PREFIX.length).match(/^(\d+)-/);
+    if (!owner || isRunning(Number(owner[1]))) continue;
+    let dir = path.join(os.tmpdir(), name);
+    let stat = await fs.lstat(dir).catch(() => null);
+    if (!stat?.isDirectory() || stat.uid !== process.getuid?.() || Date.now() - stat.mtimeMs < LEFTOVER_AGE) continue;
+    await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
 /**
  * Runs the callback with a Git runner in a temporary repository that holds the objects of the clone and nothing else of it.
  * @template {{ ok: boolean }} T
@@ -73,7 +65,8 @@ async function withHistory(dir, run) {
   let clone = await plainGit(['rev-parse', '--show-object-format', '--path-format=absolute', '--git-path', 'objects'], dir);
   if (!clone.ok) return { ok: false, detail: firstLine(clone) };
   let [format, objects] = clone.stdout.trim().split('\n');
-  let scratch = await fs.mkdtemp(path.join(os.tmpdir(), 'card-history-'));
+  await removeLeftovers();
+  let scratch = await fs.mkdtemp(path.join(os.tmpdir(), `${SCRATCH_PREFIX}${process.pid}-`));
   try {
     let created = await plainGit(['init', '-q', '--bare', '--template=', `--object-format=${format}`, scratch], scratch);
     if (!created.ok) return { ok: false, detail: firstLine(created) };

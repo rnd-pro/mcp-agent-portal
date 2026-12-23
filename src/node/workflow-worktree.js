@@ -1,7 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
-import { git } from './git-command.js';
+import { git, plainGit } from './git-command.js';
 import { checkTargetBranch, commitCardManifest } from './workflow-commit-gate.js';
 import { gitlinksOf } from './workflow-commit-submodules.js';
 import { isAncestor } from './workflow-submodule-history.js';
@@ -82,16 +82,16 @@ async function branchExists(repoRoot, branch) {
 
 async function refreshReusableWorktree({ worktreePath, branch, baseRef, baseSha }) {
   if (!baseRef || !baseSha) return false;
-  let currentBranch = await git(['rev-parse', '--abbrev-ref', 'HEAD'], worktreePath, { timeout: 5000 });
+  let currentBranch = await plainGit(['rev-parse', '--abbrev-ref', 'HEAD'], worktreePath, { timeout: 5000 });
   if (!currentBranch.ok || currentBranch.stdout.trim() !== branch) return false;
-  let head = await git(['rev-parse', 'HEAD'], worktreePath, { timeout: 5000 });
+  let head = await plainGit(['rev-parse', 'HEAD'], worktreePath, { timeout: 5000 });
   if (head.ok && head.stdout.trim() === baseSha) return false;
 
   await excludeLocalArtifacts(worktreePath);
-  let status = await git(['status', '--porcelain'], worktreePath, { timeout: 10_000 });
+  let status = await plainGit(['status', '--porcelain', '--ignore-submodules=none'], worktreePath, { timeout: 10_000 });
   if (!status.ok || status.stdout.trim()) return false;
 
-  let relation = await git(['rev-list', '--left-right', '--count', `${baseRef}...HEAD`], worktreePath, { timeout: 10_000 });
+  let relation = await plainGit(['rev-list', '--left-right', '--count', `${baseRef}...HEAD`], worktreePath, { timeout: 10_000, keepShallow: true });
   if (!relation.ok) return false;
   let [, aheadRaw] = relation.stdout.trim().split(/\s+/);
   let ahead = Number(aheadRaw);
@@ -185,10 +185,10 @@ async function submoduleState(worktreePath, subPath, branch) {
   let dir = path.join(worktreePath, subPath);
   let hasCheckout = await fs.access(path.join(dir, '.git')).then(() => true, () => false);
   if (!branch || !hasCheckout) return { dir, subPath, held: null, start: null, keep: false };
-  let head = await git(['rev-parse', 'HEAD'], dir, { timeout: 5000 });
-  let ref = await git(['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`], dir, { timeout: 5000 });
+  let head = await plainGit(['rev-parse', 'HEAD'], dir, { timeout: 5000 });
+  let ref = await plainGit(['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`], dir, { timeout: 5000 });
   let held = ref.ok ? ref.stdout.trim() : null;
-  let pin = await git(['rev-parse', '--verify', '--quiet', `:${subPath}`], worktreePath, { timeout: 5000 });
+  let pin = await plainGit(['rev-parse', '--verify', '--quiet', `:${subPath}`], worktreePath, { timeout: 5000 });
   let start = head.ok ? head.stdout.trim() : null;
   let keep = Boolean(held) && start === held && pin.ok && await isAncestor(dir, pin.stdout.trim(), held);
   return { dir, subPath, held, start, keep, pin: pin.stdout.trim() };
@@ -198,7 +198,7 @@ async function submoduleState(worktreePath, subPath, branch) {
 // the pin, and those of a detached HEAD, which no ref held. Returns what the card has to know.
 async function setAsideUnmerged({ dir, subPath, held, start, pin }, branch) {
   if (!start) return [];
-  let head = await git(['rev-parse', 'HEAD'], dir, { timeout: 5000 });
+  let head = await plainGit(['rev-parse', 'HEAD'], dir, { timeout: 5000 });
   if (head.stdout.trim() !== pin) return [`submodule ${subPath} could not be moved to its pin ${pin}; it stays at ${head.stdout.trim()}`];
   let notices = [];
   let keep = async (sha, freeBranch) => {
@@ -210,7 +210,7 @@ async function setAsideUnmerged({ dir, subPath, held, start, pin }, branch) {
       : 'no branch could be made for it, so save that commit before Git removes it'}`);
   };
   if (start !== held && !await isAncestor(dir, start, pin) && !(held && await isAncestor(dir, start, held))) await keep(start, false);
-  if (held && !await isAncestor(dir, held, pin) && !await isAncestor(dir, pin, held)) await keep(held, true);
+  if (held && !await isAncestor(dir, held, pin)) await keep(held, true);
   return notices;
 }
 
@@ -428,7 +428,7 @@ export async function preserveCardEvidence({ repoRoot, cardId, worktreePath, pat
 // branch's commits beyond base must be that commit alone. A retry without an approved commit is unchecked.
 async function branchMatchesApprovedCommit({ repoRoot, branch, baseRef, approvedCommit }) {
   if (!approvedCommit) return { ok: true };
-  let res = await git(['rev-list', `${baseRef}..${branch}`], repoRoot, { timeout: 10_000 });
+  let res = await plainGit(['rev-list', `${baseRef}..${branch}`], repoRoot, { timeout: 10_000, keepShallow: true });
   if (!res.ok) return { ok: false, detail: `git rev-list ${baseRef}..${branch} failed: ${(res.stderr || '').trim()}` };
   let ahead = res.stdout.split('\n').map(line => line.trim()).filter(Boolean);
   if (ahead.length !== 1 || ahead[0] !== approvedCommit) {
@@ -442,7 +442,7 @@ async function branchMatchesApprovedCommit({ repoRoot, branch, baseRef, approved
 // whose branch still holds unmerged commits. Resolves { ok:true, count } or { ok:false, detail }.
 export async function branchAheadOfBase({ repoRoot, branch, baseRef }) {
   if (!baseRef) return { ok: false, count: null, detail: 'no base ref to count against' };
-  let res = await git(['rev-list', '--count', `${baseRef}..${branch}`], repoRoot, { timeout: 10_000 });
+  let res = await plainGit(['rev-list', '--count', `${baseRef}..${branch}`], repoRoot, { timeout: 10_000, keepShallow: true });
   if (!res.ok) {
     return { ok: false, count: null, detail: `git rev-list ${baseRef}..${branch} failed: ${(res.stderr || res.stdout || '').trim() || 'unknown error'}` };
   }
@@ -524,7 +524,7 @@ async function heldWorkOf({ repoRoot, worktreePath, branch, baseRef, owner }) {
     return { code: 'branch', detail: 'the checked-out branch differs from the card record' };
   }
   // Include nested work even when the repository hides it with submodule.<name>.ignore.
-  let changes = await git([
+  let changes = await plainGit([
     'status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignore-submodules=none',
   ], worktreePath, { timeout: 10_000 });
   if (!changes.ok) return { code: 'unreadable', detail: changes.stderr.trim() || 'git status failed' };

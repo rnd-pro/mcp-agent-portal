@@ -1,11 +1,11 @@
 import { existsSync } from 'node:fs';
 import path from 'node:path';
-import { git } from './git-command.js';
+import { git, plainGit } from './git-command.js';
 import { isCommitForbiddenPath } from './workflow-commit-policy.js';
 import {
   changedPaths, sameFileSet, scratchTreeOf, stagedPaths, stageManifest, withIndexRollback,
 } from './workflow-commit-changes.js';
-import { commitFiles, isAncestor, pinRange, plainGit } from './workflow-submodule-history.js';
+import { commitFiles, isAncestor, pinRange } from './workflow-submodule-history.js';
 
 // Submodules of a card worktree. A dirty submodule names each changed file as `<submodule>/<file>`; a submodule
 // path alone is listed for a clean submodule whose pin moves or for its removal, and a submodule without a checkout
@@ -27,7 +27,7 @@ function hasCheckout(dir) {
  */
 export async function gitlinksOf(worktreePath, paths, env = null) {
   if (!paths.length) return { ok: true, paths: [] };
-  let res = await git(['ls-files', '--stage', '-z', '--', ...paths], worktreePath, { timeout: 10_000, env });
+  let res = await plainGit(['ls-files', '--stage', '-z', '--', ...paths], worktreePath, { timeout: 10_000, env });
   if (!res.ok) return { ok: false, reason: `git ls-files failed: ${(res.stderr || '').trim()}` };
   let links = res.stdout.split('\0').filter(line => line.startsWith(`${GITLINK_MODE} `))
     .map(line => line.slice(line.indexOf('\t') + 1));
@@ -79,7 +79,7 @@ export async function splitSubmoduleManifest(worktreePath, manifest) {
 // gate sees every other unrecorded repository.
 async function untrackedRepositories(worktreePath, manifest, linkSet) {
   if (!manifest.length) return { ok: true, dirs: [] };
-  let res = await git(['ls-files', '--others', '--directory', '--exclude-standard', '-z', '--', ...manifest], worktreePath, { timeout: 10_000 });
+  let res = await plainGit(['ls-files', '--others', '--directory', '--exclude-standard', '-z', '--', ...manifest], worktreePath, { timeout: 10_000 });
   if (!res.ok) return { ok: false, reason: `git ls-files failed: ${(res.stderr || '').trim()}` };
   let dirs = res.stdout.split('\0').filter(entry => entry.endsWith('/')).map(entry => entry.slice(0, -1))
     .filter(dir => !linkSet.has(dir) && hasCheckout(path.join(worktreePath, dir)));
@@ -87,7 +87,7 @@ async function untrackedRepositories(worktreePath, manifest, linkSet) {
 }
 
 async function committedPin(worktreePath, linkPath) {
-  let res = await git(['ls-tree', '-z', 'HEAD', '--', linkPath], worktreePath, { timeout: 10_000 });
+  let res = await plainGit(['ls-tree', '-z', 'HEAD', '--', linkPath], worktreePath, { timeout: 10_000 });
   if (!res.ok) return { ok: false, reason: `cannot read the committed pin of submodule ${linkPath}: ${(res.stderr || '').trim()}` };
   let match = res.stdout.split('\0').find(Boolean)?.match(/^(\d+) \S+ ([0-9a-f]+)\t/);
   return { ok: true, pin: match && match[1] === GITLINK_MODE ? match[2] : null };
@@ -100,7 +100,7 @@ async function committedPin(worktreePath, linkPath) {
 async function pinMoveOf(worktreePath, linkPath, repoRoot) {
   let dir = path.join(worktreePath, linkPath);
   if (!hasCheckout(dir)) return { ok: true, pinMove: null };
-  let head = await git(['rev-parse', 'HEAD'], dir, { timeout: 5000 });
+  let head = await plainGit(['rev-parse', 'HEAD'], dir, { timeout: 5000 });
   if (!head.ok) return { ok: false, reason: `cannot read the HEAD of submodule ${linkPath}` };
   let earlier = await committedPin(worktreePath, linkPath);
   if (!earlier.ok) return { ok: false, reason: earlier.reason };
@@ -161,7 +161,7 @@ async function reviewSubmodule(worktreePath, linkPath, named, repoRoot) {
   if (preStaged.paths.length) {
     return { ok: false, reason: `unexpected staged files in submodule ${linkPath}: ${preStaged.paths.join(', ')}` };
   }
-  let head = await git(['rev-parse', 'HEAD'], dir, { timeout: 5000 });
+  let head = await plainGit(['rev-parse', 'HEAD'], dir, { timeout: 5000 });
   if (!head.ok) return { ok: false, reason: `cannot read the HEAD of submodule ${linkPath}` };
   let staged = await scratchTreeOf(dir, paths);
   if (!staged.ok) return { ok: false, reason: `submodule ${linkPath}: ${staged.reason}` };
@@ -217,7 +217,7 @@ async function commitRefusal(dir, sha, sub, message) {
 }
 
 async function branchRefusal(dir, branch, target, sub) {
-  let current = await git(['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`], dir, { timeout: 5000 });
+  let current = await plainGit(['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`], dir, { timeout: 5000 });
   if (!current.ok) return null;
   let previous = current.stdout.trim();
   if (previous === target) return null;
@@ -229,7 +229,7 @@ async function planSubmoduleCommit(worktreePath, sub, message, branch) {
   if (!hasCheckout(dir)) {
     return { ok: false, revalidate: true, reason: `submodule ${sub.path} is not checked out; review its content again` };
   }
-  let head = await git(['rev-parse', 'HEAD'], dir, { timeout: 5000 });
+  let head = await plainGit(['rev-parse', 'HEAD'], dir, { timeout: 5000 });
   if (!head.ok) return { ok: false, reason: `cannot read the HEAD of submodule ${sub.path}` };
   let sha = head.stdout.trim();
   if (sha !== sub.baseSha) {
@@ -260,7 +260,7 @@ async function planSubmoduleCommit(worktreePath, sub, message, branch) {
 
 async function keepOnBranch(dir, branch, sha) {
   let ref = `refs/heads/${branch}`;
-  let current = await git(['rev-parse', '--verify', '--quiet', ref], dir, { timeout: 5000 });
+  let current = await plainGit(['rev-parse', '--verify', '--quiet', ref], dir, { timeout: 5000 });
   let zero = '0'.repeat(sha.length);
   if (!current.ok) {
     let created = await git(['update-ref', ref, sha, zero], dir, { timeout: 5000 });
@@ -285,7 +285,7 @@ async function commitSubmodule(worktreePath, sub, message, branch) {
     return { ok: true, committed: true };
   });
   if (!outcome.committed) return { ok: false, reason: outcome.reason };
-  let head = await git(['rev-parse', 'HEAD'], dir, { timeout: 5000 });
+  let head = await plainGit(['rev-parse', 'HEAD'], dir, { timeout: 5000 });
   let sha = head.stdout.trim();
   let altered = await commitRefusal(dir, sha, sub, message);
   if (altered) return { ok: false, revalidate: true, reason: `${altered}; a commit hook changed the reviewed content, nothing else was committed` };
@@ -304,14 +304,14 @@ async function commitSubmodule(worktreePath, sub, message, branch) {
  * @returns {Promise<string|null>} why the pin cannot be recovered, or null
  */
 export async function pinnedCommitRefusal(worktreePath, sub, message, branch) {
-  let pin = await git(['rev-parse', `HEAD:${sub.path}`], worktreePath, { timeout: 5000 });
+  let pin = await plainGit(['rev-parse', `HEAD:${sub.path}`], worktreePath, { timeout: 5000 });
   if (!pin.ok) return `cannot read the pin of submodule ${sub.path}`;
   let sha = pin.stdout.trim();
   let dir = path.join(worktreePath, sub.path);
   if (!hasCheckout(dir)) return `submodule ${sub.path} is not checked out; its pinned commit ${sha} cannot be verified`;
   let refusal = await commitRefusal(dir, sha, sub, message);
   if (refusal) return refusal;
-  let ref = await git(['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`], dir, { timeout: 5000 });
+  let ref = await plainGit(['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`], dir, { timeout: 5000 });
   if (!ref.ok || ref.stdout.trim() !== sha) return `branch ${branch} in submodule ${sub.path} does not hold the pinned commit ${sha}`;
   return null;
 }
@@ -358,7 +358,7 @@ export async function commitSubmodules({ worktreePath, submodules, message, bran
  */
 export async function treeDiffersOnlyAtPins(worktreePath, approvedTree, tree, pinPaths) {
   if (approvedTree === tree) return true;
-  let diff = await git(['diff-tree', '-r', '--name-only', '-z', approvedTree, tree], worktreePath, { timeout: 10_000 });
+  let diff = await plainGit(['diff-tree', '-r', '--name-only', '-z', '--ignore-submodules=none', approvedTree, tree], worktreePath, { timeout: 10_000 });
   if (!diff.ok) return false;
   let names = diff.stdout.split('\0').filter(Boolean);
   return names.length > 0 && names.every(name => pinPaths.includes(name));

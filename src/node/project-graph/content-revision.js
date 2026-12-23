@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { git } from '../git-command.js';
+import { plainGit } from '../git-command.js';
 
 // The revisions of a checkout that findings, audits and commit approvals are bound to.
 
@@ -21,10 +21,10 @@ export function sha256(text) {
  * @returns {Promise<{sha: string, dirty: boolean, digest: string|null, key: string}|null>} null outside git
  */
 export async function workingRevision(checkout) {
-  let head = await git(['rev-parse', 'HEAD'], checkout, { timeout: 5000 });
+  let head = await plainGit(['rev-parse', 'HEAD'], checkout, { timeout: 5000 });
   if (!head.ok) return null;
   let sha = head.stdout.trim();
-  let status = await git(['status', '--porcelain=v1', '-z', '--untracked-files=all'], checkout, { timeout: 15_000 });
+  let status = await plainGit(['status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignore-submodules=none'], checkout, { timeout: 15_000 });
   if (!status.ok) return null;
   if (!status.stdout) {
     return {
@@ -34,7 +34,7 @@ export async function workingRevision(checkout) {
       key: sha,
     };
   }
-  let diff = await git(['diff', 'HEAD', '--no-ext-diff', '--binary'], checkout, { timeout: 30_000 });
+  let diff = await plainGit(['diff', 'HEAD', '--no-ext-diff', '--no-textconv', '--binary'], checkout, { timeout: 30_000 });
   if (!diff.ok) return null;
   let untracked = status.stdout.split('\0')
     .filter(entry => entry.startsWith('?? ')).map(entry => entry.slice(3));
@@ -69,8 +69,8 @@ export async function workingRevision(checkout) {
  */
 export async function changedFiles(checkout, baseRef) {
   // A submodule pointer is another repository's change, not a file of this checkout.
-  let diff = await git(['diff', '--name-only', '-z', '--no-renames', '--relative', '--ignore-submodules=all', baseRef || 'HEAD'], checkout, { timeout: 15_000 });
-  let untracked = await git(['ls-files', '-z', '--others', '--exclude-standard'], checkout, { timeout: 15_000 });
+  let diff = await plainGit(['diff', '--name-only', '-z', '--no-renames', '--relative', '--ignore-submodules=all', baseRef || 'HEAD'], checkout, { timeout: 15_000 });
+  let untracked = await plainGit(['ls-files', '-z', '--others', '--exclude-standard'], checkout, { timeout: 15_000 });
   return [...new Set([diff, untracked].flatMap(result => (result.ok ? result.stdout.split('\0') : [])).filter(Boolean))];
 }
 
@@ -84,7 +84,7 @@ export async function changedFiles(checkout, baseRef) {
  * @returns {Promise<string|null>} null when the fork point cannot be resolved
  */
 export async function workingContentRevision(checkout, baseSha) {
-  let base = await git(['rev-parse', '--verify', '--quiet', `${baseSha}^{commit}`], checkout, { timeout: 5000 });
+  let base = await plainGit(['rev-parse', '--verify', '--quiet', `${baseSha}^{commit}`], checkout, { timeout: 5000 });
   if (!base.ok) return null;
   let baseRef = base.stdout.trim();
   let submodules = await changedSubmoduleDigests(checkout, baseRef);
@@ -126,9 +126,9 @@ async function dirtySubmoduleKeys(checkout, statusOutput) {
  * @returns {Promise<string[]|null>} null when a submodule's content cannot be read
  */
 export async function changedSubmoduleDigests(checkout, baseRef) {
-  let fork = await git(['merge-base', baseRef, 'HEAD'], checkout, { timeout: 5000 });
+  let fork = await plainGit(['merge-base', baseRef, 'HEAD'], checkout, { timeout: 5000, keepShallow: true });
   if (!fork.ok && fork.code !== 1) return null;
-  let raw = await git(['diff', '-z', '--raw', '--no-renames', '--no-abbrev', '--ignore-submodules=none', fork.stdout.trim() || baseRef], checkout, { timeout: 15_000 });
+  let raw = await plainGit(['diff', '-z', '--raw', '--no-renames', '--no-abbrev', '--ignore-submodules=none', fork.stdout.trim() || baseRef], checkout, { timeout: 15_000 });
   if (!raw.ok) return null;
   let records = raw.stdout.split('\0').filter(Boolean);
   let links = records.flatMap((record, index) => {
@@ -145,7 +145,7 @@ async function submoduleDigest(checkout, { path: name, basePin, pin }) {
   let dir = path.join(checkout, name);
   if (!await hasCheckout(dir)) return `${name}:absent:${pin}`;
   if (!basePin) {
-    let files = await git(['ls-files', '--cached', '--others', '--exclude-standard', '-z'], dir, { timeout: 15_000 });
+    let files = await plainGit(['ls-files', '--cached', '--others', '--exclude-standard', '-z'], dir, { timeout: 15_000 });
     return files.ok ? `${name}:added:${await contentRevision(files.stdout.split('\0').filter(Boolean), file => path.join(dir, file))}` : null;
   }
   let inner = await workingContentRevision(dir, basePin);

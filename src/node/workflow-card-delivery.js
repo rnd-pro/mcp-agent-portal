@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { CAP } from './server/principal.js';
-import { git } from './git-command.js';
+import { plainGit } from './git-command.js';
 import {
   checkPassed, isWakeDrivingReturn, normalizeRecoveryFlags, normalizeWorkflowCardInput,
   normalizeWorkflowTransitionEvent,
@@ -156,7 +156,7 @@ export function createCardDelivery(deps) {
 
   // The commit entry of a card's publication: the commit, its subject, paths and the approval it was made under.
   async function commitEntry({ wt, approvalId, sha, paths, submodules = [] }) {
-    let subject = await git(['log', '-1', '--format=%s', sha], wt.path);
+    let subject = await plainGit(['log', '-1', '--format=%s', sha], wt.path);
     return {
       sha,
       subject: subject.ok ? subject.stdout.trim() : null,
@@ -171,7 +171,7 @@ export function createCardDelivery(deps) {
   // The submodule commits a recovered parent commit pins: each pin names the commit made for that submodule.
   async function pinnedSubmodules(wt, approvalSubmodules) {
     return Promise.all(approvalSubmodules.map(async sub => {
-      let pin = await git(['rev-parse', `HEAD:${sub.path}`], wt.path);
+      let pin = await plainGit(['rev-parse', `HEAD:${sub.path}`], wt.path);
       return { path: sub.path, sha: pin.stdout.trim(), branch: wt.branch };
     }));
   }
@@ -196,7 +196,7 @@ export function createCardDelivery(deps) {
   // HEAD has the reviewed base as its parent, the reviewed staged tree and the reviewed message. Null otherwise.
   async function headCommitOfApproval(wt, approval, cardId) {
     if (!approval?.baseSha || !approval?.stagedTree || !approval?.message?.subject) return null;
-    let head = await git(['log', '-1', '--format=%H %P %T%x00%B'], wt.path);
+    let head = await plainGit(['log', '-1', '--format=%H %P %T%x00%B'], wt.path);
     if (!head.ok) return null;
     let [header, message] = head.stdout.split('\0');
     let [sha, parent, tree] = header.trim().split(' ');
@@ -220,11 +220,11 @@ export function createCardDelivery(deps) {
   async function recoverCommit(card, wt, revision) {
     let approval = card.metadata?.commitApproval;
     if (!approval) return { ok: true, commit: null };
-    let branch = await git(['symbolic-ref', '--short', 'HEAD'], wt.path);
+    let branch = await plainGit(['symbolic-ref', '--short', 'HEAD'], wt.path);
     if (!branch.ok || branch.stdout.trim() !== wt.branch) {
       return { ok: false, reason: 'the card is no longer on its reviewed branch' };
     }
-    let head = await git(['rev-parse', 'HEAD'], wt.path);
+    let head = await plainGit(['rev-parse', 'HEAD'], wt.path);
     if (!head.ok) return { ok: false, reason: 'cannot read the card HEAD' };
     if (head.stdout.trim() === (approval.baseSha ?? wt.baseSha)) return { ok: true, commit: null };
     let audit = commitAuditOf(card, getChecks(card.id), revision);
@@ -334,9 +334,9 @@ export function createCardDelivery(deps) {
         && entry.approvalId === commitApprovalId(approval) && Number(entry.at) >= Number(since)));
     let wt = cardWorktree(card);
     if (!matches || !wt?.branch) return false;
-    let branch = await git(['symbolic-ref', '--short', 'HEAD'], wt.path);
+    let branch = await plainGit(['symbolic-ref', '--short', 'HEAD'], wt.path);
     if (!branch.ok || branch.stdout.trim() !== wt.branch) return false;
-    let reachable = await git(['merge-base', '--is-ancestor', approval.committedSha, 'HEAD'], wt.path);
+    let reachable = await plainGit(['merge-base', '--is-ancestor', approval.committedSha, 'HEAD'], wt.path, { keepShallow: true });
     return reachable.ok;
   }
 
@@ -615,11 +615,11 @@ export function createCardDelivery(deps) {
       for (let raw of args.commitShas) {
         let sha = String(raw ?? '').trim().toLowerCase();
         if (!/^[0-9a-f]{7,40}$/.test(sha)) return { ok: false, error: 'invalid_commit_sha', cardId: card.id, sha: String(raw) };
-        let resolved = await git(['rev-parse', '--verify', `${sha}^{commit}`], repoRoot);
+        let resolved = await plainGit(['rev-parse', '--verify', `${sha}^{commit}`], repoRoot);
         if (!resolved.ok) return { ok: false, error: 'unknown_commit', cardId: card.id, sha };
         let fullSha = resolved.stdout.trim();
         if (!targetBranch) return { ok: false, error: 'no_target_branch', cardId: card.id, reason: 'the card records no target branch to verify the commit against' };
-        let reachable = await git(['merge-base', '--is-ancestor', fullSha, targetBranch], repoRoot);
+        let reachable = await plainGit(['merge-base', '--is-ancestor', fullSha, targetBranch], repoRoot, { keepShallow: true });
         if (!reachable.ok) return { ok: false, error: 'commit_not_on_target_branch', cardId: card.id, sha: fullSha, targetBranch };
         commits.push(fullSha);
       }
