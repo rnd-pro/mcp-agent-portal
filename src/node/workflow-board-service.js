@@ -13701,7 +13701,7 @@ export function createWorkflowBoardService(opts = {}) {
       sourceForPrincipal,
       textOrNull,
       asObject,
-      projectRuleOf: async (card, quote) => quotedProjectRule(card.projectId ? stateGraph.get(`projects/${card.projectId}`) : null, quote),
+      projectRuleOf: async (card, quote, repository) => quotedProjectRule(card.projectId ? stateGraph.get(`projects/${card.projectId}`) : null, quote, repository),
       previewPublication,
     };
   }

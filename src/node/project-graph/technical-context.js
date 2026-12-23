@@ -157,8 +157,16 @@ export async function workingContentRevision(checkout, baseSha) {
   if (!baseSha) return null;
   let base = await git(['rev-parse', '--verify', '--quiet', `${baseSha}^{commit}`], checkout, { timeout: 5000 });
   if (!base.ok) return null;
-  let files = (await changedFiles(checkout, base.stdout.trim())).sort();
-  let digests = await Promise.all(files.map(file => fs.readFile(path.join(checkout, file))
+  return contentRevision(await changedFiles(checkout, base.stdout.trim()), file => path.join(checkout, file));
+}
+
+/**
+ * @param {string[]} files
+ * @param {(file: string) => string} locate where the bytes of a file are read
+ * @returns {Promise<string>}
+ */
+export async function contentRevision(files, locate) {
+  let digests = await Promise.all([...files].sort().map(file => fs.readFile(locate(file))
     .then(body => `${file}:${sha256(body)}`, () => `${file}:deleted`)));
   return sha256(digests.join('\0')).slice(0, 12);
 }

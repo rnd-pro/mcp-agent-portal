@@ -1,6 +1,7 @@
-import { afterEach, beforeEach, describe, it } from 'node:test';
+import { afterEach, beforeEach, describe, it, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import fsPromises from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -28,7 +29,9 @@ describe('publication of an audited card preview', () => {
   let context;
   let service;
   let orchestrator = { principal: agentPrincipal({ slug: 'orchestrator' }) };
-  let permission = 'Mode: allowed within stated scope. Publish design previews to example/site without approval per preview.';
+  let ruleText = 'Publish design previews of Example to the existing demo host (example/site main, unlisted link) without approval per preview.';
+  let ruleEnd = 'Conditions: the rules of docs/previews.md, an independent audit before the host publishes. Exclusions: production deployment, other/site.';
+  let permission = `Design previews. Mode: allowed within stated scope. ${ruleText} ${ruleEnd}`;
   let album = {
     slug: 'card-album',
     title: 'Card album',
@@ -55,6 +58,29 @@ describe('publication of an audited card preview', () => {
         livePauseMs: 1,
       },
     });
+  }
+
+  function writeRules(...entries) {
+    fs.writeFileSync(context, [
+      '# Example',
+      'Design previews of example/site are described here.',
+      '## Agent Permissions',
+      'This section is the only record of standing permissions.',
+      ...entries.map(entry => `Agent Permissions · Owner 2026-01-02 · ${entry}`),
+      'Agent Permissions · Owner 2026-01-02 · Releases. Mode: ask before execution. Publish releases of example/site.',
+      '## Contracts',
+      `Agent Permissions · Owner 2026-01-02 · ${permission.replace('Design', 'Old design')}`,
+    ].join('\n\n'));
+  }
+
+  // The card starts from a commit that already holds the preview files.
+  function commitAsBase() {
+    gitIn(worktree, ['add', '-A']);
+    gitIn(worktree, ['commit', '-q', '-m', 'chore: add the preview']);
+    let card = service.getCard('card');
+    let metadata = structuredClone(card.metadata);
+    metadata.worktree.baseSha = gitIn(worktree, ['rev-parse', 'HEAD']);
+    stateGraph.commit([{ op: 'set', path: 'workflowCards/card', value: { ...card, metadata } }], 'test:base');
   }
 
   function put(files) {
@@ -91,11 +117,7 @@ describe('publication of an audited card preview', () => {
     });
     context = path.join(root, 'memory/workspace/example-project/context.md');
     fs.mkdirSync(path.dirname(context), { recursive: true });
-    fs.writeFileSync(context, [
-      '## Agent Permissions',
-      '- **Mode:** allowed within stated scope.\n  Publish design previews to `example/site` without approval per preview.',
-      '- Other pushes: ask before execution, whatever the repository is.',
-    ].join('\n'));
+    writeRules(permission);
     process.env.AGENT_PORTAL_MEMORY_ROOT = path.join(root, 'memory');
     stateGraph.commit([{ op: 'set', path: 'projects/example', value: { id: 'example', name: 'example-project' } }], 'test:project');
     site = createSiteFixture(root);
@@ -245,15 +267,164 @@ describe('publication of an audited card preview', () => {
       assert.match(answer.next, /needs_human/);
     };
     await denied(undefined);
-    await denied('example/site');
-    await denied('Owner: everything may be published to example/site without approval.');
-    await denied('Other pushes: ask before execution, whatever the repository is.');
-    fs.writeFileSync(context, `${permission}\n`);
-    assert.equal((await ask()).ok, true);
-    fs.writeFileSync(context, 'Publishing previews needs an answer of the owner.');
+    await denied('');
+    await denied(ruleText);
+    await denied(`Mode: allowed within stated scope. ${ruleText}`);
+    await denied(permission.replace('Design', 'Old design'));
+    await denied('Releases. Mode: ask before execution. Publish releases of example/site.');
+    writeRules(`${permission}\n\nSuspended until further notice.`);
+    await denied(permission);
+    writeRules(permission);
+    let answer = await ask({ ...album, permission: `Agent Permissions · Owner 2026-01-02 · ${permission}` });
+    assert.equal(answer.ok, true, answer.reason);
+    writeRules();
     await denied(permission);
     assert.equal((await ask({ remove: true, permission })).error, 'owner_decision_required');
     assert.equal(published().length, 1);
+  });
+
+  it('accepts only an allowing rule that names exactly this repository in its scope', async () => {
+    let denied = [
+      permission.replace('example/site', 'example/site-two'),
+      permission.replace('example/site', 'my-example/site'),
+      permission.replace('example/site', 'example/site/docs'),
+      permission.replace('example/site', 'example/site.docs'),
+      permission.replace('example/site main', 'the demo host').replace('other/site', 'example/site'),
+      permission.replace('example/site main', 'the demo host').replace('docs/previews.md', 'example/site'),
+      permission.replace('allowed within stated scope', 'prohibited'),
+      permission.replace('allowed within stated scope', 'ask before execution'),
+      permission.replace('stated scope.', 'stated scope after an answer of the owner.'),
+      permission.replace('Conditions:', 'Mode: ask before execution. Conditions:'),
+      permission.replace('Design previews.', 'Releases.'),
+      permission.replace('Design previews.', 'Design previews withdrawn.'),
+      `Other. Mode: prohibited. None.\n\n### Withdrawn\n\nAgent Permissions · Owner 2026-01-02 · ${permission}`,
+      `Other. Mode: prohibited. None.\n\nWithdrawn\n---\n\nAgent Permissions · Owner 2026-01-02 · ${permission}`,
+      `Other. Mode: prohibited. None.\n\n\`\`\`text\nAgent Permissions · Owner 2026-01-02 · ${permission}\n\`\`\``,
+      `Other. Mode: prohibited. None.\n\n~~~~\n~~~\nAgent Permissions · Owner 2026-01-02 · ${permission}\n~~~~`,
+      `Other. Mode: prohibited. None.\n\n<!--\nAgent Permissions · Owner 2026-01-02 · ${permission}\n-->`,
+      `Other. Mode: prohibited. None.\n\n<!-- not closed\nAgent Permissions · Owner 2026-01-02 · ${permission}`,
+      'Previews. Forbidden: never publish design previews to example/site without approval of the owner, whatever the case is.',
+      'Previews. Pushes to example/site need an explicit answer of the owner, every time and for everyone.',
+    ];
+    for (let entry of denied) {
+      writeRules(entry);
+      let quote = entry.split(' · ').at(-1).split(/\n+(?:```|~~~|-->)/)[0];
+      assert.equal((await ask({ ...album, permission: quote })).error, 'owner_decision_required', entry);
+    }
+    assert.equal(published().length, 0);
+  });
+
+  it('stops before the push when the rule, the settings or the audit are gone', async () => {
+    let revoke;
+    start({
+      gitWith: async (args, ...rest) => {
+        let result = await git(args, ...rest);
+        if (args[0] === 'commit') revoke();
+        return result;
+      },
+    });
+    let revocations = {
+      owner_decision_required: () => writeRules(),
+      feature_off: () => {
+        settings = { ...settings, enabled: false };
+      },
+      settings_changed: () => {
+        settings = { ...settings, branch: 'other' };
+      },
+      audit_required: () => stateGraph.commit([{ op: 'delete', path: 'workflowChecks/card' }], 'test:no-audit'),
+    };
+    for (let [code, action] of Object.entries(revocations)) {
+      revoke = action;
+      assert.equal((await ask()).error, code);
+      writeRules(permission);
+      settings = { ...site.settings };
+    }
+    assert.equal(published().length, 0);
+  });
+
+  it('refuses bytes that were in the folder only while it was copied', async () => {
+    let one = path.join(worktree, 'preview/one.webp');
+    let swapped = async () => {
+      let { lstat, mkdir } = fsPromises;
+      let body = fs.readFileSync(one);
+      mock.method(fsPromises, 'lstat', async (file, ...rest) => {
+        if (file === one) fs.writeFileSync(one, 'not audited');
+        return lstat(file, ...rest);
+      });
+      let restored = false;
+      mock.method(fsPromises, 'mkdir', async (dir, ...rest) => {
+        // The state graph makes its own folder on a timer; only the copy comes after the swapped bytes were read.
+        if (path.basename(path.dirname(dir)).startsWith('portal-preview-')) {
+          fs.writeFileSync(one, body);
+          restored = true;
+        }
+        return mkdir(dir, ...rest);
+      });
+      let answer = await ask();
+      mock.restoreAll();
+      assert.equal(restored, true);
+      assert.deepEqual(fs.readFileSync(one), body);
+      return answer.error;
+    };
+    assert.equal(await swapped(), 'audit_required');
+    commitAsBase();
+    put({ 'preview/two.webp': 'image two, again\0' });
+    await passAudit();
+    assert.equal(await swapped(), 'not_audited');
+    assert.equal(published().length, 0);
+    let answer = await ask();
+    assert.equal(answer.ok, true, answer.reason);
+  });
+
+  it('refuses a copy that changed while the site command ran', async () => {
+    let script = site.show('scripts/preview.mjs');
+    for (let change of ["fs.writeFileSync(source + '/one.webp', 'other');", 'fs.rmSync(source, { recursive: true });']) {
+      site.pushOther({
+        'scripts/preview.mjs': `${script}\n${change}`,
+      });
+      assert.equal((await ask()).error, 'copy_changed', change);
+    }
+    assert.equal(published().length, 0);
+  });
+
+  it('publishes an unchanged executable file', async () => {
+    fs.chmodSync(path.join(worktree, 'preview/one.webp'), 0o755);
+    commitAsBase();
+    put({ 'preview/two.webp': 'image two, again\0' });
+    await passAudit();
+    let answer = await ask();
+    assert.equal(answer.ok, true, answer.reason);
+  });
+
+  it('refuses a site checkout that pushes to more than one address', async () => {
+    gitIn(site.checkout, ['remote', 'set-url', '--add', '--push', 'origin', path.join(root, 'other/site.git')]);
+    gitIn(site.checkout, ['remote', 'set-url', '--add', '--push', 'origin', site.bare]);
+    let answer = await ask();
+    assert.equal(answer.error, 'site_unavailable');
+    assert.match(answer.reason, /more than one/);
+  });
+
+  it('publishes an unchanged file whose checkout differs from its blob', async () => {
+    put({ '.gitattributes': '*.txt text eol=crlf\n', 'preview/note.txt': 'one\r\ntwo\r\n' });
+    commitAsBase();
+    put({ 'preview/two.webp': 'image two, again\0' });
+    await passAudit();
+    let answer = await ask();
+    assert.equal(answer.ok, true, answer.reason);
+  });
+
+  it('refuses index flags that hide a change from the audit', async () => {
+    commitAsBase();
+    put({ 'preview/two.webp': 'image two, again\0' });
+    for (let flag of ['assume-unchanged', 'skip-worktree']) {
+      gitIn(worktree, ['update-index', `--${flag}`, 'preview/one.webp']);
+      await passAudit();
+      put({ 'preview/one.webp': 'not audited' });
+      assert.equal((await ask()).error, 'not_audited', flag);
+      put({ 'preview/one.webp': 'image one\0' });
+      gitIn(worktree, ['update-index', `--no-${flag}`, 'preview/one.webp']);
+    }
+    assert.equal(published().length, 0);
   });
 
   it('reads the rule from Team Memory in the cloud when it is configured', async () => {
@@ -261,10 +432,10 @@ describe('publication of an audited card preview', () => {
     let memory = {
       open: () => ({
         catalog: async () => new Map([[document, 'id']]),
-        documentByPath: async name => ({ path: name, text: `\\- ${permission}`, revision: '7' }),
+        documentByPath: async name => ({ path: name, text: `\ufeff\\#\\# Agent Permissions\r\n\r\nAgent Permissions · Owner 2026-01-02 · ${permission}\r\n`, revision: '7' }),
       }),
     };
-    let find = (project, quote = permission) => quotedProjectRule(project, quote, { memory });
+    let find = (project, quote = permission) => quotedProjectRule(project, quote, 'example/site', { memory });
     assert.deepEqual(await find({ name: 'example-project' }), { document, revision: '7', quote: permission });
     assert.equal(await find({ name: 'other' }), null);
     assert.equal(await find(null), null);
@@ -281,6 +452,31 @@ describe('publication of an audited card preview', () => {
     };
     for (let [text, label] of Object.entries(hits)) assert.equal(contentHit(text), label);
     assert.equal(contentHit('./icon@2x.png user@example.com https://site.example/home/page/'), null);
+    let id = 'x7Qe9aKp' + '2mN4';
+    let uuid = '01234567-89ab-cdef-0123-456789abcdef';
+    let filler = 'a1B2'.repeat(9);
+    let more = [
+      `{"api_key": "${filler}"}`, '{"password":"correct-horse-7"}', `client_secret=${filler}`, `{"clientSecret":"${filler}"}`, `db_password: '${filler}'`,
+      ['github', 'pat', filler].join('_'), ['sk', 'live', filler].join('_'), ['npm', filler].join('_'), ['GOCSPX', filler].join('-'),
+      `file://${['', 'Users', 'person'].join('/')}`, 'open ~/.config/tool', 'open "~/Documents/plan"', '/Volumes/Disk',
+      `https://demo.example.com/p/${id}/older/`, `href="/p/${id}/older/"`, `https://chat.example.com/chat/${uuid}`, `https://chat.example.com/public/artifacts/${uuid}`,
+      `glpat-${filler}`, ['hf', filler].join('_'), ['sbp', '0a1b2c3d'.repeat(5)].join('_'), ['whsec', filler].join('_'), `https://hooks.slack.com/services/T01/B02/${filler}`,
+      `//registry.example.com/:_authToken=${uuid}`, `aws_secret_access_key = ${filler}`, `{"SecretAccessKey":"${filler}"}`, `token: ${filler}`, `{"token":"${filler}"}`,
+      `-----BEGIN ${'ENCRYPTED'} PRIVATE KEY-----`, `Authorization: Basic ${filler}`, `{"Authorization":"Basic ${filler}"}`, 'postgres://app:pass@db.example.com/x',
+      'http://localhost:5173/', 'http://127.0.0.1:8080', 'http://192.168.1.20/', 'ws://10.0.0.5:9000', 'http://printer.local/',
+    ];
+    for (let text of more) assert.ok(contentHit(text), text);
+    let ordinary = [
+      'let base = "http://localhost"; /^localhost$/.test(host)', 'if (!~/x/.exec(y)) return ~/a/', 'import "~/components/a.js"',
+      'import "./p/PanelView/index.js"', 'https://www.example.org/p/release-2026-notes/', 'M10.1.2.3 4 10.20.30.40', '{"password":"Password"}', 'type="password" password:e.password', 'clientSecret = process.env.EXAMPLE_CLIENT_SECRET', 'refreshToken: tokens.refresh_token', 'token:e.nextToken()', 'token = tokens.next.value.toString()', 'Authorization: `Basic ${encoded}`', 'https://example.com:8080/@scope/a',
+    ];
+    for (let text of ordinary) assert.equal(contentHit(text), null, text);
+    for (let body of ['<p>person@company.io</p>\0', 'person@comp\0any.io', Buffer.from('mail person@company.io', 'utf16le')]) {
+      put({ 'preview/page.html': body });
+      await passAudit();
+      assert.match((await ask()).reason, /page\.html contains: email address/);
+    }
+    fs.rmSync(path.join(worktree, 'preview/page.html'));
     put({ 'preview/three.webp': `${secret}\0` });
     await passAudit();
     let answer = await ask();
@@ -365,6 +561,33 @@ describe('publication of an audited card preview', () => {
     assert.equal(answer.ok, true, answer.reason);
     assert.equal(fs.readFileSync(seen, 'utf8'), 'undefinedundefined');
     assert.equal(process.env.EXAMPLE_CONFIRM_PUSH, undefined);
+  });
+
+  it('gives the site command no other variables of the host', async () => {
+    let seen = path.join(root, 'seen-by-command');
+    site.pushOther({
+      'scripts/preview.mjs': `${site.show('scripts/preview.mjs')}\nfs.writeFileSync(${JSON.stringify(seen)}, JSON.stringify(process.env));`,
+    });
+    process.env.EXAMPLE_HOST_SECRET = 'value';
+    let answer = await ask();
+    delete process.env.EXAMPLE_HOST_SECRET;
+    assert.equal(answer.ok, true, answer.reason);
+    let env = JSON.parse(fs.readFileSync(seen, 'utf8'));
+    assert.equal(env.PATH, process.env.PATH);
+    assert.equal(env.EXAMPLE_HOST_SECRET, undefined);
+    assert.equal(env.AGENT_PORTAL_MEMORY_ROOT, undefined);
+  });
+
+  it('refuses invalid push variables and a name too long for the commit before the site runs', async () => {
+    let seen = path.join(root, 'command-ran');
+    settings = { ...site.settings, command: ['touch', seen] };
+    assert.equal((await ask({ ...album, slug: 'a'.repeat(60) })).error, 'invalid_slug');
+    assert.equal(fs.existsSync(seen), false);
+    for (let pushEnvironment of ['A=1', ['A'], null, { A: 1 }, { 'A B': '1' }, { GIT_DIR: '/x' }]) {
+      settings = { ...site.settings, pushEnvironment };
+      assert.match((await ask()).reason, /lacks.*pushEnvironment|pushEnvironment/, JSON.stringify(pushEnvironment));
+    }
+    assert.equal(published().length, 0);
   });
 
   it('names a command this host cannot start', async () => {

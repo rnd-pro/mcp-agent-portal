@@ -5,7 +5,7 @@ import { compactRedacted } from '../chat-events/redaction.js';
 import { git as runGit } from '../git-command.js';
 import { runProcessWithWatchdog } from '../ops/process.js';
 import { commitMessageRefusal } from '../workflow-commit-gate.js';
-import { ignoredFiles } from './preview-content.js';
+import { copiedContentHash, ignoredFiles } from './preview-content.js';
 import { PreviewRefusal } from './preview-refusal.js';
 
 // The host's path to a site repository: a temporary checkout of the freshly fetched branch, one change made and checked
@@ -16,6 +16,8 @@ const NETWORK_TIMEOUT_MS = 5 * 60_000;
 const COMMAND_TIMEOUT_MS = 30 * 60_000;
 const OUTPUT_LIMIT = 64 * 1024 * 1024;
 const REMOVED = 'removed';
+const COMMAND_VARIABLE = /^(?:PATH|HOME|USER|LANG|TMPDIR|TEMP|SystemRoot)$/;
+const PUSH_VARIABLE = /^(?!GIT_)[A-Z_][A-Z0-9_]*$/i;
 
 /**
  * @typedef {{ enabled: boolean, checkout: string, branch: string, command: string[], paths: string[], pushEnvironment?: Record<string, string> }} PreviewSettings
@@ -31,14 +33,17 @@ export function settingsRefusal(settings) {
   if (settings?.enabled !== true) return new PreviewRefusal('feature_off', 'preview publication is off on this host; the owner turns it on in the settings');
   let isText = value => typeof value === 'string' && value.trim() !== '';
   let isList = value => Array.isArray(value) && value.length > 0 && value.every(isText);
+  let isEnvironment = value => value !== null && typeof value === 'object' && !Array.isArray(value)
+    && Object.entries(value).every(([name, item]) => PUSH_VARIABLE.test(name) && typeof item === 'string');
   let valid = {
     checkout: isText(settings.checkout),
     branch: isText(settings.branch),
     command: isList(settings.command),
     paths: isList(settings.paths) && settings.paths.some(item => item.includes('{slug}')),
+    pushEnvironment: settings.pushEnvironment === undefined || isEnvironment(settings.pushEnvironment),
   };
   let missing = Object.keys(valid).filter(key => !valid[key]);
-  return missing.length ? new PreviewRefusal('not_configured', `preview publication lacks these settings: ${missing.join(', ')}`) : null;
+  return missing.length ? new PreviewRefusal('not_configured', `preview publication lacks these settings, or their value is invalid: ${missing.join(', ')}`) : null;
 }
 
 /**
@@ -64,8 +69,10 @@ export function createSiteRepository({ git = runGit } = {}) {
    * @returns {Promise<string>} `owner/name`
    */
   async function repositoryName({ checkout }) {
-    let url = await gitOrFail(['remote', 'get-url', '--push', 'origin'], checkout, 'site_unavailable', 'the configured site checkout has no origin');
-    return url.trim().replace(/(?:\.git)?\/*$/, '').split(/[/:]/).slice(-2).join('/');
+    let urls = await gitOrFail(['remote', 'get-url', '--push', '--all', 'origin'], checkout, 'site_unavailable', 'the configured site checkout has no origin');
+    let url = urls.trim();
+    if (url.includes('\n')) throw new PreviewRefusal('site_unavailable', 'the origin of the site checkout pushes to more than one address');
+    return url.replace(/(?:\.git)?\/*$/, '').split(/[/:]/).slice(-2).join('/');
   }
 
   async function fetchBranch({ checkout, branch }) {
@@ -94,6 +101,7 @@ export function createSiteRepository({ git = runGit } = {}) {
     ];
     let { stdout } = await runProcessWithWatchdog(program, [...args, request.kind, `--slug=${request.slug}`, ...input], {
       cwd: dir,
+      env: Object.fromEntries(Object.entries(process.env).filter(([name]) => COMMAND_VARIABLE.test(name))),
       collect: true,
       silent: true,
       timeoutMs: COMMAND_TIMEOUT_MS,
@@ -107,11 +115,8 @@ export function createSiteRepository({ git = runGit } = {}) {
     return link;
   }
 
-  async function commitChange(dir, base, allowed, request) {
+  async function commitChange(dir, base, allowed, subject, request) {
     let removal = request.kind === 'remove';
-    let subject = `feat(preview): ${removal ? 'remove' : 'publish'} ${request.slug}`;
-    let messageProblem = commitMessageRefusal({ subject });
-    if (messageProblem) throw new PreviewRefusal('invalid_slug', messageProblem);
     let trailers = [
       `Card: ${request.card}`,
       `Preview: ${request.slug}`,
@@ -131,11 +136,15 @@ export function createSiteRepository({ git = runGit } = {}) {
    * Brings one publication or removal to the site branch, once.
    * @param {PreviewSettings} settings
    * @param {SiteRequest} request
+   * @param {() => Promise<void>} assertAllowed throws when the publication may not be pushed any more
    * @returns {Promise<SiteResult>}
    */
-  async function deliver(settings, request) {
+  async function deliver(settings, request, assertAllowed) {
     let { checkout, branch, pushEnvironment } = settings;
     let { slug, card, link: knownLink } = request;
+    let subject = `feat(preview): ${request.kind} ${slug}`;
+    let messageProblem = commitMessageRefusal({ subject });
+    if (messageProblem) throw new PreviewRefusal('invalid_slug', messageProblem);
     let place = item => item.replaceAll('{slug}', slug);
     let own = settings.paths.filter(item => item.includes('{slug}')).map(place);
     let base = await fetchBranch(settings);
@@ -168,6 +177,9 @@ export function createSiteRepository({ git = runGit } = {}) {
     try {
       await gitOrFail(['worktree', 'add', '--detach', dir, base], checkout, 'site_unavailable', 'no clean checkout of the site could be made');
       let link = await runSiteCommand(settings, dir, request);
+      if (request.source && await copiedContentHash(request.source, request).catch(() => null) !== request.contentHash) {
+        throw new PreviewRefusal('copy_changed', 'the copied preview changed while the site command ran; ask again');
+      }
       let [dropped] = await ignoredFiles(dir, own);
       if (dropped) throw new PreviewRefusal('invalid_preview', `the site ignores this file name: ${dropped}`);
       await gitOrFail(['add', '-A'], dir, 'commit_failed', 'the prepared change cannot be staged');
@@ -179,7 +191,8 @@ export function createSiteRepository({ git = runGit } = {}) {
           repeated: true,
         };
       }
-      let commit = await commitChange(dir, base, settings.paths.map(place), request);
+      let commit = await commitChange(dir, base, settings.paths.map(place), subject, request);
+      await assertAllowed();
       let push = await git(['push', '--porcelain', 'origin', `${commit}:refs/heads/${branch}`], dir, {
         timeout: NETWORK_TIMEOUT_MS,
         env: pushEnvironment,
