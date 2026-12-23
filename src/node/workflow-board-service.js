@@ -6393,9 +6393,9 @@ export function createWorkflowBoardService(opts = {}) {
       usageShares: cardUsageShares(runs),
       workReviewFacts: projectReviewFacts({ ...card, events: context.byCard.get(card.id).events }, {
         scopeRevision,
-        verdictOf: run => auditRunVerdict(run, context.runtimeTasks),
+        verdictOf: run => finalAnswerFact(run, context.runtimeTasks, 'verdict', auditVerdict),
         requestOf: run => isOrchestratorRun(run)
-          ? nextStageRequest(workerFinalAnswerText(run, context.runtimeTasks)) : null,
+          ? finalAnswerFact(run, context.runtimeTasks, 'request', nextStageRequest) : null,
       }),
       routing: latestCardRouting(runs),
       refusals: cardRoutingRefusals(runs),
@@ -6594,20 +6594,47 @@ export function createWorkflowBoardService(opts = {}) {
   // tail. Pure read, never throws — the escalation parser must be resilient to missing state.
   function workerFinalAnswer(run, runtimeTasks) {
     let taskIds = new Set(uniqueArray(run.taskIds));
+    for (let chatId of answerChatIds(run, taskIds, runtimeTasks)) {
+      let answer = answerInChat(stateGraph.readChatSnapshot(chatId), taskIds);
+      if (answer) return { ...answer, chatId };
+    }
+    return eventTailAnswer(taskIds, runtimeTasks);
+  }
+
+  function answerChatIds(run, taskIds, runtimeTasks) {
     let chatIds = new Set([run.sessionChatId, run.chatId].map(textOrNull).filter(Boolean));
     for (let taskId of taskIds) {
       let task = runtimeTasks instanceof Map ? runtimeTasks.get(taskId) : null;
       let chatId = textOrNull(task?.chatId ?? task?.chat_id);
       if (chatId) chatIds.add(chatId);
     }
-    for (let chatId of chatIds) {
-      let chat = stateGraph.readChatSnapshot(chatId);
-      let messages = Array.isArray(chat?.messages) ? chat.messages : [];
-      let offset = messages.findLastIndex(msg => msg?.role === 'agent' && taskIds.has(msg.taskId));
-      let message = messages[offset];
-      let text = textOrNull(message?.text);
-      if (text) return { text, chatId, taskId: message.taskId, offset };
+    return chatIds;
+  }
+
+  function answerInChat(chat, taskIds) {
+    let messages = Array.isArray(chat?.messages) ? chat.messages : [];
+    let offset = messages.findLastIndex(msg => msg?.role === 'agent' && taskIds.has(msg.taskId));
+    let message = messages[offset];
+    let text = textOrNull(message?.text);
+    return text ? { text, taskId: message.taskId, offset } : null;
+  }
+
+  // What `parse` reads from the run's final answer. The board reads it for every finished run, so the parsed value
+  // is kept with the chat instead of the text.
+  function finalAnswerFact(run, runtimeTasks, name, parse) {
+    let taskIds = new Set(uniqueArray(run.taskIds));
+    let key = JSON.stringify([name, ...taskIds]);
+    for (let chatId of answerChatIds(run, taskIds, runtimeTasks)) {
+      let fact = stateGraph.chatFact(chatId, key, (chat) => {
+        let answer = answerInChat(chat, taskIds);
+        return answer && { value: parse(answer.text) };
+      });
+      if (fact) return fact.value;
     }
+    return parse(eventTailAnswer(taskIds, runtimeTasks)?.text ?? '');
+  }
+
+  function eventTailAnswer(taskIds, runtimeTasks) {
     for (let taskId of taskIds) {
       let task = runtimeTasks instanceof Map ? runtimeTasks.get(taskId) : null;
       let events = Array.isArray(task?.events) ? task.events : [];
