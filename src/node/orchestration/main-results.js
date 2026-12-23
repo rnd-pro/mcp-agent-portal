@@ -38,13 +38,14 @@ export function createMainResults({ childrenOf, runsOf, isMain, closedAs, asksOw
     return !closedAs(child) || workBelow(child).some(card => !closedAs(card));
   }
 
-  // When a card last closed, stopped or asked; null while its own orchestrator carries it on.
+  // When a card last closed, stopped or asked; null while its own orchestrator carries it on. A question counts from
+  // when it was asked: the later move into the decision lane is no news.
   function changedAt(card) {
     let { enteredColumnAt, orchestratorBlock, escalation } = card.metadata ?? {};
-    if (closedAs(card) || asksOwner(card)) return enteredColumnAt ?? card.updatedAt;
-    if (orchestratorBlock) return orchestratorBlock.at;
-    if (hasActiveEscalation(card) && escalation.kind === 'needs_human') return escalation.lastAt ?? card.updatedAt;
-    return null;
+    if (closedAs(card)) return enteredColumnAt ?? card.updatedAt;
+    let askedAt = hasActiveEscalation(card) && escalation.kind === 'needs_human' ? escalation.lastAt ?? card.updatedAt : null;
+    if (asksOwner(card)) return askedAt ?? enteredColumnAt ?? card.updatedAt;
+    return orchestratorBlock ? orchestratorBlock.at : askedAt;
   }
 
   // A child outcome that no turn of MAIN has read.
@@ -63,17 +64,21 @@ export function createMainResults({ childrenOf, runsOf, isMain, closedAs, asksOw
   }
 
   /**
-   * Whether a resting MAIN card only waits for child cards that are still at work.
+   * The wait of a resting MAIN card for child cards that are still open, or null. A child outcome its last turn has
+   * not read, or a newer input revision, ends it.
    * @param {object} card
-   * @returns {boolean}
+   * @returns {{at: number, titles: string[]}|null}
    */
-  function awaitsChildren(card) {
-    if (!isMain(card) || card.metadata?.orchestratorTurn || card.recoveryFlags?.includes('needs_resume')) return false;
+  function childWait(card) {
+    if (!isMain(card) || card.metadata?.orchestratorTurn || card.recoveryFlags?.includes('needs_resume')) return null;
     let turn = lastTurn(card);
-    return turn?.status === 'completed'
-      && (turn.inputRevision ?? null) === revisionOf(card)
-      && childrenOf(card.id).some(isOpen)
-      && !hasUnreadOutcome(card);
+    if (turn?.status !== 'completed' || (turn.inputRevision ?? null) !== revisionOf(card)) return null;
+    let open = childrenOf(card.id).filter(isOpen);
+    if (!open.length || hasUnreadOutcome(card)) return null;
+    return {
+      at: turn.completedAt,
+      titles: open.map(child => child.title),
+    };
   }
 
   /**
@@ -124,7 +129,7 @@ export function createMainResults({ childrenOf, runsOf, isMain, closedAs, asksOw
   }
 
   return {
-    awaitsChildren,
+    childWait,
     hasUnreadOutcome,
     pendingResult,
     resultOf,

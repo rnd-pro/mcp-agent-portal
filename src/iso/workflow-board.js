@@ -244,7 +244,7 @@ const CAPACITY_WAIT_LIFECYCLES = [
  * waiting. A capacity wait also carries Agent Pool's refusal `cause` (host_cpu, orchestrator_busy, ...),
  * its `attempts` and `message`. Pure and defensive — never throws on a partial card.
  * @param {object} card
- * @param {{ now?: number, inHumanLane?: boolean, isTerminal?: boolean, hasActiveRun?: boolean, maxBlockedAgeMs?: number, capacityWait?: object|null, auditPassed?: boolean, leaseExpired?: boolean, pendingResult?: {at: number}|null }} [opts]
+ * @param {{ now?: number, inHumanLane?: boolean, isTerminal?: boolean, hasActiveRun?: boolean, maxBlockedAgeMs?: number, capacityWait?: object|null, auditPassed?: boolean, leaseExpired?: boolean, pendingResult?: {at: number}|null, childWait?: {at: number, titles: string[]}|null }} [opts]
  *   inHumanLane: the card rests in the board's await_human column (resolved by the caller, which sees
  *   the board). isTerminal / hasActiveRun: caller-supplied so a settled or actively-running card is
  *   never reported as waiting. maxBlockedAgeMs: the dependency escalation horizon, for `dueAt`.
@@ -253,6 +253,7 @@ const CAPACITY_WAIT_LIFECYCLES = [
  *   (leaseExpired) and a live recovery.
  *   inHoldColumn: the card rests in the board's publish column, a stage that waits for an explicit commit.
  *   pendingResult: the delivered result of the card that the owner has not accepted yet.
+ *   childWait: the open child cards a resting MAIN card waits for; a `dependency` wait with cause `child_cards`.
  */
 // The wait class of a waiting record: what has to happen for the card to move again. Every class is a
 // wait, never a failure (a refused route is a failure and is listed apart).
@@ -436,6 +437,15 @@ function deriveWaitingRecord(card = {}, opts = {}) {
   // 9. A delivered result: the card stays open until the owner accepts it or asks for changes.
   if (opts.pendingResult) {
     return waitingRecord('acceptance', opts.pendingResult.at, null, 'owner', 'owner_action', wake);
+  }
+
+  // 10. Open child cards: a child that closes, stops or asks wakes the card with a return.
+  if (opts.childWait) {
+    return {
+      ...waitingRecord('dependency', opts.childWait.at, null, 'upstream', 'return', wake),
+      cause: 'child_cards',
+      message: opts.childWait.titles.join(', '),
+    };
   }
   return null;
 }

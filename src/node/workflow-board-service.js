@@ -2812,11 +2812,14 @@ export function createWorkflowBoardService(opts = {}) {
     });
   }
 
+  // Asked for many cards in each pass, so only the children are cloned, not the whole collection.
   function childCardsForParent(parentId) {
     let id = textOrNull(parentId);
     if (!id) return [];
-    return workCards()
-      .filter(card => textOrNull(card.parentCardId ?? card.parent_card_id) === id);
+    return Object.values(stateGraph.get('workflowCards') ?? {})
+      .filter(card => textOrNull(card.parentCardId ?? card.parent_card_id) === id
+        && !isInternalOperationCard(card) && !isDiscussionCard(card))
+      .map(clone);
   }
 
   function descendantCardsOf(rootId) {
@@ -6478,17 +6481,20 @@ export function createWorkflowBoardService(opts = {}) {
     let hasActiveRun = opts.hasActiveRun;
     if (hasActiveRun === undefined) hasActiveRun = Boolean(activeRunForCard(card.id));
     let entry = opts.queueEntry === undefined ? liveQueueEntryForCard(board.id, card.id) : opts.queueEntry;
+    let isTerminal = opts.isTerminal ?? classifier.isTerminal(card.columnId);
+    let rests = !isTerminal && !hasActiveRun;
     let waiting = deriveWorkflowWaiting(card, {
       now: opts.now ?? now(),
       inHumanLane: Boolean(humanLaneId) && card.columnId === humanLaneId,
       inHoldColumn: Boolean(publishColumnId) && card.columnId === publishColumnId,
-      isTerminal: opts.isTerminal ?? classifier.isTerminal(card.columnId),
+      isTerminal,
       hasActiveRun: Boolean(hasActiveRun),
       maxBlockedAgeMs: MAX_BLOCKED_AGE_MS,
       capacityWait: entry?.capacityWait ?? null,
       auditPassed: auditPassedFor(card.id),
       leaseExpired: leaseExpiredAt(card.id, opts.now ?? now()),
-      pendingResult: mainResults.pendingResult(card),
+      pendingResult: rests ? mainResults.pendingResult(card) : null,
+      childWait: rests ? mainResults.childWait(card) : null,
     });
     if (waiting?.reason !== 'dependency') return waiting;
     let upstream = cardDependsOn(card).flatMap(dep => {
@@ -9840,7 +9846,7 @@ export function createWorkflowBoardService(opts = {}) {
           if (card.boardId !== board.id) continue;
           // The re-engagement driver owns returns, including their backoff, even in the ready column.
           if (hasActiveEscalation(card) || hasQueuedActionableReturn(card) || card.metadata?.orchestratorBlock) continue;
-          if (mainResults.awaitsChildren(card) || mainResults.pendingResult(card)) continue;
+          if (mainResults.childWait(card) || mainResults.pendingResult(card)) continue;
           // The release tick starts a card that waits for a dependency.
           if (card.lifecycle === 'blocked' && !card.metadata?.dependencyDecision) continue;
           // The release tail closes a card whose commit decision still holds; only new input asks for a turn.

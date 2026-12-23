@@ -401,46 +401,52 @@ describe('the result of a MAIN task on its row', () => {
   });
 });
 
-describe('a delivered MAIN card that waits for the owner', () => {
-  function stall(harness) {
-    harness.clock.value += DAY;
-    return {
-      frozen: harness.service.auditBoardLiveness(harness.board.id).frozen.map(item => item.cardId),
-      escalated: harness.service.escalateStaleCards(harness.board.id).escalated.map(item => item.cardId),
-    };
-  }
+function stall(harness) {
+  harness.clock.value += DAY;
+  return {
+    frozen: harness.service.auditBoardLiveness(harness.board.id).frozen.map(item => item.cardId),
+    escalated: harness.service.escalateStaleCards(harness.board.id).escalated.map(item => item.cardId),
+  };
+}
 
-  async function assertRests(harness, turns) {
-    let waiting = harness.service.cardWaiting(MAIN);
-    assert.deepEqual([waiting?.reason, waiting?.waitClass, waiting?.owner], ['acceptance', 'approval', 'owner']);
-    assert.deepEqual(stall(harness), {
-      frozen: [],
-      escalated: [],
-    });
-    for (let day = 0; day < 2; day++) {
-      harness.clock.value += DAY;
-      await harness.tick();
-    }
-    await harness.poll();
-    assert.equal(harness.turns().length, turns);
-    assert.equal(hasActiveEscalation(harness.card()), false);
+// With recovery on, an escalation starts a turn.
+function recoverAlone(harness) {
+  harness.service.updateWorkflowBoard({
+    patch: {
+      automation: {
+        recovery: 'auto',
+      },
+    },
+    actor: 'test',
+    reason: 'test',
+  });
+}
+
+async function assertRests(harness, turns, [reason, waitClass, owner]) {
+  let waiting = harness.service.cardWaiting(MAIN);
+  assert.deepEqual([waiting?.reason, waiting?.waitClass, waiting?.owner], [reason, waitClass, owner]);
+  let { frozen, escalated } = stall(harness);
+  assert.equal(frozen.includes(MAIN), false);
+  assert.equal(escalated.includes(MAIN), false);
+  for (let day = 0; day < 2; day++) {
+    harness.clock.value += DAY;
+    await harness.tick();
   }
+  await harness.poll();
+  assert.equal(harness.turns().length, turns);
+  assert.equal(hasActiveEscalation(harness.card()), false);
+}
+
+describe('a delivered MAIN card that waits for the owner', () => {
+  const ACCEPTANCE = ['acceptance', 'approval', 'owner'];
 
   it('is not a stall, also after a restart, and its row keeps the review status and notification', async () => {
     let harness = await delivered();
-    harness.service.updateWorkflowBoard({
-      patch: {
-        automation: {
-          recovery: 'auto',
-        },
-      },
-      actor: 'test',
-      reason: 'An escalation starts a turn.',
-    });
+    recoverAlone(harness);
     let turns = harness.turns().length;
     let { status, notification } = harness.row('T-1');
     assert.equal(status, 'Ready for Review');
-    await assertRests(harness, turns);
+    await assertRests(harness, turns, ACCEPTANCE);
     assert.deepEqual([harness.row('T-1').status, harness.row('T-1').notification], [status, notification]);
     await harness.close();
     harnesses = [];
@@ -449,7 +455,7 @@ describe('a delivered MAIN card that waits for the owner', () => {
       rows: [],
       dir: harness.dir,
     });
-    await assertRests(restarted, turns);
+    await assertRests(restarted, turns, ACCEPTANCE);
     assert.deepEqual([restarted.row('T-1').status, restarted.row('T-1').notification], [status, notification]);
   });
 
@@ -476,7 +482,7 @@ describe('a delivered MAIN card that waits for the owner', () => {
     }
   });
 
-  it('is still reported when the result is missing, of an older revision or turn, or no longer backed by its child cards', async () => {
+  it('is still reported when the result is missing or of an older revision or turn', async () => {
     let changes = {
       missing: harness => harness.patchCard(MAIN, { awaitingAcceptance: undefined }),
       'older revision': harness => harness.patchCard(MAIN, {
@@ -491,8 +497,12 @@ describe('a delivered MAIN card that waits for the owner', () => {
           runId: 'an-earlier-run',
         },
       }),
-      'open child': harness => harness.split(['late']),
-      'reopened child': harness => harness.patchCard('a', {}, { columnId: 'in-progress' }),
+      'child without an audit': harness => harness.sg.commit([
+        {
+          op: 'delete',
+          path: 'workflowChecks/a',
+        },
+      ], 'test'),
     };
     for (let [name, change] of Object.entries(changes)) {
       let harness = await delivered();
@@ -501,6 +511,151 @@ describe('a delivered MAIN card that waits for the owner', () => {
       assert.ok(frozen.includes(MAIN), name);
       assert.ok(escalated.includes(MAIN), name);
     }
+  });
+
+  it('waits for its child cards instead when one is added or reopened', async () => {
+    let changes = {
+      added: harness => harness.split(['late']),
+      reopened: harness => harness.patchCard('a', {}, { columnId: 'in-progress' }),
+    };
+    for (let [name, change] of Object.entries(changes)) {
+      let harness = await delivered();
+      await change(harness);
+      assert.equal(harness.service.cardWaiting(MAIN)?.cause, 'child_cards', name);
+    }
+  });
+
+  it('shows an independent audit of the card before the acceptance', async () => {
+    let harness = await delivered();
+    harness.patchCard(MAIN, {
+      independentAudit: {
+        status: 'pending',
+        requestedAt: 1,
+      },
+    });
+    assert.equal(harness.service.cardWaiting(MAIN).reason, 'audit_hold');
+  });
+});
+
+describe('a MAIN card that waits for its open child cards', () => {
+  const CHILDREN = ['dependency', 'dependency', 'upstream'];
+
+  it('is not a stall while a child is open, but a stuck child is', async () => {
+    let harness = await started();
+    recoverAlone(harness);
+    let turns = harness.turns().length;
+    await harness.poll();
+    let { status, stage } = harness.row('T-1');
+    harness.patchCard('a', {}, { columnId: 'ready' });
+    await harness.finish('a', 'Plan: build it.\nWORKFLOW_RESULT: completed\nNEXT_STAGE: execute');
+    await harness.tick();
+    assert.equal(harness.runOf('a').status, 'running');
+    await assertRests(harness, turns, CHILDREN);
+    assert.equal(status, 'In progress');
+    assert.equal(harness.row('T-1').status, status);
+    assert.doesNotMatch(`${stage} ${harness.row('T-1').stage}`, /dependency|Waiting/, 'the row names the work of the child cards');
+
+    let stuck = await started(['a']);
+    stuck.sg.commit([
+      {
+        op: 'set',
+        path: `workflowRuns/${stuck.runOf('a').id}`,
+        value: {
+          ...stuck.runOf('a'),
+          status: 'completed',
+          completedAt: stuck.clock.value++,
+        },
+      },
+    ], 'test');
+    stuck.patchCard('a', {
+      orchestratorTurn: undefined,
+    }, {
+      lifecycle: 'idle',
+      columnId: 'ready',
+    });
+    let { frozen, escalated } = stall(stuck);
+    assert.deepEqual([frozen, escalated], [['a'], ['a']]);
+  });
+
+  it('waits for child cards that wait for a person or are paused', async () => {
+    let harness = await started();
+    recoverAlone(harness);
+    harness.patchCard('b', {}, {
+      blockers: [WORKFLOW_PAUSE_REASON],
+    });
+    await harness.finish('a', 'ESCALATION_DETAIL: Which margin?\nWORKFLOW_RESULT: needs_human');
+    await harness.tick();
+    let turns = harness.turns().length;
+    assert.equal(harness.turns().at(-1).status, 'running', 'MAIN reads the question');
+    await harness.finish(MAIN, 'WAIT_FOR: a, b | the parts\nWORKFLOW_RESULT: completed');
+    await harness.tick();
+    await assertRests(harness, turns, CHILDREN);
+  });
+
+  it('wakes once for a closed child after a long wait and a restart', async () => {
+    let harness = await started(['a']);
+    recoverAlone(harness);
+    let turns = harness.turns().length;
+    await assertRests(harness, turns, CHILDREN);
+    await harness.close();
+    harnesses = [];
+
+    let restarted = open({
+      rows: [],
+      dir: harness.dir,
+    });
+    await assertRests(restarted, turns, CHILDREN);
+    restarted.closeChild('a');
+    assert.notEqual(restarted.service.cardWaiting(MAIN)?.cause, 'child_cards');
+    await restarted.tick();
+    await restarted.tick();
+    assert.equal(restarted.turns().length, turns + 1);
+  });
+
+  it('is reported when its last turn does not match the card or no child is open', async () => {
+    let changes = {
+      'older revision': harness => harness.patchCard(MAIN, {
+        tracker: {
+          ...harness.card().metadata.tracker,
+          workRevision: harness.card().metadata.tracker.revision + 1,
+        },
+      }),
+      'closed children': harness => harness.closeChild('a'),
+    };
+    for (let [name, change] of Object.entries(changes)) {
+      let harness = await started(['a']);
+      await change(harness);
+      let { frozen, escalated } = stall(harness);
+      assert.ok(frozen.includes(MAIN), name);
+      assert.ok(escalated.includes(MAIN), name);
+    }
+  });
+
+  it('reads only the child cards of a card, not the content of the whole board', async () => {
+    let harness = await delivered();
+    harness.readyCard('unrelated', { columnId: 'backlog' });
+    let reads = 0;
+    let cards = harness.sg.get('workflowCards');
+    let counted = Object.defineProperty({ ...cards.unrelated }, 'title', {
+      enumerable: true,
+      get() {
+        reads++;
+        return 'Unrelated';
+      },
+    });
+    let get = harness.sg.get;
+    harness.sg.get = function (path) {
+      return path === 'workflowCards' ? {
+        ...cards,
+        unrelated: counted,
+      } : get.call(this, path);
+    };
+    try {
+      assert.equal(harness.service.cardWaiting(MAIN).reason, 'acceptance');
+    } finally {
+      harness.sg.get = get;
+    }
+    assert.equal(reads, 0);
   });
 });
 
