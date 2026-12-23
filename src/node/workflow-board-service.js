@@ -12384,7 +12384,8 @@ export function createWorkflowBoardService(opts = {}) {
     let running = getRunsForCard(card.id).some(run => RUNNING_RUN_STATUSES.has(run.status));
     let action = textOrNull(board.columns.find(column => column.id === card.columnId)?.automation?.action);
     let orchestrateId = columnIdByAction(board, 'orchestrate');
-    let affectsWork = args.affectsWork !== false;
+    // An open question of the intake holds the card: it takes the new input, and no run starts before the answer.
+    let affectsWork = args.affectsWork !== false && !args.question;
     let ts = now();
     // A closed card always reopens: its result belongs to the older revision, even when a run still ends.
     let replan = Boolean(affectsWork && orchestrateId
@@ -12406,6 +12407,8 @@ export function createWorkflowBoardService(opts = {}) {
         fingerprint: textOrNull(args.fingerprint) ?? tracker.fingerprint ?? null,
       },
     };
+    if (args.question) metadata.escalation = args.question;
+    if (metadata.mainRequest && args.requestedProject !== undefined) metadata.requestedProject = args.requestedProject;
     if (wake) {
       metadata.ownerAnswer = {
         key: `receipt-${revision}`,

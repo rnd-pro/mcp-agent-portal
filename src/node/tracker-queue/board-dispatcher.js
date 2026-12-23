@@ -288,17 +288,27 @@ export function createBoardDispatcher(options) {
       ['Related tasks', relatedLine(task)],
       ['Stage text the owner wrote before the claim', task.ownerStage],
     ];
-    let added = contextFields.filter(name => name !== stageField && name !== cardFields.related && name !== cardFields.project);
-    let context = [
-      ...added.map(name => [name, String(task.fields[name] ?? '').trim()]),
-      ...rowContext,
-    ]
-      .filter(([, value]) => value)
-      .map(([name, value]) => `${name}: ${value}`);
     return [
       task.description,
-      ...context,
+      ...ownerInput(task),
+      ...contextLines(rowContext),
     ].filter(Boolean).join('\n\n');
+  }
+
+  function contextLines(entries) {
+    return entries.filter(([, value]) => value).map(([name, value]) => `${name}: ${value}`);
+  }
+
+  // The context the owner writes for the task, as the card description states it.
+  function ownerInput(task) {
+    let added = contextFields.filter(name => name !== stageField && name !== cardFields.related && name !== cardFields.project);
+    return contextLines(added.map(name => [name, String(task.fields[name] ?? '').trim()]));
+  }
+
+  // An open project question outlasts an edit of the row, unless the project is known now or the owner wrote new input.
+  function openProjectQuestion(card, task) {
+    let question = projects.stillOpen(card, rowValue(task, cardFields.project));
+    return question && ownerInput(task).every(line => card.body?.includes(line)) ? question : null;
   }
 
   // The card content a row states, for a new input revision.
@@ -310,6 +320,7 @@ export function createBoardDispatcher(options) {
       ...(resourceGroup ? { resourceGroup } : {}),
       ...(priority ? { priority } : {}),
       ...(acceptanceCriteria ? { acceptanceCriteria } : {}),
+      requestedProject: rowValue(task, cardFields.project) || null,
     };
   }
 
@@ -321,6 +332,7 @@ export function createBoardDispatcher(options) {
     cardContent,
     contextFields,
     resultDocumentOf: rowResultDocument,
+    openQuestionOf: openProjectQuestion,
   });
 
   function takeIntake(task, card) {

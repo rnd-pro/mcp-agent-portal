@@ -87,20 +87,42 @@ export function createRowProjects({
   function openQuestion(column, projectId) {
     if (column?.automation?.coordinator !== MAIN_SCOPE) return {};
     let names = unresolvedNames(projectId);
-    if (!names.length) return {};
+    return names.length ? { escalation: questionState(names) } : {};
+  }
+
+  function questionState(names) {
     let at = Date.now();
-    return {
-      escalation: normalizeWorkflowEscalationState({
-        lastEscalation: {
-          kind: 'needs_human',
-          detail: names.map(questionAbout).join(' '),
-          raisedBy: context.principal.label,
-          raisedAt: at,
-        },
-        firstAt: at,
-        lastAt: at,
-      }),
-    };
+    return normalizeWorkflowEscalationState({
+      lastEscalation: {
+        kind: 'needs_human',
+        detail: names.map(questionAbout).join(' '),
+        raisedBy: context.principal.label,
+        raisedAt: at,
+      },
+      firstAt: at,
+      lastAt: at,
+    });
+  }
+
+  // The card still waits for the answer to the question the intake asked: no run has read it.
+  function asksForProject(card) {
+    let escalation = card.metadata?.escalation;
+    return escalation?.kind === 'needs_human' && !escalation.lastRunId && Boolean(card.metadata?.requestedProject)
+      && !service.getRunsForCard(card.id).length;
+  }
+
+  /**
+   * The project question that stays open after a change of the row, about the project the row names now.
+   * @param {object} card
+   * @param {string|undefined} projectId the project text of the row now
+   * @returns {object|null} the escalation of the card, or null when no question is open or the project is known now
+   */
+  function stillOpen(card, projectId) {
+    if (!asksForProject(card)) return null;
+    let names = unresolvedNames(projectId);
+    if (!names.length) return null;
+    let same = names.join() === unresolvedNames(card.metadata.requestedProject).join();
+    return same ? card.metadata.escalation : questionState(names);
   }
 
   /**
@@ -109,10 +131,8 @@ export function createRowProjects({
    * @returns {boolean} whether the question was answered now
    */
   function answerWhenRegistered(card) {
-    let escalation = card.metadata?.escalation;
     let requested = card.metadata?.requestedProject;
-    if (escalation?.kind !== 'needs_human' || escalation.lastRunId || !requested) return false;
-    if (service.getRunsForCard(card.id).length || unresolvedNames(requested).length) return false;
+    if (!asksForProject(card) || unresolvedNames(requested).length) return false;
     let reply = service.replyToCard({
       boardId: card.boardId,
       cardId: card.id,
@@ -125,6 +145,7 @@ export function createRowProjects({
   return {
     assignment,
     openQuestion,
+    stillOpen,
     answerWhenRegistered,
   };
 }

@@ -30,8 +30,9 @@ describe('project of a tracker row before MAIN starts', () => {
     harness.remove();
   });
 
-  function start(project) {
+  function start(project, options = {}) {
     harness = createTrackerHarness({
+      ...options,
       rows: [
         {
           id: 'T-1',
@@ -108,6 +109,52 @@ describe('project of a tracker row before MAIN starts', () => {
     await tick();
     assert.equal(harness.pool.calls.length, 1);
     assert.match(harness.pool.calls[0].prompt, /Project named in the tracker: shop/);
+  });
+
+  it('keeps the question while the row changes and the project stays unknown', async () => {
+    start('docs');
+    await harness.poll();
+    await tick();
+    await harness.poll();
+    for (let patch of [{ title: 'Fix the guide' }, { priority: 'High' }, { status: 'Ready' }, { project: 'manual' }]) {
+      harness.editRow('T-1', patch);
+      await harness.settle();
+      await tick();
+      await harness.poll();
+      assertAsked(patch.project ? /"manual" is not a registered/ : /"docs" is not a registered/);
+    }
+    assert.equal(harness.service.getCard(CARD_ID).title, 'Fix the guide');
+    register('docs');
+    await harness.poll();
+    await tick();
+    assert.equal(harness.pool.calls.length, 0, 'the row no longer names this project');
+    register('manual');
+    await harness.poll();
+    await tick();
+    assert.equal(harness.pool.calls.length, 1);
+    assert.match(harness.pool.calls[0].prompt, /Project named in the tracker: manual/);
+  });
+
+  it('keeps the question when an edit arrives before the row shows it', async () => {
+    start('docs');
+    await harness.poll();
+    harness.editRow('T-1', { title: 'Fix the guide' });
+    await harness.settle();
+    await tick();
+    await harness.poll();
+    assertAsked(/"docs" is not a registered/);
+  });
+
+  it('starts MAIN when the owner writes new input for a project that stays unknown', async () => {
+    start('docs', { contextFields: ['input'] });
+    await harness.poll();
+    await tick();
+    await harness.poll();
+    harness.editRow('T-1', { input: 'It belongs to shop.' });
+    await harness.settle();
+    await tick();
+    assert.equal(harness.pool.calls.length, 1);
+    assert.match(harness.pool.calls[0].prompt, /It belongs to shop/);
   });
 
   it('starts MAIN on the owner answer', async () => {
