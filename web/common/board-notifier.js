@@ -24,6 +24,7 @@ const NOTIFICATION_WIDGET_TAG = 'notification-widget';
  */
 export function createBoardNotificationTracker() {
   let lastByBoard = new Map();
+  let outageCount = 0;
 
   return {
     /**
@@ -42,7 +43,7 @@ export function createBoardNotificationTracker() {
       let outages = previous ? missingClisOf(board).filter(provider => !known.has(provider)) : [];
       return [
         ...diffBoardTransitions(previous, board),
-        ...outages.map(buildMissingCliEvent),
+        ...outages.map(provider => buildMissingCliEvent(provider, ++outageCount)),
       ];
     },
 
