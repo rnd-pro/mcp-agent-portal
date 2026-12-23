@@ -3097,6 +3097,31 @@ priority: high
     assert.equal(settle('failed', 'Sandbox rejected the command', 5, 'Sandbox rejected the command').attemptCount, 5, 'a failure of the work spends its attempt');
   });
 
+  it('tells a parent about a failed child, not about one that waits for a provider limit', () => {
+    let returnsAfter = (id, taskError, recovery) => {
+      service.updateWorkflowBoard({ patch: { automation: { recovery } }, actor: 'test', reason: 'test' });
+      let make = (cardId, extra) => service.createOrUpdateCard({
+        id: cardId,
+        title: cardId,
+        columnId: 'in-progress',
+        projectId: 'agent-portal',
+        domain: 'backend',
+        owner: 'backend-engineer',
+        acceptanceCriteria: ['Edit src/iso'],
+        actor: 'test',
+        ...extra,
+      }).card;
+      let parent = make(`parent-${id}`);
+      let child = make(`child-${id}`, { parentCardId: parent.id });
+      seedTerminalRun({ card: child, runId: `run-${id}`, taskId: `task-${id}`, text: null, taskError });
+      service.reconcileWorkflowRuntimeTasks({ boardId: DEFAULT_WORKFLOW_BOARD_ID });
+      return (service.getCard(parent.id).metadata.returns ?? []).map(item => item.kind);
+    };
+    assert.deepEqual(returnsAfter('limited', "You've hit your session limit", 'auto'), []);
+    assert.deepEqual(returnsAfter('failed', 'Sandbox rejected the command', 'auto'), ['failed']);
+    assert.deepEqual(returnsAfter('manual', "You've hit your session limit", 'manual'), ['failed'], 'nothing restarts the child');
+  });
+
   it('stores a typed escalation from a terminal blocked run and emits an escalation event', () => {
     let { card } = service.createOrUpdateCard({
       title: 'Worker blocked on permission',

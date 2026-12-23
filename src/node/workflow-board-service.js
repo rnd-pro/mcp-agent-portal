@@ -8657,7 +8657,11 @@ export function createWorkflowBoardService(opts = {}) {
           // sees a child's completed|failed (or carried intermediate) result before a full-join wake.
           // Non-actionable progress/partial is skipped; deterministic eventId + coalesce dedup any
           // re-route. Owner op rides the SAME reconcile commit batch (ops below at the pass commit).
-          if (mintedReturn.actionable && textOrNull(latestCard.parentCardId)) {
+          // A child that hit a provider limit is waiting, not failed: it starts again by itself, so its parent is not told.
+          let waitsForLimit = nextStatus !== 'completed' && escalationDelta?.status === 'raised'
+            && normalizeWorkflowBoardAutomation(board.automation).recovery === 'auto'
+            && isProviderLimit(runErrorText(run, runtimeTasks));
+          if (mintedReturn.actionable && textOrNull(latestCard.parentCardId) && !waitsForLimit) {
             routeReturnToParent(latestCard.parentCardId, mintedReturn, currentNow, principal, ownerReturnDrafts);
           }
         }
