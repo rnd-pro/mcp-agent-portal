@@ -1,6 +1,7 @@
 import { after, afterEach, beforeEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -533,6 +534,24 @@ describe('/commit with a submodule in the card worktree (real git fixtures)', ()
     let result = await commit(reviewed.approval ?? null);
     assert.equal(result.ok, false);
     assert.equal(git(['rev-parse', 'HEAD'], card.path), parentBefore);
+  });
+
+  it('keeps the file-only revision of a card whose submodules did not change', async () => {
+    let sha256 = value => createHash('sha256').update(value).digest('hex');
+    let baseSha = git(['rev-parse', 'HEAD'], card.path);
+    writeFile(card.path, 'src/a.js', 'export const a = 2;\n');
+    writeFile(card.path, 'src/b.js', 'export const b = 1;\n');
+    let digests = [
+      `src/a.js:${sha256('export const a = 2;\n')}`,
+      `src/b.js:${sha256('export const b = 1;\n')}`,
+    ];
+    let fileOnly = sha256(digests.join('\0')).slice(0, 12);
+    assert.equal(await workingContentRevision(card.path, baseSha), fileOnly);
+
+    writeFile(subDir, 'x.js', 'export const x = 2;\n');
+    assert.notEqual(await workingContentRevision(card.path, baseSha), fileOnly);
+    git(['checkout', '-q', '--', 'x.js'], subDir);
+    assert.equal(await workingContentRevision(card.path, baseSha), fileOnly);
   });
 
   it('refuses a committed .env in a submodule with a staged pin and a named dirty file', async () => {
