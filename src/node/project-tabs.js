@@ -85,7 +85,7 @@ function defaultRemote(dir) {
  * @typedef {object} ProjectIdentity
  * @property {'resolved'|'unresolved'} status
  * @property {string|null} projectId the registry id when resolved
- * @property {'id'|'name'|'repository'|'remote'|null} via
+ * @property {'id'|'key'|'name'|'repository'|'remote'|null} via
  * @property {string|null} reason why it is unresolved: `ambiguous_name`, `name_conflicts_repository`,
  *   `ambiguous_repository`, `ambiguous_remote`, `unregistered_repository` or `no_match`
  * @property {string[]} candidates registry ids that matched when several did
@@ -165,11 +165,11 @@ export function createProjectTabs({
   }
 
   /**
-   * The registry project of a piece of work: its registry id; else a project name matching exactly one
-   * registry project (case-insensitive) that no repository match contradicts, or without a repository match the
-   * folder name of exactly one, which is also its Team Memory workspace name; else the registry project of
-   * its repository (a worktree counts as its main checkout); else the one registry project with the same
-   * origin remote. Anything else is unresolved.
+   * The registry project of a piece of work: its registry id; else a project name. The name means the one project with
+   * that stored Team Memory key, without such a key the one of that name (both case-insensitive), as long as no repository
+   * match contradicts it, or without a repository match the folder name of exactly one, which is also its Team Memory
+   * workspace name. Else the registry project of its repository (a worktree counts as its main checkout); else the one
+   * registry project with the same origin remote. Anything else is unresolved.
    * @param {{projectId?: string|null, cwd?: string|null, repoRoot?: string|null}} work
    * @returns {ProjectIdentity}
    */
@@ -187,7 +187,8 @@ export function createProjectTabs({
 
     if (text) {
       let key = text.toLowerCase();
-      let named = all.filter(item => textOrNull(item.name)?.toLowerCase() === key);
+      let keyed = all.filter(item => textOrNull(item.teamMemoryKey)?.toLowerCase() === key);
+      let named = keyed.length ? keyed : all.filter(item => textOrNull(item.name)?.toLowerCase() === key);
       if (!named.length && !repoMatches.length) {
         named = all.filter(item => textOrNull(item.path) && path.basename(item.path).toLowerCase() === key);
       }
@@ -195,7 +196,7 @@ export function createProjectTabs({
       if (named.length === 1) {
         let conflict = repoMatches.find(item => item.id !== named[0].id);
         if (conflict) return unresolved('name_conflicts_repository', [named[0].id, conflict.id]);
-        return resolved(named[0].id, 'name');
+        return resolved(named[0].id, keyed.length ? 'key' : 'name');
       }
     }
     if (repoMatches.length === 1) return resolved(repoMatches[0].id, 'repository');

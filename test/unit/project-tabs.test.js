@@ -234,6 +234,65 @@ describe('project tabs: routes', () => {
 });
 
 describe('project tabs: Team Memory workspace key', () => {
+  it('identifies a project by its stored key before any name or folder', () => {
+    let dir = fs.mkdtempSync(path.join(os.tmpdir(), 'project-key-identity-'));
+    try {
+      let sg = makeGraph(dir);
+      let add = (name, folder, teamMemoryKey) => {
+        let { id } = sg.addProject({ name, path: path.join(dir, folder) });
+        if (teamMemoryKey) sg.updateProject(id, { teamMemoryKey });
+        return id;
+      };
+      let bound = add('Renamed', 'moved', 'shop');
+      let named = add('Shop', 'shop');
+      let resolve = work => projectTabsFor(sg).resolveProjectIdentity(work);
+      assert.deepEqual(resolve({ projectId: 'Shop' }), {
+        status: 'resolved',
+        projectId: bound,
+        via: 'key',
+        reason: null,
+        candidates: [],
+      });
+      assert.equal(resolve({ projectId: named }).projectId, named, 'the registry id stays first');
+      assert.equal(resolve({ projectId: 'shop', cwd: path.join(dir, 'shop') }).reason, 'name_conflicts_repository');
+      let second = add('Copy', 'copy', 'shop');
+      let shared = resolve({ projectId: 'shop' });
+      assert.equal(shared.reason, 'ambiguous_name');
+      assert.deepEqual(shared.candidates, [bound, second]);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses the CLI settings of an unknown project and changes nothing', async () => {
+    let dir = fs.mkdtempSync(path.join(os.tmpdir(), 'project-cli-'));
+    try {
+      let sg = makeGraph(dir);
+      let { id } = sg.addProject({ name: 'Shop', path: path.join(dir, 'shop') });
+      let routes = createProjectRoutes({ stateGraph: sg });
+      let configure = async body => {
+        let req = new PassThrough();
+        let status;
+        let pending = routes['POST /api/cli/config'](req, {
+          writeHead: value => { status = value; },
+          end() {},
+        });
+        req.end(JSON.stringify(body));
+        await pending;
+        return status;
+      };
+      let before = JSON.stringify([sg.get('projects'), sg.getGlobalCli()]);
+      for (let projectId of ['missing', '__proto__', `${id}/tab`]) {
+        assert.equal(await configure({ projectId, cli: { command: 'x' }, global: { command: 'y' } }), 404, projectId);
+      }
+      assert.equal(JSON.stringify([sg.get('projects'), sg.getGlobalCli()]), before);
+      assert.equal(await configure({ projectId: id, cli: { command: 'x' } }), 200);
+      assert.equal(sg.get(`projects/${id}`).cli.command, 'x');
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('lets only the local portal page set the key and keeps it through a rename', async () => {
     let dir = fs.mkdtempSync(path.join(os.tmpdir(), 'project-key-'));
     try {
