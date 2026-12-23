@@ -10841,6 +10841,9 @@ export function createWorkflowBoardService(opts = {}) {
       work_item: cardWorkItem(card),
       ...(fallbackPrompt ? { fallback_prompt: fallbackPrompt } : {}),
     };
+    // The orchestrator runs in the project checkout and reviews the files earlier runs left in the card worktree.
+    let reviewDir = routedStage === 'orchestrate' ? cardWorktree(card)?.path : null;
+    if (reviewDir && (await fs.stat(reviewDir).catch(() => null))?.isDirectory()) delegateArgs.include_dirs = [reviewDir];
     let selectedSkills = [...new Set([
       ...textArray(args.selected_skills ?? args.selectedSkills),
       ...storedSkillSelections(card.metadata, stageColumnId(board, card)),
