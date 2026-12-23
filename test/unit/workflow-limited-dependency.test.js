@@ -149,7 +149,7 @@ describe('a card its provider limited', () => {
 
   it('fails its dependent like any failure when the limit is not what ended it, or nothing restarts it', async () => {
     let stopped = await limitedBoard();
-    await stopped.fail({ error: 'claude is drawing paid overage credits: usage limit' });
+    await stopped.fail({ error: 'claude reported extra usage: usage limit' });
     await stopped.tick();
     assert.match(stopped.card('c').metadata.escalation.detail, /Upstream dependency b reached a terminal failure/);
 
