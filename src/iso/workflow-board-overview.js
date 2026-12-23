@@ -174,8 +174,9 @@ export function cardProjectOrchestrator(card = {}, orchestrators = []) {
 /**
  * The admission queue of a board scope: depth, the oldest entry, entries per resource group, and the
  * live Agent Pool refusals by cause (host_cpu, host_memory, concurrency, cooldown, orchestrator_busy...).
+ * `missingClis` holds one text for the owner per missing agent CLI, however many cards it stops.
  * @param {object[]} entries workflowQueueEntries records of the scope
- * @returns {{depth: number, oldestEnqueuedAt: number|null, perGroupDepth: object, waiting: object, waitingCount: number}}
+ * @returns {{depth: number, oldestEnqueuedAt: number|null, perGroupDepth: object, waiting: object, waitingCount: number, missingClis: string[]}}
  */
 export function summarizeAdmissionQueue(entries = []) {
   let summary = {
@@ -184,6 +185,7 @@ export function summarizeAdmissionQueue(entries = []) {
     perGroupDepth: {},
     waiting: {},
     waitingCount: 0,
+    missingClis: [],
   };
   for (let entry of asArray(entries)) {
     summary.depth += 1;
@@ -197,6 +199,8 @@ export function summarizeAdmissionQueue(entries = []) {
     if (cause) {
       summary.waiting[cause] = (summary.waiting[cause] ?? 0) + 1;
       summary.waitingCount += 1;
+      let message = cause === 'cli_missing' ? textOrNull(entry.capacityWait.message) : null;
+      if (message && !summary.missingClis.includes(message)) summary.missingClis.push(message);
     }
   }
   return summary;

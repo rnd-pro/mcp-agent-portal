@@ -28,8 +28,9 @@ function dependencyReason(service, card) {
   return names.length ? `dependency on ${names.join(', ')}` : 'dependency';
 }
 
-// A wait for a provider limit: which provider, and when its window resets or the board tries again.
+// A wait for a provider: its CLI is missing, or its limit with the time the window resets or the board tries again.
 function limitReason(waiting) {
+  if (waiting?.cause === 'cli_missing') return waiting.message;
   if (waiting?.reason !== 'capacity' || !['quota', 'cooldown'].includes(waiting.cause)) return null;
   let name = waiting.message?.match(/Provider "([\w-]+)"|([\w-]+) quota window/);
   let provider = (name && (name[1] ?? name[2])) || 'provider';
@@ -69,7 +70,7 @@ function cardStatus(service, card, column) {
     let cause = limitReason(waiting) ?? (waiting.cause ? `${waiting.reason} (${waiting.cause})` : waiting.reason);
     report = {
       state: 'waiting',
-      kind: waiting.reason,
+      kind: waiting.cause === 'cli_missing' ? waiting.cause : waiting.reason,
       reason: waiting.reason === 'guard' ? waiting.message ?? cause
         : waiting.reason === 'dependency' ? dependencyReason(service, card) : cause,
     };
@@ -112,6 +113,7 @@ function childStatus(service, { card, column }, ancestors) {
     question: report.reason,
     questionKey: report.questions?.[0].key,
     guard: report.kind === 'guard' ? report : undefined,
+    missingCli: report.kind === 'cli_missing' ? report : undefined,
     atLimit: report.kind === 'guard' && card.metadata?.orchestratorBlock?.cause === 'root_convergence',
     held: column?.automation?.action === 'await_human' && card.metadata?.rootConvergenceBreached,
   };
@@ -155,6 +157,8 @@ function parentReport({ active, report }, children, closed) {
   if (active || (report.state === 'waiting' && report.kind !== 'guard')) return report;
   let rollup = waitingRollupReport(children);
   if (!rollup) {
+    let stopped = !children.some(child => child.active) && children.find(child => child.missingCli);
+    if (stopped) return stopped.missingCli;
     if (report.kind === 'guard' && children.some(child => child.active)) return { state: 'running' };
     return report;
   }

@@ -105,7 +105,7 @@ import { CAP, daemonPrincipal, derivePrincipal, evaluateIntent } from './server/
 import { getStateGraph } from './state-graph.js';
 import { RESTART_CAP, cardOrdering, isUndecided, orderingRefusal, restartCapAdvice } from './workflow-card-ordering.js';
 import { getTeamMemoryRoot } from '../../packages/agent-pool-mcp/src/runtime/paths.js';
-import { classifyAdmissionRefusal, isHostWideRefusal } from './admission-refusal.js';
+import { classifyAdmissionRefusal, isHostWideRefusal, withMissingCliRetry } from './admission-refusal.js';
 import { isDeterministicStage, workItemRoutingArgs } from './workflow-model-routing.js';
 import { ROLE_REFUSALS, changedCriteriaOf, mergeRoleChoice, normalizeRoleChoice, resolveStageRole, reworkContinuity, reworkDeltaBrief, workAnswerBlock } from './workflow-stage-roles.js';
 import { boardDelegationLimits, recordedSpend, rootConvergenceLimits, skipsPlanning } from './workflow-delegation.js';
@@ -5494,6 +5494,8 @@ export function createWorkflowBoardService(opts = {}) {
       sourceForPrincipal(principal),
       { durable: true },
     );
+    let startedProvider = orchestrateResult.run.routing?.provider ?? card.provider;
+    if (startedProvider) retryMissingClis(startedProvider);
     return {
       admissionId: entry.admissionId,
       cardId: card.id,
@@ -5988,6 +5990,7 @@ export function createWorkflowBoardService(opts = {}) {
         depth: finiteNumber(queue.depth ?? telemetry.queueDepth) ?? 0,
         waiting: asObject(queue.waiting),
         waitingCount: finiteNumber(queue.waitingCount) ?? 0,
+        missingClis: textArray(queue.missingClis),
         oldestEnqueuedAt: finiteNumber(queue.oldestEnqueuedAt ?? telemetry.oldestEnqueuedAt),
         blockedOnDependencyCount: finiteNumber(
           queue.blockedOnDependencyCount ?? telemetry.blockedOnDependencyCount,
@@ -8992,6 +8995,7 @@ export function createWorkflowBoardService(opts = {}) {
           stopped: stoppedRunOf(run, runtimeTasks),
           liveWorkerWait: softTimeoutLiveWait(run, runtimeTasks),
           completedAt: terminal ? completedAt : run.completedAt,
+          error: terminal && nextStatus !== 'completed' ? runErrorText(run, runtimeTasks) : null,
           tokens: runtimeTaskTokenTotal(run, runtimeTasks) ?? run.tokens ?? null,
           usage: runtimeTaskUsage(run, runtimeTasks) ?? run.usage ?? null,
           cost: runtimeTaskCost(run, runtimeTasks) ?? run.cost ?? null,
@@ -12204,7 +12208,21 @@ export function createWorkflowBoardService(opts = {}) {
       attempts: (Number(previous?.attempts) || 0) + 1,
       retryAt: refusal.until ?? null,
       load: refusal.load ?? null,
+      ...(refusal.provider ? { provider: refusal.provider } : {}),
     };
+  }
+
+  // Cards that wait for a missing CLI try again in the next pass: a run of that provider started, or the Portal did.
+  function retryMissingClis(provider = null) {
+    let ops = Object.values(getCollection(stateGraph, 'workflowQueueEntries'))
+      .filter(entry => entry.capacityWait?.reason === 'cli_missing' && entry.notBefore !== null
+        && (!provider || provider === (entry.capacityWait.provider ?? stateGraph.get(`workflowCards/${entry.cardId}`)?.provider)))
+      .map(entry => ({
+        op: 'set',
+        path: `workflowQueueEntries/${entry.admissionId}`,
+        value: { ...entry, notBefore: null, capacityWait: { ...entry.capacityWait, retryAt: null } },
+      }));
+    if (ops.length) stateGraph.commit(ops, sourceForPrincipal(daemonPrincipal()));
   }
 
   async function orchestrateWorkItem(args = {}, context = {}) {
@@ -12392,7 +12410,10 @@ export function createWorkflowBoardService(opts = {}) {
     card = getCard(card.id);
     if (delegated.ok && run.roleRouting?.stage === 'orchestrate') consumeDeliveredRevisionWake(card, run.inputRevision);
     let refusal = delegationFailed ? classifyAdmissionRefusal(delegated.sideEffects?.[0], now()) : null;
-    if (refusal) return waitForAdmission(board, card, run, delegated, refusal, effectiveArgs, principal);
+    if (refusal) {
+      let wait = withMissingCliRetry(refusal, liveQueueEntryForCard(board.id, card.id)?.capacityWait, now());
+      return waitForAdmission(board, card, run, delegated, wait, effectiveArgs, principal);
+    }
     // A refused route (a disabled provider, the tier guard, an unknown model, a missing skill, an unreadable
     // mandatory context) cannot start by waiting: the run fails with the refusal on it and the card returns to
     // the orchestrator, which picks another route or skill. A transiently unreadable context (a Google Drive
@@ -12424,6 +12445,7 @@ export function createWorkflowBoardService(opts = {}) {
         ? advancedRun.status
         : delegated.ok ? 'running' : delegationFailed ? 'failed' : run.status,
       taskIds,
+      error: delegationFailed ? delegated.sideEffects?.[0]?.error : null,
       routing: routeRefusal ?? delegated.routing ?? run.routing,
       preparation: delegated.preparation ?? run.preparation,
       technicalContext: technicalContextSummary(delegated.technicalContext) ?? run.technicalContext,
@@ -14329,6 +14351,7 @@ export function createWorkflowBoardService(opts = {}) {
         if (timer) return;
         timer = setInterval(() => { tickOnce().catch(onError); }, intervalMs);
         if (typeof timer.unref === 'function') timer.unref();
+        retryMissingClis();
         requestCheckpointTick();
       },
       stop() {

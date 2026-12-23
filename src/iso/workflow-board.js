@@ -256,6 +256,7 @@ const CAPACITY_WAIT_LIFECYCLES = [
 // wait, never a failure (a refused route is a failure and is listed apart).
 const CAPACITY_CAUSE_CLASSES = {
   context_unavailable: 'context',
+  cli_missing: 'owner',
   orchestrator_busy: 'orchestrator',
   cooldown: 'quota',
   quota: 'quota',
@@ -1987,6 +1988,8 @@ export function normalizeWorkflowRunInput(input = {}, opts = {}) {
     startedAt: input.startedAt ?? input.started_at ?? now,
     updatedAt: opts.updatedAt ?? input.updatedAt ?? input.updated_at ?? now,
     completedAt: input.completedAt ?? input.completed_at ?? null,
+    // Why the run failed or did not start; null for any other run.
+    error: textOrNull(input.error)?.slice(0, 400) ?? null,
     // Why the liveness watchdog ended the run: `exited` (worker process gone) or `quiet` (silent past the limit).
     lostReason: textOrNull(input.lostReason ?? input.lost_reason),
     // The named wait of a run whose worker process still runs after the delegate soft timeout (workflow-run-liveness.js).

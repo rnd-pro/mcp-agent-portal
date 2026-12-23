@@ -485,6 +485,7 @@ describe('workflow board model and service', () => {
       perGroupDepth: {},
       waiting: {},
       waitingCount: 0,
+      missingClis: [],
       blockedOnDependencyCount: 1,
     });
     assert.deepEqual(projection.telemetry, {

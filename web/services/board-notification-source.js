@@ -166,6 +166,30 @@ export function buildCardStageEvent(board, card, toColumnId, options = {}) {
   };
 }
 
+/**
+ * @param {object} board
+ * @returns {string[]} one text per agent CLI the board's queued cards wait for
+ */
+export function missingClisOf(board) {
+  return Array.isArray(board?.queue?.missingClis) ? board.queue.missingClis : [];
+}
+
+/**
+ * @param {string} message
+ * @returns {object} the notification that agent runs cannot start
+ */
+export function buildMissingCliEvent(message) {
+  return {
+    id: `missing-cli:${message}`,
+    type: 'task.blocked',
+    severity: severityForEventType('task.blocked'),
+    message,
+    params: {
+      title: tPortal('workflow.waiting.cause.cli_missing'),
+    },
+  };
+}
+
 /** Map a narration event type to a notification-queue severity. */
 export function severityForEventType(type) {
   switch (type) {

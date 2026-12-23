@@ -1236,6 +1236,7 @@ export class WorkflowBoard extends Symbiote {
     this.ref.boardView.setBoard({ columns: [] });
     this.ref.boardReadout.textContent = '';
     this.$.loadChips = [];
+    this.ref.missingCliBanner.hidden = true;
     this.#syncBoardAutomationControls();
     this.#renderBoardHistory();
     this.ref.emptyState.hidden = false;
@@ -1381,6 +1382,9 @@ export class WorkflowBoard extends Symbiote {
   }
 
   #renderLoadStrip() {
+    let missingClis = asArray(this.#board?.queue?.missingClis);
+    this.ref.missingCliBanner.hidden = missingClis.length === 0;
+    this.ref.missingCliBanner.textContent = missingClis.join(' ');
     this.#resetQuota(this.#board?.quota);
     this.$.loadChips = [
       ...boardLoadChips(this.#board?.queue, this.#board?.systemLoad, this.#activeRunCount()),
