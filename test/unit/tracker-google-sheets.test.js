@@ -1340,6 +1340,107 @@ for (let access of [
     }
   });
 
+  // The result write gets no answer; then a person edits the row and moves it to the history tab.
+  async function archiveUnconfirmed({ stored, edit, header = HEADER, fields = FIELDS }) {
+    let { google, source } = setup([
+      header,
+      taskRow({
+        'Task ID': 'T-1',
+        'Agent ID': 'worker-1',
+        'Task': 'Finishing',
+      }, header),
+    ], {}, {
+      history: [
+        header,
+      ],
+    });
+    let alerts = [];
+    let delivered = [];
+    let events = [];
+    let runs = {
+      ...dispatcher(),
+      delivered: delivery => delivered.push(delivery.state),
+      async applyEvent(sessionId, task, event) {
+        events.push([sessionId, event.kind]);
+        return {};
+      },
+    };
+    let queue = queueFor(source, {
+      dispatcher: runs,
+      fields,
+      donePatch: {
+        Status: 'Done',
+      },
+      onAlert: alert => alerts.push(alert.reason),
+    });
+    await queue.poll();
+    runs.report = 'done';
+    google.state.failNextWrite = stored ? 'after' : 'before';
+    await queue.poll();
+    let [row] = google.state.grid.splice(1, 1);
+    for (let [name, value] of Object.entries(edit)) row[header.indexOf(name)] = value;
+    google.state.history.push(row);
+    google.state.writes.length = 0;
+    let result = await queue.poll();
+    await queue.poll();
+    assert.deepEqual(google.state.writes, []);
+    return {
+      alerts,
+      delivered,
+      events,
+      finished: result.finished,
+    };
+  }
+
+  it('counts an archived result as delivered only by its own text when columns are shared', async () => {
+    let shared = {
+      header: HEADER.filter(name => name !== 'Claim' && name !== 'Session'),
+      fields: {
+        ...FIELDS,
+        claim: 'Notification',
+        session: 'Output',
+      },
+    };
+    let lost = await archiveUnconfirmed({
+      ...shared,
+      stored: false,
+      edit: {
+        Notification: '',
+        Status: 'Done',
+      },
+    });
+    assert.deepEqual(lost.delivered, []);
+    assert.deepEqual(lost.alerts, ['write_unconfirmed', 'write_dropped', 'task_done']);
+    fs.rmSync(path.join(tmpDir, 'state-inst-a'), {
+      recursive: true,
+    });
+
+    let kept = await archiveUnconfirmed({
+      ...shared,
+      stored: true,
+      edit: {},
+    });
+    assert.deepEqual(kept.delivered, ['done']);
+    assert.deepEqual(kept.alerts, ['write_unconfirmed', 'task_done']);
+  });
+
+  it('cancels a task with an unconfirmed result whose row was rejected and archived', async () => {
+    for (let stored of [true, false]) {
+      let outcome = await archiveUnconfirmed({
+        stored,
+        edit: {
+          Status: 'Rejected',
+        },
+      });
+      assert.deepEqual(outcome.events, [['session-T-1', 'cancellation']]);
+      assert.deepEqual(outcome.finished, []);
+      assert.deepEqual(outcome.alerts, ['write_unconfirmed']);
+      fs.rmSync(path.join(tmpDir, 'state-inst-a'), {
+        recursive: true,
+      });
+    }
+  });
+
   it('repeats an unconfirmed progress write only when it is not on its row, also after a restart', async () => {
     for (let moved of [false, true]) {
       let { google, source } = setup([

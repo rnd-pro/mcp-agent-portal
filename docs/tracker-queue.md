@@ -112,13 +112,16 @@ Built in:
 
 Move finished rows to a second tab with the same header row to keep the task tab short. Move whole rows (cut and paste, or a script); the queue does not move rows itself.
 
+- Rows on the history tab are Done or Rejected. A rejected row keeps its status and moves under the same rules as a done one: back up first, nothing may still need the row, and its task ID and number stay taken. It needs no finish date and no full progress, but no work may be running for it.
+
 - The task IDs and task numbers on the history tab stay taken. A row on the task tab that repeats one is not started: it is skipped as `duplicate` and raises a `history_conflict` alert. The same applies to a task that is on both tabs.
 - To reopen a task, move its row back to the task tab, so that it is no longer on the history tab, and set a start status. It continues on its card.
 - A result accepted with a done status counts also when its row is moved before the next poll. Related tasks and dependencies refer to board cards, which do not change when a row moves.
 - Without the setting, a tab named `History` counts from the first time it is read with a task ID column; the queue remembers that in its state folder. Until then a spreadsheet without the tab, or with an unrelated tab of that name, works as before.
 - A history tab that is configured or was used before must stay. When it is renamed or deleted, no task is started (`history_missing`) until it is back or `historySheet` names another tab, or `""` for none. While it cannot be read or lacks the task ID column, no task is started either (`history_unreadable`). Both raise an alert each time they begin; running tasks go on and write their results.
 - Move a row only after its task has finished: a running task whose row is gone has no row for its result.
-- When the row of an unconfirmed result was moved, the queue looks for the result on the history tab and closes the task. It only reads there; a result that is missing raises `write_dropped`.
+- When the row of a running or waiting task is moved nevertheless with a cancel or done status (`statusEvents`), the next poll cancels or completes the task as on the task tab, without writing to the sheet. A task with rows on both tabs, or twice on the history tab, is not ended by them and raises `history_conflict`. While the history tab cannot be read, a task without a row stays open.
+- When the row of an unconfirmed result was moved, the queue looks for the written text on the history tab and closes the task by the status of the row. It only reads there; a result that is missing raises `write_dropped`, unless the row is rejected.
 
 ### Cell values
 

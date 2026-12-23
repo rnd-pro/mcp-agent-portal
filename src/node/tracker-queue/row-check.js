@@ -167,7 +167,10 @@ export function displacedReport({ landed, own, hits }, check) {
   if (!hits.length && check.unanswered && own.rowKey === check.rowKey) return null;
   if (!hits.length) {
     let columns = Object.keys(check.patch);
-    let message = `A write to row ${check.rowKey} is not on its row, and the row it may have hit was not recognised. Check ${columns.join(', ')} around that row in the version history of the sheet.`;
+    let state = check.unanswered
+      ? `A write to row ${check.rowKey} got no answer and is not on its row. It may not have been stored, or it hit a row that was not recognised.`
+      : `A write to row ${check.rowKey} is not on its row, and the row it may have hit was not recognised.`;
+    let message = `${state} Check ${columns.join(', ')} around that row in the version history of the sheet.`;
     return {
       message,
       summary: message,

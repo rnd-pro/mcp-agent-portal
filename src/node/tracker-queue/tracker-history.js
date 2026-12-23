@@ -73,6 +73,10 @@ export function createTrackerHistory({ source, fields, identity, journal, alert 
         } : null,
       };
     },
+    /** @param {string} taskId a task this installation runs, with a second row on the history tab */
+    reportRunning(taskId) {
+      alert('history_conflict', `Task ${taskId} has more than one row on the task and history tabs. The history tab does not end it while that is so. Keep one row.`, taskId);
+    },
     /**
      * @param {TrackerTask} task
      * @param {TrackerTask} archived the finished task that holds its id or number

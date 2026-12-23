@@ -10,6 +10,11 @@ const KEPT_ENTRIES = 10;
 
 /** @typedef {{ at: number, taskId: string, rowKey: string, columns: string[] }} DisplacedWrite */
 
+function isEntry(entry) {
+  return Number.isFinite(entry?.at) && typeof entry.taskId === 'string' && typeof entry.rowKey === 'string'
+    && Array.isArray(entry.columns) && entry.columns.every(name => typeof name === 'string');
+}
+
 /**
  * @param {string} stateDir
  * @returns {DisplacedWrite[]} the last ones, oldest first
@@ -17,7 +22,7 @@ const KEPT_ENTRIES = 10;
 export function readDisplacedWrites(stateDir) {
   try {
     let entries = JSON.parse(fs.readFileSync(path.join(stateDir, DISPLACED_WRITES_FILE), 'utf8'));
-    return Array.isArray(entries) ? entries : [];
+    return Array.isArray(entries) ? entries.filter(isEntry) : [];
   } catch (error) {
     if (error.code !== 'ENOENT') console.error('[tracker-queue] displaced writes cannot be read:', error.message);
     return [];

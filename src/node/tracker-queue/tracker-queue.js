@@ -7,6 +7,7 @@ import { createQueueJournal } from './queue-journal.js';
 import { reportDisplacedWrite } from './displaced-writes.js';
 import { ownerStageOf } from './owner-stage.js';
 import { claimedRow, createClaimWriter, ownerFields } from './tracker-claim.js';
+import { createArchivedTasks } from './archived-tasks.js';
 import { canonicalTasks } from './canonical-rows.js';
 import { createCheckedWrites, RETRY_CODES } from './tracker-checked-writes.js';
 import { createTrackerHistory } from './tracker-history.js';
@@ -248,7 +249,7 @@ export function createTrackerQueue(options) {
 
   let {
     writeRow, withWrittenStatus, finish, reportProgress, reportPause, claimedShown, claimStartPatch,
-    renewClaim, acknowledge, reportAnswer, release, snapshotPatch, finishedPatch, recoverDelivery, closeArchived,
+    renewClaim, acknowledge, reportAnswer, release, snapshotPatch, finishedPatch, recoverDelivery, complete,
   } = createRowWriter({
     writeChecked: checked.write,
     source, fields, guardFields, owner, journal, notifications, dateFormat, leaseTtlMs, alert, now,
@@ -263,9 +264,17 @@ export function createTrackerQueue(options) {
   let { asksToRun, reopens, noteStatusLeft, continuationOf } = createContinuation({
     dispatcher, fields, journal, eligibleStatuses,
   });
-  let { inputFields, applyAcceptance, applyTaskEvents, revisionVerified } = createTaskEvents({
+  let { inputFields, statusEvents, applyOwnerStatus, applyAcceptance, applyTaskEvents, revisionVerified } = createTaskEvents({
     dispatcher, fields, writtenFields, options, coalesceMs, owner, journal,
     assignedHere, asksToRun, acknowledge, release, now,
+  });
+
+  let archivedTasks = createArchivedTasks({
+    dispatcher, fields, statusEvents, journal, complete, applyOwnerStatus, alert,
+    patches: {
+      done: donePatch,
+      failed: failedPatch,
+    },
   });
 
   let writeClaim = createClaimWriter({
@@ -324,16 +333,19 @@ export function createTrackerQueue(options) {
     result.claimed.push({ taskId: entry.taskId, rowKey: task.rowKey, sessionId });
   }
 
-  async function reconcileActive({ tasks, archive }, result) {
+  async function reconcileActive({ tasks, archive, problem }, result) {
     let notOccupying = new Set();
     let reserved = 0;
     async function reconcile(active, task) {
+      if (!task && !archive) {
+        // The row may be on the history tab with a status that ends the task.
+        alert(problem.reason, problem.message);
+        return;
+      }
+      let archived = archive?.tasks.filter(item => item.taskId === active.taskId) ?? [];
+      if (!task && archived.length === 1 && await archivedTasks.close(active, archived[0], result)) return;
+      if (archived.length > (task ? 0 : 1)) history.reportRunning(active.taskId);
       if (active.delivery) {
-        let archived = archive?.tasks.filter(item => item.taskId === active.taskId) ?? [];
-        if (!task && archived.length === 1) {
-          await closeArchived(active, archived[0], result);
-          return;
-        }
         let unique = tasks.filter(item => item.taskId === active.taskId).length === 1;
         let recovery = unique && task && assignedHere(task)
           ? await recoverDelivery(active, task, result) : 'hold';
@@ -447,7 +459,8 @@ export function createTrackerQueue(options) {
           reason: 'duplicate',
           duplicateOf: `history:${archived.rowKey}`,
         });
-        if (takenHere(task)) history.reportConflict(task, archived);
+        let runs = journal.active().some(entry => entry.taskId === task.taskId);
+        if (takenHere(task) && !runs) history.reportConflict(task, archived);
         continue;
       }
       if (!takenHere(task)) continue;

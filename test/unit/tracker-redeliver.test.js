@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import { createWriteCheck } from '../../src/node/tracker-queue/row-check.js';
+import { createWriteCheck, displacedReport, judgeWrite } from '../../src/node/tracker-queue/row-check.js';
 import { WriteUnconfirmedError } from '../../src/node/tracker-queue/task-sources.js';
 import { createTrackerQueue } from '../../src/node/tracker-queue/tracker-queue.js';
 import { createInstallationClock } from './fixtures/fake-google-sheets.js';
@@ -155,6 +155,20 @@ describe('tracker queue re-delivery of a finished-as-failed task', () => {
     };
   }
 
+  it('says that a write without an answer may not have been stored when its row moved', () => {
+    let row = (rowKey, id) => ({ rowKey, fields: { id, status: 'Failed' } });
+    let check = createWriteCheck({
+      rowKey: '1',
+      identity: { id: 'id' },
+      patch: { status: 'Done' },
+      guard: { id: 'T-1' },
+      rows: [row('1', 'T-1'), row('2', 'T-2')],
+    });
+    let messageOf = write => displacedReport(judgeWrite(write, [row('1', 'T-2'), row('2', 'T-1')]), write).summary;
+    assert.match(messageOf({ ...check, unanswered: true }), /may not have been stored/);
+    assert.doesNotMatch(messageOf(check), /may not have been stored/);
+  });
+
   it('closes an unconfirmed delivery whose recording fails, and the polls go on', async () => {
     writeJournal(failedEntry());
     loseAnswer();
@@ -185,6 +199,26 @@ describe('tracker queue re-delivery of a finished-as-failed task', () => {
     assert.deepEqual(alerts, ['write_unconfirmed', 'delivery_not_recorded']);
     assert.deepEqual(started, ['T-2']);
     assert.equal(JSON.parse(fs.readFileSync(journalPath, 'utf8')).writes, undefined);
+  });
+
+  it('reports a delivery that was never written once its row is on the history tab', async () => {
+    writeJournal(failedEntry());
+    source.updateRow = async (rowKey, patch, guard, identity) => {
+      let rows = await source.listRows();
+      throw new WriteUnconfirmedError(createWriteCheck({ rowKey, patch, guard, identity, rows }));
+    };
+    let alerts = [];
+    let tracker = queue({ onAlert: alert => alerts.push(alert.reason) });
+    await tracker.redeliver({ taskId: 'T-1', sessionId: 'card-1', output: 'Board b, card card-1' });
+    let history = { name: 'History', configured: true, state: 'read', columns: ['id'], rows: [] };
+    history.rows = records.splice(0, 1).map(fields => ({ rowKey: '2', fields }));
+    source.listWithHistory = async () => ({ rows: await source.listRows(), history });
+
+    await tracker.poll();
+    await tracker.poll();
+
+    assert.deepEqual(alerts, ['write_unconfirmed', 'write_dropped']);
+    assert.equal(delivered.length, 0);
   });
 
   it('records an unconfirmed delivery from the history tab once it can be read', async () => {

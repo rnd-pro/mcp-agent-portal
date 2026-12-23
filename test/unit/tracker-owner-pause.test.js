@@ -404,6 +404,8 @@ describe('tracker queue owner pause on the plugin and its routes', () => {
         now: () => at,
       });
     }
+    let file = path.join(tmpDir, 'portal', 'tracker-queue', 'displaced-writes.json');
+    fs.writeFileSync(file, JSON.stringify([null, 'x', { at: 13 }, ...JSON.parse(fs.readFileSync(file, 'utf8'))]));
     await startPlugin(writeRows([]));
 
     let { displacedWrites } = plugin.queueStatus();

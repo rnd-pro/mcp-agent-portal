@@ -89,6 +89,9 @@ export function createCheckedWrites({ source, fields, identity, journal, alert, 
       let moved = judgeWrite(open, archived ?? []);
       if (moved.landed) verdict = moved;
     }
+    if (open.landed && !verdict.landed && !verdict.own) {
+      alert('write_dropped', `Task ${open.taskId}: its row left the task tab before the corrected result was written. The history tab is not written; see the board for the result.`, open.taskId);
+    }
     let report = open.reported ? null : displacedReport(verdict, open);
     if (report) reportDisplaced(open.taskId, report);
     if (verdict.landed && open.landed) await recordLanded(open.landed, open.taskId);

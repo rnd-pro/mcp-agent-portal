@@ -2,6 +2,7 @@
 // acknowledgements of logical events, the release of a task that left this worker, and the result.
 // Every write records the status it wrote, so the queue never takes its own status update for an event.
 import { CANCELLED_STAGE, CLAIMED_STAGE, DONE_STAGE, PAUSED_STAGE, RELEASED_STAGE } from './owner-stage.js';
+import { resultEvidence } from './archived-tasks.js';
 import { rowGuard } from './tracker-claim.js';
 import { rowReceipt } from './tracker-continuity.js';
 import { commitIdPatch, fillTemplate, formatClaim, mappedPatch, progressCell, timeCell } from './tracker-rows.js';
@@ -53,7 +54,7 @@ function progressPatch(source, fields, shown, previous = {}) {
  *   withWrittenStatus: (entry: object, patch: object) => object, claimCell: (entry: object, expiresAt: number) => string,
  *   finish: (entry: object, task: object|null, state: string, reason: string|undefined, result: object, report?: object) => Promise<void>,
  *   recoverDelivery: (entry: object, task: object, result: object) => Promise<'done'|'hold'|'retry'>,
- *   closeArchived: (entry: object, task: object, result: object) => Promise<void>,
+ *   complete: (entry: object, state: string, result: object, options: object) => Promise<void>,
  *   reportProgress: (entry: object, task: object, report: object) => Promise<object>,
  *   renewClaim: (entry: object, task: object|null) => Promise<'renewed'|'current'|'conflict'|'missing'>,
  *   acknowledge: (entry: object, task: object, note: string) => Promise<object>,
@@ -143,24 +144,6 @@ export function createRowWriter(context) {
     return 'done';
   }
 
-  /**
-   * Ends a task whose row went to the history tab before its result was confirmed. Nothing is written there: the
-   * result is on the row when the claim it clears is gone. A person may have changed the row's status since.
-   */
-  async function closeArchived(entry, task, result) {
-    let { delivery, ...original } = entry;
-    let output = delivery.outputField ? String(task.fields[delivery.outputField] ?? '').trim() : null;
-    let delivered = !task.claim && output !== '';
-    if (!delivered) {
-      alert('write_dropped', `Task ${entry.taskId}: its row went to the history tab without the result. Nothing is written there; see the board for the result.`, entry.taskId);
-    }
-    await complete(original, delivery.state, result, {
-      output: delivered ? output : null,
-      delivered,
-      shown: delivered && delivery.state === 'done' ? { progress: 100, stage: DONE_STAGE } : entry.shown,
-    });
-  }
-
   async function finish(entry, task, state, reason, result, report = {}) {
     let shown = state === 'done'
       ? { progress: 100, stage: DONE_STAGE }
@@ -193,6 +176,7 @@ export function createRowWriter(context) {
           state,
           before: rowReceipt(task, fields, deliveryFields),
           receipt: rowReceipt(task, fields, deliveryFields, patch),
+          evidence: resultEvidence(task, patch, [fields.notification, fields.output, fields.commitId]),
           ...(report.output && fields.output ? { outputField: fields.output } : {}),
         },
       });
@@ -438,7 +422,7 @@ export function createRowWriter(context) {
     claimCell,
     finish,
     recoverDelivery,
-    closeArchived,
+    complete,
     reportProgress,
     renewClaim,
     acknowledge,

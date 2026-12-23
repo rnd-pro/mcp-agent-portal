@@ -14,8 +14,9 @@ import { readStateJson } from '../../../packages/agent-pool-mcp/src/isolation/st
  * @property {string} [sessionId]
  * @property {string} [claimedStatus] the row's status when the claim was won
  * @property {string} [startGuard] fingerprint of the claimed row before writing the start status
- * @property {{state: 'done'|'failed', before: string, receipt: string, outputField?: string}} [delivery]
- *   evidence for recovering a terminal write without copying the result into the journal
+ * @property {{state: 'done'|'failed', before: string, receipt: string, evidence?: Record<string, string>, outputField?: string}} [delivery]
+ *   evidence for recovering a terminal write without copying the result into the journal; `evidence` holds hashes of
+ *   the written texts by column
  * @property {number} [revision] the input revision this worker has applied
  * @property {string} [fingerprint] fingerprint of that revision's input fields
  * @property {Record<string, string>} [inputValues] hash per input field of that revision
