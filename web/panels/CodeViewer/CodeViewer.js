@@ -263,6 +263,7 @@ export class CodeViewer extends Symbiote {
 
     this._lastLoad = { path, projectId };
     this._shown = null;
+    viewer.setAttribute('image-api-base', `/api/image?${new URLSearchParams(projectId ? { projectId } : {})}&path=`);
     let lang = getSourceLanguage(path);
 
     this._directory = null;

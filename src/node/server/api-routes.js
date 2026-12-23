@@ -5,6 +5,7 @@
  * @module api-routes
  */
 import { createAgentPortalRoutes } from './routes/agent-portal-routes.js';
+import { createArtifactRoutes } from './routes/artifact-routes.js';
 import { createCapabilityRoutes } from './routes/capability-routes.js';
 import { createCoreRoutes } from './routes/core-routes.js';
 import { createGitChangesRoutes } from './routes/git-changes-routes.js';
@@ -47,6 +48,7 @@ export function createRoutes(ctx) {
     ...createProjectRootRoutes(ctx),
     ...createGitChangesRoutes(ctx),
     ...createReviewRoutes(ctx),
+    ...createArtifactRoutes(ctx),
     ...createTrackerQueueRoutes(),
     ...createGoogleWorkspaceRoutes(),
     ...createHostResourcesRoutes(),
