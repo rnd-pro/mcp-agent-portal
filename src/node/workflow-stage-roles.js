@@ -10,6 +10,7 @@ export const ROLE_REFUSALS = Object.freeze({
   auditorIsExecutor: 'auditor_is_executor',
   noIndependentAuditor: 'no_independent_auditor',
   invalidChoice: 'role_choice_invalid',
+  unknownRole: 'role_unknown',
 });
 
 function textOrNull(value) {

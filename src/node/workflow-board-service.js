@@ -64,6 +64,7 @@ import {
 } from './workflow-markdown.js';
 import { quotedProjectRule } from './team-memory/project-rule.js';
 import { cloudTeamMemory } from './team-memory/team-memory-agents.js';
+import { getAgentList } from './adapters/index.js';
 import { readConfig } from './config-store.js';
 import { pluginServices } from './plugins/plugin-services.js';
 import { googleIdsIn } from './google-workspace/agent-scope.js';
@@ -857,6 +858,8 @@ export function createWorkflowBoardService(opts = {}) {
     // Specialty map that biases per-card stage-agent selection toward the best-fitting connected
     // agent. Data-driven and overridable so a host can extend the heuristics without forking the scorer.
     stageAgentSpecialties = DEFAULT_STAGE_AGENT_SPECIALTIES,
+    // The slugs of the roles Agent Pool can run: Team Memory in Google Workspace, else the local agents folder.
+    listRoles = async () => cloudTeamMemory()?.listAgents() ?? getAgentList().map(agent => agent.slug),
     // Cross-process turn leases of the project orchestrator sessions, beside the state snapshot. A state
     // graph without a snapshot path (an in-memory harness) keeps only the in-process check.
     orchestratorLeaseDir = stateGraph?.snapshotPath ? path.join(path.dirname(stateGraph.snapshotPath), 'project-orchestrators') : null,
@@ -7403,6 +7406,8 @@ export function createWorkflowBoardService(opts = {}) {
 
   function isAuditStageRun(run, board, auditColumnId, card = null) {
     if (isOrchestratorRun(run)) return false;
+    let stage = run?.roleRouting?.stage ?? run?.routing?.stage;
+    if (stage) return stage === 'audit';
     let agents = auditStageAgents(board, auditColumnId);
     let owner = textOrNull(run?.leaseOwner);
     if (!owner) return true;
@@ -9618,6 +9623,23 @@ export function createWorkflowBoardService(opts = {}) {
       }
     });
     return { ...record, cardId: card.id };
+  }
+
+  /**
+   * Refuses an update that assigns the execution to a role the team does not define, before Agent Pool would refuse its
+   * run. The agents of the execute column are the board's own configuration. An unreadable catalog refuses nothing.
+   * @param {object} args the arguments of `updateWorkItem`
+   */
+  async function assertKnownExecuteRole(args = {}) {
+    let agent = textOrNull((args.patch ?? args).metadata?.roleChoice?.execute?.agent);
+    if (!agent) return;
+    let card = getCard(normalizeCardId(args));
+    let board = ensureBoard(card.boardId);
+    if (stageAgentCandidates(columnAutomation(board, executionTargetForCard(board, card))).includes(agent)) return;
+    let known = await listRoles().catch(() => []);
+    if (known.length && !known.includes(agent)) {
+      throw new Error(`${ROLE_REFUSALS.unknownRole}: the team defines no role "${agent}". Roles: ${known.join(', ')}. Nothing was saved.`);
+    }
   }
 
   function updateWorkItem(args = {}, context = {}) {
@@ -13994,6 +14016,7 @@ export function createWorkflowBoardService(opts = {}) {
     resumeWorkItem,
     controlWorkItem,
     applyInputRevision,
+    assertKnownExecuteRole,
     retireWorkItem,
     reconcileWorkflowRuntimeTasks,
     reconcileWorkflowAdmissions,

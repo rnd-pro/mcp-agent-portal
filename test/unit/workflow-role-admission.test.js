@@ -53,7 +53,7 @@ describe('stage role admission', () => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  function makeService(delegations = []) {
+  function makeService(delegations = [], options = {}) {
     let service = createWorkflowBoardService({
       stateGraph: sg,
       now: () => now++,
@@ -61,6 +61,7 @@ describe('stage role admission', () => {
       projectRoot: tmpDir,
       proxyManager: makeLedgerProxy(delegations),
       defaultPrincipal: humanPrincipal({ transport: { channel: 'loopback' }, label: 'local-human' }),
+      ...options,
     });
     service.updateWorkflowBoard({
       patch: { automation: { globalParallelLimit: 999 } },
@@ -284,6 +285,31 @@ describe('stage role admission', () => {
     let admitted = drain.admitted.find(item => item.cardId === cardId);
     assert.equal(admitted.agent, 'ui-engineer');
     assert.equal(admitted.result.run.roleRouting.source, 'orchestrator');
+  });
+
+  it('a role the catalog does not name is refused on save, and a known role outside the pool is not', async () => {
+    let choose = async (service, cardId, agent) => {
+      let result = await handleWorkflowBoardTool({}, 'workflow_board', {
+        action: 'update_item',
+        boardId: service.ensureBoard().id,
+        cardId,
+        patch: { metadata: { roleChoice: { execute: { agent, reason: 'Fits the work' } } } },
+      }, 'orchestrator', { workflowService: service });
+      return JSON.parse(result.content[0].text);
+    };
+    let service = makeService([], { listRoles: async () => ['orchestrator', 'data-analyst'] });
+    let cardId = makeExecuteCard(service, 'unknown-role');
+    for (let agent of ['no-such-role', 'main', 'Orchestrator']) {
+      let payload = await choose(service, cardId, agent);
+      assert.equal(payload.ok, false, agent);
+      assert.match(payload.error, new RegExp(agent));
+      assert.equal(service.getCard(cardId).metadata.roleChoice, undefined);
+    }
+    assert.equal((await choose(service, cardId, 'data-analyst')).ok, true);
+    assert.equal(service.getCard(cardId).metadata.roleChoice.execute.agent, 'data-analyst');
+
+    let withoutCatalog = makeService([], { listRoles: async () => [] });
+    assert.equal((await choose(withoutCatalog, cardId, 'no-such-role')).ok, true, 'an unreadable catalog refuses nothing');
   });
 
   it('an update_item that puts the role choice at the top level is refused with the patch path and stores nothing', async () => {

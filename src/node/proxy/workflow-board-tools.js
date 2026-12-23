@@ -1342,6 +1342,7 @@ export async function handleWorkflowBoardTool(
   };
   let result;
   try {
+    if (action === 'update_item') await service.assertKnownExecuteRole?.(serviceArgs);
     result = await method(serviceArgs, context);
   } catch (error) {
     return errorResult(`Workflow board service failed for action=${action}: ${error.message}`, {

@@ -224,6 +224,17 @@ describe('the newest explicit audit verdict decides the audit check', () => {
     assert.equal(service.getCard('later-signature').metadata?.resultAudit, undefined);
   });
 
+  it('takes no verdict from an execute run of a role that also audits', async () => {
+    await plantAuditedCard('execute-by-auditor', 'COMPLETION_PROOF: PASS');
+    let run = sg.get('workflowRuns/run-execute-by-auditor');
+    sg.commit([{ op: 'set', path: 'workflowRuns/run-execute-by-auditor', value: {
+      ...run,
+      roleRouting: { stage: 'execute', agent: 'code-reviewer' },
+    } }], 'test:execute-by-auditor');
+    await drive();
+    assert.equal(auditOf('execute-by-auditor'), undefined);
+  });
+
   it('does not accept PASS from a read-only run that changed its checkout', async () => {
     await plantAuditedCard('changed-readonly', 'COMPLETION_PROOF: PASS');
     let run = sg.get('workflowRuns/run-changed-readonly');
