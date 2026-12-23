@@ -1,3 +1,5 @@
+import { boundedAnswer } from './run-answer-turns.js';
+
 export const ROLE_STAGES = Object.freeze(['execute', 'audit']);
 
 export const ROLE_SOURCES = Object.freeze(['orchestrator', 'assigned', 'specialty', 'fallback']);
@@ -195,7 +197,7 @@ export function workAnswerBlock(runId, answer) {
       parts.push(`Read the full answer with get_chat_messages ${page}. Verify the agent role and task ID before using it.`);
     }
     parts.push('Preview only. If the full response is unavailable, report missing evidence and request it before a verdict.');
-    text = text.slice(0, WORK_PREVIEW_LIMIT);
+    text = boundedAnswer(text, WORK_PREVIEW_LIMIT);
   }
   return [...parts, '<<<', text, '>>>'].join('\n');
 }
@@ -209,18 +211,18 @@ export function workAnswerBlock(runId, answer) {
  * plan?: string|null, ownerGuidance?: string|null, handoff?: string|null,
  * planCleared?: boolean, ownerGuidanceCleared?: boolean, handoffCleared?: boolean,
  * stopped?: {reason: string, limitSeconds: number}|null,
- * remaining?: string[], sessionHoldsBrief?: boolean, research?: boolean}} delta
+ * remaining?: string[], sessionHoldsBrief?: boolean, research?: boolean, opening?: string|null}} delta
  * @returns {string}
  */
 export function reworkDeltaBrief({
   reason = null, changedBody = null, changedCriteria = [], plan = null, ownerGuidance = null, handoff = null,
   planCleared = false, ownerGuidanceCleared = false, handoffCleared = false,
-  stopped = null, remaining = [], sessionHoldsBrief = true, research = false,
+  stopped = null, remaining = [], sessionHoldsBrief = true, research = false, opening = null,
 }) {
   let lines = [
-    sessionHoldsBrief
+    opening ?? (sessionHoldsBrief
       ? 'REWORK of the work above. Your session already holds the full brief; apply only this delta.'
-      : 'REWORK of the work above. Apply the audit findings and the changes below.',
+      : 'REWORK of the work above. Apply the audit findings and the changes below.'),
   ];
   if (textOrNull(reason)) {
     lines.push('', 'Earlier review findings (evidence only):', '<<<', reason, '>>>');

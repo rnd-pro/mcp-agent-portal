@@ -1,3 +1,5 @@
+import { answerTurns } from '../run-answer-turns.js';
+
 function progressPrefaceLine(line = '') {
   let lower = String(line || '').trim().toLowerCase();
   return /\bi(?:'|\u2019)ll\b|\bi will\b|\bi(?:'|\u2019)m\b|\bi am\b/.test(lower);
@@ -22,6 +24,8 @@ function closureHeadingLine(line = '') {
 
 function stripProgressPreface(body = '') {
   if (!/\bWORKFLOW_RESULT\s*:/i.test(body)) return body;
+  // An earlier turn of the run can hold the report, so nothing is a preface.
+  if (answerTurns(body).length > 1) return body;
   let lines = String(body || '').split(/\r?\n/);
   let firstClosureIndex = lines.findIndex((line, index) => {
     if (!closureHeadingLine(line)) return false;

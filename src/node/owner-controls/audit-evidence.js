@@ -1,4 +1,5 @@
 import { checkFailed, checkPassed } from '../../iso/workflow-board.js';
+import { boundedAnswer } from '../run-answer-turns.js';
 
 const TEXT_LIMIT = 4000;
 
@@ -72,7 +73,7 @@ export function auditEvidence(runs, updates, revision, cardId, includeFailures =
       source: 'executor',
       runId: executor.id,
       artifactRevision: revision,
-      text: String(executor.verification.text).slice(0, TEXT_LIMIT),
+      text: boundedAnswer(executor.verification.text, TEXT_LIMIT),
     });
   }
   let visibleChecks = checks.filter(([, check]) => checkPassed(check) || (includeFailures && failed(check)));

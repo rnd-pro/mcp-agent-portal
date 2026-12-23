@@ -15,7 +15,7 @@ import { browserPath } from '../../src/node/proxy/browser-state.js';
 import { agentPrincipal, humanPrincipal } from '../../src/node/server/principal.js';
 import { mirrorTaskId } from '../../src/node/tracker-queue/mirror-rows.js';
 import { createTrackerQueue } from '../../src/node/tracker-queue/tracker-queue.js';
-import { createFakeGoogle, createMemorySecrets, signInFake } from './fixtures/fake-google-sheets.js';
+import { createFakeGoogle, createMemorySecrets, filledByFormula, formula, signInFake } from './fixtures/fake-google-sheets.js';
 import { createBoardHarness } from './fixtures/orchestration-board.js';
 import { trackerBudget } from './fixtures/tracker-host.js';
 
@@ -649,8 +649,9 @@ describe('tracker rows of the improvement proposals', () => {
 
   it('goes below the last filled row, past prepared formulas and checkboxes, and writes no formula column', async () => {
     let header = [...HEADER, 'Seen'];
-    let person = ['=ROW()-1', '', '', '', 'Typed by a person', '', '', '', '', '', '', '', '', '', '', false];
-    let prepared = ['=ROW()-1', '', '', '', '', '', '', '', '', '', '', '', '', '', '', false];
+    let number = formula('=ROW()-1', '1');
+    let person = [number, '', '', '', 'Typed by a person', '', '', '', '', '', '', '', '', '', '', false];
+    let prepared = [number, '', '', '', '', '', '', '', '', '', '', '', '', '', '', false];
     openSheet([header, person, prepared, prepared], { rowCount: 4 });
     record('First.');
     let cardId = await approved('Exports lose a row.');
@@ -659,16 +660,87 @@ describe('tracker rows of the improvement proposals', () => {
     await pass();
     assert.equal(google.state.grid[2][1], state().standingId);
     assert.equal(google.state.grid[3][1], mirrorTaskId(cardId));
-    assert.deepEqual(google.state.grid.slice(1, 4).map(row => row[0]), ['=ROW()-1', '=ROW()-1', '=ROW()-1']);
+    assert.deepEqual(google.state.grid.slice(1, 4).map(row => row[0]), [number, number, number]);
     assert.equal(google.state.rowCount, 5, 'the full tab got one more row');
+  });
 
-    person[header.indexOf('Stage')] = '=ARRAYFORMULA(D2:D)';
-    openSheet([header, person]);
-    harness.sg.commit([{ op: 'delete', path: 'improvementProposalRows' }], 'test');
-    rows = connect();
+  // A tab with the given cells in the rows below the header, by header name.
+  function sheetWith(rowsByName, headerCells = {}) {
+    openSheet([
+      HEADER.map(name => headerCells[name] ?? name),
+      ...rowsByName.map(cells => HEADER.map(name => cells[name] ?? '')),
+    ]);
+  }
+
+  it('takes text that starts with = for text and never overwrites it', async () => {
+    let heading = '=== RESULT, revision 2 ===\nThe sequence (first, second) and the filter (new).';
+    let literal = '=> see report: sort (a)';
+    sheetWith([
+      {
+        Task: 'Typed by a person',
+        Output: heading,
+      },
+      {
+        Output: literal,
+      },
+    ]);
+    record('First.');
     await pass();
-    assert.deepEqual(google.state.writes, []);
-    assert.equal(status().problem.code, 'formula_column');
+    let output = HEADER.indexOf('Output');
+    assert.equal(status().problem, null);
+    assert.deepEqual(google.state.grid.slice(1, 3).map(row => row[output]), [heading, literal]);
+    assert.equal(google.state.grid[3][1], state().standingId);
+  });
+
+  it('writes no column that an array formula fills', async () => {
+    let task = { Task: 'Typed by a person' };
+    let spread = formula('=ARRAYFORMULA(D2:D)', 'x');
+    let refused = [
+      ['a formula in the header', [task], { Stage: formula('=ARRAYFORMULA({"Stage"; D2:D})', 'Stage') }],
+      ['a formula in a row', [{ ...task, Stage: spread }], {}],
+      ['a formula broken by a typed value', [
+        { ...task, Stage: formula('=ARRAYFORMULA(D2:D)', '#REF!', 'REF') },
+        { ...task, Stage: 'typed' },
+      ], {}],
+      ['a formula in the column to the left', [{ ...task, Progress: spread, Stage: filledByFormula('x') }], {}],
+      ['a value filled into the free row', [task, { Stage: filledByFormula('x') }], {}],
+      ['a formula of its own in the free row', [task, { Stage: formula('=D3', 'x') }], {}],
+    ];
+    record('First.');
+    for (let [name, cells, header] of refused) {
+      sheetWith(cells, header);
+      let before = structuredClone(google.state.grid);
+      rows = connect();
+      await pass();
+      assert.equal(status().problem?.code, 'formula_column', name);
+      assert.match(status().problem.message, /Stage/, name);
+      assert.deepEqual(google.state.writes, [], name);
+      assert.deepEqual(google.state.grid, before, name);
+    }
+  });
+
+  it('is not stopped by an array formula beside the columns it writes or one that ended above', async () => {
+    sheetWith([
+      {
+        'Task': 'Typed by a person',
+        'Task #': formula('=ARRAYFORMULA(ROW(A2:A))', '1'),
+        'Stage': formula('=SORT(D2:D3)', 'x'),
+        'Output': formula('=IF(A2=1, "sort (a)", "")', 'sort (a)'),
+      },
+      {
+        'Task': 'Another one',
+        'Task #': filledByFormula('2'),
+        'Stage': 'typed',
+      },
+      {
+        'Task #': filledByFormula('3'),
+      },
+    ]);
+    record('First.');
+    await pass();
+    assert.equal(status().problem, null);
+    assert.equal(google.state.grid[3][1], state().standingId);
+    assert.deepEqual(google.state.grid[3][0], filledByFormula('3'));
   });
 
   it('says what is missing and writes nothing without a tracker, REST access, permission or sign-in', async () => {

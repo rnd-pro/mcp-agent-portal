@@ -1,3 +1,4 @@
+import { normalizeChecklistLoop, normalizeChecklistRound } from './workflow-checklist.js';
 import { newestCardRun, runPauseState } from './workflow-card-facts.js';
 
 export const WORKFLOW_BOARD_SCHEMA = 'workflow-board/v2';
@@ -1236,6 +1237,9 @@ export function normalizeWorkflowUsage(value) {
     let count = nonNegativeIntOrNull(value[field]);
     if (count !== null) usage[field] = count;
   }
+  // The size of the session's context after the run. It is a state, so it is never added up.
+  let contextTokens = nonNegativeIntOrNull(value.contextTokens);
+  if (contextTokens) usage.contextTokens = contextTokens;
   let models = normalizeModelUsage(value.models);
   if (models) usage.models = models;
   let subagentItems = normalizeSubagentItems(value.subagentItems);
@@ -1577,6 +1581,7 @@ export function normalizeWorkflowBoardAutomation(input = {}) {
   let rootConvergence = normalizeWorkflowRootConvergence(
     automation.rootConvergence ?? automation.root_convergence,
   );
+  let checklistLoop = normalizeChecklistLoop(automation.checklistLoop);
   let globalParallelLimit = positiveIntegerOrUndefined(
     automation.globalParallelLimit ?? automation.global_parallel_limit,
   );
@@ -1636,6 +1641,7 @@ export function normalizeWorkflowBoardAutomation(input = {}) {
     ...(leaseTtlMs ? { leaseTtlMs } : {}),
     ...(daemonFloorSignWaiver ? { daemonFloorSignWaiver } : {}),
     ...(budget ? { budget } : {}),
+    ...(checklistLoop ? { checklistLoop } : {}),
   };
 }
 
@@ -2008,6 +2014,8 @@ export function normalizeWorkflowRunInput(input = {}, opts = {}) {
     // The working directory the run executed in, and whether a rework resumed the previous executor session.
     workingDir: textOrNull(input.workingDir ?? input.working_dir),
     sessionContinuity: input.sessionContinuity && typeof input.sessionContinuity === 'object' ? { ...input.sessionContinuity } : null,
+    // How the checklist loop started this executor run and what it decided at its end; null without the loop.
+    checklistRound: normalizeChecklistRound(input.checklistRound),
     // Fingerprints of the guidance dispatched to this executor session, or null for older runs.
     guidanceFingerprints: normalizeGuidanceFingerprints(input.guidanceFingerprints),
     stageProtocol: ['tool', 'directive'].includes(input.stageProtocol) ? input.stageProtocol : null,
