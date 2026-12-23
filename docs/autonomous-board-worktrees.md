@@ -130,7 +130,8 @@ OUTPUT_FILE: tmp/report.md
   folders, files over 64 MB, names of credential files and content with a secret (the
   check of the preview publication). The auditor sees the reason.
 - A refused, changed or uncopied file keeps the worktree. The reason is under
-  `metadata.worktree.retained` with the code `outputs`. The card still closes.
+  `metadata.worktree.retained` with the code `outputs`. The card still closes, and later runs of the task, also
+  of the parent card, read the file and the reason in place of the file list.
 - Any other ignored file is deleted with the worktree, also one the answer mentions.
 - A new declaration replaces the earlier one. A rejected card delivers no files.
 

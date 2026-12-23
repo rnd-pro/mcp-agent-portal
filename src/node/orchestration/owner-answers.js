@@ -53,17 +53,24 @@ export function createOwnerAnswers({
     return service.openTaskCards(card.id).filter(asksOwner);
   }
 
-  // The asking cards the answer names as the row's notification does: a new line starts with the id or the title and a
-  // colon. A name two of them share names neither.
-  function namedCards(asking, task, body, before) {
+  // The cards of the task, closed ones too, that the text names as the row's notification does: a line that was not there
+  // before starts with the id or the title and a colon. A name two cards share is `clear` for neither.
+  function namedCards(card, task, body, before) {
     let fields = Object.keys(task.fields ?? {}).map(name => `${name}: `);
-    let lines = body.split('\n')
-      .map(line => line.slice(fields.find(field => line.startsWith(field))?.length ?? 0).trim())
-      .filter(line => line && !before.includes(line))
-      .map(line => line.toLowerCase());
-    let namesOf = card => [card.id, card.title, rollupTitle(card.title)].map(name => `${name}:`.toLowerCase());
-    return asking.filter(card => namesOf(card).some(name => lines.some(line => line.startsWith(name))
-      && !asking.some(other => other !== card && namesOf(other).includes(name))));
+    let linesOf = text => text.split('\n')
+      .map(line => line.slice(fields.find(field => line.startsWith(field))?.length ?? 0).trim().toLowerCase());
+    let old = new Set(linesOf(before ?? ''));
+    let lines = linesOf(body).filter(line => !old.has(line));
+    let cards = [card, ...service.cardsBelow(card.id)].map(item => ({
+      id: item.id,
+      names: [item.id, item.title, rollupTitle(item.title)].map(name => `${name}:`.toLowerCase())
+        .filter(name => lines.some(line => line.startsWith(name))),
+    })).filter(item => item.names.length);
+    return {
+      any: cards.length > 0,
+      clear: cards.filter(item => item.names.some(name => !cards.some(other => other !== item && other.names.includes(name))))
+        .map(item => item.id),
+    };
   }
 
   // The text the row now holds in these fields. The context fields come first: an answer is usually there.
@@ -78,11 +85,13 @@ export function createOwnerAnswers({
    * @property {string} replyId
    * @property {number} revision
    * @property {number} [at] when the answer was first seen
-   * @property {string} [before] the text of the card before the answer; its lines name no card again
+   * @property {string|null} [before] the text of the card before the answer; its lines name no card again. Null when it
+   *   is unknown: then a name only keeps the answer from a card that is not named
    */
 
   /**
-   * Give the owner's answer to the cards below that asked before it: the ones it names, else the only one.
+   * Give the owner's answer to the cards below that asked before it: the ones it names, else the only one. An answer that
+   * names a card which asks nothing releases no other card.
    * @param {object} card the card of the row
    * @param {object} task
    * @param {OwnerAnswer} answer
@@ -91,9 +100,11 @@ export function createOwnerAnswers({
   function answerBelow(card, task, { body, replyId, revision, at = Infinity, before = card.body ?? '' }) {
     let asking = cardsAsking(card);
     let older = asking.filter(item => askedAt(item) > 0 && askedAt(item) <= at);
-    let named = namedCards(asking, task, body, before);
-    let given = named.filter(item => older.includes(item));
-    if (!named.length && older.length === 1 && !asksOwner(card)) given = older;
+    let onlyOne = older.length === 1 && !asksOwner(card);
+    let named = namedCards(card, task, body, before);
+    let given = [];
+    if (!named.any) given = onlyOne ? older : [];
+    else if (before !== null || onlyOne) given = older.filter(item => named.clear.includes(item.id));
     for (let item of given) {
       reply(item, body, `${replyId}:${item.id}`, trackerSource(task, revision), askedAt(item));
     }

@@ -168,13 +168,15 @@ export function auditOutputLines(outputs) {
 }
 
 /**
- * @param {object[]} cards cards whose output files the host kept
- * @returns {string} where a run finds the outputs these cards delivered
+ * @param {object[]} cards cards whose output files the host kept or refused
+ * @returns {string} where a run finds the outputs these cards delivered, and why a card delivered none
  */
 export function keptOutputsBlock(cards) {
   if (!cards.length) return '';
   return [
     '\n\nAudited output files of the cards of this task (read only):',
-    ...cards.flatMap(({ id, metadata }) => metadata.outputs.files.map(file => `- ${id}: ${path.join(metadata.outputs.dir, file.path)}`)),
+    ...cards.flatMap(({ id, metadata }) => (metadata.outputs?.dir
+      ? metadata.outputs.files.map(file => `- ${id}: ${path.join(metadata.outputs.dir, file.path)}`)
+      : [`- ${id}: not delivered, ${metadata.worktree.retained.detail}`])),
   ].join('\n');
 }

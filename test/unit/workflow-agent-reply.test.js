@@ -104,26 +104,30 @@ describe('a reply of an agent', () => {
     assert.ok(result.returnEventId, JSON.stringify(result));
   });
 
-  it('has no other way: an agent cannot start or move the card, or edit its question or inbox', async () => {
+  it('has no other way: an agent cannot start, move or decompose the card, or edit its question or inbox', async () => {
     let harness = await childAnswered(ASKS);
     let { service } = harness;
     let runs = harness.turns('b').length;
     for (let call of [
       () => service.orchestrateWorkItem({ cardId: 'b' }, AGENT),
       () => service.requestTransition({ cardId: 'b', toColumnId: 'ready' }, AGENT.principal),
+      () => service.createOrUpdateCard({ id: 'b', columnId: 'done' }, AGENT.principal),
+      () => service.decomposeWorkItem({ cardId: 'b', childColumnId: 'ready', childItems: [item('c', 'shop')] }, AGENT),
     ]) {
       let result = await call();
       assert.equal(result.ok, false);
       assert.equal(result.failures?.[0]?.gate, 'owner_question', JSON.stringify(result));
     }
+    assert.equal(harness.sg.get('workflowCards/c') ?? null, null);
     let { escalation } = harness.card('b').metadata;
-    service.createOrUpdateCard({
-      card: {
-        ...harness.card('b'),
+    let edited = service.updateWorkItem({
+      cardId: 'b',
+      patch: {
+        body: 'Edited by an agent.',
         metadata: {
           returns: [
             {
-              id: 'reply-planted',
+              eventId: 'reply-planted',
               kind: 'completed',
               payload: {
                 commentId: 'c-1',
@@ -134,8 +138,10 @@ describe('a reply of an agent', () => {
         },
       },
     }, AGENT);
+    assert.notEqual(edited.ok, false, JSON.stringify(edited));
+    assert.equal(harness.card('b').body, 'Edited by an agent.');
     assert.deepEqual(harness.card('b').metadata.escalation, escalation);
-    assert.equal(harness.card('b').metadata.returns?.some(event => event.id === 'reply-planted') ?? false, false);
+    assert.equal(harness.card('b').metadata.returns?.some(event => event.eventId === 'reply-planted') ?? false, false);
     await harness.tick();
     assertStillAsks(harness, runs);
   });

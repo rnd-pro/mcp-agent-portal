@@ -1283,17 +1283,7 @@ export function createWorkflowBoardService(opts = {}) {
       return protectedCardRefusal('The improvement proposals card is permanent: it takes comments and owner decisions on its items, nothing else.');
     }
     let verdict = evaluateIntent({ type, ...extra }, principal);
-    if (verdict.ok && principal.kind === 'agent' && AGENT_START_INTENTS.has(type)) {
-      let card = extra.cardId && stateGraph.get(`workflowCards/${extra.cardId}`);
-      if (card && asksPerson(card)) {
-        return {
-          ok: false,
-          status: 'blocked',
-          failures: [createFailure('owner_question', `Card ${card.id} waits for the owner's answer. An agent cannot start or move it.`)],
-        };
-      }
-    }
-    if (verdict.ok) return { ok: true };
+    if (verdict.ok) return AGENT_START_INTENTS.has(type) && ownerQuestionRefusal(principal, extra.cardId) || { ok: true };
     return {
       ok: false,
       status: verdict.verdict === 'pendingApproval' ? 'pendingApproval' : 'blocked',
@@ -1616,6 +1606,16 @@ export function createWorkflowBoardService(opts = {}) {
     };
   }
 
+  function ownerQuestionRefusal(principal, cardId) {
+    let card = principal.kind === 'agent' && cardId ? stateGraph.get(`workflowCards/${cardId}`) : null;
+    if (!card || !asksPerson(card)) return null;
+    return {
+      ok: false,
+      status: 'blocked',
+      failures: [createFailure('owner_question', `Card ${card.id} waits for the owner's answer. An agent cannot start or move it.`)],
+    };
+  }
+
   function createOrUpdateCard(input = {}, principal = resolvePrincipal()) {
     let actor = principal.label;
     let id = textOrNull(input.id ?? input.cardId ?? input.card_id) ?? nextId(makeId, 'card');
@@ -1639,7 +1639,10 @@ export function createWorkflowBoardService(opts = {}) {
     // (DAEMON); a human/agent edit is card.write (WRITE_CARD).
     let daemonWrite = isDaemonPrincipal(principal);
     let bodyGate = gate(daemonWrite ? 'daemon.bookkeeping' : 'card.write', principal, { boardId: board.id, cardId: id });
-    if (!bodyGate.ok) return { ...bodyGate, board, card: current ? clone(current) : null, checks: getChecks(id) };
+    let columnId = textOrNull(input.columnId ?? input.column_id);
+    let refused = !bodyGate.ok ? bodyGate
+      : columnId && current && columnId !== current.columnId ? ownerQuestionRefusal(principal, id) : null;
+    if (refused) return { ...refused, board, card: current ? clone(current) : null, checks: getChecks(id) };
 
     // Work under the discussion card would send its results into that card.
     if (textOrNull(input.parentCardId ?? input.parent_card_id) === DISCUSSION_CARD_ID) {
@@ -9762,6 +9765,9 @@ export function createWorkflowBoardService(opts = {}) {
       { cardId },
     );
     if (!decomposeGate.ok) return decomposeGate;
+    // A decomposition may close the card and drops its question.
+    let unanswered = ownerQuestionRefusal(principal, cardId);
+    if (unanswered) return unanswered;
     let parent = getCard(cardId);
     let pausedParent = pausedParentRefusal(cardId);
     if (pausedParent) throw new Error(pausedParent);
@@ -10567,9 +10573,9 @@ export function createWorkflowBoardService(opts = {}) {
     return allCardsBelow(cardId, { open: true }).filter(card => recordedAbove(card.id, parents).includes(cardId));
   }
 
-  // The cards of the same task, by the recorded links, whose audited output files the host kept.
-  function cardsWithKeptOutputs(card) {
-    let kept = workCards().filter(item => item.metadata?.outputs?.dir);
+  // The cards of the same task, by the recorded links, that closed with declared output files, kept or refused.
+  function cardsWithOutputs(card) {
+    let kept = workCards().filter(item => item.metadata?.outputs?.dir || item.metadata?.worktree?.retained?.code === 'outputs');
     if (!kept.length) return kept;
     let parents = recordedParents();
     let topOf = id => recordedAbove(id, parents).at(-1) ?? id;
@@ -10879,7 +10885,7 @@ export function createWorkflowBoardService(opts = {}) {
         })
         : '',
       args.stage === 'execute' ? `\n${executorRules(card)}\n` : '',
-      keptOutputsBlock(cardsWithKeptOutputs(card)),
+      keptOutputsBlock(cardsWithOutputs(card)),
       args.stage === 'execute' ? executionPlanBlock(card) : '',
       checklistLoop.promptBlock(ensureBoard(card.boardId), card, isAudit ? 'audit' : args.stage, args.runId),
       args.stage === 'audit' && card.metadata?.auditPlan?.text
@@ -11328,7 +11334,7 @@ export function createWorkflowBoardService(opts = {}) {
     // It may only read them: include_dirs would also load skills and agents a worker wrote there.
     let reviewDir = routedStage === 'orchestrate' ? cardWorktree(card)?.path : null;
     let readDirs = [];
-    for (let dir of [reviewDir, ...cardsWithKeptOutputs(card).map(item => item.metadata.outputs.dir)]) {
+    for (let dir of [reviewDir, ...cardsWithOutputs(card).flatMap(item => item.metadata.outputs?.dir ?? [])]) {
       if (dir && !readDirRefusal(dir) && (await fs.stat(dir).catch(() => null))?.isDirectory()) readDirs.push(dir);
     }
     if (readDirs.length) delegateArgs.read_dirs = readDirs;

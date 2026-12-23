@@ -159,6 +159,48 @@ describe('an owner answer for a card below the card of the row', () => {
     assert.equal(repliesTo('other').length, 1, 'an old line names no card again');
   });
 
+  it('gives a line for a card that no longer asks to no other card, closed or not', async () => {
+    await childrenAsk('kid', 'other');
+    let notes = 'Child other: use A.';
+    await answer({
+      notes,
+    });
+    assert.equal(repliesTo('other').length, 1);
+    await tick();
+    for (let line of ['Child other: also make it blue.', 'Child other: use A']) {
+      notes = `${notes}\n${line}`;
+      await answer({
+        notes,
+      });
+      setCard('other', {
+        columnId: 'done',
+      });
+    }
+    assert.deepEqual(repliesTo('kid'), []);
+    assert.equal(harness.service.cardWaiting('kid').reason, 'human');
+    assert.match(card(ROOT).body, /also make it blue/);
+  });
+
+  it('gives a line written during a pause to no card it does not name', async () => {
+    await childrenAsk('kid', 'other');
+    await answer({
+      notes: 'Child other: use A.',
+    });
+    await tick();
+    harness.editRow('T-1', {
+      status: 'Paused',
+    });
+    await harness.poll();
+    await answer({
+      notes: 'Child other: use A.\nChild other: also make it blue.',
+    });
+    harness.editRow('T-1', {
+      status: 'Ready',
+    });
+    await harness.poll();
+    assert.deepEqual(repliesTo('kid'), []);
+  });
+
   it('gives the answer to no card when two that ask share the name', async () => {
     await childrenAsk('kid', 'other');
     setCard('other', {

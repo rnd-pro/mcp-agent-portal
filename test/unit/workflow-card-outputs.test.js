@@ -140,7 +140,7 @@ describe('output files of a card', () => {
     let split = await harness.service.decomposeWorkItem({
       cardId: 'top',
       childColumnId: 'in-progress',
-      childItems: ['a', 'b'].map(id => ({
+      childItems: ['a', 'b', 'c'].map(id => ({
         id,
         title: `Part ${id}`,
         assignedAgent: 'backend-engineer',
@@ -161,6 +161,23 @@ describe('output files of a card', () => {
     });
     assert.deepEqual(harness.pool.calls.at(-1).read_dirs, [dir]);
     assert.ok(lastPrompt().includes(`- a: ${path.join(dir, REPORT)}`));
+
+    harness.patchCard('a', {}, {
+      outputs: {
+        paths: [REPORT],
+      },
+      worktree: {
+        retained: {
+          code: 'outputs',
+          detail: `output file ${REPORT} is larger than 64 MB`,
+        },
+      },
+    });
+    await harness.service.orchestrateWorkItem({
+      cardId: 'c',
+      force: true,
+    });
+    assert.ok(lastPrompt().includes(`- a: not delivered, output file ${REPORT} is larger than 64 MB`));
 
     addCard('stranger', 'top');
     await harness.service.orchestrateWorkItem({

@@ -433,7 +433,7 @@ export function createMainIntake({
         relayAnswer(resumed, task, {
           body: statusAnswer(task, event.revision, event.status),
           // An answer written during the pause reached the card of the row alone.
-          ...(written ? { forAsking: written.payload.answer } : {}),
+          ...(written ? { forAsking: written.payload.answer, before: null } : {}),
           replyId: `tracker:${event.key}`,
           revision: event.revision,
           at: written?.raisedAt ?? event.seenAt,
