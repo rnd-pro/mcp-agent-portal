@@ -4,16 +4,24 @@ import { WorkspaceMcpError } from '../google-workspace/mcp-client.js';
 const SHEETS_API = 'https://sheets.googleapis.com/v4/spreadsheets';
 
 /**
- * @param {{ userEnteredValue?: Record<string, any>, effectiveValue?: Record<string, any> }} cell of the Sheets API
+ * @param {{ userEnteredValue?: Record<string, any>, effectiveValue?: Record<string, any>, userEnteredFormat?: object, dataValidation?: object }} cell of the Sheets API
  * @returns {SheetCell}
  */
-function sheetCell({ userEnteredValue: own, effectiveValue: shown }) {
+function sheetCell({ userEnteredValue: own, effectiveValue: shown, userEnteredFormat: format, dataValidation: validation }) {
   return {
     value: own?.stringValue ?? own?.numberValue ?? own?.boolValue,
     formula: own?.formulaValue,
     error: shown?.errorValue?.type,
     computed: Boolean(shown) && !own,
+    format,
+    validation,
   };
+}
+
+// Text stays text, also when it starts with `=`.
+function enteredValue(value) {
+  if (typeof value === 'boolean') return { boolValue: value };
+  return typeof value === 'number' ? { numberValue: value } : { stringValue: String(value) };
 }
 
 /** @param {string} name */
@@ -35,7 +43,7 @@ export function columnLetter(index) {
 
 /**
  * A cell as Sheets stores it: a formula or a value of its own. Text that starts with `=` is a value.
- * @typedef {{ value?: string|number|boolean, formula?: string, error?: string, computed?: boolean }} SheetCell
+ * @typedef {{ value?: string|number|boolean, formula?: string, error?: string, computed?: boolean, format?: object, validation?: object }} SheetCell
  * @typedef {{ row: number, column: number, rows: SheetCell[][] }} SheetBlock 1-based position of the first cell
  */
 
@@ -50,9 +58,12 @@ export function columnLetter(index) {
  * @property {() => Promise<string[]>} readTabNames
  * @property {(sheet: string, cells: Array<{ row: number, column: number, value: string|number }>) => Promise<void>} writeCells
  *   1-based row and column numbers
- * @property {(ranges: string[], options?: { computed?: boolean }) => Promise<{ rowCount: number, blocks: SheetBlock[] }>} [readCells]
- *   what the cells hold, one block per range; `computed` also tells the cells a formula elsewhere fills
- * @property {(sheet: string, count: number) => Promise<void>} [addRows] blank rows at the end of the tab
+ * @property {(ranges: string[], options?: { computed?: boolean }) => Promise<{ sheetId: number, rowCount: number, blocks: SheetBlock[] }>} [readCells]
+ *   what the cells hold, one block per range; `computed` also tells the cells a formula elsewhere fills,
+ *   the formats and the validation rules
+ * @property {(insert: { sheetId: number, row: number, column: number, cells: SheetCell[], prepared: boolean }) => Promise<void>} [insertRow]
+ *   a new row with its cells in one request; nothing of a present row is overwritten. `prepared`: the cells carry the
+ *   formats and validation, else the row takes them from the one above
  * @property {() => Promise<string|undefined>} readTimeZone the spreadsheet's time zone
  * @property {(baseMs: number) => number} [pollDelayMs] how long to wait before the next poll
  */
@@ -136,11 +147,7 @@ export function createMcpSheetsTransport({ spreadsheetId, client, usage }) {
               {
                 values: [
                   {
-                    userEnteredValue: typeof value === 'number' ? {
-                      numberValue: value,
-                    } : {
-                      stringValue: value,
-                    },
+                    userEnteredValue: enteredValue(value),
                   },
                 ],
               },
@@ -215,15 +222,16 @@ export function createRestSheetsTransport({ spreadsheetId, getAccessToken, fetch
     },
     // The grid read names what is a formula; the values API shows a formula and text starting with `=` alike.
     async readCells(ranges, { computed = false } = {}) {
-      let value = computed ? 'effectiveValue' : 'effectiveValue(errorValue(type))';
+      let value = computed ? 'effectiveValue,userEnteredFormat,dataValidation' : 'effectiveValue(errorValue(type))';
       let query = new URLSearchParams([
         ...ranges.map(range => ['ranges', range]),
-        ['fields', `sheets(properties(gridProperties(rowCount)),data(startRow,startColumn,rowData(values(userEnteredValue,${value}))))`],
+        ['fields', `sheets(properties(sheetId,gridProperties(rowCount)),data(startRow,startColumn,rowData(values(userEnteredValue,${value}))))`],
         ['prettyPrint', 'false'],
       ]);
       let data = await api('GET', `${baseUrl}?${query}`);
       let [{ properties, data: blocks }] = data.sheets;
       return {
+        sheetId: properties.sheetId ?? 0,
         rowCount: properties.gridProperties.rowCount,
         blocks: blocks.map(block => ({
           row: (block.startRow ?? 0) + 1,
@@ -232,17 +240,38 @@ export function createRestSheetsTransport({ spreadsheetId, getAccessToken, fetch
         })),
       };
     },
-    async addRows(sheet, count) {
-      let data = await api('GET', `${baseUrl}?fields=sheets.properties(sheetId,title)`);
-      let properties = data.sheets?.find(entry => entry.properties.title === sheet)?.properties;
-      if (!properties) throw new Error(`The spreadsheet has no "${sheet}" tab.`);
+    async insertRow({ sheetId, row, column, cells, prepared }) {
       await api('POST', `${baseUrl}:batchUpdate`, {
         requests: [
           {
-            appendDimension: {
-              sheetId: properties.sheetId ?? 0,
-              dimension: 'ROWS',
-              length: count,
+            insertDimension: {
+              range: {
+                sheetId,
+                dimension: 'ROWS',
+                startIndex: row - 1,
+                endIndex: row,
+              },
+              inheritFromBefore: !prepared,
+            },
+          },
+          {
+            updateCells: {
+              start: {
+                sheetId,
+                rowIndex: row - 1,
+                columnIndex: column - 1,
+              },
+              rows: [
+                {
+                  values: cells.map(({ value, formula, format, validation }) => ({
+                    ...(formula ? { userEnteredValue: { formulaValue: formula } } : {}),
+                    ...(value === undefined ? {} : { userEnteredValue: enteredValue(value) }),
+                    ...(format ? { userEnteredFormat: format } : {}),
+                    ...(validation ? { dataValidation: validation } : {}),
+                  })),
+                },
+              ],
+              fields: prepared ? 'userEnteredValue,userEnteredFormat,dataValidation' : 'userEnteredValue',
             },
           },
         ],

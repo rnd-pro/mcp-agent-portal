@@ -33,8 +33,9 @@ The rows use the tracker configured for the [tracker queue](tracker-queue.md): i
 - Write remarks on a proposal on the card, not in the notification cell: an edit there stops the updates of the row.
 - Each approved item gets one row, which follows its task until it is done or failed. Open, deferred and rejected items get none, and neither do tasks that were over before the switch was turned on.
 - Task IDs start with `portal-proposals:`. The queue skips such rows with reason `portal_mirror_row`, whatever their Agent ID and status are. The Portal leaves the Agent ID empty and never writes the claim, `contextFields`, `cardFields` columns or `Input Context`.
-- A new row goes below the last filled one. Columns are found by header name. A column computed by a formula stops the creation.
+- A new row is inserted below the last filled one and takes the formulas, formats and validation prepared there. Columns are found by header name. A column computed by a formula stops the creation.
 - Edits in the rows start nothing: decisions are made on the card. When a person changes a status, stage, notification, output or commit cell, or fills in the Agent ID, the Portal stops updating that row and shows the conflict on the card. It goes on once the cells hold its values again.
+- When rows moved during an update and it hit another row, a `write_displaced` alert names that row and its earlier texts for restoring by hand. The Portal does not write there again and updates its own row with the next pass.
 - Two rows with one Task ID are reported and not written. A removed row is not added again until the switch is turned off and on.
 - A pass runs every minute and reads the sheet only when something changed, and every 10 minutes to notice edits. Failures are retried after 1 minute, then with a growing delay up to 1 hour. Approvals and tasks never wait for the tracker.
 

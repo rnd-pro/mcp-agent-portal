@@ -34,9 +34,9 @@ export function fencedSource(source, fence) {
   if (!fence) return source;
   return {
     ...source,
-    async updateRow(rowKey, patch, guard, idField) {
+    async updateRow(rowKey, patch, guard, identity) {
       fence.assertCurrent('write a tracker row');
-      return source.updateRow(rowKey, patch, guard, idField);
+      return source.updateRow(rowKey, patch, guard, identity);
     },
     ...(source.appendRow ? {
       async appendRow(patch, idField) {

@@ -5,6 +5,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
+import { createWriteCheck } from '../../src/node/tracker-queue/row-check.js';
+import { WriteUnconfirmedError } from '../../src/node/tracker-queue/task-sources.js';
 import { createTrackerQueue } from '../../src/node/tracker-queue/tracker-queue.js';
 
 // A tracker row the queue finished as failed. The board later closes the card as delivered; the queue corrects
@@ -117,6 +119,28 @@ describe('tracker queue re-delivery of a finished-as-failed task', () => {
     assert.notEqual(records[0].lastUpdate, '2000-01-01 00:00');
     let journaled = JSON.parse(fs.readFileSync(journalPath, 'utf8')).tasks['T-1'];
     assert.deepEqual(journaled.shown, { progress: 100, stage: 'Done' });
+  });
+
+  it('records a delivery whose write was not confirmed once the next poll finds it, without a second write', async () => {
+    writeJournal(failedEntry());
+    let writes = 0;
+    let store = source.updateRow;
+    source.updateRow = async (rowKey, patch, guard, identity) => {
+      let rows = await source.listRows();
+      await store(rowKey, patch);
+      writes += 1;
+      throw new WriteUnconfirmedError(createWriteCheck({ rowKey, patch, guard, identity, rows }));
+    };
+    let tracker = queue();
+    let args = { taskId: 'T-1', sessionId: 'card-1', output: 'Board b, card card-1' };
+
+    assert.deepEqual(await tracker.redeliver(args), { ok: false, reason: 'write_unconfirmed' });
+    assert.equal(delivered.length, 0);
+    await tracker.poll();
+    assert.deepEqual(await tracker.redeliver(args), { ok: true, idempotent: true });
+
+    assert.equal(delivered.length, 1);
+    assert.equal(writes, 1);
   });
 
   it('refuses to re-deliver an entry that is not finished as failed, and writes nothing', async () => {

@@ -6,6 +6,10 @@ import { rowGuard } from './tracker-claim.js';
 import { rowReceipt } from './tracker-continuity.js';
 import { commitIdPatch, fillTemplate, formatClaim, mappedPatch, progressCell, timeCell } from './tracker-rows.js';
 
+const REPEAT = {
+  repeat: true,
+};
+
 function reportedState(report) {
   return report.state === 'waiting' ? `waiting:${report.kind ?? ''}:${report.reason ?? ''}` : 'running';
 }
@@ -37,6 +41,7 @@ function progressPatch(source, fields, shown, previous = {}) {
  * @param {string} context.owner
  * @param {ReturnType<typeof import('./queue-journal.js').createQueueJournal>} context.journal
  * @param {{ claimed: Record<string, string>, done: Record<string, string>, failed: Record<string, string>, waiting: Record<string, string> }} context.patches
+ * @param {ReturnType<typeof import('./tracker-checked-writes.js').createCheckedWrites>['write']} context.writeChecked
  * @param {Record<string, string>} context.notifications
  * @param {import('./tracker-rows.js').TrackerDateFormat} context.dateFormat
  * @param {number} context.leaseTtlMs
@@ -44,7 +49,7 @@ function progressPatch(source, fields, shown, previous = {}) {
  * @param {(delivery: {taskId: string, sessionId: string|null, revision: number|null, state: string, output: string|null}) => Promise<void>|void} context.onDelivered
  * @param {() => number} context.now
  * @returns {{
- *   writeRow: (task: object, patch: object) => Promise<void>,
+ *   writeRow: (task: object, patch: object, options?: object) => Promise<void>,
  *   withWrittenStatus: (entry: object, patch: object) => object, claimCell: (entry: object, expiresAt: number) => string,
  *   finish: (entry: object, task: object|null, state: string, reason: string|undefined, result: object, report?: object) => Promise<void>,
  *   recoverDelivery: (entry: object, task: object, result: object) => Promise<'done'|'hold'|'retry'>,
@@ -61,14 +66,10 @@ function progressPatch(source, fields, shown, previous = {}) {
 export function createRowWriter(context) {
   let { source, fields, owner, journal, patches, notifications, dateFormat, leaseTtlMs, alert, onDelivered, now } = context;
 
-  async function writeRow(task, patch) {
+  // `options.repeat`: the caller records the patch as shown, so an unconfirmed or displaced write is repeated later.
+  async function writeRow(task, patch, options) {
     let guard = rowGuard(task, fields, context.guardFields);
-    try {
-      await source.updateRow(task.rowKey, patch, guard, fields.id);
-    } catch (error) {
-      if (error.displaced) alert('write_displaced', error.message, task.taskId);
-      throw error;
-    }
+    await context.writeChecked(task, patch, guard, options);
     for (let name of Object.keys(guard)) {
       if (typeof patch[name] === 'string') task.fields[name] = patch[name];
     }
@@ -260,7 +261,7 @@ export function createRowWriter(context) {
     if (shownChanged) Object.assign(patch, progressPatch(source, fields, shown, entry.shown));
     if (Object.keys(patch).length) {
       Object.assign(patch, lastUpdatePatch());
-      await writeRow(task, patch);
+      await writeRow(task, patch, REPEAT);
     }
     journal.put(updated);
     if (decision && stateChanged) alert('task_needs_decision', `Task ${entry.taskId} needs a decision: ${report.reason ?? 'see the board'}.`, entry.taskId);
@@ -274,7 +275,7 @@ export function createRowWriter(context) {
       ...progressPatch(source, fields, shown, entry.shown),
       ...lastUpdatePatch(),
     };
-    if (Object.keys(patch).length) await writeRow(task, patch);
+    if (Object.keys(patch).length) await writeRow(task, patch, REPEAT);
     let updated = {
       ...entry,
       shown,
@@ -324,7 +325,7 @@ export function createRowWriter(context) {
     await writeRow(task, {
       [fields.claim]: claimCell(entry, expiresAt),
       ...lastUpdatePatch(),
-    });
+    }, REPEAT);
     journal.put({
       ...entry,
       rowKey: task.rowKey,
@@ -347,7 +348,7 @@ export function createRowWriter(context) {
       note,
       updatedAt: now(),
     };
-    if (task.claim?.token === entry.token) await writeRow(task, notePatch(updated));
+    if (task.claim?.token === entry.token) await writeRow(task, notePatch(updated), REPEAT);
     return updated;
   }
 
@@ -398,7 +399,7 @@ export function createRowWriter(context) {
         ]),
         ...progressPatch(source, fields, shown, entry.shown),
         ...lastUpdatePatch(),
-      });
+      }, REPEAT);
     }
     let updated = {
       ...entry,

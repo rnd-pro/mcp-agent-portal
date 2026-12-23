@@ -10,21 +10,31 @@ import { withFileLock, writeJsonAtomic } from '../ops/file-lock.js';
  */
 
 /**
+ * @typedef {object} HistoryRows
+ * @property {'read'|'missing'|'unreadable'} state
+ * @property {string} name
+ * @property {boolean} configured the settings name this tab
+ * @property {string[]} columns
+ * @property {TrackerRow[]} rows
+ */
+
+/**
  * A task source the tracker queue reads and writes back to. `listRows` must return fresh data on every call
  * (no caching), and `updateRow` must be visible to every reader once it resolves: the claim protocol relies on
  * both. A source that can write conditionally implements `compareAndSet`, and claims then need no settle delay.
  *
  * `updateRow`'s `guard` names fields the row must still hold (compared trimmed), so a write never lands on a
  * row that moved or was replaced since it was read; on a mismatch the source throws `RowChangedError` and
- * writes nothing. A source that writes by position checks afterwards, by `idField`, that the row had not moved in
- * between: a write that hit another row is taken back and reported as `RowDisplacedError`.
+ * writes nothing. With `identity` a source that writes by position checks afterwards that the row had not moved in
+ * between: it throws `RowDisplacedError` when the write hit another row and `WriteUnconfirmedError` when the check
+ * got no answer.
  * @typedef {object} TrackerTaskSource
  * @property {string} id stable identifier of this source (used for the local journal and minted task ids)
  * @property {() => Promise<TrackerRow[]>} listRows
- * @property {() => Promise<{ rows: TrackerRow[], history: TrackerRow[]|null }>} [listWithHistory] the rows together
- *   with the finished rows its owner moved away; `history` is null when they exist but could not be read
+ * @property {() => Promise<{ rows: TrackerRow[], history: HistoryRows }>} [listWithHistory] the rows together with the
+ *   finished rows its owner moved to another tab
  * @property {(rowKey: string, patch: Record<string, import('./tracker-rows.js').TrackerCellValue>,
- *   guard?: Record<string, string>, idField?: string) => Promise<void>} updateRow
+ *   guard?: Record<string, string>, identity?: import('./row-check.js').RowIdentity) => Promise<void>} updateRow
  * @property {(patch: Record<string, import('./tracker-rows.js').TrackerCellValue>, idField: string) =>
  *   Promise<{ rowKey: string, created: boolean }>} [appendRow] adds a row below the last one, unless a row already
  *   holds the patch's `idField` value; writes the patched fields only
@@ -49,13 +59,27 @@ export class RowChangedError extends Error {
   }
 }
 
-/** The row moved while it was written, so the write hit another row. The message says what became of that row. */
+/** The row moved while it was written, so the write hit another row. The message says what that row held before. */
 export class RowDisplacedError extends Error {
-  /** @param {string} message */
-  constructor(message) {
+  /**
+   * @param {string} message
+   * @param {import('./row-check.js').WriteCheck} check
+   */
+  constructor(message, check) {
     super(message);
     this.code = 'row_changed';
     this.displaced = true;
+    this.check = check;
+  }
+}
+
+/** The write was answered, but not the check of the row it reached. */
+export class WriteUnconfirmedError extends Error {
+  /** @param {import('./row-check.js').WriteCheck} check judges the write by a later read of the tab */
+  constructor(check) {
+    super(`The write to tracker row ${check.rowKey} is not confirmed.`);
+    this.code = 'write_unconfirmed';
+    this.check = check;
   }
 }
 

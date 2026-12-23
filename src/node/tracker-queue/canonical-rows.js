@@ -1,5 +1,4 @@
 import { isMirrorTaskId } from './mirror-rows.js';
-import { TASK_NUMBER_COLUMN, taskFromRow } from './tracker-rows.js';
 
 /** @typedef {import('./tracker-rows.js').TrackerTask} TrackerTask */
 
@@ -48,27 +47,4 @@ export function canonicalTasks({ tasks, assignedHere, journal, skipStatuses, res
     canonical.push(chosen);
   }
   return canonical;
-}
-
-/**
- * The finished tasks on the history tab. Their task ids and task numbers stay taken, so a row that repeats one is a
- * conflict. A task whose row was moved back is no longer here and can be reopened.
- * @param {object} input
- * @param {import('./task-sources.js').TrackerRow[]|null} input.history null: it could not be read
- * @param {string} input.sourceId
- * @param {import('./tracker-rows.js').TrackerFieldMap} input.fields
- * @param {string} [input.taskNumberField]
- * @returns {{ tasks: TrackerTask[], holderOf: (task: TrackerTask) => TrackerTask|undefined }|null} null when the
- *   history cannot tell which ids are taken
- */
-export function historyTasks({ history, sourceId, fields, taskNumberField = TASK_NUMBER_COLUMN }) {
-  if (!history || history.some(row => !Object.hasOwn(row.fields, fields.id))) return null;
-  let numberOf = task => String(task.fields[taskNumberField] ?? '').trim().replace(/^#/, '');
-  let tasks = history.map(row => taskFromRow(sourceId, row, fields));
-  let byId = new Map(tasks.map(task => [task.taskId, task]));
-  let byNumber = new Map(tasks.filter(numberOf).map(task => [numberOf(task), task]));
-  return {
-    tasks,
-    holderOf: task => byId.get(task.taskId) ?? byNumber.get(numberOf(task)),
-  };
 }

@@ -6,7 +6,9 @@ import { hostAgentBudget } from '../../../packages/agent-pool-mcp/src/runner/hos
 import { createQueueJournal } from './queue-journal.js';
 import { ownerStageOf } from './owner-stage.js';
 import { claimedRow, createClaimWriter, ownerFields } from './tracker-claim.js';
-import { canonicalTasks, historyTasks } from './canonical-rows.js';
+import { canonicalTasks } from './canonical-rows.js';
+import { createCheckedWrites, RETRY_CODES } from './tracker-checked-writes.js';
+import { createTrackerHistory } from './tracker-history.js';
 import { createRowWriter } from './tracker-row-writes.js';
 import { createContinuation, isFinished } from './continuation.js';
 import { createRedeliver } from './redeliver.js';
@@ -27,6 +29,7 @@ import {
 import {
   DEFAULT_FIELDS,
   DEFAULT_NOTIFICATIONS,
+  TASK_NUMBER_COLUMN,
   findTask,
   formatTrackerDate,
   taskFromRow,
@@ -192,6 +195,17 @@ export function createTrackerQueue(options) {
     fence?.assertCurrent('send a tracker alert');
     onAlert(event);
   });
+  let identity = {
+    id: fields.id,
+    number: options.cardFields?.taskNumber ?? TASK_NUMBER_COLUMN,
+  };
+  let checked = createCheckedWrites({
+    source, fields, identity, journal, alert,
+    onDelivered: delivery => dispatcher.delivered?.(delivery),
+  });
+  let history = createTrackerHistory({
+    source, fields, identity, journal, alert,
+  });
 
   async function readTasks() {
     let observedAt = now();
@@ -199,23 +213,6 @@ export function createTrackerQueue(options) {
     return {
       observedAt,
       tasks: rows.map(row => taskFromRow(source.id, row, fields)),
-    };
-  }
-
-  // Read once per poll, in the poll's own request.
-  async function readWithHistory() {
-    let { rows, history } = source.listWithHistory ? await source.listWithHistory() : {
-      rows: await source.listRows(),
-      history: [],
-    };
-    return {
-      tasks: rows.map(row => taskFromRow(source.id, row, fields)),
-      archive: historyTasks({
-        history,
-        sourceId: source.id,
-        fields,
-        taskNumberField: options.cardFields?.taskNumber,
-      }),
     };
   }
 
@@ -242,6 +239,7 @@ export function createTrackerQueue(options) {
     writeRow, withWrittenStatus, finish, reportProgress, reportPause, claimedShown, claimStartPatch,
     renewClaim, acknowledge, reportAnswer, release, snapshotPatch, finishedPatch, recoverDelivery,
   } = createRowWriter({
+    writeChecked: checked.write,
     source, fields, guardFields, owner, journal, notifications, dateFormat, leaseTtlMs, alert, now,
     patches: {
       claimed: claimedPatch,
@@ -260,7 +258,7 @@ export function createTrackerQueue(options) {
   });
 
   let writeClaim = createClaimWriter({
-    source, fields, guardFields, owner, leaseTtlMs, settleMs, maxWriteLagMs, now, sleep, readTasks, alert,
+    source, fields, guardFields, owner, leaseTtlMs, settleMs, maxWriteLagMs, now, sleep, readTasks, journal, checked,
   });
 
   let { journalIntent, restoreIntent, yieldToClaimHolder } = createClaimIntents({
@@ -303,9 +301,9 @@ export function createTrackerQueue(options) {
     delete running.startGuard;
     if (fields.session && task.sessionId !== sessionId) {
       try {
-        await writeRow(task, { [fields.session]: sessionId });
+        await writeRow(task, { [fields.session]: sessionId }, { repeat: true });
       } catch (error) {
-        if (error.code !== 'row_changed') throw error;
+        if (!RETRY_CODES.has(error.code)) throw error;
         journal.put(running);
         skip(result, task, error.code);
         return;
@@ -402,10 +400,14 @@ export function createTrackerQueue(options) {
     }
     for (let active of journal.active()) {
       let task = claimedRow(tasks, active) ?? findTask(tasks, active.taskId, active.rowKey);
+      if (journal.openWrite(active.taskId)) {
+        if (task) skip(result, task, 'write_unconfirmed');
+        continue;
+      }
       try {
         await reconcile(active, task);
       } catch (error) {
-        if (error.code !== 'row_changed' || !task) throw error;
+        if (!RETRY_CODES.has(error.code) || !task) throw error;
         skip(result, task, error.code);
       }
     }
@@ -416,7 +418,7 @@ export function createTrackerQueue(options) {
     result.skipped.push({ taskId: task.taskId, rowKey: task.rowKey, reason });
   }
 
-  async function claimNew(tasks, archive, result, { notOccupying, reserved }) {
+  async function claimNew({ tasks, archive, problem }, result, { notOccupying, reserved }) {
     let running = journal.active().filter(entry => !notOccupying.has(entry.taskId)).length + reserved;
     let limit = concurrency;
     for (let task of canonicalTasks({ tasks, assignedHere, journal, skipStatuses, result })) {
@@ -429,10 +431,7 @@ export function createTrackerQueue(options) {
           reason: 'duplicate',
           duplicateOf: `history:${archived.rowKey}`,
         });
-        if (takenHere(task)) {
-          let message = `Task ${task.taskId} is not started: the history tab already holds ${archived.taskId === task.taskId ? 'this task ID' : `its task number, as ${archived.taskId}`}. Keep the task on one tab only, or give the new row its own ID and number.`;
-          alert('history_conflict', message, task.taskId);
-        }
+        if (takenHere(task)) history.reportConflict(task, archived);
         continue;
       }
       if (!takenHere(task)) continue;
@@ -447,6 +446,10 @@ export function createTrackerQueue(options) {
           continue;
         }
       } else if (entry && entry.state !== 'released') continue;
+      if (journal.openWrite(task.taskId)) {
+        skip(result, task, 'write_unconfirmed');
+        continue;
+      }
       // A claim intent from before a restart: the row may already hold this installation's claim.
       let adopted = intent ? await adoptClaimIntent({ intent, readTasks, owner, settleMs, now, sleep }) : null;
       if (intent && !adopted) restoreIntent(intent);
@@ -454,9 +457,9 @@ export function createTrackerQueue(options) {
         skip(result, task, 'paused');
         continue;
       }
-      if (!archive && !adopted) {
-        skip(result, task, 'history_unreadable');
-        alert('history_unreadable', 'The history tab of the tracker could not be read or has no task ID column. No task is started until it can be read.');
+      if (problem && !adopted) {
+        skip(result, task, problem.reason);
+        alert(problem.reason, problem.message);
         continue;
       }
       if (!task.title) {
@@ -511,7 +514,7 @@ export function createTrackerQueue(options) {
         fresh = written.task;
       }
       if (!mayStart(fresh, entry) || !fresh.title) {
-        await writeRow(fresh, { [fields.claim]: '' });
+        await writeRow(fresh, { [fields.claim]: '' }, { repeat: true });
         restoreIntent(pending);
         skip(result, fresh, 'row_changed');
         continue;
@@ -553,7 +556,7 @@ export function createTrackerQueue(options) {
         try {
           await release({ ...claimed, shown: {}, askedForCard: true }, fresh, 'released', question, true);
         } catch (error) {
-          if (error.code !== 'row_changed') throw error;
+          if (!RETRY_CODES.has(error.code)) throw error;
           skip(result, fresh, error.code);
           continue;
         }
@@ -570,13 +573,19 @@ export function createTrackerQueue(options) {
         try {
           await writeRow(fresh, startPatch);
         } catch (error) {
-          if (error.code !== 'row_changed') throw error;
-          journal.put(pending);
+          if (!RETRY_CODES.has(error.code)) throw error;
+          // An unconfirmed start is dispatched by the next poll, once the row shows it.
+          if (error.code === 'row_changed') journal.put(pending);
           skip(result, fresh, error.code);
           continue;
         }
       }
-      await dispatch(claimed, fresh, result);
+      try {
+        await dispatch(claimed, fresh, result);
+      } catch (error) {
+        if (!RETRY_CODES.has(error.code)) throw error;
+        skip(result, fresh, error.code);
+      }
       if (journal.get(fresh.taskId)?.state === 'running') running += 1;
     }
   }
@@ -614,7 +623,9 @@ export function createTrackerQueue(options) {
       try {
         journal.reload();
         let result = emptyResult();
-        let { tasks, archive } = await readWithHistory();
+        let listing = await history.read();
+        if (await checked.settleAll(listing.tasks)) listing = await history.read();
+        let { tasks, archive } = listing;
         // The owner may accept a result and move its row to the history before this poll sees the status.
         let listed = [...tasks, ...(archive?.tasks ?? [])];
         for (let task of listed) {
@@ -622,7 +633,7 @@ export function createTrackerQueue(options) {
           if (unique) await applyAcceptance(journal.get(task.taskId), task, result);
         }
         let capacity = await reconcileActive(tasks, result);
-        await claimNew(tasks, archive, result, capacity);
+        await claimNew(listing, result, capacity);
         return result;
       } finally {
         release();
