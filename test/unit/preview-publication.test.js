@@ -316,6 +316,22 @@ describe('publication of an audited card preview', () => {
     assert.equal(published().length, 0);
   });
 
+  it('reads a fence closed with one space as closed', async () => {
+    let other = 'Other. Mode: prohibited. None.';
+    let entry = `Agent Permissions · Owner 2026-01-02 · ${permission}`;
+    let counts = async text => {
+      writeRules(`${other}\n\n${text}`);
+      return Boolean(await quotedProjectRule({ name: 'example-project' }, permission, 'example/site', { memory: null }));
+    };
+    for (let fence of ['```', '~~~']) {
+      for (let open of [fence, ` ${fence}`]) {
+        let block = `${open}\ncode\n ${fence}\n\n`;
+        assert.equal(await counts(`${block}${open}\n${entry}\n${open}`), false, `example after ${block}`);
+        assert.equal(await counts(`${block}${entry}`), true, `entry after ${block}`);
+      }
+    }
+  });
+
   it('stops before the push when the rule, the settings or the audit are gone', async () => {
     let revoke;
     start({
