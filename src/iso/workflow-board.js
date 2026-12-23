@@ -260,6 +260,7 @@ const CAPACITY_WAIT_LIFECYCLES = [
 const CAPACITY_CAUSE_CLASSES = {
   context_unavailable: 'context',
   prompt_failed: 'recovery',
+  start_failed: 'recovery',
   cli_missing: 'owner',
   orchestrator_busy: 'orchestrator',
   cooldown: 'quota',

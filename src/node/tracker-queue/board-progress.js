@@ -16,6 +16,9 @@ function upstreamName(card) {
   return number ? `#${String(number).replace(/^#/, '')}` : card.title ?? card.id;
 }
 
+// A turn that could not start, with the time of the next try.
+const START_WAITS = new Set(['start_failed', 'server_not_running']);
+
 // The open cards a waiting card depends on, by task number or title.
 function dependencyReason(service, card) {
   let upstream = (card.dependsOn ?? [])
@@ -30,17 +33,22 @@ function dependencyReason(service, card) {
   return names.length ? `dependency on ${names.join(', ')}` : 'dependency';
 }
 
-// A wait for a provider: its CLI is missing, or its limit with the time the window resets or the board tries again.
+function timeOf(dueAt) {
+  let [day, time] = formatTrackerDate(dueAt, 'datetime').split(' ');
+  return day === formatTrackerDate(Date.now(), 'date') ? time : `${day} ${time}`;
+}
+
+// A wait for a provider or a new start: the CLI is missing, the last start failed, or a limit, with the time the window
+// resets or the board tries again.
 function limitReason(waiting) {
   if (waiting?.cause === 'cli_missing') return waiting.message;
+  if (START_WAITS.has(waiting?.cause)) return `${waiting.message}${waiting.dueAt ? ` Next try ${timeOf(waiting.dueAt)}` : ''}`;
   if (waiting?.reason !== 'capacity' || !['quota', 'cooldown'].includes(waiting.cause)) return null;
   let name = waiting.message?.match(/Provider "([\w-]+)"|([\w-]+) quota window/);
   let provider = (name && (name[1] ?? name[2])) || 'provider';
   let label = `${provider[0].toUpperCase()}${provider.slice(1)} limit`;
   if (!waiting.dueAt) return label;
-  let [day, time] = formatTrackerDate(waiting.dueAt, 'datetime').split(' ');
-  let today = day === formatTrackerDate(Date.now(), 'date');
-  return `${label}, ${waiting.cause === 'quota' ? 'resets' : 'next try'} ${today ? time : `${day} ${time}`}`;
+  return `${label}, ${waiting.cause === 'quota' ? 'resets' : 'next try'} ${timeOf(waiting.dueAt)}`;
 }
 
 /**
@@ -82,7 +90,7 @@ export function cardStatus(service, card, column) {
     let cause = limitReason(waiting) ?? (waiting.cause ? `${waiting.reason} (${waiting.cause})` : waiting.reason);
     report = {
       state: 'waiting',
-      kind: waiting.cause === 'cli_missing' ? waiting.cause : waiting.reason,
+      kind: waiting.cause === 'cli_missing' || START_WAITS.has(waiting.cause) ? waiting.cause : waiting.reason,
       reason: waiting.reason === 'guard' ? waiting.message ?? cause
         : waiting.reason === 'dependency' ? dependencyReason(service, card) : cause,
     };
@@ -126,6 +134,7 @@ function childStatus(service, { card, column }, ancestors) {
     question: report.reason,
     questionKey: report.questions?.[0].key,
     guard: report.kind === 'guard' ? report : undefined,
+    startWait: START_WAITS.has(report.kind) ? ` (${report.reason})` : '',
     missingCli: report.kind === 'cli_missing' ? report : undefined,
     atLimit: report.kind === 'guard' && card.metadata?.orchestratorBlock?.cause === 'root_convergence',
     held: column?.automation?.action === 'await_human' && card.metadata?.rootConvergenceBreached,
@@ -135,7 +144,7 @@ function childStatus(service, { card, column }, ancestors) {
 function stageOf(report, column, child) {
   if (ORCHESTRATOR_WAITS.has(report.kind)) return `${columnTitle(column)}: waiting for the orchestrator`;
   if (report.state === 'waiting') return `Waiting: ${report.reason}`;
-  return child ? `${columnTitle(child.column)}: ${child.title}` : columnTitle(column);
+  return child ? `${columnTitle(child.column)}: ${child.title}${child.startWait}` : columnTitle(column);
 }
 
 // A card can outlive its board: it then counts as open, and the row still reports the others.
