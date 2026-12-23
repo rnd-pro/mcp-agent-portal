@@ -195,6 +195,16 @@ describe('audit PASS hands a code card to the orchestrator commit decision', () 
     return service.reconcileWorkflowRuntimeTasks({ boardId: DEFAULT_WORKFLOW_BOARD_ID }, new Map(), { drive: true });
   }
 
+  function runsOf(id) {
+    return Object.values(sg.get('workflowRuns') ?? {}).filter(run => run.cardId === id);
+  }
+
+  async function turnsOfDrive(id) {
+    let before = runsOf(id).length;
+    await drive();
+    return runsOf(id).length - before;
+  }
+
   function checksOf(id) {
     return sg.get(`workflowChecks/${id}`)?.checks ?? {};
   }
@@ -949,6 +959,50 @@ describe('audit PASS hands a code card to the orchestrator commit decision', () 
 
     assert.equal(service.getCard('woken').columnId, 'done');
     assert.equal(service.getCard('woken').metadata.commitDecision.reason, 'docs only');
+  });
+
+  // A person's answer put the held card back into the orchestrate column, where the orchestrator decided it.
+  async function decideInOrchestrateColumn(id) {
+    let wtPath = await plantAuditedCard(id);
+    await drive();
+    let card = service.getCard(id);
+    sg.commit([{
+      op: 'set',
+      path: `workflowCards/${id}`,
+      value: {
+        ...card,
+        columnId: 'ready',
+        metadata: {
+          ...card.metadata,
+          returns: [],
+        },
+      },
+    }], 'test:returned');
+    let decision = await service.commitCardForCard({
+      cardId: id,
+      decision: 'no_commit',
+      reason: 'docs only',
+    }, {});
+    assert.equal(decision.ok, true, decision.reason);
+    return wtPath;
+  }
+
+  it('closes a decided card in the orchestrate column without another orchestrator turn', async () => {
+    createService();
+    await decideInOrchestrateColumn('decided');
+
+    assert.equal(await turnsOfDrive('decided'), 0, 'a valid decision needs no further turn');
+    assert.equal(service.getCard('decided').columnId, 'done');
+    assert.equal(checksOf('decided').audit.status, 'passed', 'the audit evidence is kept');
+  });
+
+  it('gives a decided card back to the orchestrator once its artifact changed', async () => {
+    createService();
+    let wtPath = await decideInOrchestrateColumn('drifted');
+    fs.writeFileSync(path.join(wtPath, 'late.txt'), 'changed after the decision\n');
+
+    assert.equal(await turnsOfDrive('drifted'), 1);
+    assert.notEqual(service.getCard('drifted').columnId, 'done');
   });
 
   it('a tracker revision after the orchestrator decided reopens the card without the stale decision closing it', async () => {

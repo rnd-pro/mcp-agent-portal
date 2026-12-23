@@ -1094,6 +1094,8 @@ export function createWorkflowBoardService(opts = {}) {
       cardId: card.id,
       owner: worktreeOwner,
       existingBranch: existing?.branch ?? null,
+      heldBaseSha: card.metadata?.commitDecisionPending || card.metadata?.commitDecision
+        ? existing?.baseSha ?? null : null,
     });
     if (!prov.ok) {
       persistCardMetadata(card, (m) => { m.worktreeError = { reason: prov.error, at: now() }; });
@@ -7011,6 +7013,8 @@ export function createWorkflowBoardService(opts = {}) {
       if (card.boardId !== board.id || card.columnId !== laneId) continue;
       if (card.metadata?.ownerEscalation || card.metadata?.orchestratorBlock || card.metadata?.rootConvergenceBreached) continue;
       if (activeRunForCard(card.id)) continue;
+      // The person already answered: the reply itself wakes the orchestrator, which is not another return.
+      if (deriveCardWaiting(board, card, { now: ts })?.wake?.humanReply === true) continue;
       let state = card.metadata?.escalation ? normalizeWorkflowEscalationState(card.metadata.escalation) : null;
       if (state?.kind === 'needs_human' && isOrchestratorRun(stateGraph.get(`workflowRuns/${state.lastRunId}`))) continue;
       let parkEvent = listEvents({ cardId: card.id, limit: Number.MAX_SAFE_INTEGER })
@@ -9294,6 +9298,9 @@ export function createWorkflowBoardService(opts = {}) {
           if (mainResults.awaitsChildren(card) || mainResults.pendingResult(card)) continue;
           // The release tick starts a card that waits for a dependency.
           if (card.lifecycle === 'blocked' && !card.metadata?.dependencyDecision) continue;
+          // The release tail closes a card whose commit decision still holds; only new input asks for a turn.
+          if (card.metadata?.commitDecision && !inPlaceTurnDue(board, card)
+            && !(await cardDelivery.completionRefusal(card))) continue;
           if (card.columnId === orchestrateColumnId || inPlaceTurnDue(board, card)) driveSet.add(card.id);
         }
       }
