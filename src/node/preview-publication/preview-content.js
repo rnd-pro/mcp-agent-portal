@@ -4,7 +4,7 @@ import path from 'node:path';
 import { KEY_PREFIX_RE, LOCAL_ROOTS, TOKEN_SHAPE_RE } from '../chat-events/redaction.js';
 import { git } from '../git-command.js';
 import { baseDrift } from '../project-graph/base-drift.js';
-import { changedFiles, contentRevision } from '../project-graph/technical-context.js';
+import { changedFiles, changedSubmoduleDigests, contentRevision } from '../project-graph/technical-context.js';
 import { PUBLIC_CONTENT_PATTERNS } from '../public-content-patterns.js';
 import { isCommitForbiddenPath } from '../workflow-commit-policy.js';
 import { PreviewRefusal } from './preview-refusal.js';
@@ -128,9 +128,11 @@ async function copiedRevision(root, { baseSha, baseHead }, folder, copied, targe
   let differs = diff.stdout.split('\0');
   let unseen = copied.find(file => !changed.includes(file) && (differs.includes(file) || !tracked.includes(`H ${file}`)));
   if (unseen) throw new PreviewRefusal('not_audited', `the audit was not shown this version of the file: ${unseen}`);
+  let submodules = await changedSubmoduleDigests(root, baseSha);
+  if (!submodules) throw new PreviewRefusal('worktree_unreadable', 'the submodules cannot be compared with the audited revision');
   let drift = await baseDrift(root, { baseSha, baseHead, files: changed });
   if (!drift) throw new PreviewRefusal('worktree_unreadable', 'the card cannot be compared with its base branch');
-  return contentRevision(changed, file => path.join(file.startsWith(`${folder}/`) ? target : root, file), drift);
+  return contentRevision(changed, file => path.join(file.startsWith(`${folder}/`) ? target : root, file), [...submodules, ...drift]);
 }
 
 /**

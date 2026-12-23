@@ -1,8 +1,10 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
-import { git } from './git-command.js';
+import { git, plainGit } from './git-command.js';
 import { checkTargetBranch, commitCardManifest } from './workflow-commit-gate.js';
+import { gitlinksOf } from './workflow-commit-submodules.js';
+import { isAncestor } from './workflow-submodule-history.js';
 import { excludeInWorktree, excludeLocalArtifacts } from './workflow-worktree-excludes.js';
 
 export { isGitRepo } from './git-command.js';
@@ -17,14 +19,14 @@ export { runCommitReviewChecks } from './workflow-commit-review.js';
 
 // Per-card git worktree isolation for the autonomous workflow board. Each file-mutating card runs in
 // its own git worktree on a dedicated branch cut from the base ref, so concurrent cards never share an
-// uncommitted working tree. The board commits the worktree to its branch, merges it back into the base,
-// and removes the worktree — all autonomously in autonomous mode. Commits and merges run as the
-// configured git identity (never an identity of the board's own), stage explicit paths, and pass every
-// installed git hook. Card branches are never deleted and nothing is ever pushed: publication beyond
-// the local base branch belongs to a human or the orchestrator that supervises the board. With isolation in force, the
-// file-scope blocker only has to reserve files for a RUNNING run; a finished-but-uncommitted card holds
-// its changes in its OWN tree, invisible to peers, so independent cards run fully in parallel and any
-// real overlap surfaces (serialized) at merge time as a conflict the board escalates to a human.
+// uncommitted working tree. The board provisions the worktree, commits its reviewed manifest to the card
+// branch (commit_card) and reclaims it once the card closes with no work left. Commits run as the configured git
+// identity (never an identity of the board's own), stage explicit paths, and pass every installed git hook.
+// Nothing integrates a card branch into its base and nothing is pushed: mergeWorktree has no caller in the
+// board, so integration stays with the human or the orchestrator that supervises the board. Card branches are
+// never deleted. With isolation in force, the file-scope blocker only has to reserve files for a RUNNING run;
+// a finished-but-uncommitted card holds its changes in its OWN tree, invisible to peers, so independent cards
+// run fully in parallel and any real overlap surfaces at integration time.
 //
 // All operations are async (execFile, never execFileSync) so a slow checkout/merge on a large repo
 // never freezes the reconcile loop or the single-writer ownership heartbeat. Every helper resolves to a
@@ -95,16 +97,16 @@ export async function baseHead(repoRoot, baseRef = null) {
 
 async function refreshReusableWorktree({ worktreePath, branch, baseRef, baseSha }) {
   if (!baseRef || !baseSha) return false;
-  let currentBranch = await git(['rev-parse', '--abbrev-ref', 'HEAD'], worktreePath, { timeout: 5000 });
+  let currentBranch = await plainGit(['rev-parse', '--abbrev-ref', 'HEAD'], worktreePath, { timeout: 5000 });
   if (!currentBranch.ok || currentBranch.stdout.trim() !== branch) return false;
-  let head = await git(['rev-parse', 'HEAD'], worktreePath, { timeout: 5000 });
+  let head = await plainGit(['rev-parse', 'HEAD'], worktreePath, { timeout: 5000 });
   if (head.ok && head.stdout.trim() === baseSha) return false;
 
   await excludeLocalArtifacts(worktreePath);
-  let status = await git(['status', '--porcelain'], worktreePath, { timeout: 10_000 });
+  let status = await plainGit(['status', '--porcelain', '--ignore-submodules=none'], worktreePath, { timeout: 10_000 });
   if (!status.ok || status.stdout.trim()) return false;
 
-  let relation = await git(['rev-list', '--left-right', '--count', `${baseRef}...HEAD`], worktreePath, { timeout: 10_000 });
+  let relation = await plainGit(['rev-list', '--left-right', '--count', `${baseRef}...HEAD`], worktreePath, { timeout: 10_000, keepShallow: true });
   if (!relation.ok) return false;
   let [, aheadRaw] = relation.stdout.trim().split(/\s+/);
   let ahead = Number(aheadRaw);
@@ -200,6 +202,41 @@ async function findWorkspaceLinks(repoRoot, nodeModulesPath) {
   return links;
 }
 
+// A submodule whose HEAD is the card branch keeps its commit while that commit builds on the pin: a retry after a landed
+// submodule commit must not reset it to the old pin, because the card branch then no longer holds the reviewed commit.
+async function submoduleState(worktreePath, subPath, branch) {
+  let dir = path.join(worktreePath, subPath);
+  let hasCheckout = await fs.access(path.join(dir, '.git')).then(() => true, () => false);
+  if (!branch || !hasCheckout) return { dir, subPath, held: null, start: null, keep: false };
+  let head = await plainGit(['rev-parse', 'HEAD'], dir, { timeout: 5000 });
+  let ref = await plainGit(['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`], dir, { timeout: 5000 });
+  let held = ref.ok ? ref.stdout.trim() : null;
+  let pin = await plainGit(['rev-parse', '--verify', '--quiet', `:${subPath}`], worktreePath, { timeout: 5000 });
+  let start = head.ok ? head.stdout.trim() : null;
+  let keep = Boolean(held) && start === held && pin.ok && await isAncestor(dir, pin.stdout.trim(), held);
+  return { dir, subPath, held, start, keep, pin: pin.stdout.trim() };
+}
+
+// Commits the new pin does not contain move to a branch of their own: those of the card branch, so the card can commit on
+// the pin, and those of a detached HEAD, which no ref held. Returns what the card has to know.
+async function setAsideUnmerged({ dir, subPath, held, start, pin }, branch) {
+  if (!start) return [];
+  let head = await plainGit(['rev-parse', 'HEAD'], dir, { timeout: 5000 });
+  if (head.stdout.trim() !== pin) return [`submodule ${subPath} could not be moved to its pin ${pin}; it stays at ${head.stdout.trim()}`];
+  let notices = [];
+  let keep = async (sha, freeBranch) => {
+    let kept = `${branch}-kept-${sha.slice(0, 12)}`;
+    let created = await git(['update-ref', `refs/heads/${kept}`, sha], dir, { timeout: 5000 });
+    if (created.ok && freeBranch) await git(['update-ref', '-d', `refs/heads/${branch}`, sha], dir, { timeout: 5000 });
+    notices.push(`submodule ${subPath} moved to its pin ${pin}, which does not contain the earlier work ${sha} of this card; ${created.ok
+      ? `that work is kept on branch ${kept} of the submodule`
+      : 'no branch could be made for it, so save that commit before Git removes it'}`);
+  };
+  if (start !== held && !await isAncestor(dir, start, pin) && !(held && await isAncestor(dir, start, held))) await keep(start, false);
+  if (held && !await isAncestor(dir, held, pin)) await keep(held, true);
+  return notices;
+}
+
 // A fresh worktree checks out gitlinks as empty directories: without their submodules a card whose
 // tests import a submodule path fails ERR_MODULE_NOT_FOUND, pushing workers into copy-in workarounds
 // that then leak into the auto-commit. Each submodule is cloned from the base checkout's own submodule
@@ -207,29 +244,38 @@ async function findWorkspaceLinks(repoRoot, nodeModulesPath) {
 // is not the pinned revision, so the pinned commit would be missing, `update` would fail and the card
 // would silently keep the clone-time HEAD, a different source than the project worktree runs against.
 // Best-effort like linkNodeModules: a repo without submodules is a fast no-op.
-async function initSubmodules(repoRoot, worktreePath) {
+async function initSubmodules(repoRoot, worktreePath, branch) {
   let hasModules = await fs.access(path.join(worktreePath, '.gitmodules')).then(() => true, () => false);
-  if (!hasModules) return false;
+  if (!hasModules) return [];
   let listed = await git(
     ['config', '-f', '.gitmodules', '--get-regexp', '^submodule\\..*\\.path$'],
     worktreePath, { timeout: 5000 },
   );
   let urlOverrides = [];
+  let submodulePaths = [];
   for (let line of listed.ok ? listed.stdout.split('\n') : []) {
     let match = line.match(/^submodule\.(.+)\.path (.+)$/);
     if (!match) continue;
+    submodulePaths.push(match[2]);
     let baseSubmodule = path.join(repoRoot, match[2]);
     let isCheckedOut = await fs.access(path.join(baseSubmodule, '.git')).then(() => true, () => false);
     if (isCheckedOut) urlOverrides.push('-c', `submodule.${match[1]}.url=${baseSubmodule}`);
   }
-  let res = await git(
+  let indexed = await gitlinksOf(worktreePath, submodulePaths);
+  if (!indexed.ok) return [];
+  let states = await Promise.all(indexed.paths.map(subPath => submoduleState(worktreePath, subPath, branch)));
+  let toUpdate = states.filter(state => !state.keep);
+  if (!toUpdate.length) return [];
+  await git(
     [
       '-c', 'protocol.file.allow=always', '-c', 'uploadpack.allowAnySHA1InWant=true',
-      ...urlOverrides, 'submodule', 'update', '--init', '--recursive',
+      ...urlOverrides, 'submodule', 'update', '--init', '--recursive', '--', ...toUpdate.map(state => state.subPath),
     ],
     worktreePath, { timeout: 300_000 },
   );
-  return res.ok;
+  let notices = [];
+  for (let state of toUpdate) notices.push(...await setAsideUnmerged(state, branch));
+  return notices;
 }
 
 // The card worktree root stays out of the base repo's `git status` even when the repo does not ignore it:
@@ -280,7 +326,8 @@ export async function readWorktreeOwner(worktreePath) {
  * @param {string|null} [params.existingBranch]
  * @param {string|null} [params.heldBaseSha] base of the audited artifact while its commit decision is open
  * @returns {Promise<{ok: true, path: string, branch: string, baseRef: string|null,
- *   baseSha: string|null, reused: boolean}|{ok: false, error: string}>}
+ *   baseSha: string|null, reused: boolean, submoduleNotices: string[]}|{ok: false, error: string}>}
+ *   `submoduleNotices` names submodule work of the card that its new pin does not contain
  */
 export async function provisionWorktree({
   repoRoot, worktreeRoot, cardId, branchPrefix = DEFAULT_BRANCH_PREFIX, owner = null, existingBranch = null,
@@ -327,9 +374,9 @@ export async function provisionWorktree({
       if (!heldBaseSha) await refreshReusableWorktree({ worktreePath: existing.path, branch, baseRef, baseSha: repoHead });
       let baseSha = heldBaseSha ?? await forkPoint(existing.path, repoHead);
       await linkNodeModules(repoRoot, existing.path);
-      await initSubmodules(repoRoot, existing.path);
+      let submoduleNotices = await initSubmodules(repoRoot, existing.path, branch);
       await excludeWorktreeRoot(repoRoot, worktreeRoot);
-      return { ok: true, path: await realpathOrResolve(existing.path), branch, baseRef, baseSha, reused: true };
+      return { ok: true, path: await realpathOrResolve(existing.path), branch, baseRef, baseSha, reused: true, submoduleNotices };
     }
     // Registered but the directory is gone — prune the stale admin record before recreating.
     await git(['worktree', 'prune'], repoRoot, { timeout: 10_000 });
@@ -358,8 +405,8 @@ export async function provisionWorktree({
   await excludeWorktreeRoot(repoRoot, worktreeRoot);
   if (owner) await markWorktreeOwner(worktreePath, owner);
   await linkNodeModules(repoRoot, worktreePath);
-  await initSubmodules(repoRoot, worktreePath);
-  return { ok: true, path: await realpathOrResolve(worktreePath), branch, baseRef, baseSha, reused: false };
+  let submoduleNotices = await initSubmodules(repoRoot, worktreePath, branch);
+  return { ok: true, path: await realpathOrResolve(worktreePath), branch, baseRef, baseSha, reused: false, submoduleNotices };
 }
 
 // Stage the reviewed manifest and commit it onto the card branch through the /commit gate. The gate
@@ -407,7 +454,7 @@ export async function preserveCardEvidence({ repoRoot, cardId, worktreePath, pat
 // branch's commits beyond base must be that commit alone. A retry without an approved commit is unchecked.
 async function branchMatchesApprovedCommit({ repoRoot, branch, baseRef, approvedCommit }) {
   if (!approvedCommit) return { ok: true };
-  let res = await git(['rev-list', `${baseRef}..${branch}`], repoRoot, { timeout: 10_000 });
+  let res = await plainGit(['rev-list', `${baseRef}..${branch}`], repoRoot, { timeout: 10_000, keepShallow: true });
   if (!res.ok) return { ok: false, detail: `git rev-list ${baseRef}..${branch} failed: ${(res.stderr || '').trim()}` };
   let ahead = res.stdout.split('\n').map(line => line.trim()).filter(Boolean);
   if (ahead.length !== 1 || ahead[0] !== approvedCommit) {
@@ -421,7 +468,7 @@ async function branchMatchesApprovedCommit({ repoRoot, branch, baseRef, approved
 // whose branch still holds unmerged commits. Resolves { ok:true, count } or { ok:false, detail }.
 export async function branchAheadOfBase({ repoRoot, branch, baseRef }) {
   if (!baseRef) return { ok: false, count: null, detail: 'no base ref to count against' };
-  let res = await git(['rev-list', '--count', `${baseRef}..${branch}`], repoRoot, { timeout: 10_000 });
+  let res = await plainGit(['rev-list', '--count', `${baseRef}..${branch}`], repoRoot, { timeout: 10_000, keepShallow: true });
   if (!res.ok) {
     return { ok: false, count: null, detail: `git rev-list ${baseRef}..${branch} failed: ${(res.stderr || res.stdout || '').trim() || 'unknown error'}` };
   }
@@ -503,7 +550,7 @@ async function heldWorkOf({ repoRoot, worktreePath, branch, baseRef, owner }) {
     return { code: 'branch', detail: 'the checked-out branch differs from the card record' };
   }
   // Include nested work even when the repository hides it with submodule.<name>.ignore.
-  let changes = await git([
+  let changes = await plainGit([
     'status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignore-submodules=none',
   ], worktreePath, { timeout: 10_000 });
   if (!changes.ok) return { code: 'unreadable', detail: changes.stderr.trim() || 'git status failed' };

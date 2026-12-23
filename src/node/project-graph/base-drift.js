@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { git } from '../git-command.js';
+import { plainGit } from '../git-command.js';
 
 // What the base changed under a card after its fork point, so that an audit of the card is not kept for other content.
 
@@ -11,7 +11,7 @@ const EXECUTABLE_MODE = '100755';
 
 // Path to mode and object of the new side, from `git diff --raw -z`.
 async function rawChanges(checkout, revisions) {
-  let diff = await git(['diff', '--raw', '--no-abbrev', '-z', '--no-renames', '--relative', '--ignore-submodules=dirty', ...revisions], checkout, { timeout: 15_000 });
+  let diff = await plainGit(['diff', '--raw', '--no-abbrev', '-z', '--no-renames', '--relative', '--ignore-submodules=dirty', ...revisions], checkout, { timeout: 15_000 });
   if (!diff.ok) return null;
   let fields = diff.stdout.split('\0');
   let changes = new Map();
@@ -33,8 +33,8 @@ async function holdsEntry(checkout, file, { object, mode }) {
     return mode === LINK_MODE && hash.digest('hex') === object;
   }
   if (stat?.isFile() && (mode === LINK_MODE || Boolean(stat.mode & 0o100) !== (mode === EXECUTABLE_MODE))) return false;
-  let held = stat?.isFile() ? await git(['hash-object', '--', file], checkout, { timeout: 15_000 })
-    : stat?.isDirectory() ? await git(['rev-parse', 'HEAD'], location, { timeout: 5000 }) : null;
+  let held = stat?.isFile() ? await plainGit(['hash-object', '--', file], checkout, { timeout: 15_000 })
+    : stat?.isDirectory() ? await plainGit(['rev-parse', 'HEAD'], location, { timeout: 5000 }) : null;
   return Boolean(held?.ok) && held.stdout.trim() === object;
 }
 
