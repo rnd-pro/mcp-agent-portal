@@ -5,7 +5,7 @@ const COLUMN_COUNT = 26;
 
 /**
  * @param {object} options
- * @param {{ grid: any[][], history: any[][]|null }} options.state
+ * @param {{ grid: any[][], history: any[][]|null, pasteDropsChips?: boolean }} options.state
  * @param {string} options.sheet
  * @param {number} options.sheetId of the task tab; the history tab has the next one
  * @param {(value: any, index: number) => string} options.displayed
@@ -19,44 +19,55 @@ export function createFakeRowMoves({ state, sheet, sheetId, displayed }) {
     History: 'history',
   };
 
+  let isWrapped = cell => cell !== null && typeof cell === 'object' && Object.hasOwn(cell, 'value');
+  let partsOf = cell => (isWrapped(cell) ? { ...cell } : { value: cell ?? '' });
+
+  // A cell without parts of its own is its plain value.
+  function cellOf({ value, ...rules }) {
+    let kept = Object.fromEntries(Object.entries(rules).filter(([, rule]) => rule !== undefined));
+    return Object.keys(kept).length ? {
+      value,
+      ...kept,
+    } : value;
+  }
+
   function cellData(cell, index) {
-    let { value, format, validation } = cell?.validation || cell?.format ? cell : { value: cell };
+    let { value, format, validation, note, chipRuns } = partsOf(cell);
     let shown = displayed(value, index);
     if (value?.formula) shownBy.set(withoutRows(value.formula), value.shown);
     let own = value?.formula ? { formulaValue: value.formula }
-      : value?.shown !== undefined || value === undefined || value === '' ? undefined
+      : value?.shown !== undefined || value === '' ? undefined
         : { [{ number: 'numberValue', boolean: 'boolValue' }[typeof value] ?? 'stringValue']: value };
     return {
       ...(own ? { userEnteredValue: own } : {}),
       ...(shown === '' ? {} : { formattedValue: String(shown) }),
       ...(format ? { userEnteredFormat: format } : {}),
       ...(validation ? { dataValidation: validation } : {}),
+      ...(note ? { note } : {}),
+      ...(chipRuns ? { chipRuns } : {}),
     };
   }
 
-  function gridCell({ userEnteredValue: own, userEnteredFormat: format, dataValidation: validation }) {
-    let value = own?.formulaValue ? {
+  function enteredValue(own) {
+    return own?.formulaValue ? {
       formula: own.formulaValue,
       shown: shownBy.get(withoutRows(own.formulaValue)),
     } : own?.stringValue ?? own?.numberValue ?? own?.boolValue ?? '';
-    return format || validation ? {
-      value,
-      format,
-      validation,
-    } : value;
   }
 
-  function copied(cell, from, to) {
-    let { value, format } = cell?.validation || cell?.format ? cell : { value: cell };
-    if (value?.formula) {
-      value = {
-        ...value,
-        formula: value.formula.replaceAll(new RegExp(`(?<=[A-Z])${from}\\b`, 'g'), String(to)),
-      };
-    }
-    return format ? {
-      value,
-      format,
+  let PARTS = {
+    userEnteredValue: data => ({ value: enteredValue(data.userEnteredValue) }),
+    userEnteredFormat: data => ({ format: data.userEnteredFormat }),
+    dataValidation: data => ({ validation: data.dataValidation }),
+    note: data => ({ note: data.note }),
+    chipRuns: data => ({ chipRuns: data.chipRuns }),
+  };
+
+  // Relative references move with the cell, as in a paste.
+  function shifted(value, delta) {
+    return value?.formula ? {
+      ...value,
+      formula: value.formula.replace(/(?<=[A-Z])\d+\b/g, row => String(Number(row) + delta)),
     } : value;
   }
 
@@ -69,22 +80,28 @@ export function createFakeRowMoves({ state, sheet, sheetId, displayed }) {
     deleteDimension(tabs, { range }) {
       tabs[range.sheetId].splice(range.startIndex, 1);
     },
+    // PASTE_NORMAL leaves out the validation and the notes, as the API reference lists its parts.
     copyPaste(tabs, { source, destination, pasteType }) {
-      let from = tabs[source.sheetId][source.startRowIndex];
+      let from = tabs[source.sheetId][source.startRowIndex] ?? [];
       let into = tabs[destination.sheetId][destination.startRowIndex];
       for (let index = 0; index < source.endColumnIndex; index += 1) {
-        let cell = from[index] ?? '';
-        if (pasteType === 'PASTE_NORMAL') into[index] = copied(cell, source.startRowIndex + 1, destination.startRowIndex + 1);
-        else if (cell?.validation) {
-          into[index] = {
-            ...(into[index]?.format ? into[index] : { value: into[index] }),
-            validation: cell.validation,
-          };
-        }
+        let { value, format, validation, chipRuns } = partsOf(from[index]);
+        into[index] = cellOf({
+          ...partsOf(into[index]),
+          ...(pasteType === 'PASTE_NORMAL' ? {
+            value: shifted(value, destination.startRowIndex - source.startRowIndex),
+            format,
+            chipRuns: state.pasteDropsChips ? undefined : chipRuns,
+          } : { validation }),
+        });
       }
     },
-    updateCells(tabs, { start, rows: [{ values }] }) {
-      tabs[start.sheetId][start.rowIndex] = values.map(gridCell);
+    updateCells(tabs, { start, rows: [{ values }], fields }) {
+      let into = tabs[start.sheetId][start.rowIndex];
+      values.forEach((data, index) => {
+        let changed = fields.split(',').map(name => PARTS[name]?.(data) ?? {});
+        into[index] = cellOf(Object.assign(partsOf(into[index]), ...changed));
+      });
     },
   };
 
@@ -94,14 +111,14 @@ export function createFakeRowMoves({ state, sheet, sheetId, displayed }) {
     read(ranges) {
       let blocks = {};
       for (let range of ranges) {
-        let [, title, row] = /^'(.*)'!(\d+):\2$/.exec(range);
+        let [, title, row] = /^'(.*)'(?:!(\d+):\2)?$/.exec(range);
+        if (!state[titles[title]]) throw new Error(`Unable to parse range: ${range}`);
+        let rows = row ? [state[titles[title]][Number(row) - 1]] : state[titles[title]];
         (blocks[title] ??= []).push({
-          ...(row === '1' ? {} : { startRow: Number(row) - 1 }),
-          rowData: [
-            {
-              values: (state[titles[title]][Number(row) - 1] ?? []).map(cellData),
-            },
-          ],
+          ...(Number(row ?? 1) === 1 ? {} : { startRow: Number(row) - 1 }),
+          rowData: rows.map(cells => ({
+            values: (cells ?? []).map(cellData),
+          })),
         });
       }
       return {

@@ -2,15 +2,18 @@
 // texts and local records decide; no model is asked.
 import crypto from 'node:crypto';
 
+import { rowDifference } from './google-sheets-archive.js';
 import { isMirrorTaskId } from './mirror-rows.js';
 
 /** @typedef {import('./tracker-rows.js').TrackerTask} TrackerTask */
+/** @typedef {import('./google-sheets-archive.js').SheetTab} SheetTab */
+/** @typedef {{ task: SheetTab, history: SheetTab }} SheetTabs */
+/** @typedef {{ id: string, number: string }} NameColumns */
 
 const DONE = 'done';
 const REJECTED = 'rejected';
 const FULL_PROGRESS = /^100(?:[.,]0+)?\s*%?$/;
-// A claim of any queue in any column; another machine may keep its claims elsewhere.
-const CLAIM_TEXT = /\S+@\S+ #[0-9a-f]+ until \d{4}-\d\d-\d\dT/;
+const CLAIM_TEXT = /\S+ #[0-9a-f]+ until \S+/;
 const HOLDING_STATES = new Set([
   'claiming',
   'claimed',
@@ -18,32 +21,20 @@ const HOLDING_STATES = new Set([
 ]);
 
 const textOf = (fields, name) => String(fields[name] ?? '').trim();
+const plainNumber = value => String(value ?? '').trim().replace(/^#/, '');
 
 /**
- * @param {string} value a task number as people write it
+ * @param {Record<string, string>|string[]} texts
  * @returns {string}
  */
-export function plainNumber(value) {
-  return String(value ?? '').trim().replace(/^#/, '');
-}
-
-/**
- * @param {Record<string, string>} fields
- * @returns {string}
- */
-export function rowHash(fields) {
-  return crypto.createHash('sha256').update(JSON.stringify(fields)).digest('hex');
-}
-
-function endsWithQuestion(text) {
-  return /\?\s*$/.test(text);
+export function rowHash(texts) {
+  return crypto.createHash('sha256').update(JSON.stringify(texts)).digest('hex');
 }
 
 /**
  * @param {object} context
  * @param {import('./tracker-rows.js').TrackerFieldMap} context.fields
  * @param {string} context.numberField
- * @param {string} [context.relatedField]
  * @param {string[]} context.questionFields columns in which the owner asks
  * @param {Record<string, string>} context.notifications
  * @param {import('./tracker-queue.js').TrackerDispatcher} context.dispatcher
@@ -51,77 +42,110 @@ function endsWithQuestion(text) {
  * @param {(task: TrackerTask) => string} context.inputFingerprint
  */
 export function createArchiveRules(context) {
-  let { fields, numberField, relatedField, questionFields, notifications, dispatcher, journal, inputFingerprint } = context;
+  let { fields, numberField, questionFields, notifications, dispatcher, journal, inputFingerprint } = context;
   let waitingTexts = [notifications.waiting, notifications.decision]
     .map(template => template.split('{')[0].trim())
     .filter(Boolean);
 
-  // Ids and numbers that rows still in work refer to.
-  function neededBy(tasks) {
-    let open = tasks.filter(task => ![DONE, REJECTED].includes(task.status.toLowerCase()));
-    let references = open.flatMap(task => textOf(task.fields, relatedField ?? '').split(/[\s,;]+/));
-    return new Set(references.filter(Boolean).map(plainNumber));
-  }
-
-  function rowIsFinished(task) {
-    let status = task.status.toLowerCase();
-    if (status === REJECTED) return true;
-    return status === DONE && Boolean(textOf(task.fields, fields.finishedAt))
-      && FULL_PROGRESS.test(textOf(task.fields, fields.progress));
-  }
-
-  function rowWaits(task) {
-    if (task.claim || Object.values(task.fields).some(text => CLAIM_TEXT.test(text))) return true;
+  function rowHolds(task) {
+    if (!task.hasExplicitId) return 'it has no task ID';
+    if (!/^\d+$/.test(plainNumber(task.fields[numberField]))) return 'it has no task number';
+    if (task.status.toLowerCase() === DONE) {
+      if (!textOf(task.fields, fields.finishedAt)) return 'it has no finish date';
+      if (!FULL_PROGRESS.test(textOf(task.fields, fields.progress))) return 'its progress is not 100 %';
+    }
+    // Any column: another machine may keep its claims elsewhere, and its board cannot be asked.
+    let claimed = Object.keys(task.fields).find(name => CLAIM_TEXT.test(task.fields[name]));
+    if (claimed) return `"${claimed}" holds a claim`;
     let notification = textOf(task.fields, fields.notification);
-    if (waitingTexts.some(text => notification.startsWith(text))) return true;
-    let asked = questionFields.some(name => endsWithQuestion(textOf(task.fields, name)));
-    // The last run of this queue knew that text, so its result answers it.
-    return asked && journal.get(task.taskId)?.fingerprint !== inputFingerprint(task);
+    if (waitingTexts.some(text => notification.startsWith(text))) return 'its notification waits for the owner';
+    // A question the owner adds to a finished row without a new status shows nowhere else. One that the last run of
+    // this queue has read is answered by its result.
+    let asked = questionFields.find(name => textOf(task.fields, name).endsWith('?'));
+    if (asked && journal.get(task.taskId)?.fingerprint !== inputFingerprint(task)) return `"${asked}" ends with a question`;
+    return null;
   }
 
-  function workIsOver(task) {
+  function workHolds(task) {
     let entry = journal.get(task.taskId);
-    if (entry && (HOLDING_STATES.has(entry.state) || entry.delivery)) return false;
-    if (journal.openWrite(task.taskId)) return false;
-    if (!dispatcher.locate) return true;
-    let { card, problem } = dispatcher.locate(task, entry?.sessionId);
-    if (problem) return false;
-    return !card || (dispatcher.rests ? dispatcher.rests(card.sessionId) : Boolean(card.closed));
+    if (HOLDING_STATES.has(entry?.state)) return 'this queue still works on it';
+    if (entry?.delivery || journal.openWrite(task.taskId)) return 'a write to the row is not confirmed';
+    let { card = null, problem = null } = dispatcher.locate?.(task, entry?.sessionId) ?? {};
+    if (problem) return problem;
+    if (card && !(dispatcher.rests?.(card.sessionId) ?? card.closed)) return 'its card is open or still works';
+    return null;
   }
 
   /**
-   * @param {TrackerTask[]} tasks the task tab
-   * @returns {TrackerTask[]} in task number order
+   * The finished rows of the task tab, in task number order; `reason` says what holds a row there.
+   * @param {TrackerTask[]} tasks
+   * @returns {{ task: TrackerTask, reason: string|null }[]}
    */
-  function eligible(tasks) {
-    let needed = neededBy(tasks);
-    let numberOf = task => plainNumber(task.fields[numberField]);
-    return tasks.filter(task => task.hasExplicitId && !isMirrorTaskId(task.taskId) && /^\d+$/.test(numberOf(task))
-      && rowIsFinished(task) && !rowWaits(task)
-      && !needed.has(task.taskId) && !needed.has(numberOf(task)) && workIsOver(task))
-      .sort((a, b) => Number(numberOf(a)) - Number(numberOf(b)));
-  }
-
-  return eligible;
+  return function finishedRows(tasks) {
+    let numberOf = task => Number(plainNumber(task.fields[numberField])) || 0;
+    return tasks.filter(task => [DONE, REJECTED].includes(task.status.toLowerCase()) && !isMirrorTaskId(task.taskId))
+      .sort((a, b) => numberOf(a) - numberOf(b))
+      .map(task => ({
+        task,
+        reason: rowHolds(task) ?? workHolds(task),
+      }));
+  };
 }
 
 /**
- * The ids and task numbers on both tabs, each with its tab.
- * @param {{ task: import('./google-sheets-archive.js').ShownTab, history: import('./google-sheets-archive.js').ShownTab }} tabs
- * @param {{ id: string, number: string }} columns
- * @returns {{ places: Record<string, 'task'|'history'>, repeated: string[] }}
+ * How alerts and the restore call a row: its task ID, else its number, else a hash of its texts.
+ * @param {string[]} header
+ * @param {string[]} cells
+ * @param {NameColumns} columns
  */
-export function rowPlaces(tabs, { id, number }) {
+export function rowName(header, cells, { id, number }) {
+  let taskNumber = plainNumber(cells[header.indexOf(number)]);
+  return cells[header.indexOf(id)]?.trim() || (taskNumber ? `#${taskNumber}` : `row:${rowHash(cells).slice(0, 12)}`);
+}
+
+/**
+ * The rows of a tab with a name.
+ * @param {SheetTab} tab
+ * @param {string} name
+ * @param {NameColumns} columns
+ */
+export function rowsNamed({ header, rows }, name, columns) {
+  return rows.filter(({ cells }) => rowName(header, cells, columns) === name);
+}
+
+/**
+ * Before the first row with a higher number, else below the last one.
+ * @param {string[]} cells
+ * @param {SheetTab} tab
+ * @param {NameColumns} columns
+ * @param {number} headerRow
+ */
+export function rowPosition(cells, { header, rows }, { number }, headerRow) {
+  let numberOf = texts => Number.parseInt(plainNumber(texts[header.indexOf(number)]), 10);
+  let next = rows.find(row => numberOf(row.cells) > numberOf(cells));
+  return next?.row ?? (rows.at(-1)?.row ?? headerRow) + 1;
+}
+
+/**
+ * The names and task numbers on both tabs, each with its tab.
+ * @param {SheetTabs} tabs
+ * @param {NameColumns} columns
+ * @returns {{ places: Record<string, { tab: 'task'|'history', name: string }>, repeated: string[] }}
+ */
+export function rowPlaces(tabs, columns) {
   let places = {};
   let repeated = [];
-  for (let name of ['task', 'history']) {
-    let { header, rows } = tabs[name];
+  for (let tab of /** @type {const} */ (['task', 'history'])) {
+    let { header, rows } = tabs[tab];
     for (let { cells } of rows) {
-      let taskId = String(cells[header.indexOf(id)] ?? '').trim();
-      let taskNumber = plainNumber(cells[header.indexOf(number)]);
-      for (let key of [taskId && `${id} ${taskId}`, taskNumber && `${number} ${taskNumber}`].filter(Boolean)) {
-        if (Object.hasOwn(places, key)) repeated.push(key);
-        places[key] = name;
+      let name = rowName(header, cells, columns);
+      let number = plainNumber(cells[header.indexOf(columns.number)]);
+      for (let key of new Set([name, ...(number ? [`#${number}`] : [])])) {
+        if (Object.hasOwn(places, key) && !key.startsWith('row:')) repeated.push(key);
+        places[key] = {
+          tab,
+          name,
+        };
       }
     }
   }
@@ -132,29 +156,30 @@ export function rowPlaces(tabs, { id, number }) {
 }
 
 /**
- * Compares both tabs with their state before a move: every id and number once, the moved row whole, the others on
+ * Compares both tabs with their state before a move: every name and number once, the moved row whole, the others on
  * the tab they were on.
- * @param {{ taskId: string, cells: string[], places: Record<string, string> }} move
- * @param {Parameters<typeof rowPlaces>[0]} tabs
- * @param {{ id: string, number: string }} columns
- * @returns {{ moved: boolean, problem: string|null }}
+ * @param {{ name: string, to: 'task'|'history', row: number, stored: object[], places: ReturnType<typeof rowPlaces>['places'] }} move
+ * @param {SheetTabs} tabs
+ * @param {NameColumns} columns
+ * @returns {{ moved: boolean, strayed: string[], problem: string|null }} `strayed`: rows that moved instead
  */
 export function judgeMove(move, tabs, columns) {
   let { places, repeated } = rowPlaces(tabs, columns);
-  let ownKey = `${columns.id} ${move.taskId}`;
-  let tab = places[ownKey];
-  let row = tab && tabs[tab].rows.find(({ cells }) => cells[tabs[tab].header.indexOf(columns.id)].trim() === move.taskId);
+  let others = Object.entries(move.places).filter(([, place]) => place.name !== move.name);
+  let strayed = [...new Set(others.filter(([key, { tab }]) => places[key] && places[key].tab !== tab).map(([, { name }]) => name))];
+  let gone = others.filter(([key]) => !places[key] && !key.startsWith('row:')).map(([key]) => key);
+  let moved = places[move.name]?.tab === move.to;
+  let [row] = rowsNamed(tabs[move.to], move.name, columns);
+  let difference = moved ? rowDifference(tabs[move.to].header, move, row) : null;
   let problem = null;
-  if (repeated.length) problem = `${repeated.join(', ')} is there more than once`;
-  else if (!row) problem = `${ownKey} is on neither tab`;
-  else if (JSON.stringify(row.cells) !== JSON.stringify(move.cells)) problem = `the row of ${ownKey} differs from the one before the move`;
-  else {
-    let ownNumber = `${columns.number} ${plainNumber(row.cells[tabs[tab].header.indexOf(columns.number)])}`;
-    let strayed = Object.keys(move.places).filter(key => key !== ownKey && key !== ownNumber && places[key] !== move.places[key]);
-    if (strayed.length) problem = `${strayed.slice(0, 5).join(', ')} changed its tab or is gone`;
-  }
+  if (strayed.length) problem = `${strayed.join(', ')} changed the tab as well or instead`;
+  else if (repeated.length) problem = `${repeated.join(', ')} is there more than once`;
+  else if (gone.length) problem = `${gone.join(', ')} is gone`;
+  else if (move.places[move.name] && !places[move.name]) problem = 'its row is on neither tab';
+  else if (difference) problem = `the ${difference} differs from before`;
   return {
-    moved: tab === 'history',
+    moved,
+    strayed,
     problem,
   };
 }

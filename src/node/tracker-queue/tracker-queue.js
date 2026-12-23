@@ -123,7 +123,8 @@ import {
  * @param {TrackerQueueOptions} options
  * @returns {{ owner: string, amendInput: ReturnType<typeof createAmendment>,
  *   redeliver: ReturnType<typeof createRedeliver>, poll: () => Promise<import('./tracker-reports.js').PollResult>,
- *   restoreArchived: ReturnType<typeof createRowArchive>['restore'], forget: (taskId: string) => void }}
+ *   restoreArchived: ReturnType<typeof createRowArchive>['restore'],
+ *   archiveStatus: ReturnType<typeof createRowArchive>['status'], forget: (taskId: string) => void }}
  */
 export function createTrackerQueue(options) {
   let {
@@ -304,10 +305,9 @@ export function createTrackerQueue(options) {
     source, installationId, identity, fields, alert, fence, now,
     held: claimsHeld,
     stateFile: path.join(stateDir, `${sourceKey}-archive.json`),
-    eligible: createArchiveRules({
+    finishedRows: createArchiveRules({
       fields, notifications, dispatcher, journal,
       numberField: identity.number,
-      relatedField: options.cardFields?.related,
       questionFields: options.contextFields ?? [],
       inputFingerprint: task => inputSnapshot(task.fields, inputFields).fingerprint,
     }),
@@ -355,17 +355,18 @@ export function createTrackerQueue(options) {
         release();
       }
     },
+    archiveStatus: rowArchive.status,
     /**
-     * Brings the row of an archived task back to the task tab from the cells saved before its move.
-     * @param {string} taskId
+     * Brings an archived row back to the task tab (row-archive.js).
+     * @param {string} name its task ID, or the name an alert gave it
      */
-    async restoreArchived(taskId) {
+    async restoreArchived(name) {
       let release = tryFileLock(lockPath, {
         staleMs: lockStaleMs,
       });
       if (!release) return { ok: false, reason: 'busy' };
       try {
-        return await rowArchive.restore(taskId);
+        return await rowArchive.restore(name);
       } finally {
         release();
       }

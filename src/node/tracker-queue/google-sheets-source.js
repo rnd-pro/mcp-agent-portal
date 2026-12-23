@@ -389,12 +389,11 @@ export function createGoogleSheetsTaskSource(config, deps = {}) {
     archive: {
       by: config.archiveBy ?? null,
       headerRow,
-      ...(transport.batchUpdate && historySheet && historySheet !== sheet ? createSheetArchive({
+      ...(transport.readSheets && historySheet && historySheet !== sheet ? createSheetArchive({
         transport,
         sheet,
         historySheet,
         headerRow,
-        rangeStart,
       }) : {}),
     },
 

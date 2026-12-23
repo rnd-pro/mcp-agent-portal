@@ -1,14 +1,31 @@
 // Moves one task row between the task tab and the history tab of a spreadsheet, in one request that Google applies
-// whole or not at all. The caller decides which row moves and compares both tabs afterwards.
+// whole or not at all. Sheets addresses rows by number, so the caller saves the rows a shift could hit before it and
+// compares both tabs after it.
+import { isDeepStrictEqual } from 'node:util';
+
 import { columnLetter, isRefused, quoteSheet } from './google-sheets-transports.js';
 import { spills } from './google-sheets-values.js';
 
-// What a row needs to be written again. `formattedValue` is only compared.
-const WRITTEN_CELL_FIELDS = 'userEnteredValue,userEnteredFormat,dataValidation,note,textFormatRuns';
-const SHEET_FIELDS = `sheets(properties(sheetId,title,gridProperties(columnCount)),data(startRow,rowData(values(formattedValue,${WRITTEN_CELL_FIELDS}))))`;
+const WRITTEN_PARTS = [
+  'userEnteredValue',
+  'userEnteredFormat',
+  'dataValidation',
+  'note',
+  'textFormatRuns',
+  'chipRuns',
+];
+const COMPARED_PARTS = [
+  'formattedValue',
+  ...WRITTEN_PARTS,
+];
+const SHEET_FIELDS = `sheets(properties(sheetId,title),data(startRow,rowData(values(${COMPARED_PARTS.join(',')}))))`;
+const TEXTS = /"[^"]*"|'[^']*'!/g;
+const RELATIVE_ROW = /(?<![\w.$])\$?[A-Z]{1,3}(\d+)(?![\w(])/g;
+const WHOLE_ROWS = /(?<![\w$])\d+:\d+/;
 
-/** @typedef {{ row: number, cells: string[] }} ShownRow a row as displayed, padded to the header's width */
-/** @typedef {{ header: string[], rows: ShownRow[], outside: Set<number> }} ShownTab `outside`: rows with texts beside the header */
+/** @typedef {{ row: number, cells: string[], stored: object[] }} SheetRow `cells` as displayed, `stored` as Sheets describes them */
+/** @typedef {{ sheetId: number, header: string[], rows: SheetRow[], beside: number|null, filling: string|null }} SheetTab
+ *   `beside`: a row with text beside the header; `filling`: a cell whose formula fills others */
 
 /** The row or the tabs do not allow the move. Nothing was written. */
 export class RowMoveError extends Error {
@@ -23,42 +40,102 @@ export class RowMoveError extends Error {
   }
 }
 
-function filled(cells) {
-  return cells.some(cell => String(cell ?? '').trim());
+let formulaOf = cell => cell.userEnteredValue?.formulaValue;
+
+// A formula that names its own row, in another row.
+function formulaInRow(formula, from, to) {
+  let own = new RegExp(`("[^"]*"|'[^']*'!)|(?<![\\w.$])(\\$?[A-Z]{1,3})${from}(?![\\w(])`, 'g');
+  return formula.replace(own, (match, text, column) => (text ? match : `${column}${to}`));
+}
+
+// The formulas of a cell are its own and those of its validation rule.
+function cellInRow(cell, from, to) {
+  return JSON.parse(JSON.stringify(cell), (key, value) => (typeof value === 'string' && value.startsWith('=')
+    && ['formulaValue', 'userEnteredValue'].includes(key) ? formulaInRow(value, from, to) : value));
 }
 
 /**
- * @param {{ range?: string, values?: string[][] }} data
- * @param {number} headerRow
- * @param {(range: string|undefined) => { row: number, column: number }} rangeStart
- * @returns {ShownTab}
+ * Why a row cannot be copied to another place.
+ * @param {SheetRow} row
+ * @returns {string|null}
  */
-function shownTab(data, headerRow, rangeStart) {
-  let start = rangeStart(data.range);
-  let lines = (data.values ?? []).map((cells, index) => ({
-    row: start.row + index,
-    cells: [
-      ...Array(start.column - 1).fill(''),
-      ...cells.map(cell => String(cell ?? '')),
-    ],
-  }));
-  let header = (lines.find(line => line.row === headerRow)?.cells ?? []).map(name => name.trim());
+export function rowProblem({ row, stored }) {
+  for (let [index, cell] of stored.entries()) {
+    let name = `${columnLetter(index + 1)}${row}`;
+    if (cell.formattedValue && !cell.userEnteredValue) return `Cell ${name} is filled by a formula of another cell.`;
+    let formula = formulaOf(cell)?.replace(TEXTS, '') ?? '';
+    if (WHOLE_ROWS.test(formula) || [...formula.matchAll(RELATIVE_ROW)].some(([, at]) => Number(at) !== row)) {
+      return `The formula in cell ${name} reads other rows.`;
+    }
+  }
+  return null;
+}
+
+/**
+ * The first cell that is not what it was before the move, or null.
+ * @param {string[]} header
+ * @param {{ row: number, stored: object[] }} before
+ * @param {SheetRow} after
+ * @returns {string|null}
+ */
+export function rowDifference(header, before, after) {
+  for (let [index, name] of header.entries()) {
+    let expected = cellInRow(before.stored[index], before.row, after.row);
+    let part = COMPARED_PARTS.find(item => !isDeepStrictEqual(expected[item], after.stored[index][item]));
+    if (part) return `${part} of "${name}"`;
+  }
+  return null;
+}
+
+/** @returns {SheetTab} */
+function sheetTab({ properties, data: [{ rowData = [] }] }, headerRow) {
+  let lines = rowData.map(({ values = [] }, index) => ({
+    row: index + 1,
+    stored: values,
+    cells: values.map(cell => cell.formattedValue ?? ''),
+  })).filter(line => line.row >= headerRow && line.cells.some(text => text.trim()));
+  let header = lines[0]?.row === headerRow ? lines.shift().cells.map(name => name.trim()) : [];
   while (header.length && !header.at(-1)) header.pop();
-  let rows = lines.filter(line => line.row > headerRow && filled(line.cells));
+  let filling = rowData.flatMap(({ values = [] }, row) => values.map((cell, index) => (
+    spills({ formula: formulaOf(cell) }) ? `${columnLetter(index + 1)}${row + 1}` : null))).find(Boolean);
   return {
+    sheetId: properties.sheetId ?? 0,
     header,
-    rows: rows.map(({ row, cells }) => ({
+    rows: lines.map(({ row, cells, stored }) => ({
       row,
       cells: header.map((_, index) => cells[index] ?? ''),
+      stored: header.map((_, index) => stored[index] ?? {}),
     })),
-    outside: new Set(rows.filter(line => filled(line.cells.slice(header.length))).map(line => line.row)),
+    beside: lines.find(line => line.cells.slice(header.length).some(text => text.trim()))?.row ?? null,
+    filling: filling ?? null,
   };
 }
 
-// A formula that names its own row, written into another row.
-function formulaInRow(formula, from, to) {
-  let own = new RegExp(`("[^"]*")|(\\$?\\b[A-Z]{1,3})${from}(?![\\d(])`, 'g');
-  return formula.replace(own, (match, text, column) => (text ? match : `${column}${to}`));
+function rowRange(sheetId, row) {
+  return {
+    sheetId,
+    dimension: 'ROWS',
+    startIndex: row - 1,
+    endIndex: row,
+  };
+}
+
+function cellsWrite(sheetId, row, values, parts) {
+  return {
+    updateCells: {
+      start: {
+        sheetId,
+        rowIndex: row - 1,
+        columnIndex: 0,
+      },
+      rows: [
+        {
+          values: values.map(cell => Object.fromEntries(parts.filter(part => cell[part]).map(part => [part, cell[part]]))),
+        },
+      ],
+      fields: parts.join(','),
+    },
+  };
 }
 
 /**
@@ -67,76 +144,18 @@ function formulaInRow(formula, from, to) {
  * @param {string} context.sheet
  * @param {string} context.historySheet
  * @param {number} context.headerRow
- * @param {(range: string|undefined) => { row: number, column: number }} context.rangeStart
  */
-export function createSheetArchive({ transport, sheet, historySheet, headerRow, rangeStart }) {
-  let taskRow = row => `${quoteSheet(sheet)}!${row}:${row}`;
-  let historyHeader = `${quoteSheet(historySheet)}!${headerRow}:${headerRow}`;
-
-  /** The properties of both tabs and the named rows of the task tab. */
-  async function inspect(rows) {
-    let sheets = await transport.readSheets([...rows.map(taskRow), historyHeader], SHEET_FIELDS);
-    let tabNamed = name => sheets.find(({ properties }) => properties.title.toLowerCase() === name.toLowerCase());
-    let task = tabNamed(sheet);
-    let history = tabNamed(historySheet);
-    let cellsOf = (tab, row) => tab.data.find(block => (block.startRow ?? 0) === row - 1)?.rowData?.[0]?.values ?? [];
-    for (let tab of [task, history]) {
-      if (cellsOf(tab, headerRow).some(cell => spills({ formula: cell.userEnteredValue?.formulaValue }))) {
-        throw new RowMoveError(`The header row of the tab "${tab.properties.title}" holds a formula that fills the column below it.`);
-      }
-    }
-    return {
-      taskSheetId: task.properties.sheetId ?? 0,
-      historySheetId: history.properties.sheetId ?? 0,
-      historyColumns: history.properties.gridProperties.columnCount,
-      cellsOf: row => cellsOf(task, row),
-    };
-  }
-
-  function rowInsert(sheetId, row) {
-    return {
-      insertDimension: {
-        range: {
-          sheetId,
-          dimension: 'ROWS',
-          startIndex: row - 1,
-          endIndex: row,
-        },
-        inheritFromBefore: true,
-      },
-    };
-  }
-
-  function rowDelete(sheetId, row) {
-    return {
-      deleteDimension: {
-        range: {
-          sheetId,
-          dimension: 'ROWS',
-          startIndex: row - 1,
-          endIndex: row,
-        },
-      },
-    };
-  }
-
-  async function send(requests) {
-    try {
-      await transport.batchUpdate(requests);
-    } catch (error) {
-      if (isRefused(error)) throw new RowMoveError(`Google refused to move the row: ${error.message}`);
-      throw error;
-    }
-  }
-
+export function createSheetArchive({ transport, sheet, historySheet, headerRow }) {
   return {
-    /** @returns {Promise<{ task: ShownTab, history: ShownTab }>} both tabs from one request */
+    /** @returns {Promise<{ task: SheetTab, history: SheetTab }>} everything both tabs hold, from one request */
     async readTabs() {
       try {
-        let [task, history] = await transport.readRanges([sheet, historySheet].map(quoteSheet));
+        let sheets = await transport.readSheets([sheet, historySheet].map(quoteSheet), SHEET_FIELDS);
+        let [task, history] = [sheet, historySheet].map(name => sheetTab(
+          sheets.find(({ properties }) => properties.title.toLowerCase() === name.toLowerCase()), headerRow));
         return {
-          task: shownTab(task, headerRow, rangeStart),
-          history: shownTab(history, headerRow, rangeStart),
+          task,
+          history,
         };
       } catch (error) {
         if (error.status === 400) throw new RowMoveError(`The tab "${sheet}" or "${historySheet}" cannot be read: ${error.message}`);
@@ -145,80 +164,52 @@ export function createSheetArchive({ transport, sheet, historySheet, headerRow, 
     },
 
     /**
-     * Reads everything the row holds and prepares its move to `historyRow`.
-     * @param {ShownRow} shown the row as last read
-     * @param {number} historyRow
-     * @returns {Promise<{ stored: object[], commit: () => Promise<void> }>} `stored`: the cells for `restore`
+     * Inserts the row into one tab and, with `source`, copies it from there and deletes it there. Without `source`
+     * its cells are written as they were saved.
+     * @param {{ stored: object[], source: { sheetId: number, row: number }|null, savedRow: number,
+     *   target: { sheetId: number, row: number } }} move
      */
-    async prepare({ row, cells }, historyRow) {
-      let { taskSheetId, historySheetId, historyColumns, cellsOf } = await inspect([headerRow, row]);
-      let stored = cellsOf(row);
-      let shownText = index => stored[index]?.formattedValue ?? '';
-      if (cells.some((text, index) => text !== shownText(index))) {
-        throw new RowMoveError(`Row ${row} changed while it was read.`, { row: true });
-      }
-      let computed = stored.findIndex(cell => (cell.formattedValue && !cell.userEnteredValue)
-        || spills({ formula: cell.userEnteredValue?.formulaValue }));
-      if (computed !== -1) {
-        throw new RowMoveError(`Cell ${columnLetter(computed + 1)}${row} is filled by a formula of another cell, or fills others.`, { row: true });
-      }
-      if (historyColumns < cells.length) throw new RowMoveError(`The tab "${historySheet}" has fewer columns.`);
-      let area = (sheetId, at) => ({
+    async moveRow({ stored, source, savedRow, target }) {
+      let area = ({ sheetId, row }) => ({
         sheetId,
-        startRowIndex: at - 1,
-        endRowIndex: at,
+        startRowIndex: row - 1,
+        endRowIndex: row,
         startColumnIndex: 0,
-        endColumnIndex: cells.length,
+        endColumnIndex: stored.length,
       });
       let copy = pasteType => ({
         copyPaste: {
-          source: area(taskSheetId, row),
-          destination: area(historySheetId, historyRow),
+          source: area(source),
+          destination: area(target),
           pasteType,
         },
       });
-      return {
-        stored,
-        commit: () => send([
-          rowInsert(historySheetId, historyRow),
-          copy('PASTE_NORMAL'),
-          copy('PASTE_DATA_VALIDATION'),
-          rowDelete(taskSheetId, row),
-        ]),
-      };
-    },
-
-    /**
-     * Writes a stored row back into the task tab and removes its row from the history tab, if it is there.
-     * @param {{ stored: object[], storedRow: number, row: number, historyRow: number|null }} target
-     */
-    async restore({ stored, storedRow, row, historyRow }) {
-      let { taskSheetId, historySheetId } = await inspect([headerRow]);
-      let values = stored.map(({ formattedValue: _, ...cell }) => (cell.userEnteredValue?.formulaValue ? {
-        ...cell,
-        userEnteredValue: {
-          formulaValue: formulaInRow(cell.userEnteredValue.formulaValue, storedRow, row),
-        },
-      } : cell));
-      await send([
-        rowInsert(taskSheetId, row),
-        {
-          updateCells: {
-            start: {
-              sheetId: taskSheetId,
-              rowIndex: row - 1,
-              columnIndex: 0,
+      try {
+        await transport.batchUpdate([
+          {
+            insertDimension: {
+              range: rowRange(target.sheetId, target.row),
+              inheritFromBefore: true,
             },
-            rows: [
-              {
-                values,
-              },
-            ],
-            fields: WRITTEN_CELL_FIELDS,
           },
-        },
-        ...(historyRow ? [rowDelete(historySheetId, historyRow)] : []),
-      ]);
+          // A paste leaves out the notes.
+          ...(source ? [
+            copy('PASTE_NORMAL'),
+            copy('PASTE_DATA_VALIDATION'),
+            cellsWrite(target.sheetId, target.row, stored, ['note']),
+            {
+              deleteDimension: {
+                range: rowRange(source.sheetId, source.row),
+              },
+            },
+          ] : [
+            cellsWrite(target.sheetId, target.row, stored.map(cell => cellInRow(cell, savedRow, target.row)), WRITTEN_PARTS),
+          ]),
+        ]);
+      } catch (error) {
+        if (isRefused(error)) throw new RowMoveError(`Google refused to move the row: ${error.message}`);
+        throw error;
+      }
     },
   };
 }

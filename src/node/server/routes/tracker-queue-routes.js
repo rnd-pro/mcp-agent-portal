@@ -42,7 +42,7 @@ function ownerIntakeRoute(req, res, change) {
 }
 
 /**
- * Brings the row of `taskId` back from the history tab, under the same conditions.
+ * Brings the row of `taskId` back from the history tab. Another site's page is refused; a program on this machine is not.
  * @param {import('node:http').IncomingMessage} req
  * @param {import('node:http').ServerResponse} res
  */

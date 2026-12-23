@@ -109,15 +109,14 @@ export function formula(text, shown = '', error = undefined) {
 }
 
 /**
- * A cell with a format or a validation rule of its own.
- * @param {string|number} value
- * @param {{ format?: object, validation?: object }} rules
+ * A cell with a format, a validation rule, a note or smart chips of its own.
+ * @param {string|number|object} value
+ * @param {{ format?: object, validation?: object, note?: string, chipRuns?: object[] }} rules
  */
-export function ruled(value, { format, validation }) {
+export function ruled(value, rules) {
   return {
     value,
-    format,
-    validation,
+    ...rules,
   };
 }
 
@@ -214,7 +213,7 @@ export function createFakeGoogle({ spreadsheetId, sheet, grid, history, timeZone
   function displayed(value, index) {
     if (typeof value === 'boolean') return String(value).toUpperCase();
     if (value?.shown !== undefined) return value.shown;
-    if (value?.value !== undefined) return value.value;
+    if (value?.value !== undefined) return displayed(value.value, index);
     if (typeof value !== 'number') return value ?? '';
     let format = DISPLAY[formats[state.grid[0]?.[index]]];
     return format ? format(value) : String(value);
@@ -623,7 +622,17 @@ export function createFakeGoogle({ spreadsheetId, sheet, grid, history, timeZone
       });
     }
     if (init.method === 'GET' && url.pathname === `/v4/spreadsheets/${spreadsheetId}`) {
-      if (rowMoves.handlesRead(url.searchParams)) return respond(200, rowMoves.read(url.searchParams.getAll('ranges')));
+      if (rowMoves.handlesRead(url.searchParams)) {
+        try {
+          return respond(200, rowMoves.read(url.searchParams.getAll('ranges')));
+        } catch (error) {
+          return respond(400, {
+            error: {
+              message: error.message,
+            },
+          });
+        }
+      }
       if (url.searchParams.has('ranges')) return respond(200, readGrid(url.searchParams));
       return respond(200, {
         properties: {
