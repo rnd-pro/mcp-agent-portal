@@ -38,7 +38,7 @@ export function createBoardNotificationTracker() {
       // Every board shows the same outage of the host: it is told once, by the first board that shows it.
       let known = new Set([...lastByBoard.values()].flatMap(missingClisOf));
       lastByBoard.set(boardId, board);
-      let outages = previous ? missingClisOf(board).filter(message => !known.has(message)) : [];
+      let outages = previous ? missingClisOf(board).filter(provider => !known.has(provider)) : [];
       return [
         ...diffBoardTransitions(previous, board),
         ...outages.map(buildMissingCliEvent),

@@ -354,6 +354,16 @@ function deriveWaitingRecord(card = {}, opts = {}) {
   let capacityWait = objectOrEmpty(opts.capacityWait);
   if (capacityWait.reason && CAPACITY_WAIT_LIFECYCLES.includes(normalizeWorkflowLifecycle(card.lifecycle))) {
     let owner = capacityWait.reason === 'orchestrator_busy' ? 'orchestrator' : 'host';
+    let { missingCli } = capacityWait;
+    if (missingCli) {
+      return {
+        ...waitingRecord('capacity', capacityWait.since, capacityWait.retryAt, owner, 'capacity', wake),
+        cause: 'cli_missing',
+        provider: missingCli.provider,
+        attempts: missingCli.attempts,
+        message: missingCli.message,
+      };
+    }
     return {
       ...waitingRecord('capacity', capacityWait.since, capacityWait.retryAt, owner, 'capacity', wake),
       cause: capacityWait.reason,

@@ -241,6 +241,14 @@ const DEFAULT_ESCALATION_BACKOFF_MS = 5 * 60 * 1000;
 const MAX_ESCALATION_BACKOFF_MS = 60 * 60 * 1000;
 const INFRASTRUCTURE_FAILURE_LIMIT = 12;
 const DISTANT_RESET_MS = 15 * 60 * 1000;
+// Board modes in which nothing is admitted.
+const HALTED_BOARD_MODES = [
+  'paused',
+  'draining',
+  'stopped',
+  'maintenance',
+  'recovery_only',
+];
 // A card in a long provider wait asks admission again this often, so it starts soon after a person clears the wait.
 const CAPACITY_RECHECK_MS = 15 * 60 * 1000;
 
@@ -2908,7 +2916,7 @@ export function createWorkflowBoardService(opts = {}) {
   //   workflowQueueEntries/{admissionId}  → { cardId, boardId, columnId, groupKey, priority,
   //                                           enqueuedAt, queueEpoch, admissionId, notBefore,
   //                                           capacityWait? { reason, message, since, lastAt,
-  //                                           attempts, retryAt, load } while Agent Pool refuses }
+  //                                           attempts, retryAt, load, missingCli? } while Agent Pool refuses }
   //   workflowQueueCursor/{boardId}       → { groupKey } persisted round-robin cursor
   //   workflowAdmissionLease/{boardId}    → { owner, leaseEpoch, startedAt, heartbeatAt, ttlMs }
   //   workflowAdmissionResolution/{cardId}→ { cardId, leaseEpoch, admissionId, phase, startedAt }
@@ -4979,7 +4987,7 @@ export function createWorkflowBoardService(opts = {}) {
         }
         // Re-read board mode per card (AD-16): a mode flip mid-pass must take effect immediately.
         let liveBoard = ensureBoard(board.id);
-        if (['paused', 'draining', 'stopped', 'maintenance', 'recovery_only'].includes(liveBoard.mode)) {
+        if (HALTED_BOARD_MODES.includes(liveBoard.mode)) {
           skipped.push({ admissionId: entry.admissionId, reason: `board_mode_${liveBoard.mode}` });
           break;
         }
@@ -5494,8 +5502,6 @@ export function createWorkflowBoardService(opts = {}) {
       sourceForPrincipal(principal),
       { durable: true },
     );
-    let startedProvider = orchestrateResult.run.routing?.provider ?? card.provider;
-    if (startedProvider) retryMissingClis(startedProvider);
     return {
       admissionId: entry.admissionId,
       cardId: card.id,
@@ -5699,9 +5705,16 @@ export function createWorkflowBoardService(opts = {}) {
       .sort((a, b) => (a.createdAt - b.createdAt) || a.id.localeCompare(b.id));
   }
 
+  // A paused card or board starts nothing, so it tells no outage.
+  function queueSummary(board, entries) {
+    return summarizeAdmissionQueue(entries, {
+      held: entry => HALTED_BOARD_MODES.includes(board.mode) || heldByPause(entry.cardId),
+    });
+  }
+
   function compactCardlessLoadSummary(board, cards, runs, runtime = null) {
     let cardIds = new Set(cards.map(card => card.id));
-    let queue = summarizeAdmissionQueue(listQueueEntries(board.id).filter(entry => cardIds.has(entry.cardId)));
+    let queue = queueSummary(board, listQueueEntries(board.id).filter(entry => cardIds.has(entry.cardId)));
     let activeColumnIds = new Set(activeRecoveryColumnIds(board));
     let activeCards = cards.filter(card => activeColumnIds.has(card.columnId));
     let activeCardIds = new Set(activeCards.map(card => card.id));
@@ -6309,7 +6322,7 @@ export function createWorkflowBoardService(opts = {}) {
 
     let blockedOnDependencyCount = cards.filter(card => card.lifecycle === 'blocked').length;
     let scopedCardIds = new Set(cards.map(card => card.id));
-    let queue = summarizeAdmissionQueue(queueEntries.filter(entry => scopedCardIds.has(entry.cardId)));
+    let queue = queueSummary(board, queueEntries.filter(entry => scopedCardIds.has(entry.cardId)));
     let includeCards = filter.includeCards ?? filter.include_cards;
     let includeEvents = filter.includeEvents ?? filter.include_events;
     let limit = resolveLimit(filter.eventLimit ?? filter.event_limit ?? 20);
@@ -6370,7 +6383,8 @@ export function createWorkflowBoardService(opts = {}) {
     if (waiting?.reason !== 'dependency') return waiting;
     let upstream = cardDependsOn(card).flatMap(dep => {
       let target = stateGraph.get(`workflowCards/${dep.cardId}`);
-      let refusal = target && liveQueueEntryForCard(target.boardId, target.id)?.capacityWait?.message;
+      let refusal = target && liveQueueEntryForCard(target.boardId, target.id)?.capacityWait;
+      refusal = refusal?.missingCli?.message ?? refusal?.message;
       return refusal ? [`${target.title}: ${refusal}`] : [];
     });
     return upstream.length ? { ...waiting, message: upstream.join(' ') } : waiting;
@@ -12198,31 +12212,61 @@ export function createWorkflowBoardService(opts = {}) {
   }
 
   // The queue entry's record of a capacity wait: why, since when, how many attempts, when to retry.
+  // A missing CLI stays recorded while another wait comes in between: only a start of its provider ends it.
   function capacityWaitRecord(previous, refusal) {
     let ts = now();
+    let missingCli = refusal.reason === 'cli_missing' ? {
+      provider: refusal.provider,
+      message: refusal.message,
+      attempts: (previous?.missingCli?.attempts ?? 0) + 1,
+    } : previous?.missingCli;
     return {
       reason: refusal.reason,
       message: refusal.message,
       since: Number(previous?.since) || ts,
       lastAt: ts,
-      attempts: (Number(previous?.attempts) || 0) + 1,
+      attempts: (Number(previous?.reason === 'cli_missing' ? 0 : previous?.attempts) || 0) + 1,
       retryAt: refusal.until ?? null,
       load: refusal.load ?? null,
-      ...(refusal.provider ? { provider: refusal.provider } : {}),
+      ...(missingCli ? { missingCli } : {}),
     };
   }
 
-  // Cards that wait for a missing CLI try again in the next pass: a run of that provider started, or the Portal did.
-  function retryMissingClis(provider = null) {
+  // The waits for a missing CLI on every board, changed in one commit. The next pass tries these cards again.
+  function updateMissingCliWaits(applies, change) {
     let ops = Object.values(getCollection(stateGraph, 'workflowQueueEntries'))
-      .filter(entry => entry.capacityWait?.reason === 'cli_missing' && entry.notBefore !== null
-        && (!provider || provider === (entry.capacityWait.provider ?? stateGraph.get(`workflowCards/${entry.cardId}`)?.provider)))
+      .filter(entry => entry.capacityWait?.missingCli && applies(entry.capacityWait))
       .map(entry => ({
         op: 'set',
         path: `workflowQueueEntries/${entry.admissionId}`,
-        value: { ...entry, notBefore: null, capacityWait: { ...entry.capacityWait, retryAt: null } },
+        value: {
+          ...entry,
+          ...(entry.capacityWait.reason === 'cli_missing' ? { notBefore: null } : {}),
+          capacityWait: change(entry.capacityWait),
+        },
       }));
     if (ops.length) stateGraph.commit(ops, sourceForPrincipal(daemonPrincipal()));
+  }
+
+  // A run of the provider started: its CLI is found, so the outage is over for every card, a paused one too.
+  function endMissingCli(provider) {
+    updateMissingCliWaits(wait => wait.missingCli.provider === provider, ({ missingCli, ...wait }) => (
+      wait.reason === 'cli_missing' ? {
+        ...wait,
+        reason: 'queued',
+        message: 'The agent CLI was found. The card waits for its turn.',
+        attempts: 0,
+        retryAt: null,
+      } : wait
+    ));
+  }
+
+  // The Portal started, perhaps with another PATH.
+  function retryMissingClis() {
+    updateMissingCliWaits(wait => wait.reason === 'cli_missing', wait => ({
+      ...wait,
+      retryAt: null,
+    }));
   }
 
   async function orchestrateWorkItem(args = {}, context = {}) {
@@ -12251,7 +12295,7 @@ export function createWorkflowBoardService(opts = {}) {
         throw new Error(`Workflow card version conflict for ${cardId}. Reload the card and retry.`);
       }
     }
-    if (['paused', 'draining', 'stopped', 'maintenance', 'recovery_only'].includes(board.mode)) {
+    if (HALTED_BOARD_MODES.includes(board.mode)) {
       throw transientAdmissionError(`Workflow board ${board.id} is not accepting orchestration while mode is ${board.mode}.`);
     }
     if (admissionHold()) {
@@ -12586,6 +12630,7 @@ export function createWorkflowBoardService(opts = {}) {
       ops.push({ op: 'set', path: `workflowTransitions/${event.id}`, value: event });
     }
     stateGraph.commit(ops, sourceForPrincipal(principal));
+    if (delegated.ok) endMissingCli(nextRun.routing?.provider ?? card.provider);
     await suspendTasks(context.proxyManager ?? proxyManager, latePauseTaskIds, nextRun.suspension?.reason);
     // S5 wiring: a persisted JOIN subscription materializes a synthetic join card that depends on the
     // members; when the join policy is satisfied its release wakes THIS owner through the return-loop
@@ -13518,7 +13563,7 @@ export function createWorkflowBoardService(opts = {}) {
     // Re-engagement dispatch would fail the mode check anyway, but the accrual ran first, so ~6 backoff
     // expiries on a paused board silently retired escalated cards to the reject terminal (work discarded
     // overnight while the board looked safely paused). Hold everything until the board resumes.
-    if (!args.force && ['paused', 'draining', 'stopped', 'maintenance', 'recovery_only'].includes(board.mode)) {
+    if (!args.force && HALTED_BOARD_MODES.includes(board.mode)) {
       return { ok: true, skipped: true, reason: `board mode is ${board.mode}`, reengaged, escalatedToHuman, terminated };
     }
     if (admissionHold()) {

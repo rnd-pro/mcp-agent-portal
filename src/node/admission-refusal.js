@@ -3,6 +3,8 @@
 // `structuredContent.admission`; the text patterns below read the messages of an Agent Pool without
 // that field. A refusal means the work waits: it is never a failed run.
 
+import { PROVIDER_CLI_NAMES, providerCliName } from '../iso/provider-clis.js';
+
 /**
  * @typedef {object} AdmissionRefusal
  * @property {string} reason cooldown | quota | concurrency | host_memory | host_cpu | host_processes | group_capacity |
@@ -17,6 +19,18 @@
  * @property {string|null} [provider] set on a `cli_missing` refusal
  * @property {'stage'|'board'} [scope] set on a `concurrency` refusal by the board's own explicit limit
  */
+
+// The owner reads the same text for every card a missing CLI stops: it names one outage.
+function missingCliRefusal(provider) {
+  return {
+    reason: 'cli_missing',
+    message: `${providerCliName(provider)} CLI was not found. Install it, or restart the Portal if it is installed. Work resumes by itself.`,
+    provider,
+    until: null,
+    retryAfterMs: null,
+    load: null,
+  };
+}
 
 let textRules = [
   {
@@ -44,7 +58,7 @@ let textRules = [
     reason: 'group_capacity',
   },
   {
-    pattern: /CLI is not installed or not in PATH/,
+    pattern: new RegExp(`^(?:❌ )?(${Object.values(PROVIDER_CLI_NAMES).join('|')}) CLI is not installed or not in PATH`),
     reason: 'cli_missing',
   },
 ];
@@ -72,6 +86,9 @@ function refusalFromText(message, now) {
   for (let { pattern, reason } of textRules) {
     let match = message.match(pattern);
     if (!match) continue;
+    if (reason === 'cli_missing') {
+      return missingCliRefusal(Object.keys(PROVIDER_CLI_NAMES).find(provider => PROVIDER_CLI_NAMES[provider] === match[1]));
+    }
     let until = reason === 'cooldown' ? Date.parse(match[1]) : NaN;
     return {
       reason,
@@ -92,45 +109,13 @@ function refusalFromText(message, now) {
  * @returns {AdmissionRefusal|null}
  */
 export function classifyAdmissionRefusal(source, now = Date.now()) {
-  let refusal = readRefusal(source, now);
-  return refusal?.reason === 'cli_missing' ? {
-    ...refusal,
-    message: missingCliNotice(refusal.message),
-    provider: source.admission?.provider ?? null,
-  } : refusal;
-}
-
-// What the owner reads about a missing CLI: the same text for every card it stops, so it names one outage.
-function missingCliNotice(message) {
-  let name = message.match(/(\w[\w ]* CLI) is not installed/)?.[1] ?? 'The agent CLI';
-  return `${name} was not found. Install it, or restart the Portal if it is installed. Work resumes by itself.`;
-}
-
-/**
- * The refusal with the time of the next try: a missing CLI ends with no event, so the wait doubles up to a limit.
- * @param {AdmissionRefusal} refusal
- * @param {{reason?: string, attempts?: number}|null|undefined} previous the card's recorded wait
- * @param {number} now
- * @returns {AdmissionRefusal}
- */
-export function withMissingCliRetry(refusal, previous, now) {
-  if (refusal.reason !== 'cli_missing') return refusal;
-  let attempts = previous?.reason === 'cli_missing' ? Number(previous.attempts) || 0 : 0;
-  let retryAfterMs = Math.min(CLI_RETRY_BASE_MS * 2 ** attempts, CLI_RETRY_MAX_MS);
-  return {
-    ...refusal,
-    until: now + retryAfterMs,
-    retryAfterMs,
-  };
-}
-
-function readRefusal(source, now) {
   if (!source) return null;
   if (typeof source === 'string') return refusalFromText(source, now);
   let structured = source.admission;
   // A terminal refusal (a provider that is not enabled) is a failure: waiting cannot admit it.
   if (structured?.terminal) return null;
   if (structured?.notStarted && typeof structured.reason === 'string') {
+    if (structured.reason === 'cli_missing') return missingCliRefusal(structured.provider);
     return {
       reason: structured.reason,
       message: String(structured.message ?? source.error ?? ''),
@@ -142,6 +127,23 @@ function readRefusal(source, now) {
     };
   }
   return typeof source.error === 'string' ? refusalFromText(source.error, now) : null;
+}
+
+/**
+ * The refusal with the time of the next try: a missing CLI ends with no event, so the wait doubles up to a limit.
+ * @param {AdmissionRefusal} refusal
+ * @param {{missingCli?: {attempts: number}}|null|undefined} previous the card's recorded wait
+ * @param {number} now
+ * @returns {AdmissionRefusal}
+ */
+export function withMissingCliRetry(refusal, previous, now) {
+  if (refusal.reason !== 'cli_missing') return refusal;
+  let retryAfterMs = Math.min(CLI_RETRY_BASE_MS * 2 ** (previous?.missingCli?.attempts ?? 0), CLI_RETRY_MAX_MS);
+  return {
+    ...refusal,
+    until: now + retryAfterMs,
+    retryAfterMs,
+  };
 }
 
 /**

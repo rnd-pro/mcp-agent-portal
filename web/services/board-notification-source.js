@@ -13,6 +13,7 @@
  * mapping is fully unit-testable in Node.
  */
 
+import { providerCliName } from '../../src/iso/provider-clis.js';
 import { DEFAULT_WORKFLOW_COLUMN_IDS } from '../../src/iso/workflow-board.js';
 import { PORTAL_LOCALE_MESSAGES } from '../common/portal-locales.js';
 import { tPortal } from '../common/localization.js';
@@ -168,22 +169,31 @@ export function buildCardStageEvent(board, card, toColumnId, options = {}) {
 
 /**
  * @param {object} board
- * @returns {string[]} one text per agent CLI the board's queued cards wait for
+ * @returns {string[]} the providers whose missing CLI the board's queued cards wait for
  */
 export function missingClisOf(board) {
   return Array.isArray(board?.queue?.missingClis) ? board.queue.missingClis : [];
 }
 
 /**
- * @param {string} message
+ * What the owner reads about a missing agent CLI.
+ * @param {string} provider
+ * @returns {string}
+ */
+export function missingCliText(provider) {
+  return tPortal('workflow.missingCli', { name: providerCliName(provider) });
+}
+
+/**
+ * @param {string} provider
  * @returns {object} the notification that agent runs cannot start
  */
-export function buildMissingCliEvent(message) {
+export function buildMissingCliEvent(provider) {
   return {
-    id: `missing-cli:${message}`,
+    id: `missing-cli:${provider}`,
     type: 'task.blocked',
     severity: severityForEventType('task.blocked'),
-    message,
+    message: missingCliText(provider),
     params: {
       title: tPortal('workflow.waiting.cause.cli_missing'),
     },

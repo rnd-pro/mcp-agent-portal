@@ -7,6 +7,8 @@ import path from 'node:path';
 import { StateGraph } from '../../src/node/state-graph.js';
 import { createWorkflowBoardService } from '../../src/node/workflow-board-service.js';
 import { humanPrincipal } from '../../src/node/server/principal.js';
+import { classifyAdmissionRefusal } from '../../src/node/admission-refusal.js';
+import { cardPauses, OWNER_PAUSE_REASON } from '../../src/node/orchestration/card-pause.js';
 import { cardReport } from '../../src/node/tracker-queue/board-progress.js';
 import { createBoardNotificationTracker } from '../../web/common/board-notifier.js';
 
@@ -26,6 +28,12 @@ function refusal(text, admission) {
     ...(admission ? { structuredContent: { admission } } : {}),
   };
 }
+
+const HOST_FULL = refusal('Host is constrained (cpu: load 1.6 per CPU). Task not started.', {
+  notStarted: true,
+  reason: 'host_cpu',
+  message: 'Host is constrained (cpu: load 1.6 per CPU). Task not started.',
+});
 
 const MISSING_CLI = refusal(MISSING, {
   notStarted: true,
@@ -173,7 +181,7 @@ describe('a missing agent CLI', () => {
       assert.equal(waiting.waitClass, 'owner');
       assert.equal(waiting.message, NOTICE);
       assert.deepEqual(missingClis(), [
-        NOTICE,
+        'claude',
       ]);
 
       answer = () => null;
@@ -183,12 +191,20 @@ describe('a missing agent CLI', () => {
     });
   }
 
-  it('tells one outage once, whatever the number of cards, and again only after starts worked', async () => {
+  function watchOutages() {
     let tracker = createBoardNotificationTracker();
     let told = [];
     let observe = () => told.push(...tracker.observe(service.getBoardProjection({}))
       .filter(event => event.id.startsWith('missing-cli:')));
     observe();
+    return {
+      told,
+      observe,
+    };
+  }
+
+  it('tells one outage once, whatever the number of cards, and again only after starts worked', async () => {
+    let { told, observe } = watchOutages();
     for (let id of ['one', 'two', 'three']) addCard(id, 'in-progress');
     for (let index = 0; index < 30; index++) {
       await pass(1);
@@ -212,6 +228,109 @@ describe('a missing agent CLI', () => {
     await pass(1);
     observe();
     assert.equal(told.length, 2);
+  });
+
+  it('keeps one outage and its delay while the host is full now and then', async () => {
+    let { told, observe } = watchOutages();
+    let refused = [];
+    let hostAsked = 0;
+    answer = () => {
+      hostAsked += 1;
+      if (hostAsked % 2 === 0) return HOST_FULL;
+      refused.push(minute);
+      return MISSING_CLI;
+    };
+    addCard('one', 'in-progress');
+    addCard('two', 'in-progress');
+    for (let index = 0; index < 120; index++) {
+      await pass(1);
+      observe();
+      assert.equal(stageOf('one'), `Waiting: ${NOTICE}`, `minute ${minute}`);
+    }
+    assert.equal(told.length, 1);
+    assert.ok(hostAsked > refused.length, 'the host was full in between');
+    assert.ok(refused.length <= 40, `${refused.length} tries in two hours`);
+    assert.ok(refused.filter(at => at > 60).length <= 14, 'the delay kept growing');
+
+    answer = () => null;
+    await pass(12);
+    observe();
+    assert.deepEqual(missingClis(), []);
+    assert.equal(service.getCard('one').lifecycle, 'running');
+  });
+
+  it('holds back only the cards of the missing CLI in one pass', async () => {
+    addCard('claude', 'in-progress');
+    addCard('codex', 'in-progress', {
+      provider: 'codex',
+    });
+    answer = args => (args.provider === 'claude' ? MISSING_CLI : null);
+    await pass(1);
+    assert.equal(service.cardWaiting('claude').cause, 'cli_missing');
+    assert.equal(service.getCard('codex').lifecycle, 'running');
+  });
+
+  it('ends the outage of a paused card with the first start, keeps its pause and tells the next outage', async () => {
+    let { told, observe } = watchOutages();
+    addCard('paused', 'in-progress');
+    await pass(3);
+    observe();
+    await service.controlWorkItem({
+      cardId: 'paused',
+      action: 'pause',
+      reason: OWNER_PAUSE_REASON,
+    });
+    assert.deepEqual(missingClis(), [], 'a card the owner paused waits for the owner');
+
+    answer = () => null;
+    addCard('other', 'in-progress');
+    await pass(2);
+    observe();
+    assert.equal(service.getCard('other').lifecycle, 'running');
+    assert.notEqual(service.cardWaiting('paused')?.cause, 'cli_missing');
+    assert.doesNotMatch(stageOf('paused'), /not found/);
+    assert.deepEqual(cardPauses(service.getCard('paused')), [
+      OWNER_PAUSE_REASON,
+    ]);
+
+    answer = () => MISSING_CLI;
+    addCard('later', 'in-progress');
+    await pass(1);
+    observe();
+    assert.equal(told.length, 2);
+  });
+
+  it('shows no outage on a paused board', async () => {
+    addCard('card', 'in-progress');
+    await pass(1);
+    let setMode = mode => service.updateWorkflowBoard({
+      patch: {
+        mode,
+      },
+      actor: 'test',
+      reason: 'test',
+    });
+    setMode('paused');
+    assert.deepEqual(missingClis(), []);
+    setMode('autonomous');
+    assert.deepEqual(missingClis(), [
+      'claude',
+    ]);
+  });
+
+  it('fails a terminal refusal at once', async () => {
+    let cause = 'Provider "claude" is disabled on this installation.';
+    answer = () => refusal(cause, {
+      notStarted: true,
+      terminal: true,
+      reason: 'provider_disabled',
+      message: cause,
+    });
+    addCard('card', 'in-progress');
+    await pass(3);
+    assert.equal(starts.length, 1);
+    assert.equal(service.getRunsForCard('card')[0].status, 'failed');
+    assert.notEqual(service.cardWaiting('card')?.reason, 'capacity');
   });
 
   it('frees the cards of a provider as soon as one of its runs starts, and no other card', async () => {
@@ -267,6 +386,10 @@ describe('a missing agent CLI', () => {
     await pass(1);
     assert.equal(service.cardWaiting('card').cause, 'cli_missing');
     assert.equal(service.cardWaiting('card').message, NOTICE);
+  });
+
+  it('does not read a quoted message as a missing CLI', () => {
+    assert.equal(classifyAdmissionRefusal(`The worker reported: ${MISSING}`), null);
   });
 
   it('leaves any other refusal a failure and names its cause after the audit retries', async () => {
