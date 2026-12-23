@@ -6,7 +6,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import { DEFAULT_WORKFLOW_BOARD_ID, deriveWorkflowWaiting } from '../../src/iso/workflow-board.js';
+import {
+  coalesceReturnEvents, DEFAULT_WORKFLOW_BOARD_ID, deriveWorkflowWaiting, normalizeWorkflowReturnEvent,
+} from '../../src/iso/workflow-board.js';
 import { auditRefusal, commitAuditOf, reviewedCommitMessage } from '../../src/node/workflow-commit-gate.js';
 import { StateGraph } from '../../src/node/state-graph.js';
 import { createWorkflowBoardService } from '../../src/node/workflow-board-service.js';
@@ -76,7 +78,7 @@ describe('audit PASS hands a code card to the orchestrator commit decision', () 
     sg.commit([{ op: 'set', path: 'workflowCards/' + id, value: { ...card, metadata } }], 'test:approved');
   }
 
-  function createService({ ahead = 1 } = {}) {
+  function createService({ ahead = 1, reuseWorktree = false } = {}) {
     reviewCalls = [];
     prompts = [];
     wakes = null;
@@ -101,7 +103,13 @@ describe('audit PASS hands a code card to the orchestrator commit decision', () 
       defaultPrincipal: humanPrincipal({ transport: { channel: 'loopback' }, label: 'local-human' }),
       worktreeOps: {
         isGitRepo: async () => true,
-        provisionWorktree: async () => ({ ok: false }),
+        provisionWorktree: async ({ cardId, heldBaseSha }) => (reuseWorktree ? {
+          ok: true,
+          path: path.join(tmpDir, 'worktrees', cardId),
+          branch: `agent-portal/${cardId}`,
+          baseRef: 'main',
+          baseSha: heldBaseSha,
+        } : { ok: false }),
         runCommitReviewChecks: async () => ({
           artifacts: { ok: true, detail: 'stub' },
         }),
@@ -1070,8 +1078,8 @@ describe('audit PASS hands a code card to the orchestrator commit decision', () 
   });
 
   // Every turn gets a task that runs until the test ends it.
-  function createWorkingService() {
-    createService();
+  function createWorkingService(options) {
+    createService(options);
     delegate = () => `task-turn-${++idSeq}`;
   }
 
@@ -1376,6 +1384,112 @@ describe('audit PASS hands a code card to the orchestrator commit decision', () 
     }
   });
 
+  // A card in the orchestrate or the audit column whose decision is open or recorded, with no return left to read.
+  async function plantForReply(id, column, decided) {
+    if (column === 'ready' && decided) {
+      await decideInOrchestrateColumn(id);
+      return;
+    }
+    await plantAuditedCard(id);
+    await drive();
+    let card = service.getCard(id);
+    sg.commit([{
+      op: 'set',
+      path: `workflowCards/${id}`,
+      value: {
+        ...card,
+        columnId: column,
+        metadata: {
+          ...card.metadata,
+          returns: [],
+        },
+      },
+    }], 'test:read');
+    if (decided) assert.equal((await service.commitCardForCard({ cardId: id, decision: 'no_commit', reason: 'docs only' }, {})).ok, true);
+  }
+
+  const REPLY_CASES = ['ready', 'quality-audit'].flatMap(column => [true, false].map(decided => ({
+    column,
+    decided,
+    id: `${column}-${decided ? 'decided' : 'open'}`,
+  })));
+
+  it('gives a reply again after the turn that read it was stopped or handed off', async () => {
+    let ends = {
+      stop: async id => {
+        await service.controlWorkItem({ cardId: id, action: 'stop' });
+        endTurns(id, 'cancelled');
+      },
+      handoff: async id => {
+        let taskIds = runsOf(id).filter(run => run.status === 'running').flatMap(run => run.taskIds);
+        let board = service.ensureBoard();
+        sg.merge(`workflowBoards/${board.id}`, {
+          columns: board.columns.map(item => item.id === service.getCard(id).columnId ? {
+            ...item,
+            automation: {
+              ...item.automation,
+              agents: ['orchestrator', 'main-orchestrator'],
+            },
+          } : item),
+        }, 'test:workers');
+        let { choices } = service.ownerControls.list({ cardId: id }, {}).actions.find(item => item.action === 'handoff');
+        let result = await service.ownerControls.apply({
+          cardId: id,
+          action: 'handoff',
+          commandId: `handoff-${id}`,
+          expectedVersion: service.getCard(id).version,
+          params: { agent: choices[0] },
+          reason: 'Another worker.',
+        }, {});
+        assert.equal(result.status, 'handoff_pending', JSON.stringify(result));
+        for (let taskId of taskIds) sg.merge(`tasks/${taskId}`, { id: taskId, status: 'cancelled' }, 'test:ended');
+      },
+    };
+    for (let [action, end] of Object.entries(ends)) {
+      for (let { column, decided, id: name } of REPLY_CASES) {
+        let id = `${action}-${name}`;
+        createWorkingService({ reuseWorktree: true });
+        await plantForReply(id, column, decided);
+        reply(id, 'REPLY-ONE');
+        await ticks(2);
+        assert.equal(prompts.length, 1, id);
+        await end(id);
+        for (let pass = 0; prompts.length < 2 && pass < 6; pass++) {
+          now += 3_600_000;
+          await ticks(1);
+          assert.notEqual(service.getCard(id).columnId, 'done', id);
+        }
+        assert.match(prompts[1] ?? '', /that no turn has read[^]*REPLY-ONE/, id);
+        await workOff(id);
+        if (decided) assert.equal(service.getCard(id).columnId, 'done', id);
+      }
+    }
+  });
+
+  it('keeps a reply in a full inbox until the turn that read it has ended', async () => {
+    createWorkingService();
+    await decideInOrchestrateColumn('full');
+    reply('full', 'REPLY-ONE');
+    await ticks(2);
+    let { metadata } = service.getCard('full');
+    let returns = metadata.returns;
+    for (let index = 0; index < 14; index++) {
+      returns = coalesceReturnEvents(returns, normalizeWorkflowReturnEvent({
+        kind: 'discovered',
+        correlationId: `child-${index}`,
+        eventId: `child-${index}`,
+      }));
+    }
+    sg.merge('workflowCards/full', { metadata: { ...metadata, returns } }, 'test:children');
+    endTurns('full', 'error');
+    for (let pass = 0; prompts.length < 2 && pass < 6; pass++) {
+      now += 3_600_000;
+      await ticks(1);
+      assert.notEqual(service.getCard('full').columnId, 'done');
+    }
+    assert.equal(count(prompts[1] ?? '', 'REPLY-ONE'), 1);
+  });
+
   it('gives a reply again after a dead turn in the audit column, decided or not', async () => {
     for (let decided of [true, false]) {
       let id = decided ? 'decided-audit' : 'open-audit';
@@ -1400,13 +1514,15 @@ describe('audit PASS hands a code card to the orchestrator commit decision', () 
   });
 
   it('stops visibly when every turn for a reply dies or none starts', async () => {
-    for (let ends of ['dies', 'never starts']) {
-      let id = ends.replace(' ', '-');
+    for (let ends of ['dies', 'never starts', 'does either in turn']) {
+      let id = ends.replaceAll(' ', '-');
       createWorkingService();
       await decideInOrchestrateColumn(id);
       let start = delegate;
-      if (ends === 'never starts') {
+      let attempts = 0;
+      if (ends !== 'dies') {
         delegate = () => {
+          if (++attempts % 2 && ends !== 'never starts') return start();
           throw new Error('Unknown resource group.');
         };
       }
@@ -1418,6 +1534,10 @@ describe('audit PASS hands a code card to the orchestrator commit decision', () 
       }
       assert.ok(prompts.length <= 7, `${ends}: ${prompts.length} turns`);
       assert.equal(service.getCard(id).metadata.orchestratorBlock?.cause, 'reengagement_cap', ends);
+      if (ends === 'never starts') {
+        assert.equal(attempts, 6);
+        assert.match(service.getCard(id).metadata.orchestratorBlock.detail, /Unknown resource group\./);
+      }
       assert.equal(service.getCard(id).columnId, 'ready');
 
       delegate = start;
@@ -1502,6 +1622,8 @@ describe('audit PASS hands a code card to the orchestrator commit decision', () 
     });
     assert.ok(board.content[0].text.includes('x'.repeat(9_000)), 'the named call shows the full text');
     assert.ok(prompts[0].length < 60_000, `${prompts[0].length} characters`);
+    reply('many', 'The next one.');
+    await workOff('many');
     reply('many', 'The last one.');
     assert.ok(service.getCard('many').metadata.returns.length <= 12, 'read replies leave the inbox');
   });

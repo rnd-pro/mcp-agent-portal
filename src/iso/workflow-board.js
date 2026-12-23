@@ -585,10 +585,10 @@ export function returnEventSupersedes(incoming, prior) {
 // (fan-in of up to 64 children), silently dropping a question that must be answered. Keep every unconsumed
 // two-way return, then fill the remaining budget with the most recent others, preserving order. If the
 // unanswered questions alone exceed the limit they are all kept — a question never auto-vanishes. Nor does a reply no
-// orchestrator turn has read.
+// orchestrator turn has read, or whose reading turn (`readBy`) may still die.
 function capReturnInbox(list, limit) {
   if (!Array.isArray(list) || list.length <= limit) return Array.isArray(list) ? list.slice(-limit) : [];
-  let isProtected = (r) => Boolean(r && (isCardReply(r) ? !r.readAt
+  let isProtected = (r) => Boolean(r && (isCardReply(r) ? !r.readAt || r.readBy
     : !r.consumedAt && (r.needsResponse || r.hardInterrupt)));
   let protectedCount = list.reduce((n, r) => (isProtected(r) ? n + 1 : n), 0);
   let budget = Math.max(0, limit - protectedCount);

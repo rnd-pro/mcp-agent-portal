@@ -9,8 +9,8 @@ const TOTAL_LIMIT = 24_000;
 // What a cut reply shows at least, also when newer ones used up the total.
 const EXCERPT_LIMIT = 200;
 const LIST_LIMIT = 30;
-// A turn that ended like this has worked on nothing for sure. A stopped one was ended in order.
-const DEAD_RUN_STATUSES = new Set(['error', 'failed', 'cancelled', 'lost', 'stale']);
+// A turn that ended like this has worked on nothing for sure. A stop kills its task as a cancel does.
+const DEAD_RUN_STATUSES = new Set(['error', 'failed', 'cancelled', 'stopped', 'lost', 'stale']);
 
 function repliesOf(card) {
   return (card?.metadata?.returns ?? []).filter(isCardReply);
@@ -18,7 +18,7 @@ function repliesOf(card) {
 
 /**
  * The unread replies of a card, oldest first. A reply is read by the run in `readBy` unless that run died; a run without
- * a record has read it. Replies consumed by an earlier version carry no `readAt`; a turn that started later has read them.
+ * a record has read it, and so has one without `readBy`, which ended before a later turn started. Replies consumed by an earlier version carry no `readAt`; a turn that started later has read them.
  * @param {object} card
  * @param {object[]} runs
  * @returns {object[]}
@@ -52,12 +52,21 @@ export function isPersonReply(reply) {
  */
 export function withRepliesRead(card, read, runId, at) {
   let ids = new Set(read.map(reply => reply.eventId));
-  return card.metadata?.returns?.map(item => (ids.has(item.eventId) || (isCardReply(item) && item.consumedAt && !item.readAt) ? {
-    ...item,
-    consumedAt: item.consumedAt ?? at,
-    readAt: at,
-    readBy: runId,
-  } : item));
+  return card.metadata?.returns?.map(item => {
+    if (ids.has(item.eventId) || (isCardReply(item) && item.consumedAt && !item.readAt)) {
+      return {
+        ...item,
+        consumedAt: item.consumedAt ?? at,
+        readAt: at,
+        readBy: runId,
+      };
+    }
+    // An earlier turn read it and did not die: the inbox may drop it now.
+    return item.readBy && item.readBy !== runId ? {
+      ...item,
+      readBy: null,
+    } : item;
+  });
 }
 
 /**
