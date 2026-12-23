@@ -5,6 +5,7 @@ import { html } from '@symbiotejs/symbiote';
 export default html`
 <div class="wb-shell">
   <sn-banner class="wb-status" ref="statusBanner" hidden></sn-banner>
+  <sn-banner class="wb-status" variant="warning" ref="lowDiskBanner" hidden></sn-banner>
 
   <section class="wb-controls">
     <div class="wb-control-meta">

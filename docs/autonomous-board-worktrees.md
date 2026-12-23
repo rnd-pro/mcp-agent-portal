@@ -400,3 +400,16 @@ run again right before the removal. A finished card's worktree that was kept is
 checked again after 10 minutes at the earliest; unfinished cards are not checked.
 
 A still-running terminal card is left alone until its run ends.
+
+## Low disk space
+
+The board shows a banner, and an open page one notification, when the volume of
+the home folder runs low. The measurement is Agent Pool's own, taken at most once a
+minute. `agentPortal.hostResources.lowDiskWarningMb` in `agent-portal.json` sets the
+threshold in MB; without it the threshold is one and a half times
+`reserve.diskMb`, 15 GB by default, and 0 turns the warning off. The warning ends by
+itself at 20 percent above the threshold, so space that moves around it is told once.
+
+The board projections that agents read carry the same warning as `lowDisk`. It
+deletes nothing, asks no model and holds no agent start; the disk reserve alone
+makes operations wait.

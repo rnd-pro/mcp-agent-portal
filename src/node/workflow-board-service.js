@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
+import { lowDiskWatch } from './low-disk.js';
 import { MAIN_SCOPE } from './orchestration/checkpoint-fold.js';
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -5805,6 +5806,7 @@ export function createWorkflowBoardService(opts = {}) {
       load: compactCardlessLoadSummary(board, cards, runs, runtime),
       systemLoad: compactSystemLoad(runtimeState.systemLoad, runtimeState.tasks, runtimeState.loadError, runs),
       quota: providerQuota(),
+      lowDisk: lowDiskWatch.current(),
       activity: {
         latestEventAt,
         latestWorkflowEventAt,
@@ -6178,6 +6180,7 @@ export function createWorkflowBoardService(opts = {}) {
       load: compactLoadSummary(projection, runtimeState),
       systemLoad: compactSystemLoad(runtimeState.systemLoad, runtimeState.tasks, runtimeState.loadError, projectionRuns(projection)),
       quota: providerQuota(),
+      lowDisk: lowDiskWatch.current(),
       activity: {
         latestEventAt,
         latestWorkflowEventAt: latestTimestamp(latestEvents.map(event => event.createdAt)),
@@ -6216,6 +6219,7 @@ export function createWorkflowBoardService(opts = {}) {
       version: board.version,
       systemLoad: compactSystemLoad(systemLoad, null, null, runs),
       quota: providerQuota(),
+      lowDisk: lowDiskWatch.current(),
     };
   }
 
@@ -6497,6 +6501,7 @@ export function createWorkflowBoardService(opts = {}) {
       ...projection,
       systemLoad: compactSystemLoad(runtimeState.systemLoad, runtimeState.tasks, runtimeState.loadError, projectionRuns(projection)),
       quota: providerQuota(),
+      lowDisk: lowDiskWatch.current(),
     };
   }
 

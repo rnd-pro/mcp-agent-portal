@@ -7,6 +7,7 @@ import { StateGraph } from '../../src/node/state-graph.js';
 import { createWorkflowBoardService } from '../../src/node/workflow-board-service.js';
 import { projectTabSummary } from '../../src/node/project-tab-summary.js';
 import { createProjectTabs } from '../../src/node/project-tabs.js';
+import { updateConfig } from '../../src/node/config-store.js';
 import { workspaceView } from '../../src/node/workspace-view.js';
 
 function openGraph(root = mkdtempSync(join(homedir(), 'workspace-view-'))) {
@@ -196,4 +197,35 @@ test('a lost seen acknowledgement never consumes a later completion, including a
   assert.equal(after.snapshots.length, 2);
   after.stop();
   restored.flush();
+});
+
+test('an open board shows and ends the low disk warning without a commit', (t) => {
+  let warnBelow = lowDiskWarningMb => updateConfig((config) => {
+    config.agentPortal = {
+      ...config.agentPortal,
+      hostResources: {
+        lowDiskWarningMb,
+      },
+    };
+  });
+  warnBelow(0);
+  t.mock.timers.enable({
+    apis: [
+      'setInterval',
+      'Date',
+    ],
+    now: Date.now() + 120_000,
+  });
+  let graph = openGraph();
+  fixture(graph);
+  let { snapshots, stop } = observe(graph, { board: true });
+  assert.equal(snapshots.at(-1).board.lowDisk, null);
+  warnBelow(Number.MAX_SAFE_INTEGER);
+  t.mock.timers.tick(60_000);
+  assert.ok(Number.isInteger(snapshots.at(-1).board.lowDisk.freeGb));
+  warnBelow(0);
+  t.mock.timers.tick(60_000);
+  assert.equal(snapshots.at(-1).board.lowDisk, null);
+  assert.equal(snapshots.length, 3);
+  stop();
 });
