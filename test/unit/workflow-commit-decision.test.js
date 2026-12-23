@@ -1466,6 +1466,81 @@ describe('audit PASS hands a code card to the orchestrator commit decision', () 
     }
   });
 
+  it('gives a reply again after the owner amended the scope of the running turn', async () => {
+    for (let { column, decided, id } of REPLY_CASES) {
+      createWorkingService({ reuseWorktree: true });
+      await plantForReply(id, column, decided);
+      reply(id, 'REPLY-ONE');
+      await ticks(2);
+      assert.equal(prompts.length, 1, id);
+      let result = await service.ownerControls.apply({
+        cardId: id,
+        action: 'amend_scope',
+        commandId: `amend-${id}`,
+        expectedVersion: service.getCard(id).version,
+        params: { acceptanceCriteria: ['Done', 'With a margin'] },
+        reason: 'More to do.',
+      }, {});
+      assert.equal(result.status, 'scope_amended', JSON.stringify(result));
+      endTurns(id, 'cancelled');
+      for (let pass = 0; prompts.length < 2 && pass < 6; pass++) {
+        now += 3_600_000;
+        await ticks(1);
+        assert.notEqual(service.getCard(id).columnId, 'done', id);
+      }
+      assert.match(prompts[1] ?? '', /that no turn has read[^]*REPLY-ONE/, id);
+      await workOff(id);
+    }
+  });
+
+  it('keeps every child result that arrives while a turn reads many replies', async () => {
+    for (let replies of [8, 9, 10, 11, 12, 13]) {
+      let id = `replies-${replies}`;
+      createWorkingService();
+      await plantForReply(id, 'ready', false);
+      let free = fillBoard();
+      for (let index = 1; index <= replies; index++) reply(id, `REPLY-${index}.`);
+      free();
+      await ticks(2);
+      assert.equal(prompts.length, 1, id);
+      let { metadata } = service.getCard(id);
+      let returns = metadata.returns;
+      for (let index = 1; index <= 4; index++) {
+        returns = coalesceReturnEvents(returns, normalizeWorkflowReturnEvent({
+          kind: 'completed',
+          detail: `CHILD-RESULT-${index}.`,
+          correlationId: `child-${index}`,
+          eventId: `child-${index}`,
+        }, { routed: true }));
+      }
+      sg.merge(`workflowCards/${id}`, { metadata: { ...metadata, returns } }, 'test:children');
+      endTurns(id);
+      await ticks(3);
+      for (let index = 1; index <= 4; index++) assert.equal(count(prompts[1] ?? '', `CHILD-RESULT-${index}.`) > 0, true, `${id}: ${index}`);
+      await workOff(id);
+    }
+  });
+
+  it('limits the inbox to twelve entries besides the replies that a turn has yet to read or may still lose', () => {
+    let event = (eventId, extra = {}) => ({
+      ...normalizeWorkflowReturnEvent({
+        kind: 'discovered',
+        correlationId: eventId,
+        eventId,
+      }),
+      ...extra,
+    });
+    for (let extra of [{}, { readAt: 1, readBy: 'run-1' }]) {
+      let returns = Array.from({ length: 12 }, (_, index) => event(`reply-${index}`, {
+        payload: { commentId: `comment-${index}` },
+        ...extra,
+      }));
+      for (let index = 0; index < 300; index++) returns = coalesceReturnEvents(returns, event(`child-${index}`));
+      assert.equal(returns.length, 24);
+      assert.equal(returns.at(-1).eventId, 'child-299');
+    }
+  });
+
   it('keeps a reply in a full inbox until the turn that read it has ended', async () => {
     createWorkingService();
     await decideInOrchestrateColumn('full');
@@ -1625,7 +1700,7 @@ describe('audit PASS hands a code card to the orchestrator commit decision', () 
     reply('many', 'The next one.');
     await workOff('many');
     reply('many', 'The last one.');
-    assert.ok(service.getCard('many').metadata.returns.length <= 12, 'read replies leave the inbox');
+    assert.ok(service.getCard('many').metadata.returns.length <= 14, 'beside the limit stay the new reply and the one of the last turn');
   });
 
   it('closes a decided card in the orchestrate column without another orchestrator turn', async () => {
