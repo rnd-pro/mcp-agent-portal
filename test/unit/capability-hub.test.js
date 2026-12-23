@@ -103,6 +103,7 @@ const CONFIG = {
 const MEMORY = {
   open: () => ({
     catalog: async () => new Map(),
+    paths: async () => [],
     metadataCatalog: async () => [],
     documentByPath: async () => null,
     resolveAgent: async () => ({

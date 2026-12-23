@@ -3104,7 +3104,7 @@ priority: high
     }
   });
 
-  it('tells a parent about a failed child, not about one that waits for a provider limit', () => {
+  it('tells a parent about a failed run of a child only when nothing restarts the child', () => {
     let returnsAfter = (id, providerLimit, automation = {}, column = {}) => {
       service.updateWorkflowBoard({ patch: { automation: { recovery: 'auto', pickup: 'auto', ...automation } }, actor: 'test', reason: 'test' });
       service.updateWorkflowColumn({ columnId: 'ready', patch: { automation: column }, actor: 'test', reason: 'test' });
@@ -3127,13 +3127,16 @@ priority: high
     };
     let limit = { until: now + 3_600_000 };
     assert.deepEqual(returnsAfter('limited', limit), []);
-    assert.deepEqual(returnsAfter('failed', null), ['failed']);
+    assert.deepEqual(returnsAfter('failed', null), [], 'its own orchestrator takes the failure');
     for (let [id, ...rules] of [
       ['recovery', { recovery: 'manual' }],
       ['pickup', { pickup: 'manual' }],
       ['advance', {}, { autoAdvance: false }],
       ['disabled', {}, { autoAdvance: true, enabled: false }],
-    ]) assert.deepEqual(returnsAfter(id, limit, ...rules), ['failed'], `nothing restarts the child: ${id}`);
+    ]) {
+      assert.deepEqual(returnsAfter(id, limit, ...rules), ['failed'], `nothing restarts the child: ${id}`);
+      assert.deepEqual(returnsAfter(`${id}-error`, null, ...rules), ['failed'], `nothing restarts the child: ${id}`);
+    }
   });
 
   it('stores a typed escalation from a terminal blocked run and emits an escalation event', () => {

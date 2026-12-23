@@ -2,7 +2,7 @@ import { RUNNING_RUN_STATUSES } from '../workflow-run-liveness.js';
 import {
   answerExcerpt, commitOutput, failureDetailOf, finishNotification, oneLine, ORCHESTRATOR_WAITS, singleCardProgress,
 } from './board-report.js';
-import { childRunState, waitingRollupReport } from './tracker-reports.js';
+import { childRunState, waitingRollupReport, withChildQuestions } from './tracker-reports.js';
 import { formatTrackerDate } from './tracker-rows.js';
 
 function columnTitle(column) {
@@ -41,19 +41,29 @@ function limitReason(waiting) {
 }
 
 function cardStatus(service, card, column) {
-  let active = service.getRunsForCard(card.id).some(run => RUNNING_RUN_STATUSES.has(run.status));
+  let runs = service.getRunsForCard(card.id);
+  let active = runs.some(run => RUNNING_RUN_STATUSES.has(run.status));
   /** @type {import('./tracker-reports.js').TrackerRunReport} */
   let report = { state: 'running' };
   if (active) return { active, report };
   let waiting = service.cardWaiting(card.id, { hasActiveRun: active });
+  // The person answered: nothing is asked until the board takes the reply.
+  if (waiting?.wake?.humanReply) return { active, report };
   let needsDecision = waiting?.reason === 'run_error' && waiting.owner !== 'daemon';
   if (column?.automation?.action === 'await_human' || waiting?.reason === 'human' || needsDecision) {
     let escalation = card.metadata?.escalation;
     let question = needsDecision ? waiting.detail ?? waiting.message : null;
+    let reason = question ?? escalation?.lastEscalation?.detail ?? escalation?.detail ?? columnTitle(column);
     report = {
       state: 'waiting',
       kind: 'decision',
-      reason: question ?? escalation?.lastEscalation?.detail ?? escalation?.detail ?? columnTitle(column),
+      reason,
+      questions: [
+        {
+          key: `${card.id}:${runs.at(-1)?.id ?? ''}:${reason}`,
+          text: reason,
+        },
+      ],
     };
   } else if (waiting) {
     let cause = limitReason(waiting) ?? (waiting.cause ? `${waiting.reason} (${waiting.cause})` : waiting.reason);
@@ -100,6 +110,7 @@ function childStatus(service, { card, column }, ancestors) {
     priority: stagePriority(active, queued, passive, state),
     column,
     question: report.reason,
+    questionKey: report.questions?.[0].key,
     guard: report.kind === 'guard' ? report : undefined,
     atLimit: report.kind === 'guard' && card.metadata?.orchestratorBlock?.cause === 'root_convergence',
     held: column?.automation?.action === 'await_human' && card.metadata?.rootConvergenceBreached,
@@ -117,6 +128,12 @@ function descendantStatus(service, card, board) {
   let boards = new Map([[board.id, board]]);
   let open = [];
   let rejectedChild;
+  /** @type {Record<string, string>} */
+  let replies = {};
+  for (let child of [card, ...descendants]) {
+    let reply = child.metadata?.humanAnswer?.commentId;
+    if (reply) replies[child.id] = reply;
+  }
   for (let child of descendants) {
     if (!boards.has(child.boardId)) boards.set(child.boardId, service.ensureBoard(child.boardId));
     let lane = boards.get(child.boardId).columns.find(item => item.id === child.columnId);
@@ -126,10 +143,11 @@ function descendantStatus(service, card, board) {
   let ancestors = openAncestors(descendants, open);
   let children = open.map(item => childStatus(service, item, ancestors))
     .sort((a, b) => a.priority - b.priority || a.id.localeCompare(b.id));
-  return { total: descendants.length, children, rejectedChild };
+  return { total: descendants.length, children, rejectedChild, replies };
 }
 
 function parentReport({ active, report }, children, closed) {
+  if (!active && report.kind === 'decision') return withChildQuestions(report, children);
   // A card that waits for its stopped part cannot go on without the answer the part asks for.
   let stopped = !active && report.kind === 'dependency' && !children.some(child => child.active || child.state === 'able')
     && children.find(child => child.atLimit);
@@ -152,15 +170,24 @@ function parentReport({ active, report }, children, closed) {
  * @returns {{report?: import('./tracker-reports.js').TrackerRunReport, rejectedChild?: object}}
  */
 export function boardProgress(service, card, board, column) {
-  let { total, children, rejectedChild } = descendantStatus(service, card, board);
+  let { total, children, rejectedChild, replies } = descendantStatus(service, card, board);
   let closed = column?.automation?.action === 'close';
   if (closed && !children.length) return { rejectedChild };
-  let report = parentReport(cardStatus(service, card, column), children, closed);
+  let own = cardStatus(service, card, column);
+  let report = parentReport(own, children, closed);
+  let askingChildren = children.filter(child => child.state === 'person').map(child => child.id).sort();
+  let asking = own.report.kind === 'decision' || askingChildren.length ? [card.id, ...askingChildren] : [];
   let progress = total
     ? Math.min(99, Math.floor((total - children.length) * 100 / total))
     : singleCardProgress(board, column);
   let stage = oneLine(stageOf(report, column, children[0]));
-  return { report: { ...report, progress, stage } };
+  return { report: { ...report, progress, stage, asking, replies } };
+}
+
+// The receipt for an input revision announces an answer; it is none itself, so a result does not repeat it.
+function resultAnswer(card) {
+  let answer = card.metadata?.ownerAnswer;
+  return answer && !answer.key.startsWith('receipt-') ? { answer: { key: answer.key, text: answer.text } } : {};
 }
 
 /**
@@ -178,6 +205,7 @@ export function cardReport(service, card) {
       state: 'done',
       revision: card.metadata?.tracker?.revision ?? null,
       output: `Board ${board.id}, card ${card.id} (${columnTitle(column)}), open until the owner accepts it\n\n${pending.summary}`,
+      ...resultAnswer(card),
     };
   }
   let { report, rejectedChild } = boardProgress(service, card, board, column);
@@ -202,5 +230,6 @@ export function cardReport(service, card) {
     output: excerpt ? `${header}\n\n${excerpt}` : header,
     ...(failureReason ? { reason: failureReason } : {}),
     ...finishNotification(card, failureNotice),
+    ...resultAnswer(card),
   };
 }

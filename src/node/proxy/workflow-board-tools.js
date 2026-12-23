@@ -575,7 +575,7 @@ export const WORKFLOW_BOARD_TOOLS = [
         },
         metadata: { type: 'object', description: 'Optional work-item metadata for create_item.' },
         subscription: { type: 'object', description: 'Optional orchestrator return subscription (e.g. a join over members) for create_item or orchestrate. Persisted on the card so the join materializes on first orchestration, including by auto-pickup. Pass subscription.wave (>=1) to tag the join for a specific re-decomposition wave: each re-decompose mints a FRESH join keyed on the parent\'s current wave, so a later wave\'s completion still wakes the owner exactly once; absent leaves the single-wave path unchanged.' },
-        patch: { type: 'object', description: 'Fields to patch for update_item. metadata.modelChoice.execute selects an allowed resource group route with {provider, model, reasoningEffort, reason}. metadata.roleChoice records the orchestrator role choice of the stages: {execute: {agent, reason}, audit: {agent, reason}}, each stage merged on its own; an agent outside the stage is refused. skillSelections sets the skills the runs of each stage receive: an object keyed by stage column id, each value a list of "name: reason" items from the run context catalog; an empty list clears that stage.' },
+        patch: { type: 'object', description: 'Fields to patch for update_item. metadata.modelChoice.execute selects an allowed resource group route with {provider, model, reasoningEffort, reason}. metadata.roleChoice records the orchestrator role choice of the stages: {execute: {agent, reason}, audit: {agent, reason}}, each stage merged on its own; execute takes any specialist role, audit only an agent connected to the audit stage. skillSelections sets the skills the runs of each stage receive: an object keyed by stage column id, each value a list of "name: reason" items from the run context catalog; an empty list clears that stage.' },
         commitReview: { type: 'object', description: 'Reviewed /commit record for commit_review: paths (manifest), message {subject, body}.' },
         decision: {
           type: 'string',
@@ -1342,6 +1342,7 @@ export async function handleWorkflowBoardTool(
   };
   let result;
   try {
+    if (action === 'update_item') await service.assertKnownExecuteRole?.(serviceArgs);
     result = await method(serviceArgs, context);
   } catch (error) {
     return errorResult(`Workflow board service failed for action=${action}: ${error.message}`, {

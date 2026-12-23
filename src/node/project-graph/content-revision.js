@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { plainGit } from '../git-command.js';
+import { baseDrift } from './base-drift.js';
 
 // The revisions of a checkout that findings, audits and commit approvals are bound to.
 
@@ -78,30 +79,38 @@ export async function changedFiles(checkout, baseRef) {
  * The content a branch carries since its fork point with the base: every file changed since `baseSha`, committed or not,
  * with a digest of its current bytes. Submodule content is measured from that fork point, so a moved base pin does not count.
  * Unlike workingRevision it does not move when that content is committed, so a review stays valid across several commits.
+ * It changes when the base changes one of those files after the fork point, because the reviewed change then lands on other
+ * content.
  *
  * @param {string} checkout
  * @param {string|null} baseSha
+ * @param {string|null} [baseHead] the current commit of the base
  * @returns {Promise<string|null>} null when the fork point cannot be resolved
  */
-export async function workingContentRevision(checkout, baseSha) {
+export async function workingContentRevision(checkout, baseSha, baseHead = null) {
+  if (!baseSha) return null;
   let base = await plainGit(['rev-parse', '--verify', '--quiet', `${baseSha}^{commit}`], checkout, { timeout: 5000 });
   if (!base.ok) return null;
   let baseRef = base.stdout.trim();
   let submodules = await changedSubmoduleDigests(checkout, baseRef);
   if (!submodules) return null;
-  return contentRevision(await changedFiles(checkout, baseRef), file => path.join(checkout, file), submodules);
+  let files = await changedFiles(checkout, baseRef);
+  let drift = await baseDrift(checkout, { baseSha, baseHead, files });
+  if (!drift) return null;
+  return contentRevision(files, file => path.join(checkout, file), [...submodules, ...drift]);
 }
 
 /**
  * @param {string[]} files
  * @param {(file: string) => string} locate where the bytes of a file are read
- * @param {string[]} [submodules] the digests of changedSubmoduleDigests; without any the revision covers the files alone
+ * @param {string[]} [others] the digests of changedSubmoduleDigests, then those of baseDrift; without any the revision
+ *   covers the files alone
  * @returns {Promise<string>}
  */
-export async function contentRevision(files, locate, submodules = []) {
+export async function contentRevision(files, locate, others = []) {
   let digests = await Promise.all([...files].sort().map(file => fs.readFile(locate(file))
     .then(body => `${file}:${sha256(body)}`, () => `${file}:deleted`)));
-  return sha256([...digests, ...submodules].join('\0')).slice(0, 12);
+  return sha256([...digests, ...others].join('\0')).slice(0, 12);
 }
 
 async function hasCheckout(dir) {

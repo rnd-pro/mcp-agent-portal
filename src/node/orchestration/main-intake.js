@@ -44,6 +44,8 @@ export function documentIdOf(value) {
  * @param {(task: object) => CardContent} options.cardContent
  * @param {(task: object) => string|null} [options.resultDocumentOf] the result document a row names: a Google
  *   Docs link or a document id
+ * @param {(card: object, task: object) => object|null} [options.openQuestionOf] the question of the intake that a
+ *   change of the row leaves open, so that no run starts for it
  */
 export function createMainIntake({
   service,
@@ -53,6 +55,7 @@ export function createMainIntake({
   cardContent,
   contextFields = [],
   resultDocumentOf = () => null,
+  openQuestionOf = () => null,
 }) {
   let orchestration = service.orchestration;
 
@@ -322,13 +325,18 @@ export function createMainIntake({
     return service.getRunsForCard(card.id).some(run => RUNNING_RUN_STATUSES.has(run.status));
   }
 
+  // The card or one below it asks its owner.
+  function asksOwner(card) {
+    let board = service.ensureBoard(card.boardId);
+    let column = board.columns?.find(item => item.id === card.columnId);
+    return boardProgress(service, card, board, column).report?.kind === 'decision';
+  }
+
   // The card waits for its owner's decision, no run is live, and no reply is already on its way to the orchestrator.
   function needsAnswer(card) {
     if (hasLiveRun(card)) return false;
     if (card.metadata?.returns?.some(item => item.payload?.commentId && !item.consumedAt)) return false;
-    let board = service.ensureBoard(card.boardId);
-    let column = board.columns?.find(item => item.id === card.columnId);
-    return boardProgress(service, card, board, column).report?.kind === 'decision';
+    return asksOwner(card);
   }
 
   function answerPrefix(task, revision) {
@@ -348,6 +356,27 @@ export function createMainIntake({
       replyId,
     }, context);
     if (reply.ok === false) throw new Error(reply.reason ?? reply.error ?? 'reply refused');
+  }
+
+  // The card takes the change of the row and keeps asking.
+  async function keepAsking(card, task, event, question) {
+    syncResultDocument(card, task);
+    if (event.fingerprint) {
+      let applied = await service.applyInputRevision({
+        cardId: card.id,
+        revision: event.revision,
+        fingerprint: event.fingerprint,
+        changed: event.changed,
+        ...cardContent(task),
+        question,
+        reason: `Task input revision ${event.revision}; the question of the intake stays open.`,
+      }, context);
+      if (applied.ok === false) throw new Error(applied.reason ?? applied.error ?? 'revision refused');
+    }
+    return {
+      note: `Update received by ${owner ?? 'MAIN'}. Still open: ${question.detail}`,
+      stillOpen: true,
+    };
   }
 
   // What MAIN does for each logical event; each returns the acknowledgement written to the row.
@@ -441,10 +470,12 @@ export function createMainIntake({
     },
     async resume(card, task, event) {
       let resumed = resumeTree(service, card.id, TRACKER_PAUSE_REASON, context);
-      let answered = Boolean(event.answersDecision) && needsAnswer(resumed);
+      let question = Boolean(openQuestionOf(resumed, task));
+      let answered = Boolean(event.answersDecision) && !question && needsAnswer(resumed);
       if (answered) relayAnswer(resumed, statusAnswer(task, event.revision, event.status), `tracker:${event.key}`);
       return {
         note: `Resumed by ${owner ?? 'MAIN'}${answered ? '; the new status answers the open question' : ''}.`,
+        stillOpen: question || (!answered && asksOwner(resumed)),
       };
     },
     async cancellation(card) {
@@ -476,15 +507,17 @@ export function createMainIntake({
    * @param {string} cardId
    * @param {object} task
    * @param {import('../tracker-queue/input-revision.js').TaskEvent} event
-   * @returns {Promise<{note?: string}>}
+   * @returns {Promise<{note?: string, stillOpen?: boolean}>} `stillOpen`: the event left the question of the row open
    */
   async function apply(cardId, task, event) {
     let card = cardOrNull(cardId);
     if (!card) return {};
     let id = journalEventId('intake', `${sourceId}:${event.key}`);
     let applied = orchestration.journalEvent(id);
-    if (applied) return { note: applied.reason };
-    let handled = await handlers[event.kind](card, task, event);
+    // A repeated delivery after a failed row write states an open question again, too.
+    if (applied) return { note: applied.reason, stillOpen: event.kind === 'resume' && asksOwner(card) };
+    let question = ['requirement_change', 'owner_response', 'priority'].includes(event.kind) ? openQuestionOf(card, task) : null;
+    let handled = question ? await keepAsking(card, task, event, question) : await handlers[event.kind](card, task, event);
     let records = [
       {
         type: 'intake',
@@ -507,6 +540,7 @@ export function createMainIntake({
     record(id, 'intake', cardOrNull(cardId) ?? card, handled.note, records);
     return {
       note: handled.note,
+      stillOpen: Boolean(handled.stillOpen),
     };
   }
 
@@ -547,6 +581,7 @@ export function createMainIntake({
     let reviewed = Boolean(service.pendingResult(card));
     let closed = isClosed(card);
     let held = null;
+    let question = closed ? null : openQuestionOf(card, task);
     if (task.revision > (tracker.revision ?? 0)) {
       let applied = await service.applyInputRevision({
         cardId: card.id,
@@ -554,6 +589,7 @@ export function createMainIntake({
         fingerprint: task.fingerprint,
         affectsWork: closed || reviewed || tracker.fingerprint !== task.fingerprint,
         ...cardContent(task),
+        question,
         reason: `The tracker task was claimed again with status "${task.claimedStatus ?? task.status}" (revision ${task.revision}).`,
       }, context);
       if (applied.ok === false) throw new Error(applied.reason ?? applied.error ?? 'revision refused');
@@ -561,6 +597,7 @@ export function createMainIntake({
       if (closed && isClosed(card)) throw new Error(`Card ${card.id} is closed and its board has no column to reopen it in.`);
       if (closed && applied.orchestration?.ok === false) held = applied.orchestration.reason ?? 'the board holds it';
     }
+    if (question) return { card, held };
     if ((held && !hasLiveRun(card)) || (task.asksToRun && (reviewed || needsAnswer(card)))) {
       relayAnswer(card, statusAnswer(task, task.revision, task.claimedStatus ?? task.status), replyId);
       card = cardOrNull(card.id) ?? card;
