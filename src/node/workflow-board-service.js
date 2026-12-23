@@ -873,11 +873,11 @@ export function createWorkflowBoardService(opts = {}) {
     runsOf: getRunsForCard,
     isMain: isMainCard,
     closedAs(card) {
-      let board = ensureBoard(card.boardId);
+      let board = storedBoard(card.boardId);
       if (!classifyWorkflowGraph(board).isTerminal(card.columnId)) return null;
       return isSuccessfulClose(board, card.columnId) ? 'done' : 'rejected';
     },
-    asksOwner: card => card.columnId === decisionColumnId(ensureBoard(card.boardId)),
+    asksOwner: card => card.columnId === decisionColumnId(storedBoard(card.boardId)),
     auditPassed: id => checkPassed(getChecks(id).audit),
     revisionOf: workRevisionOf,
   });
@@ -6154,15 +6154,18 @@ export function createWorkflowBoardService(opts = {}) {
     return projectBoard(board, filter, runtimeTasks);
   }
 
+  // The board as stored, or the unsaved default board. Unlike ensureBoard it never writes.
+  function storedBoard(boardId) {
+    let id = boardId || DEFAULT_WORKFLOW_BOARD_ID;
+    let board = stateGraph.get(`workflowBoards/${id}`);
+    if (board) return board;
+    if (id !== DEFAULT_WORKFLOW_BOARD_ID) throw new Error('Workflow board not found.');
+    return initialBoard ??= createDefaultWorkflowBoard({ id, now: now() });
+  }
+
   // A subscription must never trigger schema/policy migration, seeding, admission or runtime reconciliation.
   function getWorkspaceBoard(filter = {}, systemLoad = null) {
-    let id = filter.boardId || DEFAULT_WORKFLOW_BOARD_ID;
-    let board = stateGraph.get(`workflowBoards/${id}`);
-    if (!board) {
-      if (id !== DEFAULT_WORKFLOW_BOARD_ID) throw new Error('Workflow board not found.');
-      initialBoard ??= createDefaultWorkflowBoard({ id, now: now() });
-      board = initialBoard;
-    }
+    let board = storedBoard(filter.boardId);
     let projection = projectBoard(board, {
       ...projectionScope(filter), cardView: 'face', includeEvents: false,
     });

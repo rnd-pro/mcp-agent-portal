@@ -63,6 +63,48 @@ test('a cold workspace read does not seed, migrate or allow commands and graph p
   assert.equal(graph.listenerCount('commit'), 0);
 });
 
+test('a workspace read of a MAIN card with an unread completed return writes nothing', () => {
+  let graph = openGraph();
+  let { board, first } = fixture(graph);
+  let returned = (fromCardId) => ({
+    eventId: `return-${fromCardId}`,
+    kind: 'completed',
+    actionable: true,
+    raisedAt: 150,
+    payload: {
+      fromCardId,
+    },
+  });
+  let card = (id, extra) => ({
+    ...graph.get('workflowCards/one'),
+    id,
+    projectId: null,
+    ...extra,
+  });
+  graph.commit([
+    { op: 'set', path: 'workflowCards/main', value: card('main', {
+      metadata: {
+        mainRequest: true,
+        returns: [returned('child')],
+      },
+    }) },
+    { op: 'set', path: 'workflowCards/child', value: card('child', { parentCardId: 'main' }) },
+    // A stored board of an older policy and a missing schema marker would both be written by a migration.
+    { op: 'merge', path: `workflowBoards/${board.id}`, value: { metadata: { defaultPolicyVersion: 0 } } },
+    { op: 'delete', path: 'workflowSchema' },
+  ], 'fixture');
+  let before = graph.getSnapshot();
+  let { snapshots, stop } = observe(graph, { board: true });
+  let shown = () => snapshots.at(-1).board.columns.flatMap(column => column.cards).find(item => item.id === 'main');
+  assert.notEqual(shown().waiting?.reason, 'return', 'the child is still at work');
+  assert.deepEqual(graph.getSnapshot(), before);
+  let decision = board.columns.find(column => column.automation?.action === 'await_human').id;
+  assert.notEqual(decision, first);
+  graph.merge('workflowCards/child', { columnId: decision }, 'test');
+  assert.equal(shown().waiting?.reason, 'return', 'the child asks, so MAIN acts on the return');
+  stop();
+});
+
 test('a workspace transaction moves and removes cards without exposing the other project', () => {
   let graph = openGraph();
   let { service, board, first, closed } = fixture(graph);
