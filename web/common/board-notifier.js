@@ -12,7 +12,7 @@
  * symbiote-ui; only the board→event subscription + mapping lives here.
  */
 
-import { diffBoardTransitions } from '../services/board-notification-source.js';
+import { buildMissingCliEvent, diffBoardTransitions, missingClisOf } from '../services/board-notification-source.js';
 
 const NOTIFICATION_WIDGET_TAG = 'notification-widget';
 
@@ -27,7 +27,7 @@ export function createBoardNotificationTracker() {
   return {
     /**
      * Record a board projection and return the notification events for cards
-     * that entered a new column since the previous projection of the same board.
+     * that entered a new column since the previous projection of the same board, and for a newly missing agent CLI.
      * @param {object} board normalized workflow board projection
      * @returns {Array<object>} events for NotificationWidget.notify
      */
@@ -35,8 +35,14 @@ export function createBoardNotificationTracker() {
       if (!board) return [];
       let boardId = String(board.boardId || board.id || '').trim() || 'board';
       let previous = lastByBoard.get(boardId) || null;
+      // Every board shows the same outage of the host: it is told once, by the first board that shows it.
+      let known = new Set([...lastByBoard.values()].flatMap(missingClisOf));
       lastByBoard.set(boardId, board);
-      return diffBoardTransitions(previous, board);
+      let outages = previous ? missingClisOf(board).filter(provider => !known.has(provider)) : [];
+      return [
+        ...diffBoardTransitions(previous, board),
+        ...outages.map(buildMissingCliEvent),
+      ];
     },
 
     /** Forget the baseline for a board id (or all boards). */

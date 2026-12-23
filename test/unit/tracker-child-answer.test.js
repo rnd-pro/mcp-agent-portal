@@ -1227,4 +1227,71 @@ describe('an owner answer for a card below the card of the row', () => {
     await childrenAsk('kid');
     assert.doesNotMatch(harness.row('T-1').notification, /To answer one/);
   });
+
+  describe('beside a card that waits for a missing agent CLI', () => {
+    let notice = /Claude Code CLI was not found\. Install it/;
+
+    // The card's next start finds no CLI.
+    async function missCli(id) {
+      let { requestFromChild } = harness.pool.proxy;
+      harness.pool.proxy.requestFromChild = async (server, method, payload) => {
+        if (payload?.name !== 'delegate_task') return requestFromChild(server, method, payload);
+        let text = 'Claude Code CLI is not installed or not in PATH.';
+        return {
+          isError: true,
+          content: [
+            {
+              type: 'text',
+              text,
+            },
+          ],
+          structuredContent: {
+            admission: {
+              notStarted: true,
+              reason: 'cli_missing',
+              message: text,
+              provider: 'claude',
+            },
+          },
+        };
+      };
+      harness.service.replyToCard({
+        cardId: id,
+        body: 'Use A.',
+      }, HUMAN);
+      await tick();
+      assert.equal(harness.service.cardWaiting(id)?.cause, 'cli_missing');
+    }
+
+    it('shows the question of the other child with the notice, and gives it the text of the row', async () => {
+      await childrenAsk('kid', 'other');
+      await missCli('other');
+      await harness.poll();
+      let { notification, status } = harness.row('T-1');
+      assert.equal(status, 'Waiting for user');
+      assert.match(notification, /Child kid: Which template for kid\?/);
+      assert.match(notification, notice);
+      assert.doesNotMatch(notification, /To answer one/);
+      await answer({
+        notes: 'Use the 2026 template.',
+      });
+      assert.match(answerOf('kid'), /notes: Use the 2026 template\./);
+      assert.equal(answerOf('other'), 'Use A.');
+      assert.doesNotMatch(harness.row('T-1').notification, /Which template for kid/);
+    });
+
+    it('shows the question of a child when the card of the row itself cannot start', async () => {
+      await childrenAsk('kid', 'other');
+      await missCli('other');
+      harness.service.replyToCard({
+        cardId: ROOT,
+        body: 'Go on.',
+      }, HUMAN);
+      await tick();
+      assert.equal(harness.service.cardWaiting(ROOT)?.cause, 'cli_missing');
+      await harness.poll();
+      assertShowsQuestion();
+      assert.match(harness.row('T-1').notification, notice);
+    });
+  });
 });

@@ -146,6 +146,22 @@ export function waitingRollupReport(children) {
 }
 
 /**
+ * A notice the owner acts on, with the open questions of the children before it: a text on the row answers them.
+ * @param {TrackerRunReport} notice
+ * @param {Array<{id: string, title: string, state: string, question?: string, questionKey?: string}>} children
+ * @returns {TrackerRunReport}
+ */
+export function questionsWithNotice(notice, children) {
+  let { reason, questions } = childQuestions(children);
+  return questions.length ? {
+    state: 'waiting',
+    kind: 'decision',
+    reason: `${reason}; ${notice.reason}`,
+    questions,
+  } : notice;
+}
+
+/**
  * The question of a card with the open questions of its children, except one the card already repeats.
  * @param {TrackerRunReport} report
  * @param {Array<{id: string, title: string, state: string, question?: string, questionKey?: string}>} children
