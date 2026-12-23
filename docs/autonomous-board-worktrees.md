@@ -200,7 +200,8 @@ OUTPUT_FILE: tmp/report.md
 - A refused, changed or uncopied file keeps the worktree. The reason is under
   `metadata.worktree.retained` with the code `outputs`. The card still closes, and later runs of the task, also
   of the parent card, read the file and the reason in place of the file list. The copy is tried again every
-  10 minutes; once it succeeds, the worktree can be removed.
+  10 minutes. A failed try updates the reason; a successful one, also when the card closes again, clears it, and
+  the worktree can be removed.
 - Any other ignored file is not copied, also one the answer mentions. It keeps the worktree
   ([rules](#reaping-each-drive-pass)).
 - A new declaration replaces the earlier one. What the card delivered before stays on disk and is listed under

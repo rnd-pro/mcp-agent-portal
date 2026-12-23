@@ -256,6 +256,96 @@ describe('output files of a card', () => {
     });
   });
 
+  describe('after a copy that failed', () => {
+    let evidence;
+    let root;
+
+    // The evidence folder of the card is a file, so nothing can be copied to it.
+    beforeEach(async () => {
+      evidence = path.join(repo, '.agent-portal-worktrees/evidence');
+      write(evidence, 'a', 'a file where the folder belongs');
+      root = await execute('a', DECLARED, {
+        [REPORT]: 'findings\n',
+      });
+      await startAudit('a');
+      await passAndClose('a');
+      assertWorktreeKept('a', root, /output files were not copied/);
+    });
+
+    async function laterPass() {
+      harness.clock.value += 10 * 60_000;
+      await harness.service.reconcileWorkflowRuntimeTasks({
+        boardId: harness.board.id,
+      }, new Map(), {
+        drive: true,
+      });
+    }
+
+    function dependent(columnId) {
+      if (!harness.sg.get('workflowCards/next')) addCard('next');
+      harness.patchCard('next', {
+        columnId,
+        lifecycle: 'blocked',
+        dependsOn: [
+          {
+            cardId: 'a',
+          },
+        ],
+      });
+    }
+
+    it('ends the hold when the card closes again and its files are kept, also while an open card depends on it', async () => {
+      fs.rmSync(path.join(evidence, 'a'));
+      dependent('in-progress');
+      harness.patchCard('a', {
+        columnId: 'quality-audit',
+        lifecycle: 'idle',
+      });
+      await laterPass();
+      assert.equal(harness.card('a').columnId, 'done');
+
+      let { outputs, worktree } = harness.card('a').metadata;
+      assert.equal(fs.readFileSync(path.join(outputs.dir, REPORT), 'utf8'), 'findings\n');
+      assert.equal(worktree.path, root);
+      assert.equal(worktree.retained, undefined);
+
+      dependent('done');
+      await laterPass();
+      assert.equal(harness.card('a').metadata.worktree, undefined);
+      assert.equal(fs.existsSync(root), false);
+    });
+
+    it('ends an earlier hold that has no files left to copy', async () => {
+      let { paths, passed, ...delivered } = harness.card('a').metadata.outputs;
+      harness.patchCard('a', {}, {
+        outputs: {
+          ...delivered,
+          dir: path.join(evidence, 'a-2'),
+          files: passed.files,
+        },
+      });
+      write(path.join(evidence, 'a-2'), REPORT, 'findings\n');
+
+      await laterPass();
+      assert.equal(harness.card('a').metadata.worktree?.retained, undefined);
+      await laterPass();
+      assert.equal(harness.card('a').metadata.worktree, undefined);
+      assert.equal(fs.existsSync(root), false);
+    });
+
+    it('shows the reason of the last try', async () => {
+      fs.rmSync(path.join(evidence, 'a'));
+      write(root, REPORT, 'changed later\n');
+
+      await laterPass();
+
+      let { retained } = harness.card('a').metadata.worktree;
+      assert.equal(retained.code, 'outputs');
+      assert.match(retained.detail, /is not the version that passed the audit/);
+      assert.ok(fs.existsSync(path.join(root, REPORT)));
+    });
+  });
+
   it('lets the cards split from the same task read the kept files, and no card that only claims the parent', async () => {
     harness.readyCard('top', {
       projectId: 'shop',

@@ -1209,20 +1209,28 @@ export function createWorkflowBoardService(opts = {}) {
     });
   }
 
-  // Result files that could not be kept when the card closed are tried again: the folder may be readable now.
+  function withoutOutputsHold(worktree) {
+    if (worktree?.retained?.code !== 'outputs') return worktree;
+    let { retained, ...released } = worktree;
+    return released;
+  }
+
+  // Result files that could not be kept when the card closed are tried again: the folder may be readable now. A hold
+  // without files left to copy is over.
   async function keepOutputsLate(card, wt, isRunning) {
-    if (!card.metadata.outputs?.paths?.length) return;
-    let { outputs } = await keepCardOutputs(card, wt, now());
-    if (!outputs) {
-      keptWorktrees.set(wt.path, now());
-      return;
-    }
+    let { paths, runId } = card.metadata.outputs ?? {};
+    let { outputs, problem } = paths?.length ? await keepCardOutputs(card, wt, now()) : {};
+    if (problem) keptWorktrees.set(wt.path, now());
     let latest = stateGraph.get(`workflowCards/${card.id}`);
-    if (latest?.columnId !== card.columnId || isRunning(card.id) || latest.metadata?.outputs?.runId !== outputs.runId) return;
+    if (latest?.columnId !== card.columnId || isRunning(card.id) || latest.metadata?.outputs?.runId !== runId) return;
+    if (problem && problem === latest.metadata.worktree?.retained?.detail) return;
     persistCardMetadata(card, (m) => {
-      let { retained, ...worktree } = m.worktree;
-      m.worktree = worktree;
-      m.outputs = outputs;
+      if (problem) {
+        m.worktree = { ...m.worktree, retained: { ...m.worktree.retained, detail: problem } };
+        return;
+      }
+      m.worktree = withoutOutputsHold(m.worktree);
+      if (outputs) m.outputs = outputs;
     });
   }
 
@@ -8096,6 +8104,7 @@ export function createWorkflowBoardService(opts = {}) {
       }
       metadata.outputs = outputs;
     }
+    metadata.worktree = withoutOutputsHold(metadata.worktree);
     // The cleanup of a later pass removes the worktree of a held card, once nothing holds it.
     if (finishedCardIsHeld(card) || await cardNeedsPublish(card)) return { ...card, metadata };
     let result = await removeCardWorktree({ ...card, metadata }, wt, { mayRemove: () => !finishedCardIsHeld(card) });
