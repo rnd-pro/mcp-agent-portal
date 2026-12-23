@@ -510,6 +510,14 @@ describe('chat event storage', () => {
     for (let text of ['\u{1f468}\u200d\u{1f4bb} done', '\u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645', '/var/log/system.log', '/tmp/x']) assert.equal(redactText(text), text);
   });
 
+  it('redacts every address in linear time', () => {
+    assert.equal(redactText(`to ${'a'.repeat(80)}@company.io, b@company.io.`), 'to [email], [email].');
+    assert.equal(redactText('a@company.io%b@company.io').includes('@'), false);
+    let started = performance.now();
+    redactText('a'.repeat(1_000_000));
+    assert.ok(performance.now() - started < 5_000);
+  });
+
   it('keeps ordinary words that name credentials and hides the values fused to them', () => {
     let readable = [
       'Resuming the chat session',

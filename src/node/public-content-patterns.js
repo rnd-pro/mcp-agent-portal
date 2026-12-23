@@ -17,8 +17,9 @@ export const PUBLIC_CONTENT_PATTERNS = [
     pattern: /\b[a-z][a-z0-9+.-]{1,20}:\/\/[^/\s:@"'`<>]{1,100}:[^/\s@"'`<>]{1,200}@/i,
   },
   {
+    // Unbroken random text or a UUID; words joined by dots, dashes or underscores name design tokens.
     label: 'token assignment',
-    pattern: /\b(?:[a-z0-9]{1,30}[_-]){0,3}token["']?\s*[:=]\s*["']?(?=[\w.~+/=-]*\d)[\w.~+/=-]{20,}/i,
+    pattern: /\b(?:[a-z0-9]{1,30}[_-]){0,3}token["']?\s*[:=]\s*["']?(?=[\w+/=-]{20})[\w+/-]{0,60}?(?:(?=[a-z]{0,60}\d)[a-z0-9]{16}|[0-9a-f]{8}-[0-9a-f]{4}-)/i,
   },
   {
     label: 'secret assignment',
@@ -27,7 +28,7 @@ export const PUBLIC_CONTENT_PATTERNS = [
   {
     // Prefixed and JSON names too; the digit tells a value from an expression or a label in code.
     label: 'secret assignment',
-    pattern: /\b_?(?:[a-z0-9]{1,30}[_-]){0,3}(?:api[_-]?key|(?:access|auth|refresh)[_-]?token|password|private[_-]?key|secret[_-]?access[_-]?key|(?:client[_-]?)?secret)["']?\s*[:=]\s*(?:"(?=[^"\s]*\d)[^"\s]{8,}"|'(?=[^'\s]*\d)[^'\s]{8,}'|(?=[\w.~+/=-]*\d)[\w.~+/=-]{16,})/i,
+    pattern: /\b_?(?:[a-z0-9]{1,30}[_-]){0,3}(?:api[_-]?key|(?:access|auth|refresh)[_-]?token|password|private[_-]?key|secret[_-]?access[_-]?key|(?:client[_-]?)?secret)["']?\s*[:=]\s*(?:"(?=[^"\s]{0,200}\d)[^"\s]{8,}"|'(?=[^'\s]{0,200}\d)[^'\s]{8,}'|(?=[\w.~+/=-]{0,200}\d)[\w.~+/=-]{16,})/i,
   },
   {
     label: 'local home path',

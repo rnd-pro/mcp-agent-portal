@@ -14,7 +14,7 @@ import { cloudTeamMemory } from './team-memory-agents.js';
 const SECTION = /^#{1,2} Agent Permissions$/;
 const HEADING = /^(?:#{1,6}(?: |$)|(?:=+|-{2,})$)/;
 // What is commented out or shown as an example is no entry. A block that is not closed ends the document.
-const NOT_IN_FORCE = /<!--[\s\S]*?(?:-->|$(?![\s\S]))|^[ \t]*(`{3,}(?![^\n]*`)|~{3,})[\s\S]*?(?:^[ \t]*\1[`~]*[ \t\r]*$|$(?![\s\S]))/gm;
+const NOT_IN_FORCE = /<!--[\s\S]*?(?:-->|$(?![\s\S]))|^[ \t]*(?:(?:[-*+]|\d+[.)])[ \t]+)*(`{3,}(?![^\n]*`)|~{3,})[\s\S]*?(?:^[ \t]*\1[`~]*[ \t\r]*$|$(?![\s\S]))/gm;
 const ENTRY_START = /^(?:- )?Agent Permissions · /;
 const ENTRY_HEADER = /^(?:- )?Agent Permissions · [^·]* · /;
 const ALLOWED = /^Design previews\. Mode: allowed within stated scope\. (.+)$/;
