@@ -13,6 +13,7 @@
  */
 
 import { buildMissingCliEvent, diffBoardTransitions, missingClisOf } from '../services/board-notification-source.js';
+import { createLowDiskTracker } from '../services/low-disk-notice.js';
 
 const NOTIFICATION_WIDGET_TAG = 'notification-widget';
 
@@ -23,6 +24,7 @@ const NOTIFICATION_WIDGET_TAG = 'notification-widget';
  */
 export function createBoardNotificationTracker() {
   let lastByBoard = new Map();
+  let outageCount = 0;
 
   return {
     /**
@@ -41,7 +43,7 @@ export function createBoardNotificationTracker() {
       let outages = previous ? missingClisOf(board).filter(provider => !known.has(provider)) : [];
       return [
         ...diffBoardTransitions(previous, board),
-        ...outages.map(buildMissingCliEvent),
+        ...outages.map(provider => buildMissingCliEvent(provider, ++outageCount)),
       ];
     },
 
@@ -75,12 +77,16 @@ export function installBoardNotifier(options = {}) {
   if (!doc?.addEventListener) return () => {};
 
   let tracker = createBoardNotificationTracker();
+  let lowDisk = createLowDiskTracker();
   let getWidget = options.getWidget || (() => resolveWidget(doc));
 
   let onBoardLoaded = (event) => {
     let board = event?.detail?.board;
     if (!board) return;
-    let events = tracker.observe(board);
+    let events = [
+      ...tracker.observe(board),
+      ...lowDisk.observe(board),
+    ];
     if (events.length === 0) return;
     let widget = getWidget();
     if (!widget || typeof widget.notify !== 'function') return;

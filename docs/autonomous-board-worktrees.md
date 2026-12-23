@@ -164,9 +164,8 @@ that still holds work. The explicit `commit_card` decisions `finish` and
 
 ## Output files outside Git
 
-A worktree that holds only files Git ignores counts as empty and is removed when
-its card closes. An executor therefore names each result file of that kind in its
-final answer, one per line:
+Git carries no file it ignores, so the board copies a result file of that kind only
+when the executor names it in the final answer, one per line:
 
 ```text
 OUTPUT_FILE: tmp/report.md
@@ -190,7 +189,8 @@ OUTPUT_FILE: tmp/report.md
 - A refused, changed or uncopied file keeps the worktree. The reason is under
   `metadata.worktree.retained` with the code `outputs`. The card still closes, and later runs of the task, also
   of the parent card, read the file and the reason in place of the file list.
-- Any other ignored file is deleted with the worktree, also one the answer mentions.
+- Any other ignored file is not copied, also one the answer mentions. It keeps the worktree when the card closes;
+  the worktree of a rejected or deleted card can be removed with it ([when](#reaping-each-drive-pass)).
 - A new declaration replaces the earlier one. A rejected card delivers no files.
 
 ## Publishing a design preview
@@ -398,13 +398,14 @@ equal to the built-in default (6, 64, 128) is not a choice of the board.
 `reconcileWorktreeCleanup` runs every drive pass (best-effort, idempotent) and
 reclaims worktrees that should no longer exist, from two sources:
 
-- A **terminal** card (done or rejected) still holding a worktree pointer — the
+- A **rejected** or **done** card still holding a worktree pointer: the
   worktree is removed (the branch is kept) and the pointer cleared, but only when it
-  holds no work. A worktree with uncommitted or untracked changes, branch commits
-  not merged into its base, or a state that cannot be read is never force-removed:
+  holds no work. A worktree with uncommitted or untracked changes, a changed file that
+  an index flag (`assume-unchanged`, `skip-worktree`) hides from `git status`, branch
+  commits not merged into its base, a commit made in it that no branch or tag has, or a
+  state that cannot be read in full is never force-removed:
   it is kept and recorded once under `metadata.worktree.retained` with a
-  `discovered` return. This covers the reject path and backstops a done card whose
-  publish-time cleanup did not run.
+  `discovered` return (a done card gets the record only, so no agent wakes).
 - A worktree whose card was **deleted** outright, leaving no metadata to drive
   the case above — swept by the `agent-portal/` branch prefix against the cards of
   every board that may still legitimately own a worktree, and only within the managed
@@ -414,4 +415,52 @@ reclaims worktrees that should no longer exist, from two sources:
   and there only worktrees carrying this installation's owner marker are removed.
   A worktree marked by another installation is never removed.
 
-A still-running terminal card is left alone until its run ends.
+A **done** card keeps its worktree until all of this holds as well:
+
+- its root card is in a terminal column. The card of a tracker task stays open until
+  the owner accepts the result, so work under review keeps its copy;
+- neither the card nor its root has an active run;
+- the branch the base branch follows, as last fetched, has its commits. A merge that
+  only the local base has does not count, nor does a squash merge. In a repository
+  without a remote the local base counts;
+- its declared result files were copied to the evidence folder;
+- it has no ignored files of its own (see below), with or without submodules.
+
+A pass checks at most five done cards. The folder of kept result files,
+`.agent-portal-worktrees/evidence`, is never treated as a worktree, nor is anything in
+it, and a checkout that holds a `.agent-portal-worktrees` folder is kept.
+
+A worktree with initialised submodules is removed only with an owner marker and
+when the submodules, at any depth, hold nothing of their own:
+
+- no change or untracked file, no stash, no other worktree on the submodule's store;
+- `HEAD`, every commit it was on, and every branch and tag are in a branch fetched
+  from the `https` or `ssh` remote. The board clones card submodules from the base
+  checkout, so the base checkout's submodule can prove it too. Nothing is fetched
+  for this check: a pushed commit counts after the next fetch in the base checkout;
+- no ignored file besides `node_modules`, the Project Graph cache and `.DS_Store`;
+  empty folders do not count, nor does a result file whose copy in the evidence folder
+  has the same bytes. In a rejected or deleted card's worktree without submodules,
+  ignored files do not keep it.
+
+Anything else, or a check that fails, keeps the worktree with the reason. The checks
+run again right before the removal. A finished card's worktree that was kept is
+checked again after 10 minutes at the earliest; unfinished cards are not checked.
+
+A still-running terminal card is left alone until its run ends, and a finished card while
+a pause or a question to the owner holds it or its root. The card is read again right
+before every removal, also for a worktree that looked like one of a deleted card.
+
+## Low disk space
+
+The board shows a banner, and an open page one notification, when the volume of
+the home folder runs low. The measurement is Agent Pool's own, taken at most once a
+minute. `agentPortal.hostResources.lowDiskWarningMb` in `agent-portal.json` sets the
+threshold in MB; without it the threshold is one and a half times
+`reserve.diskMb`, 15 GB by default and without a reserve. Only 0 turns the warning off;
+the settings refuse any other value that is not a positive number. The warning ends by
+itself at 20 percent above the threshold, so space that moves around it is told once.
+
+The board projections that agents read carry the same warning as `lowDisk`. It
+deletes nothing, asks no model and holds no agent start; the disk reserve alone
+makes operations wait.

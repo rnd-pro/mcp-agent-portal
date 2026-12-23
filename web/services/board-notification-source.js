@@ -186,11 +186,12 @@ export function missingCliText(provider) {
 
 /**
  * @param {string} provider
+ * @param {number} outage the number of this outage on the open page: the widget shows an id only once
  * @returns {object} the notification that agent runs cannot start
  */
-export function buildMissingCliEvent(provider) {
+export function buildMissingCliEvent(provider, outage) {
   return {
-    id: `missing-cli:${provider}`,
+    id: `missing-cli:${provider}:${outage}`,
     type: 'task.blocked',
     severity: severityForEventType('task.blocked'),
     message: missingCliText(provider),

@@ -14,4 +14,4 @@ Managed, disposable workspaces under `<projectsRoot>/.agent-workspaces/` (`workt
 
 HTTP: `GET /api/workspaces`, `GET /api/workspaces/dry-run`, `GET|POST /api/workspaces/settings`, `POST /api/workspaces/{pin,quarantine,restore,reconcile}`. UI: Runtime Control, Workspaces.
 
-Git worktrees are inventoried and protected but never moved by this module; removing one stays with the existing worktree reaper. Branches are never deleted.
+Git worktrees are inventoried and protected but never moved by this module; removing one stays with the existing worktree reaper ([rules](../../../docs/autonomous-board-worktrees.md#reaping-each-drive-pass)). Branches are never deleted.

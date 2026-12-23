@@ -268,7 +268,7 @@ describe('output files of a card', () => {
     assert.equal(fs.existsSync(second), false);
   });
 
-  it('removes the worktree when the answer only mentions an ignored file', async () => {
+  it('keeps the worktree with the reason when the answer only mentions an ignored file', async () => {
     let root = await execute('a', `I read tmp/notes.md.\n${DECLARED}`, {
       [REPORT]: 'findings\n',
       'tmp/notes.md': 'notes\n',
@@ -276,7 +276,8 @@ describe('output files of a card', () => {
     await startAudit('a');
     await passAndClose('a');
     assert.equal(harness.card('a').columnId, 'done');
-    assert.equal(fs.existsSync(root), false);
+    assert.equal(fs.readFileSync(path.join(root, 'tmp/notes.md'), 'utf8'), 'notes\n');
+    assert.equal(harness.card('a').metadata.worktree.retained.code, 'ignored_files');
     assert.deepEqual(harness.card('a').metadata.outputs.files.map(file => file.path), [REPORT]);
   });
 

@@ -53,8 +53,8 @@ describe('delivered work under a named hold', () => {
           git.removed.push(worktreePath);
           return { ok: true };
         },
-        reapOrphanWorktrees: async ({ liveCardIds }) => {
-          git.reaped.push(new Set(liveCardIds));
+        reapOrphanWorktrees: async ({ isLive }) => {
+          git.reaped.push(isLive);
           return [];
         },
         branchAheadOfBase: async () => ({ ok: true, count: 1 }),
@@ -234,10 +234,10 @@ describe('delivered work under a named hold', () => {
     assert.equal(card.metadata.orchestratorBlock.cause, 'reengagement_cap');
   });
 
-  it('a delivered card keeps its worktree: the orphan reaper counts it live, and a rejected card is not', async () => {
+  it('a delivered card of an open task keeps its worktree: the orphan reaper counts it live, and a rejected card is not', async () => {
     createService({ publishMode: 'manual' });
     let rejectId = service.ensureBoard(DEFAULT_WORKFLOW_BOARD_ID).columns.find(column => column.automation?.closeKind === 'rejected').id;
-    let plantWorktreeCard = (id, column) => {
+    let plantWorktreeCard = (id, column, rootCardId = id) => {
       let card = service.createOrUpdateCard({
         id,
         title: `Card ${id}`,
@@ -256,18 +256,19 @@ describe('delivered work under a named hold', () => {
           ...card,
           columnId: column,
           lifecycle: 'idle',
-          metadata: { ...card.metadata, worktree: { path: `/wt/${id}`, branch: `agent-portal/${id}`, baseRef: 'main', repoRoot: tmpDir } },
+          metadata: { ...card.metadata, rootCardId, worktree: { path: `/wt/${id}`, branch: `agent-portal/${id}`, baseRef: 'main', repoRoot: tmpDir } },
         },
       }], 'test:worktree-card');
     };
-    plantWorktreeCard('kept-delivered', 'done');
+    plantWorktreeCard('open-task', 'in-progress');
+    plantWorktreeCard('kept-delivered', 'done', 'open-task');
     plantWorktreeCard('discarded', rejectId);
 
     await drive();
 
     let live = git.reaped.at(-1);
-    assert.ok(live.has('kept-delivered'), 'the delivered card is live for the reaper');
-    assert.equal(live.has('discarded'), false, 'a reject terminal is not live');
+    assert.ok(live('kept-delivered'), 'the delivered card is live for the reaper');
+    assert.equal(live('discarded'), false, 'a reject terminal is not live');
     assert.equal(git.removed.includes('/wt/kept-delivered'), false, 'the delivered worktree is never removed');
     assert.ok(service.getCard('kept-delivered').metadata.worktree, 'the delivered card keeps its worktree pointer');
     assert.ok(git.removed.includes('/wt/discarded'), 'the rejected card worktree is still reaped');

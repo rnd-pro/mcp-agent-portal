@@ -47,6 +47,7 @@ import { openChat } from '../../common/open-chat.js';
 import { tPortal } from '../../common/localization.js';
 import { projectName } from '../../common/project-name.js';
 import { openResourcePolicy } from '../../common/open-resource-policy.js';
+import { lowDiskText } from '../../services/low-disk-notice.js';
 import { latestRun, agentName, isCardActive } from './workflow-card-telemetry.js';
 import {
   cardFooterChips,
@@ -669,6 +670,7 @@ export class WorkflowBoard extends Symbiote {
       queue: load.queue ?? this.#board.queue,
       systemLoad: projection.systemLoad ?? this.#board.systemLoad,
       quota: Object.hasOwn(projection, 'quota') ? projection.quota : this.#board.quota,
+      lowDisk: Object.hasOwn(projection, 'lowDisk') ? projection.lowDisk : this.#board.lowDisk,
       raw: {
         ...(this.#board.raw || {}),
         statusProjection: projection,
@@ -1235,6 +1237,7 @@ export class WorkflowBoard extends Symbiote {
     this.$.modeLabel = formatMode('passive');
     this.$.scopeLabel = tPortal('workflow.scope.none');
     this.ref.boardView.setBoard({ columns: [] });
+    this.ref.lowDiskBanner.hidden = true;
     this.ref.boardReadout.textContent = '';
     this.$.loadChips = [];
     this.ref.missingCliBanner.hidden = true;
@@ -1396,6 +1399,9 @@ export class WorkflowBoard extends Symbiote {
       icon: chip.icon || '',
       title: chip.title || '',
     }));
+    let lowDisk = this.#board?.lowDisk;
+    this.ref.lowDiskBanner.hidden = !lowDisk;
+    this.ref.lowDiskBanner.textContent = lowDisk ? lowDiskText(lowDisk) : '';
   }
 
   #renderBoardHistory() {

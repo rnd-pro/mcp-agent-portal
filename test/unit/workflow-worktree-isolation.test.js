@@ -54,7 +54,7 @@ function makeWorktreeStub(overrides = {}) {
       calls.push({ op: 'remove', ...args });
       return { ok: true };
     },
-    reapOrphanWorktrees: async ({ liveCardIds }) => { calls.push({ op: 'reap', liveCardIds: [...liveCardIds] }); return []; },
+    reapOrphanWorktrees: async () => { calls.push({ op: 'reap' }); return []; },
   };
   return { stub: { ...base, ...overrides }, calls };
 }
@@ -589,7 +589,7 @@ describe('per-card worktree isolation (service wiring)', () => {
     assert.equal(projectRepoReap.reapUnmarked, false, 'outside the project root only marked worktrees are reaped');
     assert.equal(projectRepoReap.owner, projectRootReap.owner);
     assert.ok(projectRootReap.owner, 'the reaper knows this installation');
-    assert.ok(projectRootReap.liveCardIds.has('other-board-card'), 'a live card of another board keeps its worktree');
+    assert.ok(projectRootReap.isLive('other-board-card'), 'a live card of another board keeps its worktree');
   });
 
   it('lets two same-file cards run in parallel under isolation (no file-scope block)', async () => {

@@ -6,6 +6,7 @@ import {
   ensureNotificationWidget,
   installBoardNotifier,
 } from '../../web/common/board-notifier.js';
+import { createNotificationQueue } from '../../packages/symbiote-ui/notifications/notification-queue.js';
 
 function board(boardId, cards) {
   return {
@@ -206,4 +207,33 @@ describe('ensureNotificationWidget', () => {
     assert.equal(again, created);
     assert.equal(topbarRight.children.length, 2);
   });
+});
+
+it('tells every outage of a missing agent CLI on one open page', () => {
+  let doc = fakeDocument();
+  let queue = createNotificationQueue();
+  doc._widgets.push({
+    tag: 'notification-widget',
+    notify: event => queue.push(event),
+  });
+  let stop = installBoardNotifier({ documentRef: doc });
+  let load = (boardId, ...missingClis) => doc.dispatch('workflow-board-loaded', {
+    board: {
+      ...board(boardId, []),
+      queue: {
+        missingClis,
+      },
+    },
+  });
+  load('a');
+  load('b');
+  load('a', 'claude');
+  load('b', 'claude');
+  assert.equal(queue.size, 1, 'one outage on two boards is told once');
+  load('a');
+  load('b');
+  load('b', 'claude');
+  load('a', 'claude');
+  assert.equal(queue.size, 2, 'the second outage is told as well');
+  stop();
 });
