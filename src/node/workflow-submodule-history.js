@@ -14,7 +14,7 @@ const REMOTE_TIMEOUT = 30_000;
 const SCRATCH_PREFIX = 'card-history-';
 const LEFTOVER_AGE = 3600_000;
 // Any other form reaches a local path, a helper command or an unencrypted host.
-const REMOTE_URL = /^(?:https:\/\/|ssh:\/\/|[\w.-]+@[\w.-]+:(?!:))[^\s]+$/;
+export const REMOTE_URL = /^(?:https:\/\/|ssh:\/\/|[\w.-]+@[\w.-]+:(?!:))[^\s]+$/;
 
 function firstLine(result) {
   let line = (result.stderr || '').trim().split('\n')[0] || (result.killed ? 'timed out' : `exit code ${result.code}`);

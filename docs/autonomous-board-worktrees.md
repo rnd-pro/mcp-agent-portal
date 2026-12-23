@@ -383,4 +383,20 @@ reclaims worktrees that should no longer exist, from two sources:
   and there only worktrees carrying this installation's owner marker are removed.
   A worktree marked by another installation is never removed.
 
+A worktree with initialised submodules is removed only with an owner marker and
+when the submodules, at any depth, hold nothing of their own:
+
+- no change or untracked file, no stash, no other worktree on the submodule's store;
+- `HEAD`, every commit it was on, and every branch and tag are in a branch fetched
+  from the `https` or `ssh` remote. The board clones card submodules from the base
+  checkout, so the base checkout's submodule can prove it too. Nothing is fetched
+  for this check: a pushed commit counts after the next fetch in the base checkout;
+- no ignored file besides `node_modules`, the Project Graph cache and `.DS_Store`;
+  empty folders do not count.
+  In a worktree without submodules, ignored files do not keep it.
+
+Anything else, or a check that fails, keeps the worktree with the reason. The checks
+run again right before the removal. A finished card's worktree that was kept is
+checked again after 10 minutes at the earliest; unfinished cards are not checked.
+
 A still-running terminal card is left alone until its run ends.

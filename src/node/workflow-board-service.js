@@ -852,6 +852,8 @@ export function createWorkflowBoardService(opts = {}) {
     worktreeOwner = crypto.createHash('sha256').update(path.resolve(stateGraph?.snapshotPath ?? '')).digest('hex').slice(0, 16),
     // How often the reaper also sweeps the other repos cards use (registered projects, card base repos).
     otherRepoReapIntervalMs = 10 * 60_000,
+    // How long a finished worktree that holds work is left alone before it is examined again.
+    keptWorktreeRecheckMs = 10 * 60_000,
     // Worktree git ops seam — injectable so service-level tests stub the lifecycle instead of driving
     // real git. Production uses the real module against the project repo.
     worktreeOps = {
@@ -1172,8 +1174,10 @@ export function createWorkflowBoardService(opts = {}) {
       if (card.columnId === closeColumnId) continue;
       // AU14: only the worktree is removed. The card branch stays (a discarded card's branch holds
       // unmerged commits a human may want to inspect; a merged card's branch is the record of its work).
+      if (recentlyKept(wt.path)) continue;
       let result = await removeCardWorktree(card, wt);
       if (result?.kept) {
+        keptWorktrees.set(wt.path, now());
         retained.push({ cardId: card.id, ...result });
         if (!retentionRecorded(card, result)) {
           persistCardMetadata(card, (m) => Object.assign(m, retainedWorktreeMetadata(card.id, m, result, now())));
@@ -1192,7 +1196,8 @@ export function createWorkflowBoardService(opts = {}) {
         liveCardIds,
         owner: worktreeOwner,
         reapUnmarked: false,
-        onRetained: entry => reportRetainedOrphanWorktree(entry),
+        onRetained: reportRetainedOrphanWorktree,
+        skip: recentlyKept,
       });
     }
     if (now() - lastOtherRepoReapAt >= otherRepoReapIntervalMs) {
@@ -1206,7 +1211,8 @@ export function createWorkflowBoardService(opts = {}) {
           liveCardIds,
           owner: worktreeOwner,
           reapUnmarked: false,
-          onRetained: entry => reportRetainedOrphanWorktree(entry),
+          onRetained: reportRetainedOrphanWorktree,
+          skip: recentlyKept,
         }));
       }
     }
@@ -1236,11 +1242,22 @@ export function createWorkflowBoardService(opts = {}) {
     return retained?.code === result.code && retained?.path === result.path;
   }
 
+  // When a worktree was last found to hold work. The full check takes many Git calls, so it does not repeat every pass.
+  let keptWorktrees = new Map();
+
+  function recentlyKept(worktreePath) {
+    let at = keptWorktrees.get(worktreePath);
+    if (at !== undefined && now() - at < keptWorktreeRecheckMs) return true;
+    keptWorktrees.delete(worktreePath);
+    return false;
+  }
+
   let retainedOrphanPaths = new Set();
 
   // An orphan of a deleted card has no card to record on: report it once so the operator can find the work.
   function reportRetainedOrphanWorktree(entry) {
-    if (getCard(entry.cardId) || retainedOrphanPaths.has(entry.path)) return;
+    keptWorktrees.set(entry.path, now());
+    if (stateGraph.get(`workflowCards/${entry.cardId}`) || retainedOrphanPaths.has(entry.path)) return;
     retainedOrphanPaths.add(entry.path);
     console.warn(`[workflow-board] kept worktree ${entry.path} (branch ${entry.branch}): ${entry.detail}. Commit or merge its work before removing it.`);
   }

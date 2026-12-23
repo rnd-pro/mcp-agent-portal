@@ -5,6 +5,7 @@ import { git, plainGit } from './git-command.js';
 import { checkTargetBranch, commitCardManifest } from './workflow-commit-gate.js';
 import { gitlinksOf } from './workflow-commit-submodules.js';
 import { isAncestor } from './workflow-submodule-history.js';
+import { submoduleWork } from './worktree-submodules.js';
 import { excludeInWorktree, excludeLocalArtifacts } from './workflow-worktree-excludes.js';
 
 export { isGitRepo } from './git-command.js';
@@ -539,9 +540,8 @@ export async function mergeWorktree({ repoRoot, branch, baseRef, message, approv
   return { ok: false, conflict: conflictFiles.length > 0, detail, conflictFiles };
 }
 
-// The work a removal would lose (uncommitted changes, commits not on the base), or null when there is none.
-async function heldWorkOf({ repoRoot, worktreePath, branch, baseRef, owner }) {
-  let adminDir = await worktreeAdminDir(worktreePath);
+// The work of the checkout itself a removal would lose (uncommitted changes, commits not on the base), or null.
+async function heldWorkOf({ repoRoot, worktreePath, branch, baseRef, owner, adminDir }) {
   if (!adminDir || await readOwnerMarker(adminDir) !== owner) {
     return { code: 'ownership', detail: 'the worktree owner is missing or different' };
   }
@@ -561,15 +561,20 @@ async function heldWorkOf({ repoRoot, worktreePath, branch, baseRef, owner }) {
   let ahead = await branchAheadOfBase({ repoRoot, branch, baseRef: base });
   if (!ahead.ok) return { code: 'unreadable', detail: ahead.detail };
   if (ahead.count > 0) return { code: 'unmerged', detail: `its branch has commits not merged into ${base}` };
-  // Git refuses these checkouts. A clean superproject cannot prove nested refs and stashes
-  // are disposable. Detect the repository storage without parsing translated Git errors.
-  try {
-    await fs.access(path.join(adminDir, 'modules'));
-    return { code: 'submodules', detail: 'initialized submodule repositories require separate review' };
-  } catch (error) {
-    if (error.code !== 'ENOENT') return { code: 'unreadable', detail: 'cannot inspect submodules' };
-  }
   return null;
+}
+
+// Everything a removal would lose. Git removes a checkout with submodules only by force and then checks nothing, so that
+// needs the mark of the installation in every case.
+async function examineWorktree(worktree) {
+  let adminDir = await worktreeAdminDir(worktree.worktreePath);
+  let held = await heldWorkOf({ ...worktree, adminDir });
+  if (held) return { held, force: false };
+  let submodules = await submoduleWork({ ...worktree, adminDir });
+  if (submodules.initialized && !worktree.owner) {
+    return { held: { code: 'ownership', detail: 'a checkout with submodules needs a known owner' }, force: false };
+  }
+  return { held: submodules.held, force: submodules.initialized };
 }
 
 /**
@@ -595,9 +600,11 @@ export async function removeWorktree({
     if (error.code === 'ENOENT') return removed;
     return keep({ code: 'unreadable', detail: 'cannot access the checkout' });
   }
-  let held = await heldWorkOf({ repoRoot, worktreePath, branch, baseRef, owner });
+  let worktree = { repoRoot, worktreePath, branch, baseRef, owner };
+  let { held, force } = await examineWorktree(worktree);
+  if (force && !held) ({ held, force } = await examineWorktree(worktree));
   if (held) return keep(held);
-  let removal = await git(['worktree', 'remove', worktreePath], repoRoot, { timeout: 30_000 });
+  let removal = await git(['worktree', 'remove', ...(force ? ['--force'] : []), worktreePath], repoRoot, { timeout: 60_000 });
   if (removal.ok) return removed;
   let detail = (removal.stderr || removal.stdout).trim();
   return keep({ code: 'unreadable', detail: `git refused to remove it: ${detail}` });
@@ -613,11 +620,12 @@ export async function removeWorktree({
  * @param {string|null} [params.owner]
  * @param {boolean} [params.reapUnmarked]
  * @param {((entry: object) => void)|null} [params.onRetained]
+ * @param {((path: string) => boolean)|null} [params.skip] checkouts not to examine in this pass
  * @returns {Promise<Array<{cardId: string, path: string, branch: string}>>}
  */
 export async function reapOrphanWorktrees({
   repoRoot, worktreeRoot, liveCardIds, branchPrefix = DEFAULT_BRANCH_PREFIX, owner = null,
-  reapUnmarked = owner === null, onRetained = null,
+  reapUnmarked = owner === null, onRetained = null, skip = null,
 }) {
   let live = liveCardIds instanceof Set ? liveCardIds : new Set(liveCardIds || []);
   let prefix = `${branchPrefix}/`;
@@ -633,7 +641,7 @@ export async function reapOrphanWorktrees({
     let suffix = wt.branch.slice(prefix.length);
     let pathId = path.basename(wt.path);
     let cardId = branchFor(branchPrefix, pathId) === wt.branch ? pathId : suffix;
-    if (live.has(cardId)) continue;
+    if (live.has(cardId) || skip?.(wt.path)) continue;
     let marked = await readWorktreeOwner(wt.path);
     if (marked ? marked !== owner : !reapUnmarked) continue;
     let result = await removeWorktree({

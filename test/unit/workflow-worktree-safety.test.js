@@ -117,6 +117,8 @@ describe('the board keeps the worktree of a terminal card that holds work', () =
   let service;
   let repoRoot;
   let worktreeRoot;
+  let clock;
+  let examined;
 
   function git(cwd, args) {
     return execFileSync('git', [...GIT_IDENTITY, ...args], { cwd, encoding: 'utf8' }).trim();
@@ -125,9 +127,10 @@ describe('the board keeps the worktree of a terminal card that holds work', () =
   function createService() {
     service = createWorkflowBoardService({
       stateGraph: sg,
-      now: () => 1000,
+      now: () => clock,
       makeId: prefix => `${prefix}-test`,
       projectRoot: repoRoot,
+      worktreeRoot,
       worktreeOwner: 'board-test',
       proxyManager: {
         requestFromChild: async () => ({ content: [{ type: 'text', text: 'ok' }] }),
@@ -137,7 +140,10 @@ describe('the board keeps the worktree of a terminal card that holds work', () =
       worktreeOps: {
         isGitRepo: worktreeModule.isGitRepo,
         provisionWorktree: worktreeModule.provisionWorktree,
-        removeWorktree: worktreeModule.removeWorktree,
+        removeWorktree: (args) => {
+          examined.push(args.worktreePath);
+          return worktreeModule.removeWorktree(args);
+        },
         reapOrphanWorktrees: worktreeModule.reapOrphanWorktrees,
         branchAheadOfBase: worktreeModule.branchAheadOfBase,
       },
@@ -206,6 +212,8 @@ describe('the board keeps the worktree of a terminal card that holds work', () =
     fs.mkdirSync(repoRoot);
     git(repoRoot, ['init', '-q', '-b', 'main']);
     git(repoRoot, ['commit', '-q', '--allow-empty', '-m', 'init']);
+    clock = 1000;
+    examined = [];
     sg = new StateGraph({
       snapshotPath: path.join(tmpDir, 'state.json'),
       walPath: path.join(tmpDir, 'state.wal'),
@@ -247,6 +255,32 @@ describe('the board keeps the worktree of a terminal card that holds work', () =
 
     assert.equal(fs.existsSync(wt.path), false, 'the clean worktree is removed');
     assert.equal(service.getCard('rejected-clean').metadata.worktree, undefined, 'the pointer is cleared');
+  });
+
+  it('examines a kept worktree again only after a while, and an unfinished card never', async () => {
+    let kept = await plantRejectedCard('rejected-dirty', { dirty: true });
+    let open = await plantRejectedCard('open', { dirty: false });
+    sg.merge('workflowCards/open', { columnId: 'in-progress' }, 'test');
+    await drive();
+    await drive();
+    assert.deepEqual(examined, [kept.path]);
+    fs.rmSync(path.join(kept.path, 'unsaved.txt'));
+    clock += 10 * 60_000;
+    await drive();
+    assert.deepEqual(examined, [kept.path, kept.path]);
+    assert.equal(fs.existsSync(kept.path), false, 'it is removed once it holds nothing');
+    assert.ok(fs.existsSync(open.path));
+  });
+
+  it('goes on to the next worktree after one of a deleted card that holds work', async () => {
+    let paths = [];
+    for (let cardId of ['deleted-a', 'deleted-b']) {
+      let made = await worktreeModule.provisionWorktree({ repoRoot, worktreeRoot, cardId, owner: 'board-test' });
+      paths.push(made.path);
+    }
+    fs.writeFileSync(path.join(paths[0], 'unsaved.txt'), 'work of a deleted card');
+    await drive();
+    assert.deepEqual(paths.map(item => fs.existsSync(item)), [true, false]);
   });
 
   it('cannot adopt or remove another installation’s checkout via the card record', async () => {

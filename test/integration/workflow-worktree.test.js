@@ -444,7 +444,7 @@ describe('workflow worktree isolation (real git)', () => {
       assert.equal((await remove()).code, 'uncommitted', 'the checkout moved beyond the gitlink');
       git(['switch', '-qc', 'user-work'], dependency);
       git(['checkout', '-q', '--detach', 'HEAD~'], dependency);
-      assert.equal((await remove()).code, 'submodules', 'never force-delete nested repositories');
+      assert.equal((await remove()).code, 'submodule_unpublished', 'a commit only this submodule has is kept');
       assert.equal(git(['show', 'user-work:notes.txt'], dependency), 'user work');
     } finally {
       fs.rmSync(subRepo, { recursive: true, force: true });

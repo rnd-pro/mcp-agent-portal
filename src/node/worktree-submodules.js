@@ -1,0 +1,219 @@
+// Whether the submodule repositories of a worktree hold anything a removal would lose. Git deletes them together with the
+// worktree, so everything that is not proven to exist elsewhere keeps the worktree. Only local reads, no network.
+import fs from 'node:fs/promises';
+import path from 'node:path';
+
+import { plainGit } from './git-command.js';
+import { PROJECT_GRAPH_CACHE_FILE } from './project-graph/technical-context.js';
+import { REMOTE_URL } from './workflow-submodule-history.js';
+
+// Ignored content the board or its tools can create again. Any other ignored file may be the only copy.
+const DISPOSABLE = new Set([
+  'node_modules',
+  PROJECT_GRAPH_CACHE_FILE,
+  '.DS_Store',
+]);
+
+function parts(result, separator = '\0') {
+  return result.stdout.split(separator).filter(Boolean);
+}
+
+async function exists(file) {
+  return fs.access(file).then(() => true, () => false);
+}
+
+// The repositories below a `modules` folder: a submodule name may contain slashes, and each may have its own submodules.
+async function repositoriesIn(modulesDir) {
+  let found = [];
+  for (let entry of await fs.readdir(modulesDir, { withFileTypes: true })) {
+    let dir = path.join(modulesDir, entry.name);
+    if (!entry.isDirectory()) throw new Error(`unexpected entry ${dir}`);
+    if (!await exists(path.join(dir, 'HEAD'))) {
+      found.push(...await repositoriesIn(dir));
+      continue;
+    }
+    found.push(dir);
+    if (await exists(path.join(dir, 'modules'))) found.push(...await repositoriesIn(path.join(dir, 'modules')));
+  }
+  return found;
+}
+
+// The checkouts the index of a repository records as submodules and that hold a repository.
+async function submoduleCheckouts(checkout) {
+  let listed = await plainGit(['ls-files', '-s', '-z'], checkout);
+  if (!listed.ok) throw new Error(`cannot list the submodules of ${checkout}`);
+  let dirs = parts(listed).filter(line => line.startsWith('160000 '))
+    .map(line => path.join(checkout, line.slice(line.indexOf('\t') + 1)));
+  let present = await Promise.all(dirs.map(dir => exists(path.join(dir, '.git'))));
+  return dirs.filter((_, index) => present[index]);
+}
+
+async function gitDirOf(checkout) {
+  let found = await plainGit(['rev-parse', '--absolute-git-dir'], checkout);
+  if (!found.ok) throw new Error(`cannot read the repository of ${checkout}`);
+  return fs.realpath(found.stdout.trim());
+}
+
+// Pairs every submodule checkout with its repository, recursively. A repository without a checkout, or a checkout with its
+// repository elsewhere, is not the layout Git creates and is left to a person.
+async function submodulesOf(worktreePath, modulesDir) {
+  let stores = new Set(await Promise.all((await repositoriesIn(modulesDir)).map(dir => fs.realpath(dir))));
+  let found = [];
+  let queue = await submoduleCheckouts(worktreePath);
+  for (let checkout of queue) {
+    let store = await gitDirOf(checkout);
+    if (!stores.delete(store)) throw new Error(`the repository of submodule ${path.relative(worktreePath, checkout)} is not stored with the worktree`);
+    found.push({
+      checkout,
+      store,
+      name: path.relative(worktreePath, checkout),
+    });
+    queue.push(...await submoduleCheckouts(checkout));
+  }
+  if (stores.size) throw new Error(`a submodule repository has no checkout: ${[...stores].join(', ')}`);
+  return found;
+}
+
+// Whether an ignored path holds a file that cannot be made again. A tree of empty folders holds nothing.
+async function holdsFiles(file) {
+  if (DISPOSABLE.has(path.basename(file))) return false;
+  if (!(await fs.lstat(file)).isDirectory()) return true;
+  for (let name of await fs.readdir(file)) {
+    if (await holdsFiles(path.join(file, name))) return true;
+  }
+  return false;
+}
+
+async function changesIn(checkout) {
+  let status = await plainGit([
+    'status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignored=matching', '--ignore-submodules=none',
+  ], checkout, { timeout: 30_000 });
+  if (!status.ok) throw new Error(`git status failed in ${checkout}`);
+  let ignored = [];
+  for (let line of parts(status)) {
+    if (line.startsWith('!! ') && await holdsFiles(path.join(checkout, line.slice(3)))) ignored.push(line.slice(3));
+  }
+  return {
+    changed: parts(status).some(line => !line.startsWith('!! ')),
+    ignored,
+  };
+}
+
+// The remote-tracking refs that say what a real remote holds. The refs of a clone from another checkout do not, also when
+// its url was changed afterwards: they may still be the branches of that checkout.
+async function publishedRefs(dir) {
+  let config = await plainGit(['config', '-z', '--get-regexp', '^remote\\..*\\.(url|fetch)$'], dir);
+  let remotes = new Map();
+  for (let entry of parts(config)) {
+    let [key, value = ''] = entry.split('\n');
+    let [, name, field] = key.match(/^remote\.(.*)\.(url|fetch)$/) ?? [];
+    if (name && field === 'fetch') remotes.set(name, [...remotes.get(name) ?? [], value]);
+    else if (name && !remotes.has(name)) remotes.set(name, []);
+  }
+  let names = [...remotes.keys()];
+  let ownRefs = ([name, specs]) => specs.every(spec => spec.split(':')[1]?.startsWith(`refs/remotes/${name}/`));
+  if (![...remotes].every(ownRefs) || names.some(name => names.some(other => other.startsWith(`${name}/`)))) return [];
+  let published = [];
+  for (let name of names) {
+    let urls = await plainGit(['remote', 'get-url', '--all', name], dir);
+    let log = await plainGit(['reflog', 'show', '--format=%gs', `refs/remotes/${name}/HEAD`, '--'], dir);
+    let sources = [
+      ...parts(urls, '\n'),
+      ...parts(log, '\n').filter(line => line.startsWith('clone: from ')).map(line => line.slice('clone: from '.length)),
+    ];
+    if (urls.ok && sources.length && sources.every(url => REMOTE_URL.test(url))) published.push(`--glob=refs/remotes/${name}/*`);
+  }
+  return published;
+}
+
+// The first of the commits that no real remote is known to hold: null when there is none, undefined when Git cannot tell.
+async function unpublishedCommit(dir, commits) {
+  let published = await publishedRefs(dir);
+  if (!published.length) return undefined;
+  let left = await plainGit(['rev-list', '--max-count=1', ...commits, '--not', ...published], dir, {
+    timeout: 30_000, keepShallow: true,
+  });
+  return left.ok ? left.stdout.trim() || null : undefined;
+}
+
+async function refsOf(dir, ...patterns) {
+  let listed = await plainGit(['for-each-ref', '--format=%(refname) %(objectname)', ...patterns], dir);
+  if (!listed.ok) throw new Error(`cannot read the refs of ${dir}`);
+  return parts(listed, '\n');
+}
+
+/**
+ * The board clones a submodule from the one of the base checkout, so that one's real remote also proves what is published.
+ * The commits of the HEAD log count as well: a submodule starts detached, where a commit belongs to no branch.
+ */
+async function heldCommitsOf({ checkout, name }, repoRoot) {
+  let base = path.join(repoRoot, name);
+  let hasBase = await exists(path.join(base, '.git'));
+  let refs = (await refsOf(checkout)).filter(line => !line.startsWith('refs/remotes/'));
+  if (refs.some(line => line.startsWith('refs/stash '))) return { code: 'submodule_stash', detail: `submodule ${name} has a stash` };
+  let knownTags = new Set(hasBase ? await refsOf(base, 'refs/tags') : []);
+  let head = await plainGit(['rev-parse', '--verify', 'HEAD'], checkout);
+  let log = await plainGit(['reflog', 'show', '--format=%H', 'HEAD', '--'], checkout);
+  if (!head.ok || !log.ok) throw new Error(`cannot read the HEAD of submodule ${name}`);
+  let commits = [...new Set([
+    head.stdout.trim(),
+    ...parts(log, '\n'),
+    ...refs.filter(line => !knownTags.has(line)).map(line => line.split(' ')[1]),
+  ])];
+  let own = await unpublishedCommit(checkout, commits);
+  if (own === null) return null;
+  let inBase = hasBase ? await unpublishedCommit(base, commits) : undefined;
+  if (inBase === null) return null;
+  let commit = inBase ?? own;
+  return {
+    code: 'submodule_unpublished',
+    detail: commit
+      ? `submodule ${name} has commit ${commit.slice(0, 12)}, which no fetched branch of its remote contains`
+      : `submodule ${name} has commits that cannot be shown to be on its remote; a fetch in that submodule of ${repoRoot} may show it`,
+  };
+}
+
+async function heldBy({ worktreePath, modulesDir, repoRoot }) {
+  let submodules = await submodulesOf(worktreePath, modulesDir);
+  for (let { checkout, name } of [{ checkout: worktreePath, name: '' }, ...submodules]) {
+    let place = name ? `submodule ${name}` : 'the checkout';
+    let { changed, ignored } = await changesIn(checkout);
+    if (changed) return { code: 'uncommitted', detail: `${place} has changes or untracked files` };
+    if (ignored.length) {
+      return { code: 'ignored_files', detail: `${place} has ignored files that may exist only there: ${ignored.slice(0, 5).join(', ')}` };
+    }
+  }
+  for (let submodule of submodules) {
+    let users = await fs.readdir(path.join(submodule.store, 'worktrees')).catch((error) => {
+      if (error.code === 'ENOENT') return [];
+      throw error;
+    });
+    if (users.length) return { code: 'submodule_shared', detail: `submodule ${submodule.name} has other worktrees: ${users.join(', ')}` };
+    let held = await heldCommitsOf(submodule, repoRoot);
+    if (held) return held;
+  }
+  return null;
+}
+
+/**
+ * What the submodules of a worktree hold that a removal would lose.
+ * @param {object} worktree
+ * @param {string} worktree.worktreePath
+ * @param {string} worktree.adminDir Git's own folder of the worktree
+ * @param {string} worktree.repoRoot the base checkout
+ * @returns {Promise<{ initialized: boolean, held: { code: string, detail: string }|null }>}
+ */
+export async function submoduleWork({ worktreePath, adminDir, repoRoot }) {
+  let modulesDir = path.join(adminDir, 'modules');
+  try {
+    await fs.access(modulesDir);
+  } catch (error) {
+    if (error.code === 'ENOENT') return { initialized: false, held: null };
+    return { initialized: true, held: { code: 'unreadable', detail: 'cannot inspect submodules' } };
+  }
+  try {
+    return { initialized: true, held: await heldBy({ worktreePath, modulesDir, repoRoot }) };
+  } catch (error) {
+    return { initialized: true, held: { code: 'submodules', detail: `the submodules cannot be checked: ${error.message}` } };
+  }
+}
