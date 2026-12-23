@@ -1,3 +1,4 @@
+import { normalizeChecklistLoop } from '../../../src/iso/workflow-checklist.js';
 import { Symbiote } from '@symbiotejs/symbiote';
 import { WbColumnHeader } from './WorkflowBoardItems.js';
 import { getRoute, navigate, parseQuery } from 'symbiote-ui/layout';
@@ -34,6 +35,7 @@ import {
   buildWorkflowBoardGraphModel,
   summarizeWorkflowBoardGraphModel,
 } from '../../services/board-graph.js';
+import { isDiscussionCard } from '../../../src/iso/workflow-board.js';
 import { fetchAgentCatalog, agentCatalogSnapshot } from '../../services/agent-catalog.js';
 import template from './WorkflowBoard.tpl.js';
 import cssLocal from './WorkflowBoard.css.js';
@@ -876,6 +878,12 @@ export class WorkflowBoard extends Symbiote {
       globalParallelLimit: Number.isFinite(parallelValue) && parallelValue > 0 ? Math.floor(parallelValue) : null,
     };
     let board = this.#board;
+    let checklistLoop = {
+      ...board.automation?.checklistLoop,
+      enabled: this.ref.boardChecklistLoopSelect.value === 'enabled',
+      noProgressRounds: Number(this.ref.boardIdleRoundsInput.value) || undefined,
+    };
+    if (checklistLoop.enabled || board.automation?.checklistLoop) automation.checklistLoop = checklistLoop;
     let mode = this.ref.boardModeSelect.value;
     return this.#withBusyControl(this.ref.saveBoardSettingsBtn, async () => {
       this.#setBanner('running', tPortal('workflow.banner.savingBoard'));
@@ -1273,12 +1281,16 @@ export class WorkflowBoard extends Symbiote {
     this.ref.lblBoardParallel.textContent = tPortal('workflow.settings.parallelLimit');
     this.ref.lblBoardApproval.textContent = tPortal('workflow.settings.approval');
     this.ref.lblBoardAgents.textContent = tPortal('workflow.settings.fallbackAgents');
+    this.ref.lblBoardChecklistLoop.textContent = tPortal('workflow.settings.checklistLoop');
+    this.ref.boardChecklistLoopSelect.title = tPortal('workflow.settings.checklistLoopHint');
+    this.ref.lblBoardIdleRounds.textContent = tPortal('workflow.settings.checklistIdleRounds');
     this.ref.saveBoardLabel.textContent = tPortal('workflow.settings.saveBoard');
     let optionSelects = [
       this.ref.boardModeSelect,
       this.ref.boardPickupSelect,
       this.ref.boardRecoverySelect,
       this.ref.boardApprovalSelect,
+      this.ref.boardChecklistLoopSelect,
     ];
     for (let select of optionSelects) {
       for (let option of select.options) option.textContent = tEnum(option.value || 'default');
@@ -1319,6 +1331,9 @@ export class WorkflowBoard extends Symbiote {
     this.ref.boardParallelInput.placeholder = tPortal('workflow.settings.parallelLimitAuto');
     this.ref.boardParallelInput.value = automation.globalParallelLimit || '';
     this.ref.boardAgentsInput.value = asArray(automation.fallbackAgents).join(', ');
+    let checklistLoop = normalizeChecklistLoop(automation.checklistLoop ?? {});
+    this.ref.boardChecklistLoopSelect.value = checklistLoop.enabled ? 'enabled' : 'disabled';
+    this.ref.boardIdleRoundsInput.value = checklistLoop.noProgressRounds;
   }
 
   // U12: the readout previously buried the one alarming signal (recovery count) among routine facts
@@ -1489,12 +1504,13 @@ export class WorkflowBoard extends Symbiote {
       meta: cardMetaChips(card, { showProject, projectName }),
       footer,
       actions: this.#cardActions(card, nextColumn),
-      draggable: !this.#pendingCardIds.has(card.id),
+      draggable: !isDiscussionCard(card) && !this.#pendingCardIds.has(card.id),
       raw: card,
     };
   }
 
   #cardActions(card, nextColumn) {
+    if (isDiscussionCard(card)) return [];
     let actions = [];
     if (card.entityRefs?.chatId) {
       actions.push({

@@ -3,14 +3,7 @@ import path from 'node:path';
 
 import { createMainIntake, documentIdOf } from '../orchestration/main-intake.js';
 import { projectTabsFor } from '../project-tabs.js';
-import { boardProgress } from './board-progress.js';
-import {
-  answerExcerpt,
-  commitOutput,
-  failureDetailOf,
-  finishNotification,
-  oneLine,
-} from './board-report.js';
+import { cardReport } from './board-progress.js';
 import { trackerGroup } from '../resource-policy/execution-groups.js';
 import { daemonPrincipal } from '../server/principal.js';
 import { TASK_NUMBER_COLUMN } from './tracker-rows.js';
@@ -439,31 +432,7 @@ export function createBoardDispatcher(options) {
         return 'running';
       }
       if (!card) return 'unknown';
-      let board = service.ensureBoard(card.boardId);
-      let column = board.columns?.find(item => item.id === card.columnId);
-      let { report, rejectedChild } = boardProgress(service, card, board, column);
-      if (report) {
-        let answer = card.metadata?.ownerAnswer;
-        return answer ? { ...report, answer: { key: answer.key, text: answer.text } } : report;
-      }
-      let failed = column.automation.closeKind === 'rejected' || Boolean(rejectedChild);
-      let published = commitOutput(card);
-      let failureDetail = failed ? failureDetailOf(card, rejectedChild) : '';
-      let failureReason = failureDetail ? oneLine(failureDetail) || null : null;
-      let failureNotice = failureDetail ? `Failed: ${failureDetail}` : null;
-      // The answer stays in the Portal chat of the card's last completed execution (P6).
-      let answerChatId = service.getRunsForCard(card.id)
-        .filter(run => run.status === 'completed' && (run.roleRouting?.stage ?? run.routing?.stage) === 'execute' && run.chatId)
-        .at(-1)?.chatId ?? card.entityRefs?.chatId ?? null;
-      let excerpt = answerExcerpt(answerChatId);
-      let header = `Board ${board.id}, card ${card.id} (${column.title ?? column.id})${published}${answerChatId ? `; answer in chat ${answerChatId}` : ''}`;
-      return {
-        state: failed ? 'failed' : 'done',
-        revision: card.metadata?.tracker?.revision ?? null,
-        output: excerpt ? `${header}\n\n${excerpt}` : header,
-        ...(failureReason ? { reason: failureReason } : {}),
-        ...finishNotification(card, failureNotice),
-      };
+      return cardReport(service, card);
     },
   };
 }

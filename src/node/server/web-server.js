@@ -15,6 +15,7 @@ import { createPortalWorkspaceLifecycle, startWorkspaceReconciler } from '../wor
 import { normalizeLifecycleSettings } from '../workspace-lifecycle/settings.js';
 import { discoverOpenCodeModels } from '../adapters/index.js';
 import { createMcpHttpHandler } from '../proxy/mcp-http-handler.js';
+import { withProposalActions } from '../improvement-proposals/proposal-tool.js';
 import { META_TOOLS, resumeChatTool } from '../proxy/mcp-multiplexer.js';
 import { handlePortalGoalTool, isPortalGoalTool } from '../proxy/portal-goal-tools.js';
 import {
@@ -573,7 +574,7 @@ const TOOL_CACHE_TTL = 10_000; // 10s
  * @returns {Promise<Array<object>>}
  */
 async function _collectAllTools(proxyManager) {
-  let allTools = [...META_TOOLS];
+  let allTools = [...withProposalActions(META_TOOLS)];
   for (let serverName of proxyManager.servers.keys()) {
     if (!isPublicMcpToolServer(serverName)) continue;
     let cached = _toolCache.get(serverName);

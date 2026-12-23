@@ -9,6 +9,7 @@ export default html`
     <span class="wci-badge" ref="resolutionBadge" hidden></span>
   </sn-section-header>
   <div class="wci-empty" ref="empty"></div>
+  <pg-improvement-proposals ref="proposals" hidden></pg-improvement-proposals>
   <div class="wci-content" ref="content" hidden>
     <section class="wci-agent" ref="agentSection">
       <span class="wci-agent-dot" aria-hidden="true"></span>

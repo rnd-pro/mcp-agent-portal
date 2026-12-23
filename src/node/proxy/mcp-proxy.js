@@ -1,5 +1,5 @@
 // @ctx mcp-proxy.ctx
-import { browserOps, browserPath, browserSnapshot } from './browser-state.js';
+import { browserOps, browserSnapshot, browserWritable } from './browser-state.js';
 import { randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { WebSocketServer } from 'ws';
@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { AdapterPool } from '../adapters/pool.js';
 import { PluginLoader } from '../plugins/plugin-loader.js';
 import { getStateGraph } from '../state-graph.js';
+import { startTrackerRows } from '../improvement-proposals/tracker-rows-service.js';
 import { getWorkflowBoardService } from '../workflow-board-service.js';
 import { logTrajectory } from '../mlops/flywheel.js';
 import { findInRegistry } from '../server/marketplace-registry.js';
@@ -101,6 +102,8 @@ async function progressing(keepAlive) {
 
 /** Manages spawning, lifecycle, and communication with child MCP servers. */
 export class MCPProxyManager {
+  /** @type {(() => void)|null} */
+  #stopTrackerRows = null;
   /** @type {Set<import('ws').WebSocket>} */
   #stateClients = new Set();
   #stateEpoch = randomUUID();
@@ -334,6 +337,10 @@ export class MCPProxyManager {
     try {
       if (!this.workflowBoardService) this.workflowBoardService = getWorkflowBoardService(this);
       this.workflowBoardService.reconcileTick.start();
+      this.#stopTrackerRows ??= startTrackerRows({
+        service: this.workflowBoardService,
+        stateGraph: getStateGraph(),
+      });
       if (this.#reconcileTickRetry) { clearTimeout(this.#reconcileTickRetry); this.#reconcileTickRetry = null; }
     } catch (err) {
       console.error('[MCPProxy] workflow reconcile tick start error (will retry):', err);
@@ -990,7 +997,7 @@ export class MCPProxyManager {
         try {
           let msg = JSON.parse(raw.toString());
           if (msg.method === 'commit' && Array.isArray(msg.params?.ops)) {
-            if (!msg.params.ops.every(op => browserPath(op?.path))) return;
+            if (!browserWritable(msg.params.ops)) return;
             sg.commit(msg.params.ops, msg.params?.source || 'browser');
           }
         } catch (err) {
@@ -1266,6 +1273,8 @@ export class MCPProxyManager {
   /** Stop all servers and adapters. */
   stopAll() {
     this.stopHealthCheck();
+    this.#stopTrackerRows?.();
+    this.#stopTrackerRows = null;
     if (this.workflowBoardService?.reconcileTick) {
       try { this.workflowBoardService.reconcileTick.stop(); } catch {}
     }

@@ -39,6 +39,7 @@ const ROW_GROUPS = {
   billing: 'tokens',
   time: 'work',
   attempts: 'work',
+  checklistLoop: 'work',
   interventions: 'work',
 };
 const GROUP_ORDER = [

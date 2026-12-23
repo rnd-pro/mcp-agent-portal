@@ -1,5 +1,7 @@
 import { RUNNING_RUN_STATUSES } from '../workflow-run-liveness.js';
-import { oneLine, ORCHESTRATOR_WAITS, singleCardProgress } from './board-report.js';
+import {
+  answerExcerpt, commitOutput, failureDetailOf, finishNotification, oneLine, ORCHESTRATOR_WAITS, singleCardProgress,
+} from './board-report.js';
 import { childRunState, waitingRollupReport } from './tracker-reports.js';
 
 function columnTitle(column) {
@@ -121,4 +123,38 @@ export function boardProgress(service, card, board, column) {
     : singleCardProgress(board, column);
   let stage = oneLine(stageOf(report, column, children[0]));
   return { report: { ...report, progress, stage } };
+}
+
+/**
+ * What a tracker row says about the card that does its work: the progress while it is open, then the result.
+ * @param {ReturnType<typeof import('../workflow-board-service.js').createWorkflowBoardService>} service
+ * @param {Record<string, any>} card
+ * @returns {import('./tracker-reports.js').TrackerRunReport}
+ */
+export function cardReport(service, card) {
+  let board = service.ensureBoard(card.boardId);
+  let column = board.columns?.find(item => item.id === card.columnId);
+  let { report, rejectedChild } = boardProgress(service, card, board, column);
+  if (report) {
+    let answer = card.metadata?.ownerAnswer;
+    return answer ? { ...report, answer: { key: answer.key, text: answer.text } } : report;
+  }
+  let failed = column.automation.closeKind === 'rejected' || Boolean(rejectedChild);
+  let published = commitOutput(card);
+  let failureDetail = failed ? failureDetailOf(card, rejectedChild) : '';
+  let failureReason = failureDetail ? oneLine(failureDetail) || null : null;
+  let failureNotice = failureDetail ? `Failed: ${failureDetail}` : null;
+  // The answer stays in the Portal chat of the card's last completed execution (P6).
+  let answerChatId = service.getRunsForCard(card.id)
+    .filter(run => run.status === 'completed' && (run.roleRouting?.stage ?? run.routing?.stage) === 'execute' && run.chatId)
+    .at(-1)?.chatId ?? card.entityRefs?.chatId ?? null;
+  let excerpt = answerExcerpt(answerChatId);
+  let header = `Board ${board.id}, card ${card.id} (${column.title ?? column.id})${published}${answerChatId ? `; answer in chat ${answerChatId}` : ''}`;
+  return {
+    state: failed ? 'failed' : 'done',
+    revision: card.metadata?.tracker?.revision ?? null,
+    output: excerpt ? `${header}\n\n${excerpt}` : header,
+    ...(failureReason ? { reason: failureReason } : {}),
+    ...finishNotification(card, failureNotice),
+  };
 }

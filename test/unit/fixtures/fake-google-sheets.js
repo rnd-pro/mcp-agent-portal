@@ -93,6 +93,45 @@ const DISPLAY = {
 };
 
 /**
+ * A formula cell of the fake. Any string in the grid is text, also one that starts with `=`.
+ * @param {string} text
+ * @param {string|number} [shown] what it displays
+ * @param {string} [error] the type of the error it shows
+ */
+export function formula(text, shown = '', error = undefined) {
+  return {
+    formula: text,
+    shown,
+    error,
+  };
+}
+
+/**
+ * A cell that a formula in another cell fills.
+ * @param {string} shown
+ */
+export function filledByFormula(shown) {
+  return {
+    shown,
+  };
+}
+
+function gridValue(value) {
+  if (value === undefined || value === '') return undefined;
+  return { [{ number: 'numberValue', boolean: 'boolValue' }[typeof value] ?? 'stringValue']: value };
+}
+
+// A cell of `spreadsheets.get`: the formula or value of its own, and what it shows.
+function gridCell(value, computed) {
+  let own = value?.formula ? { formulaValue: value.formula } : value?.shown !== undefined ? undefined : gridValue(value);
+  let shown = value?.error ? { errorValue: { type: value.error } } : computed ? gridValue(value?.shown ?? value) : undefined;
+  return {
+    ...(own ? { userEnteredValue: own } : {}),
+    ...(shown ? { effectiveValue: shown } : {}),
+  };
+}
+
+/**
  * An in-memory Google Sheets spreadsheet behind the Sheets REST values API and the official Sheets MCP server
  * (Streamable HTTP; Docs and Drive answer with no tools), plus the OAuth token endpoint, as a `fetch`
  * replacement. `state.writes` records each write as `{ access, literal, cells }`. Cells keep the written text or
@@ -100,13 +139,20 @@ const DISPLAY = {
  * @param {object} options
  * @param {string} options.spreadsheetId
  * @param {string} options.sheet
- * @param {Array<Array<string|number>>} options.grid rows of cell values, row 1 first
+ * @param {Array<Array<string|number|boolean|object>>} options.grid rows of cell values, row 1 first
  * @param {string} [options.timeZone]
+ * @param {number} [options.rowCount] rows of the tab, filled or not
  * @param {Record<string, 'percent'|'date'|'datetime'>} [options.formats] number format per header name of row 1
  */
-export function createFakeGoogle({ spreadsheetId, sheet, grid, timeZone = 'Etc/UTC', formats = {} }) {
+export function createFakeGoogle({ spreadsheetId, sheet, grid, timeZone = 'Etc/UTC', formats = {}, rowCount = 1000 }) {
   let state = {
     grid: grid.map(row => [...row]),
+    rowCount,
+    /**
+     * The next write: `before` fails with nothing stored, `after` fails with the cells stored; `hang-before` and
+     * `hang-after` never answer, like a process that stopped there.
+     */
+    failNextWrite: null,
     accessTokens: new Set(),
     refreshTokens: new Map(),
     codes: new Map(),
@@ -125,6 +171,7 @@ export function createFakeGoogle({ spreadsheetId, sheet, grid, timeZone = 'Etc/U
   }
 
   function setCell(row, column, value) {
+    if (row > state.rowCount) throw new Error(`fake sheets: row ${row} exceeds the grid of ${state.rowCount} rows`);
     while (state.grid.length < row) state.grid.push([]);
     let cells = state.grid[row - 1];
     while (cells.length < column) cells.push('');
@@ -132,6 +179,8 @@ export function createFakeGoogle({ spreadsheetId, sheet, grid, timeZone = 'Etc/U
   }
 
   function displayed(value, index) {
+    if (typeof value === 'boolean') return String(value).toUpperCase();
+    if (value?.shown !== undefined) return value.shown;
     if (typeof value !== 'number') return value ?? '';
     let format = DISPLAY[formats[state.grid[0]?.[index]]];
     return format ? format(value) : String(value);
@@ -159,9 +208,35 @@ export function createFakeGoogle({ spreadsheetId, sheet, grid, timeZone = 'Etc/U
   function readValues(range) {
     if (range !== tab) return rowRange(range);
     return {
-      range: `${tab}!A1:${columnLetter(width())}${state.grid.length}`,
+      range: `${tab}!A1:${columnLetter(width())}${state.rowCount}`,
       majorDimension: 'ROWS',
-      values: state.grid.map(displayedRow),
+      values: state.grid.map(row => displayedRow(row)),
+    };
+  }
+
+  // Only the parts the field mask names, as the real API answers.
+  function readGrid(params) {
+    let computed = params.get('fields').includes('userEnteredValue,effectiveValue)');
+    let gridRow = row => ({ values: (row ?? []).map(value => gridCell(value, computed)) });
+    return {
+      sheets: [
+        {
+          properties: {
+            gridProperties: {
+              rowCount: state.rowCount,
+            },
+          },
+          data: params.getAll('ranges').map((range) => {
+            if (range === tab) return { rowData: state.grid.map(gridRow) };
+            let match = /^(.*)!(\d+):\2$/.exec(range);
+            if (match?.[1] !== tab || Number(match[2]) > state.rowCount) throw new Error(`fake sheets: unexpected range ${range}`);
+            return {
+              startRow: Number(match[2]) - 1,
+              rowData: [gridRow(state.grid[Number(match[2]) - 1])],
+            };
+          }),
+        },
+      ],
     };
   }
 
@@ -401,11 +476,27 @@ export function createFakeGoogle({ spreadsheetId, sheet, grid, timeZone = 'Etc/U
       });
     }
     if (init.method === 'GET' && url.pathname === `/v4/spreadsheets/${spreadsheetId}`) {
+      if (url.searchParams.has('ranges')) return respond(200, readGrid(url.searchParams));
       return respond(200, {
         properties: {
           timeZone,
         },
+        sheets: [
+          {
+            properties: {
+              sheetId: SHEET_ID,
+              title: sheet,
+            },
+          },
+        ],
       });
+    }
+    if (init.method === 'POST' && url.pathname === `/v4/spreadsheets/${spreadsheetId}:batchUpdate`) {
+      for (let { appendDimension } of JSON.parse(init.body).requests) {
+        if (appendDimension?.sheetId !== SHEET_ID || appendDimension.dimension !== 'ROWS') throw new Error('fake sheets: unexpected request');
+        state.rowCount += appendDimension.length;
+      }
+      return respond(200, {});
     }
     let rest = url.pathname.slice(`/v4/spreadsheets/${spreadsheetId}/`.length);
     if (!url.pathname.startsWith(`/v4/spreadsheets/${spreadsheetId}/`)) {
@@ -429,7 +520,13 @@ export function createFakeGoogle({ spreadsheetId, sheet, grid, timeZone = 'Etc/U
           value: item.values[0][0],
         };
       });
+      let failure = state.failNextWrite;
+      state.failNextWrite = null;
+      if (failure === 'before') throw new TypeError('fetch failed');
+      if (failure === 'hang-before') return new Promise(() => {});
       write('rest', body.valueInputOption === 'RAW', cells);
+      if (failure === 'after') throw new TypeError('fetch failed');
+      if (failure === 'hang-after') return new Promise(() => {});
       return respond(200, {
         totalUpdatedCells: cells.length,
       });

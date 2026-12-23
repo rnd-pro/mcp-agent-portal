@@ -6,6 +6,7 @@ import {
 } from '../../iso/workflow-board.js';
 import { derivePrincipal } from '../server/principal.js';
 import { listBackends } from '../server/backend-lifecycle.js';
+import { callProposalAction, isProposalAction } from '../improvement-proposals/proposal-tool.js';
 import { TESTING_MODES } from '../workflow-stage-prompt.js';
 
 const WORKFLOW_BOARD_TOOL_NAME = 'workflow_board';
@@ -1264,6 +1265,16 @@ export async function handleWorkflowBoardTool(
 
   let action = String(args.action || '').trim();
   if (action === 'help') return textResult(helpPayload());
+
+  if (isProposalAction(action)) {
+    let result = callProposalAction(action, args, {
+      service: await resolveWorkflowBoardService(proxyManager, { ...options, disableLiveWorkflowBackend: true }),
+      stateGraph: options.stateGraph,
+      proxyManager,
+      context: options.context ?? {},
+    });
+    return textResult({ action, ...result }, result.ok ? {} : { isError: true });
+  }
 
   let validation = validateActionArgs(action, args);
   if (!validation.ok) return errorResult(validation.message, validation.details);

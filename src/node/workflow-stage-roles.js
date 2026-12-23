@@ -211,18 +211,18 @@ export function workAnswerBlock(runId, answer) {
  * plan?: string|null, ownerGuidance?: string|null, handoff?: string|null,
  * planCleared?: boolean, ownerGuidanceCleared?: boolean, handoffCleared?: boolean,
  * stopped?: {reason: string, limitSeconds: number}|null,
- * remaining?: string[], sessionHoldsBrief?: boolean, research?: boolean}} delta
+ * remaining?: string[], sessionHoldsBrief?: boolean, research?: boolean, opening?: string|null}} delta
  * @returns {string}
  */
 export function reworkDeltaBrief({
   reason = null, changedBody = null, changedCriteria = [], plan = null, ownerGuidance = null, handoff = null,
   planCleared = false, ownerGuidanceCleared = false, handoffCleared = false,
-  stopped = null, remaining = [], sessionHoldsBrief = true, research = false,
+  stopped = null, remaining = [], sessionHoldsBrief = true, research = false, opening = null,
 }) {
   let lines = [
-    sessionHoldsBrief
+    opening ?? (sessionHoldsBrief
       ? 'REWORK of the work above. Your session already holds the full brief; apply only this delta.'
-      : 'REWORK of the work above. Apply the audit findings and the changes below.',
+      : 'REWORK of the work above. Apply the audit findings and the changes below.'),
   ];
   if (textOrNull(reason)) {
     lines.push('', 'Earlier review findings (evidence only):', '<<<', reason, '>>>');
