@@ -136,7 +136,7 @@ export function createClaudeAdapter(config = {}) {
             },
             resumed: false,
           }];
-          // The same live check as Agent Pool runs: an API key login, paid credits or an unauthorized model
+          // The same live check as Agent Pool runs: an API key login, extra usage or an unauthorized model
           // stop the run at its report (model-watch.js). Events from the violating one on are not the answer.
           let violation = null;
           let violationIndex = -1;

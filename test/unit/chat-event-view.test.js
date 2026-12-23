@@ -57,6 +57,17 @@ describe('chat event view', () => {
     resetLocalization();
   });
 
+  it('labels extra usage as reported, with the charge not confirmed, in every language', () => {
+    let labels = {
+      en: /Reported extra usage \(charge not confirmed\)/,
+      ru: /списание не подтверждено/,
+      es: /cargo no confirmado/,
+    };
+    for (let [locale, label] of Object.entries(labels)) {
+      assert.match(PORTAL_LOCALE_MESSAGES[locale][`${PREFIX}detail.usingOverage`], label);
+    }
+  });
+
   it('has text in every language for each event type and detail key the builders store', () => {
     let sources = builderSources();
     let types = new Set();

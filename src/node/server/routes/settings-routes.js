@@ -30,7 +30,7 @@ import {
 } from '../../adapters/index.js';
 import { json, parseBody } from './http.js';
 import { validateProjectsRoot } from './project-root-routes.js';
-import { createClaudeDirectEnv } from '../../../../packages/agent-pool-mcp/src/runner/provider-config.js';
+import { CLAUDE_DIRECT_ENV_KEYS, createClaudeDirectEnv } from '../../../../packages/agent-pool-mcp/src/runner/provider-config.js';
 import { modelPoolModels } from '../../../../packages/agent-pool-mcp/src/runner/model-pool-provider.js';
 import { isProviderEnabled, readProviderSettings } from '../../../../packages/agent-pool-mcp/src/runner/provider-policy.js';
 import { APPROVAL_MODES, MODEL_TIERS, OBSERVED_MODEL_ACTIONS, readModelRouting } from '../../../../packages/agent-pool-mcp/src/runner/model-routing.js';
@@ -44,18 +44,6 @@ const DISABLED_DISCOVERY = Object.freeze({
   status: 'disabled',
   error: null,
 });
-const CLAUDE_DIRECT_IGNORED_ENV_KEYS = [
-  'ANTHROPIC_BASE_URL',
-  'ANTHROPIC_AUTH_TOKEN',
-  'ANTHROPIC_API_KEY',
-  'ANTHROPIC_CUSTOM_HEADERS',
-  'ANTHROPIC_VERTEX_BASE_URL',
-  'ANTHROPIC_BEDROCK_BASE_URL',
-  'CLAUDE_CODE_USE_BEDROCK',
-  'CLAUDE_CODE_USE_VERTEX',
-  'CLAUDE_CODE_USE_FOUNDRY',
-  'CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY',
-];
 
 function readCommandVersion(command, args = ['--version']) {
   try {
@@ -79,7 +67,7 @@ function createCommandEnv(env = process.env) {
 
 function createClaudeCommandEnv(env = process.env) {
   let commandEnv = createClaudeDirectEnv({ ...process.env, ...env });
-  for (let key of CLAUDE_DIRECT_IGNORED_ENV_KEYS) {
+  for (let key of CLAUDE_DIRECT_ENV_KEYS) {
     commandEnv[key] = undefined;
   }
   return commandEnv;
@@ -192,7 +180,7 @@ export function getProviderAuthStatus(options = {}) {
     path.join(homeDir, '.claude', '.credentials.json'),
     path.join(homeDir, '.claude.json'),
   ].some((candidate) => fs.existsSync(candidate));
-  let ignoredEnvKeys = CLAUDE_DIRECT_IGNORED_ENV_KEYS.filter((key) => Boolean(env[key]));
+  let ignoredEnvKeys = CLAUDE_DIRECT_ENV_KEYS.filter((key) => Boolean(env[key]));
   let claudeAuthenticated = Boolean(env.CLAUDE_CODE_OAUTH_TOKEN)
     || claudeLoggedIn === true;
 
