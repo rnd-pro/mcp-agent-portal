@@ -9,7 +9,7 @@ export class WorkspaceMcpError extends Error {
    * @param {string} code `google_auth_required` (token refused), `scope_missing`, `quota_exceeded`,
    *   `tool_error`, `mcp_error`, `permission_denied`, `confirmation_required`
    * @param {string} message
-   * @param {{ retryAfterMs?: number, reason?: string }} [extra]
+   * @param {{ retryAfterMs?: number, reason?: string, status?: number }} [extra]
    */
   constructor(code, message, extra = {}) {
     super(message);
@@ -173,7 +173,9 @@ export function createMcpClient(options) {
         if (confirmationRequired(body)) {
           throw new WorkspaceMcpError('confirmation_required', `Google requires a person to confirm ${message.params?.name ?? message.method} (form elicitation), which this programmatic client answers only with a saved approval for that tool (the plugin's \`approvals\` setting). Under the default policy this applies to files owned by another account.`);
         }
-        throw new WorkspaceMcpError(response.status === 403 ? 'permission_denied' : 'mcp_error', `MCP request ${message.method} failed (${response.status}): ${errorText(body).slice(0, 300)}`);
+        throw new WorkspaceMcpError(response.status === 403 ? 'permission_denied' : 'mcp_error', `MCP request ${message.method} failed (${response.status}): ${errorText(body).slice(0, 300)}`, {
+          status: response.status,
+        });
       }
       let answer = await readRpcResponse(response, message.id);
       if (answer.error) throw new WorkspaceMcpError('mcp_error', `MCP ${message.method} failed: ${answer.error.message}`);

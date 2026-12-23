@@ -3,6 +3,7 @@
 // instead of waiting out the lease), and the statuses that never start work.
 import crypto from 'node:crypto';
 
+import { RETRY_CODES } from './tracker-checked-writes.js';
 import { claimedRow, rowGuard } from './tracker-claim.js';
 import { newClaimToken, withoutClaim } from './tracker-rows.js';
 
@@ -34,9 +35,9 @@ export function fencedSource(source, fence) {
   if (!fence) return source;
   return {
     ...source,
-    async updateRow(rowKey, patch, guard) {
+    async updateRow(rowKey, patch, guard, identity) {
       fence.assertCurrent('write a tracker row');
-      return source.updateRow(rowKey, patch, guard);
+      return source.updateRow(rowKey, patch, guard, identity);
     },
     ...(source.appendRow ? {
       async appendRow(patch, idField) {
@@ -193,7 +194,7 @@ export function createClaimIntents(context) {
   /**
    * Take back the claims whose write is not known to have been in time (a stop before the journal said so, or a
    * journal of an older build). Another installation may have won the row, so nothing starts from such a claim.
-   * A row changed meanwhile keeps its intent for the next poll.
+   * A row changed meanwhile, or a withdrawal that is not confirmed, keeps its intent for the next poll.
    * @param {import('./tracker-rows.js').TrackerTask[]} tasks
    */
   async function withdrawUnproven(tasks) {
@@ -216,7 +217,7 @@ export function createClaimIntents(context) {
         try {
           await writeRow(held, { [fields.claim]: withoutClaim(held.fields[fields.claim]) });
         } catch (error) {
-          if (error.code !== 'row_changed') throw error;
+          if (!RETRY_CODES.has(error.code)) throw error;
           continue;
         }
         alert('claim_uncertain', `Claim of task ${taskId} from before a restart is not known to be in time; withdrawn.`, taskId);

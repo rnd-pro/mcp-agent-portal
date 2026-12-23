@@ -14,13 +14,14 @@ const INTERVAL_MS = 60_000;
 /**
  * Keeps the proposals' tracker rows of this backend up to date on its own timer, apart from the board passes and the
  * tracker queue. While the setting is off, a pass only looks at the setting.
- * @param {{service: Record<string, any>, stateGraph: {get: Function, commit: Function}, services?: {get: (name: string) => any}}} options
+ * @param {{service: Record<string, any>, stateGraph: {get: Function, commit: Function}, services?: {get: (name: string) => any}, onAlert?: (alert: import('../tracker-queue/tracker-queue.js').TrackerAlert) => void}} options
  * @returns {() => void} stops the timer
  */
-export function startTrackerRows({ service, stateGraph, services = pluginServices }) {
+export function startTrackerRows({ service, stateGraph, services = pluginServices, onAlert }) {
   let rows = createTrackerRows({
     stateGraph,
     service,
+    onAlert,
     enabled: proposalRowsEnabled,
     held: () => queueStatus().intakePaused !== null || runtimeFence()?.isCurrent() === false,
     items: service.improvementProposals.settledItems,

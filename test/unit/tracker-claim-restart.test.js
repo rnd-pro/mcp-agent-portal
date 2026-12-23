@@ -4,7 +4,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import { assertRowGuard } from '../../src/node/tracker-queue/task-sources.js';
+import { createWriteCheck } from '../../src/node/tracker-queue/row-check.js';
+import { WriteUnconfirmedError, assertRowGuard } from '../../src/node/tracker-queue/task-sources.js';
 import { createTrackerQueue } from '../../src/node/tracker-queue/tracker-queue.js';
 import { formatClaim, parseClaim } from '../../src/node/tracker-queue/tracker-rows.js';
 import { trackerBudget } from './fixtures/tracker-host.js';
@@ -248,6 +249,78 @@ describe('claims left by a restart', () => {
     assert.equal(row.description, 'Edited by the owner');
     assert.deepEqual(log, []);
   });
+
+  for (let stored of [
+    true,
+    false,
+  ]) {
+    it(`holds only its own row when a withdrawal that was ${stored ? 'stored' : 'lost'} is not confirmed`, async () => {
+      await stopAfterWrite();
+      let other = {
+        id: 'B',
+        title: 'Another task',
+        assignee: 'worker-1',
+        status: 'New',
+      };
+      let rows = [
+        row,
+        other,
+      ];
+      let listRows = async () => rows.map((fields, index) => ({
+        rowKey: String(index + 1),
+        fields: {
+          ...fields,
+        },
+      }));
+      let answered = false;
+      let started = [];
+      let restarted = queueFor('a', {
+        source: {
+          ...source,
+          listRows,
+          async updateRow(rowKey, patch, guard, identity) {
+            let target = rows[Number(rowKey) - 1];
+            assertRowGuard(rowKey, target, guard);
+            let check = createWriteCheck({
+              rowKey,
+              identity,
+              patch,
+              guard,
+              rows: await listRows(),
+            });
+            let lost = target === row && !answered;
+            if (!lost || stored) Object.assign(target, patch);
+            if (!lost) return;
+            answered = true;
+            throw new WriteUnconfirmedError({
+              ...check,
+              unanswered: true,
+            });
+          },
+        },
+        dispatcher: {
+          async start(task) {
+            started.push(task.taskId);
+            return {
+              sessionId: `session-${task.taskId}`,
+            };
+          },
+          async status() {
+            return 'running';
+          },
+        },
+      });
+      let result = await restarted.poll();
+      assert.deepEqual(started, ['B'], 'the poll goes on with the other row');
+      assert.deepEqual(result.skipped.map(item => [item.taskId, item.reason]), [['A', 'write_unconfirmed']]);
+
+      for (let polls = 0; polls < 2; polls++) {
+        clock += POLL_MS;
+        await restarted.poll();
+      }
+      assert.deepEqual(started, ['B', 'A'], 'the held row is claimed again once the withdrawal is settled');
+    });
+  }
 
   it('never clears the claim of another installation', async () => {
     await stopAfterWrite();

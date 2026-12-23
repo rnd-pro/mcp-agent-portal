@@ -12,6 +12,7 @@ function createFixture() {
   };
   let writer = createRowWriter({
     source,
+    writeChecked: (task, patch) => source.updateRow(task.rowKey, patch),
     fields: { claim: 'claim', notification: 'notification', status: 'status' },
     owner: 'w1',
     journal: { put() {} },
@@ -82,6 +83,7 @@ describe('tracker row writer: progress, stage and last update', () => {
       },
     };
     let writer = createRowWriter({
+      writeChecked: (task, patch) => source.updateRow(task.rowKey, patch),
       source,
       fields,
       owner: 'w1@inst',
