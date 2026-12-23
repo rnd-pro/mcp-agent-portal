@@ -1,6 +1,8 @@
 /**
  * Browser check of the published demo: demo/build.js writes a build, a static server on a free port serves it under
- * its base path (the GitHub Pages one and the root), and the app boots without a missing module or a page error.
+ * its base path (the GitHub Pages one, a nested one and the root). The main views show their content without a page
+ * error, a console error (the demo reports unknown /api requests there), a missing file, or a request to another host
+ * or a backend; the theme controls switch the theme and it survives a reload.
  * Needs a local Chrome (CHROME_PATH): npm run test:browser.
  */
 import { after, before, describe, it } from 'node:test';
@@ -21,7 +23,14 @@ const TYPES = {
   '.js': 'text/javascript',
   '.json': 'application/json',
 };
-const SETTLE_MS = 5000;
+const SETTLE_MS = 3000;
+const CONTENT_MS = 10_000;
+const VIEWS = {
+  dashboard: 'Setup CI pipeline',
+  'agent-chat?project=agent-portal': 'Session completed',
+  'workflow-board': 'Search in the project file tree',
+  settings: 'Server Lifecycle',
+};
 
 let chromePath = findChrome();
 
@@ -63,6 +72,7 @@ describe('demo build', { skip: chromePath ? false : 'Chrome not found (set CHROM
     out = fs.mkdtempSync(path.join(os.tmpdir(), 'portal-demo-build-'));
     chrome = await launchChrome(chromePath);
     await chrome.page.viewport(1440, 900);
+    await chrome.page.send('Network.enable');
   });
 
   after(async () => {
@@ -73,23 +83,99 @@ describe('demo build', { skip: chromePath ? false : 'Chrome not found (set CHROM
     });
   });
 
-  for (let base of ['/mcp-agent-portal/', '/']) {
-    it(`boots under ${base}`, async () => {
-      execFileSync(process.execPath, [BUILD_SCRIPT, '--out', out, '--base', base], { stdio: 'pipe' });
-      let site = await serve(out, base);
+  /**
+   * The text of the visible workspace once it holds the expected content, or the last text after a busy machine had
+   * time to show it.
+   * @param {string} content
+   */
+  async function workspaceText(content) {
+    let text = '';
+    for (let deadline = Date.now() + CONTENT_MS; !text.includes(content) && Date.now() < deadline;) {
+      if (text) await chrome.page.delay(100);
+      text = await chrome.page.evaluate(`location.hash + ' ' + (document.querySelector('pg-workspace:not([hidden])')?.innerText ?? '')`);
+    }
+    return text;
+  }
+
+  /** @param {string} base */
+  function buildAndServe(base) {
+    execFileSync(process.execPath, [BUILD_SCRIPT, '--out', out, '--base', base], { stdio: 'pipe' });
+    return serve(out, base);
+  }
+
+  /**
+   * Opens a page of the served build and collects everything that went wrong on it.
+   * @param {Awaited<ReturnType<typeof serve>>} site
+   * @param {string} view
+   */
+  async function visit(site, view) {
+    let problems = [];
+    await chrome.page.open('about:blank', 0);
+    chrome.page.on('Runtime.exceptionThrown', ({ exceptionDetails }) => {
+      problems.push(exceptionDetails.exception?.description ?? exceptionDetails.text);
+    });
+    chrome.page.on('Runtime.consoleAPICalled', ({ type, args }) => {
+      if (type === 'error') problems.push(args.map(arg => arg.value ?? arg.description).join(' '));
+    });
+    chrome.page.on('Network.requestWillBeSent', ({ request }) => {
+      let url = new URL(request.url);
+      if (!url.protocol.startsWith('http')) return;
+      if (!request.url.startsWith(site.url) || url.pathname.includes('/api/')) problems.push(`outside request: ${request.url}`);
+    });
+    chrome.page.on('Network.webSocketCreated', ({ url }) => problems.push(`outside socket: ${url}`));
+    site.missing.length = 0;
+    await chrome.page.open(`${site.url}#${view}`, SETTLE_MS);
+    return [
+      ...problems,
+      ...site.missing.map(file => `missing file: ${file}`),
+    ];
+  }
+
+  for (let base of ['/mcp-agent-portal/', '/p/x/y/', '/']) {
+    it(`shows the main views under ${base}`, async () => {
+      let site = await buildAndServe(base);
       try {
-        await chrome.page.open(site.url, SETTLE_MS);
-        let state = await chrome.page.evaluate(`({
-          app: Boolean(customElements.get('panel-layout')),
-          workspace: document.querySelector('#main-layout').childElementCount,
-          tabs: document.querySelector('project-tabs').childElementCount,
-        })`);
-        assert.deepEqual(site.missing.filter(file => file.endsWith('.js')), [], 'every requested module is in the build');
-        assert.ok(state.workspace > 0, `the workspace is mounted: ${JSON.stringify(state)}`);
-        assert.ok(state.tabs > 0, 'the project tabs are mounted');
+        for (let [view, content] of Object.entries(VIEWS)) {
+          assert.deepEqual(await visit(site, view), [], `${view} loads without problems`);
+          let text = await workspaceText(content);
+          assert.ok(text.includes(content), `${view} shows "${content}": ${JSON.stringify(text.slice(0, 300))}`);
+        }
       } finally {
         await site.close();
       }
     });
   }
+
+  it('switches the theme with the header controls and keeps it after a reload', async () => {
+    let site = await buildAndServe('/p/x/y/');
+    let theme = () => chrome.page.evaluate(`({
+      scheme: getComputedStyle(document.documentElement).colorScheme,
+      background: getComputedStyle(document.body).backgroundColor,
+      stored: localStorage.getItem('agentPortal.theme'),
+    })`);
+    let click = async selector => {
+      await chrome.page.evaluate(`document.querySelector('${selector}').click()`);
+      await chrome.page.delay(500);
+      return theme();
+    };
+    try {
+      await visit(site, 'dashboard');
+      let initial = await theme();
+      assert.equal(initial.scheme, 'dark');
+      await click('.ctw-trigger');
+      let modern = await click('[data-theme-variant="modern"]');
+      assert.notEqual(modern.stored, initial.stored, 'the theme variant is stored');
+      let light = await click('[data-theme-mode="light"]');
+      assert.equal(light.scheme, 'light');
+      assert.notEqual(light.background, modern.background, 'the light mode changes the page');
+      assert.deepEqual(await visit(site, 'dashboard'), []);
+      assert.deepEqual(await theme(), light, 'the reloaded page keeps the theme');
+      await click('.ctw-trigger');
+      let dark = await click('[data-theme-mode="dark"]');
+      assert.equal(dark.scheme, 'dark');
+      assert.equal(dark.background, modern.background, 'the dark mode returns');
+    } finally {
+      await site.close();
+    }
+  });
 });

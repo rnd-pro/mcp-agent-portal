@@ -340,6 +340,31 @@ export function getChatById(id) {
   return chats.find((c) => c.id === id) || null;
 }
 
+/**
+ * One page of a chat's messages, the newest ones by default.
+ * @param {{ id: string, messages?: object[] }} chat
+ * @param {{ limit?: number, before?: number, offset?: number }} [page]
+ */
+export function chatMessagePage(chat, page = {}) {
+  let messages = chat.messages || [];
+  let limit = Math.max(1, Math.min(Number.parseInt(String(page.limit ?? 100), 10) || 100, 500));
+  let before = page.before == null ? messages.length : Math.max(0, Number.parseInt(String(page.before), 10) || 0);
+  let offset = page.offset == null ? Math.max(0, before - limit) : Math.max(0, Number.parseInt(String(page.offset), 10) || 0);
+  let start = Math.min(offset, messages.length);
+  let end = Math.min(messages.length, page.offset == null ? before : start + limit);
+  return {
+    ok: true,
+    chatId: chat.id,
+    total: messages.length,
+    start,
+    end,
+    limit,
+    hasBefore: start > 0,
+    hasAfter: end < messages.length,
+    messages: messages.slice(start, end),
+  };
+}
+
 // ── Skeleton ─────────────────────────────────────────────────────
 
 export const skeleton = {

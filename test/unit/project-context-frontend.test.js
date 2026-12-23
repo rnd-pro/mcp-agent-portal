@@ -206,12 +206,13 @@ describe('project scoped frontend data loading', () => {
     let appSource = readSource('web/app.js');
     let routerSource = readSource('web/workspace-router.js');
 
+    assert.match(indexSource, /<div id="main-layout" class="app-workspace" data-workspace-host><\/div>/, 'the shell must mount the workspace host');
     for (let [name, source] of [
       ['web/index.html', indexSource],
       ['demo/index.html', demoIndexSource],
       ['demo/build.js', demoBuildSource],
     ]) {
-      assert.match(source, /<div id="main-layout" class="app-workspace" data-workspace-host><\/div>/, `${name} must mount the workspace host`);
+      assert.match(source, /<app-shell class="app-shell"><\/app-shell>/, `${name} must mount the application shell`);
       assert.equal(source.includes('id="app-sidebar"'), false, `${name} must not mount a global sidebar`);
       assert.equal(source.includes('id="app-layout"'), false, `${name} must not mount a global panel layout`);
     }
