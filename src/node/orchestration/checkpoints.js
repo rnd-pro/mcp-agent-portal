@@ -34,18 +34,27 @@ export function createOrchestrationCheckpoints({ stateGraph, sources, source = '
     return stateGraph.get(`${COLLECTION}/${scope}`) ?? null;
   }
 
-  function context(scope) {
+  // The project key of each card, looked up once: a lookup may resolve the repository against every registered
+  // project. Use it for one pass only, so that the next one sees a project registered meanwhile.
+  function projectKeysOnce() {
+    let keys = new Map();
+    return (card) => {
+      if (!keys.has(card.id)) keys.set(card.id, sources.projectKeyOf(card));
+      return keys.get(card.id);
+    };
+  }
+
+  function context(scope, projectKeyOf) {
     return {
       scope,
       card: sources.card,
       run: sources.run,
       columnKind: sources.columnKind,
-      projectKeyOf: sources.projectKeyOf,
+      projectKeyOf,
     };
   }
 
-  function scopeEvents(scope) {
-    let foldContext = context(scope);
+  function scopeEvents(foldContext) {
     return journalEvents(stateGraph).filter(event => eventInScope(event, foldContext));
   }
 
@@ -71,18 +80,13 @@ export function createOrchestrationCheckpoints({ stateGraph, sources, source = '
     ], source);
   }
 
-  /**
-   * Validate the scope's checkpoint against the journal and fold the unseen events once.
-   * @param {string} scope
-   * @returns {Consolidation}
-   */
-  function consolidate(scope) {
-    let events = scopeEvents(scope);
+  function consolidateScope(scope, projectKeyOf) {
+    let foldContext = context(scope, projectKeyOf);
+    let events = scopeEvents(foldContext);
     let stored = get(scope);
     let rebuilt = staleReason(stored, events);
     let checkpoint = rebuilt ? emptyCheckpoint(scope, sources.identity(scope)) : structuredClone(stored);
     let unseen = events.slice(checkpoint.applied.seq);
-    let foldContext = context(scope);
     for (let event of unseen) foldEvent(checkpoint, event, foldContext);
     if (unseen.length || rebuilt) save(checkpoint);
     return {
@@ -93,14 +97,24 @@ export function createOrchestrationCheckpoints({ stateGraph, sources, source = '
   }
 
   /**
+   * Validate the scope's checkpoint against the journal and fold the unseen events once.
+   * @param {string} scope
+   * @returns {Consolidation}
+   */
+  function consolidate(scope) {
+    return consolidateScope(scope, projectKeysOnce());
+  }
+
+  /**
    * After a restart or a session replacement: consolidate the scopes and report, per scope, what was
    * replayed or rebuilt and which open chains disagree with the latest task revision on their card.
    * @param {string[]} scopes
    * @returns {Array<{scope: string, replayed: number, rebuilt: string|null, revisionMismatches: object[]}>}
    */
   function restore(scopes) {
+    let projectKeyOf = projectKeysOnce();
     return scopes.map((scope) => {
-      let { checkpoint, replayed, rebuilt } = consolidate(scope);
+      let { checkpoint, replayed, rebuilt } = consolidateScope(scope, projectKeyOf);
       let revisionMismatches = Object.values(checkpoint.chains)
         .filter(chain => chain.status === 'open' && chain.revision !== null)
         .map(chain => ({
