@@ -12,6 +12,16 @@ const WAIT_LINE = /^[ \t]*WAIT_FOR[ \t]*:/m;
 const CONTROL_LINES = /^[ \t]*WORKFLOW_RESULT[ \t]*:.*$/gm;
 
 /**
+ * What proves that an open card goes on without MAIN. A state nobody foresaw proves nothing.
+ * @typedef {object} Progress
+ * @property {'works'|'person'|'gap'|null} proof `person`: a person paused it or has its open question on the row;
+ *   `gap`: it changed a short time ago, which only delays the question
+ * @property {object[]} [upstream] the cards it waits for, or the `Progress` with a title of one that proves nothing
+ * @property {boolean} [anyUpstream] one of them is enough
+ * @property {string} [reason] the best known reason of its rest
+ */
+
+/**
  * @param {object} board
  * @param {(cardId: string) => object[]} board.childrenOf
  * @param {(cardId: string) => object[]} board.runsOf oldest first
@@ -20,10 +30,9 @@ const CONTROL_LINES = /^[ \t]*WORKFLOW_RESULT[ \t]*:.*$/gm;
  * @param {(card: object) => boolean} board.asksOwner the card rests in the decision lane
  * @param {(cardId: string) => boolean} board.auditPassed
  * @param {(card: object) => number|null} board.revisionOf the input revision the card's work must match
- * @param {(card: object) => {reason: string|null, upstream: object[]}|null} board.restOf why an open card rests and the
- *   open cards it depends on; null while it goes on by itself, is paused or waits for a person
+ * @param {(card: object) => Progress} board.progressOf
  */
-export function createMainResults({ childrenOf, runsOf, isMain, closedAs, asksOwner, auditPassed, revisionOf, restOf }) {
+export function createMainResults({ childrenOf, runsOf, isMain, closedAs, asksOwner, auditPassed, revisionOf, progressOf }) {
   function lastTurn(card) {
     return runsOf(card.id).filter(isOrchestratorRun).at(-1) ?? null;
   }
@@ -66,29 +75,35 @@ export function createMainResults({ childrenOf, runsOf, isMain, closedAs, asksOw
     return below.every(isDelivered) && (below.length > 0 || auditPassed(child.id));
   }
 
-  // The card that holds up an open card and why, or null while it or a card below it goes on.
-  function stopOf(card, seen) {
+  // The progress of a card or of the work below it. A card reached again while it is judged proves nothing.
+  function progressWithBelow(card, seen) {
     if (seen.has(card.id)) return seen.get(card.id);
-    let stopped = reason => ({
+    let result = {
+      proof: null,
       title: card.title,
-      reason,
+      circle: true,
+    };
+    seen.set(card.id, result);
+    let own = closedAs(card) ? { proof: null } : progressOf(card);
+    let upstream = (own.upstream ?? []).map(item => 'proof' in item ? item : progressWithBelow(item, seen));
+    let held = upstream.find(item => !item.proof);
+    let released = own.anyUpstream || held === undefined ? upstream.find(item => item.proof) : null;
+    let below = own.proof || released ? [] : childrenOf(card.id).filter(isOpen).map(child => progressWithBelow(child, seen));
+    let proven = own.proof ? own : released ?? ['works', 'gap', 'person'].flatMap(proof => below.filter(item => item.proof === proof))[0];
+    if (proven) {
+      return Object.assign(result, {
+        proof: proven.proof,
+        circle: false,
+      });
+    }
+    if (closedAs(card)) return Object.assign(result, below[0]);
+    let root = held && !held.circle ? held.root ?? held : null;
+    return Object.assign(result, {
+      reason: root ? `It waits for "${root.title}", which cannot go on: ${root.reason}`
+        : held ? `It waits for "${held.title}" in a circle of cards that wait for each other.` : own.reason,
+      circle: Boolean(held?.circle),
+      root,
     });
-    seen.set(card.id, stopped('It waits for a card that waits for it.'));
-    let stop = null;
-    if (!closedAs(card)) {
-      let rest = restOf(card);
-      stop = rest?.reason ? stopped(rest.reason) : null;
-      for (let upstream of stop ? [] : rest?.upstream ?? []) {
-        let held = isOpen(upstream) && stopOf(upstream, seen);
-        if (held) stop ??= stopped(`It waits for "${held.title}": ${held.reason}`);
-      }
-    }
-    if (stop || closedAs(card)) {
-      let below = childrenOf(card.id).filter(isOpen).map(child => stopOf(child, seen));
-      stop = below.includes(null) ? null : stop ?? below[0] ?? null;
-    }
-    seen.set(card.id, stop);
-    return stop;
   }
 
   // The open child cards a finished turn of MAIN left, once it has read every outcome and the newest input.
@@ -101,31 +116,28 @@ export function createMainResults({ childrenOf, runsOf, isMain, closedAs, asksOw
   }
 
   /**
-   * The wait of a resting MAIN card for its open child cards, or null. It lasts while the work of at least one of them
-   * goes on, is paused or waits for a person.
+   * How a MAIN card rests on its open child cards, or null. It waits while one of them works, or while every one waits
+   * for a person: `goesOn`. Otherwise `stops` are the ones without proof: MAIN has read all news, so only the owner
+   * can go on.
    * @param {object} card
-   * @returns {{at: number, titles: string[]}|null}
+   * @returns {{at: number, titles: string[], goesOn: boolean, stops: Array<{title: string, reason: string}>}|null}
    */
-  function childWait(card) {
+  function childRest(card) {
     let open = openChildren(card);
-    let seen = new Map();
-    if (!open.some(child => !stopOf(child, seen))) return null;
+    if (!open.length) return null;
+    let seen = new Map([[card.id, {
+      proof: null,
+      title: card.title,
+      circle: true,
+    }]]);
+    let progress = open.map(child => progressWithBelow(child, seen));
+    let goesOn = progress.some(item => item.proof === 'works') || progress.every(item => item.proof === 'person');
     return {
       at: lastTurn(card).completedAt,
       titles: open.map(child => child.title),
+      goesOn,
+      stops: goesOn || progress.some(item => item.proof === 'gap') ? [] : progress.filter(item => !item.proof),
     };
-  }
-
-  /**
-   * What stopped each open child card of a resting MAIN card, when nothing starts any of them again. MAIN has read
-   * it, so only the owner can go on.
-   * @param {object} card
-   * @returns {Array<{title: string, reason: string}>}
-   */
-  function childStops(card) {
-    let seen = new Map();
-    let stops = openChildren(card).map(child => stopOf(child, seen));
-    return stops.includes(null) ? [] : stops;
   }
 
   /**
@@ -176,8 +188,7 @@ export function createMainResults({ childrenOf, runsOf, isMain, closedAs, asksOw
   }
 
   return {
-    childStops,
-    childWait,
+    childRest,
     hasUnreadOutcome,
     isOpen,
     pendingResult,

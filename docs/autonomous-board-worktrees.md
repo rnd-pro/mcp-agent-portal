@@ -330,7 +330,14 @@ orchestrator decides the next action: rework, another route or skill, a stronger
 model consultation, the next stage, a commit, reject, or an owner question
 (`WORKFLOW_RESULT: needs_human`). A capacity refusal waits in the admission queue,
 and so does a mandatory context that Google Drive fails to serve transiently, a few
-times with a growing delay, before it returns to the orchestrator.
+times with a growing delay, before it returns to the orchestrator. A task text
+that could not be built is retried the same way up to three times. Then MAIN asks
+the owner, and any other card stops with the reason.
+
+An orchestrator prompt lists every reply on the card that no started turn has
+read, however long the turn waited in the queue. Long or many replies are cut
+with a note that names the comments. A recorded commit decision closes the card
+only after a turn has read the replies of a person.
 
 The board counts returns until the audit passes. At
 `automation.orchestratorReturnCap` (default 8), the next failed attempt stops
