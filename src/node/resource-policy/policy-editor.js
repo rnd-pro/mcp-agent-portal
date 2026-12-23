@@ -22,7 +22,7 @@ import { consultationPolicyErrors, resolveConsultation } from '../../../packages
 import { resolveRoute } from './resolve-route.js';
 import { contextBudgetErrors, resolveContextBudget } from './context-budget.js';
 import { delegationLimitTable, delegationPolicyErrors, resolveTechnicalContextPolicy } from './delegation-policy.js';
-import { runLimitMap } from './run-limit-map.js';
+import { BOARD_STAGES, runLimitMap } from './run-limit-map.js';
 import { executorPolicyErrors, resolveExecutorPolicy } from './executor-capabilities.js';
 
 /**
@@ -113,6 +113,7 @@ function premiumRolePolicyErrors(modelRouting) {
     let label = `modelRouting.premiumRoles.${role}`;
     for (let stage of entry.stages) {
       if (!Object.hasOwn(routing.stages, stage)) errors.push(`${label}.stages: unknown stage "${stage}"`);
+      else if (!BOARD_STAGES.includes(stage)) errors.push(`${label}.stages: "${stage}" never uses a role approval, only stages the board starts do (${BOARD_STAGES.join(', ')})`);
     }
     for (let model of entry.models) {
       if (exactModel('claude', model, routing) !== model) errors.push(`${label}.models: "${model}" is an alias, not an exact model id`);
@@ -289,7 +290,8 @@ export function savePolicyDocument(update) {
 
 /**
  * The effective route of every stage that runs a model, for one project, role and task context, with
- * the layer of each value and Agent Pool's verdict on it (the same check it applies at launch).
+ * the layer of each value and Agent Pool's verdict on it (the same check it applies at launch). A board stage
+ * is shown as if the board had resolved the role for it (its recorded role choice or a connected agent).
  *
  * @param {object} [context]
  * @param {string|null} [context.projectId]
@@ -310,7 +312,7 @@ export function previewPolicy(context = {}, document = readPolicyDocument()) {
       stage,
       projectId: context.projectId ?? null,
       role: context.role ?? null,
-      approvalRole: context.role ?? null,
+      approvalRole: BOARD_STAGES.includes(stage) ? context.role ?? null : null,
       complexity: context.complexity ?? null,
       provider: context.provider ?? null,
       model: context.model ?? null,

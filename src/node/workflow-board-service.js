@@ -113,6 +113,7 @@ import { getStateGraph } from './state-graph.js';
 import { RESTART_CAP, cardOrdering, isUndecided, orderingRefusal, restartCapAdvice } from './workflow-card-ordering.js';
 import { getTeamMemoryRoot } from '../../packages/agent-pool-mcp/src/runtime/paths.js';
 import { classifyAdmissionRefusal, isHostWideRefusal, withMissingCliRetry } from './admission-refusal.js';
+import { isRecordId, withoutPrototypeKeys } from '../iso/safe-keys.js';
 import { isDeterministicStage, workItemRoutingArgs } from './workflow-model-routing.js';
 import { ROLE_REFUSALS, changedCriteriaOf, mergeRoleChoice, normalizeRoleChoice, resolveStageRole, reworkContinuity, reworkDeltaBrief, workAnswerBlock } from './workflow-stage-roles.js';
 import { boardDelegationLimits, recordedSpend, rootConvergenceLimits, skipsPlanning } from './workflow-delegation.js';
@@ -540,11 +541,10 @@ function workflowBoardCliFallback(projectRoot) {
 }
 
 function mergeDefined(current, updates) {
-  let next = { ...current };
-  for (let [key, value] of Object.entries(updates)) {
-    if (value !== undefined) next[key] = value;
-  }
-  return next;
+  return {
+    ...current,
+    ...Object.fromEntries(Object.entries(updates).filter(([, value]) => value !== undefined)),
+  };
 }
 
 function asObject(value) {
@@ -560,6 +560,19 @@ function withCanonicalRights(input) {
     if (given.length) next[field] = given.map(name => input[name]).find(value => value !== null) ?? null;
   }
   return next;
+}
+
+// The input with canonical rights fields, without those of a wrong type: another reader could turn a list or a
+// number into a different value than the one that was checked.
+function acceptedRights(input) {
+  let next = withCanonicalRights(input);
+  let refused = Object.keys(CARD_RIGHTS_FIELDS).filter((field) => {
+    let value = next[field];
+    if (value === undefined || value === null) return false;
+    return field === 'modelAuthorization' ? typeof value !== 'object' || Array.isArray(value) : typeof value !== 'string';
+  });
+  for (let field of refused) delete next[field];
+  return { input: next, refused };
 }
 
 function rightsValue(field, value) {
@@ -1684,7 +1697,7 @@ export function createWorkflowBoardService(opts = {}) {
   function getCard(cardId) {
     let id = textOrNull(cardId);
     if (!id) throw new Error('Workflow card id is required.');
-    let card = stateGraph.get(`workflowCards/${id}`);
+    let card = isRecordId(id) ? stateGraph.get(`workflowCards/${id}`) : null;
     if (!card) throw new Error(`Workflow card not found: ${id}`);
     return clone(card);
   }
@@ -1768,7 +1781,8 @@ export function createWorkflowBoardService(opts = {}) {
 
   function createOrUpdateCard(input = {}, principal = resolvePrincipal()) {
     let actor = principal.label;
-    input = withCanonicalRights(input);
+    let accepted = acceptedRights(withoutPrototypeKeys(input));
+    input = accepted.input;
     let id = textOrNull(input.id ?? input.cardId ?? input.card_id) ?? nextId(makeId, 'card');
     let current = stateGraph.get(`workflowCards/${id}`);
     let boardId = textOrNull(input.boardId ?? input.board_id ?? current?.boardId)
@@ -1792,8 +1806,10 @@ export function createWorkflowBoardService(opts = {}) {
     let bodyGate = gate(daemonWrite ? 'daemon.bookkeeping' : 'card.write', principal, { boardId: board.id, cardId: id });
     if (!bodyGate.ok) return { ...bodyGate, board, card: current ? clone(current) : null, checks: getChecks(id) };
 
+    let parentCardId = textOrNull(input.parentCardId ?? input.parent_card_id);
+    if (parentCardId && !isRecordId(parentCardId)) throw new Error(`Workflow card parent "${parentCardId}" is not a card id.`);
     // Work under the discussion card would send its results into that card.
-    if (textOrNull(input.parentCardId ?? input.parent_card_id) === DISCUSSION_CARD_ID) {
+    if (parentCardId === DISCUSSION_CARD_ID) {
       return {
         ...protectedCardRefusal('The improvement proposals card has no child cards: approve an item to create its task.'),
         board,
@@ -1807,12 +1823,12 @@ export function createWorkflowBoardService(opts = {}) {
     // body write proceeds. `proposedLane` is advisory unless applied by a board-author here. The
     // daemon does not author rights — it never reaches this branch with a rights change in practice.
     let requestedRights = daemonWrite ? [] : changedRightsFields(input, current);
-    let deniedRights = [];
+    let deniedRights = accepted.refused;
     let scrubbedInput = input;
     if (requestedRights.length) {
       let rightsGate = gate('policy.author', principal, { boardId: board.id, cardId: id });
       if (!rightsGate.ok) {
-        deniedRights = requestedRights;
+        deniedRights = [...deniedRights, ...requestedRights];
         scrubbedInput = { ...input };
         for (let field of requestedRights) delete scrubbedInput[field];
       }
@@ -2879,8 +2895,9 @@ export function createWorkflowBoardService(opts = {}) {
     return action === 'execute' || action === 'audit' ? action : null;
   }
 
-  // The role a standing model approval may apply to: the role this board resolved for the stage, from the agents
-  // connected to it or the recorded role choice. A name taken from the card or the call alone gives none.
+  // The role a standing model approval may apply to: the recorded role choice of the orchestrator, else an agent
+  // the board connects to the stage column. Another name from the card (its own automation included) or the call
+  // gives none.
   function stageApprovalRole(automation, stageRole) {
     let connected = stageRole?.source === 'orchestrator' || stageAgentCandidates(automation).includes(stageRole?.agent);
     return connected ? stageRole.agent : null;
@@ -10388,6 +10405,7 @@ export function createWorkflowBoardService(opts = {}) {
 
   async function createWorkItem(args = {}, context = {}) {
     let principal = resolvePrincipal(context);
+    args = withoutPrototypeKeys(args);
     // A new work item without a project (a tracker task, an intake without one) belongs to the
     // registered project of the repository it runs in, the board's project root when it names none.
     let cardId = textOrNull(args.id ?? args.cardId ?? args.card_id);
@@ -10479,6 +10497,7 @@ export function createWorkflowBoardService(opts = {}) {
 
   function updateWorkItem(args = {}, context = {}) {
     let principal = resolvePrincipal(context);
+    args = withoutPrototypeKeys(args);
     let cardId = normalizeCardId(args);
     // Accept the patch either nested under `patch` or as top-level content fields (parity with
     // create_item). Without this, a top-level `{cardId, domain}` was silently ignored.
@@ -10572,6 +10591,7 @@ export function createWorkflowBoardService(opts = {}) {
 
   async function decomposeWorkItem(args = {}, context = {}) {
     let principal = resolvePrincipal(context);
+    args = withoutPrototypeKeys(args);
     let cardId = normalizeCardId(args);
     let decomposeGate = gate(
       isDaemonPrincipal(principal) ? 'daemon.bookkeeping' : 'card.write',
@@ -10603,11 +10623,12 @@ export function createWorkflowBoardService(opts = {}) {
     let currentWaveSeq = (Number(parent.metadata?.decomposeWaveSeq) || 0) + 1;
     let authorsPolicy = gate('policy.author', principal, { boardId: board.id, cardId }).ok;
     let deniedRights = [];
-    let children = childItemsFromArgs(args).map((item) => {
+    let children = childItemsFromArgs(args).map((given) => {
+      let { input: item, refused } = acceptedRights(given);
+      deniedRights.push(...refused);
       if (!authorsPolicy) {
-        let { modelAuthorization, model_authorization: snakeAuthorization, ...allowed } = item;
-        if (normalizeModelAuthorization(modelAuthorization ?? snakeAuthorization)) deniedRights = ['modelAuthorization'];
-        item = allowed;
+        if (normalizeModelAuthorization(item.modelAuthorization)) deniedRights.push('modelAuthorization');
+        delete item.modelAuthorization;
       }
       let childContext = textArray(item.context);
       let childRoutingHints = textArray(item.routingHints ?? item.routing_hints);
@@ -10819,7 +10840,7 @@ export function createWorkflowBoardService(opts = {}) {
       childCardIds: children.map(child => child.id),
       parentClosed: parentCloses,
       drivenChildren,
-      ...(deniedRights.length ? { deniedRightsFields: deniedRights } : {}),
+      ...(deniedRights.length ? { deniedRightsFields: uniqueArray(deniedRights) } : {}),
     };
   }
 
@@ -12319,7 +12340,7 @@ export function createWorkflowBoardService(opts = {}) {
 
     let prepared = await prepareDelegateTaskCall(pm, 'delegate_task', delegateArgs, {
       source: WORKFLOW_SOURCE,
-      approvalRole: stageApprovalRole(cardStageAutomation(board, card), run.roleRouting),
+      approvalRole: stageApprovalRole(columnAutomation(board, stageColumnId(board, card)), run.roleRouting),
       stateGraph,
       orchestration,
       ...(projectSession && projectSession.record.key !== MAIN_SCOPE ? {

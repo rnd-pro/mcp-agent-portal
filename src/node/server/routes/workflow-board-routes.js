@@ -1,8 +1,13 @@
 import { getWorkflowBoardService } from '../../workflow-board-service.js';
 import { isLocalRequest } from '../network-auth.js';
 import { derivePrincipal } from '../principal.js';
-import { json, parseBody } from './http.js';
+import { json, parseBody as parseJsonBody } from './http.js';
+import { withoutPrototypeKeys } from '../../../iso/safe-keys.js';
 import { createImprovementProposalRoutes } from './improvement-proposal-routes.js';
+
+async function parseBody(req) {
+  return withoutPrototypeKeys(await parseJsonBody(req));
+}
 
 function routeError(res, error) {
   json(res, { ok: false, error: error.message }, 400);

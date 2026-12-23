@@ -1,3 +1,4 @@
+import { withoutPrototypeKeys } from '../../iso/safe-keys.js';
 import path from 'node:path';
 
 import {
@@ -1283,6 +1284,7 @@ export async function handleWorkflowBoardTool(
     return errorResult(`Unknown workflow board tool: ${toolName}. Use ${WORKFLOW_BOARD_TOOL_NAME}.`);
   }
 
+  args = withoutPrototypeKeys(args);
   let action = String(args.action || '').trim();
   if (action === 'help') return textResult(helpPayload());
 

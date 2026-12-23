@@ -201,6 +201,8 @@ export async function prepareDelegateTaskCall(proxyManager, toolName, args = {},
   if (!isDelegateTool(toolName)) {
     return { args: next, chatId: next.chat_id || next.chatId || null, parentChatId: next.parent_chat_id || next.parentChatId || null, createdChat: null };
   }
+  // Only this function resolves a route; a caller's own would reach Agent Pool with a role it names itself.
+  for (let key of ['route', 'resource_group_routes', 'approvalRole', 'approval_role']) delete next[key];
   let queueArgs = extractGoalQueueArgs(next);
   let requestedPrompt = next.prompt;
 

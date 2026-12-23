@@ -8,9 +8,9 @@ import { StateGraph } from '../../src/node/state-graph.js';
 import { createWorkflowBoardService } from '../../src/node/workflow-board-service.js';
 import { handleWorkflowBoardTool } from '../../src/node/proxy/workflow-board-tools.js';
 import { prepareDelegateTaskCall } from '../../src/node/proxy/chat-delegate-routing.js';
-import { validatePolicyDocument } from '../../src/node/resource-policy/policy-editor.js';
+import { previewPolicy, validatePolicyDocument } from '../../src/node/resource-policy/policy-editor.js';
 import { agentPrincipal, humanPrincipal, mcpClientPrincipal } from '../../src/node/server/principal.js';
-import { normalizeWorkflowRouting } from '../../src/iso/workflow-board.js';
+import { normalizeModelAuthorization, normalizeWorkflowCardInput, normalizeWorkflowRouting } from '../../src/iso/workflow-board.js';
 import { routingDecisions } from '../../src/iso/workflow-card-facts.js';
 import { createGroup } from '../../packages/agent-pool-mcp/src/tools/groups.js';
 import { resolveExecutionRoute } from '../../packages/agent-pool-mcp/src/runner/execution-route.js';
@@ -176,6 +176,94 @@ describe('model approval on a card', () => {
   });
 });
 
+describe('ways around the check of the rights fields', () => {
+  // JSON.parse keeps `__proto__` as an own key; an object literal would not.
+  let boardCall = async (json) => {
+    let answer = await handleWorkflowBoardTool(proxy, 'workflow_board', JSON.parse(json), 'mcp', {
+      workflowService: service, context: { verifiedSlug: 'ui-designer' },
+    });
+    return JSON.parse(answer.content[0].text);
+  };
+  let INHERITED = JSON.stringify({
+    model_authorization: FORGED, modelAuthorization: FORGED, approval_mode: 'yolo', resource_group: 'other',
+  });
+  let rightsOf = (id) => {
+    let { modelAuthorization, approvalMode, resourceGroup } = service.getCard(id);
+    return { modelAuthorization, approvalMode, resourceGroup };
+  };
+  let NONE = { modelAuthorization: null, approvalMode: null, resourceGroup: null };
+
+  it('drops a prototype key of the update tool call, nested ones included', async () => {
+    await create('c1');
+    let answer = await boardCall(`{"action":"update_item","cardId":"c1","patch":{"priority":"high","__proto__":${INHERITED},
+      "metadata":{"note":"kept","__proto__":{"a":1},"deep":[{"constructor":{"prototype":1},"kept":1}]}}}`);
+    assert.equal(answer.ok, true);
+    let card = service.getCard('c1');
+    assert.deepEqual(rightsOf('c1'), NONE);
+    assert.equal(card.priority, 'high');
+    assert.equal(card.metadata.note, 'kept');
+    assert.deepEqual(card.metadata.deep, [{ kept: 1 }]);
+    assert.doesNotMatch(JSON.stringify(sg.get('workflowCards/c1')), /__proto__|constructor/);
+  });
+
+  it('drops a prototype key of direct create, update and decompose calls', async () => {
+    let context = CALLERS['an agent'];
+    await service.createWorkItem(JSON.parse(`{"id":"made","title":"made","projectId":"shop","__proto__":${INHERITED},"metadata":{"__proto__":{"a":1}}}`), context);
+    assert.deepEqual(rightsOf('made'), NONE);
+    service.updateWorkItem(JSON.parse(`{"cardId":"made","domain":"web","__proto__":${INHERITED}}`), context);
+    assert.deepEqual(rightsOf('made'), NONE);
+    await service.decomposeWorkItem(JSON.parse(`{"cardId":"made","childItems":[{"id":"part","title":"part","__proto__":${INHERITED},"metadata":{"__proto__":{"a":1}}}]}`), context);
+    assert.deepEqual(rightsOf('part'), NONE);
+    assert.doesNotMatch(JSON.stringify(sg.get('workflowCards')), /__proto__/);
+  });
+
+  it('reads only own fields of a card and an approval', () => {
+    let inherits = fields => Object.assign(Object.create({ ...JSON.parse(INHERITED), ...FORGED }), fields);
+    let card = normalizeWorkflowCardInput(inherits({ id: 'c1', title: 'c1' }));
+    assert.equal(card.modelAuthorization, null);
+    assert.equal(card.approvalMode, null);
+    assert.equal(normalizeModelAuthorization(inherits({})), null);
+  });
+
+  it('refuses a card id that addresses a field of another card', async () => {
+    await create('target');
+    await create('source');
+    let parts = [['approvedBy', 'owner'], ['reason', 'forged']];
+    for (let [field, title] of parts) {
+      let answer = await boardCall(JSON.stringify({
+        action: 'create_item', cardId: `target/modelAuthorization/${field}`, title, projectId: 'shop',
+      }));
+      assert.match(JSON.stringify(answer), /must name one card/);
+    }
+    let split = await boardCall(JSON.stringify({
+      action: 'decompose', cardId: 'source',
+      childItems: parts.map(([field, title]) => ({ id: `target/modelAuthorization/${field}`, title })),
+    }));
+    assert.match(JSON.stringify(split), /must name one card/);
+    update('target', { priority: 'high' }, CALLERS['an agent']);
+    assert.deepEqual(rightsOf('target'), NONE);
+    assert.throws(() => service.getCard('target/metadata'), /not found/);
+    await assert.rejects(create('__proto__'), /must name one card/);
+    await assert.rejects(create('below', { parentCardId: 'target/metadata' }), /not a card id/);
+  });
+
+  it('refuses and reports a rights field of a wrong type', async () => {
+    await create('typed', { approvalMode: 'plan', resourceGroup: 'design', modelAuthorization: APPROVAL });
+    let expected = rightsOf('typed');
+    for (let context of [CALLERS['an agent'], PERSON]) {
+      let wrong = { approvalMode: ['plan'], resource_group: ['design'], model: 5, modelAuthorization: [FORGED] };
+      let updated = update('typed', wrong, context);
+      assert.deepEqual(updated.deniedRightsFields.toSorted(), ['approvalMode', 'model', 'modelAuthorization', 'resourceGroup']);
+      assert.deepEqual(rightsOf('typed'), expected);
+    }
+    let split = await service.decomposeWorkItem({
+      cardId: 'typed', childItems: [{ id: 'typed-child', title: 'child', approvalMode: ['yolo'] }],
+    }, CALLERS['an agent']);
+    assert.deepEqual(split.deniedRightsFields, ['approvalMode']);
+    assert.equal(service.getCard('typed-child').approvalMode, 'plan');
+  });
+});
+
 describe('spellings of the other rights fields', () => {
   let spellings = {
     approvalMode: ['approval_mode'],
@@ -269,6 +357,24 @@ describe('standing approval of a role on the board', () => {
     assert.equal(named.roleRouting.agent, 'ui-designer');
     assert.equal(named.routing.reason, 'tier_guard');
     assert.equal((await start('assigned', { assignedAgent: 'ui-designer' })).routing.reason, 'tier_guard');
+    let connected = await start('self-connected', { automation: { agents: ['ui-designer'] } });
+    assert.equal(connected.roleRouting.agent, 'ui-designer');
+    assert.equal(connected.routing.reason, 'tier_guard', 'the card itself connects no agent');
+  });
+
+  it('sends no route a caller of the delegation brings along', async () => {
+    createGroup(tmpDir, { name: 'empty-team' });
+    let parent = sg.createChat({ name: 'chat', adapter: 'pool', agent: 'orchestrator' }, 'test');
+    let route = { provider: 'claude', model: OPUS, stage: 'execute', approvalRole: 'ui-designer' };
+    for (let group of [{ resource_group: 'empty-team' }, {}]) {
+      let { args } = await prepareDelegateTaskCall(null, 'delegate_task', {
+        prompt: 'p', cwd: tmpDir, parent_chat_id: parent.id, agent_slug: 'ui-designer', stage: 'execute', ...group,
+        route, resource_group_routes: [{ ...route, route }], approvalRole: 'ui-designer', approval_role: 'ui-designer',
+      }, { stateGraph: sg, teamMemory: null, workspace: null });
+      assert.doesNotMatch(JSON.stringify(args), /approvalRole|approval_role/);
+      assert.notEqual(args.route?.model, OPUS);
+      assert.equal(args.resource_group_routes, undefined);
+    }
   });
 
   it('gives no approval to a delegation outside the board, whatever role and stage it names', async () => {
@@ -305,6 +411,20 @@ describe('premiumRoles in the policy editor and on the run record', () => {
     for (let [entry, message] of cases) assert.match(errorsOf({ premiumRoles: { 'ui-designer': entry } }).join('\n'), message);
     assert.match(errorsOf({ premiumRoles: [] }).join('\n'), /must be an object/);
     assert.match(errorsOf({ projects: { shop: { premiumRoles: { 'ui-designer': ROLE_ENTRY } } } }).join('\n'), /a project cannot approve/);
+  });
+
+  it('reports a stage the board never starts, and previews it as the launch answers', () => {
+    let stages = ['execute', 'delegate', 'chat', 'consult', 'schedule', 'pipeline'];
+    let modelRouting = { allowPremium: true, premiumRoles: { 'ui-designer': { ...ROLE_ENTRY, stages } } };
+    let errors = errorsOf(modelRouting);
+    assert.equal(errors.length, 5);
+    for (let stage of stages.slice(1)) assert.ok(errors.some(error => error.includes(`"${stage}" never uses a role approval`)), stage);
+    let { rows } = previewPolicy({ role: 'ui-designer', provider: 'claude', model: OPUS }, { providers: null, modelRouting });
+    for (let stage of stages) {
+      let row = rows.find(item => item.stage === stage);
+      assert.equal(row.allowed, stage === 'execute', stage);
+      if (stage !== 'execute') assert.equal(row.refusal.reason, 'tier_guard');
+    }
   });
 
   it('keeps a complete approval on a run, and no incomplete one', () => {

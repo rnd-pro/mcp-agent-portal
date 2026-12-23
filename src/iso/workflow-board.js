@@ -1,5 +1,6 @@
 import { normalizeChecklistLoop, normalizeChecklistRound } from './workflow-checklist.js';
 import { newestCardRun, runPauseState } from './workflow-card-facts.js';
+import { isRecordId } from './safe-keys.js';
 
 export const WORKFLOW_BOARD_SCHEMA = 'workflow-board/v2';
 export const WORKFLOW_CARD_SCHEMA = 'workflow-card/v2';
@@ -1407,9 +1408,10 @@ export function normalizeWorkflowRouting(value) {
  */
 export function normalizeModelAuthorization(value) {
   if (!value || typeof value !== 'object') return null;
-  let approvedBy = textOrNull(value.approvedBy ?? value.approved_by);
-  let reason = textOrNull(value.reason);
-  let decision = textOrNull(/** @type {{ decision?: string }} */ (value).decision);
+  let record = /** @type {{ approvedBy?: string, approved_by?: string, reason?: string, decision?: string }} */ ({ ...value });
+  let approvedBy = textOrNull(record.approvedBy ?? record.approved_by);
+  let reason = textOrNull(record.reason);
+  let decision = textOrNull(record.decision);
   return approvedBy && reason ? { approvedBy, reason, ...(decision ? { decision } : {}) } : null;
 }
 
@@ -1881,9 +1883,11 @@ export function normalizeWorkflowChecksInput(input = {}, opts = {}) {
 }
 
 export function normalizeWorkflowCardInput(input = {}, opts = {}) {
+  input = { ...input };
   let now = opts.now ?? Date.now();
   let id = textOrNull(opts.id ?? input.id);
   if (!id) throw new Error('Workflow card requires id.');
+  if (!isRecordId(id)) throw new Error(`Workflow card id "${id}" is invalid: it must name one card, without a slash.`);
   let title = textOrNull(input.title);
   if (!title) throw new Error('Workflow card requires title.');
   // Board-agnostic: the normalizer accepts any non-empty columnId (default `ideas`). It cannot know a
