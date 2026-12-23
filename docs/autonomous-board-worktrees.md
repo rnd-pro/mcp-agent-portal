@@ -19,7 +19,11 @@ eligible for shortened planning can use the original task as the plan.
   The board rechecks authority and gates at successful settlement before
   applying the handoff once. A denied call cannot be replaced by a text directive.
   After the request the turn may move the card only to a column of the requested
-  stage, which keeps the request. Any other move is refused.
+  stage, which keeps the request. Any other move is refused; a turn that ends
+  with `needs_human` or `rejected` gives the request up.
+  In the orchestrate column an open commit decision does not hold the card: a
+  turn that ends without a stage stops it visibly until new input. A recorded
+  decision that cannot close the card gets one more turn, then stops the same way.
 - For a directive-protocol run, end the plan with a standalone
   `NEXT_STAGE: execute` or `NEXT_STAGE: audit`. A quoted example or an instruction
   followed by prose does not start work. An unresolved turn or repeated plan

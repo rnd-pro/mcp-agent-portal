@@ -814,6 +814,7 @@ describe('project orchestrator sessions', () => {
     let refused = await moveByTurn('refused', 'backlog');
     assert.deepEqual([refused.ok, refused.reason], [false, 'stage_request_recorded']);
     assert.match(refused.detail, /would drop the request\. End the turn/);
+    assert.match(refused.detail, /needs_human or WORKFLOW_RESULT: rejected/);
     await settleTurn('refused');
     assert.equal(service.getCard('refused').columnId, 'in-progress');
     assert.equal(service.getCard('refused').metadata.orchestratorBlock ?? null, null);
@@ -843,6 +844,77 @@ describe('project orchestrator sessions', () => {
       assert.deepEqual(card.metadata.commitDecision, held.commitDecision);
       assert.equal(sg.get('workflowChecks/unasked').checks.audit.status, 'passed', 'the audit approval stays');
       assert.equal(pool.calls.filter(call => call.stage === 'execute').length, 0);
+    });
+  }
+
+  function restartService() {
+    service = createWorkflowBoardService({
+      stateGraph: sg,
+      now: () => clock++,
+      makeId: prefix => `${prefix}-${++idSeq}`,
+      projectRoot: tmpDir,
+      proxyManager: pool.proxy,
+      defaultPrincipal: humanPrincipal({ transport: { channel: 'loopback' }, label: 'local-human' }),
+    });
+  }
+
+  // Passes of the board loop, a minute apart. Every turn that runs ends without a stage request.
+  async function ticks(count) {
+    for (let tick = 0; tick < count; tick++) {
+      clock += 60_000;
+      let tasks = new Map(Object.values(sg.get('workflowRuns')).filter(run => run.status === 'running')
+        .flatMap(run => run.taskIds.map(id => [id, {
+          id,
+          status: 'completed',
+          completedAt: clock,
+          events: [{ text: 'WORKFLOW_RESULT: completed' }],
+        }])));
+      await service.reconcileWorkflowRuntimeTasks({ boardId: board.id }, tasks, { drive: true });
+      await wake();
+    }
+  }
+
+  for (let [name, metadata, change, limit, cause] of [
+    ['open', {}, null, 0, 'undecided'],
+    ['open and the turn changed the card after its request', {}, { body: 'Changed scope.' }, 0, 'stage_request_outdated'],
+    ['recorded but does not close the card', {
+      commitDecisionPending: null,
+      commitDecision: {
+        decision: 'no_commit',
+        reason: 'a report',
+        at: 1,
+      },
+    }, null, 1, 'undecided'],
+  ]) {
+    it(`stops a card in the orchestrate column when its commit decision is ${name}`, async () => {
+      await answeredCard('looping', metadata);
+      service.updateWorkflowBoard({ patch: { mode: 'autonomous' }, actor: 'test', reason: 'test' });
+      if (change) {
+        assert.equal(requestStage('looping', 'execute').ok, true);
+        sg.merge('workflowCards/looping', change, 'test');
+      }
+      let held = service.getCard('looping').metadata;
+      let turns = () => service.getRunsForCard('looping').length;
+      let before = turns();
+      await ticks(30);
+      restartService();
+      await ticks(30);
+      let card = service.getCard('looping');
+      assert.ok(turns() - before <= limit, `${turns() - before} more turns`);
+      assert.equal(card.columnId, 'ready');
+      assert.equal(card.metadata.orchestratorBlock?.cause, cause);
+      assert.equal(service.cardWaiting('looping').reason, 'guard', 'the stop is visible');
+      assert.deepEqual(card.metadata.commitDecisionPending, held.commitDecisionPending);
+      assert.deepEqual(card.metadata.commitDecision, held.commitDecision);
+      assert.equal(sg.get('workflowChecks/looping').checks.audit.status, 'passed');
+
+      service.replyToCard({ cardId: 'looping', message: 'Make a new round.' });
+      await wake();
+      assert.ok(turns() - before <= limit + 1);
+      assert.equal(runOf('looping').status, 'running', 'an answer starts a turn');
+      assert.equal(requestStage('looping', 'execute').ok, true);
+      await settleTurn('looping');
+      assert.equal(service.getCard('looping').columnId, 'in-progress');
     });
   }
 

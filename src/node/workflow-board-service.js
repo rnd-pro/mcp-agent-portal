@@ -7916,10 +7916,30 @@ export function createWorkflowBoardService(opts = {}) {
   }
 
   // Whether an open or recorded commit decision owns the next step of a card. In an execute column it does not: the
-  // release tail closes no card there, and no run starts before a stage request replaces the decision.
+  // release tail closes no card there, and no run starts before a stage request replaces the decision. In an
+  // orchestrate column an open one is what the turn had to settle.
   function heldByCommitDecision(board, card) {
-    return Boolean(card.metadata?.commitDecisionPending || card.metadata?.commitDecision)
-      && cardColumnAction(board, card) !== 'execute';
+    let { commitDecisionPending: open, commitDecision: recorded } = asObject(card.metadata);
+    let action = cardColumnAction(board, card);
+    return action === 'orchestrate' ? Boolean(recorded && !open) : Boolean(open || recorded) && action !== 'execute';
+  }
+
+  // A recorded decision that cannot close its card gets one turn to settle it; the same turn again would find the same.
+  async function stopUnclosedDecision(board, card, principal) {
+    let decision = card.metadata?.commitDecision;
+    if (!decision || card.columnId !== columnIdByAction(board, 'orchestrate') || inPlaceTurnDue(board, card)) return false;
+    let turn = getRunsForCard(card.id).at(-1);
+    if (!turn || !isOrchestratorRun(turn) || turn.status !== 'completed' || !(turn.startedAt >= decision.at)) return false;
+    let refusal = await cardDelivery.completionRefusal(card);
+    if (stateGraph.get(`workflowCards/${card.id}`)?.version !== card.version) return true;
+    let detail = `The recorded commit decision does not close the card${refusal ? ` (${refusal.error})` : ''}, and the last turn `
+      + 'named no next step.';
+    let blocked = blockOrchestratorOps(clone(card), detail, principal, now(), {
+      cause: 'undecided',
+      runId: turn.id,
+    });
+    stateGraph.commit(blocked.ops, sourceForPrincipal(principal));
+    return true;
   }
 
   // Whether nothing else owns the next step of a card an orchestrator turn left in place: a person, a commit
@@ -9981,6 +10001,7 @@ export function createWorkflowBoardService(opts = {}) {
           if (card.lifecycle === 'blocked' && !card.metadata?.dependencyDecision) continue;
           // The release tail closes a card whose commit decision still holds; only new input asks for a turn.
           if (!inPlaceTurnDue(board, card) && await closesByDecision(board, card, getRunsForCard(card.id))) continue;
+          if (await stopUnclosedDecision(board, card, principal)) continue;
           if (card.columnId === orchestrateColumnId || inPlaceTurnDue(board, card)) driveSet.add(card.id);
         }
       }
@@ -12429,7 +12450,8 @@ export function createWorkflowBoardService(opts = {}) {
     if (cardColumnAction(ensureBoard(card.boardId), { columnId: toColumnId }) === stage) return { run };
     return {
       refusal: `This turn requested the ${stage} stage, and the board moves the card when the turn ends. A move to `
-        + `"${toColumnId}" would drop the request. End the turn, or move the card to a column of the ${stage} stage.`,
+        + `"${toColumnId}" would drop the request. End the turn, or move the card to a column of the ${stage} stage. To give the request up, `
+        + 'end the turn with WORKFLOW_RESULT: needs_human or WORKFLOW_RESULT: rejected.',
     };
   }
 
