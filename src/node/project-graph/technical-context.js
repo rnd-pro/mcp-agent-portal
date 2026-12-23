@@ -11,9 +11,11 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { git } from '../git-command.js';
+import { changedFiles, sha256, workingRevision } from './content-revision.js';
 import { findConsumers } from './consumers.js';
 import { isSourceFile, scopePath } from './skeleton-focus.js';
+
+export { changedFiles, changedSubmoduleDigests, contentRevision, workingContentRevision, workingRevision } from './content-revision.js';
 
 const SESSION_SCRIPT = fileURLToPath(new URL('./graph-session.js', import.meta.url));
 export const BUNDLED_PROJECT_GRAPH = fileURLToPath(new URL('../../../packages/project-graph-mcp/', import.meta.url));
@@ -50,10 +52,6 @@ export const TECHNICAL_CONTEXT_DEFAULTS = Object.freeze({
   similarThreshold: 80,
 });
 
-function sha256(text) {
-  return crypto.createHash('sha256').update(text).digest('hex');
-}
-
 /**
  * Identify the bundled analyzer by its source bytes, including in desktop copies without Git metadata.
  * An unreadable bundle cannot authorize reuse of a previous result.
@@ -83,92 +81,6 @@ async function analyzerRevision() {
   } catch {
     return null;
   }
-}
-
-/**
- * The revision the findings belong to: HEAD, plus a digest of the uncommitted changes when the tree is
- * dirty (tracked diff and untracked file contents).
- *
- * @param {string} checkout
- * @returns {Promise<{sha: string, dirty: boolean, digest: string|null, key: string}|null>} null outside git
- */
-export async function workingRevision(checkout) {
-  let head = await git(['rev-parse', 'HEAD'], checkout, { timeout: 5000 });
-  if (!head.ok) return null;
-  let sha = head.stdout.trim();
-  let status = await git(['status', '--porcelain=v1', '-z', '--untracked-files=all'], checkout, { timeout: 15_000 });
-  if (!status.ok) return null;
-  if (!status.stdout) {
-    return {
-      sha,
-      dirty: false,
-      digest: null,
-      key: sha,
-    };
-  }
-  let diff = await git(['diff', 'HEAD', '--no-ext-diff', '--binary'], checkout, { timeout: 30_000 });
-  if (!diff.ok) return null;
-  let untracked = status.stdout.split('\0')
-    .filter(entry => entry.startsWith('?? ')).map(entry => entry.slice(3));
-  let contents = await Promise.all(untracked.map(async file => {
-    let location = path.join(checkout, file);
-    try {
-      let stat = await fs.lstat(location);
-      let body = stat.isSymbolicLink() ? await fs.readlink(location) : await fs.readFile(location);
-      return `${file}:${sha256(body)}`;
-    } catch {
-      return null;
-    }
-  }));
-  if (contents.some(content => content === null)) return null;
-  let digest = sha256([status.stdout, diff.stdout, ...contents].join('\0')).slice(0, 12);
-  return {
-    sha,
-    dirty: true,
-    digest,
-    key: `${sha}+${digest}`,
-  };
-}
-
-/**
- * The files changed in a checkout since `baseRef` (committed, staged, unstaged and untracked).
- *
- * @param {string} checkout
- * @param {string|null} baseRef
- * @returns {Promise<string[]>}
- */
-export async function changedFiles(checkout, baseRef) {
-  // A submodule pointer is another repository's change, not a file of this checkout.
-  let diff = await git(['diff', '--name-only', '-z', '--no-renames', '--relative', '--ignore-submodules=all', baseRef || 'HEAD'], checkout, { timeout: 15_000 });
-  let untracked = await git(['ls-files', '-z', '--others', '--exclude-standard'], checkout, { timeout: 15_000 });
-  return [...new Set([diff, untracked].flatMap(result => (result.ok ? result.stdout.split('\0') : [])).filter(Boolean))];
-}
-
-/**
- * The content a branch carries since its fork point: every file changed since `baseSha`, committed or not, with
- * a digest of its current bytes. Unlike workingRevision it does not move when that content is committed, so a
- * review of the same content stays valid across several commits and changes once the content does.
- *
- * @param {string} checkout
- * @param {string|null} baseSha
- * @returns {Promise<string|null>} null when the fork point cannot be resolved
- */
-export async function workingContentRevision(checkout, baseSha) {
-  if (!baseSha) return null;
-  let base = await git(['rev-parse', '--verify', '--quiet', `${baseSha}^{commit}`], checkout, { timeout: 5000 });
-  if (!base.ok) return null;
-  return contentRevision(await changedFiles(checkout, base.stdout.trim()), file => path.join(checkout, file));
-}
-
-/**
- * @param {string[]} files
- * @param {(file: string) => string} locate where the bytes of a file are read
- * @returns {Promise<string>}
- */
-export async function contentRevision(files, locate) {
-  let digests = await Promise.all([...files].sort().map(file => fs.readFile(locate(file))
-    .then(body => `${file}:${sha256(body)}`, () => `${file}:deleted`)));
-  return sha256(digests.join('\0')).slice(0, 12);
 }
 
 /**
