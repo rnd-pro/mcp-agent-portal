@@ -40,7 +40,14 @@ function limitReason(waiting) {
   return `${label}, ${waiting.cause === 'quota' ? 'resets' : 'next try'} ${today ? time : `${day} ${time}`}`;
 }
 
-function cardStatus(service, card, column) {
+/**
+ * What a card itself does or waits for, without the cards below it.
+ * @param {ReturnType<typeof import('../workflow-board-service.js').createWorkflowBoardService>} service
+ * @param {object} card
+ * @param {object} column
+ * @returns {{active: boolean, report: import('./tracker-reports.js').TrackerRunReport}}
+ */
+export function cardStatus(service, card, column) {
   let active = service.getRunsForCard(card.id).some(run => RUNNING_RUN_STATUSES.has(run.status));
   /** @type {import('./tracker-reports.js').TrackerRunReport} */
   let report = { state: 'running' };

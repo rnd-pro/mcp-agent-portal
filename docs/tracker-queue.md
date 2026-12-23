@@ -140,6 +140,7 @@ A start status starts a task or continues it on its card. The start statuses are
 - Without a mapped `startedAt`, a session id on the row marks a started task (unless the session shares its column with the output).
 - A task assigned back to this worker continues on its card with the row's current text. If the card waits for its owner's decision, a start status counts as the answer.
 - Each status-only answer to a waiting task counts once, also when the text did not change.
+- An answer carries the current text of the edited fields and the row and revision it comes from. The task's card gets it. If exactly one open card below asks the owner, since before the answer, and the task's card does not ask itself, that card gets it too and its orchestrator continues. Otherwise only the task's card gets it, with the list of the cards that still wait. A paused card gets no answer until its row resumes. The text is information for the orchestrator; the board derives no permission from it.
 - A paused task that leaves its pause status resumes. A start status also answers the question its row shows, once; text added during the pause belongs to the same answer. Another status only resumes the task.
 - A pause covers every card below the task's card: running stages are asked to suspend at their next safe checkpoint, nothing below starts, and no child card can be created or moved there. Resuming the row lifts only this pause; a card the owner paused separately on the board stays paused.
 

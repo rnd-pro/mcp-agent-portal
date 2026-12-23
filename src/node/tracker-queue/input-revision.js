@@ -124,6 +124,7 @@ export function taskInputFields({ fields, contextFields = [], cardFields = {}, w
  * @property {string[]} [changed] input fields changed by the event
  * @property {string} [status] the row status that caused it
  * @property {string} [assignee]
+ * @property {number} [seenAt] when the poll first saw the edit or the status
  * @property {boolean} [answersDecision] a resume that also answers the decision the row shows
  */
 
@@ -191,6 +192,7 @@ export function detectTaskEvents(options) {
         key: `${entry.taskId}:${statusEvent}:${revision}:${status}:${next.statusEvents}`,
         revision,
         status: task.status,
+        seenAt: now,
         // As above, an edit that is still settling carries the answer itself.
         ...(statusEvent === 'resume' && asksToRun && waitingForDecision && !inputChanged ? {
           answersDecision: true,
@@ -220,6 +222,7 @@ export function detectTaskEvents(options) {
       revision: next.revision,
       fingerprint: snapshot.fingerprint,
       changed,
+      seenAt: entry.pending.firstSeenAt,
     });
   }
   return {

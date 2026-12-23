@@ -8089,6 +8089,8 @@ export function createWorkflowBoardService(opts = {}) {
     // (a routed `completed` — wake-driving, non-re-raising, mirroring a join answer routed to its owner);
     // a non-resolving reply is a routed `discovered` contribution that still wakes the loop once. raisedBy
     // is the HUMAN, so the inbox is no longer an agent-only channel.
+    // Where the relayed answer was written; only the host may state it.
+    let source = isDaemonPrincipal(principal) ? textOrNull(args.source) : null;
     let returnDetail = [comment.optionId ? `Human chose: ${comment.optionId}` : null, comment.body]
       .filter(Boolean).join(' — ') || 'Human reply.';
     let eventId = `reply-${crypto.createHash('sha256').update(`${card.id}:${comment.id}`).digest('hex').slice(0, 24)}`;
@@ -8103,14 +8105,14 @@ export function createWorkflowBoardService(opts = {}) {
       }
     }
     let returnEvent = normalizeWorkflowReturnEvent(
-      { kind: resolve ? 'completed' : 'discovered', detail: returnDetail, payload: { optionId: comment.optionId, answer: comment.body, commentId: comment.id } },
+      { kind: resolve ? 'completed' : 'discovered', detail: returnDetail, payload: { optionId: comment.optionId, answer: comment.body, commentId: comment.id, ...(source ? { source } : {}) } },
       { now: ts, correlationId: card.id, raisedBy: principal.label, eventId, routed: true },
     );
     let metadata = card.metadata && typeof card.metadata === 'object' ? { ...card.metadata } : {};
     metadata.returns = coalesceReturnEvents(metadata.returns, returnEvent);
     metadata.humanAnswer = {
       optionId: comment.optionId, answer: comment.body, at: ts, by: principal.label,
-      commentId: comment.id,
+      commentId: comment.id, ...(source ? { source } : {}),
     };
     releaseOrchestratorBlock(metadata);
     // The person closes the decision: clear the live escalation episode (the routed return remains in the
