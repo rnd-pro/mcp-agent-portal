@@ -260,6 +260,17 @@ function reorderTabs(order) {
   });
 }
 
+// Empty text clears the key: the project is then found by its name again.
+async function editTeamMemoryKey(id) {
+  let key = await uiPrompt(tPortal('tabs.teamMemoryPrompt'), projectById(id)?.teamMemoryKey || '');
+  if (key === null) return;
+  let saved = await tabOperations.run([id], {
+    request: () => postJsonStrict('/api/projects/update', { id, teamMemoryKey: key }),
+    failureKey: 'tabs.teamMemoryFailed',
+  });
+  if (saved) await fetchHistory();
+}
+
 let tabMenu = null;
 
 function showTabMenu(detail) {
@@ -272,6 +283,11 @@ function showTabMenu(detail) {
       label: detail.pinned ? tPortal('tabs.unpin') : tPortal('tabs.pin'),
       icon: 'push_pin',
       action: () => setTabPinned(detail.id, !detail.pinned),
+    },
+    {
+      label: tPortal('tabs.teamMemory'),
+      icon: 'psychology',
+      action: () => editTeamMemoryKey(detail.id),
     },
     {
       label: tPortal('tabs.hide'),

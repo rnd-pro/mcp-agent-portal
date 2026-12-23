@@ -118,7 +118,11 @@ paths changed, commits, pushes without force and opens the link. Implemented in
 
 The permission is an entry directly under the heading `## Agent Permissions` of
 `workspace/<project>/context.md` in Team Memory, for the card's project. Agents
-receive that document with the run. An entry the host accepts has this form:
+receive that document with the run. The folder is the Team Memory workspace set in the
+menu of the project tab. That key decides alone: if its context does not exist, the
+request fails with `project_context_not_found`. Without a key the host looks for the
+registered project name, then the folder name. Only the owner sets the key, on the
+Portal page of this machine. An entry the host accepts has this form:
 
 ```text
 Agent Permissions · Owner <date> · Design previews. Mode: allowed within stated scope. Publish design previews to example/site without approval per preview. Conditions: ... Exclusions: ...

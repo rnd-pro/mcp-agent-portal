@@ -1,7 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { getTeamMemoryRoot } from '../../../packages/agent-pool-mcp/src/runtime/paths.js';
-import { projectWorkspace, shortHash } from './run-preparation.js';
+import { projectWorkspace } from './project-workspace.js';
+import { shortHash } from './run-preparation.js';
 import { cloudTeamMemory } from './team-memory-agents.js';
 
 // A standing permission is an entry the owner wrote into the Agent Permissions section of the project context in Team
@@ -10,7 +11,7 @@ import { cloudTeamMemory } from './team-memory-agents.js';
 // text means is judged by the orchestrator and the audit.
 
 /** @typedef {{ document: string, revision: string|null, quote: string }} ProjectRule */
-/** @typedef {{ missing: 'unknown'|'ambiguous' }} ProjectContextMissing */
+/** @typedef {{ missing: 'unknown'|'ambiguous'|'key' }} ProjectContextMissing */
 
 const SECTION = /^#{1,2} Agent Permissions$/;
 const HEADING = /^(?:#{1,6}(?: |$)|(?:=+|-{2,})$)/;
@@ -73,7 +74,7 @@ async function projectContext(project, memory, root) {
 }
 
 /**
- * @param {{ name?: string|null, path?: string|null }|null} project
+ * @param {import('./project-workspace.js').WorkspaceProject|null} project
  * @param {unknown} quote the whole entry, word for word
  * @param {string} repository `owner/name` the rule has to name
  * @param {{ memory?: ReturnType<typeof cloudTeamMemory>, root?: string|null }} [options] default: the installation's Team Memory

@@ -479,6 +479,35 @@ describe('publication of an audited card preview', () => {
     assert.deepEqual(await find({ name: 'Example Project', path: '/work/example-project' }, permission, ambiguous), { missing: 'ambiguous' });
   });
 
+  it('uses the stored workspace key of a project alone, whatever its name and folder are', async () => {
+    let projectIs = value => stateGraph.commit([{
+      op: 'set',
+      path: 'projects/example',
+      value: {
+        id: 'example',
+        ...value,
+      },
+    }], 'test:project');
+    projectIs({
+      name: 'Example Project',
+      path: '/work/example-project',
+      teamMemoryKey: 'gone-project',
+    });
+    let refused = await ask();
+    assert.equal(refused.error, 'project_context_not_found');
+    assert.match(refused.reason, /set for this card's project has no context/);
+    assert.equal(refused.next, undefined);
+
+    projectIs({
+      name: 'Another Name',
+      path: '/work/renamed-folder',
+      teamMemoryKey: 'example-project',
+    });
+    let answer = await ask();
+    assert.equal(answer.ok, true, answer.reason);
+    assert.equal(published().length, 1);
+  });
+
   it('refuses a card whose project matches no workspace, names the cause and does not ask the owner', async () => {
     stateGraph.commit([{ op: 'set', path: 'projects/example', value: { id: 'example', name: 'Unknown Project' } }], 'test:project');
     let answer = await ask();

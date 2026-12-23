@@ -18,6 +18,7 @@ import { chatSummaries } from '../orchestration/chat-summaries.js';
 import { taskHistory } from '../orchestration/task-history.js';
 import { createChatLifecycle } from '../orchestration/chat-lifecycle.js';
 import { projectTabsFor } from '../project-tabs.js';
+import { workspaceKey } from '../team-memory/project-workspace.js';
 import { projectTabSummary } from '../project-tab-summary.js';
 
 /**
@@ -186,6 +187,11 @@ export function createProjectRoutes(deps = {}) {
       try {
         let { id, ...updates } = await parseBody(req);
         if (!id) return json(res, { error: 'Missing id' }, 400);
+        if ('teamMemoryKey' in updates) {
+          // The key selects the project context whose standing permissions apply, so only the owner may set it.
+          if (localPageWriteRefusal(req)) return json(res, { error: 'Local owner required' }, 403);
+          updates.teamMemoryKey = workspaceKey(updates.teamMemoryKey);
+        }
         let sg = getGraph();
         sg.updateProject(id, updates, 'http');
         if ('archived' in updates || 'archivedAt' in updates) {

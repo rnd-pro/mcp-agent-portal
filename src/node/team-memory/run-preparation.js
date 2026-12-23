@@ -22,6 +22,7 @@ import { estimateTokens } from '../resource-policy/context-budget.js';
 import { skillPath } from './cloud-team-memory.js';
 import { readInOrder } from './document-reads.js';
 import { assignSkills, catalogLine, parseSelectedSkills, skillName } from './skill-assignment.js';
+import { projectWorkspace } from './project-workspace.js';
 import { localAgentSkills, localReferenceDocuments, localSkillBodies, localSkillCatalog, localSkillIndex, localSkillsRoot, optionalSkills, referenceDocuments, section, takeBudget, undeliveredSkillRefusal, unavailableSkillRefusal } from './skill-delivery.js';
 
 const DEFAULT_MAX_BODY_CHARS = 40_000;
@@ -37,7 +38,7 @@ const ORCHESTRATE_STAGES = new Set([
  * @typedef {object} PreparationInput
  * @property {object} args delegate_task arguments after routing (agent_slug, stage, stage_skills, files, cwd,
  *   prompt, route, session_id, model, selected_skills)
- * @property {{ id: string, name?: string|null, path?: string|null }|null} [project]
+ * @property {import('./project-workspace.js').WorkspaceProject|null} [project]
  * @property {{ id?: string|null, title?: string|null, body?: string|null, acceptance?: string[], inputRevision?: number|null }|null} [workItem]
  * @property {object|null} [route] the task's resolved access scope (google-workspace/task-scope.js), verified
  * @property {object|null} [previous] the chat's previous preparation record
@@ -124,46 +125,6 @@ function readGlobalRole(root, relativePath) {
   };
 }
 
-const WORKSPACE_CONTEXT = /^workspace\/([^/]+)\/context\.md$/;
-
-// Names compare by letters and digits only: "Agent Portal" and "agent-portal" name one workspace; nothing else is folded.
-function comparableName(name) {
-  return name.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '-').replace(/^-|-$/g, '');
-}
-
-function matchingKeys(keys, name) {
-  if (keys.includes(name)) return [name];
-  let form = comparableName(name);
-  return form ? keys.filter(key => comparableName(key) === form) : [];
-}
-
-/**
- * The Team Memory workspace of a project. The registered name decides; the folder name of the project path counts only
- * when the name matches no workspace; the folder of cwd counts only without a project record. An ambiguous match ends the
- * search with no workspace, so a folder never picks another project's context.
- * @param {Iterable<string>} paths Team Memory document paths
- * @param {PreparationInput['project']} project
- * @param {string|null} cwd
- * @returns {{ key: string|null, documents: string[], missing: 'unknown'|'ambiguous'|null }}
- */
-export function projectWorkspace(paths, project, cwd) {
-  let available = new Set(paths);
-  let keys = [...available].map(item => item.match(WORKSPACE_CONTEXT)?.[1]).filter(Boolean);
-  let names = project ? [project.name, project.path && path.basename(project.path)] : [cwd && path.basename(cwd)];
-  for (let name of names.filter(Boolean)) {
-    let found = matchingKeys(keys, name);
-    if (found.length > 1) return { key: null, documents: [], missing: 'ambiguous' };
-    if (found.length === 1) {
-      return {
-        key: found[0],
-        documents: [`workspace/${found[0]}/context.md`, `workspace/${found[0]}/focus.md`].filter(item => available.has(item)),
-        missing: null,
-      };
-    }
-  }
-  return { key: null, documents: [], missing: 'unknown' };
-}
-
 /** @typedef {{ reason: string, message: string, transient?: boolean }} PreparationRefusal */
 
 /**
@@ -220,6 +181,7 @@ export async function prepareRunContext(input) {
   let catalog = null;
   let entries = [];
   let contextPaths = [];
+  let storedKeyMissing = false;
 
   try {
     if (!session) {
@@ -246,9 +208,11 @@ export async function prepareRunContext(input) {
       };
       let active = entries.filter(entry => activationMatches(entry, signals));
       let alwaysOn = active.filter(entry => entry.scope === 'global' && entry.path.startsWith('contexts/')).map(entry => entry.path);
+      let workspace = projectWorkspace(catalog.keys(), project, args.cwd ?? null);
+      storedKeyMissing = workspace.missing === 'key';
       contextPaths = [
         ...active.filter(entry => entry.scope !== 'global' && entry.path.startsWith('contexts/')).map(entry => entry.path),
-        ...projectWorkspace(catalog.keys(), project, args.cwd ?? null).documents,
+        ...workspace.documents,
       ];
       assignment = assign(active.filter(item => item.path.startsWith('skills/')).map(item => skillName(item.path)));
 
@@ -414,6 +378,7 @@ export async function prepareRunContext(input) {
     `Role: ${role ?? 'default'}${stage ? `, stage ${stage}` : ''}${revisions[`agents/${role}.md`] ? ` (Team Memory agents/${role}.md rev ${revisions[`agents/${role}.md`]})` : ''}.`,
     `Global role: ${config.globalRole ? `${config.globalRole} (in the team instructions)` : 'not configured in the Portal'}.`,
     project ? `Project: ${project.name ?? project.id}${project.path ? ` (${project.path})` : ''}.` : null,
+    storedKeyMissing ? `Project context missing: Team Memory has no context.md in the workspace "${project.teamMemoryKey}" set for this project.` : null,
     loaded.length || linked.length ? `Project and platform contexts: ${[...loaded.map(item => `${item} (below)`), ...linked.map(item => `${item} (read the original)`)].join('; ')}.` : null,
     `Permissions: tool ceiling ${args.route?.approvalMode ?? args.approval_mode ?? 'default'}${input.orchestrateOnly ? '; orchestrate-only (plan and delegate, no execution)' : ''}${grant ? `; Google ${['docs', 'drive', 'sheets'].map(product => `${product} ${grant[product] ?? 'none'}`).join(', ')}, writes ${grant.write.length ? grant.write.join(', ') : 'none'}${grant.trackerDenied ? ', task trackers denied (intake and reporting go through the Portal)' : ''}, scope ${grant.scope}` : ''}.`,
     list(args.files).length ? `Focus files: ${list(args.files).join(', ')}.` : null,

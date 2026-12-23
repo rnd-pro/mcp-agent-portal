@@ -502,7 +502,7 @@ Agent Portal manages the RND-PRO MCP ecosystem. The core workspace owns `project
 | `/api/projects/open` | POST | Open/activate a project |
 | `/api/projects/close` | POST | Close/deactivate a project |
 | `/api/projects/remove` | POST | Remove a project from history |
-| `/api/projects/update` | POST | Update project metadata |
+| `/api/projects/update` | POST | Update project metadata; `teamMemoryKey` (the Team Memory workspace) only from the Portal page on this machine |
 | `/api/chats` | GET | List all chat sessions |
 | `/api/chats` | POST | Create a new chat session |
 | `/api/chats/get` | POST | Get a specific chat; pass `includeMessages:false` for metadata with `messageCount` only |
@@ -524,7 +524,7 @@ Agent Portal manages the RND-PRO MCP ecosystem. The core workspace owns `project
 | `/api/workflow-board/proposals` | GET | Items of the improvement proposals card, the recording setting and its counters `?since=<ms>`, the state of the tracker rows |
 | `/api/workflow-board/proposals/approve` | POST | Owner approval `{items: [{id, revision}]}`: one task card per item |
 | `/api/workflow-board/proposals/decide` | POST | Owner decision `{id, revision, decision}`: `defer`, `reject` or `reopen` |
-| `/api/state/commit` | POST | Write to StateGraph |
+| `/api/state/commit` | POST | Write to StateGraph, except private roots and `projects` |
 | `/api/lint-file` | POST | Server-side ESLint for a file |
 | `/api/flywheel/stats` | GET | MLOps flywheel statistics |
 | `/api/cli/config` | GET/POST | CLI adapter configuration |

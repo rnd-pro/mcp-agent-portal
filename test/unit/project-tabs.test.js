@@ -4,6 +4,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { PassThrough } from 'node:stream';
 
 import { StateGraph } from '../../src/node/state-graph.js';
 import { createProjectTabs, normalizeGitRemote, projectTabsFor } from '../../src/node/project-tabs.js';
@@ -226,6 +227,50 @@ describe('project tabs: routes', () => {
       await call('POST /api/projects/seen', { id: b });
       assert.equal(typeof sg.get(`projects/${b}`).tab.seenAt, 'number');
       assert.deepEqual((await call('GET /api/projects/tabs/summary')).body, { summary: {} });
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('project tabs: Team Memory workspace key', () => {
+  it('lets only the local portal page set the key and keeps it through a rename', async () => {
+    let dir = fs.mkdtempSync(path.join(os.tmpdir(), 'project-key-'));
+    try {
+      let sg = makeGraph(dir);
+      let routes = createProjectRoutes({ stateGraph: sg });
+      let folder = path.join(dir, 'shop');
+      let { id } = sg.addProject({ name: 'Shop', path: folder });
+      let update = async (body, { site = 'same-origin', address = '127.0.0.1' } = {}) => {
+        let req = Object.assign(new PassThrough(), {
+          headers: {
+            'content-type': 'application/json',
+            ...(site ? { 'sec-fetch-site': site } : {}),
+          },
+          socket: { remoteAddress: address },
+        });
+        let status;
+        let pending = routes['POST /api/projects/update'](req, {
+          writeHead: value => { status = value; },
+          end() {},
+        });
+        req.end(JSON.stringify({ id, ...body }));
+        await pending;
+        return status;
+      };
+      let key = () => sg.get(`projects/${id}`).teamMemoryKey;
+      assert.equal(await update({ teamMemoryKey: 'shop-main' }, { site: 'cross-site' }), 403);
+      assert.equal(await update({ teamMemoryKey: 'shop-main' }, { address: '192.0.2.7' }), 403);
+      assert.equal(await update({ teamMemoryKey: '../other' }), 400);
+      assert.equal(await update({ teamMemoryKey: 7 }), 400);
+      assert.equal(key(), undefined);
+      assert.equal(await update({ teamMemoryKey: ' shop-main ' }), 200);
+      assert.equal(key(), 'shop-main');
+      await update({ name: 'Renamed' }, { site: null });
+      sg.addProject({ name: 'shop', path: folder });
+      assert.equal(key(), 'shop-main');
+      assert.equal(await update({ teamMemoryKey: '' }), 200);
+      assert.equal(key(), null);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
