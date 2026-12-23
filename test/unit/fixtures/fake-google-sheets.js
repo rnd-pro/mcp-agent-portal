@@ -140,13 +140,21 @@ function gridCell(value, computed) {
  * @param {string} options.spreadsheetId
  * @param {string} options.sheet
  * @param {Array<Array<string|number|boolean|object>>} options.grid rows of cell values, row 1 first
+ * @param {Array<Array<string|number>>} [options.history] the rows of a `History` tab; without it the tab is missing
  * @param {string} [options.timeZone]
  * @param {number} [options.rowCount] rows of the tab, filled or not
  * @param {Record<string, 'percent'|'date'|'datetime'>} [options.formats] number format per header name of row 1
  */
-export function createFakeGoogle({ spreadsheetId, sheet, grid, timeZone = 'Etc/UTC', formats = {}, rowCount = 1000 }) {
+export function createFakeGoogle({ spreadsheetId, sheet, grid, history, timeZone = 'Etc/UTC', formats = {}, rowCount = 1000 }) {
   let state = {
     grid: grid.map(row => [...row]),
+    /** The rows of the `History` tab, or null without one. */
+    history: history?.map(row => [...row]) ?? null,
+    /** The `History` tab exists, but reads of it fail. */
+    historyFails: false,
+    /** Called once, just before or just after the next write is stored: another person edits the sheet. */
+    beforeNextWrite: null,
+    afterNextWrite: null,
     rowCount,
     /**
      * The next write: `before` fails with nothing stored, `after` fails with the cells stored; `hang-before` and
@@ -205,7 +213,28 @@ export function createFakeGoogle({ spreadsheetId, sheet, grid, timeZone = 'Etc/U
     };
   }
 
+  let tabNames = () => [
+    sheet,
+    ...(state.history ? ['History'] : []),
+  ];
+
+  let tabProperties = () => tabNames().map((title, index) => ({
+    properties: {
+      sheetId: SHEET_ID + index,
+      title,
+    },
+  }));
+
   function readValues(range) {
+    if (range === '\'History\'') {
+      if (!state.history) throw new Error('Unable to parse range: \'History\'');
+      if (state.historyFails) throw new Error('Internal error encountered.');
+      return {
+        range: `'History'!A1:Z${state.rowCount}`,
+        majorDimension: 'ROWS',
+        values: state.history.map(displayedRow),
+      };
+    }
     if (range !== tab) return rowRange(range);
     return {
       range: `${tab}!A1:${columnLetter(width())}${state.rowCount}`,
@@ -240,13 +269,21 @@ export function createFakeGoogle({ spreadsheetId, sheet, grid, timeZone = 'Etc/U
     };
   }
 
+  function editOnce(when) {
+    let edit = state[when];
+    state[when] = null;
+    edit?.();
+  }
+
   function write(access, literal, cells) {
+    editOnce('beforeNextWrite');
     for (let { row, column, value } of cells) setCell(row, column, value);
     state.writes.push({
       access,
       literal,
       cells,
     });
+    editOnce('afterNextWrite');
   }
 
   function bearer(init) {
@@ -272,14 +309,7 @@ export function createFakeGoogle({ spreadsheetId, sheet, grid, timeZone = 'Etc/U
         properties: {
           timeZone,
         },
-        sheets: [
-          {
-            properties: {
-              sheetId: SHEET_ID,
-              title: sheet,
-            },
-          },
-        ],
+        sheets: tabProperties(),
       },
     }),
     update_spreadsheet(args) {
@@ -481,14 +511,7 @@ export function createFakeGoogle({ spreadsheetId, sheet, grid, timeZone = 'Etc/U
         properties: {
           timeZone,
         },
-        sheets: [
-          {
-            properties: {
-              sheetId: SHEET_ID,
-              title: sheet,
-            },
-          },
-        ],
+        sheets: tabProperties(),
       });
     }
     if (init.method === 'POST' && url.pathname === `/v4/spreadsheets/${spreadsheetId}:batchUpdate`) {
@@ -505,6 +528,19 @@ export function createFakeGoogle({ spreadsheetId, sheet, grid, timeZone = 'Etc/U
           message: 'Requested entity was not found.',
         },
       });
+    }
+    if (init.method === 'GET' && rest === 'values:batchGet') {
+      try {
+        return respond(200, {
+          valueRanges: url.searchParams.getAll('ranges').map(readValues),
+        });
+      } catch (error) {
+        return respond(state.historyFails ? 500 : 400, {
+          error: {
+            message: error.message,
+          },
+        });
+      }
     }
     if (init.method === 'GET' && rest.startsWith('values/')) {
       return respond(200, readValues(decodeURIComponent(rest.slice('values/'.length))));

@@ -92,6 +92,7 @@ Built in:
   "type": "google-sheets",
   "spreadsheetId": "<spreadsheet id from the sheet URL>",
   "sheet": "<tab name>",
+  "historySheet": "History",
   "headerRow": 1,
   "access": "rest"
 }
@@ -99,9 +100,21 @@ Built in:
 
 - The header row names the fields, so `fields` maps roles to header names; every later non-empty row is a task and its row key is the sheet row number. Values are read as displayed; see [cell values](#cell-values) for what is written.
 - Sheets has no conditional write and its values API exposes no revision to compare, so claims use the timed claim-and-verify above, and each write first re-reads the header and the row and writes nothing when the guarded values changed. This detects changes up to the last read. A concurrent edit between that read and the write is still possible.
+- Sheets writes by row number, so after each write the queue reads the row back and checks its task ID. When rows moved in between and the write hit another row, the queue restores the text it replaced there, raises a `write_displaced` alert that names the row and any cell a person must check (a former date or percentage cannot be restored exactly), and writes its own row at the next poll.
+- `historySheet` names the tab for finished rows (default `History`, `""` for none); see [History tab](#history-tab).
 - `access` chooses how the source reaches the sheet, both through the [Google Workspace](google-workspace.md) sign-in: `rest`, the Sheets REST API (the default and the transport for a production queue), or `mcp`, the official Sheets MCP server. The queue stays on REST because of the MCP daily quota: a queue polling over MCP spends the 5,000 Sheets MCP requests a day that the project's agents share, while REST has per-minute limits only. Agents use the MCP servers for document operations whatever the queue's access. Writes are never parsed as input either way: `update_spreadsheet` `updateCells` with `stringValue` or `numberValue` over MCP (`update_values` would parse input like the Sheets UI), `valueInputOption: RAW` over REST. With a service account, `mcp` needs saved approvals (`approvals` in the [Google Workspace](google-workspace.md#service-account-from-vault) settings) for `get_values`, `get_spreadsheet` and `update_spreadsheet`, since Google asks before the account reads or edits a sheet someone else owns.
-- An idle poll is one read; a claim adds about six reads and three writes, and the first write of a time one more read for the time zone. Over MCP every request counts against the daily quota of 5,000 Sheets MCP requests per project (reset at midnight Pacific time; failed calls count): the queue polls at `pollIntervalMs` while the day's budget allows and stretches the interval so its polls leave 30 % of the remaining budget to agents. At 80 % and 100 % of the day's requests the portal raises a `quota_warning` and `quota_exhausted` alert. The MCP servers also have per-minute limits; a refused request (HTTP 429, `quota_exceeded`) is retried at the next poll. REST has per-minute limits only (60 reads a minute per user).
+- An idle poll is one read of both tabs (two reads over MCP, or in a spreadsheet without a history tab); a claim adds about six reads and three writes, and the first write of a time one more read for the time zone. Over MCP every request counts against the daily quota of 5,000 Sheets MCP requests per project (reset at midnight Pacific time; failed calls count): the queue polls at `pollIntervalMs` while the day's budget allows and stretches the interval so its polls leave 30 % of the remaining budget to agents. At 80 % and 100 % of the day's requests the portal raises a `quota_warning` and `quota_exhausted` alert. The MCP servers also have per-minute limits; a refused request (HTTP 429, `quota_exceeded`) is retried at the next poll. REST has per-minute limits only (60 reads a minute per user).
 - The source id (journal, minted task ids) is the spreadsheet id plus the tab name: renaming the tab mints new ids for id-less rows.
+
+### History tab
+
+Move finished rows to a second tab with the same header row to keep the task tab short. Move whole rows (cut and paste, or a script); the queue does not move rows itself.
+
+- The task IDs and task numbers on the history tab stay taken. A row on the task tab that repeats one is not started: it is skipped as `duplicate` and raises a `history_conflict` alert. The same applies to a task that is on both tabs.
+- To reopen a task, move its row back to the task tab, so that it is no longer on the history tab, and set a start status. It continues on its card.
+- A result accepted with a done status counts also when its row is moved before the next poll. Related tasks and dependencies refer to board cards, which do not change when a row moves.
+- A spreadsheet without the tab works as before, and a tab added later is noticed. While an existing history tab cannot be read, or lacks the task ID column, no task is started (skip reason `history_unreadable`, one alert); running tasks go on and write their results.
+- Move a row only after its task has finished: a running task whose row is gone has no row for its result.
 
 ### Cell values
 

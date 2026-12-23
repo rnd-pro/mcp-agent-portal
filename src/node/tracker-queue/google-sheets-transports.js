@@ -45,6 +45,9 @@ export function columnLetter(index) {
  * @typedef {object} SheetsTransport
  * @property {string} access `mcp` or `rest`
  * @property {(range: string) => Promise<{ range?: string, values?: string[][] }>} readRange
+ * @property {(ranges: string[]) => Promise<Array<{ range?: string, values?: string[][] }>>} readRanges fails when one
+ *   of the ranges cannot be read
+ * @property {() => Promise<string[]>} readTabNames
  * @property {(sheet: string, cells: Array<{ row: number, column: number, value: string|number }>) => Promise<void>} writeCells
  *   1-based row and column numbers
  * @property {(ranges: string[], options?: { computed?: boolean }) => Promise<{ rowCount: number, blocks: SheetBlock[] }>} [readCells]
@@ -85,13 +88,29 @@ export function createMcpSheetsTransport({ spreadsheetId, client, usage }) {
     return sheetIds.get(sheet);
   }
 
+  async function readRange(range) {
+    return (await client.callTool('get_values', {
+      spreadsheetId,
+      range,
+    })) ?? {};
+  }
+
   return {
     access: 'mcp',
-    async readRange(range) {
-      return (await client.callTool('get_values', {
+    readRange,
+    async readRanges(ranges) {
+      let answers = [];
+      for (let range of ranges) answers.push(await readRange(range));
+      return answers;
+    },
+    async readTabNames() {
+      let answer = await client.callTool('get_spreadsheet', {
         spreadsheetId,
-        range,
-      })) ?? {};
+        fields: [
+          'sheets.properties.title',
+        ],
+      });
+      return ((answer?.content ?? answer)?.sheets ?? []).map(entry => entry.properties.title);
     },
     async readTimeZone() {
       let answer = await client.callTool('get_spreadsheet', {
@@ -132,11 +151,11 @@ export function createMcpSheetsTransport({ spreadsheetId, client, usage }) {
       });
     },
     pollDelayMs(baseMs) {
-      // An idle poll is one get_values request.
+      // An idle poll reads the task tab and the history tab.
       return usage ? usage.pollDelayMs({
         product: 'sheets',
         baseMs,
-        callsPerPoll: 1,
+        callsPerPoll: 2,
       }) : baseMs;
     },
   };
@@ -182,6 +201,17 @@ export function createRestSheetsTransport({ spreadsheetId, getAccessToken, fetch
     access: 'rest',
     async readRange(range) {
       return api('GET', `${baseUrl}/values/${encodeURIComponent(range)}?valueRenderOption=FORMATTED_VALUE`);
+    },
+    async readRanges(ranges) {
+      let query = new URLSearchParams([
+        ...ranges.map(range => ['ranges', range]),
+        ['valueRenderOption', 'FORMATTED_VALUE'],
+      ]);
+      return (await api('GET', `${baseUrl}/values:batchGet?${query}`)).valueRanges;
+    },
+    async readTabNames() {
+      let data = await api('GET', `${baseUrl}?fields=sheets.properties.title`);
+      return data.sheets.map(entry => entry.properties.title);
     },
     // The grid read names what is a formula; the values API shows a formula and text starting with `=` alike.
     async readCells(ranges, { computed = false } = {}) {

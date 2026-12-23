@@ -16,12 +16,15 @@ import { withFileLock, writeJsonAtomic } from '../ops/file-lock.js';
  *
  * `updateRow`'s `guard` names fields the row must still hold (compared trimmed), so a write never lands on a
  * row that moved or was replaced since it was read; on a mismatch the source throws `RowChangedError` and
- * writes nothing.
+ * writes nothing. A source that writes by position checks afterwards, by `idField`, that the row had not moved in
+ * between: a write that hit another row is taken back and reported as `RowDisplacedError`.
  * @typedef {object} TrackerTaskSource
  * @property {string} id stable identifier of this source (used for the local journal and minted task ids)
  * @property {() => Promise<TrackerRow[]>} listRows
+ * @property {() => Promise<{ rows: TrackerRow[], history: TrackerRow[]|null }>} [listWithHistory] the rows together
+ *   with the finished rows its owner moved away; `history` is null when they exist but could not be read
  * @property {(rowKey: string, patch: Record<string, import('./tracker-rows.js').TrackerCellValue>,
- *   guard?: Record<string, string>) => Promise<void>} updateRow
+ *   guard?: Record<string, string>, idField?: string) => Promise<void>} updateRow
  * @property {(patch: Record<string, import('./tracker-rows.js').TrackerCellValue>, idField: string) =>
  *   Promise<{ rowKey: string, created: boolean }>} [appendRow] adds a row below the last one, unless a row already
  *   holds the patch's `idField` value; writes the patched fields only
@@ -43,6 +46,16 @@ export class RowChangedError extends Error {
   constructor(rowKey, field) {
     super(`Tracker row ${rowKey} changed since it was read (${field}); nothing was written.`);
     this.code = 'row_changed';
+  }
+}
+
+/** The row moved while it was written, so the write hit another row. The message says what became of that row. */
+export class RowDisplacedError extends Error {
+  /** @param {string} message */
+  constructor(message) {
+    super(message);
+    this.code = 'row_changed';
+    this.displaced = true;
   }
 }
 

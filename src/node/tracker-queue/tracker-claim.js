@@ -55,12 +55,13 @@ export function claimedRow(tasks, entry) {
  * @param {() => number} context.now
  * @param {(ms: number) => Promise<void>} context.sleep
  * @param {() => Promise<{ observedAt: number, tasks: TrackerTask[] }>} context.readTasks
+ * @param {(reason: string, message: string, taskId?: string) => void} context.alert
  * @returns {(task: TrackerTask, observedAt: number, token?: string) =>
  *   Promise<{ outcome: string, task?: TrackerTask|null }>}
  */
 export function createClaimWriter(context) {
   let { source, fields, guardFields, owner, leaseTtlMs, settleMs, maxWriteLagMs } = context;
-  let { now, sleep, readTasks } = context;
+  let { now, sleep, readTasks, alert } = context;
 
   /**
    * @param {TrackerTask} task
@@ -87,9 +88,10 @@ export function createClaimWriter(context) {
     }
     if (now() - observedAt > maxWriteLagMs) return { outcome: 'slow_read' };
     try {
-      await source.updateRow(task.rowKey, patch, expected);
+      await source.updateRow(task.rowKey, patch, expected, fields.id);
     } catch (error) {
       if (error.code !== 'row_changed') throw error;
+      if (error.displaced) alert('write_displaced', error.message, task.taskId);
       return { outcome: 'lost' };
     }
     let writeLag = now() - observedAt;
@@ -100,7 +102,7 @@ export function createClaimWriter(context) {
     if (writeLag > maxWriteLagMs) {
       await source.updateRow(fresh.rowKey, {
         [fields.claim]: '',
-      }, rowGuard(fresh, fields, guardFields));
+      }, rowGuard(fresh, fields, guardFields), fields.id);
       return { outcome: 'uncertain' };
     }
     return { outcome: 'won', task: fresh };

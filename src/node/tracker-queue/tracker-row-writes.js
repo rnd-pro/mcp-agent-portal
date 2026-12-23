@@ -63,7 +63,12 @@ export function createRowWriter(context) {
 
   async function writeRow(task, patch) {
     let guard = rowGuard(task, fields, context.guardFields);
-    await source.updateRow(task.rowKey, patch, guard);
+    try {
+      await source.updateRow(task.rowKey, patch, guard, fields.id);
+    } catch (error) {
+      if (error.displaced) alert('write_displaced', error.message, task.taskId);
+      throw error;
+    }
     for (let name of Object.keys(guard)) {
       if (typeof patch[name] === 'string') task.fields[name] = patch[name];
     }

@@ -660,6 +660,403 @@ for (let access of [
     assert.equal(google.records()[0].Session, '');
   });
 
+  const NUMBERED_HEADER = [
+    'Task #',
+    ...HEADER,
+  ];
+
+  function historyRow(values) {
+    return taskRow({
+      'Agent ID': 'worker-1',
+      'Status': 'Done',
+      'Task': 'Finished earlier',
+      ...values,
+    }, NUMBERED_HEADER);
+  }
+
+  function newRow(values) {
+    return historyRow({
+      'Status': 'New',
+      'Task': 'Asked now',
+      ...values,
+    });
+  }
+
+  it('takes no row whose task id or number is on the history tab, in one read per idle poll', async () => {
+    let { google, source } = setup([
+      NUMBERED_HEADER,
+      newRow({
+        'Task ID': 'T-1',
+      }),
+      newRow({
+        'Task ID': 'T-7',
+        'Task #': '#12',
+      }),
+      newRow({
+        'Task ID': 'T-8',
+        'Task #': '13',
+      }),
+    ], {}, {
+      history: [
+        NUMBERED_HEADER,
+        historyRow({
+          'Task ID': 'T-1',
+          'Task #': '11',
+        }),
+        historyRow({
+          'Task ID': 'T-2',
+          'Task #': '12',
+        }),
+      ],
+    });
+    let alerts = [];
+    let runs = dispatcher();
+    let queue = queueFor(source, {
+      dispatcher: runs,
+      onAlert: alert => alerts.push(alert),
+    });
+
+    let result = await queue.poll();
+
+    assert.deepEqual(runs.starts.map(task => task.taskId), [
+      'T-8',
+    ]);
+    assert.deepEqual(result.skipped, [
+      {
+        taskId: 'T-1',
+        rowKey: '2',
+        reason: 'duplicate',
+        duplicateOf: 'history:2',
+      },
+      {
+        taskId: 'T-7',
+        rowKey: '3',
+        reason: 'duplicate',
+        duplicateOf: 'history:3',
+      },
+    ]);
+    assert.deepEqual(alerts.map(alert => [alert.reason, alert.taskId]), [
+      ['history_conflict', 'T-1'],
+      ['history_conflict', 'T-7'],
+    ]);
+    assert.match(alerts[1].message, /as T-2/);
+    assert.equal(google.records()[0].Claim, '');
+
+    google.state.requests.length = 0;
+    google.state.mcpCalls.length = 0;
+    await queue.poll();
+
+    if (access === 'rest') assert.deepEqual(google.state.requests.map(request => request.split('/').at(-1)), ['values:batchGet']);
+    else assert.deepEqual(google.state.mcpCalls, ['get_values', 'get_values']);
+  });
+
+  it('reopens a finished task on its card once its row is back from the history tab', async () => {
+    let { google, source } = setup([
+      HEADER,
+      taskRow({
+        'Task ID': 'T-1',
+        'Agent ID': 'worker-1',
+        'Status': 'New',
+        'Task': 'Reopened later',
+      }),
+    ], {}, {
+      history: [
+        HEADER,
+      ],
+    });
+    let runs = dispatcher();
+    let queue = queueFor(source, {
+      dispatcher: runs,
+      eligibleStatuses: ['New'],
+      claimedPatch: {
+        Status: 'In progress',
+      },
+      donePatch: {
+        Status: 'Done',
+      },
+    });
+    await queue.poll();
+    runs.report = 'done';
+    await queue.poll();
+    google.state.history.push(...google.state.grid.splice(1, 1));
+
+    assert.deepEqual((await queue.poll()).claimed, []);
+
+    google.state.grid.push(...google.state.history.splice(1, 1));
+    assert.deepEqual((await queue.poll()).claimed, []);
+    google.state.grid[1][HEADER.indexOf('Status')] = 'New';
+    runs.report = 'running';
+    let reopened = await queue.poll();
+
+    assert.deepEqual(reopened.claimed, [
+      {
+        taskId: 'T-1',
+        rowKey: '2',
+        sessionId: 'session-T-1',
+      },
+    ]);
+    assert.equal(runs.starts[1].cardId, 'session-T-1');
+    assert.equal(runs.starts[1].revision, 2);
+  });
+
+  it('works without a history tab and sees one that is added later', async () => {
+    let { google, source } = setup([
+      NUMBERED_HEADER,
+      newRow({
+        'Task ID': 'T-1',
+      }),
+    ]);
+    let runs = dispatcher();
+    let queue = queueFor(source, {
+      dispatcher: runs,
+    });
+
+    assert.equal((await queue.poll()).claimed.length, 1);
+    google.state.history = [
+      NUMBERED_HEADER,
+      historyRow({
+        'Task ID': 'T-2',
+      }),
+    ];
+    google.state.grid.push(newRow({
+      'Task ID': 'T-2',
+    }));
+
+    assert.equal((await queue.poll()).skipped[0].duplicateOf, 'history:2');
+    assert.equal(runs.starts.length, 1);
+  });
+
+  it('starts nothing while the history tab cannot be read and still writes results', async () => {
+    let { google, source } = setup([
+      NUMBERED_HEADER,
+      newRow({
+        'Task ID': 'T-1',
+      }),
+    ], {}, {
+      history: [
+        NUMBERED_HEADER,
+      ],
+    });
+    let alerts = [];
+    let runs = dispatcher();
+    let queue = queueFor(source, {
+      dispatcher: runs,
+      donePatch: {
+        Status: 'Done',
+      },
+      onAlert: alert => alerts.push(alert),
+    });
+    await queue.poll();
+    google.state.grid.push(newRow({
+      'Task ID': 'T-2',
+    }));
+    google.state.historyFails = true;
+    runs.report = 'done';
+
+    let result = await queue.poll();
+
+    assert.equal(google.records()[0].Status, 'Done');
+    assert.equal(result.skipped.find(item => item.taskId === 'T-2').reason, 'history_unreadable');
+    assert.equal(runs.starts.length, 1);
+    assert.ok(alerts.some(alert => alert.reason === 'history_unreadable'));
+
+    // Readable, but without the column that names the tasks.
+    google.state.historyFails = false;
+    google.state.history = [
+      ['Finished tasks'],
+      ['T-2'],
+    ];
+    assert.equal((await queue.poll()).skipped[0].reason, 'history_unreadable');
+
+    google.state.history = [
+      NUMBERED_HEADER,
+    ];
+    assert.equal((await queue.poll()).claimed[0].taskId, 'T-2');
+  });
+
+  it('accepts a result whose row went to the history tab before the poll saw its status', async () => {
+    let { google, source } = setup([
+      HEADER,
+      taskRow({
+        'Task ID': 'T-1',
+        'Agent ID': 'worker-1',
+        'Status': 'New',
+        'Task': 'Accepted and moved',
+      }),
+    ], {}, {
+      history: [
+        HEADER,
+      ],
+    });
+    let events = [];
+    let runs = {
+      ...dispatcher(),
+      locate: () => ({
+        card: {
+          sessionId: 'session-T-1',
+          closed: events.length > 0,
+        },
+        problem: null,
+      }),
+      async applyEvent(sessionId, task, event) {
+        events.push([sessionId, event.kind]);
+        return {};
+      },
+    };
+    let queue = queueFor(source, {
+      dispatcher: runs,
+      donePatch: {
+        Status: 'Ready for Review',
+      },
+    });
+    await queue.poll();
+    runs.report = 'done';
+    await queue.poll();
+    let [row] = google.state.grid.splice(1, 1);
+    row[HEADER.indexOf('Status')] = 'Done';
+    google.state.history.push(row);
+
+    await queue.poll();
+    await queue.poll();
+
+    assert.deepEqual(events, [
+      ['session-T-1', 'completion'],
+    ]);
+  });
+
+  function setupMoving(rows = []) {
+    let context = setup([
+      HEADER,
+      taskRow({
+        'Task ID': 'T-1',
+        'Agent ID': 'worker-1',
+        'Task': 'Finishing',
+      }),
+      ...rows,
+    ]);
+    let alerts = [];
+    let runs = dispatcher();
+    let queue = queueFor(context.source, {
+      dispatcher: runs,
+      donePatch: {
+        Status: 'Done',
+      },
+      onAlert: alert => alerts.push(alert),
+    });
+    return {
+      ...context,
+      alerts,
+      runs,
+      queue,
+    };
+  }
+
+  const FOREIGN_CLAIM = 'worker-2@inst-b #0123456789abcdef until 2099-01-01T00:00:00.000Z';
+
+  it('takes back a result that hit another row because rows moved, and writes it to its own row', async () => {
+    let { google, runs, queue, alerts } = setupMoving([
+      taskRow({
+        'Task ID': 'T-2',
+        'Agent ID': 'worker-2',
+        'Status': 'In progress',
+        'Task': 'Someone else works here',
+        'Claim': FOREIGN_CLAIM,
+      }),
+    ]);
+    await queue.poll();
+    let other = [...google.state.grid[2]];
+    runs.report = 'done';
+    google.state.beforeNextWrite = () => {
+      google.state.grid.push(...google.state.grid.splice(1, 1));
+    };
+
+    let result = await queue.poll();
+
+    assert.deepEqual(result.finished, []);
+    assert.deepEqual(google.state.grid[1], other);
+    assert.match(google.records()[1].Claim, /^worker-1@inst-a /);
+    let [alert] = alerts.filter(item => item.reason === 'write_displaced');
+    assert.equal(alert.taskId, 'T-1');
+    assert.match(alert.message, /hit T-2\. Restored there: Claim, Status, Finished, Notification\.$/);
+
+    assert.equal((await queue.poll()).finished.length, 1);
+    assert.equal(google.records()[1].Status, 'Done');
+    assert.equal(google.records()[1].Claim, '');
+    assert.deepEqual(google.state.grid[1], other);
+  });
+
+  it('empties the free row a write hit after the task row moved up', async () => {
+    let { google, runs, queue } = setupMoving();
+    google.state.grid.splice(1, 0, taskRow({
+      'Task ID': 'T-0',
+      'Status': 'Done',
+      'Task': 'Finished before',
+    }));
+    await queue.poll();
+    runs.report = 'done';
+    google.state.beforeNextWrite = () => {
+      google.state.grid.splice(1, 1);
+    };
+
+    await queue.poll();
+
+    assert.deepEqual(Object.values(google.records()[1]).filter(Boolean), []);
+    await queue.poll();
+    assert.equal(google.records()[0].Status, 'Done');
+  });
+
+  it('keeps a claim off a row that took the place of a row without an id', async () => {
+    let { google, source } = setup([
+      HEADER,
+      taskRow({
+        'Agent ID': 'worker-1',
+        'Task': 'No id yet',
+      }),
+    ]);
+    let other = taskRow({
+      'Task ID': 'T-0',
+      'Agent ID': 'worker-2',
+      'Task': 'Inserted above',
+    });
+    google.state.beforeNextWrite = () => {
+      google.state.grid.splice(1, 0, other);
+    };
+    let alerts = [];
+    let runs = dispatcher();
+    let queue = queueFor(source, {
+      dispatcher: runs,
+      onAlert: alert => alerts.push(alert),
+    });
+
+    let result = await queue.poll();
+
+    // The inserted row was never read before, so only a person can tell what its cells held.
+    assert.deepEqual(runs.starts, []);
+    assert.equal(result.skipped[0].reason, 'claim_lost');
+    assert.match(alerts[0].message, /Check there: Claim, Task ID\.$/);
+  });
+
+  it('counts a write as done when its row moved only afterwards', async () => {
+    let { google, runs, queue, alerts } = setupMoving([
+      taskRow({
+        'Task ID': 'T-2',
+        'Task': 'Beside it',
+      }),
+    ]);
+    await queue.poll();
+    runs.report = 'done';
+    google.state.afterNextWrite = () => {
+      google.state.grid.push(...google.state.grid.splice(1, 1));
+    };
+
+    assert.equal((await queue.poll()).finished.length, 1);
+    assert.equal(google.records()[1].Status, 'Done');
+    assert.equal(google.records()[0].Status, '');
+    assert.deepEqual(alerts.map(alert => alert.reason), [
+      'task_done',
+    ]);
+  });
+
   it('claims nothing while a field it writes has no column', async () => {
     let header = HEADER.filter(name => name !== 'Session');
     let { google, source } = setup([

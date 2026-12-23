@@ -226,7 +226,7 @@ export function createTrackerRows(deps) {
     record.sending = texts;
     save(state);
     let guarded = [columns.id, columns.assignee, ...comparedTexts(record.shown, columns).map(([role]) => columns[role])];
-    await source.updateRow(row.rowKey, patch, Object.fromEntries(guarded.filter(Boolean).map(name => [name, row.fields[name] ?? ''])));
+    await source.updateRow(row.rowKey, patch, Object.fromEntries(guarded.filter(Boolean).map(name => [name, row.fields[name] ?? ''])), columns.id);
     record.shown = { ...record.shown, ...texts };
     record.sending = null;
     record.progress = content.progress ?? record.progress;

@@ -6,7 +6,7 @@ import { hostAgentBudget } from '../../../packages/agent-pool-mcp/src/runner/hos
 import { createQueueJournal } from './queue-journal.js';
 import { ownerStageOf } from './owner-stage.js';
 import { claimedRow, createClaimWriter, ownerFields } from './tracker-claim.js';
-import { canonicalTasks } from './canonical-rows.js';
+import { canonicalTasks, historyTasks } from './canonical-rows.js';
 import { createRowWriter } from './tracker-row-writes.js';
 import { createContinuation, isFinished } from './continuation.js';
 import { createRedeliver } from './redeliver.js';
@@ -202,6 +202,23 @@ export function createTrackerQueue(options) {
     };
   }
 
+  // Read once per poll, in the poll's own request.
+  async function readWithHistory() {
+    let { rows, history } = source.listWithHistory ? await source.listWithHistory() : {
+      rows: await source.listRows(),
+      history: [],
+    };
+    return {
+      tasks: rows.map(row => taskFromRow(source.id, row, fields)),
+      archive: historyTasks({
+        history,
+        sourceId: source.id,
+        fields,
+        taskNumberField: options.cardFields?.taskNumber,
+      }),
+    };
+  }
+
   function assignedHere(task) {
     return String(task.fields[fields.assignee] ?? '').trim().toLowerCase() === workerId.toLowerCase();
   }
@@ -243,7 +260,7 @@ export function createTrackerQueue(options) {
   });
 
   let writeClaim = createClaimWriter({
-    source, fields, guardFields, owner, leaseTtlMs, settleMs, maxWriteLagMs, now, sleep, readTasks,
+    source, fields, guardFields, owner, leaseTtlMs, settleMs, maxWriteLagMs, now, sleep, readTasks, alert,
   });
 
   let { journalIntent, restoreIntent, yieldToClaimHolder } = createClaimIntents({
@@ -399,11 +416,25 @@ export function createTrackerQueue(options) {
     result.skipped.push({ taskId: task.taskId, rowKey: task.rowKey, reason });
   }
 
-  async function claimNew(tasks, result, { notOccupying, reserved }) {
+  async function claimNew(tasks, archive, result, { notOccupying, reserved }) {
     let running = journal.active().filter(entry => !notOccupying.has(entry.taskId)).length + reserved;
     let limit = concurrency;
     for (let task of canonicalTasks({ tasks, assignedHere, journal, skipStatuses, result })) {
       noteStatusLeft(task, journal.get(task.taskId));
+      let archived = archive?.holderOf(task);
+      if (archived) {
+        result.skipped.push({
+          taskId: task.taskId,
+          rowKey: task.rowKey,
+          reason: 'duplicate',
+          duplicateOf: `history:${archived.rowKey}`,
+        });
+        if (takenHere(task)) {
+          let message = `Task ${task.taskId} is not started: the history tab already holds ${archived.taskId === task.taskId ? 'this task ID' : `its task number, as ${archived.taskId}`}. Keep the task on one tab only, or give the new row its own ID and number.`;
+          alert('history_conflict', message, task.taskId);
+        }
+        continue;
+      }
       if (!takenHere(task)) continue;
       // A task released by a reassignment is claimed afresh when it comes back (a new ownership check).
       let entry = journal.get(task.taskId);
@@ -421,6 +452,11 @@ export function createTrackerQueue(options) {
       if (intent && !adopted) restoreIntent(intent);
       if (claimsHeld() && !adopted) {
         skip(result, task, 'paused');
+        continue;
+      }
+      if (!archive && !adopted) {
+        skip(result, task, 'history_unreadable');
+        alert('history_unreadable', 'The history tab of the tracker could not be read or has no task ID column. No task is started until it can be read.');
         continue;
       }
       if (!task.title) {
@@ -578,13 +614,15 @@ export function createTrackerQueue(options) {
       try {
         journal.reload();
         let result = emptyResult();
-        let { tasks } = await readTasks();
-        for (let task of tasks) {
-          let unique = tasks.filter(item => item.taskId === task.taskId).length === 1;
+        let { tasks, archive } = await readWithHistory();
+        // The owner may accept a result and move its row to the history before this poll sees the status.
+        let listed = [...tasks, ...(archive?.tasks ?? [])];
+        for (let task of listed) {
+          let unique = listed.filter(item => item.taskId === task.taskId).length === 1;
           if (unique) await applyAcceptance(journal.get(task.taskId), task, result);
         }
         let capacity = await reconcileActive(tasks, result);
-        await claimNew(tasks, result, capacity);
+        await claimNew(tasks, archive, result, capacity);
         return result;
       } finally {
         release();
