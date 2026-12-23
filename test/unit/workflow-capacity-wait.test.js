@@ -405,6 +405,27 @@ describe('workflow board: resource waiting is not failure (F2)', () => {
     assert.equal(service.getCard(card.id).columnId, 'ready');
   });
 
+  it('holds a card whose start was refused after extra usage, also once Agent Pool would admit it again', async () => {
+    let card = readyCard('extra-usage');
+    enqueue(card);
+    pool.answer = refusalResult('❌ claude reported extra usage; charge not confirmed. Task not started.', {
+      reason: 'paid_credits',
+      terminal: true,
+      provider: 'claude',
+      until: null,
+      retryAfterMs: null,
+    });
+    await service.drainWorkflowQueue(board.id, {});
+    assert.equal(service.getCard(card.id).metadata.orchestratorBlock.cause, 'orchestrator_route_refused');
+    assert.equal(entryOf(card.id), null);
+
+    pool.answer = null;
+    clock += 10 * 60_000;
+    await service.drainWorkflowQueue(board.id, {});
+    await service.reconcileWorkflowRuntimeTasks({ boardId: board.id }, new Map(), { drive: true });
+    assert.equal(pool.calls.length, 1, 'nothing is delegated again until new input');
+  });
+
   it('returns an audit whose provider is disabled to the orchestrator instead of re-driving it', async () => {
     let card = readyCard('disabled', { columnId: 'quality-audit', owner: 'qa-engineer' });
     let message = '❌ Provider "codex" is disabled on this installation. Task not started; it will not start on this provider.';
