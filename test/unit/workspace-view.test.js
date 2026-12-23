@@ -96,7 +96,8 @@ test('a workspace read of a MAIN card with an unread completed return writes not
   let before = graph.getSnapshot();
   let { snapshots, stop } = observe(graph, { board: true });
   let shown = () => snapshots.at(-1).board.columns.flatMap(column => column.cards).find(item => item.id === 'main');
-  assert.notEqual(shown().waiting?.reason, 'return', 'the child is still at work');
+  // The board drops a stage return of an earlier version with its next pass; a read shows it and changes nothing.
+  assert.equal(shown().waiting?.reason, 'return');
   assert.deepEqual(graph.getSnapshot(), before);
   let decision = board.columns.find(column => column.automation?.action === 'await_human').id;
   assert.notEqual(decision, first);
