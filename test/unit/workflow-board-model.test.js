@@ -3067,7 +3067,7 @@ priority: high
   });
 
   it('counts a run that only quotes a limit towards the re-engagement cap, not one its provider limited', () => {
-    let settle = (id, detail, providerLimit = null) => {
+    let settle = (id, detail, providerLimit = null, failures = 12) => {
       let { card } = service.createOrUpdateCard({
         title: id,
         columnId: 'in-progress',
@@ -3084,7 +3084,7 @@ priority: high
         lastEscalation: { kind: 'needs_decision', detail },
         attemptCount: 5, firstAt: now - 1000, lastAt: now - 1000, nextAttemptAt: 0, humanEscalated: false,
         lastRunId: 'run-earlier',
-        history: Array.from({ length: 12 }, (_, index) => ({ kind: 'needs_decision', detail, runId: `run-${index}`, at: now - 1000 })),
+        history: Array.from({ length: failures }, (_, index) => ({ kind: 'needs_decision', detail, runId: `run-${index}`, at: now - 1000 })),
       };
       sg.commit([{ op: 'set', path: `workflowCards/${card.id}`, value: { ...stored, metadata: { ...stored.metadata, escalation } } }], 'test');
       service.reconcileWorkflowRuntimeTasks({ boardId: DEFAULT_WORKFLOW_BOARD_ID });
@@ -3093,7 +3093,10 @@ priority: high
     let minutes = ({ nextAttemptAt }) => Math.round((nextAttemptAt - now) / 60_000);
     let limited = settle('limited', 'usage limit', { until: now + 5 * 3_600_000 });
     assert.equal(limited.attemptCount, 4, 'the attempt goes back');
-    assert.equal(minutes(limited), 5, 'Agent Pool holds the next run until the reset');
+    assert.equal(minutes(limited), 60);
+    let brief = [0, 1, 11, 12].map(failures => settle(`brief-${failures}`, 'usage limit', { until: now + 2000 }, failures));
+    assert.deepEqual(brief.map(minutes), [5, 10, 60, 60], 'repeated limits grow the wait');
+    assert.deepEqual(brief.map(item => item.attemptCount), [4, 4, 4, 5], 'short waits spend attempts after the free ones');
     for (let text of ['AssertionError: rate limit middleware should answer 429', 'expected usage limit banner, resets in 9h', 'npm ERR! HTTP 429']) {
       let quoted = settle(`quoted-${text.length}`, text);
       assert.equal(quoted.attemptCount, 5, text);

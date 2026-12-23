@@ -1314,6 +1314,7 @@ export function normalizeWorkflowRouting(value) {
   if (value.deterministic === true) routing.deterministic = true;
   if (value.orchestrateOnly === true) routing.orchestrateOnly = true;
   if (value.readOnly === true) routing.readOnly = true;
+  if (/** @type {{ fallback?: boolean }} */ (value).fallback === true) routing.fallback = true;
   if (/** @type {{ transient?: boolean }} */ (value).transient === true) routing.transient = true;
   // The policy layer of each value (resource policy: global, project, role, stage, task), the ceilings
   // and the run limits the route was checked against.

@@ -39,14 +39,15 @@ export function quotaExhaustion(text, now) {
 }
 
 /**
- * Whether the run was refused or ended by a limit its provider reported (Agent Pool's `providerLimit`). Such an
- * end says nothing about the work, so it spends no attempt of the card. Error text never decides this.
+ * How long the provider that refused or ended the run asked to wait (Agent Pool's `providerLimit`), or null for a run
+ * that ended on anything else. Such an end says nothing about the work. Error text never decides this.
  * @param {{ taskIds?: string[] }} run
  * @param {Map<string, object>|null|undefined} runtimeTasks
- * @returns {boolean}
+ * @returns {number|null} milliseconds from the end of the run
  */
-export function endedOnProviderLimit(run, runtimeTasks) {
-  return Boolean(runtimeTasks instanceof Map && runtimeTasks.get(run?.taskIds?.at(-1))?.providerLimit);
+export function providerLimitWait(run, runtimeTasks) {
+  let task = runtimeTasks instanceof Map ? runtimeTasks.get(run?.taskIds?.at(-1)) : null;
+  return task?.providerLimit ? task.providerLimit.until - (task.completedAt ?? Date.now()) : null;
 }
 
 /**

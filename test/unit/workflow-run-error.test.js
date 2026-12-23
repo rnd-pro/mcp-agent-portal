@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { endedOnProviderLimit, quotaExhaustion, runErrorText, threadBusy } from '../../src/node/workflow-run-error.js';
+import { providerLimitWait, quotaExhaustion, runErrorText, threadBusy } from '../../src/node/workflow-run-error.js';
 
 test('runErrorText takes the first task error and shortens it', () => {
   let tasks = new Map([['a', { status: 'error' }], ['b', { error: `  limit\n${'x'.repeat(600)} ` }]]);
@@ -21,20 +21,20 @@ test('quotaExhaustion holds a card for minutes only, whatever time the text name
   assert.equal(quotaExhaustion('thread-store conflict', now), null);
 });
 
-test('endedOnProviderLimit believes the marker of the newest task, never its text', () => {
+test('providerLimitWait believes the marker of the newest task, never its text', () => {
   let run = { taskIds: ['a', 'b'] };
   let tasks = (first, last) => new Map([['a', first], ['b', last]]);
-  let limit = { providerLimit: { until: 5 } };
-  assert.equal(endedOnProviderLimit(run, tasks({}, limit)), true);
-  assert.equal(endedOnProviderLimit(run, tasks(limit, { error: 'usage limit' })), false);
+  let limit = { completedAt: 2, providerLimit: { until: 5 } };
+  assert.equal(providerLimitWait(run, tasks({}, limit)), 3);
+  assert.equal(providerLimitWait(run, tasks(limit, { error: 'usage limit' })), null);
   for (let error of [
     'AssertionError: rate limit middleware should answer 429',
     'expected usage limit banner to be visible',
     'gh: API rate limit exceeded',
     'toomanyrequests: You have reached your pull rate limit',
     'npm ERR! HTTP 429',
-  ]) assert.equal(endedOnProviderLimit(run, tasks({}, { error })), false, error);
-  assert.equal(endedOnProviderLimit({}, new Map()), false);
+  ]) assert.equal(providerLimitWait(run, tasks({}, { error })), null, error);
+  assert.equal(providerLimitWait({}, new Map()), null);
 });
 
 test('threadBusy asks for a short wait only when the thread is held by another writer', () => {
