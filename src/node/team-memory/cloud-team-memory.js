@@ -14,6 +14,9 @@ const NAMED_DOCUMENT_RE = /(?<![\w./-])(?:skills|workflows|workspace)\/[\w@-]+(?
 const CACHE_TTL_MS = 5 * 60_000;
 const EXPORT_RETRY_BACKOFF_MS = [1000, 3000];
 const EXPORT_REQUEST_TIMEOUT_MS = 60_000;
+// The Markdown export only adds headings, so a run waits for it briefly and a failed one is left alone for a while.
+const HEADINGS_WAIT_MS = 15_000;
+const HEADINGS_RETRY_AFTER_MS = 10 * 60_000;
 const METADATA_RETRY_BACKOFF_MS = [1000];
 const METADATA_REQUEST_TIMEOUT_MS = 10_000;
 
@@ -283,19 +286,22 @@ export function createWorkspaceRevisionReader(workspace, options) {
  * @param {string} [options.metadataCatalog] metadata catalog document URL or id (activation rules)
  * @param {() => number} [options.now]
  * @param {number} [options.ttlMs]
+ * @param {number} [options.headingsWaitMs] how long a preparation waits for an optional Markdown export
  * @returns {{ entryId: string, open: Function,
  *   resolveAgent: (slug: string, resolveOptions?: { stageSkills?: string[],
  *     budget?: import('./skill-delivery.js').BodyBudget }) => Promise<object>,
  *   listAgents: () => Promise<string[]>, agentCards: () => Promise<object[]> }}
  */
 export function createCloudTeamMemory(options) {
-  let { readDocument, readRevision = null, now = Date.now, ttlMs = CACHE_TTL_MS } = options;
+  let { readDocument, readRevision = null, now = Date.now, ttlMs = CACHE_TTL_MS, headingsWaitMs = HEADINGS_WAIT_MS } = options;
   let entryId = documentId(options.entryPoint);
   if (!entryId) throw new TeamMemoryError('not_configured', `The Team Memory entry point "${options.entryPoint}" is not a Google Docs URL or id.`);
   let metadataCatalogId = options.metadataCatalog ? documentId(options.metadataCatalog) : null;
   let scheduleRead = createReadLimiter();
   /** @type {Map<string, { at: number, revision: string|null, value: Promise<string> }>} */
   let cache = new Map();
+  /** @type {Map<string, { at: number, revision: string|null }>} documents whose Markdown export failed or was late */
+  let failedExports = new Map();
 
   function open() {
     /** @type {Map<string, Promise<string|null>>} */
@@ -367,10 +373,7 @@ export function createCloudTeamMemory(options) {
       return catalogValue;
     }
 
-    /**
-     * @param {string} path
-     * @param {'text/plain'|'text/markdown'} [mimeType] Markdown keeps the headings of a formatted document
-     */
+    /** @param {string} path @param {'text/plain'|'text/markdown'} [mimeType] */
     async function documentByPath(path, mimeType = 'text/plain') {
       let id = (await catalog()).get(path);
       if (!id) throw new TeamMemoryError(path.startsWith('agents/') ? 'agent_not_found' : 'skill_not_found', `Team Memory has no document for ${path}.`);
@@ -381,6 +384,39 @@ export function createCloudTeamMemory(options) {
         text: await text(id, mimeType, path),
         revision: (await revisionOf(id)),
       };
+    }
+
+    /**
+     * The Markdown export of a document, which keeps the headings of a formatted one. A late answer is still cached for
+     * the next preparation.
+     * @param {string} path
+     */
+    async function markdownByPath(path) {
+      let id = (await catalog()).get(path);
+      let revision = id ? await revisionOf(id) : null;
+      let failed = failedExports.get(id);
+      if (failed && failed.revision === revision && now() - failed.at < HEADINGS_RETRY_AFTER_MS) {
+        throw new TeamMemoryError('unavailable', 'its Markdown export failed recently.');
+      }
+      let timer;
+      let late = new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new TeamMemoryError('unavailable', `no Markdown export within ${headingsWaitMs} ms.`)), headingsWaitMs);
+      });
+      let read = documentByPath(path, 'text/markdown').then((document) => {
+        failedExports.delete(id);
+        return document;
+      });
+      try {
+        return await Promise.race([read, late]);
+      } catch (error) {
+        failedExports.set(id, {
+          at: now(),
+          revision,
+        });
+        throw error;
+      } finally {
+        clearTimeout(timer);
+      }
     }
 
     async function skillDocument(name) {
@@ -430,6 +466,7 @@ export function createCloudTeamMemory(options) {
       catalog,
       paths: async () => catalogPaths(await entryPoint()),
       documentByPath,
+      markdownByPath,
       skillDocument,
 
       /**

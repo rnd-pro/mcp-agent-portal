@@ -28,7 +28,7 @@ function formatted(markdown) {
   };
 }
 
-function teamMemory(overrides = {}, { failRead = () => false, failRevision = () => false } = {}) {
+function teamMemory(overrides = {}, { failRead = () => false, failRevision = () => false, related = [], ...options } = {}) {
   let texts = {
     'agents/orchestrator.md': `---\nname: orchestrator\nrole: orchestrator\n---\nFor design follow ${CONVEYOR}. See ${ROLE_ONLY} and skills/ui/not-there.md.`,
     'agents/ui-engineer.md': `---\nname: ui-engineer\nrole: executor\n---\nDesign work follows ${CONVEYOR}.`,
@@ -42,7 +42,8 @@ function teamMemory(overrides = {}, { failRead = () => false, failRevision = () 
     ...overrides,
   };
   let metadata = [
-    CONVEYOR, linkOf(CONVEYOR), '---', 'id: design-conveyor', 'scope: provider', 'description: Design stages', '---',
+    CONVEYOR, linkOf(CONVEYOR), '---', 'id: design-conveyor', 'scope: provider', 'description: Design stages',
+    ...(related.length ? ['related_contexts:', ...related.map(path => `- ${path}`)] : []), '---',
     AUDIT, linkOf(AUDIT), '---', 'id: layout-audit', 'scope: provider', 'description: Layout audit', '---',
     PROJECT_SKILL, linkOf(PROJECT_SKILL), '---', 'id: checkout', 'scope: project', 'description: Checkout', '---',
     CONTEXT, linkOf(CONTEXT), '---', 'id: shop', 'scope: project', 'activation:', 'anyText:', '- visual direction',
@@ -56,10 +57,11 @@ function teamMemory(overrides = {}, { failRead = () => false, failRevision = () 
   documents.set(idOf('entry'), Object.keys(texts).map(path => `[${path}](${linkOf(path)})`).join('\n'));
   documents.set(idOf('metadata'), metadata);
   return createCloudTeamMemory({
+    ...options,
     entryPoint: idOf('entry'),
     metadataCatalog: idOf('metadata'),
     readDocument: async (id, mimeType) => {
-      if (failRead(id, mimeType)) throw new Error('403 no access');
+      if (await failRead(id, mimeType)) throw new Error('403 no access');
       let text = documents.get(id);
       return typeof text === 'string' ? text : text[mimeType];
     },
@@ -274,6 +276,49 @@ describe('project context of a run', () => {
       failRead: id => id === idOf(CONTEXT),
     }), limits);
     assert.equal(unreadable.refusal.reason, 'mandatory_context_unavailable');
+  });
+
+  it('waits briefly for a Markdown export and does not ask again right after a failure', async () => {
+    let reads = 0;
+    let time = 0;
+    let memory = teamMemory({
+      [CONTEXT]: formatted(`# Shop\n${sectionsOf(['Landing page', 'Billing', 'History'], 600)}`),
+    }, {
+      now: () => time,
+      headingsWaitMs: 20,
+      failRead: (id, mimeType) => {
+        if (mimeType !== 'text/markdown' || id !== idOf(CONTEXT)) return false;
+        reads++;
+        return reads === 1 ? new Promise(resolve => setTimeout(resolve, 200, true)) : false;
+      },
+    });
+    let partialOf = async () => (await prepare({
+      agent_slug: 'ui-engineer',
+    }, memory, limits)).record.contexts.partial.length;
+    let started = Date.now();
+    assert.equal(await partialOf(), 0);
+    assert.ok(Date.now() - started < 180, 'the run does not wait for the late export');
+    assert.equal(await partialOf(), 0);
+    assert.equal(reads, 1);
+    await new Promise(resolve => setTimeout(resolve, 250));
+    time += 11 * 60_000;
+    assert.equal(await partialOf(), 1);
+    assert.equal(reads, 2);
+  });
+
+  it('gives no notice for a context that a skill already delivers in full', async () => {
+    let { runContext, record } = await prepare({
+      agent_slug: 'ui-engineer',
+      stage: 'execute',
+      stage_skills: ['design-conveyor'],
+    }, teamMemory({
+      [FOREIGN]: 'y'.repeat(2000),
+    }, {
+      related: [FOREIGN],
+    }), limits);
+    assert.deepEqual(record.contexts.linked, []);
+    assert.equal(runContext.split('y'.repeat(2000)).length, 2, 'it is delivered once');
+    assert.doesNotMatch(runContext, /rules were not checked/);
   });
 
   it('recognises rule headings in the wordings in use', async () => {

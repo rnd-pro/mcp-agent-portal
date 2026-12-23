@@ -358,12 +358,13 @@ export async function prepareRunContext(input) {
     }
     refusal ??= undeliveredSkillRefusal(assignment, received);
     if (session) {
-      let documents = await readInOrder([...new Set([...ownPaths, ...otherPaths])], session.documentByPath);
+      let documents = await readInOrder([...new Set([...ownPaths, ...otherPaths])]
+        .filter(item => !loaded.includes(item)), session.documentByPath);
       contexts = await deliverContexts({
         own: documents.filter(document => ownPaths.includes(document.path)),
         others: documents.filter(document => !ownPaths.includes(document.path)),
         references: linkedReferences,
-        readDocument: session.documentByPath,
+        readMarkdown: session.markdownByPath,
         ownBudget: {
           left: config.maxProjectChars ?? config.maxBodyChars ?? DEFAULT_MAX_BODY_CHARS,
         },

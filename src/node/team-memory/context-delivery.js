@@ -72,14 +72,14 @@ function statesPermissions(part) {
  * A document with its headings: a formatted one has them only in its Markdown export. An export that cannot be read
  * leaves the text as it is, because the document is not mandatory in full.
  * @param {ContextDocument} document
- * @param {(path: string, mimeType: 'text/markdown') => Promise<ContextDocument>} readDocument
+ * @param {(path: string) => Promise<ContextDocument>} readMarkdown
  * @returns {Promise<ContextDocument>}
  */
-async function withHeadings(document, readDocument) {
+async function withHeadings(document, readMarkdown) {
   let partCount = text => markdownParts(text).length;
   if (partCount(document.text) > 2) return document;
   try {
-    let exported = await readDocument(document.path, 'text/markdown');
+    let exported = await readMarkdown(document.path);
     let text = exported.text.replace(IMAGE_DATA, '').trim();
     return partCount(text) > partCount(document.text) ? {
       ...document,
@@ -168,10 +168,10 @@ function wholeDocuments(own, budget) {
  * @param {import('./skill-delivery.js').BodyBudget} input.ownBudget
  * @param {import('./skill-delivery.js').BodyBudget} input.othersBudget
  * @param {string} input.task text of the task, which ranks the sections
- * @param {(path: string, mimeType: 'text/markdown') => Promise<ContextDocument>} input.readDocument
+ * @param {(path: string) => Promise<ContextDocument>} input.readMarkdown
  * @returns {Promise<ContextDelivery>}
  */
-export async function deliverContexts({ own, others, references = [], ownBudget, othersBudget, task, readDocument }) {
+export async function deliverContexts({ own, others, references = [], ownBudget, othersBudget, task, readMarkdown }) {
   let delivery = emptyDelivery();
   let load = (document, text, label = '') => {
     delivery.parts.push(section(`${document.path} rev ${document.revision ?? 'unknown'} (${document.link})${label}`, text));
@@ -188,7 +188,7 @@ export async function deliverContexts({ own, others, references = [], ownBudget,
       load(item, item.text);
       continue;
     }
-    let document = await withHeadings(item, readDocument);
+    let document = await withHeadings(item, readMarkdown);
     let { chosen, omitted } = selectSections(document, ownBudget, taskWords);
     let text = chosen.map(part => part.text).join('\n\n');
     if (chosen.length && !omitted.length) {
@@ -220,7 +220,7 @@ export async function deliverContexts({ own, others, references = [], ownBudget,
   }
   for (let item of references) {
     if (delivery.loaded.includes(item.path)) continue;
-    let document = await withHeadings(item, readDocument);
+    let document = await withHeadings(item, readMarkdown);
     tell(document, markdownParts(document.text));
   }
   return delivery;
