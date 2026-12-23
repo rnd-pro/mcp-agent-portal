@@ -71,6 +71,7 @@ import { resolveTaskScope } from './google-workspace/task-scope.js';
 import { prepareDelegateTaskCall } from './proxy/chat-delegate-routing.js';
 import { createWorkspaceDocResultDelivery, resultDocumentOf } from './google-workspace/doc-result-delivery.js';
 import {
+  baseHead,
   branchAheadOfBase,
   cardWorktreeRoot,
   commitWorktree,
@@ -1004,8 +1005,10 @@ export function createWorkflowBoardService(opts = {}) {
     return textOrNull(card?.metadata?.worktree?.path) || cardBaseRepo(card);
   }
 
-  function cardArtifactRevision(card) {
-    return workingContentRevision(cardWorkingDir(card), cardWorktree(card)?.baseSha ?? null);
+  async function cardArtifactRevision(card) {
+    let worktree = cardWorktree(card);
+    let head = worktree ? await baseHead(cardBaseRepo(card), worktree.baseRef) : null;
+    return workingContentRevision(cardWorkingDir(card), worktree?.baseSha ?? null, head);
   }
 
   async function auditArtifactRevision(card) {
@@ -7547,6 +7550,19 @@ export function createWorkflowBoardService(opts = {}) {
     return raisedBy?.status === 'completed';
   }
 
+  // Whether the release tail closes the card for its commit decision now. The decision ended the orchestrator's work, so
+  // a turn that was lost after it leaves nothing to resume.
+  async function closesByDecision(board, card, cardRuns) {
+    if (!releaseTailColumns(board).closeColumnId || !card.metadata?.commitDecision || card.blockers?.length) return false;
+    let flags = normalizeRecoveryFlags(card.recoveryFlags);
+    if (flags.includes('blocked') || flags.includes('recovering')) return false;
+    if (cardRuns.some(run => RUNNING_RUN_STATUSES.has(run.status)) || hasRuntimeAdvanceOwner(card)) return false;
+    return ['audit', 'publish', 'orchestrate'].includes(cardColumnAction(board, card))
+      && !classifyWorkflowGraph(board).isTerminal(card.columnId)
+      && !escalationHoldsDecidedCard(card, cardRuns)
+      && !(await cardDelivery.completionRefusal(card));
+  }
+
   async function driveAutonomousReleaseTail(board, principal, runtimeNow, runtimeTasks) {
     let { auditColumnId, publishColumnId, closeColumnId } = releaseTailColumns(board);
     let advanced = [];
@@ -7583,8 +7599,7 @@ export function createWorkflowBoardService(opts = {}) {
       if (cardRuns.some(run => RUNNING_RUN_STATUSES.has(run.status))) continue;
       // Active recovery (blocked / lost lease / mid-recovery) means the card is not cleanly finished.
       let flags = new Set(normalizeRecoveryFlags(card.recoveryFlags));
-      if (flags.has('blocked') || flags.has('needs_resume') || flags.has('recovering') || (card.blockers?.length)) continue;
-      if (auditHolds(card)) continue;
+      if (flags.has('blocked') || flags.has('recovering') || card.blockers?.length || auditHolds(card)) continue;
       let baseVersion = card.version;
       let cardOps = [];
       let latestCard = clone(card);
@@ -7593,13 +7608,7 @@ export function createWorkflowBoardService(opts = {}) {
       // The orchestrator's commit decision closes the card from whichever column it was returned to (the orchestrate
       // column when the orchestrator woke for it): the decision is the audit's hand-off, not a re-run of the audit.
       // escalationHoldsDecidedCard names the escalations that still hold it.
-      let closeDecision = latestCard.metadata?.commitDecision;
-      let eligible = ['audit', 'publish', 'orchestrate'].includes(cardColumnAction(board, latestCard));
-      if (closeColumnId && closeDecision && eligible
-        && !classifyWorkflowGraph(board).isTerminal(latestCard.columnId)
-        && !hasRuntimeAdvanceOwner(latestCard)
-        && !(await cardDelivery.completionRefusal(latestCard))
-        && !escalationHoldsDecidedCard(latestCard, cardRuns)) {
+      if (await closesByDecision(board, latestCard, cardRuns)) {
         let delivery = await resultDocumentDelivery(board, latestCard, cardRuns, runtimeTasks, principal, runtimeNow);
         if (!delivery.close) {
           cardOps.push(...delivery.ops);
@@ -7621,6 +7630,7 @@ export function createWorkflowBoardService(opts = {}) {
         if (commitCardOps(card.id, baseVersion, cardOps)) closed.push(card.id);
         continue;
       }
+      if (flags.has('needs_resume')) continue;
       // Audit stage — quality-audit → done. Proof-contract: completed != approved, AND separated
       // duty (inv 47). Advance ONLY when the audit floor is signed by a principal who did NOT execute
       // the card: either it is already signed independently (preferred — a human or qa/code-reviewer
@@ -9317,8 +9327,7 @@ export function createWorkflowBoardService(opts = {}) {
           // The release tick starts a card that waits for a dependency.
           if (card.lifecycle === 'blocked' && !card.metadata?.dependencyDecision) continue;
           // The release tail closes a card whose commit decision still holds; only new input asks for a turn.
-          if (card.metadata?.commitDecision && !inPlaceTurnDue(board, card)
-            && !(await cardDelivery.completionRefusal(card))) continue;
+          if (!inPlaceTurnDue(board, card) && await closesByDecision(board, card, getRunsForCard(card.id))) continue;
           if (card.columnId === orchestrateColumnId || inPlaceTurnDue(board, card)) driveSet.add(card.id);
         }
       }

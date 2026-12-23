@@ -147,28 +147,58 @@ export async function changedFiles(checkout, baseRef) {
 /**
  * The content a branch carries since its fork point: every file changed since `baseSha`, committed or not, with
  * a digest of its current bytes. Unlike workingRevision it does not move when that content is committed, so a
- * review of the same content stays valid across several commits and changes once the content does.
+ * review of the same content stays valid across several commits and changes once the content does. It also changes when
+ * the base changes one of those files after the fork point, because the reviewed change then lands on other content.
  *
  * @param {string} checkout
  * @param {string|null} baseSha
+ * @param {string|null} [baseHead] the current commit of the base
  * @returns {Promise<string|null>} null when the fork point cannot be resolved
  */
-export async function workingContentRevision(checkout, baseSha) {
+export async function workingContentRevision(checkout, baseSha, baseHead = null) {
   if (!baseSha) return null;
   let base = await git(['rev-parse', '--verify', '--quiet', `${baseSha}^{commit}`], checkout, { timeout: 5000 });
   if (!base.ok) return null;
-  return contentRevision(await changedFiles(checkout, base.stdout.trim()), file => path.join(checkout, file));
+  let files = await changedFiles(checkout, base.stdout.trim());
+  let drift = await baseDrift(checkout, { baseSha, baseHead, files });
+  return drift && contentRevision(files, file => path.join(checkout, file), drift);
+}
+
+/**
+ * The given files that the base changed after the fork point, with the content the base holds now. A file the base holds
+ * exactly as the checkout does, such as after the merge of the card's own commit, is no drift.
+ *
+ * @param {string} checkout
+ * @param {{ baseSha: string, baseHead: string|null, files: string[] }} change
+ * @returns {Promise<string[]|null>} null when the base cannot be compared
+ */
+export async function baseDrift(checkout, { baseSha, baseHead, files }) {
+  if (!baseHead || baseHead === baseSha || !files.length) return [];
+  let options = ['-z', '--no-renames', '--relative', '--ignore-submodules=all'];
+  let moved = await git(['diff', '--raw', '--no-abbrev', ...options, baseSha, baseHead], checkout, { timeout: 15_000 });
+  if (!moved.ok) return null;
+  let fields = moved.stdout.split('\0');
+  let drift = new Map();
+  for (let index = 0; index + 1 < fields.length; index += 2) {
+    if (files.includes(fields[index + 1])) drift.set(fields[index + 1], fields[index].split(' ')[3]);
+  }
+  if (!drift.size) return [];
+  let differs = await git(['diff', '--name-only', ...options, baseHead], checkout, { timeout: 15_000 });
+  if (!differs.ok) return null;
+  let own = new Set(differs.stdout.split('\0'));
+  return [...drift].filter(([file]) => own.has(file)).map(([file, blob]) => `base:${file}:${blob}`).sort();
 }
 
 /**
  * @param {string[]} files
  * @param {(file: string) => string} locate where the bytes of a file are read
+ * @param {string[]} [drift] see `baseDrift`
  * @returns {Promise<string>}
  */
-export async function contentRevision(files, locate) {
+export async function contentRevision(files, locate, drift = []) {
   let digests = await Promise.all([...files].sort().map(file => fs.readFile(locate(file))
     .then(body => `${file}:${sha256(body)}`, () => `${file}:deleted`)));
-  return sha256(digests.join('\0')).slice(0, 12);
+  return sha256([...digests, ...drift].join('\0')).slice(0, 12);
 }
 
 /**

@@ -5,6 +5,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import { readConfig } from '../config-store.js';
 import { cardAlias } from '../workflow-commit-gate.js';
+import { baseHead } from '../workflow-worktree.js';
 import { previewRequest, snapshotPreview } from './preview-content.js';
 import { PreviewRefusal } from './preview-refusal.js';
 import { createSiteRepository, settingsRefusal } from './site-repository.js';
@@ -230,6 +231,7 @@ export function createCardPreview(deps, {
       let { contentHash, revision, folder } = await snapshotPreview({
         worktreePath: worktree.path,
         baseSha: worktree.baseSha,
+        baseHead: await baseHead(worktree.repoRoot, worktree.baseRef),
         request,
         target: holder,
       });

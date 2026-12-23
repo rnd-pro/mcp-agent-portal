@@ -3,7 +3,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { KEY_PREFIX_RE, LOCAL_ROOTS, TOKEN_SHAPE_RE } from '../chat-events/redaction.js';
 import { git } from '../git-command.js';
-import { changedFiles, contentRevision } from '../project-graph/technical-context.js';
+import { baseDrift, changedFiles, contentRevision } from '../project-graph/technical-context.js';
 import { PUBLIC_CONTENT_PATTERNS } from '../public-content-patterns.js';
 import { isCommitForbiddenPath } from '../workflow-commit-policy.js';
 import { PreviewRefusal } from './preview-refusal.js';
@@ -117,7 +117,7 @@ async function previewFolder(root, folder) {
 
 // The revision an audit records, with the copied bytes in place of the worktree's. A file the audit was not shown as
 // changed has to be the version of the base commit, and no index flag may hide that it is not.
-async function copiedRevision(root, baseSha, folder, copied, target) {
+async function copiedRevision(root, { baseSha, baseHead }, folder, copied, target) {
   let changed = await changedFiles(root, baseSha);
   let tracked = await listFiles(root, ['--cached', '-v'], [folder]);
   let gitDir = await git(['rev-parse', '--absolute-git-dir'], root);
@@ -127,7 +127,9 @@ async function copiedRevision(root, baseSha, folder, copied, target) {
   let differs = diff.stdout.split('\0');
   let unseen = copied.find(file => !changed.includes(file) && (differs.includes(file) || !tracked.includes(`H ${file}`)));
   if (unseen) throw new PreviewRefusal('not_audited', `the audit was not shown this version of the file: ${unseen}`);
-  return contentRevision(changed, file => path.join(file.startsWith(`${folder}/`) ? target : root, file));
+  let drift = await baseDrift(root, { baseSha, baseHead, files: changed });
+  if (!drift) throw new PreviewRefusal('worktree_unreadable', 'the card cannot be compared with its base branch');
+  return contentRevision(changed, file => path.join(file.startsWith(`${folder}/`) ? target : root, file), drift);
 }
 
 /**
@@ -149,10 +151,10 @@ export async function copiedContentHash(dir, { slug, title }) {
 /**
  * Copies the preview folder into `target`, under the same path, and returns the hash its publication is bound to and the
  * revision an audit has to have passed.
- * @param {{ worktreePath: string, baseSha: string, request: ReturnType<typeof previewRequest>, target: string }} input
+ * @param {{ worktreePath: string, baseSha: string, baseHead?: string|null, request: ReturnType<typeof previewRequest>, target: string }} input
  * @returns {Promise<{ contentHash: string, revision: string, folder: string }>}
  */
-export async function snapshotPreview({ worktreePath, baseSha, request, target }) {
+export async function snapshotPreview({ worktreePath, baseSha, baseHead = null, request, target }) {
   let root = await fs.realpath(worktreePath);
   let folder = await previewFolder(root, request.path);
   let [unaudited] = await ignoredFiles(root, [folder]);
@@ -180,7 +182,7 @@ export async function snapshotPreview({ worktreePath, baseSha, request, target }
   if (!copied.length) throw new PreviewRefusal('invalid_path', 'the preview folder is empty');
   return {
     contentHash: await copiedContentHash(path.join(target, folder), request),
-    revision: await copiedRevision(root, baseSha, folder, copied, target),
+    revision: await copiedRevision(root, { baseSha, baseHead }, folder, copied, target),
     folder,
   };
 }

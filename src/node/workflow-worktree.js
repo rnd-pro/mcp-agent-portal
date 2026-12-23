@@ -78,6 +78,21 @@ async function branchExists(repoRoot, branch) {
   return ref.ok;
 }
 
+/**
+ * The current commit of the branch a card was cut from, or of the checkout when it was cut from a detached HEAD.
+ * @param {string} repoRoot
+ * @param {string|null} [baseRef]
+ * @returns {Promise<string|null>} null outside a git repository
+ */
+export async function baseHead(repoRoot, baseRef = null) {
+  if (!repoRoot) return null;
+  for (let ref of [baseRef && !/^[0-9a-f]{40,64}$/.test(baseRef) ? `refs/heads/${baseRef}` : null, 'HEAD']) {
+    let head = ref ? await git(['rev-parse', '--verify', '--quiet', `${ref}^{commit}`], repoRoot, { timeout: 5000 }) : null;
+    if (head?.ok) return head.stdout.trim();
+  }
+  return null;
+}
+
 async function refreshReusableWorktree({ worktreePath, branch, baseRef, baseSha }) {
   if (!baseRef || !baseSha) return false;
   let currentBranch = await git(['rev-parse', '--abbrev-ref', 'HEAD'], worktreePath, { timeout: 5000 });

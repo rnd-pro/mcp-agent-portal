@@ -996,6 +996,61 @@ describe('audit PASS hands a code card to the orchestrator commit decision', () 
     assert.equal(checksOf('decided').audit.status, 'passed', 'the audit evidence is kept');
   });
 
+  it('closes a decided card whose lost turn was left to resume', async () => {
+    createService();
+    await decideInOrchestrateColumn('interrupted');
+    sg.commit([{ op: 'merge', path: 'workflowCards/interrupted', value: { recoveryFlags: ['needs_resume'] } }], 'test:lost');
+
+    assert.equal(await turnsOfDrive('interrupted'), 0, 'the decision was the end of the turn');
+    let card = service.getCard('interrupted');
+    assert.equal(card.columnId, 'done');
+    assert.deepEqual(card.recoveryFlags, []);
+  });
+
+  it('does not leave a decided card alone that the release tail cannot take', async () => {
+    createService();
+    await decideInOrchestrateColumn('recovering');
+    sg.commit([{ op: 'merge', path: 'workflowCards/recovering', value: { recoveryFlags: ['recovering'] } }], 'test:lost');
+
+    assert.equal(await turnsOfDrive('recovering'), 1);
+  });
+
+  it('asks for a new audit when the base changes a file of the audited card, not for other work', async () => {
+    createService();
+    let wtPath = await plantAuditedCard('based');
+    let baseCheckout = path.join(tmpDir, 'base-checkout');
+    gitIn(wtPath, ['worktree', 'add', '-q', baseCheckout, 'main']);
+    let commitOnBase = file => {
+      fs.writeFileSync(path.join(baseCheckout, file), 'from the base\n');
+      gitIn(baseCheckout, ['add', file]);
+      gitIn(baseCheckout, ['commit', '-q', '-m', 'test: base work']);
+    };
+    let card = service.getCard('based');
+    let worktree = {
+      ...card.metadata.worktree,
+      repoRoot: baseCheckout,
+    };
+    fs.writeFileSync(path.join(wtPath, 'change.js'), 'audited\n');
+    sg.commit([{ op: 'set', path: 'workflowCards/based', value: { ...card, metadata: { ...card.metadata, worktree } } }], 'test:repo');
+    plantBoardPass('based', await contentRevisionOf('based'));
+    await drive();
+    commitOnBase('other.js');
+    let decide = () => service.commitCardForCard({
+      cardId: 'based',
+      decision: 'no_commit',
+      reason: 'kept as a file',
+    }, {});
+    commitOnBase('change.js');
+    let refused = await decide();
+    assert.equal(refused.error, 'audit_required');
+    gitIn(baseCheckout, ['reset', '-q', '--hard', 'HEAD~1']);
+    let decided = await decide();
+    assert.equal(decided.ok, true, decided.reason);
+    commitOnBase('change.js');
+    await drive();
+    assert.notEqual(service.getCard('based').columnId, 'done');
+  });
+
   it('gives a decided card back to the orchestrator once its artifact changed', async () => {
     createService();
     let wtPath = await decideInOrchestrateColumn('drifted');

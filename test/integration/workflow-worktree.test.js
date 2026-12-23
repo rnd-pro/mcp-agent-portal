@@ -8,6 +8,7 @@ import path from 'node:path';
 import { workingContentRevision, workingRevision } from '../../src/node/project-graph/technical-context.js';
 import { excludeLocalArtifacts } from '../../src/node/workflow-worktree-excludes.js';
 import {
+  baseHead,
   branchAheadOfBase,
   cardMergeMessage,
   cardWorktreeRoot,
@@ -170,6 +171,31 @@ describe('workflow worktree isolation (real git)', () => {
 
     let next = await provisionWorktree({ repoRoot, worktreeRoot, cardId: 'card-held' });
     assert.equal(next.baseSha, git(['rev-parse', 'HEAD']), 'without a decision the clean checkout follows the base');
+  });
+
+  it('changes the content revision when the base changes a file of the card, but not for its own merged commit', async () => {
+    let c = await provisionWorktree({ repoRoot, worktreeRoot, cardId: 'card-drift' });
+    let revision = async () => workingContentRevision(c.path, c.baseSha, await baseHead(repoRoot, c.baseRef));
+    let commitOnBase = (file, text) => {
+      writeFile(file, text);
+      git(['add', '-A']);
+      git(['commit', '-qm', `change ${file}`]);
+    };
+    writeFile('drift.txt', 'card-change\n', c.path);
+    let audited = await revision();
+    assert.equal(audited, await workingContentRevision(c.path, c.baseSha));
+    commitOnBase('elsewhere.txt', 'other work\n');
+    assert.equal(await revision(), audited, 'other work on the base');
+
+    assert.equal((await commitCard(c, 'card work')).committed, true);
+    git(['merge', '-q', '--no-edit', c.branch]);
+    assert.equal(await revision(), audited, 'the merged commit of the card');
+
+    commitOnBase('drift.txt', 'someone else\n');
+    let drifted = await revision();
+    assert.notEqual(drifted, audited, 'a base commit that changes only the audited file');
+    commitOnBase('elsewhere.txt', 'more\n');
+    assert.equal(await revision(), drifted, 'an audit of the changed base stays valid until the next change');
   });
 
   it('does not reset a reused branch that already contains card commits', async () => {
