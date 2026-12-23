@@ -255,7 +255,7 @@ export function createCardPreview(deps, {
       throw new PreviewRefusal('permission_unreadable', 'the project context in Team Memory cannot be read now, so the permission cannot be checked');
     });
     if (rule) return rule;
-    throw new PreviewRefusal('owner_decision_required', `permission must quote, word for word, one whole Agent Permissions entry of this project's context.md with "Mode: allowed within stated scope" that names ${repository} in its scope; without such an entry ask the owner`);
+    throw new PreviewRefusal('owner_decision_required', `permission must quote, word for word, the whole Agent Permissions entry "Design previews" of this project's context.md with "Mode: allowed within stated scope" that names ${repository} in its scope; without such an entry ask the owner`);
   }
 
   /**

@@ -5,7 +5,7 @@ import { compactRedacted } from '../chat-events/redaction.js';
 import { git as runGit } from '../git-command.js';
 import { runProcessWithWatchdog } from '../ops/process.js';
 import { commitMessageRefusal } from '../workflow-commit-gate.js';
-import { ignoredFiles } from './preview-content.js';
+import { copiedContentHash, ignoredFiles } from './preview-content.js';
 import { PreviewRefusal } from './preview-refusal.js';
 
 // The host's path to a site repository: a temporary checkout of the freshly fetched branch, one change made and checked
@@ -69,8 +69,10 @@ export function createSiteRepository({ git = runGit } = {}) {
    * @returns {Promise<string>} `owner/name`
    */
   async function repositoryName({ checkout }) {
-    let url = await gitOrFail(['remote', 'get-url', '--push', 'origin'], checkout, 'site_unavailable', 'the configured site checkout has no origin');
-    return url.trim().replace(/(?:\.git)?\/*$/, '').split(/[/:]/).slice(-2).join('/');
+    let urls = await gitOrFail(['remote', 'get-url', '--push', '--all', 'origin'], checkout, 'site_unavailable', 'the configured site checkout has no origin');
+    let url = urls.trim();
+    if (url.includes('\n')) throw new PreviewRefusal('site_unavailable', 'the origin of the site checkout pushes to more than one address');
+    return url.replace(/(?:\.git)?\/*$/, '').split(/[/:]/).slice(-2).join('/');
   }
 
   async function fetchBranch({ checkout, branch }) {
@@ -175,6 +177,9 @@ export function createSiteRepository({ git = runGit } = {}) {
     try {
       await gitOrFail(['worktree', 'add', '--detach', dir, base], checkout, 'site_unavailable', 'no clean checkout of the site could be made');
       let link = await runSiteCommand(settings, dir, request);
+      if (request.source && await copiedContentHash(request.source, request).catch(() => null) !== request.contentHash) {
+        throw new PreviewRefusal('copy_changed', 'the copied preview changed while the site command ran; ask again');
+      }
       let [dropped] = await ignoredFiles(dir, own);
       if (dropped) throw new PreviewRefusal('invalid_preview', `the site ignores this file name: ${dropped}`);
       await gitOrFail(['add', '-A'], dir, 'commit_failed', 'the prepared change cannot be staged');

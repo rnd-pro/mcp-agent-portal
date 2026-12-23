@@ -109,14 +109,14 @@ that still holds work. The explicit `commit_card` decisions `finish` and
 A card can prepare a design preview in its worktree: a folder of images or a
 static build. After the audit PASS the orchestrator asks for its publication with
 `commit_card` and `preview: {slug, title, path, permission}`. Agents get no push
-right: the host copies the audited folder, lets the site's own command add it to
-a temporary checkout of the site repository, checks that only the declared paths
-changed, commits, pushes without force and opens the link. Implemented in
+right: the host copies the audited folder, lets the configured site command add
+it to a temporary checkout of the site repository, checks that only the declared
+paths changed, commits, pushes without force and opens the link. Implemented in
 `src/node/preview-publication/`.
 
 ### Permission
 
-The permission is an entry in the section `## Agent Permissions` of
+The permission is an entry directly under the heading `## Agent Permissions` of
 `workspace/<project>/context.md` in Team Memory, for the card's project. Agents
 receive that document with the run. An entry the host accepts has this form:
 
@@ -125,11 +125,16 @@ Agent Permissions · Owner <date> · Design previews. Mode: allowed within state
 ```
 
 `permission` quotes the whole entry word for word. The host refuses the request
-unless the current document holds that entry, its mode is `allowed within stated
-scope` and the text before `Conditions` and `Exclusions` names exactly the site
-repository as `owner/name`. It checks the entry, the settings and the audit again
+unless the current document holds that entry, its title is `Design previews`, its
+mode is `allowed within stated scope` and the text before `Conditions` and
+`Exclusions` names exactly the site repository as `owner/name`. It checks the entry, the settings and the audit again
 right before the push. The quote, document and revision are kept on the card; the
-site commit names document and revision. What else the entry says is judged by the
+site commit names document and revision.
+
+To withdraw the permission, change the mode or remove the entry. Any further
+heading ends the section, and text in code blocks or HTML comments does not count.
+The host checks only this form. It does not see a note such as "suspended" inside
+an entry that keeps `Mode: allowed within stated scope.`; that is left to the
 orchestrator and the audit.
 
 ### Settings
@@ -151,7 +156,7 @@ The feature is off by default. Turn it on per host in `agent-portal.json`:
 ```
 
 - `checkout` is any clone of the site on this host. Its `origin` is the site
-  repository. Only its remote refs are updated; its working tree and branches are
+  repository and has one push address. Only its remote refs are updated; its working tree and branches are
   not used. The host's Git identity and credentials make the push.
 - `paths` lists what one publication may change: files, or folders with a final
   `/`. At least one contains `{slug}`; those belong to one preview.
@@ -172,20 +177,25 @@ dependencies, with only the basic variables of its environment (`PATH`, `HOME`,
 <command> remove --slug=<slug>
 ```
 
+The owner configures this command and trusts it. The host checks which paths it
+changed, not what it generated or what it wrote into a shared file.
+
 - `publish` adds the preview or replaces its earlier version under the same link.
   The page at the link has to contain `<id>`: the host finds the new version by it.
 - `remove` makes the link answer 404 or 410.
-- Both run the site's checks, leave the change uncommitted, change no other
-  preview and print the link as the last line of standard output. Any other exit
-  code than 0 stops the publication; the end of standard error becomes the reason.
+- Both have to run the site's checks, leave the source folder as it is and the
+  change uncommitted, keep other previews and print the link as the last line of
+  standard output. Any other exit code than 0 stops the publication; the end of
+  standard error becomes the reason.
 - Formats, sizes, names and the look of a preview are decided by this command.
 
 ### Behaviour
 
-- The copied bytes must be the audited ones. Symbolic links, files Git ignores or
-  hides with an index flag, keys, email addresses, local paths, local network
-  addresses and private document or share links are refused.
-  Text inside images is not read.
+- The bytes given to the site command must be the audited ones. Symbolic links,
+  files Git ignores or hides with an index flag, keys, email addresses, local
+  paths, local network addresses and private document or share links are refused.
+  The filter finds common forms only and does not replace the audit. Text inside
+  images is not read.
 - The site commit names the card and the content hash. A repeated request finds
   it and publishes nothing twice. When the push fails because the branch moved,
   the next request starts from the new state.

@@ -122,12 +122,28 @@ async function copiedRevision(root, baseSha, folder, copied, target) {
   let tracked = await listFiles(root, ['--cached', '-v'], [folder]);
   let gitDir = await git(['rev-parse', '--absolute-git-dir'], root);
   let diff = await git([`--git-dir=${gitDir.stdout.trim()}`, `--work-tree=${target}`, '--no-optional-locks', '--literal-pathspecs',
-    'diff', '--name-only', '--no-renames', '-z', String(baseSha), '--', folder], target);
+    '-c', 'core.fileMode=false', '-c', 'core.checkStat=default', 'diff', '--name-only', '--no-renames', '-z', String(baseSha), '--', folder], target);
   if (!diff.ok) throw new PreviewRefusal('worktree_unreadable', 'the copied preview cannot be compared with the audited revision');
   let differs = diff.stdout.split('\0');
   let unseen = copied.find(file => !changed.includes(file) && (differs.includes(file) || !tracked.includes(`H ${file}`)));
   if (unseen) throw new PreviewRefusal('not_audited', `the audit was not shown this version of the file: ${unseen}`);
   return contentRevision(changed, file => path.join(file.startsWith(`${folder}/`) ? target : root, file));
+}
+
+/**
+ * The hash a publication is bound to: slug, title and every file of the copied folder.
+ * @param {string} dir
+ * @param {{ slug: string, title?: string }} request
+ * @returns {Promise<string>}
+ */
+export async function copiedContentHash(dir, { slug, title }) {
+  let digest = createHash('sha256').update(JSON.stringify([slug, title]));
+  let entries = await fs.readdir(dir, { recursive: true, withFileTypes: true });
+  let files = entries.filter(entry => !entry.isDirectory()).map(entry => path.relative(dir, path.join(entry.parentPath, entry.name)));
+  for (let file of files.sort()) {
+    digest.update(`\0${file}\0${createHash('sha256').update(await fs.readFile(path.join(dir, file))).digest('hex')}`);
+  }
+  return digest.digest('hex');
 }
 
 /**
@@ -142,7 +158,6 @@ export async function snapshotPreview({ worktreePath, baseSha, request, target }
   let [unaudited] = await ignoredFiles(root, [folder]);
   if (unaudited) throw new PreviewRefusal('not_audited', `Git ignores this file, so the audit did not cover it: ${unaudited}`);
 
-  let digest = createHash('sha256').update(JSON.stringify([request.slug, request.title]));
   let copied = [];
   for (let listed of (await listFiles(root, ['--cached', '--others'], [folder])).sort()) {
     let source = path.join(root, listed);
@@ -158,14 +173,13 @@ export async function snapshotPreview({ worktreePath, baseSha, request, target }
     let binary = (text.match(CONTROL_BYTES)?.length ?? 0) > text.length / 50;
     let hit = contentHit(file) ?? contentHit(text, { binary });
     if (hit) throw new PreviewRefusal('content_refused', `${file} contains: ${hit}`);
-    digest.update(`\0${file}\0${createHash('sha256').update(body).digest('hex')}`);
     await fs.mkdir(path.dirname(path.join(target, listed)), { recursive: true });
     await fs.writeFile(path.join(target, listed), body);
     copied.push(listed);
   }
   if (!copied.length) throw new PreviewRefusal('invalid_path', 'the preview folder is empty');
   return {
-    contentHash: digest.digest('hex'),
+    contentHash: await copiedContentHash(path.join(target, folder), request),
     revision: await copiedRevision(root, baseSha, folder, copied, target),
     folder,
   };

@@ -295,12 +295,21 @@ describe('publication of an audited card preview', () => {
       permission.replace('allowed within stated scope', 'ask before execution'),
       permission.replace('stated scope.', 'stated scope after an answer of the owner.'),
       permission.replace('Conditions:', 'Mode: ask before execution. Conditions:'),
+      permission.replace('Design previews.', 'Releases.'),
+      permission.replace('Design previews.', 'Design previews withdrawn.'),
+      `Other. Mode: prohibited. None.\n\n### Withdrawn\n\nAgent Permissions · Owner 2026-01-02 · ${permission}`,
+      `Other. Mode: prohibited. None.\n\nWithdrawn\n---\n\nAgent Permissions · Owner 2026-01-02 · ${permission}`,
+      `Other. Mode: prohibited. None.\n\n\`\`\`text\nAgent Permissions · Owner 2026-01-02 · ${permission}\n\`\`\``,
+      `Other. Mode: prohibited. None.\n\n~~~~\n~~~\nAgent Permissions · Owner 2026-01-02 · ${permission}\n~~~~`,
+      `Other. Mode: prohibited. None.\n\n<!--\nAgent Permissions · Owner 2026-01-02 · ${permission}\n-->`,
+      `Other. Mode: prohibited. None.\n\n<!-- not closed\nAgent Permissions · Owner 2026-01-02 · ${permission}`,
       'Previews. Forbidden: never publish design previews to example/site without approval of the owner, whatever the case is.',
       'Previews. Pushes to example/site need an explicit answer of the owner, every time and for everyone.',
     ];
     for (let entry of denied) {
       writeRules(entry);
-      assert.equal((await ask({ ...album, permission: entry })).error, 'owner_decision_required', entry);
+      let quote = entry.split(' · ').at(-1).split(/\n+(?:```|~~~|-->)/)[0];
+      assert.equal((await ask({ ...album, permission: quote })).error, 'owner_decision_required', entry);
     }
     assert.equal(published().length, 0);
   });
@@ -342,12 +351,18 @@ describe('publication of an audited card preview', () => {
         if (file === one) fs.writeFileSync(one, 'not audited');
         return lstat(file, ...rest);
       });
-      mock.method(fsPromises, 'mkdir', async (...args) => {
-        fs.writeFileSync(one, body);
-        return mkdir(...args);
+      let restored = false;
+      mock.method(fsPromises, 'mkdir', async (dir, ...rest) => {
+        // The state graph makes its own folder on a timer; only the copy comes after the swapped bytes were read.
+        if (path.basename(path.dirname(dir)).startsWith('portal-preview-')) {
+          fs.writeFileSync(one, body);
+          restored = true;
+        }
+        return mkdir(dir, ...rest);
       });
       let answer = await ask();
       mock.restoreAll();
+      assert.equal(restored, true);
       assert.deepEqual(fs.readFileSync(one), body);
       return answer.error;
     };
@@ -359,6 +374,34 @@ describe('publication of an audited card preview', () => {
     assert.equal(published().length, 0);
     let answer = await ask();
     assert.equal(answer.ok, true, answer.reason);
+  });
+
+  it('refuses a copy that changed while the site command ran', async () => {
+    let script = site.show('scripts/preview.mjs');
+    for (let change of ["fs.writeFileSync(source + '/one.webp', 'other');", 'fs.rmSync(source, { recursive: true });']) {
+      site.pushOther({
+        'scripts/preview.mjs': `${script}\n${change}`,
+      });
+      assert.equal((await ask()).error, 'copy_changed', change);
+    }
+    assert.equal(published().length, 0);
+  });
+
+  it('publishes an unchanged executable file', async () => {
+    fs.chmodSync(path.join(worktree, 'preview/one.webp'), 0o755);
+    commitAsBase();
+    put({ 'preview/two.webp': 'image two, again\0' });
+    await passAudit();
+    let answer = await ask();
+    assert.equal(answer.ok, true, answer.reason);
+  });
+
+  it('refuses a site checkout that pushes to more than one address', async () => {
+    gitIn(site.checkout, ['remote', 'set-url', '--add', '--push', 'origin', path.join(root, 'other/site.git')]);
+    gitIn(site.checkout, ['remote', 'set-url', '--add', '--push', 'origin', site.bare]);
+    let answer = await ask();
+    assert.equal(answer.error, 'site_unavailable');
+    assert.match(answer.reason, /more than one/);
   });
 
   it('publishes an unchanged file whose checkout differs from its blob', async () => {
@@ -417,12 +460,15 @@ describe('publication of an audited card preview', () => {
       ['github', 'pat', filler].join('_'), ['sk', 'live', filler].join('_'), ['npm', filler].join('_'), ['GOCSPX', filler].join('-'),
       `file://${['', 'Users', 'person'].join('/')}`, 'open ~/.config/tool', 'open "~/Documents/plan"', '/Volumes/Disk',
       `https://demo.example.com/p/${id}/older/`, `href="/p/${id}/older/"`, `https://chat.example.com/chat/${uuid}`, `https://chat.example.com/public/artifacts/${uuid}`,
+      `glpat-${filler}`, ['hf', filler].join('_'), ['sbp', '0a1b2c3d'.repeat(5)].join('_'), ['whsec', filler].join('_'), `https://hooks.slack.com/services/T01/B02/${filler}`,
+      `//registry.example.com/:_authToken=${uuid}`, `aws_secret_access_key = ${filler}`, `{"SecretAccessKey":"${filler}"}`, `token: ${filler}`, `{"token":"${filler}"}`,
+      `-----BEGIN ${'ENCRYPTED'} PRIVATE KEY-----`, `Authorization: Basic ${filler}`, `{"Authorization":"Basic ${filler}"}`, 'postgres://app:pass@db.example.com/x',
       'http://localhost:5173/', 'http://127.0.0.1:8080', 'http://192.168.1.20/', 'ws://10.0.0.5:9000', 'http://printer.local/',
     ];
     for (let text of more) assert.ok(contentHit(text), text);
     let ordinary = [
       'let base = "http://localhost"; /^localhost$/.test(host)', 'if (!~/x/.exec(y)) return ~/a/', 'import "~/components/a.js"',
-      'import "./p/PanelView/index.js"', 'https://www.example.org/p/release-2026-notes/', 'M10.1.2.3 4 10.20.30.40', '{"password":"Password"}', 'type="password" password:e.password', 'clientSecret = process.env.EXAMPLE_CLIENT_SECRET', 'refreshToken: tokens.refresh_token',
+      'import "./p/PanelView/index.js"', 'https://www.example.org/p/release-2026-notes/', 'M10.1.2.3 4 10.20.30.40', '{"password":"Password"}', 'type="password" password:e.password', 'clientSecret = process.env.EXAMPLE_CLIENT_SECRET', 'refreshToken: tokens.refresh_token', 'token:e.nextToken()', 'token = tokens.next.value.toString()', 'Authorization: `Basic ${encoded}`', 'https://example.com:8080/@scope/a',
     ];
     for (let text of ordinary) assert.equal(contentHit(text), null, text);
     for (let body of ['<p>person@company.io</p>\0', 'person@comp\0any.io', Buffer.from('mail person@company.io', 'utf16le')]) {

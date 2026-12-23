@@ -2,11 +2,23 @@
 export const PUBLIC_CONTENT_PATTERNS = [
   {
     label: 'private key material',
-    pattern: /-----BEGIN (?:RSA |DSA |EC |OPENSSH |PGP )?PRIVATE KEY-----/i,
+    pattern: /-----BEGIN (?:RSA |DSA |EC |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY-----/i,
   },
   {
     label: 'bearer token',
     pattern: /\bBearer\s+[A-Za-z0-9._~+/=-]{20,}/i,
+  },
+  {
+    label: 'basic credentials',
+    pattern: /\bAuthorization["']?\s*[:=]\s*["'`]?Basic\s+[A-Za-z0-9+/=]{8,}/i,
+  },
+  {
+    label: 'password in an address',
+    pattern: /\b[a-z][a-z0-9+.-]{1,20}:\/\/[^/\s:@"'`<>]{1,100}:[^/\s@"'`<>]{1,200}@/i,
+  },
+  {
+    label: 'token assignment',
+    pattern: /\b(?:[a-z0-9]{1,30}[_-]){0,3}token["']?\s*[:=]\s*["']?(?=[\w.~+/=-]*\d)[\w.~+/=-]{20,}/i,
   },
   {
     label: 'secret assignment',
@@ -15,7 +27,7 @@ export const PUBLIC_CONTENT_PATTERNS = [
   {
     // Prefixed and JSON names too; the digit tells a value from an expression or a label in code.
     label: 'secret assignment',
-    pattern: /\b(?:[a-z0-9]{1,30}[_-]){0,3}(?:api[_-]?key|(?:access|auth|refresh)[_-]?token|password|private[_-]?key|(?:client[_-]?)?secret)["']?\s*[:=]\s*(?:"(?=[^"\s]*\d)[^"\s]{8,}"|'(?=[^'\s]*\d)[^'\s]{8,}'|(?=[\w.~+/=-]*\d)[\w.~+/=-]{16,})/i,
+    pattern: /\b_?(?:[a-z0-9]{1,30}[_-]){0,3}(?:api[_-]?key|(?:access|auth|refresh)[_-]?token|password|private[_-]?key|secret[_-]?access[_-]?key|(?:client[_-]?)?secret)["']?\s*[:=]\s*(?:"(?=[^"\s]*\d)[^"\s]{8,}"|'(?=[^'\s]*\d)[^'\s]{8,}'|(?=[\w.~+/=-]*\d)[\w.~+/=-]{16,})/i,
   },
   {
     label: 'local home path',

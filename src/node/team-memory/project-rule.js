@@ -6,15 +6,18 @@ import { cloudTeamMemory } from './team-memory-agents.js';
 
 // A standing permission is an entry the owner wrote into the Agent Permissions section of the project context in Team
 // Memory, the document agents receive with every run. An agent that relies on one quotes it, and the host looks the
-// entry up in the current document. Its mode and its scope are read by the host; whether it covers the case is judged by the agent and the audit.
+// entry up in the current document. The host checks the fixed form only: section, title, mode and repository. What the
+// text means is judged by the orchestrator and the audit.
 
 /** @typedef {{ document: string, revision: string|null, quote: string }} ProjectRule */
 
 const SECTION = /^#{1,2} Agent Permissions$/;
-const NEXT_SECTION = /^#{1,2} /;
+const HEADING = /^(?:#{1,6}(?: |$)|(?:=+|-{2,})$)/;
+// What is commented out or shown as an example is no entry. A block that is not closed ends the document.
+const NOT_IN_FORCE = /<!--[\s\S]*?(?:-->|$(?![\s\S]))|^[ \t]*(`{3,}(?![^\n]*`)|~{3,})[\s\S]*?(?:^[ \t]*\1[`~]*[ \t\r]*$|$(?![\s\S]))/gm;
 const ENTRY_START = /^(?:- )?Agent Permissions · /;
 const ENTRY_HEADER = /^(?:- )?Agent Permissions · [^·]* · /;
-const ALLOWED = /^[^.]+\. Mode: allowed within stated scope\. (.+)$/;
+const ALLOWED = /^Design previews\. Mode: allowed within stated scope\. (.+)$/;
 const BEYOND_SCOPE = /\b(?:Conditions|Exclusions):.*$/i;
 
 // Markdown exports differ in escapes, emphasis and line breaks.
@@ -23,10 +26,10 @@ function plain(text) {
 }
 
 function permissionEntries(text) {
-  let lines = text.split('\n').map(plain);
+  let lines = text.replaceAll('\\', '').replace(NOT_IN_FORCE, '').split('\n').map(plain);
   let start = lines.findIndex(line => SECTION.test(line)) + 1;
   if (!start) return [];
-  let end = lines.findIndex((line, index) => index >= start && NEXT_SECTION.test(line));
+  let end = lines.findIndex((line, index) => index >= start && HEADING.test(line));
   let entries = [];
   for (let line of lines.slice(start, end < 0 ? undefined : end)) {
     if (ENTRY_START.test(line)) entries.push(line);
