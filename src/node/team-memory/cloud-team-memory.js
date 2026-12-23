@@ -10,6 +10,7 @@ const DRIVE_FILES_API = 'https://www.googleapis.com/drive/v3/files';
 const DOC_URL_RE = /https:\/\/docs\.google\.com\/document\/d\/([\w-]+)/;
 const LINK_RE = /\[([^\]]+)\]\((https:\/\/docs\.google\.com\/document\/d\/[\w-]+[^)]*)\)/g;
 const PATH_RE = /^[\w.@-]+(?:\/[\w.@-]+)*\.md$/;
+const NAMED_DOCUMENT_RE = /(?<![\w./-])(?:skills|workflows|workspace)\/[\w@-]+(?:[./][\w@-]+)*\.md\b/g;
 const CACHE_TTL_MS = 5 * 60_000;
 const EXPORT_RETRY_BACKOFF_MS = [1000, 3000];
 const EXPORT_REQUEST_TIMEOUT_MS = 60_000;
@@ -366,14 +367,18 @@ export function createCloudTeamMemory(options) {
       return catalogValue;
     }
 
-    async function documentByPath(path) {
+    /**
+     * @param {string} path
+     * @param {'text/plain'|'text/markdown'} [mimeType] Markdown keeps the headings of a formatted document
+     */
+    async function documentByPath(path, mimeType = 'text/plain') {
       let id = (await catalog()).get(path);
       if (!id) throw new TeamMemoryError(path.startsWith('agents/') ? 'agent_not_found' : 'skill_not_found', `Team Memory has no document for ${path}.`);
       return {
         path,
         id,
         link: documentLink(id),
-        text: await text(id, 'text/plain', path),
+        text: await text(id, mimeType, path),
         revision: (await revisionOf(id)),
       };
     }
@@ -469,7 +474,8 @@ export function createCloudTeamMemory(options) {
        * An agent with its assembled prompt. The prompt lists the role's own skills, then the work stage's skills, then
        * the agent body. The stage skills (the run's mandatory and selected skills) are delivered as full bodies outside
        * the body budget. The budget covers the role's own skills and the skills referenced from the body; a body that
-       * does not fit it is linked instead, and its name is returned in `linked`.
+       * does not fit it is linked instead, and its name is returned in `linked`. `named` holds the paths of the skills and
+       * workflows that the body names and Team Memory has.
        * @param {string} slug
        * @param {object} [options]
        * @param {string[]} [options.stageSkills]
@@ -500,10 +506,14 @@ export function createCloudTeamMemory(options) {
           let others = await agentCatalog(agent.slug);
           if (others) prompt += `\n\n${others}`;
         }
+        let documents = await catalog();
+        let named = [...new Set(body.match(NAMED_DOCUMENT_RE) ?? [])]
+          .filter(path => documents.has(path) && !/\/(?:context|focus)\.md$/.test(path));
         return {
           ...agent,
           prompt,
           linked,
+          named,
         };
       },
 

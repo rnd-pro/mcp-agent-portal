@@ -261,8 +261,8 @@ When Team Memory lives in Google Docs, set `agentPortal.teamMemory.entryPoint` t
 
 - the role prompt with the bodies of its skills;
 - the team instructions, which are the global role (`teamMemory.globalRole`, from the Git checkout), the always-on contexts and `teamMemory.runInstructions`;
-- a run context with the project context and focus, permissions, task, acceptance criteria and mandatory skills;
-- for orchestrators, the descriptions and links of the related optional skills.
+- a run context with the project context and focus, permissions, task, acceptance criteria and mandatory skills. The project's own context has its own budget (`teamMemory.maxProjectChars`, 40,000 characters by default); a longer one is delivered by section, permissions first, with a link to the rest;
+- for orchestrators, the descriptions and links of the optional skills and workflows that the project's workspace entry, the active contexts or the role text name.
 
 The activation rules come from the metadata catalog (`teamMemory.metadataCatalog`). Documents are cached by revision. A run whose mandatory context cannot be resolved is parked with the reason, and the run records its role, revisions, skills and preparation cost. Resource groups named in agent definitions are not used; the provider and model of a run come from Agent Pool's routing policy (see [Providers and model routing](ARCHITECTURE.md#providers-and-model-routing)).
 

@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 import { parseMarkdownFrontmatter } from '../agents/frontmatter.js';
+import { readInOrder } from './document-reads.js';
 import { documentLink } from './metadata-catalog.js';
 import { skillName } from './skill-assignment.js';
 
@@ -218,39 +219,61 @@ export function undeliveredSkillRefusal(assignment, received) {
 }
 
 /**
- * The optional skills an orchestrator is shown: the related skills and workflows of the active entries that the
- * run does not already have.
- * @param {{ active: object[], entries: object[], assignedNames: string[] }} input
+ * The skills and workflows of the given paths that the run does not already have, as an orchestrator is shown them.
+ * @param {{ paths: string[], entries: object[], catalog?: Map<string, string>|null, assignedNames: string[] }} input with
+ *   the entry point's catalog, a path without metadata is listed too
  * @returns {object[]}
  */
-export function optionalSkills({ active, entries, assignedNames }) {
+export function optionalSkills({ paths, entries, catalog = null, assignedNames }) {
   let seen = new Set(assignedNames);
   let byPath = new Map(entries.map(entry => [
     entry.path,
     entry,
   ]));
   let optional = [];
-  for (let entry of active) {
-    for (let related of [...entry.relatedSkills, ...entry.relatedWorkflows]) {
-      let target = byPath.get(related);
-      if (!target || seen.has(skillName(related))) continue;
-      seen.add(skillName(related));
-      optional.push({
-        name: skillName(related),
-        id: target.id,
-        path: related,
-        revision: null,
-        description: target.description,
-        activation: target.activation,
-        prerequisites: [
-          ...target.relatedSkills,
-          ...target.relatedContexts,
-        ],
-        link: documentLink(target.documentId),
-      });
-    }
+  for (let related of paths) {
+    let target = byPath.get(related);
+    let documentId = target?.documentId ?? catalog?.get(related);
+    if (!documentId || seen.has(skillName(related))) continue;
+    seen.add(skillName(related));
+    optional.push({
+      name: skillName(related),
+      id: target?.id ?? null,
+      path: related,
+      revision: null,
+      description: target?.description || 'no description in the metadata catalog',
+      activation: target?.activation ?? null,
+      prerequisites: [
+        ...(target?.relatedSkills ?? []),
+        ...(target?.relatedContexts ?? []),
+      ],
+      link: documentLink(documentId),
+    });
   }
   return optional;
+}
+
+/**
+ * @param {import('./skill-assignment.js').SkillAssignment} assignment
+ * @returns {string[]} names of the mandatory and selected skills
+ */
+export function assignedNames(assignment) {
+  return [
+    ...assignment.mandatory,
+    ...assignment.selected,
+  ].map(choice => choice.name);
+}
+
+/**
+ * @param {{ revisionByPath: (path: string) => Promise<string|null> }} session
+ * @param {object[]} items optional skills
+ * @returns {Promise<object[]>} the items with their current document revisions
+ */
+export function withRevisions(session, items) {
+  return readInOrder(items, async item => ({
+    ...item,
+    revision: await session.revisionByPath(item.path),
+  }));
 }
 
 /**

@@ -57,6 +57,18 @@ function headingAnchor(title) {
 }
 
 /**
+ * The headings of a Markdown text, fenced code excluded.
+ * @param {string} markdown
+ * @returns {Array<{ index: number, level: number, title: string }>} index is the line
+ */
+function markdownHeadings(markdown) {
+  return visibleLines(markdown).flatMap((line, index) => {
+    let match = line.match(/^ {0,3}(#{1,6})\s+(.+?)\s*#*\s*$/);
+    return match ? [{ index, level: match[1].length, title: match[2] }] : [];
+  });
+}
+
+/**
  * Select a Markdown heading and its descendants. Ambiguous anchors are refused.
  * Fenced code is excluded from heading detection.
  * @param {string} markdown
@@ -66,18 +78,30 @@ function headingAnchor(title) {
  */
 export function markdownSection(markdown, anchor, level = null) {
   let lines = String(markdown ?? '').split(/\r?\n/);
-  let visible = visibleLines(markdown);
-  let headings = [];
-  for (let index = 0; index < visible.length; index++) {
-    let line = visible[index];
-    let match = line.match(/^ {0,3}(#{1,6})\s+(.+?)\s*#*\s*$/);
-    if (match) headings.push({ index, level: match[1].length, anchor: headingAnchor(match[2]) });
-  }
-  let matches = headings.filter(heading => heading.anchor === anchor && (!level || heading.level === level));
+  let headings = markdownHeadings(markdown);
+  let matches = headings.filter(heading => headingAnchor(heading.title) === anchor && (!level || heading.level === level));
   if (matches.length !== 1) return null;
   let start = matches[0];
   let end = headings.find(heading => heading.index > start.index && heading.level <= start.level);
   return lines.slice(start.index, end?.index ?? lines.length).join('\n').trim();
+}
+
+/**
+ * A Markdown text cut at its first and second level headings, in order: every line is in exactly one part.
+ * @param {string} markdown
+ * @returns {Array<{ titles: string[], text: string }>} titles are all headings in the part, its own first
+ */
+export function markdownParts(markdown) {
+  let lines = String(markdown ?? '').split(/\r?\n/);
+  let headings = markdownHeadings(markdown);
+  let starts = [...new Set([0, ...headings.filter(heading => heading.level <= 2).map(heading => heading.index)])];
+  return starts.map((start, at) => {
+    let end = starts[at + 1] ?? lines.length;
+    return {
+      titles: headings.filter(heading => heading.index >= start && heading.index < end).map(heading => heading.title),
+      text: lines.slice(start, end).join('\n').trim(),
+    };
+  }).filter(part => part.text);
 }
 
 /**
