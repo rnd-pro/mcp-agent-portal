@@ -6589,7 +6589,7 @@ export function createWorkflowBoardService(opts = {}) {
       if (chatId) chatIds.add(chatId);
     }
     for (let chatId of chatIds) {
-      let chat = stateGraph.getChat(chatId);
+      let chat = stateGraph.readChatSnapshot(chatId);
       let messages = Array.isArray(chat?.messages) ? chat.messages : [];
       let offset = messages.findLastIndex(msg => msg?.role === 'agent' && taskIds.has(msg.taskId));
       let message = messages[offset];
