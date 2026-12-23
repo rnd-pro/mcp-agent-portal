@@ -326,7 +326,7 @@ describe('project orchestrator sessions', () => {
     ], 'test');
   }
 
-  it('gives an orchestrate run the card worktree as an additional directory', async () => {
+  it('lets an orchestrate run read the card worktree without adding it as a working directory', async () => {
     let worktreePath = path.join(tmpDir, 'card-worktree');
     fs.mkdirSync(worktreePath);
     cardWithWorktree('with-files', worktreePath);
@@ -334,7 +334,8 @@ describe('project orchestrator sessions', () => {
     let call = pool.calls.at(-1);
     assert.equal(call.stage, 'orchestrate');
     assert.equal(call.cwd, tmpDir);
-    assert.deepEqual(call.include_dirs, [worktreePath]);
+    assert.deepEqual(call.read_dirs, [worktreePath]);
+    assert.equal(Object.hasOwn(call, 'include_dirs'), false);
   });
 
   it('adds no directory for other stages, without a worktree or for a removed worktree', async () => {
@@ -352,6 +353,7 @@ describe('project orchestrator sessions', () => {
       await service.orchestrateWorkItem({ cardId, force: true });
       let call = pool.calls.at(-1);
       stages.push(call.stage);
+      assert.equal(Object.hasOwn(call, 'read_dirs'), false, cardId);
       assert.equal(Object.hasOwn(call, 'include_dirs'), false, cardId);
     }
     assert.deepEqual(stages, ['orchestrate', 'orchestrate', 'execute']);
