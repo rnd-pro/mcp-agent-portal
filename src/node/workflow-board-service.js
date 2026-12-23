@@ -14889,6 +14889,14 @@ export function createWorkflowBoardService(opts = {}) {
         });
         continue;
       }
+      if (!isRecordId(cardInput.id)) {
+        skipped.push({
+          cardId: cardInput.id,
+          markdownPath: cardInput.metadata.markdownPath,
+          reason: 'invalid_card_id',
+        });
+        continue;
+      }
       // Task file links can expand a run's Google scope. Markdown cannot supply those grants.
       if (googleIdsIn(`${cardInput.title}\n${cardInput.body}`).length) {
         skipped.push({
