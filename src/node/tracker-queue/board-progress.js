@@ -8,6 +8,22 @@ function columnTitle(column) {
   return column?.title ?? column?.id ?? 'Unknown column';
 }
 
+function upstreamName(card) {
+  let number = card.metadata?.tracker?.taskNumber;
+  return number ? `#${String(number).replace(/^#/, '')}` : card.title ?? card.id;
+}
+
+// The open cards a waiting card depends on, by task number or title.
+function dependencyReason(service, card) {
+  let upstream = (card.dependsOn ?? [])
+    .map(dep => service.orchestration.stateGraph.get(`workflowCards/${dep.cardId}`))
+    .filter(Boolean);
+  let open = upstream.filter(item => service.ensureBoard(item.boardId).columns
+    .find(column => column.id === item.columnId)?.automation?.action !== 'close');
+  let names = (open.length ? open : upstream).map(upstreamName);
+  return names.length ? `dependency on ${names.join(', ')}` : 'dependency';
+}
+
 function cardStatus(service, card, column) {
   let active = service.getRunsForCard(card.id).some(run => RUNNING_RUN_STATUSES.has(run.status));
   /** @type {import('./tracker-reports.js').TrackerRunReport} */
@@ -28,7 +44,8 @@ function cardStatus(service, card, column) {
     report = {
       state: 'waiting',
       kind: waiting.reason,
-      reason: waiting.reason === 'guard' ? waiting.message ?? cause : cause,
+      reason: waiting.reason === 'guard' ? waiting.message ?? cause
+        : waiting.reason === 'dependency' ? dependencyReason(service, card) : cause,
     };
   }
   return { active, report };
@@ -134,6 +151,14 @@ export function boardProgress(service, card, board, column) {
 export function cardReport(service, card) {
   let board = service.ensureBoard(card.boardId);
   let column = board.columns?.find(item => item.id === card.columnId);
+  let pending = service.pendingResult(card);
+  if (pending) {
+    return {
+      state: 'done',
+      revision: card.metadata?.tracker?.revision ?? null,
+      output: `Board ${board.id}, card ${card.id} (${columnTitle(column)}), open until the owner accepts it\n\n${pending.summary}`,
+    };
+  }
   let { report, rejectedChild } = boardProgress(service, card, board, column);
   if (report) {
     let answer = card.metadata?.ownerAnswer;

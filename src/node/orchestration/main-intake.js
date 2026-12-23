@@ -4,12 +4,12 @@
 // each logical tracker event onto the board: a new revision replans only the affected card and fences its
 // stale result, pause/resume/cancel control the card, a reassignment pauses it until a fresh claim.
 // Every record goes to the journal with a deterministic id, so a retried event is applied once.
+import { pauseTree, REASSIGNED_PAUSE_REASON, resumeTree, TRACKER_PAUSE_REASON } from './card-pause.js';
 import { journalEventId } from './orchestration-journal.js';
 import { projectTabsFor } from '../project-tabs.js';
 import { boardProgress } from '../tracker-queue/board-progress.js';
 import { RUNNING_RUN_STATUSES } from '../workflow-run-liveness.js';
 
-const TRACKER_PAUSE_REASON = 'Paused in the tracker.';
 const DOCS_LINK = /\/document\/d\/([A-Za-z0-9_-]{10,})/;
 const DOCUMENT_ID = /^[A-Za-z0-9_-]{20,}$/;
 
@@ -25,7 +25,6 @@ export function documentIdOf(value) {
   if (linked) return linked[1];
   return DOCUMENT_ID.test(text) ? text : null;
 }
-const REASSIGNED_PAUSE_REASON = 'Reassigned in the tracker; it continues only after a fresh claim.';
 
 /**
  * @typedef {object} CardContent card fields a tracker row states
@@ -426,13 +425,13 @@ export function createMainIntake({
       };
     },
     async pause(card) {
-      await service.controlWorkItem({ cardId: card.id, action: 'pause', reason: TRACKER_PAUSE_REASON }, context);
+      await pauseTree(service, card.id, TRACKER_PAUSE_REASON, context);
       return {
         note: `Paused by ${owner ?? 'MAIN'}; a running stage finishes, nothing new starts.`,
       };
     },
     async resume(card, task, event) {
-      let resumed = service.resumeWorkItem({ cardId: card.id, reason: TRACKER_PAUSE_REASON }, context).card ?? card;
+      let resumed = resumeTree(service, card.id, TRACKER_PAUSE_REASON, context);
       let answered = Boolean(event.answersDecision) && needsAnswer(resumed);
       if (answered) relayAnswer(resumed, statusAnswer(task, event.revision, event.status), `tracker:${event.key}`);
       return {
@@ -456,7 +455,7 @@ export function createMainIntake({
       };
     },
     async reassignment(card, task, event) {
-      await service.controlWorkItem({ cardId: card.id, action: 'pause', reason: REASSIGNED_PAUSE_REASON }, context);
+      await pauseTree(service, card.id, REASSIGNED_PAUSE_REASON, context);
       return {
         note: `Released by ${owner ?? 'MAIN'}: reassigned to ${event.assignee || 'someone else'}.`,
       };
@@ -522,8 +521,8 @@ export function createMainIntake({
 
   /**
    * A task claimed again continues on its card: the pause of the tracker ends, and a revision the card has not
-   * taken brings the row's current text and reopens a closed card. When that starts no run, a card that was closed
-   * or waits for the owner's decision gets the owner's request as a reply, which wakes its orchestrator. Both are
+   * taken brings the row's current text and reopens a closed card. When that starts no run, a card that was closed,
+   * waits for the owner's decision or for the acceptance of its result gets the owner's request as a reply, which wakes its orchestrator. Both are
    * applied once per revision and claim, so a restart before the dispatch is journaled repeats nothing.
    * @param {object} card
    * @param {object} task
@@ -531,11 +530,12 @@ export function createMainIntake({
    */
   async function continueTask(card, task) {
     for (let reason of [REASSIGNED_PAUSE_REASON, TRACKER_PAUSE_REASON]) {
-      if (card.blockers?.includes(reason)) card = service.resumeWorkItem({ cardId: card.id, reason }, context).card;
+      card = resumeTree(service, card.id, reason, context);
     }
     card = syncResultDocument(card, task);
     let replyId = `tracker:${task.taskId}:claim:${task.claim?.token ?? task.revision}`;
     let tracker = card.metadata?.tracker ?? {};
+    let reviewed = Boolean(service.pendingResult(card));
     let closed = isClosed(card);
     let held = null;
     if (task.revision > (tracker.revision ?? 0)) {
@@ -543,7 +543,7 @@ export function createMainIntake({
         cardId: card.id,
         revision: task.revision,
         fingerprint: task.fingerprint,
-        affectsWork: closed || tracker.fingerprint !== task.fingerprint,
+        affectsWork: closed || reviewed || tracker.fingerprint !== task.fingerprint,
         ...cardContent(task),
         reason: `The tracker task was claimed again with status "${task.claimedStatus ?? task.status}" (revision ${task.revision}).`,
       }, context);
@@ -552,7 +552,7 @@ export function createMainIntake({
       if (closed && isClosed(card)) throw new Error(`Card ${card.id} is closed and its board has no column to reopen it in.`);
       if (closed && applied.orchestration?.ok === false) held = applied.orchestration.reason ?? 'the board holds it';
     }
-    if ((held && !hasLiveRun(card)) || (task.asksToRun && needsAnswer(card))) {
+    if ((held && !hasLiveRun(card)) || (task.asksToRun && (reviewed || needsAnswer(card)))) {
       relayAnswer(card, statusAnswer(task, task.revision, task.claimedStatus ?? task.status), replyId);
       card = cardOrNull(card.id) ?? card;
     }

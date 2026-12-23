@@ -271,6 +271,7 @@ export async function init(portalAPI, config, scope) {
     owner: config.workerId,
     autoRun: config.autoRun,
     contextFields: config.contextFields,
+    stageField: config.fields?.stage,
     cardFields: config.cardFields,
     allowedProjectRoots: config.allowedProjectRoots,
     onAlert,

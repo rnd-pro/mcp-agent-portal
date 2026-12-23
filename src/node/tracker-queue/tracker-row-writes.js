@@ -1,12 +1,10 @@
 // What the tracker queue writes back to a claimed row: progress (waiting, running again), claim renewal,
 // acknowledgements of logical events, the release of a task that left this worker, and the result.
 // Every write records the status it wrote, so the queue never takes its own status update for an event.
+import { CANCELLED_STAGE, CLAIMED_STAGE, DONE_STAGE, PAUSED_STAGE, RELEASED_STAGE } from './owner-stage.js';
 import { rowGuard } from './tracker-claim.js';
 import { rowReceipt } from './tracker-continuity.js';
 import { commitIdPatch, fillTemplate, formatClaim, mappedPatch, progressCell, timeCell } from './tracker-rows.js';
-
-const CLAIMED_STAGE = 'Claimed';
-const PAUSED_STAGE = 'Paused by owner';
 
 function reportedState(report) {
   return report.state === 'waiting' ? `waiting:${report.kind ?? ''}:${report.reason ?? ''}` : 'running';
@@ -133,14 +131,14 @@ export function createRowWriter(context) {
     await complete(original, delivery.state, result, {
       output: delivery.outputField ? task.fields[delivery.outputField] : null,
       delivered: true,
-      shown: delivery.state === 'done' ? { progress: 100, stage: 'Done' } : entry.shown,
+      shown: delivery.state === 'done' ? { progress: 100, stage: DONE_STAGE } : entry.shown,
     });
     return 'done';
   }
 
   async function finish(entry, task, state, reason, result, report = {}) {
     let shown = state === 'done'
-      ? { progress: 100, stage: 'Done' }
+      ? { progress: 100, stage: DONE_STAGE }
       : { progress: entry.shown?.progress, stage: `Failed: ${reason ?? report.reason ?? 'run failed'}` };
     let ownsClaim = task && task.claim?.token === entry.token;
     if (ownsClaim) {
@@ -184,7 +182,7 @@ export function createRowWriter(context) {
       reason,
       output: report.output ?? reason ?? null,
       delivered: ownsClaim,
-      shown,
+      shown: ownsClaim ? shown : entry.shown,
     });
   }
 
@@ -382,9 +380,9 @@ export function createRowWriter(context) {
     let shown = {
       progress: state === 'done' ? 100 : entry.shown?.progress,
       stage: waitingForGroup ? message
-        : state === 'cancelled' ? 'Cancelled'
-          : state === 'done' ? 'Done'
-            : 'Released',
+        : state === 'cancelled' ? CANCELLED_STAGE
+          : state === 'done' ? DONE_STAGE
+            : RELEASED_STAGE,
     };
     if (task.claim?.token === entry.token) {
       await writeRow(task, {
@@ -402,7 +400,7 @@ export function createRowWriter(context) {
       state,
       ...(waitingForGroup ? { waitingForGroup } : {}),
       reason: message,
-      shown,
+      shown: task.claim?.token === entry.token ? shown : entry.shown,
       updatedAt: now(),
     };
     journal.put(updated);

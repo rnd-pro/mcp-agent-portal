@@ -122,6 +122,18 @@ export function checkpointPromptBlock(checkpoint, { allowanceTokens, card }) {
   };
 }
 
+// How MAIN treats conditions between tasks. Project orchestrators never read it.
+const START_CONDITIONS = [
+  'Before you create or start work, read every condition in the task text, its context and stage text and its related tasks, and compare the task with the other open tasks. State the decision: start, wait or ask.',
+  'Start: decompose the task into a project child card, also for one small change. A MAIN card has no execute or audit stage, so NEXT_STAGE does nothing on it.',
+  'Wait: if the task needs another task on the board, create no runnable child cards and end with WAIT_FOR: <card id of that task> | <reason> and WORKFLOW_RESULT: completed. The board links the dependency and wakes the card when that task is done. needs_follow_up does not wait for another task.',
+  'Ask: if the prerequisite is not on the board, is paused or belongs to someone else, or the owner must accept or activate the work, end with WORKFLOW_RESULT: needs_human and name the exact condition in ESCALATION_DETAIL.',
+  'A finished prerequisite is not owner acceptance or activation. An edited row is activation only if it says so. Never lift or work around a pause of the owner.',
+  'Run independent tasks in parallel. Order tasks that share files or results.',
+  'While your child cards work, end the turn: the board wakes you when one closes, stops or asks.',
+  'Finish: when every child card is closed, committed and audited and you checked the results, report them to the owner and end with WORKFLOW_RESULT: completed and no WAIT_FOR line. The row then shows the result, and the owner closes the task. If a child failed, was cancelled or has no passed audit, use Ask.',
+];
+
 /**
  * @typedef {object} TurnContext
  * @property {string} scope
@@ -163,6 +175,7 @@ export function prepareOrchestratorTurn({ stateGraph, orchestration, args, chatI
       'Respect project verification decisions and no-testing instructions. Request another pass only for a concrete gap or required safeguard.',
       'Reflection is optional and needs evidence. Keep Observe bounded and read-only. Improve requires separate authority. Never start an automatic follow-up loop.',
       'For a new owner request, identify or create its global parent card before using decompose. Give each child a registered projectId, owner and acceptance criteria. Stage dependent cards in a manual column until prerequisites are linked. Dispatch through project orchestration columns.',
+      ...START_CONDITIONS,
       'Ask the owner about ambiguous scope or missing authority. On return verify evidence and blockers across all children, then deliver one owner summary. A closed parent alone does not prove delivery.',
       'Registered projects (id, name): ' + JSON.stringify(projects),
     ].filter(Boolean).join('\n');

@@ -1,0 +1,479 @@
+// The result of a tracker task that MAIN split into child cards: when it reaches the row, who closes the card, and
+// which events wake MAIN meanwhile.
+import { afterEach, describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+
+import { createTrackerHarness, useMainCoordinator } from './fixtures/tracker-main-board.js';
+import { agentPrincipal, humanPrincipal } from '../../src/node/server/principal.js';
+import { WORKFLOW_PAUSE_REASON } from '../../src/node/orchestration/card-pause.js';
+
+const AGENT = {
+  principal: agentPrincipal({
+    slug: 'orchestrator',
+  }),
+};
+const HUMAN = {
+  principal: humanPrincipal({
+    transport: {
+      channel: 'loopback',
+    },
+    label: 'local-human',
+  }),
+};
+const MAIN = 'tracker-t-1';
+const REPORT = 'Both parts are in place.\nWORKFLOW_RESULT: completed';
+const QUEUE = {
+  eligibleStatuses: ['New'],
+  donePatch: {
+    status: 'Ready for Review',
+  },
+};
+
+const LAYOUT = {
+  'id': 'T-1',
+  'title': 'Layout',
+  'status': 'New',
+  'Task #': '1',
+};
+const THEME = {
+  'id': 'T-2',
+  'title': 'Theme',
+  'status': 'New',
+  'Task #': '2',
+};
+
+let harnesses = [];
+
+afterEach(async () => {
+  let open = harnesses;
+  harnesses = [];
+  for (let harness of open) {
+    await harness.close();
+    harness.remove();
+  }
+});
+
+function open(options = {}) {
+  let harness = createTrackerHarness({
+    rows: [LAYOUT],
+    autoStatuses: ['new'],
+    stageField: 'stage',
+    queueOptions: QUEUE,
+    ...options,
+  });
+  harnesses.push(harness);
+  useMainCoordinator(harness, 'shop');
+  harness.service.updateWorkflowBoard({
+    patch: {
+      mode: 'autonomous',
+    },
+    actor: 'test',
+    reason: 'test',
+  });
+  let turns = (cardId = MAIN) => harness.service.getRunsForCard(cardId);
+  return {
+    ...harness,
+    turns,
+    card: (id = MAIN) => harness.service.getCard(id),
+    // One pass of the board loop, repeated until nothing new starts.
+    async tick() {
+      for (let pass = 0; pass < 3; pass++) {
+        let runtimeTasks = new Map(Object.values(harness.sg.get('workflowRuns') ?? {})
+          .filter(run => run.status === 'running')
+          .flatMap(run => run.taskIds.map(id => [id, {
+            id,
+            status: 'running',
+            events: [],
+          }])));
+        await harness.service.reconcileWorkflowRuntimeTasks({
+          boardId: harness.board.id,
+        }, runtimeTasks, {
+          drive: true,
+        });
+        await harness.service.reconcileWorkflowEscalations({ boardId: harness.board.id });
+        await harness.service.drainWorkflowQueue(harness.board.id, {});
+      }
+    },
+    async split(ids, owner = MAIN) {
+      await harness.service.decomposeWorkItem({
+        cardId: owner,
+        childColumnId: 'backlog',
+        childItems: ids.map(id => ({
+          id,
+          title: `Part ${id}`,
+          projectId: 'shop',
+          owner: 'orchestrator',
+          acceptanceCriteria: ['Done'],
+        })),
+      }, AGENT);
+    },
+    // A child whose audit passed and whose card closed, unless the options say otherwise.
+    closeChild(id, { column = 'done', audit = 'passed' } = {}) {
+      let card = harness.service.getCard(id);
+      let at = harness.clock.value++;
+      harness.sg.commit([
+        {
+          op: 'set',
+          path: `workflowCards/${id}`,
+          value: {
+            ...card,
+            columnId: column,
+            lifecycle: 'idle',
+            metadata: {
+              ...card.metadata,
+              enteredColumn: column,
+              enteredColumnAt: at,
+            },
+            version: card.version + 1,
+          },
+        },
+        ...(audit ? [
+          {
+            op: 'set',
+            path: `workflowChecks/${id}`,
+            value: {
+              cardId: id,
+              checks: {
+                audit: {
+                  status: audit,
+                },
+              },
+            },
+          },
+        ] : []),
+      ], 'test');
+    },
+    patchCard(id, metadata, extra = {}) {
+      let card = harness.service.getCard(id);
+      harness.sg.commit([
+        {
+          op: 'set',
+          path: `workflowCards/${id}`,
+          value: {
+            ...card,
+            ...extra,
+            metadata: {
+              ...card.metadata,
+              ...metadata,
+            },
+            version: card.version + 1,
+          },
+        },
+      ], 'test');
+    },
+  };
+}
+
+// The task is claimed, split into child cards, and MAIN waits for them.
+async function started(ids = ['a', 'b'], options = {}) {
+  let harness = open(options);
+  await harness.poll();
+  await harness.split(ids);
+  await harness.finish(MAIN, `WAIT_FOR: ${ids.join(', ')} | the parts\nWORKFLOW_RESULT: completed`);
+  await harness.tick();
+  return harness;
+}
+
+async function delivered(options = {}) {
+  let harness = await started(['a'], options);
+  harness.closeChild('a');
+  await harness.tick();
+  await harness.finish(MAIN, REPORT);
+  await harness.tick();
+  await harness.poll();
+  return harness;
+}
+
+describe('the result of a MAIN task on its row', () => {
+  it('writes the done status with MAIN\'s report and keeps the card open for the owner', async () => {
+    let harness = await delivered();
+    let row = harness.row('T-1');
+    assert.equal(row.status, 'Ready for Review');
+    assert.match(row.output, /Both parts are in place\./);
+    assert.doesNotMatch(row.output, /WORKFLOW_RESULT/);
+    assert.equal(harness.card().columnId, 'ready');
+    assert.equal(harness.card().metadata.orchestratorBlock, undefined);
+    let turns = harness.turns().length;
+    await harness.tick();
+    await harness.poll();
+    assert.equal(harness.turns().length, turns);
+    assert.equal(harness.card().columnId, 'ready');
+  });
+
+  it('closes the card and releases a dependent only on the owner\'s Done, also after a restart', async () => {
+    let harness = await started(['a'], {
+      rows: [LAYOUT, THEME],
+    });
+    await harness.finish('tracker-t-2', `WAIT_FOR: ${MAIN} | the layout\nWORKFLOW_RESULT: completed`);
+    harness.closeChild('a');
+    await harness.tick();
+    await harness.finish(MAIN, REPORT);
+    await harness.tick();
+    await harness.poll();
+    assert.equal(harness.row('T-1').status, 'Ready for Review');
+    assert.equal(harness.row('T-2').stage, 'Waiting: dependency on #1');
+    let waited = harness.turns('tracker-t-2').length;
+    await harness.close();
+    harnesses = [];
+
+    let restarted = open({
+      rows: [],
+      dir: harness.dir,
+    });
+    await restarted.tick();
+    await restarted.poll();
+    assert.equal(restarted.turns('tracker-t-2').length, waited);
+    restarted.editRow('T-1', { status: 'Done' });
+    await restarted.poll();
+    assert.equal(restarted.card().columnId, 'done');
+    assert.equal(restarted.row('T-1').status, 'Done');
+    await restarted.tick();
+    assert.equal(restarted.turns('tracker-t-2').length, waited + 1);
+    let events = restarted.events().length;
+    await restarted.poll();
+    assert.equal(restarted.events().length, events);
+  });
+
+  it('drops the card when the owner cancels the finished task', async () => {
+    let harness = await delivered();
+    harness.editRow('T-1', { status: 'Cancelled' });
+    await harness.poll();
+    assert.equal(harness.card().columnId, 'rejected');
+  });
+
+  for (let [name, patch] of [
+    ['a start status alone', {}],
+    ['a start status with new text', { description: 'Use wider margins.' }],
+  ]) {
+    it(`reopens the same card on ${name} and reports a second time`, async () => {
+      let harness = await delivered();
+      let turns = harness.turns().length;
+      harness.editRow('T-1', {
+        status: 'New',
+        ...patch,
+      });
+      await harness.poll();
+      await harness.tick();
+      assert.equal(harness.row('T-1').status, 'In progress');
+      assert.equal(harness.turns().length, turns + 1);
+      assert.equal(harness.turns().at(-1).status, 'running');
+      assert.equal(Object.keys(harness.sg.get('workflowCards')).filter(id => id.startsWith('tracker-')).length, 1);
+      await harness.split(['again']);
+      await harness.finish(MAIN, 'WAIT_FOR: again | the rework\nWORKFLOW_RESULT: completed');
+      await harness.tick();
+      await harness.poll();
+      assert.equal(harness.row('T-1').status, 'In progress');
+      harness.closeChild('again');
+      await harness.tick();
+      await harness.finish(MAIN, 'Reworked.\nWORKFLOW_RESULT: completed');
+      await harness.poll();
+      assert.equal(harness.row('T-1').status, 'Ready for Review');
+      assert.match(harness.row('T-1').output, /Reworked\./);
+    });
+  }
+
+  for (let [name, close] of [
+    ['failed', { column: 'rejected' }],
+    ['was closed without an audit', { audit: null }],
+    ['failed its audit', { audit: 'failed' }],
+  ]) {
+    it(`does not finish when a child ${name}`, async () => {
+      let harness = await started();
+      harness.closeChild('a');
+      harness.closeChild('b', close);
+      await harness.tick();
+      await harness.finish(MAIN, REPORT);
+      await harness.tick();
+      await harness.poll();
+      assert.equal(harness.card().metadata.awaitingAcceptance, undefined);
+      assert.equal(harness.row('T-1').status, 'In progress');
+      assert.match(harness.row('T-1').stage, /Child card b closed without a delivered result/);
+    });
+  }
+
+  it('does not finish when a child was cancelled', async () => {
+    let harness = await started(['a']);
+    await harness.service.retireWorkItem({
+      cardId: 'a',
+      reason: 'Cancelled.',
+    }, HUMAN);
+    await harness.tick();
+    await harness.finish(MAIN, REPORT);
+    await harness.poll();
+    assert.equal(harness.row('T-1').status, 'In progress');
+  });
+
+  it('does not finish while a child is open or a card below a split child is', async () => {
+    let harness = await started();
+    harness.closeChild('a');
+    await harness.tick();
+    await harness.finish(MAIN, REPORT);
+    await harness.poll();
+    assert.equal(harness.row('T-1').status, 'In progress');
+    assert.equal(harness.card().metadata.orchestratorBlock, undefined);
+
+    let nested = await started(['a']);
+    await nested.split(['a1'], 'a');
+    nested.closeChild('a', { audit: null });
+    await nested.tick();
+    if (nested.turns().at(-1).status === 'running') await nested.finish(MAIN, REPORT);
+    await nested.poll();
+    assert.equal(nested.row('T-1').status, 'In progress');
+    nested.closeChild('a1');
+    await nested.tick();
+    await nested.finish(MAIN, REPORT);
+    await nested.poll();
+    assert.equal(nested.row('T-1').status, 'Ready for Review');
+  });
+
+  it('does not take a turn that ends in a wait, a question or without a result line for a finished task', async () => {
+    for (let answer of [
+      'WAIT_FOR: a | its result\nWORKFLOW_RESULT: completed',
+      'ESCALATION_DETAIL: Which margin?\nWORKFLOW_RESULT: needs_human',
+      'All parts are in place.',
+    ]) {
+      let harness = await started(['a']);
+      harness.closeChild('a');
+      await harness.tick();
+      await harness.finish(MAIN, answer);
+      await harness.tick();
+      await harness.poll();
+      assert.notEqual(harness.row('T-1').status, 'Ready for Review', answer);
+      assert.equal(harness.card().metadata.awaitingAcceptance, undefined, answer);
+    }
+  });
+
+  it('does not finish with an open dependency, a pause or an open audit', async () => {
+    let holds = {
+      dependency(harness) {
+        harness.readyCard('upstream', { columnId: 'backlog' });
+        harness.service.linkDependency({
+          cardId: MAIN,
+          dependsOn: [
+            {
+              cardId: 'upstream',
+            },
+          ],
+        }, HUMAN);
+      },
+      pause(harness) {
+        harness.patchCard(MAIN, {}, {
+          blockers: [WORKFLOW_PAUSE_REASON],
+        });
+      },
+      audit(harness) {
+        harness.patchCard(MAIN, {
+          independentAudit: {
+            status: 'pending',
+          },
+        });
+      },
+    };
+    for (let [name, hold] of Object.entries(holds)) {
+      let harness = await started(['a']);
+      harness.closeChild('a');
+      await harness.tick();
+      hold(harness);
+      await harness.finish(MAIN, REPORT);
+      await harness.poll();
+      assert.notEqual(harness.row('T-1').status, 'Ready for Review', name);
+      assert.equal(harness.card().metadata.awaitingAcceptance, undefined, name);
+    }
+  });
+
+  it('does not finish on a child outcome the turn could not read, and reads it next', async () => {
+    let harness = await started();
+    harness.closeChild('a');
+    await harness.tick();
+    harness.closeChild('b');
+    let turns = harness.turns().length;
+    await harness.finish(MAIN, REPORT);
+    assert.equal(harness.card().metadata.awaitingAcceptance, undefined);
+    await harness.tick();
+    assert.equal(harness.turns().length, turns + 1);
+    await harness.finish(MAIN, REPORT);
+    await harness.poll();
+    assert.equal(harness.row('T-1').status, 'Ready for Review');
+  });
+});
+
+describe('what wakes MAIN while its child cards work', () => {
+  it('leaves MAIN resting between the stages of a child and wakes it once when the child closes', async () => {
+    let harness = await started();
+    let turns = harness.turns().length;
+    harness.patchCard(MAIN, {
+      returns: [
+        {
+          eventId: 'routed-stage',
+          kind: 'completed',
+          terminal: true,
+          actionable: true,
+          routed: true,
+          correlationId: MAIN,
+          payload: {
+            fromCardId: 'a',
+          },
+          raisedAt: harness.clock.value,
+        },
+      ],
+    });
+    await harness.tick();
+    await harness.tick();
+    assert.equal(harness.turns().length, turns);
+    harness.closeChild('a');
+    await harness.tick();
+    assert.equal(harness.turns().length, turns + 1);
+    await harness.finish(MAIN, 'WAIT_FOR: b | the other part\nWORKFLOW_RESULT: completed');
+    await harness.tick();
+    assert.equal(harness.turns().length, turns + 1);
+    harness.closeChild('b');
+    await harness.tick();
+    assert.equal(harness.turns().length, turns + 2);
+  });
+
+  it('wakes MAIN for a failed run, a stopped child, a question and an edit of the owner', async () => {
+    let wakes = {
+      failure: harness => harness.patchCard(MAIN, {
+        returns: [
+          {
+            eventId: 'routed-failed',
+            kind: 'failed',
+            terminal: true,
+            actionable: true,
+            routed: true,
+            correlationId: MAIN,
+            payload: {
+              fromCardId: 'a',
+            },
+            raisedAt: harness.clock.value,
+          },
+        ],
+      }),
+      stop: harness => harness.patchCard('a', {
+        orchestratorBlock: {
+          cause: 'return_cap',
+          detail: 'It keeps returning.',
+          at: harness.clock.value++,
+        },
+      }),
+      question: harness => harness.closeChild('a', {
+        column: 'needs-decision',
+        audit: null,
+      }),
+      async edit(harness) {
+        harness.editRow('T-1', { description: 'Use wider margins.' });
+        await harness.settle();
+      },
+    };
+    for (let [name, wake] of Object.entries(wakes)) {
+      let harness = await started();
+      let turns = harness.turns().length;
+      await wake(harness);
+      await harness.tick();
+      assert.equal(harness.turns().length, turns + 1, name);
+      await harness.finish(MAIN, 'WAIT_FOR: a, b | the parts\nWORKFLOW_RESULT: completed');
+      await harness.tick();
+      assert.equal(harness.turns().length, turns + 1, `${name}, read once`);
+    }
+  });
+});
