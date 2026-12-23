@@ -5,12 +5,12 @@
 
 /**
  * @typedef {object} AdmissionRefusal
- * @property {string} reason cooldown | concurrency | host_memory | host_cpu | host_processes | group_capacity |
+ * @property {string} reason cooldown | quota | concurrency | host_memory | host_cpu | host_processes | group_capacity |
  *   orchestrator_busy (the project orchestrator session is in another turn) |
  *   context_unavailable (the mandatory context failed transiently, e.g. a Google Drive 5xx; the card retries)
  *   (provider_disabled is terminal and never classified as a refusal to wait on)
  * @property {string} message
- * @property {number|null} until epoch ms when a known window ends (cooldown)
+ * @property {number|null} until epoch ms when a known window ends (cooldown, quota)
  * @property {number|null} retryAfterMs
  * @property {object|null} load host snapshot at the refusal
  * @property {'stage'|'board'} [scope] set on a `concurrency` refusal by the board's own explicit limit
@@ -47,6 +47,7 @@ let scopedReasons = [
   'context_unavailable',
   'group_capacity',
   'cooldown',
+  'quota',
   'orchestrator_busy',
   // Capacity is free but waiters ranked ahead hold it: the one ahead may be the next card of this pass.
   'queued',
@@ -103,7 +104,7 @@ export function classifyAdmissionRefusal(source, now = Date.now()) {
 /**
  * A refusal that applies to every waiting card alike (host load, the host's agent limit, the pool's
  * concurrency limit), so an admission pass stops after it instead of asking again for each card. A
- * full resource group, a provider cooldown, a busy project orchestrator or an explicit limit of a stage
+ * full resource group, a provider cooldown or used-up quota, a busy project orchestrator or an explicit limit of a stage
  * only holds back the cards of that group, provider, project or stage.
  *
  * @param {AdmissionRefusal|null} refusal
