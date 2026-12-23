@@ -3,6 +3,19 @@ import { WorkspaceMcpError } from '../google-workspace/mcp-client.js';
 
 const SHEETS_API = 'https://sheets.googleapis.com/v4/spreadsheets';
 
+/**
+ * @param {{ userEnteredValue?: Record<string, any>, effectiveValue?: Record<string, any> }} cell of the Sheets API
+ * @returns {SheetCell}
+ */
+function sheetCell({ userEnteredValue: own, effectiveValue: shown }) {
+  return {
+    value: own?.stringValue ?? own?.numberValue ?? own?.boolValue,
+    formula: own?.formulaValue,
+    error: shown?.errorValue?.type,
+    computed: Boolean(shown) && !own,
+  };
+}
+
 /** @param {string} name */
 export function quoteSheet(name) {
   return `'${name.replace(/'/g, '\'\'')}'`;
@@ -21,6 +34,12 @@ export function columnLetter(index) {
 }
 
 /**
+ * A cell as Sheets stores it: a formula or a value of its own. Text that starts with `=` is a value.
+ * @typedef {{ value?: string|number|boolean, formula?: string, error?: string, computed?: boolean }} SheetCell
+ * @typedef {{ row: number, column: number, rows: SheetCell[][] }} SheetBlock 1-based position of the first cell
+ */
+
+/**
  * How the Google Sheets task source reads and writes one spreadsheet. Values are read as displayed. A written
  * string is literal text (never parsed as a number, date or formula); a written number is a numeric cell.
  * @typedef {object} SheetsTransport
@@ -28,8 +47,8 @@ export function columnLetter(index) {
  * @property {(range: string) => Promise<{ range?: string, values?: string[][] }>} readRange
  * @property {(sheet: string, cells: Array<{ row: number, column: number, value: string|number }>) => Promise<void>} writeCells
  *   1-based row and column numbers
- * @property {(range: string) => Promise<{ range?: string, values?: any[][] }>} [readFormulas] the cells with their
- *   formulas instead of the displayed values
+ * @property {(ranges: string[], options?: { computed?: boolean }) => Promise<{ rowCount: number, blocks: SheetBlock[] }>} [readCells]
+ *   what the cells hold, one block per range; `computed` also tells the cells a formula elsewhere fills
  * @property {(sheet: string, count: number) => Promise<void>} [addRows] blank rows at the end of the tab
  * @property {() => Promise<string|undefined>} readTimeZone the spreadsheet's time zone
  * @property {(baseMs: number) => number} [pollDelayMs] how long to wait before the next poll
@@ -164,8 +183,24 @@ export function createRestSheetsTransport({ spreadsheetId, getAccessToken, fetch
     async readRange(range) {
       return api('GET', `${baseUrl}/values/${encodeURIComponent(range)}?valueRenderOption=FORMATTED_VALUE`);
     },
-    async readFormulas(range) {
-      return api('GET', `${baseUrl}/values/${encodeURIComponent(range)}?valueRenderOption=FORMULA`);
+    // The grid read names what is a formula; the values API shows a formula and text starting with `=` alike.
+    async readCells(ranges, { computed = false } = {}) {
+      let value = computed ? 'effectiveValue' : 'effectiveValue(errorValue(type))';
+      let query = new URLSearchParams([
+        ...ranges.map(range => ['ranges', range]),
+        ['fields', `sheets(properties(gridProperties(rowCount)),data(startRow,startColumn,rowData(values(userEnteredValue,${value}))))`],
+        ['prettyPrint', 'false'],
+      ]);
+      let data = await api('GET', `${baseUrl}?${query}`);
+      let [{ properties, data: blocks }] = data.sheets;
+      return {
+        rowCount: properties.gridProperties.rowCount,
+        blocks: blocks.map(block => ({
+          row: (block.startRow ?? 0) + 1,
+          column: (block.startColumn ?? 0) + 1,
+          rows: (block.rowData ?? []).map(({ values = [] }) => values.map(sheetCell)),
+        })),
+      };
     },
     async addRows(sheet, count) {
       let data = await api('GET', `${baseUrl}?fields=sheets.properties(sheetId,title)`);
