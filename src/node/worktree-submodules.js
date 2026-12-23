@@ -9,9 +9,8 @@ import { fileSha256 } from './runtime-continuity/desktop-candidate-manifest.js';
 import { REMOTE_URL } from './workflow-submodule-history.js';
 import { headCommits, hiddenChange, statusLines } from './worktree-changes.js';
 
-// Ignored content the board or its tools can create again. Any other ignored file may be the only copy.
-const DISPOSABLE = new Set([
-  'node_modules',
+// Ignored files the system or the board's tools write again. Any other ignored file may be the only copy.
+const DISPOSABLE_FILES = new Set([
   PROJECT_GRAPH_CACHE_FILE,
   '.DS_Store',
 ]);
@@ -40,14 +39,32 @@ async function repositoriesIn(modulesDir) {
   return found;
 }
 
-// The checkouts the index of a repository records as submodules and that hold a repository.
-async function submoduleCheckouts(checkout) {
+// The folders the index of a repository records as submodules.
+async function submoduleFolders(checkout) {
   let listed = await plainGit(['ls-files', '-s', '-z'], checkout);
   if (!listed.ok) throw new Error(`cannot list the submodules of ${checkout}`);
-  let dirs = parts(listed).filter(line => line.startsWith('160000 '))
+  return parts(listed).filter(line => line.startsWith('160000 '))
     .map(line => path.join(checkout, line.slice(line.indexOf('\t') + 1)));
+}
+
+// Those that hold a repository.
+async function submoduleCheckouts(checkout) {
+  let dirs = await submoduleFolders(checkout);
   let present = await Promise.all(dirs.map(dir => exists(path.join(dir, '.git'))));
   return dirs.filter((_, index) => present[index]);
+}
+
+// A submodule folder with content but no repository, for example after a failed clone. `git status` does not show it.
+async function strayFolder(checkout) {
+  for (let dir of await submoduleFolders(checkout)) {
+    if (await exists(path.join(dir, '.git'))) continue;
+    let entries = await fs.readdir(dir).catch((error) => {
+      if (error.code === 'ENOENT') return [];
+      throw error;
+    });
+    if (entries.length) return path.relative(checkout, dir);
+  }
+  return null;
 }
 
 async function gitDirOf(checkout) {
@@ -84,23 +101,52 @@ async function isKept(checkout, name, kept) {
   return hashes.every(hash => hash === recorded.sha256);
 }
 
+// Whether a node_modules folder holds only links and the packages npm recorded as installed there. The content of an
+// installed package is not read.
+async function holdsOnlyPackages(folder) {
+  let installed = null;
+  let isInstalled = async (name) => {
+    installed ??= await fs.readFile(path.join(folder, '.package-lock.json'), 'utf8')
+      .then(text => JSON.parse(text).packages ?? {}).catch(() => ({}));
+    return Object.hasOwn(installed, `node_modules/${name}`);
+  };
+  for (let entry of await fs.readdir(folder, { withFileTypes: true })) {
+    if (entry.isSymbolicLink()) continue;
+    if (entry.isFile() && (entry.name === '.package-lock.json' || DISPOSABLE_FILES.has(entry.name))) continue;
+    if (!entry.isDirectory()) return false;
+    if (entry.name !== '.bin' && !entry.name.startsWith('@')) {
+      if (!await isInstalled(entry.name)) return false;
+      continue;
+    }
+    for (let inner of await fs.readdir(path.join(folder, entry.name), { withFileTypes: true })) {
+      if (inner.isSymbolicLink()) continue;
+      if (entry.name === '.bin' || !inner.isDirectory() || !await isInstalled(`${entry.name}/${inner.name}`)) return false;
+    }
+  }
+  return true;
+}
+
 // Whether an ignored path holds a file that may exist only there. A tree of empty folders holds nothing.
-async function holdsFiles(checkout, name, kept) {
-  if (DISPOSABLE.has(path.basename(name))) return false;
+async function holdsFiles(checkout, name, { repoRoot, keptOutputs }) {
   let file = path.join(checkout, name);
   let stat = await fs.lstat(file);
-  if (!stat.isDirectory()) return !(stat.isFile() && await isKept(checkout, name, kept));
+  let isModules = path.basename(name) === 'node_modules';
+  // The board links the packages of the base checkout.
+  if (isModules && stat.isSymbolicLink()) return path.resolve(await fs.readlink(file)) !== path.join(path.resolve(repoRoot), 'node_modules');
+  if (stat.isFile()) return !DISPOSABLE_FILES.has(path.basename(name)) && !await isKept(checkout, name, keptOutputs);
+  if (!stat.isDirectory()) return true;
+  if (isModules && await holdsOnlyPackages(file)) return false;
   for (let entry of await fs.readdir(file)) {
-    if (await holdsFiles(checkout, path.join(name, entry), kept)) return true;
+    if (await holdsFiles(checkout, path.join(name, entry), { repoRoot, keptOutputs })) return true;
   }
   return false;
 }
 
-async function changesIn(checkout, kept = null) {
+async function changesIn(checkout, base) {
   let status = await statusLines(checkout, ['--ignored=matching']);
   let ignored = [];
   for (let line of status) {
-    if (line.startsWith('!! ') && await holdsFiles(checkout, line.slice(3), kept)) ignored.push(line.slice(3));
+    if (line.startsWith('!! ') && await holdsFiles(checkout, line.slice(3), base)) ignored.push(line.slice(3));
   }
   return {
     changed: status.some(line => !line.startsWith('!! ')) || Boolean(await hiddenChange(checkout)),
@@ -108,9 +154,11 @@ async function changesIn(checkout, kept = null) {
   };
 }
 
-async function checkoutWork(checkout, place, kept = null) {
-  let { changed, ignored } = await changesIn(checkout, kept);
+async function checkoutWork(checkout, place, base) {
+  let { changed, ignored } = await changesIn(checkout, base);
   if (changed) return { code: 'uncommitted', detail: `${place} has changes or untracked files` };
+  let stray = await strayFolder(checkout);
+  if (stray) return { code: 'uncommitted', detail: `${place} has files in the folder of submodule ${stray}, which has no repository` };
   if (!ignored.length) return null;
   return { code: 'ignored_files', detail: `${place} has ignored files that may exist only there: ${ignored.slice(0, 5).join(', ')}` };
 }
@@ -187,10 +235,10 @@ async function heldCommitsOf({ checkout, name }, repoRoot) {
 
 async function heldBy({ worktreePath, modulesDir, repoRoot, keptOutputs }) {
   let submodules = await submodulesOf(worktreePath, modulesDir);
-  let own = await checkoutWork(worktreePath, 'the checkout', keptOutputs);
+  let own = await checkoutWork(worktreePath, 'the checkout', { repoRoot, keptOutputs });
   if (own) return own;
   for (let { checkout, name } of submodules) {
-    let held = await checkoutWork(checkout, `submodule ${name}`);
+    let held = await checkoutWork(checkout, `submodule ${name}`, { repoRoot });
     if (held) return held;
   }
   for (let submodule of submodules) {
@@ -221,7 +269,7 @@ export async function submoduleWork({ worktreePath, adminDir, repoRoot, keptOutp
     await fs.access(modulesDir);
   } catch (error) {
     if (error.code === 'ENOENT') {
-      let held = await checkoutWork(worktreePath, 'the checkout', keptOutputs).catch(cause => ({
+      let held = await checkoutWork(worktreePath, 'the checkout', { repoRoot, keptOutputs }).catch(cause => ({
         code: 'unreadable', detail: `cannot check the ignored files: ${cause.message}`,
       }));
       return { initialized: false, held };

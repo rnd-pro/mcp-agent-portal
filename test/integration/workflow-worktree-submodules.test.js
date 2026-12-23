@@ -44,6 +44,22 @@ describe('removing a finished worktree with submodules', () => {
     return dir;
   }
 
+  // As npm leaves it: packages, a scope, command links and the record of what is installed.
+  function installPackages(modules) {
+    for (let name of ['pkg', '@scope/pkg']) {
+      fs.mkdirSync(path.join(modules, name), { recursive: true });
+      fs.writeFileSync(path.join(modules, name, 'index.js'), '');
+    }
+    fs.mkdirSync(path.join(modules, '.bin'));
+    fs.symlinkSync('../pkg/index.js', path.join(modules, '.bin/pkg'));
+    fs.writeFileSync(path.join(modules, '.package-lock.json'), JSON.stringify({
+      packages: {
+        'node_modules/pkg': {},
+        'node_modules/@scope/pkg': {},
+      },
+    }));
+  }
+
   // A nested submodule is cloned from its recorded url, so the remotes are reachable for this call only.
   async function provision(cardId) {
     let settings = {
@@ -102,8 +118,7 @@ describe('removing a finished worktree with submodules', () => {
   });
 
   it('removes it when its submodules hold nothing of their own, and keeps every branch', async () => {
-    fs.mkdirSync(path.join(worktree.path, 'node_modules/pkg'), { recursive: true });
-    fs.writeFileSync(path.join(worktree.path, 'node_modules/pkg/index.js'), '');
+    installPackages(path.join(worktree.path, 'node_modules'));
     fs.mkdirSync(path.join(worktree.path, 'tmp/fixtures'), { recursive: true });
     let result = await remove();
     assert.equal(result.removed, true, result.detail);
@@ -193,6 +208,11 @@ describe('removing a finished worktree with submodules', () => {
       fs.writeFileSync(path.join(worktree.path, 'tmp/material.md'), 'only here');
     }],
     'an ignored file': ['ignored_files', /\.env/, () => fs.writeFileSync(path.join(worktree.path, '.env'), 'KEY=1')],
+    'a report in node_modules of a submodule': ['ignored_files', /node_modules/, () => {
+      fs.appendFileSync(path.join(git(submodule, 'rev-parse', '--absolute-git-dir'), 'info/exclude'), 'node_modules/\n');
+      installPackages(path.join(submodule, 'node_modules'));
+      fs.writeFileSync(path.join(submodule, 'node_modules/report.md'), 'only here');
+    }],
     'a repository inside the submodule folder': ['submodules', /is not stored with the worktree/, () => {
       let store = git(submodule, 'rev-parse', '--absolute-git-dir');
       fs.rmSync(path.join(submodule, '.git'));
@@ -206,6 +226,19 @@ describe('removing a finished worktree with submodules', () => {
       await assertKept(code, detail);
     });
   }
+
+  it('keeps it with files in a submodule folder without a repository, and removes it with an empty one', async () => {
+    let folder = path.join(submodule, 'deps/nested');
+    let store = git(folder, 'rev-parse', '--absolute-git-dir');
+    fs.rmSync(folder, { recursive: true });
+    fs.rmSync(store, { recursive: true });
+    fs.mkdirSync(folder);
+    fs.writeFileSync(path.join(folder, 'notes.md'), 'only here');
+    await assertKept('uncommitted', /deps\/nested/);
+    fs.rmSync(path.join(folder, 'notes.md'));
+    let result = await remove();
+    assert.equal(result.removed, true, result.detail);
+  });
 
   it('does not take the branches of a local clone source for published', async () => {
     let base = path.join(repoRoot, 'vendor/sub');

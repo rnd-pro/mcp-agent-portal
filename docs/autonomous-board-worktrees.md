@@ -437,8 +437,10 @@ when the submodules, at any depth, hold nothing of their own:
   from the `https` or `ssh` remote. The board clones card submodules from the base
   checkout, so the base checkout's submodule can prove it too. Nothing is fetched
   for this check: a pushed commit counts after the next fetch in the base checkout;
-- no ignored file besides `node_modules`, the Project Graph cache and `.DS_Store`;
-  empty folders do not count, nor does a result file whose copy in the evidence folder
+- no file in a submodule folder that has no repository, for example after a failed clone;
+- no ignored file besides the Project Graph cache, `.DS_Store` and `node_modules`. The last
+  counts only as the board's link to the base checkout, or as a folder that holds nothing but
+  links and packages its `.package-lock.json` lists; packages are not searched. Empty folders do not count, nor does a result file whose copy in the evidence folder
   has the same bytes. This rule holds for every worktree, with or without submodules.
 
 Anything else, or a check that fails, keeps the worktree with the reason. The checks
