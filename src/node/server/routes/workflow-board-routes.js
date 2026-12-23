@@ -408,9 +408,8 @@ export function createWorkflowBoardRoutes(ctx = {}) {
 
     // An optional `automation.rootConvergence` override rides the existing body passthrough into
     // updateWorkflowBoard, where normalizeWorkflowBoardAutomation merges it. Unlike the board budget it
-    // has no opt-in gate — the per-root convergence defaults always apply, and on breach the service
-    // routes the root to a terminal (needs-decision park, reject fallback) rather than looping. No new
-    // param at this layer.
+    // has no opt-in gate: the per-root convergence limits always apply, and on breach the service holds
+    // the cards of the root in their stages.
     'POST /api/workflow-board/automation': async (req, res) => {
       try {
         let body = await parseBody(req);

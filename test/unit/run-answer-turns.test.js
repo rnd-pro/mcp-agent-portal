@@ -5,7 +5,9 @@ import { reviewVerdict } from '../../src/node/owner-controls/independent-audit.j
 import { boundedPlanText, PLAN_TEXT_LIMIT } from '../../src/node/project-orchestrators.js';
 import { extractFinalAgentResponse } from '../../src/node/proxy/task-router-text.js';
 import { ANSWER_TURN_SEPARATOR, boundedAnswer, decidingTurn } from '../../src/node/run-answer-turns.js';
-import { auditVerdict, lastWorkflowResult, nextStageRequest } from '../../src/node/workflow-run-markers.js';
+import {
+  auditVerdict, continueRunsReason, lastWorkflowResult, nextStageRequest,
+} from '../../src/node/workflow-run-markers.js';
 
 const REMARK = 'The background task has finished. Nothing new needs action.';
 
@@ -62,5 +64,34 @@ describe('final answer of a run with several turns', () => {
       '## Update\n\nWORKFLOW_RESULT: completed',
     );
     assert.equal(extractFinalAgentResponse(`## Agent Response\n\n${answer}\n\n## Stats\n- Exit code: 0`), answer);
+  });
+});
+
+describe('the line that continues past the run limit', () => {
+  it('is read in every form a model writes it', () => {
+    for (let line of [
+      'CONTINUE_RUNS: clear the cache',
+      'CONTINUE_RUNS : clear the cache',
+      '   continue_runs: clear the cache',
+      '- CONTINUE_RUNS: clear the cache',
+      '* `CONTINUE_RUNS: clear the cache`',
+      '1. **CONTINUE_RUNS:** clear the cache',
+      '**CONTINUE_RUNS: clear the cache**',
+      '**CONTINUE_RUNS**: clear the cache',
+      '`CONTINUE_RUNS:` clear the cache',
+    ]) assert.equal(continueRunsReason(`Read.\n${line}\r\nWORKFLOW_RESULT: completed`), 'clear the cache', line);
+  });
+
+  it('needs a reason of its own at the start of a line', () => {
+    for (let line of [
+      'CONTINUE_RUNS:',
+      '**CONTINUE_RUNS:**',
+      '`CONTINUE_RUNS: <what changes now>`',
+      'I write no CONTINUE_RUNS: line',
+    ]) assert.equal(continueRunsReason(`${line}\nWORKFLOW_RESULT: completed`), null, line);
+  });
+
+  it('keeps its turn after a closing remark', () => {
+    assert.equal(continueRunsReason(turns('**CONTINUE_RUNS:** clear the cache', REMARK)), 'clear the cache');
   });
 });

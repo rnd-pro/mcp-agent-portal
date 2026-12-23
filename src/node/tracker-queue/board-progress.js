@@ -112,6 +112,7 @@ function childStatus(service, { card, column }, ancestors) {
     question: report.reason,
     questionKey: report.questions?.[0].key,
     guard: report.kind === 'guard' ? report : undefined,
+    atLimit: report.kind === 'guard' && card.metadata?.orchestratorBlock?.cause === 'root_convergence',
     held: column?.automation?.action === 'await_human' && card.metadata?.rootConvergenceBreached,
   };
 }
@@ -147,6 +148,10 @@ function descendantStatus(service, card, board) {
 
 function parentReport({ active, report }, children, closed) {
   if (!active && report.kind === 'decision') return withChildQuestions(report, children);
+  // A card that waits for its stopped part cannot go on without the answer the part asks for.
+  let stopped = !active && report.kind === 'dependency' && !children.some(child => child.active || child.state === 'able')
+    && children.find(child => child.atLimit);
+  if (stopped) return stopped.guard;
   if (active || (report.state === 'waiting' && report.kind !== 'guard')) return report;
   let rollup = waitingRollupReport(children);
   if (!rollup) {
