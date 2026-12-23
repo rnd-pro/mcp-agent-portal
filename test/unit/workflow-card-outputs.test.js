@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { declaredOutputs, pinOutputs } from '../../src/node/workflow-card-outputs.js';
+import { cardEvidenceDir, preserveCardEvidence } from '../../src/node/workflow-worktree.js';
 import { closeBoards, HUMAN, openBoard } from './fixtures/card-ordering-board.js';
 import { initAuditRepository } from './support/audit-repository.js';
 
@@ -45,7 +46,7 @@ describe('output files of a card', () => {
   }
 
   async function execute(id, answer, files) {
-    addCard(id);
+    if (!harness.sg.get(`workflowCards/${id}`)) addCard(id);
     await harness.service.orchestrateWorkItem({
       cardId: id,
       force: true,
@@ -69,7 +70,7 @@ describe('output files of a card', () => {
     assert.equal(harness.runOf(id).routing.stage, 'audit');
   }
 
-  async function passAndClose(id) {
+  async function endAudit(id, text) {
     let [taskId] = harness.runOf(id).taskIds;
     let drive = () => harness.service.reconcileWorkflowRuntimeTasks({
       boardId: harness.board.id,
@@ -78,13 +79,17 @@ describe('output files of a card', () => {
       status: 'completed',
       events: [
         {
-          text: 'Read everything.\nCOMPLETION_PROOF: PASS',
+          text,
         },
       ],
     }]]), {
       drive: true,
     });
     await drive();
+    return drive;
+  }
+
+  async function close(id, drive) {
     let decided = await harness.service.commitCardForCard({
       cardId: id,
       decision: 'no_commit',
@@ -93,6 +98,10 @@ describe('output files of a card', () => {
     assert.equal(decided.ok, true, JSON.stringify(decided));
     await drive();
     assert.equal(harness.card(id).columnId, 'done');
+  }
+
+  async function passAndClose(id) {
+    await close(id, await endAudit(id, 'Read everything.\nCOMPLETION_PROOF: PASS'));
   }
 
   function assertWorktreeKept(id, root, detail) {
@@ -123,21 +132,29 @@ describe('output files of a card', () => {
     assert.deepEqual(outputs.files, [pinned]);
   });
 
-  it('lets the cards of the same task read the kept files, and no other card', async () => {
+  it('lets the cards split from the same task read the kept files, and no card that only claims the parent', async () => {
     harness.readyCard('top', {
+      projectId: 'shop',
       columnId: 'backlog',
     });
+    let split = await harness.service.decomposeWorkItem({
+      cardId: 'top',
+      childColumnId: 'in-progress',
+      childItems: ['a', 'b'].map(id => ({
+        id,
+        title: `Part ${id}`,
+        assignedAgent: 'backend-engineer',
+        acceptanceCriteria: ['Done'],
+      })),
+    }, HUMAN);
+    assert.equal(split.ok, true, JSON.stringify(split));
     await execute('a', DECLARED, {
       [REPORT]: 'findings\n',
-    });
-    harness.patchCard('a', {
-      parentCardId: 'top',
     });
     await startAudit('a');
     await passAndClose('a');
     let { dir } = harness.card('a').metadata.outputs;
 
-    addCard('b', 'top');
     await harness.service.orchestrateWorkItem({
       cardId: 'b',
       force: true,
@@ -145,7 +162,7 @@ describe('output files of a card', () => {
     assert.deepEqual(harness.pool.calls.at(-1).read_dirs, [dir]);
     assert.ok(lastPrompt().includes(`- a: ${path.join(dir, REPORT)}`));
 
-    addCard('stranger');
+    addCard('stranger', 'top');
     await harness.service.orchestrateWorkItem({
       cardId: 'stranger',
       force: true,
@@ -161,7 +178,7 @@ describe('output files of a card', () => {
     await startAudit('a');
     write(root, REPORT, 'other findings\n');
     await passAndClose('a');
-    assertWorktreeKept('a', root, /tmp\/report\.md changed after the audit started/);
+    assertWorktreeKept('a', root, /tmp\/report\.md is not the version that passed the audit/);
     assert.equal(harness.card('a').metadata.outputs.dir, undefined);
   });
 
@@ -197,13 +214,53 @@ describe('output files of a card', () => {
     assertWorktreeKept('a', root, /outside\.md is not a plain path/);
   });
 
-  it('keeps the worktree when the answer names an ignored file it did not declare', async () => {
-    let root = await execute('a', `The findings are in \`${REPORT}:12\`.\nWORKFLOW_RESULT: completed`, {
+  it('delivers what the passed audit saw, also after a later audit that ended without a verdict', async () => {
+    let root = await execute('a', DECLARED, {
+      [REPORT]: 'good\n',
+    });
+    await startAudit('a');
+    await endAudit('a', 'Read everything.\nCOMPLETION_PROOF: PASS');
+    write(root, REPORT, 'BAD\n');
+    await startAudit('a');
+    let drive = await endAudit('a', 'I looked around.');
+    await close('a', drive);
+    assertWorktreeKept('a', root, /not the version that passed the audit/);
+    assert.equal(fs.existsSync(path.join(repo, '.agent-portal-worktrees/evidence/a')), false);
+  });
+
+  it('closes a card whose file cannot be checked, and the other cards of the same pass', async () => {
+    let root = await execute('a', DECLARED, {
       [REPORT]: 'findings\n',
     });
     await startAudit('a');
+    await endAudit('a', 'COMPLETION_PROOF: PASS');
+    fs.truncateSync(path.join(root, REPORT), 600 * 1024 * 1024);
+    let second = await execute('b', DECLARED, {
+      [REPORT]: 'findings\n',
+    });
+    await startAudit('b');
+    let drive = await endAudit('b', 'COMPLETION_PROOF: PASS');
+    await harness.service.commitCardForCard({
+      cardId: 'a',
+      decision: 'no_commit',
+      reason: 'The result is a report.',
+    }, HUMAN);
+    await close('b', drive);
+    assert.equal(harness.card('a').columnId, 'done');
+    assertWorktreeKept('a', root, /larger than 64 MB/);
+    assert.equal(fs.existsSync(second), false);
+  });
+
+  it('removes the worktree when the answer only mentions an ignored file', async () => {
+    let root = await execute('a', `I read tmp/notes.md.\n${DECLARED}`, {
+      [REPORT]: 'findings\n',
+      'tmp/notes.md': 'notes\n',
+    });
+    await startAudit('a');
     await passAndClose('a');
-    assertWorktreeKept('a', root, /without an OUTPUT_FILE line: tmp\/report\.md/);
+    assert.equal(harness.card('a').columnId, 'done');
+    assert.equal(fs.existsSync(root), false);
+    assert.deepEqual(harness.card('a').metadata.outputs.files.map(file => file.path), [REPORT]);
   });
 
   it('takes the outputs from no caller', () => {
@@ -231,6 +288,61 @@ describe('output file declarations', () => {
     recursive: true,
     force: true,
   }));
+
+  it('ignores a line inside a code block', () => {
+    assert.deepEqual(declaredOutputs('Write it so:\n```text\nOUTPUT_FILE: tmp/example.md\n```\nOUTPUT_FILE: tmp/real.md'), ['tmp/real.md']);
+    assert.deepEqual(declaredOutputs('~~~\nOUTPUT_FILE: tmp/example.md\n~~~'), []);
+  });
+
+  it('checks a large file in pieces and refuses one over the limit with its reason', async () => {
+    fs.writeFileSync(path.join(root, 'tmp/long.txt'), `eyJ${'a'.repeat(8 * 1024 * 1024)}`);
+    fs.writeFileSync(path.join(root, 'tmp/late.txt'), `${'x '.repeat(300 * 1024)}ghp_${'a1B2'.repeat(9)}`);
+    let piece = 256 * 1024;
+    fs.writeFileSync(path.join(root, 'tmp/split.txt'), `${' '.repeat(piece - 10)}ghp_${'a1B2'.repeat(9)}`);
+    fs.writeFileSync(path.join(root, 'tmp/huge.bin'), '');
+    fs.truncateSync(path.join(root, 'tmp/huge.bin'), 600 * 1024 * 1024);
+    let { files, refused } = await pinOutputs(root, ['tmp/long.txt', 'tmp/late.txt', 'tmp/split.txt', 'tmp/huge.bin']);
+    assert.deepEqual(files.map(file => file.path), ['tmp/long.txt']);
+    assert.deepEqual(refused.map(file => file.reason), [
+      'contains a secret (access key)', 'contains a secret (access key)', 'is larger than 64 MB',
+    ]);
+  });
+
+  it('leaves no foreign bytes in the evidence folder when the file changes before the copy', async () => {
+    fs.writeFileSync(path.join(root, 'tmp/a.md'), 'audited');
+    let { files: [pinned] } = await pinOutputs(root, ['tmp/a.md']);
+    let copy = () => preserveCardEvidence({
+      repoRoot: root,
+      cardId: 'a',
+      worktreePath: root,
+      paths: ['tmp/a.md'],
+      hashOf: () => pinned.sha256,
+    });
+    assert.equal((await copy()).ok, true);
+    fs.writeFileSync(path.join(root, 'tmp/a.md'), 'foreign');
+    let result = await copy();
+    assert.equal(result.ok, false);
+    assert.match(result.detail, /tmp\/a\.md changed/);
+    let kept = path.join(cardEvidenceDir(root, 'a'), 'tmp');
+    assert.deepEqual(fs.readdirSync(kept), ['a.md']);
+    assert.equal(fs.readFileSync(path.join(kept, 'a.md'), 'utf8'), 'audited');
+  });
+
+  it('refuses the names and contents of credentials', async () => {
+    let token = `ghp_${'a1B2'.repeat(9)}`;
+    let secrets = {
+      '.npmrc': 'x',
+      'tmp/credentials.json': '{}',
+      'tmp/ID_RSA': 'x',
+      'tmp/key.txt': '-----BEGIN PRIVATE KEY-----\nx',
+      'tmp/wide.txt': Buffer.from(token, 'utf16le'),
+      'tmp/env.txt': 'password = "abc12345678"',
+    };
+    for (let [name, body] of Object.entries(secrets)) fs.writeFileSync(path.join(root, name), body);
+    let { files, refused } = await pinOutputs(root, Object.keys(secrets));
+    assert.deepEqual(files, []);
+    assert.equal(refused.length, 6);
+  });
 
   it('reads one path per line and only from line starts', () => {
     assert.deepEqual(declaredOutputs('Say `OUTPUT_FILE: x`.\nOUTPUT_FILE: ./tmp/a b.md\nOUTPUT_FILE: `tmp/c.md`\nOUTPUT_FILE: tmp/c.md'), [
@@ -265,9 +377,9 @@ describe('output file declarations', () => {
       'is reached through a link',
       'is a hard link',
       'is not a file',
-      'is Git data',
+      'is a hidden file or in a hidden folder',
       'has the name of a secret file',
-      'contains an access key',
+      'contains a secret (access key)',
       'is missing',
     ]);
   });

@@ -15,7 +15,8 @@ export const PRIVATE_EVIDENCE_PATTERNS = [
 const SECRET_PATH_PATTERNS = [
   /(^|\/)\.env(\.|$)/i,
   /\.(pem|key|p12|pfx)$/i,
-  /(^|\/)id_(rsa|ed25519|ecdsa|dsa)(\.|$)/,
+  /(^|\/)id_(rsa|ed25519|ecdsa|dsa)(\.|$)/i,
+  /(^|\/)credentials(\.json)?$/i,
 ];
 
 export const HYGIENE_OFFENDER_PATTERNS = [

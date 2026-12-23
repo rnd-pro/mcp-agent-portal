@@ -103,7 +103,7 @@ import {
 import { commitAuditOf } from './workflow-commit-gate.js';
 import { CAP, daemonPrincipal, derivePrincipal, evaluateIntent } from './server/principal.js';
 import { getStateGraph } from './state-graph.js';
-import { RESTART_CAP, cardOrdering, isUndecided, orderingRefusal, parentsOf, restartCapAdvice } from './workflow-card-ordering.js';
+import { RESTART_CAP, cardOrdering, isUndecided, orderingRefusal, restartCapAdvice } from './workflow-card-ordering.js';
 import { getTeamMemoryRoot } from '../../packages/agent-pool-mcp/src/runtime/paths.js';
 import { classifyAdmissionRefusal, isHostWideRefusal } from './admission-refusal.js';
 import { isDeterministicStage, workItemRoutingArgs } from './workflow-model-routing.js';
@@ -184,7 +184,7 @@ import {
   EXECUTOR_SAFETY_BLOCK, OUTPUT_FILES_PLAN_RULE, OUTPUT_FILES_RULE, TESTING_MODES, testingDecisionBlock,
 } from './workflow-stage-prompt.js';
 import {
-  auditOutputLines, declaredOutputs, keepOutputs, keptOutputsBlock, pinOutputs, undeclaredOutputs,
+  auditOutputLines, declaredOutputs, keepOutputs, keptOutputsBlock, pinOutputs,
 } from './workflow-card-outputs.js';
 import { queueEntryDropOps } from './workflow-queue-drop.js';
 import { createImprovementProposals } from './improvement-proposals/improvement-proposals.js';
@@ -7508,36 +7508,30 @@ export function createWorkflowBoardService(opts = {}) {
 
   // A closing card whose worktree holds nothing to publish gives it up; any other worktree is preserved. The declared
   // output files are copied first, and a file that cannot be kept as audited keeps the worktree.
-  async function releaseUnchangedWorktree(card, at, runtimeTasks) {
+  async function releaseUnchangedWorktree(card, at) {
     let wt = cardWorktree(card);
     if (!wt) return card;
-    let runs = getRunsForCard(card.id);
     let metadata = { ...asObject(card.metadata) };
     let declared = metadata.outputs?.paths ?? [];
-    let keepWorktree = detail => ({
-      ...card,
-      metadata: retainedWorktreeMetadata(card.id, metadata, { code: 'outputs', detail, path: wt.path, branch: wt.branch }, at),
-    });
     if (declared.length) {
       let repoRoot = wt.repoRoot ?? cardBaseRepo(card);
       let dir = cardEvidenceDir(repoRoot, card.id);
-      let audit = runs.findLast(run => run.status === 'completed' && run.auditRevision);
       let { files, problem } = await keepOutputs({
         root: wt.path,
         dir,
         names: declared,
-        pinned: audit?.auditRevision.outputs,
-        copy: paths => worktreeOps.preserveCardEvidence({ repoRoot, cardId: card.id, worktreePath: wt.path, paths }),
-      });
-      if (problem) return keepWorktree(problem);
+        pinned: metadata.outputs.passed,
+        copy: (paths, hashOf) => worktreeOps.preserveCardEvidence({
+          repoRoot, cardId: card.id, worktreePath: wt.path, paths, hashOf,
+        }),
+      }).catch(error => ({ files: [], problem: `output files cannot be kept: ${error.message}` }));
+      if (problem) {
+        let held = { code: 'outputs', detail: problem, path: wt.path, branch: wt.branch };
+        return { ...card, metadata: retainedWorktreeMetadata(card.id, metadata, held, at) };
+      }
       metadata.outputs = { dir, files };
     }
     if (await cardNeedsPublish(card)) return { ...card, metadata };
-    let answers = runs.filter(run => (run.roleRouting?.stage ?? run.routing?.stage) === 'execute')
-      .map(run => workerFinalAnswerText(run, runtimeTasks) ?? run.verification?.text);
-    let undeclared = await undeclaredOutputs(wt.path, answers, declared).catch(() => null);
-    if (!undeclared) return keepWorktree('its ignored files cannot be listed');
-    if (undeclared.length) return keepWorktree(`the result names ignored files without an OUTPUT_FILE line: ${undeclared.join(', ')}`);
     let result = await removeCardWorktree(card, wt);
     if (result?.kept) return { ...card, metadata: retainedWorktreeMetadata(card.id, metadata, result, at) };
     metadata.releasedArtifactRevision = metadata.commitDecision?.artifactRevision ?? null;
@@ -7623,7 +7617,7 @@ export function createWorkflowBoardService(opts = {}) {
           || await cardDelivery.completionRefusal(latestCard)
           || getCard(card.id).version !== baseVersion) continue;
         if (delivery.record) latestCard = withResultDelivery(latestCard, delivery.record);
-        latestCard = await releaseUnchangedWorktree(latestCard, runtimeNow, runtimeTasks);
+        latestCard = await releaseUnchangedWorktree(latestCard, runtimeNow);
         let decided = runtimeAdvanceCardOps(
           board, latestCard, closeColumnId, principal, runtimeNow,
           `Autonomous release tail: closing ${card.id} to ${closeColumnId} after the orchestrator's commit decision: ${commitDecisionNote(latestCard.metadata.commitDecision)}.`,
@@ -7759,6 +7753,16 @@ export function createWorkflowBoardService(opts = {}) {
               signed.artifactRevision = reviewed.artifactRevision;
               checks = { ...checks, audit: signed };
               cardOps.push(checksSetOp(card.id, checks, runtimeNow, principal));
+            }
+            // A later audit that ends without a verdict leaves this pass in force, and these are the files it saw.
+            if (freshRunPass && currentReview && reviewed.outputs && latestCard.metadata.outputs?.paths) {
+              latestCard = {
+                ...latestCard,
+                metadata: {
+                  ...latestCard.metadata,
+                  outputs: { ...latestCard.metadata.outputs, passed: { ...reviewed.outputs, auditRunId: latestFinished.id } },
+                },
+              };
             }
             if (runVerdict === 'pass' && currentReview && (!cardWorktree(latestCard) || !needsPublish)) {
               latestCard = {
@@ -9929,6 +9933,7 @@ export function createWorkflowBoardService(opts = {}) {
           type: 'child_card_created',
           cardId: child.id,
           parentCardId: parent.id,
+          projectId: child.projectId,
           columnId: child.columnId,
           assignedAgent: child.assignedAgent,
         })),
@@ -10509,10 +10514,46 @@ export function createWorkflowBoardService(opts = {}) {
     return cardWorktree(card) ? `${EXECUTOR_SAFETY_BLOCK}\n\n${OUTPUT_FILES_RULE}` : EXECUTOR_SAFETY_BLOCK;
   }
 
-  // The cards below the same topmost card, and that card, whose audited output files the host kept.
+  // The parent of each card a decompose call created, as the board recorded it. A card edit can set parentCardId and
+  // metadata.rootCardId, so they prove nothing here; a card later moved to another parent or project has no link.
+  function recordedParents() {
+    let parents = new Map();
+    for (let event of Object.values(getCollection(stateGraph, 'workflowTransitions'))) {
+      if (event.eventType !== 'decomposition') continue;
+      for (let effect of event.sideEffects ?? []) {
+        if (effect.type !== 'child_card_created') continue;
+        let child = stateGraph.get(`workflowCards/${effect.cardId}`);
+        if (child?.parentCardId !== effect.parentCardId || child.createdAt !== event.createdAt) continue;
+        if (effect.projectId !== undefined && effect.projectId !== child.projectId) continue;
+        parents.set(child.id, effect.parentCardId);
+      }
+    }
+    return parents;
+  }
+
+  function recordedAbove(cardId, parents) {
+    let above = [];
+    for (let id = parents.get(cardId); id && !above.includes(id); id = parents.get(id)) above.push(id);
+    return above;
+  }
+
+  /**
+   * The open cards the orchestrators of a task created below its card, at any depth.
+   * @param {string} cardId
+   * @returns {object[]}
+   */
+  function openTaskCards(cardId) {
+    let parents = recordedParents();
+    return allCardsBelow(cardId, { open: true }).filter(card => recordedAbove(card.id, parents).includes(cardId));
+  }
+
+  // The cards of the same task, by the recorded links, whose audited output files the host kept.
   function cardsWithKeptOutputs(card) {
-    let topOf = item => (parentsOf(item, id => stateGraph.get(`workflowCards/${id}`)).at(-1) ?? item).id;
-    return workCards().filter(item => item.metadata?.outputs?.dir && topOf(item) === topOf(card));
+    let kept = workCards().filter(item => item.metadata?.outputs?.dir);
+    if (!kept.length) return kept;
+    let parents = recordedParents();
+    let topOf = id => recordedAbove(id, parents).at(-1) ?? id;
+    return kept.filter(item => topOf(item.id) === topOf(card.id));
   }
 
   function buildWorkItemPrompt(card, args = {}) {

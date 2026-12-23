@@ -5,13 +5,17 @@ import { constants } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 
-import { KEY_PREFIX_RE, TOKEN_SHAPE_RE } from './chat-events/redaction.js';
-import { ignoredFiles } from './preview-publication/preview-content.js';
+import { HIDDEN, searchableText, secretHit } from './preview-publication/preview-content.js';
 import { answerTurns } from './run-answer-turns.js';
 import { isSecretPath } from './workflow-commit-policy.js';
+import { outsideFences } from './workflow-run-markers.js';
 
-const OUTPUT_LINE = /^[ \t]*OUTPUT_FILE:[ \t]*(\S.*)$/gm;
-const PATH_TOKEN = /[^\s`'"()<>[\],;|]+/g;
+const OUTPUT_LINE = /^[ \t]*OUTPUT_FILE:[ \t]*(\S.*)$/;
+// A file is searched for secrets in pieces, so that a long text neither blocks the board nor exhausts a pattern. The
+// overlap finds a secret that two pieces share.
+const PIECE_BYTES = 256 * 1024;
+const OVERLAP = 16 * 1024;
+const MAX_MEGABYTES = 64;
 
 /**
  * @typedef {object} OutputFile
@@ -26,13 +30,15 @@ const PATH_TOKEN = /[^\s`'"()<>[\],;|]+/g;
  */
 
 /**
- * The files the newest turn that names any lists on its OUTPUT_FILE lines.
+ * The files the newest turn that names any lists on its OUTPUT_FILE lines. A line inside a code block is an example.
  * @param {string|null|undefined} text a final answer
  * @returns {string[]}
  */
 export function declaredOutputs(text) {
-  let declaring = answerTurns(text).map(turn => [...turn.matchAll(OUTPUT_LINE)]).findLast(lines => lines.length);
-  return [...new Set((declaring ?? []).map(([, name]) => name.trim().replace(/^`(.*)`$/, '$1').replace(/^\.\//, '')))];
+  let declaring = answerTurns(text)
+    .map(turn => outsideFences(turn.split(/\r?\n/)).lines.map(line => OUTPUT_LINE.exec(line)?.[1]).filter(Boolean))
+    .findLast(names => names.length);
+  return [...new Set((declaring ?? []).map(name => name.trim().replace(/^`(.*)`$/, '$1').replace(/^\.\//, '')))];
 }
 
 function pathRefusal(name) {
@@ -40,8 +46,8 @@ function pathRefusal(name) {
   if (path.isAbsolute(name) || name.includes('\\') || parts.some(part => ['', '.', '..'].includes(part))) {
     return 'is not a plain path inside the worktree';
   }
-  if (parts.some(part => part.toLowerCase() === '.git')) return 'is Git data';
-  return isSecretPath(name) ? 'has the name of a secret file' : null;
+  if (isSecretPath(name)) return 'has the name of a secret file';
+  return HIDDEN.test(name) ? 'is a hidden file or in a hidden folder' : null;
 }
 
 // Every step from the root down is checked, so no folder on the way leads elsewhere.
@@ -69,19 +75,25 @@ async function fileRefusal(root, name) {
 async function readOutput(root, name) {
   let reason = pathRefusal(name) ?? await fileRefusal(root, name);
   if (reason) return { reason };
-  let bytes;
+  let file = null;
   try {
-    bytes = await fs.readFile(path.join(root, name), {
-      flag: constants.O_RDONLY | constants.O_NOFOLLOW,
-    });
+    file = await fs.open(path.join(root, name), constants.O_RDONLY | constants.O_NOFOLLOW);
+    if ((await file.stat()).size > MAX_MEGABYTES * 1024 * 1024) return { reason: `is larger than ${MAX_MEGABYTES} MB` };
+    let digest = crypto.createHash('sha256');
+    let tail = '';
+    for await (let piece of file.createReadStream({ highWaterMark: PIECE_BYTES })) {
+      digest.update(piece);
+      let text = tail + searchableText(piece);
+      let hit = secretHit(text);
+      if (hit) return { reason: `contains a secret (${hit})` };
+      tail = text.slice(-OVERLAP);
+    }
+    return { sha256: digest.digest('hex') };
   } catch {
     return { reason: 'cannot be read' };
+  } finally {
+    await file?.close().catch(() => {});
   }
-  let text = bytes.toString('latin1');
-  if ([KEY_PREFIX_RE, TOKEN_SHAPE_RE].some(pattern => text.search(pattern) !== -1)) {
-    return { reason: 'contains an access key' };
-  }
-  return { sha256: crypto.createHash('sha256').update(bytes).digest('hex') };
 }
 
 /**
@@ -113,8 +125,9 @@ async function linkOnTheWay(dir, name) {
  * @param {string} input.root the worktree
  * @param {string} input.dir the evidence folder of the card
  * @param {string[]} input.names the declared files
- * @param {PinnedOutputs|null|undefined} input.pinned
- * @param {(paths: string[]) => Promise<{ok: boolean, detail?: string}>} input.copy
+ * @param {PinnedOutputs|null|undefined} input.pinned what the audit that passed saw
+ * @param {(paths: string[], hashOf: (path: string) => string) => Promise<{ok: boolean, detail?: string}>} input.copy
+ *   copies only bytes with the given hash
  * @returns {Promise<{files: OutputFile[], problem: string|null}>}
  */
 export async function keepOutputs({ root, dir, names, pinned, copy }) {
@@ -128,44 +141,17 @@ export async function keepOutputs({ root, dir, names, pinned, copy }) {
     let copied = source.reason === 'is missing' && (await readOutput(dir, name)).sha256 === pin.sha256;
     if (!copied) {
       if (source.reason) return { files: [], problem: `output file ${name} ${source.reason}` };
-      if (source.sha256 !== pin.sha256) return { files: [], problem: `output file ${name} changed after the audit started` };
+      if (source.sha256 !== pin.sha256) return { files: [], problem: `output file ${name} is not the version that passed the audit` };
       if (await linkOnTheWay(dir, name)) return { files: [], problem: `the evidence folder leads ${name} through a link` };
       pending.push(name);
     }
     files.push({ path: name, sha256: pin.sha256 });
   }
   if (pending.length) {
-    let result = await copy(pending);
+    let result = await copy(pending, name => files.find(file => file.path === name).sha256);
     if (!result.ok) return { files: [], problem: `output files were not copied: ${result.detail}` };
-    for (let { path: name, sha256 } of files) {
-      if ((await readOutput(dir, name)).sha256 !== sha256) return { files: [], problem: `the copy of output file ${name} differs` };
-    }
   }
   return { files, problem: null };
-}
-
-/**
- * Files Git ignores that a card's answers name although no OUTPUT_FILE line does: removing the worktree loses them.
- * @param {string} root the worktree
- * @param {(string|null|undefined)[]} answers
- * @param {string[]} declared
- * @returns {Promise<string[]>}
- */
-export async function undeclaredOutputs(root, answers, declared) {
-  let known = new Set(declared);
-  let named = new Set();
-  for (let [token] of answers.join('\n').matchAll(PATH_TOKEN)) {
-    let name = token.replace(/(?::\d+)*[.:]*$/, '');
-    if (path.isAbsolute(name)) name = path.relative(root, name);
-    name = name.replace(/^(?:\.\/)+/, '');
-    if (!name || known.has(name) || pathRefusal(name) || name.split('/').includes('node_modules')) continue;
-    named.add(name);
-  }
-  let present = [];
-  for (let name of named) {
-    if (!await fileRefusal(root, name)) present.push(name);
-  }
-  return present.length ? ignoredFiles(root, present) : [];
 }
 
 /**

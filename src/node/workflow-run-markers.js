@@ -48,12 +48,26 @@ export function nextStageRequest(text) {
   let lines = decidingTurn(text).trimEnd().split(/\r?\n/);
   let match = NEXT_STAGE_LINE_PATTERN.exec(lines.pop().trimStart());
   if (!match) return null;
+  return outsideFences(lines).open ? null : match[1].toLowerCase();
+}
+
+/**
+ * The lines of a text that are in no fenced block. A block that is never closed holds the rest of the text.
+ * @param {string[]} lines
+ * @returns {{lines: string[], open: boolean}} `open`: the text ends inside a block
+ */
+export function outsideFences(lines) {
   let fence = null;
+  let outside = [];
   for (let line of lines) {
     let marker = line.trimStart().match(/^(`{3,}|~{3,})/)?.[1];
-    if (!marker) continue;
-    if (!fence) fence = marker;
+    if (!marker) {
+      if (!fence) outside.push(line);
+    } else if (!fence) fence = marker;
     else if (line.trim() === marker && marker.startsWith(fence)) fence = null;
   }
-  return fence ? null : match[1].toLowerCase();
+  return {
+    lines: outside,
+    open: Boolean(fence),
+  };
 }
