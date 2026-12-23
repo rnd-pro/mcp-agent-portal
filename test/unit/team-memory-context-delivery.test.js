@@ -21,7 +21,14 @@ function linkOf(path) {
   return `https://docs.google.com/document/d/${idOf(path)}/edit`;
 }
 
-function teamMemory(overrides = {}) {
+function formatted(markdown) {
+  return {
+    'text/plain': markdown.replace(/^#+ /gm, ''),
+    'text/markdown': markdown,
+  };
+}
+
+function teamMemory(overrides = {}, { failRead = () => false, failRevision = () => false } = {}) {
   let texts = {
     'agents/orchestrator.md': `---\nname: orchestrator\nrole: orchestrator\n---\nFor design follow ${CONVEYOR}. See ${ROLE_ONLY} and skills/ui/not-there.md.`,
     'agents/ui-engineer.md': `---\nname: ui-engineer\nrole: executor\n---\nDesign work follows ${CONVEYOR}.`,
@@ -52,10 +59,14 @@ function teamMemory(overrides = {}) {
     entryPoint: idOf('entry'),
     metadataCatalog: idOf('metadata'),
     readDocument: async (id, mimeType) => {
+      if (failRead(id, mimeType)) throw new Error('403 no access');
       let text = documents.get(id);
       return typeof text === 'string' ? text : text[mimeType];
     },
-    readRevision: async () => '1',
+    readRevision: async (id) => {
+      if (failRevision(id)) throw new Error('403 no access');
+      return '1';
+    },
   });
 }
 
@@ -119,6 +130,34 @@ describe('design workflow of a card without trigger words', () => {
       assert.deepEqual(record.skills.delivered, ['design-conveyor']);
       assert.doesNotMatch(runContext, /not loaded; read the one/);
     }
+  });
+
+  it('keeps the run when a workflow named by the role or the project cannot be read', async () => {
+    let unreadable = teamMemory({}, {
+      failRevision: id => id === idOf(CONVEYOR) || id === idOf(AUDIT),
+    });
+    let { refusal, runContext } = await prepare({
+      agent_slug: 'orchestrator',
+    }, unreadable);
+    assert.equal(refusal, null);
+    assert.match(runContext, /- design-conveyor \(id design-conveyor, revision unknown\)/);
+    let mandatory = await prepare({
+      agent_slug: 'ui-engineer',
+      stage: 'execute',
+      stage_skills: ['design-conveyor'],
+    }, unreadable);
+    assert.equal(mandatory.refusal.reason, 'mandatory_context_unavailable');
+  });
+
+  it('names a document once, and not as unloaded when the prompt carries it', async () => {
+    let { runContext, agentPrompt } = await prepare({
+      agent_slug: 'orchestrator',
+    }, teamMemory({
+      'agents/orchestrator.md': `---\nname: orchestrator\nrole: orchestrator\n---\n{{skill:role-only}} See ${ROLE_ONLY} and ${PROJECT_SKILL}.`,
+    }));
+    assert.match(agentPrompt, /Role only body\./);
+    assert.ok(!runContext.includes(ROLE_ONLY) && !runContext.includes('- role-only'));
+    assert.equal(runContext.split(`${PROJECT_SKILL} (`).length, 2);
   });
 
   it('links the workflow an executor role names', async () => {
@@ -190,6 +229,63 @@ describe('project context of a run', () => {
     }), limits);
     assert.match(runContext, /## Landing page\nLanding page text\./);
     assert.match(runContext, /when the task touches them: History\./);
+  });
+
+  it('finds the permissions of a formatted document of another project', async () => {
+    let { runContext } = await prepare({
+      agent_slug: 'ui-engineer',
+    }, teamMemory({
+      [FOREIGN]: formatted(sectionsOf(['Restrictions', 'Colours'], 1000)),
+    }), limits);
+    assert.ok(runContext.includes(`"Restrictions" of ${FOREIGN} states permissions or restrictions and is not loaded.`));
+  });
+
+  it('gives the project context priority over the focus when both do not fit', async () => {
+    let { runContext, record } = await prepare({
+      agent_slug: 'ui-engineer',
+    }, teamMemory({
+      [CONTEXT]: formatted(`# Shop\nWhat the shop is.\n${sectionsOf(['Agent Permissions', 'Landing page'])}`),
+      [FOCUS]: 'f'.repeat(600),
+    }), limits);
+    assert.deepEqual(record.contexts.loaded, [
+      CONTEXT,
+      FOREIGN,
+    ]);
+    assert.deepEqual(record.contexts.linked, [FOCUS]);
+    assert.match(runContext, /Agent Permissions text\./);
+    assert.ok(runContext.includes(`${FOCUS} is not loaded in full and no section of it was recognised as rules or permissions`));
+  });
+
+  it('keeps the run with a link and a notice when the Markdown export cannot be read', async () => {
+    let failRead = (id, mimeType) => id === idOf(CONTEXT) && mimeType === 'text/markdown';
+    let { refusal, record, runContext } = await prepare({
+      agent_slug: 'ui-engineer',
+    }, teamMemory({
+      [CONTEXT]: 'z'.repeat(2000),
+    }, {
+      failRead,
+    }), limits);
+    assert.equal(refusal, null);
+    assert.deepEqual(record.contexts.linked, [CONTEXT]);
+    assert.match(runContext, /its rules were not checked\. Read them in the original before any action they may cover: https/);
+    let unreadable = await prepare({
+      agent_slug: 'ui-engineer',
+    }, teamMemory({}, {
+      failRead: id => id === idOf(CONTEXT),
+    }), limits);
+    assert.equal(unreadable.refusal.reason, 'mandatory_context_unavailable');
+  });
+
+  it('recognises rule headings in the wordings in use', async () => {
+    for (let title of ['Safety rules', 'Never do', 'Дозволи', 'Обмеження', 'Разрешения']) {
+      let { runContext } = await prepare({
+        agent_slug: 'ui-engineer',
+      }, teamMemory({
+        [CONTEXT]: `# Shop\n${sectionsOf(['Landing page', 'Billing', 'Releases', title])}`,
+      }), limits);
+      assert.ok(runContext.includes(`${title} text.`), `${title} is loaded first`);
+      assert.doesNotMatch(runContext, /rules were not checked/);
+    }
   });
 
   it('links a long context without sections', async () => {

@@ -267,12 +267,16 @@ export function assignedNames(assignment) {
 /**
  * @param {{ revisionByPath: (path: string) => Promise<string|null> }} session
  * @param {object[]} items optional skills
- * @returns {Promise<object[]>} the items with their current document revisions
+ * @param {(item: object) => boolean} isRequired whether an unreadable revision of the item stops the preparation
+ * @returns {Promise<object[]>} the items with their current document revisions, null when it cannot be read
  */
-export function withRevisions(session, items) {
+export function withRevisions(session, items, isRequired) {
   return readInOrder(items, async item => ({
     ...item,
-    revision: await session.revisionByPath(item.path),
+    revision: await session.revisionByPath(item.path).catch((error) => {
+      if (isRequired(item)) throw error;
+      return null;
+    }),
   }));
 }
 
@@ -313,7 +317,8 @@ export function localSkillCatalog({ index, assignedNames }) {
  * The documents a delivered skill refers to in its metadata (related skills and contexts) that the run does not
  * inject as bodies already. Each one takes the body budget or is linked.
  * @param {{ session: object, catalog: Map<string, string>, entries: object[], choices: Array<{ name: string }>, delivered: Set<string>, lookup: (name: string) => string|null, budget: import('./skill-delivery.js').BodyBudget }} input
- * @returns {Promise<{ parts: string[], loaded: string[], linked: string[], received: ReceivedSkill[] }>}
+ * @returns {Promise<{ parts: string[], loaded: string[], linked: string[], linkedContexts: object[], received: ReceivedSkill[] }>}
+ *   linkedContexts are the documents of the linked references that are no skills
  */
 export async function referenceDocuments({ session, catalog, entries, choices, delivered, lookup, budget }) {
   let chosen = new Set([
@@ -324,6 +329,7 @@ export async function referenceDocuments({ session, catalog, entries, choices, d
     parts: [],
     loaded: [],
     linked: [],
+    linkedContexts: [],
     received: [],
   };
   for (let choice of choices) {
@@ -339,6 +345,7 @@ export async function referenceDocuments({ session, catalog, entries, choices, d
         result.loaded.push(reference);
       } else {
         result.linked.push(reference);
+        if (!isSkill) result.linkedContexts.push(document);
       }
       if (isSkill) {
         result.received.push({

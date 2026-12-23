@@ -2,12 +2,16 @@
 // context of another project or platform never displaces them; one that is over it is delivered by section: what states
 // permissions first, then what matches the task. Whatever is left out is named with a link, and a part that states
 // permissions or restrictions is never left out without telling the run.
-import { readInOrder } from './document-reads.js';
 import { markdownParts } from './markdown-sections.js';
 import { documentLink } from './metadata-catalog.js';
 import { section, takeBudget } from './skill-delivery.js';
 
-const PERMISSIONS = /permission|restriction|prohibit|forbidden|access rules|разрешен|ограничен|запрет|запрещ|права доступа/i;
+// Titles in English, Russian and Ukrainian. A title in other words is not recognised; the run is then told so.
+const PERMISSIONS = /permission|restriction|prohibit|forbidden|access rules|\bsafety\b|\bnever\b|\bmust not\b|\bdo not\b|разрешен|ограничен|запрет|запрещ|права доступа|безопасност|дозв[оі]л|обмежен|заборон|безпек/i;
+// A Markdown export ends with the document's images as data.
+const IMAGE_DATA = /^\[image\d+\]:\s*<data:[^>]*>[ \t]*$/gm;
+// Next to an own document cut to sections, a later one is loaded whole only up to this part of the budget.
+const WHOLE_BESIDE_SECTIONS = 1 / 4;
 const WORD = /[\p{L}\p{N}]{4,}/gu;
 
 /**
@@ -24,7 +28,8 @@ const WORD = /[\p{L}\p{N}]{4,}/gu;
  * @property {string[]} loaded
  * @property {string[]} linked
  * @property {Array<{ path: string, omitted: string[] }>} partial documents loaded by section, with the sections left out
- * @property {string[]} notices what a run has to read before acting, because it states permissions and is not loaded
+ * @property {string[]} notices documents not loaded whole whose permissions the run did not get, or whose
+ *   permissions were not recognised
  */
 
 /** @returns {ContextDelivery} */
@@ -64,15 +69,43 @@ function statesPermissions(part) {
 }
 
 /**
+ * A document with its headings: a formatted one has them only in its Markdown export. An export that cannot be read
+ * leaves the text as it is, because the document is not mandatory in full.
+ * @param {ContextDocument} document
+ * @param {(path: string, mimeType: 'text/markdown') => Promise<ContextDocument>} readDocument
+ * @returns {Promise<ContextDocument>}
+ */
+async function withHeadings(document, readDocument) {
+  let partCount = text => markdownParts(text).length;
+  if (partCount(document.text) > 2) return document;
+  try {
+    let exported = await readDocument(document.path, 'text/markdown');
+    let text = exported.text.replace(IMAGE_DATA, '').trim();
+    return partCount(text) > partCount(document.text) ? {
+      ...document,
+      text,
+    } : document;
+  } catch (error) {
+    console.warn(`[team-memory] ${document.path} is delivered without its headings: ${error.message}`);
+    return document;
+  }
+}
+
+/**
  * The sections of a document that fit the budget, in document order.
  * @param {ContextDocument} document
  * @param {import('./skill-delivery.js').BodyBudget} budget
  * @param {Set<string>} taskWords
- * @returns {{ chosen: object[], omitted: object[] }|null} null when it has no sections or none fits
+ * @returns {{ chosen: object[], omitted: object[] }} nothing chosen when it has no sections or none fits
  */
 function selectSections(document, budget, taskWords) {
   let parts = markdownParts(document.text);
-  if (parts.length < 2) return null;
+  if (parts.length < 2) {
+    return {
+      chosen: [],
+      omitted: parts,
+    };
+  }
   let rank = part => {
     if (statesPermissions(part)) return Infinity;
     // A document's opening says what the project is.
@@ -85,7 +118,6 @@ function selectSections(document, budget, taskWords) {
   ]));
   let byRank = parts.toSorted((a, b) => (ranks.get(a) === ranks.get(b) ? 0 : ranks.get(b) - ranks.get(a)));
   let chosen = new Set(byRank.filter(part => takeBudget(budget, part.text)));
-  if (!chosen.size) return null;
   return {
     chosen: parts.filter(part => chosen.has(part)),
     omitted: parts.filter(part => !chosen.has(part)),
@@ -96,77 +128,100 @@ function titleOf(part) {
   return part.titles[0] ?? 'opening';
 }
 
-function notice(what, document) {
-  return `${what} of ${document.path} states permissions or restrictions and is not loaded. Read it before any action it may cover: ${document.link}`;
-}
-
 /**
+ * What a run is told about the permissions of a document it does not get whole.
  * @param {ContextDocument} document
- * @param {ContextDelivery} delivery
+ * @param {object[]} omitted its parts that are not loaded
+ * @returns {string|null} null when every recognised permission section is loaded
  */
-function linkDocument(document, delivery) {
-  delivery.linked.push(document.path);
-  let restricted = markdownParts(document.text).filter(statesPermissions);
-  if (restricted.length) delivery.notices.push(notice(restricted.map(part => `"${titleOf(part)}"`).join(', '), document));
+function permissionNotice(document, omitted) {
+  let restricted = omitted.filter(statesPermissions);
+  if (restricted.length) {
+    return `${restricted.map(part => `"${titleOf(part)}"`).join(', ')} of ${document.path} states permissions or restrictions and is not loaded. Read it before any action it may cover: ${document.link}`;
+  }
+  if (markdownParts(document.text).some(statesPermissions)) return null;
+  return `${document.path} is not loaded in full and no section of it was recognised as rules or permissions, so its rules were not checked. Read them in the original before any action they may cover: ${document.link}`;
 }
 
 /**
- * The project's own documents, one that is over the budget with its headings: a formatted document has them only in its
- * Markdown export.
- * @param {ContextDocument[]} documents
- * @param {number} limit
- * @param {(path: string, mimeType: 'text/markdown') => Promise<ContextDocument>} readDocument
- * @returns {Promise<ContextDocument[]>}
+ * The own documents that are loaded whole. They come in order of importance, so an earlier one takes the budget first; when
+ * it has to be cut to sections, only a short later one is still loaded whole beside it.
+ * @param {ContextDocument[]} own
+ * @param {import('./skill-delivery.js').BodyBudget} budget
+ * @returns {Set<ContextDocument>}
  */
-export function withHeadings(documents, limit, readDocument) {
-  return readInOrder(documents, document => (
-    document.text.length > limit && markdownParts(document.text).length < 2 ? readDocument(document.path, 'text/markdown') : document
-  ));
+function wholeDocuments(own, budget) {
+  let short = budget.left * WHOLE_BESIDE_SECTIONS;
+  let whole = new Set();
+  for (let document of own) {
+    let isAllowed = whole.size === own.indexOf(document) || document.text.length <= short;
+    if (isAllowed && takeBudget(budget, document.text)) whole.add(document);
+  }
+  return whole;
 }
 
 /**
  * @param {object} input
- * @param {ContextDocument[]} input.own the project's workspace documents
+ * @param {ContextDocument[]} input.own the project's workspace documents, the most important first
  * @param {ContextDocument[]} input.others contexts whose activation rules match
+ * @param {ContextDocument[]} [input.references] contexts a skill refers to, already named to the run as not loaded
  * @param {import('./skill-delivery.js').BodyBudget} input.ownBudget
  * @param {import('./skill-delivery.js').BodyBudget} input.othersBudget
  * @param {string} input.task text of the task, which ranks the sections
- * @returns {ContextDelivery}
+ * @param {(path: string, mimeType: 'text/markdown') => Promise<ContextDocument>} input.readDocument
+ * @returns {Promise<ContextDelivery>}
  */
-export function deliverContexts({ own, others, ownBudget, othersBudget, task }) {
+export async function deliverContexts({ own, others, references = [], ownBudget, othersBudget, task, readDocument }) {
   let delivery = emptyDelivery();
   let load = (document, text, label = '') => {
     delivery.parts.push(section(`${document.path} rev ${document.revision ?? 'unknown'} (${document.link})${label}`, text));
     delivery.loaded.push(document.path);
   };
-  // Whole documents take the budget first, so a long one leaves room for a short one after it.
-  let whole = new Set(own.toSorted((a, b) => a.text.length - b.text.length).filter(document => takeBudget(ownBudget, document.text)));
+  let tell = (document, omitted) => {
+    let notice = permissionNotice(document, omitted);
+    if (notice && !delivery.notices.includes(notice)) delivery.notices.push(notice);
+  };
+  let whole = wholeDocuments(own, ownBudget);
   let taskWords = words(task);
-  for (let document of own) {
-    if (whole.has(document)) {
+  for (let item of own) {
+    if (whole.has(item)) {
+      load(item, item.text);
+      continue;
+    }
+    let document = await withHeadings(item, readDocument);
+    let { chosen, omitted } = selectSections(document, ownBudget, taskWords);
+    let text = chosen.map(part => part.text).join('\n\n');
+    if (chosen.length && !omitted.length) {
+      load(document, text);
+      continue;
+    }
+    if (chosen.length) {
+      let titles = omitted.map(titleOf);
+      load(document, `${text}\n\nSections not loaded, read them in ${document.link} when the task touches them: ${titles.join('; ')}.`, ', the sections for this task');
+      delivery.partial.push({
+        path: document.path,
+        omitted: titles,
+      });
+    } else {
+      delivery.linked.push(document.path);
+    }
+    tell(document, omitted);
+  }
+  for (let document of others) {
+    if (takeBudget(othersBudget, document.text)) {
       load(document, document.text);
       continue;
     }
-    let selection = selectSections(document, ownBudget, taskWords);
-    if (!selection) {
-      linkDocument(document, delivery);
-      continue;
-    }
-    let omitted = selection.omitted.map(titleOf);
-    load(document, [
-      ...selection.chosen.map(part => part.text),
-      `Sections not loaded, read them in ${document.link} when the task touches them: ${omitted.join('; ')}.`,
-    ].join('\n\n'), ', the sections for this task');
-    delivery.partial.push({
-      path: document.path,
-      omitted,
-    });
-    let restricted = selection.omitted.filter(statesPermissions);
-    if (restricted.length) delivery.notices.push(notice(restricted.map(part => `"${titleOf(part)}"`).join(', '), document));
+    delivery.linked.push(document.path);
+    references = [
+      ...references,
+      document,
+    ];
   }
-  for (let document of others) {
-    if (takeBudget(othersBudget, document.text)) load(document, document.text);
-    else linkDocument(document, delivery);
+  for (let item of references) {
+    if (delivery.loaded.includes(item.path)) continue;
+    let document = await withHeadings(item, readDocument);
+    tell(document, markdownParts(document.text));
   }
   return delivery;
 }

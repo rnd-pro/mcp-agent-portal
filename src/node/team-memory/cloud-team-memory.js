@@ -475,7 +475,7 @@ export function createCloudTeamMemory(options) {
        * the agent body. The stage skills (the run's mandatory and selected skills) are delivered as full bodies outside
        * the body budget. The budget covers the role's own skills and the skills referenced from the body; a body that
        * does not fit it is linked instead, and its name is returned in `linked`. `named` holds the paths of the skills and
-       * workflows that the body names and Team Memory has.
+       * workflows that the body names, Team Memory has and the prompt does not already carry or link.
        * @param {string} slug
        * @param {object} [options]
        * @param {string[]} [options.stageSkills]
@@ -507,8 +507,9 @@ export function createCloudTeamMemory(options) {
           if (others) prompt += `\n\n${others}`;
         }
         let documents = await catalog();
+        let carried = new Set([...bodies.keys()].map(name => skillPath(documents, name)));
         let named = [...new Set(body.match(NAMED_DOCUMENT_RE) ?? [])]
-          .filter(path => documents.has(path) && !/\/(?:context|focus)\.md$/.test(path));
+          .filter(path => documents.has(path) && !carried.has(path) && !/\/(?:context|focus)\.md$/.test(path));
         return {
           ...agent,
           prompt,

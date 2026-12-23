@@ -21,7 +21,7 @@ import path from 'node:path';
 import { activationMatches } from '../../../packages/agent-pool-mcp/src/tools/memory-layout.js';
 import { estimateTokens } from '../resource-policy/context-budget.js';
 import { skillPath } from './cloud-team-memory.js';
-import { deliverContexts, emptyDelivery, originalLabel, withHeadings } from './context-delivery.js';
+import { deliverContexts, emptyDelivery, originalLabel } from './context-delivery.js';
 import { readInOrder } from './document-reads.js';
 import { assignSkills, catalogLine, parseSelectedSkills, skillName } from './skill-assignment.js';
 import { projectWorkspace } from './project-workspace.js';
@@ -189,6 +189,7 @@ export async function prepareRunContext(input) {
   let ownPaths = [];
   let otherPaths = [];
   let contexts = emptyDelivery();
+  let linkedReferences = [];
   let toRead = [];
   let contextMissing = null;
 
@@ -223,25 +224,23 @@ export async function prepareRunContext(input) {
       otherPaths = active.filter(entry => entry.scope !== 'global' && entry.path.startsWith('contexts/')).map(entry => entry.path);
       assignment = assign(active.filter(item => item.path.startsWith('skills/')).map(item => skillName(item.path)));
 
-      let instructions = [...alwaysOn, ...list(config.runInstructions)];
-      for (let document of await readInOrder(instructions, session.documentByPath)) {
+      for (let document of await readInOrder([...alwaysOn, ...list(config.runInstructions)], session.documentByPath)) {
         let sourcePath = document.path;
         teamParts.push(section(`${sourcePath} rev ${document.revision ?? 'unknown'} (${document.link})`, document.text));
         teamPaths.push(sourcePath);
       }
       // The project's own workspace entry counts without an activation match: the project is known.
+      let relatedPaths = items => items.flatMap(entry => [...entry.relatedSkills, ...entry.relatedWorkflows]);
+      let activated = new Set(relatedPaths(active));
       let related = optionalSkills({
-        paths: [
-          ...entries.filter(entry => ownPaths.includes(entry.path)),
-          ...active,
-        ].flatMap(entry => [...entry.relatedSkills, ...entry.relatedWorkflows]),
+        paths: [...relatedPaths(entries.filter(entry => ownPaths.includes(entry.path))), ...activated],
         entries,
         assignedNames: assignedNames(assignment),
       });
       optional = related.filter(item => skillPath(catalog, item.name) === item.path);
       if (orchestrator) {
         toRead = related.filter(item => !optional.includes(item));
-        optional = await withRevisions(session, optional);
+        optional = await withRevisions(session, optional, item => activated.has(item.path));
       }
     }
     let lookup = name => session ? skillPath(catalog, name) : localSkills?.get(name)?.path ?? null;
@@ -273,9 +272,9 @@ export async function prepareRunContext(input) {
             ...optional.map(item => item.name),
           ],
         });
-        let selectable = named.filter(item => orchestrator && skillPath(catalog, item.name) === item.path);
-        optional.push(...await withRevisions(session, selectable));
-        toRead.push(...named.filter(item => !selectable.includes(item)));
+        let selectable = orchestrator ? named.filter(item => skillPath(catalog, item.name) === item.path) : [];
+        optional.push(...await withRevisions(session, selectable, () => false));
+        toRead.push(...named.filter(item => !selectable.includes(item) && !toRead.some(other => other.path === item.path)));
       } else {
         for (let document of await readInOrder(names.map(lookup), session.documentByPath)) {
           teamParts.push(section(`${document.path} rev ${document.revision ?? 'unknown'} (${document.link})`, document.text));
@@ -296,6 +295,7 @@ export async function prepareRunContext(input) {
       contextParts.push(...references.parts);
       loaded.push(...references.loaded);
       linked.push(...references.linked);
+      linkedReferences = references.linkedContexts;
       received = [
         ...choices.map(choice => ({
           name: choice.name,
@@ -359,14 +359,14 @@ export async function prepareRunContext(input) {
     refusal ??= undeliveredSkillRefusal(assignment, received);
     if (session) {
       let documents = await readInOrder([...new Set([...ownPaths, ...otherPaths])], session.documentByPath);
-      let ownBudget = {
-        left: config.maxProjectChars ?? config.maxBodyChars ?? DEFAULT_MAX_BODY_CHARS,
-      };
-      let own = documents.filter(document => ownPaths.includes(document.path));
-      contexts = deliverContexts({
-        own: await withHeadings(own, ownBudget.left, session.documentByPath),
+      contexts = await deliverContexts({
+        own: documents.filter(document => ownPaths.includes(document.path)),
         others: documents.filter(document => !ownPaths.includes(document.path)),
-        ownBudget,
+        references: linkedReferences,
+        readDocument: session.documentByPath,
+        ownBudget: {
+          left: config.maxProjectChars ?? config.maxBodyChars ?? DEFAULT_MAX_BODY_CHARS,
+        },
         othersBudget: {
           left: config.maxBodyChars ?? DEFAULT_MAX_BODY_CHARS,
         },
@@ -407,6 +407,7 @@ export async function prepareRunContext(input) {
   let grant = googleGrant ? googleGrant(route) : null;
   let delivered = received.filter(item => item.status !== 'linked').map(item => item.name);
   let skillLinked = received.filter(item => item.status === 'linked').map(item => item.name);
+  toRead = toRead.filter(item => !loaded.includes(item.path) && !linked.includes(item.path));
   let partial = new Set(contexts.partial.map(item => item.path));
   let contextLabel = item => `${item} (${partial.has(item) ? 'sections for this task below' : 'below'})`;
   let lines = [
