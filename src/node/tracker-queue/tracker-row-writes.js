@@ -252,6 +252,8 @@ export function createRowWriter(context) {
         ...updated,
         reported,
         note,
+        // A question is newer than the last answer, which must not come back once the question is answered.
+        ...(decision ? { answerText: undefined } : {}),
       }, statusPatch);
       Object.assign(patch, statusPatch, notePatch(updated));
     }

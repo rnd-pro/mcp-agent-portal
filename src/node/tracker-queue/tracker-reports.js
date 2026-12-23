@@ -71,10 +71,11 @@ function clipped(text, limit) {
 
 // A clipped question keeps its links: they are what the owner has to open.
 function clippedQuestion(text, limit) {
-  let line = clipped(text, limit);
-  let words = line.split(' ');
+  let words = clipped(text, limit).split(' ');
   let links = (String(text ?? '').match(/https?:\/\/\S+/g) ?? []).filter(link => !words.includes(link));
-  return [line, ...new Set(links)].join(' ');
+  let cut = words.at(-1).endsWith('…') ? words.at(-1).slice(0, -1) : '';
+  if (cut && links.some(link => link.startsWith(cut))) words[words.length - 1] = '…';
+  return [...words, ...new Set(links)].join(' ');
 }
 
 /**

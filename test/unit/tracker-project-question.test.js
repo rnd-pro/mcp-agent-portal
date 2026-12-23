@@ -157,6 +157,24 @@ describe('project of a tracker row before MAIN starts', () => {
     assert.match(harness.pool.calls[0].prompt, /It belongs to shop/);
   });
 
+  it('takes a shortened input for new input', async () => {
+    start('docs', { contextFields: ['input'] });
+    harness.editRow('T-1', { input: 'shop\n\nor site?' });
+    await harness.poll();
+    await tick();
+    await harness.poll();
+    assertAsked(/"docs" is not a registered/);
+    harness.editRow('T-1', { title: 'Fix the guide' });
+    await harness.settle();
+    await tick();
+    await harness.poll();
+    assertAsked(/"docs" is not a registered/);
+    harness.editRow('T-1', { input: 'shop' });
+    await harness.settle();
+    await tick();
+    assert.equal(harness.pool.calls.length, 1);
+  });
+
   it('starts MAIN on the owner answer', async () => {
     start('docs');
     await harness.poll();

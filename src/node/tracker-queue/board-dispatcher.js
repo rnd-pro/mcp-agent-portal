@@ -54,6 +54,13 @@ const CARD_PRIORITIES = {
   low: 'low',
 };
 
+const ROW_CONTEXT = {
+  taskNumber: 'Tracker task number',
+  project: 'Project named in the tracker',
+  related: 'Related tasks',
+  ownerStage: 'Stage text the owner wrote before the claim',
+};
+
 function rowValue(task, field) {
   return field ? String(task.fields?.[field] ?? '').trim() : '';
 }
@@ -283,10 +290,10 @@ export function createBoardDispatcher(options) {
 
   function cardDescription(task) {
     let rowContext = [
-      ['Tracker task number', rowTaskNumber(task)],
-      ['Project named in the tracker', rowValue(task, cardFields.project)],
-      ['Related tasks', relatedLine(task)],
-      ['Stage text the owner wrote before the claim', task.ownerStage],
+      [ROW_CONTEXT.taskNumber, rowTaskNumber(task)],
+      [ROW_CONTEXT.project, rowValue(task, cardFields.project)],
+      [ROW_CONTEXT.related, relatedLine(task)],
+      [ROW_CONTEXT.ownerStage, task.ownerStage],
     ];
     return [
       task.description,
@@ -305,10 +312,17 @@ export function createBoardDispatcher(options) {
     return contextLines(added.map(name => [name, String(task.fields[name] ?? '').trim()]));
   }
 
+  // Whether the card description holds exactly these inputs: the row context or the end follows them.
+  function statesInput(card, input) {
+    let block = ['', ...input, ''].join('\n\n');
+    let [, ...rest] = `\n\n${card.body ?? ''}\n\n`.split(block);
+    return !input.length || rest.some(after => !after || Object.values(ROW_CONTEXT).some(label => after.startsWith(`${label}: `)));
+  }
+
   // An open project question outlasts an edit of the row, unless the project is known now or the owner wrote new input.
   function openProjectQuestion(card, task) {
     let question = projects.stillOpen(card, rowValue(task, cardFields.project));
-    return question && ownerInput(task).every(line => card.body?.includes(line)) ? question : null;
+    return question && statesInput(card, ownerInput(task)) ? question : null;
   }
 
   // The card content a row states, for a new input revision.

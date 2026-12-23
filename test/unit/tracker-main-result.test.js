@@ -500,7 +500,7 @@ describe('what wakes MAIN while its child cards work', () => {
     assert.equal(status, 'Waiting for user');
     assert.match(notification, /Which margin\?/);
     assert.match(notification, /Part a: Please review the draft/);
-    assert.ok(notification.includes(link), 'the review link is complete');
+    assert.equal(notification.match(/https:\S*/g).join(), link, 'the review link is complete and stands once');
     assert.equal(harness.turns().length, turns, 'no turn is spent on it');
     assert.ok(harness.card().metadata.returns.some(item => /Card a .* asks a person: Please review/.test(item.detail)), 'MAIN holds the question for its next turn');
     assert.equal(asked().length, 2);
@@ -524,6 +524,45 @@ describe('what wakes MAIN while its child cards work', () => {
     assert.ok(harness.row('T-1').notification.includes(link));
     assert.doesNotMatch(harness.row('T-1').notification, /Which margin/);
     assert.equal(asked().length, 2, 'the open question is not announced again');
+  });
+
+  it('shows neither an answered question nor an older answer again while the reply is worked on', async () => {
+    let harness = await started();
+    let asked = () => harness.alerts.filter(alert => alert.reason === 'task_needs_decision').length;
+    let old = 'No further owner decision is needed now.';
+    harness.service.answerOwner({
+      cardId: MAIN,
+      body: old,
+    }, AGENT);
+    await harness.poll();
+    assert.equal(harness.row('T-1').notification, old);
+    harness.closeChild('b');
+    await harness.tick();
+    await harness.finish(MAIN, 'ESCALATION_DETAIL: Which margin?\nWORKFLOW_RESULT: needs_human');
+    await harness.tick();
+    await harness.poll();
+    assert.match(harness.row('T-1').notification, /Which margin/);
+    assert.equal(asked(), 1);
+
+    harness.service.replyToCard({
+      cardId: MAIN,
+      body: 'Wide.',
+    }, HUMAN);
+    assert.equal(harness.card().columnId, 'needs-decision');
+    await harness.poll();
+    assert.doesNotMatch(harness.row('T-1').notification, /Needs decision/, 'the reply waits for the board');
+    assert.equal(harness.row('T-1').status, 'In progress');
+    assert.equal(asked(), 1);
+
+    await harness.tick();
+    await harness.poll();
+    assert.equal(harness.turns().at(-1).status, 'running');
+    assert.doesNotMatch(harness.row('T-1').notification, /No further owner decision/);
+    await harness.finish(MAIN, 'ESCALATION_DETAIL: Which colour?\nWORKFLOW_RESULT: needs_human');
+    await harness.tick();
+    await harness.poll();
+    assert.match(harness.row('T-1').notification, /Which colour/);
+    assert.equal(asked(), 2);
   });
 
   it('wakes MAIN for a failed run, a stopped child, a question and an edit of the owner', async () => {

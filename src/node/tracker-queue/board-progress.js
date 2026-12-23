@@ -47,6 +47,8 @@ function cardStatus(service, card, column) {
   let report = { state: 'running' };
   if (active) return { active, report };
   let waiting = service.cardWaiting(card.id, { hasActiveRun: active });
+  // The person answered: nothing is asked until the board takes the reply.
+  if (waiting?.wake?.humanReply) return { active, report };
   let needsDecision = waiting?.reason === 'run_error' && waiting.owner !== 'daemon';
   if (column?.automation?.action === 'await_human' || waiting?.reason === 'human' || needsDecision) {
     let escalation = card.metadata?.escalation;
