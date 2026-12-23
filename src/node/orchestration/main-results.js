@@ -20,16 +20,19 @@ const CONTROL_LINES = /^[ \t]*WORKFLOW_RESULT[ \t]*:.*$/gm;
  * @param {(card: object) => boolean} board.asksOwner the card rests in the decision lane
  * @param {(cardId: string) => boolean} board.auditPassed
  * @param {(card: object) => number|null} board.revisionOf the input revision the card's work must match
+ * @param {(card: object) => {reason: string|null, upstream: object[]}|null} board.restOf why an open card rests and the
+ *   open cards it depends on; null while it goes on by itself, is paused or waits for a person
  */
-export function createMainResults({ childrenOf, runsOf, isMain, closedAs, asksOwner, auditPassed, revisionOf }) {
+export function createMainResults({ childrenOf, runsOf, isMain, closedAs, asksOwner, auditPassed, revisionOf, restOf }) {
   function lastTurn(card) {
     return runsOf(card.id).filter(isOrchestratorRun).at(-1) ?? null;
   }
 
   // The cards that carry the work below a card.
-  function workBelow(card) {
-    return childrenOf(card.id).flatMap(child => {
-      let below = closedAs(child) ? workBelow(child) : [];
+  function workBelow(card, seen = new Set([card.id])) {
+    return childrenOf(card.id).filter(child => !seen.has(child.id)).flatMap(child => {
+      seen.add(child.id);
+      let below = closedAs(child) ? workBelow(child, seen) : [];
       return below.length ? below : [child];
     });
   }
@@ -63,22 +66,66 @@ export function createMainResults({ childrenOf, runsOf, isMain, closedAs, asksOw
     return below.every(isDelivered) && (below.length > 0 || auditPassed(child.id));
   }
 
+  // The card that holds up an open card and why, or null while it or a card below it goes on.
+  function stopOf(card, seen) {
+    if (seen.has(card.id)) return seen.get(card.id);
+    let stopped = reason => ({
+      title: card.title,
+      reason,
+    });
+    seen.set(card.id, stopped('It waits for a card that waits for it.'));
+    let stop = null;
+    if (!closedAs(card)) {
+      let rest = restOf(card);
+      stop = rest?.reason ? stopped(rest.reason) : null;
+      for (let upstream of stop ? [] : rest?.upstream ?? []) {
+        let held = isOpen(upstream) && stopOf(upstream, seen);
+        if (held) stop ??= stopped(`It waits for "${held.title}": ${held.reason}`);
+      }
+    }
+    if (stop || closedAs(card)) {
+      let below = childrenOf(card.id).filter(isOpen).map(child => stopOf(child, seen));
+      stop = below.includes(null) ? null : stop ?? below[0] ?? null;
+    }
+    seen.set(card.id, stop);
+    return stop;
+  }
+
+  // The open child cards a finished turn of MAIN left, once it has read every outcome and the newest input.
+  function openChildren(card) {
+    if (!isMain(card) || card.metadata?.orchestratorTurn || card.recoveryFlags?.includes('needs_resume')) return [];
+    let turn = lastTurn(card);
+    if (turn?.status !== 'completed' || (turn.inputRevision ?? null) !== revisionOf(card)) return [];
+    let open = childrenOf(card.id).filter(isOpen);
+    return open.length && !hasUnreadOutcome(card) ? open : [];
+  }
+
   /**
-   * The wait of a resting MAIN card for child cards that are still open, or null. A child outcome its last turn has
-   * not read, or a newer input revision, ends it.
+   * The wait of a resting MAIN card for its open child cards, or null. It lasts while the work of at least one of them
+   * goes on, is paused or waits for a person.
    * @param {object} card
    * @returns {{at: number, titles: string[]}|null}
    */
   function childWait(card) {
-    if (!isMain(card) || card.metadata?.orchestratorTurn || card.recoveryFlags?.includes('needs_resume')) return null;
-    let turn = lastTurn(card);
-    if (turn?.status !== 'completed' || (turn.inputRevision ?? null) !== revisionOf(card)) return null;
-    let open = childrenOf(card.id).filter(isOpen);
-    if (!open.length || hasUnreadOutcome(card)) return null;
+    let open = openChildren(card);
+    let seen = new Map();
+    if (!open.some(child => !stopOf(child, seen))) return null;
     return {
-      at: turn.completedAt,
+      at: lastTurn(card).completedAt,
       titles: open.map(child => child.title),
     };
+  }
+
+  /**
+   * What stopped each open child card of a resting MAIN card, when nothing starts any of them again. MAIN has read
+   * it, so only the owner can go on.
+   * @param {object} card
+   * @returns {Array<{title: string, reason: string}>}
+   */
+  function childStops(card) {
+    let seen = new Map();
+    let stops = openChildren(card).map(child => stopOf(child, seen));
+    return stops.includes(null) ? [] : stops;
   }
 
   /**
@@ -129,8 +176,10 @@ export function createMainResults({ childrenOf, runsOf, isMain, closedAs, asksOw
   }
 
   return {
+    childStops,
     childWait,
     hasUnreadOutcome,
+    isOpen,
     pendingResult,
     resultOf,
     undeliveredChild,
