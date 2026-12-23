@@ -7,6 +7,7 @@ import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 
 import { DEFAULT_WORKFLOW_BOARD_ID } from '../../src/iso/workflow-board.js';
+import { cardArtifacts } from '../../src/node/artifacts/card-artifacts.js';
 import { git } from '../../src/node/git-command.js';
 import { workingContentRevision } from '../../src/node/project-graph/technical-context.js';
 import { contentHit } from '../../src/node/preview-publication/preview-content.js';
@@ -754,6 +755,26 @@ describe('publication of an audited card preview', () => {
     let renewed = await ask(album, {});
     assert.equal(renewed.ok, true, renewed.reason);
     assert.notEqual(renewed.preview.link, link);
+  });
+
+  it('remembers a requested removal that could not be confirmed, until the preview is published again', async () => {
+    let gone = true;
+    start({
+      serve: async address => (gone ? site.serve(address) : new Response('still here')),
+    });
+    let { link } = (await ask()).preview;
+    let shown = () => cardArtifacts(service.getCard('card')).filter(({ kind }) => kind === 'preview').map(entry => entry.link);
+    assert.deepEqual(shown(), [link]);
+
+    gone = false;
+    assert.equal((await ask({ remove: true, permission })).error, 'not_confirmed');
+    assert.equal(previewOf().link, link);
+    assert.deepEqual(shown(), []);
+
+    gone = true;
+    assert.equal((await ask({ remove: true, permission })).ok, true);
+    let renewed = await ask(album, {});
+    assert.deepEqual(shown(), [renewed.preview.link]);
   });
 
   it('reports a link that does not open yet, and settles it on the next request', async () => {

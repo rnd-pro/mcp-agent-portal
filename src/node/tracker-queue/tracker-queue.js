@@ -59,8 +59,8 @@ import {
  * @property {(sessionId: string, task?: TrackerTask, state?: {settling: boolean, asked: boolean}) => Promise<TrackerRunState | TrackerRunReport>} status
  * @property {(sessionId: string, task: TrackerTask, event: import('./input-revision.js').TaskEvent) => Promise<{ note?: string, stillOpen?: boolean }>} [applyEvent]
  * @property {(delivery: {taskId: string, sessionId: string|null, revision: number|null, state: string, output: string|null}) => Promise<void>|void} [delivered]
- * @property {(task: TrackerTask) => import('../../../types/artifacts.d.ts').CardArtifact[]|null} [artifacts] the results of the
- *   task's cards, null without a card
+ * @property {() => (task: TrackerTask) => import('../../../types/artifacts.d.ts').CardArtifact[]|null} [artifactLookup] reads
+ *   the cards once and answers the results of any task: none without a card, null when its card is not clear
  */
 
 /**
@@ -293,14 +293,15 @@ export function createTrackerQueue(options) {
   });
 
   function artifactColumnOf(settings) {
-    if (!settings?.column || !dispatcher.artifacts) return null;
+    if (!settings?.column || !dispatcher.artifactLookup) return null;
     if ([...writtenFields, ...inputFields, fields.assignee, fields.status, identity.number].includes(settings.column)) {
       alert('artifacts_column_taken', `The "${settings.column}" column has another use in this queue, so no artifacts are written.`);
       return null;
     }
     return createArtifactColumn({
       settings, source, fields, identity, journal, alert, reportDisplaced,
-      artifactsOf: task => dispatcher.artifacts(task),
+      lookup: () => dispatcher.artifactLookup(),
+      assignedHere,
       held: startsHeld,
     });
   }
@@ -694,6 +695,7 @@ export function createTrackerQueue(options) {
         let result = emptyResult();
         let listing = await history.read();
         if (await checked.settleAll(listing.tasks, listing.archive?.tasks ?? null)) listing = await history.read();
+        artifactColumn?.settle(listing);
         let { tasks, archive } = listing;
         // The owner may accept a result and move its row to the history before this poll sees the status.
         let listed = [...tasks, ...(archive?.tasks ?? [])];

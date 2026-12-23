@@ -32,11 +32,11 @@ export class ArtifactsPanel extends Symbiote {
 
   initCallback() {
     this.#projectId = this.closest('pg-workspace')?.getAttribute('project-id') || getActiveRouteProjectId() || '';
-    this.ref.kind.addEventListener('sn-select-change', () => this.#render());
-    this.ref.task.addEventListener('sn-select-change', () => this.#render());
+    this.ref.kind.addEventListener('sn-select-change', () => this.#filter());
+    this.ref.task.addEventListener('sn-select-change', () => this.#filter());
     this.ref.temporary.addEventListener('sn-control-change', (event) => {
       this.$.showTemporary = event.detail.checked;
-      this.#render();
+      this.#filter();
     });
     this.ref.region.addEventListener('async-state-retry', () => this.#load());
     window.addEventListener('focus', this.#onFocus);
@@ -56,9 +56,10 @@ export class ArtifactsPanel extends Symbiote {
       operation: 'list',
     }, ({ signal }) => listArtifacts(this.#projectId ? {
       projectId: this.#projectId,
-    } : {}, signal), {
+    } : {}, signal, this.#artifacts), {
       isEmpty: (artifacts) => !artifacts.length,
       apply: (artifacts) => {
+        if (artifacts === this.#artifacts) return;
         this.#artifacts = artifacts;
         this.#fillFilters();
         this.#render();
@@ -93,6 +94,11 @@ export class ArtifactsPanel extends Symbiote {
     if (!entries.some(([value]) => value === select.value)) select.value = ALL;
   }
 
+  #filter() {
+    this.ref.list.showFirstPage();
+    this.#render();
+  }
+
   #render() {
     let kind = this.ref.kind.value;
     let task = this.ref.task.value;
@@ -119,8 +125,8 @@ ArtifactsPanel.template = html`
   empty-text="${tPortal('artifacts.empty')}"
   failed-text="${tPortal('artifacts.failed')}"
   retry-text="${tPortal('text.retry')}">
-  <pg-artifact-list ref="list" with-tasks></pg-artifact-list>
-  <sn-empty-state ${{ '@hidden': '!noMatch' }}>${tPortal('artifacts.empty')}</sn-empty-state>
+  <pg-artifact-list ref="list"></pg-artifact-list>
+  <sn-empty-state ${{ '@hidden': '!noMatch' }}>${tPortal('artifacts.noMatch')}</sn-empty-state>
 </sn-async-state>
 `;
 

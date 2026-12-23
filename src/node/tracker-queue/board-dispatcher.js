@@ -1,4 +1,4 @@
-import { taskArtifacts } from '../artifacts/artifact-index.js';
+import { createTaskArtifacts } from '../artifacts/artifact-index.js';
 import { createMainIntake, documentIdOf } from '../orchestration/main-intake.js';
 import { cardReport } from './board-progress.js';
 import { createRowProjects } from './row-project.js';
@@ -135,10 +135,10 @@ export function createBoardDispatcher(options) {
   // The card that holds a task, by the identifiers the queue stored: the task and source ids in the card's tracker
   // metadata, the card id made from the task id, and the session id on the row. A title is never evidence. The same
   // task id from another source is another task, unless the row names that card.
-  function heldCard(task, sessionId = null) {
+  function cardAmong(cards, task, sessionId = null) {
     let ownId = cardIdFor(task.taskId);
     let known = [sessionId, task.sessionId].filter(Boolean);
-    let own = Object.values(service.orchestration?.stateGraph?.get('workflowCards') ?? {}).filter(card => {
+    let own = cards.filter(card => {
       let tracker = card.metadata?.tracker ?? {};
       if (tracker.taskId) {
         return tracker.taskId === task.taskId
@@ -148,8 +148,18 @@ export function createBoardDispatcher(options) {
     });
     let named = known.map(id => own.find(card => card.id === id)).find(Boolean);
     let card = named ?? (own.length === 1 ? own[0] : null);
-    if (card) return { card: existingCard(card.id) ?? card, problem: null };
-    if (own.length) return { card: null, problem: `Several cards belong to this task: ${own.map(item => item.id).join(', ')}.` };
+    return {
+      card,
+      problem: !card && own.length ? `Several cards belong to this task: ${own.map(item => item.id).join(', ')}.` : null,
+    };
+  }
+
+  function heldCard(task, sessionId = null) {
+    let cards = Object.values(service.orchestration?.stateGraph?.get('workflowCards') ?? {});
+    let { card, problem } = cardAmong(cards, task, sessionId);
+    if (card) return { card: existingCard(card.id) ?? card, problem };
+    if (problem) return { card, problem };
+    let ownId = cardIdFor(task.taskId);
     let other = existingCard(ownId)?.metadata.tracker;
     return {
       card: null,
@@ -390,9 +400,22 @@ export function createBoardDispatcher(options) {
   }
 
   return {
-    artifacts(task) {
-      let { card } = heldCard(task);
-      return card && taskArtifacts(service.orchestration.stateGraph, card.id);
+    artifactLookup() {
+      let { stateGraph } = service.orchestration;
+      let cards = stateGraph.get('workflowCards') ?? {};
+      let artifactsOf = createTaskArtifacts(cards, stateGraph.get('reviewSets'));
+      let byTaskId = new Map();
+      for (let card of Object.values(cards)) {
+        let taskId = card.metadata?.tracker?.taskId;
+        if (byTaskId.has(taskId)) byTaskId.get(taskId).push(card);
+        else byTaskId.set(taskId, [card]);
+      }
+      return task => {
+        let named = [cardIdFor(task.taskId), task.sessionId].map(id => cards[id]).filter(Boolean);
+        let { card, problem } = cardAmong([...new Set([...(byTaskId.get(task.taskId) ?? []), ...named])], task);
+        if (card) return artifactsOf(card.id);
+        return problem || named.length ? null : [];
+      };
     },
     locate(task, sessionId) {
       let { card, problem } = heldCard(task, sessionId);

@@ -57,12 +57,19 @@ export function taskLabel({ taskNumber, taskTitle }) {
   return taskNumber ? `#${taskNumber.replace(/^#/, '')} ${taskTitle}` : taskTitle;
 }
 
+function cardText(artifact, listCardId) {
+  let { cardId, cardTitle, taskId } = artifact;
+  if (listCardId) return cardId === listCardId ? '' : cardTitle;
+  return cardId === taskId ? taskLabel(artifact) : `${taskLabel(artifact)} / ${cardTitle}`;
+}
+
 /**
  * @param {ListedArtifact} artifact
+ * @param {string} listCardId the card whose list this is, or '' for a project
  * @returns {object} the texts and addresses of one row
  */
-export function artifactRow(artifact) {
-  let { kind, role, access, runId, revision, cardId, cardTitle, taskId } = artifact;
+export function artifactRow(artifact, listCardId) {
+  let { kind, role, access, runId, revision } = artifact;
   let href = openHref(artifact);
   let kindText = tPortal(`artifacts.${role ? `role.${role}` : `kind.${kind}`}`);
   return {
@@ -88,6 +95,6 @@ export function artifactRow(artifact) {
       }),
     ].filter(Boolean).join(' · '),
     cardHref: cardHref('workflow-board', artifact),
-    cardText: cardId === taskId ? taskLabel(artifact) : `${taskLabel(artifact)} / ${cardTitle}`,
+    cardText: cardText(artifact, listCardId),
   };
 }

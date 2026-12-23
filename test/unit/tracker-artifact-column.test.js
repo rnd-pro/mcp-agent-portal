@@ -4,12 +4,13 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import { taskArtifacts } from '../../src/node/artifacts/artifact-index.js';
+import { createTaskArtifacts } from '../../src/node/artifacts/artifact-index.js';
 import { createWorkspaceService } from '../../src/node/google-workspace/workspace-service.js';
 import { createServiceRegistry } from '../../src/node/plugins/plugin-services.js';
 import { artifactText } from '../../src/node/tracker-queue/artifact-column.js';
 import '../../src/node/tracker-queue/google-sheets-source.js';
 import { createTaskSource } from '../../src/node/tracker-queue/task-sources.js';
+import { createBoardDispatcher } from '../../src/node/tracker-queue/board-dispatcher.js';
 import { fencedDispatcher, fencedSource } from '../../src/node/tracker-queue/tracker-continuity.js';
 import { createTrackerQueue } from '../../src/node/tracker-queue/tracker-queue.js';
 import { createFakeGoogle, createInstallationClock, createMemorySecrets, signInFake } from './fixtures/fake-google-sheets.js';
@@ -126,11 +127,67 @@ describe('text of the artifacts column', () => {
       }),
       other: card('other'),
     };
-    let stateGraph = {
-      get: name => (name === 'workflowCards' ? cards : undefined),
-    };
+    let artifactsOf = createTaskArtifacts(cards);
 
-    assert.equal(artifactText(taskArtifacts(stateGraph, 'root')), textOf('child', 'root'));
+    assert.equal(artifactText(artifactsOf('root')), textOf('child', 'root'));
+    assert.equal(artifactText(artifactsOf('child')), textOf('child'));
+  });
+});
+
+describe('cards of the artifacts column', () => {
+  it('reads the board once for all rows and tells a missing card from an unclear one', () => {
+    let reads = [];
+    let card = (id, taskId, sourceId = 'table') => ({
+      id,
+      metadata: {
+        tracker: {
+          taskId,
+          sourceId,
+        },
+        publication: {
+          preview: {
+            link: `https://previews.example.com/p/${id}/`,
+            slug: id,
+            publishedAt: 1,
+          },
+        },
+      },
+    });
+    let records = {
+      workflowCards: {
+        one: card('one', 'T-1'),
+        copy: card('copy', 'T-1', 'other table'),
+        two: card('two', 'T-2'),
+        twin: card('twin', 'T-2'),
+      },
+    };
+    let dispatcher = createBoardDispatcher({
+      service: {
+        orchestration: {
+          stateGraph: {
+            get(name) {
+              reads.push(name);
+              return records[name];
+            },
+          },
+        },
+      },
+      sourceId: 'table',
+    });
+
+    let artifactsOf = dispatcher.artifactLookup();
+    let answers = ['T-1', 'T-2', 'T-3'].map(taskId => artifactsOf({
+      taskId,
+      sessionId: '',
+    }));
+    let named = artifactsOf({
+      taskId: 'T-1',
+      sessionId: 'copy',
+    });
+
+    assert.deepEqual(answers.map(found => found && artifactText(found)), [textOf('one'), null, '']);
+    assert.equal(artifactText(named), textOf('copy'));
+    assert.deepEqual(reads, ['workflowCards', 'reviewSets']);
   });
 });
 
@@ -144,12 +201,14 @@ for (let access of [
   let alerts;
   let results;
   let starts;
+  let lookups;
 
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tracker-artifacts-'));
     alerts = [];
     results = {};
     starts = [];
+    lookups = 0;
   });
 
   afterEach(() => {
@@ -201,7 +260,10 @@ for (let access of [
         async status() {
           return 'running';
         },
-        artifacts: task => results[task.taskId] ?? null,
+        artifactLookup() {
+          lookups += 1;
+          return task => (task.taskId in results ? results[task.taskId] : []);
+        },
       },
       workerId: 'worker-1',
       installationId: 'inst-a',
@@ -220,6 +282,10 @@ for (let access of [
   }
 
   let cell = (grid, line) => grid[line - 1][HEADER.indexOf('Artifacts')] ?? '';
+  let stateFile = () => fs.readdirSync(path.join(tmpDir, 'state'))
+    .filter(name => name.endsWith('.json'))
+    .map(name => path.join(tmpDir, 'state', name))
+    .find(file => 'tasks' in JSON.parse(fs.readFileSync(file, 'utf8')));
   let reasons = () => alerts.map(alert => alert.reason);
 
   it('writes nothing without the setting', async () => {
@@ -369,11 +435,102 @@ for (let access of [
 
     await queue.poll();
     assert.deepEqual(reasons(), ['write_displaced']);
-    assert.match(alerts[0].message, /^On the history tab: /);
+    assert.match(alerts[0].message, /^On the history tab, a write of "Artifacts" meant for task T-1: /);
     await queue.poll();
 
     assert.equal(cell(google.state.history, 3), textOf('one'));
     assert.equal(cell(google.state.history, 4), '');
+  });
+
+  it('reads the cards once per poll', async () => {
+    setup([row('T-1'), row('T-2')], [row('T-3'), row('T-4')]);
+
+    await queueWith().poll();
+
+    assert.equal(lookups, 1);
+  });
+
+  it('finds a write without an answer by the Task ID and reports the text of a person it replaced', async (t) => {
+    setup([], [row('T-1'), row('T-2', 'words of a person')]);
+    results = {
+      'T-1': [preview('one')],
+    };
+    let log = t.mock.method(console, 'error', () => {});
+    let recorded;
+    google.state.failNextWrite = 'after';
+    google.state.beforeNextWrite = () => {
+      recorded = JSON.parse(fs.readFileSync(stateFile(), 'utf8')).artifactWrite;
+      google.state.history.splice(1, 2, google.state.history[2], google.state.history[1]);
+    };
+
+    await queueWith().poll();
+    assert.equal(recorded.taskId, 'T-1');
+    assert.deepEqual(reasons(), ['write_unconfirmed']);
+    assert.equal(cell(google.state.history, 2), textOf('one'));
+
+    await queueWith().poll();
+
+    assert.deepEqual(reasons(), ['write_unconfirmed', 'write_displaced']);
+    assert.match(alerts[1].message, /On the history tab.* meant for task T-1: .*Task ID T-2, row 2.*Artifacts/);
+    assert.ok(log.mock.calls.some(call => call.arguments.join(' ').includes('Artifacts: "words of a person"')));
+    assert.equal(cell(google.state.history, 3), textOf('one'));
+  });
+
+  it('reports the replaced text when the row went to the other tab during a write without an answer', async (t) => {
+    setup([row('T-1'), row('T-2', 'words of a person')], [row('T-3')]);
+    results = {
+      'T-1': [preview('one')],
+    };
+    t.mock.method(console, 'error', () => {});
+    google.state.failNextWrite = 'after';
+    google.state.beforeNextWrite = () => google.state.history.push(...google.state.grid.splice(1, 1));
+
+    await queueWith().poll();
+    await queueWith().poll();
+
+    assert.deepEqual(reasons(), ['write_unconfirmed', 'write_displaced']);
+    assert.match(alerts[1].message, /On the task tab.* meant for task T-1: .*Task ID T-2/);
+    assert.equal(cell(google.state.history, 3), textOf('one'));
+  });
+
+  it('empties its own text when the card is gone, and leaves it when the card is not clear', async () => {
+    setup([row('T-1')], [row('T-2')]);
+    results = {
+      'T-1': [preview('one')],
+      'T-2': [preview('two')],
+    };
+    let queue = queueWith();
+    await queue.poll();
+
+    results = {
+      'T-1': null,
+    };
+    await queue.poll();
+
+    assert.equal(cell(google.state.grid, 2), textOf('one'));
+    assert.equal(cell(google.state.history, 2), '');
+    assert.deepEqual(alerts, []);
+  });
+
+  it('keeps links it has no record of and says so once', async () => {
+    let other = row('T-4', textOf('elsewhere'));
+    other[1] = 'worker-2';
+    setup([row('T-1', textOf('old')), row('T-2', 'words of a person')], [row('T-3', textOf('gone')), other]);
+    results = {
+      'T-1': [preview('new')],
+      'T-2': [preview('two')],
+    };
+
+    await queueWith().poll();
+    await queueWith().poll();
+
+    assert.deepEqual(google.state.writes, []);
+    assert.deepEqual(reasons(), ['artifacts_text_unknown']);
+    assert.match(alerts[0].message, /of T-1, T-3 holds/);
+
+    google.state.grid[1][HEADER.indexOf('Artifacts')] = '';
+    await queueWith().poll();
+    assert.equal(cell(google.state.grid, 2), textOf('new'));
   });
 
   it('passes the fence of a running portal, and writes nothing once it is fenced', async () => {
@@ -390,7 +547,7 @@ for (let access of [
     let dispatcher = fencedDispatcher({
       start: async () => ({}),
       status: async () => 'running',
-      artifacts: () => [preview('one')],
+      artifactLookup: () => () => [preview('one')],
     }, fence);
     await queueWith({
       source: fenced,

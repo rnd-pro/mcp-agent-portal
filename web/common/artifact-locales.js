@@ -4,6 +4,7 @@ export const ARTIFACT_LOCALE_MESSAGES = Object.freeze({
   en: {
     'portal.artifacts.title': 'Artifacts',
     'portal.artifacts.empty': 'No artifacts',
+    'portal.artifacts.noMatch': 'No artifacts match the filter',
     'portal.artifacts.failed': 'The artifacts could not be loaded',
     'portal.artifacts.refresh': 'Refresh artifacts',
     'portal.artifacts.download': 'Download',
@@ -31,6 +32,7 @@ export const ARTIFACT_LOCALE_MESSAGES = Object.freeze({
   ru: {
     'portal.artifacts.title': 'Артефакты',
     'portal.artifacts.empty': 'Артефактов нет',
+    'portal.artifacts.noMatch': 'Нет артефактов, подходящих под фильтр',
     'portal.artifacts.failed': 'Не удалось загрузить артефакты',
     'portal.artifacts.refresh': 'Обновить артефакты',
     'portal.artifacts.download': 'Скачать',
@@ -58,6 +60,7 @@ export const ARTIFACT_LOCALE_MESSAGES = Object.freeze({
   es: {
     'portal.artifacts.title': 'Artefactos',
     'portal.artifacts.empty': 'No hay artefactos',
+    'portal.artifacts.noMatch': 'Ningún artefacto coincide con el filtro',
     'portal.artifacts.failed': 'No se pudieron cargar los artefactos',
     'portal.artifacts.refresh': 'Actualizar artefactos',
     'portal.artifacts.download': 'Descargar',

@@ -115,13 +115,22 @@ export async function pinOutputs(root, names) {
   return pinned;
 }
 
+// A file kept before has the name of a folder that `name` needs.
+async function fileOnTheWay(dir, name) {
+  for (let folder = path.dirname(name); folder !== '.'; folder = path.dirname(folder)) {
+    let stat = await fs.lstat(path.join(dir, folder)).catch(() => null);
+    if (stat?.isFile()) return true;
+  }
+  return false;
+}
+
 async function linkOnTheWay(dir, name) {
   return await fileRefusal(dir, name) === 'is reached through a link';
 }
 
 /**
  * The folder for the audited files of a card. Bytes kept there before stay as they are: when a file of the same name
- * has other content, the files go to the next folder, `<dir>-2` and so on.
+ * has other content, or a file and a folder share a name, the files go to the next folder, `<dir>-2` and so on.
  * @param {string} dir the first choice
  * @param {PinnedOutputs|null|undefined} pinned
  * @returns {Promise<string>}
@@ -134,7 +143,7 @@ export async function freeOutputsDir(dir, pinned) {
       let kept = await checkOutput(candidate, file.path);
       // A link is left to the copy, which refuses it.
       let free = kept.sha256 === file.sha256 || ['is missing', 'is reached through a link'].includes(kept.reason);
-      taken ||= !free;
+      taken ||= !free || await fileOnTheWay(candidate, file.path);
     }
     if (!taken) return candidate;
   }

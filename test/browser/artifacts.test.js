@@ -31,6 +31,7 @@ describe('results of agent tasks', { skip: chromePath ? false : 'no local Chrome
   let fixture;
   let browser;
   let page;
+  let graph;
 
   async function shoot(name) {
     let folder = process.env.ARTIFACTS_SCREENSHOTS;
@@ -147,10 +148,22 @@ describe('results of agent tasks', { skip: chromePath ? false : 'no local Chrome
     });
   }
 
+  async function openCardList() {
+    await page.open('about:blank', 100);
+    await page.open(`${fixture.base}/#workflow-board?project=${fixture.projectId}`, SETTLE_MS);
+    await page.evaluate(`(() => {
+      [...document.querySelectorAll('pg-workspace:not([hidden]) .sn-kanban-card')]
+        .find((entry) => entry.textContent.includes('Shorten the checkout')).querySelector('.sn-kanban-card-select').click();
+      let panel = document.querySelector('pg-workspace:not([hidden]) pg-workflow-card-inspector').closest('layout-node');
+      if (panel.hasAttribute('collapsed')) panel.querySelector('.collapse-btn').click();
+    })()`);
+    await page.delay(1500);
+  }
+
   before(async () => {
     fixture = await startPortalFixture();
     let { getStateGraph } = await import('../../src/node/state-graph.js');
-    let graph = getStateGraph();
+    graph = getStateGraph();
     seed(graph, graph.getProjectHistory().find((project) => project.id === fixture.projectId).path);
     browser = await launchChrome(chromePath);
     page = browser.page;
@@ -195,17 +208,10 @@ describe('results of agent tasks', { skip: chromePath ? false : 'no local Chrome
   });
 
   it('lists the results of a card in its inspector', async () => {
-    await page.open('about:blank', 100);
-    await page.open(`${fixture.base}/#workflow-board?project=${fixture.projectId}`, SETTLE_MS);
-    await page.evaluate(`(() => {
-      [...document.querySelectorAll('pg-workspace:not([hidden]) .sn-kanban-card')]
-        .find((entry) => entry.textContent.includes('Shorten the checkout')).querySelector('.sn-kanban-card-select').click();
-      let panel = document.querySelector('pg-workspace:not([hidden]) pg-workflow-card-inspector').closest('layout-node');
-      if (panel.hasAttribute('collapsed')) panel.querySelector('.collapse-btn').click();
-    })()`);
-    await page.delay(1500);
+    await openCardList();
     assert.equal((await page.evaluate(labels(CARD))).length, 8);
     assert.equal(await page.evaluate(`document.querySelector('${CARD} .task').checkVisibility()`), false);
+    assert.equal(await page.evaluate(`document.querySelector('${CARD} sn-pagination').checkVisibility()`), false);
     await page.evaluate(`document.querySelector('${CARD}').closest('section').scrollIntoView()`);
     await page.delay(300);
     await shoot('3-card-list');
@@ -216,5 +222,91 @@ describe('results of agent tasks', { skip: chromePath ? false : 'no local Chrome
     await page.open(href, 500);
     assert.match(await page.evaluate('document.body.innerText'), /<h1>Checkout<\/h1><script>/);
     assert.notEqual(await page.evaluate('document.title'), 'ran');
+  });
+
+  it('names the child card of a result in the list of its parent', async () => {
+    let child = graph.get('workflowCards/fixture-card-3');
+    graph.commit([
+      {
+        op: 'set',
+        path: 'workflowCards/fixture-card-3',
+        value: {
+          ...child,
+          title: 'Measure the load times',
+          parentCardId: 'fixture-card-1',
+          metadata: {
+            ...child.metadata,
+            rootCardId: 'fixture-card-1',
+            publication: {
+              commits: Array.from({
+                length: 120,
+              }, (_, index) => ({
+                sha: String(index).padStart(40, 'a'),
+                subject: `perf: step ${index + 1}`,
+                at: Date.now() - (index + 1) * HOUR / 10,
+              })),
+            },
+          },
+        },
+      },
+    ], 'test');
+    await openCardList();
+    assert.equal(await page.evaluate(`${row(CARD, 'perf: step 1')}.querySelector('.task').innerText`), 'Measure the load times');
+    assert.equal(await page.evaluate(`${row(CARD, 'Checkout in two steps')}.querySelector('.task').checkVisibility()`), false);
+    await page.evaluate(`document.querySelector('${CARD}').closest('section').scrollIntoView()`);
+    await page.delay(300);
+    await shoot('4-card-list-with-child-card');
+  });
+
+  it('shows a long list in pages and leaves it alone on focus while nothing changed', async () => {
+    let press = (action) => page.evaluate(`document.querySelector('${PAGE} [data-action="${action}"]').click()`);
+    await page.open('about:blank', 100);
+    await page.open(`${fixture.base}/#artifacts?project=${fixture.projectId}`, SETTLE_MS);
+    assert.equal((await page.evaluate(labels(PAGE))).length, 50);
+    await press('next');
+    await press('next');
+    await page.delay(200);
+    assert.equal((await page.evaluate(labels(PAGE))).length, 28);
+    await page.evaluate(`document.querySelector('${PAGE} sn-pagination').scrollIntoView()`);
+    await page.delay(200);
+    await shoot('5-project-page-last-page');
+
+    let changesOnFocus = `(async () => {
+      let changes = 0;
+      let watch = new MutationObserver((records) => { changes += records.length; });
+      for (let part of document.querySelectorAll('${PAGE} pg-artifact-list, ${PAGE} header')) {
+        watch.observe(part, { childList: true, subtree: true, characterData: true });
+      }
+      window.dispatchEvent(new Event('focus'));
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+      watch.disconnect();
+      return changes;
+    })()`;
+    assert.equal(await page.evaluate(changesOnFocus), 0);
+    let card = graph.get('workflowCards/fixture-card-1');
+    graph.commit([
+      {
+        op: 'set',
+        path: 'workflowCards/fixture-card-1',
+        value: {
+          ...card,
+          title: 'Shorten the checkout to one step',
+        },
+      },
+    ], 'test');
+    assert.notEqual(await page.evaluate(changesOnFocus), 0);
+    assert.equal((await page.evaluate(labels(PAGE))).length, 28);
+
+    await page.evaluate(choose('Type', 'Preview'));
+    await page.delay(200);
+    assert.deepEqual(await page.evaluate(labels(PAGE)), ['Checkout in two steps']);
+  });
+
+  it('says that a filter has no match, other than in an empty project', async () => {
+    await page.evaluate(choose('Task', 'Compare delivery options'));
+    await page.delay(200);
+    let shown = `[...document.querySelectorAll('${PAGE} sn-empty-state')].find((part) => part.checkVisibility())?.innerText.trim()`;
+    assert.equal(await page.evaluate(shown), 'No artifacts match the filter');
+    await shoot('6-project-page-no-match');
   });
 });

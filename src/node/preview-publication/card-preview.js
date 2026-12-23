@@ -159,6 +159,7 @@ export function createCardPreview(deps, {
         contentHash: request.contentHash,
         sourceRevision: request.sourceRevision,
         publishedAt: now(),
+        removalRequestedAt: null,
       });
       return {
         ok: true,
@@ -191,6 +192,8 @@ export function createCardPreview(deps, {
         slug: request.slug,
         rule: request.rule,
         reason: null,
+        // Stays until a later publication is confirmed, however the removal ends.
+        ...(request.kind === 'remove' ? { removalRequestedAt: now() } : {}),
       });
       let started = {
         key,

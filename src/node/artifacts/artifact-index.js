@@ -25,19 +25,23 @@ function taskOf(card, all) {
 }
 
 /**
- * The results of a card and of the cards split from it, by the records alone: no file is looked at.
- * @param {{ get: (path: string) => any }} stateGraph
- * @param {string} cardId
- * @returns {import('../../../types/artifacts.d.ts').IndexedArtifact[]}
+ * The results of a card and of the cards split from it, by the records alone: no file is looked at. The records are
+ * read once for all cards asked for.
+ * @param {Record<string, any>} cards
+ * @param {Record<string, any>} [reviewSetRecords]
+ * @returns {(cardId: string) => import('../../../types/artifacts.d.ts').IndexedArtifact[]}
  */
-export function taskArtifacts(stateGraph, cardId) {
-  let all = stateGraph.get('workflowCards') ?? {};
-  let reviewSets = byCard(stateGraph.get('reviewSets'));
-  return Object.values(all)
-    .filter(card => card.id === cardId || taskOf(card, all).id === cardId)
-    .flatMap(card => cardArtifacts(card, {
-      reviewSets: reviewSets.get(card.id),
-    }));
+export function createTaskArtifacts(cards, reviewSetRecords) {
+  let reviewSets = byCard(reviewSetRecords);
+  let byTask = new Map();
+  for (let card of Object.values(cards)) {
+    let { id } = taskOf(card, cards);
+    if (byTask.has(id)) byTask.get(id).push(card);
+    else byTask.set(id, [card]);
+  }
+  return cardId => (byTask.get(cardId) ?? [cards[cardId]]).flatMap(card => cardArtifacts(card, {
+    reviewSets: reviewSets.get(card.id),
+  }));
 }
 
 /**

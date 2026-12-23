@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 
@@ -25,7 +26,7 @@ export function createArtifactRoutes(ctx = {}) {
   });
 
   /**
-   * @param {(params: URLSearchParams, res: import('node:http').ServerResponse) => Promise<void>} handler
+   * @param {(params: URLSearchParams, res: import('node:http').ServerResponse, req: import('node:http').IncomingMessage) => Promise<void>} handler
    */
   let forPerson = handler => async (req, res) => {
     if (!isLocalRequest(req) && !ctx.networkAuth?.isAuthorized?.(req)) {
@@ -33,7 +34,7 @@ export function createArtifactRoutes(ctx = {}) {
       return;
     }
     try {
-      await handler(new URL(req.url, 'http://localhost').searchParams, res);
+      await handler(new URL(req.url, 'http://localhost').searchParams, res, req);
     } catch (error) {
       json(res, { ok: false, error: error.message }, 400);
     }
@@ -56,12 +57,16 @@ export function createArtifactRoutes(ctx = {}) {
   }
 
   return {
-    'GET /api/artifacts': forPerson(async (params, res) => {
+    'GET /api/artifacts': forPerson(async (params, res, req) => {
       let artifacts = await createArtifactIndex(context()).list({
         projectId: params.get('projectId'),
         cardId: params.get('cardId'),
       });
-      json(res, { ok: true, artifacts });
+      let etag = `"${crypto.createHash('sha256').update(JSON.stringify(artifacts)).digest('base64url')}"`;
+      res.setHeader('ETag', etag);
+      if (req.headers['if-none-match'] !== etag) return json(res, { ok: true, artifacts });
+      res.writeHead(304);
+      res.end();
     }),
     'GET /api/artifacts/content': forPerson(async (params, res) => {
       let file = await createArtifactIndex(context()).read({

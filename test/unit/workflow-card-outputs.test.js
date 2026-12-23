@@ -174,6 +174,13 @@ describe('output files of a card', () => {
       assert.equal(fs.readFileSync(path.join(artifacts, 'a', REPORT), 'utf8'), 'an earlier delivery\n');
     });
 
+    it('keeps a file apart from an earlier one whose name its folder needs, and the other way round', async () => {
+      write(path.join(artifacts, 'a'), path.dirname(REPORT), 'an earlier delivery\n');
+      assert.equal((await deliver('a', 'findings\n')).dir, path.join(artifacts, 'a-2'));
+      write(path.join(artifacts, 'b', REPORT), 'part.md', 'an earlier delivery\n');
+      assert.equal((await deliver('b', 'findings\n')).dir, path.join(artifacts, 'b-2'));
+    });
+
     it('keeps the worktree when the artifacts folder leads elsewhere', async () => {
       let elsewhere = path.join(harness.dir, 'elsewhere');
       fs.mkdirSync(elsewhere);

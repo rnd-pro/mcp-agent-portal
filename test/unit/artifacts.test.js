@@ -193,6 +193,46 @@ describe('results of agent tasks', () => {
     assert.deepEqual(await list('?projectId=other'), []);
   });
 
+  it('hides a preview from the request to remove it until a later publication', async () => {
+    let preview = {
+      state: 'not_confirmed',
+      link: 'https://previews.example/p/a/',
+      publishedAt: 20,
+      removalRequestedAt: 30,
+    };
+    addCard('a', {
+      publication: {
+        preview,
+      },
+    });
+    assert.deepEqual(await list(), []);
+
+    Object.assign(preview, {
+      state: 'published',
+      publishedAt: 40,
+      removalRequestedAt: null,
+    });
+    assert.equal((await list()).length, 1);
+  });
+
+  it('answers without a body when the list has not changed', async () => {
+    keep('a', {
+      'report.md': 'text',
+    });
+    let first = await fetch(`${base}/api/artifacts`);
+    let ask = () => fetch(`${base}/api/artifacts`, {
+      headers: {
+        'If-None-Match': first.headers.get('etag'),
+      },
+    });
+    let same = await ask();
+    assert.equal(same.status, 304);
+    assert.equal(await same.text(), '');
+
+    fs.rmSync(path.join(root, '.agent-workspaces/artifacts/shop/a/report.md'));
+    assert.equal((await ask()).status, 200);
+  });
+
   it('leaves out a removed preview, a document without a confirmed delivery and a label with a secret', async () => {
     addCard('a', {
       publication: {

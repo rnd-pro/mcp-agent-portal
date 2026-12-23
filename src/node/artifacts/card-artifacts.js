@@ -78,10 +78,10 @@ function fileArtifacts(card, runs) {
   ];
 }
 
-// A preview counts once its link was seen to open, and until its removal begins.
+// A preview counts once its link was seen to open, and until its removal is requested, whatever becomes of it.
 function previewArtifacts(card) {
   let preview = card.metadata.publication?.preview;
-  let isOpen = preview?.link && preview.publishedAt > (preview.removedAt ?? 0) && !['removing', 'removed'].includes(preview.state);
+  let isOpen = preview?.link && !preview.removalRequestedAt && preview.publishedAt > (preview.removedAt ?? 0) && !['removing', 'removed'].includes(preview.state);
   if (!isOpen) return [];
   return [entry(card, 'preview', [preview.link], {
     label: preview.title ?? preview.slug,

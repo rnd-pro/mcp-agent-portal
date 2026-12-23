@@ -183,8 +183,12 @@ OUTPUT_FILE: tmp/report.md
   repository, else the first one, else the projects root of the Portal settings. With none
   of them set, the files go to `.agent-portal-worktrees/evidence/<cardId>` in the base repo,
   where earlier versions kept them. Those files stay where they are and stay readable.
-- Kept bytes are never written over: another content under the same name goes to the
-  folder `<cardId>-2`, and so on. No cleanup takes anything from either folder.
+- Kept bytes are never written over: another content under the same name, or a file
+  where a folder is needed, goes to the folder `<cardId>-2`, and so on. No cleanup takes anything from either folder.
+- The Portal opens kept files only below the roots set now. After a change of the projects root, files kept
+  under the former one stay on disk and are listed as missing until the root is set again.
+- Any process on this computer can read the list of results and the listed files over the loopback address without
+  a login. Over the network only an authorized session can.
 - Later runs of the cards of the same task get the file list, and a read-only
   permission for the folder where the provider supports one. The task is the tree of
   cards that `decompose` created, as the board recorded it; an edited parent counts

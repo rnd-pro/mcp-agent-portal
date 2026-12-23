@@ -42,7 +42,7 @@ export class CardArtifacts extends Symbiote {
     }, signal), {
       clear: () => this.ref.list.setArtifacts([]),
       isEmpty: (artifacts) => !artifacts.length,
-      apply: (artifacts) => this.ref.list.setArtifacts(artifacts),
+      apply: (artifacts) => this.ref.list.setArtifacts(artifacts, this.#cardId),
     });
   }
 }

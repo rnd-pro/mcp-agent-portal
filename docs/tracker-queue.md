@@ -116,7 +116,9 @@ With `artifacts` set, the queue lists the shared results of each task in that co
 
 - Listed are published previews of the task's card and its child cards (unlisted, open to anyone with the link), and result or review documents whose Google document ID is in `artifacts.documents`. Name a document there only if every reader of the table may open it: the queue does not read or change permissions.
 - Files, commits, local addresses and lines that look like a secret are left out. Nothing is uploaded or published for the column. After eight lines a last one counts the rest.
-- The queue changes a cell only while it is empty or holds the queue's own last text. A text a person wrote, or a cell they emptied, stays. When a preview is removed, its line goes too.
+- The queue changes a cell only while it is empty or holds the queue's own last text. A text a person wrote, or a cell they emptied, stays. The line of a preview goes when its removal is requested, and comes back only with a later publication. When the card of a task is gone, the cell is emptied.
+- Without its record (a new or lost state folder) the queue cannot prove that a text is its own. Such a text stays, and one `artifacts_text_unknown` alert names the tasks. Empty a cell to have it filled again.
+- A write that Google did not answer is looked up by Task ID at the next poll, before anything else is written. When it hit another row, the `write_displaced` alert names the tab, that row and the task it was meant for; the earlier text is in the app log. Restore it by hand.
 - Unchanged cells are not written. A poll writes at most five cells after its claims, so a long table fills over several polls.
 - The column is not part of the task input and never holds up a task. A tab without it raises one `artifacts_column_missing` alert and is left alone; a column that already has another use in the queue raises `artifacts_column_taken`. Rows with a repeated task ID are skipped.
 
