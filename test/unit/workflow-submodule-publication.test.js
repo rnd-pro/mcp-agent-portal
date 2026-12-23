@@ -5,14 +5,16 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import { provisionWorktree, reviewCardCommit } from '../../src/node/workflow-worktree.js';
+import { workingContentRevision } from '../../src/node/project-graph/technical-context.js';
+import { commitWorktree, provisionWorktree, reviewCardCommit } from '../../src/node/workflow-worktree.js';
 
 const LIB_URL = 'https://git.example.test/lib.git';
 const LIB = 'vendor/lib';
 const SOURCE = 'src/sandbox/policy.js';
 const MESSAGE = { subject: 'chore(lib): update the library', body: 'Moves the library.' };
 
-// A submodule with a published remote: which commits of a pin move the path policy judges. The global Git config sends the recorded URL to a temporary bare repository.
+// A submodule with a published remote: which commits of a pin move the path policy judges, and which checkout a card
+// gets when its base moved on. The global Git config sends the recorded URL to a temporary bare repository.
 describe('submodule pins against the published remote (real git fixtures)', () => {
   let configDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sub-publication-config-'));
   let globalConfig = path.join(configDir, 'gitconfig');
@@ -53,6 +55,13 @@ describe('submodule pins against the published remote (real git fixtures)', () =
     git(['commit', '-qm', 'record the library url', '--', '.gitmodules'], dir);
   }
 
+  function pinInBase(sha) {
+    let dir = path.join(repoRoot, LIB);
+    git(['fetch', '-q', remote, 'main'], dir);
+    git(['checkout', '-q', '--detach', sha], dir);
+    git(['commit', '-qam', 'move the library'], repoRoot);
+  }
+
   function checkoutInCard(sha) {
     git(['fetch', '-q', remote, sha], subDir);
     git(['checkout', '-q', '--detach', sha], subDir);
@@ -74,6 +83,17 @@ describe('submodule pins against the published remote (real git fixtures)', () =
 
   function provision() {
     return provisionWorktree({ repoRoot, worktreeRoot: path.join(repoRoot, '.agent-portal-worktrees'), cardId: 'card-pin' });
+  }
+
+  async function commitInCard(content) {
+    fs.writeFileSync(path.join(subDir, 'x.js'), content);
+    let reviewed = await review([`${LIB}/x.js`]);
+    assert.equal(reviewed.committable, true, reviewed.reason);
+    let result = await commitWorktree({
+      worktreePath: card.path, repoRoot, baseRef: 'main', approval: reviewed.approval, cardId: 'card-pin', title: 'Update the library',
+    });
+    assert.equal(result.ok, true, result.reason);
+    return git(['rev-parse', 'HEAD'], subDir);
   }
 
   beforeEach(async () => {
@@ -186,5 +206,40 @@ describe('submodule pins against the published remote (real git fixtures)', () =
     assert.equal(reviewed.pinMoves[0].rewind, true);
     assert.deepEqual(reviewed.pinMoves[0].dropped, [`${current.slice(0, 12)} change x.js`]);
     assert.match(reviewed.warnings.join('\n'), new RegExp(`${LIB} is a rewind.*drops 1 commit`));
+  });
+
+  it('gives a card the pin of its base after its own submodule commit was merged, and builds on it', async () => {
+    let merged = await commitInCard('export const x = 2;\n');
+    git(['push', '-q', remote, 'HEAD:refs/heads/main'], subDir);
+    git(['pull', '-q', remote, 'main'], author);
+    let next = publish('y.js', 'export const y = 1;\n');
+    git(['merge', '-q', '--no-edit', card.branch], repoRoot);
+    pinInBase(next);
+
+    let again = await provision();
+    assert.equal(git(['rev-parse', 'HEAD'], subDir), next);
+    assert.equal(git(['rev-parse', `refs/heads/${card.branch}`], subDir), merged);
+    assert.deepEqual(again.submoduleNotices, []);
+    assert.notEqual(await workingContentRevision(card.path, again.baseSha), null);
+    let sha = await commitInCard('export const x = 3;\n');
+    assert.equal(git(['rev-parse', `${sha}^`], subDir), next);
+  });
+
+  it('keeps unmerged submodule work reachable and reports it when the base pin does not contain it', async () => {
+    let unmerged = commitFile(subDir, 'x.js', 'export const x = 9;\n');
+    git(['update-ref', `refs/heads/${card.branch}`, unmerged], subDir);
+    let next = publish('y.js', 'export const y = 1;\n');
+    pinInBase(next);
+    git(['reset', '-q', '--hard', 'main'], card.path);
+
+    let again = await provision();
+    assert.equal(git(['rev-parse', 'HEAD'], subDir), next);
+    let kept = `${card.branch}-kept-${unmerged.slice(0, 12)}`;
+    assert.equal(git(['rev-parse', `refs/heads/${kept}`], subDir), unmerged);
+    assert.equal(again.submoduleNotices.length, 1);
+    assert.ok(again.submoduleNotices[0].includes(LIB) && again.submoduleNotices[0].includes(kept));
+    let sha = await commitInCard('export const x = 3;\n');
+    assert.equal(git(['rev-parse', `${sha}^`], subDir), next);
+    assert.deepEqual((await provision()).submoduleNotices, [], 'reported once');
   });
 });

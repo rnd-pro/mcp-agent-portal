@@ -125,6 +125,11 @@ history refuses the commit before any commit is made. The parent commit records
 the new pin. Changing the submodule after the review or the approval refuses
 the commit. A retry after the submodule commit landed reuses that commit.
 
+A card that is provisioned again keeps its submodule commit only while that
+commit builds on the pin. Otherwise the submodule moves to the pin. Work that
+the pin does not contain is kept on `<card branch>-kept-<commit>` in the
+submodule, and the card records where it is.
+
 Integration of a card branch into its base is not part of the board. The
 local maintenance path is a session without a card: it runs under the
 project's own permissions, not under the card run guard. It reviews and

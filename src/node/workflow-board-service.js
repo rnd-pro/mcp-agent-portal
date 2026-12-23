@@ -1108,7 +1108,16 @@ export function createWorkflowBoardService(opts = {}) {
       repoRoot,
       provisionedAt: existing?.provisionedAt ?? now(),
     };
-    persistCardMetadata(card, (m) => { m.worktree = record; delete m.worktreeError; });
+    persistCardMetadata(card, (m) => {
+      m.worktree = record;
+      delete m.worktreeError;
+      for (let detail of prov.submoduleNotices ?? []) {
+        m.returns = coalesceReturnEvents(m.returns, normalizeWorkflowReturnEvent({
+          kind: 'discovered',
+          detail,
+        }, { now: now(), correlationId: card.id, raisedBy: 'board', eventId: `submodule-kept:${detail}` }));
+      }
+    });
     return record;
   }
 
