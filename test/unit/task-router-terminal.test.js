@@ -395,6 +395,14 @@ describe('TaskRouter terminal lifecycle handling', () => {
     }]);
   });
 
+  it('records the provider limit a run ended on together with its status', (t) => {
+    let { router, sg } = createRouter(t);
+    let providerLimit = { until: 5 };
+    router.route({ params: { taskId: 'task-limited', type: 'error', data: { error: 'usage limit', result: { providerLimit } } } });
+    assert.equal(sg.get('tasks/task-limited').status, 'error');
+    assert.deepEqual(sg.get('tasks/task-limited').providerLimit, providerLimit);
+  });
+
   it('sets terminal StateGraph status from notification type when meta is absent', (t) => {
     let { router, sg } = createRouter(t);
     for (let type of ['done', 'error', 'cancelled', 'lost']) {

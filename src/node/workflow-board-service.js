@@ -161,7 +161,7 @@ import {
 import { auditVerdict, lastWorkflowResult, nextStageRequest } from './workflow-run-markers.js';
 import { boundedAnswer, decidingTurn } from './run-answer-turns.js';
 import { projectReviewFacts } from './workflow-review-facts.js';
-import { isProviderLimit, quotaExhaustion, runErrorText, threadBusy } from './workflow-run-error.js';
+import { endedOnProviderLimit, quotaExhaustion, runErrorText, threadBusy } from './workflow-run-error.js';
 import { activeGroup, checkedModelChoice, executionOptions } from './resource-policy/execution-groups.js';
 import { groupTolerances } from './resource-policy/group-tolerances.js';
 import { createOwnerControls } from './owner-controls/owner-controls.js';
@@ -235,6 +235,8 @@ const DEFAULT_ESCALATION_BACKOFF_MS = 5 * 60 * 1000;
 // window keeps an exhausted-but-unterminable card visibly retrying at a bounded cadence.
 const MAX_ESCALATION_BACKOFF_MS = 60 * 60 * 1000;
 const INFRASTRUCTURE_FAILURE_LIMIT = 12;
+// A card in a long provider wait asks admission again this often, so it starts soon after a person clears the wait.
+const CAPACITY_RECHECK_MS = 15 * 60 * 1000;
 
 // The tolerances of the active group for the work of a run: its role's for an orchestrator turn, else the group's own.
 function runTolerances(run) {
@@ -2754,7 +2756,7 @@ export function createWorkflowBoardService(opts = {}) {
       priorityLabel: textOrNull(card.priority) ?? 'normal',
       enqueuedAt,
       queueEpoch,
-      notBefore: notBefore ?? opts.capacityWait?.retryAt ?? null,
+      notBefore: notBefore ?? recheckAt(opts.capacityWait),
       ...(opts.capacityWait ? { capacityWait: opts.capacityWait } : {}),
     };
     let queued = normalizeWorkflowCardInput({
@@ -5032,7 +5034,7 @@ export function createWorkflowBoardService(opts = {}) {
           value: {
             ...liveEntry,
             capacityWait,
-            notBefore: capacityWait.retryAt ?? liveEntry.notBefore ?? null,
+            notBefore: recheckAt(capacityWait) ?? liveEntry.notBefore ?? null,
           },
         });
       }
@@ -6327,21 +6329,18 @@ export function createWorkflowBoardService(opts = {}) {
 
     // A run that ended on an error of its environment (the provider's spent allowance, a refused sandbox call, a
     // thread another process holds) is not a failed attempt of the card: it gives the attempt back, so the cap counts
-    // only turns that ran. Such a retry waits (the provider's reset time for a spent allowance, else a backoff that
+    // only turns that ran. Such a retry waits (minutes for a text about a spent allowance, else a backoff that
     // doubles with every earlier failure) and is bounded by INFRASTRUCTURE_FAILURE_LIMIT earlier failures, after which
-    // the attempts count again. A provider limit never counts: its attempts go back whole, and the wait stays bounded.
-    let quota = quotaExhaustion(errorText, currentNow);
+    // the attempts count again. A limit the provider reported never counts: Agent Pool holds the next run until its reset.
     let tolerances = groupTolerances(isOrchestratorRun(run) ? 'orchestrate' : cardColumnAction(board, card));
     let earlierFailures = existing?.history?.length ?? 0;
-    let limited = isProviderLimit(errorText);
-    let ownFailures = existing?.history?.filter(item => !isProviderLimit(item.detail)).length ?? 0;
-    let environmentFailure = limited || Boolean(errorText) && ownFailures < (tolerances.environmentFailureLimit ?? INFRASTRUCTURE_FAILURE_LIMIT);
-    let backoffUntil = environmentFailure
-      ? currentNow + Math.min((tolerances.backoffMs ?? DEFAULT_ESCALATION_BACKOFF_MS) * 2 ** earlierFailures, tolerances.maxBackoffMs ?? MAX_ESCALATION_BACKOFF_MS)
-      : null;
-    let waitUntil = quota
-      ? Math.max(quota.retryAt, quota.estimated ? backoffUntil : 0)
-      : (environmentFailure ? threadBusy(errorText, currentNow)?.retryAt : null) ?? backoffUntil;
+    let limited = endedOnProviderLimit(run, runtimeTasks);
+    let environmentFailure = limited || Boolean(errorText) && earlierFailures < (tolerances.environmentFailureLimit ?? INFRASTRUCTURE_FAILURE_LIMIT);
+    let waitUntil = (limited ? null : quotaExhaustion(errorText, currentNow)?.retryAt)
+      ?? (environmentFailure ? threadBusy(errorText, currentNow)?.retryAt : null)
+      ?? (environmentFailure
+        ? currentNow + Math.min((tolerances.backoffMs ?? DEFAULT_ESCALATION_BACKOFF_MS) * 2 ** (limited ? 0 : earlierFailures), tolerances.maxBackoffMs ?? MAX_ESCALATION_BACKOFF_MS)
+        : null);
     let history = [
       ...(existing?.history ?? []),
       { kind: escalation.kind, detail: escalation.detail, runId: run.id, at: currentNow },
@@ -6349,9 +6348,7 @@ export function createWorkflowBoardService(opts = {}) {
     let nextState = normalizeWorkflowEscalationState({
       lastEscalation: escalation,
       // re-engagement owns accrual; never bump here (an environment failure gives back the attempt just spent)
-      attemptCount: limited
-        ? Math.min(existing?.attemptCount ?? 0, ownFailures)
-        : Math.max(0, (existing?.attemptCount ?? 0) - (environmentFailure ? 1 : 0)),
+      attemptCount: Math.max(0, (existing?.attemptCount ?? 0) - (environmentFailure ? 1 : 0)),
       firstAt: existing?.firstAt ?? currentNow,
       lastAt: currentNow,
       nextAttemptAt: waitUntil ?? existing?.nextAttemptAt ?? currentNow, // first episode is re-engageable now
@@ -8658,10 +8655,15 @@ export function createWorkflowBoardService(opts = {}) {
           // sees a child's completed|failed (or carried intermediate) result before a full-join wake.
           // Non-actionable progress/partial is skipped; deterministic eventId + coalesce dedup any
           // re-route. Owner op rides the SAME reconcile commit batch (ops below at the pass commit).
-          // A child that hit a provider limit is waiting, not failed: it starts again by itself, so its parent is not told.
+          // A child that hit a provider limit is waiting, not failed: its parent is told only when nothing restarts it.
           let waitsForLimit = nextStatus !== 'completed' && escalationDelta?.status === 'raised'
             && normalizeWorkflowBoardAutomation(board.automation).recovery === 'auto'
-            && isProviderLimit(runErrorText(run, runtimeTasks));
+            && endedOnProviderLimit(run, runtimeTasks)
+            && autoOrchestrationCandidate(board, {
+              ...latestCard,
+              columnId: nextColumnId,
+              metadata: withOrchestratorTurn(nextMetadata, '', currentNow),
+            }).ok;
           if (mintedReturn.actionable && textOrNull(latestCard.parentCardId) && !waitsForLimit) {
             routeReturnToParent(latestCard.parentCardId, mintedReturn, currentNow, principal, ownerReturnDrafts);
           }
@@ -11437,6 +11439,10 @@ export function createWorkflowBoardService(opts = {}) {
         capacityWait: capacityWaitRecord(entry.capacityWait, refusal),
       },
     }], sourceForPrincipal(daemonPrincipal()));
+  }
+
+  function recheckAt(capacityWait) {
+    return capacityWait?.retryAt ? Math.min(capacityWait.retryAt, now() + CAPACITY_RECHECK_MS) : null;
   }
 
   // The queue entry's record of a capacity wait: why, since when, how many attempts, when to retry.

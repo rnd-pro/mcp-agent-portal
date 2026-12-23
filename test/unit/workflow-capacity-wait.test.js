@@ -275,6 +275,19 @@ describe('workflow board: resource waiting is not failure (F2)', () => {
     assert.equal(service.getCard(cooling.id).lifecycle, 'running');
   });
 
+  it('asks admission again within minutes, so a card starts soon after a person clears a long wait', async () => {
+    let card = readyCard('cleared');
+    enqueue(card);
+    let until = clock + 5 * 3_600_000;
+    pool.answer = refusalResult('claude quota window is used up', { reason: 'quota', until });
+    await service.drainWorkflowQueue(board.id, {});
+    assert.equal(waitingOf(card.id).dueAt, until, 'the card shows the real reset');
+    pool.answer = null;
+    clock += 15 * 60_000;
+    await service.drainWorkflowQueue(board.id, {});
+    assert.equal(service.getCard(card.id).lifecycle, 'running');
+  });
+
   it('starts a card of another provider in the pass where one provider quota is used up', async () => {
     let limited = readyCard('limited', { priority: 'high', projectId: 'quota-a', provider: 'claude', model: 'claude-sonnet-5-5' });
     let other = readyCard('other', { priority: 'low', projectId: 'quota-b', provider: 'codex', model: 'gpt-5.5' });

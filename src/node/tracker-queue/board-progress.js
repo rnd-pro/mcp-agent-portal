@@ -1,4 +1,3 @@
-import { isProviderLimit } from '../workflow-run-error.js';
 import { RUNNING_RUN_STATUSES } from '../workflow-run-liveness.js';
 import {
   answerExcerpt, commitOutput, failureDetailOf, finishNotification, oneLine, ORCHESTRATOR_WAITS, singleCardProgress,
@@ -27,10 +26,9 @@ function dependencyReason(service, card) {
 }
 
 // A wait for a provider limit: which provider, and when its window resets or the board tries again.
-function limitReason(waiting, card) {
-  let window = waiting.reason === 'capacity' && ['quota', 'cooldown'].includes(waiting.cause);
-  if (!window && !(waiting.reason === 'backoff' && isProviderLimit(card.metadata?.escalation?.detail))) return null;
-  let name = window && waiting.message?.match(/Provider "([\w-]+)"|([\w-]+) quota window/);
+function limitReason(waiting) {
+  if (waiting.reason !== 'capacity' || !['quota', 'cooldown'].includes(waiting.cause)) return null;
+  let name = waiting.message?.match(/Provider "([\w-]+)"|([\w-]+) quota window/);
   let provider = (name && (name[1] ?? name[2])) || 'provider';
   let label = `${provider[0].toUpperCase()}${provider.slice(1)} limit`;
   if (!waiting.dueAt) return label;
@@ -55,7 +53,7 @@ function cardStatus(service, card, column) {
       reason: question ?? escalation?.lastEscalation?.detail ?? escalation?.detail ?? columnTitle(column),
     };
   } else if (waiting) {
-    let cause = limitReason(waiting, card) ?? (waiting.cause ? `${waiting.reason} (${waiting.cause})` : waiting.reason);
+    let cause = limitReason(waiting) ?? (waiting.cause ? `${waiting.reason} (${waiting.cause})` : waiting.reason);
     report = {
       state: 'waiting',
       kind: waiting.reason,

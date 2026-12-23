@@ -3007,13 +3007,14 @@ priority: high
   // ── Unified escalation channel ──
   // Seed a card with a still-running workflow run whose linked runtime task has gone terminal,
   // carrying the worker's final answer (with an optional typed escalation) on the run's chat.
-  function seedTerminalRun({ card, runId, taskId, text, taskStatus = 'error', taskError = null }) {
+  function seedTerminalRun({ card, runId, taskId, text, taskStatus = 'error', taskError = null, providerLimit = null }) {
     let chat = sg.createChat({ name: `wf-${runId}`, adapter: 'pool', agent: 'backend-engineer' }, 'test');
     if (text) sg.appendChatMessage(chat.id, { role: 'agent', text, taskId });
     let ts = now;
     sg.set(`tasks/${taskId}`, {
       status: taskStatus, chatId: chat.id, startedAt: ts, updatedAt: ts, completedAt: ts, events: [],
       ...(taskError ? { error: taskError } : {}),
+      ...(providerLimit ? { providerLimit } : {}),
     }, 'test');
     sg.commit([{
       op: 'set',
@@ -3065,9 +3066,8 @@ priority: high
     assert.ok(stored.nextAttemptAt > now, 'the retry waits');
   });
 
-  it('counts no provider limit towards the re-engagement cap, and still counts the failures of the work', () => {
-    let limit = "You've hit your session limit";
-    let settle = (id, detail, attemptCount, taskError) => {
+  it('counts a run that only quotes a limit towards the re-engagement cap, not one its provider limited', () => {
+    let settle = (id, detail, providerLimit = null) => {
       let { card } = service.createOrUpdateCard({
         title: id,
         columnId: 'in-progress',
@@ -3077,12 +3077,12 @@ priority: high
         acceptanceCriteria: ['Edit src/iso'],
         actor: 'test',
       });
-      seedTerminalRun({ card, runId: `run-${id}`, taskId: `task-${id}`, text: null, taskError });
+      seedTerminalRun({ card, runId: `run-${id}`, taskId: `task-${id}`, text: null, taskError: detail, providerLimit });
       let stored = sg.get(`workflowCards/${card.id}`);
       let escalation = {
         schema: 'workflow-escalation-state/v1',
         lastEscalation: { kind: 'needs_decision', detail },
-        attemptCount, firstAt: now - 1000, lastAt: now - 1000, nextAttemptAt: 0, humanEscalated: false,
+        attemptCount: 5, firstAt: now - 1000, lastAt: now - 1000, nextAttemptAt: 0, humanEscalated: false,
         lastRunId: 'run-earlier',
         history: Array.from({ length: 12 }, (_, index) => ({ kind: 'needs_decision', detail, runId: `run-${index}`, at: now - 1000 })),
       };
@@ -3090,18 +3090,21 @@ priority: high
       service.reconcileWorkflowRuntimeTasks({ boardId: DEFAULT_WORKFLOW_BOARD_ID });
       return service.getCard(card.id).metadata.escalation;
     };
-    let limited = settle('limited', limit, 5, limit);
-    assert.equal(limited.attemptCount, 0);
-    assert.equal(Math.round((limited.nextAttemptAt - now) / 60_000), 60, 'the wait is bounded');
-    assert.equal(Math.round((settle('unnamed', 'rate limit', 5, 'rate limit').nextAttemptAt - now) / 60_000), 60, 'a limit without a time backs off too');
-    assert.equal(Math.round((settle('named', 'rate limit', 5, 'rate limit, resets in 10m').nextAttemptAt - now) / 60_000), 11, 'a named reset is not stretched');
-    assert.equal(settle('failing', 'Sandbox rejected the command', 5, limit).attemptCount, 5, 'a limit does not erase earlier failures');
-    assert.equal(settle('failed', 'Sandbox rejected the command', 5, 'Sandbox rejected the command').attemptCount, 5, 'a failure of the work spends its attempt');
+    let minutes = ({ nextAttemptAt }) => Math.round((nextAttemptAt - now) / 60_000);
+    let limited = settle('limited', 'usage limit', { until: now + 5 * 3_600_000 });
+    assert.equal(limited.attemptCount, 4, 'the attempt goes back');
+    assert.equal(minutes(limited), 5, 'Agent Pool holds the next run until the reset');
+    for (let text of ['AssertionError: rate limit middleware should answer 429', 'expected usage limit banner, resets in 9h', 'npm ERR! HTTP 429']) {
+      let quoted = settle(`quoted-${text.length}`, text);
+      assert.equal(quoted.attemptCount, 5, text);
+      assert.ok(minutes(quoted) <= 15, text);
+    }
   });
 
   it('tells a parent about a failed child, not about one that waits for a provider limit', () => {
-    let returnsAfter = (id, taskError, recovery) => {
-      service.updateWorkflowBoard({ patch: { automation: { recovery } }, actor: 'test', reason: 'test' });
+    let returnsAfter = (id, providerLimit, automation = {}, column = {}) => {
+      service.updateWorkflowBoard({ patch: { automation: { recovery: 'auto', pickup: 'auto', ...automation } }, actor: 'test', reason: 'test' });
+      service.updateWorkflowColumn({ columnId: 'ready', patch: { automation: column }, actor: 'test', reason: 'test' });
       let make = (cardId, extra) => service.createOrUpdateCard({
         id: cardId,
         title: cardId,
@@ -3115,13 +3118,19 @@ priority: high
       }).card;
       let parent = make(`parent-${id}`);
       let child = make(`child-${id}`, { parentCardId: parent.id });
-      seedTerminalRun({ card: child, runId: `run-${id}`, taskId: `task-${id}`, text: null, taskError });
+      seedTerminalRun({ card: child, runId: `run-${id}`, taskId: `task-${id}`, text: null, taskError: "You've hit your session limit", providerLimit });
       service.reconcileWorkflowRuntimeTasks({ boardId: DEFAULT_WORKFLOW_BOARD_ID });
       return (service.getCard(parent.id).metadata.returns ?? []).map(item => item.kind);
     };
-    assert.deepEqual(returnsAfter('limited', "You've hit your session limit", 'auto'), []);
-    assert.deepEqual(returnsAfter('failed', 'Sandbox rejected the command', 'auto'), ['failed']);
-    assert.deepEqual(returnsAfter('manual', "You've hit your session limit", 'manual'), ['failed'], 'nothing restarts the child');
+    let limit = { until: now + 3_600_000 };
+    assert.deepEqual(returnsAfter('limited', limit), []);
+    assert.deepEqual(returnsAfter('failed', null), ['failed']);
+    for (let [id, ...rules] of [
+      ['recovery', { recovery: 'manual' }],
+      ['pickup', { pickup: 'manual' }],
+      ['advance', {}, { autoAdvance: false }],
+      ['disabled', {}, { autoAdvance: true, enabled: false }],
+    ]) assert.deepEqual(returnsAfter(id, limit, ...rules), ['failed'], `nothing restarts the child: ${id}`);
   });
 
   it('stores a typed escalation from a terminal blocked run and emits an escalation event', () => {
