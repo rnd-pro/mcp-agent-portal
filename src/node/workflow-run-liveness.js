@@ -126,6 +126,22 @@ export function liveWorkerCeilingMs(run, freshnessMs) {
 }
 
 /**
+ * What the record of a task that should be waiting or running proves: `alive` for a process that still runs or for
+ * activity within the limit, `unverified` for recent activity of a process nobody could identify, else `quiet`.
+ * @param {object} task
+ * @param {number} currentNow
+ * @param {number} limitMs
+ * @param {(pid: number) => boolean} [isAlive]
+ * @returns {'alive'|'unverified'|'quiet'}
+ */
+export function taskRecordProof(task, currentNow, limitMs, isAlive = isProcessAlive) {
+  let outcome = task.continuity?.outcome;
+  if (outcome === 'process_alive' || taskWorkerState(task, isAlive) === WORKER_ALIVE) return 'alive';
+  if (currentNow - Number(taskActivityTimestamp(task) ?? 0) > limitMs) return 'quiet';
+  return outcome === 'process_unverified' ? 'unverified' : 'alive';
+}
+
+/**
  * An escalation whose only blocker is a commit approval that predates the current artifacts: a re-audit fixes it.
  * @param {string|null|undefined} detail
  * @returns {boolean}

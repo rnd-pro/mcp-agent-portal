@@ -259,6 +259,7 @@ const CAPACITY_WAIT_LIFECYCLES = [
 // wait, never a failure (a refused route is a failure and is listed apart).
 const CAPACITY_CAUSE_CLASSES = {
   context_unavailable: 'context',
+  prompt_failed: 'recovery',
   cli_missing: 'owner',
   orchestrator_busy: 'orchestrator',
   cooldown: 'quota',
@@ -511,6 +512,15 @@ export function isWakeDrivingReturn(event) {
 }
 
 /**
+ * Whether a return is a reply written on its card, by a person or an agent.
+ * @param {any} event
+ * @returns {boolean}
+ */
+export function isCardReply(event) {
+  return Boolean(event?.payload?.commentId) && /^(agent-)?reply-/.test(event.eventId ?? '');
+}
+
+/**
  * Normalize a typed return event. Flags are denormalized so the hot path does zero table lookups.
  * Returns null on an unknown kind or a missing correlationId (the inbox key, frozen as the cardId).
  * @param {object} input
@@ -574,10 +584,12 @@ export function returnEventSupersedes(incoming, prior) {
 // aged out an unconsumed needsResponse / hard-interrupt return when enough newer sibling returns arrived
 // (fan-in of up to 64 children), silently dropping a question that must be answered. Keep every unconsumed
 // two-way return, then fill the remaining budget with the most recent others, preserving order. If the
-// unanswered questions alone exceed the limit they are all kept — a question never auto-vanishes.
+// unanswered questions alone exceed the limit they are all kept — a question never auto-vanishes. Nor does a reply no
+// orchestrator turn has read.
 function capReturnInbox(list, limit) {
   if (!Array.isArray(list) || list.length <= limit) return Array.isArray(list) ? list.slice(-limit) : [];
-  let isProtected = (r) => Boolean(r && !r.consumedAt && (r.needsResponse || r.hardInterrupt));
+  let isProtected = (r) => Boolean(r && (isCardReply(r) ? !r.readAt
+    : !r.consumedAt && (r.needsResponse || r.hardInterrupt)));
   let protectedCount = list.reduce((n, r) => (isProtected(r) ? n + 1 : n), 0);
   let budget = Math.max(0, limit - protectedCount);
   let keptOthers = new Set(list.filter(r => !isProtected(r)).slice(-budget));

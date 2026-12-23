@@ -11,6 +11,8 @@ import { requestStagePrompt } from './workflow-stage-prompt.js';
 // A transiently unreadable mandatory context (a Google Drive 5xx) is retried by the admission queue this many times,
 // with a growing delay, before the card returns to the orchestrator as an unresolved context.
 export const CONTEXT_RETRY_LIMIT = 6;
+// A task text that could not be built, such as after a failed read, is tried again this many times.
+export const PROMPT_RETRY_LIMIT = 3;
 const CONTEXT_RETRY_BASE_MS = 30 * 1000;
 const CONTEXT_RETRY_MAX_MS = 15 * 60 * 1000;
 

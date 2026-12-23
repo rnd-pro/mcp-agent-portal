@@ -1007,26 +1007,181 @@ describe('a MAIN card that waits for its open child cards', () => {
     }
   });
 
-  it('stops once when the task text of MAIN cannot be built', async () => {
-    let harness = await started(['a'], {}, item => block(item, ['No access to the design files.']));
-    recoverAlone(harness);
-    await hours(harness, 3);
-    let turns = harness.turns().length;
+  // The task text of MAIN fails as long as `failures` lasts.
+  function breakPrompt(harness, failures) {
     let { get } = harness.sg;
-    let broken = false;
+    let left = failures;
     harness.sg.get = function (path) {
-      if (broken && new Error().stack.includes('waitingBelowBlock')) throw new Error('Broken card list.');
+      if (left && path === 'workflowCards' && new Error().stack.includes('waitingBelowBlock')) {
+        left--;
+        throw new Error('EBUSY: resource busy.');
+      }
       return get.call(this, path);
     };
-    broken = true;
+    return () => {
+      harness.sg.get = get;
+    };
+  }
+
+  it('builds the task text of MAIN again after a passing error, with the reply of the owner', async () => {
+    let harness = await started(['a'], {}, item => block(item, ['No access to the design files.']));
+    recoverAlone(harness);
+    let turns = harness.turns().length;
+    let restore = breakPrompt(harness, 1);
     harness.service.replyToCard({
       cardId: MAIN,
-      body: 'Go on.',
+      body: 'Use the archive.',
     }, HUMAN);
-    await hours(harness, 24);
-    harness.sg.get = get;
+    await hours(harness, 2);
+    restore();
     assert.equal(harness.turns().length, turns + 1);
-    assert.match(harness.card().metadata.orchestratorBlock.detail, /task text could not be built \(Broken card list\.\)/);
+    assert.equal(harness.turns().at(-1).status, 'running');
+    assert.match(harness.pool.calls.at(-1).prompt, /Use the archive\./);
+    assert.equal(harness.card().metadata.orchestratorBlock, undefined);
+  });
+
+  it('asks the owner once when the task text of MAIN cannot be built, and keeps every reply for the next turn', async () => {
+    let harness = await started(['a'], {}, item => block(item, ['No access to the design files.']));
+    recoverAlone(harness);
+    let turns = harness.turns().length;
+    let restore = breakPrompt(harness, Infinity);
+    harness.service.replyToCard({
+      cardId: MAIN,
+      body: 'Use the archive.',
+    }, HUMAN);
+    await hours(harness, 34);
+    restore();
+    assert.equal(harness.turns().length, turns + 1, 'one failed run after the retries');
+    assertAsked(harness, /task text could not be built \(EBUSY: resource busy\.\)/);
+    let calls = harness.pool.calls.length;
+    harness.service.replyToCard({
+      cardId: MAIN,
+      body: 'Corrected.',
+    }, HUMAN);
+    await hours(harness, 1);
+    assert.equal(harness.turns().length, turns + 2);
+    assert.equal(harness.pool.calls.length, calls + 1);
+    assert.match(harness.pool.calls.at(-1).prompt, /Use the archive\.[^]*Corrected\./);
+  });
+
+  it('counts an independent audit of a child as work only while its task shows life', async () => {
+    let audits = {
+      'a task that still streams': [{ status: 'running' }, true, false],
+      'a silent task whose process runs': [{ status: 'running', continuity: { outcome: 'process_alive' } }, false, false],
+      'a streaming task of an unidentified process': [
+        {
+          status: 'running',
+          continuity: {
+            outcome: 'process_unverified',
+          },
+        }, true, false,
+      ],
+      'an old record': [{ status: 'running' }, false, true],
+      'an old record of an unidentified process': [
+        {
+          status: 'running',
+          continuity: {
+            outcome: 'process_unverified',
+          },
+        }, false, true,
+      ],
+      'an old queued record': [{ status: 'queued' }, false, true],
+    };
+    for (let [name, [task, streams, asks]] of Object.entries(audits)) {
+      let harness = await started(['a'], {}, item => item.patchCard('a', {
+        independentAudit: {
+          id: 'audit-a',
+          status: 'running',
+          taskId: 'task-review',
+          requestedAt: item.clock.value,
+        },
+      }, { columnId: 'quality-audit' }));
+      recoverAlone(harness);
+      let turns = harness.turns().length;
+      let show = () => harness.sg.merge('tasks/task-review', {
+        ...task,
+        lastEventAt: harness.clock.value,
+      }, 'test');
+      show();
+      for (let hour = 0; hour < 48; hour++) {
+        harness.clock.value += DAY / 24;
+        if (streams) show();
+        await harness.tick();
+      }
+      await harness.poll();
+      assert.equal(harness.turns().length, turns, name);
+      if (asks) assertAsked(harness, /"Part a": Its independent audit gives no sign of life\./);
+      else assert.equal(asked(harness).length, 0, name);
+    }
+  });
+
+  it('lets a silent independent audit run as long as its route allows', async () => {
+    let harness = await started(['a'], {}, item => {
+      item.patchCard('a', {
+        independentAudit: {
+          id: 'audit-a',
+          status: 'running',
+          taskId: 'task-review',
+          requestedAt: item.clock.value,
+          routing: {
+            limits: {
+              hardSeconds: 5 * 3600,
+            },
+          },
+        },
+      }, { columnId: 'quality-audit' });
+      item.sg.merge('tasks/task-review', { status: 'running' }, 'test');
+    });
+    recoverAlone(harness);
+    await hours(harness, 9);
+    assert.equal(asked(harness).length, 0);
+    await hours(harness, 5);
+    assertAsked(harness, /no sign of life/);
+  });
+
+  it('names a used up budget that stops the board, not a pause of a person', async () => {
+    let harness = await started(['a']);
+    recoverAlone(harness);
+    let board = harness.service.ensureBoard(harness.board.id);
+    let halt = metadata => harness.sg.commit([
+      {
+        op: 'set',
+        path: `workflowBoards/${board.id}`,
+        value: {
+          ...harness.service.ensureBoard(board.id),
+          mode: 'paused',
+          metadata: {
+            ...board.metadata,
+            ...metadata,
+          },
+        },
+      },
+    ], 'test');
+    stopChild(harness, 'a', 'undecided', 'It ended.');
+    await readNews(harness, harness.turns().length);
+    harness.patchCard('a', { orchestratorBlock: undefined });
+    halt({
+      budgetBreaker: {
+        breaches: [
+          {
+            dimension: 'tokens',
+            spent: 12,
+            limit: 10,
+          },
+        ],
+      },
+    });
+    await hours(harness, 3);
+    assertAsked(harness, /"Part a": Its board is paused because the budget is used up \(tokens 12\/10\)\./);
+
+    harness.service.updateWorkflowBoard({
+      patch: {
+        mode: 'autonomous',
+      },
+      actor: 'test',
+      reason: 'test',
+    });
+    assert.equal(harness.service.ensureBoard(board.id).metadata.budgetBreaker, undefined, 'a later pause is a person\'s');
   });
 
   it('reads only the child cards of a card, not the content of the whole board', async () => {
