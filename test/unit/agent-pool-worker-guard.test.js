@@ -29,6 +29,14 @@ describe('git guard of workflow workers: only hook-guarded runners run a card ex
     assert.equal(refusal?.provider, 'kimi');
   });
 
+  it('refuses a read-only or orchestrate-only turn of any stage on an unguarded runner', () => {
+    for (let stage of ['audit', 'orchestrate', 'delegate']) {
+      let run = { stage, workItemId: null, restricted: true };
+      assert.equal(unguardedWorkerRefusal(['kimi'], run)?.reason, 'unguarded_worker', stage);
+      assert.equal(unguardedWorkerRefusal([...HOOK_GUARDED_PROVIDERS, 'mock'], run), null);
+    }
+  });
+
   it('does not refuse other stages or runs without a card', () => {
     assert.equal(unguardedWorkerRefusal(['kimi'], { stage: 'audit', workItemId: 'card-1' }), null);
     assert.equal(unguardedWorkerRefusal(['kimi'], { stage: 'delegate', workItemId: null }), null);
