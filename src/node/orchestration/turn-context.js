@@ -130,6 +130,8 @@ const START_CONDITIONS = [
   'Ask: if the prerequisite is not on the board, is paused or belongs to someone else, or the owner must accept or activate the work, end with WORKFLOW_RESULT: needs_human and name the exact condition in ESCALATION_DETAIL.',
   'A finished prerequisite is not owner acceptance or activation. An edited row is activation only if it says so. Never lift or work around a pause of the owner.',
   'Run independent tasks in parallel. Order tasks that share files or results.',
+  'While your child cards work, end the turn: the board wakes you when one closes, stops or asks.',
+  'Finish: when every child card is closed, committed and audited and you checked the results, report them to the owner and end with WORKFLOW_RESULT: completed and no WAIT_FOR line. The row then shows the result, and the owner closes the task. If a child failed, was cancelled or has no passed audit, use Ask.',
 ];
 
 /**

@@ -151,6 +151,14 @@ export function boardProgress(service, card, board, column) {
 export function cardReport(service, card) {
   let board = service.ensureBoard(card.boardId);
   let column = board.columns?.find(item => item.id === card.columnId);
+  let pending = service.pendingResult(card);
+  if (pending) {
+    return {
+      state: 'done',
+      revision: card.metadata?.tracker?.revision ?? null,
+      output: `Board ${board.id}, card ${card.id} (${columnTitle(column)}), open until the owner accepts it\n\n${pending.summary}`,
+    };
+  }
   let { report, rejectedChild } = boardProgress(service, card, board, column);
   if (report) {
     let answer = card.metadata?.ownerAnswer;

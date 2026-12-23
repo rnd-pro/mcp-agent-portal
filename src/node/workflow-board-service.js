@@ -125,6 +125,7 @@ import {
   projectOrchestratorKey,
 } from './project-orchestrators.js';
 import { cardPauses, cardsBelow, ownerPauses, pausesAfterResume, treePause, WORKFLOW_PAUSE_REASON } from './orchestration/card-pause.js';
+import { createMainResults } from './orchestration/main-results.js';
 import { createOrchestratorLeases } from './orchestration/orchestrator-lease.js';
 import { createOrchestrationState } from './orchestration/orchestration-state.js';
 import { taskHistory } from './orchestration/task-history.js';
@@ -855,6 +856,20 @@ export function createWorkflowBoardService(opts = {}) {
   if (!stateGraph) {
     throw new Error('Workflow board service requires a StateGraph instance.');
   }
+  let mainResults = createMainResults({
+    cardOf: id => stateGraph.get(`workflowCards/${id}`),
+    childrenOf: childCardsForParent,
+    runsOf: getRunsForCard,
+    isMain: isMainCard,
+    closedAs(card) {
+      let board = ensureBoard(card.boardId);
+      if (!classifyWorkflowGraph(board).isTerminal(card.columnId)) return null;
+      return isSuccessfulClose(board, card.columnId) ? 'done' : 'rejected';
+    },
+    asksOwner: card => card.columnId === decisionColumnId(ensureBoard(card.boardId)),
+    auditPassed: id => checkPassed(getChecks(id).audit),
+    revisionOf: workRevisionOf,
+  });
   let projectOrchestrators = createProjectOrchestrators({ stateGraph, now, source: WORKFLOW_SOURCE });
   let initialBoard;
   // Read subscriptions share the projection helpers only. They never restore checkpoints, attach
@@ -5924,7 +5939,7 @@ export function createWorkflowBoardService(opts = {}) {
     let hasActiveRun = opts.hasActiveRun;
     if (hasActiveRun === undefined) hasActiveRun = Boolean(activeRunForCard(card.id));
     let entry = opts.queueEntry === undefined ? liveQueueEntryForCard(board.id, card.id) : opts.queueEntry;
-    return deriveWorkflowWaiting(card, {
+    return deriveWorkflowWaiting(mainResults.withoutHeldReturns(card), {
       now: opts.now ?? now(),
       inHumanLane: Boolean(humanLaneId) && card.columnId === humanLaneId,
       inHoldColumn: Boolean(publishColumnId) && card.columnId === publishColumnId,
@@ -7111,7 +7126,8 @@ export function createWorkflowBoardService(opts = {}) {
       && allDependenciesSatisfied(card, board, classifier, releasedEdgesFor(card))
       && !liveQueueEntryForCard(board.id, card.id)
       && !hasQueuedActionableReturn(card)
-      && !childCardsForParent(card.id).some(child => !classifier.isTerminal(child.columnId));
+      && !childCardsForParent(card.id).some(child => !classifier.isTerminal(child.columnId))
+      && !(isMainCard(card) && (heldByPause(card.id) || mainResults.hasUnreadOutcome(card)));
   }
 
   function undecidedTurn(card, metadata, run, ts, repeated = false) {
@@ -7127,6 +7143,8 @@ export function createWorkflowBoardService(opts = {}) {
         : 'The run lost its claim on the card, or other work of the card was already active.');
       cause = 'stage_request_outdated';
     }
+    let undelivered = mainResults.undeliveredChild(card);
+    if (undelivered && cause === 'undecided') detail = `Child card ${undelivered.id} closed without a delivered result.`;
     return blockOrchestratorMetadata({ ...card, metadata }, detail, { cause, runId: run.id }, ts);
   }
 
@@ -8753,11 +8771,17 @@ export function createWorkflowBoardService(opts = {}) {
           }
           turns.push(latestCard.id);
         }
-        if (isOrchestrateRun && !waiting && terminal && nextStatus === 'completed' && cardStays && !handoffColumnId && !auditRequested && !rejectReason
+        // MAIN waits only for open work: a wait that names none of it leaves the turn undecided.
+        let waitsForWork = waiting && !(isMainCard(latestCard) && !otherOpenTasks(latestCard, waiting.waitingFor).length);
+        if (isOrchestrateRun && !waitsForWork && terminal && nextStatus === 'completed' && cardStays && !handoffColumnId && !auditRequested && !rejectReason
           && !humanAsk && !routeStop && !revisionHold && !resumableInterruption && !followUpHeld && !commitWaitHeld
           && escalationDelta?.status !== 'raised'
           && turnLeftUndecided(board, { ...latestCard, metadata: nextMetadata })) {
-          nextMetadata = undecidedTurn(latestCard, nextMetadata, run, completedAt ?? currentNow);
+          let settled = { ...latestCard, metadata: nextMetadata };
+          let result = auditHolds(latestCard) || hasActiveEscalation(settled) ? null
+            : mainResults.resultOf(settled, run, workerFinalAnswerText(run, runtimeTasks), completedAt ?? currentNow);
+          nextMetadata = result ? { ...asObject(nextMetadata), awaitingAcceptance: result }
+            : undecidedTurn(latestCard, nextMetadata, run, completedAt ?? currentNow);
         }
         // A terminated run leaves no live lifecycle; normalize stale `running` back to `idle`
         // (valid per WORKFLOW_CARD_LIFECYCLE_STATES) so bookkeeping reflects the ended run. A card already
@@ -9032,6 +9056,7 @@ export function createWorkflowBoardService(opts = {}) {
           if (card.boardId !== board.id) continue;
           // The re-engagement driver owns returns, including their backoff, even in the ready column.
           if (hasActiveEscalation(card) || hasQueuedActionableReturn(card) || card.metadata?.orchestratorBlock) continue;
+          if (mainResults.awaitsChildren(card) || mainResults.pendingResult(card)) continue;
           if (card.columnId === orchestrateColumnId || inPlaceTurnDue(board, card)) driveSet.add(card.id);
         }
       }
@@ -12571,7 +12596,7 @@ export function createWorkflowBoardService(opts = {}) {
     // routed result delivered to this card (a join completion). A bare self-completion terminal return
     // does NOT make a finished card a wake candidate — that flows to its owner, and it stops a card
     // cycling through the audit stage from re-orchestrating itself on its own `completed` returns.
-    let returns = card?.metadata?.returns;
+    let returns = mainResults.withoutHeldReturns(card)?.metadata?.returns;
     return Array.isArray(returns) && returns.some(item => isWakeDrivingReturn(item));
   }
 
@@ -12630,7 +12655,8 @@ export function createWorkflowBoardService(opts = {}) {
   // (S9b) — `consumedAt` then precisely means "this return drove a delivery". A bare self-completion
   // terminal return is not wake-driving (it never re-engages its own card), so it is left untouched as a
   // record. History survives (entries are marked, never deleted; the 12-cap bounds growth).
-  function consumeActionableReturns(metadata, currentNow) {
+  // A return MAIN does not act on yet (`due` leaves it out) stays queued.
+  function consumeActionableReturns(metadata, currentNow, due) {
     let returns = metadata?.returns;
     if (!Array.isArray(returns) || !returns.some(item => isWakeDrivingReturn(item))) {
       return metadata;
@@ -12638,7 +12664,7 @@ export function createWorkflowBoardService(opts = {}) {
     return {
       ...metadata,
       returns: returns.map(item => (
-        isWakeDrivingReturn(item) ? { ...item, consumedAt: currentNow } : item
+        isWakeDrivingReturn(item) && due.includes(item) ? { ...item, consumedAt: currentNow } : item
       )),
     };
   }
@@ -12872,8 +12898,9 @@ export function createWorkflowBoardService(opts = {}) {
       // the attempt accrual / re-engagement progress, so consumed ⟺ delivered. If no run is started
       // (the guards above `continue` before this point), the returns stay unconsumed and retry next
       // tick; once stamped, `hasQueuedActionableReturn` returns false until a NEW return is minted.
-      let consumedMetadata = consumeActionableReturns(escalationMetadata, currentNow);
-      let returnSummary = summarizeQueuedReturns(card);
+      let dueCard = mainResults.withoutHeldReturns(card);
+      let consumedMetadata = consumeActionableReturns(escalationMetadata, currentNow, dueCard.metadata?.returns ?? []);
+      let returnSummary = summarizeQueuedReturns(dueCard);
       if (inPlace) {
         let outcome = [returnSummary, escalated ? state.detail : null].filter(Boolean).join('\n');
         consumedMetadata = withOrchestratorTurn(consumedMetadata, outcome, currentNow);
@@ -13547,6 +13574,7 @@ export function createWorkflowBoardService(opts = {}) {
     getCard,
     descendantCardsOf,
     cardsBelow: allCardsBelow,
+    pendingResult: mainResults.pendingResult,
     createOrUpdateCard,
     getBoardProjection,
     getWorkspaceBoard,

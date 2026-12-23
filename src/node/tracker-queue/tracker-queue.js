@@ -237,7 +237,7 @@ export function createTrackerQueue(options) {
   let { asksToRun, reopens, noteStatusLeft, continuationOf } = createContinuation({
     dispatcher, fields, journal, eligibleStatuses,
   });
-  let { inputFields, applyTaskEvents, revisionVerified } = createTaskEvents({
+  let { inputFields, applyAcceptance, applyTaskEvents, revisionVerified } = createTaskEvents({
     dispatcher, fields, writtenFields, options, coalesceMs, owner, journal,
     assignedHere, asksToRun, acknowledge, release, now,
   });
@@ -579,6 +579,10 @@ export function createTrackerQueue(options) {
         journal.reload();
         let result = emptyResult();
         let { tasks } = await readTasks();
+        for (let task of tasks) {
+          let unique = tasks.filter(item => item.taskId === task.taskId).length === 1;
+          if (unique) await applyAcceptance(journal.get(task.taskId), task, result);
+        }
         let capacity = await reconcileActive(tasks, result);
         await claimNew(tasks, result, capacity);
         return result;

@@ -521,8 +521,8 @@ export function createMainIntake({
 
   /**
    * A task claimed again continues on its card: the pause of the tracker ends, and a revision the card has not
-   * taken brings the row's current text and reopens a closed card. When that starts no run, a card that was closed
-   * or waits for the owner's decision gets the owner's request as a reply, which wakes its orchestrator. Both are
+   * taken brings the row's current text and reopens a closed card. When that starts no run, a card that was closed,
+   * waits for the owner's decision or for the acceptance of its result gets the owner's request as a reply, which wakes its orchestrator. Both are
    * applied once per revision and claim, so a restart before the dispatch is journaled repeats nothing.
    * @param {object} card
    * @param {object} task
@@ -535,6 +535,7 @@ export function createMainIntake({
     card = syncResultDocument(card, task);
     let replyId = `tracker:${task.taskId}:claim:${task.claim?.token ?? task.revision}`;
     let tracker = card.metadata?.tracker ?? {};
+    let reviewed = Boolean(service.pendingResult(card));
     let closed = isClosed(card);
     let held = null;
     if (task.revision > (tracker.revision ?? 0)) {
@@ -542,7 +543,7 @@ export function createMainIntake({
         cardId: card.id,
         revision: task.revision,
         fingerprint: task.fingerprint,
-        affectsWork: closed || tracker.fingerprint !== task.fingerprint,
+        affectsWork: closed || reviewed || tracker.fingerprint !== task.fingerprint,
         ...cardContent(task),
         reason: `The tracker task was claimed again with status "${task.claimedStatus ?? task.status}" (revision ${task.revision}).`,
       }, context);
@@ -551,7 +552,7 @@ export function createMainIntake({
       if (closed && isClosed(card)) throw new Error(`Card ${card.id} is closed and its board has no column to reopen it in.`);
       if (closed && applied.orchestration?.ok === false) held = applied.orchestration.reason ?? 'the board holds it';
     }
-    if ((held && !hasLiveRun(card)) || (task.asksToRun && needsAnswer(card))) {
+    if ((held && !hasLiveRun(card)) || (task.asksToRun && (reviewed || needsAnswer(card)))) {
       relayAnswer(card, statusAnswer(task, task.revision, task.claimedStatus ?? task.status), replyId);
       card = cardOrNull(card.id) ?? card;
     }

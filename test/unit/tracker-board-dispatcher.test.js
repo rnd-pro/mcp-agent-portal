@@ -16,6 +16,7 @@ describe('board dispatcher close column', () => {
       getCard: () => card,
       ensureBoard: () => board,
       descendantCardsOf: () => [],
+      pendingResult: () => null,
       getRunsForCard: () => [],
       cardWaiting: () => null,
     };
@@ -155,6 +156,7 @@ describe('board dispatcher progress snapshot', () => {
       getCard: () => card,
       ensureBoard: () => board,
       descendantCardsOf: () => descendants,
+      pendingResult: () => null,
       getRunsForCard: () => [],
       cardWaiting: () => waiting,
     };
@@ -273,6 +275,7 @@ describe('board dispatcher waiting rollup', () => {
       getCard: () => card,
       ensureBoard: id => boards[id] ?? board,
       descendantCardsOf: () => descendants,
+      pendingResult: () => null,
       getRunsForCard: id => runs.filter(run => (run.cardId ?? card.id) === id),
       cardWaiting: cardId => waits[cardId] ?? null,
     };
