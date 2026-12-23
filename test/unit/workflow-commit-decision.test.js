@@ -1339,6 +1339,46 @@ describe('audit PASS hands a code card to the orchestrator commit decision', () 
     assert.equal(service.getCard('unstarted').columnId, 'done');
   });
 
+  // A card whose only child card is closed.
+  function plantParent(id, column) {
+    for (let [cardId, columnId, parentCardId] of [[id, column, null], [`child-${id}`, 'done', id]]) {
+      service.createOrUpdateCard({
+        id: cardId,
+        title: cardId,
+        body: 'Work item.',
+        columnId: 'ready',
+        projectId: 'agent-portal',
+        domain: 'backend',
+        owner: 'orchestrator',
+        acceptanceCriteria: ['Done'],
+        parentCardId,
+        actor: 'test',
+      });
+      sg.merge(`workflowCards/${cardId}`, { columnId }, 'test:column');
+    }
+  }
+
+  it('gives a reply on a card with a closed child to a turn, also when the live wake was not taken', async () => {
+    for (let column of ['ready', 'quality-audit']) {
+      let id = `parent-${column}`;
+      createWorkingService();
+      plantParent(id, column);
+      reply(id, 'REPLY-ONE');
+      await ticks(2);
+      assert.equal(prompts.length, 1, id);
+      reply(id, 'REPLY-TWO');
+      await ticks(1);
+      assert.equal(prompts.length, 1, `${id}: the turn still runs`);
+      endTurns(id);
+      await ticks(3);
+      assert.equal(prompts.length, 2, id);
+      assert.equal(count(prompts[1], 'REPLY-TWO'), 1, id);
+      assert.doesNotMatch(prompts[1], /REPLY-ONE/, id);
+      await workOff(id);
+      assert.equal(prompts.length, 2, `${id}: no further turn`);
+    }
+  });
+
   it('gives a reply that comes during a turn to the next one', async () => {
     createWorkingService();
     let wtPath = await decideInOrchestrateColumn('during');

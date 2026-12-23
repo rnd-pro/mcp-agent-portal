@@ -3137,6 +3137,8 @@ export function createWorkflowBoardService(opts = {}) {
       && !decidesOnLimit
       && decompositionCloseColumnIdForParent(board, card)
       && !waitingDrivesReengagement(waiting)
+      // Its wake marks a reply as consumed before this check; only a started turn has read it.
+      && !unreadReplies(card, getRunsForCard(card.id)).length
     ) {
       return { ok: false, reason: 'decomposed parent waits for child returns instead of re-running', automation };
     }
