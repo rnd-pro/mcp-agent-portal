@@ -28,6 +28,7 @@ describe('audit PASS hands a code card to the orchestrator commit decision', () 
   let idSeq;
   let service;
   let reviewCalls;
+  let delegate;
 
   function initRepo(dir) {
     fs.mkdirSync(dir, { recursive: true });
@@ -75,13 +76,14 @@ describe('audit PASS hands a code card to the orchestrator commit decision', () 
 
   function createService({ ahead = 1 } = {}) {
     reviewCalls = [];
+    delegate = null;
     service = createWorkflowBoardService({
       stateGraph: sg,
       now: () => now++,
       makeId: prefix => `${prefix}-${++idSeq}`,
       projectRoot: tmpDir,
       proxyManager: {
-        requestFromChild: async () => ({ content: [{ type: 'text', text: 'ok' }] }),
+        requestFromChild: async () => ({ content: [{ type: 'text', text: 'ok' }], taskId: delegate?.() }),
         chatWsServer: { taskChatMap: new Map() },
       },
       defaultPrincipal: humanPrincipal({ transport: { channel: 'loopback' }, label: 'local-human' }),
@@ -1053,6 +1055,84 @@ describe('audit PASS hands a code card to the orchestrator commit decision', () 
     assert.equal(fs.readFileSync(path.join(wtPath, 'product.js'), 'utf8'), 'export let value = 1;\n');
     assert.equal((await reviewWith('moved', ['product.js'])).ok, true, 'the audited diff can still be committed');
     assert.equal(service.enqueueWorkItem(service.ensureBoard(), card, {}).ok, false, 'no executor may change the diff');
+  });
+
+  it('keeps the reply to a card whose recorded decision does not close it while the board is full', async () => {
+    createService();
+    let wtPath = await decideInOrchestrateColumn('refused');
+    fs.writeFileSync(path.join(wtPath, 'late.js'), 'export let late = true;\n');
+    let ticks = async count => {
+      for (let tick = 0; tick < count; tick++) {
+        now += 60_000;
+        await service.reconcileTick.tickOnce();
+      }
+    };
+    let endTurns = () => {
+      for (let run of runsOf('refused').filter(item => item.status === 'running')) {
+        for (let id of run.taskIds) {
+          sg.merge(`tasks/${id}`, {
+            id,
+            status: 'completed',
+            completedAt: now++,
+            events: [{ text: 'Nothing to do.\nWORKFLOW_RESULT: completed' }],
+          }, 'test:ended');
+        }
+      }
+    };
+    let started = 0;
+    delegate = () => `task-refused-${++started}`;
+    for (let pass = 0; pass < 6; pass++) {
+      await ticks(1);
+      endTurns();
+    }
+    assert.equal(service.getCard('refused').metadata.orchestratorBlock?.cause, 'undecided');
+    let before = runsOf('refused').length;
+
+    service.createOrUpdateCard({
+      id: 'busy',
+      title: 'Busy',
+      columnId: 'in-progress',
+      projectId: 'agent-portal',
+      actor: 'test',
+    });
+    let occupy = status => sg.commit([
+      {
+        op: 'set',
+        path: 'workflowRuns/run-busy',
+        value: {
+          schema: 'workflow-run/v1',
+          id: 'run-busy',
+          boardId: DEFAULT_WORKFLOW_BOARD_ID,
+          cardId: 'busy',
+          status,
+          taskIds: ['task-busy'],
+          startedAt: now,
+          updatedAt: now + 3_600_000,
+        },
+      },
+      {
+        op: 'set',
+        path: 'tasks/task-busy',
+        value: {
+          id: 'task-busy',
+          status,
+        },
+      },
+    ], 'test:busy');
+    occupy('running');
+    service.updateWorkflowBoard({ automation: { globalParallelLimit: 1 } }, { gatedBy: 'board.control' });
+    service.replyToCard({ cardId: 'refused', body: 'Review the new file.' });
+    await ticks(4);
+    assert.equal(runsOf('refused').length, before);
+    assert.equal(service.listQueueEntries(DEFAULT_WORKFLOW_BOARD_ID).filter(entry => entry.cardId === 'refused').length, 1);
+
+    occupy('completed');
+    for (let pass = 0; pass < 6; pass++) {
+      await ticks(1);
+      endTurns();
+    }
+    assert.equal(runsOf('refused').length, before + 1, 'the reply gets its turn, and only one');
+    assert.equal(service.getCard('refused').metadata.orchestratorBlock?.cause, 'undecided');
   });
 
   it('closes a decided card in the orchestrate column without another orchestrator turn', async () => {

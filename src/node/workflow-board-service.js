@@ -7928,6 +7928,8 @@ export function createWorkflowBoardService(opts = {}) {
   async function stopUnclosedDecision(board, card, principal) {
     let decision = card.metadata?.commitDecision;
     if (!decision || card.columnId !== columnIdByAction(board, 'orchestrate') || inPlaceTurnDue(board, card)) return false;
+    // A queued turn holds new input, such as a reply of the owner.
+    if (liveQueueEntryForCard(board.id, card.id) || hasRuntimeAdvanceOwner(card)) return false;
     let turn = getRunsForCard(card.id).at(-1);
     if (!turn || !isOrchestratorRun(turn) || turn.status !== 'completed' || !(turn.startedAt >= decision.at)) return false;
     let refusal = await cardDelivery.completionRefusal(card);
