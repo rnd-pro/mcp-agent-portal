@@ -30,6 +30,7 @@ import {
   normalizeWorkflowRunInput,
   isRecoveryRecord,
   recoveryRecordId,
+  normalizeModelAuthorization,
   normalizeWorkflowRouting,
   normalizeWorkflowUsage,
   addWorkflowUsage,
@@ -113,6 +114,7 @@ import { getStateGraph } from './state-graph.js';
 import { RESTART_CAP, cardOrdering, isUndecided, orderingRefusal, restartCapAdvice } from './workflow-card-ordering.js';
 import { getTeamMemoryRoot } from '../../packages/agent-pool-mcp/src/runtime/paths.js';
 import { classifyAdmissionRefusal, isHostWideRefusal, withMissingCliRetry } from './admission-refusal.js';
+import { isRecordId, withoutPrototypeKeys } from '../iso/safe-keys.js';
 import { isDeterministicStage, workItemRoutingArgs } from './workflow-model-routing.js';
 import { ROLE_REFUSALS, changedCriteriaOf, mergeRoleChoice, normalizeRoleChoice, resolveStageRole, reworkContinuity, reworkDeltaBrief, workAnswerBlock } from './workflow-stage-roles.js';
 import { boardDelegationLimits, recordedSpend, rootConvergenceLimits, skipsPlanning } from './workflow-delegation.js';
@@ -355,7 +357,16 @@ const FLOOR_CHECK_KEYS = new Set([
 // Card rights fields (inv 13): mutating any of these is policy authorship (intent policy.author),
 // gated by AUTHOR. A non-author write is held for approval and the field is dropped from the patch.
 // `provider` / `model` are an explicit runtime route for the card's runs (used when it has no resource group).
-const CARD_RIGHTS_FIELDS = ['approvalMode', 'resourceGroup', 'provider', 'model', 'assignedAgent', 'proposedLane'];
+// Each field lists its other spellings, which count as the same field.
+const CARD_RIGHTS_FIELDS = {
+  approvalMode: ['approval_mode'],
+  resourceGroup: ['resource_group'],
+  provider: [],
+  model: [],
+  assignedAgent: ['assigned_agent', 'agent', 'agentSlug', 'agent_slug'],
+  proposedLane: ['proposed_lane'],
+  modelAuthorization: ['model_authorization'],
+};
 // ── Scheduler / admission constants (WS-B1, v5 Decision 1) ──────────────────────────────────────
 // The board-admission lease (D1.5) is short-lived with a heartbeat; it is DISTINCT from the 30-min
 // per-card work lease (DEFAULT_LEASE_TTL_MS). One admitter per board holds it across a drain pass.
@@ -532,15 +543,42 @@ function workflowBoardCliFallback(projectRoot) {
 }
 
 function mergeDefined(current, updates) {
-  let next = { ...current };
-  for (let [key, value] of Object.entries(updates)) {
-    if (value !== undefined) next[key] = value;
-  }
-  return next;
+  return {
+    ...current,
+    ...Object.fromEntries(Object.entries(updates).filter(([, value]) => value !== undefined)),
+  };
 }
 
 function asObject(value) {
   return value && typeof value === 'object' && !Array.isArray(value) ? value : {};
+}
+
+// The input with every rights field under its one name, with the value the card normalizer would read.
+function withCanonicalRights(input) {
+  let next = { ...input };
+  for (let [field, spellings] of Object.entries(CARD_RIGHTS_FIELDS)) {
+    let given = [field, ...spellings].filter(name => input[name] !== undefined);
+    for (let name of spellings) delete next[name];
+    if (given.length) next[field] = given.map(name => input[name]).find(value => value !== null) ?? null;
+  }
+  return next;
+}
+
+// The input with canonical rights fields, without those of a wrong type: another reader could turn a list or a
+// number into a different value than the one that was checked.
+function acceptedRights(input) {
+  let next = withCanonicalRights(input);
+  let refused = Object.keys(CARD_RIGHTS_FIELDS).filter((field) => {
+    let value = next[field];
+    if (value === undefined || value === null) return false;
+    return field === 'modelAuthorization' ? typeof value !== 'object' || Array.isArray(value) : typeof value !== 'string';
+  });
+  for (let field of refused) delete next[field];
+  return { input: next, refused };
+}
+
+function rightsValue(field, value) {
+  return field === 'modelAuthorization' ? JSON.stringify(normalizeModelAuthorization(value)) : textOrNull(value);
 }
 
 // Drop nullish (undefined/null) own-values so a fill-only merge cannot have a default clobbered by a
@@ -1661,7 +1699,7 @@ export function createWorkflowBoardService(opts = {}) {
   function getCard(cardId) {
     let id = textOrNull(cardId);
     if (!id) throw new Error('Workflow card id is required.');
-    let card = stateGraph.get(`workflowCards/${id}`);
+    let card = isRecordId(id) ? stateGraph.get(`workflowCards/${id}`) : null;
     if (!card) throw new Error(`Workflow card not found: ${id}`);
     return clone(card);
   }
@@ -1718,11 +1756,9 @@ export function createWorkflowBoardService(opts = {}) {
   // pass-throughs (e.g. an update_item that re-sends the whole card) are not a rights mutation.
   function changedRightsFields(input, current) {
     let changed = [];
-    for (let field of CARD_RIGHTS_FIELDS) {
-      if (!(field in input)) continue;
-      let nextValue = textOrNull(input[field]);
-      let currentValue = textOrNull(current?.[field]);
-      if (nextValue !== currentValue) changed.push(field);
+    for (let field of Object.keys(CARD_RIGHTS_FIELDS)) {
+      if (input[field] === undefined) continue;
+      if (rightsValue(field, input[field]) !== rightsValue(field, current?.[field])) changed.push(field);
     }
     return changed;
   }
@@ -1747,6 +1783,8 @@ export function createWorkflowBoardService(opts = {}) {
 
   function createOrUpdateCard(input = {}, principal = resolvePrincipal()) {
     let actor = principal.label;
+    let accepted = acceptedRights(withoutPrototypeKeys(input));
+    input = accepted.input;
     let id = textOrNull(input.id ?? input.cardId ?? input.card_id) ?? nextId(makeId, 'card');
     let current = stateGraph.get(`workflowCards/${id}`);
     let boardId = textOrNull(input.boardId ?? input.board_id ?? current?.boardId)
@@ -1770,8 +1808,10 @@ export function createWorkflowBoardService(opts = {}) {
     let bodyGate = gate(daemonWrite ? 'daemon.bookkeeping' : 'card.write', principal, { boardId: board.id, cardId: id });
     if (!bodyGate.ok) return { ...bodyGate, board, card: current ? clone(current) : null, checks: getChecks(id) };
 
+    let parentCardId = textOrNull(input.parentCardId ?? input.parent_card_id);
+    if (parentCardId && !isRecordId(parentCardId)) throw new Error(`Workflow card parent "${parentCardId}" is not a card id.`);
     // Work under the discussion card would send its results into that card.
-    if (textOrNull(input.parentCardId ?? input.parent_card_id) === DISCUSSION_CARD_ID) {
+    if (parentCardId === DISCUSSION_CARD_ID) {
       return {
         ...protectedCardRefusal('The improvement proposals card has no child cards: approve an item to create its task.'),
         board,
@@ -1785,12 +1825,12 @@ export function createWorkflowBoardService(opts = {}) {
     // body write proceeds. `proposedLane` is advisory unless applied by a board-author here. The
     // daemon does not author rights — it never reaches this branch with a rights change in practice.
     let requestedRights = daemonWrite ? [] : changedRightsFields(input, current);
-    let deniedRights = [];
+    let deniedRights = accepted.refused;
     let scrubbedInput = input;
     if (requestedRights.length) {
       let rightsGate = gate('policy.author', principal, { boardId: board.id, cardId: id });
       if (!rightsGate.ok) {
-        deniedRights = requestedRights;
+        deniedRights = [...deniedRights, ...requestedRights];
         scrubbedInput = { ...input };
         for (let field of requestedRights) delete scrubbedInput[field];
       }
@@ -2857,6 +2897,14 @@ export function createWorkflowBoardService(opts = {}) {
   function stageRoleKind(automation = {}) {
     let action = textOrNull(automation.action);
     return action === 'execute' || action === 'audit' ? action : null;
+  }
+
+  // The role a standing model approval may apply to: the recorded role choice of the orchestrator, else an agent
+  // the board connects to the stage column. Another name from the card (its own automation included) or the call
+  // gives none.
+  function stageApprovalRole(automation, stageRole) {
+    let connected = stageRole?.source === 'orchestrator' || stageAgentCandidates(automation).includes(stageRole?.agent);
+    return connected ? stageRole.agent : null;
   }
 
   // The agent of a stage with its source (orchestrator choice, assigned, specialty or fallback). The
@@ -10446,6 +10494,7 @@ export function createWorkflowBoardService(opts = {}) {
 
   async function createWorkItem(args = {}, context = {}) {
     let principal = resolvePrincipal(context);
+    args = withoutPrototypeKeys(args);
     // A new work item without a project (a tracker task, an intake without one) belongs to the
     // registered project of the repository it runs in, the board's project root when it names none.
     let cardId = textOrNull(args.id ?? args.cardId ?? args.card_id);
@@ -10537,6 +10586,7 @@ export function createWorkflowBoardService(opts = {}) {
 
   function updateWorkItem(args = {}, context = {}) {
     let principal = resolvePrincipal(context);
+    args = withoutPrototypeKeys(args);
     let cardId = normalizeCardId(args);
     // Accept the patch either nested under `patch` or as top-level content fields (parity with
     // create_item). Without this, a top-level `{cardId, domain}` was silently ignored.
@@ -10557,7 +10607,7 @@ export function createWorkflowBoardService(opts = {}) {
         `Workflow card ${cardId} cannot change column via update. Use action=transition to move columns through the gate.`,
       );
     }
-    let { skillSelections: skillPatch, skill_selections: skillPatchSnake, ...fieldPatch } = patch;
+    let { skillSelections: skillPatch, skill_selections: skillPatchSnake, ...fieldPatch } = withCanonicalRights(patch);
     delete fieldPatch.columnId;
     delete fieldPatch.column_id;
     let patchesExecuteRole = Boolean(fieldPatch.metadata?.roleChoice?.execute);
@@ -10630,6 +10680,7 @@ export function createWorkflowBoardService(opts = {}) {
 
   async function decomposeWorkItem(args = {}, context = {}) {
     let principal = resolvePrincipal(context);
+    args = withoutPrototypeKeys(args);
     let cardId = normalizeCardId(args);
     let decomposeGate = gate(
       isDaemonPrincipal(principal) ? 'daemon.bookkeeping' : 'card.write',
@@ -10659,7 +10710,15 @@ export function createWorkflowBoardService(opts = {}) {
     // even when the parent does not close, so the counter stays continuous across a closed+re-woken
     // parent and a later wave can mint a FRESH join card keyed on its own waveSeq.
     let currentWaveSeq = (Number(parent.metadata?.decomposeWaveSeq) || 0) + 1;
-    let children = childItemsFromArgs(args).map((item) => {
+    let authorsPolicy = gate('policy.author', principal, { boardId: board.id, cardId }).ok;
+    let deniedRights = [];
+    let children = childItemsFromArgs(args).map((given) => {
+      let { input: item, refused } = acceptedRights(given);
+      deniedRights.push(...refused);
+      if (!authorsPolicy) {
+        if (normalizeModelAuthorization(item.modelAuthorization)) deniedRights.push('modelAuthorization');
+        delete item.modelAuthorization;
+      }
       let childContext = textArray(item.context);
       let childRoutingHints = textArray(item.routingHints ?? item.routing_hints);
       let id = textOrNull(item.id ?? item.cardId ?? item.card_id) ?? nextId(makeId, 'card');
@@ -10870,6 +10929,7 @@ export function createWorkflowBoardService(opts = {}) {
       childCardIds: children.map(child => child.id),
       parentClosed: parentCloses,
       drivenChildren,
+      ...(deniedRights.length ? { deniedRightsFields: uniqueArray(deniedRights) } : {}),
     };
   }
 
@@ -12369,6 +12429,7 @@ export function createWorkflowBoardService(opts = {}) {
 
     let prepared = await prepareDelegateTaskCall(pm, 'delegate_task', delegateArgs, {
       source: WORKFLOW_SOURCE,
+      approvalRole: stageApprovalRole(columnAutomation(board, stageColumnId(board, card)), run.roleRouting),
       stateGraph,
       orchestration,
       ...(projectSession && projectSession.record.key !== MAIN_SCOPE ? {
@@ -12808,7 +12869,7 @@ export function createWorkflowBoardService(opts = {}) {
     });
   }
 
-  function routeRefusalDecisionText(board, card, refusal) {
+  function routeRefusalDecisionText(board, card, refusal, role) {
     let stage = refusal.stage ?? cardStageAction(board, card);
     if (refusal.kind === 'result_document') {
       return `The ${stage} run of ${card.id} did not start: ${refusal.message ?? RESULT_DELIVERY_REASONS[refusal.reason]} `
@@ -12834,13 +12895,18 @@ export function createWorkflowBoardService(opts = {}) {
         : 'Check the required document, its access and the Drive quota before retrying this card.';
       return `The ${stage} run of ${card.id} did not start (${cause}). ${refusal.message ?? ''} ${action}`;
     }
+    if (refusal.reason === 'tier_guard') {
+      return `The ${stage} run of ${card.id} did not start (${cause}): No standing owner approval covers role ${role}, `
+        + `stage ${stage}, model ${refusal.model}. Agents cannot add one. If the owner has already decided this, `
+        + 'report it as a missing setting. Otherwise change the model or the role, or reject the card.';
+    }
     if (refusal.transient) {
       return `The ${stage} run of ${card.id} did not start (${cause}): ${refusal.message ?? 'no message'}. `
         + 'The failure was transient and its retries ran out. Decide: retry the card, or change the card provider or model, or reject the card.';
     }
     return `Agent Pool refused the ${stage} route of ${card.id} (${cause}): ${refusal.message ?? 'no message'}. `
-      + 'Waiting or retrying cannot start it. Decide: change the card provider or model, add a model '
-      + 'authorization, enable the provider, or reject the card.';
+      + 'Waiting or retrying cannot start it. Decide: change the card provider or model, enable the provider, '
+      + 'or reject the card.';
   }
 
   // MAIN has no card above it that could decide on a turn the host cannot start: its owner is asked.
@@ -13382,7 +13448,7 @@ export function createWorkflowBoardService(opts = {}) {
     }
     let asksOwner = false;
     if (parkForRoute) {
-      let reason = routeRefusalDecisionText(board, card, routeRefusal);
+      let reason = routeRefusalDecisionText(board, card, routeRefusal, stageRole.agent);
       asksOwner = ['prompt', 'start'].includes(routeRefusal.kind) && stageAction === 'orchestrate' && isMainCard(card);
       let refusalRecord = {
         routeRefusal: {
@@ -14952,6 +15018,14 @@ export function createWorkflowBoardService(opts = {}) {
         });
         continue;
       }
+      if (!isRecordId(cardInput.id)) {
+        skipped.push({
+          cardId: cardInput.id,
+          markdownPath: cardInput.metadata.markdownPath,
+          reason: 'invalid_card_id',
+        });
+        continue;
+      }
       // Task file links can expand a run's Google scope. Markdown cannot supply those grants.
       if (googleIdsIn(`${cardInput.title}\n${cardInput.body}`).length) {
         skipped.push({
@@ -15397,9 +15471,13 @@ export function createWorkflowBoardService(opts = {}) {
         return next;
       },
       routeCheck(card, choice) {
+        let board = ensureBoard(card.boardId);
+        let stage = nextModelStage(board, card);
+        let automation = columnAutomation(board, stage === 'execute' ? executionTargetForCard(board, card) : card.columnId);
         let route = resolveRoute({
-          stage: nextModelStage(ensureBoard(card.boardId), card),
+          stage,
           role: textOrNull(card.assignedAgent),
+          approvalRole: stageApprovalRole(automation, chooseStageRole(automation, card)),
           projectId: card.projectId ?? null,
           complexity: card.complexity ?? 'normal',
           provider: choice.provider,
@@ -15419,6 +15497,7 @@ export function createWorkflowBoardService(opts = {}) {
           // A distinct reviewer session: a new child chat of the card's chat (so the reviewer agent runs,
           // not the chat default), read-only tools, the audit stage route. It waits for capacity in Agent
           // Pool's queue like any run (no admission id: the pool keeps it).
+          let board = ensureBoard(card.boardId);
           let parentChatId = textOrNull(card.entityRefs?.chatId);
           if (!parentChatId) {
             return { taskId: null, chatId: null, routing: null, error: 'The card has no chat to review from.' };
@@ -15434,7 +15513,12 @@ export function createWorkflowBoardService(opts = {}) {
             context_mode: 'auto',
             admission_project: card.projectId ?? null,
             work_item: cardWorkItem(card),
-          }, { source: WORKFLOW_SOURCE, stateGraph, orchestration });
+          }, {
+            source: WORKFLOW_SOURCE,
+            approvalRole: stageApprovalRole(columnAutomation(board, columnIdByAction(board, 'audit')), { agent }),
+            stateGraph,
+            orchestration,
+          });
           let result = await pm.requestFromChild('agent-pool', 'tools/call', {
             name: 'delegate_task',
             arguments: prepared.args,
