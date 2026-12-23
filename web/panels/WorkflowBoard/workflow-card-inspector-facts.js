@@ -195,6 +195,11 @@ export function createInspectorFactRows(card = {}, board = null, { now = Date.no
         item.tier,
         item.readOnly ? tPortal('inspector.readOnly') : '',
         item.reason,
+        item.authorization ? tPortal('inspector.routingApproval', {
+          source: item.authorization.source ?? '-',
+          approvedBy: item.authorization.approvedBy,
+          reason: [item.authorization.reason, item.authorization.decision].filter(Boolean).join(' · '),
+        }) : '',
       ].filter(Boolean).join(' · ')).join('\n'),
     });
   }

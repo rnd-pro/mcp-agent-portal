@@ -1,5 +1,5 @@
 // Board side of the resource policy. The board does not pick models: it supplies the task layer of a run
-// (stage, complexity, rework escalation, an owner's authorization), the delegation resolves the route
+// (stage, complexity, rework escalation), the delegation resolves the route
 // (resource-policy/resolve-route.js), Agent Pool enforces it, and the board records it on the run.
 import { isDeterministicOperation } from '../../packages/agent-pool-mcp/src/runner/model-routing.js';
 
@@ -18,12 +18,11 @@ export function isDeterministicStage(stage) {
  *
  * @param {object} card workflow card
  * @param {string} stage the column action of the run (orchestrate, execute, audit, publish, scope)
- * @returns {{stage: string, complexity?: string, model_authorization?: {approvedBy: string, reason: string}}}
+ * @returns {{stage: string, complexity?: string}}
  */
 export function workItemRoutingArgs(card, stage) {
   return {
     stage,
     ...(card?.complexity ? { complexity: card.complexity } : {}),
-    ...(card?.modelAuthorization ? { model_authorization: card.modelAuthorization } : {}),
   };
 }

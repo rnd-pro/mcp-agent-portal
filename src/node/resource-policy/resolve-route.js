@@ -32,6 +32,7 @@ export const POLICY_LAYERS = Object.freeze(['global', 'project', 'role', 'stage'
  * @typedef {object} RouteRequest
  * @property {string|null} [stage] board action or launch path: orchestrate, execute, audit, consult, chat, ...
  * @property {string|null} [role] agent slug
+ * @property {string|null} [approvalRole] the role the board resolved for the run, never one a caller named
  * @property {string|null} [projectId]
  * @property {string|null} [complexity] low | normal | high
  * @property {string|null} [provider] explicit provider (task layer)
@@ -185,6 +186,7 @@ export function resolveRoute(request = {}, {
     },
     limits,
     authorization,
+    ...(request.approvalRole ? { approvalRole: String(request.approvalRole) } : {}),
     executor: {
       required: executor.required,
       capabilities: executor.capabilities,

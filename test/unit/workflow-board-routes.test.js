@@ -512,6 +512,24 @@ title: Route seed work item
     }
   });
 
+  it('gives the service no prototype key of a request body', async () => {
+    let received;
+    let routes = createWorkflowBoardRoutes({
+      workflowService: {
+        createWorkItem: async (body) => {
+          received = body;
+          return { ok: true };
+        },
+      },
+    });
+    let body = JSON.parse('{"title":"kept","__proto__":{"a":1},"metadata":{"note":"kept","__proto__":{"a":1},"constructor":{"a":1}}}');
+    let route = 'POST /api/workflow-board/cards';
+    let res = makeRes();
+    await routes[route](makeReq('POST', '/api/workflow-board/cards', body), res);
+    assert.equal(res.status, 200);
+    assert.equal(JSON.stringify(received), '{"title":"kept","metadata":{"note":"kept"}}');
+  });
+
   it('serves the WS-C surface routes (enqueue, dependencies, board-policy authoring) as the loopback board-author', async () => {
     let oldMemoryRoot = process.env.AGENT_PORTAL_MEMORY_ROOT;
     let tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'workflow-board-routes-wsc-'));

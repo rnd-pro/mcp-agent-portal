@@ -346,6 +346,7 @@ export function cardWorkMetrics(card, { now = Date.now() } = {}) {
  * @property {boolean} refused
  * @property {boolean} readOnly
  * @property {string} reason
+ * @property {{approvedBy: string, reason: string, decision?: string, source?: string}|null} authorization
  * @property {object} sources
  */
 
@@ -367,6 +368,7 @@ export function routingDecisions(card) {
       refused: run.routing.refused === true,
       readOnly: run.routing.readOnly === true,
       reason: text(run.routing.message ?? run.routing.reason),
+      authorization: run.routing.authorization ?? null,
       sources: run.routing.sources && typeof run.routing.sources === 'object' ? run.routing.sources : {},
     }));
 }

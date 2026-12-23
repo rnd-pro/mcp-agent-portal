@@ -252,9 +252,9 @@ describe('run preparation from Team Memory', () => {
     assert.match(developer.teamInstructions, /contexts\/global\/core\.md rev 1 \(https:\/\/docs\.google\.com\/document\/d\/context-core-00000000001\/edit\)/);
     assert.match(developer.teamInstructions, /Run rules: stage explicit paths only\./);
     assert.deepEqual(developer.record.contexts.loaded, [
-      PATHS.css,
       PATHS.projectContext,
       PATHS.projectFocus,
+      PATHS.css,
     ]);
     for (let line of [
       /- Role: developer, stage execute \(Team Memory agents\/developer\.md rev 1\)\./,
@@ -294,7 +294,7 @@ describe('run preparation from Team Memory', () => {
     assert.deepEqual(orchestrator.record.skills.selected, ['review']);
     assert.deepEqual(orchestrator.record.skills.optional, ['release'], 'selected skills are not offered again');
     assert.match(orchestrator.runContext, /- release \(id release, revision \w+\): How a release is cut\. Activation: anyText publish the package\. Prerequisites: none\. https:\/\/docs\.google\.com\/document\/d\/skill-release-00000000001\/edit/);
-    assert.match(orchestrator.runContext, /workspace\/demo\/focus\.md \(read the original\)/, 'bodies over the budget are linked');
+    assert.match(orchestrator.runContext, /workspace\/demo\/focus\.md \(read the original: https:\/\/docs\.google\.com\/document\/d\/project-focus-000000001\/edit\)/, 'bodies over the budget are linked');
     assert.match(orchestrator.agentPrompt, /Review: read the diff\./, 'a selected skill body is loaded');
     assert.match(orchestrator.agentPrompt, /\*\*developer\*\* \(executor\): Implements/);
   });

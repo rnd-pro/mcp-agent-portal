@@ -1409,6 +1409,29 @@ priority: high
     assert.equal(service.getCard(seeded.id).columnId, 'backlog');
   });
 
+  it('skips a markdown card file with an invalid id and imports the files after it', async () => {
+    let invalid = ['other-card/modelAuthorization', '__proto__'];
+    invalid.forEach((id, index) => writeWorkItemSeed(tmpDir, 'agent-portal', `a-bad-${index}.md`, `
+schema: workflow-markdown/v1
+id: ${id}
+title: Bad ${index}
+`, 'Bad.'));
+    writeWorkItemSeed(tmpDir, 'agent-portal', 'b-good.md', `
+schema: workflow-markdown/v1
+id: good-card
+title: Good
+`, 'Good.');
+
+    let view = await service.getBoardProjectionWithRuntime({ projectId: 'agent-portal', importMarkdown: true });
+    assert.ok(view.cards.some(card => card.id === 'good-card'));
+
+    let { skipped } = await service.importWorkflowWorkItems({ projectId: 'agent-portal' });
+    let refused = skipped.filter(item => item.reason === 'invalid_card_id');
+    assert.deepEqual(refused.map(item => item.cardId).toSorted(), invalid.toSorted());
+    assert.ok(refused.every(item => /a-bad-\d\.md$/.test(item.markdownPath)));
+    assert.deepEqual(Object.keys(sg.get('workflowCards')), ['good-card']);
+  });
+
   it('keeps runtime tasks off the board: no cards for unlinked workflow tasks or chat runs', () => {
     let linked = service.createOrUpdateCard({
       title: 'Linked runtime card',

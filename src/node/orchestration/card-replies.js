@@ -10,7 +10,7 @@ const TOTAL_LIMIT = 24_000;
 const EXCERPT_LIMIT = 200;
 const LIST_LIMIT = 30;
 // A turn that ended like this has worked on nothing for sure. A stop kills its task as a cancel does.
-const DEAD_RUN_STATUSES = new Set(['error', 'failed', 'cancelled', 'stopped', 'lost', 'stale']);
+export const DEAD_RUN_STATUSES = new Set(['error', 'failed', 'cancelled', 'stopped', 'lost', 'stale']);
 
 function repliesOf(card) {
   return (card?.metadata?.returns ?? []).filter(isCardReply);
