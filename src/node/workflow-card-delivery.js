@@ -12,6 +12,7 @@ import {
 import { redeliveryFor } from './tracker-queue/redeliveries.js';
 import { queueEntryDropOps } from './workflow-queue-drop.js';
 import { auditHolds, scopeRevision } from './owner-controls/independent-audit.js';
+import { createCardPreview } from './preview-publication/card-preview.js';
 
 /**
  * @param {object} checks
@@ -97,7 +98,16 @@ export function createCardDelivery(deps) {
     sourceForPrincipal,
     textOrNull,
     asObject,
+    previewPublication,
   } = deps;
+  let cardPreview = createCardPreview({
+    getCard,
+    cardWorktree,
+    cardArtifactRevision,
+    auditRefusalOf: card => staleDecision(card),
+    persistCardMetadata,
+    now,
+  }, previewPublication);
 
   // Whether a card was retired to the reject terminal by the escalation backstop (not by a person or the
   // orchestrator). Read from the durable transition event the backstop minted.
@@ -405,6 +415,9 @@ export function createCardDelivery(deps) {
     if (!verdict.ok) return verdict;
     let refusal = executorRefusal(card, principal);
     if (refusal) return refusal;
+    if (args.preview !== undefined && args.preview !== null) {
+      return cardPreview.request(card, args.preview, { person: principal.kind === 'human' });
+    }
     if (card.metadata?.commitDecision?.decision === 'committed' && !card.metadata?.commitDecisionPending) {
       return { ok: false, error: 'already_decided', cardId: card.id };
     }

@@ -75,7 +75,7 @@ const ACTIONS = {
   },
   commit_card: {
     method: 'commitCardForCard',
-    description: 'Explicitly commit the reviewed manifest of a card worktree on its own branch, using the /commit approval stored by commit_review. Never runs automatically and never merges; the worktree is kept. A card may take several commits, each under a fresh review; retrying an already committed approval returns the recorded commit. After an audit PASS a card with changes waits for the orchestrator: finish it with decision finish (after its commits) or decision no_commit with a reason; the card then closes. The decision is a top-level argument of commit_card, never inside commitReview; a retry without it on a waiting card returns decision_required.',
+    description: 'Explicitly commit the reviewed manifest of a card worktree on its own branch, using the /commit approval stored by commit_review. Never runs automatically and never merges; the worktree is kept. A card may take several commits, each under a fresh review; retrying an already committed approval returns the recorded commit. After an audit PASS a card with changes waits for the orchestrator: finish it with decision finish (after its commits) or decision no_commit with a reason; the card then closes. The decision is a top-level argument of commit_card, never inside commitReview; a retry without it on a waiting card returns decision_required. With preview it commits nothing in the card worktree: the host publishes the audited preview folder to the configured site and returns its link; read the demo-publication skill and the project Agent Permissions first.',
     required: ['cardId'],
     mutates: true,
   },
@@ -585,6 +585,10 @@ export const WORKFLOW_BOARD_TOOLS = [
           ],
           description: 'commit_card only, top-level (not inside commitReview), after the audit PASSED and the card waits for the commit decision: finish ends the decision after its commits (at least one), no_commit ends it without a commit and needs a reason. Omit to commit the reviewed manifest.',
         },
+        preview: {
+          type: 'object',
+          description: 'commit_card only, without decision, before the final decision: publish the audited design preview of this card. {slug, title, type, path}: type is album (a folder of PNG, JPEG or WebP images) or interactive (a static build with index.html), path is the folder inside the card worktree. {remove: true} revokes its link. inProgress in the answer means repeat the same call to wait; a later audited revision keeps the link.',
+        },
         reason: { type: 'string', description: 'Required for complete_card and a commit_card no_commit decision. Optional for finish.' },
         commitShas: { type: 'array', items: { type: 'string' }, description: 'Optional commit SHAs for reconcile_delivered; each is verified against the repo and the card target branch and recorded as the release record.' },
         checks: { type: 'object', description: 'Optional gate checks for update_item.' },
@@ -767,6 +771,9 @@ function validateActionArgs(action, args = {}) {
         },
       };
     }
+    if (args.preview !== undefined && args.decision !== undefined) {
+      return { ok: false, message: 'commit_card takes preview or decision, not both: publish the preview first, then decide.' };
+    }
   }
 
   if (action === 'update_item' && args.metadata !== undefined) {
@@ -919,7 +926,7 @@ function serviceArgsForAction(action, args = {}) {
   }
   if (action === 'complete_card') return cleanUndefined({ ...common, reason: args.reason });
   if (action === 'commit_card') {
-    return cleanUndefined({ ...common, decision: args.decision, reason: args.reason });
+    return cleanUndefined({ ...common, decision: args.decision, reason: args.reason, preview: args.preview });
   }
   if (action === 'reconcile_delivered') {
     return cleanUndefined({ ...common, commitShas: args.commitShas });

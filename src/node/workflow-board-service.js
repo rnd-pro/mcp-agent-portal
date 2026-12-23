@@ -853,6 +853,8 @@ export function createWorkflowBoardService(opts = {}) {
     orchestratorLeaseDir = stateGraph?.snapshotPath ? path.join(path.dirname(stateGraph.snapshotPath), 'project-orchestrators') : null,
     // Revision-guarded result delivery to a card's result document (google-workspace/doc-result-delivery.js).
     docResultDelivery = null,
+    // Test seams of the design preview publication (preview-publication/card-preview.js).
+    previewPublication = undefined,
   } = opts;
   if (!stateGraph) {
     throw new Error('Workflow board service requires a StateGraph instance.');
@@ -13698,6 +13700,7 @@ export function createWorkflowBoardService(opts = {}) {
       sourceForPrincipal,
       textOrNull,
       asObject,
+      previewPublication,
     };
   }
 

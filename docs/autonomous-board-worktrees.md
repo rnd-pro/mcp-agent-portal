@@ -104,6 +104,55 @@ commit. The board closes the card after result delivery, preserving a worktree
 that still holds work. The explicit `commit_card` decisions `finish` and
 `no_commit` remain supported.
 
+## Publishing a design preview
+
+A card can prepare a design preview in its worktree: a folder of images
+(`album`) or a static build with `index.html` (`interactive`). After the audit
+PASS the orchestrator asks for its publication with `commit_card` and
+`preview: {slug, title, type, path}`. Agents get no push right: the host copies
+the audited folder, changes a temporary checkout of the site repository with the
+site's own scripts, runs its checks and the deploy dry run, commits and pushes
+without force. The site then builds from that branch. Implemented in
+`src/node/preview-publication/`.
+
+What may be published is decided by the owner's rules: the `demo-publication`
+skill in Team Memory and the project's Agent Permissions. Another kind of
+publication is refused and goes to the owner.
+
+The feature is off by default. Turn it on per host in `agent-portal.json`:
+
+```json
+{
+  "agentPortal": {
+    "previewPublication": {
+      "enabled": true,
+      "checkout": "/path/to/site-checkout",
+      "repository": "https://git.example.com/team/site.git",
+      "branch": "main",
+      "siteUrl": "https://previews.example.com"
+    }
+  }
+}
+```
+
+- `checkout` is any clone of the site on this host whose `origin` is
+  `repository`. Only its remote refs are updated; its working tree and branches
+  stay as they are. The host's Git identity and credentials make the push.
+- The host needs `git`, and `node` and `npm` in a version the site accepts. An
+  album of PNG or JPEG files also needs `ffmpeg` with WebP support.
+- Limits of one preview: 25 MiB per file, 100 MiB and 1000 files in total. The
+  site's dry run checks the limit of the whole site.
+- The files must be covered by the audited revision. Links, files Git ignores,
+  keys, email addresses, local paths and private document links are refused.
+  Text inside images is not read.
+- The site commit names the card and the content hash. A repeated request finds
+  it and publishes nothing twice. A later audited revision keeps the link.
+- `inProgress` in the answer means that the site is being built: repeat the same
+  call. The result is on the card under `metadata.publication.preview`, and the
+  link is in the tracker notification.
+- `preview: {remove: true}` revokes the link. Only a person can publish that
+  preview again under a new link.
+
 ## Cards without code changes
 
 For result-only work, the orchestrator records why no commit was needed.
