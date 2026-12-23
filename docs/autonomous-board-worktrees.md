@@ -18,6 +18,8 @@ eligible for shortened planning can use the original task as the plan.
   complete `plan` (up to 8000 characters). The call records an intent.
   The board rechecks authority and gates at successful settlement before
   applying the handoff once. A denied call cannot be replaced by a text directive.
+  After the request the turn may move the card only to a column of the requested
+  stage, which keeps the request. Any other move is refused.
 - For a directive-protocol run, end the plan with a standalone
   `NEXT_STAGE: execute` or `NEXT_STAGE: audit`. A quoted example or an instruction
   followed by prose does not start work. An unresolved turn or repeated plan

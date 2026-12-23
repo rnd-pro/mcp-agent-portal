@@ -987,6 +987,74 @@ describe('audit PASS hands a code card to the orchestrator commit decision', () 
     return wtPath;
   }
 
+  it('keeps an audited, uncommitted diff and its approval when a turn moves the card to an execute stage without a request', async () => {
+    createService();
+    let wtPath = await plantAuditedCard('moved');
+    fs.writeFileSync(path.join(wtPath, 'product.js'), 'export let value = 1;\n');
+    plantBoardPass('moved', await contentRevisionOf('moved'));
+    await drive();
+    let card = service.getCard('moved');
+    let hold = card.metadata.commitDecisionPending;
+    assert.equal(hold.runId, 'run-moved');
+    sg.commit([
+      {
+        op: 'set',
+        path: 'workflowCards/moved',
+        value: {
+          ...card,
+          columnId: 'ready',
+          metadata: {
+            ...card.metadata,
+            returns: [],
+          },
+        },
+      },
+      {
+        op: 'set',
+        path: 'workflowRuns/turn-moved',
+        value: {
+          schema: 'workflow-run/v1',
+          id: 'turn-moved',
+          boardId: DEFAULT_WORKFLOW_BOARD_ID,
+          cardId: 'moved',
+          status: 'running',
+          taskIds: ['task-turn'],
+          startedAt: now,
+          leaseOwner: 'orchestrator',
+          projectOrchestrator: 'agent-portal',
+          roleRouting: {
+            stage: 'orchestrate',
+            agent: 'orchestrator',
+          },
+        },
+      },
+    ], 'test:turn');
+    let moved = await service.requestWorkflowTransition({
+      cardId: 'moved',
+      toColumnId: 'in-progress',
+      reason: 'A new round.',
+    }, { principal: agentPrincipal({ slug: 'orchestrator' }) });
+    assert.equal(moved.status, 'accepted', JSON.stringify(moved.gateResult));
+    await service.reconcileWorkflowRuntimeTasks({ boardId: DEFAULT_WORKFLOW_BOARD_ID }, new Map([
+      ['task-turn', {
+        id: 'task-turn',
+        status: 'completed',
+        completedAt: now,
+        events: [{ text: 'Moved.\nWORKFLOW_RESULT: completed' }],
+      }],
+    ]));
+
+    card = service.getCard('moved');
+    assert.equal(card.columnId, 'in-progress');
+    assert.ok(card.metadata.returns.some(item => item.routed && !item.consumedAt), 'the orchestrator is asked again');
+    assert.deepEqual(card.metadata.commitDecisionPending, hold);
+    assert.equal(checksOf('moved').audit.status, 'passed');
+    assert.equal(card.metadata.commitApproval, undefined, 'no commit approval appears');
+    assert.equal(fs.readFileSync(path.join(wtPath, 'product.js'), 'utf8'), 'export let value = 1;\n');
+    assert.equal((await reviewWith('moved', ['product.js'])).ok, true, 'the audited diff can still be committed');
+    assert.equal(service.enqueueWorkItem(service.ensureBoard(), card, {}).ok, false, 'no executor may change the diff');
+  });
+
   it('closes a decided card in the orchestrate column without another orchestrator turn', async () => {
     createService();
     await decideInOrchestrateColumn('decided');

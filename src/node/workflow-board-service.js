@@ -2048,7 +2048,7 @@ export function createWorkflowBoardService(opts = {}) {
     };
   }
 
-  function requestTransition(input = {}, principal = resolvePrincipal(), { ordered = false } = {}) {
+  function requestTransition(input = {}, principal = resolvePrincipal(), { ordered = false, stageRun = null } = {}) {
     let actor = principal.label;
     let request = normalizeWorkflowTransitionRequest({ ...input, actor });
     let board = ensureBoard(request.boardId);
@@ -2117,6 +2117,11 @@ export function createWorkflowBoardService(opts = {}) {
 
     if (status === 'accepted') {
       ops.push({ op: 'set', path: `workflowCards/${card.id}`, value: nextCard });
+      if (stageRun) {
+        let { column } = stageDecisionRevisions(nextCard);
+        let stageIntent = { ...stageRun.stageIntent, revisions: { ...stageRun.stageIntent.revisions, column } };
+        ops.push({ op: 'set', path: `workflowRuns/${stageRun.id}`, value: { ...stageRun, stageIntent } });
+      }
       let liveOwner = hasRuntimeAdvanceOwner(card);
       if (!liveOwner
         && (leavingQueuedStage || classifyWorkflowGraph(board).isTerminal(nextCard.columnId))) {
@@ -7790,6 +7795,13 @@ export function createWorkflowBoardService(opts = {}) {
     });
   }
 
+  // Whether an open or recorded commit decision owns the next step of a card. In an execute column it does not: the
+  // release tail closes no card there, and no run starts before a stage request replaces the decision.
+  function heldByCommitDecision(board, card) {
+    return Boolean(card.metadata?.commitDecisionPending || card.metadata?.commitDecision)
+      && cardColumnAction(board, card) !== 'execute';
+  }
+
   // Whether nothing else owns the next step of a card an orchestrator turn left in place: a person, a commit
   // decision, open child cards, a queued stage, a review or a new return.
   function turnLeftUndecided(board, card) {
@@ -7797,8 +7809,7 @@ export function createWorkflowBoardService(opts = {}) {
     let classifier = classifyWorkflowGraph(board);
     let audit = asObject(card.metadata?.independentAudit).status;
     return card.columnId !== decisionColumnId(board)
-      && !card.metadata?.commitDecisionPending
-      && !card.metadata?.commitDecision
+      && !heldByCommitDecision(board, card)
       && !card.metadata?.awaitingHuman
       && audit !== 'pending' && audit !== 'running'
       && allDependenciesSatisfied(card, board, classifier, releasedEdgesFor(card))
@@ -9297,8 +9308,7 @@ export function createWorkflowBoardService(opts = {}) {
           && !revisionHold && !handoffColumnId && !auditRequested && Boolean(orchestratorHandoffColumnId(board, run, latestCard));
         let followUpHeld = stageFailures.length > 0 || repeatedPlan || !waiting && orchestrateTurnKept
           && lastWorkflowResult(workerFinalAnswerText(run, runtimeTasks)) === 'needs_follow_up';
-        let commitWaitHeld = orchestrateTurnKept
-          && Boolean(latestCard.metadata?.commitDecisionPending || latestCard.metadata?.commitDecision);
+        let commitWaitHeld = orchestrateTurnKept && heldByCommitDecision(board, latestCard);
         // A completed turn that reports a blocked result holds its card in place: the escalation names the wait.
         if (terminal && nextStatus === 'completed' && escalationDelta?.status === 'raised') {
           nextColumnId = latestCard.columnId;
@@ -10831,7 +10841,9 @@ export function createWorkflowBoardService(opts = {}) {
     }, cardOrderingDeps);
     if (refusal) return { ok: false, status: 'refused', reason: 'card_ordering_refused', detail: refusal, cardId };
     if (ordered) args = { ...args, boardId: getCard(cardId).boardId };
-    let transition = requestTransition(args, principal, { ordered });
+    let { run: stageRun, refusal: stageRefusal } = stageRequestOnMove(args, cardId, context);
+    if (stageRefusal) return { ok: false, status: 'refused', reason: 'stage_request_recorded', detail: stageRefusal, cardId };
+    let transition = requestTransition(args, principal, { ordered, stageRun });
     if (transition.status !== 'accepted') {
       return { ok: true, ...transition, orchestration: null, sideEffects: [] };
     }
@@ -10840,6 +10852,9 @@ export function createWorkflowBoardService(opts = {}) {
     return {
       ok: true,
       ...transition,
+      ...(stageRun ? {
+        detail: `The recorded ${stageRun.stageIntent.stage} request stays and is applied in "${transition.toColumnId}" when this turn ends.`,
+      } : {}),
       card: orchestration.result?.card ?? transition.card,
       orchestration,
       sideEffects: orchestration.sideEffects || [],
@@ -12281,6 +12296,21 @@ export function createWorkflowBoardService(opts = {}) {
       value: normalizeWorkflowRunInput({ ...run, stageIntent: intent }, { id: run.id, now: now() }),
     }], sourceForPrincipal(principal), { durable: true });
     return { ok: true, recorded: true, replay: false };
+  }
+
+  // A turn that recorded a stage request may still choose the column of that stage: the request goes along. Any other
+  // move of the turn would drop it, so it is refused.
+  function stageRequestOnMove(args, cardId, context) {
+    let run = cardId && context.verifiedTaskId ? activeRunForCard(cardId) : null;
+    let card = run?.taskIds?.includes(context.verifiedTaskId) ? getCard(cardId) : null;
+    let toColumnId = textOrNull(args.toColumnId ?? args.to_column_id);
+    if (!card || toColumnId === card.columnId || !validStageIntent(run, card)) return {};
+    let { stage } = run.stageIntent;
+    if (cardColumnAction(ensureBoard(card.boardId), { columnId: toColumnId }) === stage) return { run };
+    return {
+      refusal: `This turn requested the ${stage} stage, and the board moves the card when the turn ends. A move to `
+        + `"${toColumnId}" would drop the request. End the turn, or move the card to a column of the ${stage} stage.`,
+    };
   }
 
   // The executed work an audit reviews: a completed execution of the card's current scope.
