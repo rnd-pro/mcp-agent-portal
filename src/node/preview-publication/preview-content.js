@@ -16,13 +16,14 @@ const TITLE_MAX = 120;
 // The slug becomes a path, a commit trailer and a command argument.
 const SLUG = /^[a-z0-9][a-z0-9-]*$/;
 const CONTROL_BYTES = /[\x01-\x08\x0e-\x1f\x7f]/g;
-const HIDDEN = /(?:^|\/)\./;
+export const HIDDEN = /(?:^|\/)\./;
 const EMAIL = /(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]{1,64}@([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,})/g;
 // Reserved example domains, and image names such as `icon@2x.png`.
 const NOT_AN_ADDRESS = /(?:^|\.)example\.(?:com|net|org)$|\.(?:example|invalid|test)$|^\d+x\./i;
 
-const CONTENT_RULES = [
-  ...PUBLIC_CONTENT_PATTERNS,
+const HOME_PATH = 'local home path';
+const SECRET_RULES = [
+  ...PUBLIC_CONTENT_PATTERNS.filter(rule => rule.label !== HOME_PATH),
   {
     label: 'access key',
     pattern: KEY_PREFIX_RE,
@@ -31,6 +32,11 @@ const CONTENT_RULES = [
     label: 'access token',
     pattern: TOKEN_SHAPE_RE,
   },
+];
+
+const CONTENT_RULES = [
+  ...SECRET_RULES,
+  ...PUBLIC_CONTENT_PATTERNS.filter(rule => rule.label === HOME_PATH),
   {
     label: 'local absolute path',
     pattern: new RegExp(`(?<![\\w.-])/${LOCAL_ROOTS}/[^\\s/"'<>]+/|file:///?${LOCAL_ROOTS}/|(?<![\\w.-])/Volumes/\\w|\\b[A-Za-z]:\\\\{1,2}Users\\\\`),
@@ -56,14 +62,35 @@ const CONTENT_RULES = [
   },
 ];
 
+function firstHit(rules, text) {
+  return rules.find(({ pattern }) => text.search(pattern) !== -1)?.label ?? null;
+}
+
+/**
+ * The bytes as text for the rules. Without the NUL bytes UTF-16 text reads as plain text, and one such byte hides nothing.
+ * @param {Buffer} bytes
+ * @returns {string}
+ */
+export function searchableText(bytes) {
+  return bytes.toString('latin1').replaceAll('\0', '');
+}
+
+/**
+ * @param {string} text
+ * @returns {string|null} the kind of key or credential in the text, or null
+ */
+export function secretHit(text) {
+  return firstHit(SECRET_RULES, text);
+}
+
 /**
  * @param {string} text
  * @param {{ binary?: boolean }} [options] binary data is not searched for addresses: random bytes look like them
  * @returns {string|null} the kind of content that may not be published, or null
  */
 export function contentHit(text, { binary = false } = {}) {
-  let rule = CONTENT_RULES.find(({ pattern }) => text.search(pattern) !== -1);
-  if (rule) return rule.label;
+  let hit = firstHit(CONTENT_RULES, text);
+  if (hit) return hit;
   if (binary) return null;
   for (let [, domain] of text.matchAll(EMAIL)) {
     if (!NOT_AN_ADDRESS.test(domain)) return 'email address';
@@ -173,8 +200,7 @@ export async function snapshotPreview({ worktreePath, baseSha, baseHead = null, 
     if (!stat.isFile()) throw new PreviewRefusal('outside_preview', `only regular files are published, not a link: ${file}`);
     if (isCommitForbiddenPath(file) || HIDDEN.test(file)) throw new PreviewRefusal('content_refused', `this file is never published: ${file}`);
     let body = await fs.readFile(source);
-    // Without the NUL bytes UTF-16 text reads as plain text, and one such byte hides nothing.
-    let text = body.toString('latin1').replaceAll('\0', '');
+    let text = searchableText(body);
     let binary = (text.match(CONTROL_BYTES)?.length ?? 0) > text.length / 50;
     let hit = contentHit(file) ?? contentHit(text, { binary });
     if (hit) throw new PreviewRefusal('content_refused', `${file} contains: ${hit}`);

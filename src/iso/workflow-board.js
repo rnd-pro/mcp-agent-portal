@@ -208,6 +208,7 @@ export const WORKFLOW_WAITING_REASONS = [
   'run_error',
   'audit_hold',
   'commit_decision',
+  'acceptance',
 ];
 
 // A human reply return is minted by replyToCard with a stable `reply-<hash>` eventId — that prefix
@@ -243,7 +244,7 @@ const CAPACITY_WAIT_LIFECYCLES = [
  * waiting. A capacity wait also carries Agent Pool's refusal `cause` (host_cpu, orchestrator_busy, ...),
  * its `attempts` and `message`. Pure and defensive — never throws on a partial card.
  * @param {object} card
- * @param {{ now?: number, inHumanLane?: boolean, isTerminal?: boolean, hasActiveRun?: boolean, maxBlockedAgeMs?: number, capacityWait?: object|null, auditPassed?: boolean, leaseExpired?: boolean }} [opts]
+ * @param {{ now?: number, inHumanLane?: boolean, isTerminal?: boolean, hasActiveRun?: boolean, maxBlockedAgeMs?: number, capacityWait?: object|null, auditPassed?: boolean, leaseExpired?: boolean, pendingResult?: {at: number}|null }} [opts]
  *   inHumanLane: the card rests in the board's await_human column (resolved by the caller, which sees
  *   the board). isTerminal / hasActiveRun: caller-supplied so a settled or actively-running card is
  *   never reported as waiting. maxBlockedAgeMs: the dependency escalation horizon, for `dueAt`.
@@ -251,11 +252,13 @@ const CAPACITY_WAIT_LIFECYCLES = [
  *   audit (or its waiver) passed, so its failed-work flags are not run errors, except an expired lease
  *   (leaseExpired) and a live recovery.
  *   inHoldColumn: the card rests in the board's publish column, a stage that waits for an explicit commit.
+ *   pendingResult: the delivered result of the card that the owner has not accepted yet.
  */
 // The wait class of a waiting record: what has to happen for the card to move again. Every class is a
 // wait, never a failure (a refused route is a failure and is listed apart).
 const CAPACITY_CAUSE_CLASSES = {
   context_unavailable: 'context',
+  cli_missing: 'owner',
   orchestrator_busy: 'orchestrator',
   cooldown: 'quota',
   quota: 'quota',
@@ -268,6 +271,7 @@ const WAIT_REASON_CLASSES = {
   return: 'recovery',
   run_error: 'recovery',
   commit_decision: 'orchestrator',
+  acceptance: 'approval',
   paused: 'owner',
 };
 
@@ -353,6 +357,16 @@ function deriveWaitingRecord(card = {}, opts = {}) {
   let capacityWait = objectOrEmpty(opts.capacityWait);
   if (capacityWait.reason && CAPACITY_WAIT_LIFECYCLES.includes(normalizeWorkflowLifecycle(card.lifecycle))) {
     let owner = capacityWait.reason === 'orchestrator_busy' ? 'orchestrator' : 'host';
+    let { missingCli } = capacityWait;
+    if (missingCli) {
+      return {
+        ...waitingRecord('capacity', capacityWait.since, capacityWait.retryAt, owner, 'capacity', wake),
+        cause: 'cli_missing',
+        provider: missingCli.provider,
+        attempts: missingCli.attempts,
+        message: missingCli.message,
+      };
+    }
     return {
       ...waitingRecord('capacity', capacityWait.since, capacityWait.retryAt, owner, 'capacity', wake),
       cause: capacityWait.reason,
@@ -417,6 +431,11 @@ function deriveWaitingRecord(card = {}, opts = {}) {
     let owner = reviewerTurn ? 'reviewer' : 'orchestrator';
     let wakeOn = reviewerTurn ? 'review' : 'return';
     return waitingRecord('audit_hold', audit.requestedAt, null, owner, wakeOn, wake);
+  }
+
+  // 9. A delivered result: the card stays open until the owner accepts it or asks for changes.
+  if (opts.pendingResult) {
+    return waitingRecord('acceptance', opts.pendingResult.at, null, 'owner', 'owner_action', wake);
   }
   return null;
 }
@@ -1987,6 +2006,8 @@ export function normalizeWorkflowRunInput(input = {}, opts = {}) {
     startedAt: input.startedAt ?? input.started_at ?? now,
     updatedAt: opts.updatedAt ?? input.updatedAt ?? input.updated_at ?? now,
     completedAt: input.completedAt ?? input.completed_at ?? null,
+    // Why the run failed or did not start; null for any other run.
+    error: textOrNull(input.error)?.slice(0, 400) ?? null,
     // Why the liveness watchdog ended the run: `exited` (worker process gone) or `quiet` (silent past the limit).
     lostReason: textOrNull(input.lostReason ?? input.lost_reason),
     // The named wait of a run whose worker process still runs after the delegate soft timeout (workflow-run-liveness.js).

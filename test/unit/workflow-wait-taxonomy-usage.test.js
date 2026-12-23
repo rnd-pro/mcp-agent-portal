@@ -49,6 +49,9 @@ describe('wait taxonomy', () => {
     let held = deriveWorkflowWaiting(card({ metadata: { independentAudit: { status: 'running' } } }));
     assert.deepEqual([held.reason, held.waitClass], ['audit_hold', 'approval']);
     assert.equal(deriveWorkflowWaiting(card({ metadata: { independentAudit: { status: 'approved' } } })), null, 'an approval holds nothing');
+    let delivered = { pendingResult: { at: 1 } };
+    assert.equal(deriveWorkflowWaiting(card(), delivered).reason, 'acceptance');
+    assert.equal(deriveWorkflowWaiting(card({ recoveryFlags: ['needs_resume'] }), delivered).reason, 'run_error', 'a fault comes first');
     assert.equal(deriveWorkflowWaiting(card({ recoveryFlags: ['needs_resume'] })).waitClass, 'recovery');
     for (let item of [queued('host_cpu'), held]) assert.ok(WORKFLOW_WAIT_CLASSES.includes(item.waitClass));
   });

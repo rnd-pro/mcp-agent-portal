@@ -36,6 +36,7 @@ import {
   summarizeWorkflowBoardGraphModel,
 } from '../../services/board-graph.js';
 import { isDiscussionCard } from '../../../src/iso/workflow-board.js';
+import { missingCliText } from '../../services/board-notification-source.js';
 import { fetchAgentCatalog, agentCatalogSnapshot } from '../../services/agent-catalog.js';
 import template from './WorkflowBoard.tpl.js';
 import cssLocal from './WorkflowBoard.css.js';
@@ -1239,6 +1240,7 @@ export class WorkflowBoard extends Symbiote {
     this.ref.lowDiskBanner.hidden = true;
     this.ref.boardReadout.textContent = '';
     this.$.loadChips = [];
+    this.ref.missingCliBanner.hidden = true;
     this.#syncBoardAutomationControls();
     this.#renderBoardHistory();
     this.ref.emptyState.hidden = false;
@@ -1384,6 +1386,9 @@ export class WorkflowBoard extends Symbiote {
   }
 
   #renderLoadStrip() {
+    let missingClis = asArray(this.#board?.queue?.missingClis);
+    this.ref.missingCliBanner.hidden = missingClis.length === 0;
+    this.ref.missingCliBanner.textContent = missingClis.map(missingCliText).join(' ');
     this.#resetQuota(this.#board?.quota);
     this.$.loadChips = [
       ...boardLoadChips(this.#board?.queue, this.#board?.systemLoad, this.#activeRunCount()),

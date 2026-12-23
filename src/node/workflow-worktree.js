@@ -1,6 +1,7 @@
+import { constants, createReadStream } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { git, plainGit } from './git-command.js';
 import { checkTargetBranch, commitCardManifest } from './workflow-commit-gate.js';
 import { gitlinksOf } from './workflow-commit-submodules.js';
@@ -430,20 +431,48 @@ export async function commitWorktree({ worktreePath, repoRoot, baseRef, approval
   return commitCardManifest({ worktreePath, repoRoot, baseRef, approval, cardId, title });
 }
 
-// Copy the private evidence a card left in its worktree (never committed) to the card's evidence area,
-// outside Git, before the worktree is removed. Idempotent: a retry copies the same files again.
 /**
- * @param {{ repoRoot: string, cardId: string, worktreePath: string, paths?: string[] }} input
+ * @param {string} repoRoot
+ * @param {string} cardId
+ * @returns {string} the evidence folder of a card, outside its worktree and outside Git
+ */
+export function cardEvidenceDir(repoRoot, cardId) {
+  return path.join(cardWorktreeRoot(repoRoot), 'evidence', sanitizeToken(cardId));
+}
+
+/**
+ * @param {string} file
+ * @returns {Promise<string>}
+ */
+async function fileSha256(file) {
+  let digest = createHash('sha256');
+  for await (let chunk of createReadStream(file)) digest.update(chunk);
+  return digest.digest('hex');
+}
+
+// Copy the private evidence a card left in its worktree (never committed) to the card's evidence area,
+// outside Git, before the worktree is removed. Idempotent: a retry copies the same files again. A file gets its name
+// there only when its copy is complete and, with `hashOf`, holds the expected bytes.
+/**
+ * @param {{ repoRoot: string, cardId: string, worktreePath: string, paths?: string[],
+ *   hashOf?: (path: string) => string }} input `hashOf` gives the expected SHA-256 of a file
  * @returns {Promise<{ ok: boolean, dir?: string|null, paths?: string[], detail?: string }>}
  */
-export async function preserveCardEvidence({ repoRoot, cardId, worktreePath, paths }) {
-  let dir = path.join(cardWorktreeRoot(repoRoot), 'evidence', sanitizeToken(cardId));
+export async function preserveCardEvidence({ repoRoot, cardId, worktreePath, paths, hashOf }) {
+  let dir = cardEvidenceDir(repoRoot, cardId);
   if (!paths?.length) return { ok: true, dir: null, paths: [] };
   try {
     for (let rel of paths) {
       let target = path.join(dir, rel);
       await fs.mkdir(path.dirname(target), { recursive: true });
-      await fs.copyFile(path.join(worktreePath, rel), target);
+      let partial = path.join(path.dirname(target), `.partial-${randomUUID()}`);
+      try {
+        await fs.copyFile(path.join(worktreePath, rel), partial, constants.COPYFILE_EXCL);
+        if (hashOf && await fileSha256(partial) !== hashOf(rel)) throw new Error(`${rel} changed`);
+        await fs.rename(partial, target);
+      } finally {
+        await fs.rm(partial, { force: true });
+      }
     }
   } catch (err) {
     return { ok: false, dir, detail: `copy to ${dir} failed: ${err.message}` };

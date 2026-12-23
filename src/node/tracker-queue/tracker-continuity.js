@@ -66,7 +66,7 @@ export function fencedDispatcher(dispatcher, fence) {
       fence.assertCurrent('start a tracker task');
       return dispatcher.start(task);
     },
-    status: sessionId => dispatcher.status(sessionId),
+    status: (sessionId, task, state) => dispatcher.status(sessionId, task, state),
     ...(dispatcher.locate ? { locate: (task, sessionId) => dispatcher.locate(task, sessionId) } : {}),
     ...(dispatcher.applyEvent ? {
       applyEvent(sessionId, task, event) {

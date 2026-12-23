@@ -8,6 +8,7 @@ import { agentPrincipal, humanPrincipal } from '../../src/node/server/principal.
 import { createWriteCheck } from '../../src/node/tracker-queue/row-check.js';
 import { WriteUnconfirmedError } from '../../src/node/tracker-queue/task-sources.js';
 import { WORKFLOW_PAUSE_REASON } from '../../src/node/orchestration/card-pause.js';
+import { hasActiveEscalation } from '../../src/iso/workflow-board.js';
 
 const AGENT = {
   principal: agentPrincipal({
@@ -24,6 +25,7 @@ const HUMAN = {
 };
 const MAIN = 'tracker-t-1';
 const REPORT = 'Both parts are in place.\nWORKFLOW_RESULT: completed';
+const DAY = 86_400_000;
 const QUEUE = {
   eligibleStatuses: ['New'],
   donePatch: {
@@ -396,6 +398,109 @@ describe('the result of a MAIN task on its row', () => {
     await harness.finish(MAIN, REPORT);
     await harness.poll();
     assert.equal(harness.row('T-1').status, 'Ready for Review');
+  });
+});
+
+describe('a delivered MAIN card that waits for the owner', () => {
+  function stall(harness) {
+    harness.clock.value += DAY;
+    return {
+      frozen: harness.service.auditBoardLiveness(harness.board.id).frozen.map(item => item.cardId),
+      escalated: harness.service.escalateStaleCards(harness.board.id).escalated.map(item => item.cardId),
+    };
+  }
+
+  async function assertRests(harness, turns) {
+    let waiting = harness.service.cardWaiting(MAIN);
+    assert.deepEqual([waiting?.reason, waiting?.waitClass, waiting?.owner], ['acceptance', 'approval', 'owner']);
+    assert.deepEqual(stall(harness), {
+      frozen: [],
+      escalated: [],
+    });
+    for (let day = 0; day < 2; day++) {
+      harness.clock.value += DAY;
+      await harness.tick();
+    }
+    await harness.poll();
+    assert.equal(harness.turns().length, turns);
+    assert.equal(hasActiveEscalation(harness.card()), false);
+  }
+
+  it('is not a stall, also after a restart, and its row keeps the review status and notification', async () => {
+    let harness = await delivered();
+    harness.service.updateWorkflowBoard({
+      patch: {
+        automation: {
+          recovery: 'auto',
+        },
+      },
+      actor: 'test',
+      reason: 'An escalation starts a turn.',
+    });
+    let turns = harness.turns().length;
+    let { status, notification } = harness.row('T-1');
+    assert.equal(status, 'Ready for Review');
+    await assertRests(harness, turns);
+    assert.deepEqual([harness.row('T-1').status, harness.row('T-1').notification], [status, notification]);
+    await harness.close();
+    harnesses = [];
+
+    let restarted = open({
+      rows: [],
+      dir: harness.dir,
+    });
+    await assertRests(restarted, turns);
+    assert.deepEqual([restarted.row('T-1').status, restarted.row('T-1').notification], [status, notification]);
+  });
+
+  it('runs again for a new revision and for a reply of the owner after a long wait', async () => {
+    let wakes = {
+      revision: harness => harness.editRow('T-1', {
+        status: 'New',
+        description: 'Use wider margins.',
+      }),
+      reply: harness => harness.service.replyToCard({
+        cardId: MAIN,
+        message: 'Use wider margins.',
+      }, HUMAN),
+    };
+    for (let [name, wake] of Object.entries(wakes)) {
+      let harness = await delivered();
+      let turns = harness.turns().length;
+      stall(harness);
+      await wake(harness);
+      await harness.poll();
+      await harness.tick();
+      assert.equal(harness.turns().length, turns + 1, name);
+      assert.notEqual(harness.service.cardWaiting(MAIN)?.reason, 'acceptance', name);
+    }
+  });
+
+  it('is still reported when the result is missing, of an older revision or turn, or no longer backed by its child cards', async () => {
+    let changes = {
+      missing: harness => harness.patchCard(MAIN, { awaitingAcceptance: undefined }),
+      'older revision': harness => harness.patchCard(MAIN, {
+        tracker: {
+          ...harness.card().metadata.tracker,
+          workRevision: harness.card().metadata.tracker.revision + 1,
+        },
+      }),
+      'older turn': harness => harness.patchCard(MAIN, {
+        awaitingAcceptance: {
+          ...harness.card().metadata.awaitingAcceptance,
+          runId: 'an-earlier-run',
+        },
+      }),
+      'open child': harness => harness.split(['late']),
+      'reopened child': harness => harness.patchCard('a', {}, { columnId: 'in-progress' }),
+    };
+    for (let [name, change] of Object.entries(changes)) {
+      let harness = await delivered();
+      await change(harness);
+      let { frozen, escalated } = stall(harness);
+      assert.ok(frozen.includes(MAIN), name);
+      assert.ok(escalated.includes(MAIN), name);
+    }
   });
 });
 

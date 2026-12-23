@@ -650,10 +650,13 @@ describe('MAIN tracker intake and input revisions', () => {
     assert.equal(harness.row('T-8').status, 'Waiting for user');
     assert.deepEqual((await harness.poll()).events, [], 'its own waiting status is no event');
     harness.editRow('T-8', { status: 'In progress' });
+    assert.deepEqual((await harness.poll()).events, [], 'a status that starts nothing is no answer');
+    assert.equal(harness.row('T-8').status, 'Waiting for user');
+    harness.editRow('T-8', { status: 'New' });
     let answered = await harness.poll();
     assert.deepEqual(answered.events.map(item => item.kind), ['owner_response']);
     let card = harness.service.getCard(cardId);
-    assert.match(card.metadata.humanAnswer.answer, /^Tracker owner response on row 1 \(revision 1\): the status was set to "In progress"/);
+    assert.match(card.metadata.humanAnswer.answer, /^Tracker owner response on row 1 \(revision 1\): the status was set to "New"/);
     assert.equal(harness.records('intake', cardId).filter(record => record.kind === 'owner_response').length, 1);
   });
 

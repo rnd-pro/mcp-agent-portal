@@ -5,11 +5,14 @@
 // - an input change is acted on once it stayed the same for `coalesceMs` (edits coalesce), and becomes a
 //   new input revision (a requirement change, an owner response while a decision is open, or a priority);
 // - a status change someone else made maps an existing status onto pause, resume, cancellation or an
-//   owner response; the status the queue wrote itself is ignored;
+//   owner response; the status the queue wrote itself is ignored. While a question is open only a start status is an
+//   answer, and any other status makes the row show the question again;
 // - an assignee other than this worker is a reassignment.
 // A missed event is the difference between the row and the entry, so it is recovered on the next poll;
 // every event has a stable key, and a key already handled is not delivered again.
 import crypto from 'node:crypto';
+
+import { DEFAULT_FIELDS, writtenFieldNames } from './tracker-rows.js';
 
 const HANDLED_KEYS_KEPT = 50;
 
@@ -116,6 +119,30 @@ export function taskInputFields({ fields, contextFields = [], cardFields = {}, w
 }
 
 /**
+ * The input fields of a queue, by its options.
+ * @param {import('./tracker-queue.js').TrackerQueueOptions} options
+ * @returns {string[]}
+ */
+export function queueInputFields(options) {
+  if (options.inputFields) return options.inputFields;
+  let fields = {
+    ...DEFAULT_FIELDS,
+    ...options.fields,
+  };
+  return taskInputFields({
+    fields,
+    contextFields: options.contextFields,
+    cardFields: options.cardFields,
+    writtenFields: writtenFieldNames(fields, [
+      options.claimedPatch,
+      options.donePatch,
+      options.failedPatch,
+      options.waitingPatch,
+    ].map(patch => patch ?? {})),
+  });
+}
+
+/**
  * @typedef {object} TaskEvent
  * @property {'requirement_change'|'owner_response'|'priority'|'pause'|'resume'|'cancellation'|'completion'|'reassignment'} kind
  * @property {string} key stable per logical event
@@ -124,8 +151,18 @@ export function taskInputFields({ fields, contextFields = [], cardFields = {}, w
  * @property {string[]} [changed] input fields changed by the event
  * @property {string} [status] the row status that caused it
  * @property {string} [assignee]
+ * @property {boolean} [settling] a resume while an edit of the row is still settling
  * @property {boolean} [answersDecision] a resume that also answers the decision the row shows
  */
+
+/**
+ * Whether the row shows a question to its owner.
+ * @param {import('./queue-journal.js').JournalEntry} entry
+ * @returns {boolean}
+ */
+export function isDecision(entry) {
+  return String(entry.reported ?? '').startsWith('waiting:decision:');
+}
 
 /**
  * The logical events of one poll for a claimed task, and the journal entry after them.
@@ -133,7 +170,7 @@ export function taskInputFields({ fields, contextFields = [], cardFields = {}, w
  * @param {import('./queue-journal.js').JournalEntry} options.entry
  * @param {import('./tracker-rows.js').TrackerTask} options.task
  * @param {boolean} options.assignedHere
- * @param {boolean} [options.asksToRun] the row's status starts or continues a task
+ * @param {boolean} [options.asksToRun] the row's status is the owner's request to start or continue the task
  * @param {InputSnapshot} options.snapshot
  * @param {{pause: string[], cancel: string[], done?: string[]}} options.statusEvents
  * @param {string|null} options.priorityField
@@ -148,7 +185,7 @@ export function detectTaskEvents(options) {
   };
   let events = [];
   let revision = entry.revision ?? 1;
-  let waitingForDecision = String(entry.reported ?? '').startsWith('waiting:decision:');
+  let waitingForDecision = isDecision(entry);
   if (!assignedHere) {
     let assignee = normalize(task.fields?.assignee ?? '');
     events.push({
@@ -178,9 +215,16 @@ export function detectTaskEvents(options) {
     else if (doneStatuses.includes(status)) statusEvent = 'completion';
     else if (statusEvents.pause.includes(status)) statusEvent = entry.paused ? null : 'pause';
     else if (entry.paused) statusEvent = 'resume';
+    else if (waitingForDecision && asksToRun) statusEvent = 'owner_response';
+    else if (waitingForDecision) next.reshow = true;
     // An owner answering a decision may only change the status, or also edit the input: the edit then
-    // carries the response once it has settled.
-    else if (waitingForDecision && !inputChanged) statusEvent = 'owner_response';
+    // carries the response, with this status, once it has settled.
+    let answers = waitingForDecision && asksToRun && ['owner_response', 'resume'].includes(statusEvent ?? '');
+    if (inputChanged) next.pending = {
+      ...entry.pending,
+      answer: answers ? task.status : null,
+    };
+    if (inputChanged && statusEvent === 'owner_response') statusEvent = null;
     if (statusEvent === 'pause') next.paused = true;
     if (statusEvent === 'resume' || statusEvent === 'completion') next.paused = false;
     if (statusEvent) {
@@ -191,17 +235,26 @@ export function detectTaskEvents(options) {
         key: `${entry.taskId}:${statusEvent}:${revision}:${status}:${next.statusEvents}`,
         revision,
         status: task.status,
-        // As above, an edit that is still settling carries the answer itself.
-        ...(statusEvent === 'resume' && asksToRun && waitingForDecision && !inputChanged ? {
-          answersDecision: true,
-        } : {}),
+        ...(statusEvent === 'resume' && inputChanged ? { settling: true } : {}),
+        ...(statusEvent === 'resume' && answers && !inputChanged ? { answersDecision: true } : {}),
       });
     }
   }
   if (!inputChanged) {
     delete next.pending;
+    // The owner took the edit back, and the status that came with it stands.
+    if (entry.pending?.answer && status === lastStatus && !entry.paused) {
+      next.statusEvents = (next.statusEvents ?? 0) + 1;
+      events.push({
+        kind: 'owner_response',
+        key: `${entry.taskId}:owner_response:${revision}:${status}:${next.statusEvents}`,
+        revision,
+        status: entry.pending.answer,
+      });
+    }
   } else if (entry.pending?.fingerprint !== snapshot.fingerprint) {
     next.pending = {
+      ...next.pending,
       fingerprint: snapshot.fingerprint,
       firstSeenAt: now,
     };
@@ -213,6 +266,7 @@ export function detectTaskEvents(options) {
     next.revision = revision + 1;
     next.fingerprint = snapshot.fingerprint;
     next.inputValues = snapshot.values;
+    let answer = next.pending?.answer;
     delete next.pending;
     events.push({
       kind,
@@ -220,6 +274,7 @@ export function detectTaskEvents(options) {
       revision: next.revision,
       fingerprint: snapshot.fingerprint,
       changed,
+      ...(answer ? { status: answer } : {}),
     });
   }
   return {
