@@ -149,7 +149,7 @@ async function reviewSubmodule(worktreePath, linkPath, named, repoRoot) {
   let move = await pinMoveOf(worktreePath, linkPath, repoRoot);
   if (!move.ok) return { ok: false, reason: move.reason };
   if (move.pinMove) {
-    let refusal = await committedBytesRefusal(dir, { base: move.pinMove.from, tree: move.pinMove.to, except: changedFiles });
+    let refusal = await committedBytesRefusal(dir, { base: move.pinMove.from, tree: move.pinMove.to, except: changedFiles, pinMove: true });
     if (refusal) return { ok: false, reason: `submodule ${linkPath}: ${refusal}` };
   }
   if (!changedFiles.length) return { ok: true, submodule: null, pinMove: move.pinMove };

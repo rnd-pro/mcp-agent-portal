@@ -116,6 +116,18 @@ describe('commits hold the bytes the audit read (real git fixtures)', () => {
     git(['config', 'core.hooksPath', hooks], dir);
   }
 
+  function refusedBranches(dir) {
+    return git(['for-each-ref', '--format=%(refname:short)', 'refs/heads/agent-portal/card-bytes-refused-*'], dir).split('\n').filter(Boolean);
+  }
+
+  // A commit of the submodule and its checkout, as an update of the library brings them.
+  function moveLibrary(change) {
+    let dir = path.join(card.path, LIB);
+    change(dir);
+    git(['commit', '-qm', 'update'], dir);
+    assert.equal(git(['status', '--porcelain'], dir), '');
+  }
+
   async function refuses(manifest, file) {
     let reviewed = await review(manifest);
     assert.equal(reviewed.ok, false);
@@ -203,15 +215,41 @@ describe('commits hold the bytes the audit read (real git fixtures)', () => {
       assert.equal(git(['rev-parse', 'HEAD'], dir()), before);
       assert.equal(git(['ls-files', '--stage'], dir()), index);
       assert.equal(fs.readFileSync(path.join(dir(), file), 'utf8'), 'benign\n');
-      let kept = git(['for-each-ref', '--format=%(refname:short)', 'refs/heads/*/*-refused-*'], dir());
-      assert.match(kept, /^agent-portal\/card-bytes-refused-[0-9a-f]{12}$/);
-      assert.ok(refused.reason.includes(kept), refused.reason);
+      let kept = refusedBranches(dir());
+      assert.ok(kept.every(branch => refused.reason.includes(branch)), refused.reason);
       assert.equal(stored(file, dir()), 'base\n');
-      assert.equal(git(['show', `${kept}:${file}`], dir()), 'hidden');
+      assert.deepEqual(kept.map(branch => git(['show', `${branch}:${file}`], dir())).sort(), ['benign', 'hidden']);
 
       git(['config', '--unset', 'core.hooksPath'], dir());
       await commitFiles(manifest);
       assert.equal(stored(file, dir()), 'benign\n');
+    });
+
+    it(`takes back a commit when a hook adds a second one in ${where}`, async () => {
+      write(dir(), file, 'benign\n');
+      let reviewed = await review(manifest);
+      hook(dir(), 'post-commit', 'test -n "$AGAIN" || AGAIN=1 git commit -q --allow-empty -m second');
+      let before = git(['rev-parse', 'HEAD'], dir());
+      let refused = await commit(reviewed.approval);
+      assert.equal(refused.ok, false);
+      assert.match(refused.reason, /does not follow the reviewed base/);
+      assert.equal(git(['rev-parse', 'HEAD'], dir()), before);
+      let subjects = refusedBranches(dir()).map(branch => git(['log', '-1', '--format=%s', branch], dir()));
+      assert.deepEqual(subjects.sort(), [MESSAGE.subject, 'second']);
+    });
+
+    it(`keeps the reviewed content on a branch when a hook leaves it on none in ${where}`, async () => {
+      write(dir(), file, 'benign\n');
+      let reviewed = await review(manifest);
+      hook(dir(), 'post-commit', 'git checkout -q -B other HEAD~1');
+      let refused = await commit(reviewed.approval);
+      assert.equal(refused.ok, false);
+      assert.match(refused.reason, /not taken back/);
+      let [kept, ...more] = refusedBranches(dir());
+      assert.deepEqual(more, []);
+      assert.ok(refused.reason.includes(kept), refused.reason);
+      assert.equal(git(['show', `${kept}:${file}`], dir()), 'benign');
+      assert.equal(git(['log', '-1', '--format=%s', kept], dir()), MESSAGE.subject);
     });
 
     it(`refuses a filter that is set after the review in ${where}`, async () => {
@@ -246,6 +284,83 @@ describe('commits hold the bytes the audit read (real git fixtures)', () => {
     git(['commit', '-qam', 'other bytes'], dir);
     assert.equal(git(['status', '--porcelain'], dir), '');
     await refuses([LIB], 'x.js');
+  });
+
+  for (let [label, prepare, change] of [
+    ['renames a file by case only', () => {}, dir => git(['mv', 'x.js', 'X.js'], dir)],
+    ['replaces a folder by a symlink', dir => {
+      write(dir, 'folder/one.js', 'one\n');
+      write(dir, 'other/one.js', 'one\n');
+    }, dir => {
+      fs.rmSync(path.join(dir, 'folder'), { recursive: true });
+      fs.symlinkSync('other', path.join(dir, 'folder'));
+      git(['add', '-A'], dir);
+    }],
+    ['stops tracking a file that stays on disk', dir => write(dir, 'build/out.js', 'built\n'), dir => {
+      git(['rm', '-q', '--cached', 'build/out.js'], dir);
+      write(dir, '.gitignore', 'build/\n');
+      git(['add', '.gitignore'], dir);
+    }],
+  ]) {
+    it(`accepts a submodule update that ${label}`, async () => {
+      let dir = path.join(card.path, LIB);
+      prepare(dir);
+      git(['add', '-A'], dir);
+      git(['commit', '-q', '--allow-empty', '-m', 'before'], dir);
+      git(['add', LIB], card.path);
+      git(['commit', '-qm', 'before'], card.path);
+      moveLibrary(change);
+      await commitFiles([LIB]);
+    });
+  }
+
+  it('commits a rename by case only and a folder replaced by a symlink', async () => {
+    write(card.path, 'folder/one.js', 'one\n');
+    write(card.path, 'other/one.js', 'one\n');
+    git(['add', '-A'], card.path);
+    git(['commit', '-qm', 'before'], card.path);
+    git(['mv', 'a.txt', 'A.txt'], card.path);
+    fs.rmSync(path.join(card.path, 'folder'), { recursive: true });
+    fs.symlinkSync('other', path.join(card.path, 'folder'));
+    git(['add', '-A'], card.path);
+    assert.equal(await committedBytesRefusal(card.path, { base: 'HEAD', tree: git(['write-tree'], card.path) }), null);
+  });
+
+  it('names the cause of a refusal and blames no filter for it', async () => {
+    let base = git(['rev-parse', 'HEAD^{tree}'], card.path);
+    let refusalOf = change => {
+      change();
+      let tree = git(['write-tree'], card.path);
+      git(['read-tree', base], card.path);
+      return committedBytesRefusal(card.path, { base: 'HEAD', tree });
+    };
+    let blob = git(['rev-parse', 'HEAD:a.txt'], card.path);
+    fs.symlinkSync('a.txt', path.join(card.path, 'link'));
+    for (let [change, expected] of [
+      [() => git(['rm', '-q', '--cached', 'a.txt'], card.path), /a\.txt.*removes.*still on disk/],
+      [() => git(['update-index', '--add', '--cacheinfo', `120000,${blob},link`], card.path), /link.*another target/],
+      [() => git(['update-index', '--add', '--cacheinfo', `100644,${blob},gone.txt`], card.path), /gone\.txt.*not on disk/],
+      [() => git(['update-index', '--add', '--cacheinfo', `100644,${blob},link`], card.path), /link.*another kind/],
+      [() => git(['update-index', '--chmod=+x', 'a.txt'], card.path), /a\.txt.*executable/],
+    ]) {
+      let refusal = await refusalOf(change);
+      assert.match(refusal, expected);
+      assert.doesNotMatch(refusal, /filter/);
+    }
+  });
+
+  it('refuses an executable bit that only the index holds', async () => {
+    git(['config', 'core.fileMode', 'false'], card.path);
+    git(['update-index', '--chmod=+x', 'a.txt'], card.path);
+    let reviewed = await review(['a.txt']);
+    assert.equal(reviewed.ok, false);
+    assert.match(reviewed.reason, /executable/);
+  });
+
+  it('refuses a file with NUL bytes that a text rule changes', async () => {
+    attributes(card.path, '*.png text');
+    write(card.path, 'image.png', 'PNG\r\n\0data\r\n');
+    await refuses(['image.png'], 'image.png');
   });
 
   it('refuses a listed file whose change a filter hides from the commit', async () => {

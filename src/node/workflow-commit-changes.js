@@ -188,22 +188,31 @@ async function headState(dir) {
   return { ok: head.ok, branch: branch.stdout.trim(), sha, parents, tree, body: String(body ?? '').trim() };
 }
 
-// Moves the branch back to the reviewed base. The refused commit stays on a branch of its own; no file on disk is touched.
-async function takeBack(dir, { before, after, branch }) {
-  let kept = `${branch}-refused-${after.sha.slice(0, 12)}`;
-  if (after.branch !== before.branch) return { ok: false, detail: 'it was not taken back, because the checked-out branch changed' };
-  let created = await git(['update-ref', `refs/heads/${kept}`, after.sha], dir, { timeout: 5000 });
-  let moved = created.ok && await git(['update-ref', 'HEAD', before.sha, after.sha], dir, { timeout: 5000 });
-  return moved && moved.ok
-    ? { ok: true, detail: `it was taken back and is kept on branch ${kept}` }
-    : { ok: false, detail: `it was not taken back: ${((created.ok ? moved.stderr : created.stderr) || '').trim()}` };
+async function keepRefused(dir, branch, sha) {
+  let kept = `${branch}-refused-${sha.slice(0, 12)}`;
+  let created = await git(['update-ref', `refs/heads/${kept}`, sha], dir, { timeout: 5000 });
+  return created.ok ? { ok: true, kept } : { ok: false, detail: (created.stderr || '').trim() };
+}
+
+// Moves the branch back to the reviewed base. The reviewed content stays on a branch as a commit of its own, because a hook
+// can leave the commit it was part of on no branch; so does what the hook made. No file on disk is touched.
+async function takeBack(dir, { before, after, branch, tree, message }) {
+  let made = await git(['commit-tree', tree, '-p', before.sha, '-m', message], dir, { timeout: 5000 });
+  let reviewed = made.ok ? await keepRefused(dir, branch, made.stdout.trim()) : { ok: false, detail: (made.stderr || '').trim() };
+  let content = reviewed.ok ? `the reviewed content is kept on branch ${reviewed.kept}` : `the reviewed content could not be kept on a branch: ${reviewed.detail}`;
+  if (after.branch !== before.branch) return { ok: false, detail: `it was not taken back, because the checked-out branch changed; ${content}` };
+  let refused = after.sha === before.sha ? { ok: true, kept: null } : await keepRefused(dir, branch, after.sha);
+  if (!reviewed.ok || !refused.ok) return { ok: false, detail: `it was not taken back; ${content}` };
+  let moved = await git(['update-ref', 'HEAD', before.sha, after.sha], dir, { timeout: 5000 });
+  if (!moved.ok) return { ok: false, detail: `it was not taken back: ${(moved.stderr || '').trim()}; ${content}` };
+  return { ok: true, detail: `it was taken back; ${content}${refused.kept ? `, and the commit of the hook on ${refused.kept}` : ''}` };
 }
 
 /**
  * Commits the staged tree with the hooks of the repository and compares the finished commit with it. The staged tree holds
  * the audited bytes, so a commit with that tree does too; any other commit is taken back.
  * @param {string} dir
- * @param {{ message: string, tree: string, branch: string, exactMessage?: boolean }} input `branch` names the branch that keeps a refused commit
+ * @param {{ message: string, tree: string, branch: string, exactMessage?: boolean }} input `branch` starts the names of the branches that keep refused commits
  * @returns {Promise<{ ok: boolean, committed: boolean, sha?: string, revalidate?: boolean, reason?: string }>} `committed`
  *   tells whether the checkout is on a new commit
  */
@@ -222,12 +231,12 @@ export async function commitStaged(dir, { message, tree, branch, exactMessage = 
   else if (after.tree !== tree) problem = 'does not hold the reviewed content';
   else if (exactMessage && after.body !== message.trim()) problem = 'does not carry the reviewed message';
   if (!problem) return { ok: true, committed: true, sha: after.sha };
-  let undone = await takeBack(dir, { before, after, branch });
+  let undone = await takeBack(dir, { before, after, branch, tree, message });
   return {
     ok: false,
     committed: !undone.ok,
     revalidate: true,
-    reason: `commit ${after.sha} ${problem}; a commit hook changed the reviewed content or the branch, so the commit is refused: ${undone.detail}. `
+    reason: `HEAD ${after.sha} ${problem} after git commit; a commit hook changed the reviewed content or the branch, so the commit is refused: ${undone.detail}. `
       + 'Ask the owner of the project to decide about the hook',
   };
 }
