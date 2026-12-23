@@ -206,25 +206,24 @@ async function heldBy({ worktreePath, modulesDir, repoRoot, keptOutputs }) {
 }
 
 /**
- * What the submodules of a worktree hold that a removal would lose.
+ * What the submodules and the ignored files of a worktree hold that a removal would lose.
  * @param {object} worktree
  * @param {string} worktree.worktreePath
  * @param {string} worktree.adminDir Git's own folder of the worktree
  * @param {string} worktree.repoRoot the base checkout
  * @param {{ dir?: string, files?: { path: string, sha256: string }[] }|null} [worktree.keptOutputs] the result files of the
  *   card that the host copied
- * @param {boolean} [worktree.ignoredFiles] without submodules, look for ignored files as well
  * @returns {Promise<{ initialized: boolean, held: { code: string, detail: string }|null }>}
  */
-export async function submoduleWork({ worktreePath, adminDir, repoRoot, keptOutputs = null, ignoredFiles = false }) {
+export async function submoduleWork({ worktreePath, adminDir, repoRoot, keptOutputs = null }) {
   let modulesDir = path.join(adminDir, 'modules');
   try {
     await fs.access(modulesDir);
   } catch (error) {
     if (error.code === 'ENOENT') {
-      let held = ignoredFiles ? await checkoutWork(worktreePath, 'the checkout', keptOutputs).catch(cause => ({
+      let held = await checkoutWork(worktreePath, 'the checkout', keptOutputs).catch(cause => ({
         code: 'unreadable', detail: `cannot check the ignored files: ${cause.message}`,
-      })) : null;
+      }));
       return { initialized: false, held };
     }
     return { initialized: true, held: { code: 'unreadable', detail: 'cannot inspect submodules' } };

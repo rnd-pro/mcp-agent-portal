@@ -508,6 +508,49 @@ describe('the board keeps the worktree of a terminal card that holds work', () =
     });
   }
 
+  function plantDependent(cardId) {
+    service.createOrUpdateCard({
+      id: 'dependent',
+      title: 'Uses the result',
+      body: 'Work item.',
+      columnId: 'in-progress',
+      projectId: 'agent-portal',
+      domain: 'backend',
+      owner: 'orchestrator',
+      acceptanceCriteria: ['Done'],
+      actor: 'test',
+    });
+    sg.merge('workflowCards/dependent', { dependsOn: [{ cardId }] }, 'test');
+  }
+
+  for (let columnId of ['done', 'rejected', 'deleted']) {
+    it(`keeps the worktree of a ${columnId} card with ignored files, and while an open card depends on it`, async () => {
+      publishMain();
+      fs.appendFileSync(path.join(repoRoot, '.git/info/exclude'), 'tmp/\n');
+      let wt = await plantCard('upstream', { columnId: columnId === 'deleted' ? 'done' : columnId });
+      if (columnId === 'deleted') {
+        sg.commit([{
+          op: 'delete',
+          path: 'workflowCards/upstream',
+        }], 'test');
+      }
+      let picture = path.join(wt.path, 'tmp/pictures/one.png');
+      fs.mkdirSync(path.dirname(picture), { recursive: true });
+      fs.writeFileSync(picture, 'picture');
+      await drive();
+      assert.equal(fs.readFileSync(picture, 'utf8'), 'picture', 'ignored files keep it');
+
+      fs.rmSync(path.join(wt.path, 'tmp'), { recursive: true });
+      plantDependent('upstream');
+      await driveLater();
+      assert.ok(fs.existsSync(wt.path), 'an open dependent card keeps it without any file');
+
+      sg.merge('workflowCards/dependent', { columnId: 'done' }, 'test');
+      await driveLater();
+      assert.equal(fs.existsSync(wt.path), false, 'nothing holds it any more');
+    });
+  }
+
   it('keeps the worktree when the card is reopened during the checks', async () => {
     publishMain();
     let wt = await plantCard('reopened', { columnId: 'done' });

@@ -1191,9 +1191,18 @@ export function createWorkflowBoardService(opts = {}) {
     return Boolean(board) && classifyWorkflowGraph(board).isTerminal(root.columnId) && !isRunning(root.id);
   }
 
-  // Whether a pause or a question to the owner holds a finished card, itself or through its root.
+  // An open card may read the files of a finished card it depends on, also of a deleted one.
+  function hasOpenDependent(cardId) {
+    return Object.values(getCollection(stateGraph, 'workflowCards')).some((card) => {
+      if (!cardDependsOn(card).some(edge => edge.cardId === cardId)) return false;
+      let board = stateGraph.get(`workflowBoards/${card.boardId}`);
+      return !board || !classifyWorkflowGraph(board).isTerminal(card.columnId);
+    });
+  }
+
+  // Whether an open dependent card, or a pause or a question to the owner on the card or its root, holds a finished card.
   function finishedCardIsHeld(card) {
-    return [...new Set([card.id, rootIdOf(card)])].some((id) => {
+    return hasOpenDependent(card.id) || [...new Set([card.id, rootIdOf(card)])].some((id) => {
       let escalation = stateGraph.get(`workflowCards/${id}`)?.metadata?.escalation;
       return heldByPause(id) || Boolean(escalation && normalizeWorkflowEscalationState(escalation).kind === 'needs_human');
     });
@@ -1246,7 +1255,7 @@ export function createWorkflowBoardService(opts = {}) {
       });
       removed.push({ cardId: card.id, branch: wt.branch });
     }
-    let isLive = cardId => mayOwnWorktree(stateGraph.get(`workflowCards/${cardId}`), isRunning);
+    let isLive = cardId => hasOpenDependent(cardId) || mayOwnWorktree(stateGraph.get(`workflowCards/${cardId}`), isRunning);
     let reaped = [];
     if (await repoIsGit(projectRoot)) {
       reaped = await worktreeOps.reapOrphanWorktrees({
@@ -8042,8 +8051,10 @@ export function createWorkflowBoardService(opts = {}) {
       }
       metadata.outputs = { dir, files };
     }
-    if (await cardNeedsPublish(card)) return { ...card, metadata };
-    let result = await removeCardWorktree({ ...card, metadata }, wt, { ignoredFiles: true });
+    // The cleanup of a later pass removes the worktree of a held card, once nothing holds it.
+    if (finishedCardIsHeld(card) || await cardNeedsPublish(card)) return { ...card, metadata };
+    let result = await removeCardWorktree({ ...card, metadata }, wt, { mayRemove: () => !finishedCardIsHeld(card) });
+    if (result?.code === 'changed') return { ...card, metadata };
     if (result?.kept) return { ...card, metadata: retainedWorktreeMetadata(card.id, metadata, result, at) };
     metadata.releasedArtifactRevision = metadata.commitDecision?.artifactRevision ?? null;
     delete metadata.worktree;
