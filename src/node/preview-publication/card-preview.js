@@ -13,6 +13,10 @@ import { createSiteRepository, settingsRefusal } from './site-repository.js';
 // folder, publishes it through the site repository and keeps link, source revision, time and the project rule the
 // request relies on under `metadata.publication.preview`.
 
+const PROJECT_CONTEXT_REASON = {
+  unknown: 'no Team Memory workspace matches the registered name of this card\'s project, so its context was not found and the permission was not checked',
+  ambiguous: 'more than one Team Memory workspace matches the registered name of this card\'s project, so no context was used and the permission was not checked',
+};
 const WAIT_MS = 45_000;
 const LIVE_TIMEOUT_MS = 15 * 60_000;
 const LIVE_PAUSE_MS = 15_000;
@@ -28,7 +32,7 @@ const UNCONFIRMED = new Set([
  * @property {(cardId: string) => any} getCard
  * @property {(card: any) => any} cardWorktree
  * @property {(card: any, revision: string) => Promise<any>} auditRefusalOf the refusal of a card without a passed audit of this content revision
- * @property {(card: any, quote: unknown, repository: string) => Promise<import('../team-memory/project-rule.js').ProjectRule|null>} projectRuleOf the quoted rule of the card's project, if it allows the repository
+ * @property {(card: any, quote: unknown, repository: string) => Promise<import('../team-memory/project-rule.js').ProjectRule|import('../team-memory/project-rule.js').ProjectContextMissing|null>} projectRuleOf the quoted rule of the card's project, if it allows the repository; the missing cause when no workspace resolves
  * @property {(card: any, mutate: (metadata: any) => void) => any} persistCardMetadata
  * @property {() => number} now
  */
@@ -254,6 +258,7 @@ export function createCardPreview(deps, {
     let rule = await projectRuleOf(card, quote, repository).catch(() => {
       throw new PreviewRefusal('permission_unreadable', 'the project context in Team Memory cannot be read now, so the permission cannot be checked');
     });
+    if (rule?.missing) throw new PreviewRefusal('project_context_not_found', PROJECT_CONTEXT_REASON[rule.missing]);
     if (rule) return rule;
     throw new PreviewRefusal('owner_decision_required', `permission must quote, word for word, the whole Agent Permissions entry "Design previews" of this project's context.md with "Mode: allowed within stated scope" that names ${repository} in its scope; without such an entry ask the owner`);
   }

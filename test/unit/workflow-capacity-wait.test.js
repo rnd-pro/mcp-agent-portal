@@ -405,6 +405,79 @@ describe('workflow board: resource waiting is not failure (F2)', () => {
     assert.equal(service.getCard(card.id).columnId, 'ready');
   });
 
+  it('holds a card whose start was refused after extra usage, also once Agent Pool would admit it again', async () => {
+    let card = readyCard('extra-usage');
+    enqueue(card);
+    pool.answer = refusalResult('❌ claude reported extra usage; charge not confirmed. Task not started.', {
+      reason: 'paid_credits',
+      terminal: true,
+      provider: 'claude',
+      until: null,
+      retryAfterMs: null,
+    });
+    await service.drainWorkflowQueue(board.id, {});
+    assert.equal(service.getCard(card.id).metadata.orchestratorBlock.cause, 'orchestrator_route_refused');
+    assert.equal(entryOf(card.id), null);
+
+    pool.answer = null;
+    clock += 10 * 60_000;
+    await service.drainWorkflowQueue(board.id, {});
+    await service.reconcileWorkflowRuntimeTasks({ boardId: board.id }, new Map(), { drive: true });
+    assert.equal(pool.calls.length, 1, 'nothing is delegated again until new input');
+  });
+
+  for (let [state, answers, blocked] of [
+    ['holds the card while the orchestrator is refused too', refused => refused, true],
+    ['starts the orchestrator by itself once the refusal has ended', () => null, false],
+  ]) {
+    it(`returns an audit refused after extra usage to the orchestrator, and ${state}`, async () => {
+      let card = readyCard('extra-usage-audit', {
+        columnId: 'quality-audit',
+        owner: 'qa-engineer',
+      });
+      let refused = refusalResult('❌ claude reported extra usage; charge not confirmed. Task not started.', {
+        reason: 'paid_credits',
+        terminal: true,
+        provider: 'claude',
+        until: null,
+        retryAfterMs: null,
+      });
+      pool.answer = refused;
+      await service.orchestrateWorkItem({
+        cardId: card.id,
+        mode: 'manual',
+        force: true,
+      });
+      assert.equal(service.getCard(card.id).metadata.orchestratorReturns.cause, 'route_refused');
+
+      pool.answer = answers(refused);
+      service.updateWorkflowBoard({
+        patch: {
+          mode: 'autonomous',
+        },
+        actor: 'test',
+        reason: 'test',
+      });
+      let drive = async () => {
+        clock += 10 * 60_000;
+        await service.reconcileWorkflowRuntimeTasks({ boardId: board.id }, new Map(), { drive: true });
+        await service.reconcileWorkflowEscalations({ boardId: board.id });
+        clock += 10 * 60_000;
+        await service.drainWorkflowQueue(board.id, {});
+      };
+      await drive();
+      assert.deepEqual(pool.calls.map(call => call.stage), [
+        'audit',
+        'orchestrate',
+      ]);
+      assert.equal(service.getCard(card.id).metadata.orchestratorBlock?.cause, blocked ? 'orchestrator_route_refused' : undefined);
+      if (!blocked) return;
+      pool.answer = null;
+      await drive();
+      assert.equal(pool.calls.length, 2, 'also held after the refusal has ended');
+    });
+  }
+
   it('returns an audit whose provider is disabled to the orchestrator instead of re-driving it', async () => {
     let card = readyCard('disabled', { columnId: 'quality-audit', owner: 'qa-engineer' });
     let message = '❌ Provider "codex" is disabled on this installation. Task not started; it will not start on this provider.';
