@@ -137,6 +137,33 @@ export function createTrackerHarness({ rows, dir, contextFields = [], autoStatus
     }));
   }
 
+  // A person moving the row to the history tab; `keep` leaves a copy on the task tab.
+  let archived = [];
+  function archiveRow(id, patch = {}, { keep = false } = {}) {
+    let row = readRows().find(item => item.id === id);
+    archived.push({
+      rowKey: String(archived.length + 2),
+      fields: {
+        ...row,
+        ...patch,
+      },
+    });
+    source.listWithHistory = async () => ({
+      rows: await source.listRows(),
+      history: {
+        name: 'History',
+        configured: true,
+        state: 'read',
+        columns: ['id'],
+        rows: archived,
+      },
+    });
+    if (keep) return;
+    fs.writeFileSync(file, JSON.stringify({
+      rows: readRows().filter(item => item.id !== id),
+    }));
+  }
+
   async function poll(advanceMs = 10) {
     queueClock.value += advanceMs;
     return queue.poll();
@@ -201,6 +228,8 @@ export function createTrackerHarness({ rows, dir, contextFields = [], autoStatus
     readRows,
     row: id => readRows().find(row => row.id === id),
     editRow,
+    archived,
+    archiveRow,
     poll,
     settle,
     events,

@@ -142,14 +142,14 @@ export function createOrchestrationState({ stateGraph, sources, now = () => Date
     return created ? 1 : 0;
   }
 
-  function counterpartOf(dependency, resolved) {
+  function counterpartOf(dependency, outcome) {
     return {
       from: dependency.to,
       to: dependency.from,
       relation: dependency.relation === 'depends_on' ? 'required_by' : 'related',
       crossProject: true,
       counterpart: true,
-      resolved,
+      ...outcome,
     };
   }
 
@@ -157,22 +157,28 @@ export function createOrchestrationState({ stateGraph, sources, now = () => Date
     return endpoint.taskId ?? endpoint.cardId;
   }
 
-  // MAIN sees every root chain close, a project only its own cards. A link MAIN resolved is recorded on
+  // MAIN sees every root chain close, a project only its own cards. A link MAIN saw end is recorded on
   // the card that holds it as well, and on the other card of a cross-project link, so both projects'
   // checkpoints close it too.
-  function recordResolvedDependencies(checkpoint) {
+  function recordEndedDependencies(checkpoint) {
     let appended = 0;
     for (let dependency of checkpoint.dependencies) {
-      if (dependency.status !== 'resolved' || dependency.counterpart) continue;
-      appended += recordOnCard(`${dependency.key}:resolved`, dependency.from.cardId, `${label(dependency.to)} is done; ${label(dependency.from)} no longer ${dependency.relation === 'depends_on' ? 'waits for' : 'tracks'} it.`, {
+      if (dependency.status === 'open' || dependency.counterpart) continue;
+      let resolved = dependency.status === 'resolved';
+      let outcome = resolved ? { resolved } : { resolved, rejected: true };
+      let ending = `${label(dependency.to)} ${resolved ? 'is done' : 'was rejected'}`;
+      let change = resolved
+        ? `${label(dependency.from)} no longer ${dependency.relation === 'depends_on' ? 'waits for' : 'tracks'} it`
+        : `${label(dependency.from)} gets no result from it`;
+      appended += recordOnCard(`${dependency.key}:${dependency.status}`, dependency.from.cardId, `${ending}; ${change}.`, {
         from: dependency.from,
         to: dependency.to,
         relation: dependency.relation,
         crossProject: dependency.crossProject,
-        resolved: true,
+        ...outcome,
       });
       if (dependency.crossProject) {
-        appended += recordOnCard(`${dependency.key}:counterpart:resolved`, dependency.to.cardId, `${label(dependency.to)} is done; the link from ${label(dependency.from)} is closed.`, counterpartOf(dependency, true));
+        appended += recordOnCard(`${dependency.key}:counterpart:${dependency.status}`, dependency.to.cardId, `${ending}; the link from ${label(dependency.from)} is closed.`, counterpartOf(dependency, outcome));
       }
     }
     return appended;
@@ -186,13 +192,13 @@ export function createOrchestrationState({ stateGraph, sources, now = () => Date
     for (let dependency of checkpoint.dependencies) {
       if (dependency.status !== 'open' || dependency.counterpart || !dependency.crossProject || !dependency.to.cardId) continue;
       let verb = dependency.relation === 'depends_on' ? 'waits for' : 'relates to';
-      appended += recordOnCard(`${dependency.key}:counterpart`, dependency.to.cardId, `${label(dependency.from)} in project ${dependency.from.projectId ?? 'none'} ${verb} ${label(dependency.to)}.`, counterpartOf(dependency, false));
+      appended += recordOnCard(`${dependency.key}:counterpart`, dependency.to.cardId, `${label(dependency.from)} in project ${dependency.from.projectId ?? 'none'} ${verb} ${label(dependency.to)}.`, counterpartOf(dependency, { resolved: false }));
     }
     return appended;
   }
 
   function coordinate(checkpoint) {
-    return recordResolvedDependencies(checkpoint) + recordCrossProjectLinks(checkpoint);
+    return recordEndedDependencies(checkpoint) + recordCrossProjectLinks(checkpoint);
   }
 
   function consolidateMain() {

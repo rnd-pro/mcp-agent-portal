@@ -14,7 +14,7 @@ import { tryFileLock } from '../ops/file-lock.js';
  * @param {() => Promise<{tasks: TrackerTask[]}>} deps.readTasks
  * @param {(task: TrackerTask) => boolean} deps.assignedHere
  * @param {string[]} deps.inputFields
- * @param {(task: object, patch: object) => Promise<void>} deps.writeRow
+ * @param {(task: object, patch: object, options?: object) => Promise<void>} deps.writeRow
  * @param {() => object} deps.finishedPatch
  * @param {(shown: {progress?: number, stage?: string}) => Record<string, string>} deps.snapshotPatch
  * @param {Record<string, string>} deps.donePatch
@@ -55,6 +55,11 @@ export function createRedeliver(deps) {
         ? 'Commit: ' + commitId
         : fillTemplate(notifications.done, { taskId, owner, sessionId, reason: output ?? '' });
       let shown = { progress: 100, stage: 'Done' };
+      let next = { ...entry, state: 'done', redelivered: true, shown, updatedAt: now() };
+      delete next.reason;
+      let delivery = {
+        taskId, sessionId, revision: entry.revision ?? null, state: 'done', output,
+      };
       await writeRow(task, {
         ...donePatch,
         ...finishedPatch(),
@@ -64,14 +69,19 @@ export function createRedeliver(deps) {
         ]),
         ...commitIdPatch(task, fields, commitId),
         ...snapshotPatch(shown),
+      }, {
+        landed: {
+          entry: next,
+          delivery,
+        },
       });
-      let next = { ...entry, state: 'done', redelivered: true, shown, updatedAt: now() };
-      delete next.reason;
       journal.put(next);
-      await dispatcher.delivered?.({
-        taskId, sessionId, revision: entry.revision ?? null, state: 'done', output,
-      });
+      await dispatcher.delivered?.(delivery);
       return { ok: true, idempotent: false };
+    } catch (error) {
+      // The next poll records the delivery once it finds the result on the row.
+      if (error.code === 'write_unconfirmed') return { ok: false, reason: error.code };
+      throw error;
     } finally {
       release();
     }
