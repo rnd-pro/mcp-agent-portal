@@ -89,11 +89,62 @@ describe('a card its provider limited', () => {
 
   it('does not count a limit of days towards the time a dependent may wait', async () => {
     let board = await limitedBoard();
+    let { since } = board.service.cardWaiting('c');
     await board.limit(60 * HOUR);
-    assert.equal(board.service.cardWaiting('c').dueAt, board.runOf('b').providerLimit.until + 24 * HOUR);
     await board.pass(62 * HOUR, 2 * HOUR);
+    let due = board.service.cardWaiting('c').dueAt;
+    assert.equal(board.service.cardWaiting('c').since, since);
+    assert.ok(Math.abs(due - since - 84 * HOUR) < MINUTE);
     assert.equal(board.runOf('b').status, 'running');
     assertWaits(board);
+
+    await board.fail({ status: 'done', result: 'WORKFLOW_RESULT: completed' });
+    await board.pass(2 * MINUTE, MINUTE);
+    assert.equal(board.turns('b').some(run => run.status === 'completed'), true);
+    assert.equal(board.runOf('b').providerLimit ?? null, null);
+    assert.notEqual(board.card('b').lifecycle, 'done');
+    assertWaits(board);
+
+    await board.pass(due - board.clock.value - MINUTE, 2 * HOUR);
+    assertWaits(board);
+    await board.pass(2 * MINUTE);
+    assert.match(board.card('c').metadata.escalation.detail, /blocked on an unsatisfied dependency for over 24h/);
+  });
+
+  it('keeps its dependent waiting while the board is paused before the restart is queued', async () => {
+    let board = await limitedBoard();
+    let setMode = mode => board.service.updateWorkflowBoard({ patch: { mode }, actor: 'test', reason: 'test' });
+    let { mode } = board.service.ensureBoard(board.board.id);
+    await board.limit(2 * HOUR);
+    setMode('paused');
+    await board.pass(3 * HOUR);
+    assertWaits(board);
+    assert.equal(board.turns('b').length, 1);
+    setMode(mode);
+    await board.pass(15 * MINUTE, 5 * MINUTE);
+    assert.equal(board.turns('b').length, 2);
+    assertWaits(board);
+  });
+
+  it('reads the runs no more often for a board with blocked cards', async () => {
+    let board = await limitedBoard();
+    let { service, sg } = board;
+    await board.limit(2 * HOUR);
+    await board.pass(12 * MINUTE, 6 * MINUTE);
+    let get = sg.get;
+    let reads = () => {
+      let count = 0;
+      sg.get = function (path) {
+        if (path === 'workflowRuns') count++;
+        return get.call(this, path);
+      };
+      service.getBoardProjection({ boardId: board.board.id });
+      sg.get = get;
+      return count;
+    };
+    let blocked = reads();
+    board.patchCard('c', { lifecycle: 'idle' });
+    assert.equal(blocked, reads());
   });
 
   it('fails its dependent like any failure when the limit is not what ended it, or nothing restarts it', async () => {

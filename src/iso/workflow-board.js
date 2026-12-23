@@ -345,7 +345,7 @@ function deriveWaitingRecord(card = {}, opts = {}) {
     let block = objectOrEmpty(metadata.dependencyBlock);
     let since = Number(block.blockedAt);
     let horizon = Number(opts.maxBlockedAgeMs);
-    let dueAt = Number.isFinite(since) && Number.isFinite(horizon) ? since + horizon : null;
+    let dueAt = Number.isFinite(since) && Number.isFinite(horizon) ? since + horizon + (Number(block.limitedMs) || 0) : null;
     return waitingRecord('dependency', since, dueAt, 'upstream', 'upstream_release', wake);
   }
 
