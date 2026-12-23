@@ -637,15 +637,13 @@ async function examineWorktree(worktree) {
  * @param {string|null} [params.baseRef]
  * @param {string|null} [params.owner] installation that provisioned the checkout
  * @param {boolean} [params.published] remove it only when the fetched branch of the base has its commits
- * @param {boolean} [params.ignoredFiles] keep it for ignored files of its own as well; always so with submodules
  * @param {{ dir?: string, files?: { path: string, sha256: string }[] }|null} [params.keptOutputs] result files already copied
  * @param {() => boolean} [params.mayRemove] asked directly before the removal, after the checks took their time
  * @returns {Promise<{ok: boolean, removed: boolean, kept: boolean, path: string|null,
  *   branch: string|null, code?: string, detail?: string}>}
  */
 export async function removeWorktree({
-  repoRoot, worktreePath, branch = null, baseRef = null, owner = null, published = false, ignoredFiles = published,
-  keptOutputs = null, mayRemove = () => true,
+  repoRoot, worktreePath, branch = null, baseRef = null, owner = null, published = false, keptOutputs = null, mayRemove = () => true,
 }) {
   let removed = { ok: true, removed: true, kept: false, path: worktreePath || null, branch };
   if (!worktreePath) return removed;
@@ -659,9 +657,10 @@ export async function removeWorktree({
   if (await isInEvidence(repoRoot, worktreePath)) return keep({ code: 'evidence', detail: 'it is in the folder of kept result files' });
   let base = published ? await fetchedBaseRef({ repoRoot, baseRef }) : baseRef;
   if (published && !base) return keep({ code: 'unmerged', detail: 'its base has no branch fetched from a remote' });
-  let worktree = { repoRoot, worktreePath, branch, baseRef: base, owner, keptOutputs, ignoredFiles };
+  let worktree = { repoRoot, worktreePath, branch, baseRef: base, owner, keptOutputs };
   let { held, force } = await examineWorktree(worktree);
-  if (force && !held) ({ held, force } = await examineWorktree(worktree));
+  // The checks take a while, and Git itself does not ask about ignored files.
+  if (!held) ({ held, force } = await examineWorktree(worktree));
   if (held) return keep(held);
   if (!mayRemove()) return keep({ code: 'changed', detail: 'the card changed during the checks' });
   let removal = await git(['worktree', 'remove', ...(force ? ['--force'] : []), worktreePath], repoRoot, { timeout: 60_000 });

@@ -89,11 +89,11 @@ describe('output files of a card', () => {
     return drive;
   }
 
-  async function close(id, drive) {
+  async function close(id, drive, reason = 'The result is a report.') {
     let decided = await harness.service.commitCardForCard({
       cardId: id,
       decision: 'no_commit',
-      reason: 'The result is a report.',
+      reason,
     }, HUMAN);
     assert.equal(decided.ok, true, JSON.stringify(decided));
     await drive();
@@ -279,6 +279,40 @@ describe('output files of a card', () => {
     assert.equal(fs.readFileSync(path.join(root, 'tmp/notes.md'), 'utf8'), 'notes\n');
     assert.equal(harness.card('a').metadata.worktree.retained.code, 'ignored_files');
     assert.deepEqual(harness.card('a').metadata.outputs.files.map(file => file.path), [REPORT]);
+  });
+
+  it('keeps undeclared ignored files, and any worktree an open card depends on, after a no-commit decision', async () => {
+    let pictures = await execute('a', 'The pictures are in tmp/references/.\nWORKFLOW_RESULT: completed', {
+      'tmp/references/one.png': 'picture',
+      'tmp/references/references.md': 'sources',
+    });
+    let hidden = await execute('c', 'Done.\nWORKFLOW_RESULT: completed', {
+      'tmp/run/node_modules/report.md': 'only here',
+      'tmp/.DS_Store/report.md': 'only here',
+    });
+    let empty = await execute('b', 'Checked.\nWORKFLOW_RESULT: completed', {});
+    addCard('next');
+    harness.patchCard('next', {
+      lifecycle: 'blocked',
+      dependsOn: [
+        {
+          cardId: 'b',
+        },
+      ],
+    });
+    for (let id of ['a', 'b', 'c']) {
+      await startAudit(id);
+      let drive = await endAudit(id, 'COMPLETION_PROOF: PASS');
+      await close(id, drive, 'No commit: tmp/ is ignored. Keep tmp/references/ until the next card is done.');
+      await drive();
+    }
+    assert.equal(fs.readFileSync(path.join(pictures, 'tmp/references/one.png'), 'utf8'), 'picture');
+    assert.equal(harness.card('a').metadata.worktree.retained.code, 'ignored_files');
+    assert.equal(harness.card('c').metadata.worktree.retained.code, 'ignored_files');
+    assert.ok(fs.existsSync(path.join(hidden, 'tmp/.DS_Store/report.md')));
+    assert.ok(fs.existsSync(empty));
+    assert.equal(harness.card('b').metadata.worktree.path, empty);
+    assert.equal(harness.card('b').metadata.worktree.retained, undefined);
   });
 
   it('takes the outputs from no caller', () => {
