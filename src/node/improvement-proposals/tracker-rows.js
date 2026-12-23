@@ -89,7 +89,7 @@ export function trackerRowsStatus(stateGraph, enabled) {
  * @param {() => boolean} deps.enabled
  * @param {() => ReturnType<typeof import('./tracker-row-target.js').rowTarget>} deps.target throws when rows cannot be written
  * @param {() => boolean} [deps.held] a runtime handover holds all tracker writes
- * @param {() => import('./proposal-record.js').Proposal[]} deps.items the items with the outcome of their tasks
+ * @param {() => import('./tracker-row-proposals.js').ListedProposal[]} deps.items the items with the outcome of their tasks
  * @param {string} deps.lockDir
  * @param {() => number} [deps.now]
  * @param {(ms: number) => Promise<void>} [deps.sleep]
