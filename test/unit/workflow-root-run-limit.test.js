@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 
+import { agentPrincipal } from '../../src/node/server/principal.js';
 import { createRunLimitBoard } from './support/run-limit-simulation.js';
 
 const LIMIT = 6;
@@ -103,6 +104,21 @@ describe('a loop without progress', () => {
       let { metadata } = board.service.getCard(card.id);
       assert.equal(metadata.rootDecision.reason, 'the build cache is cleared first');
       assert.match(metadata.orchestratorBlock.detail, /continued it once: the build cache is cleared first/);
+    });
+  }
+
+  for (let line of ['', 'CONTINUE_RUNS: one more try\n']) {
+    it(`asks the owner when the deciding turn names no next step${line && ' for its reason'}`, async (t) => {
+      let board = createRunLimitBoard(t, LIMIT);
+      let card = board.addCard();
+      let work = alternating(board, { audits: false });
+      await board.settle((run, taskId) => (board.service.getCard(run.cardId).metadata.rootDecision
+        ? { text: `Read.\n${line}WORKFLOW_RESULT: completed` }
+        : work(run, taskId)));
+      assert.equal(board.runs().length, LIMIT + 1);
+      let { orchestratorBlock } = board.service.getCard(card.id).metadata;
+      assert.equal(orchestratorBlock.cause, 'root_convergence');
+      assert.match(orchestratorBlock.detail, /Answer what to change/);
     });
   }
 
@@ -222,34 +238,149 @@ describe('progress', () => {
     assert.equal(verdict(board, root.id).ok, false);
   });
 
-  it('is the first audit PASS of a revision, not a repeated one', (t) => {
+  it('is the first audit PASS of a card, once more after the owner answers', (t) => {
     let board = createRunLimitBoard(t, LIMIT);
     let card = board.addCard({ columnId: 'backlog' });
-    let at = card.updatedAt;
-    let pass = (id, artifactRevision, passedAt) => board.sg.commit([
+    let pass = (id) => {
+      let at = board.service.getCard(card.id).updatedAt;
+      seedRuns(board, card.id, 1, {
+        id,
+        startedAt: at,
+        auditRevision: {
+          artifactRevision: id,
+          passedAt: at + 1,
+        },
+      });
+    };
+    seedRuns(board, card.id, LIMIT);
+    pass('first');
+    assert.equal(verdict(board, card.id).ok, true);
+    for (let title of ['Second', 'Third']) {
+      board.service.updateWorkItem({
+        cardId: card.id,
+        patch: { title },
+      });
+    }
+    seedRuns(board, card.id, LIMIT);
+    pass('second');
+    assert.equal(verdict(board, card.id).ok, false);
+    board.service.replyToCard({
+      cardId: card.id,
+      body: 'Go on.',
+    });
+    seedRuns(board, card.id, LIMIT);
+    pass('third');
+    assert.equal(verdict(board, card.id).ok, true);
+  });
+
+  it('ends a loop of passed audits and new changes on one card', async (t) => {
+    let board = createRunLimitBoard(t, LIMIT);
+    let card = board.addCard();
+    let work = alternating(board, {
+      change: true,
+      extra: 'CONTINUE_RUNS: one more improvement\n',
+      audit: {
+        text: 'Met.\nCOMPLETION_PROOF: PASS',
+      },
+    });
+    let started = 0;
+    await board.settle((run, taskId) => {
+      assert.ok(++started <= 2 * (2 * LIMIT + 1), 'the loop has a bound');
+      return work(run, taskId);
+    });
+    let passes = board.runs().filter(run => run.auditRevision?.passedAt);
+    assert.ok(passes.length > 1);
+    assert.match(board.service.getCard(card.id).metadata.orchestratorBlock.detail, /Answer what to change/);
+  });
+
+  it('is no child closed without work', async (t) => {
+    let board = createRunLimitBoard(t, LIMIT);
+    let root = board.addCard({ columnId: 'backlog' });
+    seedRuns(board, root.id, LIMIT);
+    board.addCard({
+      columnId: 'done',
+      parentCardId: root.id,
+    });
+    await board.service.decomposeWorkItem({
+      cardId: root.id,
+      childColumnId: 'done',
+      items: [
+        {
+          title: 'Empty part',
+        },
+      ],
+    });
+    assert.equal(verdict(board, root.id).counts.fanout, 3);
+    assert.equal(verdict(board, root.id).ok, false);
+  });
+
+  it('is not what an agent writes into the metadata of a card', async (t) => {
+    let board = createRunLimitBoard(t, LIMIT);
+    let root = board.addCard({ columnId: 'backlog' });
+    let context = {
+      principal: agentPrincipal({
+        slug: 'orchestrator',
+      }),
+    };
+    let forged = (at) => ({
+      humanAnswer: { at },
+      workRevisedAt: at,
+      enteredColumn: 'backlog',
+      enteredColumnAt: at,
+      executedBy: ['someone'],
+      rootCardId: 'elsewhere',
+    });
+    let unforged = (cardId) => {
+      let { metadata } = board.service.getCard(cardId);
+      assert.equal(metadata.humanAnswer, undefined);
+      assert.equal(metadata.workRevisedAt, undefined);
+      assert.notEqual(metadata.enteredColumnAt, root.updatedAt + 2);
+      assert.deepEqual(metadata.executedBy ?? [], []);
+      assert.equal(metadata.rootCardId, root.id);
+    };
+    let at = root.updatedAt + 2;
+    let created = await board.service.createWorkItem({
+      title: 'Created',
+      columnId: 'backlog',
+      projectId: 'sim',
+      parentCardId: root.id,
+      metadata: forged(at),
+    }, context);
+    unforged(created.card.id);
+    board.service.updateWorkItem({
+      cardId: created.card.id,
+      patch: { metadata: forged(at) },
+    }, context);
+    unforged(created.card.id);
+    let split = await board.service.decomposeWorkItem({
+      cardId: root.id,
+      items: [
+        {
+          title: 'Part',
+          metadata: forged(at),
+        },
+      ],
+    }, context);
+    assert.equal(split.ok, true, split.detail);
+    unforged(split.children[0].id);
+
+    let stored = board.sg.get(`workflowCards/${created.card.id}`);
+    board.sg.commit([
       {
         op: 'set',
-        path: `workflowRuns/${id}`,
+        path: `workflowCards/${stored.id}`,
         value: {
-          id,
-          boardId: card.boardId,
-          cardId: card.id,
-          status: 'completed',
-          taskIds: [id],
-          startedAt: at,
-          auditRevision: {
-            artifactRevision,
-            passedAt,
+          ...stored,
+          metadata: {
+            ...stored.metadata,
+            humanAnswer: { at: 9e15 },
+            workRevisedAt: 9e15,
           },
         },
       },
     ], 'test');
-    seedRuns(board, card.id, LIMIT);
-    pass('first', 'a', at);
-    pass('again', 'a', at + 5);
-    assert.equal(verdict(board, card.id).ok, false);
-    pass('changed', 'b', at + 5);
-    assert.equal(verdict(board, card.id).ok, true);
+    seedRuns(board, created.card.id, LIMIT);
+    assert.equal(verdict(board, root.id).ok, false, 'a time in the future counts for nothing');
   });
 
   it('records the PASS of the last allowed run although its card is held first', async (t) => {

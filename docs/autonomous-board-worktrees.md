@@ -254,16 +254,23 @@ A root convergence limit stops admission for the affected wave. Running work
 can settle, and the verdict of a finished audit is still recorded. Held cards
 keep their queued stage. The wait clears when the limit permits admission.
 
-The run limit counts the runs under a root card since its last progress: a
-child card closed as done, the first audit PASS of a revision, an owner answer
-or a changed task input. Provider limits are not counted. At the limit the
-orchestrator gets one turn, on the root while it is open:
+The run limit counts the runs under a root card since its last progress. An
+owner answer or a changed task input is progress. Between those, each card
+counts once with its first audit PASS, and each child once when it closes as
+done after a completed run of its own or a PASS. Provider limits are not
+counted. At the limit the orchestrator gets one turn, on the root while it is
+open:
 
 - `CONTINUE_RUNS: <what changes now>` in the final answer counts the runs anew,
   once until the next progress. The reason is kept on the card.
 - It can close the work, or ask the owner with `WORKFLOW_RESULT: needs_human`.
 - Otherwise, or when the limit is reached again, the cards stay held and the
   tracker row asks the owner.
+
+So a limit of L runs allows up to 2L + 1 runs without progress. Without the
+owner, one card alone stops after at most twice that, and a root with N cards
+after at most 2N times that; N stays below the child limit. Runs already
+started and a retried deciding turn can add to this. A new root card has its own limits.
 
 Depth, child and spend limits give no such turn. The resource policy sets the
 limits. A board can set lower ones in `automation.rootConvergence`; a value
