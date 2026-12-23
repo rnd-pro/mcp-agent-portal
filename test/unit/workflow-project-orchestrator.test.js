@@ -9,6 +9,7 @@ import { execFileSync as run } from 'node:child_process';
 import { StateGraph } from '../../src/node/state-graph.js';
 import { createWorkflowBoardService } from '../../src/node/workflow-board-service.js';
 import { createProjectOrchestrators, projectOrchestratorKey } from '../../src/node/project-orchestrators.js';
+import { projectTabsFor } from '../../src/node/project-tabs.js';
 import { agentPrincipal, humanPrincipal } from '../../src/node/server/principal.js';
 import { nextStageRequest } from '../../src/node/workflow-run-markers.js';
 import { handleWorkflowBoardTool } from '../../src/node/proxy/workflow-board-tools.js';
@@ -225,17 +226,97 @@ describe('project orchestrator sessions', () => {
     }
   });
 
-  it('lets the project orchestrator request a stage for a card that names its project only by the repository', async () => {
-    sg.commit([
-      {
-        op: 'set',
-        path: 'projects/registered',
-        value: {
-          name: 'Registered',
-          path: tmpDir,
-        },
+  function registerProject(id, directory) {
+    sg.set(`projects/${id}`, {
+      name: id,
+      path: directory,
+    }, 'test');
+    return projectOrchestratorKey({
+      projectId: id,
+      cwd: directory,
+    });
+  }
+
+  function journalEvents(cardId, count) {
+    sg.commit(Array.from({ length: count }, (_, index) => ({
+      op: 'set',
+      path: `workflowTransitions/${cardId}-${index}`,
+      value: {
+        id: `${cardId}-${index}`,
+        eventType: 'card_update',
+        boardId: board.id,
+        cardId,
+        createdAt: clock++,
+        sideEffects: [],
       },
-    ], 'test');
+    })), 'test');
+  }
+
+  it('looks each card up once per checkpoint update and once per restore, and sees a later registration', () => {
+    let cardIds = ['first', 'second', 'third'];
+    let elsewhere = path.join(tmpDir, 'elsewhere');
+    let keys = ['site', 'docs'].map(projectId => projectOrchestratorKey({ projectId, cwd: elsewhere }));
+    for (let projectId of ['site', 'docs']) {
+      createProjectOrchestrators({ stateGraph: sg }).ensure({ projectId, cwd: elsewhere });
+    }
+    for (let cardId of cardIds) {
+      readyCard(cardId, {
+        projectId: null,
+        cwd: tmpDir,
+      });
+      journalEvents(cardId, 20);
+    }
+    let tabs = projectTabsFor(sg);
+    let resolve = tabs.resolveProjectIdentity;
+    let lookups = 0;
+    tabs.resolveProjectIdentity = (work) => {
+      lookups += 1;
+      return resolve(work);
+    };
+    let lookupsOf = (pass) => {
+      lookups = 0;
+      let result = pass();
+      return [lookups, result];
+    };
+    let { checkpoints } = service.orchestration;
+    assert.equal(lookupsOf(() => checkpoints.consolidate(keys[0]))[0], cardIds.length);
+    assert.equal(lookupsOf(() => checkpoints.restore(keys))[0], cardIds.length);
+    registerProject('site', tmpDir);
+    let [count, { replayed }] = lookupsOf(() => checkpoints.consolidate(keys[0]));
+    assert.equal(count, cardIds.length);
+    assert.ok(replayed >= 60, 'the events of the cards now belong to the registered project');
+  });
+
+  it('keeps a task card of MAIN out of the project of its repository', () => {
+    let key = registerProject('registered', tmpDir);
+    readyCard('ordinary', {
+      projectId: null,
+      cwd: tmpDir,
+    });
+    readyCard('global', {
+      projectId: null,
+      cwd: tmpDir,
+    });
+    sg.merge('workflowCards/global', { metadata: { mainRequest: true } }, 'test');
+    let { checkpoints } = service.orchestration;
+    checkpoints.consolidate(key);
+    journalEvents('global', 3);
+    assert.equal(checkpoints.consolidate(key).replayed, 0);
+    journalEvents('ordinary', 3);
+    assert.equal(checkpoints.consolidate(key).replayed, 3);
+  });
+
+  it('does not apply a recorded request when the run lost its authority before the turn ended', async () => {
+    readyCard('overtaken');
+    await service.orchestrateWorkItem({ cardId: 'overtaken', force: true });
+    assert.equal(requestStage('overtaken', 'execute').recorded, true);
+    sg.merge(`orchestratorInboxes/${runOf('overtaken').projectOrchestrator}`, { runId: 'another-run' }, 'test');
+    await settleTurn('overtaken');
+    assert.equal(service.getCard('overtaken').columnId, 'ready');
+  });
+
+  it('lets the project orchestrator request a stage for a card that names its project only by the repository', async () => {
+    let key = registerProject('registered', tmpDir);
     readyCard('by-repository', {
       projectId: null,
       cwd: tmpDir,
@@ -243,10 +324,7 @@ describe('project orchestrator sessions', () => {
     await service.orchestrateWorkItem({ cardId: 'by-repository', force: true });
     let run = runOf('by-repository');
     assert.equal(service.getCard('by-repository').projectId, null);
-    assert.equal(run.projectOrchestrator, projectOrchestratorKey({
-      projectId: 'registered',
-      cwd: tmpDir,
-    }));
+    assert.equal(run.projectOrchestrator, key);
     assert.deepEqual(requestStage('by-repository', 'execute'), {
       ok: true,
       recorded: true,
@@ -261,14 +339,16 @@ describe('project orchestrator sessions', () => {
     await service.orchestrateWorkItem({ cardId: 'denied', force: true });
     let run = runOf('denied');
     let key = run.projectOrchestrator;
-    let changes = {
-      active_run: [`workflowRuns/${run.id}`, { status: 'completed' }],
-      card_scope: ['workflowCards/denied', { title: 'Another scope' }],
-      project_orchestrator: [`workflowRuns/${run.id}`, { projectOrchestrator: 'another-project' }],
-      card_lease: ['workflowLeases/denied', { leaseExpiresAt: 1 }],
-      orchestrator_turn: [`orchestratorInboxes/${key}`, { runId: 'another-run' }],
-    };
-    for (let [gate, [target, change]] of Object.entries(changes)) {
+    let changes = [
+      ['active_run', `workflowRuns/${run.id}`, { status: 'completed' }],
+      ['input_revision', `workflowRuns/${run.id}`, { inputRevision: 7 }],
+      ['card_scope', 'workflowCards/denied', { title: 'Another scope' }],
+      ['project_orchestrator', `workflowRuns/${run.id}`, { projectOrchestrator: 'another-project' }],
+      ['card_lease', 'workflowLeases/denied', { runId: 'another-run' }],
+      ['card_lease', 'workflowLeases/denied', { leaseExpiresAt: 1 }],
+      ['orchestrator_turn', `orchestratorInboxes/${key}`, { runId: 'another-run' }],
+    ];
+    for (let [gate, target, change] of changes) {
       let before = structuredClone(sg.get(target));
       sg.merge(target, change, 'test');
       let denied = requestStage('denied', 'execute');
