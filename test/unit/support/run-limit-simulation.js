@@ -248,3 +248,29 @@ export function verdict(board, cardId) {
 export function sweep(board) {
   return board.service.resolveRootConvergenceBreaches(board.service.ensureBoard().id).resolved;
 }
+
+export function patchCard(board, cardId, patch, metadata = {}) {
+  let stored = board.sg.get(`workflowCards/${cardId}`);
+  board.sg.commit([
+    {
+      op: 'set',
+      path: `workflowCards/${cardId}`,
+      value: {
+        ...stored,
+        ...patch,
+        metadata: {
+          ...stored.metadata,
+          ...metadata,
+        },
+      },
+    },
+  ], 'test');
+}
+
+/** Close a card as done, after the runs seeded on it. */
+export function finish(board, cardId) {
+  patchCard(board, cardId, { columnId: 'done' }, {
+    enteredColumn: 'done',
+    enteredColumnAt: board.sg.get(`workflowCards/${cardId}`).updatedAt + 1,
+  });
+}

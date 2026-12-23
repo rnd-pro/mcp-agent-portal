@@ -1971,8 +1971,12 @@ export function normalizeWorkflowRunInput(input = {}, opts = {}) {
     id,
     boardId: textOrNull(input.boardId ?? input.board_id) ?? DEFAULT_WORKFLOW_BOARD_ID,
     cardId,
-    // The root of its card, stored when the card is deleted: the run still counts there.
-    rootCardId: textOrNull(input.rootCardId),
+    // The place of its card, stored when the card is deleted: the run and the card's progress still count there.
+    deletedCard: input.deletedCard ? {
+      rootCardId: textOrNull(input.deletedCard.rootCardId),
+      above: textArray(input.deletedCard.above),
+      doneAt: nonNegativeNumberOrNull(input.deletedCard.doneAt),
+    } : null,
     /** @type {string|null} Admission identity supplied when the run was dispatched. */
     admissionId: textOrNull(input.admissionId ?? input.admission_id),
     transitionId: textOrNull(input.transitionId ?? input.transition_id),

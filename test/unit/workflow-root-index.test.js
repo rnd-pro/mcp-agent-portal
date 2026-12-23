@@ -127,13 +127,13 @@ describe('workflow board root index + per-root convergence counts', () => {
     let spend = service.rootIndex(boardId); // touch the shared pass
     assert.ok(spend.runsByRoot.has(rootA.id) && spend.runsByRoot.has(rootB.id));
 
-    // perRootConvergenceCounts and the subtree spend share the same root keys.
-    let counts = service.perRootConvergenceCounts(service.ensureBoard(), rootA.id);
+    // The convergence counts and the subtree spend share the same root keys.
+    let { counts } = service.perRootConvergenceAvailable(service.ensureBoard(), childA);
     assert.deepEqual(counts, { depth: 1, fanout: 2, runCount: 1 },
       'rootA: one nesting level, two cards, one charged run');
   });
 
-  it('per-root counts are monotonic: depth = deepest chain, fanout = group size, runCount = busiest card', () => {
+  it('per-root counts are monotonic: depth = deepest chain, fanout = group size, runCount = the runs of the card', () => {
     let root = makeCard();
     let child = makeCard({ parentCardId: root.id, rootCardId: root.id });
     let grandchild = makeCard({ parentCardId: child.id, rootCardId: root.id });
@@ -144,14 +144,15 @@ describe('workflow board root index + per-root convergence counts', () => {
     seedRun(grandchild.id, 30);
 
     let board = service.ensureBoard();
-    let counts = service.perRootConvergenceCounts(board, root.id);
+    let countsOf = card => service.perRootConvergenceAvailable(board, card).counts;
+    let counts = countsOf(grandchild);
     assert.equal(counts.depth, 2, 'deepest chain is root → child → grandchild');
     assert.equal(counts.fanout, 4, 'root plus three descendants');
-    assert.equal(counts.runCount, 2, 'the open card with the most runs');
+    assert.deepEqual([root, child, grandchild].map(card => countsOf(card).runCount), [0, 1, 2]);
 
     // An unrelated root has its own independent, smaller counts.
     let other = makeCard();
-    let otherCounts = service.perRootConvergenceCounts(board, other.id);
+    let otherCounts = countsOf(other);
     assert.deepEqual(otherCounts, { depth: 0, fanout: 1, runCount: 0 });
   });
 
@@ -166,7 +167,7 @@ describe('workflow board root index + per-root convergence counts', () => {
     let index = service.rootIndex(boardId);
     assert.equal(index.runsByRoot.get(root.id).length, 3, 'audit/budget history keeps every run');
 
-    let counts = service.perRootConvergenceCounts(service.ensureBoard(), root.id);
+    let { counts } = service.perRootConvergenceAvailable(service.ensureBoard(), child);
     assert.deepEqual(counts, { depth: 1, fanout: 2, runCount: 1 },
       'only task-backed or token-spending runs burn the re-decompose convergence cap');
   });

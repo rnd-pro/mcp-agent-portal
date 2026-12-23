@@ -1,6 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 
+import { boardProgress } from '../../src/node/tracker-queue/board-progress.js';
 import {
   alternating, createRunLimitBoard, seedRuns, stageOf, sweep, verdict,
 } from './support/run-limit-simulation.js';
@@ -79,33 +80,6 @@ describe('a loop without progress', () => {
     assert.equal(board.prompts.filter(prompt => DECISION.test(prompt)).length, 0);
   });
 
-  it('gives the other parts back their runs when the looping one is closed', (t) => {
-    let board = createRunLimitBoard(t, LIMIT);
-    let root = board.addCard({ columnId: 'done' });
-    let [looping, other] = ['Looping', 'Other'].map(title => board.addCard({
-      title,
-      columnId: 'backlog',
-      parentCardId: root.id,
-    }));
-    seedRuns(board, looping.id, LIMIT);
-    seedRuns(board, other.id, LIMIT - 1);
-    sweep(board);
-    assert.equal(board.service.cardWaiting(other.id).reason, 'guard');
-    board.sg.commit([
-      {
-        op: 'set',
-        path: `workflowCards/${looping.id}`,
-        value: {
-          ...board.sg.get(`workflowCards/${looping.id}`),
-          columnId: 'rejected',
-        },
-      },
-    ], 'test');
-    sweep(board);
-    assert.equal(verdict(board, other.id).ok, true);
-    assert.equal(board.service.cardWaiting(other.id), null);
-  });
-
   for (let line of ['', 'CONTINUE_RUNS: one more try\n']) {
     it(`asks the owner when the deciding turn names no next step${line && ' for its reason'}`, async (t) => {
       let board = createRunLimitBoard(t, LIMIT);
@@ -142,28 +116,8 @@ describe('a loop without progress', () => {
     assert.ok(board.runs().length > LIMIT + 1);
   });
 
-  it('continues although the root names no wait for its open child', async (t) => {
-    let board = createRunLimitBoard(t, LIMIT);
-    let root = board.addCard({ title: 'Root' });
-    let child = board.addCard({ parentCardId: root.id });
-    board.service.linkDependency({
-      cardId: root.id,
-      dependsOn: [
-        {
-          cardId: child.id,
-        },
-      ],
-    });
-    let work = alternating(board, { audits: false });
-    await board.settle((run, taskId) => (run.cardId === child.id
-      ? work(run, taskId)
-      : { text: 'Read.\n- **CONTINUE_RUNS:** another library\nWORKFLOW_RESULT: completed' }));
-    assert.equal(board.runs().filter(run => run.cardId === child.id).length, LIMIT * 2);
-    assert.equal(board.service.getCard(root.id).metadata.rootDecision.reason, 'another library');
-  });
-
   for (let continues of [true, false]) {
-    it(`decides on the root that waits for its looping child, which ${continues ? 'goes on' : 'stays held'}`, async (t) => {
+    it(`decides on the looping child its root waits for, which ${continues ? 'goes on' : 'stays held'}`, async (t) => {
       let board = createRunLimitBoard(t, LIMIT);
       let root = board.addCard({ title: 'Root' });
       let child = board.addCard({
@@ -178,23 +132,20 @@ describe('a loop without progress', () => {
           },
         ],
       });
-      assert.equal(board.service.getCard(root.id).lifecycle, 'blocked');
-      let work = alternating(board, { audits: false });
-      let decisions = [];
-      await board.settle((run, taskId) => {
-        if (run.cardId === child.id) return work(run, taskId);
-        decisions.push(board.service.cardWaiting(child.id)?.reason);
-        return {
-          text: `Read.\n${continues ? 'CONTINUE_RUNS: another library\n' : ''}WAIT_FOR: ${child.id} | its result\nWORKFLOW_RESULT: completed`,
-        };
-      });
+      await board.settle(alternating(board, {
+        audits: false,
+        extra: continues ? 'CONTINUE_RUNS: another library\n' : '',
+      }));
 
-      assert.deepEqual(decisions, ['guard']);
-      let childRuns = board.runs().filter(run => run.cardId === child.id).length;
-      assert.equal(childRuns, continues ? LIMIT * 2 : LIMIT);
+      assert.equal(board.runs().filter(run => run.cardId === child.id).length, continues ? LIMIT * 2 + 1 : LIMIT + 1);
+      assert.equal(board.runs().filter(run => run.cardId === root.id).length, 0);
       assert.equal(board.service.getCard(root.id).lifecycle, 'blocked');
       assert.equal(board.service.cardWaiting(child.id).reason, 'guard');
-      assert.match(board.service.getCard(root.id).metadata.orchestratorBlock.detail, /Answer what to change/);
+      let lanes = board.service.ensureBoard();
+      let stored = board.service.getCard(root.id);
+      let { report } = boardProgress(board.service, stored, lanes, lanes.columns.find(item => item.id === stored.columnId));
+      assert.equal(report.kind, 'guard');
+      assert.match(report.reason, /^"Part" stopped after .*Answer what to change/);
     });
   }
 

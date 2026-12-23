@@ -250,34 +250,48 @@ scope, start in a planning column and need existing prerequisites without a
 cycle. An agent adds dependencies but never changes the conditions of an
 existing one.
 
-A root convergence limit stops admission for the affected wave. Running work
-can settle, and the verdict of a finished audit is still recorded. Held cards
-keep their queued stage. The wait clears when the limit permits admission.
+A root convergence limit stops admission: a depth, child or spend limit for the
+whole wave, the run limit for one card and the cards below it. Running work can
+settle, and the verdict of a finished audit is still recorded. Held cards keep
+their queued stage. The wait clears when the limits permit admission.
 
-The run limit counts the runs of each open card on its own, since the last
-progress under its root card, and is reached when one card has used it. So
-parts that work side by side do not use up each other's runs, and closing a
-looping card lets the others go on. An owner answer or a changed task input is
-progress. Between those, each card counts once with its first audit PASS, and
-each child once when it closes as done after a completed run of its own or a
-PASS. Provider limits are not counted. At the limit the orchestrator gets one
-turn, on the root while it is open:
+The run limit counts the runs of each open card since its own last progress.
+Parts that work side by side do not use up each other's runs, and a looping part
+does not stop the parts beside it. Progress is:
 
-- `CONTINUE_RUNS: <what changes now>` in the final answer counts the runs anew,
-  once until the next progress. The reason is kept on the card.
-- It can close the work, or ask the owner with `WORKFLOW_RESULT: needs_human`.
-- Otherwise, or when the limit is reached again, the cards stay held and the
-  tracker row asks the owner.
+- an owner answer or a changed task input, for its card, the cards above it and
+  the cards below it;
+- the first audit PASS of a card after that, for the card and the cards above it;
+- the first close of a child as done after a completed run of its own or a PASS,
+  for the cards above it.
 
-So one card with a limit of L runs stops after at most 2L + 1 runs without
-progress, and without the owner after at most twice that. For a root with N
-cards, both N times more progress and N times more runs are possible:
-2N * (2NL + 1) at most. N stays below the child limit, which also counts
-deleted children that had runs. Runs already started and a retried deciding
-turn can add to this.
+So the turns of a coordinator count anew when its parts make progress. Provider
+limits are not counted. A card at its limit gets one orchestrator turn:
 
-A card keeps its root when an agent moves it, and its runs stay there when it
-is deleted. A new root card has its own limits.
+- `CONTINUE_RUNS: <what changes now>` in the final answer counts its runs anew,
+  once until its next progress. The reason is kept on the card.
+- It can close the card, or ask the owner with `WORKFLOW_RESULT: needs_human`.
+- Otherwise, or when the limit is reached again, the card and the cards below it
+  stay held and the tracker row asks the owner.
+
+The bound without the owner, for a limit of L runs:
+
+- Between two steps of progress a card starts at most S = 2L + 1 runs: L, the
+  deciding turn, and L more.
+- A card with D cards below it sees at most 1 + 2D steps of progress, its own
+  PASS and a PASS and a close of each card below: (2 + 2D) * S runs.
+- Over N cards the D add up to the depths of all cards, each at most d = 5 below
+  the default depth limit of 6: at most 2N * (1 + d) * S runs, and
+  (4N - 2) * S when all cards hang directly on the root.
+
+It is linear in N, which stays below the child limit and includes deleted
+children that had runs. Runs already started and a retried deciding turn can add
+to this. It assumes that a card does not leave the done column, as on the default
+board.
+
+A card keeps its root and the cards above it for these counts when an agent moves
+it; a person moves it for good. The runs and the progress of a deleted card stay
+where they were. A new root card has its own limits.
 
 Depth, child and spend limits give no such turn. The resource policy sets the
 limits. A board can set lower ones in `automation.rootConvergence`; a value

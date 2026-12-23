@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 
 import { agentPrincipal } from '../../src/node/server/principal.js';
 import {
-  alternating, createRunLimitBoard, seedRuns, stageOf, sweep, verdict,
+  alternating, createRunLimitBoard, finish, patchCard, seedRuns, stageOf, sweep, verdict,
 } from './support/run-limit-simulation.js';
 
 const LIMIT = 6;
@@ -19,22 +19,7 @@ describe('progress', () => {
       });
       seedRuns(board, child.id, LIMIT - 1);
       assert.equal(verdict(board, root.id).ok, true, `part ${part}`);
-      let stored = board.sg.get(`workflowCards/${child.id}`);
-      board.sg.commit([
-        {
-          op: 'set',
-          path: `workflowCards/${child.id}`,
-          value: {
-            ...stored,
-            columnId: 'done',
-            metadata: {
-              ...stored.metadata,
-              enteredColumn: 'done',
-              enteredColumnAt: stored.updatedAt + 1,
-            },
-          },
-        },
-      ], 'test');
+      finish(board, child.id);
     }
     assert.equal(verdict(board, root.id).counts.runCount, 0);
     let looping = board.addCard({
@@ -46,7 +31,7 @@ describe('progress', () => {
       columnId: 'rejected',
       parentCardId: root.id,
     });
-    assert.equal(verdict(board, root.id).ok, false);
+    assert.equal(verdict(board, looping.id).ok, false);
   });
 
   it('is the first audit PASS of a card, once more after the owner answers', (t) => {
@@ -112,6 +97,7 @@ describe('progress', () => {
       parentCardId: root.id,
     });
     seedRuns(board, open.id, LIMIT);
+    seedRuns(board, root.id, LIMIT);
     board.addCard({
       columnId: 'done',
       parentCardId: root.id,
@@ -125,6 +111,7 @@ describe('progress', () => {
         },
       ],
     });
+    patchCard(board, root.id, { columnId: 'backlog' });
     assert.equal(verdict(board, root.id).counts.fanout, 4);
     assert.equal(verdict(board, root.id).ok, false);
   });
@@ -195,7 +182,7 @@ describe('progress', () => {
       },
     ], 'test');
     seedRuns(board, created.card.id, LIMIT);
-    assert.equal(verdict(board, root.id).ok, false, 'a time in the future counts for nothing');
+    assert.equal(verdict(board, created.card.id).ok, false, 'a time in the future counts for nothing');
   });
 
   it('records the PASS of the last allowed run although its card is held first', async (t) => {
@@ -328,11 +315,12 @@ describe('the root of a card', () => {
     };
     move(child.id, other.id, agent);
     move(below.id, null, agent);
-    assert.equal(verdict(board, root.id).ok, false);
-    assert.equal(verdict(board, other.id).ok, true);
+    assert.equal(verdict(board, below.id).root, root.id);
+    assert.equal(verdict(board, other.id).counts.fanout, 1);
     move(below.id, other.id);
-    assert.equal(verdict(board, root.id).ok, true);
-    assert.equal(verdict(board, other.id).ok, false);
+    assert.equal(verdict(board, below.id).root, other.id);
+    assert.equal(verdict(board, below.id).ok, false);
+    assert.equal(verdict(board, root.id).counts.fanout, 2);
   });
 
   it('follows older stamps that name a card inside the tree', (t) => {
