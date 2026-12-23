@@ -502,7 +502,7 @@ Agent Portal manages the RND-PRO MCP ecosystem. The core workspace owns `project
 | `/api/projects/open` | POST | Open/activate a project |
 | `/api/projects/close` | POST | Close/deactivate a project |
 | `/api/projects/remove` | POST | Remove a project from history |
-| `/api/projects/update` | POST | Update project metadata; `teamMemoryKey` (the Team Memory workspace) only from the Portal page on this machine |
+| `/api/projects/update` | POST | Update project metadata; `teamMemoryKey` (the Team Memory workspace) only with the headers of the Portal page and from this machine, which stops plain requests but not forged headers |
 | `/api/chats` | GET | List all chat sessions |
 | `/api/chats` | POST | Create a new chat session |
 | `/api/chats/get` | POST | Get a specific chat; pass `includeMessages:false` for metadata with `messageCount` only |

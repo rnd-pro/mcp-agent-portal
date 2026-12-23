@@ -15,7 +15,7 @@ import { createSiteRepository, settingsRefusal } from './site-repository.js';
 
 const PROJECT_CONTEXT_REASON = {
   unknown: 'no Team Memory workspace matches the registered name of this card\'s project, so its context was not found and the permission was not checked',
-  ambiguous: 'more than one Team Memory workspace matches the registered name of this card\'s project, so no context was used and the permission was not checked',
+  ambiguous: 'more than one Team Memory document matches this card\'s project, so no context was used and the permission was not checked',
   key: 'the Team Memory workspace set for this card\'s project has no context, so the permission was not checked',
 };
 const WAIT_MS = 45_000;

@@ -60,7 +60,7 @@ function localWorkspacePaths(root) {
 
 async function projectContext(project, memory, root) {
   let session = memory?.open();
-  let paths = session ? [...(await session.catalog()).keys()] : localWorkspacePaths(root);
+  let paths = session ? await session.paths() : localWorkspacePaths(root);
   let workspace = projectWorkspace(paths, project, null);
   if (workspace.missing) return { missing: workspace.missing };
   let [document] = workspace.documents;
@@ -91,4 +91,31 @@ export async function quotedProjectRule(project, quote, repository, { memory = c
     revision: context.revision,
     quote: wanted,
   } : null;
+}
+
+/**
+ * What the owner should know about the key just stored on a project: no context has this name (`unknown`), the name
+ * stands for several documents (`ambiguous`), another project uses the workspace (`shared`), or Team Memory could not be
+ * read (`unchecked`).
+ * @param {Record<string, import('./project-workspace.js').WorkspaceProject>} projects
+ * @param {string} id
+ * @param {{ memory?: ReturnType<typeof cloudTeamMemory>, root?: string|null }} [options] default: the installation's Team Memory
+ * @returns {Promise<Array<'unknown'|'ambiguous'|'shared'|'unchecked'>>}
+ */
+export async function workspaceKeyWarnings(projects, id, options = {}) {
+  let { teamMemoryKey } = projects[id];
+  let others = Object.entries(projects).filter(([other]) => other !== id).map(([, project]) => project);
+  let paths;
+  try {
+    let memory = options.memory === undefined ? cloudTeamMemory() : options.memory;
+    paths = memory ? await memory.open().paths() : localWorkspacePaths(options.root === undefined ? getTeamMemoryRoot() : options.root);
+  } catch {
+    return others.some(project => project.teamMemoryKey === teamMemoryKey) ? ['shared', 'unchecked'] : ['unchecked'];
+  }
+  let { missing } = projectWorkspace(paths, projects[id], null);
+  let shared = others.some(project => project.teamMemoryKey === teamMemoryKey || projectWorkspace(paths, project, null).key === teamMemoryKey);
+  return [
+    ...(missing ? [missing === 'ambiguous' ? 'ambiguous' : 'unknown'] : []),
+    ...(shared ? ['shared'] : []),
+  ];
 }

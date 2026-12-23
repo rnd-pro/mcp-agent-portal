@@ -675,7 +675,7 @@ describe('run preparation from Team Memory', () => {
   });
 
   it('gives a run the workspace of the stored project key and never falls back when it has no context', async () => {
-    let { memory } = teamMemoryFixture();
+    let { memory, documents, revisions } = teamMemoryFixture();
     let contextOf = async (project) => {
       sg.commit([{ op: 'set', path: 'projects/p1', value: project }], 'test');
       let args = {
@@ -705,6 +705,12 @@ describe('run preparation from Team Memory', () => {
     });
     assert.doesNotMatch(gone, /workspace\/demo/);
     assert.match(gone, /Project context missing: .*"gone"/);
+    assert.match(await contextOf({ name: 'Other' }), /Project context missing: no Team Memory workspace matches/);
+    documents[IDS.entry] += `\n[${PATHS.projectContext}](${docUrl(IDS.projectFocus)})`;
+    revisions[IDS.entry] = '2';
+    let doubled = await contextOf({ name: 'demo' });
+    assert.doesNotMatch(doubled, /Demo project context/);
+    assert.match(doubled, /Project context missing: several Team Memory documents/);
   });
 
   it('keeps the latest preparation of a chat and applies nothing over a caller system prompt', async () => {

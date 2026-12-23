@@ -175,6 +175,7 @@ describe('one resolved scope per task', () => {
     let memory = {
       open: () => ({
         catalog: async () => new Map([['contexts/global/core.md', CORE_DOC]]),
+        paths: async () => ['contexts/global/core.md'],
         metadataCatalog: async () => [],
         documentByPath: async () => ({
           text: 'Core.',

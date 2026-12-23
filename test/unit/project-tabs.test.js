@@ -238,10 +238,13 @@ describe('project tabs: Team Memory workspace key', () => {
     let dir = fs.mkdtempSync(path.join(os.tmpdir(), 'project-key-'));
     try {
       let sg = makeGraph(dir);
-      let routes = createProjectRoutes({ stateGraph: sg });
+      let paths = ['workspace/shop-main/context.md', 'workspace/site/context.md'];
+      let memory = { open: () => ({ paths: async () => paths }) };
+      let routes = createProjectRoutes({ stateGraph: sg, teamMemory: { memory } });
       let folder = path.join(dir, 'shop');
       let { id } = sg.addProject({ name: 'Shop', path: folder });
-      let update = async (body, { site = 'same-origin', address = '127.0.0.1' } = {}) => {
+      let answer;
+      let update = async (body, { site = 'same-origin', address = '127.0.0.1', route = 'update' } = {}) => {
         let req = Object.assign(new PassThrough(), {
           headers: {
             'content-type': 'application/json',
@@ -250,9 +253,9 @@ describe('project tabs: Team Memory workspace key', () => {
           socket: { remoteAddress: address },
         });
         let status;
-        let pending = routes['POST /api/projects/update'](req, {
+        let pending = routes[`POST /api/projects/${route}`](req, {
           writeHead: value => { status = value; },
-          end() {},
+          end: text => { answer = JSON.parse(text); },
         });
         req.end(JSON.stringify({ id, ...body }));
         await pending;
@@ -261,6 +264,7 @@ describe('project tabs: Team Memory workspace key', () => {
       let key = () => sg.get(`projects/${id}`).teamMemoryKey;
       assert.equal(await update({ teamMemoryKey: 'shop-main' }, { site: 'cross-site' }), 403);
       assert.equal(await update({ teamMemoryKey: 'shop-main' }, { address: '192.0.2.7' }), 403);
+      assert.equal(await update({ teamMemoryKey: 'shop-main' }, { site: null }), 403, 'a plain local request');
       assert.equal(await update({ teamMemoryKey: '../other' }), 400);
       assert.equal(await update({ teamMemoryKey: 7 }), 400);
       assert.equal(key(), undefined);
@@ -269,8 +273,34 @@ describe('project tabs: Team Memory workspace key', () => {
       await update({ name: 'Renamed' }, { site: null });
       sg.addProject({ name: 'shop', path: folder });
       assert.equal(key(), 'shop-main');
+      assert.equal(await update({ teamMemoryKey: 'shop-main' }), 200);
+      assert.equal(answer.warnings, undefined);
+      await update({ teamMemoryKey: 'gone' });
+      assert.deepEqual(answer.warnings, ['unknown']);
+      sg.addProject({ name: 'Site', path: path.join(dir, 'site') });
+      await update({ teamMemoryKey: 'site' });
+      assert.deepEqual(answer.warnings, ['shared']);
+      paths = null;
+      memory.open = () => { throw new Error('unreachable'); };
+      await update({ teamMemoryKey: 'site' });
+      assert.deepEqual(answer.warnings, ['unchecked']);
       assert.equal(await update({ teamMemoryKey: '' }), 200);
       assert.equal(key(), null);
+
+      let foreign = { name: 'Planted', teamMemoryKey: { any: 'value' } };
+      let before = JSON.stringify(sg.get('projects'));
+      for (let bad of ['__proto__', 'constructor', `${id}/teamMemoryKey`, `${id}/tab`, 'missing', ['x'], { a: 1 }]) {
+        for (let route of ['update', 'remove', 'open', 'close']) {
+          assert.equal(await update({ id: bad, [id]: foreign, planted: true }, { route }), 404, `${route} ${JSON.stringify(bad)}`);
+        }
+        assert.equal(await update({ id: bad, pinned: true }, { route: 'tab' }), 404);
+        assert.equal(sg.updateProject(bad, { planted: true }), false);
+      }
+      assert.equal(JSON.stringify(sg.get('projects')), before);
+      assert.throws(() => sg.updateProject(id, { teamMemoryKey: { any: 'value' } }), /name of one folder/);
+      assert.equal(await update({}, { route: 'remove' }), 200);
+      assert.equal(await update({ id: '__proto__', [id]: foreign }), 404);
+      assert.equal(sg.get(`projects/${id}`), undefined);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

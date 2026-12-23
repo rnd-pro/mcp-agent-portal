@@ -28,6 +28,11 @@ import { localAgentSkills, localReferenceDocuments, localSkillBodies, localSkill
 const DEFAULT_MAX_BODY_CHARS = 40_000;
 // Budget of the role's own skills and of skill references; the run's mandatory and selected skills are outside it.
 const DEFAULT_MAX_SKILL_CHARS = 40_000;
+const CONTEXT_MISSING = {
+  key: project => `Team Memory has no context.md in the workspace "${project.teamMemoryKey}" set for this project.`,
+  ambiguous: () => 'several Team Memory documents match this project; none was chosen.',
+  unknown: () => 'no Team Memory workspace matches the name or folder of this project.',
+};
 const ORCHESTRATE_STAGES = new Set([
   'orchestrate',
   'scope',
@@ -181,7 +186,7 @@ export async function prepareRunContext(input) {
   let catalog = null;
   let entries = [];
   let contextPaths = [];
-  let storedKeyMissing = false;
+  let contextMissing = null;
 
   try {
     if (!session) {
@@ -208,8 +213,8 @@ export async function prepareRunContext(input) {
       };
       let active = entries.filter(entry => activationMatches(entry, signals));
       let alwaysOn = active.filter(entry => entry.scope === 'global' && entry.path.startsWith('contexts/')).map(entry => entry.path);
-      let workspace = projectWorkspace(catalog.keys(), project, args.cwd ?? null);
-      storedKeyMissing = workspace.missing === 'key';
+      let workspace = projectWorkspace(await session.paths(), project, args.cwd ?? null);
+      contextMissing = project && workspace.missing;
       contextPaths = [
         ...active.filter(entry => entry.scope !== 'global' && entry.path.startsWith('contexts/')).map(entry => entry.path),
         ...workspace.documents,
@@ -378,7 +383,7 @@ export async function prepareRunContext(input) {
     `Role: ${role ?? 'default'}${stage ? `, stage ${stage}` : ''}${revisions[`agents/${role}.md`] ? ` (Team Memory agents/${role}.md rev ${revisions[`agents/${role}.md`]})` : ''}.`,
     `Global role: ${config.globalRole ? `${config.globalRole} (in the team instructions)` : 'not configured in the Portal'}.`,
     project ? `Project: ${project.name ?? project.id}${project.path ? ` (${project.path})` : ''}.` : null,
-    storedKeyMissing ? `Project context missing: Team Memory has no context.md in the workspace "${project.teamMemoryKey}" set for this project.` : null,
+    contextMissing ? `Project context missing: ${CONTEXT_MISSING[contextMissing](project)}` : null,
     loaded.length || linked.length ? `Project and platform contexts: ${[...loaded.map(item => `${item} (below)`), ...linked.map(item => `${item} (read the original)`)].join('; ')}.` : null,
     `Permissions: tool ceiling ${args.route?.approvalMode ?? args.approval_mode ?? 'default'}${input.orchestrateOnly ? '; orchestrate-only (plan and delegate, no execution)' : ''}${grant ? `; Google ${['docs', 'drive', 'sheets'].map(product => `${product} ${grant[product] ?? 'none'}`).join(', ')}, writes ${grant.write.length ? grant.write.join(', ') : 'none'}${grant.trackerDenied ? ', task trackers denied (intake and reporting go through the Portal)' : ''}, scope ${grant.scope}` : ''}.`,
     list(args.files).length ? `Focus files: ${list(args.files).join(', ')}.` : null,

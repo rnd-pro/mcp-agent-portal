@@ -449,7 +449,7 @@ describe('publication of an audited card preview', () => {
     let document = 'workspace/example-project/context.md';
     let memory = {
       open: () => ({
-        catalog: async () => new Map([[document, 'id']]),
+        paths: async () => [document],
         documentByPath: async name => ({ path: name, text: `\ufeff\\#\\# Agent Permissions\r\n\r\nAgent Permissions · Owner 2026-01-02 · ${permission}\r\n`, revision: '7' }),
       }),
     };
@@ -465,7 +465,7 @@ describe('publication of an audited card preview', () => {
     let text = `# Example\n\n## Agent Permissions\n\nAgent Permissions · Owner 2026-01-02 · ${permission}\n`;
     let cloud = keys => ({
       open: () => ({
-        catalog: async () => new Map(keys.map(key => [key, 'id'])),
+        paths: async () => keys,
         documentByPath: async name => ({ path: name, text, revision: '7' }),
       }),
     });
@@ -477,6 +477,9 @@ describe('publication of an audited card preview', () => {
     assert.deepEqual(await find({ name: 'Other Project' }, permission, cloud([document])), { missing: 'unknown' });
     let ambiguous = cloud([document, 'workspace/EXAMPLE-PROJECT/context.md']);
     assert.deepEqual(await find({ name: 'Example Project', path: '/work/example-project' }, permission, ambiguous), { missing: 'ambiguous' });
+    for (let project of [renamed, { name: 'Other', teamMemoryKey: 'example-project' }]) {
+      assert.deepEqual(await find(project, permission, cloud([document, document])), { missing: 'ambiguous' }, 'two documents of one path');
+    }
   });
 
   it('uses the stored workspace key of a project alone, whatever its name and folder are', async () => {

@@ -264,11 +264,22 @@ function reorderTabs(order) {
 async function editTeamMemoryKey(id) {
   let key = await uiPrompt(tPortal('tabs.teamMemoryPrompt'), projectById(id)?.teamMemoryKey || '');
   if (key === null) return;
+  let warnings = [];
   let saved = await tabOperations.run([id], {
-    request: () => postJsonStrict('/api/projects/update', { id, teamMemoryKey: key }),
+    request: async () => {
+      ({ warnings = [] } = await postJsonStrict('/api/projects/update', { id, teamMemoryKey: key }));
+    },
     failureKey: 'tabs.teamMemoryFailed',
   });
-  if (saved) await fetchHistory();
+  if (!saved) return;
+  if (warnings.length) {
+    ToastRegion.show({
+      variant: 'warning',
+      message: warnings.map(warning => tPortal(`tabs.teamMemoryWarning.${warning}`, { key: key.trim() })).join(' '),
+      dismissLabel: tPortal('text.close'),
+    });
+  }
+  await fetchHistory();
 }
 
 let tabMenu = null;

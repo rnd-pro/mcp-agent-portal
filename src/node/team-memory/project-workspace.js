@@ -35,18 +35,20 @@ function matchingKeys(keys, name) {
  * exist. Without a key the registered name decides; the folder name of the project path counts only when the name
  * matches no workspace; the folder of cwd counts only without a project record. An ambiguous match ends the search
  * with no workspace, so a folder never picks another project's context.
- * @param {Iterable<string>} paths Team Memory document paths
+ * @param {Iterable<string>} paths Team Memory document paths; one that names several documents is repeated and makes its
+ *   workspace ambiguous
  * @param {WorkspaceProject|null} project
  * @param {string|null} cwd
  * @returns {{ key: string|null, documents: string[], missing: 'unknown'|'ambiguous'|'key'|null }}
  */
 export function projectWorkspace(paths, project, cwd) {
-  let available = new Set(paths);
-  let workspaceOf = key => ({
-    key,
-    documents: [`workspace/${key}/context.md`, `workspace/${key}/focus.md`].filter(item => available.has(item)),
-    missing: null,
-  });
+  let all = [...paths];
+  let available = new Set(all);
+  let workspaceOf = key => {
+    let documents = [`workspace/${key}/context.md`, `workspace/${key}/focus.md`].filter(item => available.has(item));
+    if (all.filter(item => documents.includes(item)).length > documents.length) return { key: null, documents: [], missing: 'ambiguous' };
+    return { key, documents, missing: null };
+  };
   let storedKey = project?.teamMemoryKey;
   if (storedKey) {
     return available.has(`workspace/${storedKey}/context.md`) ? workspaceOf(storedKey) : { key: null, documents: [], missing: 'key' };

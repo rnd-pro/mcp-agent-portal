@@ -12,12 +12,13 @@ import { updateChatSettings } from '../chat-events/config-events.js';
 import { createProjectOrchestrators } from '../project-orchestrators.js';
 import { chatWindow } from '../orchestration/chat-window.js';
 import { mainDiagnosticContext } from '../orchestration/main-diagnostics.js';
-import { localPageWriteRefusal } from './network-auth.js';
+import { hasPageHeaders, localPageWriteRefusal } from './network-auth.js';
 import { processHistory } from '../orchestration/process-history.js';
 import { chatSummaries } from '../orchestration/chat-summaries.js';
 import { taskHistory } from '../orchestration/task-history.js';
 import { createChatLifecycle } from '../orchestration/chat-lifecycle.js';
 import { projectTabsFor } from '../project-tabs.js';
+import { workspaceKeyWarnings } from '../team-memory/project-rule.js';
 import { workspaceKey } from '../team-memory/project-workspace.js';
 import { projectTabSummary } from '../project-tab-summary.js';
 
@@ -61,7 +62,7 @@ function parseOptionalInteger(value, name, { min = 0 } = {}) {
 
 /**
  * Build project/chat/CLI route map.
- * @param {{ proxyManager?: { broadcastMonitor?: Function }, stateGraph?: any }} [deps]
+ * @param {{ proxyManager?: { broadcastMonitor?: Function }, stateGraph?: any, identityFor?: Function, teamMemory?: { memory?: any, root?: string|null } }} [deps]
  * @returns {Record<string, Function>}
  */
 export function createProjectRoutes(deps = {}) {
@@ -176,7 +177,7 @@ export function createProjectRoutes(deps = {}) {
         let { id } = await parseBody(req);
         if (!id) return json(res, { error: 'Missing id' }, 400);
         let sg = getGraph();
-        sg.removeProject(id, 'http');
+        if (!sg.removeProject(id, 'http')) return json(res, { error: 'Unknown project' }, 404);
         json(res, { ok: true });
       } catch (err) {
         json(res, { error: err.message }, 400);
@@ -188,12 +189,16 @@ export function createProjectRoutes(deps = {}) {
         let { id, ...updates } = await parseBody(req);
         if (!id) return json(res, { error: 'Missing id' }, 400);
         if ('teamMemoryKey' in updates) {
-          // The key selects the project context whose standing permissions apply, so only the owner may set it.
-          if (localPageWriteRefusal(req)) return json(res, { error: 'Local owner required' }, 403);
+          // The key selects the project context whose standing permissions apply. A plain local request is refused; the
+          // headers of the Portal page are not proof against a process that forges them.
+          if (localPageWriteRefusal(req) || !hasPageHeaders(req)) return json(res, { error: 'Local owner required' }, 403);
           updates.teamMemoryKey = workspaceKey(updates.teamMemoryKey);
         }
         let sg = getGraph();
-        sg.updateProject(id, updates, 'http');
+        if (!sg.updateProject(id, updates, 'http')) return json(res, { error: 'Unknown project' }, 404);
+        let warnings = updates.teamMemoryKey
+          ? await workspaceKeyWarnings(sg.get('projects'), id, deps.teamMemory)
+          : [];
         if ('archived' in updates || 'archivedAt' in updates) {
           let archived = Boolean(updates.archived ?? updates.archivedAt);
           let lifecycle = createChatLifecycle({ stateGraph: sg });
@@ -201,7 +206,7 @@ export function createProjectRoutes(deps = {}) {
             if (project.projectId === id) lifecycle.setProjectArchived(project.chatId, archived);
           }
         }
-        json(res, { ok: true });
+        json(res, { ok: true, ...(warnings.length ? { warnings } : {}) });
       } catch (err) {
         json(res, { error: err.message }, 400);
       }
@@ -225,8 +230,8 @@ export function createProjectRoutes(deps = {}) {
       try {
         let { global: globalCli, projectId, cli } = await parseBody(req);
         let sg = getGraph();
+        if (projectId && cli && !sg.updateProject(projectId, { cli }, 'http')) return json(res, { error: 'Unknown project' }, 404);
         if (globalCli) sg.setGlobalCli(globalCli, 'http');
-        if (projectId && cli) sg.updateProject(projectId, { cli }, 'http');
         json(res, { ok: true });
       } catch (err) {
         json(res, { error: err.message }, 400);
