@@ -106,18 +106,26 @@ that still holds work. The explicit `commit_card` decisions `finish` and
 
 ## Publishing a design preview
 
-A card can prepare a design preview in its worktree: a folder of images
-(`album`) or a static build with `index.html` (`interactive`). After the audit
-PASS the orchestrator asks for its publication with `commit_card` and
-`preview: {slug, title, type, path}`. Agents get no push right: the host copies
-the audited folder, changes a temporary checkout of the site repository with the
-site's own scripts, runs its checks and the deploy dry run, commits and pushes
-without force. The site then builds from that branch. Implemented in
+A card can prepare a design preview in its worktree: a folder of images or a
+static build. After the audit PASS the orchestrator asks for its publication with
+`commit_card` and `preview: {slug, title, path, permission}`. Agents get no push
+right: the host copies the audited folder, lets the site's own command add it to
+a temporary checkout of the site repository, checks that only the declared paths
+changed, commits, pushes without force and opens the link. Implemented in
 `src/node/preview-publication/`.
 
-What may be published is decided by the owner's rules: the `demo-publication`
-skill in Team Memory and the project's Agent Permissions. Another kind of
-publication is refused and goes to the owner.
+### Permission
+
+The permission is a rule in the Agent Permissions of the card's project, in
+`workspace/<project>/context.md` of Team Memory. Agents receive that document
+with the run. `permission` quotes the rule word for word. The host reads the
+current document and refuses the request unless it holds the quote and the quote
+names the site repository as `owner/name`. Removing the rule ends the permission.
+The quote, document and revision are kept on the card; the site commit names
+document and revision. The host does not interpret the rule: the orchestrator and
+the audit judge whether it covers the case.
+
+### Settings
 
 The feature is off by default. Turn it on per host in `agent-portal.json`:
 
@@ -127,36 +135,55 @@ The feature is off by default. Turn it on per host in `agent-portal.json`:
     "previewPublication": {
       "enabled": true,
       "checkout": "/path/to/site-checkout",
-      "repository": "https://git.example.com/team/site.git",
       "branch": "main",
-      "siteUrl": "https://previews.example.com"
+      "command": ["node", "scripts/preview.mjs"],
+      "paths": ["previews/{slug}/", "previews.json"]
     }
   }
 }
 ```
 
-- `checkout` is any clone of the site on this host whose `origin` is
-  `repository`. Only its remote refs are updated; its working tree and branches
-  stay as they are. The host's Git identity and credentials make the push.
+- `checkout` is any clone of the site on this host. Its `origin` is the site
+  repository. Only its remote refs are updated; its working tree and branches are
+  not used. The host's Git identity and credentials make the push.
+- `paths` lists what one publication may change: files, or folders with a final
+  `/`. At least one contains `{slug}`; those belong to one preview.
 - `pushEnvironment` is optional: variables for the one `git push` of the site
-  commit, for a host whose pre-push hook asks for a deliberate confirmation, for
-  example `{ "EXAMPLE_CONFIRM_PUSH": "1" }`. Site scripts, other Git commands and
-  agents never get them. Names that change what Git runs or where it pushes are
-  refused. The host's hooks always run.
-- The host needs `git`, and `node` and `npm` in a version the site accepts. An
-  album of PNG or JPEG files also needs `ffmpeg` with WebP support.
-- Limits of one preview: 25 MiB per file, 100 MiB and 1000 files in total. The
-  site's dry run checks the limit of the whole site.
+  commit, for a host whose pre-push hook asks for a confirmation, for example
+  `{ "EXAMPLE_CONFIRM_PUSH": "1" }`. It only tells the hook that the push is
+  deliberate and replaces no permission. The host's hooks always run.
+
+### Command of the site
+
+The host runs the command in the root of a fresh checkout without installed
+dependencies:
+
+```text
+<command> publish --slug=<slug> --title=<title> --source=<folder> --revision=<id>
+<command> remove --slug=<slug>
+```
+
+- `publish` adds the preview or replaces its earlier version under the same link.
+  The page at the link has to contain `<id>`: the host finds the new version by it.
+- `remove` makes the link answer 404 or 410.
+- Both run the site's checks, leave the change uncommitted, change no other
+  preview and print the link as the last line of standard output. Any other exit
+  code than 0 stops the publication; the end of standard error becomes the reason.
+- Formats, sizes, names and the look of a preview are decided by this command.
+
+### Behaviour
+
 - The files must be covered by the audited revision. Links, files Git ignores,
   keys, email addresses, local paths and private document links are refused.
   Text inside images is not read.
 - The site commit names the card and the content hash. A repeated request finds
-  it and publishes nothing twice. A later audited revision keeps the link.
+  it and publishes nothing twice. When the push fails because the branch moved,
+  the next request starts from the new state.
 - `inProgress` in the answer means that the site is being built: repeat the same
   call. The result is on the card under `metadata.publication.preview`, and the
   link is in the tracker notification.
-- `preview: {remove: true}` revokes the link. Only a person can publish that
-  preview again under a new link.
+- `preview: {remove: true, permission}` takes the preview off the site. After
+  that only a person can publish it again.
 
 ## Cards without code changes
 

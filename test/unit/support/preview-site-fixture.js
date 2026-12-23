@@ -2,59 +2,53 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 
-// A small site repository with the script contract the preview publication relies on: a bare origin, the host's
+// A small site repository with one command for previews, as the publication expects it: a bare origin, the host's
 // checkout of it, and a client that answers from the origin's main branch as the built site would.
 
-const ALBUM_SCRIPT = `
+const PREVIEW_SCRIPT = `
 import fs from 'node:fs';
-let [slug, , source, , title] = process.argv.slice(2);
-fs.mkdirSync('apps/' + slug + '/images', { recursive: true });
-fs.cpSync(source, 'apps/' + slug + '/images', { recursive: true });
-fs.writeFileSync('apps/' + slug + '/index.html', '<!doctype html><head><title>' + title + '</title></head>');
-let registry = JSON.parse(fs.readFileSync('apps.registry.json', 'utf8'));
-let entry = { slug, title, sourceDir: 'apps/' + slug, visibility: 'unlisted', home: null, links: [] };
-let index = registry.demos.findIndex(demo => demo.slug === slug);
-if (index < 0) registry.demos.push(entry); else registry.demos[index] = entry;
-fs.writeFileSync('apps.registry.json', JSON.stringify(registry, null, 2) + '\\n');
-let shares = JSON.parse(fs.readFileSync('shares.json', 'utf8'));
-if (!shares.shares.some(share => !share.revoked && share.demos.includes(slug))) {
-  shares.shares.push({ token: 'token-' + Math.random().toString(36).slice(2, 12), label: title, demos: [slug], revoked: false });
+import { parseArgs } from 'node:util';
+let { positionals: [action], values: { slug, title, source, revision } } = parseArgs({
+  allowPositionals: true,
+  options: { slug: { type: 'string' }, title: { type: 'string' }, source: { type: 'string' }, revision: { type: 'string' } },
+});
+let read = file => JSON.parse(fs.readFileSync(file, 'utf8'));
+let write = (file, value) => fs.writeFileSync(file, JSON.stringify(value, null, 2) + '\\n');
+let config = read('shares.json');
+let share = config.shares.findLast(item => item.demos.includes(slug) && (action === 'remove' || !item.revoked));
+if (action === 'remove') {
+  share.revoked = true;
+} else {
+  let app = 'apps/' + slug;
+  fs.rmSync(app, { recursive: true, force: true });
+  let page = '<!doctype html><head><title>' + title + '</title></head>';
+  if (fs.existsSync(source + '/index.html')) {
+    fs.cpSync(source, app, { recursive: true });
+    page = fs.readFileSync(source + '/index.html', 'utf8');
+  } else {
+    fs.cpSync(source, app + '/images', { recursive: true });
+  }
+  fs.writeFileSync(app + '/index.html', page.replace('</head>', '<meta name="preview-revision" content="' + revision + '"></head>'));
+  let registry = read('apps.registry.json');
+  registry.demos = [...registry.demos.filter(demo => demo.slug !== slug), { slug, title }];
+  write('apps.registry.json', registry);
+  if (!share) {
+    share = { token: 'token-' + Math.random().toString(36).slice(2, 12), demos: [slug], revoked: false };
+    config.shares.push(share);
+  }
 }
-fs.writeFileSync('shares.json', JSON.stringify(shares, null, 2) + '\\n');
-`;
-
-const APP_SCRIPT = `
-import fs from 'node:fs';
-let [slug, title] = process.argv.slice(2);
-let registry = JSON.parse(fs.readFileSync('apps.registry.json', 'utf8'));
-if (registry.demos.some(demo => demo.slug === slug)) throw new Error('registered');
-fs.mkdirSync('apps/' + slug, { recursive: true });
-fs.writeFileSync('apps/' + slug + '/index.html', 'stub');
-registry.demos.push({ slug, title, sourceDir: 'apps/' + slug, visibility: 'unlisted', home: null, links: [] });
-fs.writeFileSync('apps.registry.json', JSON.stringify(registry, null, 2) + '\\n');
-`;
-
-const SHARE_SCRIPT = `
-import fs from 'node:fs';
-let [command, value, slug] = process.argv.slice(2);
-let shares = JSON.parse(fs.readFileSync('shares.json', 'utf8'));
-if (command === 'add') shares.shares.push({ token: 'token-' + Math.random().toString(36).slice(2, 12), label: value, demos: [slug], revoked: false });
-else shares.shares.find(share => share.token === value).revoked = true;
-fs.writeFileSync('shares.json', JSON.stringify(shares, null, 2) + '\\n');
-`;
-
-const CHECK_SCRIPT = `
-import fs from 'node:fs';
+write('shares.json', config);
+let link = 'https://previews.example.com/p/' + share.token + '/' + slug + '/';
 if (fs.existsSync('broken')) {
-  let { shares } = JSON.parse(fs.readFileSync('shares.json', 'utf8'));
-  process.stderr.write('missing ' + shares.map(share => '/p/' + share.token + '/').join(' '));
+  console.error('the checks of the site failed for ' + link);
   process.exit(1);
 }
+console.log('Checked the site.');
+console.log(link);
 `;
 
 const OLD_SHARE = {
   token: 'older-share-token',
-  label: 'older',
   demos: [
     'older',
   ],
@@ -98,7 +92,7 @@ export function setIdentity(dir) {
  * @param {string} root
  */
 export function createSiteFixture(root) {
-  let bare = path.join(root, 'site.git');
+  let bare = path.join(root, 'example/site.git');
   let checkout = path.join(root, 'site');
   let json = value => `${JSON.stringify(value, null, 2)}\n`;
   fs.mkdirSync(checkout, { recursive: true });
@@ -106,22 +100,11 @@ export function createSiteFixture(root) {
   gitIn(checkout, ['init', '-q', '-b', 'main']);
   setIdentity(checkout);
   write(checkout, {
-    'package.json': json({ name: 'site', version: '1.0.0', type: 'module', scripts: { 'ci:build': 'node scripts/check.mjs' } }),
-    'package-lock.json': json({ name: 'site', version: '1.0.0', lockfileVersion: 3, packages: { '': { name: 'site', version: '1.0.0' } } }),
-    '.gitignore': 'node_modules/\ncoverage/\n',
-    'apps.registry.json': json({
-      version: 2,
-      demos: [
-        { slug: 'older', title: 'Older', sourceDir: 'apps/older', visibility: 'unlisted', home: null, links: [] },
-      ],
-    }),
+    '.gitignore': 'coverage/\n',
+    'apps.registry.json': json({ demos: [{ slug: 'older', title: 'Older' }] }),
     'shares.json': json({ shares: [OLD_SHARE] }),
     'apps/older/index.html': '<!doctype html><head></head>older',
-    'scripts/createReviewAlbum.mjs': ALBUM_SCRIPT,
-    'scripts/createStaticApp.mjs': APP_SCRIPT,
-    'scripts/shareToken.mjs': SHARE_SCRIPT,
-    'scripts/check.mjs': CHECK_SCRIPT,
-    'scripts/staticDeploy.mjs': '',
+    'scripts/preview.mjs': PREVIEW_SCRIPT,
   });
   gitIn(checkout, ['add', '-A']);
   gitIn(checkout, ['commit', '-q', '-m', 'chore: start the site']);
@@ -146,25 +129,9 @@ export function createSiteFixture(root) {
   }
 
   async function serve(address) {
-    let respond = (body, status = 200, headers = {}) => {
-      let response = new Response(body, { status, headers });
-      Object.defineProperty(response, 'url', { value: address });
-      return response;
-    };
-    let route = decodeURIComponent(new URL(address).pathname);
-    if (route === '/apps.registry.json') {
-      return respond(JSON.stringify({ demos: read('apps.registry.json').demos.filter(demo => demo.visibility === 'public') }));
-    }
-    let [, token, slug, file] = route.match(/^\/p\/([^/]+)\/([^/]+)\/(.*)$/) ?? [];
+    let [, token, slug, file] = decodeURIComponent(new URL(address).pathname).match(/^\/p\/([^/]+)\/([^/]+)\/(.*)$/) ?? [];
     let share = read('shares.json').shares.find(item => item.token === token && !item.revoked && item.demos.includes(slug));
-    if (!share) return respond('missing', 404);
-    try {
-      let body = show(`apps/${slug}/${file || 'index.html'}`);
-      let page = !file || file.endsWith('.html');
-      return respond(page ? body.toString('utf8').replace('<head>', '<head>\n<meta name="robots" content="noindex">') : body, 200, { 'x-robots-tag': 'noindex, nofollow' });
-    } catch {
-      return respond('missing', 404);
-    }
+    return share ? new Response(show(`apps/${slug}/${file || 'index.html'}`)) : new Response('missing', { status: 404 });
   }
 
   return {
@@ -179,9 +146,9 @@ export function createSiteFixture(root) {
     settings: {
       enabled: true,
       checkout,
-      repository: bare,
       branch: 'main',
-      siteUrl: 'https://previews.example.com',
+      command: ['node', 'scripts/preview.mjs'],
+      paths: ['apps/{slug}/', 'apps.registry.json', 'shares.json'],
     },
   };
 }

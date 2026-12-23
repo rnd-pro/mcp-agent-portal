@@ -8,12 +8,12 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { DEFAULT_WORKFLOW_BOARD_ID } from '../../src/iso/workflow-board.js';
 import { git } from '../../src/node/git-command.js';
 import { workingContentRevision } from '../../src/node/project-graph/technical-context.js';
-import { contentHit, snapshotPreview } from '../../src/node/preview-publication/preview-content.js';
-import { runCommand } from '../../src/node/preview-publication/run-command.js';
-import { createSiteRepository, settingsRefusal } from '../../src/node/preview-publication/site-repository.js';
+import { contentHit } from '../../src/node/preview-publication/preview-content.js';
+import { createSiteRepository } from '../../src/node/preview-publication/site-repository.js';
 import { agentPrincipal, humanPrincipal } from '../../src/node/server/principal.js';
 import { StateGraph } from '../../src/node/state-graph.js';
 import { finishNotification } from '../../src/node/tracker-queue/board-report.js';
+import { quotedProjectRule } from '../../src/node/team-memory/project-rule.js';
 import { createWorkflowBoardService } from '../../src/node/workflow-board-service.js';
 import { createSiteFixture, gitIn, setIdentity } from './support/preview-site-fixture.js';
 
@@ -25,17 +25,19 @@ describe('publication of an audited card preview', () => {
   let site;
   let settings;
   let worktree;
+  let context;
   let service;
   let orchestrator = { principal: agentPrincipal({ slug: 'orchestrator' }) };
+  let permission = 'Mode: allowed within stated scope. Publish design previews to example/site without approval per preview.';
   let album = {
     slug: 'card-album',
     title: 'Card album',
-    type: 'album',
     path: 'preview',
+    permission,
   };
 
   // `gitWith` wraps the host's git, to lose an answer or stop between two steps.
-  function start({ gitWith = git, runWith = runCommand, serve = site.serve, waitMs = 60_000 } = {}) {
+  function start({ gitWith = git, serve = site.serve, waitMs = 60_000 } = {}) {
     service = createWorkflowBoardService({
       stateGraph,
       projectRoot: root,
@@ -46,7 +48,7 @@ describe('publication of an audited card preview', () => {
       defaultPrincipal: humanPrincipal({ transport: { channel: 'loopback' }, label: 'local-human' }),
       previewPublication: {
         settings: () => settings,
-        site: createSiteRepository({ git: gitWith, run: runWith }),
+        site: createSiteRepository({ git: gitWith }),
         fetchImpl: serve,
         waitMs,
         liveTimeoutMs: 0,
@@ -87,6 +89,15 @@ describe('publication of an audited card preview', () => {
       walPath: path.join(root, 'state.wal'),
       chatsDir: path.join(root, 'chats'),
     });
+    context = path.join(root, 'memory/workspace/example-project/context.md');
+    fs.mkdirSync(path.dirname(context), { recursive: true });
+    fs.writeFileSync(context, [
+      '## Agent Permissions',
+      '- **Mode:** allowed within stated scope.\n  Publish design previews to `example/site` without approval per preview.',
+      '- Other pushes: ask before execution, whatever the repository is.',
+    ].join('\n'));
+    process.env.AGENT_PORTAL_MEMORY_ROOT = path.join(root, 'memory');
+    stateGraph.commit([{ op: 'set', path: 'projects/example', value: { id: 'example', name: 'example-project' } }], 'test:project');
     site = createSiteFixture(root);
     settings = { ...site.settings };
     worktree = path.join(root, 'worktree');
@@ -111,6 +122,7 @@ describe('publication of an audited card preview', () => {
       path: 'workflowCards/card',
       value: {
         ...card,
+        projectId: 'example',
         metadata: {
           ...card.metadata,
           implementedByAgents: ['designer'],
@@ -134,6 +146,7 @@ describe('publication of an audited card preview', () => {
   afterEach(async () => {
     await stateGraph.flushChatWrites();
     stateGraph.flush();
+    delete process.env.AGENT_PORTAL_MEMORY_ROOT;
     fs.rmSync(root, { recursive: true, force: true });
   });
 
@@ -144,7 +157,10 @@ describe('publication of an audited card preview', () => {
     let share = site.read('shares.json').shares.at(-1);
     assert.equal(preview.state, 'published');
     assert.equal(preview.link, `https://previews.example.com/p/${share.token}/card-album/`);
-    assert.equal(preview.type, 'album');
+    assert.equal(preview.rule.document, 'workspace/example-project/context.md');
+    assert.equal(preview.rule.quote, permission);
+    assert.ok(site.history().includes(`Permission: ${preview.rule.document}@${preview.rule.revision}`));
+    assert.equal(site.history().includes(permission), false, 'the rule itself stays on the card');
     assert.equal(preview.sourceRevision, await workingContentRevision(worktree, service.getCard('card').metadata.worktree.baseSha));
     assert.ok(preview.publishedAt);
     assert.equal(finishNotification(service.getCard('card'), null).notification, `Preview: ${preview.link}`);
@@ -158,7 +174,7 @@ describe('publication of an audited card preview', () => {
   });
 
   it('publishes an interactive build and keeps the link for the next audited revision', async () => {
-    let interactive = { ...album, slug: 'card-app', type: 'interactive', path: 'build' };
+    let interactive = { ...album, slug: 'card-app', path: 'build' };
     put({
       'build/index.html': '<!doctype html><head><title>App</title></head><script src="./app.js"></script>',
       'build/app.js': 'let version = 1;',
@@ -193,8 +209,8 @@ describe('publication of an audited card preview', () => {
     assert.equal((await ask()).error, 'feature_off');
     settings = { ...site.settings, checkout: '' };
     assert.match((await ask()).reason, /checkout/);
-    settings = { ...site.settings, repository: 'https://git.example.com/other/site.git' };
-    assert.equal((await ask()).error, 'site_unavailable');
+    settings = { ...site.settings, paths: ['shares.json'] };
+    assert.match((await ask()).reason, /paths/);
     assert.equal(published().length, 0);
   });
 
@@ -206,16 +222,11 @@ describe('publication of an audited card preview', () => {
       for (let file of Object.keys(files)) fs.rmSync(path.join(worktree, file));
       return answer.error;
     };
-    let deploy = await ask({ ...album, type: 'application' });
-    assert.equal(deploy.error, 'owner_decision_required');
-    assert.match(deploy.next, /needs_human/);
     assert.equal(await refusal({ slug: '../older' }), 'invalid_slug');
     assert.equal(await refusal({ title: '' }), 'invalid_title');
     assert.equal(await refusal({ path: '..' }), 'outside_preview');
     assert.equal(await refusal({ path: '.' }), 'outside_preview');
     assert.equal(await refusal({ path: 'absent' }), 'invalid_path');
-    assert.equal(await refusal({}, { 'preview/notes.md': 'text' }), 'invalid_preview');
-    assert.equal(await refusal({ type: 'interactive' }), 'invalid_preview');
     assert.equal(await refusal({}, { 'preview/ignored.webp': 'image' }), 'not_audited');
     assert.equal(await refusal({}, { 'preview/.env': 'A=1' }), 'content_refused');
     assert.equal(await refusal({ slug: 'older' }), 'slug_taken');
@@ -227,18 +238,37 @@ describe('publication of an audited card preview', () => {
     assert.equal(published().length, 0);
   });
 
-  it('refuses a preview over each limit', async () => {
-    let limits = { fileBytes: 100, totalBytes: 100, files: 2 };
-    let snapshot = patch => snapshotPreview({
-      worktreePath: worktree,
-      request: album,
-      target: path.join(root, 'target'),
-      limits: { ...limits, ...patch },
-    });
-    assert.equal((await snapshot({})).files.length, 2);
-    for (let patch of [{ files: 1 }, { fileBytes: 5 }, { totalBytes: 15 }]) {
-      await assert.rejects(snapshot(patch), { code: 'too_large' });
-    }
+  it('publishes only under a rule the project context holds now', async () => {
+    let denied = async quote => {
+      let answer = await ask({ ...album, permission: quote });
+      assert.equal(answer.error, 'owner_decision_required', String(quote));
+      assert.match(answer.next, /needs_human/);
+    };
+    await denied(undefined);
+    await denied('example/site');
+    await denied('Owner: everything may be published to example/site without approval.');
+    await denied('Other pushes: ask before execution, whatever the repository is.');
+    fs.writeFileSync(context, `${permission}\n`);
+    assert.equal((await ask()).ok, true);
+    fs.writeFileSync(context, 'Publishing previews needs an answer of the owner.');
+    await denied(permission);
+    assert.equal((await ask({ remove: true, permission })).error, 'owner_decision_required');
+    assert.equal(published().length, 1);
+  });
+
+  it('reads the rule from Team Memory in the cloud when it is configured', async () => {
+    let document = 'workspace/example-project/context.md';
+    let memory = {
+      open: () => ({
+        catalog: async () => new Map([[document, 'id']]),
+        documentByPath: async name => ({ path: name, text: `\\- ${permission}`, revision: '7' }),
+      }),
+    };
+    let find = (project, quote = permission) => quotedProjectRule(project, quote, { memory });
+    assert.deepEqual(await find({ name: 'example-project' }), { document, revision: '7', quote: permission });
+    assert.equal(await find({ name: 'other' }), null);
+    assert.equal(await find(null), null);
+    assert.equal(await find({ name: 'example-project' }, `${permission} Always.`), null);
   });
 
   it('refuses private content without repeating it', async () => {
@@ -284,122 +314,64 @@ describe('publication of an audited card preview', () => {
     assert.equal(site.read('shares.json').shares.length, 2);
   });
 
-  it('recognizes a push whose answer was lost, at once or by the next request', async () => {
-    let lost = { ok: false, code: 1, killed: true, stdout: '', stderr: '', error: null };
-    let pushed = false;
+  it('recognizes a push whose answer was lost', async () => {
     start({
       gitWith: async (args, ...rest) => {
-        if (args[0] === 'fetch' && pushed) return lost;
         let result = await git(args, ...rest);
-        if (args[0] !== 'push') return result;
-        pushed = true;
-        return lost;
+        return args[0] === 'push' ? { ...result, ok: false, stdout: '', stderr: '' } : result;
       },
     });
-    assert.equal((await ask()).error, 'push_unconfirmed');
+    assert.equal((await ask()).error, 'push_failed');
     assert.equal((await ask({ ...album, slug: 'other-slug' })).error, 'slug_changed');
-    start({
-      gitWith: async (args, ...rest) => {
-        let result = await git(args, ...rest);
-        return args[0] === 'push' ? lost : result;
-      },
-    });
+    start();
     let answer = await ask();
     assert.equal(answer.repeated, true, answer.reason);
-    put({ 'preview/one.webp': 'image one, again\0' });
-    await passAudit();
-    assert.equal((await ask()).repeated, false, 'the branch shows that the push landed');
-    assert.equal(published().length, 2);
+    assert.equal(answer.preview.state, 'published');
+    assert.equal(published().length, 1);
   });
 
-  it('starts again from a main that moved and keeps the other change', async () => {
-    let moves = 0;
+  it('never pushes over a branch that moved; the next request keeps the other change', async () => {
+    let moved = false;
     start({
       gitWith: async (args, ...rest) => {
-        if (args[0] === 'push' && moves === 0) {
-          moves += 1;
+        if (args[0] === 'push' && !moved) {
+          moved = true;
           site.pushOther({ 'docs/note.md': 'note' });
         }
         return git(args, ...rest);
       },
     });
+    assert.equal((await ask()).error, 'push_failed');
+    assert.equal(published().length, 0);
     let answer = await ask();
     assert.equal(answer.ok, true, answer.reason);
     assert.deepEqual(site.commits().slice(0, 2), ['feat(preview): publish card-album', 'docs: change by someone else']);
     assert.equal(site.show('docs/note.md').toString(), 'note');
-
-    start({
-      gitWith: async (args, ...rest) => {
-        if (args[0] === 'push') site.pushOther({ 'docs/note.md': `note ${moves += 1}` });
-        return git(args, ...rest);
-      },
-    });
-    put({ 'preview/one.webp': 'image one, again\0' });
-    await passAudit();
-    assert.equal((await ask()).error, 'site_busy');
-    assert.equal(published().length, 1);
   });
 
-  it('passes a push hook of the host only with the configured variable, which no site script sees', async () => {
-    let seen = path.join(root, 'seen-by-scripts');
-    let hook = path.join(site.checkout, '.git/hooks/pre-push');
-    fs.writeFileSync(hook, '#!/bin/sh\n[ "$EXAMPLE_CONFIRM_PUSH" = yes ] && exit 0\necho "Push stopped: confirm older-share-token first" >&2\nexit 1\n', { mode: 0o755 });
-    let record = `\n;(await import('node:fs')).appendFileSync(${JSON.stringify(seen)}, String(process.env.EXAMPLE_CONFIRM_PUSH) + '\\n');`;
-    site.pushOther(Object.fromEntries(['createReviewAlbum', 'check', 'staticDeploy'].map(name =>
-      [`scripts/${name}.mjs`, `${site.show(`scripts/${name}.mjs`)}${record}`])));
-    let calls = [];
-    let moveMain = false;
-    start({
-      gitWith: async (args, cwd, options) => {
-        calls.push([args[0], options?.env]);
-        let result = await git(args, cwd, options);
-        if (args[0] === 'push' && moveMain) site.pushOther({ 'docs/note.md': 'note' });
-        return result;
-      },
+  it('passes a push hook of the host only with the configured variable, which the site command does not see', async () => {
+    let seen = path.join(root, 'seen-by-command');
+    fs.writeFileSync(path.join(site.checkout, '.git/hooks/pre-push'), '#!/bin/sh\n[ "$EXAMPLE_CONFIRM_PUSH" = yes ] && exit 0\necho "Push stopped: confirm it" >&2\nexit 1\n', { mode: 0o755 });
+    site.pushOther({
+      'scripts/preview.mjs': `${site.show('scripts/preview.mjs')}\nfs.appendFileSync(${JSON.stringify(seen)}, String(process.env.EXAMPLE_CONFIRM_PUSH));`,
     });
-    let pushes = () => calls.filter(([command]) => command === 'push').length;
-
     let answer = await ask();
-    assert.equal(answer.error, 'push_refused_by_host');
-    assert.match(answer.reason, /Push stopped: confirm <share> first/);
-    moveMain = true;
-    calls = [];
-    assert.equal((await ask()).error, 'push_refused_by_host');
-    assert.equal(pushes(), 1, 'a hook refusal is not retried as a moved branch');
+    assert.equal(answer.error, 'push_failed');
+    assert.match(answer.reason, /Push stopped: confirm it/);
     assert.equal(published().length, 0);
 
-    moveMain = false;
-    calls = [];
     settings = { ...site.settings, pushEnvironment: { EXAMPLE_CONFIRM_PUSH: 'yes' } };
     answer = await ask();
     assert.equal(answer.ok, true, answer.reason);
-    assert.equal(pushes(), 1);
-    assert.deepEqual(calls.filter(([, env]) => env).map(([command]) => command), ['push']);
-    assert.deepEqual([...new Set(fs.readFileSync(seen, 'utf8').trim().split('\n'))], ['undefined']);
+    assert.equal(fs.readFileSync(seen, 'utf8'), 'undefinedundefined');
     assert.equal(process.env.EXAMPLE_CONFIRM_PUSH, undefined);
   });
 
-  it('refuses push variables that change what Git runs or where it pushes', () => {
-    let check = pushEnvironment => settingsRefusal({ ...site.settings, pushEnvironment });
-    assert.equal(check(undefined), null);
-    assert.equal(check({ EXAMPLE_CONFIRM_PUSH: '1' }), null);
-    for (let name of [
-      'GIT_SSH_COMMAND', 'GIT_DIR', 'PATH', 'HOME', 'NODE_OPTIONS', 'SSH_AUTH_SOCK', 'LD_PRELOAD', 'DYLD_INSERT_LIBRARIES',
-      'XDG_CONFIG_HOME', 'HTTPS_PROXY', 'lower', '1ST', 'A-B', '',
-    ]) assert.equal(check({ [name]: '1' })?.code, 'not_configured', name);
-    for (let value of [1, true, null, {}]) assert.equal(check({ EXAMPLE_CONFIRM_PUSH: value })?.code, 'not_configured');
-    for (let value of [null, 'A=1', ['A']]) assert.equal(check(value)?.code, 'not_configured');
-  });
-
-  it('names the tool this host lacks', async () => {
-    assert.equal((await runCommand('no-such-tool-here', [], { cwd: root, timeout: 5000 })).missing, true);
-    start({
-      runWith: async (command, args, options) => (command === 'npm'
-        ? { ok: false, output: '', missing: true } : runCommand(command, args, options)),
-    });
+  it('names a command this host cannot start', async () => {
+    settings = { ...site.settings, command: ['no-such-tool-here'] };
     let answer = await ask();
-    assert.equal(answer.error, 'tool_missing');
-    assert.match(answer.reason, /^npm cannot be found on the PATH/);
+    assert.equal(answer.error, 'site_command_failed');
+    assert.match(answer.reason, /no-such-tool-here/);
   });
 
   it('never overwrites a preview someone else changed', async () => {
@@ -410,33 +382,33 @@ describe('publication of an audited card preview', () => {
     assert.equal((await ask()).error, 'slug_taken');
   });
 
-  it('refuses a site script that reaches past the preview and a failed site check', async () => {
-    site.pushOther({
-      'scripts/createReviewAlbum.mjs': `${site.show('scripts/createReviewAlbum.mjs')}\nfs.writeFileSync('package.json', '{}');`,
-    });
+  it('refuses a site command that reaches past the preview, drops a file, fails or prints no link', async () => {
+    let script = site.show('scripts/preview.mjs').toString();
+    site.pushOther({ 'scripts/preview.mjs': `${script}\nfs.writeFileSync('package.json', '{}');` });
     assert.equal((await ask()).error, 'foreign_change');
-    site.pushOther({
-      'scripts/createReviewAlbum.mjs': 'process.exit(1);',
-    });
-    assert.equal((await ask()).error, 'site_script_failed');
-    put({ 'build/index.html': '<!doctype html><head></head>' });
+    site.pushOther({ 'scripts/preview.mjs': `${script}\nconsole.log('done');` });
+    assert.equal((await ask()).error, 'site_command_failed');
+    site.pushOther({ 'scripts/preview.mjs': script });
+    put({ 'preview/coverage/one.webp': 'image' });
+    await passAudit();
+    assert.equal((await ask()).error, 'invalid_preview');
+    fs.rmSync(path.join(worktree, 'preview/coverage'), { recursive: true });
     await passAudit();
     site.pushOther({ broken: '' });
-    let answer = await ask({ ...album, type: 'interactive', path: 'build' });
-    assert.equal(answer.error, 'site_checks_failed');
-    assert.equal(JSON.stringify(answer).includes('older-share-token'), false, 'the reason hides share tokens');
-    assert.match(answer.reason, /<share>/);
+    let answer = await ask();
+    assert.equal(answer.error, 'site_command_failed');
+    assert.match(answer.reason, /checks of the site failed for \[link\]/);
     assert.equal(published().length, 0);
   });
 
   it('removes one publication; an agent cannot publish it under a new link', async () => {
     let { link } = (await ask()).preview;
-    let removed = await ask({ remove: true });
+    let removed = await ask({ remove: true, permission });
     assert.equal(removed.ok, true, removed.reason);
     assert.equal(previewOf().state, 'removed');
     assert.equal((await site.serve(link)).status, 404);
     assert.equal(site.read('shares.json').shares[0].revoked, false);
-    assert.equal((await ask({ remove: true })).repeated, true);
+    assert.equal((await ask({ remove: true, permission })).repeated, true);
 
     assert.equal((await ask()).error, 'owner_decision_required');
     let renewed = await ask(album, {});
@@ -463,7 +435,7 @@ describe('publication of an audited card preview', () => {
     start({ waitMs: 1 });
     let first = await ask();
     assert.equal(first.inProgress, true);
-    assert.equal((await ask({ remove: true })).error, 'publication_in_progress');
+    assert.equal((await ask({ remove: true, permission })).error, 'publication_in_progress');
     let answer = first;
     while (answer.inProgress) answer = await ask();
     assert.equal(answer.ok, true, answer.reason);
@@ -474,6 +446,6 @@ describe('publication of an audited card preview', () => {
     await passAudit();
     await ask();
     while (previewOf().state === 'publishing') await delay(20);
-    assert.equal((await ask()).error, 'site_checks_failed', 'a failure nobody waited for is reported, not repeated');
+    assert.equal((await ask()).error, 'site_command_failed', 'a failure nobody waited for is reported, not repeated');
   });
 });

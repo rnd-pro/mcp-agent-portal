@@ -75,7 +75,7 @@ const ACTIONS = {
   },
   commit_card: {
     method: 'commitCardForCard',
-    description: 'Explicitly commit the reviewed manifest of a card worktree on its own branch, using the /commit approval stored by commit_review. Never runs automatically and never merges; the worktree is kept. A card may take several commits, each under a fresh review; retrying an already committed approval returns the recorded commit. After an audit PASS a card with changes waits for the orchestrator: finish it with decision finish (after its commits) or decision no_commit with a reason; the card then closes. The decision is a top-level argument of commit_card, never inside commitReview; a retry without it on a waiting card returns decision_required. With preview it commits nothing in the card worktree: the host publishes the audited preview folder to the configured site and returns its link; read the demo-publication skill and the project Agent Permissions first.',
+    description: 'Explicitly commit the reviewed manifest of a card worktree on its own branch, using the /commit approval stored by commit_review. Never runs automatically and never merges; the worktree is kept. A card may take several commits, each under a fresh review; retrying an already committed approval returns the recorded commit. After an audit PASS a card with changes waits for the orchestrator: finish it with decision finish (after its commits) or decision no_commit with a reason; the card then closes. The decision is a top-level argument of commit_card, never inside commitReview; a retry without it on a waiting card returns decision_required. With preview it commits nothing in the card worktree: the host publishes the audited preview folder to the configured site and returns its link; it needs a standing permission of the project, quoted from its context.md.',
     required: ['cardId'],
     mutates: true,
   },
@@ -587,7 +587,7 @@ export const WORKFLOW_BOARD_TOOLS = [
         },
         preview: {
           type: 'object',
-          description: 'commit_card only, without decision, before the final decision: publish the audited design preview of this card. {slug, title, type, path}: type is album (a folder of PNG, JPEG or WebP images) or interactive (a static build with index.html), path is the folder inside the card worktree. {remove: true} revokes its link. inProgress in the answer means repeat the same call to wait; a later audited revision keeps the link.',
+          description: 'commit_card only, without decision, before the final decision: publish the audited design preview of this card. {slug, title, path, permission}: path is the preview folder inside the card worktree, permission quotes word for word the rule of the project context.md (Agent Permissions) that allows it and names the site repository. The Portal looks the quote up in the current document and records it; without a rule that covers this case, ask the owner. {remove: true, permission} takes the preview off the site. inProgress in the answer means repeat the same call to wait; a later audited revision keeps the link.',
         },
         reason: { type: 'string', description: 'Required for complete_card and a commit_card no_commit decision. Optional for finish.' },
         commitShas: { type: 'array', items: { type: 'string' }, description: 'Optional commit SHAs for reconcile_delivered; each is verified against the repo and the card target branch and recorded as the release record.' },

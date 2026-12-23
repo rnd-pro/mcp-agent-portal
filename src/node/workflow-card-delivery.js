@@ -98,6 +98,7 @@ export function createCardDelivery(deps) {
     sourceForPrincipal,
     textOrNull,
     asObject,
+    projectRuleOf,
     previewPublication,
   } = deps;
   let cardPreview = createCardPreview({
@@ -105,6 +106,7 @@ export function createCardDelivery(deps) {
     cardWorktree,
     cardArtifactRevision,
     auditRefusalOf: card => staleDecision(card),
+    projectRuleOf,
     persistCardMetadata,
     now,
   }, previewPublication);

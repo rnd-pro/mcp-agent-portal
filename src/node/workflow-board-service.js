@@ -62,6 +62,7 @@ import {
 import {
   buildWorkflowMarkdown, parseWorkflowMarkdown, WORKFLOW_MARKDOWN_SCHEMA, workflowMarkdownArtifact,
 } from './workflow-markdown.js';
+import { quotedProjectRule } from './team-memory/project-rule.js';
 import { cloudTeamMemory } from './team-memory/team-memory-agents.js';
 import { readConfig } from './config-store.js';
 import { pluginServices } from './plugins/plugin-services.js';
@@ -13700,6 +13701,7 @@ export function createWorkflowBoardService(opts = {}) {
       sourceForPrincipal,
       textOrNull,
       asObject,
+      projectRuleOf: async (card, quote) => quotedProjectRule(card.projectId ? stateGraph.get(`projects/${card.projectId}`) : null, quote),
       previewPublication,
     };
   }

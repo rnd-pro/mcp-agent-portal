@@ -469,7 +469,7 @@ export function cardEvidence(card) {
     evidence.push({
       kind: 'preview',
       ref: text(preview.link),
-      detail: `${preview.type}, source revision ${preview.sourceRevision}, ${new Date(preview.publishedAt).toISOString()}`,
+      detail: `source revision ${preview.sourceRevision}, permission ${preview.rule.document}@${preview.rule.revision}, ${new Date(preview.publishedAt).toISOString()}`,
     });
   }
   for (let [phase, record] of Object.entries(metadata.technicalContext ?? {})) {
