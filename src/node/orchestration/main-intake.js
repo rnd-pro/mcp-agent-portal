@@ -554,8 +554,17 @@ export function createMainIntake({
       body: statusAnswer(task, task.revision, task.claimedStatus ?? task.status) + rowText(task, edited ? contextFields : []),
       replyId,
       revision: task.revision,
+      edited,
     };
-    if (closed || task.asksToRun) recipientsOf(card, task, answer);
+    // After an interruption the card already has the new text: the stored decision still knows it as an edit.
+    if (closed || task.asksToRun) {
+      let decided = recipientsOf(card, task, answer);
+      answer = {
+        ...answer,
+        body: decided.text,
+        edited: decided.edited,
+      };
+    }
     if (task.revision > (tracker.revision ?? 0)) {
       let applied = await service.applyInputRevision({
         cardId: card.id,
@@ -573,6 +582,9 @@ export function createMainIntake({
     if ((held && !hasLiveRun(card)) || (task.asksToRun && (reviewed || needsAnswer(card)))) {
       relayAnswer(card, task, answer);
       card = cardOrNull(card.id) ?? card;
+    } else if (task.asksToRun && answer.edited) {
+      // The card itself needs no reply, for instance while another card below works.
+      answerBelow(card, task, answer);
     }
     return {
       card,

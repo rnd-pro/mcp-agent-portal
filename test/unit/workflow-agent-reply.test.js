@@ -58,17 +58,56 @@ describe('a reply of an agent', () => {
     assert.equal(harness.turns('b').length, runs + 1);
   });
 
-  it('does not end a stop at the restart limit', async () => {
-    let harness = await childAnswered(UNDECIDED);
+  // The board stopped the card itself, or also after a question.
+  async function stopped(text, cause) {
+    let harness = await childAnswered(text);
     harness.patchCard('b', {}, {
       orchestratorBlock: {
-        cause: 'restart_cap',
+        cause,
         at: 1,
-        detail: 'Stopped twice.',
+        detail: 'Stopped.',
       },
     });
-    reply(harness, AGENT);
+    return harness;
+  }
+
+  for (let cause of ['restart_cap', 'undecided', 'run_limit']) {
+    it(`and its other actions still manage a card the board stopped: ${cause}`, async () => {
+      let calls = {
+        change: ({ service }) => service.updateWorkItem({ cardId: 'b', patch: { body: 'Smaller.' } }, AGENT),
+        close: ({ service }) => service.retireWorkItem({ cardId: 'b' }, AGENT),
+        replace: ({ service }) => service.decomposeWorkItem({ cardId: 'task', childColumnId: 'backlog', childItems: [item('c', 'shop')] }, AGENT),
+        delete: ({ service }) => service.deleteWorkItem({ cardId: 'b' }, AGENT),
+      };
+      for (let [name, call] of Object.entries(calls)) {
+        let result = await call(await stopped(UNDECIDED, cause));
+        assert.equal(result.ok, true, `${name}: ${JSON.stringify(result.failures ?? result.reason)}`);
+      }
+      let harness = await stopped(UNDECIDED, cause);
+      let runs = harness.turns('b').length;
+      assert.ok(reply(harness, AGENT, { body: 'Take variant 2.' }).returnEventId);
+      await harness.tick();
+      assert.equal(harness.turns('b').length, runs + 1, 'the instruction starts it again');
+      assert.equal(harness.card('b').metadata.humanAnswer, undefined);
+    });
+  }
+
+  it('does not touch a card that has a question and a stop', async () => {
+    let harness = await stopped(ASKS, 'restart_cap');
+    assert.equal(reply(harness, AGENT).resolved, false);
+    assert.equal(harness.service.deleteWorkItem({ cardId: 'b' }, AGENT).failures[0].gate, 'owner_question');
     assert.equal(harness.card('b').metadata.orchestratorBlock.cause, 'restart_cap');
+  });
+
+  it('does not touch a card in an approval step that is also stopped', async () => {
+    let harness = await stopped(UNDECIDED, 'restart_cap');
+    harness.patchCard('b', {}, {
+      awaitingHuman: {
+        stage: harness.card('b').columnId,
+        at: 1,
+      },
+    });
+    assert.equal(harness.service.deleteWorkItem({ cardId: 'b' }, AGENT).failures[0].gate, 'owner_question');
   });
 
   it('sent before the question does not answer it', async () => {

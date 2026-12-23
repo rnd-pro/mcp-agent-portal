@@ -10539,26 +10539,27 @@ export function createWorkflowBoardService(opts = {}) {
     return cardWorktree(card) ? `${EXECUTOR_SAFETY_BLOCK}\n\n${OUTPUT_FILES_RULE}` : EXECUTOR_SAFETY_BLOCK;
   }
 
-  // The parent of each card a decompose call created, as the board recorded it. A card edit can set parentCardId and
-  // metadata.rootCardId, so they prove nothing here; a card later moved to another parent or project has no link.
-  function recordedParents() {
-    let parents = new Map();
+  // How each card a decompose call created began, as the board recorded it. A card edit can set parentCardId and
+  // metadata.rootCardId, so they prove nothing here.
+  function recordedLinks() {
+    let links = new Map();
     for (let event of Object.values(getCollection(stateGraph, 'workflowTransitions'))) {
       if (event.eventType !== 'decomposition') continue;
       for (let effect of event.sideEffects ?? []) {
-        if (effect.type !== 'child_card_created') continue;
-        let child = stateGraph.get(`workflowCards/${effect.cardId}`);
-        if (child?.parentCardId !== effect.parentCardId || child.createdAt !== event.createdAt) continue;
-        if (effect.projectId !== undefined && effect.projectId !== child.projectId) continue;
-        parents.set(child.id, effect.parentCardId);
+        if (effect.type === 'child_card_created') links.set(effect.cardId, { ...effect, createdAt: event.createdAt });
       }
     }
-    return parents;
+    return links;
   }
 
-  function recordedAbove(cardId, parents) {
+  // The cards above a card by these links. A card moved to another parent or project has none; one between it and the
+  // task may be gone or moved without cutting the card off.
+  function recordedAbove(card, links) {
+    let link = links.get(card.id);
+    if (!link || link.parentCardId !== card.parentCardId || link.createdAt !== card.createdAt
+      || (link.projectId !== undefined && link.projectId !== card.projectId)) return [];
     let above = [];
-    for (let id = parents.get(cardId); id && !above.includes(id); id = parents.get(id)) above.push(id);
+    for (; link && !above.includes(link.parentCardId); link = links.get(link.parentCardId)) above.push(link.parentCardId);
     return above;
   }
 
@@ -10568,17 +10569,18 @@ export function createWorkflowBoardService(opts = {}) {
    * @returns {object[]}
    */
   function openTaskCards(cardId) {
-    let parents = recordedParents();
-    return allCardsBelow(cardId, { open: true }).filter(card => recordedAbove(card.id, parents).includes(cardId));
+    let links = recordedLinks();
+    return workCards().filter(card => recordedAbove(card, links).includes(cardId)
+      && !classifyWorkflowGraph(ensureBoard(card.boardId)).isTerminal(card.columnId));
   }
 
   // The cards of the same task, by the recorded links, that closed with declared output files, kept or refused.
   function cardsWithOutputs(card) {
     let kept = workCards().filter(item => item.metadata?.outputs?.dir || item.metadata?.worktree?.retained?.code === 'outputs');
     if (!kept.length) return kept;
-    let parents = recordedParents();
-    let topOf = id => recordedAbove(id, parents).at(-1) ?? id;
-    return kept.filter(item => topOf(item.id) === topOf(card.id));
+    let links = recordedLinks();
+    let topOf = item => recordedAbove(item, links).at(-1) ?? item.id;
+    return kept.filter(item => topOf(item) === topOf(card));
   }
 
   function buildWorkItemPrompt(card, args = {}) {
@@ -11541,11 +11543,15 @@ export function createWorkflowBoardService(opts = {}) {
     return false;
   }
 
-  // An open question or a stop that only a person's answer ends. A column without automatic advance alone is neither.
+  // A question the orchestrator raised, or an approval step: a column that waits for a person, or a card placed in the
+  // decision lane. A stop of the board (a restart, run or resource limit, a lost task) asks nobody.
   function asksPerson(card) {
     let waiting = deriveCardWaiting(ensureBoard(card.boardId), card);
-    return waiting?.reason === 'human' || waiting?.reason === 'hold' && Boolean(card.metadata?.awaitingHuman)
-      || card.metadata?.orchestratorBlock?.cause === RESTART_CAP;
+    if (!waiting) return false;
+    let { awaitingHuman, escalation, orchestratorBlock } = asObject(card.metadata);
+    return Boolean(escalation && normalizeWorkflowEscalationState(escalation).kind === 'needs_human')
+      || Boolean(awaitingHuman?.stage && awaitingHuman.stage === card.columnId)
+      || (waiting.reason === 'human' && !orchestratorBlock);
   }
 
   function waitsForOwner(card) {

@@ -89,6 +89,7 @@ export function createOwnerAnswers({
    * @property {string} body
    * @property {string} replyId
    * @property {number} revision
+   * @property {boolean} [edited] the owner changed the text of the row, not only its status
    * @property {number} [at] when the answer was first seen
    * @property {string|null} [before] the text of the card before the answer; its lines name no card again. Null when it
    *   is unknown: then a name only keeps the answer from a card that is not named
@@ -101,9 +102,9 @@ export function createOwnerAnswers({
    * @param {object} card the card of the row
    * @param {object} task
    * @param {OwnerAnswer} answer
-   * @returns {{given: {cardId: string, askedAt: number}[]}}
+   * @returns {{given: {cardId: string, askedAt: number}[], text: string, edited: boolean}}
    */
-  function recipientsOf(card, task, { body, replyId, revision, at = Infinity, before = card.body ?? '' }) {
+  function recipientsOf(card, task, { body, replyId, revision, edited = false, at = Infinity, before = card.body ?? '' }) {
     let id = journalEventId('decision', `${RECIPIENTS}:${card.id}:${replyId}`);
     let decided = orchestration.journalEvent(id);
     if (decided) return eventRecords(decided, RECIPIENTS)[0];
@@ -116,6 +117,8 @@ export function createOwnerAnswers({
     let recipients = {
       type: RECIPIENTS,
       replyId,
+      text: body,
+      edited,
       given: given.map(item => ({
         cardId: item.id,
         askedAt: askedAt(item),
@@ -124,7 +127,6 @@ export function createOwnerAnswers({
       ...(treePause(card, cardOrNull) ? {
         paused: {
           named: named.clear,
-          text: body,
           source: trackerSource(task, revision),
           at: Number.isFinite(at) ? at : null,
         },
@@ -176,12 +178,12 @@ export function createOwnerAnswers({
       .flatMap(event => eventRecords(event, RECIPIENTS).map(item => ({ ...item, decidedAt: event.createdAt })))
       .filter(item => item.paused)
       .reverse();
-    for (let { replyId, paused, decidedAt } of decisions) {
+    for (let { replyId, text, paused, decidedAt } of decisions) {
       for (let item of cardsAsking(card)) {
         if (!paused.named.includes(item.id) || seen.has(item.id)) continue;
         seen.add(item.id);
         if (askedAt(item) > (paused.at ?? decidedAt)) continue;
-        reply(item, paused.text, `${replyId}:${item.id}`, paused.source, askedAt(item));
+        reply(item, text, `${replyId}:${item.id}`, paused.source, askedAt(item));
         given.push(item);
       }
     }

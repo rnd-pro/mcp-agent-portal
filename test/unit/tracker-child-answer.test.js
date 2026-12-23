@@ -244,6 +244,84 @@ describe('an owner answer for a card below the card of the row', () => {
     assert.deepEqual(repliesTo('kid'), []);
   });
 
+  // The row is claimed again with new notes, and the process stops right after the card took them.
+  async function claimAgainInterrupted(notes) {
+    let [, row] = inputEvent('owner_response', 6, notes);
+    let task = {
+      ...row,
+      cardId: ROOT,
+      revision: 6,
+      fingerprint: 'f6',
+      claimedStatus: 'Ready',
+      asksToRun: true,
+      claim: {
+        token: 'claim-2',
+      },
+    };
+    let { applyInputRevision } = harness.service;
+    harness.service.applyInputRevision = async (...args) => {
+      await applyInputRevision(...args);
+      throw new Error('stopped');
+    };
+    await assert.rejects(harness.dispatcher.start(task), /stopped/);
+    harness.service.applyInputRevision = applyInputRevision;
+    await harness.dispatcher.start(task);
+    await harness.dispatcher.start(task);
+  }
+
+  it('gives the text of a row claimed again to the card it names after an interruption, once', async () => {
+    await childrenAsk('kid', 'other');
+    await claimAgainInterrupted('Child other: use A.');
+    assert.equal(repliesTo('other').length, 1);
+    assert.match(card('other').metadata.humanAnswer.answer, /notes: Child other: use A\./);
+    assert.match(card(ROOT).metadata.humanAnswer.answer, /notes: Child other: use A\./);
+    assert.deepEqual(repliesTo('kid'), []);
+  });
+
+  for (let [name, line, given] of [
+    ['a card that works', 'Child other: also make it blue.', 0],
+    ['the card that asks', 'Child kid: use B.', 1],
+  ]) {
+    it(`gives a text for ${name} in a row claimed again to no other card, while another card works`, async () => {
+      await childrenAsk('kid', 'other');
+      await harness.dispatcher.applyEvent(...inputEvent('owner_response', 5, 'Child other: use A.'));
+      await tick();
+      await claimAgainInterrupted(`Child other: use A.\n${line}`);
+      assert.match(card(ROOT).body, new RegExp(line));
+      assert.equal(repliesTo('kid').length, given);
+    });
+  }
+
+  for (let change of ['deleted', 'moved']) {
+    it(`gives the answer to the asking card when the card between it and the task was ${change} by an agent`, async () => {
+      await childrenAsk('kid', 'other');
+      await harness.dispatcher.applyEvent(...inputEvent('owner_response', 5, 'Child kid: go on.'));
+      await harness.service.decomposeWorkItem({
+        cardId: 'kid',
+        childColumnId: 'ready',
+        childItems: [
+          {
+            id: 'grandkid',
+            title: 'Grandchild',
+            projectId: 'shop',
+            owner: 'orchestrator',
+            acceptanceCriteria: ['Done'],
+          },
+        ],
+      }, AGENT);
+      await tick();
+      await harness.finish('grandkid', 'ESCALATION_KIND: needs_human\nESCALATION_DETAIL: Which one?\nWORKFLOW_RESULT: needs_human');
+      assert.equal(harness.service.cardWaiting('grandkid').reason, 'human');
+      let result = change === 'deleted'
+        ? harness.service.deleteWorkItem({ cardId: 'kid', force: true }, AGENT)
+        : harness.service.updateWorkItem({ cardId: 'kid', patch: { parentCardId: null, metadata: { rootCardId: null } } }, AGENT);
+      assert.equal(result.ok, true, JSON.stringify(result.failures));
+      await harness.dispatcher.applyEvent(...inputEvent('requirement_change', 6, 'grandkid: use B.'));
+      assert.equal(repliesTo('grandkid').length, 1);
+      assert.deepEqual(repliesTo('other'), []);
+    });
+  }
+
   async function writeWhilePaused(notes) {
     harness.editRow('T-1', {
       status: 'Paused',
