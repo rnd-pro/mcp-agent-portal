@@ -16,6 +16,8 @@ const NETWORK_TIMEOUT_MS = 5 * 60_000;
 const COMMAND_TIMEOUT_MS = 30 * 60_000;
 const OUTPUT_LIMIT = 64 * 1024 * 1024;
 const REMOVED = 'removed';
+const COMMAND_VARIABLE = /^(?:PATH|HOME|USER|LANG|TMPDIR|TEMP|SystemRoot)$/;
+const PUSH_VARIABLE = /^(?!GIT_)[A-Z_][A-Z0-9_]*$/i;
 
 /**
  * @typedef {{ enabled: boolean, checkout: string, branch: string, command: string[], paths: string[], pushEnvironment?: Record<string, string> }} PreviewSettings
@@ -31,14 +33,17 @@ export function settingsRefusal(settings) {
   if (settings?.enabled !== true) return new PreviewRefusal('feature_off', 'preview publication is off on this host; the owner turns it on in the settings');
   let isText = value => typeof value === 'string' && value.trim() !== '';
   let isList = value => Array.isArray(value) && value.length > 0 && value.every(isText);
+  let isEnvironment = value => value !== null && typeof value === 'object' && !Array.isArray(value)
+    && Object.entries(value).every(([name, item]) => PUSH_VARIABLE.test(name) && typeof item === 'string');
   let valid = {
     checkout: isText(settings.checkout),
     branch: isText(settings.branch),
     command: isList(settings.command),
     paths: isList(settings.paths) && settings.paths.some(item => item.includes('{slug}')),
+    pushEnvironment: settings.pushEnvironment === undefined || isEnvironment(settings.pushEnvironment),
   };
   let missing = Object.keys(valid).filter(key => !valid[key]);
-  return missing.length ? new PreviewRefusal('not_configured', `preview publication lacks these settings: ${missing.join(', ')}`) : null;
+  return missing.length ? new PreviewRefusal('not_configured', `preview publication lacks these settings, or their value is invalid: ${missing.join(', ')}`) : null;
 }
 
 /**
@@ -94,6 +99,7 @@ export function createSiteRepository({ git = runGit } = {}) {
     ];
     let { stdout } = await runProcessWithWatchdog(program, [...args, request.kind, `--slug=${request.slug}`, ...input], {
       cwd: dir,
+      env: Object.fromEntries(Object.entries(process.env).filter(([name]) => COMMAND_VARIABLE.test(name))),
       collect: true,
       silent: true,
       timeoutMs: COMMAND_TIMEOUT_MS,
@@ -107,11 +113,8 @@ export function createSiteRepository({ git = runGit } = {}) {
     return link;
   }
 
-  async function commitChange(dir, base, allowed, request) {
+  async function commitChange(dir, base, allowed, subject, request) {
     let removal = request.kind === 'remove';
-    let subject = `feat(preview): ${removal ? 'remove' : 'publish'} ${request.slug}`;
-    let messageProblem = commitMessageRefusal({ subject });
-    if (messageProblem) throw new PreviewRefusal('invalid_slug', messageProblem);
     let trailers = [
       `Card: ${request.card}`,
       `Preview: ${request.slug}`,
@@ -131,11 +134,15 @@ export function createSiteRepository({ git = runGit } = {}) {
    * Brings one publication or removal to the site branch, once.
    * @param {PreviewSettings} settings
    * @param {SiteRequest} request
+   * @param {() => Promise<void>} assertAllowed throws when the publication may not be pushed any more
    * @returns {Promise<SiteResult>}
    */
-  async function deliver(settings, request) {
+  async function deliver(settings, request, assertAllowed) {
     let { checkout, branch, pushEnvironment } = settings;
     let { slug, card, link: knownLink } = request;
+    let subject = `feat(preview): ${request.kind} ${slug}`;
+    let messageProblem = commitMessageRefusal({ subject });
+    if (messageProblem) throw new PreviewRefusal('invalid_slug', messageProblem);
     let place = item => item.replaceAll('{slug}', slug);
     let own = settings.paths.filter(item => item.includes('{slug}')).map(place);
     let base = await fetchBranch(settings);
@@ -179,7 +186,8 @@ export function createSiteRepository({ git = runGit } = {}) {
           repeated: true,
         };
       }
-      let commit = await commitChange(dir, base, settings.paths.map(place), request);
+      let commit = await commitChange(dir, base, settings.paths.map(place), subject, request);
+      await assertAllowed();
       let push = await git(['push', '--porcelain', 'origin', `${commit}:refs/heads/${branch}`], dir, {
         timeout: NETWORK_TIMEOUT_MS,
         env: pushEnvironment,

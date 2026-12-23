@@ -116,14 +116,21 @@ changed, commits, pushes without force and opens the link. Implemented in
 
 ### Permission
 
-The permission is a rule in the Agent Permissions of the card's project, in
-`workspace/<project>/context.md` of Team Memory. Agents receive that document
-with the run. `permission` quotes the rule word for word. The host reads the
-current document and refuses the request unless it holds the quote and the quote
-names the site repository as `owner/name`. Removing the rule ends the permission.
-The quote, document and revision are kept on the card; the site commit names
-document and revision. The host does not interpret the rule: the orchestrator and
-the audit judge whether it covers the case.
+The permission is an entry in the section `## Agent Permissions` of
+`workspace/<project>/context.md` in Team Memory, for the card's project. Agents
+receive that document with the run. An entry the host accepts has this form:
+
+```text
+Agent Permissions · Owner <date> · Design previews. Mode: allowed within stated scope. Publish design previews to example/site without approval per preview. Conditions: ... Exclusions: ...
+```
+
+`permission` quotes the whole entry word for word. The host refuses the request
+unless the current document holds that entry, its mode is `allowed within stated
+scope` and the text before `Conditions` and `Exclusions` names exactly the site
+repository as `owner/name`. It checks the entry, the settings and the audit again
+right before the push. The quote, document and revision are kept on the card; the
+site commit names document and revision. What else the entry says is judged by the
+orchestrator and the audit.
 
 ### Settings
 
@@ -151,12 +158,14 @@ The feature is off by default. Turn it on per host in `agent-portal.json`:
 - `pushEnvironment` is optional: variables for the one `git push` of the site
   commit, for a host whose pre-push hook asks for a confirmation, for example
   `{ "EXAMPLE_CONFIRM_PUSH": "1" }`. It only tells the hook that the push is
-  deliberate and replaces no permission. The host's hooks always run.
+  deliberate and replaces no permission. Values are strings, and names starting
+  with `GIT_` are refused. The host's hooks always run.
 
 ### Command of the site
 
 The host runs the command in the root of a fresh checkout without installed
-dependencies:
+dependencies, with only the basic variables of its environment (`PATH`, `HOME`,
+`USER`, `LANG` and the temporary folder):
 
 ```text
 <command> publish --slug=<slug> --title=<title> --source=<folder> --revision=<id>
@@ -173,8 +182,9 @@ dependencies:
 
 ### Behaviour
 
-- The files must be covered by the audited revision. Links, files Git ignores,
-  keys, email addresses, local paths and private document links are refused.
+- The copied bytes must be the audited ones. Symbolic links, files Git ignores or
+  hides with an index flag, keys, email addresses, local paths, local network
+  addresses and private document or share links are refused.
   Text inside images is not read.
 - The site commit names the card and the content hash. A repeated request finds
   it and publishes nothing twice. When the push fails because the branch moved,

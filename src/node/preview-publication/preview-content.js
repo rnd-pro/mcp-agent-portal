@@ -1,8 +1,9 @@
 import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { KEY_PREFIX_RE, TOKEN_SHAPE_RE } from '../chat-events/redaction.js';
+import { KEY_PREFIX_RE, LOCAL_ROOTS, TOKEN_SHAPE_RE } from '../chat-events/redaction.js';
 import { git } from '../git-command.js';
+import { changedFiles, contentRevision } from '../project-graph/technical-context.js';
 import { PUBLIC_CONTENT_PATTERNS } from '../public-content-patterns.js';
 import { isCommitForbiddenPath } from '../workflow-commit-policy.js';
 import { PreviewRefusal } from './preview-refusal.js';
@@ -13,6 +14,7 @@ import { PreviewRefusal } from './preview-refusal.js';
 const TITLE_MAX = 120;
 // The slug becomes a path, a commit trailer and a command argument.
 const SLUG = /^[a-z0-9][a-z0-9-]*$/;
+const CONTROL_BYTES = /[\x01-\x08\x0e-\x1f\x7f]/g;
 const HIDDEN = /(?:^|\/)\./;
 const EMAIL = /(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]{1,64}@([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,})/g;
 // Reserved example domains, and image names such as `icon@2x.png`.
@@ -30,7 +32,22 @@ const CONTENT_RULES = [
   },
   {
     label: 'local absolute path',
-    pattern: /(?<![\w.-])\/(?:Users|home|root|private\/(?:tmp|var)|var\/folders)\/[^\s/"'<>]+\/|\b[A-Za-z]:\\{1,2}Users\\/,
+    pattern: new RegExp(`(?<![\\w.-])/${LOCAL_ROOTS}/[^\\s/"'<>]+/|file:///?${LOCAL_ROOTS}/|(?<![\\w.-])/Volumes/\\w|\\b[A-Za-z]:\\\\{1,2}Users\\\\`),
+  },
+  {
+    // Not every `~/`: minified code negates regular expressions, and bundlers use it as an alias.
+    label: 'home folder path',
+    pattern: /(?<![\w)\]])~\/(?:\.[a-z]{3}|(?:Desktop|Documents|Downloads|Library|Projects)\/)/,
+  },
+  {
+    // A host without a port is common in library code.
+    label: 'local network address',
+    pattern: /\b(?:https?|wss?):\/\/(?:(?:localhost|127\.0\.0\.1|\[::1\]):\d|(?:10|192\.168|172\.(?:1[6-9]|2\d|3[01]))\.\d+\.\d|[\w-]+\.local\b)/i,
+  },
+  {
+    // An id in mixed case or a UUID tells an access link from an article or a module path.
+    label: 'private share link',
+    pattern: /(?:\/p\/(?=[^/]*\d)|https?:\/\/[^\s"'<>]{1,200}\/(?:p|share|chat|artifacts?|project|code)\/)(?:[0-9a-f]{8}-[0-9a-f]{4}-|(?=[\w-]*[a-z])(?=[\w-]*[A-Z])[\w-]{8,}(?:[/"'?#\s<]|$))/,
   },
   {
     label: 'private document link',
@@ -98,19 +115,35 @@ async function previewFolder(root, folder) {
   return path.relative(root, real).split(path.sep).join('/');
 }
 
+// The revision an audit records, with the copied bytes in place of the worktree's. A file the audit was not shown as
+// changed has to be the version of the base commit, and no index flag may hide that it is not.
+async function copiedRevision(root, baseSha, folder, copied, target) {
+  let changed = await changedFiles(root, baseSha);
+  let tracked = await listFiles(root, ['--cached', '-v'], [folder]);
+  let gitDir = await git(['rev-parse', '--absolute-git-dir'], root);
+  let diff = await git([`--git-dir=${gitDir.stdout.trim()}`, `--work-tree=${target}`, '--no-optional-locks', '--literal-pathspecs',
+    'diff', '--name-only', '--no-renames', '-z', String(baseSha), '--', folder], target);
+  if (!diff.ok) throw new PreviewRefusal('worktree_unreadable', 'the copied preview cannot be compared with the audited revision');
+  let differs = diff.stdout.split('\0');
+  let unseen = copied.find(file => !changed.includes(file) && (differs.includes(file) || !tracked.includes(`H ${file}`)));
+  if (unseen) throw new PreviewRefusal('not_audited', `the audit was not shown this version of the file: ${unseen}`);
+  return contentRevision(changed, file => path.join(file.startsWith(`${folder}/`) ? target : root, file));
+}
+
 /**
- * Copies the preview folder to `target` and returns the hash its publication is bound to.
- * @param {{ worktreePath: string, request: ReturnType<typeof previewRequest>, target: string }} input
- * @returns {Promise<string>}
+ * Copies the preview folder into `target`, under the same path, and returns the hash its publication is bound to and the
+ * revision an audit has to have passed.
+ * @param {{ worktreePath: string, baseSha: string, request: ReturnType<typeof previewRequest>, target: string }} input
+ * @returns {Promise<{ contentHash: string, revision: string, folder: string }>}
  */
-export async function snapshotPreview({ worktreePath, request, target }) {
+export async function snapshotPreview({ worktreePath, baseSha, request, target }) {
   let root = await fs.realpath(worktreePath);
   let folder = await previewFolder(root, request.path);
   let [unaudited] = await ignoredFiles(root, [folder]);
   if (unaudited) throw new PreviewRefusal('not_audited', `Git ignores this file, so the audit did not cover it: ${unaudited}`);
 
   let digest = createHash('sha256').update(JSON.stringify([request.slug, request.title]));
-  let copied = 0;
+  let copied = [];
   for (let listed of (await listFiles(root, ['--cached', '--others'], [folder])).sort()) {
     let source = path.join(root, listed);
     let stat = await fs.lstat(source).catch(() => null);
@@ -120,14 +153,20 @@ export async function snapshotPreview({ worktreePath, request, target }) {
     if (!stat.isFile()) throw new PreviewRefusal('outside_preview', `only regular files are published, not a link: ${file}`);
     if (isCommitForbiddenPath(file) || HIDDEN.test(file)) throw new PreviewRefusal('content_refused', `this file is never published: ${file}`);
     let body = await fs.readFile(source);
-    let binary = body.includes(0);
-    let hit = contentHit(file) ?? contentHit(body.toString(binary ? 'latin1' : 'utf8'), { binary });
+    // Without the NUL bytes UTF-16 text reads as plain text, and one such byte hides nothing.
+    let text = body.toString('latin1').replaceAll('\0', '');
+    let binary = (text.match(CONTROL_BYTES)?.length ?? 0) > text.length / 50;
+    let hit = contentHit(file) ?? contentHit(text, { binary });
     if (hit) throw new PreviewRefusal('content_refused', `${file} contains: ${hit}`);
     digest.update(`\0${file}\0${createHash('sha256').update(body).digest('hex')}`);
-    await fs.mkdir(path.dirname(path.join(target, file)), { recursive: true });
-    await fs.writeFile(path.join(target, file), body);
-    copied += 1;
+    await fs.mkdir(path.dirname(path.join(target, listed)), { recursive: true });
+    await fs.writeFile(path.join(target, listed), body);
+    copied.push(listed);
   }
-  if (!copied) throw new PreviewRefusal('invalid_path', 'the preview folder is empty');
-  return digest.digest('hex');
+  if (!copied.length) throw new PreviewRefusal('invalid_path', 'the preview folder is empty');
+  return {
+    contentHash: digest.digest('hex'),
+    revision: await copiedRevision(root, baseSha, folder, copied, target),
+    folder,
+  };
 }

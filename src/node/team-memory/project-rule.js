@@ -4,17 +4,42 @@ import { getTeamMemoryRoot } from '../../../packages/agent-pool-mcp/src/runtime/
 import { projectDocuments, shortHash } from './run-preparation.js';
 import { cloudTeamMemory } from './team-memory-agents.js';
 
-// A standing permission is a sentence the owner wrote into the project context in Team Memory, the document agents
-// receive with every run. An agent that relies on one quotes it, and the host looks the quote up in the current
-// document. The host does not interpret the rule: whether it covers the case is judged by the agent and the audit.
+// A standing permission is an entry the owner wrote into the Agent Permissions section of the project context in Team
+// Memory, the document agents receive with every run. An agent that relies on one quotes it, and the host looks the
+// entry up in the current document. Its mode and its scope are read by the host; whether it covers the case is judged by the agent and the audit.
 
 /** @typedef {{ document: string, revision: string|null, quote: string }} ProjectRule */
 
-const QUOTE_MIN = 40;
+const SECTION = /^#{1,2} Agent Permissions$/;
+const NEXT_SECTION = /^#{1,2} /;
+const ENTRY_START = /^(?:- )?Agent Permissions · /;
+const ENTRY_HEADER = /^(?:- )?Agent Permissions · [^·]* · /;
+const ALLOWED = /^[^.]+\. Mode: allowed within stated scope\. (.+)$/;
+const BEYOND_SCOPE = /\b(?:Conditions|Exclusions):.*$/i;
 
 // Markdown exports differ in escapes, emphasis and line breaks.
 function plain(text) {
   return text.replace(/[\\*`]/g, '').replace(/\s+/g, ' ').trim();
+}
+
+function permissionEntries(text) {
+  let lines = text.split('\n').map(plain);
+  let start = lines.findIndex(line => SECTION.test(line)) + 1;
+  if (!start) return [];
+  let end = lines.findIndex((line, index) => index >= start && NEXT_SECTION.test(line));
+  let entries = [];
+  for (let line of lines.slice(start, end < 0 ? undefined : end)) {
+    if (ENTRY_START.test(line)) entries.push(line);
+    else if (entries.length) entries.push(`${entries.pop()} ${line}`);
+  }
+  return entries.map(entry => plain(entry).replace(ENTRY_HEADER, ''));
+}
+
+function allows(entry, repository) {
+  let scope = entry.match(ALLOWED)?.[1];
+  if (!scope || /\bMode:/i.test(scope)) return false;
+  let name = repository.replace(/[^\w]/g, '\\$&');
+  return new RegExp(`(?<![\\w./-])${name}(?![\\w/-]|\\.\\w)`, 'i').test(scope.replace(BEYOND_SCOPE, ''));
 }
 
 async function projectContext(project, memory, root) {
@@ -38,15 +63,16 @@ async function projectContext(project, memory, root) {
 
 /**
  * @param {{ name?: string|null, path?: string|null }|null} project
- * @param {unknown} quote the rule, word for word
+ * @param {unknown} quote the whole entry, word for word
+ * @param {string} repository `owner/name` the rule has to name
  * @param {{ memory?: ReturnType<typeof cloudTeamMemory>, root?: string|null }} [options] default: the installation's Team Memory
- * @returns {Promise<ProjectRule|null>} null when the project context does not hold the quoted text now
+ * @returns {Promise<ProjectRule|null>} null when the project context holds no such entry now, or it does not allow this repository
  */
-export async function quotedProjectRule(project, quote, { memory = cloudTeamMemory(), root = getTeamMemoryRoot() } = {}) {
-  let wanted = typeof quote === 'string' ? plain(quote) : '';
-  if (wanted.length < QUOTE_MIN) return null;
+export async function quotedProjectRule(project, quote, repository, { memory = cloudTeamMemory(), root = getTeamMemoryRoot() } = {}) {
+  let wanted = typeof quote === 'string' ? plain(quote).replace(ENTRY_HEADER, '') : '';
+  if (!allows(wanted, repository)) return null;
   let context = await projectContext(project, memory, root);
-  return context && plain(context.text).includes(wanted) ? {
+  return context && permissionEntries(context.text).includes(wanted) ? {
     document: context.path,
     revision: context.revision,
     quote: wanted,
