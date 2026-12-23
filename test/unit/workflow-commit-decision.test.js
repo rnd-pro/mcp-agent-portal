@@ -1051,6 +1051,52 @@ describe('audit PASS hands a code card to the orchestrator commit decision', () 
     assert.notEqual(service.getCard('based').columnId, 'done');
   });
 
+  it('keeps the audit when the base takes the untracked file of the card, or a submodule pin the card has too', async () => {
+    createService();
+    let wtPath = await plantAuditedCard('taken');
+    let pinned = path.join(tmpDir, 'pinned');
+    initRepo(pinned);
+    let pins = [headOf(pinned)];
+    for (let name of ['second', 'third']) {
+      gitIn(pinned, ['commit', '-q', '--allow-empty', '-m', name]);
+      pins.push(headOf(pinned));
+    }
+    let base = path.join(tmpDir, 'base-checkout');
+    gitIn(wtPath, ['worktree', 'add', '-q', base, 'main']);
+    let pinOnBase = sha => {
+      gitIn(base, ['update-index', '--add', '--cacheinfo', `160000,${sha},vendor`]);
+      gitIn(base, ['commit', '-q', '-m', 'test: pin']);
+      return headOf(base);
+    };
+    let baseSha = pinOnBase(pins[0]);
+    gitIn(wtPath, ['reset', '-q', '--hard', baseSha]);
+    fs.rmSync(path.join(wtPath, 'vendor'), { recursive: true, force: true });
+    execFileSync('git', ['clone', '-q', pinned, path.join(wtPath, 'vendor')]);
+    let useOnCard = sha => gitIn(path.join(wtPath, 'vendor'), ['checkout', '-q', sha]);
+    useOnCard(pins[1]);
+    fs.writeFileSync(path.join(wtPath, 'added.js'), 'audited\n');
+    let revision = () => workingContentRevision(wtPath, baseSha, headOf(base));
+    let audited = await revision();
+
+    fs.writeFileSync(path.join(base, 'added.js'), 'audited\n');
+    gitIn(base, ['add', 'added.js']);
+    gitIn(base, ['commit', '-q', '-m', 'test: the same file']);
+    assert.equal(await revision(), audited, 'identical bytes are no drift');
+    fs.writeFileSync(path.join(base, 'added.js'), 'other\n');
+    gitIn(base, ['commit', '-q', '-am', 'test: other bytes']);
+    assert.notEqual(await revision(), audited);
+    gitIn(base, ['reset', '-q', '--hard', 'HEAD~1']);
+
+    pinOnBase(pins[1]);
+    assert.equal(await revision(), audited, 'the base took the pin of the card');
+    pinOnBase(pins[2]);
+    assert.notEqual(await revision(), audited, 'the base moved the pin elsewhere');
+    useOnCard(pins[0]);
+    let unpinned = await revision();
+    gitIn(base, ['reset', '-q', '--hard', 'HEAD~1']);
+    assert.equal(await revision(), unpinned, 'a pin the card does not change is other work');
+  });
+
   it('gives a decided card back to the orchestrator once its artifact changed', async () => {
     createService();
     let wtPath = await decideInOrchestrateColumn('drifted');

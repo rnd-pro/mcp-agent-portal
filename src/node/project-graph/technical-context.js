@@ -12,6 +12,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { git } from '../git-command.js';
+import { baseDrift } from './base-drift.js';
 import { findConsumers } from './consumers.js';
 import { isSourceFile, scopePath } from './skeleton-focus.js';
 
@@ -162,31 +163,6 @@ export async function workingContentRevision(checkout, baseSha, baseHead = null)
   let files = await changedFiles(checkout, base.stdout.trim());
   let drift = await baseDrift(checkout, { baseSha, baseHead, files });
   return drift && contentRevision(files, file => path.join(checkout, file), drift);
-}
-
-/**
- * The given files that the base changed after the fork point, with the content the base holds now. A file the base holds
- * exactly as the checkout does, such as after the merge of the card's own commit, is no drift.
- *
- * @param {string} checkout
- * @param {{ baseSha: string, baseHead: string|null, files: string[] }} change
- * @returns {Promise<string[]|null>} null when the base cannot be compared
- */
-export async function baseDrift(checkout, { baseSha, baseHead, files }) {
-  if (!baseHead || baseHead === baseSha || !files.length) return [];
-  let options = ['-z', '--no-renames', '--relative', '--ignore-submodules=all'];
-  let moved = await git(['diff', '--raw', '--no-abbrev', ...options, baseSha, baseHead], checkout, { timeout: 15_000 });
-  if (!moved.ok) return null;
-  let fields = moved.stdout.split('\0');
-  let drift = new Map();
-  for (let index = 0; index + 1 < fields.length; index += 2) {
-    if (files.includes(fields[index + 1])) drift.set(fields[index + 1], fields[index].split(' ')[3]);
-  }
-  if (!drift.size) return [];
-  let differs = await git(['diff', '--name-only', ...options, baseHead], checkout, { timeout: 15_000 });
-  if (!differs.ok) return null;
-  let own = new Set(differs.stdout.split('\0'));
-  return [...drift].filter(([file]) => own.has(file)).map(([file, blob]) => `base:${file}:${blob}`).sort();
 }
 
 /**
