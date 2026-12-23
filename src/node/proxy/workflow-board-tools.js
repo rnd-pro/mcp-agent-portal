@@ -42,7 +42,7 @@ const ACTIONS = {
   },
   decompose: {
     method: 'decomposeWorkItem',
-    description: 'Split a broad workflow card into first-class child cards without starting them automatically. The origin idea is NOT auto-copied into children: each child\'s `body` and `context` must be self-contained. Carry any binding proof marker (e.g. COMPLETION_PROOF, RELEASE_AUTH_PACKET) or hard constraint from the origin idea explicitly into the specific child that must satisfy it. Children inherit a stamped metadata.rootCardId pointing at the origin idea and dereference it by reading that root card. Re-decomposable: a re-engaged orchestrator (re-woken on a child\'s routed intermediate return) may decompose ANOTHER wave instead of rework/reject/needs_human — each decompose bumps the parent\'s monotonic metadata.decomposeWaveSeq and mints a FRESH per-wave join (the retired prior-wave join is one-shot), so a later wave\'s completion still wakes the owner exactly once. The always-on per-root convergence cap (automation.rootConvergence) bounds total waves/fan-out/runs so the re-decompose loop always converges; at the cap, keep each card in its stage and send one guarded return to the orchestrator.',
+    description: 'Split a broad workflow card into first-class child cards without starting them automatically. The origin idea is NOT auto-copied into children: each child\'s `body` and `context` must be self-contained. Carry any binding proof marker (e.g. COMPLETION_PROOF, RELEASE_AUTH_PACKET) or hard constraint from the origin idea explicitly into the specific child that must satisfy it. Children inherit a stamped metadata.rootCardId pointing at the origin idea and dereference it by reading that root card. A child may carry its own id and a dependsOn list naming a sibling id; it stays blocked until that sibling is done. Re-decomposable: a re-engaged orchestrator (re-woken on a child\'s routed intermediate return) may decompose ANOTHER wave instead of rework/reject/needs_human — each decompose bumps the parent\'s monotonic metadata.decomposeWaveSeq and mints a FRESH per-wave join (the retired prior-wave join is one-shot), so a later wave\'s completion still wakes the owner exactly once. The always-on per-root convergence cap (automation.rootConvergence) bounds total waves/fan-out/runs so the re-decompose loop always converges; at the cap, keep each card in its stage and send one guarded return to the orchestrator.',
     required: ['cardId', 'childItems'],
     mutates: true,
   },
@@ -123,7 +123,7 @@ const ACTIONS = {
   },
   transition: {
     method: 'requestWorkflowTransition',
-    description: 'Move a card through the shared gated transition engine. Entering auto columns can trigger orchestration.',
+    description: 'Move a card through the shared gated transition engine. Entering auto columns can trigger orchestration. An orchestrate run moves its child cards only, into classify, scope or orchestrate columns. Its call carries only action, cardId, runId and toColumnId; runId is required and must name the current run of the orchestrating card, and a runId naming another run is refused. Omit boardId. A linked child in backlog is only queued when its prerequisite is done; move it to a column that starts work on entry, such as ready, to run it in order. A forced move, a move into execute, audit, publish, close or await_human, and any other card are refused.',
     required: ['cardId', 'toColumnId'],
     mutates: true,
   },
@@ -140,7 +140,7 @@ const ACTIONS = {
   },
   link_dependency: {
     method: 'linkDependency',
-    description: 'Add upstream dependency edge(s) to a card. A card with an unsatisfied edge is held blocked until released.',
+    description: 'Add upstream dependency edge(s) to a card. A card with an unsatisfied edge is held blocked until released. An orchestrate run links its own child cards only: the dependent and each upstream must be children of the run card, checked on board state. Its call carries only action, cardId, runId and dependsOn; runId is required and resolved as for transition. Omit boardId. Any other card is refused.',
     required: ['cardId', 'dependsOn'],
     mutates: true,
   },
@@ -511,7 +511,7 @@ export const WORKFLOW_BOARD_TOOLS = [
         view: { type: 'string', enum: ['status', 'queue'], description: 'Projection view for get_board/queue. Use status for compact monitoring, queue for scheduler depth.' },
         includeResolved: { type: 'boolean', description: 'Include resolved recovery records for recovery.' },
         cardId: { type: 'string', description: 'Workflow card/work-item ID.' },
-        runId: { type: 'string', description: 'Current orchestrator run for request_stage.' },
+        runId: { type: 'string', description: 'Current orchestrator run for request_stage, link_dependency and transition by an orchestrate run. Required for request_stage, link_dependency and transition by an orchestrate run; other callers do not need it for these actions. A runId naming another run is refused.' },
         stage: { type: 'string', enum: ['execute', 'audit'], description: 'Requested stage.' },
         plan: { type: 'string', description: 'Complete stage plan, at most 8000 characters.' },
         testingMode: {
@@ -527,7 +527,7 @@ export const WORKFLOW_BOARD_TOOLS = [
         childItems: {
           type: 'array',
           items: { type: 'object' },
-          description: 'Child card definitions for action=decompose. Each child must be self-contained: its `body` and `context` are the only intent the worker sees — the origin idea is never copied in. Put any binding proof marker or hard constraint from the origin idea into the relevant child\'s brief. Children are stamped with metadata.rootCardId (the origin idea) for on-demand dereference.',
+          description: 'Child card definitions for action=decompose. Each child must be self-contained: its `body` and `context` are the only intent the worker sees — the origin idea is never copied in. Put any binding proof marker or hard constraint from the origin idea into the relevant child\'s brief. Children are stamped with metadata.rootCardId (the origin idea) for on-demand dereference. A child may carry its own id and a dependsOn list naming a sibling id; it is held until that sibling is done.',
         },
         columns: {
           type: 'array',
@@ -985,6 +985,7 @@ function serviceArgsForAction(action, args = {}) {
       fromColumnId: args.fromColumnId,
       toColumnId: args.toColumnId,
       mode: args.mode,
+      runId: args.runId,
     });
   }
   if (action === 'enqueue') {
@@ -1005,6 +1006,7 @@ function serviceArgsForAction(action, args = {}) {
     return cleanUndefined({
       ...common,
       dependsOn: args.dependsOn,
+      runId: action === 'link_dependency' ? args.runId : undefined,
     });
   }
   if (action === 'define_column') {
