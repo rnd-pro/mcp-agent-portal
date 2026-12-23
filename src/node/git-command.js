@@ -7,7 +7,7 @@ import { execFile } from 'node:child_process';
 /**
  * @param {string[]} args
  * @param {string} cwd
- * @param {{ timeout?: number, env?: Record<string, string> }} [options] `env` is added to this one command's environment
+ * @param {{ timeout?: number, env?: Record<string, string>|null }} [options] `env` is added to this one command's environment
  * @returns {Promise<{ ok: boolean, code: number|string, killed: boolean, stdout: string, stderr: string, error: Error|null }>}
  */
 export function git(args, cwd, { timeout = 120_000, env } = {}) {

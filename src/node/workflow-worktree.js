@@ -3,6 +3,7 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { git } from './git-command.js';
 import { checkTargetBranch, commitCardManifest } from './workflow-commit-gate.js';
+import { gitlinksOf } from './workflow-commit-submodules.js';
 import { excludeInWorktree, excludeLocalArtifacts } from './workflow-worktree-excludes.js';
 
 export { isGitRepo } from './git-command.js';
@@ -17,14 +18,14 @@ export { runCommitReviewChecks } from './workflow-commit-review.js';
 
 // Per-card git worktree isolation for the autonomous workflow board. Each file-mutating card runs in
 // its own git worktree on a dedicated branch cut from the base ref, so concurrent cards never share an
-// uncommitted working tree. The board commits the worktree to its branch, merges it back into the base,
-// and removes the worktree — all autonomously in autonomous mode. Commits and merges run as the
-// configured git identity (never an identity of the board's own), stage explicit paths, and pass every
-// installed git hook. Card branches are never deleted and nothing is ever pushed: publication beyond
-// the local base branch belongs to a human or the orchestrator that supervises the board. With isolation in force, the
-// file-scope blocker only has to reserve files for a RUNNING run; a finished-but-uncommitted card holds
-// its changes in its OWN tree, invisible to peers, so independent cards run fully in parallel and any
-// real overlap surfaces (serialized) at merge time as a conflict the board escalates to a human.
+// uncommitted working tree. The board provisions the worktree, commits its reviewed manifest to the card
+// branch (commit_card) and reclaims it once the card closes with no work left. Commits run as the configured git
+// identity (never an identity of the board's own), stage explicit paths, and pass every installed git hook.
+// Nothing integrates a card branch into its base and nothing is pushed: mergeWorktree has no caller in the
+// board, so integration stays with the human or the orchestrator that supervises the board. Card branches are
+// never deleted. With isolation in force, the file-scope blocker only has to reserve files for a RUNNING run;
+// a finished-but-uncommitted card holds its changes in its OWN tree, invisible to peers, so independent cards
+// run fully in parallel and any real overlap surfaces at integration time.
 //
 // All operations are async (execFile, never execFileSync) so a slow checkout/merge on a large repo
 // never freezes the reconcile loop or the single-writer ownership heartbeat. Every helper resolves to a
@@ -184,7 +185,18 @@ async function findWorkspaceLinks(repoRoot, nodeModulesPath) {
 // is not the pinned revision, so the pinned commit would be missing, `update` would fail and the card
 // would silently keep the clone-time HEAD, a different source than the project worktree runs against.
 // Best-effort like linkNodeModules: a repo without submodules is a fast no-op.
-async function initSubmodules(repoRoot, worktreePath) {
+// A submodule whose HEAD is the card branch keeps its commit: a retry after a landed submodule commit must not
+// reset it to the old pin, because the card branch then no longer holds the reviewed commit.
+async function heldByBranch(dir, branch) {
+  if (!branch) return false;
+  let hasCheckout = await fs.access(path.join(dir, '.git')).then(() => true, () => false);
+  if (!hasCheckout) return false;
+  let head = await git(['rev-parse', 'HEAD'], dir, { timeout: 5000 });
+  let ref = await git(['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`], dir, { timeout: 5000 });
+  return head.ok && ref.ok && head.stdout.trim() === ref.stdout.trim();
+}
+
+async function initSubmodules(repoRoot, worktreePath, branch) {
   let hasModules = await fs.access(path.join(worktreePath, '.gitmodules')).then(() => true, () => false);
   if (!hasModules) return false;
   let listed = await git(
@@ -192,17 +204,26 @@ async function initSubmodules(repoRoot, worktreePath) {
     worktreePath, { timeout: 5000 },
   );
   let urlOverrides = [];
+  let submodulePaths = [];
   for (let line of listed.ok ? listed.stdout.split('\n') : []) {
     let match = line.match(/^submodule\.(.+)\.path (.+)$/);
     if (!match) continue;
+    submodulePaths.push(match[2]);
     let baseSubmodule = path.join(repoRoot, match[2]);
     let isCheckedOut = await fs.access(path.join(baseSubmodule, '.git')).then(() => true, () => false);
     if (isCheckedOut) urlOverrides.push('-c', `submodule.${match[1]}.url=${baseSubmodule}`);
   }
+  let indexed = await gitlinksOf(worktreePath, submodulePaths);
+  if (!indexed.ok) return false;
+  let toUpdate = [];
+  for (let subPath of indexed.paths) {
+    if (!await heldByBranch(path.join(worktreePath, subPath), branch)) toUpdate.push(subPath);
+  }
+  if (!toUpdate.length) return true;
   let res = await git(
     [
       '-c', 'protocol.file.allow=always', '-c', 'uploadpack.allowAnySHA1InWant=true',
-      ...urlOverrides, 'submodule', 'update', '--init', '--recursive',
+      ...urlOverrides, 'submodule', 'update', '--init', '--recursive', '--', ...toUpdate,
     ],
     worktreePath, { timeout: 300_000 },
   );
@@ -301,7 +322,7 @@ export async function provisionWorktree({
       await linkNodeModules(repoRoot, existing.path);
       await refreshReusableWorktree({ worktreePath: existing.path, branch, baseRef, baseSha });
       await linkNodeModules(repoRoot, existing.path);
-      await initSubmodules(repoRoot, existing.path);
+      await initSubmodules(repoRoot, existing.path, branch);
       await excludeWorktreeRoot(repoRoot, worktreeRoot);
       return { ok: true, path: await realpathOrResolve(existing.path), branch, baseRef, baseSha, reused: true };
     }
@@ -332,7 +353,7 @@ export async function provisionWorktree({
   await excludeWorktreeRoot(repoRoot, worktreeRoot);
   if (owner) await markWorktreeOwner(worktreePath, owner);
   await linkNodeModules(repoRoot, worktreePath);
-  await initSubmodules(repoRoot, worktreePath);
+  await initSubmodules(repoRoot, worktreePath, branch);
   return { ok: true, path: await realpathOrResolve(worktreePath), branch, baseRef, baseSha, reused: false };
 }
 
