@@ -1869,6 +1869,9 @@ export function createWorkflowBoardService(opts = {}) {
       if (id) card.metadata[key] = id;
       else delete card.metadata[key];
     }
+    // A corrected card may start again.
+    if (current?.metadata?.orchestratorBlock?.cause === 'reengagement_cap' && current.metadata.routeRefusal?.kind === 'start'
+      && startInputOf(card) !== startInputOf(current)) releaseOrchestratorBlock(card.metadata);
 
     // Board-driven column authority (S5 carry-over). The iso normalizer is board-agnostic, so the
     // board's own column set is the authority here: a card may land in any default or
@@ -2931,10 +2934,11 @@ export function createWorkflowBoardService(opts = {}) {
     let retries = waiting?.reason === 'backoff' && waiting.dueAt
       && normalizeWorkflowBoardAutomation(board.automation).recovery === 'auto';
     if (retries || liveQueueEntryForCard(board.id, card.id)) return { proof: 'works' };
-    if (review === 'unverified' || now() - card.updatedAt < gap) return { proof: 'gap' };
+    if (review === 'unverified' || now() - lastWorkAt(card, runs) < gap) return { proof: 'gap' };
     let stopped = waiting?.reason === 'guard' ? waiting.message : card.blockers?.join(' ');
     let undecided = waiting?.reason === 'commit_decision' ? 'Its audit passed, but nobody decided on the commit.' : null;
-    let failed = waiting?.reason === 'backoff' ? card.metadata.escalation.detail : null;
+    let failed = waiting?.reason === 'backoff' ? card.metadata.escalation.detail
+      : startFailures(runs).length ? `Its last start failed: ${startFailures(runs)[0].error ?? 'unknown error'}` : null;
     return {
       proof: null,
       upstream: stopped ? [] : openUpstreamOf(board, card),
@@ -2942,6 +2946,25 @@ export function createWorkflowBoardService(opts = {}) {
       reason: stopped || (review ? 'Its independent audit gives no sign of life.' : null) || undecided || failed
         || 'No agent is working on it and nothing is queued.',
     };
+  }
+
+  // When a card last worked, arrived in its column, stopped or began to fail its starts, whose number is limited. Its
+  // `updatedAt` proves nothing: a failed start or a note renews it too.
+  function lastWorkAt(card, runs) {
+    let { enteredColumnAt, orchestratorBlock, independentAudit } = card.metadata ?? {};
+    let worked = runs.filter(run => run.taskIds.length && !RECOVERY_RECORD_STATUSES.has(run.status))
+      .map(run => run.completedAt ?? run.startedAt);
+    let failing = startFailures(runs).at(-1)?.startedAt;
+    return Math.max(...[card.createdAt, enteredColumnAt, orchestratorBlock?.at, independentAudit?.completedAt, failing, ...worked]
+      .map(at => Number(at) || 0));
+  }
+
+  // The orchestrator turns that failed before a task started, newest first, since the last one that started or that
+  // stopped the card.
+  function startFailures(runs) {
+    let turns = runs.filter(isOrchestratorRun).reverse();
+    let end = turns.findIndex(run => run.status !== 'failed' || run.taskIds.length || run.routing?.refused);
+    return end < 0 ? turns : turns.slice(0, end);
   }
 
   // What proves that the open independent audit of a card still goes on, or null without one. A reviewer may be silent as
@@ -8047,7 +8070,13 @@ export function createWorkflowBoardService(opts = {}) {
   // Whether a person's reply waits for its turn. One that a running worker took holds only a card whose turn is due.
   function owesTurnForReply(board, card, cardRuns) {
     let due = cardStageAction(board, card) === 'orchestrate';
-    return unreadReplies(card, cardRuns).some(reply => isPersonReply(reply) && (due || !reply.consumedAt));
+    return unreadReplies(card, cardRuns).some(reply => isPersonReply(reply) && (due || !reply.consumedAt || reply.readBy));
+  }
+
+  // Re-engagements without a completed orchestrator turn before automatic retries stop.
+  function reengagementLimit(projectId, maxAttempts = null) {
+    return (maxAttempts ?? groupTolerances('orchestrate').maxAttempts ?? boardDelegationLimits(projectId).maxRetries
+      ?? DEFAULT_ESCALATION_MAX_ATTEMPTS) * 2;
   }
 
   // A recorded decision that cannot close its card gets one turn to settle it; the same turn again would find the same.
@@ -12669,6 +12698,16 @@ export function createWorkflowBoardService(opts = {}) {
     return failures.length ? null : run.stageIntent.stage;
   }
 
+  // What a card's own fields contribute to the start of its turn.
+  function startInputOf({ metadata, ...card }) {
+    let { roleChoice, modelChoice, skillSelections } = asObject(metadata);
+    return JSON.stringify([
+      card.title, card.body, card.acceptanceCriteria, card.context, card.projectId, card.cwd, card.files, card.owner,
+      card.assignedAgent, card.resourceGroup, card.provider, card.model, card.complexity, card.modelAuthorization,
+      card.approvalMode, roleChoice, modelChoice, skillSelections,
+    ]);
+  }
+
   function executionHandoffKey(card, answer, testingMode) {
     let material = JSON.stringify([
       answer.trim(), workRevisionOf(card), card.metadata?.roleChoice?.execute?.agent,
@@ -12724,6 +12763,10 @@ export function createWorkflowBoardService(opts = {}) {
       return `The ${stage} run of ${card.id} did not start: its task text could not be built (${refusal.message}). `
         + 'Correct the named data, then answer on the card.';
     }
+    if (refusal.kind === 'start') {
+      return `The ${stage} run of ${card.id} did not start ${reengagementLimit(card.projectId)} times in a row; automatic retries stopped. `
+        + `Last error: ${refusal.message ?? 'unknown'} Correct the cause, then answer on the card.`;
+    }
     let cause = [refusal.kind, refusal.reason].filter(Boolean).join(' ');
     if (refusal.kind === 'context' && refusal.reason === 'mandatory_context_unavailable') {
       let action = refusal.transient
@@ -12740,8 +12783,8 @@ export function createWorkflowBoardService(opts = {}) {
       + 'authorization, enable the provider, or reject the card.';
   }
 
-  // MAIN has no card above it that could decide on a task text the host cannot build: its owner is asked.
-  function promptQuestionOps(board, card, detail, extraMetadata, principal) {
+  // MAIN has no card above it that could decide on a turn the host cannot start: its owner is asked.
+  function startQuestionOps(board, card, detail, extraMetadata, principal) {
     let ts = now();
     let { metadata, event } = mainQuestion(board, card, principal, detail, 'Reply to try again, or cancel the task.', ts);
     delete metadata.orchestratorTurn;
@@ -13059,6 +13102,7 @@ export function createWorkflowBoardService(opts = {}) {
         returns,
       },
     };
+    let unread = unreadReplies(card, getRunsForCard(card.id));
     let ts = now();
     // A run id the caller passes names the caller's own run when it already exists; admission never
     // overwrites an existing run record with a new card's run.
@@ -13131,6 +13175,19 @@ export function createWorkflowBoardService(opts = {}) {
     // 5xx) is retried by the admission queue first. A refused orchestrator turn cannot decide for itself, so
     // keep the refusal visible until a new input arrives.
     let routeRefusal = delegationFailed ? refusedRoute(delegated) : null;
+    // A turn that keeps failing to start for any other reason stops like a refused route.
+    if (delegationFailed && !routeRefusal && stageAction === 'orchestrate') {
+      let limit = reengagementLimit(card.projectId);
+      if (startFailures(getRunsForCard(card.id).filter(item => item.id !== run.id)).length + 1 >= limit) {
+        routeRefusal = normalizeWorkflowRouting({
+          refused: true,
+          kind: 'start',
+          reason: 'start_failed',
+          message: delegated.sideEffects?.[0]?.error,
+          stage: stageAction,
+        });
+      }
+    }
     let retry = routeRefusal ? routeRetry(board, card, routeRefusal) : null;
     if (retry) return waitForAdmission(board, card, run, delegated, retry, effectiveArgs, principal);
     let parkForRoute = Boolean(routeRefusal);
@@ -13216,7 +13273,7 @@ export function createWorkflowBoardService(opts = {}) {
         : card.recoveryFlags,
       metadata: {
         ...asObject(card.metadata),
-        ...(delegated.ok && isOrchestratorRun(run) ? { returns: withRepliesRead(card, returns ?? [], ts) } : {}),
+        ...(delegated.ok && isOrchestratorRun(run) ? { returns: withRepliesRead(card, unread, run.id, ts) } : {}),
         executedBy: nextExecutedBy,
         ...(nextExecutedByAgents.length ? { executedByAgents: nextExecutedByAgents } : {}),
         ...(nextImplementedByAgents.length ? { implementedByAgents: nextImplementedByAgents } : {}),
@@ -13255,7 +13312,7 @@ export function createWorkflowBoardService(opts = {}) {
     let asksOwner = false;
     if (parkForRoute) {
       let reason = routeRefusalDecisionText(board, card, routeRefusal);
-      asksOwner = routeRefusal.kind === 'prompt' && stageAction === 'orchestrate' && isMainCard(card);
+      asksOwner = ['prompt', 'start'].includes(routeRefusal.kind) && stageAction === 'orchestrate' && isMainCard(card);
       let refusalRecord = {
         routeRefusal: {
           ...routeRefusal,
@@ -13263,9 +13320,9 @@ export function createWorkflowBoardService(opts = {}) {
           at: now(),
         },
       };
-      let settled = asksOwner ? promptQuestionOps(board, nextCard, reason, refusalRecord, principal)
+      let settled = asksOwner ? startQuestionOps(board, nextCard, reason, refusalRecord, principal)
         : stageAction === 'orchestrate' ? blockOrchestratorOps(nextCard, reason, principal, now(), {
-          cause: 'orchestrator_route_refused',
+          cause: routeRefusal.kind === 'start' ? 'reengagement_cap' : 'orchestrator_route_refused',
         }, refusalRecord)
         : returnToOrchestratorOps(board, nextCard, {
           cause: 'route_refused',
@@ -14145,10 +14202,11 @@ export function createWorkflowBoardService(opts = {}) {
     let running = getRunsForCard(card.id).filter(run => RUNNING_RUN_STATUSES.has(run.status));
     let taskIds = uniqueArray(running.flatMap(run => run.taskIds));
     if (!pending.length || !taskIds.length || !pm?.requestFromChild) return null;
+    let unread = unreadReplies(card, getRunsForCard(card.id));
     let wakeId = `wake:${card.id}:${pending.map(item => item.eventId).join('+')}`;
     let message = [reason, summarizeQueuedReturns(card), repliesBlock(card, getRunsForCard(card.id)).trim()].filter(Boolean).join('\n');
     let delivered = false;
-    let toOrchestrator = false;
+    let reader = null;
     for (let taskId of taskIds) {
       try {
         let answer = await pm.requestFromChild('agent-pool', 'tools/call', {
@@ -14157,7 +14215,7 @@ export function createWorkflowBoardService(opts = {}) {
         }, 60_000);
         if (parseToolJsonResult(answer)?.delivered === true) {
           delivered = true;
-          toOrchestrator = running.some(run => isOrchestratorRun(run) && run.taskIds.includes(taskId));
+          reader = running.find(run => isOrchestratorRun(run) && run.taskIds.includes(taskId));
           break;
         }
       } catch (error) {
@@ -14170,7 +14228,7 @@ export function createWorkflowBoardService(opts = {}) {
       metadata.returns = (metadata.returns ?? []).map(item => (
         deliveredIds.has(item.eventId) && !item.consumedAt ? { ...item, consumedAt: now() } : item
       ));
-      if (toOrchestrator) metadata.returns = withRepliesRead({ metadata }, pending, now());
+      if (reader) metadata.returns = withRepliesRead({ metadata }, unread, reader.id, now());
     });
     return { cardId: card.id, kind: 'live_wake_delivered', eventIds: [...deliveredIds] };
   }
@@ -14225,7 +14283,7 @@ export function createWorkflowBoardService(opts = {}) {
     let currentNow = now();
     let maxAttempts = Number(args.maxAttempts ?? args.max_attempts);
     // The resource policy's delegation.maxRetries, unless the caller passes its own.
-    if (!Number.isFinite(maxAttempts) || maxAttempts < 1) maxAttempts = groupTolerances('orchestrate').maxAttempts ?? boardDelegationLimits(projectId).maxRetries ?? DEFAULT_ESCALATION_MAX_ATTEMPTS;
+    let attemptLimit = reengagementLimit(projectId, maxAttempts >= 1 ? maxAttempts : null);
     let reengaged = [];
     // No board-fabricated human escalations survive here (asking a person is the orchestrator's decision);
     // the loop-safety backstop now retires a terminally-stuck card to the reject terminal instead.
@@ -14379,7 +14437,7 @@ export function createWorkflowBoardService(opts = {}) {
       // escalated card keeps RETURNING TO THE ORCHESTRATOR through the normal re-engage path below, so the
       // orchestrator decides (rework, another route, consult a stronger model, reject, or ask the owner).
       // Past the hard ceiling of re-engagements that never completed an orchestrator turn, automatic retries stop until new input.
-      if (state.attemptCount >= maxAttempts * 2 && !humanReplyWake && !hardInterruptWake) {
+      if (state.attemptCount >= attemptLimit && !humanReplyWake && !hardInterruptWake) {
         let detail = textOrNull(state.detail) ?? state.kind;
         let reason = `Automatic re-engagement of ${card.id} ended after ${state.attemptCount} attempts without a completed orchestrator turn; `
           + `automatic retries stopped. Last escalation: ${detail}`;

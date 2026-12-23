@@ -1007,12 +1007,12 @@ describe('a MAIN card that waits for its open child cards', () => {
     }
   });
 
-  // The task text of MAIN fails as long as `failures` lasts.
-  function breakPrompt(harness, failures) {
+  // The task text fails as long as `failures` lasts: by default that of MAIN, or where `caller` reads the state.
+  function breakPrompt(harness, failures, caller = 'waitingBelowBlock') {
     let { get } = harness.sg;
     let left = failures;
     harness.sg.get = function (path) {
-      if (left && path === 'workflowCards' && new Error().stack.includes('waitingBelowBlock')) {
+      if (left && new Error().stack.includes(caller)) {
         left--;
         throw new Error('EBUSY: resource busy.');
       }
@@ -1061,6 +1061,163 @@ describe('a MAIN card that waits for its open child cards', () => {
     await hours(harness, 1);
     assert.equal(harness.turns().length, turns + 2);
     assert.equal(harness.pool.calls.length, calls + 1);
+    assert.match(harness.pool.calls.at(-1).prompt, /Use the archive\.[^]*Corrected\./);
+  });
+
+  // The pool refuses the delegations of a card as long as `fails` says so.
+  function refuseStarts(harness, cardId, fails) {
+    let { proxy } = harness.pool;
+    let { requestFromChild } = proxy;
+    let attempts = 0;
+    proxy.requestFromChild = async (server, method, payload, ...rest) => {
+      if (payload?.name !== 'delegate_task' || !payload.arguments.prompt.includes(`Workflow card id: ${cardId}\n`)) {
+        return requestFromChild(server, method, payload, ...rest);
+      }
+      attempts++;
+      if (!fails(attempts)) return requestFromChild(server, method, payload, ...rest);
+      return {
+        content: [{ type: 'text', text: 'Agent \'x\' could not be resolved.' }],
+        isError: true,
+      };
+    };
+    return () => attempts;
+  }
+
+  // The real board loop every ten minutes. MAIN ends each of its turns with a wait.
+  async function loop(harness, hourCount) {
+    for (let pass = 0; pass < hourCount * 6; pass++) {
+      harness.clock.value += DAY / 144;
+      await harness.service.reconcileTick.tickOnce();
+      if (harness.runOf(MAIN).status === 'running') {
+        await harness.finish(MAIN, 'WAIT_FOR: a | the part\nWORKFLOW_RESULT: completed');
+      }
+    }
+    await harness.poll();
+  }
+
+  it('stops a child that can never start, wakes MAIN with the reason and asks the owner once', async () => {
+    let attempts;
+    let harness = await started(['a'], {}, item => {
+      attempts = refuseStarts(item, 'a', () => true);
+      item.patchCard('a', {}, { columnId: 'ready' });
+    });
+    let turns = harness.turns().length;
+    await loop(harness, 12);
+    assert.equal(attempts(), 6);
+    assert.match(harness.card('a').metadata.orchestratorBlock.detail, /did not start 6 times in a row.*Agent 'x' could not be resolved\./);
+    assert.equal(harness.turns().length, turns + 1, 'MAIN reads the stop once');
+    assert.match(harness.pool.calls.at(-1).prompt, /Agent 'x' could not be resolved\./);
+    assertAsked(harness, /"Part a": .*did not start 6 times in a row.*Agent 'x' could not be resolved\./);
+
+    harness.service.createOrUpdateCard({
+      ...harness.card('a'),
+      body: 'With another agent.',
+      actor: 'test',
+    });
+    await loop(harness, 2);
+    assert.equal(attempts(), 12, 'a changed card tries again, up to the cap');
+    harness.service.addCardComment({
+      cardId: 'a',
+      body: 'Seen.',
+    }, HUMAN);
+    harness.service.createOrUpdateCard({
+      ...harness.card('a'),
+      metadata: {
+        ...harness.card('a').metadata,
+        note: 'Seen.',
+      },
+      actor: 'test',
+    });
+    await loop(harness, 2);
+    assert.equal(attempts(), 12, 'a comment or a note changes nothing');
+    harness.service.replyToCard({
+      cardId: 'a',
+      body: 'Try again.',
+    }, HUMAN);
+    await loop(harness, 2);
+    assert.equal(attempts(), 18, 'so does a reply');
+  });
+
+  it('starts a child after a few passing errors without a question', async () => {
+    let harness = await started(['a'], {}, item => refuseStarts(item, 'a', attempt => attempt <= 5));
+    harness.patchCard('a', {}, { columnId: 'ready' });
+    let turns = harness.turns().length;
+    await loop(harness, 1);
+    assert.equal(harness.turns('a').filter(run => run.status === 'failed').length, 5);
+    assert.equal(harness.turns('a').some(run => run.status === 'running'), true);
+    assert.equal(harness.card('a').metadata.orchestratorBlock, undefined);
+    assert.equal(harness.turns().length, turns);
+    assert.equal(asked(harness).length, 0);
+  });
+
+  it('gives a child resumed after a long pause its attempts before it asks', async () => {
+    let attempts;
+    let harness = await started(['a'], {}, item => {
+      attempts = refuseStarts(item, 'a', attempt => attempt <= 2);
+      item.patchCard('a', {}, { blockers: [WORKFLOW_PAUSE_REASON] });
+    });
+    harness.patchCard('a', { enteredColumnAt: harness.clock.value }, { columnId: 'ready' });
+    await loop(harness, 3);
+    assert.equal(attempts(), 0);
+    await harness.service.resumeWorkItem({ cardId: 'a' });
+    for (let pass = 1; pass <= 3; pass++) {
+      await loop(harness, 1 / 6);
+      assert.equal(attempts(), pass);
+      assert.equal(asked(harness).length, 0);
+      assert.equal(hasActiveEscalation(harness.card()), false);
+    }
+    assert.equal(harness.runOf('a').status, 'running');
+  });
+
+  it('stops a child whose task text fails only for the resolved route', async () => {
+    for (let [failures, failed] of [
+      [2, 2],
+      [Infinity, 6],
+    ]) {
+      let restore;
+      let harness = await started(['a'], {}, item => {
+        // The route turns out to have no hub, so the text is built a second time.
+        item.pool.proxy.portalMcpUrl = null;
+        restore = breakPrompt(item, failures, 'resolveStagePrompt');
+        item.patchCard('a', {}, { columnId: 'ready' });
+      });
+      await loop(harness, 2);
+      restore();
+      assert.equal(harness.turns('a').filter(run => run.status === 'failed').length, failed);
+      assert.equal(harness.turns('a').some(run => run.taskIds.length), failures === 2);
+      assert.equal(Boolean(harness.card('a').metadata.orchestratorBlock), failures !== 2);
+      assert.equal(asked(harness).length, failures === 2 ? 0 : 1);
+    }
+  });
+
+  it('does not take a note or another write on a silent child for work', async () => {
+    let harness = await started(['a'], {}, item => item.patchCard('a', {}, { columnId: 'in-progress' }));
+    for (let pass = 0; pass < 12; pass++) {
+      harness.service.addCardComment({
+        cardId: 'a',
+        body: `Note ${pass}`,
+      }, HUMAN);
+      await loop(harness, 0.5);
+    }
+    assertAsked(harness, /"Part a": No agent is working on it/);
+  });
+
+  it('asks the owner when MAIN itself cannot start, and tries again after the answer', async () => {
+    let harness = await started(['a'], {}, item => block(item, ['No access to the design files.']));
+    let attempts = refuseStarts(harness, MAIN, attempt => attempt <= 6);
+    harness.service.replyToCard({
+      cardId: MAIN,
+      body: 'Use the archive.',
+    }, HUMAN);
+    await loop(harness, 12);
+    assert.equal(attempts(), 6);
+    assertAsked(harness, /did not start 6 times in a row.*Agent 'x' could not be resolved\./);
+    harness.service.replyToCard({
+      cardId: MAIN,
+      body: 'Corrected.',
+    }, HUMAN);
+    await loop(harness, 1);
+    assert.equal(attempts(), 7);
     assert.match(harness.pool.calls.at(-1).prompt, /Use the archive\.[^]*Corrected\./);
   });
 
