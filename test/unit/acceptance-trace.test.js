@@ -1,4 +1,4 @@
-import { after, before, describe, it } from 'node:test';
+import { after, afterEach, before, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -113,7 +113,11 @@ describe('4G acceptance trace (isolated)', () => {
     h = wirePool(createTrackerHarness({ rows: ROWS }));
   });
 
-  after(async (t) => {
+  afterEach((t) => {
+    for (let line of trace.splice(0)) t.diagnostic(line);
+  });
+
+  after(async () => {
     await h.close();
     h.remove();
     fs.rmSync(repo, { recursive: true, force: true });
@@ -121,7 +125,6 @@ describe('4G acceptance trace (isolated)', () => {
     if (previousConfigPath === undefined) delete process.env.PORTAL_CONFIG_PATH;
     else process.env.PORTAL_CONFIG_PATH = previousConfigPath;
     fs.rmSync(configDir, { recursive: true, force: true });
-    for (let line of trace) t.diagnostic(line);
   });
 
   it('status event: MAIN takes the row once and ends its turn after the durable submission (4F.6)', async () => {
