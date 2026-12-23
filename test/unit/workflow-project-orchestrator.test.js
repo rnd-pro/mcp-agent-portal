@@ -304,6 +304,61 @@ describe('project orchestrator sessions', () => {
     assert.equal(sg.getChat(stranger.chatId).projectId ?? null, null);
   });
 
+  function cardWithWorktree(id, worktreePath, overrides = {}) {
+    readyCard(id, overrides);
+    let card = sg.get(`workflowCards/${id}`);
+    sg.commit([
+      {
+        op: 'set',
+        path: `workflowCards/${id}`,
+        value: {
+          ...card,
+          metadata: {
+            ...card.metadata,
+            worktree: {
+              path: worktreePath,
+              branch: `agent-portal/${id}`,
+              repoRoot: tmpDir,
+            },
+          },
+        },
+      },
+    ], 'test');
+  }
+
+  it('lets an orchestrate run read the card worktree without adding it as a working directory', async () => {
+    let worktreePath = path.join(tmpDir, 'card-worktree');
+    fs.mkdirSync(worktreePath);
+    cardWithWorktree('with-files', worktreePath);
+    await service.orchestrateWorkItem({ cardId: 'with-files', force: true });
+    let call = pool.calls.at(-1);
+    assert.equal(call.stage, 'orchestrate');
+    assert.equal(call.cwd, tmpDir);
+    assert.deepEqual(call.read_dirs, [worktreePath]);
+    assert.equal(Object.hasOwn(call, 'include_dirs'), false);
+  });
+
+  it('adds no directory for other stages, without a worktree or for a removed worktree', async () => {
+    let worktreePath = path.join(tmpDir, 'card-worktree');
+    fs.mkdirSync(worktreePath);
+    readyCard('no-worktree', { projectId: 'first' });
+    cardWithWorktree('removed', path.join(tmpDir, 'removed-worktree'), { projectId: 'second' });
+    cardWithWorktree('executed', worktreePath, {
+      projectId: 'third',
+      assignedAgent: 'backend-engineer',
+      columnId: 'in-progress',
+    });
+    let stages = [];
+    for (let cardId of ['no-worktree', 'removed', 'executed']) {
+      await service.orchestrateWorkItem({ cardId, force: true });
+      let call = pool.calls.at(-1);
+      stages.push(call.stage);
+      assert.equal(Object.hasOwn(call, 'read_dirs'), false, cardId);
+      assert.equal(Object.hasOwn(call, 'include_dirs'), false, cardId);
+    }
+    assert.deepEqual(stages, ['orchestrate', 'orchestrate', 'execute']);
+  });
+
   it('runs one turn of a project session at a time: the next card waits, then starts', async () => {
     readyCard('first');
     readyCard('second');

@@ -134,6 +134,7 @@ import { createOrchestratorInboxes } from './orchestration/orchestrator-inbox.js
 import { defaultProvider } from '../../packages/agent-pool-mcp/src/runner/provider-policy.js';
 import { enforceRoute } from '../../packages/agent-pool-mcp/src/runner/execution-route.js';
 import { readProviderAvailability } from '../../packages/agent-pool-mcp/src/runner/provider-availability.js';
+import { readDirRefusal } from '../../packages/agent-pool-mcp/src/runner/read-dirs.js';
 import { resolveRoute } from './resource-policy/resolve-route.js';
 import { stageProtocolForRoutes } from './resource-policy/executor-capabilities.js';
 import { workingContentRevision, workingRevision } from './project-graph/technical-context.js';
@@ -10926,6 +10927,12 @@ export function createWorkflowBoardService(opts = {}) {
       work_item: cardWorkItem(card),
       ...(fallbackPrompt ? { fallback_prompt: fallbackPrompt } : {}),
     };
+    // The orchestrator runs in the project checkout and reviews the files earlier runs left in the card worktree.
+    // It may only read them: include_dirs would also load skills and agents a worker wrote there.
+    let reviewDir = routedStage === 'orchestrate' ? cardWorktree(card)?.path : null;
+    if (reviewDir && !readDirRefusal(reviewDir) && (await fs.stat(reviewDir).catch(() => null))?.isDirectory()) {
+      delegateArgs.read_dirs = [reviewDir];
+    }
     let selectedSkills = [...new Set([
       ...textArray(args.selected_skills ?? args.selectedSkills),
       ...storedSkillSelections(card.metadata, stageColumnId(board, card)),
