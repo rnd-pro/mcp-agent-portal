@@ -199,3 +199,52 @@ export function createRunLimitBoard(t, maxRuns) {
     sg,
   };
 }
+
+export const stageOf = run => run.roleRouting.stage;
+
+// A turn that always asks for another stage with a new wording; `extra` adds its own lines.
+export function alternating(board, { extra = '', change = false, audits = true, execute, audit } = {}) {
+  let turn = 0;
+  return (run, taskId) => {
+    let stage = stageOf(run);
+    if (stage === 'execute') {
+      if (change) fs.writeFileSync(path.join(board.repo, 'file.txt'), String(turn));
+      return execute ?? { text: 'Work.\nWORKFLOW_RESULT: completed' };
+    }
+    if (stage === 'audit') return audit ?? { text: 'Unmet.\nCOMPLETION_PROOF: FAIL' };
+    let last = board.runs().filter(item => item.cardId === run.cardId && stageOf(item) !== 'orchestrate').at(-1);
+    let next = audits && last && stageOf(last) === 'execute' ? 'audit' : 'execute';
+    return { text: board.request(run, taskId, next, `Plan ${++turn}`, extra) };
+  };
+}
+
+export function seedRuns(board, cardId, count, fields = {}) {
+  let at = board.service.getCard(cardId).updatedAt;
+  let ops = Array.from({ length: count }, (_, index) => {
+    let id = `seed-${cardId}-${at}-${index}`;
+    return {
+      op: 'set',
+      path: `workflowRuns/${id}`,
+      value: {
+        id,
+        boardId: board.service.ensureBoard().id,
+        cardId,
+        status: 'completed',
+        taskIds: [`task-${id}`],
+        startedAt: at + 1,
+        completedAt: at + 1,
+        updatedAt: at + 1,
+        ...fields,
+      },
+    };
+  });
+  board.sg.commit(ops, 'test');
+}
+
+export function verdict(board, cardId) {
+  return board.service.perRootConvergenceAvailable(board.service.ensureBoard(), board.service.getCard(cardId));
+}
+
+export function sweep(board) {
+  return board.service.resolveRootConvergenceBreaches(board.service.ensureBoard().id).resolved;
+}

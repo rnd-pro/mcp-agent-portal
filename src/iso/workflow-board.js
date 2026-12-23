@@ -944,7 +944,7 @@ const DEFAULT_WORKFLOW_COLUMNS = [
 // not clipped prematurely; a board may raise (or lower) any dimension via automation.rootConvergence.
 export const DEFAULT_ROOT_MAX_DEPTH = 6;     // ancestor-chain length under a root (decompose nesting)
 export const DEFAULT_ROOT_MAX_FANOUT = 64;   // total descendants sharing the root
-export const DEFAULT_ROOT_MAX_RUNS = 128;    // runs charged across the root subtree since its last progress
+export const DEFAULT_ROOT_MAX_RUNS = 128;    // runs of one card under the root since its last progress
 const DEFAULT_ROOT_LIMITS = {
   depth: DEFAULT_ROOT_MAX_DEPTH,
   fanout: DEFAULT_ROOT_MAX_FANOUT,
@@ -1971,6 +1971,8 @@ export function normalizeWorkflowRunInput(input = {}, opts = {}) {
     id,
     boardId: textOrNull(input.boardId ?? input.board_id) ?? DEFAULT_WORKFLOW_BOARD_ID,
     cardId,
+    // The root of its card, stored when the card is deleted: the run still counts there.
+    rootCardId: textOrNull(input.rootCardId),
     /** @type {string|null} Admission identity supplied when the run was dispatched. */
     admissionId: textOrNull(input.admissionId ?? input.admission_id),
     transitionId: textOrNull(input.transitionId ?? input.transition_id),

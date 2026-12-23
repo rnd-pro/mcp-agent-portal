@@ -133,7 +133,7 @@ describe('workflow board root index + per-root convergence counts', () => {
       'rootA: one nesting level, two cards, one charged run');
   });
 
-  it('per-root counts are monotonic: depth = deepest chain, fanout = group size, runCount = subtree runs', () => {
+  it('per-root counts are monotonic: depth = deepest chain, fanout = group size, runCount = busiest card', () => {
     let root = makeCard();
     let child = makeCard({ parentCardId: root.id, rootCardId: root.id });
     let grandchild = makeCard({ parentCardId: child.id, rootCardId: root.id });
@@ -147,7 +147,7 @@ describe('workflow board root index + per-root convergence counts', () => {
     let counts = service.perRootConvergenceCounts(board, root.id);
     assert.equal(counts.depth, 2, 'deepest chain is root → child → grandchild');
     assert.equal(counts.fanout, 4, 'root plus three descendants');
-    assert.equal(counts.runCount, 3, 'three runs charged anywhere in the subtree');
+    assert.equal(counts.runCount, 2, 'the open card with the most runs');
 
     // An unrelated root has its own independent, smaller counts.
     let other = makeCard();

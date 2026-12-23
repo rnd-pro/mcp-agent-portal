@@ -254,12 +254,14 @@ A root convergence limit stops admission for the affected wave. Running work
 can settle, and the verdict of a finished audit is still recorded. Held cards
 keep their queued stage. The wait clears when the limit permits admission.
 
-The run limit counts the runs under a root card since its last progress. An
-owner answer or a changed task input is progress. Between those, each card
-counts once with its first audit PASS, and each child once when it closes as
-done after a completed run of its own or a PASS. Provider limits are not
-counted. At the limit the orchestrator gets one turn, on the root while it is
-open:
+The run limit counts the runs of each open card on its own, since the last
+progress under its root card, and is reached when one card has used it. So
+parts that work side by side do not use up each other's runs, and closing a
+looping card lets the others go on. An owner answer or a changed task input is
+progress. Between those, each card counts once with its first audit PASS, and
+each child once when it closes as done after a completed run of its own or a
+PASS. Provider limits are not counted. At the limit the orchestrator gets one
+turn, on the root while it is open:
 
 - `CONTINUE_RUNS: <what changes now>` in the final answer counts the runs anew,
   once until the next progress. The reason is kept on the card.
@@ -267,10 +269,15 @@ open:
 - Otherwise, or when the limit is reached again, the cards stay held and the
   tracker row asks the owner.
 
-So a limit of L runs allows up to 2L + 1 runs without progress. Without the
-owner, one card alone stops after at most twice that, and a root with N cards
-after at most 2N times that; N stays below the child limit. Runs already
-started and a retried deciding turn can add to this. A new root card has its own limits.
+So one card with a limit of L runs stops after at most 2L + 1 runs without
+progress, and without the owner after at most twice that. For a root with N
+cards, both N times more progress and N times more runs are possible:
+2N * (2NL + 1) at most. N stays below the child limit, which also counts
+deleted children that had runs. Runs already started and a retried deciding
+turn can add to this.
+
+A card keeps its root when an agent moves it, and its runs stay there when it
+is deleted. A new root card has its own limits.
 
 Depth, child and spend limits give no such turn. The resource policy sets the
 limits. A board can set lower ones in `automation.rootConvergence`; a value

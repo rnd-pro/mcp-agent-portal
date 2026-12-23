@@ -475,7 +475,7 @@ describe('workflow board MCP tool', () => {
     assert.match(help.actions.decompose.description, /rootConvergence/);
     // decompose: the re-armable per-wave join is named (decomposeWaveSeq) and what the cap counts.
     assert.match(help.actions.decompose.description, /decomposeWaveSeq/);
-    assert.match(help.actions.decompose.description, /runs since the last progress/i);
+    assert.match(help.actions.decompose.description, /runs of one card since the last progress/i);
     // orchestrate: a live child's typed return now reaches the parent before full join.
     assert.match(help.actions.orchestrate.description, /before all children settle/i);
     assert.match(help.actions.orchestrate.description, /realization rollup/i);
