@@ -139,9 +139,9 @@ export async function workingRevision(checkout) {
  */
 export async function changedFiles(checkout, baseRef) {
   // A submodule pointer is another repository's change, not a file of this checkout.
-  let diff = await git(['diff', '--name-only', '--no-renames', '--relative', '--ignore-submodules=all', baseRef || 'HEAD'], checkout, { timeout: 15_000 });
-  let untracked = await git(['ls-files', '--others', '--exclude-standard'], checkout, { timeout: 15_000 });
-  return [...new Set([diff, untracked].flatMap(result => (result.ok ? result.stdout.split('\n') : [])).filter(Boolean))];
+  let diff = await git(['diff', '--name-only', '-z', '--no-renames', '--relative', '--ignore-submodules=all', baseRef || 'HEAD'], checkout, { timeout: 15_000 });
+  let untracked = await git(['ls-files', '-z', '--others', '--exclude-standard'], checkout, { timeout: 15_000 });
+  return [...new Set([diff, untracked].flatMap(result => (result.ok ? result.stdout.split('\0') : [])).filter(Boolean))];
 }
 
 /**

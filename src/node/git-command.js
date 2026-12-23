@@ -7,13 +7,14 @@ import { execFile } from 'node:child_process';
 /**
  * @param {string[]} args
  * @param {string} cwd
- * @param {{ timeout?: number }} [options]
+ * @param {{ timeout?: number, env?: Record<string, string> }} [options] `env` is added to this one command's environment
  * @returns {Promise<{ ok: boolean, code: number|string, killed: boolean, stdout: string, stderr: string, error: Error|null }>}
  */
-export function git(args, cwd, { timeout = 120_000 } = {}) {
+export function git(args, cwd, { timeout = 120_000, env } = {}) {
   return new Promise((resolve) => {
     execFile('git', args, {
       cwd, encoding: 'utf-8', maxBuffer: 64 * 1024 * 1024, timeout,
+      ...(env ? { env: { ...process.env, ...env } } : {}),
     }, (error, stdout, stderr) => {
       resolve({
         ok: !error,

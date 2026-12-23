@@ -1,6 +1,7 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { getAgentPortalConfig } from '../../config-store.js';
+import { PUBLIC_CONTENT_PATTERNS } from '../../public-content-patterns.js';
 import { getTeamMemoryRoot } from '../../../../packages/agent-pool-mcp/src/runtime/paths.js';
 import {
   buildDevelopmentMap,
@@ -33,24 +34,6 @@ const WRITABLE_AGENT_PORTAL_DIRS = new Set([
   'workspace',
 ]);
 const WRITABLE_AGENT_PORTAL_EXTS = new Set(['.md', '.json']);
-const PUBLIC_CONTENT_PATTERNS = [
-  {
-    label: 'private key material',
-    pattern: /-----BEGIN (?:RSA |DSA |EC |OPENSSH |PGP )?PRIVATE KEY-----/i,
-  },
-  {
-    label: 'bearer token',
-    pattern: /\bBearer\s+[A-Za-z0-9._~+/=-]{20,}/i,
-  },
-  {
-    label: 'secret assignment',
-    pattern: /\b(?:api[_-]?key|access[_-]?token|auth[_-]?token|password|private[_-]?key|secret)\b\s*[:=]\s*['"]?[A-Za-z0-9._~+/=-]{16,}/i,
-  },
-  {
-    label: 'local home path',
-    pattern: /(^|[\s"'`(])(?:\/Users\/[^/\s]+|\/home\/[^/\s]+|[A-Za-z]:\\Users\\[^\\/\s]+)/,
-  },
-];
 const TREE_MAX_DEPTH = 8;
 const TREE_MAX_NODES = 1000;
 
