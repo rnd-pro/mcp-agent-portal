@@ -2,6 +2,7 @@
 // cards: usage of the card and of its whole tree without double counting, time, attempts, rework,
 // first-pass acceptance, owner interventions, routing decisions and the execution tree. Pure and shared
 // by the server and the web inspector; every value is measured, none is enforced.
+import { openPreview } from './design-preview.js';
 import { isRecoveryRecord } from './workflow-board.js';
 
 const ORCHESTRATION_STAGES = new Set([
@@ -464,8 +465,8 @@ export function cardEvidence(card) {
       detail: [publication.branch, publication.mergeCommit ? `merge ${text(publication.mergeCommit).slice(0, 12)} into ${publication.baseRef ?? '?'}` : ''].filter(Boolean).join(', ') || null,
     });
   }
-  let preview = publication?.preview;
-  if (preview?.publishedAt && preview.link) {
+  let preview = openPreview(card);
+  if (preview) {
     evidence.push({
       kind: 'preview',
       ref: text(preview.link),

@@ -3,6 +3,7 @@
 import crypto from 'node:crypto';
 import path from 'node:path';
 
+import { openPreview } from '../../iso/design-preview.js';
 import { reviewRecordLink } from '../review/review-publication.js';
 import { secretHit } from '../preview-publication/preview-content.js';
 
@@ -78,11 +79,9 @@ function fileArtifacts(card, runs) {
   ];
 }
 
-// A preview counts once its link was seen to open, and until its removal is requested, whatever becomes of it.
 function previewArtifacts(card) {
-  let preview = card.metadata.publication?.preview;
-  let isOpen = preview?.link && !preview.removalRequestedAt && preview.publishedAt > (preview.removedAt ?? 0) && !['removing', 'removed'].includes(preview.state);
-  if (!isOpen) return [];
+  let preview = openPreview(card);
+  if (!preview) return [];
   return [entry(card, 'preview', [preview.link], {
     label: preview.title ?? preview.slug,
     revision: preview.sourceRevision ?? null,
