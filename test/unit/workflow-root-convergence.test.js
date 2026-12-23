@@ -58,18 +58,23 @@ describe('per-root convergence cap (iso)', () => {
 });
 
 describe('rootConvergence normalization into board automation', () => {
-  it('is always present via the defaults on an unauthored board (no opt-in gate)', () => {
-    let automation = normalizeWorkflowBoardAutomation({});
-    assert.deepEqual(automation.rootConvergence, {
-      depth: DEFAULT_ROOT_MAX_DEPTH, fanout: DEFAULT_ROOT_MAX_FANOUT, runCount: DEFAULT_ROOT_MAX_RUNS,
-    });
-    // Independent of the optional budget, which stays absent (uncapped) when unauthored.
-    assert.equal(automation.budget, undefined);
+  it('stores no limit a board did not choose, the built-in defaults of older boards included', () => {
+    assert.equal(normalizeWorkflowBoardAutomation({}).rootConvergence, undefined);
+    assert.equal(normalizeWorkflowBoardAutomation({
+      rootConvergence: {
+        depth: DEFAULT_ROOT_MAX_DEPTH,
+        fanout: DEFAULT_ROOT_MAX_FANOUT,
+        runCount: DEFAULT_ROOT_MAX_RUNS,
+      },
+    }).rootConvergence, undefined);
   });
 
-  it('merges a board override (snake/camel) and fills missing dimensions from the default', () => {
+  it('keeps the limits a board sets itself (snake/camel)', () => {
     let automation = normalizeWorkflowBoardAutomation({ rootConvergence: { max_depth: 2, fanout: 10 } });
-    assert.deepEqual(automation.rootConvergence, { depth: 2, fanout: 10, runCount: DEFAULT_ROOT_MAX_RUNS });
+    assert.deepEqual(automation.rootConvergence, {
+      depth: 2,
+      fanout: 10,
+    });
   });
 });
 

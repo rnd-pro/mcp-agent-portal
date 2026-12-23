@@ -57,7 +57,7 @@ export function claimedRow(tasks, entry) {
  * @param {(ms: number) => Promise<void>} context.sleep
  * @param {() => Promise<{ observedAt: number, tasks: TrackerTask[] }>} context.readTasks
  * @param {ReturnType<typeof import('./tracker-checked-writes.js').createCheckedWrites>} context.checked
- * @returns {(task: TrackerTask, observedAt: number, token?: string) =>
+ * @returns {(task: TrackerTask, observedAt: number, token?: string, onTimelyWrite?: () => void) =>
  *   Promise<{ outcome: string, task?: TrackerTask|null }>}
  */
 export function createClaimWriter(context) {
@@ -68,8 +68,9 @@ export function createClaimWriter(context) {
    * @param {TrackerTask} task
    * @param {number} observedAt
    * @param {string} [token] the token the queue journaled as its claim intent before this write
+   * @param {() => void} [onTimelyWrite] called before the settle time once the write is known to be in time
    */
-  async function writeClaim(task, observedAt, token = newClaimToken()) {
+  async function writeClaim(task, observedAt, token = newClaimToken(), onTimelyWrite = () => {}) {
     let claim = {
       owner,
       token,
@@ -90,6 +91,7 @@ export function createClaimWriter(context) {
     if (now() - observedAt > maxWriteLagMs) return { outcome: 'slow_read' };
     try {
       await checked.write(task, patch, expected);
+      if (now() - observedAt <= maxWriteLagMs) onTimelyWrite();
     } catch (error) {
       if (error.code === 'row_changed') return { outcome: 'lost' };
       // The read after the settle time shows whether the claim is there.

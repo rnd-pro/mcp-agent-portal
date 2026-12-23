@@ -6,6 +6,7 @@ import path from 'node:path';
 
 import { createTrackerQueue } from '../../src/node/tracker-queue/tracker-queue.js';
 import { trackerBudget } from './fixtures/tracker-host.js';
+import { createInstallationClock } from './fixtures/fake-google-sheets.js';
 import { formatClaim, parseClaim } from '../../src/node/tracker-queue/tracker-rows.js';
 import { claimGeneration, createGenerationFence } from '../../src/node/runtime-continuity/generation.js';
 import { pinnedInstallation } from '../../src/node/plugins/tracker-queue/index.js';
@@ -76,8 +77,10 @@ function doneWrites(source) {
 
 describe('tracker intake continuity', () => {
   let tmpDir;
+  let clock;
 
   beforeEach(() => {
+    clock = createInstallationClock();
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tracker-continuity-'));
   });
 
@@ -88,6 +91,8 @@ describe('tracker intake continuity', () => {
     });
   });
 
+  // The queues before and after a restart share one clock, which moves only while a queue waits: a loaded host that
+  // stalls the test process between a claim's read and write cannot push the claim past maxWriteLagMs.
   function queueFor(source, overrides = {}) {
     let installationId = overrides.installationId ?? 'inst-a';
     return createTrackerQueue({
@@ -100,6 +105,7 @@ describe('tracker intake continuity', () => {
       settleMs: SETTLE_MS,
       maxWriteLagMs: 20,
       coalesceMs: 0,
+      ...clock,
       donePatch: {
         status: 'Done',
       },
@@ -134,20 +140,20 @@ describe('tracker intake continuity', () => {
     });
     await assert.rejects(stopped.poll(), /backend stopped/);
     let written = parseClaim(source.records[0].claim);
-    assert.ok(written && written.expiresAt > Date.now(), 'the claim write landed before the stop');
+    assert.ok(written && written.expiresAt > clock.now(), 'the claim write landed before the stop');
 
     let dispatcher = fakeDispatcher();
     let restarted = queueFor(source, {
       dispatcher,
     });
-    let startedAt = Date.now();
+    let startedAt = clock.now();
     let result = await restarted.poll();
-    let pickupMs = Date.now() - startedAt;
+    let pickupMs = clock.now() - startedAt;
 
     assert.deepEqual(result.claimed.map(item => item.taskId), [source.records[0].id], 'the restarted backend runs the task');
     assert.equal(dispatcher.starts.length, 1);
     assert.equal(parseClaim(source.records[0].claim)?.token, written.token, 'the claim written before the stop is the claim it runs under');
-    assert.ok(pickupMs < 5_000, `picked up in ${pickupMs} ms, not after the lease`);
+    assert.ok(pickupMs <= SETTLE_MS, `picked up in ${pickupMs} ms, not after the lease`);
   });
 
   it('raises no requirement change when an update reads one more input field, and still raises a real edit', async () => {
@@ -264,7 +270,7 @@ describe('tracker intake continuity', () => {
     source.records[0].claim = formatClaim({
       owner: 'worker-1@inst-b',
       token: 'b0b0b0b0b0b0b0b0',
-      expiresAt: Date.now() + 60 * 60_000,
+      expiresAt: clock.now() + 60 * 60_000,
     });
     await queue.poll();
     assert.deepEqual(dispatcher.events.map(event => event.kind), ['reassignment'], 'the run here is stopped as on a reassignment');
