@@ -1,8 +1,10 @@
+import { isProviderLimit } from '../workflow-run-error.js';
 import { RUNNING_RUN_STATUSES } from '../workflow-run-liveness.js';
 import {
   answerExcerpt, commitOutput, failureDetailOf, finishNotification, oneLine, ORCHESTRATOR_WAITS, singleCardProgress,
 } from './board-report.js';
 import { childRunState, waitingRollupReport } from './tracker-reports.js';
+import { formatTrackerDate } from './tracker-rows.js';
 
 function columnTitle(column) {
   return column?.title ?? column?.id ?? 'Unknown column';
@@ -24,6 +26,19 @@ function dependencyReason(service, card) {
   return names.length ? `dependency on ${names.join(', ')}` : 'dependency';
 }
 
+// A wait for a provider limit: which provider, and when its window resets or the board tries again.
+function limitReason(waiting, card) {
+  let window = waiting.reason === 'capacity' && ['quota', 'cooldown'].includes(waiting.cause);
+  if (!window && !(waiting.reason === 'backoff' && isProviderLimit(card.metadata?.escalation?.detail))) return null;
+  let name = window && waiting.message?.match(/Provider "([\w-]+)"|([\w-]+) quota window/);
+  let provider = (name && (name[1] ?? name[2])) || 'provider';
+  let label = `${provider[0].toUpperCase()}${provider.slice(1)} limit`;
+  if (!waiting.dueAt) return label;
+  let [day, time] = formatTrackerDate(waiting.dueAt, 'datetime').split(' ');
+  let today = day === formatTrackerDate(Date.now(), 'date');
+  return `${label}, ${waiting.cause === 'quota' ? 'resets' : 'next try'} ${today ? time : `${day} ${time}`}`;
+}
+
 function cardStatus(service, card, column) {
   let active = service.getRunsForCard(card.id).some(run => RUNNING_RUN_STATUSES.has(run.status));
   /** @type {import('./tracker-reports.js').TrackerRunReport} */
@@ -40,7 +55,7 @@ function cardStatus(service, card, column) {
       reason: question ?? escalation?.lastEscalation?.detail ?? escalation?.detail ?? columnTitle(column),
     };
   } else if (waiting) {
-    let cause = waiting.cause ? `${waiting.reason} (${waiting.cause})` : waiting.reason;
+    let cause = limitReason(waiting, card) ?? (waiting.cause ? `${waiting.reason} (${waiting.cause})` : waiting.reason);
     report = {
       state: 'waiting',
       kind: waiting.reason,

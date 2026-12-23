@@ -215,6 +215,27 @@ describe('board dispatcher progress snapshot', () => {
     assert.equal(report.stage, 'Waiting: capacity');
   });
 
+  it('names the limited provider and the time a card waits for', async () => {
+    let today = new Date();
+    today.setHours(14, 30, 0, 0);
+    let later = new Date(2100, 0, 2, 9, 5);
+    let limit = (cause, message, dueAt) => ({ reason: 'capacity', cause, message, dueAt });
+    let limitedCard = { ...cardIn('execute'), metadata: { escalation: { detail: "You've hit your session limit" } } };
+    for (let [waiting, stage, card = cardIn('execute')] of [
+      [limit('quota', '⏸️ claude quota window (five_hour) is used up until x.', today.getTime()), 'Waiting: Claude limit, resets 14:30'],
+      [limit('cooldown', '⏸️ Provider "codex" cooldown active until x', later.getTime()), 'Waiting: Codex limit, next try 2100-01-02 09:05'],
+      [limit('cooldown', '⏸️ Provider cooldown active until x', null), 'Waiting: Provider limit'],
+      [limit('host_cpu', 'Host is constrained', null), 'Waiting: capacity (host_cpu)'],
+      [{ reason: 'backoff', dueAt: today.getTime() }, 'Waiting: Provider limit, next try 14:30', limitedCard],
+      [{ reason: 'backoff', dueAt: today.getTime() }, 'Waiting: backoff'],
+    ]) {
+      let report = await snapshotDispatcher(card, { waiting }).status('tracker-t-1');
+      assert.equal(report.stage, stage);
+      assert.equal(report.state, 'waiting');
+      assert.equal(report.kind, waiting.reason);
+    }
+  });
+
   it('names the column a card rests in while it waits for the orchestrator', async () => {
     for (let [reason, columnId, title, progress] of [
       ['return', 'execute', 'Execute', 40],
