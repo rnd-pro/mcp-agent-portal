@@ -4,9 +4,13 @@ import path from 'node:path';
 import { tryFileLock } from '../ops/file-lock.js';
 import { hostAgentBudget } from '../../../packages/agent-pool-mcp/src/runner/host-admission.js';
 import { createQueueJournal } from './queue-journal.js';
+import { reportDisplacedWrite } from './displaced-writes.js';
 import { ownerStageOf } from './owner-stage.js';
 import { claimedRow, createClaimWriter, ownerFields } from './tracker-claim.js';
+import { createArchivedTasks } from './archived-tasks.js';
 import { canonicalTasks } from './canonical-rows.js';
+import { createCheckedWrites, RETRY_CODES } from './tracker-checked-writes.js';
+import { createTrackerHistory } from './tracker-history.js';
 import { createRowWriter } from './tracker-row-writes.js';
 import { createContinuation, isFinished } from './continuation.js';
 import { createRedeliver } from './redeliver.js';
@@ -27,6 +31,7 @@ import {
 import {
   DEFAULT_FIELDS,
   DEFAULT_NOTIFICATIONS,
+  TASK_NUMBER_COLUMN,
   findTask,
   formatTrackerDate,
   taskFromRow,
@@ -188,9 +193,30 @@ export function createTrackerQueue(options) {
   let dispatcher = fencedDispatcher(options.dispatcher, fence);
   let journal = createQueueJournal(path.join(stateDir, `${sourceKey}.json`), fence);
   let lockPath = path.join(stateDir, `${sourceKey}.lock`);
-  let alert = createTrackerAlert(event => {
+  function sendAlert(event) {
     fence?.assertCurrent('send a tracker alert');
     onAlert(event);
+  }
+  let alert = createTrackerAlert(sendAlert);
+  let identity = {
+    id: fields.id,
+    number: options.cardFields?.taskNumber ?? TASK_NUMBER_COLUMN,
+  };
+  let checked = createCheckedWrites({
+    source, fields, identity, journal, alert,
+    reportDisplaced(taskId, report) {
+      reportDisplacedWrite({
+        stateDir,
+        taskId,
+        report,
+        onAlert: sendAlert,
+        now,
+      });
+    },
+    onDelivered: delivery => dispatcher.delivered?.(delivery),
+  });
+  let history = createTrackerHistory({
+    source, fields, identity, journal, alert,
   });
 
   async function readTasks() {
@@ -223,8 +249,9 @@ export function createTrackerQueue(options) {
 
   let {
     writeRow, withWrittenStatus, finish, reportProgress, reportPause, claimedShown, claimStartPatch,
-    renewClaim, acknowledge, reportAnswer, release, snapshotPatch, finishedPatch, recoverDelivery,
+    renewClaim, acknowledge, reportAnswer, release, snapshotPatch, finishedPatch, recoverDelivery, complete,
   } = createRowWriter({
+    writeChecked: checked.write,
     source, fields, guardFields, owner, journal, notifications, dateFormat, leaseTtlMs, alert, now,
     patches: {
       claimed: claimedPatch,
@@ -237,17 +264,26 @@ export function createTrackerQueue(options) {
   let { asksToRun, reopens, noteStatusLeft, continuationOf } = createContinuation({
     dispatcher, fields, journal, eligibleStatuses,
   });
-  let { inputFields, applyAcceptance, applyTaskEvents, revisionVerified } = createTaskEvents({
+  let { inputFields, statusEvents, applyOwnerStatus, applyAcceptance, applyTaskEvents, revisionVerified } = createTaskEvents({
     dispatcher, fields, writtenFields, options, coalesceMs, owner, journal,
     assignedHere, asksToRun, acknowledge, release, now,
   });
 
-  let writeClaim = createClaimWriter({
-    source, fields, guardFields, owner, leaseTtlMs, settleMs, maxWriteLagMs, now, sleep, readTasks,
+  let archivedTasks = createArchivedTasks({
+    dispatcher, fields, statusEvents, journal, complete, applyOwnerStatus, alert,
+    patches: {
+      done: donePatch,
+      failed: failedPatch,
+    },
   });
 
-  let { journalIntent, restoreIntent, yieldToClaimHolder } = createClaimIntents({
-    journal, dispatcher, leaseTtlMs, now,
+  let writeClaim = createClaimWriter({
+    source, fields, guardFields, owner, leaseTtlMs, settleMs, maxWriteLagMs, now, sleep, readTasks, journal, checked,
+  });
+
+  let conditional = Boolean(source.compareAndSet);
+  let { journalIntent, confirmIntent, withdrawUnproven, restoreIntent, yieldToClaimHolder } = createClaimIntents({
+    journal, dispatcher, writeRow, readTasks, fields, owner, conditional, alert, leaseTtlMs, settleMs, now, sleep,
   });
 
   async function dispatch(entry, task, result) {
@@ -286,9 +322,9 @@ export function createTrackerQueue(options) {
     delete running.startGuard;
     if (fields.session && task.sessionId !== sessionId) {
       try {
-        await writeRow(task, { [fields.session]: sessionId });
+        await writeRow(task, { [fields.session]: sessionId }, { repeat: true });
       } catch (error) {
-        if (error.code !== 'row_changed') throw error;
+        if (!RETRY_CODES.has(error.code)) throw error;
         journal.put(running);
         skip(result, task, error.code);
         return;
@@ -298,10 +334,18 @@ export function createTrackerQueue(options) {
     result.claimed.push({ taskId: entry.taskId, rowKey: task.rowKey, sessionId });
   }
 
-  async function reconcileActive(tasks, result) {
+  async function reconcileActive({ tasks, archive, problem }, result) {
     let notOccupying = new Set();
     let reserved = 0;
     async function reconcile(active, task) {
+      if (!task && !archive) {
+        // The row may be on the history tab with a status that ends the task.
+        alert(problem.reason, problem.message);
+        return;
+      }
+      let archived = archive?.tasks.filter(item => item.taskId === active.taskId) ?? [];
+      if (!task && archived.length === 1 && await archivedTasks.close(active, archived[0], result)) return;
+      if (archived.length > (task ? 0 : 1)) history.reportRunning(active.taskId);
       if (active.delivery) {
         let unique = tasks.filter(item => item.taskId === active.taskId).length === 1;
         let recovery = unique && task && assignedHere(task)
@@ -387,10 +431,14 @@ export function createTrackerQueue(options) {
     }
     for (let active of journal.active()) {
       let task = claimedRow(tasks, active) ?? findTask(tasks, active.taskId, active.rowKey);
+      if (journal.openWrite(active.taskId)) {
+        if (task) skip(result, task, 'write_unconfirmed');
+        continue;
+      }
       try {
         await reconcile(active, task);
       } catch (error) {
-        if (error.code !== 'row_changed' || !task) throw error;
+        if (!RETRY_CODES.has(error.code) || !task) throw error;
         skip(result, task, error.code);
       }
     }
@@ -401,11 +449,24 @@ export function createTrackerQueue(options) {
     result.skipped.push({ taskId: task.taskId, rowKey: task.rowKey, reason });
   }
 
-  async function claimNew(tasks, result, { notOccupying, reserved }) {
+  async function claimNew({ tasks, archive, problem }, result, { notOccupying, reserved }) {
     let running = journal.active().filter(entry => !notOccupying.has(entry.taskId)).length + reserved;
     let limit = concurrency;
+    await withdrawUnproven(tasks);
     for (let task of canonicalTasks({ tasks, assignedHere, journal, skipStatuses, result })) {
       noteStatusLeft(task, journal.get(task.taskId));
+      let archived = archive?.holderOf(task);
+      if (archived) {
+        result.skipped.push({
+          taskId: task.taskId,
+          rowKey: task.rowKey,
+          reason: 'duplicate',
+          duplicateOf: `history:${archived.rowKey}`,
+        });
+        let runs = journal.active().some(entry => entry.taskId === task.taskId);
+        if (takenHere(task) && !runs) history.reportConflict(task, archived);
+        continue;
+      }
       if (!takenHere(task)) continue;
       // A task released by a reassignment is claimed afresh when it comes back (a new ownership check).
       let entry = journal.get(task.taskId);
@@ -418,11 +479,24 @@ export function createTrackerQueue(options) {
           continue;
         }
       } else if (entry && entry.state !== 'released') continue;
+      if (journal.openWrite(task.taskId)) {
+        skip(result, task, 'write_unconfirmed');
+        continue;
+      }
       // A claim intent from before a restart: the row may already hold this installation's claim.
-      let adopted = intent ? await adoptClaimIntent({ intent, readTasks, owner, settleMs, now, sleep }) : null;
+      let adopted = intent ? await adoptClaimIntent({ intent, readTasks, owner, conditional, settleMs, now, sleep }) : null;
+      if (intent && !adopted && !conditional && !intent.writtenAt) {
+        skip(result, task, 'claim_uncertain');
+        continue;
+      }
       if (intent && !adopted) restoreIntent(intent);
       if (claimsHeld() && !adopted) {
         skip(result, task, 'paused');
+        continue;
+      }
+      if (problem && !adopted) {
+        skip(result, task, problem.reason);
+        alert(problem.reason, problem.message);
         continue;
       }
       if (!task.title) {
@@ -465,7 +539,7 @@ export function createTrackerQueue(options) {
         }
         // The claim intent is journaled before the write: a restart in the settle window finds its own claim.
         pending = journalIntent(fresh, entry);
-        let written = await writeClaim(fresh, observedAt, pending.token);
+        let written = await writeClaim(fresh, observedAt, pending.token, () => confirmIntent(pending));
         if (written.outcome !== 'won') {
           restoreIntent(pending);
           skip(result, fresh, `claim_${written.outcome}`);
@@ -477,7 +551,7 @@ export function createTrackerQueue(options) {
         fresh = written.task;
       }
       if (!mayStart(fresh, entry) || !fresh.title) {
-        await writeRow(fresh, { [fields.claim]: '' });
+        await writeRow(fresh, { [fields.claim]: '' }, { repeat: true });
         restoreIntent(pending);
         skip(result, fresh, 'row_changed');
         continue;
@@ -519,7 +593,7 @@ export function createTrackerQueue(options) {
         try {
           await release({ ...claimed, shown: {}, askedForCard: true }, fresh, 'released', question, true);
         } catch (error) {
-          if (error.code !== 'row_changed') throw error;
+          if (!RETRY_CODES.has(error.code)) throw error;
           skip(result, fresh, error.code);
           continue;
         }
@@ -536,13 +610,19 @@ export function createTrackerQueue(options) {
         try {
           await writeRow(fresh, startPatch);
         } catch (error) {
-          if (error.code !== 'row_changed') throw error;
-          journal.put(pending);
+          if (!RETRY_CODES.has(error.code)) throw error;
+          // An unconfirmed start is dispatched by the next poll, once the row shows it.
+          if (error.code === 'row_changed') journal.put(pending);
           skip(result, fresh, error.code);
           continue;
         }
       }
-      await dispatch(claimed, fresh, result);
+      try {
+        await dispatch(claimed, fresh, result);
+      } catch (error) {
+        if (!RETRY_CODES.has(error.code)) throw error;
+        skip(result, fresh, error.code);
+      }
       if (journal.get(fresh.taskId)?.state === 'running') running += 1;
     }
   }
@@ -580,13 +660,17 @@ export function createTrackerQueue(options) {
       try {
         journal.reload();
         let result = emptyResult();
-        let { tasks } = await readTasks();
-        for (let task of tasks) {
-          let unique = tasks.filter(item => item.taskId === task.taskId).length === 1;
+        let listing = await history.read();
+        if (await checked.settleAll(listing.tasks, listing.archive?.tasks ?? null)) listing = await history.read();
+        let { tasks, archive } = listing;
+        // The owner may accept a result and move its row to the history before this poll sees the status.
+        let listed = [...tasks, ...(archive?.tasks ?? [])];
+        for (let task of listed) {
+          let unique = listed.filter(item => item.taskId === task.taskId).length === 1;
           if (unique) await applyAcceptance(journal.get(task.taskId), task, result);
         }
-        let capacity = await reconcileActive(tasks, result);
-        await claimNew(tasks, result, capacity);
+        let capacity = await reconcileActive(listing, result);
+        await claimNew(listing, result, capacity);
         return result;
       } finally {
         release();

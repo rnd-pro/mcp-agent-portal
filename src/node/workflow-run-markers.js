@@ -1,4 +1,4 @@
-import { decidingTurn } from './run-answer-turns.js';
+import { CONTINUE_RUNS_PATTERN, decidingTurn } from './run-answer-turns.js';
 
 const RESULT_LINE_PATTERN = /^[ \t]*WORKFLOW_RESULT:[ \t]*([a-z_]+)/gim;
 const PROOF_LINE_PATTERN = /^[ \t]*(?:COMPLETION_PROOF|RELEASE_AUTH_PACKET)[ \t]*:[ \t]*(PASS|FAIL)\b/gim;
@@ -37,6 +37,18 @@ export function lastWorkflowResult(text) {
  */
 export function proofLineVerdicts(text) {
   return [...decidingTurn(text).matchAll(PROOF_LINE_PATTERN)].map(match => match[1].toLowerCase());
+}
+
+/**
+ * Why the orchestrator goes on past the run limit: the text of its CONTINUE_RUNS line, without the Markdown around it.
+ * @param {string|null|undefined} text
+ * @returns {string|null}
+ */
+export function continueRunsReason(text) {
+  let [, marks, line] = decidingTurn(text).match(CONTINUE_RUNS_PATTERN) ?? [];
+  let reason = line?.trim();
+  if (marks && reason?.endsWith(marks)) reason = reason.slice(0, -marks.length).trim();
+  return reason || null;
 }
 
 /**

@@ -40,6 +40,24 @@ describe('tracker queue on the workflow board', () => {
     assert.match(badge.title, /T-1/);
   });
 
+  it('names a row that got a write meant for another one', () => {
+    let badge = trackerBadge({
+      running: true,
+      displacedWrites: [
+        {
+          at: Date.now(),
+          taskId: 'T-1',
+          rowKey: '42',
+          columns: [
+            'Status',
+            'Output',
+          ],
+        },
+      ],
+    });
+    assert.match(badge.title, /T-1.*42 \(Status, Output\)/);
+  });
+
   it('warns about a lost sign-in before a failed poll', () => {
     let lastPoll = {
       at: Date.now(),

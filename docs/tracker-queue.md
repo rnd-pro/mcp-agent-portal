@@ -76,7 +76,7 @@ In the portal config (`~/.agent-portal/agent-portal.json`, or `PORTAL_CONFIG_PAT
 
 ## Task sources
 
-A source lists rows and updates fields of a row (see `TrackerTaskSource` in `src/node/tracker-queue/task-sources.js`). `listRows` must return fresh data and an `updateRow` must be visible to every reader once it resolves. A source that can write conditionally also implements `compareAndSet`. `appendRow` adds a row unless its id is already there; the queue itself never calls it. Register a new type with `registerTaskSourceType(type, factory)`.
+A source lists rows and updates fields of a row (see `TrackerTaskSource` in `src/node/tracker-queue/task-sources.js`). `listRows` must return fresh data and an `updateRow` must be visible to every reader once it resolves. A source that can write conditionally also implements `compareAndSet`. `appendRow` adds a row unless its id is already there; the queue itself never calls it. On Google Sheets it inserts a new row below the last filled one in one request, over REST only, so rows that move meanwhile are never overwritten. Register a new type with `registerTaskSourceType(type, factory)`.
 
 Before writing, the queue checks the task ID, claim, assignee, status, task inputs, session and result fields against the last observation. It ignores changing display formulas. A changed row requires a fresh observation. A moved row is matched by task ID and token. A cleared claim can be renewed for a matching assignment, session and status before delivery on a later poll. A source whose rows list every column it can store (`fixedFields`, a sheet's header) makes the queue refuse to claim while a column it writes is missing.
 
@@ -92,6 +92,7 @@ Built in:
   "type": "google-sheets",
   "spreadsheetId": "<spreadsheet id from the sheet URL>",
   "sheet": "<tab name>",
+  "historySheet": "History",
   "headerRow": 1,
   "access": "rest"
 }
@@ -99,9 +100,28 @@ Built in:
 
 - The header row names the fields, so `fields` maps roles to header names; every later non-empty row is a task and its row key is the sheet row number. Values are read as displayed; see [cell values](#cell-values) for what is written.
 - Sheets has no conditional write and its values API exposes no revision to compare, so claims use the timed claim-and-verify above, and each write first re-reads the header and the row and writes nothing when the guarded values changed. This detects changes up to the last read. A concurrent edit between that read and the write is still possible.
+- Sheets writes by row number, so after each write the queue reads the row back and checks its task ID. When rows moved in between and the write hit another row, a `write_displaced` alert names that row (Task ID, Task #, row number) and the columns. The earlier texts of those cells are written to the app log only (`portal.log` in the desktop app, the error output of the process otherwise), since they may be private. The queue status and the tooltip of the board's tracker badge keep the last ten such rows with task, columns and time. Restore the cells by hand: the queue never writes into that row again. Its own row is written at the next poll.
+- When Google does not answer the write or that check (no connection, a timeout, a server error), a `write_unconfirmed` alert is raised and the write does not count as done. The next poll looks at the row first, also after a restart, and writes again only if the text is not there. A write that Google refuses was not stored and is an ordinary error.
+- A `write_dropped` alert means that a write was given up. Either the row was changed before the write could be repeated, and the alert names the columns that were not written, or the row went to the history tab without its result. Fill in what is missing by hand; the result is on the board card.
+- `historySheet` names the tab for finished rows (default `History`, `""` for none); see [History tab](#history-tab).
 - `access` chooses how the source reaches the sheet, both through the [Google Workspace](google-workspace.md) sign-in: `rest`, the Sheets REST API (the default and the transport for a production queue), or `mcp`, the official Sheets MCP server. The queue stays on REST because of the MCP daily quota: a queue polling over MCP spends the 5,000 Sheets MCP requests a day that the project's agents share, while REST has per-minute limits only. Agents use the MCP servers for document operations whatever the queue's access. Writes are never parsed as input either way: `update_spreadsheet` `updateCells` with `stringValue` or `numberValue` over MCP (`update_values` would parse input like the Sheets UI), `valueInputOption: RAW` over REST. With a service account, `mcp` needs saved approvals (`approvals` in the [Google Workspace](google-workspace.md#service-account-from-vault) settings) for `get_values`, `get_spreadsheet` and `update_spreadsheet`, since Google asks before the account reads or edits a sheet someone else owns.
-- An idle poll is one read; a claim adds about six reads and three writes, and the first write of a time one more read for the time zone. Over MCP every request counts against the daily quota of 5,000 Sheets MCP requests per project (reset at midnight Pacific time; failed calls count): the queue polls at `pollIntervalMs` while the day's budget allows and stretches the interval so its polls leave 30 % of the remaining budget to agents. At 80 % and 100 % of the day's requests the portal raises a `quota_warning` and `quota_exhausted` alert. The MCP servers also have per-minute limits; a refused request (HTTP 429, `quota_exceeded`) is retried at the next poll. REST has per-minute limits only (60 reads a minute per user).
+- An idle poll is one read of both tabs (two reads over MCP, or in a spreadsheet without a history tab); a claim adds about six reads and three writes, and the first write of a time one more read for the time zone. Over MCP every request counts against the daily quota of 5,000 Sheets MCP requests per project (reset at midnight Pacific time; failed calls count): the queue polls at `pollIntervalMs` while the day's budget allows and stretches the interval so its polls leave 30 % of the remaining budget to agents. At 80 % and 100 % of the day's requests the portal raises a `quota_warning` and `quota_exhausted` alert. The MCP servers also have per-minute limits; a refused request (HTTP 429, `quota_exceeded`) is retried at the next poll. REST has per-minute limits only (60 reads a minute per user).
 - The source id (journal, minted task ids) is the spreadsheet id plus the tab name: renaming the tab mints new ids for id-less rows.
+
+### History tab
+
+Move finished rows to a second tab with the same header row to keep the task tab short. Move whole rows (cut and paste, or a script); the queue does not move rows itself.
+
+- Rows on the history tab are Done or Rejected. A rejected row keeps its status and moves under the same rules as a done one: back up first, nothing may still need the row, and its task ID and number stay taken. It needs no finish date and no full progress, but no work may be running for it.
+
+- The task IDs and task numbers on the history tab stay taken. A row on the task tab that repeats one is not started: it is skipped as `duplicate` and raises a `history_conflict` alert. The same applies to a task that is on both tabs.
+- To reopen a task, move its row back to the task tab, so that it is no longer on the history tab, and set a start status. It continues on its card.
+- A result accepted with a done status counts also when its row is moved before the next poll. Related tasks and dependencies refer to board cards, which do not change when a row moves.
+- Without the setting, a tab named `History` counts from the first time it is read with a task ID column; the queue remembers that in its state folder. Until then a spreadsheet without the tab, or with an unrelated tab of that name, works as before.
+- A history tab that is configured or was used before must stay. When it is renamed or deleted, no task is started (`history_missing`) until it is back or `historySheet` names another tab, or `""` for none. While it cannot be read or lacks the task ID column, no task is started either (`history_unreadable`). Both raise an alert each time they begin; running tasks go on and write their results.
+- Move a row only after its task has finished: a running task whose row is gone has no row for its result.
+- When the row of a running or waiting task is moved nevertheless with a cancel or done status (`statusEvents`), the next poll cancels or completes the task as on the task tab, without writing to the sheet. A task with rows on both tabs, or twice on the history tab, is not ended by them and raises `history_conflict`. While the history tab cannot be read, a task without a row stays open.
+- When the row of an unconfirmed result was moved, the queue looks for the written text on the history tab and closes the task by the status of the row. It only reads there; a result that is missing raises `write_dropped`, unless the row is rejected.
 
 ### Cell values
 
@@ -119,6 +139,7 @@ The source uses the installation's [Google Workspace](google-workspace.md) sign-
 - A claim is written into the row's claim field: `<workerId>@<installationId> #<token> until <ISO time>`. A claim past its time is free; a running task renews its claim every half lease.
 - With `compareAndSet` the claim is a single conditional write.
 - Without it the queue uses timed mutual exclusion: it reads the row, writes its claim within `maxWriteLagMs` (default 5 s), waits `settleMs` (default 15 s, must be longer), reads again and owns the task only if the row still holds its token. A claim write that took longer than `maxWriteLagMs` is withdrawn. Safety depends on the source honouring the freshness rule above.
+- After a restart the queue takes its own unstarted claim back only when its journal shows that the claim write was in time and the claim has not expired. Any other claim it left on a row (a stop before the journal recorded the write, or a journal of an older build) is withdrawn with a `claim_uncertain` alert, and a later poll claims the task again if it is still free. The withdrawal clears only this installation's claim, never text below it or another installation's claim. With `compareAndSet` the claim is always taken back.
 - A running installation that finds another live claim on its task raises a `claim_conflict` alert instead of overwriting it.
 
 ## Deduplication
@@ -171,6 +192,6 @@ The owner can hold new claims at runtime, without a config change or a restart. 
 - `POST /api/tracker-queue/pause` and `POST /api/tracker-queue/resume` do the same from the portal's own page on this machine; they answer with the queue status, and with 409 where no queue runs. No agent tool exposes them.
 - The pause is saved as `owner-pause.json` in the tracker queue's state folder (`tracker-queue/` in `PORTAL_STATE_DIR`), so it holds through a restart until resumed. A file that cannot be read stops the queue from starting, because resuming on a guess could take tasks the owner held back.
 - A resume clears the file. When no poll is running, the queue polls at once and claims a ready row without waiting for the next interval. When a poll is running, the resume applies to the claims that poll has not yet made.
-- A claim this installation already made before a restart or an update is adopted and started, also while the pause holds.
+- A claim this installation already made before a restart or an update is adopted and started, also while the pause holds. A claim that has to be withdrawn instead (see [Claims](#claims)) is not made again until the pause ends.
 - A pause that arrives during a poll can let through the claim being taken at that moment; the remaining tasks of that poll are held.
 - Skipped tasks are reported in the poll result with reason `paused` and their rows are not written.

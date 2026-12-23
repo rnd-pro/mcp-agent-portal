@@ -88,6 +88,15 @@ export function createMainIntake({
     return Boolean(closedKind(card));
   }
 
+  // A rejected task delivered nothing, so a link to it is over but not resolved.
+  function linkOutcome(card) {
+    let kind = card ? closedKind(card) : null;
+    return {
+      resolved: Boolean(kind) && kind !== 'rejected',
+      ...(kind === 'rejected' ? { rejected: true } : {}),
+    };
+  }
+
   function endpoint(card, taskId = null) {
     return {
       cardId: card?.id ?? null,
@@ -110,7 +119,7 @@ export function createMainIntake({
           projectId: null,
         },
         crossProject: Boolean(relatedCard && relatedCard.projectId !== card.projectId),
-        resolved: Boolean(relatedCard && closedKind(relatedCard)),
+        ...linkOutcome(relatedCard),
       });
     }
     for (let edge of card.dependsOn ?? []) {
@@ -121,7 +130,7 @@ export function createMainIntake({
         from: endpoint(card, taskId),
         to: endpoint(upstream ?? { id: edge.cardId }),
         crossProject: Boolean(upstream && upstream.projectId !== card.projectId),
-        resolved: Boolean(upstream && closedKind(upstream)),
+        ...linkOutcome(upstream),
       });
     }
     return records;
@@ -143,7 +152,7 @@ export function createMainIntake({
           from: dependency.from,
           to: endpoint(card, taskId),
           crossProject: holder.projectId !== card.projectId,
-          resolved: Boolean(closedKind(card)),
+          ...linkOutcome(card),
         },
       ]);
     }

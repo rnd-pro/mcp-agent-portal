@@ -9,6 +9,8 @@ import path from 'node:path';
 
 import { tryFileLock } from '../ops/file-lock.js';
 import { mirrorTaskId } from '../tracker-queue/mirror-rows.js';
+import { reportDisplacedWrite } from '../tracker-queue/displaced-writes.js';
+import { displacedReport, judgeWrite } from '../tracker-queue/row-check.js';
 import { progressCell, timeCell } from '../tracker-queue/tracker-rows.js';
 import { standingRow, taskRow } from './tracker-row-content.js';
 
@@ -20,6 +22,8 @@ import { standingRow, taskRow } from './tracker-row-content.js';
  * @property {number|null} confirmedAt when the row was read back after the settle time
  * @property {Record<string, string>} shown the texts the row last held, by role
  * @property {Record<string, string>|null} sending the texts of a write whose outcome is not read back yet
+ * @property {{write: import('../tracker-queue/row-check.js').WriteCheck, progress?: number, finished: boolean}} [unconfirmed] a
+ *   write that got no answer, or whose check got none, with what the row shows once it is found there
  * @property {number} [progress]
  * @property {boolean} [finished]
  * @property {RowConflict|null} conflict
@@ -90,12 +94,13 @@ export function trackerRowsStatus(stateGraph, enabled) {
  * @param {() => ReturnType<typeof import('./tracker-row-target.js').rowTarget>} deps.target throws when rows cannot be written
  * @param {() => boolean} [deps.held] a runtime handover holds all tracker writes
  * @param {() => import('./tracker-row-proposals.js').ListedProposal[]} deps.items the items with the outcome of their tasks
- * @param {string} deps.lockDir
+ * @param {string} deps.lockDir the tracker queue's state folder
+ * @param {(alert: import('../tracker-queue/tracker-queue.js').TrackerAlert) => void} [deps.onAlert]
  * @param {() => number} [deps.now]
  * @param {(ms: number) => Promise<void>} [deps.sleep]
  */
 export function createTrackerRows(deps) {
-  let { stateGraph, service, enabled, target, held = () => false, items, lockDir } = deps;
+  let { stateGraph, service, enabled, target, held = () => false, items, lockDir, onAlert = () => {} } = deps;
   let { now = Date.now, sleep = ms => new Promise(resolve => setTimeout(resolve, ms)) } = deps;
   /** @type {Promise<void>|null} */
   let running = null;
@@ -194,7 +199,35 @@ export function createTrackerRows(deps) {
     if (missing.length) {
       throw Object.assign(new Error(`The tracker sheet has no ${missing.join(', ')} column.`), { code: 'missing_fields' });
     }
-    return taskId => rows.filter(row => normal(row.fields[columns.id]) === taskId);
+    return {
+      rows,
+      find: taskId => rows.filter(row => normal(row.fields[columns.id]) === taskId),
+    };
+  }
+
+  function reportDisplaced(taskId, report) {
+    reportDisplacedWrite({
+      stateDir: lockDir,
+      taskId,
+      report,
+      onAlert,
+      now,
+    });
+  }
+
+  /** Looks for a write that was not confirmed; one that hit another row is reported and written anew. */
+  function settleWrite(record, rows) {
+    let { write, progress, finished } = record.unconfirmed;
+    let verdict = judgeWrite(write, rows);
+    let report = displacedReport(verdict, write);
+    if (report) reportDisplaced(record.taskId, report);
+    if (verdict.landed) {
+      record.shown = { ...record.shown, ...record.sending };
+      record.progress = progress;
+      record.finished = finished;
+    }
+    if (verdict.landed || report) record.sending = null;
+    record.unconfirmed = undefined;
   }
 
   async function addRow(state, record, content, tools) {
@@ -216,7 +249,7 @@ export function createTrackerRows(deps) {
   }
 
   async function updateRow(state, record, content, row, tools) {
-    let { source, columns } = tools;
+    let { source, columns, identity } = tools;
     let patch = patchOf(content, columns, tools, record);
     let texts = { ...content.texts };
     if (!columns.commitId || !Object.hasOwn(row.fields, columns.commitId)) delete texts.commitId;
@@ -226,7 +259,7 @@ export function createTrackerRows(deps) {
     record.sending = texts;
     save(state);
     let guarded = [columns.id, columns.assignee, ...comparedTexts(record.shown, columns).map(([role]) => columns[role])];
-    await source.updateRow(row.rowKey, patch, Object.fromEntries(guarded.filter(Boolean).map(name => [name, row.fields[name] ?? ''])));
+    await source.updateRow(row.rowKey, patch, Object.fromEntries(guarded.filter(Boolean).map(name => [name, row.fields[name] ?? ''])), identity);
     record.shown = { ...record.shown, ...texts };
     record.sending = null;
     record.progress = content.progress ?? record.progress;
@@ -249,7 +282,9 @@ export function createTrackerRows(deps) {
 
   async function syncRows(state, wanted, tools) {
     let { columns, settleMs } = tools;
-    let find = await readRows(tools);
+    let { rows, find } = await readRows(tools);
+    for (let record of Object.values(state.rows)) if (record.unconfirmed) settleWrite(record, rows);
+    save(state);
     let added = false;
     let retryMs = Math.max(FIRST_RETRY_MS, settleMs * 2);
     for (let [taskId, content] of wanted) {
@@ -268,8 +303,16 @@ export function createTrackerRows(deps) {
         try {
           await updateRow(state, record, content, found[0], tools);
         } catch (error) {
+          if (error.code === 'write_unconfirmed') {
+            state.rows[taskId].unconfirmed = {
+              write: error.check,
+              progress: content.progress ?? record.progress,
+              finished: record.finished || Boolean(content.finishedAt),
+            };
+          }
           // A person or another writer was faster; the next pass looks at the row again.
           if (error.code !== 'row_changed') throw error;
+          if (error.displaced) reportDisplaced(taskId, error.report);
           readFor = '';
         }
       } else if (!record.attemptedAt || now() - record.attemptedAt >= retryMs) {
@@ -279,7 +322,7 @@ export function createTrackerRows(deps) {
     }
     if (!added) return;
     await sleep(settleMs);
-    find = await readRows(tools);
+    ({ find } = await readRows(tools));
     for (let [taskId, content] of wanted) {
       if (!state.rows[taskId].confirmedAt) observe(state.rows[taskId], content, find(taskId), columns);
     }

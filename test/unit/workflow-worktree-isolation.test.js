@@ -200,6 +200,19 @@ describe('per-card worktree isolation (service wiring)', () => {
     assert.equal(delegateArgs.prompt.includes(baseFile), false, 'prompt does not hand the worker a base-tree edit target');
   });
 
+  it('records submodule work that provisioning set aside on the card', async () => {
+    autonomous();
+    let provisionWorktree = stub.provisionWorktree;
+    stub.provisionWorktree = async input => ({
+      ...await provisionWorktree(input),
+      submoduleNotices: ['submodule vendor/lib: earlier work is on branch kept'],
+    });
+    createCard('exec-kept', 'in-progress', { files: ['src/x.js'] });
+    await service.orchestrateWorkItem({ cardId: 'exec-kept', force: true });
+    let returns = service.getCard('exec-kept').metadata.returns;
+    assert.equal(returns.filter(event => event.detail.includes('vendor/lib: earlier work is on branch kept')).length, 1);
+  });
+
   it('uses stable neutral branches for provider-bearing tracker IDs and preserves neutral names', () => {
     let branch = worktreeTesting.branchFor('agent-portal', 'tracker-codex-task-9');
     assert.match(branch, /^agent-portal\/card-[a-f0-9]{20}$/);
