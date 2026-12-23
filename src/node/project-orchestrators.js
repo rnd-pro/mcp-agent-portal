@@ -75,6 +75,25 @@ export function createProjectOrchestrators({ stateGraph, now = () => Date.now(),
     }, source).id;
   }
 
+  // A project without an id is the registered project of its repository, if there is one.
+  function identify({ projectId = null, cwd }) {
+    return {
+      projectId: projectId ?? projectTabsFor(stateGraph).resolveProjectIdentity({ cwd }).projectId,
+      cwd,
+    };
+  }
+
+  /**
+   * The registry key `ensure` uses for a project. Compare a run's orchestrator with this key only.
+   * @param {object} project
+   * @param {string|null} [project.projectId]
+   * @param {string} project.cwd
+   * @returns {string}
+   */
+  function keyOf(project) {
+    return projectOrchestratorKey(identify(project));
+  }
+
   /**
    * The project's orchestrator record and chat, created on first use and reused afterwards. A turn on
    * another provider starts a fresh session without splitting the project history.
@@ -84,8 +103,8 @@ export function createProjectOrchestrators({ stateGraph, now = () => Date.now(),
    * @param {string|null} [project.provider] provider the next turn runs on
    * @returns {{record: object, chatId: string, created: boolean}}
    */
-  function ensure({ projectId = null, cwd, provider = null }) {
-    projectId ??= projectTabsFor(stateGraph).resolveProjectIdentity({ cwd }).projectId;
+  function ensure({ provider = null, ...project }) {
+    let { projectId, cwd } = identify(project);
     let key = projectOrchestratorKey({
       projectId,
       cwd,
@@ -224,6 +243,7 @@ export function createProjectOrchestrators({ stateGraph, now = () => Date.now(),
 
   return {
     get,
+    keyOf,
     ensure,
     recordTurn,
     list,

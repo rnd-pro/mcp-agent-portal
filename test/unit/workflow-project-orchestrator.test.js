@@ -218,10 +218,72 @@ describe('project orchestrator sessions', () => {
       await anonymous.json();
       let denied = await invoke('workflow_board', args, anonymousSession);
       assert.equal(denied.reason, 'stage_authority_mismatch');
+      assert.equal(denied.failures[0].gate, 'caller_task');
       assert.equal(service.getCard('transport').columnId, 'ready');
     } finally {
       await new Promise(resolve => server.close(resolve));
     }
+  });
+
+  it('lets the project orchestrator request a stage for a card that names its project only by the repository', async () => {
+    sg.commit([
+      {
+        op: 'set',
+        path: 'projects/registered',
+        value: {
+          name: 'Registered',
+          path: tmpDir,
+        },
+      },
+    ], 'test');
+    readyCard('by-repository', {
+      projectId: null,
+      cwd: tmpDir,
+    });
+    await service.orchestrateWorkItem({ cardId: 'by-repository', force: true });
+    let run = runOf('by-repository');
+    assert.equal(service.getCard('by-repository').projectId, null);
+    assert.equal(run.projectOrchestrator, projectOrchestratorKey({
+      projectId: 'registered',
+      cwd: tmpDir,
+    }));
+    assert.deepEqual(requestStage('by-repository', 'execute'), {
+      ok: true,
+      recorded: true,
+      replay: false,
+    });
+    await finish('by-repository', 'Plan.');
+    assert.equal(service.getCard('by-repository').metadata.plan.runId, run.id, 'the recorded request is applied');
+  });
+
+  it('names the check that denies a stage request and records nothing', async () => {
+    readyCard('denied');
+    await service.orchestrateWorkItem({ cardId: 'denied', force: true });
+    let run = runOf('denied');
+    let key = run.projectOrchestrator;
+    let changes = {
+      active_run: [`workflowRuns/${run.id}`, { status: 'completed' }],
+      card_scope: ['workflowCards/denied', { title: 'Another scope' }],
+      project_orchestrator: [`workflowRuns/${run.id}`, { projectOrchestrator: 'another-project' }],
+      card_lease: ['workflowLeases/denied', { leaseExpiresAt: 1 }],
+      orchestrator_turn: [`orchestratorInboxes/${key}`, { runId: 'another-run' }],
+    };
+    for (let [gate, [target, change]] of Object.entries(changes)) {
+      let before = structuredClone(sg.get(target));
+      sg.merge(target, change, 'test');
+      let denied = requestStage('denied', 'execute');
+      assert.equal(denied.reason, 'stage_authority_mismatch', gate);
+      assert.deepEqual(denied.failures.map(failure => failure.gate), [gate]);
+      assert.match(denied.message, new RegExp(`^${gate}: `));
+      assert.equal(sg.get(`workflowRuns/${run.id}`).stageIntent ?? null, null);
+      sg.set(target, before, 'test');
+    }
+    let leaseFile = path.join(tmpDir, 'project-orchestrators', `${key}.lease`);
+    let holder = fs.readFileSync(leaseFile, 'utf8');
+    fs.writeFileSync(leaseFile, JSON.stringify({ ...JSON.parse(holder), runId: 'another-run' }));
+    assert.equal(requestStage('denied', 'execute').failures[0].gate, 'orchestrator_lease');
+    fs.writeFileSync(leaseFile, holder);
+    assert.equal(requestStage('denied', 'execute').recorded, true);
   });
 
   async function finish(cardId, text) {
