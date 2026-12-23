@@ -1,7 +1,7 @@
 // The low disk space warning. Agent Pool's host signals measure the free space; this only decides when it is
 // low, and holds nothing back: the disk reserve of the host settings does that for operations.
 import { readHostSignals } from '../../packages/agent-pool-mcp/src/operations/host-signals.js';
-import { resolveHostResourcesPolicy } from '../../packages/agent-pool-mcp/src/operations/profiles.js';
+import { BUILT_IN_HOST_POLICY, resolveHostResourcesPolicy } from '../../packages/agent-pool-mcp/src/operations/profiles.js';
 import { readConfig } from './config-store.js';
 
 const SAMPLE_MS = 60_000;
@@ -9,15 +9,26 @@ const SAMPLE_MS = 60_000;
 const CLEAR_RATIO = 1.2;
 
 /**
+ * @param {Record<string, any>} [hostResources]
+ * @returns {string|null} why the configured threshold cannot be used
+ */
+export function lowDiskSettingError(hostResources) {
+  let configured = hostResources?.lowDiskWarningMb;
+  if (configured === undefined || (Number.isFinite(configured) && configured >= 0)) return null;
+  return 'agentPortal.hostResources.lowDiskWarningMb must be a number of MB from 0; 0 turns the warning off';
+}
+
+/**
  * The free space below which the Portal warns: `agentPortal.hostResources.lowDiskWarningMb`, else one and a half
- * times the disk reserve (15 GB by default), so the warning comes before operations wait. 0 turns it off.
+ * times the disk reserve (15 GB by default, also without a reserve), so the warning comes before operations wait.
+ * Only a `lowDiskWarningMb` of 0 turns it off.
  * @param {Record<string, any>} [hostResources]
  * @returns {number}
  */
 export function lowDiskThresholdMb(hostResources) {
   let configured = hostResources?.lowDiskWarningMb;
-  if (Number.isFinite(configured) && configured >= 0) return configured;
-  return resolveHostResourcesPolicy(hostResources).reserve.diskMb * 1.5;
+  if (configured !== undefined && !lowDiskSettingError(hostResources)) return configured;
+  return (resolveHostResourcesPolicy(hostResources).reserve.diskMb || BUILT_IN_HOST_POLICY.reserve.diskMb) * 1.5;
 }
 
 function readDiskFreeMb() {

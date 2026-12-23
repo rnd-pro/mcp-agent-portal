@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict';
+import { Readable } from 'node:stream';
 import { afterEach, beforeEach, describe, it, mock } from 'node:test';
 
+import { readConfig } from '../../src/node/config-store.js';
 import { createLowDiskWatch, lowDiskThresholdMb } from '../../src/node/low-disk.js';
+import { createSettingsRoutes } from '../../src/node/server/routes/settings-routes.js';
 import { installBoardNotifier } from '../../web/common/board-notifier.js';
 import { configurePortalLocalization } from '../../web/common/localization.js';
 import { normalizeWorkflowBoardPayload } from '../../web/services/workflow-board.js';
@@ -79,6 +82,27 @@ describe('low disk warning', () => {
     assert.equal(lowDiskThresholdMb({ reserve: { diskMb: 20 * GB } }), 30 * GB);
     assert.equal(lowDiskThresholdMb({ lowDiskWarningMb: 5000 }), 5000);
     assert.equal(lowDiskThresholdMb({ lowDiskWarningMb: 0 }), 0);
+    assert.equal(lowDiskThresholdMb({ reserve: { diskMb: 0 } }), 15 * GB, 'no reserve does not turn the warning off');
+  });
+
+  it('refuses an unusable threshold when settings are saved, and keeps the saved ones', async () => {
+    let save = async (lowDiskWarningMb) => {
+      let answer = { body: '' };
+      let body = { agentPortal: { hostResources: { lowDiskWarningMb } } };
+      await createSettingsRoutes()['POST /api/settings'](Readable.from([JSON.stringify(body)]), {
+        writeHead(status) { answer.status = status; },
+        end(text) { answer.body = text; },
+      });
+      return answer;
+    };
+    assert.equal((await save(5000)).status, 200);
+    for (let value of ['5000', -1, null, true]) {
+      let answer = await save(value);
+      assert.equal(answer.status, 400);
+      assert.match(answer.body, /lowDiskWarningMb/);
+      assert.equal(lowDiskThresholdMb({ lowDiskWarningMb: value }), 15 * GB);
+    }
+    assert.equal(readConfig().agentPortal.hostResources.lowDiskWarningMb, 5000);
   });
 
   it('measures the real disk', () => {
