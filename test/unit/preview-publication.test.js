@@ -9,7 +9,8 @@ import { DEFAULT_WORKFLOW_BOARD_ID } from '../../src/iso/workflow-board.js';
 import { git } from '../../src/node/git-command.js';
 import { workingContentRevision } from '../../src/node/project-graph/technical-context.js';
 import { contentHit, snapshotPreview } from '../../src/node/preview-publication/preview-content.js';
-import { createSiteRepository } from '../../src/node/preview-publication/site-repository.js';
+import { runCommand } from '../../src/node/preview-publication/run-command.js';
+import { createSiteRepository, settingsRefusal } from '../../src/node/preview-publication/site-repository.js';
 import { agentPrincipal, humanPrincipal } from '../../src/node/server/principal.js';
 import { StateGraph } from '../../src/node/state-graph.js';
 import { finishNotification } from '../../src/node/tracker-queue/board-report.js';
@@ -34,7 +35,7 @@ describe('publication of an audited card preview', () => {
   };
 
   // `gitWith` wraps the host's git, to lose an answer or stop between two steps.
-  function start({ gitWith = git, serve = site.serve, waitMs = 60_000 } = {}) {
+  function start({ gitWith = git, runWith = runCommand, serve = site.serve, waitMs = 60_000 } = {}) {
     service = createWorkflowBoardService({
       stateGraph,
       projectRoot: root,
@@ -45,7 +46,7 @@ describe('publication of an audited card preview', () => {
       defaultPrincipal: humanPrincipal({ transport: { channel: 'loopback' }, label: 'local-human' }),
       previewPublication: {
         settings: () => settings,
-        site: createSiteRepository({ git: gitWith }),
+        site: createSiteRepository({ git: gitWith, run: runWith }),
         fetchImpl: serve,
         waitMs,
         liveTimeoutMs: 0,
@@ -337,6 +338,68 @@ describe('publication of an audited card preview', () => {
     await passAudit();
     assert.equal((await ask()).error, 'site_busy');
     assert.equal(published().length, 1);
+  });
+
+  it('passes a push hook of the host only with the configured variable, which no site script sees', async () => {
+    let seen = path.join(root, 'seen-by-scripts');
+    let hook = path.join(site.checkout, '.git/hooks/pre-push');
+    fs.writeFileSync(hook, '#!/bin/sh\n[ "$EXAMPLE_CONFIRM_PUSH" = yes ] && exit 0\necho "Push stopped: confirm older-share-token first" >&2\nexit 1\n', { mode: 0o755 });
+    let record = `\n;(await import('node:fs')).appendFileSync(${JSON.stringify(seen)}, String(process.env.EXAMPLE_CONFIRM_PUSH) + '\\n');`;
+    site.pushOther(Object.fromEntries(['createReviewAlbum', 'check', 'staticDeploy'].map(name =>
+      [`scripts/${name}.mjs`, `${site.show(`scripts/${name}.mjs`)}${record}`])));
+    let calls = [];
+    let moveMain = false;
+    start({
+      gitWith: async (args, cwd, options) => {
+        calls.push([args[0], options?.env]);
+        let result = await git(args, cwd, options);
+        if (args[0] === 'push' && moveMain) site.pushOther({ 'docs/note.md': 'note' });
+        return result;
+      },
+    });
+    let pushes = () => calls.filter(([command]) => command === 'push').length;
+
+    let answer = await ask();
+    assert.equal(answer.error, 'push_refused_by_host');
+    assert.match(answer.reason, /Push stopped: confirm <share> first/);
+    moveMain = true;
+    calls = [];
+    assert.equal((await ask()).error, 'push_refused_by_host');
+    assert.equal(pushes(), 1, 'a hook refusal is not retried as a moved branch');
+    assert.equal(published().length, 0);
+
+    moveMain = false;
+    calls = [];
+    settings = { ...site.settings, pushEnvironment: { EXAMPLE_CONFIRM_PUSH: 'yes' } };
+    answer = await ask();
+    assert.equal(answer.ok, true, answer.reason);
+    assert.equal(pushes(), 1);
+    assert.deepEqual(calls.filter(([, env]) => env).map(([command]) => command), ['push']);
+    assert.deepEqual([...new Set(fs.readFileSync(seen, 'utf8').trim().split('\n'))], ['undefined']);
+    assert.equal(process.env.EXAMPLE_CONFIRM_PUSH, undefined);
+  });
+
+  it('refuses push variables that change what Git runs or where it pushes', () => {
+    let check = pushEnvironment => settingsRefusal({ ...site.settings, pushEnvironment });
+    assert.equal(check(undefined), null);
+    assert.equal(check({ EXAMPLE_CONFIRM_PUSH: '1' }), null);
+    for (let name of [
+      'GIT_SSH_COMMAND', 'GIT_DIR', 'PATH', 'HOME', 'NODE_OPTIONS', 'SSH_AUTH_SOCK', 'LD_PRELOAD', 'DYLD_INSERT_LIBRARIES',
+      'XDG_CONFIG_HOME', 'HTTPS_PROXY', 'lower', '1ST', 'A-B', '',
+    ]) assert.equal(check({ [name]: '1' })?.code, 'not_configured', name);
+    for (let value of [1, true, null, {}]) assert.equal(check({ EXAMPLE_CONFIRM_PUSH: value })?.code, 'not_configured');
+    for (let value of [null, 'A=1', ['A']]) assert.equal(check(value)?.code, 'not_configured');
+  });
+
+  it('names the tool this host lacks', async () => {
+    assert.equal((await runCommand('no-such-tool-here', [], { cwd: root, timeout: 5000 })).missing, true);
+    start({
+      runWith: async (command, args, options) => (command === 'npm'
+        ? { ok: false, output: '', missing: true } : runCommand(command, args, options)),
+    });
+    let answer = await ask();
+    assert.equal(answer.error, 'tool_missing');
+    assert.match(answer.reason, /^npm cannot be found on the PATH/);
   });
 
   it('never overwrites a preview someone else changed', async () => {

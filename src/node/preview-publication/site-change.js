@@ -13,7 +13,7 @@ const SCRIPT_TIMEOUT_MS = 5 * 60_000;
  * @typedef {{ slug: string, visibility?: string, home?: unknown, sourceDir?: string, links?: string[] }} SiteDemo
  * @typedef {{ token: string, demos?: string[], revoked?: boolean }} SiteShare
  * @typedef {{ registry: { demos: SiteDemo[] }, shares: { shares: SiteShare[] } }} SiteCatalog
- * @typedef {(command: string, args: string[], options: { cwd: string, timeout: number }) => Promise<{ ok: boolean, output: string }>} RunCommand
+ * @typedef {(command: string, args: string[], options: { cwd: string, timeout: number }) => Promise<{ ok: boolean, output: string, missing?: boolean }>} RunCommand
  */
 
 /**

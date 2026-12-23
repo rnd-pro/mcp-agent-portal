@@ -138,6 +138,11 @@ The feature is off by default. Turn it on per host in `agent-portal.json`:
 - `checkout` is any clone of the site on this host whose `origin` is
   `repository`. Only its remote refs are updated; its working tree and branches
   stay as they are. The host's Git identity and credentials make the push.
+- `pushEnvironment` is optional: variables for the one `git push` of the site
+  commit, for a host whose pre-push hook asks for a deliberate confirmation, for
+  example `{ "EXAMPLE_CONFIRM_PUSH": "1" }`. Site scripts, other Git commands and
+  agents never get them. Names that change what Git runs or where it pushes are
+  refused. The host's hooks always run.
 - The host needs `git`, and `node` and `npm` in a version the site accepts. An
   album of PNG or JPEG files also needs `ffmpeg` with WebP support.
 - Limits of one preview: 25 MiB per file, 100 MiB and 1000 files in total. The

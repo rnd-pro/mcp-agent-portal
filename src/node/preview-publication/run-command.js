@@ -12,7 +12,7 @@ const PARENT_ONLY_VARIABLES = [
  * @param {string} command
  * @param {string[]} args
  * @param {{ cwd: string, timeout: number }} options
- * @returns {Promise<{ ok: boolean, output: string }>}
+ * @returns {Promise<{ ok: boolean, output: string, missing?: boolean }>} `missing` when the command is not on the PATH
  */
 export function runCommand(command, args, { cwd, timeout }) {
   return new Promise(resolve => {
@@ -35,11 +35,12 @@ export function runCommand(command, args, { cwd, timeout }) {
         process.kill(-child.pid, 'SIGKILL');
       } catch { /* the group already ended */ }
     }, timeout);
-    let settle = ok => {
+    let settle = (ok, missing = false) => {
       clearTimeout(timer);
       resolve({
         ok,
         output,
+        missing,
       });
     };
     let collect = chunk => {
@@ -49,7 +50,7 @@ export function runCommand(command, args, { cwd, timeout }) {
     child.stderr.on('data', collect);
     child.on('error', error => {
       output += error.message;
-      settle(false);
+      settle(false, error.code === 'ENOENT');
     });
     child.on('close', code => settle(code === 0));
   });

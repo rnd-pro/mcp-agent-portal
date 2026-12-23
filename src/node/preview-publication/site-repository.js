@@ -23,9 +23,13 @@ const SETTINGS = [
   'branch',
   'siteUrl',
 ];
+const PUSH_VARIABLE = /^[A-Z][A-Z0-9_]*$/;
+// Names that choose the programs Git runs, the configuration it reads or the host it reaches.
+const RESERVED_VARIABLE = /^(?:PATH|HOME|SHELL|ENV|IFS|(?:GIT|NODE|SSH|LD|DYLD|XDG|BASH|CURL|SSL)_.*|.*_PROXY)$/;
+const TOOL_TIMEOUT_MS = 30_000;
 
 /**
- * @typedef {{ enabled: boolean, checkout: string, repository: string, branch: string, siteUrl: string }} PreviewSettings
+ * @typedef {{ enabled: boolean, checkout: string, repository: string, branch: string, siteUrl: string, pushEnvironment?: Record<string, string> }} PreviewSettings
  * @typedef {{ kind: 'publish'|'remove', slug: string, title: string, type: string, source?: string, contentHash?: string, sourceRevision?: string, card: string, newLink?: boolean }} SiteRequest
  * @typedef {{ commit: string, share: import('./site-change.js').SiteShare, catalog: import('./site-change.js').SiteCatalog, repeated: boolean }} SiteResult
  */
@@ -37,7 +41,18 @@ const SETTINGS = [
 export function settingsRefusal(settings) {
   if (settings?.enabled !== true) return new PreviewRefusal('feature_off', 'preview publication is off on this host; the owner turns it on in the settings');
   let missing = SETTINGS.filter(key => typeof settings[key] !== 'string' || !settings[key].trim());
-  return missing.length ? new PreviewRefusal('not_configured', `preview publication lacks these settings: ${missing.join(', ')}`) : null;
+  if (missing.length) return new PreviewRefusal('not_configured', `preview publication lacks these settings: ${missing.join(', ')}`);
+  return pushEnvironmentRefusal(settings.pushEnvironment);
+}
+
+function pushEnvironmentRefusal(variables) {
+  if (variables === undefined) return null;
+  if (!variables || typeof variables !== 'object' || Array.isArray(variables)) {
+    return new PreviewRefusal('not_configured', 'pushEnvironment must be an object of variable names and text values');
+  }
+  let invalid = Object.keys(variables).find(name => !PUSH_VARIABLE.test(name) || RESERVED_VARIABLE.test(name)
+    || typeof variables[name] !== 'string' || variables[name].includes('\0'));
+  return invalid === undefined ? null : new PreviewRefusal('not_configured', `pushEnvironment does not accept this variable or its value: ${invalid}`);
 }
 
 function repositoryId(url) {
@@ -131,6 +146,16 @@ export function createSiteRepository({ git = runGit, run = runCommand } = {}) {
     };
   }
 
+  async function assertTools(cwd) {
+    for (let tool of ['node', 'npm']) {
+      let result = await run(tool, ['--version'], {
+        cwd,
+        timeout: TOOL_TIMEOUT_MS,
+      });
+      if (!result.ok) throw new PreviewRefusal('tool_missing', `${tool} ${result.missing ? 'cannot be found on the PATH of' : 'does not start from'} Agent Portal on this host; the site checks need it`);
+    }
+  }
+
   async function check(dir, fail) {
     let steps = [
       ['npm', ['ci', '--ignore-scripts', '--no-audit', '--no-fund', '--prefer-offline'], 'the site dependencies could not be installed'],
@@ -213,7 +238,8 @@ export function createSiteRepository({ git = runGit, run = runCommand } = {}) {
    * @returns {Promise<SiteResult|null>} null when the branch moved and the work starts again
    */
   async function pushChange({ settings, base, before, request }) {
-    let { checkout, branch } = settings;
+    let { checkout, branch, pushEnvironment } = settings;
+    await assertTools(checkout);
     let holder = await fs.mkdtemp(path.join(os.tmpdir(), 'portal-preview-site-'));
     let dir = path.join(holder, 'site');
     try {
@@ -231,15 +257,29 @@ export function createSiteRepository({ git = runGit, run = runCommand } = {}) {
         catalog,
         repeated: false,
       };
-      let push = await git(['push', 'origin', `${commit}:refs/heads/${branch}`], dir, { timeout: NETWORK_TIMEOUT_MS });
+      let push = await git(['push', '--porcelain', 'origin', `${commit}:refs/heads/${branch}`], dir, {
+        timeout: NETWORK_TIMEOUT_MS,
+        env: pushEnvironment,
+      });
       if (push.ok) return result;
       // The answer of a push can be lost after it landed: only the branch tells.
       let head = await fetchBranch(settings).catch(() => {
         throw new PreviewRefusal('push_unconfirmed', 'the push gave no answer and the site branch cannot be read; ask again to settle it');
       });
       if ((await git(['merge-base', '--is-ancestor', commit, head], checkout)).ok) return result;
-      if (head !== base) return null;
-      throw await failure(dir)('push_failed', 'the site repository refused the push', push.stderr);
+      // Git reports a ref the repository rejected on its own line; a local hook stops the push before that.
+      let rejected = /^!\t/m.test(push.stdout);
+      if (rejected && head !== base) return null;
+      let output = `${push.stdout}\n${push.stderr}`.replace(/^(?:To |error: failed to push ).*$/gm, '');
+      for (let value of Object.values(pushEnvironment ?? {})) {
+        if (value.length >= 8) output = output.replaceAll(value, '[redacted]');
+      }
+      let hookRefused = push.code === 1 && !rejected;
+      throw await failure(dir)(
+        hookRefused ? 'push_refused_by_host' : 'push_failed',
+        hookRefused ? 'a Git hook of this host refused the push' : 'the push to the site repository failed',
+        output,
+      );
     } finally {
       await git(['worktree', 'remove', '--force', dir], checkout);
       await fs.rm(holder, {
