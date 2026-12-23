@@ -6336,11 +6336,12 @@ export function createWorkflowBoardService(opts = {}) {
     let limited = isProviderLimit(errorText);
     let ownFailures = existing?.history?.filter(item => !isProviderLimit(item.detail)).length ?? 0;
     let environmentFailure = limited || Boolean(errorText) && ownFailures < (tolerances.environmentFailureLimit ?? INFRASTRUCTURE_FAILURE_LIMIT);
-    let waitUntil = quota?.retryAt
-      ?? (environmentFailure ? threadBusy(errorText, currentNow)?.retryAt : null)
-      ?? (environmentFailure
-        ? currentNow + Math.min((tolerances.backoffMs ?? DEFAULT_ESCALATION_BACKOFF_MS) * 2 ** earlierFailures, tolerances.maxBackoffMs ?? MAX_ESCALATION_BACKOFF_MS)
-        : null);
+    let backoffUntil = environmentFailure
+      ? currentNow + Math.min((tolerances.backoffMs ?? DEFAULT_ESCALATION_BACKOFF_MS) * 2 ** earlierFailures, tolerances.maxBackoffMs ?? MAX_ESCALATION_BACKOFF_MS)
+      : null;
+    let waitUntil = quota
+      ? Math.max(quota.retryAt, quota.estimated ? backoffUntil : 0)
+      : (environmentFailure ? threadBusy(errorText, currentNow)?.retryAt : null) ?? backoffUntil;
     let history = [
       ...(existing?.history ?? []),
       { kind: escalation.kind, detail: escalation.detail, runId: run.id, at: currentNow },

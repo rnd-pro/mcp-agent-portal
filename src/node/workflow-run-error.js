@@ -35,10 +35,10 @@ export function runErrorText(run, runtimeTasks) {
 /**
  * Whether a provider refused a run because its usage allowance is spent, and from when a new run may succeed.
  * The retry time comes from the provider's own "try again at H:MM AM/PM" (local clock); without one the card waits a
- * fixed interval.
+ * fixed interval (`estimated`).
  * @param {string|null|undefined} text
  * @param {number} now epoch milliseconds
- * @returns {{ retryAt: number }|null}
+ * @returns {{ retryAt: number, estimated?: boolean }|null}
  */
 export function quotaExhaustion(text, now) {
   let source = String(text ?? '');
@@ -56,7 +56,7 @@ export function quotaExhaustion(text, now) {
     if (Number.isFinite(at) && at > now) return { retryAt: at + QUOTA_RETRY_MARGIN_MS };
   }
   let clock = source.match(RETRY_CLOCK_PATTERN);
-  if (!clock) return { retryAt: now + QUOTA_DEFAULT_WAIT_MS };
+  if (!clock) return { retryAt: now + QUOTA_DEFAULT_WAIT_MS, estimated: true };
   let hours = Number(clock[1]) % 12 + (clock[3].toUpperCase() === 'PM' ? 12 : 0);
   let retry = new Date(now);
   retry.setHours(hours, Number(clock[2]), 0, 0);

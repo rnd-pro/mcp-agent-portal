@@ -3093,6 +3093,8 @@ priority: high
     let limited = settle('limited', limit, 5, limit);
     assert.equal(limited.attemptCount, 0);
     assert.equal(Math.round((limited.nextAttemptAt - now) / 60_000), 60, 'the wait is bounded');
+    assert.equal(Math.round((settle('unnamed', 'rate limit', 5, 'rate limit').nextAttemptAt - now) / 60_000), 60, 'a limit without a time backs off too');
+    assert.equal(Math.round((settle('named', 'rate limit', 5, 'rate limit, resets in 10m').nextAttemptAt - now) / 60_000), 11, 'a named reset is not stretched');
     assert.equal(settle('failing', 'Sandbox rejected the command', 5, limit).attemptCount, 5, 'a limit does not erase earlier failures');
     assert.equal(settle('failed', 'Sandbox rejected the command', 5, 'Sandbox rejected the command').attemptCount, 5, 'a failure of the work spends its attempt');
   });
