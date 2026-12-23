@@ -4313,10 +4313,24 @@ export function createWorkflowBoardService(opts = {}) {
 
   // A dependency linked during the card's own turn could not block the running card: it takes effect when the turn
   // ends. A card that asks the owner waits for the answer first.
-  function applyLinkedDependencies(board, cardId, principal) {
+  function applyTurnDependencies(board, { cardId, waiting }, principal) {
     let card = stateGraph.get(`workflowCards/${cardId}`);
     if (!card || activeRunForCard(cardId) || card.metadata?.awaitingHuman || hasActiveEscalation(card)) return;
-    restoreDependencyWait(board, card, principal);
+    if (isMainCard(card)) {
+      let upstream = otherOpenTasks(card, waiting?.waitingFor ?? []);
+      if (upstream.length) linkDependency({ cardId, dependsOn: upstream.map(id => ({ cardId: id })) }, { principal });
+    }
+    restoreDependencyWait(board, stateGraph.get(`workflowCards/${cardId}`), principal);
+  }
+
+  // The cards of other open tasks among the ids MAIN waits for. Its own children return to it without a dependency.
+  function otherOpenTasks(card, ids) {
+    let below = new Set(allCardsBelow(card.id).map(item => item.id));
+    return ids.filter(id => {
+      let other = id !== card.id && !below.has(id) && stateGraph.get(`workflowCards/${id}`);
+      return other && !classifyWorkflowGraph(ensureBoard(other.boardId)).isTerminal(other.columnId)
+        && !wouldCreateDependencyCycle(card.boardId, card.id, id);
+    });
   }
 
   // A column auto-admits iff its automation trigger fires on entry without a manual gate (the S8 auto
@@ -8887,7 +8901,7 @@ export function createWorkflowBoardService(opts = {}) {
       if (result.ok) {
         stateGraph.commit(ops, sourceForPrincipal(principal), { durable: stageChecks.length > 0 });
         committed = true;
-        for (let turn of settledTurns.values()) applyLinkedDependencies(board, turn.cardId, principal);
+        for (let turn of settledTurns.values()) applyTurnDependencies(board, turn, principal);
       }
     }
     // on_enter drive (opt-in): an auto-advanced card (e.g. into quality-audit) only fires its

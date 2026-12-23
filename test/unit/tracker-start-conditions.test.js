@@ -263,4 +263,34 @@ describe('start conditions of tracker rows', () => {
     assert.equal(harness.row('T-5').status, 'Waiting for user');
     assert.equal(harness.card(4).metadata.orchestratorBlock, undefined);
   });
+
+  it('links the open task MAIN waits for, and not its own child or a finished task', async () => {
+    let harness = open({
+      rows: [ROWS[2], ROWS[3], ROWS[4]],
+    });
+    await harness.poll();
+    await harness.service.decomposeWorkItem({
+      cardId: 'tracker-t-3',
+      childColumnId: 'ready',
+      childItems: [
+        {
+          id: 'kid',
+          title: 'Audit the shop',
+          projectId: 'shop',
+          owner: 'orchestrator',
+          acceptanceCriteria: ['Done'],
+        },
+      ],
+    }, AGENT);
+    await harness.finish('tracker-t-3', 'WAIT_FOR: kid | the child\nWORKFLOW_RESULT: completed');
+    assert.deepEqual(harness.card(3).dependsOn, []);
+    if (harness.runOf('tracker-t-4')?.status !== 'running') await harness.tick();
+    await harness.finish('tracker-t-4', 'WAIT_FOR: tracker-t-3, tracker-t-99 | the audit comes first\nWORKFLOW_RESULT: completed');
+    assert.deepEqual(harness.card(4).dependsOn.map(dep => dep.cardId), ['tracker-t-3']);
+    assert.equal(harness.card(4).lifecycle, 'blocked');
+    harness.moveCard('tracker-t-3', 'done');
+    if (harness.runOf('tracker-t-5')?.status !== 'running') await harness.tick();
+    await harness.finish('tracker-t-5', 'WAIT_FOR: tracker-t-3 | done already\nWORKFLOW_RESULT: completed');
+    assert.deepEqual(harness.card(5).dependsOn, []);
+  });
 });

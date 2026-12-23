@@ -125,8 +125,9 @@ export function checkpointPromptBlock(checkpoint, { allowanceTokens, card }) {
 // How MAIN treats conditions between tasks. Project orchestrators never read it.
 const START_CONDITIONS = [
   'Before you create or start work, read every condition in the task text, its context and stage text and its related tasks, and compare the task with the other open tasks. State the decision: start, wait or ask.',
-  'If the task needs another task on the board, link that dependency and create no runnable child cards. WAIT_FOR or needs_follow_up alone does not wait for another task.',
-  'If the prerequisite is not on the board, is paused or belongs to someone else, or the owner must accept or activate the work, end with WORKFLOW_RESULT: needs_human and name the exact condition in ESCALATION_DETAIL.',
+  'Start: decompose the task into a project child card, also for one small change. A MAIN card has no execute or audit stage, so NEXT_STAGE does nothing on it.',
+  'Wait: if the task needs another task on the board, create no runnable child cards and end with WAIT_FOR: <card id of that task> | <reason> and WORKFLOW_RESULT: completed. The board links the dependency and wakes the card when that task is done. needs_follow_up does not wait for another task.',
+  'Ask: if the prerequisite is not on the board, is paused or belongs to someone else, or the owner must accept or activate the work, end with WORKFLOW_RESULT: needs_human and name the exact condition in ESCALATION_DETAIL.',
   'A finished prerequisite is not owner acceptance or activation. An edited row is activation only if it says so. Never lift or work around a pause of the owner.',
   'Run independent tasks in parallel. Order tasks that share files or results.',
 ];
