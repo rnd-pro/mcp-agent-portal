@@ -1,6 +1,6 @@
 // What a parent card hears about a child: that it closed, that it stopped, or that it asks a person. A finished
 // stage run is progress of a child that its own orchestrator carries on; it is never reported.
-import { hasActiveEscalation } from '../../iso/workflow-board.js';
+import { hasActiveEscalation, isWakeDrivingReturn } from '../../iso/workflow-board.js';
 import { isOrchestratorRun } from '../workflow-orchestrator-return.js';
 import { RESTART_CAP } from '../workflow-card-ordering.js';
 
@@ -18,8 +18,11 @@ import { RESTART_CAP } from '../workflow-card-ordering.js';
  * @param {(cardId: string) => object[]} board.runsOf oldest first
  * @param {(card: object) => 'done'|'rejected'|null} board.closedAs
  * @param {(card: object) => object[]} board.workBelow the cards that carry the work below a card
+ * @param {(cardId: string) => object[]} board.childrenOf
  */
-export function createChildOutcomes({ cardOf, runsOf, closedAs, workBelow }) {
+export function createChildOutcomes({ cardOf, runsOf, closedAs, workBelow, childrenOf }) {
+  let outcomeId = (child, outcome) => `${child.id}:${outcome.key}`;
+
   // A closed child whose decomposed work is still open closes with the last card below it.
   function closing(child) {
     let closedAt = card => Number(card.metadata?.enteredColumnAt ?? card.updatedAt);
@@ -62,6 +65,35 @@ export function createChildOutcomes({ cardOf, runsOf, closedAs, workBelow }) {
   }
 
   /**
+   * The outcomes of its children that a turn starting now can read, recorded on its run.
+   * @param {string} parentId
+   * @returns {string[]}
+   */
+  function readableBy(parentId) {
+    return childrenOf(parentId).flatMap(child => {
+      let outcome = outcomeOf(child);
+      return outcome ? [outcomeId(child, outcome)] : [];
+    });
+  }
+
+  // An outcome carries the time its run ended, which can be before the turn although the board recorded it later. Only
+  // a run of an earlier version, without the recorded outcomes, is judged by time.
+  function wasReadable(turn, child, outcome) {
+    return turn.childOutcomes ? turn.childOutcomes.includes(outcomeId(child, outcome)) : outcome.at < turn.startedAt;
+  }
+
+  /**
+   * Whether a queued return is a finished stage of a child that is still open. Earlier versions queued those.
+   * @param {object} item
+   * @returns {boolean}
+   */
+  function isStageReturn(item) {
+    if (item.kind !== 'completed' || !item.payload?.fromCardId || !isWakeDrivingReturn(item)) return false;
+    let child = cardOf(item.payload.fromCardId);
+    return Boolean(child) && (!closedAs(child) || workBelow(child).some(card => !closedAs(card)));
+  }
+
+  /**
    * The outcome of a child that its open parent has neither received nor read in a later turn.
    * @param {object} child
    * @returns {ChildOutcome|null}
@@ -73,12 +105,14 @@ export function createChildOutcomes({ cardOf, runsOf, closedAs, workBelow }) {
     let outcome = outcomeOf(child);
     if (!outcome || child.metadata?.reportedOutcome === outcome.key) return null;
     let turn = runsOf(parent.id).filter(isOrchestratorRun).at(-1);
-    if (turn) return outcome.at > turn.startedAt ? outcome : null;
+    if (turn) return wasReadable(turn, child, outcome) ? null : outcome;
     // A parent no orchestrator ever ran for is not started by a child that a person closed without running it.
     return runsOf(child.id).length ? outcome : null;
   }
 
   return {
+    isStageReturn,
+    readableBy,
     unreportedOutcome,
   };
 }

@@ -887,6 +887,7 @@ export function createWorkflowBoardService(opts = {}) {
     runsOf: getRunsForCard,
     closedAs,
     workBelow: mainResults.workBelow,
+    childrenOf: childCardsForParent,
   });
   let projectOrchestrators = createProjectOrchestrators({ stateGraph, now, source: WORKFLOW_SOURCE });
   let initialBoard;
@@ -6969,6 +6970,26 @@ export function createWorkflowBoardService(opts = {}) {
     };
   }
 
+  // Stage results an earlier version queued on a parent whose child still works on wake nobody.
+  function dropStageReturns(board, principal, ts) {
+    for (let card of workCards()) {
+      if (card.boardId !== board.id || !card.metadata?.returns?.some(childOutcomes.isStageReturn)) continue;
+      let returns = card.metadata.returns.map(item => (childOutcomes.isStageReturn(item) ? { ...item, consumedAt: ts } : item));
+      stateGraph.commit([
+        {
+          op: 'set',
+          path: `workflowCards/${card.id}`,
+          value: cardWithMetadata(card, {
+            metadata: {
+              ...asObject(card.metadata),
+              returns,
+            },
+          }, ts, principal),
+        },
+      ], sourceForPrincipal(principal));
+    }
+  }
+
   // The one return a parent gets for each closing, stop or question of a child, whatever path the child took there.
   function reportChildOutcomes(board, principal, ts) {
     for (let child of workCards()) {
@@ -11892,6 +11913,7 @@ export function createWorkflowBoardService(opts = {}) {
       taskIds: effectiveArgs.taskIds ?? effectiveArgs.task_ids,
       inputRevision: workRevisionOf(card),
       acceptanceCriteria: card.acceptanceCriteria,
+      childOutcomes: stageAction === 'orchestrate' ? childOutcomes.readableBy(card.id) : null,
       roleRouting: { stage: stageAction, agent: stageRole.agent, source: stageRole.source, reason: stageRole.reason },
     }, { id: runId, now: ts, updatedAt: ts });
     stateGraph.commit([
@@ -13044,6 +13066,7 @@ export function createWorkflowBoardService(opts = {}) {
     // Cards the board held for a person before step outcomes returned to the orchestrator go back to it
     // (a restart on this code lands here on its first pass); they re-engage through the loop below.
     if (recoveryAuto || args.force) terminated.push(...returnBoardHeldCards(board, principal, currentNow));
+    dropStageReturns(board, principal, currentNow);
     reportChildOutcomes(board, principal, currentNow);
 
     // S9a: a queued actionable return is a driver candidate alongside an active escalation, so a

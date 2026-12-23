@@ -1996,6 +1996,8 @@ export function normalizeWorkflowRunInput(input = {}, opts = {}) {
     // The task input revision the run was started for (card.metadata.tracker.revision); a result for an
     // older revision is fenced at settle instead of advancing the card.
     inputRevision: nonNegativeIntOrNull(input.inputRevision ?? input.input_revision),
+    // The outcomes of child cards an orchestrator turn could read when it started (child-outcomes.js); null when unknown.
+    childOutcomes: Array.isArray(input.childOutcomes) ? textArray(input.childOutcomes) : null,
     // The acceptance criteria the run started against; a rework reports the ones that changed since.
     acceptanceCriteria: textArray(input.acceptanceCriteria ?? input.acceptance_criteria),
     // How the run's context was prepared (team-memory/run-preparation.js): role, Team Memory revisions,

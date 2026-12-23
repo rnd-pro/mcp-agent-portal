@@ -422,6 +422,64 @@ describe('what wakes MAIN while its child cards work', () => {
     assert.equal(harness.turns().length, turns + 2);
   });
 
+  it('reports a stop whose run ended before the last MAIN turn but was recorded after it started', async () => {
+    let harness = await started();
+    let undecided = 'Looked at it.\nWORKFLOW_RESULT: completed';
+    harness.patchCard('a', {}, { columnId: 'ready' });
+    let [taskId] = harness.runOf('a').taskIds;
+    let endedAt = harness.clock.value++;
+    harness.closeChild('b');
+    await harness.tick();
+    let turns = harness.turns().length;
+    assert.ok(harness.runOf(MAIN).startedAt > endedAt, 'the MAIN turn started after the run ended');
+    await harness.service.reconcileWorkflowRuntimeTasks({ boardId: harness.board.id }, new Map([
+      [
+        taskId,
+        {
+          id: taskId,
+          status: 'completed',
+          completedAt: endedAt,
+          events: [{ text: undecided }],
+        },
+      ],
+      ...harness.runOf(MAIN).taskIds.map(id => [id, { id, status: 'running', events: [] }]),
+    ]));
+    assert.equal(harness.card('a').metadata.orchestratorBlock?.at, endedAt);
+    let wait = 'WAIT_FOR: a | the stopped part\nWORKFLOW_RESULT: completed';
+    await harness.finish(MAIN, wait);
+    await harness.tick();
+    assert.equal(harness.turns().length, turns + 1, 'the turn that ran could not read the stop');
+    await harness.finish(MAIN, wait);
+    await harness.tick();
+    assert.equal(harness.turns().length, turns + 1, 'it is reported once');
+  });
+
+  it('starts no turn for a finished stage an earlier version queued while the child is open', async () => {
+    let harness = await started();
+    let turns = harness.turns().length;
+    harness.patchCard(MAIN, {
+      returns: [
+        {
+          eventId: 'routed-stage',
+          kind: 'completed',
+          terminal: true,
+          actionable: true,
+          routed: true,
+          correlationId: MAIN,
+          payload: {
+            fromCardId: 'a',
+          },
+          raisedAt: harness.clock.value,
+        },
+      ],
+    });
+    await harness.tick();
+    assert.equal(harness.turns().length, turns);
+    harness.closeChild('a');
+    await harness.tick();
+    assert.equal(harness.turns().length, turns + 1, 'the closing is reported');
+  });
+
   it('wakes MAIN for a failed run, a stopped child, a question and an edit of the owner', async () => {
     let wakes = {
       failure: harness => harness.patchCard(MAIN, {
