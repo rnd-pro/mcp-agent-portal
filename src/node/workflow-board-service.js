@@ -25,6 +25,7 @@ import {
   normalizeWorkflowDependsOn,
   normalizeWorkflowLeaseInput,
   normalizeWorkflowLifecycle,
+  normalizeProviderLimit,
   normalizeWorkflowRunInput,
   isRecoveryRecord,
   recoveryRecordId,
@@ -3389,6 +3390,27 @@ export function createWorkflowBoardService(opts = {}) {
     return next;
   }
 
+  // Whether the board still starts a stopped card without a person: its restart is queued, or it may queue one.
+  function restartsByItself(card) {
+    let board = ensureBoard(card.boardId);
+    if (deriveCardWaiting(board, card)?.reason === 'human') return false;
+    return Boolean(liveQueueEntryForCard(board.id, card.id))
+      || (normalizeWorkflowBoardAutomation(board.automation).recovery === 'auto'
+        && autoOrchestrationCandidate(board, { ...card, metadata: withOrchestratorTurn(card.metadata, '', now()) }).ok);
+  }
+
+  // When a dependency-blocked card started to wait. The time an open upstream waits for its provider does not count.
+  function dependencyWaitSince(card) {
+    let limits = cardDependsOn(card).map(({ cardId }) => {
+      let upstream = stateGraph.get(`workflowCards/${cardId}`);
+      if (!upstream || boardGraph(ensureBoard(upstream.boardId)).classifier.isTerminal(upstream.columnId)) return 0;
+      let ended = getRunsForCard(cardId).filter(run => !RUNNING_RUN_STATUSES.has(run.status)).at(-1);
+      let limit = normalizeProviderLimit(ended?.providerLimit, ended?.completedAt);
+      return limit && (activeRunForCard(cardId) || restartsByItself(upstream)) ? limit.until : 0;
+    });
+    return Math.max(Number(dependencyBlockState(card)?.blockedAt), ...limits);
+  }
+
   // Is an upstream card already in a settled terminal-failure state? (F-DEP-2 level check.) True when
   // its latest run terminal-FAILED (error|failed|cancelled) and nothing is still in flight that could
   // clear it (no requested/running/recovering run). This is the level-triggered counterpart of the
@@ -3414,7 +3436,7 @@ export function createWorkflowBoardService(opts = {}) {
     if (!runs.length) return false;
     if (runs.some(run => RUNNING_RUN_STATUSES.has(run.status))) return false;
     let latest = runs[runs.length - 1];
-    if (latest.providerLimit && !upstreamCard.metadata?.orchestratorBlock) return false;
+    if (latest.providerLimit && restartsByItself(upstreamCard)) return false;
     return ['error', 'failed', 'cancelled'].includes(textOrNull(latest.status));
   }
 
@@ -3520,10 +3542,7 @@ export function createWorkflowBoardService(opts = {}) {
         }
         continue;
       }
-      let block = dependencyBlockState(live);
-      // The time an upstream waited for its provider does not count towards the horizon.
-      let limits = cardDependsOn(live).flatMap(dep => getRunsForCard(dep.cardId)).map(run => run.providerLimit?.until ?? 0);
-      let blockedAt = Math.max(Number(block?.blockedAt), ...limits);
+      let blockedAt = dependencyWaitSince(live);
       if (Number.isFinite(blockedAt) && (currentNow - blockedAt) >= MAX_BLOCKED_AGE_MS && !hasActiveEscalation(live)) {
         // A card blocked past the horizon returns to the orchestrator, which decides whether to wait, release,
         // reroute or cancel it; past the return cap automatic retries stop.
@@ -6027,10 +6046,15 @@ export function createWorkflowBoardService(opts = {}) {
     });
     if (waiting?.reason !== 'dependency') return waiting;
     let upstream = cardDependsOn(card).flatMap(dep => {
-      let refusal = liveQueueEntryForCard(board.id, dep.cardId)?.capacityWait?.message;
-      return refusal ? [`${getCard(dep.cardId).title}: ${refusal}`] : [];
+      let target = stateGraph.get(`workflowCards/${dep.cardId}`);
+      let refusal = target && liveQueueEntryForCard(target.boardId, target.id)?.capacityWait?.message;
+      return refusal ? [`${target.title}: ${refusal}`] : [];
     });
-    return upstream.length ? { ...waiting, message: upstream.join(' ') } : waiting;
+    return {
+      ...waiting,
+      dueAt: waiting.dueAt && dependencyWaitSince(card) + MAX_BLOCKED_AGE_MS,
+      ...(upstream.length ? { message: upstream.join(' ') } : {}),
+    };
   }
 
   function waitingDrivesReengagement(waiting) {
@@ -8827,13 +8851,8 @@ export function createWorkflowBoardService(opts = {}) {
           // A card that hit a provider limit is waiting, not failed: its parent and its dependents are told only when
           // nothing restarts it.
           let waitsForLimit = nextStatus !== 'completed' && escalationDelta?.status === 'raised'
-            && normalizeWorkflowBoardAutomation(board.automation).recovery === 'auto'
             && providerLimitWait(run, runtimeTasks) !== null
-            && autoOrchestrationCandidate(board, {
-              ...latestCard,
-              columnId: nextColumnId,
-              metadata: withOrchestratorTurn(nextMetadata, '', currentNow),
-            }).ok;
+            && restartsByItself({ ...latestCard, columnId: nextColumnId, metadata: nextMetadata });
           if (waitsForLimit) {
             nextRun.providerLimit = { ...runtimeTasks.get(run.taskIds.at(-1)).providerLimit };
             failedUpstreamIds.delete(card.id);

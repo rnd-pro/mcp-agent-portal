@@ -1954,6 +1954,9 @@ export function isRecoveryRecord(run) {
   return String(run?.id ?? '').startsWith(RECOVERY_RECORD_PREFIX);
 }
 
+// Agent Pool takes a later reset for an unknown one.
+const LONGEST_PROVIDER_LIMIT_MS = 8 * 24 * 60 * 60 * 1000;
+
 export function normalizeWorkflowRunInput(input = {}, opts = {}) {
   let now = opts.now ?? Date.now();
   let id = textOrNull(opts.id ?? input.id);
@@ -2033,8 +2036,8 @@ export function normalizeWorkflowRunInput(input = {}, opts = {}) {
     suspension: normalizeRunSuspension(input.suspension),
     // The run limit stop Agent Pool recorded on the run's task, kept after the task is purged; null when none.
     stopped: normalizeRunStop(input.stopped),
-    // The provider limit that ended the run, while the board restarts its card by itself: a wait, not a failure.
-    providerLimit: input.providerLimit && typeof input.providerLimit === 'object' ? { ...input.providerLimit } : null,
+    // The provider limit that ended a run whose card the board restarts by itself: a wait, not a failure.
+    providerLimit: normalizeProviderLimit(input.providerLimit, input.completedAt ?? now),
   };
 }
 
@@ -2053,6 +2056,17 @@ function normalizeGuidanceFingerprints(value) {
     humanReply: /** @type {string|null} */ (fields.humanReply),
     ...(fields.handoff !== undefined ? { handoff: /** @type {string|null} */ (fields.handoff) } : {}),
   };
+}
+
+/**
+ * A provider's reported limit, or null when its reset is not a plausible time.
+ * @param {{ until?: any }|null|undefined} limit
+ * @param {number} endedAt when the run ended
+ * @returns {{ until: number }|null}
+ */
+export function normalizeProviderLimit(limit, endedAt) {
+  let until = limit?.until;
+  return Number.isFinite(until) && until - endedAt < LONGEST_PROVIDER_LIMIT_MS ? { until } : null;
 }
 
 function normalizeRunStop(value) {

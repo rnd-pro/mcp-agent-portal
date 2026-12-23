@@ -90,6 +90,7 @@ describe('a card its provider limited', () => {
   it('does not count a limit of days towards the time a dependent may wait', async () => {
     let board = await limitedBoard();
     await board.limit(60 * HOUR);
+    assert.equal(board.service.cardWaiting('c').dueAt, board.runOf('b').providerLimit.until + 24 * HOUR);
     await board.pass(62 * HOUR, 2 * HOUR);
     assert.equal(board.runOf('b').status, 'running');
     assertWaits(board);
@@ -121,6 +122,49 @@ describe('a card its provider limited', () => {
     await manual.limit(HOUR);
     await manual.tick();
     assert.match(manual.card('c').metadata.escalation.detail, /Upstream dependency b reached a terminal failure/);
+  });
+
+  it('fails its dependent when a person takes over its restart after the limit', async () => {
+    let takeovers = {
+      recovery: board => board.service.updateWorkflowBoard({ patch: { automation: { recovery: 'manual' } }, actor: 'test', reason: 'test' }),
+      lane: board => board.patchCard('b', { columnId: 'needs-decision' }),
+    };
+    for (let [name, takeOver] of Object.entries(takeovers)) {
+      let board = await limitedBoard();
+      await board.limit(2 * HOUR);
+      await board.pass(MINUTE);
+      assertWaits(board);
+      takeOver(board);
+      await board.pass(MINUTE);
+      assert.match(board.card('c').metadata.escalation?.detail ?? '', /Upstream dependency b reached a terminal failure/, name);
+    }
+  });
+
+  it('can be deleted while its restart is queued', async () => {
+    let board = await limitedBoard();
+    let { service } = board;
+    service.createOrUpdateCard({ ...item('d', 'docs'), columnId: 'ideas', actor: 'test' });
+    service.linkDependency({ cardId: 'c', dependsOn: [{ cardId: 'b', onUpstreamFailure: 'release' }, { cardId: 'd' }] }, HUMAN);
+    await board.limit(2 * HOUR);
+    await board.pass(12 * MINUTE, 6 * MINUTE);
+    assert.match(service.cardWaiting('c').message, /^Part b:/);
+    service.deleteWorkItem({ cardId: 'b' }, HUMAN);
+    assert.equal(service.cardWaiting('c').message, undefined);
+    service.getBoardProjection({ boardId: board.board.id });
+    await board.tick();
+    assertWaits(board);
+  });
+
+  it('names the limit of an upstream on another board', async () => {
+    let board = await limitedBoard();
+    let { service, sg } = board;
+    await board.limit(2 * HOUR);
+    await board.pass(12 * MINUTE, 6 * MINUTE);
+    let other = service.ensureBoard('other', { spec: board.board }).id;
+    let entry = service.listQueueEntries(board.board.id).find(({ cardId }) => cardId === 'b');
+    board.patchCard('b', { boardId: other });
+    sg.commit([{ op: 'set', path: `workflowQueueEntries/${entry.admissionId}`, value: { ...entry, boardId: other } }], 'test');
+    assert.match(service.cardWaiting('c').message ?? '', /^Part b: Provider "claude" quota window is used up$/);
   });
 
   it('spends no attempt on limits in a row', async () => {

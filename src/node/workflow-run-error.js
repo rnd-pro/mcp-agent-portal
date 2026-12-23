@@ -1,3 +1,5 @@
+import { normalizeProviderLimit } from '../iso/workflow-board.js';
+
 const MAX_DETAIL_LENGTH = 400;
 const QUOTA_PATTERN = /usage limit|rate limit|quota (?:exceeded|exhausted|reached)|out of credits/i;
 const QUOTA_TEXT_WAIT_MS = 15 * 60 * 1000;
@@ -47,7 +49,9 @@ export function quotaExhaustion(text, now) {
  */
 export function providerLimitWait(run, runtimeTasks) {
   let task = runtimeTasks instanceof Map ? runtimeTasks.get(run?.taskIds?.at(-1)) : null;
-  return task?.providerLimit ? task.providerLimit.until - (task.completedAt ?? Date.now()) : null;
+  let endedAt = task?.completedAt ?? Date.now();
+  let limit = normalizeProviderLimit(task?.providerLimit, endedAt);
+  return limit && limit.until - endedAt;
 }
 
 /**
