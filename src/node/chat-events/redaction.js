@@ -13,7 +13,7 @@ const SECRET_FIELD_RE = /\b(authorization|cookie|password|secret|session[_ -]?id
 // further characters, one of them a digit. Plain words ("session", "tokens", "token budget") stay readable;
 // a value given as `name: value` is caught by SECRET_FIELD_RE.
 const SECRET_WORD_RE = /\b(?:secret|session|token|api[_-]?key)(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9_-]{4,}\b/gi;
-export const KEY_PREFIX_RE = /\b(?:sk|pk|rk)-[A-Za-z0-9_-]{16,}|\b[sr]k_(?:live|test)_[A-Za-z0-9]{10,}|\bgithub_pat_[A-Za-z0-9_]{20,}|\bnpm_[A-Za-z0-9]{30,}|\bGOCSPX-[A-Za-z0-9_-]{20,}|\bgh[pousr]_[A-Za-z0-9]{20,}|\bxox[abprs]-[A-Za-z0-9-]{10,}|\bAKIA[0-9A-Z]{16}\b|\bAIza[0-9A-Za-z_-]{30,}/g;
+export const KEY_PREFIX_RE = /\b(?:sk|pk|rk)-[A-Za-z0-9_-]{16,}|\b[sr]k_(?:live|test)_[A-Za-z0-9]{10,}|\bgithub_pat_[A-Za-z0-9_]{20,}|\bnpm_[A-Za-z0-9]{30,}|\bGOCSPX-[A-Za-z0-9_-]{20,}|\bglpat-[A-Za-z0-9_-]{20,}|\bhf_[A-Za-z0-9]{30,}|\bsbp_[a-f0-9]{40}|\bwhsec_[A-Za-z0-9+/=]{24,}|\bhooks\.slack\.com\/(?:services|workflows)\/[\w/]{8,}|\bgh[pousr]_[A-Za-z0-9]{20,}|\bxox[abprs]-[A-Za-z0-9-]{10,}|\bAKIA[0-9A-Z]{16}\b|\bAIza[0-9A-Za-z_-]{30,}/g;
 // Credential shapes the other patterns miss: bot tokens, OAuth access tokens and signed web tokens.
 export const TOKEN_SHAPE_RE = /(?<!\d)\d{6,12}:AA[A-Za-z0-9_-]{30,}|\bya29\.[A-Za-z0-9._-]{20,}|\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g;
 // The password part of `scheme://user:password@host`.

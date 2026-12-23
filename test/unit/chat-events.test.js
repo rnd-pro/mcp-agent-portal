@@ -502,8 +502,9 @@ describe('chat event storage', () => {
       'C:\\\\Users\\\\person\\\\out.json',
     ];
     for (let file of paths) assert.equal(redactText(`see ${file} now`), 'see [local-path] now', file);
-    let key = ['sk', 'live', 'a1B2'.repeat(5)].join('_');
-    assert.equal(redactText(`use ${key} now`), 'use [redacted-key] now');
+    for (let key of [['sk', 'live', 'a1B2'.repeat(5)].join('_'), `glpat-${'a1B2'.repeat(6)}`, ['hf', 'a1B2'.repeat(9)].join('_')]) {
+      assert.equal(redactText(`use ${key} now`), 'use [redacted-key] now');
+    }
     assert.equal(redactText('mail per\u200bson@company\u2060.io now'), 'mail [email] now');
     assert.equal(redactText('pass\u200bword: hunter2'), 'password: [redacted]');
     for (let text of ['\u{1f468}\u200d\u{1f4bb} done', '\u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645', '/var/log/system.log', '/tmp/x']) assert.equal(redactText(text), text);
