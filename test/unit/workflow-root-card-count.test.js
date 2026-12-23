@@ -106,6 +106,20 @@ describe('the run count of a card', () => {
     assert.deepEqual([root, part, beside].map(runsOf), [0, 0, 0]);
   });
 
+  it('starts anew by an answer on the parent an agent moved the card to', (t) => {
+    let { board, add, spend, move, runsOf } = tree(t);
+    let [root, other] = ['Root', 'Other'].map(title => add(title));
+    let part = add('Part', root);
+    let below = add('Below', part);
+    move(part, other, AGENT);
+    for (let cardId of [root, part, below]) spend(cardId, 3);
+    board.service.replyToCard({
+      cardId: other,
+      body: 'Use the second option.',
+    });
+    assert.deepEqual([root, part, below].map(runsOf), [3, 0, 0]);
+  });
+
   it('stays with the cards above it when an agent moves the part', (t) => {
     let { add, spend, done, move, runsOf } = tree(t);
     let root = add('Root');
@@ -121,6 +135,20 @@ describe('the run count of a card', () => {
     move(other, looping);
     done(other);
     assert.deepEqual([first, looping].map(runsOf), [3, 0], 'a person moves the part for good');
+  });
+
+  it('keeps the answer of the owner on a deleted card', (t) => {
+    let { board, add, spend, remove, runsOf } = tree(t);
+    let root = add('Root');
+    let part = add('Part', root);
+    for (let cardId of [root, part]) spend(cardId, 3);
+    board.service.replyToCard({
+      cardId: part,
+      body: 'Drop it.',
+    });
+    assert.equal(runsOf(root), 0);
+    remove(part);
+    assert.equal(runsOf(root), 0);
   });
 
   it('keeps the progress and the place of deleted cards', (t) => {

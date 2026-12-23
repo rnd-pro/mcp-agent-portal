@@ -1976,6 +1976,7 @@ export function normalizeWorkflowRunInput(input = {}, opts = {}) {
       rootCardId: textOrNull(input.deletedCard.rootCardId),
       above: textArray(input.deletedCard.above),
       doneAt: nonNegativeNumberOrNull(input.deletedCard.doneAt),
+      ownerInputAt: nonNegativeNumberOrNull(input.deletedCard.ownerInputAt),
     } : null,
     /** @type {string|null} Admission identity supplied when the run was dispatched. */
     admissionId: textOrNull(input.admissionId ?? input.admission_id),

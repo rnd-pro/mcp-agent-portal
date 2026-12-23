@@ -2373,8 +2373,14 @@ export function createWorkflowBoardService(opts = {}) {
       .sort((a, b) => b.tokens - a.tokens);
   }
 
+  // When the owner last answered on a card or revised its task.
+  function ownerInputAt(card) {
+    return Math.max(card?.metadata?.humanAnswer?.at ?? 0, card?.metadata?.workRevisedAt ?? 0);
+  }
+
   // The run count of each open card of a root since its last progress, read from the stored cards and runs. An owner
-  // answer or a task revision is progress for its card, the cards above and the cards below. Between those, each card
+  // answer or a task revision is progress for its card, the cards above and the cards below, also below a parent an agent
+  // moved them to. Between those, each card
   // makes progress once by its first audit PASS, for itself and the cards above, and each child once by closing as done
   // after a completed run of its own or a PASS, for the cards above. `decision` is the orchestrator turn the board gave the
   // card at the limit after that; its one continuation counts the runs anew. A time stamp in the future counts for nothing.
@@ -2387,7 +2393,7 @@ export function createWorkflowBoardService(opts = {}) {
     let runs = index.runsByRoot.get(root) ?? [];
     let above = new Map(group.map(card => [card.id, cardsAbove(card, root)]));
     let parents = new Set([...above.values()].map(ids => ids[0]));
-    let given = new Map(group.map(({ id, metadata }) => [id, Math.max(past(metadata?.humanAnswer?.at), past(metadata?.workRevisedAt))]));
+    let given = new Map(group.map(card => [card.id, past(ownerInputAt(card))]));
     let doneAt = new Map();
     for (let card of group) {
       if (parents.has(card.id) || !isSuccessfulClose(board, card.columnId)) continue;
@@ -2396,6 +2402,7 @@ export function createWorkflowBoardService(opts = {}) {
     for (let { cardId, deletedCard } of runs) {
       if (!deletedCard) continue;
       if (!above.has(cardId)) above.set(cardId, deletedCard.above);
+      raise(given, cardId, past(deletedCard.ownerInputAt));
       let at = past(deletedCard.doneAt);
       if (at) doneAt.set(cardId, Math.min(at, doneAt.get(cardId) ?? Infinity));
     }
@@ -2404,6 +2411,15 @@ export function createWorkflowBoardService(opts = {}) {
       for (let upper of ids) {
         raise(inputAt, upper, given.get(id) ?? 0);
         raise(inputAt, id, given.get(upper) ?? 0);
+      }
+    }
+    for (let { id, parentCardId } of group) {
+      let seen = new Set([id]);
+      while (parentCardId && !seen.has(parentCardId)) {
+        seen.add(parentCardId);
+        let parent = stateGraph.get(`workflowCards/${parentCardId}`);
+        raise(inputAt, id, past(ownerInputAt(parent)));
+        parentCardId = parent?.parentCardId;
       }
     }
     let worked = new Set();
@@ -3849,9 +3865,9 @@ export function createWorkflowBoardService(opts = {}) {
   }
 
   // Whether a card at its run limit can take its orchestrator turn now.
-  function canDecideOnLimit(board, card) {
+  function canDecideOnLimit(board, card, runs) {
     let block = card.metadata?.orchestratorBlock;
-    return !activeRunForCard(card.id) && !heldByPause(card.id) && (!block || block.cause === 'root_convergence') && !card.metadata?.awaitingHuman
+    return !runs.some(run => RUNNING_RUN_STATUSES.has(run.status)) && !heldByPause(card.id, runs) && (!block || block.cause === 'root_convergence') && !card.metadata?.awaitingHuman
       && card.columnId !== decisionColumnId(board) && card.metadata?.escalation?.kind !== 'needs_human';
   }
 
@@ -3937,10 +3953,11 @@ export function createWorkflowBoardService(opts = {}) {
           continue;
         }
         if (terminal) continue;
+        let runs = index.runsByCard.get(card.id) ?? [];
         let decides = verdict.stoppedBy?.card.id === card.id;
         let decision = decides ? verdict.stoppedBy.decision : null;
-        if (decision && rootDecisionDue(card, index.runsByCard.get(card.id))) continue;
-        if (decides && !decision && canDecideOnLimit(board, card)) {
+        if (decision && rootDecisionDue(card, runs)) continue;
+        if (decides && !decision && canDecideOnLimit(board, card, runs)) {
           ops.push(...rootDecisionOps(card, verdict, ts, principal));
           breaches ??= verdict.breaches;
           recipient ??= card.id;
@@ -3949,7 +3966,7 @@ export function createWorkflowBoardService(opts = {}) {
         let detail = rootHoldDetail(verdict, index);
         if (block && !(holding ? verdict.stoppedBy && block.detail !== detail : decision)) continue;
         if (card.columnId === decisionColumnId(board) || card.metadata?.escalation?.kind === 'needs_human') continue;
-        if (activeRunForCard(card.id) || hasPausedRun(card.id)) continue;
+        if (runs.some(run => RUNNING_RUN_STATUSES.has(run.status)) || hasPausedRun(card.id, runs)) continue;
         let notify = verdict.stoppedBy ? Boolean(decision) && !holding : !previous && !held.length;
         let metadata = blockOrchestratorMetadata(card, detail, { cause: 'root_convergence', root }, ts, notify);
         if (card.metadata?.orchestratorTurn) metadata.orchestratorTurn = card.metadata.orchestratorTurn;
@@ -4865,14 +4882,14 @@ export function createWorkflowBoardService(opts = {}) {
   // ── Drain / admission pass (D1.1-D1.5, inv 1-7, 36, 41-44) ────────────────────────────────────
   // The SOLE owner of queued→admitting→running + lease grant, run under the board-admission lease.
   // INLINE (best-effort after an enqueue) and the scheduler LOOP call the same code path.
-  function heldByPause(cardId) {
+  function heldByPause(cardId, runs = undefined) {
     let card = stateGraph.get(`workflowCards/${cardId}`);
     if (!card) return false;
-    return normalizeRecoveryFlags(card.recoveryFlags).includes('blocked') || hasPausedRun(cardId) || Boolean(pauseOver(card));
+    return normalizeRecoveryFlags(card.recoveryFlags).includes('blocked') || hasPausedRun(cardId, runs) || Boolean(pauseOver(card));
   }
 
-  function hasPausedRun(cardId) {
-    return getRunsForCard(cardId).some(run => run.status === 'paused');
+  function hasPausedRun(cardId, runs = getRunsForCard(cardId)) {
+    return runs.some(run => run.status === 'paused');
   }
 
   async function drainWorkflowQueue(boardId, opts = {}, context = {}) {
@@ -10585,6 +10602,7 @@ export function createWorkflowBoardService(opts = {}) {
           deletedCard: {
             ...deletedCard,
             doneAt: run.deletedCard?.doneAt ?? deletedCard.doneAt,
+            ownerInputAt: Math.max(run.deletedCard?.ownerInputAt ?? 0, ownerInputAt(card)),
           },
         },
       })),
