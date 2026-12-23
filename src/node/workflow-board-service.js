@@ -6365,6 +6365,7 @@ export function createWorkflowBoardService(opts = {}) {
       capacityWait: entry?.capacityWait ?? null,
       auditPassed: auditPassedFor(card.id),
       leaseExpired: leaseExpiredAt(card.id, opts.now ?? now()),
+      pendingResult: mainResults.pendingResult(card),
     });
     if (waiting?.reason !== 'dependency') return waiting;
     let upstream = cardDependsOn(card).flatMap(dep => {
