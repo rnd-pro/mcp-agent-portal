@@ -281,7 +281,7 @@ export function orchestratorTurnBlock(record, routes = [], stage = {}) {
       '- For a justified execute model change, use workflow_board update_item on this card with patch.metadata.modelChoice.execute = {provider, model, reasoningEffort, reason}. Pick one exact route below and give a short reason. Leave unchanged when the default is sufficient.',
       JSON.stringify(routes),
     ] : []),
-    '- Record the role choice of the stages on the card through `workflow_board` `update_item` with `patch: { metadata: { roleChoice: { execute: { agent, reason }, audit: { agent, reason } } } }`. Each agent is a slug connected to that stage, and each reason is one short sentence. The board routes the stage to that agent; a slug outside the stage is refused with its reason, and the audit agent must differ from the executor.',
+    '- Record the role choice of the stages on the card through `workflow_board` `update_item` with `patch: { metadata: { roleChoice: { execute: { agent, reason }, audit: { agent, reason } } } }`. Each agent is a slug connected to that stage, and each reason is one short sentence. The execute agent selects among the execute columns the card can reach; a slug no reachable execute column connects is refused on save with its reason, and the audit agent must differ from the executor.',
     ...(record.projectId && stage.runId ? [
       '- Reflection is optional. Follow the shared `orchestrator-self-reflection` skill and its access rules. '
         + `Project ${record.projectId}, card ${stage.cardId ?? 'unknown'}. `

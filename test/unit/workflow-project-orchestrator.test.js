@@ -526,6 +526,102 @@ describe('project orchestrator sessions', () => {
     assert.equal(requestStage('unexecuted', 'execute').ok, true, 'the same turn can still request the execution');
   });
 
+  // The live board's Design stage between ready and in-progress, written as one revision.
+  function addDesignStage() {
+    let inProgress = board.columns.findIndex(column => column.id === 'in-progress');
+    let design = {
+      id: 'design',
+      title: 'Design',
+      automation: { trigger: 'lease_required', action: 'execute', mode: 'gated', agents: ['ui-designer'] },
+    };
+    sg.merge(`workflowBoards/${board.id}`, {
+      columns: [...board.columns.slice(0, inProgress), design, ...board.columns.slice(inProgress)],
+      transitions: [
+        ...board.transitions,
+        { from: 'ready', to: 'design', gates: ['has_owner_and_acceptance', 'no_active_blocker'] },
+        { from: 'design', to: 'rejected', gates: [] },
+      ],
+      version: board.version + 1,
+    });
+    board = service.ensureBoard();
+  }
+
+  async function routeExecute(cardId, roleChoice) {
+    readyCard(cardId);
+    await service.orchestrateWorkItem({ cardId, force: true });
+    if (roleChoice) service.updateWorkItem({ cardId, patch: { metadata: { roleChoice } } }, {});
+    await finish(cardId, 'Plan: change it.\nWORKFLOW_RESULT: completed\nNEXT_STAGE: execute');
+    let columnId = service.getCard(cardId).columnId;
+    await service.drainWorkflowQueue(board.id, {});
+    let execute = pool.calls.at(-1);
+    return { columnId, stage: execute.stage, agent: execute.agent_slug };
+  }
+
+  it('an orchestrator execute request routes a ui-designer card from ready to Design and starts its run there', async () => {
+    addDesignStage();
+    let routed = await routeExecute('designer', { execute: { agent: 'ui-designer', reason: 'Layout work' } });
+    assert.deepEqual(routed, { columnId: 'design', stage: 'execute', agent: 'ui-designer' });
+  });
+
+  it('an orchestrator execute request with ui-engineer or no role choice starts in In Progress', async () => {
+    addDesignStage();
+    let engineer = await routeExecute('engineer', { execute: { agent: 'ui-engineer', reason: 'CSS-only change' } });
+    assert.equal(engineer.columnId, 'in-progress');
+    assert.equal(engineer.agent, 'ui-engineer');
+    let plain = await routeExecute('plain', null);
+    assert.equal(plain.columnId, 'in-progress');
+    assert.equal(plain.stage, 'execute');
+  });
+
+  async function reworkFromAudit(cardId, auditStatus, { blocker = false } = {}) {
+    await executedCardInReady(cardId);
+    sg.merge(`workflowCards/${cardId}`, {
+      columnId: 'quality-audit',
+      ...(blocker ? { blockers: [{ id: 'blocker-1', reason: 'Open dependency' }] } : {}),
+    });
+    sg.commit([{
+      op: 'set',
+      path: `workflowChecks/${cardId}`,
+      value: { cardId, checks: { audit: { status: auditStatus, at: 1 } } },
+    }], 'test:audit-result');
+    return requestStage(cardId, 'execute');
+  }
+
+  it('a failed audit sends the card from Quality Audit back to In Progress, with or without a ui-engineer choice', async () => {
+    addDesignStage();
+    let plain = await reworkFromAudit('reworked-plain', 'failed');
+    assert.equal(plain.ok, true, JSON.stringify(plain.failures ?? plain));
+    await settleTurn('reworked-plain');
+    assert.equal(service.getCard('reworked-plain').columnId, 'in-progress');
+
+    await executedCardInReady('reworked-engineer');
+    service.updateWorkItem({
+      cardId: 'reworked-engineer',
+      patch: { metadata: { roleChoice: { execute: { agent: 'ui-engineer', reason: 'CSS-only change' } } } },
+    }, {});
+    sg.merge('workflowCards/reworked-engineer', { columnId: 'quality-audit' });
+    sg.commit([{
+      op: 'set',
+      path: 'workflowChecks/reworked-engineer',
+      value: { cardId: 'reworked-engineer', checks: { audit: { status: 'failed', at: 1 } } },
+    }], 'test:audit-result');
+    assert.equal(requestStage('reworked-engineer', 'execute').ok, true);
+  });
+
+  it('a passed audit refuses rework to execute with rework_authorized', async () => {
+    addDesignStage();
+    let refused = await reworkFromAudit('passed-audit', 'passed');
+    assert.equal(refused.ok, false);
+    assert.ok(refused.failures.some(failure => failure.gate === 'rework_authorized'), JSON.stringify(refused.failures));
+  });
+
+  it('an active blocker stops rework from a failed audit with no_active_blocker', async () => {
+    addDesignStage();
+    let refused = await reworkFromAudit('blocked-rework', 'failed', { blocker: true });
+    assert.equal(refused.ok, false);
+    assert.ok(refused.failures.some(failure => failure.gate === 'no_active_blocker'), JSON.stringify(refused.failures));
+  });
+
   async function executedCardInReady(cardId) {
     readyCard(cardId);
     await service.orchestrateWorkItem({ cardId, force: true });
