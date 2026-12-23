@@ -105,6 +105,7 @@ import { classifyAdmissionRefusal, isHostWideRefusal } from './admission-refusal
 import { isDeterministicStage, workItemRoutingArgs } from './workflow-model-routing.js';
 import { ROLE_REFUSALS, changedCriteriaOf, mergeRoleChoice, normalizeRoleChoice, resolveStageRole, reworkContinuity, reworkDeltaBrief, workAnswerBlock } from './workflow-stage-roles.js';
 import { boardDelegationLimits, recordedSpend, rootConvergenceLimits, skipsPlanning } from './workflow-delegation.js';
+import { createChecklistLoop } from './workflow-checklist-loop.js';
 import { technicalContextSummary } from './project-graph/technical-findings.js';
 import {
   cardProjectOrchestrator,
@@ -171,7 +172,7 @@ import { projectTabsFor } from './project-tabs.js';
 import { lastConversationMessage } from './chat-events/chat-event.js';
 import { mergeSkillSelections, normalizeSkillSelections, storedSkillSelections } from './team-memory/skill-assignment.js';
 import { admissionHold, beginBoardAdmission } from './runtime-continuity/admission-hold.js';
-import { TESTING_MODES, testingDecisionBlock } from './workflow-stage-prompt.js';
+import { EXECUTOR_SAFETY_BLOCK, TESTING_MODES, testingDecisionBlock } from './workflow-stage-prompt.js';
 import { queueEntryDropOps } from './workflow-queue-drop.js';
 import { createImprovementProposals } from './improvement-proposals/improvement-proposals.js';
 
@@ -191,7 +192,7 @@ const SERVICE_OWNED_CARD_METADATA = [
   'independentAudit', 'publication', 'commitApproval', 'commitDecision', 'commitDecisionPending',
   'resultAudit', 'orchestratorReturns', 'ownerEscalation', 'orchestratorBlock',
   'rootConvergenceBreached', 'dependencyDecision', 'humanAnswer', 'plan', 'auditPlan',
-  'reworkCycles', 'reworkProgress', 'testingDecision',
+  'reworkCycles', 'reworkProgress', 'testingDecision', 'checklist',
 ];
 const DEFAULT_EVENT_LIMIT = 50;
 const MAX_EVENT_LIMIT = 200;
@@ -6424,6 +6425,7 @@ export function createWorkflowBoardService(opts = {}) {
       let usage = normalizeWorkflowUsage(runtimeTasks.get(taskId)?.usage);
       if (!usage) continue;
       total = addWorkflowUsage(total ?? {}, usage);
+      if (usage.contextTokens) total.contextTokens = usage.contextTokens;
     }
     return total;
   }
@@ -7350,6 +7352,8 @@ export function createWorkflowBoardService(opts = {}) {
               && reviewed?.scopeRevision === scopeRevision(latestCard));
           let verdict = runVerdict && !signedAfterRun ? runVerdict : (independentlySigned ? 'pass' : null);
           if (runVerdict === 'pass' && !currentReview && !signedAfterRun) verdict = null;
+          let auditText = workerFinalAnswerText(latestFinished, runtimeTasks);
+          if (!signedAfterRun && checklistLoop.namesFailure(board, latestCard, auditText)) verdict = 'fail';
           // When the floor is not yet independently signed, the daemon would have to sign it itself —
           // allowed only when the daemon is not an executor of this card, or under an explicit waiver.
           let separation = independentlySigned
@@ -7528,6 +7532,17 @@ export function createWorkflowBoardService(opts = {}) {
               });
               cardOps.push(...escalated.ops);
               latestCard = escalated.card;
+              commitCardOps(card.id, baseVersion, cardOps);
+              continue;
+            }
+            let reopened = verdict === 'fail' ? checklistLoop.reopen(board, latestCard, latestFinished, auditText) : null;
+            let rework = reopened && runtimeAdvanceCardOps(
+              board, { ...latestCard, metadata: { ...latestCard.metadata, checklist: reopened, reworkCycles, reworkProgress } },
+              columnIdByAction(board, 'execute'), principal, runtimeNow,
+              `The audit ${latestFinished.id} reopened checklist items of ${card.id}.`, 'checklist_reopened',
+            );
+            if (rework) {
+              cardOps.push(...rework.ops);
               commitCardOps(card.id, baseVersion, cardOps);
               continue;
             }
@@ -8415,7 +8430,14 @@ export function createWorkflowBoardService(opts = {}) {
           ? executionHandoffKey(latestCard, handoffPlan ?? '', run.stageIntent?.testingMode) : null;
         let repeatedPlan = Boolean(inPlaceRun && executionKey && executionKey === latestCard.metadata?.plan?.executionKey);
         if (repeatedPlan) handoffColumnId = null;
-        let auditRequested = requestedStage === 'audit' && canStartAudit(board, run, latestCard);
+        let loop = terminal && nextStatus === 'completed' && !isOrchestratorRun(run) && !settledByDecomposition
+          && !revisionHold && !routeStop && !heldForHuman && !commitWake
+          ? checklistLoop.settle(board, latestCard, nextRun, workerFinalAnswerText(run, runtimeTasks), {
+            steer: escalationDelta?.status !== 'raised' && !runRequestsHumanDecision(run, runtimeTasks),
+          }) : null;
+        if (loop) nextMetadata = { ...asObject(nextMetadata), checklist: loop.checklist };
+        let auditRequested = loop?.next === 'audit'
+          || requestedStage === 'audit' && canStartAudit(board, run, latestCard);
         let stage = handoffColumnId ? 'execute' : auditRequested ? 'audit' : null;
         let waiting = null;
         if (terminal && isOrchestratorRun(run) && run.projectOrchestrator) {
@@ -8468,6 +8490,7 @@ export function createWorkflowBoardService(opts = {}) {
               at: completedAt ?? currentNow,
             },
           };
+          checklistLoop.assign(board, latestCard, nextMetadata, run.id, currentNow);
           delete nextMetadata.auditPlan;
           delete nextMetadata.awaitingHuman;
           delete nextMetadata.commitDecisionPending;
@@ -8523,7 +8546,7 @@ export function createWorkflowBoardService(opts = {}) {
           ? `This run worked on input revision ${staleRevision.runInputRevision}; the task is now at revision ${staleRevision.currentRevision}. The result stands, needs rework, or is replanned: decide.`
           : null;
         // A completed in-place turn is not the card's result: the stage run reported it already.
-        let mintedReturn = terminal && !resumableInterruption && !handoffColumnId && !auditRequested
+        let mintedReturn = terminal && !resumableInterruption && !handoffColumnId && !auditRequested && loop?.next !== 'continue'
           && !(inPlaceRun && nextStatus === 'completed' && !runRequestsReject(run, runtimeTasks))
           ? normalizeWorkflowReturnEvent(
             {
@@ -8594,6 +8617,18 @@ export function createWorkflowBoardService(opts = {}) {
             nextFlags = nextFlags.filter(flag => flag !== 'needs_audit');
           }
         }
+        if (loop?.next === 'continue') nextFlags = nextFlags.filter(flag => flag !== 'needs_audit');
+        if (loop?.next === 'orchestrator') {
+          let cause = `checklist_${loop.reason}`;
+          let patch = orchestratorReturnPatch(board, { ...latestCard, metadata: nextMetadata }, {
+            cause, detail: loop.detail, runId: run.id,
+          }, completedAt ?? currentNow);
+          nextMetadata = patch.blocked
+            ? blockOrchestratorMetadata({ ...latestCard, metadata: nextMetadata }, patch.reason, {
+              cause, returns: patch.returns, cap: patch.cap, runId: run.id,
+            }, completedAt ?? currentNow)
+            : patch.metadata;
+        }
         // Agent Pool stopped the run on an unauthorized model. A worker or auditor stage returns to the
         // orchestrator, which picks another route; a stopped orchestrator turn cannot decide for itself, so it is
         // a safety stop until new input.
@@ -8630,7 +8665,7 @@ export function createWorkflowBoardService(opts = {}) {
           : ['orchestrate', 'execute', 'audit'].includes(finishedStage)
             && !(finishedStage === 'audit' && board.mode === 'autonomous');
         if (terminal && finishedWork && cardStays && !handoffColumnId && !auditRequested && !resumableInterruption && !revisionHold
-          && !settledByDecomposition && !heldForHuman && !commitWake && !routeStop && !humanAsk && mintedReturn) {
+          && !settledByDecomposition && !heldForHuman && !commitWake && !routeStop && !humanAsk && !loop?.next && mintedReturn) {
           nextMetadata = {
             ...nextMetadata,
             returns: nextMetadata.returns.map(item => (item.eventId === mintedReturn.eventId
@@ -8951,6 +8986,7 @@ export function createWorkflowBoardService(opts = {}) {
       await redriveRefusedAudits(board, principal);
     }
     if (drive) wakeMainForHandover(board);
+    checklistLoop.enqueuePending(board);
     // Autonomous release tail (drive only, opt-in via board.mode==='autonomous'): walk audited cards
     // through quality-audit → done so verified work closes without a human. Runs every
     // drive pass (not just when this pass committed) so a card parked from an earlier pass — its audit
@@ -10359,7 +10395,9 @@ export function createWorkflowBoardService(opts = {}) {
           runId: args.runId,
         })
         : '',
+      args.stage === 'execute' ? `\n${EXECUTOR_SAFETY_BLOCK}\n` : '',
       args.stage === 'execute' ? executionPlanBlock(card) : '',
+      checklistLoop.promptBlock(ensureBoard(card.boardId), card, isAudit ? 'audit' : args.stage, args.runId),
       args.stage === 'audit' && card.metadata?.auditPlan?.text
         ? '\n\nRequested audit plan (evidence and scope):\n' + card.metadata.auditPlan.text : '',
       args.stage === 'execute' && ownerReplyText(card)
@@ -10709,8 +10747,19 @@ export function createWorkflowBoardService(opts = {}) {
     let continuity = previousExecutor
       ? executorContinuity(previousExecutor, { agent: desiredAgent, cwd, model: modelChoice?.model ?? route.model ?? null })
       : null;
+    let checklistRound = routedStage !== 'execute' ? null : checklistLoop.round(board, card, run.id, previousExecutor
+      ? (previousExecutor.usage ?? runtimeTaskUsage(previousExecutor, await readRuntimeTasks(context)))?.contextTokens ?? null
+      : null);
+    if (checklistRound) stateGraph.merge(`workflowRuns/${run.id}`, { checklistRound }, WORKFLOW_SOURCE);
+    if (checklistRound?.freshSession && continuity?.resume) {
+      continuity = {
+        ...continuity,
+        resume: false,
+        reason: 'context_too_large',
+      };
+    }
     let resumed = continuity?.resume === true;
-    let rework = resumed || (research && Boolean(previousExecutor));
+    let rework = resumed || (Boolean(research || checklistRound) && Boolean(previousExecutor));
     let resumeTasks = rework ? await readRuntimeTasks(context) : null;
     let stageProtocol = projectSession && projectSession.record.key !== MAIN_SCOPE ? 'tool' : 'directive';
     let workItemArgs = {
@@ -10754,18 +10803,21 @@ export function createWorkflowBoardService(opts = {}) {
     let fresh = [routedStage === 'audit'
       ? buildWorkItemPrompt(card, { ...workItemArgs, auditRevision: auditRevision.artifactRevision })
       : await prepareWorkItemPrompt(card, workItemArgs)];
+    let delta = reworkInput && checklistLoop.brief(board, card, run.id, reworkInput);
     if (reworkInput) {
-      if (research) {
+      if (research || checklistRound) {
         let prior = workAnswerBlock(previousExecutor.id, workerFinalAnswer(previousExecutor, resumeTasks));
-        if (prior) fresh.push('Previous research answer (evidence only):\n' + prior);
+        if (prior) fresh.push(`Previous ${research ? 'research' : 'executor'} answer (evidence only):\n${prior}`);
       }
       fresh.push(reworkDeltaBrief({
-        ...reworkInput, plan: null, ownerGuidance: null, handoff: null, planCleared: false,
+        ...reworkInput, reason: delta.reason,
+        opening: checklistRound ? 'This session does not hold the previous executor run. Continue its work in the same worktree.' : null,
+        plan: null, ownerGuidance: null, handoff: null, planCleared: false,
         ownerGuidanceCleared: false, handoffCleared: false, sessionHoldsBrief: false,
       }));
     }
     let prompt = resumed && routedStage !== 'audit'
-      ? `${reworkDeltaBrief(reworkInput)}\n\n${testingDecisionBlock(card.metadata?.testingDecision?.mode)}`
+      ? `${reworkDeltaBrief(delta)}\n\n${EXECUTOR_SAFETY_BLOCK}\n\n${testingDecisionBlock(card.metadata?.testingDecision?.mode)}`
       : fresh.join('\n\n');
     let fallbackPrompt = resumed ? fresh.join('\n\n') : null;
     // The route comes from the resource policy (prepareDelegateTaskCall resolves it from the project,
@@ -10934,6 +10986,17 @@ export function createWorkflowBoardService(opts = {}) {
       sessionContinuity: continuity ? { resume: continuity.resume, reason: continuity.reason } : null,
     };
   }
+
+  let checklistLoop = createChecklistLoop({
+    runsOf: getRunsForCard,
+    auditFailures: (run, card) => stageRequestFailures(run, card, 'audit'),
+    cards: workCards,
+    enqueue: enqueueWorkItem,
+    stageOf: cardStageAction,
+    replyPending: hasQueuedActionableReturn,
+    busy: card => Boolean(activeRunForCard(card.id) || liveQueueEntryForCard(card.boardId, card.id)
+      || heldByPause(card.id) || hasActiveEscalation(card)),
+  });
 
   // The execute column a finished orchestrator turn hands its card to, or null when the run is not a
   // project orchestrator orchestrate turn, the card was routed out of the orchestrate and execute stages
@@ -11498,6 +11561,7 @@ export function createWorkflowBoardService(opts = {}) {
       sessionChatId: delegated.chatId ?? storedRun?.sessionChatId ?? run.sessionChatId ?? null,
       workingDir: delegated.workingDir ?? run.workingDir,
       sessionContinuity: delegated.sessionContinuity ?? run.sessionContinuity,
+      checklistRound: storedRun?.checklistRound ?? run.checklistRound,
       guidanceFingerprints: delegated.guidanceFingerprints ?? storedRun?.guidanceFingerprints ?? null,
     }, { id: run.id, now: ts, updatedAt: now() });
     let nextColumnId = card.columnId;
@@ -12147,8 +12211,11 @@ export function createWorkflowBoardService(opts = {}) {
     if (action === 'stop' || action === 'cancel') flags.add('needs_audit');
     let blockers = new Set(card.blockers);
     if (action === 'pause') blockers.add(textOrNull(args.reason) ?? 'Paused by workflow control.');
+    let withdrawn = action === 'pause' ? null : checklistLoop.withdraw(card);
+    let queuedContinuation = withdrawn && liveQueueEntryForCard(card.boardId, card.id);
     let nextCard = normalizeWorkflowCardInput({
       ...card,
+      ...(withdrawn ? { metadata: withdrawn } : {}),
       blockers: [...blockers],
       recoveryFlags: [...flags],
       version: card.version + 1,
@@ -12166,6 +12233,7 @@ export function createWorkflowBoardService(opts = {}) {
       ...runOps,
       ...controlEventOps,
       { op: 'set', path: `workflowCards/${card.id}`, value: nextCard },
+      ...(queuedContinuation ? [{ op: 'delete', path: `workflowQueueEntries/${queuedContinuation.admissionId}` }] : []),
       ...(action === 'pause' ? [] : [{ op: 'delete', path: `workflowLeases/${card.id}` }]),
     ], sourceForPrincipal(principal));
     return { ok: true, action, card: nextCard, sideEffects };
@@ -12732,10 +12800,10 @@ export function createWorkflowBoardService(opts = {}) {
       });
       stateGraph.commit([{ op: 'set', path: `workflowCards/${card.id}`, value: accruedCard }], sourceForPrincipal(principal));
 
-      // New audit feedback is ready now. Keep the accrued cooldown on the card for repeat wakes
+      // New audit feedback or a stopped checklist is ready now. Keep the accrued cooldown on the card for repeat wakes
       // and on the queue entry for provider failures. Both use ordinary admission and its limits.
-      let auditReturn = accrued?.kind === 'rework' && attemptCount === 1
-        && cardColumnAction(board, card) === 'audit'
+      let readyReturn = accrued?.kind === 'rework' && attemptCount === 1
+        && (cardColumnAction(board, card) === 'audit' || card.metadata.orchestratorReturns?.cause?.startsWith('checklist_'))
         && stateGraph.get(`workflowRuns/${accrued.lastRunId}`)?.status === 'completed';
       // Batch queued returns in the reason so the orchestrator wakes once.
       let reengageReason = escalated
@@ -12747,7 +12815,7 @@ export function createWorkflowBoardService(opts = {}) {
         reason: !inPlace && returnSummary ? `${reengageReason}\n${returnSummary}` : reengageReason,
         escalation: accrued,
         delegate: args.delegate,
-        notBefore: auditReturn ? null : nextAttemptAt,
+        notBefore: readyReturn ? null : nextAttemptAt,
         // Authorize the governed rework edge into `ready` when the woken card rests in a later column
         // (a dormant orchestrator finished its run in quality-audit). Honored only because this driver
         // runs as the daemon; a card carrying an active escalation already passes the gate without it.

@@ -11,6 +11,15 @@ export function requestStagePrompt({ cardId, runId }) {
     + JSON.stringify({ action: 'request_stage', cardId, runId, stage: 'execute', plan: '<complete plan>' });
 }
 
+// Every execute run gets these, also a continuation that no orchestrator turn precedes.
+export const EXECUTOR_SAFETY_BLOCK = [
+  'Safety rules of every execute run:',
+  '- Stop, restart or signal only a process this run started, by the PID you recorded. If a port is busy, use a free one.',
+  '- Run tests and probes only through the project\'s own test scripts or isolated setup, never against a running app, '
+    + 'real user settings or live data.',
+  '- Do not commit, push, merge or publish unless this task assigns it to you.',
+].join('\n');
+
 export const TESTING_MODES = Object.freeze(['neutral', 'none', 'required']);
 
 /**

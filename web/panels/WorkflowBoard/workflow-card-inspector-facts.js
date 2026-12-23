@@ -1,5 +1,6 @@
 import { tPortal } from '../../common/localization.js';
 import { aggregateTreeUsage, cardEvidence, cardUsageShares, cardWorkMetrics, executionTree, routingDecisions } from '../../../src/iso/workflow-card-facts.js';
+import { checklistCounters } from '../../../src/iso/workflow-checklist.js';
 import { formatTokens } from './workflow-card-telemetry.js';
 
 // The inspector's measured facts of a card: its execution tree with its nodes, own and tree usage, subscription usage
@@ -33,6 +34,24 @@ function formatMs(ms) {
 function firstPassText(value) {
   if (value === null) return tPortal('inspector.firstPass.unknown');
   return tPortal(value ? 'inspector.firstPass.yes' : 'inspector.firstPass.no');
+}
+
+// Shown on every card of a board that has the setting, on or off, so that cards can be compared.
+function checklistLoopRow(card) {
+  let counters = checklistCounters(card);
+  let returns = Object.entries(counters.returns)
+    .map(([reason, count]) => `${tPortal(`inspector.checklistReason.${reason}`)} ${count}`)
+    .join(', ');
+  return {
+    key: 'checklistLoop',
+    label: tPortal('inspector.checklistLoop'),
+    value: tPortal('inspector.checklistLoopValue', {
+      ...counters,
+      returns: returns || '0',
+      tokens: formatTokens(counters.tokens) || '0',
+      cost: counters.cost === null ? '-' : `$${counters.cost.toFixed(2)}`,
+    }),
+  };
 }
 
 /**
@@ -132,6 +151,7 @@ export function createInspectorFactRows(card = {}, board = null, { now = Date.no
       firstPass: firstPassText(metrics.firstPassAccepted),
     }),
   });
+  if (board?.automation?.checklistLoop) rows.push(checklistLoopRow(plain));
   rows.push({
     key: 'interventions',
     label: tPortal('inspector.interventions'),

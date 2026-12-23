@@ -121,6 +121,17 @@ export default html`
               <span ref="lblBoardAgents"></span>
               <input class="wb-setting-control" ref="boardAgentsInput" placeholder="orchestrator, reviewer" />
             </label>
+            <label class="wb-setting-field">
+              <span ref="lblBoardChecklistLoop"></span>
+              <select class="wb-setting-control" ref="boardChecklistLoopSelect">
+                <option value="disabled"></option>
+                <option value="enabled"></option>
+              </select>
+            </label>
+            <label class="wb-setting-field">
+              <span ref="lblBoardIdleRounds"></span>
+              <input class="wb-setting-control" ref="boardIdleRoundsInput" type="number" min="1" />
+            </label>
           </div>
           <div class="wb-board-history" ref="boardHistory" ${{ itemize: 'boardHistoryRows', 'item-tag': 'pg-wb-history-row' }}></div>
           <div class="wb-action-row">

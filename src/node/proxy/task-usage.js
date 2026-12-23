@@ -20,6 +20,7 @@ export function runUsage(stats) {
     consultations: stats.consultations?.count,
     consultTokens: stats.consultations?.tokens,
     guardRefusals: stats.guard?.refused,
+    contextTokens: stats.contextTokens,
     models: stats.models,
     subagentItems: stats.subagentItems,
     consultationTaskIds: stats.consultations?.taskIds,
