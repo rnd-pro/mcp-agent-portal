@@ -44,8 +44,7 @@ it('routes a global turn to two registered project sessions and restores their o
     }
     let parent = service.getCard('request');
     assert.equal(parent.columnId, 'ready');
-    let results = parent.metadata.returns.filter(event => event.routed).map(event => event.payload.fromCardId);
-    assert.deepEqual(results.sort(), [...projects].sort());
+    assert.deepEqual(parent.metadata.returns.filter(event => event.routed), [], 'a finished turn of an open child is not reported');
     await close();
     ({ service, sg, pool, runOf, close } = createBoardHarness({ dir, load: true }));
     assert.equal(service.orchestration.main().chatId, main.chatId);

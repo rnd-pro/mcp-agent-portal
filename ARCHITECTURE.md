@@ -257,6 +257,10 @@ using the protocol recorded on that run, or moves the card with the `transition`
 edge. A running turn changes the lifecycle. An undecided turn, a repeated plan, a refused orchestrator route
 or an exhausted automatic retry limit records a visible `guard` wait. The card stays in its stage.
 
+A parent card hears of a child once per outcome (`src/node/orchestration/child-outcomes.js`): the child closed with no
+work open below it, stopped, or asks a person. A finished stage run of an open child is not reported. A failed run is
+reported at once only when nothing restarts the child. An actionable intermediate return is routed as it is raised.
+
 Orchestrators order cards themselves with `link_dependency`, `transition` and `decompose`. The board takes the run from
 the verified task binding and decides in one place (`src/node/workflow-card-ordering.js`): MAIN orders the cards below its
 global tasks in every project, a project orchestrator the cards of its own project. An order restarts an undecided card

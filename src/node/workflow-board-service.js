@@ -127,6 +127,7 @@ import {
   projectOrchestratorKey,
 } from './project-orchestrators.js';
 import { cardPauses, cardsBelow, ownerPauses, pausesAfterResume, treePause, WORKFLOW_PAUSE_REASON } from './orchestration/card-pause.js';
+import { createChildOutcomes } from './orchestration/child-outcomes.js';
 import { createMainResults } from './orchestration/main-results.js';
 import { createOrchestratorLeases } from './orchestration/orchestrator-lease.js';
 import { createOrchestrationState } from './orchestration/orchestration-state.js';
@@ -198,7 +199,7 @@ const SERVICE_OWNED_CARD_METADATA = [
   'independentAudit', 'publication', 'commitApproval', 'commitDecision', 'commitDecisionPending',
   'resultAudit', 'orchestratorReturns', 'ownerEscalation', 'orchestratorBlock',
   'rootConvergenceBreached', 'dependencyDecision', 'humanAnswer', 'plan', 'auditPlan',
-  'reworkCycles', 'reworkProgress', 'testingDecision', 'checklist',
+  'reworkCycles', 'reworkProgress', 'testingDecision', 'checklist', 'reportedOutcome',
 ];
 const DEFAULT_EVENT_LIMIT = 50;
 const MAX_EVENT_LIMIT = 200;
@@ -866,19 +867,26 @@ export function createWorkflowBoardService(opts = {}) {
   if (!stateGraph) {
     throw new Error('Workflow board service requires a StateGraph instance.');
   }
+  function closedAs(card) {
+    let board = ensureBoard(card.boardId);
+    if (!classifyWorkflowGraph(board).isTerminal(card.columnId)) return null;
+    return isSuccessfulClose(board, card.columnId) ? 'done' : 'rejected';
+  }
+
   let mainResults = createMainResults({
-    cardOf: id => stateGraph.get(`workflowCards/${id}`),
     childrenOf: childCardsForParent,
     runsOf: getRunsForCard,
     isMain: isMainCard,
-    closedAs(card) {
-      let board = ensureBoard(card.boardId);
-      if (!classifyWorkflowGraph(board).isTerminal(card.columnId)) return null;
-      return isSuccessfulClose(board, card.columnId) ? 'done' : 'rejected';
-    },
+    closedAs,
     asksOwner: card => card.columnId === decisionColumnId(ensureBoard(card.boardId)),
     auditPassed: id => checkPassed(getChecks(id).audit),
     revisionOf: workRevisionOf,
+  });
+  let childOutcomes = createChildOutcomes({
+    cardOf: id => stateGraph.get(`workflowCards/${id}`),
+    runsOf: getRunsForCard,
+    closedAs,
+    workBelow: mainResults.workBelow,
   });
   let projectOrchestrators = createProjectOrchestrators({ stateGraph, now, source: WORKFLOW_SOURCE });
   let initialBoard;
@@ -6058,7 +6066,7 @@ export function createWorkflowBoardService(opts = {}) {
     let hasActiveRun = opts.hasActiveRun;
     if (hasActiveRun === undefined) hasActiveRun = Boolean(activeRunForCard(card.id));
     let entry = opts.queueEntry === undefined ? liveQueueEntryForCard(board.id, card.id) : opts.queueEntry;
-    let waiting = deriveWorkflowWaiting(mainResults.withoutHeldReturns(card), {
+    let waiting = deriveWorkflowWaiting(card, {
       now: opts.now ?? now(),
       inHumanLane: Boolean(humanLaneId) && card.columnId === humanLaneId,
       inHoldColumn: Boolean(publishColumnId) && card.columnId === publishColumnId,
@@ -6959,6 +6967,34 @@ export function createWorkflowBoardService(opts = {}) {
       card: returned,
       returned: true,
     };
+  }
+
+  // The one return a parent gets for each closing, stop or question of a child, whatever path the child took there.
+  function reportChildOutcomes(board, principal, ts) {
+    for (let child of workCards()) {
+      if (child.boardId !== board.id) continue;
+      let outcome = childOutcomes.unreportedOutcome(child);
+      let routed = outcome && routeReturnToParent(child.parentCardId, {
+        eventId: `outcome-${child.id}:${outcome.key}`,
+        kind: outcome.kind,
+        detail: outcome.detail,
+        correlationId: child.id,
+      }, ts, principal);
+      if (!routed) continue;
+      stateGraph.commit([
+        routed,
+        {
+          op: 'set',
+          path: `workflowCards/${child.id}`,
+          value: cardWithMetadata(child, {
+            metadata: {
+              ...asObject(child.metadata),
+              reportedOutcome: outcome.key,
+            },
+          }, ts, principal),
+        },
+      ], sourceForPrincipal(principal));
+    }
   }
 
   // Cards the board parked in the decision lane before every outcome returned to the orchestrator (a refused route,
@@ -8830,20 +8866,19 @@ export function createWorkflowBoardService(opts = {}) {
           // S8: a hard-interrupt return ALSO folds onto metadata.escalation (same writer as the
           // escalation reconcile) so hasActiveEscalation stays true and the driver re-engages it.
           nextMetadata = foldReturnEscalation({ ...baseMetadata, returns: nextReturns }, mintedReturn, currentNow);
-          // Route an ACTIONABLE terminal/carried return to the live parent (owner) so the orchestrator
-          // sees a child's completed|failed (or carried intermediate) result before a full-join wake.
-          // Non-actionable progress/partial is skipped; deterministic eventId + coalesce dedup any
-          // re-route. Owner op rides the SAME reconcile commit batch (ops below at the pass commit).
-          // A card that hit a provider limit is waiting, not failed: its parent and its dependents are told only when
-          // nothing restarts it.
-          let waitsForLimit = nextStatus !== 'completed' && escalationDelta?.status === 'raised'
-            && providerLimitWait(run, runtimeTasks) !== null
+          // A run that ended is not the end of its card: the parent hears of the card when it closes or stops
+          // (reportChildOutcomes). A failed run is routed at once only when nothing restarts the card, and a carried
+          // actionable intermediate return always is. Deterministic eventId + coalesce dedup any re-route. Owner op
+          // rides the SAME reconcile commit batch (ops below at the pass commit).
+          let restarts = mintedReturn.kind === 'failed'
             && restartsByItself({ ...latestCard, columnId: nextColumnId, metadata: nextMetadata });
-          if (waitsForLimit) {
+          // A card that hit a provider limit is waiting, not failed: its dependents are told only when nothing restarts it.
+          if (restarts && escalationDelta?.status === 'raised' && providerLimitWait(run, runtimeTasks) !== null) {
             nextRun.providerLimit = { ...runtimeTasks.get(run.taskIds.at(-1)).providerLimit };
             failedUpstreamIds.delete(card.id);
           }
-          if (mintedReturn.actionable && textOrNull(latestCard.parentCardId) && !waitsForLimit) {
+          if (mintedReturn.actionable && textOrNull(latestCard.parentCardId)
+            && mintedReturn.kind !== 'completed' && !restarts) {
             routeReturnToParent(latestCard.parentCardId, mintedReturn, currentNow, principal, ownerReturnDrafts);
           }
         }
@@ -12884,7 +12919,7 @@ export function createWorkflowBoardService(opts = {}) {
     // routed result delivered to this card (a join completion). A bare self-completion terminal return
     // does NOT make a finished card a wake candidate — that flows to its owner, and it stops a card
     // cycling through the audit stage from re-orchestrating itself on its own `completed` returns.
-    let returns = mainResults.withoutHeldReturns(card)?.metadata?.returns;
+    let returns = card.metadata?.returns;
     return Array.isArray(returns) && returns.some(item => isWakeDrivingReturn(item));
   }
 
@@ -13009,6 +13044,7 @@ export function createWorkflowBoardService(opts = {}) {
     // Cards the board held for a person before step outcomes returned to the orchestrator go back to it
     // (a restart on this code lands here on its first pass); they re-engage through the loop below.
     if (recoveryAuto || args.force) terminated.push(...returnBoardHeldCards(board, principal, currentNow));
+    reportChildOutcomes(board, principal, currentNow);
 
     // S9a: a queued actionable return is a driver candidate alongside an active escalation, so a
     // return drives the orchestrator through this SAME re-engagement driver.
@@ -13189,9 +13225,8 @@ export function createWorkflowBoardService(opts = {}) {
       // the attempt accrual / re-engagement progress, so consumed ⟺ delivered. If no run is started
       // (the guards above `continue` before this point), the returns stay unconsumed and retry next
       // tick; once stamped, `hasQueuedActionableReturn` returns false until a NEW return is minted.
-      let dueCard = mainResults.withoutHeldReturns(card);
-      let consumedMetadata = consumeActionableReturns(escalationMetadata, currentNow, dueCard.metadata?.returns ?? []);
-      let returnSummary = summarizeQueuedReturns(dueCard);
+      let consumedMetadata = consumeActionableReturns(escalationMetadata, currentNow, card.metadata?.returns ?? []);
+      let returnSummary = summarizeQueuedReturns(card);
       if (inPlace) {
         let outcome = [returnSummary, escalated ? state.detail : null].filter(Boolean).join('\n');
         consumedMetadata = withOrchestratorTurn(consumedMetadata, outcome, currentNow);

@@ -401,26 +401,17 @@ describe('what wakes MAIN while its child cards work', () => {
   it('leaves MAIN resting between the stages of a child and wakes it once when the child closes', async () => {
     let harness = await started();
     let turns = harness.turns().length;
-    harness.patchCard(MAIN, {
-      returns: [
-        {
-          eventId: 'routed-stage',
-          kind: 'completed',
-          terminal: true,
-          actionable: true,
-          routed: true,
-          correlationId: MAIN,
-          payload: {
-            fromCardId: 'a',
-          },
-          raisedAt: harness.clock.value,
-        },
-      ],
-    });
+    harness.patchCard('a', {}, { columnId: 'ready' });
+    await harness.finish('a', 'Plan: build it.\nWORKFLOW_RESULT: completed\nNEXT_STAGE: execute');
+    await harness.tick();
+    assert.equal(harness.runOf('a').routing.stage, 'execute');
+    await harness.finish('a', 'Implemented.\nWORKFLOW_RESULT: completed');
+    assert.deepEqual(harness.card().metadata.returns.filter(item => item.routed), [], 'a finished stage is not reported');
     await harness.tick();
     await harness.tick();
     assert.equal(harness.turns().length, turns);
     harness.closeChild('a');
+    await harness.tick();
     await harness.tick();
     assert.equal(harness.turns().length, turns + 1);
     await harness.finish(MAIN, 'WAIT_FOR: b | the other part\nWORKFLOW_RESULT: completed');
