@@ -153,6 +153,15 @@ describe('removing a finished worktree with submodules', () => {
   let held = {
     'an untracked file': ['uncommitted', /changes or untracked/, () => fs.writeFileSync(path.join(submodule, 'notes.txt'), 'work')],
     'a change in a nested submodule': ['uncommitted', /changes or untracked/, () => fs.writeFileSync(path.join(submodule, 'deps/nested/nested.js'), 'work')],
+    'a hidden edit under assume-unchanged': ['uncommitted', /vendor\/sub/, () => {
+      git(submodule, 'update-index', '--assume-unchanged', 'sub.js');
+      fs.writeFileSync(path.join(submodule, 'sub.js'), 'work');
+    }],
+    'a hidden edit under skip-worktree in a nested submodule': ['uncommitted', /deps\/nested/, () => {
+      let nested = path.join(submodule, 'deps/nested');
+      git(nested, 'update-index', '--skip-worktree', 'nested.js');
+      fs.writeFileSync(path.join(nested, 'nested.js'), 'work');
+    }],
     'a stash': ['submodule_stash', /has a stash/, () => {
       fs.writeFileSync(path.join(submodule, 'sub.js'), 'work');
       git(submodule, 'stash', '-q');
@@ -234,7 +243,7 @@ describe('removing a finished worktree with submodules', () => {
     let reap = skip => reapOrphanWorktrees({
       repoRoot,
       worktreeRoot,
-      liveCardIds: ['card-2'],
+      isLive: cardId => cardId === 'card-2',
       owner: OWNER,
       onRetained: entry => retained.push(entry),
       skip,

@@ -53,8 +53,8 @@ describe('delivered work under a named hold', () => {
           git.removed.push(worktreePath);
           return { ok: true };
         },
-        reapOrphanWorktrees: async ({ liveCardIds }) => {
-          git.reaped.push(new Set(liveCardIds));
+        reapOrphanWorktrees: async ({ isLive }) => {
+          git.reaped.push(isLive);
           return [];
         },
         branchAheadOfBase: async () => ({ ok: true, count: 1 }),
@@ -267,8 +267,8 @@ describe('delivered work under a named hold', () => {
     await drive();
 
     let live = git.reaped.at(-1);
-    assert.ok(live.has('kept-delivered'), 'the delivered card is live for the reaper');
-    assert.equal(live.has('discarded'), false, 'a reject terminal is not live');
+    assert.ok(live('kept-delivered'), 'the delivered card is live for the reaper');
+    assert.equal(live('discarded'), false, 'a reject terminal is not live');
     assert.equal(git.removed.includes('/wt/kept-delivered'), false, 'the delivered worktree is never removed');
     assert.ok(service.getCard('kept-delivered').metadata.worktree, 'the delivered card keeps its worktree pointer');
     assert.ok(git.removed.includes('/wt/discarded'), 'the rejected card worktree is still reaped');

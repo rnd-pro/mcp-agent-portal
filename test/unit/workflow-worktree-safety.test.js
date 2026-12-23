@@ -8,6 +8,7 @@ import path from 'node:path';
 import { DEFAULT_WORKFLOW_BOARD_ID } from '../../src/iso/workflow-board.js';
 import { StateGraph } from '../../src/node/state-graph.js';
 import { createWorkflowBoardService } from '../../src/node/workflow-board-service.js';
+import { OWNER_PAUSE_REASON } from '../../src/node/orchestration/card-pause.js';
 import * as worktreeModule from '../../src/node/workflow-worktree.js';
 import { humanPrincipal } from '../../src/node/server/principal.js';
 
@@ -81,6 +82,117 @@ describe('removing a worktree keeps work that is not merged', () => {
     assert.match(git(repoRoot, ['branch', '--list', wt.branch]), /agent-portal\/merged-card/, 'the branch is kept');
   });
 
+  function trackedFile(wt) {
+    let file = path.join(wt.path, 'tracked.txt');
+    fs.writeFileSync(file, 'committed\n');
+    git(wt.path, ['add', 'tracked.txt']);
+    git(wt.path, ['commit', '-q', '-m', 'feat: tracked']);
+    git(repoRoot, ['merge', '-q', '--ff-only', wt.branch]);
+    return file;
+  }
+
+  function remove(wt) {
+    return worktreeModule.removeWorktree({
+      repoRoot, worktreePath: wt.path, branch: wt.branch, baseRef: wt.baseRef,
+    });
+  }
+
+  for (let flag of ['--assume-unchanged', '--skip-worktree']) {
+    it(`keeps a worktree with an edit under ${flag}, and removes it when the content is the committed one`, async () => {
+      let wt = await provision('flagged-card');
+      let file = trackedFile(wt);
+      git(wt.path, ['update-index', flag, 'tracked.txt']);
+      fs.writeFileSync(file, 'hidden work\n');
+      assert.equal(git(wt.path, ['status', '--porcelain']), '', 'git status does not show it');
+
+      let kept = await remove(wt);
+      assert.equal(kept.code, 'uncommitted');
+      assert.match(kept.detail, /tracked\.txt/);
+      assert.equal(fs.readFileSync(file, 'utf8'), 'hidden work\n');
+
+      fs.writeFileSync(file, 'committed\n');
+      assert.equal((await remove(wt)).removed, true);
+    });
+  }
+
+  it('compares a flagged file as Git does, and keeps the worktree when it cannot', async () => {
+    fs.writeFileSync(path.join(repoRoot, '.gitattributes'), '*.txt text eol=crlf\n*.bin filter=broken\n');
+    fs.writeFileSync(path.join(repoRoot, 'lines.txt'), 'a\r\nb\r\n');
+    fs.writeFileSync(path.join(repoRoot, 'data.bin'), 'data');
+    fs.symlinkSync('lines.txt', path.join(repoRoot, 'link'));
+    git(repoRoot, ['add', '.']);
+    git(repoRoot, ['commit', '-q', '-m', 'files']);
+    let wt = await provision('filtered-card');
+    git(wt.path, ['update-index', '--assume-unchanged', 'lines.txt', 'link']);
+    assert.equal((await remove(wt)).removed, true);
+
+    wt = await provision('broken-filter-card');
+    git(wt.path, ['update-index', '--assume-unchanged', 'data.bin']);
+    git(repoRoot, ['config', 'filter.broken.clean', 'false']);
+    git(repoRoot, ['config', 'filter.broken.required', 'true']);
+    assert.equal((await remove(wt)).kept, true);
+    assert.ok(fs.existsSync(path.join(wt.path, 'data.bin')));
+  });
+
+  it('removes a sparse checkout whose files are only absent', async () => {
+    fs.mkdirSync(path.join(repoRoot, 'docs'));
+    fs.writeFileSync(path.join(repoRoot, 'docs/a.md'), 'a\n');
+    fs.writeFileSync(path.join(repoRoot, 'top.txt'), 'top\n');
+    git(repoRoot, ['add', '.']);
+    git(repoRoot, ['commit', '-q', '-m', 'files']);
+    let wt = await provision('sparse-card');
+    git(wt.path, ['sparse-checkout', 'set', '--cone', 'src']);
+    assert.equal(fs.existsSync(path.join(wt.path, 'docs')), false);
+    assert.match(git(wt.path, ['ls-files', '-v']), /^S docs\/a\.md$/m);
+    let result = await remove(wt);
+    assert.equal(result.removed, true, result.detail);
+  });
+
+  it('keeps a worktree with a commit made on a detached HEAD until a branch has it', async () => {
+    let wt = await provision('detached-card');
+    git(wt.path, ['checkout', '-q', '--detach']);
+    git(wt.path, ['commit', '-q', '--allow-empty', '-m', 'work on no branch']);
+    let sha = git(wt.path, ['rev-parse', 'HEAD']);
+    git(wt.path, ['switch', '-q', wt.branch]);
+
+    let kept = await remove(wt);
+    assert.equal(kept.code, 'unreferenced', kept.detail);
+    assert.ok(kept.detail.includes(sha.slice(0, 12)));
+
+    git(repoRoot, ['branch', 'saved', sha]);
+    assert.equal((await remove(wt)).removed, true);
+  });
+
+  it('keeps a worktree with a folder Git cannot open', { skip: process.getuid?.() === 0 }, async () => {
+    let wt = await provision('closed-folder-card');
+    trackedFile(wt);
+    let folder = path.join(wt.path, 'private');
+    fs.mkdirSync(folder);
+    fs.writeFileSync(path.join(folder, 'notes.txt'), 'only here');
+    fs.chmodSync(folder, 0o000);
+    try {
+      let kept = await remove(wt);
+      assert.equal(kept.code, 'unreadable');
+      assert.match(kept.detail, /private/);
+      assert.equal(git(wt.path, ['diff', '--name-only']), '', 'no removal was started');
+      assert.match(kept.detail, /^git status cannot read all/);
+    } finally {
+      fs.chmodSync(folder, 0o700);
+    }
+    assert.equal(fs.readFileSync(path.join(folder, 'notes.txt'), 'utf8'), 'only here');
+  });
+
+  it('the reaper asks for the card again right before the removal', async () => {
+    let wt = await provision('revived-card');
+    let retained = [];
+    let answers = [false, true];
+    let removed = await worktreeModule.reapOrphanWorktrees({
+      repoRoot, worktreeRoot, isLive: () => answers.shift(), onRetained: entry => retained.push(entry),
+    });
+    assert.deepEqual([removed, retained, answers], [[], [], []]);
+    assert.ok(fs.existsSync(wt.path));
+  });
+
   it('leaves a checkout alone after the user switched its branch', async () => {
     let wt = await provision('switched-card');
     git(wt.path, ['switch', '-q', '-c', 'user-work']);
@@ -99,7 +211,7 @@ describe('removing a worktree keeps work that is not merged', () => {
     let removed = await worktreeModule.reapOrphanWorktrees({
       repoRoot,
       worktreeRoot,
-      liveCardIds: new Set(),
+      isLive: () => false,
       onRetained: entry => retained.push(entry),
     });
 
@@ -352,6 +464,50 @@ describe('the board keeps the worktree of a terminal card that holds work', () =
     assert.equal(service.getCard('ignored').metadata.worktree.retained.code, 'ignored_files');
   });
 
+  let question = {
+    escalation: {
+      kind: 'needs_human',
+      lastAt: 1,
+      lastEscalation: {
+        kind: 'needs_human',
+        detail: 'Which one?',
+      },
+    },
+  };
+  let holds = {
+    'a pause': id => sg.merge(`workflowCards/${id}`, { blockers: [OWNER_PAUSE_REASON] }, 'test'),
+    'a paused run': id => sg.merge(`workflowRuns/run-${id}`, { status: 'paused' }, 'test'),
+    'a question to the owner': (id) => {
+      let { metadata } = sg.get(`workflowCards/${id}`);
+      sg.merge(`workflowCards/${id}`, { metadata: { ...metadata, ...question } }, 'test');
+    },
+  };
+  for (let [name, hold] of Object.entries(holds)) {
+    it(`keeps the worktree of a finished card with ${name}, on the card or its root`, async () => {
+      publishMain();
+      let paths = [];
+      for (let columnId of ['done', 'rejected']) {
+        paths.push((await plantCard(`own-${columnId}`, { columnId })).path);
+        await plantCard(`root-${columnId}`, { columnId: 'done' });
+        paths.push((await plantCard(`child-${columnId}`, { columnId, metadata: { rootCardId: `root-${columnId}` } })).path);
+        hold(`own-${columnId}`);
+        hold(`root-${columnId}`);
+      }
+      await drive();
+      assert.deepEqual(paths.map(item => fs.existsSync(item)), [true, true, true, true]);
+      assert.deepEqual(examined, []);
+    });
+
+    it(`keeps the worktree when ${name} comes during the checks`, async () => {
+      publishMain();
+      let done = await plantCard('late-done', { columnId: 'done' });
+      let rejected = await plantCard('late-rejected');
+      beforeRemoval = () => ['late-done', 'late-rejected'].forEach(hold);
+      await drive();
+      assert.deepEqual([done, rejected].map(wt => fs.existsSync(wt.path)), [true, true]);
+    });
+  }
+
   it('keeps the worktree when the card is reopened during the checks', async () => {
     publishMain();
     let wt = await plantCard('reopened', { columnId: 'done' });
@@ -377,7 +533,7 @@ describe('the board keeps the worktree of a terminal card that holds work', () =
     });
     let kept = [];
     let reaped = await worktreeModule.reapOrphanWorktrees({
-      repoRoot, worktreeRoot: managedRoot, liveCardIds: [], owner: 'board-test', onRetained: entry => kept.push(entry.code),
+      repoRoot, worktreeRoot: managedRoot, isLive: () => false, owner: 'board-test', onRetained: entry => kept.push(entry.code),
     });
     assert.deepEqual(reaped.map(entry => entry.path), [orphan.path]);
     assert.deepEqual(kept, ['evidence']);

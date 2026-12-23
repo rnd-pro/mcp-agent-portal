@@ -1191,6 +1191,14 @@ export function createWorkflowBoardService(opts = {}) {
     return Boolean(board) && classifyWorkflowGraph(board).isTerminal(root.columnId) && !isRunning(root.id);
   }
 
+  // Whether a pause or a question to the owner holds a finished card, itself or through its root.
+  function finishedCardIsHeld(card) {
+    return [...new Set([card.id, rootIdOf(card)])].some((id) => {
+      let escalation = stateGraph.get(`workflowCards/${id}`)?.metadata?.escalation;
+      return heldByPause(id) || Boolean(escalation && normalizeWorkflowEscalationState(escalation).kind === 'needs_human');
+    });
+  }
+
   // Reclaim this installation's finished and orphaned checkouts. Keep branches and active runs.
   async function reconcileWorktreeCleanup(board) {
     if (!worktreeIsolationEnabled(board)) return { removed: [], reaped: [] };
@@ -1203,7 +1211,7 @@ export function createWorkflowBoardService(opts = {}) {
     let deliveredChecks = 0;
     for (let card of cards) {
       let wt = cardWorktree(card);
-      if (!wt || !classifier.isTerminal(card.columnId) || isRunning(card.id)) continue;
+      if (!wt || !classifier.isTerminal(card.columnId) || isRunning(card.id) || finishedCardIsHeld(card)) continue;
       let delivered = card.columnId === closeColumnId;
       if (delivered && !deliveryIsClosed(card, isRunning)) continue;
       // AU14: only the worktree is removed. The card branch stays (a discarded card's branch holds
@@ -1213,7 +1221,8 @@ export function createWorkflowBoardService(opts = {}) {
       if (delivered && ++deliveredChecks > DELIVERED_CHECKS_PER_PASS) continue;
       let stillFinished = () => {
         let latest = stateGraph.get(`workflowCards/${card.id}`);
-        return latest?.columnId === card.columnId && !isRunning(card.id) && (!delivered || deliveryIsClosed(latest, isRunning));
+        return latest?.columnId === card.columnId && !isRunning(card.id) && !finishedCardIsHeld(latest)
+          && (!delivered || deliveryIsClosed(latest, isRunning));
       };
       let result = await removeCardWorktree(card, wt, { published: delivered, mayRemove: stillFinished });
       if (result?.kept) {
@@ -1237,13 +1246,13 @@ export function createWorkflowBoardService(opts = {}) {
       });
       removed.push({ cardId: card.id, branch: wt.branch });
     }
-    let liveCardIds = liveWorktreeCardIds(isRunning);
+    let isLive = cardId => mayOwnWorktree(stateGraph.get(`workflowCards/${cardId}`), isRunning);
     let reaped = [];
     if (await repoIsGit(projectRoot)) {
       reaped = await worktreeOps.reapOrphanWorktrees({
         repoRoot: projectRoot,
         worktreeRoot,
-        liveCardIds,
+        isLive,
         owner: worktreeOwner,
         reapUnmarked: false,
         onRetained: reportRetainedOrphanWorktree,
@@ -1258,7 +1267,7 @@ export function createWorkflowBoardService(opts = {}) {
         reaped.push(...await worktreeOps.reapOrphanWorktrees({
           repoRoot,
           worktreeRoot: cardWorktreeRoot(repoRoot),
-          liveCardIds,
+          isLive,
           owner: worktreeOwner,
           reapUnmarked: false,
           onRetained: reportRetainedOrphanWorktree,
@@ -1314,20 +1323,15 @@ export function createWorkflowBoardService(opts = {}) {
 
   let lastOtherRepoReapAt = -Infinity;
 
-  // Cards on any board that may still own a worktree: not in a terminal column of their own board, or
-  // still running. A card whose board is gone counts as live, so its worktree is never reaped blind.
-  function liveWorktreeCardIds(isRunning) {
-    let boards = getCollection(stateGraph, 'workflowBoards');
-    let classifiers = new Map();
-    let live = new Set();
-    for (let card of workCards()) {
-      let board = boards[card.boardId];
-      if (board && !classifiers.has(board.id)) classifiers.set(board.id, classifyWorkflowGraph(board));
-      // The worktree of a delivered card has its own conditions (reconcileWorktreeCleanup), so it is never an orphan here.
-      let delivered = Boolean(board) && card.columnId === releaseTailColumns(board).closeColumnId && Boolean(cardWorktree(card));
-      if (!board || delivered || !classifiers.get(board.id).isTerminal(card.columnId) || isRunning(card.id)) live.add(card.id);
-    }
-    return live;
+  // Whether a card on any board may still own a worktree: not in a terminal column of its own board, still
+  // running, or held. A card whose board is gone counts as live, so its worktree is never reaped blind.
+  function mayOwnWorktree(card, isRunning) {
+    if (!card) return false;
+    let board = stateGraph.get(`workflowBoards/${card.boardId}`);
+    if (!board || !classifyWorkflowGraph(board).isTerminal(card.columnId)) return true;
+    // The worktree of a delivered card has its own conditions (reconcileWorktreeCleanup), so it is never an orphan here.
+    let delivered = card.columnId === releaseTailColumns(board).closeColumnId && Boolean(cardWorktree(card));
+    return delivered || isRunning(card.id) || finishedCardIsHeld(card);
   }
 
   // The repos besides the project root where card worktrees may live: every registered project's repo and
@@ -2130,7 +2134,7 @@ export function createWorkflowBoardService(opts = {}) {
       // A stage marker belongs to the column that set it: a move out of that column clears it.
       let movedFrom = request.toColumnId !== card.columnId ? clearColumnMarkers(card) : card;
       if (isSuccessfulClose(board, request.toColumnId)) {
-        movedFrom = settledDeliveryCard(movedFrom, ts);
+        movedFrom = settledDeliveryCard(movedFrom, ts, { closing: true });
       }
       if (ordered) movedFrom = withOrderedRestart(movedFrom);
       if (restart) movedFrom = withTurnDue(board, movedFrom, 'The orchestrator restarted this card. Continue it.');
@@ -7699,7 +7703,7 @@ export function createWorkflowBoardService(opts = {}) {
     // A card that is actually advancing is no longer parked for a human at its prior stage.
     let advancing = clearColumnMarkers(card);
     if (isSuccessfulClose(board, toColumnId)) {
-      advancing = settledDeliveryCard(advancing, at);
+      advancing = settledDeliveryCard(advancing, at, { closing: true });
     }
     let nextCard = normalizeWorkflowCardInput({
       ...advancing,
@@ -8039,7 +8043,7 @@ export function createWorkflowBoardService(opts = {}) {
       metadata.outputs = { dir, files };
     }
     if (await cardNeedsPublish(card)) return { ...card, metadata };
-    let result = await removeCardWorktree({ ...card, metadata }, wt);
+    let result = await removeCardWorktree({ ...card, metadata }, wt, { ignoredFiles: true });
     if (result?.kept) return { ...card, metadata: retainedWorktreeMetadata(card.id, metadata, result, at) };
     metadata.releasedArtifactRevision = metadata.commitDecision?.artifactRevision ?? null;
     delete metadata.worktree;

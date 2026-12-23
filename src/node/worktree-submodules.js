@@ -7,6 +7,7 @@ import { plainGit } from './git-command.js';
 import { PROJECT_GRAPH_CACHE_FILE } from './project-graph/technical-context.js';
 import { fileSha256 } from './runtime-continuity/desktop-candidate-manifest.js';
 import { REMOTE_URL } from './workflow-submodule-history.js';
+import { headCommits, hiddenChange, statusLines } from './worktree-changes.js';
 
 // Ignored content the board or its tools can create again. Any other ignored file may be the only copy.
 const DISPOSABLE = new Set([
@@ -96,16 +97,13 @@ async function holdsFiles(checkout, name, kept) {
 }
 
 async function changesIn(checkout, kept = null) {
-  let status = await plainGit([
-    'status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignored=matching', '--ignore-submodules=none',
-  ], checkout, { timeout: 30_000 });
-  if (!status.ok) throw new Error(`git status failed in ${checkout}`);
+  let status = await statusLines(checkout, ['--ignored=matching']);
   let ignored = [];
-  for (let line of parts(status)) {
+  for (let line of status) {
     if (line.startsWith('!! ') && await holdsFiles(checkout, line.slice(3), kept)) ignored.push(line.slice(3));
   }
   return {
-    changed: parts(status).some(line => !line.startsWith('!! ')),
+    changed: status.some(line => !line.startsWith('!! ')) || Boolean(await hiddenChange(checkout)),
     ignored,
   };
 }
@@ -170,12 +168,8 @@ async function heldCommitsOf({ checkout, name }, repoRoot) {
   let refs = (await refsOf(checkout)).filter(line => !line.startsWith('refs/remotes/'));
   if (refs.some(line => line.startsWith('refs/stash '))) return { code: 'submodule_stash', detail: `submodule ${name} has a stash` };
   let knownTags = new Set(hasBase ? await refsOf(base, 'refs/tags') : []);
-  let head = await plainGit(['rev-parse', '--verify', 'HEAD'], checkout);
-  let log = await plainGit(['reflog', 'show', '--format=%H', 'HEAD', '--'], checkout);
-  if (!head.ok || !log.ok) throw new Error(`cannot read the HEAD of submodule ${name}`);
   let commits = [...new Set([
-    head.stdout.trim(),
-    ...parts(log, '\n'),
+    ...await headCommits(checkout),
     ...refs.filter(line => !knownTags.has(line)).map(line => line.split(' ')[1]),
   ])];
   let own = await unpublishedCommit(checkout, commits);

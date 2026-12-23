@@ -3,7 +3,7 @@ import { CAP } from './server/principal.js';
 import { plainGit } from './git-command.js';
 import {
   checkPassed, isWakeDrivingReturn, normalizeRecoveryFlags, normalizeWorkflowCardInput,
-  normalizeWorkflowTransitionEvent,
+  normalizeWorkflowEscalationState, normalizeWorkflowTransitionEvent,
 } from '../iso/workflow-board.js';
 import { isOrchestratorAgent } from './project-orchestrators.js';
 import {
@@ -37,12 +37,17 @@ export function isSuccessfulClose(board, columnId) {
 /**
  * @param {object} card
  * @param {number} at
+ * @param {object} [options]
+ * @param {boolean} [options.closing] the card closes now, which answers an open question to the owner; a card that was
+ *   already closed keeps it
  * @returns {object}
  */
-export function settledDeliveryCard(card, at) {
+export function settledDeliveryCard(card, at, { closing = false } = {}) {
   let metadata = card.metadata;
+  let asksOwner = !closing && Boolean(metadata?.escalation)
+    && normalizeWorkflowEscalationState(metadata.escalation).kind === 'needs_human';
   let keys = [
-    'escalation', 'reworkCycles', 'awaitingHuman', 'commitDecisionPending',
+    ...(asksOwner ? [] : ['escalation']), 'reworkCycles', 'awaitingHuman', 'commitDecisionPending',
     'orchestratorTurn', 'orchestratorBlock', 'dependencyDecision',
   ];
   let flags = card.recoveryFlags ?? [];
@@ -640,7 +645,7 @@ export function createCardDelivery(deps) {
       by: principal.label,
       at: ts,
     };
-    let settled = settledDeliveryCard(live, ts);
+    let settled = settledDeliveryCard(live, ts, { closing: true });
     let liveOwner = hasRuntimeAdvanceOwner(live);
     let metadata = { ...settled.metadata, releaseRecord };
     if (metadata.resolution?.status === 'rejected') {
