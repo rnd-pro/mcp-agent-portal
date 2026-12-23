@@ -180,6 +180,8 @@ export function createOwnerAnswers({
    * @property {string[]} [changed] the row fields the owner edited
    * @property {boolean} [forCard] the card of the row gets the answer too when it asks nothing itself
    * @property {boolean} [request] the owner started the task again: the card of the row gets it whatever the row holds
+   * @property {boolean} [intake] the row settles the question of the intake: the card keeps that answer during a pause too,
+   *   because the same edit already changes the card
    * @property {string} [replyId]
    * @property {number} revision
    */
@@ -241,7 +243,7 @@ export function createOwnerAnswers({
       received: false,
       asked: open.length > 0,
     };
-    if (treePause(card, cardOrNull) || (!open.length && !word.forCard)) return result;
+    if ((treePause(card, cardOrNull) && !word.intake) || (!open.length && !word.forCard)) return result;
     let input = inputOf(task);
     let replyId = word.replyId ?? `tracker:held:${open.map(questionOf).join(',')}`;
     let identity = `${replyId}:${input.text}`;

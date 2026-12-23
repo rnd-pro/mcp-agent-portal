@@ -82,7 +82,6 @@ function clippedQuestion(text, limit) {
 }
 
 /**
-/**
  * @param {string} title
  * @returns {string} how the row names a card that waits for the owner
  */

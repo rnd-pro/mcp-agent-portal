@@ -371,6 +371,7 @@ export function createMainIntake({
         changed: event.changed,
         forCard: event.kind === 'owner_response',
         request: settled,
+        intake: settled,
         replyId: `tracker:${event.key}`,
         revision: event.revision,
       });
