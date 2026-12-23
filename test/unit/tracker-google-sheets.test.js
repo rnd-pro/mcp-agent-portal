@@ -6,7 +6,8 @@ import path from 'node:path';
 
 import { createWorkspaceService } from '../../src/node/google-workspace/workspace-service.js';
 import { createServiceRegistry } from '../../src/node/plugins/plugin-services.js';
-import { columnLetter, rangeStart } from '../../src/node/tracker-queue/google-sheets-source.js';
+import { columnLetter, createGoogleSheetsTaskSource, rangeStart } from '../../src/node/tracker-queue/google-sheets-source.js';
+import { createRestSheetsTransport } from '../../src/node/tracker-queue/google-sheets-transports.js';
 import { sheetCellValue } from '../../src/node/tracker-queue/google-sheets-values.js';
 import { createTaskSource } from '../../src/node/tracker-queue/task-sources.js';
 import { createTrackerQueue } from '../../src/node/tracker-queue/tracker-queue.js';
@@ -681,6 +682,52 @@ for (let access of [
     assert.equal(result.skipped[0].reason, 'missing_fields');
     assert.match(alerts[0].message, /Session/);
     assert.equal(google.state.writes.length, 0);
+  });
+});
+
+describe('google sheets new rows', () => {
+  it('writes nothing when someone fills the free row before the write', async () => {
+    let google = createFakeGoogle({
+      spreadsheetId: SPREADSHEET_ID,
+      sheet: SHEET,
+      grid: [
+        HEADER,
+      ],
+    });
+    google.state.accessTokens.add('token');
+    let gridReads = 0;
+    let transport = createRestSheetsTransport({
+      spreadsheetId: SPREADSHEET_ID,
+      getAccessToken: async () => 'token',
+      fetch: async (url, init) => {
+        let response = await google.fetch(url, init);
+        if (String(url).includes('ranges=') && ++gridReads === 1) {
+          google.state.grid.push(taskRow({
+            Task: 'Typed meanwhile',
+          }));
+        }
+        return response;
+      },
+    });
+    let source = createGoogleSheetsTaskSource({
+      type: 'google-sheets',
+      spreadsheetId: SPREADSHEET_ID,
+      sheet: SHEET,
+    }, {
+      transport,
+    });
+    let patch = {
+      'Task ID': 'T-1',
+      'Task': 'New',
+    };
+    await assert.rejects(source.appendRow(patch, 'Task ID'), {
+      code: 'row_changed',
+    });
+    assert.deepEqual(google.state.writes, []);
+    assert.deepEqual(await source.appendRow(patch, 'Task ID'), {
+      rowKey: '3',
+      created: true,
+    });
   });
 });
 
