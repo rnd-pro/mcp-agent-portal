@@ -364,7 +364,7 @@ export async function prepareDelegateTaskCall(proxyManager, toolName, args = {},
     if (next.stage === 'delegate') role = 'subagent';
     let mainChatId = sg.get('orchestrationMain')?.chatId;
     next.resource_group_role ??= mainChatId && contextChatId === mainChatId ? 'main' : role;
-    let profiles = executionOptions(next.resource_group, role, next.resource_group_role);
+    let profiles = executionOptions(next.resource_group, role, next.resource_group_role, next.agent_slug ?? next.agent);
     if (profiles.length) {
       // Apply project ceilings to every attempt, including a fallback after an earlier provider fails.
       next.resource_group_routes = profiles.map(({ provider, model }) => ({

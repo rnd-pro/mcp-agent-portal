@@ -166,7 +166,9 @@ import { auditVerdict, continueRunsReason, lastWorkflowResult, nextStageRequest 
 import { boundedAnswer, decidingTurn } from './run-answer-turns.js';
 import { projectReviewFacts } from './workflow-review-facts.js';
 import { providerLimitWait, quotaExhaustion, runErrorText, threadBusy } from './workflow-run-error.js';
-import { activeGroup, checkedModelChoice, executionOptions } from './resource-policy/execution-groups.js';
+import {
+  activeGroup, agentExecutionOptions, checkedModelChoice, executeBinding, executionOptions,
+} from './resource-policy/execution-groups.js';
 import { groupTolerances } from './resource-policy/group-tolerances.js';
 import { createOwnerControls } from './owner-controls/owner-controls.js';
 import { cardUsageShares } from '../iso/workflow-card-facts.js';
@@ -10017,17 +10019,21 @@ export function createWorkflowBoardService(opts = {}) {
       let role = chooseStageRole(columnAutomation(board, executionTargetForCard(board, chosen)), chosen);
       if (role.refused) throw new Error(`${role.reason}: ${role.message} Nothing was saved.`);
     }
-    if (fieldPatch.metadata?.modelChoice !== undefined) {
-      let choice = fieldPatch.metadata.modelChoice;
+    let choosesModel = patch.metadata?.modelChoice !== undefined;
+    if (choosesModel || (patchesExecuteRole && current.metadata?.modelChoice?.execute)) {
+      let choice = choosesModel ? patch.metadata.modelChoice : current.metadata.modelChoice;
       if (!choice || Object.keys(choice).some(key => key !== 'execute')) throw new Error('Only the execute model can be chosen.');
       let group = fieldPatch.resourceGroup ?? current.resourceGroup ?? activeGroup();
       let board = ensureBoard(current.boardId);
-      let target = executionTargetForCard(board, { ...current, metadata: fieldPatch.metadata });
-      fieldPatch.metadata = {
-        ...asObject(current.metadata),
-        ...fieldPatch.metadata,
-        modelChoice: { execute: checkedModelChoice(choice.execute, group, target) },
-      };
+      let metadata = { ...asObject(current.metadata), ...fieldPatch.metadata };
+      let chosen = { ...current, ...fieldPatch, metadata };
+      let target = executionTargetForCard(board, chosen);
+      let agentOf = card => chooseStageRole(columnAutomation(board, target), card).agent;
+      // A stored choice is checked again only when the new role brings another binding.
+      if (choosesModel || executeBinding(group, target, agentOf(chosen)) !== executeBinding(group, target, agentOf(current))) {
+        metadata.modelChoice = { execute: checkedModelChoice(choice.execute, group, target, agentOf(chosen)) };
+      }
+      fieldPatch.metadata = metadata;
     }
     let skillValue = skillPatch ?? skillPatchSnake;
     if (skillValue !== undefined) {
@@ -11169,7 +11175,12 @@ export function createWorkflowBoardService(opts = {}) {
         ? 'MAIN triage and owner handoff. Requested project: ' + JSON.stringify(card.metadata.requestedProject)
         : args.projectSession ? orchestratorTurnBlock(args.projectSession,
           executionOptions(args.resourceGroup, 'execute', args.executionTarget),
-          { protocol: args.stageProtocol, cardId: card.id, runId: args.runId }) : '',
+          {
+            protocol: args.stageProtocol,
+            cardId: card.id,
+            runId: args.runId,
+            agentRoutes: agentExecutionOptions(args.resourceGroup, ensureBoard(card.boardId).columns.map(column => column.id)),
+          }) : '',
       args.projectSession ? undecidedCardsBlock({ cardId: card.id, projectOrchestrator: args.projectSession.key }) : '',
       ...stageInstructions(ensureBoard(card.boardId), card),
       isOrchestrate && inPlaceTurnDue(ensureBoard(card.boardId), card)
@@ -11384,7 +11395,25 @@ export function createWorkflowBoardService(opts = {}) {
     let resourceGroup = textOrNull(card.resourceGroup ?? args.resource_group)
       ?? (choice || !explicitRoute ? activeGroup() : null);
     let groupColumn = isMainCard(card) ? 'main' : stageColumnId(board, card);
-    let modelChoice = choice ? checkedModelChoice(choice, resourceGroup, groupColumn) : null;
+    let modelChoice = null;
+    try {
+      modelChoice = choice ? checkedModelChoice(choice, resourceGroup, groupColumn, desiredAgent) : null;
+    } catch (error) {
+      return {
+        ok: false,
+        sideEffects: [{ type: 'delegate_task', status: 'failed', reason: error.message, runId: run.id }],
+        taskIds: [],
+        chatId: card.entityRefs.chatId,
+        goalId: card.entityRefs.goalId,
+        routing: {
+          refused: true,
+          kind: 'model_choice',
+          reason: 'choice_outside_binding',
+          message: error.message,
+          stage: routedStage,
+        },
+      };
+    }
     let route = resourceGroup ? {} : {
       provider: textOrNull(args.provider ?? card.provider),
       model: textOrNull(args.model ?? card.model),
@@ -12075,6 +12104,10 @@ export function createWorkflowBoardService(opts = {}) {
       return `The ${stage} run of ${card.id} did not start: ${refusal.message ?? RESULT_DELIVERY_REASONS[refusal.reason]} `
         + 'Nothing was read from or written to that document. Decide: correct the result document of the task, '
         + 'add it to the allow list, or reject the card.';
+    }
+    if (refusal.kind === 'model_choice') {
+      return `The ${stage} run of ${card.id} did not start: ${refusal.message} `
+        + 'Decide: choose the model again with patch.metadata.modelChoice, or choose another execute role.';
     }
     let cause = [refusal.kind, refusal.reason].filter(Boolean).join(' ');
     if (refusal.kind === 'context' && refusal.reason === 'mandatory_context_unavailable') {
