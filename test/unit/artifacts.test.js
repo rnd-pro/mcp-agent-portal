@@ -185,7 +185,7 @@ describe('results of agent tasks', () => {
     assert.deepEqual(artifacts.map(({ kind, access }) => [kind, access]), [
       ['document', 'people'],
       ['preview', 'link'],
-      ['commit', 'local'],
+      ['commit', null],
       ['tracker', 'people'],
     ]);
     assert.ok(artifacts.every(({ taskId, taskNumber }) => taskId === 'top' && taskNumber === '42'));

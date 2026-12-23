@@ -30,7 +30,7 @@ export function artifactRoots({ stateGraph, projectRoot }) {
 
 /**
  * The root a file is below and its path from there, so that every folder on the way can be checked.
- * @param {import('./card-artifacts.js').FileSource} file
+ * @param {import('../../../types/artifacts.d.ts').ArtifactFileSource} file
  * @param {string[]} roots
  * @returns {{ root: string, name: string }|null}
  */
@@ -41,7 +41,7 @@ function locate(file, roots) {
 }
 
 /**
- * @param {import('./card-artifacts.js').FileSource} file
+ * @param {import('../../../types/artifacts.d.ts').ArtifactFileSource} file
  * @param {string[]} roots
  * @returns {Promise<{ size: number, at: number }|null>} null for a file that is not there
  */
@@ -54,7 +54,7 @@ export async function artifactFileFacts(file, roots) {
 /**
  * The bytes of a listed file: below an allowed root, through no link, free of secrets and, for a kept file, the ones
  * the audit saw.
- * @param {import('./card-artifacts.js').FileSource} file
+ * @param {import('../../../types/artifacts.d.ts').ArtifactFileSource} file
  * @param {string[]} roots
  * @returns {Promise<Buffer|null>}
  */

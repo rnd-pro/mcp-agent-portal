@@ -1,12 +1,7 @@
 import { artifactFileFacts, artifactRoots, readArtifactFile } from './artifact-files.js';
 import { cardArtifacts } from './card-artifacts.js';
 
-/** @typedef {import('./card-artifacts.js').CardArtifact} CardArtifact */
-
-/**
- * @typedef {CardArtifact & { cardTitle: string, projectId: string|null, taskId: string, taskTitle: string,
- *   taskNumber: string|null }} ListedArtifact `taskId` is the card at the top of the task
- */
+/** @typedef {import('../../../types/artifacts.d.ts').ListedArtifact} ListedArtifact */
 
 function byCard(records) {
   let groups = new Map();

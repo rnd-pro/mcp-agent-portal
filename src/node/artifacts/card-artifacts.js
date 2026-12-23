@@ -6,34 +6,7 @@ import path from 'node:path';
 import { reviewRecordLink } from '../review/review-publication.js';
 import { secretHit } from '../preview-publication/preview-content.js';
 
-/** @typedef {'file'|'preview'|'commit'|'document'|'tracker'} ArtifactKind */
-
-/**
- * @typedef {object} CardArtifact
- * @property {string} id the same for the same result of the same card
- * @property {ArtifactKind} kind
- * @property {string|null} label null when the record holds no name: the client names it by `kind` and `role`
- * @property {string|null} role what a document is: `result` or `review`
- * @property {string} cardId
- * @property {string|null} runId the run that made it
- * @property {string|null} revision
- * @property {number|null} size bytes
- * @property {number|null} at milliseconds
- * @property {'local'|'people'|'link'} access only this Mac, people with access, or anyone with the link
- * @property {boolean} temporary it goes with the worktree
- * @property {boolean} missing the file is gone
- * @property {boolean} earlier a later delivery of the card replaced it
- * @property {string|null} link the remote address
- */
-
-/**
- * @typedef {object} FileSource where the file of an entry is; it stays on the server
- * @property {string} dir
- * @property {string} path
- * @property {string|null} sha256
- */
-
-/** @typedef {CardArtifact & { file?: FileSource }} IndexedArtifact */
+/** @typedef {import('../../../types/artifacts.d.ts').IndexedArtifact} IndexedArtifact */
 
 const SHEET_SOURCE = /^google-sheets:([\w-]+)\//;
 
@@ -43,7 +16,7 @@ function artifactId(...parts) {
 
 /**
  * @param {object} card
- * @param {ArtifactKind} kind
+ * @param {IndexedArtifact['kind']} kind
  * @param {string[]} identity
  * @param {Partial<IndexedArtifact>} facts
  * @returns {IndexedArtifact}
@@ -125,6 +98,7 @@ function commitArtifacts(card) {
   return recorded.map(commit => entry(card, 'commit', [commit.sha], {
     label: commit.subject ?? null,
     revision: commit.sha,
+    access: null,
     at: commit.at ?? null,
   }));
 }
